@@ -10,6 +10,7 @@
 //!   `motif <-> len/cys/trp_tyr/pro`, `is_centroid = true -> pct_id = 100 / cov = 100`, `hinge > 0 -> conformations >= 2`)
 //!   and static contradiction detection (`FilterExpr::Empty`).
 
+use crate::prosite::PrositeQueryExt;
 use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, TerminalMetricKind, inferred_len_bounds_for_mw,
 };

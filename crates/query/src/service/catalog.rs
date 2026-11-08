@@ -407,6 +407,249 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         let (_, svc) = self.primary_service_with_env()?;
         svc.synthesize_colabfold_with_options(fasta_q, opts)
     }
+
+    /// Resolves a single concrete `(vault_name, VaultService<S>, ClusterId)` for `evaluate_construct`
+    /// (`INV-GROUP-CLUSTER-DISAMBIGUATE-1`).
+    ///
+    /// - When `family_name` is provided, locates the member vault owning that family.
+    /// - When `cluster_id` is provided on a multi-vault group:
+    ///   - If `construct_seq` is present, aligns `construct_seq` against each candidate member vault's
+    ///     centroid at `cluster_id` and selects the highest-identity vault.
+    ///   - If `construct_seq` and `handle_vault_hint` are absent and `>= 2` member vaults contain `cluster_id`,
+    ///     fails closed with a diagnostic error listing each candidate vault and its centroid accession.
+    /// - When both `cluster_id` and `family_name` are omitted, auto-discovers the best homologous cluster
+    ///   for `construct_seq` across curated reference vaults (`pfam_a`, `uniref30`, `uniprot_sprot` prioritized
+    ///   ahead of `colabfold_envdb`).
+    pub fn resolve_construct_cluster_target(
+        &self,
+        cluster_id: Option<u32>,
+        family_name: Option<&str>,
+        construct_seq: Option<&str>,
+        handle_vault_hint: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>, pvault_core::types::ClusterId)> {
+        if self.targets.is_empty() {
+            anyhow::bail!("No target vault resolved");
+        }
+        let fam_clean = family_name.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(fam) = fam_clean {
+            return self.resolve_construct_by_family(fam, handle_vault_hint);
+        }
+        let construct_residues: Vec<pvault_core::types::Residue> = construct_seq
+            .map(|s| {
+                s.bytes()
+                    .filter_map(pvault_core::types::Residue::from_ascii)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(raw_cid) = cluster_id {
+            return self.resolve_construct_by_numeric_id(
+                raw_cid,
+                &construct_residues,
+                handle_vault_hint,
+            );
+        }
+        if !construct_residues.is_empty() {
+            return self.auto_discover_construct_cluster(&construct_residues);
+        }
+        anyhow::bail!("Must provide cluster_id, family_name, or construct_seq")
+    }
+
+    fn resolve_construct_by_family(
+        &self,
+        fam: &str,
+        handle_vault_hint: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>, pvault_core::types::ClusterId)> {
+        if let Some(hint) = handle_vault_hint
+            && let Some((vname, svc)) = self.targets.iter().find(|(n, _)| n == hint)
+            && let Ok(cid) = svc
+                .reader()
+                .resolve_cluster(crate::reader::ClusterSelector::ByFamily(fam))
+        {
+            return Ok((vname.clone(), svc.clone(), cid));
+        }
+        for (vname, svc) in &self.targets {
+            if let Ok(cid) = svc
+                .reader()
+                .resolve_cluster(crate::reader::ClusterSelector::ByFamily(fam))
+            {
+                return Ok((vname.clone(), svc.clone(), cid));
+            }
+        }
+        let (first_name, first_svc) = &self.targets[0];
+        let cid = first_svc
+            .reader()
+            .resolve_cluster(crate::reader::ClusterSelector::ByFamily(fam))?;
+        Ok((first_name.clone(), first_svc.clone(), cid))
+    }
+
+    fn resolve_construct_by_numeric_id(
+        &self,
+        raw_cid: u32,
+        construct_residues: &[pvault_core::types::Residue],
+        handle_vault_hint: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>, pvault_core::types::ClusterId)> {
+        let cid = pvault_core::types::ClusterId::new(raw_cid)
+            .ok_or_else(|| anyhow::anyhow!("Invalid cluster_id {raw_cid}"))?;
+
+        if let Some(hint) = handle_vault_hint
+            && let Some((vname, svc)) = self.targets.iter().find(|(n, _)| n == hint)
+            && svc.reader().cluster_meta(cid).is_some()
+        {
+            return Ok((vname.clone(), svc.clone(), cid));
+        }
+
+        if self.targets.len() == 1 {
+            let (vname, svc) = &self.targets[0];
+            let resolved = svc
+                .reader()
+                .resolve_cluster(crate::reader::ClusterSelector::ById(cid))?;
+            return Ok((vname.clone(), svc.clone(), resolved));
+        }
+
+        let candidates: Vec<&(String, VaultService<S>)> = self
+            .targets
+            .iter()
+            .filter(|(_, svc)| svc.reader().cluster_meta(cid).is_some())
+            .collect();
+        if candidates.is_empty() {
+            anyhow::bail!(
+                "ClusterId {} out of bounds across vault group '{}'",
+                cid.get(),
+                self.target_label
+            );
+        }
+        if candidates.len() == 1 {
+            let (vname, svc) = candidates[0];
+            return Ok((vname.clone(), svc.clone(), cid));
+        }
+
+        if construct_residues.is_empty() {
+            let mut summary_parts = Vec::with_capacity(candidates.len());
+            for (vname, svc) in &candidates {
+                let acc = svc
+                    .reader()
+                    .cluster_meta(cid)
+                    .and_then(|m| pvault_core::types::SeqId::new(m.first_seq_id))
+                    .and_then(|sid| svc.reader().metadata().get_header(sid).ok())
+                    .map_or_else(|| "unknown".to_owned(), |(a, _)| a);
+                summary_parts.push(format!("{vname} (centroid: {acc})"));
+            }
+            anyhow::bail!(
+                "Ambiguous numeric cluster_id={} across multi-vault group '{}' (matches {}). Specify a concrete vault name, family_name, or provide construct_seq to disambiguate by sequence alignment.",
+                cid.get(),
+                self.target_label,
+                summary_parts.join(", ")
+            );
+        }
+
+        let mut best: Option<(DisambiguatedClusterRankKey, &(String, VaultService<S>))> = None;
+        for cand in &candidates {
+            let (vname, svc) = *cand;
+            let Ok(profile) = svc.reader().unpack_centroid_profile(cid) else {
+                continue;
+            };
+            let aln = pvault_core::align_query_to_centroid(&profile.residues, construct_residues);
+            let is_curated = !Self::is_env_vault_name(vname);
+            let rank_key = DisambiguatedClusterRankKey {
+                homologous: aln.pct_id >= 20 || aln.pct_id_aligned >= 25,
+                pct_id: aln.pct_id,
+                pct_id_aligned: aln.pct_id_aligned,
+                is_curated,
+                score: aln.score,
+            };
+            if best.is_none_or(|(best_key, _)| rank_key > best_key) {
+                best = Some((rank_key, *cand));
+            }
+        }
+        let (vname, svc) = best.map_or(candidates[0], |(_, pair)| pair);
+        Ok((vname.clone(), svc.clone(), cid))
+    }
+
+    fn auto_discover_construct_cluster(
+        &self,
+        construct_residues: &[pvault_core::types::Residue],
+    ) -> anyhow::Result<(String, VaultService<S>, pvault_core::types::ClusterId)> {
+        let query_str: String = construct_residues.iter().map(|r| r.to_char()).collect();
+        let min_pct =
+            pvault_core::types::Percentage::new(15).unwrap_or(pvault_core::types::Percentage::ZERO);
+        let limit = NonZeroU32::new(4).unwrap_or(NonZeroU32::MIN);
+        let filter = MetadataFilterSpec::default();
+
+        let mut ordered_targets: Vec<&(String, VaultService<S>)> = self.targets.iter().collect();
+        ordered_targets.sort_by_key(|(vname, _)| Self::vault_curated_priority(vname));
+
+        let mut best_hit: Option<AutoDiscoveredClusterHit<S>> = None;
+        for (vname, svc) in ordered_targets {
+            let is_env = Self::is_env_vault_name(vname);
+            if is_env && best_hit.is_some() {
+                break;
+            }
+            if let Ok(res) = svc.search_homologs(&query_str, min_pct, &filter, limit)
+                && let Some(top) = res.clusters.first()
+                && let Some(cid) = pvault_core::types::ClusterId::new(top.cluster_id)
+            {
+                let key = (
+                    u8::from(!is_env),
+                    top.pct_id_to_query,
+                    top.alignment_score,
+                    top.member_count,
+                );
+                if best_hit.as_ref().is_none_or(|b| key > b.key) {
+                    best_hit = Some(AutoDiscoveredClusterHit {
+                        key,
+                        vault_name: vname.clone(),
+                        service: svc.clone(),
+                        cluster_id: cid,
+                    });
+                }
+            }
+        }
+
+        if let Some(hit) = best_hit {
+            return Ok((hit.vault_name, hit.service, hit.cluster_id));
+        }
+        anyhow::bail!(
+            "No homologous cluster found for construct_seq across target vault(s) '{}'; specify cluster_id or family_name explicitly.",
+            self.target_label
+        )
+    }
+
+    #[inline]
+    fn is_env_vault_name(vname: &str) -> bool {
+        let lower = vname.to_ascii_lowercase();
+        lower.contains("envdb") || lower.contains("colabfold_env")
+    }
+
+    #[inline]
+    fn vault_curated_priority(vname: &str) -> u8 {
+        let lower = vname.to_ascii_lowercase();
+        if lower.contains("pfam") {
+            0
+        } else if lower.contains("uniref") || lower.contains("sprot") || lower.contains("swiss") {
+            1
+        } else if Self::is_env_vault_name(&lower) {
+            3
+        } else {
+            2
+        }
+    }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DisambiguatedClusterRankKey {
+    homologous: bool,
+    pct_id: u8,
+    pct_id_aligned: u8,
+    is_curated: bool,
+    score: i32,
+}
+
+struct AutoDiscoveredClusterHit<S: VaultStorage> {
+    key: (u8, u8, i32, u32),
+    vault_name: String,
+    service: VaultService<S>,
+    cluster_id: pvault_core::types::ClusterId,
 }
 
 /// Shared multi-vault & group resolution catalog (`INV-VAULT-CATALOG-COHESION-5`).
@@ -823,5 +1066,114 @@ impl<S: VaultStorage> VaultCatalog<S> {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::writer::VaultWriter;
+    use std::io::Cursor;
+
+    fn build_two_test_vaults(
+        dir_name: &str,
+    ) -> (
+        std::path::PathBuf,
+        VaultService<LocalMmapStorage>,
+        VaultService<LocalMmapStorage>,
+    ) {
+        let temp_dir = std::env::temp_dir().join(dir_name);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("mkdir");
+
+        let stk_curated = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID CuratedFam\n",
+            "#=GF AC PF00001.1\n",
+            "#=GS P12345.1/1-20 OS Homo sapiens (OX=9606)\n",
+            "P12345.1/1-20 MKVLWALLVTFLAGACDEFG\n",
+            "//\n"
+        );
+        let curated_path = temp_dir.join("pfam_a.pvault");
+        let mut w1 = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(stk_curated.as_bytes()), |c| w1.add_cluster(c))
+            .expect("parse curated");
+        w1.finish(&curated_path).expect("finish curated");
+        let r1 = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&curated_path).expect("open curated"))
+                .expect("reader curated"),
+        );
+
+        let stk_env = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID EnvFam\n",
+            "#=GF AC PF99999.1\n",
+            "#=GS ENV001.1/1-20 OS metagenome (OX=408169)\n",
+            "ENV001.1/1-20 WWWWYYYYFFFFHHHHNNNN\n",
+            "//\n"
+        );
+        let env_path = temp_dir.join("colabfold_envdb.pvault");
+        let mut w2 = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(stk_env.as_bytes()), |c| w2.add_cluster(c))
+            .expect("parse env");
+        w2.finish(&env_path).expect("finish env");
+        let r2 = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&env_path).expect("open env"))
+                .expect("reader env"),
+        );
+
+        (temp_dir, VaultService::new(r1), VaultService::new(r2))
+    }
+
+    #[test]
+    fn test_resolve_construct_cluster_target_disambiguates_and_auto_discovers() {
+        let (temp_dir, svc_curated, svc_env) =
+            build_two_test_vaults("pvault_test_construct_group_disambig");
+        let group = ResolvedVaultTargets::new(
+            "all".to_owned(),
+            vec![
+                ("pfam_a".to_owned(), svc_curated),
+                ("colabfold_envdb".to_owned(), svc_env),
+            ],
+        );
+
+        // 1. Bare numeric cluster_id=0 across a 2-vault group without construct_seq fails with diagnostic error
+        let err = group
+            .resolve_construct_cluster_target(Some(0), None, None, None)
+            .map(|(v, _, cid)| (v, cid))
+            .expect_err("bare numeric cluster_id across multi-vault group must fail");
+        let err_msg = err.to_string();
+        assert!(err_msg.contains("Ambiguous numeric cluster_id=0"));
+        assert!(err_msg.contains("pfam_a"));
+        assert!(err_msg.contains("colabfold_envdb"));
+
+        // 2. Numeric cluster_id=0 + construct_seq matching colabfold_envdb centroid disambiguates to colabfold_envdb
+        let (vname_env, _, cid_env) = group
+            .resolve_construct_cluster_target(Some(0), None, Some("WWWWYYYYFFFFHHHHNNNN"), None)
+            .expect("disambiguates to envdb by sequence alignment");
+        assert_eq!(vname_env, "colabfold_envdb");
+        assert_eq!(cid_env.get(), 0);
+
+        // 3. Sequence-only construct_seq (cluster_id=None, family_name=None) auto-discovers best homologous cluster
+        let (vname_auto, _, cid_auto) = group
+            .resolve_construct_cluster_target(None, None, Some("MKVLWALLVTFLAGACDEFG"), None)
+            .expect("auto-discovers curated pfam_a cluster");
+        assert_eq!(vname_auto, "pfam_a");
+        assert_eq!(cid_auto.get(), 0);
+
+        // 4. Soluble core crop on N-terminal signal peptide + C-terminal SEG-20 IDR tail
+        let raw_seq =
+            "MKKLLLLLLLLLLLSTPAQAACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYGSGSGSGSGSGSGSGSGSGSGSGS";
+        let residues: Vec<Residue> = raw_seq.bytes().filter_map(Residue::from_ascii).collect();
+        let crop = pvault_core::biophysics::compute_soluble_core_crop(&residues);
+        assert!(crop.crop_applied);
+        assert_eq!(crop.signal_peptide_cleavage_pos, Some(20));
+        assert_eq!(crop.recommended_start_pos, 21);
+        assert!(crop.trimmed_c_term_residues >= 20);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

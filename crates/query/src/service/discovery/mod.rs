@@ -18,9 +18,11 @@ use crate::dsl::FilterPageRequest;
 use crate::prosite::PrositePattern;
 use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
-    ColumnConstraint, ColumnEpistasisReport, HomologSearchParams, LookupQuery, PrositeScanMode,
-    ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit, TreeNodeId,
-    VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
+    ColumnConstraint, ColumnEpistasisReport, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
+    EpistasisGatingMode, HoistedColumn3dContacts, HoistedTableCladeExt, HomologSearchParams,
+    LookupQuery, PrositeScanMode, ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery,
+    TreeLeafLimit, TreeNodeId, VaultConservationExt, VaultEpistasisExt, VaultLookupExt,
+    VaultSearchExt, VaultTreeExt,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec, MotifSpanDto, PrositeSampleHitDto,
@@ -454,7 +456,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Computes 1D co-evolutionary epistasis (`MI` & APC-corrected `MI_APC`) across the top active
-    /// columns of `selector`.
+    /// columns of `selector`, annotating 3D $C_\alpha - C_\alpha$ distances when available.
     pub fn compute_column_epistasis(
         &self,
         selector: ClusterSelector<'_>,
@@ -463,12 +465,23 @@ impl<S: VaultStorage> VaultService<S> {
         top_k: usize,
     ) -> anyhow::Result<ColumnEpistasisReport> {
         let cluster_id = self.reader.resolve_cluster(selector)?;
-        self.reader
-            .compute_column_epistasis(cluster_id, filtered_seqs, max_active_cols, top_k)
+        let mut report = self.reader.compute_column_epistasis(
+            cluster_id,
+            filtered_seqs,
+            max_active_cols,
+            top_k,
+        )?;
+        if let Ok(profile) = self.reader.unpack_centroid_profile(cluster_id)
+            && let Some(ca_coords) =
+                self.extract_cluster_centroid_ca_coords(cluster_id, &profile.residues)
+        {
+            Self::annotate_coupling_3d_distances(&mut report, &ca_coords);
+        }
+        Ok(report)
     }
 
     /// Builds a cache-resident [`crate::reader::HoistedClusterEpistasisTable`] alongside its
-    /// [`crate::reader::CladeConservationProfile`] in a single pass (`RM-43`).
+    /// [`crate::reader::CladeConservationProfile`] in a single pass (`RM-43` / `INV-EPISTASIS-1024-CONTACT-APC-1`).
     pub fn build_hoisted_epistasis_table_with_clade(
         &self,
         selector: ClusterSelector<'_>,
@@ -489,7 +502,94 @@ impl<S: VaultStorage> VaultService<S> {
         if (max_active_cols, top_k) != (32, 16) {
             hoisted.recompute_epistasis_report(&clade, max_active_cols, top_k);
         }
+        if let Some(ca_coords) =
+            self.extract_cluster_centroid_ca_coords(cluster_id, &hoisted.centroid_residues)
+        {
+            Self::annotate_coupling_3d_distances(&mut hoisted.epistasis_report, &ca_coords);
+            let contacts = HoistedColumn3dContacts::from_ca_coords(
+                &ca_coords,
+                DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
+            );
+            if !contacts.neighbors.is_empty() {
+                hoisted.gating_mode = EpistasisGatingMode::Contact3dGated;
+                hoisted.contacts_3d = Some(contacts);
+            }
+        }
         Ok((clade, hoisted))
+    }
+
+    fn extract_cluster_centroid_ca_coords(
+        &self,
+        cluster_id: ClusterId,
+        centroid_residues: &[Residue],
+    ) -> Option<Vec<Option<[f32; 3]>>> {
+        let sid = self.first_3d_seq_in_cluster(cluster_id)?;
+        let residues = self.reader.decode_sequence(sid).ok()?;
+        let resolved_3d = self.resolve_sequence_ensemble_3d(sid, &residues).ok()?;
+        let atoms0 = resolved_3d
+            .ensemble
+            .state0
+            .reconstruct_full(&residues)
+            .ok()?;
+        if atoms0.len() != residues.len() {
+            return None;
+        }
+        let c_len = centroid_residues.len();
+        if residues.len() == c_len {
+            return Some(atoms0.iter().map(|a| Some(a.ca)).collect());
+        }
+        let aln = pvault_core::align_query_to_centroid(centroid_residues, &residues);
+        let mut col_ca = vec![None; c_len];
+        let mut c_pos = usize::from(aln.query_to_centroid.start_pos.0);
+        let mut q_pos = 0usize;
+        for op in &aln.query_to_centroid.ops {
+            match op {
+                pvault_core::types::DeltaOp::Match { len } => {
+                    let n = usize::from(len.get());
+                    for k in 0..n {
+                        if c_pos + k < c_len && q_pos + k < atoms0.len() {
+                            col_ca[c_pos + k] = Some(atoms0[q_pos + k].ca);
+                        }
+                    }
+                    c_pos = c_pos.saturating_add(n);
+                    q_pos = q_pos.saturating_add(n);
+                }
+                pvault_core::types::DeltaOp::Substitute { ranks } => {
+                    let n = ranks.len();
+                    for k in 0..n {
+                        if c_pos + k < c_len && q_pos + k < atoms0.len() {
+                            col_ca[c_pos + k] = Some(atoms0[q_pos + k].ca);
+                        }
+                    }
+                    c_pos = c_pos.saturating_add(n);
+                    q_pos = q_pos.saturating_add(n);
+                }
+                pvault_core::types::DeltaOp::Delete { len } => {
+                    c_pos = c_pos.saturating_add(usize::from(len.get()));
+                }
+                pvault_core::types::DeltaOp::Insert { residues: ins } => {
+                    q_pos = q_pos.saturating_add(ins.len());
+                }
+            }
+        }
+        Some(col_ca)
+    }
+
+    fn annotate_coupling_3d_distances(
+        report: &mut ColumnEpistasisReport,
+        ca_coords: &[Option<[f32; 3]>],
+    ) {
+        for c in &mut report.top_couplings {
+            let ci = usize::from(c.col_i.0);
+            let cj = usize::from(c.col_j.0);
+            if let (Some(Some(ai)), Some(Some(aj))) = (ca_coords.get(ci), ca_coords.get(cj)) {
+                let dx = ai[0] - aj[0];
+                let dy = ai[1] - aj[1];
+                let dz = ai[2] - aj[2];
+                let dist = dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt();
+                c.distance_angstroms = Some((dist * 100.0).round() / 100.0);
+            }
+        }
     }
 
     /// Builds a cache-resident [`crate::reader::HoistedClusterEpistasisTable`] for `selector`

@@ -1,47 +1,132 @@
 //! Unified Bit-Parallel PROSITE & ELM (`SLiM`) Motif Compiler and SIMD Teddy Scanner (`pvault_query::prosite`).
+//!
+//! Re-exports the pure-Rust core motif engine from [`pvault_core::prosite`] (`INV-WASM-1D-BIOPHYSICS-PARITY-1`)
+//! and adds storage/DSL query extensions (`PrositeQueryExt`, `query_prosite_candidate_clusters`).
 
 use crate::dsl::ast::{CompOp, NumericPredicate, TerminalWindowPredicate};
-use core::num::NonZeroU16;
-use pvault_core::biophysics::{
-    AaComposition, KYTE_DOOLITTLE_TENTHS, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
-    Q74_ASP, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind, TerminusKind, quantize_hydropathy_i8,
-    residue_charge_ph74,
-};
-use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_at, unpack_residue_at};
-use pvault_core::search::syncmer::{
-    SyncmerBucketId, extract_strict_open_syncmers_3di, extract_strict_open_syncmers_residues,
-};
-use pvault_core::simd::{
-    MASK_60BIT_12LANES, SmallClassCodes, TeddyAnchorMasks, decode_8_residues_swar,
-    decode_8_state3di_swar, find_teddy_pair_in_residues, packed_8x_5bit_all_below_26,
-    packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
-    packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
-    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, unpack_packed_window_fixed64,
-};
-use pvault_core::types::{CentroidPos, Residue, State3Di};
+pub use pvault_core::prosite::*;
 
-pub mod ast;
-pub mod catalog;
-pub mod catalog_data;
-pub mod evaluator;
-pub mod parser;
-pub mod shift_or;
+/// Storage and DSL query extensions for [`PrositePattern`].
+pub trait PrositeQueryExt {
+    /// Synthesizes sound (`0` false-negative) N- or C-terminal biophysical lower-bound predicates
+    /// (`n_term_gravy(W)`, `n_term_charge(W)`, `c_term_gravy(W)`, `c_term_charge(W)`) implied by
+    /// an N-anchored (`<...` / `^...`) or C-anchored (`...>` / `...$`) amino acid motif at its
+    /// natural clamped window length $W = \text{max\_len.clamp}(8, 64)$ (`INV-TERMINAL-SOA-SOUNDNESS`).
+    fn synthesized_terminal_predicates(&self) -> Vec<TerminalWindowPredicate>;
 
-pub use self::ast::*;
-pub use self::catalog::{
-    CuratedMotifEntry, MAX_SPANS_PER_MATCHED_MOTIF, MatchedCatalogMotifDto, MotifCatalogPageDto,
-    MotifCatalogSource, MotifCategory, NamedMotifDto, PrositeCatalogEntry, ResolvedNamedMotif,
-    is_high_frequency_catalog_motif, resolve_named_motif, scan_sequence_motifs,
-    search_motif_catalog, suggest_named_motifs,
-};
-pub use self::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
-pub use self::evaluator::*;
-use self::parser::{
-    branch_terminal_lower_bounds, compute_branch_composition_bounds, detect_motif_dialect,
-    expand_motif_alternations, parse_3di_class, parse_sequence_branch_tokens,
-    parse_token_repetition,
-};
-use self::shift_or::ShiftOrAutomaton;
+    /// Synthesizes sound (`0` false-negative) N- or C-terminal biophysical lower-bound predicates
+    /// for a specific `window_len` (`8..=64`) implied by this anchored motif (`INV-TERMINAL-SOA-SOUNDNESS`).
+    fn synthesized_terminal_predicates_for_window(
+        &self,
+        window_len: u8,
+    ) -> Vec<TerminalWindowPredicate>;
+
+    /// Evaluates this compiled [`PrositePattern`] directly over a 5-bit packed `.p3d` residue slice
+    /// without unpacking into a `Vec<Residue>`.
+    fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool;
+}
+
+impl PrositeQueryExt for PrositePattern {
+    #[inline]
+    fn synthesized_terminal_predicates(&self) -> Vec<TerminalWindowPredicate> {
+        self.synthesized_terminal_bounds()
+            .into_iter()
+            .map(
+                |(terminus, metric, window_len, val)| TerminalWindowPredicate {
+                    terminus,
+                    metric,
+                    window_len,
+                    bounds: NumericPredicate::Compare {
+                        op: CompOp::Ge,
+                        val,
+                    },
+                },
+            )
+            .collect()
+    }
+
+    #[inline]
+    fn synthesized_terminal_predicates_for_window(
+        &self,
+        window_len: u8,
+    ) -> Vec<TerminalWindowPredicate> {
+        self.synthesized_terminal_bounds_for_window(window_len)
+            .into_iter()
+            .map(
+                |(terminus, metric, window_len, val)| TerminalWindowPredicate {
+                    terminus,
+                    metric,
+                    window_len,
+                    bounds: NumericPredicate::Compare {
+                        op: CompOp::Ge,
+                        val,
+                    },
+                },
+            )
+            .collect()
+    }
+
+    #[inline]
+    fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool {
+        match slice {
+            pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
+                self.is_match_packed(packed_5bit, len)
+            }
+            pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
+                packed_5bit,
+                chain_len,
+                start_0based,
+                slice_len,
+            } => {
+                let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
+                if slice_len == 0 || end_0based > u32::from(chain_len) {
+                    return false;
+                }
+                self.is_match_packed_subwindow(packed_5bit, start_0based, slice_len)
+            }
+        }
+    }
+}
+
+/// Exact context-free `SyncmerIndex` prefilter for [`PrositePattern`]
+/// (supporting single-branch and multi-branch `(A|B)` PROSITE and ELM patterns).
+///
+/// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` has `>= 1`
+/// strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`). Returns `None` when any branch requires a full scan.
+#[must_use]
+pub fn query_prosite_candidate_clusters(
+    view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
+    pattern: &PrositePattern,
+    index: &pvault_storage::format::PinnedIndexView<'_>,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+) -> Option<Vec<usize>> {
+    let branches = pattern.branches();
+    if branches.is_empty()
+        || !branches
+            .iter()
+            .all(|b| !b.strict_syncmer_anchors().is_empty())
+    {
+        return None;
+    }
+
+    let mut all_candidates = Vec::new();
+    for branch in branches {
+        let sync_cids = pvault_storage::syncmer_index::query_prosite_strict_anchor_clusters(
+            view,
+            branch.strict_syncmer_anchors(),
+            branch.min_len(),
+            index,
+            candidate_seqs,
+        )?;
+        all_candidates.extend(sync_cids);
+    }
+
+    if branches.len() > 1 {
+        all_candidates.sort_unstable();
+        all_candidates.dedup();
+    }
+    Some(all_candidates)
+}
 
 #[cfg(test)]
 mod tests;

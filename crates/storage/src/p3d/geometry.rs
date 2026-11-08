@@ -147,8 +147,11 @@ pub fn evaluate_3d_geometry_report_with_entropy(
     };
 
     let full_atoms0 = full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
-    let (_, spatial_summary) =
-        pvault_3d::compute_spatial_conservation_and_hse(full_atoms0, col_entropies);
+    let (_, spatial_summary) = pvault_3d::compute_spatial_conservation_hse_and_sap(
+        full_atoms0,
+        Some(seq_residues),
+        col_entropies,
+    );
 
     Ok(Geometry3dReportDto {
         seq_id,

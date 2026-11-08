@@ -1,0 +1,43 @@
+//! Unified Bit-Parallel PROSITE & ELM (`SLiM`) Motif Compiler and SIMD Teddy Scanner (`pvault_core::prosite`).
+
+use crate::biophysics::{
+    AaComposition, KYTE_DOOLITTLE_TENTHS, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
+    Q74_ASP, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind, TerminusKind, quantize_hydropathy_i8,
+    residue_charge_ph74,
+};
+use crate::packed::{packed_5bit_byte_len, unpack_3di_at, unpack_residue_at};
+use crate::search::syncmer::{
+    SyncmerBucketId, extract_strict_open_syncmers_3di, extract_strict_open_syncmers_residues,
+};
+use crate::simd::{
+    MASK_60BIT_12LANES, SmallClassCodes, TeddyAnchorMasks, decode_8_residues_swar,
+    decode_8_state3di_swar, find_teddy_pair_in_residues, packed_8x_5bit_all_below_26,
+    packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
+    packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
+    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, unpack_packed_window_fixed64,
+};
+use crate::types::{CentroidPos, Residue, State3Di};
+use core::num::NonZeroU16;
+
+pub mod ast;
+pub mod catalog;
+pub mod catalog_data;
+pub mod evaluator;
+pub mod parser;
+pub mod shift_or;
+
+pub use self::ast::*;
+pub use self::catalog::{
+    CuratedMotifEntry, MAX_SPANS_PER_MATCHED_MOTIF, MatchedCatalogMotifDto, MotifCatalogPageDto,
+    MotifCatalogSource, MotifCategory, MotifSpanDto, NamedMotifDto, PrositeCatalogEntry,
+    ResolvedNamedMotif, is_high_frequency_catalog_motif, resolve_named_motif, scan_sequence_motifs,
+    search_motif_catalog, suggest_named_motifs,
+};
+pub use self::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
+pub use self::evaluator::*;
+use self::parser::{
+    branch_terminal_lower_bounds, compute_branch_composition_bounds, detect_motif_dialect,
+    expand_motif_alternations, parse_3di_class, parse_sequence_branch_tokens,
+    parse_token_repetition,
+};
+use self::shift_or::ShiftOrAutomaton;

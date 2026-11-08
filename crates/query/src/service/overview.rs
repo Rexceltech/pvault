@@ -465,8 +465,11 @@ impl<S: VaultStorage> VaultService<S> {
                     .iter()
                     .map(|c| c.shannon_entropy_bits)
                     .collect();
-                let (_, s) =
-                    pvault_3d::compute_spatial_conservation_and_hse(&atoms0, Some(&col_entropies));
+                let (_, s) = pvault_3d::compute_spatial_conservation_hse_and_sap(
+                    &atoms0,
+                    Some(&residues),
+                    Some(&col_entropies),
+                );
                 s
             });
         (

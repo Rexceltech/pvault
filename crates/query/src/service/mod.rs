@@ -47,6 +47,7 @@ pub use dto::{
     ResidueContactMeasurementDto, ResidueContactQuery, SearchResultWithBitmap,
     SequenceLookupRecordDto, StoredEnsemble3D, TaxonCountDto, VaultOverviewDto, VaultSectionDto,
 };
+pub use pvault_3d::compute_spatial_conservation_hse_and_sap;
 pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 
 pub use p3d_join_cache::{

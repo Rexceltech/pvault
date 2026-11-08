@@ -401,12 +401,7 @@ pub struct SequenceLookupRecordDto {
     pub matched_motifs: Vec<crate::prosite::MatchedCatalogMotifDto>,
 }
 
-/// 1-based inclusive coordinate span of a verified PROSITE motif match.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MotifSpanDto {
-    pub start_pos: u16,
-    pub end_pos: u16,
-}
+pub use pvault_core::prosite::MotifSpanDto;
 
 /// Sample hit summary inside a PROSITE motif search response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

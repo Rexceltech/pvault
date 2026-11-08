@@ -1,6 +1,6 @@
 //! Pass 3A exact-member 5-bit PROSITE motif and biophysics evaluators (`pvault_query::dsl::eval::fused::motif_eval`).
 
-use crate::prosite::PrositePattern;
+use crate::prosite::{PrositePattern, PrositeQueryExt};
 use bytes::Bytes;
 use pvault_core::biophysics::CompiledBiophysPredicate;
 use pvault_core::packed::packed_5bit_byte_len;

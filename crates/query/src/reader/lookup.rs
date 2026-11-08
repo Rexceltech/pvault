@@ -12,9 +12,9 @@ use pvault_core::blosum::decode_sub_rank;
 use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len};
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    CentroidPos, ClusterBiophysZone, ClusterId, ClusterMemberRole, DeltaOp, FamilyId, MemberPos,
-    Percentage, RawSeqBiophys, RawSyncmerShardMeta, Residue, ResidueSpan, SYNCMER_SHARD_CLUSTERS,
-    SeqId, SequenceDelta, SubRank, TaxId,
+    CentroidPos, ClusterBiophysZone, ClusterId, ClusterMemberRole, FamilyId, MemberPos, Percentage,
+    RawSeqBiophys, RawSyncmerShardMeta, Residue, ResidueSpan, SYNCMER_SHARD_CLUSTERS, SeqId,
+    SubRank, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::format::PinnedIndexView;
@@ -1213,51 +1213,7 @@ fn decode_lookup_record<S: VaultStorage>(
     })
 }
 
-/// Projects a member `SequenceDelta` onto `0..centroid.len()` column states (`Option<Residue>`)
-/// and per-column insertion lengths (`u16`) in $O(|\text{ops}|)$ time.
-pub fn project_delta_columns(
-    centroid: &[Residue],
-    delta: &SequenceDelta,
-    col_residues: &mut [Option<Residue>],
-    col_ins_len: &mut [u16],
-) {
-    col_residues.fill(None);
-    col_ins_len.fill(0);
-    let c_len = centroid.len();
-    let mut c_pos = usize::from(delta.start_pos.0);
-
-    for op in &delta.ops {
-        match op {
-            DeltaOp::Match { len } => {
-                let n = usize::from(len.get());
-                let end = (c_pos + n).min(c_len);
-                for col in c_pos..end {
-                    col_residues[col] = Some(centroid[col]);
-                }
-                c_pos = c_pos.saturating_add(n);
-            }
-            DeltaOp::Substitute { ranks } => {
-                for &rank in ranks {
-                    if c_pos < c_len {
-                        col_residues[c_pos] = Some(decode_sub_rank(centroid[c_pos], rank));
-                    }
-                    c_pos = c_pos.saturating_add(1);
-                }
-            }
-            DeltaOp::Delete { len } => {
-                let n = usize::from(len.get());
-                c_pos = c_pos.saturating_add(n);
-            }
-            DeltaOp::Insert { residues } => {
-                if c_len > 0 {
-                    let target_col = c_pos.saturating_sub(1).min(c_len - 1);
-                    let ins_n = u16::try_from(residues.len()).unwrap_or(u16::MAX);
-                    col_ins_len[target_col] = col_ins_len[target_col].saturating_add(ins_n);
-                }
-            }
-        }
-    }
-}
+pub use pvault_core::delta::project_delta_columns;
 
 #[inline]
 #[must_use]

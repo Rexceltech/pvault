@@ -1,19 +1,18 @@
 //! Compiled `PrositeBranch` & `PrositePattern` evaluation across packed 5-bit & 3Di streams.
 
 use super::{
-    CentroidPos, CompOp, MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN,
+    CentroidPos, MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN,
     MIN_TERMINAL_WINDOW_LEN, MotifCompositionBounds, MotifSpan, MotifSyntaxDialect, NonZeroU16,
-    NumericPredicate, ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ShiftOrAutomaton,
-    SmallClassCodes, State3Di, SyncmerBucketId, TeddyAnchorMasks, TeddyAnchorPair,
-    TerminalAnchorSpec, TerminalMetricKind, TerminalWindowPredicate, TerminusKind,
-    branch_terminal_lower_bounds, compute_branch_composition_bounds, decode_8_residues_swar,
-    decode_8_state3di_swar, detect_motif_dialect, expand_motif_alternations,
-    extract_strict_open_syncmers_3di, extract_strict_open_syncmers_residues,
-    find_teddy_pair_in_residues, packed_5bit_byte_len, packed_8x_5bit_all_below_26,
-    packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq, packed_8x_5bit_lane_eq_mask,
-    packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
-    packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, parse_3di_class,
-    parse_sequence_branch_tokens, parse_token_repetition, unpack_3di_at,
+    ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ShiftOrAutomaton, SmallClassCodes, State3Di,
+    SyncmerBucketId, TeddyAnchorMasks, TeddyAnchorPair, TerminalAnchorSpec, TerminalMetricKind,
+    TerminusKind, branch_terminal_lower_bounds, compute_branch_composition_bounds,
+    decode_8_residues_swar, decode_8_state3di_swar, detect_motif_dialect,
+    expand_motif_alternations, extract_strict_open_syncmers_3di,
+    extract_strict_open_syncmers_residues, find_teddy_pair_in_residues, packed_5bit_byte_len,
+    packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq,
+    packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq,
+    packed_12x_5bit_has_pair_eq, packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask,
+    parse_3di_class, parse_sequence_branch_tokens, parse_token_repetition, unpack_3di_at,
     unpack_packed_window_fixed64, unpack_residue_at,
 };
 
@@ -1321,12 +1320,12 @@ impl PrositePattern {
         &self.strict_syncmer_anchors
     }
 
-    /// Synthesizes sound (`0` false-negative) N- or C-terminal biophysical lower-bound predicates
-    /// (`n_term_gravy(W)`, `n_term_charge(W)`, `c_term_gravy(W)`, `c_term_charge(W)`) implied by
-    /// an N-anchored (`<...` / `^...`) or C-anchored (`...>` / `...$`) amino acid motif at its
-    /// natural clamped window length $W = \text{max\_len.clamp}(8, 64)$ (`INV-TERMINAL-SOA-SOUNDNESS`).
+    /// Synthesizes sound (`0` false-negative) N- or C-terminal biophysical lower-bound tuples
+    /// `(terminus, metric, window_len, min_value)` implied by an N-anchored (`<...` / `^...`)
+    /// or C-anchored (`...>` / `...$`) amino acid motif at its natural clamped window length
+    /// $W = \text{max\_len.clamp}(8, 64)$ (`INV-TERMINAL-SOA-SOUNDNESS`).
     #[must_use]
-    pub fn synthesized_terminal_predicates(&self) -> Vec<TerminalWindowPredicate> {
+    pub fn synthesized_terminal_bounds(&self) -> Vec<(TerminusKind, TerminalMetricKind, u8, f32)> {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "clamped to [MIN_TERMINAL_WINDOW_LEN, MAX_TERMINAL_WINDOW_LEN] (8..=64) which fits in u8"
@@ -1335,16 +1334,17 @@ impl PrositePattern {
             usize::from(MIN_TERMINAL_WINDOW_LEN),
             usize::from(MAX_TERMINAL_WINDOW_LEN),
         ) as u8;
-        self.synthesized_terminal_predicates_for_window(w)
+        self.synthesized_terminal_bounds_for_window(w)
     }
 
-    /// Synthesizes sound (`0` false-negative) N- or C-terminal biophysical lower-bound predicates
-    /// for a specific `window_len` (`8..=64`) implied by this anchored motif (`INV-TERMINAL-SOA-SOUNDNESS`).
+    /// Synthesizes sound (`0` false-negative) N- or C-terminal biophysical lower-bound tuples
+    /// `(terminus, metric, window_len, min_value)` for a specific `window_len` (`8..=64`)
+    /// implied by this anchored motif (`INV-TERMINAL-SOA-SOUNDNESS`).
     #[must_use]
-    pub fn synthesized_terminal_predicates_for_window(
+    pub fn synthesized_terminal_bounds_for_window(
         &self,
         window_len: u8,
-    ) -> Vec<TerminalWindowPredicate> {
+    ) -> Vec<(TerminusKind, TerminalMetricKind, u8, f32)> {
         if self.dialect == MotifSyntaxDialect::Structural3Di
             || !self.anchors.is_anchored()
             || self.branches.is_empty()
@@ -1370,27 +1370,21 @@ impl PrositePattern {
                 continue;
             }
             if min_gravy.is_finite() && min_gravy > -4.45 {
-                out.push(TerminalWindowPredicate {
+                out.push((
                     terminus,
-                    metric: TerminalMetricKind::Gravy,
+                    TerminalMetricKind::Gravy,
                     window_len,
-                    bounds: NumericPredicate::Compare {
-                        op: CompOp::Ge,
-                        val: min_gravy - 1e-4,
-                    },
-                });
+                    min_gravy - 1e-4,
+                ));
             }
             let trivial_charge_floor = -(f32::from(window_len)) + 0.05;
             if min_charge.is_finite() && min_charge > trivial_charge_floor {
-                out.push(TerminalWindowPredicate {
+                out.push((
                     terminus,
-                    metric: TerminalMetricKind::NetChargePh74,
+                    TerminalMetricKind::NetChargePh74,
                     window_len,
-                    bounds: NumericPredicate::Compare {
-                        op: CompOp::Ge,
-                        val: min_charge - 1e-4,
-                    },
-                });
+                    min_charge - 1e-4,
+                ));
             }
         }
         out
@@ -1694,7 +1688,8 @@ pub(super) fn load_partial_5bit_word(tail_bytes: &[u8], rem_lanes: usize) -> u64
 }
 
 #[inline]
-pub(super) fn unpack_packed_window(
+#[must_use]
+pub fn unpack_packed_window(
     packed: &[u8],
     win_start: usize,
     win_len: usize,
@@ -1897,44 +1892,4 @@ pub(super) fn select_teddy_anchor_pair(
         trail_max_suffix: max_s,
         exact_pair_only: total_min_len == 1 && total_max_len == 1 && non_wildcard_count == 1,
     })
-}
-
-/// Exact context-free `SyncmerIndex` prefilter for [`PrositePattern`]
-/// (supporting single-branch and multi-branch `(A|B)` PROSITE and ELM patterns).
-///
-/// Returns `Some(sorted_cluster_indices)` when **every** branch of `pattern` has `>= 1`
-/// strict 7-mer Open Syncmer anchors (`strict_syncmer_anchors`). Returns `None` when any branch requires a full scan.
-#[must_use]
-pub fn query_prosite_candidate_clusters(
-    view: pvault_storage::syncmer_index::SyncmerIndexView<'_>,
-    pattern: &PrositePattern,
-    index: &pvault_storage::format::PinnedIndexView<'_>,
-    candidate_seqs: Option<&roaring::RoaringBitmap>,
-) -> Option<Vec<usize>> {
-    let branches = pattern.branches();
-    if branches.is_empty()
-        || !branches
-            .iter()
-            .all(|b| !b.strict_syncmer_anchors().is_empty())
-    {
-        return None;
-    }
-
-    let mut all_candidates = Vec::new();
-    for branch in branches {
-        let sync_cids = pvault_storage::syncmer_index::query_prosite_strict_anchor_clusters(
-            view,
-            branch.strict_syncmer_anchors(),
-            branch.min_len(),
-            index,
-            candidate_seqs,
-        )?;
-        all_candidates.extend(sync_cids);
-    }
-
-    if branches.len() > 1 {
-        all_candidates.sort_unstable();
-        all_candidates.dedup();
-    }
-    Some(all_candidates)
 }

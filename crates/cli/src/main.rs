@@ -474,8 +474,12 @@ pub(crate) struct EvaluateConstructArgs {
     /// Path to the `.pvault` file
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
-    #[command(flatten)]
-    pub(crate) target: CliClusterTarget,
+    /// Optional 0-based Cluster ID (`0..total_clusters`; auto-discovered when `--construct-seq` is provided)
+    #[arg(short, long, conflicts_with = "family")]
+    pub(crate) cluster_id: Option<u32>,
+    /// Optional Pfam family accession (`PF00001` or versioned `PF00001.25`)
+    #[arg(short, long, conflicts_with = "cluster_id")]
+    pub(crate) family: Option<String>,
     /// Optional single candidate construct sequence for violation & `Delta E` fitness evaluation
     #[arg(long)]
     pub(crate) construct_seq: Option<String>,

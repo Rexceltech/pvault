@@ -2184,3 +2184,427 @@ pub fn eval_construct_topology_packed(
         longest_idr: idr_state.max_idr_len,
     }
 }
+
+/// Closed 4-variant classification for 1-based closed `[start_pos, end_pos]` construct topology spans
+/// (`size_of::<Option<TopologySpanKind>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologySpanKind {
+    TransmembraneHelix = 1,
+    SignalPeptide = 2,
+    CoiledCoil = 3,
+    LowComplexityIdr = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<TopologySpanKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopologySpanKind>>() == 1);
+
+/// 1-based closed residue interval `[start_pos, end_pos]` merged across adjacent or overlapping
+/// windows of the same [`TopologySpanKind`].
+#[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TopologySpanDto {
+    pub kind: TopologySpanKind,
+    pub start_pos: u16,
+    pub end_pos: u16,
+    pub peak_score: f32,
+}
+
+/// Closed 2-variant isoelectric precipitation risk classification around physiological/lysis buffer pH 7.4
+/// (`size_of::<Option<IsoelectricRiskTier>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
+#[repr(u8)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IsoelectricRiskTier {
+    #[default]
+    Safe = 1,
+    CytosolicDeadZone = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<IsoelectricRiskTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<IsoelectricRiskTier>>() == 1);
+
+impl IsoelectricRiskTier {
+    /// Flags `CytosolicDeadZone` when `pi` falls inside `[6.90, 7.90]` ($\pm 0.5\text{ pH}$ units of pH 7.4).
+    #[inline]
+    #[must_use]
+    pub fn from_pi(pi: f32) -> Self {
+        if (6.90..=7.90).contains(&pi) {
+            Self::CytosolicDeadZone
+        } else {
+            Self::Safe
+        }
+    }
+}
+
+/// Deterministic 1-click soluble folded-core crop recommendation and construct topology span audit.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SolubleCoreCropDto {
+    pub recommended_start_pos: u16,
+    pub recommended_end_pos: u16,
+    pub crop_applied: bool,
+    pub trimmed_n_term_residues: u16,
+    pub trimmed_c_term_residues: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_peptide_cleavage_pos: Option<u8>,
+    pub isoelectric_risk: IsoelectricRiskTier,
+    pub topology_spans: Vec<TopologySpanDto>,
+    pub rationale: Vec<String>,
+}
+
+fn push_or_merge_topology_span(
+    spans: &mut Vec<TopologySpanDto>,
+    kind: TopologySpanKind,
+    start_pos: u16,
+    end_pos: u16,
+    score: f32,
+) {
+    if let Some(last) = spans.iter_mut().rev().find(|s| s.kind == kind)
+        && start_pos <= last.end_pos.saturating_add(1)
+    {
+        last.end_pos = last.end_pos.max(end_pos);
+        if score > last.peak_score {
+            last.peak_score = score;
+        }
+        return;
+    }
+    spans.push(TopologySpanDto {
+        kind,
+        start_pos,
+        end_pos,
+        peak_score: score,
+    });
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Sequence lengths are bounded to <= u16::MAX and window scores fit in f32"
+)]
+fn append_tm_topology_spans(
+    residues: &[Residue],
+    mature_start: usize,
+    seq_len: usize,
+    spans: &mut Vec<TopologySpanDto>,
+) {
+    if seq_len.saturating_sub(mature_start) < KYTE_DOOLITTLE_TM_WINDOW {
+        return;
+    }
+    let mut kd_sum = 0i32;
+    for &r in &residues[mature_start..mature_start + KYTE_DOOLITTLE_TM_WINDOW] {
+        kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(r.as_u8() & 0x1F)]);
+    }
+    if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
+        push_or_merge_topology_span(
+            spans,
+            TopologySpanKind::TransmembraneHelix,
+            (mature_start + 1) as u16,
+            (mature_start + KYTE_DOOLITTLE_TM_WINDOW) as u16,
+            ((kd_sum as f32) / 190.0 * 100.0).round() / 100.0,
+        );
+    }
+    for i in (mature_start + KYTE_DOOLITTLE_TM_WINDOW)..seq_len {
+        let out_r = residues[i - KYTE_DOOLITTLE_TM_WINDOW];
+        let in_r = residues[i];
+        kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(in_r.as_u8() & 0x1F)])
+            - i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(out_r.as_u8() & 0x1F)]);
+        if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
+            push_or_merge_topology_span(
+                spans,
+                TopologySpanKind::TransmembraneHelix,
+                (i + 2 - KYTE_DOOLITTLE_TM_WINDOW) as u16,
+                (i + 1) as u16,
+                ((kd_sum as f32) / 190.0 * 100.0).round() / 100.0,
+            );
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence lengths are bounded to <= u16::MAX"
+)]
+fn append_coiled_coil_topology_spans(
+    residues: &[Residue],
+    seq_len: usize,
+    spans: &mut Vec<TopologySpanDto>,
+) {
+    if seq_len < COILED_COIL_WINDOW {
+        return;
+    }
+    let mut ring = [0u8; COILED_COIL_WINDOW];
+    let mut ring_pos = 0usize;
+    let mut pos_mod7 = 0usize;
+    let mut win_len = 0usize;
+    let mut phase_sum = [0i16; 7];
+    for (idx, &r) in residues[..seq_len].iter().enumerate() {
+        let code = r.as_u8() & 0x1F;
+        let in_rot = &LUPAS_MTIDK_PHASE_LUT[usize::from(code)][pos_mod7];
+        if win_len < COILED_COIL_WINDOW {
+            ring[ring_pos] = code;
+            for (slot, &v) in phase_sum.iter_mut().zip(in_rot.iter()) {
+                *slot += i16::from(v);
+            }
+            ring_pos += 1;
+            win_len += 1;
+            if ring_pos == COILED_COIL_WINDOW {
+                ring_pos = 0;
+            }
+        } else {
+            let out_code = ring[ring_pos];
+            let out_rot = &LUPAS_MTIDK_PHASE_LUT[usize::from(out_code)][pos_mod7];
+            ring[ring_pos] = code;
+            for ((slot, &in_v), &out_v) in
+                phase_sum.iter_mut().zip(in_rot.iter()).zip(out_rot.iter())
+            {
+                *slot += i16::from(in_v) - i16::from(out_v);
+            }
+            ring_pos += 1;
+            if ring_pos == COILED_COIL_WINDOW {
+                ring_pos = 0;
+            }
+        }
+        pos_mod7 = if pos_mod7 == 6 { 0 } else { pos_mod7 + 1 };
+        if win_len == COILED_COIL_WINDOW {
+            let max_p = phase_sum.into_iter().max().unwrap_or(0);
+            if max_p >= COILED_COIL_28_THRESHOLD {
+                push_or_merge_topology_span(
+                    spans,
+                    TopologySpanKind::CoiledCoil,
+                    (idx + 2 - COILED_COIL_WINDOW) as u16,
+                    (idx + 1) as u16,
+                    f32::from(max_p),
+                );
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Sequence lengths are bounded to <= u16::MAX and entropy fits in f32"
+)]
+fn append_seg_idr_topology_spans(
+    residues: &[Residue],
+    mature_start: usize,
+    seq_len: usize,
+    spans: &mut Vec<TopologySpanDto>,
+) {
+    if seq_len.saturating_sub(mature_start) < SEG_IDR_WINDOW {
+        return;
+    }
+    let mut counts = [0u8; 32];
+    let mut sum_q10 = 0i32;
+    for &r in &residues[mature_start..mature_start + SEG_IDR_WINDOW] {
+        let idx = usize::from(r.as_u8() & 0x1F);
+        let c = usize::from(counts[idx]).min(SEG_IDR_WINDOW);
+        sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c]);
+        counts[idx] += 1;
+    }
+    if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
+        let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
+        push_or_merge_topology_span(
+            spans,
+            TopologySpanKind::LowComplexityIdr,
+            (mature_start + 1) as u16,
+            (mature_start + SEG_IDR_WINDOW) as u16,
+            (h_bits * 100.0).round() / 100.0,
+        );
+    }
+    for i in (mature_start + SEG_IDR_WINDOW)..seq_len {
+        let out_idx = usize::from(residues[i - SEG_IDR_WINDOW].as_u8() & 0x1F);
+        let in_idx = usize::from(residues[i].as_u8() & 0x1F);
+        if out_idx != in_idx {
+            let c_out = usize::from(counts[out_idx]);
+            counts[out_idx] = counts[out_idx].saturating_sub(1);
+            sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
+            let c_in = usize::from(counts[in_idx]).min(SEG_IDR_WINDOW);
+            sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
+            counts[in_idx] += 1;
+        }
+        if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
+            let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
+            push_or_merge_topology_span(
+                spans,
+                TopologySpanKind::LowComplexityIdr,
+                (i + 2 - SEG_IDR_WINDOW) as u16,
+                (i + 1) as u16,
+                (h_bits * 100.0).round() / 100.0,
+            );
+        }
+    }
+}
+
+fn collect_construct_topology_spans(residues: &[Residue], sp_end: u8) -> Vec<TopologySpanDto> {
+    let mut spans = Vec::new();
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    if sp_end > 0 {
+        spans.push(TopologySpanDto {
+            kind: TopologySpanKind::SignalPeptide,
+            start_pos: 1,
+            end_pos: u16::from(sp_end),
+            peak_score: f32::from(sp_end),
+        });
+    }
+    let mature_start = usize::from(sp_end).min(seq_len);
+    append_tm_topology_spans(residues, mature_start, seq_len, &mut spans);
+    append_coiled_coil_topology_spans(residues, seq_len, &mut spans);
+    append_seg_idr_topology_spans(residues, mature_start, seq_len, &mut spans);
+    spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
+    spans
+}
+
+fn apply_terminal_core_trims(
+    topology_spans: &[TopologySpanDto],
+    start_pos: &mut u16,
+    end_pos: &mut u16,
+    rationale: &mut Vec<String>,
+) {
+    const MIN_FOLDED_CORE_LEN: u16 = 30;
+    const TERMINAL_TRIM_REACH: u16 = 15;
+
+    while let Some(span) = topology_spans.iter().find(|s| {
+        matches!(
+            s.kind,
+            TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
+        ) && s.start_pos <= start_pos.saturating_add(TERMINAL_TRIM_REACH)
+            && s.end_pos >= *start_pos
+    }) {
+        let cand_start = span.end_pos.saturating_add(1);
+        if end_pos.saturating_sub(cand_start).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
+            let label = match span.kind {
+                TopologySpanKind::LowComplexityIdr => "N-terminal low-complexity IDR tail",
+                TopologySpanKind::TransmembraneHelix => "N-terminal transmembrane anchor",
+                _ => "N-terminal segment",
+            };
+            rationale.push(format!(
+                "Trimmed {label} (aa {}..{})",
+                (*start_pos).max(span.start_pos),
+                span.end_pos
+            ));
+            *start_pos = cand_start;
+        } else {
+            break;
+        }
+    }
+
+    while let Some(span) = topology_spans.iter().rev().find(|s| {
+        matches!(
+            s.kind,
+            TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
+        ) && s.end_pos.saturating_add(TERMINAL_TRIM_REACH) >= *end_pos
+            && s.start_pos <= *end_pos
+            && s.start_pos > *start_pos
+    }) {
+        let cand_end = span.start_pos.saturating_sub(1);
+        if cand_end.saturating_sub(*start_pos).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
+            let label = match span.kind {
+                TopologySpanKind::LowComplexityIdr => "C-terminal low-complexity IDR tail",
+                TopologySpanKind::TransmembraneHelix => "C-terminal transmembrane anchor",
+                _ => "C-terminal segment",
+            };
+            rationale.push(format!(
+                "Trimmed {label} (aa {}..{})",
+                span.start_pos,
+                (*end_pos).min(span.end_pos)
+            ));
+            *end_pos = cand_end;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
+/// topology span intervals, and pH 7.4 isoelectric dead-zone risk for an unpacked `residues` slice.
+///
+/// Reuses `signal_peptide_cleavage_pos` (`INV-SP-VON-HEIJNE-AXA-1`), `KYTE_DOOLITTLE_TENTHS_32`,
+/// `LUPAS_MTIDK_PHASE_LUT`, and `SEG20_ENTROPY_DELTA_Q10` (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence length is clamped to u16::MAX"
+)]
+pub fn compute_soluble_core_crop(residues: &[Residue]) -> SolubleCoreCropDto {
+    const MIN_FOLDED_CORE_LEN: u16 = 30;
+
+    let seq_len = residues.len().min(usize::from(u16::MAX)) as u16;
+    if seq_len == 0 {
+        return SolubleCoreCropDto {
+            recommended_start_pos: 0,
+            recommended_end_pos: 0,
+            crop_applied: false,
+            trimmed_n_term_residues: 0,
+            trimmed_c_term_residues: 0,
+            signal_peptide_cleavage_pos: None,
+            isoelectric_risk: IsoelectricRiskTier::Safe,
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+        };
+    }
+
+    let comp = AaComposition::from_residues(residues);
+    let pi = comp.isoelectric_point();
+    let isoelectric_risk = IsoelectricRiskTier::from_pi(pi);
+    let sp_cleave = signal_peptide_cleavage_pos(residues);
+    let sp_end = sp_cleave.unwrap_or(0);
+    let topology_spans = collect_construct_topology_spans(residues, sp_end);
+
+    let mut start_pos: u16 = 1;
+    let mut end_pos: u16 = seq_len;
+    let mut rationale = Vec::new();
+
+    if sp_end > 0 {
+        let cand_start = u16::from(sp_end).saturating_add(1);
+        if end_pos.saturating_sub(cand_start).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
+            start_pos = cand_start;
+            rationale.push(format!(
+                "Trimmed N-terminal secretory signal peptide (aa 1..{sp_end})"
+            ));
+        }
+    }
+
+    apply_terminal_core_trims(
+        &topology_spans,
+        &mut start_pos,
+        &mut end_pos,
+        &mut rationale,
+    );
+
+    if isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
+        rationale.push(format!(
+            "Isoelectric point pI={pi:.2} falls inside cytosolic pH 7.4 dead-zone [6.90, 7.90]; consider solubility tag or buffer pH shift"
+        ));
+    }
+
+    let trimmed_n = start_pos.saturating_sub(1);
+    let trimmed_c = seq_len.saturating_sub(end_pos);
+    let crop_applied = trimmed_n > 0 || trimmed_c > 0;
+
+    SolubleCoreCropDto {
+        recommended_start_pos: start_pos,
+        recommended_end_pos: end_pos,
+        crop_applied,
+        trimmed_n_term_residues: trimmed_n,
+        trimmed_c_term_residues: trimmed_c,
+        signal_peptide_cleavage_pos: sp_cleave,
+        isoelectric_risk,
+        topology_spans,
+        rationale,
+    }
+}

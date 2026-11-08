@@ -22,9 +22,12 @@ pub use crate::constellation::{
 };
 
 pub use crate::hse::{
-    HotspotQuadrant, HotspotQuadrantCounts, HotspotResidueDto, MAX_REPORTED_HOTSPOTS,
-    ResidueSpatialHotspot, SpatialConservationSummaryDto, SpatialConservationTier,
+    CysRedoxState, DisulfideCysPairDto, ExposedFreeCysDto, HotspotQuadrant, HotspotQuadrantCounts,
+    HotspotResidueDto, MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS,
+    ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX,
+    SpatialConservationSummaryDto, SpatialConservationTier, SurfaceAggregationPatchDto,
     compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
+    compute_spatial_conservation_hse_and_sap,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,

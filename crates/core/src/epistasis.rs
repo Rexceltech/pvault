@@ -1,0 +1,2252 @@
+//! Pure-Rust Zero-Shot Epistatic DMS, 3D Contact-Gated & APC-Corrected Co-Evolution,
+//! and `PVEP` Binary Wire Codec (`pvault_core::epistasis`).
+//!
+//! Enforces:
+//! - `INV-EPISTASIS-1024-CONTACT-APC-1`: 1,024-row (`[u64; 16]`) bitmasks with 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$
+//!   contact gating (`EpistasisGatingMode::Contact3dGated`) or column-pair APC background subtraction
+//!   (`EpistasisGatingMode::ApcBackgroundCorrected`).
+//! - `INV-MUTATED-SITES-RANKED-512`: Evaluates up to `512` mutated positions per construct, ranking by
+//!   descending $|\Delta E_{\text{indep}}|$ when $> 512$.
+//! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `1`).
+
+use crate::delta::project_delta_columns;
+use crate::search::align_query_to_centroid;
+use crate::types::{CentroidPos, ClusterId, Residue};
+use serde::{Deserialize, Serialize};
+
+/// Binary wire magic for [`HoistedClusterEpistasisTable`] (`"PVEP"`, `INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_MAGIC_EPISTASIS: [u8; 4] = *b"PVEP";
+
+/// Binary wire format version (`1`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_VERSION_EPISTASIS: u8 = 1;
+
+/// Fixed byte length of the `PVEP` binary wire header (`40 bytes`, naturally 8-byte aligned).
+pub const PVEP_HEADER_BYTES: usize = 40;
+
+/// Maximum number of cluster member rows sampled into a [`HoistedClusterEpistasisTable`] (`INV-EPISTASIS-1024-CONTACT-APC-1`).
+pub const MAX_EPISTASIS_SAMPLED_ROWS: usize = 1024;
+
+/// Number of `u64` words per [`SampledRowBitmask`] (`1024 / 64 = 16`).
+pub const SAMPLED_ROW_BITMASK_WORDS: usize = MAX_EPISTASIS_SAMPLED_ROWS / 64;
+
+/// Non-gap column bitmask slot index inside `[SampledRowBitmask; 21]` (`0..20` = canonical amino acids).
+pub const NON_GAP_BITMASK_SLOT: usize = 20;
+
+/// Maximum number of mutated positions evaluated for pairwise epistasis in a single construct (`INV-MUTATED-SITES-RANKED-512`).
+pub const MAX_CONSTRUCT_MUTATED_SITES: usize = 512;
+
+/// Default 3D $C_\alpha - C_\alpha$ spatial contact cutoff in Ångströms for [`EpistasisGatingMode::Contact3dGated`].
+pub const DEFAULT_EPISTASIS_CONTACT_CUTOFF_A: f32 = 12.0;
+
+/// Minimum sequence separation $|i - j| \ge 3$ for 3D contact-gated epistasis.
+pub const MIN_EPISTASIS_SEQ_SEP: usize = 3;
+
+/// Maximum number of candidate construct sequences evaluated in a single hoisted batch call (`RM-43`).
+pub const MAX_CONSTRUCT_BATCH_SIZE: usize = 128;
+
+/// Maximum candidate construct amino-acid length (`RM-43`).
+pub const MAX_CONSTRUCT_SEQ_LEN: usize = 4096;
+
+/// Maximum column span width $W = \text{col\_end} - \text{col\_start} + 1$ for windowed saturation mutagenesis (`RM-43`).
+pub const MAX_DMS_WINDOW_COLS: u16 = 64;
+
+/// Default inline top-$K$ cap for stabilizing single and double DMS mutants (`RM-43`).
+pub const DEFAULT_DMS_TOP_K: usize = 16;
+
+/// Smooth coverage damping pseudocount ($\kappa = 10.0$) applied to raw non-gap Mutual Information
+/// $w_{ij} = N_{ij} / (N_{ij} + \kappa)$ prior to Dunn et al. (2008) Average Product Correction (`RM-51`).
+pub const MI_COVERAGE_DAMPING_KAPPA: f64 = 10.0;
+
+/// Symmetric Bayesian Dirichlet total pseudocount concentration ($\lambda = 1.0$) for
+/// pairwise epistatic construct fitness scoring (`RM-52`).
+pub const EPISTASIS_DIRICHLET_LAMBDA: f32 = 1.0;
+
+/// Fixed 1,024-bit row bitmask over up to 1,024 sampled homolog sequences (`128 bytes`, `INV-EPISTASIS-1024-CONTACT-APC-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SampledRowBitmask(pub [u64; SAMPLED_ROW_BITMASK_WORDS]);
+
+impl SampledRowBitmask {
+    #[inline]
+    pub fn set(&mut self, row_idx: usize) {
+        let word = row_idx >> 6;
+        let bit = row_idx & 63;
+        if let Some(slot) = self.0.get_mut(word) {
+            *slot |= 1u64 << bit;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        let w = &self.0;
+        (w[0]
+            | w[1]
+            | w[2]
+            | w[3]
+            | w[4]
+            | w[5]
+            | w[6]
+            | w[7]
+            | w[8]
+            | w[9]
+            | w[10]
+            | w[11]
+            | w[12]
+            | w[13]
+            | w[14]
+            | w[15])
+            == 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn and_popcnt(self, other: Self) -> u32 {
+        let a = &self.0;
+        let b = &other.0;
+        (a[0] & b[0]).count_ones()
+            + (a[1] & b[1]).count_ones()
+            + (a[2] & b[2]).count_ones()
+            + (a[3] & b[3]).count_ones()
+            + (a[4] & b[4]).count_ones()
+            + (a[5] & b[5]).count_ones()
+            + (a[6] & b[6]).count_ones()
+            + (a[7] & b[7]).count_ones()
+            + (a[8] & b[8]).count_ones()
+            + (a[9] & b[9]).count_ones()
+            + (a[10] & b[10]).count_ones()
+            + (a[11] & b[11]).count_ones()
+            + (a[12] & b[12]).count_ones()
+            + (a[13] & b[13]).count_ones()
+            + (a[14] & b[14]).count_ones()
+            + (a[15] & b[15]).count_ones()
+    }
+}
+
+/// Pairwise epistasis noise-suppression mode (`1 byte`, non-zero niche, `INV-EPISTASIS-1024-CONTACT-APC-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EpistasisGatingMode {
+    /// 3D structure available: pairwise $J_{ij}$ restricted to spatial contacts ($d(C_{\alpha,i}, C_{\alpha,j}) \le 12.0\text{ \AA}$, $|i - j| \ge 3$).
+    Contact3dGated = 1,
+    /// Sequence-only fallback: pairwise $J_{ij}$ background-subtracted via column-pair APC marginals.
+    ApcBackgroundCorrected = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<EpistasisGatingMode>>() == 1);
+
+impl EpistasisGatingMode {
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Contact3dGated),
+            2 => Some(Self::ApcBackgroundCorrected),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Contact3dGated => "contact_3d_gated",
+            Self::ApcBackgroundCorrected => "apc_background_corrected",
+        }
+    }
+}
+
+/// Compact CSR adjacency list of 3D-contacting centroid columns ($C_\alpha - C_\alpha \le \text{cutoff}$, $|i - j| \ge 3$).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HoistedColumn3dContacts {
+    /// CSR row offsets of length `centroid_len + 1`.
+    pub offsets: Vec<u32>,
+    /// Sorted neighbor column indices `0..centroid_len`.
+    pub neighbors: Vec<u16>,
+    /// $C_\alpha - C_\alpha$ cutoff in Ångströms (default `12.0`).
+    pub cutoff_angstroms: f32,
+}
+
+impl HoistedColumn3dContacts {
+    /// Builds a symmetric 3D contact CSR from per-column `(x, y, z)` $C_\alpha$ coordinates (`None` for unmodeled columns).
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Centroid column count L <= 65535 and CSR neighbor count fit in u16/u32"
+    )]
+    pub fn from_ca_coords(ca_coords: &[Option<[f32; 3]>], cutoff_angstroms: f32) -> Self {
+        let c_len = ca_coords.len();
+        let cutoff_sq = cutoff_angstroms * cutoff_angstroms;
+        let mut adj: Vec<Vec<u16>> = vec![Vec::new(); c_len];
+        for i in 0..c_len {
+            let Some(ci) = ca_coords[i] else {
+                continue;
+            };
+            for (j, maybe_cj) in ca_coords.iter().enumerate().skip(i + MIN_EPISTASIS_SEQ_SEP) {
+                let Some(cj) = *maybe_cj else {
+                    continue;
+                };
+                let dx = ci[0] - cj[0];
+                let dy = ci[1] - cj[1];
+                let dz = ci[2] - cj[2];
+                let d2 = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
+                if d2 <= cutoff_sq {
+                    adj[i].push(j as u16);
+                    adj[j].push(i as u16);
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(c_len + 1);
+        let mut neighbors = Vec::new();
+        offsets.push(0);
+        for row in &mut adj {
+            row.sort_unstable();
+            neighbors.extend_from_slice(row);
+            offsets.push(neighbors.len() as u32);
+        }
+        Self {
+            offsets,
+            neighbors,
+            cutoff_angstroms,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn are_contacting(&self, col_a: usize, col_b: usize) -> bool {
+        if col_a.abs_diff(col_b) < MIN_EPISTASIS_SEQ_SEP {
+            return false;
+        }
+        let Some(&start) = self.offsets.get(col_a) else {
+            return false;
+        };
+        let Some(&end) = self.offsets.get(col_a + 1) else {
+            return false;
+        };
+        let (s, e) = (start as usize, end as usize);
+        if s >= e || e > self.neighbors.len() {
+            return false;
+        }
+        let Ok(target) = u16::try_from(col_b) else {
+            return false;
+        };
+        self.neighbors[s..e].binary_search(&target).is_ok()
+    }
+}
+
+/// Zero-shot mutational effect classification (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationalEffectClass {
+    /// $\Delta E < -1.0$: evolutionary constraint violation / predicted destabilizing.
+    Destabilizing = 1,
+    /// $-1.0 \le \Delta E \le +0.5$: tolerated / nearly neutral polymorphism.
+    NearlyNeutral = 2,
+    /// $\Delta E > +0.5$: reversion toward clade consensus / predicted beneficial.
+    Beneficial = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MutationalEffectClass>>() == 1);
+
+impl MutationalEffectClass {
+    #[inline]
+    #[must_use]
+    pub fn from_delta_e(delta_e: f32) -> Self {
+        if delta_e < -1.0 {
+            Self::Destabilizing
+        } else if delta_e > 0.5 {
+            Self::Beneficial
+        } else {
+            Self::NearlyNeutral
+        }
+    }
+}
+
+/// Cohesive zero-shot epistatic construct fitness summary (`16 bytes`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConstructFitnessSummary {
+    pub mutated_positions: u16,
+    pub delta_e_indep: f32,
+    pub delta_e_epistatic: f32,
+    pub delta_e_total: f32,
+    pub effect_class: MutationalEffectClass,
+}
+
+impl Default for ConstructFitnessSummary {
+    fn default() -> Self {
+        Self {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: MutationalEffectClass::NearlyNeutral,
+        }
+    }
+}
+
+/// Ranked candidate construct entry in a hoisted batch leaderboard (`RM-43`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConstructBatchRankEntry {
+    pub rank: u16,
+    pub construct_idx: u16,
+    pub construct_label: String,
+    pub mutated_sites: u16,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_penalty: f32,
+    pub ultraconserved_violations: u16,
+    pub effect_class: MutationalEffectClass,
+    pub top_defect: String,
+}
+
+/// Ranked single-point substitution entry in a windowed in-silico DMS scan (`RM-43`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DmsSingleMutantEntry {
+    pub rank: u16,
+    pub col: u16,
+    pub wt_aa: char,
+    pub mut_aa: char,
+    pub mutation_code: String,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_penalty: f32,
+    pub ultraconserved: bool,
+}
+
+/// Ranked epistatically coupled double-mutant entry in a windowed in-silico DMS scan (`RM-43`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DmsDoubleMutantEntry {
+    pub rank: u16,
+    pub col_i: u16,
+    pub wt_i: char,
+    pub mut_i: char,
+    pub col_j: u16,
+    pub wt_j: char,
+    pub mut_j: char,
+    pub mutation_code: String,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_synergy: f32,
+    pub mutual_info_apc_bits: f32,
+}
+
+/// Windowed in-silico saturation mutagenesis report over `[col_start, col_end]` (`RM-43`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowedDmsReport {
+    pub col_start: u16,
+    pub col_end: u16,
+    pub window_cols: u16,
+    pub evaluated_single_mutants: u32,
+    pub evaluated_double_mutants: u32,
+    pub mutable_columns_count: u16,
+    pub locked_columns_count: u16,
+    pub locked_columns_hex: String,
+    pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    pub top_double_mutants: Vec<DmsDoubleMutantEntry>,
+}
+
+/// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)`.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnEpistasisCoupling {
+    pub col_i: CentroidPos,
+    pub col_j: CentroidPos,
+    pub raw_mi_bits: f32,
+    pub mi_apc_bits: f32,
+    pub distance_angstroms: Option<f32>,
+}
+
+/// Co-evolutionary epistasis report ($MI_{ij}^{\text{APC}}$) for a cluster or clade.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnEpistasisReport {
+    pub cluster_id: ClusterId,
+    pub evaluated_seqs: u32,
+    pub active_columns: u16,
+    pub top_couplings: Vec<ColumnEpistasisCoupling>,
+}
+
+/// Unified request parameters for evaluating a single construct, a batch of candidate
+/// constructs, and/or a windowed in-silico DMS scan against a [`HoistedClusterEpistasisTable`].
+#[derive(Clone, Debug, Default)]
+pub struct HoistedConstructSuiteRequest<'a> {
+    pub base_residues: Option<&'a [Residue]>,
+    pub include_single_fitness: bool,
+    pub batch_construct_seqs: Option<&'a [String]>,
+    pub dms_span_1idx: Option<[u16; 2]>,
+    pub dms_top_k: usize,
+}
+
+/// Cohesive evaluation report produced by [`HoistedClusterEpistasisTable::evaluate_suite`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HoistedConstructSuiteReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub construct_fitness: Option<ConstructFitnessSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_evaluated_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dms_window: Option<WindowedDmsReport>,
+}
+
+impl HoistedConstructSuiteReport {
+    /// Truncates `batch_leaderboard` (preserving `batch_evaluated_count`) and
+    /// `dms_window` mutant lists to satisfy inline response byte budgets (`INV-5.1`).
+    pub fn truncate_inline(&mut self, max_leaderboard: usize, max_dms_entries: usize) {
+        if let Some(ref mut lb) = self.batch_leaderboard {
+            lb.truncate(max_leaderboard);
+        }
+        if let Some(ref mut dms) = self.dms_window {
+            dms.top_single_mutants.truncate(max_dms_entries);
+            dms.top_double_mutants.truncate(max_dms_entries);
+        }
+    }
+}
+
+/// Cache-resident hoisted cluster epistasis and conservation lookup table
+/// (`INV-HOIST-TABLE-CACHE-1` / `INV-EPISTASIS-1024-CONTACT-APC-1`).
+///
+/// Pre-transposes up to `1,024` sampled MSA rows into a flat `L × 21` array of [`SampledRowBitmask`]
+/// (`2,688 B` per column = `806.4 KiB` for `L = 300`, fitting inside L2 cache) alongside the
+/// per-column Dirichlet log-odds profile (`dms_delta_e`), `RM-19` ultraconserved column flags,
+/// optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, and APC background marginals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoistedClusterEpistasisTable {
+    pub cluster_id: ClusterId,
+    pub centroid_residues: Vec<Residue>,
+    pub sampled_rows: u16,
+    col_residue_masks: Vec<[SampledRowBitmask; 21]>,
+    pub dms_delta_e: Vec<[f32; 20]>,
+    pub ultraconserved_flags: Vec<bool>,
+    pub dominant_residues: Vec<Residue>,
+    pub epistasis_report: ColumnEpistasisReport,
+    pub gating_mode: EpistasisGatingMode,
+    pub contacts_3d: Option<HoistedColumn3dContacts>,
+    pub col_apc_marginal: Vec<f32>,
+    pub mean_apc_mi: f32,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ProjectedMutatedSite {
+    col_idx: usize,
+    wt_aa: Residue,
+    mut_aa: Residue,
+    indep_delta_e: f32,
+}
+
+#[derive(Clone, Debug)]
+struct MutatedSitesScan {
+    sites: Vec<ProjectedMutatedSite>,
+    total_mutated_positions: u16,
+    delta_e_indep: f32,
+    ultraconserved_violations: u16,
+    worst_single: Option<ProjectedMutatedSite>,
+}
+
+impl HoistedClusterEpistasisTable {
+    /// Constructs a new [`HoistedClusterEpistasisTable`] from precomputed columns, automatically computing
+    /// APC marginals and defaulting to [`EpistasisGatingMode::ApcBackgroundCorrected`] until 3D contacts
+    /// are attached via [`Self::with_contacts_3d`].
+    #[must_use]
+    pub fn new(
+        centroid_residues: Vec<Residue>,
+        sampled_rows: u16,
+        col_residue_masks: Vec<[SampledRowBitmask; 21]>,
+        dms_delta_e: Vec<[f32; 20]>,
+        ultraconserved_flags: Vec<bool>,
+        dominant_residues: Vec<Residue>,
+        epistasis_report: ColumnEpistasisReport,
+    ) -> Self {
+        let cluster_id = epistasis_report.cluster_id;
+        let (col_apc_marginal, mean_apc_mi) =
+            compute_apc_marginals_from_bitmasks(&col_residue_masks);
+        Self {
+            cluster_id,
+            centroid_residues,
+            sampled_rows,
+            col_residue_masks,
+            dms_delta_e,
+            ultraconserved_flags,
+            dominant_residues,
+            epistasis_report,
+            gating_mode: EpistasisGatingMode::ApcBackgroundCorrected,
+            contacts_3d: None,
+            col_apc_marginal,
+            mean_apc_mi,
+        }
+    }
+
+    /// Attaches an optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, upgrading
+    /// `gating_mode` to [`EpistasisGatingMode::Contact3dGated`] when contact edges are present.
+    #[must_use]
+    pub fn with_contacts_3d(mut self, contacts_3d: Option<HoistedColumn3dContacts>) -> Self {
+        self.gating_mode = if contacts_3d
+            .as_ref()
+            .is_some_and(|c| !c.neighbors.is_empty())
+        {
+            EpistasisGatingMode::Contact3dGated
+        } else {
+            EpistasisGatingMode::ApcBackgroundCorrected
+        };
+        self.contacts_3d = contacts_3d;
+        self
+    }
+
+    /// Returns a slice over the internal `L × 21` [`SampledRowBitmask`] table.
+    #[inline]
+    #[must_use]
+    pub fn column_residue_masks(&self) -> &[[SampledRowBitmask; 21]] {
+        &self.col_residue_masks
+    }
+
+    /// Returns the `SampledRowBitmask` at `(col_idx, slot)` (`0..20` canonical amino acids, `20` = non-gap mask).
+    #[inline]
+    #[must_use]
+    pub fn column_bitmask(&self, col_idx: usize, slot: usize) -> SampledRowBitmask {
+        self.col_residue_masks
+            .get(col_idx)
+            .and_then(|arr| arr.get(slot))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Total byte footprint of the hoisted `L × 21` bitmask table (`2,688 B` per column).
+    #[inline]
+    #[must_use]
+    pub const fn bitmask_table_bytes(&self) -> usize {
+        self.col_residue_masks.len() * core::mem::size_of::<[SampledRowBitmask; 21]>()
+    }
+
+    /// Returns `true` if `col_a` and `col_b` are spatially coupled under [`EpistasisGatingMode::Contact3dGated`],
+    /// or `true` for all distinct pairs when [`EpistasisGatingMode::ApcBackgroundCorrected`] is active.
+    #[inline]
+    #[must_use]
+    pub fn are_columns_coupled_3d(&self, col_a: usize, col_b: usize) -> bool {
+        if col_a == col_b {
+            return false;
+        }
+        match (&self.gating_mode, &self.contacts_3d) {
+            (EpistasisGatingMode::Contact3dGated, Some(csr)) => csr.are_contacting(col_a, col_b),
+            _ => true,
+        }
+    }
+
+    /// Projects `construct_residues` onto `self.centroid_residues` via $O(L)$ direct copy when
+    /// lengths match or semi-global dynamic programming (`align_query_to_centroid`) when lengths differ.
+    #[must_use]
+    pub fn project_construct_to_centroid(
+        &self,
+        construct_residues: &[Residue],
+    ) -> Vec<Option<Residue>> {
+        let c_len = self.centroid_residues.len();
+        let mut construct_at_col: Vec<Option<Residue>> = vec![None; c_len];
+        if c_len == 0 || construct_residues.is_empty() {
+            return construct_at_col;
+        }
+        if construct_residues.len() == c_len {
+            for (c, &r) in construct_residues.iter().enumerate() {
+                construct_at_col[c] = Some(r);
+            }
+        } else {
+            let aln = align_query_to_centroid(&self.centroid_residues, construct_residues);
+            let mut ins_dummy = vec![0u16; c_len];
+            project_delta_columns(
+                &self.centroid_residues,
+                &aln.query_to_centroid,
+                &mut construct_at_col,
+                &mut ins_dummy,
+            );
+        }
+        construct_at_col
+    }
+
+    /// Evaluates a single candidate construct against the hoisted table with zero `.pvpack` I/O.
+    #[must_use]
+    pub fn evaluate_construct_residues(
+        &self,
+        construct_residues: &[Residue],
+    ) -> ConstructFitnessSummary {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0 || construct_residues.is_empty() || self.dms_delta_e.len() != c_len {
+            return ConstructFitnessSummary::default();
+        }
+        let scan = self.scan_construct_mutations(construct_residues);
+        if scan.sites.is_empty() {
+            return ConstructFitnessSummary::default();
+        }
+        let (delta_e_epistatic, _) = self.compute_epistatic_sum_and_worst_defect(&scan.sites);
+        let delta_e_total = scan.delta_e_indep + delta_e_epistatic;
+        ConstructFitnessSummary {
+            mutated_positions: scan.total_mutated_positions,
+            delta_e_indep: scan.delta_e_indep,
+            delta_e_epistatic,
+            delta_e_total,
+            effect_class: MutationalEffectClass::from_delta_e(delta_e_total),
+        }
+    }
+
+    /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table in a single pass
+    /// and returns a deterministic leaderboard sorted descending by `composite_score` ($\Delta E_{\text{total}}$).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Batch size <= 128 fits in u16"
+    )]
+    pub fn evaluate_construct_batch(
+        &self,
+        construct_seqs: &[String],
+    ) -> anyhow::Result<Vec<ConstructBatchRankEntry>> {
+        if construct_seqs.is_empty() {
+            anyhow::bail!("construct_seqs must contain at least 1 candidate sequence");
+        }
+        if construct_seqs.len() > MAX_CONSTRUCT_BATCH_SIZE {
+            anyhow::bail!(
+                "construct_seqs batch size {} exceeds maximum allowed ({MAX_CONSTRUCT_BATCH_SIZE})",
+                construct_seqs.len()
+            );
+        }
+
+        let mut entries = Vec::with_capacity(construct_seqs.len());
+        for (idx, raw_entry) in construct_seqs.iter().enumerate() {
+            let (label, residues) = parse_labeled_construct_sequence(raw_entry, idx)?;
+            let scan = self.scan_construct_mutations(&residues);
+            let (delta_e_epistatic, worst_pair) =
+                self.compute_epistatic_sum_and_worst_defect(&scan.sites);
+            let composite_score = scan.delta_e_indep + delta_e_epistatic;
+            let top_defect = format_top_defect(&scan.sites, scan.worst_single, worst_pair);
+
+            entries.push(ConstructBatchRankEntry {
+                rank: 0,
+                construct_idx: idx as u16,
+                construct_label: label,
+                mutated_sites: scan.total_mutated_positions,
+                composite_score,
+                delta_log_odds: scan.delta_e_indep,
+                epistatic_penalty: delta_e_epistatic,
+                ultraconserved_violations: scan.ultraconserved_violations,
+                effect_class: MutationalEffectClass::from_delta_e(composite_score),
+                top_defect,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.composite_score
+                .total_cmp(&a.composite_score)
+                .then_with(|| {
+                    a.ultraconserved_violations
+                        .cmp(&b.ultraconserved_violations)
+                })
+                .then_with(|| a.mutated_sites.cmp(&b.mutated_sites))
+                .then_with(|| a.construct_idx.cmp(&b.construct_idx))
+        });
+
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.rank = (i + 1) as u16;
+        }
+        Ok(entries)
+    }
+
+    /// Performs a windowed in-silico saturation mutagenesis (DMS) scan across 1-indexed inclusive columns
+    /// `[col_start_1idx, col_end_1idx]` ($W \le 64$), evaluating all $19 \times W$ single-point substitutions
+    /// and epistatically coupled double mutants via hardware `popcnt` on the hoisted bitmasks.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Centroid column indices <= 65535 and top_k <= 64 fit in u16/u32"
+    )]
+    pub fn scan_windowed_dms(
+        &self,
+        base_residues: Option<&[Residue]>,
+        col_start_1idx: u16,
+        col_end_1idx: u16,
+        top_k: usize,
+    ) -> anyhow::Result<WindowedDmsReport> {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0 {
+            anyhow::bail!("Cluster centroid has zero length");
+        }
+        if col_start_1idx == 0 || col_end_1idx < col_start_1idx || usize::from(col_end_1idx) > c_len
+        {
+            anyhow::bail!(
+                "Invalid scan_mutagenesis_span [{col_start_1idx}, {col_end_1idx}]: must satisfy 1 <= start <= end <= {c_len}"
+            );
+        }
+        let window_cols = col_end_1idx - col_start_1idx + 1;
+        if window_cols > MAX_DMS_WINDOW_COLS {
+            anyhow::bail!(
+                "scan_mutagenesis_span width {window_cols} exceeds maximum allowed ({MAX_DMS_WINDOW_COLS} columns)"
+            );
+        }
+
+        let max_cap = usize::from(MAX_DMS_WINDOW_COLS) * 19;
+        let effective_k = if top_k == 0 {
+            DEFAULT_DMS_TOP_K
+        } else {
+            top_k.min(max_cap)
+        };
+        let start_0idx = usize::from(col_start_1idx - 1);
+        let end_0idx = usize::from(col_end_1idx - 1);
+
+        let base_col_residues = self.resolve_base_reference_columns(base_residues);
+        let (locked_mask, locked_count) = self.compute_window_lock_mask(start_0idx, end_0idx);
+        let mutable_count = window_cols.saturating_sub(locked_count);
+        let locked_columns_hex = format!("0x{locked_mask:016x}");
+
+        let (mut single_mutants, evaluated_single_mutants) =
+            self.sweep_window_single_mutants(&base_col_residues, start_0idx, end_0idx);
+        single_mutants.sort_by(|a, b| {
+            b.composite_score
+                .total_cmp(&a.composite_score)
+                .then_with(|| a.col.cmp(&b.col))
+                .then_with(|| a.mut_aa.cmp(&b.mut_aa))
+        });
+        single_mutants.truncate(effective_k);
+        for (idx, item) in single_mutants.iter_mut().enumerate() {
+            item.rank = (idx + 1) as u16;
+        }
+
+        let (mut double_mutants, evaluated_double_mutants) =
+            self.sweep_window_double_mutants(&base_col_residues, start_0idx, end_0idx);
+        double_mutants.sort_by(|a, b| {
+            b.composite_score
+                .total_cmp(&a.composite_score)
+                .then_with(|| b.epistatic_synergy.total_cmp(&a.epistatic_synergy))
+                .then_with(|| a.col_i.cmp(&b.col_i))
+                .then_with(|| a.col_j.cmp(&b.col_j))
+                .then_with(|| a.mut_i.cmp(&b.mut_i))
+                .then_with(|| a.mut_j.cmp(&b.mut_j))
+        });
+        double_mutants.truncate(effective_k);
+        for (idx, item) in double_mutants.iter_mut().enumerate() {
+            item.rank = (idx + 1) as u16;
+        }
+
+        Ok(WindowedDmsReport {
+            col_start: col_start_1idx,
+            col_end: col_end_1idx,
+            window_cols,
+            evaluated_single_mutants,
+            evaluated_double_mutants,
+            mutable_columns_count: mutable_count,
+            locked_columns_count: locked_count,
+            locked_columns_hex,
+            top_single_mutants: single_mutants,
+            top_double_mutants: double_mutants,
+        })
+    }
+
+    /// Evaluates any combination of single-construct fitness, batch construct leaderboard (`1..=128`),
+    /// and windowed in-silico DMS (`W <= 64`) against the hoisted table in a single cohesive pass.
+    pub fn evaluate_suite(
+        &self,
+        req: &HoistedConstructSuiteRequest<'_>,
+    ) -> anyhow::Result<HoistedConstructSuiteReport> {
+        let construct_fitness = match (req.include_single_fitness, req.base_residues) {
+            (true, Some(res)) => Some(self.evaluate_construct_residues(res)),
+            _ => None,
+        };
+        let (batch_evaluated_count, batch_leaderboard) = match req.batch_construct_seqs {
+            Some(seqs) if !seqs.is_empty() => {
+                let lb = self.evaluate_construct_batch(seqs)?;
+                let count = lb.len();
+                (Some(count), Some(lb))
+            }
+            _ => (None, None),
+        };
+        let dms_window = match req.dms_span_1idx {
+            Some([col_start, col_end]) => Some(self.scan_windowed_dms(
+                req.base_residues,
+                col_start,
+                col_end,
+                req.dms_top_k,
+            )?),
+            None => None,
+        };
+        Ok(HoistedConstructSuiteReport {
+            construct_fitness,
+            batch_evaluated_count,
+            batch_leaderboard,
+            dms_window,
+        })
+    }
+
+    fn scan_construct_mutations(&self, construct_residues: &[Residue]) -> MutatedSitesScan {
+        if construct_residues.len() == self.centroid_residues.len() {
+            let mut sites = Vec::new();
+            let mut total_mutated_positions = 0u16;
+            let mut delta_e_indep = 0.0f32;
+            let mut ultraconserved_violations = 0u16;
+            let mut worst_single: Option<ProjectedMutatedSite> = None;
+
+            for (col_idx, (&wt_aa, &mut_aa)) in self
+                .centroid_residues
+                .iter()
+                .zip(construct_residues.iter())
+                .enumerate()
+            {
+                if mut_aa != wt_aa {
+                    total_mutated_positions = total_mutated_positions.saturating_add(1);
+                    let mut_idx = mut_aa.as_usize().min(19);
+                    let site_delta = self.dms_delta_e[col_idx][mut_idx];
+                    delta_e_indep += site_delta;
+
+                    if self
+                        .ultraconserved_flags
+                        .get(col_idx)
+                        .copied()
+                        .unwrap_or(false)
+                        && mut_aa
+                            != self
+                                .dominant_residues
+                                .get(col_idx)
+                                .copied()
+                                .unwrap_or(wt_aa)
+                    {
+                        ultraconserved_violations = ultraconserved_violations.saturating_add(1);
+                    }
+
+                    let candidate_site = ProjectedMutatedSite {
+                        col_idx,
+                        wt_aa,
+                        mut_aa,
+                        indep_delta_e: site_delta,
+                    };
+                    if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                        worst_single = Some(candidate_site);
+                    }
+                    sites.push(candidate_site);
+                }
+            }
+
+            rank_and_cap_mutated_sites(&mut sites);
+            MutatedSitesScan {
+                sites,
+                total_mutated_positions,
+                delta_e_indep,
+                ultraconserved_violations,
+                worst_single,
+            }
+        } else {
+            let construct_at_col = self.project_construct_to_centroid(construct_residues);
+            self.collect_mutated_sites(&construct_at_col)
+        }
+    }
+
+    fn collect_mutated_sites(&self, construct_at_col: &[Option<Residue>]) -> MutatedSitesScan {
+        let mut sites = Vec::new();
+        let mut total_mutated_positions = 0u16;
+        let mut delta_e_indep = 0.0f32;
+        let mut ultraconserved_violations = 0u16;
+        let mut worst_single: Option<ProjectedMutatedSite> = None;
+
+        for (col_idx, (&wt_aa, maybe_mut)) in self
+            .centroid_residues
+            .iter()
+            .zip(construct_at_col.iter())
+            .enumerate()
+        {
+            if let Some(mut_aa) = *maybe_mut
+                && mut_aa != wt_aa
+            {
+                total_mutated_positions = total_mutated_positions.saturating_add(1);
+                let mut_idx = mut_aa.as_usize().min(19);
+                let site_delta = self.dms_delta_e[col_idx][mut_idx];
+                delta_e_indep += site_delta;
+
+                if self
+                    .ultraconserved_flags
+                    .get(col_idx)
+                    .copied()
+                    .unwrap_or(false)
+                    && mut_aa
+                        != self
+                            .dominant_residues
+                            .get(col_idx)
+                            .copied()
+                            .unwrap_or(wt_aa)
+                {
+                    ultraconserved_violations = ultraconserved_violations.saturating_add(1);
+                }
+
+                let candidate_site = ProjectedMutatedSite {
+                    col_idx,
+                    wt_aa,
+                    mut_aa,
+                    indep_delta_e: site_delta,
+                };
+                if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                    worst_single = Some(candidate_site);
+                }
+                sites.push(candidate_site);
+            }
+        }
+
+        rank_and_cap_mutated_sites(&mut sites);
+        MutatedSitesScan {
+            sites,
+            total_mutated_positions,
+            delta_e_indep,
+            ultraconserved_violations,
+            worst_single,
+        }
+    }
+
+    fn compute_epistatic_sum_and_worst_defect(
+        &self,
+        sites: &[ProjectedMutatedSite],
+    ) -> (
+        f32,
+        Option<(ProjectedMutatedSite, ProjectedMutatedSite, f32)>,
+    ) {
+        if sites.len() < 2 || self.sampled_rows == 0 {
+            return (0.0, None);
+        }
+        let mut delta_e_epistatic = 0.0f32;
+        let mut worst_pair: Option<(ProjectedMutatedSite, ProjectedMutatedSite, f32)> = None;
+
+        for (a_idx, &site_a) in sites.iter().enumerate() {
+            for &site_b in sites.iter().skip(a_idx + 1) {
+                let pair_epistatic = self.pairwise_site_epistasis(
+                    site_a.col_idx,
+                    site_a.wt_aa,
+                    site_a.mut_aa,
+                    site_b.col_idx,
+                    site_b.wt_aa,
+                    site_b.mut_aa,
+                );
+                delta_e_epistatic += pair_epistatic;
+                let combined_pair_score =
+                    site_a.indep_delta_e + site_b.indep_delta_e + pair_epistatic;
+                if pair_epistatic < -0.05
+                    && worst_pair.is_none_or(|(_, _, w)| combined_pair_score < w)
+                {
+                    worst_pair = Some((site_a, site_b, combined_pair_score));
+                }
+            }
+        }
+
+        (delta_e_epistatic, worst_pair)
+    }
+
+    /// Computes the gated/APC-corrected pairwise epistatic coupling $J_{ab}$ between `(col_a, wt_a -> mut_a)`
+    /// and `(col_b, wt_b -> mut_b)` (`INV-EPISTASIS-1024-CONTACT-APC-1`).
+    #[inline]
+    #[must_use]
+    pub fn pairwise_site_epistasis(
+        &self,
+        col_a: usize,
+        wt_a: Residue,
+        mut_a: Residue,
+        col_b: usize,
+        wt_b: Residue,
+        mut_b: Residue,
+    ) -> f32 {
+        if self.sampled_rows == 0 || !self.are_columns_coupled_3d(col_a, col_b) {
+            return 0.0;
+        }
+        let masks_a = &self.col_residue_masks[col_a];
+        let masks_b = &self.col_residue_masks[col_b];
+        let non_gap_a = masks_a[NON_GAP_BITMASK_SLOT];
+        let non_gap_b = masks_b[NON_GAP_BITMASK_SLOT];
+        let n_ij = non_gap_a.and_popcnt(non_gap_b);
+        if n_ij == 0 {
+            return 0.0;
+        }
+
+        let mut_mask_a = masks_a[mut_a.as_usize().min(19)];
+        let mut_mask_b = masks_b[mut_b.as_usize().min(19)];
+        let wt_mask_a = masks_a[wt_a.as_usize().min(19)];
+        let wt_mask_b = masks_b[wt_b.as_usize().min(19)];
+
+        let c_mut_a = mut_mask_a.and_popcnt(non_gap_b);
+        let c_mut_b = mut_mask_b.and_popcnt(non_gap_a);
+        let c_mut_ab = mut_mask_a.and_popcnt(mut_mask_b);
+
+        let c_wt_a = wt_mask_a.and_popcnt(non_gap_b);
+        let c_wt_b = wt_mask_b.and_popcnt(non_gap_a);
+        let c_wt_ab = wt_mask_a.and_popcnt(wt_mask_b);
+
+        let mut_log2 = pairwise_epistatic_log2_bits(c_mut_ab, c_mut_a, c_mut_b, n_ij);
+        let wt_log2 = pairwise_epistatic_log2_bits(c_wt_ab, c_wt_a, c_wt_b, n_ij);
+        let raw_diff = (mut_log2 - wt_log2).clamp(-2.5, 2.5);
+        let corrected_diff = match self.gating_mode {
+            EpistasisGatingMode::Contact3dGated => raw_diff,
+            EpistasisGatingMode::ApcBackgroundCorrected => {
+                let ma = self.col_apc_marginal.get(col_a).copied().unwrap_or(0.0);
+                let mb = self.col_apc_marginal.get(col_b).copied().unwrap_or(0.0);
+                let apc_bg = if self.mean_apc_mi > 1e-6 {
+                    (ma * mb) / self.mean_apc_mi
+                } else {
+                    0.0
+                };
+                raw_diff.signum() * (raw_diff.abs() - apc_bg).max(0.0)
+            }
+        };
+        0.25 * corrected_diff
+    }
+
+    fn resolve_base_reference_columns(&self, base_residues: Option<&[Residue]>) -> Vec<Residue> {
+        let Some(residues) = base_residues else {
+            return self.centroid_residues.clone();
+        };
+        if residues.is_empty() {
+            return self.centroid_residues.clone();
+        }
+        let projected = self.project_construct_to_centroid(residues);
+        self.centroid_residues
+            .iter()
+            .zip(projected.iter())
+            .map(|(&wt, maybe_r)| maybe_r.unwrap_or(wt))
+            .collect()
+    }
+
+    fn compute_window_lock_mask(&self, start_0idx: usize, end_0idx: usize) -> (u64, u16) {
+        let mut mask = 0u64;
+        let mut locked = 0u16;
+        for (offset, col_idx) in (start_0idx..=end_0idx).enumerate() {
+            if self
+                .ultraconserved_flags
+                .get(col_idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                if offset < 64 {
+                    mask |= 1u64 << offset;
+                }
+                locked += 1;
+            }
+        }
+        (mask, locked)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Window column indices <= 65535 and evaluated single mutants <= 1216 fit in u16/u32"
+    )]
+    fn sweep_window_single_mutants(
+        &self,
+        base_col_residues: &[Residue],
+        start_0idx: usize,
+        end_0idx: usize,
+    ) -> (Vec<DmsSingleMutantEntry>, u32) {
+        let mut existing_sites: Vec<ProjectedMutatedSite> = self
+            .centroid_residues
+            .iter()
+            .zip(base_col_residues.iter())
+            .enumerate()
+            .filter(|&(_, (&wt, &cur))| wt != cur)
+            .map(|(c, (&wt, &cur))| ProjectedMutatedSite {
+                col_idx: c,
+                wt_aa: wt,
+                mut_aa: cur,
+                indep_delta_e: self.dms_delta_e[c][cur.as_usize().min(19)],
+            })
+            .collect();
+        rank_and_cap_mutated_sites(&mut existing_sites);
+
+        let window_len = end_0idx - start_0idx + 1;
+        let mut singles = Vec::with_capacity(window_len * 19);
+        for (col_idx, &ref_aa) in base_col_residues
+            .iter()
+            .enumerate()
+            .take(end_0idx + 1)
+            .skip(start_0idx)
+        {
+            let wt_aa = self.centroid_residues[col_idx];
+            let ref_delta = self.dms_delta_e[col_idx][ref_aa.as_usize().min(19)];
+            let ultraconserved = self
+                .ultraconserved_flags
+                .get(col_idx)
+                .copied()
+                .unwrap_or(false);
+            let col_1idx = (col_idx + 1) as u16;
+            let ref_char = ref_aa.to_char();
+
+            for &cand_aa in &Residue::ALL[..20] {
+                if cand_aa == ref_aa {
+                    continue;
+                }
+                let cand_delta = self.dms_delta_e[col_idx][cand_aa.as_usize()];
+                let delta_log_odds = cand_delta - ref_delta;
+                let mut epistatic_penalty = 0.0f32;
+                for other in &existing_sites {
+                    if other.col_idx != col_idx {
+                        epistatic_penalty += self.pairwise_site_epistasis(
+                            col_idx,
+                            wt_aa,
+                            cand_aa,
+                            other.col_idx,
+                            other.wt_aa,
+                            other.mut_aa,
+                        );
+                    }
+                }
+                let composite_score = delta_log_odds + epistatic_penalty;
+                let mut_char = cand_aa.to_char();
+                singles.push(DmsSingleMutantEntry {
+                    rank: 0,
+                    col: col_1idx,
+                    wt_aa: ref_char,
+                    mut_aa: mut_char,
+                    mutation_code: format!("{ref_char}{col_1idx}{mut_char}"),
+                    composite_score,
+                    delta_log_odds,
+                    epistatic_penalty,
+                    ultraconserved,
+                });
+            }
+        }
+        let evaluated = singles.len() as u32;
+        (singles, evaluated)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Window column indices <= 65535 fit in u16"
+    )]
+    fn sweep_window_double_mutants(
+        &self,
+        base_col_residues: &[Residue],
+        start_0idx: usize,
+        end_0idx: usize,
+    ) -> (Vec<DmsDoubleMutantEntry>, u32) {
+        if self.sampled_rows == 0 || start_0idx > end_0idx {
+            return (Vec::new(), 0);
+        }
+
+        let candidate_pairs = self.select_window_coupled_column_pairs(start_0idx, end_0idx);
+        let mut doubles = Vec::new();
+        let mut evaluated_double_mutants = 0u32;
+
+        for (col_a, col_b, mi_apc_bits) in candidate_pairs {
+            let ref_a = base_col_residues[col_a];
+            let ref_b = base_col_residues[col_b];
+            let base_delta_a = self.dms_delta_e[col_a][ref_a.as_usize().min(19)];
+            let base_delta_b = self.dms_delta_e[col_b][ref_b.as_usize().min(19)];
+            let col_a_1idx = (col_a + 1) as u16;
+            let col_b_1idx = (col_b + 1) as u16;
+            let wt_char_a = ref_a.to_char();
+            let wt_char_b = ref_b.to_char();
+
+            let masks_a = &self.col_residue_masks[col_a];
+            let masks_b = &self.col_residue_masks[col_b];
+            let non_gap_a = masks_a[NON_GAP_BITMASK_SLOT];
+            let non_gap_b = masks_b[NON_GAP_BITMASK_SLOT];
+            let n_ij = non_gap_a.and_popcnt(non_gap_b);
+            if n_ij == 0 {
+                continue;
+            }
+
+            for &mut_a in &Residue::ALL[..20] {
+                if mut_a == ref_a {
+                    continue;
+                }
+                let mut_mask_a = masks_a[mut_a.as_usize()];
+                let c_mut_a = mut_mask_a.and_popcnt(non_gap_b);
+                if c_mut_a == 0 {
+                    continue;
+                }
+                let delta_a = self.dms_delta_e[col_a][mut_a.as_usize()] - base_delta_a;
+
+                for &mut_b in &Residue::ALL[..20] {
+                    if mut_b == ref_b {
+                        continue;
+                    }
+                    evaluated_double_mutants = evaluated_double_mutants.saturating_add(1);
+                    let mut_mask_b = masks_b[mut_b.as_usize()];
+                    let c_mut_ab = mut_mask_a.and_popcnt(mut_mask_b);
+                    if c_mut_ab == 0 {
+                        continue;
+                    }
+                    let c_mut_b = mut_mask_b.and_popcnt(non_gap_a);
+                    let mut_log2 = pairwise_epistatic_log2_bits(c_mut_ab, c_mut_a, c_mut_b, n_ij);
+                    let epistatic_synergy = 0.25 * mut_log2.clamp(-2.5, 2.5);
+                    if epistatic_synergy <= 0.0 {
+                        continue;
+                    }
+                    let delta_b = self.dms_delta_e[col_b][mut_b.as_usize()] - base_delta_b;
+                    let delta_log_odds = delta_a + delta_b;
+                    let composite_score = delta_log_odds + epistatic_synergy;
+                    let mut_char_a = mut_a.to_char();
+                    let mut_char_b = mut_b.to_char();
+
+                    doubles.push(DmsDoubleMutantEntry {
+                        rank: 0,
+                        col_i: col_a_1idx,
+                        wt_i: wt_char_a,
+                        mut_i: mut_char_a,
+                        col_j: col_b_1idx,
+                        wt_j: wt_char_b,
+                        mut_j: mut_char_b,
+                        mutation_code: format!(
+                            "{wt_char_a}{col_a_1idx}{mut_char_a}+{wt_char_b}{col_b_1idx}{mut_char_b}"
+                        ),
+                        composite_score,
+                        delta_log_odds,
+                        epistatic_synergy,
+                        mutual_info_apc_bits: mi_apc_bits,
+                    });
+                }
+            }
+        }
+
+        (doubles, evaluated_double_mutants)
+    }
+
+    fn select_window_coupled_column_pairs(
+        &self,
+        start_0idx: usize,
+        end_0idx: usize,
+    ) -> Vec<(usize, usize, f32)> {
+        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for c in &self.epistasis_report.top_couplings {
+            let ci = usize::from(c.col_i.0);
+            let cj = usize::from(c.col_j.0);
+            let (lo, hi) = if ci <= cj { (ci, cj) } else { (cj, ci) };
+            let in_window =
+                (lo >= start_0idx && lo <= end_0idx) || (hi >= start_0idx && hi <= end_0idx);
+            if in_window && !pairs.iter().any(|&(a, b, _)| a == lo && b == hi) {
+                pairs.push((lo, hi, c.mi_apc_bits));
+                if pairs.len() >= 24 {
+                    return pairs;
+                }
+            }
+        }
+
+        let polymorphic_cols: Vec<usize> = (start_0idx..=end_0idx)
+            .filter(|&col_idx| {
+                self.col_residue_masks.get(col_idx).is_some_and(|masks| {
+                    masks[..20].iter().filter(|m| !m.is_empty()).take(2).count() >= 2
+                })
+            })
+            .collect();
+
+        for (i, &a) in polymorphic_cols.iter().enumerate() {
+            for &b in polymorphic_cols.iter().skip(i + 1) {
+                if pairs.len() >= 24 {
+                    return pairs;
+                }
+                if !pairs.iter().any(|&(x, y, _)| x == a && y == b) {
+                    pairs.push((a, b, 0.0));
+                }
+            }
+        }
+        pairs
+    }
+
+    /// Encodes this [`HoistedClusterEpistasisTable`] into the compact, descending-alignment `PVEP`
+    /// binary wire format (`INV-WIRE-PVEP-SPARSE-1`).
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Cluster column count L <= 65535, nnz_masks <= L*21, and top_couplings fit in u16/u32"
+    )]
+    pub fn encode_wire_bytes(&self) -> Vec<u8> {
+        let c_len = self.centroid_residues.len();
+        let sampled_rows = self.sampled_rows.min(MAX_EPISTASIS_SAMPLED_ROWS as u16);
+        let words_per_mask =
+            (usize::from(sampled_rows).div_ceil(64)).min(SAMPLED_ROW_BITMASK_WORDS);
+        let (sparse_cols, sparse_slots, sparse_words) =
+            self.collect_sparse_bitmask_entries(c_len, words_per_mask);
+
+        let nnz_masks = sparse_cols.len() as u32;
+        let (contact_offsets, contact_neighbors, cutoff_angstroms) = match &self.contacts_3d {
+            Some(csr) if csr.offsets.len() == c_len + 1 => (
+                csr.offsets.as_slice(),
+                csr.neighbors.as_slice(),
+                csr.cutoff_angstroms,
+            ),
+            _ => (&[][..], &[][..], 0.0f32),
+        };
+        let n_contacts = contact_neighbors.len() as u32;
+        let couplings = &self.epistasis_report.top_couplings;
+        let n_couplings = couplings.len() as u16;
+
+        let total_bytes = PVEP_HEADER_BYTES
+            + sparse_words.len() * 8
+            + c_len * 20 * 4
+            + c_len * 4
+            + (c_len + 1) * 4
+            + usize::from(n_couplings) * 12
+            + sparse_cols.len() * 2
+            + contact_neighbors.len() * 2
+            + usize::from(n_couplings) * 4
+            + sparse_slots.len()
+            + c_len * 3;
+
+        let mut out = Vec::with_capacity(total_bytes);
+        self.write_pvep_header(
+            &mut out,
+            sampled_rows,
+            words_per_mask as u16,
+            nnz_masks,
+            n_contacts,
+            cutoff_angstroms,
+        );
+        self.write_pvep_aligned_sections(
+            &mut out,
+            &sparse_words,
+            &sparse_cols,
+            &sparse_slots,
+            contact_offsets,
+            contact_neighbors,
+        );
+        out
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "col_idx < 65535 and slot < 21 fit in u16/u8"
+    )]
+    fn collect_sparse_bitmask_entries(
+        &self,
+        c_len: usize,
+        words_per_mask: usize,
+    ) -> (Vec<u16>, Vec<u8>, Vec<u64>) {
+        let mut sparse_cols = Vec::new();
+        let mut sparse_slots = Vec::new();
+        let mut sparse_words = Vec::new();
+        if words_per_mask > 0 {
+            for (col_idx, masks) in self.col_residue_masks.iter().enumerate().take(c_len) {
+                for (slot, mask) in masks.iter().enumerate() {
+                    let active_slice = &mask.0[..words_per_mask];
+                    if active_slice.iter().any(|&w| w != 0) {
+                        sparse_cols.push(col_idx as u16);
+                        sparse_slots.push(slot as u8);
+                        sparse_words.extend_from_slice(active_slice);
+                    }
+                }
+            }
+        }
+        (sparse_cols, sparse_slots, sparse_words)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_len <= 65535 and top_couplings.len() <= 65535 fit in u16"
+    )]
+    fn write_pvep_header(
+        &self,
+        out: &mut Vec<u8>,
+        sampled_rows: u16,
+        words_per_mask: u16,
+        nnz_masks: u32,
+        n_contacts: u32,
+        cutoff_angstroms: f32,
+    ) {
+        let c_len = self.centroid_residues.len() as u16;
+        let n_couplings = self.epistasis_report.top_couplings.len() as u16;
+        out.extend_from_slice(&WIRE_MAGIC_EPISTASIS);
+        out.push(WIRE_VERSION_EPISTASIS);
+        out.push(self.gating_mode as u8);
+        out.extend_from_slice(&sampled_rows.to_le_bytes());
+        out.extend_from_slice(&self.cluster_id.get().to_le_bytes());
+        out.extend_from_slice(&c_len.to_le_bytes());
+        out.extend_from_slice(&words_per_mask.to_le_bytes());
+        out.extend_from_slice(&nnz_masks.to_le_bytes());
+        out.extend_from_slice(&n_contacts.to_le_bytes());
+        out.extend_from_slice(&n_couplings.to_le_bytes());
+        out.extend_from_slice(&self.epistasis_report.active_columns.to_le_bytes());
+        out.extend_from_slice(&self.epistasis_report.evaluated_seqs.to_le_bytes());
+        out.extend_from_slice(&self.mean_apc_mi.to_le_bytes());
+        out.extend_from_slice(&cutoff_angstroms.to_le_bytes());
+        debug_assert_eq!(out.len(), PVEP_HEADER_BYTES);
+    }
+
+    fn write_pvep_aligned_sections(
+        &self,
+        out: &mut Vec<u8>,
+        sparse_words: &[u64],
+        sparse_cols: &[u16],
+        sparse_slots: &[u8],
+        contact_offsets: &[u32],
+        contact_neighbors: &[u16],
+    ) {
+        let c_len = self.centroid_residues.len();
+        let couplings = &self.epistasis_report.top_couplings;
+
+        for &w in sparse_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for col in 0..c_len {
+            let row = self.dms_delta_e.get(col).copied().unwrap_or([0.0; 20]);
+            for v in row {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for col in 0..c_len {
+            let m = self.col_apc_marginal.get(col).copied().unwrap_or(0.0);
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+        if contact_offsets.len() == c_len + 1 {
+            for &off in contact_offsets {
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+        } else {
+            for _ in 0..=c_len {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        for c in couplings {
+            out.extend_from_slice(&c.raw_mi_bits.to_le_bytes());
+            out.extend_from_slice(&c.mi_apc_bits.to_le_bytes());
+            out.extend_from_slice(&c.distance_angstroms.unwrap_or(f32::NAN).to_le_bytes());
+        }
+        for &col_idx in sparse_cols {
+            out.extend_from_slice(&col_idx.to_le_bytes());
+        }
+        for &nbr in contact_neighbors {
+            out.extend_from_slice(&nbr.to_le_bytes());
+        }
+        for c in couplings {
+            out.extend_from_slice(&c.col_i.0.to_le_bytes());
+            out.extend_from_slice(&c.col_j.0.to_le_bytes());
+        }
+        out.extend_from_slice(sparse_slots);
+        for &r in &self.centroid_residues {
+            out.push(r.as_u8());
+        }
+        for col in 0..c_len {
+            let dom = self
+                .dominant_residues
+                .get(col)
+                .copied()
+                .unwrap_or(self.centroid_residues[col]);
+            out.push(dom.as_u8());
+        }
+        for col in 0..c_len {
+            let uc = self.ultraconserved_flags.get(col).copied().unwrap_or(false);
+            out.push(u8::from(uc));
+        }
+    }
+
+    /// Decodes a [`HoistedClusterEpistasisTable`] from `PVEP` binary wire bytes (`INV-WIRE-PVEP-SPARSE-1`).
+    pub fn decode_wire_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let hdr = parse_pvep_header(bytes)?;
+        let mut cursor = PVEP_HEADER_BYTES;
+        let sparse_words_start = cursor;
+        cursor += hdr.nnz_masks * hdr.words_per_mask * 8;
+
+        let mut dms_delta_e = vec![[0.0f32; 20]; hdr.c_len];
+        for row in &mut dms_delta_e {
+            for slot in row.iter_mut() {
+                *slot = read_f32_le(bytes, cursor);
+                cursor += 4;
+            }
+        }
+        let mut col_apc_marginal = Vec::with_capacity(hdr.c_len);
+        for _ in 0..hdr.c_len {
+            col_apc_marginal.push(read_f32_le(bytes, cursor));
+            cursor += 4;
+        }
+        let mut contact_offsets = Vec::with_capacity(hdr.c_len + 1);
+        for _ in 0..=hdr.c_len {
+            contact_offsets.push(read_u32_le(bytes, cursor));
+            cursor += 4;
+        }
+        let couplings_f32_start = cursor;
+        cursor += hdr.n_couplings * 12;
+        let sparse_cols_start = cursor;
+        cursor += hdr.nnz_masks * 2;
+
+        let mut contact_neighbors = Vec::with_capacity(hdr.n_contacts);
+        for _ in 0..hdr.n_contacts {
+            contact_neighbors.push(read_u16_le(bytes, cursor));
+            cursor += 2;
+        }
+        let couplings_cols_start = cursor;
+        cursor += hdr.n_couplings * 4;
+        let sparse_slots_start = cursor;
+        cursor += hdr.nnz_masks;
+
+        let centroid_residues: Vec<Residue> = bytes[cursor..cursor + hdr.c_len]
+            .iter()
+            .map(|&b| Residue::from_u8(b).unwrap_or(Residue::X))
+            .collect();
+        cursor += hdr.c_len;
+        let dominant_residues: Vec<Residue> = bytes[cursor..cursor + hdr.c_len]
+            .iter()
+            .map(|&b| Residue::from_u8(b).unwrap_or(Residue::X))
+            .collect();
+        cursor += hdr.c_len;
+        let ultraconserved_flags: Vec<bool> = bytes[cursor..cursor + hdr.c_len]
+            .iter()
+            .map(|&b| b != 0)
+            .collect();
+
+        let col_residue_masks = decode_pvep_sparse_masks(
+            bytes,
+            &hdr,
+            sparse_words_start,
+            sparse_cols_start,
+            sparse_slots_start,
+        )?;
+        let top_couplings = decode_pvep_couplings(
+            bytes,
+            hdr.n_couplings,
+            couplings_f32_start,
+            couplings_cols_start,
+        );
+        let contacts_3d =
+            if hdr.gating_mode == EpistasisGatingMode::Contact3dGated || hdr.n_contacts > 0 {
+                Some(HoistedColumn3dContacts {
+                    offsets: contact_offsets,
+                    neighbors: contact_neighbors,
+                    cutoff_angstroms: hdr.cutoff_angstroms,
+                })
+            } else {
+                None
+            };
+
+        Ok(Self {
+            cluster_id: hdr.cluster_id,
+            centroid_residues,
+            sampled_rows: hdr.sampled_rows,
+            col_residue_masks,
+            dms_delta_e,
+            ultraconserved_flags,
+            dominant_residues,
+            epistasis_report: ColumnEpistasisReport {
+                cluster_id: hdr.cluster_id,
+                evaluated_seqs: hdr.evaluated_seqs,
+                active_columns: hdr.active_columns,
+                top_couplings,
+            },
+            gating_mode: hdr.gating_mode,
+            contacts_3d,
+            col_apc_marginal,
+            mean_apc_mi: hdr.mean_apc_mi,
+        })
+    }
+}
+
+struct ParsedPvepHeader {
+    gating_mode: EpistasisGatingMode,
+    sampled_rows: u16,
+    cluster_id: ClusterId,
+    c_len: usize,
+    words_per_mask: usize,
+    nnz_masks: usize,
+    n_contacts: usize,
+    n_couplings: usize,
+    active_columns: u16,
+    evaluated_seqs: u32,
+    mean_apc_mi: f32,
+    cutoff_angstroms: f32,
+}
+
+fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
+    if bytes.len() < PVEP_HEADER_BYTES {
+        anyhow::bail!(
+            "PVEP payload truncated: {} bytes < {PVEP_HEADER_BYTES}-byte header",
+            bytes.len()
+        );
+    }
+    if bytes[0..4] != WIRE_MAGIC_EPISTASIS {
+        anyhow::bail!("Invalid PVEP wire magic (expected b\"PVEP\")");
+    }
+    let version = bytes[4];
+    if version != WIRE_VERSION_EPISTASIS {
+        anyhow::bail!(
+            "Unsupported PVEP wire version {version} (expected {WIRE_VERSION_EPISTASIS})"
+        );
+    }
+    let gating_mode = EpistasisGatingMode::from_u8(bytes[5])
+        .ok_or_else(|| anyhow::anyhow!("Invalid PVEP gating_mode discriminant {}", bytes[5]))?;
+    let sampled_rows = read_u16_le(bytes, 6);
+    if usize::from(sampled_rows) > MAX_EPISTASIS_SAMPLED_ROWS {
+        anyhow::bail!(
+            "PVEP sampled_rows {sampled_rows} exceeds maximum {MAX_EPISTASIS_SAMPLED_ROWS}"
+        );
+    }
+    let cluster_id = ClusterId::new(read_u32_le(bytes, 8))
+        .ok_or_else(|| anyhow::anyhow!("PVEP cluster_id must be non-zero"))?;
+    let c_len = usize::from(read_u16_le(bytes, 12));
+    let words_per_mask = usize::from(read_u16_le(bytes, 14));
+    if words_per_mask > SAMPLED_ROW_BITMASK_WORDS {
+        anyhow::bail!("PVEP words_per_mask {words_per_mask} exceeds {SAMPLED_ROW_BITMASK_WORDS}");
+    }
+    let nnz_masks = read_u32_le(bytes, 16) as usize;
+    let n_contacts = read_u32_le(bytes, 20) as usize;
+    let n_couplings = usize::from(read_u16_le(bytes, 24));
+    let active_columns = read_u16_le(bytes, 26);
+    let evaluated_seqs = read_u32_le(bytes, 28);
+    let mean_apc_mi = read_f32_le(bytes, 32);
+    let cutoff_angstroms = read_f32_le(bytes, 36);
+
+    let expected_bytes = PVEP_HEADER_BYTES
+        .checked_add(nnz_masks.saturating_mul(words_per_mask).saturating_mul(8))
+        .and_then(|v| v.checked_add(c_len.saturating_mul(20).saturating_mul(4)))
+        .and_then(|v| v.checked_add(c_len.saturating_mul(4)))
+        .and_then(|v| v.checked_add((c_len + 1).saturating_mul(4)))
+        .and_then(|v| v.checked_add(n_couplings.saturating_mul(12)))
+        .and_then(|v| v.checked_add(nnz_masks.saturating_mul(2)))
+        .and_then(|v| v.checked_add(n_contacts.saturating_mul(2)))
+        .and_then(|v| v.checked_add(n_couplings.saturating_mul(4)))
+        .and_then(|v| v.checked_add(nnz_masks))
+        .and_then(|v| v.checked_add(c_len.saturating_mul(3)))
+        .ok_or_else(|| anyhow::anyhow!("PVEP payload section sizes overflow usize"))?;
+    if bytes.len() != expected_bytes {
+        anyhow::bail!(
+            "PVEP payload size mismatch: got {} bytes, expected {expected_bytes} bytes",
+            bytes.len()
+        );
+    }
+    Ok(ParsedPvepHeader {
+        gating_mode,
+        sampled_rows,
+        cluster_id,
+        c_len,
+        words_per_mask,
+        nnz_masks,
+        n_contacts,
+        n_couplings,
+        active_columns,
+        evaluated_seqs,
+        mean_apc_mi,
+        cutoff_angstroms,
+    })
+}
+
+fn decode_pvep_sparse_masks(
+    bytes: &[u8],
+    hdr: &ParsedPvepHeader,
+    sparse_words_start: usize,
+    sparse_cols_start: usize,
+    sparse_slots_start: usize,
+) -> anyhow::Result<Vec<[SampledRowBitmask; 21]>> {
+    let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; hdr.c_len];
+    for idx in 0..hdr.nnz_masks {
+        let col_idx = usize::from(read_u16_le(bytes, sparse_cols_start + idx * 2));
+        let slot = usize::from(bytes[sparse_slots_start + idx]);
+        if col_idx >= hdr.c_len || slot >= 21 {
+            anyhow::bail!("PVEP sparse bitmask coordinate ({col_idx}, {slot}) out of bounds");
+        }
+        let mask = &mut col_residue_masks[col_idx][slot];
+        let word_base = sparse_words_start + idx * hdr.words_per_mask * 8;
+        for w_idx in 0..hdr.words_per_mask {
+            mask.0[w_idx] = read_u64_le(bytes, word_base + w_idx * 8);
+        }
+    }
+    Ok(col_residue_masks)
+}
+
+fn decode_pvep_couplings(
+    bytes: &[u8],
+    n_couplings: usize,
+    couplings_f32_start: usize,
+    couplings_cols_start: usize,
+) -> Vec<ColumnEpistasisCoupling> {
+    let mut top_couplings = Vec::with_capacity(n_couplings);
+    for k in 0..n_couplings {
+        let f_base = couplings_f32_start + k * 12;
+        let c_base = couplings_cols_start + k * 4;
+        let raw_mi_bits = read_f32_le(bytes, f_base);
+        let mi_apc_bits = read_f32_le(bytes, f_base + 4);
+        let dist = read_f32_le(bytes, f_base + 8);
+        let col_i = CentroidPos(read_u16_le(bytes, c_base));
+        let col_j = CentroidPos(read_u16_le(bytes, c_base + 2));
+        top_couplings.push(ColumnEpistasisCoupling {
+            col_i,
+            col_j,
+            raw_mi_bits,
+            mi_apc_bits,
+            distance_angstroms: dist.is_finite().then_some(dist),
+        });
+    }
+    top_couplings
+}
+
+/// Ranks mutated sites by descending $|\Delta E_{\text{indep}}|$ when `sites.len() > MAX_CONSTRUCT_MUTATED_SITES` (`512`),
+/// retaining the top `512` highest-impact mutations and restoring ascending `col_idx` order (`INV-MUTATED-SITES-RANKED-512`).
+fn rank_and_cap_mutated_sites(sites: &mut Vec<ProjectedMutatedSite>) {
+    if sites.len() > MAX_CONSTRUCT_MUTATED_SITES {
+        sites.sort_by(|a, b| {
+            b.indep_delta_e
+                .abs()
+                .total_cmp(&a.indep_delta_e.abs())
+                .then_with(|| a.col_idx.cmp(&b.col_idx))
+        });
+        sites.truncate(MAX_CONSTRUCT_MUTATED_SITES);
+        sites.sort_by_key(|s| s.col_idx);
+    }
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    let mut b = [0u8; 2];
+    b.copy_from_slice(&bytes[offset..offset + 2]);
+    u16::from_le_bytes(b)
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&bytes[offset..offset + 4]);
+    u32::from_le_bytes(b)
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_le_bytes(b)
+}
+
+#[inline]
+fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&bytes[offset..offset + 4]);
+    f32::from_le_bytes(b)
+}
+
+/// Parses a single candidate construct string, supporting optional `"label:SEQUENCE"` or
+/// inline FASTA `">label\nSEQUENCE"` headers, and validates length bounds (`1..=MAX_CONSTRUCT_SEQ_LEN`).
+pub fn parse_labeled_construct_sequence(
+    raw: &str,
+    default_idx: usize,
+) -> anyhow::Result<(String, Vec<Residue>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Candidate construct sequence at index {default_idx} is empty");
+    }
+
+    let (label, seq_body) = if let Some(rest) = trimmed.strip_prefix('>') {
+        if let Some((hdr, body)) = rest.split_once('\n') {
+            let lbl = hdr.split_whitespace().next().unwrap_or("").trim();
+            let resolved = if lbl.is_empty() {
+                format!("construct_{default_idx}")
+            } else {
+                lbl.to_string()
+            };
+            (resolved, body)
+        } else {
+            anyhow::bail!(
+                "FASTA header at construct index {default_idx} is missing sequence lines"
+            );
+        }
+    } else if let Some((prefix, body)) = trimmed.split_once(':') {
+        let lbl = prefix.trim();
+        let resolved = if lbl.is_empty() {
+            format!("construct_{default_idx}")
+        } else {
+            lbl.to_string()
+        };
+        (resolved, body)
+    } else {
+        (format!("construct_{default_idx}"), trimmed)
+    };
+
+    let residues: Vec<Residue> = seq_body
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'-' && *b != b'.')
+        .filter_map(Residue::from_ascii)
+        .collect();
+
+    if residues.is_empty() {
+        anyhow::bail!(
+            "Candidate construct '{label}' (index {default_idx}) contains 0 valid amino-acid residues"
+        );
+    }
+    if residues.len() > MAX_CONSTRUCT_SEQ_LEN {
+        anyhow::bail!(
+            "Candidate construct '{label}' length {} exceeds maximum allowed ({MAX_CONSTRUCT_SEQ_LEN})",
+            residues.len()
+        );
+    }
+
+    Ok((label, residues))
+}
+
+/// Parses a multi-record FASTA text stream into `"label:SEQUENCE"` strings bounded by [`MAX_CONSTRUCT_BATCH_SIZE`].
+pub fn parse_batch_fasta_constructs(fasta_text: &str) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur_label: Option<String> = None;
+    let mut cur_seq = String::new();
+
+    for raw_line in fasta_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(hdr) = line.strip_prefix('>') {
+            if let Some(lbl) = cur_label.take() {
+                if !cur_seq.is_empty() {
+                    out.push(format!("{lbl}:{cur_seq}"));
+                    cur_seq.clear();
+                }
+            } else if !cur_seq.is_empty() {
+                out.push(cur_seq.clone());
+                cur_seq.clear();
+            }
+            let id = hdr
+                .split_whitespace()
+                .next()
+                .unwrap_or("construct")
+                .replace(':', "_");
+            cur_label = Some(id);
+        } else if cur_label.is_some() {
+            cur_seq.push_str(line);
+        } else {
+            out.push(line.to_string());
+        }
+    }
+
+    if let Some(lbl) = cur_label.take() {
+        if !cur_seq.is_empty() {
+            out.push(format!("{lbl}:{cur_seq}"));
+        }
+    } else if !cur_seq.is_empty() {
+        out.push(cur_seq);
+    }
+
+    if out.is_empty() {
+        anyhow::bail!("Batch construct FASTA input contains no sequences");
+    }
+    if out.len() > MAX_CONSTRUCT_BATCH_SIZE {
+        anyhow::bail!(
+            "Batch construct FASTA contains {} sequences, exceeding maximum ({MAX_CONSTRUCT_BATCH_SIZE})",
+            out.len()
+        );
+    }
+    Ok(out)
+}
+
+/// Parses a `"START..END"` or `"START-END"` or `"START:END"` 1-indexed inclusive DMS column window specification.
+pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<[u16; 2]> {
+    let trimmed = spec.trim();
+    let parts = trimmed
+        .split_once("..")
+        .or_else(|| trimmed.split_once('-'))
+        .or_else(|| trimmed.split_once(':'));
+    let Some((s_str, e_str)) = parts else {
+        anyhow::bail!(
+            "Invalid DMS window '{trimmed}': expected 1-indexed inclusive 'START..END' (e.g. '1..32')"
+        );
+    };
+    let start: u16 = s_str
+        .trim()
+        .strip_prefix('=')
+        .unwrap_or(s_str.trim())
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid DMS window start column in '{trimmed}'"))?;
+    let end: u16 = e_str
+        .trim()
+        .strip_prefix('=')
+        .unwrap_or(e_str.trim())
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid DMS window end column in '{trimmed}'"))?;
+    if start == 0 || end < start || (end - start + 1) > MAX_DMS_WINDOW_COLS {
+        anyhow::bail!(
+            "Invalid DMS window '{trimmed}': must satisfy 1 <= start <= end and width <= {MAX_DMS_WINDOW_COLS}"
+        );
+    }
+    Ok([start, end])
+}
+
+fn format_top_defect(
+    sites: &[ProjectedMutatedSite],
+    worst_single: Option<ProjectedMutatedSite>,
+    worst_pair: Option<(ProjectedMutatedSite, ProjectedMutatedSite, f32)>,
+) -> String {
+    if sites.is_empty() {
+        return "WT".to_string();
+    }
+    if let Some((sa, sb, pair_score)) = worst_pair
+        && pair_score < worst_single.map_or(0.0, |s| s.indep_delta_e)
+    {
+        return format!(
+            "{}{}{}+{}{}{} ({pair_score:+.2})",
+            sa.wt_aa.to_char(),
+            sa.col_idx + 1,
+            sa.mut_aa.to_char(),
+            sb.wt_aa.to_char(),
+            sb.col_idx + 1,
+            sb.mut_aa.to_char(),
+        );
+    }
+    if let Some(single) = worst_single {
+        return format!(
+            "{}{}{} ({:+.2})",
+            single.wt_aa.to_char(),
+            single.col_idx + 1,
+            single.mut_aa.to_char(),
+            single.indep_delta_e,
+        );
+    }
+    "WT".to_string()
+}
+
+/// Computes single-site marginal probabilities `(p_a, p_b)` and joint probability `p_ab`
+/// under the symmetric Bayesian Dirichlet independent product prior ($\lambda = 1.0$)
+/// over `n_ij` co-occurring non-gap rows (`RM-52`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Row counts <= 1024 fit exactly in f32 mantissa"
+)]
+pub fn dirichlet_epistatic_probs(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> (f32, f32, f32) {
+    const LAMBDA: f32 = EPISTASIS_DIRICHLET_LAMBDA;
+    const AA_PRIOR: f32 = LAMBDA / 20.0;
+    let inv_denom = 1.0 / ((n_ij as f32) + LAMBDA);
+    let p_a = ((c_a as f32) + AA_PRIOR) * inv_denom;
+    let p_b = ((c_b as f32) + AA_PRIOR) * inv_denom;
+    let p_ind = p_a * p_b;
+    let p_ab = if c_ab == 0 && (c_a == 0 || c_b == 0) {
+        p_ind
+    } else {
+        ((c_ab as f32) + LAMBDA * p_ind) * inv_denom
+    };
+    (p_a, p_b, p_ab)
+}
+
+/// Computes the pairwise log-odds epistatic enrichment `log2(p_ab / (p_a * p_b))` in bits
+/// under the symmetric Bayesian Dirichlet product prior (`RM-52`).
+#[inline]
+#[must_use]
+pub fn pairwise_epistatic_log2_bits(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> f32 {
+    if n_ij == 0 || (c_ab == 0 && (c_a == 0 || c_b == 0)) {
+        return 0.0;
+    }
+    let (p_a, p_b, p_ab) = dirichlet_epistatic_probs(c_ab, c_a, c_b, n_ij);
+    let p_ind = p_a * p_b;
+    if p_ind <= 0.0 || p_ab <= 0.0 {
+        0.0
+    } else {
+        (p_ab / p_ind).log2()
+    }
+}
+
+struct BitmaskMiLookups {
+    log2_count: [f64; MAX_EPISTASIS_SAMPLED_ROWS + 1],
+    count_log2_count: [f64; MAX_EPISTASIS_SAMPLED_ROWS + 1],
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "k <= 1024 fits losslessly in f64"
+)]
+static BITMASK_MI_LOOKUPS: std::sync::LazyLock<BitmaskMiLookups> = std::sync::LazyLock::new(|| {
+    let mut log2_count = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
+    let mut count_log2_count = [0.0f64; MAX_EPISTASIS_SAMPLED_ROWS + 1];
+    for k in 1..=MAX_EPISTASIS_SAMPLED_ROWS {
+        let kf = k as f64;
+        let l2 = kf.log2();
+        log2_count[k] = l2;
+        count_log2_count[k] = kf * l2;
+    }
+    BitmaskMiLookups {
+        log2_count,
+        count_log2_count,
+    }
+});
+
+/// Computes the symmetric $M \times M$ matrix of coverage-damped, gap-excluded non-gap Mutual Information
+/// directly from `1,024`-bit [`SampledRowBitmask`] columns.
+#[must_use]
+pub fn compute_damped_mi_matrix_from_bitmasks(
+    col_residue_masks: &[[SampledRowBitmask; 21]],
+    ranked_cols: &[usize],
+) -> Vec<f64> {
+    let m = ranked_cols.len();
+    let mut mi_matrix = vec![0.0f64; m * m];
+    if m < 2 {
+        return mi_matrix;
+    }
+
+    let luts = &*BITMASK_MI_LOOKUPS;
+    let mut obs_slab = vec![SampledRowBitmask::default(); m * 20];
+    let mut obs_counts = vec![0u8; m];
+    for (slot_idx, &col_idx) in ranked_cols.iter().enumerate() {
+        if let Some(masks) = col_residue_masks.get(col_idx) {
+            let mut count = 0usize;
+            let base = slot_idx * 20;
+            for &mask in &masks[..20] {
+                if !mask.is_empty() {
+                    obs_slab[base + count] = mask;
+                    count += 1;
+                }
+            }
+            obs_counts[slot_idx] = u8::try_from(count).unwrap_or(0);
+        }
+    }
+
+    let mut marg_a = [0u32; 20];
+    let mut marg_b = [0u32; 20];
+
+    for a in 0..m {
+        let len_a = usize::from(obs_counts[a]);
+        if len_a < 2 {
+            continue;
+        }
+        let obs_a = &obs_slab[a * 20..a * 20 + len_a];
+        let non_gap_a = col_residue_masks[ranked_cols[a]][NON_GAP_BITMASK_SLOT];
+
+        for b in (a + 1)..m {
+            let len_b = usize::from(obs_counts[b]);
+            if len_b < 2 {
+                continue;
+            }
+            let obs_b = &obs_slab[b * 20..b * 20 + len_b];
+            let non_gap_b = col_residue_masks[ranked_cols[b]][NON_GAP_BITMASK_SLOT];
+            let n_ij = non_gap_a.and_popcnt(non_gap_b);
+            if n_ij == 0 {
+                continue;
+            }
+
+            let mut sum_ca_log2 = 0.0f64;
+            for (ia, &mask_a) in obs_a.iter().enumerate() {
+                let c_a = mask_a.and_popcnt(non_gap_b);
+                marg_a[ia] = c_a;
+                sum_ca_log2 += luts.count_log2_count[c_a as usize];
+            }
+            let mut sum_cb_log2 = 0.0f64;
+            for (ib, &mask_b) in obs_b.iter().enumerate() {
+                let c_b = mask_b.and_popcnt(non_gap_a);
+                marg_b[ib] = c_b;
+                sum_cb_log2 += luts.count_log2_count[c_b as usize];
+            }
+
+            let mut sum_cab_log2 = 0.0f64;
+            for (ia, &mask_a) in obs_a.iter().enumerate() {
+                let mut rem_a = marg_a[ia];
+                if rem_a == 0 {
+                    continue;
+                }
+                for (ib, &mask_b) in obs_b.iter().enumerate() {
+                    if marg_b[ib] == 0 {
+                        continue;
+                    }
+                    let c_ab = mask_a.and_popcnt(mask_b);
+                    if c_ab != 0 {
+                        sum_cab_log2 += luts.count_log2_count[c_ab as usize];
+                        rem_a -= c_ab;
+                        if rem_a == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let n_ij_f = f64::from(n_ij);
+            let mi = luts.log2_count[n_ij as usize]
+                + (sum_cab_log2 - sum_ca_log2 - sum_cb_log2) / n_ij_f;
+            let w_ij = n_ij_f / (n_ij_f + MI_COVERAGE_DAMPING_KAPPA);
+            let damped_mi = mi.max(0.0) * w_ij;
+            mi_matrix[a * m + b] = damped_mi;
+            mi_matrix[b * m + a] = damped_mi;
+        }
+    }
+
+    mi_matrix
+}
+
+/// Computes per-column APC marginal Mutual Information `(col_apc_marginal, mean_apc_mi)` across
+/// polymorphic columns for [`EpistasisGatingMode::ApcBackgroundCorrected`].
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Active column count m <= 128 and MI values fit in f32/f64"
+)]
+pub fn compute_apc_marginals_from_bitmasks(
+    col_residue_masks: &[[SampledRowBitmask; 21]],
+) -> (Vec<f32>, f32) {
+    let c_len = col_residue_masks.len();
+    let mut col_apc_marginal = vec![0.0f32; c_len];
+    if c_len < 2 {
+        return (col_apc_marginal, 0.0);
+    }
+
+    let poly_cols: Vec<usize> = (0..c_len)
+        .filter(|&c| {
+            col_residue_masks[c][..20]
+                .iter()
+                .filter(|m| !m.is_empty())
+                .take(2)
+                .count()
+                >= 2
+        })
+        .take(128)
+        .collect();
+    let m = poly_cols.len();
+    if m < 2 {
+        return (col_apc_marginal, 0.0);
+    }
+
+    let mi_matrix = compute_damped_mi_matrix_from_bitmasks(col_residue_masks, &poly_cols);
+    let denom_col = (m - 1) as f64;
+    let mut total_mi = 0.0f64;
+    for (a, &col_idx) in poly_cols.iter().enumerate() {
+        let sum_a: f64 = (0..m)
+            .filter(|&b| b != a)
+            .map(|b| mi_matrix[a * m + b])
+            .sum();
+        col_apc_marginal[col_idx] = (sum_a / denom_col) as f32;
+        total_mi += sum_a;
+    }
+    let mean_apc_mi = (total_mi / ((m * (m - 1)) as f64)) as f32;
+    (col_apc_marginal, mean_apc_mi)
+}
+
+/// Encodes a [`HoistedClusterEpistasisTable`] into a `PVEP` v1 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
+#[inline]
+#[must_use]
+pub fn encode_epistasis_table_binary(table: &HoistedClusterEpistasisTable) -> Vec<u8> {
+    table.encode_wire_bytes()
+}
+
+/// Decodes a [`HoistedClusterEpistasisTable`] from a `PVEP` v1 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
+#[inline]
+pub fn decode_epistasis_table_binary(bytes: &[u8]) -> anyhow::Result<HoistedClusterEpistasisTable> {
+    HoistedClusterEpistasisTable::decode_wire_bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pvep_wire_roundtrip_and_alignment() {
+        let cid = ClusterId::new(42).expect("nonzero");
+        let centroid = vec![Residue::M, Residue::A, Residue::C, Residue::K, Residue::E];
+        let mut masks = vec![[SampledRowBitmask::default(); 21]; 5];
+        for r in 0..300 {
+            for (c, &aa) in centroid.iter().enumerate() {
+                masks[c][aa.as_usize()].set(r);
+                masks[c][NON_GAP_BITMASK_SLOT].set(r);
+            }
+        }
+        let dms = vec![[-1.5f32; 20]; 5];
+        let uc = vec![true, false, true, false, false];
+        let dom = centroid.clone();
+        let contacts = HoistedColumn3dContacts::from_ca_coords(
+            &[
+                Some([0.0, 0.0, 0.0]),
+                Some([3.8, 0.0, 0.0]),
+                Some([7.6, 0.0, 0.0]),
+                Some([5.0, 4.0, 0.0]),
+                Some([2.0, 3.0, 0.0]),
+            ],
+            12.0,
+        );
+        let report = ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: 300,
+            active_columns: 5,
+            top_couplings: vec![ColumnEpistasisCoupling {
+                col_i: CentroidPos(0),
+                col_j: CentroidPos(4),
+                raw_mi_bits: 0.42,
+                mi_apc_bits: 0.31,
+                distance_angstroms: Some(3.6),
+            }],
+        };
+
+        let table = HoistedClusterEpistasisTable::new(centroid, 300, masks, dms, uc, dom, report)
+            .with_contacts_3d(Some(contacts));
+        assert_eq!(table.gating_mode, EpistasisGatingMode::Contact3dGated);
+        let wire = table.encode_wire_bytes();
+        let decoded = HoistedClusterEpistasisTable::decode_wire_bytes(&wire).expect("valid PVEP");
+        assert_eq!(decoded, table);
+    }
+
+    #[test]
+    fn test_1024_row_bitmask_512_site_ranked_cap_and_3d_vs_apc_gating() {
+        let cid = ClusterId::new(7).expect("nonzero");
+        let n_cols = 520usize;
+        let centroid = vec![Residue::A; n_cols];
+        let mut masks = vec![[SampledRowBitmask::default(); 21]; n_cols];
+        for r in 0..MAX_EPISTASIS_SAMPLED_ROWS {
+            for col in &mut masks {
+                col[Residue::A.as_usize()].set(r);
+                col[NON_GAP_BITMASK_SLOT].set(r);
+            }
+        }
+        // Co-mutate columns 0 and 10 into Residue::C in 250 of the 1024 rows (compensatory sub-clade)
+        for &c in &[0usize, 10usize] {
+            masks[c][Residue::A.as_usize()] = SampledRowBitmask::default();
+        }
+        for r in 250..MAX_EPISTASIS_SAMPLED_ROWS {
+            for &c in &[0usize, 10usize] {
+                masks[c][Residue::A.as_usize()].set(r);
+            }
+        }
+        for r in 0..250 {
+            masks[0][Residue::C.as_usize()].set(r);
+            masks[10][Residue::C.as_usize()].set(r);
+        }
+        assert_eq!(
+            masks[0][Residue::C.as_usize()].and_popcnt(masks[10][Residue::C.as_usize()]),
+            250
+        );
+
+        let mut dms = vec![[-0.5f32; 20]; n_cols];
+        // Make site 519 have a strong independent penalty (-4.5) and site 2 have a tiny penalty (-0.01)
+        dms[519][Residue::C.as_usize()] = -4.5;
+        dms[2][Residue::C.as_usize()] = -0.01;
+        let uc = vec![false; n_cols];
+        let dom = centroid.clone();
+        let report = ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: 1024,
+            active_columns: 2,
+            top_couplings: Vec::new(),
+        };
+
+        // 1. 3D Contact-Gated table where col 0 and col 10 are 25.0 A apart (> 12 A cutoff -> not in contact)
+        let mut coords: Vec<Option<[f32; 3]>> = vec![Some([50.0, 0.0, 0.0]); n_cols];
+        coords[0] = Some([0.0, 0.0, 0.0]);
+        coords[10] = Some([25.0, 0.0, 0.0]);
+        let contacts_far = HoistedColumn3dContacts::from_ca_coords(&coords, 12.0);
+        let table_far = HoistedClusterEpistasisTable::new(
+            centroid.clone(),
+            1024,
+            masks.clone(),
+            dms.clone(),
+            uc.clone(),
+            dom.clone(),
+            report.clone(),
+        )
+        .with_contacts_3d(Some(contacts_far));
+        assert_eq!(table_far.gating_mode, EpistasisGatingMode::Contact3dGated);
+
+        // Mutate all 520 positions to C (> 512 cap): site 519 (|-4.5|) must be retained while site 2 (|-0.01|) is dropped
+        let all_c = vec![Residue::C; n_cols];
+        let scan_far = table_far.scan_construct_mutations(&all_c);
+        assert_eq!(scan_far.total_mutated_positions, 520);
+        assert_eq!(scan_far.sites.len(), MAX_CONSTRUCT_MUTATED_SITES);
+        assert!(scan_far.sites.iter().any(|s| s.col_idx == 519));
+        assert!(!scan_far.sites.iter().any(|s| s.col_idx == 2));
+
+        // Double mutant at (0, 10) has 0 pairwise coupling when 25 A apart in Contact3dGated mode
+        let mut double_mut = centroid.clone();
+        double_mut[0] = Residue::C;
+        double_mut[10] = Residue::C;
+        let fit_far = table_far.evaluate_construct_residues(&double_mut);
+        assert_eq!(fit_far.delta_e_epistatic.abs(), 0.0);
+
+        // 2. When col 0 and col 10 are 6.0 A apart (<= 12 A), Contact3dGated evaluates positive coupling
+        coords[10] = Some([6.0, 0.0, 0.0]);
+        let contacts_near = HoistedColumn3dContacts::from_ca_coords(&coords, 12.0);
+        let table_near = HoistedClusterEpistasisTable::new(
+            centroid.clone(),
+            1024,
+            masks.clone(),
+            dms.clone(),
+            uc.clone(),
+            dom.clone(),
+            report.clone(),
+        )
+        .with_contacts_3d(Some(contacts_near));
+        let fit_near = table_near.evaluate_construct_residues(&double_mut);
+        assert!(fit_near.delta_e_epistatic > 0.1);
+
+        // 3. 1D ApcBackgroundCorrected fallback when no 3D contacts are provided
+        let table_apc =
+            HoistedClusterEpistasisTable::new(centroid, 1024, masks, dms, uc, dom, report);
+        assert_eq!(
+            table_apc.gating_mode,
+            EpistasisGatingMode::ApcBackgroundCorrected
+        );
+    }
+}

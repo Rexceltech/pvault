@@ -1,6 +1,6 @@
 //! Cost-based conjunction planner and predicate classification (`pvault_query::dsl::eval::fused::plan`).
 
-use crate::prosite::{MotifCompositionBounds, PrositePattern};
+use crate::prosite::{MotifCompositionBounds, PrositePattern, PrositeQueryExt};
 use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind,
     TerminusKind, TopologyComponentMask, member_cys_pct_q, quantize_u8_sign_preserving,

@@ -1,6 +1,7 @@
 use super::*;
 
 use pvault_core::packed::{pack_3di_5bit, pack_residues_5bit};
+use pvault_core::types::{Residue, State3Di};
 
 fn parse_seq(s: &str) -> Vec<Residue> {
     s.bytes().filter_map(Residue::from_ascii).collect()

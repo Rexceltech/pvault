@@ -912,10 +912,16 @@ pub(crate) fn cmd_evaluate_construct(
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let service = open_vault_service(&args.vault, explicit_p3d)?;
-    let selector = args.target.to_selector()?;
-    let cid = service.reader().resolve_cluster(selector)?;
+    let vault_label = args.vault.display().to_string();
+    let group = pvault_query::service::ResolvedVaultTargets::single(vault_label.clone(), service);
+    let (_, service, cid) = group.resolve_construct_cluster_target(
+        args.cluster_id,
+        args.family.as_deref(),
+        args.construct_seq.as_deref(),
+        None,
+    )?;
     let mut val = serde_json::json!({
-        "vault": args.vault.display().to_string(),
+        "vault": vault_label,
         "cluster_id": cid.get(),
     });
 
@@ -925,6 +931,7 @@ pub(crate) fn cmd_evaluate_construct(
         64,
         args.top_k.max(16),
     )?;
+    val["epistasis_gating_mode"] = serde_json::to_value(hoisted.gating_mode)?;
     val["epistasis"] = serde_json::to_value(&hoisted.epistasis_report)?;
 
     attach_cli_hoisted_suite(
@@ -1000,6 +1007,7 @@ fn attach_cli_hoisted_suite(
         if let Some(ref res) = base_res {
             let biophys = pvault_core::biophysics::BiophysicsSummaryDto::from_residues(res);
             let sp_cleavage_pos = pvault_core::biophysics::signal_peptide_cleavage_pos(res);
+            let soluble_core_crop = pvault_core::biophysics::compute_soluble_core_crop(res);
             obj.insert(
                 "construct_topology".to_owned(),
                 serde_json::json!({
@@ -1009,6 +1017,10 @@ fn attach_cli_hoisted_suite(
                     "coiled_coils": biophys.coiled_coils,
                     "longest_idr": biophys.longest_idr,
                 }),
+            );
+            obj.insert(
+                "soluble_core_crop".to_owned(),
+                serde_json::to_value(&soluble_core_crop)?,
             );
         }
     }

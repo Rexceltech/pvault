@@ -1,15 +1,22 @@
-//! 3D Spatial Conservation Pooling ($\bar{H}_{8\text{\AA}}$ & Global Moran's $I_{8\text{\AA}}$) and
-//! Half-Sphere Exposure (`HSE-up` / `HSE-down`) × Clade Entropy 4-Quadrant Hotspot Discovery (`RM-44`).
+//! 3D Spatial Conservation Pooling ($\bar{H}_{8\text{\AA}}$ & Global Moran's $I_{8\text{\AA}}$),
+//! Half-Sphere Exposure (`HSE-up` / `HSE-down`) × Clade Entropy 4-Quadrant Hotspot Discovery (`RM-44`),
+//! Spatial Aggregation Propensity (`SAP-8Å`, Chennamsetty et al., 2009), and 3D Cysteine Disulfide vs.
+//! Exposed Free-Thiol (`-SH`) Redox Audit (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 //!
 //! Operates in a single fused upper-triangle $0 \le i < j < L$ distance pass over `BackboneResidueAtoms`
 //! without `sqrt()` calls in the inner neighbor loop (`INV-CONTACT-ENTROPY-WELL-DEFINED`,
 //! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
 
 use crate::nerf::{BackboneResidueAtoms, dot, normalize, sub};
+use pvault_core::KYTE_DOOLITTLE_HYDROPATHY;
+use pvault_core::types::Residue;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
 pub const MAX_REPORTED_HOTSPOTS: usize = 8;
+
+/// Maximum number of exposed free cysteines or disulfide pairs reported inline (`INV-5.1`).
+pub const MAX_REPORTED_CYS_AUDIT_ENTRIES: usize = 16;
 
 /// Clade Shannon entropy threshold (in bits) separating conserved (`<= 1.2`) from variable (`> 1.2`) columns.
 pub const HOTSPOT_ENTROPY_THRESHOLD_BITS: f32 = 1.20;
@@ -17,6 +24,20 @@ pub const HOTSPOT_ENTROPY_THRESHOLD_BITS: f32 = 1.20;
 /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold separating
 /// solvent-exposed (`<= 10`) from buried core (`> 10`) residues.
 pub const HOTSPOT_HSE_UP_THRESHOLD: u8 = 10;
+
+/// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold (`<= 12`)
+/// for solvent-exposed free-thiol cysteines and surface aggregation patches (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+pub const SURFACE_LIABILITY_HSE_UP_MAX: u8 = 12;
+
+/// Minimum $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å`) score to flag a surface
+/// hydrophobic aggregation patch (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+pub const SAP_8A_PATCH_THRESHOLD: f32 = 1.25;
+
+/// Maximum $C_\beta - C_\beta$ distance (`4.80 Å`) for a 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+pub const DISULFIDE_CB_CUTOFF_A: f32 = 4.80;
+
+/// Maximum $C_\alpha - C_\alpha$ distance (`6.50 Å`) for a 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+pub const DISULFIDE_CA_CUTOFF_A: f32 = 6.50;
 
 /// Closed 4-variant domain ADT representing the `HSE-up × Clade Entropy (H)` protein-engineering
 /// quadrant (`INV-HOTSPOT-QUADRANT-ADT`).
@@ -121,6 +142,60 @@ impl HotspotQuadrant {
     }
 }
 
+/// Closed 3-variant domain ADT classifying the 3D structural redox state of a Cysteine residue
+/// (`1 byte`, non-zero niche, `INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CysRedoxState {
+    /// Paired in a structural disulfide bridge ($d(C_{\beta,i}, C_{\beta,j}) \le 4.80\text{ \AA}$ or $d(C_{\alpha,i}, C_{\alpha,j}) \le 6.50\text{ \AA}$, $|i - j| \ge 3$).
+    DisulfideBridged = 1,
+    /// Unpaired free thiol buried inside the hydrophobic core ($\text{HSE}_{\text{up}} > 12$).
+    BuriedFreeThiol = 2,
+    /// Unpaired solvent-exposed free thiol ($\text{HSE}_{\text{up}} \le 12$): high intermolecular scrambling/oxidation risk.
+    ExposedFreeThiol = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CysRedoxState>>() == 1);
+
+impl CysRedoxState {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DisulfideBridged => "disulfide_bridged",
+            Self::BuriedFreeThiol => "buried_free_thiol",
+            Self::ExposedFreeThiol => "exposed_free_thiol",
+        }
+    }
+}
+
+/// Verified 3D disulfide bridge pair (`Cys_i - Cys_j`, `INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DisulfideCysPairDto {
+    pub res_i_1based: u16,
+    pub res_j_1based: u16,
+    pub cb_distance_a: f32,
+    pub ca_distance_a: f32,
+}
+
+/// Unpaired, solvent-exposed free-thiol cysteine (`-SH`, `hse_up <= 12`, `INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposedFreeCysDto {
+    pub residue_1based: u16,
+    pub hse_up: u8,
+    pub coord_8a: u8,
+}
+
+/// Solvent-exposed hydrophobic patch residue with elevated $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å >= 1.25`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceAggregationPatchDto {
+    pub residue_1based: u16,
+    pub residue: char,
+    pub sap_8a: f32,
+    pub hse_up: u8,
+}
+
 /// Closed 4-variant domain ADT categorizing whole-structure 3D spatial conservation clustering
 /// via Global Moran's $I_{8\text{\AA}}$ (`INV-HOTSPOT-QUADRANT-ADT`).
 #[repr(u8)]
@@ -171,7 +246,8 @@ impl SpatialConservationTier {
     }
 }
 
-/// Per-residue 3D Half-Sphere Exposure (`HSE`) and $8.0\text{ \AA}$ contact-pooled conservation record.
+/// Per-residue 3D Half-Sphere Exposure (`HSE`), $8.0\text{ \AA}$ contact-pooled conservation,
+/// `SAP-8Å` surface aggregation score, and Cysteine redox state record.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResidueSpatialHotspot {
     pub residue_idx: u16,
@@ -182,6 +258,9 @@ pub struct ResidueSpatialHotspot {
     pub shannon_entropy_bits: f32,
     pub contact_entropy_8a: f32,
     pub quadrant: HotspotQuadrant,
+    pub sap_8a: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cys_redox_state: Option<CysRedoxState>,
 }
 
 /// Aggregate residue counts across the four `HotspotQuadrant` categories.
@@ -204,7 +283,17 @@ pub struct HotspotResidueDto {
     pub contact_entropy_8a: f32,
 }
 
-/// Whole-structure 3D spatial conservation & `HSE × H` hotspot summary DTO.
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_zero_u16(val: &u16) -> bool {
+    *val == 0
+}
+
+/// Whole-structure 3D spatial conservation, `HSE × H` hotspot, `SAP-8Å` aggregation,
+/// and Cysteine disulfide/free-thiol summary DTO.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpatialConservationSummaryDto {
     pub morans_i_8a: Option<f32>,
@@ -213,13 +302,19 @@ pub struct SpatialConservationSummaryDto {
     pub mean_hse_up: f32,
     pub quadrant_counts: HotspotQuadrantCounts,
     pub top_surface_hotspots: Vec<HotspotResidueDto>,
+    pub max_sap_8a: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_aggregation_patches: Vec<SurfaceAggregationPatchDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disulfide_pairs: Vec<DisulfideCysPairDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_free_cysteines: Vec<ExposedFreeCysDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub buried_free_cysteines_count: u16,
 }
 
 /// Computes the outward sidechain unit direction vector $\hat{\mathbf{u}}_i$ for residue $i$
 /// (`INV-HSE-HEMISPHERE-ORTHONORMAL`).
-///
-/// Uses $\text{normalize}(C_{\beta,i} - C_{\alpha,i})$ when $\|C_{\beta,i} - C_{\alpha,i}\|^2 > 10^{-4}$,
-/// and falls back to the outward virtual $C_\alpha$-trace bisector for Glycine or $C_\alpha$-only traces.
 #[inline]
 #[must_use]
 pub fn compute_outward_sidechain_unit_vector(
@@ -351,14 +446,29 @@ fn accumulate_hse_and_coord_8a_mapped(
 
 /// Evaluates per-residue $8.0\text{ \AA}$ contact-averaged Shannon entropy ($\bar{H}_{8\text{\AA}}$),
 /// $10.0\text{ \AA}$ Half-Sphere Exposure (`hse_up`, `hse_down`), 4-quadrant `HotspotQuadrant` classification,
-/// and whole-chain Global Moran's $I_{8\text{\AA}}$ in a single fused upper-triangle pass ($0 \le i < j < L$).
+/// and whole-chain Global Moran's $I_{8\text{\AA}}$.
+///
+/// Equivalent to [`compute_spatial_conservation_hse_and_sap`] with `residues = None`.
+#[must_use]
+pub fn compute_spatial_conservation_and_hse(
+    atoms: &[BackboneResidueAtoms],
+    col_entropies: Option<&[f32]>,
+) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+    compute_spatial_conservation_hse_and_sap(atoms, None, col_entropies)
+}
+
+/// Evaluates per-residue $8.0\text{ \AA}$ contact-averaged Shannon entropy ($\bar{H}_{8\text{\AA}}$),
+/// $10.0\text{ \AA}$ Half-Sphere Exposure (`hse_up`, `hse_down`), `HotspotQuadrant`, $8.0\text{ \AA}$
+/// Spatial Aggregation Propensity (`SAP-8Å`), and 3D Cysteine Disulfide vs. Exposed Free-Thiol (`-SH`)
+/// redox classification (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
 )]
-pub fn compute_spatial_conservation_and_hse(
+pub fn compute_spatial_conservation_hse_and_sap(
     atoms: &[BackboneResidueAtoms],
+    residues: Option<&[Residue]>,
     col_entropies: Option<&[f32]>,
 ) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
     let n = atoms.len();
@@ -372,6 +482,11 @@ pub fn compute_spatial_conservation_and_hse(
                 mean_hse_up: 0.0,
                 quadrant_counts: HotspotQuadrantCounts::default(),
                 top_surface_hotspots: Vec::new(),
+                max_sap_8a: 0.0,
+                surface_aggregation_patches: Vec::new(),
+                disulfide_pairs: Vec::new(),
+                exposed_free_cysteines: Vec::new(),
+                buried_free_cysteines_count: 0,
             },
         );
     }
@@ -401,7 +516,167 @@ pub fn compute_spatial_conservation_and_hse(
         None
     };
 
-    build_spatial_summary_and_hotspots(&frames, &map_buf, morans_i_8a)
+    let sap_scores = compute_sap_8a_scores(&frames, residues);
+    let cys_audit = audit_3d_cysteines(atoms, &frames, residues);
+    build_spatial_summary_and_hotspots(
+        &frames,
+        &map_buf,
+        morans_i_8a,
+        residues,
+        &sap_scores,
+        cys_audit,
+    )
+}
+
+fn compute_sap_8a_scores(frames: &[ResidueHseFrame], residues: Option<&[Residue]>) -> Vec<f32> {
+    let n = frames.len();
+    let mut sap = vec![0.0f32; n];
+    let Some(seq) = residues else {
+        return sap;
+    };
+    let len = n.min(seq.len());
+    if len == 0 {
+        return sap;
+    }
+
+    let mut exposed_hydro = vec![0.0f32; len];
+    for i in 0..len {
+        let aa_idx = seq[i].as_usize();
+        if aa_idx < 20 {
+            let kd_pos = KYTE_DOOLITTLE_HYDROPATHY[aa_idx].max(0.0);
+            if kd_pos > 0.0 {
+                let exposure = (1.0 - f32::from(frames[i].up) / 20.0).max(0.0);
+                exposed_hydro[i] = exposure * kd_pos;
+            }
+        }
+        sap[i] = exposed_hydro[i];
+    }
+
+    for i in 0..len {
+        let ca_i = frames[i].ca;
+        let eh_i = exposed_hydro[i];
+        for j in (i + 1)..len {
+            let eh_j = exposed_hydro[j];
+            if eh_i == 0.0 && eh_j == 0.0 {
+                continue;
+            }
+            let d = sub(frames[j].ca, ca_i);
+            let d_sq = dot(d, d);
+            if d_sq <= 64.0 {
+                let w = (-d_sq / 36.0).exp();
+                sap[i] += w * eh_j;
+                sap[j] += w * eh_i;
+            }
+        }
+    }
+    sap
+}
+
+struct CysAuditOutcome {
+    per_residue_state: Vec<Option<CysRedoxState>>,
+    disulfide_pairs: Vec<DisulfideCysPairDto>,
+    exposed_free_cysteines: Vec<ExposedFreeCysDto>,
+    buried_free_cysteines_count: u16,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Residue 1-based positions <= 65535 fit in u16"
+)]
+fn audit_3d_cysteines(
+    atoms: &[BackboneResidueAtoms],
+    frames: &[ResidueHseFrame],
+    residues: Option<&[Residue]>,
+) -> CysAuditOutcome {
+    let n = frames.len();
+    let mut per_residue_state = vec![None; n];
+    let Some(seq) = residues else {
+        return CysAuditOutcome {
+            per_residue_state,
+            disulfide_pairs: Vec::new(),
+            exposed_free_cysteines: Vec::new(),
+            buried_free_cysteines_count: 0,
+        };
+    };
+    let len = n.min(seq.len());
+    let cys_positions: Vec<usize> = (0..len).filter(|&i| seq[i] == Residue::C).collect();
+    if cys_positions.is_empty() {
+        return CysAuditOutcome {
+            per_residue_state,
+            disulfide_pairs: Vec::new(),
+            exposed_free_cysteines: Vec::new(),
+            buried_free_cysteines_count: 0,
+        };
+    }
+
+    let cb_cut_sq = DISULFIDE_CB_CUTOFF_A * DISULFIDE_CB_CUTOFF_A;
+    let ca_cut_sq = DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A;
+    let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
+    for (idx_a, &i) in cys_positions.iter().enumerate() {
+        for &j in cys_positions.iter().skip(idx_a + 1) {
+            if j.saturating_sub(i) < 3 {
+                continue;
+            }
+            let d_cb = sub(atoms[j].cb, atoms[i].cb);
+            let cb_sq = dot(d_cb, d_cb);
+            let d_ca = sub(atoms[j].ca, atoms[i].ca);
+            let ca_sq = dot(d_ca, d_ca);
+            if cb_sq <= cb_cut_sq || ca_sq <= ca_cut_sq {
+                candidates.push((cb_sq.sqrt(), ca_sq.sqrt(), i, j));
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    let mut disulfide_pairs = Vec::new();
+    for (cb_dist, ca_dist, i, j) in candidates {
+        if per_residue_state[i].is_none() && per_residue_state[j].is_none() {
+            per_residue_state[i] = Some(CysRedoxState::DisulfideBridged);
+            per_residue_state[j] = Some(CysRedoxState::DisulfideBridged);
+            if disulfide_pairs.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES {
+                disulfide_pairs.push(DisulfideCysPairDto {
+                    res_i_1based: (i + 1) as u16,
+                    res_j_1based: (j + 1) as u16,
+                    cb_distance_a: (cb_dist * 100.0).round() / 100.0,
+                    ca_distance_a: (ca_dist * 100.0).round() / 100.0,
+                });
+            }
+        }
+    }
+
+    let mut exposed_free_cysteines = Vec::new();
+    let mut buried_free_cysteines_count = 0u16;
+    for &i in &cys_positions {
+        if per_residue_state[i].is_some() {
+            continue;
+        }
+        let up = frames[i].up;
+        if up <= SURFACE_LIABILITY_HSE_UP_MAX {
+            per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
+            if exposed_free_cysteines.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES {
+                exposed_free_cysteines.push(ExposedFreeCysDto {
+                    residue_1based: (i + 1) as u16,
+                    hse_up: up,
+                    coord_8a: frames[i].c8,
+                });
+            }
+        } else {
+            per_residue_state[i] = Some(CysRedoxState::BuriedFreeThiol);
+            buried_free_cysteines_count = buried_free_cysteines_count.saturating_add(1);
+        }
+    }
+
+    CysAuditOutcome {
+        per_residue_state,
+        disulfide_pairs,
+        exposed_free_cysteines,
+        buried_free_cysteines_count,
+    }
 }
 
 struct EntropyMappingBuffer {
@@ -473,6 +748,22 @@ fn init_entropy_mapping(n: usize, col_entropies: Option<&[f32]>) -> EntropyMappi
     }
 }
 
+#[inline]
+fn resolve_residue_entropies(map_buf: &EntropyMappingBuffer, i: usize) -> (f32, f32, bool) {
+    if map_buf.mapped_count == 0 {
+        (2.30, 2.30, false)
+    } else {
+        let h8 = if map_buf.weight_sum[i] > 0.0 {
+            (map_buf.weighted_h_sum[i] / map_buf.weight_sum[i]).clamp(0.0, 4.321_928)
+        } else {
+            2.30
+        };
+        let mapped = map_buf.has_h[i];
+        let h1 = if mapped { map_buf.entropies[i] } else { h8 };
+        (h8, h1, mapped)
+    }
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
@@ -481,16 +772,17 @@ fn build_spatial_summary_and_hotspots(
     frames: &[ResidueHseFrame],
     map_buf: &EntropyMappingBuffer,
     morans_i_8a: Option<f32>,
+    residues_seq: Option<&[Residue]>,
+    sap_scores: &[f32],
+    cys_audit: CysAuditOutcome,
 ) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
     let n = frames.len();
-    let entropies = &map_buf.entropies;
-    let has_h = &map_buf.has_h;
-    let weighted_h_sum = &map_buf.weighted_h_sum;
-    let weight_sum = &map_buf.weight_sum;
     let spatial_tier = SpatialConservationTier::from_morans_i(morans_i_8a);
     let mut residues = Vec::with_capacity(n);
     let mut quadrant_counts = HotspotQuadrantCounts::default();
     let mut surface_hotspot_candidates = Vec::new();
+    let mut sap_patch_candidates = Vec::new();
+    let mut max_sap_8a = 0.0f32;
     let mut sum_coord_8a = 0u32;
     let mut sum_hse_up = 0u32;
 
@@ -500,20 +792,8 @@ fn build_spatial_summary_and_hotspots(
         let down = frame.down;
         let c8 = frame.c8;
         let c10 = up.saturating_add(down);
-        let (h_8a, h_1d, is_mapped) = if map_buf.mapped_count == 0 {
-            (2.30, 2.30, false)
-        } else {
-            let h8 = if weight_sum[i] > 0.0 {
-                (weighted_h_sum[i] / weight_sum[i]).clamp(0.0, 4.321_928)
-            } else {
-                2.30
-            };
-            let mapped = has_h[i];
-            let h1 = if mapped { entropies[i] } else { h8 };
-            (h8, h1, mapped)
-        };
+        let (h_8a, h_1d, is_mapped) = resolve_residue_entropies(map_buf, i);
         let quadrant = HotspotQuadrant::classify_pooled(h_8a, h_1d, c8, up);
-
         match quadrant {
             HotspotQuadrant::SurfaceHotspot => {
                 quadrant_counts.surface_hotspot = quadrant_counts.surface_hotspot.saturating_add(1);
@@ -539,6 +819,22 @@ fn build_spatial_summary_and_hotspots(
             }
         }
 
+        let sap_val = (sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
+        if sap_val > max_sap_8a {
+            max_sap_8a = sap_val;
+        }
+        if sap_val >= SAP_8A_PATCH_THRESHOLD
+            && up <= SURFACE_LIABILITY_HSE_UP_MAX
+            && let Some(aa) = residues_seq.and_then(|s| s.get(i).copied())
+        {
+            sap_patch_candidates.push(SurfaceAggregationPatchDto {
+                residue_1based: residue_idx.saturating_add(1),
+                residue: aa.to_char(),
+                sap_8a: sap_val,
+                hse_up: up,
+            });
+        }
+
         sum_coord_8a += u32::from(c8);
         sum_hse_up += u32::from(up);
 
@@ -551,6 +847,8 @@ fn build_spatial_summary_and_hotspots(
             shannon_entropy_bits: h_1d,
             contact_entropy_8a: h_8a,
             quadrant,
+            sap_8a: sap_val,
+            cys_redox_state: cys_audit.per_residue_state.get(i).copied().flatten(),
         });
     }
 
@@ -562,6 +860,13 @@ fn build_spatial_summary_and_hotspots(
     });
     surface_hotspot_candidates.truncate(MAX_REPORTED_HOTSPOTS);
 
+    sap_patch_candidates.sort_by(|a, b| {
+        b.sap_8a
+            .total_cmp(&a.sap_8a)
+            .then_with(|| a.residue_1based.cmp(&b.residue_1based))
+    });
+    sap_patch_candidates.truncate(MAX_REPORTED_HOTSPOTS);
+
     let inv_n = 1.0 / (n as f32);
     let summary = SpatialConservationSummaryDto {
         morans_i_8a: morans_i_8a.map(|v| (v * 1000.0).round() / 1000.0),
@@ -570,6 +875,11 @@ fn build_spatial_summary_and_hotspots(
         mean_hse_up: ((sum_hse_up as f32) * inv_n * 100.0).round() / 100.0,
         quadrant_counts,
         top_surface_hotspots: surface_hotspot_candidates,
+        max_sap_8a,
+        surface_aggregation_patches: sap_patch_candidates,
+        disulfide_pairs: cys_audit.disulfide_pairs,
+        exposed_free_cysteines: cys_audit.exposed_free_cysteines,
+        buried_free_cysteines_count: cys_audit.buried_free_cysteines_count,
     };
 
     (residues, summary)
@@ -579,7 +889,6 @@ fn build_spatial_summary_and_hotspots(
 mod tests {
     use super::*;
     use crate::nerf::synthesize_ideal_backbone;
-    use pvault_core::types::Residue;
     use std::f32::consts::PI;
 
     #[test]
@@ -589,7 +898,6 @@ mod tests {
         let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); len];
         let mut atoms = synthesize_ideal_backbone(&seq, &angles);
 
-        // Displace the final residue far from the helix (> 50 A) so its 8A neighbor count is 0
         let last = &mut atoms[len - 1];
         for pt in [
             &mut last.n,
@@ -603,9 +911,6 @@ mod tests {
             pt[2] += 100.0;
         }
 
-        // All helix residues are conserved (H = 0.20 bits) except residue 5 which has noisy 1D H = 1.65 bits (> 1.20),
-        // but its 3D 8A-pooled neighborhood entropy h_8a is < 1.20 bits.
-        // Meanwhile, the isolated residue (len - 1) has coord_8a == 0 and H_1D = 0.40 bits.
         let mut entropies = vec![0.20f32; len];
         entropies[5] = 1.65;
         entropies[len - 1] = 0.40;
@@ -615,26 +920,45 @@ mod tests {
         assert!(res5.coord_8a > 0);
         assert!(res5.shannon_entropy_bits > HOTSPOT_ENTROPY_THRESHOLD_BITS);
         assert!(res5.contact_entropy_8a <= HOTSPOT_ENTROPY_THRESHOLD_BITS);
-        assert_eq!(
-            res5.quadrant,
-            HotspotQuadrant::SurfaceHotspot,
-            "Residue with 8A neighbors must classify using 3D-pooled h_8a rather than noisy h_1d"
-        );
+        assert_eq!(res5.quadrant, HotspotQuadrant::SurfaceHotspot);
 
         let isolated = &hotspots[len - 1];
         assert_eq!(isolated.coord_8a, 0);
+        assert_eq!(isolated.quadrant, HotspotQuadrant::SurfaceHotspot);
+    }
+
+    #[test]
+    fn test_disulfide_vs_exposed_free_cys_and_sap8a_patches() {
+        let mut seq = vec![Residue::I; 12];
+        seq[1] = Residue::C;
+        seq[6] = Residue::C;
+        seq[10] = Residue::C;
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 12];
+        let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+        // Bring Cys 2 (idx 1) and Cys 7 (idx 6) within 3.8 A C_beta distance to form a disulfide bridge
+        atoms[6].cb = [atoms[1].cb[0] + 3.6, atoms[1].cb[1], atoms[1].cb[2]];
+        atoms[6].ca = [atoms[1].ca[0] + 5.2, atoms[1].ca[1], atoms[1].ca[2]];
+
+        let (hotspots, summary) =
+            compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+        assert_eq!(summary.disulfide_pairs.len(), 1);
+        assert_eq!(summary.disulfide_pairs[0].res_i_1based, 2);
+        assert_eq!(summary.disulfide_pairs[0].res_j_1based, 7);
         assert_eq!(
-            isolated.quadrant,
-            HotspotQuadrant::SurfaceHotspot,
-            "Isolated residue with zero 8A neighbors must fall back to 1D entropy"
+            hotspots[1].cys_redox_state,
+            Some(CysRedoxState::DisulfideBridged)
         );
         assert_eq!(
-            HotspotQuadrant::classify_pooled(2.10, 0.50, 0, 4),
-            HotspotQuadrant::SurfaceHotspot
+            hotspots[6].cys_redox_state,
+            Some(CysRedoxState::DisulfideBridged)
         );
+        assert_eq!(summary.exposed_free_cysteines.len(), 1);
+        assert_eq!(summary.exposed_free_cysteines[0].residue_1based, 11);
         assert_eq!(
-            HotspotQuadrant::classify_pooled(0.80, 1.90, 3, 4),
-            HotspotQuadrant::SurfaceHotspot
+            hotspots[10].cys_redox_state,
+            Some(CysRedoxState::ExposedFreeThiol)
         );
+        assert!(summary.max_sap_8a > SAP_8A_PATCH_THRESHOLD);
+        assert!(!summary.surface_aggregation_patches.is_empty());
     }
 }

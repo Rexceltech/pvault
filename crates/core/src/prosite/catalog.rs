@@ -8,12 +8,18 @@
 
 use super::PrositePattern;
 use super::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
-use crate::service::MotifSpanDto;
-use pvault_core::biophysics::AaComposition;
-use pvault_core::types::{Residue, State3Di};
+use crate::biophysics::AaComposition;
+use crate::types::{Residue, State3Di};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::LazyLock;
+
+/// 1-based inclusive motif match interval `(start_pos, end_pos)` for JSON/MCP serialization.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MotifSpanDto {
+    pub start_pos: u16,
+    pub end_pos: u16,
+}
 
 /// Closed biological/engineering category for [`CuratedMotifEntry`] and [`NamedMotifDto`] (`INV-DOMAIN-ADT-NICHE-0`).
 #[repr(u8)]

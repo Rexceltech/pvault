@@ -296,15 +296,13 @@ impl<S: VaultStorage> McpServer<S> {
     pub(crate) fn tool_evaluate_construct(&self, args: &Value) -> anyhow::Result<Value> {
         let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
         let audit_mode = params.resolve_audit_mode()?;
-        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+        let (concrete_vname, svc, cluster_id) = self.resolve_construct_vault_and_cluster(
             params.vault.as_deref(),
+            params.cluster_id,
             params.family_name.as_deref(),
+            params.construct_seq.as_deref(),
             params.where_clause.as_deref(),
         )?;
-        let reader = svc.reader();
-        let selector =
-            Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
-        let cluster_id = reader.resolve_cluster(selector)?;
         let scope_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
             &svc,
@@ -346,6 +344,7 @@ impl<S: VaultStorage> McpServer<S> {
                     "vault": concrete_vname,
                     "cluster_id": report.cluster_id.get(),
                     "evaluated_seqs": clade_profile.matched_seq_count,
+                    "epistasis_gating_mode": hoisted.gating_mode,
                     "active_columns": report.active_columns,
                     "top_couplings": report.top_couplings,
                 })
@@ -396,8 +395,74 @@ impl<S: VaultStorage> McpServer<S> {
                 obj.insert("download_url".to_owned(), json!(download_url));
             }
         }
+        Self::enforce_evaluate_construct_frame_budget(&mut val);
 
         Ok(val)
+    }
+
+    fn enforce_evaluate_construct_frame_budget(val: &mut Value) {
+        const STAGE_A_PAYLOAD_TARGET_BYTES: usize = 1750;
+        if let Some(obj) = val.as_object_mut()
+            && let Some(crop) = obj
+                .get_mut("soluble_core_crop")
+                .and_then(Value::as_object_mut)
+        {
+            let was_cropped = crop
+                .get("was_cropped")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !was_cropped {
+                crop.remove("cropped_fasta_sequence");
+            }
+        }
+        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
+            return;
+        }
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
+                arr.truncate(6);
+            }
+            if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
+                arr.truncate(6);
+            }
+            if let Some(surf) = obj.get_mut("surface_audit").and_then(Value::as_object_mut) {
+                if let Some(arr) = surf
+                    .get_mut("surface_aggregation_patches")
+                    .and_then(Value::as_array_mut)
+                {
+                    arr.truncate(2);
+                }
+                if let Some(arr) = surf
+                    .get_mut("exposed_free_cysteines")
+                    .and_then(Value::as_array_mut)
+                {
+                    arr.truncate(2);
+                }
+            }
+        }
+        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
+            return;
+        }
+        if let Some(obj) = val.as_object_mut()
+            && let Some(crop) = obj
+                .get_mut("soluble_core_crop")
+                .and_then(Value::as_object_mut)
+        {
+            crop.remove("spans");
+            crop.remove("cropped_fasta_sequence");
+        }
+        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
+            return;
+        }
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("surface_audit");
+            if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
+                arr.truncate(4);
+            }
+            if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
+                arr.truncate(4);
+            }
+        }
     }
 
     fn attach_hoisted_batch_and_dms(
@@ -483,17 +548,40 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<Value> {
         let reader = svc.reader();
         let fitness = hoisted.evaluate_construct_residues(construct_residues);
-        let (bound_cofactors, contact_positions) = reader
+        let (bound_cofactors, contact_positions, surface_audit) = reader
             .cluster_meta(cluster_id)
             .and_then(|m| pvault_core::types::SeqId::new(m.first_seq_id))
             .and_then(|sid| {
                 let rep_seq = reader.decode_sequence(sid).ok()?;
-                svc.resolve_sequence_ensemble_3d(sid, &rep_seq).ok()
+                let ens = svc.resolve_sequence_ensemble_3d(sid, &rep_seq).ok()?;
+                let surf = ens
+                    .ensemble
+                    .state0
+                    .reconstruct_full(&rep_seq)
+                    .ok()
+                    .map(|atoms0| {
+                        let seq_for_audit = if construct_residues.len() == atoms0.len() {
+                            construct_residues
+                        } else {
+                            &rep_seq
+                        };
+                        let (_, s) =
+                            pvault_query::service::compute_spatial_conservation_hse_and_sap(
+                                &atoms0,
+                                Some(seq_for_audit),
+                                None,
+                            );
+                        json!({
+                            "max_sap_8a": s.max_sap_8a,
+                            "surface_aggregation_patches": s.surface_aggregation_patches,
+                            "disulfide_pairs": s.disulfide_pairs,
+                            "exposed_free_cysteines": s.exposed_free_cysteines,
+                            "buried_free_cysteines_count": s.buried_free_cysteines_count,
+                        })
+                    });
+                Some((ens.bound_cofactors, ens.cofactor_contact_positions, surf))
             })
-            .map_or_else(
-                || (Vec::new(), Vec::new()),
-                |ens| (ens.bound_cofactors, ens.cofactor_contact_positions),
-            );
+            .unwrap_or_else(|| (Vec::new(), Vec::new(), None));
         let summary = Self::build_construct_violations(
             reader,
             cluster_id,
@@ -506,10 +594,13 @@ impl<S: VaultStorage> McpServer<S> {
             pvault_core::biophysics::BiophysicsSummaryDto::from_residues(construct_residues);
         let sp_cleavage_pos =
             pvault_core::biophysics::signal_peptide_cleavage_pos(construct_residues);
-        Ok(json!({
+        let soluble_core_crop =
+            pvault_core::biophysics::compute_soluble_core_crop(construct_residues);
+        let mut out = json!({
             "vault": concrete_vname,
             "cluster_id": cluster_id.get(),
             "evaluated_seqs": clade_profile.matched_seq_count,
+            "epistasis_gating_mode": hoisted.gating_mode,
             "construct_len": construct_residues.len(),
             "pct_id_to_centroid": summary.pct_id_to_centroid,
             "cov_to_centroid": summary.cov_to_centroid,
@@ -524,7 +615,12 @@ impl<S: VaultStorage> McpServer<S> {
                 "coiled_coils": biophys.coiled_coils,
                 "longest_idr": biophys.longest_idr,
             },
-        }))
+            "soluble_core_crop": soluble_core_crop,
+        });
+        if let (Some(surf), Some(obj)) = (surface_audit, out.as_object_mut()) {
+            obj.insert("surface_audit".to_owned(), surf);
+        }
+        Ok(out)
     }
 
     fn build_construct_violations(

@@ -71,9 +71,8 @@ impl<S: VaultStorage> McpServer<S> {
                 Some(&clade_bm),
             )?;
             dto.top_tax_ids.truncate(3);
-            if let Some(ref mut sc) = dto.spatial_conservation {
-                sc.top_surface_hotspots.truncate(2);
-            }
+            dto.most_conserved_columns.truncate(3);
+            Self::trim_inspect_spatial_conservation(&mut dto, 1);
             let mut val = serde_json::to_value(dto)?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("vault".to_owned(), json!(concrete_vname));
@@ -105,14 +104,24 @@ impl<S: VaultStorage> McpServer<S> {
 
         let mut dto = svc.inspect_cluster_filtered(selector, 5, where_bm.as_ref())?;
         dto.top_tax_ids.truncate(5);
-        if let Some(ref mut sc) = dto.spatial_conservation {
-            sc.top_surface_hotspots.truncate(3);
-        }
+        Self::trim_inspect_spatial_conservation(&mut dto, 3);
         let mut val = serde_json::to_value(dto)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
         }
         Ok(val)
+    }
+
+    fn trim_inspect_spatial_conservation(
+        dto: &mut pvault_query::service::ClusterInspectionDto,
+        max_hotspots: usize,
+    ) {
+        if let Some(ref mut sc) = dto.spatial_conservation {
+            sc.top_surface_hotspots.truncate(max_hotspots);
+            sc.surface_aggregation_patches.clear();
+            sc.disulfide_pairs.clear();
+            sc.exposed_free_cysteines.clear();
+        }
     }
 
     /// Tool 5: `pvault_measure_3d_geometry`
@@ -190,6 +199,9 @@ impl<S: VaultStorage> McpServer<S> {
         };
         if let Some(ref mut sc) = dto.spatial_conservation {
             sc.top_surface_hotspots.truncate(3);
+            sc.surface_aggregation_patches.truncate(2);
+            sc.disulfide_pairs.truncate(2);
+            sc.exposed_free_cysteines.truncate(2);
         }
 
         let mut val = serde_json::to_value(&dto)?;

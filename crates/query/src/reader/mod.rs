@@ -17,9 +17,12 @@ pub use conservation::{
     VaultConservationExt, WindowedDmsReport,
 };
 pub use epistasis::{
-    HoistedClusterEpistasisTable, HoistedConstructSuiteReport, HoistedConstructSuiteRequest,
-    MAX_EPISTASIS_SAMPLED_ROWS, SampledRowBitmask, VaultEpistasisExt, parse_batch_fasta_constructs,
-    parse_dms_window_spec, parse_labeled_construct_sequence,
+    DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, EpistasisGatingMode, HoistedClusterEpistasisTable,
+    HoistedColumn3dContacts, HoistedConstructSuiteReport, HoistedConstructSuiteRequest,
+    HoistedTableCladeExt, MAX_CONSTRUCT_MUTATED_SITES, MAX_EPISTASIS_SAMPLED_ROWS,
+    SampledRowBitmask, VaultEpistasisExt, WIRE_MAGIC_EPISTASIS, decode_epistasis_table_binary,
+    encode_epistasis_table_binary, parse_batch_fasta_constructs, parse_dms_window_spec,
+    parse_labeled_construct_sequence,
 };
 pub use export::{
     ClusterBlockContext, ExportedA3mRow, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,

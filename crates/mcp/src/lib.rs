@@ -230,6 +230,45 @@ impl<S: VaultStorage> McpServer<S> {
         Ok((primary_name, primary_svc))
     }
 
+    /// Resolves `(concrete_vault_name, VaultService<S>, ClusterId)` for `pvault_evaluate_construct`
+    /// enforcing `INV-GROUP-CLUSTER-DISAMBIGUATE-1` and sequence-only auto-cluster discovery.
+    pub fn resolve_construct_vault_and_cluster(
+        &self,
+        vault_name: Option<&str>,
+        cluster_id: Option<u32>,
+        family_name: Option<&str>,
+        construct_seq: Option<&str>,
+        where_clause: Option<&str>,
+    ) -> anyhow::Result<(String, VaultService<S>, pvault_core::types::ClusterId)> {
+        let handle_vault_hint = where_clause
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|w| FilterExpr::parse(w).ok())
+            .and_then(|expr| self.find_handle_vault_in_expr(&expr));
+
+        let mut group = self.resolve_vault_targets(vault_name)?;
+        let is_default_req = Self::is_default_vault_request(vault_name);
+        if is_default_req && group.len() <= 1 {
+            if cluster_id.is_some() && family_name.is_none() {
+                let (vname, svc) =
+                    self.resolve_smart_primary_vault(vault_name, family_name, where_clause)?;
+                group = pvault_query::service::ResolvedVaultTargets::single(vname, svc);
+            } else {
+                let all_cands = self.sorted_named_vault_candidates();
+                if !all_cands.is_empty() {
+                    group = pvault_query::service::ResolvedVaultTargets::new("default", all_cands);
+                }
+            }
+        }
+
+        group.resolve_construct_cluster_target(
+            cluster_id,
+            family_name,
+            construct_seq,
+            handle_vault_hint.as_deref(),
+        )
+    }
+
     /// Resolves a single concrete `(concrete_vault_name, VaultService<S>)`, automatically routing
     /// to a registered vault when `vault_name` is omitted (`None` or `"default"`) and:
     /// - `family_name` is provided and resolves in a registered vault (e.g. `pfam_a`) when absent in default, or

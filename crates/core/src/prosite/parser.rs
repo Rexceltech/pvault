@@ -2,8 +2,8 @@
 
 use super::{
     KYTE_DOOLITTLE_TENTHS, MAX_MOTIF_BRANCHES, MotifCompositionBounds, MotifQuantifier,
-    MotifSyntaxDialect, ParsedMotifToken, PrositeBranch, PrositePattern, Q74_ASP, Q74_C_TERM,
-    Q74_N_TERM, Residue, State3Di, TerminalAnchorSpec, TerminusKind, residue_charge_ph74,
+    MotifSyntaxDialect, ParsedMotifToken, PrositeBranch, Q74_ASP, Q74_C_TERM, Q74_N_TERM, Residue,
+    State3Di, TerminalAnchorSpec, TerminusKind, residue_charge_ph74,
 };
 
 pub(super) fn detect_motif_dialect(pattern: &str) -> MotifSyntaxDialect {
@@ -883,33 +883,4 @@ pub(super) fn parse_3di_class(base: &str) -> anyhow::Result<[bool; State3Di::COU
         return Ok(mask);
     }
     anyhow::bail!("Unrecognized 3Di motif token '{base}'");
-}
-
-impl PrositePattern {
-    /// Evaluates this compiled [`PrositePattern`] directly over a 5-bit packed `.p3d` residue slice
-    /// without unpacking into a `Vec<Residue>`.
-    #[inline]
-    #[must_use]
-    pub fn matches_p3d_residue_slice(
-        &self,
-        slice: pvault_storage::p3d::P3dResidueSlice<'_>,
-    ) -> bool {
-        match slice {
-            pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
-                self.is_match_packed(packed_5bit, len)
-            }
-            pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
-                packed_5bit,
-                chain_len,
-                start_0based,
-                slice_len,
-            } => {
-                let end_0based = u32::from(start_0based).saturating_add(u32::from(slice_len));
-                if slice_len == 0 || end_0based > u32::from(chain_len) {
-                    return false;
-                }
-                self.is_match_packed_subwindow(packed_5bit, start_0based, slice_len)
-            }
-        }
-    }
 }
