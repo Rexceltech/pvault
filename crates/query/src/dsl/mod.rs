@@ -55,7 +55,7 @@ mod tests {
 
     #[test]
     fn test_dsl_parser_all_57_canonical_fields() {
-        assert_eq!(CanonicalFilterField::ALL.len(), 57);
+        assert_eq!(CanonicalFilterField::ALL.len(), 58);
         for &field in CanonicalFilterField::ALL {
             assert_eq!(CanonicalFilterField::parse_str(field.as_str()), Some(field));
             assert_eq!(
@@ -120,6 +120,8 @@ mod tests {
             "a280 >= 1.0",
             "fcr <= 25.0",
             "max_hydro_19 >= 1.6",
+            "tm_helices = 0",
+            "tm_helices >= 2",
             "motif = 'C-x(2,4)-C-x(3)-[LIVMFYWC]-x(8)-H-x(3,5)-H'",
             "motif != 'N-x-[ST]'",
             "motif CONTAINS '[AC]-x-V-x(4)-{ED}'",
@@ -621,5 +623,90 @@ mod tests {
         let q_arch_wildcard = FilterExpr::parse("arch = 'PF00001~*'").unwrap();
         let bm_arch_wildcard = svc.evaluate_filter_expr(&q_arch_wildcard).unwrap();
         assert!(!bm_arch_wildcard.is_empty());
+    }
+
+    #[test]
+    fn test_tm_helices_short_hydrophobic_sequences_and_multi_predicate_bounds() {
+        use crate::dsl::optimizer::optimize_filter_expr;
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        let sto = "\
+# STOCKHOLM 1.0
+#=GF ID ShortHydro
+#=GF AC PF90001.1
+SHORT_HYDRO_1/1-12 IIIIIIIIIIII
+SHORT_HYDRO_2/1-12 IIIIIIIIIIIV
+//
+# STOCKHOLM 1.0
+#=GF ID Soluble20
+#=GF AC PF90002.1
+SOL_1/1-20 ACDEFGHIKLMNPQRSTVWY
+SOL_2/1-20 ACDEFGHIKLMNPQRSTVWF
+//
+# STOCKHOLM 1.0
+#=GF ID SingleTm20
+#=GF AC PF90003.1
+TM1_1/1-20 LLLLLLLLLLIIIIIIIIII
+TM1_2/1-20 LLLLLLLLLLIIIIIIIIIV
+//
+# STOCKHOLM 1.0
+#=GF ID DoubleTm42
+#=GF AC PF90004.1
+TM2_1/1-42 LLLLLLLLLLIIIIIIIIIIKKLLLLLLLLLLIIIIIIIIII
+TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
+//
+";
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+        let vault_path = tmp.path().join("tm_helices_edge_cases.pvault");
+        writer.finish(&vault_path).unwrap();
+        let reader =
+            Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+        let svc = crate::service::VaultService::new(reader);
+
+        let eval = |q: &str| -> Vec<u32> {
+            let parsed = FilterExpr::parse(q).unwrap();
+            let opt = optimize_filter_expr(&parsed);
+            svc.evaluate_filter_expr(&opt.expr)
+                .unwrap()
+                .iter()
+                .collect()
+        };
+
+        // Seq IDs: 0,1 = ShortHydro (len 12, max_hydro_19 = 4.5, tm_helices = 0)
+        //          2,3 = Soluble20  (len 20, max_hydro_19 < 1.6, tm_helices = 0)
+        //          4,5 = SingleTm20 (len 20, max_hydro_19 >= 1.6, tm_helices = 1)
+        //          6,7 = DoubleTm42 (len 42, max_hydro_19 >= 1.6, tm_helices = 2)
+        assert_eq!(eval("tm_helices = 0"), vec![0, 1, 2, 3]);
+        assert_eq!(eval("NOT (tm_helices >= 1)"), vec![0, 1, 2, 3]);
+        assert_eq!(eval("tm_helices >= 1"), vec![4, 5, 6, 7]);
+        assert_eq!(
+            eval("tm_helices >= 1 AND motif = 'I-I-I'"),
+            vec![4, 5, 6, 7]
+        );
+        assert_eq!(eval("is_centroid = true AND tm_helices >= 1"), vec![4, 6]);
+        assert_eq!(eval("tm_helices >= 1 AND len != 100"), vec![4, 5, 6, 7]);
+        assert_eq!(eval("tm_helices = 1"), vec![4, 5]);
+        assert_eq!(eval("tm_helices >= 2"), vec![6, 7]);
+        assert_eq!(
+            eval("len < 19 AND tm_helices = 0 AND max_hydro_19 >= 2.0"),
+            vec![0, 1]
+        );
+
+        let opt_contra_len = optimize_filter_expr(
+            &FilterExpr::parse("len >= 19 AND tm_helices = 0 AND max_hydro_19 >= 2.0").unwrap(),
+        );
+        assert!(opt_contra_len.short_circuited_empty);
+
+        let opt_contra_multi =
+            optimize_filter_expr(&FilterExpr::parse("tm_helices = 1 AND tm_helices = 2").unwrap());
+        assert!(opt_contra_multi.short_circuited_empty);
     }
 }

@@ -303,7 +303,7 @@ pub enum EvalCostTier {
 
 const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
 
-/// Closed 57-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
+/// Closed 58-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
 /// via niche optimization, `INV-DSL-CANONICAL-FIELDS-1`).
 ///
 /// Every filterable field in the `WHERE` Mini-DSL has exactly one canonical `snake_case` identifier
@@ -339,7 +339,7 @@ pub enum CanonicalFilterField {
     PctId = 20,
     Cov = 21,
     IsCentroid = 22,
-    // Tier 3A: 1D Biophysics & PROSITE Motifs (19 fields)
+    // Tier 3A: 1D Biophysics & PROSITE Motifs (20 fields)
     Pi = 23,
     Charge = 24,
     Gravy = 25,
@@ -354,6 +354,7 @@ pub enum CanonicalFilterField {
     A280 = 34,
     Fcr = 35,
     MaxHydro19 = 36,
+    TmHelices = 58,
     Motif = 37,
     NTermGravy = 38,
     CTermGravy = 39,
@@ -379,8 +380,8 @@ pub enum CanonicalFilterField {
 const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
 
 impl CanonicalFilterField {
-    /// Complete ordered list of all 57 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
-    pub const ALL: &'static [Self; 57] = &[
+    /// Complete ordered list of all 58 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 58] = &[
         Self::TaxId,
         Self::Clade,
         Self::Species,
@@ -419,6 +420,7 @@ impl CanonicalFilterField {
         Self::A280,
         Self::Fcr,
         Self::MaxHydro19,
+        Self::TmHelices,
         Self::Motif,
         Self::NTermGravy,
         Self::CTermGravy,
@@ -483,6 +485,7 @@ impl CanonicalFilterField {
             Self::A280 => "a280",
             Self::Fcr => "fcr",
             Self::MaxHydro19 => "max_hydro_19",
+            Self::TmHelices => "tm_helices",
             Self::Motif => "motif",
             Self::NTermGravy => "n_term_gravy",
             Self::CTermGravy => "c_term_gravy",
@@ -545,6 +548,7 @@ impl CanonicalFilterField {
             | Self::A280
             | Self::Fcr
             | Self::MaxHydro19
+            | Self::TmHelices
             | Self::Motif
             | Self::NTermGravy
             | Self::CTermGravy
@@ -611,6 +615,7 @@ impl CanonicalFilterField {
             "a280" => Some(Self::A280),
             "fcr" => Some(Self::Fcr),
             "max_hydro_19" => Some(Self::MaxHydro19),
+            "tm_helices" => Some(Self::TmHelices),
             "motif" => Some(Self::Motif),
             "n_term_gravy" => Some(Self::NTermGravy),
             "c_term_gravy" => Some(Self::CTermGravy),
@@ -1927,6 +1932,7 @@ pub enum FieldPredicate {
         metric: BiophysicsMetric,
         pred: NumericPredicate<f32>,
     },
+    TmHelices(NumericPredicate<u8>),
     TerminalBiophysics(TerminalWindowPredicate),
     PrositeMotif {
         pattern: Box<PrositePattern>,
@@ -1971,9 +1977,10 @@ impl FieldPredicate {
             | Self::Structure3diMotif { .. }
             | Self::Structure3d { .. }
             | Self::StructureConstellation { .. } => EvalCostTier::Tier3BStructure3D,
-            Self::Biophysics1d { .. } | Self::TerminalBiophysics(_) | Self::PrositeMotif { .. } => {
-                EvalCostTier::Tier3ABiophysics1D
-            }
+            Self::Biophysics1d { .. }
+            | Self::TmHelices(_)
+            | Self::TerminalBiophysics(_)
+            | Self::PrositeMotif { .. } => EvalCostTier::Tier3ABiophysics1D,
         }
     }
 
@@ -2064,6 +2071,7 @@ impl FieldPredicate {
                 raw: raw.clone(),
                 polarity: polarity.invert(),
             }),
+            Self::TmHelices(np) => Some(Self::TmHelices(np.invert_ord())),
             _ => None,
         }
     }

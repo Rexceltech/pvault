@@ -6,9 +6,14 @@
 //! - [`PROSITE_MOTIFS`]: all `1,304` `<= 64`-position official `ExPASy` `prosite.dat` `TYPE=PATTERN`
 //!   motifs, addressable by `@PSxxxxx` accession or `@<PROSITE_ID>`.
 
+use super::PrositePattern;
 use super::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
+use crate::service::MotifSpanDto;
+use pvault_core::biophysics::AaComposition;
+use pvault_core::types::{Residue, State3Di};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::sync::LazyLock;
 
 /// Closed biological/engineering category for [`CuratedMotifEntry`] and [`NamedMotifDto`] (`INV-DOMAIN-ADT-NICHE-0`).
 #[repr(u8)]
@@ -507,4 +512,240 @@ pub fn search_motif_catalog(
         limit: clamped_limit,
         motifs,
     }
+}
+
+/// Maximum number of 1-based `[start_pos, end_pos]` spans retained per matched motif in [`MatchedCatalogMotifDto`].
+pub const MAX_SPANS_PER_MATCHED_MOTIF: usize = 32;
+
+/// Serializable DTO for a single catalog motif matched on a query protein sequence (`INV-MOTIF-SCAN-LAZYLOCK`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchedCatalogMotifDto {
+    pub handle: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_id: Option<String>,
+    pub name: String,
+    pub pattern: String,
+    pub category: MotifCategory,
+    pub category_label: String,
+    pub source: MotifCatalogSource,
+    pub description: String,
+    #[serde(default)]
+    pub is_3di: bool,
+    #[serde(default)]
+    pub high_frequency: bool,
+    #[serde(default)]
+    pub spans: Vec<MotifSpanDto>,
+}
+
+struct CompiledCatalogMotif {
+    meta: ResolvedNamedMotif,
+    compiled: PrositePattern,
+    high_frequency: bool,
+}
+
+/// Classifies short, unspecific PTM or low-information motifs (matching `ScanProsite` `SKIP_FREQUENT`).
+#[must_use]
+pub fn is_high_frequency_catalog_motif(
+    handle_id: &str,
+    secondary_id: Option<&str>,
+    category: MotifCategory,
+    compiled: &PrositePattern,
+) -> bool {
+    const FREQUENT_PROSITE_ACCESSIONS: &[&str] = &[
+        "PS00001", // ASN_GLYCOSYLATION
+        "PS00004", // CAMP_PHOSPHO_SITE
+        "PS00005", // PKC_PHOSPHO_SITE
+        "PS00006", // CK2_PHOSPHO_SITE
+        "PS00007", // TYR_PHOSPHO_SITE_1
+        "PS00008", // MYRISTYL
+        "PS00009", // AMIDATION
+        "PS00013", // PROKAR_LIPOPROTEIN
+        "PS00016", // RGD
+        "PS00017", // ATP_GTP_A (short P-loop when unanchored is kept non-frequent in curated, check below)
+    ];
+    const FREQUENT_CURATED_HANDLES: &[&str] = &[
+        "n_glycosylation",
+        "deamidation_ng",
+        "isomerization_dg",
+        "oxidation_met_trp",
+        "dibasic_proteolysis",
+        "cdk_consensus",
+        "pka_consensus",
+        "sumo_psi_kx_e",
+        "sh3_pxxp_class1",
+        "d_box_degron",
+        "ken_box_degron",
+    ];
+
+    if category.is_3di() {
+        return false;
+    }
+    if FREQUENT_CURATED_HANDLES
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(handle_id))
+    {
+        return true;
+    }
+    if handle_id != "walker_a"
+        && (FREQUENT_PROSITE_ACCESSIONS
+            .iter()
+            .any(|ac| ac.eq_ignore_ascii_case(handle_id))
+            || secondary_id.is_some_and(|sec| {
+                FREQUENT_PROSITE_ACCESSIONS
+                    .iter()
+                    .any(|ac| ac.eq_ignore_ascii_case(sec))
+            }))
+    {
+        return true;
+    }
+    if matches!(category, MotifCategory::ConstructLiability) && compiled.min_len() <= 4 {
+        return true;
+    }
+    matches!(category, MotifCategory::PrositeOfficial)
+        && !compiled.anchors().is_anchored()
+        && compiled.min_len() <= 4
+}
+
+static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> = LazyLock::new(|| {
+    let mut list = Vec::with_capacity(CURATED_MOTIFS.len() + PROSITE_MOTIFS.len());
+    for entry in &CURATED_MOTIFS {
+        let meta = ResolvedNamedMotif {
+            handle_id: entry.id,
+            secondary_id: entry.prosite_accession,
+            name: entry.name,
+            pattern: entry.pattern,
+            category: entry.category,
+            source: MotifCatalogSource::Curated,
+            description: entry.description,
+        };
+        let compiled_res = if entry.category.is_3di() {
+            PrositePattern::compile_3di(entry.pattern)
+        } else {
+            PrositePattern::compile(entry.pattern)
+        };
+        if let Ok(compiled) = compiled_res {
+            let high_frequency = is_high_frequency_catalog_motif(
+                meta.handle_id,
+                meta.secondary_id,
+                meta.category,
+                &compiled,
+            );
+            list.push(CompiledCatalogMotif {
+                meta,
+                compiled,
+                high_frequency,
+            });
+        }
+    }
+
+    for entry in &PROSITE_MOTIFS {
+        // Skip official PROSITE entries already represented by a curated alias with the same accession
+        if CURATED_MOTIFS
+            .iter()
+            .any(|c| c.prosite_accession == Some(entry.accession))
+        {
+            continue;
+        }
+        let meta = ResolvedNamedMotif {
+            handle_id: entry.accession,
+            secondary_id: Some(entry.id),
+            name: entry.name,
+            pattern: entry.pattern,
+            category: MotifCategory::PrositeOfficial,
+            source: MotifCatalogSource::Prosite,
+            description: entry.name,
+        };
+        if let Ok(compiled) = PrositePattern::compile(entry.pattern) {
+            let high_frequency = is_high_frequency_catalog_motif(
+                meta.handle_id,
+                meta.secondary_id,
+                meta.category,
+                &compiled,
+            );
+            list.push(CompiledCatalogMotif {
+                meta,
+                compiled,
+                high_frequency,
+            });
+        }
+    }
+    list
+});
+
+/// Scans an unpacked amino acid sequence (`residues`) and optional Foldseek `State3Di` structural
+/// sequence (`states_3di`) against the entire pre-compiled `1,396`-entry motif catalog in `< 150 µs`
+/// using $O(L)$ [`AaComposition`] lower-bound pre-screening (`INV-MOTIF-SCAN-LAZYLOCK`).
+#[must_use]
+pub fn scan_sequence_motifs(
+    residues: &[Residue],
+    states_3di: Option<&[State3Di]>,
+    include_frequent: bool,
+) -> Vec<MatchedCatalogMotifDto> {
+    if residues.is_empty() && states_3di.is_none_or(<[State3Di]>::is_empty) {
+        return Vec::new();
+    }
+    let comp = AaComposition::from_residues(residues);
+    let mut hits = Vec::new();
+
+    for item in COMPILED_CATALOG_MOTIFS.iter() {
+        if !include_frequent && item.high_frequency {
+            continue;
+        }
+        let is_3di = item.meta.category.is_3di();
+        let raw_spans = if is_3di {
+            let Some(s3d) = states_3di else {
+                continue;
+            };
+            if s3d.len() < item.compiled.min_len() {
+                continue;
+            }
+            item.compiled.find_all_spans_3di(s3d)
+        } else {
+            if residues.len() < item.compiled.min_len()
+                || !item.compiled.composition_bounds().is_satisfied_by(&comp)
+            {
+                continue;
+            }
+            item.compiled.find_all_spans(residues)
+        };
+        if raw_spans.is_empty() {
+            continue;
+        }
+        let spans: Vec<MotifSpanDto> = raw_spans
+            .into_iter()
+            .take(MAX_SPANS_PER_MATCHED_MOTIF)
+            .map(|s| MotifSpanDto {
+                start_pos: s.start_pos.get(),
+                end_pos: s.end_pos.get(),
+            })
+            .collect();
+        hits.push(MatchedCatalogMotifDto {
+            handle: format!("@{}", item.meta.handle_id),
+            id: item.meta.handle_id.to_owned(),
+            secondary_id: item.meta.secondary_id.map(str::to_owned),
+            name: item.meta.name.to_owned(),
+            pattern: item.meta.pattern.to_owned(),
+            category: item.meta.category,
+            category_label: item.meta.category.label().to_owned(),
+            source: item.meta.source,
+            description: item.meta.description.to_owned(),
+            is_3di,
+            high_frequency: item.high_frequency,
+            spans,
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        a.high_frequency
+            .cmp(&b.high_frequency)
+            .then_with(|| (a.source as u8).cmp(&(b.source as u8)))
+            .then_with(|| {
+                let a_start = a.spans.first().map_or(u16::MAX, |s| s.start_pos);
+                let b_start = b.spans.first().map_or(u16::MAX, |s| s.start_pos);
+                a_start.cmp(&b_start)
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    hits
 }

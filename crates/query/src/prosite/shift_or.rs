@@ -1,6 +1,6 @@
 //! Unidirectional 64-state Shift-Or (Baeza-Yates) bit-parallel automaton.
 
-use super::{ParsedMotifToken, Residue};
+use super::{ParsedMotifToken, Residue, State3Di};
 
 /// Unidirectional 64-state Shift-Or (Baeza-Yates) automaton with two-stage two's-complement carry
 /// propagation supporting arbitrary bounded `[0..=m]` and `[n..=m]` quantifiers.
@@ -152,6 +152,28 @@ impl ShiftOrAutomaton {
         for offset in 0..max_cand {
             let cur_idx = end_idx - offset;
             rev_state = self.step_with_entry(rev_state, seq[cur_idx].as_usize(), offset == 0);
+            if (rev_state & self.accept_bit) == 0 {
+                resolved_start = cur_idx;
+            }
+            if rev_state == !0u64 {
+                break;
+            }
+        }
+        resolved_start
+    }
+
+    /// Resolves the longest valid match start index in `states` for a 3Di match ending at `end_idx`.
+    #[inline]
+    pub(super) fn resolve_longest_start_3di(&self, states: &[State3Di], end_idx: usize) -> usize {
+        if self.min_len == self.len {
+            return end_idx.saturating_add(1).saturating_sub(self.len);
+        }
+        let max_cand = self.len.min(end_idx + 1);
+        let mut resolved_start = end_idx.saturating_add(1).saturating_sub(self.min_len);
+        let mut rev_state = !0u64;
+        for offset in 0..max_cand {
+            let cur_idx = end_idx - offset;
+            rev_state = self.step_with_entry(rev_state, states[cur_idx].as_usize(), offset == 0);
             if (rev_state & self.accept_bit) == 0 {
                 resolved_start = cur_idx;
             }

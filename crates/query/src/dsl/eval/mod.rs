@@ -61,20 +61,37 @@ impl FilterExpr {
         }
     }
 
-    /// Returns `true` if this expression contains a `FieldPredicate::PrositeMotif` or
-    /// `FieldPredicate::TerminalBiophysics` node, used to order `Biophysics1d` Pod scans ahead
-    /// of `CentroidArena`/`DeltaArena` sequence evaluation within `FilterExpr::Or`.
+    /// Returns `true` if this expression contains a `FieldPredicate::PrositeMotif`,
+    /// `FieldPredicate::TerminalBiophysics`, or `FieldPredicate::TmHelices` node, used to order
+    /// `Biophysics1d` Pod scans ahead of `CentroidArena`/`DeltaArena` sequence evaluation within `FilterExpr::Or`.
     #[must_use]
     pub fn contains_prosite_motif(&self) -> bool {
         match self {
             Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => false,
             Self::Pred(p) => matches!(
                 p,
-                FieldPredicate::PrositeMotif { .. } | FieldPredicate::TerminalBiophysics(_)
+                FieldPredicate::PrositeMotif { .. }
+                    | FieldPredicate::TerminalBiophysics(_)
+                    | FieldPredicate::TmHelices(_)
             ),
             Self::ClustersOf(inner) | Self::Not(inner) => inner.contains_prosite_motif(),
             Self::And(children) | Self::Or(children) => {
                 children.iter().any(Self::contains_prosite_motif)
+            }
+        }
+    }
+
+    /// Returns `true` if this expression references [`FieldPredicate::TmHelices`], in which case
+    /// Phase 2 page materialization upgrades `FilterBiophysicsMode` to `ExactResidueDecode` so
+    /// multi-helix (`>= 2`) counts are populated accurately on returned page records.
+    #[must_use]
+    pub fn references_tm_helices(&self) -> bool {
+        match self {
+            Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => false,
+            Self::Pred(p) => matches!(p, FieldPredicate::TmHelices(_)),
+            Self::ClustersOf(inner) | Self::Not(inner) => inner.references_tm_helices(),
+            Self::And(children) | Self::Or(children) => {
+                children.iter().any(Self::references_tm_helices)
             }
         }
     }
@@ -654,9 +671,12 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn materialize_filter_page_with_expr(
         &self,
         bitmap: &RoaringBitmap,
-        page: FilterPageRequest,
+        mut page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        if filter_expr.is_some_and(FilterExpr::references_tm_helices) {
+            page.projection.biophysics = super::ast::FilterBiophysicsMode::ExactResidueDecode;
+        }
         let selected_raw_ids =
             self.select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)?;
         Ok(self.materialize_filter_page_for_raw_ids(&selected_raw_ids, page))

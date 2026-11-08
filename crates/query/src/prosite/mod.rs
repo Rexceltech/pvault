@@ -29,9 +29,10 @@ pub mod shift_or;
 
 pub use self::ast::*;
 pub use self::catalog::{
-    CuratedMotifEntry, MotifCatalogPageDto, MotifCatalogSource, MotifCategory, NamedMotifDto,
-    PrositeCatalogEntry, ResolvedNamedMotif, resolve_named_motif, search_motif_catalog,
-    suggest_named_motifs,
+    CuratedMotifEntry, MAX_SPANS_PER_MATCHED_MOTIF, MatchedCatalogMotifDto, MotifCatalogPageDto,
+    MotifCatalogSource, MotifCategory, NamedMotifDto, PrositeCatalogEntry, ResolvedNamedMotif,
+    is_high_frequency_catalog_motif, resolve_named_motif, scan_sequence_motifs,
+    search_motif_catalog, suggest_named_motifs,
 };
 pub use self::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
 pub use self::evaluator::*;

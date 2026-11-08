@@ -1506,13 +1506,36 @@ impl PrositePattern {
             return false;
         };
         let mut state = !0u64;
-        for &st in states {
+        for (i, &st) in states.iter().enumerate() {
             state = branch.fwd.step_with_entry(state, st.as_usize(), true);
             if (state & branch.fwd.accept_bit) == 0 {
+                let _ = i;
                 return true;
             }
         }
         false
+    }
+
+    /// Scans an unpacked `&[State3Di]` slice and returns all 1-based inclusive [`MotifSpan`]
+    /// intervals matching the compiled 3Di structural motif.
+    #[must_use]
+    pub fn find_all_spans_3di(&self, states: &[State3Di]) -> Vec<MotifSpan> {
+        let mut spans = Vec::new();
+        if states.len() < self.min_len {
+            return spans;
+        }
+        let Some(branch) = self.branches.first() else {
+            return spans;
+        };
+        let mut state = !0u64;
+        for (end_idx, &st) in states.iter().enumerate() {
+            state = branch.fwd.step_with_entry(state, st.as_usize(), true);
+            if (state & branch.fwd.accept_bit) == 0 {
+                let start_idx = branch.rev.resolve_longest_start_3di(states, end_idx);
+                push_span_1based(&mut spans, start_idx, end_idx);
+            }
+        }
+        spans
     }
 
     /// Scans a 5-bit packed `State3Di` buffer directly without allocating a `Vec<State3Di>`.

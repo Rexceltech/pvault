@@ -635,3 +635,47 @@ fn test_guruprasad_1990_dipeptide_instability_anagram_sensitivity_and_18x_1i_hyd
         assert!((v - expected).abs() < 1e-6);
     }
 }
+
+#[test]
+fn test_count_tm_helices_19_residues_and_packed_parity() {
+    use crate::packed::pack_residues_5bit;
+
+    // 1. Short peptide (< 19 aa) even if pure Isoleucine -> 0 TM helices
+    let short_tm = parse_seq("IIIIIIIIIIIIIIIIII");
+    assert_eq!(short_tm.len(), 18);
+    assert_eq!(count_tm_helices_19(&short_tm), 0);
+    let short_packed = pack_residues_5bit(&short_tm);
+    assert_eq!(count_tm_helices_19_packed(&short_packed, short_tm.len()), 0);
+    let raw_short = RawSeqBiophys::from_residues(&short_tm);
+    let dto_short_q = BiophysicsSummaryDto::from_raw_seq_biophys_quantized(raw_short, 113, 0, 18);
+    assert_eq!(dto_short_q.tm_helices, 0);
+
+    // 2. Soluble cytosolic sequence -> 0 TM helices
+    let soluble = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    assert_eq!(count_tm_helices_19(&soluble), 0);
+    let sol_packed = pack_residues_5bit(&soluble);
+    assert_eq!(count_tm_helices_19_packed(&sol_packed, soluble.len()), 0);
+    assert_eq!(BiophysicsSummaryDto::from_residues(&soluble).tm_helices, 0);
+
+    // 3. Single-pass 24-residue hydrophobic stretch (overlapping 19-windows in one TM segment) -> 1 TM helix
+    let single_tm = parse_seq("DDDDDIIIIIIIIIIIIIIIIIIIVVVVVKKKKK");
+    assert_eq!(count_tm_helices_19(&single_tm), 1);
+    let single_packed = pack_residues_5bit(&single_tm);
+    assert_eq!(
+        count_tm_helices_19_packed(&single_packed, single_tm.len()),
+        1
+    );
+    assert_eq!(
+        BiophysicsSummaryDto::from_residues(&single_tm).tm_helices,
+        1
+    );
+
+    // 4. Multi-pass (3 TM segments separated by hydrophilic loops) -> 3 TM helices
+    let multi_tm =
+        parse_seq("DDDDKIIIIIIIIIIIIIIIIIIIDDDDDKLLLLLLLLLLLLLLLLLLLDDDDDKVVVVVVVVVVVVVVVVVVVDDDD");
+    assert_eq!(count_tm_helices_19(&multi_tm), 3);
+    let multi_packed = pack_residues_5bit(&multi_tm);
+    assert_eq!(count_tm_helices_19_packed(&multi_packed, multi_tm.len()), 3);
+    let multi_dto = BiophysicsSummaryDto::from_residues(&multi_tm);
+    assert_eq!(multi_dto.tm_helices, 3);
+}

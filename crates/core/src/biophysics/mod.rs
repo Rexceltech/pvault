@@ -341,7 +341,7 @@ impl BiophysicsMetric {
 const _: () = assert!(core::mem::size_of::<BiophysicsMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
 
-/// Serializable summary of 14 1D biophysical metrics for a sequence record (`48 bytes`).
+/// Serializable summary of 15 1D biophysical metrics for a sequence record.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BiophysicsSummaryDto {
     pub pi: f32,
@@ -358,19 +358,22 @@ pub struct BiophysicsSummaryDto {
     pub a280: f32,
     pub fcr: f32,
     pub max_hydro_19: f32,
+    #[serde(default)]
+    pub tm_helices: u8,
 }
 
 impl BiophysicsSummaryDto {
-    /// Computes all 14 1D biophysical metrics (including the 19-residue sliding-window hydropathy peak)
-    /// from an unpacked `residues` slice.
+    /// Computes all 15 1D biophysical metrics (including the 19-residue sliding-window hydropathy peak
+    /// and non-overlapping transmembrane helix count) from an unpacked `residues` slice.
     #[must_use]
     pub fn from_residues(residues: &[Residue]) -> Self {
         let comp = AaComposition::from_residues(residues);
         let max_h19 = max_hydropathy_window_19(residues);
-        comp.to_summary_dto_with_max_hydro_19(max_h19)
+        let tm_helices = count_tm_helices_19(residues);
+        comp.to_summary_dto_with_hydro(max_h19, tm_helices)
     }
 
-    /// Reconstructs all 14 1D biophysical summary metrics in $O(1)$ directly from quantized
+    /// Reconstructs all 15 1D biophysical summary metrics in $O(1)$ directly from quantized
     /// [`RawSeqBiophys`] fields, cluster `mean_res_mass_q`, `cys_pct_q`, and `seq_len`
     /// without reading `.pvpack` delta arenas (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
     #[inline]
@@ -409,6 +412,7 @@ impl BiophysicsSummaryDto {
             a280: (f32::from(raw.a280_q) * 20.0).round() / 1000.0,
             fcr: (f32::from(raw.fcr_q) * 5.0).round() / 1000.0,
             max_hydro_19: (f32::from(raw.max_hydro_19_q) * 40.0).round() / 1000.0,
+            tm_helices: u8::from(seq_len >= 19 && raw.max_hydro_19_q >= 40),
         }
     }
 

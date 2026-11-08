@@ -98,6 +98,11 @@ impl<S: VaultStorage> VaultService<S> {
         let taxon_label = resolved
             .tax_id
             .map(|tid| p3d.metadata().taxon_display_label(tid));
+        let matched_motifs = crate::prosite::scan_sequence_motifs(
+            &resolved.residues,
+            Some(&resolved.states_3di),
+            true,
+        );
         Some(SequenceLookupRecordDto {
             vault: None,
             seq_id: cid.get(),
@@ -116,6 +121,7 @@ impl<S: VaultStorage> VaultService<S> {
             has_3d: true,
             sequence,
             biophysics,
+            matched_motifs,
         })
     }
 
@@ -651,6 +657,7 @@ impl<S: VaultStorage> VaultService<S> {
                 let biophysics =
                     pvault_core::biophysics::BiophysicsSummaryDto::from_residues(&r.residues);
                 let sequence = r.residues_ascii();
+                let matched_motifs = crate::prosite::scan_sequence_motifs(&r.residues, None, true);
                 let taxon_label = r.tax_id.map(|tid| meta_index.taxon_display_label(tid));
                 let has_3d = self.has_3d_for_seq(r.seq_id);
                 SequenceLookupRecordDto {
@@ -671,6 +678,7 @@ impl<S: VaultStorage> VaultService<S> {
                     has_3d,
                     sequence,
                     biophysics,
+                    matched_motifs,
                 }
             })
             .collect())

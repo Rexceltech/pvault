@@ -11,7 +11,8 @@ mod predicates;
 use lexer::{SpannedToken, Token, tokenize};
 use predicates::{
     parse_cluster_id, parse_f32, parse_non_negative_f32, parse_pct_f32, parse_pe_u8,
-    parse_percentage, parse_positive_f32, parse_seq_id, parse_tax_id, parse_u16, parse_u32,
+    parse_percentage, parse_positive_f32, parse_seq_id, parse_tax_id, parse_u8, parse_u16,
+    parse_u32,
 };
 use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 
@@ -288,6 +289,7 @@ impl<'a> Parser<'a> {
             F::A280 => self.parse_bio(raw, Bm::Uv280Extinction, false),
             F::Fcr => self.parse_bio(raw, Bm::FractionChargedResidues, false),
             F::MaxHydro19 => self.parse_bio(raw, Bm::MaxHydropathyWindow19, false),
+            F::TmHelices => self.parse_num(raw, parse_u8, FieldPredicate::TmHelices),
             F::Motif => self.parse_motif_predicate(raw, false),
             F::NTermGravy => self.parse_term(raw, Tk::NTerm, Tmk::Gravy),
             F::CTermGravy => self.parse_term(raw, Tk::CTerm, Tmk::Gravy),

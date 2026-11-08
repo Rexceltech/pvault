@@ -251,10 +251,22 @@ impl AaComposition {
         (10.0 / len_f) * weighted_sum
     }
 
-    /// Computes all 14 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
+    /// Computes all 15 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
     /// sequence-order-dependent `max_hydro_19` peak (`INV-BIOPHYS-DTO-COMPLETE`).
     #[must_use]
     pub fn to_summary_dto_with_max_hydro_19(&self, max_hydro_19: f32) -> BiophysicsSummaryDto {
+        let tm_helices = u8::from(self.total_len() >= 19 && max_hydro_19 >= 1.6);
+        self.to_summary_dto_with_hydro(max_hydro_19, tm_helices)
+    }
+
+    /// Computes all 15 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
+    /// sequence-order-dependent `max_hydro_19` peak and exact `tm_helices` count (`INV-BIOPHYS-DTO-COMPLETE`).
+    #[must_use]
+    pub fn to_summary_dto_with_hydro(
+        &self,
+        max_hydro_19: f32,
+        tm_helices: u8,
+    ) -> BiophysicsSummaryDto {
         let gravy_rounded = (self.gravy() * 1000.0).round() / 1000.0;
         BiophysicsSummaryDto {
             pi: (self.isoelectric_point() * 100.0).round() / 100.0,
@@ -271,6 +283,7 @@ impl AaComposition {
             a280: (self.uv280_extinction() * 1000.0).round() / 1000.0,
             fcr: (self.fraction_charged_residues() * 1000.0).round() / 1000.0,
             max_hydro_19: (max_hydro_19 * 1000.0).round() / 1000.0,
+            tm_helices,
         }
     }
 
@@ -1314,4 +1327,129 @@ pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
         raw_min.max(1.0) as u16
     };
     (min_len, max_len)
+}
+
+/// Kyte-Doolittle 19-residue window sum threshold in tenths (`19 * 16 = 304`, mean $\ge 1.60$)
+/// for classifying a putative transmembrane helix segment.
+pub const KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS: i32 = 304;
+
+#[inline]
+fn step_tm_window_ring(
+    kd10: i16,
+    ring: &mut [i16; KYTE_DOOLITTLE_TM_WINDOW],
+    ring_pos: &mut usize,
+    win_len: &mut u8,
+    window_sum: &mut i32,
+    count: &mut u8,
+) {
+    if usize::from(*win_len) < KYTE_DOOLITTLE_TM_WINDOW {
+        ring[*ring_pos] = kd10;
+        *window_sum += i32::from(kd10);
+        *ring_pos += 1;
+        *win_len += 1;
+        if usize::from(*win_len) == KYTE_DOOLITTLE_TM_WINDOW {
+            *ring_pos = 0;
+            if *window_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
+                *count = count.saturating_add(1);
+                *win_len = 0;
+                *window_sum = 0;
+            }
+        }
+    } else {
+        *window_sum += i32::from(kd10) - i32::from(ring[*ring_pos]);
+        ring[*ring_pos] = kd10;
+        *ring_pos += 1;
+        if *ring_pos == KYTE_DOOLITTLE_TM_WINDOW {
+            *ring_pos = 0;
+        }
+        if *window_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
+            *count = count.saturating_add(1);
+            *win_len = 0;
+            *window_sum = 0;
+            *ring_pos = 0;
+        }
+    }
+}
+
+/// Counts greedy non-overlapping 19-residue transmembrane helix segments (Kyte-Doolittle mean
+/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$) across `residues` in $O(L)$
+/// with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn count_tm_helices_19(residues: &[Residue]) -> u8 {
+    if residues.len() < KYTE_DOOLITTLE_TM_WINDOW {
+        return 0;
+    }
+    let mut ring = [0i16; KYTE_DOOLITTLE_TM_WINDOW];
+    let mut ring_pos = 0usize;
+    let mut win_len = 0u8;
+    let mut window_sum = 0i32;
+    let mut count = 0u8;
+
+    for &r in residues {
+        let kd10 = KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F];
+        step_tm_window_ring(
+            kd10,
+            &mut ring,
+            &mut ring_pos,
+            &mut win_len,
+            &mut window_sum,
+            &mut count,
+        );
+    }
+    count
+}
+
+/// Counts greedy non-overlapping 19-residue transmembrane helix segments (Kyte-Doolittle mean
+/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$) directly from a 5-bit packed
+/// `.pvpack` residue slice in $O(L)$ with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn count_tm_helices_19_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
+    if seq_len < KYTE_DOOLITTLE_TM_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return 0;
+    }
+    let full_blocks = seq_len >> 3;
+    let rem = seq_len & 7;
+    let mut ring = [0i16; KYTE_DOOLITTLE_TM_WINDOW];
+    let mut ring_pos = 0usize;
+    let mut win_len = 0u8;
+    let mut window_sum = 0i32;
+    let mut count = 0u8;
+
+    for s in packed_seq[..full_blocks * 5].as_chunks::<5>().0 {
+        let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let mut w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
+        for _ in 0..8 {
+            let code = (w40 & 0x1F) as usize;
+            let kd10 = KYTE_DOOLITTLE_TENTHS_32[code];
+            step_tm_window_ring(
+                kd10,
+                &mut ring,
+                &mut ring_pos,
+                &mut win_len,
+                &mut window_sum,
+                &mut count,
+            );
+            w40 >>= 5;
+        }
+    }
+
+    if rem > 0 {
+        let mut w_rem = unpack_tail_w40(&packed_seq[full_blocks * 5..], 0);
+        for _ in 0..rem {
+            let code = (w_rem & 0x1F) as usize;
+            let kd10 = KYTE_DOOLITTLE_TENTHS_32[code];
+            step_tm_window_ring(
+                kd10,
+                &mut ring,
+                &mut ring_pos,
+                &mut win_len,
+                &mut window_sum,
+                &mut count,
+            );
+            w_rem >>= 5;
+        }
+    }
+    count
 }

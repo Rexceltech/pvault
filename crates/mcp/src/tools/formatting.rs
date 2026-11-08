@@ -306,14 +306,14 @@ pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\tmw_da\tsequence"
+                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\tmw_da\tsequence"
             )?;
             for rec in records {
                 let seq = decode_seq_string(reader, rec.seq_id);
                 let b = &rec.biophysics;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.2}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.2}\t{}",
                     rec.seq_id,
                     rec.cluster_id,
                     rec.is_centroid,
@@ -339,6 +339,7 @@ pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
                     b.fcr,
                     b.a280,
                     b.max_hydro_19,
+                    b.tm_helices,
                     b.mw_da,
                     seq
                 )?;
@@ -679,14 +680,22 @@ pub(super) fn serialize_ranked_search_hits(
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct InlineLookupFormatOptions {
+    pub include_vault_key: bool,
+    pub include_matched_motifs: bool,
+}
+
 pub(super) fn format_lookup_record_inline(
     rec: SequenceLookupRecordDto,
     mask: LookupProjectionMask,
-    include_vault_key: bool,
+    opts: InlineLookupFormatOptions,
 ) -> Value {
     let seq = cap_inline_sequence(rec.sequence);
     let mut map = serde_json::Map::with_capacity(14);
-    if include_vault_key && let Some(v) = rec.vault {
+    if opts.include_vault_key
+        && let Some(v) = rec.vault
+    {
         map.insert("vault".to_owned(), json!(v));
     }
     map.insert("seq_id".to_owned(), json!(rec.seq_id));
@@ -715,6 +724,26 @@ pub(super) fn format_lookup_record_inline(
     }
     if mask.has_biophysics() {
         map.insert("biophysics".to_owned(), json!(rec.biophysics));
+        if opts.include_matched_motifs {
+            let compact_motifs: Vec<Value> = rec
+                .matched_motifs
+                .into_iter()
+                .filter(|m| !m.high_frequency)
+                .filter_map(|m| {
+                    let first_span = m.spans.first()?;
+                    Some(json!({
+                        "handle": m.handle,
+                        "id": m.id,
+                        "start_pos": first_span.start_pos,
+                        "end_pos": first_span.end_pos,
+                    }))
+                })
+                .take(8)
+                .collect();
+            if !compact_motifs.is_empty() {
+                map.insert("matched_motifs".to_owned(), Value::Array(compact_motifs));
+            }
+        }
     }
     Value::Object(map)
 }
@@ -744,13 +773,13 @@ pub(super) fn serialize_wide_lookup_records(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\tmw_da\tsequence"
+                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\tmw_da\tsequence"
             )?;
             for rec in records {
                 let b = &rec.biophysics;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.2}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.2}\t{}",
                     rec.seq_id,
                     rec.cluster_id,
                     rec.is_centroid,
@@ -776,6 +805,7 @@ pub(super) fn serialize_wide_lookup_records(
                     b.fcr,
                     b.a280,
                     b.max_hydro_19,
+                    b.tm_helices,
                     b.mw_da,
                     rec.sequence
                 )?;

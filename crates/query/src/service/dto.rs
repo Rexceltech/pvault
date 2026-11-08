@@ -397,6 +397,8 @@ pub struct SequenceLookupRecordDto {
     pub sequence: String,
     #[serde(default)]
     pub biophysics: BiophysicsSummaryDto,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_motifs: Vec<crate::prosite::MatchedCatalogMotifDto>,
 }
 
 /// 1-based inclusive coordinate span of a verified PROSITE motif match.

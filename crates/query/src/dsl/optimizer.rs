@@ -656,13 +656,17 @@ struct AndConjunctionState {
     max_ai_q: u8,
     max_a280_q: u8,
     max_entropy_q: u8,
+    min_hydro_19_q: i8,
     max_hydro_19_q: i8,
+    tm_helices_mask: u128,
     max_mw_inferred_len: Option<SeqLenInterval>,
     max_motif_min_len: u16,
     min_motif_max_len: Option<u16>,
     max_conformations_allowed: f32,
     kept_exprs: Vec<FilterExpr>,
 }
+
+const ALL_TM_HELICES_MASK: u128 = (1u128 << 65) - 1;
 
 impl AndConjunctionState {
     fn new(cap: usize) -> Self {
@@ -691,7 +695,9 @@ impl AndConjunctionState {
             max_ai_q: u8::MAX,
             max_a280_q: u8::MAX,
             max_entropy_q: u8::MAX,
+            min_hydro_19_q: i8::MIN,
             max_hydro_19_q: i8::MAX,
+            tm_helices_mask: ALL_TM_HELICES_MASK,
             max_mw_inferred_len: None,
             max_motif_min_len: 0,
             min_motif_max_len: None,
@@ -821,6 +827,38 @@ impl AndConjunctionState {
                     return false;
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::TmHelices(np) => {
+                let mut mask = 0u128;
+                for k in 0..=64u8 {
+                    if np.matches_ord(k) {
+                        mask |= 1u128 << k;
+                    }
+                }
+                if mask == 0 {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                if mask == ALL_TM_HELICES_MASK {
+                    bump_rewrite(rewrites);
+                    return true;
+                }
+                self.tm_helices_mask &= mask;
+                if self.tm_helices_mask == 0 {
+                    bump_rewrite(rewrites);
+                    return false;
+                }
+                let min_k = self.tm_helices_mask.trailing_zeros();
+                if min_k >= 1 {
+                    let req_len = u16::try_from(min_k.saturating_mul(19)).unwrap_or(u16::MAX);
+                    self.max_motif_min_len = self.max_motif_min_len.max(req_len);
+                }
+                let wrapped = FilterExpr::Pred(pred);
+                if self.kept_exprs.contains(&wrapped) {
+                    bump_rewrite(rewrites);
+                } else {
+                    self.kept_exprs.push(wrapped);
+                }
             }
             FieldPredicate::TerminalBiophysics(tp) => {
                 let (dom_min, dom_max) = match tp.metric {
@@ -987,8 +1025,14 @@ impl AndConjunctionState {
             BiophysicsMetric::IsoelectricPoint => check_f32_domain_bounds(np, 2.0, 14.0),
             BiophysicsMetric::Gravy => check_f32_domain_bounds(np, -4.5, 4.5),
             BiophysicsMetric::MaxHydropathyWindow19 => {
+                if let Some(min_q) = compiled.min_active_i8_bin() {
+                    self.min_hydro_19_q = self.min_hydro_19_q.max(min_q);
+                }
                 if let Some(max_q) = compiled.max_active_i8_bin() {
                     self.max_hydro_19_q = self.max_hydro_19_q.min(max_q);
+                }
+                if self.min_hydro_19_q > self.max_hydro_19_q {
+                    return DomainVerdict::AlwaysFalse;
                 }
                 check_f32_domain_bounds(np, -4.5, 4.5)
             }
@@ -1126,6 +1170,61 @@ impl AndConjunctionState {
             return CrossTierPropagationOutcome::Contradiction;
         }
 
+        let mut inject_centroid_len_bound = false;
+        let mut inject_seq_len_bound = false;
+
+        if let Some(mw_iv) = self.max_mw_inferred_len {
+            inject_seq_len_bound |= self.seq_len_iv.tighten_lo(mw_iv.min());
+            inject_seq_len_bound |= self.seq_len_iv.tighten_hi(mw_iv.max());
+        }
+
+        if !self.propagate_centroid_equivalence(
+            rewrites,
+            &mut inject_seq_len_bound,
+            &mut inject_centroid_len_bound,
+        ) {
+            return CrossTierPropagationOutcome::Contradiction;
+        }
+
+        // Tighten length intervals from `PrositeMotif` and `TmHelices` composition bounds for static
+        // contradiction detection and `OptimizedFilterPlan::inferred_len_bounds`, WITHOUT emitting
+        // synthetic `SeqLen` / `CentroidLen` AST nodes.
+        if self.max_motif_min_len > 0 {
+            self.seq_len_iv.tighten_lo(self.max_motif_min_len);
+            if self.is_centroid_val == Some(true) {
+                self.centroid_len_iv.tighten_lo(self.max_motif_min_len);
+            }
+        }
+        if let Some(m_max) = self.min_motif_max_len {
+            self.seq_len_iv.tighten_hi(m_max);
+            if self.is_centroid_val == Some(true) {
+                self.centroid_len_iv.tighten_hi(m_max);
+            }
+        }
+
+        trim_interval_exclusions(&mut self.seq_len_iv);
+        trim_interval_exclusions(&mut self.centroid_len_iv);
+        trim_interval_exclusions(&mut self.cluster_size_iv);
+
+        if self.seq_len_iv.is_contradictory()
+            || self.centroid_len_iv.is_contradictory()
+            || self.cluster_size_iv.is_contradictory()
+        {
+            bump_rewrite(rewrites);
+            return CrossTierPropagationOutcome::Contradiction;
+        }
+
+        let min_tm_k = self.tm_helices_mask.trailing_zeros();
+        if min_tm_k >= 1 {
+            self.min_hydro_19_q = self.min_hydro_19_q.max(40);
+        } else if self.tm_helices_mask == 1 && self.seq_len_iv.lo >= 19 {
+            self.max_hydro_19_q = self.max_hydro_19_q.min(39);
+        }
+        if self.min_hydro_19_q > self.max_hydro_19_q {
+            bump_rewrite(rewrites);
+            return CrossTierPropagationOutcome::Contradiction;
+        }
+
         let max_wy_u8 = u8::try_from(self.max_trp_tyr_count.min(255)).unwrap_or(255);
         let mut filtered_kept = Vec::with_capacity(self.kept_exprs.len());
         for item in self.kept_exprs.drain(..) {
@@ -1163,50 +1262,6 @@ impl AndConjunctionState {
         }
         self.kept_exprs = filtered_kept;
 
-        let mut inject_centroid_len_bound = false;
-        let mut inject_seq_len_bound = false;
-
-        if let Some(mw_iv) = self.max_mw_inferred_len {
-            inject_seq_len_bound |= self.seq_len_iv.tighten_lo(mw_iv.min());
-            inject_seq_len_bound |= self.seq_len_iv.tighten_hi(mw_iv.max());
-        }
-
-        if !self.propagate_centroid_equivalence(
-            rewrites,
-            &mut inject_seq_len_bound,
-            &mut inject_centroid_len_bound,
-        ) {
-            return CrossTierPropagationOutcome::Contradiction;
-        }
-
-        // Tighten length intervals from `PrositeMotif` composition bounds for static contradiction
-        // detection and `OptimizedFilterPlan::inferred_len_bounds`, WITHOUT emitting synthetic
-        // `SeqLen` / `CentroidLen` AST nodes (`PERF-1`: `CentroidSoaPrefilter` and `eval_motif_pass`
-        // already enforce `motif.min_len` / `motif.max_len`).
-        if self.max_motif_min_len > 0 {
-            self.seq_len_iv.tighten_lo(self.max_motif_min_len);
-            if self.is_centroid_val == Some(true) {
-                self.centroid_len_iv.tighten_lo(self.max_motif_min_len);
-            }
-        }
-        if let Some(m_max) = self.min_motif_max_len {
-            self.seq_len_iv.tighten_hi(m_max);
-            if self.is_centroid_val == Some(true) {
-                self.centroid_len_iv.tighten_hi(m_max);
-            }
-        }
-
-        trim_interval_exclusions(&mut self.seq_len_iv);
-        trim_interval_exclusions(&mut self.centroid_len_iv);
-        trim_interval_exclusions(&mut self.cluster_size_iv);
-
-        if self.seq_len_iv.is_contradictory()
-            || self.centroid_len_iv.is_contradictory()
-            || self.cluster_size_iv.is_contradictory()
-        {
-            bump_rewrite(rewrites);
-            return CrossTierPropagationOutcome::Contradiction;
-        }
         CrossTierPropagationOutcome::Satisfiable {
             seq_len: SyntheticLenAction::from_bool(inject_seq_len_bound),
             centroid_len: SyntheticLenAction::from_bool(inject_centroid_len_bound),

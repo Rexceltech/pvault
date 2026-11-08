@@ -627,6 +627,41 @@ impl CompiledBiophysPredicate {
         }
     }
 
+    /// Returns the smallest active `u8` quantized bin (`0..=255`) matched by a `ByteLut` predicate,
+    /// or `None` if no bin matches or if `self` is not a `ByteLut`.
+    #[inline]
+    #[must_use]
+    pub const fn min_active_u8_bin(&self) -> Option<u8> {
+        let CompiledBiophysRepr::ByteLut { lut, .. } = &self.repr else {
+            return None;
+        };
+        let mut w = 0usize;
+        while w < 4 {
+            let word = lut[w];
+            if word != 0 {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "w * 64 + word.trailing_zeros() is in 0..=255"
+                )]
+                let idx = (w as u32 * 64 + word.trailing_zeros()) as u8;
+                return Some(idx);
+            }
+            w += 1;
+        }
+        None
+    }
+
+    /// Returns the smallest active signed `i8` quantized bin (`-127..=127`) matched by a signed
+    /// `ByteLut` predicate (`Gravy`, `NetChargePh74`, `MaxHydropathyWindow19`).
+    #[inline]
+    #[must_use]
+    pub const fn min_active_i8_bin(&self) -> Option<i8> {
+        let Some(biased) = self.min_active_u8_bin() else {
+            return None;
+        };
+        Some((biased ^ 0x80).cast_signed())
+    }
+
     /// Returns the largest active `u8` quantized bin (`0..=255`) matched by a `ByteLut` predicate,
     /// or `None` if no bin matches or if `self` is not a `ByteLut`.
     #[inline]

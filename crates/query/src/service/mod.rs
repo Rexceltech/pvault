@@ -22,11 +22,15 @@ pub use crate::dsl::{
     MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate, PredicatePolarity,
     ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
 };
+pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::PrositeScanMode;
 pub use catalog::{
     ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,
 };
-pub use colabfold::{ColabFoldArchiveBundle, ColabFoldSynthesisOptions};
+pub use colabfold::{
+    ChainViabilityDto, ColabFoldArchiveBundle, ColabFoldSynthesisOptions,
+    ComplexViabilityReportDto, OrthologBackupDto, SharedPdbAssemblyDto,
+};
 pub use discovery::{
     CrossVaultDedupSet, FederatedClusterFilterPageRequest, federated_export_filtered_fasta,
     federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,

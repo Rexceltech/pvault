@@ -1,8 +1,8 @@
 //! Homolog/3Di Search and Single-Vault/Federated Accession Lookup MCP Tools.
 
 use super::formatting::{
-    Ranked3DiHit, RankedHomologHit, RankedSearchHits, format_lookup_record_inline,
-    serialize_ranked_search_hits, serialize_wide_lookup_records,
+    InlineLookupFormatOptions, Ranked3DiHit, RankedHomologHit, RankedSearchHits,
+    format_lookup_record_inline, serialize_ranked_search_hits, serialize_wide_lookup_records,
 };
 use super::{decode_seq_string, is_pvault_lookup_record};
 use crate::McpServer;
@@ -565,10 +565,14 @@ impl<S: VaultStorage> McpServer<S> {
             }));
         }
 
+        let fmt_opts = InlineLookupFormatOptions {
+            include_vault_key: true,
+            include_matched_motifs: records.len() == 1,
+        };
         let previews: Vec<Value> = records
             .into_iter()
             .take(5)
-            .map(|rec| format_lookup_record_inline(rec, mask, true))
+            .map(|rec| format_lookup_record_inline(rec, mask, fmt_opts))
             .collect();
 
         Ok(json!({
@@ -580,6 +584,31 @@ impl<S: VaultStorage> McpServer<S> {
         }))
     }
 
+    fn lookup_domain_architecture_single_vault(
+        &mut self,
+        params: &LookupAccessionParams,
+    ) -> anyhow::Result<Value> {
+        let (concrete_vname, svc) = self.resolve_domain_capable_vault(params.vault.as_deref())?;
+        let concrete_vault_opt = Some(concrete_vname.as_str());
+        let arch = svc.resolve_domain_architecture(&params.query)?;
+        let mut bm = RoaringBitmap::new();
+        for b in &arch.bricks {
+            bm.insert(b.seq_id.get());
+        }
+        let handle = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, bm);
+        Ok(json!({
+            "handle_id": handle.handle_id,
+            "vault": handle.vault_name,
+            "mode": "domain_architecture",
+            "uniprot_stem": arch.uniprot_stem,
+            "organism": arch.organism,
+            "tax_id": arch.tax_id,
+            "domain_count": arch.bricks.len(),
+            "returned_count": arch.bricks.len(),
+            "domains": arch.bricks,
+        }))
+    }
+
     fn lookup_accession_single_vault(
         &mut self,
         params: &LookupAccessionParams,
@@ -588,26 +617,7 @@ impl<S: VaultStorage> McpServer<S> {
         export_spec: Option<&McpExportSpec>,
     ) -> anyhow::Result<Value> {
         if matches!(params.mode, McpLookupMode::DomainArchitecture) {
-            let (concrete_vname, svc) =
-                self.resolve_domain_capable_vault(params.vault.as_deref())?;
-            let concrete_vault_opt = Some(concrete_vname.as_str());
-            let arch = svc.resolve_domain_architecture(&params.query)?;
-            let mut bm = RoaringBitmap::new();
-            for b in &arch.bricks {
-                bm.insert(b.seq_id.get());
-            }
-            let handle = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, bm);
-            return Ok(json!({
-                "handle_id": handle.handle_id,
-                "vault": handle.vault_name,
-                "mode": "domain_architecture",
-                "uniprot_stem": arch.uniprot_stem,
-                "organism": arch.organism,
-                "tax_id": arch.tax_id,
-                "domain_count": arch.bricks.len(),
-                "returned_count": arch.bricks.len(),
-                "domains": arch.bricks,
-            }));
+            return self.lookup_domain_architecture_single_vault(params);
         }
 
         let (concrete_vname, svc) = self.resolve_primary_vault(params.vault.as_deref())?;
@@ -679,10 +689,14 @@ impl<S: VaultStorage> McpServer<S> {
             }));
         }
 
+        let fmt_opts = InlineLookupFormatOptions {
+            include_vault_key: false,
+            include_matched_motifs: records.len() == 1,
+        };
         let previews: Vec<Value> = records
             .into_iter()
             .take(5)
-            .map(|rec| format_lookup_record_inline(rec, mask, false))
+            .map(|rec| format_lookup_record_inline(rec, mask, fmt_opts))
             .collect();
 
         Ok(json!({

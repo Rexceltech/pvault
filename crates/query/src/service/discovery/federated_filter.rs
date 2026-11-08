@@ -427,11 +427,14 @@ fn materialize_federated_seq_page<S: VaultStorage>(
 
 fn materialize_federated_seq_page_from_bitmaps<S: VaultStorage>(
     per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
-    page: FilterPageRequest,
+    mut page: FilterPageRequest,
     expr: Option<&FilterExpr>,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
     if page.limit == 0 {
         return Ok(Vec::new());
+    }
+    if expr.is_some_and(FilterExpr::references_tm_helices) {
+        page.projection.biophysics = crate::dsl::FilterBiophysicsMode::ExactResidueDecode;
     }
     let take_limit = usize::from(page.limit);
 
@@ -441,12 +444,14 @@ fn materialize_federated_seq_page_from_bitmaps<S: VaultStorage>(
             page.offset,
             take_limit,
             FilterSortOrder::SeqIdAsc,
+            page.projection,
         ),
         FilterSortOrder::SeqIdDesc => materialize_ordinal_seq_page(
             per_vault.iter().rev(),
             page.offset,
             take_limit,
             FilterSortOrder::SeqIdDesc,
+            page.projection,
         ),
         sort => materialize_metric_seq_page(per_vault, page, take_limit, sort, expr),
     }
@@ -457,6 +462,7 @@ fn materialize_ordinal_seq_page<'a, S, I>(
     offset: u64,
     take_limit: usize,
     sort: FilterSortOrder,
+    projection: crate::dsl::FilterRecordProjection,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>>
 where
     S: VaultStorage + 'a,
@@ -476,7 +482,8 @@ where
         }
         let local_limit =
             u16::try_from(remaining_take.min(usize::from(u16::MAX))).unwrap_or(u16::MAX);
-        let local_page = FilterPageRequest::new(remaining_skip, local_limit, sort);
+        let local_page =
+            FilterPageRequest::new(remaining_skip, local_limit, sort).with_projection(projection);
         remaining_skip = 0;
         let mut recs = svc.materialize_filter_page(bm, local_page)?;
         for r in &mut recs {

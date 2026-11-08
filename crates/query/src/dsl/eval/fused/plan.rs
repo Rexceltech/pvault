@@ -212,9 +212,39 @@ pub(super) struct FusedAndPlan<'a> {
     pub(super) exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
     pub(super) compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
     pub(super) terminal_biophys_preds: Vec<&'a TerminalWindowPredicate>,
+    pub(super) tm_helices_preds: Vec<&'a NumericPredicate<u8>>,
     pub(super) exact_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
     pub(super) tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
+
+static STATIC_HYDRO19_GE_1_6: NumericPredicate<f32> = NumericPredicate::Compare {
+    op: CompOp::Ge,
+    val: 1.6,
+};
+
+static STATIC_HYDRO19_LT_1_6: NumericPredicate<f32> = NumericPredicate::Compare {
+    op: CompOp::Lt,
+    val: 1.6,
+};
+
+macro_rules! ge19_table {
+    ($($k:expr),* $(,)?) => {
+        [
+            $(
+                NumericPredicate::Compare {
+                    op: CompOp::Ge,
+                    val: $k * 19,
+                }
+            ),*
+        ]
+    };
+}
+
+static STATIC_SEQ_LEN_GE_19_BY_K: [NumericPredicate<u16>; 65] = ge19_table![
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64
+];
 
 fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
     match expr {
@@ -268,6 +298,7 @@ impl<'a> FusedAndPlan<'a> {
             exact_biophys_preds: Vec::new(),
             compiled_exact_biophys: Vec::new(),
             terminal_biophys_preds: Vec::new(),
+            tm_helices_preds: Vec::new(),
             exact_motif_preds: Vec::new(),
             tier3a_other_exprs: Vec::new(),
         };
@@ -297,6 +328,7 @@ impl<'a> FusedAndPlan<'a> {
         }
 
         plan.finalize_cluster_and_len_bounds();
+        plan.promote_tm_helices_zero_when_min_len_ge_19();
         plan.tier0_exprs
             .sort_by_key(|e| (matches!(e, FilterExpr::Not(_)), Tier0SubCost::of_expr(e)));
         plan.deferred_cold_desc_exprs
@@ -435,6 +467,27 @@ impl<'a> FusedAndPlan<'a> {
         };
     }
 
+    fn promote_tm_helices_zero_when_min_len_ge_19(&mut self) {
+        if self.hoisted_len_bounds.iter().any(|iv| iv.min() >= 19)
+            && !self.tm_helices_preds.is_empty()
+        {
+            let mut promoted_zero = false;
+            self.tm_helices_preds.retain(|np| {
+                let is_pure_zero = np.matches_ord(0) && !(1..=64u8).any(|k| np.matches_ord(k));
+                if is_pure_zero {
+                    promoted_zero = true;
+                }
+                !is_pure_zero
+            });
+            if promoted_zero {
+                self.exact_biophys_preds.push((
+                    BiophysicsMetric::MaxHydropathyWindow19,
+                    &STATIC_HYDRO19_LT_1_6,
+                ));
+            }
+        }
+    }
+
     fn push_field_predicate(&mut self, expr: &'a FilterExpr, p: &'a FieldPredicate) {
         match p {
             FieldPredicate::ClusterSize(np) => self.cluster_size_preds.push(np),
@@ -471,6 +524,9 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::Biophysics1d { metric, pred } => {
                 self.exact_biophys_preds.push((*metric, pred));
             }
+            FieldPredicate::TmHelices(np) => {
+                self.push_tm_helices_predicate(np);
+            }
             FieldPredicate::TerminalBiophysics(tp) => {
                 self.terminal_biophys_preds.push(tp);
             }
@@ -499,6 +555,28 @@ impl<'a> FusedAndPlan<'a> {
             }
             _ => self.tier0_exprs.push(expr),
         }
+    }
+
+    fn push_tm_helices_predicate(&mut self, np: &'a NumericPredicate<u8>) {
+        let matches_zero = np.matches_ord(0);
+        let all_positive_match = (1..=64u8).all(|k| np.matches_ord(k));
+
+        if !matches_zero && let Some(min_k) = (1..=64u8).find(|&k| np.matches_ord(k)) {
+            let req_len = u16::from(min_k).saturating_mul(19);
+            if let Some(iv) = SeqLenInterval::try_new(req_len, u16::MAX) {
+                self.hoisted_len_bounds.push(iv);
+            }
+            self.seq_len_preds
+                .push(&STATIC_SEQ_LEN_GE_19_BY_K[usize::from(min_k)]);
+            self.exact_biophys_preds.push((
+                BiophysicsMetric::MaxHydropathyWindow19,
+                &STATIC_HYDRO19_GE_1_6,
+            ));
+            if all_positive_match {
+                return;
+            }
+        }
+        self.tm_helices_preds.push(np);
     }
 
     #[inline]
@@ -531,6 +609,7 @@ impl<'a> FusedAndPlan<'a> {
             && self.tier3b_other_exprs.is_empty()
             && self.exact_biophys_preds.is_empty()
             && self.terminal_biophys_preds.is_empty()
+            && self.tm_helices_preds.is_empty()
             && self.exact_motif_preds.is_empty()
             && self.tier3a_other_exprs.is_empty()
     }
@@ -571,6 +650,7 @@ impl<'a> FusedAndPlan<'a> {
             && !self.exact_motif_preds.is_empty()
             && self.deferred_post_1d_exprs.is_empty()
             && self.terminal_biophys_preds.is_empty()
+            && self.tm_helices_preds.is_empty()
             && self.exact_biophys_preds.is_empty()
             && !self.has_cluster_pass1()
             && self.tier1_other_exprs.is_empty()
@@ -624,7 +704,9 @@ impl<'a> FusedAndPlan<'a> {
             && (self.has_cluster_pass1()
                 || self.has_seq_dir_pass2()
                 || has_large_p3d
-                || (self.exact_motif_preds.is_empty() && self.terminal_biophys_preds.is_empty()))
+                || (self.exact_motif_preds.is_empty()
+                    && self.terminal_biophys_preds.is_empty()
+                    && self.tm_helices_preds.is_empty()))
     }
 
     #[inline]
@@ -731,6 +813,13 @@ impl<'a> FusedAndPlan<'a> {
     pub(super) fn matches_seq_dir_pass2(&self, entry: RawSeqEntry) -> bool {
         if let Some(role) = self.role_filter
             && !role.matches_entry(entry)
+        {
+            return false;
+        }
+        if !self
+            .hoisted_len_bounds
+            .iter()
+            .all(|iv| iv.contains(entry.seq_len))
         {
             return false;
         }

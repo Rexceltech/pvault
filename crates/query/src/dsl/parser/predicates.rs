@@ -1341,6 +1341,14 @@ pub(super) fn parse_u16(field: &str, raw: &str, offset: usize) -> anyhow::Result
     })
 }
 
+pub(super) fn parse_u8(field: &str, raw: &str, offset: usize) -> anyhow::Result<u8> {
+    raw.parse::<u8>().map_err(|_| {
+        anyhow::anyhow!(
+            "Invalid 8-bit integer '{raw}' (0..=255) for field '{field}' at byte offset {offset}"
+        )
+    })
+}
+
 pub(super) fn parse_pe_u8(field: &str, raw: &str, offset: usize) -> anyhow::Result<u8> {
     let n = raw.parse::<u8>().map_err(|_| {
         anyhow::anyhow!(
