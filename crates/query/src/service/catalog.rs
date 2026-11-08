@@ -435,11 +435,7 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
             return self.resolve_construct_by_family(fam, handle_vault_hint);
         }
         let construct_residues: Vec<pvault_core::types::Residue> = construct_seq
-            .map(|s| {
-                s.bytes()
-                    .filter_map(pvault_core::types::Residue::from_ascii)
-                    .collect()
-            })
+            .map(pvault_core::epistasis::extract_construct_residues_clean)
             .unwrap_or_default();
 
         if let Some(raw_cid) = cluster_id {

@@ -1698,6 +1698,30 @@ fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes(b)
 }
 
+/// Strips optional FASTA `">header\n"` lines or `"label:SEQUENCE"` prefixes and extracts canonical
+/// [`Residue`] values, ignoring whitespace and gap characters (`-`, `.`).
+#[must_use]
+pub fn extract_construct_residues_clean(raw: &str) -> Vec<Residue> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let seq_body = if let Some(rest) = trimmed.strip_prefix('>') {
+        rest.split_once('\n').map_or("", |(_, body)| body)
+    } else if let Some((_, body)) = trimmed.split_once(':') {
+        body
+    } else {
+        trimmed
+    };
+    seq_body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('>'))
+        .flat_map(str::bytes)
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'-' && *b != b'.')
+        .filter_map(Residue::from_ascii)
+        .collect()
+}
+
 /// Parses a single candidate construct string, supporting optional `"label:SEQUENCE"` or
 /// inline FASTA `">label\nSEQUENCE"` headers, and validates length bounds (`1..=MAX_CONSTRUCT_SEQ_LEN`).
 pub fn parse_labeled_construct_sequence(
@@ -1709,37 +1733,31 @@ pub fn parse_labeled_construct_sequence(
         anyhow::bail!("Candidate construct sequence at index {default_idx} is empty");
     }
 
-    let (label, seq_body) = if let Some(rest) = trimmed.strip_prefix('>') {
-        if let Some((hdr, body)) = rest.split_once('\n') {
+    let label = if let Some(rest) = trimmed.strip_prefix('>') {
+        if let Some((hdr, _)) = rest.split_once('\n') {
             let lbl = hdr.split_whitespace().next().unwrap_or("").trim();
-            let resolved = if lbl.is_empty() {
+            if lbl.is_empty() {
                 format!("construct_{default_idx}")
             } else {
                 lbl.to_string()
-            };
-            (resolved, body)
+            }
         } else {
             anyhow::bail!(
                 "FASTA header at construct index {default_idx} is missing sequence lines"
             );
         }
-    } else if let Some((prefix, body)) = trimmed.split_once(':') {
+    } else if let Some((prefix, _)) = trimmed.split_once(':') {
         let lbl = prefix.trim();
-        let resolved = if lbl.is_empty() {
+        if lbl.is_empty() {
             format!("construct_{default_idx}")
         } else {
             lbl.to_string()
-        };
-        (resolved, body)
+        }
     } else {
-        (format!("construct_{default_idx}"), trimmed)
+        format!("construct_{default_idx}")
     };
 
-    let residues: Vec<Residue> = seq_body
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace() && *b != b'-' && *b != b'.')
-        .filter_map(Residue::from_ascii)
-        .collect();
+    let residues = extract_construct_residues_clean(trimmed);
 
     if residues.is_empty() {
         anyhow::bail!(

@@ -200,20 +200,6 @@ impl<S: VaultStorage> McpServer<S> {
         }
     }
 
-    pub(super) fn resolve_cluster_selector(
-        cluster_id: Option<u32>,
-        family_name: Option<&str>,
-    ) -> anyhow::Result<ClusterSelector<'_>> {
-        if let Some(cid) = cluster_id {
-            let id = ClusterId::new(cid).ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
-            Ok(ClusterSelector::ById(id))
-        } else if let Some(fam) = family_name.filter(|s| !s.trim().is_empty()) {
-            Ok(ClusterSelector::ByFamily(fam))
-        } else {
-            anyhow::bail!("Either cluster_id or family_name must be provided")
-        }
-    }
-
     fn filter_metadata_federated(
         target_label: &str,
         targets: &[(String, VaultService<S>)],

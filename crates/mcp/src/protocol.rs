@@ -756,7 +756,7 @@ impl EvaluateConstructParams {
         let construct_residues: Vec<Residue> = self
             .construct_seq
             .as_deref()
-            .map(|s| s.bytes().filter_map(Residue::from_ascii).collect())
+            .map(pvault_core::epistasis::extract_construct_residues_clean)
             .unwrap_or_default();
         if self
             .construct_seq

@@ -296,11 +296,18 @@ impl<S: VaultStorage> McpServer<S> {
     pub(crate) fn tool_evaluate_construct(&self, args: &Value) -> anyhow::Result<Value> {
         let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
         let audit_mode = params.resolve_audit_mode()?;
+        let seq_hint = params.construct_seq.as_deref().or_else(|| {
+            params
+                .construct_seqs
+                .as_ref()
+                .and_then(|v| v.first())
+                .map(String::as_str)
+        });
         let (concrete_vname, svc, cluster_id) = self.resolve_construct_vault_and_cluster(
             params.vault.as_deref(),
             params.cluster_id,
             params.family_name.as_deref(),
-            params.construct_seq.as_deref(),
+            seq_hint,
             params.where_clause.as_deref(),
         )?;
         let scope_bm = self.resolve_optional_where_bitmap(
@@ -385,19 +392,29 @@ impl<S: VaultStorage> McpServer<S> {
             self.attach_hoisted_batch_and_dms(&hoisted, &params, &mut val)?;
         } else if let Some(ref out_path) = params.output_path {
             let full_bytes = serde_json::to_vec_pretty(&val)?;
-            let exported_bytes = full_bytes.len();
-            let (written_path, download_url) =
-                self.write_or_sink_artifact(Some(out_path.as_str()), full_bytes)?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("exported_path".to_owned(), json!(written_path));
-                obj.insert("exported_bytes".to_owned(), json!(exported_bytes));
-                obj.insert("output_path".to_owned(), json!(written_path));
-                obj.insert("download_url".to_owned(), json!(download_url));
-            }
+            self.stamp_exported_artifact(out_path, full_bytes, &mut val)?;
         }
         Self::enforce_evaluate_construct_frame_budget(&mut val);
 
         Ok(val)
+    }
+
+    fn stamp_exported_artifact(
+        &self,
+        out_path: &str,
+        full_bytes: Vec<u8>,
+        val: &mut Value,
+    ) -> anyhow::Result<()> {
+        let exported_bytes = full_bytes.len();
+        let (written_path, download_url) =
+            self.write_or_sink_artifact(Some(out_path), full_bytes)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("exported_path".to_owned(), json!(written_path));
+            obj.insert("exported_bytes".to_owned(), json!(exported_bytes));
+            obj.insert("output_path".to_owned(), json!(written_path));
+            obj.insert("download_url".to_owned(), json!(download_url));
+        }
+        Ok(())
     }
 
     fn enforce_evaluate_construct_frame_budget(val: &mut Value) {
@@ -407,12 +424,12 @@ impl<S: VaultStorage> McpServer<S> {
                 .get_mut("soluble_core_crop")
                 .and_then(Value::as_object_mut)
         {
-            let was_cropped = crop
-                .get("was_cropped")
+            let crop_applied = crop
+                .get("crop_applied")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if !was_cropped {
-                crop.remove("cropped_fasta_sequence");
+            if !crop_applied {
+                crop.remove("topology_spans");
             }
         }
         if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
@@ -439,6 +456,13 @@ impl<S: VaultStorage> McpServer<S> {
                     arr.truncate(2);
                 }
             }
+            if let Some(crop) = obj
+                .get_mut("soluble_core_crop")
+                .and_then(Value::as_object_mut)
+                && let Some(arr) = crop.get_mut("topology_spans").and_then(Value::as_array_mut)
+            {
+                arr.truncate(4);
+            }
         }
         if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
             return;
@@ -448,8 +472,8 @@ impl<S: VaultStorage> McpServer<S> {
                 .get_mut("soluble_core_crop")
                 .and_then(Value::as_object_mut)
         {
-            crop.remove("spans");
-            crop.remove("cropped_fasta_sequence");
+            crop.remove("topology_spans");
+            crop.remove("rationale");
         }
         if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
             return;
@@ -475,7 +499,7 @@ impl<S: VaultStorage> McpServer<S> {
         let base_residues: Option<Vec<Residue>> = params
             .construct_seq
             .as_deref()
-            .map(|s| s.bytes().filter_map(Residue::from_ascii).collect())
+            .map(pvault_core::epistasis::extract_construct_residues_clean)
             .filter(|v: &Vec<Residue>| !v.is_empty());
         let dms_cap = if params.output_path.is_some() {
             usize::from(pvault_query::reader::MAX_DMS_WINDOW_COLS) * 19
@@ -500,15 +524,7 @@ impl<S: VaultStorage> McpServer<S> {
                 obj.extend(suite_obj.clone());
             }
             let full_bytes = serde_json::to_vec_pretty(&full_export)?;
-            let exported_bytes = full_bytes.len();
-            let (written_path, download_url) =
-                self.write_or_sink_artifact(Some(out_path.as_str()), full_bytes)?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("exported_path".to_owned(), json!(written_path));
-                obj.insert("exported_bytes".to_owned(), json!(exported_bytes));
-                obj.insert("output_path".to_owned(), json!(written_path));
-                obj.insert("download_url".to_owned(), json!(download_url));
-            }
+            self.stamp_exported_artifact(out_path, full_bytes, val)?;
         }
 
         let inline_lb_cap = if suite.dms_window.is_some() {

@@ -17,14 +17,15 @@ impl<S: VaultStorage> McpServer<S> {
     pub(crate) fn tool_inspect_cluster(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: InspectClusterParams = serde_json::from_value(args.clone())?;
         let phy_opt = params.resolve_phylogeny_spec()?;
-        let (concrete_vname, svc) = self.resolve_smart_primary_vault(
+        let (concrete_vname, svc, cluster_id) = self.resolve_construct_vault_and_cluster(
             params.vault.as_deref(),
+            params.cluster_id,
             params.family_name.as_deref(),
+            None,
             params.where_clause.as_deref(),
         )?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
-        let selector =
-            Self::resolve_cluster_selector(params.cluster_id, params.family_name.as_deref())?;
+        let selector = ClusterSelector::ById(cluster_id);
         let mut where_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
             &svc,
