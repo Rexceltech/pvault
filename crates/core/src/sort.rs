@@ -235,7 +235,22 @@ impl TopKU64Selector {
         }
     }
 
-    /// Returns the current 64-bit threshold (`u64::MAX` until `cap` items have been observed).
+    /// Returns the number of buffered candidate keys currently held by the selector.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Returns `true` if no candidate keys have been buffered.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Returns the current 64-bit threshold (`u64::MAX` until `cap` items have been observed
+    /// or [`Self::tighten_threshold`] is called).
     #[inline]
     #[must_use]
     pub const fn threshold(&self) -> u64 {
@@ -247,6 +262,21 @@ impl TopKU64Selector {
     #[must_use]
     pub const fn threshold_primary_u32(&self) -> u32 {
         (self.threshold >> 32) as u32
+    }
+
+    /// Compacts `buf` to the top `k` items and updates `threshold` whenever at least `k` items
+    /// have been collected, even if `buf.len() < cap`.
+    ///
+    /// Useful at `LengthBucket` stratum boundaries and during sparse candidate scans so that
+    /// `threshold_primary_u32()` activates immediately once `k` items are present (whereas `cap`
+    /// defaults to `max(2*k, 256)` to amortize quickselect during dense linear scans).
+    #[inline]
+    pub fn tighten_threshold(&mut self) {
+        if self.k > 0 && self.buf.len() >= self.k {
+            self.buf.select_nth_unstable(self.k - 1);
+            self.threshold = self.buf[self.k - 1];
+            self.buf.truncate(self.k);
+        }
     }
 
     /// Pushes `(primary, raw_id)` encoded as `(u64::from(primary) << 32) | u64::from(raw_id)`.

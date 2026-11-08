@@ -106,10 +106,11 @@ impl<S: VaultStorage> VaultService<S> {
                 return Some(first);
             }
             let target_len = self.reader.seq_entry(seq_id).map(|e| e.seq_len);
+            let p3d_view = p3d.index_view();
             let mut best = first;
             let mut best_key = (
                 u8::from(!first.is_anchored()),
-                p3d.chain_priority_key(first.chain_id, target_len),
+                p3d_view.chain_priority_key(first.chain_id, target_len),
             );
             let mut idx = start + 1;
             while let Some(cand) = join_idx.seq_to_chain.entry_at(idx) {
@@ -118,7 +119,7 @@ impl<S: VaultStorage> VaultService<S> {
                 }
                 let key = (
                     u8::from(!cand.is_anchored()),
-                    p3d.chain_priority_key(cand.chain_id, target_len),
+                    p3d_view.chain_priority_key(cand.chain_id, target_len),
                 );
                 if key < best_key {
                     best = cand;
@@ -155,10 +156,11 @@ impl<S: VaultStorage> VaultService<S> {
             if !run_entries.is_empty() {
                 let target_len = u16::try_from(seq_residues.len()).ok();
                 if run_entries.len() > 1 {
+                    let p3d_view = p3d.index_view();
                     run_entries.sort_by_key(|&e| {
                         (
                             u8::from(!e.is_anchored()),
-                            p3d.chain_priority_key(e.chain_id, target_len),
+                            p3d_view.chain_priority_key(e.chain_id, target_len),
                         )
                     });
                 }

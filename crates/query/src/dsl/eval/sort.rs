@@ -288,6 +288,22 @@ fn classify_bitmap_scan(bitmap: &RoaringBitmap, upper_bound: usize) -> BitmapSca
         }
     } else if len.saturating_mul(16) >= span {
         BitmapScanStrategy::ContiguousRuns
+    } else if len.saturating_mul(256) >= span && len >= 64 {
+        let mut it = bitmap.iter();
+        let mut sampled_runs = 0u64;
+        let mut sampled_elems = 0u64;
+        while sampled_runs < 8 {
+            let Some(r) = it.next_range() else {
+                break;
+            };
+            sampled_runs += 1;
+            sampled_elems += u64::from(*r.end() - *r.start()) + 1;
+        }
+        if sampled_runs > 0 && sampled_elems >= sampled_runs * 4 {
+            BitmapScanStrategy::ContiguousRuns
+        } else {
+            BitmapScanStrategy::SparseElements
+        }
     } else {
         BitmapScanStrategy::SparseElements
     }
@@ -309,35 +325,21 @@ fn contiguous_raw_id_range(
     }
 }
 
-/// Returns `true` when Section 4 `LengthBucket` stratum intersection is faster than scanning
-/// `bitmap` directly (`total_seqs > 4_194_304`, non-contiguous `bitmap`, `bitmap_len >= min_candidates`,
-/// AND `bitmap_len >= total_seqs / 64`, `INV-SORT-STRATA-DENSITY-7`, `INV-SORT-U16-SIMD-CUTOFF-12`).
+/// Heuristic gate for Section 4 `LengthBucket` stratum narrowing (`INV-SORT-STRATA-DENSITY-7`).
 ///
-/// For exact sequence-length sorts (`is_exact_len_sort == true`), `LengthBucket`s form a strictly
-/// disjoint partition so only 1 stratum intersection is needed (`min_candidates = 32_768`); for
-/// molecular-weight sorts (`is_exact_len_sort == false`), residue-mass variance (`57..188 Da`)
-/// causes 4–8 bucket intersections, so direct SIMD `push_mw_slice` scanning is faster up to
-/// `4_194_304` candidates.
+/// Only activates when the vault exceeds `4,194,304` sequences, the candidate bitmap is
+/// non-contiguous (since contiguous slices scan at `1.24 Ir/seq` via 64-element AVX2 SIMD),
+/// and the candidate set covers at least `1 / 64` (`~1.56%`) of the vault.
 #[inline]
 fn should_use_length_strata(
     bitmap: &RoaringBitmap,
     total_seqs: usize,
-    is_exact_len_sort: bool,
+    is_contiguous: bool,
 ) -> bool {
-    if total_seqs <= 4_194_304 {
+    if is_contiguous || total_seqs <= 4_194_304 {
         return false;
     }
-    let min_candidates = if is_exact_len_sort { 32_768 } else { 4_194_305 };
-    let bitmap_len = bitmap.len();
-    if bitmap_len < min_candidates
-        || usize::try_from(bitmap_len).unwrap_or(usize::MAX) < (total_seqs / 64)
-    {
-        return false;
-    }
-    !matches!(
-        classify_bitmap_scan(bitmap, total_seqs),
-        BitmapScanStrategy::SingleContiguousRange { .. }
-    )
+    usize::try_from(bitmap.len()).unwrap_or(usize::MAX) >= total_seqs / 64
 }
 
 /// Clamps an inclusive contiguous sequence-ID run from [`roaring::bitmap::Iter::next_range`]
@@ -627,6 +629,9 @@ fn push_seq_len_slice(sel: &mut TopKU64Selector, slice: &[u16], start_id: u32, d
         };
         let raw_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
         sel.push(primary, raw_id);
+        if sel.threshold() == u64::MAX {
+            sel.tighten_threshold();
+        }
         pos += 1;
     }
 
@@ -736,6 +741,9 @@ fn push_seq_len_bitmap(
                 } else {
                     u32::from(len)
                 };
+                if primary > sel.threshold_primary_u32() {
+                    continue;
+                }
                 sel.push(primary, raw_id);
             }
         }
@@ -754,8 +762,11 @@ fn collect_seq_len_selector(
     let seq_lens = view.seq_lens();
     let mut sel = TopKU64Selector::with_capacity(k);
 
-    if should_use_length_strata(bitmap, seq_lens.len(), true) {
-        let mut strata: Vec<RoaringBitmap> = Vec::with_capacity(LengthBucket::COUNT);
+    let is_contiguous = matches!(
+        classify_bitmap_scan(bitmap, seq_lens.len()),
+        BitmapScanStrategy::SingleContiguousRange { .. }
+    );
+    if should_use_length_strata(bitmap, seq_lens.len(), is_contiguous) {
         let mut accumulated = 0usize;
 
         let buckets_iter: [LengthBucket; LengthBucket::COUNT] = if desc {
@@ -768,11 +779,15 @@ fn collect_seq_len_selector(
 
         for bucket in buckets_iter {
             let bucket_bm = meta_idx.bitmap_for_length_bucket(bucket);
+            if bucket_bm.is_empty() {
+                continue;
+            }
             let stratum = bitmap & bucket_bm;
             if !stratum.is_empty() {
                 accumulated = accumulated
                     .saturating_add(usize::try_from(stratum.len()).unwrap_or(usize::MAX));
-                strata.push(stratum);
+                push_seq_len_bitmap(&mut sel, seq_lens, &stratum, desc);
+                sel.tighten_threshold();
                 if accumulated >= k {
                     break;
                 }
@@ -781,9 +796,6 @@ fn collect_seq_len_selector(
 
         // Use stratum-narrowed evaluation whenever Section 4 LengthBucket bitmaps are populated.
         if accumulated > 0 {
-            for stratum in &strata {
-                push_seq_len_bitmap(&mut sel, seq_lens, stratum, desc);
-            }
             return sel;
         }
     }
@@ -1153,6 +1165,9 @@ fn push_mw_slice(
         let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
         let raw_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
         sel.push(primary, raw_id);
+        if sel.threshold() == u64::MAX {
+            sel.tighten_threshold();
+        }
         pos += 1;
     }
 
@@ -1253,6 +1268,9 @@ fn push_mw_constant_mass_slice(
         let primary = if desc { u32::from(!mw) } else { u32::from(mw) };
         let raw_id = start_id.saturating_add(u32::try_from(pos).unwrap_or(u32::MAX));
         sel.push(primary, raw_id);
+        if sel.threshold() == u64::MAX {
+            sel.tighten_threshold();
+        }
         pos += 1;
     }
 
@@ -1510,7 +1528,11 @@ fn collect_mw_selector(
 
     let mut sel = TopKU64Selector::with_capacity(k);
 
-    if should_use_length_strata(bitmap, seq_lens.len(), false) {
+    let is_contiguous = matches!(
+        classify_bitmap_scan(bitmap, seq_lens.len()),
+        BitmapScanStrategy::SingleContiguousRange { .. }
+    );
+    if should_use_length_strata(bitmap, seq_lens.len(), is_contiguous) {
         let buckets_iter: [LengthBucket; LengthBucket::COUNT] = if desc {
             let mut rev = LengthBucket::ALL;
             rev.reverse();
@@ -1529,9 +1551,10 @@ fn collect_mw_selector(
                 break;
             }
             let bucket_bm = meta_idx.bitmap_for_length_bucket(bucket);
-            if !bucket_bm.is_empty() {
-                evaluated_strata = true;
+            if bucket_bm.is_empty() {
+                continue;
             }
+            evaluated_strata = true;
             let stratum = bitmap & bucket_bm;
             if !stratum.is_empty() {
                 push_mw_bitmap(
@@ -1543,6 +1566,7 @@ fn collect_mw_selector(
                     &stratum,
                     desc,
                 );
+                sel.tighten_threshold();
             }
         }
         if evaluated_strata {
@@ -1887,29 +1911,29 @@ mod tests {
     }
 
     #[test]
-    fn should_use_length_strata_respects_density_and_contiguous_bypass() {
+    fn should_use_length_strata_respects_vault_size_contiguity_and_density() {
         let mut iv = RoaringBitmap::new();
         iv.insert_range(0..100_000);
-        // Vaults with <= 4,194,304 sequences or contiguous ranges bypass RoaringBitmap strata:
+        // Contiguous intervals or vaults with <= 4,194,304 sequences never use length strata:
         assert!(!should_use_length_strata(&iv, 100_000, true));
         assert!(!should_use_length_strata(&iv, 1_646_105, false));
+        assert!(!should_use_length_strata(&iv, 10_000_000, true));
 
+        // Non-contiguous bitmap covering >= 1/64 of a large vault uses length strata:
         let mut gapped = RoaringBitmap::new();
-        gapped.insert_range(0..30_000_000);
-        gapped.insert_range(40_000_000..65_000_000);
-        assert!(should_use_length_strata(&gapped, 345_241_484, true));
-        assert!(should_use_length_strata(&gapped, 345_241_484, false));
+        gapped.insert_range(0..1_000_000);
+        gapped.insert_range(2_000_000..2_568_494);
+        assert!(should_use_length_strata(&gapped, 61_297_620, false));
 
-        let mut medium_gapped = RoaringBitmap::new();
-        medium_gapped.insert_range(0..800_000);
-        medium_gapped.insert_range(1_000_000..1_846_105);
-        assert!(should_use_length_strata(&medium_gapped, 61_295_632, true));
-        assert!(!should_use_length_strata(&medium_gapped, 61_295_632, false));
-
-        let mut sparse = RoaringBitmap::new();
-        sparse.insert_range(0..500_000);
-        sparse.insert(1_000_000);
-        assert!(!should_use_length_strata(&sparse, 345_241_484, true));
+        // Sparse non-contiguous bitmap (< 1/64 of vault) scans directly:
+        let mut sparse_gapped = RoaringBitmap::new();
+        sparse_gapped.insert_range(0..170_000);
+        sparse_gapped.insert_range(1_000_000..1_170_775);
+        assert!(!should_use_length_strata(
+            &sparse_gapped,
+            474_208_719,
+            false
+        ));
     }
 
     #[test]
@@ -1929,6 +1953,18 @@ mod tests {
         runs.insert_range(1_000..1_400);
         assert!(matches!(
             classify_bitmap_scan(&runs, 2_000),
+            BitmapScanStrategy::ContiguousRuns
+        ));
+
+        // Clustered runs with span / len ~ 32 (like Pfam Seed, 16 < span/len <= 256)
+        // must be classified as ContiguousRuns by the 8-run probe:
+        let mut clustered = RoaringBitmap::new();
+        for cluster_idx in 0..20u32 {
+            let start = cluster_idx * 1_600;
+            clustered.insert_range(start..start + 50);
+        }
+        assert!(matches!(
+            classify_bitmap_scan(&clustered, 40_000),
             BitmapScanStrategy::ContiguousRuns
         ));
 

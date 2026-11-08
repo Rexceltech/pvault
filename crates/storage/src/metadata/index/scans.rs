@@ -6,6 +6,7 @@ use super::{
 use crate::metadata::accession::{
     RawAccessionSlotRef, RawDecodedSlot, accession_stem_with_species_bytes, cmp_short_ascii_slices,
     cmp_stem_and_species_bytes, decode_raw_accession_slot, format_decoded_accession_slot,
+    skip_raw_accession_slot,
 };
 use crate::metadata::page_slot_codec::{
     REP_ID_EXACT_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE, TAX_ORGANISM_SENTINEL_BYTE,
@@ -18,19 +19,6 @@ use pvault_core::types::SeqId;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
-
-#[inline]
-fn contains_ascii_case_insensitive_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
-}
 
 #[inline]
 fn starts_with_ascii_case_insensitive_bytes(haystack: &[u8], prefix: &[u8]) -> bool {
@@ -571,7 +559,8 @@ impl<'a> SlotEvalState<'a> {
 
 enum AccessionContainsMatcher<'a> {
     NoUnderscore {
-        needle_bytes: &'a [u8],
+        needle_upper: Vec<u8>,
+        any_sp_matches: bool,
         sp_contains_needle: Vec<bool>,
     },
     SingleUnderscoreSplit {
@@ -582,7 +571,7 @@ enum AccessionContainsMatcher<'a> {
         sp_contains_needle: Vec<bool>,
     },
     FullFormatted {
-        needle_bytes: &'a [u8],
+        needle_upper: Vec<u8>,
         skip_range: bool,
     },
 }
@@ -598,14 +587,17 @@ impl AccessionContainsMatcher<'_> {
     ) -> bool {
         match self {
             Self::NoUnderscore {
-                needle_bytes,
+                needle_upper,
+                any_sp_matches,
                 sp_contains_needle,
             } => {
-                sp_contains_needle
-                    .get(raw_slot.sp_id as usize)
-                    .copied()
-                    .unwrap_or(false)
-                    || contains_ascii_case_insensitive_bytes(stem_bytes, needle_bytes)
+                (*any_sp_matches
+                    && raw_slot.sp_id != 0
+                    && sp_contains_needle
+                        .get(raw_slot.sp_id as usize)
+                        .copied()
+                        .unwrap_or(false))
+                    || contains_upper_needle(stem_bytes, needle_upper)
             }
             Self::SingleUnderscoreSplit {
                 needle_bytes,
@@ -621,17 +613,17 @@ impl AccessionContainsMatcher<'_> {
                     || contains_with_underscore_at(stem_bytes, needle_bytes, *underscore_pos)
             }
             Self::FullFormatted {
-                needle_bytes,
+                needle_upper,
                 skip_range,
             } => {
                 if *skip_range {
                     raw_slot.range = None;
                 }
                 if raw_slot.sp_id == 0 && raw_slot.range.is_none() {
-                    contains_ascii_case_insensitive_bytes(stem_bytes, needle_bytes)
+                    contains_upper_needle(stem_bytes, needle_upper)
                 } else {
                     format_decoded_accession_slot(stem_bytes, raw_slot, sp_lookup, full_str);
-                    contains_ascii_case_insensitive_bytes(full_str.as_bytes(), needle_bytes)
+                    contains_upper_needle(full_str.as_bytes(), needle_upper)
                 }
             }
         }
@@ -643,6 +635,11 @@ struct TlsAccBucketScratch {
     bucket_idx: usize,
     decompressed: Vec<u8>,
     stem_buf: Vec<u8>,
+}
+
+thread_local! {
+    static TLS_DECOMPRESSED_ACC_BUCKET: std::cell::Cell<Option<TlsAccBucketScratch>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(super) struct BucketStemScanState<'a> {
@@ -811,11 +808,6 @@ impl MetadataIndex {
     where
         F: FnMut(usize, &[u8], RawDecodedSlot) -> bool,
     {
-        thread_local! {
-            static TLS_DECOMPRESSED_ACC_BUCKET: std::cell::Cell<Option<TlsAccBucketScratch>> =
-                const { std::cell::Cell::new(None) };
-        }
-
         let Some(raw_bucket) = self
             .raw_bucket_slice(bucket_idx)
             .filter(|_| max_entries > 0)
@@ -869,6 +861,95 @@ impl MetadataIndex {
                         break;
                     };
                     if !visitor(slot_idx, &scratch.stem_buf, raw_slot) {
+                        break;
+                    }
+                    slot_idx += 1;
+                }
+            }
+        }
+        TLS_DECOMPRESSED_ACC_BUCKET.with(|c| c.set(Some(scratch)));
+    }
+
+    /// Visits only the slots with bits set in `slot_mask` inside `bucket_idx`, maintaining
+    /// front-coded `stem_buf` prefixes via [`skip_raw_accession_slot`] on unmasked slots
+    /// without decoding `sp_id`, `range`, or `seq_id_raw`.
+    #[inline]
+    pub(crate) fn scan_bucket_raw_masked<F>(
+        &self,
+        bucket_idx: usize,
+        slot_mask: [u64; 2],
+        mut visitor: F,
+    ) where
+        F: FnMut(usize, &[u8], RawDecodedSlot) -> bool,
+    {
+        if slot_mask == [0, 0] {
+            return;
+        }
+        let max_entries = (max_slot_in_mask(slot_mask) + 1).min(ACC_BUCKET_SIZE);
+        let Some(raw_bucket) = self
+            .raw_bucket_slice(bucket_idx)
+            .filter(|_| max_entries > 0)
+        else {
+            return;
+        };
+        let use_u24 = self.use_u24_seq_id();
+        let mut scratch = TLS_DECOMPRESSED_ACC_BUCKET
+            .with(std::cell::Cell::take)
+            .unwrap_or_else(|| TlsAccBucketScratch {
+                inst_id: 0,
+                bucket_idx: usize::MAX,
+                decompressed: Vec::with_capacity(4096),
+                stem_buf: Vec::with_capacity(64),
+            });
+        let mut cur0 = 0usize;
+        let cont0 = if (slot_mask[0] & 1) != 0 {
+            decode_raw_accession_slot(raw_bucket, &mut cur0, use_u24, &mut scratch.stem_buf)
+                .is_some_and(|slot0| visitor(0, &scratch.stem_buf, slot0))
+        } else {
+            skip_raw_accession_slot(raw_bucket, &mut cur0, use_u24, &mut scratch.stem_buf)
+        };
+        if cont0 && max_entries > 1 && cur0 < raw_bucket.len() {
+            let inst_id = self.data.instance_id;
+            let cache_ok =
+                if inst_id == 0 || scratch.inst_id != inst_id || scratch.bucket_idx != bucket_idx {
+                    scratch.inst_id = 0;
+                    if self
+                        .data
+                        .page_codec
+                        .decompress_into(&raw_bucket[cur0..], 16 * 1024, &mut scratch.decompressed)
+                        .is_ok()
+                    {
+                        scratch.inst_id = inst_id;
+                        scratch.bucket_idx = bucket_idx;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+            if cache_ok {
+                let (mut cur_tail, mut slot_idx) = (0usize, 1usize);
+                while cur_tail < scratch.decompressed.len() && slot_idx < max_entries {
+                    let is_set = (slot_mask[slot_idx >> 6] & (1u64 << (slot_idx & 63))) != 0;
+                    if is_set {
+                        let Some(raw_slot) = decode_raw_accession_slot(
+                            &scratch.decompressed,
+                            &mut cur_tail,
+                            use_u24,
+                            &mut scratch.stem_buf,
+                        ) else {
+                            break;
+                        };
+                        if !visitor(slot_idx, &scratch.stem_buf, raw_slot) {
+                            break;
+                        }
+                    } else if !skip_raw_accession_slot(
+                        &scratch.decompressed,
+                        &mut cur_tail,
+                        use_u24,
+                        &mut scratch.stem_buf,
+                    ) {
                         break;
                     }
                     slot_idx += 1;
@@ -1697,40 +1778,41 @@ impl MetadataIndex {
         num_seqs: u32,
         needle_mask: u64,
     ) -> Vec<SurvivingAccBucket> {
-        let mut raw_entries = Vec::new();
+        let cap = usize::try_from(cands.len())
+            .unwrap_or(0)
+            .min(num_seqs as usize);
+        let mut packed_slots: Vec<u32> = Vec::with_capacity(cap);
         for raw_id in cands {
             if raw_id >= num_seqs {
                 break;
             }
-            let Some((bucket_idx, slot)) = self.seq_to_acc_slot_entry(raw_id as usize) else {
-                continue;
-            };
-            if bucket_idx >= n_buckets || slot >= ACC_BUCKET_SIZE {
-                continue;
+            if let Some(packed) = self.raw_seq_to_acc_slot_u32(raw_id as usize) {
+                packed_slots.push(packed);
             }
-            if (self.bucket_trigram_bloom(bucket_idx) & needle_mask) != needle_mask {
-                continue;
+        }
+        if packed_slots.is_empty() {
+            return Vec::new();
+        }
+        packed_slots.sort_unstable();
+        let mut merged: Vec<SurvivingAccBucket> = Vec::new();
+        let mut idx = 0usize;
+        while idx < packed_slots.len() {
+            let first_packed = packed_slots[idx];
+            let bucket_idx = (first_packed >> 7) as usize;
+            if bucket_idx >= n_buckets {
+                break;
             }
             let mut slot_mask = [0u64; 2];
-            slot_mask[slot >> 6] |= 1u64 << (slot & 63);
-            raw_entries.push(SurvivingAccBucket {
-                bucket_idx,
-                slot_mask,
-            });
-        }
-        if raw_entries.len() <= 1 {
-            return raw_entries;
-        }
-        raw_entries.sort_unstable_by_key(|e| e.bucket_idx);
-        let mut merged: Vec<SurvivingAccBucket> = Vec::with_capacity(raw_entries.len());
-        for entry in raw_entries {
-            if let Some(last) = merged.last_mut()
-                && last.bucket_idx == entry.bucket_idx
-            {
-                last.slot_mask[0] |= entry.slot_mask[0];
-                last.slot_mask[1] |= entry.slot_mask[1];
-            } else {
-                merged.push(entry);
+            while idx < packed_slots.len() && ((packed_slots[idx] >> 7) as usize) == bucket_idx {
+                let slot = (packed_slots[idx] & 0x7F) as usize;
+                slot_mask[slot >> 6] |= 1u64 << (slot & 63);
+                idx += 1;
+            }
+            if (self.bucket_trigram_bloom(bucket_idx) & needle_mask) == needle_mask {
+                merged.push(SurvivingAccBucket {
+                    bucket_idx,
+                    slot_mask,
+                });
             }
         }
         merged
@@ -1754,11 +1836,8 @@ impl MetadataIndex {
             if slot_mask == [0, 0] {
                 continue;
             }
-            let max_entries = (max_slot_in_mask(slot_mask) + 1).min(ACC_BUCKET_SIZE);
-            self.scan_bucket_raw(bucket_idx, max_entries, |slot_idx, stem_bytes, raw_slot| {
-                if slot_idx < ACC_BUCKET_SIZE
-                    && (slot_mask[slot_idx >> 6] & (1u64 << (slot_idx & 63))) != 0
-                    && raw_slot.seq_id_raw < num_seqs
+            self.scan_bucket_raw_masked(bucket_idx, slot_mask, |_, stem_bytes, raw_slot| {
+                if raw_slot.seq_id_raw < num_seqs
                     && matcher.matches_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str)
                 {
                     out.push(raw_slot.seq_id_raw);
@@ -1774,9 +1853,10 @@ impl MetadataIndex {
         needle_bytes: &'a [u8],
         skip_range: bool,
     ) -> AccessionContainsMatcher<'a> {
+        let needle_upper: Vec<u8> = needle_bytes.iter().map(u8::to_ascii_uppercase).collect();
         if !skip_range {
             return AccessionContainsMatcher::FullFormatted {
-                needle_bytes,
+                needle_upper,
                 skip_range: false,
             };
         }
@@ -1787,7 +1867,7 @@ impl MetadataIndex {
             let needle_sp_part = &needle_bytes[underscore_pos + 1..];
             if needle_sp_part.contains(&b'_') {
                 return AccessionContainsMatcher::FullFormatted {
-                    needle_bytes,
+                    needle_upper,
                     skip_range: true,
                 };
             }
@@ -1819,19 +1899,20 @@ impl MetadataIndex {
         } else {
             let mut sp_contains_needle = Vec::with_capacity(sp_len + 1);
             sp_contains_needle.push(false);
+            let mut any_sp_matches = false;
             for idx in 0..sp_len {
                 let sp_bytes = self
                     .data
                     .species_dict
                     .get_bytes(raw_all, idx)
                     .unwrap_or(&[]);
-                sp_contains_needle.push(contains_ascii_case_insensitive_bytes(
-                    sp_bytes,
-                    needle_bytes,
-                ));
+                let hit = contains_upper_needle(sp_bytes, &needle_upper);
+                any_sp_matches |= hit;
+                sp_contains_needle.push(hit);
             }
             AccessionContainsMatcher::NoUnderscore {
-                needle_bytes,
+                needle_upper,
+                any_sp_matches,
                 sp_contains_needle,
             }
         }

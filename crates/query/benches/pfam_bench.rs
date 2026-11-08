@@ -1302,6 +1302,24 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 black_box(rep.summary.matched_seq_count)
             });
         });
+
+        c.bench_function("pfam_gene_p53_accession_contains_human", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec =
+                MetadataFilterSpec::parse_where(Some("gene = 'P53' AND accession ~= 'HUMAN'"))
+                    .expect("parse pfam_gene_p53_accession_contains_human")
+                    .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm pfam_gene_p53_accession_contains_human");
+            b.iter(|| {
+                let rep = seed_svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval pfam_gene_p53_accession_contains_human");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
     }
 }
 

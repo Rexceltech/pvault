@@ -840,6 +840,59 @@ pub fn decode_raw_accession_slot(
     })
 }
 
+/// Advances `*cur` and updates `stem_buf` for an unmasked front-coded accession slot without
+/// decoding `sp_id`, `range`, or `seq_id_raw`.
+#[inline]
+pub fn skip_raw_accession_slot(
+    slice: &[u8],
+    cur: &mut usize,
+    use_u24_seq_id: bool,
+    stem_buf: &mut Vec<u8>,
+) -> bool {
+    const TRAILER_WITHOUT_SEQ_ID: [usize; 8] = [0, 3, 4, 4, 2, 5, 6, 6];
+    let Some(&flags) = slice.get(*cur) else {
+        return false;
+    };
+    *cur += 1;
+    let (lcp, suffix_len) = if (flags & 0x08) != 0 {
+        let Some(hdr) = slice.get(*cur..*cur + 3) else {
+            return false;
+        };
+        *cur += 3;
+        (
+            hdr[0] as usize,
+            u16::from_le_bytes([hdr[1], hdr[2]]) as usize,
+        )
+    } else {
+        let Some(&b) = slice.get(*cur) else {
+            return false;
+        };
+        *cur += 1;
+        ((b >> 4) as usize, (b & 0x0F) as usize)
+    };
+    if lcp > stem_buf.len() {
+        return false;
+    }
+    let Some(suffix_end) = cur.checked_add(suffix_len) else {
+        return false;
+    };
+    let Some(suffix_bytes) = slice.get(*cur..suffix_end) else {
+        return false;
+    };
+    stem_buf.truncate(lcp);
+    stem_buf.extend_from_slice(suffix_bytes);
+    let trailer =
+        TRAILER_WITHOUT_SEQ_ID[(flags & 0x07) as usize] + if use_u24_seq_id { 3 } else { 4 };
+    let Some(next_cur) = suffix_end.checked_add(trailer) else {
+        return false;
+    };
+    if next_cur > slice.len() {
+        return false;
+    }
+    *cur = next_cur;
+    true
+}
+
 /// Decodes a single front-coded accession entry from `slice[*cur..]`, updating `stem_buf` and `full_str`
 /// in place and returning its raw `u32` `SeqId` (or `None` if `slice` is truncated/corrupted).
 pub fn decode_accession_entry<'a, F>(

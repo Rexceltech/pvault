@@ -4,9 +4,9 @@ pub use super::geometry::{evaluate_3d_geometry_report, evaluate_3d_geometry_repo
 
 use super::backend::LocalP3dMmapStorage;
 use super::format::{
-    AccessionDomainQuery, ChainCoverageTier, ChainLookupQuery, ChainPriorityRankKey,
-    CrossTableJoinKey, MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3dChainSearchHitDto,
-    P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
+    AccessionDomainQuery, ChainLookupQuery, ChainPriorityRankKey, CrossTableJoinKey,
+    MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3dChainSearchHitDto, P3dChainSelector,
+    P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
 };
 use crate::backend::{LocalMmapStorage, VaultStorage};
 use crate::format::{IntegrityPolicy, PinnedIndexView, p3d_p1d_companion_path};
@@ -409,35 +409,11 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         cid: P3dChainId,
         target_seq_len: Option<u16>,
     ) -> ChainPriorityRankKey {
-        let view = self.index_view();
-        let soa = view.soa_3d();
-        let chains = view.chains();
-        let c_idx = cid.get() as usize;
-        let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
-        let span_len = chains.get(c_idx).map_or(0, |e| e.span_len);
-        let coverage_tier = ChainCoverageTier::from_lengths(span_len, target_seq_len);
-        let exact_len_mismatch = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
-        let mean_plddt = soa.mean_plddt_q(c_idx);
-        let plddt_penalty = 100u8.saturating_sub(mean_plddt);
-        let quality_key: u16 = if src.is_experimental() {
-            let r = soa.resolution_hundredths_at(c_idx);
-            if r == 0 { u16::MAX } else { r }
-        } else {
-            u16::from(plddt_penalty)
-        };
-        ChainPriorityRankKey {
-            coverage_tier,
-            source_rank: src.priority_rank(),
-            exact_len_mismatch,
-            quality_key,
-            plddt_penalty,
-            neg_span_len: std::cmp::Reverse(span_len),
-            chain_id: cid.get(),
-        }
+        self.index_view().chain_priority_key(cid, target_seq_len)
     }
 
-    /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using [`Self::chain_priority_key`]
-    /// (`INV-P3D-COVERAGE-TIER-PRIORITY`). When `target_seq_len` is `None`, derives the reference protein
+    /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using [`P3dPinnedIndexView::chain_priority_key`]
+    /// (`INV-P3D-COVERAGE-TIER-PRIORITY`, `INV-P3D-VALIDATED-VIEW-O1`). When `target_seq_len` is `None`, derives the reference protein
     /// length as the maximum `span_len` across `candidates`.
     fn sort_p3d_candidates_by_priority(
         &self,
@@ -447,14 +423,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         if candidates.len() <= 1 {
             return;
         }
+        let view = self.index_view();
         let effective_target_len = target_seq_len.or_else(|| {
-            let chains = self.index_view().chains();
+            let chains = view.chains();
             candidates
                 .iter()
                 .filter_map(|&cid| chains.get(cid.get() as usize).map(|e| e.span_len))
                 .max()
         });
-        candidates.sort_by_key(|&cid| self.chain_priority_key(cid, effective_target_len));
+        candidates.sort_by_key(|&cid| view.chain_priority_key(cid, effective_target_len));
     }
 
     /// Resolves a [`ChainLookupQuery`] (`seq_hash`, optional `.pvault` `accession`, and `target_residues`)

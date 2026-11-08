@@ -1262,6 +1262,25 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 black_box(rep.summary.matched_seq_count)
             });
         });
+
+        c.bench_function("uniref30_tax9606_accession_contains_tp53", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "tax_id = 9606 AND cys >= 10 AND accession ~= 'P04637'",
+            ))
+            .expect("parse u30_tax9606_accession_contains_tp53")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = svc
+                .filter_metadata_with_summary(&spec)
+                .expect("warm u30_tax9606_accession_contains_tp53");
+            b.iter(|| {
+                let rep = svc
+                    .filter_metadata_with_summary(black_box(&spec))
+                    .expect("eval u30_tax9606_accession_contains_tp53");
+                black_box(rep.summary.matched_seq_count)
+            });
+        });
     }
 }
 

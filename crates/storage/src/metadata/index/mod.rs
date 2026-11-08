@@ -1439,10 +1439,7 @@ impl MetadataIndex {
     }
 
     #[inline]
-    pub(in crate::metadata) fn seq_to_acc_slot_entry(
-        &self,
-        seq_idx: usize,
-    ) -> Option<(usize, usize)> {
+    pub(in crate::metadata) fn raw_seq_to_acc_slot_u32(&self, seq_idx: usize) -> Option<u32> {
         if seq_idx >= self.data.seq_to_acc_slot_count {
             return None;
         }
@@ -1451,7 +1448,15 @@ impl MetadataIndex {
             .raw_bytes
             .get(self.data.seq_to_acc_slot_span.start + seq_idx * 4..)?
             .get(..4)?;
-        let packed = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    pub(in crate::metadata) fn seq_to_acc_slot_entry(
+        &self,
+        seq_idx: usize,
+    ) -> Option<(usize, usize)> {
+        let packed = self.raw_seq_to_acc_slot_u32(seq_idx)?;
         let bucket_idx = (packed >> 7) as usize;
         let slot_in_bucket = (packed & 0x7F) as usize;
         Some((bucket_idx, slot_in_bucket))

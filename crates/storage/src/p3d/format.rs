@@ -1420,6 +1420,46 @@ impl<'a> P3dPinnedIndexView<'a> {
         Ok((slice, len))
     }
 
+    /// Computes the $O(1)$ zero-copy [`ChainPriorityRankKey`] for `cid` directly from this
+    /// pre-validated [`P3dPinnedIndexView`] (`INV-P3D-COVERAGE-TIER-PRIORITY`, `INV-P3D-VALIDATED-VIEW-O1`).
+    ///
+    /// Partitions candidates by [`ChainCoverageTier`] (`FullOrNearFull >= 80%`, `FoldedDomain 33.3%..80% && >= 40 aa`,
+    /// `PeptideFragment < 33.3% || < 40 aa`) before ordering experimental chains (`WwPdb` with lowest resolution,
+    /// then `Scope40`) ahead of predicted chains (`AfdbSwissProt`, `AfdbProteome`, ..., sorted by highest `mean_plddt`).
+    #[inline]
+    #[must_use]
+    pub fn chain_priority_key(
+        &self,
+        cid: P3dChainId,
+        target_seq_len: Option<u16>,
+    ) -> ChainPriorityRankKey {
+        let c_idx = cid.get() as usize;
+        let src = self
+            .soa_3d
+            .source(c_idx)
+            .unwrap_or(StructureSource::AfdbSwissProt);
+        let span_len = self.chains.get(c_idx).map_or(0, |e| e.span_len);
+        let coverage_tier = ChainCoverageTier::from_lengths(span_len, target_seq_len);
+        let exact_len_mismatch = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
+        let mean_plddt = self.soa_3d.mean_plddt_q(c_idx);
+        let plddt_penalty = 100u8.saturating_sub(mean_plddt);
+        let quality_key: u16 = if src.is_experimental() {
+            let r = self.soa_3d.resolution_hundredths_at(c_idx);
+            if r == 0 { u16::MAX } else { r }
+        } else {
+            u16::from(plddt_penalty)
+        };
+        ChainPriorityRankKey {
+            coverage_tier,
+            source_rank: src.priority_rank(),
+            exact_len_mismatch,
+            quality_key,
+            plddt_penalty,
+            neg_span_len: std::cmp::Reverse(span_len),
+            chain_id: cid.get(),
+        }
+    }
+
     /// Returns the zero-copy [`ProvenanceView`] decoded from Section 0 (`31,744..32,768`),
     /// or `None` if the `.p3d` vault is unstamped (`magic == [0u8; 8]`).
     #[inline]
