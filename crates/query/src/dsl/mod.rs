@@ -709,4 +709,147 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
             optimize_filter_expr(&FilterExpr::parse("tm_helices = 1 AND tm_helices = 2").unwrap());
         assert!(opt_contra_multi.short_circuited_empty);
     }
+
+    #[test]
+    fn test_wave2_or_complement_clusters_of_and_not_ordering() {
+        use crate::dsl::eval::fused::plan::is_complement_tier0_expr;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = build_worst_case_invariants_test_service(&tmp);
+
+        // 1. INV-DSL-OR-COMPLEMENT-THRESHOLD: tiny first OR branch followed by Tier-2/3 second branch
+        let q_or_motif = FilterExpr::parse(
+            "accession = 'P00000_HUMAN/1-20' OR (is_centroid = true AND motif = 'A-C-D')",
+        )
+        .unwrap();
+        let bm_or_motif = svc.evaluate_filter_expr(&q_or_motif).unwrap();
+        let bm_lhs = svc
+            .evaluate_filter_expr(&FilterExpr::parse("accession = 'P00000_HUMAN/1-20'").unwrap())
+            .unwrap();
+        let bm_rhs = svc
+            .evaluate_filter_expr(
+                &FilterExpr::parse("is_centroid = true AND motif = 'A-C-D'").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(bm_or_motif, &bm_lhs | &bm_rhs);
+
+        let q_or_1d =
+            FilterExpr::parse("accession = 'P00000_HUMAN/1-20' OR (len >= 20 AND cys >= 1)")
+                .unwrap();
+        let bm_or_1d = svc.evaluate_filter_expr(&q_or_1d).unwrap();
+        let bm_rhs_1d = svc
+            .evaluate_filter_expr(&FilterExpr::parse("len >= 20 AND cys >= 1").unwrap())
+            .unwrap();
+        assert_eq!(bm_or_1d, &bm_lhs | &bm_rhs_1d);
+
+        // 2. INV-DSL-CLUSTERS-OF-PUSHDOWN: Tier-0 inner seed (`accession = ...`) skips outer pre-expansion
+        let q_cl_tier0 =
+            FilterExpr::parse("tax_id = 562 AND clusters_of(accession = 'P00000_HUMAN/1-20')")
+                .unwrap();
+        let bm_cl_tier0 = svc.evaluate_filter_expr(&q_cl_tier0).unwrap();
+        let bm_tax562 = svc
+            .evaluate_filter_expr(&FilterExpr::parse("tax_id = 562").unwrap())
+            .unwrap();
+        let bm_cl_only = svc
+            .evaluate_filter_expr(
+                &FilterExpr::parse("clusters_of(accession = 'P00000_HUMAN/1-20')").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(bm_cl_tier0, &bm_tax562 & &bm_cl_only);
+
+        // 3. INV-DSL-NOT-CANDIDATE-PUSHDOWN: negated leaf predicates classify as complement expressions
+        for neg_q in [
+            "reviewed = false",
+            "has_3d = false",
+            "family != 'PF00001'",
+            "tax_id != 9606",
+            "seq_id != 0",
+            "cluster_id != 0",
+        ] {
+            let expr = FilterExpr::parse(neg_q).unwrap();
+            assert!(
+                is_complement_tier0_expr(&expr),
+                "expected '{neg_q}' to be classified as complement expression"
+            );
+        }
+        for pos_q in [
+            "reviewed = true",
+            "has_3d = true",
+            "family = 'PF00001'",
+            "tax_id = 9606",
+            "seq_id = 0",
+            "cluster_id = 0",
+        ] {
+            let expr = FilterExpr::parse(pos_q).unwrap();
+            assert!(
+                !is_complement_tier0_expr(&expr),
+                "expected '{pos_q}' NOT to be classified as complement expression"
+            );
+        }
+        let q_rev_false =
+            FilterExpr::parse("reviewed = false AND tax_id = 9606 AND cys >= 1").unwrap();
+        let bm_rev_false = svc.evaluate_filter_expr(&q_rev_false).unwrap();
+        let bm_pos_only = svc
+            .evaluate_filter_expr(&FilterExpr::parse("tax_id = 9606 AND cys >= 1").unwrap())
+            .unwrap();
+        assert_eq!(bm_rev_false, bm_pos_only);
+    }
+
+    #[test]
+    fn test_wave2_identity_cluster_centroid_family_predicates() {
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::metadata::FamilyMappingMode;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::fmt::Write as _;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        // INV-DSL-IDENTITY-FAMILY-INDEX: IdentityClusterCentroid mode (`family_accession == centroid_acc`)
+        let tmp = tempfile::tempdir().unwrap();
+        let mut id_sto = String::new();
+        for c_idx in 0..6u32 {
+            let acc = format!("UniRef100_P{c_idx:05}");
+            let mem = format!("MEM_{c_idx:05}/1-20");
+            let _ = writeln!(
+                id_sto,
+                "# STOCKHOLM 1.0\n#=GF ID {acc}\n#=GF AC {acc}\n{acc} ACDEFGHIKLMNPQRSTVWY\n{mem} ACDEFGHIKLMNPQRSTVWF\n//"
+            );
+        }
+        let mut id_writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(id_sto.as_bytes()), |c| id_writer.add_cluster(c))
+            .unwrap();
+        let id_path = tmp.path().join("identity_family.pvault");
+        id_writer.finish(&id_path).unwrap();
+        let id_reader =
+            Arc::new(VaultReader::open(LocalMmapStorage::open(&id_path).unwrap()).unwrap());
+        assert_eq!(
+            id_reader.metadata().family_mapping_mode(),
+            FamilyMappingMode::IdentityClusterCentroid
+        );
+        let id_svc = crate::service::VaultService::new(id_reader);
+
+        let eval_id = |q: &str| -> Vec<u32> {
+            id_svc
+                .evaluate_filter_expr(&FilterExpr::parse(q).unwrap())
+                .unwrap()
+                .iter()
+                .collect()
+        };
+        assert_eq!(eval_id("family_id = 2"), vec![4, 5]);
+        assert_eq!(eval_id("family_id IN (1, 3, 5)"), vec![2, 3, 6, 7, 10, 11]);
+        assert_eq!(eval_id("family_id <= 2"), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(eval_id("family_id >= 4"), vec![8, 9, 10, 11]);
+        assert_eq!(eval_id("family_id >= 999"), Vec::<u32>::new());
+        assert_eq!(eval_id("family_id BETWEEN 2 AND 4"), vec![4, 5, 6, 7, 8, 9]);
+        assert_eq!(eval_id("family_id NOT BETWEEN 1 AND 4"), vec![0, 1, 10, 11]);
+        assert_eq!(
+            eval_id("family_id != 1 AND family_id <= 3"),
+            vec![0, 1, 4, 5, 6, 7]
+        );
+        assert_eq!(eval_id("family ^= 'UniRef100_P00003'"), vec![6, 7]);
+        assert_eq!(eval_id("family ~= 'P00004'"), vec![8, 9]);
+    }
 }

@@ -251,7 +251,8 @@ fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
         FilterExpr::Pred(
             FieldPredicate::Description(_)
             | FieldPredicate::DescriptionFused(_)
-            | FieldPredicate::Accession(StringMatchPredicate::Contains { .. }),
+            | FieldPredicate::Accession(StringMatchPredicate::Contains { .. })
+            | FieldPredicate::FamilyName(StringMatchPredicate::Contains { .. }),
         ) => true,
         FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
             expr_contains_cold_description(inner)
@@ -259,6 +260,74 @@ fn expr_contains_cold_description(expr: &FilterExpr) -> bool {
         FilterExpr::And(children) | FilterExpr::Or(children) => {
             children.iter().any(expr_contains_cold_description)
         }
+        _ => false,
+    }
+}
+
+fn is_negated_numeric_pred<T>(np: &NumericPredicate<T>) -> bool {
+    matches!(
+        np,
+        NumericPredicate::Compare { op: CompOp::Ne, .. }
+            | NumericPredicate::Between {
+                polarity: PredicatePolarity::Negated,
+                ..
+            }
+            | NumericPredicate::InSet {
+                polarity: PredicatePolarity::Negated,
+                ..
+            }
+    )
+}
+
+const fn is_negated_string_pred(sp: &StringMatchPredicate) -> bool {
+    matches!(
+        sp,
+        StringMatchPredicate::Exact {
+            polarity: PredicatePolarity::Negated,
+            ..
+        } | StringMatchPredicate::Prefix {
+            polarity: PredicatePolarity::Negated,
+            ..
+        } | StringMatchPredicate::Contains {
+            polarity: PredicatePolarity::Negated,
+            ..
+        } | StringMatchPredicate::InSet {
+            polarity: PredicatePolarity::Negated,
+            ..
+        }
+    )
+}
+
+pub(crate) fn is_complement_tier0_expr(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Not(_) => true,
+        FilterExpr::Pred(p) => match p {
+            FieldPredicate::Reviewed(false)
+            | FieldPredicate::Has3d(ConformationFilter::Without3dEnsemble)
+            | FieldPredicate::Clade {
+                polarity: PredicatePolarity::Negated,
+                ..
+            }
+            | FieldPredicate::Location {
+                polarity: PredicatePolarity::Negated,
+                ..
+            }
+            | FieldPredicate::Tier {
+                polarity: PredicatePolarity::Negated,
+                ..
+            } => true,
+            FieldPredicate::TaxId(np) => is_negated_numeric_pred(np),
+            FieldPredicate::FamilyId(np) => is_negated_numeric_pred(np),
+            FieldPredicate::SeqId(np) => is_negated_numeric_pred(np),
+            FieldPredicate::ClusterId(np) => is_negated_numeric_pred(np),
+            FieldPredicate::Pe(np) => is_negated_numeric_pred(np),
+            FieldPredicate::Accession(sp)
+            | FieldPredicate::FamilyName(sp)
+            | FieldPredicate::Gene(sp)
+            | FieldPredicate::Species(sp)
+            | FieldPredicate::Ec(sp) => is_negated_string_pred(sp),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -332,9 +401,9 @@ impl<'a> FusedAndPlan<'a> {
         plan.finalize_cluster_and_len_bounds();
         plan.promote_tm_helices_zero_when_min_len_ge_19();
         plan.tier0_exprs
-            .sort_by_key(|e| (matches!(e, FilterExpr::Not(_)), Tier0SubCost::of_expr(e)));
+            .sort_by_key(|e| (is_complement_tier0_expr(e), Tier0SubCost::of_expr(e)));
         plan.deferred_cold_desc_exprs
-            .sort_by_key(|e| (matches!(e, FilterExpr::Not(_)), Tier0SubCost::of_expr(e)));
+            .sort_by_key(|e| (is_complement_tier0_expr(e), Tier0SubCost::of_expr(e)));
         plan.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
         plan.terminal_biophys_preds
@@ -359,15 +428,13 @@ impl<'a> FusedAndPlan<'a> {
             max_len_opt,
             stats,
         );
-        // When `tier0_exprs` contains only `FilterExpr::Not(_)` and the plan has positive
-        // Pass 1 / Pass 2 / `SoaBiophysView` predicates, defer those `Not(_)` expressions
-        // into `deferred_post_1d_exprs` so the positive 1D pass populates `running: Some(cand)`
-        // first (`INV-DSL-NOT-CANDIDATE-PUSHDOWN`).
+        // When `tier0_exprs` contains only complement/negated expressions (`FilterExpr::Not(_)`
+        // or negated leaf predicates like `reviewed = false`, `tax_id != ...`) and the plan has
+        // positive Pass 1 / Pass 2 / `SoaBiophysView` predicates, defer those complement
+        // expressions into `deferred_post_1d_exprs` so the positive 1D pass populates
+        // `running: Some(cand)` first (`INV-DSL-NOT-CANDIDATE-PUSHDOWN`).
         if !plan.tier0_exprs.is_empty()
-            && plan
-                .tier0_exprs
-                .iter()
-                .all(|e| matches!(e, FilterExpr::Not(_)))
+            && plan.tier0_exprs.iter().all(|e| is_complement_tier0_expr(e))
             && !plan.has_3d_with_ensemble
             && (plan.has_cluster_pass1()
                 || plan.has_seq_dir_pass2()
@@ -554,7 +621,8 @@ impl<'a> FusedAndPlan<'a> {
             }
             FieldPredicate::Description(_)
             | FieldPredicate::DescriptionFused(_)
-            | FieldPredicate::Accession(StringMatchPredicate::Contains { .. }) => {
+            | FieldPredicate::Accession(StringMatchPredicate::Contains { .. })
+            | FieldPredicate::FamilyName(StringMatchPredicate::Contains { .. }) => {
                 self.deferred_cold_desc_exprs.push(expr);
             }
             _ => self.tier0_exprs.push(expr),

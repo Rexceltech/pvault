@@ -608,11 +608,16 @@ pub(crate) fn enforce_exact_motif_candidate_budget_with_limits(
     max_total_cands: u64,
     max_delta_cands: u64,
 ) -> anyhow::Result<()> {
-    if delta_cands <= max_delta_cands && total_cands <= max_total_cands {
+    let (eff_total, eff_delta) =
+        pvault_storage::config::QueryBudgetScope::accumulate_motif_candidates(
+            total_cands,
+            delta_cands,
+        );
+    if eff_delta <= max_delta_cands && eff_total <= max_total_cands {
         return Ok(());
     }
     anyhow::bail!(
-        "Exact PROSITE/ELM motif evaluation requires scanning {total_cands} candidate sequences ({delta_cands} multi-member cluster candidates), exceeding the interactive exact-member budget (max {max_delta_cands} multi-member delta candidates / {max_total_cands} total candidates); narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics) or add `is_centroid = true` to restrict to cluster representatives"
+        "Exact PROSITE/ELM motif evaluation requires scanning {eff_total} candidate sequences ({eff_delta} multi-member cluster candidates), exceeding the interactive exact-member budget (max {max_delta_cands} multi-member delta candidates / {max_total_cands} total candidates); narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics) or add `is_centroid = true` to restrict to cluster representatives"
     )
 }
 

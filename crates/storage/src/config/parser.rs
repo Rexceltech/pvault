@@ -95,6 +95,10 @@ const ENV_KEY_MAPPINGS: &[(&str, &str)] = &[
         "query.max_description_scan_pages",
     ),
     (
+        "PVAULT_MAX_ACCESSION_SCAN_BUCKETS",
+        "query.max_accession_scan_buckets",
+    ),
+    (
         "PVAULT_COMPUTE_MAX_IN_FLIGHT",
         "server.compute_max_in_flight",
     ),
@@ -280,6 +284,10 @@ impl QueryResourceConfig {
             }
             "max_description_scan_pages" | "query.max_description_scan_pages" => {
                 self.max_description_scan_pages
+                    .apply_override(parse_item_ceiling(key, raw_val, origin)?, source);
+            }
+            "max_accession_scan_buckets" | "query.max_accession_scan_buckets" => {
+                self.max_accession_scan_buckets
                     .apply_override(parse_item_ceiling(key, raw_val, origin)?, source);
             }
             _ => return Ok(false),
@@ -661,6 +669,7 @@ mod tests {
             max_exact_motif_candidates = 16777216
             max_exact_motif_delta_candidates = 524288
             max_description_scan_pages = 262144
+            max_accession_scan_buckets = 131072
 
             [server]
             compute_max_in_flight = 10
@@ -689,6 +698,7 @@ mod tests {
             524_288
         );
         assert_eq!(cfg.query.max_description_scan_pages.get().get(), 262_144);
+        assert_eq!(cfg.query.max_accession_scan_buckets.get().get(), 131_072);
         assert_eq!(cfg.server.compute_max_in_flight.get().get(), 10);
         assert_eq!(cfg.server.compute_max_queued_requests.get().get(), 256);
         assert_eq!(
@@ -707,6 +717,7 @@ mod tests {
             max_exact_motif_candidates = 100
             max_exact_motif_delta_candidates = 10
             max_description_scan_pages = 8
+            max_accession_scan_buckets = 4
 
             [server]
             compute_max_in_flight = 1
@@ -719,6 +730,7 @@ mod tests {
         assert_eq!(cfg.query.max_exact_motif_candidates.get().get(), 1_024);
         assert_eq!(cfg.query.max_exact_motif_delta_candidates.get().get(), 256);
         assert_eq!(cfg.query.max_description_scan_pages.get().get(), 64);
+        assert_eq!(cfg.query.max_accession_scan_buckets.get().get(), 64);
         assert_eq!(cfg.server.compute_max_in_flight.get().get(), 2);
         assert_eq!(cfg.server.compute_max_queued_requests.get().get(), 16);
         assert_eq!(

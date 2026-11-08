@@ -165,7 +165,7 @@ impl<S: VaultStorage> VaultService<S> {
             } => self.eval_clade_predicate(selectors, *polarity, candidates),
             FieldPredicate::Species(sp) => Ok(self.eval_species_predicate(sp, candidates)),
             FieldPredicate::FamilyId(np) => Ok(self.eval_family_id_predicate(np, candidates)),
-            FieldPredicate::FamilyName(sp) => Ok(self.eval_family_name_predicate(sp, candidates)),
+            FieldPredicate::FamilyName(sp) => self.eval_family_name_predicate(sp, candidates),
             FieldPredicate::ClusterId(np) => Ok(self.eval_cluster_id_predicate(np, candidates)),
             FieldPredicate::SeqId(np) => Ok(self.eval_seq_id_predicate(np, candidates)),
             FieldPredicate::Accession(sp) => self.eval_accession_predicate(sp, candidates),
@@ -956,7 +956,7 @@ impl<S: VaultStorage> VaultService<S> {
         );
         let total_fams =
             u32::try_from(meta.family_count().max(view.num_clusters())).unwrap_or(u32::MAX);
-        let fam_bm = match np {
+        match np {
             NumericPredicate::Compare {
                 op: CompOp::Eq,
                 val,
@@ -969,22 +969,22 @@ impl<S: VaultStorage> VaultService<S> {
                     if r.is_empty() {
                         return RoaringBitmap::new();
                     }
+                    if let Some(c) = candidates {
+                        return RoaringBitmap::from_sorted_iter(c.range(r)).unwrap_or_default();
+                    }
                     let mut bm = RoaringBitmap::new();
                     pvault_storage::metadata::insert_range_non_run(&mut bm, r.start, r.end);
-                    return match candidates {
-                        Some(c) => c & &bm,
-                        None => bm,
-                    };
+                    return bm;
                 }
                 let Some(bm) =
                     FamilyId::new(*val).and_then(|fid| reader.bitmap_for_family_arc(fid))
                 else {
                     return RoaringBitmap::new();
                 };
-                return match candidates {
+                match candidates {
                     Some(c) => c & bm.as_ref(),
                     None => std::sync::Arc::unwrap_or_clone(bm),
-                };
+                }
             }
             NumericPredicate::Compare {
                 op: CompOp::Ne,
@@ -1005,13 +1005,14 @@ impl<S: VaultStorage> VaultService<S> {
                 {
                     base -= ex.as_ref();
                 }
-                return base;
+                base
             }
-            _ => self.eval_family_id_range_or_set(np, total_fams, is_identity_cluster_family),
-        };
-        match candidates {
-            Some(c) => c & &fam_bm,
-            None => fam_bm,
+            _ => self.eval_family_id_range_or_set(
+                np,
+                total_fams,
+                is_identity_cluster_family,
+                candidates,
+            ),
         }
     }
 
@@ -1020,28 +1021,122 @@ impl<S: VaultStorage> VaultService<S> {
         np: &NumericPredicate<u32>,
         total_fams: u32,
         is_identity_cluster_family: bool,
+        candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
+        if total_fams == 0 {
+            return RoaringBitmap::new();
+        }
         let reader = self.reader();
-        if is_identity_cluster_family {
-            let view = reader.index_view();
-            let mut u = MonotonicRunBitmap::new();
-            for raw_f in 0..total_fams {
-                if np.matches_ord(raw_f)
-                    && let Some(cid) = ClusterId::new(raw_f)
-                {
-                    u.push_monotonic_range(view.cluster_seq_id_range(cid));
+        match np {
+            NumericPredicate::InSet { values, polarity } => {
+                let mut fids = values.clone();
+                fids.sort_unstable();
+                fids.dedup();
+                let pos_bm = if is_identity_cluster_family {
+                    let view = reader.index_view();
+                    let mut u = MonotonicRunBitmap::new();
+                    for raw_f in fids {
+                        if raw_f < total_fams
+                            && let Some(cid) = ClusterId::new(raw_f)
+                        {
+                            u.push_monotonic_range(view.cluster_seq_id_range(cid));
+                        }
+                    }
+                    u.into_bitmap()
+                } else {
+                    let arcs: Vec<std::sync::Arc<RoaringBitmap>> = fids
+                        .into_iter()
+                        .filter(|&raw_f| raw_f < total_fams)
+                        .filter_map(FamilyId::new)
+                        .filter_map(|fid| reader.bitmap_for_family_arc(fid))
+                        .collect();
+                    arcs.iter()
+                        .map(std::sync::Arc::as_ref)
+                        .symmetric_difference()
+                };
+                self.apply_polarity_bitmap(candidates, pos_bm, *polarity)
+            }
+            NumericPredicate::Between { min, max, polarity } => self.eval_family_id_interval(
+                *min,
+                *max,
+                total_fams,
+                is_identity_cluster_family,
+                *polarity,
+                candidates,
+            ),
+            NumericPredicate::Compare { .. } => {
+                match np.exact_discrete_bounds(0, total_fams.saturating_sub(1)) {
+                    crate::dsl::ast::DiscreteBounds::Empty
+                    | crate::dsl::ast::DiscreteBounds::NonContiguous => RoaringBitmap::new(),
+                    crate::dsl::ast::DiscreteBounds::Interval { min, max } => self
+                        .eval_family_id_interval(
+                            min,
+                            max,
+                            total_fams,
+                            is_identity_cluster_family,
+                            PredicatePolarity::Positive,
+                            candidates,
+                        ),
                 }
             }
-            return u.into_bitmap();
         }
-        let arcs: Vec<std::sync::Arc<RoaringBitmap>> = (0..total_fams)
-            .filter(|&raw_f| np.matches_ord(raw_f))
+    }
+
+    fn eval_family_id_interval(
+        &self,
+        min: u32,
+        max: u32,
+        total_fams: u32,
+        is_identity_cluster_family: bool,
+        polarity: PredicatePolarity,
+        candidates: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        let hi = max.min(total_fams.saturating_sub(1));
+        if min > hi {
+            return match polarity {
+                PredicatePolarity::Positive => RoaringBitmap::new(),
+                PredicatePolarity::Negated => candidates
+                    .cloned()
+                    .unwrap_or_else(|| self.full_universe_bitmap()),
+            };
+        }
+        let reader = self.reader();
+        if is_identity_cluster_family {
+            let (Some(min_cid), Some(hi_cid)) = (ClusterId::new(min), ClusterId::new(hi)) else {
+                return RoaringBitmap::new();
+            };
+            let view = reader.index_view();
+            let seq_start = view.cluster_seq_id_range(min_cid).start;
+            let seq_end = view.cluster_seq_id_range(hi_cid).end;
+            if polarity == PredicatePolarity::Negated {
+                let mut base = candidates
+                    .cloned()
+                    .unwrap_or_else(|| self.full_universe_bitmap());
+                if seq_start < seq_end {
+                    base.remove_range(seq_start..seq_end);
+                }
+                return base;
+            }
+            if seq_start >= seq_end {
+                return RoaringBitmap::new();
+            }
+            if let Some(c) = candidates {
+                return RoaringBitmap::from_sorted_iter(c.range(seq_start..seq_end))
+                    .unwrap_or_default();
+            }
+            let mut bm = RoaringBitmap::new();
+            pvault_storage::metadata::insert_range_non_run(&mut bm, seq_start, seq_end);
+            return bm;
+        }
+        let arcs: Vec<std::sync::Arc<RoaringBitmap>> = (min..=hi)
             .filter_map(FamilyId::new)
             .filter_map(|fid| reader.bitmap_for_family_arc(fid))
             .collect();
-        arcs.iter()
+        let pos_bm = arcs
+            .iter()
             .map(std::sync::Arc::as_ref)
-            .symmetric_difference()
+            .symmetric_difference();
+        self.apply_polarity_bitmap(candidates, pos_bm, polarity)
     }
 
     #[inline]
@@ -1049,7 +1144,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         sp: &StringMatchPredicate,
         candidates: Option<&RoaringBitmap>,
-    ) -> RoaringBitmap {
+    ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         let meta = reader.metadata();
         let (pos_bm, polarity) = match sp {
@@ -1060,10 +1155,10 @@ impl<S: VaultStorage> VaultService<S> {
                 if *polarity == PredicatePolarity::Positive
                     && let Some(c) = candidates
                 {
-                    return match bm {
+                    return Ok(match bm {
                         Some(b) => c & b.as_ref(),
                         None => RoaringBitmap::new(),
-                    };
+                    });
                 }
                 (
                     bm.map_or_else(RoaringBitmap::new, std::sync::Arc::unwrap_or_clone),
@@ -1119,13 +1214,20 @@ impl<S: VaultStorage> VaultService<S> {
                         polarity: PredicatePolarity::Positive,
                     },
                 };
-                (self.eval_family_name_substr(&positive_sp), *polarity)
+                (
+                    self.eval_family_name_substr(&positive_sp, candidates)?,
+                    *polarity,
+                )
             }
         };
-        self.apply_polarity_bitmap(candidates, pos_bm, polarity)
+        Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
     }
 
-    fn eval_family_name_substr(&self, positive_sp: &StringMatchPredicate) -> RoaringBitmap {
+    fn eval_family_name_substr(
+        &self,
+        positive_sp: &StringMatchPredicate,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
         let reader = self.reader();
         let view = reader.index_view();
         let meta = reader.metadata();
@@ -1142,7 +1244,7 @@ impl<S: VaultStorage> VaultService<S> {
                         u.push_monotonic_range(view.cluster_seq_id_range(cid));
                     }
                 }
-                u.into_bitmap()
+                Ok(u.into_bitmap())
             }
             FamilyMappingMode::GeneralDisjointBitmaps => {
                 let arcs: Vec<std::sync::Arc<RoaringBitmap>> = (0..meta.family_count())
@@ -1153,24 +1255,93 @@ impl<S: VaultStorage> VaultService<S> {
                     .filter_map(|idx| u32::try_from(idx).ok().and_then(FamilyId::new))
                     .filter_map(|fid| meta.bitmap_for_family_arc(fid))
                     .collect();
-                arcs.iter()
+                Ok(arcs
+                    .iter()
                     .map(std::sync::Arc::as_ref)
-                    .symmetric_difference()
+                    .symmetric_difference())
             }
             FamilyMappingMode::IdentityClusterCentroid => {
-                let mut u = MonotonicRunBitmap::new();
-                let num_clusters = view.num_clusters();
-                for c_idx in 0..num_clusters {
-                    if let Some(cid) = u32::try_from(c_idx).ok().and_then(ClusterId::new)
-                        && let Some((_, fname)) = reader.family_for_cluster(cid)
-                        && positive_sp.matches_str(&fname)
-                    {
-                        u.push_monotonic_range(view.cluster_seq_id_range(cid));
-                    }
-                }
-                u.into_bitmap()
+                self.eval_identity_cluster_family_name_substr(positive_sp, candidates)
             }
         }
+    }
+
+    fn eval_identity_cluster_family_name_substr(
+        &self,
+        positive_sp: &StringMatchPredicate,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta = reader.metadata();
+        let active_cands = candidates.or(self.universe_mask.as_deref());
+        let centroid_cands = self.candidate_centroids_for_identity_family(active_cands);
+        let acc_hits = match positive_sp {
+            StringMatchPredicate::Prefix { prefix, .. } => {
+                meta.bitmap_for_accession_prefix(prefix, centroid_cands.as_ref())
+            }
+            StringMatchPredicate::Contains { needle, .. } => {
+                if !needle.is_empty()
+                    && pvault_storage::metadata::ascii_upper_trigram_mask_64(needle.as_bytes()) == 0
+                {
+                    let cand_count = centroid_cands.as_ref().map_or_else(
+                        || u64::try_from(view.num_clusters()).unwrap_or(u64::MAX),
+                        RoaringBitmap::len,
+                    );
+                    if cand_count > Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS {
+                        anyhow::bail!(
+                            "Substring filter 'family ~= {needle:?}' has fewer than 3 ASCII characters (cannot use the 3-gram Bloom index) across {cand_count} candidate clusters (max {}). Provide at least 3 ASCII characters or combine with a selective filter.",
+                            Self::MAX_UNPRUNED_SUBSTRING_SCAN_SEQS
+                        );
+                    }
+                }
+                meta.try_scan_accession_contains_with_candidates(needle, centroid_cands.as_ref())?
+            }
+            _ => return Ok(RoaringBitmap::new()),
+        };
+        if acc_hits.is_empty() {
+            return Ok(RoaringBitmap::new());
+        }
+        let mut u = MonotonicRunBitmap::new();
+        for raw_id in acc_hits {
+            if let Some(sid) = SeqId::new(raw_id)
+                && let Some(cid) = view.cluster_id_for_seq(sid)
+                && let Some(cmeta) = view.cluster_meta(cid)
+                && cmeta.first_seq_id == raw_id
+            {
+                u.push_monotonic_range(cmeta.seq_id_range());
+            }
+        }
+        Ok(u.into_bitmap())
+    }
+
+    fn candidate_centroids_for_identity_family(
+        &self,
+        active_cands: Option<&RoaringBitmap>,
+    ) -> Option<RoaringBitmap> {
+        let cands = active_cands?;
+        let reader = self.reader();
+        let meta = reader.metadata();
+        let num_seqs = u64::from(meta.num_seqs());
+        if cands.len() > (num_seqs / 4).max(1) {
+            return None;
+        }
+        let view = reader.index_view();
+        let mut centroids = RoaringBitmap::new();
+        let mut skip_until_seq_id = 0u32;
+        for raw_id in cands {
+            if raw_id < skip_until_seq_id {
+                continue;
+            }
+            if let Some(sid) = SeqId::new(raw_id)
+                && let Some(cid) = view.cluster_id_for_seq(sid)
+                && let Some(cmeta) = view.cluster_meta(cid)
+            {
+                centroids.insert(cmeta.first_seq_id);
+                skip_until_seq_id = cmeta.first_seq_id.saturating_add(cmeta.member_count);
+            }
+        }
+        Some(centroids)
     }
 
     #[inline]
@@ -1325,7 +1496,8 @@ impl<S: VaultStorage> VaultService<S> {
                         );
                     }
                 }
-                let pos_bm = meta.scan_accession_contains_with_candidates(needle, cands_for_scan);
+                let pos_bm =
+                    meta.try_scan_accession_contains_with_candidates(needle, cands_for_scan)?;
                 Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
             }
         }

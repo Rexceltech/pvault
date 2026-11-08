@@ -1207,32 +1207,46 @@ impl MetadataIndex {
             insert_range_non_run(&mut all, 0, num_seqs);
             return all;
         }
-        let mut ids = Vec::new();
+        let mut bm = RoaringBitmap::new();
+        let mut batch = Vec::new();
         let upper = trimmed.to_ascii_uppercase();
         if let Some(rest) = upper.strip_prefix("UNIREF100_") {
             self.collect_exact_accession_prefix_ids(
                 &format!("UniRef100_{rest}"),
                 candidates,
-                &mut ids,
+                &mut batch,
+                &mut bm,
             );
         } else if let Some(rest) = upper.strip_prefix("UNIREF90_") {
             self.collect_exact_accession_prefix_ids(
                 &format!("UniRef90_{rest}"),
                 candidates,
-                &mut ids,
+                &mut batch,
+                &mut bm,
             );
         } else if let Some(rest) = upper.strip_prefix("UNIREF50_") {
             self.collect_exact_accession_prefix_ids(
                 &format!("UniRef50_{rest}"),
                 candidates,
-                &mut ids,
+                &mut batch,
+                &mut bm,
             );
         } else if let Some(rest) = upper.strip_prefix("SP|") {
-            self.collect_exact_accession_prefix_ids(&format!("sp|{rest}"), candidates, &mut ids);
+            self.collect_exact_accession_prefix_ids(
+                &format!("sp|{rest}"),
+                candidates,
+                &mut batch,
+                &mut bm,
+            );
         } else if let Some(rest) = upper.strip_prefix("TR|") {
-            self.collect_exact_accession_prefix_ids(&format!("tr|{rest}"), candidates, &mut ids);
+            self.collect_exact_accession_prefix_ids(
+                &format!("tr|{rest}"),
+                candidates,
+                &mut batch,
+                &mut bm,
+            );
         } else {
-            self.collect_exact_accession_prefix_ids(&upper, candidates, &mut ids);
+            self.collect_exact_accession_prefix_ids(&upper, candidates, &mut batch, &mut bm);
             if matches!(
                 self.uniref100_prefix_presence(),
                 UniRef100PrefixPresence::Present
@@ -1240,7 +1254,8 @@ impl MetadataIndex {
                 self.collect_exact_accession_prefix_ids(
                     &format!("UniRef100_{upper}"),
                     candidates,
-                    &mut ids,
+                    &mut batch,
+                    &mut bm,
                 );
             }
             let pipe = self.uniprot_pipe_prefix_presence();
@@ -1248,33 +1263,45 @@ impl MetadataIndex {
                 self.collect_exact_accession_prefix_ids(
                     &format!("sp|{upper}"),
                     candidates,
-                    &mut ids,
+                    &mut batch,
+                    &mut bm,
                 );
             }
             if pipe.has_tr_pipe {
                 self.collect_exact_accession_prefix_ids(
                     &format!("tr|{upper}"),
                     candidates,
-                    &mut ids,
+                    &mut batch,
+                    &mut bm,
                 );
             }
             if (pipe.has_sp_pipe || pipe.has_tr_pipe) && upper.len() >= 2 {
                 let needle = format!("|{upper}");
-                for raw_id in self.scan_accession_contains_with_candidates(&needle, candidates) {
-                    ids.push(raw_id);
-                }
+                bm |= self.scan_accession_contains_with_candidates(&needle, candidates);
             }
         }
-        ids.sort_unstable();
-        ids.dedup();
-        RoaringBitmap::from_sorted_iter(ids).unwrap_or_default()
+        Self::flush_sorted_u32_batch(&mut batch, &mut bm);
+        bm
+    }
+
+    #[inline]
+    fn flush_sorted_u32_batch(batch: &mut Vec<u32>, bm: &mut RoaringBitmap) {
+        if batch.is_empty() {
+            return;
+        }
+        batch.sort_unstable();
+        batch.dedup();
+        if let Ok(chunk_bm) = RoaringBitmap::from_sorted_iter(batch.drain(..)) {
+            *bm |= chunk_bm;
+        }
     }
 
     fn collect_exact_accession_prefix_ids(
         &self,
         exact_prefix: &str,
         candidates: Option<&RoaringBitmap>,
-        out: &mut Vec<u32>,
+        batch: &mut Vec<u32>,
+        bm: &mut RoaringBitmap,
     ) {
         let n_buckets = self.bucket_count();
         let num_seqs = self.num_seqs();
@@ -1295,7 +1322,7 @@ impl MetadataIndex {
                         if raw_slot.seq_id_raw < num_seqs
                             && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
                         {
-                            out.push(raw_slot.seq_id_raw);
+                            batch.push(raw_slot.seq_id_raw);
                         }
                         true
                     } else {
@@ -1311,7 +1338,7 @@ impl MetadataIndex {
                         if raw_slot.seq_id_raw < num_seqs
                             && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
                         {
-                            out.push(raw_slot.seq_id_raw);
+                            batch.push(raw_slot.seq_id_raw);
                         }
                         true
                     } else {
@@ -1320,6 +1347,9 @@ impl MetadataIndex {
                     }
                 }
             });
+            if batch.len() >= 65_536 {
+                Self::flush_sorted_u32_batch(batch, bm);
+            }
             if !keep_going {
                 break;
             }
@@ -1493,20 +1523,55 @@ impl MetadataIndex {
         needle: &str,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
+        self.try_scan_accession_contains_with_candidates_and_max_buckets(
+            needle,
+            candidates,
+            usize::MAX,
+        )
+        .unwrap_or_default()
+    }
+
+    /// Budget-checked candidate-restricted case-insensitive substring scan (`accession ~= needle`)
+    /// enforcing `QueryResourceConfig::max_accession_scan_buckets` (`INV-ACC-SCAN-BUCKET-BUDGET`).
+    pub fn try_scan_accession_contains_with_candidates(
+        &self,
+        needle: &str,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let max_buckets = crate::config::PvaultResourceConfig::global()
+            .query
+            .max_accession_scan_buckets
+            .get()
+            .get();
+        self.try_scan_accession_contains_with_candidates_and_max_buckets(
+            needle,
+            candidates,
+            max_buckets,
+        )
+    }
+
+    /// Budget-checked candidate-restricted case-insensitive substring scan (`accession ~= needle`)
+    /// with an explicit `max_buckets` ceiling (`INV-ACC-SCAN-BUCKET-BUDGET`, `INV-ACC-CHUNKED-BITMAP-ACCUM`).
+    pub fn try_scan_accession_contains_with_candidates_and_max_buckets(
+        &self,
+        needle: &str,
+        candidates: Option<&RoaringBitmap>,
+        max_buckets: usize,
+    ) -> anyhow::Result<RoaringBitmap> {
         if candidates.is_some_and(RoaringBitmap::is_empty) {
-            return RoaringBitmap::new();
+            return Ok(RoaringBitmap::new());
         }
         let num_seqs = self.num_seqs();
         if num_seqs == 0 {
-            return RoaringBitmap::new();
+            return Ok(RoaringBitmap::new());
         }
         if needle.is_empty() {
             if let Some(c) = candidates {
-                return c.clone();
+                return Ok(c.clone());
             }
             let mut all = RoaringBitmap::new();
             insert_range_non_run(&mut all, 0, num_seqs);
-            return all;
+            return Ok(all);
         }
         let needle_bytes = needle.as_bytes();
         let needle_mask = ascii_upper_trigram_mask_64(needle_bytes);
@@ -1515,52 +1580,114 @@ impl MetadataIndex {
                 .iter()
                 .any(|&b| !b.is_ascii_digit() && b != b'-');
         let n_buckets = self.bucket_count();
+        let has_slot_map = self.data.seq_to_acc_slot_count >= num_seqs as usize
+            && n_buckets <= (u32::MAX as usize >> 7);
         if let Some(cands) = candidates
             && cands.len() <= (n_buckets as u64) / 4
-            && self.data.seq_to_acc_slot_count >= num_seqs as usize
-            && n_buckets <= (u32::MAX as usize >> 7)
+            && has_slot_map
         {
             let surviving =
                 self.collect_sparse_surviving_acc_buckets(cands, n_buckets, num_seqs, needle_mask);
+            Self::enforce_accession_scan_bucket_budget(surviving.len(), max_buckets)?;
             if surviving.is_empty() {
-                return RoaringBitmap::new();
+                return Ok(RoaringBitmap::new());
             }
             let matcher = self.build_accession_contains_matcher(needle_bytes, skip_range);
-            let mut all_ids = if surviving.len() < 64 {
-                self.scan_sparse_accession_bucket_slice(&surviving, &matcher)
-            } else {
-                surviving
-                    .par_chunks(128)
-                    .flat_map_iter(|chunk| self.scan_sparse_accession_bucket_slice(chunk, &matcher))
-                    .collect()
-            };
-            all_ids.sort_unstable();
-            all_ids.dedup();
-            return RoaringBitmap::from_sorted_iter(all_ids).unwrap_or_default();
+            if surviving.len() < 64 {
+                let ids = self.scan_sparse_accession_bucket_slice(&surviving, &matcher);
+                return Ok(Self::sorted_u32_vec_to_bitmap(ids));
+            }
+            return Ok(surviving
+                .par_chunks(128)
+                .map(|chunk| {
+                    let ids = self.scan_sparse_accession_bucket_slice(chunk, &matcher);
+                    Self::sorted_u32_vec_to_bitmap(ids)
+                })
+                .reduce(RoaringBitmap::new, |mut a, b| {
+                    a |= b;
+                    a
+                }));
         }
-        let surviving_buckets: Vec<usize> = (0..n_buckets)
-            .filter(|&b| (self.bucket_trigram_bloom(b) & needle_mask) == needle_mask)
-            .collect();
+        let surviving_buckets = if let Some(cands) = candidates
+            && has_slot_map
+            && cands.len() <= (u64::from(num_seqs) / 8).max(1)
+        {
+            self.collect_medium_surviving_acc_bucket_indices(
+                cands,
+                n_buckets,
+                num_seqs,
+                needle_mask,
+            )
+        } else {
+            (0..n_buckets)
+                .filter(|&b| (self.bucket_trigram_bloom(b) & needle_mask) == needle_mask)
+                .collect()
+        };
+        Self::enforce_accession_scan_bucket_budget(surviving_buckets.len(), max_buckets)?;
         if surviving_buckets.is_empty() {
-            return RoaringBitmap::new();
+            return Ok(RoaringBitmap::new());
         }
         let matcher = self.build_accession_contains_matcher(needle_bytes, skip_range);
         if surviving_buckets.len() < 64 {
-            return RoaringBitmap::from_iter(self.scan_accession_bucket_slice_contains(
-                &surviving_buckets,
-                &matcher,
-                candidates,
-            ));
+            let ids =
+                self.scan_accession_bucket_slice_contains(&surviving_buckets, &matcher, candidates);
+            return Ok(Self::sorted_u32_vec_to_bitmap(ids));
         }
-        let mut all_ids: Vec<u32> = surviving_buckets
+        Ok(surviving_buckets
             .par_chunks(128)
-            .flat_map_iter(|chunk| {
-                self.scan_accession_bucket_slice_contains(chunk, &matcher, candidates)
+            .map(|chunk| {
+                let ids = self.scan_accession_bucket_slice_contains(chunk, &matcher, candidates);
+                Self::sorted_u32_vec_to_bitmap(ids)
             })
-            .collect();
-        all_ids.sort_unstable();
-        all_ids.dedup();
-        RoaringBitmap::from_sorted_iter(all_ids).unwrap_or_default()
+            .reduce(RoaringBitmap::new, |mut a, b| {
+                a |= b;
+                a
+            }))
+    }
+
+    #[inline]
+    fn sorted_u32_vec_to_bitmap(mut ids: Vec<u32>) -> RoaringBitmap {
+        if ids.is_empty() {
+            return RoaringBitmap::new();
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        RoaringBitmap::from_sorted_iter(ids).unwrap_or_default()
+    }
+
+    fn collect_medium_surviving_acc_bucket_indices(
+        &self,
+        cands: &RoaringBitmap,
+        n_buckets: usize,
+        num_seqs: u32,
+        needle_mask: u64,
+    ) -> Vec<usize> {
+        let mut bucket_bits = vec![0u64; n_buckets.div_ceil(64)];
+        for raw_id in cands {
+            if raw_id >= num_seqs {
+                break;
+            }
+            if let Some((bucket_idx, _)) = self.seq_to_acc_slot_entry(raw_id as usize)
+                && bucket_idx < n_buckets
+            {
+                bucket_bits[bucket_idx >> 6] |= 1u64 << (bucket_idx & 63);
+            }
+        }
+        let mut surviving = Vec::new();
+        for (word_idx, &word) in bucket_bits.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let bucket_idx = (word_idx << 6) | bit;
+                if bucket_idx < n_buckets
+                    && (self.bucket_trigram_bloom(bucket_idx) & needle_mask) == needle_mask
+                {
+                    surviving.push(bucket_idx);
+                }
+            }
+        }
+        surviving
     }
 
     fn collect_sparse_surviving_acc_buckets(
@@ -1965,12 +2092,33 @@ impl MetadataIndex {
         total_surviving_pages: usize,
         max_pages: usize,
     ) -> anyhow::Result<()> {
-        if total_surviving_pages <= max_pages {
+        let effective_pages =
+            crate::config::QueryBudgetScope::accumulate_description_pages(total_surviving_pages);
+        if effective_pages <= max_pages {
             return Ok(());
         }
-        let approx_seqs = total_surviving_pages.saturating_mul(Self::SEQS_PER_HEADER_PAGE);
+        let approx_seqs = effective_pages.saturating_mul(Self::SEQS_PER_HEADER_PAGE);
         anyhow::bail!(
-            "Description scan requires decompressing {total_surviving_pages} header pages (up to {approx_seqs} sequences), exceeding the interactive description scan budget (max {max_pages} header pages); narrow the query with selective indexed filters (tax_id, clade, family, gene, reviewed, has_3d, is_centroid, len, or 1D biophysics)"
+            "Description scan requires decompressing {effective_pages} header pages (up to {approx_seqs} sequences), exceeding the interactive description scan budget (max {max_pages} header pages); narrow the query with selective indexed filters (tax_id, clade, family, gene, reviewed, has_3d, is_centroid, len, or 1D biophysics)"
+        )
+    }
+
+    #[inline]
+    fn enforce_accession_scan_bucket_budget(
+        total_surviving_buckets: usize,
+        max_buckets: usize,
+    ) -> anyhow::Result<()> {
+        if max_buckets == usize::MAX {
+            return Ok(());
+        }
+        let effective_buckets =
+            crate::config::QueryBudgetScope::accumulate_accession_buckets(total_surviving_buckets);
+        if effective_buckets <= max_buckets {
+            return Ok(());
+        }
+        let approx_seqs = effective_buckets.saturating_mul(ACC_BUCKET_SIZE);
+        anyhow::bail!(
+            "Accession substring scan requires decompressing {effective_buckets} accession buckets (up to {approx_seqs} sequences), exceeding the interactive accession scan budget (max {max_buckets} buckets); use exact 'accession = ...' or prefix 'accession ^= ...', or narrow the query with selective indexed filters (tax_id, clade, family, gene, reviewed, has_3d, is_centroid, len, or 1D biophysics)"
         )
     }
 
@@ -2509,6 +2657,85 @@ mod tests {
             msg.contains("decompressing 5 header pages") && msg.contains("max 4 header pages"),
             "unexpected budget error: {msg}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_wave2_accession_bucket_budget_medium_bitset_and_cumulative_scope() -> anyhow::Result<()>
+    {
+        use crate::config::QueryBudgetScope;
+
+        // 9 buckets (1152 sequences):
+        // - sparse threshold: `cands.len() <= 9 / 4 == 2`
+        // - medium bitset threshold: `2 < cands.len() <= 1152 / 8 == 144`
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        for i in 0..1152u32 {
+            let acc = format!("ACC_{i:04}_HUMAN");
+            builder.push_sequence(&acc, "Common kinase description", None, None, 100)?;
+        }
+        let idx =
+            MetadataIndex::from_owned_bytes(Bytes::from(builder.finish(CsrStringSpool::new())?))?;
+        assert_eq!(idx.bucket_count(), 9);
+
+        // 1. Medium-cardinality candidate set (`len == 20`, spanning 3 distinct buckets: 0, 4, 8)
+        let mut medium_cands = RoaringBitmap::new();
+        for id in (0..10u32).chain(512..517u32).chain(1024..1029u32) {
+            medium_cands.insert(id);
+        }
+        assert_eq!(medium_cands.len(), 20);
+        let hit_all = idx.try_scan_accession_contains_with_candidates_and_max_buckets(
+            "HUMAN",
+            Some(&medium_cands),
+            3,
+        )?;
+        assert_eq!(hit_all, medium_cands);
+
+        // Surviving buckets == 3 > max_buckets == 2 must fail fast (`INV-ACC-SCAN-BUCKET-BUDGET`)
+        let acc_err = idx
+            .try_scan_accession_contains_with_candidates_and_max_buckets(
+                "HUMAN",
+                Some(&medium_cands),
+                2,
+            )
+            .expect_err("3 surviving accession buckets must exceed max_buckets = 2");
+        assert!(
+            acc_err
+                .to_string()
+                .contains("decompressing 3 accession buckets"),
+            "unexpected error: {acc_err}"
+        );
+
+        // 2. Cumulative per-query budget scope (`INV-QUERY-BUDGET-ACCUMULATOR`):
+        // Two scans that each touch 3 buckets must fail on the second scan when `max_buckets = 5`.
+        {
+            let _scope = QueryBudgetScope::enter();
+            let first = idx.try_scan_accession_contains_with_candidates_and_max_buckets(
+                "HUMAN",
+                Some(&medium_cands),
+                5,
+            )?;
+            assert_eq!(first.len(), 20);
+            let second_err = idx
+                .try_scan_accession_contains_with_candidates_and_max_buckets(
+                    "ACC_",
+                    Some(&medium_cands),
+                    5,
+                )
+                .expect_err("cumulative 3 + 3 = 6 buckets must exceed max_buckets = 5");
+            assert!(
+                second_err
+                    .to_string()
+                    .contains("decompressing 6 accession buckets"),
+                "unexpected cumulative error: {second_err}"
+            );
+        }
+        // After `_scope` drops, a fresh 3-bucket scan under `max_buckets = 5` succeeds again.
+        let after_drop = idx.try_scan_accession_contains_with_candidates_and_max_buckets(
+            "HUMAN",
+            Some(&medium_cands),
+            5,
+        )?;
+        assert_eq!(after_drop.len(), 20);
         Ok(())
     }
 }

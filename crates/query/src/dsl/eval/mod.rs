@@ -156,6 +156,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         expr: &FilterExpr,
     ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
+        let _budget_scope = pvault_storage::config::QueryBudgetScope::enter();
         let base_cands = self.universe_mask.as_deref();
         if !expr_needs_ast_optimizer(expr) {
             return self.eval_top_expr_with_cluster_count(expr, base_cands);
@@ -325,15 +326,38 @@ impl<S: VaultStorage> VaultService<S> {
     /// $C \cap E(\text{eval}(P, U)) = C \cap E(\text{eval}(P, E(C) \cap U))$ for any outer
     /// candidate set $C$. When $0 < |C| \le N_{\text{seqs}} / 4$, we expand $C$ to its enclosing
     /// cluster intervals $E(C) \cap U$ and evaluate $P$ strictly within $E(C) \cap U$.
+    fn expr_has_cold_substr_scan(expr: &FilterExpr) -> bool {
+        match expr {
+            FilterExpr::Pred(
+                FieldPredicate::Description(_)
+                | FieldPredicate::DescriptionFused(_)
+                | FieldPredicate::Accession(super::ast::StringMatchPredicate::Contains { .. })
+                | FieldPredicate::FamilyName(super::ast::StringMatchPredicate::Contains { .. }),
+            ) => true,
+            FilterExpr::ClustersOf(inner) | FilterExpr::Not(inner) => {
+                Self::expr_has_cold_substr_scan(inner)
+            }
+            FilterExpr::And(children) | FilterExpr::Or(children) => {
+                children.iter().any(Self::expr_has_cold_substr_scan)
+            }
+            _ => false,
+        }
+    }
+
     fn eval_clusters_of_seed(
         &self,
         inner: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
         let num_seqs = u64::from(self.reader().metadata().num_seqs());
-        if let Some(c) = candidates
+        let needs_scan_pushdown = inner.max_cost_tier()
+            > super::ast::EvalCostTier::Tier0IndexBitmap
+            || Self::expr_has_cold_substr_scan(inner);
+        let max_pre_expand = (num_seqs / 4).clamp(1, 65_536);
+        if needs_scan_pushdown
+            && let Some(c) = candidates
             && !c.is_empty()
-            && c.len() <= (num_seqs / 4).max(1)
+            && c.len() <= max_pre_expand
         {
             let mut expanded_cands = self.expand_bitmap_to_clusters(c);
             if let Some(ref umask) = self.universe_mask {
@@ -413,6 +437,7 @@ impl<S: VaultStorage> VaultService<S> {
             if tier > super::ast::EvalCostTier::Tier0IndexBitmap
                 && remaining.is_none()
                 && !union_bm.is_empty()
+                && (candidates.is_some() || union_bm.len() >= (u64::from(num_seqs) / 4).max(1))
             {
                 remaining = Some(match candidates {
                     Some(c) => c - &union_bm,

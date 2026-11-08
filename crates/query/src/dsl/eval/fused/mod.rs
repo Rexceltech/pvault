@@ -2,7 +2,7 @@
 
 pub(crate) mod motif_eval;
 mod pass_scans;
-mod plan;
+pub(crate) mod plan;
 
 use pvault_core::biophysics::CompiledBiophysPredicate;
 use roaring::RoaringBitmap;

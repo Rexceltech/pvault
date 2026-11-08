@@ -313,6 +313,8 @@ pub struct QueryResourceConfig {
     pub max_exact_motif_delta_candidates: SourcedValue<ItemCountCeiling>,
     /// Maximum surviving 128-sequence `HeaderPage`s to decompress during interactive description scans (`max_description_scan_pages`, `PVAULT_MAX_DESCRIPTION_SCAN_PAGES`).
     pub max_description_scan_pages: SourcedValue<ItemCountCeiling>,
+    /// Maximum surviving 128-entry accession buckets to decompress during interactive `accession ~=` / `family ~=` substring scans (`max_accession_scan_buckets`, `PVAULT_MAX_ACCESSION_SCAN_BUCKETS`).
+    pub max_accession_scan_buckets: SourcedValue<ItemCountCeiling>,
 }
 
 impl QueryResourceConfig {
@@ -350,6 +352,10 @@ impl QueryResourceConfig {
                 ItemCountCeiling::new_const(268_435_456),
             );
         self.max_description_scan_pages.value = self.max_description_scan_pages.value.clamp_items(
+            ItemCountCeiling::new_const(64),
+            ItemCountCeiling::new_const(67_108_864),
+        );
+        self.max_accession_scan_buckets.value = self.max_accession_scan_buckets.value.clamp_items(
             ItemCountCeiling::new_const(64),
             ItemCountCeiling::new_const(67_108_864),
         );
@@ -561,6 +567,9 @@ impl PvaultResourceConfig {
                 max_description_scan_pages: SourcedValue::hardware_default(
                     ItemCountCeiling::new_const(1_048_576),
                 ),
+                max_accession_scan_buckets: SourcedValue::hardware_default(
+                    ItemCountCeiling::new_const(524_288),
+                ),
             },
             server: ServerResourceConfig::from_hardware(topology),
         }
@@ -634,5 +643,124 @@ impl PvaultResourceConfig {
         self.ingest.clamp_guardrails();
         self.query.clamp_guardrails();
         self.server.clamp_guardrails();
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct ThreadQueryBudgetState {
+    depth: u32,
+    description_pages: u64,
+    accession_buckets: u64,
+    motif_candidates: u64,
+    motif_delta_candidates: u64,
+}
+
+std::thread_local! {
+    static THREAD_QUERY_BUDGET: std::cell::Cell<ThreadQueryBudgetState> = const {
+        std::cell::Cell::new(ThreadQueryBudgetState {
+            depth: 0,
+            description_pages: 0,
+            accession_buckets: 0,
+            motif_candidates: 0,
+            motif_delta_candidates: 0,
+        })
+    };
+}
+
+/// Thread-scoped cumulative query budget tracker (`INV-QUERY-BUDGET-ACCUMULATOR`).
+///
+/// Prevents a single query with multiple `OR` / `AND` clauses from multiplying per-call
+/// scan budgets (`max_description_scan_pages`, `max_accession_scan_buckets`,
+/// `max_exact_motif_candidates`, `max_exact_motif_delta_candidates`) across branches.
+#[derive(Debug)]
+pub struct QueryBudgetScope;
+
+/// RAII guard that resets the thread-local cumulative query budget counters when the
+/// outermost `QueryBudgetScope::enter()` scope exits.
+#[derive(Debug)]
+pub struct QueryBudgetScopeGuard {
+    _private: (),
+}
+
+impl Drop for QueryBudgetScopeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        THREAD_QUERY_BUDGET.with(|cell| {
+            let mut st = cell.get();
+            st.depth = st.depth.saturating_sub(1);
+            if st.depth == 0 {
+                st = ThreadQueryBudgetState::default();
+            }
+            cell.set(st);
+        });
+    }
+}
+
+impl QueryBudgetScope {
+    /// Enters a query budget scope on the current thread, resetting cumulative counters
+    /// when entering the outermost scope (`depth == 0`).
+    #[inline]
+    #[must_use]
+    pub fn enter() -> QueryBudgetScopeGuard {
+        THREAD_QUERY_BUDGET.with(|cell| {
+            let mut st = cell.get();
+            if st.depth == 0 {
+                st = ThreadQueryBudgetState::default();
+            }
+            st.depth = st.depth.saturating_add(1);
+            cell.set(st);
+        });
+        QueryBudgetScopeGuard { _private: () }
+    }
+
+    /// Accumulates `pages` into the active thread-local scope (if any) and returns the
+    /// effective page count (`cumulative_pages` when inside a scope, or `pages` standalone).
+    #[inline]
+    #[must_use]
+    pub fn accumulate_description_pages(pages: usize) -> usize {
+        let add = pages as u64;
+        THREAD_QUERY_BUDGET.with(|cell| {
+            let mut st = cell.get();
+            if st.depth == 0 {
+                return pages;
+            }
+            st.description_pages = st.description_pages.saturating_add(add);
+            cell.set(st);
+            usize::try_from(st.description_pages).unwrap_or(usize::MAX)
+        })
+    }
+
+    /// Accumulates `buckets` into the active thread-local scope (if any) and returns the
+    /// effective bucket count (`cumulative_buckets` when inside a scope, or `buckets` standalone).
+    #[inline]
+    #[must_use]
+    pub fn accumulate_accession_buckets(buckets: usize) -> usize {
+        let add = buckets as u64;
+        THREAD_QUERY_BUDGET.with(|cell| {
+            let mut st = cell.get();
+            if st.depth == 0 {
+                return buckets;
+            }
+            st.accession_buckets = st.accession_buckets.saturating_add(add);
+            cell.set(st);
+            usize::try_from(st.accession_buckets).unwrap_or(usize::MAX)
+        })
+    }
+
+    /// Accumulates `(total_cands, delta_cands)` into the active thread-local scope (if any)
+    /// and returns `(effective_total_cands, effective_delta_cands)`.
+    #[inline]
+    #[must_use]
+    pub fn accumulate_motif_candidates(total_cands: u64, delta_cands: u64) -> (u64, u64) {
+        THREAD_QUERY_BUDGET.with(|cell| {
+            let mut st = cell.get();
+            if st.depth == 0 {
+                return (total_cands, delta_cands);
+            }
+            st.motif_candidates = st.motif_candidates.saturating_add(total_cands);
+            st.motif_delta_candidates = st.motif_delta_candidates.saturating_add(delta_cands);
+            cell.set(st);
+            (st.motif_candidates, st.motif_delta_candidates)
+        })
     }
 }
