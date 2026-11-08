@@ -123,6 +123,20 @@ pub enum FilterSortOrder {
     /// Highest specific UV280 absorbance ($A_{280}^{0.1\%}$) first (`RawSeqBiophys.a280_q` Desc, refined by exact `a280` Desc).
     #[serde(alias = "uv280_desc")]
     A280Desc = 24,
+    /// Shortest maximum SEG-20 low-complexity / intrinsically disordered run first (`RawSeqBiophys.longest_idr` Asc).
+    #[serde(alias = "idr_asc")]
+    LongestIdrAsc = 25,
+    /// Longest maximum SEG-20 low-complexity / intrinsically disordered run first (`RawSeqBiophys.longest_idr` Desc).
+    #[serde(alias = "idr_desc")]
+    LongestIdrDesc = 26,
+    /// Fewest mature-chain transmembrane helices first (`unpack_topology_tm(topology_q)` Asc).
+    TmHelicesAsc = 27,
+    /// Most mature-chain transmembrane helices first (`unpack_topology_tm(topology_q)` Desc).
+    TmHelicesDesc = 28,
+    /// Fewest Lupas 28-aa coiled-coil heptad segments first (`unpack_topology_cc(topology_q)` Asc).
+    CoiledCoilsAsc = 29,
+    /// Most Lupas 28-aa coiled-coil heptad segments first (`unpack_topology_cc(topology_q)` Desc).
+    CoiledCoilsDesc = 30,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<FilterSortOrder>>() == 1);
@@ -164,6 +178,12 @@ impl FilterSortOrder {
             "mw_asc" | "mw_da_asc" => Some(Self::MwAsc),
             "mw_desc" | "mw_da_desc" => Some(Self::MwDesc),
             "a280_desc" | "uv280_desc" => Some(Self::A280Desc),
+            "longest_idr_asc" | "idr_asc" => Some(Self::LongestIdrAsc),
+            "longest_idr_desc" | "idr_desc" => Some(Self::LongestIdrDesc),
+            "tm_helices_asc" | "tm_asc" => Some(Self::TmHelicesAsc),
+            "tm_helices_desc" | "tm_desc" => Some(Self::TmHelicesDesc),
+            "coiled_coils_asc" | "cc_asc" => Some(Self::CoiledCoilsAsc),
+            "coiled_coils_desc" | "cc_desc" => Some(Self::CoiledCoilsDesc),
             _ => None,
         }
     }
@@ -197,6 +217,12 @@ impl FilterSortOrder {
             Self::MwAsc => "mw_asc",
             Self::MwDesc => "mw_desc",
             Self::A280Desc => "a280_desc",
+            Self::LongestIdrAsc => "longest_idr_asc",
+            Self::LongestIdrDesc => "longest_idr_desc",
+            Self::TmHelicesAsc => "tm_helices_asc",
+            Self::TmHelicesDesc => "tm_helices_desc",
+            Self::CoiledCoilsAsc => "coiled_coils_asc",
+            Self::CoiledCoilsDesc => "coiled_coils_desc",
         }
     }
 
@@ -216,6 +242,12 @@ impl FilterSortOrder {
                 | Self::CovDesc
                 | Self::ClusterSizeDesc
                 | Self::ClusterSizeAsc
+                | Self::LongestIdrAsc
+                | Self::LongestIdrDesc
+                | Self::TmHelicesAsc
+                | Self::TmHelicesDesc
+                | Self::CoiledCoilsAsc
+                | Self::CoiledCoilsDesc
         )
     }
 
@@ -270,6 +302,12 @@ impl FilterSortOrder {
             Self::MwAsc => a.biophysics.mw_da.total_cmp(&b.biophysics.mw_da),
             Self::MwDesc => b.biophysics.mw_da.total_cmp(&a.biophysics.mw_da),
             Self::A280Desc => b.biophysics.a280.total_cmp(&a.biophysics.a280),
+            Self::LongestIdrAsc => a.biophysics.longest_idr.cmp(&b.biophysics.longest_idr),
+            Self::LongestIdrDesc => b.biophysics.longest_idr.cmp(&a.biophysics.longest_idr),
+            Self::TmHelicesAsc => a.biophysics.tm_helices.cmp(&b.biophysics.tm_helices),
+            Self::TmHelicesDesc => b.biophysics.tm_helices.cmp(&a.biophysics.tm_helices),
+            Self::CoiledCoilsAsc => a.biophysics.coiled_coils.cmp(&b.biophysics.coiled_coils),
+            Self::CoiledCoilsDesc => b.biophysics.coiled_coils.cmp(&a.biophysics.coiled_coils),
         };
         primary
             .then_with(|| a.vault.cmp(&b.vault))
@@ -303,7 +341,7 @@ pub enum EvalCostTier {
 
 const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
 
-/// Closed 58-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
+/// Closed 61-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
 /// via niche optimization, `INV-DSL-CANONICAL-FIELDS-1`).
 ///
 /// Every filterable field in the `WHERE` Mini-DSL has exactly one canonical `snake_case` identifier
@@ -339,7 +377,7 @@ pub enum CanonicalFilterField {
     PctId = 20,
     Cov = 21,
     IsCentroid = 22,
-    // Tier 3A: 1D Biophysics & PROSITE Motifs (20 fields)
+    // Tier 3A: 1D Biophysics & PROSITE Motifs (23 fields)
     Pi = 23,
     Charge = 24,
     Gravy = 25,
@@ -355,6 +393,9 @@ pub enum CanonicalFilterField {
     Fcr = 35,
     MaxHydro19 = 36,
     TmHelices = 58,
+    HasSignalPeptide = 59,
+    CoiledCoils = 60,
+    LongestIdr = 61,
     Motif = 37,
     NTermGravy = 38,
     CTermGravy = 39,
@@ -380,8 +421,8 @@ pub enum CanonicalFilterField {
 const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
 
 impl CanonicalFilterField {
-    /// Complete ordered list of all 58 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
-    pub const ALL: &'static [Self; 58] = &[
+    /// Complete ordered list of all 61 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 61] = &[
         Self::TaxId,
         Self::Clade,
         Self::Species,
@@ -421,6 +462,9 @@ impl CanonicalFilterField {
         Self::Fcr,
         Self::MaxHydro19,
         Self::TmHelices,
+        Self::HasSignalPeptide,
+        Self::CoiledCoils,
+        Self::LongestIdr,
         Self::Motif,
         Self::NTermGravy,
         Self::CTermGravy,
@@ -486,6 +530,9 @@ impl CanonicalFilterField {
             Self::Fcr => "fcr",
             Self::MaxHydro19 => "max_hydro_19",
             Self::TmHelices => "tm_helices",
+            Self::HasSignalPeptide => "has_signal_peptide",
+            Self::CoiledCoils => "coiled_coils",
+            Self::LongestIdr => "longest_idr",
             Self::Motif => "motif",
             Self::NTermGravy => "n_term_gravy",
             Self::CTermGravy => "c_term_gravy",
@@ -549,6 +596,9 @@ impl CanonicalFilterField {
             | Self::Fcr
             | Self::MaxHydro19
             | Self::TmHelices
+            | Self::HasSignalPeptide
+            | Self::CoiledCoils
+            | Self::LongestIdr
             | Self::Motif
             | Self::NTermGravy
             | Self::CTermGravy
@@ -616,6 +666,9 @@ impl CanonicalFilterField {
             "fcr" => Some(Self::Fcr),
             "max_hydro_19" => Some(Self::MaxHydro19),
             "tm_helices" => Some(Self::TmHelices),
+            "has_signal_peptide" => Some(Self::HasSignalPeptide),
+            "coiled_coils" => Some(Self::CoiledCoils),
+            "longest_idr" => Some(Self::LongestIdr),
             "motif" => Some(Self::Motif),
             "n_term_gravy" => Some(Self::NTermGravy),
             "c_term_gravy" => Some(Self::CTermGravy),
@@ -1933,6 +1986,9 @@ pub enum FieldPredicate {
         pred: NumericPredicate<f32>,
     },
     TmHelices(NumericPredicate<u8>),
+    HasSignalPeptide(bool),
+    CoiledCoils(NumericPredicate<u8>),
+    LongestIdr(NumericPredicate<u16>),
     TerminalBiophysics(TerminalWindowPredicate),
     PrositeMotif {
         pattern: Box<PrositePattern>,
@@ -1979,6 +2035,9 @@ impl FieldPredicate {
             | Self::StructureConstellation { .. } => EvalCostTier::Tier3BStructure3D,
             Self::Biophysics1d { .. }
             | Self::TmHelices(_)
+            | Self::HasSignalPeptide(_)
+            | Self::CoiledCoils(_)
+            | Self::LongestIdr(_)
             | Self::TerminalBiophysics(_)
             | Self::PrositeMotif { .. } => EvalCostTier::Tier3ABiophysics1D,
         }
@@ -2072,6 +2131,9 @@ impl FieldPredicate {
                 polarity: polarity.invert(),
             }),
             Self::TmHelices(np) => Some(Self::TmHelices(np.invert_ord())),
+            Self::HasSignalPeptide(want) => Some(Self::HasSignalPeptide(!want)),
+            Self::CoiledCoils(np) => Some(Self::CoiledCoils(np.invert_ord())),
+            Self::LongestIdr(np) => Some(Self::LongestIdr(np.invert_ord())),
             _ => None,
         }
     }

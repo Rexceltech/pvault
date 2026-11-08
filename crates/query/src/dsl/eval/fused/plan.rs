@@ -3,7 +3,7 @@
 use crate::prosite::{MotifCompositionBounds, PrositePattern};
 use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind,
-    TerminusKind, member_cys_pct_q, quantize_u8_sign_preserving,
+    TerminusKind, TopologyComponentMask, member_cys_pct_q, quantize_u8_sign_preserving,
 };
 use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, SeqLenInterval};
@@ -213,17 +213,16 @@ pub(super) struct FusedAndPlan<'a> {
     pub(super) compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
     pub(super) terminal_biophys_preds: Vec<&'a TerminalWindowPredicate>,
     pub(super) tm_helices_preds: Vec<&'a NumericPredicate<u8>>,
+    pub(super) coiled_coils_preds: Vec<&'a NumericPredicate<u8>>,
+    pub(super) longest_idr_preds: Vec<&'a NumericPredicate<u16>>,
+    pub(super) topology_mask: Option<TopologyComponentMask>,
+    pub(super) longest_idr_mask: Option<[u64; 4]>,
     pub(super) exact_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
     pub(super) tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
 
 static STATIC_HYDRO19_GE_1_6: NumericPredicate<f32> = NumericPredicate::Compare {
     op: CompOp::Ge,
-    val: 1.6,
-};
-
-static STATIC_HYDRO19_LT_1_6: NumericPredicate<f32> = NumericPredicate::Compare {
-    op: CompOp::Lt,
     val: 1.6,
 };
 
@@ -370,6 +369,10 @@ impl<'a> FusedAndPlan<'a> {
             compiled_exact_biophys: Vec::new(),
             terminal_biophys_preds: Vec::new(),
             tm_helices_preds: Vec::new(),
+            coiled_coils_preds: Vec::new(),
+            longest_idr_preds: Vec::new(),
+            topology_mask: None,
+            longest_idr_mask: None,
             exact_motif_preds: Vec::new(),
             tier3a_other_exprs: Vec::new(),
         };
@@ -399,53 +402,73 @@ impl<'a> FusedAndPlan<'a> {
         }
 
         plan.finalize_cluster_and_len_bounds();
-        plan.promote_tm_helices_zero_when_min_len_ge_19();
-        plan.tier0_exprs
+        plan.finalize_biophys_and_tier0_order(stats);
+        plan
+    }
+
+    fn finalize_biophys_and_tier0_order(&mut self, stats: Option<&VaultColumnStats>) {
+        self.tier0_exprs
             .sort_by_key(|e| (is_complement_tier0_expr(e), Tier0SubCost::of_expr(e)));
-        plan.deferred_cold_desc_exprs
+        self.deferred_cold_desc_exprs
             .sort_by_key(|e| (is_complement_tier0_expr(e), Tier0SubCost::of_expr(e)));
-        plan.exact_biophys_preds
+        self.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
-        plan.terminal_biophys_preds
+        self.terminal_biophys_preds
             .sort_by_key(|tp| (tp.window_len, tp.terminus as u8, tp.metric as u8));
-        plan.exact_motif_preds.sort_by_key(|(pat, pol)| {
+        self.exact_motif_preds.sort_by_key(|(pat, pol)| {
             (
                 matches!(pol, PredicatePolarity::Negated),
                 pat.strict_syncmer_anchors().is_empty(),
                 !pat.anchors().is_anchored(),
             )
         });
-        let max_len_opt = plan
+        let max_len_opt = self
             .hoisted_len_bounds
             .iter()
             .map(|iv| iv.max())
             .min()
             .filter(|&hi| hi < u16::MAX);
-        plan.compiled_exact_biophys = compile_biophys_and_motif_bounds_with_len(
-            &plan.exact_biophys_preds,
-            &plan.exact_motif_preds,
-            &plan.terminal_biophys_preds,
+        let mut compiled = compile_biophys_and_motif_bounds_with_len(
+            &self.exact_biophys_preds,
+            &self.exact_motif_preds,
+            &self.terminal_biophys_preds,
             max_len_opt,
             stats,
         );
+        if let Some(mask) = self.topology_mask {
+            compiled.push(CompiledBiophysPredicate::from_topology_mask(mask));
+        }
+        if let Some(mask) = self.longest_idr_mask {
+            compiled.push(CompiledBiophysPredicate::from_longest_idr_mask(mask));
+        }
+        if self.topology_mask.is_some() || self.longest_idr_mask.is_some() {
+            compiled.sort_by_cached_key(|cp| {
+                (
+                    cp.needs_seq_len(),
+                    cp.est_survival_permille(stats),
+                    cp.active_quantized_bins(),
+                    cp.metric().eval_priority(),
+                )
+            });
+        }
+        self.compiled_exact_biophys = compiled;
         // When `tier0_exprs` contains only complement/negated expressions (`FilterExpr::Not(_)`
         // or negated leaf predicates like `reviewed = false`, `tax_id != ...`) and the plan has
         // positive Pass 1 / Pass 2 / `SoaBiophysView` predicates, defer those complement
         // expressions into `deferred_post_1d_exprs` so the positive 1D pass populates
         // `running: Some(cand)` first (`INV-DSL-NOT-CANDIDATE-PUSHDOWN`).
-        if !plan.tier0_exprs.is_empty()
-            && plan.tier0_exprs.iter().all(|e| is_complement_tier0_expr(e))
-            && !plan.has_3d_with_ensemble
-            && (plan.has_cluster_pass1()
-                || plan.has_seq_dir_pass2()
-                || !plan.compiled_exact_biophys.is_empty())
+        if !self.tier0_exprs.is_empty()
+            && self.tier0_exprs.iter().all(|e| is_complement_tier0_expr(e))
+            && !self.has_3d_with_ensemble
+            && (self.has_cluster_pass1()
+                || self.has_seq_dir_pass2()
+                || !self.compiled_exact_biophys.is_empty())
         {
-            let mut moved = core::mem::take(&mut plan.tier0_exprs);
-            moved.append(&mut plan.deferred_post_1d_exprs);
-            plan.deferred_post_1d_exprs = moved;
+            let mut moved = core::mem::take(&mut self.tier0_exprs);
+            moved.append(&mut self.deferred_post_1d_exprs);
+            self.deferred_post_1d_exprs = moved;
         }
-        plan.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
-        plan
+        self.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
     }
 
     fn finalize_cluster_and_len_bounds(&mut self) {
@@ -536,27 +559,6 @@ impl<'a> FusedAndPlan<'a> {
         };
     }
 
-    fn promote_tm_helices_zero_when_min_len_ge_19(&mut self) {
-        if self.hoisted_len_bounds.iter().any(|iv| iv.min() >= 19)
-            && !self.tm_helices_preds.is_empty()
-        {
-            let mut promoted_zero = false;
-            self.tm_helices_preds.retain(|np| {
-                let is_pure_zero = np.matches_ord(0) && !(1..=64u8).any(|k| np.matches_ord(k));
-                if is_pure_zero {
-                    promoted_zero = true;
-                }
-                !is_pure_zero
-            });
-            if promoted_zero {
-                self.exact_biophys_preds.push((
-                    BiophysicsMetric::MaxHydropathyWindow19,
-                    &STATIC_HYDRO19_LT_1_6,
-                ));
-            }
-        }
-    }
-
     fn push_field_predicate(&mut self, expr: &'a FilterExpr, p: &'a FieldPredicate) {
         match p {
             FieldPredicate::ClusterSize(np) => self.cluster_size_preds.push(np),
@@ -596,6 +598,20 @@ impl<'a> FusedAndPlan<'a> {
             FieldPredicate::TmHelices(np) => {
                 self.push_tm_helices_predicate(np);
             }
+            FieldPredicate::HasSignalPeptide(want) => {
+                self.topology_mask
+                    .get_or_insert(TopologyComponentMask::ALL)
+                    .sp_mask2 &= if *want { 0b10 } else { 0b01 };
+                if *want && let Some(iv) = SeqLenInterval::try_new(35, u16::MAX) {
+                    self.hoisted_len_bounds.push(iv);
+                }
+            }
+            FieldPredicate::CoiledCoils(np) => {
+                self.push_coiled_coils_predicate(np);
+            }
+            FieldPredicate::LongestIdr(np) => {
+                self.push_longest_idr_predicate(np);
+            }
             FieldPredicate::TerminalBiophysics(tp) => {
                 self.terminal_biophys_preds.push(tp);
             }
@@ -630,9 +646,22 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     fn push_tm_helices_predicate(&mut self, np: &'a NumericPredicate<u8>) {
-        let matches_zero = np.matches_ord(0);
-        let all_positive_match = (1..=64u8).all(|k| np.matches_ord(k));
+        let mut tm_mask = 0u16;
+        for k in 0..15u8 {
+            if np.matches_ord(k) {
+                tm_mask |= 1u16 << k;
+            }
+        }
+        let any_ge_15 = (15..=64u8).any(|k| np.matches_ord(k));
+        let all_ge_15 = (15..=64u8).all(|k| np.matches_ord(k));
+        if any_ge_15 {
+            tm_mask |= 1u16 << 15;
+        }
+        self.topology_mask
+            .get_or_insert(TopologyComponentMask::ALL)
+            .tm_mask16 &= tm_mask;
 
+        let matches_zero = np.matches_ord(0);
         if !matches_zero && let Some(min_k) = (1..=64u8).find(|&k| np.matches_ord(k)) {
             let req_len = u16::from(min_k).saturating_mul(19);
             if let Some(iv) = SeqLenInterval::try_new(req_len, u16::MAX) {
@@ -644,11 +673,67 @@ impl<'a> FusedAndPlan<'a> {
                 BiophysicsMetric::MaxHydropathyWindow19,
                 &STATIC_HYDRO19_GE_1_6,
             ));
-            if all_positive_match {
-                return;
+        }
+        if any_ge_15 != all_ge_15 {
+            self.tm_helices_preds.push(np);
+        }
+    }
+
+    fn push_coiled_coils_predicate(&mut self, np: &'a NumericPredicate<u8>) {
+        let mut cc_mask = 0u8;
+        for k in 0..7u8 {
+            if np.matches_ord(k) {
+                cc_mask |= 1u8 << k;
             }
         }
-        self.tm_helices_preds.push(np);
+        let any_ge_7 = (7..=64u8).any(|k| np.matches_ord(k));
+        let all_ge_7 = (7..=64u8).all(|k| np.matches_ord(k));
+        if any_ge_7 {
+            cc_mask |= 1u8 << 7;
+        }
+        self.topology_mask
+            .get_or_insert(TopologyComponentMask::ALL)
+            .cc_mask8 &= cc_mask;
+
+        if !np.matches_ord(0)
+            && let Some(min_k) = (1..=64u8).find(|&k| np.matches_ord(k))
+            && let Some(iv) = SeqLenInterval::try_new(u16::from(min_k).saturating_mul(28), u16::MAX)
+        {
+            self.hoisted_len_bounds.push(iv);
+        }
+        if any_ge_7 != all_ge_7 {
+            self.coiled_coils_preds.push(np);
+        }
+    }
+
+    fn push_longest_idr_predicate(&mut self, np: &'a NumericPredicate<u16>) {
+        let mut mask = [0u64; 4];
+        for k in 0..=254u8 {
+            if np.matches_ord(u16::from(k)) {
+                mask[(k >> 6) as usize] |= 1u64 << (k & 63);
+            }
+        }
+        let (any_ge_255, all_ge_255) = longest_idr_sentinel_status(np);
+        if any_ge_255 {
+            mask[3] |= 1u64 << 63;
+        }
+        let dst_mask = self.longest_idr_mask.get_or_insert([u64::MAX; 4]);
+        for (dst, src) in dst_mask.iter_mut().zip(mask) {
+            *dst &= src;
+        }
+        if !np.matches_ord(0) {
+            let min_k = (1..=254u16)
+                .find(|&k| np.matches_ord(k))
+                .or_else(|| any_ge_255.then_some(255));
+            if let Some(mk) = min_k
+                && let Some(iv) = SeqLenInterval::try_new(mk.max(20), u16::MAX)
+            {
+                self.hoisted_len_bounds.push(iv);
+            }
+        }
+        if any_ge_255 != all_ge_255 {
+            self.longest_idr_preds.push(np);
+        }
     }
 
     #[inline]
@@ -680,8 +765,12 @@ impl<'a> FusedAndPlan<'a> {
             && self.constellation_preds.is_empty()
             && self.tier3b_other_exprs.is_empty()
             && self.exact_biophys_preds.is_empty()
+            && self.topology_mask.is_none()
+            && self.longest_idr_mask.is_none()
             && self.terminal_biophys_preds.is_empty()
             && self.tm_helices_preds.is_empty()
+            && self.coiled_coils_preds.is_empty()
+            && self.longest_idr_preds.is_empty()
             && self.exact_motif_preds.is_empty()
             && self.tier3a_other_exprs.is_empty()
     }
@@ -724,7 +813,11 @@ impl<'a> FusedAndPlan<'a> {
             && self.deferred_cold_desc_exprs.is_empty()
             && self.terminal_biophys_preds.is_empty()
             && self.tm_helices_preds.is_empty()
+            && self.coiled_coils_preds.is_empty()
+            && self.longest_idr_preds.is_empty()
             && self.exact_biophys_preds.is_empty()
+            && self.topology_mask.is_none()
+            && self.longest_idr_mask.is_none()
             && !self.has_cluster_pass1()
             && self.tier1_other_exprs.is_empty()
             && self.seq_len_preds.is_empty()
@@ -779,7 +872,9 @@ impl<'a> FusedAndPlan<'a> {
                 || has_large_p3d
                 || (self.exact_motif_preds.is_empty()
                     && self.terminal_biophys_preds.is_empty()
-                    && self.tm_helices_preds.is_empty()))
+                    && self.tm_helices_preds.is_empty()
+                    && self.coiled_coils_preds.is_empty()
+                    && self.longest_idr_preds.is_empty()))
     }
 
     #[inline]
@@ -1173,6 +1268,40 @@ fn push_length_normalized_motif_bounds(
             BiophysicsMetric::ShannonEntropyBits,
             1,
         ));
+    }
+}
+
+fn longest_idr_sentinel_status(np: &NumericPredicate<u16>) -> (bool, bool) {
+    match np {
+        NumericPredicate::Compare { op, val } => match op {
+            CompOp::Eq => (*val >= 255, false),
+            CompOp::Ne => (true, *val < 255),
+            CompOp::Lt => (*val > 255, false),
+            CompOp::Le => (*val >= 255, *val == u16::MAX),
+            CompOp::Gt => (*val < u16::MAX, *val < 255),
+            CompOp::Ge => (true, *val <= 255),
+        },
+        NumericPredicate::Between {
+            min,
+            max,
+            polarity: PredicatePolarity::Positive,
+        } => (*min <= *max && *max >= 255, *min <= 255 && *max == u16::MAX),
+        NumericPredicate::Between {
+            min,
+            max,
+            polarity: PredicatePolarity::Negated,
+        } => (
+            !(*min <= 255 && *max == u16::MAX),
+            *min > *max || *max < 255,
+        ),
+        NumericPredicate::InSet {
+            values,
+            polarity: PredicatePolarity::Positive,
+        } => (values.iter().any(|&v| v >= 255), false),
+        NumericPredicate::InSet {
+            values,
+            polarity: PredicatePolarity::Negated,
+        } => (true, values.iter().all(|&v| v < 255)),
     }
 }
 

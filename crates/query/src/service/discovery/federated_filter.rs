@@ -427,14 +427,11 @@ fn materialize_federated_seq_page<S: VaultStorage>(
 
 fn materialize_federated_seq_page_from_bitmaps<S: VaultStorage>(
     per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
-    mut page: FilterPageRequest,
+    page: FilterPageRequest,
     expr: Option<&FilterExpr>,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
     if page.limit == 0 {
         return Ok(Vec::new());
-    }
-    if expr.is_some_and(FilterExpr::references_tm_helices) {
-        page.projection.biophysics = crate::dsl::FilterBiophysicsMode::ExactResidueDecode;
     }
     let take_limit = usize::from(page.limit);
 

@@ -24,7 +24,10 @@ use pvault_core::biophysics::{
 };
 use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact};
 use pvault_core::sort::{RankedSeqId, TopKHist256, TopKU64Selector};
-use pvault_core::types::{BiophysicsColumnId, ClusterId, LengthBucket, RawClusterMeta, SeqId};
+use pvault_core::types::{
+    BiophysicsColumnId, ClusterId, LengthBucket, RawClusterMeta, SeqId, TOPOLOGY_CC_SENTINEL,
+    TOPOLOGY_TM_SENTINEL, unpack_topology_cc, unpack_topology_tm,
+};
 use pvault_storage::format::{ClusterDirView, PinnedIndexView, gallop_cluster_seq_offset};
 use pvault_storage::reader::{
     CLUSTER_STRIDE_STEP, CLUSTER_SUPERBLOCK_STEP, ClusterSuperblockSummary,
@@ -85,6 +88,25 @@ impl SortDomainBounds {
                     self.max_raw_u8 = self.max_raw_u8.min(hi);
                 }
             }
+            FilterExpr::Pred(FieldPredicate::LongestIdr(np))
+                if target_col == BiophysicsColumnId::LongestIdr =>
+            {
+                let mut mask = [0u64; 4];
+                for k in 0..=254u8 {
+                    if np.matches_ord(u16::from(k)) {
+                        mask[(k >> 6) as usize] |= 1u64 << (k & 63);
+                    }
+                }
+                if (255..=65535u16).any(|k| np.matches_ord(k)) {
+                    mask[3] |= 1u64 << 63;
+                }
+                if let Some((_, lo, hi)) =
+                    CompiledBiophysPredicate::from_longest_idr_mask(mask).u8_active_bin_bounds()
+                {
+                    self.min_raw_u8 = self.min_raw_u8.max(lo);
+                    self.max_raw_u8 = self.max_raw_u8.min(hi);
+                }
+            }
             _ => {}
         }
     }
@@ -119,6 +141,8 @@ const fn biophys_column_for_sort(sort: FilterSortOrder) -> Option<(BiophysicsCol
         FilterSortOrder::CysCountAsc => Some((BiophysicsColumnId::CysCount, false)),
         FilterSortOrder::CysCountDesc => Some((BiophysicsColumnId::CysCount, true)),
         FilterSortOrder::A280Desc => Some((BiophysicsColumnId::Uv280Extinction, true)),
+        FilterSortOrder::LongestIdrAsc => Some((BiophysicsColumnId::LongestIdr, false)),
+        FilterSortOrder::LongestIdrDesc => Some((BiophysicsColumnId::LongestIdr, true)),
         _ => None,
     }
 }
@@ -178,11 +202,23 @@ pub(super) fn select_non_ordinal_sorted_page(
         FilterSortOrder::MwDesc => {
             select_mw_page(view, meta_idx, stride_first_seq, bitmap, true, slice)
         }
+        FilterSortOrder::TmHelicesAsc => {
+            select_topology_component_u8(view, bitmap, false, false, slice)
+        }
+        FilterSortOrder::TmHelicesDesc => {
+            select_topology_component_u8(view, bitmap, false, true, slice)
+        }
+        FilterSortOrder::CoiledCoilsAsc => {
+            select_topology_component_u8(view, bitmap, true, false, slice)
+        }
+        FilterSortOrder::CoiledCoilsDesc => {
+            select_topology_component_u8(view, bitmap, true, true, slice)
+        }
         _ => Vec::new(),
     }
 }
 
-/// Executes top-$K$ ranked selection (`RankedSeqId { primary_rank, raw_seq_id }`) for all 22
+/// Executes top-$K$ ranked selection (`RankedSeqId { primary_rank, raw_seq_id }`) for all 28
 /// non-ordinal [`FilterSortOrder`] variants (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
 pub(super) fn select_non_ordinal_sorted_ranked_page(
     ctx: SortIndexCtx<'_>,
@@ -240,6 +276,18 @@ pub(super) fn select_non_ordinal_sorted_ranked_page(
         FilterSortOrder::MwDesc => {
             collect_mw_selector(view, meta_idx, stride_first_seq, bitmap, true, slice.k)
                 .into_ranked_page(slice.offset, slice.take_count)
+        }
+        FilterSortOrder::TmHelicesAsc => {
+            select_topology_component_u8_ranked(view, bitmap, false, false, slice)
+        }
+        FilterSortOrder::TmHelicesDesc => {
+            select_topology_component_u8_ranked(view, bitmap, false, true, slice)
+        }
+        FilterSortOrder::CoiledCoilsAsc => {
+            select_topology_component_u8_ranked(view, bitmap, true, false, slice)
+        }
+        FilterSortOrder::CoiledCoilsDesc => {
+            select_topology_component_u8_ranked(view, bitmap, true, true, slice)
         }
         _ => Vec::new(),
     }
@@ -594,6 +642,144 @@ fn select_planar_biophys_u8_ranked(
             .collect();
     };
     collect_planar_biophys_u8_hist(&soa, bitmap, col_id, desc, bounds, slice.k)
+        .into_ranked_page(slice.offset, slice.take_count)
+}
+
+#[inline]
+fn push_topology_component_slice(
+    hist: &mut TopKHist256,
+    slice: &[u8],
+    start_id: u32,
+    is_cc: bool,
+    desc: bool,
+    min_possible_bucket: u8,
+) -> bool {
+    for (raw_id, &q) in (start_id..).zip(slice) {
+        let val = if is_cc {
+            unpack_topology_cc(q)
+        } else {
+            unpack_topology_tm(q)
+        };
+        let bucket = if desc { !val } else { val };
+        if hist.is_full() && bucket > hist.cutoff_bucket() {
+            continue;
+        }
+        if hist.push(bucket, raw_id, min_possible_bucket) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_topology_component_u8_hist(
+    soa: &SoaBiophysView<'_>,
+    bitmap: &RoaringBitmap,
+    is_cc: bool,
+    desc: bool,
+    k: usize,
+) -> TopKHist256 {
+    let col = soa.column(BiophysicsColumnId::Topology);
+    let mut hist = TopKHist256::with_capacity(k);
+    let max_dom = if is_cc {
+        TOPOLOGY_CC_SENTINEL
+    } else {
+        TOPOLOGY_TM_SENTINEL
+    };
+    let min_possible_bucket = if desc { !max_dom } else { 0 };
+
+    match classify_bitmap_scan(bitmap, col.len()) {
+        BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
+            let _ = push_topology_component_slice(
+                &mut hist,
+                &col[range],
+                start_id,
+                is_cc,
+                desc,
+                min_possible_bucket,
+            );
+        }
+        BitmapScanStrategy::ContiguousRuns => {
+            let mut it = bitmap.iter();
+            while let Some(range_inc) = it.next_range() {
+                let Some((start_id, range)) = clamp_inclusive_run(range_inc, col.len()) else {
+                    break;
+                };
+                if push_topology_component_slice(
+                    &mut hist,
+                    &col[range],
+                    start_id,
+                    is_cc,
+                    desc,
+                    min_possible_bucket,
+                ) {
+                    break;
+                }
+            }
+        }
+        BitmapScanStrategy::SparseElements => {
+            for raw_id in bitmap {
+                let Some(&q) = col.get(raw_id as usize) else {
+                    break;
+                };
+                let val = if is_cc {
+                    unpack_topology_cc(q)
+                } else {
+                    unpack_topology_tm(q)
+                };
+                let bucket = if desc { !val } else { val };
+                if hist.is_full() && bucket > hist.cutoff_bucket() {
+                    continue;
+                }
+                if hist.push(bucket, raw_id, min_possible_bucket) {
+                    break;
+                }
+            }
+        }
+    }
+    hist
+}
+
+fn select_topology_component_u8(
+    view: &PinnedIndexView<'_>,
+    bitmap: &RoaringBitmap,
+    is_cc: bool,
+    desc: bool,
+    slice: SortPageSlice,
+) -> Vec<u32> {
+    let num_seqs = view.header().num_seqs;
+    let Some(soa) = view.soa_biophys() else {
+        return bitmap
+            .iter()
+            .take_while(|&raw_id| u64::from(raw_id) < num_seqs)
+            .skip(slice.offset)
+            .take(slice.take_count)
+            .collect();
+    };
+    collect_topology_component_u8_hist(&soa, bitmap, is_cc, desc, slice.k)
+        .into_page(slice.offset, slice.take_count)
+}
+
+fn select_topology_component_u8_ranked(
+    view: &PinnedIndexView<'_>,
+    bitmap: &RoaringBitmap,
+    is_cc: bool,
+    desc: bool,
+    slice: SortPageSlice,
+) -> Vec<RankedSeqId> {
+    let num_seqs = view.header().num_seqs;
+    let Some(soa) = view.soa_biophys() else {
+        return bitmap
+            .iter()
+            .take_while(|&raw_id| u64::from(raw_id) < num_seqs)
+            .skip(slice.offset)
+            .take(slice.take_count)
+            .map(|raw_seq_id| RankedSeqId {
+                primary_rank: u32::MAX,
+                raw_seq_id,
+            })
+            .collect();
+    };
+    collect_topology_component_u8_hist(&soa, bitmap, is_cc, desc, slice.k)
         .into_ranked_page(slice.offset, slice.take_count)
 }
 

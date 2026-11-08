@@ -1117,6 +1117,7 @@ impl BiophysIndexSink {
             num_multi_clusters: self.multi_cluster_count as u64,
             zones_offset,
             columns,
+            reserved: [0; 32],
         }
     }
 

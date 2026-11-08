@@ -1222,11 +1222,11 @@ impl CompactIdIndex {
     }
 }
 
-/// Fixed prefix size (`30 + PreDecomposedMemberMeta::WIRE_BYTES` = `94 bytes`:
-/// `[local_ordinal: u32][orig_mid: u32][tax_id: u32][acc_len: u16][desc_len: u16][seq_len: u16][full_biophys: 12B][pre_meta: 64B]`)
+/// Fixed prefix size (`32 + PreDecomposedMemberMeta::WIRE_BYTES` = `96 bytes`:
+/// `[local_ordinal: u32][orig_mid: u32][tax_id: u32][acc_len: u16][desc_len: u16][seq_len: u16][full_biophys: 14B][pre_meta: 64B]`)
 /// of a self-indexing `UnifiedSpoolRecord` (`INV-INGEST-UNIFIED-SPOOL-META`).
 pub(crate) const UNIFIED_SPOOL_RECORD_PREFIX_BYTES: usize =
-    30 + PreDecomposedMemberMeta::WIRE_BYTES;
+    32 + PreDecomposedMemberMeta::WIRE_BYTES;
 
 /// Decoded metadata and optional header view from a `UnifiedSpoolRecord`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1368,8 +1368,8 @@ fn parse_unified_spool_record_meta(
             raw.len()
         );
     }
-    let mut biophys_bytes = [0u8; 12];
-    biophys_bytes.copy_from_slice(&raw[18..30]);
+    let mut biophys_bytes = [0u8; 14];
+    biophys_bytes.copy_from_slice(&raw[18..32]);
     let full_biophys: RawSeqBiophys = bytemuck::cast(biophys_bytes);
 
     let acc_start = UNIFIED_SPOOL_RECORD_PREFIX_BYTES;
@@ -1383,7 +1383,7 @@ fn parse_unified_spool_record_meta(
         let acc = std::str::from_utf8(&raw[acc_start..desc_start]).unwrap_or("");
         let desc = std::str::from_utf8(&raw[desc_start..seq_start]).unwrap_or("");
         let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
-        pre_wire.copy_from_slice(&raw[30..UNIFIED_SPOOL_RECORD_PREFIX_BYTES]);
+        pre_wire.copy_from_slice(&raw[32..UNIFIED_SPOOL_RECORD_PREFIX_BYTES]);
         let pre_meta = PreDecomposedMemberMeta::from_wire_bytes(acc, &pre_wire);
         Some(BorrowedHeaderView {
             accession: acc,

@@ -107,7 +107,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://schema/where-dsl",
                 "name": "4-Tier WHERE DSL Field, Unit & Operator Reference",
                 "mimeType": "application/json",
-                "description": "Complete 39-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
+                "description": "Complete 42-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
             },
             {
                 "uri": "pvault://schema/prosite-and-3di",
@@ -429,7 +429,7 @@ fn read_motif_lookup_resource(lookup_q: &str) -> Value {
 
 fn read_where_dsl_overview() -> Value {
     json!({
-        "total_fields": 39,
+        "total_fields": 42,
         "boolean_combinators": ["AND", "OR", "NOT", "!", "( ... )", "clusters_of(<expr>)"],
         "operators": {
             "numeric": ["=", "!=", "<", "<=", ">", ">=", "IN a..b", "BETWEEN a AND b"],
@@ -460,7 +460,7 @@ fn read_where_dsl_overview() -> Value {
             "tier3a": {
                 "uri": "pvault://schema/where-dsl/tier3a",
                 "cost": "SIMD SoA biophysics, terminal windows & 1D PROSITE",
-                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280", "fcr", "max_hydro_19", "tm_helices", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)"]
+                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280", "fcr", "max_hydro_19", "tm_helices", "has_signal_peptide", "coiled_coils", "longest_idr", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)"]
             },
             "tier3b": {
                 "uri": "pvault://schema/where-dsl/tier3b",
@@ -527,7 +527,8 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "pi", "scale": "0.0..14.0", "desc": "Isoelectric point (avoid 6.5..7.5 for cytosolic solubility)", "example": "pi IN 5.0..6.5" },
                 { "name": "charge", "scale": "f32", "desc": "Net charge at pH 7.4", "example": "charge <= -2.0" },
                 { "name": "gravy", "scale": "-4.5..4.5", "desc": "Kyte-Doolittle hydropathy (< 0 hydrophilic)", "example": "gravy < -0.2" },
-                { "name": "max_hydro_19 / tm_helices", "scale": "-4.5..4.5 / u8", "desc": "Peak 19-aa window GRAVY (>= 1.6) and non-overlapping TM helix count", "example": "tm_helices = 0 AND max_hydro_19 < 1.2" },
+                { "name": "max_hydro_19 / tm_helices", "scale": "-4.5..4.5 / u8", "desc": "Peak 19-aa window GRAVY (>= 1.6) and mature-chain TM helix count", "example": "tm_helices = 0 AND max_hydro_19 < 1.2" },
+                { "name": "has_signal_peptide / coiled_coils / longest_idr", "scale": "bool / u8 / u16", "desc": "N-term signal peptide, Lupas 28-aa coiled-coils, and longest SEG-20 IDR", "example": "has_signal_peptide = false AND coiled_coils = 0 AND longest_idr <= 30" },
                 { "name": "cys / cys_pct", "scale": "u32 / 0..100", "desc": "Cysteine count or percentage", "example": "cys = 0" },
                 { "name": "trp_tyr / a280", "scale": "u32 / f32", "desc": "Trp+Tyr count and specific UV280 extinction", "example": "trp_tyr >= 2 AND a280 >= 0.8" },
                 { "name": "aromatic_pct / aliphatic_index", "scale": "0..100 / 0..200", "desc": "Aromatic % and Ikai thermostability index", "example": "aliphatic_index >= 85.0" },
@@ -606,7 +607,10 @@ fn read_sort_and_projections_schema() -> Value {
                 "entropy_desc / seq_entropy_desc / entropy_asc",
                 "cys_asc / cys_desc",
                 "mw_asc / mw_desc",
-                "a280_desc"
+                "a280_desc",
+                "longest_idr_desc / longest_idr_asc / idr_desc / idr_asc",
+                "tm_helices_desc / tm_helices_asc / tm_desc / tm_asc",
+                "coiled_coils_desc / coiled_coils_asc / cc_desc / cc_asc"
             ],
             "pvault_search_homologs_1d": [
                 "score_desc",

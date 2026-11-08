@@ -293,7 +293,7 @@ impl<'a> SoaBiophysView<'a> {
         })
     }
 
-    /// Reconstructs the 12-byte [`RawSeqBiophys`] record for sequence `seq_idx` in $O(1)$.
+    /// Reconstructs the 14-byte [`RawSeqBiophys`] record for sequence `seq_idx` in $O(1)$.
     #[inline]
     #[must_use]
     pub const fn raw_seq_biophys(&self, seq_idx: usize) -> RawSeqBiophys {
@@ -315,6 +315,8 @@ impl<'a> SoaBiophysView<'a> {
                 [seq_idx]
                 ^ 0x80)
                 .cast_signed(),
+            topology_q: self.columns[BiophysicsColumnId::Topology.as_usize()][seq_idx],
+            longest_idr: self.columns[BiophysicsColumnId::LongestIdr.as_usize()][seq_idx],
         }
     }
 
@@ -378,7 +380,7 @@ impl<'a> SoaBiophysView<'a> {
         }
     }
 
-    /// Extracts the 14 `1 B/seq` planar column bytes for a sequence from its `RawSeqBiophys`,
+    /// Extracts the 16 `1 B/seq` planar column bytes for a sequence from its `RawSeqBiophys`,
     /// `seq_len`, and cluster `mean_res_mass_q`.
     #[inline]
     #[must_use]
@@ -401,6 +403,8 @@ impl<'a> SoaBiophysView<'a> {
             raw.a280_q,
             i8_to_u8_biased(raw.max_hydro_19_q),
             member_cys_pct_q(raw.cys, seq_len),
+            raw.topology_q,
+            raw.longest_idr,
             mean_res_mass_q,
         ]
     }
@@ -461,6 +465,13 @@ impl<'a> SoaBiophysView<'a> {
                     self.zone_max_cols[h_col][c_idx],
                     self.zone_min_cols[wy_col][c_idx],
                     self.zone_max_cols[wy_col][c_idx],
+                )
+            }
+            CompiledBiophysRepr::Topology { mask, .. } => {
+                let col = BiophysicsColumnId::Topology.as_usize();
+                mask.evaluate_zone_bounds(
+                    self.zone_min_cols[col][c_idx],
+                    self.zone_max_cols[col][c_idx],
                 )
             }
         }
@@ -832,6 +843,10 @@ impl<'a> SoaBiophysView<'a> {
                         (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
                     }
                 }
+                CompiledBiophysRepr::Topology { lut, .. } => {
+                    let val = self.columns[BiophysicsColumnId::Topology.as_usize()][seq_idx];
+                    (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
+                }
                 CompiledBiophysRepr::MwDecaIntervals(_)
                 | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => {
                     self.evaluate_member_complex(cp, seq_idx, seq_len, mean_res_mass_q)
@@ -868,7 +883,7 @@ impl<'a> SoaBiophysView<'a> {
                 };
                 hydro_b >= req_biased_by_wy[(wy as usize).min(31)]
             }
-            CompiledBiophysRepr::ByteLut { .. } => false,
+            CompiledBiophysRepr::ByteLut { .. } | CompiledBiophysRepr::Topology { .. } => false,
         }
     }
 }

@@ -543,7 +543,87 @@ pub struct SidecarHeader {
 const _: () = assert!(core::mem::size_of::<SidecarHeader>() == 64);
 const _: () = assert!(core::mem::align_of::<SidecarHeader>() == 64);
 
-/// Identifies one of the 14 `1 B/seq` Structure-of-Arrays (`SoA`) biophysical columns in `PVAULT20` (`INV-P2-SOA-SIMD`).
+/// Saturation sentinel (`15`) in bits `0..3` of `topology_q` indicating `tm_helices >= 15` (`INV-TOPOLOGY-2B-SENTINEL-1`).
+pub const TOPOLOGY_TM_SENTINEL: u8 = 0x0F;
+
+/// Saturation sentinel (`7`) in bits `4..6` of `topology_q` indicating `coiled_coils >= 7` (`INV-TOPOLOGY-2B-SENTINEL-1`).
+pub const TOPOLOGY_CC_SENTINEL: u8 = 0x07;
+
+/// Saturation sentinel (`255`) for `longest_idr` indicating `longest_idr >= 255` (`INV-TOPOLOGY-2B-SENTINEL-1`).
+pub const TOPOLOGY_IDR_SENTINEL: u8 = u8::MAX;
+
+/// Packs `(tm_helices, coiled_coils, has_signal_peptide)` into a single `topology_q: u8` byte with
+/// saturation sentinels (`15` for `tm_helices >= 15`, `7` for `coiled_coils >= 7`, bit 7 for `has_signal_peptide`,
+/// `INV-TOPOLOGY-2B-SENTINEL-1`).
+#[inline]
+#[must_use]
+pub const fn pack_topology_q(tm_helices: u8, coiled_coils: u8, has_signal_peptide: bool) -> u8 {
+    let tm = if tm_helices > TOPOLOGY_TM_SENTINEL {
+        TOPOLOGY_TM_SENTINEL
+    } else {
+        tm_helices
+    };
+    let cc = if coiled_coils > TOPOLOGY_CC_SENTINEL {
+        TOPOLOGY_CC_SENTINEL
+    } else {
+        coiled_coils
+    };
+    let sp = if has_signal_peptide { 0x80 } else { 0 };
+    tm | (cc << 4) | sp
+}
+
+/// Extracts the quantized `tm_helices` bin (`0..=14` exact, `15` = saturation sentinel `>= 15`) from `topology_q`.
+#[inline]
+#[must_use]
+pub const fn unpack_topology_tm(topology_q: u8) -> u8 {
+    topology_q & 0x0F
+}
+
+/// Extracts the quantized `coiled_coils` bin (`0..=6` exact, `7` = saturation sentinel `>= 7`) from `topology_q`.
+#[inline]
+#[must_use]
+pub const fn unpack_topology_cc(topology_q: u8) -> u8 {
+    (topology_q >> 4) & 0x07
+}
+
+/// Extracts the `has_signal_peptide` boolean flag (`bit 7`) from `topology_q`.
+#[inline]
+#[must_use]
+pub const fn unpack_topology_sp(topology_q: u8) -> bool {
+    (topology_q & 0x80) != 0
+}
+
+/// Component-wise minimum across the three independent bit-fields `(tm_helices, coiled_coils, has_signal_peptide)`
+/// inside `topology_q` (`INV-TOPOLOGY-ZONE-COMPONENT-MONOTONIC-3`).
+#[inline]
+#[must_use]
+pub const fn topology_component_min(a: u8, b: u8) -> u8 {
+    let tm_a = a & 0x0F;
+    let tm_b = b & 0x0F;
+    let min_tm = if tm_a < tm_b { tm_a } else { tm_b };
+    let cc_a = a & 0x70;
+    let cc_b = b & 0x70;
+    let min_cc = if cc_a < cc_b { cc_a } else { cc_b };
+    let min_sp = (a & 0x80) & (b & 0x80);
+    min_tm | min_cc | min_sp
+}
+
+/// Component-wise maximum across the three independent bit-fields `(tm_helices, coiled_coils, has_signal_peptide)`
+/// inside `topology_q` (`INV-TOPOLOGY-ZONE-COMPONENT-MONOTONIC-3`).
+#[inline]
+#[must_use]
+pub const fn topology_component_max(a: u8, b: u8) -> u8 {
+    let tm_a = a & 0x0F;
+    let tm_b = b & 0x0F;
+    let max_tm = if tm_a > tm_b { tm_a } else { tm_b };
+    let cc_a = a & 0x70;
+    let cc_b = b & 0x70;
+    let max_cc = if cc_a > cc_b { cc_a } else { cc_b };
+    let max_sp = (a & 0x80) | (b & 0x80);
+    max_tm | max_cc | max_sp
+}
+
+/// Identifies one of the 16 `1 B/seq` Structure-of-Arrays (`SoA`) biophysical columns in `PVAULT20` (`INV-P2-SOA-SIMD`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BiophysicsColumnId {
@@ -560,12 +640,14 @@ pub enum BiophysicsColumnId {
     Uv280Extinction = 10,
     MaxHydropathyWindow19 = 11,
     CysPct = 12,
-    MeanResidueMass = 13,
+    Topology = 13,
+    LongestIdr = 14,
+    MeanResidueMass = 15,
 }
 
 impl BiophysicsColumnId {
-    pub const COUNT: usize = 14;
-    pub const ALL: [Self; 14] = [
+    pub const COUNT: usize = 16;
+    pub const ALL: [Self; 16] = [
         Self::IsoelectricPoint,
         Self::Gravy,
         Self::NetChargePh74,
@@ -579,6 +661,8 @@ impl BiophysicsColumnId {
         Self::Uv280Extinction,
         Self::MaxHydropathyWindow19,
         Self::CysPct,
+        Self::Topology,
+        Self::LongestIdr,
         Self::MeanResidueMass,
     ];
 
@@ -626,6 +710,8 @@ impl BiophysicsColumnId {
             | Self::ProCount
             | Self::TrpTyrCount
             | Self::Uv280Extinction
+            | Self::Topology
+            | Self::LongestIdr
             | Self::MeanResidueMass => (0, 255),
         }
     }
@@ -652,6 +738,8 @@ impl BiophysicsColumnId {
             | Self::ProCount
             | Self::TrpTyrCount
             | Self::Uv280Extinction
+            | Self::Topology
+            | Self::LongestIdr
             | Self::MeanResidueMass => (0, 255),
         }
     }
@@ -723,7 +811,7 @@ pub struct RawBiophysColumnDesc {
 const _: () = assert!(core::mem::size_of::<RawBiophysColumnDesc>() == 16);
 const _: () = assert!(core::mem::align_of::<RawBiophysColumnDesc>() == 8);
 
-/// 256-byte (`4 CPU cache lines`) header at the start of `SectionKind::BiophysIndex` in `PVAULT20`.
+/// 320-byte (`5 CPU cache lines`) header at the start of `SectionKind::BiophysIndex` in `PVAULT20`.
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSoaBiophysHeader {
@@ -732,9 +820,10 @@ pub struct RawSoaBiophysHeader {
     pub num_multi_clusters: u64,
     pub zones_offset: u64,
     pub columns: [RawBiophysColumnDesc; BiophysicsColumnId::COUNT],
+    pub reserved: [u8; 32],
 }
 
-const _: () = assert!(core::mem::size_of::<RawSoaBiophysHeader>() == 256);
+const _: () = assert!(core::mem::size_of::<RawSoaBiophysHeader>() == 320);
 const _: () = assert!(core::mem::align_of::<RawSoaBiophysHeader>() == 64);
 
 /// Pfam Representative Proteome / Seed tier bitmask flags stored in `dom.pdom` (`INV-P2-PFAM-TIERS`).
@@ -822,9 +911,9 @@ pub struct RawDomSidecarDirectory {
 const _: () = assert!(core::mem::size_of::<RawDomSidecarDirectory>() == 128);
 const _: () = assert!(core::mem::align_of::<RawDomSidecarDirectory>() == 64);
 
-/// Number of `u8` zone columns (`0..=12`: `IsoelectricPoint` through `CysPct`) stored as planar
+/// Number of `u8` zone columns (`0..=14`: `IsoelectricPoint` through `LongestIdr`) stored as planar
 /// `[u8; align_up(num_multi_clusters, 64)]` min/max arrays in `SectionKind::BiophysIndex` (`INV-ZONE-PLANAR-SOA`).
-pub const BIOPHYS_ZONE_U8_COLUMN_COUNT: usize = 13;
+pub const BIOPHYS_ZONE_U8_COLUMN_COUNT: usize = 15;
 
 /// 64-byte cache-line alignment boundary for planar `SoA` columns and zone arrays inside `SectionKind::BiophysIndex`.
 pub const BIOPHYS_ZONES_ALIGN: usize = 64;
@@ -846,7 +935,7 @@ pub const fn aligned_zone_mw_byte_len(num_multi_clusters: usize) -> usize {
 }
 
 /// Computes the 64-byte aligned byte offset where planar multi-member cluster zones begin inside
-/// `SectionKind::BiophysIndex` (`RawSoaBiophysHeader` + `13 * pad64(num_seqs)` + `pad64(num_seqs - multi_member_seq_end)`,
+/// `SectionKind::BiophysIndex` (`RawSoaBiophysHeader` + `15 * pad64(num_seqs)` + `pad64(num_seqs - multi_member_seq_end)`,
 /// `INV-SOA-COL13-SINGLETON`).
 #[inline]
 #[must_use]
@@ -858,7 +947,7 @@ pub const fn soa_biophys_zones_offset(num_seqs: usize, multi_member_seq_end: usi
 }
 
 /// Computes the exact byte length of the planar multi-member cluster zone tables in `SectionKind::BiophysIndex`
-/// (`13` `zone_min_cols` + `13` `zone_max_cols` + `zone_min_mw` + `zone_max_mw` + `cluster_mean_res_mass_q`,
+/// (`15` `zone_min_cols` + `15` `zone_max_cols` + `zone_min_mw` + `zone_max_mw` + `cluster_mean_res_mass_q`,
 /// `INV-ZONE-PLANAR-SOA`). Returns `0` when `num_multi_clusters == 0`.
 #[inline]
 #[must_use]
@@ -873,17 +962,17 @@ pub const fn soa_biophys_zones_byte_len(num_multi_clusters: usize) -> usize {
 }
 
 /// 64-byte cache-line-aligned on-disk wrapper around [`crate::column_stats::VaultColumnStats`]
-/// (`23,168 B = 362 * 64 B`, `INV-EXACT-INGEST-COLUMN-STATS`), persisted at the tail of
+/// (`26,240 B = 410 * 64 B`, `INV-EXACT-INGEST-COLUMN-STATS`), persisted at the tail of
 /// `SectionKind::BiophysIndex` so `VaultReader::open` and `VaultReader::column_stats` execute a
 /// `0 ns` zero-copy `bytemuck::try_from_bytes` cast.
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawVaultColumnStats {
     pub stats: crate::column_stats::VaultColumnStats,
-    pub reserved: [u8; 38],
+    pub reserved: [u8; 26],
 }
 
-const _: () = assert!(core::mem::size_of::<RawVaultColumnStats>() == 23_168);
+const _: () = assert!(core::mem::size_of::<RawVaultColumnStats>() == 26_240);
 const _: () = assert!(core::mem::size_of::<RawVaultColumnStats>().is_multiple_of(64));
 const _: () = assert!(core::mem::align_of::<RawVaultColumnStats>() == 64);
 
@@ -896,7 +985,7 @@ impl Default for RawVaultColumnStats {
 impl RawVaultColumnStats {
     pub const EMPTY: Self = Self {
         stats: crate::column_stats::VaultColumnStats::EMPTY,
-        reserved: [0; 38],
+        reserved: [0; 26],
     };
 
     #[inline]
@@ -904,7 +993,7 @@ impl RawVaultColumnStats {
     pub const fn from_stats(stats: crate::column_stats::VaultColumnStats) -> Self {
         Self {
             stats,
-            reserved: [0; 38],
+            reserved: [0; 26],
         }
     }
 }
@@ -935,11 +1024,11 @@ pub const fn expected_soa_biophys_index_byte_len(
         + core::mem::size_of::<RawVaultColumnStats>()
 }
 
-/// Section 6 Prefix: Compact Precalculated Per-Sequence Biophysics Record (12 bytes, `#[repr(C)]`, `align(1)`).
+/// Section 6 Prefix: Compact Precalculated Per-Sequence Biophysics Record (14 bytes, `#[repr(C)]`, `align(1)`).
 ///
-/// Stores 12 quantized/counted 1D biophysical metrics per sequence in `SeqId` order (`0..num_seqs`).
+/// Stores 14 quantized/counted 1D biophysical and construct topology metrics per sequence in `SeqId` order (`0..num_seqs`).
 /// Combined with `RawSeqEntry.seq_len` and `ClusterBiophysZone.mean_res_mass_q`, enables exact
-/// $O(1)$ evaluation of all 14 biophysical metrics without rANS delta decompression.
+/// $O(1)$ evaluation of all biophysical & topology metrics without rANS delta decompression.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSeqBiophys {
@@ -967,13 +1056,19 @@ pub struct RawSeqBiophys {
     pub a280_q: u8,
     /// Peak 19-residue sliding-window Kyte-Doolittle hydropathy `round(max_hydro_19 * 25.0)` clamped to `-127..=127` with sign preservation (`0.04` steps).
     pub max_hydro_19_q: i8,
+    /// Bit-packed construct topology byte (`bits 0..3`: `tm_helices` `0..=14` with `15` sentinel;
+    /// `bits 4..6`: `coiled_coils` `0..=6` with `7` sentinel; `bit 7`: `has_signal_peptide`, `INV-TOPOLOGY-2B-SENTINEL-1`).
+    pub topology_q: u8,
+    /// Longest contiguous Wootton-Federhen `SEG` 20-residue disordered / low-complexity run length
+    /// (`0..=254` exact, `255` saturation sentinel `>= 255 aa`, `INV-TOPOLOGY-2B-SENTINEL-1`).
+    pub longest_idr: u8,
 }
 
-const _: () = assert!(core::mem::size_of::<RawSeqBiophys>() == 12);
+const _: () = assert!(core::mem::size_of::<RawSeqBiophys>() == 14);
 const _: () = assert!(core::mem::align_of::<RawSeqBiophys>() == 1);
 
 impl RawSeqBiophys {
-    /// Returns the element-wise minimum of `self` and `other`.
+    /// Returns the element-wise minimum of `self` and `other` (with component-wise bit-field minimum on `topology_q`).
     #[inline]
     #[must_use]
     pub fn min_elem(self, other: Self) -> Self {
@@ -990,10 +1085,12 @@ impl RawSeqBiophys {
             fcr_q: self.fcr_q.min(other.fcr_q),
             a280_q: self.a280_q.min(other.a280_q),
             max_hydro_19_q: self.max_hydro_19_q.min(other.max_hydro_19_q),
+            topology_q: topology_component_min(self.topology_q, other.topology_q),
+            longest_idr: self.longest_idr.min(other.longest_idr),
         }
     }
 
-    /// Returns the element-wise maximum of `self` and `other`.
+    /// Returns the element-wise maximum of `self` and `other` (with component-wise bit-field maximum on `topology_q`).
     #[inline]
     #[must_use]
     pub fn max_elem(self, other: Self) -> Self {
@@ -1010,21 +1107,23 @@ impl RawSeqBiophys {
             fcr_q: self.fcr_q.max(other.fcr_q),
             a280_q: self.a280_q.max(other.a280_q),
             max_hydro_19_q: self.max_hydro_19_q.max(other.max_hydro_19_q),
+            topology_q: topology_component_max(self.topology_q, other.topology_q),
+            longest_idr: self.longest_idr.max(other.longest_idr),
         }
     }
 }
 
 /// In-memory Cluster `[min, max]` Biophysics Envelope (`INV-ZONE-PLANAR-SOA`).
 ///
-/// Stores the inclusive `[min, max]` envelope across all members of a cluster for all 13 `u8`
-/// columns (`0..=12`, biased `u8` for signed columns `Gravy`, `NetChargePh74`, `MaxHydropathyWindow19`),
-/// `min_mw_deca_da` / `max_mw_deca_da`, and `mean_res_mass_q`. Serialized into planar 64-byte-aligned
-/// columns in `SectionKind::BiophysIndex`.
+/// Stores the inclusive `[min, max]` envelope across all members of a cluster for all 15 `u8`
+/// columns (`0..=14`, biased `u8` for signed columns `Gravy`, `NetChargePh74`, `MaxHydropathyWindow19`,
+/// and component-wise bit-field bounds for `Topology`), `min_mw_deca_da` / `max_mw_deca_da`,
+/// and `mean_res_mass_q`. Serialized into planar 64-byte-aligned columns in `SectionKind::BiophysIndex`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClusterBiophysZone {
-    /// Per-column minimum across cluster members for `BiophysicsColumnId` `0..=12` (biased `u8` for signed columns).
+    /// Per-column minimum across cluster members for `BiophysicsColumnId` `0..=14` (biased `u8` for signed columns).
     pub min_cols: [u8; BIOPHYS_ZONE_U8_COLUMN_COUNT],
-    /// Per-column maximum across cluster members for `BiophysicsColumnId` `0..=12` (biased `u8` for signed columns).
+    /// Per-column maximum across cluster members for `BiophysicsColumnId` `0..=14` (biased `u8` for signed columns).
     pub max_cols: [u8; BIOPHYS_ZONE_U8_COLUMN_COUNT],
     /// Minimum quantized molecular weight in deca-Daltons (`10 Da` units) across all cluster members.
     pub min_mw_deca_da: u16,

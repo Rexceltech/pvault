@@ -997,6 +997,20 @@ fn attach_cli_hoisted_suite(
         serde_json::to_value(&suite)?.as_object(),
     ) {
         obj.extend(suite_obj.clone());
+        if let Some(ref res) = base_res {
+            let biophys = pvault_core::biophysics::BiophysicsSummaryDto::from_residues(res);
+            let sp_cleavage_pos = pvault_core::biophysics::signal_peptide_cleavage_pos(res);
+            obj.insert(
+                "construct_topology".to_owned(),
+                serde_json::json!({
+                    "has_signal_peptide": biophys.has_signal_peptide,
+                    "signal_peptide_cleavage_pos": sp_cleavage_pos,
+                    "tm_helices": biophys.tm_helices,
+                    "coiled_coils": biophys.coiled_coils,
+                    "longest_idr": biophys.longest_idr,
+                }),
+            );
+        }
     }
     Ok(())
 }
@@ -1013,6 +1027,16 @@ fn print_evaluate_construct_text(
     );
     if let Some(fit) = val.get("construct_fitness") {
         println!("  Single Construct Fitness: {fit}");
+    }
+    if let Some(topo) = val.get("construct_topology") {
+        println!(
+            "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
+            topo["has_signal_peptide"].as_bool().unwrap_or(false),
+            topo["signal_peptide_cleavage_pos"].as_u64(),
+            topo["tm_helices"].as_u64().unwrap_or(0),
+            topo["coiled_coils"].as_u64().unwrap_or(0),
+            topo["longest_idr"].as_u64().unwrap_or(0),
+        );
     }
     if let Some(lb) = val
         .get("batch_leaderboard")

@@ -510,8 +510,8 @@ pub fn member_cys_pct_q(cys: u8, seq_len: u16) -> u8 {
 }
 
 impl RawSeqBiophys {
-    /// Computes the 12-byte [`RawSeqBiophys`] record from an unpacked `residues` slice in a
-    /// single $O(L)$ linear pass (`INV-BIOPHYS-METRIC-14`).
+    /// Computes the 14-byte [`RawSeqBiophys`] record from an unpacked `residues` slice in a
+    /// linear pass (`INV-BIOPHYS-METRIC-14`, `INV-TOPOLOGY-2B-SENTINEL-1`).
     #[must_use]
     pub fn from_residues(residues: &[Residue]) -> Self {
         let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
@@ -521,6 +521,19 @@ impl RawSeqBiophys {
         let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
         let (gravy, entropy_bits, a280) =
             comp.gravy_entropy_and_a280_with_totals(canon_len, total_len);
+        let sp_end = super::signal_peptide_cleavage_pos(residues).unwrap_or(0);
+        let tm_helices = if max_hydro_19 >= 1.60 {
+            super::count_tm_helices_19(residues)
+        } else {
+            0
+        };
+        let coiled_coils = super::count_coiled_coils_28(residues);
+        let longest_idr_u16 = super::longest_idr_seg20(residues);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped to <= 255 (TOPOLOGY_IDR_SENTINEL) before converting to u8"
+        )]
+        let longest_idr = longest_idr_u16.min(u16::from(crate::types::TOPOLOGY_IDR_SENTINEL)) as u8;
 
         Self {
             pi_q: quantize_pi_q_with_total(&comp, total_len),
@@ -543,12 +556,14 @@ impl RawSeqBiophys {
             ),
             a280_q: quantize_u8_sign_preserving(a280, 50.0, 255),
             max_hydro_19_q: quantize_i8_sign_preserving(max_hydro_19, 25.0),
+            topology_q: crate::types::pack_topology_q(tm_helices, coiled_coils, sp_end > 0),
+            longest_idr,
         }
     }
 }
 
 impl ClusterBiophysZone {
-    /// Extracts the 13 `u8` zone column values (`0..=12`, biased `u8` for signed columns)
+    /// Extracts the 15 `u8` zone column values (`0..=14`, biased `u8` for signed columns)
     /// from a [`RawSeqBiophys`] record and its quantized `cys_pct_q`.
     #[inline]
     #[must_use]
@@ -570,6 +585,8 @@ impl ClusterBiophysZone {
             raw.a280_q,
             i8_to_u8_biased(raw.max_hydro_19_q),
             cys_pct_q,
+            raw.topology_q,
+            raw.longest_idr,
         ]
     }
 

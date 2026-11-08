@@ -227,7 +227,7 @@ mod tests {
 
     #[test]
     fn test_rm95_persisted_zero_copy_column_stats_pvault_and_p3d() -> anyhow::Result<()> {
-        assert_eq!(core::mem::size_of::<RawVaultColumnStats>(), 23_168);
+        assert_eq!(core::mem::size_of::<RawVaultColumnStats>(), 26_240);
         assert_eq!(core::mem::align_of::<RawVaultColumnStats>(), 64);
         assert_eq!(core::mem::size_of::<RawP3dColumnStats>(), 5_184);
         assert_eq!(core::mem::align_of::<RawP3dColumnStats>(), 64);

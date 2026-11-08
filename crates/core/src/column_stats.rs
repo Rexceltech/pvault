@@ -407,9 +407,9 @@ pub struct ColumnDistributionSummaryDto {
 /// Persisted exact or startup-sampled column selectivity histograms (`CDF`) for a 1D `.pvault` sequence vault
 /// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-ZONE-LOW-SELECTIVITY-BYPASS`, `INV-EXACT-INGEST-COLUMN-STATS`).
 ///
-/// Tracks all 14 `SoaBiophysView` sequence columns, the 13 planar multi-member cluster zone
+/// Tracks all 16 `SoaBiophysView` sequence columns, the 15 planar multi-member cluster zone
 /// min/max columns (`zone_min_cdf` / `zone_max_cdf`), plus `seq_len`, `mw_deca`, `cluster_size`,
-/// `pct_id`, and `cov` (`45 * 514 = 23,130 bytes`).
+/// `pct_id`, and `cov` (`51 * 514 = 26,214 bytes`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VaultColumnStats {
@@ -423,7 +423,7 @@ pub struct VaultColumnStats {
     pub cov_cdf: ColumnCdf256,
 }
 
-const _: () = assert!(core::mem::size_of::<VaultColumnStats>() == 23_130);
+const _: () = assert!(core::mem::size_of::<VaultColumnStats>() == 26_214);
 const _: () = assert!(core::mem::align_of::<VaultColumnStats>() == 2);
 
 impl Default for VaultColumnStats {
@@ -452,7 +452,7 @@ impl VaultColumnStats {
     }
 
     /// Estimates the empirical multi-member cluster `NoneMatch + AllMatch` ("decided") rate in
-    /// permille (`0..=1000`) for a 1D `u8` interval predicate `[p_lo, p_hi]` on `col_id` (`0..13`)
+    /// permille (`0..=1000`) for a 1D `u8` interval predicate `[p_lo, p_hi]` on `col_id`
     /// (`INV-ZONE-LOW-SELECTIVITY-BYPASS`).
     ///
     /// Exploits the pointwise monotonicity identity `zone_min[c] <= zone_max[c]`: for any threshold `T`,
@@ -466,6 +466,9 @@ impl VaultColumnStats {
         p_lo: u8,
         p_hi: u8,
     ) -> Option<u16> {
+        if col_id == BiophysicsColumnId::Topology {
+            return None;
+        }
         let col = col_id.as_usize();
         if col >= BIOPHYS_ZONE_U8_COLUMN_COUNT {
             return None;
@@ -519,7 +522,7 @@ impl VaultColumnStats {
     /// (`INV-HIST-SPARKLINE-MCP-BOUND-5`).
     #[must_use]
     pub fn to_distribution_summaries(&self) -> Vec<ColumnDistributionSummaryDto> {
-        let mut out = Vec::with_capacity(1 + SPARKLINE_BIOPHYS_COLUMNS.len());
+        let mut out = Vec::with_capacity(3 + SPARKLINE_BIOPHYS_COLUMNS.len());
         out.extend(ColumnDistributionSummaryDto::from_cdf(
             "length",
             &self.seq_len_cdf,
@@ -531,12 +534,38 @@ impl VaultColumnStats {
                 crate::biophysics::CompiledBiophysPredicate::dequantize_byte_idx(metric, bin)
             }));
         }
+        let topo_cdf = &self.biophys_cdf[BiophysicsColumnId::Topology.as_usize()];
+        if topo_cdf.sample_count() > 0 {
+            let mut tm_hist = [0u16; 256];
+            let mut cc_hist = [0u16; 256];
+            for b in 0u8..=255 {
+                let cnt = topo_cdf.range_count(b, b);
+                if cnt != 0 {
+                    let tm = crate::types::unpack_topology_tm(b) as usize;
+                    let cc = crate::types::unpack_topology_cc(b) as usize;
+                    tm_hist[tm * 16] = tm_hist[tm * 16].saturating_add(cnt);
+                    cc_hist[cc * 32] = cc_hist[cc * 32].saturating_add(cnt);
+                }
+            }
+            let tm_cdf = ColumnCdf256::from_histogram(&tm_hist);
+            let cc_cdf = ColumnCdf256::from_histogram(&cc_hist);
+            out.extend(ColumnDistributionSummaryDto::from_cdf(
+                "tm_helices",
+                &tm_cdf,
+                |bin| f32::from(bin >> 4),
+            ));
+            out.extend(ColumnDistributionSummaryDto::from_cdf(
+                "coiled_coils",
+                &cc_cdf,
+                |bin| f32::from(bin >> 5),
+            ));
+        }
         out
     }
 }
 
 /// Biophysical columns exported as UI slider sparklines (DSL field name, `SoA` column, dequantizer metric).
-const SPARKLINE_BIOPHYS_COLUMNS: [(BiophysicsColumnId, BiophysicsMetric, &str); 13] = [
+const SPARKLINE_BIOPHYS_COLUMNS: [(BiophysicsColumnId, BiophysicsMetric, &str); 14] = [
     (
         BiophysicsColumnId::IsoelectricPoint,
         BiophysicsMetric::IsoelectricPoint,
@@ -597,6 +626,11 @@ const SPARKLINE_BIOPHYS_COLUMNS: [(BiophysicsColumnId, BiophysicsMetric, &str); 
         BiophysicsColumnId::Uv280Extinction,
         BiophysicsMetric::Uv280Extinction,
         "uv280",
+    ),
+    (
+        BiophysicsColumnId::LongestIdr,
+        BiophysicsMetric::LongestIdr,
+        "longest_idr",
     ),
 ];
 

@@ -297,6 +297,8 @@ impl<S: VaultStorage> VaultService<S> {
             || !plan.exact_motif_preds.is_empty()
             || !plan.terminal_biophys_preds.is_empty()
             || !plan.tm_helices_preds.is_empty()
+            || !plan.coiled_coils_preds.is_empty()
+            || !plan.longest_idr_preds.is_empty()
         {
             *precomputed_cluster_count = None;
             let cand = running.as_ref().or(candidates);
@@ -320,6 +322,8 @@ impl<S: VaultStorage> VaultService<S> {
                     motif_preds: &plan.exact_motif_preds,
                     terminal_preds: &plan.terminal_biophys_preds,
                     tm_helices_preds: &plan.tm_helices_preds,
+                    coiled_coils_preds: &plan.coiled_coils_preds,
+                    longest_idr_preds: &plan.longest_idr_preds,
                     scope,
                 },
                 precomputed_cluster_count,

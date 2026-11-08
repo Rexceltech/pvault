@@ -13,16 +13,22 @@ pub mod sort;
 pub mod types;
 
 pub use biophysics::{
-    AaComposition, BiophysicsMetric, BiophysicsSummaryDto, CompiledBiophysPredicate,
+    AaComposition, BiophysicsMetric, BiophysicsSummaryDto, COILED_COIL_28_THRESHOLD,
+    COILED_COIL_WINDOW, CompiledBiophysPredicate, ConstructTopologyMetrics,
     DEFAULT_TERMINAL_WINDOW_LEN, DIWV, GURUPRASAD_DIWV_1990, KYTE_DOOLITTLE_HYDROPATHY,
-    KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS, KYTE_DOOLITTLE_TM_WINDOW, LinearPiPredicate,
-    MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, Q74_ARG, Q74_ASP,
-    Q74_C_TERM, Q74_N_TERM, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind,
-    compute_hydropathy_window_19_profile, count_tm_helices_19, count_tm_helices_19_packed,
+    KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS, KYTE_DOOLITTLE_TM_WINDOW, LUPAS_MTIDK_LOG_ODDS_32,
+    LinearPiPredicate, MAX_TERMINAL_WINDOW_LEN, MIN_SIGNAL_PEPTIDE_SEQ_LEN,
+    MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, Q74_ARG, Q74_ASP, Q74_C_TERM, Q74_N_TERM,
+    SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, TerminalBiophysMetrics,
+    TerminalMetricKind, TerminusKind, TopologyComponentMask, compute_hydropathy_window_19_profile,
+    count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
+    count_tm_helices_19_packed, eval_construct_topology_packed, eval_construct_topology_residues,
     eval_terminal_biophysics_packed, eval_terminal_biophysics_residues,
     eval_terminal_biophysics_subwindow, hydropathy_window_19_at, inferred_len_bounds_for_mw,
-    instability_index_packed_5bit, instability_index_residues, max_hydropathy_window_19,
-    member_cys_pct_q, member_mw_deca_da, quantize_centroid_mean_res_mass, residue_charge_ph74,
+    instability_index_packed_5bit, instability_index_residues, longest_idr_seg20,
+    longest_idr_seg20_packed, max_hydropathy_window_19, member_cys_pct_q, member_mw_deca_da,
+    quantize_centroid_mean_res_mass, residue_charge_ph74, signal_peptide_cleavage_pos,
+    signal_peptide_cleavage_pos_packed,
 };
 
 pub use search::{

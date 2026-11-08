@@ -782,15 +782,13 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
 /// Precomputed 16-byte biophysical equality signature for exact-residue lookup pruning
 /// (`INV-LOOKUP-EXACT-SYNCMER-BIOPHYS-1`).
 ///
-/// Any cluster or member whose quantized 12-byte [`RawSeqBiophys`] or `cys_pct_q` differs from
+/// Any cluster or member whose quantized 14-byte [`RawSeqBiophys`] or `cys_pct_q` differs from
 /// this signature cannot have `decoded == residues` and is skipped without touching `DeltaArena`.
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExactBiophysSignature {
-    pub raw: RawSeqBiophys, // 12 B
-    pub target_len: u16,    // 2 B
-    pub cys_pct_q: u8,      // 1 B
-    pub pad: u8,            // 1 B (explicit zero padding -> 16 B total)
+    pub raw: RawSeqBiophys, // 14 B
+    pub target_len: u16,    // 2 B -> 16 B total
 }
 
 const _: () = assert!(core::mem::size_of::<ExactBiophysSignature>() == 16);
@@ -801,13 +799,13 @@ impl ExactBiophysSignature {
     #[must_use]
     pub(crate) fn from_residues(residues: &[Residue], target_len: u16) -> Self {
         let raw = RawSeqBiophys::from_residues(residues);
-        let cys_pct_q = member_cys_pct_q(raw.cys, target_len);
-        Self {
-            raw,
-            target_len,
-            cys_pct_q,
-            pad: 0,
-        }
+        Self { raw, target_len }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn cys_pct_q(&self) -> u8 {
+        member_cys_pct_q(self.raw.cys, self.target_len)
     }
 
     /// Returns `true` iff every quantized metric in `self` falls inside `zone`'s `[min, max]` envelope.
@@ -815,7 +813,7 @@ impl ExactBiophysSignature {
     #[must_use]
     pub(crate) fn zone_contains(&self, zone: &ClusterBiophysZone) -> bool {
         let mw_deca = member_mw_deca_da(self.target_len, zone.mean_res_mass_q);
-        let raw_cols = ClusterBiophysZone::extract_u8_cols(&self.raw, self.cys_pct_q);
+        let raw_cols = ClusterBiophysZone::extract_u8_cols(&self.raw, self.cys_pct_q());
         raw_cols
             .into_iter()
             .enumerate()
@@ -828,7 +826,7 @@ impl ExactBiophysSignature {
     #[must_use]
     pub(crate) fn matches_soa_member(&self, soa: &SoaBiophysView<'_>, seq_idx: usize) -> bool {
         seq_idx < soa.num_seqs()
-            && soa.cys_pct_q(seq_idx) == self.cys_pct_q
+            && soa.cys_pct_q(seq_idx) == self.cys_pct_q()
             && soa.raw_seq_biophys(seq_idx) == self.raw
     }
 }

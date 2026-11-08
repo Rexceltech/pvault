@@ -16,7 +16,10 @@ mod sort;
 
 use bytes::Bytes;
 use pvault_core::biophysics::BiophysicsSummaryDto;
-use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId, TaxId};
+use pvault_core::types::{
+    ClusterId, LengthBucket, Residue, SeqId, TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL,
+    TOPOLOGY_TM_SENTINEL, TaxId,
+};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -61,37 +64,20 @@ impl FilterExpr {
         }
     }
 
-    /// Returns `true` if this expression contains a `FieldPredicate::PrositeMotif`,
-    /// `FieldPredicate::TerminalBiophysics`, or `FieldPredicate::TmHelices` node, used to order
-    /// `Biophysics1d` Pod scans ahead of `CentroidArena`/`DeltaArena` sequence evaluation within `FilterExpr::Or`.
+    /// Returns `true` if this expression contains a `FieldPredicate::PrositeMotif` or
+    /// `FieldPredicate::TerminalBiophysics` node, used to order `Biophysics1d` Pod scans ahead of
+    /// `CentroidArena`/`DeltaArena` sequence evaluation within `FilterExpr::Or`.
     #[must_use]
     pub fn contains_prosite_motif(&self) -> bool {
         match self {
             Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => false,
             Self::Pred(p) => matches!(
                 p,
-                FieldPredicate::PrositeMotif { .. }
-                    | FieldPredicate::TerminalBiophysics(_)
-                    | FieldPredicate::TmHelices(_)
+                FieldPredicate::PrositeMotif { .. } | FieldPredicate::TerminalBiophysics(_)
             ),
             Self::ClustersOf(inner) | Self::Not(inner) => inner.contains_prosite_motif(),
             Self::And(children) | Self::Or(children) => {
                 children.iter().any(Self::contains_prosite_motif)
-            }
-        }
-    }
-
-    /// Returns `true` if this expression references [`FieldPredicate::TmHelices`], in which case
-    /// Phase 2 page materialization upgrades `FilterBiophysicsMode` to `ExactResidueDecode` so
-    /// multi-helix (`>= 2`) counts are populated accurately on returned page records.
-    #[must_use]
-    pub fn references_tm_helices(&self) -> bool {
-        match self {
-            Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => false,
-            Self::Pred(p) => matches!(p, FieldPredicate::TmHelices(_)),
-            Self::ClustersOf(inner) | Self::Not(inner) => inner.references_tm_helices(),
-            Self::And(children) | Self::Or(children) => {
-                children.iter().any(Self::references_tm_helices)
             }
         }
     }
@@ -696,12 +682,9 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn materialize_filter_page_with_expr(
         &self,
         bitmap: &RoaringBitmap,
-        mut page: FilterPageRequest,
+        page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-        if filter_expr.is_some_and(FilterExpr::references_tm_helices) {
-            page.projection.biophysics = super::ast::FilterBiophysicsMode::ExactResidueDecode;
-        }
         let selected_raw_ids =
             self.select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)?;
         Ok(self.materialize_filter_page_for_raw_ids(&selected_raw_ids, page))
@@ -739,7 +722,18 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             self.materialize_filter_page_chunk(selected_raw_ids, mode)
         };
-        if page.sort.requires_materialized_refinement() && records.len() > 1 {
+        if (page.sort.requires_materialized_refinement()
+            || matches!(
+                page.sort,
+                FilterSortOrder::LongestIdrAsc
+                    | FilterSortOrder::LongestIdrDesc
+                    | FilterSortOrder::TmHelicesAsc
+                    | FilterSortOrder::TmHelicesDesc
+                    | FilterSortOrder::CoiledCoilsAsc
+                    | FilterSortOrder::CoiledCoilsDesc
+            ))
+            && records.len() > 1
+        {
             records.sort_by(|a, b| page.sort.compare_records(a, b));
         }
         records
@@ -832,7 +826,11 @@ impl<S: VaultStorage> VaultService<S> {
                         raw_id as usize,
                         entry.seq_len,
                         view.clusters().seq_offsets(),
-                    ) {
+                    )
+                    && dto.tm_helices < TOPOLOGY_TM_SENTINEL
+                    && dto.coiled_coils < TOPOLOGY_CC_SENTINEL
+                    && dto.longest_idr < TOPOLOGY_IDR_SENTINEL
+                {
                     dto
                 } else {
                     self.decode_exact_page_record_biophysics(

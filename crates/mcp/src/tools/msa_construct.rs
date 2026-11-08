@@ -502,6 +502,10 @@ impl<S: VaultStorage> McpServer<S> {
             clade_profile,
             &contact_positions,
         )?;
+        let biophys =
+            pvault_core::biophysics::BiophysicsSummaryDto::from_residues(construct_residues);
+        let sp_cleavage_pos =
+            pvault_core::biophysics::signal_peptide_cleavage_pos(construct_residues);
         Ok(json!({
             "vault": concrete_vname,
             "cluster_id": cluster_id.get(),
@@ -513,6 +517,13 @@ impl<S: VaultStorage> McpServer<S> {
             "violation_count": summary.violation_count,
             "violations": summary.violations,
             "construct_fitness": fitness,
+            "construct_topology": {
+                "has_signal_peptide": biophys.has_signal_peptide,
+                "signal_peptide_cleavage_pos": sp_cleavage_pos,
+                "tm_helices": biophys.tm_helices,
+                "coiled_coils": biophys.coiled_coils,
+                "longest_idr": biophys.longest_idr,
+            },
         }))
     }
 

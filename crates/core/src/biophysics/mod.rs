@@ -295,7 +295,7 @@ pub(super) const Q74_SIDECHAIN_32: [f32; 32] = [
     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
 ];
 
-/// Closed 14-variant ADT identifying a 1D biophysical sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).
+/// Closed 16-variant ADT identifying a 1D biophysical or construct topology sequence property (`size_of::<Option<BiophysicsMetric>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -314,6 +314,8 @@ pub enum BiophysicsMetric {
     Uv280Extinction = 12,
     FractionChargedResidues = 13,
     MaxHydropathyWindow19 = 14,
+    Topology = 15,
+    LongestIdr = 16,
 }
 
 impl BiophysicsMetric {
@@ -322,7 +324,7 @@ impl BiophysicsMetric {
     #[must_use]
     pub const fn eval_priority(self) -> u8 {
         match self {
-            Self::CysCount | Self::ProCount => 1,
+            Self::CysCount | Self::ProCount | Self::Topology | Self::LongestIdr => 1,
             Self::TrpTyrCount => 2,
             Self::CysPct
             | Self::AliphaticIndex
@@ -341,7 +343,7 @@ impl BiophysicsMetric {
 const _: () = assert!(core::mem::size_of::<BiophysicsMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
 
-/// Serializable summary of 15 1D biophysical metrics for a sequence record.
+/// Serializable summary of 18 1D biophysical and construct topology metrics for a sequence record.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BiophysicsSummaryDto {
     pub pi: f32,
@@ -360,21 +362,28 @@ pub struct BiophysicsSummaryDto {
     pub max_hydro_19: f32,
     #[serde(default)]
     pub tm_helices: u8,
+    #[serde(default)]
+    pub has_signal_peptide: bool,
+    #[serde(default)]
+    pub coiled_coils: u8,
+    #[serde(default)]
+    pub longest_idr: u8,
 }
 
 impl BiophysicsSummaryDto {
-    /// Computes all 15 1D biophysical metrics (including the 19-residue sliding-window hydropathy peak
-    /// and non-overlapping transmembrane helix count) from an unpacked `residues` slice.
+    /// Computes all 18 1D biophysical and construct topology metrics (including the 19-residue
+    /// sliding-window hydropathy peak, signal peptide discrimination, mature-chain transmembrane
+    /// helix count, coiled-coil segments, and longest `SEG` disordered tract) from an unpacked `residues` slice.
     #[must_use]
     pub fn from_residues(residues: &[Residue]) -> Self {
         let comp = AaComposition::from_residues(residues);
         let max_h19 = max_hydropathy_window_19(residues);
-        let tm_helices = count_tm_helices_19(residues);
-        comp.to_summary_dto_with_hydro(max_h19, tm_helices)
+        let topo = eval_construct_topology_residues(residues);
+        comp.to_summary_dto_with_topology(max_h19, topo)
     }
 
-    /// Reconstructs all 15 1D biophysical summary metrics in $O(1)$ directly from quantized
-    /// [`RawSeqBiophys`] fields, cluster `mean_res_mass_q`, `cys_pct_q`, and `seq_len`
+    /// Reconstructs all 18 1D biophysical and construct topology summary metrics in $O(1)$ directly
+    /// from quantized [`RawSeqBiophys`] fields, cluster `mean_res_mass_q`, `cys_pct_q`, and `seq_len`
     /// without reading `.pvpack` delta arenas (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
     #[inline]
     #[must_use]
@@ -397,6 +406,9 @@ impl BiophysicsSummaryDto {
         } else {
             0.5 * f32::from(cys_pct_q)
         };
+        let tm_helices = crate::types::unpack_topology_tm(raw.topology_q);
+        let coiled_coils = crate::types::unpack_topology_cc(raw.topology_q);
+        let has_signal_peptide = crate::types::unpack_topology_sp(raw.topology_q);
         Self {
             pi: (200.0 + 5.0 * f32::from(raw.pi_q)).round() / 100.0,
             net_charge_ph74: 0.5 * f32::from(raw.charge_q),
@@ -412,7 +424,10 @@ impl BiophysicsSummaryDto {
             a280: (f32::from(raw.a280_q) * 20.0).round() / 1000.0,
             fcr: (f32::from(raw.fcr_q) * 5.0).round() / 1000.0,
             max_hydro_19: (f32::from(raw.max_hydro_19_q) * 40.0).round() / 1000.0,
-            tm_helices: u8::from(seq_len >= 19 && raw.max_hydro_19_q >= 40),
+            tm_helices,
+            has_signal_peptide,
+            coiled_coils,
+            longest_idr: raw.longest_idr,
         }
     }
 

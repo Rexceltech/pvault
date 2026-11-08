@@ -180,6 +180,18 @@ fn insert_sorted_biophysics_metric(
         FilterSortOrder::A280Desc => {
             obj.insert("a280".to_owned(), json!(rec.biophysics.a280));
         }
+        FilterSortOrder::LongestIdrAsc | FilterSortOrder::LongestIdrDesc => {
+            obj.insert("longest_idr".to_owned(), json!(rec.biophysics.longest_idr));
+        }
+        FilterSortOrder::TmHelicesAsc | FilterSortOrder::TmHelicesDesc => {
+            obj.insert("tm_helices".to_owned(), json!(rec.biophysics.tm_helices));
+        }
+        FilterSortOrder::CoiledCoilsAsc | FilterSortOrder::CoiledCoilsDesc => {
+            obj.insert(
+                "coiled_coils".to_owned(),
+                json!(rec.biophysics.coiled_coils),
+            );
+        }
         FilterSortOrder::PctIdDesc | FilterSortOrder::PctIdAsc => {
             obj.insert(
                 "pct_id_to_centroid".to_owned(),
@@ -306,14 +318,14 @@ pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\tmw_da\tsequence"
+                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
             )?;
             for rec in records {
                 let seq = decode_seq_string(reader, rec.seq_id);
                 let b = &rec.biophysics;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.2}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
                     rec.seq_id,
                     rec.cluster_id,
                     rec.is_centroid,
@@ -340,6 +352,9 @@ pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
                     b.a280,
                     b.max_hydro_19,
                     b.tm_helices,
+                    b.has_signal_peptide,
+                    b.coiled_coils,
+                    b.longest_idr,
                     b.mw_da,
                     seq
                 )?;
@@ -773,13 +788,13 @@ pub(super) fn serialize_wide_lookup_records(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\tmw_da\tsequence"
+                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
             )?;
             for rec in records {
                 let b = &rec.biophysics;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.2}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
                     rec.seq_id,
                     rec.cluster_id,
                     rec.is_centroid,
@@ -806,6 +821,9 @@ pub(super) fn serialize_wide_lookup_records(
                     b.a280,
                     b.max_hydro_19,
                     b.tm_helices,
+                    b.has_signal_peptide,
+                    b.coiled_coils,
+                    b.longest_idr,
                     b.mw_da,
                     rec.sequence
                 )?;

@@ -19,7 +19,7 @@ use pvault_core::types::{
     aligned_cluster_seq_offsets_byte_len, aligned_member_delta_lens_byte_len,
     aligned_member_u8_col_byte_len, aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len,
     expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
-    expected_soa_biophys_index_byte_len, soa_biophys_column_stats_offset,
+    expected_soa_biophys_index_byte_len,
 };
 pub use pvault_core::types::{PVAULT_MAGIC, RawVaultColumnStats};
 
@@ -1353,14 +1353,11 @@ impl<'a> PinnedIndexView<'a> {
         let multi_member_seq_end = header.multi_member_seq_end as usize;
         let expected_bytes =
             expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters, multi_member_seq_end);
-        let legacy_expected_bytes =
-            soa_biophys_column_stats_offset(num_seqs, num_multi_clusters, multi_member_seq_end);
-        if bytes.len() != expected_bytes && bytes.len() != legacy_expected_bytes {
+        if bytes.len() != expected_bytes {
             anyhow::bail!(
-                "Section 6 (SoaBiophysIndex) byte length {} != expected {} (or legacy {}) for {num_seqs} sequences and {num_multi_clusters} multi-member clusters",
+                "Section 6 (SoaBiophysIndex) byte length {} != expected {} for {num_seqs} sequences and {num_multi_clusters} multi-member clusters",
                 bytes.len(),
-                expected_bytes,
-                legacy_expected_bytes
+                expected_bytes
             );
         }
         if bytes.is_empty() {

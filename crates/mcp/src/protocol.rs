@@ -414,7 +414,7 @@ impl FilterMetadataParams {
         };
         FilterSortOrder::parse_str(raw).ok_or_else(|| {
             anyhow::anyhow!(
-                "Invalid sort order '{raw}' for pvault_filter_metadata (expected e.g. 'seq_id_asc', 'len_asc', 'len_desc', 'pct_id_desc', 'cov_desc', 'members_desc', 'gravy_asc'/'soluble', 'gravy_desc'/'hydrophobic', 'pi_asc', 'pi_desc', 'charge_asc', 'charge_desc', 'ai_desc', 'entropy_desc', 'cys_asc', 'mw_asc', 'mw_desc', or 'a280_desc')"
+                "Invalid sort order '{raw}' for pvault_filter_metadata (expected e.g. 'seq_id_asc', 'len_asc', 'len_desc', 'pct_id_desc', 'cov_desc', 'members_desc', 'gravy_asc'/'soluble', 'gravy_desc'/'hydrophobic', 'pi_asc', 'pi_desc', 'charge_asc', 'charge_desc', 'ai_desc', 'entropy_desc', 'cys_asc', 'mw_asc', 'mw_desc', 'a280_desc', 'longest_idr_desc', 'tm_helices_desc', or 'coiled_coils_desc')"
             )
         })
     }

@@ -81,6 +81,12 @@ fn test_all_24_filter_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result
         FilterSortOrder::MwAsc,
         FilterSortOrder::MwDesc,
         FilterSortOrder::A280Desc,
+        FilterSortOrder::LongestIdrAsc,
+        FilterSortOrder::LongestIdrDesc,
+        FilterSortOrder::TmHelicesAsc,
+        FilterSortOrder::TmHelicesDesc,
+        FilterSortOrder::CoiledCoilsAsc,
+        FilterSortOrder::CoiledCoilsDesc,
     ];
 
     let i8_biased = |v: i8| -> u32 { u32::from(v.cast_unsigned() ^ 0x80) };
@@ -122,6 +128,20 @@ fn test_all_24_filter_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result
                 u32::from(!member_mw_deca_da(entry.seq_len, zone.mean_res_mass_q))
             }
             FilterSortOrder::A280Desc => u32::from(!biophys.a280_q),
+            FilterSortOrder::LongestIdrAsc => u32::from(biophys.longest_idr),
+            FilterSortOrder::LongestIdrDesc => u32::from(!biophys.longest_idr),
+            FilterSortOrder::TmHelicesAsc => {
+                u32::from(pvault_core::types::unpack_topology_tm(biophys.topology_q))
+            }
+            FilterSortOrder::TmHelicesDesc => {
+                u32::from(!pvault_core::types::unpack_topology_tm(biophys.topology_q))
+            }
+            FilterSortOrder::CoiledCoilsAsc => {
+                u32::from(pvault_core::types::unpack_topology_cc(biophys.topology_q))
+            }
+            FilterSortOrder::CoiledCoilsDesc => {
+                u32::from(!pvault_core::types::unpack_topology_cc(biophys.topology_q))
+            }
         };
         (u64::from(primary) << 32) | u64::from(raw_id)
     };

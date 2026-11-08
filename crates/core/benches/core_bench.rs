@@ -525,6 +525,7 @@ fn register_zone_benches(
         num_multi_clusters: NUM_CLUSTERS as u64,
         zones_offset: zones_offset as u64,
         columns,
+        reserved: [0; 32],
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 

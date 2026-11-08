@@ -90,7 +90,7 @@ impl SingletonSpool {
     }
 
     fn read_record<R: Read>(reader: &mut R) -> std::io::Result<DeferredSingletonRecord> {
-        let mut hdr = [0u8; 42 + PreDecomposedMemberMeta::WIRE_BYTES];
+        let mut hdr = [0u8; 44 + PreDecomposedMemberMeta::WIRE_BYTES];
         reader.read_exact(&mut hdr)?;
         let centroid_len = u16::from_le_bytes([hdr[0], hdr[1]]);
         let tier_mask = hdr[2];
@@ -100,14 +100,14 @@ impl SingletonSpool {
         let family_hash = u64::from_le_bytes([
             hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
         ]);
-        let biophys: RawSeqBiophys = bytemuck::pod_read_unaligned(&hdr[16..28]);
-        let aa_len = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]) as usize;
-        let sync_count = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]) as usize;
-        let fam_len = u16::from_le_bytes([hdr[36], hdr[37]]) as usize;
-        let acc_len = u16::from_le_bytes([hdr[38], hdr[39]]) as usize;
-        let desc_len = u16::from_le_bytes([hdr[40], hdr[41]]) as usize;
+        let biophys: RawSeqBiophys = bytemuck::pod_read_unaligned(&hdr[16..30]);
+        let aa_len = u32::from_le_bytes([hdr[30], hdr[31], hdr[32], hdr[33]]) as usize;
+        let sync_count = u32::from_le_bytes([hdr[34], hdr[35], hdr[36], hdr[37]]) as usize;
+        let fam_len = u16::from_le_bytes([hdr[38], hdr[39]]) as usize;
+        let acc_len = u16::from_le_bytes([hdr[40], hdr[41]]) as usize;
+        let desc_len = u16::from_le_bytes([hdr[42], hdr[43]]) as usize;
         let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
-        pre_wire.copy_from_slice(&hdr[42..42 + PreDecomposedMemberMeta::WIRE_BYTES]);
+        pre_wire.copy_from_slice(&hdr[44..44 + PreDecomposedMemberMeta::WIRE_BYTES]);
 
         let mut packed_centroid_aa = vec![0u8; aa_len];
         reader.read_exact(&mut packed_centroid_aa)?;

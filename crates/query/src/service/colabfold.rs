@@ -95,7 +95,11 @@ pub struct ChainViabilityDto {
     pub family_name: Option<String>,
     pub neff: f32,
     pub homolog_count: usize,
+    pub has_signal_peptide: bool,
+    pub signal_peptide_cleavage_pos: Option<u8>,
     pub tm_helices: u8,
+    pub coiled_coils: u8,
+    pub longest_idr: u8,
     pub max_hydro_19: f32,
     pub gravy: f32,
     pub cys_count: u16,
@@ -895,8 +899,13 @@ impl<S: VaultStorage> VaultService<S> {
             (raw * 10.0).round() / 10.0
         });
 
-        let (stage1_status, stage1_reasons) =
-            Self::classify_stage1_topology_and_solubility(&bio, &liability_motifs);
+        let signal_peptide_cleavage_pos =
+            pvault_core::biophysics::signal_peptide_cleavage_pos(&chain.residues);
+        let (stage1_status, stage1_reasons) = Self::classify_stage1_topology_and_solubility(
+            &bio,
+            signal_peptide_cleavage_pos,
+            &liability_motifs,
+        );
         let backup_orthologs = top_hit
             .map(|h| self.collect_cluster_backup_orthologs(h, &chain.residues))
             .unwrap_or_default();
@@ -912,7 +921,11 @@ impl<S: VaultStorage> VaultService<S> {
             family_name: annotations.family_name,
             neff,
             homolog_count,
+            has_signal_peptide: bio.has_signal_peptide,
+            signal_peptide_cleavage_pos,
             tm_helices: bio.tm_helices,
+            coiled_coils: bio.coiled_coils,
+            longest_idr: bio.longest_idr,
             max_hydro_19: bio.max_hydro_19,
             gravy: bio.gravy,
             cys_count: bio.cys_count,
@@ -1003,10 +1016,25 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn classify_stage1_topology_and_solubility(
         bio: &BiophysicsSummaryDto,
+        signal_peptide_cleavage_pos: Option<u8>,
         liability_motifs: &[String],
     ) -> (String, Vec<String>) {
         let mut status = "pass";
         let mut notes = Vec::new();
+        if let Some(sp_end) = signal_peptide_cleavage_pos {
+            if status == "pass" {
+                status = "warn";
+            }
+            if bio.tm_helices == 0 {
+                notes.push(format!(
+                    "Cleavable N-terminal signal peptide detected (1..{sp_end}) with 0 mature-chain TM helices; truncate residues 1..{sp_end} for cytosolic expression or use secretory pathway."
+                ));
+            } else {
+                notes.push(format!(
+                    "Cleavable N-terminal signal peptide detected (1..{sp_end})."
+                ));
+            }
+        }
         if bio.tm_helices >= 2 {
             status = "fail";
             notes.push(format!(
@@ -1019,6 +1047,21 @@ impl<S: VaultStorage> VaultService<S> {
                 "1 transmembrane/signal-anchor helix detected (19-aa KD window >= 1.60); verify N-terminal signal peptide vs. single-pass anchor."
                     .to_owned(),
             );
+        }
+        if bio.coiled_coils >= 1 {
+            notes.push(format!(
+                "{} coiled-coil heptad domain(s) detected (28-aa Lupas MTIDK window >= 1.50); verify native oligomerization state or coiled-coil boundaries.",
+                bio.coiled_coils
+            ));
+        }
+        if bio.longest_idr >= 50 {
+            if status == "pass" {
+                status = "warn";
+            }
+            notes.push(format!(
+                "Long low-complexity/disordered segment detected (longest IDR = {} aa >= 50 aa); consider construct truncation for crystallization or cryo-EM.",
+                bio.longest_idr
+            ));
         }
         if bio.gravy > 0.0 {
             if status == "pass" {

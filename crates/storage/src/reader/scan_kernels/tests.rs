@@ -242,6 +242,7 @@ fn zone_coalesce_state_64_seq_window_interleaved_clusters_parity() {
         num_multi_clusters: 0,
         zones_offset: total_len as u64,
         columns,
+        reserved: [0; 32],
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 
@@ -397,6 +398,7 @@ fn build_test_soa_zone_buffer(
         num_multi_clusters: num_clusters as u64,
         zones_offset: zones_offset as u64,
         columns,
+        reserved: [0; 32],
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 

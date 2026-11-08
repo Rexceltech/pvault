@@ -659,6 +659,9 @@ struct AndConjunctionState {
     min_hydro_19_q: i8,
     max_hydro_19_q: i8,
     tm_helices_mask: u128,
+    coiled_coils_mask: u128,
+    has_signal_peptide_val: Option<bool>,
+    longest_idr_iv: DiscreteInterval<u16>,
     max_mw_inferred_len: Option<SeqLenInterval>,
     max_motif_min_len: u16,
     min_motif_max_len: Option<u16>,
@@ -667,6 +670,7 @@ struct AndConjunctionState {
 }
 
 const ALL_TM_HELICES_MASK: u128 = (1u128 << 65) - 1;
+const ALL_COILED_COILS_MASK: u128 = (1u128 << 65) - 1;
 
 impl AndConjunctionState {
     fn new(cap: usize) -> Self {
@@ -698,6 +702,9 @@ impl AndConjunctionState {
             min_hydro_19_q: i8::MIN,
             max_hydro_19_q: i8::MAX,
             tm_helices_mask: ALL_TM_HELICES_MASK,
+            coiled_coils_mask: ALL_COILED_COILS_MASK,
+            has_signal_peptide_val: None,
+            longest_idr_iv: DiscreteInterval::full(0u16, u16::MAX),
             max_mw_inferred_len: None,
             max_motif_min_len: 0,
             min_motif_max_len: None,
@@ -828,37 +835,128 @@ impl AndConjunctionState {
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
+            FieldPredicate::TmHelices(_)
+            | FieldPredicate::HasSignalPeptide(_)
+            | FieldPredicate::CoiledCoils(_)
+            | FieldPredicate::LongestIdr(_)
+            | FieldPredicate::TerminalBiophysics(_) => {
+                return self.absorb_topology_or_terminal_pred(pred, rewrites);
+            }
+            _ => return self.absorb_p3d_or_motif_pred(pred, rewrites),
+        }
+        true
+    }
+
+    fn push_unique_pred(&mut self, pred: FieldPredicate, rewrites: &mut u16) {
+        let wrapped = FilterExpr::Pred(pred);
+        if self.kept_exprs.contains(&wrapped) {
+            bump_rewrite(rewrites);
+        } else {
+            self.kept_exprs.push(wrapped);
+        }
+    }
+
+    fn absorb_u8_count_mask_pred(
+        &mut self,
+        np: &NumericPredicate<u8>,
+        all_mask: u128,
+        is_tm: bool,
+        unit_len: u32,
+        rewrites: &mut u16,
+    ) -> Option<bool> {
+        let mut mask = 0u128;
+        for k in 0..=64u8 {
+            if np.matches_ord(k) {
+                mask |= 1u128 << k;
+            }
+        }
+        if mask == 0 {
+            bump_rewrite(rewrites);
+            return Some(false);
+        }
+        if mask == all_mask {
+            bump_rewrite(rewrites);
+            return Some(true);
+        }
+        let dst = if is_tm {
+            &mut self.tm_helices_mask
+        } else {
+            &mut self.coiled_coils_mask
+        };
+        *dst &= mask;
+        if *dst == 0 {
+            bump_rewrite(rewrites);
+            return Some(false);
+        }
+        let min_k = dst.trailing_zeros();
+        if min_k >= 1 {
+            let req_len = u16::try_from(min_k.saturating_mul(unit_len)).unwrap_or(u16::MAX);
+            self.max_motif_min_len = self.max_motif_min_len.max(req_len);
+        }
+        None
+    }
+
+    fn absorb_topology_or_terminal_pred(
+        &mut self,
+        pred: FieldPredicate,
+        rewrites: &mut u16,
+    ) -> bool {
+        match &pred {
             FieldPredicate::TmHelices(np) => {
-                let mut mask = 0u128;
-                for k in 0..=64u8 {
-                    if np.matches_ord(k) {
-                        mask |= 1u128 << k;
-                    }
+                if let Some(early) =
+                    self.absorb_u8_count_mask_pred(np, ALL_TM_HELICES_MASK, true, 19, rewrites)
+                {
+                    return early;
                 }
-                if mask == 0 {
+                self.push_unique_pred(pred, rewrites);
+            }
+            FieldPredicate::HasSignalPeptide(want) => {
+                if let Some(prev) = self.has_signal_peptide_val {
+                    bump_rewrite(rewrites);
+                    return prev == *want;
+                }
+                self.has_signal_peptide_val = Some(*want);
+                if *want {
+                    self.max_motif_min_len = self.max_motif_min_len.max(35);
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::CoiledCoils(np) => {
+                if let Some(early) =
+                    self.absorb_u8_count_mask_pred(np, ALL_COILED_COILS_MASK, false, 28, rewrites)
+                {
+                    return early;
+                }
+                self.push_unique_pred(pred, rewrites);
+            }
+            FieldPredicate::LongestIdr(np) => {
+                tighten_interval(&mut self.longest_idr_iv, np);
+                if self.longest_idr_iv.is_contradictory() {
                     bump_rewrite(rewrites);
                     return false;
                 }
-                if mask == ALL_TM_HELICES_MASK {
+                let mut matches_all = self.longest_idr_iv.lo == 0
+                    && self.longest_idr_iv.hi == u16::MAX
+                    && self.longest_idr_iv.not_eq.is_empty()
+                    && self.longest_idr_iv.not_between.is_empty();
+                if matches!(
+                    np,
+                    NumericPredicate::InSet {
+                        polarity: PredicatePolarity::Positive,
+                        ..
+                    }
+                ) {
+                    matches_all = false;
+                }
+                if matches_all {
                     bump_rewrite(rewrites);
                     return true;
                 }
-                self.tm_helices_mask &= mask;
-                if self.tm_helices_mask == 0 {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                let min_k = self.tm_helices_mask.trailing_zeros();
-                if min_k >= 1 {
-                    let req_len = u16::try_from(min_k.saturating_mul(19)).unwrap_or(u16::MAX);
+                if self.longest_idr_iv.lo >= 1 {
+                    let req_len = self.longest_idr_iv.lo.max(20);
                     self.max_motif_min_len = self.max_motif_min_len.max(req_len);
                 }
-                let wrapped = FilterExpr::Pred(pred);
-                if self.kept_exprs.contains(&wrapped) {
-                    bump_rewrite(rewrites);
-                } else {
-                    self.kept_exprs.push(wrapped);
-                }
+                self.push_unique_pred(pred, rewrites);
             }
             FieldPredicate::TerminalBiophysics(tp) => {
                 let (dom_min, dom_max) = match tp.metric {
@@ -874,14 +972,9 @@ impl AndConjunctionState {
                     bump_rewrite(rewrites);
                     return false;
                 }
-                let wrapped = FilterExpr::Pred(pred);
-                if self.kept_exprs.contains(&wrapped) {
-                    bump_rewrite(rewrites);
-                } else {
-                    self.kept_exprs.push(wrapped);
-                }
+                self.push_unique_pred(pred, rewrites);
             }
-            _ => return self.absorb_p3d_or_motif_pred(pred, rewrites),
+            _ => unreachable!("absorb_topology_or_terminal_pred called on non-topology predicate"),
         }
         true
     }
@@ -1085,7 +1178,9 @@ impl AndConjunctionState {
                     check_f32_domain_bounds(np, 0.0, 12_500_000.0)
                 }
             }
-            BiophysicsMetric::NetChargePh74 => DomainVerdict::Keep,
+            BiophysicsMetric::NetChargePh74
+            | BiophysicsMetric::Topology
+            | BiophysicsMetric::LongestIdr => DomainVerdict::Keep,
             BiophysicsMetric::Uv280Extinction => {
                 if let Some(max_q) = compiled.max_active_u8_bin() {
                     self.max_a280_q = self.max_a280_q.min(max_q);
@@ -1217,7 +1312,10 @@ impl AndConjunctionState {
         let min_tm_k = self.tm_helices_mask.trailing_zeros();
         if min_tm_k >= 1 {
             self.min_hydro_19_q = self.min_hydro_19_q.max(40);
-        } else if self.tm_helices_mask == 1 && self.seq_len_iv.lo >= 19 {
+        } else if self.tm_helices_mask == 1
+            && self.seq_len_iv.lo >= 19
+            && (self.has_signal_peptide_val == Some(false) || self.seq_len_iv.hi < 35)
+        {
             self.max_hydro_19_q = self.max_hydro_19_q.min(39);
         }
         if self.min_hydro_19_q > self.max_hydro_19_q {

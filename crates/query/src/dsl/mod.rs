@@ -55,7 +55,7 @@ mod tests {
 
     #[test]
     fn test_dsl_parser_all_57_canonical_fields() {
-        assert_eq!(CanonicalFilterField::ALL.len(), 58);
+        assert_eq!(CanonicalFilterField::ALL.len(), 61);
         for &field in CanonicalFilterField::ALL {
             assert_eq!(CanonicalFilterField::parse_str(field.as_str()), Some(field));
             assert_eq!(
@@ -122,6 +122,11 @@ mod tests {
             "max_hydro_19 >= 1.6",
             "tm_helices = 0",
             "tm_helices >= 2",
+            "has_signal_peptide = false",
+            "coiled_coils = 0",
+            "coiled_coils >= 1",
+            "longest_idr <= 30",
+            "longest_idr >= 50",
             "motif = 'C-x(2,4)-C-x(3)-[LIVMFYWC]-x(8)-H-x(3,5)-H'",
             "motif != 'N-x-[ST]'",
             "motif CONTAINS '[AC]-x-V-x(4)-{ED}'",
@@ -242,6 +247,11 @@ mod tests {
             "conf_rmsd >= 1.5",
             "constellation = 'H-D-S:3.0..11.0'",
             "catalytic_triad = 'H-D-S:3.0..11.0'",
+            "signal_peptide = true",
+            "sp = true",
+            "coiled_coil = 0",
+            "idr <= 30",
+            "disorder <= 30",
         ];
         for legacy in removed_aliases {
             assert!(
@@ -700,10 +710,27 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
             vec![0, 1]
         );
 
-        let opt_contra_len = optimize_filter_expr(
+        // Under mature-chain TM scanning (`RM-112`), `tm_helices = 0 AND max_hydro_19 >= 2.0` is
+        // satisfiable when a signal peptide (`len >= 35`, `has_signal_peptide = true`) accounts for
+        // the hydrophobic window, but contradictory when `has_signal_peptide = false` or `len < 35`.
+        let opt_secreted_possible = optimize_filter_expr(
             &FilterExpr::parse("len >= 19 AND tm_helices = 0 AND max_hydro_19 >= 2.0").unwrap(),
         );
-        assert!(opt_contra_len.short_circuited_empty);
+        assert!(!opt_secreted_possible.short_circuited_empty);
+
+        let opt_contra_no_sp = optimize_filter_expr(
+            &FilterExpr::parse(
+                "len >= 19 AND has_signal_peptide = false AND tm_helices = 0 AND max_hydro_19 >= 2.0",
+            )
+            .unwrap(),
+        );
+        assert!(opt_contra_no_sp.short_circuited_empty);
+
+        let opt_contra_short_len = optimize_filter_expr(
+            &FilterExpr::parse("len BETWEEN 19 AND 34 AND tm_helices = 0 AND max_hydro_19 >= 2.0")
+                .unwrap(),
+        );
+        assert!(opt_contra_short_len.short_circuited_empty);
 
         let opt_contra_multi =
             optimize_filter_expr(&FilterExpr::parse("tm_helices = 1 AND tm_helices = 2").unwrap());
@@ -851,5 +878,102 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
         );
         assert_eq!(eval_id("family ^= 'UniRef100_P00003'"), vec![6, 7]);
         assert_eq!(eval_id("family ~= 'P00004'"), vec![8, 9]);
+    }
+
+    #[test]
+    fn test_rm112_construct_topology_columns_sort_and_sentinel_fallback() {
+        use crate::dsl::optimizer::optimize_filter_expr;
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        // Seq 0: Secreted protein with signal peptide ("MKK" + 14*'L' + "AQA" + 30*"ACDEFGHIKLMNPQRSTVWY") -> has_sp = true, tm = 0
+        let sp_seq = format!(
+            "MKK{}AQA{}",
+            "L".repeat(14),
+            "ACDEFGHIKLMNPQRSTVWY".repeat(2)
+        );
+        // Seq 1: Coiled-coil GCN4-like 42-aa heptad repeat -> cc >= 1, tm = 0, has_sp = false
+        let cc_seq = "LEQKVEELLSKNYHLENEVARLKKLVGERLEQKVEELLSKNY";
+        // Seq 2: Long IDR (260 'S' residues -> longest_idr = 260, saturating u8 sentinel 255 in SoA)
+        let idr260_seq = "S".repeat(260);
+        // Seq 3: Moderate IDR (40 'G' residues + 20 canonical -> longest_idr = 40)
+        let idr40_seq = format!("{}ACDEFGHIKLMNPQRSTVWY", "G".repeat(40));
+
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID Topo0\n#=GF AC PF91001.1\nSECRETED_1/1-{} {sp_seq}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID Topo1\n#=GF AC PF91002.1\nCOILED_1/1-{} {cc_seq}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID Topo2\n#=GF AC PF91003.1\nIDR260_1/1-260 {idr260_seq}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID Topo3\n#=GF AC PF91004.1\nIDR40_1/1-60 {idr40_seq}\n//\n",
+            sp_seq.len(),
+            cc_seq.len(),
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+        let vault_path = tmp.path().join("rm112_topology.pvault");
+        writer.finish(&vault_path).unwrap();
+        let reader =
+            Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+        let svc = crate::service::VaultService::new(reader);
+
+        let eval = |q: &str| -> Vec<u32> {
+            let parsed = FilterExpr::parse(q).unwrap();
+            let opt = optimize_filter_expr(&parsed);
+            svc.evaluate_filter_expr(&opt.expr)
+                .unwrap()
+                .iter()
+                .collect()
+        };
+
+        assert_eq!(eval("has_signal_peptide = true"), vec![0]);
+        assert_eq!(
+            eval("has_signal_peptide = true AND tm_helices = 0"),
+            vec![0]
+        );
+        assert_eq!(eval("coiled_coils >= 1"), vec![1]);
+        assert_eq!(eval("longest_idr >= 30"), vec![2, 3]);
+        // Sentinel-splitting query (> 254): Seq 2 has longest_idr = 260 (SoA sentinel 255 -> exact Pass 3A unpack)
+        assert_eq!(eval("longest_idr >= 258"), vec![2]);
+        assert_eq!(eval("longest_idr >= 265"), Vec::<u32>::new());
+
+        // Verify sorting by longest_idr_desc, tm_helices_desc, coiled_coils_desc
+        let spec_idr = crate::service::MetadataFilterSpec::parse_where(Some("len >= 1"))
+            .unwrap()
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(10))
+                    .with_sort(FilterSortOrder::LongestIdrDesc),
+            );
+        let rep_idr = svc.filter_metadata_with_summary(&spec_idr).unwrap();
+        assert_eq!(rep_idr.summary.records[0].seq_id, 2);
+        assert_eq!(rep_idr.summary.records[0].biophysics.longest_idr, 255);
+        assert!(
+            rep_idr
+                .summary
+                .records
+                .iter()
+                .any(|r| r.seq_id == 0 && r.biophysics.has_signal_peptide)
+        );
+        assert!(
+            rep_idr
+                .summary
+                .records
+                .iter()
+                .any(|r| r.seq_id == 1 && r.biophysics.coiled_coils >= 1)
+        );
+
+        let spec_cc = crate::service::MetadataFilterSpec::parse_where(Some("len >= 1"))
+            .unwrap()
+            .with_page(
+                FilterPageRequest::new_interactive(0, Some(10))
+                    .with_sort(FilterSortOrder::CoiledCoilsDesc),
+            );
+        let rep_cc = svc.filter_metadata_with_summary(&spec_cc).unwrap();
+        assert_eq!(rep_cc.summary.records[0].seq_id, 1);
     }
 }

@@ -405,6 +405,8 @@ fn test_cluster_biophys_zone_bounds_and_contains_member() {
         fcr_q: 27,
         a280_q: 54,
         max_hydro_19_q: -9,
+        topology_q: crate::types::pack_topology_q(1, 0, false),
+        longest_idr: 20,
     };
     let max_raw = RawSeqBiophys {
         pi_q: 211,
@@ -419,6 +421,8 @@ fn test_cluster_biophys_zone_bounds_and_contains_member() {
         fcr_q: 110,
         a280_q: 180,
         max_hydro_19_q: 72,
+        topology_q: crate::types::pack_topology_q(3, 2, true),
+        longest_idr: 45,
     };
     let zone = ClusterBiophysZone::from_bounds(&min_raw, &max_raw, 7, 43, 1200, 4800, 105);
     assert_eq!(
@@ -439,6 +443,16 @@ fn test_cluster_biophys_zone_bounds_and_contains_member() {
     );
     assert_eq!(zone.min_cols[BiophysicsColumnId::CysPct.as_usize()], 7);
     assert_eq!(zone.max_cols[BiophysicsColumnId::CysPct.as_usize()], 43);
+    assert_eq!(
+        zone.min_cols[BiophysicsColumnId::Topology.as_usize()],
+        crate::types::pack_topology_q(1, 0, false)
+    );
+    assert_eq!(
+        zone.max_cols[BiophysicsColumnId::Topology.as_usize()],
+        crate::types::pack_topology_q(3, 2, true)
+    );
+    assert_eq!(zone.min_cols[BiophysicsColumnId::LongestIdr.as_usize()], 20);
+    assert_eq!(zone.max_cols[BiophysicsColumnId::LongestIdr.as_usize()], 45);
 }
 
 #[test]
@@ -464,6 +478,7 @@ fn test_soa_biophys_evaluate_chunk64_masked_parity() {
         num_multi_clusters: 0,
         zones_offset: total_len as u64,
         columns,
+        reserved: [0; 32],
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 
@@ -678,4 +693,85 @@ fn test_count_tm_helices_19_residues_and_packed_parity() {
     assert_eq!(count_tm_helices_19_packed(&multi_packed, multi_tm.len()), 3);
     let multi_dto = BiophysicsSummaryDto::from_residues(&multi_tm);
     assert_eq!(multi_dto.tm_helices, 3);
+}
+
+#[test]
+fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
+    use crate::packed::pack_residues_5bit;
+
+    // 1. Signal peptide followed by soluble mature chain:
+    // N-region: MKK, H-region: LLLLLLLLLLLL (12 aa), C-region with AXA cleavage motif at pos 18..21,
+    // followed by 30 soluble residues -> has_signal_peptide = true, mature tm_helices = 0!
+    let sp_soluble = parse_seq("MKKLLLLLLLLLLLLSSAXADDDDDKKKKKEEEEERRRRRQQQQQNNNNN");
+    assert!(sp_soluble.len() >= 35);
+    let sp_packed = pack_residues_5bit(&sp_soluble);
+    let cleav_res = signal_peptide_cleavage_pos(&sp_soluble);
+    let cleav_pck = signal_peptide_cleavage_pos_packed(&sp_packed, sp_soluble.len());
+    assert!(cleav_res.is_some(), "expected signal peptide cleavage site");
+    assert_eq!(cleav_res, cleav_pck);
+    assert_eq!(count_tm_helices_19(&sp_soluble), 0);
+    assert_eq!(count_tm_helices_19_packed(&sp_packed, sp_soluble.len()), 0);
+    let topo_sp = eval_construct_topology_residues(&sp_soluble);
+    assert!(topo_sp.has_signal_peptide);
+    assert_eq!(topo_sp.tm_helices, 0);
+    assert_eq!(
+        topo_sp,
+        eval_construct_topology_packed(&sp_packed, sp_soluble.len())
+    );
+
+    // 2. N-terminal TM anchor (22-aa hydrophobic stretch followed by charged residues without AXA cleavage):
+    let n_anchor = parse_seq("MKKIIIIIIIIIIIIIIIIIIIVVVDDDDDKKKKKEEEEERRRRR");
+    assert_eq!(signal_peptide_cleavage_pos(&n_anchor), None);
+    assert_eq!(count_tm_helices_19(&n_anchor), 1);
+
+    // 3. Canonical GCN4-like leucine-zipper heptad repeat (4 heptads = 28 aa of LKELEKL):
+    let cc_seq = parse_seq("AAALKELEKLLKELEKLLKELEKLLKELEKLLKELEKLAAA");
+    let cc_packed = pack_residues_5bit(&cc_seq);
+    assert_eq!(count_coiled_coils_28(&cc_seq), 1);
+    assert_eq!(count_coiled_coils_28_packed(&cc_packed, cc_seq.len()), 1);
+
+    // 4. Low-complexity poly-GS IDR linker (30 residues of GSGS...) flanked by high-complexity globular regions:
+    let idr_seq =
+        parse_seq("ACDEFGHIKLMNPQRSTVWYGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSACDEFGHIKLMNPQRSTVWY");
+    let idr_packed = pack_residues_5bit(&idr_seq);
+    let idr_len = longest_idr_seg20(&idr_seq);
+    assert!(idr_len >= 30, "expected longest_idr >= 30, got {idr_len}");
+    assert_eq!(
+        idr_len,
+        longest_idr_seg20_packed(&idr_packed, idr_seq.len())
+    );
+
+    // 5. Component-wise TopologyComponentMask zone pruning soundness:
+    // Member A: (tm=2, cc=0, sp=true), Member B: (tm=0, cc=2, sp=false)
+    // Component-wise min = (tm=0, cc=0, sp=false), max = (tm=2, cc=2, sp=true).
+    // Even if a naive scalar range checked byte values, TopologyComponentMask evaluates all 3 bitfields independently.
+    let z_lo = crate::types::pack_topology_q(0, 0, false);
+    let z_hi = crate::types::pack_topology_q(2, 2, true);
+    let mask_soluble = TopologyComponentMask {
+        tm_mask16: 1 << 0,
+        cc_mask8: 1 << 0,
+        sp_mask2: 1 << 0,
+    };
+    assert_eq!(
+        mask_soluble.evaluate_zone_bounds(z_lo, z_hi),
+        ZoneMatch::SomeMayMatch
+    );
+    let mask_tm5 = TopologyComponentMask {
+        tm_mask16: 1 << 5,
+        cc_mask8: 0xFF,
+        sp_mask2: 0b11,
+    };
+    assert_eq!(
+        mask_tm5.evaluate_zone_bounds(z_lo, z_hi),
+        ZoneMatch::NoneMatch
+    );
+    let mask_tm_le2 = TopologyComponentMask {
+        tm_mask16: 0b111,
+        cc_mask8: 0b111,
+        sp_mask2: 0b11,
+    };
+    assert_eq!(
+        mask_tm_le2.evaluate_zone_bounds(z_lo, z_hi),
+        ZoneMatch::AllMatch
+    );
 }

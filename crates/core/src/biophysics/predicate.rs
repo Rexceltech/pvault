@@ -8,6 +8,107 @@ use super::{
 };
 use crate::types::ClusterBiophysZone;
 
+/// Component-wise bitmasks over `topology_q: u8` (`tm_helices` in `0..=15`, `coiled_coils` in `0..=7`,
+/// `has_signal_peptide` in `0..=1`, `INV-TOPOLOGY-ZONE-COMPONENT-MONOTONIC-3`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TopologyComponentMask {
+    /// 16-bit mask over `tm_helices` quantized bins `0..=15` (`15` = saturation sentinel `>= 15`).
+    pub tm_mask16: u16,
+    /// 8-bit mask over `coiled_coils` quantized bins `0..=7` (`7` = saturation sentinel `>= 7`).
+    pub cc_mask8: u8,
+    /// 2-bit mask (`0b00..=0b11`) over `has_signal_peptide` (`bit 0 = false`, `bit 1 = true`).
+    pub sp_mask2: u8,
+}
+
+impl Default for TopologyComponentMask {
+    #[inline]
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl TopologyComponentMask {
+    /// Unconstrained component mask matching all 256 `topology_q` byte values.
+    pub const ALL: Self = Self {
+        tm_mask16: u16::MAX,
+        cc_mask8: u8::MAX,
+        sp_mask2: 0b11,
+    };
+
+    /// Intersects two component masks (`AND` conjunction).
+    #[inline]
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            tm_mask16: self.tm_mask16 & other.tm_mask16,
+            cc_mask8: self.cc_mask8 & other.cc_mask8,
+            sp_mask2: self.sp_mask2 & other.sp_mask2 & 0b11,
+        }
+    }
+
+    /// Expands this component mask into a 256-bit lookup table `([u64; 4], active_bins)`.
+    #[inline]
+    #[must_use]
+    pub const fn to_lut256(self) -> ([u64; 4], u16) {
+        let mut lut = [0u64; 4];
+        let mut active = 0u16;
+        let mut b = 0usize;
+        while b < 256 {
+            let tm = b & 0x0F;
+            let cc = (b >> 4) & 0x07;
+            let sp = (b >> 7) & 0x01;
+            if ((self.tm_mask16 >> tm) & 1) != 0
+                && ((self.cc_mask8 >> cc) & 1) != 0
+                && ((self.sp_mask2 >> sp) & 1) != 0
+            {
+                lut[b >> 6] |= 1u64 << (b & 63);
+                active += 1;
+            }
+            b += 1;
+        }
+        (lut, active)
+    }
+
+    /// Evaluates component-wise cluster zone bounds `(z_min, z_max)` in $O(1)$
+    /// (`INV-TOPOLOGY-ZONE-COMPONENT-MONOTONIC-3`).
+    #[inline]
+    #[must_use]
+    pub const fn evaluate_zone_bounds(self, z_min: u8, z_max: u8) -> ZoneMatch {
+        let min_tm = z_min & 0x0F;
+        let max_tm = z_max & 0x0F;
+        let min_cc = (z_min >> 4) & 0x07;
+        let max_cc = (z_max >> 4) & 0x07;
+        let min_sp = (z_min >> 7) & 0x01;
+        let max_sp = (z_max >> 7) & 0x01;
+        if min_tm > max_tm || min_cc > max_cc || min_sp > max_sp {
+            return ZoneMatch::NoneMatch;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "max_tm <= 15 so (1u32 << (max_tm + 1)) - 1 fits in u16; max_cc <= 7 fits in u8"
+        )]
+        let (tm_range, cc_range) = {
+            let tm_r = (((1u32 << (max_tm + 1)) - 1) & !((1u32 << min_tm) - 1)) as u16;
+            let cc_r = (((1u16 << (max_cc + 1)) - 1) & !((1u16 << min_cc) - 1)) as u8;
+            (tm_r, cc_r)
+        };
+        let sp_range = ((1u8 << (max_sp + 1)) - 1) & !((1u8 << min_sp) - 1);
+        if (self.tm_mask16 & tm_range) == 0
+            || (self.cc_mask8 & cc_range) == 0
+            || (self.sp_mask2 & sp_range) == 0
+        {
+            ZoneMatch::NoneMatch
+        } else if (tm_range & !self.tm_mask16) == 0
+            && (cc_range & !self.cc_mask8) == 0
+            && (sp_range & !self.sp_mask2) == 0
+        {
+            ZoneMatch::AllMatch
+        } else {
+            ZoneMatch::SomeMayMatch
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CompiledBiophysRepr {
     /// 256-bit lookup table over quantized byte index `0..=255`, paired with the pre-resolved
@@ -28,6 +129,13 @@ pub(super) enum CompiledBiophysRepr {
     /// `TrpTyrCount.min(31)` (`0..=31`).
     CoupledHydro19TrpTyr {
         req_biased_by_wy: [u8; 32],
+        active_bins: u16,
+    },
+    /// Joint 256-bit lookup table and component-wise zone mask over `BiophysicsColumnId::Topology`
+    /// (`tm_helices | (coiled_coils << 4) | (has_signal_peptide << 7)`).
+    Topology {
+        lut: [u64; 4],
+        mask: TopologyComponentMask,
         active_bins: u16,
     },
 }
@@ -180,7 +288,7 @@ impl CompiledBiophysPredicate {
         }
     }
 
-    /// Maps any of the 13 `1 B/seq` [`BiophysicsMetric`] variants to its [`BiophysicsColumnId`].
+    /// Maps any of the 15 `1 B/seq` [`BiophysicsMetric`] variants to its [`BiophysicsColumnId`].
     #[inline]
     #[must_use]
     pub const fn u8_column_id(metric: BiophysicsMetric) -> BiophysicsColumnId {
@@ -199,9 +307,97 @@ impl CompiledBiophysPredicate {
             }
             BiophysicsMetric::Uv280Extinction => BiophysicsColumnId::Uv280Extinction,
             BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
+            BiophysicsMetric::Topology => BiophysicsColumnId::Topology,
+            BiophysicsMetric::LongestIdr => BiophysicsColumnId::LongestIdr,
             BiophysicsMetric::CysPct | BiophysicsMetric::MolecularWeightDa => {
                 BiophysicsColumnId::CysPct
             }
+        }
+    }
+
+    /// Constructs a [`CompiledBiophysPredicate`] over `BiophysicsColumnId::Topology` from a
+    /// [`TopologyComponentMask`].
+    #[inline]
+    #[must_use]
+    pub const fn from_topology_mask(mask: TopologyComponentMask) -> Self {
+        let (lut, active_bins) = mask.to_lut256();
+        Self {
+            metric: BiophysicsMetric::Topology,
+            repr: CompiledBiophysRepr::Topology {
+                lut,
+                mask,
+                active_bins,
+            },
+        }
+    }
+
+    /// If `self` is a `BiophysicsMetric::Topology` predicate, intersects its [`TopologyComponentMask`]
+    /// with `other_mask` in place and returns `true`.
+    #[inline]
+    pub fn try_intersect_topology(&mut self, other_mask: TopologyComponentMask) -> bool {
+        if let CompiledBiophysRepr::Topology {
+            lut,
+            mask,
+            active_bins,
+        } = &mut self.repr
+        {
+            *mask = mask.intersect(other_mask);
+            let (new_lut, new_bins) = mask.to_lut256();
+            *lut = new_lut;
+            *active_bins = new_bins;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the [`TopologyComponentMask`] if this predicate is a `Topology` predicate.
+    #[inline]
+    #[must_use]
+    pub const fn topology_mask(&self) -> Option<TopologyComponentMask> {
+        if let CompiledBiophysRepr::Topology { mask, .. } = &self.repr {
+            Some(*mask)
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a `ByteLut` [`CompiledBiophysPredicate`] over `BiophysicsColumnId::LongestIdr`
+    /// from a 256-bit lookup table (`[u64; 4]`).
+    #[must_use]
+    pub fn from_longest_idr_mask(lut: [u64; 4]) -> Self {
+        let col_id = BiophysicsColumnId::LongestIdr;
+        let domain_mask = [u64::MAX; 4];
+        let mut first_one: Option<u8> = None;
+        let mut last_one: u8 = 0;
+        let mut total_ones: u32 = 0;
+        for idx in 0..=255u8 {
+            if (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0 {
+                if first_one.is_none() {
+                    first_one = Some(idx);
+                }
+                last_one = idx;
+                total_ones += 1;
+            }
+        }
+        let single_interval = first_one
+            .and_then(|lo| (u32::from(last_one - lo) + 1 == total_ones).then_some((lo, last_one)));
+        let soa_interval = widen_soa_u8_interval(single_interval, 0, 255);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "total_ones is bounded by 0..=256, which fits in u16"
+        )]
+        let active_bins = total_ones as u16;
+        Self {
+            metric: BiophysicsMetric::LongestIdr,
+            repr: CompiledBiophysRepr::ByteLut {
+                lut,
+                domain_mask,
+                single_interval,
+                soa_interval,
+                active_bins,
+                col_id,
+            },
         }
     }
 
@@ -336,7 +532,8 @@ impl CompiledBiophysPredicate {
                 Some((*col_id, min_u8, max_u8))
             }
             CompiledBiophysRepr::MwDecaIntervals(_)
-            | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => None,
+            | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. }
+            | CompiledBiophysRepr::Topology { .. } => None,
         }
     }
 
@@ -349,6 +546,7 @@ impl CompiledBiophysPredicate {
             BiophysicsMetric::ProCount => (255, BiophysicsColumnId::ProCount),
             BiophysicsMetric::TrpTyrCount => (255, BiophysicsColumnId::TrpTyrCount),
             BiophysicsMetric::Uv280Extinction => (255, BiophysicsColumnId::Uv280Extinction),
+            BiophysicsMetric::LongestIdr => (255, BiophysicsColumnId::LongestIdr),
             BiophysicsMetric::ShannonEntropyBits => (216, BiophysicsColumnId::ShannonEntropyBits),
             BiophysicsMetric::AliphaticIndex => (195, BiophysicsColumnId::AliphaticIndex),
             BiophysicsMetric::CysPct => (200, BiophysicsColumnId::CysPct),
@@ -360,7 +558,8 @@ impl CompiledBiophysPredicate {
             | BiophysicsMetric::Gravy
             | BiophysicsMetric::NetChargePh74
             | BiophysicsMetric::MaxHydropathyWindow19
-            | BiophysicsMetric::MolecularWeightDa => (255, BiophysicsColumnId::CysCount),
+            | BiophysicsMetric::MolecularWeightDa
+            | BiophysicsMetric::Topology => (255, BiophysicsColumnId::CysCount),
         };
         let domain_mask = bitmask_256_range(0, idx_hi);
         if min_bin > idx_hi {
@@ -474,7 +673,8 @@ impl CompiledBiophysPredicate {
     pub fn active_quantized_bins(&self) -> u16 {
         match &self.repr {
             CompiledBiophysRepr::ByteLut { active_bins, .. }
-            | CompiledBiophysRepr::CoupledHydro19TrpTyr { active_bins, .. } => *active_bins,
+            | CompiledBiophysRepr::CoupledHydro19TrpTyr { active_bins, .. }
+            | CompiledBiophysRepr::Topology { active_bins, .. } => *active_bins,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 let mut total_span: u32 = 0;
                 for &(lo, hi) in ivs {
@@ -527,6 +727,10 @@ impl CompiledBiophysPredicate {
                     cdf.lut_survival_permille(lut).unwrap_or(fallback)
                 }
             }
+            CompiledBiophysRepr::Topology { lut, .. } => st.biophys_cdf
+                [BiophysicsColumnId::Topology.as_usize()]
+            .lut_survival_permille(lut)
+            .unwrap_or(fallback),
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 if ivs.is_empty() {
                     return 0;
@@ -579,7 +783,9 @@ impl CompiledBiophysPredicate {
             BiophysicsMetric::AliphaticIndex => 2.0 * f32::from(idx),
             BiophysicsMetric::CysCount
             | BiophysicsMetric::ProCount
-            | BiophysicsMetric::TrpTyrCount => f32::from(idx),
+            | BiophysicsMetric::TrpTyrCount
+            | BiophysicsMetric::Topology
+            | BiophysicsMetric::LongestIdr => f32::from(idx),
             BiophysicsMetric::CysPct | BiophysicsMetric::AromaticPct => 0.5 * f32::from(idx),
             BiophysicsMetric::FractionChargedResidues => 0.005 * f32::from(idx),
             BiophysicsMetric::MolecularWeightDa => 0.0,
@@ -607,7 +813,8 @@ impl CompiledBiophysPredicate {
     pub fn is_always_false(&self) -> bool {
         match &self.repr {
             CompiledBiophysRepr::ByteLut { active_bins, .. }
-            | CompiledBiophysRepr::CoupledHydro19TrpTyr { active_bins, .. } => *active_bins == 0,
+            | CompiledBiophysRepr::CoupledHydro19TrpTyr { active_bins, .. }
+            | CompiledBiophysRepr::Topology { active_bins, .. } => *active_bins == 0,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.is_empty(),
         }
     }
@@ -624,6 +831,7 @@ impl CompiledBiophysPredicate {
             CompiledBiophysRepr::CoupledHydro19TrpTyr {
                 req_biased_by_wy, ..
             } => req_biased_by_wy[0] <= 1,
+            CompiledBiophysRepr::Topology { active_bins, .. } => *active_bins == 256,
         }
     }
 
@@ -743,6 +951,10 @@ impl CompiledBiophysPredicate {
                 zone.min_cols[BiophysicsColumnId::TrpTyrCount.as_usize()],
                 zone.max_cols[BiophysicsColumnId::TrpTyrCount.as_usize()],
             ),
+            CompiledBiophysRepr::Topology { mask, .. } => {
+                let col = BiophysicsColumnId::Topology.as_usize();
+                mask.evaluate_zone_bounds(zone.min_cols[col], zone.max_cols[col])
+            }
         }
     }
 
@@ -833,6 +1045,8 @@ impl CompiledBiophysPredicate {
                     BiophysicsMetric::Uv280Extinction => raw.a280_q,
                     BiophysicsMetric::MaxHydropathyWindow19 => i8_to_u8_biased(raw.max_hydro_19_q),
                     BiophysicsMetric::CysPct => member_cys_pct_q(raw.cys, seq_len),
+                    BiophysicsMetric::Topology => raw.topology_q,
+                    BiophysicsMetric::LongestIdr => raw.longest_idr,
                     BiophysicsMetric::MolecularWeightDa => unreachable!(),
                 };
                 if let Some((p_lo, p_hi)) = *single_interval {
@@ -840,6 +1054,10 @@ impl CompiledBiophysPredicate {
                 } else {
                     (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
                 }
+            }
+            CompiledBiophysRepr::Topology { lut, .. } => {
+                let idx = raw.topology_q;
+                (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
             }
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
@@ -875,6 +1093,8 @@ impl CompiledBiophysPredicate {
             BiophysicsMetric::Uv280Extinction => BiophysicsColumnId::Uv280Extinction,
             BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
             BiophysicsMetric::CysPct => BiophysicsColumnId::CysPct,
+            BiophysicsMetric::Topology => BiophysicsColumnId::Topology,
+            BiophysicsMetric::LongestIdr => BiophysicsColumnId::LongestIdr,
             BiophysicsMetric::MolecularWeightDa => BiophysicsColumnId::MeanResidueMass,
         }
     }
@@ -917,6 +1137,8 @@ impl CompiledBiophysPredicate {
                 Some(BiophysicsColumnId::MaxHydropathyWindow19)
             }
             BiophysicsMetric::CysPct => Some(BiophysicsColumnId::CysPct),
+            BiophysicsMetric::Topology => Some(BiophysicsColumnId::Topology),
+            BiophysicsMetric::LongestIdr => Some(BiophysicsColumnId::LongestIdr),
             BiophysicsMetric::MolecularWeightDa => None,
         }
     }
@@ -976,6 +1198,11 @@ impl CompiledBiophysPredicate {
                     let col_slice = &full_col[ctx.base_seq_idx..ctx.base_seq_idx + ctx.n];
                     eval_u8_lut_mask64(col_slice, lut)
                 }
+            }
+            CompiledBiophysRepr::Topology { lut, .. } => {
+                let full_col = ctx.soa.column(BiophysicsColumnId::Topology);
+                let col_slice = &full_col[ctx.base_seq_idx..ctx.base_seq_idx + ctx.n];
+                eval_u8_lut_mask64(col_slice, lut)
             }
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 Self::evaluate_soa_mw_chunk64(ivs, ctx, active_mask)
@@ -1142,6 +1369,10 @@ impl<'a> CentroidBiophysEvaluator<'a> {
                     } else {
                         byte_preds.push(PreboundBytePred::BitLut { col, lut: *lut });
                     }
+                }
+                CompiledBiophysRepr::Topology { lut, .. } => {
+                    let col = soa.column(BiophysicsColumnId::Topology);
+                    byte_preds.push(PreboundBytePred::BitLut { col, lut: *lut });
                 }
                 CompiledBiophysRepr::MwDecaIntervals(_)
                 | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => {

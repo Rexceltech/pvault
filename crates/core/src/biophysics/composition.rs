@@ -251,7 +251,7 @@ impl AaComposition {
         (10.0 / len_f) * weighted_sum
     }
 
-    /// Computes all 15 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
+    /// Computes all 18 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
     /// sequence-order-dependent `max_hydro_19` peak (`INV-BIOPHYS-DTO-COMPLETE`).
     #[must_use]
     pub fn to_summary_dto_with_max_hydro_19(&self, max_hydro_19: f32) -> BiophysicsSummaryDto {
@@ -259,13 +259,33 @@ impl AaComposition {
         self.to_summary_dto_with_hydro(max_hydro_19, tm_helices)
     }
 
-    /// Computes all 15 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
+    /// Computes all 18 1D biophysical metrics as a serializable [`BiophysicsSummaryDto`] given the
     /// sequence-order-dependent `max_hydro_19` peak and exact `tm_helices` count (`INV-BIOPHYS-DTO-COMPLETE`).
     #[must_use]
     pub fn to_summary_dto_with_hydro(
         &self,
         max_hydro_19: f32,
         tm_helices: u8,
+    ) -> BiophysicsSummaryDto {
+        self.to_summary_dto_with_topology(
+            max_hydro_19,
+            ConstructTopologyMetrics {
+                has_signal_peptide: false,
+                signal_peptide_end: 0,
+                tm_helices,
+                coiled_coils: 0,
+                longest_idr: 0,
+            },
+        )
+    }
+
+    /// Computes all 18 1D biophysical and construct topology metrics as a serializable [`BiophysicsSummaryDto`]
+    /// given `max_hydro_19` and [`ConstructTopologyMetrics`] (`INV-BIOPHYS-DTO-COMPLETE`).
+    #[must_use]
+    pub fn to_summary_dto_with_topology(
+        &self,
+        max_hydro_19: f32,
+        topo: ConstructTopologyMetrics,
     ) -> BiophysicsSummaryDto {
         let gravy_rounded = (self.gravy() * 1000.0).round() / 1000.0;
         BiophysicsSummaryDto {
@@ -277,13 +297,16 @@ impl AaComposition {
             aromatic_pct: (self.aromatic_pct() * 100.0).round() / 100.0,
             trp_tyr_count: self.trp_tyr_count(),
             seq_entropy: (self.shannon_entropy_bits() * 1000.0).round() / 1000.0,
-            mw_da: (self.molecular_weight_da() * 10.0).round() / 10.0,
+            mw_da: (self.molecular_weight_da() * 100.0).round() / 100.0,
             aliphatic_index: (self.aliphatic_index() * 100.0).round() / 100.0,
             pro_count: self.pro_count(),
             a280: (self.uv280_extinction() * 1000.0).round() / 1000.0,
             fcr: (self.fraction_charged_residues() * 1000.0).round() / 1000.0,
             max_hydro_19: (max_hydro_19 * 1000.0).round() / 1000.0,
-            tm_helices,
+            tm_helices: topo.tm_helices,
+            has_signal_peptide: topo.has_signal_peptide,
+            coiled_coils: topo.coiled_coils,
+            longest_idr: topo.pack_longest_idr_q(),
         }
     }
 
@@ -1333,104 +1356,302 @@ pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
 /// for classifying a putative transmembrane helix segment.
 pub const KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS: i32 = 304;
 
+/// Minimum full-chain length (`35` aa) required to classify an N-terminal hydrophobic leader (`aa 1..30`)
+/// as a cleavable secretory signal peptide rather than a short standalone hydrophobic peptide.
+pub const MIN_SIGNAL_PEPTIDE_SEQ_LEN: usize = 35;
+
+/// Canonical 28-residue (`4 × 7` heptad) sliding window width for Lupas `COILS` (`MTIDK`) coiled-coil detection.
+pub const COILED_COIL_WINDOW: usize = 28;
+
+/// Scaled integer log-odds threshold (`220`) over a 28-residue (`4`-heptad) window for classifying
+/// a Lupas `COILS` (`MTIDK`) coiled-coil segment.
+pub const COILED_COIL_28_THRESHOLD: i16 = 220;
+
+/// Canonical 20-residue sliding window width for Wootton-Federhen `SEG` low-complexity / IDR detection.
+pub const SEG_IDR_WINDOW: usize = 20;
+
+/// Minimum `Q10` (`1024 × sum(c_a * log2(c_a))`) threshold (`43,457`, corresponding to
+/// $H_{20} \le 2.20\text{ bits}$) for classifying a 20-residue window as low-complexity / intrinsically disordered.
+pub const SEG20_LOW_COMPLEXITY_SUM_Q10: i32 = 43_457;
+
+/// Cohesive construct-topology evaluation result (`INV-TOPOLOGY-2B-SENTINEL-1`, `INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstructTopologyMetrics {
+    /// `true` iff a cleavable N-terminal secretory signal peptide (`aa 1..30`, `seq_len >= 35`) is detected.
+    pub has_signal_peptide: bool,
+    /// 1-based end residue (`10..=30`, or `0` when `has_signal_peptide == false`) of the N-terminal signal peptide.
+    pub signal_peptide_end: u8,
+    /// Exact non-overlapping 19-residue transmembrane helix count on the mature chain (`signal_peptide_end..seq_len`).
+    pub tm_helices: u8,
+    /// Exact non-overlapping 28-residue Lupas `COILS` (`MTIDK`) coiled-coil segment count (`0..=255`).
+    pub coiled_coils: u8,
+    /// Exact residue length (`0..=65535`) of the longest contiguous Wootton-Federhen `SEG` 20-aa disordered region.
+    pub longest_idr: u16,
+}
+
+impl ConstructTopologyMetrics {
+    /// Packs `(tm_helices, coiled_coils, has_signal_peptide)` into `topology_q: u8` with saturation
+    /// sentinels `15` (`tm_helices >= 15`) and `7` (`coiled_coils >= 7`) (`INV-TOPOLOGY-2B-SENTINEL-1`).
+    #[inline]
+    #[must_use]
+    pub const fn pack_topology_q(self) -> u8 {
+        crate::types::pack_topology_q(self.tm_helices, self.coiled_coils, self.has_signal_peptide)
+    }
+
+    /// Packs `longest_idr` (`u16`) into `longest_idr: u8` with saturation sentinel `255` (`longest_idr >= 255`).
+    #[inline]
+    #[must_use]
+    pub const fn pack_longest_idr_q(self) -> u8 {
+        if self.longest_idr >= crate::types::TOPOLOGY_IDR_SENTINEL as u16 {
+            crate::types::TOPOLOGY_IDR_SENTINEL
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "longest_idr < 255 guarantees exact fit in u8"
+            )]
+            let out = self.longest_idr as u8;
+            out
+        }
+    }
+}
+
 #[inline]
-fn step_tm_window_ring(
-    kd10: i16,
-    ring: &mut [i16; KYTE_DOOLITTLE_TM_WINDOW],
-    ring_pos: &mut usize,
-    win_len: &mut u8,
-    window_sum: &mut i32,
-    count: &mut u8,
-) {
-    if usize::from(*win_len) < KYTE_DOOLITTLE_TM_WINDOW {
-        ring[*ring_pos] = kd10;
-        *window_sum += i32::from(kd10);
-        *ring_pos += 1;
-        *win_len += 1;
-        if usize::from(*win_len) == KYTE_DOOLITTLE_TM_WINDOW {
-            *ring_pos = 0;
-            if *window_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
-                *count = count.saturating_add(1);
-                *win_len = 0;
-                *window_sum = 0;
+const fn is_sp_minus1_code(code: u8) -> bool {
+    matches!(
+        code,
+        0 | 1 | 5 | 15 | 16 // A, C, G, S, T
+    )
+}
+
+#[inline]
+const fn is_sp_minus3_code(code: u8) -> bool {
+    matches!(
+        code,
+        0 | 1 | 5 | 7 | 9 | 15 | 16 | 17 // A, C, G, I, L, S, T, V
+    )
+}
+
+#[inline]
+const fn is_sp_charged_or_pro_code(code: u8) -> bool {
+    matches!(
+        code,
+        2 | 3 | 8 | 12 | 14 // D, E, K, P, R
+    )
+}
+
+#[inline]
+const fn is_sp_c_region_polar_or_turn_code(code: u8) -> bool {
+    matches!(
+        code,
+        2 | 3 | 5 | 6 | 8 | 11 | 12 | 13 | 14 | 15 | 16 | 19 // D, E, G, H, K, N, P, Q, R, S, T, Y
+    )
+}
+
+/// Evaluates the von Heijne tripartite (`n-region`, 8-aa hydrophobic `h-region`, polar `c-region`
+/// with `(-3, -1)` small neutral cleavage motif) signal peptide model on the first 30 residue
+/// 5-bit codes (`0..32`) when `seq_len >= MIN_SIGNAL_PEPTIDE_SEQ_LEN` (`35`).
+///
+/// Returns `Some(cleave_end)` (`10..=29`, 0-based start of mature chain) if a cleavable N-terminal
+/// secretory signal peptide is present, or `None` if absent or if the N-terminus is an unbroken
+/// transmembrane signal-anchor helix.
+#[inline]
+#[must_use]
+fn signal_peptide_cleavage_from_codes30(codes: &[u8; 30]) -> Option<u8> {
+    let mut basic_n = 0u8;
+    let mut acidic_n = 0u8;
+    for h_start in 1usize..=14 {
+        let prev = codes[h_start - 1];
+        if matches!(prev, 6 | 8 | 14) {
+            basic_n += 1;
+        } else if matches!(prev, 2 | 3) {
+            acidic_n += 1;
+        }
+        if acidic_n > 1 || basic_n < acidic_n {
+            continue;
+        }
+        let mut h_sum = 0i32;
+        let mut h_valid = true;
+        for &c in &codes[h_start..h_start + 8] {
+            if is_sp_charged_or_pro_code(c) || c >= 20 {
+                h_valid = false;
+                break;
+            }
+            h_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(c)]);
+        }
+        if !h_valid || h_sum < 160 {
+            continue;
+        }
+        let c_max = (h_start + 15).min(28);
+        let mut has_polar_c = false;
+        for c_pos in (h_start + 8)..=c_max {
+            if is_sp_c_region_polar_or_turn_code(codes[c_pos]) {
+                has_polar_c = true;
+            }
+            if c_pos >= h_start + 9
+                && is_sp_minus1_code(codes[c_pos])
+                && is_sp_minus3_code(codes[c_pos - 2])
+                && (has_polar_c || is_sp_c_region_polar_or_turn_code(codes[c_pos + 1]))
+            {
+                let local_kd = i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(codes[c_pos - 1])])
+                    + i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(codes[c_pos])])
+                    + i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(codes[c_pos + 1])]);
+                if local_kd <= 50 {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "c_pos <= 28 guarantees c_pos + 1 <= 29 fits in u8"
+                    )]
+                    return Some((c_pos + 1) as u8);
+                }
             }
         }
-    } else {
-        *window_sum += i32::from(kd10) - i32::from(ring[*ring_pos]);
-        ring[*ring_pos] = kd10;
-        *ring_pos += 1;
-        if *ring_pos == KYTE_DOOLITTLE_TM_WINDOW {
-            *ring_pos = 0;
+    }
+    None
+}
+
+/// Detects a cleavable N-terminal secretory signal peptide within `aa 1..30` (`residues.len() >= 35`),
+/// returning the 1-based cleavage end offset (`10..=29`, i.e., 0-based start of the mature chain).
+#[inline]
+#[must_use]
+pub fn signal_peptide_cleavage_pos(residues: &[Residue]) -> Option<u8> {
+    if residues.len() < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
+        return None;
+    }
+    let mut codes = [0u8; 30];
+    for (slot, &r) in codes.iter_mut().zip(residues.iter().take(30)) {
+        *slot = r.as_u8() & 0x1F;
+    }
+    signal_peptide_cleavage_from_codes30(&codes)
+}
+
+/// Detects a cleavable N-terminal secretory signal peptide within `aa 1..30` (`seq_len >= 35`)
+/// directly from a 5-bit packed `.pvpack` sequence slice with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn signal_peptide_cleavage_pos_packed(packed_seq: &[u8], seq_len: usize) -> Option<u8> {
+    if seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return None;
+    }
+    let mut codes = [0u8; 30];
+    for (blk, chunk) in packed_seq[..15].as_chunks::<5>().0.iter().enumerate() {
+        let lo32 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let mut w40 = u64::from(lo32) | (u64::from(chunk[4]) << 32);
+        let base = blk * 8;
+        for k in 0..8 {
+            codes[base + k] = (w40 & 0x1F) as u8;
+            w40 >>= 5;
         }
-        if *window_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
-            *count = count.saturating_add(1);
-            *win_len = 0;
-            *window_sum = 0;
-            *ring_pos = 0;
+    }
+    let mut w_tail = unpack_tail_w40(&packed_seq[15..], 0);
+    for slot in codes.iter_mut().skip(24) {
+        *slot = (w_tail & 0x1F) as u8;
+        w_tail >>= 5;
+    }
+    signal_peptide_cleavage_from_codes30(&codes)
+}
+
+#[derive(Copy, Clone)]
+struct TmRingState {
+    ring: [i16; KYTE_DOOLITTLE_TM_WINDOW],
+    ring_pos: usize,
+    win_len: u8,
+    window_sum: i32,
+    count: u8,
+}
+
+impl TmRingState {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            ring: [0i16; KYTE_DOOLITTLE_TM_WINDOW],
+            ring_pos: 0,
+            win_len: 0,
+            window_sum: 0,
+            count: 0,
+        }
+    }
+
+    #[inline]
+    fn step(&mut self, kd10: i16) {
+        if usize::from(self.win_len) < KYTE_DOOLITTLE_TM_WINDOW {
+            self.ring[self.ring_pos] = kd10;
+            self.window_sum += i32::from(kd10);
+            self.ring_pos += 1;
+            self.win_len += 1;
+            if usize::from(self.win_len) == KYTE_DOOLITTLE_TM_WINDOW {
+                self.ring_pos = 0;
+                if self.window_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
+                    self.count = self.count.saturating_add(1);
+                    self.win_len = 0;
+                    self.window_sum = 0;
+                }
+            }
+        } else {
+            self.window_sum += i32::from(kd10) - i32::from(self.ring[self.ring_pos]);
+            self.ring[self.ring_pos] = kd10;
+            self.ring_pos += 1;
+            if self.ring_pos == KYTE_DOOLITTLE_TM_WINDOW {
+                self.ring_pos = 0;
+            }
+            if self.window_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
+                self.count = self.count.saturating_add(1);
+                self.win_len = 0;
+                self.window_sum = 0;
+                self.ring_pos = 0;
+            }
         }
     }
 }
 
 /// Counts greedy non-overlapping 19-residue transmembrane helix segments (Kyte-Doolittle mean
-/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$) across `residues` in $O(L)$
-/// with zero heap allocations.
+/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$) across the mature chain of
+/// `residues` (skipping a cleavable N-terminal signal peptide when present) in $O(L)$ with zero heap allocations.
 #[inline]
 #[must_use]
 pub fn count_tm_helices_19(residues: &[Residue]) -> u8 {
-    if residues.len() < KYTE_DOOLITTLE_TM_WINDOW {
+    let start = usize::from(signal_peptide_cleavage_pos(residues).unwrap_or(0));
+    count_tm_helices_19_from_slice(&residues[start..])
+}
+
+#[inline]
+#[must_use]
+fn count_tm_helices_19_from_slice(mature: &[Residue]) -> u8 {
+    if mature.len() < KYTE_DOOLITTLE_TM_WINDOW {
         return 0;
     }
-    let mut ring = [0i16; KYTE_DOOLITTLE_TM_WINDOW];
-    let mut ring_pos = 0usize;
-    let mut win_len = 0u8;
-    let mut window_sum = 0i32;
-    let mut count = 0u8;
-
-    for &r in residues {
-        let kd10 = KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F];
-        step_tm_window_ring(
-            kd10,
-            &mut ring,
-            &mut ring_pos,
-            &mut win_len,
-            &mut window_sum,
-            &mut count,
-        );
+    let mut state = TmRingState::new();
+    for &r in mature {
+        state.step(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
     }
-    count
+    state.count
 }
 
 /// Counts greedy non-overlapping 19-residue transmembrane helix segments (Kyte-Doolittle mean
-/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$) directly from a 5-bit packed
-/// `.pvpack` residue slice in $O(L)$ with zero heap allocations.
+/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$) across the mature chain of a
+/// 5-bit packed `.pvpack` residue slice in $O(L)$ with zero heap allocations.
 #[inline]
 #[must_use]
 pub fn count_tm_helices_19_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
     if seq_len < KYTE_DOOLITTLE_TM_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
         return 0;
     }
+    let sp_end = usize::from(signal_peptide_cleavage_pos_packed(packed_seq, seq_len).unwrap_or(0));
+    if seq_len.saturating_sub(sp_end) < KYTE_DOOLITTLE_TM_WINDOW {
+        return 0;
+    }
     let full_blocks = seq_len >> 3;
     let rem = seq_len & 7;
-    let mut ring = [0i16; KYTE_DOOLITTLE_TM_WINDOW];
-    let mut ring_pos = 0usize;
-    let mut win_len = 0u8;
-    let mut window_sum = 0i32;
-    let mut count = 0u8;
+    let mut state = TmRingState::new();
+    let mut pos = 0usize;
 
     for s in packed_seq[..full_blocks * 5].as_chunks::<5>().0 {
         let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
         let mut w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
         for _ in 0..8 {
             let code = (w40 & 0x1F) as usize;
-            let kd10 = KYTE_DOOLITTLE_TENTHS_32[code];
-            step_tm_window_ring(
-                kd10,
-                &mut ring,
-                &mut ring_pos,
-                &mut win_len,
-                &mut window_sum,
-                &mut count,
-            );
+            if pos >= sp_end {
+                state.step(KYTE_DOOLITTLE_TENTHS_32[code]);
+            }
+            pos += 1;
             w40 >>= 5;
         }
     }
@@ -1439,17 +1660,436 @@ pub fn count_tm_helices_19_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
         let mut w_rem = unpack_tail_w40(&packed_seq[full_blocks * 5..], 0);
         for _ in 0..rem {
             let code = (w_rem & 0x1F) as usize;
-            let kd10 = KYTE_DOOLITTLE_TENTHS_32[code];
-            step_tm_window_ring(
-                kd10,
-                &mut ring,
-                &mut ring_pos,
-                &mut win_len,
-                &mut window_sum,
-                &mut count,
-            );
+            if pos >= sp_end {
+                state.step(KYTE_DOOLITTLE_TENTHS_32[code]);
+            }
+            pos += 1;
             w_rem >>= 5;
         }
     }
-    count
+    state.count
+}
+
+/// Scaled Lupas, Van Dyke & Stock (1991) `COILS` (`MTIDK`) heptad repeat log-odds matrix
+/// (`[a, b, c, d, e, f, g, 0]` per residue `0..32`, `256 bytes` = `4` cache lines).
+///
+/// Core positions `a` (`0`) and `d` (`3`) strongly favor branched/aliphatic hydrophobes (`L, I, V, M`)
+/// and strongly penalize charged/polar/helix-breaking residues (`D, E, K, R, G, P`), while solvent/salt-bridge
+/// positions `b, c, e, f, g` favor $\alpha$-helical polar/charged side chains (`E, K, R, Q, A`) and penalize
+/// exposed hydrophobes (`L, I, V, F, W, Y`), ensuring neither transmembrane helices (`LLLL...`) nor
+/// homopolymeric charged IDRs (`EEEE...` / `KKKK...`) produce false-positive coiled-coil scores.
+pub const LUPAS_MTIDK_LOG_ODDS_32: [[i8; 8]; 32] = [
+    [4, 10, 8, 6, 4, 10, 4, 0],             // A (0)
+    [2, -12, -12, 2, -12, -12, -12, 0],     // C (1)
+    [-56, 12, 12, -56, 6, 12, 8, 0],        // D (2)
+    [-48, 18, 18, -48, 24, 16, 22, 0],      // E (3)
+    [4, -14, -14, 6, -14, -14, -14, 0],     // F (4)
+    [-56, -24, -24, -56, -24, -20, -24, 0], // G (5)
+    [-16, 4, 4, -16, 4, 4, 4, 0],           // H (6)
+    [26, -10, -12, 22, -10, -12, -10, 0],   // I (7)
+    [-42, 16, 16, -46, 20, 16, 20, 0],      // K (8)
+    [28, -6, -8, 34, -8, -8, -8, 0],        // L (9)
+    [16, -4, -6, 18, -4, -6, -6, 0],        // M (10)
+    [8, 8, 8, -16, 6, 10, 6, 0],            // N (11)
+    [-64, -40, -40, -64, -40, -40, -40, 0], // P (12)
+    [-28, 14, 14, -24, 18, 14, 16, 0],      // Q (13)
+    [-42, 12, 12, -46, 18, 14, 18, 0],      // R (14)
+    [-32, 4, 6, -32, 2, 6, 2, 0],           // S (15)
+    [-24, 2, 2, -24, 4, 4, 2, 0],           // T (16)
+    [18, -8, -10, 14, -10, -10, -10, 0],    // V (17)
+    [-10, -16, -16, -8, -16, -16, -16, 0],  // W (18)
+    [8, -12, -12, 10, -12, -10, -12, 0],    // Y (19)
+    [-16, -16, -16, -16, -16, -16, -16, 0], // B (20)
+    [-16, -16, -16, -16, -16, -16, -16, 0], // J (21)
+    [-16, -16, -16, -16, -16, -16, -16, 0], // O (22)
+    [-16, -16, -16, -16, -16, -16, -16, 0], // U (23)
+    [-16, -16, -16, -16, -16, -16, -16, 0], // X (24)
+    [-16, -16, -16, -16, -16, -16, -16, 0], // Z (25)
+    [-16, -16, -16, -16, -16, -16, -16, 0], // 26
+    [-16, -16, -16, -16, -16, -16, -16, 0], // 27
+    [-16, -16, -16, -16, -16, -16, -16, 0], // 28
+    [-16, -16, -16, -16, -16, -16, -16, 0], // 29
+    [-16, -16, -16, -16, -16, -16, -16, 0], // 30
+    [-16, -16, -16, -16, -16, -16, -16, 0], // 31
+];
+
+/// Pre-rotated 7-phase lookup table `LUPAS_MTIDK_PHASE_LUT[code][pos_mod7][phase]` (`1,792 bytes`),
+/// exploiting $28 \equiv 0 \pmod 7$ so both entering (`i`) and leaving (`i - 28`) residues share
+/// `pos_mod7 = i % 7` and update all 7 heptad phases with zero runtime modulo arithmetic.
+const LUPAS_MTIDK_PHASE_LUT: [[[i8; 8]; 7]; 32] = {
+    let mut table = [[[0i8; 8]; 7]; 32];
+    let mut c = 0usize;
+    while c < 32 {
+        let base = LUPAS_MTIDK_LOG_ODDS_32[c];
+        let mut r = 0usize;
+        while r < 7 {
+            let mut f = 0usize;
+            while f < 7 {
+                let reg = if r + f >= 7 { r + f - 7 } else { r + f };
+                table[c][r][f] = base[reg];
+                f += 1;
+            }
+            r += 1;
+        }
+        c += 1;
+    }
+    table
+};
+
+#[derive(Copy, Clone)]
+struct CoiledCoilRingState {
+    ring: [u8; COILED_COIL_WINDOW],
+    ring_pos: usize,
+    pos_mod7: usize,
+    win_len: u8,
+    phase_sum: [i16; 7],
+    count: u8,
+}
+
+impl CoiledCoilRingState {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            ring: [0u8; COILED_COIL_WINDOW],
+            ring_pos: 0,
+            pos_mod7: 0,
+            win_len: 0,
+            phase_sum: [0i16; 7],
+            count: 0,
+        }
+    }
+
+    #[inline]
+    const fn has_active_heptad(&self) -> bool {
+        self.phase_sum[0] >= COILED_COIL_28_THRESHOLD
+            || self.phase_sum[1] >= COILED_COIL_28_THRESHOLD
+            || self.phase_sum[2] >= COILED_COIL_28_THRESHOLD
+            || self.phase_sum[3] >= COILED_COIL_28_THRESHOLD
+            || self.phase_sum[4] >= COILED_COIL_28_THRESHOLD
+            || self.phase_sum[5] >= COILED_COIL_28_THRESHOLD
+            || self.phase_sum[6] >= COILED_COIL_28_THRESHOLD
+    }
+
+    #[inline]
+    fn step(&mut self, code: u8) {
+        let in_idx = usize::from(code & 0x1F);
+        let r = self.pos_mod7;
+        self.pos_mod7 = if r == 6 { 0 } else { r + 1 };
+        let in_rot = &LUPAS_MTIDK_PHASE_LUT[in_idx][r];
+
+        if usize::from(self.win_len) < COILED_COIL_WINDOW {
+            self.ring[self.ring_pos] = code & 0x1F;
+            for (sum_slot, &in_v) in self.phase_sum.iter_mut().zip(in_rot.iter()) {
+                *sum_slot += i16::from(in_v);
+            }
+            self.ring_pos += 1;
+            self.win_len += 1;
+            if usize::from(self.win_len) == COILED_COIL_WINDOW {
+                self.ring_pos = 0;
+                if self.has_active_heptad() {
+                    self.count = self.count.saturating_add(1);
+                    self.win_len = 0;
+                    self.phase_sum = [0i16; 7];
+                }
+            }
+        } else {
+            let out_idx = usize::from(self.ring[self.ring_pos]);
+            let out_rot = &LUPAS_MTIDK_PHASE_LUT[out_idx][r];
+            self.ring[self.ring_pos] = code & 0x1F;
+            for ((sum_slot, &in_v), &out_v) in self
+                .phase_sum
+                .iter_mut()
+                .zip(in_rot.iter())
+                .zip(out_rot.iter())
+            {
+                *sum_slot += i16::from(in_v) - i16::from(out_v);
+            }
+            self.ring_pos += 1;
+            if self.ring_pos == COILED_COIL_WINDOW {
+                self.ring_pos = 0;
+            }
+            if self.has_active_heptad() {
+                self.count = self.count.saturating_add(1);
+                self.win_len = 0;
+                self.ring_pos = 0;
+                self.phase_sum = [0i16; 7];
+            }
+        }
+    }
+}
+
+/// Counts greedy non-overlapping 28-residue (`4`-heptad) Lupas `COILS` (`MTIDK`) coiled-coil
+/// segments across `residues` in $O(L)$ with zero heap allocations and zero floating-point ops
+/// (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+#[inline]
+#[must_use]
+pub fn count_coiled_coils_28(residues: &[Residue]) -> u8 {
+    if residues.len() < COILED_COIL_WINDOW {
+        return 0;
+    }
+    let mut state = CoiledCoilRingState::new();
+    for &r in residues {
+        state.step(r.as_u8());
+    }
+    state.count
+}
+
+/// Counts greedy non-overlapping 28-residue (`4`-heptad) Lupas `COILS` (`MTIDK`) coiled-coil
+/// segments directly from a 5-bit packed `.pvpack` sequence slice in $O(L)$ with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn count_coiled_coils_28_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
+    if seq_len < COILED_COIL_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return 0;
+    }
+    let full_blocks = seq_len >> 3;
+    let rem = seq_len & 7;
+    let mut state = CoiledCoilRingState::new();
+
+    for s in packed_seq[..full_blocks * 5].as_chunks::<5>().0 {
+        let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let mut w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
+        for _ in 0..8 {
+            let code = (w40 & 0x1F) as u8;
+            state.step(code);
+            w40 >>= 5;
+        }
+    }
+
+    if rem > 0 {
+        let mut w_rem = unpack_tail_w40(&packed_seq[full_blocks * 5..], 0);
+        for _ in 0..rem {
+            let code = (w_rem & 0x1F) as u8;
+            state.step(code);
+            w_rem >>= 5;
+        }
+    }
+    state.count
+}
+
+/// Precomputed Q10 incremental Shannon entropy deltas `round(1024 * ((c + 1) * log2(c + 1) - c * log2(c)))`
+/// for $c \in 0..=20$ inside a 20-residue Wootton-Federhen `SEG` sliding window (`42 bytes`).
+pub const SEG20_ENTROPY_DELTA_Q10: [i16; 21] = [
+    0, 2048, 2821, 3323, 3696, 3993, 4241, 4453, 4638, 4803, 4950, 5085, 5208, 5322, 5428, 5525,
+    5619, 5706, 5788, 5865, 0,
+];
+
+#[derive(Copy, Clone)]
+struct SegIdrRingState {
+    ring: [u8; SEG_IDR_WINDOW],
+    counts: [u8; 32],
+    ring_pos: usize,
+    win_len: u8,
+    seq_pos: usize,
+    sum_q10: i32,
+    active_span_start: usize,
+    active_span_end: usize,
+    max_idr_len: u16,
+}
+
+impl SegIdrRingState {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            ring: [0u8; SEG_IDR_WINDOW],
+            counts: [0u8; 32],
+            ring_pos: 0,
+            win_len: 0,
+            seq_pos: 0,
+            sum_q10: 0,
+            active_span_start: 0,
+            active_span_end: 0,
+            max_idr_len: 0,
+        }
+    }
+
+    #[inline]
+    fn record_low_complexity_window(&mut self) {
+        let win_end = self.seq_pos + 1;
+        let win_start = win_end - SEG_IDR_WINDOW;
+        if self.active_span_end == 0 || win_start > self.active_span_end {
+            self.active_span_start = win_start;
+        }
+        self.active_span_end = win_end;
+        let span_len = (self.active_span_end - self.active_span_start).min(usize::from(u16::MAX));
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "span_len is clamped to <= u16::MAX"
+        )]
+        let span_u16 = span_len as u16;
+        if span_u16 > self.max_idr_len {
+            self.max_idr_len = span_u16;
+        }
+    }
+
+    #[inline]
+    fn step(&mut self, code: u8) {
+        let in_idx = usize::from(code & 0x1F);
+        if usize::from(self.win_len) < SEG_IDR_WINDOW {
+            let c_in = usize::from(self.counts[in_idx]).min(SEG_IDR_WINDOW);
+            self.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
+            self.counts[in_idx] += 1;
+            self.ring[self.ring_pos] = code & 0x1F;
+            self.ring_pos += 1;
+            self.win_len += 1;
+            if usize::from(self.win_len) == SEG_IDR_WINDOW {
+                self.ring_pos = 0;
+                if self.sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
+                    self.record_low_complexity_window();
+                }
+            }
+        } else {
+            let out_idx = usize::from(self.ring[self.ring_pos]);
+            self.ring[self.ring_pos] = code & 0x1F;
+            self.ring_pos += 1;
+            if self.ring_pos == SEG_IDR_WINDOW {
+                self.ring_pos = 0;
+            }
+            if out_idx != in_idx {
+                let c_out = usize::from(self.counts[out_idx]);
+                self.counts[out_idx] = self.counts[out_idx].saturating_sub(1);
+                self.sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
+                let c_in = usize::from(self.counts[in_idx]).min(SEG_IDR_WINDOW);
+                self.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
+                self.counts[in_idx] += 1;
+            }
+            if self.sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
+                self.record_low_complexity_window();
+            }
+        }
+        self.seq_pos += 1;
+    }
+}
+
+/// Computes the exact residue length (`0..=65535`) of the longest contiguous Wootton-Federhen `SEG`
+/// 20-residue low-complexity / intrinsically disordered region ($H_{20} \le 2.20\text{ bits}$)
+/// across `residues` in $O(L)$ with zero heap allocations and zero floating-point ops
+/// (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+#[inline]
+#[must_use]
+pub fn longest_idr_seg20(residues: &[Residue]) -> u16 {
+    if residues.len() < SEG_IDR_WINDOW {
+        return 0;
+    }
+    let mut state = SegIdrRingState::new();
+    for &r in residues {
+        state.step(r.as_u8());
+    }
+    state.max_idr_len
+}
+
+/// Computes the exact residue length (`0..=65535`) of the longest contiguous Wootton-Federhen `SEG`
+/// 20-residue low-complexity / intrinsically disordered region ($H_{20} \le 2.20\text{ bits}$)
+/// directly from a 5-bit packed `.pvpack` sequence slice in $O(L)$ with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn longest_idr_seg20_packed(packed_seq: &[u8], seq_len: usize) -> u16 {
+    if seq_len < SEG_IDR_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return 0;
+    }
+    let full_blocks = seq_len >> 3;
+    let rem = seq_len & 7;
+    let mut state = SegIdrRingState::new();
+
+    for s in packed_seq[..full_blocks * 5].as_chunks::<5>().0 {
+        let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let mut w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
+        for _ in 0..8 {
+            let code = (w40 & 0x1F) as u8;
+            state.step(code);
+            w40 >>= 5;
+        }
+    }
+
+    if rem > 0 {
+        let mut w_rem = unpack_tail_w40(&packed_seq[full_blocks * 5..], 0);
+        for _ in 0..rem {
+            let code = (w_rem & 0x1F) as u8;
+            state.step(code);
+            w_rem >>= 5;
+        }
+    }
+    state.max_idr_len
+}
+
+/// Evaluates all four construct-topology sequence properties (`has_signal_peptide`,
+/// `signal_peptide_end`, mature-chain `tm_helices`, `coiled_coils`, and `longest_idr`)
+/// across `residues` in $O(L)$ with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn eval_construct_topology_residues(residues: &[Residue]) -> ConstructTopologyMetrics {
+    if residues.len() < KYTE_DOOLITTLE_TM_WINDOW {
+        return ConstructTopologyMetrics::default();
+    }
+    let sp_end = signal_peptide_cleavage_pos(residues).unwrap_or(0);
+    let tm_helices = count_tm_helices_19_from_slice(&residues[usize::from(sp_end)..]);
+    let coiled_coils = count_coiled_coils_28(residues);
+    let longest_idr = longest_idr_seg20(residues);
+    ConstructTopologyMetrics {
+        has_signal_peptide: sp_end > 0,
+        signal_peptide_end: sp_end,
+        tm_helices,
+        coiled_coils,
+        longest_idr,
+    }
+}
+
+/// Evaluates all four construct-topology sequence properties (`has_signal_peptide`,
+/// `signal_peptide_end`, mature-chain `tm_helices`, `coiled_coils`, and `longest_idr`)
+/// directly from a 5-bit packed `.pvpack` sequence slice in a single fused $O(L)$ SWAR pass
+/// with zero heap allocations.
+#[inline]
+#[must_use]
+pub fn eval_construct_topology_packed(
+    packed_seq: &[u8],
+    seq_len: usize,
+) -> ConstructTopologyMetrics {
+    if seq_len < KYTE_DOOLITTLE_TM_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
+        return ConstructTopologyMetrics::default();
+    }
+    let sp_end = signal_peptide_cleavage_pos_packed(packed_seq, seq_len).unwrap_or(0);
+    let sp_end_usize = usize::from(sp_end);
+    let full_blocks = seq_len >> 3;
+    let rem = seq_len & 7;
+    let mut tm_state = TmRingState::new();
+    let mut cc_state = CoiledCoilRingState::new();
+    let mut idr_state = SegIdrRingState::new();
+    let mut pos = 0usize;
+
+    for s in packed_seq[..full_blocks * 5].as_chunks::<5>().0 {
+        let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let mut w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
+        for _ in 0..8 {
+            let code = (w40 & 0x1F) as u8;
+            if pos >= sp_end_usize {
+                tm_state.step(KYTE_DOOLITTLE_TENTHS_32[usize::from(code)]);
+            }
+            cc_state.step(code);
+            idr_state.step(code);
+            pos += 1;
+            w40 >>= 5;
+        }
+    }
+
+    if rem > 0 {
+        let mut w_rem = unpack_tail_w40(&packed_seq[full_blocks * 5..], 0);
+        for _ in 0..rem {
+            let code = (w_rem & 0x1F) as u8;
+            if pos >= sp_end_usize {
+                tm_state.step(KYTE_DOOLITTLE_TENTHS_32[usize::from(code)]);
+            }
+            cc_state.step(code);
+            idr_state.step(code);
+            pos += 1;
+            w_rem >>= 5;
+        }
+    }
+
+    ConstructTopologyMetrics {
+        has_signal_peptide: sp_end > 0,
+        signal_peptide_end: sp_end,
+        tm_helices: tm_state.count,
+        coiled_coils: cc_state.count,
+        longest_idr: idr_state.max_idr_len,
+    }
 }
