@@ -1415,21 +1415,64 @@ impl ConstructTopologyMetrics {
     }
 }
 
-#[inline]
-const fn is_sp_minus1_code(code: u8) -> bool {
-    matches!(
-        code,
-        0 | 1 | 5 | 15 | 16 // A, C, G, S, T
-    )
-}
+/// Number of N-terminal residues inspected by the von Heijne tripartite signal peptide scanner (`INV-SP-VON-HEIJNE-AXA-1`).
+pub const SP_SCAN_WINDOW: usize = 35;
 
-#[inline]
-const fn is_sp_minus3_code(code: u8) -> bool {
-    matches!(
-        code,
-        0 | 1 | 5 | 7 | 9 | 15 | 16 | 17 // A, C, G, I, L, S, T, V
-    )
-}
+/// von Heijne (1986) Signal Peptidase I `P1` (`-1`) log-odds weight LUT indexed by 5-bit `Residue` code (`0..32`).
+///
+/// Positive weights (`> 0`) mark catalytically permitted small neutral side chains in the S1 pocket:
+/// `Ala (32) > Gly (24) > Ser (22) > Cys (14) > Thr (12)`; all other codes are forbidden (`-64`).
+pub const VON_HEIJNE_MINUS1_WEIGHTS_32: [i8; 32] = [
+    32,  // A (0)
+    14,  // C (1)
+    -64, // D (2)
+    -64, // E (3)
+    -64, // F (4)
+    24,  // G (5)
+    -64, // H (6)
+    -64, // I (7)
+    -64, // K (8)
+    -64, // L (9)
+    -64, // M (10)
+    -64, // N (11)
+    -64, // P (12)
+    -64, // Q (13)
+    -64, // R (14)
+    22,  // S (15)
+    12,  // T (16)
+    -64, // V (17)
+    -64, // W (18)
+    -64, // Y (19)
+    -64, -64, -64, -64, -64, -64, -64, -64, -64, -64, -64, -64,
+];
+
+/// von Heijne (1986) Signal Peptidase I `P3` (`-3`) log-odds weight LUT indexed by 5-bit `Residue` code (`0..32`).
+///
+/// Positive weights (`> 0`) mark catalytically permitted small neutral or aliphatic residues in the S3 pocket:
+/// `Ala (28) > Val (24) > Ser (20) > Thr (18) > Cys (16) > Gly (14) > Ile (10) > Leu (8)`; all other codes are forbidden (`-64`).
+pub const VON_HEIJNE_MINUS3_WEIGHTS_32: [i8; 32] = [
+    28,  // A (0)
+    16,  // C (1)
+    -64, // D (2)
+    -64, // E (3)
+    -64, // F (4)
+    14,  // G (5)
+    -64, // H (6)
+    10,  // I (7)
+    -64, // K (8)
+    8,   // L (9)
+    -64, // M (10)
+    -64, // N (11)
+    -64, // P (12)
+    -64, // Q (13)
+    -64, // R (14)
+    20,  // S (15)
+    18,  // T (16)
+    24,  // V (17)
+    -64, // W (18)
+    -64, // Y (19)
+    -64, -64, -64, -64, -64, -64, -64, -64, -64, -64, -64, -64,
+];
 
 #[inline]
 const fn is_sp_charged_or_pro_code(code: u8) -> bool {
@@ -1447,19 +1490,43 @@ const fn is_sp_c_region_polar_or_turn_code(code: u8) -> bool {
     )
 }
 
+#[inline]
+fn is_unbroken_tm_signal_anchor(codes: &[u8; SP_SCAN_WINDOW], h_start: usize) -> bool {
+    if h_start + KYTE_DOOLITTLE_TM_WINDOW > SP_SCAN_WINDOW {
+        return false;
+    }
+    let window = &codes[h_start..h_start + KYTE_DOOLITTLE_TM_WINDOW];
+    let mut sum19 = 0i32;
+    for &c in window {
+        if is_sp_charged_or_pro_code(c) || c >= 20 {
+            return false;
+        }
+        sum19 += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(c)]);
+    }
+    sum19 >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS
+        && !window[8..]
+            .iter()
+            .copied()
+            .any(is_sp_c_region_polar_or_turn_code)
+}
+
 /// Evaluates the von Heijne tripartite (`n-region`, 8-aa hydrophobic `h-region`, polar `c-region`
-/// with `(-3, -1)` small neutral cleavage motif) signal peptide model on the first 30 residue
-/// 5-bit codes (`0..32`) when `seq_len >= MIN_SIGNAL_PEPTIDE_SEQ_LEN` (`35`).
+/// with `[-3, -1]` `AxA` log-odds weight matrix and `P1' != Pro` gate) signal peptide model on the
+/// first 35 residue 5-bit codes (`0..32`) when `seq_len >= MIN_SIGNAL_PEPTIDE_SEQ_LEN` (`35`,
+/// `INV-SP-VON-HEIJNE-AXA-1`, `INV-SP-ZERO-ALLOC-2`).
 ///
-/// Returns `Some(cleave_end)` (`10..=29`, 0-based start of mature chain) if a cleavable N-terminal
-/// secretory signal peptide is present, or `None` if absent or if the N-terminus is an unbroken
-/// transmembrane signal-anchor helix.
+/// Returns `Some(cleave_end)` (`10..=34`, 0-based start of mature chain) maximizing the von Heijne
+/// cleavage score if a cleavable N-terminal secretory signal peptide is present, or `None` if absent
+/// or if the N-terminus is an unbroken transmembrane signal-anchor helix.
 #[inline]
 #[must_use]
-fn signal_peptide_cleavage_from_codes30(codes: &[u8; 30]) -> Option<u8> {
+fn signal_peptide_cleavage_from_codes35(codes: &[u8; SP_SCAN_WINDOW]) -> Option<u8> {
     let mut basic_n = 0u8;
     let mut acidic_n = 0u8;
-    for h_start in 1usize..=14 {
+    let mut best_score = i32::MIN;
+    let mut best_cleave: Option<u8> = None;
+
+    for h_start in 1usize..=16 {
         let prev = codes[h_start - 1];
         if matches!(prev, 6 | 8 | 14) {
             basic_n += 1;
@@ -1478,52 +1545,76 @@ fn signal_peptide_cleavage_from_codes30(codes: &[u8; 30]) -> Option<u8> {
             }
             h_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(c)]);
         }
-        if !h_valid || h_sum < 160 {
+        if !h_valid || h_sum < 160 || is_unbroken_tm_signal_anchor(codes, h_start) {
             continue;
         }
-        let c_max = (h_start + 15).min(28);
+        let c_max = (h_start + 16).min(SP_SCAN_WINDOW - 2);
         let mut has_polar_c = false;
         for c_pos in (h_start + 8)..=c_max {
             if is_sp_c_region_polar_or_turn_code(codes[c_pos]) {
                 has_polar_c = true;
             }
-            if c_pos >= h_start + 9
-                && is_sp_minus1_code(codes[c_pos])
-                && is_sp_minus3_code(codes[c_pos - 2])
-                && (has_polar_c || is_sp_c_region_polar_or_turn_code(codes[c_pos + 1]))
+            if c_pos < h_start + 9 {
+                continue;
+            }
+            let w_m1 = VON_HEIJNE_MINUS1_WEIGHTS_32[usize::from(codes[c_pos] & 0x1F)];
+            let w_m3 = VON_HEIJNE_MINUS3_WEIGHTS_32[usize::from(codes[c_pos - 2] & 0x1F)];
+            let p2_code = codes[c_pos - 1];
+            let p1_prime_code = codes[c_pos + 1];
+            if w_m1 <= 0
+                || w_m3 <= 0
+                || p2_code == 12
+                || p1_prime_code == 12
+                || (!has_polar_c && !is_sp_c_region_polar_or_turn_code(p1_prime_code))
             {
-                let local_kd = i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(codes[c_pos - 1])])
-                    + i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(codes[c_pos])])
-                    + i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(codes[c_pos + 1])]);
-                if local_kd <= 50 {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "c_pos <= 28 guarantees c_pos + 1 <= 29 fits in u8"
-                    )]
-                    return Some((c_pos + 1) as u8);
+                continue;
+            }
+            let local_kd = i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(p2_code & 0x1F)])
+                + i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(codes[c_pos] & 0x1F)])
+                + i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(p1_prime_code & 0x1F)]);
+            if local_kd > 50 {
+                continue;
+            }
+            let turn_start = (c_pos.saturating_sub(6)).max(h_start + 6);
+            let has_turn_breaker = codes[turn_start..c_pos - 2]
+                .iter()
+                .any(|&c| matches!(c, 5 | 12 | 15));
+            let turn_bonus = if has_turn_breaker { 6 } else { 0 };
+            let n_bonus = i32::from(basic_n.saturating_sub(acidic_n)) * 4;
+            let score =
+                i32::from(w_m1) + i32::from(w_m3) + turn_bonus + n_bonus + (h_sum - 160) / 8
+                    - local_kd / 4;
+            if score > best_score {
+                best_score = score;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "c_pos <= 33 guarantees c_pos + 1 <= 34 fits in u8"
+                )]
+                {
+                    best_cleave = Some((c_pos + 1) as u8);
                 }
             }
         }
     }
-    None
+    best_cleave
 }
 
-/// Detects a cleavable N-terminal secretory signal peptide within `aa 1..30` (`residues.len() >= 35`),
-/// returning the 1-based cleavage end offset (`10..=29`, i.e., 0-based start of the mature chain).
+/// Detects a cleavable N-terminal secretory signal peptide within `aa 1..35` (`residues.len() >= 35`),
+/// returning the 1-based cleavage end offset (`10..=34`, i.e., 0-based start of the mature chain).
 #[inline]
 #[must_use]
 pub fn signal_peptide_cleavage_pos(residues: &[Residue]) -> Option<u8> {
     if residues.len() < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
         return None;
     }
-    let mut codes = [0u8; 30];
-    for (slot, &r) in codes.iter_mut().zip(residues.iter().take(30)) {
+    let mut codes = [0u8; SP_SCAN_WINDOW];
+    for (slot, &r) in codes.iter_mut().zip(residues.iter().take(SP_SCAN_WINDOW)) {
         *slot = r.as_u8() & 0x1F;
     }
-    signal_peptide_cleavage_from_codes30(&codes)
+    signal_peptide_cleavage_from_codes35(&codes)
 }
 
-/// Detects a cleavable N-terminal secretory signal peptide within `aa 1..30` (`seq_len >= 35`)
+/// Detects a cleavable N-terminal secretory signal peptide within `aa 1..35` (`seq_len >= 35`)
 /// directly from a 5-bit packed `.pvpack` sequence slice with zero heap allocations.
 #[inline]
 #[must_use]
@@ -1531,8 +1622,8 @@ pub fn signal_peptide_cleavage_pos_packed(packed_seq: &[u8], seq_len: usize) -> 
     if seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN || packed_seq.len() < packed_5bit_byte_len(seq_len) {
         return None;
     }
-    let mut codes = [0u8; 30];
-    for (blk, chunk) in packed_seq[..15].as_chunks::<5>().0.iter().enumerate() {
+    let mut codes = [0u8; SP_SCAN_WINDOW];
+    for (blk, chunk) in packed_seq[..20].as_chunks::<5>().0.iter().enumerate() {
         let lo32 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let mut w40 = u64::from(lo32) | (u64::from(chunk[4]) << 32);
         let base = blk * 8;
@@ -1541,12 +1632,12 @@ pub fn signal_peptide_cleavage_pos_packed(packed_seq: &[u8], seq_len: usize) -> 
             w40 >>= 5;
         }
     }
-    let mut w_tail = unpack_tail_w40(&packed_seq[15..], 0);
-    for slot in codes.iter_mut().skip(24) {
+    let mut w_tail = unpack_tail_w40(&packed_seq[20..], 0);
+    for slot in codes.iter_mut().skip(32) {
         *slot = (w_tail & 0x1F) as u8;
         w_tail >>= 5;
     }
-    signal_peptide_cleavage_from_codes30(&codes)
+    signal_peptide_cleavage_from_codes35(&codes)
 }
 
 #[derive(Copy, Clone)]

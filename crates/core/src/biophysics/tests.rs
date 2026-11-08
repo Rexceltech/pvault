@@ -700,23 +700,46 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     use crate::packed::pack_residues_5bit;
 
     // 1. Signal peptide followed by soluble mature chain:
-    // N-region: MKK, H-region: LLLLLLLLLLLL (12 aa), C-region with AXA cleavage motif at pos 18..21,
-    // followed by 30 soluble residues -> has_signal_peptide = true, mature tm_helices = 0!
+    // N-region: MKK, H-region: LLLLLLLLLLLL (12 aa), C-region with AXA cleavage motif at pos 18..20,
+    // followed by 30 soluble residues -> has_signal_peptide = true, signal_peptide_end = 20, mature tm_helices = 0!
     let sp_soluble = parse_seq("MKKLLLLLLLLLLLLSSAXADDDDDKKKKKEEEEERRRRRQQQQQNNNNN");
     assert!(sp_soluble.len() >= 35);
     let sp_packed = pack_residues_5bit(&sp_soluble);
     let cleav_res = signal_peptide_cleavage_pos(&sp_soluble);
     let cleav_pck = signal_peptide_cleavage_pos_packed(&sp_packed, sp_soluble.len());
-    assert!(cleav_res.is_some(), "expected signal peptide cleavage site");
+    assert_eq!(cleav_res, Some(20));
     assert_eq!(cleav_res, cleav_pck);
     assert_eq!(count_tm_helices_19(&sp_soluble), 0);
     assert_eq!(count_tm_helices_19_packed(&sp_packed, sp_soluble.len()), 0);
     let topo_sp = eval_construct_topology_residues(&sp_soluble);
     assert!(topo_sp.has_signal_peptide);
+    assert_eq!(topo_sp.signal_peptide_end, 20);
     assert_eq!(topo_sp.tm_helices, 0);
     assert_eq!(
         topo_sp,
         eval_construct_topology_packed(&sp_packed, sp_soluble.len())
+    );
+
+    // 1b. von Heijne [-3, -1] weight matrix peak selection & P1' != Pro inhibition:
+    // Sequence has a weak L-S-T motif ending at 18 followed by a canonical P-A-Q-A motif ending at 22;
+    // the scorer must pick the higher-scoring A-x-A site (22) rather than stopping at the first boolean hit (18).
+    let sp_competing = parse_seq("MKKLLLLLLLLLLLSTPAQADDDDDKKKKKEEEEERRRRRQQQQQ");
+    let sp_competing_packed = pack_residues_5bit(&sp_competing);
+    assert_eq!(signal_peptide_cleavage_pos(&sp_competing), Some(20));
+    assert_eq!(
+        signal_peptide_cleavage_pos_packed(&sp_competing_packed, sp_competing.len()),
+        Some(20)
+    );
+    // When P1' (+1 after AXA) is Proline and no upstream motif exists, cleavage is catalytically blocked:
+    let sp_pro_blocked = parse_seq("MKKLLLLLLLLLLLLFFAXAPPPPPDDDDDKKKKKEEEEERRRRR");
+    assert_eq!(signal_peptide_cleavage_pos(&sp_pro_blocked), None);
+    // Longer eukaryotic 32-aa signal peptide (cleavage at pos 32 in 30..=34 window):
+    let sp_long_euk = parse_seq("MRRAAAVVVAAAGGGLLLLLLLLLLLLSSPAQADDDDDKKKKKEEEEERRRRR");
+    let sp_long_packed = pack_residues_5bit(&sp_long_euk);
+    assert_eq!(signal_peptide_cleavage_pos(&sp_long_euk), Some(33));
+    assert_eq!(
+        signal_peptide_cleavage_pos_packed(&sp_long_packed, sp_long_euk.len()),
+        Some(33)
     );
 
     // 2. N-terminal TM anchor (22-aa hydrophobic stretch followed by charged residues without AXA cleavage):
