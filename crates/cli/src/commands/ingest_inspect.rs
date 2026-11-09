@@ -972,6 +972,7 @@ pub(crate) fn cmd_audit(
         "error_count": audit_report.error_count,
         "warning_count": audit_report.warning_count,
         "info_count": audit_report.info_count,
+        "pass_count": audit_report.pass_count,
         "intent": audit_report.intent,
         "diagnostics": audit_report.diagnostics,
         "audit": audit_report,
@@ -1117,14 +1118,16 @@ fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &ser
     let err_cnt = val["error_count"].as_u64().unwrap_or(0);
     let warn_cnt = val["warning_count"].as_u64().unwrap_or(0);
     let info_cnt = val["info_count"].as_u64().unwrap_or(0);
+    let pass_cnt = val["pass_count"].as_u64().unwrap_or(0);
     println!(
-        "Pre-Flight Construct Audit (Cluster {} in {}): {} [errors={}, warnings={}, info={}]",
+        "Pre-Flight Construct Audit (Cluster {} in {}): {} [errors={}, warnings={}, info={}, passed={}]",
         cid.get(),
         args.vault.display(),
         status,
         err_cnt,
         warn_cnt,
         info_cnt,
+        pass_cnt,
     );
     if let Some(diags) = val.get("diagnostics").and_then(serde_json::Value::as_array)
         && !diags.is_empty()

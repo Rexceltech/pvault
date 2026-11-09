@@ -22,18 +22,26 @@ pvault inspect \
   --epistasis \
   --construct-seq "ACDEFGHIKLMNPQRSTVWY..."
 
-# Unified Pre-Flight Construct Audit: evaluate wet-lab developability,
+# Unified Pre-Flight Construct Audit: evaluate single- or multi-chain FASTA
+# constructs (--fasta or --construct-seq), compartment intent (--intent
+# cytosolic|secreted|membrane), multimer pairing (--pairing greedy|operon),
 # pre-/post-cleavage profile, pH 7.4 buffer stability, rank a batch of up to
-# 128 FASTA candidates, and scan a 1-indexed saturation mutagenesis window
+# 128 FASTA candidates (--batch-fasta), and scan a 1-indexed saturation
+# mutagenesis window (--dms-window; pass --no-rescue to skip ortholog search)
 pvault audit \
   --vault pfam_seed.pvault \
+  --p3d structures.p3d \
   --family PF00001 \
+  --fasta candidate_complex.fasta \
   --intent cytosolic \
+  --pairing operon \
   --batch-fasta candidates.fasta \
   --dms-window 1..32 \
   --top-k 16 \
   --json
 ```
+
+`pvault audit` returns a unified pre-flight report (`status: "pass" | "warning" | "error"`, `error_count`, `warning_count`, `info_count`, `pass_count`, and a sorted `diagnostics` array) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`) and **4 severity tiers** (`error`, `warning`, `info`, and `pass`).
 
 ---
 

@@ -163,6 +163,7 @@ pub struct ConstructAuditReportDto {
     pub error_count: usize,
     pub warning_count: usize,
     pub info_count: usize,
+    pub pass_count: usize,
     pub intent: ConstructCompartmentIntent,
     pub novelty_status: String,
     pub paired_species_count: usize,
@@ -457,6 +458,7 @@ impl<S: VaultStorage> VaultService<S> {
             error_count: 0,
             warning_count: 0,
             info_count: 0,
+            pass_count: 0,
             intent: input.query.intent,
             novelty_status,
             paired_species_count,
@@ -1403,12 +1405,12 @@ fn append_chain_nterm_and_cap_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cp = &chain.cleavage_profile;
-    if intent == ConstructCompartmentIntent::Cytosolic
+    let missing_met = intent == ConstructCompartmentIntent::Cytosolic
         && cp.detected_tags.is_empty()
         && !chain.has_signal_peptide
         && cp.mature_n_degron.first_residue != 'M'
-        && cp.mature_n_degron.first_residue != '-'
-    {
+        && cp.mature_n_degron.first_residue != '-';
+    if missing_met {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::CleavageAndTermini,
@@ -1429,7 +1431,9 @@ fn append_chain_nterm_and_cap_diagnostics(
         });
     }
     let nd = &cp.mature_n_degron;
-    if nd.ecoli_direct.tier.is_destabilizing() || nd.eukaryotic_direct.tier.is_destabilizing() {
+    let degron_risk =
+        nd.ecoli_direct.tier.is_destabilizing() || nd.eukaryotic_direct.tier.is_destabilizing();
+    if degron_risk {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::CleavageAndTermini,
@@ -1451,7 +1455,36 @@ fn append_chain_nterm_and_cap_diagnostics(
             action_kind: None,
             action_payload: None,
         });
+    } else if !missing_met && !cp.nt_pyroglutamate_risk {
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Pass,
+            category: ConstructDiagnosticCategory::CleavageAndTermini,
+            chain_index: Some(chain.chain_index),
+            chain_header: Some(chain.header.clone()),
+            span_1based: Some([
+                cp.mature_start_1based,
+                cp.mature_start_1based.saturating_add(1).min(cp.mature_end_1based),
+            ]),
+            code: "N_TERM_HALF_LIFE_PASS".to_owned(),
+            message: format!(
+                "Stabilizing N-terminus ('{}{}'): E. coli t1/2 {}, Eukaryotic t1/2 {} (no pyroglutamate cyclization risk).",
+                nd.first_residue,
+                nd.penultimate_residue,
+                nd.ecoli_direct.estimated_half_life,
+                nd.eukaryotic_direct.estimated_half_life,
+            ),
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        });
     }
+    append_chain_boundary_cap_diagnostic(chain, out);
+}
+
+fn append_chain_boundary_cap_diagnostic(
+    chain: &ChainViabilityDto,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
     let cap = &chain.boundary_cap_audit;
     if cap.has_cap_defect() {
         out.push(ConstructDiagnosticItemDto {
@@ -1473,6 +1506,22 @@ fn append_chain_nterm_and_cap_diagnostics(
                 "{}:{}",
                 cap.snapped_start_1based, cap.snapped_end_1based
             )),
+        });
+    } else {
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Pass,
+            category: ConstructDiagnosticCategory::CleavageAndTermini,
+            chain_index: Some(chain.chain_index),
+            chain_header: Some(chain.header.clone()),
+            span_1based: Some([cap.snapped_start_1based, cap.snapped_end_1based]),
+            code: "TERMINAL_BOUNDARY_CAP_PASS".to_owned(),
+            message: format!(
+                "N/C-terminal boundaries ({}..={}) are cleanly loop-capped without hydrophobic overhang.",
+                cap.snapped_start_1based, cap.snapped_end_1based
+            ),
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
         });
     }
 }
@@ -1533,6 +1582,27 @@ fn append_chain_signal_diagnostics(
     }
 }
 
+fn make_chain_pass_diagnostic(
+    chain: &ChainViabilityDto,
+    category: ConstructDiagnosticCategory,
+    span_1based: Option<[u16; 2]>,
+    code: &str,
+    message: String,
+) -> ConstructDiagnosticItemDto {
+    ConstructDiagnosticItemDto {
+        severity: ConstructDiagnosticSeverity::Pass,
+        category,
+        chain_index: Some(chain.chain_index),
+        chain_header: Some(chain.header.clone()),
+        span_1based,
+        code: code.to_owned(),
+        message,
+        remediation: None,
+        action_kind: None,
+        action_payload: None,
+    }
+}
+
 fn append_chain_tm_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -1545,27 +1615,30 @@ fn append_chain_tm_diagnostics(
             crop.recommended_start_pos, crop.recommended_end_pos
         )
     });
+    let span = Some([crop.recommended_start_pos, crop.recommended_end_pos]);
+    let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     match (intent, chain.tm_helices) {
         (ConstructCompartmentIntent::Cytosolic, tm) if tm >= 1 => {
+            let rem = if crop.crop_applied {
+                format!(
+                    "Crop to soluble ectodomain/cytosolic core ({}..={}) or switch compartment intent to Membrane.",
+                    crop.recommended_start_pos, crop.recommended_end_pos
+                )
+            } else {
+                "Switch compartment intent to Membrane (detergent/nanodisc) or swap to a soluble backup ortholog."
+                    .to_owned()
+            };
             out.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Error,
-                category: ConstructDiagnosticCategory::TopologyAndIntent,
+                category: cat,
                 chain_index: Some(chain.chain_index),
                 chain_header: Some(chain.header.clone()),
-                span_1based: Some([crop.recommended_start_pos, crop.recommended_end_pos]),
+                span_1based: span,
                 code: "TM_IN_CYTOSOLIC".to_owned(),
                 message: format!(
                     "{tm} transmembrane helix/helices detected (19-aa Kyte-Doolittle >= 1.60) under Cytosolic expression intent."
                 ),
-                remediation: Some(if crop.crop_applied {
-                    format!(
-                        "Crop to soluble ectodomain/cytosolic core ({}..={}) or switch compartment intent to Membrane.",
-                        crop.recommended_start_pos, crop.recommended_end_pos
-                    )
-                } else {
-                    "Switch compartment intent to Membrane (detergent/nanodisc) or swap to a soluble backup ortholog."
-                        .to_owned()
-                }),
+                remediation: Some(rem),
                 action_kind: crop.crop_applied.then(|| "crop_core".to_owned()),
                 action_payload: crop_payload,
             });
@@ -1573,10 +1646,10 @@ fn append_chain_tm_diagnostics(
         (ConstructCompartmentIntent::Secreted, tm) if tm >= 1 => {
             out.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::TopologyAndIntent,
+                category: cat,
                 chain_index: Some(chain.chain_index),
                 chain_header: Some(chain.header.clone()),
-                span_1based: Some([crop.recommended_start_pos, crop.recommended_end_pos]),
+                span_1based: span,
                 code: "TM_ANCHOR_IN_SECRETED".to_owned(),
                 message: format!(
                     "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
@@ -1592,7 +1665,7 @@ fn append_chain_tm_diagnostics(
         (ConstructCompartmentIntent::Membrane, 0) => {
             out.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::TopologyAndIntent,
+                category: cat,
                 chain_index: Some(chain.chain_index),
                 chain_header: Some(chain.header.clone()),
                 span_1based: None,
@@ -1603,22 +1676,29 @@ fn append_chain_tm_diagnostics(
                 action_payload: Some("cytosolic".to_owned()),
             });
         }
-        (ConstructCompartmentIntent::Membrane, tm) => {
-            out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Info,
-                category: ConstructDiagnosticCategory::TopologyAndIntent,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: None,
-                code: "TM_TOPOLOGY_CONFIRMED".to_owned(),
-                message: format!(
-                    "{tm} transmembrane helix/helices confirmed for Membrane expression intent."
-                ),
-                remediation: None,
-                action_kind: None,
-                action_payload: None,
-            });
-        }
+        (ConstructCompartmentIntent::Membrane, tm) => out.push(make_chain_pass_diagnostic(
+            chain,
+            cat,
+            None,
+            "TM_TOPOLOGY_CONFIRMED",
+            format!("{tm} transmembrane helix/helices confirmed for Membrane expression intent (max 19-aa hydropathy = {:+.2}).", chain.max_hydro_19),
+        )),
+        (ConstructCompartmentIntent::Cytosolic, 0) if !chain.has_signal_peptide => out.push(
+            make_chain_pass_diagnostic(
+                chain,
+                cat,
+                None,
+                "CYTOSOLIC_SOLUBLE_TOPOLOGY_PASS",
+                format!("0 transmembrane helices (max 19-aa hydropathy = {:+.2} < 1.60) and no secretory leader under Cytosolic intent.", chain.max_hydro_19),
+            ),
+        ),
+        (ConstructCompartmentIntent::Secreted, 0) => out.push(make_chain_pass_diagnostic(
+            chain,
+            cat,
+            None,
+            "SECRETED_ECTODOMAIN_TOPOLOGY_PASS",
+            format!("0 mature transmembrane anchors (max 19-aa hydropathy = {:+.2} < 1.60) under Secreted intent.", chain.max_hydro_19),
+        )),
         _ => {}
     }
 }
@@ -1671,6 +1751,17 @@ fn append_chain_disorder_and_gravy_diagnostics(
             action_kind: None,
             action_payload: None,
         });
+    } else if chain.longest_idr < 50 {
+        out.push(make_chain_pass_diagnostic(
+            chain,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            None,
+            "GLOBULAR_ORDER_AND_HYDROPATHY_PASS",
+            format!(
+                "Globular disorder/hydropathy within target range (longest IDR = {} aa < 50 aa, GRAVY = {:+.2}, aliphatic index = {:.1}).",
+                chain.longest_idr, chain.gravy, chain.aliphatic_index
+            ),
+        ));
     }
 }
 
@@ -1703,6 +1794,17 @@ fn append_chain_buffer_and_chemical_diagnostics(
             action_kind: None,
             action_payload: None,
         });
+    } else {
+        out.push(make_chain_pass_diagnostic(
+            chain,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            None,
+            "BUFFER_SOLUBILITY_PH74_PASS",
+            format!(
+                "Safe pH 7.4 solubility buffer window: active pI = {:.2}, net charge Z(pH 7.4) = {:+.1} (|Z| >= 2.0).",
+                buf.active_pi, buf.net_charge_ph74
+            ),
+        ));
     }
 
     if let Some(first) = chain.chemical_liabilities.first() {
@@ -1738,6 +1840,14 @@ fn append_chain_buffer_and_chemical_diagnostics(
             action_kind: None,
             action_payload: None,
         });
+    } else {
+        out.push(make_chain_pass_diagnostic(
+            chain,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            None,
+            "NO_COIL_CHEMICAL_LIABILITIES_PASS",
+            "0 coil/surface-exposed deamidation (NG/NS), Asp isomerization (DG/DS), or acid-cleavage (DP) hotspots detected.".to_owned(),
+        ));
     }
 
     if intent == ConstructCompartmentIntent::Secreted && !nglyc_spans.is_empty() {
@@ -1771,58 +1881,7 @@ fn append_chain_surface_and_cys_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     if let Some(ref surf) = chain.surface_audit {
-        if !surf.exposed_free_cysteines.is_empty()
-            && matches!(
-                intent,
-                ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted
-            )
-        {
-            let first_cys = surf.exposed_free_cysteines[0].residue_1based;
-            out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: Some([first_cys, first_cys]),
-                code: "EXPOSED_FREE_CYSTEINE_3D".to_owned(),
-                message: format!(
-                    "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure (HSE-up <= 12; {} disulfide pair(s), {} buried free Cys).",
-                    surf.exposed_free_cysteines.len(),
-                    surf.disulfide_pairs.len(),
-                    surf.buried_free_cysteines_count
-                ),
-                remediation: Some(
-                    "Mutate exposed free Cys to Ser/Ala or maintain 1-5 mM TCEP/DTT in purification buffers."
-                        .to_owned(),
-                ),
-                action_kind: None,
-                action_payload: None,
-            });
-        }
-        if !surf.surface_aggregation_patches.is_empty() {
-            let first_patch = surf.surface_aggregation_patches[0].residue_1based;
-            let pross_payload = format_pross_rescue_payload(chain.construct_rescue.as_ref());
-            out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: Some([first_patch, first_patch]),
-                code: "SURFACE_HYDROPHOBIC_PATCH_SAP".to_owned(),
-                message: format!(
-                    "{} solvent-exposed hydrophobic patch residue(s) with SAP-8Å >= 1.25 (max SAP-8Å = {:.2}).",
-                    surf.surface_aggregation_patches.len(),
-                    surf.max_sap_8a
-                ),
-                remediation: Some(if let Some(ref muts) = pross_payload {
-                    format!("Apply evolutionarily tolerated PROSS surface solubilizing mutation(s): {muts}.")
-                } else {
-                    "Consider surface solubilizing point mutations on high-SAP hydrophobic residues.".to_owned()
-                }),
-                action_kind: pross_payload.as_ref().map(|_| "apply_pross".to_owned()),
-                action_payload: pross_payload,
-            });
-        }
+        append_chain_3d_surface_diagnostics(chain, surf, intent, out);
     } else if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
@@ -1861,6 +1920,92 @@ fn append_chain_surface_and_cys_diagnostics(
             action_kind: None,
             action_payload: None,
         });
+    } else {
+        out.push(make_chain_pass_diagnostic(
+            chain,
+            ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            None,
+            "CYSTEINE_1D_COUNT_PASS",
+            format!(
+                "1D cysteine count ({} Cys) is compatible with {} expression intent.",
+                chain.cys_count,
+                intent.as_str()
+            ),
+        ));
+    }
+}
+
+fn append_chain_3d_surface_diagnostics(
+    chain: &ChainViabilityDto,
+    surf: &ChainSurfaceAuditDto,
+    intent: ConstructCompartmentIntent,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let cys_warn = !surf.exposed_free_cysteines.is_empty()
+        && matches!(
+            intent,
+            ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted
+        );
+    if cys_warn {
+        let first_cys = surf.exposed_free_cysteines[0].residue_1based;
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Warning,
+            category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            chain_index: Some(chain.chain_index),
+            chain_header: Some(chain.header.clone()),
+            span_1based: Some([first_cys, first_cys]),
+            code: "EXPOSED_FREE_CYSTEINE_3D".to_owned(),
+            message: format!(
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure (HSE-up <= 12; {} disulfide pair(s), {} buried free Cys).",
+                surf.exposed_free_cysteines.len(),
+                surf.disulfide_pairs.len(),
+                surf.buried_free_cysteines_count
+            ),
+            remediation: Some(
+                "Mutate exposed free Cys to Ser/Ala or maintain 1-5 mM TCEP/DTT in purification buffers."
+                    .to_owned(),
+            ),
+            action_kind: None,
+            action_payload: None,
+        });
+    }
+    let sap_warn = !surf.surface_aggregation_patches.is_empty();
+    if sap_warn {
+        let first_patch = surf.surface_aggregation_patches[0].residue_1based;
+        let pross_payload = format_pross_rescue_payload(chain.construct_rescue.as_ref());
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Warning,
+            category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            chain_index: Some(chain.chain_index),
+            chain_header: Some(chain.header.clone()),
+            span_1based: Some([first_patch, first_patch]),
+            code: "SURFACE_HYDROPHOBIC_PATCH_SAP".to_owned(),
+            message: format!(
+                "{} solvent-exposed hydrophobic patch residue(s) with SAP-8Å >= 1.25 (max SAP-8Å = {:.2}).",
+                surf.surface_aggregation_patches.len(),
+                surf.max_sap_8a
+            ),
+            remediation: Some(if let Some(ref muts) = pross_payload {
+                format!("Apply evolutionarily tolerated PROSS surface solubilizing mutation(s): {muts}.")
+            } else {
+                "Consider surface solubilizing point mutations on high-SAP hydrophobic residues.".to_owned()
+            }),
+            action_kind: pross_payload.as_ref().map(|_| "apply_pross".to_owned()),
+            action_payload: pross_payload,
+        });
+    }
+    if !cys_warn && !sap_warn {
+        out.push(make_chain_pass_diagnostic(
+            chain,
+            ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            None,
+            "SURFACE_3D_AND_CYS_PASS",
+            format!(
+                "3D surface and cysteine redox check passed (max SAP-8Å = {:.2} < 1.25, 0 exposed free Cys, {} disulfide pair(s)).",
+                surf.max_sap_8a,
+                surf.disulfide_pairs.len()
+            ),
+        ));
     }
 }
 
@@ -1880,55 +2025,66 @@ fn append_chain_evolutionary_diagnostics(
     chain: &ChainViabilityDto,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    if !chain.violations.is_empty() {
+    let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
+    if let Some(first_v) = chain.violations.first() {
         let has_critical = chain
             .violations
             .iter()
             .any(|v| v.in_cofactor_contact || v.shannon_entropy_bits <= 0.15);
-        let first_v = &chain.violations[0];
         let span_pos = first_v
             .query_pos_1based
             .unwrap_or(first_v.centroid_col_1based);
+        let (sev, code) = if has_critical {
+            (
+                ConstructDiagnosticSeverity::Error,
+                "ULTRACONSERVED_VIOLATION",
+            )
+        } else {
+            (
+                ConstructDiagnosticSeverity::Warning,
+                "CONSERVED_COLUMN_VIOLATION",
+            )
+        };
+        let cofactor_tag = if first_v.in_cofactor_contact {
+            ", cofactor contact"
+        } else {
+            ""
+        };
         out.push(ConstructDiagnosticItemDto {
-            severity: if has_critical {
-                ConstructDiagnosticSeverity::Error
-            } else {
-                ConstructDiagnosticSeverity::Warning
-            },
-            category: ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            severity: sev,
+            category: cat,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: Some([span_pos, span_pos]),
-            code: if has_critical {
-                "ULTRACONSERVED_VIOLATION".to_owned()
-            } else {
-                "CONSERVED_COLUMN_VIOLATION".to_owned()
-            },
+            code: code.to_owned(),
             message: format!(
-                "{} conserved clade column violation(s) detected (top: column {} expects '{}', H = {:.2} bits{}).",
+                "{} conserved clade column violation(s) detected (top: column {} expects '{}', H = {:.2} bits{cofactor_tag}).",
                 chain.violations.len(),
                 first_v.centroid_col_1based,
                 first_v.conserved_residue,
                 first_v.shannon_entropy_bits,
-                if first_v.in_cofactor_contact {
-                    ", cofactor contact"
-                } else {
-                    ""
-                }
             ),
-            remediation: Some(
-                "Restore wild-type clade consensus residue(s) at ultraconserved / cofactor-contact positions."
-                    .to_owned(),
-            ),
+            remediation: Some("Restore wild-type clade consensus residue(s) at ultraconserved / cofactor-contact positions.".to_owned()),
             action_kind: None,
             action_payload: None,
         });
-    }
-
-    if chain.homolog_count == 0 {
+    } else if chain.homolog_count > 0 {
+        let delta_str = chain
+            .construct_fitness
+            .as_ref()
+            .map(|f| format!(", ΔE = {:+.2}", f.delta_e_total))
+            .unwrap_or_default();
+        out.push(make_chain_pass_diagnostic(
+            chain,
+            cat,
+            None,
+            "CLADE_CONSERVATION_PASS",
+            format!("0 conserved clade or cofactor-contact column violations across {} homologs (Neff = {:.1}{delta_str}).", chain.homolog_count, chain.neff),
+        ));
+    } else {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Info,
-            category: ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            category: cat,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: None,
@@ -1939,7 +2095,13 @@ fn append_chain_evolutionary_diagnostics(
             action_payload: None,
         });
     }
+    append_backup_ortholog_diagnostic(chain, out);
+}
 
+fn append_backup_ortholog_diagnostic(
+    chain: &ChainViabilityDto,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
     if let Some(top_orth) = chain.backup_orthologs.first() {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Info,
@@ -2005,6 +2167,20 @@ fn append_novelty_diagnostics(
                 remediation: None,
                 action_kind: top_pdb.as_ref().map(|_| "open_pdb".to_owned()),
                 action_payload: top_pdb,
+            });
+        }
+        "novel_monomer" | "novel_complex" => {
+            diagnostics.push(ConstructDiagnosticItemDto {
+                severity: ConstructDiagnosticSeverity::Pass,
+                category: ConstructDiagnosticCategory::StructuralNovelty,
+                chain_index: None,
+                chain_header: None,
+                span_1based: None,
+                code: "PDB_NOVEL_TARGET_PASS".to_owned(),
+                message: novelty_note.to_owned(),
+                remediation: None,
+                action_kind: None,
+                action_payload: None,
             });
         }
         _ => {}
@@ -2199,6 +2375,7 @@ fn finalize_empty_audit_report(
         error_count: 0,
         warning_count: 0,
         info_count: 0,
+        pass_count: 0,
         intent,
         novelty_status: "none".to_owned(),
         paired_species_count: 0,
@@ -2239,6 +2416,11 @@ fn recompute_report_counts_and_sort(report: &mut ConstructAuditReportDto) {
         .diagnostics
         .iter()
         .filter(|d| d.severity == ConstructDiagnosticSeverity::Info)
+        .count();
+    report.pass_count = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Pass)
         .count();
     report.status = ConstructPreFlightStatus::from_counts(report.error_count, report.warning_count);
 }

@@ -11,17 +11,19 @@ pub const MIN_MATURE_CORE_LEN: usize = 12;
 /// Maximum chemical degradation liability sites reported per chain (`16`).
 pub const MAX_CHEMICAL_LIABILITY_SITES: usize = 16;
 
-/// Closed 3-tier severity for construct audit diagnostics (`Option<ConstructDiagnosticSeverity>` is 1 byte).
+/// Closed 4-tier severity for construct audit diagnostics (`Option<ConstructDiagnosticSeverity>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConstructDiagnosticSeverity {
+    /// Verified wet-lab, structural, or evolutionary check that passed cleanly (`"pass"`).
+    Pass = 1,
     /// Contextual or auto-normalized construct note (`"info"`).
-    Info = 1,
+    Info = 2,
     /// Actionable wet-lab expression, CMC stability, or folding risk (`"warning"`).
-    Warning = 2,
+    Warning = 3,
     /// Syntactic or biological blocker contradicting design intent (`"error"`).
-    Error = 3,
+    Error = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ConstructDiagnosticSeverity>>() == 1);
@@ -31,6 +33,7 @@ impl ConstructDiagnosticSeverity {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Pass => "pass",
             Self::Info => "info",
             Self::Warning => "warning",
             Self::Error => "error",

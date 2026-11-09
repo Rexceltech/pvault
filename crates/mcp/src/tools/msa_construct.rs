@@ -583,6 +583,14 @@ impl<S: VaultStorage> McpServer<S> {
             return;
         };
         if let Some(arr) = obj.get_mut("diagnostics").and_then(Value::as_array_mut) {
+            if arr.len() > 5 {
+                arr.retain(|d| {
+                    !matches!(
+                        d.get("severity").and_then(Value::as_str),
+                        Some("pass" | "info")
+                    )
+                });
+            }
             arr.truncate(5);
         }
         if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
@@ -732,23 +740,23 @@ impl<S: VaultStorage> McpServer<S> {
                 mature_slice
             },
         );
-        let (status, error_count, warning_count, info_count, diagnostics) =
-            build_mcp_preflight_summary(
-                ctx.intent,
-                &biophys,
-                &cleavage_profile,
-                &buffer_audit,
-                summary.violation_count,
-            );
+        let preflight = build_mcp_preflight_summary(
+            ctx.intent,
+            &biophys,
+            &cleavage_profile,
+            &buffer_audit,
+            summary.violation_count,
+        );
         let mut out = json!({
             "vault": ctx.concrete_vname,
             "cluster_id": ctx.cluster_id.get(),
-            "status": status,
-            "error_count": error_count,
-            "warning_count": warning_count,
-            "info_count": info_count,
+            "status": preflight.status,
+            "error_count": preflight.error_count,
+            "warning_count": preflight.warning_count,
+            "info_count": preflight.info_count,
+            "pass_count": preflight.pass_count,
             "intent": ctx.intent,
-            "diagnostics": diagnostics,
+            "diagnostics": preflight.diagnostics,
             "evaluated_seqs": ctx.clade_profile.matched_seq_count,
             "epistasis_gating_mode": ctx.hoisted.gating_mode,
             "construct_len": ctx.construct_residues.len(),
@@ -941,97 +949,113 @@ struct McpViolationEvalCtx<'a, S: VaultStorage> {
     intent: pvault_core::biophysics::ConstructCompartmentIntent,
 }
 
+struct McpPreflightSummary {
+    status: pvault_core::biophysics::ConstructPreFlightStatus,
+    error_count: usize,
+    warning_count: usize,
+    info_count: usize,
+    pass_count: usize,
+    diagnostics: Vec<pvault_query::service::ConstructDiagnosticItemDto>,
+}
+
+fn make_mcp_diag(
+    severity: pvault_core::biophysics::ConstructDiagnosticSeverity,
+    category: pvault_core::biophysics::ConstructDiagnosticCategory,
+    span_1based: Option<[u16; 2]>,
+    code: &str,
+    message: String,
+    remediation: Option<&str>,
+    action_kind: Option<&str>,
+) -> pvault_query::service::ConstructDiagnosticItemDto {
+    pvault_query::service::ConstructDiagnosticItemDto {
+        severity,
+        category,
+        chain_index: Some(0),
+        chain_header: None,
+        span_1based,
+        code: code.to_owned(),
+        message,
+        remediation: remediation.map(str::to_owned),
+        action_kind: action_kind.map(str::to_owned),
+        action_payload: None,
+    }
+}
+
 fn build_mcp_preflight_summary(
     intent: pvault_core::biophysics::ConstructCompartmentIntent,
     biophys: &pvault_core::biophysics::BiophysicsSummaryDto,
     cleavage: &pvault_core::biophysics::CleavageMatureProfileDto,
     buffer: &pvault_core::biophysics::IsoelectricBufferAuditDto,
     violation_count: usize,
-) -> (
-    pvault_core::biophysics::ConstructPreFlightStatus,
-    usize,
-    usize,
-    usize,
-    Vec<pvault_query::service::ConstructDiagnosticItemDto>,
-) {
+) -> McpPreflightSummary {
     use pvault_core::biophysics::{
         ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
         ConstructPreFlightStatus,
     };
-    use pvault_query::service::ConstructDiagnosticItemDto;
 
-    let mut diags = Vec::new();
+    let mut diags = Vec::with_capacity(4);
     if biophys.tm_helices > 0 && intent != ConstructCompartmentIntent::Membrane {
-        diags.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::TopologyAndIntent,
-            chain_index: Some(0),
-            chain_header: None,
-            span_1based: None,
-            code: "TM_HELIX_SOLUBLE_MISMATCH".to_owned(),
-            message: format!(
+        diags.push(make_mcp_diag(
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            None,
+            "TM_HELIX_SOLUBLE_MISMATCH",
+            format!(
                 "{} TM helix span(s) detected under {} intent.",
                 biophys.tm_helices,
                 intent.as_str()
             ),
-            remediation: Some("Apply soluble-core crop or switch intent to membrane.".to_owned()),
-            action_kind: Some("crop_soluble_core".to_owned()),
-            action_payload: None,
-        });
+            Some("Apply soluble-core crop or switch intent to membrane."),
+            Some("crop_soluble_core"),
+        ));
+    } else {
+        diags.push(make_mcp_diag(
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::TopologyAndIntent,
+            None,
+            "TOPOLOGY_INTENT_PASS",
+            format!(
+                "TM helix topology ({} TM) matches {} intent.",
+                biophys.tm_helices,
+                intent.as_str()
+            ),
+            None,
+            None,
+        ));
     }
     if buffer.in_precipitation_zone {
-        diags.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::BufferAndIsoelectric,
-            chain_index: Some(0),
-            chain_header: None,
-            span_1based: None,
-            code: "ISOELECTRIC_BUFFER_CRASH_PH74".to_owned(),
-            message: format!(
+        let rem = format!(
+            "Shift buffer to {} or {}.",
+            buffer.recommended_acidic_buffer, buffer.recommended_basic_buffer
+        );
+        diags.push(make_mcp_diag(
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            None,
+            "ISOELECTRIC_BUFFER_CRASH_PH74",
+            format!(
                 "Mature pI {:.2} (net charge {:+.1} at pH 7.4) is in the isoelectric precipitation zone.",
                 buffer.active_pi, buffer.net_charge_ph74
             ),
-            remediation: Some(format!(
-                "Shift buffer to {} or {}.",
-                buffer.recommended_acidic_buffer, buffer.recommended_basic_buffer
-            )),
-            action_kind: None,
-            action_payload: None,
-        });
-    }
-    if cleavage.nt_pyroglutamate_risk {
-        diags.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(0),
-            chain_header: None,
-            span_1based: Some([cleavage.mature_start_1based, cleavage.mature_start_1based]),
-            code: "MATURE_NT_PYROGLUTAMATE_RISK".to_owned(),
-            message: format!(
-                "Mature N-terminus '{}' risks pyroglutamate cyclization.",
-                cleavage.neo_n_terminus
+            Some(&rem),
+            None,
+        ));
+    } else {
+        diags.push(make_mcp_diag(
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::BufferAndIsoelectric,
+            None,
+            "BUFFER_SOLUBILITY_PH74_PASS",
+            format!(
+                "Safe pH 7.4 solubility buffer window (pI {:.2}, Z = {:+.1}).",
+                buffer.active_pi, buffer.net_charge_ph74
             ),
-            remediation: Some("Use TEV (ENLYFQ/G) or SUMO scarless cleavage.".to_owned()),
-            action_kind: None,
-            action_payload: None,
-        });
+            None,
+            None,
+        ));
     }
-    if violation_count > 0 {
-        diags.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            chain_index: Some(0),
-            chain_header: None,
-            span_1based: None,
-            code: "CONSERVED_COLUMN_VIOLATIONS".to_owned(),
-            message: format!("{violation_count} conserved MSA column violation(s) detected."),
-            remediation: Some(
-                "Inspect violations array to restore wild-type consensus.".to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-        });
-    }
+    diags.extend(build_mcp_nt_and_violation_diags(cleavage, violation_count));
+    diags.sort_by_key(|a| std::cmp::Reverse(a.severity));
     let error_count = diags
         .iter()
         .filter(|d| d.severity == ConstructDiagnosticSeverity::Error)
@@ -1044,6 +1068,74 @@ fn build_mcp_preflight_summary(
         .iter()
         .filter(|d| d.severity == ConstructDiagnosticSeverity::Info)
         .count();
-    let status = ConstructPreFlightStatus::from_counts(error_count, warning_count);
-    (status, error_count, warning_count, info_count, diags)
+    let pass_count = diags
+        .iter()
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Pass)
+        .count();
+    McpPreflightSummary {
+        status: ConstructPreFlightStatus::from_counts(error_count, warning_count),
+        error_count,
+        warning_count,
+        info_count,
+        pass_count,
+        diagnostics: diags,
+    }
+}
+
+fn build_mcp_nt_and_violation_diags(
+    cleavage: &pvault_core::biophysics::CleavageMatureProfileDto,
+    violation_count: usize,
+) -> [pvault_query::service::ConstructDiagnosticItemDto; 2] {
+    use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
+
+    let nt_span = Some([cleavage.mature_start_1based, cleavage.mature_start_1based]);
+    let nt_diag = if cleavage.nt_pyroglutamate_risk {
+        make_mcp_diag(
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            nt_span,
+            "MATURE_NT_PYROGLUTAMATE_RISK",
+            format!(
+                "Mature N-terminus '{}' risks pyroglutamate cyclization.",
+                cleavage.neo_n_terminus
+            ),
+            Some("Use TEV (ENLYFQ/G) or SUMO scarless cleavage."),
+            None,
+        )
+    } else {
+        make_mcp_diag(
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            nt_span,
+            "N_TERM_HALF_LIFE_PASS",
+            format!(
+                "Mature N-terminus '{}' has no pyroglutamate cyclization risk.",
+                cleavage.neo_n_terminus
+            ),
+            None,
+            None,
+        )
+    };
+    let viol_diag = if violation_count > 0 {
+        make_mcp_diag(
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            "CONSERVED_COLUMN_VIOLATIONS",
+            format!("{violation_count} conserved MSA column violation(s) detected."),
+            Some("Inspect violations array to restore wild-type consensus."),
+            None,
+        )
+    } else {
+        make_mcp_diag(
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            "CLADE_CONSERVATION_PASS",
+            "0 conserved MSA column violations detected.".to_owned(),
+            None,
+            None,
+        )
+    };
+    [nt_diag, viol_diag]
 }
