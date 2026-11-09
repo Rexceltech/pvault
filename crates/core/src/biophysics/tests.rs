@@ -798,3 +798,113 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
         ZoneMatch::AllMatch
     );
 }
+
+#[test]
+fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
+    use crate::packed::pack_residues_5bit;
+
+    // 1. Canonical GCN4 leucine zipper (P03069, 32 aa) -> 1 coiled coil, ParallelDimer (N at a):
+    let gcn4 = parse_seq("MKQLEDKVEELLSKNYHLENEVARLKKLVGER");
+    let gcn4_packed = pack_residues_5bit(&gcn4);
+    assert_eq!(count_coiled_coils_28(&gcn4), 1);
+    assert_eq!(count_coiled_coils_28_packed(&gcn4_packed, gcn4.len()), 1);
+
+    // 2. Non-leucine Tropomyosin (P09493, aa 92..126, zero Leucines at a/d, buried N switch at a):
+    let tpm1 = parse_seq("RRIQLVEEELDRAQERLATALQKLEEAEKAADESER");
+    let tpm1_packed = pack_residues_5bit(&tpm1);
+    assert_eq!(count_coiled_coils_28(&tpm1), 1);
+    assert_eq!(count_coiled_coils_28_packed(&tpm1_packed, tpm1.len()), 1);
+
+    // 3. Monomeric Alanine-core charged single alpha-helices ((AEEAKKE)_4 and (AEEEKKE)_4)
+    // and transmembrane helices MUST score 0 coiled coils under Lupas (1996) 2.5x core weighting:
+    let sah_ala_1 = parse_seq("AEEAKKEAEEAKKEAEEAKKEAEEAKKEAEEAKKE");
+    let sah_ala_2 = parse_seq("AEEEKKEAEEEKKEAEEEKKEAEEEKKEAEEEKKE");
+    let tm_helix = parse_seq("LVILFAVIGVLLFIVPALIVFLAVLIFV");
+    for neg in [&sah_ala_1, &sah_ala_2, &tm_helix] {
+        let pck = pack_residues_5bit(neg);
+        assert_eq!(count_coiled_coils_28(neg), 0);
+        assert_eq!(count_coiled_coils_28_packed(&pck, neg.len()), 0);
+    }
+
+    // 4. Harbury (1993) oligomer state classification (ParallelDimer vs Trimer vs Tetramer):
+    // ParallelDimer: I at a, L at d ((IEKLKKE)_4)
+    let dimer_seq = parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKE");
+    let dimer_crop = compute_soluble_core_crop(&dimer_seq);
+    let dimer_cc = dimer_crop
+        .topology_spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::CoiledCoil)
+        .expect("expected CoiledCoil span on dimer_seq");
+    assert_eq!(
+        dimer_cc.oligomer_state,
+        Some(CoiledCoilOligomerState::ParallelDimer)
+    );
+    assert_eq!(dimer_cc.heptad_stutters, Some(0));
+
+    // Trimer: I at both a and d ((IEKIKKE)_4)
+    let trimer_seq = parse_seq("IEKIKKEIEKIKKEIEKIKKEIEKIKKE");
+    let trimer_crop = compute_soluble_core_crop(&trimer_seq);
+    let trimer_cc = trimer_crop
+        .topology_spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::CoiledCoil)
+        .expect("expected CoiledCoil span on trimer_seq");
+    assert_eq!(
+        trimer_cc.oligomer_state,
+        Some(CoiledCoilOligomerState::Trimer)
+    );
+
+    // Tetramer: L at a, I at d ((LEKIKKE)_4)
+    let tetramer_seq = parse_seq("LEKIKKELEKIKKELEKIKKELEKIKKE");
+    let tetramer_crop = compute_soluble_core_crop(&tetramer_seq);
+    let tetramer_cc = tetramer_crop
+        .topology_spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::CoiledCoil)
+        .expect("expected CoiledCoil span on tetramer_seq");
+    assert_eq!(
+        tetramer_cc.oligomer_state,
+        Some(CoiledCoilOligomerState::Tetramer)
+    );
+
+    // 5. Internal +4 heptad stutter shift detection (`heptad_stutters >= 1`):
+    // 4 heptads of IEKLKKE + 4-residue stutter insert (IEKL) + 4 heptads of IEKLKKE
+    let stutter_seq = parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLIEKLKKEIEKLKKEIEKLKKEIEKLKKE");
+    let stutter_crop = compute_soluble_core_crop(&stutter_seq);
+    let stutter_cc = stutter_crop
+        .topology_spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::CoiledCoil)
+        .expect("expected merged CoiledCoil span across +4 stutter");
+    assert!(
+        stutter_cc.heptad_stutters.unwrap_or(0) >= 1,
+        "expected >= 1 heptad stutter shift, got {:?}",
+        stutter_cc.heptad_stutters
+    );
+
+    // 6. Coiled-coil protection against false SEG-20 IDR truncation (`INV-CC-SOLUBLE-CORE-PROTECT-3`):
+    // 22-residue Proline-Glycine disordered leader (`PGPG...`, aa 1..22) followed by a 35-residue
+    // low-entropy charged coiled coil ((IEKLKKE)_5, aa 23..57) and a 35-residue globular domain (aa 58..92).
+    // Even though (IEKLKKE)_5 has low 3-letter Shannon entropy (triggering SEG-20 LowComplexityIdr
+    // across aa 1..57), compute_soluble_core_crop MUST stop trimming at the coiled-coil boundary
+    // (`recommended_start_pos <= 23`) rather than truncating the coiled coil at aa 57!
+    let gs_cc_glob = parse_seq(
+        "PGPGPGPGPGPGPGPGPGPGPGIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQR",
+    );
+    let crop = compute_soluble_core_crop(&gs_cc_glob);
+    assert!(
+        (17..=23).contains(&crop.recommended_start_pos),
+        "expected N-terminal trim to stop at coiled-coil boundary (17..=23), got {}",
+        crop.recommended_start_pos
+    );
+    assert_eq!(
+        crop.recommended_end_pos,
+        u16::try_from(gs_cc_glob.len()).expect("fits")
+    );
+    assert!(crop.crop_applied);
+    assert!(
+        crop.rationale
+            .iter()
+            .any(|r| r.contains("Retained intact coiled-coil heptad domain"))
+    );
+}

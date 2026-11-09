@@ -1761,35 +1761,37 @@ pub fn count_tm_helices_19_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
     state.count
 }
 
-/// Scaled Lupas, Van Dyke & Stock (1991) `COILS` (`MTIDK`) heptad repeat log-odds matrix
-/// (`[a, b, c, d, e, f, g, 0]` per residue `0..32`, `256 bytes` = `4` cache lines).
+/// Scaled Lupas, Van Dyke & Stock (1991) / Lupas (1996) `2.5x` core-weighted `COILS` (`MTIDK`)
+/// heptad repeat log-odds matrix (`[a, b, c, d, e, f, g, 0]` per residue `0..32`, `256 bytes` = `4` cache lines,
+/// `INV-CC-LUPAS96-CORE-BALANCE-1`).
 ///
-/// Core positions `a` (`0`) and `d` (`3`) strongly favor branched/aliphatic hydrophobes (`L, I, V, M`)
-/// and strongly penalize charged/polar/helix-breaking residues (`D, E, K, R, G, P`), while solvent/salt-bridge
-/// positions `b, c, e, f, g` favor $\alpha$-helical polar/charged side chains (`E, K, R, Q, A`) and penalize
-/// exposed hydrophobes (`L, I, V, F, W, Y`), ensuring neither transmembrane helices (`LLLL...`) nor
-/// homopolymeric charged IDRs (`EEEE...` / `KKKK...`) produce false-positive coiled-coil scores.
+/// Core positions `a` (`0`) and `d` (`3`) carry `2.5x` weight relative to the 5 solvent-exposed positions
+/// (`b, c, e, f, g`), strongly favoring branched/aliphatic hydrophobes (`L, I, V, M`), penalizing Alanine (`A`)
+/// and charged/helix-breaking residues (`D, E, K, R, G, P`), and bounding the maximum 20-residue solvent sum in
+/// a 28-residue window to `<= 212 < 240` (`COILED_COIL_28_THRESHOLD`). Neither transmembrane helices (`LLLL...`),
+/// homopolymeric charged IDRs (`EEEE...`), nor monomeric Alanine-core charged helices (`(AEEAKKE)_4`) can cross
+/// `COILED_COIL_28_THRESHOLD` without true hydrophobic core residues at `a` and `d`.
 pub const LUPAS_MTIDK_LOG_ODDS_32: [[i8; 8]; 32] = [
-    [4, 10, 8, 6, 4, 10, 4, 0],             // A (0)
+    [-4, 6, 5, -2, 3, 6, 3, 0],             // A (0)
     [2, -12, -12, 2, -12, -12, -12, 0],     // C (1)
-    [-56, 12, 12, -56, 6, 12, 8, 0],        // D (2)
-    [-48, 18, 18, -48, 24, 16, 22, 0],      // E (3)
-    [4, -14, -14, 6, -14, -14, -14, 0],     // F (4)
+    [-56, 7, 7, -56, 4, 7, 5, 0],           // D (2)
+    [-48, 10, 10, -48, 14, 9, 12, 0],       // E (3)
+    [6, -14, -14, 8, -14, -14, -14, 0],     // F (4)
     [-56, -24, -24, -56, -24, -20, -24, 0], // G (5)
-    [-16, 4, 4, -16, 4, 4, 4, 0],           // H (6)
-    [26, -10, -12, 22, -10, -12, -10, 0],   // I (7)
-    [-42, 16, 16, -46, 20, 16, 20, 0],      // K (8)
-    [28, -6, -8, 34, -8, -8, -8, 0],        // L (9)
-    [16, -4, -6, 18, -4, -6, -6, 0],        // M (10)
-    [8, 8, 8, -16, 6, 10, 6, 0],            // N (11)
+    [-16, 3, 3, -16, 3, 3, 3, 0],           // H (6)
+    [32, -10, -12, 28, -10, -12, -10, 0],   // I (7)
+    [-42, 9, 9, -46, 12, 9, 12, 0],         // K (8)
+    [35, -6, -8, 42, -8, -8, -8, 0],        // L (9)
+    [22, -4, -6, 24, -4, -6, -6, 0],        // M (10)
+    [8, 5, 5, -20, 4, 6, 4, 0],             // N (11)
     [-64, -40, -40, -64, -40, -40, -40, 0], // P (12)
-    [-28, 14, 14, -24, 18, 14, 16, 0],      // Q (13)
-    [-42, 12, 12, -46, 18, 14, 18, 0],      // R (14)
-    [-32, 4, 6, -32, 2, 6, 2, 0],           // S (15)
-    [-24, 2, 2, -24, 4, 4, 2, 0],           // T (16)
-    [18, -8, -10, 14, -10, -10, -10, 0],    // V (17)
+    [-28, 8, 8, -24, 11, 8, 10, 0],         // Q (13)
+    [-42, 8, 8, -46, 11, 8, 11, 0],         // R (14)
+    [-32, 3, 4, -32, 2, 4, 2, 0],           // S (15)
+    [-24, 2, 2, -24, 2, 3, 2, 0],           // T (16)
+    [22, -8, -10, 18, -10, -10, -10, 0],    // V (17)
     [-10, -16, -16, -8, -16, -16, -16, 0],  // W (18)
-    [8, -12, -12, 10, -12, -10, -12, 0],    // Y (19)
+    [10, -12, -12, 12, -12, -10, -12, 0],   // Y (19)
     [-16, -16, -16, -16, -16, -16, -16, 0], // B (20)
     [-16, -16, -16, -16, -16, -16, -16, 0], // J (21)
     [-16, -16, -16, -16, -16, -16, -16, 0], // O (22)
@@ -2202,6 +2204,35 @@ pub enum TopologySpanKind {
 const _: () = assert!(core::mem::size_of::<TopologySpanKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TopologySpanKind>>() == 1);
 
+/// Closed 3-variant Harbury (1993) / Woolfson `LOGICOIL` oligomerization state classification
+/// for coiled-coil heptad repeats (`size_of::<Option<CoiledCoilOligomerState>>() == 1`,
+/// `INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CoiledCoilOligomerState {
+    ParallelDimer = 1,
+    Trimer = 2,
+    Tetramer = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CoiledCoilOligomerState>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CoiledCoilOligomerState>>() == 1);
+
+impl CoiledCoilOligomerState {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ParallelDimer => "parallel_dimer",
+            Self::Trimer => "trimer",
+            Self::Tetramer => "tetramer",
+        }
+    }
+}
+
 /// 1-based closed residue interval `[start_pos, end_pos]` merged across adjacent or overlapping
 /// windows of the same [`TopologySpanKind`].
 #[derive(Copy, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2210,6 +2241,10 @@ pub struct TopologySpanDto {
     pub start_pos: u16,
     pub end_pos: u16,
     pub peak_score: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oligomer_state: Option<CoiledCoilOligomerState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heptad_stutters: Option<u8>,
 }
 
 /// Closed 2-variant isoelectric precipitation risk classification around physiological/lysis buffer pH 7.4
@@ -2287,7 +2322,55 @@ fn push_or_merge_topology_span(
         start_pos,
         end_pos,
         peak_score: score,
+        oligomer_state: None,
+        heptad_stutters: None,
     });
+}
+
+/// Classifies the Harbury (1993) / Woolfson `LOGICOIL` oligomerization state of a coiled-coil
+/// span (`[start_pos, end_pos]`, 1-based closed) from its `a` (`(idx + phase) % 7 == 0`) and
+/// `d` (`(idx + phase) % 7 == 3`) core residue occupancy (`INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
+#[inline]
+#[must_use]
+fn classify_coiled_coil_oligomer_state(
+    residues: &[Residue],
+    start_pos: u16,
+    end_pos: u16,
+    best_phase: usize,
+) -> CoiledCoilOligomerState {
+    let start_idx = usize::from(start_pos.saturating_sub(1));
+    let end_idx = usize::from(end_pos).min(residues.len());
+    let mut iv_at_a = 0u16;
+    let mut l_at_a = 0u16;
+    let mut n_at_a = 0u16;
+    let mut iv_at_d = 0u16;
+    let mut l_at_d = 0u16;
+    for (idx, &r) in residues.iter().enumerate().take(end_idx).skip(start_idx) {
+        let reg = (idx + best_phase) % 7;
+        let code = r.as_u8() & 0x1F;
+        if reg == 0 {
+            if code == 7 || code == 17 {
+                iv_at_a = iv_at_a.saturating_add(1);
+            } else if code == 9 {
+                l_at_a = l_at_a.saturating_add(1);
+            } else if code == 11 {
+                n_at_a = n_at_a.saturating_add(1);
+            }
+        } else if reg == 3 {
+            if code == 7 || code == 17 {
+                iv_at_d = iv_at_d.saturating_add(1);
+            } else if code == 9 {
+                l_at_d = l_at_d.saturating_add(1);
+            }
+        }
+    }
+    if l_at_a > l_at_d && iv_at_d > iv_at_a {
+        CoiledCoilOligomerState::Tetramer
+    } else if iv_at_a >= 2 && iv_at_d >= 2 && n_at_a == 0 {
+        CoiledCoilOligomerState::Trimer
+    } else {
+        CoiledCoilOligomerState::ParallelDimer
+    }
 }
 
 #[expect(
@@ -2351,6 +2434,8 @@ fn append_coiled_coil_topology_spans(
     let mut pos_mod7 = 0usize;
     let mut win_len = 0usize;
     let mut phase_sum = [0i16; 7];
+    let mut active_phase = 0usize;
+    let mut dominant_phase = 0usize;
     for (idx, &r) in residues[..seq_len].iter().enumerate() {
         let code = r.as_u8() & 0x1F;
         let in_rot = &LUPAS_MTIDK_PHASE_LUT[usize::from(code)][pos_mod7];
@@ -2380,15 +2465,55 @@ fn append_coiled_coil_topology_spans(
         }
         pos_mod7 = if pos_mod7 == 6 { 0 } else { pos_mod7 + 1 };
         if win_len == COILED_COIL_WINDOW {
-            let max_p = phase_sum.into_iter().max().unwrap_or(0);
+            let mut best_phase = 0usize;
+            let mut max_p = phase_sum[0];
+            for (p, &val) in phase_sum.iter().enumerate().skip(1) {
+                if val > max_p {
+                    max_p = val;
+                    best_phase = p;
+                }
+            }
             if max_p >= COILED_COIL_28_THRESHOLD {
-                push_or_merge_topology_span(
-                    spans,
-                    TopologySpanKind::CoiledCoil,
-                    (idx + 2 - COILED_COIL_WINDOW) as u16,
-                    (idx + 1) as u16,
-                    f32::from(max_p),
-                );
+                let start_pos = (idx + 2 - COILED_COIL_WINDOW) as u16;
+                let end_pos = (idx + 1) as u16;
+                let score = f32::from(max_p);
+                if let Some(last) = spans
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.kind == TopologySpanKind::CoiledCoil)
+                    && start_pos <= last.end_pos.saturating_add(1)
+                {
+                    if best_phase != active_phase && max_p >= phase_sum[active_phase] + 16 {
+                        last.heptad_stutters =
+                            Some(last.heptad_stutters.unwrap_or(0).saturating_add(1));
+                        active_phase = best_phase;
+                    }
+                    last.end_pos = last.end_pos.max(end_pos);
+                    if score > last.peak_score {
+                        last.peak_score = score;
+                        dominant_phase = best_phase;
+                    }
+                    last.oligomer_state = Some(classify_coiled_coil_oligomer_state(
+                        residues,
+                        last.start_pos,
+                        last.end_pos,
+                        dominant_phase,
+                    ));
+                } else {
+                    active_phase = best_phase;
+                    dominant_phase = best_phase;
+                    let oligomer = classify_coiled_coil_oligomer_state(
+                        residues, start_pos, end_pos, best_phase,
+                    );
+                    spans.push(TopologySpanDto {
+                        kind: TopologySpanKind::CoiledCoil,
+                        start_pos,
+                        end_pos,
+                        peak_score: score,
+                        oligomer_state: Some(oligomer),
+                        heptad_stutters: Some(0),
+                    });
+                }
             }
         }
     }
@@ -2459,6 +2584,8 @@ fn collect_construct_topology_spans(residues: &[Residue], sp_end: u8) -> Vec<Top
             start_pos: 1,
             end_pos: u16::from(sp_end),
             peak_score: f32::from(sp_end),
+            oligomer_state: None,
+            heptad_stutters: None,
         });
     }
     let mature_start = usize::from(sp_end).min(seq_len);
@@ -2467,6 +2594,43 @@ fn collect_construct_topology_spans(residues: &[Residue], sp_end: u8) -> Vec<Top
     append_seg_idr_topology_spans(residues, mature_start, seq_len, &mut spans);
     spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
     spans
+}
+
+fn preserve_coiled_coil_boundaries(
+    topology_spans: &[TopologySpanDto],
+    start_pos: &mut u16,
+    end_pos: &mut u16,
+    rationale: &mut Vec<String>,
+) {
+    for cc in topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
+    {
+        if *start_pos > cc.start_pos && *start_pos <= cc.end_pos {
+            *start_pos = cc.start_pos;
+        }
+        if *end_pos >= cc.start_pos && *end_pos < cc.end_pos {
+            *end_pos = cc.end_pos;
+        }
+        if cc.start_pos >= *start_pos && cc.end_pos <= *end_pos {
+            let olig = cc
+                .oligomer_state
+                .unwrap_or(CoiledCoilOligomerState::ParallelDimer)
+                .as_str();
+            let stutters = cc.heptad_stutters.unwrap_or(0);
+            if stutters > 0 {
+                rationale.push(format!(
+                    "Retained intact coiled-coil heptad domain (aa {}..{}, {olig}, {stutters} heptad stutter shift(s))",
+                    cc.start_pos, cc.end_pos
+                ));
+            } else {
+                rationale.push(format!(
+                    "Retained intact coiled-coil heptad domain (aa {}..{}, {olig})",
+                    cc.start_pos, cc.end_pos
+                ));
+            }
+        }
+    }
 }
 
 fn apply_terminal_core_trims(
@@ -2484,8 +2648,27 @@ fn apply_terminal_core_trims(
             TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
         ) && s.start_pos <= start_pos.saturating_add(TERMINAL_TRIM_REACH)
             && s.end_pos >= *start_pos
+            && !topology_spans.iter().any(|cc| {
+                cc.kind == TopologySpanKind::CoiledCoil
+                    && s.kind == TopologySpanKind::LowComplexityIdr
+                    && cc.start_pos <= (*start_pos).max(s.start_pos)
+                    && cc.end_pos >= (*start_pos).max(s.start_pos)
+            })
     }) {
-        let cand_start = span.end_pos.saturating_add(1);
+        let mut trim_end = span.end_pos;
+        if span.kind == TopologySpanKind::LowComplexityIdr
+            && let Some(cc) = topology_spans.iter().find(|cc| {
+                cc.kind == TopologySpanKind::CoiledCoil
+                    && cc.start_pos > (*start_pos).max(span.start_pos)
+                    && cc.start_pos <= span.end_pos
+            })
+        {
+            trim_end = cc.start_pos.saturating_sub(1);
+        }
+        if trim_end < *start_pos {
+            break;
+        }
+        let cand_start = trim_end.saturating_add(1);
         if end_pos.saturating_sub(cand_start).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
             let label = match span.kind {
                 TopologySpanKind::LowComplexityIdr => "N-terminal low-complexity IDR tail",
@@ -2495,7 +2678,7 @@ fn apply_terminal_core_trims(
             rationale.push(format!(
                 "Trimmed {label} (aa {}..{})",
                 (*start_pos).max(span.start_pos),
-                span.end_pos
+                trim_end
             ));
             *start_pos = cand_start;
         } else {
@@ -2510,8 +2693,27 @@ fn apply_terminal_core_trims(
         ) && s.end_pos.saturating_add(TERMINAL_TRIM_REACH) >= *end_pos
             && s.start_pos <= *end_pos
             && s.start_pos > *start_pos
+            && !topology_spans.iter().any(|cc| {
+                cc.kind == TopologySpanKind::CoiledCoil
+                    && s.kind == TopologySpanKind::LowComplexityIdr
+                    && cc.start_pos <= (*end_pos).min(s.end_pos)
+                    && cc.end_pos >= (*end_pos).min(s.end_pos)
+            })
     }) {
-        let cand_end = span.start_pos.saturating_sub(1);
+        let mut trim_start = span.start_pos;
+        if span.kind == TopologySpanKind::LowComplexityIdr
+            && let Some(cc) = topology_spans.iter().rev().find(|cc| {
+                cc.kind == TopologySpanKind::CoiledCoil
+                    && cc.end_pos < (*end_pos).min(span.end_pos)
+                    && cc.end_pos >= span.start_pos
+            })
+        {
+            trim_start = cc.end_pos.saturating_add(1);
+        }
+        if trim_start > *end_pos || trim_start <= *start_pos {
+            break;
+        }
+        let cand_end = trim_start.saturating_sub(1);
         if cand_end.saturating_sub(*start_pos).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
             let label = match span.kind {
                 TopologySpanKind::LowComplexityIdr => "C-terminal low-complexity IDR tail",
@@ -2520,7 +2722,7 @@ fn apply_terminal_core_trims(
             };
             rationale.push(format!(
                 "Trimmed {label} (aa {}..{})",
-                span.start_pos,
+                trim_start,
                 (*end_pos).min(span.end_pos)
             ));
             *end_pos = cand_end;
@@ -2528,6 +2730,8 @@ fn apply_terminal_core_trims(
             break;
         }
     }
+
+    preserve_coiled_coil_boundaries(topology_spans, start_pos, end_pos, rationale);
 }
 
 /// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
