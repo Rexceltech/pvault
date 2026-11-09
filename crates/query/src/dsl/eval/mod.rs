@@ -783,6 +783,34 @@ impl<S: VaultStorage> VaultService<S> {
         take_count: usize,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<u32>> {
+        let (band_ids, rel_start) =
+            self.select_multi_key_band_raw_ids(bitmap, page, take_count, filter_expr)?;
+        if !page
+            .effective_sort_chain()
+            .requires_materialized_refinement()
+            || band_ids.is_empty()
+        {
+            return Ok(band_ids);
+        }
+        let refined = self.materialize_filter_page_for_raw_ids(
+            &band_ids,
+            page.with_projection(super::ast::FilterRecordProjection::HOT_INDEX_ONLY),
+        );
+        Ok(refined
+            .into_iter()
+            .skip(rel_start)
+            .take(take_count)
+            .map(|r| r.seq_id)
+            .collect())
+    }
+
+    fn select_multi_key_band_raw_ids(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        take_count: usize,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<(Vec<u32>, usize)> {
         let total = bitmap.len();
         let sort_chain = page.effective_sort_chain();
         let window = page.offset.saturating_add(u64::from(page.limit));
@@ -803,7 +831,7 @@ impl<S: VaultStorage> VaultService<S> {
         let meta_idx = reader.metadata();
         let (stride_first_seq, superblocks) =
             self.resolve_cluster_sort_chain_aux(&view, bitmap, total, sort_chain);
-        Ok(sort::select_multi_key_sorted_page(
+        Ok(sort::select_multi_key_candidate_band(
             sort::SortIndexCtx {
                 view: &view,
                 meta_idx,
@@ -900,6 +928,26 @@ impl<S: VaultStorage> VaultService<S> {
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        let sort_chain = page.effective_sort_chain();
+        if sort_chain.len() > 1 && sort_chain.requires_materialized_refinement() {
+            let total = bitmap.len();
+            if page.limit == 0 || page.offset >= total {
+                return Ok(Vec::new());
+            }
+            let available = total.saturating_sub(page.offset);
+            let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);
+            if take_count == 0 {
+                return Ok(Vec::new());
+            }
+            let (band_ids, rel_start) =
+                self.select_multi_key_band_raw_ids(bitmap, page, take_count, filter_expr)?;
+            let records = self.materialize_filter_page_for_raw_ids(&band_ids, page);
+            return Ok(records
+                .into_iter()
+                .skip(rel_start)
+                .take(take_count)
+                .collect());
+        }
         let selected_raw_ids =
             self.select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)?;
         Ok(self.materialize_filter_page_for_raw_ids(&selected_raw_ids, page))

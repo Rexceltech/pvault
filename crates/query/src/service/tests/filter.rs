@@ -1392,3 +1392,57 @@ fn test_e6_e7_e8_e9_multi_column_sort_abs_pro_pct_and_arch_in() -> anyhow::Resul
 
     Ok(())
 }
+
+#[test]
+fn test_multi_key_quantized_bucket_boundary_tie_retention_and_pagination() -> anyhow::Result<()> {
+    // All 3 sequences fall in quantized bucket gravy_q == 146, but have distinct exact GRAVY
+    // values (0.6391 < 0.6550 < 0.6591) and inverted lengths (23, 20, 22).
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID BucketTieA\n",
+        "#=GF AC PF91001.1\n",
+        "SEQ_A AAAAAAAAAAAGGGGGGGGGGGT\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID BucketTieB\n",
+        "#=GF AC PF91002.1\n",
+        "SEQ_B AAAAAAAAAAGGGGGGGGGY\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID BucketTieC\n",
+        "#=GF AC PF91003.1\n",
+        "SEQ_C AAAAAAAAAAAGGGGGGGGGGY\n",
+        "//\n",
+    );
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("bucket_tie.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+
+    let chain = FilterSortChain::parse_str("gravy_asc,len_asc").expect("valid chain");
+    let all_bm = service.evaluate_filter_expr(&FilterExpr::All)?;
+    let full_page = service.materialize_filter_page(
+        &all_bm,
+        FilterPageRequest::new_interactive(0, Some(3)).with_sort_chain(chain),
+    )?;
+    let expected_ids: Vec<u32> = full_page.iter().map(|r| r.seq_id).collect();
+    assert_eq!(expected_ids, vec![0, 1, 2]);
+
+    for offset in 0..3u64 {
+        let single = service.materialize_filter_page(
+            &all_bm,
+            FilterPageRequest::new_interactive(offset, Some(1)).with_sort_chain(chain),
+        )?;
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single[0].seq_id,
+            expected_ids[usize::try_from(offset).unwrap()],
+            "pagination mismatch at offset={offset}"
+        );
+    }
+
+    Ok(())
+}

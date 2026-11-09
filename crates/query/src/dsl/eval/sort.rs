@@ -2228,16 +2228,25 @@ impl MultiSortCandidate {
 
 struct MultiKeyTopKSelector {
     k: usize,
+    retain_ties: bool,
+    max_retained: usize,
     cap: usize,
     threshold: MultiSortCandidate,
     buf: Vec<MultiSortCandidate>,
 }
 
 impl MultiKeyTopKSelector {
-    fn with_capacity(k: usize) -> Self {
-        let cap = k.saturating_mul(2).max(256);
+    fn with_capacity(k: usize, retain_ties: bool) -> Self {
+        let max_retained = if retain_ties {
+            k.saturating_add(500).max(512)
+        } else {
+            k
+        };
+        let cap = max_retained.saturating_mul(2).max(256);
         Self {
             k,
+            retain_ties,
+            max_retained,
             cap,
             threshold: MultiSortCandidate::MAX,
             buf: Vec::with_capacity(cap),
@@ -2246,21 +2255,52 @@ impl MultiKeyTopKSelector {
 
     #[inline]
     fn push(&mut self, cand: MultiSortCandidate) {
-        if cand >= self.threshold || self.k == 0 {
+        if self.k == 0 {
+            return;
+        }
+        if self.retain_ties {
+            if cand.ranks > self.threshold.ranks
+                || (self.buf.len() >= self.max_retained && cand >= self.threshold)
+            {
+                return;
+            }
+        } else if cand >= self.threshold {
             return;
         }
         self.buf.push(cand);
         if self.buf.len() >= self.cap {
-            self.buf.select_nth_unstable(self.k - 1);
-            self.threshold = self.buf[self.k - 1];
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.buf.len() <= self.k {
+            return;
+        }
+        self.buf.select_nth_unstable(self.k - 1);
+        let kth = self.buf[self.k - 1];
+        if self.retain_ties {
+            let cutoff_ranks = kth.ranks;
+            self.buf.retain(|c| c.ranks <= cutoff_ranks);
+            if self.buf.len() > self.max_retained {
+                self.buf.select_nth_unstable(self.max_retained - 1);
+                self.threshold = self.buf[self.max_retained - 1];
+                self.buf.truncate(self.max_retained);
+            } else {
+                self.threshold = MultiSortCandidate {
+                    ranks: cutoff_ranks,
+                    raw_id: u32::MAX,
+                };
+            }
+        } else {
+            self.threshold = kth;
             self.buf.truncate(self.k);
         }
     }
 
     fn into_sorted(mut self) -> Vec<MultiSortCandidate> {
         if self.buf.len() > self.k {
-            self.buf.select_nth_unstable(self.k - 1);
-            self.buf.truncate(self.k);
+            self.compact();
         }
         self.buf.sort_unstable();
         self.buf
@@ -2415,7 +2455,12 @@ fn collect_multi_key_selector(
     let soa = view.soa_biophys();
     let seq_lens_len = view.seq_lens().len();
     let keys = chain.as_slice();
-    let mut sel = MultiKeyTopKSelector::with_capacity(k);
+    let retain_ties = chain.requires_materialized_refinement();
+    let prefix_len = keys
+        .iter()
+        .position(|k_ord| k_ord.requires_materialized_refinement())
+        .map_or(keys.len(), |idx| idx + 1);
+    let mut sel = MultiKeyTopKSelector::with_capacity(k, retain_ties);
     let mut cursors = [0usize; MAX_SORT_CHAIN_KEYS];
 
     for raw_id in bitmap {
@@ -2435,7 +2480,7 @@ fn collect_multi_key_selector(
         }
         let mut ranks = [0u32; MAX_SORT_CHAIN_KEYS];
         ranks[0] = r0;
-        for (i, &key) in keys.iter().enumerate().skip(1) {
+        for (i, &key) in keys[..prefix_len].iter().enumerate().skip(1) {
             ranks[i] = eval_single_sort_rank(
                 view,
                 ctx.stride_first_seq,
@@ -2450,14 +2495,14 @@ fn collect_multi_key_selector(
     sel.into_sorted()
 }
 
-pub(super) fn select_multi_key_sorted_page(
+pub(super) fn select_multi_key_candidate_band(
     ctx: SortIndexCtx<'_>,
     bitmap: &RoaringBitmap,
     chain: FilterSortChain,
     slice: SortPageSlice,
-) -> Vec<u32> {
+) -> (Vec<u32>, usize) {
     if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let sorted = collect_multi_key_selector(ctx, bitmap, chain, slice.k);
     let end = slice
@@ -2465,9 +2510,24 @@ pub(super) fn select_multi_key_sorted_page(
         .saturating_add(slice.take_count)
         .min(sorted.len());
     if slice.offset >= end {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    sorted[slice.offset..end].iter().map(|c| c.raw_id).collect()
+    if !chain.requires_materialized_refinement() {
+        return (
+            sorted[slice.offset..end].iter().map(|c| c.raw_id).collect(),
+            0,
+        );
+    }
+    let min_ranks = sorted[slice.offset].ranks;
+    let max_ranks = sorted[end - 1].ranks;
+    let band_start = sorted[..=slice.offset].partition_point(|c| c.ranks < min_ranks);
+    let band_end = sorted.partition_point(|c| c.ranks <= max_ranks);
+    let rel_start = slice.offset - band_start;
+    let band_ids = sorted[band_start..band_end]
+        .iter()
+        .map(|c| c.raw_id)
+        .collect();
+    (band_ids, rel_start)
 }
 
 pub(super) fn select_multi_key_sorted_ranked_page(
@@ -2487,7 +2547,13 @@ pub(super) fn select_multi_key_sorted_ranked_page(
     if slice.offset >= end {
         return Vec::new();
     }
-    sorted[slice.offset..end]
+    let band_end = if chain.requires_materialized_refinement() {
+        let max_ranks = sorted[end - 1].ranks;
+        sorted.partition_point(|c| c.ranks <= max_ranks)
+    } else {
+        end
+    };
+    sorted[slice.offset..band_end]
         .iter()
         .map(|c| RankedSeqId {
             primary_rank: c.ranks[0],

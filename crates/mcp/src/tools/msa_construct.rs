@@ -475,7 +475,6 @@ impl<S: VaultStorage> McpServer<S> {
             return;
         }
         if let Some(obj) = val.as_object_mut() {
-            obj.remove("surface_audit");
             if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
                 arr.truncate(4);
             }
@@ -496,6 +495,12 @@ impl<S: VaultStorage> McpServer<S> {
                     arr.truncate(1);
                 }
             }
+        }
+        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
+            return;
+        }
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("surface_audit");
         }
     }
 
