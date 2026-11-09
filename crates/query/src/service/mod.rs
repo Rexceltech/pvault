@@ -28,7 +28,8 @@ pub use crate::reader::PrositeScanMode;
 pub use audit::{
     ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDiagnosticItemDto,
-    OrthologBackupDto, SharedPdbAssemblyDto,
+    OrthologBackupDto, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+    synthesize_variant_panel_from_components,
 };
 pub use catalog::{
     ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,
@@ -46,17 +47,20 @@ pub use dto::{
     ConformationComparisonDto, ConformationFilter, ConservedColumnDto, ConstellationBatchReportDto,
     ConstellationChainHitDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, ConstructRescueReportDto,
-    FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto, HomologClusterHitDto,
-    HomologSearchDto, HomologSortOrder, HostNDegronOutcomeDto, InspectSelector,
-    IsoelectricBufferAuditDto, LengthWindow, MAX_CONTACT_PAIRS, MapExcisionOutcome,
-    Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
-    MotifSpanDto, NDegronAuditDto, NDegronPathway, NDegronStabilityTier, PrositeSampleHitDto,
-    PrositeSearchDto, ProssRescueMutationDto, ResidueContactMeasurementDto, ResidueContactQuery,
-    ResidueEvolutionaryPrior, SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto,
-    StoredEnsemble3D, TaxonCountDto, TerminalBoundaryCapAuditDto, VaultOverviewDto,
-    VaultSectionDto, evaluate_n_degron_audit,
+    ElectrostaticPatchDto, ElectrostaticPatchPolarity, FederatedDedupMode, Geometry3dQuery,
+    Geometry3dReportDto, HomologClusterHitDto, HomologSearchDto, HomologSortOrder,
+    HostNDegronOutcomeDto, InspectSelector, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
+    LengthWindow, MAX_CONTACT_PAIRS, MapExcisionOutcome, Measure3dTarget, MetadataFilterReport,
+    MetadataFilterSpec, MetadataFilterSummaryDto, MotifSpanDto, NDegronAuditDto, NDegronPathway,
+    NDegronStabilityTier, PrositeSampleHitDto, PrositeSearchDto, ProssRescueMutationDto,
+    ResidueContactMeasurementDto, ResidueContactQuery, ResidueEvolutionaryPrior,
+    SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto, StoredEnsemble3D, TaxonCountDto,
+    TerminalBoundaryCapAuditDto, VaultOverviewDto, VaultSectionDto, evaluate_n_degron_audit,
 };
-pub use pvault_3d::compute_spatial_conservation_hse_and_sap;
+pub use pvault_3d::{
+    HseSapInput, compute_spatial_conservation_hse_and_sap,
+    compute_spatial_conservation_hse_sap_with_input,
+};
 pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 
 pub use p3d_join_cache::{

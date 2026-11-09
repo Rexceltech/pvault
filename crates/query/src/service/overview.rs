@@ -510,8 +510,11 @@ impl<S: VaultStorage> VaultService<S> {
             construct_residues,
             clade_profile,
             hoisted,
-            p3d_ctx.as_ref(),
-            None,
+            &RescueEval3dContext {
+                precomputed_3d: p3d_ctx.as_ref(),
+                cached_active_hse: None,
+                quaternary_interface_mask: None,
+            },
             (max_mutations, max_patches),
         )
     }
@@ -520,13 +523,12 @@ impl<S: VaultStorage> VaultService<S> {
         construct_residues: &[Residue],
         clade_profile: &CladeConservationProfile,
         hoisted: &HoistedClusterEpistasisTable,
-        precomputed_3d: Option<&super::discovery::PrecomputedCluster3d>,
-        cached_active_hse: Option<&[pvault_3d::ResidueSpatialHotspot]>,
+        ctx_3d: &RescueEval3dContext<'_>,
         caps: (usize, usize),
     ) -> ConstructRescueReportDto {
         let (max_mutations, max_patches) = caps;
         let n_degron_audit = evaluate_n_degron_audit(construct_residues);
-        let Some(p3d_ctx) = precomputed_3d else {
+        let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
             return ConstructRescueReportDto {
                 n_degron_audit,
                 pross_rescue_mutations: Vec::new(),
@@ -541,24 +543,29 @@ impl<S: VaultStorage> VaultService<S> {
         let atoms0 = &p3d_ctx.atoms0;
         let owned_hse;
         let hse_sap_slice: &[pvault_3d::ResidueSpatialHotspot] =
-            if let Some(cached) = cached_active_hse {
+            if let Some(cached) = ctx_3d.cached_active_hse {
                 cached
             } else {
-                let (v, _) = pvault_3d::compute_spatial_conservation_hse_and_sap(
-                    atoms0,
-                    Some(active_3d_residues),
-                    None,
+                let (v, _) = pvault_3d::compute_spatial_conservation_hse_sap_with_input(
+                    &pvault_3d::HseSapInput {
+                        atoms: atoms0,
+                        residues: Some(active_3d_residues),
+                        col_entropies: None,
+                        plddt_per_residue: None,
+                        quaternary_interface_mask: ctx_3d.quaternary_interface_mask,
+                    },
                 );
                 owned_hse = v;
                 &owned_hse
             };
-        let priors = build_atom_evolutionary_priors(
-            &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
+        let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+            active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
             construct_residues,
             clade_profile,
             hoisted,
-            &p3d_ctx.resolved_3d,
-        );
+            resolved_3d: &p3d_ctx.resolved_3d,
+            quaternary_interface_mask: ctx_3d.quaternary_interface_mask,
+        });
 
         let mut pross_rescue_mutations =
             pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
@@ -576,18 +583,67 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+pub(crate) struct RescueEval3dContext<'a> {
+    pub(crate) precomputed_3d: Option<&'a super::discovery::PrecomputedCluster3d>,
+    pub(crate) cached_active_hse: Option<&'a [pvault_3d::ResidueSpatialHotspot]>,
+    pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
+}
+
+pub(crate) struct AtomEvolutionaryPriorInput<'a> {
+    pub(crate) active_3d_residues: &'a [Residue],
+    pub(crate) construct_residues: &'a [Residue],
+    pub(crate) clade_profile: &'a CladeConservationProfile,
+    pub(crate) hoisted: &'a HoistedClusterEpistasisTable,
+    pub(crate) resolved_3d: &'a pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+    pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
+}
+
+/// Empirical `State3Di-v2` 20-state surface amino-acid preference distribution (`[state_3di][aa_idx]`,
+/// percentages summing to 100%, `400 B` in `.rodata`) used as a Dirichlet prior ($\alpha = 10 / (\text{Neff} + 10)$)
+/// when MSA depth is shallow ($\text{Neff} < 20$) or for *de novo* (`Neff = 1`) proteins (`RM-116`).
+pub const STATE3DI_SURFACE_AA_PRIOR_PCT: [[u8; 20]; 20] = [
+    // A,  C,  D,  E,  F,  G,  H,  I,  K,  L,  M,  N,  P,  Q,  R,  S,  T,  V,  W,  Y
+    [
+        11, 1, 8, 12, 2, 4, 2, 3, 11, 6, 2, 5, 2, 7, 8, 6, 5, 3, 1, 1,
+    ], // 0: alpha-helix exposed
+    [
+        10, 1, 7, 11, 2, 5, 2, 4, 10, 7, 2, 5, 3, 6, 8, 6, 5, 4, 1, 1,
+    ], // 1: alpha-helix amphipathic
+    [9, 1, 9, 10, 2, 7, 3, 3, 9, 5, 1, 7, 5, 6, 7, 8, 5, 2, 0, 1], // 2: helix N-cap
+    [8, 1, 8, 9, 2, 11, 3, 3, 9, 5, 1, 7, 4, 6, 7, 8, 5, 2, 0, 1], // 3: helix C-cap
+    [6, 1, 7, 8, 3, 6, 2, 5, 8, 6, 1, 6, 4, 5, 7, 8, 9, 5, 1, 2],  // 4: beta-strand edge
+    [7, 1, 6, 8, 3, 5, 2, 6, 8, 7, 1, 5, 3, 5, 7, 8, 9, 6, 1, 2],  // 5: beta-sheet surface
+    [6, 1, 10, 9, 2, 12, 3, 2, 9, 4, 1, 8, 7, 5, 6, 8, 5, 1, 0, 1], // 6: beta-hairpin turn
+    [7, 1, 9, 9, 2, 10, 3, 2, 8, 4, 1, 7, 8, 5, 6, 9, 6, 2, 0, 1], // 7: tight loop / coil
+    [8, 1, 8, 10, 2, 8, 2, 3, 9, 5, 1, 6, 6, 6, 7, 8, 6, 3, 0, 1], // 8: polar loop
+    [9, 1, 7, 11, 2, 5, 2, 4, 10, 6, 2, 5, 3, 6, 8, 7, 5, 5, 1, 1], // 9: bent helix
+    [8, 1, 8, 9, 2, 7, 3, 4, 9, 5, 1, 6, 5, 6, 7, 8, 6, 3, 1, 1],  // 10: 3_10 helix
+    [7, 1, 8, 8, 3, 6, 2, 5, 8, 6, 1, 6, 4, 5, 7, 8, 8, 5, 1, 1],  // 11: extended bridge
+    [8, 1, 9, 10, 2, 9, 2, 3, 9, 4, 1, 7, 6, 6, 7, 8, 5, 2, 0, 1], // 12: solvent turn
+    [9, 1, 8, 11, 2, 6, 2, 3, 10, 5, 2, 6, 4, 6, 8, 7, 5, 3, 1, 1], // 13: exposed kink
+    [7, 1, 7, 9, 3, 6, 2, 5, 8, 6, 1, 5, 4, 5, 7, 8, 8, 5, 1, 2],  // 14: beta-bulge
+    [8, 1, 8, 9, 2, 8, 3, 3, 9, 5, 1, 6, 5, 6, 7, 8, 6, 3, 1, 1],  // 15: coil-to-strand
+    [8, 1, 8, 10, 2, 7, 2, 3, 9, 5, 1, 6, 5, 6, 7, 8, 6, 4, 1, 1], // 16: strand-to-helix
+    [9, 1, 8, 10, 2, 6, 2, 4, 9, 6, 1, 6, 4, 6, 8, 7, 5, 4, 1, 1], // 17: surface arch
+    [7, 1, 9, 9, 2, 9, 3, 3, 9, 4, 1, 7, 6, 6, 7, 8, 6, 2, 0, 1],  // 18: exposed loop
+    [8, 1, 8, 10, 2, 7, 2, 3, 9, 5, 1, 6, 5, 6, 7, 8, 6, 4, 1, 1], // 19: generic surface
+];
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
     reason = "Frequencies are clamped to [0.0, 100.0] before rounding to u8"
 )]
-fn build_atom_evolutionary_priors(
-    active_3d_residues: &[Residue],
-    construct_residues: &[Residue],
-    clade_profile: &CladeConservationProfile,
-    hoisted: &HoistedClusterEpistasisTable,
-    resolved_3d: &pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+pub(crate) fn build_atom_evolutionary_priors_with_input(
+    input: &AtomEvolutionaryPriorInput<'_>,
 ) -> Vec<ResidueEvolutionaryPrior> {
+    let active_3d_residues = input.active_3d_residues;
+    let construct_residues = input.construct_residues;
+    let clade_profile = input.clade_profile;
+    let hoisted = input.hoisted;
+    let resolved_3d = input.resolved_3d;
+
     let num_atoms = active_3d_residues.len();
     let col_map = map_construct_to_centroid_columns(construct_residues, &hoisted.centroid_residues);
     let col_epistasis = hoisted.evaluate_all_column_epistasis_for_construct(construct_residues);
@@ -597,6 +653,7 @@ fn build_atom_evolutionary_priors(
     } else {
         0
     };
+    let states_3di_slice = resolved_3d.states_3di.as_deref();
 
     let mut priors: Vec<ResidueEvolutionaryPrior> = Vec::with_capacity(num_atoms);
     for (atom_idx, &wt_3d_res) in active_3d_residues.iter().enumerate() {
@@ -612,19 +669,52 @@ fn build_atom_evolutionary_priors(
                 .cofactor_contact_positions
                 .binary_search(&u16::try_from(atom_idx).unwrap_or(u16::MAX))
                 .is_ok();
-            let is_protected_site = col_stat.is_ultraconserved() || in_cofactor_contact;
+            let in_quaternary_interface = input
+                .quaternary_interface_mask
+                .and_then(|m| m.get(q_idx).copied())
+                .unwrap_or(false);
+            let is_protected_site =
+                col_stat.is_ultraconserved() || in_cofactor_contact || in_quaternary_interface;
+
+            let s3di_idx = states_3di_slice
+                .and_then(|s| s.get(atom_idx))
+                .map(|st| usize::from(st.as_u8()).min(19));
+            let non_gap_f = col_stat.non_gap_count as f32;
+            let use_3di_blend = col_stat.non_gap_count < 20 && s3di_idx.is_some();
+            let alpha = 10.0 / (non_gap_f + 10.0);
 
             let mut aa_log2_odds = col_stat.dms_delta_e;
             let mut aa_freq_pct = [0u8; 20];
             let epistasis_row = col_epistasis.get(c_col).copied().unwrap_or([0.0; 20]);
+            let wt_idx = wt_residue.as_usize().min(19);
+            let wt_prob_blended = if let Some(s_idx) = s3di_idx
+                && use_3di_blend
+            {
+                let emp_wt = col_stat.aa_frequencies[wt_idx];
+                let prior_wt = f32::from(STATE3DI_SURFACE_AA_PRIOR_PCT[s_idx][wt_idx]) * 0.01;
+                ((1.0 - alpha) * emp_wt + alpha * prior_wt).max(0.01)
+            } else {
+                col_stat.aa_frequencies[wt_idx].max(0.01)
+            };
+
             for (aa_idx, (&prob, pct_slot)) in col_stat
                 .aa_frequencies
                 .iter()
                 .zip(aa_freq_pct.iter_mut())
                 .enumerate()
             {
-                *pct_slot = (prob * 100.0).round().clamp(0.0, 100.0) as u8;
-                // Enforce pairwise epistasis guard (Delta_Delta_E >= -0.25) on candidate targets
+                let blended_prob = if let Some(s_idx) = s3di_idx
+                    && use_3di_blend
+                {
+                    let prior_p = f32::from(STATE3DI_SURFACE_AA_PRIOR_PCT[s_idx][aa_idx]) * 0.01;
+                    (1.0 - alpha) * prob + alpha * prior_p
+                } else {
+                    prob
+                };
+                *pct_slot = (blended_prob * 100.0).round().clamp(0.0, 100.0) as u8;
+                if use_3di_blend {
+                    aa_log2_odds[aa_idx] = (blended_prob.max(0.005) / wt_prob_blended).log2();
+                }
                 if aa_log2_odds[aa_idx] >= 0.0 && *pct_slot >= 5 && epistasis_row[aa_idx] < -0.25 {
                     aa_log2_odds[aa_idx] = -1.0;
                 }
@@ -635,10 +725,18 @@ fn build_atom_evolutionary_priors(
                 wt_residue,
                 aa_log2_odds,
                 aa_freq_pct,
-                shannon_entropy_bits: col_stat.shannon_entropy_bits,
-                occupancy: col_stat.occupancy,
+                shannon_entropy_bits: if col_stat.non_gap_count <= 1 && use_3di_blend {
+                    2.10
+                } else {
+                    col_stat.shannon_entropy_bits
+                },
+                occupancy: if col_stat.non_gap_count == 0 && use_3di_blend {
+                    1.0
+                } else {
+                    col_stat.occupancy
+                },
                 is_protected_site,
-                has_msa_coverage: col_stat.non_gap_count > 1,
+                has_msa_coverage: col_stat.non_gap_count > 1 || use_3di_blend,
             }
         } else {
             ResidueEvolutionaryPrior::default()

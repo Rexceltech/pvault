@@ -197,6 +197,56 @@ pub struct SurfaceAggregationPatchDto {
     pub hse_up: u8,
 }
 
+/// Minimum magnitude of the $8.0\text{ \AA}$ Debye-Hückel screened electrostatic potential (`|\Phi_i| >= 1.50`)
+/// required to flag a solvent-exposed (`HSE-up <= 12`) acidic or basic surface patch (`RM-116`).
+pub const ELECTROSTATIC_PATCH_PHI_THRESHOLD: f32 = 1.50;
+
+/// Closed 2-variant domain ADT representing the polarity of a 3D electrostatic surface patch
+/// (`1 byte`, non-zero niche, `INV-NICHE-1B`, `RM-116`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElectrostaticPatchPolarity {
+    /// Clustered basic patch (`Lys`/`Arg`/`His`, `Phi_i >= +1.50`): risk of non-specific polyanion/heparin/DNA binding.
+    Positive = 1,
+    /// Clustered acidic patch (`Asp`/`Glu`, `Phi_i <= -1.50`): localized negative surface potential.
+    Negative = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ElectrostaticPatchPolarity>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ElectrostaticPatchPolarity>>() == 1);
+
+impl ElectrostaticPatchPolarity {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Positive => "positive",
+            Self::Negative => "negative",
+        }
+    }
+}
+
+/// Solvent-exposed 3D electrostatic surface patch residue (`|\Phi_i| >= 1.50`, `HSE-up <= 12`, `RM-116`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ElectrostaticPatchDto {
+    pub residue_1based: u16,
+    pub residue: char,
+    pub potential_phi: f32,
+    pub polarity: ElectrostaticPatchPolarity,
+    pub hse_up: u8,
+}
+
+/// Cohesive borrowed input descriptor for [`compute_spatial_conservation_hse_sap_with_input`] (`RM-116`).
+#[derive(Copy, Clone, Debug)]
+pub struct HseSapInput<'a> {
+    pub atoms: &'a [BackboneResidueAtoms],
+    pub residues: Option<&'a [Residue]>,
+    pub col_entropies: Option<&'a [f32]>,
+    pub plddt_per_residue: Option<&'a [u8]>,
+    pub quaternary_interface_mask: Option<&'a [bool]>,
+}
+
 /// Maximum number of PROSS/FuncLib surface-solubilizing rescue mutations emitted inline (`INV-5.1`).
 pub const MAX_REPORTED_PROSS_MUTATIONS: usize = 6;
 
@@ -382,8 +432,26 @@ const fn is_zero_u16(val: &u16) -> bool {
     *val == 0
 }
 
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+fn is_zero_f32(val: &f32) -> bool {
+    *val == 0.0
+}
+
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_false(val: &bool) -> bool {
+    !*val
+}
+
 /// Whole-structure 3D spatial conservation, `HSE × H` hotspot, `SAP-8Å` aggregation,
-/// and Cysteine disulfide/free-thiol summary DTO.
+/// 3D electrostatics/dipole/`PROPKA-lite` $\text{pI}_{\text{3D}}$ (`RM-116`), and Cysteine disulfide/free-thiol summary DTO.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpatialConservationSummaryDto {
     pub morans_i_8a: Option<f32>,
@@ -401,6 +469,18 @@ pub struct SpatialConservationSummaryDto {
     pub exposed_free_cysteines: Vec<ExposedFreeCysDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub buried_free_cysteines_count: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electrostatic_patches: Vec<ElectrostaticPatchDto>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub dipole_moment_debye: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub dipole_per_100aa: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub high_viscosity_dipole_risk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isoelectric_point_3d: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub protected_interface_residues_count: u16,
 }
 
 /// Computes the outward sidechain unit direction vector $\hat{\mathbf{u}}_i$ for residue $i$
@@ -615,15 +695,32 @@ pub fn compute_spatial_conservation_and_hse(
 /// Spatial Aggregation Propensity (`SAP-8Å`), and 3D Cysteine Disulfide vs. Exposed Free-Thiol (`-SH`)
 /// redox classification (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
-)]
 pub fn compute_spatial_conservation_hse_and_sap(
     atoms: &[BackboneResidueAtoms],
     residues: Option<&[Residue]>,
     col_entropies: Option<&[f32]>,
 ) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+    compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        atoms,
+        residues,
+        col_entropies,
+        plddt_per_residue: None,
+        quaternary_interface_mask: None,
+    })
+}
+
+/// Evaluates per-residue 3D spatial conservation, `HSE-up`/`HSE-down`, `SAP-8Å`, 3D Cysteine redox state,
+/// Debye-Hückel electrostatic surface patches (`Phi_i`), 3D charge dipole moment (`mu_Debye`),
+/// `PROPKA-lite` structure-shifted $\text{pI}_{\text{3D}}$, and quaternary interface masking (`RM-116`).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
+)]
+pub fn compute_spatial_conservation_hse_sap_with_input(
+    input: &HseSapInput<'_>,
+) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+    let atoms = input.atoms;
     let n = atoms.len();
     if n == 0 {
         return (
@@ -640,6 +737,12 @@ pub fn compute_spatial_conservation_hse_and_sap(
                 disulfide_pairs: Vec::new(),
                 exposed_free_cysteines: Vec::new(),
                 buried_free_cysteines_count: 0,
+                electrostatic_patches: Vec::new(),
+                dipole_moment_debye: 0.0,
+                dipole_per_100aa: 0.0,
+                high_viscosity_dipole_risk: false,
+                isoelectric_point_3d: None,
+                protected_interface_residues_count: 0,
             },
         );
     }
@@ -653,7 +756,7 @@ pub fn compute_spatial_conservation_hse_and_sap(
             c8: 0,
         })
         .collect();
-    let mut map_buf = init_entropy_mapping(n, col_entropies);
+    let mut map_buf = init_entropy_mapping(n, input.col_entropies);
 
     let (moran_num, moran_w_sum) = if map_buf.mapped_count == 0 {
         accumulate_hse_and_coord_8a_unmapped(&mut frames);
@@ -669,33 +772,89 @@ pub fn compute_spatial_conservation_hse_and_sap(
         None
     };
 
-    let sap_scores = compute_sap_8a_scores(&frames, residues);
-    let cys_audit = audit_3d_cysteines(atoms, &frames, residues);
-    build_spatial_summary_and_hotspots(
-        &frames,
-        &map_buf,
-        morans_i_8a,
-        residues,
-        &sap_scores,
-        cys_audit,
-    )
+    let cys_audit = audit_3d_cysteines(atoms, &frames, input.residues);
+    let sap_elec = compute_sap_and_electrostatics(input, &frames, &cys_audit.per_residue_state);
+    build_spatial_summary_and_hotspots(&frames, &map_buf, morans_i_8a, input, sap_elec, cys_audit)
 }
 
-fn compute_sap_8a_scores(frames: &[ResidueHseFrame], residues: Option<&[Residue]>) -> Vec<f32> {
+struct SapAndElectrostaticsOutcome {
+    sap_scores: Vec<f32>,
+    electrostatic_patches: Vec<ElectrostaticPatchDto>,
+    dipole_moment_debye: f32,
+    dipole_per_100aa: f32,
+    high_viscosity_dipole_risk: bool,
+    isoelectric_point_3d: Option<f32>,
+    protected_interface_residues_count: u16,
+}
+
+#[inline]
+const fn formal_charge_ph74(res: Residue) -> f32 {
+    match res {
+        Residue::K | Residue::R => 1.0,
+        Residue::H => 0.10,
+        Residue::D | Residue::E => -1.0,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn is_plddt_structured(plddt_slice: Option<&[u8]>, idx: usize) -> bool {
+    plddt_slice
+        .and_then(|s| s.get(idx).copied())
+        .is_none_or(|p| p == 0 || p >= 50)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Residue count L <= 65535 fits in f32 mantissa"
+)]
+fn compute_sap_and_electrostatics(
+    input: &HseSapInput<'_>,
+    frames: &[ResidueHseFrame],
+    cys_states: &[Option<CysRedoxState>],
+) -> SapAndElectrostaticsOutcome {
     let n = frames.len();
     let mut sap = vec![0.0f32; n];
-    let Some(seq) = residues else {
-        return sap;
+    let protected_interface_residues_count = input.quaternary_interface_mask.map_or(0u16, |m| {
+        u16::try_from(m.iter().take(n).filter(|&&b| b).count()).unwrap_or(u16::MAX)
+    });
+    let Some(seq) = input.residues else {
+        return SapAndElectrostaticsOutcome {
+            sap_scores: sap,
+            electrostatic_patches: Vec::new(),
+            dipole_moment_debye: 0.0,
+            dipole_per_100aa: 0.0,
+            high_viscosity_dipole_risk: false,
+            isoelectric_point_3d: None,
+            protected_interface_residues_count,
+        };
     };
     let len = n.min(seq.len());
     if len == 0 {
-        return sap;
+        return SapAndElectrostaticsOutcome {
+            sap_scores: sap,
+            electrostatic_patches: Vec::new(),
+            dipole_moment_debye: 0.0,
+            dipole_per_100aa: 0.0,
+            high_viscosity_dipole_risk: false,
+            isoelectric_point_3d: None,
+            protected_interface_residues_count,
+        };
     }
 
     let mut exposed_hydro = vec![0.0f32; len];
+    let mut charges = vec![0.0f32; len];
+    let mut phi = vec![0.0f32; len];
+    let mut salt_bridges = vec![0u8; len];
+    let mut com = [0.0f32; 3];
+
     for i in 0..len {
+        let is_interface = input
+            .quaternary_interface_mask
+            .and_then(|m| m.get(i).copied())
+            .unwrap_or(false);
         let aa_idx = seq[i].as_usize();
-        if aa_idx < 20 {
+        if !is_interface && aa_idx < 20 {
             let kd_pos = KYTE_DOOLITTLE_HYDROPATHY[aa_idx].max(0.0);
             if kd_pos > 0.0 {
                 let exposure = (1.0 - f32::from(frames[i].up) / 20.0).max(0.0);
@@ -703,26 +862,306 @@ fn compute_sap_8a_scores(frames: &[ResidueHseFrame], residues: Option<&[Residue]
             }
         }
         sap[i] = exposed_hydro[i];
+        let q = formal_charge_ph74(seq[i]);
+        charges[i] = q;
+        phi[i] = 0.60 * q;
+        com[0] += frames[i].ca[0];
+        com[1] += frames[i].ca[1];
+        com[2] += frames[i].ca[2];
     }
 
+    accumulate_sap_and_debye_pairs(&mut SapDebyePairBuffers {
+        atoms: input.atoms,
+        frames,
+        plddt_slice: input.plddt_per_residue,
+        exposed_hydro: &exposed_hydro,
+        charges: &charges,
+        sap: &mut sap,
+        phi: &mut phi,
+        salt_bridges: &mut salt_bridges,
+    });
+
+    let inv_len = 1.0 / (len as f32);
+    com[0] *= inv_len;
+    com[1] *= inv_len;
+    com[2] *= inv_len;
+    let (electrostatic_patches, dipole_moment_debye, dipole_per_100aa, high_viscosity_dipole_risk) =
+        collect_electrostatic_patches_and_dipole(&ElectrostaticPatchDipoleInput {
+            atoms: &input.atoms[..len],
+            frames: &frames[..len],
+            seq: &seq[..len],
+            charges: &charges,
+            phi: &phi,
+            com,
+            inv_len,
+        });
+    let isoelectric_point_3d = compute_propka_lite_3d_pi(
+        &seq[..len],
+        &frames[..len],
+        &salt_bridges,
+        cys_states,
+        input.plddt_per_residue,
+    );
+
+    SapAndElectrostaticsOutcome {
+        sap_scores: sap,
+        electrostatic_patches,
+        dipole_moment_debye,
+        dipole_per_100aa,
+        high_viscosity_dipole_risk,
+        isoelectric_point_3d,
+        protected_interface_residues_count,
+    }
+}
+
+struct ElectrostaticPatchDipoleInput<'a> {
+    atoms: &'a [BackboneResidueAtoms],
+    frames: &'a [ResidueHseFrame],
+    seq: &'a [Residue],
+    charges: &'a [f32],
+    phi: &'a [f32],
+    com: [f32; 3],
+    inv_len: f32,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Residue index i + 1 <= 65535 fits in u16"
+)]
+fn collect_electrostatic_patches_and_dipole(
+    input: &ElectrostaticPatchDipoleInput<'_>,
+) -> (Vec<ElectrostaticPatchDto>, f32, f32, bool) {
+    let mut dipole_vec = [0.0f32; 3];
+    let mut electrostatic_patches = Vec::new();
+    let mut has_pos_patch = false;
+    let mut has_neg_patch = false;
+
+    for i in 0..input.frames.len() {
+        let q = input.charges[i];
+        if q != 0.0 {
+            let r_rel = sub(input.atoms[i].cb, input.com);
+            dipole_vec[0] += q * r_rel[0];
+            dipole_vec[1] += q * r_rel[1];
+            dipole_vec[2] += q * r_rel[2];
+        }
+        let up = input.frames[i].up;
+        let phi_val = (input.phi[i] * 100.0).round() / 100.0;
+        if up <= SURFACE_LIABILITY_HSE_UP_MAX && phi_val.abs() >= ELECTROSTATIC_PATCH_PHI_THRESHOLD
+        {
+            let polarity = if phi_val > 0.0 {
+                has_pos_patch = true;
+                ElectrostaticPatchPolarity::Positive
+            } else {
+                has_neg_patch = true;
+                ElectrostaticPatchPolarity::Negative
+            };
+            electrostatic_patches.push(ElectrostaticPatchDto {
+                residue_1based: (i + 1) as u16,
+                residue: input.seq[i].to_char(),
+                potential_phi: phi_val,
+                polarity,
+                hse_up: up,
+            });
+        }
+    }
+
+    electrostatic_patches.sort_by(|a, b| {
+        b.potential_phi
+            .abs()
+            .total_cmp(&a.potential_phi.abs())
+            .then_with(|| a.residue_1based.cmp(&b.residue_1based))
+    });
+    electrostatic_patches.truncate(MAX_REPORTED_HOTSPOTS);
+
+    let dipole_moment_debye = ((4.803 * dot(dipole_vec, dipole_vec).sqrt()) * 10.0).round() / 10.0;
+    let dipole_per_100aa = ((dipole_moment_debye * 100.0 * input.inv_len) * 10.0).round() / 10.0;
+    let high_viscosity_dipole_risk = (dipole_moment_debye >= 450.0 || dipole_per_100aa >= 150.0)
+        && has_pos_patch
+        && has_neg_patch;
+    (
+        electrostatic_patches,
+        dipole_moment_debye,
+        dipole_per_100aa,
+        high_viscosity_dipole_risk,
+    )
+}
+
+struct SapDebyePairBuffers<'a> {
+    atoms: &'a [BackboneResidueAtoms],
+    frames: &'a [ResidueHseFrame],
+    plddt_slice: Option<&'a [u8]>,
+    exposed_hydro: &'a [f32],
+    charges: &'a [f32],
+    sap: &'a mut [f32],
+    phi: &'a mut [f32],
+    salt_bridges: &'a mut [u8],
+}
+
+#[inline]
+fn accumulate_sap_and_debye_pairs(bufs: &mut SapDebyePairBuffers<'_>) {
+    let len = bufs.exposed_hydro.len();
     for i in 0..len {
-        let ca_i = frames[i].ca;
-        let eh_i = exposed_hydro[i];
+        let ca_i = bufs.frames[i].ca;
+        let cb_i = bufs.atoms[i].cb;
+        let eh_i = bufs.exposed_hydro[i];
+        let q_i = bufs.charges[i];
+        let plddt_i = is_plddt_structured(bufs.plddt_slice, i);
         for j in (i + 1)..len {
-            let eh_j = exposed_hydro[j];
-            if eh_i == 0.0 && eh_j == 0.0 {
-                continue;
+            let eh_j = bufs.exposed_hydro[j];
+            let q_j = bufs.charges[j];
+            if eh_i != 0.0 || eh_j != 0.0 {
+                let d_ca = sub(bufs.frames[j].ca, ca_i);
+                let d_ca_sq = dot(d_ca, d_ca);
+                if d_ca_sq <= 64.0 {
+                    let w = (-d_ca_sq / 36.0).exp();
+                    bufs.sap[i] += w * eh_j;
+                    bufs.sap[j] += w * eh_i;
+                }
             }
-            let d = sub(frames[j].ca, ca_i);
-            let d_sq = dot(d, d);
-            if d_sq <= 64.0 {
-                let w = (-d_sq / 36.0).exp();
-                sap[i] += w * eh_j;
-                sap[j] += w * eh_i;
+            if q_i != 0.0 || q_j != 0.0 {
+                let d_cb = sub(bufs.atoms[j].cb, cb_i);
+                let d_cb_sq = dot(d_cb, d_cb);
+                if d_cb_sq <= 64.0 {
+                    let dist = d_cb_sq.sqrt();
+                    let screened = 4.50 * (-dist / 7.80).exp() / dist.max(2.50);
+                    bufs.phi[i] += q_j * screened;
+                    bufs.phi[j] += q_i * screened;
+                    if d_cb_sq <= 36.0
+                        && q_i * q_j < 0.0
+                        && plddt_i
+                        && is_plddt_structured(bufs.plddt_slice, j)
+                    {
+                        bufs.salt_bridges[i] = bufs.salt_bridges[i].saturating_add(1);
+                        bufs.salt_bridges[j] = bufs.salt_bridges[j].saturating_add(1);
+                    }
+                }
             }
         }
     }
-    sap
+}
+
+fn compute_propka_lite_3d_pi(
+    seq: &[Residue],
+    frames: &[ResidueHseFrame],
+    salt_bridges: &[u8],
+    cys_states: &[Option<CysRedoxState>],
+    plddt_slice: Option<&[u8]>,
+) -> Option<f32> {
+    if seq.is_empty() {
+        return None;
+    }
+    let mut acidic_pkas = Vec::with_capacity(seq.len() / 4 + 2);
+    let mut basic_pkas = Vec::with_capacity(seq.len() / 4 + 2);
+    acidic_pkas.push(3.10f32); // C-terminus
+    basic_pkas.push(8.00f32); // N-terminus
+
+    for (i, &res) in seq.iter().enumerate() {
+        if cys_states.get(i).copied().flatten() == Some(CysRedoxState::DisulfideBridged) {
+            continue;
+        }
+        let Some((pka0, is_acid)) = (match res {
+            Residue::D => Some((3.90f32, true)),
+            Residue::E => Some((4.30f32, true)),
+            Residue::C => Some((8.30f32, true)),
+            Residue::Y => Some((10.10f32, true)),
+            Residue::H => Some((6.00f32, false)),
+            Residue::K => Some((10.50f32, false)),
+            Residue::R => Some((12.50f32, false)),
+            _ => None,
+        }) else {
+            continue;
+        };
+
+        let mut pka = pka0;
+        if is_plddt_structured(plddt_slice, i) {
+            let sign_q = if is_acid { -1.0f32 } else { 1.0f32 };
+            let burial_excess = f32::from(frames[i].up.saturating_sub(12));
+            let n_salt = f32::from(salt_bridges.get(i).copied().unwrap_or(0).min(2));
+            let delta_burial = -sign_q * 0.08 * burial_excess;
+            let delta_salt = sign_q * 0.40 * n_salt;
+            pka = (pka0 + delta_burial + delta_salt).clamp(1.50, 13.50);
+        }
+        if is_acid {
+            acidic_pkas.push(pka);
+        } else {
+            basic_pkas.push(pka);
+        }
+    }
+
+    let mut lo = 1.0f32;
+    let mut hi = 13.5f32;
+    for _ in 0..14 {
+        let mid = f32::midpoint(lo, hi);
+        let mut net_q = 0.0f32;
+        for &pka in &basic_pkas {
+            net_q += 1.0 / (1.0 + 10.0f32.powf(mid - pka));
+        }
+        for &pka in &acidic_pkas {
+            net_q -= 1.0 / (1.0 + 10.0f32.powf(pka - mid));
+        }
+        if net_q > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(((f32::midpoint(lo, hi)) * 100.0).round() / 100.0)
+}
+
+/// Marks inter-chain 3D quaternary contact residues (`d_Ca <= 10.0 Å` or `d_Cb <= 8.0 Å`)
+/// between two chains `atoms_a` and `atoms_b` that share a co-crystallized complex coordinate frame (`RM-116`).
+pub fn mark_interchain_3d_interface_pair(
+    atoms_a: &[BackboneResidueAtoms],
+    mask_a: &mut [bool],
+    atoms_b: &[BackboneResidueAtoms],
+    mask_b: &mut [bool],
+) {
+    let len_a = atoms_a.len().min(mask_a.len());
+    let len_b = atoms_b.len().min(mask_b.len());
+    if len_a == 0 || len_b == 0 {
+        return;
+    }
+
+    let mut min_a = [f32::INFINITY; 3];
+    let mut max_a = [f32::NEG_INFINITY; 3];
+    for a in &atoms_a[..len_a] {
+        for k in 0..3 {
+            min_a[k] = min_a[k].min(a.ca[k]);
+            max_a[k] = max_a[k].max(a.ca[k]);
+        }
+    }
+    let mut min_b = [f32::INFINITY; 3];
+    let mut max_b = [f32::NEG_INFINITY; 3];
+    for b in &atoms_b[..len_b] {
+        for k in 0..3 {
+            min_b[k] = min_b[k].min(b.ca[k]);
+            max_b[k] = max_b[k].max(b.ca[k]);
+        }
+    }
+    for k in 0..3 {
+        if max_a[k] + 10.0 < min_b[k] || max_b[k] + 10.0 < min_a[k] {
+            return;
+        }
+    }
+
+    for i in 0..len_a {
+        let ca_i = atoms_a[i].ca;
+        let cb_i = atoms_a[i].cb;
+        for j in 0..len_b {
+            let d_ca = sub(atoms_b[j].ca, ca_i);
+            let ca_sq = dot(d_ca, d_ca);
+            if ca_sq <= 100.0 {
+                mask_a[i] = true;
+                mask_b[j] = true;
+                continue;
+            }
+            let d_cb = sub(atoms_b[j].cb, cb_i);
+            if dot(d_cb, d_cb) <= 64.0 {
+                mask_a[i] = true;
+                mask_b[j] = true;
+            }
+        }
+    }
 }
 
 struct CysAuditOutcome {
@@ -917,6 +1356,40 @@ fn resolve_residue_entropies(map_buf: &EntropyMappingBuffer, i: usize) -> (f32, 
     }
 }
 
+fn record_hotspot_quadrant_and_candidate(
+    quadrant: HotspotQuadrant,
+    is_mapped: bool,
+    metrics: (u16, u8, u8, f32, f32),
+    quadrant_counts: &mut HotspotQuadrantCounts,
+    surface_hotspot_candidates: &mut Vec<HotspotResidueDto>,
+) {
+    let (residue_idx, up, c8, h_1d, h_8a) = metrics;
+    match quadrant {
+        HotspotQuadrant::SurfaceHotspot => {
+            quadrant_counts.surface_hotspot = quadrant_counts.surface_hotspot.saturating_add(1);
+            if is_mapped {
+                surface_hotspot_candidates.push(HotspotResidueDto {
+                    residue_idx,
+                    residue_num: residue_idx.saturating_add(1),
+                    hse_up: up,
+                    coord_8a: c8,
+                    shannon_entropy_bits: (h_1d * 1000.0).round() / 1000.0,
+                    contact_entropy_8a: (h_8a * 1000.0).round() / 1000.0,
+                });
+            }
+        }
+        HotspotQuadrant::BuriedCore => {
+            quadrant_counts.buried_core = quadrant_counts.buried_core.saturating_add(1);
+        }
+        HotspotQuadrant::SurfaceMutable => {
+            quadrant_counts.surface_mutable = quadrant_counts.surface_mutable.saturating_add(1);
+        }
+        HotspotQuadrant::BuriedVariable => {
+            quadrant_counts.buried_variable = quadrant_counts.buried_variable.saturating_add(1);
+        }
+    }
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Residue count L <= 65535 fits well within f32 mantissa precision"
@@ -925,8 +1398,8 @@ fn build_spatial_summary_and_hotspots(
     frames: &[ResidueHseFrame],
     map_buf: &EntropyMappingBuffer,
     morans_i_8a: Option<f32>,
-    residues_seq: Option<&[Residue]>,
-    sap_scores: &[f32],
+    input: &HseSapInput<'_>,
+    sap_elec: SapAndElectrostaticsOutcome,
     cys_audit: CysAuditOutcome,
 ) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
     let n = frames.len();
@@ -947,38 +1420,27 @@ fn build_spatial_summary_and_hotspots(
         let c10 = up.saturating_add(down);
         let (h_8a, h_1d, is_mapped) = resolve_residue_entropies(map_buf, i);
         let quadrant = HotspotQuadrant::classify_pooled(h_8a, h_1d, c8, up);
-        match quadrant {
-            HotspotQuadrant::SurfaceHotspot => {
-                quadrant_counts.surface_hotspot = quadrant_counts.surface_hotspot.saturating_add(1);
-                if is_mapped {
-                    surface_hotspot_candidates.push(HotspotResidueDto {
-                        residue_idx,
-                        residue_num: residue_idx.saturating_add(1),
-                        hse_up: up,
-                        coord_8a: c8,
-                        shannon_entropy_bits: (h_1d * 1000.0).round() / 1000.0,
-                        contact_entropy_8a: (h_8a * 1000.0).round() / 1000.0,
-                    });
-                }
-            }
-            HotspotQuadrant::BuriedCore => {
-                quadrant_counts.buried_core = quadrant_counts.buried_core.saturating_add(1);
-            }
-            HotspotQuadrant::SurfaceMutable => {
-                quadrant_counts.surface_mutable = quadrant_counts.surface_mutable.saturating_add(1);
-            }
-            HotspotQuadrant::BuriedVariable => {
-                quadrant_counts.buried_variable = quadrant_counts.buried_variable.saturating_add(1);
-            }
-        }
+        record_hotspot_quadrant_and_candidate(
+            quadrant,
+            is_mapped,
+            (residue_idx, up, c8, h_1d, h_8a),
+            &mut quadrant_counts,
+            &mut surface_hotspot_candidates,
+        );
 
-        let sap_val = (sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
-        if sap_val > max_sap_8a {
+        let is_interface = input
+            .quaternary_interface_mask
+            .and_then(|m| m.get(i).copied())
+            .unwrap_or(false);
+        let sap_val =
+            (sap_elec.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
+        if !is_interface && sap_val > max_sap_8a {
             max_sap_8a = sap_val;
         }
-        if sap_val >= SAP_8A_PATCH_THRESHOLD
+        if !is_interface
+            && sap_val >= SAP_8A_PATCH_THRESHOLD
             && up <= SURFACE_LIABILITY_HSE_UP_MAX
-            && let Some(aa) = residues_seq.and_then(|s| s.get(i).copied())
+            && let Some(aa) = input.residues.and_then(|s| s.get(i).copied())
         {
             sap_patch_candidates.push(SurfaceAggregationPatchDto {
                 residue_1based: residue_idx.saturating_add(1),
@@ -1033,6 +1495,12 @@ fn build_spatial_summary_and_hotspots(
         disulfide_pairs: cys_audit.disulfide_pairs,
         exposed_free_cysteines: cys_audit.exposed_free_cysteines,
         buried_free_cysteines_count: cys_audit.buried_free_cysteines_count,
+        electrostatic_patches: sap_elec.electrostatic_patches,
+        dipole_moment_debye: sap_elec.dipole_moment_debye,
+        dipole_per_100aa: sap_elec.dipole_per_100aa,
+        high_viscosity_dipole_risk: sap_elec.high_viscosity_dipole_risk,
+        isoelectric_point_3d: sap_elec.isoelectric_point_3d,
+        protected_interface_residues_count: sap_elec.protected_interface_residues_count,
     };
 
     (residues, summary)
@@ -1616,5 +2084,83 @@ mod tests {
                 "Guarded K/Q substitutions must use polar S/T instead of A: {mut_code}"
             );
         }
+    }
+
+    #[test]
+    fn test_rm116_electrostatic_patches_dipole_propka_3d_and_interface_masking() {
+        assert_eq!(std::mem::size_of::<ElectrostaticPatchPolarity>(), 1);
+        assert_eq!(std::mem::size_of::<Option<ElectrostaticPatchPolarity>>(), 1);
+
+        // Build a 24-residue alpha-helix with an N-terminal basic cluster (KKKK) and a C-terminal acidic cluster (EEEE)
+        let mut seq = vec![Residue::I; 24];
+        for r in &mut seq[0..5] {
+            *r = Residue::K;
+        }
+        for r in &mut seq[19..24] {
+            *r = Residue::E;
+        }
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+        let atoms = synthesize_ideal_backbone(&seq, &angles);
+
+        let (_, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            atoms: &atoms,
+            residues: Some(&seq),
+            col_entropies: None,
+            plddt_per_residue: None,
+            quaternary_interface_mask: None,
+        });
+        assert!(
+            !summary.electrostatic_patches.is_empty(),
+            "Clustered K/E ends should produce electrostatic surface patches"
+        );
+        assert!(
+            summary
+                .electrostatic_patches
+                .iter()
+                .any(|p| p.polarity == ElectrostaticPatchPolarity::Positive)
+        );
+        assert!(
+            summary
+                .electrostatic_patches
+                .iter()
+                .any(|p| p.polarity == ElectrostaticPatchPolarity::Negative)
+        );
+        assert!(
+            summary.dipole_moment_debye > 100.0,
+            "Opposite charge clusters at helix termini must produce a large 3D dipole: {}",
+            summary.dipole_moment_debye
+        );
+        assert!(summary.high_viscosity_dipole_risk);
+        assert!(summary.isoelectric_point_3d.is_some());
+
+        // Verify quaternary interface mask suppresses SAP-8A patches on masked residues
+        let mut mask = vec![false; seq.len()];
+        for m in &mut mask[5..19] {
+            *m = true;
+        }
+        let (_, masked_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            atoms: &atoms,
+            residues: Some(&seq),
+            col_entropies: None,
+            plddt_per_residue: None,
+            quaternary_interface_mask: Some(&mask),
+        });
+        assert_eq!(masked_summary.protected_interface_residues_count, 14);
+        assert!(
+            masked_summary.surface_aggregation_patches.is_empty(),
+            "All hydrophobic Ile residues were masked as quaternary interface, so 0 SAP patches should be emitted"
+        );
+
+        // Verify mark_interchain_3d_interface_pair marks close inter-chain contacts
+        let mut mask_a = vec![false; atoms.len()];
+        let mut mask_b = vec![false; atoms.len()];
+        let mut atoms_b = atoms.clone();
+        for a in &mut atoms_b {
+            a.ca[0] += 6.0;
+            a.cb[0] += 6.0;
+        }
+        mark_interchain_3d_interface_pair(&atoms, &mut mask_a, &atoms_b, &mut mask_b);
+        assert!(mask_a.iter().any(|&b| b));
+        assert!(mask_b.iter().any(|&b| b));
     }
 }

@@ -22,14 +22,16 @@ pub use crate::constellation::{
 };
 
 pub use crate::hse::{
-    CysRedoxState, DisulfideCysPairDto, ExposedFreeCysDto, HotspotQuadrant, HotspotQuadrantCounts,
-    HotspotResidueDto, MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS,
+    CysRedoxState, DisulfideCysPairDto, ELECTROSTATIC_PATCH_PHI_THRESHOLD, ElectrostaticPatchDto,
+    ElectrostaticPatchPolarity, ExposedFreeCysDto, HotspotQuadrant, HotspotQuadrantCounts,
+    HotspotResidueDto, HseSapInput, MAX_REPORTED_CYS_AUDIT_ENTRIES, MAX_REPORTED_HOTSPOTS,
     MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES, ProssRescueMutationDto,
     ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
     SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, SpatialConservationSummaryDto,
     SpatialConservationTier, SurfaceAggregationPatchDto, compute_outward_sidechain_unit_vector,
     compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
-    detect_serp_crystallization_patches, propose_pross_surface_rescue,
+    compute_spatial_conservation_hse_sap_with_input, detect_serp_crystallization_patches,
+    mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,

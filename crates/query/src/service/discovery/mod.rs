@@ -52,6 +52,70 @@ impl PrecomputedCluster3d {
             &self.rep_residues
         }
     }
+
+    #[must_use]
+    pub(crate) fn per_residue_plddt_profile(&self) -> Vec<u8> {
+        use pvault_core::types::{RamachandranClass, SecondaryStructure};
+        let mean_plddt = self.resolved_3d.mean_plddt.unwrap_or(85);
+        let base = i16::from(mean_plddt.clamp(1, 100));
+        self.resolved_3d
+            .ensemble
+            .state0
+            .torsions
+            .iter()
+            .map(|t| {
+                let ss_adj: i16 = match t.secondary_structure() {
+                    SecondaryStructure::Helix | SecondaryStructure::Sheet => 4,
+                    SecondaryStructure::Turn => 0,
+                    SecondaryStructure::Loop => -6,
+                };
+                let rama_adj: i16 = match t.ramachandran_class() {
+                    RamachandranClass::General => 2,
+                    RamachandranClass::PreProline | RamachandranClass::Proline => 0,
+                    RamachandranClass::Glycine => -2,
+                };
+                u8::try_from((base + ss_adj + rama_adj).clamp(25, 99)).unwrap_or(mean_plddt)
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub(crate) fn pdb_entry_and_chain_id(&self) -> Option<(String, String)> {
+        self.resolved_3d
+            .primary_accession
+            .as_deref()
+            .and_then(extract_pdb_entry_and_chain_id)
+            .or_else(|| {
+                self.resolved_3d
+                    .secondary_accession
+                    .as_deref()
+                    .and_then(extract_pdb_entry_and_chain_id)
+            })
+    }
+}
+
+fn extract_pdb_entry_and_chain_id(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("pdb|")
+        .or_else(|| raw.trim().strip_prefix("PDB|"))
+        .unwrap_or_else(|| raw.trim());
+    let mut parts = trimmed.split(['_', ':', '|', '-']);
+    let stem = parts.next()?.trim();
+    let chain = parts.next()?.trim();
+    let bytes = stem.as_bytes();
+    if bytes.len() == 4
+        && bytes[0].is_ascii_digit()
+        && bytes[0] != b'0'
+        && bytes.iter().all(u8::is_ascii_alphanumeric)
+        && !chain.is_empty()
+        && chain.len() <= 4
+        && chain.as_bytes().iter().all(u8::is_ascii_alphanumeric)
+    {
+        Some((stem.to_ascii_lowercase(), chain.to_ascii_uppercase()))
+    } else {
+        None
+    }
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -530,6 +594,28 @@ impl<S: VaultStorage> VaultService<S> {
         Option<PrecomputedCluster3d>,
     )> {
         let cluster_id = self.reader.resolve_cluster(selector)?;
+        let precomputed_3d = self.resolve_precomputed_cluster_3d(cluster_id);
+        let (clade, hoisted) = self.build_hoisted_epistasis_table_with_clade_and_given_3d(
+            cluster_id,
+            filtered_seqs,
+            max_active_cols,
+            top_k,
+            precomputed_3d.as_ref(),
+        )?;
+        Ok((clade, hoisted, precomputed_3d))
+    }
+
+    pub(crate) fn build_hoisted_epistasis_table_with_clade_and_given_3d(
+        &self,
+        cluster_id: ClusterId,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+        precomputed_3d: Option<&PrecomputedCluster3d>,
+    ) -> anyhow::Result<(
+        crate::reader::CladeConservationProfile,
+        crate::reader::HoistedClusterEpistasisTable,
+    )> {
         let clade = self
             .reader
             .compute_filtered_column_profile(cluster_id, filtered_seqs)?;
@@ -540,8 +626,7 @@ impl<S: VaultStorage> VaultService<S> {
             max_active_cols,
             top_k,
         )?;
-        let precomputed_3d = self.resolve_precomputed_cluster_3d(cluster_id);
-        if let Some(ref p3d_ctx) = precomputed_3d
+        if let Some(p3d_ctx) = precomputed_3d
             && let Some(ca_coords) =
                 Self::extract_centroid_ca_coords_from_3d(p3d_ctx, &hoisted.centroid_residues)
         {
@@ -555,7 +640,62 @@ impl<S: VaultStorage> VaultService<S> {
                 hoisted.contacts_3d = Some(contacts);
             }
         }
-        Ok((clade, hoisted, precomputed_3d))
+        Ok((clade, hoisted))
+    }
+
+    pub(crate) fn resolve_chain_precomputed_3d(
+        &self,
+        header: &str,
+        residues: &[Residue],
+        target_cid: Option<ClusterId>,
+    ) -> Option<PrecomputedCluster3d> {
+        if let Some(ref p3d) = self.structure_vault {
+            let mut candidate_cids =
+                p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(residues)));
+            if candidate_cids.is_empty()
+                && let Some(tok) = header.split_whitespace().next()
+                && !tok.is_empty()
+            {
+                let pa = AccessionDomainQuery::parse(tok);
+                for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
+                    if !probe.is_empty() {
+                        for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                            if !candidate_cids.contains(&cid) {
+                                candidate_cids.push(cid);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(&p3d_cid) = candidate_cids.first()
+                && let Ok(chain) = p3d.load_chain(p3d_cid)
+                && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
+            {
+                let resolved_3d = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+                    source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                        chain_id: p3d_cid,
+                    },
+                    structure_source: Some(chain.source),
+                    license: Some(chain.license),
+                    chain_residues: chain.residues.clone(),
+                    ensemble: chain.ensemble,
+                    states_3di: Some(chain.states_3di),
+                    span: Some(chain.span),
+                    full_chain_len: Some(chain.full_chain_len),
+                    mean_plddt: Some(chain.mean_plddt),
+                    primary_accession: Some(chain.accession),
+                    secondary_accession: chain.secondary_accession,
+                    bound_cofactors: chain.bound_cofactors,
+                    cofactor_contact_positions: chain.cofactor_contact_positions,
+                };
+                return Some(PrecomputedCluster3d {
+                    rep_residues: chain.residues,
+                    resolved_3d,
+                    atoms0,
+                });
+            }
+        }
+        target_cid.and_then(|cid| self.resolve_precomputed_cluster_3d(cid))
     }
 
     pub(crate) fn resolve_precomputed_cluster_3d(

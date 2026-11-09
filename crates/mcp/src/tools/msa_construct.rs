@@ -350,7 +350,7 @@ impl<S: VaultStorage> McpServer<S> {
             | ConstructAuditMode::ViolationsAndEpistasis {
                 construct_residues, ..
             } => {
-                let mut v = Self::evaluate_construct_violations_json(&McpViolationEvalCtx {
+                let eval_ctx = McpViolationEvalCtx {
                     svc: &svc,
                     concrete_vname: &concrete_vname,
                     cluster_id,
@@ -359,28 +359,14 @@ impl<S: VaultStorage> McpServer<S> {
                     clade_profile: &clade_profile,
                     hoisted: &hoisted,
                     intent: params.resolve_intent(),
-                })?;
+                };
+                let mut v = Self::evaluate_construct_violations_json(&eval_ctx)?;
                 if include_epistasis && let Some(obj) = v.as_object_mut() {
                     let report = &hoisted.epistasis_report;
                     obj.insert("active_columns".to_owned(), json!(report.active_columns));
                     obj.insert("top_couplings".to_owned(), json!(report.top_couplings));
                 }
-                if params.include_rescue
-                    && let Some(obj) = v.as_object_mut()
-                {
-                    let rescue = svc.evaluate_construct_rescue_report(
-                        cluster_id,
-                        &construct_residues,
-                        &clade_profile,
-                        &hoisted,
-                        6,
-                        3,
-                    );
-                    obj.insert(
-                        "construct_rescue".to_owned(),
-                        serde_json::to_value(&rescue)?,
-                    );
-                }
+                Self::attach_mcp_rescue_and_variants(&eval_ctx, params.include_rescue, &mut v)?;
                 v
             }
         };
@@ -486,10 +472,70 @@ impl<S: VaultStorage> McpServer<S> {
         Self::truncate_stage2_construct_arrays(val, target_bytes);
     }
 
+    fn attach_mcp_rescue_and_variants(
+        ctx: &McpViolationEvalCtx<'_, S>,
+        include_rescue: bool,
+        val: &mut Value,
+    ) -> anyhow::Result<()> {
+        let rescue_opt = if include_rescue {
+            let rescue = ctx.svc.evaluate_construct_rescue_report(
+                ctx.cluster_id,
+                ctx.construct_residues,
+                ctx.clade_profile,
+                ctx.hoisted,
+                6,
+                3,
+            );
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "construct_rescue".to_owned(),
+                    serde_json::to_value(&rescue)?,
+                );
+            }
+            Some(rescue)
+        } else {
+            None
+        };
+        let Some(obj) = val.as_object_mut() else {
+            return Ok(());
+        };
+        let soluble_core_crop =
+            pvault_core::biophysics::compute_soluble_core_crop(ctx.construct_residues);
+        let surface_audit: Option<pvault_query::service::ChainSurfaceAuditDto> = obj
+            .get("surface_audit")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+        let variants = pvault_query::service::synthesize_variant_panel_from_components(
+            "construct",
+            ctx.construct_residues,
+            &soluble_core_crop,
+            surface_audit.as_ref(),
+            rescue_opt.as_ref(),
+        );
+        if !variants.is_empty() {
+            obj.insert(
+                "recommended_variants".to_owned(),
+                serde_json::to_value(&variants)?,
+            );
+        }
+        Ok(())
+    }
+
     fn prune_non_active_developability_fields(val: &mut Value) {
         let Some(obj) = val.as_object_mut() else {
             return;
         };
+        if let Some(arr) = obj
+            .get_mut("recommended_variants")
+            .and_then(Value::as_array_mut)
+        {
+            for item in arr {
+                if let Some(v_obj) = item.as_object_mut() {
+                    v_obj.remove("sequence");
+                    v_obj.remove("fasta_snippet");
+                }
+            }
+        }
         if let Some(crop) = obj
             .get_mut("soluble_core_crop")
             .and_then(Value::as_object_mut)
@@ -561,6 +607,8 @@ impl<S: VaultStorage> McpServer<S> {
             obj.remove("surface_audit");
             obj.remove("cleavage_profile");
             obj.remove("buffer_audit");
+            obj.remove("inter_domain_linkers");
+            obj.remove("recommended_variants");
         }
         if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
             return;
@@ -586,7 +634,7 @@ impl<S: VaultStorage> McpServer<S> {
             arr.retain(|d| {
                 !matches!(
                     d.get("severity").and_then(Value::as_str),
-                    Some("pass" | "info")
+                    Some("pass" | "skipped")
                 )
             });
             arr.truncate(5);
@@ -596,6 +644,18 @@ impl<S: VaultStorage> McpServer<S> {
         }
         if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
             arr.truncate(6);
+        }
+        if let Some(arr) = obj
+            .get_mut("recommended_variants")
+            .and_then(Value::as_array_mut)
+        {
+            arr.truncate(2);
+        }
+        if let Some(arr) = obj
+            .get_mut("inter_domain_linkers")
+            .and_then(Value::as_array_mut)
+        {
+            arr.truncate(2);
         }
         if let Some(rescue) = obj
             .get_mut("construct_rescue")
@@ -620,6 +680,12 @@ impl<S: VaultStorage> McpServer<S> {
             }
             if let Some(arr) = surf
                 .get_mut("exposed_free_cysteines")
+                .and_then(Value::as_array_mut)
+            {
+                arr.truncate(2);
+            }
+            if let Some(arr) = surf
+                .get_mut("electrostatic_patches")
                 .and_then(Value::as_array_mut)
             {
                 arr.truncate(2);
@@ -705,7 +771,7 @@ impl<S: VaultStorage> McpServer<S> {
         let fitness = ctx
             .hoisted
             .evaluate_construct_residues(ctx.construct_residues);
-        let (bound_cofactors, contact_positions, surface_audit) =
+        let (bound_cofactors, contact_positions, surface_audit, pi_3d) =
             Self::resolve_mcp_cluster_3d_context(ctx);
         let summary = Self::build_construct_violations(
             reader,
@@ -731,19 +797,22 @@ impl<S: VaultStorage> McpServer<S> {
             .min(ctx.construct_residues.len())
             .max(mature_start_idx);
         let mature_slice = &ctx.construct_residues[mature_start_idx..mature_end_idx];
-        let buffer_audit = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(
+        let mut buffer_audit = pvault_core::biophysics::evaluate_isoelectric_buffer_audit(
             if mature_slice.is_empty() {
                 ctx.construct_residues
             } else {
                 mature_slice
             },
         );
+        buffer_audit.isoelectric_point_3d = pi_3d;
+        let inter_domain_linkers =
+            pvault_core::biophysics::audit_inter_domain_linkers(ctx.construct_residues, &[], None);
         let preflight = build_mcp_preflight_summary(
             ctx.intent,
             &biophys,
             &cleavage_profile,
             &buffer_audit,
-            summary.violation_count,
+            (summary.violation_count, surface_audit.is_some()),
         );
         let mut out = json!({
             "vault": ctx.concrete_vname,
@@ -751,7 +820,7 @@ impl<S: VaultStorage> McpServer<S> {
             "status": preflight.status,
             "error_count": preflight.error_count,
             "warning_count": preflight.warning_count,
-            "info_count": preflight.info_count,
+            "skipped_count": preflight.skipped_count,
             "pass_count": preflight.pass_count,
             "intent": ctx.intent,
             "diagnostics": preflight.diagnostics,
@@ -775,8 +844,16 @@ impl<S: VaultStorage> McpServer<S> {
             "buffer_audit": buffer_audit,
             "soluble_core_crop": soluble_core_crop,
         });
-        if let (Some(surf), Some(obj)) = (surface_audit, out.as_object_mut()) {
-            obj.insert("surface_audit".to_owned(), surf);
+        if let Some(obj) = out.as_object_mut() {
+            if !inter_domain_linkers.is_empty() {
+                obj.insert(
+                    "inter_domain_linkers".to_owned(),
+                    serde_json::to_value(&inter_domain_linkers)?,
+                );
+            }
+            if let Some(surf) = surface_audit {
+                obj.insert("surface_audit".to_owned(), surf);
+            }
         }
         Ok(out)
     }
@@ -787,6 +864,7 @@ impl<S: VaultStorage> McpServer<S> {
         Vec<pvault_core::types::CofactorCode>,
         Vec<u16>,
         Option<Value>,
+        Option<f32>,
     ) {
         let reader = ctx.svc.reader();
         reader
@@ -795,6 +873,7 @@ impl<S: VaultStorage> McpServer<S> {
             .and_then(|sid| {
                 let rep_seq = reader.decode_sequence(sid).ok()?;
                 let ens = ctx.svc.resolve_sequence_ensemble_3d(sid, &rep_seq).ok()?;
+                let mut pi_3d = None;
                 let surf = ens
                     .ensemble
                     .state0
@@ -806,23 +885,43 @@ impl<S: VaultStorage> McpServer<S> {
                         } else {
                             &rep_seq
                         };
-                        let (_, s) =
-                            pvault_query::service::compute_spatial_conservation_hse_and_sap(
-                                &atoms0,
-                                Some(seq_for_audit),
-                                None,
-                            );
+                        let mut cc_mask = vec![false; seq_for_audit.len()];
+                        pvault_core::biophysics::mark_coiled_coil_heptad_core_mask(
+                            seq_for_audit,
+                            &mut cc_mask,
+                        );
+                        let (_, s) = pvault_query::service::compute_spatial_conservation_hse_sap_with_input(
+                            &pvault_query::service::HseSapInput {
+                                atoms: &atoms0,
+                                residues: Some(seq_for_audit),
+                                col_entropies: None,
+                                plddt_per_residue: None,
+                                quaternary_interface_mask: Some(&cc_mask),
+                            },
+                        );
+                        pi_3d = s.isoelectric_point_3d;
                         json!({
                             "max_sap_8a": s.max_sap_8a,
                             "surface_aggregation_patches": s.surface_aggregation_patches,
                             "disulfide_pairs": s.disulfide_pairs,
                             "exposed_free_cysteines": s.exposed_free_cysteines,
                             "buried_free_cysteines_count": s.buried_free_cysteines_count,
+                            "electrostatic_patches": s.electrostatic_patches,
+                            "dipole_moment_debye": s.dipole_moment_debye,
+                            "dipole_per_100aa": s.dipole_per_100aa,
+                            "high_viscosity_dipole_risk": s.high_viscosity_dipole_risk,
+                            "isoelectric_point_3d": s.isoelectric_point_3d,
+                            "protected_interface_residues_count": s.protected_interface_residues_count,
                         })
                     });
-                Some((ens.bound_cofactors, ens.cofactor_contact_positions, surf))
+                Some((
+                    ens.bound_cofactors,
+                    ens.cofactor_contact_positions,
+                    surf,
+                    pi_3d,
+                ))
             })
-            .unwrap_or_else(|| (Vec::new(), Vec::new(), None))
+            .unwrap_or_else(|| (Vec::new(), Vec::new(), None, None))
     }
 
     fn build_construct_violations(
@@ -951,7 +1050,7 @@ struct McpPreflightSummary {
     status: pvault_core::biophysics::ConstructPreFlightStatus,
     error_count: usize,
     warning_count: usize,
-    info_count: usize,
+    skipped_count: usize,
     pass_count: usize,
     diagnostics: Vec<pvault_query::service::ConstructDiagnosticItemDto>,
 }
@@ -984,14 +1083,64 @@ fn build_mcp_preflight_summary(
     biophys: &pvault_core::biophysics::BiophysicsSummaryDto,
     cleavage: &pvault_core::biophysics::CleavageMatureProfileDto,
     buffer: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-    violation_count: usize,
+    violations_and_3d: (usize, bool),
 ) -> McpPreflightSummary {
     use pvault_core::biophysics::{
-        ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-        ConstructPreFlightStatus,
+        ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
     };
 
-    let mut diags = Vec::with_capacity(4);
+    let (violation_count, has_3d) = violations_and_3d;
+    let mut diags = build_mcp_topology_and_buffer_diags(intent, biophys, buffer);
+    if !has_3d {
+        diags.push(make_mcp_diag(
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            None,
+            "SURFACE_3D_SKIPPED",
+            "No linked .p3d 3D structure resolved for cluster; 3D SAP-8Å, PROPKA-lite 3D pI, and 3D disulfide checks skipped."
+                .to_owned(),
+            None,
+            None,
+        ));
+    }
+    diags.extend(build_mcp_nt_and_violation_diags(cleavage, violation_count));
+    diags.sort_by_key(|a| std::cmp::Reverse(a.severity));
+    let error_count = diags
+        .iter()
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Error)
+        .count();
+    let warning_count = diags
+        .iter()
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Warning)
+        .count();
+    let skipped_count = diags
+        .iter()
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Skipped)
+        .count();
+    let pass_count = diags
+        .iter()
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Pass)
+        .count();
+    McpPreflightSummary {
+        status: ConstructPreFlightStatus::from_counts(error_count, warning_count),
+        error_count,
+        warning_count,
+        skipped_count,
+        pass_count,
+        diagnostics: diags,
+    }
+}
+
+fn build_mcp_topology_and_buffer_diags(
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    biophys: &pvault_core::biophysics::BiophysicsSummaryDto,
+    buffer: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+) -> Vec<pvault_query::service::ConstructDiagnosticItemDto> {
+    use pvault_core::biophysics::{
+        ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    };
+
+    let mut diags = Vec::with_capacity(5);
     if biophys.tm_helices > 0 && intent != ConstructCompartmentIntent::Membrane {
         diags.push(make_mcp_diag(
             ConstructDiagnosticSeverity::Warning,
@@ -1052,32 +1201,7 @@ fn build_mcp_preflight_summary(
             None,
         ));
     }
-    diags.extend(build_mcp_nt_and_violation_diags(cleavage, violation_count));
-    diags.sort_by_key(|a| std::cmp::Reverse(a.severity));
-    let error_count = diags
-        .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Error)
-        .count();
-    let warning_count = diags
-        .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Warning)
-        .count();
-    let info_count = diags
-        .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Info)
-        .count();
-    let pass_count = diags
-        .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Pass)
-        .count();
-    McpPreflightSummary {
-        status: ConstructPreFlightStatus::from_counts(error_count, warning_count),
-        error_count,
-        warning_count,
-        info_count,
-        pass_count,
-        diagnostics: diags,
-    }
+    diags
 }
 
 fn build_mcp_nt_and_violation_diags(

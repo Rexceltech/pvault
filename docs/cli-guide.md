@@ -41,7 +41,7 @@ pvault audit \
   --json
 ```
 
-`pvault audit` returns a unified pre-flight report (`status: "pass" | "warning" | "error"`, `error_count`, `warning_count`, `info_count`, `pass_count`, and a sorted `diagnostics` array) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`) and **4 severity tiers** (`error`, `warning`, `info`, and `pass`).
+`pvault audit` returns a unified pre-flight report (`status: "pass" | "warning" | "error"`, `error_count`, `warning_count`, `pass_count`, `skipped_count`, a sorted `diagnostics` array, and per-chain `recommended_variants` from the 5-Variant Panel Compiler) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`) and **4 severity tiers** (`error`, `warning`, `pass`, and `skipped`).
 
 ---
 

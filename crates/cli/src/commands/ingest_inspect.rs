@@ -971,7 +971,7 @@ pub(crate) fn cmd_audit(
         "status": audit_report.status,
         "error_count": audit_report.error_count,
         "warning_count": audit_report.warning_count,
-        "info_count": audit_report.info_count,
+        "skipped_count": audit_report.skipped_count,
         "pass_count": audit_report.pass_count,
         "intent": audit_report.intent,
         "diagnostics": audit_report.diagnostics,
@@ -1026,6 +1026,9 @@ fn populate_cli_audit_top_level_fields(
         val["soluble_core_crop"] = serde_json::to_value(&ch0.soluble_core_crop)?;
         if let Some(ref rescue) = ch0.construct_rescue {
             val["construct_rescue"] = serde_json::to_value(rescue)?;
+        }
+        if !ch0.recommended_variants.is_empty() {
+            val["recommended_variants"] = serde_json::to_value(&ch0.recommended_variants)?;
         }
     }
     Ok(())
@@ -1117,17 +1120,17 @@ fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &ser
         .to_ascii_uppercase();
     let err_cnt = val["error_count"].as_u64().unwrap_or(0);
     let warn_cnt = val["warning_count"].as_u64().unwrap_or(0);
-    let info_cnt = val["info_count"].as_u64().unwrap_or(0);
+    let skipped_cnt = val["skipped_count"].as_u64().unwrap_or(0);
     let pass_cnt = val["pass_count"].as_u64().unwrap_or(0);
     println!(
-        "Pre-Flight Construct Audit (Cluster {} in {}): {} [errors={}, warnings={}, info={}, passed={}]",
+        "Pre-Flight Construct Audit (Cluster {} in {}): {} [errors={}, warnings={}, passed={}, skipped={}]",
         cid.get(),
         args.vault.display(),
         status,
         err_cnt,
         warn_cnt,
-        info_cnt,
         pass_cnt,
+        skipped_cnt,
     );
     if let Some(diags) = val.get("diagnostics").and_then(serde_json::Value::as_array)
         && !diags.is_empty()
@@ -1136,7 +1139,7 @@ fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &ser
         for d in diags {
             let sev = d["severity"]
                 .as_str()
-                .unwrap_or("info")
+                .unwrap_or("skipped")
                 .to_ascii_uppercase();
             let cat = d["category"].as_str().unwrap_or("sequence");
             let code = d["code"].as_str().unwrap_or("-");
@@ -1145,6 +1148,24 @@ fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &ser
             if let Some(rem) = d["remediation"].as_str() {
                 println!("              Remediation: {rem}");
             }
+        }
+    }
+    if let Some(variants) = val
+        .get("recommended_variants")
+        .and_then(serde_json::Value::as_array)
+        && !variants.is_empty()
+    {
+        println!("  Synthesized Construct Variants ({}):", variants.len());
+        for v in variants {
+            println!(
+                "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}]",
+                v["variant_id"].as_str().unwrap_or("-"),
+                v["label"].as_str().unwrap_or("-"),
+                v["mutation_count"].as_u64().unwrap_or(0),
+                v["predicted_delta_sap_8a"].as_f64().unwrap_or(0.0),
+                v["isoelectric_point"].as_f64().unwrap_or(7.0),
+                v["gravy"].as_f64().unwrap_or(0.0),
+            );
         }
     }
     if let Some(fit) = val.get("construct_fitness") {

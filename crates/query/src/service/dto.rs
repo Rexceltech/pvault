@@ -4,16 +4,17 @@ use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqReco
 use crate::reader::ClusterSelector;
 pub use pvault_3d::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
-    DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
-    ProssRescueMutationDto, ResidueAtomAnchor, ResidueEvolutionaryPrior, SerpPatchDto,
-    SpatialConservationSummaryDto,
+    DistanceConstraintSpec, ElectrostaticPatchDto, ElectrostaticPatchPolarity, HseSapInput,
+    MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS, ProssRescueMutationDto,
+    ResidueAtomAnchor, ResidueEvolutionaryPrior, SerpPatchDto, SpatialConservationSummaryDto,
+    compute_spatial_conservation_hse_sap_with_input,
 };
 pub use pvault_core::biophysics::{
     BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    ConstructPreFlightStatus, HostNDegronOutcomeDto, IsoelectricBufferAuditDto, MapExcisionOutcome,
-    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, TerminalBoundaryCapAuditDto,
-    evaluate_n_degron_audit,
+    ConstructPreFlightStatus, HostNDegronOutcomeDto, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, MapExcisionOutcome, NDegronAuditDto, NDegronPathway,
+    NDegronStabilityTier, TerminalBoundaryCapAuditDto, evaluate_n_degron_audit,
 };
 use pvault_core::types::{
     DatasetProvenance, LengthBucket, MemberPos, SeqId, StructureSourceSummaryDto,

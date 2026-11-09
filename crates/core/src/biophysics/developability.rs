@@ -16,10 +16,10 @@ pub const MAX_CHEMICAL_LIABILITY_SITES: usize = 16;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConstructDiagnosticSeverity {
+    /// Applicable wet-lab, structural, or evolutionary check that was bypassed because its precondition was not met (`"skipped"`).
+    Skipped = 1,
     /// Verified wet-lab, structural, or evolutionary check that passed cleanly (`"pass"`).
-    Pass = 1,
-    /// Contextual or auto-normalized construct note (`"info"`).
-    Info = 2,
+    Pass = 2,
     /// Actionable wet-lab expression, CMC stability, or folding risk (`"warning"`).
     Warning = 3,
     /// Syntactic or biological blocker contradicting design intent (`"error"`).
@@ -33,8 +33,8 @@ impl ConstructDiagnosticSeverity {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Skipped => "skipped",
             Self::Pass => "pass",
-            Self::Info => "info",
             Self::Warning => "warning",
             Self::Error => "error",
         }
@@ -194,19 +194,50 @@ pub struct CleavageMatureProfileDto {
     pub mature_n_degron: NDegronAuditDto,
 }
 
-/// Isoelectric precipitation dead-zone check at standard pH 7.4 with alternative buffer recommendations.
+/// Isoelectric precipitation dead-zone check at standard pH 7.4 with alternative buffer recommendations,
+/// 1D N-to-C charge dipole asymmetry, and optional 3D `PROPKA-lite` structure-shifted $\text{pI}_{\text{3D}}$ (`RM-116`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
 pub struct IsoelectricBufferAuditDto {
     pub in_precipitation_zone: bool,
     pub active_pi: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isoelectric_point_3d: Option<f32>,
     pub net_charge_ph74: f32,
     pub charge_mes_ph60: f32,
     pub charge_bicine_ph85: f32,
+    pub n_to_c_charge_dipole_1d: f32,
     pub recommended_acidic_buffer: &'static str,
     pub recommended_basic_buffer: &'static str,
 }
 
-/// Coil/exposure-gated chemical degradation hotspot (`NG`/`NS` deamidation, `DG`/`DS` isomerization, `DP` acid cleavage).
+/// Robinson & Robinson (*PNAS* 2001) empirical $\text{Asn-Xaa}$ deamidation half-lives $t_{1/2}$ (in days)
+/// at $\text{pH } 7.4$, $37^\circ\text{C}$ in unstructured pentapeptides (`Gly-Xaa-Asn-Yaa-Gly`),
+/// indexed by canonical `Residue` (`0..20`, `A..=Y`, `80 B` in `.rodata`, `RM-116`).
+pub const ROBINSON_ASN_XAA_HALF_LIFE_DAYS: [f32; 20] = [
+    22.5,  // A (0): Asn-Ala
+    14.0,  // C (1): Asn-Cys
+    32.0,  // D (2): Asn-Asp
+    38.0,  // E (3): Asn-Glu
+    62.0,  // F (4): Asn-Phe
+    1.15,  // G (5): Asn-Gly (fastest succinimide ring closure)
+    9.8,   // H (6): Asn-His (imidazole general-base catalysis)
+    295.0, // I (7): Asn-Ile (beta-branched steric shield)
+    56.0,  // K (8): Asn-Lys
+    118.0, // L (9): Asn-Leu
+    52.0,  // M (10): Asn-Met
+    36.0,  // N (11): Asn-Asn
+    450.0, // P (12): Asn-Pro (lacks backbone amide NH)
+    58.0,  // Q (13): Asn-Gln
+    44.0,  // R (14): Asn-Arg
+    15.8,  // S (15): Asn-Ser (beta-hydroxyl nucleophilic assistance)
+    47.0,  // T (16): Asn-Thr
+    245.0, // V (17): Asn-Val (beta-branched steric shield)
+    84.0,  // W (18): Asn-Trp
+    74.0,  // Y (19): Asn-Tyr
+];
+
+/// Coil/exposure-gated chemical degradation hotspot (`Asn-Xaa` deamidation, `Asp-Xaa` isomerization, `DP` acid cleavage)
+/// with Robinson & Robinson (*PNAS* 2001) quantitative half-life estimation at pH 7.4, 37°C (`RM-116`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChemicalDegradationSiteDto {
     pub pos_1based: u16,
@@ -214,6 +245,22 @@ pub struct ChemicalDegradationSiteDto {
     pub mechanism: &'static str,
     pub local_coil_score: f32,
     pub solvent_exposed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_half_life_days_ph74_37c: Option<f32>,
+}
+
+/// Multi-domain fusion linker geometry, protease susceptibility, and 3D Euclidean strain audit (`RM-116`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InterDomainLinkerAuditDto {
+    pub start_1based: u16,
+    pub end_1based: u16,
+    pub sequence: String,
+    pub linker_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protease_liability: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_to_end_distance_a: Option<f32>,
+    pub is_geometrically_strained: bool,
 }
 
 /// N/C-terminal boundary secondary-structure cap & hydrophobic overhang check.
@@ -527,17 +574,19 @@ pub fn evaluate_cleavage_and_mature_profile(
     }
 }
 
-/// Evaluates pH 7.4 isoelectric precipitation risk ($|\text{pI} - 7.4| \le 0.5$ or $|Z(\text{pH } 7.4)| < 2.0$)
-/// and computes net charge in alternative acidic (`MES pH 6.0`) and basic (`Bicine pH 8.5`) buffers.
+/// Evaluates pH 7.4 isoelectric precipitation risk ($|\text{pI} - 7.4| \le 0.5$ or $|Z(\text{pH } 7.4)| < 2.0$),
+/// N-to-C 1D charge dipole asymmetry, and net charge in alternative acidic (`MES pH 6.0`) and basic (`Bicine pH 8.5`) buffers.
 #[must_use]
 pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> IsoelectricBufferAuditDto {
     if mature_residues.is_empty() {
         return IsoelectricBufferAuditDto {
             in_precipitation_zone: false,
             active_pi: 7.0,
+            isoelectric_point_3d: None,
             net_charge_ph74: 0.0,
             charge_mes_ph60: 0.0,
             charge_bicine_ph85: 0.0,
+            n_to_c_charge_dipole_1d: 0.0,
             recommended_acidic_buffer: "MES pH 6.0",
             recommended_basic_buffer: "Bicine pH 8.5",
         };
@@ -549,12 +598,23 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
     let z85 = round_2dp(comp.net_charge_at_ph(8.5));
     let in_precipitation_zone = (pi - 7.4).abs() <= 0.5 || z74.abs() < 2.0;
 
+    let n_to_c_charge_dipole_1d = if mature_residues.len() < 10 {
+        0.0
+    } else {
+        let mid = mature_residues.len() / 2;
+        let z_n = AaComposition::from_residues(&mature_residues[..mid]).net_charge_ph74();
+        let z_c = AaComposition::from_residues(&mature_residues[mid..]).net_charge_ph74();
+        round_2dp((z_n - z_c).abs())
+    };
+
     IsoelectricBufferAuditDto {
         in_precipitation_zone,
         active_pi: pi,
+        isoelectric_point_3d: None,
         net_charge_ph74: z74,
         charge_mes_ph60: z60,
         charge_bicine_ph85: z85,
+        n_to_c_charge_dipole_1d,
         recommended_acidic_buffer: "MES pH 6.0",
         recommended_basic_buffer: "Bicine pH 8.5",
     }
@@ -612,8 +672,45 @@ fn local_coil_score_7aa(residues: &[Residue], center_idx: usize) -> f32 {
     }
 }
 
-/// Scans `residues` for chemical degradation hotspots (`NG`/`NS` deamidation, `DG`/`DS` isomerization,
-/// `DP` acid cleavage) gated by local coil/turn propensity ($\ge 1.08$) and optional 3D solvent exposure.
+#[inline]
+fn estimate_robinson_half_life_days(
+    r0: Residue,
+    r1: Residue,
+    coil_score: f32,
+    is_exposed: bool,
+) -> Option<(&'static str, Option<f32>)> {
+    if r0 == Residue::D && r1 == Residue::P {
+        return Some(("Acid-labile Asp-Pro peptide bond cleavage", None));
+    }
+    if !matches!(r0, Residue::N | Residue::D) || r1 == Residue::P {
+        return None;
+    }
+    let base_days = ROBINSON_ASN_XAA_HALF_LIFE_DAYS
+        .get(r1.as_usize())
+        .copied()
+        .unwrap_or(45.0);
+    let iso_mult = if r0 == Residue::D { 3.20 } else { 1.0 };
+    let coil_norm = (coil_score / 1.28).clamp(0.0, 1.0);
+    let f_conf = (2.20 * (1.0 - coil_norm)).exp();
+    let f_burial = if is_exposed { 1.0 } else { 8.0 };
+    let t_half = round_2dp(base_days * iso_mult * f_conf * f_burial);
+    if t_half > 35.0 && !matches!((r0, r1), (Residue::N | Residue::D, Residue::G | Residue::S)) {
+        return None;
+    }
+    let mech = match (r0, r1) {
+        (Residue::N, Residue::G) => "Asn deamidation (fast succinimide hotspot)",
+        (Residue::N, Residue::H) => "Asn deamidation (His imidazole general-base catalysis)",
+        (Residue::N, Residue::S) => "Asn deamidation (polar Ser catalysis)",
+        (Residue::N, _) => "Asn deamidation (Robinson sequence-modulated succinimide)",
+        (Residue::D, Residue::G) => "Asp isomerization (isoAsp succinimide hotspot)",
+        _ => "Asp isomerization (Robinson sequence-modulated isoAsp)",
+    };
+    Some((mech, Some(t_half)))
+}
+
+/// Scans `residues` for chemical degradation hotspots (`Asn-Xaa` deamidation, `Asp-Xaa` isomerization,
+/// `DP` acid cleavage) gated by local coil/turn propensity ($\ge 1.08$), optional 3D solvent exposure,
+/// and Robinson & Robinson (*PNAS* 2001) quantitative half-life estimation (`RM-116`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -629,18 +726,6 @@ pub fn scan_coil_gated_chemical_liabilities(
     }
     let mut sites = Vec::new();
     for i in 0..(len - 1) {
-        let r0 = residues[i];
-        let r1 = residues[i + 1];
-        let mechanism = match (r0, r1) {
-            (Residue::N, Residue::G) => Some("Asn deamidation (fast succinimide hotspot)"),
-            (Residue::N, Residue::S) => Some("Asn deamidation (polar Ser catalysis)"),
-            (Residue::D, Residue::G) => Some("Asp isomerization (isoAsp succinimide hotspot)"),
-            (Residue::D, Residue::P) => Some("Acid-labile Asp-Pro peptide bond cleavage"),
-            _ => None,
-        };
-        let Some(mech) = mechanism else {
-            continue;
-        };
         let coil_score = local_coil_score_7aa(residues, i);
         if coil_score < 1.08 {
             continue;
@@ -651,18 +736,284 @@ pub fn scan_coil_gated_chemical_liabilities(
         if !is_exposed {
             continue;
         }
+        let r0 = residues[i];
+        let r1 = residues[i + 1];
+        let Some((mech, half_life)) =
+            estimate_robinson_half_life_days(r0, r1, coil_score, is_exposed)
+        else {
+            continue;
+        };
+        if half_life.is_some_and(|t| t > 35.0) {
+            continue;
+        }
         sites.push(ChemicalDegradationSiteDto {
             pos_1based: (i + 1) as u16,
             motif: format!("{}{}", r0.to_char(), r1.to_char()),
             mechanism: mech,
             local_coil_score: coil_score,
             solvent_exposed: is_exposed,
+            estimated_half_life_days_ph74_37c: half_life,
         });
         if sites.len() >= MAX_CHEMICAL_LIABILITY_SITES {
             break;
         }
     }
     sites
+}
+
+#[inline]
+const fn is_coiled_coil_core_hydrophobic(r: Residue) -> bool {
+    matches!(
+        r,
+        Residue::I | Residue::L | Residue::V | Residue::M | Residue::F | Residue::Y
+    )
+}
+
+/// Identifies 1D Lupas/Harbury coiled-coil heptad repeat (`a-b-c-d-e-f-g`) windows (`>= 21 aa`)
+/// and marks hydrophobic `a` and `d` core register positions (`I, L, V, M, F, Y`) in `mask` as `true`
+/// so oligomerization interfaces are protected from `SAP-8Å` warnings and `PROSS`/`SERp` mutations (`RM-116`).
+pub fn mark_coiled_coil_heptad_core_mask(residues: &[Residue], mask: &mut [bool]) {
+    const WINDOW: usize = 21;
+    let n = residues.len().min(mask.len());
+    if n < WINDOW {
+        return;
+    }
+    for start in 0..=(n - WINDOW) {
+        let win = &residues[start..(start + WINDOW)];
+        if win.contains(&Residue::P) {
+            continue;
+        }
+        let charged_cnt = win
+            .iter()
+            .filter(|&&r| matches!(r, Residue::K | Residue::R | Residue::E | Residue::D))
+            .count();
+        if charged_cnt < 5 {
+            continue;
+        }
+        let mut best_phase = None;
+        let mut best_ad_hydro = 0usize;
+        for phase in 0..7 {
+            let mut ad_hydro = 0usize;
+            for (offset, &res) in win.iter().enumerate() {
+                let reg = (offset + 7 - phase) % 7;
+                if (reg == 0 || reg == 3) && is_coiled_coil_core_hydrophobic(res) {
+                    ad_hydro += 1;
+                }
+            }
+            if ad_hydro >= 4 && ad_hydro > best_ad_hydro {
+                best_ad_hydro = ad_hydro;
+                best_phase = Some(phase);
+            }
+        }
+        if let Some(phase) = best_phase {
+            for (offset, &res) in win.iter().enumerate() {
+                let reg = (offset + 7 - phase) % 7;
+                if (reg == 0 || reg == 3) && is_coiled_coil_core_hydrophobic(res) {
+                    mask[start + offset] = true;
+                }
+            }
+        }
+    }
+}
+
+const SYNTHETIC_LINKER_MOTIFS: [(&str, &[Residue]); 5] = [
+    (
+        "flexible_gs",
+        &[Residue::G, Residue::G, Residue::G, Residue::G, Residue::S],
+    ),
+    (
+        "rigid_helical_eaaak",
+        &[Residue::E, Residue::A, Residue::A, Residue::A, Residue::K],
+    ),
+    (
+        "flexible_gs",
+        &[
+            Residue::G,
+            Residue::S,
+            Residue::A,
+            Residue::G,
+            Residue::S,
+            Residue::A,
+        ],
+    ),
+    (
+        "rigid_proline_papap",
+        &[Residue::P, Residue::A, Residue::P, Residue::A, Residue::P],
+    ),
+    (
+        "flexible_gs",
+        &[
+            Residue::K,
+            Residue::E,
+            Residue::S,
+            Residue::G,
+            Residue::S,
+            Residue::V,
+            Residue::S,
+            Residue::S,
+            Residue::E,
+            Residue::Q,
+            Residue::L,
+            Residue::A,
+            Residue::Q,
+            Residue::F,
+            Residue::R,
+            Residue::S,
+            Residue::L,
+            Residue::D,
+        ],
+    ),
+];
+
+fn detect_linker_protease_liability(slice: &[Residue]) -> Option<String> {
+    for i in 0..slice.len() {
+        if i + 3 < slice.len()
+            && slice[i] == Residue::R
+            && matches!(slice[i + 2], Residue::K | Residue::R)
+            && slice[i + 3] == Residue::R
+        {
+            return Some("Furin/Kex2 endoprotease cleavage site (R-X-K/R-R)".to_owned());
+        }
+        if i + 1 < slice.len()
+            && matches!(
+                (slice[i], slice[i + 1]),
+                (Residue::R | Residue::K, Residue::R | Residue::K)
+            )
+        {
+            return Some(format!(
+                "Dibasic OmpT/Kex2 protease susceptibility ({}{})",
+                slice[i].to_char(),
+                slice[i + 1].to_char()
+            ));
+        }
+    }
+    None
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "Linker coordinates and 1-based spans fit in u16 and f32"
+)]
+fn build_linker_audit_entry(
+    residues: &[Residue],
+    start_0: usize,
+    end_0_excl: usize,
+    base_class: &str,
+    ca_coords: Option<&[[f32; 3]]>,
+) -> InterDomainLinkerAuditDto {
+    let slice = &residues[start_0..end_0_excl];
+    let seq_str: String = slice.iter().map(|r| r.to_char()).collect();
+    let comp = AaComposition::from_residues(slice);
+    let linker_class = if slice.len() >= 8 && comp.gravy() > 0.50 {
+        "hydrophobic_collapse_risk".to_owned()
+    } else {
+        base_class.to_owned()
+    };
+    let protease_liability = detect_linker_protease_liability(slice);
+    let anchor_a = start_0.saturating_sub(1);
+    let anchor_b = end_0_excl.min(residues.len().saturating_sub(1));
+    let end_to_end_distance_a = ca_coords.and_then(|coords| {
+        let ca_a = *coords.get(anchor_a)?;
+        let ca_b = *coords.get(anchor_b)?;
+        let dx = ca_b[0] - ca_a[0];
+        let dy = ca_b[1] - ca_a[1];
+        let dz = ca_b[2] - ca_a[2];
+        Some(round_2dp((dx * dx + dy * dy + dz * dz).sqrt()))
+    });
+    let max_relaxed_reach = 3.20 * (slice.len() as f32);
+    let is_geometrically_strained =
+        end_to_end_distance_a.is_some_and(|dist| dist > max_relaxed_reach);
+
+    InterDomainLinkerAuditDto {
+        start_1based: (start_0 + 1) as u16,
+        end_1based: end_0_excl as u16,
+        sequence: seq_str,
+        linker_class,
+        protease_liability,
+        end_to_end_distance_a,
+        is_geometrically_strained,
+    }
+}
+
+/// Scans `residues` and optional multi-domain `domain_spans_1based` + 3D `ca_coords` for synthetic
+/// fusion linkers (`GGGGS`, `EAAAK`, `GSAGSA`, `PAPAP`) and natural inter-domain connectors (`4..=60 aa`),
+/// auditing protease cleavage liabilities, hydrophobic collapse, and 3D Euclidean distance strain (`RM-116`).
+#[must_use]
+pub fn audit_inter_domain_linkers(
+    residues: &[Residue],
+    domain_spans_1based: &[[u16; 2]],
+    ca_coords: Option<&[[f32; 3]]>,
+) -> Vec<InterDomainLinkerAuditDto> {
+    let n = residues.len().min(usize::from(u16::MAX));
+    if n < 10 {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+
+    if domain_spans_1based.len() >= 2 {
+        let mut sorted_spans = domain_spans_1based.to_vec();
+        sorted_spans.sort_by_key(|s| (s[0], s[1]));
+        for pair in sorted_spans.windows(2) {
+            let prev_end_1 = usize::from(pair[0][1]);
+            let next_start_1 = usize::from(pair[1][0]);
+            if next_start_1 > prev_end_1 + 1 {
+                let gap_start_0 = prev_end_1.min(n);
+                let gap_end_0 = next_start_1.saturating_sub(1).min(n);
+                let gap_len = gap_end_0.saturating_sub(gap_start_0);
+                if (4..=60).contains(&gap_len) {
+                    results.push(build_linker_audit_entry(
+                        residues,
+                        gap_start_0,
+                        gap_end_0,
+                        "natural_interdomain",
+                        ca_coords,
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut idx = 4usize;
+    while idx + 5 <= n.saturating_sub(4) {
+        let mut matched: Option<(&str, usize)> = None;
+        for (cls, motif) in SYNTHETIC_LINKER_MOTIFS {
+            if matches_motif(&residues[idx..], motif) {
+                let mut end_idx = idx + motif.len();
+                while end_idx + motif.len() <= n && matches_motif(&residues[end_idx..], motif) {
+                    end_idx += motif.len();
+                }
+                matched = Some((cls, end_idx));
+                break;
+            }
+        }
+        if let Some((cls, mut end_idx)) = matched {
+            while end_idx < n.saturating_sub(2)
+                && matches!(
+                    residues[end_idx],
+                    Residue::R | Residue::K | Residue::G | Residue::S
+                )
+                && end_idx.saturating_sub(idx) < 35
+            {
+                end_idx += 1;
+            }
+            let start_1 = u16::try_from(idx + 1).unwrap_or(u16::MAX);
+            let end_1 = u16::try_from(end_idx).unwrap_or(u16::MAX);
+            if !results
+                .iter()
+                .any(|r| r.start_1based <= end_1 && r.end_1based >= start_1)
+            {
+                results.push(build_linker_audit_entry(
+                    residues, idx, end_idx, cls, ca_coords,
+                ));
+            }
+            idx = end_idx;
+        } else {
+            idx += 1;
+        }
+    }
+
+    results
 }
 
 #[inline]
@@ -803,16 +1154,52 @@ mod tests {
 
     #[test]
     fn test_isoelectric_buffer_crash_and_coil_chemical_liabilities() {
-        // Sequence with pI near 7.4 and a coil-exposed NG + DG motif
-        let seq = parse_seq("MGSNGRKDGSPNGKRED");
+        assert_eq!(ConstructDiagnosticSeverity::Skipped.as_str(), "skipped");
+        assert!(ConstructDiagnosticSeverity::Error > ConstructDiagnosticSeverity::Warning);
+        assert!(ConstructDiagnosticSeverity::Warning > ConstructDiagnosticSeverity::Pass);
+        assert!(ConstructDiagnosticSeverity::Pass > ConstructDiagnosticSeverity::Skipped);
+
+        // Sequence with pI near 7.4 and coil-exposed NG + NH + NS + DG motifs
+        let seq = parse_seq("MGSNGGNHGSNSGKDGSPNGKRED");
         let buf = evaluate_isoelectric_buffer_audit(&seq);
         assert!(buf.charge_mes_ph60 > buf.net_charge_ph74);
         assert!(buf.charge_bicine_ph85 < buf.net_charge_ph74);
 
         let sites = scan_coil_gated_chemical_liabilities(&seq, None);
         assert!(!sites.is_empty());
-        assert!(sites.iter().any(|s| s.motif == "NG"));
-        assert!(sites.iter().any(|s| s.motif == "DG"));
+        let ng = sites.iter().find(|s| s.motif == "NG").expect("NG site");
+        let nh = sites.iter().find(|s| s.motif == "NH").expect("NH site");
+        let ns = sites.iter().find(|s| s.motif == "NS").expect("NS site");
+        let t_ng = ng.estimated_half_life_days_ph74_37c.expect("NG half life");
+        let t_nh = nh.estimated_half_life_days_ph74_37c.expect("NH half life");
+        let t_ns = ns.estimated_half_life_days_ph74_37c.expect("NS half life");
+        assert!(
+            t_ng < t_nh && t_nh < t_ns,
+            "Robinson rank order NG ({t_ng} d) < NH ({t_nh} d) < NS ({t_ns} d) must hold"
+        );
+    }
+
+    #[test]
+    fn test_coiled_coil_heptad_core_mask_and_inter_domain_linker_audit() {
+        // GCN4-like coiled-coil heptad repeat: L (a) E K V (d) E E L (3x)
+        let cc_seq = parse_seq("LEKVEELLEKVEELLEKVEEL");
+        let mut mask = vec![false; cc_seq.len()];
+        mark_coiled_coil_heptad_core_mask(&cc_seq, &mut mask);
+        assert!(mask[0], "Heptad a position (L1) must be masked");
+        assert!(mask[3], "Heptad d position (V4) must be masked");
+        assert!(!mask[1], "Heptad b position (E2) must not be masked");
+
+        // Multi-domain construct with a 5-aa GGGGS linker + dibasic RR cleavage site strained over 28 A
+        let linker_seq = parse_seq("ACDEFGHIKLGGGGSRRACDEFGHIKL");
+        let mut coords = vec![[0.0f32, 0.0, 0.0]; linker_seq.len()];
+        for c in &mut coords[17..] {
+            c[0] = 28.0;
+        }
+        let linkers = audit_inter_domain_linkers(&linker_seq, &[[1, 10], [18, 27]], Some(&coords));
+        assert_eq!(linkers.len(), 1);
+        assert!(linkers[0].protease_liability.is_some());
+        assert!(linkers[0].is_geometrically_strained);
+        assert!(linkers[0].end_to_end_distance_a.unwrap_or(0.0) >= 27.9);
     }
 
     #[test]
