@@ -20,8 +20,7 @@ use crate::reader::search::TransitiveClusterHit;
 use crate::reader::{
     CladeConservationProfile, ClusterSelector, ColumnEpistasisReport, ConstructBatchRankEntry,
     ConstructFitnessSummary, EpistasisGatingMode, HoistedClusterEpistasisTable,
-    HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS, VaultViewportExt, ViewportQuery,
-    WindowedDmsReport,
+    HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS, VaultSearchExt, WindowedDmsReport,
 };
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
@@ -33,7 +32,7 @@ use pvault_core::biophysics::{
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ConstructDefect, EcNumber, QueryPos, Residue, RowWindow, SeqId,
+    CentroidPos, ClusterId, ConstructDefect, EcNumber, QueryPos, Residue, SeqId,
     SubcellularLocation,
 };
 use pvault_storage::backend::VaultStorage;
@@ -41,7 +40,6 @@ use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::num::NonZeroU16;
 
 /// Soluble, zero-TM backup ortholog candidate from the same sequence cluster for one-click construct rescue.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -240,6 +238,14 @@ struct ChainEvolutionaryAnd3dExtras {
     exposed_3d_mask: Option<Vec<bool>>,
 }
 
+#[derive(Default)]
+struct Chain3dSurfaceAndContacts {
+    contact_positions: Vec<u16>,
+    surface_audit: Option<ChainSurfaceAuditDto>,
+    exposed_3d_mask: Option<Vec<bool>>,
+    cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
+}
+
 #[derive(Copy, Clone)]
 pub(super) struct AuditCoreInput<'a> {
     pub(super) parsed_chains: &'a [ParsedFastaChain],
@@ -290,26 +296,32 @@ impl<S: VaultStorage> VaultService<S> {
             ));
         }
 
-        let (primary_clusters, _) =
-            self.search_primary_chain_clusters_and_seeds(&parsed.chains, false, query.pass_mode)?;
+        let primary_clusters = self.search_audit_chain_clusters(
+            &parsed.chains,
+            explicit_cid,
+            query.pass_mode,
+            query.candidate_seqs,
+        )?;
 
         let mut per_chain_hits: Vec<Vec<P3dStructuralSearchHitDto>> =
             Vec::with_capacity(parsed.chains.len());
         if let Some(ref p3d) = self.structure_vault {
-            for chain in &parsed.chains {
+            let is_multimer = parsed.chains.len() >= 2;
+            for (idx, chain) in parsed.chains.iter().enumerate() {
                 let q_id = chain
                     .header
                     .split_ascii_whitespace()
                     .next()
                     .unwrap_or("query");
-                per_chain_hits.push(self.resolve_p3d_template_hits(
+                per_chain_hits.push(self.resolve_audit_p3d_novelty_hits(
                     p3d,
                     q_id,
                     &chain.residues,
-                    None,
+                    primary_clusters.hits_for_chain(idx),
+                    is_multimer,
                 ));
             }
-            if parsed.chains.len() >= 2 {
+            if is_multimer {
                 boost_shared_quaternary_template_hits(&mut per_chain_hits);
             }
         }
@@ -342,8 +354,46 @@ impl<S: VaultStorage> VaultService<S> {
             recompute_report_counts_and_sort(&mut report);
         }
 
-        self.demote_all_cold_payload_pages();
         Ok(report)
+    }
+
+    fn search_audit_chain_clusters(
+        &self,
+        parsed_chains: &[ParsedFastaChain],
+        explicit_cid: Option<ClusterId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<ChainClusterHitCsr> {
+        let mut clusters = ChainClusterHitCsr::with_chain_capacity(parsed_chains.len());
+        let is_monomer = parsed_chains.len() == 1;
+        for (idx, chain) in parsed_chains.iter().enumerate() {
+            if chain.residues.is_empty() {
+                anyhow::bail!("Query sequence cannot be empty");
+            }
+            if chain.residues.len() > MAX_COLABFOLD_QUERY_RESIDUES {
+                anyhow::bail!(
+                    "Query length ({}) exceeds maximum ({MAX_COLABFOLD_QUERY_RESIDUES})",
+                    chain.residues.len()
+                );
+            }
+            let mut forced_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
+            if forced_cid.is_none()
+                && let Some(q_id) = chain.header.split_whitespace().next()
+                && !q_id.is_empty()
+                && let Some(sid) = self.reader.metadata().lookup_accession(q_id)
+            {
+                forced_cid = self.reader.index_view().cluster_id_for_seq(sid);
+            }
+            let mut matched = self.reader.search_audit_homologous_clusters(
+                &chain.residues,
+                forced_cid,
+                pass_mode,
+                candidate_seqs,
+            );
+            matched.truncate(512);
+            clusters.push_chain_hits(matched);
+        }
+        Ok(clusters)
     }
 
     pub(super) fn build_construct_audit_report_core(
@@ -585,12 +635,14 @@ impl<S: VaultStorage> VaultService<S> {
         };
 
         let top_k = query.top_k.clamp(1, 32);
-        let Ok((clade_profile, hoisted)) = self.build_hoisted_epistasis_table_with_clade(
-            ClusterSelector::ById(cid),
-            query.candidate_seqs,
-            48,
-            top_k,
-        ) else {
+        let Ok((clade_profile, hoisted, precomputed_3d)) = self
+            .build_hoisted_epistasis_table_with_clade_and_3d(
+                ClusterSelector::ById(cid),
+                query.candidate_seqs,
+                48,
+                top_k,
+            )
+        else {
             return (
                 ChainEvolutionaryAnd3dExtras {
                     violations: Vec::new(),
@@ -604,25 +656,22 @@ impl<S: VaultStorage> VaultService<S> {
         };
 
         let construct_fitness = hoisted.evaluate_construct_residues(&chain.residues);
-        let (contact_positions, surface_audit, exposed_3d_mask) =
-            self.compute_chain_3d_surface_and_contacts(cid, &chain.residues);
-        let violations = self
-            .collect_chain_column_violations(
-                cid,
-                query.candidate_seqs,
-                &chain.residues,
-                &clade_profile,
-                &contact_positions,
-            )
-            .unwrap_or_default();
+        let surf_ctx =
+            Self::compute_chain_3d_surface_and_contacts(precomputed_3d.as_ref(), &chain.residues);
+        let violations = Self::collect_chain_column_violations(
+            &hoisted.centroid_residues,
+            &chain.residues,
+            &clade_profile,
+            &surf_ctx.contact_positions,
+        );
         let construct_rescue = query.include_rescue.then(|| {
-            self.evaluate_construct_rescue_report(
-                cid,
+            Self::evaluate_construct_rescue_report_with_3d(
                 &chain.residues,
                 &clade_profile,
                 &hoisted,
-                8,
-                4,
+                precomputed_3d.as_ref(),
+                surf_ctx.cached_active_hse.as_deref(),
+                (8, 4),
             )
         });
         let gating = hoisted.gating_mode;
@@ -631,43 +680,31 @@ impl<S: VaultStorage> VaultService<S> {
             ChainEvolutionaryAnd3dExtras {
                 violations,
                 construct_fitness: Some(construct_fitness),
-                surface_audit,
+                surface_audit: surf_ctx.surface_audit,
                 construct_rescue,
-                exposed_3d_mask,
+                exposed_3d_mask: surf_ctx.exposed_3d_mask,
             },
             Some((gating, ep_rep, hoisted)),
         )
     }
 
     fn compute_chain_3d_surface_and_contacts(
-        &self,
-        cluster_id: ClusterId,
+        precomputed_3d: Option<&super::discovery::PrecomputedCluster3d>,
         construct_residues: &[Residue],
-    ) -> (Vec<u16>, Option<ChainSurfaceAuditDto>, Option<Vec<bool>>) {
-        let Some(sid) = self.first_3d_seq_in_cluster(cluster_id) else {
-            return (Vec::new(), None, None);
+    ) -> Chain3dSurfaceAndContacts {
+        let Some(p3d_ctx) = precomputed_3d else {
+            return Chain3dSurfaceAndContacts::default();
         };
-        let Ok(rep_seq) = self.reader.decode_sequence(sid) else {
-            return (Vec::new(), None, None);
-        };
-        let Ok(ens) = self.resolve_sequence_ensemble_3d(sid, &rep_seq) else {
-            return (Vec::new(), None, None);
-        };
-        let active_seq: &[Residue] = if ens.chain_residues.len() == ens.ensemble.state0.len() {
-            &ens.chain_residues
-        } else {
-            &rep_seq
-        };
-        let Ok(atoms0) = ens.ensemble.state0.reconstruct_full(active_seq) else {
-            return (ens.cofactor_contact_positions, None, None);
-        };
-        let seq_for_audit = if construct_residues.len() == atoms0.len() {
+        let active_seq = p3d_ctx.active_3d_residues();
+        let atoms0 = &p3d_ctx.atoms0;
+        let use_construct_seq = construct_residues.len() == atoms0.len();
+        let seq_for_audit = if use_construct_seq {
             construct_residues
         } else {
             active_seq
         };
         let (per_res, s) =
-            pvault_3d::compute_spatial_conservation_hse_and_sap(&atoms0, Some(seq_for_audit), None);
+            pvault_3d::compute_spatial_conservation_hse_and_sap(atoms0, Some(seq_for_audit), None);
         let exposed_mask = (per_res.len() == construct_residues.len()).then(|| {
             per_res
                 .iter()
@@ -681,80 +718,75 @@ impl<S: VaultStorage> VaultService<S> {
             exposed_free_cysteines: s.exposed_free_cysteines,
             buried_free_cysteines_count: s.buried_free_cysteines_count,
         };
-        (ens.cofactor_contact_positions, Some(surf), exposed_mask)
+        Chain3dSurfaceAndContacts {
+            contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
+            surface_audit: Some(surf),
+            exposed_3d_mask: exposed_mask,
+            cached_active_hse: Some(per_res),
+        }
     }
 
     fn collect_chain_column_violations(
-        &self,
-        cluster_id: ClusterId,
-        scope_bm: Option<&RoaringBitmap>,
+        centroid_res: &[Residue],
         construct_res: &[Residue],
         clade_profile: &CladeConservationProfile,
         contact_positions: &[u16],
-    ) -> anyhow::Result<Vec<ConstructColumnViolationDto>> {
-        let vp_query = ViewportQuery {
-            cluster_id,
-            filtered_seqs: scope_bm,
-            rows: RowWindow::from_raw(0, 1).unwrap_or(RowWindow {
-                offset: 0,
-                limit: NonZeroU16::MIN,
-            }),
-            cols: None,
-            pinned_query: Some(construct_res),
-            clade_profile: Some(clade_profile),
+    ) -> Vec<ConstructColumnViolationDto> {
+        let Some((aligned_cols, span_meta, mut all_violations)) =
+            crate::reader::viewport::evaluate_pinned_query_violations(
+                centroid_res,
+                construct_res,
+                clade_profile,
+            )
+        else {
+            return Vec::new();
         };
-        let tile = self.reader.reconstruct_cluster_viewport(&vp_query)?;
-        let mut all_violations = tile.construct_violations.clone();
-        if let Some(ref aligned_cols) = tile.pinned_query_aligned_cols {
-            let start_q_0 = tile
-                .pinned_query_span
-                .map_or(0u16, |s| s.aligned_start_1based.get().saturating_sub(1));
-            for &c_idx in contact_positions {
-                if all_violations.iter().any(|v| v.centroid_col.0 == c_idx) {
-                    continue;
-                }
-                let (Some(col_stat), Some(&aligned_b)) = (
-                    clade_profile.columns.get(c_idx as usize),
-                    aligned_cols.get(c_idx as usize),
-                ) else {
-                    continue;
-                };
-                let defect = if aligned_b == b'-' {
-                    Some(ConstructDefect::Deleted)
-                } else if let Some(actual) = Residue::from_ascii(aligned_b)
-                    && actual != col_stat.dominant_residue
-                {
-                    let non_gaps_before = aligned_cols[..c_idx as usize]
-                        .iter()
-                        .filter(|&&b| b != b'-')
-                        .count();
-                    let q_pos = start_q_0
-                        .saturating_add(u16::try_from(non_gaps_before).unwrap_or(u16::MAX));
-                    Some(ConstructDefect::Substituted {
-                        query_pos: QueryPos(q_pos),
-                        actual,
-                    })
-                } else {
-                    None
-                };
-                if let Some(defect) = defect {
-                    all_violations.push(crate::reader::ConstructViolation {
-                        centroid_col: CentroidPos(c_idx),
-                        conserved_residue: col_stat.dominant_residue,
-                        defect,
-                        shannon_entropy_bits: col_stat.shannon_entropy_bits,
-                        clade_occupancy: col_stat.occupancy,
-                    });
-                }
+        let start_q_0 = span_meta.map_or(0u16, |s| s.aligned_start_1based.get().saturating_sub(1));
+        for &c_idx in contact_positions {
+            if all_violations.iter().any(|v| v.centroid_col.0 == c_idx) {
+                continue;
             }
-            all_violations.sort_by_key(|v| {
-                (
-                    contact_positions.binary_search(&v.centroid_col.0).is_err(),
-                    v.centroid_col.0,
-                )
-            });
+            let (Some(col_stat), Some(&aligned_b)) = (
+                clade_profile.columns.get(c_idx as usize),
+                aligned_cols.get(c_idx as usize),
+            ) else {
+                continue;
+            };
+            let defect = if aligned_b == b'-' {
+                Some(ConstructDefect::Deleted)
+            } else if let Some(actual) = Residue::from_ascii(aligned_b)
+                && actual != col_stat.dominant_residue
+            {
+                let non_gaps_before = aligned_cols[..c_idx as usize]
+                    .iter()
+                    .filter(|&&b| b != b'-')
+                    .count();
+                let q_pos =
+                    start_q_0.saturating_add(u16::try_from(non_gaps_before).unwrap_or(u16::MAX));
+                Some(ConstructDefect::Substituted {
+                    query_pos: QueryPos(q_pos),
+                    actual,
+                })
+            } else {
+                None
+            };
+            if let Some(defect) = defect {
+                all_violations.push(crate::reader::ConstructViolation {
+                    centroid_col: CentroidPos(c_idx),
+                    conserved_residue: col_stat.dominant_residue,
+                    defect,
+                    shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                    clade_occupancy: col_stat.occupancy,
+                });
+            }
         }
-        Ok(all_violations
+        all_violations.sort_by_key(|v| {
+            (
+                contact_positions.binary_search(&v.centroid_col.0).is_err(),
+                v.centroid_col.0,
+            )
+        });
+        all_violations
             .into_iter()
             .take(16)
             .map(|v| {
@@ -778,7 +810,7 @@ impl<S: VaultStorage> VaultService<S> {
                     actual_residue,
                 }
             })
-            .collect())
+            .collect()
     }
 
     fn evaluate_optional_batch_and_dms(
@@ -896,7 +928,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let mut cluster_cache = None;
         let mut seq_scratch = Vec::new();
-        let mut candidates = Vec::new();
+        let mut raw_candidates = Vec::new();
         for raw_sid in range.take(24) {
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
@@ -913,41 +945,47 @@ impl<S: VaultStorage> VaultService<S> {
             if bio.tm_helices > 0 || bio.gravy > 0.15 {
                 continue;
             }
-            let (accession, desc) = meta
-                .get_header(sid)
-                .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
-            let taxon_label = meta
-                .seq_tax_id(sid)
-                .map(|tid| meta.taxon_display_label(tid))
-                .or_else(|| extract_bracket_tag(&desc, "OS="))
-                .unwrap_or_else(|| "Homolog".to_owned());
             let pct_id_to_centroid = view.seq_entry(sid).map_or(100, |e| e.pct_id_to_centroid);
             let sequence: String = seq_scratch
                 .iter()
                 .map(|r| char::from(r.to_ascii_upper()))
                 .collect();
-            candidates.push(OrthologBackupDto {
-                seq_id: raw_sid,
-                accession,
-                taxon_label,
-                seq_len: seq_scratch.len(),
-                pct_id_to_centroid,
-                tm_helices: bio.tm_helices,
-                gravy: bio.gravy,
-                cys_count: bio.cys_count,
-                aliphatic_index: bio.aliphatic_index,
-                sequence,
-            });
+            raw_candidates.push((sid, pct_id_to_centroid, bio, sequence));
         }
-        candidates.sort_by(|a, b| {
-            a.tm_helices
-                .cmp(&b.tm_helices)
-                .then_with(|| a.cys_count.cmp(&b.cys_count))
-                .then_with(|| a.gravy.total_cmp(&b.gravy))
-                .then_with(|| b.pct_id_to_centroid.cmp(&a.pct_id_to_centroid))
+        raw_candidates.sort_by(|a, b| {
+            a.2.tm_helices
+                .cmp(&b.2.tm_helices)
+                .then_with(|| a.2.cys_count.cmp(&b.2.cys_count))
+                .then_with(|| a.2.gravy.total_cmp(&b.2.gravy))
+                .then_with(|| b.1.cmp(&a.1))
         });
-        candidates.truncate(3);
-        candidates
+        raw_candidates
+            .into_iter()
+            .take(3)
+            .map(|(sid, pct_id_to_centroid, bio, sequence)| {
+                let raw_sid = sid.get();
+                let (accession, desc) = meta
+                    .get_header(sid)
+                    .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
+                let taxon_label = meta
+                    .seq_tax_id(sid)
+                    .map(|tid| meta.taxon_display_label(tid))
+                    .or_else(|| extract_bracket_tag(&desc, "OS="))
+                    .unwrap_or_else(|| "Homolog".to_owned());
+                OrthologBackupDto {
+                    seq_id: raw_sid,
+                    accession,
+                    taxon_label,
+                    seq_len: sequence.len(),
+                    pct_id_to_centroid,
+                    tm_helices: bio.tm_helices,
+                    gravy: bio.gravy,
+                    cys_count: bio.cys_count,
+                    aliphatic_index: bio.aliphatic_index,
+                    sequence,
+                }
+            })
+            .collect()
     }
 
     fn evaluate_complex_pairing_and_compartments(

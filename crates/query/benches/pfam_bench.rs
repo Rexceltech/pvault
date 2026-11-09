@@ -1108,6 +1108,43 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     ))
                 });
             });
+
+            c.bench_function("pfam_seed_audit_construct_with_3d", |b| {
+                common::ensure_rayon_pool();
+                let seed_svc = common::pfam_seed_service_with_3d();
+                let has_3d_bm = seed_svc
+                    .evaluate_filter_expr(
+                        &FilterExpr::parse("has_3d = true").expect("parse has_3d"),
+                    )
+                    .expect("eval has_3d");
+                let target_residues = has_3d_bm
+                    .iter()
+                    .filter_map(SeqId::new)
+                    .find_map(|sid| {
+                        let res = seed_svc.reader().decode_sequence(sid).ok()?;
+                        let _ = seed_svc.resolve_sequence_ensemble_3d(sid, &res).ok()?;
+                        (res.len() >= 100).then_some(res)
+                    })
+                    .expect("at least one 3D sequence in pfam_a");
+                let mut mutated = target_residues;
+                if mutated.len() > 20 {
+                    mutated[10] = pvault_core::types::Residue::W;
+                    mutated[20] = pvault_core::types::Residue::C;
+                }
+                let seq_ascii: String = mutated
+                    .iter()
+                    .map(|r| char::from(r.to_ascii_upper()))
+                    .collect();
+                let fasta = format!(">audit_bench_construct\n{seq_ascii}\n");
+                let q = pvault_query::service::ConstructAuditQuery::new(&fasta);
+                let _ = seed_svc.audit_construct(&q).expect("warm audit_construct");
+                b.iter(|| {
+                    let rep = seed_svc
+                        .audit_construct(black_box(&q))
+                        .expect("audit_construct");
+                    black_box((rep.chains.len(), rep.diagnostics.len()))
+                });
+            });
         }
 
         c.bench_function("pfam_seed_filter_domain_arch_csr_5000_proteins", |b| {

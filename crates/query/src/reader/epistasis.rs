@@ -137,6 +137,17 @@ pub trait VaultEpistasisExt<S: VaultStorage> {
         filtered_seqs: Option<&RoaringBitmap>,
         epistasis_report: Option<ColumnEpistasisReport>,
     ) -> anyhow::Result<HoistedClusterEpistasisTable>;
+
+    /// Builds a cache-resident [`HoistedClusterEpistasisTable`] using custom `(max_active_cols, top_k)`
+    /// APC coupling bounds in a single pass without redundant `(32, 16)` report computation.
+    fn build_hoisted_epistasis_table_with_dims(
+        &self,
+        cluster_id: ClusterId,
+        clade_profile: &CladeConservationProfile,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+    ) -> anyhow::Result<HoistedClusterEpistasisTable>;
 }
 
 impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
@@ -269,10 +280,6 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         Ok(hoisted.evaluate_construct_residues(construct_residues))
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Sampled row count <= 1024 fits in u16"
-    )]
     fn build_hoisted_epistasis_table(
         &self,
         cluster_id: ClusterId,
@@ -280,54 +287,97 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         filtered_seqs: Option<&RoaringBitmap>,
         epistasis_report: Option<ColumnEpistasisReport>,
     ) -> anyhow::Result<HoistedClusterEpistasisTable> {
-        let profile = self.unpack_centroid_profile(cluster_id)?;
-        let c_len = profile.residues.len();
-        let dms_delta_e: Vec<[f32; 20]> = clade_profile
-            .columns
-            .iter()
-            .map(|c| c.dms_delta_e)
-            .collect();
-        let ultraconserved_flags: Vec<bool> = clade_profile
-            .columns
-            .iter()
-            .map(super::conservation::ColumnConservationStats::is_ultraconserved)
-            .collect();
-        let dominant_residues: Vec<Residue> = clade_profile
-            .columns
-            .iter()
-            .map(|c| c.dominant_residue)
-            .collect();
-
-        let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
-        let sampled_rows = populate_sampled_column_bitmasks(
+        build_hoisted_epistasis_table_inner(
             self,
             cluster_id,
-            &profile,
+            clade_profile,
             filtered_seqs,
-            &mut col_residue_masks,
-        );
-
-        let resolved_report = epistasis_report.unwrap_or_else(|| {
-            compute_epistasis_report_from_bitmasks(
-                cluster_id,
-                clade_profile,
-                &col_residue_masks,
-                sampled_rows,
-                32,
-                16,
-            )
-        });
-
-        Ok(HoistedClusterEpistasisTable::new(
-            profile.residues,
-            sampled_rows as u16,
-            col_residue_masks,
-            dms_delta_e,
-            ultraconserved_flags,
-            dominant_residues,
-            resolved_report,
-        ))
+            epistasis_report,
+            32,
+            16,
+        )
     }
+
+    fn build_hoisted_epistasis_table_with_dims(
+        &self,
+        cluster_id: ClusterId,
+        clade_profile: &CladeConservationProfile,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+    ) -> anyhow::Result<HoistedClusterEpistasisTable> {
+        build_hoisted_epistasis_table_inner(
+            self,
+            cluster_id,
+            clade_profile,
+            filtered_seqs,
+            None,
+            max_active_cols,
+            top_k,
+        )
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sampled row count <= 1024 fits in u16"
+)]
+fn build_hoisted_epistasis_table_inner<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cluster_id: ClusterId,
+    clade_profile: &CladeConservationProfile,
+    filtered_seqs: Option<&RoaringBitmap>,
+    epistasis_report: Option<ColumnEpistasisReport>,
+    max_active_cols: usize,
+    top_k: usize,
+) -> anyhow::Result<HoistedClusterEpistasisTable> {
+    let profile = reader.unpack_centroid_profile(cluster_id)?;
+    let c_len = profile.residues.len();
+    let dms_delta_e: Vec<[f32; 20]> = clade_profile
+        .columns
+        .iter()
+        .map(|c| c.dms_delta_e)
+        .collect();
+    let ultraconserved_flags: Vec<bool> = clade_profile
+        .columns
+        .iter()
+        .map(super::conservation::ColumnConservationStats::is_ultraconserved)
+        .collect();
+    let dominant_residues: Vec<Residue> = clade_profile
+        .columns
+        .iter()
+        .map(|c| c.dominant_residue)
+        .collect();
+
+    let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; c_len];
+    let sampled_rows = populate_sampled_column_bitmasks(
+        reader,
+        cluster_id,
+        &profile,
+        filtered_seqs,
+        &mut col_residue_masks,
+    );
+
+    let resolved_report = epistasis_report.unwrap_or_else(|| {
+        compute_epistasis_report_from_bitmasks(
+            cluster_id,
+            clade_profile,
+            &col_residue_masks,
+            sampled_rows,
+            max_active_cols,
+            top_k,
+        )
+    });
+
+    Ok(HoistedClusterEpistasisTable::new(
+        profile.residues,
+        sampled_rows as u16,
+        col_residue_masks,
+        dms_delta_e,
+        ultraconserved_flags,
+        dominant_residues,
+        resolved_report,
+    ))
 }
 
 /// Samples up to [`MAX_EPISTASIS_SAMPLED_ROWS`] (`1,024`) sequence IDs across `seq_range`

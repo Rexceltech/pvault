@@ -521,3 +521,26 @@ fn compute_pinned_query_span_meta(
         slice_query_offset,
     })
 }
+
+pub(crate) fn evaluate_pinned_query_violations(
+    centroid: &[Residue],
+    query: &[Residue],
+    clade_profile: &CladeConservationProfile,
+) -> Option<(
+    Vec<u8>,
+    Option<PinnedQuerySpanMeta>,
+    Vec<ConstructViolation>,
+)> {
+    let cols = u16::try_from(centroid.len())
+        .ok()
+        .and_then(|n| ColumnWindow::from_raw(CentroidPos(0), n))?;
+    let aln = align_query_to_centroid(query, centroid);
+    let proj = project_query_onto_centroid_columns(
+        query,
+        centroid,
+        &aln.query_to_centroid,
+        cols,
+        Some(clade_profile),
+    );
+    Some((proj.aligned_cols, proj.span_meta, proj.violations))
+}

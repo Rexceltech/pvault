@@ -249,6 +249,14 @@ pub trait VaultSearchExt<S: VaultStorage> {
         params: &HomologSearchParams<'_>,
     ) -> Vec<TransitiveClusterHit>;
 
+    fn search_audit_homologous_clusters(
+        &self,
+        query: &[Residue],
+        explicit_cid: Option<ClusterId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Vec<TransitiveClusterHit>;
+
     fn extract_seed_centroids(
         &self,
         query: &[Residue],
@@ -794,6 +802,82 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 })
             })
             .collect()
+    }
+
+    fn build_explicit_cluster_hit(
+        &self,
+        c_idx: usize,
+        meta: &RawClusterMeta,
+    ) -> Option<TransitiveClusterHit> {
+        with_tls_aligner_scratch(|scratch| {
+            if let Some(hit) = self.align_pass1_candidate(c_idx, meta, scratch) {
+                return Some(hit);
+            }
+            if !self.unpack_target_residues(meta, scratch) {
+                return None;
+            }
+            let aln = pvault_core::align_query_to_centroid(self.query, &scratch.target_aa);
+            let ka = compute_karlin_altschul_stats(
+                aln.score.max(1),
+                self.query_len_u16,
+                meta.centroid_len,
+                self.db_total_residues,
+            );
+            self.build_transitive_hit(c_idx, meta, &aln, ka)
+        })
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit slice and c_idx fits in u32"
+    )]
+    fn try_fast_audit_pass1(&self) -> Option<Vec<TransitiveClusterHit>> {
+        let view = self.reader.index_view();
+        let syncmer_view = view.syncmer_index()?;
+        let shortlist =
+            query_syncmer_shortlist(syncmer_view, self.query, &view, self.params.candidate_seqs)?;
+        if shortlist.is_empty() {
+            return None;
+        }
+        let candidates = if shortlist.len() <= 32 {
+            shortlist
+        } else {
+            let arena = view.centroid_arena();
+            let scorer = QueryKmerScorer::new(self.query);
+            let mut sel = pvault_core::sort::TopKU64Selector::with_capacity(32);
+            for c_idx in shortlist {
+                if let Some(cid) = ClusterId::new(c_idx as u32)
+                    && let Some(meta) = view.cluster_meta(cid)
+                {
+                    let len = meta.centroid_len;
+                    if len < self.min_centroid_len || len > self.max_centroid_len {
+                        continue;
+                    }
+                    let off = meta.centroid_data_offset as usize;
+                    let aa_bytes = packed_5bit_byte_len(len as usize);
+                    if let Some(slice) = arena.get(off..off + aa_bytes) {
+                        let outcome =
+                            scorer.evaluate_packed_centroid(slice, len, self.params.min_pct_id);
+                        if outcome.is_candidate() {
+                            sel.push_raw_u64(outcome.score().pack_desc_u64(c_idx as u32));
+                        }
+                    }
+                }
+            }
+            sel.into_id_sorted_usize_vec()
+        };
+        let mut hits: Vec<TransitiveClusterHit> = candidates
+            .into_par_iter()
+            .filter_map(|c_idx| {
+                let cid = ClusterId::new(c_idx as u32)?;
+                let meta = view.cluster_meta(cid)?;
+                with_tls_aligner_scratch(|scratch| {
+                    self.align_pass1_candidate(c_idx, &meta, scratch)
+                })
+            })
+            .collect();
+        sort_homolog_hits(&mut hits);
+        (!hits.is_empty()).then_some(hits)
     }
 
     fn should_run_pass2(&self, hits: &[TransitiveClusterHit]) -> bool {
@@ -2122,6 +2206,46 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
             }
         }
         hits
+    }
+
+    fn search_audit_homologous_clusters(
+        &self,
+        query: &[Residue],
+        explicit_cid: Option<ClusterId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Vec<TransitiveClusterHit> {
+        let params = HomologSearchParams {
+            min_pct_id: 20,
+            min_cov: 0,
+            max_e_value: None,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            pass_mode,
+            candidate_seqs,
+            external_seed_centroids: &[],
+        };
+        let ctx = HomologSearchContext::new(self, query, &params);
+        if let Some(cid) = explicit_cid
+            && let Some(meta) = self.index_view().cluster_meta(cid)
+            && let Some(hit) = ctx.build_explicit_cluster_hit(cid.get() as usize, &meta)
+        {
+            return vec![hit];
+        }
+        if !matches!(
+            pass_mode,
+            HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative
+        ) {
+            if let Some(fast_hits) = ctx.try_fast_audit_pass1() {
+                return fast_hits;
+            }
+            let mut pass1_hits = ctx.run_pass1();
+            sort_homolog_hits(&mut pass1_hits);
+            if !pass1_hits.is_empty() {
+                return pass1_hits;
+            }
+        }
+        self.search_homologous_clusters_with_params(query, &params)
     }
 
     /// Extracts up to `max_seeds` strided seed centroids from `hits` aligned to `query`

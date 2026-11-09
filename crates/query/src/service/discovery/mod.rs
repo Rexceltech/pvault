@@ -19,10 +19,10 @@ use crate::prosite::PrositePattern;
 use crate::reader::{
     AncestralNodeReconstruction, AsrSubstitutionModel, CentroidProfile, ClusterSelector,
     ColumnConstraint, ColumnEpistasisReport, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
-    EpistasisGatingMode, HoistedColumn3dContacts, HoistedTableCladeExt, HomologSearchParams,
-    LookupQuery, PrositeScanMode, ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery,
-    TreeLeafLimit, TreeNodeId, VaultConservationExt, VaultEpistasisExt, VaultLookupExt,
-    VaultSearchExt, VaultTreeExt,
+    EpistasisGatingMode, HoistedColumn3dContacts, HomologSearchParams, LookupQuery,
+    PrositeScanMode, ProteinDomainArchitecture, TreeAlgorithm, TreeBuildQuery, TreeLeafLimit,
+    TreeNodeId, VaultConservationExt, VaultEpistasisExt, VaultLookupExt, VaultSearchExt,
+    VaultTreeExt,
 };
 use crate::service::{
     HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec, MotifSpanDto, PrositeSampleHitDto,
@@ -36,6 +36,23 @@ use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{AccessionDomainQuery, CrossTableJoinKey};
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
+
+pub(crate) struct PrecomputedCluster3d {
+    pub(crate) rep_residues: Vec<Residue>,
+    pub(crate) resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+    pub(crate) atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+}
+
+impl PrecomputedCluster3d {
+    #[inline]
+    pub(crate) fn active_3d_residues(&self) -> &[Residue] {
+        if self.resolved_3d.chain_residues.len() == self.resolved_3d.ensemble.state0.len() {
+            &self.resolved_3d.chain_residues
+        } else {
+            &self.rep_residues
+        }
+    }
+}
 
 impl<S: VaultStorage> VaultService<S> {
     pub(super) fn resolve_p3d_lookup_candidates(
@@ -492,18 +509,41 @@ impl<S: VaultStorage> VaultService<S> {
         crate::reader::CladeConservationProfile,
         crate::reader::HoistedClusterEpistasisTable,
     )> {
+        let (clade, hoisted, _) = self.build_hoisted_epistasis_table_with_clade_and_3d(
+            selector,
+            filtered_seqs,
+            max_active_cols,
+            top_k,
+        )?;
+        Ok((clade, hoisted))
+    }
+
+    pub(crate) fn build_hoisted_epistasis_table_with_clade_and_3d(
+        &self,
+        selector: ClusterSelector<'_>,
+        filtered_seqs: Option<&RoaringBitmap>,
+        max_active_cols: usize,
+        top_k: usize,
+    ) -> anyhow::Result<(
+        crate::reader::CladeConservationProfile,
+        crate::reader::HoistedClusterEpistasisTable,
+        Option<PrecomputedCluster3d>,
+    )> {
         let cluster_id = self.reader.resolve_cluster(selector)?;
         let clade = self
             .reader
             .compute_filtered_column_profile(cluster_id, filtered_seqs)?;
-        let mut hoisted =
-            self.reader
-                .build_hoisted_epistasis_table(cluster_id, &clade, filtered_seqs, None)?;
-        if (max_active_cols, top_k) != (32, 16) {
-            hoisted.recompute_epistasis_report(&clade, max_active_cols, top_k);
-        }
-        if let Some(ca_coords) =
-            self.extract_cluster_centroid_ca_coords(cluster_id, &hoisted.centroid_residues)
+        let mut hoisted = self.reader.build_hoisted_epistasis_table_with_dims(
+            cluster_id,
+            &clade,
+            filtered_seqs,
+            max_active_cols,
+            top_k,
+        )?;
+        let precomputed_3d = self.resolve_precomputed_cluster_3d(cluster_id);
+        if let Some(ref p3d_ctx) = precomputed_3d
+            && let Some(ca_coords) =
+                Self::extract_centroid_ca_coords_from_3d(p3d_ctx, &hoisted.centroid_residues)
         {
             Self::annotate_coupling_3d_distances(&mut hoisted.epistasis_report, &ca_coords);
             let contacts = HoistedColumn3dContacts::from_ca_coords(
@@ -515,7 +555,32 @@ impl<S: VaultStorage> VaultService<S> {
                 hoisted.contacts_3d = Some(contacts);
             }
         }
-        Ok((clade, hoisted))
+        Ok((clade, hoisted, precomputed_3d))
+    }
+
+    pub(crate) fn resolve_precomputed_cluster_3d(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Option<PrecomputedCluster3d> {
+        let sid = self.first_3d_seq_in_cluster(cluster_id)?;
+        let rep_residues = self.reader.decode_sequence(sid).ok()?;
+        let resolved_3d = self.resolve_sequence_ensemble_3d(sid, &rep_residues).ok()?;
+        let active_seq: &[Residue] =
+            if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
+                &resolved_3d.chain_residues
+            } else {
+                &rep_residues
+            };
+        let atoms0 = resolved_3d
+            .ensemble
+            .state0
+            .reconstruct_full(active_seq)
+            .ok()?;
+        Some(PrecomputedCluster3d {
+            rep_residues,
+            resolved_3d,
+            atoms0,
+        })
     }
 
     fn extract_cluster_centroid_ca_coords(
@@ -523,14 +588,16 @@ impl<S: VaultStorage> VaultService<S> {
         cluster_id: ClusterId,
         centroid_residues: &[Residue],
     ) -> Option<Vec<Option<[f32; 3]>>> {
-        let sid = self.first_3d_seq_in_cluster(cluster_id)?;
-        let residues = self.reader.decode_sequence(sid).ok()?;
-        let resolved_3d = self.resolve_sequence_ensemble_3d(sid, &residues).ok()?;
-        let atoms0 = resolved_3d
-            .ensemble
-            .state0
-            .reconstruct_full(&residues)
-            .ok()?;
+        let p3d_ctx = self.resolve_precomputed_cluster_3d(cluster_id)?;
+        Self::extract_centroid_ca_coords_from_3d(&p3d_ctx, centroid_residues)
+    }
+
+    fn extract_centroid_ca_coords_from_3d(
+        p3d_ctx: &PrecomputedCluster3d,
+        centroid_residues: &[Residue],
+    ) -> Option<Vec<Option<[f32; 3]>>> {
+        let residues = p3d_ctx.active_3d_residues();
+        let atoms0 = &p3d_ctx.atoms0;
         if atoms0.len() != residues.len() {
             return None;
         }
@@ -538,7 +605,7 @@ impl<S: VaultStorage> VaultService<S> {
         if residues.len() == c_len {
             return Some(atoms0.iter().map(|a| Some(a.ca)).collect());
         }
-        let aln = pvault_core::align_query_to_centroid(centroid_residues, &residues);
+        let aln = pvault_core::align_query_to_centroid(centroid_residues, residues);
         let mut col_ca = vec![None; c_len];
         let mut c_pos = usize::from(aln.query_to_centroid.start_pos.0);
         let mut q_pos = 0usize;

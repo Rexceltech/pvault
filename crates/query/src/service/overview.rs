@@ -505,8 +505,28 @@ impl<S: VaultStorage> VaultService<S> {
         max_mutations: usize,
         max_patches: usize,
     ) -> ConstructRescueReportDto {
+        let p3d_ctx = self.resolve_precomputed_cluster_3d(cluster_id);
+        Self::evaluate_construct_rescue_report_with_3d(
+            construct_residues,
+            clade_profile,
+            hoisted,
+            p3d_ctx.as_ref(),
+            None,
+            (max_mutations, max_patches),
+        )
+    }
+
+    pub(crate) fn evaluate_construct_rescue_report_with_3d(
+        construct_residues: &[Residue],
+        clade_profile: &CladeConservationProfile,
+        hoisted: &HoistedClusterEpistasisTable,
+        precomputed_3d: Option<&super::discovery::PrecomputedCluster3d>,
+        cached_active_hse: Option<&[pvault_3d::ResidueSpatialHotspot]>,
+        caps: (usize, usize),
+    ) -> ConstructRescueReportDto {
+        let (max_mutations, max_patches) = caps;
         let n_degron_audit = evaluate_n_degron_audit(construct_residues);
-        let Some(sid) = self.first_3d_seq_in_cluster(cluster_id) else {
+        let Some(p3d_ctx) = precomputed_3d else {
             return ConstructRescueReportDto {
                 n_degron_audit,
                 pross_rescue_mutations: Vec::new(),
@@ -517,67 +537,34 @@ impl<S: VaultStorage> VaultService<S> {
                 ),
             };
         };
-        let Ok(rep_residues) = self.reader.decode_sequence(sid) else {
-            return ConstructRescueReportDto {
-                n_degron_audit,
-                pross_rescue_mutations: Vec::new(),
-                serp_patches: Vec::new(),
-                rescue_note: Some(
-                    "Could not decode representative sequence for 3D PROSS/SERp rescue.".to_owned(),
-                ),
-            };
-        };
-        let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(sid, &rep_residues) else {
-            return ConstructRescueReportDto {
-                n_degron_audit,
-                pross_rescue_mutations: Vec::new(),
-                serp_patches: Vec::new(),
-                rescue_note: Some(
-                    "No .p3d chain resolved for cluster representative; 3D PROSS/SERp rescue omitted."
-                        .to_owned(),
-                ),
-            };
-        };
-        let active_3d_residues: &[Residue] =
-            if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
-                &resolved_3d.chain_residues
+        let active_3d_residues = p3d_ctx.active_3d_residues();
+        let atoms0 = &p3d_ctx.atoms0;
+        let owned_hse;
+        let hse_sap_slice: &[pvault_3d::ResidueSpatialHotspot] =
+            if let Some(cached) = cached_active_hse {
+                cached
             } else {
-                &rep_residues
+                let (v, _) = pvault_3d::compute_spatial_conservation_hse_and_sap(
+                    atoms0,
+                    Some(active_3d_residues),
+                    None,
+                );
+                owned_hse = v;
+                &owned_hse
             };
-        let Ok(atoms0) = resolved_3d
-            .ensemble
-            .state0
-            .reconstruct_full(active_3d_residues)
-        else {
-            return ConstructRescueReportDto {
-                n_degron_audit,
-                pross_rescue_mutations: Vec::new(),
-                serp_patches: Vec::new(),
-                rescue_note: Some(
-                    "Failed to reconstruct 3D backbone coordinates for PROSS/SERp rescue."
-                        .to_owned(),
-                ),
-            };
-        };
-
-        let (hse_sap_vec, _) = pvault_3d::compute_spatial_conservation_hse_and_sap(
-            &atoms0,
-            Some(active_3d_residues),
-            None,
-        );
         let priors = build_atom_evolutionary_priors(
             &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
             construct_residues,
             clade_profile,
             hoisted,
-            &resolved_3d,
+            &p3d_ctx.resolved_3d,
         );
 
         let mut pross_rescue_mutations =
-            pvault_3d::propose_pross_surface_rescue(&hse_sap_vec, &priors);
+            pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
         pross_rescue_mutations.truncate(max_mutations);
         let mut serp_patches =
-            pvault_3d::detect_serp_crystallization_patches(&atoms0, &hse_sap_vec, &priors);
+            pvault_3d::detect_serp_crystallization_patches(atoms0, hse_sap_slice, &priors);
         serp_patches.truncate(max_patches);
 
         ConstructRescueReportDto {

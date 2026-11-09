@@ -1145,6 +1145,221 @@ impl<S: VaultStorage> VaultService<S> {
         Self::dedup_template_hits_by_sequence(view.chains(), ranked, max_templates)
     }
 
+    pub(super) fn resolve_audit_p3d_novelty_hits(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        matched_clusters: &[TransitiveClusterHit],
+        is_multimer: bool,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        let source_filter = p3d.default_template_source_filter();
+        let hits = self.resolve_audit_p3d_novelty_hits_with_filter(
+            p3d,
+            q_id,
+            query_residues,
+            matched_clusters,
+            is_multimer,
+            source_filter,
+        );
+        if hits.is_empty()
+            && source_filter == P3dSourceFilter::ExperimentalOnly
+            && p3d.index_view().chains().len() < 1024
+        {
+            return self.resolve_audit_p3d_novelty_hits_with_filter(
+                p3d,
+                q_id,
+                query_residues,
+                matched_clusters,
+                is_multimer,
+                P3dSourceFilter::AllSources,
+            );
+        }
+        hits
+    }
+
+    fn resolve_audit_p3d_novelty_hits_with_filter(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        matched_clusters: &[TransitiveClusterHit],
+        is_multimer: bool,
+        source_filter: P3dSourceFilter,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        let max_templates: usize = if is_multimer { 16 } else { 8 };
+        let direct_cids = self.collect_audit_direct_p3d_candidates(
+            p3d,
+            q_id,
+            query_residues,
+            matched_clusters,
+            source_filter,
+            max_templates,
+        );
+        let mut search_seed =
+            self.resolve_query_3di_seed(p3d, q_id, query_residues, None, &direct_cids);
+        if matches!(search_seed, ColabFoldTemplateSearchSeed::SequenceOnly) {
+            search_seed = self.resolve_audit_3di_seed_from_clusters(
+                p3d,
+                query_residues.len(),
+                matched_clusters,
+            );
+        }
+        let seed_3di_slice = match search_seed {
+            ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
+                Some(states_3di.as_slice())
+            }
+            ColabFoldTemplateSearchSeed::SequenceOnly => None,
+        };
+        let mut candidates = p3d.evaluate_direct_template_candidates_with_3di(
+            query_residues,
+            seed_3di_slice,
+            &direct_cids,
+        );
+        candidates.retain(|h| {
+            h.cov_query >= 20 && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0)
+        });
+        if candidates.is_empty()
+            && (matches!(
+                search_seed,
+                ColabFoldTemplateSearchSeed::StructuralProfile(_)
+            ) || p3d.companion_p1d().index_view().syncmer_index().is_none()
+                || is_multimer)
+        {
+            let limit = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
+            let query_input = match search_seed {
+                ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
+                    P3dStructuralQueryInput::BySequenceAnd3Di {
+                        residues: query_residues,
+                        states_3di,
+                        query_frame: None,
+                    }
+                }
+                ColabFoldTemplateSearchSeed::SequenceOnly => {
+                    P3dStructuralQueryInput::BySequenceOnly {
+                        residues: query_residues,
+                    }
+                }
+            };
+            if let Ok(mut extra_hits) =
+                p3d.search_3di_homologs_with_filter(query_input, 0, limit, source_filter)
+            {
+                extra_hits.retain(|h| {
+                    h.cov_query >= 20
+                        && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0)
+                });
+                candidates.extend(extra_hits);
+            }
+        }
+        let ranked = Self::rank_and_filter_template_candidates(candidates);
+        let view = p3d.index_view();
+        Self::dedup_template_hits_by_sequence(view.chains(), ranked, max_templates)
+    }
+
+    fn resolve_audit_3di_seed_from_clusters(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        target_len: usize,
+        matched_clusters: &[TransitiveClusterHit],
+    ) -> ColabFoldTemplateSearchSeed {
+        let adapt_seed = |cid: P3dChainId| -> Option<Vec<pvault_core::types::State3Di>> {
+            let mut s3di = p3d.unpack_chain_3di(cid).ok()?;
+            if s3di.len().abs_diff(target_len) > 6 {
+                return None;
+            }
+            if s3di.len() > target_len {
+                s3di.truncate(target_len);
+            } else if s3di.len() < target_len {
+                s3di.resize(target_len, pvault_core::types::State3Di::Unknown);
+            }
+            Some(s3di)
+        };
+        let view = self.reader.index_view();
+        for (idx, c_hit) in matched_clusters.iter().take(4).enumerate() {
+            if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id)
+                && let Some(s3di) = adapt_seed(p3d_entry.chain_id)
+            {
+                return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
+            }
+            if idx == 0 {
+                for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(4) {
+                    if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
+                        && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
+                        && let Some(s3di) = adapt_seed(p3d_entry.chain_id)
+                    {
+                        return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
+                    }
+                }
+            }
+        }
+        ColabFoldTemplateSearchSeed::SequenceOnly
+    }
+
+    fn collect_audit_direct_p3d_candidates(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        matched_clusters: &[TransitiveClusterHit],
+        source_filter: P3dSourceFilter,
+        max_direct_candidates: usize,
+    ) -> Vec<P3dChainId> {
+        let p3d_view = p3d.index_view();
+        let soa = p3d_view.soa_3d();
+        let mut buf = UniqueSeqCandidateBuffer::new(
+            p3d_view.chains(),
+            Some(&soa),
+            source_filter,
+            max_direct_candidates,
+        );
+        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
+        let min_template_len = (query_len_u16 / 5).max(1);
+        buf.extend(
+            p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                query_residues,
+            ))),
+        );
+        let q_min_len = if q_id.contains('/') {
+            query_len_u16
+        } else {
+            min_template_len
+        };
+        buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len));
+        buf.extend(p3d.query_1d_syncmer_candidates(
+            query_residues,
+            source_filter,
+            max_direct_candidates,
+        ));
+        let view = self.reader.index_view();
+        for (idx, c_hit) in matched_clusters.iter().take(8).enumerate() {
+            if buf.primary.len() >= max_direct_candidates {
+                break;
+            }
+            if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id) {
+                buf.extend(core::iter::once(p3d_entry.chain_id));
+            }
+            if idx == 0 {
+                for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(16) {
+                    if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
+                        && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
+                    {
+                        buf.extend(core::iter::once(p3d_entry.chain_id));
+                    }
+                }
+            }
+            if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
+                let c_len = if c_acc.contains('/') {
+                    view.cluster_centroid_len(c_hit.cluster_id)
+                        .unwrap_or(query_len_u16)
+                } else {
+                    min_template_len
+                };
+                buf.extend(p3d.resolve_matching_chain_ids_for_accession(&c_acc, c_len));
+            }
+        }
+        buf.finalize(max_direct_candidates)
+    }
+
     fn emit_p3d_template_hit(
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         q_id: &str,
