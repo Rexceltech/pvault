@@ -614,6 +614,50 @@ impl HoistedClusterEpistasisTable {
         penalty
     }
 
+    /// Pre-evaluates the pairwise epistatic penalty (`[f32; 20]`) for all 20 canonical amino acids
+    /// at every centroid column `0..centroid_len` against the construct's existing mutations,
+    /// running `scan_construct_mutations` only once (`INV-EPISTASIS-SCAN-HOIST`).
+    #[must_use]
+    pub fn evaluate_all_column_epistasis_for_construct(
+        &self,
+        construct_residues: &[Residue],
+    ) -> Vec<[f32; 20]> {
+        let c_len = self.centroid_residues.len();
+        let mut out = vec![[0.0f32; 20]; c_len];
+        if c_len == 0 || construct_residues.is_empty() {
+            return out;
+        }
+        let scan = self.scan_construct_mutations(construct_residues);
+        if scan.sites.is_empty() {
+            return out;
+        }
+        for (col_idx, (&wt_aa, col_out)) in self
+            .centroid_residues
+            .iter()
+            .zip(out.iter_mut())
+            .enumerate()
+        {
+            for (aa_idx, slot) in col_out.iter_mut().enumerate() {
+                let cand_aa = Residue::ALL[aa_idx];
+                let mut penalty = 0.0f32;
+                for other in &scan.sites {
+                    if other.col_idx != col_idx {
+                        penalty += self.pairwise_site_epistasis(
+                            col_idx,
+                            wt_aa,
+                            cand_aa,
+                            other.col_idx,
+                            other.wt_aa,
+                            other.mut_aa,
+                        );
+                    }
+                }
+                *slot = penalty;
+            }
+        }
+        out
+    }
+
     /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table in a single pass
     /// and returns a deterministic leaderboard sorted descending by `composite_score` ($\Delta E_{\text{total}}$).
     #[expect(

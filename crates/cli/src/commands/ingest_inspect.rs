@@ -1162,13 +1162,24 @@ fn print_construct_rescue_text(rescue: &serde_json::Value) {
     {
         println!("    SERP Crystallization Patches ({}):", patches.len());
         for p in patches {
+            let subs = p["suggested_substitutions"].as_array().map_or_else(
+                || "-".to_owned(),
+                |arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("+")
+                },
+            );
             println!(
-                "      {} ({}..={}, dS={:.2}, mean_SAP={:.2})",
-                p["mutations"].as_str().unwrap_or("-"),
-                p["start_pos_1based"].as_u64().unwrap_or(0),
-                p["end_pos_1based"].as_u64().unwrap_or(0),
-                p["entropy_reduction_score"].as_f64().unwrap_or(0.0),
-                p["mean_patch_sap_8a"].as_f64().unwrap_or(0.0),
+                "      {} [motif={} {}..={}, H={:.2} bits, mean_SAP={:.2}, trevino_guarded={}]",
+                subs,
+                p["motif"].as_str().unwrap_or("-"),
+                p["start_1based"].as_u64().unwrap_or(0),
+                p["end_1based"].as_u64().unwrap_or(0),
+                p["mean_shannon_entropy_bits"].as_f64().unwrap_or(0.0),
+                p["mean_sap_8a"].as_f64().unwrap_or(0.0),
+                p["trevino_solubility_guarded"].as_bool().unwrap_or(false),
             );
         }
     }

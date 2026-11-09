@@ -566,7 +566,7 @@ impl<S: VaultStorage> VaultService<S> {
             None,
         );
         let priors = build_atom_evolutionary_priors(
-            atoms0.len(),
+            &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
             construct_residues,
             clade_profile,
             hoisted,
@@ -595,13 +595,15 @@ impl<S: VaultStorage> VaultService<S> {
     reason = "Frequencies are clamped to [0.0, 100.0] before rounding to u8"
 )]
 fn build_atom_evolutionary_priors(
-    num_atoms: usize,
+    active_3d_residues: &[Residue],
     construct_residues: &[Residue],
     clade_profile: &CladeConservationProfile,
     hoisted: &HoistedClusterEpistasisTable,
     resolved_3d: &pvault_storage::p3d::ResolvedSequenceEnsemble3D,
 ) -> Vec<ResidueEvolutionaryPrior> {
+    let num_atoms = active_3d_residues.len();
     let col_map = map_construct_to_centroid_columns(construct_residues, &hoisted.centroid_residues);
+    let col_epistasis = hoisted.evaluate_all_column_epistasis_for_construct(construct_residues);
     let c_len = clade_profile.columns.len();
     let span_start_0based = if num_atoms < c_len {
         resolved_3d.span.map_or(0, |s| usize::from(s.start.0))
@@ -610,22 +612,24 @@ fn build_atom_evolutionary_priors(
     };
 
     let mut priors: Vec<ResidueEvolutionaryPrior> = Vec::with_capacity(num_atoms);
-    for atom_idx in 0..num_atoms {
+    for (atom_idx, &wt_3d_res) in active_3d_residues.iter().enumerate() {
         let c_col = span_start_0based.saturating_add(atom_idx);
         let prior = if c_col < c_len
             && let Some(q_idx) = has_clean_5col_window(&col_map, c_col)
             && let Some(&wt_residue) = construct_residues.get(q_idx)
+            && wt_residue == wt_3d_res
             && let Ok(construct_pos_1based) = u16::try_from(q_idx + 1)
         {
             let col_stat = &clade_profile.columns[c_col];
             let in_cofactor_contact = resolved_3d
                 .cofactor_contact_positions
-                .binary_search(&u16::try_from(c_col).unwrap_or(u16::MAX))
+                .binary_search(&u16::try_from(atom_idx).unwrap_or(u16::MAX))
                 .is_ok();
             let is_protected_site = col_stat.is_ultraconserved() || in_cofactor_contact;
 
             let mut aa_log2_odds = col_stat.dms_delta_e;
             let mut aa_freq_pct = [0u8; 20];
+            let epistasis_row = col_epistasis.get(c_col).copied().unwrap_or([0.0; 20]);
             for (aa_idx, (&prob, pct_slot)) in col_stat
                 .aa_frequencies
                 .iter()
@@ -634,16 +638,8 @@ fn build_atom_evolutionary_priors(
             {
                 *pct_slot = (prob * 100.0).round().clamp(0.0, 100.0) as u8;
                 // Enforce pairwise epistasis guard (Delta_Delta_E >= -0.25) on candidate targets
-                if aa_log2_odds[aa_idx] >= 0.0 && *pct_slot >= 5 {
-                    let cand_aa = Residue::ALL[aa_idx];
-                    let epistasis_pen = hoisted.evaluate_single_mutation_epistasis(
-                        construct_residues,
-                        c_col,
-                        cand_aa,
-                    );
-                    if epistasis_pen < -0.25 {
-                        aa_log2_odds[aa_idx] = -1.0;
-                    }
+                if aa_log2_odds[aa_idx] >= 0.0 && *pct_slot >= 5 && epistasis_row[aa_idx] < -0.25 {
+                    aa_log2_odds[aa_idx] = -1.0;
                 }
             }
 
@@ -673,7 +669,7 @@ fn map_construct_to_centroid_columns(
     if c_len == 0 || construct_residues.is_empty() {
         return vec![None; c_len];
     }
-    if construct_residues.len() == c_len {
+    if construct_residues == centroid_residues {
         return (0..c_len).map(Some).collect();
     }
     let aln = pvault_core::search::align_query_to_centroid(construct_residues, centroid_residues);
