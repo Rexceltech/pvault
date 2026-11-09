@@ -918,6 +918,10 @@ pub(crate) fn cmd_audit(
     args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    use pvault_query::reader::{
+        MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
+    };
+
     let service = open_vault_service(&args.vault, explicit_p3d)?;
     let vault_label = args.vault.display().to_string();
     let raw_fasta_or_seq = resolve_cli_audit_fasta_or_seq(args)?;
@@ -929,6 +933,23 @@ pub(crate) fn cmd_audit(
         None,
     )?;
 
+    let batch_seqs = match args.batch_fasta.as_deref() {
+        Some(fasta_path) => {
+            let raw_fasta = std::fs::read_to_string(fasta_path)?;
+            Some(parse_batch_fasta_constructs(&raw_fasta)?)
+        }
+        None => None,
+    };
+    let dms_span_1idx = match args.dms_window.as_deref() {
+        Some(win_spec) => Some(parse_dms_window_spec(win_spec)?),
+        None => None,
+    };
+    let effective_top_k = if args.output.is_some() && dms_span_1idx.is_some() {
+        usize::from(MAX_DMS_WINDOW_COLS) * 19
+    } else {
+        args.top_k.max(1)
+    };
+
     let effective_fasta = raw_fasta_or_seq.as_deref().unwrap_or("");
     let audit_report = service.audit_construct(&pvault_query::service::ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
@@ -937,11 +958,11 @@ pub(crate) fn cmd_audit(
         intent: args.intent.into(),
         pairing_strategy: args.pairing.into(),
         pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
-        top_k: args.top_k.max(16),
-        include_epistasis: false,
+        top_k: effective_top_k,
+        include_epistasis: true,
         include_rescue: args.include_rescue,
-        batch_construct_seqs: None,
-        dms_span_1idx: None,
+        batch_construct_seqs: batch_seqs.as_deref(),
+        dms_span_1idx,
     })?;
 
     let mut val = serde_json::json!({
@@ -956,35 +977,7 @@ pub(crate) fn cmd_audit(
         "audit": audit_report,
     });
 
-    let (clade_profile, hoisted) = service.build_hoisted_epistasis_table_with_clade(
-        ClusterSelector::ById(cid),
-        None,
-        64,
-        args.top_k.max(16),
-    )?;
-    val["epistasis_gating_mode"] = serde_json::to_value(hoisted.gating_mode)?;
-    val["epistasis"] = serde_json::to_value(&hoisted.epistasis_report)?;
-
-    attach_cli_hoisted_suite(
-        &hoisted,
-        raw_fasta_or_seq.as_deref(),
-        args.batch_fasta.as_deref(),
-        args.dms_window.as_deref(),
-        args.top_k.max(1),
-        args.output.is_some(),
-        &mut val,
-    )?;
-
-    if args.include_rescue
-        && let Some(ref raw_seq) = raw_fasta_or_seq
-    {
-        let res = pvault_core::epistasis::extract_construct_residues_clean(raw_seq);
-        if !res.is_empty() {
-            let rescue =
-                service.evaluate_construct_rescue_report(cid, &res, &clade_profile, &hoisted, 8, 4);
-            val["construct_rescue"] = serde_json::to_value(&rescue)?;
-        }
-    }
+    populate_cli_audit_top_level_fields(&audit_report, raw_fasta_or_seq.is_some(), &mut val)?;
 
     if let Some(ref out_path) = args.output {
         let json_bytes = serde_json::to_vec_pretty(&val)?;
@@ -998,6 +991,42 @@ pub(crate) fn cmd_audit(
         return Ok(());
     }
     print_audit_construct_text(args, cid, &val);
+    Ok(())
+}
+
+fn populate_cli_audit_top_level_fields(
+    audit_report: &pvault_query::service::ConstructAuditReportDto,
+    has_explicit_seq: bool,
+    val: &mut serde_json::Value,
+) -> anyhow::Result<()> {
+    if let Some(gating) = audit_report.epistasis_gating_mode {
+        val["epistasis_gating_mode"] = serde_json::to_value(gating)?;
+    }
+    if let Some(ref ep) = audit_report.epistasis {
+        val["epistasis"] = serde_json::to_value(ep)?;
+    }
+    if let Some(ref lb) = audit_report.batch_leaderboard {
+        val["batch_leaderboard"] = serde_json::to_value(lb)?;
+    }
+    if let Some(ref dms) = audit_report.dms_window {
+        val["dms_window"] = serde_json::to_value(dms)?;
+    }
+    if has_explicit_seq && let Some(ch0) = audit_report.chains.first() {
+        if let Some(ref fit) = ch0.construct_fitness {
+            val["construct_fitness"] = serde_json::to_value(fit)?;
+        }
+        val["construct_topology"] = serde_json::json!({
+            "has_signal_peptide": ch0.has_signal_peptide,
+            "signal_peptide_cleavage_pos": ch0.signal_peptide_cleavage_pos,
+            "tm_helices": ch0.tm_helices,
+            "coiled_coils": ch0.coiled_coils,
+            "longest_idr": ch0.longest_idr,
+        });
+        val["soluble_core_crop"] = serde_json::to_value(&ch0.soluble_core_crop)?;
+        if let Some(ref rescue) = ch0.construct_rescue {
+            val["construct_rescue"] = serde_json::to_value(rescue)?;
+        }
+    }
     Ok(())
 }
 

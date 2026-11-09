@@ -733,6 +733,7 @@ impl<S: VaultStorage> VaultService<S> {
             query: &default_q,
             explicit_cid: None,
         })
+        .unwrap_or_default()
     }
 
     fn package_colabfold_tarball(

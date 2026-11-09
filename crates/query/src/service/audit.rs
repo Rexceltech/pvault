@@ -4,7 +4,7 @@
 //! half-life stability, pH 7.4 isoelectric buffer crash detection, coil/3D-gated chemical
 //! degradation motifs, terminal boundary cap checks, 3D surface (`HSE-up` / `SAP-8Å` / `Cys`
 //! redox) auditing, `PROSS`/`SERp` rescue, multimer species/operon pairing, and PDB novelty
-//! into a single fast pre-flight pass (`INV-AUDIT-FAST-PREFLIGHT-1`).
+//! into a single fast pre-flight pass (`INV-AUDIT-NO-A3M-1`, `INV-AUDIT-DEVELOPABILITY-2`, `INV-AUDIT-PARITY-3`).
 
 use super::colabfold::{
     ChainClusterHitCsr, boost_shared_quaternary_template_hits, extract_bracket_tag,
@@ -258,7 +258,7 @@ struct TolerantParsedChains {
 }
 
 impl<S: VaultStorage> VaultService<S> {
-    /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-FAST-PREFLIGHT-1`) without
+    /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
     /// synthesizing `.a3m` member strings, environmental MSA expansions, `.cif` coordinates, or `.tar.gz` archives.
     pub fn audit_construct(
         &self,
@@ -336,7 +336,7 @@ impl<S: VaultStorage> VaultService<S> {
             precomputed_paired_counts: paired_counts,
             query,
             explicit_cid,
-        });
+        })?;
         if !parsed.diagnostics.is_empty() {
             report.diagnostics.extend(parsed.diagnostics);
             recompute_report_counts_and_sort(&mut report);
@@ -349,7 +349,7 @@ impl<S: VaultStorage> VaultService<S> {
     pub(super) fn build_construct_audit_report_core(
         &self,
         input: AuditCoreInput<'_>,
-    ) -> ConstructAuditReportDto {
+    ) -> anyhow::Result<ConstructAuditReportDto> {
         let mut diagnostics = Vec::new();
         let mut chains = Vec::with_capacity(input.parsed_chains.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
@@ -400,7 +400,7 @@ impl<S: VaultStorage> VaultService<S> {
             input.parsed_chains.first().map(|c| c.residues.as_slice()),
             primary_hoisted.as_ref(),
             input.query,
-        );
+        )?;
 
         let mut report = ConstructAuditReportDto {
             status: ConstructPreFlightStatus::Pass,
@@ -423,7 +423,7 @@ impl<S: VaultStorage> VaultService<S> {
             dms_window,
         };
         recompute_report_counts_and_sort(&mut report);
-        report
+        Ok(report)
     }
 
     fn evaluate_single_chain_audit(
@@ -464,10 +464,14 @@ impl<S: VaultStorage> VaultService<S> {
         let (homolog_count, neff) = compute_chain_homolog_count_and_neff(cluster_hits, bundle_opt);
         let sp_cleavage_pos = signal_peptide_cleavage_pos(&chain.residues);
         let cleavage_profile = evaluate_cleavage_and_mature_profile(&chain.residues, query.intent);
-        let mature_start_idx = cleavage_profile.mature_start_1based.saturating_sub(1) as usize;
+        let mature_start_idx = usize::from(cleavage_profile.mature_start_1based.saturating_sub(1))
+            .min(chain.residues.len());
+        let mature_end_idx = usize::from(cleavage_profile.mature_end_1based)
+            .min(chain.residues.len())
+            .max(mature_start_idx);
         let mature_slice = chain
             .residues
-            .get(mature_start_idx..)
+            .get(mature_start_idx..mature_end_idx)
             .filter(|s| !s.is_empty())
             .unwrap_or(&chain.residues);
         let buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
@@ -477,7 +481,7 @@ impl<S: VaultStorage> VaultService<S> {
         let boundary_cap_audit = evaluate_terminal_boundary_caps(
             &chain.residues,
             cleavage_profile.mature_start_1based.max(1),
-            end_1based,
+            cleavage_profile.mature_end_1based.clamp(1, end_1based),
         );
         let soluble_core_crop = compute_soluble_core_crop(&chain.residues);
 
@@ -781,30 +785,28 @@ impl<S: VaultStorage> VaultService<S> {
         base_residues: Option<&[Residue]>,
         hoisted: Option<&HoistedClusterEpistasisTable>,
         query: &ConstructAuditQuery<'_>,
-    ) -> (
+    ) -> anyhow::Result<(
         Option<Vec<ConstructBatchRankEntry>>,
         Option<WindowedDmsReport>,
-    ) {
+    )> {
         if query.batch_construct_seqs.is_none() && query.dms_span_1idx.is_none() {
-            return (None, None);
+            return Ok((None, None));
         }
         let Some(h_table) = hoisted else {
-            return (None, None);
+            return Ok((None, None));
         };
         let dms_top_k = query
             .top_k
             .max(1)
             .min(usize::from(MAX_DMS_WINDOW_COLS) * 19);
-        let Ok(suite) = h_table.evaluate_suite(&HoistedConstructSuiteRequest {
+        let suite = h_table.evaluate_suite(&HoistedConstructSuiteRequest {
             base_residues,
             include_single_fitness: false,
             batch_construct_seqs: query.batch_construct_seqs,
             dms_span_1idx: query.dms_span_1idx,
             dms_top_k,
-        }) else {
-            return (None, None);
-        };
-        (suite.batch_leaderboard, suite.dms_window)
+        })?;
+        Ok((suite.batch_leaderboard, suite.dms_window))
     }
 
     fn resolve_chain_vault_annotations(
