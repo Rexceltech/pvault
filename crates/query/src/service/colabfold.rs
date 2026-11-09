@@ -1,6 +1,11 @@
 //! `ColabFold` Archive Synthesis (`pvault_query::service::colabfold`).
 
 use super::VaultService;
+use super::audit::AuditCoreInput;
+pub use super::audit::{
+    ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
+    ConstructDiagnosticItemDto, OrthologBackupDto, SharedPdbAssemblyDto,
+};
 use crate::colabfold::{
     ChainQuery, ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS,
     DEFAULT_MAX_SEQS_PER_CLUSTER, MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery,
@@ -17,18 +22,13 @@ use pvault_3d::export::{
     format_multichain_mmcif_template,
 };
 use pvault_3d::nerf::AnchoredTorsionFrame;
-use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::search::HomologSearchPassMode;
-use pvault_core::types::{
-    EcNumber, P3dChainId, Percentage, Residue, SeqHash64, SeqId, SoaStructure3dView,
-    SubcellularLocation,
-};
+use pvault_core::types::{P3dChainId, Percentage, Residue, SeqHash64, SoaStructure3dView};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     CrossTableJoinKey, LocalP3dMmapStorage, P3dSourceFilter, P3dStructuralQueryInput,
     P3dStructuralSearchHitDto, StructureVaultReader,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::num::NonZeroU32;
 
@@ -59,96 +59,15 @@ struct ChainTemplateArtifacts {
     per_chain_hits: Vec<Vec<P3dStructuralSearchHitDto>>,
 }
 
-struct ChainVaultAnnotations {
-    matched_accession: Option<String>,
-    matched_seq_id: Option<u32>,
-    cluster_id: Option<u32>,
-    family_name: Option<String>,
-    compartment_hints: Vec<String>,
-}
-
-/// Soluble, zero-TM backup ortholog candidate from the same sequence cluster for one-click construct rescue.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OrthologBackupDto {
-    pub seq_id: u32,
-    pub accession: String,
-    pub taxon_label: String,
-    pub seq_len: usize,
-    pub pct_id_to_centroid: u8,
-    pub tm_helices: u8,
-    pub gravy: f32,
-    pub cys_count: u16,
-    pub aliphatic_index: f32,
-    pub sequence: String,
-}
-
-/// Per-chain Stage 1–3 biophysics, topology, compartment, cofactor, and ortholog-rescue assessment.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ChainViabilityDto {
-    pub chain_index: usize,
-    pub chain_id: u32,
-    pub header: String,
-    pub seq_len: usize,
-    pub matched_accession: Option<String>,
-    pub matched_seq_id: Option<u32>,
-    pub cluster_id: Option<u32>,
-    pub family_name: Option<String>,
-    pub neff: f32,
-    pub homolog_count: usize,
-    pub has_signal_peptide: bool,
-    pub signal_peptide_cleavage_pos: Option<u8>,
-    pub tm_helices: u8,
-    pub coiled_coils: u8,
-    pub longest_idr: u8,
-    pub max_hydro_19: f32,
-    pub gravy: f32,
-    pub cys_count: u16,
-    pub aliphatic_index: f32,
-    pub net_charge_ph74: f32,
-    pub stage1_status: String,
-    pub stage1_reasons: Vec<String>,
-    pub liability_motifs: Vec<String>,
-    pub compartment_hints: Vec<String>,
-    pub cofactor_hints: Vec<String>,
-    pub backup_orthologs: Vec<OrthologBackupDto>,
-}
-
-/// Stage 5 experimental PDB assembly shared across query chains (co-complex novelty check).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SharedPdbAssemblyDto {
-    pub pdb_id: String,
-    pub matched_chains: Vec<usize>,
-    pub template_accessions: Vec<String>,
-    pub max_pct_id_1d: u8,
-    pub max_tm_score: f32,
-}
-
-/// 5-Stage Fail-Fast Viability & Novelty Funnel report synthesized alongside a `ColabFold` MSA bundle.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ComplexViabilityReportDto {
-    pub overall_status: String,
-    pub stage1_status: String,
-    pub stage2_status: String,
-    pub stage3_status: String,
-    pub stage5_novelty_status: String,
-    pub paired_species_count: usize,
-    pub operon_pair_count: usize,
-    pub compartment_conflict: bool,
-    pub compartment_summary: String,
-    pub cofactor_summary: Vec<String>,
-    pub shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
-    pub chains: Vec<ChainViabilityDto>,
-}
-
 /// Flat 1D CSR slab storing per-chain [`TransitiveClusterHit`] slices without jagged `Vec<Vec<T>>` heap indirection.
 #[derive(Default)]
-struct ChainClusterHitCsr {
+pub(super) struct ChainClusterHitCsr {
     offsets: Vec<u32>,
     entries: Vec<TransitiveClusterHit>,
 }
 
 impl ChainClusterHitCsr {
-    fn with_chain_capacity(num_chains: usize) -> Self {
+    pub(super) fn with_chain_capacity(num_chains: usize) -> Self {
         let mut offsets = Vec::with_capacity(num_chains + 1);
         offsets.push(0);
         Self {
@@ -161,12 +80,12 @@ impl ChainClusterHitCsr {
         clippy::cast_possible_truncation,
         reason = "total cluster hits across <= 8 chains * 2048 clusters <= 16384 fits in u32"
     )]
-    fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = TransitiveClusterHit>) {
+    pub(super) fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = TransitiveClusterHit>) {
         self.entries.extend(hits);
         self.offsets.push(self.entries.len() as u32);
     }
 
-    fn hits_for_chain(&self, chain_idx: usize) -> &[TransitiveClusterHit] {
+    pub(super) fn hits_for_chain(&self, chain_idx: usize) -> &[TransitiveClusterHit] {
         let Some(&start) = self.offsets.get(chain_idx) else {
             return &[];
         };
@@ -181,7 +100,7 @@ impl ChainClusterHitCsr {
 
 /// Flat 1D CSR slab storing per-chain [`SeedCentroidEntry`] slices without jagged `Vec<Vec<T>>` heap indirection.
 #[derive(Default)]
-struct ChainSeedCentroidCsr {
+pub(super) struct ChainSeedCentroidCsr {
     offsets: Vec<u32>,
     entries: Vec<SeedCentroidEntry>,
 }
@@ -494,7 +413,7 @@ impl<S: VaultStorage> VaultService<S> {
         Ok((primary_res?, env_res?))
     }
 
-    fn demote_all_cold_payload_pages(&self) {
+    pub(super) fn demote_all_cold_payload_pages(&self) {
         self.reader.storage().demote_cold_payload_pages();
         for env_reader in &self.env_vaults {
             env_reader.storage().demote_cold_payload_pages();
@@ -504,7 +423,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn search_primary_chain_clusters_and_seeds(
+    pub(super) fn search_primary_chain_clusters_and_seeds(
         &self,
         parsed_chains: &[ParsedFastaChain],
         extract_seeds: bool,
@@ -803,593 +722,17 @@ impl<S: VaultStorage> VaultService<S> {
         per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
         paired_msa: Option<&SynthesizedPairedMsa>,
     ) -> ComplexViabilityReportDto {
-        let chains: Vec<ChainViabilityDto> = parsed_chains
-            .iter()
-            .enumerate()
-            .map(|(idx, chain)| {
-                self.evaluate_single_chain_viability(
-                    idx,
-                    chain,
-                    primary_clusters.hits_for_chain(idx),
-                    primary_bundles.get(idx),
-                )
-            })
-            .collect();
-
-        let stage1_status = if chains.iter().any(|c| c.stage1_status == "fail") {
-            "fail".to_owned()
-        } else if chains.iter().any(|c| c.stage1_status == "warn") {
-            "warn".to_owned()
-        } else {
-            "pass".to_owned()
-        };
-        let (
-            stage2_status,
-            compartment_conflict,
-            compartment_summary,
-            paired_species_count,
-            operon_pair_count,
-        ) = self.evaluate_stage2_pairing_and_compartments(&chains, paired_msa);
-        let (stage3_status, cofactor_summary) = Self::evaluate_stage3_cofactors(&chains);
-        let (stage5_novelty_status, _stage5_novelty_note, shared_pdb_assemblies) =
-            Self::evaluate_stage5_pdb_novelty(parsed_chains.len(), per_chain_hits);
-
-        let overall_status = if stage1_status == "fail" {
-            "fail".to_owned()
-        } else if stage1_status == "warn"
-            || stage2_status == "warn"
-            || stage3_status == "warn"
-            || stage5_novelty_status == "already_solved"
-        {
-            "warn".to_owned()
-        } else {
-            "pass".to_owned()
-        };
-
-        ComplexViabilityReportDto {
-            overall_status,
-            stage1_status,
-            stage2_status,
-            stage3_status,
-            stage5_novelty_status,
-            paired_species_count,
-            operon_pair_count,
-            compartment_conflict,
-            compartment_summary,
-            cofactor_summary,
-            shared_pdb_assemblies,
-            chains,
-        }
-    }
-
-    fn evaluate_single_chain_viability(
-        &self,
-        idx: usize,
-        chain: &ParsedFastaChain,
-        cluster_hits: &[TransitiveClusterHit],
-        bundle_opt: Option<&SynthesizedMsaBundle>,
-    ) -> ChainViabilityDto {
-        let bio = BiophysicsSummaryDto::from_residues(&chain.residues);
-        let matched_motifs = crate::prosite::scan_sequence_motifs(&chain.residues, None, false);
-        let mut liability_motifs = Vec::new();
-        let mut cofactor_hints = Vec::new();
-        for m in &matched_motifs {
-            if matches!(
-                m.category,
-                crate::prosite::MotifCategory::ConstructLiability
-                    | crate::prosite::MotifCategory::ProteaseCleavage
-            ) {
-                liability_motifs.push(format!("@{} ({})", m.handle, m.name));
-            } else if matches!(m.category, crate::prosite::MotifCategory::CofactorMetal)
-                && !cofactor_hints.contains(&m.name)
-            {
-                cofactor_hints.push(m.name.clone());
-            }
-        }
-
-        let top_hit = cluster_hits.first();
-        let annotations = self.resolve_chain_vault_annotations(chain, top_hit, &mut cofactor_hints);
-        let homolog_count = bundle_opt.map_or(cluster_hits.len(), |b| b.member_rows.len());
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "MSA cluster and row counts are bounded by 16_384, well within f32 exact mantissa"
-        )]
-        let neff = bundle_opt.map_or(1.0, |b| {
-            let raw = 1.0 + (b.matched_clusters.len() as f32) + (b.member_rows.len() as f32) * 0.35;
-            (raw * 10.0).round() / 10.0
-        });
-
-        let signal_peptide_cleavage_pos =
-            pvault_core::biophysics::signal_peptide_cleavage_pos(&chain.residues);
-        let (stage1_status, stage1_reasons) = Self::classify_stage1_topology_and_solubility(
-            &bio,
-            signal_peptide_cleavage_pos,
-            &liability_motifs,
-        );
-        let backup_orthologs = top_hit
-            .map(|h| self.collect_cluster_backup_orthologs(h, &chain.residues))
-            .unwrap_or_default();
-
-        ChainViabilityDto {
-            chain_index: idx,
-            chain_id: u32::from(chain.chain_id.max(u16::try_from(idx + 1).unwrap_or(1))),
-            header: chain.header.clone(),
-            seq_len: chain.residues.len(),
-            matched_accession: annotations.matched_accession,
-            matched_seq_id: annotations.matched_seq_id,
-            cluster_id: annotations.cluster_id,
-            family_name: annotations.family_name,
-            neff,
-            homolog_count,
-            has_signal_peptide: bio.has_signal_peptide,
-            signal_peptide_cleavage_pos,
-            tm_helices: bio.tm_helices,
-            coiled_coils: bio.coiled_coils,
-            longest_idr: bio.longest_idr,
-            max_hydro_19: bio.max_hydro_19,
-            gravy: bio.gravy,
-            cys_count: bio.cys_count,
-            aliphatic_index: bio.aliphatic_index,
-            net_charge_ph74: bio.net_charge_ph74,
-            stage1_status,
-            stage1_reasons,
-            liability_motifs,
-            compartment_hints: annotations.compartment_hints,
-            cofactor_hints,
-            backup_orthologs,
-        }
-    }
-
-    fn resolve_chain_vault_annotations(
-        &self,
-        chain: &ParsedFastaChain,
-        top_hit: Option<&TransitiveClusterHit>,
-        cofactor_hints: &mut Vec<String>,
-    ) -> ChainVaultAnnotations {
-        let meta = self.reader.metadata();
-        let mut matched_accession = None;
-        let mut matched_seq_id = None;
-        let mut cluster_id = None;
-        let mut family_name = None;
-        let mut compartment_hints = Vec::new();
-        if let Some(sub) = extract_bracket_tag(&chain.header, "SUBCELL=") {
-            compartment_hints.push(sub);
-        }
-        if let Some(ec) = EcNumber::extract_from_description(&chain.header) {
-            let ec_tag = format!("EC {}", ec.as_str());
-            if !cofactor_hints.contains(&ec_tag) {
-                cofactor_hints.push(ec_tag);
-            }
-        }
-        if let Some(cf) = extract_bracket_tag(&chain.header, "COFACTOR=")
-            && !cofactor_hints.contains(&cf)
-        {
-            cofactor_hints.push(cf);
-        }
-
-        if let Some(hit) = top_hit {
-            let sid = hit.centroid_seq_id;
-            matched_seq_id = Some(sid.get());
-            cluster_id = Some(hit.cluster_id.get());
-            family_name = self
-                .reader
-                .family_for_cluster(hit.cluster_id)
-                .map(|(_, name)| name.into_owned());
-            if let Ok((acc, desc)) = meta.get_header(sid) {
-                matched_accession = Some(acc);
-                if compartment_hints.is_empty() {
-                    for loc in SubcellularLocation::ALL {
-                        if meta.bitmap_for_location(loc).contains(sid.get()) {
-                            compartment_hints.push(loc.as_str().to_owned());
-                        }
-                    }
-                    if compartment_hints.is_empty()
-                        && let Some(sub) = extract_bracket_tag(&desc, "SUBCELL=")
-                    {
-                        compartment_hints.push(sub);
-                    }
-                }
-                if let Some(ec) = EcNumber::extract_from_description(&desc)
-                    .map(|e| e.as_str().to_owned())
-                    .or_else(|| extract_bracket_tag(&desc, "EC="))
-                {
-                    let ec_tag = format!("EC {ec}");
-                    if !cofactor_hints.contains(&ec_tag) {
-                        cofactor_hints.push(ec_tag);
-                    }
-                }
-                if let Some(cf) = extract_bracket_tag(&desc, "COFACTOR=")
-                    && !cofactor_hints.contains(&cf)
-                {
-                    cofactor_hints.push(cf);
-                }
-            }
-        }
-        ChainVaultAnnotations {
-            matched_accession,
-            matched_seq_id,
-            cluster_id,
-            family_name,
-            compartment_hints,
-        }
-    }
-
-    fn classify_stage1_topology_and_solubility(
-        bio: &BiophysicsSummaryDto,
-        signal_peptide_cleavage_pos: Option<u8>,
-        liability_motifs: &[String],
-    ) -> (String, Vec<String>) {
-        let mut status = "pass";
-        let mut notes = Vec::new();
-        if let Some(sp_end) = signal_peptide_cleavage_pos {
-            if status == "pass" {
-                status = "warn";
-            }
-            if bio.tm_helices == 0 {
-                notes.push(format!(
-                    "Cleavable N-terminal signal peptide detected (1..{sp_end}) with 0 mature-chain TM helices; truncate residues 1..{sp_end} for cytosolic expression or use secretory pathway."
-                ));
-            } else {
-                notes.push(format!(
-                    "Cleavable N-terminal signal peptide detected (1..{sp_end})."
-                ));
-            }
-        }
-        if bio.tm_helices >= 2 {
-            status = "fail";
-            notes.push(format!(
-                "{} transmembrane helices detected (19-aa KD window >= 1.60); multi-pass membrane protein requires detergent/nanodisc solubilization or soluble ectodomain truncation.",
-                bio.tm_helices
-            ));
-        } else if bio.tm_helices == 1 {
-            status = "warn";
-            notes.push(
-                "1 transmembrane/signal-anchor helix detected (19-aa KD window >= 1.60); verify N-terminal signal peptide vs. single-pass anchor."
-                    .to_owned(),
-            );
-        }
-        if bio.coiled_coils >= 1 {
-            notes.push(format!(
-                "{} coiled-coil heptad domain(s) detected (28-aa Lupas MTIDK window >= 1.50); verify native oligomerization state or coiled-coil boundaries.",
-                bio.coiled_coils
-            ));
-        }
-        if bio.longest_idr >= 50 {
-            if status == "pass" {
-                status = "warn";
-            }
-            notes.push(format!(
-                "Long low-complexity/disordered segment detected (longest IDR = {} aa >= 50 aa); consider construct truncation for crystallization or cryo-EM.",
-                bio.longest_idr
-            ));
-        }
-        if bio.gravy > 0.0 {
-            if status == "pass" {
-                status = "warn";
-            }
-            notes.push(format!(
-                "Positive GRAVY ({:.2}) indicates net hydrophobic sequence; elevated inclusion-body risk.",
-                bio.gravy
-            ));
-        }
-        if bio.cys_count >= 8 {
-            if status == "pass" {
-                status = "warn";
-            }
-            notes.push(format!(
-                "High cysteine count ({} Cys); disulfide scrambling risk in reducing expression hosts.",
-                bio.cys_count
-            ));
-        }
-        if !liability_motifs.is_empty() {
-            if status == "pass" {
-                status = "warn";
-            }
-            notes.push(format!(
-                "Construct liability / protease motif(s): {}.",
-                liability_motifs.join(", ")
-            ));
-        }
-        if notes.is_empty() {
-            notes.push("Soluble globular profile (0 TM helices, GRAVY <= 0.0).".to_owned());
-        }
-        (status.to_owned(), notes)
-    }
-
-    fn collect_cluster_backup_orthologs(
-        &self,
-        top_hit: &TransitiveClusterHit,
-        query_residues: &[Residue],
-    ) -> Vec<OrthologBackupDto> {
-        let view = self.reader.index_view();
-        let meta = self.reader.metadata();
-        let range = view.cluster_seq_id_range(top_hit.cluster_id);
-        if range.is_empty() {
-            return Vec::new();
-        }
-        let mut cluster_cache = None;
-        let mut seq_scratch = Vec::new();
-        let mut candidates = Vec::new();
-        for raw_sid in range.take(24) {
-            let Some(sid) = SeqId::new(raw_sid) else {
-                continue;
-            };
-            if self
-                .reader
-                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut seq_scratch)
-                .is_err()
-                || seq_scratch == query_residues
-            {
-                continue;
-            }
-            let bio = BiophysicsSummaryDto::from_residues(&seq_scratch);
-            if bio.tm_helices > 0 || bio.gravy > 0.15 {
-                continue;
-            }
-            let (accession, desc) = meta
-                .get_header(sid)
-                .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
-            let taxon_label = meta
-                .seq_tax_id(sid)
-                .map(|tid| meta.taxon_display_label(tid))
-                .or_else(|| extract_bracket_tag(&desc, "OS="))
-                .unwrap_or_else(|| "Homolog".to_owned());
-            let pct_id_to_centroid = view.seq_entry(sid).map_or(100, |e| e.pct_id_to_centroid);
-            let sequence: String = seq_scratch
-                .iter()
-                .map(|r| char::from(r.to_ascii_upper()))
-                .collect();
-            candidates.push(OrthologBackupDto {
-                seq_id: raw_sid,
-                accession,
-                taxon_label,
-                seq_len: seq_scratch.len(),
-                pct_id_to_centroid,
-                tm_helices: bio.tm_helices,
-                gravy: bio.gravy,
-                cys_count: bio.cys_count,
-                aliphatic_index: bio.aliphatic_index,
-                sequence,
-            });
-        }
-        candidates.sort_by(|a, b| {
-            a.tm_helices
-                .cmp(&b.tm_helices)
-                .then_with(|| a.cys_count.cmp(&b.cys_count))
-                .then_with(|| a.gravy.total_cmp(&b.gravy))
-                .then_with(|| b.pct_id_to_centroid.cmp(&a.pct_id_to_centroid))
-        });
-        candidates.truncate(3);
-        candidates
-    }
-
-    fn evaluate_stage2_pairing_and_compartments(
-        &self,
-        chains: &[ChainViabilityDto],
-        paired_msa: Option<&SynthesizedPairedMsa>,
-    ) -> (String, bool, String, usize, usize) {
-        if chains.len() <= 1 {
-            return (
-                "pass".to_owned(),
-                false,
-                "Monomer target (inter-chain pairing and compartment cross-check not applicable)."
-                    .to_owned(),
-                0,
-                0,
-            );
-        }
-        let meta = self.reader.metadata();
-        let paired_species_count = paired_msa.map_or(0, |p| p.rows.len());
-        let operon_pair_count = paired_msa.map_or(0, |p| {
-            p.rows
-                .iter()
-                .filter(|row| {
-                    row.member_seq_ids.len() >= 2
-                        && row.member_seq_ids.windows(2).all(|w| {
-                            let ra = meta.accession_rank(w[0]).unwrap_or_else(|| w[0].get());
-                            let rb = meta.accession_rank(w[1]).unwrap_or_else(|| w[1].get());
-                            ra.abs_diff(rb) <= 10 || w[0].get().abs_diff(w[1].get()) <= 10
-                        })
-                })
-                .count()
-        });
-
-        let has_intracellular = chains.iter().any(|c| {
-            c.compartment_hints.iter().any(|loc| {
-                let l = loc.to_ascii_lowercase();
-                l.contains("cytoplasm") || l.contains("cytosol") || l.contains("nucleus")
-            })
-        });
-        let has_extracellular = chains.iter().any(|c| {
-            c.compartment_hints.iter().any(|loc| {
-                let l = loc.to_ascii_lowercase();
-                l.contains("secreted") || l.contains("extracellular") || l.contains("periplasm")
-            })
-        });
-
-        if has_intracellular && has_extracellular {
-            (
-                "warn".to_owned(),
-                true,
-                "Compartment mismatch across chains (intracellular cytoplasm/nucleus vs. secreted/extracellular); verify biological co-localization.".to_owned(),
-                paired_species_count,
-                operon_pair_count,
-            )
-        } else if paired_species_count == 0 {
-            (
-                "warn".to_owned(),
-                false,
-                "0 shared species found in paired MSA (pair.a3m); chains may not co-evolve in the same organism.".to_owned(),
-                0,
-                0,
-            )
-        } else {
-            (
-                "pass".to_owned(),
-                false,
-                format!(
-                    "{paired_species_count} species-paired ortholog rows ({operon_pair_count} operon-proximal pairs, rank delta <= 10)."
-                ),
-                paired_species_count,
-                operon_pair_count,
-            )
-        }
-    }
-
-    fn evaluate_stage3_cofactors(chains: &[ChainViabilityDto]) -> (String, Vec<String>) {
-        let mut all_cofactors = Vec::new();
-        for c in chains {
-            for cf in &c.cofactor_hints {
-                if !all_cofactors.contains(cf) {
-                    all_cofactors.push(cf.clone());
-                }
-            }
-        }
-        let status = if all_cofactors.iter().any(|c| !c.starts_with("EC ")) {
-            "warn".to_owned()
-        } else {
-            "pass".to_owned()
-        };
-        (status, all_cofactors)
-    }
-
-    fn evaluate_stage5_pdb_novelty(
-        num_chains: usize,
-        per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
-    ) -> (String, String, Vec<SharedPdbAssemblyDto>) {
-        if num_chains <= 1 {
-            return Self::evaluate_monomer_pdb_novelty(
-                per_chain_hits.first().map_or(&[], Vec::as_slice),
-            );
-        }
-        let mut by_stem: std::collections::BTreeMap<String, SharedPdbAssemblyDto> =
-            std::collections::BTreeMap::new();
-        for (chain_idx, hits) in per_chain_hits.iter().enumerate() {
-            for hit in hits {
-                let stem =
-                    normalize_colabfold_template_id(hit_raw_accession_source(hit), hit.chain_id);
-                if stem.len() != 4 {
-                    continue;
-                }
-                let entry = by_stem
-                    .entry(stem.to_ascii_uppercase())
-                    .or_insert_with_key(|pdb_id| SharedPdbAssemblyDto {
-                        pdb_id: pdb_id.clone(),
-                        matched_chains: Vec::new(),
-                        template_accessions: Vec::new(),
-                        max_pct_id_1d: 0,
-                        max_tm_score: 0.0,
-                    });
-                if !entry.matched_chains.contains(&chain_idx) {
-                    entry.matched_chains.push(chain_idx);
-                }
-                if !entry.template_accessions.contains(&hit.accession) {
-                    entry.template_accessions.push(hit.accession.clone());
-                }
-                entry.max_pct_id_1d = entry.max_pct_id_1d.max(hit.pct_id_1d);
-                entry.max_tm_score = entry.max_tm_score.max(hit.tm_score);
-            }
-        }
-        let mut shared: Vec<SharedPdbAssemblyDto> = by_stem
-            .into_values()
-            .filter(|a| a.matched_chains.len() >= 2)
-            .collect();
-        shared.sort_by(|a, b| {
-            b.matched_chains
-                .len()
-                .cmp(&a.matched_chains.len())
-                .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
-                .then_with(|| b.max_tm_score.total_cmp(&a.max_tm_score))
-        });
-        shared.truncate(8);
-
-        if let Some(top) = shared.first() {
-            if top.matched_chains.len() == num_chains && top.max_pct_id_1d >= 70 {
-                (
-                    "already_solved".to_owned(),
-                    format!(
-                        "Experimental PDB co-complex {} already spans all {} chains at {}% max sequence identity.",
-                        top.pdb_id, num_chains, top.max_pct_id_1d
-                    ),
-                    shared,
-                )
-            } else {
-                (
-                    "homolog_complex_known".to_owned(),
-                    format!(
-                        "{} homologous multi-chain PDB complex(es) found (top: {} spanning {}/{} chains at {}% max identity).",
-                        shared.len(),
-                        top.pdb_id,
-                        top.matched_chains.len(),
-                        num_chains,
-                        top.max_pct_id_1d
-                    ),
-                    shared,
-                )
-            }
-        } else {
-            (
-                "novel_complex".to_owned(),
-                "No shared experimental PDB assembly spans multiple query chains (novel quaternary interface candidate).".to_owned(),
-                shared,
-            )
-        }
-    }
-
-    fn evaluate_monomer_pdb_novelty(
-        hits: &[P3dStructuralSearchHitDto],
-    ) -> (String, String, Vec<SharedPdbAssemblyDto>) {
-        let mut assemblies = Vec::new();
-        for hit in hits {
-            let stem = normalize_colabfold_template_id(hit_raw_accession_source(hit), hit.chain_id);
-            if stem.len() != 4 {
-                continue;
-            }
-            let pdb_id = stem.to_ascii_uppercase();
-            if assemblies
-                .iter()
-                .any(|a: &SharedPdbAssemblyDto| a.pdb_id == pdb_id)
-            {
-                continue;
-            }
-            assemblies.push(SharedPdbAssemblyDto {
-                pdb_id,
-                matched_chains: vec![0],
-                template_accessions: vec![hit.accession.clone()],
-                max_pct_id_1d: hit.pct_id_1d,
-                max_tm_score: hit.tm_score,
-            });
-            if assemblies.len() >= 3 {
-                break;
-            }
-        }
-        if let Some(top) = assemblies.first() {
-            if top.max_pct_id_1d >= 85 {
-                (
-                    "already_solved".to_owned(),
-                    format!(
-                        "Experimental PDB structure {} already covers monomer at {}% sequence identity.",
-                        top.pdb_id, top.max_pct_id_1d
-                    ),
-                    assemblies,
-                )
-            } else {
-                (
-                    "homolog_complex_known".to_owned(),
-                    format!(
-                        "Homologous experimental PDB template {} available ({}% sequence identity).",
-                        top.pdb_id, top.max_pct_id_1d
-                    ),
-                    assemblies,
-                )
-            }
-        } else {
-            (
-                "novel_monomer".to_owned(),
-                "No close experimental PDB template found in .p3d structure vault.".to_owned(),
-                assemblies,
-            )
-        }
+        let default_q = ConstructAuditQuery::new("");
+        self.build_construct_audit_report_core(AuditCoreInput {
+            parsed_chains,
+            primary_clusters,
+            primary_bundles,
+            per_chain_hits,
+            paired_msa,
+            precomputed_paired_counts: None,
+            query: &default_q,
+            explicit_cid: None,
+        })
     }
 
     fn package_colabfold_tarball(
@@ -1709,7 +1052,7 @@ impl<S: VaultStorage> VaultService<S> {
         ColabFoldTemplateSearchSeed::SequenceOnly
     }
 
-    fn resolve_p3d_template_hits(
+    pub(super) fn resolve_p3d_template_hits(
         &self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         q_id: &str,
@@ -1902,7 +1245,7 @@ struct PendingMmcifChainSlice {
     mean_plddt: u8,
 }
 
-fn extract_bracket_tag(text: &str, key_eq: &str) -> Option<String> {
+pub(super) fn extract_bracket_tag(text: &str, key_eq: &str) -> Option<String> {
     let bracket_key = format!("[{key_eq}");
     let start = text.find(&bracket_key)? + bracket_key.len();
     let rest = &text[start..];
@@ -1911,7 +1254,7 @@ fn extract_bracket_tag(text: &str, key_eq: &str) -> Option<String> {
     (!val.is_empty()).then(|| val.to_owned())
 }
 
-fn hit_raw_accession_source(hit: &P3dStructuralSearchHitDto) -> &str {
+pub(super) fn hit_raw_accession_source(hit: &P3dStructuralSearchHitDto) -> &str {
     if hit.accession.is_empty() {
         hit.secondary_accession.as_deref().unwrap_or("")
     } else {
@@ -1929,7 +1272,9 @@ fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32 {
 /// Identifies 4-character experimental PDB stems (`template_id.len() == 4`) that appear across `>= 2` query chains
 /// in a multimer request and boosts their composite ranking score (`1.35x`) so shared quaternary complexes float
 /// to the top of each participating chain's template list (`INV-CF-QUATERNARY-EXP-5`).
-fn boost_shared_quaternary_template_hits(per_chain_hits: &mut [Vec<P3dStructuralSearchHitDto>]) {
+pub(super) fn boost_shared_quaternary_template_hits(
+    per_chain_hits: &mut [Vec<P3dStructuralSearchHitDto>],
+) {
     let mut stem_chain_mask: std::collections::HashMap<String, u64> =
         std::collections::HashMap::new();
     for (chain_idx, hits) in per_chain_hits.iter().enumerate() {

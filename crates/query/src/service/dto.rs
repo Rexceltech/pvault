@@ -9,8 +9,11 @@ pub use pvault_3d::{
     SpatialConservationSummaryDto,
 };
 pub use pvault_core::biophysics::{
-    BiophysicsSummaryDto, HostNDegronOutcomeDto, MapExcisionOutcome, NDegronAuditDto,
-    NDegronPathway, NDegronStabilityTier, evaluate_n_degron_audit,
+    BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
+    ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    ConstructPreFlightStatus, HostNDegronOutcomeDto, IsoelectricBufferAuditDto, MapExcisionOutcome,
+    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, TerminalBoundaryCapAuditDto,
+    evaluate_n_degron_audit,
 };
 use pvault_core::types::{
     DatasetProvenance, LengthBucket, MemberPos, SeqId, StructureSourceSummaryDto,

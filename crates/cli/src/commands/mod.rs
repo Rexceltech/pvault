@@ -5,8 +5,8 @@ mod ingest_inspect;
 
 pub(crate) use self::analysis::{cmd_asr, cmd_filter, cmd_lookup, cmd_msa};
 pub(crate) use self::ingest_inspect::{
-    cmd_evaluate_construct, cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_merge_3d, cmd_train_3di,
+    cmd_audit, cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect,
+    cmd_merge_3d, cmd_train_3di,
 };
 
 use crate::ProvenanceCliOpts;

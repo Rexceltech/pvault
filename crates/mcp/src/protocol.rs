@@ -773,12 +773,20 @@ pub struct EvaluateConstructParams {
     #[serde(default)]
     pub include_rescue: bool,
     #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
     pub max_active_cols: Option<usize>,
     #[serde(default)]
     pub top_k: Option<usize>,
 }
 
 impl EvaluateConstructParams {
+    /// Resolves the requested compartment expression intent (defaulting to [`pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic`]).
+    #[must_use]
+    pub fn resolve_intent(&self) -> pvault_core::biophysics::ConstructCompartmentIntent {
+        pvault_core::biophysics::ConstructCompartmentIntent::parse_str(self.intent.as_deref())
+    }
+
     /// Resolves wire parameters into a validated [`ConstructAuditMode`].
     pub fn resolve_audit_mode(&self) -> anyhow::Result<ConstructAuditMode> {
         let construct_residues: Vec<Residue> = self
@@ -1211,6 +1219,7 @@ fn schema_evaluate_construct() -> Value {
                 "where": { "type": "string", "description": "WHERE filter or @h_xxxx handle." },
                 "include_epistasis": { "type": "boolean", "description": "Include MI_APC couplings." },
                 "include_rescue": { "type": "boolean", "description": "Include PROSS/SERp/N-degron rescue." },
+                "intent": { "type": "string", "enum": ["cytosolic", "secreted", "membrane"], "description": "Compartment intent." },
                 "max_active_cols": { "type": "integer", "description": "Active columns (2..=64)." },
                 "top_k": { "type": "integer", "description": "Top pairs/mutants (1..=16)." }
             }

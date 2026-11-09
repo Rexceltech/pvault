@@ -1,11 +1,12 @@
 //! Taxonomic/operon multimer pairing (`pair.a3m`) and in-memory POSIX USTAR `.tar.gz` archive builder.
 
 use super::{
-    ChainQuery, MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_MSA_ROWS, MAX_COLABFOLD_QUERY_RESIDUES,
-    PairedMsaQuery, PairedOrthologRow, ParalogPairingStrategy, SynthesizedPairedMsa,
+    ChainQuery, DEFAULT_MAX_CLUSTERS, MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_MSA_ROWS,
+    MAX_COLABFOLD_QUERY_RESIDUES, PairedMsaQuery, PairedOrthologRow, ParalogPairingStrategy,
+    SynthesizedPairedMsa,
 };
 use crate::reader::export::VaultExportExt;
-use crate::reader::search::{HomologSearchParams, VaultSearchExt};
+use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
 use crate::reader::{CentroidProfile, MsaHeaderFormat, TransitiveQueryContext, VaultReader};
 use bytes::Bytes;
 use flate2::Compression;
@@ -338,62 +339,127 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
             },
         );
         hits.truncate(usize::from(query.max_clusters_per_chain.get()));
+        per_chain_tax_csr.push(build_chain_tax_csr_from_hits(view, meta_index, &hits, true));
+    }
+    per_chain_tax_csr
+}
 
-        let mut cluster_deltas: HashMap<ClusterId, SequenceDelta> =
-            HashMap::with_capacity(hits.len());
-        let mut pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
-        let mut fallback_pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
-        for hit in &hits {
+fn build_chain_tax_csr_from_hits(
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    meta_index: &pvault_storage::metadata::MetadataIndex,
+    hits: &[TransitiveClusterHit],
+    include_deltas: bool,
+) -> ChainTaxCsr {
+    let mut cluster_deltas: HashMap<ClusterId, SequenceDelta> = if include_deltas {
+        HashMap::with_capacity(hits.len())
+    } else {
+        HashMap::new()
+    };
+    let mut pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
+    let mut fallback_pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
+    for hit in hits {
+        if include_deltas {
             cluster_deltas
                 .entry(hit.cluster_id)
                 .or_insert_with(|| hit.query_to_centroid.clone());
-            let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+        }
+        let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+            continue;
+        };
+        let hit_qid = u16::from(hit.pct_id_to_query.max(hit.pct_id_aligned));
+        let hit_qcov = u16::from(hit.cov_query.max(1));
+        for raw_id in meta.seq_id_range() {
+            let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
-            let hit_qid = u16::from(hit.pct_id_to_query.max(hit.pct_id_aligned));
-            let hit_qcov = u16::from(hit.cov_query.max(1));
-            for raw_id in meta.seq_id_range() {
-                let Some(seq_id) = SeqId::new(raw_id) else {
-                    continue;
-                };
-                let Some(tax_id) = meta_index.species_tax_id_for_seq(seq_id) else {
-                    continue;
-                };
-                let Some(entry) = view.seq_entry(seq_id) else {
-                    continue;
-                };
-                let (mem_id, mem_cov) = if raw_id == meta.first_seq_id {
-                    (100u16, 100u16)
-                } else {
-                    (
-                        u16::from(entry.pct_id_to_centroid),
-                        u16::from(entry.cov_to_centroid),
-                    )
-                };
-                let composite_qid =
-                    u8::try_from(((hit_qid * mem_id) / 100).clamp(1, 100)).unwrap_or(100);
-                let composite_qcov =
-                    u8::try_from(((hit_qcov * mem_cov) / 100).min(100)).unwrap_or(100);
-                let acc_rank = meta_index.accession_rank(seq_id).unwrap_or(raw_id);
-                let cand = ChainTaxCandidate {
-                    seq_id,
-                    cluster_id: hit.cluster_id,
-                    pct_id: composite_qid,
-                    acc_rank,
-                };
-                if composite_qcov >= 50 {
-                    pairs.push((tax_id, cand));
-                } else if composite_qcov >= 25 {
-                    fallback_pairs.push((tax_id, cand));
-                }
+            let Some(tax_id) = meta_index.species_tax_id_for_seq(seq_id) else {
+                continue;
+            };
+            let Some(entry) = view.seq_entry(seq_id) else {
+                continue;
+            };
+            let (mem_id, mem_cov) = if raw_id == meta.first_seq_id {
+                (100u16, 100u16)
+            } else {
+                (
+                    u16::from(entry.pct_id_to_centroid),
+                    u16::from(entry.cov_to_centroid),
+                )
+            };
+            let composite_qid =
+                u8::try_from(((hit_qid * mem_id) / 100).clamp(1, 100)).unwrap_or(100);
+            let composite_qcov = u8::try_from(((hit_qcov * mem_cov) / 100).min(100)).unwrap_or(100);
+            let acc_rank = meta_index.accession_rank(seq_id).unwrap_or(raw_id);
+            let cand = ChainTaxCandidate {
+                seq_id,
+                cluster_id: hit.cluster_id,
+                pct_id: composite_qid,
+                acc_rank,
+            };
+            if composite_qcov >= 50 {
+                pairs.push((tax_id, cand));
+            } else if composite_qcov >= 25 {
+                fallback_pairs.push((tax_id, cand));
             }
         }
-        if pairs.len() < 32 && !fallback_pairs.is_empty() {
-            pairs.extend(fallback_pairs);
-        }
-        per_chain_tax_csr.push(ChainTaxCsr::from_pairs(pairs, cluster_deltas));
     }
-    per_chain_tax_csr
+    if pairs.len() < 32 && !fallback_pairs.is_empty() {
+        pairs.extend(fallback_pairs);
+    }
+    ChainTaxCsr::from_pairs(pairs, cluster_deltas)
+}
+
+#[inline]
+fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate]) -> bool {
+    tuple.len() >= 2
+        && tuple.windows(2).all(|w| {
+            w[0].acc_rank.abs_diff(w[1].acc_rank) <= 10
+                || w[0].seq_id.get().abs_diff(w[1].seq_id.get()) <= 10
+        })
+}
+
+/// Computes `(paired_species_count, operon_pair_count)` directly from pre-searched per-chain
+/// [`TransitiveClusterHit`] slices in Section 4 (`MetadataIndex`) without touching Section 5
+/// rANS blocks or allocating `.a3m` strings (`INV-AUDIT-FAST-PREFLIGHT-1`).
+pub(crate) fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    per_chain_hits: &[&[TransitiveClusterHit]],
+    strategy: ParalogPairingStrategy,
+) -> (usize, usize) {
+    let num_chains = per_chain_hits.len();
+    if !(2..=MAX_COLABFOLD_CHAINS).contains(&num_chains) {
+        return (0, 0);
+    }
+    let view = reader.index_view();
+    let meta_index = reader.metadata();
+    let mut per_chain_tax_csr = Vec::with_capacity(num_chains);
+    for hits in per_chain_hits {
+        let capped = &hits[..hits.len().min(usize::from(DEFAULT_MAX_CLUSTERS.get()))];
+        per_chain_tax_csr.push(build_chain_tax_csr_from_hits(
+            &view, meta_index, capped, false,
+        ));
+    }
+    let (winning, ambiguous) =
+        intersect_species_paralog_tuples(&per_chain_tax_csr, num_chains, strategy);
+    let cap = MAX_COLABFOLD_MSA_ROWS as usize;
+    let paired_species_count = (winning.species.len() + ambiguous.species.len()).min(cap);
+    let mut operon_pair_count = 0usize;
+    for sp in winning.species.iter().take(cap) {
+        if is_tuple_operon_proximal(winning.tuple_slice(sp.tuple_idx)) {
+            operon_pair_count += 1;
+        }
+    }
+    let rem_cap = cap.saturating_sub(winning.species.len());
+    for sp in ambiguous.species.iter().take(rem_cap) {
+        let range = ambiguous.tuple_range(sp.species_idx);
+        if range
+            .into_iter()
+            .any(|t_idx| is_tuple_operon_proximal(ambiguous.tuple_slice(t_idx)))
+        {
+            operon_pair_count += 1;
+        }
+    }
+    (paired_species_count, operon_pair_count)
 }
 
 fn intersect_species_paralog_tuples(

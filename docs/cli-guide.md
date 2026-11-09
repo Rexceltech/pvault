@@ -1,10 +1,10 @@
 # CLI Reference & Walkthrough
 
-The `pvault` binary provides **16 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `export-pdb`, `inspect`, `evaluate-construct`, `lookup`, `filter`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, and `train-3di`) for building, inspecting, searching, slicing, and serving `.pvault` and `.p3d` containers.
+The `pvault` binary provides **16 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `export-pdb`, `inspect`, `audit`, `lookup`, `filter`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, and `train-3di`) for building, inspecting, searching, slicing, and serving `.pvault` and `.p3d` containers.
 
 ---
 
-## 1. Vault Inspection (`inspect`) & Construct Fitness (`evaluate-construct`)
+## 1. Vault Inspection (`inspect`) & Unified Pre-Flight Construct Audit (`audit`)
 
 ```bash
 # Vault-wide overview (section sizes, bits/residue, provenance)
@@ -22,11 +22,13 @@ pvault inspect \
   --epistasis \
   --construct-seq "ACDEFGHIKLMNPQRSTVWY..."
 
-# Dedicated construct evaluation: rank a batch of up to 128 FASTA candidates
-# and scan a 1-indexed saturation mutagenesis window (RM-43)
-pvault evaluate-construct \
+# Unified Pre-Flight Construct Audit: evaluate wet-lab developability,
+# pre-/post-cleavage profile, pH 7.4 buffer stability, rank a batch of up to
+# 128 FASTA candidates, and scan a 1-indexed saturation mutagenesis window
+pvault audit \
   --vault pfam_seed.pvault \
   --family PF00001 \
+  --intent cytosolic \
   --batch-fasta candidates.fasta \
   --dms-window 1..32 \
   --top-k 16 \

@@ -3,6 +3,7 @@
 //! Consolidates read/query orchestration across REST (`/api/v1/*`, `/ticket/*`), MCP, and CLI
 //! behind strongly-typed, niche-optimized domain structs and closed sum types.
 
+pub mod audit;
 pub mod catalog;
 pub mod colabfold;
 pub mod discovery;
@@ -24,13 +25,15 @@ pub use crate::dsl::{
 };
 pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::PrositeScanMode;
+pub use audit::{
+    ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
+    ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDiagnosticItemDto,
+    OrthologBackupDto, SharedPdbAssemblyDto,
+};
 pub use catalog::{
     ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,
 };
-pub use colabfold::{
-    ChainViabilityDto, ColabFoldArchiveBundle, ColabFoldSynthesisOptions,
-    ComplexViabilityReportDto, OrthologBackupDto, SharedPdbAssemblyDto,
-};
+pub use colabfold::{ColabFoldArchiveBundle, ColabFoldSynthesisOptions};
 pub use discovery::{
     CrossVaultDedupSet, FederatedClusterFilterPageRequest, federated_export_filtered_fasta,
     federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
@@ -39,16 +42,19 @@ pub use discovery::{
     federated_search_homologs, federated_search_prosite,
 };
 pub use dto::{
-    ClusterInspectionDto, ConformationComparisonDto, ConformationFilter, ConservedColumnDto,
-    ConstellationBatchReportDto, ConstellationChainHitDto, ConstructRescueReportDto,
+    ChemicalDegradationSiteDto, CleavageMatureProfileDto, ClusterInspectionDto,
+    ConformationComparisonDto, ConformationFilter, ConservedColumnDto, ConstellationBatchReportDto,
+    ConstellationChainHitDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
+    ConstructDiagnosticSeverity, ConstructPreFlightStatus, ConstructRescueReportDto,
     FederatedDedupMode, Geometry3dQuery, Geometry3dReportDto, HomologClusterHitDto,
-    HomologSearchDto, HomologSortOrder, HostNDegronOutcomeDto, InspectSelector, LengthWindow,
-    MAX_CONTACT_PAIRS, MapExcisionOutcome, Measure3dTarget, MetadataFilterReport,
-    MetadataFilterSpec, MetadataFilterSummaryDto, MotifSpanDto, NDegronAuditDto, NDegronPathway,
-    NDegronStabilityTier, PrositeSampleHitDto, PrositeSearchDto, ProssRescueMutationDto,
-    ResidueContactMeasurementDto, ResidueContactQuery, ResidueEvolutionaryPrior,
-    SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto, StoredEnsemble3D, TaxonCountDto,
-    VaultOverviewDto, VaultSectionDto, evaluate_n_degron_audit,
+    HomologSearchDto, HomologSortOrder, HostNDegronOutcomeDto, InspectSelector,
+    IsoelectricBufferAuditDto, LengthWindow, MAX_CONTACT_PAIRS, MapExcisionOutcome,
+    Measure3dTarget, MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto,
+    MotifSpanDto, NDegronAuditDto, NDegronPathway, NDegronStabilityTier, PrositeSampleHitDto,
+    PrositeSearchDto, ProssRescueMutationDto, ResidueContactMeasurementDto, ResidueContactQuery,
+    ResidueEvolutionaryPrior, SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto,
+    StoredEnsemble3D, TaxonCountDto, TerminalBoundaryCapAuditDto, VaultOverviewDto,
+    VaultSectionDto, evaluate_n_degron_audit,
 };
 pub use pvault_3d::compute_spatial_conservation_hse_and_sap;
 pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};

@@ -482,12 +482,14 @@ impl BiophysicsSummaryDto {
 }
 
 pub mod composition;
+pub mod developability;
 pub mod isoelectric;
 pub mod n_degron;
 pub mod predicate;
 pub mod soa_view;
 
 pub use self::composition::*;
+pub use self::developability::*;
 pub use self::isoelectric::*;
 pub use self::n_degron::*;
 pub use self::predicate::*;

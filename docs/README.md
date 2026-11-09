@@ -9,7 +9,7 @@ Welcome to the `pvault` user and developer documentation. This directory provide
    - Preparing `.p3d` 3D Structure Vaults (`pvault ingest-3d`), zero-redecode vault merging (`pvault merge-3d`), taxonomy sidecars (`pvault ingest-taxonomy`), and `State3Di-v2` structural alphabet training (`pvault train-3di`).
    - Embedding dataset provenance and license metadata (`CC0-1.0`, `CC-BY-4.0`, etc.).
 2. [**CLI Reference & Walkthrough (`cli-guide.md`)**](cli-guide.md)
-   - Vault & cluster inspection (`inspect`) and hoisted batch/DMS construct fitness evaluation (`evaluate-construct`).
+   - Vault & cluster inspection (`inspect`) and unified pre-flight construct & DMS audit (`audit`).
    - Sub-millisecond sequence, UniProt stem, `SeqHash64`, and 1D domain-architecture lookups (`lookup`).
    - SQL-style 4-tier metadata, biophysical, and 3D structural quality filtering (`filter`).
    - Sequence homology, PROSITE/ELM motif, and `State3Di-v2` 3D structural searches (`search`).

@@ -601,6 +601,7 @@ mod tests {
                 "where",
                 "include_epistasis",
                 "include_rescue",
+                "intent",
                 "max_active_cols",
                 "top_k",
             ],

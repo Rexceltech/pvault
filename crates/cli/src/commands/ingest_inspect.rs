@@ -914,22 +914,46 @@ pub(crate) fn cmd_inspect(
     Ok(())
 }
 
-pub(crate) fn cmd_evaluate_construct(
-    args: &crate::EvaluateConstructArgs,
+pub(crate) fn cmd_audit(
+    args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let service = open_vault_service(&args.vault, explicit_p3d)?;
     let vault_label = args.vault.display().to_string();
+    let raw_fasta_or_seq = resolve_cli_audit_fasta_or_seq(args)?;
     let group = pvault_query::service::ResolvedVaultTargets::single(vault_label.clone(), service);
     let (_, service, cid) = group.resolve_construct_cluster_target(
         args.cluster_id,
         args.family.as_deref(),
-        args.construct_seq.as_deref(),
+        raw_fasta_or_seq.as_deref(),
         None,
     )?;
+
+    let effective_fasta = raw_fasta_or_seq.as_deref().unwrap_or("");
+    let audit_report = service.audit_construct(&pvault_query::service::ConstructAuditQuery {
+        fasta_or_seq: effective_fasta,
+        cluster_selector: Some(ClusterSelector::ById(cid)),
+        candidate_seqs: None,
+        intent: args.intent.into(),
+        pairing_strategy: args.pairing.into(),
+        pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
+        top_k: args.top_k.max(16),
+        include_epistasis: false,
+        include_rescue: args.include_rescue,
+        batch_construct_seqs: None,
+        dms_span_1idx: None,
+    })?;
+
     let mut val = serde_json::json!({
         "vault": vault_label,
         "cluster_id": cid.get(),
+        "status": audit_report.status,
+        "error_count": audit_report.error_count,
+        "warning_count": audit_report.warning_count,
+        "info_count": audit_report.info_count,
+        "intent": audit_report.intent,
+        "diagnostics": audit_report.diagnostics,
+        "audit": audit_report,
     });
 
     let (clade_profile, hoisted) = service.build_hoisted_epistasis_table_with_clade(
@@ -943,7 +967,7 @@ pub(crate) fn cmd_evaluate_construct(
 
     attach_cli_hoisted_suite(
         &hoisted,
-        args.construct_seq.as_deref(),
+        raw_fasta_or_seq.as_deref(),
         args.batch_fasta.as_deref(),
         args.dms_window.as_deref(),
         args.top_k.max(1),
@@ -952,7 +976,7 @@ pub(crate) fn cmd_evaluate_construct(
     )?;
 
     if args.include_rescue
-        && let Some(ref raw_seq) = args.construct_seq
+        && let Some(ref raw_seq) = raw_fasta_or_seq
     {
         let res = pvault_core::epistasis::extract_construct_residues_clean(raw_seq);
         if !res.is_empty() {
@@ -973,8 +997,19 @@ pub(crate) fn cmd_evaluate_construct(
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
     }
-    print_evaluate_construct_text(args, cid, &val);
+    print_audit_construct_text(args, cid, &val);
     Ok(())
+}
+
+fn resolve_cli_audit_fasta_or_seq(args: &crate::AuditArgs) -> anyhow::Result<Option<String>> {
+    if let Some(ref fasta_arg) = args.fasta {
+        let candidate_path = std::path::Path::new(fasta_arg);
+        if candidate_path.is_file() {
+            return Ok(Some(std::fs::read_to_string(candidate_path)?));
+        }
+        return Ok(Some(fasta_arg.clone()));
+    }
+    Ok(args.construct_seq.clone())
 }
 
 fn attach_cli_hoisted_suite(
@@ -1045,16 +1080,41 @@ fn attach_cli_hoisted_suite(
     Ok(())
 }
 
-fn print_evaluate_construct_text(
-    args: &crate::EvaluateConstructArgs,
-    cid: ClusterId,
-    val: &serde_json::Value,
-) {
+fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &serde_json::Value) {
+    let status = val["status"]
+        .as_str()
+        .unwrap_or("pass")
+        .to_ascii_uppercase();
+    let err_cnt = val["error_count"].as_u64().unwrap_or(0);
+    let warn_cnt = val["warning_count"].as_u64().unwrap_or(0);
+    let info_cnt = val["info_count"].as_u64().unwrap_or(0);
     println!(
-        "Hoisted Construct & DMS Evaluation (Cluster {} in {}):",
+        "Pre-Flight Construct Audit (Cluster {} in {}): {} [errors={}, warnings={}, info={}]",
         cid.get(),
-        args.vault.display()
+        args.vault.display(),
+        status,
+        err_cnt,
+        warn_cnt,
+        info_cnt,
     );
+    if let Some(diags) = val.get("diagnostics").and_then(serde_json::Value::as_array)
+        && !diags.is_empty()
+    {
+        println!("  Pre-Flight Diagnostics ({}):", diags.len());
+        for d in diags {
+            let sev = d["severity"]
+                .as_str()
+                .unwrap_or("info")
+                .to_ascii_uppercase();
+            let cat = d["category"].as_str().unwrap_or("sequence");
+            let code = d["code"].as_str().unwrap_or("-");
+            let msg = d["message"].as_str().unwrap_or("-");
+            println!("    [{sev:<7}] ({cat:<9}) {code}: {msg}");
+            if let Some(rem) = d["remediation"].as_str() {
+                println!("              Remediation: {rem}");
+            }
+        }
+    }
     if let Some(fit) = val.get("construct_fitness") {
         println!("  Single Construct Fitness: {fit}");
     }
@@ -1088,45 +1148,49 @@ fn print_evaluate_construct_text(
         }
     }
     if let Some(dms) = val.get("dms_window") {
-        println!(
-            "  Windowed In-Silico DMS [{}..={}]: mutable_cols={}, locked_cols={} (mask={})",
-            dms["col_start"].as_u64().unwrap_or(0),
-            dms["col_end"].as_u64().unwrap_or(0),
-            dms["mutable_columns_count"].as_u64().unwrap_or(0),
-            dms["locked_columns_count"].as_u64().unwrap_or(0),
-            dms["locked_columns_hex"].as_str().unwrap_or("0x0"),
-        );
-        if let Some(singles) = dms["top_single_mutants"].as_array() {
-            println!("    Top Single Mutants ({}):", singles.len());
-            for m in singles.iter().take(args.top_k.max(1)) {
-                println!(
-                    "      #{:<2} {:<8} score={:+.3} (indep={:+.3}, epistatic={:+.3}, locked={})",
-                    m["rank"].as_u64().unwrap_or(0),
-                    m["mutation_code"].as_str().unwrap_or("-"),
-                    m["composite_score"].as_f64().unwrap_or(0.0),
-                    m["delta_log_odds"].as_f64().unwrap_or(0.0),
-                    m["epistatic_penalty"].as_f64().unwrap_or(0.0),
-                    m["ultraconserved"].as_bool().unwrap_or(false),
-                );
-            }
-        }
-        if let Some(doubles) = dms["top_double_mutants"].as_array() {
-            println!("    Top Synergistic Double Mutants ({}):", doubles.len());
-            for m in doubles.iter().take(args.top_k.max(1)) {
-                println!(
-                    "      #{:<2} {:<16} score={:+.3} (indep={:+.3}, synergy={:+.3}, mi_apc={:.3})",
-                    m["rank"].as_u64().unwrap_or(0),
-                    m["mutation_code"].as_str().unwrap_or("-"),
-                    m["composite_score"].as_f64().unwrap_or(0.0),
-                    m["delta_log_odds"].as_f64().unwrap_or(0.0),
-                    m["epistatic_synergy"].as_f64().unwrap_or(0.0),
-                    m["mutual_info_apc_bits"].as_f64().unwrap_or(0.0),
-                );
-            }
-        }
+        print_dms_window_text(args.top_k.max(1), dms);
     }
     if let Some(rescue) = val.get("construct_rescue") {
         print_construct_rescue_text(rescue);
+    }
+}
+
+fn print_dms_window_text(top_k: usize, dms: &serde_json::Value) {
+    println!(
+        "  Windowed In-Silico DMS [{}..={}]: mutable_cols={}, locked_cols={} (mask={})",
+        dms["col_start"].as_u64().unwrap_or(0),
+        dms["col_end"].as_u64().unwrap_or(0),
+        dms["mutable_columns_count"].as_u64().unwrap_or(0),
+        dms["locked_columns_count"].as_u64().unwrap_or(0),
+        dms["locked_columns_hex"].as_str().unwrap_or("0x0"),
+    );
+    if let Some(singles) = dms["top_single_mutants"].as_array() {
+        println!("    Top Single Mutants ({}):", singles.len());
+        for m in singles.iter().take(top_k) {
+            println!(
+                "      #{:<2} {:<8} score={:+.3} (indep={:+.3}, epistatic={:+.3}, locked={})",
+                m["rank"].as_u64().unwrap_or(0),
+                m["mutation_code"].as_str().unwrap_or("-"),
+                m["composite_score"].as_f64().unwrap_or(0.0),
+                m["delta_log_odds"].as_f64().unwrap_or(0.0),
+                m["epistatic_penalty"].as_f64().unwrap_or(0.0),
+                m["ultraconserved"].as_bool().unwrap_or(false),
+            );
+        }
+    }
+    if let Some(doubles) = dms["top_double_mutants"].as_array() {
+        println!("    Top Synergistic Double Mutants ({}):", doubles.len());
+        for m in doubles.iter().take(top_k) {
+            println!(
+                "      #{:<2} {:<16} score={:+.3} (indep={:+.3}, synergy={:+.3}, mi_apc={:.3})",
+                m["rank"].as_u64().unwrap_or(0),
+                m["mutation_code"].as_str().unwrap_or("-"),
+                m["composite_score"].as_f64().unwrap_or(0.0),
+                m["delta_log_odds"].as_f64().unwrap_or(0.0),
+                m["epistatic_synergy"].as_f64().unwrap_or(0.0),
+                m["mutual_info_apc_bits"].as_f64().unwrap_or(0.0),
+            );
+        }
     }
 }
 

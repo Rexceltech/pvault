@@ -5,10 +5,11 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_evaluate_construct, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d,
-    cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_train_3di,
+    cmd_asr, cmd_audit, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
+    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
+use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
 use pvault_ingest::a3m_ingest::IngestFormat;
 use pvault_query::colabfold::ParalogPairingStrategy;
@@ -234,6 +235,27 @@ impl From<CliPairingStrategy> for ParalogPairingStrategy {
             CliPairingStrategy::Operon => Self::OperonProximity {
                 max_rank_delta: NonZeroU32::new(50).unwrap_or(NonZeroU32::MIN),
             },
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliCompartmentIntent {
+    #[default]
+    #[value(name = "cytosolic", alias = "cytoplasm", alias = "intracellular")]
+    Cytosolic,
+    #[value(name = "secreted", alias = "extracellular", alias = "periplasmic")]
+    Secreted,
+    #[value(name = "membrane", alias = "transmembrane")]
+    Membrane,
+}
+
+impl From<CliCompartmentIntent> for ConstructCompartmentIntent {
+    fn from(c: CliCompartmentIntent) -> Self {
+        match c {
+            CliCompartmentIntent::Cytosolic => Self::Cytosolic,
+            CliCompartmentIntent::Secreted => Self::Secreted,
+            CliCompartmentIntent::Membrane => Self::Membrane,
         }
     }
 }
@@ -470,19 +492,28 @@ pub(crate) struct InspectArgs {
 }
 
 #[derive(Args, Debug)]
-pub(crate) struct EvaluateConstructArgs {
+pub(crate) struct AuditArgs {
     /// Path to the `.pvault` file
     #[arg(short, long)]
     pub(crate) vault: PathBuf,
-    /// Optional 0-based Cluster ID (`0..total_clusters`; auto-discovered when `--construct-seq` is provided)
+    /// Optional 0-based Cluster ID (`0..total_clusters`; auto-discovered when `--construct-seq` or `--fasta` is provided)
     #[arg(short, long, conflicts_with = "family")]
     pub(crate) cluster_id: Option<u32>,
     /// Optional Pfam family accession (`PF00001` or versioned `PF00001.25`)
     #[arg(short, long, conflicts_with = "cluster_id")]
     pub(crate) family: Option<String>,
-    /// Optional single candidate construct sequence for violation & `Delta E` fitness evaluation
+    /// Optional candidate construct sequence or inline FASTA (`>chainA\nACDEF...`)
     #[arg(long)]
     pub(crate) construct_seq: Option<String>,
+    /// Optional multi-chain FASTA file path or inline FASTA string for construct audit
+    #[arg(long)]
+    pub(crate) fasta: Option<String>,
+    /// Expression compartment intent (`cytosolic`, `secreted`, or `membrane`)
+    #[arg(long, value_enum, ignore_case = true, default_value_t = CliCompartmentIntent::Cytosolic)]
+    pub(crate) intent: CliCompartmentIntent,
+    /// Taxonomic paralog pairing strategy for multi-chain constructs (`greedy` or `operon`)
+    #[arg(long, value_enum, ignore_case = true, default_value_t = CliPairingStrategy::Greedy)]
+    pub(crate) pairing: CliPairingStrategy,
     /// Optional FASTA file of up to 128 candidate constructs for hoisted leaderboard ranking (`RM-43`)
     #[arg(long)]
     pub(crate) batch_fasta: Option<PathBuf>,
@@ -495,7 +526,7 @@ pub(crate) struct EvaluateConstructArgs {
     /// Include wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN, `E18` `SERp`, `E19` N-Degron & `MAP`)
     #[arg(long)]
     pub(crate) include_rescue: bool,
-    /// Optional output path to write the full JSON construct & DMS landscape report
+    /// Optional output path to write the full JSON construct audit & DMS landscape report
     #[arg(short, long)]
     pub(crate) output: Option<PathBuf>,
     /// Emit structured JSON output
@@ -815,9 +846,8 @@ enum Commands {
     /// Inspect a `.pvault` database or a specific cluster / Pfam family (with optional epistasis & construct fitness)
     #[command(visible_alias = "info")]
     Inspect(InspectArgs),
-    /// Evaluate single or batch construct sequences (`--batch-fasta`) and/or windowed in-silico DMS (`--dms-window`) via hoisted epistasis (`RM-43`)
-    #[command(name = "evaluate-construct", visible_alias = "evaluate_construct")]
-    EvaluateConstruct(EvaluateConstructArgs),
+    /// Unified pre-flight construct & wet-lab developability audit (`RM-105`), hoisted batch leaderboard (`--batch-fasta`), and windowed in-silico DMS (`--dms-window`)
+    Audit(AuditArgs),
     /// Sub-millisecond sequence, stem, exact sequence hash, or 1D domain architecture retrieval
     Lookup(LookupArgs),
     /// Filter sequences by taxonomy, species mnemonic, family, length, or `.p3d` 3D structural quality
@@ -871,7 +901,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
         Commands::ExportPdb(ref args) => cmd_export_pdb(args, explicit_p3d, args.state),
         Commands::Inspect(ref args) => cmd_inspect(args, explicit_p3d),
-        Commands::EvaluateConstruct(ref args) => cmd_evaluate_construct(args, explicit_p3d),
+        Commands::Audit(ref args) => cmd_audit(args, explicit_p3d),
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
         Commands::Filter(ref args) => cmd_filter(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
@@ -969,13 +999,15 @@ mod tests {
         .unwrap();
         assert!(matches!(cli_export_pdb.command, Commands::ExportPdb(_)));
 
-        let cli_eval_construct = Cli::try_parse_from([
+        let cli_audit = Cli::try_parse_from([
             "pvault",
-            "evaluate-construct",
+            "audit",
             "--vault",
             "test.pvault",
             "--cluster-id",
             "0",
+            "--intent",
+            "secreted",
             "--batch-fasta",
             "candidates.fasta",
             "--dms-window",
@@ -983,10 +1015,7 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(matches!(
-            cli_eval_construct.command,
-            Commands::EvaluateConstruct(_)
-        ));
+        assert!(matches!(cli_audit.command, Commands::Audit(_)));
     }
 
     #[test]

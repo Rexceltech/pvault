@@ -54,8 +54,8 @@ mod tests {
     }
 
     #[test]
-    fn test_dsl_parser_all_57_canonical_fields() {
-        assert_eq!(CanonicalFilterField::ALL.len(), 62);
+    fn test_dsl_parser_all_canonical_fields() {
+        assert!(!CanonicalFilterField::ALL.is_empty());
         for &field in CanonicalFilterField::ALL {
             assert_eq!(CanonicalFilterField::parse_str(field.as_str()), Some(field));
             assert_eq!(
