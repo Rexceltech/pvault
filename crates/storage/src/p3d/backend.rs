@@ -185,6 +185,32 @@ impl LocalP3dMmapStorage {
             );
         }
     }
+
+    /// Returns the filesystem path of the companion `<stem>.p3d.pack` cold conformation arena.
+    #[inline]
+    #[must_use]
+    pub fn pack_file_path(&self) -> std::path::PathBuf {
+        p3d_pack_companion_path(&self.index_path)
+    }
+
+    /// Advises the OS kernel on the access pattern for the companion `<stem>.p3d.pack` `Mmap`
+    /// (`AccessPatternHint::Sequential` during `merge-3d` streaming or `AccessPatternHint::RestoreRandom`).
+    #[inline]
+    pub fn advise_pack_access(&self, hint: AccessPatternHint) {
+        MmapSliceOwner::advise_access_pattern_interior_page_safe(
+            &self.pack_mmap,
+            0,
+            self.pack_mmap.len(),
+            hint,
+        );
+    }
+
+    /// Evicts page-aligned interior pages within `[abs_start..abs_end)` of the companion `<stem>.p3d.pack`
+    /// `Mmap` via `MADV_DONTNEED` after sequential streaming windows (`INV-P3D-SEQUENTIAL-PACK-IO`).
+    #[inline]
+    pub fn advise_pack_dontneed(&self, abs_start: usize, abs_end: usize) {
+        MmapSliceOwner::advise_dontneed_interior_page_safe(&self.pack_mmap, abs_start, abs_end);
+    }
 }
 
 #[expect(

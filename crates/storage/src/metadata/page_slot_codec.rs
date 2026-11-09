@@ -52,6 +52,24 @@ pub(super) fn encode_page_slot_parts(norm_desc: &[u8], buf: &mut Vec<u8>) {
 pub fn decode_page_slot_with<'a, R, FSp, F>(
     page_bytes: &'a [u8],
     target_slot: usize,
+    sp_lookup: FSp,
+    f: F,
+) -> anyhow::Result<R>
+where
+    FSp: Fn(usize) -> Option<&'a str>,
+    F: FnOnce(&str, &str) -> R,
+{
+    let mut cursor = (0u16, 0u32);
+    decode_page_slot_from_cursor_with(page_bytes, target_slot, &mut cursor, sp_lookup, f)
+}
+
+/// Decodes prose-only slots up to `target_slot` from a decompressed binary page buffer, resuming
+/// in $O(1)$ from `cursor = (next_slot, next_byte_offset)` when `target_slot >= next_slot`
+/// (`INV-P3D-SEQUENTIAL-PACK-IO`).
+pub fn decode_page_slot_from_cursor_with<'a, R, FSp, F>(
+    page_bytes: &'a [u8],
+    target_slot: usize,
+    cursor: &mut (u16, u32),
     _sp_lookup: FSp,
     f: F,
 ) -> anyhow::Result<R>
@@ -59,8 +77,13 @@ where
     FSp: Fn(usize) -> Option<&'a str>,
     F: FnOnce(&str, &str) -> R,
 {
-    let mut cur = 0usize;
-    for slot in 0..=target_slot {
+    let (start_slot, mut cur) =
+        if usize::from(cursor.0) <= target_slot && (cursor.1 as usize) <= page_bytes.len() {
+            (usize::from(cursor.0), cursor.1 as usize)
+        } else {
+            (0usize, 0usize)
+        };
+    for slot in start_slot..=target_slot {
         let Some(&tag) = page_bytes.get(cur) else {
             anyhow::bail!("Truncated prose header page at slot {slot}");
         };
@@ -84,6 +107,10 @@ where
             .ok_or_else(|| anyhow::anyhow!("Truncated prose description at slot {slot}"))?;
         cur = end;
         if slot == target_slot {
+            *cursor = (
+                u16::try_from(target_slot.saturating_add(1)).unwrap_or(u16::MAX),
+                u32::try_from(cur).unwrap_or(u32::MAX),
+            );
             let raw_desc_str = std::str::from_utf8(desc_slice)?;
             return Ok(f("", raw_desc_str));
         }

@@ -22,4 +22,6 @@ pub use self::reader::{
     P3dPackedResidueTable, P3dResidueSlice, StructureVaultReader, evaluate_3d_geometry_report,
     evaluate_3d_geometry_report_with_entropy,
 };
-pub use self::writer::{PreparedP3dChain, StructureVaultWriter, align_up_u64};
+pub use self::writer::{
+    PreEncodedConformationFrame, PreparedP3dChain, StructureVaultWriter, align_up_u64,
+};

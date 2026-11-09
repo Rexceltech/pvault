@@ -19,7 +19,8 @@ use crate::metadata::csr::{cmp_ascii_case_insensitive, family_stem};
 use crate::metadata::io::{read_pod_span, read_span, read_span_u64, read_u32};
 use crate::metadata::page_builder::{
     REP_ID_EXACT_SENTINEL_BYTE, REP_ID_STRIPPED_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE,
-    TAX_ORGANISM_SENTINEL_BYTE, decode_page_slot_with, expand_normalized_description_into,
+    TAX_ORGANISM_SENTINEL_BYTE, decode_page_slot_from_cursor_with,
+    expand_normalized_description_into,
 };
 use crate::metadata::{
     AsciiFenceKey64, BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec,
@@ -330,8 +331,26 @@ pub struct MetadataMadviseSpans {
 
 static NEXT_METADATA_INDEX_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
+struct TlsHeaderPageCache {
+    instance_id: u64,
+    page_idx: u32,
+    cursor: (u16, u32),
+    buf: Vec<u8>,
+}
+
+impl TlsHeaderPageCache {
+    const fn new() -> Self {
+        Self {
+            instance_id: 0,
+            page_idx: u32::MAX,
+            cursor: (0, 0),
+            buf: Vec::new(),
+        }
+    }
+}
+
 thread_local! {
-    static TLS_DECOMPRESSED_HEADER_PAGE: RefCell<(u64, u32, Vec<u8>)> = const { RefCell::new((0, u32::MAX, Vec::new())) };
+    static TLS_DECOMPRESSED_HEADER_PAGE: RefCell<TlsHeaderPageCache> = const { RefCell::new(TlsHeaderPageCache::new()) };
 }
 
 /// Closed domain sum type representing the backing source for external cold 128-sequence
@@ -366,6 +385,18 @@ impl ColdPayloadSource {
             && offset.saturating_add(len) <= mmap.len()
         {
             let _ = mmap.advise_range(memmap2::Advice::WillNeed, offset, len);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn advise_access_pattern(&self, hint: crate::backend::AccessPatternHint) {
+        if let Self::MappedPvpackMmap { mmap, .. } = self {
+            crate::backend::MmapSliceOwner::advise_access_pattern_interior_page_safe(
+                mmap,
+                0,
+                mmap.len(),
+                hint,
+            );
         }
     }
 }
@@ -1414,28 +1445,39 @@ impl MetadataIndex {
 
         TLS_DECOMPRESSED_HEADER_PAGE.with(|cell| {
             let mut guard = cell.borrow_mut();
-            if inst_id != 0 && guard.0 == inst_id && guard.1 == page_idx_u32 {
-                return decode_page_slot_with(
-                    &guard.2,
+            let cache = &mut *guard;
+            if inst_id != 0 && cache.instance_id == inst_id && cache.page_idx == page_idx_u32 {
+                return decode_page_slot_from_cursor_with(
+                    &cache.buf,
                     line_idx,
+                    &mut cache.cursor,
                     |i| self.data.species_dict.get(raw_all, i),
                     f,
                 );
             }
 
-            guard.0 = 0;
-            if !self.decompress_header_page_into(page_idx, &mut guard.2)? {
+            cache.instance_id = 0;
+            cache.cursor = (0, 0);
+            if !self.decompress_header_page_into(page_idx, &mut cache.buf)? {
                 return Ok(f("", ""));
             }
-            guard.0 = inst_id;
-            guard.1 = page_idx_u32;
-            decode_page_slot_with(
-                &guard.2,
+            cache.instance_id = inst_id;
+            cache.page_idx = page_idx_u32;
+            decode_page_slot_from_cursor_with(
+                &cache.buf,
                 line_idx,
+                &mut cache.cursor,
                 |i| self.data.species_dict.get(raw_all, i),
                 f,
             )
         })
+    }
+
+    /// Advises the OS kernel on the access pattern for the backing `.pvpack` cold header pack
+    /// (`AccessPatternHint::Sequential` during bulk streaming or `AccessPatternHint::RestoreRandom` on drop).
+    #[inline]
+    pub fn advise_cold_pack_access(&self, hint: crate::backend::AccessPatternHint) {
+        self.data.cold_payload_source.advise_access_pattern(hint);
     }
 
     #[inline]

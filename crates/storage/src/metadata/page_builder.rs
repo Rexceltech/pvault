@@ -27,8 +27,8 @@ pub(crate) use crate::metadata::page_slot_codec::resolve_tax_canonical_match;
 pub use crate::metadata::page_slot_codec::{
     REP_ID_EXACT_SENTINEL_BYTE, REP_ID_EXACT_SENTINEL_STR, REP_ID_STRIPPED_SENTINEL_BYTE,
     REP_ID_STRIPPED_SENTINEL_STR, TAX_N1_ORGANISM_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_STR,
-    TAX_ORGANISM_SENTINEL_BYTE, TAX_ORGANISM_SENTINEL_STR, decode_page_slot_with,
-    expand_normalized_description,
+    TAX_ORGANISM_SENTINEL_BYTE, TAX_ORGANISM_SENTINEL_STR, decode_page_slot_from_cursor_with,
+    decode_page_slot_with, expand_normalized_description,
 };
 use crate::metadata::page_slot_codec::{
     append_pre_decomposed_description, append_resolved_description, encode_page_slot_parts,

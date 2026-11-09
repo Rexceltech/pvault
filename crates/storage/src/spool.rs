@@ -876,6 +876,76 @@ impl ColdPackSink {
         }
     }
 
+    /// Splices `expected_payload_bytes` starting at offset `64` from an existing `.p3d.pack` file
+    /// directly into this cold pack sink using kernel `copy_file_range(2)` (`std::io::copy` from
+    /// `&File` to `&File`), reusing `precomputed_payload_crc` without touching or re-hashing
+    /// conformation bytes in userspace (`INV-P3D-SEQUENTIAL-PACK-IO`).
+    pub fn splice_existing_pack_payload(
+        &mut self,
+        src_pack_path: &Path,
+        expected_payload_bytes: u64,
+        precomputed_payload_crc: u32,
+        spool_dir: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.current_offset() == 64,
+            "splice_existing_pack_payload requires an empty ColdPackSink at offset 64"
+        );
+        let mut src_file = File::open(src_pack_path)?;
+        let src_len = src_file.metadata()?.len();
+        anyhow::ensure!(
+            src_len >= 64u64.saturating_add(expected_payload_bytes),
+            "Source pack {} too short ({src_len} B) for {expected_payload_bytes} B payload",
+            src_pack_path.display()
+        );
+        src_file.seek(std::io::SeekFrom::Start(64))?;
+
+        let Some(dir) = spool_dir else {
+            let mut buf = vec![0u8; 64];
+            buf.reserve(usize::try_from(expected_payload_bytes)?);
+            let copied =
+                std::io::copy(&mut (&mut src_file).take(expected_payload_bytes), &mut buf)?;
+            anyhow::ensure!(
+                copied == expected_payload_bytes,
+                "Short pack payload copy: expected {expected_payload_bytes}, copied {copied}"
+            );
+            self.backend = ColdPackBackend::InMemory {
+                buf,
+                crc32c: precomputed_payload_crc,
+            };
+            return Ok(());
+        };
+
+        let mut spool = CrcSpool::create(dir)?;
+        spool.writer_mut().write_all(&[0u8; 64])?;
+        spool.writer_mut().flush()?;
+        {
+            let inner = spool.writer_mut().get_mut();
+            let src_ref: &File = &src_file;
+            let mut spliced = 0u64;
+            while spliced < expected_payload_bytes {
+                let win = (expected_payload_bytes - spliced).min(DEFAULT_SPOOL_EVICT_WINDOW_BYTES);
+                let copied = std::io::copy(&mut src_ref.take(win), &mut inner.file)?;
+                if copied == 0 {
+                    anyhow::bail!(
+                        "Short kernel pack splice from {}: expected {expected_payload_bytes}, copied {spliced}",
+                        src_pack_path.display()
+                    );
+                }
+                advise_dontneed_range(src_ref, 64 + spliced, copied);
+                spliced += copied;
+                inner.evictor.on_write(&inner.file, 64 + spliced);
+            }
+            inner.byte_len = 64 + expected_payload_bytes;
+            inner.crc32c = precomputed_payload_crc;
+        }
+        self.backend = ColdPackBackend::Spooled {
+            spool,
+            logical_len: 64 + expected_payload_bytes,
+        };
+        Ok(())
+    }
+
     /// Stamps [`RawPvpackHeader`] at offset `0` and [`RawPvpackFooter`] at `payload_total_bytes`,
     /// synchronizes the file, and materializes `pack_path` atomically.
     pub fn finalize_to_path(

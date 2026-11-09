@@ -503,6 +503,32 @@ impl MmapSliceOwner {
         #[cfg(not(target_os = "linux"))]
         let _ = (mmap, offset, len);
     }
+
+    /// Evicts page-aligned interior pages within `[abs_start..abs_end)` of a read-only `Mmap`
+    /// via `MADV_DONTNEED` (`INV-P3D-SEQUENTIAL-PACK-IO`).
+    #[inline]
+    pub(crate) fn advise_dontneed_interior_page_safe(
+        mmap: &Mmap,
+        abs_start: usize,
+        abs_end: usize,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some((page_start, page_len)) =
+            Self::page_safe_interior_range(abs_start, abs_end.min(mmap.len()))
+            && page_start.saturating_add(page_len) <= mmap.len()
+        {
+            let ptr = (mmap.as_ptr() as usize + page_start) as *mut core::ffi::c_void;
+            #[expect(
+                unsafe_code,
+                reason = "MADV_DONTNEED over read-only file-backed Mmap simply drops clean page-cache PTEs; subsequent accesses re-fault from the backing file"
+            )]
+            // SAFETY: `mmap` is a read-only file-backed `Mmap` (`MAP_PRIVATE` / `PROT_READ`),
+            // and `page_start..page_start + page_len` is 4 KiB page-aligned within `mmap`.
+            let _ = unsafe { rustix::mm::madvise(ptr, page_len, rustix::mm::Advice::DontNeed) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (mmap, abs_start, abs_end);
+    }
 }
 
 impl AsRef<[u8]> for MmapSliceOwner {

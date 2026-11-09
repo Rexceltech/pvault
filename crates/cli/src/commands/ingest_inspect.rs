@@ -352,6 +352,12 @@ fn refresh_sibling_p3d_join_sidecars(p3d_output_path: &std::path::Path) {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
+    let is_shared_structures_output = p3d_output_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("structures.p3d") || n.eq_ignore_ascii_case("structures_new.p3d")
+        });
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
@@ -367,8 +373,9 @@ fn refresh_sibling_p3d_join_sidecars(p3d_output_path: &std::path::Path) {
             .and_then(|s| s.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pvault"))
             && p.is_file()
-            && pvault_storage::p3d::resolve_companion_p3d_path(&p, None)
+            && (pvault_storage::p3d::resolve_companion_p3d_path(&p, None)
                 .is_some_and(|comp| comp == p3d_output_path)
+                || (is_shared_structures_output && !p.with_extension("p3d").is_file()))
         {
             prewarm_companion_p3d_join_for_vault(&p, Some(p3d_output_path));
         }
