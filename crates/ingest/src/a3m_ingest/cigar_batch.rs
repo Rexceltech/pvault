@@ -325,7 +325,7 @@ impl DirectFfindexCorpus {
         let start = span.offset();
         let end = start.checked_add(span.byte_len())?;
         let raw = mmap.get(start..end)?;
-        std::str::from_utf8(trim_ffindex_record_bytes(raw)).ok()
+        simdutf8::basic::from_utf8(trim_ffindex_record_bytes(raw)).ok()
     }
 }
 
@@ -1748,13 +1748,73 @@ impl AlnClusterStream {
     }
 }
 
+#[inline]
+fn next_tab_field<'a>(rem: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if rem.is_empty() {
+        return None;
+    }
+    if let Some(pos) = memchr::memchr(b'\t', rem) {
+        let field = &(*rem)[..pos];
+        *rem = &(*rem)[pos + 1..];
+        Some(field)
+    } else {
+        let field = *rem;
+        *rem = &[];
+        Some(field)
+    }
+}
+
+struct ParsedTabCigarRow<'a> {
+    cid: MemberSeqId,
+    mid: MemberSeqId,
+    q_start: u16,
+    t_start: u16,
+    t_end: u16,
+    cigar_raw: &'a [u8],
+}
+
+#[inline]
+fn parse_tab_cigar_row(trimmed: &[u8]) -> Option<ParsedTabCigarRow<'_>> {
+    let mut rem_cols = trimmed;
+    let cid_s = next_tab_field(&mut rem_cols)?;
+    let mid_s = next_tab_field(&mut rem_cols)?;
+    let _score = next_tab_field(&mut rem_cols);
+    let _seq_id = next_tab_field(&mut rem_cols);
+    let _eval = next_tab_field(&mut rem_cols);
+    let qs_s = next_tab_field(&mut rem_cols)?;
+    let _qe_s = next_tab_field(&mut rem_cols);
+    let _ql_s = next_tab_field(&mut rem_cols);
+    let ts_s = next_tab_field(&mut rem_cols)?;
+    let te_s = next_tab_field(&mut rem_cols)?;
+    let _tl_s = next_tab_field(&mut rem_cols);
+    let cigar_raw = next_tab_field(&mut rem_cols)?;
+    Some(ParsedTabCigarRow {
+        cid: MemberSeqId(parse_ascii_u32(cid_s)?),
+        mid: MemberSeqId(parse_ascii_u32(mid_s)?),
+        q_start: parse_ascii_u16(qs_s)?,
+        t_start: parse_ascii_u16(ts_s)?,
+        t_end: parse_ascii_u16(te_s)?,
+        cigar_raw,
+    })
+}
+
 fn read_next_ffindex_cigar_batch(
     ff: &mut FfindexRecordStream,
     batch: &mut CigarClusterBatch,
 ) -> anyhow::Result<bool> {
     while let Some((_profile_id, payload)) = ff.next_record()? {
         let mut cluster_cid: Option<MemberSeqId> = None;
-        for raw_line in payload.split(|&b| b == b'\n') {
+        let mut rem_payload = payload;
+        while !rem_payload.is_empty() {
+            let raw_line = if let Some(nl) = memchr::memchr(b'\n', rem_payload) {
+                let line = &rem_payload[..nl];
+                rem_payload = &rem_payload[nl + 1..];
+                line
+            } else {
+                let line = rem_payload;
+                rem_payload = &[];
+                line
+            };
             let trimmed = trim_ascii_slice(raw_line);
             if trimmed.is_empty() {
                 continue;
@@ -1846,34 +1906,17 @@ pub(crate) fn read_next_cigar_batch<R: BufRead + ?Sized>(
         if trimmed.is_empty() {
             continue;
         }
-        let mut cols = trimmed.split(|&b| b == b'\t');
-        let Some(cid_s) = cols.next() else { continue };
-        let Some(mid_s) = cols.next() else { continue };
-        let _score = cols.next();
-        let _seq_id = cols.next();
-        let _eval = cols.next();
-        let Some(qs_s) = cols.next() else { continue };
-        let _qe_s = cols.next();
-        let _ql_s = cols.next();
-        let Some(ts_s) = cols.next() else { continue };
-        let Some(te_s) = cols.next() else { continue };
-        let _tl_s = cols.next();
-        let Some(cigar_raw) = cols.next() else {
+        let Some(ParsedTabCigarRow {
+            cid,
+            mid,
+            q_start,
+            t_start,
+            t_end,
+            cigar_raw,
+        }) = parse_tab_cigar_row(trimmed)
+        else {
             continue;
         };
-
-        let (Some(cid_u32), Some(mid_u32), Some(q_start), Some(t_start), Some(t_end)) = (
-            parse_ascii_u32(cid_s),
-            parse_ascii_u32(mid_s),
-            parse_ascii_u16(qs_s),
-            parse_ascii_u16(ts_s),
-            parse_ascii_u16(te_s),
-        ) else {
-            continue;
-        };
-
-        let cid = MemberSeqId(cid_u32);
-        let mid = MemberSeqId(mid_u32);
 
         if *cur_cid != Some(cid)
             && let Some(prev_cid) = cur_cid.replace(cid)
