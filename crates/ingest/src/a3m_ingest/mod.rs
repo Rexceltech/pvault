@@ -739,13 +739,14 @@ fn extract_repid_mnemonic_tax_id(description: &str) -> Option<TaxId> {
         return None;
     }
     let mut i = 5usize;
-    while i < bytes.len() {
-        if bytes[i] == b'=' && &bytes[i - 5..i] == b"RepID" {
-            let after = &description[i + 1..];
+    while let Some(rel) = memchr::memchr(b'=', &bytes[i..]) {
+        let pos = i + rel;
+        if &bytes[pos - 5..pos] == b"RepID" {
+            let after = &description[pos + 1..];
             let token = after.split_whitespace().next()?;
             return extract_uniprot_mnemonic_tax_id(token);
         }
-        i += 1;
+        i = pos + 1;
     }
     None
 }

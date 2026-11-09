@@ -346,11 +346,11 @@ fn parse_tar_octal(field: &[u8]) -> anyhow::Result<u64> {
 }
 
 fn parse_ustar_path(header: &[u8; TAR_BLOCK_BYTES]) -> String {
-    let name_end = header[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+    let name_end = memchr::memchr(0, &header[0..100]).unwrap_or(100);
     let name = String::from_utf8_lossy(&header[0..name_end]);
     let is_ustar = &header[257..262] == b"ustar";
     if is_ustar {
-        let prefix_end = header[345..500].iter().position(|&b| b == 0).unwrap_or(155);
+        let prefix_end = memchr::memchr(0, &header[345..500]).unwrap_or(155);
         if prefix_end > 0 {
             let prefix = String::from_utf8_lossy(&header[345..345 + prefix_end]);
             return format!("{prefix}/{name}");
@@ -362,7 +362,7 @@ fn parse_ustar_path(header: &[u8; TAR_BLOCK_BYTES]) -> String {
 fn parse_pax_overrides(buf: &[u8]) -> (Option<String>, Option<u64>) {
     let mut path_out = None;
     let mut size_out = None;
-    let Ok(text) = std::str::from_utf8(buf) else {
+    let Ok(text) = simdutf8::basic::from_utf8(buf) else {
         return (None, None);
     };
     let mut rem = text;

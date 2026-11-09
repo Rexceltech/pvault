@@ -28,81 +28,12 @@ pub use crate::metadata::page_slot_codec::{
     REP_ID_EXACT_SENTINEL_BYTE, REP_ID_EXACT_SENTINEL_STR, REP_ID_STRIPPED_SENTINEL_BYTE,
     REP_ID_STRIPPED_SENTINEL_STR, TAX_N1_ORGANISM_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_STR,
     TAX_ORGANISM_SENTINEL_BYTE, TAX_ORGANISM_SENTINEL_STR, decode_page_slot_from_cursor_with,
-    decode_page_slot_with, expand_normalized_description,
+    decode_page_slot_with, expand_normalized_description, expand_normalized_description_into,
 };
 use crate::metadata::page_slot_codec::{
     append_pre_decomposed_description, append_resolved_description, encode_page_slot_parts,
     parse_pre_decomposed_all,
 };
-/// Expands `TAX_N1_ORGANISM_SENTINEL_STR` (`"\x04"`), `TAX_ORGANISM_SENTINEL_STR` (`"\x01"`),
-/// and `RepID=` sentinels (`"\x02"`, `"\x03"`) into `out` (clearing `out` first) so batch page
-/// scans reuse a single heap buffer across all slots and pages.
-#[inline]
-pub fn expand_normalized_description_into(
-    accession: &str,
-    raw_desc: &str,
-    tax_id_and_org: Option<(TaxId, &str)>,
-    out: &mut String,
-) {
-    out.clear();
-    let push_rep = |acc: &str, text: &str, buf: &mut String| {
-        if let Some((prefix, suffix)) = text.split_once(REP_ID_EXACT_SENTINEL_STR) {
-            buf.push_str(prefix);
-            if !prefix.ends_with("RepID=") {
-                buf.push_str(" RepID=");
-            }
-            buf.push_str(acc);
-            buf.push_str(suffix);
-        } else if let Some((prefix, suffix)) = text.split_once(REP_ID_STRIPPED_SENTINEL_STR) {
-            buf.push_str(prefix);
-            if !prefix.ends_with("RepID=") {
-                buf.push_str(" RepID=");
-            }
-            let stripped = acc
-                .strip_prefix("UniRef100_")
-                .or_else(|| acc.strip_prefix("UniRef90_"))
-                .or_else(|| acc.strip_prefix("UniRef50_"))
-                .unwrap_or(acc);
-            buf.push_str(stripped);
-            buf.push_str(suffix);
-        } else {
-            buf.push_str(text);
-        }
-    };
-    if let Some((prefix, suffix)) = raw_desc.split_once(TAX_N1_ORGANISM_SENTINEL_STR)
-        && let Some((tid, org_name)) = tax_id_and_org
-    {
-        out.reserve(raw_desc.len() + org_name.len() + accession.len() + 32);
-        out.push_str(prefix);
-        out.push_str(" n=1 Tax=");
-        out.push_str(org_name);
-        out.push_str(" TaxID=");
-        let _ = core::fmt::Write::write_fmt(out, format_args!("{}", tid.get()));
-        push_rep(accession, suffix, out);
-        return;
-    }
-    if let Some((prefix, suffix)) = raw_desc.split_once(TAX_ORGANISM_SENTINEL_STR)
-        && let Some((tid, org_name)) = tax_id_and_org
-    {
-        out.reserve(raw_desc.len() + org_name.len() + accession.len() + 24);
-        out.push_str(prefix);
-        out.push_str(org_name);
-        out.push_str(" TaxID=");
-        let _ = core::fmt::Write::write_fmt(out, format_args!("{}", tid.get()));
-        push_rep(accession, suffix, out);
-        return;
-    }
-    if raw_desc
-        .as_bytes()
-        .iter()
-        .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE)
-    {
-        out.reserve(raw_desc.len() + accession.len() + 8);
-        push_rep(accession, raw_desc, out);
-        return;
-    }
-    out.push_str(raw_desc);
-}
 
 /// Number of 128-sequence header pages queued before parallel compression and sink flush (`64` pages = `8,192` sequences).
 const PARALLEL_PAGE_BATCH_LIMIT: usize = 64;

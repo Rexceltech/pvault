@@ -18,10 +18,9 @@ pub use tax_summary::{
 use crate::metadata::csr::{cmp_ascii_case_insensitive, family_stem};
 use crate::metadata::io::{read_pod_span, read_span, read_span_u64, read_u32};
 use crate::metadata::page_builder::{
-    REP_ID_EXACT_SENTINEL_BYTE, REP_ID_STRIPPED_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE,
-    TAX_ORGANISM_SENTINEL_BYTE, decode_page_slot_from_cursor_with,
-    expand_normalized_description_into,
+    decode_page_slot_from_cursor_with, expand_normalized_description_into,
 };
+use crate::metadata::page_slot_codec::{find_rep_sentinel, find_tax_sentinel};
 use crate::metadata::{
     AsciiFenceKey64, BitmapIndexEntryV2, FamilyMappingMode, HeaderPageCodec,
     HeaderPageTrigramBloom256, LcpSkipLen, META_FLAG_ACC_TRIGRAM_BLOOM,
@@ -32,6 +31,7 @@ use bytes::Bytes;
 use core::cell::RefCell;
 use core::num::{NonZeroU32, NonZeroU64};
 use core::ops::Range;
+use parking_lot::Mutex;
 use pvault_core::types::{
     ByteExtent, EcNumber, FamilyId, GeneSymbol, LengthBucket, ProteinExistence, SeqId, ShardId,
     SubcellularLocation, TaxId,
@@ -39,7 +39,7 @@ use pvault_core::types::{
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 /// Niche-optimized 8-byte key for [`BoundedBitmapCache`] (`Option<BitmapCacheKey>` is 8 bytes).
 /// Packs a non-zero domain tag (`1 = Taxonomy`, `2 = Family`) in bits `32..64` and the `NonMaxU32`
@@ -168,18 +168,12 @@ impl BoundedBitmapCache {
 
     #[inline]
     pub(super) fn get(&self, key: BitmapCacheKey) -> Option<Arc<RoaringBitmap>> {
-        let guard = self.sets[key.shard_index()]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(key)
+        self.sets[key.shard_index()].lock().get(key)
     }
 
     #[inline]
     pub(super) fn insert(&self, key: BitmapCacheKey, bm: Arc<RoaringBitmap>) {
-        let mut guard = self.sets[key.shard_index()]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(key, bm);
+        self.sets[key.shard_index()].lock().insert(key, bm);
     }
 }
 
@@ -1581,10 +1575,7 @@ impl MetadataIndex {
             if raw_desc.is_empty() {
                 return String::new();
             }
-            let needs_acc = raw_desc
-                .as_bytes()
-                .iter()
-                .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE);
+            let needs_acc = find_rep_sentinel(raw_desc.as_bytes()).is_some();
             let acc_cow = if needs_acc {
                 self.get_accession(seq_id).unwrap_or_default()
             } else {
@@ -1629,20 +1620,9 @@ impl MetadataIndex {
         raw_desc: &'a str,
         out: &'a mut String,
     ) -> &'a str {
-        let mut has_tax_sentinel = false;
-        let mut has_rep_sentinel = false;
-        for &b in raw_desc.as_bytes() {
-            if b <= TAX_N1_ORGANISM_SENTINEL_BYTE {
-                if b == TAX_ORGANISM_SENTINEL_BYTE || b == TAX_N1_ORGANISM_SENTINEL_BYTE {
-                    has_tax_sentinel = true;
-                } else if b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE {
-                    has_rep_sentinel = true;
-                }
-                if has_tax_sentinel && has_rep_sentinel {
-                    break;
-                }
-            }
-        }
+        let raw_bytes = raw_desc.as_bytes();
+        let has_tax_sentinel = find_tax_sentinel(raw_bytes).is_some();
+        let has_rep_sentinel = find_rep_sentinel(raw_bytes).is_some();
         if !has_tax_sentinel && !has_rep_sentinel {
             out.clear();
             return raw_desc;

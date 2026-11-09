@@ -2374,7 +2374,7 @@ impl TaxPvtaxView {
     pub fn auto_discover_for_vault_path(index_path: &Path) -> Option<Arc<Self>> {
         type PvtaxCacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
         static PVTAX_CACHE: std::sync::OnceLock<
-            std::sync::Mutex<
+            parking_lot::Mutex<
                 std::collections::HashMap<PvtaxCacheKey, std::sync::Weak<TaxPvtaxView>>,
             >,
         > = std::sync::OnceLock::new();
@@ -2395,16 +2395,16 @@ impl TaxPvtaxView {
         let meta = std::fs::metadata(&candidate).ok()?;
         let key = (candidate.clone(), meta.len(), meta.modified().ok());
         let cache =
-            PVTAX_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        if let Ok(guard) = cache.lock()
-            && let Some(weak) = guard.get(&key)
+            PVTAX_CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+        if let Some(weak) = cache.lock().get(&key)
             && let Some(strong) = weak.upgrade()
         {
             return Some(strong);
         }
 
         let opened = Arc::new(Self::open(&candidate, IntegrityPolicy::HeaderOnlyFastOpen).ok()?);
-        if let Ok(mut guard) = cache.lock() {
+        {
+            let mut guard = cache.lock();
             guard.retain(|_, v| v.strong_count() > 0);
             guard.insert(key, Arc::downgrade(&opened));
         }

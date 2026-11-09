@@ -426,7 +426,7 @@ fn stream_headers_to_channel_with_mode(
         let mut batch = HeaderStreamBatch::new();
         while let Some((mid, hdr_bytes)) = reader.next_record()? {
             let mapped_tax = tax_mapping.as_mut().and_then(|m| m.lookup_lockstep(mid));
-            let Ok(hdr_str) = std::str::from_utf8(hdr_bytes) else {
+            let Ok(hdr_str) = simdutf8::basic::from_utf8(hdr_bytes) else {
                 continue;
             };
             let (accession, description, mut tax_id) = if defer_tax_id {
@@ -756,9 +756,10 @@ impl OrphanHeaderStore {
                 if acc_len == 0 || 8 + acc_len + desc_len > byte_len {
                     return Ok(None);
                 }
-                let acc = std::str::from_utf8(&scratch[8..8 + acc_len]).unwrap_or("");
-                let desc = std::str::from_utf8(&scratch[8 + acc_len..8 + acc_len + desc_len])
-                    .unwrap_or("");
+                let acc = simdutf8::basic::from_utf8(&scratch[8..8 + acc_len]).unwrap_or("");
+                let desc =
+                    simdutf8::basic::from_utf8(&scratch[8 + acc_len..8 + acc_len + desc_len])
+                        .unwrap_or("");
                 Ok(Some(BorrowedHeaderView {
                     accession: acc,
                     description: desc,

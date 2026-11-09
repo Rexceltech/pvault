@@ -79,7 +79,7 @@ impl FlatFastaCorpus {
                         &res_arena,
                     )?;
                 }
-                let hdr_str = std::str::from_utf8(trimmed)
+                let hdr_str = simdutf8::basic::from_utf8(trimmed)
                     .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in FASTA header: {e}"))?;
                 Self::push_fasta_header(
                     hdr_str,
@@ -131,7 +131,7 @@ impl FlatFastaCorpus {
             reason = "in-memory header_arena offset came from Vec<u8>::len() (usize)"
         )]
         let acc_s = last_hdr.acc_start as usize;
-        std::str::from_utf8(&header_arena[acc_s..acc_s + usize::from(last_hdr.acc_len)])
+        simdutf8::basic::from_utf8(&header_arena[acc_s..acc_s + usize::from(last_hdr.acc_len)])
             .unwrap_or("UNKNOWN")
     }
 
@@ -243,8 +243,8 @@ impl FlatFastaCorpus {
         let acc_s = h.acc_start as usize;
         let acc_e = acc_s + usize::from(h.acc_len);
         let desc_e = acc_e + usize::from(h.desc_len);
-        let acc = std::str::from_utf8(&self.header_arena[acc_s..acc_e]).unwrap_or("");
-        let desc = std::str::from_utf8(&self.header_arena[acc_e..desc_e]).unwrap_or("");
+        let acc = simdutf8::basic::from_utf8(&self.header_arena[acc_s..acc_e]).unwrap_or("");
+        let desc = simdutf8::basic::from_utf8(&self.header_arena[acc_e..desc_e]).unwrap_or("");
         BorrowedHeaderView {
             accession: acc,
             description: desc,

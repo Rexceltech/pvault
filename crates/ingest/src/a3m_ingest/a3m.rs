@@ -38,7 +38,7 @@ fn parse_a3m_records<'a>(
             continue;
         }
         if line_trimmed[0] == b'#' {
-            if let Ok(comment_str) = std::str::from_utf8(line_trimmed)
+            if let Ok(comment_str) = simdutf8::basic::from_utf8(line_trimmed)
                 && let Some(gf) = comment_str.strip_prefix("#=GF ")
             {
                 let gf = gf.trim_start();
@@ -52,7 +52,7 @@ fn parse_a3m_records<'a>(
             continue;
         }
         if line_trimmed[0] == b'>' {
-            let hdr_str = std::str::from_utf8(line_trimmed).map_err(|e| {
+            let hdr_str = simdutf8::basic::from_utf8(line_trimmed).map_err(|e| {
                 anyhow::anyhow!("Invalid UTF-8 in A3M header line in {default_family}: {e}")
             })?;
             let parsed = parse_fasta_header(hdr_str);

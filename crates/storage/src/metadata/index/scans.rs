@@ -9,7 +9,8 @@ use crate::metadata::accession::{
     skip_raw_accession_slot,
 };
 use crate::metadata::page_slot_codec::{
-    REP_ID_EXACT_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE, TAX_ORGANISM_SENTINEL_BYTE,
+    REP_ID_EXACT_SENTINEL_BYTE, REP_ID_STRIPPED_SENTINEL_BYTE, TAX_N1_ORGANISM_SENTINEL_BYTE,
+    TAX_ORGANISM_SENTINEL_BYTE,
 };
 use crate::metadata::{
     ACC_BUCKET_SIZE, HeaderPageTrigramBloom256, SuperblockIdx, SuperblockProbeOutcome,
@@ -41,14 +42,16 @@ fn contains_with_underscore_at(haystack: &[u8], needle: &[u8], underscore_pos: u
     let Some(max_start) = haystack.len().checked_sub(needle.len()) else {
         return false;
     };
-    let mut start = 0usize;
-    while start <= max_start {
-        if haystack[start + underscore_pos] == b'_'
-            && haystack[start..start + needle.len()].eq_ignore_ascii_case(needle)
-        {
+    let Some(end_underscore) = max_start.checked_add(underscore_pos) else {
+        return false;
+    };
+    let Some(search_slice) = haystack.get(underscore_pos..=end_underscore) else {
+        return false;
+    };
+    for start in memchr::memchr_iter(b'_', search_slice) {
+        if haystack[start..start + needle.len()].eq_ignore_ascii_case(needle) {
             return true;
         }
-        start += 1;
     }
     false
 }
@@ -65,23 +68,22 @@ fn contains_upper_needle(haystack: &[u8], needle_upper: &[u8]) -> bool {
     let first_u = needle_upper[0];
     let first_l = first_u.to_ascii_lowercase();
     if n == 1 {
-        return haystack.iter().any(|&b| b == first_u || b == first_l);
+        return memchr::memchr2(first_u, first_l, haystack).is_some();
     }
     let last_u = needle_upper[n - 1];
     let last_l = last_u.to_ascii_lowercase();
     let mid_needle = &needle_upper[1..n - 1];
+    let search_head = &haystack[..=max_start];
     let mut i = 0usize;
-    while i <= max_start {
-        let b0 = haystack[i];
-        if b0 == first_u || b0 == first_l {
-            let b_last = haystack[i + n - 1];
-            if (b_last == last_u || b_last == last_l)
-                && haystack[i + 1..i + n - 1].eq_ignore_ascii_case(mid_needle)
-            {
-                return true;
-            }
+    while let Some(rel) = memchr::memchr2(first_u, first_l, &search_head[i..]) {
+        let pos = i + rel;
+        let b_last = haystack[pos + n - 1];
+        if (b_last == last_u || b_last == last_l)
+            && haystack[pos + 1..pos + n - 1].eq_ignore_ascii_case(mid_needle)
+        {
+            return true;
         }
-        i += 1;
+        i = pos + 1;
     }
     false
 }
@@ -236,21 +238,40 @@ impl SlotSentinels {
 
     #[inline]
     fn scan(desc_slice: &[u8]) -> Self {
+        if let [.., b_penult, b_last] = desc_slice
+            && (*b_penult == TAX_N1_ORGANISM_SENTINEL_BYTE
+                || *b_penult == TAX_ORGANISM_SENTINEL_BYTE)
+            && (*b_last == REP_ID_EXACT_SENTINEL_BYTE || *b_last == REP_ID_STRIPPED_SENTINEL_BYTE)
+        {
+            let rep_bit = if *b_last == REP_ID_EXACT_SENTINEL_BYTE {
+                Self::REP_EXACT
+            } else {
+                Self::REP_STRIPPED
+            };
+            return Self(Self::HAS_TAX | rep_bit);
+        }
         let mut bits = 0u8;
-        for (idx, &b) in desc_slice.iter().enumerate() {
-            if b.wrapping_sub(1) < 4 {
-                if b == TAX_ORGANISM_SENTINEL_BYTE || b == TAX_N1_ORGANISM_SENTINEL_BYTE {
-                    bits |= Self::HAS_TAX;
-                } else if (bits & (Self::REP_EXACT | Self::REP_STRIPPED)) == 0 {
-                    if b == REP_ID_EXACT_SENTINEL_BYTE {
-                        bits |= Self::REP_EXACT;
-                    } else {
-                        bits |= Self::REP_STRIPPED;
-                    }
-                    if idx + 1 < desc_slice.len() {
-                        bits |= Self::NON_TERMINAL_REP;
-                    }
-                }
+        if memchr::memchr2(
+            TAX_ORGANISM_SENTINEL_BYTE,
+            TAX_N1_ORGANISM_SENTINEL_BYTE,
+            desc_slice,
+        )
+        .is_some()
+        {
+            bits |= Self::HAS_TAX;
+        }
+        if let Some(rep_idx) = memchr::memchr2(
+            REP_ID_EXACT_SENTINEL_BYTE,
+            REP_ID_STRIPPED_SENTINEL_BYTE,
+            desc_slice,
+        ) {
+            if desc_slice[rep_idx] == REP_ID_EXACT_SENTINEL_BYTE {
+                bits |= Self::REP_EXACT;
+            } else {
+                bits |= Self::REP_STRIPPED;
+            }
+            if rep_idx + 1 < desc_slice.len() {
+                bits |= Self::NON_TERMINAL_REP;
             }
         }
         Self(bits)
@@ -2360,7 +2381,7 @@ impl MetadataIndex {
                 }
                 continue;
             }
-            let raw_desc_str = std::str::from_utf8(desc_slice)?;
+            let raw_desc_str = simdutf8::basic::from_utf8(desc_slice)?;
             let mut slot_state = SlotEvalState::new(seq_id, raw_desc_str);
             if terms
                 .iter()

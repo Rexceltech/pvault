@@ -22,6 +22,7 @@ use pvault_core::types::{
     VaultIdentifier,
 };
 use pvault_storage::backend::VaultStorage;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -503,7 +504,7 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
             return Ok((vname.clone(), svc.clone(), resolved));
         }
 
-        let candidates: Vec<&(String, VaultService<S>)> = self
+        let candidates: SmallVec<[&(String, VaultService<S>); 4]> = self
             .targets
             .iter()
             .filter(|(_, svc)| svc.reader().cluster_meta(cid).is_some())
@@ -572,7 +573,8 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         let limit = NonZeroU32::new(4).unwrap_or(NonZeroU32::MIN);
         let filter = MetadataFilterSpec::default();
 
-        let mut ordered_targets: Vec<&(String, VaultService<S>)> = self.targets.iter().collect();
+        let mut ordered_targets: SmallVec<[&(String, VaultService<S>); 4]> =
+            self.targets.iter().collect();
         ordered_targets.sort_by_key(|(vname, _)| Self::vault_curated_priority(vname));
 
         let mut best_hit: Option<AutoDiscoveredClusterHit<S>> = None;

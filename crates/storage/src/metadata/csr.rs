@@ -109,7 +109,7 @@ impl CsrStringSpool {
         )
         .ok()?;
         let slice = self.bytes_mem.get(start..end)?;
-        std::str::from_utf8(slice).ok()
+        simdutf8::basic::from_utf8(slice).ok()
     }
 
     /// Verifies exact byte-slice equality between the string at `idx` and `candidate`, checking
@@ -260,7 +260,7 @@ impl CsrStringSpool {
                 reason = "CSR string offsets fit in 64-bit host slice indices"
             )]
             let (s, e) = (all_offsets[i] as usize, all_offsets[i + 1] as usize);
-            std::str::from_utf8(&all_bytes[s..e]).unwrap_or("")
+            simdutf8::basic::from_utf8(&all_bytes[s..e]).unwrap_or("")
         };
 
         let mut sorted_order: Vec<u32> = (0..self.count)
@@ -495,7 +495,7 @@ impl ZeroCopyStringTable {
     #[must_use]
     pub fn get<'a>(&self, raw_bytes: &'a [u8], idx: usize) -> Option<&'a str> {
         let slice = self.get_bytes(raw_bytes, idx)?;
-        std::str::from_utf8(slice).ok()
+        simdutf8::basic::from_utf8(slice).ok()
     }
 }
 

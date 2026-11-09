@@ -150,7 +150,7 @@ impl ExportedA3mRow {
     #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.a3m_ascii).unwrap_or("")
+        simdutf8::basic::from_utf8(&self.a3m_ascii).unwrap_or("")
     }
 }
 
@@ -189,7 +189,7 @@ fn format_ordinal_seq_header(raw_id: u32, centroid_len: Option<u16>) -> String {
         pos = write_u32_ascii_digits(u32::from(clen), &mut buf, pos + 3);
     }
     let mut out = String::with_capacity(pos);
-    if let Ok(s) = std::str::from_utf8(&buf[..pos]) {
+    if let Ok(s) = simdutf8::basic::from_utf8(&buf[..pos]) {
         out.push_str(s);
     }
     out

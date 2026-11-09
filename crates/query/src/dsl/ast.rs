@@ -1735,15 +1735,21 @@ impl StringMatchPredicate {
                 polarity.apply(hit)
             }
             Self::Contains { needle, polarity } => {
-                let hit = if needle.is_empty() {
-                    true
-                } else if needle.len() > candidate.len() {
-                    false
+                let n_bytes = needle.as_bytes();
+                let h_bytes = candidate.as_bytes();
+                let hit = if let Some((&first, rest)) = n_bytes.split_first() {
+                    if n_bytes.len() > h_bytes.len() {
+                        false
+                    } else {
+                        let last_start = h_bytes.len() - n_bytes.len();
+                        let lo = first.to_ascii_lowercase();
+                        let hi = first.to_ascii_uppercase();
+                        memchr::memchr2_iter(lo, hi, &h_bytes[..=last_start]).any(|pos| {
+                            h_bytes[pos + 1..pos + 1 + rest.len()].eq_ignore_ascii_case(rest)
+                        })
+                    }
                 } else {
-                    candidate
-                        .as_bytes()
-                        .windows(needle.len())
-                        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+                    true
                 };
                 polarity.apply(hit)
             }

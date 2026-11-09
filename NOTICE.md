@@ -13,7 +13,8 @@ See [`LICENSE`](LICENSE) for the full text of the GNU Affero General Public Lice
 ## 2. Third-Party Rust Crate Dependencies
 
 All third-party Rust dependencies linked into `pvault` are licensed under FSF-certified `AGPLv3`-compatible permissive licenses:
-- `MIT OR Apache-2.0` (`serde`, `rayon`, `clap`, `bytemuck`, `roaring`, `memmap2`, `rustix`, `proptest`, `criterion`, `anyhow`, `nonmax`, `tempfile`)
+- `MIT OR Apache-2.0` (`serde`, `rayon`, `clap`, `bytemuck`, `roaring`, `memmap2`, `rustix`, `proptest`, `criterion`, `anyhow`, `nonmax`, `tempfile`, `simdutf8`, `parking_lot`, `smallvec`)
+- `Unlicense OR MIT` (`memchr`)
 - `MIT` (`bytes`, `lz4_flex`, `zstd`)
 - `Apache-2.0` (`object_store`)
 - `BSD-2-Clause` / `BSD-3-Clause` (`tikv-jemallocator`, `crc32c`)

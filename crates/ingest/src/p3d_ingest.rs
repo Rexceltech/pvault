@@ -64,19 +64,13 @@ fn skip_gzip_header(bytes: &[u8], name: &str) -> anyhow::Result<usize> {
         }
     }
     if (flags & GZIP_FNAME) != 0 {
-        let Some(nul) = bytes
-            .get(pos..)
-            .and_then(|s| s.iter().position(|&b| b == 0))
-        else {
+        let Some(nul) = bytes.get(pos..).and_then(|s| memchr::memchr(0, s)) else {
             anyhow::bail!("Truncated gzip FNAME field in '{name}'");
         };
         pos += nul + 1;
     }
     if (flags & GZIP_FCOMMENT) != 0 {
-        let Some(nul) = bytes
-            .get(pos..)
-            .and_then(|s| s.iter().position(|&b| b == 0))
-        else {
+        let Some(nul) = bytes.get(pos..).and_then(|s| memchr::memchr(0, s)) else {
             anyhow::bail!("Truncated gzip FCOMMENT field in '{name}'");
         };
         pos += nul + 1;

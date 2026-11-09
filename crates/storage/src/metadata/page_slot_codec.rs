@@ -111,7 +111,7 @@ where
                 u16::try_from(target_slot.saturating_add(1)).unwrap_or(u16::MAX),
                 u32::try_from(cur).unwrap_or(u32::MAX),
             );
-            let raw_desc_str = std::str::from_utf8(desc_slice)?;
+            let raw_desc_str = simdutf8::basic::from_utf8(desc_slice)?;
             return Ok(f("", raw_desc_str));
         }
     }
@@ -130,7 +130,7 @@ fn find_eq_tag_in_bytes(bytes: &[u8], start: usize, tag_before_eq: &[u8]) -> Opt
     let tag_len = tag_before_eq.len();
     let mut eq_idx = start + tag_len;
     while eq_idx < bytes.len() {
-        let rel = bytes[eq_idx..].iter().position(|&b| b == b'=')?;
+        let rel = memchr::memchr(b'=', &bytes[eq_idx..])?;
         let pos_eq = eq_idx + rel;
         if &bytes[pos_eq - tag_len..pos_eq] == tag_before_eq {
             return Some(pos_eq - tag_len);
@@ -223,7 +223,7 @@ impl SinglePassDescTags {
         }
         let mut eq_idx = 2usize;
         while eq_idx < bytes.len() {
-            let Some(rel) = bytes[eq_idx..].iter().position(|&b| b == b'=') else {
+            let Some(rel) = memchr::memchr(b'=', &bytes[eq_idx..]) else {
                 break;
             };
             let pos_eq = eq_idx + rel;
@@ -672,25 +672,123 @@ fn append_rep_id_normalized(accession: &str, text: &str, out_buf: &mut Vec<u8>) 
     out_buf.extend_from_slice(text.as_bytes());
 }
 
+/// Locates the tax sentinel (`0x04` or `0x01`) in `bytes`, returning `(pos, sentinel_byte)`.
+/// Preserves exact precedence of `TAX_N1_ORGANISM_SENTINEL_BYTE` (`0x04`) over `TAX_ORGANISM_SENTINEL_BYTE` (`0x01`).
+#[inline]
+#[must_use]
+pub(crate) fn find_tax_sentinel(bytes: &[u8]) -> Option<(usize, u8)> {
+    if let [.., b_penult, b_last] = bytes {
+        if (*b_penult == TAX_N1_ORGANISM_SENTINEL_BYTE || *b_penult == TAX_ORGANISM_SENTINEL_BYTE)
+            && (*b_last == REP_ID_EXACT_SENTINEL_BYTE || *b_last == REP_ID_STRIPPED_SENTINEL_BYTE)
+        {
+            return Some((bytes.len() - 2, *b_penult));
+        }
+        if *b_last == TAX_N1_ORGANISM_SENTINEL_BYTE || *b_last == TAX_ORGANISM_SENTINEL_BYTE {
+            return Some((bytes.len() - 1, *b_last));
+        }
+    }
+    let pos = memchr::memchr2(
+        TAX_N1_ORGANISM_SENTINEL_BYTE,
+        TAX_ORGANISM_SENTINEL_BYTE,
+        bytes,
+    )?;
+    let b = bytes[pos];
+    if b == TAX_ORGANISM_SENTINEL_BYTE
+        && let Some(rel) = memchr::memchr(TAX_N1_ORGANISM_SENTINEL_BYTE, &bytes[pos + 1..])
+    {
+        return Some((pos + 1 + rel, TAX_N1_ORGANISM_SENTINEL_BYTE));
+    }
+    Some((pos, b))
+}
+
+/// Locates the `RepID=` sentinel (`0x02` or `0x03`) in `bytes`, returning `(pos, sentinel_byte)`.
+/// Preserves exact precedence of `REP_ID_EXACT_SENTINEL_BYTE` (`0x02`) over `REP_ID_STRIPPED_SENTINEL_BYTE` (`0x03`).
+#[inline]
+#[must_use]
+pub(crate) fn find_rep_sentinel(bytes: &[u8]) -> Option<(usize, u8)> {
+    if let [.., b_last] = bytes
+        && (*b_last == REP_ID_EXACT_SENTINEL_BYTE || *b_last == REP_ID_STRIPPED_SENTINEL_BYTE)
+    {
+        if bytes.len() == 1 || *b_last == REP_ID_EXACT_SENTINEL_BYTE {
+            return Some((bytes.len() - 1, *b_last));
+        }
+        if let [.., b_penult, _] = bytes
+            && (*b_penult == TAX_N1_ORGANISM_SENTINEL_BYTE
+                || *b_penult == TAX_ORGANISM_SENTINEL_BYTE)
+        {
+            return Some((bytes.len() - 1, *b_last));
+        }
+    }
+    let pos = memchr::memchr2(
+        REP_ID_EXACT_SENTINEL_BYTE,
+        REP_ID_STRIPPED_SENTINEL_BYTE,
+        bytes,
+    )?;
+    let b = bytes[pos];
+    if b == REP_ID_STRIPPED_SENTINEL_BYTE
+        && let Some(rel) = memchr::memchr(REP_ID_EXACT_SENTINEL_BYTE, &bytes[pos + 1..])
+    {
+        return Some((pos + 1 + rel, REP_ID_EXACT_SENTINEL_BYTE));
+    }
+    Some((pos, b))
+}
+
 #[inline]
 fn expand_rep_id_into(accession: &str, text: &str, out: &mut String) {
-    if let Some((prefix, suffix)) = text.split_once(REP_ID_EXACT_SENTINEL_STR) {
+    if let Some((pos, b)) = find_rep_sentinel(text.as_bytes()) {
+        let prefix = &text[..pos];
+        let suffix = &text[pos + 1..];
         out.push_str(prefix);
         if !prefix.ends_with("RepID=") {
             out.push_str(" RepID=");
         }
-        out.push_str(accession);
-        out.push_str(suffix);
-    } else if let Some((prefix, suffix)) = text.split_once(REP_ID_STRIPPED_SENTINEL_STR) {
-        out.push_str(prefix);
-        if !prefix.ends_with("RepID=") {
-            out.push_str(" RepID=");
+        if b == REP_ID_EXACT_SENTINEL_BYTE {
+            out.push_str(accession);
+        } else {
+            out.push_str(strip_uniref_prefix(accession).unwrap_or(accession));
         }
-        out.push_str(strip_uniref_prefix(accession).unwrap_or(accession));
         out.push_str(suffix);
     } else {
         out.push_str(text);
     }
+}
+
+/// Expands `TAX_N1_ORGANISM_SENTINEL_STR` (`"\x04"`), `TAX_ORGANISM_SENTINEL_STR` (`"\x01"`),
+/// and `RepID=` sentinels (`"\x02"`, `"\x03"`) into `out` (clearing `out` first) so batch page
+/// scans reuse a single heap buffer across all slots and pages.
+#[inline]
+pub fn expand_normalized_description_into(
+    accession: &str,
+    raw_desc: &str,
+    tax_id_and_org: Option<(TaxId, &str)>,
+    out: &mut String,
+) {
+    out.clear();
+    if let Some((tid, org_name)) = tax_id_and_org
+        && let Some((pos, b)) = find_tax_sentinel(raw_desc.as_bytes())
+    {
+        let prefix = &raw_desc[..pos];
+        let suffix = &raw_desc[pos + 1..];
+        if b == TAX_N1_ORGANISM_SENTINEL_BYTE {
+            out.reserve(raw_desc.len() + org_name.len() + accession.len() + 32);
+            out.push_str(prefix);
+            out.push_str(" n=1 Tax=");
+        } else {
+            out.reserve(raw_desc.len() + org_name.len() + accession.len() + 24);
+            out.push_str(prefix);
+        }
+        out.push_str(org_name);
+        out.push_str(" TaxID=");
+        let _ = core::fmt::Write::write_fmt(out, format_args!("{}", tid.get()));
+        expand_rep_id_into(accession, suffix, out);
+        return;
+    }
+    if find_rep_sentinel(raw_desc.as_bytes()).is_some() {
+        out.reserve(raw_desc.len() + accession.len() + 8);
+        expand_rep_id_into(accession, raw_desc, out);
+        return;
+    }
+    out.push_str(raw_desc);
 }
 
 /// Expands `TAX_N1_ORGANISM_SENTINEL_STR` (`"\x04"`), `TAX_ORGANISM_SENTINEL_STR` (`"\x01"`),
@@ -702,37 +800,7 @@ pub fn expand_normalized_description(
     raw_desc: &str,
     tax_id_and_org: Option<(TaxId, &str)>,
 ) -> String {
-    if let Some((prefix, suffix)) = raw_desc.split_once(TAX_N1_ORGANISM_SENTINEL_STR)
-        && let Some((tid, org_name)) = tax_id_and_org
-    {
-        let mut out = String::with_capacity(raw_desc.len() + org_name.len() + accession.len() + 32);
-        out.push_str(prefix);
-        out.push_str(" n=1 Tax=");
-        out.push_str(org_name);
-        out.push_str(" TaxID=");
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}", tid.get()));
-        expand_rep_id_into(accession, suffix, &mut out);
-        return out;
-    }
-    if let Some((prefix, suffix)) = raw_desc.split_once(TAX_ORGANISM_SENTINEL_STR)
-        && let Some((tid, org_name)) = tax_id_and_org
-    {
-        let mut out = String::with_capacity(raw_desc.len() + org_name.len() + accession.len() + 24);
-        out.push_str(prefix);
-        out.push_str(org_name);
-        out.push_str(" TaxID=");
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}", tid.get()));
-        expand_rep_id_into(accession, suffix, &mut out);
-        return out;
-    }
-    if raw_desc
-        .as_bytes()
-        .iter()
-        .any(|&b| b == REP_ID_EXACT_SENTINEL_BYTE || b == REP_ID_STRIPPED_SENTINEL_BYTE)
-    {
-        let mut out = String::with_capacity(raw_desc.len() + accession.len() + 8);
-        expand_rep_id_into(accession, raw_desc, &mut out);
-        return out;
-    }
-    raw_desc.to_string()
+    let mut out = String::new();
+    expand_normalized_description_into(accession, raw_desc, tax_id_and_org, &mut out);
+    out
 }

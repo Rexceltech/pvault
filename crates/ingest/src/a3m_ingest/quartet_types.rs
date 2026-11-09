@@ -343,10 +343,7 @@ impl FfindexRecordStream {
                 }
             }
             let rem = &idx_bytes[self.index_cursor..];
-            let line_len = rem
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(rem.len(), |pos| pos + 1);
+            let line_len = memchr::memchr(b'\n', rem).map_or(rem.len(), |pos| pos + 1);
             let line = &rem[..line_len];
             self.index_cursor += line_len;
 
@@ -466,7 +463,7 @@ impl KeyedRecordStream {
                     if reader.read_until(b'\n', line_buf)? == 0 {
                         return Ok(None);
                     }
-                    let Some(tab_pos) = line_buf.iter().position(|&b| b == b'\t') else {
+                    let Some(tab_pos) = memchr::memchr(b'\t', line_buf) else {
                         continue;
                     };
                     let Some(mid) = parse_ascii_u32(&line_buf[..tab_pos]) else {
@@ -1258,8 +1255,10 @@ pub(crate) fn encode_unified_spool_payload(
     let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
 
     let (norm_acc_cow, tax_id, pre_meta_wire) = if raw_acc_len > 0 {
-        let raw_acc_str = std::str::from_utf8(&acc_bytes[..usize::from(raw_acc_len)]).unwrap_or("");
-        let desc_str = std::str::from_utf8(&desc_bytes[..usize::from(desc_len)]).unwrap_or("");
+        let raw_acc_str =
+            simdutf8::basic::from_utf8(&acc_bytes[..usize::from(raw_acc_len)]).unwrap_or("");
+        let desc_str =
+            simdutf8::basic::from_utf8(&desc_bytes[..usize::from(desc_len)]).unwrap_or("");
         let ref_table = pvault_storage::metadata::global_uniprot_reference();
         let norm_acc = match ref_table.as_deref() {
             Some(rt) => rt.normalize_sprot_accession(raw_acc_str),
@@ -1380,8 +1379,8 @@ fn parse_unified_spool_record_meta(
     let header = if acc_len == 0 {
         None
     } else {
-        let acc = std::str::from_utf8(&raw[acc_start..desc_start]).unwrap_or("");
-        let desc = std::str::from_utf8(&raw[desc_start..seq_start]).unwrap_or("");
+        let acc = simdutf8::basic::from_utf8(&raw[acc_start..desc_start]).unwrap_or("");
+        let desc = simdutf8::basic::from_utf8(&raw[desc_start..seq_start]).unwrap_or("");
         let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
         pre_wire.copy_from_slice(&raw[32..UNIFIED_SPOOL_RECORD_PREFIX_BYTES]);
         let pre_meta = PreDecomposedMemberMeta::from_wire_bytes(acc, &pre_wire);

@@ -346,7 +346,7 @@ pub fn extract_tax_id(text: &str) -> Option<TaxId> {
     }
     let mut i = 2usize;
     while i < bytes.len() {
-        let Some(rel) = bytes[i..].iter().position(|&b| b == b'=' || b == b':') else {
+        let Some(rel) = memchr::memchr2(b'=', b':', &bytes[i..]) else {
             break;
         };
         let pos = i + rel;
