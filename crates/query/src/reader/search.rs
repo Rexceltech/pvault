@@ -1812,6 +1812,7 @@ impl<'a> CentroidMotifScanner<'a> {
         let multi_end_c = end_c.min(num_multi_clusters);
         if start_c < multi_end_c {
             self.scan_range_a_slice(
+                start_c,
                 self.view.clusters().subslice(start_c..multi_end_c),
                 &mut local_bm,
             );
@@ -1825,13 +1826,26 @@ impl<'a> CentroidMotifScanner<'a> {
 
     fn scan_range_a_slice(
         &self,
+        start_c: usize,
         cluster_slice: pvault_storage::format::ClusterDirView<'_>,
         local_bm: &mut MonotonicRunBitmap,
     ) {
+        if cluster_slice.is_empty() {
+            return;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "start_c fits in u32 ClusterId and 64-bit offset maps into CentroidArena slice"
+        )]
+        let mut running_off = ClusterId::new(start_c as u32)
+            .and_then(|cid| self.view.canonical_seq_offset(cid))
+            .unwrap_or(0) as usize;
         let expand = self.mode.expands_cluster_members();
         for rel_c in 0..cluster_slice.len() {
             let hot_meta = cluster_slice.hot_meta_at(rel_c);
             let len = hot_meta.centroid_len;
+            let off = running_off;
+            running_off += packed_5bit_byte_len(len as usize);
             if !self.prefilter.matches_len(len) {
                 continue;
             }
@@ -1847,14 +1861,6 @@ impl<'a> CentroidMotifScanner<'a> {
                     continue;
                 }
             }
-            let Some(cmeta) = cluster_slice.get(rel_c) else {
-                continue;
-            };
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "64-bit centroid_data_offset maps into 64-bit CentroidArena slice"
-            )]
-            let off = cmeta.centroid_data_offset as usize;
             if self.test_centroid_at(off, len, first_seq_id) {
                 if expand {
                     local_bm.push_monotonic_range(seq_range);

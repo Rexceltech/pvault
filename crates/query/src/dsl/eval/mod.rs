@@ -15,17 +15,17 @@ mod predicates;
 mod sort;
 
 use bytes::Bytes;
-use pvault_core::biophysics::BiophysicsSummaryDto;
+use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto, inferred_len_bounds_for_mw};
 use pvault_core::types::{
-    ClusterId, LengthBucket, Residue, SeqId, TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL,
-    TOPOLOGY_TM_SENTINEL, TaxId,
+    ClusterId, LengthBucket, Residue, SeqId, SeqLenInterval, TOPOLOGY_CC_SENTINEL,
+    TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL, TaxId,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use super::ast::{
-    FieldPredicate, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
-    FilteredSeqRecordDto, MAX_SORT_WINDOW,
+    CompOp, FieldPredicate, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
+    FilteredSeqRecordDto, MAX_SORT_WINDOW, NumericPredicate, PredicatePolarity,
 };
 use super::optimizer::optimize_filter_expr;
 use crate::reader::CentroidProfile;
@@ -110,6 +110,108 @@ fn expr_needs_ast_optimizer(expr: &FilterExpr) -> bool {
             children.iter().any(expr_needs_ast_optimizer)
         }
     }
+}
+
+fn tighten_u16_bounds(pred: &NumericPredicate<u16>, lo: &mut u16, hi: &mut u16) {
+    match pred {
+        NumericPredicate::Compare { op, val } => match op {
+            CompOp::Eq => {
+                *lo = (*lo).max(*val);
+                *hi = (*hi).min(*val);
+            }
+            CompOp::Gt => *lo = (*lo).max(val.saturating_add(1)),
+            CompOp::Ge => *lo = (*lo).max(*val),
+            CompOp::Lt => *hi = (*hi).min(val.saturating_sub(1)),
+            CompOp::Le => *hi = (*hi).min(*val),
+            CompOp::Ne => {}
+        },
+        NumericPredicate::Between {
+            min,
+            max,
+            polarity: PredicatePolarity::Positive,
+        } => {
+            *lo = (*lo).max(*min);
+            *hi = (*hi).min(*max);
+        }
+        NumericPredicate::InSet {
+            values,
+            polarity: PredicatePolarity::Positive,
+        } => {
+            if let (Some(&min_v), Some(&max_v)) = (values.iter().min(), values.iter().max()) {
+                *lo = (*lo).max(min_v);
+                *hi = (*hi).min(max_v);
+            }
+        }
+        NumericPredicate::Between {
+            polarity: PredicatePolarity::Negated,
+            ..
+        }
+        | NumericPredicate::InSet {
+            polarity: PredicatePolarity::Negated,
+            ..
+        } => {}
+    }
+}
+
+fn collect_conjunctive_len_preds(
+    expr: &FilterExpr,
+    is_centroid_only: bool,
+    lo: &mut u16,
+    hi: &mut u16,
+) {
+    match expr {
+        FilterExpr::And(children) => {
+            for c in children {
+                collect_conjunctive_len_preds(c, is_centroid_only, lo, hi);
+            }
+        }
+        FilterExpr::Pred(FieldPredicate::SeqLen(np)) => {
+            tighten_u16_bounds(np, lo, hi);
+        }
+        FilterExpr::Pred(FieldPredicate::CentroidLen(np)) if is_centroid_only => {
+            tighten_u16_bounds(np, lo, hi);
+        }
+        FilterExpr::Pred(FieldPredicate::Biophysics1d {
+            metric: BiophysicsMetric::MolecularWeightDa,
+            pred,
+        }) => {
+            let mw_range = match pred {
+                NumericPredicate::Compare { op, val } => match op {
+                    CompOp::Eq => Some((*val, *val)),
+                    CompOp::Gt | CompOp::Ge => Some((*val, f32::INFINITY)),
+                    CompOp::Lt | CompOp::Le => Some((0.0, *val)),
+                    CompOp::Ne => None,
+                },
+                NumericPredicate::Between {
+                    min,
+                    max,
+                    polarity: PredicatePolarity::Positive,
+                } => Some((*min, *max)),
+                _ => None,
+            };
+            if let Some((min_mw, max_mw)) = mw_range {
+                let (mw_lo, mw_hi) = inferred_len_bounds_for_mw(min_mw, max_mw);
+                *lo = (*lo).max(mw_lo);
+                *hi = (*hi).min(mw_hi);
+            }
+        }
+        FilterExpr::Pred(FieldPredicate::PrositeMotif { pattern, .. }) => {
+            if let Ok(m_min) = u16::try_from(pattern.min_len()) {
+                *lo = (*lo).max(m_min);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_conjunctive_seq_len_bounds(expr: Option<&FilterExpr>) -> SeqLenInterval {
+    let Some(e) = expr else {
+        return SeqLenInterval::FULL;
+    };
+    let mut lo = 0u16;
+    let mut hi = u16::MAX;
+    collect_conjunctive_len_preds(e, e.is_centroid_subset(), &mut lo, &mut hi);
+    SeqLenInterval::try_new(lo, hi).unwrap_or(SeqLenInterval::FULL)
 }
 
 /// Resolved Phase 2 materialization policy after combining [`FilterRecordProjection`],
@@ -912,9 +1014,18 @@ impl<S: VaultStorage> VaultService<S> {
     fn compute_length_bucket_histogram(
         &self,
         bitmap: &RoaringBitmap,
+        filter_expr: Option<&FilterExpr>,
     ) -> [u32; LengthBucket::COUNT] {
         let mut counts = [0u32; LengthBucket::COUNT];
         if bitmap.is_empty() {
+            return counts;
+        }
+        let len_iv = extract_conjunctive_seq_len_bounds(filter_expr);
+        let (min_b, max_b) = len_iv.spanning_length_buckets();
+        let lo_idx = min_b.as_usize();
+        let hi_idx = max_b.as_usize();
+        if lo_idx == hi_idx {
+            counts[lo_idx] = u32::try_from(bitmap.len()).unwrap_or(u32::MAX);
             return counts;
         }
         let reader = self.reader();
@@ -930,14 +1041,15 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let meta_index = reader.metadata();
         if bitmap.max().is_none_or(|m| m < meta_index.num_seqs()) {
-            let max_b_idx = (0..LengthBucket::COUNT)
+            let max_b_idx = (lo_idx..=hi_idx)
                 .max_by_key(|&b_idx| meta_index.length_bitmap_byte_len(LengthBucket::ALL[b_idx]))
-                .unwrap_or(1);
-            counts
+                .unwrap_or(lo_idx);
+            counts[lo_idx..=hi_idx]
                 .par_iter_mut()
                 .enumerate()
-                .filter(|&(b_idx, _)| b_idx != max_b_idx)
-                .for_each(|(b_idx, slot)| {
+                .filter(|&(rel_idx, _)| lo_idx + rel_idx != max_b_idx)
+                .for_each(|(rel_idx, slot)| {
+                    let b_idx = lo_idx + rel_idx;
                     let bucket_bm = meta_index.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
                     *slot = u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
                 });
@@ -946,10 +1058,14 @@ impl<S: VaultStorage> VaultService<S> {
                 u32::try_from(bitmap.len().saturating_sub(other_sum)).unwrap_or(u32::MAX);
             return counts;
         }
-        counts.par_iter_mut().enumerate().for_each(|(b_idx, slot)| {
-            let bucket_bm = meta_index.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
-            *slot = u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
-        });
+        counts[lo_idx..=hi_idx]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(rel_idx, slot)| {
+                let b_idx = lo_idx + rel_idx;
+                let bucket_bm = meta_index.bitmap_for_length_bucket(LengthBucket::ALL[b_idx]);
+                *slot = u32::try_from(bitmap.intersection_len(bucket_bm)).unwrap_or(u32::MAX);
+            });
         counts
     }
 
@@ -1014,7 +1130,7 @@ impl<S: VaultStorage> VaultService<S> {
                     },
                     || {
                         rayon::join(
-                            || self.compute_length_bucket_histogram(&bitmap),
+                            || self.compute_length_bucket_histogram(&bitmap, filter_expr),
                             || meta_index.tax_and_superkingdom_summary_for_bitmap(&bitmap, 5, 4),
                         )
                     },
@@ -1048,7 +1164,7 @@ impl<S: VaultStorage> VaultService<S> {
                 };
                 let (buckets, tax_sum) = if include_histograms {
                     (
-                        self.compute_length_bucket_histogram(&bitmap),
+                        self.compute_length_bucket_histogram(&bitmap, filter_expr),
                         meta_index.tax_and_superkingdom_summary_for_bitmap(&bitmap, 5, 4),
                     )
                 } else {
@@ -1149,4 +1265,36 @@ impl Drop for TlsPageSeqScratchGuard {
 fn with_tls_page_seq_scratch<R>(f: impl FnOnce(&mut Vec<Residue>) -> R) -> R {
     let mut guard = TlsPageSeqScratchGuard::acquire();
     f(guard.get_mut())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::MetadataFilterSpec;
+
+    #[test]
+    fn test_extract_conjunctive_seq_len_bounds_disjoint_buckets() {
+        let exact_bio = MetadataFilterSpec::parse_where(Some(
+            "len >= 120 AND len <= 300 AND mw >= 15000 AND mw <= 35000 AND gravy >= -0.4",
+        ))
+        .expect("parse exact_bio");
+        let iv = extract_conjunctive_seq_len_bounds(Some(&exact_bio.expr));
+        assert_eq!(
+            iv.spanning_length_buckets(),
+            (LengthBucket::Short, LengthBucket::Medium)
+        );
+
+        let single_bucket =
+            MetadataFilterSpec::parse_where(Some("len >= 110 AND len <= 220")).expect("parse");
+        let iv_single = extract_conjunctive_seq_len_bounds(Some(&single_bucket.expr));
+        assert_eq!(
+            iv_single.spanning_length_buckets(),
+            (LengthBucket::Short, LengthBucket::Short)
+        );
+
+        let disjunctive =
+            MetadataFilterSpec::parse_where(Some("len <= 80 OR len >= 1200")).expect("parse");
+        let iv_or = extract_conjunctive_seq_len_bounds(Some(&disjunctive.expr));
+        assert!(iv_or.covers_all_length_buckets());
+    }
 }

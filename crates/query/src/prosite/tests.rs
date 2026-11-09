@@ -451,3 +451,73 @@ fn test_named_motif_catalog_totality_and_resolution() {
     );
     assert!(page.total_matches >= 3);
 }
+
+#[test]
+fn test_terminal_packed_gates_and_teddy_selectivity_gate() {
+    use pvault_core::packed::pack_residues_5bit;
+
+    // 1. N-terminal & C-terminal packed 1-2 residue gates (INV-PROSITE-TERMINAL-PACKED-GATE)
+    let nterm = PrositePattern::compile("<M-[GAVLIMFWP]-x(2)-[ST]-[LIVM]-x(3)-[RK]").unwrap();
+    let cterm = PrositePattern::compile("[KRHQSAP]-[DENQT]-E-L>").unwrap();
+    let cterm_opt = PrositePattern::compile("K-D-E-L(0,1)>").unwrap();
+
+    for seq_str in [
+        "MVAASTAAARK",
+        "MVAASTAAARX",
+        "AVAASTAAARK",
+        "MKAASTAAARK",
+        "ACDEFGHIKLMNPQRSTVWYKDEL",
+        "ACDEFGHIKLMNPQRSTVWYKDAL",
+        "ACDEFGHIKLMNPQRSTVWYKDEE",
+        "ACDEFGHIKLMNPQRSTVWYKDE",
+        "L",
+        "EL",
+        "M",
+    ] {
+        let seq: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let packed = pack_residues_5bit(&seq);
+        let len = u16::try_from(seq.len()).unwrap();
+        assert_eq!(
+            nterm.is_match_packed(&packed, len),
+            nterm.is_match(&seq),
+            "nterm mismatch on {seq_str}"
+        );
+        assert_eq!(
+            cterm.is_match_packed(&packed, len),
+            cterm.is_match(&seq),
+            "cterm mismatch on {seq_str}"
+        );
+        assert_eq!(
+            cterm_opt.is_match_packed(&packed, len),
+            cterm_opt.is_match(&seq),
+            "cterm_opt mismatch on {seq_str}"
+        );
+    }
+
+    // 2. High-probability class Teddy anchor suppression (INV-PROSITE-TEDDY-SELECTIVITY-GATE)
+    let tm =
+        PrositePattern::compile("[LIVMFW](4)-[AVIL](3)-[LIVMFW](5)-[AVIL](3)-[LIVMFW](4)").unwrap();
+    assert!(
+        tm.branches()[0].teddy_anchor.is_none(),
+        "unselective class anchor [AVIL]-[AVIL] must be suppressed in favor of single-pass Shift-Or"
+    );
+    for seq_str in [
+        "ACDEFGHIKLMNPQRSTVWYLLLLAAALLLLLVVIILLLLACDEFGHIKLMNPQRSTVWY",
+        "LLLLAAALLLLLAAACCCLLLL",
+        "AVILAVILAVILAVILAVILAVILAVILAVIL",
+    ] {
+        let seq: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let packed = pack_residues_5bit(&seq);
+        let len = u16::try_from(seq.len()).unwrap();
+        assert_eq!(
+            tm.is_match_packed(&packed, len),
+            tm.is_match(&seq),
+            "tm packed mismatch on {seq_str}"
+        );
+        assert_eq!(
+            !tm.find_all_spans(&seq).is_empty(),
+            tm.is_match(&seq),
+            "tm spans mismatch on {seq_str}"
+        );
+    }
+}

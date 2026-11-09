@@ -136,22 +136,30 @@ pub fn insert_range_non_run(bm: &mut RoaringBitmap, start: u32, end: u32) {
                 if chunk_start + 1 < last {
                     bm.insert_range((chunk_start + 1)..last);
                 }
-                if bm.try_push(last).is_err() {
-                    bm.insert(last);
-                }
+                bm.insert(last);
             }
         }
         cur = chunk_end_u64;
     }
 }
 
+const ROARING_ARRAY_LIMIT: u32 = 4_096;
+const ROARING_CONTAINER_FULL: u32 = 65_536;
+
 /// Coalesces monotonically increasing `SeqId` insertions into contiguous `[run_start, run_end)`
 /// intervals before flushing into the underlying [`RoaringBitmap`].
+///
+/// Tracks the active 16-bit container key (`last_key`) and its cardinality (`last_key_card`)
+/// so that once a container promotes from `Store::Array` ($\le 4,096$) to `Store::Bitmap` ($> 4,096$),
+/// flushes use $O(1)$ `RoaringBitmap::insert` / `insert_range` instead of `RoaringBitmap::try_push`
+/// (which in `roaring 0.12` invokes `BitmapStore::max()` and scans up to 1,024 words backwards on every push).
 #[derive(Clone, Debug, Default)]
 pub struct MonotonicRunBitmap {
     bm: RoaringBitmap,
     run_start: u32,
     run_end: u32,
+    last_key: u16,
+    last_key_card: u32,
 }
 
 impl MonotonicRunBitmap {
@@ -162,6 +170,8 @@ impl MonotonicRunBitmap {
             bm: RoaringBitmap::new(),
             run_start: 0,
             run_end: 0,
+            last_key: 0,
+            last_key_card: 0,
         }
     }
 
@@ -169,10 +179,32 @@ impl MonotonicRunBitmap {
     #[must_use]
     pub fn with_bitmap(mut bm: RoaringBitmap) -> Self {
         bm.remove_run_compression();
-        Self {
+        let mut out = Self {
             bm,
             run_start: 0,
             run_end: 0,
+            last_key: 0,
+            last_key_card: 0,
+        };
+        out.sync_last_container_state();
+        out
+    }
+
+    #[inline]
+    fn sync_last_container_state(&mut self) {
+        if let Some(max_val) = self.bm.max() {
+            let key = (max_val >> 16) as u16;
+            let key_base = u32::from(key) << 16;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "container cardinality is at most 65_536 which fits in u32"
+            )]
+            let card = self.bm.range_cardinality(key_base..=(key_base | 0xFFFF)) as u32;
+            self.last_key = key;
+            self.last_key_card = card;
+        } else {
+            self.last_key = 0;
+            self.last_key_card = 0;
         }
     }
 
@@ -210,18 +242,113 @@ impl MonotonicRunBitmap {
     }
 
     #[inline]
+    fn flush_single(&mut self, seq_id: u32) {
+        let key = (seq_id >> 16) as u16;
+        if key == self.last_key && self.last_key_card > ROARING_ARRAY_LIMIT {
+            if self.bm.insert(seq_id) {
+                self.last_key_card += 1;
+            }
+            return;
+        }
+        if self.bm.try_push(seq_id).is_ok() {
+            if key == self.last_key && self.last_key_card > 0 {
+                self.last_key_card += 1;
+            } else {
+                self.last_key = key;
+                self.last_key_card = 1;
+            }
+        } else if self.bm.insert(seq_id) {
+            if key == self.last_key && self.last_key_card > 0 {
+                self.last_key_card += 1;
+            } else {
+                self.sync_last_container_state();
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_existing_container_span(&mut self, rem_start: u32, last: u32) {
+        let rem_len = last - rem_start + 1;
+        if self.last_key_card <= ROARING_ARRAY_LIMIT
+            && rem_len <= SHORT_RUN_PUSH_MAX_LEN
+            && self.last_key_card + rem_len <= ROARING_ARRAY_LIMIT
+        {
+            for seq_id in rem_start..=last {
+                if self.bm.try_push(seq_id).is_ok() || self.bm.insert(seq_id) {
+                    self.last_key_card += 1;
+                }
+            }
+        } else if self.last_key_card + rem_len < ROARING_CONTAINER_FULL {
+            if rem_len == 1 {
+                if self.bm.insert(rem_start) {
+                    self.last_key_card += 1;
+                }
+            } else {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "inserted count within a 16-bit container is at most 65_536"
+                )]
+                let added = self.bm.insert_range(rem_start..=last) as u32;
+                self.last_key_card += added;
+            }
+        } else {
+            if rem_start < last {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "inserted count within a 16-bit container is at most 65_536"
+                )]
+                let added = self.bm.insert_range(rem_start..last) as u32;
+                self.last_key_card += added;
+            }
+            if self.bm.insert(last) {
+                self.last_key_card += 1;
+            }
+        }
+    }
+
+    #[inline]
     pub fn flush_run(&mut self) {
         let len = self.run_end - self.run_start;
+        if len == 0 {
+            return;
+        }
+        let start = self.run_start;
+        let end = self.run_end;
+        self.run_start = 0;
+        self.run_end = 0;
         if len == 1 {
-            if self.bm.try_push(self.run_start).is_err() {
-                self.bm.insert(self.run_start);
+            self.flush_single(start);
+            return;
+        }
+        let mut cur = u64::from(start);
+        let end_u64 = u64::from(end);
+        while cur < end_u64 {
+            let next_container_boundary = ((cur >> 16) + 1) << 16;
+            let chunk_end_u64 = end_u64.min(next_container_boundary);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "cur < end_u64 <= u64::from(u32::MAX) fits in u32"
+            )]
+            let chunk_start = cur as u32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "chunk_end_u64 - 1 < end_u64 <= u64::from(u32::MAX) fits in u32"
+            )]
+            let last = (chunk_end_u64 - 1) as u32;
+            let key = (chunk_start >> 16) as u16;
+            if key == self.last_key && self.last_key_card > 0 {
+                self.flush_existing_container_span(chunk_start, last);
+            } else if self.bm.try_push(chunk_start).is_ok() {
+                self.last_key = key;
+                self.last_key_card = 1;
+                if chunk_start < last {
+                    self.flush_existing_container_span(chunk_start + 1, last);
+                }
+            } else {
+                insert_range_non_run(&mut self.bm, chunk_start, last.saturating_add(1));
+                self.sync_last_container_state();
             }
-            self.run_start = 0;
-            self.run_end = 0;
-        } else if len > 1 {
-            insert_range_non_run(&mut self.bm, self.run_start, self.run_end);
-            self.run_start = 0;
-            self.run_end = 0;
+            cur = chunk_end_u64;
         }
     }
 
@@ -1962,5 +2089,29 @@ mod tests {
             "Epidermal growth factor receptor OS=Homo sapiens OX=9606 GN=EGFR PE=1 SV=2"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_monotonic_run_bitmap_bitmap_store_promotion_and_non_run() {
+        let mut mrb = MonotonicRunBitmap::new();
+        // Insert 5,000 non-consecutive elements in container 0 to cross ROARING_ARRAY_LIMIT (4,096)
+        for i in 0..5_000u32 {
+            mrb.push_monotonic(i * 2);
+        }
+        // Also insert short and long ranges in container 0 and across into container 1
+        mrb.push_monotonic_range(10_000..10_020);
+        mrb.push_monotonic_range(11_000..12_000);
+        mrb.push_monotonic_range(65_500..65_600);
+        let mut bm = mrb.into_bitmap();
+        assert_eq!(bm.len(), 5_000 + 20 + 1_000 + 100);
+        // Must have zero Run containers (remove_run_compression returns false when none exist)
+        assert!(!bm.remove_run_compression());
+
+        // Full 65,536 container via push_monotonic_range must also remain non-Run
+        let mut full_mrb = MonotonicRunBitmap::new();
+        full_mrb.push_monotonic_range(0..65_536);
+        let mut full_bm = full_mrb.into_bitmap();
+        assert_eq!(full_bm.len(), 65_536);
+        assert!(!full_bm.remove_run_compression());
     }
 }

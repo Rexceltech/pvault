@@ -1396,39 +1396,63 @@ impl<'a> CentroidBiophysEvaluator<'a> {
     }
 
     /// Evaluates all pre-bound predicates for sequence `seq_idx` (`seq_len`), short-circuiting
-    /// on the first non-matching column.
+    /// on the first non-matching column (`INV-BIOPHYS-LAZY-MEAN-MASS`).
     #[inline]
     #[must_use]
     pub fn matches(&self, seq_idx: usize, seq_len: u16) -> bool {
-        let mass_q = if seq_idx >= self.soa.multi_member_seq_end() {
-            self.soa
-                .singleton_mean_res_mass_col()
-                .get(seq_idx - self.soa.multi_member_seq_end())
-                .copied()
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        self.matches_with_mass(seq_idx, seq_len, mass_q)
+        if !self.matches_byte_preds(seq_idx) {
+            return false;
+        }
+        if !self.complex_preds.is_empty() {
+            let mass_q = if seq_idx >= self.soa.multi_member_seq_end() {
+                self.soa
+                    .singleton_mean_res_mass_col()
+                    .get(seq_idx - self.soa.multi_member_seq_end())
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            return self.matches_complex_slow(seq_idx, seq_len, mass_q);
+        }
+        true
     }
 
-    /// Evaluates all pre-bound predicates for Range A cluster centroid `c_idx` (`seq_idx`, `seq_len`).
+    /// Evaluates all pre-bound predicates for Range A cluster centroid `c_idx` (`seq_idx`, `seq_len`),
+    /// resolving `cluster_mean_res_mass_q` lazily only when `complex_preds` is non-empty (`INV-BIOPHYS-LAZY-MEAN-MASS`).
     #[inline]
     #[must_use]
     pub fn matches_cluster_centroid(&self, c_idx: usize, seq_idx: usize, seq_len: u16) -> bool {
-        let mass_q = self
-            .soa
-            .cluster_mean_res_mass_q()
-            .get(c_idx)
-            .copied()
-            .unwrap_or(0);
-        self.matches_with_mass(seq_idx, seq_len, mass_q)
+        if !self.matches_byte_preds(seq_idx) {
+            return false;
+        }
+        if !self.complex_preds.is_empty() {
+            let mass_q = self
+                .soa
+                .cluster_mean_res_mass_q()
+                .get(c_idx)
+                .copied()
+                .unwrap_or(0);
+            return self.matches_complex_slow(seq_idx, seq_len, mass_q);
+        }
+        true
     }
 
     /// Evaluates all pre-bound predicates for sequence `seq_idx` (`seq_len`) with explicit `mean_res_mass_q`.
     #[inline]
     #[must_use]
     pub fn matches_with_mass(&self, seq_idx: usize, seq_len: u16, mean_res_mass_q: u8) -> bool {
+        if !self.matches_byte_preds(seq_idx) {
+            return false;
+        }
+        if !self.complex_preds.is_empty() {
+            return self.matches_complex_slow(seq_idx, seq_len, mean_res_mass_q);
+        }
+        true
+    }
+
+    #[inline]
+    fn matches_byte_preds(&self, seq_idx: usize) -> bool {
         if seq_idx >= self.num_seqs {
             return false;
         }
@@ -1446,9 +1470,6 @@ impl<'a> CentroidBiophysEvaluator<'a> {
                     }
                 }
             }
-        }
-        if !self.complex_preds.is_empty() {
-            return self.matches_complex_slow(seq_idx, seq_len, mean_res_mass_q);
         }
         true
     }

@@ -28,6 +28,7 @@ pub struct PrositeBranch {
     pub(super) first_fixed_code: Option<u8>,
     pub(super) first_small_class: Option<SmallClassCodes>,
     pub(super) first_entry_mask32: u32,
+    pub(super) rev_first_entry_mask32: u32,
     pub(super) composition_bounds: MotifCompositionBounds,
     pub(super) strict_syncmer_anchors: Vec<SyncmerBucketId>,
 }
@@ -139,9 +140,13 @@ impl PrositeBranch {
         };
 
         let mut first_entry_mask32 = 0u32;
+        let mut rev_first_entry_mask32 = 0u32;
         for r in 0..Residue::COUNT {
             if (fwd.char_masks[r] & fwd.start_entry_mask) != fwd.start_entry_mask {
                 first_entry_mask32 |= 1u32 << r;
+            }
+            if (rev.char_masks[r] & rev.start_entry_mask) != rev.start_entry_mask {
+                rev_first_entry_mask32 |= 1u32 << r;
             }
         }
 
@@ -160,6 +165,7 @@ impl PrositeBranch {
             first_fixed_code,
             first_small_class,
             first_entry_mask32,
+            rev_first_entry_mask32,
             composition_bounds,
             strict_syncmer_anchors,
         })
@@ -171,6 +177,39 @@ impl PrositeBranch {
             return None;
         }
         let mut state = !0u64;
+        if self.fwd.opt_mask_0 == 0 && self.fwd.start_entry_mask == 1 {
+            let masks = &self.fwd.char_masks;
+            let accept = self.fwd.accept_bit;
+            let mut base = 0usize;
+            while base + 8 <= seq.len() {
+                let chunk = &seq[base..base + 8];
+                let s0 = (state << 1) | masks[chunk[0].as_usize()];
+                let s1 = (s0 << 1) | masks[chunk[1].as_usize()];
+                let s2 = (s1 << 1) | masks[chunk[2].as_usize()];
+                let s3 = (s2 << 1) | masks[chunk[3].as_usize()];
+                let s4 = (s3 << 1) | masks[chunk[4].as_usize()];
+                let s5 = (s4 << 1) | masks[chunk[5].as_usize()];
+                let s6 = (s5 << 1) | masks[chunk[6].as_usize()];
+                let s7 = (s6 << 1) | masks[chunk[7].as_usize()];
+                let hit_acc = s0 & s1 & s2 & s3 & s4 & s5 & s6 & s7;
+                if (hit_acc & accept) == 0 {
+                    for (rel, &s) in [s0, s1, s2, s3, s4, s5, s6, s7].iter().enumerate() {
+                        if (s & accept) == 0 {
+                            return Some(base + rel);
+                        }
+                    }
+                }
+                state = s7;
+                base += 8;
+            }
+            for (rel, &res) in seq[base..].iter().enumerate() {
+                state = (state << 1) | masks[res.as_usize()];
+                if (state & accept) == 0 {
+                    return Some(base + rel);
+                }
+            }
+            return None;
+        }
         for (i, &res) in seq.iter().enumerate() {
             state = self.fwd.step(state, res);
             if (state & self.fwd.accept_bit) == 0 {
@@ -240,6 +279,7 @@ impl PrositeBranch {
                     let delta = usize::from(anchor.masks.delta);
                     let search_end = seq.len().saturating_sub(min_suf);
                     let mut cur = min_pre;
+                    let mut scanned_until = 0usize;
                     while cur + delta < search_end {
                         let rel =
                             find_teddy_pair_in_residues(&seq[cur..search_end], &anchor.masks)?;
@@ -247,12 +287,17 @@ impl PrositeBranch {
                         if anchor.exact_pair_only {
                             return Some(p + delta);
                         }
-                        let win_start = p.saturating_sub(max_pre);
+                        let win_start = p
+                            .saturating_sub(max_pre)
+                            .max(scanned_until.saturating_sub(self.fwd.len.saturating_sub(1)));
                         let win_end = (p + delta + 1 + max_suf).min(seq.len());
-                        if let Some(rel_end) =
-                            self.find_first_unanchored_shift_or(&seq[win_start..win_end])
-                        {
-                            return Some(win_start + rel_end);
+                        if win_end > scanned_until {
+                            if let Some(rel_end) =
+                                self.find_first_unanchored_shift_or(&seq[win_start..win_end])
+                            {
+                                return Some(win_start + rel_end);
+                            }
+                            scanned_until = win_end;
                         }
                         cur = p + 1;
                     }
@@ -386,6 +431,9 @@ impl PrositeBranch {
         }
         match self.anchors {
             TerminalAnchorSpec::NTerminal => {
+                if !self.passes_packed_nterm_gate(packed, start_off) {
+                    return false;
+                }
                 let win_len = slice_len.min(self.fwd.len);
                 let mut buf = [Residue::A; 64];
                 if !unpack_packed_window(packed, start_off, win_len, &mut buf) {
@@ -394,6 +442,9 @@ impl PrositeBranch {
                 self.find_first(&buf[..win_len]).is_some()
             }
             TerminalAnchorSpec::CTerminal => {
+                if !self.passes_packed_cterm_gate(packed, len_usize) {
+                    return false;
+                }
                 let win_len = slice_len.min(self.rev.len);
                 let win_start = len_usize - win_len;
                 let mut buf = [Residue::A; 64];
@@ -403,7 +454,7 @@ impl PrositeBranch {
                 self.find_first(&buf[..win_len]).is_some()
             }
             TerminalAnchorSpec::BothTermini => {
-                if slice_len > self.fwd.len {
+                if slice_len > self.fwd.len || !self.passes_packed_nterm_gate(packed, start_off) {
                     return false;
                 }
                 let mut buf = [Residue::A; 64];
@@ -450,6 +501,62 @@ impl PrositeBranch {
                 self.is_match_packed_swar(packed, start_off, len_usize)
             }
         }
+    }
+
+    #[inline]
+    fn passes_packed_nterm_gate(&self, packed: &[u8], start_off: usize) -> bool {
+        let code0 = if start_off == 0 {
+            packed[0] & 0x1F
+        } else {
+            let Ok(pos) = u16::try_from(start_off) else {
+                return false;
+            };
+            let Some(r) = unpack_residue_at(packed, CentroidPos(pos)) else {
+                return false;
+            };
+            r.as_u8()
+        };
+        if (self.first_entry_mask32 & (1u32 << code0)) == 0 {
+            return false;
+        }
+        if self.fwd.opt_mask_0 == 0 && self.fwd.min_len >= 2 && start_off == 0 && packed.len() >= 2
+        {
+            let code1 =
+                (((u16::from(packed[0]) | (u16::from(packed[1]) << 8)) >> 5) & 0x1F) as usize;
+            if code1 >= Residue::COUNT {
+                return false;
+            }
+            let s0 = (!self.fwd.start_entry_mask) | self.fwd.char_masks[usize::from(code0)];
+            let s1 = ((s0 << 1) | 1) | self.fwd.char_masks[code1];
+            if s1 == !0u64 {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn passes_packed_cterm_gate(&self, packed: &[u8], len_usize: usize) -> bool {
+        let Ok(last_pos) = u16::try_from(len_usize - 1) else {
+            return false;
+        };
+        let Some(r_last) = unpack_residue_at(packed, CentroidPos(last_pos)) else {
+            return false;
+        };
+        if (self.rev_first_entry_mask32 & (1u32 << r_last.as_u8())) == 0 {
+            return false;
+        }
+        if self.rev.opt_mask_0 == 0 && self.rev.min_len >= 2 && last_pos >= 1 {
+            let Some(r_prev) = unpack_residue_at(packed, CentroidPos(last_pos - 1)) else {
+                return false;
+            };
+            let s0 = (!self.rev.start_entry_mask) | self.rev.char_masks[r_last.as_usize()];
+            let s1 = ((s0 << 1) | 1) | self.rev.char_masks[r_prev.as_usize()];
+            if s1 == !0u64 {
+                return false;
+            }
+        }
+        true
     }
 
     #[inline]
@@ -1855,6 +1962,10 @@ pub(super) fn select_teddy_anchor_pair(
             && non_wildcard_count == 2
             && pa.min_prefix == 0
             && pb.min_suffix == 0;
+        let pair_prob_pp100m = u64::from(pa.prob_pp10k) * u64::from(pb.prob_pp10k);
+        if !exact_pair_only && pair_prob_pp100m * (total_max_len.max(1) as u64) > 25_000_000 {
+            return None;
+        }
         return Some(TeddyAnchorPair {
             masks: TeddyAnchorMasks::new(&pa.allowed, &pb.allowed, d_u8),
             lead_min_prefix: min_p,
@@ -1876,6 +1987,12 @@ pub(super) fn select_teddy_anchor_pair(
             }
             s
         })?;
+    let exact_single_only = total_min_len == 1 && total_max_len == 1 && non_wildcard_count == 1;
+    if !exact_single_only
+        && u64::from(best_single.prob_pp10k) * (total_max_len.max(1) as u64) > 2_500
+    {
+        return None;
+    }
     let (Ok(min_p), Ok(max_p), Ok(min_s), Ok(max_s)) = (
         u8::try_from(best_single.min_prefix),
         u8::try_from(best_single.max_prefix),
@@ -1890,6 +2007,6 @@ pub(super) fn select_teddy_anchor_pair(
         lead_max_prefix: max_p,
         trail_min_suffix: min_s,
         trail_max_suffix: max_s,
-        exact_pair_only: total_min_len == 1 && total_max_len == 1 && non_wildcard_count == 1,
+        exact_pair_only: exact_single_only,
     })
 }

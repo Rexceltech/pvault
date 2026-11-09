@@ -1834,29 +1834,51 @@ impl RoaringRunAccumulator {
     ) {
         let preds = cfg.compiled_biophys;
         let len_bounds = cfg.seq_len_bounds;
+        let biophys_first = len_bounds.is_some_and(|iv| iv.max().saturating_sub(iv.min()) > 32)
+            && !preds.is_empty()
+            && !preds.iter().any(CompiledBiophysPredicate::needs_seq_len);
         let mut cur = span_start;
         while cur < span_end {
             let max_to_align = (64 - (cur & 63)) & 63;
             let step_limit = if max_to_align == 0 { 64 } else { max_to_align };
             let n = (span_end - cur).min(step_limit);
-            let active_mask = if let Some(iv) = len_bounds {
-                let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-                let lo = iv.min();
-                let hi = iv.max();
-                if let Some(chunk) = seq_lens.get(cur..).and_then(|s| s.first_chunk::<64>()) {
-                    eval_u16_range_mask64_exact(chunk, lo, hi) & valid_mask
-                } else {
-                    eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi)
+            let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            if biophys_first {
+                let bio_mask = soa.evaluate_chunk64_masked(preds, seq_lens, cur, n, valid_mask);
+                if bio_mask != 0
+                    && let Some(iv) = len_bounds
+                {
+                    let lo = iv.min();
+                    let hi = iv.max();
+                    let len_mask = if let Some(chunk) =
+                        seq_lens.get(cur..).and_then(|s| s.first_chunk::<64>())
+                    {
+                        eval_u16_range_mask64_exact(chunk, lo, hi)
+                    } else {
+                        eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi)
+                    };
+                    let mask = bio_mask & len_mask;
+                    if mask != 0 {
+                        self.push_chunk64_mask(cur, mask);
+                    }
                 }
-            } else if n == 64 {
-                u64::MAX
             } else {
-                (1u64 << n) - 1
-            };
-            if active_mask != 0 {
-                let mask = soa.evaluate_chunk64_masked(preds, seq_lens, cur, n, active_mask);
-                if mask != 0 {
-                    self.push_chunk64_mask(cur, mask);
+                let active_mask = if let Some(iv) = len_bounds {
+                    let lo = iv.min();
+                    let hi = iv.max();
+                    if let Some(chunk) = seq_lens.get(cur..).and_then(|s| s.first_chunk::<64>()) {
+                        eval_u16_range_mask64_exact(chunk, lo, hi) & valid_mask
+                    } else {
+                        eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi)
+                    }
+                } else {
+                    valid_mask
+                };
+                if active_mask != 0 {
+                    let mask = soa.evaluate_chunk64_masked(preds, seq_lens, cur, n, active_mask);
+                    if mask != 0 {
+                        self.push_chunk64_mask(cur, mask);
+                    }
                 }
             }
             cur += n;
@@ -2369,13 +2391,17 @@ fn scan_centroid_block_no_residual_pred(
             &noop_cluster_pred,
         );
         if active_mask != 0 {
-            let (alive_mask, all_match_mask) = ctx.soa.evaluate_zone_chunk64(
-                ctx.cfg.compiled_biophys,
-                block_base_c + rel_base,
-                n,
-                active_mask,
-                u64::MAX,
-            );
+            let (alive_mask, all_match_mask) = if ctx.active_zone_pred_mask == 0 {
+                (active_mask, 0)
+            } else {
+                ctx.soa.evaluate_zone_chunk64(
+                    ctx.cfg.compiled_biophys,
+                    block_base_c + rel_base,
+                    n,
+                    active_mask,
+                    ctx.active_zone_pred_mask,
+                )
+            };
             let mut rem = alive_mask;
             while rem != 0 {
                 let bit = rem.trailing_zeros() as usize;
@@ -2709,20 +2735,10 @@ impl<'a> ZoneCoalesceState<'a> {
         if n > 0 {
             let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
             let some_raw_active = self.window_some_mask & valid_mask;
-            let some_raw_matched = if some_raw_active != 0 {
-                soa.evaluate_chunk64_masked_with_clusters(
-                    cfg.compiled_biophys,
-                    seq_lens,
-                    base,
-                    n,
-                    some_raw_active,
-                    self.cluster_seq_offsets,
-                )
-            } else {
-                0
-            };
-            let need_len = (some_raw_matched | (self.window_all_len_mask & valid_mask)) != 0;
-            let len_mask = if need_len && let Some(iv) = cfg.seq_len_bounds {
+            let all_len_active = self.window_all_len_mask & valid_mask;
+            let len_mask = if (some_raw_active | all_len_active) != 0
+                && let Some(iv) = cfg.seq_len_bounds
+            {
                 let lo = iv.min();
                 let hi = iv.max();
                 if let Some(chunk) = seq_lens.get(base..).and_then(|s| s.first_chunk::<64>()) {
@@ -2733,9 +2749,20 @@ impl<'a> ZoneCoalesceState<'a> {
             } else {
                 valid_mask
             };
-
-            let some_matched = some_raw_matched & len_mask;
-            let all_len_matched = self.window_all_len_mask & len_mask;
+            let some_len_active = some_raw_active & len_mask;
+            let some_matched = if some_len_active != 0 {
+                soa.evaluate_chunk64_masked_with_clusters(
+                    cfg.compiled_biophys,
+                    seq_lens,
+                    base,
+                    n,
+                    some_len_active,
+                    self.cluster_seq_offsets,
+                )
+            } else {
+                0
+            };
+            let all_len_matched = all_len_active & len_mask;
             let final_mask =
                 some_matched | all_len_matched | (self.window_all_uncond_mask & valid_mask);
             if final_mask != 0 {

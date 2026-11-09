@@ -283,8 +283,10 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + 
             Ok((vname.as_ref(), svc, bm))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let refs: Vec<(&str, &VaultService<S>, &RoaringBitmap)> =
+        per_vault_bm.iter().map(|(v, s, bm)| (*v, *s, bm)).collect();
 
-    materialize_federated_seq_page_from_bitmaps(&per_vault_bm, page, Some(&spec.expr))
+    materialize_federated_seq_page_from_bitmaps(&refs, page, Some(&spec.expr))
 }
 
 /// Evaluates `spec.expr` across `services` and encodes `[page.offset .. page.offset + page.limit)`
@@ -309,8 +311,10 @@ pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
             Ok((vname.as_ref(), svc, bm))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let refs: Vec<(&str, &VaultService<S>, &RoaringBitmap)> =
+        per_vault_bm.iter().map(|(v, s, bm)| (*v, *s, bm)).collect();
 
-    let selections = select_federated_vault_raw_ids(&per_vault_bm, page, Some(&spec.expr))?;
+    let selections = select_federated_vault_raw_ids(&refs, page, Some(&spec.expr))?;
     let mut fasta_out = Vec::with_capacity(selections.len().min(512) * 256 + 128);
     let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
 
@@ -413,20 +417,22 @@ fn finalize_top_taxon_counts(
     list
 }
 
+type VaultBitmapRef<'a, S> = (&'a str, &'a VaultService<S>, &'a RoaringBitmap);
+
 fn materialize_federated_seq_page<S: VaultStorage>(
     per_vault: &[(&str, &VaultService<S>, MetadataFilterReport)],
     page: FilterPageRequest,
     expr: Option<&FilterExpr>,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-    let refs: Vec<(&str, &VaultService<S>, RoaringBitmap)> = per_vault
+    let refs: Vec<VaultBitmapRef<'_, S>> = per_vault
         .iter()
-        .map(|(v, s, r)| (*v, *s, r.bitmap.clone()))
+        .map(|(v, s, r)| (*v, *s, &r.bitmap))
         .collect();
     materialize_federated_seq_page_from_bitmaps(&refs, page, expr)
 }
 
 fn materialize_federated_seq_page_from_bitmaps<S: VaultStorage>(
-    per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
+    per_vault: &[VaultBitmapRef<'_, S>],
     page: FilterPageRequest,
     expr: Option<&FilterExpr>,
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
@@ -463,7 +469,7 @@ fn materialize_ordinal_seq_page<'a, S, I>(
 ) -> anyhow::Result<Vec<FilteredSeqRecordDto>>
 where
     S: VaultStorage + 'a,
-    I: Iterator<Item = &'a (&'a str, &'a VaultService<S>, RoaringBitmap)>,
+    I: Iterator<Item = &'a VaultBitmapRef<'a, S>>,
 {
     let mut remaining_skip = offset;
     let mut remaining_take = take_limit;
@@ -493,7 +499,7 @@ where
 }
 
 fn select_federated_metric_ranked_entries<S: VaultStorage>(
-    per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
+    per_vault: &[VaultBitmapRef<'_, S>],
     page: FilterPageRequest,
     sort: FilterSortOrder,
     expr: Option<&FilterExpr>,
@@ -534,7 +540,7 @@ fn select_federated_metric_ranked_entries<S: VaultStorage>(
 }
 
 fn materialize_federated_band_records<S: VaultStorage>(
-    per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
+    per_vault: &[VaultBitmapRef<'_, S>],
     band: &[(usize, RankedSeqId)],
     page: FilterPageRequest,
 ) -> Vec<(usize, FilteredSeqRecordDto)> {
@@ -571,7 +577,7 @@ fn materialize_federated_band_records<S: VaultStorage>(
 }
 
 fn materialize_metric_seq_page<S: VaultStorage>(
-    per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
+    per_vault: &[VaultBitmapRef<'_, S>],
     page: FilterPageRequest,
     take_limit: usize,
     sort: FilterSortOrder,
@@ -598,7 +604,13 @@ fn materialize_metric_seq_page<S: VaultStorage>(
     let max_rank = merged[end - 1].1.primary_rank;
     let mut band_start = merged.partition_point(|(_, r)| r.primary_rank < min_rank);
     let mut band_end = merged.partition_point(|(_, r)| r.primary_rank <= max_rank);
-    let max_band = usize::from(MAX_FILTER_PAGE_LIMIT).max(end.saturating_sub(start));
+    let max_band = if page.offset > 0
+        && band_end.saturating_sub(band_start) > take_limit.saturating_mul(2).max(64)
+    {
+        end.saturating_sub(start)
+    } else {
+        usize::from(MAX_FILTER_PAGE_LIMIT).max(end.saturating_sub(start))
+    };
     if band_end.saturating_sub(band_start) > max_band {
         if end <= band_start.saturating_add(max_band) {
             band_end = band_start.saturating_add(max_band);
@@ -627,7 +639,7 @@ fn materialize_metric_seq_page<S: VaultStorage>(
 }
 
 fn select_federated_vault_raw_ids<S: VaultStorage>(
-    per_vault: &[(&str, &VaultService<S>, RoaringBitmap)],
+    per_vault: &[VaultBitmapRef<'_, S>],
     page: FilterPageRequest,
     expr: Option<&FilterExpr>,
 ) -> anyhow::Result<Vec<(usize, Vec<u32>)>> {
@@ -697,7 +709,7 @@ fn select_ordinal_vault_raw_ids<'a, S, I>(
 ) -> anyhow::Result<Vec<(usize, Vec<u32>)>>
 where
     S: VaultStorage + 'a,
-    I: Iterator<Item = (usize, &'a (&'a str, &'a VaultService<S>, RoaringBitmap))>,
+    I: Iterator<Item = (usize, &'a VaultBitmapRef<'a, S>)>,
 {
     let mut remaining_skip = offset;
     let mut remaining_take = take_limit;
