@@ -1363,9 +1363,9 @@ pub const MIN_SIGNAL_PEPTIDE_SEQ_LEN: usize = 35;
 /// Canonical 28-residue (`4 × 7` heptad) sliding window width for Lupas `COILS` (`MTIDK`) coiled-coil detection.
 pub const COILED_COIL_WINDOW: usize = 28;
 
-/// Scaled integer log-odds threshold (`220`) over a 28-residue (`4`-heptad) window for classifying
+/// Scaled integer log-odds threshold (`240`) over a 28-residue (`4`-heptad) window for classifying
 /// a Lupas `COILS` (`MTIDK`) coiled-coil segment.
-pub const COILED_COIL_28_THRESHOLD: i16 = 220;
+pub const COILED_COIL_28_THRESHOLD: i16 = 240;
 
 /// Canonical 20-residue sliding window width for Wootton-Federhen `SEG` low-complexity / IDR detection.
 pub const SEG_IDR_WINDOW: usize = 20;
@@ -1773,17 +1773,17 @@ pub fn count_tm_helices_19_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
 /// `COILED_COIL_28_THRESHOLD` without true hydrophobic core residues at `a` and `d`.
 pub const LUPAS_MTIDK_LOG_ODDS_32: [[i8; 8]; 32] = [
     [-4, 6, 5, -2, 3, 6, 3, 0],             // A (0)
-    [2, -12, -12, 2, -12, -12, -12, 0],     // C (1)
+    [-4, -12, -12, -4, -12, -12, -12, 0],   // C (1)
     [-56, 7, 7, -56, 4, 7, 5, 0],           // D (2)
-    [-48, 10, 10, -48, 14, 9, 12, 0],       // E (3)
+    [-48, 10, 10, -48, 13, 9, 11, 0],       // E (3)
     [6, -14, -14, 8, -14, -14, -14, 0],     // F (4)
     [-56, -24, -24, -56, -24, -20, -24, 0], // G (5)
     [-16, 3, 3, -16, 3, 3, 3, 0],           // H (6)
     [32, -10, -12, 28, -10, -12, -10, 0],   // I (7)
-    [-42, 9, 9, -46, 12, 9, 12, 0],         // K (8)
+    [-42, 9, 9, -46, 12, 9, 11, 0],         // K (8)
     [35, -6, -8, 42, -8, -8, -8, 0],        // L (9)
     [22, -4, -6, 24, -4, -6, -6, 0],        // M (10)
-    [8, 5, 5, -20, 4, 6, 4, 0],             // N (11)
+    [4, 5, 5, -20, 4, 6, 4, 0],             // N (11)
     [-64, -40, -40, -64, -40, -40, -40, 0], // P (12)
     [-28, 8, 8, -24, 11, 8, 10, 0],         // Q (13)
     [-42, 8, 8, -46, 11, 8, 11, 0],         // R (14)
@@ -2327,49 +2327,66 @@ fn push_or_merge_topology_span(
     });
 }
 
-/// Classifies the Harbury (1993) / Woolfson `LOGICOIL` oligomerization state of a coiled-coil
-/// span (`[start_pos, end_pos]`, 1-based closed) from its `a` (`(idx + phase) % 7 == 0`) and
-/// `d` (`(idx + phase) % 7 == 3`) core residue occupancy (`INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
-#[inline]
-#[must_use]
-fn classify_coiled_coil_oligomer_state(
-    residues: &[Residue],
-    start_pos: u16,
-    end_pos: u16,
-    best_phase: usize,
-) -> CoiledCoilOligomerState {
-    let start_idx = usize::from(start_pos.saturating_sub(1));
-    let end_idx = usize::from(end_pos).min(residues.len());
-    let mut iv_at_a = 0u16;
-    let mut l_at_a = 0u16;
-    let mut n_at_a = 0u16;
-    let mut iv_at_d = 0u16;
-    let mut l_at_d = 0u16;
-    for (idx, &r) in residues.iter().enumerate().take(end_idx).skip(start_idx) {
-        let reg = (idx + best_phase) % 7;
-        let code = r.as_u8() & 0x1F;
-        if reg == 0 {
-            if code == 7 || code == 17 {
-                iv_at_a = iv_at_a.saturating_add(1);
-            } else if code == 9 {
-                l_at_a = l_at_a.saturating_add(1);
-            } else if code == 11 {
-                n_at_a = n_at_a.saturating_add(1);
-            }
-        } else if reg == 3 {
-            if code == 7 || code == 17 {
-                iv_at_d = iv_at_d.saturating_add(1);
-            } else if code == 9 {
-                l_at_d = l_at_d.saturating_add(1);
+/// Incremental Harbury (1993) / Woolfson `LOGICOIL` `a` and `d` core residue counter
+/// across merged coiled-coil windows (`INV-CC-HARBURY-OLIGOMER-STUTTER-2`).
+#[derive(Copy, Clone, Default)]
+struct CoiledCoilCoreCounts {
+    iv_at_a: u16,
+    l_at_a: u16,
+    n_at_a: u16,
+    iv_at_d: u16,
+    l_at_d: u16,
+}
+
+impl CoiledCoilCoreCounts {
+    #[inline]
+    fn accumulate_range(
+        &mut self,
+        residues: &[Residue],
+        start_idx: usize,
+        end_idx: usize,
+        phase: usize,
+    ) {
+        let clamped_end = end_idx.min(residues.len());
+        if start_idx >= clamped_end {
+            return;
+        }
+        for (idx, &r) in residues
+            .iter()
+            .enumerate()
+            .take(clamped_end)
+            .skip(start_idx)
+        {
+            let reg = (idx + phase) % 7;
+            let code = r.as_u8() & 0x1F;
+            if reg == 0 {
+                if code == 7 || code == 17 {
+                    self.iv_at_a = self.iv_at_a.saturating_add(1);
+                } else if code == 9 {
+                    self.l_at_a = self.l_at_a.saturating_add(1);
+                } else if code == 11 {
+                    self.n_at_a = self.n_at_a.saturating_add(1);
+                }
+            } else if reg == 3 {
+                if code == 7 || code == 17 {
+                    self.iv_at_d = self.iv_at_d.saturating_add(1);
+                } else if code == 9 {
+                    self.l_at_d = self.l_at_d.saturating_add(1);
+                }
             }
         }
     }
-    if l_at_a > l_at_d && iv_at_d > iv_at_a {
-        CoiledCoilOligomerState::Tetramer
-    } else if iv_at_a >= 2 && iv_at_d >= 2 && n_at_a == 0 {
-        CoiledCoilOligomerState::Trimer
-    } else {
-        CoiledCoilOligomerState::ParallelDimer
+
+    #[inline]
+    #[must_use]
+    const fn classify(self) -> CoiledCoilOligomerState {
+        if self.l_at_a > self.l_at_d && self.iv_at_d > self.iv_at_a {
+            CoiledCoilOligomerState::Tetramer
+        } else if self.iv_at_a >= 2 && self.iv_at_d >= 2 && self.n_at_a == 0 {
+            CoiledCoilOligomerState::Trimer
+        } else {
+            CoiledCoilOligomerState::ParallelDimer
+        }
     }
 }
 
@@ -2435,7 +2452,7 @@ fn append_coiled_coil_topology_spans(
     let mut win_len = 0usize;
     let mut phase_sum = [0i16; 7];
     let mut active_phase = 0usize;
-    let mut dominant_phase = 0usize;
+    let mut core_counts = CoiledCoilCoreCounts::default();
     for (idx, &r) in residues[..seq_len].iter().enumerate() {
         let code = r.as_u8() & 0x1F;
         let in_rot = &LUPAS_MTIDK_PHASE_LUT[usize::from(code)][pos_mod7];
@@ -2488,29 +2505,33 @@ fn append_coiled_coil_topology_spans(
                             Some(last.heptad_stutters.unwrap_or(0).saturating_add(1));
                         active_phase = best_phase;
                     }
+                    let prev_end_idx = usize::from(last.end_pos);
                     last.end_pos = last.end_pos.max(end_pos);
+                    core_counts.accumulate_range(
+                        residues,
+                        prev_end_idx,
+                        usize::from(last.end_pos),
+                        active_phase,
+                    );
                     if score > last.peak_score {
                         last.peak_score = score;
-                        dominant_phase = best_phase;
                     }
-                    last.oligomer_state = Some(classify_coiled_coil_oligomer_state(
-                        residues,
-                        last.start_pos,
-                        last.end_pos,
-                        dominant_phase,
-                    ));
+                    last.oligomer_state = Some(core_counts.classify());
                 } else {
                     active_phase = best_phase;
-                    dominant_phase = best_phase;
-                    let oligomer = classify_coiled_coil_oligomer_state(
-                        residues, start_pos, end_pos, best_phase,
+                    core_counts = CoiledCoilCoreCounts::default();
+                    core_counts.accumulate_range(
+                        residues,
+                        usize::from(start_pos.saturating_sub(1)),
+                        usize::from(end_pos),
+                        best_phase,
                     );
                     spans.push(TopologySpanDto {
                         kind: TopologySpanKind::CoiledCoil,
                         start_pos,
                         end_pos,
                         peak_score: score,
-                        oligomer_state: Some(oligomer),
+                        oligomer_state: Some(core_counts.classify()),
                         heptad_stutters: Some(0),
                     });
                 }

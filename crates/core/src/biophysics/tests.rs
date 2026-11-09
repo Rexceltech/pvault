@@ -815,15 +815,25 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
     assert_eq!(count_coiled_coils_28(&tpm1), 1);
     assert_eq!(count_coiled_coils_28_packed(&tpm1_packed, tpm1.len()), 1);
 
-    // 3. Monomeric Alanine-core charged single alpha-helices ((AEEAKKE)_4 and (AEEEKKE)_4)
-    // and transmembrane helices MUST score 0 coiled coils under Lupas (1996) 2.5x core weighting:
+    // 3. Monomeric Alanine-core charged single alpha-helices ((AEEAKKE)_4, (AEEEKKE)_4),
+    // coreless N/A or N/C acidic repeats ((NEEAEEE)_4, (NEECEEE)_4), and transmembrane helices
+    // MUST score 0 coiled coils under Lupas (1996) 2.5x core weighting:
     let sah_ala_1 = parse_seq("AEEAKKEAEEAKKEAEEAKKEAEEAKKEAEEAKKE");
     let sah_ala_2 = parse_seq("AEEEKKEAEEEKKEAEEEKKEAEEEKKEAEEEKKE");
+    let sah_na = parse_seq("NEEAEEENEEAEEENEEAEEENEEAEEENEEAEEE");
+    let sah_nc = parse_seq("NEECEEENEECEEENEECEEENEECEEENEECEEE");
     let tm_helix = parse_seq("LVILFAVIGVLLFIVPALIVFLAVLIFV");
-    for neg in [&sah_ala_1, &sah_ala_2, &tm_helix] {
+    for (idx, neg) in [&sah_ala_1, &sah_ala_2, &sah_na, &sah_nc, &tm_helix]
+        .into_iter()
+        .enumerate()
+    {
         let pck = pack_residues_5bit(neg);
-        assert_eq!(count_coiled_coils_28(neg), 0);
-        assert_eq!(count_coiled_coils_28_packed(&pck, neg.len()), 0);
+        assert_eq!(count_coiled_coils_28(neg), 0, "failed on neg={idx}");
+        assert_eq!(
+            count_coiled_coils_28_packed(&pck, neg.len()),
+            0,
+            "failed packed on neg={idx}"
+        );
     }
 
     // 4. Harbury (1993) oligomer state classification (ParallelDimer vs Trimer vs Tetramer):
@@ -867,9 +877,11 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
         Some(CoiledCoilOligomerState::Tetramer)
     );
 
-    // 5. Internal +4 heptad stutter shift detection (`heptad_stutters >= 1`):
-    // 4 heptads of IEKLKKE + 4-residue stutter insert (IEKL) + 4 heptads of IEKLKKE
-    let stutter_seq = parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLIEKLKKEIEKLKKEIEKLKKEIEKLKKE");
+    // 5. Internal +4 heptad stutter shift detection (`heptad_stutters >= 1`) & phase-aware
+    // oligomer state preservation when post-stutter segment is longer than pre-stutter segment:
+    // 4 heptads of IEKLKKE + 4-residue stutter insert (IEKL) + 6 heptads of IEKLKKE
+    let stutter_seq =
+        parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE");
     let stutter_crop = compute_soluble_core_crop(&stutter_seq);
     let stutter_cc = stutter_crop
         .topology_spans
@@ -880,6 +892,10 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
         stutter_cc.heptad_stutters.unwrap_or(0) >= 1,
         "expected >= 1 heptad stutter shift, got {:?}",
         stutter_cc.heptad_stutters
+    );
+    assert_eq!(
+        stutter_cc.oligomer_state,
+        Some(CoiledCoilOligomerState::ParallelDimer)
     );
 
     // 6. Coiled-coil protection against false SEG-20 IDR truncation (`INV-CC-SOLUBLE-CORE-PROTECT-3`):
