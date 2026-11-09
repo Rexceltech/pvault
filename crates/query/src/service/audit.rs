@@ -1589,12 +1589,17 @@ fn make_chain_pass_diagnostic(
     code: &str,
     message: String,
 ) -> ConstructDiagnosticItemDto {
+    let resolved_span = span_1based.or_else(|| {
+        let cp = &chain.cleavage_profile;
+        (cp.mature_end_1based >= cp.mature_start_1based && cp.mature_end_1based >= 1)
+            .then_some([cp.mature_start_1based, cp.mature_end_1based])
+    });
     ConstructDiagnosticItemDto {
         severity: ConstructDiagnosticSeverity::Pass,
         category,
         chain_index: Some(chain.chain_index),
         chain_header: Some(chain.header.clone()),
-        span_1based,
+        span_1based: resolved_span,
         code: code.to_owned(),
         message,
         remediation: None,
