@@ -583,14 +583,12 @@ impl<S: VaultStorage> McpServer<S> {
             return;
         };
         if let Some(arr) = obj.get_mut("diagnostics").and_then(Value::as_array_mut) {
-            if arr.len() > 5 {
-                arr.retain(|d| {
-                    !matches!(
-                        d.get("severity").and_then(Value::as_str),
-                        Some("pass" | "info")
-                    )
-                });
-            }
+            arr.retain(|d| {
+                !matches!(
+                    d.get("severity").and_then(Value::as_str),
+                    Some("pass" | "info")
+                )
+            });
             arr.truncate(5);
         }
         if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
