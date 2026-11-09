@@ -15,6 +15,102 @@ use std::sync::OnceLock;
 
 static INITIALIZED_THREADS: OnceLock<usize> = OnceLock::new();
 
+/// BSD `sysexits.h` `EX_CONFIG` exit code (`78`) emitted when the host CPU lacks required SIMD instructions.
+pub const EX_CONFIG_EXIT_CODE: i32 = 78;
+
+/// Target CPU instruction-set verification policy enforced before Rayon or `mmap` initialization (`INV-DISTROLESS-PID1-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HostCpuIsaPolicy {
+    /// Requires `avx2`, `bmi1`, and `bmi2` in `/proc/cpuinfo` `flags`.
+    X86_64V3 = 0,
+    /// Requires `asimd`, `crc32`, and `sha2` in `/proc/cpuinfo` `Features` (AWS Graviton / ARMv8.2+).
+    Aarch64Asimd = 1,
+    /// Other architectures or non-Linux targets.
+    Unchecked = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<HostCpuIsaPolicy>>() == 1);
+
+impl HostCpuIsaPolicy {
+    /// Returns the compile-time target ISA verification policy.
+    #[must_use]
+    pub const fn current_target() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::X86_64V3
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Aarch64Asimd
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            Self::Unchecked
+        }
+    }
+}
+
+/// Validates `/proc/cpuinfo` content against `policy`.
+///
+/// Foreign-architecture or virtualized `/proc/cpuinfo` content that lacks the target architecture's
+/// feature line (`flags` on `x86_64`, `Features` on `aarch64`) is treated as unchecked (`Ok(())`).
+///
+/// # Errors
+/// Returns an actionable diagnostic string if a required CPU feature token is missing.
+pub fn verify_cpuinfo_text(
+    policy: HostCpuIsaPolicy,
+    cpuinfo: &str,
+    source_path: &str,
+    binary_name: &str,
+) -> Result<(), String> {
+    let (label, required_flags, isa_name): (&str, &[&str], &str) = match policy {
+        HostCpuIsaPolicy::X86_64V3 => ("flags", &["avx2", "bmi1", "bmi2"], "x86-64-v3 SIMD"),
+        HostCpuIsaPolicy::Aarch64Asimd => (
+            "Features",
+            &["asimd", "crc32", "sha2"],
+            "ARMv8.2+ NEON/CRC32/SHA2",
+        ),
+        HostCpuIsaPolicy::Unchecked => return Ok(()),
+    };
+
+    let Some(feature_rhs) = cpuinfo.lines().find_map(|line| {
+        let (lhs, rhs) = line.split_once(':')?;
+        (lhs.trim() == label).then_some(rhs)
+    }) else {
+        return Ok(());
+    };
+
+    for &required in required_flags {
+        if !feature_rhs.split_whitespace().any(|tok| tok == required) {
+            return Err(format!(
+                "[{binary_name}] ERROR: {binary_name} requires {isa_name} ({required} missing in {source_path})."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies host CPU instruction-set features against [`HostCpuIsaPolicy::current_target()`],
+/// exiting with [`EX_CONFIG_EXIT_CODE`] (`78`) if `/proc/cpuinfo` (`PVAULT_CPUINFO_PATH`) reports
+/// a missing required SIMD instruction set.
+pub fn verify_host_cpu_features(binary_name: &str) {
+    let cpuinfo_path =
+        std::env::var("PVAULT_CPUINFO_PATH").unwrap_or_else(|_| "/proc/cpuinfo".to_owned());
+    let Ok(cpuinfo) = std::fs::read_to_string(&cpuinfo_path) else {
+        return;
+    };
+    if let Err(msg) = verify_cpuinfo_text(
+        HostCpuIsaPolicy::current_target(),
+        &cpuinfo,
+        &cpuinfo_path,
+        binary_name,
+    ) {
+        eprintln!("{msg}");
+        std::process::exit(EX_CONFIG_EXIT_CODE);
+    }
+}
+
 /// Execution topology for the global Rayon compute pool (`INV-DOMAIN-ADT-NICHE-0`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RayonPoolMode {
@@ -200,4 +296,66 @@ pub fn init_rayon_pool(override_threads: Option<usize>) -> usize {
         let _ = builder.build_global();
         threads
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_cpuinfo_text_x86_64_and_aarch64_graviton() {
+        let valid_x86 = "processor\t: 0\nflags\t\t: fpu sse4_2 popcnt avx avx2 bmi1 bmi2\n";
+        assert!(
+            verify_cpuinfo_text(
+                HostCpuIsaPolicy::X86_64V3,
+                valid_x86,
+                "/proc/cpuinfo",
+                "pvault"
+            )
+            .is_ok()
+        );
+
+        let missing_bmi2 = "processor\t: 0\nflags\t\t: fpu sse4_2 popcnt avx avx2 bmi1\n";
+        let err = verify_cpuinfo_text(
+            HostCpuIsaPolicy::X86_64V3,
+            missing_bmi2,
+            "/proc/cpuinfo",
+            "pvault",
+        )
+        .unwrap_err();
+        assert!(err.contains("bmi2 missing"), "got: {err}");
+        assert!(err.contains("[pvault] ERROR:"), "got: {err}");
+
+        let valid_graviton = "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp\n";
+        assert!(
+            verify_cpuinfo_text(
+                HostCpuIsaPolicy::Aarch64Asimd,
+                valid_graviton,
+                "/proc/cpuinfo",
+                "pvault-server"
+            )
+            .is_ok()
+        );
+
+        let missing_sha2 = "processor\t: 0\nFeatures\t: fp asimd crc32\n";
+        let err_arm = verify_cpuinfo_text(
+            HostCpuIsaPolicy::Aarch64Asimd,
+            missing_sha2,
+            "/proc/cpuinfo",
+            "pvault-server",
+        )
+        .unwrap_err();
+        assert!(err_arm.contains("sha2 missing"), "got: {err_arm}");
+
+        // Foreign-architecture `/proc/cpuinfo` without target label is ignored cleanly.
+        assert!(
+            verify_cpuinfo_text(
+                HostCpuIsaPolicy::X86_64V3,
+                valid_graviton,
+                "/proc/cpuinfo",
+                "pvault"
+            )
+            .is_ok()
+        );
+    }
 }

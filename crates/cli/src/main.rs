@@ -15,7 +15,7 @@ use pvault_query::colabfold::ParalogPairingStrategy;
 use pvault_query::reader::{ClusterSelector, MsaHeaderFormat};
 use pvault_storage::config::{CliResourceOverrides, PvaultResourceConfig};
 use pvault_storage::metadata::HeaderPageCodec;
-use pvault_storage::runtime::init_rayon_pool;
+use pvault_storage::runtime::{init_rayon_pool, verify_host_cpu_features};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
@@ -842,6 +842,7 @@ enum Commands {
 }
 
 fn main() -> anyhow::Result<()> {
+    verify_host_cpu_features("pvault");
     let cli = Cli::parse();
     let cli_threads = match cli.threads {
         Some(n) => Some(

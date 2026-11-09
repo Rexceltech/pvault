@@ -4,6 +4,7 @@ use pvault_mcp::McpServer;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::reader::VaultReader;
+use pvault_storage::runtime::verify_host_cpu_features;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use std::sync::Arc;
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 fn main() -> anyhow::Result<()> {
+    verify_host_cpu_features("pvault-mcp");
     let mut vault_path: Option<PathBuf> = None;
     let mut p3d_path: Option<PathBuf> = None;
 
