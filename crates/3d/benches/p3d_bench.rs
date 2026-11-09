@@ -8,6 +8,10 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_3d::constellation::ConstellationSpec;
 use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
+use pvault_3d::hse::{
+    ResidueEvolutionaryPrior, compute_spatial_conservation_hse_and_sap,
+    detect_serp_crystallization_patches, propose_pross_surface_rescue,
+};
 use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt_normalized};
 use pvault_3d::nerf::{
     AnchoredTorsionFrame, BackboneResidueAtoms, QuantizedResidueTorsion, dist_sq,
@@ -264,6 +268,40 @@ fn bench_p3d(c: &mut Criterion) {
                     .matches_stage2_frame(black_box(&fx.seq), black_box(&fx.frame), 0, 0)
                     .expect("matches_stage2_frame");
             black_box(s2)
+        });
+    });
+
+    group.throughput(Throughput::Elements(393));
+    group.bench_function("hse_sap_serp_393aa", |b| {
+        let fx = fixture_393aa();
+        let priors: Vec<ResidueEvolutionaryPrior> = fx
+            .seq
+            .iter()
+            .enumerate()
+            .map(|(i, &wt)| ResidueEvolutionaryPrior {
+                construct_pos_1based: u16::try_from(i + 1).expect("pos fits u16"),
+                wt_residue: wt,
+                aa_log2_odds: [1.2; 20],
+                aa_freq_pct: [15; 20],
+                shannon_entropy_bits: 1.5,
+                occupancy: 0.95,
+                is_protected_site: false,
+                has_msa_coverage: true,
+            })
+            .collect();
+        b.iter(|| {
+            let (hotspots, _) = compute_spatial_conservation_hse_and_sap(
+                black_box(&fx.atoms),
+                Some(black_box(&fx.seq)),
+                None,
+            );
+            let pross = propose_pross_surface_rescue(black_box(&hotspots), black_box(&priors));
+            let serp = detect_serp_crystallization_patches(
+                black_box(&fx.atoms),
+                black_box(&hotspots),
+                black_box(&priors),
+            );
+            black_box((pross.len(), serp.len()))
         });
     });
 

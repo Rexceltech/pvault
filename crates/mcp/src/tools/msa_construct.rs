@@ -322,7 +322,85 @@ impl<S: VaultStorage> McpServer<S> {
             .is_some_and(|v| !v.is_empty());
         let has_dms = params.scan_mutagenesis_span.is_some();
 
-        let (ep_max_cols, ep_top_k) = match audit_mode {
+        let (ep_max_cols, ep_top_k) = Self::epistasis_bounds(&params, &audit_mode);
+        let (clade_profile, hoisted) = svc.build_hoisted_epistasis_table_with_clade(
+            ClusterSelector::ById(cluster_id),
+            scope_bm.as_ref(),
+            ep_max_cols,
+            ep_top_k,
+        )?;
+
+        let include_epistasis = matches!(
+            audit_mode,
+            ConstructAuditMode::ViolationsAndEpistasis { .. }
+        );
+        let mut val = match audit_mode {
+            ConstructAuditMode::EpistasisOnly { .. } => {
+                let report = &hoisted.epistasis_report;
+                json!({
+                    "vault": concrete_vname,
+                    "cluster_id": report.cluster_id.get(),
+                    "evaluated_seqs": clade_profile.matched_seq_count,
+                    "epistasis_gating_mode": hoisted.gating_mode,
+                    "active_columns": report.active_columns,
+                    "top_couplings": report.top_couplings,
+                })
+            }
+            ConstructAuditMode::ViolationsOnly { construct_residues }
+            | ConstructAuditMode::ViolationsAndEpistasis {
+                construct_residues, ..
+            } => {
+                let mut v = Self::evaluate_construct_violations_json(
+                    &svc,
+                    &concrete_vname,
+                    cluster_id,
+                    scope_bm.as_ref(),
+                    &construct_residues,
+                    &clade_profile,
+                    &hoisted,
+                )?;
+                if include_epistasis && let Some(obj) = v.as_object_mut() {
+                    let report = &hoisted.epistasis_report;
+                    obj.insert("active_columns".to_owned(), json!(report.active_columns));
+                    obj.insert("top_couplings".to_owned(), json!(report.top_couplings));
+                }
+                if params.include_rescue
+                    && let Some(obj) = v.as_object_mut()
+                {
+                    let rescue = svc.evaluate_construct_rescue_report(
+                        cluster_id,
+                        &construct_residues,
+                        &clade_profile,
+                        &hoisted,
+                        6,
+                        3,
+                    );
+                    obj.insert(
+                        "construct_rescue".to_owned(),
+                        serde_json::to_value(&rescue)?,
+                    );
+                }
+                v
+            }
+        };
+
+        if has_batch || has_dms {
+            self.attach_hoisted_batch_and_dms(&hoisted, &params, &mut val)?;
+        } else if let Some(ref out_path) = params.output_path {
+            let full_bytes = serde_json::to_vec_pretty(&val)?;
+            self.stamp_exported_artifact(out_path, full_bytes, &mut val)?;
+        }
+        Self::enforce_evaluate_construct_frame_budget(&mut val, params.include_rescue);
+
+        Ok(val)
+    }
+
+    #[inline]
+    fn epistasis_bounds(
+        params: &EvaluateConstructParams,
+        audit_mode: &ConstructAuditMode,
+    ) -> (usize, usize) {
+        match *audit_mode {
             ConstructAuditMode::EpistasisOnly {
                 max_active_cols,
                 top_k,
@@ -336,67 +414,7 @@ impl<S: VaultStorage> McpServer<S> {
                 params.max_active_cols.unwrap_or(32).clamp(2, 64),
                 params.top_k.unwrap_or(8).clamp(1, 16),
             ),
-        };
-        let (clade_profile, hoisted) = svc.build_hoisted_epistasis_table_with_clade(
-            ClusterSelector::ById(cluster_id),
-            scope_bm.as_ref(),
-            ep_max_cols,
-            ep_top_k,
-        )?;
-
-        let mut val = match audit_mode {
-            ConstructAuditMode::EpistasisOnly { .. } => {
-                let report = &hoisted.epistasis_report;
-                json!({
-                    "vault": concrete_vname,
-                    "cluster_id": report.cluster_id.get(),
-                    "evaluated_seqs": clade_profile.matched_seq_count,
-                    "epistasis_gating_mode": hoisted.gating_mode,
-                    "active_columns": report.active_columns,
-                    "top_couplings": report.top_couplings,
-                })
-            }
-            ConstructAuditMode::ViolationsOnly { construct_residues } => {
-                Self::evaluate_construct_violations_json(
-                    &svc,
-                    &concrete_vname,
-                    cluster_id,
-                    scope_bm.as_ref(),
-                    &construct_residues,
-                    &clade_profile,
-                    &hoisted,
-                )?
-            }
-            ConstructAuditMode::ViolationsAndEpistasis {
-                construct_residues, ..
-            } => {
-                let mut v = Self::evaluate_construct_violations_json(
-                    &svc,
-                    &concrete_vname,
-                    cluster_id,
-                    scope_bm.as_ref(),
-                    &construct_residues,
-                    &clade_profile,
-                    &hoisted,
-                )?;
-                let report = &hoisted.epistasis_report;
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("active_columns".to_owned(), json!(report.active_columns));
-                    obj.insert("top_couplings".to_owned(), json!(report.top_couplings));
-                }
-                v
-            }
-        };
-
-        if has_batch || has_dms {
-            self.attach_hoisted_batch_and_dms(&hoisted, &params, &mut val)?;
-        } else if let Some(ref out_path) = params.output_path {
-            let full_bytes = serde_json::to_vec_pretty(&val)?;
-            self.stamp_exported_artifact(out_path, full_bytes, &mut val)?;
         }
-        Self::enforce_evaluate_construct_frame_budget(&mut val);
-
-        Ok(val)
     }
 
     fn stamp_exported_artifact(
@@ -417,8 +435,14 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(())
     }
 
-    fn enforce_evaluate_construct_frame_budget(val: &mut Value) {
+    fn enforce_evaluate_construct_frame_budget(val: &mut Value, include_rescue: bool) {
         const STAGE_A_PAYLOAD_TARGET_BYTES: usize = 1750;
+        const RESCUE_PAYLOAD_TARGET_BYTES: usize = 3600;
+        let target_bytes = if include_rescue {
+            RESCUE_PAYLOAD_TARGET_BYTES
+        } else {
+            STAGE_A_PAYLOAD_TARGET_BYTES
+        };
         if let Some(obj) = val.as_object_mut()
             && let Some(crop) = obj
                 .get_mut("soluble_core_crop")
@@ -432,39 +456,11 @@ impl<S: VaultStorage> McpServer<S> {
                 crop.remove("topology_spans");
             }
         }
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
+        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
             return;
         }
-        if let Some(obj) = val.as_object_mut() {
-            if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
-                arr.truncate(6);
-            }
-            if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
-                arr.truncate(6);
-            }
-            if let Some(surf) = obj.get_mut("surface_audit").and_then(Value::as_object_mut) {
-                if let Some(arr) = surf
-                    .get_mut("surface_aggregation_patches")
-                    .and_then(Value::as_array_mut)
-                {
-                    arr.truncate(2);
-                }
-                if let Some(arr) = surf
-                    .get_mut("exposed_free_cysteines")
-                    .and_then(Value::as_array_mut)
-                {
-                    arr.truncate(2);
-                }
-            }
-            if let Some(crop) = obj
-                .get_mut("soluble_core_crop")
-                .and_then(Value::as_object_mut)
-                && let Some(arr) = crop.get_mut("topology_spans").and_then(Value::as_array_mut)
-            {
-                arr.truncate(4);
-            }
-        }
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
+        Self::truncate_stage1_construct_arrays(val);
+        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
             return;
         }
         if let Some(obj) = val.as_object_mut()
@@ -475,7 +471,7 @@ impl<S: VaultStorage> McpServer<S> {
             crop.remove("topology_spans");
             crop.remove("rationale");
         }
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= STAGE_A_PAYLOAD_TARGET_BYTES {
+        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
             return;
         }
         if let Some(obj) = val.as_object_mut() {
@@ -486,6 +482,67 @@ impl<S: VaultStorage> McpServer<S> {
             if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
                 arr.truncate(4);
             }
+            if let Some(rescue) = obj
+                .get_mut("construct_rescue")
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(arr) = rescue
+                    .get_mut("pross_rescue_mutations")
+                    .and_then(Value::as_array_mut)
+                {
+                    arr.truncate(2);
+                }
+                if let Some(arr) = rescue.get_mut("serp_patches").and_then(Value::as_array_mut) {
+                    arr.truncate(1);
+                }
+            }
+        }
+    }
+
+    fn truncate_stage1_construct_arrays(val: &mut Value) {
+        let Some(obj) = val.as_object_mut() else {
+            return;
+        };
+        if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
+            arr.truncate(6);
+        }
+        if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
+            arr.truncate(6);
+        }
+        if let Some(rescue) = obj
+            .get_mut("construct_rescue")
+            .and_then(Value::as_object_mut)
+        {
+            if let Some(arr) = rescue
+                .get_mut("pross_rescue_mutations")
+                .and_then(Value::as_array_mut)
+            {
+                arr.truncate(4);
+            }
+            if let Some(arr) = rescue.get_mut("serp_patches").and_then(Value::as_array_mut) {
+                arr.truncate(2);
+            }
+        }
+        if let Some(surf) = obj.get_mut("surface_audit").and_then(Value::as_object_mut) {
+            if let Some(arr) = surf
+                .get_mut("surface_aggregation_patches")
+                .and_then(Value::as_array_mut)
+            {
+                arr.truncate(2);
+            }
+            if let Some(arr) = surf
+                .get_mut("exposed_free_cysteines")
+                .and_then(Value::as_array_mut)
+            {
+                arr.truncate(2);
+            }
+        }
+        if let Some(crop) = obj
+            .get_mut("soluble_core_crop")
+            .and_then(Value::as_object_mut)
+            && let Some(arr) = crop.get_mut("topology_spans").and_then(Value::as_array_mut)
+        {
+            arr.truncate(4);
         }
     }
 

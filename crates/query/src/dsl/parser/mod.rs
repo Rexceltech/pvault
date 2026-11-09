@@ -152,6 +152,12 @@ impl<'a> Parser<'a> {
                 }
                 Ok(FilterExpr::Handle(h.to_owned()))
             }
+            Token::Ident(ident) if ident.eq_ignore_ascii_case("abs") => {
+                self.next();
+                self.bump_nodes(1, sp.offset)?;
+                let pred = self.parse_abs_predicate(sp.offset)?;
+                Ok(FilterExpr::Pred(pred))
+            }
             Token::Ident(ident)
                 if ident.eq_ignore_ascii_case("clusters_of")
                     || ident.eq_ignore_ascii_case("cluster_of") =>
@@ -286,6 +292,7 @@ impl<'a> Parser<'a> {
             F::Mw => self.parse_bio(raw, Bm::MolecularWeightDa, false),
             F::AliphaticIndex => self.parse_bio(raw, Bm::AliphaticIndex, false),
             F::Pro => self.parse_bio(raw, Bm::ProCount, false),
+            F::ProPct => self.parse_bio(raw, Bm::ProPct, true),
             F::A280 => self.parse_bio(raw, Bm::Uv280Extinction, false),
             F::Fcr => self.parse_bio(raw, Bm::FractionChargedResidues, false),
             F::MaxHydro19 => self.parse_bio(raw, Bm::MaxHydropathyWindow19, false),

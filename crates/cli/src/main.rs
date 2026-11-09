@@ -492,6 +492,9 @@ pub(crate) struct EvaluateConstructArgs {
     /// Top-K coupled pairs or DMS mutants to report (`1..=64`, default `16`)
     #[arg(long, default_value_t = 16)]
     pub(crate) top_k: usize,
+    /// Include wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN, `E18` `SERp`, `E19` N-Degron & `MAP`)
+    #[arg(long)]
+    pub(crate) include_rescue: bool,
     /// Optional output path to write the full JSON construct & DMS landscape report
     #[arg(short, long)]
     pub(crate) output: Option<PathBuf>,
@@ -540,6 +543,9 @@ pub(crate) struct FilterArgs {
     /// SQL-style 4-tier filter expression (e.g. `"tax_id = 9606 AND description ~= 'kinase' AND arch = 'SH2~SH3~Pkinase' AND len IN 150..350 AND gravy < 0 AND n_term_gravy(24) >= 1.2 AND c_term_charge <= -2.0 AND plddt >= 85"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
+    /// Optional sort order or multi-column sort chain (e.g. `"plddt_desc,len_asc"` or `"gravy ASC, len ASC"`)
+    #[arg(long)]
+    pub(crate) sort: Option<String>,
     /// 0-based pagination offset into matched sequences (`RoaringBitmap::select(rank)`)
     #[arg(long, default_value_t = 0)]
     pub(crate) offset: u64,

@@ -460,7 +460,7 @@ fn read_where_dsl_overview() -> Value {
             "tier3a": {
                 "uri": "pvault://schema/where-dsl/tier3a",
                 "cost": "SIMD SoA biophysics, terminal windows & 1D PROSITE",
-                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280", "fcr", "max_hydro_19", "tm_helices", "has_signal_peptide", "coiled_coils", "longest_idr", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)"]
+                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "pro_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280", "fcr", "max_hydro_19", "tm_helices", "has_signal_peptide", "coiled_coils", "longest_idr", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)"]
             },
             "tier3b": {
                 "uri": "pvault://schema/where-dsl/tier3b",
@@ -496,7 +496,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "reviewed", "type": "bool", "ops": "=", "example": "reviewed = true (Swiss-Prot)" },
                 { "name": "has_3d", "type": "bool", "ops": "=", "example": "has_3d = true" },
                 { "name": "tier", "type": "enum", "ops": "=", "example": "tier = 'seed' | 'full'" },
-                { "name": "arch", "type": "str", "ops": "=, ~=, ^=", "example": "arch = 'SH2~SH3_1~Pkinase'" },
+                { "name": "arch", "type": "str", "ops": "=, ~=, ^=, IN (...)", "example": "arch = 'SH2~SH3_1~Pkinase'" },
                 { "name": "ec", "type": "str", "ops": "=, ^=, IN (...)", "example": "ec ^= '2.7.11.'" },
                 { "name": "location", "type": "str", "ops": "=, !=, ~=, IN (...)", "example": "location = 'Cytoplasm'" }
             ]
@@ -532,7 +532,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "cys / cys_pct", "scale": "u32 / 0..100", "desc": "Cysteine count or percentage", "example": "cys = 0" },
                 { "name": "trp_tyr / a280", "scale": "u32 / f32", "desc": "Trp+Tyr count and specific UV280 extinction", "example": "trp_tyr >= 2 AND a280 >= 0.8" },
                 { "name": "aromatic_pct / aliphatic_index", "scale": "0..100 / 0..200", "desc": "Aromatic % and Ikai thermostability index", "example": "aliphatic_index >= 85.0" },
-                { "name": "seq_entropy / fcr / pro / mw", "scale": "bits / 0..1 / u32 / Da", "desc": "Shannon complexity (>=3.2 non-LCR), fraction charged, Pro count, Da mass", "example": "seq_entropy >= 3.2 AND fcr <= 0.35" },
+                { "name": "seq_entropy / fcr / pro / pro_pct / mw", "scale": "bits / 0..1 / u32 / 0..100 / Da", "desc": "Shannon complexity (>=3.2 non-LCR), fraction charged, Pro count/%, Da mass", "example": "seq_entropy >= 3.2 AND fcr <= 0.35 AND pro_pct <= 8.0" },
                 { "name": "n_term_gravy(W) / c_term_gravy(W) / n_term_charge(W) / c_term_charge(W)", "scale": "W in 8..=64 (default 20)", "desc": "Terminal window GRAVY or charge", "example": "n_term_gravy(20) >= 1.4 AND c_term_gravy(16) < 0.0" },
                 { "name": "motif", "scale": "PROSITE or @<motif>", "desc": "1D sequence pattern or named catalog handle", "example": "motif = '@walker_a' AND motif != '@n_glycosylation'" }
             ]
@@ -606,6 +606,10 @@ fn read_sort_and_projections_schema() -> Value {
                 "ai_desc / aliphatic_index_desc / ai_asc",
                 "entropy_desc / seq_entropy_desc / entropy_asc",
                 "cys_asc / cys_desc",
+                "cys_pct_asc / cys_pct_desc",
+                "aromatic_pct_desc / aromatic_pct_asc",
+                "pro_pct_desc / pro_pct_asc",
+                "fcr_desc / fcr_asc",
                 "mw_asc / mw_desc",
                 "a280_desc",
                 "longest_idr_desc / longest_idr_asc / idr_desc / idr_asc",

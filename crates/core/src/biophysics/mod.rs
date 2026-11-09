@@ -316,6 +316,7 @@ pub enum BiophysicsMetric {
     MaxHydropathyWindow19 = 14,
     Topology = 15,
     LongestIdr = 16,
+    ProPct = 17,
 }
 
 impl BiophysicsMetric {
@@ -327,6 +328,7 @@ impl BiophysicsMetric {
             Self::CysCount | Self::ProCount | Self::Topology | Self::LongestIdr => 1,
             Self::TrpTyrCount => 2,
             Self::CysPct
+            | Self::ProPct
             | Self::AliphaticIndex
             | Self::MolecularWeightDa
             | Self::FractionChargedResidues => 3,
@@ -343,7 +345,7 @@ impl BiophysicsMetric {
 const _: () = assert!(core::mem::size_of::<BiophysicsMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
 
-/// Serializable summary of 18 1D biophysical and construct topology metrics for a sequence record.
+/// Serializable summary of 19 1D biophysical and construct topology metrics for a sequence record.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BiophysicsSummaryDto {
     pub pi: f32,
@@ -357,6 +359,8 @@ pub struct BiophysicsSummaryDto {
     pub mw_da: f32,
     pub aliphatic_index: f32,
     pub pro_count: u16,
+    #[serde(default)]
+    pub pro_pct: f32,
     pub a280: f32,
     pub fcr: f32,
     pub max_hydro_19: f32,
@@ -406,6 +410,13 @@ impl BiophysicsSummaryDto {
         } else {
             0.5 * f32::from(cys_pct_q)
         };
+        let pro_pct = if raw.pro == 0 {
+            0.0
+        } else if raw.pro < 255 {
+            (((f32::from(raw.pro) * 100.0) / f32::from(seq_len)) * 100.0).round() / 100.0
+        } else {
+            0.5 * f32::from(member_pro_pct_q(raw.pro, seq_len))
+        };
         let tm_helices = crate::types::unpack_topology_tm(raw.topology_q);
         let coiled_coils = crate::types::unpack_topology_cc(raw.topology_q);
         let has_signal_peptide = crate::types::unpack_topology_sp(raw.topology_q);
@@ -421,6 +432,7 @@ impl BiophysicsSummaryDto {
             mw_da: f32::from(member_mw_deca_da(seq_len, mean_res_mass_q)) * 10.0,
             aliphatic_index: 2.0 * f32::from(raw.ai_q),
             pro_count: u16::from(raw.pro),
+            pro_pct,
             a280: (f32::from(raw.a280_q) * 20.0).round() / 1000.0,
             fcr: (f32::from(raw.fcr_q) * 5.0).round() / 1000.0,
             max_hydro_19: (f32::from(raw.max_hydro_19_q) * 40.0).round() / 1000.0,
@@ -471,11 +483,13 @@ impl BiophysicsSummaryDto {
 
 pub mod composition;
 pub mod isoelectric;
+pub mod n_degron;
 pub mod predicate;
 pub mod soa_view;
 
 pub use self::composition::*;
 pub use self::isoelectric::*;
+pub use self::n_degron::*;
 pub use self::predicate::*;
 pub use self::soa_view::*;
 

@@ -174,6 +174,24 @@ fn insert_sorted_biophysics_metric(
         FilterSortOrder::CysCountAsc | FilterSortOrder::CysCountDesc => {
             obj.insert("cys_count".to_owned(), json!(rec.biophysics.cys_count));
         }
+        FilterSortOrder::CysPctAsc | FilterSortOrder::CysPctDesc => {
+            obj.insert("cys_pct".to_owned(), json!(rec.biophysics.cys_pct));
+        }
+        FilterSortOrder::AromaticPctAsc | FilterSortOrder::AromaticPctDesc => {
+            obj.insert(
+                "aromatic_pct".to_owned(),
+                json!(rec.biophysics.aromatic_pct),
+            );
+        }
+        FilterSortOrder::ProPctAsc | FilterSortOrder::ProPctDesc => {
+            obj.insert("pro_pct".to_owned(), json!(rec.biophysics.pro_pct));
+        }
+        FilterSortOrder::FcrAsc | FilterSortOrder::FcrDesc => {
+            obj.insert("fcr".to_owned(), json!(rec.biophysics.fcr));
+        }
+        FilterSortOrder::ClusterSizeDesc | FilterSortOrder::ClusterSizeAsc => {
+            obj.insert("cluster_size".to_owned(), json!(rec.cluster_size));
+        }
         FilterSortOrder::MwAsc | FilterSortOrder::MwDesc => {
             obj.insert("mw_da".to_owned(), json!(rec.biophysics.mw_da));
         }

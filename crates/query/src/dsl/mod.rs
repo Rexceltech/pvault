@@ -11,13 +11,13 @@ pub use ast::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DEFAULT_ARCH_MIN_LINKER_GAP, DEFAULT_FILTER_PAGE_LIMIT, DistanceConstraintSpec, EvalCostTier,
     FieldPredicate, FilterBiophysicsMode, FilterClusterSortOrder, FilterDescriptionPolicy,
-    FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortOrder,
-    FilteredClusterRecordDto, FilteredSeqRecordDto, MAX_3D_CONSTELLATION_CANDIDATES,
-    MAX_ARCH_STEPS, MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_MOTIF_CANDIDATES,
-    MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
-    MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW, MAX_WHERE_LEN, NumericPredicate, PredEvalRoute,
-    PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
-    TerminalWindowPredicate,
+    FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
+    FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
+    MAX_3D_CONSTELLATION_CANDIDATES, MAX_ARCH_STEPS, MAX_CONSTELLATION_CONSTRAINTS,
+    MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
+    MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS, MAX_SORT_WINDOW, MAX_WHERE_LEN,
+    NumericPredicate, PredEvalRoute, PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate,
+    Structure3dMetric, TerminalWindowPredicate,
 };
 pub use eval::ClusterCountSource;
 pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
@@ -55,7 +55,7 @@ mod tests {
 
     #[test]
     fn test_dsl_parser_all_57_canonical_fields() {
-        assert_eq!(CanonicalFilterField::ALL.len(), 61);
+        assert_eq!(CanonicalFilterField::ALL.len(), 62);
         for &field in CanonicalFilterField::ALL {
             assert_eq!(CanonicalFilterField::parse_str(field.as_str()), Some(field));
             assert_eq!(
@@ -92,6 +92,8 @@ mod tests {
             "arch = 'SH2~*~Pkinase'",
             "arch = 'PF00400{2,4}'",
             "arch = 'SH2-[5..30]->SH3~Pkinase'",
+            "arch IN ('PF00069', 'PF07714')",
+            "arch NOT IN ('PF00069', 'PF07714')",
             "cluster_size >= 10",
             "centroid_len BETWEEN 100 AND 400",
             "conserved_pct >= 25.0",
@@ -103,6 +105,9 @@ mod tests {
             "pi = 5.5..7.5",
             "pi != 5.5..7.5",
             "pi 5.5..7.5",
+            "ABS(pI - 7.4) <= 0.3",
+            "ABS(gravy - -0.5) <= 0.2",
+            "ABS(len - 300) <= 50",
             "cys = 0 AND gravy < 0.0 AND pi = 5.5..7.5 AND seq_entropy >= 3.0",
             "charge > -10.0",
             "gravy < 0.2",
@@ -117,6 +122,8 @@ mod tests {
             "aliphatic_index >= 80.0",
             "aliphatic_index = 70.0..110.0",
             "pro <= 15",
+            "pro_pct >= 8.0",
+            "pro_pct <= 12.5",
             "a280 >= 1.0",
             "fcr <= 25.0",
             "max_hydro_19 >= 1.6",
@@ -131,6 +138,15 @@ mod tests {
             "motif != 'N-x-[ST]'",
             "motif CONTAINS '[AC]-x-V-x(4)-{ED}'",
             "motif ~= 'A-C-D-E'",
+        ];
+        for q in queries {
+            FilterExpr::parse(q).unwrap_or_else(|e| panic!("Failed to parse '{q}': {e}"));
+        }
+    }
+
+    #[test]
+    fn test_dsl_parser_3d_and_terminal_predicates() {
+        let queries = [
             "n_term_gravy >= 1.2",
             "c_term_gravy <= -0.5",
             "n_term_charge(16) >= 2.0",

@@ -4,7 +4,7 @@ use super::{
     BiophysicsColumnId, CompiledBiophysPredicate, CompiledBiophysRepr, PVSOA_BIOPHYS_MAGIC,
     RawSeqBiophys, RawSoaBiophysHeader, SoaChunk64EvalCtx, ZoneMatch, eval_u8_range_mask64,
     eval_u8_range_mask64_exact, eval_u16_range_mask64, i8_to_u8_biased, member_cys_pct_q,
-    member_mw_deca_da,
+    member_mw_deca_da, member_pro_pct_q,
 };
 use crate::types::ClusterBiophysZone;
 
@@ -474,6 +474,22 @@ impl<'a> SoaBiophysView<'a> {
                     self.zone_max_cols[col][c_idx],
                 )
             }
+            CompiledBiophysRepr::CoupledProPct {
+                lut,
+                single_interval,
+                ..
+            } => {
+                let pro_col = BiophysicsColumnId::ProCount.as_usize();
+                CompiledBiophysPredicate::evaluate_zone_coupled_pro_pct(
+                    lut,
+                    *single_interval,
+                    self.zone_min_cols[pro_col][c_idx],
+                    self.zone_max_cols[pro_col][c_idx],
+                    self.zone_min_mw[c_idx],
+                    self.zone_max_mw[c_idx],
+                    self.cluster_mean_res_mass_q[c_idx],
+                )
+            }
         }
     }
 
@@ -848,7 +864,8 @@ impl<'a> SoaBiophysView<'a> {
                     (lut[(val >> 6) as usize] & (1u64 << (val & 63))) != 0
                 }
                 CompiledBiophysRepr::MwDecaIntervals(_)
-                | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => {
+                | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. }
+                | CompiledBiophysRepr::CoupledProPct { .. } => {
                     self.evaluate_member_complex(cp, seq_idx, seq_len, mean_res_mass_q)
                 }
             };
@@ -882,6 +899,22 @@ impl<'a> SoaBiophysView<'a> {
                     return false;
                 };
                 hydro_b >= req_biased_by_wy[(wy as usize).min(31)]
+            }
+            CompiledBiophysRepr::CoupledProPct {
+                lut,
+                single_interval,
+                ..
+            } => {
+                let Some(&pro) = self.columns[BiophysicsColumnId::ProCount.as_usize()].get(seq_idx)
+                else {
+                    return false;
+                };
+                let q = member_pro_pct_q(pro, seq_len);
+                if let Some((p_lo, p_hi)) = *single_interval {
+                    q >= p_lo && q <= p_hi
+                } else {
+                    (lut[(q >> 6) as usize] & (1u64 << (q & 63))) != 0
+                }
             }
             CompiledBiophysRepr::ByteLut { .. } | CompiledBiophysRepr::Topology { .. } => false,
         }

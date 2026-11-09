@@ -3,7 +3,7 @@
 use super::{open_vault_group, open_vault_service};
 use crate::{AsrArgs, CliLookupFormat, CliOutputFormat, FilterArgs, LookupArgs, MsaArgs};
 use pvault_core::types::{CentroidPos, ColumnWindow, Percentage, PercentageRange, Residue, SeqId};
-use pvault_query::dsl::FilterPageRequest;
+use pvault_query::dsl::{FilterPageRequest, FilterSortChain};
 use pvault_query::reader::{
     AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, LookupQuery, MsaExportQuery,
     MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
@@ -177,16 +177,35 @@ pub(crate) fn cmd_lookup(
     write_lookup_records(&records, args.format, &mut out)
 }
 
+fn parse_cli_sort_chain(raw_sort: Option<&str>) -> anyhow::Result<Option<FilterSortChain>> {
+    let Some(raw) = raw_sort else {
+        return Ok(None);
+    };
+    let chain = FilterSortChain::parse_str(raw).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid --sort '{raw}' (expected wire token like 'plddt_desc,len_asc' or SQL-style 'gravy ASC, len ASC')"
+        )
+    })?;
+    Ok(Some(chain))
+}
+
 fn cmd_filter_federated(
     args: &FilterArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let group = open_vault_group(&args.vault, explicit_p3d)?;
+    let sort_chain = parse_cli_sort_chain(args.sort.as_deref())?;
     let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
-    let page = FilterPageRequest::new_interactive(args.offset, Some(page_limit));
+    let mut page = FilterPageRequest::new_interactive(args.offset, Some(page_limit));
+    if let Some(chain) = sort_chain {
+        page = page.with_sort_chain(chain);
+    }
     let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
     let export_limit = if args.all { u16::MAX } else { page_limit };
-    let export_page = FilterPageRequest::new(args.offset, export_limit, spec.page.sort);
+    let mut export_page = FilterPageRequest::new(args.offset, export_limit, spec.page.sort);
+    if let Some(chain) = sort_chain {
+        export_page = export_page.with_sort_chain(chain);
+    }
     let mut out = std::io::stdout().lock();
 
     match args.format {
@@ -230,12 +249,16 @@ pub(crate) fn cmd_filter(
         anyhow::bail!("At least one --vault path is required");
     };
     let service = open_vault_service(first_vault, explicit_p3d)?;
+    let sort_chain = parse_cli_sort_chain(args.sort.as_deref())?;
     let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
-    let page = if matches!(args.format, CliOutputFormat::Json) && !args.all {
+    let mut page = if matches!(args.format, CliOutputFormat::Json) && !args.all {
         FilterPageRequest::new_interactive(args.offset, Some(page_limit))
     } else {
         FilterPageRequest::summary_only()
     };
+    if let Some(chain) = sort_chain {
+        page = page.with_sort_chain(chain);
+    }
 
     let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
 

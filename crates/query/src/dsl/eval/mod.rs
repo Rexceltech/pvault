@@ -588,6 +588,16 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(Vec::new());
         }
 
+        let sort_chain = page.effective_sort_chain();
+        if sort_chain.len() > 1 {
+            return self.select_multi_key_sorted_page_raw_ids(
+                bitmap,
+                page,
+                take_count,
+                filter_expr,
+            );
+        }
+
         match page.sort {
             FilterSortOrder::SeqIdAsc => {
                 let start_rank = u32::try_from(page.offset).unwrap_or(u32::MAX);
@@ -676,6 +686,44 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(Vec::new());
         }
 
+        let sort_chain = page.effective_sort_chain();
+        if sort_chain.len() > 1 {
+            let window = page.offset.saturating_add(u64::from(page.limit));
+            if window > MAX_SORT_WINDOW {
+                anyhow::bail!(
+                    "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
+                    page.offset,
+                    page.limit,
+                    window,
+                    MAX_SORT_WINDOW,
+                    sort_chain.format_wire()
+                );
+            }
+            let k = usize::try_from(window.min(total)).unwrap_or(take_count);
+            let offset_usize = usize::try_from(page.offset).unwrap_or(0);
+            let reader = self.reader();
+            let view = reader.index_view();
+            let meta_idx = reader.metadata();
+            let (stride_first_seq, superblocks) =
+                self.resolve_cluster_sort_chain_aux(&view, bitmap, total, sort_chain);
+            return Ok(sort::select_multi_key_sorted_ranked_page(
+                sort::SortIndexCtx {
+                    view: &view,
+                    meta_idx,
+                    stride_first_seq,
+                    superblocks,
+                    filter_expr,
+                },
+                bitmap,
+                sort_chain,
+                sort::SortPageSlice {
+                    k,
+                    offset: offset_usize,
+                    take_count,
+                },
+            ));
+        }
+
         match page.sort {
             FilterSortOrder::SeqIdAsc | FilterSortOrder::SeqIdDesc => {
                 let raw_ids =
@@ -726,6 +774,71 @@ impl<S: VaultStorage> VaultService<S> {
                 ))
             }
         }
+    }
+
+    fn select_multi_key_sorted_page_raw_ids(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        take_count: usize,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<u32>> {
+        let total = bitmap.len();
+        let sort_chain = page.effective_sort_chain();
+        let window = page.offset.saturating_add(u64::from(page.limit));
+        if window > MAX_SORT_WINDOW {
+            anyhow::bail!(
+                "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
+                page.offset,
+                page.limit,
+                window,
+                MAX_SORT_WINDOW,
+                sort_chain.format_wire()
+            );
+        }
+        let k = usize::try_from(window.min(total)).unwrap_or(take_count);
+        let offset_usize = usize::try_from(page.offset).unwrap_or(0);
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta_idx = reader.metadata();
+        let (stride_first_seq, superblocks) =
+            self.resolve_cluster_sort_chain_aux(&view, bitmap, total, sort_chain);
+        Ok(sort::select_multi_key_sorted_page(
+            sort::SortIndexCtx {
+                view: &view,
+                meta_idx,
+                stride_first_seq,
+                superblocks,
+                filter_expr,
+            },
+            bitmap,
+            sort_chain,
+            sort::SortPageSlice {
+                k,
+                offset: offset_usize,
+                take_count,
+            },
+        ))
+    }
+
+    #[inline]
+    fn resolve_cluster_sort_chain_aux<'a>(
+        &'a self,
+        view: &pvault_storage::format::PinnedIndexView<'a>,
+        bitmap: &RoaringBitmap,
+        total: u64,
+        chain: super::ast::FilterSortChain,
+    ) -> (
+        &'a [u32],
+        &'a [pvault_storage::reader::ClusterSuperblockSummary],
+    ) {
+        for &key in chain.as_slice() {
+            let (stride, sb) = self.resolve_cluster_sort_aux(view, bitmap, total, key);
+            if !stride.is_empty() || !sb.is_empty() {
+                return (stride, sb);
+            }
+        }
+        (&[], &[])
     }
 
     #[inline]
@@ -803,9 +916,10 @@ impl<S: VaultStorage> VaultService<S> {
         if selected_raw_ids.is_empty() {
             return Vec::new();
         }
+        let sort_chain = page.effective_sort_chain();
         let mode = PageMaterializationMode {
             include_description: page.projection.includes_description(),
-            need_exact_biophysics: page.sort.requires_materialized_refinement()
+            need_exact_biophysics: sort_chain.requires_materialized_refinement()
                 || page.projection.requires_exact_biophysics()
                 || self.reader().soa_biophys().is_none(),
         };
@@ -824,19 +938,22 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             self.materialize_filter_page_chunk(selected_raw_ids, mode)
         };
-        if (page.sort.requires_materialized_refinement()
-            || matches!(
-                page.sort,
-                FilterSortOrder::LongestIdrAsc
-                    | FilterSortOrder::LongestIdrDesc
-                    | FilterSortOrder::TmHelicesAsc
-                    | FilterSortOrder::TmHelicesDesc
-                    | FilterSortOrder::CoiledCoilsAsc
-                    | FilterSortOrder::CoiledCoilsDesc
-            ))
+        if (sort_chain.len() > 1
+            || sort_chain.requires_materialized_refinement()
+            || sort_chain.as_slice().iter().any(|s| {
+                matches!(
+                    s,
+                    FilterSortOrder::LongestIdrAsc
+                        | FilterSortOrder::LongestIdrDesc
+                        | FilterSortOrder::TmHelicesAsc
+                        | FilterSortOrder::TmHelicesDesc
+                        | FilterSortOrder::CoiledCoilsAsc
+                        | FilterSortOrder::CoiledCoilsDesc
+                )
+            }))
             && records.len() > 1
         {
-            records.sort_by(|a, b| page.sort.compare_records(a, b));
+            records.sort_by(|a, b| sort_chain.compare_records(a, b));
         }
         records
     }
@@ -945,11 +1062,13 @@ impl<S: VaultStorage> VaultService<S> {
                     )
                 };
                 let has_3d = self.has_3d_for_seq(seq_id);
+                let cluster_size = view.cluster_meta(cluster_id).map_or(1, |m| m.member_count);
 
                 records.push(FilteredSeqRecordDto {
                     vault: None,
                     seq_id: raw_id,
                     cluster_id: cluster_id.get(),
+                    cluster_size,
                     is_centroid: entry.local_delta_len == 0,
                     accession,
                     description,

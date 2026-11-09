@@ -2,9 +2,10 @@
 
 use super::{
     BiophysicsColumnId, BiophysicsMetric, RawSeqBiophys, SoaBiophysView, ZoneMatch,
-    bitmask_256_range, eval_u8_coupled_lut32_ge_mask64, eval_u8_coupled_lut32_ge_mask64_exact,
-    eval_u8_lut_mask64, eval_u8_range_mask64, eval_u8_range_mask64_exact, i8_to_u8_biased,
-    member_cys_pct_q, member_mw_deca_da, quantize_hydropathy_i8,
+    bitmask_256_range, cluster_pro_pct_q_bounds, eval_u8_coupled_lut32_ge_mask64,
+    eval_u8_coupled_lut32_ge_mask64_exact, eval_u8_lut_mask64, eval_u8_range_mask64,
+    eval_u8_range_mask64_exact, i8_to_u8_biased, member_cys_pct_q, member_mw_deca_da,
+    member_pro_pct_q, quantize_hydropathy_i8,
 };
 use crate::types::ClusterBiophysZone;
 
@@ -136,6 +137,13 @@ pub(super) enum CompiledBiophysRepr {
     Topology {
         lut: [u64; 4],
         mask: TopologyComponentMask,
+        active_bins: u16,
+    },
+    /// Coupled 256-bit lookup table over `member_pro_pct_q(pro_count, seq_len)` (`0..=200`).
+    CoupledProPct {
+        lut: [u64; 4],
+        domain_mask: [u64; 4],
+        single_interval: Option<(u8, u8)>,
         active_bins: u16,
     },
 }
@@ -275,6 +283,18 @@ impl CompiledBiophysPredicate {
         )]
         let active_bins = total_ones as u16;
 
+        if metric == BiophysicsMetric::ProPct {
+            return Self {
+                metric,
+                repr: CompiledBiophysRepr::CoupledProPct {
+                    lut,
+                    domain_mask,
+                    single_interval,
+                    active_bins,
+                },
+            };
+        }
+
         Self {
             metric,
             repr: CompiledBiophysRepr::ByteLut {
@@ -309,9 +329,9 @@ impl CompiledBiophysPredicate {
             BiophysicsMetric::MaxHydropathyWindow19 => BiophysicsColumnId::MaxHydropathyWindow19,
             BiophysicsMetric::Topology => BiophysicsColumnId::Topology,
             BiophysicsMetric::LongestIdr => BiophysicsColumnId::LongestIdr,
-            BiophysicsMetric::CysPct | BiophysicsMetric::MolecularWeightDa => {
-                BiophysicsColumnId::CysPct
-            }
+            BiophysicsMetric::CysPct
+            | BiophysicsMetric::ProPct
+            | BiophysicsMetric::MolecularWeightDa => BiophysicsColumnId::CysPct,
         }
     }
 
@@ -466,6 +486,18 @@ impl CompiledBiophysPredicate {
         };
         let soa_interval = widen_soa_u8_interval(single_interval, idx_lo, idx_hi);
 
+        if metric == BiophysicsMetric::ProPct {
+            return Self {
+                metric,
+                repr: CompiledBiophysRepr::CoupledProPct {
+                    lut,
+                    domain_mask,
+                    single_interval,
+                    active_bins,
+                },
+            };
+        }
+
         Self {
             metric,
             repr: CompiledBiophysRepr::ByteLut {
@@ -533,7 +565,8 @@ impl CompiledBiophysPredicate {
             }
             CompiledBiophysRepr::MwDecaIntervals(_)
             | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. }
-            | CompiledBiophysRepr::Topology { .. } => None,
+            | CompiledBiophysRepr::Topology { .. }
+            | CompiledBiophysRepr::CoupledProPct { .. } => None,
         }
     }
 
@@ -550,6 +583,7 @@ impl CompiledBiophysPredicate {
             BiophysicsMetric::ShannonEntropyBits => (216, BiophysicsColumnId::ShannonEntropyBits),
             BiophysicsMetric::AliphaticIndex => (195, BiophysicsColumnId::AliphaticIndex),
             BiophysicsMetric::CysPct => (200, BiophysicsColumnId::CysPct),
+            BiophysicsMetric::ProPct => (200, BiophysicsColumnId::ProCount),
             BiophysicsMetric::AromaticPct => (200, BiophysicsColumnId::AromaticPct),
             BiophysicsMetric::FractionChargedResidues => {
                 (200, BiophysicsColumnId::FractionChargedResidues)
@@ -563,6 +597,17 @@ impl CompiledBiophysPredicate {
         };
         let domain_mask = bitmask_256_range(0, idx_hi);
         if min_bin > idx_hi {
+            if matches!(metric, BiophysicsMetric::ProPct) {
+                return Self {
+                    metric,
+                    repr: CompiledBiophysRepr::CoupledProPct {
+                        lut: [0u64; 4],
+                        domain_mask,
+                        single_interval: None,
+                        active_bins: 0,
+                    },
+                };
+            }
             return Self {
                 metric,
                 repr: CompiledBiophysRepr::ByteLut {
@@ -577,6 +622,17 @@ impl CompiledBiophysPredicate {
         }
         let lut = bitmask_256_range(min_bin, idx_hi);
         let active_bins = (idx_hi - min_bin) as u16 + 1;
+        if matches!(metric, BiophysicsMetric::ProPct) {
+            return Self {
+                metric,
+                repr: CompiledBiophysRepr::CoupledProPct {
+                    lut,
+                    domain_mask,
+                    single_interval: Some((min_bin, idx_hi)),
+                    active_bins,
+                },
+            };
+        }
         Self {
             metric,
             repr: CompiledBiophysRepr::ByteLut {
@@ -674,7 +730,8 @@ impl CompiledBiophysPredicate {
         match &self.repr {
             CompiledBiophysRepr::ByteLut { active_bins, .. }
             | CompiledBiophysRepr::CoupledHydro19TrpTyr { active_bins, .. }
-            | CompiledBiophysRepr::Topology { active_bins, .. } => *active_bins,
+            | CompiledBiophysRepr::Topology { active_bins, .. }
+            | CompiledBiophysRepr::CoupledProPct { active_bins, .. } => *active_bins,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 let mut total_span: u32 = 0;
                 for &(lo, hi) in ivs {
@@ -760,6 +817,7 @@ impl CompiledBiophysPredicate {
             } => st.biophys_cdf[BiophysicsColumnId::MaxHydropathyWindow19.as_usize()]
                 .range_survival_permille(req_biased_by_wy[0], u8::MAX)
                 .unwrap_or(fallback),
+            CompiledBiophysRepr::CoupledProPct { .. } => fallback,
         }
     }
 
@@ -786,7 +844,9 @@ impl CompiledBiophysPredicate {
             | BiophysicsMetric::TrpTyrCount
             | BiophysicsMetric::Topology
             | BiophysicsMetric::LongestIdr => f32::from(idx),
-            BiophysicsMetric::CysPct | BiophysicsMetric::AromaticPct => 0.5 * f32::from(idx),
+            BiophysicsMetric::CysPct | BiophysicsMetric::ProPct | BiophysicsMetric::AromaticPct => {
+                0.5 * f32::from(idx)
+            }
             BiophysicsMetric::FractionChargedResidues => 0.005 * f32::from(idx),
             BiophysicsMetric::MolecularWeightDa => 0.0,
         }
@@ -800,11 +860,14 @@ impl CompiledBiophysPredicate {
     }
 
     /// Returns `true` if this predicate requires `seq_len` when evaluating individual
-    /// members in `SoaBiophysView` (`MolecularWeightDa`).
+    /// members in `SoaBiophysView` (`MolecularWeightDa` or `ProPct`).
     #[inline]
     #[must_use]
     pub const fn needs_seq_len(&self) -> bool {
-        matches!(self.metric, BiophysicsMetric::MolecularWeightDa)
+        matches!(
+            self.metric,
+            BiophysicsMetric::MolecularWeightDa | BiophysicsMetric::ProPct
+        )
     }
 
     /// Returns `true` if no representable quantized value can ever satisfy this predicate.
@@ -814,7 +877,8 @@ impl CompiledBiophysPredicate {
         match &self.repr {
             CompiledBiophysRepr::ByteLut { active_bins, .. }
             | CompiledBiophysRepr::CoupledHydro19TrpTyr { active_bins, .. }
-            | CompiledBiophysRepr::Topology { active_bins, .. } => *active_bins == 0,
+            | CompiledBiophysRepr::Topology { active_bins, .. }
+            | CompiledBiophysRepr::CoupledProPct { active_bins, .. } => *active_bins == 0,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.is_empty(),
         }
     }
@@ -825,6 +889,9 @@ impl CompiledBiophysPredicate {
     pub fn is_always_true(&self) -> bool {
         match &self.repr {
             CompiledBiophysRepr::ByteLut {
+                lut, domain_mask, ..
+            }
+            | CompiledBiophysRepr::CoupledProPct {
                 lut, domain_mask, ..
             } => lut == domain_mask,
             CompiledBiophysRepr::MwDecaIntervals(ivs) => ivs.len() == 1 && ivs[0] == (0, u16::MAX),
@@ -840,7 +907,9 @@ impl CompiledBiophysPredicate {
     #[inline]
     #[must_use]
     pub const fn min_active_u8_bin(&self) -> Option<u8> {
-        let CompiledBiophysRepr::ByteLut { lut, .. } = &self.repr else {
+        let (CompiledBiophysRepr::ByteLut { lut, .. }
+        | CompiledBiophysRepr::CoupledProPct { lut, .. }) = &self.repr
+        else {
             return None;
         };
         let mut w = 0usize;
@@ -875,7 +944,9 @@ impl CompiledBiophysPredicate {
     #[inline]
     #[must_use]
     pub const fn max_active_u8_bin(&self) -> Option<u8> {
-        let CompiledBiophysRepr::ByteLut { lut, .. } = &self.repr else {
+        let (CompiledBiophysRepr::ByteLut { lut, .. }
+        | CompiledBiophysRepr::CoupledProPct { lut, .. }) = &self.repr
+        else {
             return None;
         };
         let mut w = 4usize;
@@ -955,7 +1026,60 @@ impl CompiledBiophysPredicate {
                 let col = BiophysicsColumnId::Topology.as_usize();
                 mask.evaluate_zone_bounds(zone.min_cols[col], zone.max_cols[col])
             }
+            CompiledBiophysRepr::CoupledProPct {
+                lut,
+                single_interval,
+                ..
+            } => {
+                let pro_col = BiophysicsColumnId::ProCount.as_usize();
+                Self::evaluate_zone_coupled_pro_pct(
+                    lut,
+                    *single_interval,
+                    zone.min_cols[pro_col],
+                    zone.max_cols[pro_col],
+                    zone.min_mw_deca_da,
+                    zone.max_mw_deca_da,
+                    zone.mean_res_mass_q,
+                )
+            }
         }
+    }
+
+    #[inline]
+    pub(super) fn evaluate_zone_coupled_pro_pct(
+        lut: &[u64; 4],
+        single_interval: Option<(u8, u8)>,
+        min_pro: u8,
+        max_pro: u8,
+        min_mw_deca_da: u16,
+        max_mw_deca_da: u16,
+        mean_res_mass_q: u8,
+    ) -> ZoneMatch {
+        if min_pro > max_pro || min_mw_deca_da > max_mw_deca_da {
+            return ZoneMatch::NoneMatch;
+        }
+        let (lo, hi) = cluster_pro_pct_q_bounds(
+            min_pro,
+            max_pro,
+            min_mw_deca_da,
+            max_mw_deca_da,
+            mean_res_mass_q,
+        );
+        if let Some((p_lo, p_hi)) = single_interval {
+            let lo_i = i32::from(lo);
+            let hi_i = i32::from(hi);
+            let p_lo_i = i32::from(p_lo);
+            let p_hi_i = i32::from(p_hi);
+            if ((hi_i - lo_i) | (hi_i - p_lo_i) | (p_hi_i - lo_i)) < 0 {
+                return ZoneMatch::NoneMatch;
+            }
+            return if ((lo_i - p_lo_i) | (p_hi_i - hi_i)) < 0 {
+                ZoneMatch::SomeMayMatch
+            } else {
+                ZoneMatch::AllMatch
+            };
+        }
+        Self::evaluate_zone_byte_lut_multirange(lut, lo, hi)
     }
 
     #[inline(never)]
@@ -1047,7 +1171,9 @@ impl CompiledBiophysPredicate {
                     BiophysicsMetric::CysPct => member_cys_pct_q(raw.cys, seq_len),
                     BiophysicsMetric::Topology => raw.topology_q,
                     BiophysicsMetric::LongestIdr => raw.longest_idr,
-                    BiophysicsMetric::MolecularWeightDa => unreachable!(),
+                    BiophysicsMetric::ProPct | BiophysicsMetric::MolecularWeightDa => {
+                        unreachable!()
+                    }
                 };
                 if let Some((p_lo, p_hi)) = *single_interval {
                     idx >= p_lo && idx <= p_hi
@@ -1058,6 +1184,18 @@ impl CompiledBiophysPredicate {
             CompiledBiophysRepr::Topology { lut, .. } => {
                 let idx = raw.topology_q;
                 (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
+            }
+            CompiledBiophysRepr::CoupledProPct {
+                lut,
+                single_interval,
+                ..
+            } => {
+                let idx = member_pro_pct_q(raw.pro, seq_len);
+                if let Some((p_lo, p_hi)) = *single_interval {
+                    idx >= p_lo && idx <= p_hi
+                } else {
+                    (lut[(idx >> 6) as usize] & (1u64 << (idx & 63))) != 0
+                }
             }
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 let mw_deca = member_mw_deca_da(seq_len, mean_res_mass_q);
@@ -1084,7 +1222,7 @@ impl CompiledBiophysPredicate {
             BiophysicsMetric::ShannonEntropyBits => BiophysicsColumnId::ShannonEntropyBits,
             BiophysicsMetric::AliphaticIndex => BiophysicsColumnId::AliphaticIndex,
             BiophysicsMetric::CysCount => BiophysicsColumnId::CysCount,
-            BiophysicsMetric::ProCount => BiophysicsColumnId::ProCount,
+            BiophysicsMetric::ProCount | BiophysicsMetric::ProPct => BiophysicsColumnId::ProCount,
             BiophysicsMetric::TrpTyrCount => BiophysicsColumnId::TrpTyrCount,
             BiophysicsMetric::AromaticPct => BiophysicsColumnId::AromaticPct,
             BiophysicsMetric::FractionChargedResidues => {
@@ -1114,8 +1252,8 @@ impl CompiledBiophysPredicate {
         mask
     }
 
-    /// Returns the [`BiophysicsColumnId`] backing this predicate (`None` for `MolecularWeightDa`,
-    /// which combines `seq_len` and `MeanResidueMass`).
+    /// Returns the [`BiophysicsColumnId`] backing this predicate (`None` for `MolecularWeightDa`
+    /// and `ProPct`, which combine `seq_len` with `MeanResidueMass` or `ProCount`).
     #[inline]
     #[must_use]
     pub const fn column_id(&self) -> Option<BiophysicsColumnId> {
@@ -1139,7 +1277,7 @@ impl CompiledBiophysPredicate {
             BiophysicsMetric::CysPct => Some(BiophysicsColumnId::CysPct),
             BiophysicsMetric::Topology => Some(BiophysicsColumnId::Topology),
             BiophysicsMetric::LongestIdr => Some(BiophysicsColumnId::LongestIdr),
-            BiophysicsMetric::MolecularWeightDa => None,
+            BiophysicsMetric::ProPct | BiophysicsMetric::MolecularWeightDa => None,
         }
     }
 
@@ -1206,6 +1344,37 @@ impl CompiledBiophysPredicate {
             }
             CompiledBiophysRepr::MwDecaIntervals(ivs) => {
                 Self::evaluate_soa_mw_chunk64(ivs, ctx, active_mask)
+            }
+            CompiledBiophysRepr::CoupledProPct {
+                lut,
+                single_interval,
+                ..
+            } => {
+                let pro_slice = &ctx.soa.column(BiophysicsColumnId::ProCount)
+                    [ctx.base_seq_idx..ctx.base_seq_idx + ctx.n];
+                let len_slice = &ctx.seq_lens[ctx.base_seq_idx..ctx.base_seq_idx + ctx.n];
+                let mut mask = 0u64;
+                let mut rem = active_mask;
+                if let Some((p_lo, p_hi)) = *single_interval {
+                    while rem != 0 {
+                        let i = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let q = member_pro_pct_q(pro_slice[i], len_slice[i]);
+                        if q >= p_lo && q <= p_hi {
+                            mask |= 1u64 << i;
+                        }
+                    }
+                } else {
+                    while rem != 0 {
+                        let i = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let q = member_pro_pct_q(pro_slice[i], len_slice[i]);
+                        if (lut[(q >> 6) as usize] & (1u64 << (q & 63))) != 0 {
+                            mask |= 1u64 << i;
+                        }
+                    }
+                }
+                mask
             }
             CompiledBiophysRepr::CoupledHydro19TrpTyr {
                 req_biased_by_wy, ..
@@ -1375,7 +1544,8 @@ impl<'a> CentroidBiophysEvaluator<'a> {
                     byte_preds.push(PreboundBytePred::BitLut { col, lut: *lut });
                 }
                 CompiledBiophysRepr::MwDecaIntervals(_)
-                | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. } => {
+                | CompiledBiophysRepr::CoupledHydro19TrpTyr { .. }
+                | CompiledBiophysRepr::CoupledProPct { .. } => {
                     complex_preds.push(cp);
                 }
             }

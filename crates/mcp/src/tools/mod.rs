@@ -22,7 +22,7 @@ use crate::protocol::{
 };
 use pvault_core::types::{ClusterId, SeqId};
 use pvault_query::dsl::{
-    ClusterCountSource, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
+    ClusterCountSource, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortChain,
 };
 use pvault_query::reader::{ClusterSelector, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
@@ -204,14 +204,15 @@ impl<S: VaultStorage> McpServer<S> {
         target_label: &str,
         targets: &[(String, VaultService<S>)],
         params: &FilterMetadataParams,
-        sort_order: FilterSortOrder,
+        sort_chain: FilterSortChain,
     ) -> anyhow::Result<Value> {
+        let sort_order = sort_chain.primary();
         let expr = FilterExpr::parse_opt(params.where_clause.as_deref())?;
         if let Some((motif_raw, rest_expr)) = extract_standalone_prosite_query(&expr) {
             let top_limit = NonZeroU32::new(u32::from(params.limit.unwrap_or(10).clamp(1, 32)))
                 .unwrap_or(NonZeroU32::MIN);
             let filter = MetadataFilterSpec::new(rest_expr)
-                .with_page(FilterPageRequest::default().with_sort(sort_order));
+                .with_page(FilterPageRequest::default().with_sort_chain(sort_chain));
             let scan_mode = match params.prosite_scan_mode.unwrap_or_default() {
                 McpPrositeScanMode::CentroidFast => PrositeScanMode::CentroidFast,
                 McpPrositeScanMode::Deep => PrositeScanMode::DeepClusterMembers,
@@ -247,9 +248,9 @@ impl<S: VaultStorage> McpServer<S> {
         };
         let page_limit = params.limit.map_or(8, |l| l.min(16));
         let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
-            .with_sort(sort_order)
+            .with_sort_chain(sort_chain)
             .with_histograms(histogram_policy)
-            .with_projection(mask.to_record_projection(sort_order));
+            .with_projection(mask.to_record_projection_chain(sort_chain));
         let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
         let summary = federated_filter_metadata_with_summary(targets, &spec)?;
 
@@ -304,7 +305,7 @@ impl<S: VaultStorage> McpServer<S> {
         svc: &VaultService<S>,
         entry: &crate::handle_store::ResultSetEntry,
         bitmap: &RoaringBitmap,
-        sort_order: FilterSortOrder,
+        sort_chain: FilterSortChain,
         export_spec: &McpExportSpec,
     ) -> anyhow::Result<Value> {
         let mut exported_records = Vec::new();
@@ -320,8 +321,8 @@ impl<S: VaultStorage> McpServer<S> {
             if rem == 0 {
                 break;
             }
-            let page =
-                FilterPageRequest::new_interactive(cur_offset, Some(rem)).with_sort(sort_order);
+            let page = FilterPageRequest::new_interactive(cur_offset, Some(rem))
+                .with_sort_chain(sort_chain);
             let chunk = svc.materialize_filter_page(bitmap, page)?;
             if chunk.is_empty() {
                 break;
@@ -354,12 +355,13 @@ impl<S: VaultStorage> McpServer<S> {
         rest_expr: FilterExpr,
         params: &FilterMetadataParams,
     ) -> anyhow::Result<Value> {
-        let sort_order = params.resolved_sort()?;
+        let sort_chain = params.resolved_sort_chain()?;
+        let sort_order = sort_chain.primary();
         let export_spec = params.export_spec()?;
         let top_limit = NonZeroU32::new(u32::from(params.limit.unwrap_or(10).clamp(1, 32)))
             .unwrap_or(NonZeroU32::MIN);
         let rest_spec = MetadataFilterSpec::new(rest_expr)
-            .with_page(FilterPageRequest::default().with_sort(sort_order));
+            .with_page(FilterPageRequest::default().with_sort_chain(sort_chain));
         let scan_mode = match params.prosite_scan_mode.unwrap_or_default() {
             McpPrositeScanMode::CentroidFast => PrositeScanMode::CentroidFast,
             McpPrositeScanMode::Deep => PrositeScanMode::DeepClusterMembers,
@@ -375,7 +377,7 @@ impl<S: VaultStorage> McpServer<S> {
                 svc,
                 &entry,
                 &res.matched_bitmap,
-                sort_order,
+                sort_chain,
                 exp,
             );
         }
@@ -399,7 +401,7 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 1: `pvault_filter_metadata`
     pub(crate) fn tool_filter_metadata(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: FilterMetadataParams = serde_json::from_value(args.clone())?;
-        let sort_order = params.resolved_sort()?;
+        let sort_chain = params.resolved_sort_chain()?;
         let export_spec = params.export_spec()?;
         let mask = params.projection_mask();
 
@@ -413,7 +415,7 @@ impl<S: VaultStorage> McpServer<S> {
                 &resolved.target_label,
                 &resolved.targets,
                 &params,
-                sort_order,
+                sort_chain,
             );
         }
 
@@ -448,9 +450,9 @@ impl<S: VaultStorage> McpServer<S> {
             FilterHistogramPolicy::SkipHistograms
         };
         let page = FilterPageRequest::new_interactive(params.offset, Some(page_limit))
-            .with_sort(sort_order)
+            .with_sort_chain(sort_chain)
             .with_histograms(histogram_policy)
-            .with_projection(mask.to_record_projection(sort_order));
+            .with_projection(mask.to_record_projection_chain(sort_chain));
         spec = spec.with_page(page);
 
         let entry = if let Some(existing_hid) = bare_handle_id
@@ -471,7 +473,7 @@ impl<S: VaultStorage> McpServer<S> {
                 &svc,
                 &entry,
                 &entry.seq_bitmap,
-                sort_order,
+                sort_chain,
                 exp,
             );
         }
@@ -598,6 +600,7 @@ mod tests {
                 "output_path",
                 "where",
                 "include_epistasis",
+                "include_rescue",
                 "max_active_cols",
                 "top_k",
             ],
@@ -832,26 +835,27 @@ mod tests {
 
         let args = json!({
             "cluster_id": 0,
-            "construct_seq": "WWDEFGHIKLMNPQRSTVWY",
+            "construct_seq": "MWDEFGHIKLMNPQRSTVWY",
             "construct_seqs": batch_128,
             "scan_mutagenesis_span": [1, 20],
             "include_epistasis": true,
+            "include_rescue": true,
             "output_path": export_file.to_string_lossy(),
         });
 
         let payload = mcp.tool_evaluate_construct(&args)?;
         assert_eq!(payload["batch_evaluated_count"].as_u64(), Some(128));
         assert!(payload["batch_leaderboard"].as_array().is_some());
-        assert!(
-            payload["dms_window"]["top_single_mutants"]
-                .as_array()
-                .is_some()
+        assert_eq!(
+            payload["construct_rescue"]["n_degron_audit"]["first_residue"].as_str(),
+            Some("M")
         );
-        assert!(
-            payload["dms_window"]["top_double_mutants"]
-                .as_array()
-                .is_some()
+        assert_eq!(
+            payload["construct_rescue"]["n_degron_audit"]["penultimate_residue"].as_str(),
+            Some("W")
         );
+        assert!(payload["dms_window"]["top_single_mutants"].is_array());
+        assert!(payload["dms_window"]["top_double_mutants"].is_array());
         assert!(payload["exported_path"].as_str().is_some());
         assert!(payload["exported_bytes"].as_u64().unwrap_or(0) > 0);
         assert!(export_file.exists());
@@ -867,15 +871,10 @@ mod tests {
                 .as_array()
                 .map(Vec::len),
             Some(20 * 19),
-            "Full exported DMS window should contain all 19 * W single-point substitutions"
         );
 
         let rpc_frame = fit_tool_call_response(json!(1), payload)?;
-        assert!(
-            rpc_frame.len() < MAX_MCP_RESPONSE_BYTES,
-            "MCP JSON-RPC response frame ({}) exceeded MAX_MCP_RESPONSE_BYTES ({MAX_MCP_RESPONSE_BYTES})",
-            rpc_frame.len()
-        );
+        assert!(rpc_frame.len() < MAX_MCP_RESPONSE_BYTES);
         let rpc_parsed: serde_json::Value = serde_json::from_str(&rpc_frame)?;
         let inner_text = rpc_parsed["result"]["content"][0]["text"]
             .as_str()
@@ -885,15 +884,13 @@ mod tests {
             !inner_json["batch_leaderboard"]
                 .as_array()
                 .expect("batch_leaderboard array")
-                .is_empty(),
-            "Compacted MCP response must retain non-empty batch_leaderboard"
+                .is_empty()
         );
         assert!(
             !inner_json["dms_window"]["top_single_mutants"]
                 .as_array()
                 .expect("top_single_mutants array")
-                .is_empty(),
-            "Compacted MCP response must retain non-empty dms_window.top_single_mutants"
+                .is_empty()
         );
         Ok(())
     }

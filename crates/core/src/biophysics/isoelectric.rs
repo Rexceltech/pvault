@@ -509,6 +509,99 @@ pub fn member_cys_pct_q(cys: u8, seq_len: u16) -> u8 {
     quantize_u8_sign_preserving(pct, 2.0, 200)
 }
 
+/// Computes a member's quantized Proline percentage (`0.5%` steps, `0..=200`) from its
+/// `RawSeqBiophys.pro` count and `seq_len`.
+#[inline]
+#[must_use]
+pub fn member_pro_pct_q(pro: u8, seq_len: u16) -> u8 {
+    member_cys_pct_q(pro, seq_len)
+}
+
+/// Recovers sound `(min_seq_len, max_seq_len)` cluster bounds in $O(1)$ by inverting
+/// [`member_mw_deca_da`] from `min_mw_deca_da`, `max_mw_deca_da`, and `mean_res_mass_q`.
+///
+/// Because `MEAN_RES_MASS_DA_LUT[q] >= 57.0 Da`, each residue adds $\ge 5.7\text{ deca-Da}$,
+/// making `member_mw_deca_da(seq_len, mean_res_mass_q)` strictly injective up to `u16::MAX` saturation.
+#[inline]
+#[must_use]
+pub fn cluster_seq_len_bounds_from_mw(
+    min_mw_deca_da: u16,
+    max_mw_deca_da: u16,
+    mean_res_mass_q: u8,
+) -> (u16, u16) {
+    let mean_mass = MEAN_RES_MASS_DA_LUT[mean_res_mass_q as usize];
+    let min_len = if min_mw_deca_da == 0 {
+        0
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "non-negative ratio clamped to [1.0, 65535.0] before casting to u16"
+        )]
+        let approx = (((f32::from(min_mw_deca_da) * 10.0 - TERMINAL_WATER_MASS_DA).max(0.0)
+            / mean_mass)
+            .round()
+            .clamp(1.0, 65535.0)) as u16;
+        if member_mw_deca_da(approx, mean_res_mass_q) == min_mw_deca_da {
+            approx
+        } else {
+            approx.saturating_sub(1).max(1)
+        }
+    };
+    let max_len = if max_mw_deca_da == u16::MAX {
+        u16::MAX
+    } else if max_mw_deca_da == 0 {
+        0
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "non-negative ratio clamped to [1.0, 65535.0] before casting to u16"
+        )]
+        let approx = (((f32::from(max_mw_deca_da) * 10.0 - TERMINAL_WATER_MASS_DA).max(0.0)
+            / mean_mass)
+            .round()
+            .clamp(1.0, 65535.0)) as u16;
+        if member_mw_deca_da(approx, mean_res_mass_q) == max_mw_deca_da {
+            approx
+        } else {
+            approx.saturating_add(1)
+        }
+    };
+    (min_len, max_len.max(min_len))
+}
+
+/// Computes sound `(min_pro_pct_q, max_pro_pct_q)` bounds (`0..=200`) for a cluster in $O(1)$
+/// from its `min_pro`, `max_pro`, `min_mw_deca_da`, `max_mw_deca_da`, and `mean_res_mass_q`.
+#[inline]
+#[must_use]
+pub fn cluster_pro_pct_q_bounds(
+    min_pro: u8,
+    max_pro: u8,
+    min_mw_deca_da: u16,
+    max_mw_deca_da: u16,
+    mean_res_mass_q: u8,
+) -> (u8, u8) {
+    if min_pro > max_pro || min_mw_deca_da > max_mw_deca_da {
+        return (200, 0);
+    }
+    let (min_len, max_len) =
+        cluster_seq_len_bounds_from_mw(min_mw_deca_da, max_mw_deca_da, mean_res_mass_q);
+    let lo_pct_q = if min_pro == 0 || max_len == 0 {
+        0
+    } else {
+        member_pro_pct_q(min_pro, max_len)
+    };
+    let hi_pct_q = if max_pro == 0 {
+        0
+    } else if max_pro == u8::MAX || min_len == 0 {
+        200
+    } else {
+        member_pro_pct_q(max_pro, min_len)
+    };
+    (lo_pct_q, hi_pct_q.max(lo_pct_q))
+}
+
 impl RawSeqBiophys {
     /// Computes the 14-byte [`RawSeqBiophys`] record from an unpacked `residues` slice in a
     /// linear pass (`INV-BIOPHYS-METRIC-14`, `INV-TOPOLOGY-2B-SENTINEL-1`).

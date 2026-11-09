@@ -87,64 +87,90 @@ fn test_all_24_filter_sort_orders_bitwise_parity_with_oracle() -> anyhow::Result
         FilterSortOrder::TmHelicesDesc,
         FilterSortOrder::CoiledCoilsAsc,
         FilterSortOrder::CoiledCoilsDesc,
+        FilterSortOrder::CysPctAsc,
+        FilterSortOrder::CysPctDesc,
+        FilterSortOrder::AromaticPctAsc,
+        FilterSortOrder::AromaticPctDesc,
+        FilterSortOrder::ProPctAsc,
+        FilterSortOrder::ProPctDesc,
+        FilterSortOrder::FcrAsc,
+        FilterSortOrder::FcrDesc,
     ];
 
     let i8_biased = |v: i8| -> u32 { u32::from(v.cast_unsigned() ^ 0x80) };
-    let oracle_key = |sort: FilterSortOrder, raw_id: u32| -> u64 {
-        let sid = SeqId::new(raw_id).unwrap();
-        let cid = view.cluster_id_for_seq(sid).unwrap();
-        let cmeta = view.cluster_meta(cid).unwrap();
-        let entry = view
-            .seq_entry_in_cluster(cid, cmeta.first_seq_id, sid)
-            .unwrap();
-        let biophys = view.seq_biophys(sid).unwrap();
-        let zone = view.cluster_biophys_zone(cid).unwrap();
-        let primary: u32 = match sort {
-            FilterSortOrder::SeqIdAsc => raw_id,
-            FilterSortOrder::SeqIdDesc => !raw_id,
-            FilterSortOrder::SeqLenAsc => u32::from(entry.seq_len),
-            FilterSortOrder::SeqLenDesc => u32::from(!entry.seq_len),
-            FilterSortOrder::PctIdDesc => u32::from(!entry.pct_id_to_centroid),
-            FilterSortOrder::PctIdAsc => u32::from(entry.pct_id_to_centroid),
-            FilterSortOrder::CovDesc => u32::from(!entry.cov_to_centroid),
-            FilterSortOrder::ClusterSizeDesc => !cmeta.member_count,
-            FilterSortOrder::ClusterSizeAsc => cmeta.member_count,
-            FilterSortOrder::GravyAsc => i8_biased(biophys.gravy_q),
-            FilterSortOrder::GravyDesc => !i8_biased(biophys.gravy_q),
-            FilterSortOrder::PiAsc => u32::from(biophys.pi_q),
-            FilterSortOrder::PiDesc => u32::from(!biophys.pi_q),
-            FilterSortOrder::ChargeAsc => i8_biased(biophys.charge_q),
-            FilterSortOrder::ChargeDesc => !i8_biased(biophys.charge_q),
-            FilterSortOrder::AliphaticIndexDesc => u32::from(!biophys.ai_q),
-            FilterSortOrder::AliphaticIndexAsc => u32::from(biophys.ai_q),
-            FilterSortOrder::SeqEntropyDesc => u32::from(!biophys.entropy_q),
-            FilterSortOrder::SeqEntropyAsc => u32::from(biophys.entropy_q),
-            FilterSortOrder::CysCountAsc => u32::from(biophys.cys),
-            FilterSortOrder::CysCountDesc => u32::from(!biophys.cys),
-            FilterSortOrder::MwAsc => {
-                u32::from(member_mw_deca_da(entry.seq_len, zone.mean_res_mass_q))
-            }
-            FilterSortOrder::MwDesc => {
-                u32::from(!member_mw_deca_da(entry.seq_len, zone.mean_res_mass_q))
-            }
-            FilterSortOrder::A280Desc => u32::from(!biophys.a280_q),
-            FilterSortOrder::LongestIdrAsc => u32::from(biophys.longest_idr),
-            FilterSortOrder::LongestIdrDesc => u32::from(!biophys.longest_idr),
-            FilterSortOrder::TmHelicesAsc => {
-                u32::from(pvault_core::types::unpack_topology_tm(biophys.topology_q))
-            }
-            FilterSortOrder::TmHelicesDesc => {
-                u32::from(!pvault_core::types::unpack_topology_tm(biophys.topology_q))
-            }
-            FilterSortOrder::CoiledCoilsAsc => {
-                u32::from(pvault_core::types::unpack_topology_cc(biophys.topology_q))
-            }
-            FilterSortOrder::CoiledCoilsDesc => {
-                u32::from(!pvault_core::types::unpack_topology_cc(biophys.topology_q))
-            }
+    let oracle_key =
+        |sort: FilterSortOrder, raw_id: u32| -> u64 {
+            let sid = SeqId::new(raw_id).unwrap();
+            let cid = view.cluster_id_for_seq(sid).unwrap();
+            let cmeta = view.cluster_meta(cid).unwrap();
+            let entry = view
+                .seq_entry_in_cluster(cid, cmeta.first_seq_id, sid)
+                .unwrap();
+            let biophys = view.seq_biophys(sid).unwrap();
+            let zone = view.cluster_biophys_zone(cid).unwrap();
+            let primary: u32 =
+                match sort {
+                    FilterSortOrder::SeqIdAsc => raw_id,
+                    FilterSortOrder::SeqIdDesc => !raw_id,
+                    FilterSortOrder::SeqLenAsc => u32::from(entry.seq_len),
+                    FilterSortOrder::SeqLenDesc => u32::from(!entry.seq_len),
+                    FilterSortOrder::PctIdDesc => u32::from(!entry.pct_id_to_centroid),
+                    FilterSortOrder::PctIdAsc => u32::from(entry.pct_id_to_centroid),
+                    FilterSortOrder::CovDesc => u32::from(!entry.cov_to_centroid),
+                    FilterSortOrder::ClusterSizeDesc => !cmeta.member_count,
+                    FilterSortOrder::ClusterSizeAsc => cmeta.member_count,
+                    FilterSortOrder::GravyAsc => i8_biased(biophys.gravy_q),
+                    FilterSortOrder::GravyDesc => !i8_biased(biophys.gravy_q),
+                    FilterSortOrder::PiAsc => u32::from(biophys.pi_q),
+                    FilterSortOrder::PiDesc => u32::from(!biophys.pi_q),
+                    FilterSortOrder::ChargeAsc => i8_biased(biophys.charge_q),
+                    FilterSortOrder::ChargeDesc => !i8_biased(biophys.charge_q),
+                    FilterSortOrder::AliphaticIndexDesc => u32::from(!biophys.ai_q),
+                    FilterSortOrder::AliphaticIndexAsc => u32::from(biophys.ai_q),
+                    FilterSortOrder::SeqEntropyDesc => u32::from(!biophys.entropy_q),
+                    FilterSortOrder::SeqEntropyAsc => u32::from(biophys.entropy_q),
+                    FilterSortOrder::CysCountAsc => u32::from(biophys.cys),
+                    FilterSortOrder::CysCountDesc => u32::from(!biophys.cys),
+                    FilterSortOrder::MwAsc => {
+                        u32::from(member_mw_deca_da(entry.seq_len, zone.mean_res_mass_q))
+                    }
+                    FilterSortOrder::MwDesc => {
+                        u32::from(!member_mw_deca_da(entry.seq_len, zone.mean_res_mass_q))
+                    }
+                    FilterSortOrder::A280Desc => u32::from(!biophys.a280_q),
+                    FilterSortOrder::LongestIdrAsc => u32::from(biophys.longest_idr),
+                    FilterSortOrder::LongestIdrDesc => u32::from(!biophys.longest_idr),
+                    FilterSortOrder::TmHelicesAsc => {
+                        u32::from(pvault_core::types::unpack_topology_tm(biophys.topology_q))
+                    }
+                    FilterSortOrder::TmHelicesDesc => {
+                        u32::from(!pvault_core::types::unpack_topology_tm(biophys.topology_q))
+                    }
+                    FilterSortOrder::CoiledCoilsAsc => {
+                        u32::from(pvault_core::types::unpack_topology_cc(biophys.topology_q))
+                    }
+                    FilterSortOrder::CoiledCoilsDesc => {
+                        u32::from(!pvault_core::types::unpack_topology_cc(biophys.topology_q))
+                    }
+                    FilterSortOrder::CysPctAsc => u32::from(
+                        pvault_core::biophysics::member_pro_pct_q(biophys.cys, entry.seq_len),
+                    ),
+                    FilterSortOrder::CysPctDesc => u32::from(
+                        !pvault_core::biophysics::member_pro_pct_q(biophys.cys, entry.seq_len),
+                    ),
+                    FilterSortOrder::AromaticPctAsc => u32::from(biophys.aromatic_pct_q),
+                    FilterSortOrder::AromaticPctDesc => u32::from(!biophys.aromatic_pct_q),
+                    FilterSortOrder::ProPctAsc => u32::from(
+                        pvault_core::biophysics::member_pro_pct_q(biophys.pro, entry.seq_len),
+                    ),
+                    FilterSortOrder::ProPctDesc => u32::from(
+                        !pvault_core::biophysics::member_pro_pct_q(biophys.pro, entry.seq_len),
+                    ),
+                    FilterSortOrder::FcrAsc => u32::from(biophys.fcr_q),
+                    FilterSortOrder::FcrDesc => u32::from(!biophys.fcr_q),
+                };
+            (u64::from(primary) << 32) | u64::from(raw_id)
         };
-        (u64::from(primary) << 32) | u64::from(raw_id)
-    };
 
     for sort in all_sorts {
         let mut expected_all: Vec<u32> = all_bm.iter().collect();

@@ -1194,6 +1194,7 @@ impl AndConjunctionState {
                 }
                 check_f32_domain_bounds(np, 0.0, 1.0)
             }
+            BiophysicsMetric::ProPct => check_f32_domain_bounds(np, 0.0, 100.0),
         }
     }
 

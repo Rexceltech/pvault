@@ -932,7 +932,7 @@ pub(crate) fn cmd_evaluate_construct(
         "cluster_id": cid.get(),
     });
 
-    let hoisted = service.build_hoisted_epistasis_table(
+    let (clade_profile, hoisted) = service.build_hoisted_epistasis_table_with_clade(
         ClusterSelector::ById(cid),
         None,
         64,
@@ -950,6 +950,17 @@ pub(crate) fn cmd_evaluate_construct(
         args.output.is_some(),
         &mut val,
     )?;
+
+    if args.include_rescue
+        && let Some(ref raw_seq) = args.construct_seq
+    {
+        let res = pvault_core::epistasis::extract_construct_residues_clean(raw_seq);
+        if !res.is_empty() {
+            let rescue =
+                service.evaluate_construct_rescue_report(cid, &res, &clade_profile, &hoisted, 8, 4);
+            val["construct_rescue"] = serde_json::to_value(&rescue)?;
+        }
+    }
 
     if let Some(ref out_path) = args.output {
         let json_bytes = serde_json::to_vec_pretty(&val)?;
@@ -1112,6 +1123,53 @@ fn print_evaluate_construct_text(
                     m["mutual_info_apc_bits"].as_f64().unwrap_or(0.0),
                 );
             }
+        }
+    }
+    if let Some(rescue) = val.get("construct_rescue") {
+        print_construct_rescue_text(rescue);
+    }
+}
+
+fn print_construct_rescue_text(rescue: &serde_json::Value) {
+    let nd = &rescue["n_degron_audit"];
+    println!(
+        "  Wet-Lab Construct Rescue (E16/E18/E19): N-term={}{}, MAP={} ({}%), recommendation={}",
+        nd["first_residue"].as_str().unwrap_or("?"),
+        nd["penultimate_residue"].as_str().unwrap_or("?"),
+        nd["map_outcome"].as_str().unwrap_or("-"),
+        nd["map_excision_probability_pct"].as_u64().unwrap_or(0),
+        nd["recommendation"].as_str().unwrap_or("-"),
+    );
+    if let Some(muts) = rescue["pross_rescue_mutations"].as_array()
+        && !muts.is_empty()
+    {
+        println!("    PROSS Surface Rescue Mutations ({}):", muts.len());
+        for m in muts {
+            println!(
+                "      {}{}{} (SAP={:.2}, dSAP={:+.2}, freq={}%, log2_odds={:+.2})",
+                m["wt_aa"].as_str().unwrap_or("?"),
+                m["position_1based"].as_u64().unwrap_or(0),
+                m["target_aa"].as_str().unwrap_or("?"),
+                m["wt_sap_8a"].as_f64().unwrap_or(0.0),
+                m["predicted_delta_sap_8a"].as_f64().unwrap_or(0.0),
+                m["homolog_freq_pct"].as_u64().unwrap_or(0),
+                m["pssm_log2_odds"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    if let Some(patches) = rescue["serp_patches"].as_array()
+        && !patches.is_empty()
+    {
+        println!("    SERP Crystallization Patches ({}):", patches.len());
+        for p in patches {
+            println!(
+                "      {} ({}..={}, dS={:.2}, mean_SAP={:.2})",
+                p["mutations"].as_str().unwrap_or("-"),
+                p["start_pos_1based"].as_u64().unwrap_or(0),
+                p["end_pos_1based"].as_u64().unwrap_or(0),
+                p["entropy_reduction_score"].as_f64().unwrap_or(0.0),
+                p["mean_patch_sap_8a"].as_f64().unwrap_or(0.0),
+            );
         }
     }
 }

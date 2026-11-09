@@ -3,7 +3,8 @@
 use pvault_core::types::{Percentage, Residue};
 use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
 use pvault_query::dsl::{
-    FilterBiophysicsMode, FilterDescriptionPolicy, FilterRecordProjection, FilterSortOrder,
+    FilterBiophysicsMode, FilterDescriptionPolicy, FilterRecordProjection, FilterSortChain,
+    FilterSortOrder,
 };
 use pvault_query::reader::{
     AsrSubstitutionModel, ColumnConstraint, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
@@ -269,6 +270,26 @@ impl FilterProjectionMask {
         };
         FilterRecordProjection::new(description, biophysics)
     }
+
+    #[inline]
+    #[must_use]
+    pub fn to_record_projection_chain(self, sort_chain: FilterSortChain) -> FilterRecordProjection {
+        let description = if self.has_description() {
+            FilterDescriptionPolicy::IncludeDescription
+        } else {
+            FilterDescriptionPolicy::SkipDescription
+        };
+        let needs_exact = sort_chain
+            .as_slice()
+            .iter()
+            .any(|s| s.requires_materialized_refinement());
+        let biophysics = if needs_exact {
+            FilterBiophysicsMode::ExactResidueDecode
+        } else {
+            FilterBiophysicsMode::SoaQuantizedFast
+        };
+        FilterRecordProjection::new(description, biophysics)
+    }
 }
 
 /// Niche-optimized optional field projection for `pvault_search_homologs`.
@@ -407,16 +428,21 @@ pub struct FilterMetadataParams {
 }
 
 impl FilterMetadataParams {
-    /// Resolves `self.sort` via [`FilterSortOrder::parse_str`] (supporting all 40+ canonical names and aliases).
-    pub fn resolved_sort(&self) -> anyhow::Result<FilterSortOrder> {
+    /// Resolves `self.sort` via [`FilterSortChain::parse_str`] (supporting single keys, SQL-style `<field> ASC|DESC`, and up to 4 comma-separated keys).
+    pub fn resolved_sort_chain(&self) -> anyhow::Result<FilterSortChain> {
         let Some(ref raw) = self.sort else {
-            return Ok(FilterSortOrder::SeqIdAsc);
+            return Ok(FilterSortChain::from_single(FilterSortOrder::SeqIdAsc));
         };
-        FilterSortOrder::parse_str(raw).ok_or_else(|| {
+        FilterSortChain::parse_str(raw).ok_or_else(|| {
             anyhow::anyhow!(
-                "Invalid sort order '{raw}' for pvault_filter_metadata (expected e.g. 'seq_id_asc', 'len_asc', 'len_desc', 'pct_id_desc', 'cov_desc', 'members_desc', 'gravy_asc'/'soluble', 'gravy_desc'/'hydrophobic', 'pi_asc', 'pi_desc', 'charge_asc', 'charge_desc', 'ai_desc', 'entropy_desc', 'cys_asc', 'mw_asc', 'mw_desc', 'a280_desc', 'longest_idr_desc', 'tm_helices_desc', or 'coiled_coils_desc')"
+                "Invalid sort order '{raw}' for pvault_filter_metadata (expected e.g. 'seq_id_asc', 'len_asc', 'len_desc', 'pct_id_desc', 'cov_desc', 'members_desc', 'gravy_asc'/'soluble', 'gravy_desc'/'hydrophobic', 'pi_asc', 'pi_desc', 'charge_asc', 'charge_desc', 'ai_desc', 'entropy_desc', 'cys_asc', 'cys_pct_asc', 'aromatic_pct_desc', 'pro_pct_desc', 'fcr_desc', 'mw_asc', 'mw_desc', 'a280_desc', 'longest_idr_desc', 'tm_helices_desc', 'coiled_coils_desc', or comma-separated multi-key sort)"
             )
         })
+    }
+
+    /// Resolves the primary [`FilterSortOrder`] for `self.sort`.
+    pub fn resolved_sort(&self) -> anyhow::Result<FilterSortOrder> {
+        Ok(self.resolved_sort_chain()?.primary())
     }
 
     #[inline]
@@ -744,6 +770,8 @@ pub struct EvaluateConstructParams {
     pub where_clause: Option<String>,
     #[serde(default)]
     pub include_epistasis: bool,
+    #[serde(default)]
+    pub include_rescue: bool,
     #[serde(default)]
     pub max_active_cols: Option<usize>,
     #[serde(default)]
@@ -1182,6 +1210,7 @@ fn schema_evaluate_construct() -> Value {
                 "output_path": { "type": "string", "description": "Path to export full batch/DMS JSON." },
                 "where": { "type": "string", "description": "WHERE filter or @h_xxxx handle." },
                 "include_epistasis": { "type": "boolean", "description": "Include MI_APC couplings." },
+                "include_rescue": { "type": "boolean", "description": "Include PROSS/SERp/N-degron rescue." },
                 "max_active_cols": { "type": "integer", "description": "Active columns (2..=64)." },
                 "top_k": { "type": "integer", "description": "Top pairs/mutants (1..=16)." }
             }

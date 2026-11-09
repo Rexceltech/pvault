@@ -300,6 +300,7 @@ impl AaComposition {
             mw_da: (self.molecular_weight_da() * 100.0).round() / 100.0,
             aliphatic_index: (self.aliphatic_index() * 100.0).round() / 100.0,
             pro_count: self.pro_count(),
+            pro_pct: (self.pro_pct() * 100.0).round() / 100.0,
             a280: (self.uv280_extinction() * 1000.0).round() / 1000.0,
             fcr: (self.fraction_charged_residues() * 1000.0).round() / 1000.0,
             max_hydro_19: (max_hydro_19 * 1000.0).round() / 1000.0,
@@ -573,6 +574,20 @@ impl AaComposition {
     #[must_use]
     pub const fn pro_count(&self) -> u16 {
         self.counts[Residue::P.as_usize()]
+    }
+
+    /// Returns Proline percentage (`0.0..=100.0`).
+    #[inline]
+    #[must_use]
+    pub fn pro_pct(&self) -> f32 {
+        let tot = self.total_len();
+        if tot == 0 {
+            return 0.0;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "tot <= 20 * 65,535 fits in f32")]
+        {
+            (100.0 * f32::from(self.pro_count())) / (tot as f32)
+        }
     }
 
     /// Computes Pace et al. (1995) specific $\text{UV}_{280}$ extinction coefficient

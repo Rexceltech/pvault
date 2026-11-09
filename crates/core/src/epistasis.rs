@@ -585,6 +585,35 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
+    /// Evaluates the pairwise epistatic penalty ($\Delta E_{\text{epistatic}}$) of substituting
+    /// `cand_aa` at `col_idx` (0-based centroid column) against the construct's existing mutations.
+    #[must_use]
+    pub fn evaluate_single_mutation_epistasis(
+        &self,
+        construct_residues: &[Residue],
+        col_idx: usize,
+        cand_aa: Residue,
+    ) -> f32 {
+        let Some(&wt_aa) = self.centroid_residues.get(col_idx) else {
+            return 0.0;
+        };
+        let scan = self.scan_construct_mutations(construct_residues);
+        let mut penalty = 0.0f32;
+        for other in &scan.sites {
+            if other.col_idx != col_idx {
+                penalty += self.pairwise_site_epistasis(
+                    col_idx,
+                    wt_aa,
+                    cand_aa,
+                    other.col_idx,
+                    other.wt_aa,
+                    other.mut_aa,
+                );
+            }
+        }
+        penalty
+    }
+
     /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table in a single pass
     /// and returns a deterministic leaderboard sorted descending by `composite_score` ($\Delta E_{\text{total}}$).
     #[expect(

@@ -228,6 +228,34 @@ impl<S: VaultStorage> VaultService<S> {
         name: &str,
         dom: Option<&pvault_storage::format::DomainSidecarView<'_>>,
     ) -> (Vec<u32>, RoaringBitmap) {
+        if name.contains('|') {
+            let mut family_ids = Vec::new();
+            let mut seq_bitmap = RoaringBitmap::new();
+            for alt in name.split('|') {
+                let alt_trimmed = alt.trim();
+                if alt_trimmed.is_empty() {
+                    continue;
+                }
+                let (fids, bm) = self.resolve_single_arch_family_target(alt_trimmed, dom);
+                for fid in fids {
+                    if !family_ids.contains(&fid) {
+                        family_ids.push(fid);
+                    }
+                }
+                seq_bitmap |= bm;
+            }
+            family_ids.sort_unstable();
+            family_ids.dedup();
+            return (family_ids, seq_bitmap);
+        }
+        self.resolve_single_arch_family_target(name, dom)
+    }
+
+    fn resolve_single_arch_family_target(
+        &self,
+        name: &str,
+        dom: Option<&pvault_storage::format::DomainSidecarView<'_>>,
+    ) -> (Vec<u32>, RoaringBitmap) {
         let reader = self.reader();
         let meta = reader.metadata();
         let view = reader.index_view();

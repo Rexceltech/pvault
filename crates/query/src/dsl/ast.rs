@@ -137,15 +137,51 @@ pub enum FilterSortOrder {
     CoiledCoilsAsc = 29,
     /// Most Lupas 28-aa coiled-coil heptad segments first (`unpack_topology_cc(topology_q)` Desc).
     CoiledCoilsDesc = 30,
+    /// Lowest Cysteine percentage (`0.0..=100.0%`) first (`BiophysicsColumnId::CysPct` Asc, refined by exact `cys_pct` Asc).
+    CysPctAsc = 31,
+    /// Highest Cysteine percentage (`0.0..=100.0%`) first (`BiophysicsColumnId::CysPct` Desc, refined by exact `cys_pct` Desc).
+    CysPctDesc = 32,
+    /// Lowest aromatic residue (`F + W + Y`) percentage first (`BiophysicsColumnId::AromaticPct` Asc, refined by exact `aromatic_pct` Asc).
+    AromaticPctAsc = 33,
+    /// Highest aromatic residue (`F + W + Y`) percentage first (`BiophysicsColumnId::AromaticPct` Desc, refined by exact `aromatic_pct` Desc).
+    AromaticPctDesc = 34,
+    /// Lowest Proline (`P`) percentage first (`member_pro_pct_q` Asc, refined by exact `pro_pct` Asc).
+    ProPctAsc = 35,
+    /// Highest Proline (`P`) percentage first (`member_pro_pct_q` Desc, refined by exact `pro_pct` Desc).
+    ProPctDesc = 36,
+    /// Lowest Das-Pappu fraction of charged residues (`FCR`) first (`BiophysicsColumnId::FractionChargedResidues` Asc, refined by exact `fcr` Asc).
+    FcrAsc = 37,
+    /// Highest Das-Pappu fraction of charged residues (`FCR`) first (`BiophysicsColumnId::FractionChargedResidues` Desc, refined by exact `fcr` Desc).
+    FcrDesc = 38,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<FilterSortOrder>>() == 1);
 
 impl FilterSortOrder {
-    /// Parses a wire/CLI sort identifier (case-insensitive). Empty string maps to [`Self::SeqIdAsc`].
+    /// Parses a wire/CLI or SQL-style (`"<field> ASC"` / `"<field> DESC"`) sort identifier (case-insensitive).
+    /// Empty string maps to [`Self::SeqIdAsc`].
     #[must_use]
     pub fn parse_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw.trim();
+        if let Some(order) = Self::parse_normalized_token(&trimmed.to_ascii_lowercase()) {
+            return Some(order);
+        }
+        let mut parts = trimmed.split_whitespace();
+        let field = parts.next()?;
+        let dir = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let dir_lower = dir.to_ascii_lowercase();
+        if dir_lower != "asc" && dir_lower != "desc" {
+            return None;
+        }
+        let combined = format!("{}_{dir_lower}", field.to_ascii_lowercase());
+        Self::parse_normalized_token(&combined)
+    }
+
+    fn parse_normalized_token(norm: &str) -> Option<Self> {
+        match norm {
             "" | "seq_id_asc" | "id_asc" | "seq_id" | "cluster_id_asc" | "default" => {
                 Some(Self::SeqIdAsc)
             }
@@ -184,7 +220,43 @@ impl FilterSortOrder {
             "tm_helices_desc" | "tm_desc" => Some(Self::TmHelicesDesc),
             "coiled_coils_asc" | "cc_asc" => Some(Self::CoiledCoilsAsc),
             "coiled_coils_desc" | "cc_desc" => Some(Self::CoiledCoilsDesc),
+            "cys_pct_asc" => Some(Self::CysPctAsc),
+            "cys_pct_desc" => Some(Self::CysPctDesc),
+            "aromatic_pct_asc" => Some(Self::AromaticPctAsc),
+            "aromatic_pct_desc" => Some(Self::AromaticPctDesc),
+            "pro_pct_asc" => Some(Self::ProPctAsc),
+            "pro_pct_desc" => Some(Self::ProPctDesc),
+            "fcr_asc" => Some(Self::FcrAsc),
+            "fcr_desc" => Some(Self::FcrDesc),
             _ => None,
+        }
+    }
+
+    /// Returns a canonical metric family ID (`1..=20`) used to detect duplicate sort columns in [`FilterSortChain`].
+    #[inline]
+    #[must_use]
+    pub const fn metric_family_id(self) -> u8 {
+        match self {
+            Self::SeqIdAsc | Self::SeqIdDesc => 1,
+            Self::SeqLenAsc | Self::SeqLenDesc => 2,
+            Self::PctIdDesc | Self::PctIdAsc => 3,
+            Self::CovDesc => 4,
+            Self::ClusterSizeDesc | Self::ClusterSizeAsc => 5,
+            Self::GravyAsc | Self::GravyDesc => 6,
+            Self::PiAsc | Self::PiDesc => 7,
+            Self::ChargeAsc | Self::ChargeDesc => 8,
+            Self::AliphaticIndexDesc | Self::AliphaticIndexAsc => 9,
+            Self::SeqEntropyDesc | Self::SeqEntropyAsc => 10,
+            Self::CysCountAsc | Self::CysCountDesc => 11,
+            Self::MwAsc | Self::MwDesc => 12,
+            Self::A280Desc => 13,
+            Self::LongestIdrAsc | Self::LongestIdrDesc => 14,
+            Self::TmHelicesAsc | Self::TmHelicesDesc => 15,
+            Self::CoiledCoilsAsc | Self::CoiledCoilsDesc => 16,
+            Self::CysPctAsc | Self::CysPctDesc => 17,
+            Self::AromaticPctAsc | Self::AromaticPctDesc => 18,
+            Self::ProPctAsc | Self::ProPctDesc => 19,
+            Self::FcrAsc | Self::FcrDesc => 20,
         }
     }
 
@@ -223,6 +295,14 @@ impl FilterSortOrder {
             Self::TmHelicesDesc => "tm_helices_desc",
             Self::CoiledCoilsAsc => "coiled_coils_asc",
             Self::CoiledCoilsDesc => "coiled_coils_desc",
+            Self::CysPctAsc => "cys_pct_asc",
+            Self::CysPctDesc => "cys_pct_desc",
+            Self::AromaticPctAsc => "aromatic_pct_asc",
+            Self::AromaticPctDesc => "aromatic_pct_desc",
+            Self::ProPctAsc => "pro_pct_asc",
+            Self::ProPctDesc => "pro_pct_desc",
+            Self::FcrAsc => "fcr_asc",
+            Self::FcrDesc => "fcr_desc",
         }
     }
 
@@ -251,16 +331,16 @@ impl FilterSortOrder {
         )
     }
 
-    /// Compares two materialized [`FilteredSeqRecordDto`] records using exact `f32` biophysical
-    /// values and a deterministic ascending `seq_id` tie-breaker (`INV-SORT-TOTAL-ORDER`).
+    /// Compares two materialized [`FilteredSeqRecordDto`] records on this single sort key alone
+    /// (without applying the final `(vault, seq_id)` tie-breaker).
     #[inline]
     #[must_use]
-    pub fn compare_records(
+    pub fn compare_field_only(
         self,
         a: &FilteredSeqRecordDto,
         b: &FilteredSeqRecordDto,
     ) -> core::cmp::Ordering {
-        let primary = match self {
+        match self {
             Self::SeqIdAsc => a.seq_id.cmp(&b.seq_id),
             Self::SeqIdDesc => b.seq_id.cmp(&a.seq_id),
             Self::SeqLenAsc => a.seq_len.cmp(&b.seq_len),
@@ -268,7 +348,8 @@ impl FilterSortOrder {
             Self::PctIdDesc => b.pct_id_to_centroid.cmp(&a.pct_id_to_centroid),
             Self::PctIdAsc => a.pct_id_to_centroid.cmp(&b.pct_id_to_centroid),
             Self::CovDesc => b.cov_to_centroid.cmp(&a.cov_to_centroid),
-            Self::ClusterSizeDesc | Self::ClusterSizeAsc => core::cmp::Ordering::Equal,
+            Self::ClusterSizeDesc => b.cluster_size.cmp(&a.cluster_size),
+            Self::ClusterSizeAsc => a.cluster_size.cmp(&b.cluster_size),
             Self::GravyAsc => a.biophysics.gravy.total_cmp(&b.biophysics.gravy),
             Self::GravyDesc => b.biophysics.gravy.total_cmp(&a.biophysics.gravy),
             Self::PiAsc => a.biophysics.pi.total_cmp(&b.biophysics.pi),
@@ -308,10 +389,189 @@ impl FilterSortOrder {
             Self::TmHelicesDesc => b.biophysics.tm_helices.cmp(&a.biophysics.tm_helices),
             Self::CoiledCoilsAsc => a.biophysics.coiled_coils.cmp(&b.biophysics.coiled_coils),
             Self::CoiledCoilsDesc => b.biophysics.coiled_coils.cmp(&a.biophysics.coiled_coils),
-        };
-        primary
+            Self::CysPctAsc => a.biophysics.cys_pct.total_cmp(&b.biophysics.cys_pct),
+            Self::CysPctDesc => b.biophysics.cys_pct.total_cmp(&a.biophysics.cys_pct),
+            Self::AromaticPctAsc => a
+                .biophysics
+                .aromatic_pct
+                .total_cmp(&b.biophysics.aromatic_pct),
+            Self::AromaticPctDesc => b
+                .biophysics
+                .aromatic_pct
+                .total_cmp(&a.biophysics.aromatic_pct),
+            Self::ProPctAsc => a.biophysics.pro_pct.total_cmp(&b.biophysics.pro_pct),
+            Self::ProPctDesc => b.biophysics.pro_pct.total_cmp(&a.biophysics.pro_pct),
+            Self::FcrAsc => a.biophysics.fcr.total_cmp(&b.biophysics.fcr),
+            Self::FcrDesc => b.biophysics.fcr.total_cmp(&a.biophysics.fcr),
+        }
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records using exact `f32` biophysical
+    /// values and a deterministic ascending `seq_id` tie-breaker (`INV-SORT-TOTAL-ORDER`).
+    #[inline]
+    #[must_use]
+    pub fn compare_records(
+        self,
+        a: &FilteredSeqRecordDto,
+        b: &FilteredSeqRecordDto,
+    ) -> core::cmp::Ordering {
+        self.compare_field_only(a, b)
             .then_with(|| a.vault.cmp(&b.vault))
             .then_with(|| a.seq_id.cmp(&b.seq_id))
+    }
+}
+
+/// Maximum number of sort keys in a multi-column [`FilterSortChain`] (`E6`).
+pub const MAX_SORT_CHAIN_KEYS: usize = 4;
+
+/// Stack-allocated (`8 bytes`), zero-heap-allocation multi-column sort chain (`E6`) supporting
+/// up to 4 [`FilterSortOrder`] keys (`"gravy_asc,len_asc"` or `"gravy ASC, len ASC"`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FilterSortChain {
+    keys: [FilterSortOrder; MAX_SORT_CHAIN_KEYS],
+    len: u8,
+}
+
+impl Default for FilterSortChain {
+    #[inline]
+    fn default() -> Self {
+        Self::from_single(FilterSortOrder::SeqIdAsc)
+    }
+}
+
+impl From<FilterSortOrder> for FilterSortChain {
+    #[inline]
+    fn from(order: FilterSortOrder) -> Self {
+        Self::from_single(order)
+    }
+}
+
+impl FilterSortChain {
+    /// Constructs a 1-key [`FilterSortChain`] from `order`.
+    #[inline]
+    #[must_use]
+    pub const fn from_single(order: FilterSortOrder) -> Self {
+        Self {
+            keys: [
+                order,
+                FilterSortOrder::SeqIdAsc,
+                FilterSortOrder::SeqIdAsc,
+                FilterSortOrder::SeqIdAsc,
+            ],
+            len: 1,
+        }
+    }
+
+    /// Parses a comma-separated wire or SQL-style sort specification (`"gravy_asc,len_asc"` or
+    /// `"gravy ASC, len ASC"`) into a [`FilterSortChain`] (`1..=4` keys with distinct metric families).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Some(Self::default());
+        }
+        let mut keys = [FilterSortOrder::SeqIdAsc; MAX_SORT_CHAIN_KEYS];
+        let mut count = 0usize;
+        for part in trimmed.split(',') {
+            if count >= MAX_SORT_CHAIN_KEYS {
+                return None;
+            }
+            let part_trimmed = part.trim();
+            if part_trimmed.is_empty() {
+                return None;
+            }
+            let order = FilterSortOrder::parse_str(part_trimmed)?;
+            let fam = order.metric_family_id();
+            if keys[..count].iter().any(|k| k.metric_family_id() == fam) {
+                return None;
+            }
+            keys[count] = order;
+            count += 1;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "count is in 1..=MAX_SORT_CHAIN_KEYS (4), which fits in u8"
+        )]
+        Some(Self {
+            keys,
+            len: count as u8,
+        })
+    }
+
+    /// Returns the primary (`0`-th) sort key.
+    #[inline]
+    #[must_use]
+    pub const fn primary(&self) -> FilterSortOrder {
+        self.keys[0]
+    }
+
+    /// Returns the number of active sort keys (`1..=4`).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns `false` because a valid `FilterSortChain` always contains at least 1 key.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the active slice of sort keys (`len in 1..=4`).
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[FilterSortOrder] {
+        let n = (self.len as usize).clamp(1, MAX_SORT_CHAIN_KEYS);
+        &self.keys[..n]
+    }
+
+    /// Returns `true` if any key in the chain requires exact `f32` biophysical refinement.
+    #[inline]
+    #[must_use]
+    pub fn requires_materialized_refinement(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .copied()
+            .any(FilterSortOrder::requires_materialized_refinement)
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records across all keys in this chain,
+    /// breaking final ties deterministically by `(vault, seq_id)`.
+    #[inline]
+    #[must_use]
+    pub fn compare_records(
+        &self,
+        a: &FilteredSeqRecordDto,
+        b: &FilteredSeqRecordDto,
+    ) -> core::cmp::Ordering {
+        for &key in self.as_slice() {
+            let ord = key.compare_field_only(a, b);
+            if ord != core::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.vault.cmp(&b.vault).then_with(|| a.seq_id.cmp(&b.seq_id))
+    }
+
+    /// Formats the sort chain as its canonical comma-separated wire string (`"gravy_asc,len_asc"`).
+    #[inline]
+    #[must_use]
+    pub fn format_wire(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for FilterSortChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, &k) in self.as_slice().iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            f.write_str(k.as_str())?;
+        }
+        Ok(())
     }
 }
 
@@ -389,6 +649,7 @@ pub enum CanonicalFilterField {
     Mw = 31,
     AliphaticIndex = 32,
     Pro = 33,
+    ProPct = 62,
     A280 = 34,
     Fcr = 35,
     MaxHydro19 = 36,
@@ -421,8 +682,8 @@ pub enum CanonicalFilterField {
 const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
 
 impl CanonicalFilterField {
-    /// Complete ordered list of all 61 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
-    pub const ALL: &'static [Self; 61] = &[
+    /// Complete ordered list of all 62 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 62] = &[
         Self::TaxId,
         Self::Clade,
         Self::Species,
@@ -458,6 +719,7 @@ impl CanonicalFilterField {
         Self::Mw,
         Self::AliphaticIndex,
         Self::Pro,
+        Self::ProPct,
         Self::A280,
         Self::Fcr,
         Self::MaxHydro19,
@@ -526,6 +788,7 @@ impl CanonicalFilterField {
             Self::Mw => "mw",
             Self::AliphaticIndex => "aliphatic_index",
             Self::Pro => "pro",
+            Self::ProPct => "pro_pct",
             Self::A280 => "a280",
             Self::Fcr => "fcr",
             Self::MaxHydro19 => "max_hydro_19",
@@ -592,6 +855,7 @@ impl CanonicalFilterField {
             | Self::Mw
             | Self::AliphaticIndex
             | Self::Pro
+            | Self::ProPct
             | Self::A280
             | Self::Fcr
             | Self::MaxHydro19
@@ -662,6 +926,7 @@ impl CanonicalFilterField {
             "mw" => Some(Self::Mw),
             "aliphatic_index" => Some(Self::AliphaticIndex),
             "pro" => Some(Self::Pro),
+            "pro_pct" => Some(Self::ProPct),
             "a280" => Some(Self::A280),
             "fcr" => Some(Self::Fcr),
             "max_hydro_19" => Some(Self::MaxHydro19),
@@ -1745,13 +2010,13 @@ fn parse_arch_step_token<'a>(
             if b == b'-' && (s[end..].starts_with("->") || s[end..].starts_with("-[")) {
                 break;
             }
-            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') {
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'|') {
                 end += 1;
             } else {
                 break;
             }
         }
-        if end == 0 {
+        if end == 0 || s[..end].split('|').any(|part| part.trim().is_empty()) {
             anyhow::bail!(
                 "Expected Pfam family accession/name or '*' in architecture pattern '{raw}', found '{s}'"
             );
@@ -2394,13 +2659,15 @@ impl FilterRecordProjection {
     }
 }
 
-/// Bounded pagination and sort parameters (`offset` + `limit` + `sort`) for lazy `RoaringBitmap` materialization.
+/// Bounded pagination and sort parameters (`offset` + `limit` + `sort` / `sort_chain`) for lazy `RoaringBitmap` materialization.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilterPageRequest {
     pub offset: u64,
     pub limit: u16,
     #[serde(default)]
     pub sort: FilterSortOrder,
+    #[serde(default)]
+    pub sort_chain: FilterSortChain,
     #[serde(default)]
     pub histograms: FilterHistogramPolicy,
     #[serde(default)]
@@ -2413,6 +2680,7 @@ impl Default for FilterPageRequest {
             offset: 0,
             limit: DEFAULT_FILTER_PAGE_LIMIT,
             sort: FilterSortOrder::SeqIdAsc,
+            sort_chain: FilterSortChain::default(),
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
         }
@@ -2428,6 +2696,7 @@ impl FilterPageRequest {
             offset,
             limit,
             sort,
+            sort_chain: FilterSortChain::from_single(sort),
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
         }
@@ -2444,6 +2713,7 @@ impl FilterPageRequest {
             offset,
             limit: clamped,
             sort: FilterSortOrder::SeqIdAsc,
+            sort_chain: FilterSortChain::default(),
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
         }
@@ -2457,17 +2727,39 @@ impl FilterPageRequest {
             offset: 0,
             limit: 0,
             sort: FilterSortOrder::SeqIdAsc,
+            sort_chain: FilterSortChain::from_single(FilterSortOrder::SeqIdAsc),
             histograms: FilterHistogramPolicy::IncludeHistograms,
             projection: FilterRecordProjection::FULL,
         }
     }
 
-    /// Overrides the sort order for this page request.
+    /// Overrides the single-key sort order for this page request.
     #[inline]
     #[must_use]
     pub const fn with_sort(mut self, sort: FilterSortOrder) -> Self {
         self.sort = sort;
+        self.sort_chain = FilterSortChain::from_single(sort);
         self
+    }
+
+    /// Overrides the multi-column sort chain for this page request (`E6`).
+    #[inline]
+    #[must_use]
+    pub const fn with_sort_chain(mut self, sort_chain: FilterSortChain) -> Self {
+        self.sort = sort_chain.primary();
+        self.sort_chain = sort_chain;
+        self
+    }
+
+    /// Returns the effective [`FilterSortChain`], honoring `self.sort` if `self.sort_chain` is single-key default.
+    #[inline]
+    #[must_use]
+    pub const fn effective_sort_chain(&self) -> FilterSortChain {
+        if self.sort_chain.len() > 1 {
+            self.sort_chain
+        } else {
+            FilterSortChain::from_single(self.sort)
+        }
     }
 
     /// Overrides the histogram policy for this page request.
@@ -2494,6 +2786,8 @@ pub struct FilteredSeqRecordDto {
     pub vault: Option<String>,
     pub seq_id: u32,
     pub cluster_id: u32,
+    #[serde(default)]
+    pub cluster_size: u32,
     pub is_centroid: bool,
     pub accession: String,
     pub description: String,

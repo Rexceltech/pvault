@@ -2,12 +2,15 @@
 //! (`pvault_query::service::overview`).
 
 use super::{
-    ClusterInspectionDto, ConservedColumnDto, P3dJoinIndex, P3dJoinParentStamp,
-    SMALL_P3D_VAULT_CHAIN_CAP, TaxonCountDto, VaultOverviewDto, VaultSectionDto, VaultService,
+    ClusterInspectionDto, ConservedColumnDto, ConstructRescueReportDto, P3dJoinIndex,
+    P3dJoinParentStamp, ResidueEvolutionaryPrior, SMALL_P3D_VAULT_CHAIN_CAP, TaxonCountDto,
+    VaultOverviewDto, VaultSectionDto, VaultService, evaluate_n_degron_audit,
     p3djoin_companion_path, try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
-use crate::reader::{CladeConservationProfile, ClusterSelector, VaultConservationExt};
-use pvault_core::types::{ClusterId, SectionKind, SeqHash64, SeqId, TaxId};
+use crate::reader::{
+    CladeConservationProfile, ClusterSelector, HoistedClusterEpistasisTable, VaultConservationExt,
+};
+use pvault_core::types::{ClusterId, Residue, SectionKind, SeqHash64, SeqId, TaxId};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::CrossTableJoinKey;
 use roaring::RoaringBitmap;
@@ -481,6 +484,252 @@ impl<S: VaultStorage> VaultService<S> {
                 .collect(),
             resolved_3d.cofactor_contact_positions,
         )
+    }
+
+    /// Evaluates the unified wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN
+    /// surface solubilization, `E18` `SERp` crystallization patch advisor, and `E19` multi-branch
+    /// N-Degron & `MAP` half-life audit).
+    ///
+    /// - `E19` (`n_degron_audit`) is evaluated unconditionally in $O(1)$ on `construct_residues`.
+    /// - `E16` (`pross_rescue_mutations`) and `E18` (`serp_patches`) require both a linked `.p3d`
+    ///   3D conformation and a valid MSA alignment to `hoisted.centroid_residues`; if no `.p3d`
+    ///   structure is attached or resolved for `cluster_id`, `pross_rescue_mutations` and `serp_patches`
+    ///   are empty and `rescue_note` explains why.
+    #[must_use]
+    pub fn evaluate_construct_rescue_report(
+        &self,
+        cluster_id: ClusterId,
+        construct_residues: &[Residue],
+        clade_profile: &CladeConservationProfile,
+        hoisted: &HoistedClusterEpistasisTable,
+        max_mutations: usize,
+        max_patches: usize,
+    ) -> ConstructRescueReportDto {
+        let n_degron_audit = evaluate_n_degron_audit(construct_residues);
+        let Some(sid) = self.first_3d_seq_in_cluster(cluster_id) else {
+            return ConstructRescueReportDto {
+                n_degron_audit,
+                pross_rescue_mutations: Vec::new(),
+                serp_patches: Vec::new(),
+                rescue_note: Some(
+                    "No linked .p3d 3D structure for cluster; 3D PROSS/SERp rescue omitted."
+                        .to_owned(),
+                ),
+            };
+        };
+        let Ok(rep_residues) = self.reader.decode_sequence(sid) else {
+            return ConstructRescueReportDto {
+                n_degron_audit,
+                pross_rescue_mutations: Vec::new(),
+                serp_patches: Vec::new(),
+                rescue_note: Some(
+                    "Could not decode representative sequence for 3D PROSS/SERp rescue.".to_owned(),
+                ),
+            };
+        };
+        let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(sid, &rep_residues) else {
+            return ConstructRescueReportDto {
+                n_degron_audit,
+                pross_rescue_mutations: Vec::new(),
+                serp_patches: Vec::new(),
+                rescue_note: Some(
+                    "No .p3d chain resolved for cluster representative; 3D PROSS/SERp rescue omitted."
+                        .to_owned(),
+                ),
+            };
+        };
+        let active_3d_residues: &[Residue] =
+            if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
+                &resolved_3d.chain_residues
+            } else {
+                &rep_residues
+            };
+        let Ok(atoms0) = resolved_3d
+            .ensemble
+            .state0
+            .reconstruct_full(active_3d_residues)
+        else {
+            return ConstructRescueReportDto {
+                n_degron_audit,
+                pross_rescue_mutations: Vec::new(),
+                serp_patches: Vec::new(),
+                rescue_note: Some(
+                    "Failed to reconstruct 3D backbone coordinates for PROSS/SERp rescue."
+                        .to_owned(),
+                ),
+            };
+        };
+
+        let (hse_sap_vec, _) = pvault_3d::compute_spatial_conservation_hse_and_sap(
+            &atoms0,
+            Some(active_3d_residues),
+            None,
+        );
+        let priors = build_atom_evolutionary_priors(
+            atoms0.len(),
+            construct_residues,
+            clade_profile,
+            hoisted,
+            &resolved_3d,
+        );
+
+        let mut pross_rescue_mutations =
+            pvault_3d::propose_pross_surface_rescue(&hse_sap_vec, &priors);
+        pross_rescue_mutations.truncate(max_mutations);
+        let mut serp_patches =
+            pvault_3d::detect_serp_crystallization_patches(&atoms0, &hse_sap_vec, &priors);
+        serp_patches.truncate(max_patches);
+
+        ConstructRescueReportDto {
+            n_degron_audit,
+            pross_rescue_mutations,
+            serp_patches,
+            rescue_note: None,
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Frequencies are clamped to [0.0, 100.0] before rounding to u8"
+)]
+fn build_atom_evolutionary_priors(
+    num_atoms: usize,
+    construct_residues: &[Residue],
+    clade_profile: &CladeConservationProfile,
+    hoisted: &HoistedClusterEpistasisTable,
+    resolved_3d: &pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+) -> Vec<ResidueEvolutionaryPrior> {
+    let col_map = map_construct_to_centroid_columns(construct_residues, &hoisted.centroid_residues);
+    let c_len = clade_profile.columns.len();
+    let span_start_0based = if num_atoms < c_len {
+        resolved_3d.span.map_or(0, |s| usize::from(s.start.0))
+    } else {
+        0
+    };
+
+    let mut priors: Vec<ResidueEvolutionaryPrior> = Vec::with_capacity(num_atoms);
+    for atom_idx in 0..num_atoms {
+        let c_col = span_start_0based.saturating_add(atom_idx);
+        let prior = if c_col < c_len
+            && let Some(q_idx) = has_clean_5col_window(&col_map, c_col)
+            && let Some(&wt_residue) = construct_residues.get(q_idx)
+            && let Ok(construct_pos_1based) = u16::try_from(q_idx + 1)
+        {
+            let col_stat = &clade_profile.columns[c_col];
+            let in_cofactor_contact = resolved_3d
+                .cofactor_contact_positions
+                .binary_search(&u16::try_from(c_col).unwrap_or(u16::MAX))
+                .is_ok();
+            let is_protected_site = col_stat.is_ultraconserved() || in_cofactor_contact;
+
+            let mut aa_log2_odds = col_stat.dms_delta_e;
+            let mut aa_freq_pct = [0u8; 20];
+            for (aa_idx, (&prob, pct_slot)) in col_stat
+                .aa_frequencies
+                .iter()
+                .zip(aa_freq_pct.iter_mut())
+                .enumerate()
+            {
+                *pct_slot = (prob * 100.0).round().clamp(0.0, 100.0) as u8;
+                // Enforce pairwise epistasis guard (Delta_Delta_E >= -0.25) on candidate targets
+                if aa_log2_odds[aa_idx] >= 0.0 && *pct_slot >= 5 {
+                    let cand_aa = Residue::ALL[aa_idx];
+                    let epistasis_pen = hoisted.evaluate_single_mutation_epistasis(
+                        construct_residues,
+                        c_col,
+                        cand_aa,
+                    );
+                    if epistasis_pen < -0.25 {
+                        aa_log2_odds[aa_idx] = -1.0;
+                    }
+                }
+            }
+
+            ResidueEvolutionaryPrior {
+                construct_pos_1based,
+                wt_residue,
+                aa_log2_odds,
+                aa_freq_pct,
+                shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                occupancy: col_stat.occupancy,
+                is_protected_site,
+                has_msa_coverage: col_stat.non_gap_count > 1,
+            }
+        } else {
+            ResidueEvolutionaryPrior::default()
+        };
+        priors.push(prior);
+    }
+    priors
+}
+
+fn map_construct_to_centroid_columns(
+    construct_residues: &[Residue],
+    centroid_residues: &[Residue],
+) -> Vec<Option<usize>> {
+    let c_len = centroid_residues.len();
+    if c_len == 0 || construct_residues.is_empty() {
+        return vec![None; c_len];
+    }
+    if construct_residues.len() == c_len {
+        return (0..c_len).map(Some).collect();
+    }
+    let aln = pvault_core::search::align_query_to_centroid(construct_residues, centroid_residues);
+    let mut col_map = vec![None; c_len];
+    let mut q_pos = usize::from(aln.query_to_centroid.start_pos.0).min(construct_residues.len());
+    let mut c_pos = 0usize;
+    for op in &aln.query_to_centroid.ops {
+        match op {
+            pvault_core::types::DeltaOp::Match { len } => {
+                for _ in 0..usize::from(len.get()) {
+                    if c_pos < c_len && q_pos < construct_residues.len() {
+                        col_map[c_pos] = Some(q_pos);
+                    }
+                    q_pos += 1;
+                    c_pos += 1;
+                }
+            }
+            pvault_core::types::DeltaOp::Substitute { ranks } => {
+                for _ in 0..ranks.len() {
+                    if c_pos < c_len && q_pos < construct_residues.len() {
+                        col_map[c_pos] = Some(q_pos);
+                    }
+                    q_pos += 1;
+                    c_pos += 1;
+                }
+            }
+            pvault_core::types::DeltaOp::Insert { residues } => {
+                c_pos += residues.len();
+            }
+            pvault_core::types::DeltaOp::Delete { len } => {
+                q_pos += usize::from(len.get());
+            }
+        }
+    }
+    col_map
+}
+
+fn has_clean_5col_window(col_map: &[Option<usize>], c_col: usize) -> Option<usize> {
+    let c_len = col_map.len();
+    if c_col >= c_len {
+        return None;
+    }
+    let q_center = col_map[c_col]?;
+    let lo = c_col.saturating_sub(2);
+    let hi = (c_col + 2).min(c_len - 1);
+    for slot in &col_map[lo..=hi] {
+        if slot.is_none() {
+            return None;
+        }
+    }
+    let q_lo = col_map[lo]?;
+    let q_hi = col_map[hi]?;
+    if q_hi.checked_sub(q_lo) == Some(hi - lo) {
+        Some(q_center)
+    } else {
+        None
     }
 }
 

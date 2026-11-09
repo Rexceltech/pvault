@@ -13,6 +13,8 @@ pub(super) enum Token<'a> {
     Comma,
     DotDot,
     DotDotEq,
+    Minus,
+    Plus,
     Op(CompOp),
     TildeEq,
     NotTildeEq,
@@ -55,7 +57,7 @@ pub(super) fn tokenize(input: &str) -> anyhow::Result<Vec<SpannedToken<'_>>> {
         let tok = match b {
             b'@' => lex_handle(input, bytes, start, &mut pos)?,
             b'\'' | b'"' => lex_quoted(input, bytes, start, &mut pos)?,
-            b'-' | b'+' | b'0'..=b'9' => lex_number_or_ident(input, bytes, start, &mut pos)?,
+            b'-' | b'+' | b'0'..=b'9' => lex_number_or_ident(input, bytes, start, &mut pos),
             _ if b.is_ascii_alphabetic() || b == b'_' || b == b'*' => {
                 lex_ident(input, bytes, start, &mut pos)
             }
@@ -144,14 +146,12 @@ fn lex_number_or_ident<'a>(
     bytes: &[u8],
     start: usize,
     pos: &mut usize,
-) -> anyhow::Result<Token<'a>> {
+) -> Token<'a> {
     let len = bytes.len();
     let b = bytes[start];
     if (b == b'-' || b == b'+') && (*pos + 1 >= len || !bytes[*pos + 1].is_ascii_digit()) {
-        anyhow::bail!(
-            "Unexpected character '{}' at byte offset {start}",
-            char::from(b)
-        );
+        *pos += 1;
+        return if b == b'-' { Token::Minus } else { Token::Plus };
     }
     *pos += 1;
     while *pos < len && bytes[*pos].is_ascii_digit() {
@@ -189,9 +189,9 @@ fn lex_number_or_ident<'a>(
             }
             *pos += 1;
         }
-        Ok(Token::Ident(&input[start..*pos]))
+        Token::Ident(&input[start..*pos])
     } else {
-        Ok(Token::Number(&input[start..*pos]))
+        Token::Number(&input[start..*pos])
     }
 }
 
@@ -209,6 +209,13 @@ fn lex_ident<'a>(input: &'a str, bytes: &[u8], start: usize, pos: &mut usize) ->
                 break;
             }
             if bytes[*pos] == b'~' && *pos + 1 < len && bytes[*pos + 1] == b'=' {
+                break;
+            }
+            if bytes[*pos] == b'-'
+                && *pos + 1 < len
+                && bytes[*pos + 1].is_ascii_digit()
+                && crate::dsl::ast::CanonicalFilterField::parse_str(&input[start..*pos]).is_some()
+            {
                 break;
             }
             *pos += 1;

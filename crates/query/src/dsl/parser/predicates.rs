@@ -2,8 +2,8 @@
 
 use crate::prosite::PrositePattern;
 use pvault_core::biophysics::{
-    DEFAULT_TERMINAL_WINDOW_LEN, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
-    TerminalMetricKind, TerminusKind,
+    BiophysicsMetric, DEFAULT_TERMINAL_WINDOW_LEN, MAX_TERMINAL_WINDOW_LEN,
+    MIN_TERMINAL_WINDOW_LEN, TerminalMetricKind, TerminusKind,
 };
 use pvault_core::types::{
     ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource,
@@ -13,8 +13,8 @@ use pvault_core::types::{
 use super::Parser;
 use super::lexer::{SpannedToken, Token};
 use crate::dsl::ast::{
-    ArchPattern, CompOp, FieldPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
-    TerminalWindowPredicate,
+    ArchPattern, CanonicalFilterField, CompOp, FieldPredicate, NumericPredicate, PredicatePolarity,
+    StringMatchPredicate, Structure3dMetric, TerminalWindowPredicate,
 };
 
 impl<'a> Parser<'a> {
@@ -810,9 +810,30 @@ impl<'a> Parser<'a> {
             negated = true;
         }
 
+        if let Some(in_off) = self.consume_ident_eq("IN") {
+            let mut patterns = Vec::new();
+            self.parse_comma_separated_in_list(field_name, in_off, |fname, item_sp| {
+                let raw = extract_string_token(fname, item_sp)?;
+                patterns.push(raw);
+                Ok(())
+            })?;
+            let joined = patterns.join("|");
+            let polarity = if negated {
+                PredicatePolarity::Negated
+            } else {
+                PredicatePolarity::Positive
+            };
+            let pattern = ArchPattern::parse(&joined, polarity).map_err(|e| {
+                anyhow::anyhow!(
+                    "Invalid domain architecture pattern '{joined}' in '{field_name} IN (...)' at byte offset {in_off}: {e}"
+                )
+            })?;
+            return Ok(FieldPredicate::DomainArch(pattern));
+        }
+
         let op_sp = self.next().ok_or_else(|| {
             anyhow::anyhow!(
-                "Expected operator (=, !=, ~=, CONTAINS, NOT) after domain architecture field '{field_name}'"
+                "Expected operator (=, !=, ~=, IN, CONTAINS, NOT) after domain architecture field '{field_name}'"
             )
         })?;
 
@@ -1175,6 +1196,397 @@ impl<'a> Parser<'a> {
             raw,
             polarity,
         })
+    }
+
+    pub(super) fn parse_abs_predicate(
+        &mut self,
+        abs_offset: usize,
+    ) -> anyhow::Result<FieldPredicate> {
+        if !matches!(
+            self.next(),
+            Some(SpannedToken {
+                tok: Token::LParen,
+                ..
+            })
+        ) {
+            anyhow::bail!(
+                "Expected '(' after 'ABS' at byte offset {abs_offset} (syntax: ABS(<field> - <target>) <= <tol>)"
+            );
+        }
+        let field_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected numeric field name inside 'ABS(...)' starting at byte offset {abs_offset}"
+            )
+        })?;
+        let Token::Ident(field_raw) = field_sp.tok else {
+            anyhow::bail!(
+                "Expected numeric field name inside 'ABS(...)' at byte offset {}, found {:?}",
+                field_sp.offset,
+                field_sp.tok
+            );
+        };
+        let Some(field) = CanonicalFilterField::parse_str(field_raw) else {
+            return Err(super::unknown_field_error(field_raw, field_sp.offset));
+        };
+        let term_win = self.parse_optional_abs_terminal_window(field, field_raw)?;
+        let target = self.parse_abs_target_value(field_raw, abs_offset)?;
+        if !matches!(
+            self.next(),
+            Some(SpannedToken {
+                tok: Token::RParen,
+                ..
+            })
+        ) {
+            anyhow::bail!(
+                "Expected closing ')' in 'ABS({field_raw} - {target})' starting at byte offset {abs_offset}"
+            );
+        }
+        let op_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected comparison operator (<=, <, =, >=, >, !=) after 'ABS({field_raw} - {target})'"
+            )
+        })?;
+        let Token::Op(op) = op_sp.tok else {
+            anyhow::bail!(
+                "Expected comparison operator (<=, <, =, >=, >, !=) after 'ABS(...)' at byte offset {}, found {:?}",
+                op_sp.offset,
+                op_sp.tok
+            );
+        };
+        let tol_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected non-negative numeric tolerance after '{}' for 'ABS({field_raw} - {target})' at byte offset {}",
+                op.as_str(),
+                op_sp.offset
+            )
+        })?;
+        let (Token::Number(tol_str) | Token::Ident(tol_str)) = tol_sp.tok else {
+            anyhow::bail!(
+                "Expected non-negative numeric tolerance for 'ABS({field_raw} - {target})' at byte offset {}, found {:?}",
+                tol_sp.offset,
+                tol_sp.tok
+            );
+        };
+        let tol = parse_non_negative_f32(field_raw, tol_str, tol_sp.offset)?;
+        let polarity = match op {
+            CompOp::Le | CompOp::Lt | CompOp::Eq => PredicatePolarity::Positive,
+            CompOp::Ge | CompOp::Gt | CompOp::Ne => PredicatePolarity::Negated,
+        };
+        build_abs_field_predicate(&AbsWindowSpec {
+            field,
+            field_raw,
+            offset: field_sp.offset,
+            raw_min: target - tol,
+            raw_max: target + tol,
+            polarity,
+            window_len: term_win,
+        })
+    }
+
+    fn parse_optional_abs_terminal_window(
+        &mut self,
+        field: CanonicalFilterField,
+        field_raw: &str,
+    ) -> anyhow::Result<u8> {
+        let is_term = matches!(
+            field,
+            CanonicalFilterField::NTermGravy
+                | CanonicalFilterField::CTermGravy
+                | CanonicalFilterField::NTermCharge
+                | CanonicalFilterField::CTermCharge
+        );
+        if !is_term
+            || !matches!(
+                self.peek(),
+                Some(SpannedToken {
+                    tok: Token::LParen,
+                    ..
+                })
+            )
+        {
+            return Ok(DEFAULT_TERMINAL_WINDOW_LEN);
+        }
+        let lp_off = self.next().map_or(0, |t| t.offset);
+        let win_sp = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected window length inside '{field_raw}(...)' at byte offset {lp_off}"
+            )
+        })?;
+        let (Token::Number(win_str) | Token::Ident(win_str)) = win_sp.tok else {
+            anyhow::bail!(
+                "Expected integer window length inside '{field_raw}(...)' at byte offset {}",
+                win_sp.offset
+            );
+        };
+        let w = win_str.parse::<u8>().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid window length '{win_str}' for '{field_raw}' at byte offset {}",
+                win_sp.offset
+            )
+        })?;
+        if !(MIN_TERMINAL_WINDOW_LEN..=MAX_TERMINAL_WINDOW_LEN).contains(&w) {
+            anyhow::bail!(
+                "Terminal window length {w} out of range for '{field_raw}' at byte offset {} (expected {MIN_TERMINAL_WINDOW_LEN}..={MAX_TERMINAL_WINDOW_LEN})",
+                win_sp.offset
+            );
+        }
+        if !matches!(
+            self.next(),
+            Some(SpannedToken {
+                tok: Token::RParen,
+                ..
+            })
+        ) {
+            anyhow::bail!("Expected ')' after '{field_raw}({w}' starting at byte offset {lp_off}");
+        }
+        Ok(w)
+    }
+
+    fn parse_abs_target_value(
+        &mut self,
+        field_raw: &str,
+        abs_offset: usize,
+    ) -> anyhow::Result<f32> {
+        let sign_or_num = self.next().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Expected '- <target>' after '{field_raw}' inside 'ABS(...)' starting at byte offset {abs_offset}"
+            )
+        })?;
+        match sign_or_num.tok {
+            Token::Minus => {
+                let num_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected numeric target after '-' inside 'ABS({field_raw} - ...)' at byte offset {}",
+                        sign_or_num.offset
+                    )
+                })?;
+                let (Token::Number(s) | Token::Ident(s)) = num_sp.tok else {
+                    anyhow::bail!(
+                        "Expected numeric target after '-' inside 'ABS({field_raw} - ...)' at byte offset {}, found {:?}",
+                        num_sp.offset,
+                        num_sp.tok
+                    );
+                };
+                parse_f32(field_raw, s, num_sp.offset)
+            }
+            Token::Plus => {
+                let num_sp = self.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected numeric target after '+' inside 'ABS({field_raw} + ...)' at byte offset {}",
+                        sign_or_num.offset
+                    )
+                })?;
+                let (Token::Number(s) | Token::Ident(s)) = num_sp.tok else {
+                    anyhow::bail!(
+                        "Expected numeric target after '+' inside 'ABS({field_raw} + ...)' at byte offset {}, found {:?}",
+                        num_sp.offset,
+                        num_sp.tok
+                    );
+                };
+                Ok(-parse_f32(field_raw, s, num_sp.offset)?)
+            }
+            Token::Number(s) if s.starts_with('-') || s.starts_with('+') => {
+                // `ABS(pI -7.4)` or `ABS(pI-7.4)` where `-7.4` was lexed as a signed number
+                Ok(-parse_f32(field_raw, s, sign_or_num.offset)?)
+            }
+            _ => anyhow::bail!(
+                "Expected '-' followed by target number inside 'ABS({field_raw} - <target>)' at byte offset {}, found {:?}",
+                sign_or_num.offset,
+                sign_or_num.tok
+            ),
+        }
+    }
+}
+
+struct AbsWindowSpec<'a> {
+    field: CanonicalFilterField,
+    field_raw: &'a str,
+    offset: usize,
+    raw_min: f32,
+    raw_max: f32,
+    polarity: PredicatePolarity,
+    window_len: u8,
+}
+
+fn abs_biophysics_1d_spec(field: CanonicalFilterField) -> Option<(BiophysicsMetric, f32, f32)> {
+    use BiophysicsMetric as Bm;
+    use CanonicalFilterField as F;
+    Some(match field {
+        F::Pi => (Bm::IsoelectricPoint, f32::NEG_INFINITY, f32::INFINITY),
+        F::Charge => (Bm::NetChargePh74, f32::NEG_INFINITY, f32::INFINITY),
+        F::Gravy => (Bm::Gravy, f32::NEG_INFINITY, f32::INFINITY),
+        F::Cys => (Bm::CysCount, 0.0, f32::INFINITY),
+        F::CysPct => (Bm::CysPct, 0.0, 100.0),
+        F::AromaticPct => (Bm::AromaticPct, 0.0, 100.0),
+        F::TrpTyr => (Bm::TrpTyrCount, 0.0, f32::INFINITY),
+        F::SeqEntropy => (Bm::ShannonEntropyBits, 0.0, f32::INFINITY),
+        F::Mw => (Bm::MolecularWeightDa, 0.0, f32::INFINITY),
+        F::AliphaticIndex => (Bm::AliphaticIndex, 0.0, f32::INFINITY),
+        F::Pro => (Bm::ProCount, 0.0, f32::INFINITY),
+        F::ProPct => (Bm::ProPct, 0.0, 100.0),
+        F::A280 => (Bm::Uv280Extinction, 0.0, f32::INFINITY),
+        F::Fcr => (Bm::FractionChargedResidues, 0.0, 1.0),
+        F::MaxHydro19 => (Bm::MaxHydropathyWindow19, f32::NEG_INFINITY, f32::INFINITY),
+        _ => return None,
+    })
+}
+
+fn abs_structure_3d_spec(field: CanonicalFilterField) -> Option<(Structure3dMetric, f32, f32)> {
+    use CanonicalFilterField as F;
+    use Structure3dMetric as Sm;
+    Some(match field {
+        F::Plddt => (Sm::Plddt, 0.0, 100.0),
+        F::MinPlddt => (Sm::MinPlddt, 0.0, 100.0),
+        F::Resolution => (Sm::Resolution, 0.01, f32::INFINITY),
+        F::Conformations => (Sm::Conformations, 0.0, f32::INFINITY),
+        F::HelixPct => (Sm::HelixPct, 0.0, 100.0),
+        F::SheetPct => (Sm::SheetPct, 0.0, 100.0),
+        F::CoilPct => (Sm::CoilPct, 0.0, 100.0),
+        F::HingeResidues => (Sm::HingeResidues, 0.0, f32::INFINITY),
+        F::HingeRmsd => (Sm::HingeRmsd, 0.0, f32::INFINITY),
+        _ => return None,
+    })
+}
+
+fn build_abs_field_predicate(spec: &AbsWindowSpec<'_>) -> anyhow::Result<FieldPredicate> {
+    use CanonicalFilterField as F;
+    use TerminalMetricKind as Tmk;
+    use TerminusKind as Tk;
+
+    if let Some((metric, lo, hi)) = abs_biophysics_1d_spec(spec.field) {
+        return Ok(FieldPredicate::Biophysics1d {
+            metric,
+            pred: NumericPredicate::Between {
+                min: spec.raw_min.clamp(lo, hi),
+                max: spec.raw_max.clamp(lo, hi),
+                polarity: spec.polarity,
+            },
+        });
+    }
+    if let Some((metric, lo, hi)) = abs_structure_3d_spec(spec.field) {
+        return Ok(FieldPredicate::Structure3d {
+            metric,
+            pred: NumericPredicate::Between {
+                min: spec.raw_min.clamp(lo, hi),
+                max: spec.raw_max.clamp(lo, hi),
+                polarity: spec.polarity,
+            },
+        });
+    }
+    let f32_between = NumericPredicate::Between {
+        min: spec.raw_min,
+        max: spec.raw_max,
+        polarity: spec.polarity,
+    };
+    match spec.field {
+        F::ConservedPct => Ok(FieldPredicate::ConservedPct(NumericPredicate::Between {
+            min: spec.raw_min.clamp(0.0, 100.0),
+            max: spec.raw_max.clamp(0.0, 100.0),
+            polarity: spec.polarity,
+        })),
+        F::NTermGravy => Ok(FieldPredicate::TerminalBiophysics(
+            TerminalWindowPredicate {
+                terminus: Tk::NTerm,
+                metric: Tmk::Gravy,
+                window_len: spec.window_len,
+                bounds: f32_between,
+            },
+        )),
+        F::CTermGravy => Ok(FieldPredicate::TerminalBiophysics(
+            TerminalWindowPredicate {
+                terminus: Tk::CTerm,
+                metric: Tmk::Gravy,
+                window_len: spec.window_len,
+                bounds: f32_between,
+            },
+        )),
+        F::NTermCharge => Ok(FieldPredicate::TerminalBiophysics(
+            TerminalWindowPredicate {
+                terminus: Tk::NTerm,
+                metric: Tmk::NetChargePh74,
+                window_len: spec.window_len,
+                bounds: f32_between,
+            },
+        )),
+        F::CTermCharge => Ok(FieldPredicate::TerminalBiophysics(
+            TerminalWindowPredicate {
+                terminus: Tk::CTerm,
+                metric: Tmk::NetChargePh74,
+                window_len: spec.window_len,
+                bounds: f32_between,
+            },
+        )),
+        _ => build_abs_integer_field_predicate(spec),
+    }
+}
+
+fn build_abs_integer_field_predicate(spec: &AbsWindowSpec<'_>) -> anyhow::Result<FieldPredicate> {
+    use CanonicalFilterField as F;
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Bounds are clamped to finite non-negative integer ranges before casting"
+    )]
+    let (lo_u32, hi_u32) = (
+        spec.raw_min.ceil().clamp(0.0, 4_294_967_040.0) as u32,
+        spec.raw_max.floor().clamp(0.0, 4_294_967_040.0) as u32,
+    );
+    if lo_u32 > hi_u32 {
+        anyhow::bail!(
+            "Empty integer target window [{}, {}] for field '{}' at byte offset {}",
+            spec.raw_min,
+            spec.raw_max,
+            spec.field_raw,
+            spec.offset
+        );
+    }
+    let polarity = spec.polarity;
+    let u16_bounds = || NumericPredicate::Between {
+        min: u16::try_from(lo_u32).unwrap_or(u16::MAX),
+        max: u16::try_from(hi_u32).unwrap_or(u16::MAX),
+        polarity,
+    };
+    let u8_bounds = || NumericPredicate::Between {
+        min: u8::try_from(lo_u32).unwrap_or(u8::MAX),
+        max: u8::try_from(hi_u32).unwrap_or(u8::MAX),
+        polarity,
+    };
+    match spec.field {
+        F::Len => Ok(FieldPredicate::SeqLen(u16_bounds())),
+        F::CentroidLen => Ok(FieldPredicate::CentroidLen(u16_bounds())),
+        F::LongestIdr => Ok(FieldPredicate::LongestIdr(u16_bounds())),
+        F::ClusterSize => Ok(FieldPredicate::ClusterSize(NumericPredicate::Between {
+            min: lo_u32,
+            max: hi_u32,
+            polarity,
+        })),
+        F::TmHelices => Ok(FieldPredicate::TmHelices(u8_bounds())),
+        F::CoiledCoils => Ok(FieldPredicate::CoiledCoils(u8_bounds())),
+        F::Pe => Ok(FieldPredicate::Pe(NumericPredicate::Between {
+            min: u8::try_from(lo_u32).unwrap_or(5).min(5),
+            max: u8::try_from(hi_u32).unwrap_or(5).min(5),
+            polarity,
+        })),
+        F::PctId => Ok(FieldPredicate::PctId(NumericPredicate::Between {
+            min: Percentage::new(u8::try_from(lo_u32).unwrap_or(100).min(100))
+                .unwrap_or(Percentage::ZERO),
+            max: Percentage::new(u8::try_from(hi_u32).unwrap_or(100).min(100))
+                .unwrap_or(Percentage::FULL),
+            polarity,
+        })),
+        F::Cov => Ok(FieldPredicate::Cov(NumericPredicate::Between {
+            min: Percentage::new(u8::try_from(lo_u32).unwrap_or(100).min(100))
+                .unwrap_or(Percentage::ZERO),
+            max: Percentage::new(u8::try_from(hi_u32).unwrap_or(100).min(100))
+                .unwrap_or(Percentage::FULL),
+            polarity,
+        })),
+        _ => anyhow::bail!(
+            "Field '{}' at byte offset {} does not support numeric ABS(<field> - <target>) window predicates",
+            spec.field_raw,
+            spec.offset
+        ),
     }
 }
 

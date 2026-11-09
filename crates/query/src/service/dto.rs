@@ -5,9 +5,13 @@ use crate::reader::ClusterSelector;
 pub use pvault_3d::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
     DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES, MAX_CONSTELLATION_CONSTRAINTS,
-    ResidueAtomAnchor, SpatialConservationSummaryDto,
+    ProssRescueMutationDto, ResidueAtomAnchor, ResidueEvolutionaryPrior, SerpPatchDto,
+    SpatialConservationSummaryDto,
 };
-use pvault_core::biophysics::BiophysicsSummaryDto;
+pub use pvault_core::biophysics::{
+    BiophysicsSummaryDto, HostNDegronOutcomeDto, MapExcisionOutcome, NDegronAuditDto,
+    NDegronPathway, NDegronStabilityTier, evaluate_n_degron_audit,
+};
 use pvault_core::types::{
     DatasetProvenance, LengthBucket, MemberPos, SeqId, StructureSourceSummaryDto,
 };
@@ -593,4 +597,18 @@ impl HomologSortOrder {
             .then_with(|| a.vault.cmp(&b.vault))
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
     }
+}
+
+/// Unified wet-lab construct rescue and expression advisor report (`E16` PROSS/SolubleMPNN
+/// surface solubilization, `E18` `SERp` crystallization patch advisor, and `E19` multi-branch
+/// N-Degron & `MAP` half-life audit).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ConstructRescueReportDto {
+    pub n_degron_audit: NDegronAuditDto,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pross_rescue_mutations: Vec<ProssRescueMutationDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub serp_patches: Vec<SerpPatchDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rescue_note: Option<String>,
 }

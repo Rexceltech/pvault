@@ -120,6 +120,9 @@ pub struct ColumnConservationStats {
     pub shannon_entropy_bits: f32,
     pub info_content_bits: f32,
     pub top_residues: [LogoResidueCount; 4],
+    /// Empirical non-gap amino acid frequency distribution across the 20 canonical amino acids
+    /// (`Residue::ALL[0..20]`, summing to `<= 1.0`).
+    pub aa_frequencies: [f32; 20],
     /// Site-independent Dirichlet-regularized log-odds mutational landscape (`Delta E_i`)
     /// across the 20 canonical amino acids (`Residue::ALL[0..20]`).
     pub dms_delta_e: [f32; 20],
@@ -155,6 +158,7 @@ impl ColumnConservationStats {
             residue: fallback_aa,
             count: 0,
         }; 4];
+        let mut aa_frequencies = [0.0f32; 20];
 
         if non_gap_total > 0 {
             let inv_denom = 1.0 / (non_gap_total as f32);
@@ -163,6 +167,9 @@ impl ColumnConservationStats {
                     continue;
                 }
                 let p = (c as f32) * inv_denom;
+                if r_idx < 20 {
+                    aa_frequencies[r_idx] = p;
+                }
                 entropy -= p * p.log2();
 
                 let res = Residue::ALL[r_idx];
@@ -209,6 +216,7 @@ impl ColumnConservationStats {
             shannon_entropy_bits: entropy,
             info_content_bits,
             top_residues: ranked,
+            aa_frequencies,
             dms_delta_e,
         }
     }

@@ -20,7 +20,7 @@
 
 use pvault_core::biophysics::{
     CompiledBiophysPredicate, SoaBiophysView, eval_u8_range_mask16_exact,
-    eval_u8_range_mask64_exact, member_mw_deca_da,
+    eval_u8_range_mask64_exact, member_mw_deca_da, member_pro_pct_q,
 };
 use pvault_core::simd::{eval_u16_range_mask16_exact, eval_u16_range_mask64_exact};
 use pvault_core::sort::{RankedSeqId, TopKHist256, TopKU64Selector};
@@ -35,7 +35,9 @@ use pvault_storage::reader::{
 };
 use roaring::RoaringBitmap;
 
-use super::super::ast::{FieldPredicate, FilterExpr, FilterSortOrder};
+use super::super::ast::{
+    FieldPredicate, FilterExpr, FilterSortChain, FilterSortOrder, MAX_SORT_CHAIN_KEYS,
+};
 use pvault_storage::metadata::MetadataIndex;
 
 /// Bounded top-$K$ pagination window parameters (`k = offset + take_count`).
@@ -140,6 +142,12 @@ const fn biophys_column_for_sort(sort: FilterSortOrder) -> Option<(BiophysicsCol
         FilterSortOrder::SeqEntropyDesc => Some((BiophysicsColumnId::ShannonEntropyBits, true)),
         FilterSortOrder::CysCountAsc => Some((BiophysicsColumnId::CysCount, false)),
         FilterSortOrder::CysCountDesc => Some((BiophysicsColumnId::CysCount, true)),
+        FilterSortOrder::CysPctAsc => Some((BiophysicsColumnId::CysPct, false)),
+        FilterSortOrder::CysPctDesc => Some((BiophysicsColumnId::CysPct, true)),
+        FilterSortOrder::AromaticPctAsc => Some((BiophysicsColumnId::AromaticPct, false)),
+        FilterSortOrder::AromaticPctDesc => Some((BiophysicsColumnId::AromaticPct, true)),
+        FilterSortOrder::FcrAsc => Some((BiophysicsColumnId::FractionChargedResidues, false)),
+        FilterSortOrder::FcrDesc => Some((BiophysicsColumnId::FractionChargedResidues, true)),
         FilterSortOrder::A280Desc => Some((BiophysicsColumnId::Uv280Extinction, true)),
         FilterSortOrder::LongestIdrAsc => Some((BiophysicsColumnId::LongestIdr, false)),
         FilterSortOrder::LongestIdrDesc => Some((BiophysicsColumnId::LongestIdr, true)),
@@ -214,11 +222,13 @@ pub(super) fn select_non_ordinal_sorted_page(
         FilterSortOrder::CoiledCoilsDesc => {
             select_topology_component_u8(view, bitmap, true, true, slice)
         }
+        FilterSortOrder::ProPctAsc => select_pro_pct_page(view, bitmap, false, slice),
+        FilterSortOrder::ProPctDesc => select_pro_pct_page(view, bitmap, true, slice),
         _ => Vec::new(),
     }
 }
 
-/// Executes top-$K$ ranked selection (`RankedSeqId { primary_rank, raw_seq_id }`) for all 28
+/// Executes top-$K$ ranked selection (`RankedSeqId { primary_rank, raw_seq_id }`) for all
 /// non-ordinal [`FilterSortOrder`] variants (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
 pub(super) fn select_non_ordinal_sorted_ranked_page(
     ctx: SortIndexCtx<'_>,
@@ -289,6 +299,8 @@ pub(super) fn select_non_ordinal_sorted_ranked_page(
         FilterSortOrder::CoiledCoilsDesc => {
             select_topology_component_u8_ranked(view, bitmap, true, true, slice)
         }
+        FilterSortOrder::ProPctAsc => select_pro_pct_ranked_page(view, bitmap, false, slice),
+        FilterSortOrder::ProPctDesc => select_pro_pct_ranked_page(view, bitmap, true, slice),
         _ => Vec::new(),
     }
 }
@@ -2071,6 +2083,417 @@ fn select_cluster_size_asc_page(
 ) -> Vec<u32> {
     collect_cluster_size_asc_selector(view, stride_first_seq, bitmap, slice.k)
         .into_page(slice.offset, slice.take_count)
+}
+
+#[inline]
+fn push_pro_pct_slice(
+    hist: &mut TopKHist256,
+    pro_slice: &[u8],
+    len_slice: &[u16],
+    start_id: u32,
+    desc: bool,
+    min_possible_bucket: u8,
+) -> bool {
+    let n = pro_slice.len().min(len_slice.len());
+    for i in 0..n {
+        let val = member_pro_pct_q(pro_slice[i], len_slice[i]);
+        let bucket = if desc { !val } else { val };
+        if hist.is_full() && bucket > hist.cutoff_bucket() {
+            continue;
+        }
+        let raw_id = start_id.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
+        if hist.push(bucket, raw_id, min_possible_bucket) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_pro_pct_hist(
+    view: &PinnedIndexView<'_>,
+    soa: &SoaBiophysView<'_>,
+    bitmap: &RoaringBitmap,
+    desc: bool,
+    k: usize,
+) -> TopKHist256 {
+    let pro_col = soa.column(BiophysicsColumnId::ProCount);
+    let seq_lens = view.seq_lens();
+    let limit = pro_col.len().min(seq_lens.len());
+    let mut hist = TopKHist256::with_capacity(k);
+    let min_possible_bucket = if desc { !200u8 } else { 0u8 };
+
+    match classify_bitmap_scan(bitmap, limit) {
+        BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
+            let _ = push_pro_pct_slice(
+                &mut hist,
+                &pro_col[range.clone()],
+                &seq_lens[range],
+                start_id,
+                desc,
+                min_possible_bucket,
+            );
+        }
+        BitmapScanStrategy::ContiguousRuns => {
+            let mut it = bitmap.iter();
+            while let Some(range_inc) = it.next_range() {
+                let Some((start_id, range)) = clamp_inclusive_run(range_inc, limit) else {
+                    break;
+                };
+                if push_pro_pct_slice(
+                    &mut hist,
+                    &pro_col[range.clone()],
+                    &seq_lens[range],
+                    start_id,
+                    desc,
+                    min_possible_bucket,
+                ) {
+                    break;
+                }
+            }
+        }
+        BitmapScanStrategy::SparseElements => {
+            for raw_id in bitmap {
+                let idx = raw_id as usize;
+                if idx >= limit {
+                    break;
+                }
+                let val = member_pro_pct_q(pro_col[idx], seq_lens[idx]);
+                let bucket = if desc { !val } else { val };
+                if hist.is_full() && bucket > hist.cutoff_bucket() {
+                    continue;
+                }
+                if hist.push(bucket, raw_id, min_possible_bucket) {
+                    break;
+                }
+            }
+        }
+    }
+    hist
+}
+
+fn select_pro_pct_page(
+    view: &PinnedIndexView<'_>,
+    bitmap: &RoaringBitmap,
+    desc: bool,
+    slice: SortPageSlice,
+) -> Vec<u32> {
+    let num_seqs = view.header().num_seqs;
+    let Some(soa) = view.soa_biophys() else {
+        return bitmap
+            .iter()
+            .take_while(|&raw_id| u64::from(raw_id) < num_seqs)
+            .skip(slice.offset)
+            .take(slice.take_count)
+            .collect();
+    };
+    collect_pro_pct_hist(view, &soa, bitmap, desc, slice.k)
+        .into_page(slice.offset, slice.take_count)
+}
+
+fn select_pro_pct_ranked_page(
+    view: &PinnedIndexView<'_>,
+    bitmap: &RoaringBitmap,
+    desc: bool,
+    slice: SortPageSlice,
+) -> Vec<RankedSeqId> {
+    let num_seqs = view.header().num_seqs;
+    let Some(soa) = view.soa_biophys() else {
+        return bitmap
+            .iter()
+            .take_while(|&raw_id| u64::from(raw_id) < num_seqs)
+            .skip(slice.offset)
+            .take(slice.take_count)
+            .map(|raw_seq_id| RankedSeqId {
+                primary_rank: u32::MAX,
+                raw_seq_id,
+            })
+            .collect();
+    };
+    collect_pro_pct_hist(view, &soa, bitmap, desc, slice.k)
+        .into_ranked_page(slice.offset, slice.take_count)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MultiSortCandidate {
+    ranks: [u32; MAX_SORT_CHAIN_KEYS],
+    raw_id: u32,
+}
+
+impl MultiSortCandidate {
+    const MAX: Self = Self {
+        ranks: [u32::MAX; MAX_SORT_CHAIN_KEYS],
+        raw_id: u32::MAX,
+    };
+}
+
+struct MultiKeyTopKSelector {
+    k: usize,
+    cap: usize,
+    threshold: MultiSortCandidate,
+    buf: Vec<MultiSortCandidate>,
+}
+
+impl MultiKeyTopKSelector {
+    fn with_capacity(k: usize) -> Self {
+        let cap = k.saturating_mul(2).max(256);
+        Self {
+            k,
+            cap,
+            threshold: MultiSortCandidate::MAX,
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, cand: MultiSortCandidate) {
+        if cand >= self.threshold || self.k == 0 {
+            return;
+        }
+        self.buf.push(cand);
+        if self.buf.len() >= self.cap {
+            self.buf.select_nth_unstable(self.k - 1);
+            self.threshold = self.buf[self.k - 1];
+            self.buf.truncate(self.k);
+        }
+    }
+
+    fn into_sorted(mut self) -> Vec<MultiSortCandidate> {
+        if self.buf.len() > self.k {
+            self.buf.select_nth_unstable(self.k - 1);
+            self.buf.truncate(self.k);
+        }
+        self.buf.sort_unstable();
+        self.buf
+    }
+}
+
+#[inline]
+fn eval_single_sort_rank(
+    view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
+    soa: Option<&SoaBiophysView<'_>>,
+    key: FilterSortOrder,
+    raw_id: u32,
+    cluster_cursor: &mut usize,
+) -> u32 {
+    let idx = raw_id as usize;
+    if let Some((col_id, desc)) = biophys_column_for_sort(key) {
+        let Some(val) = soa.and_then(|s| s.column(col_id).get(idx).copied()) else {
+            return u32::MAX;
+        };
+        return u32::from(if desc { !val } else { val });
+    }
+    let seq_lens = view.seq_lens();
+    match key {
+        FilterSortOrder::SeqIdAsc => raw_id,
+        FilterSortOrder::SeqIdDesc => !raw_id,
+        FilterSortOrder::SeqLenAsc => seq_lens.get(idx).map_or(u32::MAX, |&l| u32::from(l)),
+        FilterSortOrder::SeqLenDesc => seq_lens.get(idx).map_or(u32::MAX, |&l| u32::from(!l)),
+        FilterSortOrder::ProPctAsc | FilterSortOrder::ProPctDesc => {
+            let desc = key == FilterSortOrder::ProPctDesc;
+            let Some(pro) =
+                soa.and_then(|s| s.column(BiophysicsColumnId::ProCount).get(idx).copied())
+            else {
+                return u32::MAX;
+            };
+            let seq_len = seq_lens.get(idx).copied().unwrap_or(1);
+            let q = member_pro_pct_q(pro, seq_len);
+            u32::from(if desc { !q } else { q })
+        }
+        FilterSortOrder::TmHelicesAsc
+        | FilterSortOrder::TmHelicesDesc
+        | FilterSortOrder::CoiledCoilsAsc
+        | FilterSortOrder::CoiledCoilsDesc => {
+            let is_cc = matches!(
+                key,
+                FilterSortOrder::CoiledCoilsAsc | FilterSortOrder::CoiledCoilsDesc
+            );
+            let desc = matches!(
+                key,
+                FilterSortOrder::TmHelicesDesc | FilterSortOrder::CoiledCoilsDesc
+            );
+            let Some(q) =
+                soa.and_then(|s| s.column(BiophysicsColumnId::Topology).get(idx).copied())
+            else {
+                return u32::MAX;
+            };
+            let v = if is_cc {
+                unpack_topology_cc(q)
+            } else {
+                unpack_topology_tm(q)
+            };
+            u32::from(if desc { !v } else { v })
+        }
+        FilterSortOrder::PctIdAsc
+        | FilterSortOrder::PctIdDesc
+        | FilterSortOrder::CovDesc
+        | FilterSortOrder::ClusterSizeAsc
+        | FilterSortOrder::ClusterSizeDesc
+        | FilterSortOrder::MwAsc
+        | FilterSortOrder::MwDesc => {
+            eval_cluster_or_mw_sort_rank(view, stride_first_seq, soa, key, raw_id, cluster_cursor)
+        }
+        _ => u32::MAX,
+    }
+}
+
+#[inline]
+fn eval_cluster_or_mw_sort_rank(
+    view: &PinnedIndexView<'_>,
+    stride_first_seq: &[u32],
+    soa: Option<&SoaBiophysView<'_>>,
+    key: FilterSortOrder,
+    raw_id: u32,
+    cluster_cursor: &mut usize,
+) -> u32 {
+    let idx = raw_id as usize;
+    let seq_lens = view.seq_lens();
+    let multi_end = view.header().multi_member_seq_end;
+    match key {
+        FilterSortOrder::PctIdAsc | FilterSortOrder::PctIdDesc | FilterSortOrder::CovDesc => {
+            let is_pct_id = key != FilterSortOrder::CovDesc;
+            let desc = key != FilterSortOrder::PctIdAsc;
+            let seq_dir = view.seq_dir();
+            let member_col = if is_pct_id {
+                seq_dir.member_pct_id()
+            } else {
+                seq_dir.member_cov()
+            };
+            let val = eval_pct_id_or_cov_for_raw_id(
+                view,
+                stride_first_seq,
+                member_col,
+                multi_end,
+                raw_id,
+                cluster_cursor,
+            )
+            .unwrap_or(100);
+            u32::from(if desc { !val } else { val })
+        }
+        FilterSortOrder::ClusterSizeAsc | FilterSortOrder::ClusterSizeDesc => {
+            let desc = key == FilterSortOrder::ClusterSizeDesc;
+            let mc = if u64::from(raw_id) < multi_end {
+                resolve_multi_cluster_from(view, stride_first_seq, raw_id, cluster_cursor)
+                    .map_or(1, |(_, m)| m.member_count)
+            } else {
+                1
+            };
+            if desc { !mc } else { mc }
+        }
+        FilterSortOrder::MwAsc | FilterSortOrder::MwDesc => {
+            let desc = key == FilterSortOrder::MwDesc;
+            let seq_len = seq_lens.get(idx).copied().unwrap_or(0);
+            let multi_end_usize = usize::try_from(multi_end).unwrap_or(usize::MAX);
+            let mass_q = soa
+                .and_then(|s| {
+                    if idx < multi_end_usize {
+                        resolve_multi_cluster_from(view, stride_first_seq, raw_id, cluster_cursor)
+                            .and_then(|(cid, _)| {
+                                s.cluster_mean_res_mass_q().get(cid.get() as usize).copied()
+                            })
+                    } else {
+                        s.singleton_mean_res_mass_col()
+                            .get(idx - multi_end_usize)
+                            .copied()
+                    }
+                })
+                .unwrap_or(110);
+            let mw = member_mw_deca_da(seq_len, mass_q);
+            u32::from(if desc { !mw } else { mw })
+        }
+        _ => u32::MAX,
+    }
+}
+
+fn collect_multi_key_selector(
+    ctx: SortIndexCtx<'_>,
+    bitmap: &RoaringBitmap,
+    chain: FilterSortChain,
+    k: usize,
+) -> Vec<MultiSortCandidate> {
+    let view = ctx.view;
+    let soa = view.soa_biophys();
+    let seq_lens_len = view.seq_lens().len();
+    let keys = chain.as_slice();
+    let mut sel = MultiKeyTopKSelector::with_capacity(k);
+    let mut cursors = [0usize; MAX_SORT_CHAIN_KEYS];
+
+    for raw_id in bitmap {
+        if (raw_id as usize) >= seq_lens_len {
+            break;
+        }
+        let r0 = eval_single_sort_rank(
+            view,
+            ctx.stride_first_seq,
+            soa.as_ref(),
+            keys[0],
+            raw_id,
+            &mut cursors[0],
+        );
+        if r0 > sel.threshold.ranks[0] {
+            continue;
+        }
+        let mut ranks = [0u32; MAX_SORT_CHAIN_KEYS];
+        ranks[0] = r0;
+        for (i, &key) in keys.iter().enumerate().skip(1) {
+            ranks[i] = eval_single_sort_rank(
+                view,
+                ctx.stride_first_seq,
+                soa.as_ref(),
+                key,
+                raw_id,
+                &mut cursors[i],
+            );
+        }
+        sel.push(MultiSortCandidate { ranks, raw_id });
+    }
+    sel.into_sorted()
+}
+
+pub(super) fn select_multi_key_sorted_page(
+    ctx: SortIndexCtx<'_>,
+    bitmap: &RoaringBitmap,
+    chain: FilterSortChain,
+    slice: SortPageSlice,
+) -> Vec<u32> {
+    if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
+        return Vec::new();
+    }
+    let sorted = collect_multi_key_selector(ctx, bitmap, chain, slice.k);
+    let end = slice
+        .offset
+        .saturating_add(slice.take_count)
+        .min(sorted.len());
+    if slice.offset >= end {
+        return Vec::new();
+    }
+    sorted[slice.offset..end].iter().map(|c| c.raw_id).collect()
+}
+
+pub(super) fn select_multi_key_sorted_ranked_page(
+    ctx: SortIndexCtx<'_>,
+    bitmap: &RoaringBitmap,
+    chain: FilterSortChain,
+    slice: SortPageSlice,
+) -> Vec<RankedSeqId> {
+    if slice.k == 0 || slice.take_count == 0 || bitmap.is_empty() {
+        return Vec::new();
+    }
+    let sorted = collect_multi_key_selector(ctx, bitmap, chain, slice.k);
+    let end = slice
+        .offset
+        .saturating_add(slice.take_count)
+        .min(sorted.len());
+    if slice.offset >= end {
+        return Vec::new();
+    }
+    sorted[slice.offset..end]
+        .iter()
+        .map(|c| RankedSeqId {
+            primary_rank: c.ranks[0],
+            raw_seq_id: c.raw_id,
+        })
+        .collect()
 }
 
 #[cfg(test)]

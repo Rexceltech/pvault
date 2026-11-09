@@ -441,15 +441,16 @@ fn materialize_federated_seq_page_from_bitmaps<S: VaultStorage>(
     }
     let take_limit = usize::from(page.limit);
 
+    let sort_chain = page.effective_sort_chain();
     match page.sort {
-        FilterSortOrder::SeqIdAsc => materialize_ordinal_seq_page(
+        FilterSortOrder::SeqIdAsc if sort_chain.len() == 1 => materialize_ordinal_seq_page(
             per_vault.iter(),
             page.offset,
             take_limit,
             FilterSortOrder::SeqIdAsc,
             page.projection,
         ),
-        FilterSortOrder::SeqIdDesc => materialize_ordinal_seq_page(
+        FilterSortOrder::SeqIdDesc if sort_chain.len() == 1 => materialize_ordinal_seq_page(
             per_vault.iter().rev(),
             page.offset,
             take_limit,
@@ -516,7 +517,8 @@ fn select_federated_metric_ranked_entries<S: VaultStorage>(
         );
     }
     let local_k = u16::try_from(window.min(u64::from(u16::MAX))).unwrap_or(u16::MAX);
-    let local_page = FilterPageRequest::new(0, local_k, sort);
+    let local_page =
+        FilterPageRequest::new(0, local_k, sort).with_sort_chain(page.effective_sort_chain());
     let batches: Vec<Vec<(usize, RankedSeqId)>> = per_vault
         .par_iter()
         .enumerate()
@@ -592,7 +594,8 @@ fn materialize_metric_seq_page<S: VaultStorage>(
         return Ok(Vec::new());
     }
 
-    if !sort.requires_materialized_refinement() {
+    let sort_chain = page.effective_sort_chain();
+    if sort_chain.len() == 1 && !sort.requires_materialized_refinement() {
         let winners = &merged[start..end];
         return Ok(materialize_federated_band_records(per_vault, winners, page)
             .into_iter()
@@ -624,7 +627,8 @@ fn materialize_metric_seq_page<S: VaultStorage>(
     let mut band_records =
         materialize_federated_band_records(per_vault, &merged[band_start..band_end], page);
     band_records.sort_by(|(rank_a, a), (rank_b, b)| {
-        sort.compare_records(a, b)
+        sort_chain
+            .compare_records(a, b)
             .then_with(|| rank_a.cmp(rank_b))
             .then_with(|| a.seq_id.cmp(&b.seq_id))
     });
@@ -647,20 +651,21 @@ fn select_federated_vault_raw_ids<S: VaultStorage>(
         return Ok(Vec::new());
     }
     let take_limit = usize::from(page.limit);
+    let sort_chain = page.effective_sort_chain();
     match page.sort {
-        FilterSortOrder::SeqIdAsc => select_ordinal_vault_raw_ids(
+        FilterSortOrder::SeqIdAsc if sort_chain.len() == 1 => select_ordinal_vault_raw_ids(
             per_vault.iter().enumerate(),
             page.offset,
             take_limit,
             FilterSortOrder::SeqIdAsc,
         ),
-        FilterSortOrder::SeqIdDesc => select_ordinal_vault_raw_ids(
+        FilterSortOrder::SeqIdDesc if sort_chain.len() == 1 => select_ordinal_vault_raw_ids(
             per_vault.iter().enumerate().rev(),
             page.offset,
             take_limit,
             FilterSortOrder::SeqIdDesc,
         ),
-        sort if !sort.requires_materialized_refinement() => {
+        sort if sort_chain.len() == 1 && !sort.requires_materialized_refinement() => {
             let merged = select_federated_metric_ranked_entries(per_vault, page, sort, expr)?;
             let start = usize::try_from(page.offset)
                 .unwrap_or(usize::MAX)

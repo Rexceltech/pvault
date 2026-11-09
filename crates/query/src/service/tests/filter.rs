@@ -1304,3 +1304,91 @@ fn test_lane2e_accession_prefix_deferred_description_and_candidate_arch_seeding(
 
     Ok(())
 }
+
+#[test]
+fn test_e6_e7_e8_e9_multi_column_sort_abs_pro_pct_and_arch_in() -> anyhow::Result<()> {
+    let (_tmp, reader) = build_rm81_multi_domain_vault()?;
+    let service = VaultService::new(Arc::clone(&reader));
+
+    // E6: Multi-column `FilterSortChain` wire format vs SQL-style parity + duplicate metric rejection
+    let chain_wire =
+        FilterSortChain::parse_str("gravy_asc,len_asc,seq_id_asc").expect("valid wire chain");
+    let chain_sql =
+        FilterSortChain::parse_str("gravy ASC, len ASC, seq_id ASC").expect("valid SQL chain");
+    assert_eq!(chain_wire.as_slice(), chain_sql.as_slice());
+    assert!(
+        FilterSortChain::parse_str("gravy_asc,gravy_desc").is_none(),
+        "duplicate metric family must be rejected"
+    );
+    assert!(
+        FilterSortChain::parse_str("gravy_asc,len_asc,pi_asc,charge_asc,mw_asc").is_none(),
+        ">4 sort keys must be rejected"
+    );
+
+    let expr_all = FilterExpr::parse("len >= 10")?;
+    let all_bm = service.evaluate_filter_expr(&expr_all)?;
+    let page_wire = service.materialize_filter_page(
+        &all_bm,
+        FilterPageRequest::new_interactive(0, Some(8)).with_sort_chain(chain_wire),
+    )?;
+    let page_sql = service.materialize_filter_page(
+        &all_bm,
+        FilterPageRequest::new_interactive(0, Some(8)).with_sort_chain(chain_sql),
+    )?;
+    assert_eq!(page_wire.len(), 8);
+    assert_eq!(
+        page_wire.iter().map(|r| r.seq_id).collect::<Vec<_>>(),
+        page_sql.iter().map(|r| r.seq_id).collect::<Vec<_>>()
+    );
+
+    // E7: `ABS(field - target) <= tol` sugar matches exact `BETWEEN` expansion
+    let abs_pi = service.evaluate_filter_expr(&FilterExpr::parse("ABS(pi - 6.5) <= 2.0")?)?;
+    let btw_pi = service.evaluate_filter_expr(&FilterExpr::parse("pi BETWEEN 4.5 AND 8.5")?)?;
+    assert_eq!(abs_pi, btw_pi);
+
+    let abs_gravy =
+        service.evaluate_filter_expr(&FilterExpr::parse("ABS(gravy - -0.5) <= 0.6")?)?;
+    let btw_gravy =
+        service.evaluate_filter_expr(&FilterExpr::parse("gravy BETWEEN -1.1 AND 0.1")?)?;
+    assert_eq!(abs_gravy, btw_gravy);
+
+    let abs_len = service.evaluate_filter_expr(&FilterExpr::parse("ABS(len - 20) <= 2")?)?;
+    let btw_len = service.evaluate_filter_expr(&FilterExpr::parse("len BETWEEN 18 AND 22")?)?;
+    assert_eq!(abs_len, btw_len);
+
+    // E8: `pro_pct` canonical field (`WVPQRSTVWYACDEFGHIKL` has 1 Pro in 20 aa = 5.0%)
+    let pro_bm = service.evaluate_filter_expr(&FilterExpr::parse("pro_pct >= 5.0")?)?;
+    assert_eq!(pro_bm.len(), 8);
+    let pro_gt5 = service.evaluate_filter_expr(&FilterExpr::parse("pro_pct > 5.1")?)?;
+    assert_eq!(pro_gt5.len(), 0);
+    for sort_token in [
+        "pro_pct_desc",
+        "pro_pct_asc",
+        "fcr_desc",
+        "cys_pct_desc",
+        "aromatic_pct_desc",
+    ] {
+        let chain = FilterSortChain::parse_str(sort_token).expect("valid E8 sort token");
+        let page = service.materialize_filter_page(
+            &all_bm,
+            FilterPageRequest::new_interactive(0, Some(4)).with_sort_chain(chain),
+        )?;
+        assert_eq!(page.len(), 4);
+    }
+
+    // E9: `arch IN (...)` and `arch NOT IN (...)` set membership via `dom.pdom`
+    let arch_in =
+        service.evaluate_filter_expr(&FilterExpr::parse("arch IN ('PF00017', 'PF00400')")?)?;
+    // PF00017 (2 SH2 domain rows) + PF00400 (2 WD40 domain rows) = 4 matched domain rows
+    assert_eq!(arch_in.len(), 4);
+
+    let arch_wd40_only =
+        service.evaluate_filter_expr(&FilterExpr::parse("arch IN ('PF00400')")?)?;
+    assert_eq!(arch_wd40_only.len(), 2);
+
+    let arch_not_wd40 =
+        service.evaluate_filter_expr(&FilterExpr::parse("arch NOT IN ('PF00400')")?)?;
+    assert_eq!(arch_not_wd40.len(), 6);
+
+    Ok(())
+}
