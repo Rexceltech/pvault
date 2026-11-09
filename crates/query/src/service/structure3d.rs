@@ -274,12 +274,13 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(ref spec) = query.constellation {
             let span_start_0based = resolved_3d.span.map_or(0, |s| s.start.0);
             if spec.matches_stage1_residues(active_residues, span_start_0based) {
-                let atoms = resolved_3d
-                    .ensemble
-                    .state0
-                    .reconstruct_full(active_residues)?;
                 report.constellation_matches = spec
-                    .evaluate_stage2_match(active_residues, &atoms, span_start_0based)
+                    .evaluate_stage2_frame(
+                        active_residues,
+                        &resolved_3d.ensemble.state0,
+                        0,
+                        span_start_0based,
+                    )?
                     .unwrap_or_default();
             }
         }
@@ -872,7 +873,7 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
                 continue;
             };
-            let Some((start_0based, eff_len)) = self.unpack_join_entry_residues(
+            let Some((start_0based, _eff_len)) = self.unpack_join_entry_residues(
                 p3d,
                 seq_id,
                 entry,
@@ -909,26 +910,27 @@ impl<S: VaultStorage> VaultService<S> {
                 return Ok(true);
             }
 
-            // Stage 2 (~2.2-15 µs/chain): decode State 0 frame and reconstruct NeRF coordinates once.
+            // Stage 2: decode State 0 frame and reconstruct only active 25-residue NeRF anchor blocks.
             let Ok((state0, _, _)) = p3d.load_state0_frame(entry.chain_id) else {
                 continue;
             };
             let s0 = usize::from(start_0based);
-            let e0 = s0.saturating_add(usize::from(eff_len));
-            let atoms = if s0 == 0 && usize::from(eff_len) == state0.len() {
-                state0.reconstruct_full(scratch_res)?
-            } else {
-                let full_res = p3d.unpack_chain_residues(entry.chain_id)?;
-                state0.reconstruct_segment(&full_res, s0..e0)?
-            };
-            let all_pass = preds.iter().all(|&(spec, polarity)| {
+            let mut all_pass = true;
+            for &(spec, polarity) in preds {
                 let s1 = spec.matches_stage1_residues(scratch_res, span_start_0based);
                 if !s1 {
-                    return polarity.apply(false);
+                    if !polarity.apply(false) {
+                        all_pass = false;
+                        break;
+                    }
+                    continue;
                 }
-                let s2 = spec.matches_stage2_atoms(scratch_res, &atoms, span_start_0based);
-                polarity.apply(s2)
-            });
+                let s2 = spec.matches_stage2_frame(scratch_res, &state0, s0, span_start_0based)?;
+                if !polarity.apply(s2) {
+                    all_pass = false;
+                    break;
+                }
+            }
             if all_pass {
                 return Ok(true);
             }
@@ -954,7 +956,7 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
                 continue;
             };
-            let Some((start_0based, eff_len)) = self.unpack_join_entry_residues(
+            let Some((start_0based, _eff_len)) = self.unpack_join_entry_residues(
                 p3d,
                 seq_id,
                 entry,
@@ -973,14 +975,7 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
             let s0 = usize::from(start_0based);
-            let e0 = s0.saturating_add(usize::from(eff_len));
-            let atoms = if s0 == 0 && usize::from(eff_len) == state0.len() {
-                state0.reconstruct_full(scratch_res)?
-            } else {
-                let full_res = p3d.unpack_chain_residues(entry.chain_id)?;
-                state0.reconstruct_segment(&full_res, s0..e0)?
-            };
-            if spec.matches_stage2_atoms(scratch_res, &atoms, span_start_0based) {
+            if spec.matches_stage2_frame(scratch_res, &state0, s0, span_start_0based)? {
                 return Ok((true, true));
             }
         }
@@ -1019,15 +1014,8 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
             let s0 = usize::from(start_0based);
-            let e0 = s0.saturating_add(usize::from(eff_len));
-            let atoms = if s0 == 0 && usize::from(eff_len) == state0.len() {
-                state0.reconstruct_full(scratch_res)?
-            } else {
-                let full_res = p3d.unpack_chain_residues(entry.chain_id)?;
-                state0.reconstruct_segment(&full_res, s0..e0)?
-            };
             if let Some(constellation_matches) =
-                spec.evaluate_stage2_match(scratch_res, &atoms, span_start_0based)
+                spec.evaluate_stage2_frame(scratch_res, &state0, s0, span_start_0based)?
             {
                 let accession = self
                     .reader

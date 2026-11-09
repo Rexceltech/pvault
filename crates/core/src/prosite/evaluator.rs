@@ -42,6 +42,12 @@ impl PrositeBranch {
 
     #[inline]
     #[must_use]
+    pub const fn has_teddy_anchor(&self) -> bool {
+        self.teddy_anchor.is_some()
+    }
+
+    #[inline]
+    #[must_use]
     pub fn strict_syncmer_anchors(&self) -> &[SyncmerBucketId] {
         &self.strict_syncmer_anchors
     }

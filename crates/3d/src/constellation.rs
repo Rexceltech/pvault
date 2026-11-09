@@ -13,7 +13,7 @@
 //!   domain cardinality (anchored and rare catalytic residues first) using early-pruned backtracking
 //!   over squared $C_\beta$ (or $C_\alpha$) distances.
 
-use crate::nerf::{BackboneResidueAtoms, dist_sq};
+use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq};
 use core::num::NonZeroU16;
 use pvault_core::types::Residue;
 use serde::{Deserialize, Serialize};
@@ -76,19 +76,6 @@ pub struct ConstellationNodeSpec {
     pub pos_1based: Option<NonZeroU16>,
     /// Disambiguating role index (`0` by default, or explicit `1..=9` as in `C1-C2`, or auto-incremented on self-edges `C-C`).
     pub role_index: u8,
-}
-
-impl ConstellationNodeSpec {
-    #[inline]
-    fn matches_pos(self, idx_0based: usize, span_start_0based: u16) -> bool {
-        let Some(target_1based) = self.pos_1based else {
-            return true;
-        };
-        let target_0based = usize::from(target_1based.get() - 1);
-        idx_0based == target_0based
-            || (span_start_0based > 0
-                && idx_0based.saturating_add(usize::from(span_start_0based)) == target_0based)
-    }
 }
 
 /// Single pairwise 3D distance constraint between two residues in a [`ConstellationSpec`].
@@ -355,8 +342,42 @@ impl ConstellationSpec {
         atoms: &[BackboneResidueAtoms],
         span_start_0based: u16,
     ) -> bool {
-        self.solve_assignment(residues, atoms, span_start_0based)
-            .is_some()
+        let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
+        let mut cands = CandidateTable::default();
+        if !self.collect_candidates(&residues[..len], span_start_0based, &mut cands) {
+            return false;
+        }
+        let mut coords = CandidateCoordBuf::default();
+        coords.populate_from_atoms(cands.slice(), atoms);
+        self.solve_with_coords(&cands, coords.slice()).is_some()
+    }
+
+    /// **Stage 2 Active-Block `NeRF` Evaluator (`INV-3D-CONSTELLATION-ACTIVE-ANCHOR-BLOCKS-2`)**:
+    /// Collects candidate residue positions on `residues` first and reconstructs only the active
+    /// 25-residue `ANCHOR_STRIDE` blocks of `frame` (starting at `frame_offset` in `frame`) needed
+    /// to evaluate all pairwise distance bounds.
+    pub fn matches_stage2_frame(
+        &self,
+        residues: &[Residue],
+        frame: &AnchoredTorsionFrame,
+        frame_offset: usize,
+        span_start_0based: u16,
+    ) -> anyhow::Result<bool> {
+        let sub_end = frame_offset.saturating_add(residues.len());
+        if sub_end > frame.len() {
+            anyhow::bail!(
+                "Residue slice {frame_offset}..{sub_end} exceeds frame len {}",
+                frame.len()
+            );
+        }
+        let len = residues.len().min(usize::from(u16::MAX));
+        let mut cands = CandidateTable::default();
+        if !self.collect_candidates(&residues[..len], span_start_0based, &mut cands) {
+            return Ok(false);
+        }
+        let mut coords = CandidateCoordBuf::default();
+        coords.populate_from_frame(&residues[..len], frame, frame_offset, cands.slice())?;
+        Ok(self.solve_with_coords(&cands, coords.slice()).is_some())
     }
 
     /// **Stage 2 with Detailed Measurements**:
@@ -369,28 +390,80 @@ impl ConstellationSpec {
         atoms: &[BackboneResidueAtoms],
         span_start_0based: u16,
     ) -> Option<Vec<ConstellationConstraintMatchDto>> {
-        let assigned = self.solve_assignment(residues, atoms, span_start_0based)?;
+        let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
+        let mut cands = CandidateTable::default();
+        if !self.collect_candidates(&residues[..len], span_start_0based, &mut cands) {
+            return None;
+        }
+        let mut coords = CandidateCoordBuf::default();
+        coords.populate_from_atoms(cands.slice(), atoms);
+        let (assigned_pos, assigned_cand_idx) = self.solve_with_coords(&cands, coords.slice())?;
+        Some(self.build_match_dtos(
+            &assigned_pos,
+            &assigned_cand_idx,
+            coords.slice(),
+            span_start_0based,
+        ))
+    }
+
+    /// **Stage 2 Active-Block `NeRF` Evaluator with Detailed Measurements**:
+    /// Reconstructs only the active 25-residue `ANCHOR_STRIDE` blocks of `frame` containing candidate
+    /// residues and returns the measured [`ConstellationConstraintMatchDto`] list on a match.
+    pub fn evaluate_stage2_frame(
+        &self,
+        residues: &[Residue],
+        frame: &AnchoredTorsionFrame,
+        frame_offset: usize,
+        span_start_0based: u16,
+    ) -> anyhow::Result<Option<Vec<ConstellationConstraintMatchDto>>> {
+        let sub_end = frame_offset.saturating_add(residues.len());
+        if sub_end > frame.len() {
+            anyhow::bail!(
+                "Residue slice {frame_offset}..{sub_end} exceeds frame len {}",
+                frame.len()
+            );
+        }
+        let len = residues.len().min(usize::from(u16::MAX));
+        let mut cands = CandidateTable::default();
+        if !self.collect_candidates(&residues[..len], span_start_0based, &mut cands) {
+            return Ok(None);
+        }
+        let mut coords = CandidateCoordBuf::default();
+        coords.populate_from_frame(&residues[..len], frame, frame_offset, cands.slice())?;
+        let Some((assigned_pos, assigned_cand_idx)) =
+            self.solve_with_coords(&cands, coords.slice())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.build_match_dtos(
+            &assigned_pos,
+            &assigned_cand_idx,
+            coords.slice(),
+            span_start_0based,
+        )))
+    }
+
+    fn build_match_dtos(
+        &self,
+        assigned_pos: &[u16; MAX_CONSTELLATION_NODES],
+        assigned_cand_idx: &[usize; MAX_CONSTELLATION_NODES],
+        cand_ca_cb: &[[[f32; 3]; 2]],
+        span_start_0based: u16,
+    ) -> Vec<ConstellationConstraintMatchDto> {
         let constraints = self.constraints();
         let mut out = Vec::with_capacity(constraints.len());
         for c in constraints {
-            let idx_a = usize::from(assigned[usize::from(c.node_a)]);
-            let idx_b = usize::from(assigned[usize::from(c.node_b)]);
-            let coord_a = c.atom_anchor.select_xyz(&atoms[idx_a]);
-            let coord_b = c.atom_anchor.select_xyz(&atoms[idx_b]);
+            let node_a = usize::from(c.node_a);
+            let node_b = usize::from(c.node_b);
+            let slot = usize::from(c.atom_anchor == ResidueAtomAnchor::Cb);
+            let coord_a = cand_ca_cb[assigned_cand_idx[node_a]][slot];
+            let coord_b = cand_ca_cb[assigned_cand_idx[node_b]][slot];
             let dist = dist_sq(coord_a, coord_b).sqrt();
             let dist_rounded = (dist * 1000.0).round() / 1000.0;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "chain length <= 65535 fits in u16"
-            )]
-            let pos_a_1based = (idx_a as u16)
+            let pos_a_1based = assigned_pos[node_a]
                 .saturating_add(span_start_0based)
                 .saturating_add(1);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "chain length <= 65535 fits in u16"
-            )]
-            let pos_b_1based = (idx_b as u16)
+            let pos_b_1based = assigned_pos[node_b]
                 .saturating_add(span_start_0based)
                 .saturating_add(1);
             out.push(ConstellationConstraintMatchDto {
@@ -402,27 +475,25 @@ impl ConstellationSpec {
                 distance_angstroms: dist_rounded,
             });
         }
-        Some(out)
+        out
     }
 
-    fn solve_assignment(
+    fn collect_candidates(
         &self,
         residues: &[Residue],
-        atoms: &[BackboneResidueAtoms],
         span_start_0based: u16,
-    ) -> Option<[u16; MAX_CONSTELLATION_NODES]> {
-        let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
+        out: &mut CandidateTable,
+    ) -> bool {
+        let len = residues.len().min(usize::from(u16::MAX));
         let nodes = self.nodes();
         let n_nodes = nodes.len();
         if n_nodes == 0 || len < n_nodes {
-            return None;
+            return false;
         }
 
-        // Collect candidate 0-based residue positions for each node in a flat CSR buffer.
-        let mut cand_offsets = [0usize; MAX_CONSTELLATION_NODES + 1];
-        let mut cand_flat: Vec<u16> = Vec::with_capacity(n_nodes * 16);
         for (v, node) in nodes.iter().enumerate() {
-            cand_offsets[v] = cand_flat.len();
+            let start_len = out.len();
+            out.offsets[v] = start_len;
             if let Some(pos_1based) = node.pos_1based {
                 let target_0based = usize::from(pos_1based.get() - 1);
                 if target_0based < len && residues[target_0based] == node.residue {
@@ -430,7 +501,7 @@ impl ConstellationSpec {
                         clippy::cast_possible_truncation,
                         reason = "target_0based < len <= u16::MAX"
                     )]
-                    cand_flat.push(target_0based as u16);
+                    out.push(target_0based as u16);
                 }
                 if span_start_0based > 0 && target_0based >= usize::from(span_start_0based) {
                     let rel = target_0based - usize::from(span_start_0based);
@@ -439,27 +510,42 @@ impl ConstellationSpec {
                             clippy::cast_possible_truncation,
                             reason = "rel < len <= u16::MAX"
                         )]
-                        cand_flat.push(rel as u16);
+                        out.push(rel as u16);
                     }
                 }
+            } else if let Some(prev_v) = (0..v)
+                .find(|&pv| nodes[pv].pos_1based.is_none() && nodes[pv].residue == node.residue)
+            {
+                out.copy_node_range(prev_v);
             } else {
+                let target_aa = node.residue;
                 for (idx, &r) in residues[..len].iter().enumerate() {
-                    if r == node.residue && node.matches_pos(idx, span_start_0based) {
+                    if r == target_aa {
                         #[expect(
                             clippy::cast_possible_truncation,
                             reason = "idx < len <= u16::MAX"
                         )]
-                        cand_flat.push(idx as u16);
+                        out.push(idx as u16);
                     }
                 }
             }
-            if cand_flat.len() == cand_offsets[v] {
-                return None;
+            if out.len() == start_len {
+                return false;
             }
         }
-        cand_offsets[n_nodes] = cand_flat.len();
+        out.offsets[n_nodes] = out.len();
+        true
+    }
 
-        // Order nodes by ascending candidate count so anchored and rare residues bind first.
+    fn solve_with_coords(
+        &self,
+        cands: &CandidateTable,
+        cand_ca_cb: &[[[f32; 3]; 2]],
+    ) -> Option<(
+        [u16; MAX_CONSTELLATION_NODES],
+        [usize; MAX_CONSTELLATION_NODES],
+    )> {
+        let n_nodes = self.nodes().len();
         let mut node_order = [0u8; MAX_CONSTELLATION_NODES];
         for (i, slot) in node_order[..n_nodes].iter_mut().enumerate() {
             #[expect(clippy::cast_possible_truncation, reason = "n_nodes <= 12")]
@@ -469,82 +555,264 @@ impl ConstellationSpec {
         }
         node_order[..n_nodes].sort_unstable_by_key(|&v| {
             let vi = usize::from(v);
-            cand_offsets[vi + 1] - cand_offsets[vi]
+            cands.offsets[vi + 1] - cands.offsets[vi]
         });
 
-        let mut assigned = [u16::MAX; MAX_CONSTELLATION_NODES];
+        let mut inv_order = [0u8; MAX_CONSTELLATION_NODES];
+        for (d, &v) in node_order[..n_nodes].iter().enumerate() {
+            #[expect(clippy::cast_possible_truncation, reason = "n_nodes <= 12")]
+            {
+                inv_order[usize::from(v)] = d as u8;
+            }
+        }
+
+        let mut depth_edge_offsets = [0u8; MAX_CONSTELLATION_NODES + 1];
+        let mut depth_edges = [DepthIncidentEdge::default(); MAX_CONSTELLATION_CONSTRAINTS];
+        let mut edge_count = 0usize;
+        for d in 0..n_nodes {
+            #[expect(clippy::cast_possible_truncation, reason = "edge_count <= 6")]
+            {
+                depth_edge_offsets[d] = edge_count as u8;
+            }
+            let v = node_order[d];
+            for c in self.constraints() {
+                let prev_opt = if c.node_a == v && usize::from(inv_order[usize::from(c.node_b)]) < d
+                {
+                    Some(c.node_b)
+                } else if c.node_b == v && usize::from(inv_order[usize::from(c.node_a)]) < d {
+                    Some(c.node_a)
+                } else {
+                    None
+                };
+                if let Some(prev_node) = prev_opt {
+                    depth_edges[edge_count] = DepthIncidentEdge {
+                        prev_node,
+                        anchor_slot: u8::from(c.atom_anchor == ResidueAtomAnchor::Cb),
+                        min_dist_sq: c.min_dist_sq,
+                        max_dist_sq: c.max_dist_sq,
+                    };
+                    edge_count += 1;
+                }
+            }
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "edge_count <= 6")]
+        {
+            depth_edge_offsets[n_nodes] = edge_count as u8;
+        }
+
+        let mut assigned_pos = [u16::MAX; MAX_CONSTELLATION_NODES];
+        let mut assigned_cand_idx = [usize::MAX; MAX_CONSTELLATION_NODES];
         let ctx = BacktrackCtx {
-            spec: self,
-            atoms,
             node_order: &node_order[..n_nodes],
-            cand_offsets: &cand_offsets,
-            cand_flat: &cand_flat,
+            cand_offsets: &cands.offsets,
+            cand_flat: cands.slice(),
+            cand_ca_cb,
+            depth_edge_offsets: &depth_edge_offsets,
+            depth_edges: &depth_edges[..edge_count],
         };
-        if ctx.search(0, &mut assigned) {
-            Some(assigned)
+        if ctx.search(0, &mut assigned_pos, &mut assigned_cand_idx) {
+            Some((assigned_pos, assigned_cand_idx))
         } else {
             None
         }
     }
 }
 
+const STACK_CAND_CAP: usize = 128;
+
+struct CandidateTable {
+    offsets: [usize; MAX_CONSTELLATION_NODES + 1],
+    stack: [u16; STACK_CAND_CAP],
+    len: usize,
+    heap: Vec<u16>,
+}
+
+impl Default for CandidateTable {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            offsets: [0usize; MAX_CONSTELLATION_NODES + 1],
+            stack: [0u16; STACK_CAND_CAP],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+}
+
+impl CandidateTable {
+    #[inline]
+    fn len(&self) -> usize {
+        if self.heap.is_empty() {
+            self.len
+        } else {
+            self.heap.len()
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, pos: u16) {
+        if self.heap.is_empty() {
+            if self.len < STACK_CAND_CAP {
+                self.stack[self.len] = pos;
+                self.len += 1;
+                return;
+            }
+            self.heap.reserve(STACK_CAND_CAP * 2);
+            self.heap.extend_from_slice(&self.stack[..self.len]);
+        }
+        self.heap.push(pos);
+    }
+
+    #[inline]
+    fn copy_node_range(&mut self, prev_v: usize) {
+        let start = self.offsets[prev_v];
+        let end = self.offsets[prev_v + 1];
+        for idx in start..end {
+            let val = self.slice()[idx];
+            self.push(val);
+        }
+    }
+
+    #[inline]
+    fn slice(&self) -> &[u16] {
+        if self.heap.is_empty() {
+            &self.stack[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
+struct CandidateCoordBuf {
+    stack: [[[f32; 3]; 2]; STACK_CAND_CAP],
+    len: usize,
+    heap: Vec<[[f32; 3]; 2]>,
+}
+
+impl Default for CandidateCoordBuf {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            stack: [[[0.0f32; 3]; 2]; STACK_CAND_CAP],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+}
+
+impl CandidateCoordBuf {
+    #[inline]
+    fn alloc_slice(&mut self, n: usize) -> &mut [[[f32; 3]; 2]] {
+        self.len = n;
+        if n <= STACK_CAND_CAP {
+            &mut self.stack[..n]
+        } else {
+            self.heap.resize(n, [[0.0f32; 3]; 2]);
+            &mut self.heap
+        }
+    }
+
+    #[inline]
+    fn populate_from_atoms(&mut self, cand_flat: &[u16], atoms: &[BackboneResidueAtoms]) {
+        let out = self.alloc_slice(cand_flat.len());
+        for (slot, &pos) in out.iter_mut().zip(cand_flat) {
+            let a = &atoms[usize::from(pos)];
+            *slot = [a.ca, a.cb];
+        }
+    }
+
+    #[inline]
+    fn populate_from_frame(
+        &mut self,
+        sub_seq: &[Residue],
+        frame: &AnchoredTorsionFrame,
+        frame_offset: usize,
+        cand_flat: &[u16],
+    ) -> anyhow::Result<()> {
+        let out = self.alloc_slice(cand_flat.len());
+        frame.reconstruct_sparse_ca_cb_into(sub_seq, frame_offset, cand_flat, out)
+    }
+
+    #[inline]
+    fn slice(&self) -> &[[[f32; 3]; 2]] {
+        if self.len <= STACK_CAND_CAP {
+            &self.stack[..self.len]
+        } else {
+            &self.heap
+        }
+    }
+}
+
+#[derive(Copy, Clone, Default)]
+struct DepthIncidentEdge {
+    prev_node: u8,
+    anchor_slot: u8,
+    min_dist_sq: f32,
+    max_dist_sq: f32,
+}
+
 struct BacktrackCtx<'a> {
-    spec: &'a ConstellationSpec,
-    atoms: &'a [BackboneResidueAtoms],
     node_order: &'a [u8],
     cand_offsets: &'a [usize; MAX_CONSTELLATION_NODES + 1],
     cand_flat: &'a [u16],
+    cand_ca_cb: &'a [[[f32; 3]; 2]],
+    depth_edge_offsets: &'a [u8; MAX_CONSTELLATION_NODES + 1],
+    depth_edges: &'a [DepthIncidentEdge],
 }
 
 impl BacktrackCtx<'_> {
-    fn search(&self, depth: usize, assigned: &mut [u16; MAX_CONSTELLATION_NODES]) -> bool {
+    fn search(
+        &self,
+        depth: usize,
+        assigned_pos: &mut [u16; MAX_CONSTELLATION_NODES],
+        assigned_cand_idx: &mut [usize; MAX_CONSTELLATION_NODES],
+    ) -> bool {
         if depth == self.node_order.len() {
             return true;
         }
         let v = usize::from(self.node_order[depth]);
-        let cands = &self.cand_flat[self.cand_offsets[v]..self.cand_offsets[v + 1]];
-        let constraints = self.spec.constraints();
+        let cand_start = self.cand_offsets[v];
+        let cand_end = self.cand_offsets[v + 1];
+        let edge_start = usize::from(self.depth_edge_offsets[depth]);
+        let edge_end = usize::from(self.depth_edge_offsets[depth + 1]);
+        let edges = &self.depth_edges[edge_start..edge_end];
 
-        'cand_loop: for &cand_pos in cands {
-            // 1. Enforce pairwise-distinct residue positions across all assigned nodes.
+        let mut resolved_edges =
+            [([0.0f32; 3], 0usize, 0.0f32, 0.0f32); MAX_CONSTELLATION_CONSTRAINTS];
+        for (slot_out, e) in resolved_edges[..edges.len()].iter_mut().zip(edges) {
+            let prev_cand = assigned_cand_idx[usize::from(e.prev_node)];
+            let anchor_slot = usize::from(e.anchor_slot);
+            *slot_out = (
+                self.cand_ca_cb[prev_cand][anchor_slot],
+                anchor_slot,
+                e.min_dist_sq,
+                e.max_dist_sq,
+            );
+        }
+        let active_edges = &resolved_edges[..edges.len()];
+
+        'cand_loop: for cand_idx in cand_start..cand_end {
+            let coords_v = &self.cand_ca_cb[cand_idx];
+            for &(coord_u, anchor_slot, min_d2, max_d2) in active_edges {
+                let d2 = dist_sq(coords_v[anchor_slot], coord_u);
+                if d2 < min_d2 || d2 > max_d2 {
+                    continue 'cand_loop;
+                }
+            }
+
+            let cand_pos = self.cand_flat[cand_idx];
             for &prev_v in &self.node_order[..depth] {
-                if assigned[usize::from(prev_v)] == cand_pos {
+                if assigned_pos[usize::from(prev_v)] == cand_pos {
                     continue 'cand_loop;
                 }
             }
 
-            // 2. Check all distance constraints incident to `v` whose other endpoint is already assigned.
-            let pos_v = usize::from(cand_pos);
-            for c in constraints {
-                let (other_node, is_incident) = if usize::from(c.node_a) == v {
-                    (usize::from(c.node_b), true)
-                } else if usize::from(c.node_b) == v {
-                    (usize::from(c.node_a), true)
-                } else {
-                    (0, false)
-                };
-                if !is_incident {
-                    continue;
-                }
-                let other_pos = assigned[other_node];
-                if other_pos == u16::MAX {
-                    continue;
-                }
-                let coord_v = c.atom_anchor.select_xyz(&self.atoms[pos_v]);
-                let coord_u = c
-                    .atom_anchor
-                    .select_xyz(&self.atoms[usize::from(other_pos)]);
-                let d2 = dist_sq(coord_v, coord_u);
-                if d2 < c.min_dist_sq || d2 > c.max_dist_sq {
-                    continue 'cand_loop;
-                }
-            }
-
-            assigned[v] = cand_pos;
-            if self.search(depth + 1, assigned) {
+            assigned_pos[v] = cand_pos;
+            assigned_cand_idx[v] = cand_idx;
+            if self.search(depth + 1, assigned_pos, assigned_cand_idx) {
                 return true;
             }
-            assigned[v] = u16::MAX;
+            assigned_pos[v] = u16::MAX;
         }
         false
     }
@@ -757,5 +1025,64 @@ mod tests {
         let angles_cys = vec![(-1.05, -0.78, core::f32::consts::PI); two_cys.len()];
         let atoms = synthesize_ideal_backbone(&two_cys, &angles_cys);
         assert!(spec.matches_stage2_atoms(&two_cys, &atoms, 0));
+    }
+
+    #[test]
+    fn test_stage2_frame_active_blocks_bit_exact_with_full_and_sliced_chains() {
+        let len = 180usize;
+        let mut seq: Vec<Residue> = (0..len).map(|i| Residue::ALL[i % 20]).collect();
+        // Place a catalytic triad and a Glycine @CB edge inside block 3 (residues 75..100)
+        seq[82] = Residue::S;
+        seq[83] = Residue::H;
+        seq[84] = Residue::D;
+        seq[85] = Residue::G;
+        let angles: Vec<(f32, f32, f32)> = (0..len)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "test length <= 180 fits in f32")]
+                let fi = i as f32;
+                (
+                    -1.05 + (fi * 0.02).sin() * 0.1,
+                    -0.78 + (fi * 0.02).cos() * 0.1,
+                    core::f32::consts::PI,
+                )
+            })
+            .collect();
+        let ideal_atoms = synthesize_ideal_backbone(&seq, &angles);
+        let frame = AnchoredTorsionFrame::from_cartesian(&seq, &ideal_atoms, None).unwrap();
+        let full_atoms = frame.reconstruct_full(&seq).unwrap();
+
+        for raw_spec in [
+            "S-H:2.0..9.0@CB, H-D:2.0..9.0@CA, D-G:2.0..9.0@CB",
+            "83S-84H:2.0..9.0@CB, 84H-85D:2.0..9.0@CB",
+            "W-C:1.0..2.0@CB",
+        ] {
+            let spec = ConstellationSpec::parse(raw_spec).unwrap();
+            let m_atoms = spec.matches_stage2_atoms(&seq, &full_atoms, 0);
+            let m_frame = spec.matches_stage2_frame(&seq, &frame, 0, 0).unwrap();
+            assert_eq!(m_atoms, m_frame);
+
+            let dto_atoms = spec.evaluate_stage2_match(&seq, &full_atoms, 0);
+            let dto_frame = spec.evaluate_stage2_frame(&seq, &frame, 0, 0).unwrap();
+            assert_eq!(dto_atoms, dto_frame);
+
+            // Domain sub-slice s0..e0 = 33..140 crossing multiple 25-residue anchor boundaries
+            let s0 = 33usize;
+            let e0 = 140usize;
+            let sub_seq = &seq[s0..e0];
+            let sub_atoms = frame.reconstruct_segment(&seq, s0..e0).unwrap();
+            #[expect(clippy::cast_possible_truncation, reason = "s0 == 33 fits in u16")]
+            let span_start = s0 as u16;
+            let m_sub_atoms = spec.matches_stage2_atoms(sub_seq, &sub_atoms, span_start);
+            let m_sub_frame = spec
+                .matches_stage2_frame(sub_seq, &frame, s0, span_start)
+                .unwrap();
+            assert_eq!(m_sub_atoms, m_sub_frame);
+
+            let dto_sub_atoms = spec.evaluate_stage2_match(sub_seq, &sub_atoms, span_start);
+            let dto_sub_frame = spec
+                .evaluate_stage2_frame(sub_seq, &frame, s0, span_start)
+                .unwrap();
+            assert_eq!(dto_sub_atoms, dto_sub_frame);
+        }
     }
 }

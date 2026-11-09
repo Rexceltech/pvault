@@ -771,20 +771,22 @@ impl AnchoredTorsionFrame {
                 let omega = t.omega.to_radians();
                 let (sin_psi, cos_psi) = psi.sin_cos();
 
-                // Place carbonyl oxygen O_r using dihedral(N_r, Ca_r, C_r, O_r) = psi_r + PI:
-                // sin(psi + PI) = -sin(psi), cos(psi + PI) = -cos(psi)
-                let o_pos = nerf_place_atom_with_sincos(
-                    curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi,
-                );
-
-                // Place C_beta (or virtual C_beta for Gly) using precomputed tetrahedral geometry around (N_r, C_r, Ca_r)
-                let cb_pos = if res_aa == Residue::G {
-                    curr_ca
-                } else {
-                    nerf_place_atom_with_sincos(curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos)
-                };
-
                 if res_idx >= range.start {
+                    // Place carbonyl oxygen O_r using dihedral(N_r, Ca_r, C_r, O_r) = psi_r + PI:
+                    // sin(psi + PI) = -sin(psi), cos(psi + PI) = -cos(psi)
+                    let o_pos = nerf_place_atom_with_sincos(
+                        curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi,
+                    );
+
+                    // Place C_beta (or virtual C_beta for Gly) using precomputed tetrahedral geometry around (N_r, C_r, Ca_r)
+                    let cb_pos = if res_aa == Residue::G {
+                        curr_ca
+                    } else {
+                        nerf_place_atom_with_sincos(
+                            curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos,
+                        )
+                    };
+
                     out.push(BackboneResidueAtoms {
                         n: curr_n,
                         ca: curr_ca,
@@ -832,6 +834,113 @@ impl AnchoredTorsionFrame {
         }
 
         Ok(out)
+    }
+
+    /// Reconstructs `[ca, cb]` coordinates strictly for the candidate residue positions in
+    /// `cand_flat` (0-based offsets relative to `sub_seq`, which starts at `frame_offset` in `self`),
+    /// skipping all inactive 25-residue `ANCHOR_STRIDE` blocks and halting each active block at its
+    /// highest candidate residue offset (`INV-3D-CONSTELLATION-ACTIVE-ANCHOR-BLOCKS-2`).
+    pub(crate) fn reconstruct_sparse_ca_cb_into(
+        &self,
+        sub_seq: &[Residue],
+        frame_offset: usize,
+        cand_flat: &[u16],
+        out_ca_cb: &mut [[[f32; 3]; 2]],
+    ) -> anyhow::Result<()> {
+        let total_len = self.torsions.len();
+        let sub_end = frame_offset.saturating_add(sub_seq.len());
+        if sub_end > total_len {
+            anyhow::bail!(
+                "Sub-sequence slice {frame_offset}..{sub_end} exceeds frame len {total_len}"
+            );
+        }
+        if cand_flat.len() != out_ca_cb.len() {
+            anyhow::bail!(
+                "Candidate buffer len {} != output buffer len {}",
+                cand_flat.len(),
+                out_ca_cb.len()
+            );
+        }
+        if cand_flat.is_empty() {
+            return Ok(());
+        }
+
+        let num_anchors = self.anchors.len();
+        let mut stack_masks = [0u32; 64];
+        let mut heap_masks = Vec::new();
+        let block_masks: &mut [u32] = if num_anchors <= stack_masks.len() {
+            &mut stack_masks[..num_anchors]
+        } else {
+            heap_masks.resize(num_anchors, 0u32);
+            &mut heap_masks
+        };
+
+        let mut min_b = num_anchors;
+        let mut max_b = 0usize;
+        for &rel_pos_u16 in cand_flat {
+            let rel_pos = usize::from(rel_pos_u16);
+            if rel_pos >= sub_seq.len() {
+                anyhow::bail!(
+                    "Candidate offset {rel_pos} exceeds sub_seq len {}",
+                    sub_seq.len()
+                );
+            }
+            let frame_idx = frame_offset + rel_pos;
+            let b = frame_idx / ANCHOR_STRIDE;
+            let intra = frame_idx % ANCHOR_STRIDE;
+            block_masks[b] |= 1u32 << intra;
+            min_b = min_b.min(b);
+            max_b = max_b.max(b);
+        }
+
+        let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+        let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+
+        for (b_offset, &mask) in block_masks[min_b..=max_b].iter().enumerate() {
+            if mask == 0 {
+                continue;
+            }
+            let b = min_b + b_offset;
+            let block_start = b * ANCHOR_STRIDE;
+            let max_intra = 31 - (mask.leading_zeros() as usize);
+            let block_end = (block_start + max_intra + 1).min(total_len);
+            let anchor = &self.anchors[b];
+            let (mut curr_n, mut curr_ca, mut curr_c) = (anchor.n, anchor.ca, anchor.c);
+
+            for res_idx in block_start..block_end {
+                let intra = res_idx - block_start;
+                if (mask & (1u32 << intra)) != 0 {
+                    let rel_idx = res_idx - frame_offset;
+                    let cb_pos = if sub_seq[rel_idx] == Residue::G {
+                        curr_ca
+                    } else {
+                        nerf_place_atom_with_sincos(
+                            curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos,
+                        )
+                    };
+                    for (cand_slot, &cand_pos) in out_ca_cb.iter_mut().zip(cand_flat) {
+                        if usize::from(cand_pos) == rel_idx {
+                            *cand_slot = [curr_ca, cb_pos];
+                        }
+                    }
+                }
+
+                if res_idx + 1 < block_end {
+                    let t = &self.torsions[res_idx];
+                    let (sin_psi, cos_psi) = t.psi.to_radians().sin_cos();
+                    let omega = t.omega.to_radians();
+                    (curr_n, curr_ca, curr_c) = self.propagate_next_backbone_step(
+                        res_idx,
+                        [curr_n, curr_ca, curr_c],
+                        sin_psi,
+                        cos_psi,
+                        omega,
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 
     #[inline]

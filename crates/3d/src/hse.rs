@@ -8,6 +8,7 @@
 //! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
 
 use crate::nerf::{BackboneResidueAtoms, dot, normalize, sub};
+use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 use pvault_core::KYTE_DOOLITTLE_HYDROPATHY;
 use pvault_core::types::Residue;
 use serde::{Deserialize, Serialize};
@@ -359,31 +360,111 @@ struct ResidueHseFrame {
 }
 
 #[inline]
+fn accumulate_hse_unmapped_span(frame_i: &mut ResidueHseFrame, tail_slice: &mut [ResidueHseFrame]) {
+    let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
+    for frame_j in tail_slice {
+        let d = sub(frame_j.ca, frame_i.ca);
+        let d_sq = dot(d, d);
+        if d_sq > 100.0 || d_sq <= 1e-8 {
+            continue;
+        }
+        let up_i_inc = u8::from(dot(d, frame_i.unit_dir) >= 0.0);
+        up_i = up_i.saturating_add(up_i_inc);
+        down_i = down_i.saturating_add(1 - up_i_inc);
+        let up_j_inc = u8::from(dot(d, frame_j.unit_dir) <= 0.0);
+        frame_j.up = frame_j.up.saturating_add(up_j_inc);
+        frame_j.down = frame_j.down.saturating_add(1 - up_j_inc);
+        let is_8a = u8::from(d_sq <= 64.0);
+        c8_i = c8_i.saturating_add(is_8a);
+        frame_j.c8 = frame_j.c8.saturating_add(is_8a);
+    }
+    frame_i.up = up_i;
+    frame_i.down = down_i;
+    frame_i.c8 = c8_i;
+}
+
+#[inline]
 fn accumulate_hse_and_coord_8a_unmapped(frames: &mut [ResidueHseFrame]) {
-    for i in 0..frames.len() {
+    let n = frames.len();
+    if n < CA_BLOCK_MIN_CHAIN_LEN {
+        for i in 0..n {
+            let (head, tail) = frames.split_at_mut(i + 1);
+            accumulate_hse_unmapped_span(&mut head[i], tail);
+        }
+        return;
+    }
+
+    let blocks = CaBlockAabb::from_points_with(frames, |f| f.ca);
+    for i in 0..n {
         let (head, tail) = frames.split_at_mut(i + 1);
-        let frame_i = head[i];
-        let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
-        for frame_j in tail {
-            let d = sub(frame_j.ca, frame_i.ca);
-            let d_sq = dot(d, d);
-            if d_sq > 100.0 || d_sq <= 1e-8 {
+        let frame_i = &mut head[i];
+        let start_blk = (i + 1) / CA_BLOCK_LEN;
+        for (b, blk) in blocks.iter().enumerate().skip(start_blk) {
+            if blk.min_dist_sq_to_point(frame_i.ca) > 100.0 {
                 continue;
             }
-            let up_i_inc = u8::from(dot(d, frame_i.unit_dir) >= 0.0);
-            up_i = up_i.saturating_add(up_i_inc);
-            down_i = down_i.saturating_add(1 - up_i_inc);
-            let up_j_inc = u8::from(dot(d, frame_j.unit_dir) <= 0.0);
-            frame_j.up = frame_j.up.saturating_add(up_j_inc);
-            frame_j.down = frame_j.down.saturating_add(1 - up_j_inc);
-            let is_8a = u8::from(d_sq <= 64.0);
-            c8_i = c8_i.saturating_add(is_8a);
-            frame_j.c8 = frame_j.c8.saturating_add(is_8a);
+            let j_start = (b * CA_BLOCK_LEN).max(i + 1);
+            let j_end = ((b + 1) * CA_BLOCK_LEN).min(n);
+            let rel_start = j_start - (i + 1);
+            let rel_end = j_end - (i + 1);
+            accumulate_hse_unmapped_span(frame_i, &mut tail[rel_start..rel_end]);
         }
-        head[i].up = up_i;
-        head[i].down = down_i;
-        head[i].c8 = c8_i;
     }
+}
+
+#[inline]
+fn accumulate_hse_mapped_span(
+    i: usize,
+    j_start: usize,
+    frame_i: &mut ResidueHseFrame,
+    tail_slice: &mut [ResidueHseFrame],
+    map_buf: &mut EntropyMappingBuffer,
+    moran_acc: &mut (f32, f32),
+) {
+    let (h_i, dh_i, i_mapped) = (
+        map_buf.entropies[i],
+        map_buf.entropies[i] - map_buf.mean_h,
+        map_buf.has_h[i],
+    );
+    let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
+    for (offset, frame_j) in tail_slice.iter_mut().enumerate() {
+        let j = j_start + offset;
+        let d = sub(frame_j.ca, frame_i.ca);
+        let d_sq = dot(d, d);
+        if d_sq > 100.0 || d_sq <= 1e-8 {
+            continue;
+        }
+        let up_i_inc = u8::from(dot(d, frame_i.unit_dir) >= 0.0);
+        up_i = up_i.saturating_add(up_i_inc);
+        down_i = down_i.saturating_add(1 - up_i_inc);
+        let up_j_inc = u8::from(dot(d, frame_j.unit_dir) <= 0.0);
+        frame_j.up = frame_j.up.saturating_add(up_j_inc);
+        frame_j.down = frame_j.down.saturating_add(1 - up_j_inc);
+        if d_sq <= 64.0 {
+            c8_i = c8_i.saturating_add(1);
+            frame_j.c8 = frame_j.c8.saturating_add(1);
+            let j_mapped = map_buf.has_h[j];
+            if i_mapped || j_mapped {
+                let w = (-d_sq / 36.0).exp();
+                let h_j = map_buf.entropies[j];
+                if j_mapped {
+                    map_buf.weighted_h_sum[i] += w * h_j;
+                    map_buf.weight_sum[i] += w;
+                }
+                if i_mapped {
+                    map_buf.weighted_h_sum[j] += w * h_i;
+                    map_buf.weight_sum[j] += w;
+                }
+                if i_mapped && j_mapped {
+                    moran_acc.0 += 2.0 * w * dh_i * (h_j - map_buf.mean_h);
+                    moran_acc.1 += 2.0 * w;
+                }
+            }
+        }
+    }
+    frame_i.up = up_i;
+    frame_i.down = down_i;
+    frame_i.c8 = c8_i;
 }
 
 #[inline]
@@ -392,56 +473,39 @@ fn accumulate_hse_and_coord_8a_mapped(
     map_buf: &mut EntropyMappingBuffer,
 ) -> (f32, f32) {
     let n = frames.len();
-    let (mut moran_num, mut moran_w_sum) = (0.0f32, 0.0f32);
+    let mut moran_acc = (0.0f32, 0.0f32);
+    if n < CA_BLOCK_MIN_CHAIN_LEN {
+        for i in 0..n {
+            let (head, tail) = frames.split_at_mut(i + 1);
+            accumulate_hse_mapped_span(i, i + 1, &mut head[i], tail, map_buf, &mut moran_acc);
+        }
+        return moran_acc;
+    }
+
+    let blocks = CaBlockAabb::from_points_with(frames, |f| f.ca);
     for i in 0..n {
         let (head, tail) = frames.split_at_mut(i + 1);
-        let frame_i = head[i];
-        let (h_i, dh_i, i_mapped) = (
-            map_buf.entropies[i],
-            map_buf.entropies[i] - map_buf.mean_h,
-            map_buf.has_h[i],
-        );
-        let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
-        for (offset, frame_j) in tail.iter_mut().enumerate() {
-            let j = i + 1 + offset;
-            let d = sub(frame_j.ca, frame_i.ca);
-            let d_sq = dot(d, d);
-            if d_sq > 100.0 || d_sq <= 1e-8 {
+        let frame_i = &mut head[i];
+        let start_blk = (i + 1) / CA_BLOCK_LEN;
+        for (b, blk) in blocks.iter().enumerate().skip(start_blk) {
+            if blk.min_dist_sq_to_point(frame_i.ca) > 100.0 {
                 continue;
             }
-            let up_i_inc = u8::from(dot(d, frame_i.unit_dir) >= 0.0);
-            up_i = up_i.saturating_add(up_i_inc);
-            down_i = down_i.saturating_add(1 - up_i_inc);
-            let up_j_inc = u8::from(dot(d, frame_j.unit_dir) <= 0.0);
-            frame_j.up = frame_j.up.saturating_add(up_j_inc);
-            frame_j.down = frame_j.down.saturating_add(1 - up_j_inc);
-            if d_sq <= 64.0 {
-                c8_i = c8_i.saturating_add(1);
-                frame_j.c8 = frame_j.c8.saturating_add(1);
-                let j_mapped = map_buf.has_h[j];
-                if i_mapped || j_mapped {
-                    let w = (-d_sq / 36.0).exp();
-                    let h_j = map_buf.entropies[j];
-                    if j_mapped {
-                        map_buf.weighted_h_sum[i] += w * h_j;
-                        map_buf.weight_sum[i] += w;
-                    }
-                    if i_mapped {
-                        map_buf.weighted_h_sum[j] += w * h_i;
-                        map_buf.weight_sum[j] += w;
-                    }
-                    if i_mapped && j_mapped {
-                        moran_num += 2.0 * w * dh_i * (h_j - map_buf.mean_h);
-                        moran_w_sum += 2.0 * w;
-                    }
-                }
-            }
+            let j_start = (b * CA_BLOCK_LEN).max(i + 1);
+            let j_end = ((b + 1) * CA_BLOCK_LEN).min(n);
+            let rel_start = j_start - (i + 1);
+            let rel_end = j_end - (i + 1);
+            accumulate_hse_mapped_span(
+                i,
+                j_start,
+                frame_i,
+                &mut tail[rel_start..rel_end],
+                map_buf,
+                &mut moran_acc,
+            );
         }
-        head[i].up = up_i;
-        head[i].down = down_i;
-        head[i].c8 = c8_i;
     }
-    (moran_num, moran_w_sum)
+    moran_acc
 }
 
 /// Evaluates per-residue $8.0\text{ \AA}$ contact-averaged Shannon entropy ($\bar{H}_{8\text{\AA}}$),
@@ -960,5 +1024,102 @@ mod tests {
         );
         assert!(summary.max_sap_8a > SAP_8A_PATCH_THRESHOLD);
         assert!(!summary.surface_aggregation_patches.is_empty());
+    }
+
+    #[test]
+    fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
+        for len in [0usize, 1, 15, 16, 17, 47, 48, 49, 128, 393] {
+            let seq: Vec<Residue> = (0..len).map(|i| Residue::ALL[i % 20]).collect();
+            let angles: Vec<(f32, f32, f32)> = (0..len)
+                .map(|i| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "test length <= 393 fits in f32"
+                    )]
+                    let fi = i as f32;
+                    (
+                        -1.05 + (fi * 0.03).sin() * 0.25,
+                        -0.78 + (fi * 0.03).cos() * 0.25,
+                        PI,
+                    )
+                })
+                .collect();
+            let atoms = synthesize_ideal_backbone(&seq, &angles);
+            let entropies: Vec<f32> = (0..len)
+                .map(|i| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "test length <= 393 fits in f32"
+                    )]
+                    let fi = i as f32;
+                    0.35 + (fi * 0.17).sin().abs() * 2.2
+                })
+                .collect();
+
+            // Unmapped path equivalence against full-span reference
+            let mut frames_pruned: Vec<ResidueHseFrame> = (0..len)
+                .map(|i| ResidueHseFrame {
+                    ca: atoms[i].ca,
+                    unit_dir: compute_outward_sidechain_unit_vector(&atoms, i),
+                    up: 0,
+                    down: 0,
+                    c8: 0,
+                })
+                .collect();
+            let mut frames_ref = frames_pruned.clone();
+            accumulate_hse_and_coord_8a_unmapped(&mut frames_pruned);
+            for i in 0..len {
+                let (head, tail) = frames_ref.split_at_mut(i + 1);
+                accumulate_hse_unmapped_span(&mut head[i], tail);
+            }
+            for i in 0..len {
+                assert_eq!(frames_pruned[i].up, frames_ref[i].up);
+                assert_eq!(frames_pruned[i].down, frames_ref[i].down);
+                assert_eq!(frames_pruned[i].c8, frames_ref[i].c8);
+            }
+
+            // Mapped path bit-for-bit IEEE-754 equivalence
+            let mut frames_mapped_pruned: Vec<ResidueHseFrame> = (0..len)
+                .map(|i| ResidueHseFrame {
+                    ca: atoms[i].ca,
+                    unit_dir: compute_outward_sidechain_unit_vector(&atoms, i),
+                    up: 0,
+                    down: 0,
+                    c8: 0,
+                })
+                .collect();
+            let mut frames_mapped_ref = frames_mapped_pruned.clone();
+            let mut map_pruned = init_entropy_mapping(len, Some(&entropies));
+            let mut map_ref = init_entropy_mapping(len, Some(&entropies));
+            let (m_num_p, m_w_p) =
+                accumulate_hse_and_coord_8a_mapped(&mut frames_mapped_pruned, &mut map_pruned);
+            let mut moran_ref = (0.0f32, 0.0f32);
+            for i in 0..len {
+                let (head, tail) = frames_mapped_ref.split_at_mut(i + 1);
+                accumulate_hse_mapped_span(
+                    i,
+                    i + 1,
+                    &mut head[i],
+                    tail,
+                    &mut map_ref,
+                    &mut moran_ref,
+                );
+            }
+            assert_eq!(m_num_p.to_bits(), moran_ref.0.to_bits());
+            assert_eq!(m_w_p.to_bits(), moran_ref.1.to_bits());
+            for i in 0..len {
+                assert_eq!(frames_mapped_pruned[i].up, frames_mapped_ref[i].up);
+                assert_eq!(frames_mapped_pruned[i].down, frames_mapped_ref[i].down);
+                assert_eq!(frames_mapped_pruned[i].c8, frames_mapped_ref[i].c8);
+                assert_eq!(
+                    map_pruned.weighted_h_sum[i].to_bits(),
+                    map_ref.weighted_h_sum[i].to_bits()
+                );
+                assert_eq!(
+                    map_pruned.weight_sum[i].to_bits(),
+                    map_ref.weight_sum[i].to_bits()
+                );
+            }
+        }
     }
 }

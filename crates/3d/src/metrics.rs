@@ -1,6 +1,7 @@
 //! Superposition-Free lDDT & Quaternion Kabsch / TM-Score Engine (`pvault_3d::metrics`).
 
 use crate::nerf::{BackboneResidueAtoms, dist_sq};
+use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
 
 /// Validated $C_\alpha$ inclusion radius (`[4.0, 30.0]` Å) for superposition-free lDDT (`4 bytes`).
 #[repr(transparent)]
@@ -266,6 +267,149 @@ struct ResidueLddtAccumulator {
     total_checks: u32,
 }
 
+#[inline]
+fn accumulate_ca_lddt_span(
+    ca_q_i: [f32; 3],
+    ca_t_i: [f32; 3],
+    acc_i: &mut ResidueLddtAccumulator,
+    q_slice: &[[f32; 3]],
+    t_slice: &[[f32; 3]],
+    acc_tail: &mut [ResidueLddtAccumulator],
+    (r0_sq, max_d_b_sq): (f32, f32),
+) {
+    for ((&ca_q_j, &ca_t_j), acc_j) in q_slice.iter().zip(t_slice).zip(acc_tail) {
+        let d_q_sq = dist_sq(ca_q_i, ca_q_j);
+        if d_q_sq <= r0_sq {
+            acc_i.total_checks += 4;
+            acc_j.total_checks += 4;
+
+            let d_t_sq = dist_sq(ca_t_i, ca_t_j);
+            if d_t_sq >= max_d_b_sq {
+                continue;
+            }
+            let diff = (d_q_sq.sqrt() - d_t_sq.sqrt()).abs();
+            let inc = if diff < 0.5 {
+                4
+            } else if diff < 1.0 {
+                3
+            } else if diff < 2.0 {
+                2
+            } else {
+                u32::from(diff < 4.0)
+            };
+            acc_i.preserved += inc;
+            acc_j.preserved += inc;
+        }
+    }
+}
+
+#[inline]
+fn count_unaligned_within_r0(
+    ca_q_i: [f32; 3],
+    unaligned_ca_q: &[[f32; 3]],
+    unaligned_blocks: Option<&[CaBlockAabb]>,
+    r0_sq: f32,
+) -> u32 {
+    if unaligned_ca_q.is_empty() {
+        return 0;
+    }
+    let mut checks = 0u32;
+    if let Some(blocks) = unaligned_blocks {
+        let n_unali = unaligned_ca_q.len();
+        for (b, blk) in blocks.iter().enumerate() {
+            if blk.min_dist_sq_to_point(ca_q_i) > r0_sq {
+                continue;
+            }
+            let u_start = b * CA_BLOCK_LEN;
+            let u_end = ((b + 1) * CA_BLOCK_LEN).min(n_unali);
+            for &ca_u in &unaligned_ca_q[u_start..u_end] {
+                if dist_sq(ca_q_i, ca_u) <= r0_sq {
+                    checks += 4;
+                }
+            }
+        }
+    } else {
+        for &ca_u in unaligned_ca_q {
+            if dist_sq(ca_q_i, ca_u) <= r0_sq {
+                checks += 4;
+            }
+        }
+    }
+    checks
+}
+
+fn accumulate_ca_lddt_pairs(
+    aligned_ca_q: &[[f32; 3]],
+    aligned_ca_t: &[[f32; 3]],
+    unaligned_ca_q: &[[f32; 3]],
+    radius: LddtInclusionRadius,
+) -> Vec<ResidueLddtAccumulator> {
+    let r0 = radius.get();
+    let r0_sq = r0 * r0;
+    let max_d_b = r0 + 4.0;
+    let max_d_b_sq = max_d_b * max_d_b;
+    let n_aligned = aligned_ca_q.len();
+    let mut accumulators = vec![ResidueLddtAccumulator::default(); n_aligned];
+    let unaligned_blocks =
+        (unaligned_ca_q.len() >= 32).then(|| CaBlockAabb::from_ca_slice(unaligned_ca_q));
+
+    if n_aligned < CA_BLOCK_MIN_CHAIN_LEN {
+        for a_idx in 0..n_aligned {
+            let ca_q_i = aligned_ca_q[a_idx];
+            let ca_t_i = aligned_ca_t[a_idx];
+            let (acc_head, acc_tail) = accumulators.split_at_mut(a_idx + 1);
+            let acc_i = &mut acc_head[a_idx];
+            accumulate_ca_lddt_span(
+                ca_q_i,
+                ca_t_i,
+                acc_i,
+                &aligned_ca_q[(a_idx + 1)..n_aligned],
+                &aligned_ca_t[(a_idx + 1)..n_aligned],
+                acc_tail,
+                (r0_sq, max_d_b_sq),
+            );
+            acc_i.total_checks += count_unaligned_within_r0(
+                ca_q_i,
+                unaligned_ca_q,
+                unaligned_blocks.as_deref(),
+                r0_sq,
+            );
+        }
+        return accumulators;
+    }
+
+    let aligned_blocks = CaBlockAabb::from_ca_slice(aligned_ca_q);
+    for a_idx in 0..n_aligned {
+        let ca_q_i = aligned_ca_q[a_idx];
+        let ca_t_i = aligned_ca_t[a_idx];
+        let (acc_head, acc_tail) = accumulators.split_at_mut(a_idx + 1);
+        let acc_i = &mut acc_head[a_idx];
+        let start_blk = (a_idx + 1) / CA_BLOCK_LEN;
+        for (b, blk) in aligned_blocks.iter().enumerate().skip(start_blk) {
+            if blk.min_dist_sq_to_point(ca_q_i) > r0_sq {
+                continue;
+            }
+            let b_start = (b * CA_BLOCK_LEN).max(a_idx + 1);
+            let b_end = ((b + 1) * CA_BLOCK_LEN).min(n_aligned);
+            let rel_start = b_start - (a_idx + 1);
+            let rel_end = b_end - (a_idx + 1);
+            accumulate_ca_lddt_span(
+                ca_q_i,
+                ca_t_i,
+                acc_i,
+                &aligned_ca_q[b_start..b_end],
+                &aligned_ca_t[b_start..b_end],
+                &mut acc_tail[rel_start..rel_end],
+                (r0_sq, max_d_b_sq),
+            );
+        }
+        acc_i.total_checks +=
+            count_unaligned_within_r0(ca_q_i, unaligned_ca_q, unaligned_blocks.as_deref(), r0_sq);
+    }
+
+    accumulators
+}
+
 /// Computes the superposition-free $C_\alpha$ Local Distance Difference Test (lDDT, Mariani et al. 2013)
 /// across thresholds $\{0.5, 1.0, 2.0, 4.0\}$ Å within inclusion radius `radius`, normalized across
 /// the full reference chain `a` (`l_ref = a.len()`). Any trailing unaligned reference residues
@@ -299,52 +443,9 @@ pub fn compute_ca_lddt(
         };
     }
 
-    let r0 = radius.get();
-    let r0_sq = r0 * r0;
-    let max_d_b = r0 + 4.0;
-    let max_d_b_sq = max_d_b * max_d_b;
-    let mut accumulators = vec![ResidueLddtAccumulator::default(); n_ali];
-
     let ca_a: Vec<[f32; 3]> = a.iter().map(|r| r.ca).collect();
     let ca_b: Vec<[f32; 3]> = b.iter().take(n_ali).map(|r| r.ca).collect();
-
-    for i in 0..n_ali {
-        let ca_a_i = ca_a[i];
-        let ca_b_i = ca_b[i];
-
-        for j in (i + 1)..n_ali {
-            let d_a_sq = dist_sq(ca_a_i, ca_a[j]);
-            if d_a_sq <= r0_sq {
-                accumulators[i].total_checks += 4;
-                accumulators[j].total_checks += 4;
-
-                let d_b_sq = dist_sq(ca_b_i, ca_b[j]);
-                if d_b_sq >= max_d_b_sq {
-                    continue;
-                }
-                let diff = (d_a_sq.sqrt() - d_b_sq.sqrt()).abs();
-                let inc = if diff < 0.5 {
-                    4
-                } else if diff < 1.0 {
-                    3
-                } else if diff < 2.0 {
-                    2
-                } else {
-                    u32::from(diff < 4.0)
-                };
-                accumulators[i].preserved += inc;
-                accumulators[j].preserved += inc;
-            }
-        }
-
-        // Unaligned reference partners j in n_ali..l_ref within r0 contribute to the
-        // reference denominator (total_checks += 4) with 0 preserved thresholds.
-        for &unaligned_ca in &ca_a[n_ali..l_ref] {
-            if dist_sq(ca_a_i, unaligned_ca) <= r0_sq {
-                accumulators[i].total_checks += 4;
-            }
-        }
-    }
+    let accumulators = accumulate_ca_lddt_pairs(&ca_a[..n_ali], &ca_b, &ca_a[n_ali..l_ref], radius);
 
     let mut per_residue_lddt = Vec::with_capacity(l_ref);
     let mut sum_lddt = 0.0f64;
@@ -477,49 +578,8 @@ pub fn compute_ca_lddt_normalized(
         }
     }
 
-    let r0 = radius.get();
-    let r0_sq = r0 * r0;
-    let max_d_b = r0 + 4.0;
-    let max_d_b_sq = max_d_b * max_d_b;
-    let n_aligned = aligned_ca_q.len();
-    let mut accumulators = vec![ResidueLddtAccumulator::default(); n_aligned];
-
-    for a_idx in 0..n_aligned {
-        let ca_q_i = aligned_ca_q[a_idx];
-        let ca_t_i = aligned_ca_t[a_idx];
-
-        for b_idx in (a_idx + 1)..n_aligned {
-            let d_q_sq = dist_sq(ca_q_i, aligned_ca_q[b_idx]);
-            if d_q_sq <= r0_sq {
-                accumulators[a_idx].total_checks += 4;
-                accumulators[b_idx].total_checks += 4;
-
-                let d_t_sq = dist_sq(ca_t_i, aligned_ca_t[b_idx]);
-                if d_t_sq >= max_d_b_sq {
-                    continue;
-                }
-                let diff = (d_q_sq.sqrt() - d_t_sq.sqrt()).abs();
-                let inc = if diff < 0.5 {
-                    4
-                } else if diff < 1.0 {
-                    3
-                } else if diff < 2.0 {
-                    2
-                } else {
-                    u32::from(diff < 4.0)
-                };
-                accumulators[a_idx].preserved += inc;
-                accumulators[b_idx].preserved += inc;
-            }
-        }
-
-        for &ca_u in &unaligned_ca_q {
-            if dist_sq(ca_q_i, ca_u) <= r0_sq {
-                accumulators[a_idx].total_checks += 4;
-            }
-        }
-    }
-
+    let accumulators =
+        accumulate_ca_lddt_pairs(&aligned_ca_q, &aligned_ca_t, &unaligned_ca_q, radius);
     finalize_lddt_report(l_ref, &query_to_target, &accumulators)
 }
 
@@ -1166,5 +1226,77 @@ mod tests {
             "70% intact domain should achieve TM-score >= 0.70 when locked onto Domain 1, got {}",
             report.tm_score
         );
+    }
+
+    #[test]
+    fn test_ca_lddt_block_aabb_bit_exact_equivalence() {
+        let radius = LddtInclusionRadius::default();
+        let r0_sq = radius.get() * radius.get();
+        let max_d_b_sq = (radius.get() + 4.0) * (radius.get() + 4.0);
+
+        for len in [0usize, 1, 32, 47, 48, 250, 393] {
+            let q_chain = build_synthetic_chain(len, 0);
+            let mut t_chain = build_synthetic_chain(len, 1);
+            for (idx, atom) in t_chain.iter_mut().enumerate() {
+                #[expect(clippy::cast_precision_loss, reason = "test length <= 393 fits in f32")]
+                let fidx = idx as f32;
+                atom.ca[0] += (fidx * 0.13).sin() * 0.9;
+                atom.ca[1] -= (fidx * 0.11).cos() * 0.7;
+            }
+
+            // Leave ~20% of residues unaligned (spanning > 32 residues at len = 250, 393)
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "test length <= 393 fits in u16"
+            )]
+            let aligned_pairs: Vec<(u16, u16)> = (0..len)
+                .filter(|&i| i % 5 != 3)
+                .map(|i| (i as u16, i as u16))
+                .collect();
+
+            let rep = compute_ca_lddt_normalized(&q_chain, &t_chain, &aligned_pairs, radius);
+            if len <= 1 {
+                continue;
+            }
+
+            let aligned_ca_q: Vec<[f32; 3]> = aligned_pairs
+                .iter()
+                .map(|&(qp, _)| q_chain[usize::from(qp)].ca)
+                .collect();
+            let aligned_ca_t: Vec<[f32; 3]> = aligned_pairs
+                .iter()
+                .map(|&(_, tp)| t_chain[usize::from(tp)].ca)
+                .collect();
+            let unaligned_ca_q: Vec<[f32; 3]> = (0..len)
+                .filter(|&i| i % 5 == 3)
+                .map(|i| q_chain[i].ca)
+                .collect();
+
+            let acc_pruned =
+                accumulate_ca_lddt_pairs(&aligned_ca_q, &aligned_ca_t, &unaligned_ca_q, radius);
+            let n_ali = aligned_ca_q.len();
+            let mut acc_ref = vec![ResidueLddtAccumulator::default(); n_ali];
+            for a_idx in 0..n_ali {
+                let ca_q_i = aligned_ca_q[a_idx];
+                let ca_t_i = aligned_ca_t[a_idx];
+                let (head, tail) = acc_ref.split_at_mut(a_idx + 1);
+                accumulate_ca_lddt_span(
+                    ca_q_i,
+                    ca_t_i,
+                    &mut head[a_idx],
+                    &aligned_ca_q[(a_idx + 1)..n_ali],
+                    &aligned_ca_t[(a_idx + 1)..n_ali],
+                    tail,
+                    (r0_sq, max_d_b_sq),
+                );
+                head[a_idx].total_checks +=
+                    count_unaligned_within_r0(ca_q_i, &unaligned_ca_q, None, r0_sq);
+            }
+            for i in 0..n_ali {
+                assert_eq!(acc_pruned[i].preserved, acc_ref[i].preserved);
+                assert_eq!(acc_pruned[i].total_checks, acc_ref[i].total_checks);
+            }
+            assert!(rep.global_lddt.is_finite());
+        }
     }
 }

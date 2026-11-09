@@ -254,6 +254,19 @@ fn bench_p3d(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("constellation_triad_eval_frame_393aa", |b| {
+        let fx = fixture_393aa();
+        let spec = ConstellationSpec::parse("16S-27H:2.5..12.0, 27H-43D:2.5..12.0").expect("parse");
+        b.iter(|| {
+            let s1 = spec.matches_stage1_residues(black_box(&fx.seq), 0);
+            let s2 = s1
+                && spec
+                    .matches_stage2_frame(black_box(&fx.seq), black_box(&fx.frame), 0, 0)
+                    .expect("matches_stage2_frame");
+            black_box(s2)
+        });
+    });
+
     group.finish();
 }
 

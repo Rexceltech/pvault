@@ -498,7 +498,7 @@ fn test_terminal_packed_gates_and_teddy_selectivity_gate() {
     let tm =
         PrositePattern::compile("[LIVMFW](4)-[AVIL](3)-[LIVMFW](5)-[AVIL](3)-[LIVMFW](4)").unwrap();
     assert!(
-        tm.branches()[0].teddy_anchor.is_none(),
+        !tm.branches()[0].has_teddy_anchor(),
         "unselective class anchor [AVIL]-[AVIL] must be suppressed in favor of single-pass Shift-Or"
     );
     for seq_str in [

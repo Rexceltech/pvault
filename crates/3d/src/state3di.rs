@@ -343,7 +343,9 @@ fn build_residue_descriptor(
     ])
 }
 
-const VC_BLOCK_LEN: usize = 16;
+pub(crate) const CA_BLOCK_LEN: usize = 16;
+pub(crate) const CA_BLOCK_MIN_CHAIN_LEN: usize = 48;
+const VC_BLOCK_LEN: usize = CA_BLOCK_LEN;
 
 struct VirtualCenters {
     x: Vec<f32>,
@@ -406,14 +408,85 @@ impl VirtualCenters {
     }
 }
 
+/// 16-residue 3D axis-aligned bounding box (`24 B`) for $O(L)$ construction and branchless
+/// block-level Euclidean distance pruning across `3Di`, `HSE` / Moran's $I$, and `lDDT`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct CaBlockAabb {
+    pub(crate) min_x: f32,
+    pub(crate) max_x: f32,
+    pub(crate) min_y: f32,
+    pub(crate) max_y: f32,
+    pub(crate) min_z: f32,
+    pub(crate) max_z: f32,
+}
+
+impl CaBlockAabb {
+    #[inline]
+    pub(crate) fn from_points_with<T>(
+        items: &[T],
+        mut get_xyz: impl FnMut(&T) -> [f32; 3],
+    ) -> Vec<Self> {
+        let n = items.len();
+        let num_blocks = n.div_ceil(CA_BLOCK_LEN);
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for chunk in items.chunks(CA_BLOCK_LEN) {
+            let mut min_x = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut min_y = f32::MAX;
+            let mut max_y = f32::MIN;
+            let mut min_z = f32::MAX;
+            let mut max_z = f32::MIN;
+            let mut all_finite = true;
+            for item in chunk {
+                let [vx, vy, vz] = get_xyz(item);
+                if !(vx.is_finite() && vy.is_finite() && vz.is_finite()) {
+                    all_finite = false;
+                    break;
+                }
+                min_x = min_x.min(vx);
+                max_x = max_x.max(vx);
+                min_y = min_y.min(vy);
+                max_y = max_y.max(vy);
+                min_z = min_z.min(vz);
+                max_z = max_z.max(vz);
+            }
+            if !all_finite {
+                min_x = f32::NEG_INFINITY;
+                max_x = f32::INFINITY;
+                min_y = f32::NEG_INFINITY;
+                max_y = f32::INFINITY;
+                min_z = f32::NEG_INFINITY;
+                max_z = f32::INFINITY;
+            }
+            blocks.push(Self {
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                min_z,
+                max_z,
+            });
+        }
+        blocks
+    }
+
+    #[inline]
+    pub(crate) fn from_ca_slice(points: &[[f32; 3]]) -> Vec<Self> {
+        Self::from_points_with(points, |&p| p)
+    }
+
+    #[inline]
+    pub(crate) fn min_dist_sq_to_point(&self, [px, py, pz]: [f32; 3]) -> f32 {
+        let dx = (self.min_x - px).max(px - self.max_x).max(0.0);
+        let dy = (self.min_y - py).max(py - self.max_y).max(0.0);
+        let dz = (self.min_z - pz).max(pz - self.max_z).max(0.0);
+        dx * dx + dy * dy + dz * dz
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 struct VcBlockAabb {
-    min_x: f32,
-    max_x: f32,
-    min_y: f32,
-    max_y: f32,
-    min_z: f32,
-    max_z: f32,
+    aabb: CaBlockAabb,
     max_ub_d2: f32,
 }
 
@@ -459,12 +532,14 @@ impl VcBlockAabb {
                 }
             }
             blocks.push(Self {
-                min_x,
-                max_x,
-                min_y,
-                max_y,
-                min_z,
-                max_z,
+                aabb: CaBlockAabb {
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    min_z,
+                    max_z,
+                },
                 max_ub_d2,
             });
         }
@@ -473,10 +548,7 @@ impl VcBlockAabb {
 
     #[inline]
     fn min_dist_sq_to_point(&self, px: f32, py: f32, pz: f32) -> f32 {
-        let dx = (self.min_x - px).max(px - self.max_x).max(0.0);
-        let dy = (self.min_y - py).max(py - self.max_y).max(0.0);
-        let dz = (self.min_z - pz).max(pz - self.max_z).max(0.0);
-        dx * dx + dy * dy + dz * dz
+        self.aabb.min_dist_sq_to_point([px, py, pz])
     }
 }
 
