@@ -157,8 +157,16 @@ pub enum ConstructDefect {
         query_pos: QueryPos,
         actual: Residue,
     },
-    /// Construct deleted (gapped out) the conserved centroid column.
-    Deleted,
+    /// Construct deleted (gapped out) the conserved centroid column at `junction_query_pos`
+    /// (`QueryPos(u16::MAX)` sentinel only when unattributed).
+    Deleted { junction_query_pos: QueryPos },
+}
+
+impl ConstructDefect {
+    /// Unattributed deletion sentinel (`QueryPos(u16::MAX)`).
+    pub const DELETED_UNATTRIBUTED: Self = Self::Deleted {
+        junction_query_pos: QueryPos(u16::MAX),
+    };
 }
 
 /// Ranked `(Residue, count)` entry for sequence logo stacks (`size_of::<Option<LogoResidueCount>>() == 8`

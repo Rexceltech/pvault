@@ -188,13 +188,40 @@ pub fn resolve_operon_numeric_id(accession_rank: Option<u32>, accession: &str) -
     accession_rank.map(u64::from)
 }
 
+/// Shared per-chain input descriptor consumed identically by pre-flight `audit_construct`
+/// and `ColabFold` `synthesize_paired_msa` (`INV-WAVE3-MULTIMER-LCA-EULER-6`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct MultimerChainTaxInput<'a> {
+    pub(crate) header: &'a str,
+    pub(crate) query_len: u16,
+    pub(crate) hits: &'a [TransitiveClusterHit],
+}
+
+/// Summary of species-paired ortholog rows, operon-proximal tuples, and partial-subcomplex coverage.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MultimerPairingSummary {
+    pub(crate) paired_species_count: usize,
+    pub(crate) operon_pair_count: usize,
+    pub(crate) max_subset_chains_paired: u8,
+    pub(crate) total_chains: u8,
+}
+
+/// Deduplicated sub-order (`Family..=SpeciesSubgroup`) LCA candidate sorted by `tax_id`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct NarrowCladeLcaEntry {
+    tax_id: TaxId,
+    cand: ChainTaxCandidate,
+}
+
 /// Flat 1D CSR table mapping sorted `TaxId`s for a single polypeptide chain to contiguous
-/// [`ChainTaxCandidate`] slices (`offsets[i]..offsets[i + 1]`), alongside Stage-1 `ClusterId -> SequenceDelta`
-/// alignments (`INV-MULTIMER-DELTA-REUSE-4`).
+/// [`ChainTaxCandidate`] slices (`offsets[i]..offsets[i + 1]`), alongside sorted sub-order
+/// [`NarrowCladeLcaEntry`] records and Stage-1 `ClusterId -> SequenceDelta` alignments.
 struct ChainTaxCsr {
     tax_ids: Vec<TaxId>,
     offsets: Vec<u32>,
     candidates: Vec<ChainTaxCandidate>,
+    lca_by_tax_id: Vec<NarrowCladeLcaEntry>,
+    header_seed_species: Option<TaxId>,
     cluster_deltas: HashMap<ClusterId, SequenceDelta>,
 }
 
@@ -205,13 +232,25 @@ impl ChainTaxCsr {
     )]
     fn from_pairs(
         mut pairs: Vec<(TaxId, ChainTaxCandidate)>,
+        mut lca_entries: Vec<NarrowCladeLcaEntry>,
+        header_seed_species: Option<TaxId>,
         cluster_deltas: HashMap<ClusterId, SequenceDelta>,
     ) -> Self {
+        lca_entries.sort_unstable_by(|a, b| {
+            a.tax_id
+                .cmp(&b.tax_id)
+                .then_with(|| b.cand.pct_id.cmp(&a.cand.pct_id))
+                .then_with(|| a.cand.seq_id.cmp(&b.cand.seq_id))
+        });
+        lca_entries.dedup_by_key(|e| e.tax_id);
+
         if pairs.is_empty() {
             return Self {
                 tax_ids: Vec::new(),
                 offsets: vec![0],
                 candidates: Vec::new(),
+                lca_by_tax_id: lca_entries,
+                header_seed_species,
                 cluster_deltas,
             };
         }
@@ -234,6 +273,8 @@ impl ChainTaxCsr {
             tax_ids,
             offsets,
             candidates,
+            lca_by_tax_id: lca_entries,
+            header_seed_species,
             cluster_deltas,
         }
     }
@@ -418,8 +459,8 @@ pub(super) fn synthesize_paired_msa_impl<S: VaultStorage>(
     // Stage 1: For each chain, gather pre-decode candidates into a flat 1D CSR grouped by TaxId.
     let per_chain_tax_csr = build_per_chain_tax_csrs(reader, &view, meta_index, query);
 
-    // Stage 2: Intersect TaxIds present in all M chains via monotonic CSR cursors and pick winning + ambiguous tuples.
-    let (mut winning, mut ambiguous) = intersect_species_paralog_tuples(
+    // Stage 2: Intersect TaxIds present in all M chains via monotonic CSR cursors + sub-order LCA climb.
+    let (mut winning, mut ambiguous, _max_subset) = intersect_species_paralog_tuples(
         &per_chain_tax_csr,
         meta_index,
         chains.len(),
@@ -490,25 +531,201 @@ fn build_per_chain_tax_csrs<S: VaultStorage>(
             },
         );
         hits.truncate(usize::from(query.max_clusters_per_chain.get()));
-        per_chain_tax_csr.push(build_chain_tax_csr_from_hits(view, meta_index, &hits, true));
+        let query_len = u16::try_from(chain.residues.len()).unwrap_or(u16::MAX);
+        per_chain_tax_csr.push(build_chain_tax_csr_from_input(
+            view,
+            meta_index,
+            MultimerChainTaxInput {
+                header: chain.header,
+                query_len,
+                hits: &hits,
+            },
+            true,
+        ));
     }
     per_chain_tax_csr
 }
 
-fn build_chain_tax_csr_from_hits(
+#[inline]
+fn parse_kv_u32_tax_token(tok: &str) -> Option<TaxId> {
+    let rest = if tok.len() > 3 && tok[..3].eq_ignore_ascii_case("OX=") {
+        &tok[3..]
+    } else if tok.len() > 6 && tok[..6].eq_ignore_ascii_case("TaxID=") {
+        &tok[6..]
+    } else {
+        return None;
+    };
+    let digits_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    rest[..digits_end].parse::<u32>().ok().and_then(TaxId::new)
+}
+
+fn extract_header_seed_species(
+    header: &str,
+    pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+) -> Option<TaxId> {
+    let clean = header.trim().trim_start_matches('>').trim_start();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut raw_tid: Option<TaxId> = None;
+    for tok in clean.split_whitespace() {
+        if let Some(tid) = parse_kv_u32_tax_token(tok) {
+            raw_tid = Some(tid);
+            break;
+        }
+    }
+    if raw_tid.is_none()
+        && let Some(first_tok) = clean.split_whitespace().next()
+    {
+        let entry_tok = first_tok
+            .rsplit_once('|')
+            .map_or(first_tok, |(_, tail)| tail);
+        raw_tid = pvault_storage::metadata::extract_uniprot_mnemonic_tax_id(entry_tok);
+    }
+    let tid = raw_tid?;
+    if tid.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE {
+        return None;
+    }
+    match pvtax {
+        Some(tax) => tax.normalize_to_species(tid),
+        None => Some(tid),
+    }
+}
+
+#[inline]
+fn is_sub_order_lca_tax_id(pvtax: &pvault_storage::taxonomy::TaxPvtaxView, raw_tid: TaxId) -> bool {
+    use pvault_storage::taxonomy::TaxRankKind;
+
+    if raw_tid.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE {
+        return false;
+    }
+    let mut cur = Some(raw_tid);
+    for _ in 0..16 {
+        let Some(tid) = cur else {
+            return false;
+        };
+        let Some(node) = pvtax.resolve_tax_id(tid) else {
+            return false;
+        };
+        match node.rank {
+            Some(r) if (r as u8) < (TaxRankKind::Family as u8) => return false,
+            Some(r)
+                if (r as u8) >= (TaxRankKind::Family as u8)
+                    && (r as u8) <= (TaxRankKind::SpeciesSubgroup as u8) =>
+            {
+                return true;
+            }
+            Some(r)
+                if (r as u8) >= (TaxRankKind::Species as u8)
+                    && (r as u8) <= (TaxRankKind::Varietas as u8) =>
+            {
+                return false;
+            }
+            _ => {
+                cur = node.parent_tax_id;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn lookup_lca_ancestor_candidate<'a>(
+    csr: &'a ChainTaxCsr,
+    pvtax: &pvault_storage::taxonomy::TaxPvtaxView,
+    species_tid: TaxId,
+) -> Option<&'a [ChainTaxCandidate]> {
+    use pvault_storage::taxonomy::TaxRankKind;
+
+    if csr.lca_by_tax_id.is_empty()
+        || species_tid.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
+    {
+        return None;
+    }
+    let mut cur = pvtax.resolve_tax_id(species_tid)?.parent_tax_id;
+    for _ in 0..16 {
+        let tid = cur?;
+        let node = pvtax.resolve_tax_id(tid)?;
+        if let Some(r) = node.rank
+            && (r as u8) < (TaxRankKind::Family as u8)
+        {
+            return None;
+        }
+        if let Ok(idx) = csr.lca_by_tax_id.binary_search_by_key(&tid, |e| e.tax_id) {
+            return Some(core::slice::from_ref(&csr.lca_by_tax_id[idx].cand));
+        }
+        if node.rank == Some(TaxRankKind::Family) {
+            return None;
+        }
+        cur = node.parent_tax_id;
+    }
+    None
+}
+
+#[derive(Copy, Clone)]
+enum ClassifiedMemberTaxon {
+    Species(TaxId),
+    NarrowCladeLca(TaxId),
+    Excluded,
+}
+
+#[inline]
+fn classify_member_taxon(
+    meta_index: &pvault_storage::metadata::MetadataIndex,
+    pvtax: Option<&pvault_storage::taxonomy::TaxPvtaxView>,
+    seq_id: SeqId,
+) -> ClassifiedMemberTaxon {
+    let Some(tid) = meta_index.species_tax_id_for_seq(seq_id) else {
+        return ClassifiedMemberTaxon::Excluded;
+    };
+    let Some(tax) = pvtax else {
+        return ClassifiedMemberTaxon::Species(tid);
+    };
+    if tid.get() >= pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE {
+        return ClassifiedMemberTaxon::Species(tid);
+    }
+    if let Some(sp_tid) = tax.normalize_to_species(tid) {
+        return ClassifiedMemberTaxon::Species(sp_tid);
+    }
+    if tax.resolve_node_idx(tid).is_none() {
+        return ClassifiedMemberTaxon::Species(tid);
+    }
+    if is_sub_order_lca_tax_id(tax, tid) {
+        ClassifiedMemberTaxon::NarrowCladeLca(tid)
+    } else {
+        ClassifiedMemberTaxon::Excluded
+    }
+}
+
+fn build_chain_tax_csr_from_input(
     view: &pvault_storage::format::PinnedIndexView<'_>,
     meta_index: &pvault_storage::metadata::MetadataIndex,
-    hits: &[TransitiveClusterHit],
+    input: MultimerChainTaxInput<'_>,
     include_deltas: bool,
 ) -> ChainTaxCsr {
+    let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
+    let header_seed_species = if input.hits.is_empty() {
+        None
+    } else {
+        extract_header_seed_species(input.header, pvtax)
+    };
     let mut cluster_deltas: HashMap<ClusterId, SequenceDelta> = if include_deltas {
-        HashMap::with_capacity(hits.len())
+        HashMap::with_capacity(input.hits.len())
     } else {
         HashMap::new()
     };
     let mut pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
     let mut fallback_pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
-    for hit in hits {
+    let mut lca_entries: Vec<NarrowCladeLcaEntry> = Vec::new();
+    let mut fallback_lca_entries: Vec<NarrowCladeLcaEntry> = Vec::new();
+
+    for hit in input.hits {
         if include_deltas {
             cluster_deltas
                 .entry(hit.cluster_id)
@@ -521,9 +738,6 @@ fn build_chain_tax_csr_from_hits(
         let hit_qcov = u16::from(hit.cov_query.max(1));
         for raw_id in meta.seq_id_range() {
             let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            let Some(tax_id) = meta_index.species_tax_id_for_seq(seq_id) else {
                 continue;
             };
             let Some(entry) = view.seq_entry(seq_id) else {
@@ -540,6 +754,19 @@ fn build_chain_tax_csr_from_hits(
             let composite_qid =
                 u8::try_from(((hit_qid * mem_id) / 100).clamp(1, 100)).unwrap_or(100);
             let composite_qcov = u8::try_from(((hit_qcov * mem_cov) / 100).min(100)).unwrap_or(100);
+            let aligned_domain_residues =
+                ((u32::from(input.query_len) * u32::from(hit_qcov)) / 100 * u32::from(mem_cov))
+                    / 100;
+            let is_primary =
+                composite_qcov >= 50 || (aligned_domain_residues >= 35 && composite_qid >= 35);
+            let is_fallback = !is_primary && composite_qcov >= 25;
+            if !is_primary && !is_fallback {
+                continue;
+            }
+            let taxon_kind = classify_member_taxon(meta_index, pvtax, seq_id);
+            if matches!(taxon_kind, ClassifiedMemberTaxon::Excluded) {
+                continue;
+            }
             let acc_rank = u64::from(meta_index.accession_rank(seq_id).unwrap_or(raw_id));
             let cand = ChainTaxCandidate {
                 seq_id,
@@ -547,17 +774,32 @@ fn build_chain_tax_csr_from_hits(
                 pct_id: composite_qid,
                 acc_rank,
             };
-            if composite_qcov >= 50 {
-                pairs.push((tax_id, cand));
-            } else if composite_qcov >= 25 {
-                fallback_pairs.push((tax_id, cand));
+            match (taxon_kind, is_primary) {
+                (ClassifiedMemberTaxon::Species(sp_tid), true) => pairs.push((sp_tid, cand)),
+                (ClassifiedMemberTaxon::Species(sp_tid), false) => {
+                    fallback_pairs.push((sp_tid, cand));
+                }
+                (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), true) => {
+                    lca_entries.push(NarrowCladeLcaEntry {
+                        tax_id: lca_tid,
+                        cand,
+                    });
+                }
+                (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), false) => {
+                    fallback_lca_entries.push(NarrowCladeLcaEntry {
+                        tax_id: lca_tid,
+                        cand,
+                    });
+                }
+                (ClassifiedMemberTaxon::Excluded, _) => {}
             }
         }
     }
-    if pairs.len() < 32 && !fallback_pairs.is_empty() {
+    if pairs.len() + lca_entries.len() < 32 {
         pairs.extend(fallback_pairs);
+        lca_entries.extend(fallback_lca_entries);
     }
-    ChainTaxCsr::from_pairs(pairs, cluster_deltas)
+    ChainTaxCsr::from_pairs(pairs, lca_entries, header_seed_species, cluster_deltas)
 }
 
 #[inline]
@@ -569,28 +811,42 @@ fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate]) -> bool {
         })
 }
 
-/// Computes `(paired_species_count, operon_pair_count)` directly from pre-searched per-chain
-/// [`TransitiveClusterHit`] slices in Section 4 (`MetadataIndex`) without touching Section 5
-/// rANS blocks or allocating `.a3m` strings (`INV-AUDIT-FAST-PREFLIGHT-1`).
+/// Computes [`MultimerPairingSummary`] directly from pre-searched per-chain
+/// [`MultimerChainTaxInput`] slices in Section 4 (`MetadataIndex`) without touching Section 5
+/// rANS blocks or allocating `.a3m` strings (`INV-AUDIT-FAST-PREFLIGHT-1`, `INV-WAVE3-MULTIMER-LCA-EULER-6`).
 pub(crate) fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
     reader: &VaultReader<S>,
-    per_chain_hits: &[&[TransitiveClusterHit]],
+    per_chain_inputs: &[MultimerChainTaxInput<'_>],
     strategy: ParalogPairingStrategy,
-) -> (usize, usize) {
-    let num_chains = per_chain_hits.len();
+) -> MultimerPairingSummary {
+    let num_chains = per_chain_inputs.len();
+    let total_chains = u8::try_from(num_chains).unwrap_or(u8::MAX);
     if !(2..=MAX_COLABFOLD_CHAINS).contains(&num_chains) {
-        return (0, 0);
+        return MultimerPairingSummary {
+            total_chains,
+            ..MultimerPairingSummary::default()
+        };
     }
     let view = reader.index_view();
     let meta_index = reader.metadata();
     let mut per_chain_tax_csr = Vec::with_capacity(num_chains);
-    for hits in per_chain_hits {
-        let capped = &hits[..hits.len().min(usize::from(DEFAULT_MAX_CLUSTERS.get()))];
-        per_chain_tax_csr.push(build_chain_tax_csr_from_hits(
-            &view, meta_index, capped, false,
+    for input in per_chain_inputs {
+        let capped = &input.hits[..input
+            .hits
+            .len()
+            .min(usize::from(DEFAULT_MAX_CLUSTERS.get()))];
+        per_chain_tax_csr.push(build_chain_tax_csr_from_input(
+            &view,
+            meta_index,
+            MultimerChainTaxInput {
+                header: input.header,
+                query_len: input.query_len,
+                hits: capped,
+            },
+            false,
         ));
     }
-    let (winning, ambiguous) =
+    let (winning, ambiguous, max_subset_chains_paired) =
         intersect_species_paralog_tuples(&per_chain_tax_csr, meta_index, num_chains, strategy);
     let cap = MAX_COLABFOLD_MSA_ROWS as usize;
     let paired_species_count = (winning.species.len() + ambiguous.species.len()).min(cap);
@@ -610,7 +866,29 @@ pub(crate) fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
             operon_pair_count += 1;
         }
     }
-    (paired_species_count, operon_pair_count)
+    MultimerPairingSummary {
+        paired_species_count,
+        operon_pair_count,
+        max_subset_chains_paired,
+        total_chains,
+    }
+}
+
+fn collect_candidate_species_union(per_chain_tax_csr: &[ChainTaxCsr]) -> Vec<TaxId> {
+    let total_cap: usize = per_chain_tax_csr
+        .iter()
+        .map(|csr| csr.tax_ids.len() + usize::from(csr.header_seed_species.is_some()))
+        .sum();
+    let mut out = Vec::with_capacity(total_cap);
+    for csr in per_chain_tax_csr {
+        out.extend_from_slice(&csr.tax_ids);
+        if let Some(seed) = csr.header_seed_species {
+            out.push(seed);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn intersect_species_paralog_tuples(
@@ -618,29 +896,35 @@ fn intersect_species_paralog_tuples(
     meta_index: &pvault_storage::metadata::MetadataIndex,
     num_chains: usize,
     strategy: ParalogPairingStrategy,
-) -> (WinningParalogSet, AmbiguousSpeciesCsr) {
+) -> (WinningParalogSet, AmbiguousSpeciesCsr, u8) {
     let mut winning = WinningParalogSet::new(num_chains);
     let mut ambiguous = AmbiguousSpeciesCsr::new(num_chains);
-    let Some((first_csr, rest_csrs)) = per_chain_tax_csr.split_first() else {
-        return (winning, ambiguous);
-    };
+    if per_chain_tax_csr.is_empty() || num_chains == 0 {
+        return (winning, ambiguous, 0);
+    }
+    let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
+    let candidate_species = collect_candidate_species_union(per_chain_tax_csr);
     let mut cursors = [0usize; MAX_COLABFOLD_CHAINS];
     let mut chain_lists: [&[ChainTaxCandidate]; MAX_COLABFOLD_CHAINS] = [&[]; MAX_COLABFOLD_CHAINS];
     let mut resolved_vecs: [Vec<ChainTaxCandidate>; MAX_COLABFOLD_CHAINS] =
         core::array::from_fn(|_| Vec::new());
+    let mut raw_max_subset = 0usize;
 
-    for (first_idx, &tax_id) in first_csr.tax_ids.iter().enumerate() {
-        chain_lists[0] = first_csr.candidates_at(first_idx);
-        let mut all_present = true;
-        for (r_idx, rest_csr) in rest_csrs.iter().enumerate() {
-            if let Some(cands) = rest_csr.lookup_from(tax_id, &mut cursors[r_idx]) {
-                chain_lists[r_idx + 1] = cands;
-            } else {
-                all_present = false;
+    for &tax_id in &candidate_species {
+        let mut present_chains = 0usize;
+        for (c_idx, csr) in per_chain_tax_csr.iter().enumerate().take(num_chains) {
+            let found = csr
+                .lookup_from(tax_id, &mut cursors[c_idx])
+                .or_else(|| pvtax.and_then(|tax| lookup_lca_ancestor_candidate(csr, tax, tax_id)));
+            if let Some(cands) = found {
+                chain_lists[c_idx] = cands;
+                present_chains += 1;
+            } else if present_chains + (num_chains - 1 - c_idx) <= raw_max_subset {
                 break;
             }
         }
-        if !all_present {
+        raw_max_subset = raw_max_subset.max(present_chains);
+        if present_chains < num_chains {
             continue;
         }
         for c_idx in 0..num_chains {
@@ -669,7 +953,12 @@ fn intersect_species_paralog_tuples(
             &mut ambiguous,
         );
     }
-    (winning, ambiguous)
+    let max_subset = if raw_max_subset >= 2 {
+        u8::try_from(raw_max_subset).unwrap_or(u8::MAX)
+    } else {
+        0
+    };
+    (winning, ambiguous, max_subset)
 }
 
 type CachedClusterMap = HashMap<(usize, ClusterId), (CentroidProfile, SequenceDelta, Bytes)>;
@@ -1196,10 +1485,11 @@ fn build_multimer_padded_query_rows(
         }
         padded.resize(total_len, b'-');
         debug_assert_eq!(padded.len(), prefix_pad + len + suffix_pad);
-        let hdr = if chain.header.is_empty() {
+        let first_token = chain.header.split_whitespace().next().unwrap_or("");
+        let hdr = if first_token.is_empty() {
             format!("{}", 101 + idx)
         } else {
-            chain.header.to_owned()
+            first_token.to_owned()
         };
         rows.push((hdr, padded));
         prefix_pad += len;

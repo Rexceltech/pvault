@@ -265,7 +265,7 @@ pub fn encode_viewport_tile_binary(tile: &WireViewportTile) -> Vec<u8> {
     for v in &tile.construct_violations {
         let (query_pos_or_max, actual_residue_or_max) = match v.defect {
             ConstructDefect::Substituted { query_pos, actual } => (query_pos.0, actual.as_u8()),
-            ConstructDefect::Deleted => (u16::MAX, u8::MAX),
+            ConstructDefect::Deleted { junction_query_pos } => (junction_query_pos.0, u8::MAX),
         };
         violations_pod.push(BinaryViolationRecord {
             shannon_entropy_bits: v.shannon_entropy_bits,
@@ -344,8 +344,10 @@ pub fn decode_viewport_tile_binary(bytes: &[u8]) -> anyhow::Result<WireViewportT
         let pod: BinaryViolationRecord = bytemuck::pod_read_unaligned(v_slice);
         let conserved_residue = Residue::from_u8(pod.conserved_residue)
             .ok_or_else(|| anyhow::anyhow!("Invalid conserved_residue in violation"))?;
-        let defect = if pod.query_pos_or_max == u16::MAX || pod.actual_residue_or_max == u8::MAX {
-            ConstructDefect::Deleted
+        let defect = if pod.actual_residue_or_max == u8::MAX || pod.query_pos_or_max == u16::MAX {
+            ConstructDefect::Deleted {
+                junction_query_pos: QueryPos(pod.query_pos_or_max),
+            }
         } else {
             let actual = Residue::from_u8(pod.actual_residue_or_max)
                 .ok_or_else(|| anyhow::anyhow!("Invalid actual_residue in violation"))?;

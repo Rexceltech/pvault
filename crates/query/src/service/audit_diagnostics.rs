@@ -784,7 +784,7 @@ fn append_chain_chemical_degradation_diagnostics(
         let (sev, code, target_pos) = if let Some(rapid) = rapid_site {
             (
                 ConstructDiagnosticSeverity::Warning,
-                "DEAMIDATION_RAPID_HALF_LIFE_ERROR",
+                "DEAMIDATION_RAPID_HALF_LIFE_WARN",
                 rapid.pos_1based,
             )
         } else {
@@ -1064,13 +1064,21 @@ fn append_chain_3d_surface_diagnostics(
     }
     append_chain_3d_electrostatic_diagnostics(chain, surf, out);
     if !any_cys_or_ss_warn && !sap_warn && !surf.high_viscosity_dipole_risk {
+        let metal_note = if surf.metal_coordinated_cysteines_count > 0 {
+            format!(
+                ", {} metal-coordinated Cys",
+                surf.metal_coordinated_cysteines_count
+            )
+        } else {
+            String::new()
+        };
         out.push(make_chain_pass_diagnostic(
             chain,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
             None,
             "SURFACE_3D_AND_CYS_PASS",
             format!(
-                "3D surface, dipole ({:.1} D), and cysteine redox check passed (max SAP-8Å = {:.2} < 1.25, 0 exposed free Cys, {} disulfide pair(s)).",
+                "3D surface, dipole ({:.1} D), and cysteine redox check passed (max SAP-8Å = {:.2} < 1.25, 0 exposed free Cys, {} disulfide pair(s){metal_note}).",
                 surf.dipole_moment_debye,
                 surf.max_sap_8a,
                 surf.disulfide_pairs.len()

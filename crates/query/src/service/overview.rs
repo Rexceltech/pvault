@@ -547,6 +547,10 @@ impl<S: VaultStorage> VaultService<S> {
                 quaternary_interface_mask: Some(&cc_mask),
                 construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
                 atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+                metal_coordinated_construct_positions: surf_ctx
+                    .surface_audit
+                    .as_ref()
+                    .map(|s| s.metal_coordinated_residues.as_slice()),
                 intent: spec.intent,
             },
             (spec.max_mutations, spec.max_patches),
@@ -602,6 +606,10 @@ impl<S: VaultStorage> VaultService<S> {
                             quaternary_interface_mask: Some(&cc_mask),
                             construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
                             atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+                            metal_coordinated_construct_positions: surf_ctx
+                                .surface_audit
+                                .as_ref()
+                                .map(|s| s.metal_coordinated_residues.as_slice()),
                             intent: req.intent,
                         },
                         (max_mutations, max_patches),
@@ -638,14 +646,20 @@ impl<S: VaultStorage> VaultService<S> {
         let active_3d_residues = p3d_ctx.active_3d_residues();
         let atoms0 = &p3d_ctx.atoms0;
         let fallback_surf;
-        let (hse_sap_slice, proj_opt, construct_topo_opt, atom_topo_opt) =
+        let (hse_sap_slice, proj_opt, construct_topo_opt, atom_topo_opt, metal_pos_opt) =
             if let (Some(cached), Some(proj), Some(c_topo), Some(a_topo)) = (
                 ctx_3d.cached_active_hse,
                 ctx_3d.projection,
                 ctx_3d.construct_topology_exclude_mask,
                 ctx_3d.atom_topology_exclude_mask,
             ) {
-                (cached, Some(proj), Some(c_topo), Some(a_topo))
+                (
+                    cached,
+                    Some(proj),
+                    Some(c_topo),
+                    Some(a_topo),
+                    ctx_3d.metal_coordinated_construct_positions,
+                )
             } else {
                 fallback_surf = Self::compute_chain_3d_surface_and_contacts(
                     Some(p3d_ctx),
@@ -658,6 +672,10 @@ impl<S: VaultStorage> VaultService<S> {
                     fallback_surf.projection.as_ref(),
                     Some(fallback_surf.construct_topo_mask.as_slice()),
                     Some(fallback_surf.atom_topo_mask.as_slice()),
+                    fallback_surf
+                        .surface_audit
+                        .as_ref()
+                        .map(|s| s.metal_coordinated_residues.as_slice()),
                 )
             };
         let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
@@ -670,6 +688,7 @@ impl<S: VaultStorage> VaultService<S> {
             quaternary_interface_mask: ctx_3d.quaternary_interface_mask,
             construct_topology_exclude_mask: construct_topo_opt,
             atom_topology_exclude_mask: atom_topo_opt,
+            metal_coordinated_construct_positions: metal_pos_opt,
         });
 
         let mut pross_rescue_mutations =
@@ -871,12 +890,19 @@ impl AtomConstructProjection {
         construct_residues: &[Residue],
     ) -> ChainSurfaceAuditDto {
         if self.is_identity {
+            let (metal_coordinated_residues, metal_coordinated_cysteines_count) =
+                normalize_projected_metal_residues(
+                    s.metal_coordinated_residues,
+                    construct_residues,
+                );
             return ChainSurfaceAuditDto {
                 max_sap_8a: s.max_sap_8a,
                 surface_aggregation_patches: s.surface_aggregation_patches,
                 disulfide_pairs: s.disulfide_pairs,
                 exposed_free_cysteines: s.exposed_free_cysteines,
                 buried_free_cysteines_count: s.buried_free_cysteines_count,
+                metal_coordinated_cysteines_count,
+                metal_coordinated_residues,
                 electrostatic_patches: s.electrostatic_patches,
                 dipole_moment_debye: s.dipole_moment_debye,
                 dipole_per_100aa: s.dipole_per_100aa,
@@ -937,12 +963,21 @@ impl AtomConstructProjection {
                 Some(e)
             })
             .collect();
+        let mapped_metal: Vec<u16> = s
+            .metal_coordinated_residues
+            .into_iter()
+            .filter_map(|pos_1based| map_pos(pos_1based).map(|q_idx| (q_idx + 1) as u16))
+            .collect();
+        let (metal_coordinated_residues, metal_coordinated_cysteines_count) =
+            normalize_projected_metal_residues(mapped_metal, construct_residues);
         ChainSurfaceAuditDto {
             max_sap_8a: s.max_sap_8a,
             surface_aggregation_patches,
             disulfide_pairs,
             exposed_free_cysteines,
             buried_free_cysteines_count: s.buried_free_cysteines_count,
+            metal_coordinated_cysteines_count,
+            metal_coordinated_residues,
             electrostatic_patches,
             dipole_moment_debye: s.dipole_moment_debye,
             dipole_per_100aa: s.dipole_per_100aa,
@@ -951,6 +986,40 @@ impl AtomConstructProjection {
             protected_interface_residues_count: s.protected_interface_residues_count,
         }
     }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "1-based construct coordinates are bounded to <= u16::MAX"
+)]
+fn normalize_projected_metal_residues(
+    raw_positions: Vec<u16>,
+    construct_residues: &[Residue],
+) -> (Vec<u16>, u16) {
+    let mut metal_coordinated_residues: Vec<u16> = raw_positions
+        .into_iter()
+        .filter(|&pos_1based| {
+            pos_1based
+                .checked_sub(1)
+                .and_then(|idx| construct_residues.get(usize::from(idx)))
+                .is_some_and(|&r| matches!(r, Residue::C | Residue::H))
+        })
+        .collect();
+    metal_coordinated_residues.sort_unstable();
+    metal_coordinated_residues.dedup();
+    let metal_coordinated_cysteines_count = metal_coordinated_residues
+        .iter()
+        .filter(|&&pos_1based| {
+            pos_1based
+                .checked_sub(1)
+                .and_then(|idx| construct_residues.get(usize::from(idx)))
+                == Some(&Residue::C)
+        })
+        .count() as u16;
+    (
+        metal_coordinated_residues,
+        metal_coordinated_cysteines_count,
+    )
 }
 
 #[inline]
@@ -969,6 +1038,7 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
     pub(crate) construct_topology_exclude_mask: Option<&'a [bool]>,
     pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
+    pub(crate) metal_coordinated_construct_positions: Option<&'a [u16]>,
     pub(crate) intent: ConstructCompartmentIntent,
 }
 
@@ -982,6 +1052,7 @@ pub(crate) struct AtomEvolutionaryPriorInput<'a> {
     pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
     pub(crate) construct_topology_exclude_mask: Option<&'a [bool]>,
     pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
+    pub(crate) metal_coordinated_construct_positions: Option<&'a [u16]>,
 }
 
 /// Empirical `State3Di-v2` 20-state surface amino-acid preference distribution (`[state_3di][aa_idx]`,
@@ -1110,6 +1181,36 @@ fn build_q_to_clean_c_col(
     out
 }
 
+fn is_atom_site_protected(
+    input: &AtomEvolutionaryPriorInput<'_>,
+    col_stat: &crate::reader::ColumnConservationStats,
+    atom_idx: usize,
+    q_idx: usize,
+    construct_pos_1based: u16,
+) -> bool {
+    let in_cofactor = input
+        .resolved_3d
+        .cofactor_contact_positions
+        .binary_search(&u16::try_from(atom_idx).unwrap_or(u16::MAX))
+        .is_ok();
+    let in_interface = input
+        .quaternary_interface_mask
+        .and_then(|m| m.get(q_idx).copied())
+        .unwrap_or(false);
+    let in_topo_excluded = input
+        .construct_topology_exclude_mask
+        .and_then(|m| m.get(q_idx).copied())
+        .unwrap_or(false)
+        || input
+            .atom_topology_exclude_mask
+            .and_then(|m| m.get(atom_idx).copied())
+            .unwrap_or(false);
+    let in_metal = input
+        .metal_coordinated_construct_positions
+        .is_some_and(|positions| positions.binary_search(&construct_pos_1based).is_ok());
+    col_stat.is_ultraconserved() || in_cofactor || in_interface || in_topo_excluded || in_metal
+}
+
 pub(crate) fn build_atom_evolutionary_priors_with_input(
     input: &AtomEvolutionaryPriorInput<'_>,
 ) -> Vec<ResidueEvolutionaryPrior> {
@@ -1153,24 +1254,8 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
             && let Ok(construct_pos_1based) = u16::try_from(q_idx + 1)
         {
             let col_stat = &clade_profile.columns[c_col];
-            let in_cofactor = resolved_3d
-                .cofactor_contact_positions
-                .binary_search(&u16::try_from(atom_idx).unwrap_or(u16::MAX))
-                .is_ok();
-            let in_interface = input
-                .quaternary_interface_mask
-                .and_then(|m| m.get(q_idx).copied())
-                .unwrap_or(false);
-            let in_topo_excluded = input
-                .construct_topology_exclude_mask
-                .and_then(|m| m.get(q_idx).copied())
-                .unwrap_or(false)
-                || input
-                    .atom_topology_exclude_mask
-                    .and_then(|m| m.get(atom_idx).copied())
-                    .unwrap_or(false);
             let is_protected_site =
-                col_stat.is_ultraconserved() || in_cofactor || in_interface || in_topo_excluded;
+                is_atom_site_protected(input, col_stat, atom_idx, q_idx, construct_pos_1based);
             let s3di_idx = states_3di_slice
                 .and_then(|s| s.get(atom_idx))
                 .map(|st| usize::from(st.as_u8()).min(19));

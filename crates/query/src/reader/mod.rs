@@ -55,8 +55,9 @@ pub use tree::{
     sanitize_newick_label,
 };
 pub use viewport::{
-    ConstructViolation, PinnedQuerySpanMeta, VaultViewportExt, ViewportMsaRow, ViewportMsaTile,
-    ViewportQuery,
+    AlignedDomainEnvelope, ConstructDomainEvaluation, ConstructViolation,
+    ConstructViolationEvalSpec, PinnedQuerySpanMeta, VaultViewportExt, ViewportMsaRow,
+    ViewportMsaTile, ViewportQuery, evaluate_construct_domain_violations,
 };
 
 use crate::colabfold::VaultColabFoldExt;

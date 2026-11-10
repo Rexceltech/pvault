@@ -723,11 +723,27 @@ pub(crate) fn split_fasta_header_tokens(raw_header_line: &str) -> (&str, &str) {
 }
 
 /// Resolves `TaxId` from a split `(accession, description)` pair.
+///
+/// For `UniRef*` cluster headers whose `Tax=<Name>` field is a single-token above-species
+/// clade monomial (e.g. `Tax=Arabidopsis TaxID=3701 RepID=KINB3_ARATH`), prefers the
+/// representative sequence's canonical `UniProt` mnemonic species `TaxId` strictly below
+/// [`pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE`] (`INV-WAVE3-MULTIMER-LCA-EULER-6`).
 #[inline]
 #[must_use]
 pub(crate) fn resolve_header_tax_id(accession: &str, description: &str) -> Option<TaxId> {
-    extract_tax_id(description)
-        .or_else(|| extract_tax_id(accession))
+    if let Some(header_tax_id) = extract_tax_id(description) {
+        if is_uniref_accession(accession)
+            && has_monomial_uniref_tax_name(description)
+            && let Some(rep_tax_id) = extract_repid_mnemonic_tax_id(description)
+            && rep_tax_id.get() < pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
+            && rep_tax_id != header_tax_id
+        {
+            return Some(rep_tax_id);
+        }
+        return Some(header_tax_id);
+    }
+
+    extract_tax_id(accession)
         .or_else(|| extract_repid_mnemonic_tax_id(description))
         .or_else(|| extract_pipe_or_direct_mnemonic_tax_id(accession))
         .or_else(|| {
@@ -736,6 +752,52 @@ pub(crate) fn resolve_header_tax_id(accession: &str, description: &str) -> Optio
                     .and_then(|e| e.tax_id)
             })
         })
+}
+
+#[inline]
+fn is_uniref_accession(accession: &str) -> bool {
+    accession
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UniRef"))
+}
+
+#[inline]
+fn is_uniref_kv_token(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Returns `true` iff `description` contains a `Tax=<Name>` field whose `<Name>` is a single
+/// whitespace-free monomial token (such as a genus/family/superkingdom LCA like `Tax=Arabidopsis`).
+fn has_monomial_uniref_tax_name(description: &str) -> bool {
+    let bytes = description.as_bytes();
+    if bytes.len() < 5 {
+        return false;
+    }
+    let mut i = 3usize;
+    while let Some(rel) = memchr::memchr(b'=', &bytes[i..]) {
+        let pos = i + rel;
+        let starts_at_field = pos == 3 || bytes[pos - 4].is_ascii_whitespace();
+        if starts_at_field && &bytes[pos - 3..pos] == b"Tax" {
+            let after = &description[pos + 1..];
+            let mut token_count = 0usize;
+            for tok in after.split_whitespace() {
+                if is_uniref_kv_token(tok) {
+                    break;
+                }
+                token_count += 1;
+                if token_count > 1 {
+                    return false;
+                }
+            }
+            return token_count == 1;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 /// Parses a FASTA/A3M header line (with or without leading `'>'`) into a zero-allocation [`BorrowedHeaderView`].
@@ -1040,4 +1102,37 @@ pub fn unpack_residues_5bit(
         anyhow::bail!("Invalid 5-bit residue discriminant in packed sequence slice");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wave3_uniref_monomial_lca_prefers_real_repid_species() {
+        let kinb3 = parse_fasta_header(
+            ">UniRef100_Q9ZUU8 SNF1-related protein kinase regulatory subunit beta-3 n=3 Tax=Arabidopsis TaxID=3701 RepID=KINB3_ARATH",
+        );
+        assert_eq!(kinb3.tax_id, TaxId::new(3702));
+
+        let strain = parse_fasta_header(
+            ">UniRef100_P0A6F5 60 kDa chaperonin n=152 Tax=Escherichia coli O157:H7 TaxID=83334 RepID=GROL_ECOLI",
+        );
+        assert_eq!(strain.tax_id, TaxId::new(83334));
+
+        let group_mnemonic = parse_fasta_header(
+            ">UniRef100_A0A123 Uncharacterized protein n=5 Tax=Brassicaceae TaxID=3700 RepID=A0A123_9BRAS",
+        );
+        assert_eq!(group_mnemonic.tax_id, TaxId::new(3700));
+        assert!(
+            group_mnemonic
+                .tax_id
+                .is_some_and(|t| t.get() < pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE)
+        );
+
+        let non_uniref = parse_fasta_header(
+            ">tr|Q9ZUU8|Q9ZUU8_ARATH Regulatory subunit Tax=Arabidopsis TaxID=3701 RepID=KINB3_ARATH",
+        );
+        assert_eq!(non_uniref.tax_id, TaxId::new(3701));
+    }
 }

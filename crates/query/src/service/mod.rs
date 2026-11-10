@@ -31,7 +31,8 @@ pub use audit::{
     ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
     ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind, OrthologBackupDto,
-    SharedPdbAssemblyDto, SynthesizedConstructVariantDto, synthesize_variant_panel_from_components,
+    SharedPdbAssemblyDto, SynthesizedConstructVariantDto, VariantSynthesisContext,
+    synthesize_variant_panel_from_components, synthesize_variant_panel_with_context,
 };
 pub use catalog::{
     ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,

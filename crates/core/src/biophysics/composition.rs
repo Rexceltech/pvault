@@ -2994,22 +2994,107 @@ const TOP_IDP_PROPENSITY_WEIGHTS_32: [i8; 32] = [
 const ORDER_PROMOTING_AA_MASK: u32 =
     (1 << 1) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18) | (1 << 19);
 
+/// Bitmask of polar/coil/charged residues (`D, E, G, K, N, P, Q, R, S, T`) for Uversky polar/sticker IDRs.
+const POLAR_COIL_CHARGED_AA_MASK: u32 = (1 << 2)
+    | (1 << 3)
+    | (1 << 5)
+    | (1 << 8)
+    | (1 << 11)
+    | (1 << 12)
+    | (1 << 13)
+    | (1 << 14)
+    | (1 << 15)
+    | (1 << 16);
+
+/// Bitmask of strong aliphatic/buried-core residues (`C, I, L, M, V, W`).
+const STRONG_ALIPHATIC_CORE_AA_MASK: u32 =
+    (1 << 1) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18);
+
+/// Bitmask of helix-breaking residues (`G, P`).
+const HELIX_BREAKER_PG_AA_MASK: u32 = (1 << 5) | (1 << 12);
+
+/// Eisenberg et al. (*J. Mol. Biol.* 1984, Table 1) normalized consensus hydrophobicity scale
+/// indexed by `Residue::as_u8() & 0x1F` (`INV-WAVE3-POLAR-IDR-HELIX-VETO-4`).
+const EISENBERG_1984_CONSENSUS_32: [f32; 32] = [
+    0.62,  // 0: A
+    0.29,  // 1: C
+    -0.90, // 2: D
+    -0.74, // 3: E
+    1.19,  // 4: F
+    0.48,  // 5: G
+    -0.40, // 6: H
+    1.38,  // 7: I
+    -1.50, // 8: K
+    1.06,  // 9: L
+    0.64,  // 10: M
+    -0.78, // 11: N
+    0.12,  // 12: P
+    -0.85, // 13: Q
+    -2.53, // 14: R
+    -0.18, // 15: S
+    -0.05, // 16: T
+    1.08,  // 17: V
+    0.81,  // 18: W
+    0.26,  // 19: Y
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+];
+
 const IDR_PROPENSITY_WINDOW: usize = 25;
 const IDR_PROPENSITY_THRESHOLD: i32 = 28;
 const IDR_MAX_ORDER_RESIDUES: i32 = 5;
 const IDR_GAP_BRIDGE_RESIDUES: u16 = 5;
+/// Maximum 25-residue Kyte-Doolittle sum in tenths (`<= -0.85` mean KD, Uversky 2000 `h <= 0.405`)
+/// for polar/polyampholytic/aromatic-sticker IDRs (`INV-WAVE3-POLAR-IDR-HELIX-VETO-4`).
+const POLAR_IDR_MAX_KD_SUM_TENTHS: i32 = -212;
+const POLAR_IDR_MIN_POLAR_RESIDUES: i32 = 16;
+const POLAR_IDR_MAX_STRONG_ALIPHATIC: i32 = 4;
+const POLAR_IDR_MAX_ORDER_RESIDUES: i32 = 7;
+const POLAR_IDR_HELIX_VETO_MAX_PG: i32 = 2;
+const POLAR_IDR_HELIX_MOMENT_VETO: f32 = 0.30;
 /// Maximum 20-residue Kyte-Doolittle sum (in tenths, `< +1.00` mean KD) permitted for a `SEG20`
 /// low-complexity window to qualify as a polar/non-hydrophobic IDR rather than a hydrophobic
 /// homopolymer (`LLLLLLLL...`).
 const SEG20_MAX_HYDROPHOBIC_KD_TENTHS: i32 = 200;
 
 #[inline]
-const fn is_order_promoting_code(code: usize) -> i32 {
-    if code < 20 && ((ORDER_PROMOTING_AA_MASK >> code) & 1) != 0 {
+const fn mask_indicator_code(mask: u32, code: usize) -> i32 {
+    if code < 20 && ((mask >> code) & 1) != 0 {
         1
     } else {
         0
     }
+}
+
+#[inline]
+const fn is_order_promoting_code(code: usize) -> i32 {
+    mask_indicator_code(ORDER_PROMOTING_AA_MASK, code)
+}
+
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "k is bounded to 0..25 and IDR_PROPENSITY_WINDOW == 25 fits exactly in f32"
+)]
+fn eisenberg_amphipathic_moment_25(window: &[Residue]) -> f32 {
+    let step_rad = 100.0_f32.to_radians();
+    let mut sum_cos = 0.0_f32;
+    let mut sum_sin = 0.0_f32;
+    let mut sum_alt_180 = 0.0_f32;
+    for (k, &res) in window.iter().take(IDR_PROPENSITY_WINDOW).enumerate() {
+        let h = EISENBERG_1984_CONSENSUS_32[usize::from(res.as_u8() & 0x1F)];
+        let (sin_k, cos_k) = (step_rad * (k as f32)).sin_cos();
+        sum_cos += h * cos_k;
+        sum_sin += h * sin_k;
+        if k % 2 == 0 {
+            sum_alt_180 += h;
+        } else {
+            sum_alt_180 -= h;
+        }
+    }
+    let inv_win = 1.0_f32 / (IDR_PROPENSITY_WINDOW as f32);
+    let mu_helix_100 = sum_cos.hypot(sum_sin) * inv_win;
+    let mu_sheet_180 = sum_alt_180.abs() * inv_win;
+    mu_helix_100.max(mu_sheet_180)
 }
 
 #[expect(
@@ -3038,10 +3123,11 @@ fn append_seg_idr_topology_spans(
             counts[idx] += 1;
         }
     }
+    let mut raw_seg = Vec::new();
     if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 && kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS {
         let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
         push_or_merge_topology_span_with_gap(
-            spans,
+            &mut raw_seg,
             TopologySpanKind::LowComplexityIdr,
             (mature_start + 1) as u16,
             (mature_start + SEG_IDR_WINDOW) as u16,
@@ -3069,7 +3155,7 @@ fn append_seg_idr_topology_spans(
         if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 && kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS {
             let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
             push_or_merge_topology_span_with_gap(
-                spans,
+                &mut raw_seg,
                 TopologySpanKind::LowComplexityIdr,
                 (i + 2 - SEG_IDR_WINDOW) as u16,
                 (i + 1) as u16,
@@ -3077,6 +3163,9 @@ fn append_seg_idr_topology_spans(
                 0,
             );
         }
+    }
+    for span in raw_seg {
+        push_clipped_idr_span(spans, span.start_pos, span.end_pos, span.peak_score);
     }
 }
 
@@ -3134,51 +3223,243 @@ fn append_idr_propensity_topology_spans(
     }
 }
 
+#[derive(Copy, Clone, Default)]
+struct PolarStickerWindowState {
+    kd_sum: i32,
+    polar_cnt: i32,
+    strong_core_cnt: i32,
+    order_cnt: i32,
+    pg_cnt: i32,
+}
+
+impl PolarStickerWindowState {
+    #[inline]
+    fn add(&mut self, code: usize, sign: i32) {
+        self.kd_sum += sign * i32::from(KYTE_DOOLITTLE_TENTHS_32[code]);
+        self.polar_cnt += sign * mask_indicator_code(POLAR_COIL_CHARGED_AA_MASK, code);
+        self.strong_core_cnt += sign * mask_indicator_code(STRONG_ALIPHATIC_CORE_AA_MASK, code);
+        self.order_cnt += sign * is_order_promoting_code(code);
+        self.pg_cnt += sign * mask_indicator_code(HELIX_BREAKER_PG_AA_MASK, code);
+    }
+
+    #[inline]
+    fn qualifies(self, window: &[Residue]) -> bool {
+        if self.kd_sum > POLAR_IDR_MAX_KD_SUM_TENTHS
+            || self.polar_cnt < POLAR_IDR_MIN_POLAR_RESIDUES
+            || self.strong_core_cnt > POLAR_IDR_MAX_STRONG_ALIPHATIC
+            || self.order_cnt > POLAR_IDR_MAX_ORDER_RESIDUES
+        {
+            return false;
+        }
+        if self.pg_cnt <= POLAR_IDR_HELIX_VETO_MAX_PG
+            && eisenberg_amphipathic_moment_25(window) >= POLAR_IDR_HELIX_MOMENT_VETO
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "polar_cnt is in 0..=25 and fits exactly in f32"
+    )]
+    fn score(self) -> f32 {
+        ((self.polar_cnt as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence lengths are bounded to <= u16::MAX"
+)]
+fn append_polar_sticker_idr_topology_spans(
+    residues: &[Residue],
+    mature_start: usize,
+    seq_len: usize,
+    spans: &mut Vec<TopologySpanDto>,
+) {
+    if seq_len.saturating_sub(mature_start) < IDR_PROPENSITY_WINDOW {
+        return;
+    }
+    let mut state = PolarStickerWindowState::default();
+    for &r in &residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW] {
+        state.add(usize::from(r.as_u8() & 0x1F), 1);
+    }
+    let mut raw_idr = Vec::new();
+    if state.qualifies(&residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW]) {
+        push_or_merge_topology_span_with_gap(
+            &mut raw_idr,
+            TopologySpanKind::LowComplexityIdr,
+            (mature_start + 1) as u16,
+            (mature_start + IDR_PROPENSITY_WINDOW) as u16,
+            state.score(),
+            IDR_GAP_BRIDGE_RESIDUES,
+        );
+    }
+    for i in (mature_start + IDR_PROPENSITY_WINDOW)..seq_len {
+        let win_start = i + 1 - IDR_PROPENSITY_WINDOW;
+        state.add(
+            usize::from(residues[i - IDR_PROPENSITY_WINDOW].as_u8() & 0x1F),
+            -1,
+        );
+        state.add(usize::from(residues[i].as_u8() & 0x1F), 1);
+        if state.qualifies(&residues[win_start..=i]) {
+            push_or_merge_topology_span_with_gap(
+                &mut raw_idr,
+                TopologySpanKind::LowComplexityIdr,
+                (win_start + 1) as u16,
+                (i + 1) as u16,
+                state.score(),
+                IDR_GAP_BRIDGE_RESIDUES,
+            );
+        }
+    }
+    for span in raw_idr {
+        push_clipped_idr_span(spans, span.start_pos, span.end_pos, span.peak_score);
+    }
+}
+
+fn trim_coiled_coil_terminal_pg_overhangs(residues: &[Residue], spans: &mut [TopologySpanDto]) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "COILED_COIL_WINDOW == 28 fits in u16"
+    )]
+    let min_cc_len = COILED_COIL_WINDOW as u16;
+    for span in spans
+        .iter_mut()
+        .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
+    {
+        while span
+            .end_pos
+            .saturating_sub(span.start_pos)
+            .saturating_add(1)
+            > min_cc_len
+        {
+            let idx = usize::from(span.start_pos.saturating_sub(1));
+            if residues
+                .get(idx)
+                .is_some_and(|&r| matches!(r, Residue::P | Residue::G))
+            {
+                span.start_pos = span.start_pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        while span
+            .end_pos
+            .saturating_sub(span.start_pos)
+            .saturating_add(1)
+            > min_cc_len
+        {
+            let idx = usize::from(span.end_pos.saturating_sub(1));
+            if residues
+                .get(idx)
+                .is_some_and(|&r| matches!(r, Residue::P | Residue::G))
+            {
+                span.end_pos = span.end_pos.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 fn push_clipped_idr_span(
     spans: &mut Vec<TopologySpanDto>,
-    mut start_pos: u16,
-    mut end_pos: u16,
+    start_pos: u16,
+    end_pos: u16,
     score: f32,
 ) {
     const MIN_IDR_SPAN_LEN_U16: u16 = 20;
 
-    for tm_span in spans
-        .iter()
-        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-    {
-        let tm_s = tm_span.start_pos;
-        let tm_e = tm_span.end_pos;
-        if start_pos >= tm_s && end_pos <= tm_e {
-            return;
-        }
-        if start_pos < tm_s && end_pos >= tm_s && end_pos <= tm_e {
-            end_pos = tm_s.saturating_sub(1);
-        } else if start_pos >= tm_s && start_pos <= tm_e && end_pos > tm_e {
-            start_pos = tm_e.saturating_add(1);
-        }
-    }
     if end_pos.saturating_sub(start_pos).saturating_add(1) < MIN_IDR_SPAN_LEN_U16 {
         return;
     }
+
+    let exclusions: Vec<(u16, u16)> = spans
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                TopologySpanKind::TransmembraneHelix | TopologySpanKind::CoiledCoil
+            )
+        })
+        .map(|s| (s.start_pos, s.end_pos))
+        .collect();
+
+    let mut fragments = vec![(start_pos, end_pos)];
+    for &(excl_s, excl_e) in &exclusions {
+        let mut next = Vec::with_capacity(fragments.len() + 1);
+        for (fs, fe) in fragments {
+            if fe < excl_s || fs > excl_e {
+                next.push((fs, fe));
+                continue;
+            }
+            if fs < excl_s {
+                let left_e = excl_s.saturating_sub(1);
+                if left_e >= fs
+                    && left_e.saturating_sub(fs).saturating_add(1) >= MIN_IDR_SPAN_LEN_U16
+                {
+                    next.push((fs, left_e));
+                }
+            }
+            if fe > excl_e {
+                let right_s = excl_e.saturating_add(1);
+                if fe >= right_s
+                    && fe.saturating_sub(right_s).saturating_add(1) >= MIN_IDR_SPAN_LEN_U16
+                {
+                    next.push((right_s, fe));
+                }
+            }
+        }
+        fragments = next;
+        if fragments.is_empty() {
+            return;
+        }
+    }
+
+    for (frag_s, frag_e) in fragments {
+        if frag_e.saturating_sub(frag_s).saturating_add(1) < MIN_IDR_SPAN_LEN_U16 {
+            continue;
+        }
+        insert_or_bridge_idr_fragment(spans, &exclusions, frag_s, frag_e, score);
+    }
+}
+
+fn insert_or_bridge_idr_fragment(
+    spans: &mut Vec<TopologySpanDto>,
+    exclusions: &[(u16, u16)],
+    frag_s: u16,
+    frag_e: u16,
+    score: f32,
+) {
     for existing in spans
         .iter_mut()
         .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
     {
-        if start_pos <= existing.end_pos.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1)
-            && end_pos.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1) >= existing.start_pos
+        if frag_s <= existing.end_pos.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1)
+            && frag_e.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1) >= existing.start_pos
         {
-            existing.start_pos = existing.start_pos.min(start_pos);
-            existing.end_pos = existing.end_pos.max(end_pos);
-            if score > existing.peak_score {
-                existing.peak_score = score;
+            let merged_s = existing.start_pos.min(frag_s);
+            let merged_e = existing.end_pos.max(frag_e);
+            if !exclusions
+                .iter()
+                .any(|&(es, ee)| merged_s <= ee && merged_e >= es)
+            {
+                existing.start_pos = merged_s;
+                existing.end_pos = merged_e;
+                if score > existing.peak_score {
+                    existing.peak_score = score;
+                }
+                return;
             }
-            return;
         }
     }
     spans.push(TopologySpanDto {
         kind: TopologySpanKind::LowComplexityIdr,
-        start_pos,
-        end_pos,
+        start_pos: frag_s,
+        end_pos: frag_e,
         peak_score: score,
         oligomer_state: None,
         heptad_stutters: None,
@@ -3201,8 +3482,10 @@ fn collect_construct_topology_spans(residues: &[Residue], sp_end: u8) -> Vec<Top
     let mature_start = usize::from(sp_end).min(seq_len);
     append_tm_topology_spans(residues, mature_start, seq_len, &mut spans);
     append_coiled_coil_topology_spans(residues, seq_len, &mut spans);
+    trim_coiled_coil_terminal_pg_overhangs(residues, &mut spans);
     append_seg_idr_topology_spans(residues, mature_start, seq_len, &mut spans);
     append_idr_propensity_topology_spans(residues, mature_start, seq_len, &mut spans);
+    append_polar_sticker_idr_topology_spans(residues, mature_start, seq_len, &mut spans);
     spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
     spans
 }
@@ -3253,11 +3536,12 @@ fn apply_terminal_core_trims(
     const MIN_FOLDED_CORE_LEN: u16 = 30;
     const TERMINAL_TRIM_REACH: u16 = 15;
 
+    let mut n_reach = TERMINAL_TRIM_REACH;
     while let Some(span) = topology_spans.iter().find(|s| {
         matches!(
             s.kind,
             TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
-        ) && s.start_pos <= start_pos.saturating_add(TERMINAL_TRIM_REACH)
+        ) && s.start_pos <= start_pos.saturating_add(n_reach)
             && s.end_pos >= *start_pos
             && !topology_spans.iter().any(|cc| {
                 cc.kind == TopologySpanKind::CoiledCoil
@@ -3292,16 +3576,18 @@ fn apply_terminal_core_trims(
                 trim_end
             ));
             *start_pos = cand_start;
+            n_reach = 0;
         } else {
             break;
         }
     }
 
+    let mut c_reach = TERMINAL_TRIM_REACH;
     while let Some(span) = topology_spans.iter().rev().find(|s| {
         matches!(
             s.kind,
             TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
-        ) && s.end_pos.saturating_add(TERMINAL_TRIM_REACH) >= *end_pos
+        ) && s.end_pos.saturating_add(c_reach) >= *end_pos
             && s.start_pos <= *end_pos
             && s.start_pos > *start_pos
             && !topology_spans.iter().any(|cc| {
@@ -3337,6 +3623,7 @@ fn apply_terminal_core_trims(
                 (*end_pos).min(span.end_pos)
             ));
             *end_pos = cand_end;
+            c_reach = 0;
         } else {
             break;
         }

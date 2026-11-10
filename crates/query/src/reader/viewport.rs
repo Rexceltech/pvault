@@ -22,9 +22,115 @@ pub struct PinnedQuerySpanMeta {
     pub slice_query_offset: QueryPos,
 }
 
+/// Local domain-envelope projection distinguishing anchored homologous domain columns
+/// from unaligned paralog overhangs and terminal loop noise (`INV-WAVE3-DOMAIN-ENVELOPE-5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlignedDomainEnvelope {
+    pub anchored_col_mask: Vec<bool>,
+    pub anchored_centroid_span: Option<(usize, usize)>,
+    pub anchored_query_span: Option<(u16, u16)>,
+    pub aligned_domain_residues: u16,
+}
+
+impl AlignedDomainEnvelope {
+    /// Computes the local 9-column (`[c - 4 ..= c + 4]`) domain anchor mask for `query` against `centroid`.
+    #[must_use]
+    pub fn compute(
+        centroid: &[Residue],
+        query_at_centroid_col: &[Option<(QueryPos, Residue)>],
+    ) -> Self {
+        let c_len = centroid.len().min(query_at_centroid_col.len());
+        if c_len == 0 {
+            return Self {
+                anchored_col_mask: Vec::new(),
+                anchored_centroid_span: None,
+                anchored_query_span: None,
+                aligned_domain_residues: 0,
+            };
+        }
+        let min_aligned = c_len.min(5);
+        let mut anchored_col_mask = vec![false; c_len];
+        let mut first_c = None;
+        let mut last_c = None;
+        let mut anchored_count = 0u16;
+
+        for c in 0..c_len {
+            if query_at_centroid_col[c].is_none() {
+                continue;
+            }
+            let lo = c.saturating_sub(4);
+            let hi = (c + 4).min(c_len - 1);
+            let mut aligned = 0usize;
+            let mut ident = 0usize;
+            for w in lo..=hi {
+                if let Some((_, q_aa)) = query_at_centroid_col[w] {
+                    aligned += 1;
+                    if q_aa == centroid[w] {
+                        ident += 1;
+                    }
+                }
+            }
+            let mut indel_transitions = 0usize;
+            for w in lo..hi {
+                let is_transition = match (query_at_centroid_col[w], query_at_centroid_col[w + 1]) {
+                    (Some((qa, _)), Some((qb, _))) => qb.0 != qa.0.saturating_add(1),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if is_transition {
+                    indel_transitions += 1;
+                }
+            }
+            if aligned >= min_aligned && indel_transitions <= 1 && ident * 100 >= aligned * 35 {
+                anchored_col_mask[c] = true;
+                first_c.get_or_insert(c);
+                last_c = Some(c);
+                anchored_count = anchored_count.saturating_add(1);
+            }
+        }
+
+        let anchored_centroid_span = first_c.zip(last_c);
+        let anchored_query_span = anchored_centroid_span.and_then(|(fc, lc)| {
+            let fq = query_at_centroid_col[fc]?.0.0;
+            let lq = query_at_centroid_col[lc]?.0.0;
+            Some((fq, lq))
+        });
+        Self {
+            anchored_col_mask,
+            anchored_centroid_span,
+            anchored_query_span,
+            aligned_domain_residues: anchored_count,
+        }
+    }
+}
+
+/// Borrowed input specification for unified clade-conservation + cofactor-contact violation evaluation.
+#[derive(Clone, Copy, Debug)]
+pub struct ConstructViolationEvalSpec<'a> {
+    pub query: &'a [Residue],
+    pub centroid: &'a [Residue],
+    pub clade_profile: Option<&'a CladeConservationProfile>,
+    pub contact_positions: &'a [u16],
+    pub is_exact_vault_member: bool,
+}
+
+/// Unified domain-envelope alignment and violation report shared by `audit`, MCP, and viewport surfaces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstructDomainEvaluation {
+    pub pct_id_to_centroid: Percentage,
+    pub cov_to_centroid: Percentage,
+    pub aligned_cols: Vec<u8>,
+    pub query_to_centroid_col: Vec<Option<CentroidPos>>,
+    pub envelope: AlignedDomainEnvelope,
+    pub span_meta: Option<PinnedQuerySpanMeta>,
+    pub violations: Vec<ConstructViolation>,
+}
+
 struct ProjectedQueryColumns {
     a3m_slice: Vec<u8>,
     aligned_cols: Vec<u8>,
+    query_to_centroid_col: Vec<Option<CentroidPos>>,
+    envelope: AlignedDomainEnvelope,
     span_meta: Option<PinnedQuerySpanMeta>,
     violations: Vec<ConstructViolation>,
 }
@@ -95,6 +201,13 @@ pub trait VaultViewportExt<S: VaultStorage> {
         cluster_id: ClusterId,
         seq_id: SeqId,
     ) -> anyhow::Result<Vec<u8>>;
+
+    fn is_exact_cluster_member(
+        &self,
+        cluster_id: ClusterId,
+        centroid: &[Residue],
+        query: &[Residue],
+    ) -> bool;
 }
 
 impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
@@ -155,14 +268,18 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
             construct_violations,
         ) = match query.pinned_query {
             Some(q_res) => {
+                let is_exact_vault_member = query.clade_profile.is_some()
+                    && self.is_exact_cluster_member(query.cluster_id, &profile.residues, q_res);
+                let eval_spec = ConstructViolationEvalSpec {
+                    query: q_res,
+                    centroid: &profile.residues,
+                    clade_profile: query.clade_profile,
+                    contact_positions: &[],
+                    is_exact_vault_member,
+                };
                 let aln = align_query_to_centroid(q_res, &profile.residues);
-                let proj = project_query_onto_centroid_columns(
-                    q_res,
-                    &profile.residues,
-                    &aln.query_to_centroid,
-                    cols,
-                    query.clade_profile,
-                );
+                let proj =
+                    project_query_onto_centroid_columns(&eval_spec, &aln.query_to_centroid, cols);
                 let pct_id = Percentage::new(aln.pct_id).unwrap_or(Percentage::ZERO);
                 let cov = Percentage::new(aln.cov_query).unwrap_or(Percentage::ZERO);
                 (
@@ -269,6 +386,50 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
             }
         }
     }
+
+    fn is_exact_cluster_member(
+        &self,
+        cluster_id: ClusterId,
+        centroid: &[Residue],
+        query: &[Residue],
+    ) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        if query == centroid {
+            return true;
+        }
+        let view = self.index_view();
+        let Some(meta) = view.cluster_meta(cluster_id) else {
+            return false;
+        };
+        let mut cluster_cache = None;
+        let mut scratch = Vec::new();
+        let mut checked = 0usize;
+        for raw_id in meta.seq_id_range().skip(1) {
+            let Some(sid) = SeqId::new(raw_id) else {
+                continue;
+            };
+            if view
+                .seq_entry(sid)
+                .is_none_or(|e| usize::from(e.seq_len) != query.len())
+            {
+                continue;
+            }
+            if self
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
+                .is_ok()
+                && scratch == query
+            {
+                return true;
+            }
+            checked += 1;
+            if checked >= 64 {
+                break;
+            }
+        }
+        false
+    }
 }
 
 fn select_viewport_seq_ids(
@@ -365,12 +526,12 @@ fn decode_viewport_rows<S: VaultStorage>(
 }
 
 fn project_query_onto_centroid_columns(
-    query: &[Residue],
-    centroid: &[Residue],
+    spec: &ConstructViolationEvalSpec<'_>,
     q_to_c: &SequenceDelta,
     cols: ColumnWindow,
-    clade_profile: Option<&CladeConservationProfile>,
 ) -> ProjectedQueryColumns {
+    let query = spec.query;
+    let centroid = spec.centroid;
     let c_len = centroid.len();
     let col_slice_range = cols.clamp_to_centroid(c_len);
     let mut query_at_centroid_col: Vec<Option<(QueryPos, Residue)>> = vec![None; c_len];
@@ -410,27 +571,15 @@ fn project_query_onto_centroid_columns(
                 c_pos += 1;
             }
         } else {
-            match op {
-                DeltaOp::Insert { residues } => {
-                    for _ in 0..residues.len() {
-                        if col_slice_range.contains(&c_pos) {
-                            slice_q_offset.get_or_insert(q_pos);
-                            a3m_slice.push(b'-');
-                        }
-                        c_pos += 1;
-                    }
-                }
-                DeltaOp::Delete { len } => {
-                    let emit_ins = c_pos > col_slice_range.start && c_pos <= col_slice_range.end;
-                    for _ in 0..(len.get() as usize) {
-                        if emit_ins && q_pos < query.len() {
-                            a3m_slice.push(query[q_pos].to_ascii_lower());
-                        }
-                        q_pos += 1;
-                    }
-                }
-                DeltaOp::Match { .. } | DeltaOp::Substitute { .. } => {}
-            }
+            apply_indel_op_to_slice(
+                op,
+                query,
+                &col_slice_range,
+                &mut q_pos,
+                &mut c_pos,
+                &mut slice_q_offset,
+                &mut a3m_slice,
+            );
         }
     }
 
@@ -442,11 +591,14 @@ fn project_query_onto_centroid_columns(
         c_pos += 1;
     }
 
-    let violations = collect_construct_violations(&query_at_centroid_col, clade_profile);
+    let envelope = AlignedDomainEnvelope::compute(centroid, &query_at_centroid_col);
+    let violations = collect_construct_violations(&query_at_centroid_col, &envelope, spec);
     let aligned_cols: Vec<u8> = query_at_centroid_col
         .iter()
         .map(|entry| entry.map_or(b'-', |(_, r)| r.to_ascii_upper()))
         .collect();
+    let query_to_centroid_col =
+        build_query_to_centroid_col_map(&query_at_centroid_col, &envelope, query.len());
     let span_meta = compute_pinned_query_span_meta(
         &query_at_centroid_col,
         query.len(),
@@ -456,42 +608,203 @@ fn project_query_onto_centroid_columns(
     ProjectedQueryColumns {
         a3m_slice,
         aligned_cols,
+        query_to_centroid_col,
+        envelope,
         span_meta,
         violations,
     }
 }
 
-fn collect_construct_violations(
-    query_at_centroid_col: &[Option<(QueryPos, Residue)>],
-    clade_profile: Option<&CladeConservationProfile>,
-) -> Vec<ConstructViolation> {
-    let mut violations = Vec::new();
-    if let Some(prof) = clade_profile {
-        for col_stat in &prof.columns {
-            let c = col_stat.col_idx.0 as usize;
-            if col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
-                && col_stat.occupancy >= 0.50
-                && col_stat.shannon_entropy_bits <= 0.25
-            {
-                let q_entry = query_at_centroid_col.get(c).copied().flatten();
-                let defect = match q_entry {
-                    Some((_, actual)) if actual == col_stat.dominant_residue => None,
-                    Some((query_pos, actual)) => {
-                        Some(ConstructDefect::Substituted { query_pos, actual })
-                    }
-                    None => Some(ConstructDefect::Deleted),
-                };
-                if let Some(defect) = defect {
-                    violations.push(ConstructViolation {
-                        centroid_col: col_stat.col_idx,
-                        conserved_residue: col_stat.dominant_residue,
-                        defect,
-                        shannon_entropy_bits: col_stat.shannon_entropy_bits,
-                        clade_occupancy: col_stat.occupancy,
-                    });
+fn apply_indel_op_to_slice(
+    op: &DeltaOp,
+    query: &[Residue],
+    col_slice_range: &core::ops::Range<usize>,
+    q_pos: &mut usize,
+    c_pos: &mut usize,
+    slice_q_offset: &mut Option<usize>,
+    a3m_slice: &mut Vec<u8>,
+) {
+    match op {
+        DeltaOp::Insert { residues } => {
+            for _ in 0..residues.len() {
+                if col_slice_range.contains(c_pos) {
+                    slice_q_offset.get_or_insert(*q_pos);
+                    a3m_slice.push(b'-');
                 }
+                *c_pos += 1;
             }
         }
+        DeltaOp::Delete { len } => {
+            let emit_ins = *c_pos > col_slice_range.start && *c_pos <= col_slice_range.end;
+            for _ in 0..(len.get() as usize) {
+                if emit_ins && *q_pos < query.len() {
+                    a3m_slice.push(query[*q_pos].to_ascii_lower());
+                }
+                *q_pos += 1;
+            }
+        }
+        DeltaOp::Match { .. } | DeltaOp::Substitute { .. } => {}
+    }
+}
+
+fn build_query_to_centroid_col_map(
+    query_at_centroid_col: &[Option<(QueryPos, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+    query_len: usize,
+) -> Vec<Option<CentroidPos>> {
+    let mut out = vec![None; query_len];
+    for (c, &opt_q) in query_at_centroid_col.iter().enumerate() {
+        if envelope.anchored_col_mask.get(c).copied().unwrap_or(false)
+            && let Some((qp, _)) = opt_q
+            && let Ok(c_u16) = u16::try_from(c)
+            && let Some(slot) = out.get_mut(usize::from(qp.0))
+        {
+            *slot = Some(CentroidPos(c_u16));
+        }
+    }
+    out
+}
+
+fn classify_column_defect(
+    c: usize,
+    c_len: usize,
+    dominant_residue: Residue,
+    query_at_centroid_col: &[Option<(QueryPos, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+    spec: &ConstructViolationEvalSpec<'_>,
+) -> Option<ConstructDefect> {
+    if let Some((query_pos, actual)) = query_at_centroid_col.get(c).copied().flatten() {
+        if actual == dominant_residue || spec.is_exact_vault_member {
+            return None;
+        }
+        return envelope
+            .anchored_col_mask
+            .get(c)
+            .copied()
+            .unwrap_or(false)
+            .then_some(ConstructDefect::Substituted { query_pos, actual });
+    }
+
+    match envelope.anchored_centroid_span {
+        Some((first_c, last_c)) if c > first_c && c < last_c => {
+            let junction_query_pos = query_at_centroid_col[..c]
+                .iter()
+                .rev()
+                .find_map(|entry| entry.map(|(qp, _)| qp))
+                .unwrap_or(QueryPos(u16::MAX));
+            Some(ConstructDefect::Deleted { junction_query_pos })
+        }
+        Some((first_c, _)) if c < first_c => {
+            if spec.is_exact_vault_member
+                || first_c >= 25
+                || spec.query.first() == Some(&Residue::M)
+            {
+                return None;
+            }
+            let junction_query_pos = if spec.query.is_empty() {
+                QueryPos(u16::MAX)
+            } else {
+                QueryPos(0)
+            };
+            Some(ConstructDefect::Deleted { junction_query_pos })
+        }
+        Some((_, last_c)) => {
+            let tail_unaligned = c_len.saturating_sub(1).saturating_sub(last_c);
+            if spec.is_exact_vault_member || tail_unaligned >= 25 {
+                return None;
+            }
+            let junction_query_pos = spec
+                .query
+                .len()
+                .checked_sub(1)
+                .and_then(|idx| u16::try_from(idx).ok())
+                .map_or(QueryPos(u16::MAX), QueryPos);
+            Some(ConstructDefect::Deleted { junction_query_pos })
+        }
+        None => {
+            if spec.is_exact_vault_member || c_len >= 25 || spec.query.first() == Some(&Residue::M)
+            {
+                return None;
+            }
+            let junction_query_pos = if spec.query.is_empty() {
+                QueryPos(u16::MAX)
+            } else {
+                QueryPos(0)
+            };
+            Some(ConstructDefect::Deleted { junction_query_pos })
+        }
+    }
+}
+
+fn collect_construct_violations(
+    query_at_centroid_col: &[Option<(QueryPos, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+    spec: &ConstructViolationEvalSpec<'_>,
+) -> Vec<ConstructViolation> {
+    let mut violations = Vec::new();
+    let Some(prof) = spec.clade_profile else {
+        return violations;
+    };
+    let c_len = spec.centroid.len().min(query_at_centroid_col.len());
+    for col_stat in &prof.columns {
+        let c = col_stat.col_idx.0 as usize;
+        if c < c_len
+            && col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
+            && col_stat.occupancy >= 0.50
+            && col_stat.shannon_entropy_bits <= 0.25
+            && let Some(defect) = classify_column_defect(
+                c,
+                c_len,
+                col_stat.dominant_residue,
+                query_at_centroid_col,
+                envelope,
+                spec,
+            )
+        {
+            violations.push(ConstructViolation {
+                centroid_col: col_stat.col_idx,
+                conserved_residue: col_stat.dominant_residue,
+                defect,
+                shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                clade_occupancy: col_stat.occupancy,
+            });
+        }
+    }
+
+    if !spec.contact_positions.is_empty() {
+        for &c_idx in spec.contact_positions {
+            let c = usize::from(c_idx);
+            if c >= c_len || violations.iter().any(|v| v.centroid_col.0 == c_idx) {
+                continue;
+            }
+            let Some(col_stat) = prof.columns.get(c) else {
+                continue;
+            };
+            if let Some(defect) = classify_column_defect(
+                c,
+                c_len,
+                col_stat.dominant_residue,
+                query_at_centroid_col,
+                envelope,
+                spec,
+            ) {
+                violations.push(ConstructViolation {
+                    centroid_col: CentroidPos(c_idx),
+                    conserved_residue: col_stat.dominant_residue,
+                    defect,
+                    shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                    clade_occupancy: col_stat.occupancy,
+                });
+            }
+        }
+        violations.sort_by_key(|v| {
+            (
+                spec.contact_positions
+                    .binary_search(&v.centroid_col.0)
+                    .is_err(),
+                v.centroid_col.0,
+            )
+        });
     }
     violations
 }
@@ -522,25 +835,26 @@ fn compute_pinned_query_span_meta(
     })
 }
 
-pub(crate) fn evaluate_pinned_query_violations(
-    centroid: &[Residue],
-    query: &[Residue],
-    clade_profile: &CladeConservationProfile,
-) -> Option<(
-    Vec<u8>,
-    Option<PinnedQuerySpanMeta>,
-    Vec<ConstructViolation>,
-)> {
-    let cols = u16::try_from(centroid.len())
+/// Evaluates unified clade-conservation + cofactor-contact violations and local domain-envelope
+/// column projection for an engineered construct (`INV-WAVE3-DOMAIN-ENVELOPE-5`).
+#[must_use]
+pub fn evaluate_construct_domain_violations(
+    spec: &ConstructViolationEvalSpec<'_>,
+) -> Option<ConstructDomainEvaluation> {
+    let cols = u16::try_from(spec.centroid.len())
         .ok()
         .and_then(|n| ColumnWindow::from_raw(CentroidPos(0), n))?;
-    let aln = align_query_to_centroid(query, centroid);
-    let proj = project_query_onto_centroid_columns(
-        query,
-        centroid,
-        &aln.query_to_centroid,
-        cols,
-        Some(clade_profile),
-    );
-    Some((proj.aligned_cols, proj.span_meta, proj.violations))
+    let aln = align_query_to_centroid(spec.query, spec.centroid);
+    let proj = project_query_onto_centroid_columns(spec, &aln.query_to_centroid, cols);
+    let pct_id_to_centroid = Percentage::new(aln.pct_id).unwrap_or(Percentage::ZERO);
+    let cov_to_centroid = Percentage::new(aln.cov_query).unwrap_or(Percentage::ZERO);
+    Some(ConstructDomainEvaluation {
+        pct_id_to_centroid,
+        cov_to_centroid,
+        aligned_cols: proj.aligned_cols,
+        query_to_centroid_col: proj.query_to_centroid_col,
+        envelope: proj.envelope,
+        span_meta: proj.span_meta,
+        violations: proj.violations,
+    })
 }

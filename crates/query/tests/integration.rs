@@ -14,3 +14,6 @@ mod conservation;
 
 #[path = "integration/colabfold_syncmer.rs"]
 mod colabfold_syncmer;
+
+#[path = "integration/wave3_arath_multimer.rs"]
+mod wave3_arath_multimer;

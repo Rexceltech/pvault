@@ -8,7 +8,6 @@ use crate::protocol::{
 };
 use pvault_core::types::{
     CentroidPos, ClusterId, ColumnWindow, ConstructDefect, Percentage, PercentageRange, Residue,
-    RowWindow,
 };
 use pvault_query::colabfold::{
     ColabFoldSearchMode, DEFAULT_MAX_TOTAL_SEQS, MultiClusterMsaQuery, ParalogPairingStrategy,
@@ -16,7 +15,7 @@ use pvault_query::colabfold::{
 };
 use pvault_query::reader::{
     ClusterFacetFilter, ClusterSelector, ColumnConstraint, MsaExportQuery, MsaHeaderFormat,
-    MsaProjectionMode, MsaSubsamplingMode, VaultExportExt, VaultViewportExt, ViewportQuery,
+    MsaProjectionMode, MsaSubsamplingMode, VaultExportExt, VaultViewportExt,
 };
 use pvault_query::service::VaultService;
 use pvault_storage::backend::VaultStorage;
@@ -354,7 +353,6 @@ impl<S: VaultStorage> McpServer<S> {
                     svc: &svc,
                     concrete_vname: &concrete_vname,
                     cluster_id,
-                    scope_bm: scope_bm.as_ref(),
                     construct_residues: &construct_residues,
                     clade_profile: &clade_profile,
                     hoisted: &hoisted,
@@ -738,20 +736,18 @@ impl<S: VaultStorage> McpServer<S> {
         let summary = Self::build_construct_violations(
             reader,
             ctx.cluster_id,
-            ctx.scope_bm,
+            &ctx.hoisted.centroid_residues,
             ctx.construct_residues,
             ctx.clade_profile,
             &prepared_3d.cofactor_contact_positions,
-        )?;
+        );
         let mut biophys =
             pvault_core::biophysics::BiophysicsSummaryDto::from_residues(ctx.construct_residues);
         let sp_cleavage_pos =
             pvault_core::biophysics::signal_peptide_cleavage_pos(ctx.construct_residues);
         let soluble_core_crop =
             pvault_core::biophysics::compute_soluble_core_crop(ctx.construct_residues);
-        biophys.longest_idr = biophys
-            .longest_idr
-            .max(soluble_core_crop.max_idr_span_len_q());
+        biophys.longest_idr = soluble_core_crop.max_idr_span_len_q();
         let cleavage_profile = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
             ctx.construct_residues,
             ctx.intent,
@@ -760,12 +756,12 @@ impl<S: VaultStorage> McpServer<S> {
             compute_mcp_mature_buffer_audit(ctx.construct_residues, &cleavage_profile, pi_3d);
         let inter_domain_linkers =
             pvault_core::biophysics::audit_inter_domain_linkers(ctx.construct_residues, &[], None);
-        let variants = pvault_query::service::synthesize_variant_panel_from_components(
-            "construct",
+        let variants = build_mcp_construct_variants(
             ctx.construct_residues,
             &soluble_core_crop,
-            prepared_3d.surface_audit.as_ref(),
-            prepared_3d.construct_rescue.as_ref(),
+            &prepared_3d,
+            ctx.clade_profile,
+            summary.aligned_query_cols.as_deref(),
         );
         let preflight = build_mcp_preflight_summary(&McpPreflightInput {
             intent: ctx.intent,
@@ -818,80 +814,47 @@ impl<S: VaultStorage> McpServer<S> {
     fn build_construct_violations(
         reader: &pvault_storage::reader::VaultReader<S>,
         cluster_id: ClusterId,
-        scope_bm: Option<&RoaringBitmap>,
+        centroid_res: &[Residue],
         construct_res: &[Residue],
         clade_profile: &pvault_query::reader::CladeConservationProfile,
         contact_positions: &[u16],
-    ) -> anyhow::Result<ConstructViolationsSummary> {
-        let vp_query = ViewportQuery {
-            cluster_id,
-            filtered_seqs: scope_bm,
-            rows: RowWindow::from_raw(0, 1).unwrap_or(RowWindow {
-                offset: 0,
-                limit: NonZeroU16::MIN,
-            }),
-            cols: None,
-            pinned_query: Some(construct_res),
-            clade_profile: Some(clade_profile),
+    ) -> ConstructViolationsSummary {
+        let is_exact_vault_member =
+            reader.is_exact_cluster_member(cluster_id, centroid_res, construct_res);
+        let Some(eval) = pvault_query::reader::evaluate_construct_domain_violations(
+            &pvault_query::reader::ConstructViolationEvalSpec {
+                query: construct_res,
+                centroid: centroid_res,
+                clade_profile: Some(clade_profile),
+                contact_positions,
+                is_exact_vault_member,
+            },
+        ) else {
+            return ConstructViolationsSummary {
+                pct_id_to_centroid: None,
+                cov_to_centroid: None,
+                violation_count: 0,
+                violations: Vec::new(),
+                aligned_query_cols: None,
+            };
         };
-        let tile = reader.reconstruct_cluster_viewport(&vp_query)?;
-        let mut all_violations = tile.construct_violations.clone();
-        if let Some(ref aligned_cols) = tile.pinned_query_aligned_cols {
-            let start_q_0 = tile
-                .pinned_query_span
-                .map_or(0u16, |s| s.aligned_start_1based.get().saturating_sub(1));
-            for &c_idx in contact_positions {
-                if all_violations.iter().any(|v| v.centroid_col.0 == c_idx) {
-                    continue;
-                }
-                let Some(col_stat) = clade_profile.columns.get(c_idx as usize) else {
-                    continue;
-                };
-                let Some(&aligned_b) = aligned_cols.get(c_idx as usize) else {
-                    continue;
-                };
-                let defect = if aligned_b == b'-' {
-                    Some(ConstructDefect::Deleted)
-                } else if let Some(actual) = Residue::from_ascii(aligned_b)
-                    && actual != col_stat.dominant_residue
-                {
-                    let non_gaps_before = aligned_cols[..c_idx as usize]
-                        .iter()
-                        .filter(|&&b| b != b'-')
-                        .count();
-                    let q_pos = start_q_0
-                        .saturating_add(u16::try_from(non_gaps_before).unwrap_or(u16::MAX));
-                    Some(ConstructDefect::Substituted {
-                        query_pos: pvault_core::types::QueryPos(q_pos),
-                        actual,
-                    })
-                } else {
-                    None
-                };
-                if let Some(defect) = defect {
-                    all_violations.push(pvault_query::reader::ConstructViolation {
-                        centroid_col: CentroidPos(c_idx),
-                        conserved_residue: col_stat.dominant_residue,
-                        defect,
-                        shannon_entropy_bits: col_stat.shannon_entropy_bits,
-                        clade_occupancy: col_stat.occupancy,
-                    });
-                }
-            }
-            all_violations.sort_by_key(|v| {
-                (
-                    contact_positions.binary_search(&v.centroid_col.0).is_err(),
-                    v.centroid_col.0,
-                )
-            });
-        }
-        let violation_count = all_violations.len();
-        let violations: Vec<Value> = all_violations
+        let violation_count = eval.violations.len();
+        let violations: Vec<Value> = eval
+            .violations
             .iter()
             .take(16)
             .map(|v| {
                 let defect_val = match v.defect {
-                    ConstructDefect::Deleted => json!({ "kind": "deleted" }),
+                    ConstructDefect::Deleted { junction_query_pos } => {
+                        if junction_query_pos.0 == u16::MAX {
+                            json!({ "kind": "deleted" })
+                        } else {
+                            json!({
+                                "kind": "deleted",
+                                "query_pos_1based": junction_query_pos.0.saturating_add(1),
+                            })
+                        }
+                    }
                     ConstructDefect::Substituted { query_pos, actual } => json!({
                         "kind": "substituted",
                         "query_pos_1based": query_pos.0.saturating_add(1),
@@ -910,12 +873,13 @@ impl<S: VaultStorage> McpServer<S> {
                 })
             })
             .collect();
-        Ok(ConstructViolationsSummary {
-            pct_id_to_centroid: tile.pinned_query_pct_id.map(Percentage::get),
-            cov_to_centroid: tile.pinned_query_cov.map(Percentage::get),
+        ConstructViolationsSummary {
+            pct_id_to_centroid: Some(eval.pct_id_to_centroid.get()),
+            cov_to_centroid: Some(eval.cov_to_centroid.get()),
             violation_count,
             violations,
-        })
+            aligned_query_cols: Some(eval.query_to_centroid_col),
+        }
     }
 }
 
@@ -924,13 +888,13 @@ struct ConstructViolationsSummary {
     cov_to_centroid: Option<u8>,
     violation_count: usize,
     violations: Vec<Value>,
+    aligned_query_cols: Option<Vec<Option<CentroidPos>>>,
 }
 
 struct McpViolationEvalCtx<'a, S: VaultStorage> {
     svc: &'a pvault_query::service::VaultService<S>,
     concrete_vname: &'a str,
     cluster_id: ClusterId,
-    scope_bm: Option<&'a RoaringBitmap>,
     construct_residues: &'a [Residue],
     clade_profile: &'a pvault_query::reader::CladeConservationProfile,
     hoisted: &'a pvault_query::reader::HoistedClusterEpistasisTable,
@@ -955,6 +919,29 @@ struct McpPreflightSummary {
     skipped_count: usize,
     pass_count: usize,
     diagnostics: Vec<pvault_query::service::ConstructDiagnosticItemDto>,
+}
+
+fn build_mcp_construct_variants(
+    construct_residues: &[Residue],
+    soluble_core_crop: &pvault_core::biophysics::SolubleCoreCropDto,
+    prepared_3d: &pvault_query::service::PreparedCluster3dConstructAudit,
+    clade_profile: &pvault_query::reader::CladeConservationProfile,
+    aligned_query_cols: Option<&[Option<CentroidPos>]>,
+) -> Vec<pvault_query::service::SynthesizedConstructVariantDto> {
+    let mut cc_mask = vec![false; construct_residues.len()];
+    soluble_core_crop.mark_canonical_coiled_coil_heptad_mask(construct_residues, &mut cc_mask);
+    pvault_query::service::synthesize_variant_panel_with_context(
+        &pvault_query::service::VariantSynthesisContext {
+            header: "construct",
+            raw_residues: construct_residues,
+            soluble_core_crop,
+            surface_audit: prepared_3d.surface_audit.as_ref(),
+            construct_rescue: prepared_3d.construct_rescue.as_ref(),
+            clade_profile: Some(clade_profile),
+            aligned_query_cols,
+            quaternary_interface_mask: &cc_mask,
+        },
+    )
 }
 
 fn make_mcp_diag(

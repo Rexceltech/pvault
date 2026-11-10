@@ -924,3 +924,109 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
             .any(|r| r.contains("Retained intact coiled-coil heptad domain"))
     );
 }
+
+#[test]
+fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
+    use crate::prosite::scan_sequence_motifs;
+
+    // 1. FLZ1_ARATH (177 aa) & FLZ13_ARATH (222 aa): polar/polyampholytic/sticker IDRs flank C2-C2 ZnF
+    let flz1 = parse_seq(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS\
+         LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD\
+         TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA",
+    );
+    let flz1_crop = compute_soluble_core_crop(&flz1);
+    assert!(
+        flz1_crop.max_idr_span_len() >= 45,
+        "expected FLZ1 polar/sticker IDR >= 45 aa, got {} ({:?})",
+        flz1_crop.max_idr_span_len(),
+        flz1_crop.topology_spans
+    );
+    let flz1_motifs = scan_sequence_motifs(&flz1, None, false);
+    assert!(
+        flz1_motifs.iter().any(|m| m.id == "gata_zinc_finger"),
+        "expected C4 ZnF motif match on FLZ1, got {flz1_motifs:?}"
+    );
+
+    let flz13 = parse_seq(
+        "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL\
+         GIVAALEETSNGINRHDPVRYSGRFRCPEIDLSDEEYTYVTSPNGPTKVYYNDDGFELSE\
+         NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC\
+         RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF",
+    );
+    let flz13_crop = compute_soluble_core_crop(&flz13);
+    assert!(
+        flz13_crop.max_idr_span_len() >= 45,
+        "expected FLZ13 polar/sticker IDR >= 45 aa, got {} ({:?})",
+        flz13_crop.max_idr_span_len(),
+        flz13_crop.topology_spans
+    );
+    let flz13_motifs = scan_sequence_motifs(&flz13, None, false);
+    assert!(
+        flz13_motifs.iter().any(|m| m.id == "gata_zinc_finger"),
+        "expected C4 ZnF motif match on FLZ13, got {flz13_motifs:?}"
+    );
+
+    // 2. GCN4 low-entropy heptad coiled-coil & human alpha-tropomyosin (TPM1_HUMAN, 284 aa):
+    // total interval subtraction against CoiledCoil + Eisenberg 1984 amphipathic helix veto => longest_idr == 0
+    let gcn4 = parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE");
+    let gcn4_crop = compute_soluble_core_crop(&gcn4);
+    assert_eq!(
+        gcn4_crop.max_idr_span_len(),
+        0,
+        "expected GCN4 coiled-coil longest_idr == 0, got {:?}",
+        gcn4_crop.topology_spans
+    );
+
+    let tpm1 = parse_seq(
+        "MDAIKKKMQMLKLDKENALDRAEQAEADKKAAEDRSKQLEDELVSLQKKLKGTEDELDKY\
+         SEALKDAQEKLELAEKKATDAEADVASLNRRIQLVEEELDRAQERLATALQKLEEAEKAA\
+         DESERGMKVIESRAQKDEEKMEIQEIQLKEAKHIAEDADRKYEEVARKLVIIESDLERAE\
+         ERAELSEGKCAELEEEIKTVTNNLKSLEAQAEKYSQKEDRYEEEIKVLSDKLKEAETRAE\
+         FAERSVTKLEKSIDDLEDELYAQKLKYKAISEELDHALNDMTSI",
+    );
+    let tpm1_crop = compute_soluble_core_crop(&tpm1);
+    assert_eq!(
+        tpm1_crop.max_idr_span_len(),
+        0,
+        "expected TPM1_HUMAN tropomyosin coiled-coil longest_idr == 0, got {:?}",
+        tpm1_crop.topology_spans
+    );
+
+    // 3. Poly-Ile transmembrane helix: longest_idr == 0
+    let poly_tm = parse_seq("MKIIIIIIIIIIIIIIIIIIIIIIKRSTVWY");
+    let poly_tm_crop = compute_soluble_core_crop(&poly_tm);
+    assert_eq!(poly_tm_crop.max_idr_span_len(), 0);
+
+    // 4. Straddling exclusion split: 36-aa polar IDR + 35-aa coiled-coil + 36-aa polar IDR
+    let straddle = parse_seq(
+        "NNSNNHGNPQNGVVSSSRFSYGRLNSQSYYPPGPGGIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEPPGPGGNNSNNHGNPQNGVVSSSRFSYGRLNSQSYY",
+    );
+    let straddle_crop = compute_soluble_core_crop(&straddle);
+    let idrs: Vec<(u16, u16)> = straddle_crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+        .map(|s| (s.start_pos, s.end_pos))
+        .collect();
+    let ccs: Vec<(u16, u16)> = straddle_crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
+        .map(|s| (s.start_pos, s.end_pos))
+        .collect();
+    assert!(!ccs.is_empty(), "expected central CoiledCoil span");
+    assert_eq!(
+        idrs.len(),
+        2,
+        "expected straddling polar IDR to split into 2 non-overlapping fragments around CoiledCoil, got {idrs:?} vs {ccs:?}"
+    );
+    for &(is, ie) in &idrs {
+        for &(cs, ce) in &ccs {
+            assert!(
+                ie < cs || is > ce,
+                "IDR fragment {is}..={ie} must not overlap CoiledCoil {cs}..={ce}"
+            );
+        }
+    }
+}

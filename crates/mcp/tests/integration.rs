@@ -1044,3 +1044,175 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
     assert_eq!(bad_json["error"]["code"].as_i64(), Some(-32602));
     Ok(())
 }
+
+#[test]
+fn test_wave3_surface_audit_dto_serde_wire_omission() -> anyhow::Result<()> {
+    let zero_dto = pvault_query::service::ChainSurfaceAuditDto::default();
+    let zero_json = serde_json::to_value(&zero_dto)?;
+    assert!(zero_json.get("metal_coordinated_cysteines_count").is_none());
+    assert!(zero_json.get("metal_coordinated_residues").is_none());
+    let nonzero_dto = pvault_query::service::ChainSurfaceAuditDto {
+        metal_coordinated_cysteines_count: 4,
+        metal_coordinated_residues: vec![3, 6, 26, 30],
+        ..Default::default()
+    };
+    let nonzero_json = serde_json::to_value(&nonzero_dto)?;
+    assert_eq!(nonzero_json["metal_coordinated_cysteines_count"], 4);
+    assert!(nonzero_json.get("metal_coordinated_residues").is_none());
+    Ok(())
+}
+
+fn build_wave3_mcp_kinb2_server(
+    dir: &std::path::Path,
+    kinb2: &str,
+) -> anyhow::Result<McpServer<LocalMmapStorage>> {
+    use core::num::NonZeroU16;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CofactorCode, MemberPos, ResidueSpan, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+
+    let vault_path = dir.join("wave3_mcp.pvault");
+    let p3d_path = dir.join("structures.p3d");
+    let kinb3_orth_row = format!(
+        "{}{}----{}a",
+        "-".repeat(177),
+        "MNSQNPDDHEDTTVVGFEVPVSPVSSYNNVYSSTEDETRDPPAVPPHLQHSLLGNQGSME",
+        "LAYAPQNVVLNHLYIENRDAPRSVVALGFSHRFRTKFVTVVIYKPVQR"
+    );
+    let sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID SnRK1_Beta\n#=GF AC PF04739.1\n",
+            "#=GS KINB2_0/1-289 DE TaxID=3702\n",
+            "#=GS KINB2_1/1-289 DE TaxID=3702\n",
+            "#=GS KINB2_2/1-289 DE TaxID=3702\n",
+            "#=GS KINB2_3/1-289 DE TaxID=3702\n",
+            "#=GS KINB2_4/1-289 DE TaxID=3702\n",
+            "#=GS KINB3_ORTH1/1-109 DE TaxID=81972\n",
+            "#=GS KINB3_ORTH2/1-109 DE TaxID=3708\n",
+            "KINB2_0/1-289     {kinb2}.\n",
+            "KINB2_1/1-289     {kinb2}.\n",
+            "KINB2_2/1-289     {kinb2}.\n",
+            "KINB2_3/1-289     {kinb2}.\n",
+            "KINB2_4/1-289     {kinb2}.\n",
+            "KINB3_ORTH1/1-109 {kinb3_orth}\n",
+            "KINB3_ORTH2/1-109 {kinb3_orth}\n//\n"
+        ),
+        kinb2 = kinb2,
+        kinb3_orth = kinb3_orth_row
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let kinb2_res: Vec<pvault_core::types::Residue> = kinb2
+        .bytes()
+        .filter_map(pvault_core::types::Residue::from_ascii)
+        .collect();
+    let angles = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); kinb2_res.len()];
+    let atoms0 = synthesize_ideal_backbone(&kinb2_res, &angles);
+    let frame0 = AnchoredTorsionFrame::from_cartesian(&kinb2_res, &atoms0, None)?;
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "KINB2_0/1-289".to_owned(),
+        secondary_accession: None,
+        description: "KINB2".to_owned(),
+        tax_id: TaxId::new(3702),
+        residues: kinb2_res,
+        span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(289).unwrap()),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        mean_plddt: 91,
+        states_3di: extract_3di_sequence(&atoms0),
+        state0_frame: frame0,
+        variants: Vec::new(),
+        bound_cofactors: vec![CofactorCode::from_ascii_trimmed("BGC").unwrap()],
+        cofactor_contact_positions: vec![90, 95, 110],
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let p3d_reader = std::sync::Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    Ok(McpServer::new(reader).with_structure_vault(p3d_reader))
+}
+
+#[test]
+fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_parity()
+-> anyhow::Result<()> {
+    let kinb2 = concat!(
+        "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP",
+        "LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS",
+        "WDNWKTRSRLQRSGKDFTIMKVLPSGVYEYRFIVDGQWRHAPELPLARDDAGNTFNILDL",
+        "QDYVPEDIQSISGFEPPQSPENSYSNLLLGAEDYSKEPPVVPPHLQMTLLNLPAANPDIP",
+        "SPLPRPQHVILNHLYMQKGKSGPSVVALGSTHRFLAKYVTVVLYKSLQR"
+    );
+    let kinb3 = concat!(
+        "MNSQNPDDHEDTTVVGFEVPVSPVSSYNNVYSSTEDETRDPPAVPPHLQHSLLGNQGSME",
+        "LAYAPQNVVLNHLYIENRDAPRSVVALGFSHRFRTKFVTVVIYKPVQRRGSANV"
+    );
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let gcn4 = "IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE";
+
+    let tmp = tempfile::tempdir()?;
+    let mut server = build_wave3_mcp_kinb2_server(tmp.path(), kinb2)?;
+
+    let raw_kinb3 = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(201),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "cluster_id": 0, "construct_seq": kinb3 }
+        }),
+    })?;
+    assert!(raw_kinb3.len() <= MAX_MCP_RESPONSE_BYTES);
+    assert!(!raw_kinb3.contains("metal_coordinated_residues"));
+    let kinb3_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": kinb3 }),
+    )?;
+    assert_eq!(kinb3_val["violation_count"].as_u64(), Some(0));
+
+    let kinb2_del = format!("{}{}", &kinb2[..139], &kinb2[155..]);
+    let del_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": kinb2_del }),
+    )?;
+    assert!(del_val["violation_count"].as_u64().unwrap_or(0) > 0);
+    let viols = del_val["violations"].as_array().expect("violations array");
+    assert!(viols.iter().any(|v| {
+        v["defect"]["kind"].as_str() == Some("deleted")
+            && v["defect"]["query_pos_1based"]
+                .as_u64()
+                .is_some_and(|p| (1..=(kinb2_del.len() as u64)).contains(&p))
+    }));
+
+    let gcn4_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": gcn4 }),
+    )?;
+    assert_eq!(
+        gcn4_val["construct_topology"]["longest_idr"].as_u64(),
+        Some(0)
+    );
+    let flz1_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": flz1 }),
+    )?;
+    assert!(
+        flz1_val["construct_topology"]["longest_idr"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 45
+    );
+    Ok(())
+}

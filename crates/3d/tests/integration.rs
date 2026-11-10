@@ -186,23 +186,45 @@ fn test_wire_binary_roundtrip_profile_and_tile() {
     let prof_bytes = encode_conservation_profile_binary(&profile);
     let prof_decoded = decode_conservation_profile_binary(&prof_bytes).unwrap();
     assert_eq!(prof_decoded, profile);
+}
 
+#[test]
+fn test_wire_binary_roundtrip_viewport_tile_and_deleted_junctions() {
+    let cid = ClusterId::new(3).unwrap();
     let tile = WireViewportTile {
         cluster_id: cid,
         total_matched_seqs: 84,
         rows: RowWindow::from_raw(0, 10).unwrap(),
         cols: ColumnWindow::from_raw(CentroidPos(0), 4).unwrap(),
         pinned_query_a3m: Some(b"MAVL".to_vec()),
-        construct_violations: vec![WireConstructViolation {
-            centroid_col: CentroidPos(1),
-            conserved_residue: Residue::W,
-            defect: ConstructDefect::Substituted {
-                query_pos: QueryPos(1),
-                actual: Residue::A,
+        construct_violations: vec![
+            WireConstructViolation {
+                centroid_col: CentroidPos(1),
+                conserved_residue: Residue::W,
+                defect: ConstructDefect::Substituted {
+                    query_pos: QueryPos(1),
+                    actual: Residue::A,
+                },
+                shannon_entropy_bits: 0.12,
+                clade_occupancy: 0.95,
             },
-            shannon_entropy_bits: 0.12,
-            clade_occupancy: 0.95,
-        }],
+            WireConstructViolation {
+                centroid_col: CentroidPos(2),
+                conserved_residue: Residue::V,
+                defect: ConstructDefect::Deleted {
+                    junction_query_pos: QueryPos(32),
+                },
+                shannon_entropy_bits: 0.05,
+                clade_occupancy: 0.98,
+            },
+            WireConstructViolation {
+                centroid_col: CentroidPos(3),
+                conserved_residue: Residue::L,
+                defect: ConstructDefect::DELETED_UNATTRIBUTED,
+                shannon_entropy_bits: 0.08,
+                clade_occupancy: 0.97,
+            },
+        ],
         member_rows: vec![WireViewportRow {
             seq_id: SeqId::new(10).unwrap(),
             accession: "P12345.1/1-4".to_owned(),

@@ -15,29 +15,29 @@ use super::overview::{AtomConstructProjection, RescueEval3dContext};
 use super::{ConstructRescueReportDto, VaultService};
 use crate::colabfold::{
     MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_MSA_ROWS, MAX_COLABFOLD_QUERY_RESIDUES,
-    ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle, SynthesizedPairedMsa,
-    count_paired_species_and_operons_from_hits,
+    MultimerChainTaxInput, MultimerPairingSummary, ParalogPairingStrategy, ParsedFastaChain,
+    SynthesizedMsaBundle, SynthesizedPairedMsa, count_paired_species_and_operons_from_hits,
 };
 use crate::reader::search::TransitiveClusterHit;
 use crate::reader::{
     CladeConservationProfile, ClusterSelector, ColumnEpistasisReport, ConstructBatchRankEntry,
-    ConstructFitnessSummary, EpistasisGatingMode, HoistedClusterEpistasisTable,
-    HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS, VaultConservationExt, VaultSearchExt,
-    WindowedDmsReport,
+    ConstructFitnessSummary, ConstructViolationEvalSpec, EpistasisGatingMode,
+    HoistedClusterEpistasisTable, HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS,
+    VaultConservationExt, VaultSearchExt, VaultViewportExt, WindowedDmsReport,
+    evaluate_construct_domain_violations,
 };
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
-    SolubleCoreCropDto, TerminalBoundaryCapAuditDto, audit_inter_domain_linkers,
-    compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
+    SolubleCoreCropDto, TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
+    audit_inter_domain_linkers, compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
     evaluate_isoelectric_buffer_audit, evaluate_terminal_boundary_caps,
     scan_coil_gated_chemical_liabilities_with_3d, signal_peptide_cleavage_pos,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ConstructDefect, EcNumber, QueryPos, Residue, SeqId,
-    SubcellularLocation,
+    CentroidPos, ClusterId, ConstructDefect, EcNumber, Residue, SeqId, SubcellularLocation,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
@@ -60,8 +60,17 @@ pub struct OrthologBackupDto {
     pub sequence: String,
 }
 
+#[inline]
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicate requires &T signature"
+)]
+const fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
 /// 3D surface aggregation (`SAP-8Å`), electrostatic patch/dipole (`RM-116`), `PROPKA-lite` 3D pI,
-/// and cysteine redox (`Disulfide` vs. `ExposedFreeThiol`) summary for a construct chain.
+/// and cysteine redox (`Disulfide`, `MetalCoordinated`, `ExposedFreeThiol`) summary for a construct chain.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChainSurfaceAuditDto {
     pub max_sap_8a: f32,
@@ -69,6 +78,10 @@ pub struct ChainSurfaceAuditDto {
     pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
     pub exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
     pub buried_free_cysteines_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub metal_coordinated_cysteines_count: u16,
+    #[serde(skip)]
+    pub metal_coordinated_residues: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub electrostatic_patches: Vec<pvault_3d::ElectrostaticPatchDto>,
     #[serde(default)]
@@ -480,6 +493,28 @@ struct ChainEvolutionaryAnd3dExtras {
     structured_3d_core_mask: Option<Vec<bool>>,
     hse_up_per_residue: Option<Vec<u8>>,
     clade_neff: Option<f32>,
+    clade_profile: Option<CladeConservationProfile>,
+    aligned_query_cols: Option<Vec<Option<CentroidPos>>>,
+}
+
+impl ChainEvolutionaryAnd3dExtras {
+    fn from_surface_only(
+        surf_ctx: Chain3dSurfaceAndContacts,
+        construct_rescue: Option<ConstructRescueReportDto>,
+    ) -> Self {
+        Self {
+            violations: Vec::new(),
+            construct_fitness: None,
+            surface_audit: surf_ctx.surface_audit,
+            construct_rescue,
+            exposed_3d_mask: surf_ctx.exposed_3d_mask,
+            structured_3d_core_mask: surf_ctx.structured_3d_core_mask,
+            hse_up_per_residue: surf_ctx.hse_up_per_residue,
+            clade_neff: None,
+            clade_profile: None,
+            aligned_query_cols: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -502,7 +537,7 @@ pub(super) struct AuditCoreInput<'a> {
     pub(super) primary_bundles: &'a [SynthesizedMsaBundle],
     pub(super) per_chain_hits: &'a [Vec<P3dStructuralSearchHitDto>],
     pub(super) paired_msa: Option<&'a SynthesizedPairedMsa>,
-    pub(super) precomputed_paired_counts: Option<(usize, usize)>,
+    pub(super) precomputed_paired_counts: Option<MultimerPairingSummary>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
     pub(super) explicit_cid: Option<ClusterId>,
 }
@@ -540,6 +575,211 @@ struct PartitionedChainMotifs {
     liability_motifs: Vec<String>,
     cofactor_hints: Vec<String>,
     nglyc_spans: Vec<[u16; 2]>,
+}
+
+struct ChainViabilityBuildParts<'a> {
+    input: &'a SingleChainAuditInput<'a>,
+    bio: &'a BiophysicsSummaryDto,
+    annotations: ChainVaultAnnotations,
+    neff: f32,
+    homolog_count: usize,
+    liability_motifs: Vec<String>,
+    cofactor_hints: Vec<String>,
+    backup_orthologs: Vec<OrthologBackupDto>,
+    cleavage_profile: CleavageMatureProfileDto,
+    buffer_audit: IsoelectricBufferAuditDto,
+    boundary_cap_audit: TerminalBoundaryCapAuditDto,
+    soluble_core_crop: SolubleCoreCropDto,
+    chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
+    inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
+    evo_3d: ChainEvolutionaryAnd3dExtras,
+}
+
+fn merge_extra_cofactor_hints(
+    cofactor_hints: &mut Vec<String>,
+    raw_cofactor_hints: Vec<String>,
+    surface_audit: Option<&ChainSurfaceAuditDto>,
+) {
+    for hint in raw_cofactor_hints {
+        if !cofactor_hints.contains(&hint) {
+            cofactor_hints.push(hint);
+        }
+    }
+    if surface_audit.is_some_and(|s| s.metal_coordinated_cysteines_count > 0) {
+        let zn_hint = "Zn2+ / structural metal".to_owned();
+        if !cofactor_hints.contains(&zn_hint) {
+            cofactor_hints.push(zn_hint);
+        }
+    }
+}
+
+fn assemble_chain_viability_dto(
+    parts: ChainViabilityBuildParts<'_>,
+) -> (
+    Option<CladeConservationProfile>,
+    Option<Vec<Option<CentroidPos>>>,
+    ChainViabilityDto,
+) {
+    let chain = parts.input.chain;
+    let bio = parts.bio;
+    let annotations = parts.annotations;
+    let evo_3d = parts.evo_3d;
+    let fallback_cid = u16::try_from(parts.input.idx + 1).unwrap_or(1);
+    let dto = ChainViabilityDto {
+        chain_index: parts.input.idx,
+        chain_id: u32::from(chain.chain_id.max(fallback_cid)),
+        header: chain.header.clone(),
+        seq_len: chain.residues.len(),
+        matched_accession: annotations.matched_accession,
+        matched_seq_id: annotations.matched_seq_id,
+        cluster_id: annotations.cluster_id,
+        family_name: annotations.family_name,
+        neff: parts.neff,
+        homolog_count: parts.homolog_count,
+        has_signal_peptide: bio.has_signal_peptide,
+        signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(&chain.residues),
+        tm_helices: bio.tm_helices,
+        coiled_coils: bio.coiled_coils,
+        longest_idr: bio.longest_idr,
+        max_hydro_19: bio.max_hydro_19,
+        gravy: bio.gravy,
+        cys_count: bio.cys_count,
+        aliphatic_index: bio.aliphatic_index,
+        net_charge_ph74: bio.net_charge_ph74,
+        status: ConstructPreFlightStatus::Pass,
+        liability_motifs: parts.liability_motifs,
+        compartment_hints: annotations.compartment_hints,
+        cofactor_hints: parts.cofactor_hints,
+        backup_orthologs: parts.backup_orthologs,
+        cleavage_profile: parts.cleavage_profile,
+        buffer_audit: parts.buffer_audit,
+        chemical_liabilities: parts.chemical_liabilities,
+        boundary_cap_audit: parts.boundary_cap_audit,
+        soluble_core_crop: parts.soluble_core_crop,
+        inter_domain_linkers: parts.inter_domain_linkers,
+        recommended_variants: Vec::new(),
+        violations: evo_3d.violations,
+        construct_fitness: evo_3d.construct_fitness,
+        surface_audit: evo_3d.surface_audit,
+        construct_rescue: evo_3d.construct_rescue,
+    };
+    (evo_3d.clade_profile, evo_3d.aligned_query_cols, dto)
+}
+
+fn emit_monomer_pairing_skipped(
+    chains: &[ChainViabilityDto],
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) -> ComplexPairingEvaluation {
+    if let Some(first) = chains.first() {
+        diagnostics.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Skipped,
+            category: ConstructDiagnosticCategory::MultimerCoEvolution,
+            chain_index: Some(first.chain_index),
+            chain_header: Some(first.header.clone()),
+            span_1based: None,
+            code: "MULTIMER_PAIRING_SKIPPED".to_owned(),
+            message: "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        });
+    }
+    ComplexPairingEvaluation {
+        compartment_conflict: false,
+        compartment_summary:
+            "Monomer target (inter-chain pairing and compartment cross-check not applicable)."
+                .to_owned(),
+        paired_species_count: 0,
+        operon_pair_count: 0,
+    }
+}
+
+fn emit_multimer_pairing_and_compartment_outcome(
+    chains: &[ChainViabilityDto],
+    summary: MultimerPairingSummary,
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) -> ComplexPairingEvaluation {
+    let paired_species_count = summary.paired_species_count;
+    let operon_pair_count = summary.operon_pair_count;
+    if has_multimer_compartment_conflict(chains) {
+        let msg = "Compartment mismatch across chains (intracellular cytoplasm/nucleus vs. secreted/extracellular); verify biological co-localization.".to_owned();
+        diagnostics.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Error,
+            category: ConstructDiagnosticCategory::MultimerCoEvolution,
+            chain_index: None,
+            chain_header: None,
+            span_1based: None,
+            code: "MULTIMER_COMPARTMENT_CONFLICT".to_owned(),
+            message: msg.clone(),
+            remediation: Some(
+                "Verify that all chains co-localize in the same subcellular compartment or crop extracellular chains to interacting cytosolic domains.".to_owned(),
+            ),
+            action_kind: None,
+            action_payload: None,
+        });
+        return ComplexPairingEvaluation {
+            compartment_conflict: true,
+            compartment_summary: msg,
+            paired_species_count,
+            operon_pair_count,
+        };
+    }
+    if paired_species_count == 0 {
+        let msg = if chains.len() >= 3
+            && summary.max_subset_chains_paired >= 2
+            && usize::from(summary.max_subset_chains_paired) < chains.len()
+        {
+            format!(
+                "0 shared species found across all {} chains in taxonomic pairing index (up to {}/{} chains share a common species); full complex may not co-evolve in a single organism or 1+ subunits have narrow clade coverage.",
+                chains.len(),
+                summary.max_subset_chains_paired,
+                chains.len()
+            )
+        } else {
+            "0 shared species found across chains in taxonomic pairing index; chains may not co-evolve in the same organism.".to_owned()
+        };
+        diagnostics.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Warning,
+            category: ConstructDiagnosticCategory::MultimerCoEvolution,
+            chain_index: None,
+            chain_header: None,
+            span_1based: None,
+            code: "MULTIMER_ZERO_PAIRED_SPECIES".to_owned(),
+            message: msg.clone(),
+            remediation: Some(
+                "Verify that chains form a biological complex in a shared taxon or audit against a wider taxonomic vault (e.g., UniRef30).".to_owned(),
+            ),
+            action_kind: None,
+            action_payload: None,
+        });
+        return ComplexPairingEvaluation {
+            compartment_conflict: false,
+            compartment_summary: msg,
+            paired_species_count: 0,
+            operon_pair_count: 0,
+        };
+    }
+    let msg = format!(
+        "{paired_species_count} species-paired ortholog rows ({operon_pair_count} operon-proximal pairs, rank delta <= 10)."
+    );
+    diagnostics.push(ConstructDiagnosticItemDto {
+        severity: ConstructDiagnosticSeverity::Pass,
+        category: ConstructDiagnosticCategory::MultimerCoEvolution,
+        chain_index: None,
+        chain_header: None,
+        span_1based: None,
+        code: "MULTIMER_SPECIES_PAIRING".to_owned(),
+        message: msg.clone(),
+        remediation: None,
+        action_kind: None,
+        action_payload: None,
+    });
+    ComplexPairingEvaluation {
+        compartment_conflict: false,
+        compartment_summary: msg,
+        paired_species_count,
+        operon_pair_count,
+    }
 }
 
 struct RawAuditChainRecord {
@@ -614,12 +854,23 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         let paired_counts = if parsed.chains.len() >= 2 {
-            let hit_slices: Vec<&[TransitiveClusterHit]> = (0..parsed.chains.len())
-                .map(|idx| primary_clusters.hits_for_chain(idx))
+            let tax_inputs: Vec<MultimerChainTaxInput<'_>> = parsed
+                .chains
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| MultimerChainTaxInput {
+                    header: if c.raw_header.is_empty() {
+                        &c.header
+                    } else {
+                        &c.raw_header
+                    },
+                    query_len: u16::try_from(c.residues.len()).unwrap_or(u16::MAX),
+                    hits: primary_clusters.hits_for_chain(idx),
+                })
                 .collect();
             Some(count_paired_species_and_operons_from_hits(
                 &self.reader,
-                &hit_slices,
+                &tax_inputs,
                 query.pairing_strategy,
             ))
         } else {
@@ -663,20 +914,41 @@ impl<S: VaultStorage> VaultService<S> {
                     chain.residues.len()
                 );
             }
-            let mut forced_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
-            if forced_cid.is_none()
+            let mut header_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
+            if header_cid.is_none()
                 && let Some(q_id) = chain.header.split_whitespace().next()
                 && !q_id.is_empty()
                 && let Some(sid) = self.reader.metadata().lookup_accession(q_id)
             {
-                forced_cid = self.reader.index_view().cluster_id_for_seq(sid);
+                header_cid = self.reader.index_view().cluster_id_for_seq(sid);
             }
+            let search_forced_cid = if is_monomer { header_cid } else { None };
             let mut matched = self.reader.search_audit_homologous_clusters(
                 &chain.residues,
-                forced_cid,
+                search_forced_cid,
                 pass_mode,
                 candidate_seqs,
             );
+            if !is_monomer && let Some(h_cid) = header_cid {
+                if let Some(pos) = matched.iter().position(|h| h.cluster_id == h_cid) {
+                    if pos > 0 {
+                        let exact_hit = matched.remove(pos);
+                        matched.insert(0, exact_hit);
+                    }
+                } else if let Some(exact_hit) = self
+                    .reader
+                    .search_audit_homologous_clusters(
+                        &chain.residues,
+                        Some(h_cid),
+                        pass_mode,
+                        candidate_seqs,
+                    )
+                    .into_iter()
+                    .next()
+                {
+                    matched.insert(0, exact_hit);
+                }
+            }
             matched.truncate(512);
             clusters.push_chain_hits(matched);
         }
@@ -735,6 +1007,10 @@ impl<S: VaultStorage> VaultService<S> {
         let any_verified_3d_cofactor = pre_resolved_3d_vec.iter().any(|p| {
             p.as_ref()
                 .is_some_and(|c| !c.resolved_3d.bound_cofactors.is_empty())
+        }) || chains.iter().any(|c| {
+            c.surface_audit
+                .as_ref()
+                .is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
         });
         let cofactor_summary =
             Self::collect_complex_cofactors(&chains, any_verified_3d_cofactor, &mut diagnostics);
@@ -866,14 +1142,13 @@ impl<S: VaultStorage> VaultService<S> {
         let chain = input.chain;
         let query = input.query;
         let mut bio = BiophysicsSummaryDto::from_residues(&chain.residues);
-        let mut motifs = scan_and_partition_chain_motifs(&chain.residues, input.pre_resolved_3d);
-
         let top_hit = input.cluster_hits.first();
+        let mut raw_cofactor_hints = Vec::new();
         let annotations = self.resolve_chain_vault_annotations(
             chain,
             top_hit,
             input.forced_cid,
-            &mut motifs.cofactor_hints,
+            &mut raw_cofactor_hints,
         );
         let target_cid = input
             .forced_cid
@@ -898,8 +1173,21 @@ impl<S: VaultStorage> VaultService<S> {
             .and_then(|s| s.isoelectric_point_3d);
         let (cleavage_profile, buffer_audit, boundary_cap_audit, soluble_core_crop) =
             evaluate_mature_buffer_and_boundary_caps(&chain.residues, query.intent, p_i_3d);
-        bio.longest_idr = bio.longest_idr.max(soluble_core_crop.max_idr_span_len_q());
+        bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
 
+        let mut motifs = scan_and_partition_chain_motifs(
+            &chain.residues,
+            query.intent,
+            bio.has_signal_peptide,
+            bio.tm_helices,
+            &soluble_core_crop.topology_spans,
+            input.pre_resolved_3d,
+        );
+        merge_extra_cofactor_hints(
+            &mut motifs.cofactor_hints,
+            raw_cofactor_hints,
+            evo_3d.surface_audit.as_ref(),
+        );
         let chemical_liabilities = scan_coil_gated_chemical_liabilities_with_3d(
             &chain.residues,
             evo_3d.exposed_3d_mask.as_deref(),
@@ -915,49 +1203,37 @@ impl<S: VaultStorage> VaultService<S> {
             annotations.matched_accession.as_deref(),
             input.pre_resolved_3d,
         );
-        let fallback_cid = u16::try_from(input.idx + 1).unwrap_or(1);
-
-        let mut chain_dto = ChainViabilityDto {
-            chain_index: input.idx,
-            chain_id: u32::from(chain.chain_id.max(fallback_cid)),
-            header: chain.header.clone(),
-            seq_len: chain.residues.len(),
-            matched_accession: annotations.matched_accession,
-            matched_seq_id: annotations.matched_seq_id,
-            cluster_id: annotations.cluster_id,
-            family_name: annotations.family_name,
-            neff,
-            homolog_count,
-            has_signal_peptide: bio.has_signal_peptide,
-            signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(&chain.residues),
-            tm_helices: bio.tm_helices,
-            coiled_coils: bio.coiled_coils,
-            longest_idr: bio.longest_idr,
-            max_hydro_19: bio.max_hydro_19,
-            gravy: bio.gravy,
-            cys_count: bio.cys_count,
-            aliphatic_index: bio.aliphatic_index,
-            net_charge_ph74: bio.net_charge_ph74,
-            status: ConstructPreFlightStatus::Pass,
-            liability_motifs: motifs.liability_motifs,
-            compartment_hints: annotations.compartment_hints,
-            cofactor_hints: motifs.cofactor_hints,
-            backup_orthologs,
-            cleavage_profile,
-            buffer_audit,
-            chemical_liabilities,
-            boundary_cap_audit,
-            soluble_core_crop,
-            inter_domain_linkers,
-            recommended_variants: Vec::new(),
-            violations: evo_3d.violations,
-            construct_fitness: evo_3d.construct_fitness,
-            surface_audit: evo_3d.surface_audit,
-            construct_rescue: evo_3d.construct_rescue,
-        };
-        let chain_diags = finalize_chain_variants_and_diagnostics(
+        let (clade_profile_opt, aligned_query_cols_opt, mut chain_dto) =
+            assemble_chain_viability_dto(ChainViabilityBuildParts {
+                input,
+                bio: &bio,
+                annotations,
+                neff,
+                homolog_count,
+                liability_motifs: std::mem::take(&mut motifs.liability_motifs),
+                cofactor_hints: std::mem::take(&mut motifs.cofactor_hints),
+                backup_orthologs,
+                cleavage_profile,
+                buffer_audit,
+                boundary_cap_audit,
+                soluble_core_crop,
+                chemical_liabilities,
+                inter_domain_linkers,
+                evo_3d,
+            });
+        chain_dto.recommended_variants =
+            synthesize_variant_panel_with_context(&VariantSynthesisContext {
+                header: &chain_dto.header,
+                raw_residues: &chain.residues,
+                soluble_core_crop: &chain_dto.soluble_core_crop,
+                surface_audit: chain_dto.surface_audit.as_ref(),
+                construct_rescue: chain_dto.construct_rescue.as_ref(),
+                clade_profile: clade_profile_opt.as_ref(),
+                aligned_query_cols: aligned_query_cols_opt.as_deref(),
+                quaternary_interface_mask: input.quaternary_interface_mask,
+            });
+        let chain_diags = finalize_chain_diagnostics_and_status(
             &mut chain_dto,
-            &chain.residues,
             query,
             &motifs.nglyc_spans,
             input.quaternary_interface_mask,
@@ -1116,16 +1392,7 @@ impl<S: VaultStorage> VaultService<S> {
                 )
             });
             return (
-                ChainEvolutionaryAnd3dExtras {
-                    violations: Vec::new(),
-                    construct_fitness: None,
-                    surface_audit: surf_ctx.surface_audit,
-                    construct_rescue,
-                    exposed_3d_mask: surf_ctx.exposed_3d_mask,
-                    structured_3d_core_mask: surf_ctx.structured_3d_core_mask,
-                    hse_up_per_residue: surf_ctx.hse_up_per_residue,
-                    clade_neff: None,
-                },
+                ChainEvolutionaryAnd3dExtras::from_surface_only(surf_ctx, construct_rescue),
                 None,
             );
         };
@@ -1141,26 +1408,21 @@ impl<S: VaultStorage> VaultService<S> {
             )
         else {
             return (
-                ChainEvolutionaryAnd3dExtras {
-                    violations: Vec::new(),
-                    construct_fitness: None,
-                    surface_audit: surf_ctx.surface_audit,
-                    construct_rescue: None,
-                    exposed_3d_mask: surf_ctx.exposed_3d_mask,
-                    structured_3d_core_mask: surf_ctx.structured_3d_core_mask,
-                    hse_up_per_residue: surf_ctx.hse_up_per_residue,
-                    clade_neff: None,
-                },
+                ChainEvolutionaryAnd3dExtras::from_surface_only(surf_ctx, None),
                 None,
             );
         };
 
         let construct_fitness = hoisted.evaluate_construct_residues(&chain.residues);
-        let violations = Self::collect_chain_column_violations(
+        let is_exact_vault_member =
+            self.reader
+                .is_exact_cluster_member(cid, &hoisted.centroid_residues, &chain.residues);
+        let (violations, aligned_query_cols) = Self::collect_chain_column_violations(
             &hoisted.centroid_residues,
             &chain.residues,
             &clade_profile,
             &surf_ctx.contact_positions,
+            is_exact_vault_member,
         );
         let construct_rescue = query.include_rescue.then(|| {
             Self::evaluate_construct_rescue_report_with_3d(
@@ -1174,6 +1436,10 @@ impl<S: VaultStorage> VaultService<S> {
                     quaternary_interface_mask: Some(quaternary_interface_mask),
                     construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
                     atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+                    metal_coordinated_construct_positions: surf_ctx
+                        .surface_audit
+                        .as_ref()
+                        .map(|s| s.metal_coordinated_residues.as_slice()),
                     intent: query.intent,
                 },
                 (8, 4),
@@ -1181,6 +1447,7 @@ impl<S: VaultStorage> VaultService<S> {
         });
         let gating = hoisted.gating_mode;
         let ep_rep = hoisted.epistasis_report.clone();
+        let clade_neff = Some(clade_profile.neff);
         (
             ChainEvolutionaryAnd3dExtras {
                 violations,
@@ -1190,7 +1457,9 @@ impl<S: VaultStorage> VaultService<S> {
                 exposed_3d_mask: surf_ctx.exposed_3d_mask,
                 structured_3d_core_mask: surf_ctx.structured_3d_core_mask,
                 hse_up_per_residue: surf_ctx.hse_up_per_residue,
-                clade_neff: Some(clade_profile.neff),
+                clade_neff,
+                clade_profile: Some(clade_profile),
+                aligned_query_cols,
             },
             Some((gating, ep_rep, hoisted)),
         )
@@ -1301,67 +1570,32 @@ impl<S: VaultStorage> VaultService<S> {
         construct_res: &[Residue],
         clade_profile: &CladeConservationProfile,
         contact_positions: &[u16],
-    ) -> Vec<ConstructColumnViolationDto> {
-        let Some((aligned_cols, span_meta, mut all_violations)) =
-            crate::reader::viewport::evaluate_pinned_query_violations(
-                centroid_res,
-                construct_res,
-                clade_profile,
-            )
-        else {
-            return Vec::new();
+        is_exact_vault_member: bool,
+    ) -> (
+        Vec<ConstructColumnViolationDto>,
+        Option<Vec<Option<CentroidPos>>>,
+    ) {
+        let Some(eval) = evaluate_construct_domain_violations(&ConstructViolationEvalSpec {
+            query: construct_res,
+            centroid: centroid_res,
+            clade_profile: Some(clade_profile),
+            contact_positions,
+            is_exact_vault_member,
+        }) else {
+            return (Vec::new(), None);
         };
-        let start_q_0 = span_meta.map_or(0u16, |s| s.aligned_start_1based.get().saturating_sub(1));
-        for &c_idx in contact_positions {
-            if all_violations.iter().any(|v| v.centroid_col.0 == c_idx) {
-                continue;
-            }
-            let (Some(col_stat), Some(&aligned_b)) = (
-                clade_profile.columns.get(c_idx as usize),
-                aligned_cols.get(c_idx as usize),
-            ) else {
-                continue;
-            };
-            let defect = if aligned_b == b'-' {
-                Some(ConstructDefect::Deleted)
-            } else if let Some(actual) = Residue::from_ascii(aligned_b)
-                && actual != col_stat.dominant_residue
-            {
-                let non_gaps_before = aligned_cols[..c_idx as usize]
-                    .iter()
-                    .filter(|&&b| b != b'-')
-                    .count();
-                let q_pos =
-                    start_q_0.saturating_add(u16::try_from(non_gaps_before).unwrap_or(u16::MAX));
-                Some(ConstructDefect::Substituted {
-                    query_pos: QueryPos(q_pos),
-                    actual,
-                })
-            } else {
-                None
-            };
-            if let Some(defect) = defect {
-                all_violations.push(crate::reader::ConstructViolation {
-                    centroid_col: CentroidPos(c_idx),
-                    conserved_residue: col_stat.dominant_residue,
-                    defect,
-                    shannon_entropy_bits: col_stat.shannon_entropy_bits,
-                    clade_occupancy: col_stat.occupancy,
-                });
-            }
-        }
-        all_violations.sort_by_key(|v| {
-            (
-                contact_positions.binary_search(&v.centroid_col.0).is_err(),
-                v.centroid_col.0,
-            )
-        });
-        all_violations
+        let dtos = eval
+            .violations
             .into_iter()
             .take(16)
             .map(|v| {
                 let (defect_kind, query_pos_1based, actual_residue) = match v.defect {
-                    ConstructDefect::Deleted => (ConstructDefectKind::Deleted, None, None),
+                    ConstructDefect::Deleted { junction_query_pos } => (
+                        ConstructDefectKind::Deleted,
+                        (junction_query_pos.0 != u16::MAX)
+                            .then(|| junction_query_pos.0.saturating_add(1)),
+                        None,
+                    ),
                     ConstructDefect::Substituted { query_pos, actual } => (
                         ConstructDefectKind::Substituted,
                         Some(query_pos.0.saturating_add(1)),
@@ -1380,7 +1614,8 @@ impl<S: VaultStorage> VaultService<S> {
                     actual_residue,
                 }
             })
-            .collect()
+            .collect();
+        (dtos, Some(eval.query_to_centroid_col))
     }
 
     fn evaluate_optional_batch_and_dms(
@@ -1484,32 +1719,62 @@ impl<S: VaultStorage> VaultService<S> {
         top_hit: &TransitiveClusterHit,
         query_residues: &[Residue],
     ) -> Vec<OrthologBackupDto> {
+        if top_hit.cov_query < 80 || query_residues.is_empty() {
+            return Vec::new();
+        }
         let view = self.reader.index_view();
         let meta = self.reader.metadata();
         let range = view.cluster_seq_id_range(top_hit.cluster_id);
         if range.is_empty() {
             return Vec::new();
         }
+        let q_len = u32::try_from(query_residues.len()).unwrap_or(u32::MAX);
+        let first_raw_sid = range.start;
         let mut cluster_cache = None;
         let mut seq_scratch = Vec::new();
         let mut raw_candidates = Vec::new();
-        for raw_sid in range.take(24) {
+        let mut decoded_count = 0usize;
+        for raw_sid in range.take(96) {
+            if decoded_count >= 24 {
+                break;
+            }
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
             };
+            let Some(entry) = view.seq_entry(sid) else {
+                continue;
+            };
+            let cand_len = u32::from(entry.seq_len);
+            if cand_len * 100 < q_len * 85 || cand_len * 100 > q_len * 115 {
+                continue;
+            }
+            let (pct_id_to_centroid, cov_to_centroid) = if raw_sid == first_raw_sid {
+                (100u8, 100u8)
+            } else {
+                (entry.pct_id_to_centroid, entry.cov_to_centroid)
+            };
+            if cov_to_centroid < 80 {
+                continue;
+            }
             if self
                 .reader
                 .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut seq_scratch)
                 .is_err()
-                || seq_scratch == query_residues
             {
+                continue;
+            }
+            decoded_count += 1;
+            if seq_scratch == query_residues {
+                continue;
+            }
+            let actual_len = u32::try_from(seq_scratch.len()).unwrap_or(u32::MAX);
+            if actual_len * 100 < q_len * 85 || actual_len * 100 > q_len * 115 {
                 continue;
             }
             let bio = BiophysicsSummaryDto::from_residues(&seq_scratch);
             if bio.tm_helices > 0 || bio.gravy > 0.15 {
                 continue;
             }
-            let pct_id_to_centroid = view.seq_entry(sid).map_or(100, |e| e.pct_id_to_centroid);
             let sequence: String = seq_scratch
                 .iter()
                 .map(|r| char::from(r.to_ascii_upper()))
@@ -1519,8 +1784,9 @@ impl<S: VaultStorage> VaultService<S> {
         raw_candidates.sort_by(|a, b| {
             a.2.tm_helices
                 .cmp(&b.2.tm_helices)
-                .then_with(|| a.2.cys_count.cmp(&b.2.cys_count))
+                .then_with(|| (b.1 / 10).cmp(&(a.1 / 10)))
                 .then_with(|| a.2.gravy.total_cmp(&b.2.gravy))
+                .then_with(|| a.2.cys_count.cmp(&b.2.cys_count))
                 .then_with(|| b.1.cmp(&a.1))
         });
         raw_candidates
@@ -1556,105 +1822,28 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         chains: &[ChainViabilityDto],
         paired_msa: Option<&SynthesizedPairedMsa>,
-        precomputed_paired_counts: Option<(usize, usize)>,
+        precomputed_paired_counts: Option<MultimerPairingSummary>,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) -> ComplexPairingEvaluation {
         if chains.len() <= 1 {
-            if let Some(first) = chains.first() {
-                diagnostics.push(ConstructDiagnosticItemDto {
-                    severity: ConstructDiagnosticSeverity::Skipped,
-                    category: ConstructDiagnosticCategory::MultimerCoEvolution,
-                    chain_index: Some(first.chain_index),
-                    chain_header: Some(first.header.clone()),
-                    span_1based: None,
-                    code: "MULTIMER_PAIRING_SKIPPED".to_owned(),
-                    message: "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
-                    remediation: None,
-                    action_kind: None,
-                    action_payload: None,
-                });
-            }
-            return ComplexPairingEvaluation {
-                compartment_conflict: false,
-                compartment_summary:
-                    "Monomer target (inter-chain pairing and compartment cross-check not applicable)."
-                        .to_owned(),
-                paired_species_count: 0,
-                operon_pair_count: 0,
-            };
+            return emit_monomer_pairing_skipped(chains, diagnostics);
         }
-        let (paired_species_count, operon_pair_count) = precomputed_paired_counts
-            .unwrap_or_else(|| self.count_paired_and_operon_rows(paired_msa));
-
-        if has_multimer_compartment_conflict(chains) {
-            let msg = "Compartment mismatch across chains (intracellular cytoplasm/nucleus vs. secreted/extracellular); verify biological co-localization.".to_owned();
-            diagnostics.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Error,
-                category: ConstructDiagnosticCategory::MultimerCoEvolution,
-                chain_index: None,
-                chain_header: None,
-                span_1based: None,
-                code: "MULTIMER_COMPARTMENT_CONFLICT".to_owned(),
-                message: msg.clone(),
-                remediation: Some(
-                    "Verify that all chains co-localize in the same subcellular compartment or crop extracellular chains to interacting cytosolic domains.".to_owned(),
-                ),
-                action_kind: None,
-                action_payload: None,
-            });
-            return ComplexPairingEvaluation {
-                compartment_conflict: true,
-                compartment_summary: msg,
+        let summary = precomputed_paired_counts.unwrap_or_else(|| {
+            let (paired_species_count, operon_pair_count) =
+                self.count_paired_and_operon_rows(paired_msa);
+            let total_chains = u8::try_from(chains.len()).unwrap_or(u8::MAX);
+            MultimerPairingSummary {
                 paired_species_count,
                 operon_pair_count,
-            };
-        }
-
-        if paired_species_count == 0 {
-            let msg = "0 shared species found across chains in taxonomic pairing index; chains may not co-evolve in the same organism.".to_owned();
-            diagnostics.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::MultimerCoEvolution,
-                chain_index: None,
-                chain_header: None,
-                span_1based: None,
-                code: "MULTIMER_ZERO_PAIRED_SPECIES".to_owned(),
-                message: msg.clone(),
-                remediation: Some(
-                    "Verify that chains form a biological complex in a shared taxon or audit against a wider taxonomic vault (e.g., UniRef30).".to_owned(),
-                ),
-                action_kind: None,
-                action_payload: None,
-            });
-            ComplexPairingEvaluation {
-                compartment_conflict: false,
-                compartment_summary: msg,
-                paired_species_count: 0,
-                operon_pair_count: 0,
+                max_subset_chains_paired: if paired_species_count > 0 {
+                    total_chains
+                } else {
+                    0
+                },
+                total_chains,
             }
-        } else {
-            let msg = format!(
-                "{paired_species_count} species-paired ortholog rows ({operon_pair_count} operon-proximal pairs, rank delta <= 10)."
-            );
-            diagnostics.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Pass,
-                category: ConstructDiagnosticCategory::MultimerCoEvolution,
-                chain_index: None,
-                chain_header: None,
-                span_1based: None,
-                code: "MULTIMER_SPECIES_PAIRING".to_owned(),
-                message: msg.clone(),
-                remediation: None,
-                action_kind: None,
-                action_payload: None,
-            });
-            ComplexPairingEvaluation {
-                compartment_conflict: false,
-                compartment_summary: msg,
-                paired_species_count,
-                operon_pair_count,
-            }
-        }
+        });
+        emit_multimer_pairing_and_compartment_outcome(chains, summary, diagnostics)
     }
 
     fn count_paired_and_operon_rows(
@@ -1890,8 +2079,22 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+struct ContextualMotifContext<'a> {
+    residues: &'a [Residue],
+    intent: ConstructCompartmentIntent,
+    has_signal_peptide: bool,
+    tm_helices: u8,
+    topology_spans: &'a [TopologySpanDto],
+    atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
+    states_3di: Option<&'a [pvault_core::types::State3Di]>,
+}
+
 fn scan_and_partition_chain_motifs(
     residues: &[Residue],
+    intent: ConstructCompartmentIntent,
+    has_signal_peptide: bool,
+    tm_helices: u8,
+    topology_spans: &[TopologySpanDto],
     pre_resolved_3d: Option<&super::discovery::PrecomputedCluster3d>,
 ) -> PartitionedChainMotifs {
     let aligned_3d = pre_resolved_3d.filter(|p3d| p3d.atoms0.len() == residues.len());
@@ -1900,7 +2103,16 @@ fn scan_and_partition_chain_motifs(
         .filter(|s| s.len() == residues.len());
     let atoms0_slice = aligned_3d.map(|p3d| p3d.atoms0.as_slice());
     let matched_motifs = crate::prosite::scan_sequence_motifs(residues, states_3di_slice, false);
-    let mut out = partition_chain_motifs(&matched_motifs, atoms0_slice, residues);
+    let ctx = ContextualMotifContext {
+        residues,
+        intent,
+        has_signal_peptide,
+        tm_helices,
+        topology_spans,
+        atoms0: atoms0_slice,
+        states_3di: states_3di_slice,
+    };
+    let mut out = partition_chain_motifs(&matched_motifs, &ctx);
     if let Some(p3d) = pre_resolved_3d {
         for cf in &p3d.resolved_3d.bound_cofactors {
             let cf_str = cf.as_str().to_owned();
@@ -1912,22 +2124,66 @@ fn scan_and_partition_chain_motifs(
     out
 }
 
+#[inline]
+fn is_nucleotide_ploop_motif(m: &crate::prosite::MatchedCatalogMotifDto) -> bool {
+    let id = m.id.as_str();
+    let handle = m.handle.as_str();
+    id.contains("walker_a")
+        || id.contains("kinase_gly")
+        || id.contains("protein_kinase_atp")
+        || id.contains("p_loop")
+        || id.contains("rossmann")
+        || handle.contains("walker_a")
+        || handle.contains("kinase_gly")
+        || handle.contains("protein_kinase_atp")
+        || handle.contains("rossmann")
+        || matches!(m.secondary_id.as_deref(), Some("PS00017" | "PS00107"))
+}
+
+fn scan_unconditional_nglyc_spans(
+    residues: &[Residue],
+    topology_spans: &[TopologySpanDto],
+) -> Vec<[u16; 2]> {
+    let mut spans = Vec::new();
+    for (i, w) in residues.windows(4).enumerate() {
+        if w[0] == Residue::N
+            && w[1] != Residue::P
+            && matches!(w[2], Residue::S | Residue::T)
+            && w[3] != Residue::P
+        {
+            let Ok(start_1based) = u16::try_from(i + 1) else {
+                continue;
+            };
+            let end_1based = start_1based.saturating_add(3);
+            let in_sp_or_tm = topology_spans.iter().any(|sp| {
+                matches!(
+                    sp.kind,
+                    TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
+                ) && sp.start_pos <= end_1based
+                    && sp.end_pos >= start_1based
+            });
+            if !in_sp_or_tm {
+                spans.push([start_1based, end_1based]);
+            }
+        }
+    }
+    spans
+}
+
 fn partition_chain_motifs(
     matched_motifs: &[crate::prosite::MatchedCatalogMotifDto],
-    atoms0_slice: Option<&[pvault_3d::nerf::BackboneResidueAtoms]>,
-    residues: &[Residue],
+    ctx: &ContextualMotifContext<'_>,
 ) -> PartitionedChainMotifs {
+    let _ = ctx.states_3di;
     let mut liability_motifs = Vec::new();
     let mut cofactor_hints = Vec::new();
-    let mut nglyc_spans = Vec::new();
+    let nglyc_spans = scan_unconditional_nglyc_spans(ctx.residues, ctx.topology_spans);
+    let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
+
     for m in matched_motifs {
-        if m.id == "n_glycosylation"
-            || m.handle == "@n_glycosylation"
-            || m.handle == "ASN_GLYCOSYLATION"
-            || m.secondary_id.as_deref() == Some("PS00001")
-        {
+        if is_nucleotide_ploop_motif(m) {
             for sp in &m.spans {
-                nglyc_spans.push([sp.start_pos, sp.end_pos]);
+                ploop_spans.push([sp.start_pos, sp.end_pos]);
             }
         }
         if matches!(
@@ -1944,12 +2200,11 @@ fn partition_chain_motifs(
             liability_motifs.push(format!("@{handle_tag} ({}{span_suffix})", m.name));
         } else if matches!(m.category, crate::prosite::MotifCategory::CofactorMetal) {
             if (m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h")
-                && let Some(atoms) = atoms0_slice
+                && let Some(atoms) = ctx.atoms0
                 && !m.spans.iter().any(|sp| {
-                    pvault_3d::is_alpha_helical_i_i4_segment(
-                        atoms,
-                        usize::from(sp.start_pos.saturating_sub(1)),
-                    )
+                    let h0 = usize::from(sp.start_pos.saturating_sub(1));
+                    pvault_3d::is_alpha_helical_i_i4_segment(atoms, h0)
+                        && pvault_3d::has_3d_third_metal_ligand_near_hx3h(atoms, ctx.residues, h0)
                 })
             {
                 continue;
@@ -1959,33 +2214,35 @@ fn partition_chain_motifs(
             }
         }
     }
-    for (i, w) in residues.windows(4).enumerate() {
-        let is_sea_motif = (w[0] == Residue::G
-            && w[1] == Residue::S
-            && matches!(
-                w[2],
-                Residue::L | Residue::V | Residue::I | Residue::F | Residue::M
-            )
-            && matches!(
-                w[3],
-                Residue::L | Residue::V | Residue::I | Residue::F | Residue::M
-            ))
-            || (matches!(
-                w[0],
-                Residue::L | Residue::V | Residue::I | Residue::F | Residue::M
-            ) && w[1] == Residue::G
-                && w[2] == Residue::S
+
+    let sea_compartment_eligible = ctx.intent == ConstructCompartmentIntent::Secreted
+        || ctx.has_signal_peptide
+        || ctx.tm_helices > 0;
+    if sea_compartment_eligible {
+        for (i, w) in ctx.residues.windows(3).enumerate() {
+            let is_canonical_sea = w[0] == Residue::G
+                && w[1] == Residue::S
                 && matches!(
-                    w[3],
-                    Residue::L | Residue::V | Residue::I | Residue::F | Residue::M
-                ));
-        if is_sea_motif {
+                    w[2],
+                    Residue::I | Residue::V | Residue::L | Residue::F | Residue::W
+                );
+            if !is_canonical_sea {
+                continue;
+            }
             let start_1based = u16::try_from(i + 1).unwrap_or(u16::MAX);
-            let end_1based = start_1based.saturating_add(3);
-            liability_motifs.push(format!(
-                "@sea_autoproteolysis (SEA-like Gly|Ser autoproteolysis motif [{start_1based}..={end_1based}])"
-            ));
-            break;
+            let end_1based = start_1based.saturating_add(2);
+            let overlaps_ploop = ploop_spans
+                .iter()
+                .any(|&[ps, pe]| ps <= end_1based && pe >= start_1based);
+            let helical_cleavage_site = ctx
+                .atoms0
+                .is_some_and(|atoms| pvault_3d::is_residue_in_alpha_helix_3d(atoms, i + 1));
+            if !overlaps_ploop && !helical_cleavage_site {
+                liability_motifs.push(format!(
+                    "@sea_autoproteolysis (SEA-like Gly|Ser autoproteolysis motif [{start_1based}..={end_1based}])"
+                ));
+                break;
+            }
         }
     }
     PartitionedChainMotifs {
@@ -2237,6 +2494,10 @@ fn evaluate_standalone_3d_rescue_without_cluster(
             quaternary_interface_mask: Some(quaternary_interface_mask),
             construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
             atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+            metal_coordinated_construct_positions: surf_ctx
+                .surface_audit
+                .as_ref()
+                .map(|s| s.metal_coordinated_residues.as_slice()),
         },
     );
     let mut pross_rescue_mutations =
@@ -2302,14 +2563,12 @@ fn evaluate_mature_buffer_and_boundary_caps(
     )
 }
 
-fn finalize_chain_variants_and_diagnostics(
+fn finalize_chain_diagnostics_and_status(
     chain_dto: &mut ChainViabilityDto,
-    residues: &[Residue],
     query: &ConstructAuditQuery<'_>,
     nglyc_spans: &[[u16; 2]],
     quaternary_interface_mask: &[bool],
 ) -> Vec<ConstructDiagnosticItemDto> {
-    chain_dto.recommended_variants = synthesize_chain_variant_panel(residues, chain_dto);
     let chain_diags = build_single_chain_diagnostics(
         chain_dto,
         query.intent,
@@ -2329,6 +2588,7 @@ fn finalize_chain_variants_and_diagnostics(
     chain_diags
 }
 
+#[cfg(test)]
 fn synthesize_chain_variant_panel(
     raw_residues: &[Residue],
     chain: &ChainViabilityDto,
@@ -2342,6 +2602,68 @@ fn synthesize_chain_variant_panel(
     )
 }
 
+/// Shared borrowed context for conservation-, metal-, and interface-gated construct variant
+/// synthesis (`INV-WAVE3-MUTABILITY-GATE-2`).
+pub struct VariantSynthesisContext<'a> {
+    pub header: &'a str,
+    pub raw_residues: &'a [Residue],
+    pub soluble_core_crop: &'a SolubleCoreCropDto,
+    pub surface_audit: Option<&'a ChainSurfaceAuditDto>,
+    pub construct_rescue: Option<&'a ConstructRescueReportDto>,
+    pub clade_profile: Option<&'a CladeConservationProfile>,
+    pub aligned_query_cols: Option<&'a [Option<CentroidPos>]>,
+    pub quaternary_interface_mask: &'a [bool],
+}
+
+fn collect_gated_cys_scrub_candidates(
+    ctx: &VariantSynthesisContext<'_>,
+    surf: &ChainSurfaceAuditDto,
+) -> Vec<u16> {
+    let mut ranked: Vec<(u8, f32, u16)> = Vec::new();
+    for cys in &surf.exposed_free_cysteines {
+        if cys.hse_up > 6 {
+            continue;
+        }
+        let idx0 = usize::from(cys.residue_1based.saturating_sub(1));
+        if idx0 >= ctx.raw_residues.len() || ctx.raw_residues[idx0] != Residue::C {
+            continue;
+        }
+        if ctx
+            .quaternary_interface_mask
+            .get(idx0)
+            .copied()
+            .unwrap_or(false)
+            || surf
+                .metal_coordinated_residues
+                .binary_search(&cys.residue_1based)
+                .is_ok()
+        {
+            continue;
+        }
+        let mut wt_cys_freq = 0.0f32;
+        if let (Some(prof), Some(cols)) = (ctx.clade_profile, ctx.aligned_query_cols)
+            && let Some(Some(c_pos)) = cols.get(idx0)
+            && let Some(col_stat) = prof.columns.get(usize::from(c_pos.0))
+            && col_stat.non_gap_count >= 2
+        {
+            wt_cys_freq = col_stat.aa_frequencies[Residue::C.as_usize()];
+            if wt_cys_freq >= 0.50 || col_stat.shannon_entropy_bits <= 1.20 {
+                continue;
+            }
+        }
+        ranked.push((cys.hse_up, wt_cys_freq, cys.residue_1based));
+    }
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.truncate(4);
+    let mut positions: Vec<u16> = ranked.into_iter().map(|(_, _, pos)| pos).collect();
+    positions.sort_unstable();
+    positions
+}
+
 /// Synthesizes up to 5 actionable construct variants (`wt_cropped_core`, `cys_scrubbed`,
 /// `pross_conservative`, `pross_aggressive`, `serp_crystallography`) from 1D/3D/evolutionary audit outputs (`RM-116`).
 #[must_use]
@@ -2352,95 +2674,47 @@ pub fn synthesize_variant_panel_from_components(
     surface_audit: Option<&ChainSurfaceAuditDto>,
     construct_rescue: Option<&ConstructRescueReportDto>,
 ) -> Vec<SynthesizedConstructVariantDto> {
+    synthesize_variant_panel_with_context(&VariantSynthesisContext {
+        header,
+        raw_residues,
+        soluble_core_crop,
+        surface_audit,
+        construct_rescue,
+        clade_profile: None,
+        aligned_query_cols: None,
+        quaternary_interface_mask: &[],
+    })
+}
+
+/// Synthesizes up to 5 actionable construct variants (`wt_cropped_core`, `cys_scrubbed`,
+/// `pross_conservative`, `pross_aggressive`, `serp_crystallography`) enforcing clade conservation,
+/// 3D metal coordination, and quaternary interface mutability gates (`INV-WAVE3-MUTABILITY-GATE-2`).
+#[must_use]
+pub fn synthesize_variant_panel_with_context(
+    ctx: &VariantSynthesisContext<'_>,
+) -> Vec<SynthesizedConstructVariantDto> {
+    let raw_residues = ctx.raw_residues;
     if raw_residues.is_empty() {
         return Vec::new();
     }
     let wt_gravy = BiophysicsSummaryDto::from_residues(raw_residues).gravy;
     let full_end = u16::try_from(raw_residues.len()).unwrap_or(u16::MAX).max(1);
     let full_span = [1u16, full_end];
-    let wt_exposed_cys = surface_audit.map_or(0usize, |s| s.exposed_free_cysteines.len());
+    let wt_exposed_cys = ctx
+        .surface_audit
+        .map_or(0usize, |s| s.exposed_free_cysteines.len());
     let mut panel = Vec::with_capacity(5);
 
-    if soluble_core_crop.crop_applied
-        && !soluble_core_crop.contains_transmembrane_helix()
-        && (soluble_core_crop.recommended_start_pos > 1
-            || usize::from(soluble_core_crop.recommended_end_pos) < raw_residues.len())
-    {
-        let start0 = usize::from(soluble_core_crop.recommended_start_pos.saturating_sub(1))
-            .min(raw_residues.len());
-        let end0 = usize::from(soluble_core_crop.recommended_end_pos)
-            .min(raw_residues.len())
-            .max(start0);
-        if end0 > start0 {
-            let cropped = &raw_residues[start0..end0];
-            let rem_cys = surface_audit.map_or(0usize, |s| {
-                s.exposed_free_cysteines
-                    .iter()
-                    .filter(|c| {
-                        c.residue_1based >= soluble_core_crop.recommended_start_pos
-                            && c.residue_1based <= soluble_core_crop.recommended_end_pos
-                    })
-                    .count()
-            });
-            panel.push(build_synthesized_variant_entry(VariantEntrySpec {
-                header,
-                wt_gravy,
-                variant_id: "wt_cropped_core",
-                label: "Soluble Core Crop",
-                rationale: format!(
-                    "Truncates terminal signal/TM/disordered overhangs to soluble core {}..={}.",
-                    soluble_core_crop.recommended_start_pos, soluble_core_crop.recommended_end_pos
-                ),
-                crop_span_1based: [
-                    soluble_core_crop.recommended_start_pos,
-                    soluble_core_crop.recommended_end_pos,
-                ],
-                mutations_applied: Vec::new(),
-                predicted_delta_sap_8a: 0.0,
-                remaining_exposed_free_cys: rem_cys,
-                variant_residues: cropped,
-            }));
-        }
-    }
+    append_cropped_core_variant(ctx, wt_gravy, &mut panel);
+    append_cys_scrubbed_variant(ctx, wt_gravy, full_span, &mut panel);
 
-    if let Some(surf) = surface_audit
-        && !surf.exposed_free_cysteines.is_empty()
-    {
-        let mut mutated = raw_residues.to_vec();
-        let mut mut_labels = Vec::with_capacity(surf.exposed_free_cysteines.len());
-        for cys in &surf.exposed_free_cysteines {
-            let idx0 = usize::from(cys.residue_1based.saturating_sub(1));
-            if idx0 < mutated.len() && mutated[idx0] == Residue::C {
-                mutated[idx0] = Residue::S;
-                mut_labels.push(format!("C{}S", cys.residue_1based));
-            }
-        }
-        if !mut_labels.is_empty() {
-            panel.push(build_synthesized_variant_entry(VariantEntrySpec {
-                header,
-                wt_gravy,
-                variant_id: "cys_scrubbed",
-                label: "Free-Cys Scrubbed",
-                rationale: format!(
-                    "Replaces {} solvent-exposed unpaired Cys with isosteric Ser while preserving buried/disulfide Cys.",
-                    mut_labels.len()
-                ),
-                crop_span_1based: full_span,
-                mutations_applied: mut_labels,
-                predicted_delta_sap_8a: 0.0,
-                remaining_exposed_free_cys: 0,
-                variant_residues: &mutated,
-            }));
-        }
-    }
-
-    if let Some(rescue) = construct_rescue {
+    if let Some(rescue) = ctx.construct_rescue {
         append_pross_and_serp_variants(
             &ProssSerpVariantCtx {
-                header,
+                header: ctx.header,
                 raw_residues,
                 wt_gravy,
-                soluble_core_crop,
+                soluble_core_crop: ctx.soluble_core_crop,
                 full_span,
                 wt_exposed_cys,
             },
@@ -2450,6 +2724,107 @@ pub fn synthesize_variant_panel_from_components(
     }
 
     panel
+}
+
+fn append_cropped_core_variant(
+    ctx: &VariantSynthesisContext<'_>,
+    wt_gravy: f32,
+    panel: &mut Vec<SynthesizedConstructVariantDto>,
+) {
+    let soluble_core_crop = ctx.soluble_core_crop;
+    let raw_residues = ctx.raw_residues;
+    if !soluble_core_crop.crop_applied
+        || soluble_core_crop.contains_transmembrane_helix()
+        || (soluble_core_crop.recommended_start_pos <= 1
+            && usize::from(soluble_core_crop.recommended_end_pos) >= raw_residues.len())
+    {
+        return;
+    }
+    let start0 = usize::from(soluble_core_crop.recommended_start_pos.saturating_sub(1))
+        .min(raw_residues.len());
+    let end0 = usize::from(soluble_core_crop.recommended_end_pos)
+        .min(raw_residues.len())
+        .max(start0);
+    if end0 <= start0 {
+        return;
+    }
+    let cropped = &raw_residues[start0..end0];
+    let rem_cys = ctx.surface_audit.map_or(0usize, |s| {
+        s.exposed_free_cysteines
+            .iter()
+            .filter(|c| {
+                c.residue_1based >= soluble_core_crop.recommended_start_pos
+                    && c.residue_1based <= soluble_core_crop.recommended_end_pos
+            })
+            .count()
+    });
+    panel.push(build_synthesized_variant_entry(VariantEntrySpec {
+        header: ctx.header,
+        wt_gravy,
+        variant_id: "wt_cropped_core",
+        label: "Soluble Core Crop",
+        rationale: format!(
+            "Truncates terminal signal/TM/disordered overhangs to soluble core {}..={}.",
+            soluble_core_crop.recommended_start_pos, soluble_core_crop.recommended_end_pos
+        ),
+        crop_span_1based: [
+            soluble_core_crop.recommended_start_pos,
+            soluble_core_crop.recommended_end_pos,
+        ],
+        mutations_applied: Vec::new(),
+        predicted_delta_sap_8a: 0.0,
+        remaining_exposed_free_cys: rem_cys,
+        variant_residues: cropped,
+    }));
+}
+
+fn append_cys_scrubbed_variant(
+    ctx: &VariantSynthesisContext<'_>,
+    wt_gravy: f32,
+    full_span: [u16; 2],
+    panel: &mut Vec<SynthesizedConstructVariantDto>,
+) {
+    let Some(surf) = ctx.surface_audit else {
+        return;
+    };
+    if surf.exposed_free_cysteines.is_empty() {
+        return;
+    }
+    let chosen_positions = collect_gated_cys_scrub_candidates(ctx, surf);
+    if chosen_positions.is_empty() {
+        return;
+    }
+    let mut mutated = ctx.raw_residues.to_vec();
+    let mut mut_labels = Vec::with_capacity(chosen_positions.len());
+    for pos_1based in chosen_positions {
+        let idx0 = usize::from(pos_1based.saturating_sub(1));
+        if idx0 < mutated.len() && mutated[idx0] == Residue::C {
+            mutated[idx0] = Residue::S;
+            mut_labels.push(format!("C{pos_1based}S"));
+        }
+    }
+    if mut_labels.is_empty() {
+        return;
+    }
+    let rem_exposed = surf
+        .exposed_free_cysteines
+        .len()
+        .saturating_sub(mut_labels.len());
+    panel.push(build_synthesized_variant_entry(VariantEntrySpec {
+        header: ctx.header,
+        wt_gravy,
+        variant_id: "cys_scrubbed",
+        label: "Free-Cys Scrubbed",
+        rationale: format!(
+            "Replaces {} hyper-exposed unconserved unpaired Cys (HSE-up <= 6, Cys freq < 50%, cap 4) with isosteric Ser while preserving conserved/interface/metal/disulfide Cys.",
+            mut_labels.len()
+        ),
+        crop_span_1based: full_span,
+        mutations_applied: mut_labels,
+        predicted_delta_sap_8a: 0.0,
+        remaining_exposed_free_cys: rem_exposed,
+        variant_residues: &mutated,
+    }));
 }
 
 struct ProssSerpVariantCtx<'a> {
@@ -3009,6 +3384,8 @@ mod tests {
                     coord_8a: 2,
                 }],
                 buried_free_cysteines_count: 0,
+                metal_coordinated_cysteines_count: 0,
+                metal_coordinated_residues: Vec::new(),
                 electrostatic_patches: Vec::new(),
                 dipole_moment_debye: 520.0,
                 dipole_per_100aa: 180.0,
@@ -3208,7 +3585,18 @@ mod tests {
         ];
         let sheet_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&sheet_seq, &sheet_angles);
         let raw_motifs = crate::prosite::scan_sequence_motifs(&sheet_seq, None, false);
-        let partitioned = partition_chain_motifs(&raw_motifs, Some(&sheet_atoms), &sheet_seq);
+        let partitioned = partition_chain_motifs(
+            &raw_motifs,
+            &ContextualMotifContext {
+                residues: &sheet_seq,
+                intent: ConstructCompartmentIntent::Secreted,
+                has_signal_peptide: false,
+                tm_helices: 0,
+                topology_spans: &[],
+                atoms0: Some(&sheet_atoms),
+                states_3di: None,
+            },
+        );
         assert!(
             partitioned.cofactor_hints.is_empty(),
             "Non-helical beta-strand H-x(3)-H must be filtered out when 3D coordinates are present"
@@ -3218,18 +3606,25 @@ mod tests {
                 .liability_motifs
                 .iter()
                 .any(|m| m.starts_with("@sea_autoproteolysis")),
-            "SEA-like LGSI autoproteolysis motif must be recorded"
+            "SEA-like GSI autoproteolysis motif must be recorded under Secreted context"
         );
     }
 
     fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
         let mut bio = BiophysicsSummaryDto::from_residues(dag1);
         let soluble_core_crop = compute_soluble_core_crop(dag1);
-        bio.longest_idr = bio.longest_idr.max(soluble_core_crop.max_idr_span_len_q());
+        bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
         let dag1_motifs = partition_chain_motifs(
             &crate::prosite::scan_sequence_motifs(dag1, None, false),
-            None,
-            dag1,
+            &ContextualMotifContext {
+                residues: dag1,
+                intent: ConstructCompartmentIntent::Cytosolic,
+                has_signal_peptide: bio.has_signal_peptide,
+                tm_helices: bio.tm_helices,
+                topology_spans: &soluble_core_crop.topology_spans,
+                atoms0: None,
+                states_3di: None,
+            },
         );
         let mut dto = ChainViabilityDto {
             chain_index: 0,
@@ -3292,6 +3687,8 @@ mod tests {
                 ],
                 exposed_free_cysteines: Vec::new(),
                 buried_free_cysteines_count: 1,
+                metal_coordinated_cysteines_count: 0,
+                metal_coordinated_residues: Vec::new(),
                 electrostatic_patches: Vec::new(),
                 dipole_moment_debye: 280.0,
                 dipole_per_100aa: 56.0,
@@ -3918,6 +4315,10 @@ mod tests {
                 quaternary_interface_mask: None,
                 construct_topology_exclude_mask: Some(&surf_full.construct_topo_mask),
                 atom_topology_exclude_mask: Some(&surf_full.atom_topo_mask),
+                metal_coordinated_construct_positions: surf_full
+                    .surface_audit
+                    .as_ref()
+                    .map(|s| s.metal_coordinated_residues.as_slice()),
             },
         );
         for (atom_idx, prior) in priors_full.iter().enumerate() {
@@ -3975,6 +4376,10 @@ mod tests {
                 quaternary_interface_mask: None,
                 construct_topology_exclude_mask: Some(&surf_crop.construct_topo_mask),
                 atom_topology_exclude_mask: Some(&surf_crop.atom_topo_mask),
+                metal_coordinated_construct_positions: surf_crop
+                    .surface_audit
+                    .as_ref()
+                    .map(|s| s.metal_coordinated_residues.as_slice()),
             },
         );
         for (atom_idx, prior) in priors_crop.iter().enumerate().take(391).skip(2) {
@@ -3993,5 +4398,370 @@ mod tests {
                 cropped_689[usize::from(m.position_1based) - 1].to_char()
             );
         }
+    }
+
+    fn make_wave3_metal_atom(
+        zn: [f32; 3],
+        dir_raw: [f32; 3],
+        r_cb: f32,
+        cos_u: f32,
+    ) -> pvault_3d::nerf::BackboneResidueAtoms {
+        let len_d =
+            (dir_raw[0] * dir_raw[0] + dir_raw[1] * dir_raw[1] + dir_raw[2] * dir_raw[2]).sqrt();
+        let d_out = [dir_raw[0] / len_d, dir_raw[1] / len_d, dir_raw[2] / len_d];
+        let d_to_zn = [-d_out[0], -d_out[1], -d_out[2]];
+        let cb = [
+            zn[0] + r_cb * d_out[0],
+            zn[1] + r_cb * d_out[1],
+            zn[2] + r_cb * d_out[2],
+        ];
+        let seed = if d_to_zn[0].abs() < 0.8 {
+            [1.0_f32, 0.0, 0.0]
+        } else {
+            [0.0_f32, 1.0, 0.0]
+        };
+        let p_raw = pvault_3d::nerf::cross(d_to_zn, seed);
+        let p_len = (p_raw[0] * p_raw[0] + p_raw[1] * p_raw[1] + p_raw[2] * p_raw[2]).sqrt();
+        let perp = [p_raw[0] / p_len, p_raw[1] / p_len, p_raw[2] / p_len];
+        let sin_u = (1.0 - cos_u * cos_u).max(0.0).sqrt();
+        let u_cb = [
+            cos_u * d_to_zn[0] + sin_u * perp[0],
+            cos_u * d_to_zn[1] + sin_u * perp[1],
+            cos_u * d_to_zn[2] + sin_u * perp[2],
+        ];
+        let ca = [
+            cb[0] - 1.521 * u_cb[0],
+            cb[1] - 1.521 * u_cb[1],
+            cb[2] - 1.521 * u_cb[2],
+        ];
+        pvault_3d::nerf::BackboneResidueAtoms {
+            n: [ca[0] - 1.2, ca[1] + 0.7, ca[2]],
+            ca,
+            c: [ca[0] + 1.2, ca[1] + 0.8, ca[2]],
+            o: [ca[0] + 2.0, ca[1] + 1.2, ca[2]],
+            cb,
+        }
+    }
+
+    #[test]
+    fn wave3_metal_serde_crop_recount_and_c2h2_pross_serp_protection() {
+        let zn = [0.0_f32, 0.0, 0.0];
+        let dirs = [
+            [1.0_f32, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ];
+        // Zif268-like C2-H2 construct (36 aa): Cys at 5, 8 (1-based 6, 9); distal NE2 His at 21, 25 (1-based 22, 26)
+        let mut seq = vec![Residue::K; 36];
+        seq[5] = Residue::C;
+        seq[8] = Residue::C;
+        seq[21] = Residue::H;
+        seq[25] = Residue::H;
+        let mut atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..seq.len())
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "test idx <= 36")]
+                let x = (i as f32) * 18.0 + 100.0;
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [x - 1.0, 0.0, 0.0],
+                    ca: [x, 0.0, 0.0],
+                    c: [x + 1.0, 0.0, 0.0],
+                    o: [x + 1.5, 1.0, 0.0],
+                    cb: [x, 1.5, 0.0],
+                }
+            })
+            .collect();
+        atoms[5] = make_wave3_metal_atom(zn, dirs[0], 3.40, 0.45);
+        atoms[8] = make_wave3_metal_atom(zn, dirs[1], 3.40, 0.45);
+        atoms[21] = make_wave3_metal_atom(zn, dirs[2], 5.55, 0.55);
+        atoms[25] = make_wave3_metal_atom(zn, dirs[3], 5.55, 0.55);
+
+        let p3d = build_synthetic_precomputed_3d(&seq, atoms, None);
+        let surf_full = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&p3d),
+            &seq,
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
+        );
+        let sa = surf_full.surface_audit.as_ref().expect("surface audit");
+        assert_eq!(sa.metal_coordinated_cysteines_count, 2);
+        assert_eq!(sa.metal_coordinated_residues, vec![6, 9, 22, 26]);
+        assert!(sa.exposed_free_cysteines.is_empty());
+
+        // Crop construct to aa 12..=36 (retaining only His22/His26, excising Cys6/Cys9):
+        // projected metal_coordinated_cysteines_count MUST recount mapped Cys -> 0 (while protecting mapped His!)
+        let cropped = seq[11..].to_vec();
+        let proj_crop = AtomConstructProjection::build(&p3d, &cropped);
+        let (_, raw_sum) =
+            pvault_3d::compute_spatial_conservation_hse_and_sap(&p3d.atoms0, Some(&seq), None);
+        let cropped_sa = proj_crop.project_surface_summary(raw_sum, &cropped);
+        assert_eq!(cropped_sa.metal_coordinated_cysteines_count, 0);
+        assert_eq!(cropped_sa.metal_coordinated_residues, vec![11, 15]);
+
+        // Verify PROSS & SERp protect BOTH coordinating Cys (6, 9) and coordinating His (22, 26)
+        let rescue_orphan =
+            evaluate_standalone_3d_rescue_without_cluster(&seq, Some(&p3d), &surf_full, &[]);
+        for m in &rescue_orphan.pross_rescue_mutations {
+            assert!(
+                ![6u16, 9, 22, 26].contains(&m.position_1based),
+                "PROSS mutated coordinating Cys/His: {m:?}"
+            );
+        }
+        for p in &rescue_orphan.serp_patches {
+            for pos in p.start_1based..=p.end_1based {
+                assert!(
+                    ![6u16, 9, 22, 26].contains(&pos),
+                    "SERp mutated coordinating Cys/His at {pos}: {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
+        let parse =
+            |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+        let kin10 = parse(concat!(
+            "MDGSGTGSRSGVESILPNYKLGRTLGIGSFGRVKIAEHALTGHKVAIKILNRRKIKNMEM",
+            "EEKVRREIKILRLFMHPHIIRLYEVIETPTDIYLVMEYVNSGELFDYIVEKGRLQEDEAR",
+            "NFFQQIISGVEYCHRNMVVHRDLKPENLLLDSKCNVKIADFGLSNIMRDGHFLKTSCGSP",
+            "NYAAPEVISGKLYAGPEVDVWSCGVILYALLCGTLPFDDENIPNLFKKIKGGIYTLPSHL",
+            "SPGARDLIPRMLVVDPMKRVTIPEIRQHPWFQAHLPRYLAVPPPDTVQQAKKIDEEILQE",
+            "VINMGFDRNHLIESLRNRTQNDGTVTYYLILDNRFRASSGYLGAEFQETMEGTPRMHPAE",
+            "SVASPVSHRLPGLMEYQGVGLRSQYPVERKWALGLQSRAHPREIMTEVLKALQDLNVCWK",
+            "KIGHYNMKCRWVPNSSADGMLSNSMHDNNYFGDESSIIENEAAVKSPNVVKFEIQLYKTR",
+            "DDKYLLDLQRVQGPQFLFLDLCAAFLAQLRVL"
+        ));
+        let flz1 = parse(concat!(
+            "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+            "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+            "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+        ));
+
+        let kin10_crop = compute_soluble_core_crop(&kin10);
+        for intent in [
+            ConstructCompartmentIntent::Cytosolic,
+            ConstructCompartmentIntent::Secreted,
+        ] {
+            let m = scan_and_partition_chain_motifs(
+                &kin10,
+                intent,
+                false,
+                0,
+                &kin10_crop.topology_spans,
+                None,
+            );
+            assert!(
+                !m.liability_motifs
+                    .iter()
+                    .any(|s| s.contains("sea_autoproteolysis")),
+                "KIN10 P-loop GSFG must never trigger @sea_autoproteolysis: {:?}",
+                m.liability_motifs
+            );
+            assert_eq!(m.nglyc_spans.len(), 2);
+        }
+
+        let flz1_crop = compute_soluble_core_crop(&flz1);
+        let flz1_m = scan_and_partition_chain_motifs(
+            &flz1,
+            ConstructCompartmentIntent::Cytosolic,
+            false,
+            0,
+            &flz1_crop.topology_spans,
+            None,
+        );
+        assert_eq!(flz1_m.nglyc_spans.len(), 3);
+        let mut flz1_dto = build_test_dag1_chain_dto(&flz1);
+        flz1_dto.has_signal_peptide = false;
+        flz1_dto.tm_helices = 0;
+        flz1_dto.soluble_core_crop = flz1_crop;
+        flz1_dto.chemical_liabilities =
+            scan_coil_gated_chemical_liabilities_with_3d(&flz1, None, None, None);
+        let flz1_diags_cyto = build_single_chain_diagnostics(
+            &flz1_dto,
+            ConstructCompartmentIntent::Cytosolic,
+            true,
+            &flz1_m.nglyc_spans,
+            &[],
+        );
+        let nglyc_skip = flz1_diags_cyto
+            .iter()
+            .find(|d| d.code == "SECRETED_NGLYC_SKIPPED")
+            .expect("SECRETED_NGLYC_SKIPPED");
+        assert!(
+            nglyc_skip
+                .message
+                .contains("(3 N-X-[S/T] motif(s) inactive)")
+        );
+        assert!(
+            flz1_diags_cyto
+                .iter()
+                .any(|d| d.code == "DEAMIDATION_RAPID_HALF_LIFE_WARN"
+                    && d.severity == ConstructDiagnosticSeverity::Warning)
+        );
+        assert!(
+            !flz1_diags_cyto
+                .iter()
+                .any(|d| d.code == "DEAMIDATION_RAPID_HALF_LIFE_ERROR")
+        );
+        let flz1_diags_sec = build_single_chain_diagnostics(
+            &flz1_dto,
+            ConstructCompartmentIntent::Secreted,
+            true,
+            &flz1_m.nglyc_spans,
+            &[],
+        );
+        assert!(
+            flz1_diags_sec
+                .iter()
+                .any(|d| d.code == "SECRETED_N_GLYCOSYLATION"
+                    && d.severity == ConstructDiagnosticSeverity::Warning)
+        );
+    }
+
+    #[test]
+    fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
+        let bare_hx3h: Vec<Residue> = "AAAHQKHHAAAA"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let pi = std::f32::consts::PI;
+        let bare_atoms = pvault_3d::nerf::synthesize_ideal_backbone(
+            &bare_hx3h,
+            &vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); bare_hx3h.len()],
+        );
+        let bare_p3d = build_synthetic_precomputed_3d(&bare_hx3h, bare_atoms.clone(), None);
+        let bare_m = scan_and_partition_chain_motifs(
+            &bare_hx3h,
+            ConstructCompartmentIntent::Cytosolic,
+            false,
+            0,
+            &[],
+            Some(&bare_p3d),
+        );
+        assert!(
+            !bare_m.cofactor_hints.iter().any(|h| h.contains("metal")),
+            "Bare helical H-x(3)-H without 3rd ligand must be suppressed: {:?}",
+            bare_m.cofactor_hints
+        );
+        let mut site_hx3h = bare_hx3h;
+        site_hx3h[10] = Residue::E;
+        let mut site_atoms = bare_atoms;
+        let mid_cb = [
+            f32::midpoint(site_atoms[3].cb[0], site_atoms[7].cb[0]),
+            f32::midpoint(site_atoms[3].cb[1], site_atoms[7].cb[1]),
+            f32::midpoint(site_atoms[3].cb[2], site_atoms[7].cb[2]),
+        ];
+        site_atoms[10].cb = [mid_cb[0] + 4.5, mid_cb[1], mid_cb[2]];
+        site_atoms[10].ca = [mid_cb[0] + 6.0, mid_cb[1], mid_cb[2]];
+        let site_p3d = build_synthetic_precomputed_3d(&site_hx3h, site_atoms, None);
+        let site_m = scan_and_partition_chain_motifs(
+            &site_hx3h,
+            ConstructCompartmentIntent::Cytosolic,
+            false,
+            0,
+            &[],
+            Some(&site_p3d),
+        );
+        assert!(
+            site_m
+                .cofactor_hints
+                .iter()
+                .any(|h| h.to_ascii_lowercase().contains("metal")),
+            "3-ligand H-x(3)-H + Glu within 4.5 A must emit cofactor hint: {:?}",
+            site_m.cofactor_hints
+        );
+    }
+
+    #[test]
+    fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
+        // 8 exposed Cys on a 30-aa construct:
+        // - pos 2 (idx 1): conserved in MSA (Cys freq = 0.80) -> MUST NOT mutate
+        // - pos 5 (idx 4): hse_up = 9 (> 6) -> MUST NOT mutate
+        // - pos 8 (idx 7): in quaternary_interface_mask -> MUST NOT mutate
+        // - pos 11, 14, 17, 20, 23 (5 hyper-exposed unconserved Cys, hse_up = 1..=5, Cys freq = 0.05) -> cap at 4!
+        let mut seq = vec![Residue::A; 30];
+        let cys_positions_1b = [2u16, 5, 8, 11, 14, 17, 20, 23];
+        for &p in &cys_positions_1b {
+            seq[usize::from(p - 1)] = Residue::C;
+        }
+        let cid = ClusterId::new(1).expect("cid");
+        let columns: Vec<crate::reader::ColumnConservationStats> = seq
+            .iter()
+            .enumerate()
+            .map(|(idx, &r)| {
+                let mut counts = [1u32; Residue::COUNT]; // high entropy > 4 bits
+                if idx == 1 {
+                    counts = [0u32; Residue::COUNT];
+                    counts[Residue::C.as_usize()] = 16;
+                    counts[Residue::S.as_usize()] = 4; // Cys freq = 0.80 >= 0.50
+                } else {
+                    counts[Residue::C.as_usize()] = 1; // Cys freq = 1/20 = 0.05 < 0.50
+                }
+                let total: u32 = counts.iter().sum();
+                crate::reader::ColumnConservationStats::from_counts(
+                    CentroidPos(u16::try_from(idx).unwrap_or(0)),
+                    &counts,
+                    total,
+                    r,
+                )
+            })
+            .collect();
+        let clade = crate::reader::CladeConservationProfile {
+            cluster_id: cid,
+            matched_seq_count: 20,
+            total_cluster_seqs: 20,
+            neff: 18.0,
+            neff_per_sqrt_len: 3.0,
+            foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+            columns,
+        };
+        let aligned_cols: Vec<Option<CentroidPos>> = (0..seq.len())
+            .map(|i| Some(CentroidPos(u16::try_from(i).unwrap_or(0))))
+            .collect();
+        let mut iface_mask = vec![false; seq.len()];
+        iface_mask[7] = true; // pos 8 protected by quaternary interface
+        let exposed: Vec<pvault_3d::ExposedFreeCysDto> = [
+            (2u16, 2u8),
+            (5, 9),
+            (8, 1),
+            (11, 5),
+            (14, 2),
+            (17, 1),
+            (20, 4),
+            (23, 3),
+        ]
+        .into_iter()
+        .map(|(residue_1based, hse_up)| pvault_3d::ExposedFreeCysDto {
+            residue_1based,
+            hse_up,
+            coord_8a: 2,
+        })
+        .collect();
+        let surf = ChainSurfaceAuditDto {
+            exposed_free_cysteines: exposed,
+            ..ChainSurfaceAuditDto::default()
+        };
+        let crop = compute_soluble_core_crop(&seq);
+        let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
+            header: "TPS11_LIKE",
+            raw_residues: &seq,
+            soluble_core_crop: &crop,
+            surface_audit: Some(&surf),
+            construct_rescue: None,
+            clade_profile: Some(&clade),
+            aligned_query_cols: Some(&aligned_cols),
+            quaternary_interface_mask: &iface_mask,
+        });
+        let cys_var = panel
+            .iter()
+            .find(|v| v.variant_id == "cys_scrubbed")
+            .expect("cys_scrubbed variant");
+        assert_eq!(cys_var.mutation_count, 4);
+        assert_eq!(
+            cys_var.mutations_applied,
+            vec!["C14S", "C17S", "C20S", "C23S"],
+            "Expected top-4 lowest-HSE unconserved non-interface Cys (17:1, 14:2, 23:3, 20:4) sorted in sequence order"
+        );
     }
 }

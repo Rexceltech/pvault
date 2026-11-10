@@ -123,6 +123,7 @@ impl<S: VaultStorage> McpServer<S> {
             sc.disulfide_pairs.clear();
             sc.exposed_free_cysteines.clear();
             sc.buried_free_cysteines_count = 0;
+            sc.metal_coordinated_cysteines_count = 0;
             sc.electrostatic_patches.clear();
             sc.dipole_moment_debye = 0.0;
             sc.dipole_per_100aa = 0.0;

@@ -154,8 +154,8 @@ impl HotspotQuadrant {
     }
 }
 
-/// Closed 3-variant domain ADT classifying the 3D structural redox state of a Cysteine residue
-/// (`1 byte`, non-zero niche, `INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+/// Closed 4-variant domain ADT classifying the 3D structural redox/coordination state of a Cysteine residue
+/// (`1 byte`, non-zero niche, `INV-CYS-DISULFIDE-EXPOSED-3D-1`, `INV-WAVE3-METAL-COORD-3D-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +166,8 @@ pub enum CysRedoxState {
     BuriedFreeThiol = 2,
     /// Unpaired solvent-exposed free thiol ($\text{HSE}_{\text{up}} \le 12$): high intermolecular scrambling/oxidation risk.
     ExposedFreeThiol = 3,
+    /// Coordinated in a tetrahedral 3- or 4-ligand `{Cys, His}` structural metal cluster ($\text{Zn}^{2+}$ / $\text{Fe}$-$\text{S}$).
+    MetalCoordinated = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<CysRedoxState>>() == 1);
@@ -178,6 +180,7 @@ impl CysRedoxState {
             Self::DisulfideBridged => "disulfide_bridged",
             Self::BuriedFreeThiol => "buried_free_thiol",
             Self::ExposedFreeThiol => "exposed_free_thiol",
+            Self::MetalCoordinated => "metal_coordinated",
         }
     }
 }
@@ -520,6 +523,10 @@ pub struct SpatialConservationSummaryDto {
     pub exposed_free_cysteines: Vec<ExposedFreeCysDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub buried_free_cysteines_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub metal_coordinated_cysteines_count: u16,
+    #[serde(skip)]
+    pub metal_coordinated_residues: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub electrostatic_patches: Vec<ElectrostaticPatchDto>,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -827,6 +834,8 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
                 disulfide_pairs: Vec::new(),
                 exposed_free_cysteines: Vec::new(),
                 buried_free_cysteines_count: 0,
+                metal_coordinated_cysteines_count: 0,
+                metal_coordinated_residues: Vec::new(),
                 electrostatic_patches: Vec::new(),
                 dipole_moment_debye: 0.0,
                 dipole_per_100aa: 0.0,
@@ -1182,7 +1191,9 @@ fn collect_electrostatic_patches_and_dipole(
         );
         let up = input.frames[i].up;
         let phi_val = (input.phi[i] * 100.0).round() / 100.0;
-        if up <= SURFACE_LIABILITY_HSE_UP_MAX && phi_val.abs() >= ELECTROSTATIC_PATCH_PHI_THRESHOLD
+        if input.charges[i] != 0.0
+            && up <= SURFACE_LIABILITY_HSE_UP_MAX
+            && phi_val.abs() >= ELECTROSTATIC_PATCH_PHI_THRESHOLD
         {
             let polarity = if phi_val > 0.0 {
                 cur_dom.has_pos_patch = true;
@@ -1374,7 +1385,10 @@ fn compute_propka_lite_3d_pi(
             continue;
         }
         has_any_mature_residue = true;
-        if cys_states.get(i).copied().flatten() == Some(CysRedoxState::DisulfideBridged) {
+        if matches!(
+            cys_states.get(i).copied().flatten(),
+            Some(CysRedoxState::DisulfideBridged | CysRedoxState::MetalCoordinated)
+        ) {
             continue;
         }
         let Some((pka0, is_acid)) = (match res {
@@ -1498,6 +1512,436 @@ struct CysAuditOutcome {
     disulfide_pairs: Vec<DisulfideCysPairDto>,
     exposed_free_cysteines: Vec<ExposedFreeCysDto>,
     buried_free_cysteines_count: u16,
+    metal_coordinated_cysteines_count: u16,
+    metal_coordinated_residues: Vec<u16>,
+}
+
+#[derive(Copy, Clone)]
+struct MetalLigandNode {
+    seq_idx: usize,
+    is_cys: bool,
+    ca: [f32; 3],
+    cb: [f32; 3],
+    unit_dir: [f32; 3],
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum DonorShell {
+    Cys,
+    HisNd1,
+    HisNe2,
+}
+
+impl DonorShell {
+    #[inline]
+    const fn target_radius(self) -> f32 {
+        match self {
+            Self::Cys => 3.40,
+            Self::HisNd1 => 3.50,
+            Self::HisNe2 => 5.55,
+        }
+    }
+
+    #[inline]
+    fn accepts_geometry(self, r_cb: f32, r_ca: f32, cos_u: f32) -> bool {
+        match self {
+            Self::Cys => (2.80..=4.25).contains(&r_cb) && r_ca >= 2.95 && cos_u >= -0.40,
+            Self::HisNd1 => (3.00..=4.10).contains(&r_cb) && r_ca >= 3.10 && cos_u >= -0.35,
+            Self::HisNe2 => {
+                (4.65..=6.15).contains(&r_cb) && r_ca >= 4.50 && (0.05..=0.85).contains(&cos_u)
+            }
+        }
+    }
+}
+
+#[inline]
+fn passes_metal_backbone_prefilter(a: &MetalLigandNode, b: &MetalLigandNode) -> bool {
+    let d_ca = sub(b.ca, a.ca);
+    if dot(d_ca, d_ca) > 13.80 * 13.80 {
+        return false;
+    }
+    let d_cb = sub(b.cb, a.cb);
+    let cb_sq = dot(d_cb, d_cb);
+    if cb_sq < 3.00 * 3.00 {
+        return false;
+    }
+    let max_cb = match (a.is_cys, b.is_cys) {
+        (true, true) => 8.00,
+        (true, false) | (false, true) => 9.80,
+        (false, false) => 11.00,
+    };
+    cb_sq <= max_cb * max_cb
+}
+
+#[inline]
+fn is_non_local_covalent_disulfide(a: &MetalLigandNode, b: &MetalLigandNode) -> bool {
+    if !a.is_cys || !b.is_cys || a.seq_idx.abs_diff(b.seq_idx) < 7 {
+        return false;
+    }
+    let d_ca = sub(b.ca, a.ca);
+    let d_cb = sub(b.cb, a.cb);
+    dot(d_ca, d_ca) <= DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A
+        && dot(d_cb, d_cb) <= DISULFIDE_CB_CUTOFF_A * DISULFIDE_CB_CUTOFF_A
+}
+
+fn trilaterate_three_spheres(
+    p0: [f32; 3],
+    r0: f32,
+    p1: [f32; 3],
+    r1: f32,
+    p2: [f32; 3],
+    r2: f32,
+    seeds: &mut Vec<[f32; 3]>,
+) {
+    let v01 = sub(p1, p0);
+    let d_sq = dot(v01, v01);
+    if d_sq <= 1e-6 {
+        return;
+    }
+    let d = d_sq.sqrt();
+    let ex = [v01[0] / d, v01[1] / d, v01[2] / d];
+    let v02 = sub(p2, p0);
+    let ix = dot(ex, v02);
+    let v_perp = [
+        ix.mul_add(-ex[0], v02[0]),
+        ix.mul_add(-ex[1], v02[1]),
+        ix.mul_add(-ex[2], v02[2]),
+    ];
+    let jy_sq = dot(v_perp, v_perp);
+    if jy_sq <= 1e-6 {
+        return;
+    }
+    let jy = jy_sq.sqrt();
+    let ey = [v_perp[0] / jy, v_perp[1] / jy, v_perp[2] / jy];
+    let ez = cross(ex, ey);
+    let x = (r0 * r0 - r1 * r1 + d_sq) / (2.0 * d);
+    let y = (r0 * r0 - r2 * r2 + ix * ix + jy_sq - 2.0 * ix * x) / (2.0 * jy);
+    let base = [
+        p0[0] + x * ex[0] + y * ey[0],
+        p0[1] + x * ex[1] + y * ey[1],
+        p0[2] + x * ex[2] + y * ey[2],
+    ];
+    let z_sq = r0 * r0 - x * x - y * y;
+    if z_sq > 1e-6 {
+        let z = z_sq.sqrt();
+        seeds.push([
+            base[0] + z * ez[0],
+            base[1] + z * ez[1],
+            base[2] + z * ez[2],
+        ]);
+        seeds.push([
+            base[0] - z * ez[0],
+            base[1] - z * ez[1],
+            base[2] - z * ez[2],
+        ]);
+    } else {
+        seeds.push(base);
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Clique size k is 3 or 4, exact in f32"
+)]
+fn project_onto_donor_shells(
+    nodes: &[&MetalLigandNode],
+    shells: &[DonorShell],
+    mut z: [f32; 3],
+) -> [f32; 3] {
+    let inv_k = 1.0 / (nodes.len() as f32);
+    for _ in 0..12 {
+        let mut acc = [0.0f32; 3];
+        for (node, shell) in nodes.iter().zip(shells.iter()) {
+            let dir = sub(z, node.cb);
+            let dir_sq = dot(dir, dir);
+            let unit = if dir_sq > 1e-8 {
+                let inv = 1.0 / dir_sq.sqrt();
+                [dir[0] * inv, dir[1] * inv, dir[2] * inv]
+            } else {
+                node.unit_dir
+            };
+            let r = shell.target_radius();
+            acc[0] += node.cb[0] + r * unit[0];
+            acc[1] += node.cb[1] + r * unit[1];
+            acc[2] += node.cb[2] + r * unit[2];
+        }
+        z = [acc[0] * inv_k, acc[1] * inv_k, acc[2] * inv_k];
+    }
+    z
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Clique size k is 3 or 4, exact in f32"
+)]
+fn validate_metal_center(
+    nodes: &[&MetalLigandNode],
+    shells: &[DonorShell],
+    z: [f32; 3],
+) -> Option<f32> {
+    let k = nodes.len();
+    let mut radial_w = [[0.0f32; 3]; 4];
+    let mut sum_w = [0.0f32; 3];
+    let mut err_sq = 0.0f32;
+
+    for (m, (&node, &shell)) in nodes.iter().zip(shells.iter()).enumerate() {
+        let v_cb = sub(z, node.cb);
+        let r_cb_sq = dot(v_cb, v_cb);
+        if r_cb_sq <= 1e-6 {
+            return None;
+        }
+        let r_cb = r_cb_sq.sqrt();
+        let v_ca = sub(z, node.ca);
+        let r_ca = dot(v_ca, v_ca).sqrt();
+        let inv_rcb = 1.0 / r_cb;
+        let cos_u = dot(node.unit_dir, v_cb) * inv_rcb;
+        if !shell.accepts_geometry(r_cb, r_ca, cos_u) {
+            return None;
+        }
+        let w = [-v_cb[0] * inv_rcb, -v_cb[1] * inv_rcb, -v_cb[2] * inv_rcb];
+        for prev in radial_w.iter().take(m) {
+            if dot(*prev, w) > 0.55 {
+                return None;
+            }
+        }
+        radial_w[m] = w;
+        sum_w[0] += w[0];
+        sum_w[1] += w[1];
+        sum_w[2] += w[2];
+        let dr = r_cb - shell.target_radius();
+        err_sq += dr * dr;
+    }
+
+    let inv_k = 1.0 / (k as f32);
+    let mean_w_norm = dot(sum_w, sum_w).sqrt() * inv_k;
+    let max_resultant = if k == 4 { 0.55 } else { 0.60 };
+    if mean_w_norm > max_resultant {
+        return None;
+    }
+    Some(err_sq * inv_k)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Clique size k is 3 or 4, exact in f32"
+)]
+fn solve_clique_metal_center(nodes: &[&MetalLigandNode]) -> Option<f32> {
+    let k = nodes.len();
+    if !nodes.iter().any(|n| n.is_cys) {
+        return None;
+    }
+    let mut has_local_chelation = false;
+    for a in 0..k {
+        for b in (a + 1)..k {
+            let sep = nodes[a].seq_idx.abs_diff(nodes[b].seq_idx);
+            if (1..=6).contains(&sep) {
+                has_local_chelation = true;
+            }
+            if k == 3 && is_non_local_covalent_disulfide(nodes[a], nodes[b]) {
+                return None;
+            }
+        }
+    }
+    if !has_local_chelation {
+        return None;
+    }
+
+    let his_count = nodes.iter().filter(|n| !n.is_cys).count();
+    let combos = 1usize << his_count;
+    let inv_k = 1.0 / (k as f32);
+    let centroid = nodes.iter().fold([0.0f32; 3], |acc, n| {
+        [
+            acc[0] + n.cb[0] * inv_k,
+            acc[1] + n.cb[1] * inv_k,
+            acc[2] + n.cb[2] * inv_k,
+        ]
+    });
+
+    let mut best_err: Option<f32> = None;
+    let mut shells = [DonorShell::Cys; 4];
+    let mut seeds = Vec::with_capacity(10);
+    for mask in 0..combos {
+        let mut his_bit = 0usize;
+        for (slot, node) in shells.iter_mut().zip(nodes.iter()) {
+            if node.is_cys {
+                *slot = DonorShell::Cys;
+            } else {
+                *slot = if ((mask >> his_bit) & 1) == 0 {
+                    DonorShell::HisNd1
+                } else {
+                    DonorShell::HisNe2
+                };
+                his_bit += 1;
+            }
+        }
+        let active_shells = &shells[..k];
+        seeds.clear();
+        seeds.push(centroid);
+        trilaterate_three_spheres(
+            nodes[0].cb,
+            active_shells[0].target_radius(),
+            nodes[1].cb,
+            active_shells[1].target_radius(),
+            nodes[2].cb,
+            active_shells[2].target_radius(),
+            &mut seeds,
+        );
+        if k == 4 {
+            trilaterate_three_spheres(
+                nodes[0].cb,
+                active_shells[0].target_radius(),
+                nodes[1].cb,
+                active_shells[1].target_radius(),
+                nodes[3].cb,
+                active_shells[3].target_radius(),
+                &mut seeds,
+            );
+        }
+        for &seed in &seeds {
+            for z in [seed, project_onto_donor_shells(nodes, active_shells, seed)] {
+                if let Some(err) = validate_metal_center(nodes, active_shells, z)
+                    && best_err.is_none_or(|b| err < b)
+                {
+                    best_err = Some(err);
+                }
+            }
+        }
+    }
+    best_err
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "1-based residue positions <= 65535 fit in u16"
+)]
+fn commit_disjoint_metal_cliques<const K: usize>(
+    mut candidates: Vec<(f32, [usize; K])>,
+    nodes: &[MetalLigandNode],
+    assigned: &mut [bool],
+    per_residue_state: &mut [Option<CysRedoxState>],
+    coordinated_1based: &mut Vec<u16>,
+    metal_cys_count: &mut u16,
+) {
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, group) in candidates {
+        if group.iter().all(|&u| !assigned[u]) {
+            for u in group {
+                assigned[u] = true;
+                let idx = nodes[u].seq_idx;
+                coordinated_1based.push((idx + 1) as u16);
+                if nodes[u].is_cys {
+                    per_residue_state[idx] = Some(CysRedoxState::MetalCoordinated);
+                    *metal_cys_count = metal_cys_count.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+fn detect_metal_coordination_cliques(
+    atoms: &[BackboneResidueAtoms],
+    frames: &[ResidueHseFrame],
+    seq: &[Residue],
+    topology_exclude_mask: Option<&[bool]>,
+    per_residue_state: &mut [Option<CysRedoxState>],
+) -> (u16, Vec<u16>) {
+    let len = frames.len().min(seq.len());
+    let nodes: Vec<MetalLigandNode> = (0..len)
+        .filter(|&i| {
+            matches!(seq[i], Residue::C | Residue::H) && !is_mask_set(topology_exclude_mask, i)
+        })
+        .map(|i| MetalLigandNode {
+            seq_idx: i,
+            is_cys: seq[i] == Residue::C,
+            ca: atoms[i].ca,
+            cb: resolve_residue_cb(&atoms[i]),
+            unit_dir: frames[i].unit_dir,
+        })
+        .collect();
+    let m = nodes.len();
+    if m < 3 {
+        return (0, Vec::new());
+    }
+
+    let mut adj = vec![Vec::<usize>::new(); m];
+    let mut edge_mat = vec![false; m * m];
+    for u in 0..m {
+        for v in (u + 1)..m {
+            if passes_metal_backbone_prefilter(&nodes[u], &nodes[v]) {
+                adj[u].push(v);
+                edge_mat[u * m + v] = true;
+                edge_mat[v * m + u] = true;
+            }
+        }
+    }
+
+    let mut assigned = vec![false; m];
+    let mut coordinated_1based = Vec::new();
+    let mut metal_cys_count = 0u16;
+
+    // Pass 1: disjoint 4-ligand cliques (`|K| = 4`) prioritized over 3-ligand cliques
+    let mut cliques4: Vec<(f32, [usize; 4])> = Vec::new();
+    for u0 in 0..m {
+        for (p1, &u1) in adj[u0].iter().enumerate() {
+            for (p2, &u2) in adj[u0].iter().enumerate().skip(p1 + 1) {
+                if !edge_mat[u1 * m + u2] {
+                    continue;
+                }
+                for &u3 in adj[u0].iter().skip(p2 + 1) {
+                    if edge_mat[u1 * m + u3]
+                        && edge_mat[u2 * m + u3]
+                        && let Some(err) = solve_clique_metal_center(&[
+                            &nodes[u0], &nodes[u1], &nodes[u2], &nodes[u3],
+                        ])
+                    {
+                        cliques4.push((err, [u0, u1, u2, u3]));
+                    }
+                }
+            }
+        }
+    }
+    commit_disjoint_metal_cliques(
+        cliques4,
+        &nodes,
+        &mut assigned,
+        per_residue_state,
+        &mut coordinated_1based,
+        &mut metal_cys_count,
+    );
+
+    // Pass 2: disjoint 3-ligand cliques (`|K| = 3`) over remaining unassigned `{Cys, His}` ligands
+    let mut cliques3: Vec<(f32, [usize; 3])> = Vec::new();
+    for u0 in 0..m {
+        if assigned[u0] {
+            continue;
+        }
+        for (p1, &u1) in adj[u0].iter().enumerate() {
+            if assigned[u1] {
+                continue;
+            }
+            for &u2 in adj[u0].iter().skip(p1 + 1) {
+                if !assigned[u2]
+                    && edge_mat[u1 * m + u2]
+                    && let Some(err) =
+                        solve_clique_metal_center(&[&nodes[u0], &nodes[u1], &nodes[u2]])
+                {
+                    cliques3.push((err, [u0, u1, u2]));
+                }
+            }
+        }
+    }
+    commit_disjoint_metal_cliques(
+        cliques3,
+        &nodes,
+        &mut assigned,
+        per_residue_state,
+        &mut coordinated_1based,
+        &mut metal_cys_count,
+    );
+
+    coordinated_1based.sort_unstable();
+    coordinated_1based.dedup();
+    (metal_cys_count, coordinated_1based)
 }
 
 #[inline]
@@ -1557,6 +2001,8 @@ fn audit_3d_cysteines(
             disulfide_pairs: Vec::new(),
             exposed_free_cysteines: Vec::new(),
             buried_free_cysteines_count: 0,
+            metal_coordinated_cysteines_count: 0,
+            metal_coordinated_residues: Vec::new(),
         };
     };
     let len = n.min(seq.len());
@@ -1569,13 +2015,29 @@ fn audit_3d_cysteines(
             disulfide_pairs: Vec::new(),
             exposed_free_cysteines: Vec::new(),
             buried_free_cysteines_count: 0,
+            metal_coordinated_cysteines_count: 0,
+            metal_coordinated_residues: Vec::new(),
         };
     }
 
+    let (metal_coordinated_cysteines_count, metal_coordinated_residues) =
+        detect_metal_coordination_cliques(
+            atoms,
+            frames,
+            seq,
+            topology_exclude_mask,
+            &mut per_residue_state,
+        );
+
     let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &i) in cys_positions.iter().enumerate() {
+        if per_residue_state[i].is_some() {
+            continue;
+        }
         for &j in cys_positions.iter().skip(idx_a + 1) {
-            if let Some((cb_dist, ca_dist)) = evaluate_disulfide_pair_candidate(atoms, i, j) {
+            if per_residue_state[j].is_none()
+                && let Some((cb_dist, ca_dist)) = evaluate_disulfide_pair_candidate(atoms, i, j)
+            {
                 candidates.push((cb_dist, ca_dist, i, j));
             }
         }
@@ -1633,6 +2095,8 @@ fn audit_3d_cysteines(
         disulfide_pairs,
         exposed_free_cysteines,
         buried_free_cysteines_count,
+        metal_coordinated_cysteines_count,
+        metal_coordinated_residues,
     }
 }
 
@@ -1858,6 +2322,8 @@ fn build_spatial_summary_and_hotspots(
         disulfide_pairs: cys_audit.disulfide_pairs,
         exposed_free_cysteines: cys_audit.exposed_free_cysteines,
         buried_free_cysteines_count: cys_audit.buried_free_cysteines_count,
+        metal_coordinated_cysteines_count: cys_audit.metal_coordinated_cysteines_count,
+        metal_coordinated_residues: cys_audit.metal_coordinated_residues,
         electrostatic_patches: sap_elec.electrostatic_patches,
         dipole_moment_debye: sap_elec.dipole_moment_debye,
         dipole_per_100aa: sap_elec.dipole_per_100aa,
@@ -1918,7 +2384,10 @@ pub fn propose_pross_surface_rescue(
             || prior.occupancy < 0.75
             || spot.hse_up > SURFACE_LIABILITY_HSE_UP_MAX
             || spot.sap_8a < SAP_8A_PATCH_THRESHOLD
-            || spot.cys_redox_state == Some(CysRedoxState::DisulfideBridged)
+            || matches!(
+                spot.cys_redox_state,
+                Some(CysRedoxState::DisulfideBridged | CysRedoxState::MetalCoordinated)
+            )
             || !is_surface_hydrophobic_wt(prior.wt_residue)
         {
             continue;
@@ -1997,6 +2466,51 @@ pub fn is_alpha_helical_i_i4_segment(atoms: &[BackboneResidueAtoms], start_idx: 
     let d4 = sub(atoms[start_idx + 4].ca, atoms[start_idx].ca);
     let d4_sq = dot(d4, d4);
     (20.25..=33.64).contains(&d3_sq) && (25.00..=46.24).contains(&d4_sq)
+}
+
+/// Returns `true` if 0-based `idx` belongs to any overlapping 5-residue $\alpha$-helical segment.
+#[inline]
+#[must_use]
+pub fn is_residue_in_alpha_helix_3d(atoms: &[BackboneResidueAtoms], idx: usize) -> bool {
+    if idx >= atoms.len() {
+        return false;
+    }
+    (idx.saturating_sub(4)..=idx).any(|h| is_alpha_helical_i_i4_segment(atoms, h))
+}
+
+/// Returns `true` if `start_idx ..= start_idx + 4` is an $\alpha$-helical `H-x(3)-H` dyad **and**
+/// at least one 3rd divalent metal-coordinating residue (`Cys, His, Asp, Glu`) lies within
+/// $d(C_\beta) \le 8.50\text{ \AA}$ of the `H_i..H_{i+4}` $C_\beta$ midpoint (`INV-WAVE3-METAL-COORD-3D-1`).
+#[must_use]
+pub fn has_3d_third_metal_ligand_near_hx3h(
+    atoms: &[BackboneResidueAtoms],
+    residues: &[Residue],
+    start_idx: usize,
+) -> bool {
+    let n = atoms.len().min(residues.len());
+    if start_idx + 4 >= n || !is_alpha_helical_i_i4_segment(atoms, start_idx) {
+        return false;
+    }
+    let cb0 = resolve_residue_cb(&atoms[start_idx]);
+    let cb4 = resolve_residue_cb(&atoms[start_idx + 4]);
+    let mid = [
+        f32::midpoint(cb0[0], cb4[0]),
+        f32::midpoint(cb0[1], cb4[1]),
+        f32::midpoint(cb0[2], cb4[2]),
+    ];
+    for (k, &res) in residues.iter().take(n).enumerate() {
+        if k == start_idx || k == start_idx + 4 {
+            continue;
+        }
+        if matches!(res, Residue::C | Residue::H | Residue::D | Residue::E) {
+            let cb_k = resolve_residue_cb(&atoms[k]);
+            let d = sub(cb_k, mid);
+            if dot(d, d) <= 8.50 * 8.50 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns `true` if residue `idx` belongs to an $\alpha$-helix or paired $\beta$-sheet secondary-structure

@@ -250,10 +250,10 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 92] = [
     CuratedMotifEntry {
         id: "gata_zinc_finger",
         category: MotifCategory::CofactorMetal,
-        name: "GATA Transcription Factor C4 Finger",
-        pattern: "C-x(2)-C-x(17,18)-C-x(2)-C",
+        name: "GATA / FCS-Like C4 Zinc Finger",
+        pattern: "C-x(1,2)-C-x(15,24)-C-x(2,4)-C",
         prosite_accession: Some("PS00344"),
-        description: "GATA-type Cys4 zinc finger DNA-binding motif",
+        description: "GATA, FCS-like (FLZ/DUF581), and canonical C2-C2 tetrahedral Cys4 zinc finger motif",
     },
     CuratedMotifEntry {
         id: "nuclear_receptor_c4",

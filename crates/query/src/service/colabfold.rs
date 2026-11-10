@@ -693,7 +693,11 @@ impl<S: VaultStorage> VaultService<S> {
             .iter()
             .map(|c| ChainQuery {
                 chain_id: c.chain_id,
-                header: &c.header,
+                header: if c.raw_header.is_empty() {
+                    &c.header
+                } else {
+                    &c.raw_header
+                },
                 residues: &c.residues,
             })
             .collect();

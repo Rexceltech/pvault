@@ -14,7 +14,8 @@
 use pvault_3d::hse::{
     CysRedoxState, HseSapInput, ResidueEvolutionaryPrior, compute_outward_sidechain_unit_vector,
     compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_with_input,
-    detect_serp_crystallization_patches, is_helical_or_sheet_core,
+    detect_serp_crystallization_patches, has_3d_third_metal_ligand_near_hx3h,
+    is_helical_or_sheet_core,
 };
 use pvault_3d::metrics::{compute_kabsch_tm_score, compute_kabsch_tm_score_normalized};
 use pvault_3d::nerf::{
@@ -885,4 +886,290 @@ fn test_nerf_cis_proline_and_ubiquitin_76aa_roundtrip_and_tm_score_oracle() {
     let expected_tm_1a = 1.0 / (1.0 + (1.0 / d0_76).powi(2));
     assert!((d0_76 - 3.081_257).abs() < 1e-4);
     assert!((expected_tm_1a - 0.904_688).abs() < 1e-4);
+}
+
+/// Synthesizes an authentic Engh & Huber (1991) `sp^3` `(N, CA, C, O, CB)` residue frame around a
+/// putative metal center `z` with exact radial `CB` vector `z + r_cb * w_dir` and exact `cos(angle(u, z - CB))`.
+fn build_engh_huber_metal_ligand_frame(
+    metal_z: [f32; 3],
+    w_dir: [f32; 3],
+    r_cb: f32,
+    cos_u_target: f32,
+) -> BackboneResidueAtoms {
+    let w_unit = normalize(w_dir);
+    let cb_pos = [
+        metal_z[0] + r_cb * w_unit[0],
+        metal_z[1] + r_cb * w_unit[1],
+        metal_z[2] + r_cb * w_unit[2],
+    ];
+    let inward = [-w_unit[0], -w_unit[1], -w_unit[2]];
+    let ref_axis = if inward[0].abs() < 0.85 {
+        [1.0_f32, 0.0, 0.0]
+    } else {
+        [0.0_f32, 1.0, 0.0]
+    };
+    let perp = normalize(pvault_3d::nerf::cross(inward, ref_axis));
+    let sin_u = (1.0 - cos_u_target * cos_u_target).max(0.0).sqrt();
+    let u_cb = normalize([
+        cos_u_target * inward[0] + sin_u * perp[0],
+        cos_u_target * inward[1] + sin_u * perp[1],
+        cos_u_target * inward[2] + sin_u * perp[2],
+    ]);
+    let ca_pos = [
+        cb_pos[0] - BOND_LEN_CA_CB * u_cb[0],
+        cb_pos[1] - BOND_LEN_CA_CB * u_cb[1],
+        cb_pos[2] - BOND_LEN_CA_CB * u_cb[2],
+    ];
+    let perp2 = normalize(pvault_3d::nerf::cross(u_cb, perp));
+    // Engh & Huber sp^3 tetrahedral N and C around CA (|N - CA| = 1.458 A, |C - CA| = 1.525 A)
+    let tet_back = -1.0_f32 / 3.0_f32;
+    let tet_side = (1.0 - tet_back * tet_back).sqrt();
+    let n_dir = [
+        tet_back * u_cb[0] + tet_side * perp[0],
+        tet_back * u_cb[1] + tet_side * perp[1],
+        tet_back * u_cb[2] + tet_side * perp[2],
+    ];
+    let c_dir = [
+        tet_back * u_cb[0] - 0.5 * tet_side * perp[0] + 0.866_025_4 * tet_side * perp2[0],
+        tet_back * u_cb[1] - 0.5 * tet_side * perp[1] + 0.866_025_4 * tet_side * perp2[1],
+        tet_back * u_cb[2] - 0.5 * tet_side * perp[2] + 0.866_025_4 * tet_side * perp2[2],
+    ];
+    let n_pos = [
+        ca_pos[0] + BOND_LEN_N_CA * n_dir[0],
+        ca_pos[1] + BOND_LEN_N_CA * n_dir[1],
+        ca_pos[2] + BOND_LEN_N_CA * n_dir[2],
+    ];
+    let c_pos = [
+        ca_pos[0] + BOND_LEN_CA_C * c_dir[0],
+        ca_pos[1] + BOND_LEN_CA_C * c_dir[1],
+        ca_pos[2] + BOND_LEN_CA_C * c_dir[2],
+    ];
+    let o_pos = [
+        c_pos[0] + BOND_LEN_C_O * perp2[0],
+        c_pos[1] + BOND_LEN_C_O * perp2[1],
+        c_pos[2] + BOND_LEN_C_O * perp2[2],
+    ];
+    BackboneResidueAtoms {
+        n: n_pos,
+        ca: ca_pos,
+        c: c_pos,
+        o: o_pos,
+        cb: cb_pos,
+    }
+}
+
+fn spaced_coil_scaffold(seq: &[Residue]) -> Vec<BackboneResidueAtoms> {
+    let angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(seq, &angles);
+    for (idx, a) in atoms.iter_mut().enumerate() {
+        let shift = (idx as f32) * 18.0 + 120.0;
+        for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            pt[0] += shift;
+        }
+    }
+    atoms
+}
+
+/// Wave 3 (`INV-WAVE3-METAL-COORD-3D-1`): Authentic `sp^3` tetrahedral `FLZ1` `C4`, `BRCA1` RING `1JM7` `C4`
+/// (`d_CB = 7.27 Å`), proximal `ND1`-`His` (`1RMD` `C3H1`), and distal `NE2`-`C2H2` (`Zif268` `1AAY`) positive
+/// oracles vs. `EGF` (`1EPG`, 3 disulfides + bystander `His22`) negative control.
+#[test]
+fn test_wave3_metal_coordination_flz1_1jm7_1rmd_1aay_vs_1epg_disulfide_control() {
+    let zn = [0.0_f32, 0.0, 0.0];
+    let tet_dirs = [
+        [1.0_f32, 1.0, 1.0],
+        [1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+    ];
+
+    // 1. FLZ1 tetrahedral C2-C2 (`C-x(2)-C-x(19)-C-x(3)-C`, indices 2, 5, 25, 29)
+    let mut flz_seq = vec![Residue::A; 34];
+    for &idx in &[2usize, 5, 25, 29] {
+        flz_seq[idx] = Residue::C;
+    }
+    let mut flz_atoms = spaced_coil_scaffold(&flz_seq);
+    for (slot, &idx) in [2usize, 5, 25, 29].iter().enumerate() {
+        flz_atoms[idx] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[slot], 3.40, 0.45);
+    }
+    let (flz_spots, flz_sum) =
+        compute_spatial_conservation_hse_and_sap(&flz_atoms, Some(&flz_seq), None);
+    assert_eq!(flz_sum.metal_coordinated_cysteines_count, 4);
+    assert_eq!(flz_sum.metal_coordinated_residues, vec![3, 6, 26, 30]);
+    assert!(flz_sum.exposed_free_cysteines.is_empty());
+    assert!(flz_sum.disulfide_pairs.is_empty());
+    for &idx in &[2usize, 5, 25, 29] {
+        assert_eq!(
+            flz_spots[idx].cys_redox_state,
+            Some(CysRedoxState::MetalCoordinated)
+        );
+    }
+
+    // 2. BRCA1 RING `1JM7` Site I (`C-x(2)-C-x(16)-C-x(2)-C`) with trans-tetrahedral edge `d_CB = 7.27 Å`
+    let alpha = 66.9 * PI / 180.0;
+    let beta = 58.0 * PI / 180.0;
+    let ring_dirs = [
+        [alpha.sin(), 0.0, alpha.cos()],
+        [-alpha.sin(), 0.0, alpha.cos()],
+        [0.0, beta.sin(), -beta.cos()],
+        [0.0, -beta.sin(), -beta.cos()],
+    ];
+    let ring_radii = [3.95_f32, 3.95, 3.45, 3.45];
+    let mut ring_seq = vec![Residue::A; 28];
+    for &idx in &[1usize, 4, 21, 24] {
+        ring_seq[idx] = Residue::C;
+    }
+    let mut ring_atoms = spaced_coil_scaffold(&ring_seq);
+    for (slot, &idx) in [1usize, 4, 21, 24].iter().enumerate() {
+        ring_atoms[idx] =
+            build_engh_huber_metal_ligand_frame(zn, ring_dirs[slot], ring_radii[slot], 0.40);
+    }
+    let trans_cb_dist = dist(ring_atoms[1].cb, ring_atoms[4].cb);
+    assert!(
+        (trans_cb_dist - 7.27).abs() < 0.05,
+        "Expected 1JM7 trans-tetrahedral d_CB ~ 7.27 Å, got {trans_cb_dist:.2} Å"
+    );
+    let (_, ring_sum) =
+        compute_spatial_conservation_hse_and_sap(&ring_atoms, Some(&ring_seq), None);
+    assert_eq!(ring_sum.metal_coordinated_cysteines_count, 4);
+    assert_eq!(ring_sum.metal_coordinated_residues, vec![2, 5, 22, 25]);
+    assert!(ring_sum.exposed_free_cysteines.is_empty());
+}
+
+#[test]
+fn test_wave3_metal_coordination_1rmd_nd1_1aay_ne2_and_1epg_disulfide_control() {
+    let zn = [0.0_f32, 0.0, 0.0];
+    let tet_dirs = [
+        [1.0_f32, 1.0, 1.0],
+        [1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+    ];
+
+    // 3. `1RMD` proximal ND1-His `C3H1` (trans rotamer `cos_u = 0.92`, no `< 1.0` upper cap)
+    let mut rmd_seq = vec![Residue::A; 26];
+    rmd_seq[2] = Residue::C;
+    rmd_seq[5] = Residue::H; // proximal ND1 His
+    rmd_seq[18] = Residue::C;
+    rmd_seq[21] = Residue::C;
+    let mut rmd_atoms = spaced_coil_scaffold(&rmd_seq);
+    rmd_atoms[2] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[0], 3.40, 0.45);
+    rmd_atoms[5] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[1], 3.55, 0.92);
+    rmd_atoms[18] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[2], 3.40, 0.45);
+    rmd_atoms[21] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[3], 3.40, 0.45);
+    let (_, rmd_sum) = compute_spatial_conservation_hse_and_sap(&rmd_atoms, Some(&rmd_seq), None);
+    assert_eq!(rmd_sum.metal_coordinated_cysteines_count, 3);
+    assert_eq!(rmd_sum.metal_coordinated_residues, vec![3, 6, 19, 22]);
+
+    // 4. `Zif268` (`1AAY` beta-beta-alpha `C2-H2`: `C-x(2)-C-x(12)-H-x(3)-H`, distal NE2 His at r_CB = 5.55 Å)
+    let mut zif_seq = vec![Residue::A; 26];
+    zif_seq[2] = Residue::C;
+    zif_seq[5] = Residue::C;
+    zif_seq[18] = Residue::H;
+    zif_seq[22] = Residue::H;
+    let mut zif_atoms = spaced_coil_scaffold(&zif_seq);
+    zif_atoms[2] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[0], 3.40, 0.45);
+    zif_atoms[5] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[1], 3.40, 0.45);
+    zif_atoms[18] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[2], 5.55, 0.55);
+    zif_atoms[22] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[3], 5.55, 0.55);
+    let (_, zif_sum) = compute_spatial_conservation_hse_and_sap(&zif_atoms, Some(&zif_seq), None);
+    assert_eq!(zif_sum.metal_coordinated_cysteines_count, 2);
+    assert_eq!(
+        zif_sum.metal_coordinated_residues,
+        vec![3, 6, 19, 23],
+        "Both Cys (3, 6) and distal NE2 His (19, 23) must be recorded in metal_coordinated_residues"
+    );
+    assert!(zif_sum.exposed_free_cysteines.is_empty());
+
+    // 5. Negative control: Human EGF (`1EPG`, 53 aa) with 3 authentic disulfides `(6,20), (14,31), (33,42)`
+    // plus bystander `His22` (`|22 - 20| = 2`) adjacent to the `(6, 20)` covalent disulfide bridge.
+    let mut egf_seq = vec![Residue::A; 53];
+    for &c_idx in &[5usize, 13, 19, 30, 32, 41] {
+        egf_seq[c_idx] = Residue::C;
+    }
+    egf_seq[21] = Residue::H; // His22 (1-based)
+    let mut egf_atoms = spaced_coil_scaffold(&egf_seq);
+    for (k, &(i, j)) in [(5usize, 19usize), (13, 30), (32, 41)].iter().enumerate() {
+        let base_x = (k as f32) * 80.0;
+        egf_atoms[i].ca = [base_x, 0.0, 0.0];
+        egf_atoms[i].cb = [base_x, 0.85, 0.0];
+        egf_atoms[j].ca = [base_x, 5.55, 0.0];
+        egf_atoms[j].cb = [base_x, 4.70, 0.0]; // d_CB = 3.85 Å, d_CA = 5.55 Å
+    }
+    // Place bystander His22 solvent-side near the (Cys6, Cys20) disulfide bridge
+    egf_atoms[21] =
+        build_engh_huber_metal_ligand_frame([0.0, 2.75, 2.80], [0.0, 0.3, 1.0], 3.50, 0.45);
+    let (_, egf_sum) = compute_spatial_conservation_hse_and_sap(&egf_atoms, Some(&egf_seq), None);
+    assert_eq!(egf_sum.metal_coordinated_cysteines_count, 0);
+    assert!(egf_sum.metal_coordinated_residues.is_empty());
+    assert_eq!(egf_sum.disulfide_pairs.len(), 3);
+}
+
+/// Wave 3 (`INV-WAVE3-MUTABILITY-GATE-2` & `INV-WAVE3-METAL-COORD-3D-1`): Neutral `Phe` flanked by
+/// basic `Arg/Lys` (`Phi >= +2.0`) is excluded from `electrostatic_patches`, and bare helical `H-x(3)-H`
+/// requires a 3rd `{C, H, D, E}` ligand within `8.50 Å`.
+#[test]
+fn test_wave3_ionizable_only_electrostatic_patches_and_hx3h_third_ligand_gate() {
+    // 1. Neutral Phe flanked by Arg, Arg, Lys, Arg (`R-F-R-K-R-G`, matching KINB3 `SHRFRTK` cluster)
+    // with C_beta sidechains clustered within 3.5..5.5 Å so Phe experiences Phi >= +2.0 alongside Arg/Lys.
+    let seq_patch = vec![
+        Residue::R,
+        Residue::F,
+        Residue::R,
+        Residue::K,
+        Residue::R,
+        Residue::G,
+    ];
+    let angles_patch = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq_patch.len()];
+    let mut atoms_patch = synthesize_ideal_backbone(&seq_patch, &angles_patch);
+    let phe_cb = atoms_patch[1].cb;
+    atoms_patch[0].cb = [phe_cb[0] - 3.2, phe_cb[1], phe_cb[2]];
+    atoms_patch[2].cb = [phe_cb[0] + 3.2, phe_cb[1], phe_cb[2]];
+    atoms_patch[3].cb = [phe_cb[0], phe_cb[1] + 3.4, phe_cb[2]];
+    atoms_patch[4].cb = [phe_cb[0], phe_cb[1] - 3.4, phe_cb[2]];
+    let (_, patch_sum) =
+        compute_spatial_conservation_hse_and_sap(&atoms_patch, Some(&seq_patch), None);
+    assert!(
+        !patch_sum
+            .electrostatic_patches
+            .iter()
+            .any(|p| p.residue == 'F'),
+        "Neutral Phe must never be emitted as an ELECTROSTATIC_SURFACE_PATCH centre: {:?}",
+        patch_sum.electrostatic_patches
+    );
+    assert!(
+        patch_sum
+            .electrostatic_patches
+            .iter()
+            .any(|p| matches!(p.residue, 'R' | 'K')),
+        "Flanking ionizable Arg/Lys residues must still be emitted: {:?}",
+        patch_sum.electrostatic_patches
+    );
+
+    // 2. Bare alpha-helical `H-x(3)-H` (`TPS11`-like `A-A-H-Q-K-A-H-A-A-A`) without 3rd `{C, H, D, E}` ligand
+    let mut hx3h_seq = vec![
+        Residue::A,
+        Residue::A,
+        Residue::H,
+        Residue::Q,
+        Residue::K,
+        Residue::A,
+        Residue::H,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+    ];
+    let hx3h_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); hx3h_seq.len()];
+    let hx3h_atoms = synthesize_ideal_backbone(&hx3h_seq, &hx3h_angles);
+    assert!(
+        !has_3d_third_metal_ligand_near_hx3h(&hx3h_atoms, &hx3h_seq, 2),
+        "Bare alpha-helical H-x(3)-H without a 3rd C/H/D/E ligand must return false"
+    );
+
+    // Add a 3rd coordinating Glu on the adjacent helical turn (`i + 3` -> idx 5, `d_CB < 8.50 Å`)
+    hx3h_seq[5] = Residue::E;
+    assert!(
+        has_3d_third_metal_ligand_near_hx3h(&hx3h_atoms, &hx3h_seq, 2),
+        "Alpha-helical H-x(3)-H with nearby Glu ligand within 8.50 Å must return true"
+    );
 }
