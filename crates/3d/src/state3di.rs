@@ -283,11 +283,10 @@ fn build_residue_descriptor(
     ca_steps: &[[f32; 3]],
     sincos_torsions: &[[f32; 4]],
 ) -> Chiral3DiDescriptor {
-    let j_int = j.clamp(1, n - 2);
     let u1 = ca_steps[i];
     let u2 = ca_steps[i + 1];
-    let u3 = ca_steps[j_int];
-    let u4 = ca_steps[j_int + 1];
+    let u3 = ca_steps[j.max(1)];
+    let u4 = ca_steps[(j + 1).min(n - 1)];
 
     let ca_ij = sub(atoms[j].ca, atoms[i].ca);
     let ca_dist_sq = dot(ca_ij, ca_ij);
@@ -319,7 +318,7 @@ fn build_residue_descriptor(
     );
 
     let ti = sincos_torsions[i];
-    let tj = sincos_torsions[j_int];
+    let tj = sincos_torsions[j];
 
     Chiral3DiDescriptor([
         cos_12,
@@ -687,6 +686,28 @@ fn precompute_chain_kinematics(
     }
 
     let mut sincos_torsions = vec![[0.0f32, 1.0, 0.0, 1.0]; n];
+    {
+        let b_n_ca_0 = sub(atoms[0].ca, atoms[0].n);
+        let b_ca_c_0 = sub(atoms[0].c, atoms[0].ca);
+        let b_c_next_n_0 = sub(atoms[1].n, atoms[0].c);
+        let n_n_ca_c_0 = cross(b_n_ca_0, b_ca_c_0);
+        let n_ca_c_next_0 = cross(b_ca_c_0, b_c_next_n_0);
+        let len_ca_c_0 = dot(b_ca_c_0, b_ca_c_0).sqrt().max(1e-12);
+        let (sin_psi_0, cos_psi_0) =
+            sincos_dihedral_from_normals(b_n_ca_0, b_ca_c_0, len_ca_c_0, n_n_ca_c_0, n_ca_c_next_0);
+        sincos_torsions[0] = [0.0, 1.0, sin_psi_0, cos_psi_0];
+
+        let last = n - 1;
+        let b_c_prev_n = sub(atoms[last].n, atoms[last - 1].c);
+        let b_n_ca = sub(atoms[last].ca, atoms[last].n);
+        let b_ca_c = sub(atoms[last].c, atoms[last].ca);
+        let n_prev_n_ca = cross(b_c_prev_n, b_n_ca);
+        let n_n_ca_c = cross(b_n_ca, b_ca_c);
+        let len_n_ca = dot(b_n_ca, b_n_ca).sqrt().max(1e-12);
+        let (sin_phi_last, cos_phi_last) =
+            sincos_dihedral_from_normals(b_c_prev_n, b_n_ca, len_n_ca, n_prev_n_ca, n_n_ca_c);
+        sincos_torsions[last] = [sin_phi_last, cos_phi_last, 0.0, 1.0];
+    }
     for r in 1..(n - 1) {
         sincos_torsions[r] =
             compute_residue_phi_psi_sincos(atoms[r - 1].c, &atoms[r], atoms[r + 1].n);

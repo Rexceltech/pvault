@@ -191,6 +191,41 @@ impl BackboneAtomSlot {
     }
 }
 
+/// Closed 4-slot sidechain heavy-atom role discriminator for canonical IUPAC `chi_1..chi_4`
+/// dihedral extraction (`3D-01`, Lovell et al., *Proteins* 2000).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ChiAtomSlot {
+    /// $\gamma$ heavy atom defining `chi_1 = dihedral(N, CA, CB, X_gamma)`.
+    Gamma = 0,
+    /// $\delta$ heavy atom defining `chi_2 = dihedral(CA, CB, X_gamma, X_delta)`.
+    Delta = 1,
+    /// $\epsilon$ heavy atom defining `chi_3 = dihedral(CB, X_gamma, X_delta, X_epsilon)`.
+    Epsilon = 2,
+    /// $\zeta$ heavy atom defining `chi_4 = dihedral(X_gamma, X_delta, X_epsilon, X_zeta)`.
+    Zeta = 3,
+}
+
+impl ChiAtomSlot {
+    #[inline]
+    #[must_use]
+    pub const fn from_atom_name_bytes(bytes: &[u8]) -> Option<Self> {
+        match trim_ascii_fast(bytes) {
+            b"CG" | b"CG1" | b"OG" | b"OG1" | b"SG" | b"SEG" => Some(Self::Gamma),
+            b"CD" | b"CD1" | b"OD1" | b"ND1" | b"SD" | b"SE" => Some(Self::Delta),
+            b"CE" | b"NE" | b"OE1" => Some(Self::Epsilon),
+            b"CZ" | b"NZ" => Some(Self::Zeta),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+}
+
 /// Returns `true` if `bytes` is a coordinating or polar sidechain heavy atom name (`SG`, `ND1`,
 /// `NE2`, `OD1`, `OD2`, `OE1`, `OE2`, `OG`, `OG1`, `OH`, `NZ`, `SD`, `NE`, `NH1`, `NH2`, `ND2`, `NE1`).
 #[inline]
@@ -246,6 +281,8 @@ pub struct HetatmHeavyAtom {
 #[derive(Copy, Clone, Debug)]
 pub struct ResidueAtomAccumulator {
     pub coords: [[f32; 3]; 5],
+    pub chi_coords: [[f32; 3]; 4],
+    pub chi_present_mask: u8,
     pub sidechain_coords: [[f32; 3]; 6],
     pub sidechain_count: u8,
     pub present_mask: u8,
@@ -262,6 +299,8 @@ impl ResidueAtomAccumulator {
     pub const fn new(res_seq: i32, ins_code: u8, residue: Residue) -> Self {
         Self {
             coords: [[0.0; 3]; 5],
+            chi_coords: [[0.0; 3]; 4],
+            chi_present_mask: 0,
             sidechain_coords: [[0.0; 3]; 6],
             sidechain_count: 0,
             present_mask: 0,
@@ -288,12 +327,57 @@ impl ResidueAtomAccumulator {
     }
 
     #[inline]
+    pub fn record_chi_atom(&mut self, slot: ChiAtomSlot, xyz: [f32; 3]) {
+        let bit = slot.bit();
+        if (self.chi_present_mask & bit) == 0 {
+            self.chi_coords[slot as usize] = xyz;
+            self.chi_present_mask |= bit;
+        }
+    }
+
+    #[inline]
     pub fn record_sidechain_atom(&mut self, xyz: [f32; 3]) {
         let idx = self.sidechain_count as usize;
         if idx < self.sidechain_coords.len() {
             self.sidechain_coords[idx] = xyz;
             self.sidechain_count += 1;
         }
+    }
+
+    /// Computes canonical IUPAC sidechain `chi_1..chi_4` dihedral angles (in radians) from the
+    /// accumulated heavy atoms `(N, CA, CB, X_gamma, X_delta, X_epsilon, X_zeta)`, falling back to
+    /// $\pi / 3$ (`60 deg`, staggered $g^+$ rotamer) when experimental sidechain heavy atoms are absent.
+    #[inline]
+    #[must_use]
+    pub fn finalize_chi_radians(&self, bb: &BackboneResidueAtoms) -> [f32; 4] {
+        const DEFAULT_CHI_RAD: f32 = std::f32::consts::FRAC_PI_3;
+        let mut chis = [DEFAULT_CHI_RAD; 4];
+        if (self.present_mask & BackboneAtomSlot::Cb.bit()) == 0 {
+            return chis;
+        }
+        if (self.chi_present_mask & ChiAtomSlot::Gamma.bit()) == 0 {
+            return chis;
+        }
+        let g = self.chi_coords[ChiAtomSlot::Gamma as usize];
+        chis[0] = dihedral_angle(bb.n, bb.ca, bb.cb, g);
+
+        if (self.chi_present_mask & ChiAtomSlot::Delta.bit()) == 0 {
+            return chis;
+        }
+        let d = self.chi_coords[ChiAtomSlot::Delta as usize];
+        chis[1] = dihedral_angle(bb.ca, bb.cb, g, d);
+
+        if (self.chi_present_mask & ChiAtomSlot::Epsilon.bit()) == 0 {
+            return chis;
+        }
+        let e = self.chi_coords[ChiAtomSlot::Epsilon as usize];
+        chis[2] = dihedral_angle(bb.cb, g, d, e);
+
+        if (self.chi_present_mask & ChiAtomSlot::Zeta.bit()) != 0 {
+            let z = self.chi_coords[ChiAtomSlot::Zeta as usize];
+            chis[3] = dihedral_angle(g, d, e, z);
+        }
+        chis
     }
 
     #[inline]
@@ -358,8 +442,21 @@ pub struct ParsedConformationModel {
     pub model_num: u16,
     pub residues: Vec<Residue>,
     pub atoms: Vec<BackboneResidueAtoms>,
+    pub chi_radians_per_res: Vec<[f32; 4]>,
     pub mean_plddt: u8,
     pub span_start_1based: u16,
+}
+
+impl ParsedConformationModel {
+    /// Extracts an [`AnchoredTorsionFrame`] from this conformational model's backbone atoms and
+    /// parsed IUPAC sidechain `chi_1..chi_4` dihedral angles.
+    pub fn to_anchored_torsion_frame(&self) -> anyhow::Result<AnchoredTorsionFrame> {
+        AnchoredTorsionFrame::from_cartesian(
+            &self.residues,
+            &self.atoms,
+            Some(&self.chi_radians_per_res),
+        )
+    }
 }
 
 /// Complete domain record for a polypeptide chain parsed from a `.cif` or `.pdb` structure.
@@ -1242,6 +1339,27 @@ impl ChainModelBuilder {
     }
 
     #[inline]
+    pub(super) fn push_chi_atom(
+        &mut self,
+        res_seq: i32,
+        ins_code: u8,
+        residue: Residue,
+        slot: ChiAtomSlot,
+        xyz: [f32; 3],
+    ) {
+        if let Some(last) = self.accumulators.last_mut()
+            && last.res_seq == res_seq
+            && last.ins_code == ins_code
+        {
+            last.record_chi_atom(slot, xyz);
+            return;
+        }
+        let mut acc = ResidueAtomAccumulator::new(res_seq, ins_code, residue);
+        acc.record_chi_atom(slot, xyz);
+        self.accumulators.push(acc);
+    }
+
+    #[inline]
     pub(super) fn push_sidechain_atom(
         &mut self,
         res_seq: i32,
@@ -1279,6 +1397,7 @@ impl ChainModelBuilder {
 
         let mut residues = Vec::with_capacity(valid_indices.len());
         let mut atoms = Vec::with_capacity(valid_indices.len());
+        let mut chi_radians_per_res = Vec::with_capacity(valid_indices.len());
         let mut b_sum = 0.0f64;
 
         for (pos, &idx) in valid_indices.iter().enumerate() {
@@ -1287,8 +1406,10 @@ impl ChainModelBuilder {
                 .get(pos + 1)
                 .map(|&next_idx| self.accumulators[next_idx].coords[BackboneAtomSlot::N as usize]);
             let (bb_atoms, mean_b) = acc.finalize(next_n)?;
+            let chi_rads = acc.finalize_chi_radians(&bb_atoms);
             residues.push(acc.residue);
             atoms.push(bb_atoms);
+            chi_radians_per_res.push(chi_rads);
             b_sum += f64::from(mean_b);
         }
 
@@ -1328,6 +1449,7 @@ impl ChainModelBuilder {
                 model_num: self.model_num,
                 residues,
                 atoms,
+                chi_radians_per_res,
                 mean_plddt,
                 span_start_1based,
             },
@@ -1540,7 +1662,11 @@ pub fn encode_inline_structure_query(raw_text: &str) -> anyhow::Result<InlineStr
         );
     }
     let states_3di = extract_3di_sequence(&model.atoms);
-    let frame = AnchoredTorsionFrame::from_cartesian(&model.residues, &model.atoms, None)?;
+    let frame = AnchoredTorsionFrame::from_cartesian(
+        &model.residues,
+        &model.atoms,
+        Some(&model.chi_radians_per_res),
+    )?;
     Ok(InlineStructureQuery {
         accession: chain.primary_accession,
         chain_label: chain.chain_label,
@@ -1726,9 +1852,12 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
         );
         assert_eq!(c.models[0].mean_plddt, 93);
 
-        let frame =
-            AnchoredTorsionFrame::from_cartesian(&c.models[0].residues, &c.models[0].atoms, None)
-                .unwrap();
+        let frame = AnchoredTorsionFrame::from_cartesian(
+            &c.models[0].residues,
+            &c.models[0].atoms,
+            Some(&c.models[0].chi_radians_per_res),
+        )
+        .unwrap();
         let pdb_text = format_pdb_with_provenance(&PdbExportSpec {
             accession: &c.primary_accession,
             description: &c.description,

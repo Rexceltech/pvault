@@ -1,0 +1,779 @@
+//! Golden Reference-Oracle & Monotonicity Test Suite for `pvault-3d`
+//! (`3D-01`, `3D-02`, `3D-04`, `3D-05`, `3D-07`, `3D-08`, `3D-09`, `3D-11`, `3D-12`, `3D-13`, `3D-14`, `3D-15`).
+#![allow(
+    clippy::allow_attributes,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Test suite assertions"
+)]
+#![expect(
+    clippy::cast_precision_loss,
+    reason = "Synthetic test residue indices fit exactly in f32"
+)]
+
+use pvault_3d::hse::{
+    CysRedoxState, HseSapInput, ResidueEvolutionaryPrior, compute_outward_sidechain_unit_vector,
+    compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_with_input,
+    detect_serp_crystallization_patches, is_helical_or_sheet_core,
+};
+use pvault_3d::metrics::{compute_kabsch_tm_score, compute_kabsch_tm_score_normalized};
+use pvault_3d::nerf::{
+    ANCHOR_STRIDE, AnchoredTorsionFrame, BOND_ANGLE_C_N_CA, BOND_ANGLE_CA_C_N, BOND_ANGLE_CA_C_O,
+    BOND_ANGLE_N_C_CA_CB, BOND_ANGLE_N_CA_C, BOND_LEN_C_N, BOND_LEN_C_O, BOND_LEN_CA_C,
+    BOND_LEN_CA_CB, BOND_LEN_N_CA, BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, NerfBondGeometry,
+    dist, dot, nerf_place_atom, nerf_place_atom_with_sincos, normalize, sub,
+    synthesize_ideal_backbone,
+};
+use pvault_3d::pdb_ingest::{
+    encode_inline_structure_query, parse_mmcif_bytes, parse_pdb_bytes, residue_to_three_letter,
+};
+use pvault_3d::state3di::{calc_virtual_cb, extract_3di_descriptors};
+use pvault_3d::synthesize_hinged_variant;
+use pvault_core::types::Residue;
+use std::f32::consts::PI;
+use std::fmt::Write as _;
+
+fn angular_diff_rad(a: f32, b: f32) -> f32 {
+    let d = (a - b + PI).rem_euclid(2.0 * PI) - PI;
+    d.abs()
+}
+
+type SidechainHeavyCoords = ([[f32; 3]; 4], [[f32; 3]; 3], [f32; 3]);
+
+fn place_kmc_sidechain_heavy_atoms(
+    atoms: &[BackboneResidueAtoms],
+    target_chis_lys: [f32; 4],
+    target_chis_met: [f32; 3],
+    target_chi1_cys: f32,
+) -> SidechainHeavyCoords {
+    let tet = 111.0 * PI / 180.0;
+    let sc_bond = 1.53_f32;
+    let lys_cg = nerf_place_atom(
+        atoms[0].n,
+        atoms[0].ca,
+        atoms[0].cb,
+        sc_bond,
+        tet,
+        target_chis_lys[0],
+    );
+    let lys_cd = nerf_place_atom(
+        atoms[0].ca,
+        atoms[0].cb,
+        lys_cg,
+        sc_bond,
+        tet,
+        target_chis_lys[1],
+    );
+    let lys_ce = nerf_place_atom(
+        atoms[0].cb,
+        lys_cg,
+        lys_cd,
+        sc_bond,
+        tet,
+        target_chis_lys[2],
+    );
+    let lys_nz = nerf_place_atom(lys_cg, lys_cd, lys_ce, 1.49, tet, target_chis_lys[3]);
+    let met_cg = nerf_place_atom(
+        atoms[1].n,
+        atoms[1].ca,
+        atoms[1].cb,
+        sc_bond,
+        tet,
+        target_chis_met[0],
+    );
+    let met_sd = nerf_place_atom(
+        atoms[1].ca,
+        atoms[1].cb,
+        met_cg,
+        1.81,
+        109.5 * PI / 180.0,
+        target_chis_met[1],
+    );
+    let met_ce = nerf_place_atom(
+        atoms[1].cb,
+        met_cg,
+        met_sd,
+        1.79,
+        100.5 * PI / 180.0,
+        target_chis_met[2],
+    );
+    let cys_sg = nerf_place_atom(
+        atoms[2].n,
+        atoms[2].ca,
+        atoms[2].cb,
+        1.81,
+        114.0 * PI / 180.0,
+        target_chi1_cys,
+    );
+    (
+        [lys_cg, lys_cd, lys_ce, lys_nz],
+        [met_cg, met_sd, met_ce],
+        cys_sg,
+    )
+}
+
+fn build_kmca_sidechain_pdb_and_mmcif(
+    target_chis_lys: [f32; 4],
+    target_chis_met: [f32; 3],
+    target_chi1_cys: f32,
+) -> (Vec<Residue>, String, String) {
+    let seq = vec![Residue::K, Residue::M, Residue::C, Residue::A];
+    let angles = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); seq.len()];
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+    let ([lys_cg, lys_cd, lys_ce, lys_nz], [met_cg, met_sd, met_ce], cys_sg) =
+        place_kmc_sidechain_heavy_atoms(&atoms, target_chis_lys, target_chis_met, target_chi1_cys);
+
+    let mut pdb_text =
+        String::from("HEADER    TEST CHI EXTRACTION                     01-JAN-26   1CHI\n");
+    let mut cif_text = String::from(
+        "data_1CHI\n_entry.id 1CHI\nloop_\n\
+         _atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n\
+         _atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n\
+         _atom_site.auth_asym_id\n_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n\
+         _atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n\
+         _atom_site.B_iso_or_equiv\n_atom_site.pdbx_PDB_model_num\n",
+    );
+
+    let mut serial = 1usize;
+    let mut push_atom_rec = |res_idx: usize, atom_name: &str, elem: &str, xyz: [f32; 3]| {
+        let comp = residue_to_three_letter(seq[res_idx]);
+        let rseq = res_idx + 1;
+        let _ = writeln!(
+            pdb_text,
+            "ATOM  {serial:>5} {atom_name:<4} {comp:>3} A{rseq:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00 85.00          {elem:>2}",
+            xyz[0], xyz[1], xyz[2]
+        );
+        let _ = writeln!(
+            cif_text,
+            "ATOM {serial} {elem} {atom_name} . {comp} A {rseq} ? {:.3} {:.3} {:.3} 85.00 1",
+            xyz[0], xyz[1], xyz[2]
+        );
+        serial += 1;
+    };
+
+    for (r, bb) in atoms.iter().enumerate() {
+        for (name, elem, pos) in [
+            ("N", "N", bb.n),
+            ("CA", "C", bb.ca),
+            ("C", "C", bb.c),
+            ("O", "O", bb.o),
+            ("CB", "C", bb.cb),
+        ] {
+            push_atom_rec(r, name, elem, pos);
+        }
+        match r {
+            0 => {
+                for (name, elem, pos) in [
+                    ("CG", "C", lys_cg),
+                    ("CD", "C", lys_cd),
+                    ("CE", "C", lys_ce),
+                    ("NZ", "N", lys_nz),
+                ] {
+                    push_atom_rec(0, name, elem, pos);
+                }
+            }
+            1 => {
+                for (name, elem, pos) in [
+                    ("CG", "C", met_cg),
+                    ("SD", "S", met_sd),
+                    ("CE", "C", met_ce),
+                ] {
+                    push_atom_rec(1, name, elem, pos);
+                }
+            }
+            2 => push_atom_rec(2, "SG", "S", cys_sg),
+            _ => {}
+        }
+    }
+    pdb_text.push_str("END\n");
+    (seq, pdb_text, cif_text)
+}
+
+/// (a) `3D-01`: Sidechain `chi_1..chi_4` round-trip extraction from authentic PDB and mmCIF coordinates.
+#[test]
+fn test_3d_01_sidechain_chi_1_to_4_roundtrip_extraction_pdb_and_mmcif() {
+    let target_chis_lys = [
+        -65.0 * PI / 180.0,
+        172.0 * PI / 180.0,
+        -168.0 * PI / 180.0,
+        62.0 * PI / 180.0,
+    ];
+    let target_chis_met = [-62.0 * PI / 180.0, -58.0 * PI / 180.0, 84.0 * PI / 180.0];
+    let target_chi1_cys = 64.0 * PI / 180.0;
+    let (seq, pdb_text, cif_text) =
+        build_kmca_sidechain_pdb_and_mmcif(target_chis_lys, target_chis_met, target_chi1_cys);
+
+    let pdb_chains = parse_pdb_bytes(pdb_text.as_bytes(), Some("1chi.pdb")).unwrap();
+    let cif_chains = parse_mmcif_bytes(cif_text.as_bytes(), Some("1chi.cif")).unwrap();
+    let inline_q = encode_inline_structure_query(&pdb_text).unwrap();
+
+    for frame in [
+        pdb_chains[0].models[0].to_anchored_torsion_frame().unwrap(),
+        cif_chains[0].models[0].to_anchored_torsion_frame().unwrap(),
+        inline_q.frame,
+    ] {
+        let lys_chis = frame.chi_angles(0);
+        assert_eq!(lys_chis.len(), 4);
+        for (k, &expected) in target_chis_lys.iter().enumerate() {
+            let err = angular_diff_rad(lys_chis[k].to_radians(), expected);
+            assert!(
+                err < 0.01,
+                "Lys chi_{} mismatch: got {:.4} rad, expected {:.4} rad (err={err:.4})",
+                k + 1,
+                lys_chis[k].to_radians(),
+                expected
+            );
+        }
+
+        let met_chis = frame.chi_angles(1);
+        assert_eq!(met_chis.len(), 3);
+        for (k, &expected) in target_chis_met.iter().enumerate() {
+            let err = angular_diff_rad(met_chis[k].to_radians(), expected);
+            assert!(
+                err < 0.01,
+                "Met chi_{} mismatch: got {:.4} rad, expected {:.4} rad (err={err:.4})",
+                k + 1,
+                met_chis[k].to_radians(),
+                expected
+            );
+        }
+
+        let cys_chis = frame.chi_angles(2);
+        assert_eq!(cys_chis.len(), 1);
+        assert!(angular_diff_rad(cys_chis[0].to_radians(), target_chi1_cys) < 0.01);
+        assert!(frame.chi_angles(3).is_empty());
+
+        let (_, sliced) = frame.slice_domain(&seq, 0..3).unwrap();
+        assert_eq!(sliced.chi_angles(0), lys_chis);
+        assert_eq!(sliced.chi_angles(1), met_chis);
+        assert_eq!(sliced.chi_angles(2), cys_chis);
+    }
+}
+
+fn build_flexed_crystal_backbone(len: usize) -> Vec<BackboneResidueAtoms> {
+    let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
+    let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+    let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+
+    let mut curr_n = [125.0_f32, -84.0, 210.0];
+    let mut curr_ca = [125.0 + BOND_LEN_N_CA, -84.0, 210.0];
+    let geom0 = NerfBondGeometry::from_bond(BOND_LEN_CA_C, BOND_ANGLE_N_CA_C + 0.04);
+    let mut curr_c = [
+        curr_ca[0] + geom0.d_x,
+        curr_ca[1] + geom0.r_perp,
+        curr_ca[2],
+    ];
+
+    let mut orig_atoms = Vec::with_capacity(len);
+    for r in 0..len {
+        let psi = -45.0 * PI / 180.0;
+        let omega = PI;
+        let next_phi = -60.0 * PI / 180.0;
+        let (sin_psi, cos_psi) = psi.sin_cos();
+        let o_pos =
+            nerf_place_atom_with_sincos(curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi);
+        let cb_pos =
+            nerf_place_atom_with_sincos(curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos);
+        orig_atoms.push(BackboneResidueAtoms {
+            n: curr_n,
+            ca: curr_ca,
+            c: curr_c,
+            o: o_pos,
+            cb: cb_pos,
+        });
+        if r + 1 < len {
+            let flex_c = 3.2 * PI / 180.0;
+            let next_n = nerf_place_atom(
+                curr_n,
+                curr_ca,
+                curr_c,
+                BOND_LEN_C_N,
+                BOND_ANGLE_CA_C_N + flex_c,
+                psi,
+            );
+            let next_ca = nerf_place_atom(
+                curr_ca,
+                curr_c,
+                next_n,
+                BOND_LEN_N_CA,
+                BOND_ANGLE_C_N_CA,
+                omega,
+            );
+            let next_c = nerf_place_atom(
+                curr_c,
+                next_n,
+                next_ca,
+                BOND_LEN_CA_C,
+                BOND_ANGLE_N_CA_C,
+                next_phi,
+            );
+            curr_n = next_n;
+            curr_ca = next_ca;
+            curr_c = next_c;
+        }
+    }
+    orig_atoms
+}
+
+/// (b) `3D-02` & `3D-04`: Anchor-boundary `d_theta_c` preservation and crystal-frame `synthesize_hinged_variant`.
+#[test]
+fn test_3d_02_and_3d_04_anchor_boundary_residual_and_hinge_crystal_pose_preservation() {
+    let len = 60usize;
+    let seq: Vec<Residue> = (0..len)
+        .map(|i| if i % 4 == 0 { Residue::K } else { Residue::L })
+        .collect();
+    let orig_atoms = build_flexed_crystal_backbone(len);
+    let custom_chis = vec![[-1.1_f32, 2.8, -2.9, 1.0]; len];
+    let frame_0 =
+        AnchoredTorsionFrame::from_cartesian(&seq, &orig_atoms, Some(&custom_chis)).unwrap();
+
+    assert!(
+        frame_0.bond_residuals[ANCHOR_STRIDE - 1].d_theta_c > 0,
+        "Expected positive d_theta_c residual at anchor boundary r = 24, got {}",
+        frame_0.bond_residuals[ANCHOR_STRIDE - 1].d_theta_c
+    );
+    assert!(
+        frame_0.bond_residuals[2 * ANCHOR_STRIDE - 1].d_theta_c > 0,
+        "Expected positive d_theta_c residual at anchor boundary r = 49, got {}",
+        frame_0.bond_residuals[2 * ANCHOR_STRIDE - 1].d_theta_c
+    );
+
+    let frame_1 = synthesize_hinged_variant(&seq, &frame_0).unwrap();
+    assert_eq!(frame_1.anchors[0], frame_0.anchors[0]);
+    assert!(
+        dist(frame_1.anchors[0].n, [0.0, 0.0, 0.0]) > 200.0,
+        "Hinged variant must remain in the crystal coordinate frame away from [0,0,0]"
+    );
+    assert_eq!(frame_1.bond_residuals, frame_0.bond_residuals);
+    assert_eq!(frame_1.chi_slab, frame_0.chi_slab);
+
+    let recon_0 = frame_0.reconstruct_full(&seq).unwrap();
+    let recon_1 = frame_1.reconstruct_full(&seq).unwrap();
+    let hinge_start = len / 3;
+    for r in 0..hinge_start {
+        assert!(
+            dist(recon_0[r].ca, recon_1[r].ca) < 1e-5,
+            "Pre-hinge residue {r} moved during hinge synthesis"
+        );
+    }
+    let max_post_hinge_disp = (hinge_start..len)
+        .map(|r| dist(recon_0[r].ca, recon_1[r].ca))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_post_hinge_disp > 1.0,
+        "Expected post-hinge excursion > 1.0 Å, got {max_post_hinge_disp:.4} Å"
+    );
+    for boundary_r in [24usize, 49usize] {
+        let peptide_bond = dist(recon_1[boundary_r].c, recon_1[boundary_r + 1].n);
+        assert!(
+            (peptide_bond - BOND_LEN_C_N).abs() < 0.02,
+            "Peptide bond C-N at anchor boundary {boundary_r} distorted: {peptide_bond:.4} Å"
+        );
+    }
+}
+
+/// (c-1) `3D-07`: `State3Di-v2` one-sided terminal partner tangent and terminal torsion features.
+#[test]
+fn test_3d_07_state3di_terminus_partner_tangent() {
+    let seq_hp = vec![Residue::A; 8];
+    let angles_hp = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); 8];
+    let mut atoms_hp = synthesize_ideal_backbone(&seq_hp, &angles_hp);
+    let v5_target = [
+        atoms_hp[5].ca[0] + 4.2,
+        atoms_hp[5].ca[1],
+        atoms_hp[5].ca[2],
+    ];
+    let shift0 = sub(v5_target, atoms_hp[0].ca);
+    let r0 = &mut atoms_hp[0];
+    for pt in [&mut r0.n, &mut r0.ca, &mut r0.c, &mut r0.o, &mut r0.cb] {
+        pt[0] += shift0[0];
+        pt[1] += shift0[1];
+        pt[2] += shift0[2];
+    }
+    let descs = extract_3di_descriptors(&atoms_hp);
+    let desc5 = descs[5].expect("interior residue 5 must have descriptor");
+    assert!(
+        (desc5.0[1] - 1.0).abs() < 1e-5,
+        "Expected one-sided terminal partner tangent cos_34 == 1.0 at j = 0, got {}",
+        desc5.0[1]
+    );
+    assert!((desc5.0[14] - 0.0).abs() < 1e-6);
+    assert!((desc5.0[15] - 1.0).abs() < 1e-6);
+}
+
+/// (c-2) `3D-08` & `3D-09`: Kabsch TM-score beyond 1,200 residues and 4-aa seed schedule.
+#[test]
+fn test_3d_08_and_3d_09_tm_score_over_1200_residues_and_4aa_seed_schedule() {
+    let len = 1_350usize;
+    let seq_long = vec![Residue::A; len];
+    let angles_long: Vec<(f32, f32, f32)> = (0..len)
+        .map(|i| {
+            let phi = (-60.0 + ((i % 11) as f32) * 1.5) * PI / 180.0;
+            let psi = (-45.0 + ((i % 7) as f32) * 1.5) * PI / 180.0;
+            (phi, psi, PI)
+        })
+        .collect();
+    let ref_atoms = synthesize_ideal_backbone(&seq_long, &angles_long);
+
+    let mut target_atoms = ref_atoms.clone();
+    for (idx, a) in target_atoms.iter_mut().enumerate() {
+        for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            if idx < 400 {
+                let (x, y, z) = (pt[0], pt[1], pt[2]);
+                *pt = [-z + 80.0, x - 60.0, y + 40.0];
+            } else {
+                let (x, y, z) = (pt[0], pt[1], pt[2]);
+                *pt = [-y + 35.0, x - 20.0, z + 15.0];
+            }
+        }
+    }
+
+    let report = compute_kabsch_tm_score(&ref_atoms, &target_atoms);
+    assert!(
+        report.tm_score >= 0.70,
+        "Expected TM-score >= 0.70 on 1,350-residue chain with 950-residue matching domain, got {:.4}",
+        report.tm_score
+    );
+    let rot = report.rotation.to_rotation_matrix();
+    let p_last = target_atoms[len - 1].ca;
+    let last_sup = [
+        rot[0][0] * p_last[0]
+            + rot[0][1] * p_last[1]
+            + rot[0][2] * p_last[2]
+            + report.translation[0],
+        rot[1][0] * p_last[0]
+            + rot[1][1] * p_last[1]
+            + rot[1][2] * p_last[2]
+            + report.translation[1],
+        rot[2][0] * p_last[0]
+            + rot[2][1] * p_last[1]
+            + rot[2][2] * p_last[2]
+            + report.translation[2],
+    ];
+    let tail_err = dist(ref_atoms[len - 1].ca, last_sup);
+    assert!(
+        tail_err < 1e-2,
+        "Residue 1349 (> 1024) must be accurately superposed (< 0.01 Å error), got {tail_err:.4} Å"
+    );
+
+    let len_short = 32usize;
+    let ref_short = &ref_atoms[..len_short];
+    let mut target_short = ref_short.to_vec();
+    for (idx, a) in target_short.iter_mut().enumerate() {
+        if !(28..32).contains(&idx) {
+            let offset = (idx as f32 + 1.0) * 18.0;
+            a.ca = [
+                a.ca[0] + offset,
+                a.ca[1] - offset * 0.7,
+                a.ca[2] + offset * 0.5,
+            ];
+        }
+    }
+    let short_rep = compute_kabsch_tm_score_normalized(ref_short, &target_short, len_short);
+    assert!(
+        short_rep.tm_score >= 4.0 / 32.0 - 0.01,
+        "4-aa seed schedule must recover the matching 4-residue C-terminal segment, got TM={:.4}",
+        short_rep.tm_score
+    );
+}
+
+/// (d) `3D-14`: Cross-strand non-bonded cysteines (`d_CA = 5.2 Å, d_CB = 8.4 Å`) vs. true disulfides (`d_CA = 5.6 Å, d_CB = 3.9 Å`).
+#[test]
+fn test_3d_14_cross_strand_non_bonded_cysteines_vs_true_disulfides() {
+    let mut seq = vec![Residue::A; 16];
+    // Pair 1 (indices 1 and 6): Cross-strand non-bonded cysteines with d_CA = 5.2 Å, d_CB = 8.4 Å (opposite sidechains)
+    seq[1] = Residue::C;
+    seq[6] = Residue::C;
+    // Pair 2 (indices 10 and 14): True disulfide bridge with d_CA = 5.6 Å, d_CB = 3.9 Å
+    seq[10] = Residue::C;
+    seq[14] = Residue::C;
+
+    let angles = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+
+    // Configure Pair 1: d_CA = 5.2 Å, d_CB = 8.4 Å
+    atoms[1].ca = [0.0, 0.0, 0.0];
+    atoms[1].cb = [0.0, -1.6, 0.0];
+    atoms[6].ca = [0.0, 5.2, 0.0];
+    atoms[6].cb = [0.0, 6.8, 0.0]; // d_CB = 6.8 - (-1.6) = 8.4 Å
+
+    // Configure Pair 2: d_CA = 5.6 Å, d_CB = 3.9 Å
+    atoms[10].ca = [40.0, 0.0, 0.0];
+    atoms[10].cb = [40.0, 0.85, 0.0];
+    atoms[14].ca = [40.0, 5.6, 0.0];
+    atoms[14].cb = [40.0, 4.75, 0.0]; // d_CB = 4.75 - 0.85 = 3.9 Å
+
+    let (hotspots, summary) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+
+    // Cross-strand cysteines (1, 6) must NOT be DisulfideBridged
+    assert_ne!(
+        hotspots[1].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged),
+        "Cross-strand Cys with d_CB = 8.4 Å must be FreeReduced, not DisulfideBridged"
+    );
+    assert_ne!(
+        hotspots[6].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged),
+        "Cross-strand Cys with d_CB = 8.4 Å must be FreeReduced, not DisulfideBridged"
+    );
+    assert_eq!(
+        hotspots[1].cys_redox_state,
+        Some(CysRedoxState::ExposedFreeThiol)
+    );
+    assert_eq!(
+        hotspots[6].cys_redox_state,
+        Some(CysRedoxState::ExposedFreeThiol)
+    );
+
+    // True disulfide pair (10, 14) must be DisulfideBridged
+    assert_eq!(
+        hotspots[10].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(
+        hotspots[14].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(summary.disulfide_pairs.len(), 1);
+    assert_eq!(summary.disulfide_pairs[0].res_i_1based, 11);
+    assert_eq!(summary.disulfide_pairs[0].res_j_1based, 15);
+    assert!((summary.disulfide_pairs[0].cb_distance_a - 3.90).abs() < 0.02);
+    assert!((summary.disulfide_pairs[0].ca_distance_a - 5.60).abs() < 0.02);
+}
+
+/// (e-1) `3D-11`: HSE outward vector on Glycine (tetrahedral virtual `C_beta`) and `C_alpha`-only chain termini.
+#[test]
+fn test_3d_11_hse_outward_vector_glycine_and_ca_only_termini() {
+    let seq_gly = vec![Residue::G; 6];
+    let angles_gly = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); 6];
+    let atoms_gly = synthesize_ideal_backbone(&seq_gly, &angles_gly);
+    for idx in 0..seq_gly.len() {
+        assert_eq!(atoms_gly[idx].cb, atoms_gly[idx].ca);
+        let u_out = compute_outward_sidechain_unit_vector(&atoms_gly, idx);
+        let expected_vcb = calc_virtual_cb(atoms_gly[idx].n, atoms_gly[idx].ca, atoms_gly[idx].c);
+        let u_expected = normalize(sub(expected_vcb, atoms_gly[idx].ca));
+        assert!(
+            dot(u_out, u_expected) > 0.9999,
+            "Glycine outward unit vector at {idx} must match tetrahedral virtual CB direction"
+        );
+    }
+
+    let ca_only: Vec<BackboneResidueAtoms> = atoms_gly
+        .iter()
+        .map(|a| BackboneResidueAtoms {
+            n: a.ca,
+            ca: a.ca,
+            c: a.ca,
+            o: a.ca,
+            cb: a.ca,
+        })
+        .collect();
+    let u0 = compute_outward_sidechain_unit_vector(&ca_only, 0);
+    let bond0 = normalize(sub(ca_only[1].ca, ca_only[0].ca));
+    assert!(
+        dot(u0, bond0).abs() < 1e-5,
+        "N-terminal CA-only outward vector must be orthogonal to CA[0]-CA[1] bond, got dot={}",
+        dot(u0, bond0)
+    );
+    let u_last = compute_outward_sidechain_unit_vector(&ca_only, ca_only.len() - 1);
+    let bond_last = normalize(sub(
+        ca_only[ca_only.len() - 2].ca,
+        ca_only[ca_only.len() - 1].ca,
+    ));
+    assert!(
+        dot(u_last, bond_last).abs() < 1e-5,
+        "C-terminal CA-only outward vector must be orthogonal to terminal bond, got dot={}",
+        dot(u_last, bond_last)
+    );
+}
+
+/// (e-2) `3D-15`: `is_helical_or_sheet_core` protects C-terminal helix residues and paired antiparallel beta-sheets.
+#[test]
+fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() {
+    let seq_hx = vec![Residue::A; 12];
+    let angles_hx = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 12];
+    let atoms_hx = synthesize_ideal_backbone(&seq_hx, &angles_hx);
+    for idx in 0..seq_hx.len() {
+        assert!(
+            is_helical_or_sheet_core(&atoms_hx, idx),
+            "Alpha-helix residue {idx} (including C-terminal 4 residues) must be protected"
+        );
+    }
+
+    let seq_sheet = vec![
+        Residue::G,
+        Residue::K,
+        Residue::E,
+        Residue::Q,
+        Residue::K,
+        Residue::G,
+        Residue::G,
+        Residue::A,
+        Residue::V,
+        Residue::I,
+        Residue::L,
+        Residue::G,
+    ];
+    let angles_ext = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); 6];
+    let strand1 = synthesize_ideal_backbone(&seq_sheet[0..6], &angles_ext);
+    for idx in 0..strand1.len() {
+        assert!(
+            !is_helical_or_sheet_core(&strand1, idx),
+            "Isolated single-strand extended loop without partner strand must remain a loop (false)"
+        );
+    }
+
+    let mut paired_atoms = strand1.clone();
+    for r in (0..6).rev() {
+        let mut partner = strand1[r];
+        for pt in [
+            &mut partner.n,
+            &mut partner.ca,
+            &mut partner.c,
+            &mut partner.o,
+            &mut partner.cb,
+        ] {
+            pt[1] += 4.8;
+        }
+        paired_atoms.push(partner);
+    }
+    for idx in 0..paired_atoms.len() {
+        assert!(
+            is_helical_or_sheet_core(&paired_atoms, idx),
+            "Paired antiparallel beta-sheet residue {idx} must be protected by is_helical_or_sheet_core"
+        );
+    }
+
+    let (hotspots_paired, _) =
+        compute_spatial_conservation_hse_and_sap(&paired_atoms, Some(&seq_sheet), None);
+    let priors_paired: Vec<ResidueEvolutionaryPrior> = seq_sheet
+        .iter()
+        .enumerate()
+        .map(|(i, &wt)| ResidueEvolutionaryPrior {
+            construct_pos_1based: u16::try_from(i + 1).unwrap(),
+            wt_residue: wt,
+            aa_log2_odds: [0.5; 20],
+            aa_freq_pct: [15; 20],
+            shannon_entropy_bits: 1.90,
+            occupancy: 0.95,
+            is_protected_site: false,
+            has_msa_coverage: true,
+        })
+        .collect();
+    let sheet_patches =
+        detect_serp_crystallization_patches(&paired_atoms, &hotspots_paired, &priors_paired);
+    assert!(
+        sheet_patches.is_empty(),
+        "Paired antiparallel beta-sheet must be excluded from SERp crystallization mutagenesis"
+    );
+}
+
+/// (f-1) `3D-12`: Flanking Lys/Glu gatekeepers reduce local `sap_score_8a` relative to flanking Gly/Ala.
+#[test]
+fn test_3d_12_gatekeeper_sap_reduction_monotonicity() {
+    let angles = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); 5];
+    let seq_gly_flanked = vec![Residue::G, Residue::G, Residue::I, Residue::G, Residue::G];
+    let seq_ala_flanked = vec![Residue::A, Residue::A, Residue::I, Residue::A, Residue::A];
+    let seq_ke_flanked = vec![Residue::K, Residue::E, Residue::I, Residue::K, Residue::E];
+
+    let atoms = synthesize_ideal_backbone(&seq_ke_flanked, &angles);
+    let (spots_gly, _) =
+        compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq_gly_flanked), None);
+    let (spots_ala, _) =
+        compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq_ala_flanked), None);
+    let (spots_ke, _) =
+        compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq_ke_flanked), None);
+
+    let sap_ile_gly = spots_gly[2].sap_8a;
+    let sap_ile_ala = spots_ala[2].sap_8a;
+    let sap_ile_ke = spots_ke[2].sap_8a;
+
+    assert!(
+        sap_ile_ke < sap_ile_gly,
+        "Flanking Lys/Glu gatekeepers ({sap_ile_ke:.3}) must reduce local sap_8a relative to flanking Gly ({sap_ile_gly:.3})"
+    );
+    assert!(
+        sap_ile_ke < sap_ile_ala,
+        "Flanking Lys/Glu gatekeepers ({sap_ile_ke:.3}) must reduce local sap_8a relative to flanking Ala ({sap_ile_ala:.3})"
+    );
+    for s in &spots_ke {
+        assert!(s.sap_8a >= 0.0, "sap_8a must be clamped to >= 0.0");
+    }
+}
+
+/// (f-2) `3D-13`: Debye-Hückel electrostatics includes pairs across `8.0 Å < d_CB <= 15.0 Å`.
+#[test]
+fn test_3d_13_15a_debye_huckel_electrostatics_long_range_contribution() {
+    let seq_elec = vec![
+        Residue::K,
+        Residue::A,
+        Residue::A,
+        Residue::K,
+        Residue::A,
+        Residue::A,
+        Residue::K,
+    ];
+    let angles_elec = vec![(-135.0 * PI / 180.0, 135.0 * PI / 180.0, PI); seq_elec.len()];
+    let atoms_elec = synthesize_ideal_backbone(&seq_elec, &angles_elec);
+    let d_cb_0_3 = dist(atoms_elec[0].cb, atoms_elec[3].cb);
+    assert!(
+        d_cb_0_3 > 8.0 && d_cb_0_3 <= 15.0,
+        "Expected d_CB(0, 3) in (8.0, 15.0] Å, got {d_cb_0_3:.2} Å"
+    );
+
+    let mut atoms_two_k = atoms_elec;
+    atoms_two_k[1].cb = [
+        atoms_two_k[0].cb[0] + 2.6,
+        atoms_two_k[0].cb[1],
+        atoms_two_k[0].cb[2],
+    ];
+    let seq_two_k = vec![
+        Residue::K,
+        Residue::K,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+    ];
+    let seq_three_k = vec![
+        Residue::K,
+        Residue::K,
+        Residue::A,
+        Residue::K,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+    ];
+
+    let (_, sum_2k) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        atoms: &atoms_two_k,
+        residues: Some(&seq_two_k),
+        col_entropies: None,
+        plddt_per_residue: None,
+        quaternary_interface_mask: None,
+    });
+    let (_, sum_3k) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        atoms: &atoms_two_k,
+        residues: Some(&seq_three_k),
+        col_entropies: None,
+        plddt_per_residue: None,
+        quaternary_interface_mask: None,
+    });
+    let phi_res1_2k = sum_2k
+        .electrostatic_patches
+        .iter()
+        .find(|p| p.residue_1based == 1)
+        .unwrap()
+        .potential_phi;
+    let phi_res1_3k = sum_3k
+        .electrostatic_patches
+        .iter()
+        .find(|p| p.residue_1based == 1)
+        .unwrap()
+        .potential_phi;
+    assert!(
+        phi_res1_3k > phi_res1_2k,
+        "Lys at d_CB = {d_cb_0_3:.2} Å (in 8..15 Å range) must increase Debye-Hückel potential_phi: {phi_res1_3k} vs {phi_res1_2k}"
+    );
+}

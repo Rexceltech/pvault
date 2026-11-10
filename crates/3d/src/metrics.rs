@@ -681,7 +681,7 @@ fn solve_horn_unit_quaternion(cov: &[[f64; 3]; 3]) -> (UnitQuaternion, [[f64; 3]
     (unit_q, rot)
 }
 
-const MAX_TM_BITSET_WORDS: usize = 16;
+const MAX_TM_BITSET_WORDS: usize = 64;
 const MAX_TM_BITSET_RES: usize = MAX_TM_BITSET_WORDS * 64;
 const TM_CUTOFF_MULTIPLIERS: [f64; 4] = [4.0, 2.0, 1.0, 0.5];
 const MAX_TM_ITERATIONS: usize = 20;
@@ -791,7 +791,7 @@ fn fit_kabsch_slice(
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Subset count <= 1024 fits well within 53-bit f64 mantissa"
+    reason = "Subset count <= 4096 fits well within 53-bit f64 mantissa"
 )]
 fn fit_kabsch_masked(
     aligned_q: &[BackboneResidueAtoms],
@@ -973,8 +973,15 @@ pub fn compute_kabsch_tm_score_normalized(
 
     // Zhang & Skolnick (2004/2005) iterative distance-filtered superposition over multi-scale seed fragments
     if num_res >= 4 && sum_sq_err > 1e-10 {
-        let raw_lengths = [num_res, (num_res / 2).max(4), (num_res / 4).max(4)];
-        let mut seed_lengths = [0usize; 3];
+        let raw_lengths = [
+            num_res,
+            (num_res / 2).max(4),
+            (num_res / 4).max(4),
+            (num_res / 8).max(4),
+            (num_res / 16).max(4),
+            4,
+        ];
+        let mut seed_lengths = [0usize; 6];
         let mut num_seed_lengths = 0usize;
         for len in raw_lengths {
             let clamped = len.min(num_res);
@@ -985,7 +992,7 @@ pub fn compute_kabsch_tm_score_normalized(
         }
 
         for &seed_len in &seed_lengths[..num_seed_lengths] {
-            let stride = (seed_len / 4).max(1);
+            let stride = (seed_len / 4).max(num_res / 32).max(1);
             let max_start = num_res - seed_len;
             let mut start = 0usize;
             loop {

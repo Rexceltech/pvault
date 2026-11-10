@@ -31,18 +31,17 @@ pub use crate::hse::{
     SpatialConservationTier, SurfaceAggregationPatchDto, compute_outward_sidechain_unit_vector,
     compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
     compute_spatial_conservation_hse_sap_with_input, detect_serp_crystallization_patches,
-    mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
+    is_helical_or_sheet_core, mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,
     compute_ca_lddt, compute_kabsch_tm_score,
 };
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
-use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist, synthesize_ideal_backbone};
+use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
 use crate::ribbon::{RibbonMesh, build_cartoon_ribbon_mesh};
 use crate::wire::WireColumnStat;
 use pvault_core::types::{CentroidPos, Residue, SecondaryStructure};
-use std::f32::consts::PI;
 
 /// Computes the 3D Euclidean $C_\alpha - C_\alpha$ distance (in Angstroms) between residue `r1`
 /// and residue `r2` using **local anchored segment reconstruction** without decoding
@@ -60,38 +59,11 @@ pub fn measure_local_ca_distance(
 
 /// Synthesizes a smooth conformational hinge variant (`State 1`) from an existing reference `frame_0` (`State 0`)
 /// when a sequence has only a single stored reference conformation in Section 6/7.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Residue index i is <= 65535 and used for smooth trigonometric hinge synthesis"
-)]
 pub fn synthesize_hinged_variant(
     seq: &[Residue],
     frame_0: &AnchoredTorsionFrame,
 ) -> anyhow::Result<AnchoredTorsionFrame> {
-    let n = seq.len();
-    if frame_0.len() != n {
-        anyhow::bail!(
-            "Sequence length {n} != frame_0 length {} in synthesize_hinged_variant",
-            frame_0.len()
-        );
-    }
-    let hinge_start = n / 3;
-    let hinge_end = (n * 2) / 3;
-    let mut angles_1 = Vec::with_capacity(n);
-    for (i, t) in frame_0.torsions.iter().enumerate() {
-        let phi_0 = t.phi.to_radians();
-        let psi_0 = t.psi.to_radians();
-        let omega_0 = t.omega.to_radians();
-        if i >= hinge_start && i < hinge_end {
-            let phase = ((i - hinge_start) as f32) / ((hinge_end - hinge_start).max(1) as f32);
-            let delta_rad = (phase * PI).sin() * (8.5 * PI / 180.0);
-            angles_1.push((phi_0 + delta_rad, psi_0 - delta_rad * 0.75, omega_0));
-        } else {
-            angles_1.push((phi_0, psi_0, omega_0));
-        }
-    }
-    let atoms_1 = synthesize_ideal_backbone(seq, &angles_1);
-    AnchoredTorsionFrame::from_cartesian(seq, &atoms_1, None)
+    frame_0.synthesize_hinged_variant(seq)
 }
 
 /// Evaluates a complete 3D molecular scene at conformational morph parameter `alpha` (`0.0..=1.0`),

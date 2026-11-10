@@ -7,8 +7,10 @@
 //! without `sqrt()` calls in the inner neighbor loop (`INV-CONTACT-ENTROPY-WELL-DEFINED`,
 //! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
 
-use crate::nerf::{BackboneResidueAtoms, dot, normalize, sub};
-use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
+use crate::nerf::{BackboneResidueAtoms, cross, dot, normalize, sub};
+use crate::state3di::{
+    CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, calc_virtual_cb, resolve_residue_cb,
+};
 use pvault_core::KYTE_DOOLITTLE_HYDROPATHY;
 use pvault_core::types::Residue;
 use serde::{Deserialize, Serialize};
@@ -149,7 +151,7 @@ impl HotspotQuadrant {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CysRedoxState {
-    /// Paired in a structural disulfide bridge ($d(C_{\beta,i}, C_{\beta,j}) \le 4.80\text{ \AA}$ or $d(C_{\alpha,i}, C_{\alpha,j}) \le 6.50\text{ \AA}$, $|i - j| \ge 3$).
+    /// Paired in a structural disulfide bridge ($d(C_{\beta,i}, C_{\beta,j}) \le 4.80\text{ \AA}$ and $d(C_{\alpha,i}, C_{\alpha,j}) \le 6.50\text{ \AA}$, $|i - j| \ge 2$).
     DisulfideBridged = 1,
     /// Unpaired free thiol buried inside the hydrophobic core ($\text{HSE}_{\text{up}} > 12$).
     BuriedFreeThiol = 2,
@@ -484,7 +486,13 @@ pub struct SpatialConservationSummaryDto {
 }
 
 /// Computes the outward sidechain unit direction vector $\hat{\mathbf{u}}_i$ for residue $i$
-/// (`INV-HSE-HEMISPHERE-ORTHONORMAL`).
+/// (`INV-HSE-HEMISPHERE-ORTHONORMAL`, Hamelryck 2005).
+///
+/// Uses the explicit $\overrightarrow{C_{\alpha,i} C_{\beta,i}}$ vector when present; for Glycine
+/// (`cb == ca`), reconstructs the tetrahedral virtual $C_\beta$ direction from `(N_i, Ca_i, C_i)`
+/// via [`calc_virtual_cb`]; and for $C_\alpha$-only traces, uses the unit-vector bisector
+/// $-(\hat{\mathbf{u}}_{i,i-1} + \hat{\mathbf{u}}_{i,i+1})$ at interior residues and an orthogonal
+/// outward normal at chain termini (`3D-11`).
 #[inline]
 #[must_use]
 pub fn compute_outward_sidechain_unit_vector(
@@ -495,25 +503,60 @@ pub fn compute_outward_sidechain_unit_vector(
     if n == 0 || idx >= n {
         return [0.0, 1.0, 0.0];
     }
-    let ca = atoms[idx].ca;
-    let cb_vec = sub(atoms[idx].cb, ca);
-    if dot(cb_vec, cb_vec) > 1e-4 {
+    let atom = &atoms[idx];
+    let ca = atom.ca;
+    let cb_vec = sub(atom.cb, ca);
+    if dot(cb_vec, cb_vec) > 1e-6 {
         return normalize(cb_vec);
+    }
+    let virt_cb = calc_virtual_cb(atom.n, ca, atom.c);
+    let virt_vec = sub(virt_cb, ca);
+    if dot(virt_vec, virt_vec) > 1e-6 {
+        return normalize(virt_vec);
     }
     if n == 1 {
         return [0.0, 1.0, 0.0];
     }
-    let prev_ca = atoms[idx.saturating_sub(1)].ca;
-    let next_ca = atoms[(idx + 1).min(n - 1)].ca;
-    let v_prev = sub(prev_ca, ca);
-    let v_next = sub(next_ca, ca);
-    let bisector = [
-        -(v_prev[0] + v_next[0]),
-        -(v_prev[1] + v_next[1]),
-        -(v_prev[2] + v_next[2]),
-    ];
-    if dot(bisector, bisector) > 1e-6 {
-        normalize(bisector)
+    if idx > 0 && idx + 1 < n {
+        let u_prev = normalize(sub(atoms[idx - 1].ca, ca));
+        let u_next = normalize(sub(atoms[idx + 1].ca, ca));
+        let bisector = [
+            -(u_prev[0] + u_next[0]),
+            -(u_prev[1] + u_next[1]),
+            -(u_prev[2] + u_next[2]),
+        ];
+        if dot(bisector, bisector) > 1e-6 {
+            return normalize(bisector);
+        }
+    }
+    let neighbor_idx = if idx == 0 { 1 } else { idx - 1 };
+    let u_bond = normalize(sub(atoms[neighbor_idx].ca, ca));
+    if n >= 3 {
+        let v_adj = if idx == 0 {
+            sub(atoms[2].ca, atoms[1].ca)
+        } else if idx == n - 1 {
+            sub(atoms[n - 3].ca, atoms[n - 2].ca)
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let proj = dot(v_adj, u_bond);
+        let perp = [
+            proj.mul_add(u_bond[0], -v_adj[0]),
+            proj.mul_add(u_bond[1], -v_adj[1]),
+            proj.mul_add(u_bond[2], -v_adj[2]),
+        ];
+        if dot(perp, perp) > 1e-6 {
+            return normalize(perp);
+        }
+    }
+    let ref_axis = if u_bond[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let ortho = cross(u_bond, ref_axis);
+    if dot(ortho, ortho) > 1e-6 {
+        normalize(ortho)
     } else {
         [0.0, 1.0, 0.0]
     }
@@ -846,6 +889,7 @@ fn compute_sap_and_electrostatics(
     let mut charges = vec![0.0f32; len];
     let mut phi = vec![0.0f32; len];
     let mut salt_bridges = vec![0u8; len];
+    let mut resolved_cbs = Vec::with_capacity(len);
     let mut com = [0.0f32; 3];
 
     for i in 0..len {
@@ -855,24 +899,28 @@ fn compute_sap_and_electrostatics(
             .unwrap_or(false);
         let aa_idx = seq[i].as_usize();
         if !is_interface && aa_idx < 20 {
-            let kd_pos = KYTE_DOOLITTLE_HYDROPATHY[aa_idx].max(0.0);
-            if kd_pos > 0.0 {
-                let exposure = (1.0 - f32::from(frames[i].up) / 20.0).max(0.0);
-                exposed_hydro[i] = exposure * kd_pos;
+            let kd = KYTE_DOOLITTLE_HYDROPATHY[aa_idx];
+            let exposure = (1.0 - f32::from(frames[i].up) / 20.0).max(0.0);
+            if kd > 0.0 {
+                exposed_hydro[i] = exposure * kd;
+            } else if kd < -0.4 {
+                // Signed hydrophilic gatekeeper reduction (shifted so Gly = -0.4 -> 0.0; Chennamsetty et al., 2009)
+                exposed_hydro[i] = exposure * (kd + 0.4) * 0.15;
             }
         }
         sap[i] = exposed_hydro[i];
         let q = formal_charge_ph74(seq[i]);
         charges[i] = q;
         phi[i] = 0.60 * q;
+        resolved_cbs.push(resolve_residue_cb(&input.atoms[i]));
         com[0] += frames[i].ca[0];
         com[1] += frames[i].ca[1];
         com[2] += frames[i].ca[2];
     }
 
     accumulate_sap_and_debye_pairs(&mut SapDebyePairBuffers {
-        atoms: input.atoms,
-        frames,
+        frames: &frames[..len],
+        resolved_cbs: &resolved_cbs,
         plddt_slice: input.plddt_per_residue,
         exposed_hydro: &exposed_hydro,
         charges: &charges,
@@ -987,8 +1035,8 @@ fn collect_electrostatic_patches_and_dipole(
 }
 
 struct SapDebyePairBuffers<'a> {
-    atoms: &'a [BackboneResidueAtoms],
     frames: &'a [ResidueHseFrame],
+    resolved_cbs: &'a [[f32; 3]],
     plddt_slice: Option<&'a [u8]>,
     exposed_hydro: &'a [f32],
     charges: &'a [f32],
@@ -998,17 +1046,21 @@ struct SapDebyePairBuffers<'a> {
 }
 
 #[inline]
-fn accumulate_sap_and_debye_pairs(bufs: &mut SapDebyePairBuffers<'_>) {
-    let len = bufs.exposed_hydro.len();
-    for i in 0..len {
-        let ca_i = bufs.frames[i].ca;
-        let cb_i = bufs.atoms[i].cb;
-        let eh_i = bufs.exposed_hydro[i];
-        let q_i = bufs.charges[i];
-        let plddt_i = is_plddt_structured(bufs.plddt_slice, i);
-        for j in (i + 1)..len {
+fn eval_sap_debye_span(
+    i: usize,
+    j_range: core::ops::Range<usize>,
+    check_sap: bool,
+    bufs: &mut SapDebyePairBuffers<'_>,
+) {
+    let ca_i = bufs.frames[i].ca;
+    let cb_i = bufs.resolved_cbs[i];
+    let eh_i = bufs.exposed_hydro[i];
+    let q_i = bufs.charges[i];
+    let plddt_i = is_plddt_structured(bufs.plddt_slice, i);
+
+    for j in j_range {
+        if check_sap {
             let eh_j = bufs.exposed_hydro[j];
-            let q_j = bufs.charges[j];
             if eh_i != 0.0 || eh_j != 0.0 {
                 let d_ca = sub(bufs.frames[j].ca, ca_i);
                 let d_ca_sq = dot(d_ca, d_ca);
@@ -1018,25 +1070,66 @@ fn accumulate_sap_and_debye_pairs(bufs: &mut SapDebyePairBuffers<'_>) {
                     bufs.sap[j] += w * eh_i;
                 }
             }
-            if q_i != 0.0 || q_j != 0.0 {
-                let d_cb = sub(bufs.atoms[j].cb, cb_i);
-                let d_cb_sq = dot(d_cb, d_cb);
-                if d_cb_sq <= 64.0 {
-                    let dist = d_cb_sq.sqrt();
-                    let screened = 4.50 * (-dist / 7.80).exp() / dist.max(2.50);
-                    bufs.phi[i] += q_j * screened;
-                    bufs.phi[j] += q_i * screened;
-                    if d_cb_sq <= 36.0
-                        && q_i * q_j < 0.0
-                        && plddt_i
-                        && is_plddt_structured(bufs.plddt_slice, j)
-                    {
-                        bufs.salt_bridges[i] = bufs.salt_bridges[i].saturating_add(1);
-                        bufs.salt_bridges[j] = bufs.salt_bridges[j].saturating_add(1);
-                    }
+        }
+        let q_j = bufs.charges[j];
+        if q_i != 0.0 || q_j != 0.0 {
+            let d_cb = sub(bufs.resolved_cbs[j], cb_i);
+            let d_cb_sq = dot(d_cb, d_cb);
+            if d_cb_sq <= 225.0 {
+                let dist = d_cb_sq.sqrt();
+                let screened = 4.50 * (-dist / 7.80).exp() / dist.max(2.50);
+                bufs.phi[i] += q_j * screened;
+                bufs.phi[j] += q_i * screened;
+                if d_cb_sq <= 36.0
+                    && q_i * q_j < 0.0
+                    && plddt_i
+                    && is_plddt_structured(bufs.plddt_slice, j)
+                {
+                    bufs.salt_bridges[i] = bufs.salt_bridges[i].saturating_add(1);
+                    bufs.salt_bridges[j] = bufs.salt_bridges[j].saturating_add(1);
                 }
             }
         }
+    }
+}
+
+#[inline]
+fn accumulate_sap_and_debye_pairs(bufs: &mut SapDebyePairBuffers<'_>) {
+    let len = bufs.exposed_hydro.len();
+    if len < CA_BLOCK_MIN_CHAIN_LEN {
+        for i in 0..len {
+            eval_sap_debye_span(i, (i + 1)..len, true, bufs);
+        }
+    } else {
+        let ca_blocks = CaBlockAabb::from_points_with(bufs.frames, |f| f.ca);
+        let cb_blocks = CaBlockAabb::from_points_with(bufs.resolved_cbs, |&cb| cb);
+        for i in 0..len {
+            let ca_i = bufs.frames[i].ca;
+            let cb_i = bufs.resolved_cbs[i];
+            let eh_i = bufs.exposed_hydro[i];
+            let q_i = bufs.charges[i];
+            let start_blk = (i + 1) / CA_BLOCK_LEN;
+            for b in start_blk..ca_blocks.len() {
+                let sap_close = ca_blocks[b].min_dist_sq_to_point(ca_i) <= 64.0;
+                let debye_close = cb_blocks[b].min_dist_sq_to_point(cb_i) <= 225.0;
+                if !sap_close && !debye_close {
+                    continue;
+                }
+                let j_start = (b * CA_BLOCK_LEN).max(i + 1);
+                let j_end = ((b + 1) * CA_BLOCK_LEN).min(len);
+                if !sap_close
+                    && q_i == 0.0
+                    && bufs.charges[j_start..j_end].iter().all(|&q| q == 0.0)
+                {
+                    continue;
+                }
+                let _ = eh_i;
+                eval_sap_debye_span(i, j_start..j_end, sap_close, bufs);
+            }
+        }
+    }
+    for s in bufs.sap.iter_mut() {
+        *s = s.max(0.0);
     }
 }
 
@@ -1206,14 +1299,14 @@ fn audit_3d_cysteines(
     let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &i) in cys_positions.iter().enumerate() {
         for &j in cys_positions.iter().skip(idx_a + 1) {
-            if j.saturating_sub(i) < 3 {
+            if j.saturating_sub(i) < 2 {
                 continue;
             }
             let d_cb = sub(atoms[j].cb, atoms[i].cb);
             let cb_sq = dot(d_cb, d_cb);
             let d_ca = sub(atoms[j].ca, atoms[i].ca);
             let ca_sq = dot(d_ca, d_ca);
-            if cb_sq <= cb_cut_sq || ca_sq <= ca_cut_sq {
+            if cb_sq <= cb_cut_sq && ca_sq <= ca_cut_sq {
                 candidates.push((cb_sq.sqrt(), ca_sq.sqrt(), i, j));
             }
         }
@@ -1619,17 +1712,57 @@ const fn is_serp_high_entropy_residue(res: Residue) -> bool {
     matches!(res, Residue::K | Residue::E | Residue::Q)
 }
 
+/// Returns `true` if residue `idx` belongs to an $\alpha$-helix or paired $\beta$-sheet secondary-structure
+/// core that must be protected from `SERp` surface-entropy reduction mutagenesis (`3D-15`, Derewenda 2004/2011).
+///
+/// Checks both:
+/// 1. Overlapping $\alpha$-helical windows $h \in [\max(0, \text{idx}-4) ..= \text{idx}]$ where
+///    $d_{C_\alpha}(h, h+3)^2 \in [22.0, 31.5]\text{ \AA}^2$ and $d_{C_\alpha}(h, h+4)^2 \in [33.5, 42.5]\text{ \AA}^2$
+///    (protecting the full helix including its C-terminal 4 residues), and
+/// 2. Paired $\beta$-sheet strands where the local 3-residue segment around `idx` is extended
+///    ($d_{C_\alpha}^2 \in [36.0, 54.0]\text{ \AA}^2$, i.e. $6.0..7.35\text{ \AA}$) **and** residue `idx` forms at least
+///    one non-local inter-strand backbone $C_\alpha$ contact ($d_{C_\alpha}(\text{idx}, j)^2 \le 33.64\text{ \AA}^2$,
+///    i.e. $\le 5.8\text{ \AA}$ at $|i - j| \ge 3$).
 #[inline]
-fn is_helical_or_sheet_core(atoms: &[BackboneResidueAtoms], idx: usize) -> bool {
-    // Canonical alpha-helices have C_alpha(i) - C_alpha(i+3) distance in [4.7, 5.6] Å
-    // and C_alpha(i) - C_alpha(i+4) in [5.8, 6.5] Å.
-    if idx + 4 < atoms.len() {
-        let d3 = sub(atoms[idx + 3].ca, atoms[idx].ca);
-        let d3_sq = dot(d3, d3);
-        let d4 = sub(atoms[idx + 4].ca, atoms[idx].ca);
-        let d4_sq = dot(d4, d4);
-        if (22.0..=31.5).contains(&d3_sq) && (33.5..=42.5).contains(&d4_sq) {
-            return true;
+#[must_use]
+pub fn is_helical_or_sheet_core(atoms: &[BackboneResidueAtoms], idx: usize) -> bool {
+    let n = atoms.len();
+    if idx >= n {
+        return false;
+    }
+    let h_start = idx.saturating_sub(4);
+    for h in h_start..=idx {
+        if h + 4 < n {
+            let d3 = sub(atoms[h + 3].ca, atoms[h].ca);
+            let d3_sq = dot(d3, d3);
+            let d4 = sub(atoms[h + 4].ca, atoms[h].ca);
+            let d4_sq = dot(d4, d4);
+            if (22.0..=31.5).contains(&d3_sq) && (33.5..=42.5).contains(&d4_sq) {
+                return true;
+            }
+        }
+    }
+
+    if n >= 3 {
+        let w_start = idx.saturating_sub(2);
+        for w in w_start..=idx {
+            if w + 2 < n {
+                let d_ext = sub(atoms[w + 2].ca, atoms[w].ca);
+                let d_ext_sq = dot(d_ext, d_ext);
+                if (36.0..=54.0).contains(&d_ext_sq) {
+                    for r in w..=w + 2 {
+                        let ca_r = atoms[r].ca;
+                        for (j, atom_j) in atoms.iter().enumerate() {
+                            if r.abs_diff(j) >= 3 {
+                                let d_rj = sub(atom_j.ca, ca_r);
+                                if dot(d_rj, d_rj) <= 33.64 {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     false

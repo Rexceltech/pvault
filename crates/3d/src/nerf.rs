@@ -41,7 +41,7 @@ const MAX_PEPTIDE_BOND_GAP_SQ: f32 =
 /// explicit 3-byte [`QuantizedBondAngleResiduals`].
 pub const TORSION_FRAME_V2_RESIDUALS_FLAG: u32 = 0x8000_0000;
 
-/// Per-residue 8-bit signed covalent bond-angle residuals (`3 bytes`, `1 lsb = 0.0015 rad ≈ 0.086 deg`)
+/// Per-residue 8-bit signed covalent bond-angle residuals (`3 bytes`, `1 lsb = 0.0020 rad ≈ 0.1146 deg`)
 /// relative to Engh & Huber equilibrium angles (`BOND_ANGLE_C_N_CA`, `BOND_ANGLE_N_CA_C`, `BOND_ANGLE_CA_C_N`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
@@ -598,7 +598,7 @@ impl AnchoredTorsionFrame {
     pub fn from_cartesian(
         seq: &[Residue],
         atoms: &[BackboneResidueAtoms],
-        chi_radians_per_res: Option<&[Vec<f32>]>,
+        chi_radians_per_res: Option<&[[f32; 4]]>,
     ) -> anyhow::Result<Self> {
         let n = seq.len();
         if atoms.len() != n {
@@ -642,6 +642,11 @@ impl AnchoredTorsionFrame {
                         &mut bond_residuals[r..=r + 1],
                     )
                 } else if let Some(next_anchor) = anchors.get(a_idx + 1) {
+                    if dist_sq(atoms[r].c, next_anchor.n) <= MAX_PEPTIDE_BOND_GAP_SQ {
+                        let delta_c = interior_bond_angle(state.ca, state.c, next_anchor.n)
+                            - BOND_ANGLE_CA_C_N;
+                        bond_residuals[r].d_theta_c = quantize_bond_angle_residual(delta_c);
+                    }
                     (
                         dihedral_angle(state.n, state.ca, state.c, next_anchor.n),
                         dihedral_angle(state.ca, state.c, next_anchor.n, next_anchor.ca),
@@ -661,9 +666,7 @@ impl AnchoredTorsionFrame {
                 for c_idx in 0..chi_mask.count() {
                     let rad = chi_radians_per_res
                         .and_then(|v| v.get(r))
-                        .and_then(|v| v.get(c_idx))
-                        .copied()
-                        .unwrap_or(PI / 3.0);
+                        .map_or(PI / 3.0, |chis| chis[c_idx]);
                     chi_slab.push(QuantizedAngle::from_radians(rad));
                 }
 
@@ -684,6 +687,72 @@ impl AnchoredTorsionFrame {
             chi_slab,
             bond_residuals,
         })
+    }
+
+    /// Synthesizes a smooth conformational hinge variant (`State 1`) directly in `self`'s (`State 0`)
+    /// original crystal coordinate frame while preserving pre-hinge coordinates, `bond_residuals`,
+    /// and sidechain `chi_slab` (`3D-04`).
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Residue index i <= 65535 is exact in f32 for smooth trigonometric hinge synthesis"
+    )]
+    pub fn synthesize_hinged_variant(&self, seq: &[Residue]) -> anyhow::Result<Self> {
+        let n = seq.len();
+        if self.len() != n {
+            anyhow::bail!(
+                "Sequence length {n} != frame_0 length {} in synthesize_hinged_variant",
+                self.len()
+            );
+        }
+        let mut frame_1 = self.clone();
+        if n == 0 {
+            return Ok(frame_1);
+        }
+        let hinge_start = n / 3;
+        let hinge_end = (n * 2) / 3;
+        let span = (hinge_end.saturating_sub(hinge_start)).max(1) as f32;
+        for i in hinge_start..hinge_end {
+            let phase = ((i - hinge_start) as f32) / span;
+            let delta_rad = (phase * PI).sin() * (8.5 * PI / 180.0);
+            let t = &mut frame_1.torsions[i];
+            let phi_1 = t.phi.to_radians() + delta_rad;
+            let psi_1 = t.psi.to_radians() - delta_rad * 0.75;
+            t.phi = QuantizedAngle::from_radians(phi_1);
+            t.psi = QuantizedAngle::from_radians(psi_1);
+            let phi_q = t.phi.to_radians();
+            let psi_q = t.psi.to_radians();
+            let ss = classify_secondary_structure(phi_q, psi_q);
+            t.packed_meta = t.packed_meta.with_secondary_structure(ss);
+            t.rama_basin = quantize_rama_basin(phi_q, psi_q);
+        }
+
+        let start_anchor = hinge_start / ANCHOR_STRIDE;
+        if start_anchor + 1 < frame_1.anchors.len() {
+            let start_res = start_anchor * ANCHOR_STRIDE;
+            let anchor0 = frame_1.anchors[start_anchor];
+            let (mut curr_n, mut curr_ca, mut curr_c) = (anchor0.n, anchor0.ca, anchor0.c);
+            for res_idx in start_res..(n - 1) {
+                let t = &frame_1.torsions[res_idx];
+                let (sin_psi, cos_psi) = t.psi.to_radians().sin_cos();
+                let omega = t.omega.to_radians();
+                (curr_n, curr_ca, curr_c) = frame_1.propagate_next_backbone_step(
+                    res_idx,
+                    [curr_n, curr_ca, curr_c],
+                    sin_psi,
+                    cos_psi,
+                    omega,
+                );
+                if (res_idx + 1).is_multiple_of(ANCHOR_STRIDE) {
+                    let next_a_idx = (res_idx + 1) / ANCHOR_STRIDE;
+                    frame_1.anchors[next_a_idx] = RigidAnchor {
+                        n: curr_n,
+                        ca: curr_ca,
+                        c: curr_c,
+                    };
+                }
+            }
+        }
+        Ok(frame_1)
     }
 
     /// Re-anchors a domain sub-segment `range: Range<usize>` (`0 <= start < end <= len`) in
@@ -711,8 +780,13 @@ impl AnchoredTorsionFrame {
             return Ok((full_seq.to_vec(), self.clone()));
         }
         let domain_atoms = self.reconstruct_segment(full_seq, range.clone())?;
-        let domain_seq = full_seq[range].to_vec();
-        let domain_frame = Self::from_cartesian(&domain_seq, &domain_atoms, None)?;
+        let domain_seq = full_seq[range.clone()].to_vec();
+        let mut domain_frame = Self::from_cartesian(&domain_seq, &domain_atoms, None)?;
+        for (dom_r, src_r) in range.enumerate() {
+            let dst_start = domain_frame.chi_offsets[dom_r] as usize;
+            let src_chis = self.chi_angles(src_r);
+            domain_frame.chi_slab[dst_start..dst_start + src_chis.len()].copy_from_slice(src_chis);
+        }
         Ok((domain_seq, domain_frame))
     }
 

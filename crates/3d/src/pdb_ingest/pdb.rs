@@ -2,7 +2,7 @@
 //! (`pvault_3d::pdb_ingest::pdb`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, HetatmHeavyAtom,
+    BackboneAtomSlot, ChainModelBuilder, ChiAtomSlot, ExtractedStructureMeta, HetatmHeavyAtom,
     ParsedStructureChain, group_builders_into_chains, is_coordinating_sidechain_atom_bytes,
     is_hydrogen_atom_bytes, is_primary_altloc_bytes, parse_f32_fast_bytes, parse_i32_fast_bytes,
     parse_three_letter_residue_bytes, resolve_or_create_builder_idx,
@@ -158,10 +158,15 @@ fn push_pdb_atom_line(
     };
 
     let slot_opt = BackboneAtomSlot::from_atom_name_bytes(atom_name_bytes);
+    let chi_slot_opt = if slot_opt.is_none() {
+        ChiAtomSlot::from_atom_name_bytes(atom_name_bytes)
+    } else {
+        None
+    };
     let is_coord_sc = slot_opt.is_none()
         && current_model_num == 1
         && is_coordinating_sidechain_atom_bytes(atom_name_bytes);
-    if slot_opt.is_none() && !is_coord_sc {
+    if slot_opt.is_none() && chi_slot_opt.is_none() && !is_coord_sc {
         return;
     }
 
@@ -195,7 +200,12 @@ fn push_pdb_atom_line(
         };
         builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_factor);
     } else {
-        builder.push_sidechain_atom(res_seq, ins_code, residue, [x, y, z]);
+        if let Some(chi_slot) = chi_slot_opt {
+            builder.push_chi_atom(res_seq, ins_code, residue, chi_slot, [x, y, z]);
+        }
+        if is_coord_sc {
+            builder.push_sidechain_atom(res_seq, ins_code, residue, [x, y, z]);
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //! (`pvault_3d::pdb_ingest::mmcif`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ExtractedStructureMeta, HetatmHeavyAtom,
+    BackboneAtomSlot, ChainModelBuilder, ChiAtomSlot, ExtractedStructureMeta, HetatmHeavyAtom,
     ParsedStructureChain, group_builders_into_chains, is_coordinating_sidechain_atom_bytes,
     is_hydrogen_atom_bytes, is_primary_altloc_bytes, is_uniprot_db_name, parse_f32_fast_bytes,
     parse_i32_fast_bytes, parse_three_letter_residue_bytes, parse_u16_fast_bytes,
@@ -18,7 +18,10 @@ const MAX_MMCIF_COLS: usize = 48;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum MmcifAtomKind {
     Backbone(BackboneAtomSlot),
-    CoordinatingSidechain,
+    Sidechain {
+        chi_slot: Option<ChiAtomSlot>,
+        coordinating: bool,
+    },
     HetatmLigand,
 }
 
@@ -185,6 +188,44 @@ fn tokenize_mmcif_line<'a>(line: &'a str, tokens: &mut Vec<&'a str>) {
     }
 }
 
+#[inline]
+fn classify_mmcif_atom_token(tok: &[u8], is_hetatm_line: bool) -> Option<MmcifAtomKind> {
+    if let Some(slot) = BackboneAtomSlot::from_atom_name_bytes(tok) {
+        Some(MmcifAtomKind::Backbone(slot))
+    } else {
+        let chi_slot = ChiAtomSlot::from_atom_name_bytes(tok);
+        let coordinating = is_coordinating_sidechain_atom_bytes(tok);
+        if chi_slot.is_some() || coordinating {
+            Some(MmcifAtomKind::Sidechain {
+                chi_slot,
+                coordinating,
+            })
+        } else if is_hetatm_line {
+            Some(MmcifAtomKind::HetatmLigand)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn cursor_matches_row_tokens(
+    cols: &MmcifAtomSiteColumns,
+    cursor: &ActiveMmcifResidueCursor<'_>,
+    tokens_so_far: &[&[u8]],
+) -> bool {
+    if MmcifAtomSiteColumns::tok(cols.seq_id, tokens_so_far) != Some(cursor.seq_tok)
+        || MmcifAtomSiteColumns::tok(cols.comp_id, tokens_so_far) != Some(cursor.comp_tok)
+    {
+        return false;
+    }
+    let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens_so_far)
+        .and_then(clean_mmcif_val_bytes)
+        .and_then(|s| s.first().copied())
+        .unwrap_or(b' ');
+    ins_code == cursor.ins_code
+}
+
 /// Scans an `_atom_site` row into a fixed stack slice array up to `max_target_col`,
 /// rejecting irrelevant sidechain/hydrogen atoms immediately upon reaching the `atom_id` column,
 /// and pruning columns beyond `Cartn_z` / `B_iso_or_equiv` for subsequent backbone atoms
@@ -243,40 +284,35 @@ fn scan_mmcif_atom_tokens<'a>(
         };
 
         if col_idx == atom_col {
-            found_kind = if let Some(slot) = BackboneAtomSlot::from_atom_name_bytes(tok) {
-                Some(MmcifAtomKind::Backbone(slot))
-            } else if is_coordinating_sidechain_atom_bytes(tok) {
-                Some(MmcifAtomKind::CoordinatingSidechain)
-            } else if is_hetatm_line {
-                Some(MmcifAtomKind::HetatmLigand)
-            } else {
-                return None;
-            };
+            found_kind = Some(classify_mmcif_atom_token(tok, is_hetatm_line)?);
         }
         out[col_idx] = tok;
         if col_idx == max_xyz_col
             && !need_sifts
             && cursor.valid
             && cursor.residue.is_some()
-            && let Some(MmcifAtomKind::Backbone(slot)) = found_kind
+            && let Some(kind) = found_kind
         {
-            let slot_bit = 1u8 << (slot as u8);
             let tokens_so_far = &out[..=col_idx];
-            if (cursor.seen_slots_mask & slot_bit) == 0
-                && MmcifAtomSiteColumns::tok(cols.seq_id, tokens_so_far) == Some(cursor.seq_tok)
-                && MmcifAtomSiteColumns::tok(cols.comp_id, tokens_so_far) == Some(cursor.comp_tok)
-            {
-                let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens_so_far)
-                    .and_then(clean_mmcif_val_bytes)
-                    .and_then(|s| s.first().copied())
-                    .unwrap_or(b' ');
-                if ins_code == cursor.ins_code {
-                    same_res_continuation = true;
-                    if slot != BackboneAtomSlot::Ca && cursor.has_b_factor {
-                        return Some((col_idx + 1, MmcifAtomKind::Backbone(slot), true));
+            match kind {
+                MmcifAtomKind::Backbone(slot) => {
+                    let slot_bit = 1u8 << (slot as u8);
+                    if (cursor.seen_slots_mask & slot_bit) == 0
+                        && cursor_matches_row_tokens(cols, cursor, tokens_so_far)
+                    {
+                        same_res_continuation = true;
+                        if slot != BackboneAtomSlot::Ca && cursor.has_b_factor {
+                            return Some((col_idx + 1, kind, true));
+                        }
+                        max_target_col = usize::from(cols.max_col_xyz_b);
                     }
-                    max_target_col = usize::from(cols.max_col_xyz_b);
                 }
+                MmcifAtomKind::Sidechain { .. } => {
+                    if cursor_matches_row_tokens(cols, cursor, tokens_so_far) {
+                        return Some((col_idx + 1, kind, true));
+                    }
+                }
+                MmcifAtomKind::HetatmLigand => {}
             }
         }
         if col_idx >= max_target_col {
@@ -435,7 +471,9 @@ fn resolve_mmcif_row_residue<'a>(
     if same_res_continuation {
         let res = cursor.residue?;
         cursor.seen_slots_mask |= slot_bit;
-        cursor.has_b_factor = true;
+        if slot_bit != 0 {
+            cursor.has_b_factor = true;
+        }
         return Some((cursor.res_seq, cursor.ins_code, res, cursor.builder_idx));
     }
     let comp_tok = MmcifAtomSiteColumns::tok(cols.comp_id, tokens)?;
@@ -502,7 +540,7 @@ fn push_mmcif_atom_row<'a>(
 
     let slot_bit = match atom_kind {
         MmcifAtomKind::Backbone(slot) => 1u8 << (slot as u8),
-        MmcifAtomKind::CoordinatingSidechain => 0,
+        MmcifAtomKind::Sidechain { .. } => 0,
         MmcifAtomKind::HetatmLigand => return,
     };
 
@@ -550,8 +588,14 @@ fn push_mmcif_atom_row<'a>(
             };
             builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_iso);
         }
-        MmcifAtomKind::CoordinatingSidechain => {
-            if builder.model_num == 1 {
+        MmcifAtomKind::Sidechain {
+            chi_slot,
+            coordinating,
+        } => {
+            if let Some(c_slot) = chi_slot {
+                builder.push_chi_atom(res_seq, ins_code, residue, c_slot, [x, y, z]);
+            }
+            if coordinating && builder.model_num == 1 {
                 builder.push_sidechain_atom(res_seq, ins_code, residue, [x, y, z]);
             }
         }
