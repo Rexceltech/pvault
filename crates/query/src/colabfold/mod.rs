@@ -43,7 +43,10 @@ use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU16, NonZeroU32};
 
 pub(crate) use multimer::count_paired_species_and_operons_from_hits;
-pub use multimer::{TarArchiveEntry, build_colabfold_tar_gz};
+pub use multimer::{
+    TarArchiveEntry, build_colabfold_tar_gz, extract_accession_numeric_id,
+    resolve_operon_numeric_id,
+};
 
 /// Maximum total residues allowed across all chains in a single `ColabFold` request (`4,096`).
 pub const MAX_COLABFOLD_QUERY_RESIDUES: usize = 4_096;

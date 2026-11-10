@@ -111,7 +111,15 @@ fn count_shared_non_gap_and_matches_and_a3m_match_identity_pct_match_scalar() {
         }
         let mut exp_shared = 0usize;
         let mut exp_matches = 0usize;
+        let mut exp_non_gap_a = 0usize;
+        let mut exp_non_gap_b = 0usize;
         for (&ca, &cb) in a.iter().zip(b.iter()) {
+            if ca != b'-' {
+                exp_non_gap_a += 1;
+            }
+            if cb != b'-' {
+                exp_non_gap_b += 1;
+            }
             if ca != b'-' && cb != b'-' {
                 exp_shared += 1;
                 if ca == cb {
@@ -124,8 +132,9 @@ fn count_shared_non_gap_and_matches_and_a3m_match_identity_pct_match_scalar() {
             (exp_shared, exp_matches),
             "mismatch at len={len}"
         );
+        let exp_denom = exp_non_gap_a.min(exp_non_gap_b);
         let exp_pct = (exp_matches * 100)
-            .checked_div(exp_shared)
+            .checked_div(exp_denom)
             .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100));
         assert_eq!(a3m_match_identity_pct(&a, &b), exp_pct);
     }

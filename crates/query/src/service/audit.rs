@@ -22,7 +22,8 @@ use crate::reader::search::TransitiveClusterHit;
 use crate::reader::{
     CladeConservationProfile, ClusterSelector, ColumnEpistasisReport, ConstructBatchRankEntry,
     ConstructFitnessSummary, EpistasisGatingMode, HoistedClusterEpistasisTable,
-    HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS, VaultSearchExt, WindowedDmsReport,
+    HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS, VaultConservationExt, VaultSearchExt,
+    WindowedDmsReport,
 };
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
@@ -475,6 +476,7 @@ struct ChainEvolutionaryAnd3dExtras {
     surface_audit: Option<ChainSurfaceAuditDto>,
     construct_rescue: Option<ConstructRescueReportDto>,
     exposed_3d_mask: Option<Vec<bool>>,
+    clade_neff: Option<f32>,
 }
 
 #[derive(Default)]
@@ -851,8 +853,6 @@ impl<S: VaultStorage> VaultService<S> {
             input.forced_cid,
             &mut motifs.cofactor_hints,
         );
-        let (homolog_count, neff) =
-            compute_chain_homolog_count_and_neff(input.cluster_hits, input.bundle_opt);
         let sp_cleavage_pos = signal_peptide_cleavage_pos(&chain.residues);
         let target_cid = input
             .forced_cid
@@ -864,15 +864,19 @@ impl<S: VaultStorage> VaultService<S> {
             input.pre_resolved_3d,
             input.quaternary_interface_mask,
         );
+        let (homolog_count, neff) = self.compute_chain_homolog_count_and_neff(
+            input.cluster_hits,
+            input.bundle_opt,
+            target_cid,
+            evo_3d.clade_neff,
+            query.candidate_seqs,
+        );
+        let p_i_3d = evo_3d
+            .surface_audit
+            .as_ref()
+            .and_then(|s| s.isoelectric_point_3d);
         let (cleavage_profile, buffer_audit, boundary_cap_audit, soluble_core_crop) =
-            evaluate_mature_buffer_and_boundary_caps(
-                &chain.residues,
-                query.intent,
-                evo_3d
-                    .surface_audit
-                    .as_ref()
-                    .and_then(|s| s.isoelectric_point_3d),
-            );
+            evaluate_mature_buffer_and_boundary_caps(&chain.residues, query.intent, p_i_3d);
 
         let chemical_liabilities = scan_coil_gated_chemical_liabilities(
             &chain.residues,
@@ -1093,6 +1097,7 @@ impl<S: VaultStorage> VaultService<S> {
                     surface_audit: surf_ctx.surface_audit,
                     construct_rescue,
                     exposed_3d_mask: surf_ctx.exposed_3d_mask,
+                    clade_neff: None,
                 },
                 None,
             );
@@ -1115,6 +1120,7 @@ impl<S: VaultStorage> VaultService<S> {
                     surface_audit: surf_ctx.surface_audit,
                     construct_rescue: None,
                     exposed_3d_mask: surf_ctx.exposed_3d_mask,
+                    clade_neff: None,
                 },
                 None,
             );
@@ -1149,6 +1155,7 @@ impl<S: VaultStorage> VaultService<S> {
                 surface_audit: surf_ctx.surface_audit,
                 construct_rescue,
                 exposed_3d_mask: surf_ctx.exposed_3d_mask,
+                clade_neff: Some(clade_profile.neff),
             },
             Some((gating, ep_rep, hoisted)),
         )
@@ -1583,8 +1590,18 @@ impl<S: VaultStorage> VaultService<S> {
             .filter(|row| {
                 row.member_seq_ids.len() >= 2
                     && row.member_seq_ids.windows(2).all(|w| {
-                        let ra = meta.accession_rank(w[0]).unwrap_or_else(|| w[0].get());
-                        let rb = meta.accession_rank(w[1]).unwrap_or_else(|| w[1].get());
+                        let acc_a = meta.get_accession(w[0]).ok();
+                        let acc_b = meta.get_accession(w[1]).ok();
+                        let ra = crate::colabfold::resolve_operon_numeric_id(
+                            meta.accession_rank(w[0]),
+                            acc_a.as_deref().unwrap_or(""),
+                        )
+                        .unwrap_or_else(|| u64::from(w[0].get()));
+                        let rb = crate::colabfold::resolve_operon_numeric_id(
+                            meta.accession_rank(w[1]),
+                            acc_b.as_deref().unwrap_or(""),
+                        )
+                        .unwrap_or_else(|| u64::from(w[1].get()));
                         ra.abs_diff(rb) <= 10 || w[0].get().abs_diff(w[1].get()) <= 10
                     })
             })
@@ -1841,29 +1858,80 @@ fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) -> bool {
     has_intracellular && has_extracellular
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "MSA cluster and row counts are bounded by 16_384, well within f32 exact mantissa"
-)]
-fn compute_chain_homolog_count_and_neff(
-    cluster_hits: &[TransitiveClusterHit],
-    bundle_opt: Option<&SynthesizedMsaBundle>,
-) -> (usize, f32) {
-    if let Some(b) = bundle_opt {
-        let count = b.member_rows.len();
-        let raw = 1.0 + (b.matched_clusters.len() as f32) + (count as f32) * 0.35;
-        return (count, (raw * 10.0).round() / 10.0);
+impl<S: VaultStorage> VaultService<S> {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "MSA cluster and row counts are bounded by 16_384, well within f32 exact mantissa"
+    )]
+    fn compute_chain_homolog_count_and_neff(
+        &self,
+        cluster_hits: &[TransitiveClusterHit],
+        bundle_opt: Option<&SynthesizedMsaBundle>,
+        primary_cid: Option<ClusterId>,
+        primary_clade_neff: Option<f32>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> (usize, f32) {
+        if let Some(b) = bundle_opt {
+            let count = b.member_rows.len();
+            if b.matched_clusters.is_empty() {
+                return (count, 1.0);
+            }
+            let mut sum_neff = 0.0f32;
+            for hit in b.matched_clusters.iter().take(32) {
+                let cid_neff = if Some(hit.cluster_id) == primary_cid
+                    && let Some(n) = primary_clade_neff
+                {
+                    n
+                } else {
+                    self.reader
+                        .compute_filtered_column_profile(hit.cluster_id, candidate_seqs)
+                        .map_or(1.0, |c| c.neff)
+                };
+                sum_neff += cid_neff;
+            }
+            let raw = sum_neff.max(1.0);
+            return (count, (raw * 10.0).round() / 10.0);
+        }
+        if cluster_hits.is_empty() {
+            if let Some(cid) = primary_cid {
+                let count = self
+                    .reader
+                    .cluster_meta(cid)
+                    .map_or(1, |m| m.member_count as usize);
+                let neff = primary_clade_neff
+                    .or_else(|| {
+                        self.reader
+                            .compute_filtered_column_profile(cid, candidate_seqs)
+                            .ok()
+                            .map(|c| c.neff)
+                    })
+                    .unwrap_or(1.0)
+                    .max(1.0);
+                return (count, (neff * 10.0).round() / 10.0);
+            }
+            return (0, 1.0);
+        }
+        let total_members = cluster_hits
+            .iter()
+            .map(|h| h.member_count as usize)
+            .sum::<usize>()
+            .min(MAX_COLABFOLD_MSA_ROWS as usize);
+        let mut sum_neff = 0.0f32;
+        for hit in cluster_hits.iter().take(32) {
+            let cid_neff = if Some(hit.cluster_id) == primary_cid
+                && let Some(n) = primary_clade_neff
+            {
+                n
+            } else {
+                self.reader
+                    .compute_filtered_column_profile(hit.cluster_id, candidate_seqs)
+                    .map_or(1.0, |c| c.neff)
+            };
+            sum_neff += cid_neff;
+        }
+        let raw = sum_neff.clamp(1.0, (total_members as f32).max(1.0));
+        (total_members, (raw * 10.0).round() / 10.0)
     }
-    if cluster_hits.is_empty() {
-        return (0, 1.0);
-    }
-    let total_members = cluster_hits
-        .iter()
-        .map(|h| h.member_count as usize)
-        .sum::<usize>()
-        .min(MAX_COLABFOLD_MSA_ROWS as usize);
-    let raw = 1.0 + (cluster_hits.len() as f32) + (total_members.min(1_024) as f32) * 0.35;
-    (total_members, (raw * 10.0).round() / 10.0)
 }
 
 fn evaluate_standalone_3d_rescue_without_cluster(

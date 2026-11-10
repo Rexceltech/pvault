@@ -100,6 +100,12 @@ impl SampledRowBitmask {
 
     #[inline]
     #[must_use]
+    pub const fn popcnt(self) -> u32 {
+        self.and_popcnt(self)
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn and_popcnt(self, other: Self) -> u32 {
         let a = &self.0;
         let b = &other.0;
@@ -571,7 +577,7 @@ impl HoistedClusterEpistasisTable {
             return ConstructFitnessSummary::default();
         }
         let scan = self.scan_construct_mutations(construct_residues);
-        if scan.sites.is_empty() {
+        if scan.total_mutated_positions == 0 {
             return ConstructFitnessSummary::default();
         }
         let (delta_e_epistatic, _) = self.compute_epistatic_sum_and_worst_defect(&scan.sites);
@@ -903,12 +909,18 @@ impl HoistedClusterEpistasisTable {
         }
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Sampled row counts <= 1024 fit exactly in f32 mantissa"
+    )]
     fn collect_mutated_sites(&self, construct_at_col: &[Option<Residue>]) -> MutatedSitesScan {
         let mut sites = Vec::new();
         let mut total_mutated_positions = 0u16;
         let mut delta_e_indep = 0.0f32;
         let mut ultraconserved_violations = 0u16;
         let mut worst_single: Option<ProjectedMutatedSite> = None;
+        let first_aligned_col = construct_at_col.iter().position(Option::is_some);
+        let last_aligned_col = construct_at_col.iter().rposition(Option::is_some);
 
         for (col_idx, (&wt_aa, maybe_mut)) in self
             .centroid_residues
@@ -916,39 +928,63 @@ impl HoistedClusterEpistasisTable {
             .zip(construct_at_col.iter())
             .enumerate()
         {
-            if let Some(mut_aa) = *maybe_mut
-                && mut_aa != wt_aa
+            if let Some(mut_aa) = *maybe_mut {
+                if mut_aa != wt_aa {
+                    total_mutated_positions = total_mutated_positions.saturating_add(1);
+                    let mut_idx = mut_aa.as_usize().min(19);
+                    let site_delta = self.dms_delta_e[col_idx][mut_idx];
+                    delta_e_indep += site_delta;
+
+                    if self
+                        .ultraconserved_flags
+                        .get(col_idx)
+                        .copied()
+                        .unwrap_or(false)
+                        && mut_aa
+                            != self
+                                .dominant_residues
+                                .get(col_idx)
+                                .copied()
+                                .unwrap_or(wt_aa)
+                    {
+                        ultraconserved_violations = ultraconserved_violations.saturating_add(1);
+                    }
+
+                    let candidate_site = ProjectedMutatedSite {
+                        col_idx,
+                        wt_aa,
+                        mut_aa,
+                        indep_delta_e: site_delta,
+                    };
+                    if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                        worst_single = Some(candidate_site);
+                    }
+                    sites.push(candidate_site);
+                }
+            } else if first_aligned_col
+                .zip(last_aligned_col)
+                .is_some_and(|(first, last)| col_idx > first && col_idx < last)
             {
                 total_mutated_positions = total_mutated_positions.saturating_add(1);
-                let mut_idx = mut_aa.as_usize().min(19);
-                let site_delta = self.dms_delta_e[col_idx][mut_idx];
-                delta_e_indep += site_delta;
-
+                let occ = if self.sampled_rows > 0 {
+                    let non_gap = self
+                        .col_residue_masks
+                        .get(col_idx)
+                        .map_or(0, |m| m[NON_GAP_BITMASK_SLOT].popcnt());
+                    ((non_gap as f32) / f32::from(self.sampled_rows)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let del_penalty = (((1.0 - occ) + 0.05) / (occ + 0.05)).log2();
+                delta_e_indep += del_penalty;
                 if self
                     .ultraconserved_flags
                     .get(col_idx)
                     .copied()
                     .unwrap_or(false)
-                    && mut_aa
-                        != self
-                            .dominant_residues
-                            .get(col_idx)
-                            .copied()
-                            .unwrap_or(wt_aa)
                 {
                     ultraconserved_violations = ultraconserved_violations.saturating_add(1);
                 }
-
-                let candidate_site = ProjectedMutatedSite {
-                    col_idx,
-                    wt_aa,
-                    mut_aa,
-                    indep_delta_e: site_delta,
-                };
-                if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
-                    worst_single = Some(candidate_site);
-                }
-                sites.push(candidate_site);
             }
         }
 
@@ -1039,7 +1075,18 @@ impl HoistedClusterEpistasisTable {
 
         let mut_log2 = pairwise_epistatic_log2_bits(c_mut_ab, c_mut_a, c_mut_b, n_ij);
         let wt_log2 = pairwise_epistatic_log2_bits(c_wt_ab, c_wt_a, c_wt_b, n_ij);
-        let raw_diff = (mut_log2 - wt_log2).clamp(-2.5, 2.5);
+        let wt_baseline = if mut_log2 > 0.0 {
+            let c_cross_ab = mut_mask_a.and_popcnt(wt_mask_b);
+            let c_cross_ba = wt_mask_a.and_popcnt(mut_mask_b);
+            let cross_log2 = f32::midpoint(
+                pairwise_epistatic_log2_bits(c_cross_ab, c_mut_a, c_wt_b, n_ij),
+                pairwise_epistatic_log2_bits(c_cross_ba, c_wt_a, c_mut_b, n_ij),
+            );
+            wt_log2.min(cross_log2.max(0.0))
+        } else {
+            wt_log2
+        };
+        let raw_diff = (mut_log2 - wt_baseline).clamp(-2.5, 2.5);
         let corrected_diff = match self.gating_mode {
             EpistasisGatingMode::Contact3dGated => raw_diff,
             EpistasisGatingMode::ApcBackgroundCorrected => {
@@ -1050,7 +1097,8 @@ impl HoistedClusterEpistasisTable {
                 } else {
                     0.0
                 };
-                raw_diff.signum() * (raw_diff.abs() - apc_bg).max(0.0)
+                let nmi_gate = (1.0 - (apc_bg / 20.0_f32.log2())).clamp(0.05, 1.0);
+                raw_diff * nmi_gate
             }
         };
         0.25 * corrected_diff
@@ -1229,9 +1277,8 @@ impl HoistedClusterEpistasisTable {
                     if c_mut_ab == 0 {
                         continue;
                     }
-                    let c_mut_b = mut_mask_b.and_popcnt(non_gap_a);
-                    let mut_log2 = pairwise_epistatic_log2_bits(c_mut_ab, c_mut_a, c_mut_b, n_ij);
-                    let epistatic_synergy = 0.25 * mut_log2.clamp(-2.5, 2.5);
+                    let epistatic_synergy =
+                        self.pairwise_site_epistasis(col_a, ref_a, mut_a, col_b, ref_b, mut_b);
                     if epistatic_synergy <= 0.0 {
                         continue;
                     }
@@ -1276,7 +1323,10 @@ impl HoistedClusterEpistasisTable {
             let (lo, hi) = if ci <= cj { (ci, cj) } else { (cj, ci) };
             let in_window =
                 (lo >= start_0idx && lo <= end_0idx) || (hi >= start_0idx && hi <= end_0idx);
-            if in_window && !pairs.iter().any(|&(a, b, _)| a == lo && b == hi) {
+            if in_window
+                && self.are_columns_coupled_3d(lo, hi)
+                && !pairs.iter().any(|&(a, b, _)| a == lo && b == hi)
+            {
                 pairs.push((lo, hi, c.mi_apc_bits));
                 if pairs.len() >= 24 {
                     return pairs;
@@ -1297,7 +1347,9 @@ impl HoistedClusterEpistasisTable {
                 if pairs.len() >= 24 {
                     return pairs;
                 }
-                if !pairs.iter().any(|&(x, y, _)| x == a && y == b) {
+                if self.are_columns_coupled_3d(a, b)
+                    && !pairs.iter().any(|&(x, y, _)| x == a && y == b)
+                {
                     pairs.push((a, b, 0.0));
                 }
             }
@@ -1967,8 +2019,10 @@ fn format_top_defect(
 }
 
 /// Computes single-site marginal probabilities `(p_a, p_b)` and joint probability `p_ab`
-/// under the symmetric Bayesian Dirichlet independent product prior ($\lambda = 1.0$)
-/// over `n_ij` co-occurring non-gap rows (`RM-52`).
+/// Computes the regularized marginal and joint probabilities `(p_a, p_b, p_ab)`
+/// under the marginally consistent symmetric $20 \times 20$ Bayesian Dirichlet prior
+/// ($\alpha_{\text{aa}} = \lambda / 20$, $\alpha_{\text{pair}} = \lambda / 400$, $\lambda = 1.0$)
+/// over `n_ij` co-occurring non-gap rows (`RM-52`, `EPI-2`).
 #[inline]
 #[must_use]
 #[expect(
@@ -1978,28 +2032,32 @@ fn format_top_defect(
 pub fn dirichlet_epistatic_probs(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> (f32, f32, f32) {
     const LAMBDA: f32 = EPISTASIS_DIRICHLET_LAMBDA;
     const AA_PRIOR: f32 = LAMBDA / 20.0;
+    const PAIR_PRIOR: f32 = LAMBDA / 400.0;
     let inv_denom = 1.0 / ((n_ij as f32) + LAMBDA);
     let p_a = ((c_a as f32) + AA_PRIOR) * inv_denom;
     let p_b = ((c_b as f32) + AA_PRIOR) * inv_denom;
-    let p_ind = p_a * p_b;
-    let p_ab = if c_ab == 0 && (c_a == 0 || c_b == 0) {
-        p_ind
-    } else {
-        ((c_ab as f32) + LAMBDA * p_ind) * inv_denom
-    };
+    let p_ab = ((c_ab as f32) + PAIR_PRIOR) * inv_denom;
     (p_a, p_b, p_ab)
 }
 
-/// Computes the pairwise log-odds epistatic enrichment `log2(p_ab / (p_a * p_b))` in bits
-/// under the symmetric Bayesian Dirichlet product prior (`RM-52`).
+/// Computes the pairwise log-odds epistatic enrichment `log2(p_ab / (p_a * p_b + p_00))` in bits
+/// under the symmetric Bayesian Dirichlet prior (`RM-52`, `EPI-2`), guaranteeing strictly negative
+/// and strictly monotonic log-odds across `c_a = 0, 1, 2` whenever `c_ab == 0`.
 #[inline]
 #[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Row counts <= 1024 fit exactly in f32 mantissa"
+)]
 pub fn pairwise_epistatic_log2_bits(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> f32 {
-    if n_ij == 0 || (c_ab == 0 && (c_a == 0 || c_b == 0)) {
+    const LAMBDA: f32 = EPISTASIS_DIRICHLET_LAMBDA;
+    const PAIR_PRIOR: f32 = LAMBDA / 400.0;
+    if n_ij == 0 {
         return 0.0;
     }
     let (p_a, p_b, p_ab) = dirichlet_epistatic_probs(c_ab, c_a, c_b, n_ij);
-    let p_ind = p_a * p_b;
+    let p_00 = PAIR_PRIOR / ((n_ij as f32) + LAMBDA);
+    let p_ind = p_a * p_b + p_00;
     if p_ind <= 0.0 || p_ab <= 0.0 {
         0.0
     } else {
@@ -2131,13 +2189,37 @@ pub fn compute_damped_mi_matrix_from_bitmasks(
     mi_matrix
 }
 
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Popcnt <= 1024 fits exactly in f32 mantissa"
+)]
+fn column_bitmask_shannon_entropy_bits(masks: &[SampledRowBitmask; 21]) -> (usize, f32) {
+    let n_non_gap = masks[NON_GAP_BITMASK_SLOT].popcnt();
+    if n_non_gap == 0 {
+        return (0, 0.0);
+    }
+    let inv_n = 1.0 / (n_non_gap as f32);
+    let mut active_states = 0usize;
+    let mut h = 0.0f32;
+    for mask in &masks[..20] {
+        let c = mask.popcnt();
+        if c > 0 {
+            active_states += 1;
+            let p = (c as f32) * inv_n;
+            h -= p * p.log2();
+        }
+    }
+    (active_states, h.max(0.0))
+}
+
 /// Computes per-column APC marginal Mutual Information `(col_apc_marginal, mean_apc_mi)` across
-/// polymorphic columns for [`EpistasisGatingMode::ApcBackgroundCorrected`].
+/// up to 256 highest-entropy polymorphic columns for [`EpistasisGatingMode::ApcBackgroundCorrected`].
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Active column count m <= 128 and MI values fit in f32/f64"
+    reason = "Active column count m <= 256 and MI values fit in f32/f64"
 )]
 pub fn compute_apc_marginals_from_bitmasks(
     col_residue_masks: &[[SampledRowBitmask; 21]],
@@ -2148,17 +2230,18 @@ pub fn compute_apc_marginals_from_bitmasks(
         return (col_apc_marginal, 0.0);
     }
 
-    let poly_cols: Vec<usize> = (0..c_len)
-        .filter(|&c| {
-            col_residue_masks[c][..20]
-                .iter()
-                .filter(|m| !m.is_empty())
-                .take(2)
-                .count()
-                >= 2
+    let mut poly_with_entropy: Vec<(usize, f32)> = (0..c_len)
+        .filter_map(|c| {
+            let (active_states, h) = column_bitmask_shannon_entropy_bits(&col_residue_masks[c]);
+            (active_states >= 2).then_some((c, h))
         })
-        .take(128)
         .collect();
+    if poly_with_entropy.len() > 256 {
+        poly_with_entropy.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        poly_with_entropy.truncate(256);
+        poly_with_entropy.sort_unstable_by_key(|&(col_idx, _)| col_idx);
+    }
+    let poly_cols: Vec<usize> = poly_with_entropy.into_iter().map(|(c, _)| c).collect();
     let m = poly_cols.len();
     if m < 2 {
         return (col_apc_marginal, 0.0);

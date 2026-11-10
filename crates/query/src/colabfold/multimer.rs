@@ -38,7 +38,154 @@ struct ChainTaxCandidate {
     seq_id: SeqId,
     cluster_id: ClusterId,
     pct_id: u8,
-    acc_rank: u32,
+    acc_rank: u64,
+}
+
+#[inline]
+fn decode_uniprot_mixed_radix_stem(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.len() == 10
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[9].is_ascii_digit()
+        && bytes.iter().all(u8::is_ascii_alphanumeric)
+    {
+        let mut val = u64::from(bytes[0].to_ascii_uppercase() - b'A');
+        for &b in &bytes[1..9] {
+            let d = match b {
+                b'0'..=b'9' => u64::from(b - b'0'),
+                b'A'..=b'Z' => u64::from(b - b'A' + 10),
+                b'a'..=b'z' => u64::from(b - b'a' + 10),
+                _ => return None,
+            };
+            val = val.checked_mul(36)?.checked_add(d)?;
+        }
+        let last_digit = u64::from(bytes[9] - b'0');
+        return val.checked_mul(10)?.checked_add(last_digit);
+    }
+
+    if bytes.len() == 6
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[5].is_ascii_digit()
+        && bytes.iter().all(u8::is_ascii_alphanumeric)
+    {
+        let lead = u64::from(bytes[0].to_ascii_uppercase() - b'A');
+        if bytes[1..6].iter().all(u8::is_ascii_digit) {
+            let num = s[1..6].parse::<u64>().ok()?;
+            return Some(lead * 100_000 + num);
+        }
+        let mut val = lead;
+        for &b in &bytes[1..5] {
+            let d = match b {
+                b'0'..=b'9' => u64::from(b - b'0'),
+                b'A'..=b'Z' => u64::from(b - b'A' + 10),
+                b'a'..=b'z' => u64::from(b - b'a' + 10),
+                _ => return None,
+            };
+            val = val.checked_mul(36)?.checked_add(d)?;
+        }
+        let last_digit = u64::from(bytes[5] - b'0');
+        return val.checked_mul(10)?.checked_add(last_digit);
+    }
+    None
+}
+
+/// Extracts a chromosomal/operon serial integer from a raw protein accession (`MUL-2`).
+///
+/// 1. Strips `/start-end` domain coordinates and `.version` suffixes first.
+/// 2. Strips `sp|<ACC>|<ID>` / `tr|<ACC>|<ID>` pipes and known database prefixes (`UniRef100_`,
+///    `UniRef90_`, `UniRef50_`, `WP_`, `NP_`, `YP_`, `XP_`, `ZP_`, `AP_`, `UPI`) before stripping
+///    `_SPECIES` mnemonics.
+/// 3. Decodes 10-character and 6-character `UniProt` accession stems using **`UniProt` mixed-radix**
+///    (`prefix_base36 * 10 + terminal_digit_base10`, or base-10 when the 5-char suffix of a 6-char
+///    accession is purely numeric), guaranteeing exact $\Delta = 1$ across consecutive accessions
+///    (`A0A023GPI8` $\to$ `A0A023GPI9` $\to$ `A0A023GPJ0` and `P12349` $\to$ `P12350`).
+#[must_use]
+pub fn extract_accession_numeric_id(accession: &str) -> Option<u64> {
+    let mut s = accession.trim().split_ascii_whitespace().next()?;
+    if s.is_empty() {
+        return None;
+    }
+
+    if let Some((head, _)) = s.split_once('/') {
+        s = head;
+    }
+    if let Some((head, ver)) = s.rsplit_once('.')
+        && !ver.is_empty()
+        && ver.bytes().all(|b| b.is_ascii_digit())
+    {
+        s = head;
+    }
+
+    if (s.len() > 3) && (s[..3].eq_ignore_ascii_case("sp|") || s[..3].eq_ignore_ascii_case("tr|")) {
+        let rest = &s[3..];
+        s = rest.split_once('|').map_or(rest, |(acc, _)| acc);
+    } else if let Some((_, after_pipe)) = s.rsplit_once('|')
+        && !after_pipe.is_empty()
+    {
+        s = after_pipe;
+    }
+
+    for prefix in [
+        "UniRef100_",
+        "UniRef90_",
+        "UniRef50_",
+        "WP_",
+        "NP_",
+        "YP_",
+        "XP_",
+        "ZP_",
+        "AP_",
+        "UPI",
+    ] {
+        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            s = &s[prefix.len()..];
+            break;
+        }
+    }
+
+    if let Some((head, tail)) = s.rsplit_once('_') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return tail.parse::<u64>().ok();
+        }
+        if !head.is_empty() {
+            s = head;
+        }
+    }
+
+    if s.is_empty() {
+        return None;
+    }
+
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse::<u64>().ok();
+    }
+
+    if let Some(uniprot_id) = decode_uniprot_mixed_radix_stem(s) {
+        return Some(uniprot_id);
+    }
+
+    let bytes = s.as_bytes();
+    let digit_start = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_digit())
+        .map_or(0, |idx| idx + 1);
+    let digit_slice = &s[digit_start..];
+    if digit_slice.len() >= 3 {
+        return digit_slice.parse::<u64>().ok();
+    }
+    None
+}
+
+/// Resolves the numeric operon proximity key for a sequence (`MUL-1`), prioritizing
+/// [`extract_accession_numeric_id`] and falling back to `accession_rank` only when the
+/// accession string contains no parseable serial number.
+#[inline]
+#[must_use]
+pub fn resolve_operon_numeric_id(accession_rank: Option<u32>, accession: &str) -> Option<u64> {
+    if let Some(serial) = extract_accession_numeric_id(accession) {
+        return Some(serial);
+    }
+    accession_rank.map(u64::from)
 }
 
 /// Flat 1D CSR table mapping sorted `TaxId`s for a single polypeptide chain to contiguous
@@ -272,8 +419,12 @@ pub(super) fn synthesize_paired_msa_impl<S: VaultStorage>(
     let per_chain_tax_csr = build_per_chain_tax_csrs(reader, &view, meta_index, query);
 
     // Stage 2: Intersect TaxIds present in all M chains via monotonic CSR cursors and pick winning + ambiguous tuples.
-    let (mut winning, mut ambiguous) =
-        intersect_species_paralog_tuples(&per_chain_tax_csr, chains.len(), query.strategy);
+    let (mut winning, mut ambiguous) = intersect_species_paralog_tuples(
+        &per_chain_tax_csr,
+        meta_index,
+        chains.len(),
+        query.strategy,
+    );
 
     // Sort winning species tuples by descending mean_pct_id, then ascending TaxId, then tuple_idx for determinism.
     winning.species.sort_unstable_by(|a, b| {
@@ -389,7 +540,7 @@ fn build_chain_tax_csr_from_hits(
             let composite_qid =
                 u8::try_from(((hit_qid * mem_id) / 100).clamp(1, 100)).unwrap_or(100);
             let composite_qcov = u8::try_from(((hit_qcov * mem_cov) / 100).min(100)).unwrap_or(100);
-            let acc_rank = meta_index.accession_rank(seq_id).unwrap_or(raw_id);
+            let acc_rank = u64::from(meta_index.accession_rank(seq_id).unwrap_or(raw_id));
             let cand = ChainTaxCandidate {
                 seq_id,
                 cluster_id: hit.cluster_id,
@@ -440,7 +591,7 @@ pub(crate) fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
         ));
     }
     let (winning, ambiguous) =
-        intersect_species_paralog_tuples(&per_chain_tax_csr, num_chains, strategy);
+        intersect_species_paralog_tuples(&per_chain_tax_csr, meta_index, num_chains, strategy);
     let cap = MAX_COLABFOLD_MSA_ROWS as usize;
     let paired_species_count = (winning.species.len() + ambiguous.species.len()).min(cap);
     let mut operon_pair_count = 0usize;
@@ -464,6 +615,7 @@ pub(crate) fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
 
 fn intersect_species_paralog_tuples(
     per_chain_tax_csr: &[ChainTaxCsr],
+    meta_index: &pvault_storage::metadata::MetadataIndex,
     num_chains: usize,
     strategy: ParalogPairingStrategy,
 ) -> (WinningParalogSet, AmbiguousSpeciesCsr) {
@@ -474,6 +626,8 @@ fn intersect_species_paralog_tuples(
     };
     let mut cursors = [0usize; MAX_COLABFOLD_CHAINS];
     let mut chain_lists: [&[ChainTaxCandidate]; MAX_COLABFOLD_CHAINS] = [&[]; MAX_COLABFOLD_CHAINS];
+    let mut resolved_vecs: [Vec<ChainTaxCandidate>; MAX_COLABFOLD_CHAINS] =
+        core::array::from_fn(|_| Vec::new());
 
     for (first_idx, &tax_id) in first_csr.tax_ids.iter().enumerate() {
         chain_lists[0] = first_csr.candidates_at(first_idx);
@@ -489,7 +643,24 @@ fn intersect_species_paralog_tuples(
         if !all_present {
             continue;
         }
-        let active_lists = &chain_lists[..num_chains];
+        for c_idx in 0..num_chains {
+            let src = chain_lists[c_idx];
+            let dst = &mut resolved_vecs[c_idx];
+            dst.clear();
+            dst.reserve(src.len());
+            for &cand in src {
+                let raw_rank = u32::try_from(cand.acc_rank).ok();
+                let acc_rank = meta_index
+                    .get_accession(cand.seq_id)
+                    .ok()
+                    .and_then(|acc| resolve_operon_numeric_id(raw_rank, &acc))
+                    .unwrap_or(cand.acc_rank);
+                dst.push(ChainTaxCandidate { acc_rank, ..cand });
+            }
+        }
+        let active_refs: [&[ChainTaxCandidate]; MAX_COLABFOLD_CHAINS] =
+            core::array::from_fn(|i| resolved_vecs[i].as_slice());
+        let active_lists = &active_refs[..num_chains];
         append_species_paralog_candidates(
             tax_id,
             active_lists,
@@ -1087,6 +1258,7 @@ fn extract_disjoint_operon_tuples(
     first_seed: ChainTaxCandidate,
     winning: &mut WinningParalogSet,
 ) -> usize {
+    let max_delta_u64 = u64::from(max_delta);
     let num_chains = chain_lists.len();
     let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
     let mut candidates: Vec<(u64, u32, [ChainTaxCandidate; MAX_COLABFOLD_CHAINS])> = Vec::new();
@@ -1108,7 +1280,7 @@ fn extract_disjoint_operon_tuples(
                         .iter()
                         .any(|assigned| assigned.seq_id == c.seq_id)
                 })
-                .filter(|c| c.acc_rank.abs_diff(prev_rank) <= max_delta)
+                .filter(|c| c.acc_rank.abs_diff(prev_rank) <= max_delta_u64)
                 .min_by(|a, b| {
                     a.acc_rank
                         .abs_diff(prev_rank)
@@ -1117,7 +1289,7 @@ fn extract_disjoint_operon_tuples(
                         .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
                 });
             if let Some(c) = next_cand {
-                total_rank_span += u64::from(c.acc_rank.abs_diff(prev_rank));
+                total_rank_span = total_rank_span.saturating_add(c.acc_rank.abs_diff(prev_rank));
                 sum_pct += u32::from(c.pct_id);
                 prev_rank = c.acc_rank;
                 current[chain_idx + 1] = c;
@@ -1277,7 +1449,7 @@ fn select_best_identity_paralog_tuple(
     chosen: &mut [ChainTaxCandidate],
 ) -> Option<u32> {
     let mut sum_pct = 0u32;
-    let mut prev_rank: Option<u32> = None;
+    let mut prev_rank: Option<u64> = None;
     for (chain_idx, &list) in chain_lists.iter().enumerate() {
         let best = list
             .iter()

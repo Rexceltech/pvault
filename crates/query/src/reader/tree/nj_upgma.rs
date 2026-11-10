@@ -1,8 +1,44 @@
-//! Neighbor-Joining, UPGMA & Post-Order CSR Clade Partition Solvers (`pvault_query::reader::tree::nj_upgma`).
+//! Neighbor-Joining (BIONJ), UPGMA & Post-Order CSR Clade Partition Solvers (`pvault_query::reader::tree::nj_upgma`).
 
 use super::sampling::SamplingPartition;
 use super::{MAX_EVOLUTIONARY_DISTANCE, TreeNode, TreeNodeId, TreeNodeKind};
 use pvault_core::types::{Percentage, SeqId, TaxId};
+
+/// Permutation-invariant intrinsic taxon key used to orient pairs and break ties deterministically
+/// independent of input leaf slot index (`0..total_leaves`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct TaxonIntrinsicKey {
+    accession: String,
+    sorted_dist_bits: Vec<u32>,
+}
+
+fn build_leaf_intrinsic_keys(
+    nodes: &[TreeNode],
+    dist_slab: &[f32],
+    total_leaves: usize,
+    max_nodes: usize,
+) -> Vec<TaxonIntrinsicKey> {
+    let mut keys = vec![TaxonIntrinsicKey::default(); max_nodes];
+    for i in 0..total_leaves {
+        let accession = match nodes.get(i).map(|n| &n.kind) {
+            Some(TreeNodeKind::Leaf(meta)) => meta.accession.clone(),
+            _ => String::new(),
+        };
+        let mut sorted_dist_bits = Vec::with_capacity(total_leaves);
+        for j in 0..total_leaves {
+            if i != j {
+                let d = sanitize_branch_len(dist_slab[i * max_nodes + j]);
+                sorted_dist_bits.push((d * 1.0e6).round().to_bits());
+            }
+        }
+        sorted_dist_bits.sort_unstable();
+        keys[i] = TaxonIntrinsicKey {
+            accession,
+            sorted_dist_bits,
+        };
+    }
+    keys
+}
 
 pub(super) fn assemble_two_leaf_tree(
     nodes: &mut Vec<TreeNode>,
@@ -39,32 +75,6 @@ pub(super) fn assemble_two_leaf_tree(
     });
 
     root_id
-}
-
-fn find_best_nj_pair(
-    active: &[usize],
-    dist_slab: &[f32],
-    row_sums: &[f32],
-    max_nodes: usize,
-) -> (usize, usize) {
-    let n = active.len();
-    let r_minus_2 = (n as f32) - 2.0;
-    let mut best_pair = (0usize, 1usize);
-    let mut best_q = f32::INFINITY;
-    for a_idx in 0..n {
-        let u = active[a_idx];
-        let u_row = &dist_slab[u * max_nodes..];
-        let r_u = row_sums[u];
-        for (offset, &v) in active[a_idx + 1..].iter().enumerate() {
-            let d_uv = u_row[v];
-            let q = r_minus_2 * d_uv - r_u - row_sums[v];
-            if q < best_q {
-                best_q = q;
-                best_pair = (a_idx, a_idx + 1 + offset);
-            }
-        }
-    }
-    best_pair
 }
 
 #[expect(
@@ -107,41 +117,91 @@ fn push_internal_merge_node(
     (w, w_id)
 }
 
-pub(super) fn assemble_neighbor_joining(
-    nodes: &mut Vec<TreeNode>,
-    dist_slab: &mut [f32],
+struct BionjSolver<'a> {
+    nodes: &'a mut Vec<TreeNode>,
+    dist_slab: &'a mut [f32],
+    var_slab: Vec<f32>,
+    row_sums: Vec<f64>,
+    keys: Vec<TaxonIntrinsicKey>,
+    active: Vec<usize>,
     total_leaves: usize,
     max_nodes: usize,
-) -> TreeNodeId {
-    let mut active: Vec<usize> = (0..total_leaves).collect();
-    let mut max_tip_depth = vec![0.0f32; max_nodes];
-    let mut row_sums_f64 = vec![0.0f64; max_nodes];
-    let mut row_sums = vec![0.0f32; max_nodes];
+}
 
-    for &u in &active {
-        let mut sum = 0.0f64;
-        for &v in &active {
-            if u != v {
-                sum += f64::from(dist_slab[u * max_nodes + v]);
-            }
-        }
-        row_sums_f64[u] = sum;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f64 accumulator narrowed to f32 row_sums for NJ Q-criterion"
-        )]
-        {
-            row_sums[u] = sum as f32;
+impl<'a> BionjSolver<'a> {
+    fn new(
+        nodes: &'a mut Vec<TreeNode>,
+        dist_slab: &'a mut [f32],
+        total_leaves: usize,
+        max_nodes: usize,
+    ) -> Self {
+        let keys = build_leaf_intrinsic_keys(nodes, dist_slab, total_leaves, max_nodes);
+        let var_slab = dist_slab.to_vec();
+        let mut active: Vec<usize> = (0..total_leaves).collect();
+        active.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+        Self {
+            nodes,
+            dist_slab,
+            var_slab,
+            row_sums: vec![0.0f64; max_nodes],
+            keys,
+            active,
+            total_leaves,
+            max_nodes,
         }
     }
 
-    while active.len() > 2 {
-        let r = active.len() as f32;
-        let best_pair = find_best_nj_pair(&active, dist_slab, &row_sums, max_nodes);
-        let u = active[best_pair.0];
-        let v = active[best_pair.1];
-        let d_uv = sanitize_branch_len(dist_slab[u * max_nodes + v]);
-        let delta = (row_sums[u] - row_sums[v]) / (2.0 * (r - 2.0));
+    fn refresh_row_sums(&mut self) {
+        for &u in &self.active {
+            let mut sum = 0.0f64;
+            for &v in &self.active {
+                if u != v {
+                    sum += f64::from(self.dist_slab[u * self.max_nodes + v]);
+                }
+            }
+            self.row_sums[u] = sum;
+        }
+    }
+
+    fn find_best_pair(&self) -> (usize, usize) {
+        let n = self.active.len();
+        let r_minus_2 = (n as f64) - 2.0;
+        let mut best_pair = (0usize, 1usize);
+        let mut best_q = f64::INFINITY;
+        for a_idx in 0..n {
+            let u = self.active[a_idx];
+            let r_u = self.row_sums[u];
+            for (offset, &v) in self.active[a_idx + 1..].iter().enumerate() {
+                let b_idx = a_idx + 1 + offset;
+                let d_uv = f64::from(self.dist_slab[u * self.max_nodes + v]);
+                let q = r_minus_2 * d_uv - r_u - self.row_sums[v];
+                let is_better = if (q - best_q).abs() <= 1.0e-6 {
+                    let (bu, bv) = (self.active[best_pair.0], self.active[best_pair.1]);
+                    (&self.keys[u], &self.keys[v]) < (&self.keys[bu], &self.keys[bv])
+                } else {
+                    q < best_q
+                };
+                if is_better {
+                    best_q = q;
+                    best_pair = (a_idx, b_idx);
+                }
+            }
+        }
+        best_pair
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "f64 BIONJ branch and variance reduction narrowed to f32 slab entries"
+    )]
+    fn step_bionj_merge(&mut self) {
+        self.refresh_row_sums();
+        let r = self.active.len() as f64;
+        let (idx_u, idx_v) = self.find_best_pair();
+        let u = self.active[idx_u];
+        let v = self.active[idx_v];
+        let d_uv = f64::from(sanitize_branch_len(self.dist_slab[u * self.max_nodes + v]));
+        let delta = (self.row_sums[u] - self.row_sums[v]) / (2.0 * (r - 2.0));
         let mut b_u = 0.5 * d_uv + delta;
         let mut b_v = d_uv - b_u;
         if b_u < 0.0 {
@@ -151,54 +211,311 @@ pub(super) fn assemble_neighbor_joining(
             b_u = (b_u + b_v).max(0.0);
             b_v = 0.0;
         }
-        b_u = sanitize_branch_len(b_u);
-        b_v = sanitize_branch_len(b_v);
+        let b_u_f32 = sanitize_branch_len(b_u as f32);
+        let b_v_f32 = sanitize_branch_len(b_v as f32);
 
-        let (w, _) = push_internal_merge_node(nodes, u, v, b_u, b_v);
-        max_tip_depth[w] = (max_tip_depth[u] + b_u).max(max_tip_depth[v] + b_v);
+        let v_uv = f64::from(self.var_slab[u * self.max_nodes + v]);
+        let lambda = if v_uv <= 1.0e-12 {
+            0.5f64
+        } else {
+            let mut sum_diff = 0.0f64;
+            for &k in &self.active {
+                if k != u && k != v {
+                    let v_vk = f64::from(self.var_slab[v * self.max_nodes + k]);
+                    let v_uk = f64::from(self.var_slab[u * self.max_nodes + k]);
+                    sum_diff += v_vk - v_uk;
+                }
+            }
+            (0.5 + sum_diff / (2.0 * (r - 2.0) * v_uv)).clamp(0.0, 1.0)
+        };
 
-        active.remove(best_pair.1);
-        active[best_pair.0] = w;
+        let (w, _) = push_internal_merge_node(self.nodes, u, v, b_u_f32, b_v_f32);
+        self.keys[w] = (&self.keys[u]).min(&self.keys[v]).clone();
 
-        let mut w_sum = 0.0f64;
-        for &k in &active {
+        self.active.remove(idx_v);
+        self.active[idx_u] = w;
+
+        for &k in &self.active {
             if k == w {
                 continue;
             }
-            let d_uk = dist_slab[u * max_nodes + k];
-            let d_vk = dist_slab[v * max_nodes + k];
-            let d_wk = sanitize_branch_len(0.5 * (d_uk + d_vk - d_uv));
-            dist_slab[w * max_nodes + k] = d_wk;
-            dist_slab[k * max_nodes + w] = d_wk;
-            row_sums_f64[k] += f64::from(d_wk) - f64::from(d_uk) - f64::from(d_vk);
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "f64 accumulator narrowed to f32 row_sums for NJ Q-criterion"
-            )]
-            {
-                row_sums[k] = row_sums_f64[k] as f32;
-            }
-            w_sum += f64::from(d_wk);
+            let d_uk = f64::from(self.dist_slab[u * self.max_nodes + k]);
+            let d_vk = f64::from(self.dist_slab[v * self.max_nodes + k]);
+            let d_wk = sanitize_branch_len(
+                (lambda * (d_uk - f64::from(b_u_f32))
+                    + (1.0 - lambda) * (d_vk - f64::from(b_v_f32))) as f32,
+            );
+            self.dist_slab[w * self.max_nodes + k] = d_wk;
+            self.dist_slab[k * self.max_nodes + w] = d_wk;
+
+            let v_uk = f64::from(self.var_slab[u * self.max_nodes + k]);
+            let v_vk = f64::from(self.var_slab[v * self.max_nodes + k]);
+            let v_wk = (lambda * lambda * v_uk + (1.0 - lambda) * (1.0 - lambda) * v_vk
+                - lambda * (1.0 - lambda) * v_uv)
+                .max(0.0) as f32;
+            self.var_slab[w * self.max_nodes + k] = v_wk;
+            self.var_slab[k * self.max_nodes + w] = v_wk;
         }
-        row_sums_f64[w] = w_sum;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "f64 accumulator narrowed to f32 row_sums for NJ Q-criterion"
-        )]
-        {
-            row_sums[w] = w_sum as f32;
+        self.active
+            .sort_by(|&a, &b| self.keys[a].cmp(&self.keys[b]));
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "max_nodes <= 1023 (< TreeNodeId::MAX_NODES)"
+)]
+fn build_unrooted_star_graph(solver: &mut BionjSolver<'_>) -> (usize, Vec<Vec<(usize, f32)>>) {
+    solver
+        .active
+        .sort_by(|&a, &b| solver.keys[a].cmp(&solver.keys[b]));
+    let (u0, u1, u2) = (solver.active[0], solver.active[1], solver.active[2]);
+    let d01 = sanitize_branch_len(solver.dist_slab[u0 * solver.max_nodes + u1]);
+    let d02 = sanitize_branch_len(solver.dist_slab[u0 * solver.max_nodes + u2]);
+    let d12 = sanitize_branch_len(solver.dist_slab[u1 * solver.max_nodes + u2]);
+
+    let mut b0 = 0.5 * (d01 + d02 - d12);
+    let mut b1 = 0.5 * (d01 + d12 - d02);
+    let mut b2 = 0.5 * (d02 + d12 - d01);
+    if b0 < 0.0 {
+        let deficit = -b0 * 0.5;
+        b1 = (b1 - deficit).max(0.0);
+        b2 = (b2 - deficit).max(0.0);
+        b0 = 0.0;
+    }
+    if b1 < 0.0 {
+        let deficit = -b1 * 0.5;
+        b0 = (b0 - deficit).max(0.0);
+        b2 = (b2 - deficit).max(0.0);
+        b1 = 0.0;
+    }
+    if b2 < 0.0 {
+        let deficit = -b2 * 0.5;
+        b0 = (b0 - deficit).max(0.0);
+        b1 = (b1 - deficit).max(0.0);
+        b2 = 0.0;
+    }
+    let (b0, b1, b2) = (
+        sanitize_branch_len(b0),
+        sanitize_branch_len(b1),
+        sanitize_branch_len(b2),
+    );
+
+    let center_idx = solver.nodes.len();
+    let center_id = TreeNodeId::new(center_idx as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+    solver.nodes.push(TreeNode {
+        node_id: center_id,
+        parent: None,
+        left_child: None,
+        right_child: None,
+        branch_length: 0.0,
+        distance_from_root: 0.0,
+        leaf_span_start: 0,
+        leaf_span_len: 0,
+        represented_seq_count: 0,
+        kind: TreeNodeKind::Internal {
+            dominant_tax_id: None,
+            dominant_taxon_label: String::new(),
+            mean_pct_id: Percentage::FULL,
+        },
+    });
+    solver.keys[center_idx] = solver.keys[u0].clone();
+
+    let unrooted_count = center_idx + 1;
+    let mut adj = vec![Vec::with_capacity(3); unrooted_count];
+    for w in solver.total_leaves..center_idx {
+        if let Some(l) = solver.nodes[w].left_child {
+            let lu = l.as_usize();
+            let bl = solver.nodes[lu].branch_length;
+            adj[w].push((lu, bl));
+            adj[lu].push((w, bl));
+        }
+        if let Some(r) = solver.nodes[w].right_child {
+            let ru = r.as_usize();
+            let br = solver.nodes[ru].branch_length;
+            adj[w].push((ru, br));
+            adj[ru].push((w, br));
+        }
+    }
+    for (u, b) in [(u0, b0), (u1, b1), (u2, b2)] {
+        adj[center_idx].push((u, b));
+        adj[u].push((center_idx, b));
+    }
+    (unrooted_count, adj)
+}
+
+fn find_diameter_midpoint_edge(
+    adj: &[Vec<(usize, f32)>],
+    keys: &[TaxonIntrinsicKey],
+    total_leaves: usize,
+) -> (usize, usize, f32, f32) {
+    let n = adj.len();
+    let mut best_pair = (0usize, 1usize);
+    let mut best_dist = -1.0f64;
+    let mut dist = vec![0.0f64; n];
+    let mut parent = vec![usize::MAX; n];
+    let mut stack = Vec::with_capacity(n);
+
+    for src in 0..total_leaves {
+        dist.fill(f64::INFINITY);
+        parent.fill(usize::MAX);
+        dist[src] = 0.0;
+        stack.push(src);
+        while let Some(u) = stack.pop() {
+            for &(v, w) in &adj[u] {
+                if dist[v].is_infinite() {
+                    dist[v] = dist[u] + f64::from(w);
+                    parent[v] = u;
+                    stack.push(v);
+                }
+            }
+        }
+        for dst in (src + 1)..total_leaves {
+            let d = dist[dst];
+            let (ca, cb) = if keys[src] <= keys[dst] {
+                (src, dst)
+            } else {
+                (dst, src)
+            };
+            let is_better = if (d - best_dist).abs() <= 1.0e-6 {
+                let (ba, bb) = best_pair;
+                (&keys[ca], &keys[cb]) < (&keys[ba], &keys[bb])
+            } else {
+                d > best_dist
+            };
+            if is_better {
+                best_dist = d;
+                best_pair = (ca, cb);
+            }
         }
     }
 
-    let u = active[0];
-    let v = active[1];
-    let d_uv = sanitize_branch_len(dist_slab[u * max_nodes + v]);
-    let total_span = max_tip_depth[u] + max_tip_depth[v] + d_uv;
-    let half_span = total_span * 0.5;
-    let b_u = sanitize_branch_len((half_span - max_tip_depth[u]).clamp(0.0, d_uv));
-    let b_v = sanitize_branch_len((d_uv - b_u).max(0.0));
+    let (l1, l2) = best_pair;
+    dist.fill(f64::INFINITY);
+    parent.fill(usize::MAX);
+    let mut parent_weight = vec![0.0f32; n];
+    dist[l1] = 0.0;
+    stack.push(l1);
+    while let Some(u) = stack.pop() {
+        for &(v, w) in &adj[u] {
+            if dist[v].is_infinite() {
+                dist[v] = dist[u] + f64::from(w);
+                parent[v] = u;
+                parent_weight[v] = w;
+                stack.push(v);
+            }
+        }
+    }
 
-    push_internal_merge_node(nodes, u, v, b_u, b_v).1
+    let mut path_edges = Vec::new();
+    let mut cur = l2;
+    while cur != l1 && parent[cur] != usize::MAX {
+        let p = parent[cur];
+        path_edges.push((p, cur, parent_weight[cur]));
+        cur = p;
+    }
+    path_edges.reverse();
+
+    let midpoint = 0.5 * dist[l2];
+    let mut acc = 0.0f64;
+    for &(x, y, w) in &path_edges {
+        let wf = f64::from(w);
+        if acc + wf >= midpoint {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "midpoint branch split narrowed from f64 path accumulator to f32"
+            )]
+            let b_x = sanitize_branch_len(((midpoint - acc) as f32).clamp(0.0, w));
+            let b_y = sanitize_branch_len((w - b_x).max(0.0));
+            return (x, y, b_x, b_y);
+        }
+        acc += wf;
+    }
+    if let Some(&(x, y, w)) = path_edges.last() {
+        (x, y, sanitize_branch_len(w), 0.0)
+    } else {
+        (0, 1, 0.0, 0.0)
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "max_nodes <= 1023 (< TreeNodeId::MAX_NODES)"
+)]
+pub fn assemble_neighbor_joining(
+    nodes: &mut Vec<TreeNode>,
+    dist_slab: &mut [f32],
+    total_leaves: usize,
+    max_nodes: usize,
+) -> TreeNodeId {
+    if total_leaves <= 2 {
+        return assemble_two_leaf_tree(nodes, dist_slab, max_nodes);
+    }
+
+    let mut solver = BionjSolver::new(nodes, dist_slab, total_leaves, max_nodes);
+    while solver.active.len() > 3 {
+        solver.step_bionj_merge();
+    }
+
+    let (_unrooted_count, adj) = build_unrooted_star_graph(&mut solver);
+    let (split_x, split_y, b_x, b_y) =
+        find_diameter_midpoint_edge(&adj, &solver.keys, total_leaves);
+
+    let root_idx = solver.nodes.len();
+    let root_id = TreeNodeId::new(root_idx as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+    let x_id = TreeNodeId::new(split_x as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+    let y_id = TreeNodeId::new(split_y as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+
+    solver.nodes.push(TreeNode {
+        node_id: root_id,
+        parent: None,
+        left_child: Some(x_id),
+        right_child: Some(y_id),
+        branch_length: 0.0,
+        distance_from_root: 0.0,
+        leaf_span_start: 0,
+        leaf_span_len: 0,
+        represented_seq_count: 0,
+        kind: TreeNodeKind::Internal {
+            dominant_tax_id: None,
+            dominant_taxon_label: String::new(),
+            mean_pct_id: Percentage::FULL,
+        },
+    });
+
+    let mut stack = vec![(split_x, root_idx, b_x), (split_y, root_idx, b_y)];
+    while let Some((u, parent_idx, branch_len)) = stack.pop() {
+        let p_id = TreeNodeId::new(parent_idx as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+        solver.nodes[u].parent = Some(p_id);
+        solver.nodes[u].branch_length = branch_len;
+
+        let mut children = Vec::with_capacity(2);
+        for &(nbr, w) in &adj[u] {
+            if nbr == parent_idx
+                || (u == split_x && nbr == split_y)
+                || (u == split_y && nbr == split_x)
+            {
+                continue;
+            }
+            children.push((nbr, w));
+        }
+        if children.len() == 2 {
+            if solver.keys[children[0].0] > solver.keys[children[1].0] {
+                children.swap(0, 1);
+            }
+            let c0_id = TreeNodeId::new(children[0].0 as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+            let c1_id = TreeNodeId::new(children[1].0 as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
+            solver.nodes[u].left_child = Some(c0_id);
+            solver.nodes[u].right_child = Some(c1_id);
+            stack.push((children[0].0, u, children[0].1));
+            stack.push((children[1].0, u, children[1].1));
+        } else {
+            solver.nodes[u].left_child = None;
+            solver.nodes[u].right_child = None;
+        }
+    }
+
+    root_id
 }
 
 pub(super) fn assemble_upgma(
@@ -270,22 +587,17 @@ fn sanitize_branch_len(val: f32) -> f32 {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "postorder_leaves <= 512 and leaf_member_seq_ids <= cluster member_count (u32)"
-)]
-pub(super) fn finalize_tree_topology_and_csr(
-    root: TreeNodeId,
-    nodes: &mut [TreeNode],
-    partition: &SamplingPartition,
-) -> (Vec<TreeNodeId>, Vec<u32>, Vec<u32>) {
+pub fn ladderize_and_populate_distances(root: TreeNodeId, nodes: &mut [TreeNode]) {
     let n_nodes = nodes.len();
     let mut subtree_leaves = vec![1u16; n_nodes];
-    let mut min_seq_id = vec![u32::MAX; n_nodes];
+    let mut min_leaf_key = vec![(String::new(), u32::MAX); n_nodes];
 
     for (idx, node) in nodes.iter().enumerate() {
         if let TreeNodeKind::Leaf(ref meta) = node.kind {
-            min_seq_id[idx] = meta.seq_id.map_or(u32::MAX - 1, SeqId::get);
+            min_leaf_key[idx] = (
+                meta.accession.clone(),
+                meta.seq_id.map_or(u32::MAX - 1, SeqId::get),
+            );
         }
     }
 
@@ -296,13 +608,26 @@ pub(super) fn finalize_tree_topology_and_csr(
             let lu = l.as_usize();
             let ru = r.as_usize();
             subtree_leaves[u] = subtree_leaves[lu].saturating_add(subtree_leaves[ru]);
-            min_seq_id[u] = min_seq_id[lu].min(min_seq_id[ru]);
-            if (subtree_leaves[lu], min_seq_id[lu]) > (subtree_leaves[ru], min_seq_id[ru]) {
+            min_leaf_key[u] = min_leaf_key[lu].clone().min(min_leaf_key[ru].clone());
+            if (subtree_leaves[lu], &min_leaf_key[lu]) > (subtree_leaves[ru], &min_leaf_key[ru]) {
                 nodes[u].left_child = Some(r);
                 nodes[u].right_child = Some(l);
             }
         }
     }
+    populate_distances_from_root(root, nodes);
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "postorder_leaves <= 512 and leaf_member_seq_ids <= cluster member_count (u32)"
+)]
+pub(super) fn finalize_tree_topology_and_csr(
+    root: TreeNodeId,
+    nodes: &mut [TreeNode],
+    partition: &SamplingPartition,
+) -> (Vec<TreeNodeId>, Vec<u32>, Vec<u32>) {
+    ladderize_and_populate_distances(root, nodes);
 
     let ordered_postorder = collect_postorder_nodes(root, nodes);
     let mut postorder_leaves = Vec::new();

@@ -632,9 +632,53 @@ pub const STATE3DI_SURFACE_AA_PRIOR_PCT: [[u8; 20]; 20] = [
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
     reason = "Frequencies are clamped to [0.0, 100.0] before rounding to u8"
 )]
+fn blend_column_aa_priors(
+    col_stat: &crate::reader::ColumnConservationStats,
+    wt_residue: Residue,
+    s3di_idx: Option<usize>,
+    use_3di_blend: bool,
+    alpha: f32,
+    epistasis_row: &[f32; 20],
+) -> ([f32; 20], [u8; 20]) {
+    let mut aa_log2_odds = col_stat.dms_delta_e;
+    let mut aa_freq_pct = [0u8; 20];
+    let wt_idx = wt_residue.as_usize().min(19);
+    let wt_prob_blended = if let Some(s_idx) = s3di_idx
+        && use_3di_blend
+    {
+        let prior_wt = f32::from(STATE3DI_SURFACE_AA_PRIOR_PCT[s_idx][wt_idx]) * 0.01;
+        ((1.0 - alpha) * col_stat.aa_frequencies[wt_idx] + alpha * prior_wt).max(0.01)
+    } else {
+        col_stat.aa_frequencies[wt_idx].max(0.01)
+    };
+
+    for (aa_idx, (&prob, pct_slot)) in col_stat
+        .aa_frequencies
+        .iter()
+        .zip(aa_freq_pct.iter_mut())
+        .enumerate()
+    {
+        let blended_prob = if let Some(s_idx) = s3di_idx
+            && use_3di_blend
+        {
+            let prior_p = f32::from(STATE3DI_SURFACE_AA_PRIOR_PCT[s_idx][aa_idx]) * 0.01;
+            (1.0 - alpha) * prob + alpha * prior_p
+        } else {
+            prob
+        };
+        *pct_slot = (blended_prob * 100.0).round().clamp(0.0, 100.0) as u8;
+        if use_3di_blend {
+            aa_log2_odds[aa_idx] = (blended_prob.max(0.005) / wt_prob_blended).log2();
+        }
+        if aa_log2_odds[aa_idx] >= 0.0 && *pct_slot >= 5 && epistasis_row[aa_idx] < -0.25 {
+            aa_log2_odds[aa_idx] = -1.0;
+        }
+    }
+    (aa_log2_odds, aa_freq_pct)
+}
+
 pub(crate) fn build_atom_evolutionary_priors_with_input(
     input: &AtomEvolutionaryPriorInput<'_>,
 ) -> Vec<ResidueEvolutionaryPrior> {
@@ -643,7 +687,6 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
     let clade_profile = input.clade_profile;
     let hoisted = input.hoisted;
     let resolved_3d = input.resolved_3d;
-
     let num_atoms = active_3d_residues.len();
     let col_map = map_construct_to_centroid_columns(construct_residues, &hoisted.centroid_residues);
     let col_epistasis = hoisted.evaluate_all_column_epistasis_for_construct(construct_residues);
@@ -665,60 +708,34 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
             && let Ok(construct_pos_1based) = u16::try_from(q_idx + 1)
         {
             let col_stat = &clade_profile.columns[c_col];
-            let in_cofactor_contact = resolved_3d
+            let in_cofactor = resolved_3d
                 .cofactor_contact_positions
                 .binary_search(&u16::try_from(atom_idx).unwrap_or(u16::MAX))
                 .is_ok();
-            let in_quaternary_interface = input
+            let in_interface = input
                 .quaternary_interface_mask
                 .and_then(|m| m.get(q_idx).copied())
                 .unwrap_or(false);
-            let is_protected_site =
-                col_stat.is_ultraconserved() || in_cofactor_contact || in_quaternary_interface;
-
+            let is_protected_site = col_stat.is_ultraconserved() || in_cofactor || in_interface;
             let s3di_idx = states_3di_slice
                 .and_then(|s| s.get(atom_idx))
                 .map(|st| usize::from(st.as_u8()).min(19));
-            let non_gap_f = col_stat.non_gap_count as f32;
-            let use_3di_blend = col_stat.non_gap_count < 20 && s3di_idx.is_some();
-            let alpha = 10.0 / (non_gap_f + 10.0);
-
-            let mut aa_log2_odds = col_stat.dms_delta_e;
-            let mut aa_freq_pct = [0u8; 20];
-            let epistasis_row = col_epistasis.get(c_col).copied().unwrap_or([0.0; 20]);
-            let wt_idx = wt_residue.as_usize().min(19);
-            let wt_prob_blended = if let Some(s_idx) = s3di_idx
-                && use_3di_blend
-            {
-                let emp_wt = col_stat.aa_frequencies[wt_idx];
-                let prior_wt = f32::from(STATE3DI_SURFACE_AA_PRIOR_PCT[s_idx][wt_idx]) * 0.01;
-                ((1.0 - alpha) * emp_wt + alpha * prior_wt).max(0.01)
+            let eff_depth = if col_stat.non_gap_count == 0 {
+                0.0
             } else {
-                col_stat.aa_frequencies[wt_idx].max(0.01)
+                (clade_profile.neff * col_stat.occupancy).max(1.0)
             };
-
-            for (aa_idx, (&prob, pct_slot)) in col_stat
-                .aa_frequencies
-                .iter()
-                .zip(aa_freq_pct.iter_mut())
-                .enumerate()
-            {
-                let blended_prob = if let Some(s_idx) = s3di_idx
-                    && use_3di_blend
-                {
-                    let prior_p = f32::from(STATE3DI_SURFACE_AA_PRIOR_PCT[s_idx][aa_idx]) * 0.01;
-                    (1.0 - alpha) * prob + alpha * prior_p
-                } else {
-                    prob
-                };
-                *pct_slot = (blended_prob * 100.0).round().clamp(0.0, 100.0) as u8;
-                if use_3di_blend {
-                    aa_log2_odds[aa_idx] = (blended_prob.max(0.005) / wt_prob_blended).log2();
-                }
-                if aa_log2_odds[aa_idx] >= 0.0 && *pct_slot >= 5 && epistasis_row[aa_idx] < -0.25 {
-                    aa_log2_odds[aa_idx] = -1.0;
-                }
-            }
+            let use_3di_blend = eff_depth < 20.0 && s3di_idx.is_some();
+            let alpha = 10.0 / (eff_depth + 10.0);
+            let epistasis_row = col_epistasis.get(c_col).copied().unwrap_or([0.0; 20]);
+            let (aa_log2_odds, aa_freq_pct) = blend_column_aa_priors(
+                col_stat,
+                wt_residue,
+                s3di_idx,
+                use_3di_blend,
+                alpha,
+                &epistasis_row,
+            );
 
             ResidueEvolutionaryPrior {
                 construct_pos_1based,

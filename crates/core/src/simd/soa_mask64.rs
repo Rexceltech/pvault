@@ -239,14 +239,21 @@ pub fn count_shared_non_gap_and_matches(a: &[u8], b: &[u8]) -> (usize, usize) {
     (shared_usize, matches_usize)
 }
 
-/// Computes the rounded-down percentage identity (`0..=100`) across shared non-gap (`!= b'-'`)
-/// columns of two `.a3m` reference-column slices (`INV-W5-SIMD-A3M-SLAB-1`).
+/// Computes the rounded-down percentage identity (`0..=100`) of two `.a3m` reference-column slices
+/// normalized by the shorter sequence's non-gap length `min(non_gap_a, non_gap_b)` (canonical
+/// Steinegger et al. 2019 `hhfilter` denominator, `INV-W5-SIMD-A3M-SLAB-1`).
 #[inline]
 #[must_use]
 pub fn a3m_match_identity_pct(a: &[u8], b: &[u8]) -> u8 {
-    let (shared, matches) = count_shared_non_gap_and_matches(a, b);
+    let len = a.len().min(b.len());
+    let a = &a[..len];
+    let b = &b[..len];
+    let (_shared, matches) = count_shared_non_gap_and_matches(a, b);
+    let non_gap_a = count_pairwise_mismatches_and_shared(a, a, b'-').1 as usize;
+    let non_gap_b = count_pairwise_mismatches_and_shared(b, b, b'-').1 as usize;
+    let denom = non_gap_a.min(non_gap_b);
     (matches * 100)
-        .checked_div(shared)
+        .checked_div(denom)
         .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100))
 }
 

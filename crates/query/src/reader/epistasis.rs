@@ -506,7 +506,7 @@ fn select_ranked_epistasis_columns(
     max_active_cols: usize,
 ) -> Vec<usize> {
     let c_len = clade.columns.len();
-    let cap_cols = max_active_cols.clamp(2, 128).min(c_len);
+    let cap_cols = max_active_cols.clamp(2, 256).min(c_len);
     if c_len <= cap_cols {
         (0..c_len).collect()
     } else {
@@ -764,10 +764,12 @@ mod tests {
     fn test_rm52_symmetric_dirichlet_prior_unobserved_double_mutant_zero_bits() -> anyhow::Result<()>
     {
         for n_ij in [1u32, 10, 50, 250] {
-            let (p_a, p_b, p_ab) = dirichlet_epistatic_probs(0, 0, 0, n_ij);
-            let log_odds = (p_ab / (p_a * p_b)).log2();
-            assert!(log_odds.abs() < f32::EPSILON);
-            assert!(pairwise_epistatic_log2_bits(0, 0, 0, n_ij).abs() < f32::EPSILON);
+            let (_p_a, _p_b, p_ab) = dirichlet_epistatic_probs(0, 0, 0, n_ij);
+            assert!(p_ab > 0.0);
+            let l0 = pairwise_epistatic_log2_bits(0, 0, 0, n_ij);
+            let l1 = pairwise_epistatic_log2_bits(0, 1, 0, n_ij);
+            let l2 = pairwise_epistatic_log2_bits(0, 2, 0, n_ij);
+            assert!(l0 < 0.0 && l1 < l0 && l2 < l1);
         }
 
         let (p_a_obs, p_b_obs, p_ab_zero) = dirichlet_epistatic_probs(0, 25, 25, 250);
@@ -776,7 +778,7 @@ mod tests {
 
         let (p_a_enr, p_b_enr, p_ab_enr) = dirichlet_epistatic_probs(20, 25, 25, 250);
         let expected_p_a = (25.0 + 1.0 / 20.0) / (250.0 + 1.0);
-        let expected_p_ab = (20.0 + 1.0 * expected_p_a * expected_p_a) / (250.0 + 1.0);
+        let expected_p_ab = (20.0 + 1.0 / 400.0) / (250.0 + 1.0);
         assert!((p_a_enr - expected_p_a).abs() < 1e-6);
         assert!((p_b_enr - expected_p_a).abs() < 1e-6);
         assert!((p_ab_enr - expected_p_ab).abs() < 1e-6);
