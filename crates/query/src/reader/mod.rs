@@ -4,6 +4,7 @@ pub mod conservation;
 pub mod epistasis;
 pub mod export;
 pub mod lookup;
+pub mod motif_and_facet_search;
 pub mod search;
 pub mod search_3di;
 pub mod tree;
@@ -34,6 +35,7 @@ pub use lookup::{
     ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,
     VaultLookupExt, evaluate_column_constraint, project_delta_columns,
 };
+pub use motif_and_facet_search::{ClusterFacetFilter, PrositeMemberHit, PrositeScanMode};
 pub use pvault_storage::reader::{
     AlignedA3mRow, CentroidProfile, ClusterFilterOutcome, ClusterMetaBounds,
     ClusterPass1ScanConfig, ClusterSelector, MemberSimilarityBounds, RangeAClusterScanStrategy,
@@ -41,7 +43,7 @@ pub use pvault_storage::reader::{
     TransitiveQueryContext, VaultReader,
 };
 pub use search::{
-    ClusterFacetFilter, HomologSearchParams, PrositeMemberHit, PrositeScanMode, SeedCentroidEntry,
+    HomologSearchParams, PackedClusterVote, SeedCentroidEntry, Stage0ClusterCandidate,
     TransitiveClusterHit, VaultSearchExt,
 };
 pub use search_3di::StructureVaultSearchExt;

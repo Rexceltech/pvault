@@ -4,12 +4,14 @@
 //! behind strongly-typed, niche-optimized domain structs and closed sum types.
 
 pub mod audit;
+pub mod audit_diagnostics;
 pub mod catalog;
 pub mod colabfold;
 pub mod discovery;
 pub mod dto;
 pub mod filter;
 pub mod overview;
+pub mod p3d_join_builder;
 pub mod p3d_join_cache;
 pub mod structure3d;
 
