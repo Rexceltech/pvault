@@ -341,6 +341,7 @@ impl AsrAncestorPath {
         tree: &PhylogeneticTree,
         col: usize,
         root_idx: usize,
+        model: AsrSubstitutionModel,
         up_slab: &[f32],
         indel_slab: &[u8],
     ) -> (bool, [f32; 20]) {
@@ -357,7 +358,11 @@ impl AsrAncestorPath {
         } else {
             0b01
         };
-        let mut cur_down = [1.0_f32; 20];
+        let priors = model_stationary_probs(model);
+        let mut cur_down = [0.0_f32; 20];
+        for a in 0..20 {
+            cur_down[a] = priors[a].max(1e-4);
+        }
 
         if let Self::DescendantPath(steps) = self {
             for step in steps {
@@ -687,7 +692,7 @@ impl PhylogeneticTree {
 
         for c in 0..c_len {
             let (is_present, target_down) =
-                ancestor_path.resolve_column(self, c, root_idx, &up_slab, &indel_slab);
+                ancestor_path.resolve_column(self, c, root_idx, model, &up_slab, &indel_slab);
             if !is_present {
                 columns.push(AncestralColumnCall {
                     col: CentroidPos(c as u16),
@@ -703,7 +708,6 @@ impl PhylogeneticTree {
             let base = (target_idx * c_len + c) * 20;
             let call = classify_posterior_column(
                 CentroidPos(c as u16),
-                model,
                 &up_slab[base..base + 20],
                 &target_down,
             );
@@ -742,16 +746,13 @@ impl PhylogeneticTree {
 #[inline]
 fn classify_posterior_column(
     col: CentroidPos,
-    model: AsrSubstitutionModel,
     up_col: &[f32],
     down_col: &[f32; 20],
 ) -> AncestralColumnCall {
-    let priors = model_stationary_probs(model);
     let mut post = [0.0_f32; 20];
     let mut sum = 0.0_f32;
     for a in 0..20 {
-        let prior = priors[a].max(1e-4);
-        let p = prior * up_col[a] * down_col[a];
+        let p = up_col[a] * down_col[a];
         post[a] = p;
         sum += p;
     }

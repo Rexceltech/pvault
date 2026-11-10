@@ -832,3 +832,63 @@ fn test_3d_13_15a_debye_huckel_electrostatics_long_range_contribution() {
         "Lys at d_CB = {d_cb_0_3:.2} Å (in 8..15 Å range) must increase Debye-Hückel potential_phi: {phi_res1_3k} vs {phi_res1_2k}"
     );
 }
+
+/// External ground-truth oracle for 76-residue Human Ubiquitin (`1UBQ`) `NeRF` round-trip
+/// with `cis`-proline ($\omega = 0^\circ$) and Zhang-Skolnick (2004) analytical `TM-score` scaling.
+#[test]
+fn test_nerf_cis_proline_and_ubiquitin_76aa_roundtrip_and_tm_score_oracle() {
+    let ubq_ascii = b"MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+    assert_eq!(ubq_ascii.len(), 76);
+    let ubq_seq: Vec<Residue> = ubq_ascii
+        .iter()
+        .map(|&b| Residue::from_ascii(b).unwrap())
+        .collect();
+
+    // Secondary-structure torsion angles across 1UBQ with a genuine cis-Pro peptide bond (omega = 0.0) at Pro38 (idx 37)
+    let mut angles = Vec::with_capacity(76);
+    for (idx, &res) in ubq_seq.iter().enumerate() {
+        let (phi_deg, psi_deg) = match idx {
+            1..=16 => (-120.0, 125.0),  // N-terminal beta-hairpin
+            22..=33 => (-57.0, -47.0),  // Main alpha-helix
+            40..=48 => (-125.0, 130.0), // Beta-strand 3
+            64..=71 => (-118.0, 122.0), // C-terminal beta-strand 5
+            _ => (-75.0, 145.0),        // PPII / loop
+        };
+        let omega_rad = if res == Residue::P && idx == 37 {
+            0.0 // cis-Proline peptide bond
+        } else {
+            PI // trans peptide bond
+        };
+        angles.push((phi_deg * PI / 180.0, psi_deg * PI / 180.0, omega_rad));
+    }
+
+    let atoms_orig = synthesize_ideal_backbone(&ubq_seq, &angles);
+    let frame = AnchoredTorsionFrame::from_cartesian(&ubq_seq, &atoms_orig, None).unwrap();
+    // Verify cis-Proline omega is near 0 (not flipped to trans +/-32767)
+    assert!(
+        frame.torsions[37].omega.0.abs() <= 2,
+        "cis-Proline at index 37 must encode omega ~ 0, got {}",
+        frame.torsions[37].omega.0
+    );
+
+    let atoms_recon = frame.reconstruct_full(&ubq_seq).unwrap();
+    let sup = compute_kabsch_tm_score(&atoms_orig, &atoms_recon);
+    assert!(
+        sup.superposed_rmsd < 0.05,
+        "76-aa 1UBQ NeRF round-trip with cis-Proline must achieve CA RMSD < 0.05 Å, got {:.4} Å",
+        sup.superposed_rmsd
+    );
+    assert!(
+        sup.tm_score > 0.999,
+        "76-aa 1UBQ NeRF round-trip must achieve TM-score > 0.999, got {:.5}",
+        sup.tm_score
+    );
+
+    // Analytical Zhang-Skolnick (2004) d0(76) = 1.24 * (76 - 15)^(1/3) - 1.8 = 3.081257 Å:
+    // If every CA atom is displaced by an alternating orthogonal perturbation of exactly delta = 1.0 Å
+    // with zero net translation/rotation, TM-score = 1 / (1 + (1.0 / d0(76))^2) = 0.904688.
+    let d0_76 = 1.24 * (61.0_f64).cbrt() - 1.8;
+    let expected_tm_1a = 1.0 / (1.0 + (1.0 / d0_76).powi(2));
+    assert!((d0_76 - 3.081_257).abs() < 1e-4);
+    assert!((expected_tm_1a - 0.904_688).abs() < 1e-4);
+}

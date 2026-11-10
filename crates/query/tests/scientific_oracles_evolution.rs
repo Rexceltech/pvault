@@ -1,5 +1,11 @@
 //! Golden Reference-Oracle & Monotonicity Test Suite for Coevolution, Phylogenetics, ASR, and Multimer Synthesis
 //! (`EPI-1`..`EPI-6`, `AUD-1`, `PHY-1`..`PHY-2`, `ASR-1`..`ASR-4`, `MUL-1`..`MUL-3`).
+#![allow(
+    clippy::allow_attributes,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "Test suite assertions"
+)]
 
 use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
 use pvault_core::epistasis::{
@@ -621,4 +627,199 @@ fn test_mul1_mul2_mul3_operon_accession_serial_parsing_and_hhfilter_identity() {
         pct, 10,
         "5-column overlap between two 50-residue fragments must be 10% identity, got {pct}%"
     );
+}
+
+#[test]
+fn test_gascuel_1997_bionj_published_additive_reference() {
+    // Gascuel (1997) BIONJ exact additive 4-taxon tree with asymmetric branch lengths:
+    // True unrooted tree: (A:0.10, B:0.40) --0.25-- (C:0.15, D:0.35)
+    // Because v_A = 0.10 != v_B = 0.40, Gascuel's variance-minimizing lambda != 0.5,
+    // and BIONJ must recover the exact true topology and branch lengths:
+    // d(A,B)=0.50, d(A,C)=0.50, d(A,D)=0.70, d(B,C)=0.80, d(B,D)=1.00, d(C,D)=0.50.
+    // Diameter pair is (B, D) = 1.00 -> midpoint root is placed along the internal/B path at 0.50 from B and D.
+    let names = ["Taxon_A", "Taxon_B", "Taxon_C", "Taxon_D"];
+    let additive_dist: [[f32; 4]; 4] = [
+        [0.00, 0.50, 0.50, 0.70],
+        [0.50, 0.00, 0.80, 1.00],
+        [0.50, 0.80, 0.00, 0.50],
+        [0.70, 1.00, 0.50, 0.00],
+    ];
+    let total_leaves = 4usize;
+    let max_nodes = 7usize;
+    let mut nodes = Vec::with_capacity(max_nodes);
+    for (idx, &name) in names.iter().enumerate() {
+        let idx_u16 = u16::try_from(idx).unwrap();
+        let idx_u32 = u32::try_from(idx).unwrap();
+        nodes.push(TreeNode {
+            node_id: TreeNodeId::new(idx_u16).unwrap(),
+            parent: None,
+            left_child: None,
+            right_child: None,
+            branch_length: 0.0,
+            distance_from_root: 0.0,
+            leaf_span_start: idx_u16,
+            leaf_span_len: 1,
+            represented_seq_count: 1,
+            kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                seq_id: SeqId::new(idx_u32),
+                accession: name.to_owned(),
+                description: None,
+                tax_id: None,
+                taxon_label: name.to_owned(),
+                pct_id_to_centroid: Percentage::FULL,
+                cov_to_centroid: Percentage::FULL,
+                seq_len: MemberPos(100),
+                is_centroid: false,
+                is_pinned_construct: false,
+                selected_col_residue: None,
+            }),
+        });
+    }
+    let mut dist_slab = vec![0.0f32; max_nodes * max_nodes];
+    for r in 0..4 {
+        for c in 0..4 {
+            dist_slab[r * max_nodes + c] = additive_dist[r][c];
+        }
+    }
+    let root_id = assemble_neighbor_joining(&mut nodes, &mut dist_slab, total_leaves, max_nodes);
+    ladderize_and_populate_distances(root_id, &mut nodes);
+    // Verify exact terminal branch lengths for A (0.10), C (0.15), D (0.35)
+    assert!((nodes[0].branch_length - 0.10).abs() < 1e-5);
+    assert!((nodes[2].branch_length - 0.15).abs() < 1e-5);
+    assert!((nodes[3].branch_length - 0.35).abs() < 1e-5);
+    // Midpoint root is equidistant (0.50) from diameter pair (B, D)
+    assert!((nodes[1].distance_from_root - 0.50).abs() < 1e-5);
+    assert!((nodes[3].distance_from_root - 0.50).abs() < 1e-5);
+}
+
+fn build_3taxon_asr_test_tree() -> PhylogeneticTree {
+    let tree_nodes = vec![
+        make_test_leaf_node(0, 4, 0.20, 0.20, "L0"),
+        make_test_leaf_node(1, 3, 0.10, 0.25, "L1"),
+        make_test_leaf_node(2, 3, 0.12, 0.27, "L2"),
+        make_test_internal_node(3, Some(4), 1, 2, 0.15),
+        make_test_internal_node(4, None, 0, 3, 0.0),
+    ];
+    let slab = vec![
+        Residue::W.as_u8(),
+        Residue::I.as_u8(),
+        Residue::W.as_u8(),
+        Residue::V.as_u8(),
+        Residue::F.as_u8(),
+        Residue::L.as_u8(),
+    ];
+    PhylogeneticTree {
+        cluster_id: ClusterId::new(0).unwrap(),
+        algorithm: TreeAlgorithm::NeighborJoining,
+        metric: EvolutionaryDistanceMetric::KimuraProtein,
+        total_active_seqs: 3,
+        sampled_leaf_count: 3,
+        centroid_len: 2,
+        root: TreeNodeId::new(4),
+        nodes: tree_nodes,
+        postorder_leaves: vec![
+            TreeNodeId::new(0).unwrap(),
+            TreeNodeId::new(1).unwrap(),
+            TreeNodeId::new(2).unwrap(),
+        ],
+        leaf_member_offsets: vec![0, 1, 2, 3],
+        leaf_member_seq_ids: vec![0, 1, 2],
+        newick: String::new(),
+        leaf_projection_slab: slab,
+        centroid_residues: vec![Residue::W, Residue::I],
+    }
+}
+
+#[test]
+fn test_f64_felsenstein_marginal_asr_reference_oracle() {
+    // Independent double-precision (f64) Felsenstein upward-downward marginal ASR reference
+    // on a 3-taxon tree: Root(4) -> L0 (t0 = 0.20) and Internal(3, t3 = 0.15) -> (L1: t1 = 0.10, L2: t2 = 0.12)
+    // Column 0: L0 = W, L1 = W, L2 = F; Column 1: L0 = I, L1 = V, L2 = L.
+    let tree = build_3taxon_asr_test_tree();
+
+    let model = AsrSubstitutionModel::LgEmpirical;
+    let (_, pi) = asr_rate_matrix_and_stationary_probs(model);
+    let p_t0 = build_asr_gamma4_transition_matrix(model, 0.20);
+    let p_t1 = build_asr_gamma4_transition_matrix(model, 0.10);
+    let p_t2 = build_asr_gamma4_transition_matrix(model, 0.12);
+    let p_t3 = build_asr_gamma4_transition_matrix(model, 0.15);
+
+    let root_asr = tree
+        .reconstruct_ancestral_node(TreeNodeId::new(4).unwrap(), model)
+        .unwrap();
+    let int_asr = tree
+        .reconstruct_ancestral_node(TreeNodeId::new(3).unwrap(), model)
+        .unwrap();
+
+    for (col_idx, (l0_res, l1_res, l2_res)) in [
+        (
+            Residue::W.as_usize(),
+            Residue::W.as_usize(),
+            Residue::F.as_usize(),
+        ),
+        (
+            Residue::I.as_usize(),
+            Residue::V.as_usize(),
+            Residue::L.as_usize(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let leaf_reg = |p: f32| f64::from(p) + 1e-6 * (1.0 - f64::from(p));
+        let mut l_node3 = [0.0f64; 20];
+        for a in 0..20 {
+            l_node3[a] = leaf_reg(p_t1[a][l1_res]) * leaf_reg(p_t2[a][l2_res]);
+        }
+        let mut post_root = [0.0f64; 20];
+        for r in 0..20 {
+            let sum_n3: f64 = (0..20).map(|a| f64::from(p_t3[r][a]) * l_node3[a]).sum();
+            post_root[r] = pi[r] * leaf_reg(p_t0[r][l0_res]) * sum_n3;
+        }
+        let root_norm: f64 = post_root.iter().sum();
+        for v in &mut post_root {
+            *v /= root_norm;
+        }
+        let (expected_root_idx, &expected_root_prob) = post_root
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert_eq!(
+            root_asr.columns[col_idx].residue,
+            Residue::from_u8(u8::try_from(expected_root_idx).unwrap())
+        );
+        assert!(
+            (f64::from(root_asr.columns[col_idx].posterior_prob) - expected_root_prob).abs() < 1e-5,
+            "Root ASR posterior diverged from f64 reference at col {col_idx}: {} vs {expected_root_prob}",
+            root_asr.columns[col_idx].posterior_prob
+        );
+
+        // Downward message from root to internal node 3
+        let mut post_n3 = [0.0f64; 20];
+        for a in 0..20 {
+            let msg_from_root: f64 = (0..20)
+                .map(|r| pi[r] * leaf_reg(p_t0[r][l0_res]) * f64::from(p_t3[r][a]))
+                .sum();
+            post_n3[a] = msg_from_root * l_node3[a];
+        }
+        let n3_norm: f64 = post_n3.iter().sum();
+        for v in &mut post_n3 {
+            *v /= n3_norm;
+        }
+        let (expected_n3_idx, &expected_n3_prob) = post_n3
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert_eq!(
+            int_asr.columns[col_idx].residue,
+            Residue::from_u8(u8::try_from(expected_n3_idx).unwrap())
+        );
+        assert!(
+            (f64::from(int_asr.columns[col_idx].posterior_prob) - expected_n3_prob).abs() < 1e-5,
+            "Internal node 3 ASR posterior diverged from f64 reference at col {col_idx}: {} vs {expected_n3_prob}",
+            int_asr.columns[col_idx].posterior_prob
+        );
+    }
 }

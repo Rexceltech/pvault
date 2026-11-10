@@ -1,6 +1,11 @@
 //! Cross-ISA Farrar striped 16-lane `i8` / 8-lane `i16` Smith-Waterman & 3Di Gotoh kernels.
 
-use super::{Residue, residue_slice_as_u8};
+use super::Residue;
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+use super::residue_slice_as_u8;
 
 /// Branchlessly selects `max(a, b)` using `core::hint::select_unpredictable` (`cmovge` on `x86_64`),
 /// eliminating data-dependent branch mispredictions in inner Gotoh dynamic programming loops
@@ -84,6 +89,10 @@ pub fn step_score_only_row_uniform_scalar(
     state.h_left = h_left;
 }
 
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 impl ScoreOnlySimdRowState<'_> {
     #[inline]
     fn step_scalar_tail(
@@ -498,6 +507,10 @@ pub fn step_score_only_row_uniform_i16_scalar(
     state.h_left = h_left;
 }
 
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "avx2"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 impl ScoreOnlySimdRowStateI16<'_> {
     #[inline]
     fn step_scalar_tail(
@@ -1598,7 +1611,6 @@ struct WasmUniformDpCtx<'a> {
     v_f_ext_last: core::arch::wasm32::v128,
     v_last_mask: core::arch::wasm32::v128,
     v_neg_inf: core::arch::wasm32::v128,
-    free_query_overhang: bool,
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1772,7 +1784,6 @@ unsafe fn score_uniform_i16_matrix_wasm_simd128(
             v_f_ext_last: i16x8_splat(f_ext_last),
             v_last_mask,
             v_neg_inf: i16x8_splat(NEG_INF_I16),
-            free_query_overhang,
         };
 
         let h_ptr = h_row.as_mut_ptr();

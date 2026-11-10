@@ -1,8 +1,11 @@
 //! Cross-ISA 2-position SIMD Teddy nibble-LUT motif prefilter (`INV-MOTIF-TEDDY-SIMD-3`).
 
-use super::{
-    Residue, packed_8x_5bit_lane_eq_mask, packed_12x_5bit_lane_eq_mask, residue_slice_as_u8,
-};
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "ssse3"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+use super::residue_slice_as_u8;
+use super::{Residue, packed_8x_5bit_lane_eq_mask, packed_12x_5bit_lane_eq_mask};
 
 // ============================================================================
 // Cross-ISA 2-Position SIMD Teddy Nibble-LUT Motif Prefilter (`INV-MOTIF-TEDDY-SIMD-3`)
@@ -12,6 +15,10 @@ use super::{
 /// - High nibble `0` (`c in 0..=15`) selects bit `0` (`0x01`) of `lead_lut[c & 0x0F]`.
 /// - High nibble `1` (`c in 16..=25`) selects bit `1` (`0x02`) of `lead_lut[c & 0x0F]`.
 /// - High nibbles `2..=15` (`c >= 32`) select `0x00`.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "ssse3"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 pub(super) const TEDDY_HI_MASK_LUT: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// Compact, `Copy` bounded code list for character-class anchors with `1..=4` allowed 5-bit residue codes.

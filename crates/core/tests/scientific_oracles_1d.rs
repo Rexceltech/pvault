@@ -433,6 +433,60 @@ pub fn reference_gotoh_dp_score(query: &[Residue], target: &[Residue]) -> i32 {
     m[q_len][t_len].max(e[q_len][t_len]).max(f[q_len][t_len])
 }
 
+/// Independent textbook 2D-matrix Gotoh DP reference oracle with four-terminus free overhangs
+/// (`INV-DP-SYMMETRIC-OVERHANG-1`, BLAST 11/1 interior gap penalties: first gap costs 12,
+/// subsequent extensions cost 1; N/C-terminal overhangs on either sequence cost 0).
+#[must_use]
+pub fn reference_gotoh_free_overhang_dp_score(query: &[Residue], target: &[Residue]) -> i32 {
+    const NEG_INF: i32 = -1_000_000_000;
+    const GAP_OPEN_EXT: i32 = -12; // -(11 + 1)
+    const GAP_EXT: i32 = -1;
+
+    let q_len = query.len();
+    let t_len = target.len();
+    if q_len == 0 || t_len == 0 {
+        return 0;
+    }
+
+    let mut h = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+    let mut e = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+    let mut f = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+
+    for slot in h[0].iter_mut().take(t_len) {
+        *slot = 0;
+    }
+    for row in h.iter_mut().take(q_len).skip(1) {
+        row[0] = 0;
+    }
+
+    for i in 1..=q_len {
+        let q_res = query[i - 1].as_usize();
+        let is_last_q = i == q_len;
+        let (e_open, e_ext) = if is_last_q {
+            (0, 0)
+        } else {
+            (GAP_OPEN_EXT, GAP_EXT)
+        };
+        for j in 1..=t_len {
+            let t_res = target[j - 1].as_usize();
+            let sub_score = i32::from(BLOSUM62_SCORES[q_res][t_res]);
+            let is_last_t = j == t_len;
+            let (f_open, f_ext) = if is_last_t {
+                (0, 0)
+            } else {
+                (GAP_OPEN_EXT, GAP_EXT)
+            };
+
+            let diag = h[i - 1][j - 1] + sub_score;
+            f[i][j] = (f[i - 1][j] + f_ext).max(h[i - 1][j] + f_open);
+            e[i][j] = (e[i][j - 1] + e_ext).max(h[i][j - 1] + e_open);
+            h[i][j] = diag.max(f[i][j]).max(e[i][j]);
+        }
+    }
+
+    h[q_len][t_len].max(0)
+}
+
 #[test]
 fn differential_gotoh_dp_property_tests() {
     let mut scratch = AlignerScratch::default();
@@ -460,16 +514,52 @@ fn differential_gotoh_dp_property_tests() {
     for &(q_str, t_str) in test_pairs {
         let q = parse_seq(q_str);
         let t = parse_seq(t_str);
-        let ref_score = reference_gotoh_dp_score(&q, &t);
+        let ref_global = reference_gotoh_dp_score(&q, &t);
+        let ref_overhang = reference_gotoh_free_overhang_dp_score(&q, &t);
         let aln =
             align_query_to_centroid_with_seq_options(&q, &t, exact_opts, &mut scratch).unwrap();
         if q_str == t_str {
             assert_eq!(
-                aln.score, ref_score,
+                aln.score, ref_global,
                 "exact match score divergence for {q_str:?}"
             );
-        } else {
-            assert!(aln.score >= 0, "local alignment score must be non-negative");
         }
+        assert_eq!(
+            aln.score, ref_overhang,
+            "Gotoh free-overhang DP score divergence for {q_str:?} vs {t_str:?}"
+        );
+    }
+
+    // 100 deterministic pseudo-random sequence pairs (covering lengths 4..72, indels, and overhangs)
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next_u64 = || {
+        rng_state = rng_state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        rng_state
+    };
+    for pair_idx in 0..100 {
+        let q_len = 4 + usize::try_from(next_u64() % 64).unwrap();
+        let t_len = 4 + usize::try_from(next_u64() % 64).unwrap();
+        let q: Vec<Residue> = (0..q_len)
+            .map(|_| {
+                let idx = usize::try_from(next_u64() % 20).unwrap();
+                Residue::from_ascii(alphabet[idx]).unwrap()
+            })
+            .collect();
+        let t: Vec<Residue> = (0..t_len)
+            .map(|_| {
+                let idx = usize::try_from(next_u64() % 20).unwrap();
+                Residue::from_ascii(alphabet[idx]).unwrap()
+            })
+            .collect();
+        let expected = reference_gotoh_free_overhang_dp_score(&q, &t);
+        let aln =
+            align_query_to_centroid_with_seq_options(&q, &t, exact_opts, &mut scratch).unwrap();
+        assert_eq!(
+            aln.score, expected,
+            "SIMD Gotoh DP diverged from reference oracle on random pair #{pair_idx} (L_Q={q_len}, L_T={t_len})"
+        );
     }
 }
