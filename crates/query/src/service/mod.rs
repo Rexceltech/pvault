@@ -27,9 +27,9 @@ pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::PrositeScanMode;
 pub use audit::{
     ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
-    ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDiagnosticItemDto,
-    OrthologBackupDto, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
-    synthesize_variant_panel_from_components,
+    ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
+    ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind, OrthologBackupDto,
+    SharedPdbAssemblyDto, SynthesizedConstructVariantDto, synthesize_variant_panel_from_components,
 };
 pub use catalog::{
     ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,

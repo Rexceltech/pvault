@@ -102,6 +102,193 @@ pub struct SynthesizedConstructVariantDto {
     pub fasta_snippet: String,
 }
 
+/// Experimental PDB quaternary/monomeric novelty tier (`INV-AUDIT-PARITY-3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstructNoveltyStatus {
+    AlreadySolved,
+    HomologComplexKnown,
+    NovelComplex,
+    NovelMonomer,
+    #[default]
+    None,
+}
+
+impl ConstructNoveltyStatus {
+    /// Returns the canonical lowercase `snake_case` wire string for this novelty status.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlreadySolved => "already_solved",
+            Self::HomologComplexKnown => "homolog_complex_known",
+            Self::NovelComplex => "novel_complex",
+            Self::NovelMonomer => "novel_monomer",
+            Self::None => "none",
+        }
+    }
+}
+
+impl std::fmt::Display for ConstructNoveltyStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::ops::Deref for ConstructNoveltyStatus {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl PartialEq<&str> for ConstructNoveltyStatus {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for ConstructNoveltyStatus {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+/// Conserved column defect classification (`Deleted` vs. `Substituted`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstructDefectKind {
+    Deleted,
+    Substituted,
+}
+
+impl ConstructDefectKind {
+    /// Returns the canonical lowercase `snake_case` wire string for this column defect kind.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::Substituted => "substituted",
+        }
+    }
+}
+
+impl std::fmt::Display for ConstructDefectKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::ops::Deref for ConstructDefectKind {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl PartialEq<&str> for ConstructDefectKind {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for ConstructDefectKind {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+/// One-click remediation action kind emitted on [`ConstructDiagnosticItemDto`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticActionKind {
+    CropCore,
+    StripSignal,
+    SwitchIntent,
+    ApplyPross,
+    SwapOrtholog,
+    OpenPdb,
+    CropSolubleCore,
+}
+
+impl DiagnosticActionKind {
+    /// Returns the canonical lowercase `snake_case` wire string for this remediation action kind.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CropCore => "crop_core",
+            Self::StripSignal => "strip_signal",
+            Self::SwitchIntent => "switch_intent",
+            Self::ApplyPross => "apply_pross",
+            Self::SwapOrtholog => "swap_ortholog",
+            Self::OpenPdb => "open_pdb",
+            Self::CropSolubleCore => "crop_soluble_core",
+        }
+    }
+
+    /// Parses a wire string token into a typed [`DiagnosticActionKind`].
+    #[inline]
+    #[must_use]
+    pub fn from_str_token(raw: &str) -> Option<Self> {
+        match raw {
+            "crop_core" => Some(Self::CropCore),
+            "strip_signal" => Some(Self::StripSignal),
+            "switch_intent" => Some(Self::SwitchIntent),
+            "apply_pross" => Some(Self::ApplyPross),
+            "swap_ortholog" => Some(Self::SwapOrtholog),
+            "open_pdb" => Some(Self::OpenPdb),
+            "crop_soluble_core" => Some(Self::CropSolubleCore),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for DiagnosticActionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::ops::Deref for DiagnosticActionKind {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl PartialEq<&str> for DiagnosticActionKind {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for DiagnosticActionKind {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl From<DiagnosticActionKind> for String {
+    #[inline]
+    fn from(kind: DiagnosticActionKind) -> Self {
+        kind.as_str().to_owned()
+    }
+}
+
 /// Conserved MSA or cofactor-contact column defect detected on a construct chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConstructColumnViolationDto {
@@ -111,7 +298,7 @@ pub struct ConstructColumnViolationDto {
     pub shannon_entropy_bits: f32,
     pub clade_occupancy: f32,
     pub in_cofactor_contact: bool,
-    pub defect_kind: String,
+    pub defect_kind: ConstructDefectKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_pos_1based: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +383,16 @@ pub struct ConstructDiagnosticItemDto {
     pub action_payload: Option<String>,
 }
 
+impl ConstructDiagnosticItemDto {
+    /// Parses [`Self::action_kind`] into a typed [`DiagnosticActionKind`] when present.
+    #[must_use]
+    pub fn action_kind_enum(&self) -> Option<DiagnosticActionKind> {
+        self.action_kind
+            .as_deref()
+            .and_then(DiagnosticActionKind::from_str_token)
+    }
+}
+
 /// Unified Pre-Flight Construct Audit report returned across REST, CLI, MCP, Python SDK, and Web Workbench.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ConstructAuditReportDto {
@@ -205,7 +402,7 @@ pub struct ConstructAuditReportDto {
     pub skipped_count: usize,
     pub pass_count: usize,
     pub intent: ConstructCompartmentIntent,
-    pub novelty_status: String,
+    pub novelty_status: ConstructNoveltyStatus,
     pub paired_species_count: usize,
     pub operon_pair_count: usize,
     pub compartment_conflict: bool,
@@ -315,6 +512,31 @@ struct TolerantParsedChains {
     diagnostics: Vec<ConstructDiagnosticItemDto>,
 }
 
+pub(super) struct PdbNoveltyEvaluation {
+    pub(super) novelty_status: ConstructNoveltyStatus,
+    pub(super) novelty_note: String,
+    pub(super) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
+}
+
+struct ComplexPairingEvaluation {
+    compartment_conflict: bool,
+    compartment_summary: String,
+    paired_species_count: usize,
+    operon_pair_count: usize,
+}
+
+struct PartitionedChainMotifs {
+    liability_motifs: Vec<String>,
+    cofactor_hints: Vec<String>,
+    nglyc_spans: Vec<[u16; 2]>,
+}
+
+struct RawAuditChainRecord {
+    header: String,
+    raw_header: String,
+    raw_seq: String,
+}
+
 impl<S: VaultStorage> VaultService<S> {
     /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
     /// synthesizing `.a3m` member strings, environmental MSA expansions, `.cif` coordinates, or `.tar.gz` archives.
@@ -334,9 +556,11 @@ impl<S: VaultStorage> VaultService<S> {
             && !profile.residues.is_empty()
         {
             parsed.diagnostics.clear();
+            let centroid_hdr = format!("cluster_{}_centroid", cid.get());
             parsed.chains.push(ParsedFastaChain {
                 chain_id: 0,
-                header: format!("cluster_{}_centroid", cid.get()),
+                header: centroid_hdr.clone(),
+                raw_header: centroid_hdr,
                 residues: profile.residues,
             });
         }
@@ -491,20 +715,19 @@ impl<S: VaultStorage> VaultService<S> {
             chains.push(chain_dto);
         }
 
-        let (compartment_conflict, compartment_summary, paired_species_count, operon_pair_count) =
-            self.evaluate_complex_pairing_and_compartments(
-                &chains,
-                input.paired_msa,
-                input.precomputed_paired_counts,
-                &mut diagnostics,
-            );
+        let pairing_eval = self.evaluate_complex_pairing_and_compartments(
+            &chains,
+            input.paired_msa,
+            input.precomputed_paired_counts,
+            &mut diagnostics,
+        );
         let cofactor_summary = Self::collect_complex_cofactors(&chains, &mut diagnostics);
-        let (novelty_status, novelty_note, shared_pdb_assemblies) =
+        let novelty_eval =
             Self::evaluate_stage5_pdb_novelty(input.parsed_chains.len(), input.per_chain_hits);
         append_novelty_diagnostics(
-            &novelty_status,
-            &novelty_note,
-            &shared_pdb_assemblies,
+            novelty_eval.novelty_status,
+            &novelty_eval.novelty_note,
+            &novelty_eval.shared_pdb_assemblies,
             &mut diagnostics,
         );
 
@@ -521,13 +744,13 @@ impl<S: VaultStorage> VaultService<S> {
             skipped_count: 0,
             pass_count: 0,
             intent: input.query.intent,
-            novelty_status,
-            paired_species_count,
-            operon_pair_count,
-            compartment_conflict,
-            compartment_summary,
+            novelty_status: novelty_eval.novelty_status,
+            paired_species_count: pairing_eval.paired_species_count,
+            operon_pair_count: pairing_eval.operon_pair_count,
+            compartment_conflict: pairing_eval.compartment_conflict,
+            compartment_summary: pairing_eval.compartment_summary,
             cofactor_summary,
-            shared_pdb_assemblies,
+            shared_pdb_assemblies: novelty_eval.shared_pdb_assemblies,
             diagnostics,
             chains,
             epistasis_gating_mode,
@@ -614,16 +837,18 @@ impl<S: VaultStorage> VaultService<S> {
         let chain = input.chain;
         let query = input.query;
         let bio = BiophysicsSummaryDto::from_residues(&chain.residues);
-        let matched_motifs = crate::prosite::scan_sequence_motifs(&chain.residues, None, false);
-        let (liability_motifs, mut cofactor_hints, nglyc_spans) =
-            partition_chain_motifs(&matched_motifs);
+        let mut motifs = partition_chain_motifs(&crate::prosite::scan_sequence_motifs(
+            &chain.residues,
+            None,
+            false,
+        ));
 
         let top_hit = input.cluster_hits.first();
         let annotations = self.resolve_chain_vault_annotations(
             chain,
             top_hit,
             input.forced_cid,
-            &mut cofactor_hints,
+            &mut motifs.cofactor_hints,
         );
         let (homolog_count, neff) =
             compute_chain_homolog_count_and_neff(input.cluster_hits, input.bundle_opt);
@@ -661,14 +886,11 @@ impl<S: VaultStorage> VaultService<S> {
             annotations.matched_accession.as_deref(),
             input.pre_resolved_3d,
         );
+        let fallback_cid = u16::try_from(input.idx + 1).unwrap_or(1);
 
         let mut chain_dto = ChainViabilityDto {
             chain_index: input.idx,
-            chain_id: u32::from(
-                chain
-                    .chain_id
-                    .max(u16::try_from(input.idx + 1).unwrap_or(1)),
-            ),
+            chain_id: u32::from(chain.chain_id.max(fallback_cid)),
             header: chain.header.clone(),
             seq_len: chain.residues.len(),
             matched_accession: annotations.matched_accession,
@@ -688,9 +910,9 @@ impl<S: VaultStorage> VaultService<S> {
             aliphatic_index: bio.aliphatic_index,
             net_charge_ph74: bio.net_charge_ph74,
             status: ConstructPreFlightStatus::Pass,
-            liability_motifs,
+            liability_motifs: motifs.liability_motifs,
             compartment_hints: annotations.compartment_hints,
-            cofactor_hints,
+            cofactor_hints: motifs.cofactor_hints,
             backup_orthologs,
             cleavage_profile,
             buffer_audit,
@@ -708,7 +930,7 @@ impl<S: VaultStorage> VaultService<S> {
             &mut chain_dto,
             &chain.residues,
             query,
-            &nglyc_spans,
+            &motifs.nglyc_spans,
             input.quaternary_interface_mask,
         );
         (chain_dto, chain_diags, hoisted_tuple)
@@ -1050,9 +1272,9 @@ impl<S: VaultStorage> VaultService<S> {
             .take(16)
             .map(|v| {
                 let (defect_kind, query_pos_1based, actual_residue) = match v.defect {
-                    ConstructDefect::Deleted => ("deleted".to_owned(), None, None),
+                    ConstructDefect::Deleted => (ConstructDefectKind::Deleted, None, None),
                     ConstructDefect::Substituted { query_pos, actual } => (
-                        "substituted".to_owned(),
+                        ConstructDefectKind::Substituted,
                         Some(query_pos.0.saturating_add(1)),
                         Some(char::from(actual.to_ascii_upper()).to_string()),
                     ),
@@ -1113,20 +1335,7 @@ impl<S: VaultStorage> VaultService<S> {
         let mut cluster_id = None;
         let mut family_name = None;
         let mut compartment_hints = Vec::new();
-        if let Some(sub) = extract_bracket_tag(&chain.header, "SUBCELL=") {
-            compartment_hints.push(sub);
-        }
-        if let Some(ec) = EcNumber::extract_from_description(&chain.header) {
-            let ec_tag = format!("EC {}", ec.as_str());
-            if !cofactor_hints.contains(&ec_tag) {
-                cofactor_hints.push(ec_tag);
-            }
-        }
-        if let Some(cf) = extract_bracket_tag(&chain.header, "COFACTOR=")
-            && !cofactor_hints.contains(&cf)
-        {
-            cofactor_hints.push(cf);
-        }
+        extract_chain_header_annotations(chain, &mut compartment_hints, cofactor_hints);
 
         if let Some(hit) = top_hit {
             let sid = hit.centroid_seq_id;
@@ -1260,7 +1469,7 @@ impl<S: VaultStorage> VaultService<S> {
         paired_msa: Option<&SynthesizedPairedMsa>,
         precomputed_paired_counts: Option<(usize, usize)>,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
-    ) -> (bool, String, usize, usize) {
+    ) -> ComplexPairingEvaluation {
         if chains.len() <= 1 {
             if let Some(first) = chains.first() {
                 diagnostics.push(ConstructDiagnosticItemDto {
@@ -1276,31 +1485,19 @@ impl<S: VaultStorage> VaultService<S> {
                     action_payload: None,
                 });
             }
-            return (
-                false,
-                "Monomer target (inter-chain pairing and compartment cross-check not applicable)."
-                    .to_owned(),
-                0,
-                0,
-            );
+            return ComplexPairingEvaluation {
+                compartment_conflict: false,
+                compartment_summary:
+                    "Monomer target (inter-chain pairing and compartment cross-check not applicable)."
+                        .to_owned(),
+                paired_species_count: 0,
+                operon_pair_count: 0,
+            };
         }
         let (paired_species_count, operon_pair_count) = precomputed_paired_counts
             .unwrap_or_else(|| self.count_paired_and_operon_rows(paired_msa));
 
-        let has_intracellular = chains.iter().any(|c| {
-            c.compartment_hints.iter().any(|loc| {
-                let l = loc.to_ascii_lowercase();
-                l.contains("cytoplasm") || l.contains("cytosol") || l.contains("nucleus")
-            })
-        });
-        let has_extracellular = chains.iter().any(|c| {
-            c.compartment_hints.iter().any(|loc| {
-                let l = loc.to_ascii_lowercase();
-                l.contains("secreted") || l.contains("extracellular") || l.contains("periplasm")
-            })
-        });
-
-        if has_intracellular && has_extracellular {
+        if has_multimer_compartment_conflict(chains) {
             let msg = "Compartment mismatch across chains (intracellular cytoplasm/nucleus vs. secreted/extracellular); verify biological co-localization.".to_owned();
             diagnostics.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Error,
@@ -1316,7 +1513,12 @@ impl<S: VaultStorage> VaultService<S> {
                 action_kind: None,
                 action_payload: None,
             });
-            return (true, msg, paired_species_count, operon_pair_count);
+            return ComplexPairingEvaluation {
+                compartment_conflict: true,
+                compartment_summary: msg,
+                paired_species_count,
+                operon_pair_count,
+            };
         }
 
         if paired_species_count == 0 {
@@ -1335,7 +1537,12 @@ impl<S: VaultStorage> VaultService<S> {
                 action_kind: None,
                 action_payload: None,
             });
-            (false, msg, 0, 0)
+            ComplexPairingEvaluation {
+                compartment_conflict: false,
+                compartment_summary: msg,
+                paired_species_count: 0,
+                operon_pair_count: 0,
+            }
         } else {
             let msg = format!(
                 "{paired_species_count} species-paired ortholog rows ({operon_pair_count} operon-proximal pairs, rank delta <= 10)."
@@ -1352,7 +1559,12 @@ impl<S: VaultStorage> VaultService<S> {
                 action_kind: None,
                 action_payload: None,
             });
-            (false, msg, paired_species_count, operon_pair_count)
+            ComplexPairingEvaluation {
+                compartment_conflict: false,
+                compartment_summary: msg,
+                paired_species_count,
+                operon_pair_count,
+            }
         }
     }
 
@@ -1416,7 +1628,7 @@ impl<S: VaultStorage> VaultService<S> {
     pub(super) fn evaluate_stage5_pdb_novelty(
         num_chains: usize,
         per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
-    ) -> (String, String, Vec<SharedPdbAssemblyDto>) {
+    ) -> PdbNoveltyEvaluation {
         if num_chains <= 1 {
             return Self::evaluate_monomer_pdb_novelty(
                 per_chain_hits.first().map_or(&[], Vec::as_slice),
@@ -1464,18 +1676,18 @@ impl<S: VaultStorage> VaultService<S> {
 
         if let Some(top) = shared.first() {
             if top.matched_chains.len() == num_chains && top.max_pct_id_1d >= 70 {
-                (
-                    "already_solved".to_owned(),
-                    format!(
+                PdbNoveltyEvaluation {
+                    novelty_status: ConstructNoveltyStatus::AlreadySolved,
+                    novelty_note: format!(
                         "Experimental PDB co-complex {} already spans all {} chains at {}% max sequence identity.",
                         top.pdb_id, num_chains, top.max_pct_id_1d
                     ),
-                    shared,
-                )
+                    shared_pdb_assemblies: shared,
+                }
             } else {
-                (
-                    "homolog_complex_known".to_owned(),
-                    format!(
+                PdbNoveltyEvaluation {
+                    novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
+                    novelty_note: format!(
                         "{} homologous multi-chain PDB complex(es) found (top: {} spanning {}/{} chains at {}% max identity).",
                         shared.len(),
                         top.pdb_id,
@@ -1483,21 +1695,21 @@ impl<S: VaultStorage> VaultService<S> {
                         num_chains,
                         top.max_pct_id_1d
                     ),
-                    shared,
-                )
+                    shared_pdb_assemblies: shared,
+                }
             }
         } else {
-            (
-                "novel_complex".to_owned(),
-                "No shared experimental PDB assembly spans multiple query chains (novel quaternary interface candidate).".to_owned(),
-                shared,
-            )
+            PdbNoveltyEvaluation {
+                novelty_status: ConstructNoveltyStatus::NovelComplex,
+                novelty_note:
+                    "No shared experimental PDB assembly spans multiple query chains (novel quaternary interface candidate)."
+                        .to_owned(),
+                shared_pdb_assemblies: shared,
+            }
         }
     }
 
-    fn evaluate_monomer_pdb_novelty(
-        hits: &[P3dStructuralSearchHitDto],
-    ) -> (String, String, Vec<SharedPdbAssemblyDto>) {
+    fn evaluate_monomer_pdb_novelty(hits: &[P3dStructuralSearchHitDto]) -> PdbNoveltyEvaluation {
         let mut assemblies = Vec::new();
         for hit in hits {
             let stem = normalize_colabfold_template_id(hit_raw_accession_source(hit), hit.chain_id);
@@ -1524,37 +1736,38 @@ impl<S: VaultStorage> VaultService<S> {
         }
         if let Some(top) = assemblies.first() {
             if top.max_pct_id_1d >= 85 {
-                (
-                    "already_solved".to_owned(),
-                    format!(
+                PdbNoveltyEvaluation {
+                    novelty_status: ConstructNoveltyStatus::AlreadySolved,
+                    novelty_note: format!(
                         "Experimental PDB structure {} already covers monomer at {}% sequence identity.",
                         top.pdb_id, top.max_pct_id_1d
                     ),
-                    assemblies,
-                )
+                    shared_pdb_assemblies: assemblies,
+                }
             } else {
-                (
-                    "homolog_complex_known".to_owned(),
-                    format!(
+                PdbNoveltyEvaluation {
+                    novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
+                    novelty_note: format!(
                         "Homologous experimental PDB template {} available ({}% sequence identity).",
                         top.pdb_id, top.max_pct_id_1d
                     ),
-                    assemblies,
-                )
+                    shared_pdb_assemblies: assemblies,
+                }
             }
         } else {
-            (
-                "novel_monomer".to_owned(),
-                "No close experimental PDB template found in .p3d structure vault.".to_owned(),
-                assemblies,
-            )
+            PdbNoveltyEvaluation {
+                novelty_status: ConstructNoveltyStatus::NovelMonomer,
+                novelty_note: "No close experimental PDB template found in .p3d structure vault."
+                    .to_owned(),
+                shared_pdb_assemblies: assemblies,
+            }
         }
     }
 }
 
 fn partition_chain_motifs(
     matched_motifs: &[crate::prosite::MatchedCatalogMotifDto],
-) -> (Vec<String>, Vec<String>, Vec<[u16; 2]>) {
+) -> PartitionedChainMotifs {
     let mut liability_motifs = Vec::new();
     let mut cofactor_hints = Vec::new();
     let mut nglyc_spans = Vec::new();
@@ -1576,7 +1789,55 @@ fn partition_chain_motifs(
             cofactor_hints.push(m.name.clone());
         }
     }
-    (liability_motifs, cofactor_hints, nglyc_spans)
+    PartitionedChainMotifs {
+        liability_motifs,
+        cofactor_hints,
+        nglyc_spans,
+    }
+}
+
+fn extract_chain_header_annotations(
+    chain: &ParsedFastaChain,
+    compartment_hints: &mut Vec<String>,
+    cofactor_hints: &mut Vec<String>,
+) -> Option<u8> {
+    let header_for_tags = if chain.raw_header.is_empty() {
+        chain.header.as_str()
+    } else {
+        chain.raw_header.as_str()
+    };
+    if let Some(sub) = extract_bracket_tag(header_for_tags, "SUBCELL=") {
+        compartment_hints.push(sub);
+    }
+    let ec = EcNumber::extract_from_description(header_for_tags);
+    if let Some(ec_num) = ec {
+        let ec_tag = format!("EC {}", ec_num.as_str());
+        if !cofactor_hints.contains(&ec_tag) {
+            cofactor_hints.push(ec_tag);
+        }
+    }
+    if let Some(cf) = extract_bracket_tag(header_for_tags, "COFACTOR=")
+        && !cofactor_hints.contains(&cf)
+    {
+        cofactor_hints.push(cf);
+    }
+    ec.map(|e| e.top_level_class())
+}
+
+fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) -> bool {
+    let has_intracellular = chains.iter().any(|c| {
+        c.compartment_hints.iter().any(|loc| {
+            let l = loc.to_ascii_lowercase();
+            l.contains("cytoplasm") || l.contains("cytosol") || l.contains("nucleus")
+        })
+    });
+    let has_extracellular = chains.iter().any(|c| {
+        c.compartment_hints.iter().any(|loc| {
+            let l = loc.to_ascii_lowercase();
+            l.contains("secreted") || l.contains("extracellular") || l.contains("periplasm")
+        })
+    });
+    has_intracellular && has_extracellular
 }
 
 #[expect(
@@ -2344,7 +2605,7 @@ fn append_chain_boundary_cap_diagnostic(
                 "Snap construct boundaries to loop-capped range {}..={}.",
                 cap.snapped_start_1based, cap.snapped_end_1based
             )),
-            action_kind: Some("crop_core".to_owned()),
+            action_kind: Some(DiagnosticActionKind::CropCore.into()),
             action_payload: Some(format!(
                 "{}:{}",
                 cap.snapped_start_1based, cap.snapped_end_1based
@@ -2432,7 +2693,7 @@ fn append_chain_signal_diagnostics(
                     remediation: Some(format!(
                         "Strip N-terminal signal peptide (crop to {next_start}..={end_pos}) or switch compartment intent to Secreted."
                     )),
-                    action_kind: Some("strip_signal".to_owned()),
+                    action_kind: Some(DiagnosticActionKind::StripSignal.into()),
                     action_payload: Some(format!("{next_start}:{end_pos}")),
                 });
             }
@@ -2518,7 +2779,9 @@ fn append_chain_tm_diagnostics(
                     "{tm} transmembrane helix/helices detected (19-aa Kyte-Doolittle >= 1.60) under Cytosolic expression intent."
                 ),
                 remediation: Some(rem),
-                action_kind: crop.crop_applied.then(|| "crop_core".to_owned()),
+                action_kind: crop
+                    .crop_applied
+                    .then(|| DiagnosticActionKind::CropCore.into()),
                 action_payload: crop_payload,
             });
         }
@@ -2537,7 +2800,9 @@ fn append_chain_tm_diagnostics(
                     "Truncate transmembrane anchor to soluble ectodomain ({}..={}) for secreted expression.",
                     crop.recommended_start_pos, crop.recommended_end_pos
                 )),
-                action_kind: crop.crop_applied.then(|| "crop_core".to_owned()),
+                action_kind: crop
+                    .crop_applied
+                    .then(|| DiagnosticActionKind::CropCore.into()),
                 action_payload: crop_payload,
             });
         }
@@ -2551,7 +2816,7 @@ fn append_chain_tm_diagnostics(
                 code: "NO_TM_IN_MEMBRANE_INTENT".to_owned(),
                 message: "0 transmembrane helices detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
                 remediation: Some("Switch compartment intent to Cytosolic or Secreted.".to_owned()),
-                action_kind: Some("switch_intent".to_owned()),
+                action_kind: Some(DiagnosticActionKind::SwitchIntent.into()),
                 action_payload: Some("cytosolic".to_owned()),
             });
         }
@@ -2604,7 +2869,9 @@ fn append_chain_disorder_and_gravy_diagnostics(
                 "Crop disordered terminal tail(s) to structured core ({}..={}).",
                 crop.recommended_start_pos, crop.recommended_end_pos
             )),
-            action_kind: crop.crop_applied.then(|| "crop_core".to_owned()),
+            action_kind: crop
+                .crop_applied
+                .then(|| DiagnosticActionKind::CropCore.into()),
             action_payload: crop
                 .crop_applied
                 .then(|| format!("{}:{}", crop.recommended_start_pos, crop.recommended_end_pos)),
@@ -2972,7 +3239,9 @@ fn append_chain_3d_surface_diagnostics(
             } else {
                 "Consider surface solubilizing point mutations on high-SAP hydrophobic residues.".to_owned()
             }),
-            action_kind: pross_payload.as_ref().map(|_| "apply_pross".to_owned()),
+            action_kind: pross_payload
+                .as_ref()
+                .map(|_| DiagnosticActionKind::ApplyPross.into()),
             action_payload: pross_payload,
         });
     }
@@ -3192,21 +3461,21 @@ fn append_backup_ortholog_diagnostic(
                 "Swap construct to soluble ortholog {} if wild-type expression fails.",
                 top_orth.accession
             )),
-            action_kind: Some("swap_ortholog".to_owned()),
+            action_kind: Some(DiagnosticActionKind::SwapOrtholog.into()),
             action_payload: Some(top_orth.accession.clone()),
         });
     }
 }
 
 fn append_novelty_diagnostics(
-    novelty_status: &str,
+    novelty_status: ConstructNoveltyStatus,
     novelty_note: &str,
     shared_pdb_assemblies: &[SharedPdbAssemblyDto],
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let top_pdb = shared_pdb_assemblies.first().map(|a| a.pdb_id.clone());
     match novelty_status {
-        "already_solved" => {
+        ConstructNoveltyStatus::AlreadySolved => {
             diagnostics.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Warning,
                 category: ConstructDiagnosticCategory::StructuralNovelty,
@@ -3220,11 +3489,13 @@ fn append_novelty_diagnostics(
                         "Inspect existing experimental PDB structure {id} before de novo folding."
                     )
                 }),
-                action_kind: top_pdb.as_ref().map(|_| "open_pdb".to_owned()),
+                action_kind: top_pdb
+                    .as_ref()
+                    .map(|_| DiagnosticActionKind::OpenPdb.into()),
                 action_payload: top_pdb,
             });
         }
-        "homolog_complex_known" => {
+        ConstructNoveltyStatus::HomologComplexKnown => {
             diagnostics.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Pass,
                 category: ConstructDiagnosticCategory::StructuralNovelty,
@@ -3234,11 +3505,13 @@ fn append_novelty_diagnostics(
                 code: "PDB_HOMOLOG_TEMPLATE_AVAILABLE".to_owned(),
                 message: novelty_note.to_owned(),
                 remediation: None,
-                action_kind: top_pdb.as_ref().map(|_| "open_pdb".to_owned()),
+                action_kind: top_pdb
+                    .as_ref()
+                    .map(|_| DiagnosticActionKind::OpenPdb.into()),
                 action_payload: top_pdb,
             });
         }
-        "novel_monomer" | "novel_complex" => {
+        ConstructNoveltyStatus::NovelMonomer | ConstructNoveltyStatus::NovelComplex => {
             diagnostics.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Pass,
                 category: ConstructDiagnosticCategory::StructuralNovelty,
@@ -3252,7 +3525,7 @@ fn append_novelty_diagnostics(
                 action_payload: None,
             });
         }
-        _ => {}
+        ConstructNoveltyStatus::None => {}
     }
 }
 
@@ -3284,13 +3557,13 @@ fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     let mut diagnostics = Vec::new();
     let mut total_residues = 0usize;
 
-    for (idx, (hdr, raw_seq)) in raw_records
+    for (idx, record) in raw_records
         .into_iter()
         .take(MAX_COLABFOLD_CHAINS)
         .enumerate()
     {
         let Some(mut residues) =
-            parse_single_audit_chain_record(idx, &hdr, &raw_seq, &mut diagnostics)
+            parse_single_audit_chain_record(idx, &record.header, &record.raw_seq, &mut diagnostics)
         else {
             continue;
         };
@@ -3304,7 +3577,8 @@ fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
         total_residues += residues.len();
         chains.push(ParsedFastaChain {
             chain_id: u16::try_from(chains.len()).unwrap_or(0),
-            header: hdr,
+            header: record.header,
+            raw_header: record.raw_header,
             residues,
         });
     }
@@ -3315,7 +3589,7 @@ fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     }
 }
 
-fn extract_raw_audit_records(trimmed: &str) -> Vec<(String, String)> {
+fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
     let normalized: std::borrow::Cow<'_, str> =
         if trimmed.contains("\\n") || trimmed.contains("\\r") {
             std::borrow::Cow::Owned(trimmed.replace("\\r\\n", "\n").replace("\\n", "\n"))
@@ -3323,9 +3597,9 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<(String, String)> {
             std::borrow::Cow::Borrowed(trimmed)
         };
 
-    let mut raw_records: Vec<(String, String)> = Vec::new();
+    let mut raw_records: Vec<RawAuditChainRecord> = Vec::new();
     if normalized.trim_start().starts_with('>') {
-        let mut cur_hdr: Option<String> = None;
+        let mut cur_hdr: Option<(String, String)> = None;
         let mut cur_seq = String::new();
         for line in normalized.lines() {
             let line = line.trim();
@@ -3333,21 +3607,45 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<(String, String)> {
                 continue;
             }
             if let Some(hdr) = line.strip_prefix('>') {
-                if let Some(prev) = cur_hdr.take() {
-                    raw_records.push((prev, std::mem::take(&mut cur_seq)));
+                if let Some((prev_short, prev_raw)) = cur_hdr.take() {
+                    raw_records.push(RawAuditChainRecord {
+                        header: prev_short,
+                        raw_header: prev_raw,
+                        raw_seq: std::mem::take(&mut cur_seq),
+                    });
                 }
-                let clean = hdr.split_whitespace().next().unwrap_or("101").to_owned();
-                cur_hdr = Some(clean);
+                let raw_trimmed = hdr.trim();
+                let clean = raw_trimmed
+                    .split_whitespace()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("101")
+                    .to_owned();
+                let full_raw = if raw_trimmed.is_empty() {
+                    clean.clone()
+                } else {
+                    raw_trimmed.to_owned()
+                };
+                cur_hdr = Some((clean, full_raw));
             } else {
                 cur_seq.push_str(line);
             }
         }
-        if let Some(last) = cur_hdr.take() {
-            raw_records.push((last, cur_seq));
+        if let Some((last_short, last_raw)) = cur_hdr.take() {
+            raw_records.push(RawAuditChainRecord {
+                header: last_short,
+                raw_header: last_raw,
+                raw_seq: cur_seq,
+            });
         }
     } else {
         for (idx, part) in normalized.split(':').enumerate() {
-            raw_records.push((format!("{}", 101 + idx), part.to_owned()));
+            let id = format!("{}", 101 + idx);
+            raw_records.push(RawAuditChainRecord {
+                header: id.clone(),
+                raw_header: id,
+                raw_seq: part.to_owned(),
+            });
         }
     }
     raw_records
@@ -3446,7 +3744,7 @@ fn finalize_empty_audit_report(
         skipped_count: 0,
         pass_count: 0,
         intent,
-        novelty_status: "none".to_owned(),
+        novelty_status: ConstructNoveltyStatus::None,
         paired_species_count: 0,
         operon_pair_count: 0,
         compartment_conflict: false,
@@ -3634,5 +3932,95 @@ mod tests {
                 .any(|d| d.code == "ELECTROSTATIC_DIPOLE_VISCOSITY_RISK"
                     && d.severity == ConstructDiagnosticSeverity::Warning)
         );
+    }
+
+    #[test]
+    fn fasta_header_preserves_short_id_and_extracts_subcell_cofactor_ec_annotations() {
+        let fasta =
+            ">chain_A [SUBCELL=Cytoplasm] [COFACTOR=Zn(2+)] EC=3.2.1.17\nACDEFGHIKLMNPQRSTVWY";
+        let parsed = parse_audit_chains_tolerant(fasta);
+        assert!(parsed.diagnostics.is_empty());
+        assert_eq!(parsed.chains.len(), 1);
+        let chain = &parsed.chains[0];
+        assert_eq!(chain.header, "chain_A");
+        assert_eq!(
+            chain.raw_header,
+            "chain_A [SUBCELL=Cytoplasm] [COFACTOR=Zn(2+)] EC=3.2.1.17"
+        );
+
+        let mut compartments = Vec::new();
+        let mut cofactors = Vec::new();
+        let ec_class = extract_chain_header_annotations(chain, &mut compartments, &mut cofactors);
+        assert_eq!(compartments, vec!["Cytoplasm".to_owned()]);
+        assert_eq!(ec_class, Some(3));
+        assert!(cofactors.contains(&"Zn(2+)".to_owned()));
+        assert!(cofactors.contains(&"EC 3.2.1.17".to_owned()));
+
+        let colabfold_chains =
+            crate::colabfold::parse_colabfold_fasta(fasta).expect("parse colabfold fasta");
+        assert_eq!(colabfold_chains.len(), 1);
+        assert_eq!(colabfold_chains[0].header, "chain_A");
+        assert_eq!(
+            colabfold_chains[0].raw_header,
+            "chain_A [SUBCELL=Cytoplasm] [COFACTOR=Zn(2+)] EC=3.2.1.17"
+        );
+    }
+
+    #[test]
+    fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
+        for (status, expected) in [
+            (ConstructNoveltyStatus::AlreadySolved, "already_solved"),
+            (
+                ConstructNoveltyStatus::HomologComplexKnown,
+                "homolog_complex_known",
+            ),
+            (ConstructNoveltyStatus::NovelComplex, "novel_complex"),
+            (ConstructNoveltyStatus::NovelMonomer, "novel_monomer"),
+            (ConstructNoveltyStatus::None, "none"),
+        ] {
+            assert_eq!(status.as_str(), expected);
+            assert_eq!(status.to_string(), expected);
+            assert_eq!(&*status, expected);
+            assert_eq!(status, expected);
+        }
+
+        for (defect, expected) in [
+            (ConstructDefectKind::Deleted, "deleted"),
+            (ConstructDefectKind::Substituted, "substituted"),
+        ] {
+            assert_eq!(defect.as_str(), expected);
+            assert_eq!(defect.to_string(), expected);
+            assert_eq!(&*defect, expected);
+            assert_eq!(defect, expected);
+        }
+
+        for (action, expected) in [
+            (DiagnosticActionKind::CropCore, "crop_core"),
+            (DiagnosticActionKind::StripSignal, "strip_signal"),
+            (DiagnosticActionKind::SwitchIntent, "switch_intent"),
+            (DiagnosticActionKind::ApplyPross, "apply_pross"),
+            (DiagnosticActionKind::SwapOrtholog, "swap_ortholog"),
+            (DiagnosticActionKind::OpenPdb, "open_pdb"),
+        ] {
+            assert_eq!(action.as_str(), expected);
+            assert_eq!(action.to_string(), expected);
+            assert_eq!(&*action, expected);
+            assert_eq!(action, expected);
+            assert_eq!(DiagnosticActionKind::from_str_token(expected), Some(action));
+            let diag = ConstructDiagnosticItemDto {
+                severity: ConstructDiagnosticSeverity::Warning,
+                category: ConstructDiagnosticCategory::TopologyAndIntent,
+                chain_index: Some(0),
+                chain_header: Some("chain_A".to_owned()),
+                span_1based: None,
+                code: "TEST".to_owned(),
+                message: "test".to_owned(),
+                remediation: None,
+                action_kind: Some(action.into()),
+                action_payload: None,
+            };
+            assert_eq!(diag.action_kind.as_deref(), Some(expected));
+            assert_eq!(diag.action_kind_enum(), Some(action));
+        }
     }
 }

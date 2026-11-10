@@ -337,6 +337,7 @@ pub struct ChainQuery<'a> {
 pub struct ParsedFastaChain {
     pub chain_id: u16,
     pub header: String,
+    pub raw_header: String,
     pub residues: Vec<Residue>,
 }
 
@@ -416,7 +417,7 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
             } else {
                 std::borrow::Cow::Borrowed(trimmed)
             };
-        let mut current_header: Option<String> = None;
+        let mut current_header: Option<(String, String)> = None;
         let mut current_seq = String::new();
 
         for line in normalized.lines() {
@@ -425,24 +426,41 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
                 continue;
             }
             if let Some(hdr) = line.strip_prefix('>') {
-                if let Some(prev_hdr) = current_header.take() {
-                    push_parsed_chain(&mut chains, &prev_hdr, &current_seq, &mut total_residues)?;
+                if let Some((prev_clean, prev_raw)) = current_header.take() {
+                    push_parsed_chain(
+                        &mut chains,
+                        &prev_clean,
+                        &prev_raw,
+                        &current_seq,
+                        &mut total_residues,
+                    )?;
                     current_seq.clear();
                 }
-                let clean_hdr = hdr.split_whitespace().next().unwrap_or("101").to_owned();
-                current_header = Some(clean_hdr);
+                let raw_hdr = hdr.trim().to_owned();
+                let clean_hdr = raw_hdr
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("101")
+                    .to_owned();
+                current_header = Some((clean_hdr, raw_hdr));
             } else {
                 current_seq.push_str(line);
             }
         }
-        if let Some(last_hdr) = current_header.take() {
-            push_parsed_chain(&mut chains, &last_hdr, &current_seq, &mut total_residues)?;
+        if let Some((last_clean, last_raw)) = current_header.take() {
+            push_parsed_chain(
+                &mut chains,
+                &last_clean,
+                &last_raw,
+                &current_seq,
+                &mut total_residues,
+            )?;
         }
     } else {
         // Raw sequence or colon-delimited multimer (`SEQ_A:SEQ_B`)
         for (idx, part) in trimmed.split(':').enumerate() {
             let hdr = format!("{}", 101 + idx);
-            push_parsed_chain(&mut chains, &hdr, part, &mut total_residues)?;
+            push_parsed_chain(&mut chains, &hdr, &hdr, part, &mut total_residues)?;
         }
     }
 
@@ -461,6 +479,7 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
 fn push_parsed_chain(
     chains: &mut Vec<ParsedFastaChain>,
     header: &str,
+    raw_header: &str,
     raw_seq: &str,
     total_residues: &mut usize,
 ) -> anyhow::Result<()> {
@@ -488,9 +507,15 @@ fn push_parsed_chain(
     } else {
         header.to_owned()
     };
+    let full_header = if raw_header.is_empty() {
+        clean_header.clone()
+    } else {
+        raw_header.to_owned()
+    };
     chains.push(ParsedFastaChain {
         chain_id,
         header: clean_header,
+        raw_header: full_header,
         residues,
     });
     Ok(())
@@ -1274,8 +1299,10 @@ mod tests {
             parse_colabfold_fasta(r">chainA desc\r\nACDEF\nGHIKL\n>chainB\nMNPQRSTVWY").unwrap();
         assert_eq!(multimer.len(), 2);
         assert_eq!(multimer[0].header, "chainA");
+        assert_eq!(multimer[0].raw_header, "chainA desc");
         assert_eq!(multimer[0].residues.len(), 10);
         assert_eq!(multimer[1].header, "chainB");
+        assert_eq!(multimer[1].raw_header, "chainB");
         assert_eq!(multimer[1].residues.len(), 10);
     }
 
