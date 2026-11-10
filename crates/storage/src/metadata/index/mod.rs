@@ -1,6 +1,8 @@
 //! Read-Only Section 4 `MetadataIndex` Query Engine (`pvault_storage::metadata::index`).
 
+mod accession_scans;
 mod cursor;
+mod description_scans;
 mod scans;
 mod tax_summary;
 
@@ -10,7 +12,7 @@ pub use crate::metadata::accession::{
 };
 pub use crate::metadata::csr::ZeroCopyStringTable;
 pub use cursor::SortedStemJoinCursor;
-pub use scans::DescriptionScanTerm;
+pub use scans::{DescriptionScanTerm, ScanTermPolarity};
 pub use tax_summary::{
     SuperkingdomRankLut, SuperkingdomSlot, TaxRankCount, TaxonSummaryEntry, TaxonomicSummary,
 };
@@ -3217,7 +3219,10 @@ mod tests {
         let unpruned_desc_hits = bench_idx.scan_description_with_candidates(
             HeaderPageTrigramBloom256::ZERO,
             None,
-            &[DescriptionScanTerm::contains("TYROSINE KINASE", false)],
+            &[DescriptionScanTerm::contains_with_polarity(
+                "TYROSINE KINASE",
+                ScanTermPolarity::Positive,
+            )],
         )?;
         let unpruned_desc_us = t2.elapsed().as_micros();
 
