@@ -457,12 +457,32 @@ pub(crate) fn run_structure_ingest_preflight(
     Ok(reference_paths)
 }
 
+fn paths_alias_on_disk(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
 /// Runs all `INV-INGEST-PREFLIGHT-DAG` checks before `cmd_merge_3d` allocates spools or copies frames.
 pub(crate) fn run_merge_3d_preflight(
     ctx: &Merge3dPreflightCtx<'_>,
 ) -> anyhow::Result<ValidatedReferencePaths> {
     if ctx.input_vaults.is_empty() {
         anyhow::bail!("At least one --input .p3d vault path is required");
+    }
+    for vault_path in ctx.input_vaults {
+        if paths_alias_on_disk(ctx.output_path, vault_path) {
+            anyhow::bail!(
+                "merge-3d --output '{}' cannot alias --input '{}'; write to a distinct staged path (e.g. '--output structures_new.p3d') and atomically rename the 4 companion files onto '{}' after merge completes.",
+                ctx.output_path.display(),
+                vault_path.display(),
+                vault_path.display()
+            );
+        }
     }
     validate_optional_aux_file(ctx.sifts_uniprot, "--sifts")?;
     validate_optional_aux_file(ctx.sifts_taxonomy, "--sifts-taxonomy")?;
@@ -683,8 +703,26 @@ ATOM 9 C C . SER A 3 ? 17.212 8.818 -3.922 20.00 1
             "unexpected error: {seq_err:#}"
         );
 
-        // Merge-3d preflight accepts the stale-Section-6 structures.p3d for zero-redecode upgrade
+        // Merge-3d preflight rejects aliased --input / --output *before* loading reference tables
         let merge_inputs = vec![p3d_path];
+        let alias_err = run_merge_3d_preflight(&Merge3dPreflightCtx {
+            input_vaults: &merge_inputs,
+            output_path: &merge_inputs[0],
+            sifts_uniprot: None,
+            sifts_taxonomy: None,
+            reference_policy: ReferenceJoinPolicy::Enabled {
+                explicit_speclist: Some(Path::new("/nonexistent/speclist.txt")),
+                explicit_uniprot_dat: None,
+                preset: None,
+            },
+        })
+        .unwrap_err();
+        assert!(
+            alias_err.to_string().contains("cannot alias --input"),
+            "unexpected alias error: {alias_err:#}"
+        );
+
+        // Merge-3d preflight accepts the stale-Section-6 structures.p3d for staged zero-redecode upgrade
         let merge_out = dir.path().join("structures_new.p3d");
         run_merge_3d_preflight(&Merge3dPreflightCtx {
             input_vaults: &merge_inputs,

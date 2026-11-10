@@ -59,7 +59,7 @@ pvault ingest-3d \
 ```
 
 ### Zero-Redecode Structure Vault Merging & Schema Upgrades (`pvault merge-3d`)
-Combine multiple `.p3d` vaults (for example, experimental `wwPDB` structures and predicted `AFDB` models) into a unified `structures.p3d` + co-indexed `structures.p3d.p1d` sequence companion without re-decoding NeRF geometry. `pvault merge-3d` can also upgrade a single existing `.p3d` vault in-place across `.p1d` `Section 6` biophysical column schema updates without re-parsing raw `.cif` archives. Pass `--sifts <pdb_chain_uniprot.tsv.gz>` and `--sifts-taxonomy <pdb_chain_taxonomy.tsv.gz>` (and optional `--speclist` / `--uniprot-dat` / `--no-reference-join`, supported on both `pvault ingest-3d` and `pvault merge-3d`) to backfill per-chain EBI SIFTS UniProt cross-references, 1-based domain starts, and NCBI `TaxId`s:
+Combine multiple `.p3d` vaults (for example, experimental `wwPDB` structures and predicted `AFDB` models) into a unified `structures.p3d` + co-indexed `structures.p3d.p1d` sequence companion without re-decoding NeRF geometry. `pvault merge-3d` can also upgrade a single existing `.p3d` vault via a staged output path (for example, `--input structures.p3d --output structures_new.p3d` followed by atomic `mv -f` across the 4 `.p3d`/`.pack`/`.p1d`/`.p1d.pvpack` files) across `.p1d` `Section 6` biophysical column schema updates without re-parsing raw `.cif` archives. Pass `--sifts <pdb_chain_uniprot.tsv.gz>` and `--sifts-taxonomy <pdb_chain_taxonomy.tsv.gz>` (and optional `--speclist` / `--uniprot-dat` / `--no-reference-join`, supported on both `pvault ingest-3d` and `pvault merge-3d`) to backfill per-chain EBI SIFTS UniProt cross-references, 1-based domain starts, and NCBI `TaxId`s:
 
 ```bash
 pvault merge-3d \

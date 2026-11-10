@@ -881,51 +881,86 @@ pub fn compute_header_crc32c(header: &RawHeader) -> u32 {
 /// on-disk `.p3d.p1d` companion while keeping all Section 0/6, `.pvpack`, and `.p3d` `SidecarHeader`
 /// CRC32C envelopes self-consistent, simulating a prior-schema `Section 6` for `BiophysSchemaPolicy` tests.
 #[doc(hidden)]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "test fixture .p1d files are a few KiB and fit trivially in usize"
-)]
 pub fn simulate_stale_p3d_p1d_section6(p3d_path: &std::path::Path) -> anyhow::Result<()> {
     let p1d_path = p3d_p1d_companion_path(p3d_path);
     let p1d_pack_path = pvpack_companion_path(&p1d_path);
 
     let mut p1d_bytes = std::fs::read(&p1d_path)?;
     let hdr_len = core::mem::size_of::<RawHeader>();
-    let mut hdr: RawHeader = bytemuck::pod_read_unaligned(&p1d_bytes[..hdr_len]);
+    let hdr_slice = p1d_bytes
+        .get(..hdr_len)
+        .ok_or_else(|| anyhow::anyhow!(".p1d file smaller than RawHeader"))?;
+    let mut hdr: RawHeader = bytemuck::pod_read_unaligned(hdr_slice);
     let sec6 = hdr.descriptor_mut(SectionKind::BiophysIndex);
     anyhow::ensure!(sec6.byte_len >= 64, "Section 6 too small to shrink");
     sec6.byte_len -= 64;
-    let s6_start = sec6.offset as usize;
-    let s6_end = s6_start + (sec6.byte_len as usize);
-    sec6.crc32c = crc32c::crc32c(&p1d_bytes[s6_start..s6_end]);
+    let s6_start = usize::try_from(sec6.offset)?;
+    let s6_len = usize::try_from(sec6.byte_len)?;
+    let s6_end = s6_start
+        .checked_add(s6_len)
+        .ok_or_else(|| anyhow::anyhow!("Section 6 range overflow"))?;
+    let s6_slice = p1d_bytes
+        .get(s6_start..s6_end)
+        .ok_or_else(|| anyhow::anyhow!("Section 6 exceeds .p1d length"))?;
+    sec6.crc32c = crc32c::crc32c(s6_slice);
 
     let new_hdr_crc = compute_header_crc32c(&hdr);
     hdr.descriptor_mut(SectionKind::Header).crc32c = new_hdr_crc;
-    p1d_bytes[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+    p1d_bytes
+        .get_mut(..hdr_len)
+        .ok_or_else(|| anyhow::anyhow!(".p1d header slice out of bounds"))?
+        .copy_from_slice(bytemuck::bytes_of(&hdr));
 
-    let ftr_start = p1d_bytes.len() - 64;
-    let mut ftr: RawFooter = bytemuck::pod_read_unaligned(&p1d_bytes[ftr_start..]);
+    let ftr_start = p1d_bytes
+        .len()
+        .checked_sub(64)
+        .ok_or_else(|| anyhow::anyhow!(".p1d file smaller than RawFooter"))?;
+    let mut ftr: RawFooter = bytemuck::pod_read_unaligned(
+        p1d_bytes
+            .get(ftr_start..)
+            .ok_or_else(|| anyhow::anyhow!(".p1d footer out of bounds"))?,
+    );
     ftr.header_crc32c = new_hdr_crc;
     p1d_bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&ftr));
-    ftr.footer_crc32c = crc32c::crc32c(&p1d_bytes[ftr_start..ftr_start + 44]);
+    let ftr_crc_end = ftr_start
+        .checked_add(44)
+        .ok_or_else(|| anyhow::anyhow!(".p1d footer CRC range overflow"))?;
+    ftr.footer_crc32c = crc32c::crc32c(
+        p1d_bytes
+            .get(ftr_start..ftr_crc_end)
+            .ok_or_else(|| anyhow::anyhow!(".p1d footer CRC slice out of bounds"))?,
+    );
     p1d_bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&ftr));
     std::fs::write(&p1d_path, &p1d_bytes)?;
 
     let mut pack_bytes = std::fs::read(&p1d_pack_path)?;
-    let mut pack_hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(&pack_bytes[..64]);
+    let pack_hdr_slice = pack_bytes
+        .get(..64)
+        .ok_or_else(|| anyhow::anyhow!(".pvpack smaller than RawPvpackHeader"))?;
+    let mut pack_hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(pack_hdr_slice);
     pack_hdr.header_crc32c = new_hdr_crc;
     pack_hdr.pack_header_crc32c = compute_pvpack_header_crc32c(&pack_hdr);
     pack_bytes[..64].copy_from_slice(bytemuck::bytes_of(&pack_hdr));
 
-    let pack_ftr_start = pack_bytes.len() - 64;
-    let mut pack_ftr: RawPvpackFooter = bytemuck::pod_read_unaligned(&pack_bytes[pack_ftr_start..]);
+    let pack_ftr_start = pack_bytes
+        .len()
+        .checked_sub(64)
+        .ok_or_else(|| anyhow::anyhow!(".pvpack smaller than RawPvpackFooter"))?;
+    let mut pack_ftr: RawPvpackFooter = bytemuck::pod_read_unaligned(
+        pack_bytes
+            .get(pack_ftr_start..)
+            .ok_or_else(|| anyhow::anyhow!(".pvpack footer out of bounds"))?,
+    );
     pack_ftr.header_crc32c = new_hdr_crc;
     pack_ftr.footer_crc32c = compute_pvpack_footer_crc32c(&pack_ftr);
     pack_bytes[pack_ftr_start..].copy_from_slice(bytemuck::bytes_of(&pack_ftr));
     std::fs::write(&p1d_pack_path, &pack_bytes)?;
 
     let mut p3d_bytes = std::fs::read(p3d_path)?;
-    let mut sidecar: SidecarHeader = bytemuck::pod_read_unaligned(&p3d_bytes[..64]);
+    let sidecar_slice = p3d_bytes
+        .get(..64)
+        .ok_or_else(|| anyhow::anyhow!(".p3d smaller than SidecarHeader"))?;
+    let mut sidecar: SidecarHeader = bytemuck::pod_read_unaligned(sidecar_slice);
     sidecar.parent_p1d_crc32c = new_hdr_crc;
     sidecar.header_crc32c = compute_sidecar_header_crc32c(&sidecar);
     p3d_bytes[..64].copy_from_slice(bytemuck::bytes_of(&sidecar));
