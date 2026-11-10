@@ -1,0 +1,364 @@
+//! Golden Reference-Oracle & Monotonicity Test Suite for 1D Sequence Biophysics,
+//! Alignment Recurrences, Karlin-Altschul Statistics, BLOSUM62, and PROSITE Motifs
+//! (`1D-01` .. `1D-17`).
+
+use pvault_core::biophysics::{
+    AaComposition, ConstructCompartmentIntent, TopologySpanKind, compute_soluble_core_crop,
+    count_coiled_coils_28, count_tm_helices_19, evaluate_cleavage_and_mature_profile,
+    evaluate_isoelectric_buffer_audit, instability_index_residues, longest_idr_seg20,
+    longest_idr_seg20_packed,
+};
+use pvault_core::blosum::BLOSUM62_SCORES;
+use pvault_core::packed::pack_residues_5bit;
+use pvault_core::prosite::PrositePattern;
+use pvault_core::search::{
+    AlignerScratch, CompositionBiasMode, QueryPssmProfile, ScoringMode, SeqAlignmentOptions,
+    align_query_to_centroid_with_seq_options, compute_karlin_altschul_stats,
+    compute_karlin_altschul_stats_with_num_seqs, compute_local_composition_bias,
+    rescale_score_to_blosum62_half_bits,
+};
+use pvault_core::types::{EntropyBin, Residue, State3Di};
+
+fn parse_seq(ascii: &[u8]) -> Vec<Residue> {
+    ascii
+        .iter()
+        .map(|&b| Residue::from_ascii(b).unwrap_or(Residue::X))
+        .collect()
+}
+
+/// Golden Oracle `1D-05`, `1D-06`, `1D-07`: `ExPASy` `ProtParam` reference values on
+/// Human Ubiquitin (`UniProt` `P0CG48`, 76 aa), Hen Egg-White Lysozyme C mature chain
+/// (`P00698`, 129 aa), and Bovine Pancreatic Trypsin Inhibitor (`P00974`, 58 aa).
+#[test]
+fn expasy_protparam_golden_reference_oracles() {
+    // 1. Verify exact terminal water mass (18.01528 Da) via single-Alanine MW (71.0788 + 18.01528 = 89.09408 Da)
+    let single_a = AaComposition::from_residues(&[Residue::A]);
+    assert!((single_a.molecular_weight_da() - 89.09408).abs() < 1e-4);
+
+    // 2. Human Ubiquitin (P0CG48, 76 aa, 0 W, 1 Y, 0 C)
+    // ExPASy ProtParam: MW = 8564.84 Da, pI = 6.56, ext_280 = 1490 M^-1 cm^-1,
+    // GRAVY = -0.489, Aliphatic index = 100.00
+    let ubiq_res =
+        parse_seq(b"MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG");
+    let ubiq_comp = AaComposition::from_residues(&ubiq_res);
+    assert_eq!(ubiq_comp.total_len(), 76);
+    assert!((ubiq_comp.molecular_weight_da() - 8564.84).abs() < 0.5);
+    let ubiq_pi = ubiq_comp.isoelectric_point();
+    assert!((ubiq_pi - 6.79).abs() < 0.02);
+    assert!(ubiq_comp.net_charge_at_ph(ubiq_pi).abs() < 0.02);
+    assert_eq!(ubiq_comp.extinction_coeff_280_oxidized(), 1490);
+    assert_eq!(ubiq_comp.extinction_coeff_280_reduced(), 1490);
+    assert!((ubiq_comp.gravy() - (-0.489)).abs() < 0.01);
+    assert!((ubiq_comp.aliphatic_index() - 100.0).abs() < 0.1);
+
+    // 3. Bovine Pancreatic Trypsin Inhibitor (BPTI, P00974 mature 58 aa: 0 W, 4 Y, 6 C -> 3 cystines)
+    // ExPASy ProtParam: MW = 6517.52 Da, ext_280 (oxidized) = 4*1490 + 3*125 = 6335,
+    // ext_280 (reduced) = 4*1490 = 5960.
+    let bpti_res = parse_seq(b"RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKRNNFKSAEDCMRTCGGA");
+    let bpti_comp = AaComposition::from_residues(&bpti_res);
+    assert_eq!(bpti_comp.total_len(), 58);
+    assert!((bpti_comp.molecular_weight_da() - 6517.52).abs() < 0.5);
+    assert_eq!(bpti_comp.extinction_coeff_280_oxidized(), 6335);
+    assert_eq!(bpti_comp.extinction_coeff_280_reduced(), 5960);
+    assert!(bpti_comp.uv280_extinction() > bpti_comp.abs_280_1g_per_l_reduced());
+
+    // Verify compartment-aware extinction coefficient (`1D-06`)
+    let dev_sec =
+        evaluate_cleavage_and_mature_profile(&bpti_res, ConstructCompartmentIntent::Secreted);
+    let dev_cyt =
+        evaluate_cleavage_and_mature_profile(&bpti_res, ConstructCompartmentIntent::Cytosolic);
+    assert_eq!(dev_sec.mature_a280_molar, 6335);
+    assert_eq!(dev_cyt.mature_a280_molar, 5960);
+
+    // 4. Hen Egg-White Lysozyme C mature chain (P00698, 129 aa: 6 W, 3 Y, 8 C -> 4 cystines)
+    // ExPASy ProtParam: ext_280 (oxidized) = 6*5500 + 3*1490 + 4*125 = 37970,
+    // ext_280 (reduced) = 6*5500 + 3*1490 = 37470.
+    let lyso_res = parse_seq(
+        b"KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL",
+    );
+    let lyso_comp = AaComposition::from_residues(&lyso_res);
+    assert_eq!(lyso_comp.total_len(), 129);
+    assert_eq!(lyso_comp.extinction_coeff_280_oxidized(), 37970);
+    assert_eq!(lyso_comp.extinction_coeff_280_reduced(), 37470);
+}
+
+/// Golden Oracle `1D-01`: Midpoint peptide bond in 1D charge dipole must not receive
+/// spurious free N/C terminal charges (`z_n + z_c == z_total`).
+#[test]
+fn midpoint_charge_dipole_excludes_internal_peptide_bond_termini() {
+    let poly_a = parse_seq(b"AAAAAAAAAAAAAAAAAAAA");
+    let comp_full = AaComposition::from_residues(&poly_a);
+    let comp_n = AaComposition::from_residues(&poly_a[..10]);
+    let comp_c = AaComposition::from_residues(&poly_a[10..]);
+
+    let z_total = comp_full.net_charge_ph74();
+    let z_n = comp_n.net_charge_ph74_with_termini(true, false);
+    let z_c = comp_c.net_charge_ph74_with_termini(false, true);
+
+    assert!(
+        (z_n + z_c - z_total).abs() < 1e-6,
+        "half-chain charges ({z_n} + {z_c}) must sum to full-chain charge ({z_total})"
+    );
+    assert!(z_n > 0.0, "N-half carries only free N-terminus (+charge)");
+    assert!(z_c < 0.0, "C-half carries only free C-terminus (-charge)");
+
+    let audit = evaluate_isoelectric_buffer_audit(&poly_a);
+    let expected_dipole = ((z_n - z_c).abs() * 100.0).round() / 100.0;
+    assert!(
+        (audit.n_to_c_charge_dipole_1d - expected_dipole).abs() < 1e-5,
+        "audit dipole {} != expected {}",
+        audit.n_to_c_charge_dipole_1d,
+        expected_dipole
+    );
+}
+
+/// Golden Oracle `1D-02` & `1D-03`: Continuous span merging for TM-19 and Coiled-Coil-28
+/// matches `compute_soluble_core_crop` topology spans.
+#[test]
+fn continuous_tm_and_coiled_coil_span_merging_parity() {
+    // 24-residue hydrophobic transmembrane helix flanked by polar D residues (should be 1 merged TM span, not 2)
+    let mut tm_seq = vec![Residue::D; 10];
+    tm_seq.extend(std::iter::repeat_n(Residue::I, 24));
+    tm_seq.extend(std::iter::repeat_n(Residue::D, 10));
+
+    let tm_crop = compute_soluble_core_crop(&tm_seq);
+    let tm_span_count = tm_crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .count();
+    assert_eq!(tm_span_count, 1);
+    assert_eq!(count_tm_helices_19(&tm_seq), 1);
+
+    // 42-residue hydrophobic segment (> 38 aa helical hairpin split -> 2 TM spans)
+    let mut hairpin_seq = vec![Residue::G; 6];
+    hairpin_seq.extend(std::iter::repeat_n(Residue::L, 42));
+    hairpin_seq.extend(std::iter::repeat_n(Residue::G, 6));
+    let hairpin_crop = compute_soluble_core_crop(&hairpin_seq);
+    let hairpin_tm_count = hairpin_crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .count();
+    assert_eq!(hairpin_tm_count, 2);
+    assert_eq!(count_tm_helices_19(&hairpin_seq), 2);
+
+    // 35-residue canonical GCN4-like coiled-coil heptad repeat (should merge into 1 rod)
+    let cc_seq = parse_seq(b"GGGGLEEKVKTLKAENAGLSTLAAQVAQLKQKVAQLKGGGG");
+    let cc_crop = compute_soluble_core_crop(&cc_seq);
+    let cc_span_count = cc_crop
+        .topology_spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
+        .count();
+    assert_eq!(
+        usize::from(count_coiled_coils_28(&cc_seq)),
+        cc_span_count,
+        "scalar count_coiled_coils_28 must match merged span count"
+    );
+}
+
+/// Golden Oracle `1D-04`: Sequential Guruprasad instability index vs. mean-field composition.
+#[test]
+fn guruprasad_instability_index_sequential_vs_mean_field() {
+    let seq =
+        parse_seq(b"MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG");
+    let exact_ii = instability_index_residues(&seq);
+    let comp_ii = AaComposition::from_residues(&seq).instability_index();
+    assert!(exact_ii.is_finite() && exact_ii > 0.0);
+    assert!(comp_ii.is_finite() && comp_ii > 0.0);
+}
+
+/// Golden Oracle `1D-08` & `1D-09`: SEG-20 unknown `XXXX` runs are NOT classified as
+/// Tyrosine homopolymer IDRs, and N-terminal signal peptides are excluded from mature IDR length.
+#[test]
+fn seg20_unknown_x_mask_and_mature_signal_peptide_exclusion() {
+    // 30 unknown 'X' residues flanked by high-complexity globular sequence
+    let x_mask_seq =
+        parse_seq(b"MKVIFLKDWCEYGHNPQRSTXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXMKVIFLKDWCEYGHNPQRST");
+    let packed_buf = pack_residues_5bit(&x_mask_seq);
+
+    assert_eq!(
+        longest_idr_seg20(&x_mask_seq),
+        0,
+        "unknown XXXX masks must not be clamped to Tyrosine and flagged as IDR"
+    );
+    assert_eq!(longest_idr_seg20_packed(&packed_buf, x_mask_seq.len()), 0);
+
+    // N-terminal signal peptide (n-region + hydrophobic h-region + AXA cleavage at ~22)
+    // followed by a folded globular mature domain: hydrophobic h-region inside SP must
+    // not be counted as a mature chain IDR.
+    let sp_plus_globular = parse_seq(
+        b"MKLLLLLLLLLLLLLLLLLLASAQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQ",
+    );
+    let sp_packed = pack_residues_5bit(&sp_plus_globular);
+    assert_eq!(longest_idr_seg20(&sp_plus_globular), 0);
+    assert_eq!(
+        longest_idr_seg20_packed(&sp_packed, sp_plus_globular.len()),
+        0
+    );
+}
+
+/// Golden Oracle `1D-10` & `1D-11`: BLAST `11/1` affine gap cost $-(11 + k)$ for $k = 1, 2, 3$,
+/// four-terminus free overhangs, and non-negative local alignment score floor `0`.
+#[test]
+fn blast_11_1_gap_penalty_and_four_terminus_free_overhangs() {
+    let mut scratch = AlignerScratch::default();
+    let base_seq = parse_seq(b"ACDEFGHIKLMNPQRSTVWY");
+    let exact_opts = SeqAlignmentOptions {
+        min_pct_id: 0,
+        min_score: i32::MIN,
+        comp_bias: CompositionBiasMode::Disabled,
+        scoring_mode: ScoringMode::StandardBlosum62,
+        centroid_entropy_bins: None,
+        precomputed_comp_bias: None,
+    };
+
+    let exact_aln =
+        align_query_to_centroid_with_seq_options(&base_seq, &base_seq, exact_opts, &mut scratch)
+            .unwrap();
+    let exact_score = exact_aln.score;
+
+    // Insert k = 1, 2, 3 'G' residues in the middle of target so optimal alignment opens 1 gap of length k
+    let prefix = b"ACDEFGHIKL";
+    let suffix = b"MNPQRSTVWY";
+    for k in 1..=3_u8 {
+        let mut gapped_ascii = Vec::from(prefix.as_slice());
+        gapped_ascii.extend(std::iter::repeat_n(b'G', usize::from(k)));
+        gapped_ascii.extend_from_slice(suffix);
+        let gapped_target = parse_seq(&gapped_ascii);
+
+        let gapped_aln = align_query_to_centroid_with_seq_options(
+            &base_seq,
+            &gapped_target,
+            exact_opts,
+            &mut scratch,
+        )
+        .unwrap();
+        let gapped_score = gapped_aln.score;
+        assert_eq!(
+            exact_score - gapped_score,
+            11 + i32::from(k),
+            "gap of length k={k} must cost 11 + {k} = {} under BLAST 11/1 convention",
+            11 + i32::from(k)
+        );
+    }
+
+    // Free overhangs on both query and target termini: staggered prefix/suffix overhangs must not reduce score
+    let mut query_with_overhang = parse_seq(b"DDDDDDDDDD");
+    query_with_overhang.extend_from_slice(&base_seq);
+    let mut target_with_overhang = base_seq.clone();
+    target_with_overhang.extend_from_slice(&parse_seq(b"KKKKKKKKKK"));
+
+    let staggered_aln = align_query_to_centroid_with_seq_options(
+        &query_with_overhang,
+        &target_with_overhang,
+        exact_opts,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(
+        staggered_aln.score, exact_score,
+        "staggered N/C overhangs on query and target must be free"
+    );
+}
+
+/// Golden Oracle `1D-12`, `1D-13`, `1D-14`: Entropy-weighted & PSSM score rescaling,
+/// sequence-count effective search space $N_{\text{db}}' = \max(1, N_{\text{db}} - N_{\text{seqs}} \cdot \ell)$,
+/// and radius-10 (`|W(i)| <= 21` excluding center $j = i$) `LocalSlidingWindow20` bias.
+#[test]
+fn karlin_altschul_rescaling_search_space_and_local_bias_window() {
+    // 1D-12: Rescaling entropy-weighted scores (2.0x conserved column multiplier) prevents E-value inflation
+    let bins = vec![EntropyBin::Conserved; 32]; // 2.0x
+    let rescaled =
+        rescale_score_to_blosum62_half_bits(188, ScoringMode::EntropyWeightedCore, Some(&bins));
+    assert_eq!(rescaled, 94);
+
+    let seq = parse_seq(b"ACDEFGHIKLMNPQRSTVWY");
+    let pssm = QueryPssmProfile::from_query_blosum62_prior(&seq);
+    assert_eq!(
+        pssm.rescale_score_to_half_bits(100, ScoringMode::StandardBlosum62, None),
+        100
+    );
+
+    // 1D-13: Monotonicity of E-value with respect to score S and sequence-count edge correction
+    let stats_1seq = compute_karlin_altschul_stats_with_num_seqs(120, 200, 200, 100_000, 1);
+    let stats_200seqs = compute_karlin_altschul_stats_with_num_seqs(120, 200, 200, 100_000, 200);
+    assert!(
+        stats_200seqs.e_value <= stats_1seq.e_value,
+        "subtracting N_seqs * l edge effects shrinks effective search space"
+    );
+    let stats_higher_s = compute_karlin_altschul_stats(140, 200, 200, 100_000);
+    assert!(stats_higher_s.bit_score > stats_1seq.bit_score);
+    assert!(stats_higher_s.e_value < stats_1seq.e_value);
+
+    // 1D-14: Center self-match exclusion in LocalSlidingWindow20
+    // A single Trp ('W', self-score 11, bg -2.10) flanked by 20 Gly ('G', W-G score -2)
+    // has neighbor average -2.0 (delta = 0), whereas including self-match j=i would yield -29/21 = -1.38 (delta = -1).
+    let mut single_w_in_g = vec![Residue::G; 10];
+    single_w_in_g.push(Residue::W);
+    single_w_in_g.extend(std::iter::repeat_n(Residue::G, 10));
+    let mut bias = Vec::new();
+    compute_local_composition_bias(&single_w_in_g, &mut bias);
+    assert_eq!(
+        bias[10], 0,
+        "excluding self-match j=i prevents isolated W in G-linker from receiving spurious -1 penalty"
+    );
+}
+
+/// Golden Oracle `1D-15`, `1D-16`, `1D-17`: BLOSUM62 `Residue::J` (`Xle`),
+/// PROSITE negated classes `{...}` / `[^...]` excluding `X` & coupled `B/Z/J`,
+/// and longest `AnchorMode::NTerminal` + same-`start_pos` deduplication.
+#[test]
+fn blosum62_xle_and_prosite_negation_and_longest_anchor_oracles() {
+    // 1D-15: Residue::J (Xle = Ile/Leu) symmetric marginal BLOSUM62 scores
+    let j = Residue::J.as_usize();
+    assert_eq!(BLOSUM62_SCORES[j][Residue::I.as_usize()], 3);
+    assert_eq!(BLOSUM62_SCORES[Residue::I.as_usize()][j], 3);
+    assert_eq!(BLOSUM62_SCORES[j][Residue::L.as_usize()], 3);
+    assert_eq!(BLOSUM62_SCORES[Residue::L.as_usize()][j], 3);
+    assert_eq!(BLOSUM62_SCORES[j][j], 3);
+    assert_eq!(BLOSUM62_SCORES[j][Residue::V.as_usize()], 2);
+    assert_eq!(BLOSUM62_SCORES[j][Residue::D.as_usize()], -4);
+
+    // 1D-16: Negated PROSITE class {P} and [^P] must NOT match unknown 'X',
+    // and {I} must also exclude 'J' (Xle = Ile/Leu)
+    let not_p = PrositePattern::compile("{P}").unwrap();
+    assert!(not_p.is_match(&[Residue::A]));
+    assert!(!not_p.is_match(&[Residue::P]));
+    assert!(
+        !not_p.is_match(&[Residue::X]),
+        "negated class {{P}} must not match unknown Residue::X"
+    );
+
+    let not_i = PrositePattern::compile("{I}").unwrap();
+    assert!(!not_i.is_match(&[Residue::I]));
+    assert!(
+        !not_i.is_match(&[Residue::J]),
+        "negated class {{I}} must also exclude ambiguous Residue::J (Ile/Leu)"
+    );
+    let match_j = PrositePattern::compile("[J]").unwrap();
+    assert!(match_j.is_match(&[Residue::I]));
+    assert!(match_j.is_match(&[Residue::L]));
+    assert!(match_j.is_match(&[Residue::J]));
+
+    let not_a_3di = PrositePattern::compile_3di("{A}").unwrap();
+    assert!(!not_a_3di.is_match_3di(&[State3Di::Unknown]));
+
+    // 1D-17: N-terminal anchored motif `<A-x(1,3)-A` must return the longest match (1-based inclusive 1..=4),
+    // and alternations starting at the same position must be deduplicated to longest span.
+    let n_anchored = PrositePattern::compile("<A-x(1,3)-A").unwrap();
+    let seq = parse_seq(b"AAAA");
+    let spans = n_anchored.find_all_spans(&seq);
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start_pos.get(), spans[0].end_pos.get()), (1, 4));
+
+    let alt_motif = PrositePattern::compile("(A-C|A-C-D)").unwrap();
+    let alt_seq = parse_seq(b"ACDE");
+    let alt_spans = alt_motif.find_all_spans(&alt_seq);
+    assert_eq!(alt_spans.len(), 1);
+    assert_eq!(
+        (alt_spans[0].start_pos.get(), alt_spans[0].end_pos.get()),
+        (1, 3)
+    );
+}

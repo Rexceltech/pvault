@@ -323,16 +323,20 @@ impl PrositeBranch {
             TerminalAnchorSpec::NTerminal => {
                 let win_len = seq.len().min(self.fwd.len);
                 let mut state = !0u64;
+                let mut best_end: Option<usize> = None;
                 for (end_idx, &res) in seq[..win_len].iter().enumerate() {
                     state = self
                         .fwd
                         .step_with_entry(state, res.as_usize(), end_idx == 0);
                     if (state & self.fwd.accept_bit) == 0 {
-                        push_span_1based(spans, 0, end_idx);
+                        best_end = Some(end_idx);
                     }
                     if state == !0u64 {
                         break;
                     }
+                }
+                if let Some(end_idx) = best_end {
+                    push_span_1based(spans, 0, end_idx);
                 }
             }
             TerminalAnchorSpec::CTerminal => {
@@ -1546,9 +1550,15 @@ impl PrositePattern {
         for branch in &self.branches {
             branch.append_spans(seq, &mut spans);
         }
-        if self.branches.len() > 1 && spans.len() > 1 {
-            spans.sort_unstable_by_key(|s| (s.end_pos, s.start_pos));
-            spans.dedup_by_key(|s| s.end_pos);
+        if spans.len() > 1 {
+            // For overlapping variable-length matches sharing the same `start_pos`, keep the longest (`max end_pos`).
+            spans.sort_unstable_by_key(|s| (s.start_pos, core::cmp::Reverse(s.end_pos)));
+            spans.dedup_by_key(|s| s.start_pos);
+            if self.branches.len() > 1 && spans.len() > 1 {
+                spans.sort_unstable_by_key(|s| (s.end_pos, s.start_pos));
+                spans.dedup_by_key(|s| s.end_pos);
+            }
+            spans.sort_unstable_by_key(|s| (s.start_pos, s.end_pos));
         }
         spans
     }

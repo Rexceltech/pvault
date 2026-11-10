@@ -1,7 +1,7 @@
 //! Karlin-Altschul Statistical Significance & Compositional Bias (`pvault_core::search::stats`).
 
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
-use crate::types::Residue;
+use crate::types::{EntropyBin, Residue};
 
 const fn compute_blosum62_bg_expected_scores() -> [f32; 20] {
     let mut out = [0.0f32; 20];
@@ -147,19 +147,60 @@ pub struct KarlinAltschulStats {
     pub e_value: f64,
 }
 
+/// Rescales an alignment score back to standard BLOSUM62 half-bit scale when
+/// [`ScoringMode::EntropyWeightedCore`] is active so Karlin-Altschul $E$-values and bit-scores
+/// are not artificially inflated by $1.5\times\text{–}2.0\times$ column multipliers (`1D-12`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Alignment scores and centroid column lengths are bounded well within f64/i32 precision"
+)]
+pub fn rescale_score_to_blosum62_half_bits(
+    raw_score: i32,
+    scoring_mode: ScoringMode,
+    centroid_entropy_bins: Option<&[EntropyBin]>,
+) -> i32 {
+    if raw_score <= 0 || scoring_mode != ScoringMode::EntropyWeightedCore {
+        return raw_score.max(0);
+    }
+    let Some(bins) = centroid_entropy_bins else {
+        return raw_score;
+    };
+    if bins.is_empty() {
+        return raw_score;
+    }
+    let mut half_unit_sum = 0u64;
+    for &b in bins {
+        half_unit_sum += match b {
+            EntropyBin::Conserved => 4,
+            EntropyBin::Low => 3,
+            EntropyBin::Medium | EntropyBin::High => 2,
+        };
+    }
+    let base_sum = (bins.len() as u64) * 2;
+    if half_unit_sum <= base_sum {
+        return raw_score;
+    }
+    (((f64::from(raw_score) * (base_sum as f64)) / (half_unit_sum as f64)).round() as i32).max(1)
+}
+
 /// Computes Karlin-Altschul `bit_score` and length-corrected `e_value` using gapped BLOSUM62 (`-11/-1`)
-/// parameters ($\lambda = 0.267, K = 0.041, H = 0.140$).
+/// parameters ($\lambda = 0.267, K = 0.041, H = 0.140$) and explicit database sequence count $N_{\text{seqs}}$
+/// so $N_{\text{db}}' = \max(1.0, N_{\text{db}} - N_{\text{seqs}} \cdot \ell)$ (`1D-13`).
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "bit_score is a non-negative log2 score bounded well within f32 finite range"
 )]
-pub fn compute_karlin_altschul_stats(
+pub fn compute_karlin_altschul_stats_with_num_seqs(
     raw_score: i32,
     query_len: u16,
     target_len: u16,
     db_total_residues: u64,
+    db_num_seqs: u64,
 ) -> KarlinAltschulStats {
     const LAMBDA: f64 = 0.267;
     const K: f64 = 0.041;
@@ -169,15 +210,22 @@ pub fn compute_karlin_altschul_stats(
     let n = f64::from(target_len.max(1));
     #[expect(
         clippy::cast_precision_loss,
-        reason = "db_total_residues is used as a continuous statistical search space size in Karlin-Altschul E-value calculation"
+        reason = "db_total_residues and db_num_seqs are continuous statistical search space sizes in Karlin-Altschul E-value calculation"
     )]
-    let n_db = (db_total_residues as f64).max(n);
+    let (n_db, n_seqs_raw) = (
+        (db_total_residues as f64).max(n),
+        if db_num_seqs == 0 {
+            (db_total_residues as f64).max(n) / n.max(1.0)
+        } else {
+            db_num_seqs as f64
+        },
+    );
 
     let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
     let edge_l = ((K * m * n).ln() / H).clamp(0.0, max_edge);
     let m_eff = (m - edge_l).max(1.0);
-    let n_eff = (n - edge_l).max(1.0);
-    let n_db_eff = (n_db * (n_eff / n)).max(1.0);
+    let n_seqs = n_seqs_raw.min(n_db / n.max(1.0)).max(1.0);
+    let n_db_eff = (n_db - n_seqs * edge_l).max(1.0);
 
     let clamped_raw = f64::from(raw_score.max(0));
     let bit_score_f64 = ((LAMBDA * clamped_raw - K.ln()) / core::f64::consts::LN_2).max(0.0);
@@ -191,23 +239,40 @@ pub fn compute_karlin_altschul_stats(
     }
 }
 
+/// Computes Karlin-Altschul `bit_score` and length-corrected `e_value` using gapped BLOSUM62 (`-11/-1`)
+/// parameters ($\lambda = 0.267, K = 0.041, H = 0.140$).
+#[inline]
+#[must_use]
+pub fn compute_karlin_altschul_stats(
+    raw_score: i32,
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+) -> KarlinAltschulStats {
+    compute_karlin_altschul_stats_with_num_seqs(
+        raw_score,
+        query_len,
+        target_len,
+        db_total_residues,
+        0,
+    )
+}
+
 /// Computes the smallest integer alignment score `raw_score >= 1` whose Karlin-Altschul
-/// E-value (`compute_karlin_altschul_stats(raw_score, query_len, target_len, db_total_residues).e_value`)
-/// is `<= max_e_value` (`INV-DP-SCORE-GATE-1`).
-///
-/// Guaranteed to agree bit-for-bit with [`compute_karlin_altschul_stats`]: any `score < result`
-/// either is `< 1` or produces `e_value > max_e_value`.
+/// E-value (`compute_karlin_altschul_stats_with_num_seqs(raw_score, query_len, target_len, db_total_residues, db_num_seqs).e_value`)
+/// is `<= max_e_value` (`INV-DP-SCORE-GATE-1`, `1D-13`).
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    reason = "Analytic Karlin-Altschul inverse is clamped to [1, 100_000] and verified directly against compute_karlin_altschul_stats"
+    reason = "Analytic Karlin-Altschul inverse is clamped to [1, 100_000] and verified directly against compute_karlin_altschul_stats_with_num_seqs"
 )]
-pub fn min_raw_score_for_e_value(
+pub fn min_raw_score_for_e_value_with_num_seqs(
     query_len: u16,
     target_len: u16,
     db_total_residues: u64,
+    db_num_seqs: u64,
     max_e_value: f64,
 ) -> i32 {
     const LAMBDA: f64 = 0.267;
@@ -217,7 +282,14 @@ pub fn min_raw_score_for_e_value(
     if max_e_value <= 0.0 || max_e_value.is_nan() {
         return i32::MAX;
     }
-    if compute_karlin_altschul_stats(1, query_len, target_len, db_total_residues).e_value
+    if compute_karlin_altschul_stats_with_num_seqs(
+        1,
+        query_len,
+        target_len,
+        db_total_residues,
+        db_num_seqs,
+    )
+    .e_value
         <= max_e_value
     {
         return 1;
@@ -229,8 +301,13 @@ pub fn min_raw_score_for_e_value(
     let max_edge = (m - 1.0).min(n - 1.0).max(0.0);
     let edge_l = ((K * m * n).ln() / H).clamp(0.0, max_edge);
     let m_eff = (m - edge_l).max(1.0);
-    let n_eff = (n - edge_l).max(1.0);
-    let n_db_eff = (n_db * (n_eff / n)).max(1.0);
+    let n_seqs_raw = if db_num_seqs == 0 {
+        n_db / n.max(1.0)
+    } else {
+        db_num_seqs as f64
+    };
+    let n_seqs = n_seqs_raw.min(n_db / n.max(1.0)).max(1.0);
+    let n_db_eff = (n_db - n_seqs * edge_l).max(1.0);
 
     let ratio = (m_eff * n_db_eff) / max_e_value;
     if ratio <= 1.0 {
@@ -241,14 +318,27 @@ pub fn min_raw_score_for_e_value(
     let mut score = approx.clamp(1.0, 100_000.0) as i32;
 
     while score > 1
-        && compute_karlin_altschul_stats(score - 1, query_len, target_len, db_total_residues)
-            .e_value
+        && compute_karlin_altschul_stats_with_num_seqs(
+            score - 1,
+            query_len,
+            target_len,
+            db_total_residues,
+            db_num_seqs,
+        )
+        .e_value
             <= max_e_value
     {
         score -= 1;
     }
     while score < 100_000
-        && compute_karlin_altschul_stats(score, query_len, target_len, db_total_residues).e_value
+        && compute_karlin_altschul_stats_with_num_seqs(
+            score,
+            query_len,
+            target_len,
+            db_total_residues,
+            db_num_seqs,
+        )
+        .e_value
             > max_e_value
     {
         score += 1;
@@ -256,11 +346,35 @@ pub fn min_raw_score_for_e_value(
     score
 }
 
-/// Computes MMseqs2-style (Hauser et al. 2016) local sliding-window (`radius = 20`, `|W(i)| <= 41`)
-/// positional log-odds bias corrections `[-6, 0]` into `out_delta` using an $O(1)$ incremental
-/// 20-AA window histogram against Robinson & Robinson (1991) background expected scores (`0` heap allocations when capacity suffices).
+/// Computes the smallest integer alignment score `raw_score >= 1` whose Karlin-Altschul
+/// E-value (`compute_karlin_altschul_stats(raw_score, query_len, target_len, db_total_residues).e_value`)
+/// is `<= max_e_value` (`INV-DP-SCORE-GATE-1`).
+///
+/// Guaranteed to agree bit-for-bit with [`compute_karlin_altschul_stats`]: any `score < result`
+/// either is `< 1` or produces `e_value > max_e_value`.
+#[inline]
+#[must_use]
+pub fn min_raw_score_for_e_value(
+    query_len: u16,
+    target_len: u16,
+    db_total_residues: u64,
+    max_e_value: f64,
+) -> i32 {
+    min_raw_score_for_e_value_with_num_seqs(
+        query_len,
+        target_len,
+        db_total_residues,
+        0,
+        max_e_value,
+    )
+}
+
+/// Computes MMseqs2-style (Hauser et al. 2016) local sliding-window (`radius = 10`, `|W(i)| <= 21`,
+/// excluding center self-match $j = i$) positional log-odds bias corrections `[-6, 0]` into `out_delta`
+/// using an $O(1)$ incremental 20-AA window histogram against Robinson & Robinson (1991) background
+/// expected scores (`0` heap allocations when capacity suffices).
 pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) {
-    const RADIUS: usize = 20;
+    const RADIUS: usize = 10;
     out_delta.clear();
     out_delta.resize(seq.len(), 0i8);
     if seq.is_empty() {
@@ -293,23 +407,24 @@ pub fn compute_local_composition_bias(seq: &[Residue], out_delta: &mut Vec<i8>) 
         }
 
         let q_idx = seq[i].as_usize();
-        if q_idx < 20 && canon_in_win > 0 {
+        if q_idx < 20 && canon_in_win > 1 {
             let row = &BLOSUM62_SCORES[q_idx];
-            let mut win_score_sum = 0i32;
+            let mut win_score_sum = -i32::from(row[q_idx]);
             for (&cnt, &score) in counts.iter().zip(row.iter()) {
                 win_score_sum += i32::from(cnt) * i32::from(score);
             }
             #[expect(
                 clippy::cast_precision_loss,
-                reason = "win_score_sum is bounded by 41 * 11 = 451, exact in f32"
+                reason = "win_score_sum is bounded by 20 * 11 = 220, exact in f32"
             )]
-            let local_mean = (win_score_sum as f32) / f32::from(canon_in_win);
+            let local_mean = (win_score_sum as f32) / f32::from(canon_in_win - 1);
             let delta_s = (local_mean - BLOSUM62_BG_EXPECTED_SCORE[q_idx]).max(0.0);
+            let max_drop = f32::from((row[q_idx] - 1).clamp(0, 6));
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "Clamped to [0.0, 6.0] before negating and casting to i8"
+                reason = "Clamped to [0.0, max_drop] (<= 6.0) before negating and casting to i8"
             )]
-            let delta = -(delta_s.round().clamp(0.0, 6.0) as i8);
+            let delta = -(delta_s.round().clamp(0.0, max_drop) as i8);
             *slot = delta;
         }
     }

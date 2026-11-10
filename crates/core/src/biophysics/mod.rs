@@ -51,7 +51,7 @@ pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = [
     163.176,  // Y (19)
 ];
 
-pub(super) const TERMINAL_WATER_MASS_DA: f32 = 18.01524;
+pub(super) const TERMINAL_WATER_MASS_DA: f32 = 18.01528;
 pub(super) const NON_CANONICAL_RESIDUE_MASS_DA: f32 = 110.0;
 
 /// Kyte-Doolittle (1982) hydropathy index table indexed by canonical `Residue` (`0..20`, `A..=Y`).
@@ -244,30 +244,30 @@ static C_LOG2_C_LUT: LazyLock<[f32; C_LOG2_C_LUT_LEN]> = LazyLock::new(|| {
     })
 });
 
-// Standard Lehninger / IPC pKa constants:
-// N-term = 8.0, C-term = 3.1, Asp = 3.9, Glu = 4.1, His = 6.0, Cys = 8.3, Tyr = 10.1, Lys = 10.5, Arg = 12.5
-pub(super) const PKA_N_TERM: f32 = 8.0;
-pub(super) const PKA_C_TERM: f32 = 3.1;
-pub(super) const PKA_ASP: f32 = 3.9;
-pub(super) const PKA_GLU: f32 = 4.1;
-pub(super) const PKA_HIS: f32 = 6.0;
-pub(super) const PKA_CYS: f32 = 8.3;
-pub(super) const PKA_TYR: f32 = 10.1;
-pub(super) const PKA_LYS: f32 = 10.5;
-pub(super) const PKA_ARG: f32 = 12.5;
+// ExPASy ProtParam / Bjellqvist et al. (1993) pKa constants:
+// N-term = 7.50, C-term = 3.55, Asp = 4.05, Glu = 4.45, His = 5.98, Cys = 9.00, Tyr = 10.00, Lys = 10.00, Arg = 12.00
+pub(super) const PKA_N_TERM: f32 = 7.50;
+pub(super) const PKA_C_TERM: f32 = 3.55;
+pub(super) const PKA_ASP: f32 = 4.05;
+pub(super) const PKA_GLU: f32 = 4.45;
+pub(super) const PKA_HIS: f32 = 5.98;
+pub(super) const PKA_CYS: f32 = 9.00;
+pub(super) const PKA_TYR: f32 = 10.00;
+pub(super) const PKA_LYS: f32 = 10.00;
+pub(super) const PKA_ARG: f32 = 12.00;
 
 // Precomputed Henderson-Hasselbalch partial charges at physiological pH 7.4:
 // Positive group: +1 / (1 + 10^(7.4 - pKa))
 // Negative group: -1 / (1 + 10^(pKa - 7.4))
-pub const Q74_N_TERM: f32 = 0.799_287_5; // 1 / (1 + 10^(7.4 - 8.0))
-pub const Q74_C_TERM: f32 = -0.999_949_9; // -1 / (1 + 10^(3.1 - 7.4))
-pub const Q74_LYS: f32 = 0.999_206_4; // 1 / (1 + 10^(7.4 - 10.5))
-pub const Q74_ARG: f32 = 0.999_992_1; // 1 / (1 + 10^(7.4 - 12.5))
-pub const Q74_HIS: f32 = 0.038_287_58; // 1 / (1 + 10^(7.4 - 6.0))
-pub const Q74_ASP: f32 = -0.999_683_86; // -1 / (1 + 10^(3.9 - 7.4))
-pub const Q74_GLU: f32 = -0.999_498_8; // -1 / (1 + 10^(4.1 - 7.4))
-pub const Q74_CYS: f32 = -0.111_656_24; // -1 / (1 + 10^(8.3 - 7.4))
-pub const Q74_TYR: f32 = -0.001_991_299; // -1 / (1 + 10^(10.1 - 7.4))
+pub const Q74_N_TERM: f32 = 0.557_312; // 1 / (1 + 10^(7.4 - 7.50))
+pub const Q74_C_TERM: f32 = -0.999_858_86; // -1 / (1 + 10^(3.55 - 7.4))
+pub const Q74_LYS: f32 = 0.997_494_94; // 1 / (1 + 10^(7.4 - 10.00))
+pub const Q74_ARG: f32 = 0.999_974_9; // 1 / (1 + 10^(7.4 - 12.00))
+pub const Q74_HIS: f32 = 0.036_652_04; // 1 / (1 + 10^(7.4 - 5.98))
+pub const Q74_ASP: f32 = -0.999_553_4; // -1 / (1 + 10^(4.05 - 7.4))
+pub const Q74_GLU: f32 = -0.998_879_4; // -1 / (1 + 10^(4.45 - 7.4))
+pub const Q74_CYS: f32 = -0.024_502_758; // -1 / (1 + 10^(9.00 - 7.4))
+pub const Q74_TYR: f32 = -0.002_505_048; // -1 / (1 + 10^(10.00 - 7.4))
 
 /// 32-entry branchless side-chain partial charge lookup table at physiological $\text{pH } 7.4$
 /// indexed by `code & 0x1F` (`0..20` = canonical `A..=Y`, `20..32` = `0.0`).

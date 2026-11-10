@@ -308,7 +308,7 @@ fn apply_motif_class_byte(mask: &mut [bool; Residue::COUNT], b: u8, allow: bool)
     mask[r.as_usize()] = allow;
     match r {
         // In PROSITE character classes `[...]` / `{...}`, `B` (Asx) matches `D` and `N`,
-        // and `Z` (Glx) matches `E` and `Q`.
+        // `Z` (Glx) matches `E` and `Q`, and `J` (Xle) matches `I` and `L`.
         Residue::B => {
             mask[Residue::D.as_usize()] = allow;
             mask[Residue::N.as_usize()] = allow;
@@ -317,9 +317,86 @@ fn apply_motif_class_byte(mask: &mut [bool; Residue::COUNT], b: u8, allow: bool)
             mask[Residue::E.as_usize()] = allow;
             mask[Residue::Q.as_usize()] = allow;
         }
+        Residue::J => {
+            mask[Residue::I.as_usize()] = allow;
+            mask[Residue::L.as_usize()] = allow;
+        }
         _ => {}
     }
     true
+}
+
+#[inline]
+fn finalize_negated_residue_mask(mask: &mut [bool; Residue::COUNT]) {
+    // Unknown `X` may represent a forbidden residue and must never match a negated class `{...}` or `[^...]`.
+    mask[Residue::X.as_usize()] = false;
+    // Ambiguous codes `B = D|N`, `Z = E|Q`, `J = I|L` must be excluded if either constituent is excluded.
+    if !mask[Residue::D.as_usize()] || !mask[Residue::N.as_usize()] {
+        mask[Residue::B.as_usize()] = false;
+    }
+    if !mask[Residue::E.as_usize()] || !mask[Residue::Q.as_usize()] {
+        mask[Residue::Z.as_usize()] = false;
+    }
+    if !mask[Residue::I.as_usize()] || !mask[Residue::L.as_usize()] {
+        mask[Residue::J.as_usize()] = false;
+    }
+}
+
+fn parse_bracket_class(s: &str, start: usize) -> anyhow::Result<([bool; Residue::COUNT], usize)> {
+    let rel_close = s[start + 1..]
+        .find(']')
+        .ok_or_else(|| anyhow::anyhow!("Unclosed '[' in motif '{s}'"))?;
+    let close_idx = start + 1 + rel_close;
+    let inner = &s[start + 1..close_idx];
+    if inner.is_empty() {
+        anyhow::bail!("Empty character class '[]' in motif '{s}'");
+    }
+    if let Some(negated) = inner.strip_prefix('^') {
+        if negated.is_empty() {
+            anyhow::bail!("Empty negated character class '[^]' in motif '{s}'");
+        }
+        let mut mask = [true; Residue::COUNT];
+        for b in negated.bytes() {
+            if !apply_motif_class_byte(&mut mask, b, false) {
+                anyhow::bail!(
+                    "Invalid residue '{}' in negated bracket '[^...]'",
+                    b as char
+                );
+            }
+        }
+        finalize_negated_residue_mask(&mut mask);
+        Ok((mask, close_idx + 1))
+    } else {
+        let mut mask = [false; Residue::COUNT];
+        for b in inner.bytes() {
+            if !apply_motif_class_byte(&mut mask, b, true) {
+                anyhow::bail!("Invalid residue '{}' in bracket '[...]'", b as char);
+            }
+        }
+        Ok((mask, close_idx + 1))
+    }
+}
+
+fn parse_brace_class(s: &str, start: usize) -> anyhow::Result<([bool; Residue::COUNT], usize)> {
+    let rel_close = s[start + 1..]
+        .find('}')
+        .ok_or_else(|| anyhow::anyhow!("Unclosed '{{' in motif '{s}'"))?;
+    let close_idx = start + 1 + rel_close;
+    let inner = &s[start + 1..close_idx];
+    if inner.is_empty() {
+        anyhow::bail!("Empty PROSITE negation '{{}}' in motif '{s}'");
+    }
+    let mut mask = [true; Residue::COUNT];
+    for b in inner.bytes() {
+        if !apply_motif_class_byte(&mut mask, b, false) {
+            anyhow::bail!(
+                "Invalid residue '{}' in PROSITE negation '{{...}}'",
+                b as char
+            );
+        }
+    }
+    finalize_negated_residue_mask(&mut mask);
+    Ok((mask, close_idx + 1))
 }
 
 pub(super) fn parse_next_motif_atom(
@@ -328,59 +405,8 @@ pub(super) fn parse_next_motif_atom(
 ) -> anyhow::Result<([bool; Residue::COUNT], usize)> {
     let bytes = s.as_bytes();
     match bytes[start] {
-        b'[' => {
-            let rel_close = s[start + 1..]
-                .find(']')
-                .ok_or_else(|| anyhow::anyhow!("Unclosed '[' in motif '{s}'"))?;
-            let close_idx = start + 1 + rel_close;
-            let inner = &s[start + 1..close_idx];
-            if inner.is_empty() {
-                anyhow::bail!("Empty character class '[]' in motif '{s}'");
-            }
-            if let Some(negated) = inner.strip_prefix('^') {
-                if negated.is_empty() {
-                    anyhow::bail!("Empty negated character class '[^]' in motif '{s}'");
-                }
-                let mut mask = [true; Residue::COUNT];
-                for b in negated.bytes() {
-                    if !apply_motif_class_byte(&mut mask, b, false) {
-                        anyhow::bail!(
-                            "Invalid residue '{}' in negated bracket '[^...]'",
-                            b as char
-                        );
-                    }
-                }
-                Ok((mask, close_idx + 1))
-            } else {
-                let mut mask = [false; Residue::COUNT];
-                for b in inner.bytes() {
-                    if !apply_motif_class_byte(&mut mask, b, true) {
-                        anyhow::bail!("Invalid residue '{}' in bracket '[...]'", b as char);
-                    }
-                }
-                Ok((mask, close_idx + 1))
-            }
-        }
-        b'{' => {
-            let rel_close = s[start + 1..]
-                .find('}')
-                .ok_or_else(|| anyhow::anyhow!("Unclosed '{{' in motif '{s}'"))?;
-            let close_idx = start + 1 + rel_close;
-            let inner = &s[start + 1..close_idx];
-            if inner.is_empty() {
-                anyhow::bail!("Empty PROSITE negation '{{}}' in motif '{s}'");
-            }
-            let mut mask = [true; Residue::COUNT];
-            for b in inner.bytes() {
-                if !apply_motif_class_byte(&mut mask, b, false) {
-                    anyhow::bail!(
-                        "Invalid residue '{}' in PROSITE negation '{{...}}'",
-                        b as char
-                    );
-                }
-            }
-            Ok((mask, close_idx + 1))
-        }
+        b'[' => parse_bracket_class(s, start),
+        b'{' => parse_brace_class(s, start),
         b'.' | b'x' | b'X' => Ok(([true; Residue::COUNT], start + 1)),
         b'^' | b'$' | b'<' | b'>' => {
             anyhow::bail!(
@@ -395,9 +421,9 @@ pub(super) fn parse_next_motif_atom(
             )
         }
         b => {
-            let r = Residue::from_ascii(b).ok_or_else(|| {
-                anyhow::anyhow!("Invalid residue '{}' in motif pattern '{s}'", b as char)
-            })?;
+            let Some(r) = Residue::from_ascii(b) else {
+                anyhow::bail!("Invalid residue '{}' in motif pattern '{s}'", b as char);
+            };
             let mut mask = [false; Residue::COUNT];
             mask[r.as_usize()] = true;
             Ok((mask, start + 1))
@@ -860,6 +886,7 @@ pub(super) fn parse_3di_class(base: &str) -> anyhow::Result<[bool; State3Di::COU
             anyhow::bail!("Empty 3Di negation '{{}}' in motif_3di pattern");
         }
         let mut mask = [true; State3Di::COUNT];
+        mask[State3Di::Unknown.as_usize()] = false;
         for b in inner.bytes() {
             let idx = parse_3di_symbol(b).ok_or_else(|| {
                 anyhow::anyhow!(

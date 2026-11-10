@@ -409,12 +409,14 @@ impl OverhangMode {
 
     #[inline]
     pub(super) const fn free_query_overhang(self) -> bool {
-        matches!(self, Self::FreeQueryOverhang)
+        let _ = self;
+        true
     }
 
     #[inline]
     pub(super) const fn free_target_overhang(self) -> bool {
-        matches!(self, Self::FreeTargetOverhang)
+        let _ = self;
+        true
     }
 }
 
@@ -523,7 +525,8 @@ pub(super) fn step_pass1_row_score_only_uniform(
     let f_curr = select_max_i32(simd_state.f_row[col] + f_ext_last, h_up + f_open_last);
     simd_state.f_row[col] = f_curr;
 
-    let e_curr = select_max_i32(simd_state.e_val + e_ext, simd_state.h_left + e_open);
+    let e_first = e_open + e_ext;
+    let e_curr = select_max_i32(simd_state.e_val + e_ext, simd_state.h_left + e_first);
     let diag = simd_state.prev_h_diag + sub_score;
     let v_curr = select_max_i32(diag, f_curr);
     simd_state.h_row[col] = select_max_i32(v_curr, e_curr);
@@ -563,7 +566,7 @@ pub(super) fn step_pass1_row_score_only_entropy(
         let c_aa = c_res.as_usize();
         let (sub_score, base_col_gap_open) =
             entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
-        let col_gap_open = base_col_gap_open + q_gap_delta;
+        let col_gap_open = base_col_gap_open + q_gap_delta + q.q_gap_ext;
         let e_open = if free_target_last {
             0
         } else if e_terminal_override {
@@ -626,7 +629,7 @@ pub(super) fn step_pass1_row_uniform_gaps(
         let adj_sub = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
         *slot = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == aa_idx) << 16) | 1;
     }
-    let gap_open_packed = i64::from(GAP_OPEN) << 32;
+    let gap_open_packed = i64::from(GAP_OPEN + GAP_EXTEND) << 32;
     let (e_open_packed, e_ext_packed) = if q.is_last_q {
         if q.overhang.free_target_overhang() {
             (0, 0)
@@ -721,7 +724,7 @@ pub(super) fn step_pass1_row_entropy_weighted(
         let c_aa = c_res.as_usize();
         let (adj_sub, col_gap_open) =
             entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
-        let col_gap_open_packed = i64::from(col_gap_open) << 32;
+        let col_gap_open_packed = i64::from(col_gap_open + GAP_EXTEND) << 32;
         let e_open_packed = if free_target_last {
             0
         } else if e_terminal_override {
@@ -759,7 +762,7 @@ pub(super) fn step_pass1_row_entropy_weighted(
         q.q_bias,
         bins.get(c_idx).copied(),
     );
-    let col_gap_open_packed = i64::from(col_gap_open) << 32;
+    let col_gap_open_packed = i64::from(col_gap_open + GAP_EXTEND) << 32;
     let (f_open_last, f_ext_last) = if q.overhang.free_query_overhang() {
         (0, 0)
     } else {
@@ -803,16 +806,17 @@ pub(super) fn step_trace_row_uniform_gaps(
     for (aa_idx, slot) in sub_lut.iter_mut().enumerate() {
         *slot = i32::from(q.scores_q[aa_idx]) + q_bias_i32;
     }
+    let f_first = q.q_gap_open + q.q_gap_ext;
     let (e_open, e_ext) = if q.is_last_q {
         if q.overhang.free_target_overhang() {
             (0, 0)
         } else if q.overhang.free_query_overhang() {
-            (q.q_gap_open, q.q_gap_ext)
+            (f_first, q.q_gap_ext)
         } else {
             (GAP_EXTEND, GAP_EXTEND)
         }
     } else {
-        (q.q_gap_open, q.q_gap_ext)
+        (f_first, q.q_gap_ext)
     };
 
     let mut e_val = NEG_INF;
@@ -826,7 +830,7 @@ pub(super) fn step_trace_row_uniform_gaps(
     {
         let sub_score = sub_lut[c_res.as_usize()];
         let h_up = *h_slot;
-        let f_from_m = h_up + q.q_gap_open;
+        let f_from_m = h_up + f_first;
         let f_from_f = *f_slot + q.q_gap_ext;
         let ext_f = f_from_f >= f_from_m;
         let f_curr = select_max_i32(f_from_f, f_from_m);
@@ -911,7 +915,7 @@ pub(super) fn step_trace_row_entropy_weighted(
         let c_aa = c_res.as_usize();
         let (sub_score, base_col_gap_open) =
             entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
-        let col_gap_open = base_col_gap_open + q_gap_delta;
+        let col_gap_open = base_col_gap_open + q_gap_delta + q.q_gap_ext;
         let e_open = if free_target_last {
             0
         } else if e_terminal_override {
@@ -1010,7 +1014,7 @@ pub(super) const fn entropy_adjusted_sub_and_gap(
     match bin {
         Some(EntropyBin::Conserved) => (biased * 2, GAP_OPEN - 3),
         Some(EntropyBin::Low) => (biased + (biased / 2), GAP_OPEN),
-        Some(EntropyBin::High) => (biased, -6),
+        Some(EntropyBin::High) => (biased, GAP_OPEN + 3),
         Some(EntropyBin::Medium) | None => (biased, GAP_OPEN),
     }
 }
@@ -1044,6 +1048,7 @@ pub(super) fn terminal_overhang_gap_params(
     is_last_c: bool,
     overhang: OverhangMode,
 ) -> ((i32, i32), (i32, i32)) {
+    let first_open = col_gap_open + col_gap_ext;
     let f_params = if is_last_c {
         if overhang.free_query_overhang() {
             (0, 0)
@@ -1051,18 +1056,18 @@ pub(super) fn terminal_overhang_gap_params(
             (GAP_EXTEND, GAP_EXTEND)
         }
     } else {
-        (col_gap_open, col_gap_ext)
+        (first_open, col_gap_ext)
     };
     let e_params = if is_last_q {
         if overhang.free_target_overhang() {
             (0, 0)
         } else if overhang.free_query_overhang() {
-            (col_gap_open, col_gap_ext)
+            (first_open, col_gap_ext)
         } else {
             (GAP_EXTEND, GAP_EXTEND)
         }
     } else {
-        (col_gap_open, col_gap_ext)
+        (first_open, col_gap_ext)
     };
     (f_params, e_params)
 }

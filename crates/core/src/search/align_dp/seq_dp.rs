@@ -425,7 +425,7 @@ fn align_with_trace_into_scratch_with_options(
         }
     }
 
-    let score = h_row[centroid_len];
+    let score = h_row[centroid_len].max(0);
     let cols = traceback_affine_dp(query, centroid, trace, stride);
     let delta = extract_delta(cols);
     let (pct_id_aligned, cov_query, cov_target) =

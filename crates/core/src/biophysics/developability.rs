@@ -333,11 +333,12 @@ const AFFINITY_TAG_MOTIFS: [(&str, &[Residue]); 4] = [
 ];
 
 #[inline]
-fn compute_molar_extinction_280(comp: &AaComposition) -> u32 {
-    let n_w = u32::from(comp.counts[Residue::W.as_usize()]);
-    let n_y = u32::from(comp.counts[Residue::Y.as_usize()]);
-    let n_c = u32::from(comp.counts[Residue::C.as_usize()]);
-    n_w * 5500 + n_y * 1490 + (n_c / 2) * 125
+fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartmentIntent) -> u32 {
+    if intent == ConstructCompartmentIntent::Cytosolic {
+        comp.extinction_coeff_280_reduced()
+    } else {
+        comp.extinction_coeff_280_oxidized()
+    }
 }
 
 #[inline]
@@ -562,12 +563,12 @@ pub fn evaluate_cleavage_and_mature_profile(
         expressed_mw_da: round_2dp(expressed_comp.molecular_weight_da()),
         expressed_pi: round_2dp(expressed_comp.isoelectric_point()),
         expressed_charge_ph74: round_2dp(expressed_comp.net_charge_ph74()),
-        expressed_a280_molar: compute_molar_extinction_280(&expressed_comp),
+        expressed_a280_molar: compute_molar_extinction_280(&expressed_comp, intent),
         mature_len: mature_slice.len() as u16,
         mature_mw_da: round_2dp(mature_comp.molecular_weight_da()),
         mature_pi: round_2dp(mature_comp.isoelectric_point()),
         mature_charge_ph74: round_2dp(mature_comp.net_charge_ph74()),
-        mature_a280_molar: compute_molar_extinction_280(&mature_comp),
+        mature_a280_molar: compute_molar_extinction_280(&mature_comp, intent),
         neo_n_terminus: neo_n,
         nt_pyroglutamate_risk,
         mature_n_degron: evaluate_n_degron_audit(mature_slice),
@@ -602,8 +603,10 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
         0.0
     } else {
         let mid = mature_residues.len() / 2;
-        let z_n = AaComposition::from_residues(&mature_residues[..mid]).net_charge_ph74();
-        let z_c = AaComposition::from_residues(&mature_residues[mid..]).net_charge_ph74();
+        let z_n = AaComposition::from_residues(&mature_residues[..mid])
+            .net_charge_ph74_with_termini(true, false);
+        let z_c = AaComposition::from_residues(&mature_residues[mid..])
+            .net_charge_ph74_with_termini(false, true);
         round_2dp((z_n - z_c).abs())
     };
 
@@ -795,7 +798,7 @@ pub fn mark_coiled_coil_heptad_core_mask(residues: &[Residue], mask: &mut [bool]
         for phase in 0..7 {
             let mut ad_hydro = 0usize;
             for (offset, &res) in win.iter().enumerate() {
-                let reg = (offset + 7 - phase) % 7;
+                let reg = (offset + phase) % 7;
                 if (reg == 0 || reg == 3) && is_coiled_coil_core_hydrophobic(res) {
                     ad_hydro += 1;
                 }
@@ -807,7 +810,7 @@ pub fn mark_coiled_coil_heptad_core_mask(residues: &[Residue], mask: &mut [bool]
         }
         if let Some(phase) = best_phase {
             for (offset, &res) in win.iter().enumerate() {
-                let reg = (offset + 7 - phase) % 7;
+                let reg = (offset + phase) % 7;
                 if (reg == 0 || reg == 3) && is_coiled_coil_core_hydrophobic(res) {
                     mask[start + offset] = true;
                 }
@@ -1141,8 +1144,8 @@ mod tests {
         assert!(prof.detected_tags.iter().any(|t| t.contains("His-tag")));
         assert_eq!(prof.protease_site, None);
 
-        // Now with canonical TEV P1' = Gly: M-HHHHHH-SSG-ENLYFQ|G-QACDEFGHIKLMNPQRSTVWY
-        let seq_tev = parse_seq("MHHHHHHSSGENLYFQGQACDEFGHIKLMNPQRSTVWY");
+        // Now with canonical TEV P1' = Gly: M-HHHHHH-SSG-ENLYFQ|G-QACDEFGIKLMNPQRSTVWY
+        let seq_tev = parse_seq("MHHHHHHSSGENLYFQGQACDEFGIKLMNPQRSTVWY");
         let prof_tev =
             evaluate_cleavage_and_mature_profile(&seq_tev, ConstructCompartmentIntent::Cytosolic);
         assert_eq!(prof_tev.protease_site.as_deref(), Some("TEV (ENLYFQ↓G/S)"));

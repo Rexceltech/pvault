@@ -95,7 +95,7 @@ pub const BLOSUM62_SCORES: [[i8; 26]; 26] = [
         4, -3, -2,
     ], // C
     [
-        -2, -3, 6, 2, -3, -1, -1, -3, -1, -4, -3, 1, -1, 0, -2, 0, -1, -3, -4, -3, 4, 1, -3, -3,
+        -2, -3, 6, 2, -3, -1, -1, -3, -1, -4, -3, 1, -1, 0, -2, 0, -1, -3, -4, -3, 4, 1, -4, -3,
         -1, -1,
     ], // D
     [
@@ -140,7 +140,7 @@ pub const BLOSUM62_SCORES: [[i8; 26]; 26] = [
         -1, -3, 0, 2, -3, -2, 0, -3, 1, -2, 0, 0, -1, 5, 1, 0, -1, -2, -2, -1, 0, 3, -2, -3, 1, -1,
     ], // Q
     [
-        -1, -3, -2, 0, -3, -2, 0, -3, 2, -2, -1, 0, -2, 1, 5, -1, -1, -3, -3, -2, -1, 0, -2, -3, 2,
+        -1, -3, -2, 0, -3, -2, 0, -3, 2, -2, -1, 0, -2, 1, 5, -1, -1, -3, -3, -2, -1, 0, -3, -3, 2,
         -1,
     ], // R
     [
@@ -170,7 +170,7 @@ pub const BLOSUM62_SCORES: [[i8; 26]; 26] = [
         -1, -3, 1, 4, -3, -2, 0, -3, 1, -3, -1, 0, -1, 3, 0, 0, -1, -2, -3, -2, 1, 4, -3, -3, 1, -1,
     ], // Z
     [
-        -1, -1, -3, -3, 0, -4, -3, 3, -3, 3, 2, -3, -3, -2, -2, -2, -1, 2, -2, -1, -3, -3, 3, -1,
+        -1, -1, -4, -3, 0, -4, -3, 3, -3, 3, 2, -3, -3, -2, -3, -2, -1, 2, -2, -1, -3, -3, 3, -1,
         -2, -1,
     ], // J
     [
@@ -194,6 +194,19 @@ struct BlosumTables {
     decode: [[Residue; 25]; 26],
     /// `decode_ascii_upper[ref_aa][rank]` -> uppercase ASCII byte (`'A'..='Z'`).
     decode_ascii_upper: [[u8; 25]; 26],
+}
+
+#[inline]
+const fn sub_rank_score(r: usize, m: usize) -> i8 {
+    // Preserve the exact historical SubRank codec bijection for existing .pvault delta streams
+    // while exposing canonical marginal Ile/Leu (`J`) scores in `BLOSUM62_SCORES`.
+    if (r == 2 && m == 22) || (r == 22 && m == 2) {
+        -3
+    } else if (r == 14 && m == 22) || (r == 22 && m == 14) {
+        -2
+    } else {
+        BLOSUM62_SCORES[r][m]
+    }
 }
 
 const TABLES: BlosumTables = {
@@ -221,12 +234,12 @@ const TABLES: BlosumTables = {
         let mut i = 1;
         while i < 25 {
             let key = candidates[i];
-            let key_score = BLOSUM62_SCORES[r][key];
+            let key_score = sub_rank_score(r, key);
             let key_is_canonical = key < 20;
             let mut j = i;
             while j > 0 {
                 let prev = candidates[j - 1];
-                let prev_score = BLOSUM62_SCORES[r][prev];
+                let prev_score = sub_rank_score(r, prev);
                 let prev_is_canonical = prev < 20;
 
                 // True if `key` should come before `prev`
@@ -294,11 +307,11 @@ pub const BLOSUM62_BG_PROBS: [f32; 26] = [
     0.013, // W (18)
     0.032, // Y (19)
     0.001, // B (20)
-    0.001, // J (21)
-    0.001, // O (22)
+    0.001, // Z (21)
+    0.001, // J (22)
     0.001, // U (23)
-    0.001, // X (24)
-    0.001, // Z (25)
+    0.001, // O (24)
+    0.001, // X (25)
 ];
 
 /// Maps `(ref_aa, mut_aa)` to a `SubRank` (`0..=24`), or `None` if `ref_aa == mut_aa`.

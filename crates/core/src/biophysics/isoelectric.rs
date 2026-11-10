@@ -433,7 +433,7 @@ pub fn quantize_u8_sign_preserving(val: f32, scale: f32, max_q: u8) -> u8 {
 }
 
 /// Computes the quantized cluster centroid mean residue mass `mean_res_mass_q: u8`
-/// (`round(((centroid_mw - 18.01524) / centroid_len - 57.0) * 1.95)` clamped to `0..=255`).
+/// (`round(((centroid_mw - 18.01528) / centroid_len - 57.0) * 1.95)` clamped to `0..=255`).
 #[inline]
 #[must_use]
 pub fn quantize_centroid_mean_res_mass(centroid: &[Residue]) -> u8 {
@@ -615,13 +615,14 @@ impl RawSeqBiophys {
         let (gravy, entropy_bits, a280) =
             comp.gravy_entropy_and_a280_with_totals(canon_len, total_len);
         let sp_end = super::signal_peptide_cleavage_pos(residues).unwrap_or(0);
+        let mature = &residues[usize::from(sp_end)..];
         let tm_helices = if max_hydro_19 >= 1.60 {
-            super::count_tm_helices_19(residues)
+            super::count_tm_helices_19_from_slice(mature)
         } else {
             0
         };
         let coiled_coils = super::count_coiled_coils_28(residues);
-        let longest_idr_u16 = super::longest_idr_seg20(residues);
+        let longest_idr_u16 = super::longest_idr_seg20_from_slice(mature);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "clamped to <= 255 (TOPOLOGY_IDR_SENTINEL) before converting to u8"

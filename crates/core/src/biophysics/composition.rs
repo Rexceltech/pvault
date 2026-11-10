@@ -218,9 +218,13 @@ impl AaComposition {
         self.canonical_len() + u32::from(self.non_canonical)
     }
 
-    /// Computes the order-free expected Guruprasad (1990) dipeptide instability index
-    /// `(10 / L) * sum_{a, b} (counts[a] * counts[b] / L) * DIWV[a][b]`
-    /// when only amino acid composition counts are available (`0.0` when `L < 2`).
+    /// Computes the order-free bag-of-words mean-field approximation to the Guruprasad, Reddy &
+    /// Pandit (1990) dipeptide instability index,
+    /// `(10 / L) * sum_{a, b} (counts[a] * counts[b] / L) * DIWV[a][b]`,
+    /// when only amino acid composition counts (`AaComposition`) are available (`0.0` when `L < 2`).
+    ///
+    /// For the exact sequential Guruprasad (1990) dipeptide sum `(10 / L) * sum_{i=0..L-2} DIWV[s_i][s_{i+1}]`
+    /// when the ordered sequence is available, use [`instability_index_residues`] or [`instability_index_packed_5bit`].
     #[inline]
     #[must_use]
     pub fn instability_index(&self) -> f32 {
@@ -342,11 +346,36 @@ impl AaComposition {
     #[inline]
     #[must_use]
     pub fn net_charge_ph74(&self) -> f32 {
-        self.net_charge_ph74_with_total(self.total_len())
+        self.net_charge_ph74_with_termini(true, true)
+    }
+
+    /// Computes net electrostatic charge at physiological $\text{pH } 7.4$ in $O(1)$ with explicit control
+    /// over whether free N-terminal (`include_n_term`) and C-terminal (`include_c_term`) backbone charges are included.
+    ///
+    /// Used when evaluating internal sub-chain halves (e.g. N-to-C 1D charge dipole across a midpoint peptide bond)
+    /// so internal cleavage/split boundaries do not receive spurious free-terminus charges.
+    #[inline]
+    #[must_use]
+    pub fn net_charge_ph74_with_termini(&self, include_n_term: bool, include_c_term: bool) -> f32 {
+        self.net_charge_ph74_with_total_and_termini(
+            self.total_len(),
+            include_n_term,
+            include_c_term,
+        )
     }
 
     #[inline]
     pub(super) fn net_charge_ph74_with_total(&self, total_len: u32) -> f32 {
+        self.net_charge_ph74_with_total_and_termini(total_len, true, true)
+    }
+
+    #[inline]
+    pub(super) fn net_charge_ph74_with_total_and_termini(
+        &self,
+        total_len: u32,
+        include_n_term: bool,
+        include_c_term: bool,
+    ) -> f32 {
         if total_len == 0 {
             return 0.0;
         }
@@ -358,8 +387,11 @@ impl AaComposition {
         let n_c = f32::from(self.counts[Residue::C.as_usize()]);
         let n_y = f32::from(self.counts[Residue::Y.as_usize()]);
 
-        Q74_N_TERM
-            + Q74_C_TERM
+        let n_term = if include_n_term { Q74_N_TERM } else { 0.0 };
+        let c_term = if include_c_term { Q74_C_TERM } else { 0.0 };
+
+        n_term
+            + c_term
             + n_k * Q74_LYS
             + n_r * Q74_ARG
             + n_h * Q74_HIS
@@ -520,7 +552,7 @@ impl AaComposition {
     }
 
     /// Computes molecular weight in Daltons (`mw_da`) using standard IUPAC average isotopic
-    /// residue masses plus terminal water ($18.01524\text{ Da}$) when `total_len() > 0`.
+    /// residue masses plus terminal water ($18.01528\text{ Da}$) when `total_len() > 0`.
     #[inline]
     #[must_use]
     pub fn molecular_weight_da(&self) -> f32 {
@@ -587,6 +619,52 @@ impl AaComposition {
         #[expect(clippy::cast_precision_loss, reason = "tot <= 20 * 65,535 fits in f32")]
         {
             (100.0 * f32::from(self.pro_count())) / (tot as f32)
+        }
+    }
+
+    /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
+    /// $\varepsilon_{280,\text{oxidized}} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}} + 125\,\lfloor n_{\text{Cys}} / 2 \rfloor$
+    /// ($\text{M}^{-1}\,\text{cm}^{-1}$) assuming all Cysteine pairs form cystine disulfide bonds.
+    #[inline]
+    #[must_use]
+    pub const fn extinction_coeff_280_oxidized(&self) -> u32 {
+        let n_w = self.counts[Residue::W.as_usize()] as u32;
+        let n_y = self.counts[Residue::Y.as_usize()] as u32;
+        let n_c_pairs = (self.counts[Residue::C.as_usize()] as u32) / 2;
+        n_w * 5500 + n_y * 1490 + n_c_pairs * 125
+    }
+
+    /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` molar extinction coefficient
+    /// $\varepsilon_{280,\text{reduced}} = 5500\,n_{\text{Trp}} + 1490\,n_{\text{Tyr}}$
+    /// ($\text{M}^{-1}\,\text{cm}^{-1}$) assuming all Cysteines are reduced (`-SH`, zero disulfide bonds).
+    #[inline]
+    #[must_use]
+    pub const fn extinction_coeff_280_reduced(&self) -> u32 {
+        let n_w = self.counts[Residue::W.as_usize()] as u32;
+        let n_y = self.counts[Residue::Y.as_usize()] as u32;
+        n_w * 5500 + n_y * 1490
+    }
+
+    /// Computes Pace et al. (1995) / `ExPASy` `ProtParam` specific $\text{UV}_{280}$ extinction coefficient
+    /// $A_{280,\text{reduced}}^{0.1\%} = \varepsilon_{280,\text{reduced}} / \text{MW}$
+    /// ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$) assuming all Cysteines are reduced (`-SH`).
+    #[inline]
+    #[must_use]
+    pub fn abs_280_1g_per_l_reduced(&self) -> f32 {
+        let eps = self.extinction_coeff_280_reduced();
+        if eps == 0 {
+            return 0.0;
+        }
+        let mw = self.molecular_weight_da();
+        if mw <= 0.0 {
+            return 0.0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "eps <= 65,535 * 6,990 fits in f32 within IEEE-754 precision"
+        )]
+        {
+            (eps as f32) / mw
         }
     }
 
@@ -819,7 +897,7 @@ pub fn max_hydropathy_window_19(residues: &[Residue]) -> f32 {
 }
 
 /// Returns the Henderson-Hasselbalch partial electrostatic charge of `res` at physiological
-/// $\text{pH } 7.4$ (`[-1.9996, +1.7993]`), including optional N-terminal (`+0.7993`) and
+/// $\text{pH } 7.4$ (`[-1.9994, +1.5573]`), including optional N-terminal (`+0.5573`) and
 /// C-terminal (`-0.9999`) backbone group contributions.
 #[inline]
 #[must_use]
@@ -1313,7 +1391,7 @@ pub fn compute_hydropathy_window_19_profile(residues: &[Residue]) -> Vec<f32> {
 /// molecular weight interval `[min_da, max_da]` in Daltons (`INV-OPT-DOMAIN-BOUNDS`).
 ///
 /// Uses the extremum residue masses ($m_{\text{Gly}} = 57.0\text{ Da}$,
-/// $m_{\text{Trp}} = 187.8\text{ Da}$) plus terminal water ($18.01524\text{ Da}$),
+/// $m_{\text{Trp}} = 187.8\text{ Da}$) plus terminal water ($18.01528\text{ Da}$),
 /// scale-safe quantization slack $\epsilon(W) = \max(10.0\text{ Da}, 10^{-4}\cdot |W|)$,
 /// and a $\pm 1$ residue integer rounding margin.
 ///
@@ -1660,7 +1738,10 @@ struct TmRingState {
     ring: [i16; KYTE_DOOLITTLE_TM_WINDOW],
     ring_pos: usize,
     win_len: u8,
+    seq_pos: usize,
     window_sum: i32,
+    span_start: usize,
+    last_end_pos: usize,
     count: u8,
 }
 
@@ -1671,8 +1752,27 @@ impl TmRingState {
             ring: [0i16; KYTE_DOOLITTLE_TM_WINDOW],
             ring_pos: 0,
             win_len: 0,
+            seq_pos: 0,
             window_sum: 0,
+            span_start: 0,
+            last_end_pos: 0,
             count: 0,
+        }
+    }
+
+    #[inline]
+    fn record_tm_window(&mut self) {
+        let win_end = self.seq_pos + 1;
+        let win_start = win_end + 1 - KYTE_DOOLITTLE_TM_WINDOW;
+        if self.last_end_pos != 0
+            && win_start <= self.last_end_pos + 1
+            && (win_end - self.span_start + 1) <= 2 * KYTE_DOOLITTLE_TM_WINDOW
+        {
+            self.last_end_pos = win_end;
+        } else {
+            self.count = self.count.saturating_add(1);
+            self.span_start = win_start;
+            self.last_end_pos = win_end;
         }
     }
 
@@ -1686,9 +1786,7 @@ impl TmRingState {
             if usize::from(self.win_len) == KYTE_DOOLITTLE_TM_WINDOW {
                 self.ring_pos = 0;
                 if self.window_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
-                    self.count = self.count.saturating_add(1);
-                    self.win_len = 0;
-                    self.window_sum = 0;
+                    self.record_tm_window();
                 }
             }
         } else {
@@ -1699,18 +1797,17 @@ impl TmRingState {
                 self.ring_pos = 0;
             }
             if self.window_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
-                self.count = self.count.saturating_add(1);
-                self.win_len = 0;
-                self.window_sum = 0;
-                self.ring_pos = 0;
+                self.record_tm_window();
             }
         }
+        self.seq_pos += 1;
     }
 }
 
-/// Counts greedy non-overlapping 19-residue transmembrane helix segments (Kyte-Doolittle mean
-/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$) across the mature chain of
-/// `residues` (skipping a cleavable N-terminal signal peptide when present) in $O(L)$ with zero heap allocations.
+/// Counts continuous merged 19-residue transmembrane helix segments (Kyte-Doolittle mean
+/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$, splitting helical hairpins $> 38\text{ aa}$)
+/// across the mature chain of `residues` (skipping a cleavable N-terminal signal peptide when present)
+/// in $O(L)$ with zero heap allocations.
 #[inline]
 #[must_use]
 pub fn count_tm_helices_19(residues: &[Residue]) -> u8 {
@@ -1720,7 +1817,7 @@ pub fn count_tm_helices_19(residues: &[Residue]) -> u8 {
 
 #[inline]
 #[must_use]
-fn count_tm_helices_19_from_slice(mature: &[Residue]) -> u8 {
+pub(super) fn count_tm_helices_19_from_slice(mature: &[Residue]) -> u8 {
     if mature.len() < KYTE_DOOLITTLE_TM_WINDOW {
         return 0;
     }
@@ -1850,6 +1947,8 @@ struct CoiledCoilRingState {
     ring_pos: usize,
     pos_mod7: usize,
     win_len: u8,
+    seq_pos: usize,
+    last_end_pos: usize,
     phase_sum: [i16; 7],
     count: u8,
 }
@@ -1862,6 +1961,8 @@ impl CoiledCoilRingState {
             ring_pos: 0,
             pos_mod7: 0,
             win_len: 0,
+            seq_pos: 0,
+            last_end_pos: 0,
             phase_sum: [0i16; 7],
             count: 0,
         }
@@ -1876,6 +1977,16 @@ impl CoiledCoilRingState {
             || self.phase_sum[4] >= COILED_COIL_28_THRESHOLD
             || self.phase_sum[5] >= COILED_COIL_28_THRESHOLD
             || self.phase_sum[6] >= COILED_COIL_28_THRESHOLD
+    }
+
+    #[inline]
+    fn record_coiled_coil_window(&mut self) {
+        let win_end = self.seq_pos + 1;
+        let win_start = win_end + 1 - COILED_COIL_WINDOW;
+        if self.last_end_pos == 0 || win_start > self.last_end_pos + 1 {
+            self.count = self.count.saturating_add(1);
+        }
+        self.last_end_pos = win_end;
     }
 
     #[inline]
@@ -1895,9 +2006,7 @@ impl CoiledCoilRingState {
             if usize::from(self.win_len) == COILED_COIL_WINDOW {
                 self.ring_pos = 0;
                 if self.has_active_heptad() {
-                    self.count = self.count.saturating_add(1);
-                    self.win_len = 0;
-                    self.phase_sum = [0i16; 7];
+                    self.record_coiled_coil_window();
                 }
             }
         } else {
@@ -1917,12 +2026,10 @@ impl CoiledCoilRingState {
                 self.ring_pos = 0;
             }
             if self.has_active_heptad() {
-                self.count = self.count.saturating_add(1);
-                self.win_len = 0;
-                self.ring_pos = 0;
-                self.phase_sum = [0i16; 7];
+                self.record_coiled_coil_window();
             }
         }
+        self.seq_pos += 1;
     }
 }
 
@@ -1985,7 +2092,7 @@ pub const SEG20_ENTROPY_DELTA_Q10: [i16; 21] = [
 #[derive(Copy, Clone)]
 struct SegIdrRingState {
     ring: [u8; SEG_IDR_WINDOW],
-    counts: [u8; 32],
+    counts: [u8; 20],
     ring_pos: usize,
     win_len: u8,
     seq_pos: usize,
@@ -2000,7 +2107,7 @@ impl SegIdrRingState {
     const fn new() -> Self {
         Self {
             ring: [0u8; SEG_IDR_WINDOW],
-            counts: [0u8; 32],
+            counts: [0u8; 20],
             ring_pos: 0,
             win_len: 0,
             seq_pos: 0,
@@ -2034,9 +2141,11 @@ impl SegIdrRingState {
     fn step(&mut self, code: u8) {
         let in_idx = usize::from(code & 0x1F);
         if usize::from(self.win_len) < SEG_IDR_WINDOW {
-            let c_in = usize::from(self.counts[in_idx]).min(SEG_IDR_WINDOW);
-            self.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
-            self.counts[in_idx] += 1;
+            if in_idx < 20 {
+                let c_in = usize::from(self.counts[in_idx]).min(SEG_IDR_WINDOW);
+                self.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
+                self.counts[in_idx] += 1;
+            }
             self.ring[self.ring_pos] = code & 0x1F;
             self.ring_pos += 1;
             self.win_len += 1;
@@ -2054,12 +2163,16 @@ impl SegIdrRingState {
                 self.ring_pos = 0;
             }
             if out_idx != in_idx {
-                let c_out = usize::from(self.counts[out_idx]);
-                self.counts[out_idx] = self.counts[out_idx].saturating_sub(1);
-                self.sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
-                let c_in = usize::from(self.counts[in_idx]).min(SEG_IDR_WINDOW);
-                self.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
-                self.counts[in_idx] += 1;
+                if out_idx < 20 {
+                    let c_out = usize::from(self.counts[out_idx]);
+                    self.counts[out_idx] = self.counts[out_idx].saturating_sub(1);
+                    self.sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
+                }
+                if in_idx < 20 {
+                    let c_in = usize::from(self.counts[in_idx]).min(SEG_IDR_WINDOW);
+                    self.sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
+                    self.counts[in_idx] += 1;
+                }
             }
             if self.sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
                 self.record_low_complexity_window();
@@ -2071,16 +2184,31 @@ impl SegIdrRingState {
 
 /// Computes the exact residue length (`0..=65535`) of the longest contiguous Wootton-Federhen `SEG`
 /// 20-residue low-complexity / intrinsically disordered region ($H_{20} \le 2.20\text{ bits}$)
-/// across `residues` in $O(L)$ with zero heap allocations and zero floating-point ops
-/// (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+/// across the mature chain of `residues` (skipping a cleavable N-terminal signal peptide when present)
+/// in $O(L)$ with zero heap allocations and zero floating-point ops (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
 #[inline]
 #[must_use]
 pub fn longest_idr_seg20(residues: &[Residue]) -> u16 {
-    if residues.len() < SEG_IDR_WINDOW {
+    let start = usize::from(signal_peptide_cleavage_pos(residues).unwrap_or(0));
+    longest_idr_seg20_from_slice(&residues[start..])
+}
+
+/// Alias for [`longest_idr_seg20`] evaluating the longest mature-chain Wootton-Federhen `SEG`
+/// 20-residue low-complexity / intrinsically disordered region across `residues`.
+#[inline]
+#[must_use]
+pub fn longest_idr_seg20_residues(residues: &[Residue]) -> u16 {
+    longest_idr_seg20(residues)
+}
+
+#[inline]
+#[must_use]
+pub(super) fn longest_idr_seg20_from_slice(mature: &[Residue]) -> u16 {
+    if mature.len() < SEG_IDR_WINDOW {
         return 0;
     }
     let mut state = SegIdrRingState::new();
-    for &r in residues {
+    for &r in mature {
         state.step(r.as_u8());
     }
     state.max_idr_len
@@ -2088,23 +2216,31 @@ pub fn longest_idr_seg20(residues: &[Residue]) -> u16 {
 
 /// Computes the exact residue length (`0..=65535`) of the longest contiguous Wootton-Federhen `SEG`
 /// 20-residue low-complexity / intrinsically disordered region ($H_{20} \le 2.20\text{ bits}$)
-/// directly from a 5-bit packed `.pvpack` sequence slice in $O(L)$ with zero heap allocations.
+/// across the mature chain of a 5-bit packed `.pvpack` sequence slice in $O(L)$ with zero heap allocations.
 #[inline]
 #[must_use]
 pub fn longest_idr_seg20_packed(packed_seq: &[u8], seq_len: usize) -> u16 {
     if seq_len < SEG_IDR_WINDOW || packed_seq.len() < packed_5bit_byte_len(seq_len) {
         return 0;
     }
+    let sp_end = usize::from(signal_peptide_cleavage_pos_packed(packed_seq, seq_len).unwrap_or(0));
+    if seq_len.saturating_sub(sp_end) < SEG_IDR_WINDOW {
+        return 0;
+    }
     let full_blocks = seq_len >> 3;
     let rem = seq_len & 7;
     let mut state = SegIdrRingState::new();
+    let mut pos = 0usize;
 
     for s in packed_seq[..full_blocks * 5].as_chunks::<5>().0 {
         let lo32 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
         let mut w40 = u64::from(lo32) | (u64::from(s[4]) << 32);
         for _ in 0..8 {
             let code = (w40 & 0x1F) as u8;
-            state.step(code);
+            if pos >= sp_end {
+                state.step(code);
+            }
+            pos += 1;
             w40 >>= 5;
         }
     }
@@ -2113,7 +2249,10 @@ pub fn longest_idr_seg20_packed(packed_seq: &[u8], seq_len: usize) -> u16 {
         let mut w_rem = unpack_tail_w40(&packed_seq[full_blocks * 5..], 0);
         for _ in 0..rem {
             let code = (w_rem & 0x1F) as u8;
-            state.step(code);
+            if pos >= sp_end {
+                state.step(code);
+            }
+            pos += 1;
             w_rem >>= 5;
         }
     }
@@ -2130,9 +2269,10 @@ pub fn eval_construct_topology_residues(residues: &[Residue]) -> ConstructTopolo
         return ConstructTopologyMetrics::default();
     }
     let sp_end = signal_peptide_cleavage_pos(residues).unwrap_or(0);
-    let tm_helices = count_tm_helices_19_from_slice(&residues[usize::from(sp_end)..]);
+    let mature = &residues[usize::from(sp_end)..];
+    let tm_helices = count_tm_helices_19_from_slice(mature);
     let coiled_coils = count_coiled_coils_28(residues);
-    let longest_idr = longest_idr_seg20(residues);
+    let longest_idr = longest_idr_seg20_from_slice(mature);
     ConstructTopologyMetrics {
         has_signal_peptide: sp_end > 0,
         signal_peptide_end: sp_end,
@@ -2171,9 +2311,9 @@ pub fn eval_construct_topology_packed(
             let code = (w40 & 0x1F) as u8;
             if pos >= sp_end_usize {
                 tm_state.step(KYTE_DOOLITTLE_TENTHS_32[usize::from(code)]);
+                idr_state.step(code);
             }
             cc_state.step(code);
-            idr_state.step(code);
             pos += 1;
             w40 >>= 5;
         }
@@ -2185,9 +2325,9 @@ pub fn eval_construct_topology_packed(
             let code = (w_rem & 0x1F) as u8;
             if pos >= sp_end_usize {
                 tm_state.step(KYTE_DOOLITTLE_TENTHS_32[usize::from(code)]);
+                idr_state.step(code);
             }
             cc_state.step(code);
-            idr_state.step(code);
             pos += 1;
             w_rem >>= 5;
         }
@@ -2405,6 +2545,40 @@ impl CoiledCoilCoreCounts {
     }
 }
 
+fn push_or_merge_tm_topology_span(
+    spans: &mut Vec<TopologySpanDto>,
+    start_pos: u16,
+    end_pos: u16,
+    score: f32,
+) {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "2 * KYTE_DOOLITTLE_TM_WINDOW == 38 fits in u16"
+    )]
+    let max_single_tm_len = (2 * KYTE_DOOLITTLE_TM_WINDOW) as u16;
+    if let Some(last) = spans
+        .iter_mut()
+        .rev()
+        .find(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        && start_pos <= last.end_pos.saturating_add(1)
+        && end_pos.saturating_sub(last.start_pos).saturating_add(1) <= max_single_tm_len
+    {
+        last.end_pos = last.end_pos.max(end_pos);
+        if score > last.peak_score {
+            last.peak_score = score;
+        }
+        return;
+    }
+    spans.push(TopologySpanDto {
+        kind: TopologySpanKind::TransmembraneHelix,
+        start_pos,
+        end_pos,
+        peak_score: score,
+        oligomer_state: None,
+        heptad_stutters: None,
+    });
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -2424,9 +2598,8 @@ fn append_tm_topology_spans(
         kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(r.as_u8() & 0x1F)]);
     }
     if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
-        push_or_merge_topology_span(
+        push_or_merge_tm_topology_span(
             spans,
-            TopologySpanKind::TransmembraneHelix,
             (mature_start + 1) as u16,
             (mature_start + KYTE_DOOLITTLE_TM_WINDOW) as u16,
             ((kd_sum as f32) / 190.0 * 100.0).round() / 100.0,
@@ -2438,9 +2611,8 @@ fn append_tm_topology_spans(
         kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(in_r.as_u8() & 0x1F)])
             - i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(out_r.as_u8() & 0x1F)]);
         if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
-            push_or_merge_topology_span(
+            push_or_merge_tm_topology_span(
                 spans,
-                TopologySpanKind::TransmembraneHelix,
                 (i + 2 - KYTE_DOOLITTLE_TM_WINDOW) as u16,
                 (i + 1) as u16,
                 ((kd_sum as f32) / 190.0 * 100.0).round() / 100.0,
@@ -2569,13 +2741,15 @@ fn append_seg_idr_topology_spans(
     if seq_len.saturating_sub(mature_start) < SEG_IDR_WINDOW {
         return;
     }
-    let mut counts = [0u8; 32];
+    let mut counts = [0u8; 20];
     let mut sum_q10 = 0i32;
     for &r in &residues[mature_start..mature_start + SEG_IDR_WINDOW] {
         let idx = usize::from(r.as_u8() & 0x1F);
-        let c = usize::from(counts[idx]).min(SEG_IDR_WINDOW);
-        sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c]);
-        counts[idx] += 1;
+        if idx < 20 {
+            let c = usize::from(counts[idx]).min(SEG_IDR_WINDOW);
+            sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c]);
+            counts[idx] += 1;
+        }
     }
     if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
         let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
@@ -2591,12 +2765,16 @@ fn append_seg_idr_topology_spans(
         let out_idx = usize::from(residues[i - SEG_IDR_WINDOW].as_u8() & 0x1F);
         let in_idx = usize::from(residues[i].as_u8() & 0x1F);
         if out_idx != in_idx {
-            let c_out = usize::from(counts[out_idx]);
-            counts[out_idx] = counts[out_idx].saturating_sub(1);
-            sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
-            let c_in = usize::from(counts[in_idx]).min(SEG_IDR_WINDOW);
-            sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
-            counts[in_idx] += 1;
+            if out_idx < 20 {
+                let c_out = usize::from(counts[out_idx]);
+                counts[out_idx] = counts[out_idx].saturating_sub(1);
+                sum_q10 -= i32::from(SEG20_ENTROPY_DELTA_Q10[c_out.saturating_sub(1)]);
+            }
+            if in_idx < 20 {
+                let c_in = usize::from(counts[in_idx]).min(SEG_IDR_WINDOW);
+                sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c_in]);
+                counts[in_idx] += 1;
+            }
         }
         if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
             let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);

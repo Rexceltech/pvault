@@ -13,9 +13,10 @@ use pvault_core::search::{
     MultiQueryKmerScorer, PrefilterScore, PssmAlignmentOptions, PssmSeedCentroid,
     PssmSyncmerExpansionConfig, QueryKmerScorer, QueryPssmProfile, ScoringMode,
     SeqAlignmentOptions, SyncmerBucketId, align_pssm_to_scratch_target_with_score_floor,
-    align_query_to_scratch_target_with_score_floor, compute_karlin_altschul_stats,
+    align_query_to_scratch_target_with_score_floor, compute_karlin_altschul_stats_with_num_seqs,
     compute_local_composition_bias, expand_pssm_open_syncmers, extract_open_syncmers_residues,
-    homolog_centroid_len_bounds, min_raw_score_for_e_value, with_tls_aligner_scratch,
+    homolog_centroid_len_bounds, min_raw_score_for_e_value_with_num_seqs,
+    rescale_score_to_blosum62_half_bits, with_tls_aligner_scratch,
 };
 use pvault_core::types::{ClusterId, EntropyBin, RawClusterMeta, Residue, SeqId, SequenceDelta};
 use pvault_storage::backend::VaultStorage;
@@ -249,6 +250,7 @@ struct HomologSearchContext<'a, S: VaultStorage> {
     max_centroid_len: u16,
     query_len_u16: u16,
     db_total_residues: u64,
+    db_num_seqs: u64,
     query_comp_bias: Vec<i8>,
 }
 
@@ -261,9 +263,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let view = reader.index_view();
         let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query.len());
         let query_len_u16 = u16::try_from(query.len()).unwrap_or(u16::MAX);
-        // Scale Karlin-Altschul search space by representative centroid count (`num_clusters * 250`),
-        // matching MMseqs2 profile-to-centroid E-value calibration (`Mirdita et al., 2022`).
-        let db_total_residues = (view.num_clusters() as u64).max(1).saturating_mul(250);
+        let db_num_seqs = (view.num_clusters() as u64).max(1);
+        let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
+        let db_total_residues = actual_residues.max(db_num_seqs);
         let mut query_comp_bias = Vec::new();
         if matches!(params.comp_bias, CompositionBiasMode::LocalSlidingWindow20) {
             compute_local_composition_bias(query, &mut query_comp_bias);
@@ -276,6 +278,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             max_centroid_len,
             query_len_u16,
             db_total_residues,
+            db_num_seqs,
             query_comp_bias,
         }
     }
@@ -292,10 +295,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     #[inline]
     fn min_pass1_score_for_len(&self, centroid_len: u16) -> i32 {
         if let Some(max_ev) = self.params.max_e_value {
-            let ev_floor = min_raw_score_for_e_value(
+            let ev_floor = min_raw_score_for_e_value_with_num_seqs(
                 self.query_len_u16,
                 centroid_len,
                 self.db_total_residues,
+                self.db_num_seqs,
                 max_ev.get(),
             );
             if self.params.min_pct_id > 0 {
@@ -309,10 +313,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         if self.query.len() < 40 {
             return 1;
         }
-        let ev_floor = min_raw_score_for_e_value(
+        let ev_floor = min_raw_score_for_e_value_with_num_seqs(
             self.query_len_u16,
             centroid_len,
             self.db_total_residues,
+            self.db_num_seqs,
             PASS2_TWILIGHT_MAX_E_VALUE,
         );
         if centroid_len <= self.query_len_u16 {
@@ -326,10 +331,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     #[inline]
     fn min_pass2_score_for_len(&self, centroid_len: u16) -> i32 {
         if let Some(user_max_ev) = self.params.max_e_value {
-            return min_raw_score_for_e_value(
+            return min_raw_score_for_e_value_with_num_seqs(
                 self.query_len_u16,
                 centroid_len,
                 self.db_total_residues,
+                self.db_num_seqs,
                 user_max_ev.get(),
             )
             .max(1);
@@ -339,10 +345,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         } else {
             PASS2_TWILIGHT_MAX_E_VALUE
         };
-        let ev_floor = min_raw_score_for_e_value(
+        let ev_floor = min_raw_score_for_e_value_with_num_seqs(
             self.query_len_u16,
             centroid_len,
             self.db_total_residues,
+            self.db_num_seqs,
             max_possible_ev,
         );
         let min_len_scaled_score = i32::from(self.query_len_u16 / 3).max(28);
@@ -445,6 +452,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         c_idx: usize,
         meta: &RawClusterMeta,
         aln: &CentroidAlignment,
+        ent_bins: Option<&[EntropyBin]>,
     ) -> Option<TransitiveClusterHit> {
         if self.params.min_pct_id > 0 && aln.score <= 0 {
             return None;
@@ -452,11 +460,14 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         if aln.cov_query < self.params.min_cov && aln.cov_target < self.params.min_cov {
             return None;
         }
-        let ka = compute_karlin_altschul_stats(
-            aln.score,
+        let scaled_score =
+            rescale_score_to_blosum62_half_bits(aln.score, self.params.scoring_mode, ent_bins);
+        let ka = compute_karlin_altschul_stats_with_num_seqs(
+            scaled_score,
             self.query_len_u16,
             meta.centroid_len,
             self.db_total_residues,
+            self.db_num_seqs,
         );
         if let Some(max_ev) = self.params.max_e_value {
             if ka.e_value > max_ev.get() {
@@ -466,7 +477,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             let min_len_scaled_score = i32::from(self.query_len_u16 / 3).max(28);
             let passes_len_scaled_homolog = meta.centroid_len <= self.query_len_u16
                 && aln.cov_query >= 60
-                && aln.score >= min_len_scaled_score;
+                && scaled_score >= min_len_scaled_score;
             if !passes_len_scaled_homolog
                 && (aln.cov_query < PASS2_TWILIGHT_MIN_COV
                     || ka.e_value > PASS2_TWILIGHT_MAX_E_VALUE)
@@ -483,6 +494,8 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         c_idx: usize,
         meta: &RawClusterMeta,
         aln: &CentroidAlignment,
+        pssm: &QueryPssmProfile,
+        ent_bins: Option<&[EntropyBin]>,
         policy: TwilightAcceptancePolicy,
     ) -> Option<TransitiveClusterHit> {
         let effective_pct = if aln.cov_query >= PASS2_TWILIGHT_MIN_COV {
@@ -503,11 +516,14 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         {
             return None;
         }
-        let ka = compute_karlin_altschul_stats(
-            aln.score,
+        let scaled_score =
+            pssm.rescale_score_to_half_bits(aln.score, self.params.scoring_mode, ent_bins);
+        let ka = compute_karlin_altschul_stats_with_num_seqs(
+            scaled_score,
             self.query_len_u16,
             meta.centroid_len,
             self.db_total_residues,
+            self.db_num_seqs,
         );
         let twilight_ev_cap = if self.query.len() < 40 && effective_pct >= self.params.min_pct_id {
             PASS2_SHORT_QUERY_MAX_E_VALUE
@@ -529,7 +545,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             let min_len_scaled_score = i32::from(self.query_len_u16 / 3).max(28);
             let passes_len_scaled_homolog = aln.cov_query >= 60
                 && effective_pct >= self.params.min_pct_id
-                && aln.score >= min_len_scaled_score;
+                && scaled_score >= min_len_scaled_score;
             if !passes_len_scaled_homolog && ka.e_value > twilight_ev_cap {
                 return None;
             }
@@ -571,7 +587,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             },
             scratch,
         )?;
-        self.finalize_hit(c_idx, meta, &aln)
+        self.finalize_hit(c_idx, meta, &aln, ent_bins.as_deref())
     }
 
     fn expand_sparse_pass1_syncmer_shortlist(
@@ -786,11 +802,12 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 return None;
             }
             let aln = pvault_core::align_query_to_centroid(self.query, &scratch.target_aa);
-            let ka = compute_karlin_altschul_stats(
+            let ka = compute_karlin_altschul_stats_with_num_seqs(
                 aln.score.max(1),
                 self.query_len_u16,
                 meta.centroid_len,
                 self.db_total_residues,
+                self.db_num_seqs,
             );
             self.build_transitive_hit(c_idx, meta, &aln, ka)
         })
@@ -1314,7 +1331,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                         self.precomputed_comp_bias(),
                         scratch,
                     )?;
-                    self.finalize_pass2_hit(c_idx, &meta, &aln, policy)
+                    self.finalize_pass2_hit(c_idx, &meta, &aln, &pssm, ent_bins.as_deref(), policy)
                 })
             })
             .collect();

@@ -11,7 +11,10 @@ use super::{
 };
 use crate::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use crate::delta::{compute_alignment_stats, extract_delta};
-use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_composition_bias};
+use crate::search::stats::{
+    CompositionBiasMode, ScoringMode, compute_local_composition_bias,
+    rescale_score_to_blosum62_half_bits,
+};
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedPssmProfileI16,
     score_striped_pssm_i16_simd, score_uniform_i16_matrix_simd,
@@ -297,10 +300,83 @@ pub struct QueryPssmProfile {
     rows: Vec<[i8; Residue::COUNT]>,
     col_gaps: Vec<QueryColGapPenalty>,
     local_comp_bias: Vec<i8>,
+    score_scale_q10: u16,
     striped_unbiased: Option<StripedPssmProfileI16>,
     striped_local_bias: Option<StripedPssmProfileI16>,
     simd_rows_unbiased: Vec<PrecomputedSimdRowI16>,
     simd_rows_local_bias: Vec<PrecomputedSimdRowI16>,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "rows.len() <= 65535 fits in f64 without precision loss"
+)]
+fn solve_ungapped_karlin_lambda(rows: &[[i8; Residue::COUNT]]) -> f64 {
+    if rows.is_empty() {
+        return 0.3466;
+    }
+    let mut pos_check = 0.0f64;
+    let mut mean_score = 0.0f64;
+    for r in rows {
+        for a in 0..20 {
+            let p = f64::from(BLOSUM62_BG_PROBS[a]);
+            let s = f64::from(r[a]);
+            mean_score += p * s;
+            if s > 0.0 {
+                pos_check += p * s;
+            }
+        }
+    }
+    if pos_check <= 0.0 || mean_score >= -1e-6 {
+        return 0.3466;
+    }
+    let inv_len = 1.0 / (rows.len() as f64);
+    let mut lo = 0.05f64;
+    let mut hi = 1.50f64;
+    for _ in 0..24 {
+        let mid = f64::midpoint(lo, hi);
+        let mut sum = 0.0f64;
+        for r in rows {
+            for a in 0..20 {
+                sum += f64::from(BLOSUM62_BG_PROBS[a]) * (mid * f64::from(r[a])).exp();
+            }
+        }
+        if sum * inv_len > 1.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Clamped to [0.25, 1.50] * 1024.0 ([256, 1536]) before casting to u16"
+)]
+fn compute_pssm_score_scale_q10(query: &[Residue], rows: &[[i8; Residue::COUNT]]) -> u16 {
+    if query.is_empty() || rows.len() != query.len() {
+        return 1024;
+    }
+    let is_exact_b62 = query
+        .iter()
+        .zip(rows.iter())
+        .all(|(&q, r)| *r == BLOSUM62_SCORES[q.as_usize()]);
+    if is_exact_b62 {
+        return 1024;
+    }
+    let b62_rows: Vec<[i8; Residue::COUNT]> = query
+        .iter()
+        .map(|&q| BLOSUM62_SCORES[q.as_usize()])
+        .collect();
+    let lambda_b62 = solve_ungapped_karlin_lambda(&b62_rows);
+    let lambda_pssm = solve_ungapped_karlin_lambda(rows);
+    if lambda_b62 <= 0.0 || lambda_pssm <= 0.0 {
+        return 1024;
+    }
+    let ratio = (lambda_pssm / lambda_b62).clamp(0.25, 1.50);
+    (ratio * 1024.0).round() as u16
 }
 
 impl QueryPssmProfile {
@@ -312,6 +388,7 @@ impl QueryPssmProfile {
         let q_len = rows.len();
         let mut local_comp_bias = Vec::with_capacity(q_len);
         compute_local_composition_bias(query, &mut local_comp_bias);
+        let score_scale_q10 = compute_pssm_score_scale_q10(query, &rows);
 
         let mut gap_pairs = Vec::with_capacity(q_len);
         let mut simd_rows_unbiased = Vec::with_capacity(q_len);
@@ -344,11 +421,35 @@ impl QueryPssmProfile {
             rows,
             col_gaps,
             local_comp_bias,
+            score_scale_q10,
             striped_unbiased,
             striped_local_bias,
             simd_rows_unbiased,
             simd_rows_local_bias,
         }
+    }
+
+    /// Rescales a PSSM alignment score back to standard BLOSUM62 half-bit units using the
+    /// profile's ungapped Karlin-Altschul $\lambda_{\text{PSSM}} / \lambda_{\text{B62}}$ ratio
+    /// and any active [`ScoringMode::EntropyWeightedCore`] column weights (`1D-12`).
+    #[inline]
+    #[must_use]
+    pub fn rescale_score_to_half_bits(
+        &self,
+        raw_score: i32,
+        scoring_mode: ScoringMode,
+        centroid_entropy_bins: Option<&[EntropyBin]>,
+    ) -> i32 {
+        if raw_score <= 0 {
+            return 0;
+        }
+        let pssm_scaled = if self.score_scale_q10 == 1024 {
+            raw_score
+        } else {
+            let num = i64::from(raw_score) * i64::from(self.score_scale_q10) + 512;
+            i32::try_from((num >> 10).max(1)).unwrap_or(raw_score)
+        };
+        rescale_score_to_blosum62_half_bits(pssm_scaled, scoring_mode, centroid_entropy_bins)
     }
 
     /// Returns the number of query columns in the profile.
@@ -911,7 +1012,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
         }
     }
 
-    let score = h_row[centroid_len];
+    let score = h_row[centroid_len].max(0);
     let cols = traceback_affine_dp(query, centroid, trace, stride);
     let delta = extract_delta(cols);
     let (pct_id_aligned, cov_query, cov_target) =

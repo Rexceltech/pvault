@@ -51,6 +51,8 @@ pub fn step_score_only_row_uniform_scalar(
         return;
     }
     let q_bias_i32 = i32::from(params.q_bias);
+    let f_first = params.gap_open.saturating_add(params.gap_ext);
+    let e_first = params.e_open.saturating_add(params.e_ext);
     let mut prev_h_diag = state.prev_h_diag;
     let mut e_val = state.e_val;
     let mut h_left = state.h_left;
@@ -62,10 +64,10 @@ pub fn step_score_only_row_uniform_scalar(
     {
         let sub_score = i32::from(params.scores_q[c_res.as_usize()]) + q_bias_i32;
         let h_up = *h_slot;
-        let f_curr = select_max_i32(*f_slot + params.gap_ext, h_up + params.gap_open);
+        let f_curr = select_max_i32(*f_slot + params.gap_ext, h_up + f_first);
         *f_slot = f_curr;
 
-        let e_curr = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
+        let e_curr = select_max_i32(e_val + params.e_ext, h_left + e_first);
         e_val = e_curr;
 
         let diag = prev_h_diag + sub_score;
@@ -220,16 +222,18 @@ pub(super) fn step_score_only_row_uniform_avx2(
             let no_overflow_lo = _mm_cmpeq_epi8(lut_lo, _mm_adds_epi8(lut_lo_raw, v_bias8));
             let no_overflow_hi = _mm_cmpeq_epi8(lut_hi, _mm_adds_epi8(lut_hi_raw, v_bias8));
             if _mm_movemask_epi8(_mm_and_si128(no_overflow_lo, no_overflow_hi)) == 0xFFFF {
+                let f_first = params.gap_open.saturating_add(params.gap_ext);
+                let e_first = params.e_open.saturating_add(params.e_ext);
                 let v16 = _mm_set1_epi8(16);
-                let v_gap_open = _mm256_set1_epi32(params.gap_open);
+                let v_gap_open = _mm256_set1_epi32(f_first);
                 let v_gap_ext = _mm256_set1_epi32(params.gap_ext);
-                let v_e_open = _mm256_set1_epi32(params.e_open);
+                let v_e_open = _mm256_set1_epi32(e_first);
                 let v_e_ext = _mm256_set1_epi32(params.e_ext);
                 let v_2e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(2));
                 let v_4e_ext = _mm256_set1_epi32(params.e_ext.saturating_mul(4));
                 let v_neg_inf = _mm256_set1_epi32(params.neg_inf);
 
-                let e_in0 = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
+                let e_in0 = select_max_i32(e_val + params.e_ext, h_left + e_first);
                 let mut v_e_prev = _mm256_set1_epi32(e_in0);
                 let mut v_prev_h_up = _mm256_set1_epi32(prev_h_diag);
                 let mut last_e_vec = v_neg_inf;
@@ -330,11 +334,13 @@ pub(super) fn step_score_only_row_uniform_wasm_simd128(
     let mut c = 0usize;
 
     if inner_len >= 4 {
+        let f_first = params.gap_open.saturating_add(params.gap_ext);
+        let e_first = params.e_open.saturating_add(params.e_ext);
         let h_ptr = state.h_row.as_mut_ptr();
         let f_ptr = state.f_row.as_mut_ptr();
-        let v_gap_open = i32x4_splat(params.gap_open);
+        let v_gap_open = i32x4_splat(f_first);
         let v_gap_ext = i32x4_splat(params.gap_ext);
-        let v_e_open = i32x4_splat(params.e_open);
+        let v_e_open = i32x4_splat(e_first);
         let v_e_ext = i32x4_splat(params.e_ext);
         let v_2e_ext = i32x4_splat(params.e_ext.saturating_mul(2));
         let v_neg_inf = i32x4_splat(params.neg_inf);
@@ -362,7 +368,7 @@ pub(super) fn step_score_only_row_uniform_wasm_simd128(
                 let diag = i32x4_add(h_diag, v_sub);
                 let v_curr = i32x4_max(diag, f_curr);
 
-                let e_in = select_max_i32(e_val + params.e_ext, h_left + params.e_open);
+                let e_in = select_max_i32(e_val + params.e_ext, h_left + e_first);
                 let v_open = i32x4_add(v_curr, v_e_open);
                 let a = i32x4_replace_lane::<0>(i32x4_shuffle::<0, 0, 1, 2>(v_open, v_open), e_in);
 
@@ -453,6 +459,8 @@ pub fn step_score_only_row_uniform_i16_scalar(
         return;
     }
     let q_bias_i16 = i16::from(params.q_bias);
+    let f_first = params.gap_open.saturating_add(params.gap_ext);
+    let e_first = params.e_open.saturating_add(params.e_ext);
     let mut prev_h_diag = state.prev_h_diag;
     let mut e_val = state.e_val;
     let mut h_left = state.h_left;
@@ -466,13 +474,13 @@ pub fn step_score_only_row_uniform_i16_scalar(
         let h_up = *h_slot;
         let f_curr = select_max_i16(
             (*f_slot).saturating_add(params.gap_ext),
-            h_up.saturating_add(params.gap_open),
+            h_up.saturating_add(f_first),
         );
         *f_slot = f_curr;
 
         let e_curr = select_max_i16(
             e_val.saturating_add(params.e_ext),
-            h_left.saturating_add(params.e_open),
+            h_left.saturating_add(e_first),
         );
         e_val = e_curr;
 
@@ -629,9 +637,9 @@ impl Avx2RowConstsI16 {
                 lut_lo,
                 lut_hi,
                 v16: _mm_set1_epi8(16),
-                v_gap_open: _mm256_set1_epi16(params.gap_open),
+                v_gap_open: _mm256_set1_epi16(params.gap_open.saturating_add(params.gap_ext)),
                 v_gap_ext: _mm256_set1_epi16(params.gap_ext),
-                v_e_open: _mm256_set1_epi16(params.e_open),
+                v_e_open: _mm256_set1_epi16(params.e_open.saturating_add(params.e_ext)),
                 v_e_ext: _mm256_set1_epi16(params.e_ext),
                 v_2e_ext: _mm256_set1_epi16(params.e_ext.saturating_mul(2)),
                 v_4e_ext: _mm256_set1_epi16(params.e_ext.saturating_mul(4)),
@@ -749,9 +757,10 @@ pub(super) fn step_score_only_row_uniform_i16_avx2(
         // SAFETY: `target_feature = "avx2"` is enabled; `h_ptr` and `f_ptr` bounds are checked against `row_cap`.
         unsafe {
             if let Some(consts) = Avx2RowConstsI16::try_new(params) {
+                let e_first = params.e_open.saturating_add(params.e_ext);
                 let e_in0 = select_max_i16(
                     e_val.saturating_add(params.e_ext),
-                    h_left.saturating_add(params.e_open),
+                    h_left.saturating_add(e_first),
                 );
                 let mut v_e_prev = _mm256_set1_epi16(e_in0);
                 let mut v_prev_h_up = _mm256_set1_epi16(prev_h_diag);
@@ -846,11 +855,13 @@ pub(super) fn step_score_only_row_uniform_i16_wasm_simd128(
     let mut c = 0usize;
 
     if inner_len >= 8 {
+        let f_first = params.gap_open.saturating_add(params.gap_ext);
+        let e_first = params.e_open.saturating_add(params.e_ext);
         let h_ptr = state.h_row.as_mut_ptr();
         let f_ptr = state.f_row.as_mut_ptr();
-        let v_gap_open = i16x8_splat(params.gap_open);
+        let v_gap_open = i16x8_splat(f_first);
         let v_gap_ext = i16x8_splat(params.gap_ext);
-        let v_e_open = i16x8_splat(params.e_open);
+        let v_e_open = i16x8_splat(e_first);
         let v_e_ext = i16x8_splat(params.e_ext);
         let v_2e_ext = i16x8_splat(params.e_ext.saturating_mul(2));
         let v_4e_ext = i16x8_splat(params.e_ext.saturating_mul(4));
@@ -888,7 +899,7 @@ pub(super) fn step_score_only_row_uniform_i16_wasm_simd128(
 
                 let e_in = select_max_i16(
                     e_val.saturating_add(params.e_ext),
-                    h_left.saturating_add(params.e_open),
+                    h_left.saturating_add(e_first),
                 );
                 let v_open = i16x8_add_sat(v_curr, v_e_open);
                 let a = i16x8_replace_lane::<0>(
@@ -1030,8 +1041,8 @@ pub fn score_uniform_i16_matrix_scalar(
     if query_len == 0 || centroid_len == 0 {
         return 0;
     }
-    let free_query_overhang = query_len > centroid_len;
-    let free_target_overhang = centroid_len > query_len;
+    let free_query_overhang = true;
+    let free_target_overhang = true;
     let (f_open_last, f_ext_last) = if free_query_overhang {
         (0i16, 0i16)
     } else {
@@ -1052,6 +1063,8 @@ pub fn score_uniform_i16_matrix_scalar(
         } else {
             (row.gap_open, row.gap_ext)
         };
+        let f_first = row.gap_open.saturating_add(row.gap_ext);
+        let e_first = e_open.saturating_add(e_ext);
 
         let mut prev_h_diag = h_row[0];
         h_row[0] = if free_query_overhang {
@@ -1075,11 +1088,12 @@ pub fn score_uniform_i16_matrix_scalar(
             let h_up = *h_slot;
             let f_curr = select_max_i16(
                 (*f_slot).saturating_add(row.gap_ext),
-                h_up.saturating_add(row.gap_open),
+                h_up.saturating_add(f_first),
             );
             *f_slot = f_curr;
 
-            let e_curr = select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_open));
+            let e_curr =
+                select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_first));
             e_val = e_curr;
 
             let diag = prev_h_diag.saturating_add(sub_score);
@@ -1099,7 +1113,7 @@ pub fn score_uniform_i16_matrix_scalar(
         );
         f_row[centroid_len] = f_curr;
 
-        let e_curr = select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_open));
+        let e_curr = select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_first));
         let diag = prev_h_diag.saturating_add(sub_score);
         let v_curr = select_max_i16(diag, f_curr);
         h_row[centroid_len] = select_max_i16(v_curr, e_curr);
@@ -1182,9 +1196,9 @@ impl Avx2PreparedRowI16 {
         use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm256_set1_epi16};
         // SAFETY: `row.lut_lo` and `row.lut_hi` are `[i8; 16]` arrays.
         unsafe {
-            let v_f_open = _mm256_set1_epi16(row.gap_open);
+            let v_f_open = _mm256_set1_epi16(row.gap_open.saturating_add(row.gap_ext));
             let v_f_ext = _mm256_set1_epi16(row.gap_ext);
-            let v_e_open = _mm256_set1_epi16(e_open);
+            let v_e_open = _mm256_set1_epi16(e_open.saturating_add(e_ext));
             let v_e_ext = _mm256_set1_epi16(e_ext);
             Self {
                 lut_lo: _mm_loadu_si128(row.lut_lo.as_ptr().cast::<__m128i>()),
@@ -1329,11 +1343,11 @@ impl Avx2UniformDpCtx<'_> {
 
             let e_in0 = select_max_i16(
                 NEG_INF_I16.saturating_add(row0.gap_ext),
-                h0_q0.saturating_add(row0.gap_open),
+                h0_q0.saturating_add(row0.gap_open.saturating_add(row0.gap_ext)),
             );
             let e_in1 = select_max_i16(
                 NEG_INF_I16.saturating_add(row1.gap_ext),
-                h0_q1.saturating_add(row1.gap_open),
+                h0_q1.saturating_add(row1.gap_open.saturating_add(row1.gap_ext)),
             );
             let mut v_prev_h_up0 = _mm256_set1_epi16(h0_init);
             let mut v_e_prev0 = _mm256_set1_epi16(e_in0);
@@ -1428,8 +1442,10 @@ impl Avx2UniformDpCtx<'_> {
             *h_ptr = h0;
             *f_ptr = NEG_INF_I16;
 
-            let e_in0 =
-                select_max_i16(NEG_INF_I16.saturating_add(e_ext), h0.saturating_add(e_open));
+            let e_in0 = select_max_i16(
+                NEG_INF_I16.saturating_add(e_ext),
+                h0.saturating_add(e_open.saturating_add(e_ext)),
+            );
             let mut v_prev_h_up = _mm256_set1_epi16(prev_h_diag);
             let mut v_e_prev = _mm256_set1_epi16(e_in0);
 
@@ -1496,8 +1512,8 @@ unsafe fn score_uniform_i16_matrix_avx2(
 
     let query_len = rows.len();
     let centroid_len = centroid.len();
-    let free_query_overhang = query_len > centroid_len;
-    let free_target_overhang = centroid_len > query_len;
+    let free_query_overhang = true;
+    let free_target_overhang = true;
 
     let num_blocks = centroid_len.div_ceil(16);
     let full_blocks = centroid_len / 16;
@@ -1607,13 +1623,15 @@ impl WasmUniformDpCtx<'_> {
 
         // SAFETY: `h_ptr` and `f_ptr` have `centroid_len + 17` elements.
         unsafe {
+            let f_first = row.gap_open.saturating_add(row.gap_ext);
+            let e_first = e_open.saturating_add(e_ext);
             let lut_lo = v128_load(row.lut_lo.as_ptr().cast::<v128>());
             let lut_hi = v128_load(row.lut_hi.as_ptr().cast::<v128>());
-            let v_f_open = i16x8_splat(row.gap_open);
+            let v_f_open = i16x8_splat(f_first);
             let v_f_ext = i16x8_splat(row.gap_ext);
             let v_f_open_tail = v128_bitselect(self.v_f_open_last, v_f_open, self.v_last_mask);
             let v_f_ext_tail = v128_bitselect(self.v_f_ext_last, v_f_ext, self.v_last_mask);
-            let v_e_open = i16x8_splat(e_open);
+            let v_e_open = i16x8_splat(e_first);
             let v_e_ext = i16x8_splat(e_ext);
             let v_2e_ext = i16x8_splat(e_ext.saturating_mul(2));
             let v_4e_ext = i16x8_splat(e_ext.saturating_mul(4));
@@ -1662,7 +1680,7 @@ impl WasmUniformDpCtx<'_> {
                 let v_curr = i16x8_max(diag, f_curr);
 
                 let e_in =
-                    select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_open));
+                    select_max_i16(e_val.saturating_add(e_ext), h_left.saturating_add(e_first));
                 let v_open = i16x8_add_sat(v_curr, v_e_open);
                 let a = i16x8_replace_lane::<0>(
                     i16x8_shuffle::<0, 0, 1, 2, 3, 4, 5, 6>(v_open, v_open),
@@ -1715,8 +1733,8 @@ unsafe fn score_uniform_i16_matrix_wasm_simd128(
 
     let query_len = rows.len();
     let centroid_len = centroid.len();
-    let free_query_overhang = query_len > centroid_len;
-    let free_target_overhang = centroid_len > query_len;
+    let free_query_overhang = true;
+    let free_target_overhang = true;
 
     let num_blocks = centroid_len.div_ceil(8);
     let full_blocks = centroid_len / 8;
@@ -1913,7 +1931,7 @@ impl StripedPssmProfileI16 {
         let num_segs = query_len.div_ceil(16);
         let last_q_seg = (query_len - 1) % num_segs;
         let last_q_lane = (query_len - 1) / num_segs;
-        let first_row_f_open = col_gaps[0].0;
+        let first_row_f_open = col_gaps[0].0.saturating_add(col_gaps[0].1);
 
         let mut sub_vecs = vec![SimdVecI16::ZERO; Residue::COUNT * num_segs].into_boxed_slice();
         let mut h_init_penalized = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
@@ -1943,26 +1961,29 @@ impl StripedPssmProfileI16 {
                     valid_q_mask[seg].0[k] = -1i16;
                     h_init_penalized[seg].0[k] = -i16::try_from(q + 1).unwrap_or(i16::MAX);
                     let (go, ge) = col_gaps[q];
-                    e_open_free_query[seg].0[k] = go;
-                    e_ext_free_query[seg].0[k] = ge;
+                    let go_first = go.saturating_add(ge);
                     if q + 1 == query_len {
+                        e_open_free_query[seg].0[k] = 0;
+                        e_ext_free_query[seg].0[k] = 0;
                         e_open_free_target[seg].0[k] = 0;
                         e_ext_free_target[seg].0[k] = 0;
-                        e_open_equal[seg].0[k] = -1;
-                        e_ext_equal[seg].0[k] = -1;
+                        e_open_equal[seg].0[k] = 0;
+                        e_ext_equal[seg].0[k] = 0;
                     } else {
-                        e_open_free_target[seg].0[k] = go;
+                        e_open_free_query[seg].0[k] = go_first;
+                        e_ext_free_query[seg].0[k] = ge;
+                        e_open_free_target[seg].0[k] = go_first;
                         e_ext_free_target[seg].0[k] = ge;
-                        e_open_equal[seg].0[k] = go;
+                        e_open_equal[seg].0[k] = go_first;
                         e_ext_equal[seg].0[k] = ge;
                     }
                 }
                 if q + 1 < query_len {
                     let (next_go, next_ge) = col_gaps[q + 1];
-                    next_f_open[seg].0[k] = next_go;
+                    next_f_open[seg].0[k] = next_go.saturating_add(next_ge);
                     next_f_ext[seg].0[k] = next_ge;
-                    last_col_next_f_open[seg].0[k] = -1;
-                    last_col_next_f_ext[seg].0[k] = -1;
+                    last_col_next_f_open[seg].0[k] = 0;
+                    last_col_next_f_ext[seg].0[k] = 0;
                 }
             }
         }
@@ -2019,8 +2040,8 @@ pub fn score_striped_pssm_i16_scalar(profile: &StripedPssmProfileI16, centroid: 
         return 0;
     }
     let num_segs = profile.num_segs;
-    let free_query_overhang = query_len > centroid_len;
-    let free_target_overhang = centroid_len > query_len;
+    let free_query_overhang = true;
+    let free_target_overhang = true;
     let (e_open, e_ext) = profile.select_e_gap_vecs(centroid_len);
 
     let mut v_h = [SimdVecI16::ZERO; MAX_SEGS];
@@ -2278,11 +2299,10 @@ unsafe fn score_striped_pssm_i16_avx2(
     };
 
     const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
-    let query_len = profile.query_len;
     let centroid_len = centroid.len();
     let num_segs = profile.num_segs;
-    let free_query_overhang = query_len > centroid_len;
-    let free_target_overhang = centroid_len > query_len;
+    let free_query_overhang = true;
+    let free_target_overhang = true;
     let (e_open, e_ext) = profile.select_e_gap_vecs(centroid_len);
     let h_init = if free_query_overhang {
         &profile.h_init_free_query
@@ -2541,11 +2561,10 @@ unsafe fn score_striped_pssm_i16_wasm_simd128(
     centroid: &[Residue],
 ) -> i32 {
     const MAX_SEGS: usize = MAX_I16_SCORE_ONLY_DP_LEN / 16;
-    let query_len = profile.query_len;
     let centroid_len = centroid.len();
     let num_segs = profile.num_segs;
-    let free_query_overhang = query_len > centroid_len;
-    let free_target_overhang = centroid_len > query_len;
+    let free_query_overhang = true;
+    let free_target_overhang = true;
     let (e_open, e_ext) = profile.select_e_gap_vecs(centroid_len);
     let h_init = if free_query_overhang {
         &profile.h_init_free_query
@@ -2903,11 +2922,6 @@ mod wave6_dp_tests {
                     f.clear();
                     h.resize(centroid_len + 17, 0);
                     f.resize(centroid_len + 17, NEG_INF_I16);
-                    if centroid_len <= query_len {
-                        for (col, slot) in h[..=centroid_len].iter_mut().enumerate() {
-                            *slot = -i16::try_from(col).unwrap_or(i16::MAX);
-                        }
-                    }
                 };
 
                 let mut h_scalar = Vec::new();
@@ -2976,11 +2990,6 @@ mod wave6_dp_tests {
 
                 let mut h_row = vec![0i16; centroid_len + 17];
                 let mut f_row = vec![NEG_INF_I16; centroid_len + 17];
-                if centroid_len <= query_len {
-                    for (col, slot) in h_row[..=centroid_len].iter_mut().enumerate() {
-                        *slot = -i16::try_from(col).unwrap_or(i16::MAX);
-                    }
-                }
                 let expected = score_uniform_i16_matrix_scalar(
                     &row_major_rows,
                     &centroid,
