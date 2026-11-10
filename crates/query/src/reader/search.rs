@@ -1,12 +1,12 @@
 //! Homology Search, Prosite Scan, & Metadata Facet Filtering (`pvault_query::reader::search`).
 
+pub use super::motif_and_facet_search::{ClusterFacetFilter, PrositeMemberHit, PrositeScanMode};
 pub use crate::reader::lookup::{
     ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,
     evaluate_column_constraint, project_delta_columns,
 };
 
-use crate::prosite::{MotifSpan, PrositePattern, query_prosite_candidate_clusters};
-use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_with_lut_into};
+use crate::prosite::PrositePattern;
 use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
@@ -17,12 +17,8 @@ use pvault_core::search::{
     compute_local_composition_bias, expand_pssm_open_syncmers, extract_open_syncmers_residues,
     homolog_centroid_len_bounds, min_raw_score_for_e_value, with_tls_aligner_scratch,
 };
-use pvault_core::types::{
-    BiophysicsColumnId, ClusterId, ClusterMemberRole, EntropyBin, LengthBucket, MemberPos,
-    PercentageRange, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
-};
+use pvault_core::types::{ClusterId, EntropyBin, RawClusterMeta, Residue, SeqId, SequenceDelta};
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::metadata::MonotonicRunBitmap;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::syncmer_index::{
     SYNCMER_SHORTLIST_GATE, SyncmerBatchQuerySpec, query_syncmer_shortlist,
@@ -150,70 +146,43 @@ impl Default for HomologSearchParams<'_> {
     }
 }
 
-/// PROSITE motif scanning scope (`1 byte`, non-zero niche: `size_of::<Option<PrositeScanMode>>() == 1`).
-#[repr(u8)]
-#[derive(
-    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum PrositeScanMode {
-    /// Fast zero-I/O scan over 5-bit packed cluster centroids in Section 3 (`CentroidArena`).
-    #[default]
-    CentroidFast = 1,
-    /// Deep member-level scan across decoded sequences in a cluster.
-    DeepClusterMembers = 2,
-}
+/// Zero-cost packed Stage 0 Syncmer cluster candidate vote (`(cluster_id << 8) | votes`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PackedClusterVote(u64);
 
-const _: () = assert!(core::mem::size_of::<Option<PrositeScanMode>>() == 1);
-
-/// Member-level PROSITE motif match with 1-based inclusive [`MotifSpan`] coordinates.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct PrositeMemberHit {
-    pub seq_id: SeqId,
-    pub cluster_id: ClusterId,
-    pub spans: Vec<MotifSpan>,
-}
-
-/// Interactive facet predicate for The Construct & Homolog Workbench.
-/// Evaluates in `< 1 ms` using `RoaringBitmap` intersections + zero-I/O `RawSeqEntry` scans.
-#[derive(Clone, Debug)]
-pub struct ClusterFacetFilter<'a> {
-    pub tax_ids: &'a [TaxId],
-    pub exclude_tax_ids: &'a [TaxId],
-    pub length_buckets: &'a [LengthBucket],
-    pub pct_id: PercentageRange,
-    pub coverage: PercentageRange,
-    pub seq_len_range: Option<core::ops::RangeInclusive<MemberPos>>,
-    pub candidate_seqs: Option<&'a RoaringBitmap>,
-}
-
-impl Default for ClusterFacetFilter<'_> {
-    fn default() -> Self {
-        Self {
-            tax_ids: &[],
-            exclude_tax_ids: &[],
-            length_buckets: &[],
-            pct_id: PercentageRange::ALL,
-            coverage: PercentageRange::ALL,
-            seq_len_range: None,
-            candidate_seqs: None,
-        }
-    }
-}
-
-impl ClusterFacetFilter<'_> {
-    /// Returns `true` when no facet, percentage range, length range, or candidate bitmap constraint is active.
+impl PackedClusterVote {
+    /// Packs `cluster_id` in the upper 32 bits (`bits 8..40`) and `votes` in the low 8 bits (`bits 0..8`).
     #[inline]
     #[must_use]
-    pub fn is_unconstrained(&self) -> bool {
-        self.tax_ids.is_empty()
-            && self.exclude_tax_ids.is_empty()
-            && self.length_buckets.is_empty()
-            && self.pct_id.is_unconstrained()
-            && self.coverage.is_unconstrained()
-            && self.seq_len_range.is_none()
-            && self.candidate_seqs.is_none()
+    pub const fn pack(cluster_id: u32, votes: u8) -> Self {
+        Self(((cluster_id as u64) << 8) | (votes as u64))
     }
+
+    /// Extracts the 32-bit `cluster_id` (`bits 8..40`).
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "upper bits hold u32 ClusterId"
+    )]
+    pub const fn cluster_id(self) -> u32 {
+        (self.0 >> 8) as u32
+    }
+
+    /// Extracts the 8-bit `votes` weight (`bits 0..8`).
+    #[inline]
+    #[must_use]
+    pub const fn votes(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+}
+
+/// Coalesced Stage 0 Syncmer cluster candidate with accumulated vote count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage0ClusterCandidate {
+    pub cluster_id: u32,
+    pub votes: u8,
 }
 
 pub trait VaultSearchExt<S: VaultStorage> {
@@ -1034,7 +1003,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         view: &pvault_storage::format::PinnedIndexView<'_>,
         seen_clusters: &RoaringBitmap,
         shortlist_spec: &ProfilePassShortlistSpec<'_>,
-    ) -> Vec<(u32, u8)> {
+    ) -> Vec<Stage0ClusterCandidate> {
         let seed_centroids = shortlist_spec.seed_centroids;
         let pssm = shortlist_spec.pssm;
         let candidate_seqs = self.params.candidate_seqs;
@@ -1126,7 +1095,7 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
 
         let batch_results =
             query_syncmer_shortlist_batch(syncmer_view, &specs, view, candidate_seqs);
-        let mut raw_cands: Vec<u64> = Vec::with_capacity(32_768);
+        let mut raw_cands: Vec<PackedClusterVote> = Vec::with_capacity(32_768);
         for (opt_cands, weight) in batch_results.into_iter().zip(weights) {
             if let Some(cands) = opt_cands {
                 push_weighted_stage0_candidates(&cands, &mut raw_cands, weight);
@@ -1207,7 +1176,9 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
                 .into_par_iter()
                 .fold(
                     || pvault_core::sort::TopKU64Selector::with_capacity(shortlist_cap),
-                    |mut sel, (raw_cid, votes)| {
+                    |mut sel, cand| {
+                        let raw_cid = cand.cluster_id;
+                        let votes = cand.votes;
                         if let Some(cid) = ClusterId::new(raw_cid)
                             && let Some(meta) = view.cluster_meta(cid)
                             && let Some(key) = self.score_pass2_candidate_packed(
@@ -1502,11 +1473,18 @@ fn push_or_merge_pass2_syncmer_spec<'a>(
 }
 
 #[inline]
-fn push_weighted_stage0_candidates(cands: &[usize], raw_cands: &mut Vec<u64>, weight: u8) {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "c_idx fits in u32 ClusterId"
+)]
+fn push_weighted_stage0_candidates(
+    cands: &[usize],
+    raw_cands: &mut Vec<PackedClusterVote>,
+    weight: u8,
+) {
     raw_cands.reserve(cands.len());
-    let w64 = u64::from(weight);
     for &c_idx in cands {
-        raw_cands.push(((c_idx as u64) << 8) | w64);
+        raw_cands.push(PackedClusterVote::pack(c_idx as u32, weight));
     }
 }
 
@@ -1617,38 +1595,44 @@ fn build_seed_cohort_buckets_from_csr(
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "upper bits hold u32 ClusterId and low 8 bits hold u8 weight"
-)]
-fn coalesce_and_cap_stage0_votes(mut raw_cands: Vec<u64>) -> Vec<(u32, u8)> {
+fn coalesce_and_cap_stage0_votes(
+    mut raw_cands: Vec<PackedClusterVote>,
+) -> Vec<Stage0ClusterCandidate> {
     if raw_cands.is_empty() {
         return Vec::new();
     }
     raw_cands.sort_unstable();
-    let mut coalesced: Vec<(u32, u8)> =
+    let mut coalesced: Vec<Stage0ClusterCandidate> =
         Vec::with_capacity(raw_cands.len().min(MAX_PASS2_STAGE1_CANDIDATES));
     let first = raw_cands[0];
-    let mut cur_cid = (first >> 8) as u32;
-    let mut cur_votes = (first & 0xFF) as u8;
+    let mut cur_cid = first.cluster_id();
+    let mut cur_votes = first.votes();
     for &packed in &raw_cands[1..] {
-        let cid = (packed >> 8) as u32;
-        let w = (packed & 0xFF) as u8;
+        let cid = packed.cluster_id();
+        let w = packed.votes();
         if cid == cur_cid {
             cur_votes = cur_votes.saturating_add(w);
         } else {
-            coalesced.push((cur_cid, cur_votes));
+            coalesced.push(Stage0ClusterCandidate {
+                cluster_id: cur_cid,
+                votes: cur_votes,
+            });
             cur_cid = cid;
             cur_votes = w;
         }
     }
-    coalesced.push((cur_cid, cur_votes));
+    coalesced.push(Stage0ClusterCandidate {
+        cluster_id: cur_cid,
+        votes: cur_votes,
+    });
     if coalesced.len() > MAX_PASS2_STAGE1_CANDIDATES {
         coalesced.select_nth_unstable_by(MAX_PASS2_STAGE1_CANDIDATES, |a, b| {
-            b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            b.votes
+                .cmp(&a.votes)
+                .then_with(|| a.cluster_id.cmp(&b.cluster_id))
         });
         coalesced.truncate(MAX_PASS2_STAGE1_CANDIDATES);
-        coalesced.sort_unstable_by_key(|&(cid, _)| cid);
+        coalesced.sort_unstable_by_key(|cand| cand.cluster_id);
     }
     coalesced
 }
@@ -1664,390 +1648,6 @@ fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
     });
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum CentroidScanOutputMode {
-    ExpandClusterMembers,
-    CentroidSeqIdOnly,
-}
-
-impl CentroidScanOutputMode {
-    #[inline]
-    const fn expands_cluster_members(self) -> bool {
-        matches!(self, Self::ExpandClusterMembers)
-    }
-}
-
-#[derive(Copy, Clone)]
-struct CentroidSoaPrefilter<'a> {
-    min_len_u16: u16,
-    max_len_u16: u16,
-    min_cys_u8: u8,
-    min_pro_u8: u8,
-    min_trp_tyr_u8: u8,
-    cys_col: Option<&'a [u8]>,
-    pro_col: Option<&'a [u8]>,
-    trp_tyr_col: Option<&'a [u8]>,
-    hydro_col: Option<(&'a [u8], &'a [u8], [u8; 32])>,
-}
-
-impl<'a> CentroidSoaPrefilter<'a> {
-    fn new(
-        view: &'a pvault_storage::format::PinnedIndexView<'a>,
-        pattern: &'a PrositePattern,
-    ) -> Self {
-        let comp = pattern.composition_bounds();
-        let min_len_u16 = comp.min_len;
-        let max_len_u16 = comp.max_len.unwrap_or(u16::MAX);
-        let min_cys_u8 = u8::try_from(comp.min_cys.min(255)).unwrap_or(u8::MAX);
-        let min_pro_u8 = u8::try_from(comp.min_pro.min(255)).unwrap_or(u8::MAX);
-        let min_trp_tyr_u8 = u8::try_from(comp.min_trp_tyr.min(255)).unwrap_or(u8::MAX);
-        let soa = view.soa_biophys();
-        let cys_col = (min_cys_u8 > 0)
-            .then(|| soa.map(|s| s.column(BiophysicsColumnId::CysCount)))
-            .flatten();
-        let pro_col = (min_pro_u8 > 0)
-            .then(|| soa.map(|s| s.column(BiophysicsColumnId::ProCount)))
-            .flatten();
-        let trp_tyr_col = (min_trp_tyr_u8 > 0)
-            .then(|| soa.map(|s| s.column(BiophysicsColumnId::TrpTyrCount)))
-            .flatten();
-        let hydro_col = (comp.min_max_hydro_19_no_wy_tenths > 0
-            || comp.min_max_hydro_19_tenths > 0)
-            .then(|| {
-                let s = soa?;
-                let mut req_biased_by_wy = [1u8; 32];
-                for (w, slot) in req_biased_by_wy.iter_mut().enumerate() {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "w is bounded by 0..32, which fits in u8"
-                    )]
-                    if let Some(q) = comp.required_min_hydro_19_q(w as u8) {
-                        *slot = q.cast_unsigned() ^ 0x80;
-                    }
-                }
-                (req_biased_by_wy[0] > 1).then(|| {
-                    (
-                        s.column(BiophysicsColumnId::MaxHydropathyWindow19),
-                        s.column(BiophysicsColumnId::TrpTyrCount),
-                        req_biased_by_wy,
-                    )
-                })
-            })
-            .flatten();
-        Self {
-            min_len_u16,
-            max_len_u16,
-            min_cys_u8,
-            min_pro_u8,
-            min_trp_tyr_u8,
-            cys_col,
-            pro_col,
-            trp_tyr_col,
-            hydro_col,
-        }
-    }
-
-    #[inline]
-    const fn matches_len(&self, len: u16) -> bool {
-        len >= self.min_len_u16 && len <= self.max_len_u16
-    }
-
-    #[inline]
-    fn passes(&self, first_seq_id: u32, len: u16) -> bool {
-        if !self.matches_len(len) {
-            return false;
-        }
-        let idx = first_seq_id as usize;
-        if let Some(col) = self.cys_col
-            && col.get(idx).is_some_and(|&v| v < self.min_cys_u8)
-        {
-            return false;
-        }
-        if let Some(col) = self.pro_col
-            && col.get(idx).is_some_and(|&v| v < self.min_pro_u8)
-        {
-            return false;
-        }
-        if let Some(col) = self.trp_tyr_col
-            && col.get(idx).is_some_and(|&v| v < self.min_trp_tyr_u8)
-        {
-            return false;
-        }
-        if let Some((h_col, wy_col, ref req_lut)) = self.hydro_col
-            && let (Some(&h_biased), Some(&wy)) = (h_col.get(idx), wy_col.get(idx))
-            && h_biased < req_lut[(wy as usize).min(31)]
-        {
-            return false;
-        }
-        true
-    }
-}
-
-#[derive(Copy, Clone)]
-struct CentroidMotifScanner<'a> {
-    view: &'a pvault_storage::format::PinnedIndexView<'a>,
-    arena: &'a [u8],
-    pattern: &'a PrositePattern,
-    candidate_seqs: Option<&'a RoaringBitmap>,
-    mode: CentroidScanOutputMode,
-    prefilter: CentroidSoaPrefilter<'a>,
-}
-
-impl<'a> CentroidMotifScanner<'a> {
-    fn new(
-        view: &'a pvault_storage::format::PinnedIndexView<'a>,
-        pattern: &'a PrositePattern,
-        candidate_seqs: Option<&'a RoaringBitmap>,
-        mode: CentroidScanOutputMode,
-    ) -> Self {
-        Self {
-            view,
-            arena: view.centroid_aa_arena(),
-            pattern,
-            candidate_seqs,
-            mode,
-            prefilter: CentroidSoaPrefilter::new(view, pattern),
-        }
-    }
-
-    #[inline]
-    fn test_centroid_at(&self, off: usize, len: u16, first_seq_id: u32) -> bool {
-        if !self.prefilter.passes(first_seq_id, len) {
-            return false;
-        }
-        let aa_bytes = packed_5bit_byte_len(len as usize);
-        let Some(slice) = self.arena.get(off..off + aa_bytes) else {
-            return false;
-        };
-        self.pattern.is_match_packed(slice, len)
-    }
-
-    fn scan_syncmer_shortlist(&self, shortlist: &[usize]) -> RoaringBitmap {
-        if shortlist.is_empty() {
-            return RoaringBitmap::new();
-        }
-        let expand = self.mode.expands_cluster_members();
-        let mut out = shortlist
-            .par_chunks(1024)
-            .map(|cid_chunk| {
-                let mut local_bm = MonotonicRunBitmap::new();
-                for &c_idx in cid_chunk {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "c_idx fits in u32 ClusterId"
-                    )]
-                    let Some(cid) = ClusterId::new(c_idx as u32) else {
-                        continue;
-                    };
-                    let Some(meta) = self.view.cluster_meta(cid) else {
-                        continue;
-                    };
-                    if !expand
-                        && let Some(filter_bm) = self.candidate_seqs
-                        && !filter_bm.contains(meta.first_seq_id)
-                    {
-                        continue;
-                    }
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "64-bit centroid_data_offset maps directly into 64-bit CentroidArena slice"
-                    )]
-                    let off = meta.centroid_data_offset as usize;
-                    if self.test_centroid_at(off, meta.centroid_len, meta.first_seq_id) {
-                        if expand {
-                            local_bm.push_monotonic_range(meta.seq_id_range());
-                        } else {
-                            local_bm.push_monotonic(meta.first_seq_id);
-                        }
-                    }
-                }
-                local_bm.into_bitmap()
-            })
-            .reduce(
-                RoaringBitmap::new,
-                pvault_storage::reader::merge_disjoint_roaring_pair,
-            );
-        if expand && let Some(filter_bm) = self.candidate_seqs {
-            out &= filter_bm;
-        }
-        out
-    }
-
-    fn scan_chunk(&self, start_c: usize, end_c: usize) -> RoaringBitmap {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "start_c and end_c fit in u32 ClusterId"
-        )]
-        if let Some(filter_bm) = self.candidate_seqs
-            && let (Some(first_cid), Some(last_cid)) = (
-                ClusterId::new(start_c as u32),
-                ClusterId::new((end_c - 1) as u32),
-            )
-        {
-            let chunk_seq_start = self.view.cluster_seq_id_range(first_cid).start;
-            let chunk_seq_end = self.view.cluster_seq_id_range(last_cid).end;
-            if filter_bm.range_cardinality(chunk_seq_start..chunk_seq_end) == 0 {
-                return RoaringBitmap::new();
-            }
-        }
-
-        let mut local_bm = MonotonicRunBitmap::new();
-        let num_multi_clusters = self.view.num_multi_clusters();
-        let multi_end_c = end_c.min(num_multi_clusters);
-        if start_c < multi_end_c {
-            self.scan_range_a_slice(
-                start_c,
-                self.view.clusters().subslice(start_c..multi_end_c),
-                &mut local_bm,
-            );
-        }
-        let single_start_c = start_c.max(num_multi_clusters);
-        if single_start_c < end_c {
-            self.scan_range_b_slice(single_start_c, end_c, &mut local_bm);
-        }
-        local_bm.into_bitmap()
-    }
-
-    fn scan_range_a_slice(
-        &self,
-        start_c: usize,
-        cluster_slice: pvault_storage::format::ClusterDirView<'_>,
-        local_bm: &mut MonotonicRunBitmap,
-    ) {
-        if cluster_slice.is_empty() {
-            return;
-        }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "start_c fits in u32 ClusterId and 64-bit offset maps into CentroidArena slice"
-        )]
-        let mut running_off = ClusterId::new(start_c as u32)
-            .and_then(|cid| self.view.canonical_seq_offset(cid))
-            .unwrap_or(0) as usize;
-        let expand = self.mode.expands_cluster_members();
-        for rel_c in 0..cluster_slice.len() {
-            let hot_meta = cluster_slice.hot_meta_at(rel_c);
-            let len = hot_meta.centroid_len;
-            let off = running_off;
-            running_off += packed_5bit_byte_len(len as usize);
-            if !self.prefilter.matches_len(len) {
-                continue;
-            }
-            let first_seq_id = hot_meta.first_seq_id;
-            let seq_range = hot_meta.seq_id_range();
-            if let Some(filter_bm) = self.candidate_seqs {
-                let has_cand = if expand {
-                    filter_bm.range_cardinality(seq_range.clone()) > 0
-                } else {
-                    filter_bm.contains(first_seq_id)
-                };
-                if !has_cand {
-                    continue;
-                }
-            }
-            if self.test_centroid_at(off, len, first_seq_id) {
-                if expand {
-                    local_bm.push_monotonic_range(seq_range);
-                } else {
-                    local_bm.push_monotonic(first_seq_id);
-                }
-            }
-        }
-    }
-
-    fn scan_range_b_slice(
-        &self,
-        single_start_c: usize,
-        end_c: usize,
-        local_bm: &mut MonotonicRunBitmap,
-    ) {
-        let num_multi_clusters = self.view.num_multi_clusters();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "multi_member_seq_end fits in usize on 64-bit host"
-        )]
-        let multi_member_seq_end = self.view.header().multi_member_seq_end as usize;
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "single_start_c fits in u32 ClusterId and 64-bit offset maps into slice"
-        )]
-        let mut running_off = ClusterId::new(single_start_c as u32)
-            .and_then(|cid| self.view.canonical_seq_offset(cid))
-            .unwrap_or(0) as usize;
-        let start_seq_idx = multi_member_seq_end + (single_start_c - num_multi_clusters);
-        let end_seq_idx = multi_member_seq_end + (end_c - num_multi_clusters);
-        let Some(singleton_lens) = self.view.seq_lens().get(start_seq_idx..end_seq_idx) else {
-            return;
-        };
-        for (rel, &len) in singleton_lens.iter().enumerate() {
-            let off = running_off;
-            running_off += packed_5bit_byte_len(len as usize);
-            if !self.prefilter.matches_len(len) {
-                continue;
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "SeqDir count is bounded by u32::MAX"
-            )]
-            let first_seq_id = (start_seq_idx + rel) as u32;
-            if let Some(filter_bm) = self.candidate_seqs
-                && !filter_bm.contains(first_seq_id)
-            {
-                continue;
-            }
-            if self.test_centroid_at(off, len, first_seq_id) {
-                local_bm.push_monotonic(first_seq_id);
-            }
-        }
-    }
-}
-
-fn scan_centroids_prosite_with_mode<S: VaultStorage>(
-    reader: &VaultReader<S>,
-    pattern: &PrositePattern,
-    candidate_seqs: Option<&RoaringBitmap>,
-    mode: CentroidScanOutputMode,
-) -> RoaringBitmap {
-    let view = reader.index_view();
-    let total_clusters = view.num_clusters();
-    if total_clusters == 0 {
-        return RoaringBitmap::new();
-    }
-    let scanner = CentroidMotifScanner::new(&view, pattern, candidate_seqs, mode);
-
-    if let Some(syncmer_view) = view.syncmer_index()
-        && let Some(shortlist) =
-            query_prosite_candidate_clusters(syncmer_view, pattern, &view, candidate_seqs)
-    {
-        return scanner.scan_syncmer_shortlist(&shortlist);
-    }
-
-    let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-    let chunk_len = total_clusters.div_ceil(target_chunks).max(256);
-    let mut out = {
-        let _seq_guard = reader.scoped_sequential_centroids();
-        let num_chunks = total_clusters.div_ceil(chunk_len);
-        (0..num_chunks)
-            .into_par_iter()
-            .map(|chunk_idx| {
-                let start_c = chunk_idx * chunk_len;
-                let end_c = (start_c + chunk_len).min(total_clusters);
-                scanner.scan_chunk(start_c, end_c)
-            })
-            .reduce(
-                RoaringBitmap::new,
-                pvault_storage::reader::merge_disjoint_roaring_pair,
-            )
-    };
-
-    if mode.expands_cluster_members()
-        && let Some(filter_bm) = candidate_seqs
-    {
-        out &= filter_bm;
-    }
-    out
-}
-
 impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
     /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
     /// `PrositePattern` (`rayon` data-parallel, zero I/O), expanding matching centroids to their cluster members.
@@ -2056,12 +1656,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         pattern: &PrositePattern,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
-        scan_centroids_prosite_with_mode(
-            self,
-            pattern,
-            candidate_seqs,
-            CentroidScanOutputMode::ExpandClusterMembers,
-        )
+        super::motif_and_facet_search::scan_centroids_prosite(self, pattern, candidate_seqs)
     }
 
     /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
@@ -2071,12 +1666,7 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         pattern: &PrositePattern,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
-        scan_centroids_prosite_with_mode(
-            self,
-            pattern,
-            candidate_seqs,
-            CentroidScanOutputMode::CentroidSeqIdOnly,
-        )
+        super::motif_and_facet_search::scan_centroid_seq_ids_prosite(self, pattern, candidate_seqs)
     }
 
     /// Deep member-level PROSITE/ELM motif scanner:
@@ -2087,75 +1677,12 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         pattern: &PrositePattern,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> anyhow::Result<Vec<PrositeMemberHit>> {
-        let view = self.index_view();
-        let meta = view
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
-        let profile = self.unpack_centroid_profile(cluster_id)?;
-        let centroid_spans = pattern.find_all_spans(&profile.residues);
-
-        let mut block_bytes: Option<bytes::Bytes> = None;
-        let mut hits = Vec::new();
-        let mut seq_buf = Vec::with_capacity(usize::from(meta.centroid_len) + 64);
-
-        for raw_id in meta.seq_id_range() {
-            if let Some(bm) = candidate_seqs
-                && !bm.contains(raw_id)
-            {
-                continue;
-            }
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            let Some((entry, role)) = view.resolve_cluster_member(cluster_id, &meta, seq_id) else {
-                continue;
-            };
-            match role {
-                ClusterMemberRole::Centroid => {
-                    if !centroid_spans.is_empty() {
-                        hits.push(PrositeMemberHit {
-                            seq_id,
-                            cluster_id,
-                            spans: centroid_spans.clone(),
-                        });
-                    }
-                }
-                ClusterMemberRole::DeltaRecord { .. } => {
-                    let block = if let Some(b) = &block_bytes {
-                        b
-                    } else {
-                        let extent = meta
-                            .delta_extent()
-                            .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-                        let fetched = self.storage().fetch_extent(extent)?;
-                        block_bytes.insert(fetched)
-                    };
-                    let Some(rec) = role.slice_from_block(block) else {
-                        continue;
-                    };
-                    let ctx = DeltaDecodeContext {
-                        tables: &view.header().global_rans_cdfs,
-                        luts: self.decode_luts(),
-                        centroid: &profile.residues,
-                        col_entropy_bins: &profile.entropy_bins,
-                        pct_id_to_centroid: entry.pct_id_to_centroid,
-                    };
-                    seq_buf.clear();
-                    if decode_record_to_sequence_with_lut_into(&ctx, rec, &mut seq_buf).is_err() {
-                        continue;
-                    }
-                    let spans = pattern.find_all_spans(&seq_buf);
-                    if !spans.is_empty() {
-                        hits.push(PrositeMemberHit {
-                            seq_id,
-                            cluster_id,
-                            spans,
-                        });
-                    }
-                }
-            }
-        }
-        Ok(hits)
+        super::motif_and_facet_search::scan_cluster_members_prosite(
+            self,
+            cluster_id,
+            pattern,
+            candidate_seqs,
+        )
     }
 
     /// Aligns `query` in parallel across all (or filtered) centroids in the pinned `CentroidArena`
@@ -2299,100 +1826,15 @@ impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
         cluster_id: ClusterId,
         filter: &ClusterFacetFilter<'_>,
     ) -> anyhow::Result<RoaringBitmap> {
-        let view = self.index_view();
-        let meta = view
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
-        let seq_range = meta.seq_id_range();
-
-        let mut candidates = RoaringBitmap::new();
-        pvault_storage::metadata::insert_range_non_run(
-            &mut candidates,
-            seq_range.start,
-            seq_range.end,
-        );
-
-        if let Some(cand_bm) = filter.candidate_seqs {
-            candidates &= cand_bm;
-            if candidates.is_empty() {
-                return Ok(candidates);
-            }
-        }
-
-        if !filter.tax_ids.is_empty() {
-            let mut tax_union = RoaringBitmap::new();
-            for &tax_id in filter.tax_ids {
-                if let Some(bm) = self.metadata().bitmap_for_tax(tax_id) {
-                    tax_union |= bm;
-                }
-            }
-            candidates &= tax_union;
-            if candidates.is_empty() {
-                return Ok(candidates);
-            }
-        }
-
-        if !filter.exclude_tax_ids.is_empty() {
-            for &excl_tax in filter.exclude_tax_ids {
-                if let Some(bm) = self.metadata().bitmap_for_tax(excl_tax) {
-                    candidates -= bm;
-                }
-            }
-            if candidates.is_empty() {
-                return Ok(candidates);
-            }
-        }
-
-        if !filter.length_buckets.is_empty() {
-            let mut len_union = RoaringBitmap::new();
-            for &lb in filter.length_buckets {
-                len_union |= self.metadata().bitmap_for_length_bucket(lb);
-            }
-            candidates &= len_union;
-            if candidates.is_empty() {
-                return Ok(candidates);
-            }
-        }
-
-        let needs_entry_scan = !filter.pct_id.is_unconstrained()
-            || !filter.coverage.is_unconstrained()
-            || filter.seq_len_range.is_some();
-
-        if !needs_entry_scan {
-            return Ok(candidates);
-        }
-
-        let mut refined = MonotonicRunBitmap::new();
-        for raw_id in candidates {
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
-            let Some(entry) = view.seq_entry_in_cluster(cluster_id, meta.first_seq_id, seq_id)
-            else {
-                continue;
-            };
-            if !filter.pct_id.contains_raw(entry.pct_id_to_centroid)
-                || !filter.coverage.contains_raw(entry.cov_to_centroid)
-            {
-                continue;
-            }
-            if let Some(ref len_rng) = filter.seq_len_range
-                && !len_rng.contains(&MemberPos(entry.seq_len))
-            {
-                continue;
-            }
-            refined.push_monotonic(raw_id);
-        }
-
-        Ok(refined.into_bitmap())
+        super::motif_and_facet_search::filter_cluster_members(self, cluster_id, filter)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        SYNCMER_SHORTLIST_GATE, SyncmerBatchQuerySpec, SyncmerBucketId,
-        coalesce_and_cap_stage0_votes, push_or_merge_pass2_syncmer_spec,
+        PackedClusterVote, SYNCMER_SHORTLIST_GATE, Stage0ClusterCandidate, SyncmerBatchQuerySpec,
+        SyncmerBucketId, coalesce_and_cap_stage0_votes, push_or_merge_pass2_syncmer_spec,
         select_frontier_seed_indices, select_strided_indices,
     };
 
@@ -2514,16 +1956,37 @@ mod tests {
 
     #[test]
     fn test_coalesce_and_cap_stage0_votes_merges_runs_deterministically() {
-        let pack = |c: u32, w: u8| (u64::from(c) << 8) | u64::from(w);
         let raw = vec![
-            pack(42, 1),
-            pack(7, 1),
-            pack(42, 2),
-            pack(19, 1),
-            pack(7, 1),
-            pack(100, 1),
+            PackedClusterVote::pack(42, 1),
+            PackedClusterVote::pack(7, 1),
+            PackedClusterVote::pack(42, 2),
+            PackedClusterVote::pack(19, 1),
+            PackedClusterVote::pack(7, 1),
+            PackedClusterVote::pack(100, 1),
         ];
+        assert_eq!(raw[0].cluster_id(), 42);
+        assert_eq!(raw[0].votes(), 1);
         let coalesced = coalesce_and_cap_stage0_votes(raw);
-        assert_eq!(coalesced, vec![(7, 2), (19, 1), (42, 3), (100, 1)]);
+        assert_eq!(
+            coalesced,
+            vec![
+                Stage0ClusterCandidate {
+                    cluster_id: 7,
+                    votes: 2,
+                },
+                Stage0ClusterCandidate {
+                    cluster_id: 19,
+                    votes: 1,
+                },
+                Stage0ClusterCandidate {
+                    cluster_id: 42,
+                    votes: 3,
+                },
+                Stage0ClusterCandidate {
+                    cluster_id: 100,
+                    votes: 1,
+                },
+            ]
+        );
     }
 }
