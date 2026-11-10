@@ -406,28 +406,22 @@ impl MetadataIndex {
         counts: &mut [u32],
         touched_ranks: &mut Vec<u32>,
     ) {
-        if self.data.seq_tax_u16_count > 0 {
-            let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone()) else {
-                return;
-            };
+        if let Some(slice) = self.data.tax.seq_tax_u16.raw_bytes(&self.data.raw_bytes) {
             let pairs = slice.as_chunks::<2>().0;
             accumulate_window_slice(
                 pairs,
-                self.data.seq_tax_u16_count,
+                self.data.tax.seq_tax_u16.len(),
                 members,
                 chunk_start_seq,
                 chunk_end_seq,
                 |b| u32::from(u16::from_le_bytes(b)),
                 TaxRunAccumulator::new(counts, touched_ranks),
             );
-        } else if self.data.seq_tax_u32_count > 0 {
-            let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone()) else {
-                return;
-            };
+        } else if let Some(slice) = self.data.tax.seq_tax_u32.raw_bytes(&self.data.raw_bytes) {
             let quads = slice.as_chunks::<4>().0;
             accumulate_window_slice(
                 quads,
-                self.data.seq_tax_u32_count,
+                self.data.tax.seq_tax_u32.len(),
                 members,
                 chunk_start_seq,
                 chunk_end_seq,
@@ -446,7 +440,7 @@ impl MetadataIndex {
         self.accumulate_seq_tax_counts_in_window(
             members,
             0,
-            u64::from(self.data.num_seqs),
+            u64::from(self.data.header.num_seqs),
             counts,
             touched_ranks,
         );
@@ -462,7 +456,8 @@ impl MetadataIndex {
             return Vec::new();
         };
         let min_seq = u64::from(kr.min_key) << 16;
-        let max_seq_excl = ((u64::from(kr.max_key) + 1) << 16).min(u64::from(self.data.num_seqs));
+        let max_seq_excl =
+            ((u64::from(kr.max_key) + 1) << 16).min(u64::from(self.data.header.num_seqs));
         if min_seq >= max_seq_excl {
             return Vec::new();
         }
@@ -808,7 +803,7 @@ impl MetadataIndex {
     #[inline]
     fn min_branch_and_bound_members(&self, members: &RoaringBitmap) -> u64 {
         min_branch_and_bound_members_for_span(
-            self.data.num_seqs,
+            self.data.header.num_seqs,
             RoaringKeyRange::from_bitmap(members),
         )
     }
@@ -949,7 +944,7 @@ impl MetadataIndex {
             }
             if let Ok(n_tax_u32) = u32::try_from(n_tax)
                 && let Some(precomputed) = pvtax.lookup_vault_superkingdom_bitmaps(
-                    self.data.num_seqs,
+                    self.data.header.num_seqs,
                     n_tax_u32,
                     self.tax_dir_crc32c(),
                 )
@@ -1048,7 +1043,7 @@ impl MetadataIndex {
         if sk_bms.is_empty() {
             return Vec::new();
         }
-        let is_full_vault = members.len() == u64::from(self.data.num_seqs);
+        let is_full_vault = members.len() == u64::from(self.data.header.num_seqs);
         let mut out = Vec::with_capacity(sk_bms.len());
         for (sk_id, bm) in sk_bms {
             let count = if is_full_vault {

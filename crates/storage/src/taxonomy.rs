@@ -418,7 +418,7 @@ pub struct RawPvtaxHeader {
     pub magic: [u8; 8],
     pub version: u32,
     /// Number of embedded vault superkingdom bitmap tables in Section 5 (`0` if none).
-    pub flags: u32,
+    pub num_vault_sk_tables: u32,
     pub num_nodes: u32,
     pub num_internal_clades: u32,
     pub max_tax_id: u32,
@@ -709,7 +709,7 @@ impl TaxPvtaxBuilder {
         let sec5_len_u32 = u32::try_from(sec5_slice.len()).context("sec5_len overflow")?;
         let total_len = align_up_64(sec5_off + sec5_slice.len());
 
-        hdr.flags = num_vault_sk_tables.to_le();
+        hdr.num_vault_sk_tables = num_vault_sk_tables.to_le();
         hdr.sec5_vault_sk_offset_div64 = sec5_off_div64.to_le();
         hdr.sec5_vault_sk_len = sec5_len_u32.to_le();
         hdr.sec5_vault_sk_crc32c = sec5_crc.to_le();
@@ -778,7 +778,7 @@ impl TaxPvtaxBuilder {
                 && !path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|name| name.starts_with(".tmp_"))
+                    .is_some_and(|name| name.starts_with('.'))
             {
                 paths.push(path);
             }
@@ -1538,7 +1538,7 @@ impl TaxPvtaxBuilder {
         let mut hdr = RawPvtaxHeader {
             magic: PVTAX_MAGIC,
             version: PVTAX_VERSION.to_le(),
-            flags: num_vault_sk_tables.to_le(),
+            num_vault_sk_tables: num_vault_sk_tables.to_le(),
             num_nodes: (n_nodes as u32).to_le(),
             num_internal_clades: (tour.clade_nodes.len() as u32).to_le(),
             max_tax_id: max_tax_id.to_le(),
@@ -2101,7 +2101,7 @@ impl TaxPvtaxView {
     #[inline]
     #[must_use]
     pub const fn num_vault_superkingdom_tables(&self) -> u32 {
-        u32::from_le(self.header.flags)
+        u32::from_le(self.header.num_vault_sk_tables)
     }
 
     /// Looks up the pre-materialized Section 5 superkingdom bitmaps for a `.pvault` matching

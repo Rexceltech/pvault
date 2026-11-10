@@ -410,34 +410,178 @@ impl core::fmt::Debug for ColdPayloadSource {
     }
 }
 
-struct AttributeBitmapSpans {
-    length: [Range<usize>; LengthBucket::COUNT],
-    pe: [Range<usize>; ProteinExistence::COUNT],
-    reviewed: Range<usize>,
-    location: [Range<usize>; SubcellularLocation::COUNT],
+/// Zero-cost typed section descriptor over a `bytemuck::Pod` array in Section 4 (`MetadataArena`).
+pub(super) struct PodSectionSpan<T> {
+    pub byte_range: Range<usize>,
+    pub count: usize,
+    _marker: core::marker::PhantomData<T>,
 }
 
-struct TaxAuxSpans {
-    species_lut_span: Range<usize>,
-    species_lut_count: usize,
-    dfs_ranks_span: Range<usize>,
-    dfs_ranks_count: usize,
+impl<T> Clone for PodSectionSpan<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            byte_range: self.byte_range.clone(),
+            count: self.count,
+            _marker: core::marker::PhantomData,
+        }
+    }
 }
 
-struct AccSectionSpans {
-    bucket_offsets_span: Range<usize>,
-    bucket_offsets_count: usize,
-    sb_lcp_lens_span: Range<usize>,
-    sb_lcp_lens_count: usize,
-    sb_first_keys: ZeroCopyStringTable,
-    bucket_fences_span: Range<usize>,
-    bucket_fences_count: usize,
-    bucket_trigram_bloom_span: Range<usize>,
-    bucket_trigram_bloom_count: usize,
-    bucket_arena_span: Range<usize>,
-    seq_to_acc_slot_span: Range<usize>,
-    seq_to_acc_slot_count: usize,
-    species_dict: ZeroCopyStringTable,
+impl<T> Default for PodSectionSpan<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T> core::fmt::Debug for PodSectionSpan<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PodSectionSpan")
+            .field("byte_range", &self.byte_range)
+            .field("count", &self.count)
+            .finish()
+    }
+}
+
+impl<T> PodSectionSpan<T> {
+    #[inline]
+    pub(super) const fn new(byte_range: Range<usize>, count: usize) -> Self {
+        Self {
+            byte_range,
+            count,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn empty() -> Self {
+        Self::new(0..0, 0)
+    }
+
+    #[inline]
+    pub(super) const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub(super) const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub(super) fn raw_bytes<'a>(&self, buf: &'a [u8]) -> Option<&'a [u8]> {
+        (self.count > 0)
+            .then(|| buf.get(self.byte_range.clone()))
+            .flatten()
+    }
+
+    #[inline]
+    pub(super) fn slice<'a>(&self, buf: &'a [u8]) -> &'a [T]
+    where
+        T: bytemuck::Pod,
+    {
+        self.raw_bytes(buf)
+            .and_then(|raw| bytemuck::try_cast_slice(raw).ok())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(super) fn get_pod(&self, buf: &[u8], idx: usize) -> Option<T>
+    where
+        T: bytemuck::Pod,
+    {
+        if idx >= self.count {
+            return None;
+        }
+        let elem_size = core::mem::size_of::<T>();
+        let start = self.byte_range.start + idx * elem_size;
+        let bytes = buf.get(start..start + elem_size)?;
+        Some(bytemuck::pod_read_unaligned(bytes))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MetadataHeaderInfo {
+    pub(super) num_seqs: u32,
+    pub(super) page_codec: HeaderPageCodec,
+    pub(super) family_mapping_mode: FamilyMappingMode,
+    pub(super) meta_flags: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct AttributeBitmapSpans {
+    pub(super) length: [Range<usize>; LengthBucket::COUNT],
+    pub(super) pe: [Range<usize>; ProteinExistence::COUNT],
+    pub(super) reviewed: Range<usize>,
+    pub(super) location: [Range<usize>; SubcellularLocation::COUNT],
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct TaxAuxSpans {
+    pub(super) species_lut: PodSectionSpan<u32>,
+    pub(super) dfs_ranks: PodSectionSpan<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct AccSectionSpans {
+    pub(super) bucket_offsets: PodSectionSpan<u64>,
+    pub(super) sb_lcp_lens: PodSectionSpan<LcpSkipLen>,
+    pub(super) sb_first_keys: ZeroCopyStringTable,
+    pub(super) bucket_fences: PodSectionSpan<AsciiFenceKey64>,
+    pub(super) bucket_trigram_bloom: PodSectionSpan<u64>,
+    pub(super) bucket_arena_span: Range<usize>,
+    pub(super) seq_to_acc_slot: PodSectionSpan<u32>,
+    pub(super) species_dict: ZeroCopyStringTable,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct TaxSectionSpans {
+    pub(super) seq_tax_u16: PodSectionSpan<u16>,
+    pub(super) seq_tax_u32: PodSectionSpan<u32>,
+    pub(super) tax_dir: PodSectionSpan<BitmapIndexEntryV2>,
+    pub(super) organism_names: ZeroCopyStringTable,
+    pub(super) aux: TaxAuxSpans,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct FamilySectionSpans {
+    pub(super) family_dir: PodSectionSpan<BitmapIndexEntryV2>,
+    pub(super) bitmap_arena_span: Range<usize>,
+    pub(super) family_names: ZeroCopyStringTable,
+    pub(super) family_name_order: PodSectionSpan<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct CsrBitmapArenaSpans {
+    pub(super) names: ZeroCopyStringTable,
+    pub(super) bitmap_offsets: PodSectionSpan<u64>,
+    pub(super) bitmap_arena_span: Range<usize>,
+}
+
+impl CsrBitmapArenaSpans {
+    #[inline]
+    pub(super) fn bitmap_slice_at<'a>(&self, raw_bytes: &'a [u8], idx: usize) -> Option<&'a [u8]> {
+        let start_u64 = self.bitmap_offsets.get_pod(raw_bytes, idx)?;
+        let end_u64 = self.bitmap_offsets.get_pod(raw_bytes, idx + 1)?;
+        if end_u64 <= start_u64 {
+            return None;
+        }
+        let base = self.bitmap_arena_span.start;
+        let start = base.checked_add(usize::try_from(start_u64).ok()?)?;
+        let end = base.checked_add(usize::try_from(end_u64).ok()?)?;
+        if end > self.bitmap_arena_span.end {
+            return None;
+        }
+        raw_bytes.get(start..end)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct HeaderPageSpans {
+    pub(super) dir: PodSectionSpan<u64>,
+    pub(super) arena_span: Range<usize>,
+    pub(super) trigram_bloom: PodSectionSpan<HeaderPageTrigramBloom256>,
 }
 
 /// Cohesive immutable deserialized layout for [`MetadataIndex`].
@@ -445,57 +589,14 @@ struct AccSectionSpans {
 pub(super) struct MetadataIndexData {
     pub(super) instance_id: u64,
     pub(super) raw_bytes: Bytes,
-    pub(super) num_seqs: u32,
-    pub(super) page_codec: HeaderPageCodec,
-    pub(super) family_mapping_mode: FamilyMappingMode,
-    pub(super) meta_flags: u16,
-    pub(super) acc_bucket_offsets_span: Range<usize>,
-    pub(super) acc_bucket_offsets_count: usize,
-    pub(super) sb_lcp_lens_span: Range<usize>,
-    pub(super) sb_lcp_lens_count: usize,
-    pub(super) sb_first_keys: ZeroCopyStringTable,
-    pub(super) acc_bucket_fences_span: Range<usize>,
-    pub(super) acc_bucket_fences_count: usize,
-    pub(super) acc_bucket_trigram_bloom_span: Range<usize>,
-    pub(super) acc_bucket_trigram_bloom_count: usize,
-    pub(super) acc_bucket_arena_span: Range<usize>,
-    pub(super) seq_to_acc_slot_span: Range<usize>,
-    pub(super) seq_to_acc_slot_count: usize,
-    pub(super) species_dict: ZeroCopyStringTable,
-    pub(super) seq_tax_u16_span: Range<usize>,
-    pub(super) seq_tax_u16_count: usize,
-    pub(super) seq_tax_u32_span: Range<usize>,
-    pub(super) seq_tax_u32_count: usize,
-    pub(super) tax_dir_span: Range<usize>,
-    pub(super) tax_dir_count: usize,
-    pub(super) family_dir_span: Range<usize>,
-    pub(super) family_dir_count: usize,
-    pub(super) bitmap_arena_span: Range<usize>,
-    pub(super) tax_organism_names: ZeroCopyStringTable,
-    pub(super) tax_species_lut_span: Range<usize>,
-    pub(super) tax_species_lut_count: usize,
-    pub(super) tax_dfs_ranks_span: Range<usize>,
-    pub(super) tax_dfs_ranks_count: usize,
-    pub(super) length_bitmap_spans: [Range<usize>; LengthBucket::COUNT],
-    pub(super) pe_bitmap_spans: [Range<usize>; ProteinExistence::COUNT],
-    pub(super) reviewed_bitmap_span: Range<usize>,
-    pub(super) location_bitmap_spans: [Range<usize>; SubcellularLocation::COUNT],
-    pub(super) gene_names: ZeroCopyStringTable,
-    pub(super) gene_bitmap_offsets_span: Range<usize>,
-    pub(super) gene_bitmap_offsets_count: usize,
-    pub(super) gene_bitmap_arena_span: Range<usize>,
-    pub(super) ec_names: ZeroCopyStringTable,
-    pub(super) ec_bitmap_offsets_span: Range<usize>,
-    pub(super) ec_bitmap_offsets_count: usize,
-    pub(super) ec_bitmap_arena_span: Range<usize>,
-    pub(super) family_names: ZeroCopyStringTable,
-    pub(super) family_name_order_span: Range<usize>,
-    pub(super) family_name_order_count: usize,
-    pub(super) page_dir_span: Range<usize>,
-    pub(super) page_dir_count: usize,
-    pub(super) page_arena_span: Range<usize>,
-    pub(super) page_trigram_bloom_span: Range<usize>,
-    pub(super) page_trigram_bloom_count: usize,
+    pub(super) header: MetadataHeaderInfo,
+    pub(super) acc: AccSectionSpans,
+    pub(super) tax: TaxSectionSpans,
+    pub(super) family: FamilySectionSpans,
+    pub(super) attr_spans: AttributeBitmapSpans,
+    pub(super) gene: CsrBitmapArenaSpans,
+    pub(super) ec: CsrBitmapArenaSpans,
+    pub(super) pages: HeaderPageSpans,
     pub(super) cold_payload_source: ColdPayloadSource,
     pub(super) taxonomy: Option<Arc<crate::taxonomy::TaxPvtaxView>>,
 }
@@ -594,7 +695,9 @@ impl MetadataIndex {
     pub const SEQS_PER_HEADER_PAGE: usize = 128;
     pub(in crate::metadata) const CACHED_TOP_TAX_BITMAPS: usize = 4_096;
 
-    /// Deserializes `MetadataIndex` from a Section 4 byte slice.
+    /// Deserializes `MetadataIndex` by copying a borrowed Section 4 byte slice into an owned `Bytes`
+    /// buffer (intended for standalone or in-memory test buffers; use [`Self::from_owned_bytes`] for
+    /// zero-copy `mmap` opening).
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
         Self::from_owned_bytes(Bytes::copy_from_slice(bytes))
     }
@@ -621,22 +724,32 @@ impl MetadataIndex {
         })
     }
 
+    #[inline]
+    fn read_pod_section_span<T: bytemuck::Pod>(
+        bytes: &[u8],
+        cursor: &mut usize,
+    ) -> anyhow::Result<PodSectionSpan<T>> {
+        let (byte_range, count) = read_pod_span::<T>(bytes, cursor)?;
+        Ok(PodSectionSpan::new(byte_range, count))
+    }
+
     fn parse_checked_trigram_bloom_span<T: bytemuck::Pod>(
         bytes: &[u8],
         cursor: &mut usize,
         enabled: bool,
         expected_count: usize,
         section_label: &str,
-    ) -> anyhow::Result<(Range<usize>, usize)> {
+    ) -> anyhow::Result<PodSectionSpan<T>> {
         if !enabled {
-            return Ok((0..0, 0));
+            return Ok(PodSectionSpan::empty());
         }
-        let (span, count) = read_pod_span::<T>(bytes, cursor)?;
+        let span = Self::read_pod_section_span::<T>(bytes, cursor)?;
         anyhow::ensure!(
-            count == expected_count,
-            "{section_label} count {count} does not match expected count {expected_count}"
+            span.len() == expected_count,
+            "{section_label} count {} does not match expected count {expected_count}",
+            span.len()
         );
-        Ok((span, count))
+        Ok(span)
     }
 
     fn parse_acc_trigram_bloom_span(
@@ -644,7 +757,7 @@ impl MetadataIndex {
         cursor: &mut usize,
         meta_flags: u16,
         acc_bucket_offsets_count: usize,
-    ) -> anyhow::Result<(Range<usize>, usize)> {
+    ) -> anyhow::Result<PodSectionSpan<u64>> {
         Self::parse_checked_trigram_bloom_span::<u64>(
             bytes,
             cursor,
@@ -660,7 +773,7 @@ impl MetadataIndex {
         meta_flags: u16,
         page_dir_count: usize,
         page_arena_span: &Range<usize>,
-    ) -> anyhow::Result<(Range<usize>, usize)> {
+    ) -> anyhow::Result<PodSectionSpan<HeaderPageTrigramBloom256>> {
         let expected_header_pages = if page_dir_count == 0 {
             0
         } else if page_arena_span.is_empty() {
@@ -682,131 +795,99 @@ impl MetadataIndex {
         cursor: &mut usize,
         meta_flags: u16,
     ) -> anyhow::Result<AccSectionSpans> {
-        let (bucket_offsets_span, bucket_offsets_count) = read_pod_span::<u64>(bytes, cursor)?;
-        let (sb_lcp_lens_span, sb_lcp_lens_count) = read_pod_span::<LcpSkipLen>(bytes, cursor)?;
+        let bucket_offsets = Self::read_pod_section_span::<u64>(bytes, cursor)?;
+        let sb_lcp_lens = Self::read_pod_section_span::<LcpSkipLen>(bytes, cursor)?;
         let sb_first_keys = ZeroCopyStringTable::from_v2_csr(bytes, cursor)?;
-        let (bucket_fences_span, bucket_fences_count) =
-            read_pod_span::<AsciiFenceKey64>(bytes, cursor)?;
-        let (bucket_trigram_bloom_span, bucket_trigram_bloom_count) =
-            Self::parse_acc_trigram_bloom_span(bytes, cursor, meta_flags, bucket_offsets_count)?;
+        let bucket_fences = Self::read_pod_section_span::<AsciiFenceKey64>(bytes, cursor)?;
+        let bucket_trigram_bloom =
+            Self::parse_acc_trigram_bloom_span(bytes, cursor, meta_flags, bucket_offsets.len())?;
         let bucket_arena_span = read_span_u64(bytes, cursor)?;
-        let (seq_to_acc_slot_span, seq_to_acc_slot_count) = read_pod_span::<u32>(bytes, cursor)?;
+        let seq_to_acc_slot = Self::read_pod_section_span::<u32>(bytes, cursor)?;
         let species_dict = ZeroCopyStringTable::from_v2_csr(bytes, cursor)?;
         Ok(AccSectionSpans {
-            bucket_offsets_span,
-            bucket_offsets_count,
-            sb_lcp_lens_span,
-            sb_lcp_lens_count,
+            bucket_offsets,
+            sb_lcp_lens,
             sb_first_keys,
-            bucket_fences_span,
-            bucket_fences_count,
-            bucket_trigram_bloom_span,
-            bucket_trigram_bloom_count,
+            bucket_fences,
+            bucket_trigram_bloom,
             bucket_arena_span,
-            seq_to_acc_slot_span,
-            seq_to_acc_slot_count,
+            seq_to_acc_slot,
             species_dict,
+        })
+    }
+
+    fn read_csr_bitmap_arena_spans(
+        bytes: &[u8],
+        cursor: &mut usize,
+    ) -> anyhow::Result<CsrBitmapArenaSpans> {
+        let names = ZeroCopyStringTable::from_v2_csr(bytes, cursor)?;
+        let bitmap_offsets = Self::read_pod_section_span::<u64>(bytes, cursor)?;
+        let bitmap_arena_span = read_span_u64(bytes, cursor)?;
+        Ok(CsrBitmapArenaSpans {
+            names,
+            bitmap_offsets,
+            bitmap_arena_span,
         })
     }
 
     fn parse_metadata_index_data(raw_bytes: Bytes) -> anyhow::Result<MetadataIndexData> {
         let bytes = &raw_bytes[..];
         let mut cursor = 0usize;
-        let (num_seqs, page_codec, family_mapping_mode, meta_flags) =
-            Self::read_metadata_header(bytes, &mut cursor)?;
-        let acc = Self::read_acc_section_spans(bytes, &mut cursor, meta_flags)?;
+        let header = Self::read_metadata_header(bytes, &mut cursor)?;
+        let acc = Self::read_acc_section_spans(bytes, &mut cursor, header.meta_flags)?;
 
-        let (seq_tax_u16_span, seq_tax_u16_count) = read_pod_span::<u16>(bytes, &mut cursor)?;
-        let (seq_tax_u32_span, seq_tax_u32_count) = read_pod_span::<u32>(bytes, &mut cursor)?;
-        let (tax_dir_span, tax_dir_count) =
-            read_pod_span::<BitmapIndexEntryV2>(bytes, &mut cursor)?;
-        let (family_dir_span, family_dir_count) =
-            read_pod_span::<BitmapIndexEntryV2>(bytes, &mut cursor)?;
+        let seq_tax_u16 = Self::read_pod_section_span::<u16>(bytes, &mut cursor)?;
+        let seq_tax_u32 = Self::read_pod_section_span::<u32>(bytes, &mut cursor)?;
+        let tax_dir = Self::read_pod_section_span::<BitmapIndexEntryV2>(bytes, &mut cursor)?;
+        let family_dir = Self::read_pod_section_span::<BitmapIndexEntryV2>(bytes, &mut cursor)?;
         let bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
         let tax_organism_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
         let tax_aux =
-            Self::read_tax_lut_and_dfs_spans(bytes, &mut cursor, meta_flags, tax_dir_count)?;
+            Self::read_tax_lut_and_dfs_spans(bytes, &mut cursor, header.meta_flags, tax_dir.len())?;
 
         let attr_spans = Self::read_attribute_bitmap_spans(bytes, &mut cursor)?;
-        let gene_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
-        let (gene_bitmap_offsets_span, gene_bitmap_offsets_count) =
-            read_pod_span::<u64>(bytes, &mut cursor)?;
-        let gene_bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
-
-        let ec_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
-        let (ec_bitmap_offsets_span, ec_bitmap_offsets_count) =
-            read_pod_span::<u64>(bytes, &mut cursor)?;
-        let ec_bitmap_arena_span = read_span_u64(bytes, &mut cursor)?;
+        let gene = Self::read_csr_bitmap_arena_spans(bytes, &mut cursor)?;
+        let ec = Self::read_csr_bitmap_arena_spans(bytes, &mut cursor)?;
 
         let family_names = ZeroCopyStringTable::from_v2_csr(bytes, &mut cursor)?;
-        let (family_name_order_span, family_name_order_count) =
-            read_pod_span::<u32>(bytes, &mut cursor)?;
+        let family_name_order = Self::read_pod_section_span::<u32>(bytes, &mut cursor)?;
 
-        let (page_dir_span, page_dir_count) = read_pod_span::<u64>(bytes, &mut cursor)?;
+        let page_dir = Self::read_pod_section_span::<u64>(bytes, &mut cursor)?;
         let page_arena_span = read_span_u64(bytes, &mut cursor)?;
-        let (page_trigram_bloom_span, page_trigram_bloom_count) =
-            Self::parse_page_trigram_bloom_span(
-                bytes,
-                &mut cursor,
-                meta_flags,
-                page_dir_count,
-                &page_arena_span,
-            )?;
+        let page_trigram_bloom = Self::parse_page_trigram_bloom_span(
+            bytes,
+            &mut cursor,
+            header.meta_flags,
+            page_dir.len(),
+            &page_arena_span,
+        )?;
 
         Ok(MetadataIndexData {
             instance_id: NEXT_METADATA_INDEX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             raw_bytes,
-            num_seqs,
-            page_codec,
-            family_mapping_mode,
-            meta_flags,
-            acc_bucket_offsets_span: acc.bucket_offsets_span,
-            acc_bucket_offsets_count: acc.bucket_offsets_count,
-            sb_lcp_lens_span: acc.sb_lcp_lens_span,
-            sb_lcp_lens_count: acc.sb_lcp_lens_count,
-            sb_first_keys: acc.sb_first_keys,
-            acc_bucket_fences_span: acc.bucket_fences_span,
-            acc_bucket_fences_count: acc.bucket_fences_count,
-            acc_bucket_trigram_bloom_span: acc.bucket_trigram_bloom_span,
-            acc_bucket_trigram_bloom_count: acc.bucket_trigram_bloom_count,
-            acc_bucket_arena_span: acc.bucket_arena_span,
-            seq_to_acc_slot_span: acc.seq_to_acc_slot_span,
-            seq_to_acc_slot_count: acc.seq_to_acc_slot_count,
-            species_dict: acc.species_dict,
-            seq_tax_u16_span,
-            seq_tax_u16_count,
-            seq_tax_u32_span,
-            seq_tax_u32_count,
-            tax_dir_span,
-            tax_dir_count,
-            family_dir_span,
-            family_dir_count,
-            bitmap_arena_span,
-            tax_organism_names,
-            tax_species_lut_span: tax_aux.species_lut_span,
-            tax_species_lut_count: tax_aux.species_lut_count,
-            tax_dfs_ranks_span: tax_aux.dfs_ranks_span,
-            tax_dfs_ranks_count: tax_aux.dfs_ranks_count,
-            length_bitmap_spans: attr_spans.length,
-            pe_bitmap_spans: attr_spans.pe,
-            reviewed_bitmap_span: attr_spans.reviewed,
-            location_bitmap_spans: attr_spans.location,
-            gene_names,
-            gene_bitmap_offsets_span,
-            gene_bitmap_offsets_count,
-            gene_bitmap_arena_span,
-            ec_names,
-            ec_bitmap_offsets_span,
-            ec_bitmap_offsets_count,
-            ec_bitmap_arena_span,
-            family_names,
-            family_name_order_span,
-            family_name_order_count,
-            page_dir_span,
-            page_dir_count,
-            page_arena_span,
-            page_trigram_bloom_span,
-            page_trigram_bloom_count,
+            header,
+            acc,
+            tax: TaxSectionSpans {
+                seq_tax_u16,
+                seq_tax_u32,
+                tax_dir,
+                organism_names: tax_organism_names,
+                aux: tax_aux,
+            },
+            family: FamilySectionSpans {
+                family_dir,
+                bitmap_arena_span,
+                family_names,
+                family_name_order,
+            },
+            attr_spans,
+            gene,
+            ec,
+            pages: HeaderPageSpans {
+                dir: page_dir,
+                arena_span: page_arena_span,
+                trigram_bloom: page_trigram_bloom,
+            },
             cold_payload_source: ColdPayloadSource::None,
             taxonomy: None,
         })
@@ -815,7 +896,7 @@ impl MetadataIndex {
     fn read_metadata_header(
         bytes: &[u8],
         cursor: &mut usize,
-    ) -> anyhow::Result<(u32, HeaderPageCodec, FamilyMappingMode, u16)> {
+    ) -> anyhow::Result<MetadataHeaderInfo> {
         let num_seqs = read_u32(bytes, cursor)?;
         let &codec_byte = bytes
             .get(*cursor)
@@ -832,7 +913,12 @@ impl MetadataIndex {
         let family_mapping_mode = FamilyMappingMode::from_u8(fam_mode_byte & 0x03)
             .ok_or_else(|| anyhow::anyhow!("Unknown FamilyMappingMode {fam_mode_byte}"))?;
         let meta_flags: u16 = u16::from(fam_mode_byte & 0x3C) << 7;
-        Ok((num_seqs, page_codec, family_mapping_mode, meta_flags))
+        Ok(MetadataHeaderInfo {
+            num_seqs,
+            page_codec,
+            family_mapping_mode,
+            meta_flags,
+        })
     }
 
     fn read_attribute_bitmap_spans(
@@ -867,14 +953,14 @@ impl MetadataIndex {
         meta_flags: u16,
         tax_dir_count: usize,
     ) -> anyhow::Result<TaxAuxSpans> {
-        let (species_lut_span, species_lut_count) = Self::read_optional_tax_u32_span(
+        let species_lut = Self::read_optional_tax_u32_span(
             bytes,
             cursor,
             (meta_flags & META_FLAG_TAX_SPECIES_LUT) != 0,
             tax_dir_count,
             "tax_rank_to_species_id",
         )?;
-        let (dfs_ranks_span, dfs_ranks_count) = Self::read_optional_tax_u32_span(
+        let dfs_ranks = Self::read_optional_tax_u32_span(
             bytes,
             cursor,
             (meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0,
@@ -882,10 +968,8 @@ impl MetadataIndex {
             "tax_dir_dfs_ranks",
         )?;
         Ok(TaxAuxSpans {
-            species_lut_span,
-            species_lut_count,
-            dfs_ranks_span,
-            dfs_ranks_count,
+            species_lut,
+            dfs_ranks,
         })
     }
 
@@ -895,15 +979,18 @@ impl MetadataIndex {
         enabled: bool,
         tax_dir_count: usize,
         label: &str,
-    ) -> anyhow::Result<(Range<usize>, usize)> {
+    ) -> anyhow::Result<PodSectionSpan<u32>> {
         if !enabled {
-            return Ok((0..0, 0));
+            return Ok(PodSectionSpan::empty());
         }
-        let (span, count) = read_pod_span::<u32>(bytes, cursor)?;
-        if count != tax_dir_count {
-            anyhow::bail!("MetadataIndex {label} count {count} != tax_dir_count {tax_dir_count}");
+        let span = Self::read_pod_section_span::<u32>(bytes, cursor)?;
+        if span.len() != tax_dir_count {
+            anyhow::bail!(
+                "MetadataIndex {label} count {} != tax_dir_count {tax_dir_count}",
+                span.len()
+            );
         }
-        Ok((span, count))
+        Ok(span)
     }
 
     /// Attaches a [`ColdPayloadSource`] so `with_seq_page_line` resolves compressed
@@ -954,26 +1041,26 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn num_seqs(&self) -> u32 {
-        self.data.num_seqs
+        self.data.header.num_seqs
     }
 
     #[inline]
     #[must_use]
     pub const fn page_codec(&self) -> HeaderPageCodec {
-        self.data.page_codec
+        self.data.header.page_codec
     }
 
     #[inline]
     #[must_use]
     pub const fn family_mapping_mode(&self) -> FamilyMappingMode {
-        self.data.family_mapping_mode
+        self.data.header.family_mapping_mode
     }
 
     /// Returns the Section 4 (`MetadataArena`) feature flags decoded from `fam_mode_byte`.
     #[inline]
     #[must_use]
     pub const fn meta_flags(&self) -> u16 {
-        self.data.meta_flags
+        self.data.header.meta_flags
     }
 
     /// Returns whether `tax_dir` is ordered by `(dfs_rank(ncbi_tax_id), ncbi_tax_id)` and accompanied by
@@ -981,9 +1068,9 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn has_dfs_rank_ordered_tax(&self) -> bool {
-        (self.data.meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0
-            && self.data.tax_dfs_ranks_count == self.data.tax_dir_count
-            && self.data.tax_dir_count > 0
+        (self.data.header.meta_flags & META_FLAG_DFS_RANK_ORDERED_TAX) != 0
+            && self.data.tax.aux.dfs_ranks.len() == self.data.tax.tax_dir.len()
+            && !self.data.tax.tax_dir.is_empty()
     }
 
     /// Returns whether `tax_rank_to_species_id: [u32; U]` is persisted in Section 4 (`RM-103`,
@@ -991,9 +1078,9 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn has_tax_species_lut(&self) -> bool {
-        (self.data.meta_flags & META_FLAG_TAX_SPECIES_LUT) != 0
-            && self.data.tax_species_lut_count == self.data.tax_dir_count
-            && self.data.tax_dir_count > 0
+        (self.data.header.meta_flags & META_FLAG_TAX_SPECIES_LUT) != 0
+            && self.data.tax.aux.species_lut.len() == self.data.tax.tax_dir.len()
+            && !self.data.tax.tax_dir.is_empty()
     }
 
     /// Returns the relative byte span (`start..end`) of the front-coded `acc_bucket_arena`
@@ -1001,7 +1088,7 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub fn acc_bucket_arena_relative_span(&self) -> Range<usize> {
-        self.data.acc_bucket_arena_span.clone()
+        self.data.acc.bucket_arena_span.clone()
     }
 
     /// Returns the relative byte span (`start..end`) of the compressed 128-sequence `page_arena`
@@ -1009,7 +1096,7 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub fn page_arena_relative_span(&self) -> Range<usize> {
-        self.data.page_arena_span.clone()
+        self.data.pages.arena_span.clone()
     }
 
     /// Returns the Section 4 (`MetadataArena`) sub-span geometry partitioned by access pattern
@@ -1022,27 +1109,32 @@ impl MetadataIndex {
     #[must_use]
     pub fn madvise_relative_spans(&self) -> MetadataMadviseSpans {
         let d = &self.data;
-        let tail_end = d.page_trigram_bloom_span.end.max(d.page_arena_span.end);
+        let tail_end = d
+            .pages
+            .trigram_bloom
+            .byte_range
+            .end
+            .max(d.pages.arena_span.end);
         MetadataMadviseSpans {
             hugepage_spans: [
-                0..d.acc_bucket_arena_span.start,
-                d.seq_to_acc_slot_span.end..d.bitmap_arena_span.start,
-                d.bitmap_arena_span.end..d.gene_bitmap_arena_span.start,
-                d.ec_bitmap_arena_span.end..d.page_arena_span.start,
-                d.page_arena_span.end..tail_end,
+                0..d.acc.bucket_arena_span.start,
+                d.acc.seq_to_acc_slot.byte_range.end..d.family.bitmap_arena_span.start,
+                d.family.bitmap_arena_span.end..d.gene.bitmap_arena_span.start,
+                d.ec.bitmap_arena_span.end..d.pages.arena_span.start,
+                d.pages.arena_span.end..tail_end,
             ],
             random_spans: [
-                d.acc_bucket_arena_span.start..d.seq_to_acc_slot_span.end,
-                d.bitmap_arena_span.clone(),
-                d.gene_bitmap_arena_span.start..d.ec_bitmap_arena_span.end,
-                d.page_arena_span.clone(),
+                d.acc.bucket_arena_span.start..d.acc.seq_to_acc_slot.byte_range.end,
+                d.family.bitmap_arena_span.clone(),
+                d.gene.bitmap_arena_span.start..d.ec.bitmap_arena_span.end,
+                d.pages.arena_span.clone(),
             ],
             willneed_dir_spans: [
-                0..d.acc_bucket_arena_span.start,
-                d.seq_to_acc_slot_span.end..d.seq_tax_u16_span.start,
-                d.seq_tax_u32_span.end..d.bitmap_arena_span.start,
-                d.bitmap_arena_span.end..d.gene_bitmap_arena_span.start,
-                d.ec_bitmap_arena_span.end..d.page_arena_span.start,
+                0..d.acc.bucket_arena_span.start,
+                d.acc.seq_to_acc_slot.byte_range.end..d.tax.seq_tax_u16.byte_range.start,
+                d.tax.seq_tax_u32.byte_range.end..d.family.bitmap_arena_span.start,
+                d.family.bitmap_arena_span.end..d.gene.bitmap_arena_span.start,
+                d.ec.bitmap_arena_span.end..d.pages.arena_span.start,
             ],
         }
     }
@@ -1051,7 +1143,7 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn header_page_dir_count(&self) -> usize {
-        self.data.page_dir_count
+        self.data.pages.dir.len()
     }
 
     /// Returns the number of 128-sequence `HeaderPage`s in this index (`0` when `page_dir_count == 0`,
@@ -1059,12 +1151,13 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn header_page_count(&self) -> usize {
-        if self.data.page_dir_count == 0 {
+        let dir_count = self.data.pages.dir.len();
+        if dir_count == 0 {
             0
-        } else if self.data.page_arena_span.start >= self.data.page_arena_span.end {
-            self.data.page_dir_count
+        } else if self.data.pages.arena_span.start >= self.data.pages.arena_span.end {
+            dir_count
         } else {
-            self.data.page_dir_count.saturating_sub(1)
+            dir_count.saturating_sub(1)
         }
     }
 
@@ -1072,7 +1165,7 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn bucket_count(&self) -> usize {
-        self.data.acc_bucket_offsets_count.saturating_sub(1)
+        self.data.acc.bucket_offsets.len().saturating_sub(1)
     }
 
     /// Returns the 64-bit case-insensitive ASCII trigram Bloom mask for front-coded accession
@@ -1080,18 +1173,11 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub fn bucket_trigram_bloom(&self, bucket_idx: usize) -> u64 {
-        if bucket_idx >= self.data.acc_bucket_trigram_bloom_count {
-            return u64::MAX;
-        }
-        let Some(b) = self
-            .data
-            .raw_bytes
-            .get(self.data.acc_bucket_trigram_bloom_span.start + bucket_idx * 8..)
-            .and_then(|s| s.get(..8))
-        else {
-            return u64::MAX;
-        };
-        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        self.data
+            .acc
+            .bucket_trigram_bloom
+            .get_pod(&self.data.raw_bytes, bucket_idx)
+            .unwrap_or(u64::MAX)
     }
 
     /// Returns the 256-bit dual-hash case-insensitive ASCII trigram Bloom signature for 128-sequence
@@ -1100,30 +1186,18 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub fn page_trigram_bloom(&self, page_idx: usize) -> HeaderPageTrigramBloom256 {
-        if page_idx >= self.data.page_trigram_bloom_count {
-            return HeaderPageTrigramBloom256::ALL_ONES;
-        }
-        let Some(b) = self
-            .data
-            .raw_bytes
-            .get(self.data.page_trigram_bloom_span.start + page_idx * 32..)
-            .and_then(|s| s.get(..32))
-        else {
-            return HeaderPageTrigramBloom256::ALL_ONES;
-        };
-        HeaderPageTrigramBloom256::from_words([
-            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
-            u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
-            u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
-        ])
+        self.data
+            .pages
+            .trigram_bloom
+            .get_pod(&self.data.raw_bytes, page_idx)
+            .unwrap_or(HeaderPageTrigramBloom256::ALL_ONES)
     }
 
     /// Returns whether `species_dict` interns any `<STEM>_<SPECIES>` identifiers.
     #[inline]
     #[must_use]
     pub const fn species_namespace_presence(&self) -> SpeciesNamespacePresence {
-        if self.data.species_dict.is_empty() {
+        if self.data.acc.species_dict.is_empty() {
             SpeciesNamespacePresence::Absent
         } else {
             SpeciesNamespacePresence::Present
@@ -1134,7 +1208,7 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn family_name_order_len(&self) -> usize {
-        self.data.family_name_order_count
+        self.data.family.family_name_order.len()
     }
 
     /// Returns `(family_idx, family_name_str)` at sorted rank `order_pos` in `family_name_order`.
@@ -1148,38 +1222,29 @@ impl MetadataIndex {
 
     #[inline]
     pub(in crate::metadata) fn bucket_offset(&self, idx: usize) -> Option<u64> {
-        if idx >= self.data.acc_bucket_offsets_count {
-            return None;
-        }
-        let b = self
-            .data
-            .raw_bytes
-            .get(self.data.acc_bucket_offsets_span.start + idx * 8..)?
-            .get(..8)?;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        self.data
+            .acc
+            .bucket_offsets
+            .get_pod(&self.data.raw_bytes, idx)
     }
 
     /// Returns the number of 64-bucket superblocks in the Section 4 fence directory (`RM-65` Part 1).
     #[inline]
     #[must_use]
     pub const fn superblock_count(&self) -> usize {
-        self.data.sb_lcp_lens_count
+        self.data.acc.sb_lcp_lens.len()
     }
 
     #[inline]
     #[must_use]
     pub(in crate::metadata) fn superblock_lcp_len(&self, sb: SuperblockIdx) -> LcpSkipLen {
-        let idx = sb.as_usize();
-        if idx >= self.data.sb_lcp_lens_count {
-            return LcpSkipLen(0);
-        }
         self.data
-            .raw_bytes
-            .get(self.data.sb_lcp_lens_span.start + idx)
+            .acc
+            .sb_lcp_lens
+            .slice(&self.data.raw_bytes)
+            .get(sb.as_usize())
             .copied()
-            .map_or(LcpSkipLen(0), LcpSkipLen)
+            .unwrap_or(LcpSkipLen(0))
     }
 
     #[inline]
@@ -1189,6 +1254,7 @@ impl MetadataIndex {
         sb: SuperblockIdx,
     ) -> Option<&[u8]> {
         self.data
+            .acc
             .sb_first_keys
             .get_bytes(&self.data.raw_bytes, sb.as_usize())
     }
@@ -1196,27 +1262,18 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub(in crate::metadata) fn bucket_fence(&self, bucket_idx: usize) -> AsciiFenceKey64 {
-        if bucket_idx >= self.data.acc_bucket_fences_count {
-            return AsciiFenceKey64::default();
-        }
-        let Some(b) = self
-            .data
-            .raw_bytes
-            .get(self.data.acc_bucket_fences_span.start + bucket_idx * 8..)
-            .and_then(|s| s.get(..8))
-        else {
-            return AsciiFenceKey64::default();
-        };
-        AsciiFenceKey64::from_raw(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        self.data
+            .acc
+            .bucket_fences
+            .get_pod(&self.data.raw_bytes, bucket_idx)
+            .unwrap_or_default()
     }
 
     /// Returns the total number of distinct indexed `TaxId` entries in `tax_dir`.
     #[inline]
     #[must_use]
     pub const fn tax_count(&self) -> usize {
-        self.data.tax_dir_count
+        self.data.tax.tax_dir.len()
     }
 
     /// Returns the `(TaxId, byte_len)` entry at sorted rank `idx` in `tax_dir`.
@@ -1230,7 +1287,7 @@ impl MetadataIndex {
 
     #[inline]
     pub(in crate::metadata) const fn tax_dir_count(&self) -> usize {
-        self.data.tax_dir_count
+        self.data.tax.tax_dir.len()
     }
 
     /// Computes the CRC32C checksum over the raw `tax_dir` bytes for Section 5 vault identity matching.
@@ -1238,69 +1295,37 @@ impl MetadataIndex {
     #[must_use]
     pub fn tax_dir_crc32c(&self) -> u32 {
         self.data
-            .raw_bytes
-            .get(self.data.tax_dir_span.clone())
+            .tax
+            .tax_dir
+            .raw_bytes(&self.data.raw_bytes)
             .map_or(0, crc32c::crc32c)
     }
 
     #[inline]
     pub(crate) fn seq_tax_u16_raw_slice(&self) -> Option<&[u8]> {
-        (self.data.seq_tax_u16_count > 0)
-            .then(|| self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone()))
-            .flatten()
+        self.data.tax.seq_tax_u16.raw_bytes(&self.data.raw_bytes)
     }
 
     #[inline]
     pub(crate) fn seq_tax_u32_raw_slice(&self) -> Option<&[u8]> {
-        (self.data.seq_tax_u32_count > 0)
-            .then(|| self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone()))
-            .flatten()
+        self.data.tax.seq_tax_u32.raw_bytes(&self.data.raw_bytes)
     }
 
     #[inline]
     pub(in crate::metadata) fn tax_dir_entry(&self, idx: usize) -> Option<BitmapIndexEntryV2> {
-        if idx >= self.data.tax_dir_count {
-            return None;
-        }
-        let b = self
-            .data
-            .raw_bytes
-            .get(self.data.tax_dir_span.start + idx * 16..)?
-            .get(..16)?;
-        Some(BitmapIndexEntryV2 {
-            offset: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            key_id: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-            byte_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-        })
+        self.data.tax.tax_dir.get_pod(&self.data.raw_bytes, idx)
     }
 
     #[inline]
     pub(super) fn page_offset_range(&self, idx: usize) -> Option<(u64, u64)> {
-        if idx + 1 >= self.data.page_dir_count {
-            return None;
-        }
-        let b = self
-            .data
-            .raw_bytes
-            .get(self.data.page_dir_span.start + idx * 8..)?
-            .get(..16)?;
-        Some((
-            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
-        ))
+        let start = self.data.pages.dir.get_pod(&self.data.raw_bytes, idx)?;
+        let end = self.data.pages.dir.get_pod(&self.data.raw_bytes, idx + 1)?;
+        Some((start, end))
     }
 
     #[inline]
     pub(crate) fn page_external_pack_span(&self, idx: usize) -> Option<(usize, usize)> {
-        if idx >= self.data.page_dir_count {
-            return None;
-        }
-        let b = self
-            .data
-            .raw_bytes
-            .get(self.data.page_dir_span.start + idx * 8..)?
-            .get(..8)?;
-        let entry = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let entry = self.data.pages.dir.get_pod(&self.data.raw_bytes, idx)?;
         let pack_off = usize::try_from(entry & 0x0000_0FFF_FFFF_FFFF).ok()?;
         let comp_len = usize::try_from(entry >> 44).ok()?;
         Some((pack_off, comp_len))
@@ -1308,20 +1333,15 @@ impl MetadataIndex {
 
     #[inline]
     fn family_order_entry(&self, pos: usize) -> Option<u32> {
-        if pos >= self.data.family_name_order_count {
-            return None;
-        }
-        let b = self
-            .data
-            .raw_bytes
-            .get(self.data.family_name_order_span.start + pos * 4..)?
-            .get(..4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.data
+            .family
+            .family_name_order
+            .get_pod(&self.data.raw_bytes, pos)
     }
 
     #[inline]
     pub(super) const fn use_u24_seq_id(&self) -> bool {
-        self.data.num_seqs <= 0x00FF_FFFF
+        self.data.header.num_seqs <= 0x00FF_FFFF
     }
 
     /// Returns the external `.pvpack` [`ByteExtent`] backing the 128-sequence compressed header page
@@ -1331,9 +1351,9 @@ impl MetadataIndex {
     #[must_use]
     pub fn external_header_page_extent(&self, seq_id: SeqId) -> Option<ByteExtent> {
         let idx = seq_id.get() as usize;
-        if idx >= self.data.num_seqs as usize
-            || !self.data.page_arena_span.is_empty()
-            || self.data.page_dir_count == 0
+        if idx >= self.data.header.num_seqs as usize
+            || !self.data.pages.arena_span.is_empty()
+            || self.data.pages.dir.is_empty()
         {
             return None;
         }
@@ -1358,7 +1378,7 @@ impl MetadataIndex {
         out: &mut Vec<u8>,
     ) -> anyhow::Result<bool> {
         let fetched_remote: Bytes;
-        let page: &[u8] = if self.data.page_arena_span.is_empty() {
+        let page: &[u8] = if self.data.pages.arena_span.is_empty() {
             let (pack_off, comp_len) = self
                 .page_external_pack_span(page_idx)
                 .ok_or_else(|| anyhow::anyhow!("Header page {page_idx} out of bounds"))?;
@@ -1397,14 +1417,14 @@ impl MetadataIndex {
             if end_u64 <= start_u64 {
                 return Ok(false);
             }
-            let base = self.data.page_arena_span.start;
+            let base = self.data.pages.arena_span.start;
             let start = base
                 .checked_add(usize::try_from(start_u64)?)
                 .ok_or_else(|| anyhow::anyhow!("Header page start overflow"))?;
             let end = base
                 .checked_add(usize::try_from(end_u64)?)
                 .ok_or_else(|| anyhow::anyhow!("Header page end overflow"))?;
-            if end > self.data.page_arena_span.end {
+            if end > self.data.pages.arena_span.end {
                 anyhow::bail!("Header page slice out of bounds");
             }
             self.data
@@ -1412,7 +1432,10 @@ impl MetadataIndex {
                 .get(start..end)
                 .ok_or_else(|| anyhow::anyhow!("Header page slice out of bounds"))?
         };
-        self.data.page_codec.decompress_into(page, 64 * 1024, out)?;
+        self.data
+            .header
+            .page_codec
+            .decompress_into(page, 64 * 1024, out)?;
         Ok(true)
     }
 
@@ -1423,10 +1446,10 @@ impl MetadataIndex {
         F: FnOnce(&str, &str) -> R,
     {
         let idx = seq_id.get() as usize;
-        if idx >= self.data.num_seqs as usize {
+        if idx >= self.data.header.num_seqs as usize {
             anyhow::bail!("SeqId {} out of bounds", seq_id.get());
         }
-        if self.data.page_dir_count == 0 {
+        if self.data.pages.dir.is_empty() {
             return Ok(f("", ""));
         }
         let (page_idx, line_idx) = (
@@ -1445,7 +1468,7 @@ impl MetadataIndex {
                     &cache.buf,
                     line_idx,
                     &mut cache.cursor,
-                    |i| self.data.species_dict.get(raw_all, i),
+                    |i| self.data.acc.species_dict.get(raw_all, i),
                     f,
                 );
             }
@@ -1461,7 +1484,7 @@ impl MetadataIndex {
                 &cache.buf,
                 line_idx,
                 &mut cache.cursor,
-                |i| self.data.species_dict.get(raw_all, i),
+                |i| self.data.acc.species_dict.get(raw_all, i),
                 f,
             )
         })
@@ -1476,15 +1499,10 @@ impl MetadataIndex {
 
     #[inline]
     pub(in crate::metadata) fn raw_seq_to_acc_slot_u32(&self, seq_idx: usize) -> Option<u32> {
-        if seq_idx >= self.data.seq_to_acc_slot_count {
-            return None;
-        }
-        let b = self
-            .data
-            .raw_bytes
-            .get(self.data.seq_to_acc_slot_span.start + seq_idx * 4..)?
-            .get(..4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.data
+            .acc
+            .seq_to_acc_slot
+            .get_pod(&self.data.raw_bytes, seq_idx)
     }
 
     #[inline]
@@ -1507,7 +1525,7 @@ impl MetadataIndex {
     ) -> bool {
         out.clear();
         let raw_all = &self.data.raw_bytes[..];
-        let sp_lookup = |i: usize| self.data.species_dict.get(raw_all, i);
+        let sp_lookup = |i: usize| self.data.acc.species_dict.get(raw_all, i);
         let mut resolved = false;
         self.scan_bucket_raw(bucket_idx, target_slot + 1, |slot, stem_bytes, raw_slot| {
             if slot == target_slot {
@@ -1531,7 +1549,7 @@ impl MetadataIndex {
     ) -> bool {
         out.clear();
         let idx = seq_id.get() as usize;
-        if idx >= self.data.num_seqs as usize {
+        if idx >= self.data.header.num_seqs as usize {
             return false;
         }
         let Some((bucket_idx, target_slot)) = self.seq_to_acc_slot_entry(idx) else {
@@ -1544,7 +1562,7 @@ impl MetadataIndex {
     /// from `seq_to_acc_slot` and `acc_bucket_arena` without touching `HeaderPages` (`INV-P2-PROSE-DESC`).
     pub fn get_accession(&self, seq_id: SeqId) -> anyhow::Result<String> {
         let idx = seq_id.get() as usize;
-        if idx >= self.data.num_seqs as usize {
+        if idx >= self.data.header.num_seqs as usize {
             anyhow::bail!("SeqId {} out of bounds", seq_id.get());
         }
         let (bucket_idx, target_slot) = self
@@ -1565,10 +1583,10 @@ impl MetadataIndex {
     /// (returning `Ok(String::new())` in $O(1)$ when `page_dir_count == 0`, `INV-P2-PROSE-DESC`).
     pub fn get_description(&self, seq_id: SeqId) -> anyhow::Result<String> {
         let idx = seq_id.get() as usize;
-        if idx >= self.data.num_seqs as usize {
+        if idx >= self.data.header.num_seqs as usize {
             anyhow::bail!("SeqId {} out of bounds", seq_id.get());
         }
-        if self.data.page_dir_count == 0 {
+        if self.data.pages.dir.is_empty() {
             return Ok(String::new());
         }
         self.with_seq_page_line(seq_id, |_, raw_desc| {
@@ -1588,7 +1606,7 @@ impl MetadataIndex {
     /// Returns `(accession, description)` for `seq_id` (`INV-P2-PROSE-DESC`).
     pub fn get_header(&self, seq_id: SeqId) -> anyhow::Result<(String, String)> {
         let acc = self.get_accession(seq_id)?;
-        if self.data.page_dir_count == 0 {
+        if self.data.pages.dir.is_empty() {
             return Ok((acc, String::new()));
         }
         let desc = self.with_seq_page_line(seq_id, |_, raw_desc| {
@@ -1634,7 +1652,8 @@ impl MetadataIndex {
                 let org = match maybe_rank {
                     Some(rank_idx) => self
                         .data
-                        .tax_organism_names
+                        .tax
+                        .organism_names
                         .get(&self.data.raw_bytes[..], rank_idx),
                     None => self.tax_organism_name(tid),
                 }?;
@@ -1646,30 +1665,29 @@ impl MetadataIndex {
 
     #[inline]
     pub(in crate::metadata) const fn has_seq_tax_sidecar(&self) -> bool {
-        self.data.seq_tax_u16_count > 0 || self.data.seq_tax_u32_count > 0
+        !self.data.tax.seq_tax_u16.is_empty() || !self.data.tax.seq_tax_u32.is_empty()
     }
 
     #[inline]
     pub(in crate::metadata) fn seq_tax_rank_idx(&self, seq_raw: u32) -> Option<usize> {
         let idx = seq_raw as usize;
-        if self.data.seq_tax_u16_count == 0 {
-            if idx >= self.data.seq_tax_u32_count {
-                return None;
-            }
-            let pos = self.data.seq_tax_u32_span.start + idx * 4;
-            let b = self.data.raw_bytes.get(pos..pos + 4)?;
-            let rank = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let tax_count = self.data.tax.tax_dir.len();
+        if self.data.tax.seq_tax_u16.is_empty() {
+            let rank = self
+                .data
+                .tax
+                .seq_tax_u32
+                .get_pod(&self.data.raw_bytes, idx)?;
             let rank_idx = usize::try_from(rank.checked_sub(1)?).ok()?;
-            (rank_idx < self.data.tax_dir_count).then_some(rank_idx)
+            (rank_idx < tax_count).then_some(rank_idx)
         } else {
-            if idx >= self.data.seq_tax_u16_count {
-                return None;
-            }
-            let pos = self.data.seq_tax_u16_span.start + idx * 2;
-            let b = self.data.raw_bytes.get(pos..pos + 2)?;
-            let rank = u16::from_le_bytes([b[0], b[1]]);
+            let rank = self
+                .data
+                .tax
+                .seq_tax_u16
+                .get_pod(&self.data.raw_bytes, idx)?;
             let rank_idx = usize::from(rank.checked_sub(1)?);
-            (rank_idx < self.data.tax_dir_count).then_some(rank_idx)
+            (rank_idx < tax_count).then_some(rank_idx)
         }
     }
 
@@ -1685,7 +1703,8 @@ impl MetadataIndex {
         let rank_idx = self.seq_tax_rank_idx(seq_id.get())?;
         let bytes = self
             .data
-            .tax_organism_names
+            .tax
+            .organism_names
             .get_bytes(&self.data.raw_bytes[..], rank_idx)?;
         (!bytes.is_empty()).then_some(bytes)
     }
@@ -1699,22 +1718,21 @@ impl MetadataIndex {
 
     #[inline]
     fn tax_dfs_rank_at(&self, rank_idx: usize) -> Option<u32> {
-        if rank_idx >= self.data.tax_dfs_ranks_count {
-            return None;
-        }
-        let pos = self.data.tax_dfs_ranks_span.start + rank_idx * 4;
-        let b = self.data.raw_bytes.get(pos..pos + 4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.data
+            .tax
+            .aux
+            .dfs_ranks
+            .get_pod(&self.data.raw_bytes, rank_idx)
     }
 
     #[inline]
     fn tax_species_id_at(&self, rank_idx: usize) -> Option<TaxId> {
-        if rank_idx >= self.data.tax_species_lut_count {
-            return None;
-        }
-        let pos = self.data.tax_species_lut_span.start + rank_idx * 4;
-        let b = self.data.raw_bytes.get(pos..pos + 4)?;
-        TaxId::new(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.data
+            .tax
+            .aux
+            .species_lut
+            .get_pod(&self.data.raw_bytes, rank_idx)
+            .and_then(TaxId::new)
     }
 
     /// Returns the species-normalized `TaxId` for `seq_id` in $O(1)$ time via Section 4's
@@ -1756,7 +1774,7 @@ impl MetadataIndex {
         if subtree_start_rank > subtree_end_rank {
             return Some(0..0);
         }
-        let count = self.data.tax_dfs_ranks_count;
+        let count = self.data.tax.aux.dfs_ranks.len();
         let (mut left, mut right) = (0usize, count);
         while left < right {
             let mid = left + (right - left) / 2;
@@ -1784,11 +1802,7 @@ impl MetadataIndex {
     fn find_tax_dir_entry(&self, tax_id: TaxId) -> Option<(BitmapIndexEntryV2, usize)> {
         let raw_key = tax_id.get();
         if !self.has_dfs_rank_ordered_tax() {
-            return self.binary_search_bitmap_dir_with_rank(
-                &self.data.tax_dir_span,
-                self.data.tax_dir_count,
-                raw_key,
-            );
+            return self.binary_search_bitmap_dir_with_rank(&self.data.tax.tax_dir, raw_key);
         }
         let target_dfs = self
             .data
@@ -1796,7 +1810,8 @@ impl MetadataIndex {
             .as_ref()
             .and_then(|pvtax| pvtax.dfs_rank(tax_id))
             .map_or(u32::MAX, crate::taxonomy::DfsRank::get);
-        let (mut left, mut right) = (0usize, self.data.tax_dir_count);
+        let tax_dir_count = self.data.tax.tax_dir.len();
+        let (mut left, mut right) = (0usize, tax_dir_count);
         while left < right {
             let mid = left + (right - left) / 2;
             let mid_dfs = self.tax_dfs_rank_at(mid)?;
@@ -1808,7 +1823,7 @@ impl MetadataIndex {
             }
         }
         if self.data.taxonomy.is_none() {
-            for idx in 0..self.data.tax_dir_count {
+            for idx in 0..tax_dir_count {
                 let entry = self.tax_dir_entry(idx)?;
                 if entry.key_id == raw_key {
                     return Some((entry, idx));
@@ -1843,7 +1858,8 @@ impl MetadataIndex {
     pub(in crate::metadata) fn tax_organism_name_by_rank(&self, rank_idx: usize) -> Option<&str> {
         let org = self
             .data
-            .tax_organism_names
+            .tax
+            .organism_names
             .get(&self.data.raw_bytes[..], rank_idx)?;
         (!org.is_empty()).then_some(org)
     }
@@ -1852,7 +1868,7 @@ impl MetadataIndex {
     /// zero-copy time directly from Section 4's `tax_organism_names` CSR dictionary.
     #[must_use]
     pub fn tax_organism_name(&self, tax_id: TaxId) -> Option<&str> {
-        if self.data.tax_organism_names.is_empty()
+        if self.data.tax.organism_names.is_empty()
             || tax_id.get() >= crate::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
         {
             return None;
@@ -1926,10 +1942,10 @@ impl MetadataIndex {
         pvtax: &crate::taxonomy::TaxPvtaxView,
         euler: crate::taxonomy::EulerInterval,
     ) -> (crate::taxonomy::CladeEvalPlan, Vec<u64>) {
-        let planar_bytes = if self.data.seq_tax_u16_count > 0 {
-            (self.data.seq_tax_u16_count as u64).saturating_mul(2)
-        } else if self.data.seq_tax_u32_count > 0 {
-            (self.data.seq_tax_u32_count as u64).saturating_mul(4)
+        let planar_bytes = if !self.data.tax.seq_tax_u16.is_empty() {
+            (self.data.tax.seq_tax_u16.len() as u64).saturating_mul(2)
+        } else if !self.data.tax.seq_tax_u32.is_empty() {
+            (self.data.tax.seq_tax_u32.len() as u64).saturating_mul(4)
         } else {
             0
         };
@@ -2018,24 +2034,20 @@ impl MetadataIndex {
             return RoaringBitmap::new();
         };
         let mut run_bm = crate::metadata::builder::MonotonicRunBitmap::new();
-        if self.data.seq_tax_u16_count > 0 {
-            if let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone()) {
-                let lo_u16 = u16::try_from(r1_lo).unwrap_or(u16::MAX);
-                let hi_u16 = u16::try_from(r1_hi).unwrap_or(u16::MAX);
-                for (seq_idx, chunk) in slice.as_chunks::<2>().0.iter().enumerate() {
-                    let r1 = u16::from_le_bytes(*chunk);
-                    if r1 >= lo_u16 && r1 <= hi_u16 {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "seq_idx < num_seqs <= u32::MAX"
-                        )]
-                        run_bm.push_monotonic(seq_idx as u32);
-                    }
+        if let Some(slice) = self.data.tax.seq_tax_u16.raw_bytes(&self.data.raw_bytes) {
+            let lo_u16 = u16::try_from(r1_lo).unwrap_or(u16::MAX);
+            let hi_u16 = u16::try_from(r1_hi).unwrap_or(u16::MAX);
+            for (seq_idx, chunk) in slice.as_chunks::<2>().0.iter().enumerate() {
+                let r1 = u16::from_le_bytes(*chunk);
+                if r1 >= lo_u16 && r1 <= hi_u16 {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "seq_idx < num_seqs <= u32::MAX"
+                    )]
+                    run_bm.push_monotonic(seq_idx as u32);
                 }
             }
-        } else if self.data.seq_tax_u32_count > 0
-            && let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone())
-        {
+        } else if let Some(slice) = self.data.tax.seq_tax_u32.raw_bytes(&self.data.raw_bytes) {
             for (seq_idx, chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
                 let r1 = u32::from_le_bytes(*chunk);
                 if r1 >= r1_lo && r1 <= r1_hi {
@@ -2099,22 +2111,19 @@ impl MetadataIndex {
                     return self.scan_clade_planar_range(rank_range);
                 }
                 let mut run_bm = crate::metadata::builder::MonotonicRunBitmap::new();
-                if self.data.seq_tax_u16_count > 0 {
-                    if let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u16_span.clone())
-                    {
-                        for (seq_idx, chunk) in slice.as_chunks::<2>().0.iter().enumerate() {
-                            let r1 = usize::from(u16::from_le_bytes(*chunk));
-                            if r1 > 0 && (rank_bitset[r1 >> 6] & (1u64 << (r1 & 63))) != 0 {
-                                #[expect(
-                                    clippy::cast_possible_truncation,
-                                    reason = "seq_idx < num_seqs <= u32::MAX"
-                                )]
-                                run_bm.push_monotonic(seq_idx as u32);
-                            }
+                if let Some(slice) = self.data.tax.seq_tax_u16.raw_bytes(&self.data.raw_bytes) {
+                    for (seq_idx, chunk) in slice.as_chunks::<2>().0.iter().enumerate() {
+                        let r1 = usize::from(u16::from_le_bytes(*chunk));
+                        if r1 > 0 && (rank_bitset[r1 >> 6] & (1u64 << (r1 & 63))) != 0 {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "seq_idx < num_seqs <= u32::MAX"
+                            )]
+                            run_bm.push_monotonic(seq_idx as u32);
                         }
                     }
-                } else if self.data.seq_tax_u32_count > 0
-                    && let Some(slice) = self.data.raw_bytes.get(self.data.seq_tax_u32_span.clone())
+                } else if let Some(slice) =
+                    self.data.tax.seq_tax_u32.raw_bytes(&self.data.raw_bytes)
                 {
                     for (seq_idx, chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
                         let r1 = u32::from_le_bytes(*chunk) as usize;
@@ -2135,9 +2144,14 @@ impl MetadataIndex {
     #[inline]
     fn bitmap_slice_for_entry(&self, entry: BitmapIndexEntryV2) -> Option<&[u8]> {
         let rel_offset = usize::try_from(entry.offset).ok()?;
-        let start = self.data.bitmap_arena_span.start.checked_add(rel_offset)?;
+        let start = self
+            .data
+            .family
+            .bitmap_arena_span
+            .start
+            .checked_add(rel_offset)?;
         let end = start.checked_add(entry.byte_len as usize)?;
-        if end > self.data.bitmap_arena_span.end {
+        if end > self.data.family.bitmap_arena_span.end {
             return None;
         }
         self.data.raw_bytes.get(start..end)
@@ -2164,14 +2178,13 @@ impl MetadataIndex {
     fn deserialize_dir_bitmap_arc_cached(
         &self,
         cache_key: BitmapCacheKey,
-        dir_span: &Range<usize>,
-        dir_count: usize,
+        dir: &PodSectionSpan<BitmapIndexEntryV2>,
         key: u32,
     ) -> Option<Arc<RoaringBitmap>> {
         if let Some(cached) = self.hot_bitmaps.get(cache_key) {
             return Some(cached);
         }
-        let (entry, _) = self.binary_search_bitmap_dir_with_rank(dir_span, dir_count, key)?;
+        let (entry, _) = self.binary_search_bitmap_dir_with_rank(dir, key)?;
         let raw_slice = self.bitmap_slice_for_entry(entry)?;
         let bm = Arc::new(Self::deserialize_non_run_bitmap(raw_slice)?);
         if raw_slice.len() <= BoundedBitmapCache::MAX_CACHEABLE_SERIALIZED_BYTES {
@@ -2182,31 +2195,17 @@ impl MetadataIndex {
 
     fn binary_search_bitmap_dir_with_rank(
         &self,
-        dir_span: &Range<usize>,
-        dir_count: usize,
+        dir: &PodSectionSpan<BitmapIndexEntryV2>,
         key: u32,
     ) -> Option<(BitmapIndexEntryV2, usize)> {
-        let (mut left, mut right) = (0usize, dir_count);
+        let (mut left, mut right) = (0usize, dir.len());
         while left < right {
             let mid = left + (right - left) / 2;
-            let pos = dir_span.start + mid * 16;
-            let b = self.data.raw_bytes.get(pos..pos + 16)?;
-            let entry_key = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
-            match entry_key.cmp(&key) {
+            let entry = dir.get_pod(&self.data.raw_bytes, mid)?;
+            match entry.key_id.cmp(&key) {
                 std::cmp::Ordering::Less => left = mid + 1,
                 std::cmp::Ordering::Greater => right = mid,
-                std::cmp::Ordering::Equal => {
-                    return Some((
-                        BitmapIndexEntryV2 {
-                            offset: u64::from_le_bytes([
-                                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                            ]),
-                            key_id: entry_key,
-                            byte_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-                        },
-                        mid,
-                    ));
-                }
+                std::cmp::Ordering::Equal => return Some((entry, mid)),
             }
         }
         None
@@ -2329,24 +2328,15 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn family_dir_count(&self) -> usize {
-        self.data.family_dir_count
+        self.data.family.family_dir.len()
     }
 
     #[inline]
     pub(in crate::metadata) fn family_dir_entry(&self, idx: usize) -> Option<BitmapIndexEntryV2> {
-        if idx >= self.data.family_dir_count {
-            return None;
-        }
-        let b = self
-            .data
-            .raw_bytes
-            .get(self.data.family_dir_span.start + idx * 16..)?
-            .get(..16)?;
-        Some(BitmapIndexEntryV2 {
-            offset: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
-            key_id: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-            byte_len: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-        })
+        self.data
+            .family
+            .family_dir
+            .get_pod(&self.data.raw_bytes, idx)
     }
 
     /// Checks in $O(\log C_{\text{containers}})$ time with **zero heap allocation** whether the
@@ -2385,8 +2375,7 @@ impl MetadataIndex {
     pub fn bitmap_for_family_arc(&self, family_id: FamilyId) -> Option<Arc<RoaringBitmap>> {
         self.deserialize_dir_bitmap_arc_cached(
             BitmapCacheKey::for_family(family_id),
-            &self.data.family_dir_span,
-            self.data.family_dir_count,
+            &self.data.family.family_dir,
             family_id.get(),
         )
     }
@@ -2403,15 +2392,16 @@ impl MetadataIndex {
     /// in $O(\log N)$ time via zero-allocation binary search over `family_name_order`.
     #[must_use]
     pub fn resolve_family_name(&self, name: &str) -> Option<FamilyId> {
-        if self.data.family_name_order_count == 0 {
+        let order_len = self.data.family.family_name_order.len();
+        if order_len == 0 {
             return None;
         }
         let (query_stem, raw_all) = (family_stem(name), &self.data.raw_bytes[..]);
-        let (mut left, mut right) = (0usize, self.data.family_name_order_count);
+        let (mut left, mut right) = (0usize, order_len);
         while left < right {
             let mid = left + (right - left) / 2;
             let fam_idx = self.family_order_entry(mid)? as usize;
-            let cand_name = self.data.family_names.get(raw_all, fam_idx)?;
+            let cand_name = self.data.family.family_names.get(raw_all, fam_idx)?;
             if cmp_ascii_case_insensitive(family_stem(cand_name), query_stem).is_lt() {
                 left = mid + 1;
             } else {
@@ -2419,9 +2409,13 @@ impl MetadataIndex {
             }
         }
         let mut first_stem_match: Option<FamilyId> = None;
-        for pos in left..self.data.family_name_order_count {
+        for pos in left..order_len {
             let fam_idx = self.family_order_entry(pos)?;
-            let cand_name = self.data.family_names.get(raw_all, fam_idx as usize)?;
+            let cand_name = self
+                .data
+                .family
+                .family_names
+                .get(raw_all, fam_idx as usize)?;
             if !family_stem(cand_name).eq_ignore_ascii_case(query_stem) {
                 break;
             }
@@ -2438,17 +2432,19 @@ impl MetadataIndex {
     #[must_use]
     pub fn resolve_all_family_names(&self, name: &str) -> Vec<FamilyId> {
         let mut out = Vec::new();
-        if self.data.family_name_order_count == 0 {
+        let order_len = self.data.family.family_name_order.len();
+        if order_len == 0 {
             return out;
         }
         let (query_stem, raw_all) = (family_stem(name), &self.data.raw_bytes[..]);
-        let (mut left, mut right) = (0usize, self.data.family_name_order_count);
+        let (mut left, mut right) = (0usize, order_len);
         while left < right {
             let mid = left + (right - left) / 2;
             let Some(fam_idx) = self.family_order_entry(mid) else {
                 break;
             };
-            let Some(cand_name) = self.data.family_names.get(raw_all, fam_idx as usize) else {
+            let Some(cand_name) = self.data.family.family_names.get(raw_all, fam_idx as usize)
+            else {
                 break;
             };
             if cmp_ascii_case_insensitive(family_stem(cand_name), query_stem).is_lt() {
@@ -2457,11 +2453,12 @@ impl MetadataIndex {
                 right = mid;
             }
         }
-        for pos in left..self.data.family_name_order_count {
+        for pos in left..order_len {
             let Some(fam_idx) = self.family_order_entry(pos) else {
                 break;
             };
-            let Some(cand_name) = self.data.family_names.get(raw_all, fam_idx as usize) else {
+            let Some(cand_name) = self.data.family.family_names.get(raw_all, fam_idx as usize)
+            else {
                 break;
             };
             if !family_stem(cand_name).eq_ignore_ascii_case(query_stem) {
@@ -2484,7 +2481,7 @@ impl MetadataIndex {
         self.length_bitmaps[idx].get_or_init(|| {
             self.data
                 .raw_bytes
-                .get(self.data.length_bitmap_spans[idx].clone())
+                .get(self.data.attr_spans.length[idx].clone())
                 .filter(|s| !s.is_empty())
                 .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
@@ -2496,7 +2493,7 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub fn length_bitmap_byte_len(&self, bucket: LengthBucket) -> usize {
-        self.data.length_bitmap_spans[bucket.as_usize()].len()
+        self.data.attr_spans.length[bucket.as_usize()].len()
     }
 
     /// Returns the `RoaringBitmap` for a [`ProteinExistence`] level (`0..=5`, lazily deserialized on first access).
@@ -2507,7 +2504,7 @@ impl MetadataIndex {
         self.pe_bitmaps[idx].get_or_init(|| {
             self.data
                 .raw_bytes
-                .get(self.data.pe_bitmap_spans[idx].clone())
+                .get(self.data.attr_spans.pe[idx].clone())
                 .filter(|s| !s.is_empty())
                 .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
@@ -2521,7 +2518,7 @@ impl MetadataIndex {
         self.reviewed_bitmap.get_or_init(|| {
             self.data
                 .raw_bytes
-                .get(self.data.reviewed_bitmap_span.clone())
+                .get(self.data.attr_spans.reviewed.clone())
                 .filter(|s| !s.is_empty())
                 .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
@@ -2536,7 +2533,7 @@ impl MetadataIndex {
         self.location_bitmaps[idx].get_or_init(|| {
             self.data
                 .raw_bytes
-                .get(self.data.location_bitmap_spans[idx].clone())
+                .get(self.data.attr_spans.location[idx].clone())
                 .filter(|s| !s.is_empty())
                 .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
@@ -2547,35 +2544,19 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn ec_count(&self) -> usize {
-        self.data.ec_names.len()
+        self.data.ec.names.len()
     }
 
     /// Returns the sorted EC number string at `idx` in $O(1)$ zero-copy time.
     #[inline]
     #[must_use]
     pub fn ec_name_at(&self, idx: usize) -> Option<&str> {
-        self.data.ec_names.get(&self.data.raw_bytes[..], idx)
+        self.data.ec.names.get(&self.data.raw_bytes[..], idx)
     }
 
     #[inline]
     fn ec_bitmap_slice_at(&self, idx: usize) -> Option<&[u8]> {
-        if idx + 1 >= self.data.ec_bitmap_offsets_count {
-            return None;
-        }
-        let pos = self.data.ec_bitmap_offsets_span.start + idx * 8;
-        let b = self.data.raw_bytes.get(pos..pos + 16)?;
-        let start_u64 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let end_u64 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-        if end_u64 <= start_u64 {
-            return None;
-        }
-        let base = self.data.ec_bitmap_arena_span.start;
-        let start = base.checked_add(usize::try_from(start_u64).ok()?)?;
-        let end = base.checked_add(usize::try_from(end_u64).ok()?)?;
-        if end > self.data.ec_bitmap_arena_span.end {
-            return None;
-        }
-        self.data.raw_bytes.get(start..end)
+        self.data.ec.bitmap_slice_at(&self.data.raw_bytes, idx)
     }
 
     /// Decodes the `RoaringBitmap` for the EC number at sorted directory index `idx` in $O(1)$
@@ -2607,11 +2588,11 @@ impl MetadataIndex {
         let query = EcNumber::from_ascii_token(ec_str.trim())?;
         let query_str = query.as_str();
         let raw_all = &self.data.raw_bytes[..];
-        let count = self.data.ec_names.len();
+        let count = self.data.ec.names.len();
         let (mut left, mut right) = (0usize, count);
         while left < right {
             let mid = left + (right - left) / 2;
-            let cand = self.data.ec_names.get(raw_all, mid)?;
+            let cand = self.data.ec.names.get(raw_all, mid)?;
             match cand.as_bytes().cmp(query_str.as_bytes()) {
                 std::cmp::Ordering::Less => left = mid + 1,
                 std::cmp::Ordering::Greater => right = mid,
@@ -2646,11 +2627,11 @@ impl MetadataIndex {
         }
         let prefix_bytes = clean.as_bytes();
         let raw_all = &self.data.raw_bytes[..];
-        let count = self.data.ec_names.len();
+        let count = self.data.ec.names.len();
         let (mut left, mut right) = (0usize, count);
         while left < right {
             let mid = left + (right - left) / 2;
-            let Some(cand) = self.data.ec_names.get(raw_all, mid) else {
+            let Some(cand) = self.data.ec.names.get(raw_all, mid) else {
                 break;
             };
             if cand.as_bytes() < prefix_bytes {
@@ -2661,7 +2642,7 @@ impl MetadataIndex {
         }
         let mut bitmaps = Vec::new();
         for idx in left..count {
-            let Some(cand) = self.data.ec_names.get(raw_all, idx) else {
+            let Some(cand) = self.data.ec.names.get(raw_all, idx) else {
                 break;
             };
             if !cand.as_bytes().starts_with(prefix_bytes) {
@@ -2690,35 +2671,19 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub const fn gene_count(&self) -> usize {
-        self.data.gene_names.len()
+        self.data.gene.names.len()
     }
 
     /// Returns the sorted gene symbol at `idx` in $O(1)$ zero-copy time.
     #[inline]
     #[must_use]
     pub fn gene_name_at(&self, idx: usize) -> Option<&str> {
-        self.data.gene_names.get(&self.data.raw_bytes[..], idx)
+        self.data.gene.names.get(&self.data.raw_bytes[..], idx)
     }
 
     #[inline]
     fn gene_bitmap_slice_at(&self, idx: usize) -> Option<&[u8]> {
-        if idx + 1 >= self.data.gene_bitmap_offsets_count {
-            return None;
-        }
-        let pos = self.data.gene_bitmap_offsets_span.start + idx * 8;
-        let b = self.data.raw_bytes.get(pos..pos + 16)?;
-        let start_u64 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let end_u64 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-        if end_u64 <= start_u64 {
-            return None;
-        }
-        let base = self.data.gene_bitmap_arena_span.start;
-        let start = base.checked_add(usize::try_from(start_u64).ok()?)?;
-        let end = base.checked_add(usize::try_from(end_u64).ok()?)?;
-        if end > self.data.gene_bitmap_arena_span.end {
-            return None;
-        }
-        self.data.raw_bytes.get(start..end)
+        self.data.gene.bitmap_slice_at(&self.data.raw_bytes, idx)
     }
 
     /// Decodes the `RoaringBitmap` for the gene at sorted directory index `idx` in $O(1)$ lookup
@@ -2751,11 +2716,11 @@ impl MetadataIndex {
         let query = GeneSymbol::from_ascii_token(symbol.trim())?;
         let query_str = query.as_str();
         let raw_all = &self.data.raw_bytes[..];
-        let count = self.data.gene_names.len();
+        let count = self.data.gene.names.len();
         let (mut left, mut right) = (0usize, count);
         while left < right {
             let mid = left + (right - left) / 2;
-            let cand = self.data.gene_names.get(raw_all, mid)?;
+            let cand = self.data.gene.names.get(raw_all, mid)?;
             match cand.as_bytes().cmp(query_str.as_bytes()) {
                 std::cmp::Ordering::Less => left = mid + 1,
                 std::cmp::Ordering::Greater => right = mid,
@@ -2783,11 +2748,11 @@ impl MetadataIndex {
         };
         let prefix_bytes = query.as_bytes();
         let raw_all = &self.data.raw_bytes[..];
-        let count = self.data.gene_names.len();
+        let count = self.data.gene.names.len();
         let (mut left, mut right) = (0usize, count);
         while left < right {
             let mid = left + (right - left) / 2;
-            let Some(cand) = self.data.gene_names.get(raw_all, mid) else {
+            let Some(cand) = self.data.gene.names.get(raw_all, mid) else {
                 break;
             };
             if cand.as_bytes() < prefix_bytes {
@@ -2798,7 +2763,7 @@ impl MetadataIndex {
         }
         let mut bitmaps = Vec::new();
         for idx in left..count {
-            let Some(cand) = self.data.gene_names.get(raw_all, idx) else {
+            let Some(cand) = self.data.gene.names.get(raw_all, idx) else {
                 break;
             };
             if !cand.as_bytes().starts_with(prefix_bytes) {
@@ -2828,14 +2793,17 @@ impl MetadataIndex {
     #[inline]
     #[must_use]
     pub fn family_name_by_index(&self, idx: usize) -> Option<&str> {
-        self.data.family_names.get(&self.data.raw_bytes[..], idx)
+        self.data
+            .family
+            .family_names
+            .get(&self.data.raw_bytes[..], idx)
     }
 
     /// Returns the total number of indexed family names in `family_names` CSR.
     #[inline]
     #[must_use]
     pub const fn family_count(&self) -> usize {
-        self.data.family_names.len()
+        self.data.family.family_names.len()
     }
 }
 
@@ -3262,5 +3230,39 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_pod_section_span_slice_and_unaligned_get_pod() {
+        let empty = PodSectionSpan::<u64>::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert!(empty.slice(&[1, 2, 3, 4]).is_empty());
+        assert_eq!(empty.get_pod(&[1, 2, 3, 4], 0), None);
+
+        // 1-byte aligned LcpSkipLen slice
+        let raw_lcp = [7u8, 12u8, 19u8];
+        let lcp_span = PodSectionSpan::<LcpSkipLen>::new(0..3, 3);
+        assert!(!lcp_span.is_empty());
+        assert_eq!(lcp_span.len(), 3);
+        assert_eq!(
+            lcp_span.slice(&raw_lcp),
+            &[LcpSkipLen(7), LcpSkipLen(12), LcpSkipLen(19)]
+        );
+
+        // Intentionally odd (1-byte shifted) offset for u64 to prove unaligned get_pod safety
+        let mut unaligned_buf = vec![0xFFu8];
+        unaligned_buf.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        unaligned_buf.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        let u64_span = PodSectionSpan::<u64>::new(1..17, 2);
+        assert_eq!(
+            u64_span.get_pod(&unaligned_buf, 0),
+            Some(0x0102_0304_0506_0708u64)
+        );
+        assert_eq!(
+            u64_span.get_pod(&unaligned_buf, 1),
+            Some(0x1122_3344_5566_7788u64)
+        );
+        assert_eq!(u64_span.get_pod(&unaligned_buf, 2), None);
     }
 }

@@ -678,7 +678,7 @@ impl MetadataIndex {
             self.bucket_offset(bucket_idx + 1)?,
         );
         let (start_rel, end_rel) = (usize::try_from(s_u64).ok()?, usize::try_from(e_u64).ok()?);
-        self.data.raw_bytes[self.data.acc_bucket_arena_span.clone()]
+        self.data.raw_bytes[self.data.acc.bucket_arena_span.clone()]
             .get(start_rel..end_rel)
             .filter(|b| !b.is_empty())
     }
@@ -692,7 +692,7 @@ impl MetadataIndex {
         let raw_bucket = self.raw_bucket_slice(bucket_idx)?;
         let slot0 = RawAccessionSlotRef::decode_slot0(raw_bucket, self.use_u24_seq_id())?;
         let raw_all = &self.data.raw_bytes[..];
-        Some(slot0.cmp_full_accession(|idx| self.data.species_dict.get(raw_all, idx), target))
+        Some(slot0.cmp_full_accession(|idx| self.data.acc.species_dict.get(raw_all, idx), target))
     }
 
     #[inline]
@@ -816,10 +816,10 @@ impl MetadataIndex {
         let raw_bucket = self.raw_bucket_slice(bucket_idx)?;
         let slot0 = RawAccessionSlotRef::decode_slot0(raw_bucket, self.use_u24_seq_id())?;
         let raw_all = &self.data.raw_bytes[..];
-        Some(
-            slot0
-                .cmp_stem_with_species(|idx| self.data.species_dict.get(raw_all, idx), target_stem),
-        )
+        Some(slot0.cmp_stem_with_species(
+            |idx| self.data.acc.species_dict.get(raw_all, idx),
+            target_stem,
+        ))
     }
 
     /// Visits up to `max_entries` inside `bucket_idx`, calling `visitor(slot_idx, stem_bytes, raw_slot)`
@@ -857,6 +857,7 @@ impl MetadataIndex {
                     scratch.inst_id = 0;
                     if self
                         .data
+                        .header
                         .page_codec
                         .decompress_into(&raw_bucket[cur0..], 16 * 1024, &mut scratch.decompressed)
                         .is_ok()
@@ -936,6 +937,7 @@ impl MetadataIndex {
                     scratch.inst_id = 0;
                     if self
                         .data
+                        .header
                         .page_codec
                         .decompress_into(&raw_bucket[cur0..], 16 * 1024, &mut scratch.decompressed)
                         .is_ok()
@@ -987,7 +989,7 @@ impl MetadataIndex {
         F: FnMut(usize, &str, u32) -> bool,
     {
         let raw_all = &self.data.raw_bytes[..];
-        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
         let mut full_str = String::with_capacity(64);
         self.scan_bucket_raw(bucket_idx, max_entries, |slot_idx, stem_bytes, raw_slot| {
             format_decoded_accession_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str);
@@ -1182,7 +1184,7 @@ impl MetadataIndex {
         }
         let b_idx = self.find_candidate_bucket(accession);
         let raw_all = &self.data.raw_bytes[..];
-        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
         let mut found = None;
         self.scan_bucket_raw(b_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
             let slot_ref = RawAccessionSlotRef {
@@ -1412,7 +1414,7 @@ impl MetadataIndex {
         }
         let prefix_bytes = exact_prefix.as_bytes();
         let raw_all = &self.data.raw_bytes[..];
-        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
         let mut full_str = String::with_capacity(64);
         for b_idx in self.find_first_candidate_bucket(exact_prefix)..n_buckets {
             let mut keep_going = true;
@@ -1530,7 +1532,7 @@ impl MetadataIndex {
         };
         let use_u24 = self.use_u24_seq_id();
         let raw_all = &self.data.raw_bytes[..];
-        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
         let stem_bytes = stem.as_bytes();
 
         let mut evaluate_raw_slot = |slot: crate::metadata::accession::RawDecodedSlot,
@@ -1584,6 +1586,7 @@ impl MetadataIndex {
         }
         let Ok(tail_cow) = self
             .data
+            .header
             .page_codec
             .decompress(&raw_bucket[cur0..], 16 * 1024)
         else {
@@ -1682,7 +1685,7 @@ impl MetadataIndex {
                 .iter()
                 .any(|&b| !b.is_ascii_digit() && b != b'-');
         let n_buckets = self.bucket_count();
-        let has_slot_map = self.data.seq_to_acc_slot_count >= num_seqs as usize
+        let has_slot_map = self.data.acc.seq_to_acc_slot.len() >= num_seqs as usize
             && n_buckets <= (u32::MAX as usize >> 7);
         if let Some(cands) = candidates
             && cands.len() <= (n_buckets as u64) / 4
@@ -1846,7 +1849,7 @@ impl MetadataIndex {
     ) -> Vec<u32> {
         let num_seqs = self.num_seqs();
         let raw_all = &self.data.raw_bytes[..];
-        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
         let mut full_str = String::with_capacity(64);
         let mut out = Vec::new();
         for &SurvivingAccBucket {
@@ -1881,7 +1884,7 @@ impl MetadataIndex {
                 skip_range: false,
             };
         }
-        let sp_len = self.data.species_dict.len();
+        let sp_len = self.data.acc.species_dict.len();
         let raw_all = &self.data.raw_bytes[..];
         if let Some(underscore_pos) = needle_bytes.iter().position(|&b| b == b'_') {
             let needle_stem_suffix = &needle_bytes[..underscore_pos];
@@ -1899,6 +1902,7 @@ impl MetadataIndex {
             for idx in 0..sp_len {
                 let sp_bytes = self
                     .data
+                    .acc
                     .species_dict
                     .get_bytes(raw_all, idx)
                     .unwrap_or(&[]);
@@ -1924,6 +1928,7 @@ impl MetadataIndex {
             for idx in 0..sp_len {
                 let sp_bytes = self
                     .data
+                    .acc
                     .species_dict
                     .get_bytes(raw_all, idx)
                     .unwrap_or(&[]);
@@ -1947,7 +1952,7 @@ impl MetadataIndex {
     ) -> Vec<u32> {
         let num_seqs = self.num_seqs();
         let raw_all = &self.data.raw_bytes[..];
-        let sp_lookup = |idx: usize| self.data.species_dict.get(raw_all, idx);
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
         let mut full_str = String::with_capacity(64);
         let mut out = Vec::new();
         for &bucket_idx in buckets {
@@ -2274,7 +2279,7 @@ impl MetadataIndex {
     #[inline]
     fn prefetch_surviving_header_page_chunk(&self, pages: &[SurvivingHeaderPage]) {
         if pages.len() <= 1
-            || !self.data.page_arena_span.is_empty()
+            || !self.data.pages.arena_span.is_empty()
             || !self.data.cold_payload_source.has_mmap()
         {
             return;

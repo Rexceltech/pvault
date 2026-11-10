@@ -164,31 +164,9 @@ struct DirectMonotonicPackSplice {
     payload_crc32c: u32,
 }
 
-struct StagedP3dChain {
-    input_ordinal: u32,
-    accession: String,
-    secondary_accession: Option<String>,
-    description: String,
-    tax_id: Option<TaxId>,
-    seq_hash: SeqHash64,
-    span: ResidueSpan,
-    resolution: Option<ExperimentalResolution>,
-    source: StructureSource,
-    license: LicenseKind,
-    mean_plddt: u8,
-    min_plddt_q: u8,
-    helix_pct_q: u8,
-    sheet_pct_q: u8,
-    coil_pct_q: u8,
-    packed_3di: Vec<u8>,
-    residues: Vec<Residue>,
-    state0: StagedState0Frame,
-    bound_cofactors: Vec<CofactorCode>,
-    cofactor_contact_positions: Vec<u16>,
-}
-
-/// Pre-encoded 3D chain payload produced on Rayon worker threads during batch ingestion.
-pub struct PreparedP3dChain {
+/// Shared chain metadata, sequence, and cofactor payload common to [`PreparedP3dChain`] and
+/// [`StagedP3dChain`].
+pub struct P3dChainCommon {
     pub accession: String,
     pub secondary_accession: Option<String>,
     pub description: String,
@@ -205,12 +183,66 @@ pub struct PreparedP3dChain {
     pub coil_pct_q: u8,
     pub packed_3di: Vec<u8>,
     pub residues: Vec<Residue>,
-    pub state0_bytes_if_no_variants: Option<Vec<u8>>,
-    pub pre_encoded_confs: Option<Vec<PreEncodedConformationFrame>>,
-    pub state0_with_variants: Option<(AnchoredTorsionFrame, Vec<P3dVariantInput>)>,
-    pub num_conformations: u64,
     pub bound_cofactors: Vec<CofactorCode>,
     pub cofactor_contact_positions: Vec<u16>,
+}
+
+/// Mutually exclusive state-0 conformation payload representation on [`PreparedP3dChain`].
+pub enum PreparedState0Payload {
+    /// Pre-serialized state-0 torsion frame bytes when the chain has no conformation variants.
+    RawBytes(Vec<u8>),
+    /// Pre-encoded conformation frames carried over during `.p3d` merge operations.
+    PreEncodedConfs(Vec<PreEncodedConformationFrame>),
+    /// Unencoded state-0 torsion frame plus variant deltas requiring global rANS calibration.
+    WithVariants {
+        state0: AnchoredTorsionFrame,
+        variants: Vec<P3dVariantInput>,
+    },
+}
+
+struct StagedP3dChain {
+    input_ordinal: u32,
+    common: P3dChainCommon,
+    state0: StagedState0Frame,
+}
+
+impl core::ops::Deref for StagedP3dChain {
+    type Target = P3dChainCommon;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.common
+    }
+}
+
+impl core::ops::DerefMut for StagedP3dChain {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.common
+    }
+}
+
+/// Pre-encoded 3D chain payload produced on Rayon worker threads during batch ingestion.
+pub struct PreparedP3dChain {
+    pub common: P3dChainCommon,
+    pub state0: PreparedState0Payload,
+    pub num_conformations: u64,
+}
+
+impl core::ops::Deref for PreparedP3dChain {
+    type Target = P3dChainCommon;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.common
+    }
+}
+
+impl core::ops::DerefMut for PreparedP3dChain {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.common
+    }
 }
 
 /// Atomic builder/writer for `.p3d` Orthogonal 3D Structural Vault containers.
@@ -671,88 +703,74 @@ impl StructureVaultWriter {
             .unwrap_or(chain.mean_plddt);
 
         let num_conformations = 1 + (chain.variants.len() as u64);
-        let (state0_bytes_if_no_variants, state0_with_variants) = if chain.variants.is_empty() {
-            (Some(chain.state0_frame.to_bytes()), None)
+        let state0 = if chain.variants.is_empty() {
+            PreparedState0Payload::RawBytes(chain.state0_frame.to_bytes())
         } else {
-            (None, Some((chain.state0_frame, chain.variants)))
+            PreparedState0Payload::WithVariants {
+                state0: chain.state0_frame,
+                variants: chain.variants,
+            }
         };
 
         Ok(PreparedP3dChain {
-            accession: chain.accession,
-            secondary_accession: chain.secondary_accession,
-            description: chain.description,
-            tax_id: chain.tax_id,
-            seq_hash,
-            span: chain.span,
-            resolution: chain.resolution,
-            source: chain.source,
-            license,
-            mean_plddt: chain.mean_plddt,
-            min_plddt_q,
-            helix_pct_q,
-            sheet_pct_q,
-            coil_pct_q,
-            packed_3di,
-            residues: chain.residues,
-            state0_bytes_if_no_variants,
-            pre_encoded_confs: None,
-            state0_with_variants,
+            common: P3dChainCommon {
+                accession: chain.accession,
+                secondary_accession: chain.secondary_accession,
+                description: chain.description,
+                tax_id: chain.tax_id,
+                seq_hash,
+                span: chain.span,
+                resolution: chain.resolution,
+                source: chain.source,
+                license,
+                mean_plddt: chain.mean_plddt,
+                min_plddt_q,
+                helix_pct_q,
+                sheet_pct_q,
+                coil_pct_q,
+                packed_3di,
+                residues: chain.residues,
+                bound_cofactors: chain.bound_cofactors,
+                cofactor_contact_positions: chain.cofactor_contact_positions,
+            },
+            state0,
             num_conformations,
-            bound_cofactors: chain.bound_cofactors,
-            cofactor_contact_positions: chain.cofactor_contact_positions,
         })
     }
 
     pub fn add_prepared_chain(&mut self, prepared: PreparedP3dChain) -> anyhow::Result<()> {
         let input_ordinal = u32::try_from(self.chains.len())?;
-        let state0 = if let Some(pre_confs) = prepared.pre_encoded_confs {
-            anyhow::ensure!(
-                !pre_confs.is_empty(),
-                "PreparedP3dChain '{}' has empty pre_encoded_confs",
-                prepared.accession
-            );
-            StagedState0Frame::PreEncodedConfs(pre_confs)
-        } else if let Some(ref state0_bytes) = prepared.state0_bytes_if_no_variants {
-            let (spool_offset, byte_len) = self
-                .pre_sort_spool
-                .append(state0_bytes, self.spool_dir.as_deref())?;
-            StagedState0Frame::PreSortSpooled {
-                spool_offset,
-                byte_len,
+        let state0 = match prepared.state0 {
+            PreparedState0Payload::PreEncodedConfs(pre_confs) => {
+                anyhow::ensure!(
+                    !pre_confs.is_empty(),
+                    "PreparedP3dChain '{}' has empty pre_encoded_confs",
+                    prepared.common.accession
+                );
+                StagedState0Frame::PreEncodedConfs(pre_confs)
             }
-        } else if let Some((state0_frame, variants)) = prepared.state0_with_variants {
-            StagedState0Frame::WithVariants {
+            PreparedState0Payload::RawBytes(ref state0_bytes) => {
+                let (spool_offset, byte_len) = self
+                    .pre_sort_spool
+                    .append(state0_bytes, self.spool_dir.as_deref())?;
+                StagedState0Frame::PreSortSpooled {
+                    spool_offset,
+                    byte_len,
+                }
+            }
+            PreparedState0Payload::WithVariants {
+                state0: state0_frame,
+                variants,
+            } => StagedState0Frame::WithVariants {
                 state0_frame,
                 variants,
-            }
-        } else {
-            anyhow::bail!(
-                "PreparedP3dChain '{}' missing state0 payload",
-                prepared.accession
-            );
+            },
         };
 
         self.chains.push(StagedP3dChain {
             input_ordinal,
-            accession: prepared.accession,
-            secondary_accession: prepared.secondary_accession,
-            description: prepared.description,
-            tax_id: prepared.tax_id,
-            seq_hash: prepared.seq_hash,
-            span: prepared.span,
-            resolution: prepared.resolution,
-            source: prepared.source,
-            license: prepared.license,
-            mean_plddt: prepared.mean_plddt,
-            min_plddt_q: prepared.min_plddt_q,
-            helix_pct_q: prepared.helix_pct_q,
-            sheet_pct_q: prepared.sheet_pct_q,
-            coil_pct_q: prepared.coil_pct_q,
-            packed_3di: prepared.packed_3di,
-            residues: prepared.residues,
+            common: prepared.common,
             state0,
-            bound_cofactors: prepared.bound_cofactors,
-            cofactor_contact_positions: prepared.cofactor_contact_positions,
         });
         Ok(())
     }

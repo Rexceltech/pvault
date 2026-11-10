@@ -83,7 +83,7 @@ impl<'a> SortedStemJoinCursor<'a> {
         let (ord, starts, _) = cmp_stem_and_species_bytes(
             stem_b,
             slot.sp_id,
-            |i| self.meta.data.species_dict.get(raw_all, i),
+            |i| self.meta.data.acc.species_dict.get(raw_all, i),
             target_bytes,
         );
         (ord, starts)
@@ -100,7 +100,7 @@ impl<'a> SortedStemJoinCursor<'a> {
         let (ord, _, _) = cmp_stem_and_species_bytes(
             stem_bytes,
             slot.sp_id,
-            |i| self.meta.data.species_dict.get(raw_all, i),
+            |i| self.meta.data.acc.species_dict.get(raw_all, i),
             target_bytes,
         );
         match ord {
@@ -138,6 +138,7 @@ impl<'a> SortedStemJoinCursor<'a> {
         if self
             .meta
             .data
+            .header
             .page_codec
             .decompress_into(
                 &raw_bucket[cur0..],
@@ -284,7 +285,7 @@ impl<'a> SortedStemJoinCursor<'a> {
             let (ord, starts, sp_opt) = cmp_stem_and_species_bytes(
                 stem_b,
                 slot.sp_id,
-                |i| self.meta.data.species_dict.get(raw_all, i),
+                |i| self.meta.data.acc.species_dict.get(raw_all, i),
                 stem_bytes,
             );
             if ord.is_gt() && !starts {
@@ -399,6 +400,7 @@ impl<'a> SortedStemJoinCursor<'a> {
             if self
                 .meta
                 .data
+                .header
                 .page_codec
                 .decompress_into(
                     &raw_bucket[self.exact_raw_tail_offset..],

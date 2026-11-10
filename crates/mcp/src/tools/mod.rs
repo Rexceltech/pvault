@@ -312,12 +312,10 @@ impl<S: VaultStorage> McpServer<S> {
         let page_step = pvault_query::dsl::MAX_FILTER_PAGE_LIMIT;
         let mut cur_offset = 0u64;
         while exported_records.len() < MAX_MCP_EXPORT_ROWS && cur_offset < bitmap.len() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "remaining is bounded by MAX_FILTER_PAGE_LIMIT (500) <= u16::MAX"
-            )]
-            let rem =
-                ((MAX_MCP_EXPORT_ROWS - exported_records.len()).min(usize::from(page_step))) as u16;
+            let rem = u16::try_from(
+                (MAX_MCP_EXPORT_ROWS - exported_records.len()).min(usize::from(page_step)),
+            )
+            .unwrap_or(page_step);
             if rem == 0 {
                 break;
             }
