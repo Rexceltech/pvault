@@ -6,13 +6,20 @@
 //! - **Pass 2:** Ray-Marched Shader Impostor instance generators (`AtomImpostorInstance`, `BondImpostorInstance`)
 //!   for backbone/sidechain ball-and-stick and spatial contact capsules.
 
-use crate::hse::HotspotQuadrant;
-use crate::nerf::{BackboneResidueAtoms, cross, dot, normalize, sub};
+use crate::hse::{
+    HotspotQuadrant, ResidueSpatialHotspot, compute_spatial_conservation_hse_and_sap,
+};
+use crate::nerf::{
+    BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_ANGLE_N_CA_C, BOND_LEN_C_O, BOND_LEN_CA_C,
+    BOND_LEN_CA_CB, BOND_LEN_N_CA, BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, NerfBondGeometry,
+    cross, dot, nerf_place_atom_with_sincos, normalize, sub,
+};
+use crate::state3di::extract_3di_sequence;
 use crate::wire::WireColumnStat;
 use pvault_core::biophysics::{
     KYTE_DOOLITTLE_HYDROPATHY, hydropathy_window_19_at, residue_charge_ph74,
 };
-use pvault_core::types::{CentroidPos, Residue, SecondaryStructure};
+use pvault_core::types::{CentroidPos, Residue, SecondaryStructure, State3Di};
 use serde::{Deserialize, Serialize};
 
 /// 40-byte interleaved GPU vertex for the 3D Cartoon Ribbon (`#[repr(C)]`, `bytemuck::Pod`).
@@ -113,6 +120,211 @@ impl RibbonColorMode {
             _ => Self::ConservationEntropy,
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn requires_3d_context(self) -> bool {
+        matches!(
+            self,
+            Self::AiConfidencePlddt
+                | Self::StructuralState3Di
+                | Self::SurfaceAggregationPropensity
+                | Self::LocalSuperpositionLddt
+                | Self::ContactEntropy8A
+                | Self::HotspotQuadrantHse
+        )
+    }
+}
+
+/// Cohesive borrowed specification for 3D `RibbonMesh` construction and in-place vertex recoloring.
+#[derive(Copy, Clone, Debug)]
+pub struct RibbonMeshSpec<'a> {
+    pub seq: &'a [Residue],
+    pub atoms: &'a [BackboneResidueAtoms],
+    pub ss_per_res: &'a [SecondaryStructure],
+    pub color_mode: RibbonColorMode,
+    pub col_stats: Option<&'a [WireColumnStat]>,
+    pub violated_cols: &'a [CentroidPos],
+    pub target_aligned_ascii: Option<&'a [u8]>,
+    pub plddt_per_res: Option<&'a [f32]>,
+    pub lddt_per_res: Option<&'a [f32]>,
+}
+
+impl<'a> RibbonMeshSpec<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        seq: &'a [Residue],
+        atoms: &'a [BackboneResidueAtoms],
+        ss_per_res: &'a [SecondaryStructure],
+    ) -> Self {
+        Self {
+            seq,
+            atoms,
+            ss_per_res,
+            color_mode: RibbonColorMode::ConservationEntropy,
+            col_stats: None,
+            violated_cols: &[],
+            target_aligned_ascii: None,
+            plddt_per_res: None,
+            lddt_per_res: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_color_mode(mut self, color_mode: RibbonColorMode) -> Self {
+        self.color_mode = color_mode;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_col_stats(mut self, col_stats: &'a [WireColumnStat]) -> Self {
+        self.col_stats = Some(col_stats);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_violated_cols(mut self, violated_cols: &'a [CentroidPos]) -> Self {
+        self.violated_cols = violated_cols;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_target_aligned_ascii(mut self, target_aligned_ascii: &'a [u8]) -> Self {
+        self.target_aligned_ascii = Some(target_aligned_ascii);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_plddt_per_res(mut self, plddt_per_res: &'a [f32]) -> Self {
+        self.plddt_per_res = Some(plddt_per_res);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_lddt_per_res(mut self, lddt_per_res: &'a [f32]) -> Self {
+        self.lddt_per_res = Some(lddt_per_res);
+        self
+    }
+}
+
+/// Reconstructs heavy backbone + $C_\beta$ atoms (`N, Cα, C, O, Cβ`) from a $C_\alpha$-only coordinate trace
+/// using a right-handed orthonormal local triad `(e1, e2, e3)` at each $C_\alpha$ (`INV-ORTHONORMAL-CA-RECON-4`).
+///
+/// Preserves exact Engh & Huber equilibrium bond lengths (`||N - CA|| = 1.458 Å`,
+/// `||C - CA|| = 1.525 Å`, `||O - C|| = 1.231 Å`, `||CB - CA|| = 1.521 Å`)
+/// and `angle(N-CA-C) = 111.2 deg` regardless of the `CA-CA-CA` bend angle.
+#[must_use]
+pub fn synthesize_backbone_from_ca_trace(
+    seq: &[Residue],
+    ca_coords: &[[f32; 3]],
+) -> Vec<BackboneResidueAtoms> {
+    let n_res = ca_coords.len();
+    if n_res == 0 {
+        return Vec::new();
+    }
+    let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
+    let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+    let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+    let (sin_half_ncac, cos_half_ncac) = (0.5 * BOND_ANGLE_N_CA_C).sin_cos();
+    let mut atoms = Vec::with_capacity(n_res);
+
+    for i in 0..n_res {
+        let ca = ca_coords[i];
+        let raw_fwd = if i + 1 < n_res {
+            sub(ca_coords[i + 1], ca)
+        } else if i > 0 {
+            sub(ca, ca_coords[i - 1])
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let u_fwd = if dot(raw_fwd, raw_fwd) > 1e-8 {
+            normalize(raw_fwd)
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let raw_bwd = if i > 0 {
+            sub(ca, ca_coords[i - 1])
+        } else {
+            raw_fwd
+        };
+        let u_bwd = if dot(raw_bwd, raw_bwd) > 1e-8 {
+            normalize(raw_bwd)
+        } else {
+            u_fwd
+        };
+
+        let sum_u = [
+            u_fwd[0] + u_bwd[0],
+            u_fwd[1] + u_bwd[1],
+            u_fwd[2] + u_bwd[2],
+        ];
+        let e1 = if dot(sum_u, sum_u) > 1e-8 {
+            normalize(sum_u)
+        } else {
+            u_fwd
+        };
+        let diff_u = sub(u_fwd, u_bwd);
+        let proj = dot(diff_u, e1);
+        let diff_ortho = [
+            diff_u[0] - proj * e1[0],
+            diff_u[1] - proj * e1[1],
+            diff_u[2] - proj * e1[2],
+        ];
+        let e2 = if dot(diff_ortho, diff_ortho) > 1e-8 {
+            normalize(diff_ortho)
+        } else {
+            let ref_axis = if e1[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            normalize(cross(e1, ref_axis))
+        };
+
+        let d_n = [
+            (-sin_half_ncac).mul_add(e1[0], cos_half_ncac * e2[0]),
+            (-sin_half_ncac).mul_add(e1[1], cos_half_ncac * e2[1]),
+            (-sin_half_ncac).mul_add(e1[2], cos_half_ncac * e2[2]),
+        ];
+        let d_c = [
+            sin_half_ncac.mul_add(e1[0], cos_half_ncac * e2[0]),
+            sin_half_ncac.mul_add(e1[1], cos_half_ncac * e2[1]),
+            sin_half_ncac.mul_add(e1[2], cos_half_ncac * e2[2]),
+        ];
+
+        let n_pos = [
+            BOND_LEN_N_CA.mul_add(d_n[0], ca[0]),
+            BOND_LEN_N_CA.mul_add(d_n[1], ca[1]),
+            BOND_LEN_N_CA.mul_add(d_n[2], ca[2]),
+        ];
+        let c_pos = [
+            BOND_LEN_CA_C.mul_add(d_c[0], ca[0]),
+            BOND_LEN_CA_C.mul_add(d_c[1], ca[1]),
+            BOND_LEN_CA_C.mul_add(d_c[2], ca[2]),
+        ];
+        let o_pos = nerf_place_atom_with_sincos(n_pos, ca, c_pos, geom_c_o, 0.0, -1.0);
+        let res = seq.get(i).copied().unwrap_or(Residue::A);
+        let cb_pos = if res == Residue::G {
+            ca
+        } else {
+            nerf_place_atom_with_sincos(n_pos, c_pos, ca, geom_ca_cb, cb_sin, cb_cos)
+        };
+        atoms.push(BackboneResidueAtoms {
+            n: n_pos,
+            ca,
+            c: c_pos,
+            o: o_pos,
+            cb: cb_pos,
+        });
+    }
+    atoms
 }
 
 /// Complete contiguous GPU geometry payload for a 3D molecular scene.
@@ -329,6 +541,112 @@ impl RibbonRingCrossSection {
     }
 }
 
+/// Lazily precomputed 3D spatial coloring context for a chain.
+///
+/// Only populated when [`RibbonColorMode::requires_3d_context`] is `true` (Modes 4, 5, 10, 12, 13, 14),
+/// ensuring zero allocation and zero overhead for default `ConservationEntropy`, `SecondaryStructure`,
+/// `TargetSequenceMatch`, and 1D biophysical color modes.
+#[derive(Clone, Debug, Default)]
+pub struct PrecomputedChain3dColoring {
+    states_3di: Option<Vec<State3Di>>,
+    spatial_hotspots: Option<Vec<ResidueSpatialHotspot>>,
+}
+
+impl PrecomputedChain3dColoring {
+    /// Lazily computes 3D coloring signals required by `mode`.
+    #[must_use]
+    pub fn for_spec(spec: &RibbonMeshSpec<'_>) -> Self {
+        if !spec.color_mode.requires_3d_context() || spec.atoms.is_empty() {
+            return Self::default();
+        }
+        match spec.color_mode {
+            RibbonColorMode::StructuralState3Di => Self {
+                states_3di: Some(extract_3di_sequence(spec.atoms)),
+                spatial_hotspots: None,
+            },
+            RibbonColorMode::AiConfidencePlddt
+                if spec
+                    .plddt_per_res
+                    .is_some_and(|s| s.len() >= spec.atoms.len()) =>
+            {
+                Self::default()
+            }
+            RibbonColorMode::LocalSuperpositionLddt
+                if spec
+                    .lddt_per_res
+                    .is_some_and(|s| s.len() >= spec.atoms.len()) =>
+            {
+                Self::default()
+            }
+            RibbonColorMode::AiConfidencePlddt
+            | RibbonColorMode::SurfaceAggregationPropensity
+            | RibbonColorMode::LocalSuperpositionLddt
+            | RibbonColorMode::ContactEntropy8A
+            | RibbonColorMode::HotspotQuadrantHse => {
+                let col_entropies: Option<Vec<f32>> = spec
+                    .col_stats
+                    .map(|stats| stats.iter().map(|s| s.shannon_entropy_bits).collect());
+                let res_opt = (!spec.seq.is_empty()).then_some(spec.seq);
+                let (hotspots, _summary) = compute_spatial_conservation_hse_and_sap(
+                    spec.atoms,
+                    res_opt,
+                    col_entropies.as_deref(),
+                );
+                Self {
+                    states_3di: None,
+                    spatial_hotspots: Some(hotspots),
+                }
+            }
+            _ => Self::default(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn state_3di_code(&self, r: usize) -> Option<usize> {
+        self.states_3di
+            .as_ref()
+            .and_then(|states| states.get(r))
+            .map(|s| usize::from(s.as_u8()))
+    }
+
+    #[inline]
+    #[must_use]
+    fn hotspot(&self, r: usize) -> Option<&ResidueSpatialHotspot> {
+        self.spatial_hotspots
+            .as_ref()
+            .and_then(|spots| spots.get(r))
+    }
+
+    #[inline]
+    #[must_use]
+    fn derived_plddt(&self, r: usize, ss: SecondaryStructure) -> Option<f32> {
+        let spot = self.hotspot(r)?;
+        let ss_bonus = match ss {
+            SecondaryStructure::Helix | SecondaryStructure::Sheet => 14.0,
+            SecondaryStructure::Turn => 6.0,
+            SecondaryStructure::Loop => 0.0,
+        };
+        let c8 = f32::from(spot.coord_8a);
+        let c10 = f32::from(spot.coord_10a);
+        Some((42.0 + c8 * 3.8 + c10 * 0.9 + ss_bonus).clamp(25.0, 98.5))
+    }
+
+    #[inline]
+    #[must_use]
+    fn derived_lddt(&self, r: usize, ss: SecondaryStructure) -> Option<f32> {
+        let spot = self.hotspot(r)?;
+        let ss_bonus = match ss {
+            SecondaryStructure::Helix | SecondaryStructure::Sheet => 0.14,
+            SecondaryStructure::Turn => 0.06,
+            SecondaryStructure::Loop => 0.0,
+        };
+        let c8 = f32::from(spot.coord_8a);
+        let c10 = f32::from(spot.coord_10a);
+        Some((0.35 + c8 * 0.042 + c10 * 0.011 + ss_bonus).clamp(0.20, 0.99))
+    }
+}
+
 /// Shared styling context across all residues in a ribbon mesh.
 #[derive(Copy, Clone)]
 struct RibbonStyleContext<'a> {
@@ -338,6 +656,9 @@ struct RibbonStyleContext<'a> {
     col_stats: Option<&'a [WireColumnStat]>,
     violated_cols: &'a [CentroidPos],
     valid_target: Option<&'a [u8]>,
+    precomputed_3d: Option<&'a PrecomputedChain3dColoring>,
+    plddt_per_res: Option<&'a [f32]>,
+    lddt_per_res: Option<&'a [f32]>,
 }
 
 /// Pre-resolved piecewise-constant visual attributes for a single residue column.
@@ -374,6 +695,9 @@ impl ResolvedResidueStyle {
                 centroid_seq: ctx.centroid_seq,
                 col_stats: ctx.col_stats,
                 flags: ResidueTargetFlags::from_bools(is_violated, is_target_gap, is_target_sub),
+                precomputed_3d: ctx.precomputed_3d,
+                plddt_per_res: ctx.plddt_per_res,
+                lddt_per_res: ctx.lddt_per_res,
             },
         );
         Self {
@@ -413,6 +737,29 @@ pub fn build_cartoon_ribbon_mesh_with_target(
     violated_cols: &[CentroidPos],
     target_aligned_ascii: Option<&[u8]>,
 ) -> RibbonMesh {
+    let mut spec = RibbonMeshSpec::new(seq, atoms, ss_per_res);
+    if let Some(stats) = col_stats {
+        spec = spec.with_col_stats(stats);
+    }
+    if !violated_cols.is_empty() {
+        spec = spec.with_violated_cols(violated_cols);
+    }
+    if let Some(target) = target_aligned_ascii {
+        spec = spec.with_target_aligned_ascii(target);
+    }
+    build_ribbon_mesh(&spec)
+}
+
+/// Builds a complete 3D `RibbonMesh` from a [`RibbonMeshSpec`], lazily computing 3D structural signals
+/// (`State3Di`, 8 Å / 10 Å `HSE`, 8 Å `SAP`, and 8 Å pooled contact entropy) only when `spec.color_mode`
+/// requires 3D context.
+#[must_use]
+pub fn build_ribbon_mesh(spec: &RibbonMeshSpec<'_>) -> RibbonMesh {
+    let seq = spec.seq;
+    let atoms = spec.atoms;
+    let ss_per_res = spec.ss_per_res;
+    let col_stats = spec.col_stats;
+    let violated_cols = spec.violated_cols;
     let n = atoms.len().min(seq.len());
     if n < 2 {
         return RibbonMesh {
@@ -423,13 +770,17 @@ pub fn build_cartoon_ribbon_mesh_with_target(
         };
     }
 
+    let precomputed_3d = PrecomputedChain3dColoring::for_spec(spec);
     let style_ctx = RibbonStyleContext {
         seq_len: n,
-        mode: RibbonColorMode::ConservationEntropy,
+        mode: spec.color_mode,
         centroid_seq: seq,
         col_stats,
         violated_cols,
-        valid_target: target_aligned_ascii.filter(|t| t.len() == seq.len()),
+        valid_target: spec.target_aligned_ascii.filter(|t| t.len() == seq.len()),
+        precomputed_3d: Some(&precomputed_3d),
+        plddt_per_res: spec.plddt_per_res,
+        lddt_per_res: spec.lddt_per_res,
     };
     let subdivs = 4usize;
     let total_samples = (n - 1) * subdivs + 1;
@@ -632,27 +983,61 @@ fn compute_smooth_peptide_normals(atoms: &[BackboneResidueAtoms]) -> Vec<[f32; 3
     normals
 }
 
-/// Updates `color_rgba` and target-aware `flags` (`VERTEX_FLAG_VIOLATED`, `VERTEX_FLAG_TARGET_GAP`,
-/// `VERTEX_FLAG_TARGET_SUB`) across an existing `RibbonMesh` in a single $O(V)$ linear pass.
-///
-/// Exploits piecewise-constant 24-vertex residue runs by caching the last resolved
-/// `(centroid_col, secondary_structure)` style across consecutive vertices.
-pub fn recolor_ribbon_mesh_with_target_in_place(
-    mesh: &mut RibbonMesh,
-    centroid_seq: &[Residue],
+/// Reconstructs `BackboneResidueAtoms` from `mesh.atom_impostors` when an explicit `atoms` slice
+/// is not supplied to legacy `recolor_ribbon_mesh_with_target_in_place`.
+fn extract_atoms_from_mesh_impostors(
+    impostors: &[AtomImpostorInstance],
+    seq: &[Residue],
     seq_len: usize,
-    mode: RibbonColorMode,
-    col_stats: Option<&[WireColumnStat]>,
-    violated_cols: &[CentroidPos],
-    target_aligned_ascii: Option<&[u8]>,
-) {
+) -> Vec<BackboneResidueAtoms> {
+    let n = seq.len().min(seq_len);
+    if n == 0 || impostors.is_empty() {
+        return Vec::new();
+    }
+    let mut ca_coords = Vec::with_capacity(n);
+    let mut cb_overrides = Vec::with_capacity(n);
+    let mut idx = 0usize;
+    for &res in seq.iter().take(n) {
+        let Some(ca_imp) = impostors.get(idx) else {
+            break;
+        };
+        ca_coords.push(ca_imp.center);
+        idx += 1;
+        if res != Residue::G
+            && let Some(cb_imp) = impostors.get(idx)
+        {
+            cb_overrides.push(Some(cb_imp.center));
+            idx += 1;
+        } else {
+            cb_overrides.push(None);
+        }
+    }
+    let mut atoms = synthesize_backbone_from_ca_trace(&seq[..ca_coords.len()], &ca_coords);
+    for (atom, cb_opt) in atoms.iter_mut().zip(cb_overrides) {
+        if let Some(cb) = cb_opt {
+            atom.cb = cb;
+        }
+    }
+    atoms
+}
+
+/// Recolors an existing `RibbonMesh` in-place using a [`RibbonMeshSpec`], sharing the exact same
+/// lazy 3D precomputation (`State3Di`, `HSE`, `SAP`, 8 Å pooled contact entropy) as [`build_ribbon_mesh`].
+pub fn recolor_ribbon_mesh_in_place(mesh: &mut RibbonMesh, spec: &RibbonMeshSpec<'_>) {
+    let seq_len = spec.seq.len().max(spec.atoms.len()).max(1);
+    let precomputed_3d = PrecomputedChain3dColoring::for_spec(spec);
     let style_ctx = RibbonStyleContext {
-        seq_len: seq_len.max(1),
-        mode,
-        centroid_seq,
-        col_stats,
-        violated_cols,
-        valid_target: target_aligned_ascii.filter(|t| t.len() == seq_len),
+        seq_len,
+        mode: spec.color_mode,
+        centroid_seq: spec.seq,
+        col_stats: spec.col_stats,
+        violated_cols: spec.violated_cols,
+        valid_target: spec
+            .target_aligned_ascii
+            .filter(|t| t.len() == spec.seq.len()),
+        precomputed_3d: Some(&precomputed_3d),
+        plddt_per_res: spec.plddt_per_res,
+        lddt_per_res: spec.lddt_per_res,
     };
     let mut cached: Option<(u16, u8, u8, [f32; 4])> = None;
 
@@ -674,6 +1059,38 @@ pub fn recolor_ribbon_mesh_with_target_in_place(
         v.color_rgba = style.ribbon_color_rgba;
         cached = Some((v.centroid_col, ss_u2, style.flags, style.ribbon_color_rgba));
     }
+}
+
+/// Updates `color_rgba` and target-aware `flags` (`VERTEX_FLAG_VIOLATED`, `VERTEX_FLAG_TARGET_GAP`,
+/// `VERTEX_FLAG_TARGET_SUB`) across an existing `RibbonMesh` in a single $O(V)$ linear pass.
+///
+/// Exploits piecewise-constant 24-vertex residue runs by caching the last resolved
+/// `(centroid_col, secondary_structure)` style across consecutive vertices.
+pub fn recolor_ribbon_mesh_with_target_in_place(
+    mesh: &mut RibbonMesh,
+    centroid_seq: &[Residue],
+    seq_len: usize,
+    mode: RibbonColorMode,
+    col_stats: Option<&[WireColumnStat]>,
+    violated_cols: &[CentroidPos],
+    target_aligned_ascii: Option<&[u8]>,
+) {
+    let fallback_atoms = if mode.requires_3d_context() {
+        extract_atoms_from_mesh_impostors(&mesh.atom_impostors, centroid_seq, seq_len)
+    } else {
+        Vec::new()
+    };
+    let mut spec = RibbonMeshSpec::new(centroid_seq, &fallback_atoms, &[]).with_color_mode(mode);
+    if let Some(stats) = col_stats {
+        spec = spec.with_col_stats(stats);
+    }
+    if !violated_cols.is_empty() {
+        spec = spec.with_violated_cols(violated_cols);
+    }
+    if let Some(target) = target_aligned_ascii {
+        spec = spec.with_target_aligned_ascii(target);
+    }
+    recolor_ribbon_mesh_in_place(mesh, &spec);
 }
 
 #[inline]
@@ -771,6 +1188,9 @@ struct ResidueColorContext<'a> {
     centroid_seq: &'a [Residue],
     col_stats: Option<&'a [WireColumnStat]>,
     flags: ResidueTargetFlags,
+    precomputed_3d: Option<&'a PrecomputedChain3dColoring>,
+    plddt_per_res: Option<&'a [f32]>,
+    lddt_per_res: Option<&'a [f32]>,
 }
 
 #[inline]
@@ -814,6 +1234,9 @@ pub fn resolve_residue_color_with_target(
             centroid_seq: &[],
             col_stats,
             flags,
+            precomputed_3d: None,
+            plddt_per_res: None,
+            lddt_per_res: None,
         },
     )
 }
@@ -861,8 +1284,14 @@ fn resolve_residue_color_with_context(
         RibbonColorMode::SecondaryStructure => secondary_structure_rgba(ss),
         RibbonColorMode::RainbowNToC => rainbow_n_to_c_rgba(r, seq_len),
         RibbonColorMode::TargetSequenceMatch => [0.12, 0.76, 0.70, 1.0],
-        RibbonColorMode::AiConfidencePlddt => [0.396, 0.796, 0.953, 1.0],
-        RibbonColorMode::StructuralState3Di => state_3di_rgba(res_idx),
+        RibbonColorMode::AiConfidencePlddt => resolve_plddt_color(r, ss, ctx),
+        RibbonColorMode::StructuralState3Di => {
+            let code = ctx
+                .precomputed_3d
+                .and_then(|p| p.state_3di_code(r))
+                .unwrap_or(res_idx);
+            state_3di_rgba(code)
+        }
         RibbonColorMode::HydrophobicityKd => hydrophobicity_kd_rgba(kd),
         RibbonColorMode::ShapelyAminoAcid => shapely_residue_rgba(active_res),
         RibbonColorMode::HydropathyWindow19 => {
@@ -877,7 +1306,13 @@ fn resolve_residue_color_with_context(
             let q = residue_charge_ph74(active_res, r == 0, r + 1 == seq_len.max(1));
             electrostatic_charge_rgba(q)
         }
-        RibbonColorMode::SurfaceAggregationPropensity => surface_sap_rgba(kd * 0.5),
+        RibbonColorMode::SurfaceAggregationPropensity => {
+            let sap = ctx
+                .precomputed_3d
+                .and_then(|p| p.hotspot(r))
+                .map_or(kd * 0.5, |spot| spot.sap_8a);
+            surface_sap_rgba(sap)
+        }
         RibbonColorMode::MutationalSensitivityDms => {
             if let Some(stats) = col_stats
                 && let Some(stat) = stats.get(r)
@@ -889,27 +1324,9 @@ fn resolve_residue_color_with_context(
                 dms_sensitivity_rgba(0.0)
             }
         }
-        RibbonColorMode::LocalSuperpositionLddt => [0.145, 0.451, 0.965, 1.0],
-        RibbonColorMode::ContactEntropy8A => {
-            if let Some(stats) = col_stats
-                && let Some(stat) = stats.get(r)
-            {
-                contact_entropy_8a_rgba(stat.shannon_entropy_bits)
-            } else {
-                secondary_structure_rgba(ss)
-            }
-        }
-        RibbonColorMode::HotspotQuadrantHse => {
-            if let Some(stats) = col_stats
-                && let Some(stat) = stats.get(r)
-            {
-                let hse_proxy = if kd >= 0.8 { 14 } else { 6 };
-                let quad = HotspotQuadrant::classify(stat.shannon_entropy_bits, hse_proxy);
-                hotspot_quadrant_rgba(quad)
-            } else {
-                hotspot_quadrant_rgba(HotspotQuadrant::SurfaceMutable)
-            }
-        }
+        RibbonColorMode::LocalSuperpositionLddt => resolve_lddt_color(r, ss, ctx),
+        RibbonColorMode::ContactEntropy8A => resolve_contact_entropy_8a_color(r, ss, ctx),
+        RibbonColorMode::HotspotQuadrantHse => resolve_hotspot_quadrant_hse_color(r, kd, ctx),
     };
     if is_target_gap {
         [
@@ -920,6 +1337,139 @@ fn resolve_residue_color_with_context(
         ]
     } else {
         base
+    }
+}
+
+#[inline]
+fn resolve_plddt_color(
+    r: usize,
+    ss: SecondaryStructure,
+    ctx: &ResidueColorContext<'_>,
+) -> [f32; 4] {
+    if let Some(val) = ctx.plddt_per_res.and_then(|s| s.get(r)).copied() {
+        return plddt_rgba(val);
+    }
+    if let Some(val) = ctx.precomputed_3d.and_then(|p| p.derived_plddt(r, ss)) {
+        return plddt_rgba(val);
+    }
+    let fallback = match ss {
+        SecondaryStructure::Helix | SecondaryStructure::Sheet => 88.0,
+        SecondaryStructure::Turn => 76.0,
+        SecondaryStructure::Loop => 62.0,
+    };
+    plddt_rgba(fallback)
+}
+
+#[inline]
+fn resolve_lddt_color(r: usize, ss: SecondaryStructure, ctx: &ResidueColorContext<'_>) -> [f32; 4] {
+    if let Some(val) = ctx.lddt_per_res.and_then(|s| s.get(r)).copied() {
+        return lddt_rgba(val);
+    }
+    if let Some(val) = ctx.precomputed_3d.and_then(|p| p.derived_lddt(r, ss)) {
+        return lddt_rgba(val);
+    }
+    let fallback = match ss {
+        SecondaryStructure::Helix | SecondaryStructure::Sheet => 0.88,
+        SecondaryStructure::Turn => 0.74,
+        SecondaryStructure::Loop => 0.58,
+    };
+    lddt_rgba(fallback)
+}
+
+#[inline]
+fn resolve_contact_entropy_8a_color(
+    r: usize,
+    ss: SecondaryStructure,
+    ctx: &ResidueColorContext<'_>,
+) -> [f32; 4] {
+    if let Some(spot) = ctx.precomputed_3d.and_then(|p| p.hotspot(r)) {
+        return contact_entropy_8a_rgba(spot.contact_entropy_8a);
+    }
+    if let Some(stats) = ctx.col_stats
+        && let Some(stat) = stats.get(r)
+    {
+        contact_entropy_8a_rgba(stat.shannon_entropy_bits)
+    } else {
+        secondary_structure_rgba(ss)
+    }
+}
+
+#[inline]
+fn resolve_hotspot_quadrant_hse_color(
+    r: usize,
+    kd: f32,
+    ctx: &ResidueColorContext<'_>,
+) -> [f32; 4] {
+    if let Some(spot) = ctx.precomputed_3d.and_then(|p| p.hotspot(r)) {
+        let quad = HotspotQuadrant::classify_pooled(
+            spot.contact_entropy_8a,
+            spot.shannon_entropy_bits,
+            spot.coord_8a,
+            spot.hse_up,
+        );
+        return hotspot_quadrant_rgba(quad);
+    }
+    if let Some(stats) = ctx.col_stats
+        && let Some(stat) = stats.get(r)
+    {
+        let hse_proxy = if kd >= 0.8 { 14 } else { 6 };
+        let quad = HotspotQuadrant::classify(stat.shannon_entropy_bits, hse_proxy);
+        hotspot_quadrant_rgba(quad)
+    } else {
+        hotspot_quadrant_rgba(HotspotQuadrant::SurfaceMutable)
+    }
+}
+
+/// Maps `AlphaFold` / `ESMFold` per-residue pLDDT (`[0.0, 100.0]`) to the canonical 4-band confidence palette:
+/// - `< 50`: Very low (`#ff7d45` orange)
+/// - `[50, 70)`: Low (`#ffdb13` yellow)
+/// - `[70, 90)`: Confident (`#65cbf3` sky blue)
+/// - `>= 90`: Very high (`#0053d6` royal blue)
+#[inline]
+#[must_use]
+pub fn plddt_rgba(plddt: f32) -> [f32; 4] {
+    let score = if plddt.is_finite() {
+        plddt.clamp(0.0, 100.0)
+    } else {
+        50.0
+    };
+    if score >= 90.0 {
+        [0.0, 0.325, 0.839, 1.0]
+    } else if score >= 70.0 {
+        [0.396, 0.796, 0.953, 1.0]
+    } else if score >= 50.0 {
+        [1.0, 0.859, 0.075, 1.0]
+    } else {
+        [1.0, 0.490, 0.271, 1.0]
+    }
+}
+
+/// Maps per-residue local distance difference test (`lDDT` in `[0.0, 1.0]`) to a continuous
+/// diverged-to-conserved structural agreement ramp.
+#[inline]
+#[must_use]
+pub fn lddt_rgba(lddt: f32) -> [f32; 4] {
+    let score = if lddt.is_finite() {
+        lddt.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    if score < 0.5 {
+        let t = (score / 0.5).clamp(0.0, 1.0);
+        [
+            0.937 + (0.980 - 0.937) * t,
+            0.267 + (0.800 - 0.267) * t,
+            0.267 + (0.082 - 0.267) * t,
+            1.0,
+        ]
+    } else {
+        let t = ((score - 0.5) / 0.5).clamp(0.0, 1.0);
+        [
+            0.980 + (0.145 - 0.980) * t,
+            0.800 + (0.451 - 0.800) * t,
+            0.082 + (0.965 - 0.082) * t,
+            1.0,
+        ]
     }
 }
 
@@ -1196,4 +1746,239 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_helix_ca_trace(n: usize) -> Vec<[f32; 3]> {
+        (0..n)
+            .map(|i| {
+                let theta = (i as f32) * 1.745_329_3;
+                [2.3 * theta.cos(), 2.3 * theta.sin(), (i as f32) * 1.5]
+            })
+            .collect()
+    }
+
+    fn make_sheet_ca_trace(n: usize) -> Vec<[f32; 3]> {
+        (0..n)
+            .map(|i| {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                [(i as f32) * 3.3, 0.7 * sign, 0.0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn synthesize_backbone_preserves_engh_huber_bond_lengths_and_angle() {
+        let seq = [
+            Residue::M,
+            Residue::K,
+            Residue::G,
+            Residue::W,
+            Residue::P,
+            Residue::E,
+            Residue::R,
+            Residue::V,
+        ];
+        // Include sharp bend, helical turn, and nearly collinear step.
+        let ca = [
+            [0.0, 0.0, 0.0],
+            [3.8, 0.0, 0.0],
+            [3.8, 3.8, 0.0],
+            [3.8, 3.8, 3.8],
+            [7.59, 3.81, 3.8],
+            [11.38, 3.82, 3.8],
+            [13.0, 7.1, 2.9],
+            [16.5, 6.2, 1.8],
+        ];
+        let atoms = synthesize_backbone_from_ca_trace(&seq, &ca);
+        assert_eq!(atoms.len(), seq.len());
+
+        for (i, a) in atoms.iter().enumerate() {
+            let v_n = sub(a.n, a.ca);
+            let v_c = sub(a.c, a.ca);
+            let v_o = sub(a.o, a.c);
+            let d_n = (v_n[0] * v_n[0] + v_n[1] * v_n[1] + v_n[2] * v_n[2]).sqrt();
+            let d_c = (v_c[0] * v_c[0] + v_c[1] * v_c[1] + v_c[2] * v_c[2]).sqrt();
+            let d_o = (v_o[0] * v_o[0] + v_o[1] * v_o[1] + v_o[2] * v_o[2]).sqrt();
+            assert!(
+                (d_n - 1.458).abs() < 1e-4,
+                "residue {i}: ||N - CA|| = {d_n} != 1.458"
+            );
+            assert!(
+                (d_c - 1.525).abs() < 1e-4,
+                "residue {i}: ||C - CA|| = {d_c} != 1.525"
+            );
+            assert!(
+                (d_o - 1.231).abs() < 1e-4,
+                "residue {i}: ||O - C|| = {d_o} != 1.231"
+            );
+            let cos_ncac = (v_n[0] * v_c[0] + v_n[1] * v_c[1] + v_n[2] * v_c[2]) / (d_n * d_c);
+            let angle_deg = cos_ncac.clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(
+                (angle_deg - 111.2).abs() < 1e-2,
+                "residue {i}: angle(N-CA-C) = {angle_deg} deg != 111.2 deg"
+            );
+            let v_cb = sub(a.cb, a.ca);
+            let d_cb = (v_cb[0] * v_cb[0] + v_cb[1] * v_cb[1] + v_cb[2] * v_cb[2]).sqrt();
+            if seq[i] == Residue::G {
+                assert!(d_cb < 1e-6, "Glycine {i} should have CB == CA");
+            } else {
+                assert!(
+                    (d_cb - 1.521).abs() < 1e-4,
+                    "residue {i}: ||CB - CA|| = {d_cb} != 1.521"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mode5_structural_state_3di_uses_3d_geometry_not_1d_residue_index() {
+        let n = 16usize;
+        let seq = vec![Residue::A; n];
+        let ss_helix = vec![SecondaryStructure::Helix; n];
+        let ss_sheet = vec![SecondaryStructure::Sheet; n];
+        let helix_atoms = synthesize_backbone_from_ca_trace(&seq, &make_helix_ca_trace(n));
+        let sheet_atoms = synthesize_backbone_from_ca_trace(&seq, &make_sheet_ca_trace(n));
+
+        let helix_mesh = build_ribbon_mesh(
+            &RibbonMeshSpec::new(&seq, &helix_atoms, &ss_helix)
+                .with_color_mode(RibbonColorMode::StructuralState3Di),
+        );
+        let sheet_mesh = build_ribbon_mesh(
+            &RibbonMeshSpec::new(&seq, &sheet_atoms, &ss_sheet)
+                .with_color_mode(RibbonColorMode::StructuralState3Di),
+        );
+
+        let helix_colors: Vec<[f32; 4]> = (2..n - 2)
+            .map(|r| {
+                helix_mesh
+                    .vertices
+                    .iter()
+                    .find(|v| usize::from(v.centroid_col) == r)
+                    .map_or([0.0; 4], |v| v.color_rgba)
+            })
+            .collect();
+        let sheet_colors: Vec<[f32; 4]> = (2..n - 2)
+            .map(|r| {
+                sheet_mesh
+                    .vertices
+                    .iter()
+                    .find(|v| usize::from(v.centroid_col) == r)
+                    .map_or([0.0; 4], |v| v.color_rgba)
+            })
+            .collect();
+
+        assert_ne!(
+            helix_colors, sheet_colors,
+            "Identical poly-Ala sequence in helix vs sheet must produce different 3Di colors"
+        );
+    }
+
+    #[test]
+    fn modes_4_10_12_13_14_use_authentic_3d_context_and_match_in_place_recolor() {
+        let n = 12usize;
+        let seq = [
+            Residue::I,
+            Residue::L,
+            Residue::V,
+            Residue::F,
+            Residue::D,
+            Residue::K,
+            Residue::I,
+            Residue::L,
+            Residue::V,
+            Residue::F,
+            Residue::E,
+            Residue::R,
+        ];
+        let ss = vec![SecondaryStructure::Helix; n];
+        let atoms = synthesize_backbone_from_ca_trace(&seq, &make_helix_ca_trace(n));
+        let stats: Vec<WireColumnStat> = (0..n)
+            .map(|i| {
+                let h = if i < 6 { 0.15 } else { 2.10 };
+                WireColumnStat {
+                    col_idx: CentroidPos(u16::try_from(i).unwrap_or(0)),
+                    dominant_residue: seq[i],
+                    occupancy: 1.0,
+                    shannon_entropy_bits: h,
+                    info_content_bits: 4.321_928 - h,
+                    top_residues: [pvault_core::types::LogoResidueCount {
+                        residue: seq[i],
+                        count: 10,
+                    }; 4],
+                }
+            })
+            .collect();
+        let plddt: Vec<f32> = (0..n).map(|i| 45.0 + (i as f32) * 5.0).collect();
+        let lddt: Vec<f32> = (0..n).map(|i| 0.30 + (i as f32) * 0.06).collect();
+
+        for mode in [
+            RibbonColorMode::AiConfidencePlddt,
+            RibbonColorMode::StructuralState3Di,
+            RibbonColorMode::SurfaceAggregationPropensity,
+            RibbonColorMode::LocalSuperpositionLddt,
+            RibbonColorMode::ContactEntropy8A,
+            RibbonColorMode::HotspotQuadrantHse,
+        ] {
+            let spec = RibbonMeshSpec::new(&seq, &atoms, &ss)
+                .with_color_mode(mode)
+                .with_col_stats(&stats)
+                .with_plddt_per_res(&plddt)
+                .with_lddt_per_res(&lddt);
+            let direct_mesh = build_ribbon_mesh(&spec);
+
+            let mut recolored_mesh =
+                build_cartoon_ribbon_mesh(&seq, &atoms, &ss, Some(&stats), &[]);
+            recolor_ribbon_mesh_in_place(&mut recolored_mesh, &spec);
+
+            for (v_direct, v_recol) in direct_mesh.vertices.iter().zip(&recolored_mesh.vertices) {
+                assert_eq!(
+                    v_direct.color_rgba, v_recol.color_rgba,
+                    "build_ribbon_mesh and recolor_ribbon_mesh_in_place diverged for {mode:?}"
+                );
+            }
+        }
+
+        // Verify Mode 10 (SAP) distinguishes isolated vs hydrophilic-packed identical Ala (KD = 1.8) residues
+        let sap_seq = [
+            Residue::A,
+            Residue::D,
+            Residue::D,
+            Residue::D,
+            Residue::D,
+            Residue::D,
+            Residue::A,
+            Residue::D,
+            Residue::D,
+            Residue::D,
+            Residue::D,
+            Residue::D,
+        ];
+        let mut cluster_ca = make_helix_ca_trace(n);
+        // Pull residue 0 far away so it has 0 neighbors (fully exposed, SAP = 1.8 * 18/16 = 2.025),
+        // while residue 6 is surrounded by hydrophilic Asp neighbors within 8 Å
+        cluster_ca[0] = [-50.0, -50.0, -50.0];
+        let cluster_atoms = synthesize_backbone_from_ca_trace(&sap_seq, &cluster_ca);
+        let sap_mesh = build_ribbon_mesh(
+            &RibbonMeshSpec::new(&sap_seq, &cluster_atoms, &ss)
+                .with_color_mode(RibbonColorMode::SurfaceAggregationPropensity),
+        );
+        let color_res0 = sap_mesh
+            .vertices
+            .iter()
+            .find(|v| v.centroid_col == 0)
+            .map_or([0.0; 4], |v| v.color_rgba);
+        let color_res6 = sap_mesh
+            .vertices
+            .iter()
+            .find(|v| v.centroid_col == 6)
+            .map_or([0.0; 4], |v| v.color_rgba);
+        assert_ne!(
+            color_res0, color_res6,
+            "Mode 10 SAP must depend on 3D neighborhood burial, not 1D KD alone"
+        );
+    }
 }
