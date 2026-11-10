@@ -16,7 +16,7 @@ use pvault_query::reader::tree::asr::{
     build_asr_transition_matrix,
 };
 use pvault_query::reader::tree::nj_upgma::{
-    assemble_neighbor_joining, ladderize_and_populate_distances,
+    assemble_neighbor_joining, assemble_upgma, ladderize_and_populate_distances,
 };
 use pvault_query::reader::tree::{
     EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlgorithm, TreeLeafMeta, TreeNode,
@@ -215,25 +215,7 @@ fn test_epi3_apc_marginals_no_c_terminal_truncation_past_128_columns() {
     );
 }
 
-#[test]
-fn test_phy1_phy2_bionj_24_permutation_invariance_on_asymmetric_4_taxon_matrix() {
-    // 4-taxon additive tree with an asymmetric distant outgroup D:
-    // Leaf branch lengths: b_A = 0.10, b_B = 0.15, internal split e_AB_CD = 0.25, b_C = 0.20, b_D = 0.80.
-    // Exact tree distances:
-    // d(A,B) = 0.25
-    // d(A,C) = 0.10 + 0.25 + 0.20 = 0.55
-    // d(A,D) = 0.10 + 0.25 + 0.80 = 1.15
-    // d(B,C) = 0.15 + 0.25 + 0.20 = 0.60
-    // d(B,D) = 0.15 + 0.25 + 0.80 = 1.20
-    // d(C,D) = 0.20 + 0.80 = 1.00
-    let names = ["Taxon_A", "Taxon_B", "Taxon_C", "Taxon_D"];
-    let base_dist: [[f32; 4]; 4] = [
-        [0.00, 0.25, 0.55, 1.15],
-        [0.25, 0.00, 0.60, 1.20],
-        [0.55, 0.60, 0.00, 1.00],
-        [1.15, 1.20, 1.00, 0.00],
-    ];
-
+fn all_4_taxon_permutations() -> Vec<[usize; 4]> {
     let mut perms = Vec::with_capacity(24);
     for i in 0..4 {
         for j in 0..4 {
@@ -253,6 +235,20 @@ fn test_phy1_phy2_bionj_24_permutation_invariance_on_asymmetric_4_taxon_matrix()
             }
         }
     }
+    perms
+}
+
+#[test]
+fn test_phy1_phy2_bionj_24_permutation_invariance_on_asymmetric_4_taxon_matrix() {
+    let names = ["Taxon_A", "Taxon_B", "Taxon_C", "Taxon_D"];
+    let base_dist: [[f32; 4]; 4] = [
+        [0.00, 0.25, 0.55, 1.15],
+        [0.25, 0.00, 0.60, 1.20],
+        [0.55, 0.60, 0.00, 1.00],
+        [1.15, 1.20, 1.00, 0.00],
+    ];
+
+    let perms = all_4_taxon_permutations();
     assert_eq!(perms.len(), 24);
 
     let mut reference_newick: Option<String> = None;
@@ -334,6 +330,68 @@ fn test_phy1_phy2_bionj_24_permutation_invariance_on_asymmetric_4_taxon_matrix()
             }
         } else {
             reference_root_dists = Some(root_dists);
+        }
+    }
+}
+
+#[test]
+fn test_phy2_upgma_24_permutation_invariance_on_tied_4_taxon_matrix() {
+    let names = ["Taxon_A", "Taxon_B", "Taxon_C", "Taxon_D"];
+    let tied_dist: [[f32; 4]; 4] = [
+        [0.00, 0.20, 0.60, 0.60],
+        [0.20, 0.00, 0.60, 0.60],
+        [0.60, 0.60, 0.00, 0.20],
+        [0.60, 0.60, 0.20, 0.00],
+    ];
+    let perms = all_4_taxon_permutations();
+    let mut reference_upgma_newick: Option<String> = None;
+    for perm in &perms {
+        let total_leaves = 4usize;
+        let max_nodes = 7usize;
+        let mut nodes = Vec::with_capacity(max_nodes);
+        for (slot_idx, &orig_idx) in perm.iter().enumerate() {
+            let slot_u16 = u16::try_from(slot_idx).unwrap();
+            let slot_u32 = u32::try_from(slot_idx).unwrap();
+            nodes.push(TreeNode {
+                node_id: TreeNodeId::new(slot_u16).unwrap(),
+                parent: None,
+                left_child: None,
+                right_child: None,
+                branch_length: 0.0,
+                distance_from_root: 0.0,
+                leaf_span_start: slot_u16,
+                leaf_span_len: 1,
+                represented_seq_count: 1,
+                kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                    seq_id: SeqId::new(slot_u32),
+                    accession: names[orig_idx].to_owned(),
+                    description: None,
+                    tax_id: None,
+                    taxon_label: names[orig_idx].to_owned(),
+                    pct_id_to_centroid: Percentage::FULL,
+                    cov_to_centroid: Percentage::FULL,
+                    seq_len: MemberPos(100),
+                    is_centroid: false,
+                    is_pinned_construct: false,
+                    selected_col_residue: None,
+                }),
+            });
+        }
+        let mut dist_slab = vec![0.0f32; max_nodes * max_nodes];
+        for r in 0..4 {
+            for c in 0..4 {
+                dist_slab[r * max_nodes + c] = tied_dist[perm[r]][perm[c]];
+            }
+        }
+        let root_id = assemble_upgma(&mut nodes, &mut dist_slab, total_leaves, max_nodes);
+        let newick = format_canonical_newick(root_id, &nodes);
+        if let Some(ref ref_nwk) = reference_upgma_newick {
+            assert_eq!(
+                &newick, ref_nwk,
+                "UPGMA Newick topology/branch lengths differed under permutation {perm:?}"
+            );
+        } else {
+            reference_upgma_newick = Some(newick);
         }
     }
 }

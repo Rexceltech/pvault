@@ -2,7 +2,7 @@
 
 use super::sampling::SamplingPartition;
 use super::{MAX_EVOLUTIONARY_DISTANCE, TreeNode, TreeNodeId, TreeNodeKind};
-use pvault_core::types::{Percentage, SeqId, TaxId};
+use pvault_core::types::{Percentage, TaxId};
 
 /// Permutation-invariant intrinsic taxon key used to orient pairs and break ties deterministically
 /// independent of input leaf slot index (`0..total_leaves`).
@@ -500,9 +500,6 @@ pub fn assemble_neighbor_joining(
             children.push((nbr, w));
         }
         if children.len() == 2 {
-            if solver.keys[children[0].0] > solver.keys[children[1].0] {
-                children.swap(0, 1);
-            }
             let c0_id = TreeNodeId::new(children[0].0 as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
             let c1_id = TreeNodeId::new(children[1].0 as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
             solver.nodes[u].left_child = Some(c0_id);
@@ -515,16 +512,19 @@ pub fn assemble_neighbor_joining(
         }
     }
 
+    ladderize_and_populate_distances(root_id, solver.nodes);
     root_id
 }
 
-pub(super) fn assemble_upgma(
+pub fn assemble_upgma(
     nodes: &mut Vec<TreeNode>,
     dist_slab: &mut [f32],
     total_leaves: usize,
     max_nodes: usize,
 ) -> TreeNodeId {
+    let mut keys = build_leaf_intrinsic_keys(nodes, dist_slab, total_leaves, max_nodes);
     let mut active: Vec<usize> = (0..total_leaves).collect();
+    active.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
     let mut cluster_weight = vec![1.0f32; max_nodes];
     let mut node_height = vec![0.0f32; max_nodes];
 
@@ -534,7 +534,13 @@ pub(super) fn assemble_upgma(
         for (a_idx, &u) in active.iter().enumerate() {
             for (b_idx, &v) in active.iter().enumerate().skip(a_idx + 1) {
                 let d_uv = dist_slab[u * max_nodes + v];
-                if d_uv < best_d {
+                let is_better = if (d_uv - best_d).abs() <= 1.0e-6 {
+                    let (bu, bv) = (active[best_pair.0], active[best_pair.1]);
+                    (&keys[u], &keys[v]) < (&keys[bu], &keys[bv])
+                } else {
+                    d_uv < best_d
+                };
+                if is_better {
                     best_d = d_uv;
                     best_pair = (a_idx, b_idx);
                 }
@@ -549,6 +555,7 @@ pub(super) fn assemble_upgma(
         let b_v = sanitize_branch_len(h_w - node_height[v]);
 
         let (w, _) = push_internal_merge_node(nodes, u, v, b_u, b_v);
+        keys[w] = (&keys[u]).min(&keys[v]).clone();
         node_height[w] = h_w;
         cluster_weight[w] = cluster_weight[u] + cluster_weight[v];
 
@@ -569,13 +576,16 @@ pub(super) fn assemble_upgma(
             dist_slab[w * max_nodes + k] = d_wk;
             dist_slab[k * max_nodes + w] = d_wk;
         }
+        active.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
     }
 
     let root_idx = active[0];
-    u16::try_from(root_idx)
+    let root_id = u16::try_from(root_idx)
         .ok()
         .and_then(TreeNodeId::new)
-        .unwrap_or(TreeNodeId::ROOT_ZERO)
+        .unwrap_or(TreeNodeId::ROOT_ZERO);
+    ladderize_and_populate_distances(root_id, nodes);
+    root_id
 }
 
 #[inline]
@@ -590,13 +600,17 @@ fn sanitize_branch_len(val: f32) -> f32 {
 pub fn ladderize_and_populate_distances(root: TreeNodeId, nodes: &mut [TreeNode]) {
     let n_nodes = nodes.len();
     let mut subtree_leaves = vec![1u16; n_nodes];
-    let mut min_leaf_key = vec![(String::new(), u32::MAX); n_nodes];
+    let mut min_leaf_key =
+        vec![(String::new(), String::new(), u8::MAX, u8::MAX, u16::MAX); n_nodes];
 
     for (idx, node) in nodes.iter().enumerate() {
         if let TreeNodeKind::Leaf(ref meta) = node.kind {
             min_leaf_key[idx] = (
                 meta.accession.clone(),
-                meta.seq_id.map_or(u32::MAX - 1, SeqId::get),
+                meta.taxon_label.clone(),
+                meta.pct_id_to_centroid.get(),
+                meta.cov_to_centroid.get(),
+                meta.seq_len.0,
             );
         }
     }
