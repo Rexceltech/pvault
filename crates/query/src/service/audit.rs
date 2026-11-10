@@ -2156,6 +2156,52 @@ fn build_propka_mature_domain_buffers(
     (cov_ok, atom_in_mature_mask, unmodeled_mature_residues)
 }
 
+fn build_single_sequence_clade_and_hoisted(
+    residues: &[Residue],
+) -> (
+    crate::reader::CladeConservationProfile,
+    pvault_core::epistasis::HoistedClusterEpistasisTable,
+) {
+    let cid = ClusterId::new(1).unwrap_or(ClusterId::ZERO);
+    let single_clade = crate::reader::CladeConservationProfile {
+        cluster_id: cid,
+        matched_seq_count: 1,
+        total_cluster_seqs: 1,
+        neff: 1.0,
+        neff_per_sqrt_len: 1.0,
+        foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
+        columns: residues
+            .iter()
+            .enumerate()
+            .map(|(idx, &r)| {
+                let mut counts = [0u32; Residue::COUNT];
+                counts[r.as_usize()] = 1;
+                crate::reader::ColumnConservationStats::from_counts(
+                    CentroidPos(u16::try_from(idx).unwrap_or(u16::MAX)),
+                    &counts,
+                    1,
+                    r,
+                )
+            })
+            .collect(),
+    };
+    let single_hoisted = pvault_core::epistasis::HoistedClusterEpistasisTable::new(
+        residues.to_vec(),
+        1,
+        Vec::new(),
+        vec![[0.0; 20]; residues.len()],
+        vec![false; residues.len()],
+        residues.to_vec(),
+        pvault_core::epistasis::ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: 1,
+            active_columns: 0,
+            top_couplings: Vec::new(),
+        },
+    );
+    (single_clade, single_hoisted)
+}
+
 fn evaluate_standalone_3d_rescue_without_cluster(
     construct_residues: &[Residue],
     precomputed_3d: Option<&super::discovery::PrecomputedCluster3d>,
@@ -2178,43 +2224,8 @@ fn evaluate_standalone_3d_rescue_without_cluster(
     };
     let active_3d_residues = p3d_ctx.active_3d_residues();
     let atoms0 = &p3d_ctx.atoms0;
-    let cid = ClusterId::new(1).unwrap_or(ClusterId::ZERO);
-    let single_clade = crate::reader::CladeConservationProfile {
-        cluster_id: cid,
-        matched_seq_count: 1,
-        total_cluster_seqs: 1,
-        neff: 1.0,
-        neff_per_sqrt_len: 1.0,
-        foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
-        columns: active_3d_residues
-            .iter()
-            .enumerate()
-            .map(|(idx, &r)| {
-                let mut counts = [0u32; Residue::COUNT];
-                counts[r.as_usize()] = 1;
-                crate::reader::ColumnConservationStats::from_counts(
-                    CentroidPos(u16::try_from(idx).unwrap_or(u16::MAX)),
-                    &counts,
-                    1,
-                    r,
-                )
-            })
-            .collect(),
-    };
-    let single_hoisted = pvault_core::epistasis::HoistedClusterEpistasisTable::new(
-        active_3d_residues.to_vec(),
-        1,
-        Vec::new(),
-        vec![[0.0; 20]; active_3d_residues.len()],
-        vec![false; active_3d_residues.len()],
-        active_3d_residues.to_vec(),
-        pvault_core::epistasis::ColumnEpistasisReport {
-            cluster_id: cid,
-            evaluated_seqs: 1,
-            active_columns: 0,
-            top_couplings: Vec::new(),
-        },
-    );
+    let (single_clade, single_hoisted) =
+        build_single_sequence_clade_and_hoisted(construct_residues);
     let priors = super::overview::build_atom_evolutionary_priors_with_input(
         &super::overview::AtomEvolutionaryPriorInput {
             active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
@@ -3831,5 +3842,156 @@ mod tests {
             sp[0] >= 805 && sp[1] <= 895 && sp != [30, 718],
             "unexpected excised GCN4 span: {sp:?}"
         );
+    }
+
+    struct PartialDomainRescueFixture {
+        dag1: Vec<Residue>,
+        partial_seq: Vec<Residue>,
+        partial_p3d: super::super::discovery::PrecomputedCluster3d,
+        full_clade: crate::reader::CladeConservationProfile,
+        full_hoisted: pvault_core::epistasis::HoistedClusterEpistasisTable,
+    }
+
+    fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
+        let dag1 = dag1_human_residues();
+        let partial_seq = dag1[29..422].to_vec();
+        let pi = std::f32::consts::PI;
+        let helix_angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); partial_seq.len()];
+        let partial_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&partial_seq, &helix_angles);
+        let mut partial_p3d = build_synthetic_precomputed_3d(
+            &partial_seq,
+            partial_atoms,
+            pvault_core::types::ResidueSpan::from_raw(0, 393),
+        );
+        partial_p3d.rep_residues.clone_from(&dag1);
+        let (_, full_hoisted) = build_single_sequence_clade_and_hoisted(&dag1);
+        let cid = ClusterId::new(1).expect("valid cid");
+        let full_clade = crate::reader::CladeConservationProfile {
+            cluster_id: cid,
+            matched_seq_count: 20,
+            total_cluster_seqs: 20,
+            neff: 15.0,
+            neff_per_sqrt_len: 1.5,
+            foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
+            columns: dag1
+                .iter()
+                .enumerate()
+                .map(|(idx, &r)| {
+                    let mut counts = [0u32; Residue::COUNT];
+                    counts[r.as_usize()] = 8;
+                    counts[Residue::E.as_usize()] += 12;
+                    crate::reader::ColumnConservationStats::from_counts(
+                        CentroidPos(u16::try_from(idx).unwrap_or(u16::MAX)),
+                        &counts,
+                        20,
+                        r,
+                    )
+                })
+                .collect(),
+        };
+        PartialDomainRescueFixture {
+            dag1,
+            partial_seq,
+            partial_p3d,
+            full_clade,
+            full_hoisted,
+        }
+    }
+
+    #[test]
+    fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
+        let fx = build_partial_domain_rescue_fixture();
+        let surf_full = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&fx.partial_p3d),
+            &fx.dag1,
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
+        );
+        let priors_full = super::super::overview::build_atom_evolutionary_priors_with_input(
+            &super::super::overview::AtomEvolutionaryPriorInput {
+                active_3d_residues: &fx.partial_seq,
+                construct_residues: &fx.dag1,
+                clade_profile: &fx.full_clade,
+                hoisted: &fx.full_hoisted,
+                resolved_3d: &fx.partial_p3d.resolved_3d,
+                projection: surf_full.projection.as_ref(),
+                quaternary_interface_mask: None,
+                construct_topology_exclude_mask: Some(&surf_full.construct_topo_mask),
+                atom_topology_exclude_mask: Some(&surf_full.atom_topo_mask),
+            },
+        );
+        for (atom_idx, prior) in priors_full.iter().enumerate() {
+            assert_eq!(usize::from(prior.construct_pos_1based), 30 + atom_idx);
+            assert_eq!(prior.wt_residue, fx.dag1[29 + atom_idx]);
+        }
+        let pross_full = pvault_3d::propose_pross_surface_rescue(
+            surf_full.cached_active_hse.as_deref().expect("cached hse"),
+            &priors_full,
+        );
+        assert!(!pross_full.is_empty());
+        for m in &pross_full {
+            assert!((30..=422).contains(&m.position_1based));
+            assert_eq!(
+                m.wt_aa,
+                fx.dag1[usize::from(m.position_1based) - 1].to_char()
+            );
+        }
+        let rescue_orphan = evaluate_standalone_3d_rescue_without_cluster(
+            &fx.dag1,
+            Some(&fx.partial_p3d),
+            &surf_full,
+            &[],
+        );
+        for p in &rescue_orphan.serp_patches {
+            assert!((30..=422).contains(&p.start_1based) && (30..=422).contains(&p.end_1based));
+        }
+        for m in &rescue_orphan.pross_rescue_mutations {
+            assert!((30..=422).contains(&m.position_1based));
+            assert_eq!(
+                m.wt_aa,
+                fx.dag1[usize::from(m.position_1based) - 1].to_char()
+            );
+        }
+    }
+
+    #[test]
+    fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
+        let fx = build_partial_domain_rescue_fixture();
+        let cropped_689 = fx.dag1[29..718].to_vec();
+        let surf_crop = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&fx.partial_p3d),
+            &cropped_689,
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
+        );
+        let priors_crop = super::super::overview::build_atom_evolutionary_priors_with_input(
+            &super::super::overview::AtomEvolutionaryPriorInput {
+                active_3d_residues: &fx.partial_seq,
+                construct_residues: &cropped_689,
+                clade_profile: &fx.full_clade,
+                hoisted: &fx.full_hoisted,
+                resolved_3d: &fx.partial_p3d.resolved_3d,
+                projection: surf_crop.projection.as_ref(),
+                quaternary_interface_mask: None,
+                construct_topology_exclude_mask: Some(&surf_crop.construct_topo_mask),
+                atom_topology_exclude_mask: Some(&surf_crop.atom_topo_mask),
+            },
+        );
+        for (atom_idx, prior) in priors_crop.iter().enumerate().take(391).skip(2) {
+            assert_eq!(usize::from(prior.construct_pos_1based), 1 + atom_idx);
+            assert_eq!(prior.wt_residue, cropped_689[atom_idx]);
+        }
+        let pross_crop = pvault_3d::propose_pross_surface_rescue(
+            surf_crop.cached_active_hse.as_deref().expect("cached hse"),
+            &priors_crop,
+        );
+        assert!(!pross_crop.is_empty());
+        for m in &pross_crop {
+            assert!((1..=393).contains(&m.position_1based));
+            assert_eq!(
+                m.wt_aa,
+                cropped_689[usize::from(m.position_1based) - 1].to_char()
+            );
+        }
     }
 }

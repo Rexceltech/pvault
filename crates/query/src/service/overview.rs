@@ -761,10 +761,18 @@ impl AtomConstructProjection {
             return Self::from_offset(atoms_len, construct_len, a_off, 0, construct_len);
         }
         if active_seq.len() == atoms_len && atoms_len <= construct_len {
+            let has_explicit_chain_seq = p3d_ctx.resolved_3d.chain_residues.len() == atoms_len;
+            if has_explicit_chain_seq
+                && let Some(q_off) = construct_residues
+                    .windows(atoms_len)
+                    .position(|w| w == active_seq)
+            {
+                return Self::from_offset(atoms_len, construct_len, 0, q_off, atoms_len);
+            }
             if let Some(sp) = p3d_ctx.resolved_3d.span {
                 let s0 = usize::from(sp.start.0);
                 if s0 + atoms_len <= construct_len
-                    && (construct_residues == p3d_ctx.rep_residues
+                    && ((!has_explicit_chain_seq && construct_residues == p3d_ctx.rep_residues)
                         || ungapped_identity_at_least_half(
                             active_seq,
                             &construct_residues[s0..s0 + atoms_len],
@@ -773,9 +781,10 @@ impl AtomConstructProjection {
                     return Self::from_offset(atoms_len, construct_len, 0, s0, atoms_len);
                 }
             }
-            if let Some(q_off) = construct_residues
-                .windows(atoms_len)
-                .position(|w| w == active_seq)
+            if !has_explicit_chain_seq
+                && let Some(q_off) = construct_residues
+                    .windows(atoms_len)
+                    .position(|w| w == active_seq)
             {
                 return Self::from_offset(atoms_len, construct_len, 0, q_off, atoms_len);
             }
@@ -1057,7 +1066,6 @@ fn blend_column_aa_priors(
 }
 
 struct AtomPriorColLookup<'a> {
-    num_atoms: usize,
     c_len: usize,
     span_start_0based: usize,
     col_map: &'a [Option<usize>],
@@ -1067,29 +1075,28 @@ struct AtomPriorColLookup<'a> {
 
 impl AtomPriorColLookup<'_> {
     fn resolve(&self, atom_idx: usize) -> Option<(usize, usize)> {
-        if self.num_atoms <= self.c_len {
-            let c_col = self.span_start_0based.saturating_add(atom_idx);
-            if c_col < self.c_len
-                && let Some(q_idx) = has_clean_5col_window(self.col_map, c_col)
-            {
-                return Some((c_col, q_idx));
-            }
-            None
-        } else {
-            let q_idx = (*self.projection?.atom_to_construct.get(atom_idx)?)?;
+        if let Some(proj) = self.projection {
+            let q_idx = (*proj.atom_to_construct.get(atom_idx)?)?;
             let c_col = (*self.q_to_clean_c_col.get(q_idx)?)?;
-            Some((c_col, q_idx))
+            return Some((c_col, q_idx));
         }
+        let c_col = self.span_start_0based.saturating_add(atom_idx);
+        if c_col < self.c_len
+            && let Some(q_idx) = has_clean_5col_window(self.col_map, c_col)
+        {
+            return Some((c_col, q_idx));
+        }
+        None
     }
 }
 
 fn build_q_to_clean_c_col(
-    num_atoms: usize,
     c_len: usize,
     construct_len: usize,
     col_map: &[Option<usize>],
+    has_projection: bool,
 ) -> Vec<Option<usize>> {
-    if num_atoms <= c_len {
+    if !has_projection {
         return Vec::new();
     }
     let mut out = vec![None; construct_len];
@@ -1111,6 +1118,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
     let clade_profile = input.clade_profile;
     let resolved_3d = input.resolved_3d;
     let num_atoms = active_3d_residues.len();
+    let has_explicit_chain_seq = resolved_3d.chain_residues.len() >= num_atoms && num_atoms > 0;
     let col_map =
         map_construct_to_centroid_columns(construct_residues, &input.hoisted.centroid_residues);
     let col_epistasis = input
@@ -1122,10 +1130,13 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
     } else {
         0
     };
-    let q_to_clean_c_col =
-        build_q_to_clean_c_col(num_atoms, c_len, construct_residues.len(), &col_map);
+    let q_to_clean_c_col = build_q_to_clean_c_col(
+        c_len,
+        construct_residues.len(),
+        &col_map,
+        input.projection.is_some(),
+    );
     let col_lookup = AtomPriorColLookup {
-        num_atoms,
         c_len,
         span_start_0based,
         col_map: &col_map,
@@ -1138,7 +1149,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
     for (atom_idx, &wt_3d_res) in active_3d_residues.iter().enumerate() {
         let prior = if let Some((c_col, q_idx)) = col_lookup.resolve(atom_idx)
             && let Some(&wt_residue) = construct_residues.get(q_idx)
-            && wt_residue == wt_3d_res
+            && (!has_explicit_chain_seq || wt_residue == wt_3d_res)
             && let Ok(construct_pos_1based) = u16::try_from(q_idx + 1)
         {
             let col_stat = &clade_profile.columns[c_col];
