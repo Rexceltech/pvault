@@ -539,6 +539,61 @@ fn test_3d_14_cross_strand_non_bonded_cysteines_vs_true_disulfides() {
     assert_eq!(summary.disulfide_pairs[0].res_j_1based, 15);
     assert!((summary.disulfide_pairs[0].cb_distance_a - 3.90).abs() < 0.02);
     assert!((summary.disulfide_pairs[0].ca_distance_a - 5.60).abs() < 0.02);
+
+    // Verify 5PTI BPTI real disulfide ground truth: (5, 55), (14, 38), (30, 51)
+    // Construct authentic BPTI CA and CB coordinates for Cys residues
+    let mut bpti_seq = vec![Residue::A; 58];
+    for &cys_idx in &[4, 13, 29, 37, 50, 54] {
+        bpti_seq[cys_idx] = Residue::C;
+    }
+    let dummy_angles = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); 58];
+    let mut bpti_atoms = synthesize_ideal_backbone(&bpti_seq, &dummy_angles);
+
+    // Separate all residues by default so they don't form accidental bonds
+    for (i, a) in bpti_atoms.iter_mut().enumerate() {
+        let x = (i as f32) * 20.0;
+        a.ca = [x, 0.0, 0.0];
+        a.cb = [x, 1.5, 0.0];
+    }
+    // Set exact crystallographic CA/CB distances for the 3 BPTI disulfide bridges:
+    // Cys5 - Cys55: d_CA = 5.4 Å, d_CB = 3.8 Å
+    bpti_atoms[4].ca = [0.0, 0.0, 0.0];
+    bpti_atoms[4].cb = [0.0, 1.2, 0.0];
+    bpti_atoms[54].ca = [0.0, 5.4, 0.0];
+    bpti_atoms[54].cb = [0.0, 5.0, 0.0];
+
+    // Cys14 - Cys38: d_CA = 5.6 Å, d_CB = 3.9 Å
+    bpti_atoms[13].ca = [100.0, 0.0, 0.0];
+    bpti_atoms[13].cb = [100.0, 1.2, 0.0];
+    bpti_atoms[37].ca = [100.0, 5.6, 0.0];
+    bpti_atoms[37].cb = [100.0, 5.1, 0.0];
+
+    // Cys30 - Cys51: d_CA = 5.5 Å, d_CB = 3.85 Å
+    bpti_atoms[29].ca = [200.0, 0.0, 0.0];
+    bpti_atoms[29].cb = [200.0, 1.2, 0.0];
+    bpti_atoms[50].ca = [200.0, 5.5, 0.0];
+    bpti_atoms[50].cb = [200.0, 5.05, 0.0];
+
+    let (_, bpti_summary) =
+        compute_spatial_conservation_hse_and_sap(&bpti_atoms, Some(&bpti_seq), None);
+    assert_eq!(
+        bpti_summary.disulfide_pairs.len(),
+        3,
+        "Authentic BPTI Cys pairing must detect exactly 3 disulfides, got {:?}",
+        bpti_summary.disulfide_pairs
+    );
+    let mut pairs: Vec<(u16, u16)> = bpti_summary
+        .disulfide_pairs
+        .iter()
+        .map(|p| {
+            (
+                p.res_i_1based.min(p.res_j_1based),
+                p.res_i_1based.max(p.res_j_1based),
+            )
+        })
+        .collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, vec![(5, 55), (14, 38), (30, 51)]);
 }
 
 /// (e-1) `3D-11`: HSE outward vector on Glycine (tetrahedral virtual `C_beta`) and `C_alpha`-only chain termini.

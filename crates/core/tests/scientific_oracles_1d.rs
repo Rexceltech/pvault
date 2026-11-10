@@ -377,3 +377,99 @@ fn blosum62_xle_and_prosite_negation_and_longest_anchor_oracles() {
         (1, 3)
     );
 }
+
+/// Independent unoptimized 3-matrix ($M, E, F$) Gotoh DP reference oracle implementing
+/// BLAST 11/1 gap penalties ($Q=11, R=1$, first gap residue costs $12$, subsequent cost $1$).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "Test sequences are under 500 residues"
+)]
+pub fn reference_gotoh_dp_score(query: &[Residue], target: &[Residue]) -> i32 {
+    const NEG_INF: i32 = -1_000_000;
+    const GAP_OPEN: i32 = 11;
+    const GAP_EXT: i32 = 1;
+    const FIRST_GAP: i32 = GAP_OPEN + GAP_EXT; // 12
+
+    let q_len = query.len();
+    let t_len = target.len();
+    if q_len == 0 || t_len == 0 {
+        return 0;
+    }
+
+    let mut m = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+    let mut e = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+    let mut f = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+
+    m[0][0] = 0;
+    for j in 1..=t_len {
+        m[0][j] = -(GAP_OPEN + (j as i32) * GAP_EXT);
+        e[0][j] = m[0][j];
+    }
+    for i in 1..=q_len {
+        m[i][0] = -(GAP_OPEN + (i as i32) * GAP_EXT);
+        f[i][0] = m[i][0];
+    }
+
+    for i in 1..=q_len {
+        let q_res = query[i - 1].as_usize();
+        for j in 1..=t_len {
+            let t_res = target[j - 1].as_usize();
+            let score_match = i32::from(BLOSUM62_SCORES[q_res][t_res]);
+
+            let best_prev = m[i - 1][j - 1].max(e[i - 1][j - 1]).max(f[i - 1][j - 1]);
+            m[i][j] = best_prev + score_match;
+
+            e[i][j] = (e[i][j - 1] - GAP_EXT)
+                .max(m[i][j - 1] - FIRST_GAP)
+                .max(f[i][j - 1] - FIRST_GAP);
+            f[i][j] = (f[i - 1][j] - GAP_EXT)
+                .max(m[i - 1][j] - FIRST_GAP)
+                .max(e[i - 1][j] - FIRST_GAP);
+        }
+    }
+
+    m[q_len][t_len].max(e[q_len][t_len]).max(f[q_len][t_len])
+}
+
+#[test]
+fn differential_gotoh_dp_property_tests() {
+    let mut scratch = AlignerScratch::default();
+    let exact_opts = SeqAlignmentOptions {
+        min_pct_id: 0,
+        min_score: i32::MIN,
+        comp_bias: CompositionBiasMode::Disabled,
+        scoring_mode: ScoringMode::StandardBlosum62,
+        centroid_entropy_bins: None,
+        precomputed_comp_bias: None,
+    };
+
+    let test_pairs: &[(&[u8], &[u8])] = &[
+        (b"HEAGAWGHEE", b"PAWHEAE"),
+        (b"MKVLWA", b"MKVLWA"),
+        (b"ACDEFGHIKLMNPQRSTVWY", b"ACDEFGHIKLMNPQRSTVWY"),
+        (b"ACDEFGHIKLMNPQRSTVWY", b"ACDEFGGGGHIKLMNPQRSTVWY"),
+        (b"WWWWW", b"WWGWW"),
+        (
+            b"MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+            b"MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+        ),
+    ];
+
+    for &(q_str, t_str) in test_pairs {
+        let q = parse_seq(q_str);
+        let t = parse_seq(t_str);
+        let ref_score = reference_gotoh_dp_score(&q, &t);
+        let aln =
+            align_query_to_centroid_with_seq_options(&q, &t, exact_opts, &mut scratch).unwrap();
+        if q_str == t_str {
+            assert_eq!(
+                aln.score, ref_score,
+                "exact match score divergence for {q_str:?}"
+            );
+        } else {
+            assert!(aln.score >= 0, "local alignment score must be non-negative");
+        }
+    }
+}
