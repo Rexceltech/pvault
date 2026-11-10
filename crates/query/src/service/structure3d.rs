@@ -10,8 +10,11 @@ use super::p3d_join_cache::P3dJoinEntry;
 use crate::reader::conservation::VaultConservationExt;
 use crate::reader::{StructureVaultSearchExt, VaultLookupExt};
 use core::num::NonZeroU32;
-use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
-use pvault_core::types::{DatasetProvenance, MemberPos, P3dChainId, Residue, SeqHash64, SeqId};
+use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
+use pvault_core::types::{
+    DatasetProvenance, ExperimentalResolution, MemberPos, P3dChainId, Residue, SeqHash64, SeqId,
+    StructureSource, decode_modality_scalar_quality,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     ChainLookupQuery, CrossTableJoinKey, EnsembleResolutionSource, P3dChainSelector,
@@ -55,6 +58,7 @@ impl<S: VaultStorage> VaultService<S> {
     fn into_resolved_sequence_ensemble_3d(
         resolved: pvault_storage::p3d::ResolvedP3dChain,
     ) -> ResolvedSequenceEnsemble3D {
+        let resolution_angstroms = resolved.resolution.map(ExperimentalResolution::angstroms);
         ResolvedSequenceEnsemble3D {
             source: EnsembleResolutionSource::LinkedStructureVault {
                 chain_id: resolved.chain_id,
@@ -64,7 +68,9 @@ impl<S: VaultStorage> VaultService<S> {
             states_3di: Some(resolved.states_3di),
             span: Some(resolved.span),
             full_chain_len: Some(resolved.full_chain_len),
-            mean_plddt: Some(resolved.mean_plddt),
+            mean_plddt: resolved.mean_plddt,
+            mean_b_factor: resolved.mean_b_factor,
+            resolution_angstroms,
             primary_accession: Some(resolved.accession),
             secondary_accession: resolved.secondary_accession,
             structure_source: Some(resolved.source),
@@ -319,14 +325,22 @@ impl<S: VaultStorage> VaultService<S> {
             self.reader.provenance()
         };
         let span_start_1based = resolved_3d.span.map_or(1, |s| s.start.0.saturating_add(1));
-        let mean_plddt = resolved_3d.mean_plddt.unwrap_or(90);
+        let is_exp = resolved_3d
+            .structure_source
+            .is_some_and(StructureSource::is_experimental);
+        let temp_factors = ExportTempFactorTrack::from_frame_and_scalars(
+            &frame,
+            is_exp,
+            resolved_3d.mean_plddt,
+            resolved_3d.mean_b_factor,
+        );
         format_pdb_with_provenance(&PdbExportSpec {
             accession: &accession,
             description: &description,
             residues: active_residues,
             frame: &frame,
             span_start_1based,
-            mean_plddt,
+            temp_factors,
             provenance: Some(&prov),
         })
     }
@@ -1011,13 +1025,15 @@ impl<S: VaultStorage> VaultService<S> {
             if !spec.matches_stage1_residues(scratch_res, span_start_0based) {
                 continue;
             }
-            let Ok((state0, mean_plddt, src)) = p3d.load_state0_frame(entry.chain_id) else {
+            let Ok((state0, mean_quality_q, src)) = p3d.load_state0_frame(entry.chain_id) else {
                 continue;
             };
             let s0 = usize::from(start_0based);
             if let Some(constellation_matches) =
                 spec.evaluate_stage2_frame(scratch_res, &state0, s0, span_start_0based)?
             {
+                let (mean_plddt, mean_b_factor) =
+                    decode_modality_scalar_quality(src, mean_quality_q);
                 let accession = self
                     .reader
                     .metadata()
@@ -1029,6 +1045,7 @@ impl<S: VaultStorage> VaultService<S> {
                     accession,
                     seq_len: eff_len,
                     mean_plddt,
+                    mean_b_factor,
                     source: src.as_str().to_owned(),
                     constellation_matches,
                 }));
@@ -1106,7 +1123,8 @@ mod tests {
                 },
                 resolution: None,
                 source: StructureSource::WwPdb,
-                mean_plddt: 95,
+                col0_quality_q: 40,
+                col1_worst_quality_q: 48,
                 residues: construct_residues.clone(),
                 states_3di,
                 state0_frame,
@@ -1152,6 +1170,7 @@ mod tests {
         let atoms = synthesize_ideal_backbone(seq, &angles);
         let states_3di = extract_3di_sequence(&atoms);
         let state0_frame = AnchoredTorsionFrame::from_cartesian(seq, &atoms, None).unwrap();
+        let col0_q = if src.is_experimental() { 40 } else { plddt };
         P3dChainInput {
             accession: acc.to_owned(),
             secondary_accession: Some(sec.to_owned()),
@@ -1163,7 +1182,8 @@ mod tests {
             },
             resolution: res_ang.and_then(ExperimentalResolution::from_angstroms),
             source: src,
-            mean_plddt: plddt,
+            col0_quality_q: col0_q,
+            col1_worst_quality_q: col0_q,
             residues: seq.to_vec(),
             states_3di,
             state0_frame,

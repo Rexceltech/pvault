@@ -4,7 +4,7 @@ use crate::pdb_ingest::{CompressionWrapping, ParsedStructureChain, parse_structu
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use flate2::{Decompress, FlushDecompress, Status};
 use pvault_3d::conf_delta::ConformationDelta;
-use pvault_3d::nerf::{AnchoredTorsionFrame, compute_backbone_rmsd};
+use pvault_3d::nerf::compute_backbone_rmsd;
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
@@ -619,7 +619,7 @@ fn convert_parsed_chain_to_p3d_input(
         len: len_nz,
     };
 
-    let state0_frame = AnchoredTorsionFrame::from_cartesian(&model0.residues, &model0.atoms, None)?;
+    let (state0_frame, q0) = model0.to_anchored_torsion_frame_for_source(parsed.source)?;
     if measure_rmsd {
         let recon = state0_frame.reconstruct_full(&model0.residues)?;
         let rmsd = compute_backbone_rmsd(&model0.atoms, &recon);
@@ -636,15 +636,14 @@ fn convert_parsed_chain_to_p3d_input(
         if var_model.residues.len() != model0.residues.len() {
             continue;
         }
-        let var_frame =
-            AnchoredTorsionFrame::from_cartesian(&var_model.residues, &var_model.atoms, None)?;
+        let (var_frame, q_var) = var_model.to_anchored_torsion_frame_for_source(parsed.source)?;
         let delta = ConformationDelta::extract(&state0_frame, &var_frame, 0)?;
         let cond_id = u16::try_from(v_idx + 1).unwrap_or(u16::MAX);
         variants.push(P3dVariantInput {
             delta,
             condition_dict_id: cond_id,
             source: parsed.source,
-            mean_plddt: var_model.mean_plddt,
+            mean_quality_q: q_var.col0_mean_q,
         });
     }
 
@@ -657,7 +656,8 @@ fn convert_parsed_chain_to_p3d_input(
         span,
         resolution: parsed.resolution,
         source: parsed.source,
-        mean_plddt: model0.mean_plddt,
+        col0_quality_q: q0.col0_mean_q,
+        col1_worst_quality_q: q0.col1_worst_q,
         states_3di,
         state0_frame,
         variants,
@@ -1339,7 +1339,7 @@ fn build_pre_encoded_chain_confs(
             } else {
                 vc.source().unwrap_or(chain_source)
             },
-            mean_plddt: vc.mean_plddt,
+            mean_quality_q: vc.mean_quality_q,
             bytes,
         });
     }
@@ -1367,7 +1367,7 @@ fn prepare_multi_conf_merged_chain(
             delta,
             condition_dict_id: vc.condition_dict_id,
             source: vc.source().unwrap_or(source),
-            mean_plddt: vc.mean_plddt,
+            mean_quality_q: vc.mean_quality_q,
         })
         .collect();
 
@@ -1381,7 +1381,8 @@ fn prepare_multi_conf_merged_chain(
             span: resolved.span,
             resolution: resolved.resolution,
             source,
-            mean_plddt: resolved.mean_plddt,
+            col0_quality_q: resolved.col0_quality_q,
+            col1_worst_quality_q: resolved.col1_worst_quality_q,
             states_3di: resolved.states_3di,
             state0_frame: resolved.ensemble.state0,
             variants,
@@ -1467,8 +1468,8 @@ fn append_vault_chains_to_writer(
                     resolution: soa.resolution(c_idx),
                     source,
                     license,
-                    mean_plddt: soa.mean_plddt_q(c_idx),
-                    min_plddt_q: soa.min_plddt_q(c_idx),
+                    col0_quality_q: soa.mean_plddt_q(c_idx),
+                    col1_worst_quality_q: soa.min_plddt_q(c_idx),
                     helix_pct_q: soa.helix_pct_q(c_idx),
                     sheet_pct_q: soa.sheet_pct_q(c_idx),
                     coil_pct_q: soa.coil_pct_q(c_idx),
@@ -1663,6 +1664,7 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use pvault_3d::nerf::AnchoredTorsionFrame;
     use std::io::Write;
 
     #[test]
@@ -2156,5 +2158,214 @@ ATOM 9 C C . LEU A 3 ? 17.212 8.818 -3.922 20.00 1
                 .soa_biophys()
                 .is_some_and(|s| s.column_stats().is_some())
         );
+    }
+
+    const TEST_CIF_ATOM_HEADER: &str = "loop_\n\
+_atom_site.group_PDB\n\
+_atom_site.id\n\
+_atom_site.type_symbol\n\
+_atom_site.label_atom_id\n\
+_atom_site.label_alt_id\n\
+_atom_site.label_comp_id\n\
+_atom_site.label_asym_id\n\
+_atom_site.label_seq_id\n\
+_atom_site.pdbx_PDB_ins_code\n\
+_atom_site.Cartn_x\n\
+_atom_site.Cartn_y\n\
+_atom_site.Cartn_z\n\
+_atom_site.B_iso_or_equiv\n\
+_atom_site.pdbx_PDB_model_num\n";
+
+    fn write_rm120_modality_test_inputs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let xray_cif = dir.join("1xry.cif");
+        let nmr_cif = dir.join("2nmr.cif");
+        let afdb_cif = dir.join("AF-P12345-F1-model_v4.cif");
+        fs::write(
+            &xray_cif,
+            format!(
+                "data_1XRY\n_entry.id 1XRY\n_refine.ls_d_res_high 1.75\n{TEST_CIF_ATOM_HEADER}\
+ATOM 1 N N . LYS A 1 ? 22.686 15.247 -3.772 18.00 1\n\
+ATOM 2 C CA . LYS A 1 ? 21.336 14.934 -4.298 18.00 1\n\
+ATOM 3 C C . LYS A 1 ? 20.839 13.681 -3.599 18.00 1\n\
+ATOM 4 C CB . LYS A 1 ? 20.410 16.120 -4.110 19.00 1\n\
+ATOM 5 C CG . LYS A 1 ? 19.020 15.840 -4.650 20.00 1\n\
+ATOM 6 C CD . LYS A 1 ? 18.110 17.050 -4.490 21.00 1\n\
+ATOM 7 C CE . LYS A 1 ? 16.720 16.760 -5.030 22.00 1\n\
+ATOM 8 N NZ . LYS A 1 ? 15.840 17.950 -4.880 24.00 1\n\
+ATOM 9 N N . ALA A 2 ? 19.671 13.715 -2.955 22.00 1\n\
+ATOM 10 C CA . ALA A 2 ? 19.060 12.506 -2.402 22.00 1\n\
+ATOM 11 C C . ALA A 2 ? 18.405 11.716 -3.546 22.00 1\n\
+ATOM 12 N N . SER A 3 ? 18.923 10.532 -3.860 30.00 1\n\
+ATOM 13 C CA . SER A 3 ? 18.248 9.584 -4.743 30.00 1\n\
+ATOM 14 C C . SER A 3 ? 17.212 8.818 -3.922 30.00 1\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &nmr_cif,
+            format!(
+                "data_2NMR\n_entry.id 2NMR\n_exptl.method 'SOLUTION NMR'\n{TEST_CIF_ATOM_HEADER}\
+ATOM 1 N N . MET A 1 ? 22.686 15.247 -3.772 0.00 1\n\
+ATOM 2 C CA . MET A 1 ? 21.336 14.934 -4.298 0.00 1\n\
+ATOM 3 C C . MET A 1 ? 20.839 13.681 -3.599 0.00 1\n\
+ATOM 4 N N . VAL A 2 ? 19.671 13.715 -2.955 0.00 1\n\
+ATOM 5 C CA . VAL A 2 ? 19.060 12.506 -2.402 0.00 1\n\
+ATOM 6 C C . VAL A 2 ? 18.405 11.716 -3.546 0.00 1\n\
+ATOM 7 N N . GLY A 3 ? 18.923 10.532 -3.860 0.00 1\n\
+ATOM 8 C CA . GLY A 3 ? 18.248 9.584 -4.743 0.00 1\n\
+ATOM 9 C C . GLY A 3 ? 17.212 8.818 -3.922 0.00 1\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &afdb_cif,
+            format!(
+                "data_AF_P12345_F1\n_entry.id AF-P12345-F1\n_ma_qa_metric_global.metric_value 73.3\n{TEST_CIF_ATOM_HEADER}\
+ATOM 1 N N . LYS A 1 ? 22.686 15.247 -3.772 92.00 1\n\
+ATOM 2 C CA . LYS A 1 ? 21.336 14.934 -4.298 92.00 1\n\
+ATOM 3 C C . LYS A 1 ? 20.839 13.681 -3.599 92.00 1\n\
+ATOM 4 N N . ALA A 2 ? 19.671 13.715 -2.955 90.00 1\n\
+ATOM 5 C CA . ALA A 2 ? 19.060 12.506 -2.402 90.00 1\n\
+ATOM 6 C C . ALA A 2 ? 18.405 11.716 -3.546 90.00 1\n\
+ATOM 7 N N . SER A 3 ? 18.923 10.532 -3.860 38.00 1\n\
+ATOM 8 C CA . SER A 3 ? 18.248 9.584 -4.743 38.00 1\n\
+ATOM 9 C C . SER A 3 ? 17.212 8.818 -3.922 38.00 1\n"
+            ),
+        )
+        .unwrap();
+        (xray_cif, nmr_cif, afdb_cif)
+    }
+
+    #[test]
+    fn test_rm120_end_to_end_ingest_chi_slab_nmr_elision_filtering_slice_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let (xray_cif, nmr_cif, afdb_cif) = write_rm120_modality_test_inputs(dir.path());
+        let p3d_path = dir.path().join("rm120_e2e.p3d");
+        let rep = ingest_3d_paths(
+            &[xray_cif, nmr_cif, afdb_cif],
+            &p3d_path,
+            &P3dIngestOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.num_chains, 3);
+
+        let reader = StructureVaultReader::open_path(&p3d_path).unwrap();
+        let xray = reader.resolve_and_load_chain_by_selector("1XRY_A").unwrap();
+        assert_eq!(xray.mean_plddt, None);
+        assert_eq!(xray.mean_b_factor, Some(23.5));
+        assert_eq!(xray.per_residue_b_factor(), Some(vec![18.0, 22.0, 30.0]));
+        assert_eq!(xray.ensemble.state0.chi_slab.len(), 5);
+        assert!(xray.ensemble.state0.chi_slab[..4].iter().all(|q| q.0 != 0));
+
+        let nmr = reader.resolve_and_load_chain_by_selector("2NMR_A").unwrap();
+        assert_eq!(nmr.mean_plddt, None);
+        assert_eq!(nmr.mean_b_factor, None);
+        assert!(nmr.ensemble.state0.quality_q.is_empty());
+        assert_eq!(nmr.per_residue_b_factor(), None);
+
+        let mut afdb = reader.resolve_and_load_chain_by_selector("P12345").unwrap();
+        assert_eq!(afdb.mean_plddt, Some(73));
+        assert_eq!(afdb.mean_b_factor, None);
+        assert_eq!(afdb.per_residue_plddt(), Some(vec![92, 90, 38]));
+        assert!(afdb.slice_to_range(0..2));
+        assert_eq!(afdb.mean_plddt, Some(91));
+        assert_eq!(afdb.col1_worst_quality_q, 90);
+
+        let xray_pdb = reader.export_chain_pdb("1XRY_A", 0).unwrap();
+        assert!(xray_pdb.contains(" 18.00 ") && xray_pdb.contains(" 30.00 "));
+        let nmr_pdb = reader.export_chain_pdb("2NMR_A", 0).unwrap();
+        assert!(nmr_pdb.contains("  0.00 "));
+
+        // Search filtering: min_plddt = Some(0) is no-op; > 0 is predicted-only; max_b_factor is experimental-only
+        assert_eq!(reader.search_chains("", Some(0), 10).len(), 3);
+        let pred_70 = reader.search_chains("", Some(70), 10);
+        assert_eq!(pred_70.len(), 1);
+        assert_eq!(pred_70[0].accession, "P12345");
+        let exp_b25 = reader.search_chains_filtered("", None, Some(25.0), 10);
+        assert_eq!(exp_b25.len(), 1);
+        assert_eq!(exp_b25[0].accession, "1XRY_A");
+        assert!(
+            reader.chain_priority_key(xray.chain_id, Some(3))
+                < reader.chain_priority_key(afdb.chain_id, Some(3))
+        );
+    }
+
+    #[test]
+    fn test_rm120_train_3di_corpus_join_modality_gate_and_priority_ranking() {
+        let dir = tempfile::tempdir().unwrap();
+        let seq_bytes = b"MKTIIALSYIFCLVFADYKDDDDKACDEFGHIKLMNPQRS";
+        let residues: Vec<pvault_core::types::Residue> = seq_bytes
+            .iter()
+            .filter_map(|&b| pvault_core::types::Residue::from_ascii(b))
+            .collect();
+        let pfam_path = dir.path().join("pfam_mini.pvault");
+        let mut v_writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        v_writer
+            .add_cluster(pvault_storage::writer::IngestCluster {
+                family_accession: "PF00001.1".to_owned(),
+                family_id_name: "7tm_1".to_owned(),
+                centroid: residues.clone(),
+                col_entropy_bins: Vec::new(),
+                members: vec![pvault_storage::writer::IngestMember::centroid(
+                    "P99999/1-40".to_owned(),
+                    "Test domain".to_owned(),
+                    TaxId::new(9606),
+                    40,
+                )],
+            })
+            .unwrap();
+        v_writer.finish(&pfam_path).unwrap();
+
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
+        let span = ResidueSpan {
+            start: MemberPos(0),
+            len: NonZeroU16::new(40).unwrap(),
+        };
+        let p3d_path = dir.path().join("train_mini.p3d");
+        let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+        for (acc, src, res_a, c0, c1) in [
+            ("AF-LOW", StructureSource::AfdbSwissProt, None, 55u8, 45u8),
+            ("AF-HIGH", StructureSource::AfdbSwissProt, None, 92, 85),
+            ("1LOW_A", StructureSource::WwPdb, Some(4.2f32), 95, 120),
+            ("1XRY_A", StructureSource::WwPdb, Some(1.8f32), 36, 48),
+        ] {
+            p3d_writer
+                .add_chain(P3dChainInput {
+                    accession: acc.to_owned(),
+                    secondary_accession: Some("P99999".to_owned()),
+                    description: acc.to_owned(),
+                    tax_id: TaxId::new(9606),
+                    span,
+                    resolution: res_a
+                        .and_then(pvault_core::types::ExperimentalResolution::from_angstroms),
+                    source: src,
+                    col0_quality_q: c0,
+                    col1_worst_quality_q: c1,
+                    residues: residues.clone(),
+                    states_3di: states_3di.clone(),
+                    state0_frame: frame.clone(),
+                    variants: Vec::new(),
+                    bound_cofactors: Vec::new(),
+                    cofactor_contact_positions: Vec::new(),
+                })
+                .unwrap();
+        }
+        p3d_writer.finish(&p3d_path).unwrap();
+
+        let p3d_reader = StructureVaultReader::open_path(&p3d_path).unwrap();
+        let pfam_reader = pvault_storage::reader::VaultReader::open(
+            pvault_storage::backend::LocalMmapStorage::open(&pfam_path).unwrap(),
+        )
+        .unwrap();
+        let joined = crate::train_3di::join_p3d_with_pfam_vaults(&p3d_reader, &[pfam_reader], 70);
+        let doms = joined.get("PF00001").expect("PF00001 joined");
+        // Dedup by (vault_idx, seq_id) retains the highest-priority chain (1XRY_A at 1.8A, ahead of AF-HIGH, while 1LOW_A 4.2A & AF-LOW 55 are gated out!)
+        assert_eq!(doms.len(), 1);
+        let winner = p3d_reader.load_chain(doms[0].p3d_chain_id).unwrap();
+        assert_eq!(winner.accession, "1XRY_A");
     }
 }

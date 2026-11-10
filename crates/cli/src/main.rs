@@ -702,6 +702,12 @@ pub(crate) struct SearchArgs {
     /// Optional SQL-style 4-tier `WHERE` pre-filter expression (e.g. `"tax_id = 9606 AND family = 'PF00001' AND description ~= 'kinase'"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
+    /// Minimum predicted `pLDDT` cutoff for `--chain-3d` structural search (`0` = modality-neutral no-op; `1..=100` = predicted models only)
+    #[arg(long)]
+    pub(crate) min_plddt: Option<u8>,
+    /// Maximum experimental mean crystallographic/cryo-EM `B`-factor cutoff in `Å²` (`0.5..=127.5`, experimental chains only) for `--chain-3d`
+    #[arg(long)]
+    pub(crate) max_b_factor: Option<f32>,
     /// Maximum sample sequences or homologous clusters returned (`1..=256`)
     #[arg(short, long, default_value = "25")]
     pub(crate) limit: NonZeroU32,

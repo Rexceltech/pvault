@@ -245,7 +245,8 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
             span,
             resolution: None,
             source: StructureSource::AfdbSwissProt,
-            mean_plddt: 95,
+            col0_quality_q: 95,
+            col1_worst_quality_q: 90,
             states_3di: states_3di.clone(),
             state0_frame: ens.state0.clone(),
             variants: Vec::new(),
@@ -268,7 +269,8 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
             span,
             resolution: ExperimentalResolution::from_hundredths(180),
             source: StructureSource::WwPdb,
-            mean_plddt: 88,
+            col0_quality_q: 40,
+            col1_worst_quality_q: 48,
             states_3di: states_3di.clone(),
             state0_frame: ens.state0.clone(),
             variants: Vec::new(),
@@ -287,7 +289,8 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
             span,
             resolution: None,
             source: StructureSource::AlphaFold3,
-            mean_plddt: 92,
+            col0_quality_q: 92,
+            col1_worst_quality_q: 86,
             states_3di,
             state0_frame: ens.state0,
             variants: Vec::new(),
@@ -331,7 +334,8 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
     assert_eq!(resolved_match.chain_id.get(), 0);
     assert_eq!(resolved_match.source, StructureSource::WwPdb);
     assert_eq!(resolved_match.license, LicenseKind::Cc0PublicDomain);
-    assert_eq!(resolved_match.mean_plddt, 88);
+    assert_eq!(resolved_match.mean_plddt, None);
+    assert_eq!(resolved_match.mean_b_factor, Some(20.0));
 
     let resolved_sel = p3d_reader.resolve_and_load_chain_by_selector("P00533")?;
     assert_eq!(resolved_sel.chain_id.get(), 0);
@@ -377,7 +381,7 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
     assert_eq!(
         service
             .evaluate_filter_expr(&FilterExpr::parse(
-                "source = 'pdb100' AND license = 'cc0' AND plddt >= 85"
+                "source = 'pdb100' AND license = 'cc0' AND b_factor <= 25.0"
             )?)?
             .iter()
             .collect::<Vec<_>>(),

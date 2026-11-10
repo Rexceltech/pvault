@@ -443,6 +443,10 @@ impl ClosedLoopAnchorState {
 /// - `chi_slab` stores only the active sidechain $\chi$ angles indicated by each residue's `ChiMask`.
 /// - `bond_residuals` (`len() == seq_len`) stores 3-byte per-residue covalent bond-angle deviations
 ///   (`d_theta_n, d_theta_ca, d_theta_c`) for `< 0.10 Å` real-structure backbone RMSD.
+/// - `quality_q` (`quality_q.is_empty() || quality_q.len() == seq_len`) stores authentic per-residue
+///   3D coordinate quality (`0..=100` `pLDDT` on predicted chains, or `0` unannotated / `1..=255`
+///   `0.5 Å²` half-step $B$-factors on experimental chains) and is elided (`0 B`) on Solution NMR
+///   or coordinate-only chains (`INV-P3D-PER-RESIDUE-CONFIDENCE`, `INV-P3D-PACK-NMR-ELISION`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnchoredTorsionFrame {
     pub anchors: Vec<RigidAnchor>,
@@ -450,6 +454,7 @@ pub struct AnchoredTorsionFrame {
     pub chi_offsets: Vec<u32>,
     pub chi_slab: Vec<QuantizedAngle>,
     pub bond_residuals: Vec<QuantizedBondAngleResiduals>,
+    pub quality_q: Vec<u8>,
 }
 
 impl AnchoredTorsionFrame {
@@ -465,6 +470,19 @@ impl AnchoredTorsionFrame {
         self.torsions.is_empty()
     }
 
+    /// Attaches a per-residue quantized quality vector (`Vec::new()` when elided, or `len == self.len()`).
+    pub fn with_quality_q(mut self, quality_q: Vec<u8>) -> anyhow::Result<Self> {
+        if !quality_q.is_empty() && quality_q.len() != self.torsions.len() {
+            anyhow::bail!(
+                "AnchoredTorsionFrame quality_q len {} != torsions len {}",
+                quality_q.len(),
+                self.torsions.len()
+            );
+        }
+        self.quality_q = quality_q;
+        Ok(self)
+    }
+
     /// Returns the slice of quantized sidechain $\chi$ angles for residue `r`.
     #[inline]
     #[must_use]
@@ -474,12 +492,13 @@ impl AnchoredTorsionFrame {
         &self.chi_slab[start..start + count]
     }
 
-    /// Serializes this `AnchoredTorsionFrame` into compact bytes (`~11-16 bytes/residue`) for Section 5 storage.
+    /// Serializes this `AnchoredTorsionFrame` into compact bytes (`~11-17 bytes/residue`) for Section 5 storage.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         debug_assert!(u32::try_from(self.torsions.len()).is_ok());
         debug_assert!(u32::try_from(self.anchors.len()).is_ok());
         debug_assert!(u32::try_from(self.chi_slab.len()).is_ok());
+        debug_assert!(self.quality_q.is_empty() || self.quality_q.len() == self.torsions.len());
         #[expect(
             clippy::cast_possible_truncation,
             reason = "sequence, anchor, and chi_slab lengths fit in u32"
@@ -496,9 +515,19 @@ impl AnchoredTorsionFrame {
         let torsion_bytes: &[u8] = bytemuck::cast_slice(&self.torsions);
         let chi_bytes: &[u8] = bytemuck::cast_slice(&self.chi_slab);
         let residual_bytes: &[u8] = bytemuck::cast_slice(&self.bond_residuals);
+        let emit_quality = !self.torsions.is_empty() && self.quality_q.len() == self.torsions.len();
+        let quality_len = if emit_quality {
+            self.quality_q.len()
+        } else {
+            0
+        };
 
         let mut out = Vec::with_capacity(
-            12 + anchor_bytes.len() + torsion_bytes.len() + chi_bytes.len() + residual_bytes.len(),
+            12 + anchor_bytes.len()
+                + torsion_bytes.len()
+                + chi_bytes.len()
+                + residual_bytes.len()
+                + quality_len,
         );
         out.extend_from_slice(&header_word0.to_le_bytes());
         out.extend_from_slice(&num_anchors.to_le_bytes());
@@ -507,6 +536,9 @@ impl AnchoredTorsionFrame {
         out.extend_from_slice(torsion_bytes);
         out.extend_from_slice(chi_bytes);
         out.extend_from_slice(residual_bytes);
+        if emit_quality {
+            out.extend_from_slice(&self.quality_q);
+        }
         out
     }
 
@@ -520,19 +552,39 @@ impl AnchoredTorsionFrame {
         let num_anchors = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
         let num_chis = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
 
-        let anchor_byte_len = num_anchors * core::mem::size_of::<RigidAnchor>();
-        let torsion_byte_len = num_res * core::mem::size_of::<QuantizedResidueTorsion>();
-        let chi_byte_len = num_chis * core::mem::size_of::<i16>();
-        let residual_byte_len = num_res * core::mem::size_of::<QuantizedBondAngleResiduals>();
+        let anchor_byte_len = num_anchors
+            .checked_mul(core::mem::size_of::<RigidAnchor>())
+            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame anchor byte length overflow"))?;
+        let torsion_byte_len = num_res
+            .checked_mul(core::mem::size_of::<QuantizedResidueTorsion>())
+            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame torsion byte length overflow"))?;
+        let chi_byte_len = num_chis
+            .checked_mul(core::mem::size_of::<i16>())
+            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame chi byte length overflow"))?;
+        let residual_byte_len = num_res
+            .checked_mul(core::mem::size_of::<QuantizedBondAngleResiduals>())
+            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame residual byte length overflow"))?;
 
-        let expected_total =
-            12 + anchor_byte_len + torsion_byte_len + chi_byte_len + residual_byte_len;
-        if bytes.len() != expected_total {
+        let base_len = 12usize
+            .checked_add(anchor_byte_len)
+            .and_then(|v| v.checked_add(torsion_byte_len))
+            .and_then(|v| v.checked_add(chi_byte_len))
+            .and_then(|v| v.checked_add(residual_byte_len))
+            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame base byte length overflow"))?;
+        let with_quality_len = base_len
+            .checked_add(num_res)
+            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame quality byte length overflow"))?;
+
+        let has_quality = if bytes.len() == base_len {
+            false
+        } else if num_res > 0 && bytes.len() == with_quality_len {
+            true
+        } else {
             anyhow::bail!(
-                "AnchoredTorsionFrame byte length mismatch: expected {expected_total}, got {}",
+                "AnchoredTorsionFrame byte length mismatch: expected {base_len} or {with_quality_len}, got {}",
                 bytes.len()
             );
-        }
+        };
 
         let mut anchors = vec![RigidAnchor::zeroed(); num_anchors];
         bytemuck::cast_slice_mut(&mut anchors).copy_from_slice(&bytes[12..12 + anchor_byte_len]);
@@ -552,11 +604,24 @@ impl AnchoredTorsionFrame {
         bytemuck::cast_slice_mut(&mut bond_residuals)
             .copy_from_slice(&bytes[r_start..r_start + residual_byte_len]);
 
+        let quality_q = if has_quality {
+            bytes[base_len..with_quality_len].to_vec()
+        } else {
+            Vec::new()
+        };
+
         let mut chi_offsets = Vec::with_capacity(num_res);
         let mut cur_off = 0u32;
         for t in &torsions {
             chi_offsets.push(cur_off);
-            cur_off += u32::try_from(t.chi_mask().count())?;
+            cur_off = cur_off
+                .checked_add(u32::try_from(t.chi_mask().count())?)
+                .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame chi_offsets overflow"))?;
+        }
+        if usize::try_from(cur_off)? != num_chis {
+            anyhow::bail!(
+                "AnchoredTorsionFrame chi_slab count mismatch: masks sum to {cur_off}, header num_chis={num_chis}"
+            );
         }
 
         Ok(Self {
@@ -565,6 +630,7 @@ impl AnchoredTorsionFrame {
             chi_offsets,
             chi_slab,
             bond_residuals,
+            quality_q,
         })
     }
 
@@ -686,6 +752,7 @@ impl AnchoredTorsionFrame {
             chi_offsets,
             chi_slab,
             bond_residuals,
+            quality_q: Vec::new(),
         })
     }
 
@@ -782,6 +849,9 @@ impl AnchoredTorsionFrame {
         let domain_atoms = self.reconstruct_segment(full_seq, range.clone())?;
         let domain_seq = full_seq[range.clone()].to_vec();
         let mut domain_frame = Self::from_cartesian(&domain_seq, &domain_atoms, None)?;
+        if self.quality_q.len() == self.len() {
+            domain_frame.quality_q = self.quality_q[range.clone()].to_vec();
+        }
         for (dom_r, src_r) in range.enumerate() {
             let dst_start = domain_frame.chi_offsets[dom_r] as usize;
             let src_chis = self.chi_angles(src_r);

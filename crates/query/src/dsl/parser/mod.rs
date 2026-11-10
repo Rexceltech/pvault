@@ -307,6 +307,8 @@ impl<'a> Parser<'a> {
             F::CTermCharge => self.parse_term(raw, Tk::CTerm, Tmk::NetChargePh74),
             F::Plddt => self.parse_s3d(raw, Sm::Plddt, parse_pct_f32),
             F::MinPlddt => self.parse_s3d(raw, Sm::MinPlddt, parse_pct_f32),
+            F::BFactor => self.parse_s3d(raw, Sm::BFactor, predicates::parse_bfactor_f32),
+            F::MaxBFactor => self.parse_s3d(raw, Sm::MaxBFactor, predicates::parse_bfactor_f32),
             F::Resolution => self.parse_s3d(raw, Sm::Resolution, parse_positive_f32),
             F::Source => self.parse_structure_source_predicate(raw),
             F::License => self.parse_structure_license_predicate(raw),

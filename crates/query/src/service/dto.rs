@@ -334,14 +334,17 @@ impl Geometry3dQuery {
     }
 }
 
-/// Single matched sequence/chain entry returned by batch 3D constellation filtering (`RM-46`).
+/// Single matched sequence/chain entry returned by batch 3D constellation filtering (`RM-46`, `RM-120`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConstellationChainHitDto {
     pub seq_id: u32,
     pub chain_id: u32,
     pub accession: String,
     pub seq_len: u16,
-    pub mean_plddt: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_plddt: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_b_factor: Option<f32>,
     pub source: String,
     pub constellation_matches: Vec<ConstellationConstraintMatchDto>,
 }

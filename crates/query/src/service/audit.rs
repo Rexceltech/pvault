@@ -1502,7 +1502,6 @@ impl<S: VaultStorage> VaultService<S> {
             &owned_atom_seq
         };
 
-        let plddt_profile = p3d_ctx.per_residue_plddt_profile();
         let (mature_cov_ok, atom_in_mature_mask, unmodeled_mature_residues) =
             build_propka_mature_domain_buffers(construct_residues, intent, atoms0.len(), &proj);
         let propka_domain = if mature_cov_ok {
@@ -1519,7 +1518,7 @@ impl<S: VaultStorage> VaultService<S> {
                 atoms: atoms0,
                 residues: Some(seq_for_audit),
                 col_entropies: None,
-                plddt_per_residue: Some(&plddt_profile),
+                quality_track: p3d_ctx.quality_track(),
                 quaternary_interface_mask: Some(&atom_interface_mask),
                 topology_exclude_mask: Some(&atom_topo_mask),
                 dipole_exclude_mask: Some(&atom_dipole_mask),
@@ -2503,8 +2502,12 @@ fn evaluate_standalone_3d_rescue_without_cluster(
     let mut pross_rescue_mutations =
         pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
     pross_rescue_mutations.truncate(8);
-    let mut serp_patches =
-        pvault_3d::detect_serp_crystallization_patches(atoms0, hse_sap_slice, &priors);
+    let mut serp_patches = pvault_3d::detect_serp_crystallization_patches(
+        atoms0,
+        hse_sap_slice,
+        &priors,
+        p3d_ctx.quality_track(),
+    );
     serp_patches.truncate(4);
     ConstructRescueReportDto {
         n_degron_audit,
@@ -3526,7 +3529,9 @@ mod tests {
             description: "Rabbit dystroglycan partial ectodomain".to_owned(),
             tax_id: None,
             span_len: 393,
-            mean_plddt: 88,
+            mean_plddt: None,
+            mean_b_factor: Some(22.0),
+            resolution_angstroms: Some(1.9),
             source: "wwpdb".to_owned(),
             license: String::new(),
             alignment_score: 900,
@@ -3769,9 +3774,10 @@ mod tests {
         atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
         span: Option<pvault_core::types::ResidueSpan>,
     ) -> super::super::discovery::PrecomputedCluster3d {
-        let frame0 =
+        let mut frame0 =
             pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(chain_residues, &atoms0, None)
                 .expect("valid cartesian frame");
+        frame0.quality_q = vec![88u8; chain_residues.len()];
         let states_3di = Some(pvault_3d::state3di::extract_3di_sequence(&atoms0));
         super::super::discovery::PrecomputedCluster3d {
             rep_residues: chain_residues.to_vec(),
@@ -3790,6 +3796,8 @@ mod tests {
                 span,
                 full_chain_len: u16::try_from(chain_residues.len()).ok(),
                 mean_plddt: Some(88),
+                mean_b_factor: None,
+                resolution_angstroms: None,
                 primary_accession: Some("AF-Q14118-F1".to_owned()),
                 secondary_accession: Some("Q14118".to_owned()),
                 bound_cofactors: Vec::new(),
@@ -4762,6 +4770,102 @@ mod tests {
             cys_var.mutations_applied,
             vec!["C14S", "C17S", "C20S", "C23S"],
             "Expected top-4 lowest-HSE unconserved non-interface Cys (17:1, 14:2, 23:3, 20:4) sorted in sequence order"
+        );
+    }
+
+    #[test]
+    fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() {
+        let mut fx = build_partial_domain_rescue_fixture();
+        for (off, aa) in [Residue::K, Residue::E, Residue::Q, Residue::K]
+            .into_iter()
+            .enumerate()
+        {
+            fx.partial_seq[12 + off] = aa;
+            fx.dag1[29 + 12 + off] = aa;
+            fx.full_hoisted.centroid_residues[29 + 12 + off] = aa;
+        }
+        let pi = std::f32::consts::PI;
+        let mut angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); fx.partial_seq.len()];
+        for ang in &mut angles[10..20] {
+            *ang = (1.1, 0.4, pi);
+        }
+        let loop_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&fx.partial_seq, &angles);
+        fx.partial_p3d = build_synthetic_precomputed_3d(
+            &fx.partial_seq,
+            loop_atoms,
+            pvault_core::types::ResidueSpan::from_raw(0, 393),
+        );
+        fx.partial_p3d.rep_residues.clone_from(&fx.dag1);
+        fx.partial_p3d.resolved_3d.structure_source =
+            Some(pvault_core::types::StructureSource::WwPdb);
+        fx.partial_p3d.resolved_3d.mean_plddt = None;
+        fx.partial_p3d.resolved_3d.mean_b_factor = Some(22.5);
+        fx.partial_p3d.resolved_3d.resolution_angstroms = Some(1.85);
+        let len = fx.partial_seq.len();
+        let mut quality_q = vec![36u8; len];
+        for q in &mut quality_q[10..20] {
+            *q = 110;
+        }
+        fx.partial_p3d.resolved_3d.ensemble.state0.quality_q = quality_q;
+
+        let surf_cached = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&fx.partial_p3d),
+            &fx.dag1,
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
+        );
+        let z_vec = pvault_3d::compute_experimental_bfactor_z_scores(
+            &fx.partial_p3d.resolved_3d.ensemble.state0.quality_q,
+            len,
+        );
+        assert!(
+            z_vec.iter().any(|&z| z > 1.5),
+            "Experimental crystal loop must carry positive Carugo-Argos B'-factor z-score"
+        );
+        let orphan_audit = evaluate_standalone_3d_rescue_without_cluster(
+            &fx.dag1,
+            Some(&fx.partial_p3d),
+            &surf_cached,
+            &[],
+        );
+        assert!(!orphan_audit.serp_patches.is_empty());
+
+        let via_cached = VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
+            &fx.dag1,
+            &fx.full_clade,
+            &fx.full_hoisted,
+            &super::super::overview::RescueEval3dContext {
+                precomputed_3d: Some(&fx.partial_p3d),
+                cached_active_hse: surf_cached.cached_active_hse.as_deref(),
+                projection: surf_cached.projection.as_ref(),
+                quaternary_interface_mask: None,
+                construct_topology_exclude_mask: Some(&surf_cached.construct_topo_mask),
+                atom_topology_exclude_mask: Some(&surf_cached.atom_topo_mask),
+                metal_coordinated_construct_positions: None,
+                intent: ConstructCompartmentIntent::Cytosolic,
+            },
+            (8, 8),
+        );
+        let via_uncached = VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
+            &fx.dag1,
+            &fx.full_clade,
+            &fx.full_hoisted,
+            &super::super::overview::RescueEval3dContext {
+                precomputed_3d: Some(&fx.partial_p3d),
+                cached_active_hse: None,
+                projection: None,
+                quaternary_interface_mask: None,
+                construct_topology_exclude_mask: None,
+                atom_topology_exclude_mask: None,
+                metal_coordinated_construct_positions: None,
+                intent: ConstructCompartmentIntent::Cytosolic,
+            },
+            (8, 8),
+        );
+        assert_eq!(via_cached.serp_patches, via_uncached.serp_patches);
+        assert_eq!(
+            via_cached.pross_rescue_mutations,
+            via_uncached.pross_rescue_mutations
         );
     }
 }

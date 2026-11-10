@@ -12,7 +12,8 @@
 )]
 
 use pvault_3d::hse::{
-    CysRedoxState, HseSapInput, ResidueEvolutionaryPrior, compute_outward_sidechain_unit_vector,
+    CysRedoxState, HseSapInput, PerResidue3dQuality, ResidueEvolutionaryPrior,
+    compute_experimental_bfactor_z_scores, compute_outward_sidechain_unit_vector,
     compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_with_input,
     detect_serp_crystallization_patches, has_3d_third_metal_ligand_near_hx3h,
     is_helical_or_sheet_core,
@@ -26,8 +27,11 @@ use pvault_3d::nerf::{
     synthesize_ideal_backbone,
 };
 use pvault_3d::pdb_ingest::{
-    encode_inline_structure_query, parse_mmcif_bytes, parse_pdb_bytes, residue_to_three_letter,
+    BackboneAtomSlot, ResidueAtomAccumulator, encode_inline_structure_query, parse_mmcif_bytes,
+    parse_pdb_bytes, quantize_chain_quality, recompute_quality_scalars_from_slice,
+    residue_to_three_letter,
 };
+use pvault_3d::ribbon::{UNANNOTATED_QUALITY_RGBA, b_factor_rgba, plddt_rgba};
 use pvault_3d::state3di::{calc_virtual_cb, extract_3di_descriptors};
 use pvault_3d::synthesize_hinged_variant;
 use pvault_core::types::Residue;
@@ -716,8 +720,12 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
             has_msa_coverage: true,
         })
         .collect();
-    let sheet_patches =
-        detect_serp_crystallization_patches(&paired_atoms, &hotspots_paired, &priors_paired);
+    let sheet_patches = detect_serp_crystallization_patches(
+        &paired_atoms,
+        &hotspots_paired,
+        &priors_paired,
+        PerResidue3dQuality::Unannotated,
+    );
     assert!(
         sheet_patches.is_empty(),
         "Paired antiparallel beta-sheet must be excluded from SERp crystallization mutagenesis"
@@ -1172,4 +1180,187 @@ fn test_wave3_ionizable_only_electrostatic_patches_and_hx3h_third_ligand_gate() 
         has_3d_third_metal_ligand_near_hx3h(&hx3h_atoms, &hx3h_seq, 2),
         "Alpha-helical H-x(3)-H with nearby Glu ligand within 8.50 Å must return true"
     );
+}
+
+/// (`RM-120` a/b): `ResidueAtomAccumulator` atom-order & duplicate-altloc permutation invariance,
+/// and `quantize_chain_quality` modality separation.
+#[test]
+fn test_rm120_ca_bfactor_permutation_invariance_and_modality_quantization() {
+    let atoms_in = [
+        (BackboneAtomSlot::N, [0.0, 0.0, 0.0], 42.0_f32),
+        (BackboneAtomSlot::Ca, [1.46, 0.0, 0.0], 18.5_f32),
+        (BackboneAtomSlot::C, [2.01, 1.42, 0.0], 31.0_f32),
+        (BackboneAtomSlot::O, [1.25, 2.39, 0.0], 55.0_f32),
+        (BackboneAtomSlot::Cb, [1.98, -0.78, 1.21], 29.0_f32),
+    ];
+    let orders: [[usize; 5]; 4] = [
+        [0, 1, 2, 3, 4],
+        [4, 3, 2, 1, 0],
+        [1, 0, 4, 2, 3],
+        [2, 4, 0, 3, 1],
+    ];
+    for perm in orders {
+        let mut acc = ResidueAtomAccumulator::new(10, b' ', Residue::K);
+        for idx in perm {
+            let (slot, xyz, b) = atoms_in[idx];
+            acc.record_atom(slot, xyz, b);
+        }
+        acc.record_atom(BackboneAtomSlot::Ca, [9.9, 9.9, 9.9], 99.5);
+        let (_, b_out) = acc.finalize(None).unwrap();
+        assert!(
+            (b_out - 18.5).abs() < 1e-6,
+            "CA B-factor must be strictly 18.5 regardless of atom order {perm:?}, got {b_out}"
+        );
+    }
+
+    let q_unannot_pred = quantize_chain_quality(&[0.0, 0.0, 0.0, 0.0], None, false);
+    assert!(q_unannot_pred.quality_q.is_empty());
+    assert_eq!(q_unannot_pred.col0_mean_q, 255);
+    assert_eq!(q_unannot_pred.col1_worst_q, 255);
+    assert_eq!(
+        PerResidue3dQuality::from_quality_q(false, &q_unannot_pred.quality_q),
+        PerResidue3dQuality::Unannotated
+    );
+
+    let q_nmr = quantize_chain_quality(&[0.0, -1.0, f32::NAN], None, true);
+    assert!(q_nmr.quality_q.is_empty());
+    assert_eq!(q_nmr.col0_mean_q, 0);
+    assert_eq!(q_nmr.col1_worst_q, 0);
+
+    let q_full_xray = quantize_chain_quality(&[20.0, 30.0], None, true);
+    let q_partial_xray = quantize_chain_quality(&[20.0, 30.0, 0.0, 0.0], None, true);
+    assert_eq!(q_full_xray.col0_mean_q, 50);
+    assert_eq!(q_partial_xray.col0_mean_q, 50);
+    assert_eq!(q_partial_xray.quality_q, vec![40, 60, 0, 0]);
+    assert_eq!(q_partial_xray.col1_worst_q, 60);
+
+    let q_pred_tail = quantize_chain_quality(&[94.0, 92.0, 90.0, 32.0, 28.0], None, false);
+    assert_eq!(q_pred_tail.col0_mean_q, 67);
+    assert_eq!(
+        recompute_quality_scalars_from_slice(&q_pred_tail.quality_q[0..3], false),
+        (Some(92), None)
+    );
+}
+
+/// (`RM-120` c/d): `AnchoredTorsionFrame` elided vs populated `quality_q` round-trip, domain slicing,
+/// IUPAC `chi_1..chi_4` rotamer fidelity, and corrupted/overflowing header rejection.
+#[test]
+fn test_rm120_anchored_torsion_frame_quality_chi_and_bounds() {
+    let seq = [Residue::M, Residue::K, Residue::A, Residue::V, Residue::L];
+    let angles = vec![(-1.05, -0.78, PI); seq.len()];
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+    let chis = [
+        [-1.08_f32, 3.05, -1.21, 0.0],
+        [-1.15, 2.98, -1.10, 1.05],
+        [0.0; 4],
+        [3.02, 0.0, 0.0, 0.0],
+        [-1.12, 2.95, 0.0, 0.0],
+    ];
+    let base_frame = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, Some(&chis)).unwrap();
+    assert!(!base_frame.chi_slab.is_empty());
+    let base_bytes = base_frame.to_bytes();
+    let decoded_base = AnchoredTorsionFrame::from_bytes(&base_bytes).unwrap();
+    assert!(decoded_base.quality_q.is_empty());
+    assert_eq!(decoded_base.chi_slab, base_frame.chi_slab);
+
+    let qual_frame = base_frame
+        .clone()
+        .with_quality_q(vec![95, 88, 76, 61, 42])
+        .unwrap();
+    let qual_bytes = qual_frame.to_bytes();
+    assert_eq!(qual_bytes.len(), base_bytes.len() + seq.len());
+    let decoded_qual = AnchoredTorsionFrame::from_bytes(&qual_bytes).unwrap();
+    assert_eq!(decoded_qual.quality_q, vec![95, 88, 76, 61, 42]);
+
+    let (_, sliced_qual) = decoded_qual.slice_domain(&seq, 1..4).unwrap();
+    assert_eq!(sliced_qual.quality_q, vec![88, 76, 61]);
+
+    let mut bad_len = base_bytes.clone();
+    bad_len.push(77);
+    assert!(AnchoredTorsionFrame::from_bytes(&bad_len).is_err());
+
+    let mut overflow_hdr = [0u8; 16];
+    overflow_hdr[0..4].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+    overflow_hdr[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    overflow_hdr[8..12].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    assert!(AnchoredTorsionFrame::from_bytes(&overflow_hdr).is_err());
+}
+
+/// (`RM-120` e/f): Carugo-Argos within-chain $B'$-factor `z_i` positive-subset oracle,
+/// `SERp` loop-mobility ranking monotonicity, and `plddt_rgba` / `b_factor_rgba` parity vectors.
+#[test]
+fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
+    let half_b = [40u8, 40, 40, 40, 40, 80, 80, 80, 80, 80, 0, 0];
+    let zs = compute_experimental_bfactor_z_scores(&half_b, half_b.len());
+    for &z in &zs[0..5] {
+        assert!((z - (-1.0)).abs() < 1e-5, "Expected z=-1.0, got {z}");
+    }
+    for &z in &zs[5..10] {
+        assert!((z - 1.0).abs() < 1e-5, "Expected z=+1.0, got {z}");
+    }
+    assert_eq!(zs[10], 0.0);
+    assert_eq!(zs[11], 0.0);
+
+    let flat_zs = compute_experimental_bfactor_z_scores(&[40u8; 16], 16);
+    assert!(flat_zs.iter().all(|&z| z == 0.0));
+
+    // 4 disjoint KEQ loops across a 21-residue extended coil (`KEQGGGKEQGGGKEQGGGKEQ`):
+    // `MAX_REPORTED_SERP_PATCHES == 3`, so under Unannotated only loops at 1, 7, 13 survive;
+    // giving loop #4 (19..=21, indices 18..21) elevated crystallographic mobility (60 A^2 -> q=120)
+    // promotes loop #4 into the top-3 chosen patches!
+    let seq: Vec<Residue> = b"KEQGGGKEQGGGKEQGGGKEQ"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).unwrap())
+        .collect();
+    let angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); seq.len()];
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+    let (hotspots, _) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+    let priors: Vec<ResidueEvolutionaryPrior> = seq
+        .iter()
+        .enumerate()
+        .map(|(i, &wt)| ResidueEvolutionaryPrior {
+            construct_pos_1based: u16::try_from(i + 1).unwrap(),
+            wt_residue: wt,
+            aa_log2_odds: [0.5; 20],
+            aa_freq_pct: [15; 20],
+            shannon_entropy_bits: 1.80,
+            occupancy: 0.95,
+            is_protected_site: false,
+            has_msa_coverage: true,
+        })
+        .collect();
+    let unannot_serp = detect_serp_crystallization_patches(
+        &atoms,
+        &hotspots,
+        &priors,
+        PerResidue3dQuality::Unannotated,
+    );
+    assert!(unannot_serp.iter().all(|p| p.start_1based < 19));
+
+    let mut loop4_mobile = [30u8; 21];
+    loop4_mobile[18] = 120;
+    loop4_mobile[19] = 120;
+    loop4_mobile[20] = 120;
+    let mobile_serp = detect_serp_crystallization_patches(
+        &atoms,
+        &hotspots,
+        &priors,
+        PerResidue3dQuality::ExperimentalHalfBFactor(&loop4_mobile),
+    );
+    assert!(
+        mobile_serp.iter().any(|p| p.start_1based == 19),
+        "Hypermobile loop #4 (pos 19..21) must rank into top-3 SERp patches: {mobile_serp:?}"
+    );
+
+    assert_eq!(plddt_rgba(95.0), [0.0, 0.325, 0.839, 1.0]);
+    assert_eq!(plddt_rgba(80.0), [0.396, 0.796, 0.953, 1.0]);
+    assert_eq!(plddt_rgba(60.0), [1.0, 0.859, 0.075, 1.0]);
+    assert_eq!(plddt_rgba(35.0), [1.0, 0.490, 0.271, 1.0]);
+    assert_eq!(b_factor_rgba(0.0), UNANNOTATED_QUALITY_RGBA);
+    assert_eq!(b_factor_rgba(-5.0), UNANNOTATED_QUALITY_RGBA);
+    assert_eq!(b_factor_rgba(f32::NAN), UNANNOTATED_QUALITY_RGBA);
+    assert_eq!(b_factor_rgba(15.0), [0.024, 0.714, 0.831, 1.0]);
+    assert_eq!(b_factor_rgba(30.0), [0.063, 0.725, 0.506, 1.0]);
+    assert_eq!(b_factor_rgba(50.0), [0.961, 0.620, 0.043, 1.0]);
+    assert_eq!(b_factor_rgba(80.0), [0.937, 0.267, 0.267, 1.0]);
 }

@@ -185,6 +185,7 @@ impl ConformationDelta {
             chi_offsets: ref_frame.chi_offsets.clone(),
             chi_slab,
             bond_residuals: ref_frame.bond_residuals.clone(),
+            quality_q: ref_frame.quality_q.clone(),
         })
     }
 

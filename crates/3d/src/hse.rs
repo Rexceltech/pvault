@@ -268,8 +268,91 @@ pub enum PropkaDomainSpec<'a> {
     },
 }
 
+/// Modality-pure per-residue 3D coordinate quality track (`RM-120`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PerResidue3dQuality<'a> {
+    /// Unannotated structure (e.g. Solution NMR ensemble or coordinate-only model).
+    #[default]
+    Unannotated,
+    /// Predicted structure per-residue `pLDDT` (`0..=100`, higher = more confident; `< 50` = disordered).
+    PredictedPlddt(&'a [u8]),
+    /// Experimental structure per-residue crystallographic / cryo-EM `0.5 Å²` half-step $B$-factor
+    /// (`0` = unannotated/zero-occupancy residue; `1..=255` = `0.5..=127.5 Å²`, higher = more mobile).
+    ExperimentalHalfBFactor(&'a [u8]),
+}
+
+impl<'a> PerResidue3dQuality<'a> {
+    /// Constructs a modality-pure quality track directly from `AnchoredTorsionFrame::quality_q`
+    /// (`Vec::new()` maps cleanly to [`Self::Unannotated`]).
+    #[inline]
+    #[must_use]
+    pub const fn from_quality_q(is_experimental: bool, quality_q: &'a [u8]) -> Self {
+        if quality_q.is_empty() {
+            Self::Unannotated
+        } else if is_experimental {
+            Self::ExperimentalHalfBFactor(quality_q)
+        } else {
+            Self::PredictedPlddt(quality_q)
+        }
+    }
+}
+
+/// Computes Carugo & Argos (1997) within-chain normalized $B'$-factor $z$-scores
+/// (`z_i = (B_i - mu_B) / sigma_B`) strictly over the positive subset (`q_i >= 1`,
+/// `B_i = 0.5 * q_i` in square angstroms).
+///
+/// Guards against short or artificially flat temperature-factor chains (`pos_count < 10` or
+/// `sigma_B < 1.0` square angstroms) by returning `0.0` across all residues, and assigns `z_i = 0.0`
+/// to unannotated/zero-occupancy `q_i == 0` residues.
+#[must_use]
+pub fn compute_experimental_bfactor_z_scores(half_bfactors: &[u8], len: usize) -> Vec<f32> {
+    let mut z_scores = vec![0.0_f32; len];
+    let limit = len.min(half_bfactors.len());
+    let mut sum_b = 0.0_f64;
+    let mut pos_count = 0usize;
+    for &q in &half_bfactors[..limit] {
+        if q >= 1 {
+            sum_b += f64::from(q) * 0.5;
+            pos_count += 1;
+        }
+    }
+    if pos_count < 10 {
+        return z_scores;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Positive residue count fits comfortably in f64"
+    )]
+    let inv_n = 1.0 / (pos_count as f64);
+    let mean_b = sum_b * inv_n;
+    let mut var_sum = 0.0_f64;
+    for &q in &half_bfactors[..limit] {
+        if q >= 1 {
+            let diff = f64::from(q) * 0.5 - mean_b;
+            var_sum += diff * diff;
+        }
+    }
+    let std_b = (var_sum * inv_n).sqrt();
+    if std_b < 1.0 {
+        return z_scores;
+    }
+    let inv_std = 1.0 / std_b;
+    for (z_out, &q) in z_scores[..limit].iter_mut().zip(&half_bfactors[..limit]) {
+        if q >= 1 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Normalized finite B-factor z-score fits in f32"
+            )]
+            {
+                *z_out = ((f64::from(q) * 0.5 - mean_b) * inv_std) as f32;
+            }
+        }
+    }
+    z_scores
+}
+
 /// Cohesive borrowed input descriptor for [`compute_spatial_conservation_hse_sap_with_input`] (`RM-116`,
-/// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
+/// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
 ///
 /// Every slice is strictly indexed in 3D atom coordinate space (`0..atoms.len()`).
 #[derive(Copy, Clone, Debug)]
@@ -277,7 +360,7 @@ pub struct HseSapInput<'a> {
     pub atoms: &'a [BackboneResidueAtoms],
     pub residues: Option<&'a [Residue]>,
     pub col_entropies: Option<&'a [f32]>,
-    pub plddt_per_residue: Option<&'a [u8]>,
+    pub quality_track: PerResidue3dQuality<'a>,
     pub quaternary_interface_mask: Option<&'a [bool]>,
     pub topology_exclude_mask: Option<&'a [bool]>,
     pub dipole_exclude_mask: Option<&'a [bool]>,
@@ -292,7 +375,7 @@ impl<'a> HseSapInput<'a> {
             atoms,
             residues: None,
             col_entropies: None,
-            plddt_per_residue: None,
+            quality_track: PerResidue3dQuality::Unannotated,
             quaternary_interface_mask: None,
             topology_exclude_mask: None,
             dipole_exclude_mask: None,
@@ -912,10 +995,29 @@ const fn formal_charge_ph74(res: Residue) -> f32 {
 }
 
 #[inline]
-fn is_plddt_structured(plddt_slice: Option<&[u8]>, idx: usize) -> bool {
-    plddt_slice
-        .and_then(|s| s.get(idx).copied())
-        .is_none_or(|p| p == 0 || p >= 50)
+fn is_quality_track_structured(
+    quality_track: PerResidue3dQuality<'_>,
+    exp_z_scores: Option<&[f32]>,
+    idx: usize,
+) -> bool {
+    match quality_track {
+        PerResidue3dQuality::Unannotated => true,
+        PerResidue3dQuality::PredictedPlddt(ps) => {
+            ps.get(idx).copied().is_none_or(|p| p > 100 || p >= 50)
+        }
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            let q = qs.get(idx).copied().unwrap_or(0);
+            if q == 0 {
+                true
+            } else {
+                let b_ang = f32::from(q) * 0.5;
+                let z = exp_z_scores
+                    .and_then(|zs| zs.get(idx).copied())
+                    .unwrap_or(0.0);
+                !(z > 3.5 && b_ang >= 80.0)
+            }
+        }
+    }
 }
 
 fn compute_sap_and_electrostatics(
@@ -947,13 +1049,19 @@ fn compute_sap_and_electrostatics(
     let mut salt_bridges = vec![0u8; len];
     let mut structured_flags = vec![false; len];
     let mut resolved_cbs = Vec::with_capacity(len);
+    let exp_z_scores = match input.quality_track {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, len))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
 
     for i in 0..len {
         let is_topo_excluded = is_mask_set(input.topology_exclude_mask, i);
         let is_interface = is_mask_set(input.quaternary_interface_mask, i);
         let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
-        structured_flags[i] =
-            !is_dipole_excluded && is_plddt_structured(input.plddt_per_residue, i);
+        structured_flags[i] = !is_dipole_excluded
+            && is_quality_track_structured(input.quality_track, exp_z_scores.as_deref(), i);
         let aa_idx = seq[i].as_usize();
         if !is_topo_excluded && !is_interface && aa_idx < 20 {
             let kd = KYTE_DOOLITTLE_HYDROPATHY[aa_idx];
@@ -2577,6 +2685,7 @@ fn evaluate_serp_window(
     atoms: &[BackboneResidueAtoms],
     hotspots: &[ResidueSpatialHotspot],
     priors: &[ResidueEvolutionaryPrior],
+    exp_z_scores: Option<&[f32]>,
     start: usize,
     win_len: usize,
 ) -> Option<(f32, SerpPatchDto)> {
@@ -2590,6 +2699,7 @@ fn evaluate_serp_window(
     let mut sum_sap = 0.0f32;
     let mut max_sap = 0.0f32;
     let mut sum_entropy = 0.0f32;
+    let mut sum_mobility_bonus = 0.0f32;
     let mut any_msa = false;
     let mut keq_indices = Vec::new();
     let mut motif = String::with_capacity(win_len);
@@ -2616,6 +2726,9 @@ fn evaluate_serp_window(
         if spot.sap_8a > max_sap {
             max_sap = spot.sap_8a;
         }
+        if let Some(z) = exp_z_scores.and_then(|zs| zs.get(idx).copied()) {
+            sum_mobility_bonus += 0.5 * z.clamp(0.0, 3.0);
+        }
         if prior.has_msa_coverage {
             any_msa = true;
             sum_entropy += prior.shannon_entropy_bits;
@@ -2639,6 +2752,7 @@ fn evaluate_serp_window(
 
     let mean_hse = (sum_hse * inv_w * 100.0).round() / 100.0;
     let mean_sap = (sum_sap * inv_w * 1000.0).round() / 1000.0;
+    let mean_mobility_bonus = sum_mobility_bonus * inv_w;
     // Trevino-Derewenda (2007) solubility guard: when the local neighborhood is already
     // moderately hydrophobic (`max_sap >= 0.80` or `mean_sap >= 0.65`), preserve solubilizing
     // Glu (`E`) negative charges and mutate Lys/Gln (`K/Q`) to polar Ser/Thr instead of Ala.
@@ -2665,7 +2779,8 @@ fn evaluate_serp_window(
         return None;
     }
 
-    let score = (keq_indices.len() as f32) * 10.0 + (10.0 - mean_hse) + mean_entropy;
+    let score =
+        (keq_indices.len() as f32) * 10.0 + (10.0 - mean_hse) + mean_entropy + mean_mobility_bonus;
     Some((
         score,
         SerpPatchDto {
@@ -2683,17 +2798,25 @@ fn evaluate_serp_window(
 
 /// Detects surface conformational-entropy reduction (`SERP`, Derewenda 2004/2011) patches (`E18`)
 /// across exposed non-helical loops (`HSE-up <= 10`, $\ge 2$ `Lys`/`Glu`/`Gln` residues in a 3–5 aa window),
-/// enforcing the Trevino-Derewenda (2007) solubility guard when local `SAP-8Å >= 0.80`.
+/// enforcing the Trevino-Derewenda (2007) solubility guard when local `SAP-8Å >= 0.80` and weighting
+/// experimental loop mobility via Carugo-Argos normalized $B'$-factor $z$-scores (`RM-120`).
 #[must_use]
 pub fn detect_serp_crystallization_patches(
     atoms: &[BackboneResidueAtoms],
     hotspots: &[ResidueSpatialHotspot],
     priors: &[ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'_>,
 ) -> Vec<SerpPatchDto> {
     let n = atoms.len().min(hotspots.len()).min(priors.len());
     if n < 3 {
         return Vec::new();
     }
+    let exp_z_scores = match quality_track {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
 
     let mut candidates: Vec<(usize, usize, f32, SerpPatchDto)> = Vec::new();
     for start in 0..(n - 2) {
@@ -2702,11 +2825,16 @@ pub fn detect_serp_crystallization_patches(
             if start + win_len > n {
                 break;
             }
-            if let Some((score, patch)) =
-                evaluate_serp_window(atoms, hotspots, priors, start, win_len)
-                && best_for_start
-                    .as_ref()
-                    .is_none_or(|(_, b_score, _)| score > *b_score)
+            if let Some((score, patch)) = evaluate_serp_window(
+                atoms,
+                hotspots,
+                priors,
+                exp_z_scores.as_deref(),
+                start,
+                win_len,
+            ) && best_for_start
+                .as_ref()
+                .is_none_or(|(_, b_score, _)| score > *b_score)
             {
                 best_for_start = Some((start + win_len, score, patch));
             }
@@ -2906,8 +3034,8 @@ mod tests {
     }
 
     #[test]
-    fn test_e16_pross_surface_rescue_and_e18_serp_crystallization_patches_guards() {
-        // 1. E16 PROSS surface solubilization: exposed hydrophobic cluster (Ile) with polar homolog tolerance
+    fn test_e16_pross_surface_rescue_guards() {
+        // E16 PROSS surface solubilization: exposed hydrophobic cluster (Ile) with polar homolog tolerance
         let seq_pross = vec![Residue::I; 10];
         let angles_pross = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 10];
         let atoms_pross = synthesize_ideal_backbone(&seq_pross, &angles_pross);
@@ -2918,7 +3046,6 @@ mod tests {
             .map(|i| {
                 let mut aa_log2_odds = [-2.0f32; 20];
                 let mut aa_freq_pct = [0u8; 20];
-                // Allow Glu (E) and Lys (K) as evolutionarily tolerated polar substitutions
                 aa_log2_odds[Residue::E.as_usize()] = 1.45;
                 aa_freq_pct[Residue::E.as_usize()] = 28;
                 aa_log2_odds[Residue::K.as_usize()] = 0.85;
@@ -2935,9 +3062,7 @@ mod tests {
                 }
             })
             .collect();
-        // Mark position 1 (index 0) as protected active-site residue; verify it is never mutated
         priors[0].is_protected_site = true;
-        // Mark position 2 (index 1) as low-occupancy indel loop (< 0.75); verify it is never mutated
         priors[1].occupancy = 0.50;
 
         let mutations = propose_pross_surface_rescue(&hotspots, &priors);
@@ -2954,9 +3079,11 @@ mod tests {
             assert!(m.pssm_log2_odds >= 0.0);
             assert!(m.homolog_freq_pct >= 5);
         }
+    }
 
-        // 2. E18 SERP surface-entropy reduction: extended coil (beta/coil dihedral angles, non-helical)
-        // with K/E/Q motif at surface-exposed loop
+    #[test]
+    fn test_e18_serp_crystallization_patches_guards() {
+        // E18 SERP surface-entropy reduction: extended coil with K/E/Q motif at surface-exposed loop
         let seq_serp = vec![
             Residue::G,
             Residue::K,
@@ -2987,8 +3114,12 @@ mod tests {
             })
             .collect();
 
-        let patches =
-            detect_serp_crystallization_patches(&atoms_serp, &hotspots_serp, &priors_serp);
+        let patches = detect_serp_crystallization_patches(
+            &atoms_serp,
+            &hotspots_serp,
+            &priors_serp,
+            PerResidue3dQuality::Unannotated,
+        );
         assert_eq!(patches.len(), 1);
         assert!(!patches[0].trevino_solubility_guarded);
         assert!(
@@ -3004,8 +3135,12 @@ mod tests {
         for h in &mut hotspots_hydro {
             h.sap_8a = 0.95;
         }
-        let guarded_patches =
-            detect_serp_crystallization_patches(&atoms_serp, &hotspots_hydro, &priors_serp);
+        let guarded_patches = detect_serp_crystallization_patches(
+            &atoms_serp,
+            &hotspots_hydro,
+            &priors_serp,
+            PerResidue3dQuality::Unannotated,
+        );
         assert_eq!(guarded_patches.len(), 1);
         assert!(guarded_patches[0].trevino_solubility_guarded);
         for mut_code in &guarded_patches[0].suggested_substitutions {

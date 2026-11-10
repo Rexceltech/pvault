@@ -301,7 +301,7 @@ fn scan_mmcif_atom_tokens<'a>(
                         && cursor_matches_row_tokens(cols, cursor, tokens_so_far)
                     {
                         same_res_continuation = true;
-                        if slot != BackboneAtomSlot::Ca && cursor.has_b_factor {
+                        if slot != BackboneAtomSlot::Ca {
                             return Some((col_idx + 1, kind, true));
                         }
                         max_target_col = usize::from(cols.max_col_xyz_b);
@@ -354,7 +354,6 @@ const fn clean_mmcif_val_bytes(val: &[u8]) -> Option<&[u8]> {
 struct ActiveMmcifResidueCursor<'a> {
     valid: bool,
     seen_slots_mask: u8,
-    has_b_factor: bool,
     seq_tok: &'a [u8],
     ins_code: u8,
     comp_tok: &'a [u8],
@@ -390,9 +389,6 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
             && self.model_tok == key.model_tok
         {
             self.seen_slots_mask |= key.slot_bit;
-            if key.slot_bit != 0 {
-                self.has_b_factor = true;
-            }
             return Some((self.res_seq, self.residue?, self.builder_idx));
         }
         let parsed_res = parse_three_letter_residue_bytes(key.comp_tok);
@@ -407,7 +403,6 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
         *self = Self {
             valid: true,
             seen_slots_mask: key.slot_bit,
-            has_b_factor: parsed_res.is_some() && key.slot_bit != 0,
             seq_tok: key.seq_tok,
             ins_code: key.ins_code,
             comp_tok: key.comp_tok,
@@ -471,9 +466,6 @@ fn resolve_mmcif_row_residue<'a>(
     if same_res_continuation {
         let res = cursor.residue?;
         cursor.seen_slots_mask |= slot_bit;
-        if slot_bit != 0 {
-            cursor.has_b_factor = true;
-        }
         return Some((cursor.res_seq, cursor.ins_code, res, cursor.builder_idx));
     }
     let comp_tok = MmcifAtomSiteColumns::tok(cols.comp_id, tokens)?;

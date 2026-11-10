@@ -230,6 +230,43 @@ pub fn interpolate_rigid_anchor_se3(
     .to_anchor()
 }
 
+fn interpolate_quality_track(
+    frame_a: &AnchoredTorsionFrame,
+    frame_b: &AnchoredTorsionFrame,
+    n: usize,
+    alpha: InterpolationAlpha,
+) -> Vec<u8> {
+    if frame_a.quality_q.len() == n && frame_b.quality_q.len() == n {
+        let t = alpha.get();
+        frame_a
+            .quality_q
+            .iter()
+            .zip(&frame_b.quality_q)
+            .map(|(&qa, &qb)| {
+                if qa == 0 || qb == 0 {
+                    qa.max(qb)
+                } else {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "Interpolated u8 quality clamped to [0.0, 255.0]"
+                    )]
+                    let q = (f32::from(qa) * (1.0 - t) + f32::from(qb) * t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    q
+                }
+            })
+            .collect()
+    } else if frame_a.quality_q.len() == n {
+        frame_a.quality_q.clone()
+    } else if frame_b.quality_q.len() == n {
+        frame_b.quality_q.clone()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Interpolates between `frame_a` (State 0) and `frame_b` (State 1) in internal torsion + $SE(3)$ anchor space
 /// at `alpha` and reconstructs the Cartesian `BackboneResidueAtoms` via closed-loop `NeRF` v2 forward kinematics.
 ///
@@ -300,6 +337,8 @@ pub fn morph_torsion_frames_to_cartesian(
         chi_slab.push(slerp_quantized_angle(ca, cb, alpha));
     }
 
+    let quality_q = interpolate_quality_track(frame_a, frame_b, n, alpha);
+
     let expected_anchors = n.div_ceil(ANCHOR_STRIDE);
     if expected_anchors > 0
         && frame_a.anchors.len() == expected_anchors
@@ -317,6 +356,7 @@ pub fn morph_torsion_frames_to_cartesian(
             chi_offsets: frame_a.chi_offsets.clone(),
             chi_slab,
             bond_residuals,
+            quality_q,
         };
         let atoms = morphed.reconstruct_full(seq)?;
         return Ok((morphed, atoms));
@@ -339,6 +379,7 @@ pub fn morph_torsion_frames_to_cartesian(
         chi_offsets: frame_a.chi_offsets.clone(),
         chi_slab,
         bond_residuals,
+        quality_q,
     };
     Ok((morphed, atoms))
 }

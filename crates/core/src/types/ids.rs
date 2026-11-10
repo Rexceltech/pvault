@@ -463,6 +463,20 @@ impl StructureSource {
         matches!(self, Self::WwPdb | Self::Scope40)
     }
 
+    /// Returns `true` if a serialized DTO `source` string label denotes an experimental structure
+    /// (`"pdb100"`, `"wwpdb"`, `"pdb"`, `"scope40"`, `"scop"`, `"experimental"`).
+    #[inline]
+    #[must_use]
+    pub fn is_experimental_label(label: &str) -> bool {
+        let s = label.trim();
+        s.eq_ignore_ascii_case("pdb100")
+            || s.eq_ignore_ascii_case("wwpdb")
+            || s.eq_ignore_ascii_case("pdb")
+            || s.eq_ignore_ascii_case("scope40")
+            || s.eq_ignore_ascii_case("scop")
+            || s.eq_ignore_ascii_case("experimental")
+    }
+
     /// Returns `true` if the structure belongs to an `AlphaFold` Protein Structure Database release.
     #[inline]
     #[must_use]

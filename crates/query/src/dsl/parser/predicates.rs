@@ -1437,6 +1437,8 @@ fn abs_structure_3d_spec(field: CanonicalFilterField) -> Option<(Structure3dMetr
     Some(match field {
         F::Plddt => (Sm::Plddt, 0.0, 100.0),
         F::MinPlddt => (Sm::MinPlddt, 0.0, 100.0),
+        F::BFactor => (Sm::BFactor, 0.5, 127.5),
+        F::MaxBFactor => (Sm::MaxBFactor, 0.5, 127.5),
         F::Resolution => (Sm::Resolution, 0.01, f32::INFINITY),
         F::Conformations => (Sm::Conformations, 0.0, f32::INFINITY),
         F::HelixPct => (Sm::HelixPct, 0.0, 100.0),
@@ -1834,6 +1836,16 @@ pub(super) fn parse_pct_f32(field: &str, raw: &str, offset: usize) -> anyhow::Re
     if !(0.0..=100.0).contains(&v) {
         anyhow::bail!(
             "Percentage value '{raw}' out of bounds (expected 0.0..=100.0) for field '{field}' at byte offset {offset}"
+        );
+    }
+    Ok(v)
+}
+
+pub(super) fn parse_bfactor_f32(field: &str, raw: &str, offset: usize) -> anyhow::Result<f32> {
+    let v = parse_f32(field, raw, offset)?;
+    if !(0.5..=127.5).contains(&v) {
+        anyhow::bail!(
+            "Experimental B-factor value '{raw}' out of bounds (expected 0.5..=127.5 Å²) for field '{field}' at byte offset {offset}"
         );
     }
     Ok(v)

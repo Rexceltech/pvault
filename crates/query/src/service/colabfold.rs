@@ -18,12 +18,15 @@ use crate::reader::{MsaHeaderFormat, MsaSubsamplingMode, StructureVaultSearchExt
 use bytes::Bytes;
 use core::fmt::Write as _;
 use pvault_3d::export::{
-    MmcifChainSliceSpec, MmcifTemplateExportSpec, format_mmcif_template,
+    ExportTempFactorTrack, MmcifChainSliceSpec, MmcifTemplateExportSpec, format_mmcif_template,
     format_multichain_mmcif_template,
 };
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_core::search::HomologSearchPassMode;
-use pvault_core::types::{P3dChainId, Percentage, Residue, SeqHash64, SoaStructure3dView};
+use pvault_core::types::{
+    P3dChainId, Percentage, Residue, SeqHash64, SoaStructure3dView, StructureSource,
+    decode_modality_scalar_quality,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     CrossTableJoinKey, LocalP3dMmapStorage, P3dSourceFilter, P3dStructuralQueryInput,
@@ -983,14 +986,8 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         candidates.sort_by(|a, b| {
-            let score_fn = |h: &P3dStructuralSearchHitDto| -> f32 {
-                let cov_factor = (f32::from(h.cov_query.max(20)) / 100.0).clamp(0.2, 1.0);
-                let plddt_bonus = if h.mean_plddt >= 70 { 1.05 } else { 1.0 };
-                let bit_term = (h.bit_score.max(0.0) / 250.0).min(1.5);
-                (h.tm_score.max(0.05) * 2.0 + bit_term) * cov_factor * plddt_bonus
-            };
-            let sa = score_fn(a);
-            let sb = score_fn(b);
+            let sa = template_hit_composite_score(a);
+            let sb = template_hit_composite_score(b);
             sb.total_cmp(&sa)
                 .then_with(|| b.alignment_score.cmp(&a.alignment_score))
                 .then_with(|| a.chain_id.cmp(&b.chain_id))
@@ -1380,7 +1377,7 @@ impl<S: VaultStorage> VaultService<S> {
             split_colabfold_template_and_chain(raw_id_src, hit.chain_id);
 
         if template_mode == ColabFoldTemplateMode::M8AndCif {
-            let Ok((full_frame, mean_plddt, _src)) = p3d.load_state0_frame(cid) else {
+            let Ok((full_frame, mean_quality_q, src)) = p3d.load_state0_frame(cid) else {
                 return false;
             };
             let full_len = full_frame.len();
@@ -1406,6 +1403,7 @@ impl<S: VaultStorage> VaultService<S> {
                 (full_res, full_frame, 1u16)
             };
 
+            let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(src, mean_quality_q);
             pending_cif_slices.push(PendingMmcifChainSlice {
                 template_id: template_id.clone(),
                 pdb_chain_id: pdb_chain_id.clone(),
@@ -1414,7 +1412,9 @@ impl<S: VaultStorage> VaultService<S> {
                 residues: sliced_res,
                 frame: sliced_frame,
                 span_start_1based,
+                is_experimental: src.is_experimental(),
                 mean_plddt,
+                mean_b_factor,
             });
         } else if p3d
             .index_view()
@@ -1462,7 +1462,9 @@ struct PendingMmcifChainSlice {
     residues: Vec<Residue>,
     frame: AnchoredTorsionFrame,
     span_start_1based: u16,
-    mean_plddt: u8,
+    is_experimental: bool,
+    mean_plddt: Option<u8>,
+    mean_b_factor: Option<f32>,
 }
 
 pub(super) fn extract_bracket_tag(text: &str, key_eq: &str) -> Option<String> {
@@ -1484,9 +1486,19 @@ pub(super) fn hit_raw_accession_source(hit: &P3dStructuralSearchHitDto) -> &str 
 
 fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32 {
     let cov_factor = (f32::from(h.cov_query.max(20)) / 100.0).clamp(0.2, 1.0);
-    let plddt_bonus = if h.mean_plddt >= 70 { 1.05 } else { 1.0 };
+    let is_exp = StructureSource::is_experimental_label(&h.source);
+    let quality_bonus = if (!is_exp && h.mean_plddt.is_some_and(|p| p >= 70))
+        || (is_exp
+            && (h.resolution_angstroms.is_some_and(|r| r <= 2.5)
+                || (h.resolution_angstroms.is_none()
+                    && h.mean_b_factor.is_some_and(|b| b <= 40.0))))
+    {
+        1.05
+    } else {
+        1.0
+    };
     let bit_term = (h.bit_score.max(0.0) / 250.0).min(1.5);
-    (h.tm_score.max(0.05) * 2.0 + bit_term) * cov_factor * plddt_bonus
+    (h.tm_score.max(0.05) * 2.0 + bit_term) * cov_factor * quality_bonus
 }
 
 /// Identifies 4-character experimental PDB stems (`template_id.len() == 4`) that appear across `>= 2` query chains
@@ -1565,7 +1577,12 @@ fn coalesce_pending_cif_slices(slices: &[PendingMmcifChainSlice]) -> Vec<(String
                 residues: &s.residues,
                 frame: &s.frame,
                 span_start_1based: s.span_start_1based,
-                mean_plddt: s.mean_plddt,
+                temp_factors: ExportTempFactorTrack::from_frame_and_scalars(
+                    &s.frame,
+                    s.is_experimental,
+                    s.mean_plddt,
+                    s.mean_b_factor,
+                ),
             });
         }
         let Some(first) = first_slice else {
@@ -1580,7 +1597,7 @@ fn coalesce_pending_cif_slices(slices: &[PendingMmcifChainSlice]) -> Vec<(String
                 residues: chain_specs[0].residues,
                 frame: chain_specs[0].frame,
                 span_start_1based: chain_specs[0].span_start_1based,
-                mean_plddt: chain_specs[0].mean_plddt,
+                temp_factors: chain_specs[0].temp_factors,
             })
         } else {
             format_multichain_mmcif_template(tid, &chain_specs)
@@ -1746,7 +1763,9 @@ mod tests {
             description: String::new(),
             tax_id: None,
             span_len: 50,
-            mean_plddt: 90,
+            mean_plddt: None,
+            mean_b_factor: Some(18.0),
+            resolution_angstroms: Some(1.9),
             source: "WwPdb".to_owned(),
             license: "CC0".to_owned(),
             alignment_score: 100,
@@ -1784,12 +1803,60 @@ mod tests {
     }
 
     #[test]
+    fn template_hit_composite_score_rewards_modality_specific_quality() {
+        let base_exp = P3dStructuralSearchHitDto {
+            chain_id: 1,
+            accession: "1GLA_A".to_owned(),
+            secondary_accession: None,
+            description: String::new(),
+            tax_id: None,
+            span_len: 100,
+            mean_plddt: None,
+            mean_b_factor: Some(22.0),
+            resolution_angstroms: Some(1.8),
+            source: "pdb100".to_owned(),
+            license: "CC0-1.0".to_owned(),
+            alignment_score: 200,
+            bit_score: 180.0,
+            e_value: 1e-30,
+            pct_id_1d: 85,
+            pct_id_3di: 85,
+            cov_query: 90,
+            cov_target: 90,
+            query_start: 1,
+            query_end: 100,
+            target_start: 1,
+            target_end: 100,
+            cigar: "100M".to_owned(),
+            tm_score: 0.90,
+            superposed_rmsd_angstroms: Some(1.1),
+            lddt: Some(0.92),
+            fold_similarity_class: "same_fold".to_owned(),
+        };
+        let mut low_res_exp = base_exp.clone();
+        low_res_exp.resolution_angstroms = Some(3.4);
+        assert!(
+            template_hit_composite_score(&base_exp) > template_hit_composite_score(&low_res_exp)
+        );
+
+        let mut pred_high = low_res_exp.clone();
+        pred_high.source = "afdb_swissprot".to_owned();
+        pred_high.resolution_angstroms = None;
+        pred_high.mean_b_factor = None;
+        pred_high.mean_plddt = Some(88);
+        let mut pred_low = pred_high.clone();
+        pred_low.mean_plddt = Some(55);
+        assert!(template_hit_composite_score(&pred_high) > template_hit_composite_score(&pred_low));
+    }
+
+    #[test]
     fn coalesce_pending_cif_slices_merges_distinct_chains_into_single_cif() {
         let residues = vec![Residue::A; 6];
         let angles = vec![(-1.0f32, -0.7f32, std::f32::consts::PI); 6];
         let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
-        let frame =
+        let mut frame =
             AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("valid frame");
+        frame.quality_q = vec![36, 40, 44, 48, 52, 56];
 
         let slices = vec![
             PendingMmcifChainSlice {
@@ -1800,7 +1867,9 @@ mod tests {
                 residues: residues.clone(),
                 frame: frame.clone(),
                 span_start_1based: 1,
-                mean_plddt: 90,
+                is_experimental: true,
+                mean_plddt: None,
+                mean_b_factor: Some(23.0),
             },
             PendingMmcifChainSlice {
                 template_id: "1gla".to_owned(),
@@ -1810,7 +1879,9 @@ mod tests {
                 residues,
                 frame,
                 span_start_1based: 1,
-                mean_plddt: 88,
+                is_experimental: true,
+                mean_plddt: None,
+                mean_b_factor: Some(23.0),
             },
         ];
 

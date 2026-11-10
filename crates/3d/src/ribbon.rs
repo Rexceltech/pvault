@@ -126,8 +126,7 @@ impl RibbonColorMode {
     pub const fn requires_3d_context(self) -> bool {
         matches!(
             self,
-            Self::AiConfidencePlddt
-                | Self::StructuralState3Di
+            Self::StructuralState3Di
                 | Self::SurfaceAggregationPropensity
                 | Self::LocalSuperpositionLddt
                 | Self::ContactEntropy8A
@@ -147,6 +146,7 @@ pub struct RibbonMeshSpec<'a> {
     pub violated_cols: &'a [CentroidPos],
     pub target_aligned_ascii: Option<&'a [u8]>,
     pub plddt_per_res: Option<&'a [f32]>,
+    pub b_factor_per_res: Option<&'a [f32]>,
     pub lddt_per_res: Option<&'a [f32]>,
 }
 
@@ -167,6 +167,7 @@ impl<'a> RibbonMeshSpec<'a> {
             violated_cols: &[],
             target_aligned_ascii: None,
             plddt_per_res: None,
+            b_factor_per_res: None,
             lddt_per_res: None,
         }
     }
@@ -203,6 +204,13 @@ impl<'a> RibbonMeshSpec<'a> {
     #[must_use]
     pub const fn with_plddt_per_res(mut self, plddt_per_res: &'a [f32]) -> Self {
         self.plddt_per_res = Some(plddt_per_res);
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_b_factor_per_res(mut self, b_factor_per_res: &'a [f32]) -> Self {
+        self.b_factor_per_res = Some(b_factor_per_res);
         self
     }
 
@@ -564,13 +572,6 @@ impl PrecomputedChain3dColoring {
                 states_3di: Some(extract_3di_sequence(spec.atoms)),
                 spatial_hotspots: None,
             },
-            RibbonColorMode::AiConfidencePlddt
-                if spec
-                    .plddt_per_res
-                    .is_some_and(|s| s.len() >= spec.atoms.len()) =>
-            {
-                Self::default()
-            }
             RibbonColorMode::LocalSuperpositionLddt
                 if spec
                     .lddt_per_res
@@ -578,8 +579,7 @@ impl PrecomputedChain3dColoring {
             {
                 Self::default()
             }
-            RibbonColorMode::AiConfidencePlddt
-            | RibbonColorMode::SurfaceAggregationPropensity
+            RibbonColorMode::SurfaceAggregationPropensity
             | RibbonColorMode::LocalSuperpositionLddt
             | RibbonColorMode::ContactEntropy8A
             | RibbonColorMode::HotspotQuadrantHse => {
@@ -620,20 +620,6 @@ impl PrecomputedChain3dColoring {
 
     #[inline]
     #[must_use]
-    fn derived_plddt(&self, r: usize, ss: SecondaryStructure) -> Option<f32> {
-        let spot = self.hotspot(r)?;
-        let ss_bonus = match ss {
-            SecondaryStructure::Helix | SecondaryStructure::Sheet => 14.0,
-            SecondaryStructure::Turn => 6.0,
-            SecondaryStructure::Loop => 0.0,
-        };
-        let c8 = f32::from(spot.coord_8a);
-        let c10 = f32::from(spot.coord_10a);
-        Some((42.0 + c8 * 3.8 + c10 * 0.9 + ss_bonus).clamp(25.0, 98.5))
-    }
-
-    #[inline]
-    #[must_use]
     fn derived_lddt(&self, r: usize, ss: SecondaryStructure) -> Option<f32> {
         let spot = self.hotspot(r)?;
         let ss_bonus = match ss {
@@ -658,6 +644,7 @@ struct RibbonStyleContext<'a> {
     valid_target: Option<&'a [u8]>,
     precomputed_3d: Option<&'a PrecomputedChain3dColoring>,
     plddt_per_res: Option<&'a [f32]>,
+    b_factor_per_res: Option<&'a [f32]>,
     lddt_per_res: Option<&'a [f32]>,
 }
 
@@ -697,6 +684,7 @@ impl ResolvedResidueStyle {
                 flags: ResidueTargetFlags::from_bools(is_violated, is_target_gap, is_target_sub),
                 precomputed_3d: ctx.precomputed_3d,
                 plddt_per_res: ctx.plddt_per_res,
+                b_factor_per_res: ctx.b_factor_per_res,
                 lddt_per_res: ctx.lddt_per_res,
             },
         );
@@ -780,6 +768,7 @@ pub fn build_ribbon_mesh(spec: &RibbonMeshSpec<'_>) -> RibbonMesh {
         valid_target: spec.target_aligned_ascii.filter(|t| t.len() == seq.len()),
         precomputed_3d: Some(&precomputed_3d),
         plddt_per_res: spec.plddt_per_res,
+        b_factor_per_res: spec.b_factor_per_res,
         lddt_per_res: spec.lddt_per_res,
     };
     let subdivs = 4usize;
@@ -1037,6 +1026,7 @@ pub fn recolor_ribbon_mesh_in_place(mesh: &mut RibbonMesh, spec: &RibbonMeshSpec
             .filter(|t| t.len() == spec.seq.len()),
         precomputed_3d: Some(&precomputed_3d),
         plddt_per_res: spec.plddt_per_res,
+        b_factor_per_res: spec.b_factor_per_res,
         lddt_per_res: spec.lddt_per_res,
     };
     let mut cached: Option<(u16, u8, u8, [f32; 4])> = None;
@@ -1190,6 +1180,7 @@ struct ResidueColorContext<'a> {
     flags: ResidueTargetFlags,
     precomputed_3d: Option<&'a PrecomputedChain3dColoring>,
     plddt_per_res: Option<&'a [f32]>,
+    b_factor_per_res: Option<&'a [f32]>,
     lddt_per_res: Option<&'a [f32]>,
 }
 
@@ -1236,6 +1227,7 @@ pub fn resolve_residue_color_with_target(
             flags,
             precomputed_3d: None,
             plddt_per_res: None,
+            b_factor_per_res: None,
             lddt_per_res: None,
         },
     )
@@ -1284,7 +1276,7 @@ fn resolve_residue_color_with_context(
         RibbonColorMode::SecondaryStructure => secondary_structure_rgba(ss),
         RibbonColorMode::RainbowNToC => rainbow_n_to_c_rgba(r, seq_len),
         RibbonColorMode::TargetSequenceMatch => [0.12, 0.76, 0.70, 1.0],
-        RibbonColorMode::AiConfidencePlddt => resolve_plddt_color(r, ss, ctx),
+        RibbonColorMode::AiConfidencePlddt => resolve_plddt_color(r, ctx),
         RibbonColorMode::StructuralState3Di => {
             let code = ctx
                 .precomputed_3d
@@ -1340,24 +1332,23 @@ fn resolve_residue_color_with_context(
     }
 }
 
+/// Neutral unannotated slate-gray RGBA (`#94a3b8`) emitted when 3D coordinate quality is absent
+/// (e.g. Solution NMR ensembles, coordinate-only `.pdb` uploads, or zero-occupancy `0.00` residues
+/// on partially unrefined X-ray chains).
+pub const UNANNOTATED_QUALITY_RGBA: [f32; 4] = [0.580, 0.639, 0.722, 1.0];
+
 #[inline]
-fn resolve_plddt_color(
-    r: usize,
-    ss: SecondaryStructure,
-    ctx: &ResidueColorContext<'_>,
-) -> [f32; 4] {
+fn resolve_plddt_color(r: usize, ctx: &ResidueColorContext<'_>) -> [f32; 4] {
     if let Some(val) = ctx.plddt_per_res.and_then(|s| s.get(r)).copied() {
-        return plddt_rgba(val);
+        if val.is_finite() && (0.0..=100.0).contains(&val) {
+            return plddt_rgba(val);
+        }
+        return UNANNOTATED_QUALITY_RGBA;
     }
-    if let Some(val) = ctx.precomputed_3d.and_then(|p| p.derived_plddt(r, ss)) {
-        return plddt_rgba(val);
+    if let Some(b_val) = ctx.b_factor_per_res.and_then(|s| s.get(r)).copied() {
+        return b_factor_rgba(b_val);
     }
-    let fallback = match ss {
-        SecondaryStructure::Helix | SecondaryStructure::Sheet => 88.0,
-        SecondaryStructure::Turn => 76.0,
-        SecondaryStructure::Loop => 62.0,
-    };
-    plddt_rgba(fallback)
+    UNANNOTATED_QUALITY_RGBA
 }
 
 #[inline]
@@ -1428,11 +1419,10 @@ fn resolve_hotspot_quadrant_hse_color(
 #[inline]
 #[must_use]
 pub fn plddt_rgba(plddt: f32) -> [f32; 4] {
-    let score = if plddt.is_finite() {
-        plddt.clamp(0.0, 100.0)
-    } else {
-        50.0
-    };
+    if !plddt.is_finite() {
+        return UNANNOTATED_QUALITY_RGBA;
+    }
+    let score = plddt.clamp(0.0, 100.0);
     if score >= 90.0 {
         [0.0, 0.325, 0.839, 1.0]
     } else if score >= 70.0 {
@@ -1441,6 +1431,57 @@ pub fn plddt_rgba(plddt: f32) -> [f32; 4] {
         [1.0, 0.859, 0.075, 1.0]
     } else {
         [1.0, 0.490, 0.271, 1.0]
+    }
+}
+
+/// Maps crystallographic / cryo-EM isotropic $B$-factors ($B = 8\pi^2 \langle u^2 \rangle$ in $\text{\AA}^2$)
+/// to a continuous 4-segment thermal mobility ramp (lower $B$ = rigid blue, higher $B$ = mobile crimson):
+/// - `<= 0.0` or non-finite: [`UNANNOTATED_QUALITY_RGBA`] (`#94a3b8` neutral slate-gray, never coloring
+///   unrefined/zero-occupancy `0.00` coordinates as rigid blue!)
+/// - `(0.0, 15.0]`: Rigid royal blue (`#0053d6`) $\to$ sky cyan (`#06b6d4`)
+/// - `(15.0, 30.0]`: Sky cyan (`#06b6d4`) $\to$ ordered teal (`#10b981`)
+/// - `(30.0, 50.0]`: Ordered teal (`#10b981`) $\to$ mobile loop amber (`#f59e0b`)
+/// - `(50.0, 80.0+]`: Mobile loop amber (`#f59e0b`) $\to$ disordered crimson-orange (`#ef4444`)
+#[inline]
+#[must_use]
+pub fn b_factor_rgba(b_ang_sq: f32) -> [f32; 4] {
+    if !b_ang_sq.is_finite() || b_ang_sq <= 0.0 {
+        return UNANNOTATED_QUALITY_RGBA;
+    }
+    if b_ang_sq < 15.0 {
+        let t = (b_ang_sq / 15.0).clamp(0.0, 1.0);
+        [
+            0.0 + (0.024 - 0.0) * t,
+            0.325 + (0.714 - 0.325) * t,
+            0.839 + (0.831 - 0.839) * t,
+            1.0,
+        ]
+    } else if b_ang_sq < 30.0 {
+        let t = ((b_ang_sq - 15.0) / 15.0).clamp(0.0, 1.0);
+        [
+            0.024 + (0.063 - 0.024) * t,
+            0.714 + (0.725 - 0.714) * t,
+            0.831 + (0.506 - 0.831) * t,
+            1.0,
+        ]
+    } else if b_ang_sq < 50.0 {
+        let t = ((b_ang_sq - 30.0) / 20.0).clamp(0.0, 1.0);
+        [
+            0.063 + (0.961 - 0.063) * t,
+            0.725 + (0.620 - 0.725) * t,
+            0.506 + (0.043 - 0.506) * t,
+            1.0,
+        ]
+    } else if b_ang_sq < 80.0 {
+        let t = ((b_ang_sq - 50.0) / 30.0).clamp(0.0, 1.0);
+        [
+            0.961 + (0.937 - 0.961) * t,
+            0.620 + (0.267 - 0.620) * t,
+            0.043 + (0.267 - 0.043) * t,
+            1.0,
+        ]
+    } else {
+        [0.937, 0.267, 0.267, 1.0]
     }
 }
 

@@ -53,30 +53,17 @@ impl PrecomputedCluster3d {
         }
     }
 
+    #[inline]
     #[must_use]
-    pub(crate) fn per_residue_plddt_profile(&self) -> Vec<u8> {
-        use pvault_core::types::{RamachandranClass, SecondaryStructure};
-        let mean_plddt = self.resolved_3d.mean_plddt.unwrap_or(85);
-        let base = i16::from(mean_plddt.clamp(1, 100));
-        self.resolved_3d
-            .ensemble
-            .state0
-            .torsions
-            .iter()
-            .map(|t| {
-                let ss_adj: i16 = match t.secondary_structure() {
-                    SecondaryStructure::Helix | SecondaryStructure::Sheet => 4,
-                    SecondaryStructure::Turn => 0,
-                    SecondaryStructure::Loop => -6,
-                };
-                let rama_adj: i16 = match t.ramachandran_class() {
-                    RamachandranClass::General => 2,
-                    RamachandranClass::PreProline | RamachandranClass::Proline => 0,
-                    RamachandranClass::Glycine => -2,
-                };
-                u8::try_from((base + ss_adj + rama_adj).clamp(25, 99)).unwrap_or(mean_plddt)
-            })
-            .collect()
+    pub(crate) fn quality_track(&self) -> pvault_3d::PerResidue3dQuality<'_> {
+        let is_exp = self
+            .resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental);
+        pvault_3d::PerResidue3dQuality::from_quality_q(
+            is_exp,
+            &self.resolved_3d.ensemble.state0.quality_q,
+        )
     }
 
     #[must_use]
@@ -682,7 +669,11 @@ impl<S: VaultStorage> VaultService<S> {
                     states_3di: Some(chain.states_3di),
                     span: Some(chain.span),
                     full_chain_len: Some(chain.full_chain_len),
-                    mean_plddt: Some(chain.mean_plddt),
+                    mean_plddt: chain.mean_plddt,
+                    mean_b_factor: chain.mean_b_factor,
+                    resolution_angstroms: chain
+                        .resolution
+                        .map(pvault_core::types::ExperimentalResolution::angstroms),
                     primary_accession: Some(chain.accession),
                     secondary_accession: chain.secondary_accession,
                     bound_cofactors: chain.bound_cofactors,

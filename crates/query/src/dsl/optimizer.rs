@@ -1069,6 +1069,9 @@ impl AndConjunctionState {
             | Structure3dMetric::HelixPct
             | Structure3dMetric::SheetPct
             | Structure3dMetric::CoilPct => check_f32_domain_bounds(np, 0.0, 100.0),
+            Structure3dMetric::BFactor | Structure3dMetric::MaxBFactor => {
+                check_f32_domain_bounds(np, 0.5, 127.5)
+            }
             Structure3dMetric::Conformations => {
                 if let Some((lo, hi)) = np.positive_bounds_f32(1.0, 65535.0) {
                     let lo_int = lo.ceil();

@@ -19,6 +19,7 @@ use pvault_query::service::{
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 impl SearchArgs {
@@ -60,9 +61,16 @@ fn write_3di_search_results(
             .superposed_rmsd_angstroms
             .map_or_else(|| "-".to_owned(), |r| format!("{r:.2}A"));
         let lddt_str = h.lddt.map_or_else(|| "-".to_owned(), |l| format!("{l:.3}"));
+        let quality_str = if let Some(p) = h.mean_plddt {
+            format!("plddt={p}")
+        } else if let Some(b) = h.mean_b_factor {
+            format!("b_factor={b:.1}A^2")
+        } else {
+            "quality=unannotated".to_owned()
+        };
         writeln!(
             out,
-            "  chain_id={} acc={} tm={:.3} ({}) rmsd={rmsd_str} lddt={lddt_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
+            "  chain_id={} acc={} tm={:.3} ({}) rmsd={rmsd_str} lddt={lddt_str} {quality_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
             h.chain_id,
             h.accession,
             h.tm_score,
@@ -133,9 +141,40 @@ fn run_search_3di(
     min_pct_id_3di: Percentage,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
+    if let Some(p) = args.min_plddt
+        && p > 100
+    {
+        anyhow::bail!("--min-plddt must be in 0..=100, got {p}");
+    }
+    if let Some(max_b) = args.max_b_factor
+        && (!max_b.is_finite() || !(0.5..=127.5).contains(&max_b))
+    {
+        anyhow::bail!("--max-b-factor must be in 0.5..=127.5, got {max_b}");
+    }
     let resolved_query = load_cli_3di_query_or_inline(query)?;
     let group = open_vault_group(&args.vault, explicit_p3d)?;
-    let hits = group.search_3di_by_query_str(&resolved_query, min_pct_id_3di.get(), args.limit)?;
+    let fetch_limit = if args.min_plddt.is_some_and(|p| p > 0) || args.max_b_factor.is_some() {
+        NonZeroU32::new(args.limit.get().saturating_mul(4).clamp(1, 256)).unwrap_or(args.limit)
+    } else {
+        args.limit
+    };
+    let mut hits =
+        group.search_3di_by_query_str(&resolved_query, min_pct_id_3di.get(), fetch_limit)?;
+    if let Some(min_p) = args.min_plddt
+        && min_p > 0
+    {
+        hits.retain(|h| {
+            !pvault_core::types::StructureSource::is_experimental_label(&h.source)
+                && h.mean_plddt.is_some_and(|p| p >= min_p)
+        });
+    }
+    if let Some(max_b) = args.max_b_factor {
+        hits.retain(|h| {
+            pvault_core::types::StructureSource::is_experimental_label(&h.source)
+                && h.mean_b_factor.is_some_and(|b| b <= max_b)
+        });
+    }
+    hits.truncate(args.limit.get() as usize);
 
     write_3di_search_results(args, &hits, out)
 }
@@ -463,9 +502,16 @@ fn cmd_measure_3d_constellation_batch(
         batch.dto.matched_seq_count
     );
     for hit in &batch.dto.hits {
+        let quality_str = if let Some(p) = hit.mean_plddt {
+            format!("plddt={p}")
+        } else if let Some(b) = hit.mean_b_factor {
+            format!("b_factor={b:.1}A^2")
+        } else {
+            "quality=unannotated".to_owned()
+        };
         println!(
-            "  seq_id={} chain_id={} acc={} len={} plddt={}",
-            hit.seq_id, hit.chain_id, hit.accession, hit.seq_len, hit.mean_plddt
+            "  seq_id={} chain_id={} acc={} len={} {quality_str}",
+            hit.seq_id, hit.chain_id, hit.accession, hit.seq_len
         );
         for m in &hit.constellation_matches {
             println!(

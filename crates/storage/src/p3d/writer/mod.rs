@@ -20,18 +20,19 @@ use bytes::Bytes;
 use pvault_3d::nerf::AnchoredTorsionFrame;
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::column_stats::{
-    ColumnCdf256, P3dColumnStats, quantize_resolution_bin, quantize_seq_len_bin,
+    ColumnCdf256, P3dColumnStats, p3d_joint_quality_histogram_bins, quantize_resolution_bin,
+    quantize_seq_len_bin,
 };
 use pvault_core::packed::pack_3di_5bit;
 use pvault_core::search::extract_open_syncmers_packed_3di_5bit;
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, CofactorCode, DatasetProvenance,
     ExperimentalResolution, LicenseKind, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
-    PV3D_COFACTOR_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, RamachandranClass,
-    RawCofactorSubArenaHeader, RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats,
-    RawProvenanceBlock, RawSectionDescriptor, RawSoaStructure3dHeader, Residue, ResidueSpan,
-    STATE3DI_CHECKPOINT_STRIDE, SecondaryStructure, SectionKind, SeqHash64, ShardId, SidecarHeader,
-    SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
+    PV3D_COFACTOR_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, RawCofactorSubArenaHeader,
+    RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats, RawProvenanceBlock,
+    RawSectionDescriptor, RawSoaStructure3dHeader, Residue, ResidueSpan,
+    STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, ShardId, SidecarHeader, SidecarKind,
+    State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
     aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
 };
 use rayon::prelude::*;
@@ -64,7 +65,7 @@ struct AssembledP3dSections {
 pub struct PreEncodedConformationFrame {
     pub condition_dict_id: u16,
     pub source: StructureSource,
-    pub mean_plddt: u8,
+    pub mean_quality_q: u8,
     pub bytes: Bytes,
 }
 
@@ -176,8 +177,8 @@ pub struct P3dChainCommon {
     pub resolution: Option<ExperimentalResolution>,
     pub source: StructureSource,
     pub license: LicenseKind,
-    pub mean_plddt: u8,
-    pub min_plddt_q: u8,
+    pub col0_quality_q: u8,
+    pub col1_worst_quality_q: u8,
     pub helix_pct_q: u8,
     pub sheet_pct_q: u8,
     pub coil_pct_q: u8,
@@ -260,6 +261,8 @@ pub struct StructureVaultWriter {
 
 struct P3dColumnStatsAccumulator {
     u8_col: [[u64; 256]; Structure3dColumnId::COUNT],
+    mean_bfactor: [u64; 256],
+    max_bfactor: [u64; 256],
     resolution: [u64; 256],
     conf_count: [u64; 256],
     chain_len: [u64; 256],
@@ -269,6 +272,8 @@ impl P3dColumnStatsAccumulator {
     fn new_boxed() -> Box<Self> {
         Box::new(Self {
             u8_col: [[0u64; 256]; Structure3dColumnId::COUNT],
+            mean_bfactor: [0u64; 256],
+            max_bfactor: [0u64; 256],
             resolution: [0u64; 256],
             conf_count: [0u64; 256],
             chain_len: [0u64; 256],
@@ -277,8 +282,15 @@ impl P3dColumnStatsAccumulator {
 
     #[inline]
     fn record_chain(&mut self, chain: &StagedP3dChain, res_hundredths: u16, conf_count: u16) {
-        self.u8_col[Structure3dColumnId::MeanPlddt.as_usize()][chain.mean_plddt as usize] += 1;
-        self.u8_col[Structure3dColumnId::MinPlddt.as_usize()][chain.min_plddt_q as usize] += 1;
+        let (mp, mnp, mb, mxb) = p3d_joint_quality_histogram_bins(
+            chain.source.is_experimental(),
+            chain.col0_quality_q,
+            chain.col1_worst_quality_q,
+        );
+        self.u8_col[Structure3dColumnId::MeanPlddt.as_usize()][usize::from(mp)] += 1;
+        self.u8_col[Structure3dColumnId::MinPlddt.as_usize()][usize::from(mnp)] += 1;
+        self.mean_bfactor[usize::from(mb)] += 1;
+        self.max_bfactor[usize::from(mxb)] += 1;
         self.u8_col[Structure3dColumnId::SourceKind.as_usize()][chain.source.as_u8() as usize] += 1;
         self.u8_col[Structure3dColumnId::HelixPct.as_usize()][chain.helix_pct_q as usize] += 1;
         self.u8_col[Structure3dColumnId::SheetPct.as_usize()][chain.sheet_pct_q as usize] += 1;
@@ -295,6 +307,8 @@ impl P3dColumnStatsAccumulator {
         for col_idx in 0..Structure3dColumnId::COUNT {
             stats.u8_col_cdf[col_idx] = ColumnCdf256::from_u64_histogram(&self.u8_col[col_idx]);
         }
+        stats.mean_bfactor_cdf = ColumnCdf256::from_u64_histogram(&self.mean_bfactor);
+        stats.max_bfactor_cdf = ColumnCdf256::from_u64_histogram(&self.max_bfactor);
         stats.resolution_cdf = ColumnCdf256::from_u64_histogram(&self.resolution);
         stats.conf_count_cdf = ColumnCdf256::from_u64_histogram(&self.conf_count);
         stats.chain_len_cdf = ColumnCdf256::from_u64_histogram(&self.chain_len);
@@ -323,10 +337,10 @@ impl Soa3dArenaBuilder {
             .record_chain(chain, res_hundredths, conf_count);
         self.buf
             [self.u8_col_offsets[Structure3dColumnId::MeanPlddt.as_usize()] as usize + chain_idx] =
-            chain.mean_plddt;
+            chain.col0_quality_q;
         self.buf
             [self.u8_col_offsets[Structure3dColumnId::MinPlddt.as_usize()] as usize + chain_idx] =
-            chain.min_plddt_q;
+            chain.col1_worst_quality_q;
         self.buf[self.u8_col_offsets[Structure3dColumnId::SourceKind.as_usize()] as usize
             + chain_idx] = chain.source.as_u8();
         self.buf
@@ -394,7 +408,7 @@ impl ConformationAppendCtx<'_> {
                     parent_conf_id: u32::MAX,
                     condition_dict_id: 0,
                     source_kind: chain.source.as_u8(),
-                    mean_plddt: chain.mean_plddt,
+                    mean_quality_q: chain.col0_quality_q,
                     frame_shard_id: ShardId::MONOLITHIC.get(),
                     frame_byte_len: state0_len_lo,
                     frame_offset: pack_offset,
@@ -435,10 +449,10 @@ impl ConformationAppendCtx<'_> {
                         } else {
                             conf.source.as_u8()
                         },
-                        mean_plddt: if c_idx == 0 {
-                            chain.mean_plddt
+                        mean_quality_q: if c_idx == 0 {
+                            chain.col0_quality_q
                         } else {
-                            conf.mean_plddt
+                            conf.mean_quality_q
                         },
                         frame_shard_id: ShardId::MONOLITHIC.get(),
                         frame_byte_len: len_lo,
@@ -474,7 +488,7 @@ impl ConformationAppendCtx<'_> {
             parent_conf_id: u32::MAX,
             condition_dict_id: 0,
             source_kind: chain.source.as_u8(),
-            mean_plddt: chain.mean_plddt,
+            mean_quality_q: chain.col0_quality_q,
             frame_shard_id: ShardId::MONOLITHIC.get(),
             frame_byte_len: state0_len_lo,
             frame_offset: state0_offset,
@@ -492,7 +506,7 @@ impl ConformationAppendCtx<'_> {
                 parent_conf_id: first_conf_id,
                 condition_dict_id: var.condition_dict_id,
                 source_kind: var.source.as_u8(),
-                mean_plddt: var.mean_plddt,
+                mean_quality_q: var.mean_quality_q,
                 frame_shard_id: ShardId::MONOLITHIC.get(),
                 frame_byte_len: var_len_lo,
                 frame_offset: var_offset,
@@ -680,27 +694,6 @@ impl StructureVaultWriter {
             (s_pct * 2.0).round().clamp(0.0, 200.0) as u8,
             (c_pct * 2.0).round().clamp(0.0, 200.0) as u8,
         );
-        let base_plddt = i16::from(chain.mean_plddt.clamp(1, 100));
-        let min_plddt_q = chain
-            .state0_frame
-            .torsions
-            .iter()
-            .map(|t| {
-                let ss_adj: i16 = match t.secondary_structure() {
-                    SecondaryStructure::Helix | SecondaryStructure::Sheet => 4,
-                    SecondaryStructure::Turn => 0,
-                    SecondaryStructure::Loop => -6,
-                };
-                let rama_adj: i16 = match t.ramachandran_class() {
-                    RamachandranClass::General => 2,
-                    RamachandranClass::PreProline | RamachandranClass::Proline => 0,
-                    RamachandranClass::Glycine => -2,
-                };
-                u8::try_from((base_plddt + ss_adj + rama_adj).clamp(25, 99))
-                    .unwrap_or(chain.mean_plddt)
-            })
-            .min()
-            .unwrap_or(chain.mean_plddt);
 
         let num_conformations = 1 + (chain.variants.len() as u64);
         let state0 = if chain.variants.is_empty() {
@@ -723,8 +716,8 @@ impl StructureVaultWriter {
                 resolution: chain.resolution,
                 source: chain.source,
                 license,
-                mean_plddt: chain.mean_plddt,
-                min_plddt_q,
+                col0_quality_q: chain.col0_quality_q,
+                col1_worst_quality_q: chain.col1_worst_quality_q,
                 helix_pct_q,
                 sheet_pct_q,
                 coil_pct_q,
@@ -1501,7 +1494,8 @@ mod tests {
                     span,
                     resolution: None,
                     source: StructureSource::AfdbSwissProt,
-                    mean_plddt: 92,
+                    col0_quality_q: 92,
+                    col1_worst_quality_q: 85,
                     residues: residues.clone(),
                     states_3di: states_3di.clone(),
                     state0_frame: state0_frame.clone(),
@@ -1628,7 +1622,8 @@ mod tests {
                     span,
                     resolution: None,
                     source: StructureSource::WwPdb,
-                    mean_plddt: 95,
+                    col0_quality_q: 40,
+                    col1_worst_quality_q: 50,
                     residues: residues.clone(),
                     states_3di: states_3di.clone(),
                     state0_frame: state0_frame.clone(),
@@ -1714,12 +1709,13 @@ mod tests {
                     delta,
                     condition_dict_id: 1,
                     source: StructureSource::WwPdb,
-                    mean_plddt: 91,
+                    mean_quality_q: 42,
                 }]
             } else {
                 Vec::new()
             };
 
+            let is_exp = idx % 2 == 0;
             writer
                 .add_chain(P3dChainInput {
                     accession: format!("CHN_{idx:04}"),
@@ -1728,12 +1724,13 @@ mod tests {
                     tax_id: TaxId::new(9606),
                     span,
                     resolution: None,
-                    source: if idx % 2 == 0 {
+                    source: if is_exp {
                         StructureSource::WwPdb
                     } else {
                         StructureSource::AfdbSwissProt
                     },
-                    mean_plddt: 90,
+                    col0_quality_q: if is_exp { 40 } else { 90 },
+                    col1_worst_quality_q: if is_exp { 55 } else { 82 },
                     residues,
                     states_3di,
                     state0_frame,

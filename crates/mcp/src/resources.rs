@@ -107,7 +107,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://schema/where-dsl",
                 "name": "4-Tier WHERE DSL Field, Unit & Operator Reference",
                 "mimeType": "application/json",
-                "description": "Complete 42-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
+                "description": "Complete 64-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
             },
             {
                 "uri": "pvault://schema/prosite-and-3di",
@@ -429,7 +429,7 @@ fn read_motif_lookup_resource(lookup_q: &str) -> Value {
 
 fn read_where_dsl_overview() -> Value {
     json!({
-        "total_fields": 42,
+        "total_fields": 64,
         "boolean_combinators": ["AND", "OR", "NOT", "!", "( ... )", "clusters_of(<expr>)"],
         "operators": {
             "numeric": ["=", "!=", "<", "<=", ">", ">=", "IN a..b", "BETWEEN a AND b"],
@@ -465,7 +465,7 @@ fn read_where_dsl_overview() -> Value {
             "tier3b": {
                 "uri": "pvault://schema/where-dsl/tier3b",
                 "cost": "Companion .p3d structure, DSSP, 3Di, hinge & triad",
-                "fields": ["plddt", "min_plddt", "resolution", "source", "license", "cofactor", "conformations", "helix_pct", "sheet_pct", "coil_pct", "motif_3di", "hinge_residues", "hinge_rmsd", "triad"]
+                "fields": ["plddt", "min_plddt", "b_factor", "max_b_factor", "resolution", "source", "license", "cofactor", "conformations", "helix_pct", "sheet_pct", "coil_pct", "motif_3di", "hinge_residues", "hinge_rmsd", "triad"]
             }
         }
     })
@@ -541,7 +541,8 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
             "tier": tier.as_str(),
             "label": tier.label(),
             "fields": [
-                { "name": "plddt / min_plddt", "scale": "0.0..100.0", "desc": "Mean or minimum residue pLDDT confidence", "example": "plddt >= 85.0 AND min_plddt >= 70.0" },
+                { "name": "plddt / min_plddt", "scale": "0.0..100.0 (predicted only)", "desc": "Mean or minimum residue pLDDT confidence on predicted models", "example": "plddt >= 85.0 AND min_plddt >= 70.0" },
+                { "name": "b_factor / max_b_factor", "scale": "0.5..127.5 A^2 (experimental only)", "desc": "Mean or maximum residue crystallographic/cryo-EM Debye-Waller B-factor (lower = more ordered)", "example": "b_factor <= 25.0 AND max_b_factor <= 45.0" },
                 { "name": "resolution", "scale": "Angstroms", "desc": "Experimental crystallographic/cryo-EM resolution", "example": "resolution <= 2.0" },
                 { "name": "source / license", "scale": "enum", "desc": "source = 'pdb'|'afdb', license = 'cc_by'|'pd'", "example": "source = 'pdb'" },
                 { "name": "cofactor", "scale": "PDB het_id", "desc": "Bound ligand/metal code (ZN, MG, MN, FE, SF4, HEM, ATP, NAD, FAD, PLP)", "example": "cofactor = 'ZN'" },

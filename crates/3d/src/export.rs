@@ -2,8 +2,105 @@
 //! (`pvault_3d::export`).
 
 use crate::nerf::AnchoredTorsionFrame;
-use pvault_core::types::{DatasetProvenance, Residue};
+use pvault_core::types::{DatasetProvenance, Residue, dequantize_experimental_bfactor_half};
 use std::fmt::Write as _;
+
+/// Modality-pure per-residue temperature-factor / confidence track for `.pdb` and `.cif` exports
+/// (`RM-120`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub enum ExportTempFactorTrack<'a> {
+    /// Unannotated structure (e.g. Solution NMR ensemble or coordinate-only model) — emits `0.00`.
+    #[default]
+    Unannotated,
+    /// Predicted structure (`AlphaFold`, `ESMFold`, `ModelArchive`) — emits per-residue `pLDDT` (`0.00..=100.00`).
+    PredictedPlddt {
+        per_residue: &'a [u8],
+        fallback_mean: Option<u8>,
+    },
+    /// Experimental structure (`wwPDB` X-ray / Cryo-EM) — emits per-residue $B$-factor in $\text{\AA}^2$
+    /// (`0.5 * f32::from(q)` when `q >= 1`, or `0.00` when `q == 0` zero-occupancy/unrefined).
+    ExperimentalHalfBFactor {
+        per_residue: &'a [u8],
+        fallback_mean_ang_sq: Option<f32>,
+    },
+    /// Explicit pre-decoded `f32` temperature-factor / confidence values (e.g. from WASM UI scene).
+    ExplicitValues(&'a [f32]),
+}
+
+impl<'a> ExportTempFactorTrack<'a> {
+    /// Constructs a modality-pure export track directly from an [`AnchoredTorsionFrame`] and
+    /// optional chain-level summary scalars.
+    #[inline]
+    #[must_use]
+    pub fn from_frame_and_scalars(
+        frame: &'a AnchoredTorsionFrame,
+        is_experimental: bool,
+        mean_plddt: Option<u8>,
+        mean_b_factor: Option<f32>,
+    ) -> Self {
+        if is_experimental {
+            if frame.quality_q.is_empty() && mean_b_factor.is_none() {
+                Self::Unannotated
+            } else {
+                Self::ExperimentalHalfBFactor {
+                    per_residue: &frame.quality_q,
+                    fallback_mean_ang_sq: mean_b_factor,
+                }
+            }
+        } else if frame.quality_q.is_empty() && mean_plddt.is_none() {
+            Self::Unannotated
+        } else {
+            Self::PredictedPlddt {
+                per_residue: &frame.quality_q,
+                fallback_mean: mean_plddt,
+            }
+        }
+    }
+
+    /// Evaluates the exported temperature factor / `pLDDT` value at 0-based residue index `idx`.
+    #[inline]
+    #[must_use]
+    pub fn value_at(self, idx: usize) -> f32 {
+        match self {
+            Self::Unannotated => 0.0,
+            Self::PredictedPlddt {
+                per_residue,
+                fallback_mean,
+            } => {
+                if per_residue.is_empty() {
+                    fallback_mean.filter(|&m| m <= 100).map_or(0.0, f32::from)
+                } else {
+                    per_residue
+                        .get(idx)
+                        .copied()
+                        .filter(|&q| q <= 100)
+                        .map_or(0.0, f32::from)
+                }
+            }
+            Self::ExperimentalHalfBFactor {
+                per_residue,
+                fallback_mean_ang_sq,
+            } => {
+                if per_residue.is_empty() {
+                    fallback_mean_ang_sq
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0)
+                } else {
+                    per_residue
+                        .get(idx)
+                        .copied()
+                        .and_then(dequantize_experimental_bfactor_half)
+                        .unwrap_or(0.0)
+                }
+            }
+            Self::ExplicitValues(vals) => vals
+                .get(idx)
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0),
+        }
+    }
+}
 
 /// Converts a [`Residue`] back to its canonical 3-letter PDB residue name.
 #[inline]
@@ -48,7 +145,7 @@ pub struct PdbExportSpec<'a> {
     pub residues: &'a [Residue],
     pub frame: &'a AnchoredTorsionFrame,
     pub span_start_1based: u16,
-    pub mean_plddt: u8,
+    pub temp_factors: ExportTempFactorTrack<'a>,
     pub provenance: Option<&'a DatasetProvenance>,
 }
 
@@ -92,11 +189,11 @@ pub fn format_pdb_with_provenance(spec: &PdbExportSpec<'_>) -> anyhow::Result<St
     }
 
     let mut serial: u32 = 1;
-    let b_val = f32::from(spec.mean_plddt);
     let base_seq = i32::from(spec.span_start_1based.max(1));
 
     for (idx, (&res, bb)) in spec.residues.iter().zip(atoms.iter()).enumerate() {
         let res_name = residue_to_three_letter(res);
+        let b_val = spec.temp_factors.value_at(idx);
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_possible_wrap,
@@ -143,7 +240,7 @@ pub struct MmcifTemplateExportSpec<'a> {
     pub residues: &'a [Residue],
     pub frame: &'a AnchoredTorsionFrame,
     pub span_start_1based: u16,
-    pub mean_plddt: u8,
+    pub temp_factors: ExportTempFactorTrack<'a>,
 }
 
 /// Cohesive specification for a single chain slice inside a multi-chain `mmCIF` template (`INV-CF-QUATERNARY-EXP-5`).
@@ -155,7 +252,7 @@ pub struct MmcifChainSliceSpec<'a> {
     pub residues: &'a [Residue],
     pub frame: &'a AnchoredTorsionFrame,
     pub span_start_1based: u16,
-    pub mean_plddt: u8,
+    pub temp_factors: ExportTempFactorTrack<'a>,
 }
 
 /// Formats reconstructed Cartesian `(N, CA, C, O, CB)` coordinates into a standards-compliant
@@ -168,7 +265,7 @@ pub fn format_mmcif_template(spec: &MmcifTemplateExportSpec<'_>) -> anyhow::Resu
         residues: spec.residues,
         frame: spec.frame,
         span_start_1based: spec.span_start_1based,
-        mean_plddt: spec.mean_plddt,
+        temp_factors: spec.temp_factors,
     }];
     format_multichain_mmcif_template(spec.template_id, &single)
 }
@@ -198,11 +295,11 @@ pub fn format_multichain_mmcif_template(
         } else {
             chain.chain_id.trim()
         };
-        let b_val = f32::from(chain.mean_plddt);
         let base_auth_seq = u32::from(chain.span_start_1based.max(1));
 
         for (idx, (&res, bb)) in chain.residues.iter().zip(atoms.iter()).enumerate() {
             let comp = residue_to_three_letter(res);
+            let b_val = chain.temp_factors.value_at(idx);
             let label_seq = idx + 1;
             #[expect(clippy::cast_possible_truncation, reason = "Residue index fits in u32")]
             let auth_seq = base_auth_seq + (idx as u32);
@@ -282,7 +379,7 @@ fn write_mmcif_template_preamble(
 
 #[cfg(test)]
 mod tests {
-    use super::{MmcifChainSliceSpec, format_multichain_mmcif_template};
+    use super::{ExportTempFactorTrack, MmcifChainSliceSpec, format_multichain_mmcif_template};
     use crate::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
     use pvault_core::types::Residue;
 
@@ -298,6 +395,8 @@ mod tests {
         let res_b = [Residue::V, Residue::L];
         let frame_a = sample_frame(&res_a);
         let frame_b = sample_frame(&res_b);
+        let plddt_a = [95u8, 84, 71];
+        let bfac_b = [0u8, 41]; // 0.00 (unrefined) and 20.50 A^2
 
         let cif = format_multichain_mmcif_template(
             "1abc",
@@ -309,7 +408,10 @@ mod tests {
                     residues: &res_a,
                     frame: &frame_a,
                     span_start_1based: 1,
-                    mean_plddt: 95,
+                    temp_factors: ExportTempFactorTrack::PredictedPlddt {
+                        per_residue: &plddt_a,
+                        fallback_mean: Some(83),
+                    },
                 },
                 MmcifChainSliceSpec {
                     chain_id: "B",
@@ -318,7 +420,10 @@ mod tests {
                     residues: &res_b,
                     frame: &frame_b,
                     span_start_1based: 10,
-                    mean_plddt: 92,
+                    temp_factors: ExportTempFactorTrack::ExperimentalHalfBFactor {
+                        per_residue: &bfac_b,
+                        fallback_mean_ang_sq: Some(20.5),
+                    },
                 },
             ],
         )
@@ -327,7 +432,11 @@ mod tests {
         assert!(cif.contains("data_1abc\n"));
         assert!(cif.contains("1 1 MET\n1 2 ALA\n1 3 GLY\n2 1 VAL\n2 2 LEU\n"));
         assert!(cif.contains("ATOM 1 N N . MET A 1 1 ?"));
+        assert!(cif.contains("95.00 1 MET A N 1"));
+        assert!(cif.contains("84.00 2 ALA A N 1"));
+        assert!(cif.contains("71.00 3 GLY A N 1"));
         assert!(cif.contains("ATOM 15 N N . VAL B 2 1 ?"));
-        assert!(cif.contains("92.00 10 VAL B N 1"));
+        assert!(cif.contains("0.00 10 VAL B N 1"));
+        assert!(cif.contains("20.50 11 LEU B N 1"));
     }
 }

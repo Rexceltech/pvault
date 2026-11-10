@@ -662,9 +662,11 @@ pub enum CanonicalFilterField {
     CTermGravy = 39,
     NTermCharge = 40,
     CTermCharge = 41,
-    // Tier 3B: .p3d 3D Structure & Kinematics (14 fields)
+    // Tier 3B: .p3d 3D Structure & Kinematics (16 fields)
     Plddt = 42,
     MinPlddt = 43,
+    BFactor = 63,
+    MaxBFactor = 64,
     Resolution = 44,
     Source = 45,
     License = 46,
@@ -682,8 +684,8 @@ pub enum CanonicalFilterField {
 const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
 
 impl CanonicalFilterField {
-    /// Complete ordered list of all 62 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
-    pub const ALL: &'static [Self; 62] = &[
+    /// Complete ordered list of all 64 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 64] = &[
         Self::TaxId,
         Self::Clade,
         Self::Species,
@@ -734,6 +736,8 @@ impl CanonicalFilterField {
         Self::CTermCharge,
         Self::Plddt,
         Self::MinPlddt,
+        Self::BFactor,
+        Self::MaxBFactor,
         Self::Resolution,
         Self::Source,
         Self::License,
@@ -803,6 +807,8 @@ impl CanonicalFilterField {
             Self::CTermCharge => "c_term_charge",
             Self::Plddt => "plddt",
             Self::MinPlddt => "min_plddt",
+            Self::BFactor => "b_factor",
+            Self::MaxBFactor => "max_b_factor",
             Self::Resolution => "resolution",
             Self::Source => "source",
             Self::License => "license",
@@ -870,6 +876,8 @@ impl CanonicalFilterField {
             | Self::CTermCharge => EvalCostTier::Tier3ABiophysics1D,
             Self::Plddt
             | Self::MinPlddt
+            | Self::BFactor
+            | Self::MaxBFactor
             | Self::Resolution
             | Self::Source
             | Self::License
@@ -941,6 +949,8 @@ impl CanonicalFilterField {
             "c_term_charge" => Some(Self::CTermCharge),
             "plddt" => Some(Self::Plddt),
             "min_plddt" => Some(Self::MinPlddt),
+            "b_factor" => Some(Self::BFactor),
+            "max_b_factor" => Some(Self::MaxBFactor),
             "resolution" => Some(Self::Resolution),
             "source" => Some(Self::Source),
             "license" => Some(Self::License),
@@ -1784,11 +1794,11 @@ impl StringMatchPredicate {
     }
 }
 
-/// Closed 9-variant `.p3d` numeric structural metric (`Option<Structure3dMetric>` is 1 byte via niche optimization).
+/// Closed 11-variant `.p3d` numeric structural metric (`Option<Structure3dMetric>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Structure3dMetric {
-    /// State 0 mean pLDDT confidence score (`0..=100`).
+    /// State 0 predicted mean `pLDDT` confidence score (`0..=100`, predicted structures only).
     Plddt = 1,
     /// Experimental structure resolution in Ångströms (`> 0.0`, e.g. `2.0`).
     Resolution = 2,
@@ -1804,8 +1814,12 @@ pub enum Structure3dMetric {
     HingeResidues = 7,
     /// Reconstructed 3D backbone RMSD in Ångströms between State 0 and State 1 (`0.0` if `conf_count < 2`).
     HingeRmsd = 8,
-    /// State 0 minimum per-residue pLDDT confidence score (`0..=100`, `INV-P3-SOA-3D`).
+    /// State 0 predicted minimum per-residue `pLDDT` confidence score (`0..=100`, predicted structures only).
     MinPlddt = 9,
+    /// State 0 experimental mean Debye-Waller $B$-factor in $\text{\AA}^2$ (`0.5..=127.5`, experimental X-ray/cryo-EM only).
+    BFactor = 10,
+    /// State 0 experimental maximum per-residue Debye-Waller $B$-factor in $\text{\AA}^2$ (`0.5..=127.5`, experimental X-ray/cryo-EM only).
+    MaxBFactor = 11,
 }
 
 impl Structure3dMetric {
@@ -1816,6 +1830,8 @@ impl Structure3dMetric {
         match self {
             Self::Plddt
             | Self::MinPlddt
+            | Self::BFactor
+            | Self::MaxBFactor
             | Self::Resolution
             | Self::Conformations
             | Self::HelixPct

@@ -239,7 +239,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             residues: &resolved.residues,
             frame: &frame,
             span_start_1based: resolved.span.start.0.saturating_add(1),
-            mean_plddt: resolved.mean_plddt,
+            temp_factors: resolved.export_temp_factors(&frame),
             provenance: Some(&chain_prov),
         })
     }

@@ -279,8 +279,10 @@ fn verify_search_homologs_3di_where_and_ranked_exports(
         human_3di["top_hits"][0]["accession"].as_str(),
         Some("SEQ_0_0/1-40")
     );
+    assert_eq!(human_3di["top_hits"][0]["mean_plddt"].as_u64(), Some(92));
+    assert!(human_3di["top_hits"][0].get("mean_b_factor").is_none());
 
-    // 3. 3Di search with where = "tax_id = 562" filters top_hits to only SEQ_1_1/1-40
+    // 3. 3Di search with where = "tax_id = 562" filters top_hits to only SEQ_1_1/1-40 (experimental WwPdb -> mean_plddt elided)
     let ecoli_3di = server.call_tool(
         "pvault_search_homologs",
         &json!({
@@ -295,7 +297,23 @@ fn verify_search_homologs_3di_where_and_ranked_exports(
         ecoli_3di["top_hits"][0]["accession"].as_str(),
         Some("SEQ_1_1/1-40")
     );
+    assert!(ecoli_3di["top_hits"][0].get("mean_plddt").is_none());
+    assert_eq!(
+        ecoli_3di["top_hits"][0]["mean_b_factor"].as_f64(),
+        Some(19.0)
+    );
+    let res_a = ecoli_3di["top_hits"][0]["resolution_angstroms"]
+        .as_f64()
+        .unwrap();
+    assert!((res_a - 1.8).abs() < 1e-4, "expected 1.8, got {res_a}");
 
+    verify_search_homologs_ranked_exports(server, tmp_dir)
+}
+
+fn verify_search_homologs_ranked_exports(
+    server: &mut McpServer<LocalMmapStorage>,
+    tmp_dir: &std::path::Path,
+) -> anyhow::Result<()> {
     // 4. Ranked homolog_align exports (.tsv, .jsonl, .fasta) preserve alignment metrics and full sequences
     let hom_tsv = tmp_dir.join("homolog_ranked.tsv");
     let hom_exp = server.call_tool(
@@ -424,30 +442,40 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
             span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(u16::try_from(len)?).unwrap()),
             resolution: None,
             source: StructureSource::AfdbSwissProt,
-            mean_plddt: 92,
+            col0_quality_q: 92,
+            col1_worst_quality_q: 88,
             states_3di: states_3di.clone(),
             state0_frame: frame0.clone(),
             variants: vec![P3dVariantInput {
                 delta: delta1,
                 condition_dict_id: 1,
                 source: StructureSource::AfdbSwissProt,
-                mean_plddt: 90,
+                mean_quality_q: 90,
             }],
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
         })?;
+        let seq1_res = reader.decode_sequence(SeqId::new(17).unwrap())?;
+        let len1 = seq1_res.len();
+        let angles_s1: Vec<(f32, f32, f32)> = (0..len1)
+            .map(|_| (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI))
+            .collect();
+        let atoms_s1 = synthesize_ideal_backbone(&seq1_res, &angles_s1);
+        let frame_s1 = AnchoredTorsionFrame::from_cartesian(&seq1_res, &atoms_s1, None)?;
+        let states_3di_s1 = extract_3di_sequence(&atoms_s1);
         p3d_writer.add_chain(P3dChainInput {
             accession: "SEQ_1_1/1-40".to_owned(),
             secondary_accession: None,
             description: "Sample protein 1".to_owned(),
             tax_id: TaxId::new(562),
-            residues: seq0_res,
-            span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(u16::try_from(len)?).unwrap()),
-            resolution: None,
-            source: StructureSource::AfdbSwissProt,
-            mean_plddt: 89,
-            states_3di,
-            state0_frame: frame0,
+            residues: seq1_res,
+            span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(u16::try_from(len1)?).unwrap()),
+            resolution: pvault_core::types::ExperimentalResolution::from_hundredths(180),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 38,
+            col1_worst_quality_q: 44,
+            states_3di: states_3di_s1,
+            state0_frame: frame_s1,
             variants: Vec::new(),
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
@@ -1125,7 +1153,8 @@ fn build_wave3_mcp_kinb2_server(
         span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(289).unwrap()),
         resolution: None,
         source: StructureSource::AfdbSwissProt,
-        mean_plddt: 91,
+        col0_quality_q: 91,
+        col1_worst_quality_q: 86,
         states_3di: extract_3di_sequence(&atoms0),
         state0_frame: frame0,
         variants: Vec::new(),

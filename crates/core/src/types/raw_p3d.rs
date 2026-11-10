@@ -594,18 +594,90 @@ pub const fn expected_legacy_soa_structure3d_byte_len(num_chains: usize) -> usiz
         + (2 * u16_col_bytes)
 }
 
+/// Sentinel byte stored in Section 2 `RawConformationEntry::mean_quality_q` and Section 4
+/// `MeanPlddt` / `MinPlddt` columns for coordinate-only predicted inputs lacking `pLDDT` scores
+/// (`INV-P3D-PER-RESIDUE-CONFIDENCE`).
+pub const UNANNOTATED_PLDDT_SENTINEL: u8 = 255;
+
+/// Pre-RM-120 `RawP3dColumnStats` Section 4 trailing byte length (`81 * 64 = 5,184 B`), accepted
+/// by bounded Section 4 tail validation (`column_stats = None`) so pre-rebuild `.p3d` vaults fall
+/// back cleanly to modality-pure `stratified_block64_ranges` sampling while arbitrary truncated
+/// byte counts fail closed.
+pub const LEGACY_RAW_P3D_COLUMN_STATS_BYTES: usize = 5_184;
+
+/// Quantizes a positive experimental Debye-Waller $B$-factor ($\text{\AA}^2$) in `0.5 Å²` steps
+/// onto `1..=255` (`0.5..=127.5 Å²`), reserving `0` strictly for unannotated / zero-occupancy /
+/// Solution NMR coordinates (`INV-P3D-PER-RESIDUE-CONFIDENCE`).
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "(ang_sq * 2.0).round() is clamped onto finite 1.0..=255.0 before u8 cast"
+)]
+pub fn quantize_experimental_bfactor_half(ang_sq: f32) -> u8 {
+    if !ang_sq.is_finite() || ang_sq <= 0.0 {
+        return 0;
+    }
+    (ang_sq * 2.0).round().clamp(1.0, 255.0) as u8
+}
+
+/// Dequantizes an experimental `0.5 Å²` half-step $B$-factor byte (`1..=255`) into $\text{\AA}^2$,
+/// returning `None` when `half_steps == 0` (unannotated / Solution NMR).
+#[inline]
+#[must_use]
+pub fn dequantize_experimental_bfactor_half(half_steps: u8) -> Option<f32> {
+    if half_steps == 0 {
+        None
+    } else {
+        Some(f32::from(half_steps) * 0.5)
+    }
+}
+
+/// Decodes a predicted `pLDDT` byte (`0..=100`), returning `None` for `UNANNOTATED_PLDDT_SENTINEL` (`> 100`).
+#[inline]
+#[must_use]
+pub const fn decode_predicted_plddt_q(raw_q: u8) -> Option<u8> {
+    if raw_q <= 100 { Some(raw_q) } else { None }
+}
+
+/// Canonical modality-pure scalar quality decoder mapping `(source, raw_col0_q)` onto
+/// `(mean_plddt: Option<u8>, mean_b_factor: Option<f32>)`.
+#[inline]
+#[must_use]
+pub fn decode_modality_scalar_quality(
+    source: StructureSource,
+    raw_col0_q: u8,
+) -> (Option<u8>, Option<f32>) {
+    if source.is_experimental() {
+        (None, dequantize_experimental_bfactor_half(raw_col0_q))
+    } else {
+        (decode_predicted_plddt_q(raw_col0_q), None)
+    }
+}
+
+/// Returns `true` iff `tail_len` is a valid `.p3d` Section 4 trailing stats byte length
+/// (`0`, pre-RM-120 `5,184 B`, or current `6,208 B`).
+#[inline]
+#[must_use]
+pub const fn is_valid_soa_section4_tail_len(tail_len: usize) -> bool {
+    tail_len == 0
+        || tail_len == LEGACY_RAW_P3D_COLUMN_STATS_BYTES
+        || tail_len == core::mem::size_of::<RawP3dColumnStats>()
+}
+
 /// 64-byte cache-line-aligned on-disk wrapper around [`crate::column_stats::P3dColumnStats`]
-/// (`5,184 B = 81 * 64 B`, `INV-EXACT-INGEST-COLUMN-STATS`), persisted at the tail of `.p3d`
-/// Section 4 (`ChainMetadataArena`) so `StructureVaultReader::open` and
-/// `StructureVaultReader::column_stats` execute a `0 ns` zero-copy `bytemuck::try_from_bytes` cast.
+/// (`6,208 B = 97 * 64 B`, `INV-EXACT-INGEST-COLUMN-STATS`, `INV-P3D-PER-RESIDUE-CONFIDENCE`),
+/// persisted at the tail of `.p3d` Section 4 (`ChainMetadataArena`) so `StructureVaultReader::open`
+/// and `StructureVaultReader::column_stats` execute a `0 ns` zero-copy `bytemuck::try_from_bytes` cast.
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawP3dColumnStats {
     pub stats: crate::column_stats::P3dColumnStats,
-    pub reserved: [u8; 44],
+    pub reserved: [u8; 40],
 }
 
-const _: () = assert!(core::mem::size_of::<RawP3dColumnStats>() == 5_184);
+const _: () = assert!(core::mem::size_of::<RawP3dColumnStats>() == 6_208);
 const _: () = assert!(core::mem::size_of::<RawP3dColumnStats>().is_multiple_of(64));
 const _: () = assert!(core::mem::align_of::<RawP3dColumnStats>() == 64);
 
@@ -618,7 +690,7 @@ impl Default for RawP3dColumnStats {
 impl RawP3dColumnStats {
     pub const EMPTY: Self = Self {
         stats: crate::column_stats::P3dColumnStats::EMPTY,
-        reserved: [0; 44],
+        reserved: [0; 40],
     };
 
     #[inline]
@@ -626,7 +698,7 @@ impl RawP3dColumnStats {
     pub const fn from_stats(stats: crate::column_stats::P3dColumnStats) -> Self {
         Self {
             stats,
-            reserved: [0; 44],
+            reserved: [0; 40],
         }
     }
 }
@@ -679,21 +751,108 @@ const fn license_lut_to_source_lut(lic_lut: &[u64; 4]) -> [u64; 4] {
     lut
 }
 
+#[inline]
+#[must_use]
+const fn build_source_modality_lut(experimental: bool) -> [u64; 4] {
+    let mut lut = [0u64; 4];
+    let mut s = 0usize;
+    while s <= 255 {
+        #[expect(clippy::cast_possible_truncation, reason = "s is in 0..=255")]
+        if let Some(src) = StructureSource::from_u8(s as u8)
+            && src.is_experimental() == experimental
+        {
+            lut[s >> 6] |= 1u64 << (s & 63);
+        }
+        s += 1;
+    }
+    lut
+}
+
+const PREDICTED_SOURCE_LUT: [u64; 4] = build_source_modality_lut(false);
+const EXPERIMENTAL_SOURCE_LUT: [u64; 4] = build_source_modality_lut(true);
+
+/// Modality discriminator tagging Section 4 `MeanPlddt` / `MinPlddt` `SoA` predicates (`INV-DSL-MODALITY-SIMD-GATE`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum P3dQualityModality {
+    /// Modality-agnostic column (`SourceKind`, `LicenseKind`, `HelixPct`, `SheetPct`, `CoilPct`).
+    #[default]
+    AnySource = 0,
+    /// Predicted structures only (`!src.is_experimental()` and `q in 0..=100`).
+    PredictedOnly = 1,
+    /// Experimental structures with positive Debye-Waller $B$-factors (`src.is_experimental()` and `q in 1..=255`).
+    ExperimentalNonZero = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<P3dQualityModality>>() == 1);
+
+impl P3dQualityModality {
+    #[inline]
+    #[must_use]
+    const fn matches_source_raw(self, raw_source: u8) -> bool {
+        match self {
+            Self::AnySource => true,
+            Self::PredictedOnly => {
+                (PREDICTED_SOURCE_LUT[(raw_source >> 6) as usize] & (1u64 << (raw_source & 63)))
+                    != 0
+            }
+            Self::ExperimentalNonZero => {
+                (EXPERIMENTAL_SOURCE_LUT[(raw_source >> 6) as usize] & (1u64 << (raw_source & 63)))
+                    != 0
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn source_mask64(self, soa: &SoaStructure3dView<'_>, base_chain_idx: usize, n: usize) -> u64 {
+        match self {
+            Self::AnySource => u64::MAX,
+            Self::PredictedOnly => {
+                let src_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
+                    [base_chain_idx..base_chain_idx + n];
+                crate::simd::eval_u8_lut_mask64(src_slice, &PREDICTED_SOURCE_LUT)
+            }
+            Self::ExperimentalNonZero => {
+                let src_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
+                    [base_chain_idx..base_chain_idx + n];
+                crate::simd::eval_u8_lut_mask64(src_slice, &EXPERIMENTAL_SOURCE_LUT)
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn select_cdf(
+        self,
+        st: &crate::column_stats::P3dColumnStats,
+        col: Structure3dColumnId,
+    ) -> &crate::column_stats::ColumnCdf256 {
+        match (self, col) {
+            (Self::ExperimentalNonZero, Structure3dColumnId::MeanPlddt) => &st.mean_bfactor_cdf,
+            (Self::ExperimentalNonZero, Structure3dColumnId::MinPlddt) => &st.max_bfactor_cdf,
+            _ => &st.u8_col_cdf[col.as_usize()],
+        }
+    }
+}
+
 /// Compiled hot `.p3d` Section 4 (`SoaStructure3dArena`) predicate for 32-wide AVX2 / 64-lane
-/// chunk evaluation (`INV-P3-SOA-3D`).
+/// chunk evaluation (`INV-P3-SOA-3D`, `INV-DSL-MODALITY-SIMD-GATE`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompiledStructure3dPredicate {
-    /// Contiguous inclusive byte range `[lo, hi]` over one of the 6 `1 B/chain` `u8` columns,
-    /// evaluated 32 bytes at a time via AVX2 (`eval_u8_range_mask64`).
+    /// Contiguous inclusive byte range `[lo, hi]` over one of the 7 `1 B/chain` `u8` columns,
+    /// evaluated 32 bytes at a time via AVX2 (`eval_u8_range_mask64`) and intersected with `modality`.
     U8Range {
         col: Structure3dColumnId,
+        modality: P3dQualityModality,
         lo: u8,
         hi: u8,
     },
-    /// Arbitrary 256-bit lookup table (`[u64; 4]`) over one of the 6 `1 B/chain` `u8` columns,
-    /// evaluated via `eval_u8_lut_mask64`.
+    /// Arbitrary 256-bit lookup table (`[u64; 4]`) over one of the 7 `1 B/chain` `u8` columns,
+    /// evaluated via `eval_u8_lut_mask64` and intersected with `modality`.
     U8Lut {
         col: Structure3dColumnId,
+        modality: P3dQualityModality,
         lut: [u64; 4],
     },
     /// Contiguous inclusive `u16` range `[lo_hundredths, hi_hundredths]` (`>= 1`) over
@@ -713,19 +872,46 @@ pub enum CompiledStructure3dPredicate {
 }
 
 impl CompiledStructure3dPredicate {
-    /// Compiles a boolean predicate `f(q)` over a `u8` column domain `0..=max_val` into
+    /// Compiles a modality-agnostic boolean predicate `matches(q)` over `0..=max_val` into
     /// either `U8Range`, `U8Lut`, or `AlwaysFalse`.
     #[must_use]
     pub fn from_u8_domain(
         col: Structure3dColumnId,
         max_val: u8,
+        matches: impl FnMut(u8) -> bool,
+    ) -> Self {
+        Self::from_u8_domain_with_modality(col, P3dQualityModality::AnySource, 0, max_val, matches)
+    }
+
+    /// Compiles a modality-tagged boolean predicate `matches(q)` over inclusive domain `min_val..=max_val`
+    /// into `U8Range`, `U8Lut`, or `AlwaysFalse` (`INV-DSL-MODALITY-SIMD-GATE`).
+    #[must_use]
+    pub fn from_u8_domain_with_modality(
+        col: Structure3dColumnId,
+        modality: P3dQualityModality,
+        min_val: u8,
+        max_val: u8,
         mut matches: impl FnMut(u8) -> bool,
     ) -> Self {
+        if min_val > max_val {
+            return Self::AlwaysFalse;
+        }
+        let effective_min = match modality {
+            P3dQualityModality::ExperimentalNonZero => min_val.max(1),
+            P3dQualityModality::AnySource | P3dQualityModality::PredictedOnly => min_val,
+        };
+        let effective_max = match modality {
+            P3dQualityModality::PredictedOnly => max_val.min(100),
+            P3dQualityModality::AnySource | P3dQualityModality::ExperimentalNonZero => max_val,
+        };
+        if effective_min > effective_max {
+            return Self::AlwaysFalse;
+        }
         let mut lut = [0u64; 4];
         let mut first_match: Option<u8> = None;
         let mut last_match: u8 = 0;
         let mut match_count = 0u32;
-        for q in 0..=max_val {
+        for q in effective_min..=effective_max {
             if matches(q) {
                 lut[(q >> 6) as usize] |= 1u64 << (q & 63);
                 if first_match.is_none() {
@@ -742,11 +928,12 @@ impl CompiledStructure3dPredicate {
         if span == match_count {
             Self::U8Range {
                 col,
+                modality,
                 lo,
                 hi: last_match,
             }
         } else {
-            Self::U8Lut { col, lut }
+            Self::U8Lut { col, modality, lut }
         }
     }
 
@@ -757,7 +944,7 @@ impl CompiledStructure3dPredicate {
     }
 
     /// Estimates the empirical `.p3d` chain survival fraction in permille (`0..=1000`) using
-    /// `stats` (`INV-HIST-PRED-ORDER-2`), falling back to static bin span when `stats` is `None`.
+    /// joint-probability `stats` (`INV-HIST-PRED-ORDER-2`), falling back to static bin span when `stats` is `None`.
     #[inline]
     #[must_use]
     pub fn est_survival_permille(
@@ -767,16 +954,25 @@ impl CompiledStructure3dPredicate {
         use crate::column_stats::quantize_resolution_bin;
         match self {
             Self::AlwaysFalse => 0,
-            Self::U8Range { col, lo, hi } => {
+            Self::U8Range {
+                col,
+                modality,
+                lo,
+                hi,
+            } => {
                 if lo > hi {
                     return 0;
                 }
                 let fallback = Self::span_permille(u32::from(*hi - *lo) + 1);
                 stats
-                    .and_then(|st| st.u8_col_cdf[col.as_usize()].range_survival_permille(*lo, *hi))
+                    .and_then(|st| {
+                        modality
+                            .select_cdf(st, *col)
+                            .range_survival_permille(*lo, *hi)
+                    })
                     .unwrap_or(fallback)
             }
-            Self::U8Lut { col, lut } => {
+            Self::U8Lut { col, modality, lut } => {
                 let bits = lut[0].count_ones()
                     + lut[1].count_ones()
                     + lut[2].count_ones()
@@ -786,7 +982,7 @@ impl CompiledStructure3dPredicate {
                 }
                 let fallback = Self::span_permille(bits);
                 stats
-                    .and_then(|st| st.u8_col_cdf[col.as_usize()].lut_survival_permille(lut))
+                    .and_then(|st| modality.select_cdf(st, *col).lut_survival_permille(lut))
                     .unwrap_or(fallback)
             }
             Self::ResolutionRange {
@@ -891,7 +1087,15 @@ impl CompiledStructure3dPredicate {
     #[must_use]
     pub fn evaluate_chain(&self, soa: &SoaStructure3dView<'_>, chain_idx: usize) -> bool {
         match self {
-            Self::U8Range { col, lo, hi } => {
+            Self::U8Range {
+                col,
+                modality,
+                lo,
+                hi,
+            } => {
+                if !modality.matches_source_raw(soa.source_kind(chain_idx)) {
+                    return false;
+                }
                 let v = if *col == Structure3dColumnId::LicenseKind
                     && !soa.has_explicit_license_column()
                 {
@@ -901,7 +1105,10 @@ impl CompiledStructure3dPredicate {
                 };
                 v >= *lo && v <= *hi
             }
-            Self::U8Lut { col, lut } => {
+            Self::U8Lut { col, modality, lut } => {
+                if !modality.matches_source_raw(soa.source_kind(chain_idx)) {
+                    return false;
+                }
                 let v = if *col == Structure3dColumnId::LicenseKind
                     && !soa.has_explicit_license_column()
                 {
@@ -950,12 +1157,19 @@ impl CompiledStructure3dPredicate {
         }
         let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
         match self {
-            Self::U8Range { col, lo, hi } => {
+            Self::U8Range {
+                col,
+                modality,
+                lo,
+                hi,
+            } => {
                 if *col == Structure3dColumnId::LicenseKind && !soa.has_explicit_license_column() {
                     let src_lut = license_range_to_source_lut(*lo, *hi);
                     let col_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
                         [base_chain_idx..base_chain_idx + n];
-                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut) & valid_mask;
+                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut)
+                        & modality.source_mask64(soa, base_chain_idx, n)
+                        & valid_mask;
                 }
                 let padded_col = soa.u8_column_padded(*col);
                 let simd_len = (padded_col.len().saturating_sub(base_chain_idx))
@@ -964,17 +1178,22 @@ impl CompiledStructure3dPredicate {
                     &padded_col[base_chain_idx..base_chain_idx + simd_len],
                     *lo,
                     *hi,
-                ) & valid_mask
+                ) & modality.source_mask64(soa, base_chain_idx, n)
+                    & valid_mask
             }
-            Self::U8Lut { col, lut } => {
+            Self::U8Lut { col, modality, lut } => {
                 if *col == Structure3dColumnId::LicenseKind && !soa.has_explicit_license_column() {
                     let src_lut = license_lut_to_source_lut(lut);
                     let col_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
                         [base_chain_idx..base_chain_idx + n];
-                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut) & valid_mask;
+                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut)
+                        & modality.source_mask64(soa, base_chain_idx, n)
+                        & valid_mask;
                 }
                 let col_slice = &soa.u8_column(*col)[base_chain_idx..base_chain_idx + n];
-                crate::simd::eval_u8_lut_mask64(col_slice, lut) & valid_mask
+                crate::simd::eval_u8_lut_mask64(col_slice, lut)
+                    & modality.source_mask64(soa, base_chain_idx, n)
+                    & valid_mask
             }
             Self::ResolutionRange {
                 lo_hundredths,
@@ -1303,11 +1522,7 @@ impl<'a> SoaStructure3dView<'a> {
             let cof_len = hdr.cofactor_index_byte_len as usize;
             let expected_soa_len = expected_soa_structure3d_byte_len(expected_num_chains);
             let cof_end = cof_start.checked_add(cof_len)?;
-            if cof_start != expected_soa_len
-                || cof_len == 0
-                || (cof_end != section_bytes.len()
-                    && cof_end.checked_add(stats_size)? != section_bytes.len())
-            {
+            if cof_start != expected_soa_len || cof_len == 0 {
                 return None;
             }
             let sub_slice = section_bytes.get(cof_start..cof_end)?;
@@ -1328,10 +1543,12 @@ impl<'a> SoaStructure3dView<'a> {
             };
             (CofactorSubArenaView::default(), base_end)
         };
-        let column_stats = if let Some(stats_end) = tail_offset.checked_add(stats_size)
-            && stats_end == section_bytes.len()
-            && let Some(stats_bytes) = section_bytes.get(tail_offset..stats_end)
-        {
+        let tail_len = section_bytes.len().checked_sub(tail_offset)?;
+        if !is_valid_soa_section4_tail_len(tail_len) {
+            return None;
+        }
+        let column_stats = if tail_len == stats_size {
+            let stats_bytes = section_bytes.get(tail_offset..section_bytes.len())?;
             let raw_stats: &'a RawP3dColumnStats = bytemuck::try_from_bytes(stats_bytes).ok()?;
             Some(&raw_stats.stats)
         } else {
@@ -1512,6 +1729,78 @@ impl<'a> SoaStructure3dView<'a> {
         StructureSource::from_u8(self.source_kind(chain_idx))
     }
 
+    /// Returns `Some(mean_plddt)` (`0..=100`) strictly when `chain_idx` belongs to a predicted
+    /// dataset (`!src.is_experimental()`) with an annotated `pLDDT` score (`<= 100`).
+    #[inline]
+    #[must_use]
+    pub const fn predicted_mean_plddt_at(&self, chain_idx: usize) -> Option<u8> {
+        match self.source(chain_idx) {
+            Some(src) if !src.is_experimental() => {
+                decode_predicted_plddt_q(self.mean_plddt_q(chain_idx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(min_plddt)` (`0..=100`) strictly when `chain_idx` belongs to a predicted
+    /// dataset (`!src.is_experimental()`) with an annotated `pLDDT` score (`<= 100`).
+    #[inline]
+    #[must_use]
+    pub const fn predicted_min_plddt_at(&self, chain_idx: usize) -> Option<u8> {
+        match self.source(chain_idx) {
+            Some(src) if !src.is_experimental() => {
+                decode_predicted_plddt_q(self.min_plddt_q(chain_idx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(mean_bfactor_h)` (`1..=255` half-steps) strictly when `chain_idx` belongs to
+    /// an experimental dataset (`src.is_experimental()`) with positive $B$-factor annotations.
+    #[inline]
+    #[must_use]
+    pub const fn experimental_mean_bfactor_half_at(&self, chain_idx: usize) -> Option<u8> {
+        match self.source(chain_idx) {
+            Some(src) if src.is_experimental() => {
+                let q = self.mean_plddt_q(chain_idx);
+                if q == 0 { None } else { Some(q) }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(max_bfactor_h)` (`1..=255` half-steps) strictly when `chain_idx` belongs to
+    /// an experimental dataset (`src.is_experimental()`) with positive $B$-factor annotations.
+    #[inline]
+    #[must_use]
+    pub const fn experimental_max_bfactor_half_at(&self, chain_idx: usize) -> Option<u8> {
+        match self.source(chain_idx) {
+            Some(src) if src.is_experimental() => {
+                let q = self.min_plddt_q(chain_idx);
+                if q == 0 { None } else { Some(q) }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(mean_b_factor_ang_sq)` (`0.5..=127.5 Å²`) strictly on experimental chains
+    /// with positive Debye-Waller $B$-factors (`None` on predicted and Solution NMR `0` chains).
+    #[inline]
+    #[must_use]
+    pub fn experimental_mean_bfactor_at(&self, chain_idx: usize) -> Option<f32> {
+        self.experimental_mean_bfactor_half_at(chain_idx)
+            .and_then(dequantize_experimental_bfactor_half)
+    }
+
+    /// Returns `Some(max_b_factor_ang_sq)` (`0.5..=127.5 Å²`) strictly on experimental chains
+    /// with positive Debye-Waller $B$-factors (`None` on predicted and Solution NMR `0` chains).
+    #[inline]
+    #[must_use]
+    pub fn experimental_max_bfactor_at(&self, chain_idx: usize) -> Option<f32> {
+        self.experimental_max_bfactor_half_at(chain_idx)
+            .and_then(dequantize_experimental_bfactor_half)
+    }
+
     /// Aggregates per-source chain counts in a single contiguous byte-array pass over
     /// `Structure3dColumnId::SourceKind`, ordered deterministically by descending `chain_count`
     /// and tie-broken by [`StructureSource::priority_rank`].
@@ -1656,9 +1945,11 @@ pub struct RawConformationEntry {
     /// `u32::MAX` if State 0 (Anchored `NeRF`), else base `ConfId`.
     pub parent_conf_id: u32,
     pub condition_dict_id: u16,
-    /// `0=Expt`, `1=AF3/Boltz2`, `2=ESMFold`.
+    /// `StructureSource` byte (`0 = WwPdb`, `1 = AfdbSwissProt`, `2 = EsmFold`, ...).
     pub source_kind: u8,
-    pub mean_plddt: u8,
+    /// Modality-tagged scalar quality matching Section 4 Column `0` (`0..=100` predicted `mean_plddt`,
+    /// `255` unannotated predicted, `0` unannotated/NMR experimental, `1..=255` positive `0.5 Å²` `mean_bfactor_h`).
+    pub mean_quality_q: u8,
     pub frame_shard_id: u16,
     pub frame_byte_len: u16,
     pub frame_offset: u64,
@@ -1692,6 +1983,38 @@ impl RawConformationEntry {
     #[must_use]
     pub const fn source(&self) -> Option<StructureSource> {
         StructureSource::from_u8(self.source_kind)
+    }
+
+    /// Returns `(mean_plddt: Option<u8>, mean_b_factor: Option<f32>)` decoded under `self.source()`.
+    #[inline]
+    #[must_use]
+    pub fn decoded_scalar_quality(&self) -> (Option<u8>, Option<f32>) {
+        match self.source() {
+            Some(src) => decode_modality_scalar_quality(src, self.mean_quality_q),
+            None => (None, None),
+        }
+    }
+
+    /// Returns `Some(mean_plddt)` (`0..=100`) strictly when `self.source()` is non-experimental and annotated.
+    #[inline]
+    #[must_use]
+    pub const fn predicted_mean_plddt(&self) -> Option<u8> {
+        match self.source() {
+            Some(src) if !src.is_experimental() => decode_predicted_plddt_q(self.mean_quality_q),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(mean_b_factor)` (`0.5..=127.5 Å²`) strictly when `self.source()` is experimental and positive.
+    #[inline]
+    #[must_use]
+    pub fn experimental_mean_bfactor(&self) -> Option<f32> {
+        match self.source() {
+            Some(src) if src.is_experimental() => {
+                dequantize_experimental_bfactor_half(self.mean_quality_q)
+            }
+            _ => None,
+        }
     }
 
     #[inline]
@@ -1843,5 +2166,147 @@ mod tests {
             vec![(LicenseKind::Cc0PublicDomain, 4)],
             "Unannotated license column bytes (0) must fall back to source default (WwPdb -> CC0-1.0)"
         );
+    }
+
+    fn build_modality_test_soa_fixture() -> (Vec<RawSoaStructure3dHeader>, usize, usize) {
+        use crate::column_stats::{ColumnCdf256, P3dColumnStats, p3d_joint_quality_histogram_bins};
+
+        let num_chains = 5usize;
+        let col_stride = aligned_p3d_u8_col_byte_len(num_chains);
+        let hdr_len = core::mem::size_of::<RawSoaStructure3dHeader>();
+        let u16_stride = aligned_p3d_u16_col_byte_len(num_chains);
+        let mut u8_col_offsets = [0u32; Structure3dColumnId::BASE_U8_COL_COUNT];
+        for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
+            *slot = u32::try_from(hdr_len + i * col_stride).expect("fits");
+        }
+        let resolution_offset = u32::try_from(hdr_len + 6 * col_stride).expect("fits");
+        let conf_count_offset = u32::try_from(hdr_len + 6 * col_stride + u16_stride).expect("fits");
+        let license_col_offset =
+            u32::try_from(hdr_len + 6 * col_stride + 2 * u16_stride).expect("fits");
+        let base_soa_len = expected_soa_structure3d_byte_len(num_chains);
+        let stats_bytes_len = core::mem::size_of::<RawP3dColumnStats>();
+        let full_len = base_soa_len + stats_bytes_len;
+
+        let mut aligned_words: Vec<RawSoaStructure3dHeader> =
+            vec![bytemuck::Zeroable::zeroed(); full_len.div_ceil(64)];
+        let raw_buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned_words)[..full_len];
+        let hdr = RawSoaStructure3dHeader {
+            magic: PV3D_SOA_MAGIC,
+            num_chains: num_chains as u64,
+            u8_col_offsets,
+            resolution_offset,
+            conf_count_offset,
+            license_col_offset,
+            cofactor_arena_offset: 0,
+            cofactor_index_byte_len: 0,
+            reserved: [0; 4],
+        };
+        raw_buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+        let col0 = [37u8, 170, 0, 92, UNANNOTATED_PLDDT_SENTINEL];
+        let col1 = [90u8, 220, 0, 68, UNANNOTATED_PLDDT_SENTINEL];
+        let col2 = [
+            StructureSource::WwPdb.as_u8(),
+            StructureSource::WwPdb.as_u8(),
+            StructureSource::WwPdb.as_u8(),
+            StructureSource::AfdbSwissProt.as_u8(),
+            StructureSource::Custom.as_u8(),
+        ];
+        raw_buf[u8_col_offsets[0] as usize..u8_col_offsets[0] as usize + num_chains]
+            .copy_from_slice(&col0);
+        raw_buf[u8_col_offsets[1] as usize..u8_col_offsets[1] as usize + num_chains]
+            .copy_from_slice(&col1);
+        raw_buf[u8_col_offsets[2] as usize..u8_col_offsets[2] as usize + num_chains]
+            .copy_from_slice(&col2);
+
+        let mut stats = P3dColumnStats::EMPTY;
+        let mut mean_plddt_h = [0u16; 256];
+        let mut min_plddt_h = [0u16; 256];
+        let mut mean_bf_h = [0u16; 256];
+        let mut max_bf_h = [0u16; 256];
+        let mut helix_h = [0u16; 256];
+        for (is_exp, c0, c1, count) in [(true, 40u8, 60u8, 140usize), (false, 90, 75, 860)] {
+            let (mp, mnp, mb, mxb) = p3d_joint_quality_histogram_bins(is_exp, c0, c1);
+            for _ in 0..count {
+                mean_plddt_h[usize::from(mp)] += 1;
+                min_plddt_h[usize::from(mnp)] += 1;
+                mean_bf_h[usize::from(mb)] += 1;
+                max_bf_h[usize::from(mxb)] += 1;
+                helix_h[80] += 1;
+            }
+        }
+        stats.u8_col_cdf[0] = ColumnCdf256::from_histogram(&mean_plddt_h);
+        stats.u8_col_cdf[1] = ColumnCdf256::from_histogram(&min_plddt_h);
+        stats.u8_col_cdf[3] = ColumnCdf256::from_histogram(&helix_h);
+        stats.mean_bfactor_cdf = ColumnCdf256::from_histogram(&mean_bf_h);
+        stats.max_bfactor_cdf = ColumnCdf256::from_histogram(&max_bf_h);
+        raw_buf[base_soa_len..full_len]
+            .copy_from_slice(bytemuck::bytes_of(&RawP3dColumnStats::from_stats(stats)));
+        (aligned_words, num_chains, base_soa_len)
+    }
+
+    #[test]
+    fn test_soa_section4_tail_bounds_and_modality_simd_parity() {
+        let (aligned_words, num_chains, base_soa_len) = build_modality_test_soa_fixture();
+        let full_len = base_soa_len + core::mem::size_of::<RawP3dColumnStats>();
+        let raw_buf: &[u8] = &bytemuck::cast_slice(&aligned_words)[..full_len];
+
+        let view_no_tail =
+            SoaStructure3dView::from_bytes(&raw_buf[..base_soa_len], num_chains).expect("0 tail");
+        assert!(view_no_tail.column_stats().is_none());
+        let view_legacy_tail = SoaStructure3dView::from_bytes(
+            &raw_buf[..base_soa_len + LEGACY_RAW_P3D_COLUMN_STATS_BYTES],
+            num_chains,
+        )
+        .expect("5184 legacy tail");
+        assert!(view_legacy_tail.column_stats().is_none());
+        assert!(
+            SoaStructure3dView::from_bytes(&raw_buf[..base_soa_len + 64], num_chains).is_none(),
+            "Corrupt/unexpected Section 4 tail length must fail closed"
+        );
+
+        let view = SoaStructure3dView::from_bytes(raw_buf, num_chains).expect("6208 tail");
+        assert!(view.column_stats().is_some());
+        assert_eq!(view.predicted_mean_plddt_at(0), None);
+        assert_eq!(view.experimental_mean_bfactor_at(0), Some(18.5));
+        assert_eq!(view.experimental_mean_bfactor_at(2), None);
+        assert_eq!(view.predicted_mean_plddt_at(3), Some(92));
+        assert_eq!(view.predicted_mean_plddt_at(4), None);
+
+        let pred_plddt80 = CompiledStructure3dPredicate::from_u8_domain_with_modality(
+            Structure3dColumnId::MeanPlddt,
+            P3dQualityModality::PredictedOnly,
+            0,
+            100,
+            |q| q >= 80,
+        );
+        assert_eq!(
+            pred_plddt80.evaluate_soa_chunk64(&view, 0, num_chains),
+            1u64 << 3
+        );
+        for i in 0..num_chains {
+            assert_eq!(pred_plddt80.evaluate_chain(&view, i), i == 3);
+        }
+
+        let pred_bf_le40 = CompiledStructure3dPredicate::from_u8_domain_with_modality(
+            Structure3dColumnId::MeanPlddt,
+            P3dQualityModality::ExperimentalNonZero,
+            1,
+            255,
+            |q| f32::from(q) * 0.5 <= 40.0,
+        );
+        assert_eq!(
+            pred_bf_le40.evaluate_soa_chunk64(&view, 0, num_chains),
+            1u64 << 0
+        );
+        for i in 0..num_chains {
+            assert_eq!(pred_bf_le40.evaluate_chain(&view, i), i == 0);
+        }
+
+        let pred_helix =
+            CompiledStructure3dPredicate::from_u8_domain(Structure3dColumnId::HelixPct, 200, |q| {
+                f32::from(q) * 0.5 >= 20.0
+            });
+        assert_eq!(pred_bf_le40.est_survival_permille(view.column_stats()), 140);
+        assert_eq!(pred_helix.est_survival_permille(view.column_stats()), 1000);
     }
 }

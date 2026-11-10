@@ -52,11 +52,21 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
 
     // Build >256 .p3d chains (270 chains) so `is_large_proteome_p3d` (>256) activates `P3dJoinIndex`.
     // Include a multi-chain sequence (P00001_HUMAN linked via secondary accession to both chain 1 and chain 269)
-    // where chain 1 has plddt=95, res=3.0A and chain 269 has plddt=70, res=1.5A.
+    // where chain 1 is AfdbSwissProt (plddt=95, min_plddt=90, res=3.0A) and chain 269 is WwPdb (b_factor=20.0A^2, max_b_factor=24.0A^2, res=1.5A).
     let mut p3d_writer = StructureVaultWriter::new();
     for i in 0..269u32 {
         let is_high_plddt = i % 3 != 0;
+        let is_exp = i % 4 == 0;
         let res_hundredths = if i == 1 { 300 } else { 180 };
+        let (col0_quality_q, col1_worst_quality_q) = if is_exp {
+            (40, 48)
+        } else if i == 1 {
+            (95, 90)
+        } else if is_high_plddt {
+            (90, 85)
+        } else {
+            (65, 55)
+        };
         p3d_writer.add_chain(P3dChainInput {
             accession: format!("P{i:05}"),
             secondary_accession: Some(format!("P{i:05}_HUMAN")),
@@ -65,18 +75,13 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
             residues: seq0_residues.clone(),
             span,
             resolution: ExperimentalResolution::from_hundredths(res_hundredths),
-            source: if i % 4 == 0 {
+            source: if is_exp {
                 StructureSource::WwPdb
             } else {
                 StructureSource::AfdbSwissProt
             },
-            mean_plddt: if i == 1 {
-                95
-            } else if is_high_plddt {
-                90
-            } else {
-                65
-            },
+            col0_quality_q,
+            col1_worst_quality_q,
             states_3di: states_3di.clone(),
             state0_frame: ens0.state0.clone(),
             variants: Vec::new(),
@@ -88,7 +93,7 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
             cofactor_contact_positions: if i == 0 { vec![2, 5] } else { Vec::new() },
         })?;
     }
-    // Chain 269 also links to P00001_HUMAN via secondary_accession, with plddt=70 and resolution=1.50A
+    // Chain 269 also links to P00001_HUMAN via secondary_accession, with WwPdb b_factor=20.0A^2 (q=40), max_b_factor=24.0A^2 (q=48), resolution=1.50A
     p3d_writer.add_chain(P3dChainInput {
         accession: "Q99999".to_owned(),
         secondary_accession: Some("P00001_HUMAN".to_owned()),
@@ -98,7 +103,8 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         span,
         resolution: ExperimentalResolution::from_hundredths(150),
         source: StructureSource::WwPdb,
-        mean_plddt: 70,
+        col0_quality_q: 40,
+        col1_worst_quality_q: 48,
         states_3di,
         state0_frame: ens0.state0,
         variants: Vec::new(),
@@ -148,8 +154,7 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     ))?)?;
     assert!(selective_multi_bm.is_empty());
 
-    let coupled_chain269_query =
-        "has_3d = true AND plddt >= 70 AND resolution <= 2.0 AND source = 'experimental'";
+    let coupled_chain269_query = "has_3d = true AND b_factor <= 25.0 AND max_b_factor <= 30.0 AND resolution <= 2.0 AND source = 'experimental'";
     let bulk_coupled_bm =
         service.evaluate_filter_expr(&FilterExpr::parse(coupled_chain269_query)?)?;
     assert!(
@@ -160,6 +165,21 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
         "seq_id = 1 AND {coupled_chain269_query}"
     ))?)?;
     assert_eq!(selective_coupled_bm.iter().collect::<Vec<_>>(), vec![1]);
+    assert!(
+        service
+            .evaluate_filter_expr(&FilterExpr::parse("seq_id = 0 AND plddt >= 0")?)?
+            .is_empty(),
+        "Experimental-only sequence 0 must never match predicted plddt predicate"
+    );
+    let not_plddt_bm = service.evaluate_filter_expr(&FilterExpr::parse("NOT (plddt >= 85)")?)?;
+    assert!(
+        not_plddt_bm.contains(0),
+        "Experimental seq 0 must survive NOT (plddt >= 85)"
+    );
+    assert!(
+        not_plddt_bm.contains(299),
+        "Non-3D seq 299 must survive NOT (plddt >= 85)"
+    );
 
     // Compare fused vs pairwise unfused intersection across all single-chain sequences (excluding multi-chain seq 1)
     let p1 = service.evaluate_filter_expr(&FilterExpr::parse("plddt >= 85")?)?;
@@ -361,7 +381,8 @@ fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Resu
                 span,
                 resolution: ExperimentalResolution::from_hundredths(180),
                 source: StructureSource::AfdbSwissProt,
-                mean_plddt: 92,
+                col0_quality_q: 92,
+                col1_worst_quality_q: 88,
                 states_3di,
                 state0_frame: ens.state0,
                 variants: Vec::new(),
@@ -600,7 +621,8 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
         span,
         resolution: ExperimentalResolution::from_hundredths(175),
         source: StructureSource::WwPdb,
-        mean_plddt: 94,
+        col0_quality_q: 40,
+        col1_worst_quality_q: 48,
         states_3di: states_3di.clone(),
         state0_frame: ens.state0.clone(),
         variants: Vec::new(),
@@ -616,7 +638,8 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
         span,
         resolution: ExperimentalResolution::from_hundredths(220),
         source: StructureSource::AfdbSwissProt,
-        mean_plddt: 88,
+        col0_quality_q: 88,
+        col1_worst_quality_q: 82,
         states_3di,
         state0_frame: ens.state0,
         variants: Vec::new(),
@@ -641,8 +664,13 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
         SidecarKind::Structure3d.as_u16()
     );
     assert_eq!(p3d_view.soa_3d().num_chains(), 2);
-    assert_eq!(p3d_view.soa_3d().mean_plddt_q(0), 94);
-    assert_eq!(p3d_view.soa_3d().mean_plddt_q(1), 88);
+    assert_eq!(
+        p3d_view.soa_3d().experimental_mean_bfactor_at(0),
+        Some(20.0)
+    );
+    assert_eq!(p3d_view.soa_3d().predicted_mean_plddt_at(0), None);
+    assert_eq!(p3d_view.soa_3d().predicted_mean_plddt_at(1), Some(88));
+    assert_eq!(p3d_view.soa_3d().experimental_mean_bfactor_at(1), None);
     assert_eq!(p3d_view.soa_3d().resolution_hundredths_at(0), 175);
     assert_eq!(p3d_view.soa_3d().resolution_hundredths_at(1), 220);
 
@@ -715,7 +743,8 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
         span,
         resolution: None,
         source: StructureSource::AfdbSwissProt,
-        mean_plddt: 91,
+        col0_quality_q: 91,
+        col1_worst_quality_q: 86,
         states_3di: extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?),
         state0_frame: ens0.state0,
         variants: Vec::new(),
@@ -731,7 +760,8 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
         span,
         resolution: ExperimentalResolution::from_hundredths(190),
         source: StructureSource::WwPdb,
-        mean_plddt: 96,
+        col0_quality_q: 38,
+        col1_worst_quality_q: 46,
         states_3di: extract_3di_sequence(&ens1.state0.reconstruct_full(&seq1_residues)?),
         state0_frame: ens1.state0,
         variants: Vec::new(),
@@ -815,7 +845,8 @@ fn write_rm104_bidirectional_fixture()
             span: span30,
             resolution: ExperimentalResolution::from_hundredths(180),
             source: StructureSource::WwPdb,
-            mean_plddt: 92,
+            col0_quality_q: 40,
+            col1_worst_quality_q: 48,
             states_3di: states30_3di.clone(),
             state0_frame: ens30.state0.clone(),
             variants: Vec::new(),
@@ -832,7 +863,8 @@ fn write_rm104_bidirectional_fixture()
         span: span30,
         resolution: None,
         source: StructureSource::AfdbSwissProt,
-        mean_plddt: 89,
+        col0_quality_q: 89,
+        col1_worst_quality_q: 82,
         states_3di: states30_3di,
         state0_frame: ens30.state0,
         variants: Vec::new(),

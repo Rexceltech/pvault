@@ -8,7 +8,10 @@ use crate::syncmer_index::SyncmerIndexView;
 use core::num::NonZeroU16;
 use pvault_3d::SpatialConservationSummaryDto;
 use pvault_3d::conf_delta::ConformationDelta;
+use pvault_3d::export::ExportTempFactorTrack;
+use pvault_3d::hse::PerResidue3dQuality;
 use pvault_3d::nerf::{AnchoredTorsionFrame, FoldSimilarityClass};
+use pvault_3d::pdb_ingest::{quantize_chain_quality, recompute_quality_scalars_from_slice};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::packed::packed_5bit_byte_len;
 pub use pvault_core::types::RawP3dColumnStats;
@@ -17,8 +20,9 @@ use pvault_core::types::{
     P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, ProvenanceView,
     RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, Residue, ResidueSpan,
     STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView,
-    State3Di, StructureSource, TaxId, expected_legacy_soa_structure3d_byte_len,
-    expected_soa_structure3d_byte_len,
+    State3Di, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
+    dequantize_experimental_bfactor_half, expected_legacy_soa_structure3d_byte_len,
+    expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
 };
 use serde::{Deserialize, Serialize};
 
@@ -294,7 +298,9 @@ pub struct P3dVariantInput {
     pub delta: ConformationDelta,
     pub condition_dict_id: u16,
     pub source: StructureSource,
-    pub mean_plddt: u8,
+    /// Modality-tagged scalar quality matching Section 4 Column `0` (`0..=100` predicted `mean_plddt`,
+    /// `255` unannotated predicted, `0` unannotated/NMR experimental, `1..=255` positive `0.5 Å²` `mean_bfactor_h`).
+    pub mean_quality_q: u8,
 }
 
 /// Complete domain input record for adding a 3D structural chain to [`StructureVaultWriter`].
@@ -308,7 +314,12 @@ pub struct P3dChainInput {
     pub span: ResidueSpan,
     pub resolution: Option<ExperimentalResolution>,
     pub source: StructureSource,
-    pub mean_plddt: u8,
+    /// Modality-tagged Section 4 Column `0` scalar (`mean_plddt_q` in `0..=100` or `255` for predicted;
+    /// `mean_bfactor_h` in `0..=255` for experimental).
+    pub col0_quality_q: u8,
+    /// Modality-tagged Section 4 Column `1` worst-case scalar (`min_plddt_q` in `0..=100` or `255` for predicted;
+    /// `max_bfactor_h` in `0..=255` for experimental).
+    pub col1_worst_quality_q: u8,
     pub states_3di: Vec<State3Di>,
     pub state0_frame: AnchoredTorsionFrame,
     pub variants: Vec<P3dVariantInput>,
@@ -325,7 +336,7 @@ impl P3dChainInput {
     }
 }
 
-/// Decoded metadata and conformational ensemble resolved from a `.p3d` chain.
+/// Decoded metadata and conformational ensemble resolved from a `.p3d` chain (`INV-P3D-PER-RESIDUE-CONFIDENCE`).
 #[derive(Clone, Debug)]
 pub struct ResolvedP3dChain {
     pub chain_id: P3dChainId,
@@ -336,7 +347,12 @@ pub struct ResolvedP3dChain {
     pub seq_hash: SeqHash64,
     pub span: ResidueSpan,
     pub full_chain_len: u16,
-    pub mean_plddt: u8,
+    /// Annotated predicted chain `mean_plddt` (`0..=100`); `None` for experimental and coordinate-only (`255`) chains.
+    pub mean_plddt: Option<u8>,
+    /// Annotated experimental chain `mean_b_factor` ($\text{\AA}^2$); `None` for predicted and Solution NMR (`0`) chains.
+    pub mean_b_factor: Option<f32>,
+    pub col0_quality_q: u8,
+    pub col1_worst_quality_q: u8,
     pub resolution: Option<ExperimentalResolution>,
     pub source: StructureSource,
     pub license: LicenseKind,
@@ -349,8 +365,10 @@ pub struct ResolvedP3dChain {
 }
 
 impl ResolvedP3dChain {
-    /// Slices this resolved chain to a 0-based sub-range `range`,
-    /// preserving `full_chain_len` so downstream callers know the parent chain length.
+    /// Slices this resolved chain to a 0-based sub-range `range`, preserving `full_chain_len`
+    /// and recomputing modality-pure domain scalars (`mean_plddt` / `mean_b_factor`) from the
+    /// sliced `state0.quality_q` sub-range when present so cropped disordered tails never
+    /// contaminate sub-domain summaries (`INV-P3D-PER-RESIDUE-CONFIDENCE`).
     pub fn slice_to_range(&mut self, range: core::ops::Range<usize>) -> bool {
         let full_len = usize::from(self.span.len.get());
         if range.start >= range.end || range.end > full_len || self.residues.len() != full_len {
@@ -394,6 +412,36 @@ impl ResolvedP3dChain {
             .map(|pos| pos - start_u16)
             .collect();
         self.ensemble.state0 = sliced_state0;
+        if !self.ensemble.state0.quality_q.is_empty() {
+            let is_exp = self.source.is_experimental();
+            let (dom_plddt, dom_bfactor) =
+                recompute_quality_scalars_from_slice(&self.ensemble.state0.quality_q, is_exp);
+            self.mean_plddt = dom_plddt;
+            self.mean_b_factor = dom_bfactor;
+            if is_exp {
+                let raw_b: Vec<f32> = self
+                    .ensemble
+                    .state0
+                    .quality_q
+                    .iter()
+                    .map(|&q| dequantize_experimental_bfactor_half(q).unwrap_or(0.0))
+                    .collect();
+                let qq = quantize_chain_quality(&raw_b, None, true);
+                self.col0_quality_q = qq.col0_mean_q;
+                self.col1_worst_quality_q = qq.col1_worst_q;
+            } else {
+                self.col0_quality_q = dom_plddt.unwrap_or(UNANNOTATED_PLDDT_SENTINEL);
+                self.col1_worst_quality_q = self
+                    .ensemble
+                    .state0
+                    .quality_q
+                    .iter()
+                    .copied()
+                    .filter(|&q| q <= 100)
+                    .min()
+                    .unwrap_or(UNANNOTATED_PLDDT_SENTINEL);
+            }
+        }
         self.ensemble.variant_deltas.clear();
         self.state_roles.truncate(1);
         if let Some(first_role) = self.state_roles.first_mut() {
@@ -404,30 +452,59 @@ impl ResolvedP3dChain {
         true
     }
 
-    /// Synthesizes a deterministic per-residue confidence profile (`0..=100`) anchored at `self.mean_plddt`
-    /// and modulated by local secondary structure (`Helix`/`Sheet` vs `Coil`) and Ramachandran class.
+    /// Returns the authentic per-residue `pLDDT` array (`0..=100`) strictly for predicted chains
+    /// with persisted `State 0` `quality_q` (`None` for experimental and unannotated chains).
     #[must_use]
-    pub fn per_residue_plddt_profile(&self) -> Vec<u8> {
-        use pvault_core::types::{RamachandranClass, SecondaryStructure};
-        let base = i16::from(self.mean_plddt.clamp(1, 100));
-        self.ensemble
-            .state0
-            .torsions
-            .iter()
-            .map(|t| {
-                let ss_adj: i16 = match t.secondary_structure() {
-                    SecondaryStructure::Helix | SecondaryStructure::Sheet => 4,
-                    SecondaryStructure::Turn => 0,
-                    SecondaryStructure::Loop => -6,
-                };
-                let rama_adj: i16 = match t.ramachandran_class() {
-                    RamachandranClass::General => 2,
-                    RamachandranClass::PreProline | RamachandranClass::Proline => 0,
-                    RamachandranClass::Glycine => -2,
-                };
-                u8::try_from((base + ss_adj + rama_adj).clamp(25, 99)).unwrap_or(self.mean_plddt)
-            })
-            .collect()
+    pub fn per_residue_plddt(&self) -> Option<Vec<u8>> {
+        if !self.source.is_experimental() && !self.ensemble.state0.quality_q.is_empty() {
+            Some(self.ensemble.state0.quality_q.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Returns the authentic per-residue Debye-Waller $B$-factor array ($\text{\AA}^2$, with `0.0`
+    /// at unrefined `q_i == 0` positions) strictly for experimental chains with persisted `quality_q`
+    /// (`None` for predicted and Solution NMR elided chains).
+    #[must_use]
+    pub fn per_residue_b_factor(&self) -> Option<Vec<f32>> {
+        if self.source.is_experimental() && !self.ensemble.state0.quality_q.is_empty() {
+            Some(
+                self.ensemble
+                    .state0
+                    .quality_q
+                    .iter()
+                    .map(|&q| dequantize_experimental_bfactor_half(q).unwrap_or(0.0))
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Borrows the modality-pure [`PerResidue3dQuality`] view over `self.ensemble.state0.quality_q`.
+    #[inline]
+    #[must_use]
+    pub fn quality_track(&self) -> PerResidue3dQuality<'_> {
+        PerResidue3dQuality::from_quality_q(
+            self.source.is_experimental(),
+            &self.ensemble.state0.quality_q,
+        )
+    }
+
+    /// Builds an [`ExportTempFactorTrack`] for `.pdb` / `.cif` export over `frame`.
+    #[inline]
+    #[must_use]
+    pub fn export_temp_factors<'a>(
+        &'a self,
+        frame: &'a AnchoredTorsionFrame,
+    ) -> ExportTempFactorTrack<'a> {
+        ExportTempFactorTrack::from_frame_and_scalars(
+            frame,
+            self.source.is_experimental(),
+            self.mean_plddt,
+            self.mean_b_factor,
+        )
     }
 }
 
@@ -480,10 +557,12 @@ pub struct ChainPriorityRankKey {
     pub source_rank: u8,
     /// `0` when `span_len == ref_len`, `1` otherwise.
     pub exact_len_mismatch: u8,
-    /// Primary quality key (`resolution_hundredths` when non-zero or `u16::MAX` for experimental; `100 - mean_plddt` for predicted).
+    /// Primary quality key (`resolution_hundredths` when non-zero or `u16::MAX` for experimental;
+    /// `100 - mean_plddt` when `mean_plddt <= 100` or `u16::MAX` for predicted).
     pub quality_key: u16,
-    /// Secondary quality tie-breaker (`100 - mean_plddt_q`, ordering unannotated `pdb100` chains by highest confidence/B-factor).
-    pub plddt_penalty: u8,
+    /// Modality-pure secondary quality tie-breaker (`1..=254` lowest positive `mean_bfactor_h` or `255` when `0`
+    /// for experimental; `100 - min_plddt_q` or `255` when unannotated for predicted).
+    pub secondary_quality_penalty: u8,
     /// Longest span length preferred within the same tier and quality.
     pub neg_span_len: std::cmp::Reverse<u16>,
     /// Deterministic 0-based `P3dChainId` tie-breaker.
@@ -501,7 +580,10 @@ pub struct P3dChainSearchHitDto {
     pub tax_id: Option<u32>,
     pub span_len: u16,
     pub conf_count: u16,
-    pub mean_plddt: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_plddt: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_b_factor: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_angstroms: Option<f32>,
     pub source: String,
@@ -535,7 +617,12 @@ pub struct P3dStructuralSearchHitDto {
     pub description: String,
     pub tax_id: Option<u32>,
     pub span_len: u16,
-    pub mean_plddt: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_plddt: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_b_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_angstroms: Option<f32>,
     pub source: String,
     #[serde(default)]
     pub license: String,
@@ -572,6 +659,8 @@ pub struct ResolvedSequenceEnsemble3D {
     pub span: Option<ResidueSpan>,
     pub full_chain_len: Option<u16>,
     pub mean_plddt: Option<u8>,
+    pub mean_b_factor: Option<f32>,
+    pub resolution_angstroms: Option<f32>,
     pub primary_accession: Option<String>,
     pub secondary_accession: Option<String>,
     pub bound_cofactors: Vec<CofactorCode>,
@@ -827,19 +916,25 @@ impl<'a> P3dPinnedIndexView<'a> {
         let soa_3d =
             SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Invalid P3D Section 4 (SoaStructure3dView) header or column offsets"
+                    "Invalid P3D Section 4 (SoaStructure3dView) header, column offsets, or trailing stats length"
                 )
             })?;
-        if !soa_3d.has_cofactor_sub_arena()
-            && metadata_arena.len() != expected_soa_len
-            && metadata_arena.len() != expected_soa_len + stats_size
-            && metadata_arena.len() != expected_legacy_soa_len
-            && metadata_arena.len() != expected_legacy_soa_len + stats_size
-        {
-            anyhow::bail!(
-                "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {expected_soa_len} (+{stats_size} stats or legacy {expected_legacy_soa_len}) for {num_chains} chains",
-                metadata_arena.len()
-            );
+        if !soa_3d.has_cofactor_sub_arena() {
+            let base_soa_len = if soa_3d.has_explicit_license_column() {
+                expected_soa_len
+            } else {
+                expected_legacy_soa_len
+            };
+            let valid_tail = metadata_arena
+                .len()
+                .checked_sub(base_soa_len)
+                .is_some_and(is_valid_soa_section4_tail_len);
+            if !valid_tail {
+                anyhow::bail!(
+                    "P3D Section 4 (SoaStructure3dArena) byte length {} != expected {base_soa_len} (+{stats_size} or legacy 5184 stats) for {num_chains} chains",
+                    metadata_arena.len()
+                );
+            }
         }
 
         let syncmer_3di_index = if usize::from(sidecar_header.section_count)
@@ -1441,20 +1536,33 @@ impl<'a> P3dPinnedIndexView<'a> {
         let span_len = self.chains.get(c_idx).map_or(0, |e| e.span_len);
         let coverage_tier = ChainCoverageTier::from_lengths(span_len, target_seq_len);
         let exact_len_mismatch = u8::from(target_seq_len.is_some_and(|tl| span_len != tl));
-        let mean_plddt = self.soa_3d.mean_plddt_q(c_idx);
-        let plddt_penalty = 100u8.saturating_sub(mean_plddt);
-        let quality_key: u16 = if src.is_experimental() {
+        let (quality_key, secondary_quality_penalty): (u16, u8) = if src.is_experimental() {
             let r = self.soa_3d.resolution_hundredths_at(c_idx);
-            if r == 0 { u16::MAX } else { r }
+            let qk = if r == 0 { u16::MAX } else { r };
+            let mean_b_h = self.soa_3d.mean_plddt_q(c_idx);
+            let sec = if mean_b_h == 0 {
+                255
+            } else {
+                mean_b_h.min(254)
+            };
+            (qk, sec)
         } else {
-            u16::from(plddt_penalty)
+            let mean_p = self.soa_3d.mean_plddt_q(c_idx);
+            let qk = if mean_p <= 100 {
+                u16::from(100 - mean_p)
+            } else {
+                u16::MAX
+            };
+            let min_p = self.soa_3d.min_plddt_q(c_idx);
+            let sec = if min_p <= 100 { 100 - min_p } else { 255 };
+            (qk, sec)
         };
         ChainPriorityRankKey {
             coverage_tier,
             source_rank: src.priority_rank(),
             exact_len_mismatch,
             quality_key,
-            plddt_penalty,
+            secondary_quality_penalty,
             neg_span_len: std::cmp::Reverse(span_len),
             chain_id: cid.get(),
         }
@@ -1547,7 +1655,7 @@ mod tests {
                 parent_conf_id: u32::MAX,
                 condition_dict_id: 0,
                 source_kind: StructureSource::AfdbSwissProt.as_u8(),
-                mean_plddt: 90,
+                mean_quality_q: 90,
                 frame_shard_id: ShardId::MONOLITHIC.get(),
                 frame_byte_len,
                 frame_offset: 64,

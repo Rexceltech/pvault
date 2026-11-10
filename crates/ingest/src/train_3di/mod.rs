@@ -44,6 +44,7 @@ use pvault_core::types::{ClusterId, P3dChainId, SeqId};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::metadata::FamilyMappingMode;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+use pvault_storage::p3d::format::ChainPriorityRankKey;
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
 use rayon::prelude::*;
@@ -64,7 +65,7 @@ pub const MIN_DOMAIN_PAIR_TM_SCORE: f32 = 0.58;
 /// residue pair to be included in the VQ-VAE and substitution matrix training corpus.
 pub const MAX_ALIGNED_CA_DIST_SQ: f32 = 20.25;
 
-/// Lightweight reference (`24 bytes`) to a `.pvault` Pfam domain joined to a `.p3d` structure chain.
+/// Lightweight reference to a `.pvault` Pfam domain joined to a `.p3d` structure chain.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct JoinedPfamDomainRef {
     pub vault_idx: u8,
@@ -76,7 +77,7 @@ pub struct JoinedPfamDomainRef {
     pub p3d_chain_id: P3dChainId,
     pub dom_start0: u16,
     pub dom_len: u16,
-    pub mean_plddt: u8,
+    pub priority_key: ChainPriorityRankKey,
 }
 
 /// Candidate homologous domain pair `(domain_a, domain_b)` sampled prior to 3D coordinate reconstruction.

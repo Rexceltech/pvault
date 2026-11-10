@@ -316,14 +316,15 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
         span,
         resolution: Some(res),
         source: StructureSource::WwPdb,
-        mean_plddt: 95,
+        col0_quality_q: 38,
+        col1_worst_quality_q: 44,
         states_3di,
         state0_frame: ens0.state0.clone(),
         variants: vec![P3dVariantInput {
             delta: ens0.variant_deltas[0].clone(),
             condition_dict_id: 7,
             source: StructureSource::WwPdb,
-            mean_plddt: 94,
+            mean_quality_q: 40,
         }],
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
@@ -379,7 +380,7 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
 
     let filter_with_3d = service.filter_metadata_with_summary(
         &MetadataFilterSpec::parse_where(
-            Some("has_3d = true AND plddt >= 90 AND resolution <= 2.0 AND source = 'pdb' AND conformations >= 2"),
+            Some("has_3d = true AND b_factor <= 25.0 AND max_b_factor <= 25.0 AND resolution <= 2.0 AND source = 'pdb' AND conformations >= 2"),
         )?,
     )?;
     assert_eq!(filter_with_3d.summary.matched_seq_count, 1);

@@ -2,8 +2,8 @@
 
 use pvault_core::column_stats::P3dColumnStats;
 use pvault_core::types::{
-    CofactorCode, CompiledStructure3dPredicate, LicenseKind, P3dChainId, SoaStructure3dView,
-    Structure3dColumnId, StructureSource,
+    CofactorCode, CompiledStructure3dPredicate, LicenseKind, P3dChainId, P3dQualityModality,
+    SoaStructure3dView, Structure3dColumnId, StructureSource,
 };
 use pvault_storage::p3d::P3dPinnedIndexView;
 use rayon::prelude::*;
@@ -127,16 +127,40 @@ fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredic
             )
         }
         FieldPredicate::Structure3d { metric, pred: np } => match metric {
-            Structure3dMetric::Plddt => CompiledStructure3dPredicate::from_u8_domain(
+            Structure3dMetric::Plddt => CompiledStructure3dPredicate::from_u8_domain_with_modality(
                 Structure3dColumnId::MeanPlddt,
+                P3dQualityModality::PredictedOnly,
+                0,
                 100,
                 |q| np.matches_f32(f32::from(q)),
             ),
-            Structure3dMetric::MinPlddt => CompiledStructure3dPredicate::from_u8_domain(
-                Structure3dColumnId::MinPlddt,
-                100,
-                |q| np.matches_f32(f32::from(q)),
-            ),
+            Structure3dMetric::MinPlddt => {
+                CompiledStructure3dPredicate::from_u8_domain_with_modality(
+                    Structure3dColumnId::MinPlddt,
+                    P3dQualityModality::PredictedOnly,
+                    0,
+                    100,
+                    |q| np.matches_f32(f32::from(q)),
+                )
+            }
+            Structure3dMetric::BFactor => {
+                CompiledStructure3dPredicate::from_u8_domain_with_modality(
+                    Structure3dColumnId::MeanPlddt,
+                    P3dQualityModality::ExperimentalNonZero,
+                    1,
+                    255,
+                    |q| np.matches_f32(f32::from(q) * 0.5),
+                )
+            }
+            Structure3dMetric::MaxBFactor => {
+                CompiledStructure3dPredicate::from_u8_domain_with_modality(
+                    Structure3dColumnId::MinPlddt,
+                    P3dQualityModality::ExperimentalNonZero,
+                    1,
+                    255,
+                    |q| np.matches_f32(f32::from(q) * 0.5),
+                )
+            }
             Structure3dMetric::HelixPct => CompiledStructure3dPredicate::from_u8_domain(
                 Structure3dColumnId::HelixPct,
                 200,
@@ -871,8 +895,18 @@ fn matches_p3d_metric(
             let res_a = f32::from(res_h) / 100.0;
             num_pred.matches_f32(res_a)
         }
-        Structure3dMetric::Plddt => num_pred.matches_f32(f32::from(soa.mean_plddt_q(c_idx))),
-        Structure3dMetric::MinPlddt => num_pred.matches_f32(f32::from(soa.min_plddt_q(c_idx))),
+        Structure3dMetric::Plddt => soa
+            .predicted_mean_plddt_at(c_idx)
+            .is_some_and(|p| num_pred.matches_f32(f32::from(p))),
+        Structure3dMetric::MinPlddt => soa
+            .predicted_min_plddt_at(c_idx)
+            .is_some_and(|p| num_pred.matches_f32(f32::from(p))),
+        Structure3dMetric::BFactor => soa
+            .experimental_mean_bfactor_at(c_idx)
+            .is_some_and(|b| num_pred.matches_f32(b)),
+        Structure3dMetric::MaxBFactor => soa
+            .experimental_max_bfactor_at(c_idx)
+            .is_some_and(|b| num_pred.matches_f32(b)),
         Structure3dMetric::HelixPct => {
             num_pred.matches_f32(f32::from(soa.helix_pct_q(c_idx)) * 0.5)
         }

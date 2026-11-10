@@ -527,7 +527,6 @@ fn format_3di_search_hit(item: &Ranked3DiHit, mask: SearchProjectionMask) -> Val
         "accession": h.accession,
         "secondary_accession": h.secondary_accession,
         "span_len": h.span_len,
-        "mean_plddt": h.mean_plddt,
         "source": h.source,
         "license": h.license,
         "alignment_score": h.alignment_score,
@@ -539,6 +538,15 @@ fn format_3di_search_hit(item: &Ranked3DiHit, mask: SearchProjectionMask) -> Val
         "tm_score": h.tm_score,
         "lddt": h.lddt,
     });
+    if let Some(p) = h.mean_plddt {
+        obj["mean_plddt"] = json!(p);
+    }
+    if let Some(b) = h.mean_b_factor {
+        obj["mean_b_factor"] = json!(b);
+    }
+    if let Some(r) = h.resolution_angstroms {
+        obj["resolution_angstroms"] = json!(r);
+    }
     if mask.has_description() {
         obj["description"] = json!(h.description);
     }
@@ -668,20 +676,24 @@ fn serialize_ranked_3di_hits(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "chain_id\taccession\tsecondary_accession\tdescription\ttax_id\tspan_len\tmean_plddt\tsource\tlicense\talignment_score\tbit_score\te_value\tpct_id_1d\tpct_id_3di\tcov_query\tcov_target\ttm_score\trmsd\tlddt\tsequence"
+                "chain_id\taccession\tsecondary_accession\tdescription\ttax_id\tspan_len\tmean_plddt\tmean_b_factor\tresolution_angstroms\tsource\tlicense\talignment_score\tbit_score\te_value\tpct_id_1d\tpct_id_3di\tcov_query\tcov_target\ttm_score\trmsd\tlddt\tsequence"
             )?;
             for item in items {
                 let h = &item.dto;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{}\t{}",
                     h.chain_id,
                     h.accession,
                     h.secondary_accession.as_deref().unwrap_or(""),
                     h.description.replace(['\t', '\n', '\r'], " "),
                     h.tax_id.map_or_else(String::new, |v| v.to_string()),
                     h.span_len,
-                    h.mean_plddt,
+                    h.mean_plddt.map_or_else(String::new, |v| v.to_string()),
+                    h.mean_b_factor
+                        .map_or_else(String::new, |v| format!("{v:.1}")),
+                    h.resolution_angstroms
+                        .map_or_else(String::new, |v| format!("{v:.2}")),
                     h.source,
                     h.license,
                     h.alignment_score,

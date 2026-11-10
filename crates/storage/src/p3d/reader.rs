@@ -25,7 +25,8 @@ use pvault_core::packed::{
 use pvault_core::types::{
     ByteExtent, ClusterId, CofactorCode, ConformationStateRole, DatasetProvenance, LicenseKind,
     P3dChainId, ProvenanceView, RawConformationEntry, RawP3dChainEntry, Residue, SectionKind,
-    SeqId, State3Di, StructureSource, StructureSourceSummaryDto, TaxId,
+    SeqId, SoaStructure3dView, State3Di, StructureSource, StructureSourceSummaryDto, TaxId,
+    decode_modality_scalar_quality,
 };
 use roaring::RoaringBitmap;
 use std::num::NonZeroU16;
@@ -625,31 +626,65 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("Invalid or empty .p3d chain selector '{selector}'"))?;
         self.resolve_and_load_chain_by_p3d_selector(parsed)
     }
+}
 
+#[derive(Copy, Clone, Default)]
+struct ChainSearchQualityFilter {
+    min_plddt: Option<u8>,
+    max_b_factor: Option<f32>,
+}
+
+impl ChainSearchQualityFilter {
+    #[inline]
+    fn decode_and_match(
+        self,
+        soa: &SoaStructure3dView<'_>,
+        c_idx: usize,
+    ) -> Option<(Option<u8>, Option<f32>)> {
+        let src_enum = soa.source(c_idx);
+        let is_exp = src_enum.is_some_and(StructureSource::is_experimental);
+        let (mean_plddt, mean_b_factor) = match src_enum {
+            Some(src) => decode_modality_scalar_quality(src, soa.mean_plddt_q(c_idx)),
+            None => (None, None),
+        };
+        if let Some(min_p) = self.min_plddt
+            && min_p > 0
+            && (is_exp || mean_plddt.is_none_or(|p| p < min_p))
+        {
+            return None;
+        }
+        if let Some(max_b) = self.max_b_factor {
+            if !max_b.is_finite() || max_b <= 0.0 {
+                return None;
+            }
+            if !is_exp || mean_b_factor.is_none_or(|b| b > max_b) {
+                return None;
+            }
+        }
+        Some((mean_plddt, mean_b_factor))
+    }
+}
+
+impl<S: VaultStorage> StructureVaultReader<S> {
     fn build_chain_search_hit(
         &self,
         cid: P3dChainId,
-        min_plddt: Option<u8>,
+        filter: ChainSearchQualityFilter,
     ) -> Option<P3dChainSearchHitDto> {
-        self.build_chain_search_hit_with_header(cid, min_plddt, None)
+        self.build_chain_search_hit_with_header(cid, filter, None)
     }
 
     fn build_chain_search_hit_with_header(
         &self,
         cid: P3dChainId,
-        min_plddt: Option<u8>,
+        filter: ChainSearchQualityFilter,
         pre_header: Option<(String, String)>,
     ) -> Option<P3dChainSearchHitDto> {
         let view = self.index_view();
         let c_idx = cid.get() as usize;
         let entry = view.chain_entry(cid)?;
         let soa = view.soa_3d();
-        let mean_plddt = soa.mean_plddt_q(c_idx);
-        if let Some(min_p) = min_plddt
-            && mean_plddt < min_p
-        {
-            return None;
-        }
+        let (mean_plddt, mean_b_factor) = filter.decode_and_match(&soa, c_idx)?;
         let sid = SeqId::new(cid.get())?;
         let (accession, description) = pre_header.unwrap_or_else(|| {
             self.metadata()
@@ -679,6 +714,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             span_len: entry.span_len,
             conf_count: soa.conf_count(c_idx),
             mean_plddt,
+            mean_b_factor,
             resolution_angstroms,
             source,
             license,
@@ -725,14 +761,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             }
         }
         self.sort_p3d_candidates_by_priority(&mut candidates, None);
+        let no_filter = ChainSearchQualityFilter::default();
         let mut out: Vec<P3dChainSearchHitDto> = candidates
             .into_iter()
-            .filter_map(|cid| self.build_chain_search_hit(cid, None))
+            .filter_map(|cid| self.build_chain_search_hit(cid, no_filter))
             .take(MAX_LINKED_P3D_CHAINS)
             .collect();
         if out.len() == MAX_LINKED_P3D_CHAINS
             && !out.iter().any(|h| h.chain_id == resolved.chain_id.get())
-            && let Some(active_hit) = self.build_chain_search_hit(resolved.chain_id, None)
+            && let Some(active_hit) = self.build_chain_search_hit(resolved.chain_id, no_filter)
             && let Some(last_slot) = out.last_mut()
         {
             *last_slot = active_hit;
@@ -741,7 +778,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 
     /// Searches chains in the `.p3d` vault by primary accession, secondary `UniProt` mnemonic, or description
-    /// with optional `min_plddt` filtering and bounded `MAX_P3D_SEARCH_SCAN` (`16,384`) fallback scan.
+    /// with optional `min_plddt` filtering (`0` / `None` = modality-neutral no-op; `> 0` = predicted-only)
+    /// and bounded `MAX_P3D_SEARCH_SCAN` (`16,384`) fallback scan.
     #[must_use]
     pub fn search_chains(
         &self,
@@ -749,6 +787,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         min_plddt: Option<u8>,
         limit: usize,
     ) -> Vec<P3dChainSearchHitDto> {
+        self.search_chains_filtered(query, min_plddt, None, limit)
+    }
+
+    /// Searches chains in the `.p3d` vault with modality-pure `min_plddt` (`> 0` predicted-only)
+    /// and optional `max_b_factor` (experimental-only $\text{\AA}^2$ ceiling) filtering.
+    #[must_use]
+    pub fn search_chains_filtered(
+        &self,
+        query: &str,
+        min_plddt: Option<u8>,
+        max_b_factor: Option<f32>,
+        limit: usize,
+    ) -> Vec<P3dChainSearchHitDto> {
+        let filter = ChainSearchQualityFilter {
+            min_plddt,
+            max_b_factor,
+        };
         let cap = limit.clamp(1, 100);
         let q_trim = query.trim();
         let q_upper = q_trim.to_ascii_uppercase();
@@ -773,7 +828,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             }
             self.sort_p3d_candidates_by_priority(&mut join_cids, None);
             for cid in join_cids {
-                if let Some(hit) = self.build_chain_search_hit(cid, min_plddt) {
+                if let Some(hit) = self.build_chain_search_hit(cid, filter) {
                     out.push(hit);
                     if out.len() >= cap {
                         return out;
@@ -784,7 +839,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 for (sid, _) in self.metadata().scan_accession_prefix(&q_upper, lim) {
                     if let Some(cid) = P3dChainId::new(sid.get())
                         && seen.insert(cid)
-                        && let Some(hit) = self.build_chain_search_hit(cid, min_plddt)
+                        && let Some(hit) = self.build_chain_search_hit(cid, filter)
                     {
                         out.push(hit);
                         if out.len() >= cap {
@@ -809,9 +864,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             if seen.contains(&cid) {
                 continue;
             }
-            if let Some(min_p) = min_plddt
-                && soa.mean_plddt_q(idx) < min_p
-            {
+            if filter.decode_and_match(&soa, idx).is_none() {
                 continue;
             }
             let mut cached_header: Option<(String, String)> = None;
@@ -834,9 +887,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     cached_header = Some((acc, desc));
                 }
             }
-            if let Some(hit) =
-                self.build_chain_search_hit_with_header(cid, min_plddt, cached_header)
-            {
+            if let Some(hit) = self.build_chain_search_hit_with_header(cid, filter, cached_header) {
                 seen.insert(cid);
                 out.push(hit);
             }
@@ -1204,6 +1255,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .license_kind(c_idx)
             .or_else(|| state0_conf.license_kind())
             .unwrap_or_else(|| source.default_license_kind());
+        let col0_quality_q = soa.mean_plddt_q(c_idx);
+        let col1_worst_quality_q = soa.min_plddt_q(c_idx);
+        let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(source, col0_quality_q);
 
         let bound_cofactors = soa.chain_cofactors(c_idx);
         let cofactor_contact_positions = soa.chain_cofactor_contact_positions(c_idx).to_vec();
@@ -1217,7 +1271,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             seq_hash,
             span,
             full_chain_len: span.len.get(),
-            mean_plddt: state0_conf.mean_plddt,
+            mean_plddt,
+            mean_b_factor,
+            col0_quality_q,
+            col1_worst_quality_q,
             resolution,
             source,
             license,
@@ -1230,8 +1287,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         })
     }
 
-    /// Loads only the `State 0` reference `AnchoredTorsionFrame`, `mean_plddt`, and `StructureSource`
-    /// for `chain_id` without decoding variant conformations `1..M`.
+    /// Loads only the `State 0` reference `AnchoredTorsionFrame`, modality-tagged `mean_quality_q`,
+    /// and `StructureSource` for `chain_id` without decoding variant conformations `1..M`.
     pub fn load_state0_frame(
         &self,
         chain_id: P3dChainId,
@@ -1252,7 +1309,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let src = state0_conf
             .source()
             .unwrap_or(StructureSource::AfdbSwissProt);
-        Ok((frame, state0_conf.mean_plddt, src))
+        Ok((frame, state0_conf.mean_quality_q, src))
     }
 }
 
@@ -1294,7 +1351,8 @@ mod tests {
                 span,
                 resolution: ExperimentalResolution::from_angstroms(1.8),
                 source: StructureSource::WwPdb,
-                mean_plddt: 95,
+                col0_quality_q: 36,
+                col1_worst_quality_q: 44,
                 residues,
                 states_3di,
                 state0_frame,

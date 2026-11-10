@@ -12,8 +12,8 @@ pub mod mmcif;
 pub mod pdb;
 
 pub use crate::export::{
-    MmcifTemplateExportSpec, PdbExportSpec, format_mmcif_template, format_pdb_with_provenance,
-    residue_to_three_letter,
+    ExportTempFactorTrack, MmcifTemplateExportSpec, PdbExportSpec, format_mmcif_template,
+    format_pdb_with_provenance, residue_to_three_letter,
 };
 pub use mmcif::*;
 pub use pdb::*;
@@ -27,7 +27,9 @@ use crate::state3di::extract_3di_sequence;
 use core::num::NonZeroU16;
 use pvault_core::types::{
     COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, ExperimentalResolution,
-    MAX_COFACTORS_PER_CHAIN, Residue, State3Di, StructureSource, TaxId,
+    MAX_COFACTORS_PER_CHAIN, Residue, State3Di, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
+    decode_modality_scalar_quality, dequantize_experimental_bfactor_half,
+    quantize_experimental_bfactor_half,
 };
 use std::fmt::Write as _;
 
@@ -286,8 +288,7 @@ pub struct ResidueAtomAccumulator {
     pub sidechain_coords: [[f32; 3]; 6],
     pub sidechain_count: u8,
     pub present_mask: u8,
-    pub b_factor_sum: f32,
-    pub b_factor_count: u8,
+    pub ca_b_factor: f32,
     pub res_seq: i32,
     pub ins_code: u8,
     pub residue: Residue,
@@ -304,8 +305,7 @@ impl ResidueAtomAccumulator {
             sidechain_coords: [[0.0; 3]; 6],
             sidechain_count: 0,
             present_mask: 0,
-            b_factor_sum: 0.0,
-            b_factor_count: 0,
+            ca_b_factor: 0.0,
             res_seq,
             ins_code,
             residue,
@@ -315,14 +315,18 @@ impl ResidueAtomAccumulator {
     #[inline]
     pub fn record_atom(&mut self, slot: BackboneAtomSlot, xyz: [f32; 3], b_factor: f32) {
         let bit = slot.bit();
-        // Keep the first occurrence (e.g. "O" over "OXT" or primary altloc 'A')
+        // Keep the first occurrence (e.g. "O" over "OXT" or primary altloc 'A'), ensuring
+        // primary-altloc CA B-factor / pLDDT extraction is 100% invariant to atom row order.
         if (self.present_mask & bit) == 0 {
             self.coords[slot as usize] = xyz;
             self.present_mask |= bit;
-        }
-        if slot == BackboneAtomSlot::Ca || self.b_factor_count == 0 {
-            self.b_factor_sum += b_factor;
-            self.b_factor_count = self.b_factor_count.saturating_add(1);
+            if slot == BackboneAtomSlot::Ca {
+                self.ca_b_factor = if b_factor.is_finite() && b_factor > 0.0 {
+                    b_factor
+                } else {
+                    0.0
+                };
+            }
         }
     }
 
@@ -389,15 +393,11 @@ impl ResidueAtomAccumulator {
 
     #[inline]
     #[must_use]
-    pub fn mean_b_factor(&self) -> f32 {
-        if self.b_factor_count == 0 {
-            0.0
-        } else {
-            self.b_factor_sum / f32::from(self.b_factor_count)
-        }
+    pub const fn ca_b_factor(&self) -> f32 {
+        self.ca_b_factor
     }
 
-    /// Finalizes `(BackboneResidueAtoms, mean_b_factor)`, analytically reconstructing missing `O`
+    /// Finalizes `(BackboneResidueAtoms, ca_b_factor)`, analytically reconstructing missing `O`
     /// or `CB` coordinates if only `(N, CA, C)` were modeled in the experimental structure.
     #[must_use]
     pub fn finalize(&self, next_n: Option<[f32; 3]>) -> Option<(BackboneResidueAtoms, f32)> {
@@ -429,10 +429,182 @@ impl ResidueAtomAccumulator {
             nerf_place_atom_with_sincos(n, c, ca, geom_ca_cb, cb_sin, cb_cos)
         };
 
-        Some((
-            BackboneResidueAtoms { n, ca, c, o, cb },
-            self.mean_b_factor(),
-        ))
+        Some((BackboneResidueAtoms { n, ca, c, o, cb }, self.ca_b_factor))
+    }
+}
+
+/// Modality-pure quantized per-residue and chain-scalar quality output (`RM-120`,
+/// `INV-P3D-PER-RESIDUE-CONFIDENCE`, `INV-P3D-PACK-NMR-ELISION`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuantizedChainQuality {
+    /// Per-residue quantized quality (`Vec::new()` when elided on NMR or coordinate-only chains;
+    /// otherwise `len == residues.len()`, storing `0..=100` `pLDDT` on predicted chains or
+    /// `0` unannotated / `1..=255` `0.5 Å²` half-steps on experimental chains).
+    pub quality_q: Vec<u8>,
+    /// Section 4 Column `0` / Section 2 `RawConformationEntry::mean_quality_q` union byte.
+    pub col0_mean_q: u8,
+    /// Section 4 Column `1` worst-case quality union byte (`min_plddt_q` or `max_bfactor_h`).
+    pub col1_worst_q: u8,
+}
+
+/// Quantizes per-residue $C_\alpha$ `B_iso_or_equiv` / `tempFactor` values according to modality:
+/// - **Experimental (`is_experimental == true`)**:
+///   - All `b_i <= 0.0` (e.g. Solution NMR): elides `quality_q` (`0 B`), `col0 = 0`, `col1 = 0`.
+///   - Any `b_i > 0.0`: `quality_q[i] = 0` where `b_i <= 0.0` and `1..=255` (`0.5 Å²` steps) where
+///     `b_i > 0.0`; `col0_mean_q` averages strictly over `{b_i | b_i > 0.0}`; `col1_worst_q = max_i`.
+/// - **Predicted (`is_experimental == false`)**:
+///   - All `b_i <= 0.0` and `global_plddt_override.is_none()` (coordinate-only upload): elides
+///     `quality_q` (`0 B`), `col0 = UNANNOTATED_PLDDT_SENTINEL` (`255`), `col1 = 255`.
+///   - Otherwise: `quality_q[i] = round(clamp(eff_b_i, 0.0, 100.0))`, `col0_mean_q = round(mean)`,
+///     `col1_worst_q = min_i`.
+#[must_use]
+pub fn quantize_chain_quality(
+    raw_b_factors: &[f32],
+    global_plddt_override: Option<f32>,
+    is_experimental: bool,
+) -> QuantizedChainQuality {
+    if is_experimental {
+        let mut pos_sum = 0.0_f64;
+        let mut pos_count = 0usize;
+        for &b in raw_b_factors {
+            if b.is_finite() && b > 0.0 {
+                pos_sum += f64::from(b);
+                pos_count += 1;
+            }
+        }
+        if pos_count == 0 {
+            return QuantizedChainQuality {
+                quality_q: Vec::new(),
+                col0_mean_q: 0,
+                col1_worst_q: 0,
+            };
+        }
+        let mut quality_q = Vec::with_capacity(raw_b_factors.len());
+        let mut max_q = 0u8;
+        for &b in raw_b_factors {
+            let q = if b.is_finite() && b > 0.0 {
+                quantize_experimental_bfactor_half(b)
+            } else {
+                0
+            };
+            max_q = max_q.max(q);
+            quality_q.push(q);
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "Positive residue count is bounded and positive mean B-factor is quantized into 1..=255"
+        )]
+        let mean_pos_b = (pos_sum / (pos_count as f64)) as f32;
+        return QuantizedChainQuality {
+            quality_q,
+            col0_mean_q: quantize_experimental_bfactor_half(mean_pos_b),
+            col1_worst_q: max_q,
+        };
+    }
+
+    let any_pos = raw_b_factors.iter().any(|&b| b.is_finite() && b > 0.0);
+    let valid_global = global_plddt_override.filter(|g| g.is_finite() && *g >= 0.0);
+    if raw_b_factors.is_empty() || (!any_pos && valid_global.is_none()) {
+        return QuantizedChainQuality {
+            quality_q: Vec::new(),
+            col0_mean_q: UNANNOTATED_PLDDT_SENTINEL,
+            col1_worst_q: UNANNOTATED_PLDDT_SENTINEL,
+        };
+    }
+
+    let mut quality_q = Vec::with_capacity(raw_b_factors.len());
+    let mut sum_eff = 0.0_f64;
+    let mut min_q = 100u8;
+    for &b in raw_b_factors {
+        let eff = if any_pos {
+            if b.is_finite() {
+                b.clamp(0.0, 100.0)
+            } else {
+                0.0
+            }
+        } else {
+            valid_global.unwrap_or(0.0).clamp(0.0, 100.0)
+        };
+        sum_eff += f64::from(eff);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "eff is clamped to [0.0, 100.0] before u8 cast"
+        )]
+        let q = eff.round().clamp(0.0, 100.0) as u8;
+        min_q = min_q.min(q);
+        quality_q.push(q);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Mean predicted pLDDT is clamped to [0.0, 100.0] before u8 cast"
+    )]
+    let col0_mean_q = ((sum_eff / (raw_b_factors.len() as f64)) as f32)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    QuantizedChainQuality {
+        quality_q,
+        col0_mean_q,
+        col1_worst_q: min_q,
+    }
+}
+
+/// Recomputes modality-pure `(mean_plddt, mean_b_factor)` summary scalars from a sliced `quality_q`
+/// sub-range (used by domain slicing so cropped disordered tails never contaminate sub-domain scalars).
+#[must_use]
+pub fn recompute_quality_scalars_from_slice(
+    quality_q: &[u8],
+    is_experimental: bool,
+) -> (Option<u8>, Option<f32>) {
+    if quality_q.is_empty() {
+        return (None, None);
+    }
+    if is_experimental {
+        let mut pos_sum = 0.0_f64;
+        let mut pos_count = 0usize;
+        for &q in quality_q {
+            if let Some(b_ang) = dequantize_experimental_bfactor_half(q) {
+                pos_sum += f64::from(b_ang);
+                pos_count += 1;
+            }
+        }
+        if pos_count == 0 {
+            (None, None)
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "Domain slice length fits in f64/f32 and positive B-factor mean is rounded to 0.01 A^2"
+            )]
+            let mean_b = (((pos_sum / (pos_count as f64)) * 100.0).round() / 100.0) as f32;
+            (None, Some(mean_b))
+        }
+    } else {
+        let mut sum_p = 0u64;
+        let mut count_p = 0u64;
+        for &q in quality_q {
+            if q <= 100 {
+                sum_p += u64::from(q);
+                count_p += 1;
+            }
+        }
+        if count_p == 0 {
+            (None, None)
+        } else {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "Mean over 0..=100 pLDDT values is clamped to [0.0, 100.0]"
+            )]
+            let mean_p = ((sum_p as f64) / (count_p as f64))
+                .round()
+                .clamp(0.0, 100.0) as u8;
+            (Some(mean_p), None)
+        }
     }
 }
 
@@ -443,19 +615,43 @@ pub struct ParsedConformationModel {
     pub residues: Vec<Residue>,
     pub atoms: Vec<BackboneResidueAtoms>,
     pub chi_radians_per_res: Vec<[f32; 4]>,
-    pub mean_plddt: u8,
+    pub raw_b_factors: Vec<f32>,
+    pub global_plddt_override: Option<f32>,
     pub span_start_1based: u16,
 }
 
 impl ParsedConformationModel {
+    /// Quantizes per-residue and chain-scalar quality for the given `StructureSource`.
+    #[must_use]
+    pub fn quantize_quality(&self, source: StructureSource) -> QuantizedChainQuality {
+        quantize_chain_quality(
+            &self.raw_b_factors,
+            self.global_plddt_override,
+            source.is_experimental(),
+        )
+    }
+
     /// Extracts an [`AnchoredTorsionFrame`] from this conformational model's backbone atoms and
-    /// parsed IUPAC sidechain `chi_1..chi_4` dihedral angles.
+    /// parsed IUPAC sidechain `chi_1..chi_4` dihedral angles (without source quality metadata).
     pub fn to_anchored_torsion_frame(&self) -> anyhow::Result<AnchoredTorsionFrame> {
         AnchoredTorsionFrame::from_cartesian(
             &self.residues,
             &self.atoms,
             Some(&self.chi_radians_per_res),
         )
+    }
+
+    /// Extracts an [`AnchoredTorsionFrame`] populated with modality-pure per-residue `quality_q`
+    /// alongside its [`QuantizedChainQuality`] summary columns.
+    pub fn to_anchored_torsion_frame_for_source(
+        &self,
+        source: StructureSource,
+    ) -> anyhow::Result<(AnchoredTorsionFrame, QuantizedChainQuality)> {
+        let q = self.quantize_quality(source);
+        let frame = self
+            .to_anchored_torsion_frame()?
+            .with_quality_q(q.quality_q.clone())?;
+        Ok((frame, q))
     }
 }
 
@@ -1305,12 +1501,12 @@ impl ChainModelBuilder {
         ins_code: u8,
         slot: BackboneAtomSlot,
     ) -> bool {
-        if slot == BackboneAtomSlot::Ca {
-            return true;
+        if slot != BackboneAtomSlot::Ca {
+            return false;
         }
         match self.accumulators.last() {
             Some(last) if last.res_seq == res_seq && last.ins_code == ins_code => {
-                last.b_factor_count == 0
+                (last.present_mask & BackboneAtomSlot::Ca.bit()) == 0
             }
             _ => true,
         }
@@ -1398,19 +1594,19 @@ impl ChainModelBuilder {
         let mut residues = Vec::with_capacity(valid_indices.len());
         let mut atoms = Vec::with_capacity(valid_indices.len());
         let mut chi_radians_per_res = Vec::with_capacity(valid_indices.len());
-        let mut b_sum = 0.0f64;
+        let mut raw_b_factors = Vec::with_capacity(valid_indices.len());
 
         for (pos, &idx) in valid_indices.iter().enumerate() {
             let acc = &self.accumulators[idx];
             let next_n = valid_indices
                 .get(pos + 1)
                 .map(|&next_idx| self.accumulators[next_idx].coords[BackboneAtomSlot::N as usize]);
-            let (bb_atoms, mean_b) = acc.finalize(next_n)?;
+            let (bb_atoms, ca_b) = acc.finalize(next_n)?;
             let chi_rads = acc.finalize_chi_radians(&bb_atoms);
             residues.push(acc.residue);
             atoms.push(bb_atoms);
             chi_radians_per_res.push(chi_rads);
-            b_sum += f64::from(mean_b);
+            raw_b_factors.push(ca_b);
         }
 
         let (bound_cofactors, cofactor_contact_positions) = if self.model_num == 1 {
@@ -1424,20 +1620,6 @@ impl ChainModelBuilder {
             (Vec::new(), Vec::new())
         };
 
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "Residue count is bounded and mean B-factor/pLDDT is clamped to [0, 100]"
-        )]
-        let mean_b_factor = (b_sum / (residues.len() as f64)) as f32;
-        let plddt_f32 = global_plddt_override.unwrap_or(mean_b_factor);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "Explicitly clamped to [0.0, 100.0] before u8 cast"
-        )]
-        let mean_plddt = plddt_f32.round().clamp(0.0, 100.0) as u8;
-
         let first_res_seq = self.accumulators[valid_indices[0]].res_seq;
         let span_start_1based = align_begin_override
             .unwrap_or_else(|| u16::try_from(first_res_seq.max(1)).unwrap_or(1));
@@ -1450,7 +1632,8 @@ impl ChainModelBuilder {
                 residues,
                 atoms,
                 chi_radians_per_res,
-                mean_plddt,
+                raw_b_factors,
+                global_plddt_override,
                 span_start_1based,
             },
             bound_cofactors,
@@ -1623,16 +1806,18 @@ pub fn looks_like_inline_structure_text(raw_query: &str) -> bool {
 }
 
 /// In-memory encoded `State3Di-v2` + `AnchoredTorsionFrame` query produced from an inline `.pdb` or `.cif`
-/// structure payload (`RM-45`, `INV-INLINE-3DI-QUERY-ENCODE`).
+/// structure payload (`RM-45`, `INV-INLINE-3DI-QUERY-ENCODE`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
 #[derive(Clone, Debug)]
 pub struct InlineStructureQuery {
     pub accession: String,
     pub chain_label: String,
+    pub source: StructureSource,
     pub residues: Vec<Residue>,
     pub atoms: Vec<BackboneResidueAtoms>,
     pub states_3di: Vec<State3Di>,
     pub frame: AnchoredTorsionFrame,
-    pub mean_plddt: u8,
+    pub mean_plddt: Option<u8>,
+    pub mean_b_factor: Option<f32>,
 }
 
 /// Parses an in-memory `.pdb` or `.cif` coordinate string, enforces `MAX_INLINE_STRUCTURE_BYTES` (`4 MiB`)
@@ -1662,19 +1847,18 @@ pub fn encode_inline_structure_query(raw_text: &str) -> anyhow::Result<InlineStr
         );
     }
     let states_3di = extract_3di_sequence(&model.atoms);
-    let frame = AnchoredTorsionFrame::from_cartesian(
-        &model.residues,
-        &model.atoms,
-        Some(&model.chi_radians_per_res),
-    )?;
+    let (frame, q) = model.to_anchored_torsion_frame_for_source(chain.source)?;
+    let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(chain.source, q.col0_mean_q);
     Ok(InlineStructureQuery {
         accession: chain.primary_accession,
         chain_label: chain.chain_label,
+        source: chain.source,
         residues: model.residues,
         atoms: model.atoms,
         states_3di,
         frame,
-        mean_plddt: model.mean_plddt,
+        mean_plddt,
+        mean_b_factor,
     })
 }
 
@@ -1850,25 +2034,32 @@ ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
             c.models[0].residues,
             vec![Residue::M, Residue::A, Residue::S]
         );
-        assert_eq!(c.models[0].mean_plddt, 93);
-
-        let frame = AnchoredTorsionFrame::from_cartesian(
-            &c.models[0].residues,
-            &c.models[0].atoms,
-            Some(&c.models[0].chi_radians_per_res),
-        )
-        .unwrap();
+        let (frame, q) = c.models[0]
+            .to_anchored_torsion_frame_for_source(c.source)
+            .unwrap();
+        // Global override is 93.4 -> 93, while per-residue CA pLDDTs [46.33, 56.21, 66.77] are preserved!
+        assert_eq!(q.quality_q, vec![46, 56, 67]);
+        assert_eq!(q.col0_mean_q, 56);
+        assert_eq!(q.col1_worst_q, 46);
         let pdb_text = format_pdb_with_provenance(&PdbExportSpec {
             accession: &c.primary_accession,
             description: &c.description,
             residues: &c.models[0].residues,
             frame: &frame,
             span_start_1based: 1,
-            mean_plddt: c.models[0].mean_plddt,
+            temp_factors: ExportTempFactorTrack::from_frame_and_scalars(
+                &frame,
+                false,
+                Some(q.col0_mean_q),
+                None,
+            ),
             provenance: None,
         })
         .unwrap();
         assert!(pdb_text.contains("REMARK 800"));
+        assert!(pdb_text.contains(" 46.00 "));
+        assert!(pdb_text.contains(" 56.00 "));
+        assert!(pdb_text.contains(" 67.00 "));
 
         let reparsed = parse_pdb_bytes(pdb_text.as_bytes(), Some("P0A6F5.pdb")).unwrap();
         assert_eq!(reparsed.len(), 1);

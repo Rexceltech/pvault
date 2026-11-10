@@ -1048,7 +1048,11 @@ impl HoistedClusterEpistasisTable {
         wt_b: Residue,
         mut_b: Residue,
     ) -> f32 {
-        if self.sampled_rows == 0 || !self.are_columns_coupled_3d(col_a, col_b) {
+        if self.sampled_rows == 0
+            || col_a >= self.col_residue_masks.len()
+            || col_b >= self.col_residue_masks.len()
+            || !self.are_columns_coupled_3d(col_a, col_b)
+        {
             return 0.0;
         }
         let masks_a = &self.col_residue_masks[col_a];

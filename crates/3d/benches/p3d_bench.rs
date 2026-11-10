@@ -7,9 +7,9 @@
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_3d::constellation::ConstellationSpec;
-use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
+use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
 use pvault_3d::hse::{
-    ResidueEvolutionaryPrior, compute_spatial_conservation_hse_and_sap,
+    PerResidue3dQuality, ResidueEvolutionaryPrior, compute_spatial_conservation_hse_and_sap,
     detect_serp_crystallization_patches, propose_pross_surface_rescue,
 };
 use pvault_3d::metrics::{LddtInclusionRadius, compute_ca_lddt_normalized};
@@ -238,7 +238,10 @@ fn bench_p3d(c: &mut Criterion) {
             residues: &fx300.seq,
             frame: &fx300.frame,
             span_start_1based: 1,
-            mean_plddt: 92,
+            temp_factors: ExportTempFactorTrack::PredictedPlddt {
+                per_residue: &[],
+                fallback_mean: Some(92),
+            },
             provenance: None,
         })
         .expect("format_pdb");
@@ -300,6 +303,7 @@ fn bench_p3d(c: &mut Criterion) {
                 black_box(&fx.atoms),
                 black_box(&hotspots),
                 black_box(&priors),
+                PerResidue3dQuality::Unannotated,
             );
             black_box((pross.len(), serp.len()))
         });

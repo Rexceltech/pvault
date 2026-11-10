@@ -470,10 +470,19 @@ impl<S: VaultStorage> VaultService<S> {
                     .iter()
                     .map(|c| c.shannon_entropy_bits)
                     .collect();
-                let (_, s) = pvault_3d::compute_spatial_conservation_hse_and_sap(
-                    &atoms0,
-                    Some(&residues),
-                    Some(&col_entropies),
+                let is_exp = resolved_3d
+                    .structure_source
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental);
+                let (_, s) = pvault_3d::compute_spatial_conservation_hse_sap_with_input(
+                    &pvault_3d::HseSapInput {
+                        residues: Some(&residues),
+                        col_entropies: Some(&col_entropies),
+                        quality_track: pvault_3d::PerResidue3dQuality::from_quality_q(
+                            is_exp,
+                            &resolved_3d.ensemble.state0.quality_q,
+                        ),
+                        ..pvault_3d::HseSapInput::new(&atoms0)
+                    },
                 );
                 s
             });
@@ -694,8 +703,12 @@ impl<S: VaultStorage> VaultService<S> {
         let mut pross_rescue_mutations =
             pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
         pross_rescue_mutations.truncate(max_mutations);
-        let mut serp_patches =
-            pvault_3d::detect_serp_crystallization_patches(atoms0, hse_sap_slice, &priors);
+        let mut serp_patches = pvault_3d::detect_serp_crystallization_patches(
+            atoms0,
+            hse_sap_slice,
+            &priors,
+            p3d_ctx.quality_track(),
+        );
         serp_patches.truncate(max_patches);
 
         ConstructRescueReportDto {

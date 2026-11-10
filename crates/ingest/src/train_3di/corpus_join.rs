@@ -9,11 +9,12 @@ use flate2::read::GzDecoder;
 use pvault_3d::nerf::{BackboneResidueAtoms, compute_kabsch_tm_score_normalized, dist_sq};
 use pvault_3d::state3di::extract_3di_descriptors;
 use pvault_3d::state3di_weights::{DEFAULT_3DI_VQVAE_WEIGHTS, NUM_3DI_FEATURES};
-use pvault_core::types::{ByteExtent, P3dChainId};
+use pvault_core::types::{ByteExtent, P3dChainId, SoaStructure3dView, StructureSource};
 use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::format::PinnedIndexView;
 use pvault_storage::metadata::SortedStemJoinCursor;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
+use pvault_storage::p3d::format::P3dPinnedIndexView;
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
 use rayon::prelude::*;
@@ -36,7 +37,20 @@ struct ChainJoinProbe<'a> {
     probe: &'a str,
     p3d_cid: P3dChainId,
     span_len: u16,
-    mean_plddt: u8,
+}
+
+#[inline]
+fn passes_train_3di_quality_gate(soa: &SoaStructure3dView<'_>, idx: usize, min_plddt: u8) -> bool {
+    let src = soa.source(idx).unwrap_or(StructureSource::AfdbSwissProt);
+    if src.is_experimental() {
+        let res_h = soa.resolution_hundredths_at(idx);
+        res_h == 0 || res_h <= 350
+    } else {
+        min_plddt == 0
+            || soa
+                .predicted_mean_plddt_at(idx)
+                .is_some_and(|p| p >= min_plddt)
+    }
 }
 
 /// Parses `Pfam-A.clans.tsv.gz` (or uncompressed `.tsv`) into a map `PFxxxxx -> CLxxxx`.
@@ -75,6 +89,7 @@ pub fn load_pfam_clans_tsv(path: &Path) -> anyhow::Result<HashMap<String, String
 
 fn collect_stem_matches_for_chain(
     cursor: &mut SortedStemJoinCursor<'_>,
+    p3d_view: &P3dPinnedIndexView<'_>,
     v_view: &PinnedIndexView<'_>,
     query: ChainJoinProbe<'_>,
     out: &mut Vec<JoinedPfamDomainRef>,
@@ -116,7 +131,7 @@ fn collect_stem_matches_for_chain(
             p3d_chain_id: query.p3d_cid,
             dom_start0,
             dom_len,
-            mean_plddt: query.mean_plddt,
+            priority_key: p3d_view.chain_priority_key(query.p3d_cid, Some(dom_len)),
         });
     });
 }
@@ -130,7 +145,7 @@ fn scan_vault_primary_and_secondary_joins(
     let p3d_view = p3d.index_view();
     let p3d_meta = p3d.metadata();
     let chains = p3d_view.chains();
-    let confs = p3d_view.confs();
+    let soa = p3d_view.soa_3d();
     let v_view = vault.index_view();
     let v_meta = vault.metadata();
     let p3d_buckets = p3d_meta.bucket_count();
@@ -150,25 +165,22 @@ fn scan_vault_primary_and_secondary_joins(
                     if idx >= chains.len() || acc.is_empty() {
                         return;
                     }
-                    let entry = &chains[idx];
-                    let Some(conf0) = confs.get(entry.first_conf_id as usize) else {
-                        return;
-                    };
-                    if conf0.mean_plddt < min_plddt {
+                    if !passes_train_3di_quality_gate(&soa, idx, min_plddt) {
                         return;
                     }
+                    let entry = &chains[idx];
                     let Some(p3d_cid) = P3dChainId::new(p3d_seq_id.get()) else {
                         return;
                     };
                     collect_stem_matches_for_chain(
                         &mut cursor,
+                        &p3d_view,
                         &v_view,
                         ChainJoinProbe {
                             vault_idx,
                             probe: acc,
                             p3d_cid,
                             span_len: entry.span_len,
-                            mean_plddt: conf0.mean_plddt,
                         },
                         &mut local,
                     );
@@ -197,25 +209,22 @@ fn scan_vault_primary_and_secondary_joins(
                     if idx >= chains.len() || sec.is_empty() {
                         continue;
                     }
-                    let entry = &chains[idx];
-                    let Some(conf0) = confs.get(entry.first_conf_id as usize) else {
-                        continue;
-                    };
-                    if conf0.mean_plddt < min_plddt {
+                    if !passes_train_3di_quality_gate(&soa, idx, min_plddt) {
                         continue;
                     }
+                    let entry = &chains[idx];
                     let Some(p3d_cid) = P3dChainId::new(chain_idx_u32) else {
                         continue;
                     };
                     collect_stem_matches_for_chain(
                         &mut cursor,
+                        &p3d_view,
                         &v_view,
                         ChainJoinProbe {
                             vault_idx,
                             probe: sec,
                             p3d_cid,
                             span_len: entry.span_len,
-                            mean_plddt: conf0.mean_plddt,
                         },
                         &mut local,
                     );
@@ -226,13 +235,14 @@ fn scan_vault_primary_and_secondary_joins(
         all_refs.extend(sec_refs);
     }
 
-    all_refs.sort_unstable_by_key(|r| (r.vault_idx, r.seq_id.get()));
+    all_refs.sort_unstable_by_key(|r| (r.vault_idx, r.seq_id.get(), r.priority_key));
     all_refs.dedup_by_key(|r| (r.vault_idx, r.seq_id.get()));
     all_refs
 }
 
-/// Joins `.p3d` chains (with `mean_plddt >= min_plddt`) against one or more Pfam `.pvault` readers,
-/// grouping joined domain slices by canonical Pfam family accession (`PFxxxxx`).
+/// Joins `.p3d` chains (predicted chains with `mean_plddt >= min_plddt` and experimental chains with
+/// `resolution <= 3.5 Å` or NMR) against one or more Pfam `.pvault` readers, grouping joined domain
+/// slices by canonical Pfam family accession (`PFxxxxx`).
 pub fn join_p3d_with_pfam_vaults(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     pfam_vaults: &[VaultReader<LocalMmapStorage>],
@@ -273,7 +283,7 @@ pub fn join_p3d_with_pfam_vaults(
         list.sort_unstable_by(|a, b| {
             b.is_centroid
                 .cmp(&a.is_centroid)
-                .then_with(|| b.mean_plddt.cmp(&a.mean_plddt))
+                .then_with(|| a.priority_key.cmp(&b.priority_key))
                 .then_with(|| a.pct_id_to_centroid.cmp(&b.pct_id_to_centroid))
                 .then_with(|| a.p3d_chain_id.get().cmp(&b.p3d_chain_id.get()))
         });

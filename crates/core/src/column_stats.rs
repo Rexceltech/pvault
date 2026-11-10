@@ -650,17 +650,28 @@ impl ColumnDistributionSummaryDto {
 }
 
 /// Persisted exact or startup-sampled column selectivity histograms (`CDF`) for a `.p3d` 3D structural vault
-/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-EXACT-INGEST-COLUMN-STATS`, `10 * 514 = 5,140 bytes`).
+/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-EXACT-INGEST-COLUMN-STATS`, `INV-P3D-PER-RESIDUE-CONFIDENCE`,
+/// `12 * 514 = 6,168 bytes`).
+///
+/// All four modality-partitioned quality histograms maintain `sample_count == N_total` so
+/// `range_survival_permille` and `lut_survival_permille` return exact joint chain survival
+/// $P(\text{modality} \land X \in S)$ (`INV-HIST-PRED-ORDER-2`):
+/// - `u8_col_cdf[0..=1]` (`MeanPlddt`, `MinPlddt`): annotated predicted chains record in `0..=100`;
+///   experimental and unannotated (`255`) chains record in sentinel bin `255`.
+/// - `mean_bfactor_cdf` / `max_bfactor_cdf`: positive experimental chains record in `1..=255`;
+///   predicted and unannotated/NMR (`0`) chains record in sentinel bin `0`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct P3dColumnStats {
     pub u8_col_cdf: [ColumnCdf256; Structure3dColumnId::COUNT],
+    pub mean_bfactor_cdf: ColumnCdf256,
+    pub max_bfactor_cdf: ColumnCdf256,
     pub resolution_cdf: ColumnCdf256,
     pub conf_count_cdf: ColumnCdf256,
     pub chain_len_cdf: ColumnCdf256,
 }
 
-const _: () = assert!(core::mem::size_of::<P3dColumnStats>() == 5_140);
+const _: () = assert!(core::mem::size_of::<P3dColumnStats>() == 6_168);
 const _: () = assert!(core::mem::align_of::<P3dColumnStats>() == 2);
 
 impl Default for P3dColumnStats {
@@ -678,10 +689,31 @@ impl P3dColumnStats {
     pub const fn empty() -> Self {
         Self {
             u8_col_cdf: [ColumnCdf256::EMPTY; Structure3dColumnId::COUNT],
+            mean_bfactor_cdf: ColumnCdf256::EMPTY,
+            max_bfactor_cdf: ColumnCdf256::EMPTY,
             resolution_cdf: ColumnCdf256::EMPTY,
             conf_count_cdf: ColumnCdf256::EMPTY,
             chain_len_cdf: ColumnCdf256::EMPTY,
         }
+    }
+}
+
+/// Maps a single `.p3d` chain's tagged Section 4 Column `0..=1` quality bytes onto the four
+/// joint-probability histogram bins `(mean_plddt_bin, min_plddt_bin, mean_bfactor_bin, max_bfactor_bin)`
+/// so all four `ColumnCdf256` tables preserve `sample_count == N_total` (`INV-HIST-PRED-ORDER-2`).
+#[inline]
+#[must_use]
+pub const fn p3d_joint_quality_histogram_bins(
+    is_experimental: bool,
+    col0_q: u8,
+    col1_q: u8,
+) -> (u8, u8, u8, u8) {
+    if is_experimental {
+        (255, 255, col0_q, col1_q)
+    } else {
+        let mean_plddt_bin = if col0_q <= 100 { col0_q } else { 255 };
+        let min_plddt_bin = if col1_q <= 100 { col1_q } else { 255 };
+        (mean_plddt_bin, min_plddt_bin, 0, 0)
     }
 }
 

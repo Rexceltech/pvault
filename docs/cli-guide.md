@@ -102,10 +102,12 @@ pvault search \
   --json
 
 # Foldseek-style State3Di-v2 structural homology search against a .p3d vault
+# (supports --min-plddt for predicted folds and --max-b-factor for crystallographic models)
 pvault search \
   --vault structures.p3d \
   --chain-3d "AF-P00533-F1" \
   --min-id 30 \
+  --max-b-factor 30.0 \
   --json
 ```
 
