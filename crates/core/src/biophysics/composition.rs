@@ -2458,15 +2458,100 @@ pub struct SolubleCoreCropDto {
     pub rationale: Vec<String>,
 }
 
-fn push_or_merge_topology_span(
+impl SolubleCoreCropDto {
+    /// Returns the maximum length (in residues) among all `LowComplexityIdr` topology spans
+    /// (`SEG20` non-hydrophobic low-complexity $\cup$ `TOP-IDP25` intrinsic disorder propensity,
+    /// `INV-IDR-PROPENSITY-SEPARATION-1`).
+    #[inline]
+    #[must_use]
+    pub fn max_idr_span_len(&self) -> u16 {
+        self.topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+            .map(|s| s.end_pos.saturating_sub(s.start_pos).saturating_add(1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns [`Self::max_idr_span_len`] quantized to `u8` with saturation sentinel `255`
+    /// (`TOPOLOGY_IDR_SENTINEL`).
+    #[inline]
+    #[must_use]
+    pub fn max_idr_span_len_q(&self) -> u8 {
+        let len = self.max_idr_span_len();
+        u8::try_from(len).unwrap_or(crate::types::TOPOLOGY_IDR_SENTINEL)
+    }
+
+    /// Returns `true` if `recommended_start_pos..=recommended_end_pos` still overlaps any
+    /// `TransmembraneHelix` topology span (e.g. when a multi-pass membrane protein lacks a
+    /// contiguous $\ge 40\text{ aa}$ soluble domain, `INV-CROP-TM-PARTITION-1`).
+    #[inline]
+    #[must_use]
+    pub fn contains_transmembrane_helix(&self) -> bool {
+        self.recommended_start_pos > 0
+            && self.recommended_end_pos >= self.recommended_start_pos
+            && self.topology_spans.iter().any(|s| {
+                s.kind == TopologySpanKind::TransmembraneHelix
+                    && s.start_pos <= self.recommended_end_pos
+                    && s.end_pos >= self.recommended_start_pos
+            })
+    }
+
+    /// Builds 0-based per-residue boolean exclusion masks (`len == seq_len`) for 3D surface
+    /// aggregation/thiol/PROSS/SERp (`surface_exclude_mask`, covering `SignalPeptide` and
+    /// `TransmembraneHelix`) and 3D Debye dipole integration (`dipole_exclude_mask`, additionally
+    /// covering cationic juxtamembrane stop-transfer flanks and $\ge 25\text{-aa}$ `LowComplexityIdr`
+    /// spans, `INV-3D-TOPOLOGY-SURFACE-MASK-1`).
+    #[must_use]
+    pub fn build_surface_and_dipole_exclusion_masks(
+        &self,
+        seq_len: usize,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let mut surface_mask = vec![false; seq_len];
+        let mut dipole_mask = vec![false; seq_len];
+        for span in &self.topology_spans {
+            let start_idx = usize::from(span.start_pos.saturating_sub(1)).min(seq_len);
+            let end_idx = usize::from(span.end_pos).min(seq_len);
+            if start_idx >= end_idx {
+                continue;
+            }
+            match span.kind {
+                TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix => {
+                    surface_mask[start_idx..end_idx].fill(true);
+                    let dipole_end = if span.kind == TopologySpanKind::TransmembraneHelix {
+                        end_idx.saturating_add(6).min(seq_len)
+                    } else {
+                        end_idx
+                    };
+                    dipole_mask[start_idx..dipole_end].fill(true);
+                }
+                TopologySpanKind::LowComplexityIdr => {
+                    if span
+                        .end_pos
+                        .saturating_sub(span.start_pos)
+                        .saturating_add(1)
+                        >= 25
+                    {
+                        dipole_mask[start_idx..end_idx].fill(true);
+                    }
+                }
+                TopologySpanKind::CoiledCoil => {}
+            }
+        }
+        (surface_mask, dipole_mask)
+    }
+}
+
+fn push_or_merge_topology_span_with_gap(
     spans: &mut Vec<TopologySpanDto>,
     kind: TopologySpanKind,
     start_pos: u16,
     end_pos: u16,
     score: f32,
+    max_gap: u16,
 ) {
     if let Some(last) = spans.iter_mut().rev().find(|s| s.kind == kind)
-        && start_pos <= last.end_pos.saturating_add(1)
+        && start_pos <= last.end_pos.saturating_add(max_gap.saturating_add(1))
     {
         last.end_pos = last.end_pos.max(end_pos);
         if score > last.peak_score {
@@ -2729,6 +2814,58 @@ fn append_coiled_coil_topology_spans(
     }
 }
 
+/// Campen et al. (2008) `TOP-IDP` / Uversky charge-hydropathy intrinsic disorder propensity weights
+/// indexed by `Residue::as_u8() & 0x1F` (`INV-IDR-PROPENSITY-SEPARATION-1`).
+///
+/// Order-promoting core residues (`W, F, Y, C, I, L, M, V`) carry negative weights (`-6..-2`);
+/// disorder-promoting coil/proline/polar residues (`P = +4`, `S, T, G, E, Q = +2`, `D, K, R, A = +1`)
+/// carry positive weights.
+const TOP_IDP_PROPENSITY_WEIGHTS_32: [i8; 32] = [
+    1,  // 0: A
+    -5, // 1: C
+    1,  // 2: D
+    2,  // 3: E
+    -5, // 4: F
+    2,  // 5: G
+    0,  // 6: H
+    -4, // 7: I
+    1,  // 8: K
+    -3, // 9: L
+    -3, // 10: M
+    0,  // 11: N
+    4,  // 12: P
+    2,  // 13: Q
+    1,  // 14: R
+    2,  // 15: S
+    2,  // 16: T
+    -2, // 17: V
+    -6, // 18: W
+    -4, // 19: Y
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Bitmask of order-promoting hydrophobic/aromatic/cysteine core residues (`C, F, I, L, M, V, W, Y`).
+const ORDER_PROMOTING_AA_MASK: u32 =
+    (1 << 1) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18) | (1 << 19);
+
+const IDR_PROPENSITY_WINDOW: usize = 25;
+const IDR_PROPENSITY_THRESHOLD: i32 = 28;
+const IDR_MAX_ORDER_RESIDUES: i32 = 5;
+const IDR_GAP_BRIDGE_RESIDUES: u16 = 5;
+/// Maximum 20-residue Kyte-Doolittle sum (in tenths, `< +1.00` mean KD) permitted for a `SEG20`
+/// low-complexity window to qualify as a polar/non-hydrophobic IDR rather than a hydrophobic
+/// homopolymer (`LLLLLLLL...`).
+const SEG20_MAX_HYDROPHOBIC_KD_TENTHS: i32 = 200;
+
+#[inline]
+const fn is_order_promoting_code(code: usize) -> i32 {
+    if code < 20 && ((ORDER_PROMOTING_AA_MASK >> code) & 1) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -2745,27 +2882,32 @@ fn append_seg_idr_topology_spans(
     }
     let mut counts = [0u8; 20];
     let mut sum_q10 = 0i32;
+    let mut kd_sum = 0i32;
     for &r in &residues[mature_start..mature_start + SEG_IDR_WINDOW] {
         let idx = usize::from(r.as_u8() & 0x1F);
+        kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[idx]);
         if idx < 20 {
             let c = usize::from(counts[idx]).min(SEG_IDR_WINDOW);
             sum_q10 += i32::from(SEG20_ENTROPY_DELTA_Q10[c]);
             counts[idx] += 1;
         }
     }
-    if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
+    if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 && kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS {
         let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
-        push_or_merge_topology_span(
+        push_or_merge_topology_span_with_gap(
             spans,
             TopologySpanKind::LowComplexityIdr,
             (mature_start + 1) as u16,
             (mature_start + SEG_IDR_WINDOW) as u16,
             (h_bits * 100.0).round() / 100.0,
+            0,
         );
     }
     for i in (mature_start + SEG_IDR_WINDOW)..seq_len {
         let out_idx = usize::from(residues[i - SEG_IDR_WINDOW].as_u8() & 0x1F);
         let in_idx = usize::from(residues[i].as_u8() & 0x1F);
+        kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[in_idx])
+            - i32::from(KYTE_DOOLITTLE_TENTHS_32[out_idx]);
         if out_idx != in_idx {
             if out_idx < 20 {
                 let c_out = usize::from(counts[out_idx]);
@@ -2778,17 +2920,123 @@ fn append_seg_idr_topology_spans(
                 counts[in_idx] += 1;
             }
         }
-        if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 {
+        if sum_q10 >= SEG20_LOW_COMPLEXITY_SUM_Q10 && kd_sum < SEG20_MAX_HYDROPHOBIC_KD_TENTHS {
             let h_bits = (4.321_928 - (sum_q10 as f32) / (20.0 * 1024.0)).max(0.0);
-            push_or_merge_topology_span(
+            push_or_merge_topology_span_with_gap(
                 spans,
                 TopologySpanKind::LowComplexityIdr,
                 (i + 2 - SEG_IDR_WINDOW) as u16,
                 (i + 1) as u16,
                 (h_bits * 100.0).round() / 100.0,
+                0,
             );
         }
     }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "Sequence lengths are bounded to <= u16::MAX and propensity scores fit in f32"
+)]
+fn append_idr_propensity_topology_spans(
+    residues: &[Residue],
+    mature_start: usize,
+    seq_len: usize,
+    spans: &mut Vec<TopologySpanDto>,
+) {
+    if seq_len.saturating_sub(mature_start) < IDR_PROPENSITY_WINDOW {
+        return;
+    }
+    let mut prop_sum = 0i32;
+    let mut order_cnt = 0i32;
+    for &r in &residues[mature_start..mature_start + IDR_PROPENSITY_WINDOW] {
+        let code = usize::from(r.as_u8() & 0x1F);
+        prop_sum += i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[code]);
+        order_cnt += is_order_promoting_code(code);
+    }
+    let mut raw_idr = Vec::new();
+    if prop_sum >= IDR_PROPENSITY_THRESHOLD && order_cnt <= IDR_MAX_ORDER_RESIDUES {
+        push_or_merge_topology_span_with_gap(
+            &mut raw_idr,
+            TopologySpanKind::LowComplexityIdr,
+            (mature_start + 1) as u16,
+            (mature_start + IDR_PROPENSITY_WINDOW) as u16,
+            ((prop_sum as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0,
+            IDR_GAP_BRIDGE_RESIDUES,
+        );
+    }
+    for i in (mature_start + IDR_PROPENSITY_WINDOW)..seq_len {
+        let out_code = usize::from(residues[i - IDR_PROPENSITY_WINDOW].as_u8() & 0x1F);
+        let in_code = usize::from(residues[i].as_u8() & 0x1F);
+        prop_sum += i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[in_code])
+            - i32::from(TOP_IDP_PROPENSITY_WEIGHTS_32[out_code]);
+        order_cnt += is_order_promoting_code(in_code) - is_order_promoting_code(out_code);
+        if prop_sum >= IDR_PROPENSITY_THRESHOLD && order_cnt <= IDR_MAX_ORDER_RESIDUES {
+            push_or_merge_topology_span_with_gap(
+                &mut raw_idr,
+                TopologySpanKind::LowComplexityIdr,
+                (i + 2 - IDR_PROPENSITY_WINDOW) as u16,
+                (i + 1) as u16,
+                ((prop_sum as f32) / (IDR_PROPENSITY_WINDOW as f32) * 100.0).round() / 100.0,
+                IDR_GAP_BRIDGE_RESIDUES,
+            );
+        }
+    }
+    for span in raw_idr {
+        push_clipped_idr_span(spans, span.start_pos, span.end_pos, span.peak_score);
+    }
+}
+
+fn push_clipped_idr_span(
+    spans: &mut Vec<TopologySpanDto>,
+    mut start_pos: u16,
+    mut end_pos: u16,
+    score: f32,
+) {
+    const MIN_IDR_SPAN_LEN_U16: u16 = 20;
+
+    for tm_span in spans
+        .iter()
+        .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+    {
+        let tm_s = tm_span.start_pos;
+        let tm_e = tm_span.end_pos;
+        if start_pos >= tm_s && end_pos <= tm_e {
+            return;
+        }
+        if start_pos < tm_s && end_pos >= tm_s && end_pos <= tm_e {
+            end_pos = tm_s.saturating_sub(1);
+        } else if start_pos >= tm_s && start_pos <= tm_e && end_pos > tm_e {
+            start_pos = tm_e.saturating_add(1);
+        }
+    }
+    if end_pos.saturating_sub(start_pos).saturating_add(1) < MIN_IDR_SPAN_LEN_U16 {
+        return;
+    }
+    for existing in spans
+        .iter_mut()
+        .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+    {
+        if start_pos <= existing.end_pos.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1)
+            && end_pos.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1) >= existing.start_pos
+        {
+            existing.start_pos = existing.start_pos.min(start_pos);
+            existing.end_pos = existing.end_pos.max(end_pos);
+            if score > existing.peak_score {
+                existing.peak_score = score;
+            }
+            return;
+        }
+    }
+    spans.push(TopologySpanDto {
+        kind: TopologySpanKind::LowComplexityIdr,
+        start_pos,
+        end_pos,
+        peak_score: score,
+        oligomer_state: None,
+        heptad_stutters: None,
+    });
 }
 
 fn collect_construct_topology_spans(residues: &[Residue], sp_end: u8) -> Vec<TopologySpanDto> {
@@ -2808,6 +3056,7 @@ fn collect_construct_topology_spans(residues: &[Residue], sp_end: u8) -> Vec<Top
     append_tm_topology_spans(residues, mature_start, seq_len, &mut spans);
     append_coiled_coil_topology_spans(residues, seq_len, &mut spans);
     append_seg_idr_topology_spans(residues, mature_start, seq_len, &mut spans);
+    append_idr_propensity_topology_spans(residues, mature_start, seq_len, &mut spans);
     spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
     spans
 }
@@ -2950,11 +3199,86 @@ fn apply_terminal_core_trims(
     preserve_coiled_coil_boundaries(topology_spans, start_pos, end_pos, rationale);
 }
 
+/// When one or more internal `TransmembraneHelix` spans remain inside `[*start_pos, *end_pos]`
+/// after terminal trimming (e.g., Type-I single-pass receptors like `DAG1_HUMAN`), partitions
+/// the range around internal TM spans, applies terminal IDR trimming to each non-TM segment,
+/// and selects the longest contiguous soluble domain ($\ge 40\text{ aa}$, `INV-CROP-TM-PARTITION-1`).
+fn partition_around_internal_tm_spans(
+    topology_spans: &[TopologySpanDto],
+    seq_len: u16,
+    start_pos: &mut u16,
+    end_pos: &mut u16,
+    rationale: &mut Vec<String>,
+) {
+    const MIN_PARTITIONED_ECTODOMAIN_LEN: u16 = 40;
+
+    let internal_tms: Vec<&TopologySpanDto> = topology_spans
+        .iter()
+        .filter(|s| {
+            s.kind == TopologySpanKind::TransmembraneHelix
+                && s.start_pos <= *end_pos
+                && s.end_pos >= *start_pos
+        })
+        .collect();
+    if internal_tms.is_empty() {
+        return;
+    }
+
+    let mut segments: Vec<(u16, u16)> = Vec::new();
+    let mut cursor = *start_pos;
+    for tm in &internal_tms {
+        if tm.start_pos > cursor {
+            segments.push((cursor, tm.start_pos.saturating_sub(1)));
+        }
+        cursor = tm.end_pos.saturating_add(1);
+    }
+    if cursor <= *end_pos {
+        segments.push((cursor, *end_pos));
+    }
+
+    let mut best_seg: Option<(u16, u16, Vec<String>)> = None;
+    for (mut seg_s, mut seg_e) in segments {
+        if seg_e.saturating_sub(seg_s).saturating_add(1) < MIN_PARTITIONED_ECTODOMAIN_LEN {
+            continue;
+        }
+        let mut seg_rat = Vec::new();
+        apply_terminal_core_trims(topology_spans, &mut seg_s, &mut seg_e, &mut seg_rat);
+        let seg_len = seg_e.saturating_sub(seg_s).saturating_add(1);
+        if seg_len >= MIN_PARTITIONED_ECTODOMAIN_LEN
+            && best_seg
+                .as_ref()
+                .is_none_or(|(bs, be, _)| seg_len > be.saturating_sub(*bs).saturating_add(1))
+        {
+            best_seg = Some((seg_s, seg_e, seg_rat));
+        }
+    }
+
+    if let Some((best_s, best_e, seg_rat)) = best_seg {
+        let first_tm = internal_tms[0];
+        rationale.push(format!(
+            "Partitioned around internal transmembrane helix (aa {}..{}) to isolate primary soluble core (aa {best_s}..{best_e})",
+            first_tm.start_pos, first_tm.end_pos
+        ));
+        rationale.extend(seg_rat);
+        *start_pos = best_s;
+        *end_pos = best_e;
+    } else {
+        *start_pos = 1;
+        *end_pos = seq_len;
+        rationale.clear();
+        rationale.push(
+            "Multi-pass or short transmembrane topology lacks a contiguous >= 40 aa soluble domain; use Membrane/Detergent intent"
+                .to_owned(),
+        );
+    }
+}
+
 /// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
 /// topology span intervals, and pH 7.4 isoelectric dead-zone risk for an unpacked `residues` slice.
 ///
 /// Reuses `signal_peptide_cleavage_pos` (`INV-SP-VON-HEIJNE-AXA-1`), `KYTE_DOOLITTLE_TENTHS_32`,
-/// `LUPAS_MTIDK_PHASE_LUT`, and `SEG20_ENTROPY_DELTA_Q10` (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+/// `LUPAS_MTIDK_PHASE_LUT`, `SEG20_ENTROPY_DELTA_Q10`, and `TOP_IDP_PROPENSITY_WEIGHTS_32`
+/// (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`, `INV-IDR-PROPENSITY-SEPARATION-1`, `INV-CROP-TM-PARTITION-1`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -3001,6 +3325,13 @@ pub fn compute_soluble_core_crop(residues: &[Residue]) -> SolubleCoreCropDto {
 
     apply_terminal_core_trims(
         &topology_spans,
+        &mut start_pos,
+        &mut end_pos,
+        &mut rationale,
+    );
+    partition_around_internal_tm_spans(
+        &topology_spans,
+        seq_len,
         &mut start_pos,
         &mut end_pos,
         &mut rationale,

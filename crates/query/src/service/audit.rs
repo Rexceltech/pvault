@@ -32,7 +32,7 @@ use pvault_core::biophysics::{
     SolubleCoreCropDto, TerminalBoundaryCapAuditDto, audit_inter_domain_linkers,
     compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
     evaluate_isoelectric_buffer_audit, evaluate_terminal_boundary_caps,
-    mark_coiled_coil_heptad_core_mask, scan_coil_gated_chemical_liabilities,
+    mark_coiled_coil_heptad_core_mask, scan_coil_gated_chemical_liabilities_with_3d,
     signal_peptide_cleavage_pos,
 };
 use pvault_core::search::HomologSearchPassMode;
@@ -361,6 +361,8 @@ pub struct SharedPdbAssemblyDto {
     pub matched_chains: Vec<usize>,
     pub template_accessions: Vec<String>,
     pub max_pct_id_1d: u8,
+    #[serde(default)]
+    pub max_cov_query: u8,
     pub max_tm_score: f32,
 }
 
@@ -476,6 +478,8 @@ struct ChainEvolutionaryAnd3dExtras {
     surface_audit: Option<ChainSurfaceAuditDto>,
     construct_rescue: Option<ConstructRescueReportDto>,
     exposed_3d_mask: Option<Vec<bool>>,
+    structured_3d_core_mask: Option<Vec<bool>>,
+    hse_up_per_residue: Option<Vec<u8>>,
     clade_neff: Option<f32>,
 }
 
@@ -484,6 +488,8 @@ struct Chain3dSurfaceAndContacts {
     contact_positions: Vec<u16>,
     surface_audit: Option<ChainSurfaceAuditDto>,
     exposed_3d_mask: Option<Vec<bool>>,
+    structured_3d_core_mask: Option<Vec<bool>>,
+    hse_up_per_residue: Option<Vec<u8>>,
     cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
 }
 
@@ -724,7 +730,12 @@ impl<S: VaultStorage> VaultService<S> {
             input.precomputed_paired_counts,
             &mut diagnostics,
         );
-        let cofactor_summary = Self::collect_complex_cofactors(&chains, &mut diagnostics);
+        let any_verified_3d_cofactor = pre_resolved_3d_vec.iter().any(|p| {
+            p.as_ref()
+                .is_some_and(|c| !c.resolved_3d.bound_cofactors.is_empty())
+        });
+        let cofactor_summary =
+            Self::collect_complex_cofactors(&chains, any_verified_3d_cofactor, &mut diagnostics);
         let novelty_eval =
             Self::evaluate_stage5_pdb_novelty(input.parsed_chains.len(), input.per_chain_hits);
         append_novelty_diagnostics(
@@ -839,12 +850,8 @@ impl<S: VaultStorage> VaultService<S> {
     ) {
         let chain = input.chain;
         let query = input.query;
-        let bio = BiophysicsSummaryDto::from_residues(&chain.residues);
-        let mut motifs = partition_chain_motifs(&crate::prosite::scan_sequence_motifs(
-            &chain.residues,
-            None,
-            false,
-        ));
+        let mut bio = BiophysicsSummaryDto::from_residues(&chain.residues);
+        let mut motifs = scan_and_partition_chain_motifs(&chain.residues, input.pre_resolved_3d);
 
         let top_hit = input.cluster_hits.first();
         let annotations = self.resolve_chain_vault_annotations(
@@ -853,7 +860,6 @@ impl<S: VaultStorage> VaultService<S> {
             input.forced_cid,
             &mut motifs.cofactor_hints,
         );
-        let sp_cleavage_pos = signal_peptide_cleavage_pos(&chain.residues);
         let target_cid = input
             .forced_cid
             .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
@@ -877,10 +883,13 @@ impl<S: VaultStorage> VaultService<S> {
             .and_then(|s| s.isoelectric_point_3d);
         let (cleavage_profile, buffer_audit, boundary_cap_audit, soluble_core_crop) =
             evaluate_mature_buffer_and_boundary_caps(&chain.residues, query.intent, p_i_3d);
+        bio.longest_idr = bio.longest_idr.max(soluble_core_crop.max_idr_span_len_q());
 
-        let chemical_liabilities = scan_coil_gated_chemical_liabilities(
+        let chemical_liabilities = scan_coil_gated_chemical_liabilities_with_3d(
             &chain.residues,
             evo_3d.exposed_3d_mask.as_deref(),
+            evo_3d.structured_3d_core_mask.as_deref(),
+            evo_3d.hse_up_per_residue.as_deref(),
         );
         let backup_orthologs = top_hit
             .map(|h| self.collect_cluster_backup_orthologs(h, &chain.residues))
@@ -905,7 +914,7 @@ impl<S: VaultStorage> VaultService<S> {
             neff,
             homolog_count,
             has_signal_peptide: bio.has_signal_peptide,
-            signal_peptide_cleavage_pos: sp_cleavage_pos,
+            signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(&chain.residues),
             tm_helices: bio.tm_helices,
             coiled_coils: bio.coiled_coils,
             longest_idr: bio.longest_idr,
@@ -1097,6 +1106,8 @@ impl<S: VaultStorage> VaultService<S> {
                     surface_audit: surf_ctx.surface_audit,
                     construct_rescue,
                     exposed_3d_mask: surf_ctx.exposed_3d_mask,
+                    structured_3d_core_mask: surf_ctx.structured_3d_core_mask,
+                    hse_up_per_residue: surf_ctx.hse_up_per_residue,
                     clade_neff: None,
                 },
                 None,
@@ -1120,6 +1131,8 @@ impl<S: VaultStorage> VaultService<S> {
                     surface_audit: surf_ctx.surface_audit,
                     construct_rescue: None,
                     exposed_3d_mask: surf_ctx.exposed_3d_mask,
+                    structured_3d_core_mask: surf_ctx.structured_3d_core_mask,
+                    hse_up_per_residue: surf_ctx.hse_up_per_residue,
                     clade_neff: None,
                 },
                 None,
@@ -1155,6 +1168,8 @@ impl<S: VaultStorage> VaultService<S> {
                 surface_audit: surf_ctx.surface_audit,
                 construct_rescue,
                 exposed_3d_mask: surf_ctx.exposed_3d_mask,
+                structured_3d_core_mask: surf_ctx.structured_3d_core_mask,
+                hse_up_per_residue: surf_ctx.hse_up_per_residue,
                 clade_neff: Some(clade_profile.neff),
             },
             Some((gating, ep_rep, hoisted)),
@@ -1177,16 +1192,31 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             active_seq
         };
-        let plddt_profile = p3d_ctx.per_residue_plddt_profile();
-        let mask_opt =
-            (quaternary_interface_mask.len() == atoms0.len()).then_some(quaternary_interface_mask);
+        let mut plddt_profile = p3d_ctx.per_residue_plddt_profile();
+        let (topo_surface_mask, topo_dipole_mask) = compute_soluble_core_crop(seq_for_audit)
+            .build_surface_and_dipole_exclusion_masks(atoms0.len());
+        for (i, &exclude_dipole) in topo_dipole_mask
+            .iter()
+            .enumerate()
+            .take(plddt_profile.len())
+        {
+            if exclude_dipole {
+                plddt_profile[i] = plddt_profile[i].min(35);
+            }
+        }
+        let combined_surface_mask: Vec<bool> = (0..atoms0.len())
+            .map(|i| {
+                quaternary_interface_mask.get(i).copied().unwrap_or(false)
+                    || topo_surface_mask.get(i).copied().unwrap_or(false)
+            })
+            .collect();
         let (per_res, s) =
             pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
                 atoms: atoms0,
                 residues: Some(seq_for_audit),
                 col_entropies: None,
                 plddt_per_residue: Some(&plddt_profile),
-                quaternary_interface_mask: mask_opt,
+                quaternary_interface_mask: Some(&combined_surface_mask),
             });
         let exposed_mask = (per_res.len() == construct_residues.len()).then(|| {
             per_res
@@ -1194,6 +1224,13 @@ impl<S: VaultStorage> VaultService<S> {
                 .map(|r| r.hse_up <= pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX)
                 .collect()
         });
+        let structured_3d_core_mask = use_construct_seq.then(|| {
+            (0..atoms0.len())
+                .map(|i| pvault_3d::is_helical_or_sheet_core(atoms0, i))
+                .collect()
+        });
+        let hse_up_per_residue = (per_res.len() == construct_residues.len())
+            .then(|| per_res.iter().map(|r| r.hse_up).collect());
         let surf = ChainSurfaceAuditDto {
             max_sap_8a: s.max_sap_8a,
             surface_aggregation_patches: s.surface_aggregation_patches,
@@ -1211,6 +1248,8 @@ impl<S: VaultStorage> VaultService<S> {
             contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
             surface_audit: Some(surf),
             exposed_3d_mask: exposed_mask,
+            structured_3d_core_mask,
+            hse_up_per_residue,
             cached_active_hse: Some(per_res),
         }
     }
@@ -1611,6 +1650,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn collect_complex_cofactors(
         chains: &[ChainViabilityDto],
+        has_verified_3d_cofactor: bool,
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) -> Vec<String> {
         let mut all_cofactors = Vec::new();
@@ -1622,6 +1662,17 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         if !all_cofactors.is_empty() {
+            let message = if has_verified_3d_cofactor {
+                format!(
+                    "Structurally coordinated cofactor(s) verified: {}.",
+                    all_cofactors.join(", ")
+                )
+            } else {
+                format!(
+                    "Putative sequence/3D cofactor motif candidate(s): {} (not yet verified by bound 3D ligand coordinates).",
+                    all_cofactors.join(", ")
+                )
+            };
             diagnostics.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Pass,
                 category: ConstructDiagnosticCategory::ChemicalLiability,
@@ -1629,10 +1680,7 @@ impl<S: VaultStorage> VaultService<S> {
                 chain_header: None,
                 span_1based: None,
                 code: "COFACTOR_SUPPLEMENTATION_HINT".to_owned(),
-                message: format!(
-                    "Annotated cofactor / catalytic hints verified: {}.",
-                    all_cofactors.join(", ")
-                ),
+                message,
                 remediation: Some(
                     "Supplement expression media and lysis/purification buffers with required metal ions or prosthetic cofactors.".to_owned(),
                 ),
@@ -1667,6 +1715,7 @@ impl<S: VaultStorage> VaultService<S> {
                         matched_chains: Vec::new(),
                         template_accessions: Vec::new(),
                         max_pct_id_1d: 0,
+                        max_cov_query: 0,
                         max_tm_score: 0.0,
                     });
                 if !entry.matched_chains.contains(&chain_idx) {
@@ -1676,6 +1725,7 @@ impl<S: VaultStorage> VaultService<S> {
                     entry.template_accessions.push(hit.accession.clone());
                 }
                 entry.max_pct_id_1d = entry.max_pct_id_1d.max(hit.pct_id_1d);
+                entry.max_cov_query = entry.max_cov_query.max(hit.cov_query);
                 entry.max_tm_score = entry.max_tm_score.max(hit.tm_score);
             }
         }
@@ -1688,17 +1738,21 @@ impl<S: VaultStorage> VaultService<S> {
                 .len()
                 .cmp(&a.matched_chains.len())
                 .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
+                .then_with(|| b.max_cov_query.cmp(&a.max_cov_query))
                 .then_with(|| b.max_tm_score.total_cmp(&a.max_tm_score))
         });
         shared.truncate(8);
 
         if let Some(top) = shared.first() {
-            if top.matched_chains.len() == num_chains && top.max_pct_id_1d >= 70 {
+            if top.matched_chains.len() == num_chains
+                && top.max_pct_id_1d >= 70
+                && top.max_cov_query >= 80
+            {
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::AlreadySolved,
                     novelty_note: format!(
-                        "Experimental PDB co-complex {} already spans all {} chains at {}% max sequence identity.",
-                        top.pdb_id, num_chains, top.max_pct_id_1d
+                        "Experimental PDB co-complex {} already spans all {} chains at {}% max sequence identity ({}% query coverage).",
+                        top.pdb_id, num_chains, top.max_pct_id_1d, top.max_cov_query
                     ),
                     shared_pdb_assemblies: shared,
                 }
@@ -1706,12 +1760,13 @@ impl<S: VaultStorage> VaultService<S> {
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
                     novelty_note: format!(
-                        "{} homologous multi-chain PDB complex(es) found (top: {} spanning {}/{} chains at {}% max identity).",
+                        "{} homologous multi-chain PDB complex(es) found (top: {} spanning {}/{} chains at {}% max identity, {}% query coverage).",
                         shared.len(),
                         top.pdb_id,
                         top.matched_chains.len(),
                         num_chains,
-                        top.max_pct_id_1d
+                        top.max_pct_id_1d,
+                        top.max_cov_query
                     ),
                     shared_pdb_assemblies: shared,
                 }
@@ -1746,6 +1801,7 @@ impl<S: VaultStorage> VaultService<S> {
                 matched_chains: vec![0],
                 template_accessions: vec![hit.accession.clone()],
                 max_pct_id_1d: hit.pct_id_1d,
+                max_cov_query: hit.cov_query,
                 max_tm_score: hit.tm_score,
             });
             if assemblies.len() >= 3 {
@@ -1753,12 +1809,21 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         if let Some(top) = assemblies.first() {
-            if top.max_pct_id_1d >= 85 {
+            if top.max_pct_id_1d >= 85 && top.max_cov_query >= 80 {
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::AlreadySolved,
                     novelty_note: format!(
-                        "Experimental PDB structure {} already covers monomer at {}% sequence identity.",
-                        top.pdb_id, top.max_pct_id_1d
+                        "Experimental PDB structure {} already covers monomer at {}% sequence identity ({}% query coverage).",
+                        top.pdb_id, top.max_pct_id_1d, top.max_cov_query
+                    ),
+                    shared_pdb_assemblies: assemblies,
+                }
+            } else if top.max_pct_id_1d >= 85 {
+                PdbNoveltyEvaluation {
+                    novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
+                    novelty_note: format!(
+                        "Experimental PDB template {} covers partial domain ({}% query coverage at {}% sequence identity; unmodeled domains/regions remain novel).",
+                        top.pdb_id, top.max_cov_query, top.max_pct_id_1d
                     ),
                     shared_pdb_assemblies: assemblies,
                 }
@@ -1766,8 +1831,8 @@ impl<S: VaultStorage> VaultService<S> {
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::HomologComplexKnown,
                     novelty_note: format!(
-                        "Homologous experimental PDB template {} available ({}% sequence identity).",
-                        top.pdb_id, top.max_pct_id_1d
+                        "Homologous experimental PDB template {} available ({}% sequence identity, {}% query coverage).",
+                        top.pdb_id, top.max_pct_id_1d, top.max_cov_query
                     ),
                     shared_pdb_assemblies: assemblies,
                 }
@@ -1783,14 +1848,42 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+fn scan_and_partition_chain_motifs(
+    residues: &[Residue],
+    pre_resolved_3d: Option<&super::discovery::PrecomputedCluster3d>,
+) -> PartitionedChainMotifs {
+    let aligned_3d = pre_resolved_3d.filter(|p3d| p3d.atoms0.len() == residues.len());
+    let states_3di_slice = aligned_3d
+        .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
+        .filter(|s| s.len() == residues.len());
+    let atoms0_slice = aligned_3d.map(|p3d| p3d.atoms0.as_slice());
+    let matched_motifs = crate::prosite::scan_sequence_motifs(residues, states_3di_slice, false);
+    let mut out = partition_chain_motifs(&matched_motifs, atoms0_slice, residues);
+    if let Some(p3d) = pre_resolved_3d {
+        for cf in &p3d.resolved_3d.bound_cofactors {
+            let cf_str = cf.as_str().to_owned();
+            if !out.cofactor_hints.contains(&cf_str) {
+                out.cofactor_hints.push(cf_str);
+            }
+        }
+    }
+    out
+}
+
 fn partition_chain_motifs(
     matched_motifs: &[crate::prosite::MatchedCatalogMotifDto],
+    atoms0_slice: Option<&[pvault_3d::nerf::BackboneResidueAtoms]>,
+    residues: &[Residue],
 ) -> PartitionedChainMotifs {
     let mut liability_motifs = Vec::new();
     let mut cofactor_hints = Vec::new();
     let mut nglyc_spans = Vec::new();
     for m in matched_motifs {
-        if m.handle == "ASN_GLYCOSYLATION" {
+        if m.id == "n_glycosylation"
+            || m.handle == "@n_glycosylation"
+            || m.handle == "ASN_GLYCOSYLATION"
+            || m.secondary_id.as_deref() == Some("PS00001")
+        {
             for sp in &m.spans {
                 nglyc_spans.push([sp.start_pos, sp.end_pos]);
             }
@@ -1800,11 +1893,57 @@ fn partition_chain_motifs(
             crate::prosite::MotifCategory::ConstructLiability
                 | crate::prosite::MotifCategory::ProteaseCleavage
         ) {
-            liability_motifs.push(format!("@{} ({})", m.handle, m.name));
-        } else if matches!(m.category, crate::prosite::MotifCategory::CofactorMetal)
-            && !cofactor_hints.contains(&m.name)
-        {
-            cofactor_hints.push(m.name.clone());
+            let span_suffix = m
+                .spans
+                .first()
+                .map(|sp| format!(" [{}..={}]", sp.start_pos, sp.end_pos))
+                .unwrap_or_default();
+            let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());
+            liability_motifs.push(format!("@{handle_tag} ({}{span_suffix})", m.name));
+        } else if matches!(m.category, crate::prosite::MotifCategory::CofactorMetal) {
+            if (m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h")
+                && let Some(atoms) = atoms0_slice
+                && !m.spans.iter().any(|sp| {
+                    pvault_3d::is_alpha_helical_i_i4_segment(
+                        atoms,
+                        usize::from(sp.start_pos.saturating_sub(1)),
+                    )
+                })
+            {
+                continue;
+            }
+            if !cofactor_hints.contains(&m.name) {
+                cofactor_hints.push(m.name.clone());
+            }
+        }
+    }
+    for (i, w) in residues.windows(4).enumerate() {
+        let is_sea_motif = (w[0] == Residue::G
+            && w[1] == Residue::S
+            && matches!(
+                w[2],
+                Residue::L | Residue::V | Residue::I | Residue::F | Residue::M
+            )
+            && matches!(
+                w[3],
+                Residue::L | Residue::V | Residue::I | Residue::F | Residue::M
+            ))
+            || (matches!(
+                w[0],
+                Residue::L | Residue::V | Residue::I | Residue::F | Residue::M
+            ) && w[1] == Residue::G
+                && w[2] == Residue::S
+                && matches!(
+                    w[3],
+                    Residue::L | Residue::V | Residue::I | Residue::F | Residue::M
+                ));
+        if is_sea_motif {
+            let start_1based = u16::try_from(i + 1).unwrap_or(u16::MAX);
+            let end_1based = start_1based.saturating_add(3);
+            liability_motifs.push(format!(
+                "@sea_autoproteolysis (SEA-like Gly|Ser autoproteolysis motif [{start_1based}..={end_1based}])"
+            ));
+            break;
         }
     }
     PartitionedChainMotifs {
@@ -2058,14 +2197,21 @@ fn evaluate_mature_buffer_and_boundary_caps(
         .filter(|s| !s.is_empty())
         .unwrap_or(residues);
     let mut buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
-    buffer_audit.isoelectric_point_3d = pi_3d;
+    buffer_audit.attach_3d_pi(pi_3d);
     let end_1based = u16::try_from(residues.len()).unwrap_or(u16::MAX).max(1);
-    let boundary_cap_audit = evaluate_terminal_boundary_caps(
+    let soluble_core_crop = compute_soluble_core_crop(residues);
+    let mut boundary_cap_audit = evaluate_terminal_boundary_caps(
         residues,
         cleavage_profile.mature_start_1based.max(1),
         cleavage_profile.mature_end_1based.clamp(1, end_1based),
     );
-    let soluble_core_crop = compute_soluble_core_crop(residues);
+    if boundary_cap_audit.has_cap_defect()
+        && soluble_core_crop.crop_applied
+        && !soluble_core_crop.contains_transmembrane_helix()
+    {
+        boundary_cap_audit.snapped_start_1based = soluble_core_crop.recommended_start_pos;
+        boundary_cap_audit.snapped_end_1based = soluble_core_crop.recommended_end_pos;
+    }
     (
         cleavage_profile,
         buffer_audit,
@@ -2134,6 +2280,7 @@ pub fn synthesize_variant_panel_from_components(
     let mut panel = Vec::with_capacity(5);
 
     if soluble_core_crop.crop_applied
+        && !soluble_core_crop.contains_transmembrane_helix()
         && (soluble_core_crop.recommended_start_pos > 1
             || usize::from(soluble_core_crop.recommended_end_pos) < raw_residues.len())
     {
@@ -2761,7 +2908,9 @@ mod tests {
             backup_orthologs: Vec::new(),
             cleavage_profile,
             buffer_audit,
-            chemical_liabilities: scan_coil_gated_chemical_liabilities(&residues, None),
+            chemical_liabilities: pvault_core::biophysics::scan_coil_gated_chemical_liabilities(
+                &residues, None,
+            ),
             boundary_cap_audit,
             soluble_core_crop,
             inter_domain_linkers: Vec::new(),
@@ -2906,5 +3055,233 @@ mod tests {
             assert_eq!(diag.action_kind.as_deref(), Some(expected));
             assert_eq!(diag.action_kind_enum(), Some(action));
         }
+    }
+
+    #[test]
+    fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
+        // 1. PDB novelty coverage gate: 9C3C_A at 93% identity but 44% query coverage must NOT report AlreadySolved
+        let hit_partial = P3dStructuralSearchHitDto {
+            chain_id: 0,
+            accession: "9C3C_A".to_owned(),
+            secondary_accession: Some("9C3C_A".to_owned()),
+            description: "Rabbit dystroglycan partial ectodomain".to_owned(),
+            tax_id: None,
+            span_len: 393,
+            mean_plddt: 88,
+            source: "wwpdb".to_owned(),
+            license: String::new(),
+            alignment_score: 900,
+            bit_score: 400.0,
+            e_value: 1e-80,
+            pct_id_1d: 93,
+            pct_id_3di: 90,
+            cov_query: 44,
+            cov_target: 100,
+            query_start: 30,
+            query_end: 422,
+            target_start: 1,
+            target_end: 393,
+            cigar: "393M".to_owned(),
+            tm_score: 0.94,
+            superposed_rmsd_angstroms: Some(1.1),
+            lddt: Some(0.91),
+            fold_similarity_class: "same_fold".to_owned(),
+        };
+        let novelty_partial =
+            VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+                1,
+                &[vec![hit_partial.clone()]],
+            );
+        assert_eq!(
+            novelty_partial.novelty_status,
+            ConstructNoveltyStatus::HomologComplexKnown
+        );
+        assert_eq!(novelty_partial.shared_pdb_assemblies[0].max_cov_query, 44);
+        assert!(novelty_partial.novelty_note.contains("44% query coverage"));
+
+        let mut hit_full = hit_partial;
+        hit_full.cov_query = 88;
+        let novelty_full =
+            VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+                1,
+                &[vec![hit_full]],
+            );
+        assert_eq!(
+            novelty_full.novelty_status,
+            ConstructNoveltyStatus::AlreadySolved
+        );
+
+        // 2. Motif partitioning: beta-sheet HVGKH (his_metal_hx3h) is rejected by 3D alpha-helix gate, while SEA GSVV is flagged
+        let sheet_seq: Vec<Residue> = "LGSIVHVGKHA"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let sheet_angles = vec![
+            (
+                -120.0 * std::f32::consts::PI / 180.0,
+                120.0 * std::f32::consts::PI / 180.0,
+                std::f32::consts::PI
+            );
+            sheet_seq.len()
+        ];
+        let sheet_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&sheet_seq, &sheet_angles);
+        let raw_motifs = crate::prosite::scan_sequence_motifs(&sheet_seq, None, false);
+        let partitioned = partition_chain_motifs(&raw_motifs, Some(&sheet_atoms), &sheet_seq);
+        assert!(
+            partitioned.cofactor_hints.is_empty(),
+            "Non-helical beta-strand H-x(3)-H must be filtered out when 3D coordinates are present"
+        );
+        assert!(
+            partitioned
+                .liability_motifs
+                .iter()
+                .any(|m| m.starts_with("@sea_autoproteolysis")),
+            "SEA-like LGSI autoproteolysis motif must be recorded"
+        );
+    }
+
+    fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
+        let mut bio = BiophysicsSummaryDto::from_residues(dag1);
+        let soluble_core_crop = compute_soluble_core_crop(dag1);
+        bio.longest_idr = bio.longest_idr.max(soluble_core_crop.max_idr_span_len_q());
+        let dag1_motifs = partition_chain_motifs(
+            &crate::prosite::scan_sequence_motifs(dag1, None, false),
+            None,
+            dag1,
+        );
+        let mut dto = ChainViabilityDto {
+            chain_index: 0,
+            chain_id: 1,
+            header: "DAG1_HUMAN".to_owned(),
+            seq_len: dag1.len(),
+            matched_accession: Some("Q14118".to_owned()),
+            matched_seq_id: Some(1),
+            cluster_id: Some(1),
+            family_name: None,
+            neff: 64.0,
+            homolog_count: 120,
+            has_signal_peptide: bio.has_signal_peptide,
+            signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(dag1),
+            tm_helices: bio.tm_helices,
+            coiled_coils: bio.coiled_coils,
+            longest_idr: bio.longest_idr,
+            max_hydro_19: bio.max_hydro_19,
+            gravy: bio.gravy,
+            cys_count: bio.cys_count,
+            aliphatic_index: bio.aliphatic_index,
+            net_charge_ph74: bio.net_charge_ph74,
+            status: ConstructPreFlightStatus::Error,
+            liability_motifs: dag1_motifs.liability_motifs,
+            compartment_hints: Vec::new(),
+            cofactor_hints: Vec::new(),
+            backup_orthologs: Vec::new(),
+            cleavage_profile: evaluate_cleavage_and_mature_profile(
+                dag1,
+                ConstructCompartmentIntent::Cytosolic,
+            ),
+            buffer_audit: {
+                let mut b = evaluate_isoelectric_buffer_audit(dag1);
+                b.attach_3d_pi(Some(7.61));
+                b
+            },
+            chemical_liabilities: Vec::new(),
+            boundary_cap_audit: evaluate_terminal_boundary_caps(dag1, 1, 895),
+            soluble_core_crop,
+            inter_domain_linkers: Vec::new(),
+            recommended_variants: Vec::new(),
+            violations: Vec::new(),
+            construct_fitness: None,
+            surface_audit: Some(ChainSurfaceAuditDto {
+                max_sap_8a: 0.92,
+                surface_aggregation_patches: Vec::new(),
+                disulfide_pairs: vec![
+                    pvault_3d::DisulfideCysPairDto {
+                        res_i_1based: 182,
+                        res_j_1based: 264,
+                        cb_distance_a: 5.19,
+                        ca_distance_a: 5.58,
+                    },
+                    pvault_3d::DisulfideCysPairDto {
+                        res_i_1based: 669,
+                        res_j_1based: 713,
+                        cb_distance_a: 5.18,
+                        ca_distance_a: 5.61,
+                    },
+                ],
+                exposed_free_cysteines: Vec::new(),
+                buried_free_cysteines_count: 1,
+                electrostatic_patches: Vec::new(),
+                dipole_moment_debye: 280.0,
+                dipole_per_100aa: 56.0,
+                high_viscosity_dipole_risk: false,
+                isoelectric_point_3d: Some(7.61),
+                protected_interface_residues_count: 52,
+            }),
+            construct_rescue: None,
+        };
+        dto.recommended_variants = synthesize_chain_variant_panel(dag1, &dto);
+        dto
+    }
+
+    #[test]
+    fn wave1_dag1_human_diagnostics_and_cropped_variant() {
+        const DAG1_HUMAN: &str = concat!(
+            "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEA",
+            "VPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTLEGL",
+            "PLDTDKGVHYISVSATRLGANGSHIPQTSSVFSIEVYPEDHSELQSVRTASPDPGEVVSS",
+            "ACAADEPVTVLTVILDADLTKMTPKQRIDLLHRMRSFSEVELHNMKLVPVVNNRLFDMSA",
+            "FMAGPGNAKKVVENGALLSWKLGCSLNQNSVPDIHGVEAPAREGAMSAQLGYPVVGWHIA",
+            "NKKPPLPKRVRRQIHATPTPVTAIGPPTTAIQEPPSRIVPTPTSPAIAPPTETMAPPVRD",
+            "PVPGKPTVTIRTRGAIIQTPTLGPIQPTRVSEAGTTVPGQIRPTMTIPGYVEPTAVATPP",
+            "TTTTKKPRVSTPKPATPSTDSTTTTTRRPTKKPRTPRPVPRVTTKVSITRLETASPPTRI",
+            "RTTTSGVPRGGEPNQRPELKNHIDRVDAWVGTYFEVKIPSDTFYDHEDTTTDKLKLTLKL",
+            "REQQLVGEKSWVQFNSNSQLMYGLPDSSHVGKHEYFMHATDKGGLSAVDAFEIHVHRRPQ",
+            "GDRAPARFKAKFVGDPALVLNDIHKKIALVKKLAFAFGDRNCSTITLQNITRGSIVVEWT",
+            "NNTLPLEPCPKEQIAGLSRRIAEDDGKPRPAFSNALEPDFKATSITVTGSGSCRHLQFIP",
+            "VVPPRRVPSEAPPTEVPDRDPEKSSEDDVYLHTVIPAVVVAAILLIAGIIAMICYRKKRK",
+            "GKLTLEDQATFIKKGVPIIFADELDDSKPPPSSSMPLILQEEKAPLPPPEYPNQSVPETT",
+            "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
+        );
+        let dag1: Vec<Residue> = DAG1_HUMAN.bytes().filter_map(Residue::from_ascii).collect();
+        let dag1_dto = build_test_dag1_chain_dto(&dag1);
+        let wt_crop_var = dag1_dto
+            .recommended_variants
+            .iter()
+            .find(|v| v.variant_id == "wt_cropped_core")
+            .expect("wt_cropped_core variant present");
+        assert_eq!(wt_crop_var.crop_span_1based, [30, 718]);
+        assert_eq!(wt_crop_var.sequence.len(), 689);
+
+        let diags = build_single_chain_diagnostics(
+            &dag1_dto,
+            ConstructCompartmentIntent::Cytosolic,
+            true,
+            &[],
+            &[],
+        );
+        let tm_diag = diags
+            .iter()
+            .find(|d| d.code == "TM_IN_CYTOSOLIC")
+            .expect("TM_IN_CYTOSOLIC present");
+        assert_eq!(tm_diag.action_payload.as_deref(), Some("30:718"));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE")
+        );
+        assert!(diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"));
+        assert!(diags.iter().any(|d| d.code == "LONG_DISORDERED_SEGMENT"));
+        assert!(diags.iter().any(|d| d.code == "TERMINAL_BOUNDARY_CAP"));
+        let buf_diag = diags
+            .iter()
+            .find(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH")
+            .expect("ISOELECTRIC_3D_SHIFT_CRASH present when pi_3d=7.61");
+        assert!(
+            buf_diag.message.contains("folded pI_3D to 7.61 (1D pI = "),
+            "unexpected buf_diag message: {}",
+            buf_diag.message
+        );
+        assert!(dag1_dto.buffer_audit.active_pi > 8.0);
+        assert_eq!(dag1_dto.buffer_audit.isoelectric_point_3d, Some(7.61));
     }
 }

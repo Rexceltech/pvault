@@ -210,6 +210,21 @@ pub struct IsoelectricBufferAuditDto {
     pub recommended_basic_buffer: &'static str,
 }
 
+impl IsoelectricBufferAuditDto {
+    /// Attaches an optional 3D structure-shifted `PROPKA-lite` isoelectric point (`pi_3d`)
+    /// while preserving `active_pi` as the 1D sequence baseline and updating `in_precipitation_zone`
+    /// if either the 1D or 3D $\text{pI}$ enters the pH 7.4 dead-zone ($|\text{pI} - 7.4| \le 0.5$).
+    #[inline]
+    pub fn attach_3d_pi(&mut self, pi_3d: Option<f32>) {
+        self.isoelectric_point_3d = pi_3d;
+        if let Some(p3) = pi_3d
+            && (p3 - 7.4).abs() <= 0.5
+        {
+            self.in_precipitation_zone = true;
+        }
+    }
+}
+
 /// Robinson & Robinson (*PNAS* 2001) empirical $\text{Asn-Xaa}$ deamidation half-lives $t_{1/2}$ (in days)
 /// at $\text{pH } 7.4$, $37^\circ\text{C}$ in unstructured pentapeptides (`Gly-Xaa-Asn-Yaa-Gly`),
 /// indexed by canonical `Residue` (`0..20`, `A..=Y`, `80 B` in `.rodata`, `RM-116`).
@@ -681,6 +696,8 @@ fn estimate_robinson_half_life_days(
     r1: Residue,
     coil_score: f32,
     is_exposed: bool,
+    in_3d_secondary_struct: bool,
+    hse_up: Option<u8>,
 ) -> Option<(&'static str, Option<f32>)> {
     if r0 == Residue::D && r1 == Residue::P {
         return Some(("Acid-labile Asp-Pro peptide bond cleavage", None));
@@ -695,8 +712,19 @@ fn estimate_robinson_half_life_days(
     let iso_mult = if r0 == Residue::D { 3.20 } else { 1.0 };
     let coil_norm = (coil_score / 1.28).clamp(0.0, 1.0);
     let f_conf = (2.20 * (1.0 - coil_norm)).exp();
-    let f_burial = if is_exposed { 1.0 } else { 8.0 };
-    let t_half = round_2dp(base_days * iso_mult * f_conf * f_burial);
+    let f_ss_3d = if in_3d_secondary_struct { 10.0 } else { 1.0 };
+    let f_burial = if !is_exposed {
+        8.0
+    } else if let Some(up) = hse_up
+        && up >= 10
+    {
+        let clamped_up = f32::from(up.min(16));
+        let ratio = 20.0 / (20.0 - clamped_up);
+        ratio * ratio
+    } else {
+        1.0
+    };
+    let t_half = round_2dp(base_days * iso_mult * f_conf * f_ss_3d * f_burial);
     if t_half > 35.0 && !matches!((r0, r1), (Residue::N | Residue::D, Residue::G | Residue::S)) {
         return None;
     }
@@ -715,13 +743,27 @@ fn estimate_robinson_half_life_days(
 /// `DP` acid cleavage) gated by local coil/turn propensity ($\ge 1.08$), optional 3D solvent exposure,
 /// and Robinson & Robinson (*PNAS* 2001) quantitative half-life estimation (`RM-116`).
 #[must_use]
+pub fn scan_coil_gated_chemical_liabilities(
+    residues: &[Residue],
+    exposed_mask: Option<&[bool]>,
+) -> Vec<ChemicalDegradationSiteDto> {
+    scan_coil_gated_chemical_liabilities_with_3d(residues, exposed_mask, None, None)
+}
+
+/// Scans `residues` for chemical degradation hotspots (`Asn-Xaa` deamidation, `Asp-Xaa` isomerization,
+/// `DP` acid cleavage) incorporating 3D $\alpha$-helix / paired $\beta$-sheet secondary-structure
+/// protection ($10\times$ multiplier) and continuous $\text{HSE}_{\text{up}}$ burial scaling
+/// (`INV-DEAMIDATION-3D-PROTECTION-1`).
+#[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Residue index is clamped to u16::MAX"
 )]
-pub fn scan_coil_gated_chemical_liabilities(
+pub fn scan_coil_gated_chemical_liabilities_with_3d(
     residues: &[Residue],
     exposed_mask: Option<&[bool]>,
+    structured_3d_core_mask: Option<&[bool]>,
+    hse_up_per_residue: Option<&[u8]>,
 ) -> Vec<ChemicalDegradationSiteDto> {
     let len = residues.len().min(usize::from(u16::MAX));
     if len < 2 {
@@ -739,10 +781,14 @@ pub fn scan_coil_gated_chemical_liabilities(
         if !is_exposed {
             continue;
         }
+        let in_3d_ss = structured_3d_core_mask.is_some_and(|mask| {
+            mask.get(i).copied().unwrap_or(false) || mask.get(i + 1).copied().unwrap_or(false)
+        });
+        let hse_up = hse_up_per_residue.and_then(|s| s.get(i).copied());
         let r0 = residues[i];
         let r1 = residues[i + 1];
         let Some((mech, half_life)) =
-            estimate_robinson_half_life_days(r0, r1, coil_score, is_exposed)
+            estimate_robinson_half_life_days(r0, r1, coil_score, is_exposed, in_3d_ss, hse_up)
         else {
             continue;
         };
@@ -1042,8 +1088,37 @@ const fn is_structured_helix_or_sheet_former(r: Residue) -> bool {
     )
 }
 
+fn format_terminal_boundary_note(
+    has_uncleaved_sp: bool,
+    c_proline_overhang: bool,
+    has_hydro_or_ss_defect: bool,
+    snapped_s_1based: usize,
+    snapped_e_1based: usize,
+) -> Option<String> {
+    if has_uncleaved_sp && c_proline_overhang {
+        Some(format!(
+            "Terminal boundaries retain an uncleaved N-terminal signal peptide leader and C-terminal proline-rich overhang; consider snapping crop to aa {snapped_s_1based}..{snapped_e_1based}."
+        ))
+    } else if has_uncleaved_sp {
+        Some(format!(
+            "N-terminal boundary retains an uncleaved hydrophobic signal peptide leader; consider snapping crop to aa {snapped_s_1based}..{snapped_e_1based}."
+        ))
+    } else if c_proline_overhang {
+        Some(format!(
+            "C-terminal boundary exposes a proline-rich disordered tail overhang; consider snapping crop to aa {snapped_s_1based}..{snapped_e_1based}."
+        ))
+    } else if has_hydro_or_ss_defect {
+        Some(format!(
+            "Terminal boundary exposes hydrophobic overhang or cuts secondary-structure cap; consider snapping crop to aa {snapped_s_1based}..{snapped_e_1based}."
+        ))
+    } else {
+        None
+    }
+}
+
 /// Audits whether the construct's N/C-terminal boundaries (`start_1based..=end_1based`) slice into a
-/// structured secondary-structure cap or leave a terminal hydrophobic overhang, proposing a 1-click snapped loop range.
+/// structured secondary-structure cap, retain an uncleaved N-terminal signal peptide leader, or leave a
+/// terminal hydrophobic / proline-rich disordered overhang, proposing a 1-click snapped loop range.
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -1065,13 +1140,28 @@ pub fn evaluate_terminal_boundary_caps(
     let s_idx = usize::from(start_1based.saturating_sub(1)).min(seq_len - 1);
     let e_idx = usize::from(end_1based.saturating_sub(1)).min(seq_len - 1);
 
-    let n_hydro_overhang = s_idx + 2 < seq_len
-        && residues[s_idx] != Residue::M
-        && is_bulky_hydrophobic(residues[s_idx])
-        && is_bulky_hydrophobic(residues[s_idx + 1]);
+    let uncleaved_sp_end = if s_idx == 0 {
+        signal_peptide_cleavage_pos(residues)
+            .map(usize::from)
+            .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx)
+    } else {
+        None
+    };
+
+    let n_hydro_overhang = uncleaved_sp_end.is_some()
+        || (s_idx + 2 < seq_len
+            && residues[s_idx] != Residue::M
+            && is_bulky_hydrophobic(residues[s_idx])
+            && is_bulky_hydrophobic(residues[s_idx + 1]));
     let c_hydro_overhang = e_idx >= 2
         && is_bulky_hydrophobic(residues[e_idx])
         && is_bulky_hydrophobic(residues[e_idx - 1]);
+    let c_proline_overhang = e_idx >= 5
+        && residues[e_idx.saturating_sub(5)..=e_idx]
+            .iter()
+            .filter(|&&r| r == Residue::P)
+            .count()
+            >= 4;
 
     let n_cuts_ss = s_idx > 0
         && s_idx + 3 < seq_len
@@ -1079,15 +1169,18 @@ pub fn evaluate_terminal_boundary_caps(
             .filter(|&k| is_structured_helix_or_sheet_former(residues[k]))
             .count()
             >= 4;
-    let c_cuts_ss = e_idx + 1 < seq_len
+    let c_cuts_ss = (e_idx + 1 < seq_len
         && e_idx >= 3
         && ((e_idx - 2)..=(e_idx + 1).min(seq_len - 1))
             .filter(|&k| is_structured_helix_or_sheet_former(residues[k]))
             .count()
-            >= 4;
+            >= 4)
+        || c_proline_overhang;
 
     let mut snapped_s = s_idx;
-    if n_hydro_overhang || n_cuts_ss {
+    if let Some(sp_e) = uncleaved_sp_end {
+        snapped_s = sp_e;
+    } else if n_hydro_overhang || n_cuts_ss {
         for delta in 1..=4 {
             let cand = s_idx + delta;
             if cand + MIN_MATURE_CORE_LEN <= e_idx && !is_bulky_hydrophobic(residues[cand]) {
@@ -1098,7 +1191,17 @@ pub fn evaluate_terminal_boundary_caps(
     }
 
     let mut snapped_e = e_idx;
-    if c_hydro_overhang || c_cuts_ss {
+    if c_proline_overhang {
+        while snapped_e > snapped_s + MIN_MATURE_CORE_LEN
+            && matches!(
+                residues[snapped_e],
+                Residue::P | Residue::G | Residue::S | Residue::T | Residue::Y | Residue::V
+            )
+            && e_idx.saturating_sub(snapped_e) < 16
+        {
+            snapped_e -= 1;
+        }
+    } else if c_hydro_overhang || c_cuts_ss {
         for delta in 1..=4 {
             let cand = e_idx.saturating_sub(delta);
             if cand >= snapped_s + MIN_MATURE_CORE_LEN && !is_bulky_hydrophobic(residues[cand]) {
@@ -1108,15 +1211,13 @@ pub fn evaluate_terminal_boundary_caps(
         }
     }
 
-    let boundary_note = if n_hydro_overhang || c_hydro_overhang || n_cuts_ss || c_cuts_ss {
-        Some(format!(
-            "Terminal boundary exposes hydrophobic overhang or cuts secondary-structure cap; consider snapping crop to aa {}..{}.",
-            snapped_s + 1,
-            snapped_e + 1
-        ))
-    } else {
-        None
-    };
+    let boundary_note = format_terminal_boundary_note(
+        uncleaved_sp_end.is_some(),
+        c_proline_overhang,
+        n_hydro_overhang || c_hydro_overhang || n_cuts_ss || c_cuts_ss,
+        snapped_s + 1,
+        snapped_e + 1,
+    );
 
     TerminalBoundaryCapAuditDto {
         cuts_structured_element: n_cuts_ss || c_cuts_ss,
@@ -1129,6 +1230,7 @@ pub fn evaluate_terminal_boundary_caps(
 
 #[cfg(test)]
 mod tests {
+    use super::super::compute_soluble_core_crop;
     use super::*;
 
     fn parse_seq(s: &str) -> Vec<Residue> {
@@ -1213,5 +1315,83 @@ mod tests {
         assert!(audit.has_cap_defect());
         assert!(audit.snapped_start_1based > 1);
         assert!(audit.snapped_end_1based < u16::try_from(seq.len()).unwrap());
+    }
+
+    #[test]
+    fn test_dag1_human_soluble_core_crop_top_idp25_and_3d_protected_deamidation() {
+        const DAG1_HUMAN: &str = concat!(
+            "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEA",
+            "VPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTLEGL",
+            "PLDTDKGVHYISVSATRLGANGSHIPQTSSVFSIEVYPEDHSELQSVRTASPDPGEVVSS",
+            "ACAADEPVTVLTVILDADLTKMTPKQRIDLLHRMRSFSEVELHNMKLVPVVNNRLFDMSA",
+            "FMAGPGNAKKVVENGALLSWKLGCSLNQNSVPDIHGVEAPAREGAMSAQLGYPVVGWHIA",
+            "NKKPPLPKRVRRQIHATPTPVTAIGPPTTAIQEPPSRIVPTPTSPAIAPPTETMAPPVRD",
+            "PVPGKPTVTIRTRGAIIQTPTLGPIQPTRVSEAGTTVPGQIRPTMTIPGYVEPTAVATPP",
+            "TTTTKKPRVSTPKPATPSTDSTTTTTRRPTKKPRTPRPVPRVTTKVSITRLETASPPTRI",
+            "RTTTSGVPRGGEPNQRPELKNHIDRVDAWVGTYFEVKIPSDTFYDHEDTTTDKLKLTLKL",
+            "REQQLVGEKSWVQFNSNSQLMYGLPDSSHVGKHEYFMHATDKGGLSAVDAFEIHVHRRPQ",
+            "GDRAPARFKAKFVGDPALVLNDIHKKIALVKKLAFAFGDRNCSTITLQNITRGSIVVEWT",
+            "NNTLPLEPCPKEQIAGLSRRIAEDDGKPRPAFSNALEPDFKATSITVTGSGSCRHLQFIP",
+            "VVPPRRVPSEAPPTEVPDRDPEKSSEDDVYLHTVIPAVVVAAILLIAGIIAMICYRKKRK",
+            "GKLTLEDQATFIKKGVPIIFADELDDSKPPPSSSMPLILQEEKAPLPPPEYPNQSVPETT",
+            "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
+        );
+        let dag1 = parse_seq(DAG1_HUMAN);
+        assert_eq!(dag1.len(), 895);
+
+        // Column 15 .pvault SoA RawSeqBiophys longest_idr (SEG20) remains unchanged at 23 aa
+        let raw_soa = crate::types::RawSeqBiophys::from_residues(&dag1);
+        assert_eq!(raw_soa.longest_idr, 23);
+
+        // SolubleCoreCropDto partitions around the internal TM helix (751..773) and trims the C-terminal IDR linker (719..750)
+        let crop = compute_soluble_core_crop(&dag1);
+        assert_eq!(crop.signal_peptide_cleavage_pos, Some(29));
+        assert_eq!(crop.recommended_start_pos, 30);
+        assert_eq!(crop.recommended_end_pos, 718);
+        assert!(!crop.contains_transmembrane_helix());
+        assert!(
+            crop.max_idr_span_len() >= 150,
+            "TOP-IDP25 must detect the >=150 aa high-entropy mucin stalk IDR: got {}",
+            crop.max_idr_span_len()
+        );
+
+        let (surf_mask, dipole_mask) = crop.build_surface_and_dipole_exclusion_masks(dag1.len());
+        assert!(surf_mask[0] && surf_mask[28], "Signal peptide 1..29 masked");
+        assert!(!surf_mask[29], "Mature ectodomain res 30 unmasked");
+        assert!(
+            surf_mask[757] && surf_mask[769],
+            "TM helix Ile758 and Cys770 masked"
+        );
+        assert!(
+            dipole_mask[776],
+            "Stop-transfer basic anchor Lys777 masked in dipole_exclude_mask"
+        );
+
+        // Terminal boundary cap audit flags uncleaved SP (1..29) and C-terminal PPPYVPP proline overhang
+        let cap = evaluate_terminal_boundary_caps(&dag1, 1, 895);
+        assert!(cap.hydrophobic_overhang);
+        assert!(cap.cuts_structured_element);
+        assert_eq!(cap.snapped_start_1based, 30);
+        assert!(cap.snapped_end_1based < 895);
+
+        // 3D secondary-structure protection suppresses false-positive rapid deamidation on beta-sheet NS509 and NC641
+        let mut ss_mask = vec![false; dag1.len()];
+        ss_mask[506] = true; // NS507
+        ss_mask[508] = true; // NS509
+        ss_mask[640] = true; // NC641
+        let sites_3d =
+            scan_coil_gated_chemical_liabilities_with_3d(&dag1, None, Some(&ss_mask), None);
+        assert!(
+            !sites_3d.iter().any(|s| s.pos_1based == 641),
+            "3D beta-strand NC641 must be suppressed when structured_3d_core_mask is true"
+        );
+        assert!(
+            !sites_3d
+                .iter()
+                .any(|s| (s.pos_1based == 507 || s.pos_1based == 509)
+                    && s.estimated_half_life_days_ph74_37c
+                        .is_some_and(|t| t <= 7.0)),
+            "3D beta-strand NS507/NS509 must not be flagged as <= 7 d rapid deamidation errors"
+        );
     }
 }

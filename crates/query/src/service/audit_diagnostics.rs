@@ -87,6 +87,59 @@ fn append_chain_cleavage_tag_diagnostics(
             action_payload: None,
         });
     }
+    append_endogenous_protease_liability_diagnostics(chain, out);
+}
+
+fn parse_bracket_span_1based(raw: &str) -> Option<[u16; 2]> {
+    let lb = raw.rfind('[')?;
+    let rb = raw[lb..].find(']')? + lb;
+    let inner = &raw[(lb + 1)..rb];
+    let (s_str, e_str) = inner.split_once("..=")?;
+    Some([s_str.parse().ok()?, e_str.parse().ok()?])
+}
+
+fn append_endogenous_protease_liability_diagnostics(
+    chain: &ChainViabilityDto,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let protease_hits: Vec<&String> = chain
+        .liability_motifs
+        .iter()
+        .filter(|m| {
+            m.starts_with("@furin_dibasic")
+                || m.starts_with("@dibasic_kr")
+                || m.starts_with("@sea_autoproteolysis")
+        })
+        .collect();
+    if protease_hits.is_empty() {
+        return;
+    }
+    let first_span = protease_hits
+        .iter()
+        .find_map(|m| parse_bracket_span_1based(m));
+    let summary = protease_hits
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push(ConstructDiagnosticItemDto {
+        severity: ConstructDiagnosticSeverity::Warning,
+        category: ConstructDiagnosticCategory::CleavageAndTermini,
+        chain_index: Some(chain.chain_index),
+        chain_header: Some(chain.header.clone()),
+        span_1based: first_span,
+        code: "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE".to_owned(),
+        message: format!(
+            "{} internal protease/autoproteolytic processing motif(s) detected: {summary}.",
+            protease_hits.len()
+        ),
+        remediation: Some(
+            "Verify whether internal proprotein cleavage (e.g., Furin R-X-[KR]-R or SEA-domain Gly|Ser autoproteolysis) is desired or mutate the cleavage motif for single-chain integrity."
+                .to_owned(),
+        ),
+        action_kind: None,
+        action_payload: None,
+    });
 }
 
 fn append_chain_linker_diagnostics(
@@ -422,7 +475,8 @@ fn append_chain_tm_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let crop = &chain.soluble_core_crop;
-    let crop_payload = crop.crop_applied.then(|| {
+    let can_crop_tm = crop.crop_applied && !crop.contains_transmembrane_helix();
+    let crop_payload = can_crop_tm.then(|| {
         format!(
             "{}:{}",
             crop.recommended_start_pos, crop.recommended_end_pos
@@ -432,7 +486,7 @@ fn append_chain_tm_diagnostics(
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     match (intent, chain.tm_helices) {
         (ConstructCompartmentIntent::Cytosolic, tm) if tm >= 1 => {
-            let rem = if crop.crop_applied {
+            let rem = if can_crop_tm {
                 format!(
                     "Crop to soluble ectodomain/cytosolic core ({}..={}) or switch compartment intent to Membrane.",
                     crop.recommended_start_pos, crop.recommended_end_pos
@@ -452,13 +506,20 @@ fn append_chain_tm_diagnostics(
                     "{tm} transmembrane helix/helices detected (19-aa Kyte-Doolittle >= 1.60) under Cytosolic expression intent."
                 ),
                 remediation: Some(rem),
-                action_kind: crop
-                    .crop_applied
-                    .then(|| DiagnosticActionKind::CropCore.into()),
+                action_kind: can_crop_tm.then(|| DiagnosticActionKind::CropCore.into()),
                 action_payload: crop_payload,
             });
         }
         (ConstructCompartmentIntent::Secreted, tm) if tm >= 1 => {
+            let rem = if can_crop_tm {
+                format!(
+                    "Truncate transmembrane anchor to soluble ectodomain ({}..={}) for secreted expression.",
+                    crop.recommended_start_pos, crop.recommended_end_pos
+                )
+            } else {
+                "Switch compartment intent to Membrane or truncate transmembrane anchor(s) to a soluble ectodomain."
+                    .to_owned()
+            };
             out.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Warning,
                 category: cat,
@@ -469,13 +530,8 @@ fn append_chain_tm_diagnostics(
                 message: format!(
                     "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
                 ),
-                remediation: Some(format!(
-                    "Truncate transmembrane anchor to soluble ectodomain ({}..={}) for secreted expression.",
-                    crop.recommended_start_pos, crop.recommended_end_pos
-                )),
-                action_kind: crop
-                    .crop_applied
-                    .then(|| DiagnosticActionKind::CropCore.into()),
+                remediation: Some(rem),
+                action_kind: can_crop_tm.then(|| DiagnosticActionKind::CropCore.into()),
                 action_payload: crop_payload,
             });
         }
@@ -591,7 +647,8 @@ fn append_chain_buffer_and_chemical_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let buf = &chain.buffer_audit;
-    if buf.in_precipitation_zone {
+    let is_1d_crash = (buf.active_pi - 7.4).abs() <= 0.5 || buf.net_charge_ph74.abs() < 2.0;
+    if is_1d_crash {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -645,7 +702,7 @@ fn append_chain_buffer_and_chemical_diagnostics(
             None,
             "BUFFER_SOLUBILITY_PH74_PASS",
             format!(
-                "Safe pH 7.4 solubility buffer window: active pI = {:.2}{pi3d_note}, net charge Z(pH 7.4) = {:+.1} (|Z| >= 2.0).",
+                "Safe pH 7.4 solubility buffer window: 1D sequence pI = {:.2}{pi3d_note}, net charge Z(pH 7.4) = {:+.1} (|Z| >= 2.0).",
                 buf.active_pi, buf.net_charge_ph74
             ),
         ));
@@ -684,7 +741,7 @@ fn append_chain_chemical_degradation_diagnostics(
             .collect();
         let (sev, code, target_pos) = if let Some(rapid) = rapid_site {
             (
-                ConstructDiagnosticSeverity::Error,
+                ConstructDiagnosticSeverity::Warning,
                 "DEAMIDATION_RAPID_HALF_LIFE_ERROR",
                 rapid.pos_1based,
             )
@@ -857,12 +914,12 @@ fn append_chain_surface_and_cys_diagnostics(
     }
 }
 
-fn append_chain_3d_surface_diagnostics(
+fn append_chain_3d_cys_and_disulfide_diagnostics(
     chain: &ChainViabilityDto,
     surf: &ChainSurfaceAuditDto,
     intent: ConstructCompartmentIntent,
     out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
+) -> bool {
     let cys_warn = !surf.exposed_free_cysteines.is_empty()
         && matches!(
             intent,
@@ -891,6 +948,51 @@ fn append_chain_3d_surface_diagnostics(
             action_payload: None,
         });
     }
+    let disulfide_cytosolic_warn =
+        !surf.disulfide_pairs.is_empty() && intent == ConstructCompartmentIntent::Cytosolic;
+    if disulfide_cytosolic_warn {
+        let first_pair = &surf.disulfide_pairs[0];
+        let pairs_str = surf
+            .disulfide_pairs
+            .iter()
+            .map(|p| {
+                format!(
+                    "Cys{}-Cys{} ({:.2} Å)",
+                    p.res_i_1based, p.res_j_1based, p.cb_distance_a
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Warning,
+            category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
+            chain_index: Some(chain.chain_index),
+            chain_header: Some(chain.header.clone()),
+            span_1based: Some([first_pair.res_i_1based, first_pair.res_j_1based]),
+            code: "DISULFIDE_IN_CYTOSOLIC".to_owned(),
+            message: format!(
+                "{} structural disulfide bridge(s) detected in 3D ({pairs_str}) under reducing Cytosolic intent; native disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+).",
+                surf.disulfide_pairs.len()
+            ),
+            remediation: Some(
+                "Express in an oxidizing cytoplasm strain (SHuffle / Origami trxB-/gor-) or switch compartment intent to Secreted."
+                    .to_owned(),
+            ),
+            action_kind: Some(DiagnosticActionKind::SwitchIntent.into()),
+            action_payload: Some("secreted".to_owned()),
+        });
+    }
+    cys_warn || disulfide_cytosolic_warn
+}
+
+fn append_chain_3d_surface_diagnostics(
+    chain: &ChainViabilityDto,
+    surf: &ChainSurfaceAuditDto,
+    intent: ConstructCompartmentIntent,
+    out: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    let any_cys_or_ss_warn =
+        append_chain_3d_cys_and_disulfide_diagnostics(chain, surf, intent, out);
     let sap_warn = !surf.surface_aggregation_patches.is_empty();
     if sap_warn {
         let first_patch = surf.surface_aggregation_patches[0].residue_1based;
@@ -919,7 +1021,7 @@ fn append_chain_3d_surface_diagnostics(
         });
     }
     append_chain_3d_electrostatic_diagnostics(chain, surf, out);
-    if !cys_warn && !sap_warn && !surf.high_viscosity_dipole_risk {
+    if !any_cys_or_ss_warn && !sap_warn && !surf.high_viscosity_dipole_risk {
         out.push(make_chain_pass_diagnostic(
             chain,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,

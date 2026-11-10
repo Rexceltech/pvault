@@ -31,7 +31,8 @@ pub use crate::hse::{
     SpatialConservationTier, SurfaceAggregationPatchDto, compute_outward_sidechain_unit_vector,
     compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
     compute_spatial_conservation_hse_sap_with_input, detect_serp_crystallization_patches,
-    is_helical_or_sheet_core, mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
+    is_alpha_helical_i_i4_segment, is_helical_or_sheet_core, mark_interchain_3d_interface_pair,
+    propose_pross_surface_rescue,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,

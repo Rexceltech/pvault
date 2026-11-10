@@ -36,8 +36,17 @@ pub const SURFACE_LIABILITY_HSE_UP_MAX: u8 = 12;
 /// hydrophobic aggregation patch (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const SAP_8A_PATCH_THRESHOLD: f32 = 1.25;
 
-/// Maximum $C_\beta - C_\beta$ distance (`4.80 Å`) for a 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
-pub const DISULFIDE_CB_CUTOFF_A: f32 = 4.80;
+/// Tight native $C_\beta - C_\beta$ distance cutoff (`4.50 Å`) for an unconditional 3D disulfide bridge (`|i - j| >= 4`).
+pub const DISULFIDE_CB_CUTOFF_A: f32 = 4.50;
+
+/// Maximum `NeRF` v2 idealized $C_\beta - C_\beta$ distance (`5.30 Å`) for an orientation-verified
+/// 3D disulfide bridge (`|i - j| >= 4`, $d_{C_\beta} < d_{C_\alpha} + 0.30\text{ \AA}$, and convergent
+/// $\overrightarrow{C_\alpha C_\beta}$ vectors, `INV-3D-DISULFIDE-VECTOR-GEOM-1`).
+pub const DISULFIDE_CB_NERF_MAX_A: f32 = 5.30;
+
+/// Strict $C_\beta - C_\beta$ distance cutoff (`4.20 Å`) required when sequence separation is short
+/// (`2 <= |i - j| <= 3`), preventing false disulfide pairing of `CXXC` $\text{Zn}^{2+}$-coordination motifs.
+pub const DISULFIDE_CB_SHORT_SEP_MAX_A: f32 = 4.20;
 
 /// Maximum $C_\alpha - C_\alpha$ distance (`6.50 Å`) for a 3D disulfide bridge (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const DISULFIDE_CA_CUTOFF_A: f32 = 6.50;
@@ -815,7 +824,12 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
         None
     };
 
-    let cys_audit = audit_3d_cysteines(atoms, &frames, input.residues);
+    let cys_audit = audit_3d_cysteines(
+        atoms,
+        &frames,
+        input.residues,
+        input.quaternary_interface_mask,
+    );
     let sap_elec = compute_sap_and_electrostatics(input, &frames, &cys_audit.per_residue_state);
     build_spatial_summary_and_hotspots(&frames, &map_buf, morans_i_8a, input, sap_elec, cys_audit)
 }
@@ -891,12 +905,14 @@ fn compute_sap_and_electrostatics(
     let mut salt_bridges = vec![0u8; len];
     let mut resolved_cbs = Vec::with_capacity(len);
     let mut com = [0.0f32; 3];
+    let mut structured_len = 0usize;
 
     for i in 0..len {
         let is_interface = input
             .quaternary_interface_mask
             .and_then(|m| m.get(i).copied())
             .unwrap_or(false);
+        let is_structured = !is_interface && is_plddt_structured(input.plddt_per_residue, i);
         let aa_idx = seq[i].as_usize();
         if !is_interface && aa_idx < 20 {
             let kd = KYTE_DOOLITTLE_HYDROPATHY[aa_idx];
@@ -913,9 +929,12 @@ fn compute_sap_and_electrostatics(
         charges[i] = q;
         phi[i] = 0.60 * q;
         resolved_cbs.push(resolve_residue_cb(&input.atoms[i]));
-        com[0] += frames[i].ca[0];
-        com[1] += frames[i].ca[1];
-        com[2] += frames[i].ca[2];
+        if is_structured {
+            com[0] += frames[i].ca[0];
+            com[1] += frames[i].ca[1];
+            com[2] += frames[i].ca[2];
+            structured_len += 1;
+        }
     }
 
     accumulate_sap_and_debye_pairs(&mut SapDebyePairBuffers {
@@ -929,7 +948,7 @@ fn compute_sap_and_electrostatics(
         salt_bridges: &mut salt_bridges,
     });
 
-    let inv_len = 1.0 / (len as f32);
+    let inv_len = 1.0 / (structured_len.max(1) as f32);
     com[0] *= inv_len;
     com[1] *= inv_len;
     com[2] *= inv_len;
@@ -940,16 +959,13 @@ fn compute_sap_and_electrostatics(
             seq: &seq[..len],
             charges: &charges,
             phi: &phi,
+            plddt_slice: input.plddt_per_residue,
+            quaternary_interface_mask: input.quaternary_interface_mask,
             com,
             inv_len,
         });
-    let isoelectric_point_3d = compute_propka_lite_3d_pi(
-        &seq[..len],
-        &frames[..len],
-        &salt_bridges,
-        cys_states,
-        input.plddt_per_residue,
-    );
+    let isoelectric_point_3d =
+        compute_propka_lite_3d_pi(input, &frames[..len], &salt_bridges, cys_states);
 
     SapAndElectrostaticsOutcome {
         sap_scores: sap,
@@ -968,6 +984,8 @@ struct ElectrostaticPatchDipoleInput<'a> {
     seq: &'a [Residue],
     charges: &'a [f32],
     phi: &'a [f32],
+    plddt_slice: Option<&'a [u8]>,
+    quaternary_interface_mask: Option<&'a [bool]>,
     com: [f32; 3],
     inv_len: f32,
 }
@@ -985,6 +1003,13 @@ fn collect_electrostatic_patches_and_dipole(
     let mut has_neg_patch = false;
 
     for i in 0..input.frames.len() {
+        let is_interface = input
+            .quaternary_interface_mask
+            .and_then(|m| m.get(i).copied())
+            .unwrap_or(false);
+        if is_interface || !is_plddt_structured(input.plddt_slice, i) {
+            continue;
+        }
         let q = input.charges[i];
         if q != 0.0 {
             let r_rel = sub(input.atoms[i].cb, input.com);
@@ -1134,39 +1159,44 @@ fn accumulate_sap_and_debye_pairs(bufs: &mut SapDebyePairBuffers<'_>) {
 }
 
 fn compute_propka_lite_3d_pi(
-    seq: &[Residue],
+    input: &HseSapInput<'_>,
     frames: &[ResidueHseFrame],
     salt_bridges: &[u8],
     cys_states: &[Option<CysRedoxState>],
-    plddt_slice: Option<&[u8]>,
 ) -> Option<f32> {
-    if seq.is_empty() {
+    let seq = input.residues?;
+    let len = frames.len().min(seq.len());
+    if len == 0 {
         return None;
     }
-    let mut acidic_pkas = Vec::with_capacity(seq.len() / 4 + 2);
-    let mut basic_pkas = Vec::with_capacity(seq.len() / 4 + 2);
-    acidic_pkas.push(3.10f32); // C-terminus
-    basic_pkas.push(8.00f32); // N-terminus
+    let mut acidic_pkas = Vec::with_capacity(len / 4 + 2);
+    let mut basic_pkas = Vec::with_capacity(len / 4 + 2);
+    acidic_pkas.push(3.55f32); // C-terminus (Bjellqvist canonical baseline)
+    basic_pkas.push(7.50f32); // N-terminus (Bjellqvist canonical baseline)
 
-    for (i, &res) in seq.iter().enumerate() {
+    for (i, &res) in seq.iter().take(len).enumerate() {
         if cys_states.get(i).copied().flatten() == Some(CysRedoxState::DisulfideBridged) {
             continue;
         }
         let Some((pka0, is_acid)) = (match res {
-            Residue::D => Some((3.90f32, true)),
-            Residue::E => Some((4.30f32, true)),
-            Residue::C => Some((8.30f32, true)),
-            Residue::Y => Some((10.10f32, true)),
-            Residue::H => Some((6.00f32, false)),
-            Residue::K => Some((10.50f32, false)),
-            Residue::R => Some((12.50f32, false)),
+            Residue::D => Some((4.05f32, true)),
+            Residue::E => Some((4.45f32, true)),
+            Residue::C => Some((9.00f32, true)),
+            Residue::Y => Some((10.00f32, true)),
+            Residue::H => Some((5.98f32, false)),
+            Residue::K => Some((10.00f32, false)),
+            Residue::R => Some((12.00f32, false)),
             _ => None,
         }) else {
             continue;
         };
 
+        let is_interface = input
+            .quaternary_interface_mask
+            .and_then(|m| m.get(i).copied())
+            .unwrap_or(false);
         let mut pka = pka0;
-        if is_plddt_structured(plddt_slice, i) {
+        if !is_interface && is_plddt_structured(input.plddt_per_residue, i) {
             let sign_q = if is_acid { -1.0f32 } else { 1.0f32 };
             let burial_excess = f32::from(frames[i].up.saturating_sub(12));
             let n_salt = f32::from(salt_bridges.get(i).copied().unwrap_or(0).min(2));
@@ -1264,6 +1294,44 @@ struct CysAuditOutcome {
     buried_free_cysteines_count: u16,
 }
 
+#[inline]
+fn evaluate_disulfide_pair_candidate(
+    atoms: &[BackboneResidueAtoms],
+    i: usize,
+    j: usize,
+) -> Option<(f32, f32)> {
+    let sep = j.saturating_sub(i);
+    if sep < 2 {
+        return None;
+    }
+    let d_ca = sub(atoms[j].ca, atoms[i].ca);
+    let ca_sq = dot(d_ca, d_ca);
+    if ca_sq > DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A {
+        return None;
+    }
+    let d_cb = sub(atoms[j].cb, atoms[i].cb);
+    let cb_sq = dot(d_cb, d_cb);
+    if sep <= 3 {
+        if cb_sq <= DISULFIDE_CB_SHORT_SEP_MAX_A * DISULFIDE_CB_SHORT_SEP_MAX_A {
+            return Some((cb_sq.sqrt(), ca_sq.sqrt()));
+        }
+        return None;
+    }
+    if cb_sq <= DISULFIDE_CB_CUTOFF_A * DISULFIDE_CB_CUTOFF_A {
+        return Some((cb_sq.sqrt(), ca_sq.sqrt()));
+    }
+    if cb_sq <= DISULFIDE_CB_NERF_MAX_A * DISULFIDE_CB_NERF_MAX_A {
+        let cb_dist = cb_sq.sqrt();
+        let ca_dist = ca_sq.sqrt();
+        let cb_vec_i = sub(atoms[i].cb, atoms[i].ca);
+        let cb_vec_j = sub(atoms[j].cb, atoms[j].ca);
+        if cb_dist < ca_dist + 0.30 && dot(d_ca, cb_vec_i) > 0.0 && dot(d_ca, cb_vec_j) < 0.0 {
+            return Some((cb_dist, ca_dist));
+        }
+    }
+    None
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "Residue 1-based positions <= 65535 fit in u16"
@@ -1272,6 +1340,7 @@ fn audit_3d_cysteines(
     atoms: &[BackboneResidueAtoms],
     frames: &[ResidueHseFrame],
     residues: Option<&[Residue]>,
+    quaternary_interface_mask: Option<&[bool]>,
 ) -> CysAuditOutcome {
     let n = frames.len();
     let mut per_residue_state = vec![None; n];
@@ -1294,20 +1363,11 @@ fn audit_3d_cysteines(
         };
     }
 
-    let cb_cut_sq = DISULFIDE_CB_CUTOFF_A * DISULFIDE_CB_CUTOFF_A;
-    let ca_cut_sq = DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A;
     let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &i) in cys_positions.iter().enumerate() {
         for &j in cys_positions.iter().skip(idx_a + 1) {
-            if j.saturating_sub(i) < 2 {
-                continue;
-            }
-            let d_cb = sub(atoms[j].cb, atoms[i].cb);
-            let cb_sq = dot(d_cb, d_cb);
-            let d_ca = sub(atoms[j].ca, atoms[i].ca);
-            let ca_sq = dot(d_ca, d_ca);
-            if cb_sq <= cb_cut_sq && ca_sq <= ca_cut_sq {
-                candidates.push((cb_sq.sqrt(), ca_sq.sqrt(), i, j));
+            if let Some((cb_dist, ca_dist)) = evaluate_disulfide_pair_candidate(atoms, i, j) {
+                candidates.push((cb_dist, ca_dist, i, j));
             }
         }
     }
@@ -1340,8 +1400,11 @@ fn audit_3d_cysteines(
         if per_residue_state[i].is_some() {
             continue;
         }
+        let is_masked = quaternary_interface_mask
+            .and_then(|m| m.get(i).copied())
+            .unwrap_or(false);
         let up = frames[i].up;
-        if up <= SURFACE_LIABILITY_HSE_UP_MAX {
+        if !is_masked && up <= SURFACE_LIABILITY_HSE_UP_MAX {
             per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
             if exposed_free_cysteines.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES {
                 exposed_free_cysteines.push(ExposedFreeCysDto {
@@ -1710,6 +1773,23 @@ pub fn propose_pross_surface_rescue(
 #[inline]
 const fn is_serp_high_entropy_residue(res: Residue) -> bool {
     matches!(res, Residue::K | Residue::E | Residue::Q)
+}
+
+/// Returns `true` if the 5-residue segment `start_idx ..= start_idx + 4` has canonical
+/// $\alpha$-helical backbone $C_\alpha$ geometry ($d_{C_\alpha}(i, i+3)^2 \in [20.25, 33.64]\text{ \AA}^2$
+/// and $d_{C_\alpha}(i, i+4)^2 \in [25.00, 46.24]\text{ \AA}^2$, i.e. $4.5..5.8\text{ \AA}$ and $5.0..6.8\text{ \AA}$),
+/// rejecting extended $\beta$-strand or coil `H-x(3)-H` occurrences (`INV-COFACTOR-3D-HELIX-GATE-1`).
+#[inline]
+#[must_use]
+pub fn is_alpha_helical_i_i4_segment(atoms: &[BackboneResidueAtoms], start_idx: usize) -> bool {
+    if start_idx + 4 >= atoms.len() {
+        return false;
+    }
+    let d3 = sub(atoms[start_idx + 3].ca, atoms[start_idx].ca);
+    let d3_sq = dot(d3, d3);
+    let d4 = sub(atoms[start_idx + 4].ca, atoms[start_idx].ca);
+    let d4_sq = dot(d4, d4);
+    (20.25..=33.64).contains(&d3_sq) && (25.00..=46.24).contains(&d4_sq)
 }
 
 /// Returns `true` if residue `idx` belongs to an $\alpha$-helix or paired $\beta$-sheet secondary-structure
@@ -2295,5 +2375,86 @@ mod tests {
         mark_interchain_3d_interface_pair(&atoms, &mut mask_a, &atoms_b, &mut mask_b);
         assert!(mask_a.iter().any(|&b| b));
         assert!(mask_b.iter().any(|&b| b));
+    }
+
+    #[test]
+    fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask() {
+        let mut seq = vec![Residue::A; 16];
+        seq[1] = Residue::C;
+        seq[8] = Residue::C;
+        seq[11] = Residue::C;
+        seq[14] = Residue::C;
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+        let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+
+        // Case 1: Convergent NeRF-reconstructed disulfide at |i - j| = 7 (idx 1 & 8),
+        // d(CA) = 5.60 A, d(CB) = 5.19 A (< d(CA) + 0.30 A), with C_alpha->C_beta vectors pointing toward each other
+        atoms[1].ca = [0.0, 0.0, 0.0];
+        atoms[1].cb = [0.205, 1.50, 0.0];
+        atoms[8].ca = [5.60, 0.0, 0.0];
+        atoms[8].cb = [5.395, 1.50, 0.0];
+
+        // Case 2: CXXC metal motif (|11 - 14| = 3) with d(CB) = 4.45 A (> 4.20 A short-sep cutoff) must NOT pair
+        atoms[11].ca = [20.0, 0.0, 0.0];
+        atoms[11].cb = [20.2, 1.50, 0.0];
+        atoms[14].ca = [24.85, 0.0, 0.0];
+        atoms[14].cb = [24.65, 1.50, 0.0];
+
+        let mut tm_mask = vec![false; seq.len()];
+        tm_mask[14] = true; // Mask Cys15 as membrane-embedded TM residue
+
+        let (hotspots, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            atoms: &atoms,
+            residues: Some(&seq),
+            col_entropies: None,
+            plddt_per_residue: None,
+            quaternary_interface_mask: Some(&tm_mask),
+        });
+        assert_eq!(summary.disulfide_pairs.len(), 1);
+        assert_eq!(summary.disulfide_pairs[0].res_i_1based, 2);
+        assert_eq!(summary.disulfide_pairs[0].res_j_1based, 9);
+        assert_eq!(
+            hotspots[1].cys_redox_state,
+            Some(CysRedoxState::DisulfideBridged)
+        );
+        assert_eq!(
+            hotspots[8].cys_redox_state,
+            Some(CysRedoxState::DisulfideBridged)
+        );
+        assert_eq!(
+            hotspots[14].cys_redox_state,
+            Some(CysRedoxState::BuriedFreeThiol),
+            "TM-masked cysteine must be classified as BuriedFreeThiol, not ExposedFreeThiol"
+        );
+        assert!(
+            !summary
+                .exposed_free_cysteines
+                .iter()
+                .any(|c| c.residue_1based == 15)
+        );
+
+        // Case 3: Diverging antiparallel beta-strand cysteines at d(CA) = 4.70 A, d(CB) = 5.10 A must be rejected
+        atoms[1].ca = [0.0, 0.0, 0.0];
+        atoms[1].cb = [-0.20, 1.50, 0.0];
+        atoms[8].ca = [4.70, 0.0, 0.0];
+        atoms[8].cb = [4.90, 1.50, 0.0];
+        let (_, summary_diverging) =
+            compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+        assert!(
+            summary_diverging.disulfide_pairs.is_empty(),
+            "Diverging beta-strand cysteines with d(CB) > d(CA) + 0.30 A must not pair as a disulfide"
+        );
+
+        // Verify is_alpha_helical_i_i4_segment accepts alpha-helix and rejects extended beta-strand
+        let helix_atoms = synthesize_ideal_backbone(
+            &[Residue::A; 8],
+            &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 8],
+        );
+        let sheet_atoms = synthesize_ideal_backbone(
+            &[Residue::A; 8],
+            &[(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); 8],
+        );
+        assert!(is_alpha_helical_i_i4_segment(&helix_atoms, 0));
+        assert!(!is_alpha_helical_i_i4_segment(&sheet_atoms, 0));
     }
 }

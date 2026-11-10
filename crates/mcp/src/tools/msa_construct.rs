@@ -781,12 +781,15 @@ impl<S: VaultStorage> McpServer<S> {
             ctx.clade_profile,
             &contact_positions,
         )?;
-        let biophys =
+        let mut biophys =
             pvault_core::biophysics::BiophysicsSummaryDto::from_residues(ctx.construct_residues);
         let sp_cleavage_pos =
             pvault_core::biophysics::signal_peptide_cleavage_pos(ctx.construct_residues);
         let soluble_core_crop =
             pvault_core::biophysics::compute_soluble_core_crop(ctx.construct_residues);
+        biophys.longest_idr = biophys
+            .longest_idr
+            .max(soluble_core_crop.max_idr_span_len_q());
         let cleavage_profile = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
             ctx.construct_residues,
             ctx.intent,
@@ -804,7 +807,7 @@ impl<S: VaultStorage> McpServer<S> {
                 mature_slice
             },
         );
-        buffer_audit.isoelectric_point_3d = pi_3d;
+        buffer_audit.attach_3d_pi(pi_3d);
         let inter_domain_linkers =
             pvault_core::biophysics::audit_inter_domain_linkers(ctx.construct_residues, &[], None);
         let preflight = build_mcp_preflight_summary(
@@ -890,12 +893,22 @@ impl<S: VaultStorage> McpServer<S> {
                             seq_for_audit,
                             &mut cc_mask,
                         );
+                        let (topo_surf_mask, topo_dipole_mask) =
+                            pvault_core::biophysics::compute_soluble_core_crop(seq_for_audit)
+                                .build_surface_and_dipole_exclusion_masks(seq_for_audit.len());
+                        for (m, &ts) in cc_mask.iter_mut().zip(topo_surf_mask.iter()) {
+                            *m |= ts;
+                        }
+                        let plddt_vec: Vec<u8> = topo_dipole_mask
+                            .iter()
+                            .map(|&ex| if ex { 35 } else { 90 })
+                            .collect();
                         let (_, s) = pvault_query::service::compute_spatial_conservation_hse_sap_with_input(
                             &pvault_query::service::HseSapInput {
                                 atoms: &atoms0,
                                 residues: Some(seq_for_audit),
                                 col_entropies: None,
-                                plddt_per_residue: None,
+                                plddt_per_residue: Some(&plddt_vec),
                                 quaternary_interface_mask: Some(&cc_mask),
                             },
                         );
