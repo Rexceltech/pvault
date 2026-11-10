@@ -1413,28 +1413,32 @@ fn append_vault_chains_to_writer(
                 .unwrap_or_else(|_| (format!("chain_{cid_u32}"), String::new()));
 
             PreparedP3dChain {
-                accession,
-                secondary_accession: reader.secondary_accession(cid).map(str::to_owned),
-                description,
-                tax_id: reader.metadata().seq_tax_id(sid),
-                seq_hash,
-                span,
-                resolution: soa.resolution(c_idx),
-                source,
-                license,
-                mean_plddt: soa.mean_plddt_q(c_idx),
-                min_plddt_q: soa.min_plddt_q(c_idx),
-                helix_pct_q: soa.helix_pct_q(c_idx),
-                sheet_pct_q: soa.sheet_pct_q(c_idx),
-                coil_pct_q: soa.coil_pct_q(c_idx),
-                packed_3di: packed_3di_slice.to_vec(),
-                residues,
-                state0_bytes_if_no_variants: None,
-                pre_encoded_confs: Some(pre_encoded_confs),
-                state0_with_variants: None,
+                common: pvault_storage::p3d::P3dChainCommon {
+                    accession,
+                    secondary_accession: reader.secondary_accession(cid).map(str::to_owned),
+                    description,
+                    tax_id: reader.metadata().seq_tax_id(sid),
+                    seq_hash,
+                    span,
+                    resolution: soa.resolution(c_idx),
+                    source,
+                    license,
+                    mean_plddt: soa.mean_plddt_q(c_idx),
+                    min_plddt_q: soa.min_plddt_q(c_idx),
+                    helix_pct_q: soa.helix_pct_q(c_idx),
+                    sheet_pct_q: soa.sheet_pct_q(c_idx),
+                    coil_pct_q: soa.coil_pct_q(c_idx),
+                    packed_3di: packed_3di_slice.to_vec(),
+                    residues,
+                    bound_cofactors: soa.chain_cofactors(c_idx),
+                    cofactor_contact_positions: soa
+                        .chain_cofactor_contact_positions(c_idx)
+                        .to_vec(),
+                },
+                state0: pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(
+                    pre_encoded_confs,
+                ),
                 num_conformations: u64::from(conf_count),
-                bound_cofactors: soa.chain_cofactors(c_idx),
-                cofactor_contact_positions: soa.chain_cofactor_contact_positions(c_idx).to_vec(),
             }
         } else {
             prepare_multi_conf_merged_chain(reader, cid, entry, conf_count, confs, source, license)?

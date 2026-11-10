@@ -23,5 +23,6 @@ pub use self::reader::{
     evaluate_3d_geometry_report_with_entropy,
 };
 pub use self::writer::{
-    PreEncodedConformationFrame, PreparedP3dChain, StructureVaultWriter, align_up_u64,
+    P3dChainCommon, PreEncodedConformationFrame, PreparedP3dChain, PreparedState0Payload,
+    StructureVaultWriter, align_up_u64,
 };

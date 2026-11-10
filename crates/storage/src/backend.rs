@@ -133,10 +133,7 @@ pub trait VaultStorage: Send + Sync {
 
     /// Zero-copy `Bytes` projection of Section 4 (`MetadataArena`) so `MetadataIndex::from_owned_bytes`
     /// can open in `< 50 µs` without allocating or copying multi-hundred-megabyte metadata arenas.
-    fn metadata_arena_bytes(&self) -> Bytes {
-        let view = PinnedIndexView::from_validated(self.index_bytes());
-        Bytes::copy_from_slice(view.metadata_arena())
-    }
+    fn metadata_arena_bytes(&self) -> Bytes;
 
     /// Optional zero-copy `Bytes` projection of the companion `.pvpack` cold payload so `MetadataIndex` can resolve external compressed
     /// 128-sequence header pages.
@@ -226,9 +223,24 @@ const _: () = assert!(core::mem::size_of::<CacheLineBlock>() == CACHE_LINE_ALIGN
 const _: () = assert!(core::mem::align_of::<CacheLineBlock>() == CACHE_LINE_ALIGN);
 
 /// Owns a 64-byte (`CACHE_LINE_ALIGN`) aligned byte buffer for in-memory pinned index sections.
+#[derive(Clone)]
 pub struct AlignedIndexBytes {
-    blocks: Vec<CacheLineBlock>,
+    blocks: Arc<[CacheLineBlock]>,
     byte_len: usize,
+}
+
+struct AlignedIndexSliceOwner {
+    blocks: Arc<[CacheLineBlock]>,
+    offset: usize,
+    len: usize,
+}
+
+impl AsRef<[u8]> for AlignedIndexSliceOwner {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        let bytes: &[u8] = bytemuck::cast_slice(&self.blocks);
+        &bytes[self.offset..self.offset + self.len]
+    }
 }
 
 impl AlignedIndexBytes {
@@ -239,7 +251,7 @@ impl AlignedIndexBytes {
         let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
         dst[..src.len()].copy_from_slice(src);
         Self {
-            blocks,
+            blocks: Arc::from(blocks),
             byte_len: src.len(),
         }
     }
@@ -249,6 +261,24 @@ impl AlignedIndexBytes {
     pub fn as_slice(&self) -> &[u8] {
         let bytes: &[u8] = bytemuck::cast_slice(&self.blocks);
         &bytes[..self.byte_len]
+    }
+
+    /// Projects a sub-range `[offset..offset + len]` as a zero-copy [`Bytes`] view backed by `self.blocks`.
+    #[inline]
+    #[must_use]
+    pub fn slice_bytes(&self, offset: usize, len: usize) -> Bytes {
+        if len == 0
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > self.byte_len)
+        {
+            return Bytes::new();
+        }
+        Bytes::from_owner(AlignedIndexSliceOwner {
+            blocks: Arc::clone(&self.blocks),
+            offset,
+            len,
+        })
     }
 }
 
@@ -1279,6 +1309,14 @@ impl VaultStorage for ObjectStoreCachedStorage {
     }
 
     #[inline]
+    fn metadata_arena_bytes(&self) -> Bytes {
+        let view = PinnedIndexView::from_validated(self.index_bytes());
+        let desc = view.header().descriptor(SectionKind::MetadataArena);
+        self.index_bytes
+            .slice_bytes(desc.offset as usize, desc.byte_len as usize)
+    }
+
+    #[inline]
     fn cold_payload_source(&self) -> crate::metadata::index::ColdPayloadSource {
         if self.pool.is_monolithic {
             let pool = Arc::clone(&self.pool);
@@ -1419,6 +1457,10 @@ mod tests {
     impl VaultStorage for MockMadviseStorage {
         fn index_bytes(&self) -> &[u8] {
             &[]
+        }
+
+        fn metadata_arena_bytes(&self) -> Bytes {
+            Bytes::new()
         }
 
         fn fetch_extent(&self, _extent: ByteExtent) -> anyhow::Result<Bytes> {
@@ -1643,6 +1685,14 @@ mod tests {
         storage.advise_centroid_entropy_access(AccessPatternHint::RestoreRandom);
         storage.advise_member_deltas_access(AccessPatternHint::Sequential);
         storage.advise_member_deltas_access(AccessPatternHint::RestoreRandom);
+
+        // Verify AlignedIndexBytes::slice_bytes projects a zero-copy Bytes view with identical pointer address.
+        let aligned = AlignedIndexBytes::from_slice(storage.index_bytes());
+        let meta_desc = header.descriptor(SectionKind::MetadataArena);
+        let projected = aligned.slice_bytes(meta_desc.offset as usize, meta_desc.byte_len as usize);
+        let expected_ptr = aligned.as_slice()[meta_desc.offset as usize..].as_ptr();
+        assert_eq!(projected.as_ptr(), expected_ptr);
+        assert_eq!(projected.len(), meta_desc.byte_len as usize);
         Ok(())
     }
 }

@@ -112,32 +112,45 @@ pub enum OverviewIncludeField {
 
 const _: () = assert!(core::mem::size_of::<Option<OverviewIncludeField>>() == 1);
 
-/// Compact stack-allocated bitset of `OverviewIncludeField` flags.
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct OverviewProjectionMask(u8);
-
-impl OverviewProjectionMask {
-    #[inline]
-    #[must_use]
-    pub fn from_slice(fields: &[OverviewIncludeField]) -> Self {
-        let mut mask = 0u8;
-        for &f in fields {
-            mask |= 1u8 << (f as u8);
+macro_rules! define_projection_mask {
+    (
+        $(#[$meta:meta])*
+        pub struct $mask_name:ident ($field_enum:ty) {
+            $( $getter:ident => $variant:ident ),+ $(,)?
         }
-        Self(mask)
-    }
+    ) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+        pub struct $mask_name(u8);
 
-    #[inline]
-    #[must_use]
-    pub const fn has_sections(self) -> bool {
-        (self.0 & (1u8 << (OverviewIncludeField::Sections as u8))) != 0
-    }
+        impl $mask_name {
+            #[inline]
+            #[must_use]
+            pub fn from_slice(fields: &[$field_enum]) -> Self {
+                let mut mask = 0u8;
+                for &f in fields {
+                    mask |= 1u8 << (f as u8);
+                }
+                Self(mask)
+            }
 
-    #[inline]
-    #[must_use]
-    pub const fn has_provenance(self) -> bool {
-        (self.0 & (1u8 << (OverviewIncludeField::Provenance as u8))) != 0
+            $(
+                #[inline]
+                #[must_use]
+                pub const fn $getter(self) -> bool {
+                    (self.0 & (1u8 << (<$field_enum>::$variant as u8))) != 0
+                }
+            )+
+        }
+    };
+}
+
+define_projection_mask! {
+    /// Compact stack-allocated bitset of `OverviewIncludeField` flags.
+    pub struct OverviewProjectionMask(OverviewIncludeField) {
+        has_sections => Sections,
+        has_provenance => Provenance,
     }
 }
 
@@ -169,32 +182,11 @@ pub enum LookupIncludeField {
 
 const _: () = assert!(core::mem::size_of::<Option<LookupIncludeField>>() == 1);
 
-/// Compact stack-allocated bitset of `LookupIncludeField` flags.
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct LookupProjectionMask(u8);
-
-impl LookupProjectionMask {
-    #[inline]
-    #[must_use]
-    pub fn from_slice(fields: &[LookupIncludeField]) -> Self {
-        let mut mask = 0u8;
-        for &f in fields {
-            mask |= 1u8 << (f as u8);
-        }
-        Self(mask)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn has_cluster_delta(self) -> bool {
-        (self.0 & (1u8 << (LookupIncludeField::ClusterDelta as u8))) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn has_biophysics(self) -> bool {
-        (self.0 & (1u8 << (LookupIncludeField::Biophysics as u8))) != 0
+define_projection_mask! {
+    /// Compact stack-allocated bitset of `LookupIncludeField` flags.
+    pub struct LookupProjectionMask(LookupIncludeField) {
+        has_cluster_delta => ClusterDelta,
+        has_biophysics => Biophysics,
     }
 }
 
@@ -211,46 +203,17 @@ pub enum FilterIncludeField {
 
 const _: () = assert!(core::mem::size_of::<Option<FilterIncludeField>>() == 1);
 
-/// Compact stack-allocated bitset of `FilterIncludeField` flags.
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct FilterProjectionMask(u8);
+define_projection_mask! {
+    /// Compact stack-allocated bitset of `FilterIncludeField` flags.
+    pub struct FilterProjectionMask(FilterIncludeField) {
+        has_sequence => Sequence,
+        has_biophysics => Biophysics,
+        has_description => Description,
+        has_histograms => Histograms,
+    }
+}
 
 impl FilterProjectionMask {
-    #[inline]
-    #[must_use]
-    pub fn from_slice(fields: &[FilterIncludeField]) -> Self {
-        let mut mask = 0u8;
-        for &f in fields {
-            mask |= 1u8 << (f as u8);
-        }
-        Self(mask)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn has_sequence(self) -> bool {
-        (self.0 & (1u8 << (FilterIncludeField::Sequence as u8))) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn has_biophysics(self) -> bool {
-        (self.0 & (1u8 << (FilterIncludeField::Biophysics as u8))) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn has_description(self) -> bool {
-        (self.0 & (1u8 << (FilterIncludeField::Description as u8))) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn has_histograms(self) -> bool {
-        (self.0 & (1u8 << (FilterIncludeField::Histograms as u8))) != 0
-    }
-
     /// Maps this MCP projection mask and `sort_order` into a [`FilterRecordProjection`],
     /// skipping `.pvpack` `HeaderPage` decompression when `description` is omitted and using
     /// $O(1)$ quantized Section 6 `SoaBiophysView` metrics when `!sort_order.requires_materialized_refinement()`
@@ -303,32 +266,11 @@ pub enum SearchIncludeField {
 
 const _: () = assert!(core::mem::size_of::<Option<SearchIncludeField>>() == 1);
 
-/// Compact stack-allocated bitset of `SearchIncludeField` flags.
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct SearchProjectionMask(u8);
-
-impl SearchProjectionMask {
-    #[inline]
-    #[must_use]
-    pub fn from_slice(fields: &[SearchIncludeField]) -> Self {
-        let mut mask = 0u8;
-        for &f in fields {
-            mask |= 1u8 << (f as u8);
-        }
-        Self(mask)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn has_sequence(self) -> bool {
-        (self.0 & (1u8 << (SearchIncludeField::Sequence as u8))) != 0
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn has_description(self) -> bool {
-        (self.0 & (1u8 << (SearchIncludeField::Description as u8))) != 0
+define_projection_mask! {
+    /// Compact stack-allocated bitset of `SearchIncludeField` flags.
+    pub struct SearchProjectionMask(SearchIncludeField) {
+        has_sequence => Sequence,
+        has_description => Description,
     }
 }
 

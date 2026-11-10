@@ -184,40 +184,14 @@ fn refresh_sibling_tax_pvtax(output_path: &Path) {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let tax_path = if output_dir.join("tax.pvtax").is_file() {
-        output_dir.join("tax.pvtax")
-    } else if Path::new("data/tax.pvtax").is_file() {
-        PathBuf::from("data/tax.pvtax")
-    } else {
+    let tax_path = output_dir.join("tax.pvtax");
+    if !tax_path.is_file() {
         return;
-    };
-    let Ok(entries) = std::fs::read_dir(output_dir) else {
-        return;
-    };
-    let mut sibling_vaults = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let p = entry.path();
-        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || name.ends_with(".p3d.p1d") {
-            continue;
-        }
-        if p.extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pvault"))
-            && p.is_file()
-        {
-            sibling_vaults.push(p);
-        }
     }
-    sibling_vaults.sort();
-    if !sibling_vaults.is_empty() {
-        let _ = pvault_storage::taxonomy::TaxPvtaxBuilder::refresh_vault_superkingdom_tables(
-            &tax_path,
-            &sibling_vaults,
-        );
-    }
+    let _ = pvault_storage::taxonomy::TaxPvtaxBuilder::refresh_vault_superkingdom_tables(
+        &tax_path,
+        &[],
+    );
 }
 
 pub(crate) fn cmd_ingest(
