@@ -59,8 +59,11 @@ pub use dto::{
     SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto, StoredEnsemble3D, TaxonCountDto,
     TerminalBoundaryCapAuditDto, VaultOverviewDto, VaultSectionDto, evaluate_n_degron_audit,
 };
+pub use overview::{
+    Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,
+};
 pub use pvault_3d::{
-    HseSapInput, compute_spatial_conservation_hse_and_sap,
+    HseSapInput, PropkaDomainSpec, compute_spatial_conservation_hse_and_sap,
     compute_spatial_conservation_hse_sap_with_input,
 };
 pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};

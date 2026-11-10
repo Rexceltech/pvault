@@ -322,6 +322,15 @@ impl AaComposition {
         if self.total_len() == 0 {
             return 0.0;
         }
+        self.net_charge_at_ph_including_termini(ph)
+    }
+
+    /// Computes backbone free-terminus (`N-term = 7.50`, `C-term = 3.55`) plus unshifted side-chain
+    /// Henderson-Hasselbalch net charge at `ph`, even when all side-chains were partitioned into a
+    /// 3D-shifted `PROPKA-lite` list (`self.total_len() == 0`).
+    #[inline]
+    #[must_use]
+    pub fn net_charge_at_ph_including_termini(&self, ph: f32) -> f32 {
         let n_k = f32::from(self.counts[Residue::K.as_usize()]);
         let n_r = f32::from(self.counts[Residue::R.as_usize()]);
         let n_h = f32::from(self.counts[Residue::H.as_usize()]);
@@ -2497,6 +2506,48 @@ impl SolubleCoreCropDto {
             })
     }
 
+    /// Returns `true` if the construct contains at least one `TransmembraneHelix` topology span.
+    #[inline]
+    #[must_use]
+    pub fn has_any_transmembrane_span(&self) -> bool {
+        self.topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+    }
+
+    /// Returns the 1-based closed `[start_pos, end_pos]` coordinates of the primary (highest-scoring,
+    /// earliest-start tie-broken) `TransmembraneHelix` span when present (`INV-DIAG-OFFENDING-SPAN-1`).
+    #[inline]
+    #[must_use]
+    pub fn primary_tm_span_1based(&self) -> Option<[u16; 2]> {
+        self.topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+            .max_by(|a, b| {
+                a.peak_score
+                    .total_cmp(&b.peak_score)
+                    .then_with(|| b.start_pos.cmp(&a.start_pos))
+            })
+            .map(|s| [s.start_pos, s.end_pos])
+    }
+
+    /// Returns the 1-based closed `[start_pos, end_pos]` coordinates of the longest `LowComplexityIdr`
+    /// span (earliest-start tie-broken) when present (`INV-DIAG-OFFENDING-SPAN-1`).
+    #[inline]
+    #[must_use]
+    pub fn longest_idr_span_1based(&self) -> Option<[u16; 2]> {
+        self.topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+            .max_by_key(|s| {
+                (
+                    s.end_pos.saturating_sub(s.start_pos),
+                    core::cmp::Reverse(s.start_pos),
+                )
+            })
+            .map(|s| [s.start_pos, s.end_pos])
+    }
+
     /// Builds 0-based per-residue boolean exclusion masks (`len == seq_len`) for 3D surface
     /// aggregation/thiol/PROSS/SERp (`surface_exclude_mask`, covering `SignalPeptide` and
     /// `TransmembraneHelix`) and 3D Debye dipole integration (`dipole_exclude_mask`, additionally
@@ -2539,6 +2590,101 @@ impl SolubleCoreCropDto {
             }
         }
         (surface_mask, dipole_mask)
+    }
+
+    /// Builds compartment-aware 0-based `(topology_exclude_mask, dipole_exclude_mask)` (`len == seq_len`,
+    /// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
+    ///
+    /// Under soluble intents (`Cytosolic` or `Secreted`), whenever the construct contains $\ge 1$
+    /// `TransmembraneHelix` and [`SolubleCoreCropDto`] isolates a non-TM soluble core
+    /// (`crop_applied && !contains_transmembrane_helix()`), all positions outside
+    /// `recommended_start_pos..=recommended_end_pos` (such as excised post-TM cytosolic/lumenal tails)
+    /// are excluded in both masks.
+    #[must_use]
+    pub fn build_compartment_surface_and_dipole_masks(
+        &self,
+        seq_len: usize,
+        intent: super::developability::ConstructCompartmentIntent,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let (mut surface_mask, mut dipole_mask) =
+            self.build_surface_and_dipole_exclusion_masks(seq_len);
+        if intent != super::developability::ConstructCompartmentIntent::Membrane
+            && self.has_any_transmembrane_span()
+            && self.crop_applied
+            && !self.contains_transmembrane_helix()
+        {
+            let core_start_idx =
+                usize::from(self.recommended_start_pos.saturating_sub(1)).min(seq_len);
+            let core_end_idx = usize::from(self.recommended_end_pos).min(seq_len);
+            surface_mask[..core_start_idx].fill(true);
+            dipole_mask[..core_start_idx].fill(true);
+            if core_end_idx < seq_len {
+                surface_mask[core_end_idx..seq_len].fill(true);
+                dipole_mask[core_end_idx..seq_len].fill(true);
+            }
+        }
+        (surface_mask, dipole_mask)
+    }
+
+    /// Marks hydrophobic `a` and `d` coiled-coil heptad core positions strictly within intervals
+    /// validated as [`TopologySpanKind::CoiledCoil`] by the canonical 28-aa Lupas `MTIDK` predictor
+    /// (`INV-OLIGOMER-MASK-CANONICAL-CC-AND-TM-EXEMPT-1`).
+    pub fn mark_canonical_coiled_coil_heptad_mask(&self, residues: &[Residue], mask: &mut [bool]) {
+        let cap = residues.len().min(mask.len());
+        for span in &self.topology_spans {
+            if span.kind != TopologySpanKind::CoiledCoil {
+                continue;
+            }
+            let start_idx = usize::from(span.start_pos.saturating_sub(1)).min(cap);
+            let end_idx = usize::from(span.end_pos).min(cap);
+            if end_idx > start_idx {
+                super::developability::mark_coiled_coil_heptad_core_mask(
+                    &residues[start_idx..end_idx],
+                    &mut mask[start_idx..end_idx],
+                );
+            }
+        }
+    }
+
+    /// Returns `true` if 1-based position `pos_1based` falls within a `SignalPeptide` span or within
+    /// $\pm 5\text{ aa}$ of any `TransmembraneHelix` span under soluble intents (`Cytosolic` or `Secreted`,
+    /// `INV-OLIGOMER-MASK-CANONICAL-CC-AND-TM-EXEMPT-1`).
+    #[inline]
+    #[must_use]
+    pub fn is_soluble_tm_or_leader_exempt(
+        &self,
+        pos_1based: u16,
+        intent: super::developability::ConstructCompartmentIntent,
+    ) -> bool {
+        if intent == super::developability::ConstructCompartmentIntent::Membrane {
+            return false;
+        }
+        self.topology_spans.iter().any(|span| match span.kind {
+            TopologySpanKind::SignalPeptide => {
+                pos_1based >= span.start_pos && pos_1based <= span.end_pos
+            }
+            TopologySpanKind::TransmembraneHelix => {
+                pos_1based >= span.start_pos.saturating_sub(5)
+                    && pos_1based <= span.end_pos.saturating_add(5)
+            }
+            TopologySpanKind::CoiledCoil | TopologySpanKind::LowComplexityIdr => false,
+        })
+    }
+
+    /// Returns `true` if `crop_applied` excises at least one residue belonging to a canonical
+    /// [`TopologySpanKind::CoiledCoil`] span.
+    #[inline]
+    #[must_use]
+    pub fn has_excised_coiled_coil_span(&self, seq_len: usize) -> bool {
+        if !self.crop_applied || seq_len == 0 {
+            return false;
+        }
+        let end_1based = u16::try_from(seq_len).unwrap_or(u16::MAX);
+        self.topology_spans.iter().any(|span| {
+            span.kind == TopologySpanKind::CoiledCoil
+                && (span.start_pos < self.recommended_start_pos
+                    || (span.end_pos > self.recommended_end_pos && span.start_pos <= end_1based))
+        })
     }
 }
 

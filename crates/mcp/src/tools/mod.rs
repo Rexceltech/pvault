@@ -893,4 +893,109 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_wave2_mcp_evaluate_construct_tm_offending_span_and_intent_parity() -> anyhow::Result<()>
+    {
+        use crate::McpServer;
+        use crate::compaction::fit_tool_call_response;
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use serde_json::json;
+        use std::fmt::Write as _;
+        use std::io::Cursor;
+
+        // SP (1..=29) + folded soluble domain (30..=144) + TM helix + cytosolic tail
+        let wt_seq = concat!(
+            "MRMSVGLSLLLPLSGRTFLLLLSVVMAQS",
+            "HWPSEPSEAVRDWENQLEASMHSVLSDLHEAVPTVVGIPDGTAVVGRSFRVTIPTDLIASSGD",
+            "IIKVSAAGKEALPSWLHWDSQSHTLEGLPLDTDKGVHYISVSATRLGANGS",
+            "VIPAVVVAAILLIAGIIAMICYR",
+            "KKRKGKLTLE"
+        );
+        let mut sto =
+            format!("# STOCKHOLM 1.0\n#=GF ID McpWave2\n#=GF AC PF90046.1\nM00 {wt_seq}\n");
+        for i in 1..8 {
+            let _ = writeln!(sto, "M{i:02} {wt_seq}");
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("mcp_wave2.pvault");
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let mcp = McpServer::new(reader);
+
+        for intent in ["cytosolic", "secreted", "membrane"] {
+            let payload = mcp.tool_evaluate_construct(&json!({
+                "cluster_id": 0,
+                "construct_seq": wt_seq,
+                "intent": intent,
+                "include_rescue": true,
+            }))?;
+            if intent == "cytosolic" || intent == "secreted" {
+                let diags = payload["diagnostics"]
+                    .as_array()
+                    .expect("diagnostics array");
+                let tm_diag = diags
+                    .iter()
+                    .find(|d| d["code"].as_str() == Some("TM_HELIX_SOLUBLE_MISMATCH"))
+                    .expect("TM_HELIX_SOLUBLE_MISMATCH present");
+                let span = tm_diag["span_1based"]
+                    .as_array()
+                    .expect("TM offending span");
+                let s0 = span[0].as_u64().expect("start");
+                let s1 = span[1].as_u64().expect("end");
+                assert!(
+                    s0 >= 130 && s1 <= 170 && s0 <= s1,
+                    "TM_HELIX_SOLUBLE_MISMATCH span_1based must identify offending TM helix, got [{s0}, {s1}]"
+                );
+                let crop_end = payload["soluble_core_crop"]["recommended_end_pos"]
+                    .as_u64()
+                    .expect("recommended_end_pos");
+                assert!(
+                    s0 > crop_end,
+                    "TM offending span [{s0}, {s1}] must lie downstream of retained soluble core end {crop_end}"
+                );
+                assert_eq!(
+                    tm_diag["action_payload"].as_str(),
+                    Some(
+                        format!(
+                            "{}:{crop_end}",
+                            payload["soluble_core_crop"]["recommended_start_pos"]
+                                .as_u64()
+                                .expect("recommended_start_pos")
+                        )
+                        .as_str()
+                    )
+                );
+            }
+            if intent == "secreted" || intent == "membrane" {
+                let out_path = tmp.path().join(format!("wave2_{intent}.json"));
+                let stage_a = mcp.tool_evaluate_construct(&json!({
+                    "cluster_id": 0,
+                    "construct_seq": wt_seq,
+                    "intent": intent,
+                    "output_path": out_path.to_string_lossy(),
+                }))?;
+                let exported: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&out_path)?)?;
+                assert_eq!(
+                    exported["cleavage_profile"]["mature_start_1based"].as_u64(),
+                    Some(30)
+                );
+                let stage_a_frame = fit_tool_call_response(json!(2), stage_a)?;
+                assert!(stage_a_frame.len() < MAX_MCP_RESPONSE_BYTES);
+            }
+            let rpc_frame = fit_tool_call_response(json!(1), payload)?;
+            assert!(rpc_frame.len() < MAX_MCP_RESPONSE_BYTES);
+        }
+        Ok(())
+    }
 }

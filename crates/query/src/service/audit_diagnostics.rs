@@ -315,27 +315,35 @@ fn append_chain_boundary_cap_diagnostic(
     chain: &ChainViabilityDto,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
+    let cp = &chain.cleavage_profile;
     let cap = &chain.boundary_cap_audit;
     if cap.has_cap_defect() {
+        let offending_span =
+            cap.offending_span_1based(cp.mature_start_1based, cp.mature_end_1based);
+        let actionable = cap.has_actionable_snap(cp.mature_start_1based, cp.mature_end_1based);
+        let remediation = if actionable {
+            format!(
+                "Snap construct boundaries to loop-capped range {}..={}.",
+                cap.snapped_start_1based, cap.snapped_end_1based
+            )
+        } else {
+            "Append a short polar loop cap (e.g., Gly-Ser) or fusion tag to shield exposed hydrophobic terminal residues."
+                .to_owned()
+        };
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::CleavageAndTermini,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
-            span_1based: Some([cap.snapped_start_1based, cap.snapped_end_1based]),
+            span_1based: offending_span,
             code: "TERMINAL_BOUNDARY_CAP".to_owned(),
             message: cap.boundary_note.clone().unwrap_or_else(|| {
                 "Terminal boundary cuts inside structured/hydrophobic segment.".to_owned()
             }),
-            remediation: Some(format!(
-                "Snap construct boundaries to loop-capped range {}..={}.",
-                cap.snapped_start_1based, cap.snapped_end_1based
-            )),
-            action_kind: Some(DiagnosticActionKind::CropCore.into()),
-            action_payload: Some(format!(
-                "{}:{}",
-                cap.snapped_start_1based, cap.snapped_end_1based
-            )),
+            remediation: Some(remediation),
+            action_kind: actionable.then(|| DiagnosticActionKind::CropCore.into()),
+            action_payload: actionable
+                .then(|| format!("{}:{}", cap.snapped_start_1based, cap.snapped_end_1based)),
         });
     } else {
         out.push(ConstructDiagnosticItemDto {
@@ -368,27 +376,49 @@ fn append_chain_signal_and_tm_diagnostics(
     if crop.crop_applied && !quaternary_interface_mask.is_empty() {
         let s0 = usize::from(crop.recommended_start_pos.saturating_sub(1));
         let e0 = usize::from(crop.recommended_end_pos).min(quaternary_interface_mask.len());
-        let removed_interface = quaternary_interface_mask
-            .iter()
-            .enumerate()
-            .filter(|&(idx, &m)| m && (idx < s0 || idx >= e0))
-            .count();
+        let mut removed_interface = 0usize;
+        let mut first_removed_1based = 0u16;
+        let mut last_removed_1based = 0u16;
+        for (idx, &m) in quaternary_interface_mask.iter().enumerate() {
+            if !m || (idx >= s0 && idx < e0) {
+                continue;
+            }
+            let pos_1based = u16::try_from(idx + 1).unwrap_or(u16::MAX);
+            if crop.is_soluble_tm_or_leader_exempt(pos_1based, intent) {
+                continue;
+            }
+            if removed_interface == 0 {
+                first_removed_1based = pos_1based;
+            }
+            last_removed_1based = pos_1based;
+            removed_interface += 1;
+        }
         if removed_interface >= 3 {
+            let has_excised_cc =
+                chain.coiled_coils > 0 && crop.has_excised_coiled_coil_span(chain.seq_len);
+            let (interface_desc, rem_desc) = if has_excised_cc {
+                (
+                    "oligomerization / coiled-coil heptad core residues",
+                    "Retain the oligomerization / coiled-coil interface domain if native multimer assembly is required.",
+                )
+            } else {
+                (
+                    "inter-chain oligomerization interface residues",
+                    "Retain the inter-chain oligomerization interface domain if native multimer assembly is required.",
+                )
+            };
             out.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Warning,
                 category: ConstructDiagnosticCategory::TopologyAndIntent,
                 chain_index: Some(chain.chain_index),
                 chain_header: Some(chain.header.clone()),
-                span_1based: Some([crop.recommended_start_pos, crop.recommended_end_pos]),
+                span_1based: Some([first_removed_1based, last_removed_1based]),
                 code: "CROP_DISRUPTS_OLIGOMER_INTERFACE".to_owned(),
                 message: format!(
-                    "Recommended 1D soluble core crop ({}..={}) removes {removed_interface} protected oligomerization / coiled-coil heptad core residues.",
+                    "Recommended 1D soluble core crop ({}..={}) removes {removed_interface} protected {interface_desc}.",
                     crop.recommended_start_pos, crop.recommended_end_pos
                 ),
-                remediation: Some(
-                    "Retain the oligomerization / coiled-coil interface domain if native multimer assembly is required."
-                        .to_owned(),
-                ),
+                remediation: Some(rem_desc.to_owned()),
                 action_kind: None,
                 action_payload: None,
             });
@@ -406,6 +436,20 @@ fn append_chain_signal_diagnostics(
         let end_pos = u16::try_from(chain.seq_len).unwrap_or(u16::MAX);
         match intent {
             ConstructCompartmentIntent::Cytosolic => {
+                let crop = &chain.soluble_core_crop;
+                let remediation = if chain.tm_helices > 0
+                    && crop.crop_applied
+                    && !crop.contains_transmembrane_helix()
+                {
+                    format!(
+                        "Strip N-terminal signal peptide (crop to {next_start}..={end_pos}; downstream transmembrane anchor(s) also require soluble core crop {}..={}) or switch compartment intent to Secreted.",
+                        crop.recommended_start_pos, crop.recommended_end_pos
+                    )
+                } else {
+                    format!(
+                        "Strip N-terminal signal peptide (crop to {next_start}..={end_pos}) or switch compartment intent to Secreted."
+                    )
+                };
                 out.push(ConstructDiagnosticItemDto {
                     severity: ConstructDiagnosticSeverity::Warning,
                     category: ConstructDiagnosticCategory::TopologyAndIntent,
@@ -416,9 +460,7 @@ fn append_chain_signal_diagnostics(
                     message: format!(
                         "Cleavable N-terminal signal peptide (1..{sp_end}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
                     ),
-                    remediation: Some(format!(
-                        "Strip N-terminal signal peptide (crop to {next_start}..={end_pos}) or switch compartment intent to Secreted."
-                    )),
+                    remediation: Some(remediation),
                     action_kind: Some(DiagnosticActionKind::StripSignal.into()),
                     action_payload: Some(format!("{next_start}:{end_pos}")),
                 });
@@ -482,7 +524,7 @@ fn append_chain_tm_diagnostics(
             crop.recommended_start_pos, crop.recommended_end_pos
         )
     });
-    let span = Some([crop.recommended_start_pos, crop.recommended_end_pos]);
+    let offending_tm_span = crop.primary_tm_span_1based();
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     match (intent, chain.tm_helices) {
         (ConstructCompartmentIntent::Cytosolic, tm) if tm >= 1 => {
@@ -500,7 +542,7 @@ fn append_chain_tm_diagnostics(
                 category: cat,
                 chain_index: Some(chain.chain_index),
                 chain_header: Some(chain.header.clone()),
-                span_1based: span,
+                span_1based: offending_tm_span,
                 code: "TM_IN_CYTOSOLIC".to_owned(),
                 message: format!(
                     "{tm} transmembrane helix/helices detected (19-aa Kyte-Doolittle >= 1.60) under Cytosolic expression intent."
@@ -525,7 +567,7 @@ fn append_chain_tm_diagnostics(
                 category: cat,
                 chain_index: Some(chain.chain_index),
                 chain_header: Some(chain.header.clone()),
-                span_1based: span,
+                span_1based: offending_tm_span,
                 code: "TM_ANCHOR_IN_SECRETED".to_owned(),
                 message: format!(
                     "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
@@ -552,7 +594,7 @@ fn append_chain_tm_diagnostics(
         (ConstructCompartmentIntent::Membrane, tm) => out.push(make_chain_pass_diagnostic(
             chain,
             cat,
-            None,
+            offending_tm_span,
             "TM_TOPOLOGY_CONFIRMED",
             format!("{tm} transmembrane helix/helices confirmed for Membrane expression intent (max 19-aa hydropathy = {:+.2}).", chain.max_hydro_19),
         )),
@@ -588,7 +630,7 @@ fn append_chain_disorder_and_gravy_diagnostics(
             category: ConstructDiagnosticCategory::TopologyAndIntent,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
-            span_1based: Some([crop.recommended_start_pos, crop.recommended_end_pos]),
+            span_1based: crop.longest_idr_span_1based(),
             code: "LONG_DISORDERED_SEGMENT".to_owned(),
             message: format!(
                 "Long low-complexity/disordered region detected (longest IDR = {} aa >= 50 aa); elevated proteolysis and crystallization risk.",

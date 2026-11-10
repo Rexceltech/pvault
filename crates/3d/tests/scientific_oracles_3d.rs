@@ -802,18 +802,12 @@ fn test_3d_13_15a_debye_huckel_electrostatics_long_range_contribution() {
     ];
 
     let (_, sum_2k) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        atoms: &atoms_two_k,
         residues: Some(&seq_two_k),
-        col_entropies: None,
-        plddt_per_residue: None,
-        quaternary_interface_mask: None,
+        ..HseSapInput::new(&atoms_two_k)
     });
     let (_, sum_3k) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        atoms: &atoms_two_k,
         residues: Some(&seq_three_k),
-        col_entropies: None,
-        plddt_per_residue: None,
-        quaternary_interface_mask: None,
+        ..HseSapInput::new(&atoms_two_k)
     });
     let phi_res1_2k = sum_2k
         .electrostatic_patches

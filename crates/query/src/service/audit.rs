@@ -11,7 +11,7 @@ use super::colabfold::{
     ChainClusterHitCsr, boost_shared_quaternary_template_hits, extract_bracket_tag,
     hit_raw_accession_source, normalize_colabfold_template_id,
 };
-use super::overview::RescueEval3dContext;
+use super::overview::{AtomConstructProjection, RescueEval3dContext};
 use super::{ConstructRescueReportDto, VaultService};
 use crate::colabfold::{
     MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_MSA_ROWS, MAX_COLABFOLD_QUERY_RESIDUES,
@@ -32,8 +32,7 @@ use pvault_core::biophysics::{
     SolubleCoreCropDto, TerminalBoundaryCapAuditDto, audit_inter_domain_linkers,
     compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
     evaluate_isoelectric_buffer_audit, evaluate_terminal_boundary_caps,
-    mark_coiled_coil_heptad_core_mask, scan_coil_gated_chemical_liabilities_with_3d,
-    signal_peptide_cleavage_pos,
+    scan_coil_gated_chemical_liabilities_with_3d, signal_peptide_cleavage_pos,
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -484,13 +483,16 @@ struct ChainEvolutionaryAnd3dExtras {
 }
 
 #[derive(Default)]
-struct Chain3dSurfaceAndContacts {
-    contact_positions: Vec<u16>,
-    surface_audit: Option<ChainSurfaceAuditDto>,
-    exposed_3d_mask: Option<Vec<bool>>,
-    structured_3d_core_mask: Option<Vec<bool>>,
-    hse_up_per_residue: Option<Vec<u8>>,
-    cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
+pub(crate) struct Chain3dSurfaceAndContacts {
+    pub(crate) contact_positions: Vec<u16>,
+    pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
+    pub(crate) exposed_3d_mask: Option<Vec<bool>>,
+    pub(crate) structured_3d_core_mask: Option<Vec<bool>>,
+    pub(crate) hse_up_per_residue: Option<Vec<u8>>,
+    pub(crate) cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
+    pub(crate) construct_topo_mask: Vec<bool>,
+    pub(crate) atom_topo_mask: Vec<bool>,
+    pub(crate) projection: Option<AtomConstructProjection>,
 }
 
 #[derive(Copy, Clone)]
@@ -801,7 +803,8 @@ impl<S: VaultStorage> VaultService<S> {
                 target_cid,
             ));
             let mut mask = vec![false; chain.residues.len()];
-            mark_coiled_coil_heptad_core_mask(&chain.residues, &mut mask);
+            compute_soluble_core_crop(&chain.residues)
+                .mark_canonical_coiled_coil_heptad_mask(&chain.residues, &mut mask);
             masks.push(mask);
         }
 
@@ -817,18 +820,30 @@ impl<S: VaultStorage> VaultService<S> {
                 ) else {
                     continue;
                 };
-                if stem_i == stem_j
-                    && chain_i != chain_j
-                    && p3d_i.atoms0.len() == masks[i].len()
-                    && p3d_j.atoms0.len() == masks[j].len()
-                {
-                    let (left, right) = masks.split_at_mut(j);
+                if stem_i != stem_j || chain_i == chain_j {
+                    continue;
+                }
+                let proj_i = AtomConstructProjection::build(p3d_i, &parsed_chains[i].residues);
+                let proj_j = AtomConstructProjection::build(p3d_j, &parsed_chains[j].residues);
+                let (left, right) = masks.split_at_mut(j);
+                if proj_i.is_identity && proj_j.is_identity {
                     pvault_3d::mark_interchain_3d_interface_pair(
                         &p3d_i.atoms0,
                         &mut left[i],
                         &p3d_j.atoms0,
                         &mut right[0],
                     );
+                } else {
+                    let mut atom_mask_i = vec![false; p3d_i.atoms0.len()];
+                    let mut atom_mask_j = vec![false; p3d_j.atoms0.len()];
+                    pvault_3d::mark_interchain_3d_interface_pair(
+                        &p3d_i.atoms0,
+                        &mut atom_mask_i,
+                        &p3d_j.atoms0,
+                        &mut atom_mask_j,
+                    );
+                    proj_i.project_atom_mask_to_construct(&atom_mask_i, &mut left[i]);
+                    proj_j.project_atom_mask_to_construct(&atom_mask_j, &mut right[0]);
                 }
             }
         }
@@ -1088,6 +1103,7 @@ impl<S: VaultStorage> VaultService<S> {
         let surf_ctx = Self::compute_chain_3d_surface_and_contacts(
             pre_resolved_3d,
             &chain.residues,
+            query.intent,
             quaternary_interface_mask,
         );
         let Some(cid) = target_cid else {
@@ -1095,7 +1111,7 @@ impl<S: VaultStorage> VaultService<S> {
                 evaluate_standalone_3d_rescue_without_cluster(
                     &chain.residues,
                     pre_resolved_3d,
-                    surf_ctx.cached_active_hse.as_deref(),
+                    &surf_ctx,
                     quaternary_interface_mask,
                 )
             });
@@ -1154,7 +1170,11 @@ impl<S: VaultStorage> VaultService<S> {
                 &RescueEval3dContext {
                     precomputed_3d: pre_resolved_3d,
                     cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
+                    projection: surf_ctx.projection.as_ref(),
                     quaternary_interface_mask: Some(quaternary_interface_mask),
+                    construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
+                    atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+                    intent: query.intent,
                 },
                 (8, 4),
             )
@@ -1176,74 +1196,93 @@ impl<S: VaultStorage> VaultService<S> {
         )
     }
 
-    fn compute_chain_3d_surface_and_contacts(
+    pub(crate) fn compute_chain_3d_surface_and_contacts(
         precomputed_3d: Option<&super::discovery::PrecomputedCluster3d>,
         construct_residues: &[Residue],
+        intent: ConstructCompartmentIntent,
         quaternary_interface_mask: &[bool],
     ) -> Chain3dSurfaceAndContacts {
         let Some(p3d_ctx) = precomputed_3d else {
             return Chain3dSurfaceAndContacts::default();
         };
-        let active_seq = p3d_ctx.active_3d_residues();
         let atoms0 = &p3d_ctx.atoms0;
-        let use_construct_seq = construct_residues.len() == atoms0.len();
-        let seq_for_audit = if use_construct_seq {
+        let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
+        let (construct_topo_mask, construct_dipole_mask) =
+            compute_soluble_core_crop(construct_residues)
+                .build_compartment_surface_and_dipole_masks(construct_residues.len(), intent);
+        let atom_interface_mask =
+            proj.project_construct_mask_to_atoms(quaternary_interface_mask, false);
+        let atom_topo_mask = proj.project_construct_mask_to_atoms(&construct_topo_mask, true);
+        let atom_dipole_mask = proj.project_construct_mask_to_atoms(&construct_dipole_mask, true);
+
+        let owned_atom_seq;
+        let seq_for_audit: &[Residue] = if proj.is_identity {
             construct_residues
         } else {
-            active_seq
-        };
-        let mut plddt_profile = p3d_ctx.per_residue_plddt_profile();
-        let (topo_surface_mask, topo_dipole_mask) = compute_soluble_core_crop(seq_for_audit)
-            .build_surface_and_dipole_exclusion_masks(atoms0.len());
-        for (i, &exclude_dipole) in topo_dipole_mask
-            .iter()
-            .enumerate()
-            .take(plddt_profile.len())
-        {
-            if exclude_dipole {
-                plddt_profile[i] = plddt_profile[i].min(35);
+            let active_full = p3d_ctx.active_3d_residues();
+            let mut overlaid = active_full[..atoms0.len().min(active_full.len())].to_vec();
+            for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
+                if let Some(q_idx) = opt_q
+                    && let (Some(dst), Some(&src)) =
+                        (overlaid.get_mut(a_idx), construct_residues.get(q_idx))
+                {
+                    *dst = src;
+                }
             }
-        }
-        let combined_surface_mask: Vec<bool> = (0..atoms0.len())
-            .map(|i| {
-                quaternary_interface_mask.get(i).copied().unwrap_or(false)
-                    || topo_surface_mask.get(i).copied().unwrap_or(false)
-            })
-            .collect();
+            owned_atom_seq = overlaid;
+            &owned_atom_seq
+        };
+
+        let plddt_profile = p3d_ctx.per_residue_plddt_profile();
+        let (mature_cov_ok, atom_in_mature_mask, unmodeled_mature_residues) =
+            build_propka_mature_domain_buffers(construct_residues, intent, atoms0.len(), &proj);
+        let propka_domain = if mature_cov_ok {
+            pvault_3d::PropkaDomainSpec::MatureConstructSlice {
+                atom_in_mature_mask: &atom_in_mature_mask,
+                unmodeled_mature_residues: &unmodeled_mature_residues,
+            }
+        } else {
+            pvault_3d::PropkaDomainSpec::InsufficientCoverage
+        };
+
         let (per_res, s) =
             pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
                 atoms: atoms0,
                 residues: Some(seq_for_audit),
                 col_entropies: None,
                 plddt_per_residue: Some(&plddt_profile),
-                quaternary_interface_mask: Some(&combined_surface_mask),
+                quaternary_interface_mask: Some(&atom_interface_mask),
+                topology_exclude_mask: Some(&atom_topo_mask),
+                dipole_exclude_mask: Some(&atom_dipole_mask),
+                propka_domain,
             });
-        let exposed_mask = (per_res.len() == construct_residues.len()).then(|| {
-            per_res
+        let has_mapped_construct =
+            !construct_residues.is_empty() && proj.construct_to_atom.iter().any(Option::is_some);
+        let exposed_mask = has_mapped_construct.then(|| {
+            proj.construct_to_atom
                 .iter()
-                .map(|r| r.hse_up <= pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX)
+                .map(|&opt_a| {
+                    opt_a.is_none_or(|a| {
+                        per_res
+                            .get(a)
+                            .is_none_or(|r| r.hse_up <= pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX)
+                    })
+                })
                 .collect()
         });
-        let structured_3d_core_mask = use_construct_seq.then(|| {
-            (0..atoms0.len())
-                .map(|i| pvault_3d::is_helical_or_sheet_core(atoms0, i))
+        let structured_3d_core_mask = has_mapped_construct.then(|| {
+            proj.construct_to_atom
+                .iter()
+                .map(|&opt_a| opt_a.is_some_and(|a| pvault_3d::is_helical_or_sheet_core(atoms0, a)))
                 .collect()
         });
-        let hse_up_per_residue = (per_res.len() == construct_residues.len())
-            .then(|| per_res.iter().map(|r| r.hse_up).collect());
-        let surf = ChainSurfaceAuditDto {
-            max_sap_8a: s.max_sap_8a,
-            surface_aggregation_patches: s.surface_aggregation_patches,
-            disulfide_pairs: s.disulfide_pairs,
-            exposed_free_cysteines: s.exposed_free_cysteines,
-            buried_free_cysteines_count: s.buried_free_cysteines_count,
-            electrostatic_patches: s.electrostatic_patches,
-            dipole_moment_debye: s.dipole_moment_debye,
-            dipole_per_100aa: s.dipole_per_100aa,
-            high_viscosity_dipole_risk: s.high_viscosity_dipole_risk,
-            isoelectric_point_3d: s.isoelectric_point_3d,
-            protected_interface_residues_count: s.protected_interface_residues_count,
-        };
+        let hse_up_per_residue = has_mapped_construct.then(|| {
+            proj.construct_to_atom
+                .iter()
+                .map(|&opt_a| opt_a.and_then(|a| per_res.get(a)).map_or(0, |r| r.hse_up))
+                .collect()
+        });
+        let surf = proj.project_surface_summary(s, construct_residues);
         Chain3dSurfaceAndContacts {
             contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
             surface_audit: Some(surf),
@@ -1251,6 +1290,9 @@ impl<S: VaultStorage> VaultService<S> {
             structured_3d_core_mask,
             hse_up_per_residue,
             cached_active_hse: Some(per_res),
+            construct_topo_mask,
+            atom_topo_mask,
+            projection: Some(proj),
         }
     }
 
@@ -2073,14 +2115,57 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+fn build_propka_mature_domain_buffers(
+    construct_residues: &[Residue],
+    intent: ConstructCompartmentIntent,
+    atoms_len: usize,
+    proj: &AtomConstructProjection,
+) -> (bool, Vec<bool>, Vec<Residue>) {
+    if construct_residues.is_empty() || atoms_len == 0 {
+        return (false, Vec::new(), Vec::new());
+    }
+    let cleavage = evaluate_cleavage_and_mature_profile(construct_residues, intent);
+    let m_start =
+        usize::from(cleavage.mature_start_1based.saturating_sub(1)).min(construct_residues.len());
+    let m_end = usize::from(cleavage.mature_end_1based)
+        .min(construct_residues.len())
+        .max(m_start);
+    let (m_lo, m_hi) = if m_end > m_start {
+        (m_start, m_end)
+    } else {
+        (0, construct_residues.len())
+    };
+    let mature_len = m_hi.saturating_sub(m_lo);
+    if mature_len == 0 {
+        return (false, Vec::new(), Vec::new());
+    }
+    let mut atom_in_mature_mask = vec![false; atoms_len];
+    let mut unmodeled_mature_residues = Vec::new();
+    let mut mapped_count = 0usize;
+    for q_idx in m_lo..m_hi {
+        if let Some(Some(a_idx)) = proj.construct_to_atom.get(q_idx)
+            && let Some(slot) = atom_in_mature_mask.get_mut(*a_idx)
+        {
+            *slot = true;
+            mapped_count += 1;
+        } else if let Some(&res) = construct_residues.get(q_idx) {
+            unmodeled_mature_residues.push(res);
+        }
+    }
+    let cov_ok = mapped_count * 5 >= mature_len * 4;
+    (cov_ok, atom_in_mature_mask, unmodeled_mature_residues)
+}
+
 fn evaluate_standalone_3d_rescue_without_cluster(
     construct_residues: &[Residue],
     precomputed_3d: Option<&super::discovery::PrecomputedCluster3d>,
-    cached_active_hse: Option<&[pvault_3d::ResidueSpatialHotspot]>,
+    surf_ctx: &Chain3dSurfaceAndContacts,
     quaternary_interface_mask: &[bool],
 ) -> ConstructRescueReportDto {
     let n_degron_audit = pvault_core::biophysics::evaluate_n_degron_audit(construct_residues);
-    let Some(p3d_ctx) = precomputed_3d else {
+    let (Some(p3d_ctx), Some(hse_sap_slice)) =
+        (precomputed_3d, surf_ctx.cached_active_hse.as_deref())
+    else {
         return ConstructRescueReportDto {
             n_degron_audit,
             pross_rescue_mutations: Vec::new(),
@@ -2093,25 +2178,6 @@ fn evaluate_standalone_3d_rescue_without_cluster(
     };
     let active_3d_residues = p3d_ctx.active_3d_residues();
     let atoms0 = &p3d_ctx.atoms0;
-    let owned_hse;
-    let hse_sap_slice: &[pvault_3d::ResidueSpatialHotspot] = if let Some(cached) = cached_active_hse
-    {
-        cached
-    } else {
-        let plddt_profile = p3d_ctx.per_residue_plddt_profile();
-        let mask_opt =
-            (quaternary_interface_mask.len() == atoms0.len()).then_some(quaternary_interface_mask);
-        let (v, _) =
-            pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
-                atoms: atoms0,
-                residues: Some(active_3d_residues),
-                col_entropies: None,
-                plddt_per_residue: Some(&plddt_profile),
-                quaternary_interface_mask: mask_opt,
-            });
-        owned_hse = v;
-        &owned_hse
-    };
     let cid = ClusterId::new(1).unwrap_or(ClusterId::ZERO);
     let single_clade = crate::reader::CladeConservationProfile {
         cluster_id: cid,
@@ -2156,7 +2222,10 @@ fn evaluate_standalone_3d_rescue_without_cluster(
             clade_profile: &single_clade,
             hoisted: &single_hoisted,
             resolved_3d: &p3d_ctx.resolved_3d,
+            projection: surf_ctx.projection.as_ref(),
             quaternary_interface_mask: Some(quaternary_interface_mask),
+            construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
+            atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
         },
     );
     let mut pross_rescue_mutations =
@@ -2209,8 +2278,10 @@ fn evaluate_mature_buffer_and_boundary_caps(
         && soluble_core_crop.crop_applied
         && !soluble_core_crop.contains_transmembrane_helix()
     {
-        boundary_cap_audit.snapped_start_1based = soluble_core_crop.recommended_start_pos;
-        boundary_cap_audit.snapped_end_1based = soluble_core_crop.recommended_end_pos;
+        boundary_cap_audit.retarget_snap_bounds(
+            soluble_core_crop.recommended_start_pos,
+            soluble_core_crop.recommended_end_pos,
+        );
     }
     (
         cleavage_profile,
@@ -3283,5 +3354,482 @@ mod tests {
         );
         assert!(dag1_dto.buffer_audit.active_pi > 8.0);
         assert_eq!(dag1_dto.buffer_audit.isoelectric_point_3d, Some(7.61));
+    }
+
+    fn build_synthetic_precomputed_3d(
+        chain_residues: &[Residue],
+        atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+        span: Option<pvault_core::types::ResidueSpan>,
+    ) -> super::super::discovery::PrecomputedCluster3d {
+        let frame0 =
+            pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(chain_residues, &atoms0, None)
+                .expect("valid cartesian frame");
+        let states_3di = Some(pvault_3d::state3di::extract_3di_sequence(&atoms0));
+        super::super::discovery::PrecomputedCluster3d {
+            rep_residues: chain_residues.to_vec(),
+            resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+                source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                    chain_id: pvault_core::types::P3dChainId::new(0).expect("valid P3dChainId"),
+                },
+                structure_source: Some(pvault_core::types::StructureSource::AlphaFold3),
+                license: None,
+                chain_residues: chain_residues.to_vec(),
+                ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                    state0: frame0,
+                    variant_deltas: Vec::new(),
+                },
+                states_3di,
+                span,
+                full_chain_len: u16::try_from(chain_residues.len()).ok(),
+                mean_plddt: Some(88),
+                primary_accession: Some("AF-Q14118-F1".to_owned()),
+                secondary_accession: Some("Q14118".to_owned()),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            },
+            atoms0,
+        }
+    }
+
+    fn dag1_human_residues() -> Vec<Residue> {
+        const DAG1_HUMAN: &str = concat!(
+            "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEA",
+            "VPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTLEGL",
+            "PLDTDKGVHYISVSATRLGANGSHIPQTSSVFSIEVYPEDHSELQSVRTASPDPGEVVSS",
+            "ACAADEPVTVLTVILDADLTKMTPKQRIDLLHRMRSFSEVELHNMKLVPVVNNRLFDMSA",
+            "FMAGPGNAKKVVENGALLSWKLGCSLNQNSVPDIHGVEAPAREGAMSAQLGYPVVGWHIA",
+            "NKKPPLPKRVRRQIHATPTPVTAIGPPTTAIQEPPSRIVPTPTSPAIAPPTETMAPPVRD",
+            "PVPGKPTVTIRTRGAIIQTPTLGPIQPTRVSEAGTTVPGQIRPTMTIPGYVEPTAVATPP",
+            "TTTTKKPRVSTPKPATPSTDSTTTTTRRPTKKPRTPRPVPRVTTKVSITRLETASPPTRI",
+            "RTTTSGVPRGGEPNQRPELKNHIDRVDAWVGTYFEVKIPSDTFYDHEDTTTDKLKLTLKL",
+            "REQQLVGEKSWVQFNSNSQLMYGLPDSSHVGKHEYFMHATDKGGLSAVDAFEIHVHRRPQ",
+            "GDRAPARFKAKFVGDPALVLNDIHKKIALVKKLAFAFGDRNCSTITLQNITRGSIVVEWT",
+            "NNTLPLEPCPKEQIAGLSRRIAEDDGKPRPAFSNALEPDFKATSITVTGSGSCRHLQFIP",
+            "VVPPRRVPSEAPPTEVPDRDPEKSSEDDVYLHTVIPAVVVAAILLIAGIIAMICYRKKRK",
+            "GKLTLEDQATFIKKGVPIIFADELDDSKPPPSSSMPLILQEEKAPLPPPEYPNQSVPETT",
+            "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
+        );
+        DAG1_HUMAN.bytes().filter_map(Residue::from_ascii).collect()
+    }
+
+    fn synthesize_dag1_two_domain_bundle_atoms(
+        dag1: &[Residue],
+    ) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+        let pi = std::f32::consts::PI;
+        let angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); dag1.len()];
+        let mut atoms0 = pvault_3d::nerf::synthesize_ideal_backbone(dag1, &angles);
+        // Pack Domain 1 (0..313) and Domain 2 (485..718) into compact 25-aa helix bundles (~30 A diameter)
+        // separated by 400 A across the mucin stalk (313..485), plus cytosolic tail at +600 A.
+        for (idx, atom) in atoms0.iter_mut().enumerate() {
+            let base_ca = atom.ca;
+            let target = if idx < 313 {
+                let seg = idx / 25;
+                let rem = if seg % 2 == 0 {
+                    idx % 25
+                } else {
+                    24 - (idx % 25)
+                };
+                #[expect(clippy::cast_precision_loss, reason = "small test indices <= 313")]
+                [
+                    ((seg * 7) % 4) as f32 * 4.0,
+                    ((seg * 5) % 3) as f32 * 4.0,
+                    rem as f32 * 0.5,
+                ]
+            } else if idx < 485 {
+                #[expect(clippy::cast_precision_loss, reason = "small test indices <= 485")]
+                [40.0 + (idx - 313) as f32 * 2.2, 0.0, 0.0]
+            } else if idx < 718 {
+                let d_idx = idx - 485;
+                let seg = d_idx / 25;
+                let rem = if seg % 2 == 0 {
+                    d_idx % 25
+                } else {
+                    24 - (d_idx % 25)
+                };
+                #[expect(clippy::cast_precision_loss, reason = "small test indices <= 233")]
+                [
+                    450.0 + ((seg * 7) % 3) as f32 * 4.0,
+                    ((seg * 5) % 3) as f32 * 4.0,
+                    rem as f32 * 0.5,
+                ]
+            } else {
+                #[expect(clippy::cast_precision_loss, reason = "small test indices <= 895")]
+                [600.0 + (idx - 718) as f32 * 1.5, 0.0, 0.0]
+            };
+            let shift = [
+                target[0] - base_ca[0],
+                target[1] - base_ca[1],
+                target[2] - base_ca[2],
+            ];
+            for pt in [
+                &mut atom.n,
+                &mut atom.ca,
+                &mut atom.c,
+                &mut atom.o,
+                &mut atom.cb,
+            ] {
+                pt[0] += shift[0];
+                pt[1] += shift[1];
+                pt[2] += shift[2];
+            }
+        }
+        atoms0
+    }
+
+    #[test]
+    fn wave2_dag1_human_3d_compartment_isolation_and_mucin_dipole() {
+        let dag1 = dag1_human_residues();
+        let atoms0 = synthesize_dag1_two_domain_bundle_atoms(&dag1);
+        let p3d_ctx = build_synthetic_precomputed_3d(&dag1, atoms0, None);
+
+        let mut iface_mask = vec![false; dag1.len()];
+        compute_soluble_core_crop(&dag1)
+            .mark_canonical_coiled_coil_heptad_mask(&dag1, &mut iface_mask);
+        assert!(!iface_mask.iter().any(|&b| b));
+
+        let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&p3d_ctx),
+            &dag1,
+            ConstructCompartmentIntent::Cytosolic,
+            &iface_mask,
+        );
+        let surf = surf_ctx.surface_audit.as_ref().expect("3D surface audit");
+        assert_eq!(surf.protected_interface_residues_count, 0);
+        assert!(
+            surf.dipole_per_100aa < 200.0 && !surf.high_viscosity_dipole_risk,
+            "Per-domain dipole must split across mucin stalk 314..485: got {} D/100aa",
+            surf.dipole_per_100aa
+        );
+        assert!(
+            surf.surface_aggregation_patches
+                .iter()
+                .all(|p| p.residue_1based >= 30 && p.residue_1based <= 718)
+        );
+        assert!(
+            surf.electrostatic_patches
+                .iter()
+                .all(|p| p.residue_1based >= 30 && p.residue_1based <= 718)
+        );
+        assert!(
+            surf.exposed_free_cysteines
+                .iter()
+                .all(|c| c.residue_1based >= 30 && c.residue_1based <= 718)
+        );
+        assert!(
+            surf.disulfide_pairs
+                .iter()
+                .all(|d| d.res_i_1based <= 718 && d.res_j_1based <= 718)
+        );
+
+        let rescue = evaluate_standalone_3d_rescue_without_cluster(
+            &dag1,
+            Some(&p3d_ctx),
+            &surf_ctx,
+            &iface_mask,
+        );
+        assert!(
+            rescue
+                .pross_rescue_mutations
+                .iter()
+                .all(|m| m.position_1based >= 30 && m.position_1based <= 718)
+        );
+        assert!(
+            rescue
+                .serp_patches
+                .iter()
+                .all(|p| p.start_1based >= 30 && p.end_1based <= 718)
+        );
+    }
+
+    #[test]
+    fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
+        let dag1 = dag1_human_residues();
+        let iface_mask = vec![false; dag1.len()];
+        let (cleavage, buffer, cap, crop) = evaluate_mature_buffer_and_boundary_caps(
+            &dag1,
+            ConstructCompartmentIntent::Cytosolic,
+            Some(7.61),
+        );
+        let mut dag1_dto = build_test_dag1_chain_dto(&dag1);
+        dag1_dto.cleavage_profile = cleavage;
+        dag1_dto.buffer_audit = buffer;
+        dag1_dto.boundary_cap_audit = cap;
+        dag1_dto.soluble_core_crop = crop;
+        dag1_dto.recommended_variants = synthesize_chain_variant_panel(&dag1, &dag1_dto);
+
+        let diags = build_single_chain_diagnostics(
+            &dag1_dto,
+            ConstructCompartmentIntent::Cytosolic,
+            true,
+            &[],
+            &iface_mask,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE"),
+            "Monomeric DAG1_HUMAN must never emit CROP_DISRUPTS_OLIGOMER_INTERFACE"
+        );
+        let cap_diag = diags
+            .iter()
+            .find(|d| d.code == "TERMINAL_BOUNDARY_CAP")
+            .expect("TERMINAL_BOUNDARY_CAP present");
+        assert!(
+            cap_diag.message.contains("aa 30..=718") && !cap_diag.message.contains("887"),
+            "boundary_note must match retargeted snap 30..=718: {}",
+            cap_diag.message
+        );
+        assert_ne!(cap_diag.span_1based, Some([30, 718]));
+        let tm_diag = diags
+            .iter()
+            .find(|d| d.code == "TM_IN_CYTOSOLIC")
+            .expect("TM_IN_CYTOSOLIC present");
+        assert_eq!(tm_diag.span_1based, Some([747, 778]));
+        assert_eq!(tm_diag.action_payload.as_deref(), Some("30:718"));
+        let idr_diag = diags
+            .iter()
+            .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+            .expect("LONG_DISORDERED_SEGMENT present");
+        assert_ne!(idr_diag.span_1based, Some([30, 718]));
+        let sp_diag = diags
+            .iter()
+            .find(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
+            .expect("SIGNAL_PEPTIDE_IN_CYTOSOLIC present");
+        assert_eq!(sp_diag.span_1based, Some([1, 29]));
+        assert!(
+            sp_diag
+                .remediation
+                .as_deref()
+                .is_some_and(|r| r.contains("30..=718"))
+        );
+    }
+
+    #[test]
+    fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
+        let mut dag1_with_cys = dag1_human_residues();
+        // Place an unpaired solvent-exposed Cys at full-length position 39 (cropped construct pos 10)
+        dag1_with_cys[38] = Residue::C;
+        let cropped_689 = dag1_with_cys[29..718].to_vec();
+        assert_eq!(cropped_689.len(), 689);
+        assert_eq!(cropped_689[9], Residue::C);
+
+        // Space atoms 20 A apart so pos 39 (index 38) has HSE_up = 0 (exposed free thiol)
+        let spaced_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..dag1_with_cys.len())
+            .map(|idx| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "test index <= 895 fits exactly in f32"
+                )]
+                let x = (idx as f32) * 20.0;
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [x - 1.0, 0.0, 0.0],
+                    ca: [x, 0.0, 0.0],
+                    c: [x + 1.0, 0.0, 0.0],
+                    o: [x + 1.5, 1.0, 0.0],
+                    cb: [x, 1.5, 0.0],
+                }
+            })
+            .collect();
+        let full_p3d = build_synthetic_precomputed_3d(&dag1_with_cys, spaced_atoms.clone(), None);
+        let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&full_p3d),
+            &cropped_689,
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
+        );
+        let surf = surf_ctx.surface_audit.expect("projected 3D surface");
+        assert!(
+            surf.exposed_free_cysteines
+                .iter()
+                .any(|c| c.residue_1based == 10),
+            "Full-length atom pos 39 must project to construct pos 10: {:?}",
+            surf.exposed_free_cysteines
+        );
+        let crop_dto = compute_soluble_core_crop(&cropped_689);
+        let variants = synthesize_variant_panel_from_components(
+            "DAG1_30_718",
+            &cropped_689,
+            &crop_dto,
+            Some(&surf),
+            None,
+        );
+        let cys_var = variants
+            .iter()
+            .find(|v| v.variant_id == "cys_scrubbed")
+            .expect("cys_scrubbed variant");
+        assert_eq!(cys_var.sequence.len(), 689);
+        assert_eq!(cys_var.sequence.as_bytes()[9], b'S');
+
+        // Partial 393-aa .p3d domain template against 895-aa full-length DAG1 -> < 80% coverage -> pI_3D == None
+        let partial_seq = dag1_with_cys[29..422].to_vec();
+        let partial_atoms = spaced_atoms[29..422].to_vec();
+        let partial_span = pvault_core::types::ResidueSpan::from_raw(29, 393);
+        let partial_p3d = build_synthetic_precomputed_3d(&partial_seq, partial_atoms, partial_span);
+        let partial_surf = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&partial_p3d),
+            &dag1_with_cys,
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
+        )
+        .surface_audit
+        .expect("partial 3D surface");
+        assert_eq!(partial_surf.isoelectric_point_3d, None);
+    }
+
+    #[test]
+    fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
+        let make_spaced = |n: usize| -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+            (0..n)
+                .map(|idx| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "test index <= 128 fits exactly in f32"
+                    )]
+                    let x = (idx as f32) * 20.0;
+                    pvault_3d::nerf::BackboneResidueAtoms {
+                        n: [x - 1.0, 0.0, 0.0],
+                        ca: [x, 0.0, 0.0],
+                        c: [x + 1.0, 0.0, 0.0],
+                        o: [x + 1.5, 1.0, 0.0],
+                        cb: [x, 1.5, 0.0],
+                    }
+                })
+                .collect()
+        };
+        let core_str = "GSHWPKAVAGKGAHGAYGKGHAYGVAGKGAHGAYGKA";
+        // 1. Cytosolic + His6-TEV tag
+        let his_tev: Vec<Residue> = format!("MHHHHHHSSGVDLGTENLYFQS{core_str}")
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let p3d_his = build_synthetic_precomputed_3d(&his_tev, make_spaced(his_tev.len()), None);
+        let pi3d_his = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&p3d_his),
+            &his_tev,
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
+        )
+        .surface_audit
+        .and_then(|s| s.isoelectric_point_3d);
+        let (_, buf_his, _, _) = evaluate_mature_buffer_and_boundary_caps(
+            &his_tev,
+            ConstructCompartmentIntent::Cytosolic,
+            pi3d_his,
+        );
+        assert_eq!(buf_his.isoelectric_point_3d, Some(buf_his.active_pi));
+
+        // 2 & 3. Secreted and Membrane with cleavable 29-aa SP
+        let sp_seq: Vec<Residue> = format!("MRMSVGLSLLLPLSGRTFLLLLSVVMAQS{core_str}")
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let p3d_sp = build_synthetic_precomputed_3d(&sp_seq, make_spaced(sp_seq.len()), None);
+        for intent in [
+            ConstructCompartmentIntent::Secreted,
+            ConstructCompartmentIntent::Membrane,
+        ] {
+            let pi3d = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+                Some(&p3d_sp),
+                &sp_seq,
+                intent,
+                &[],
+            )
+            .surface_audit
+            .and_then(|s| s.isoelectric_point_3d);
+            let (_, buf, _, _) = evaluate_mature_buffer_and_boundary_caps(&sp_seq, intent, pi3d);
+            assert_eq!(buf.isoelectric_point_3d, Some(buf.active_pi));
+        }
+
+        // 4. 90% modeled .p3d template (36/40 mature residues modeled + 4 charged unmodeled tail residues)
+        let full_40: Vec<Residue> = format!("{core_str}DED")
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        assert_eq!(full_40.len(), 40);
+        let modeled_36 = full_40[..36].to_vec();
+        let span_36 = pvault_core::types::ResidueSpan::from_raw(0, 36);
+        let p3d_90 = build_synthetic_precomputed_3d(&modeled_36, make_spaced(36), span_36);
+        let pi3d_90 = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&p3d_90),
+            &full_40,
+            ConstructCompartmentIntent::Cytosolic,
+            &[],
+        )
+        .surface_audit
+        .and_then(|s| s.isoelectric_point_3d);
+        let (_, buf_90, _, _) = evaluate_mature_buffer_and_boundary_caps(
+            &full_40,
+            ConstructCompartmentIntent::Cytosolic,
+            pi3d_90,
+        );
+        assert_eq!(buf_90.isoelectric_point_3d, Some(buf_90.active_pi));
+    }
+
+    #[test]
+    fn wave2_oligomer_interface_wording_and_offending_span_cases() {
+        // Case A: Non-coiled-coil construct with 3 real inter-chain 3D contacts at excised residues 731..=735
+        // plus 4 TM-region contacts at 755..=758 (which must be exempted under Cytosolic intent!)
+        let mut dag1 = dag1_human_residues();
+        let mut dto_3d_contact = build_test_dag1_chain_dto(&dag1);
+        let mut mask_3d_only = vec![false; dag1.len()];
+        mask_3d_only[730] = true; // pos 731
+        mask_3d_only[732] = true; // pos 733
+        mask_3d_only[734] = true; // pos 735
+        mask_3d_only[754] = true; // TM pos 755 (exempt)
+        mask_3d_only[755] = true; // TM pos 756 (exempt)
+        mask_3d_only[756] = true; // TM pos 757 (exempt)
+        mask_3d_only[757] = true; // TM pos 758 (exempt)
+        let diags_3d = build_single_chain_diagnostics(
+            &dto_3d_contact,
+            ConstructCompartmentIntent::Cytosolic,
+            true,
+            &[],
+            &mask_3d_only,
+        );
+        let olig_3d = diags_3d
+            .iter()
+            .find(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
+            .expect("real non-TM 3D contact in excised tail triggers warning");
+        assert_eq!(olig_3d.span_1based, Some([731, 735]));
+        assert!(
+            olig_3d
+                .message
+                .contains("removes 3 protected inter-chain oligomerization interface residues")
+        );
+        assert!(!olig_3d.message.contains("coiled-coil heptad core"));
+
+        // Case B: Canonical GCN4 coiled-coil in excised region cites "coiled-coil heptad core"
+        let gcn4_tail: Vec<Residue> =
+            "MKQLEDKVEELLSKNYHLENEVARLKKLVGERMKQLEDKVEELLSKNYHLENEVARLKKLVGER"
+                .bytes()
+                .filter_map(Residue::from_ascii)
+                .collect();
+        dag1.splice(820..884, gcn4_tail);
+        dto_3d_contact.coiled_coils = BiophysicsSummaryDto::from_residues(&dag1).coiled_coils;
+        dto_3d_contact.soluble_core_crop = compute_soluble_core_crop(&dag1);
+        dto_3d_contact.soluble_core_crop.recommended_start_pos = 30;
+        dto_3d_contact.soluble_core_crop.recommended_end_pos = 718;
+        dto_3d_contact.soluble_core_crop.crop_applied = true;
+        let mut gcn4_mask = vec![false; dag1.len()];
+        dto_3d_contact
+            .soluble_core_crop
+            .mark_canonical_coiled_coil_heptad_mask(&dag1, &mut gcn4_mask);
+        let diags_cc = build_single_chain_diagnostics(
+            &dto_3d_contact,
+            ConstructCompartmentIntent::Cytosolic,
+            true,
+            &[],
+            &gcn4_mask,
+        );
+        let olig_cc = diags_cc
+            .iter()
+            .find(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
+            .expect("excised GCN4 coiled coil triggers warning");
+        assert!(olig_cc.message.contains("coiled-coil heptad core"));
+        let sp = olig_cc.span_1based.expect("offending span");
+        assert!(
+            sp[0] >= 805 && sp[1] <= 895 && sp != [30, 718],
+            "unexpected excised GCN4 span: {sp:?}"
+        );
     }
 }

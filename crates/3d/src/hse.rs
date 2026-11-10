@@ -248,7 +248,27 @@ pub struct ElectrostaticPatchDto {
     pub hse_up: u8,
 }
 
-/// Cohesive borrowed input descriptor for [`compute_spatial_conservation_hse_sap_with_input`] (`RM-116`).
+/// Closed sum type specifying the `PROPKA-lite` titratable reference domain (`INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
+#[derive(Copy, Clone, Debug, Default)]
+pub enum PropkaDomainSpec<'a> {
+    /// Titrates all residues across `0..atoms.len()` (default for standalone 3D callers).
+    #[default]
+    FullAtomChain,
+    /// Suppresses `isoelectric_point_3d` (`None`) when modeled atoms cover $< 80\%$ of the
+    /// construct's post-cleavage `mature_slice`.
+    InsufficientCoverage,
+    /// Titrates mapped `atom_in_mature_mask` positions (`0..atoms.len()`) together with any
+    /// unmodeled `mature_slice` residues (`unmodeled_mature_residues`) at unshifted 1D baseline $\text{p}K_{a,0}$.
+    MatureConstructSlice {
+        atom_in_mature_mask: &'a [bool],
+        unmodeled_mature_residues: &'a [Residue],
+    },
+}
+
+/// Cohesive borrowed input descriptor for [`compute_spatial_conservation_hse_sap_with_input`] (`RM-116`,
+/// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
+///
+/// Every slice is strictly indexed in 3D atom coordinate space (`0..atoms.len()`).
 #[derive(Copy, Clone, Debug)]
 pub struct HseSapInput<'a> {
     pub atoms: &'a [BackboneResidueAtoms],
@@ -256,6 +276,26 @@ pub struct HseSapInput<'a> {
     pub col_entropies: Option<&'a [f32]>,
     pub plddt_per_residue: Option<&'a [u8]>,
     pub quaternary_interface_mask: Option<&'a [bool]>,
+    pub topology_exclude_mask: Option<&'a [bool]>,
+    pub dipole_exclude_mask: Option<&'a [bool]>,
+    pub propka_domain: PropkaDomainSpec<'a>,
+}
+
+impl<'a> HseSapInput<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn new(atoms: &'a [BackboneResidueAtoms]) -> Self {
+        Self {
+            atoms,
+            residues: None,
+            col_entropies: None,
+            plddt_per_residue: None,
+            quaternary_interface_mask: None,
+            topology_exclude_mask: None,
+            dipole_exclude_mask: None,
+            propka_domain: PropkaDomainSpec::FullAtomChain,
+        }
+    }
 }
 
 /// Maximum number of PROSS/FuncLib surface-solubilizing rescue mutations emitted inline (`INV-5.1`).
@@ -753,11 +793,9 @@ pub fn compute_spatial_conservation_hse_and_sap(
     col_entropies: Option<&[f32]>,
 ) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
     compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-        atoms,
         residues,
         col_entropies,
-        plddt_per_residue: None,
-        quaternary_interface_mask: None,
+        ..HseSapInput::new(atoms)
     })
 }
 
@@ -829,6 +867,7 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
         &frames,
         input.residues,
         input.quaternary_interface_mask,
+        input.topology_exclude_mask,
     );
     let sap_elec = compute_sap_and_electrostatics(input, &frames, &cys_audit.per_residue_state);
     build_spatial_summary_and_hotspots(&frames, &map_buf, morans_i_8a, input, sap_elec, cys_audit)
@@ -842,6 +881,15 @@ struct SapAndElectrostaticsOutcome {
     high_viscosity_dipole_risk: bool,
     isoelectric_point_3d: Option<f32>,
     protected_interface_residues_count: u16,
+}
+
+const DIPOLE_IDR_BREAK_MIN_LEN: usize = 30;
+const DIPOLE_TM_BREAK_MIN_LEN: usize = 18;
+const DIPOLE_MIN_DOMAIN_ACTIVE_RESIDUES: usize = 20;
+
+#[inline]
+fn is_mask_set(mask: Option<&[bool]>, idx: usize) -> bool {
+    mask.and_then(|m| m.get(idx).copied()).unwrap_or(false)
 }
 
 #[inline]
@@ -861,10 +909,6 @@ fn is_plddt_structured(plddt_slice: Option<&[u8]>, idx: usize) -> bool {
         .is_none_or(|p| p == 0 || p >= 50)
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Residue count L <= 65535 fits in f32 mantissa"
-)]
 fn compute_sap_and_electrostatics(
     input: &HseSapInput<'_>,
     frames: &[ResidueHseFrame],
@@ -875,7 +919,7 @@ fn compute_sap_and_electrostatics(
     let protected_interface_residues_count = input.quaternary_interface_mask.map_or(0u16, |m| {
         u16::try_from(m.iter().take(n).filter(|&&b| b).count()).unwrap_or(u16::MAX)
     });
-    let Some(seq) = input.residues else {
+    let Some(seq) = input.residues.filter(|s| !s.is_empty() && n > 0) else {
         return SapAndElectrostaticsOutcome {
             sap_scores: sap,
             electrostatic_patches: Vec::new(),
@@ -887,34 +931,22 @@ fn compute_sap_and_electrostatics(
         };
     };
     let len = n.min(seq.len());
-    if len == 0 {
-        return SapAndElectrostaticsOutcome {
-            sap_scores: sap,
-            electrostatic_patches: Vec::new(),
-            dipole_moment_debye: 0.0,
-            dipole_per_100aa: 0.0,
-            high_viscosity_dipole_risk: false,
-            isoelectric_point_3d: None,
-            protected_interface_residues_count,
-        };
-    }
 
     let mut exposed_hydro = vec![0.0f32; len];
     let mut charges = vec![0.0f32; len];
     let mut phi = vec![0.0f32; len];
     let mut salt_bridges = vec![0u8; len];
+    let mut structured_flags = vec![false; len];
     let mut resolved_cbs = Vec::with_capacity(len);
-    let mut com = [0.0f32; 3];
-    let mut structured_len = 0usize;
 
     for i in 0..len {
-        let is_interface = input
-            .quaternary_interface_mask
-            .and_then(|m| m.get(i).copied())
-            .unwrap_or(false);
-        let is_structured = !is_interface && is_plddt_structured(input.plddt_per_residue, i);
+        let is_topo_excluded = is_mask_set(input.topology_exclude_mask, i);
+        let is_interface = is_mask_set(input.quaternary_interface_mask, i);
+        let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
+        structured_flags[i] =
+            !is_dipole_excluded && is_plddt_structured(input.plddt_per_residue, i);
         let aa_idx = seq[i].as_usize();
-        if !is_interface && aa_idx < 20 {
+        if !is_topo_excluded && !is_interface && aa_idx < 20 {
             let kd = KYTE_DOOLITTLE_HYDROPATHY[aa_idx];
             let exposure = (1.0 - f32::from(frames[i].up) / 20.0).max(0.0);
             if kd > 0.0 {
@@ -925,47 +957,50 @@ fn compute_sap_and_electrostatics(
             }
         }
         sap[i] = exposed_hydro[i];
-        let q = formal_charge_ph74(seq[i]);
-        charges[i] = q;
-        phi[i] = 0.60 * q;
-        resolved_cbs.push(resolve_residue_cb(&input.atoms[i]));
-        if is_structured {
-            com[0] += frames[i].ca[0];
-            com[1] += frames[i].ca[1];
-            com[2] += frames[i].ca[2];
-            structured_len += 1;
+        if !is_topo_excluded {
+            let q = formal_charge_ph74(seq[i]);
+            charges[i] = q;
+            phi[i] = 0.60 * q;
         }
+        resolved_cbs.push(resolve_residue_cb(&input.atoms[i]));
     }
 
     accumulate_sap_and_debye_pairs(&mut SapDebyePairBuffers {
         frames: &frames[..len],
         resolved_cbs: &resolved_cbs,
-        plddt_slice: input.plddt_per_residue,
+        structured_flags: &structured_flags,
         exposed_hydro: &exposed_hydro,
         charges: &charges,
         sap: &mut sap,
         phi: &mut phi,
         salt_bridges: &mut salt_bridges,
     });
+    for (i, s) in sap.iter_mut().enumerate().take(len) {
+        if is_mask_set(input.topology_exclude_mask, i)
+            || is_mask_set(input.quaternary_interface_mask, i)
+        {
+            *s = 0.0;
+        }
+    }
 
-    let inv_len = 1.0 / (structured_len.max(1) as f32);
-    com[0] *= inv_len;
-    com[1] *= inv_len;
-    com[2] *= inv_len;
     let (electrostatic_patches, dipole_moment_debye, dipole_per_100aa, high_viscosity_dipole_risk) =
         collect_electrostatic_patches_and_dipole(&ElectrostaticPatchDipoleInput {
-            atoms: &input.atoms[..len],
+            resolved_cbs: &resolved_cbs,
             frames: &frames[..len],
             seq: &seq[..len],
             charges: &charges,
             phi: &phi,
-            plddt_slice: input.plddt_per_residue,
+            structured_flags: &structured_flags,
             quaternary_interface_mask: input.quaternary_interface_mask,
-            com,
-            inv_len,
+            topology_exclude_mask: input.topology_exclude_mask,
         });
-    let isoelectric_point_3d =
-        compute_propka_lite_3d_pi(input, &frames[..len], &salt_bridges, cys_states);
+    let isoelectric_point_3d = compute_propka_lite_3d_pi(
+        input,
+        &frames[..len],
+        &structured_flags,
+        &salt_bridges,
+        cys_states,
+    );
 
     SapAndElectrostaticsOutcome {
         sap_scores: sap,
@@ -979,15 +1014,121 @@ fn compute_sap_and_electrostatics(
 }
 
 struct ElectrostaticPatchDipoleInput<'a> {
-    atoms: &'a [BackboneResidueAtoms],
+    resolved_cbs: &'a [[f32; 3]],
     frames: &'a [ResidueHseFrame],
     seq: &'a [Residue],
     charges: &'a [f32],
     phi: &'a [f32],
-    plddt_slice: Option<&'a [u8]>,
+    structured_flags: &'a [bool],
     quaternary_interface_mask: Option<&'a [bool]>,
-    com: [f32; 3],
-    inv_len: f32,
+    topology_exclude_mask: Option<&'a [bool]>,
+}
+
+#[derive(Copy, Clone, Default)]
+struct DomainDipoleAccumulator {
+    domain_id: u16,
+    start_idx: usize,
+    active_count: usize,
+    sum_ca: [f64; 3],
+    sum_q_cb: [f64; 3],
+    sum_q: f64,
+    has_pos_patch: bool,
+    has_neg_patch: bool,
+}
+
+#[derive(Copy, Clone)]
+struct FinalizedDomainDipole {
+    domain_id: u16,
+    start_idx: usize,
+    dipole_moment_debye: f32,
+    dipole_per_100aa: f32,
+    high_viscosity_dipole_risk: bool,
+}
+
+impl DomainDipoleAccumulator {
+    #[inline]
+    const fn new(domain_id: u16) -> Self {
+        Self {
+            domain_id,
+            start_idx: 0,
+            active_count: 0,
+            sum_ca: [0.0; 3],
+            sum_q_cb: [0.0; 3],
+            sum_q: 0.0,
+            has_pos_patch: false,
+            has_neg_patch: false,
+        }
+    }
+
+    #[inline]
+    fn record_residue(&mut self, idx: usize, ca: [f32; 3], cb: [f32; 3], q: f32) {
+        if self.active_count == 0 {
+            self.start_idx = idx;
+        }
+        self.active_count += 1;
+        self.sum_ca[0] += f64::from(ca[0]);
+        self.sum_ca[1] += f64::from(ca[1]);
+        self.sum_ca[2] += f64::from(ca[2]);
+        if q != 0.0 {
+            let q64 = f64::from(q);
+            self.sum_q += q64;
+            self.sum_q_cb[0] += q64 * f64::from(cb[0]);
+            self.sum_q_cb[1] += q64 * f64::from(cb[1]);
+            self.sum_q_cb[2] += q64 * f64::from(cb[2]);
+        }
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "active_count <= 65535 is exact in f64 and rounded Debye outputs fit cleanly in f32"
+    )]
+    fn finalize(self) -> Option<FinalizedDomainDipole> {
+        if self.active_count < DIPOLE_MIN_DOMAIN_ACTIVE_RESIDUES {
+            return None;
+        }
+        let inv_n = 1.0 / (self.active_count as f64);
+        let com = [
+            self.sum_ca[0] * inv_n,
+            self.sum_ca[1] * inv_n,
+            self.sum_ca[2] * inv_n,
+        ];
+        let dx = self.sum_q_cb[0] - self.sum_q * com[0];
+        let dy = self.sum_q_cb[1] - self.sum_q * com[1];
+        let dz = self.sum_q_cb[2] - self.sum_q * com[2];
+        let raw_debye = 4.803 * (dx * dx + dy * dy + dz * dz).sqrt();
+        let dipole_moment_debye = ((raw_debye * 10.0).round() / 10.0) as f32;
+        let dipole_per_100aa =
+            (((f64::from(dipole_moment_debye) * 100.0 * inv_n) * 10.0).round() / 10.0) as f32;
+        let high_viscosity_dipole_risk = (dipole_moment_debye >= 450.0
+            || dipole_per_100aa >= 150.0)
+            && self.has_pos_patch
+            && self.has_neg_patch;
+        Some(FinalizedDomainDipole {
+            domain_id: self.domain_id,
+            start_idx: self.start_idx,
+            dipole_moment_debye,
+            dipole_per_100aa,
+            high_viscosity_dipole_risk,
+        })
+    }
+}
+
+fn update_best_domain_dipole(
+    best: &mut Option<FinalizedDomainDipole>,
+    cand: FinalizedDomainDipole,
+) {
+    let replace = best.is_none_or(|cur| {
+        cand.high_viscosity_dipole_risk
+            .cmp(&cur.high_viscosity_dipole_risk)
+            .then_with(|| cand.dipole_per_100aa.total_cmp(&cur.dipole_per_100aa))
+            .then_with(|| cand.dipole_moment_debye.total_cmp(&cur.dipole_moment_debye))
+            .then_with(|| cur.start_idx.cmp(&cand.start_idx))
+            .is_gt()
+    });
+    if replace {
+        *best = Some(cand);
+    }
 }
 
 #[expect(
@@ -997,72 +1138,113 @@ struct ElectrostaticPatchDipoleInput<'a> {
 fn collect_electrostatic_patches_and_dipole(
     input: &ElectrostaticPatchDipoleInput<'_>,
 ) -> (Vec<ElectrostaticPatchDto>, f32, f32, bool) {
-    let mut dipole_vec = [0.0f32; 3];
-    let mut electrostatic_patches = Vec::new();
-    let mut has_pos_patch = false;
-    let mut has_neg_patch = false;
+    let mut tagged_patches: Vec<(u16, ElectrostaticPatchDto)> = Vec::new();
+    let mut next_domain_id = 0u16;
+    let mut cur_dom = DomainDipoleAccumulator::new(next_domain_id);
+    let mut best_dom: Option<FinalizedDomainDipole> = None;
+    let mut unstructured_run = 0usize;
+    let mut topo_excluded_run = 0usize;
 
     for i in 0..input.frames.len() {
-        let is_interface = input
-            .quaternary_interface_mask
-            .and_then(|m| m.get(i).copied())
-            .unwrap_or(false);
-        if is_interface || !is_plddt_structured(input.plddt_slice, i) {
+        let is_topo_excluded = is_mask_set(input.topology_exclude_mask, i);
+        if is_topo_excluded {
+            topo_excluded_run += 1;
+        } else {
+            topo_excluded_run = 0;
+        }
+
+        if !input.structured_flags[i] {
+            unstructured_run += 1;
+            if cur_dom.active_count > 0
+                && (unstructured_run >= DIPOLE_IDR_BREAK_MIN_LEN
+                    || topo_excluded_run >= DIPOLE_TM_BREAK_MIN_LEN)
+            {
+                if let Some(fin) = cur_dom.finalize() {
+                    update_best_domain_dipole(&mut best_dom, fin);
+                }
+                next_domain_id = next_domain_id.saturating_add(1);
+                cur_dom = DomainDipoleAccumulator::new(next_domain_id);
+            }
             continue;
         }
-        let q = input.charges[i];
-        if q != 0.0 {
-            let r_rel = sub(input.atoms[i].cb, input.com);
-            dipole_vec[0] += q * r_rel[0];
-            dipole_vec[1] += q * r_rel[1];
-            dipole_vec[2] += q * r_rel[2];
+
+        unstructured_run = 0;
+        topo_excluded_run = 0;
+        if is_mask_set(input.quaternary_interface_mask, i) {
+            continue;
         }
+
+        cur_dom.record_residue(
+            i,
+            input.frames[i].ca,
+            input.resolved_cbs[i],
+            input.charges[i],
+        );
         let up = input.frames[i].up;
         let phi_val = (input.phi[i] * 100.0).round() / 100.0;
         if up <= SURFACE_LIABILITY_HSE_UP_MAX && phi_val.abs() >= ELECTROSTATIC_PATCH_PHI_THRESHOLD
         {
             let polarity = if phi_val > 0.0 {
-                has_pos_patch = true;
+                cur_dom.has_pos_patch = true;
                 ElectrostaticPatchPolarity::Positive
             } else {
-                has_neg_patch = true;
+                cur_dom.has_neg_patch = true;
                 ElectrostaticPatchPolarity::Negative
             };
-            electrostatic_patches.push(ElectrostaticPatchDto {
-                residue_1based: (i + 1) as u16,
-                residue: input.seq[i].to_char(),
-                potential_phi: phi_val,
-                polarity,
-                hse_up: up,
-            });
+            tagged_patches.push((
+                cur_dom.domain_id,
+                ElectrostaticPatchDto {
+                    residue_1based: (i + 1) as u16,
+                    residue: input.seq[i].to_char(),
+                    potential_phi: phi_val,
+                    polarity,
+                    hse_up: up,
+                },
+            ));
         }
     }
 
-    electrostatic_patches.sort_by(|a, b| {
-        b.potential_phi
-            .abs()
-            .total_cmp(&a.potential_phi.abs())
-            .then_with(|| a.residue_1based.cmp(&b.residue_1based))
-    });
-    electrostatic_patches.truncate(MAX_REPORTED_HOTSPOTS);
+    if cur_dom.active_count > 0
+        && let Some(fin) = cur_dom.finalize()
+    {
+        update_best_domain_dipole(&mut best_dom, fin);
+    }
 
-    let dipole_moment_debye = ((4.803 * dot(dipole_vec, dipole_vec).sqrt()) * 10.0).round() / 10.0;
-    let dipole_per_100aa = ((dipole_moment_debye * 100.0 * input.inv_len) * 10.0).round() / 10.0;
-    let high_viscosity_dipole_risk = (dipole_moment_debye >= 450.0 || dipole_per_100aa >= 150.0)
-        && has_pos_patch
-        && has_neg_patch;
-    (
-        electrostatic_patches,
-        dipole_moment_debye,
-        dipole_per_100aa,
-        high_viscosity_dipole_risk,
-    )
+    let prioritized_dom = best_dom
+        .filter(|d| d.high_viscosity_dipole_risk)
+        .map(|d| d.domain_id);
+    tagged_patches.sort_by(|a, b| {
+        let a_prio = prioritized_dom.is_some_and(|id| a.0 == id);
+        let b_prio = prioritized_dom.is_some_and(|id| b.0 == id);
+        b_prio
+            .cmp(&a_prio)
+            .then_with(|| {
+                a.1.potential_phi
+                    .abs()
+                    .total_cmp(&b.1.potential_phi.abs())
+                    .reverse()
+            })
+            .then_with(|| a.1.residue_1based.cmp(&b.1.residue_1based))
+    });
+    tagged_patches.truncate(MAX_REPORTED_HOTSPOTS);
+    let electrostatic_patches = tagged_patches.into_iter().map(|(_, p)| p).collect();
+
+    if let Some(win) = best_dom {
+        (
+            electrostatic_patches,
+            win.dipole_moment_debye,
+            win.dipole_per_100aa,
+            win.high_viscosity_dipole_risk,
+        )
+    } else {
+        (electrostatic_patches, 0.0, 0.0, false)
+    }
 }
 
 struct SapDebyePairBuffers<'a> {
     frames: &'a [ResidueHseFrame],
     resolved_cbs: &'a [[f32; 3]],
-    plddt_slice: Option<&'a [u8]>,
+    structured_flags: &'a [bool],
     exposed_hydro: &'a [f32],
     charges: &'a [f32],
     sap: &'a mut [f32],
@@ -1081,7 +1263,7 @@ fn eval_sap_debye_span(
     let cb_i = bufs.resolved_cbs[i];
     let eh_i = bufs.exposed_hydro[i];
     let q_i = bufs.charges[i];
-    let plddt_i = is_plddt_structured(bufs.plddt_slice, i);
+    let struct_i = bufs.structured_flags[i];
 
     for j in j_range {
         if check_sap {
@@ -1105,11 +1287,7 @@ fn eval_sap_debye_span(
                 let screened = 4.50 * (-dist / 7.80).exp() / dist.max(2.50);
                 bufs.phi[i] += q_j * screened;
                 bufs.phi[j] += q_i * screened;
-                if d_cb_sq <= 36.0
-                    && q_i * q_j < 0.0
-                    && plddt_i
-                    && is_plddt_structured(bufs.plddt_slice, j)
-                {
+                if d_cb_sq <= 36.0 && q_i * q_j < 0.0 && struct_i && bufs.structured_flags[j] {
                     bufs.salt_bridges[i] = bufs.salt_bridges[i].saturating_add(1);
                     bufs.salt_bridges[j] = bufs.salt_bridges[j].saturating_add(1);
                 }
@@ -1161,20 +1339,41 @@ fn accumulate_sap_and_debye_pairs(bufs: &mut SapDebyePairBuffers<'_>) {
 fn compute_propka_lite_3d_pi(
     input: &HseSapInput<'_>,
     frames: &[ResidueHseFrame],
+    structured_flags: &[bool],
     salt_bridges: &[u8],
     cys_states: &[Option<CysRedoxState>],
 ) -> Option<f32> {
     let seq = input.residues?;
     let len = frames.len().min(seq.len());
-    if len == 0 {
+    let (atom_in_mature_mask, unmodeled_mature_residues) = match input.propka_domain {
+        PropkaDomainSpec::InsufficientCoverage => return None,
+        PropkaDomainSpec::FullAtomChain => (None, &[][..]),
+        PropkaDomainSpec::MatureConstructSlice {
+            atom_in_mature_mask,
+            unmodeled_mature_residues,
+        } => (Some(atom_in_mature_mask), unmodeled_mature_residues),
+    };
+    if len == 0 && unmodeled_mature_residues.is_empty() {
         return None;
     }
-    let mut acidic_pkas = Vec::with_capacity(len / 4 + 2);
-    let mut basic_pkas = Vec::with_capacity(len / 4 + 2);
-    acidic_pkas.push(3.55f32); // C-terminus (Bjellqvist canonical baseline)
-    basic_pkas.push(7.50f32); // N-terminus (Bjellqvist canonical baseline)
+
+    let mut unshifted_comp = pvault_core::biophysics::AaComposition::EMPTY;
+    let mut shifted_acidic_pkas = Vec::new();
+    let mut shifted_basic_pkas = Vec::new();
+    let mut has_any_mature_residue = false;
+
+    for &res in unmodeled_mature_residues {
+        has_any_mature_residue = true;
+        unshifted_comp.add_residue(res);
+    }
 
     for (i, &res) in seq.iter().take(len).enumerate() {
+        if let Some(mask) = atom_in_mature_mask
+            && !mask.get(i).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        has_any_mature_residue = true;
         if cys_states.get(i).copied().flatten() == Some(CysRedoxState::DisulfideBridged) {
             continue;
         }
@@ -1191,35 +1390,42 @@ fn compute_propka_lite_3d_pi(
             continue;
         };
 
-        let is_interface = input
-            .quaternary_interface_mask
-            .and_then(|m| m.get(i).copied())
-            .unwrap_or(false);
-        let mut pka = pka0;
-        if !is_interface && is_plddt_structured(input.plddt_per_residue, i) {
-            let sign_q = if is_acid { -1.0f32 } else { 1.0f32 };
-            let burial_excess = f32::from(frames[i].up.saturating_sub(12));
-            let n_salt = f32::from(salt_bridges.get(i).copied().unwrap_or(0).min(2));
-            let delta_burial = -sign_q * 0.08 * burial_excess;
-            let delta_salt = sign_q * 0.40 * n_salt;
-            pka = (pka0 + delta_burial + delta_salt).clamp(1.50, 13.50);
-        }
-        if is_acid {
-            acidic_pkas.push(pka);
+        let apply_3d_shift = structured_flags.get(i).copied().unwrap_or(false)
+            && !is_mask_set(input.quaternary_interface_mask, i);
+        if apply_3d_shift {
+            let burial_excess = frames[i].up.saturating_sub(12);
+            let n_salt = salt_bridges.get(i).copied().unwrap_or(0).min(2);
+            if burial_excess == 0 && n_salt == 0 {
+                unshifted_comp.add_residue(res);
+            } else {
+                let sign_q = if is_acid { -1.0f32 } else { 1.0f32 };
+                let delta_burial = -sign_q * 0.08 * f32::from(burial_excess);
+                let delta_salt = sign_q * 0.40 * f32::from(n_salt);
+                let pka = (pka0 + delta_burial + delta_salt).clamp(1.50, 13.50);
+                if is_acid {
+                    shifted_acidic_pkas.push(pka);
+                } else {
+                    shifted_basic_pkas.push(pka);
+                }
+            }
         } else {
-            basic_pkas.push(pka);
+            unshifted_comp.add_residue(res);
         }
     }
 
-    let mut lo = 1.0f32;
-    let mut hi = 13.5f32;
-    for _ in 0..14 {
+    if !has_any_mature_residue {
+        return None;
+    }
+
+    let mut lo = 0.0f32;
+    let mut hi = 14.0f32;
+    for _ in 0..12 {
         let mid = f32::midpoint(lo, hi);
-        let mut net_q = 0.0f32;
-        for &pka in &basic_pkas {
+        let mut net_q = unshifted_comp.net_charge_at_ph_including_termini(mid);
+        for &pka in &shifted_basic_pkas {
             net_q += 1.0 / (1.0 + 10.0f32.powf(mid - pka));
         }
-        for &pka in &acidic_pkas {
+        for &pka in &shifted_acidic_pkas {
             net_q -= 1.0 / (1.0 + 10.0f32.powf(pka - mid));
         }
         if net_q > 0.0 {
@@ -1341,6 +1547,7 @@ fn audit_3d_cysteines(
     frames: &[ResidueHseFrame],
     residues: Option<&[Residue]>,
     quaternary_interface_mask: Option<&[bool]>,
+    topology_exclude_mask: Option<&[bool]>,
 ) -> CysAuditOutcome {
     let n = frames.len();
     let mut per_residue_state = vec![None; n];
@@ -1353,7 +1560,9 @@ fn audit_3d_cysteines(
         };
     };
     let len = n.min(seq.len());
-    let cys_positions: Vec<usize> = (0..len).filter(|&i| seq[i] == Residue::C).collect();
+    let cys_positions: Vec<usize> = (0..len)
+        .filter(|&i| seq[i] == Residue::C && !is_mask_set(topology_exclude_mask, i))
+        .collect();
     if cys_positions.is_empty() {
         return CysAuditOutcome {
             per_residue_state,
@@ -1584,16 +1793,14 @@ fn build_spatial_summary_and_hotspots(
             &mut surface_hotspot_candidates,
         );
 
-        let is_interface = input
-            .quaternary_interface_mask
-            .and_then(|m| m.get(i).copied())
-            .unwrap_or(false);
+        let is_excluded_from_sap = is_mask_set(input.quaternary_interface_mask, i)
+            || is_mask_set(input.topology_exclude_mask, i);
         let sap_val =
             (sap_elec.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
-        if !is_interface && sap_val > max_sap_8a {
+        if !is_excluded_from_sap && sap_val > max_sap_8a {
             max_sap_8a = sap_val;
         }
-        if !is_interface
+        if !is_excluded_from_sap
             && sap_val >= SAP_8A_PATCH_THRESHOLD
             && up <= SURFACE_LIABILITY_HSE_UP_MAX
             && let Some(aa) = input.residues.and_then(|s| s.get(i).copied())
@@ -2316,11 +2523,8 @@ mod tests {
         let atoms = synthesize_ideal_backbone(&seq, &angles);
 
         let (_, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-            atoms: &atoms,
             residues: Some(&seq),
-            col_entropies: None,
-            plddt_per_residue: None,
-            quaternary_interface_mask: None,
+            ..HseSapInput::new(&atoms)
         });
         assert!(
             !summary.electrostatic_patches.is_empty(),
@@ -2352,11 +2556,9 @@ mod tests {
             *m = true;
         }
         let (_, masked_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-            atoms: &atoms,
             residues: Some(&seq),
-            col_entropies: None,
-            plddt_per_residue: None,
             quaternary_interface_mask: Some(&mask),
+            ..HseSapInput::new(&atoms)
         });
         assert_eq!(masked_summary.protected_interface_residues_count, 14);
         assert!(
@@ -2400,15 +2602,13 @@ mod tests {
         atoms[14].ca = [24.85, 0.0, 0.0];
         atoms[14].cb = [24.65, 1.50, 0.0];
 
-        let mut tm_mask = vec![false; seq.len()];
-        tm_mask[14] = true; // Mask Cys15 as membrane-embedded TM residue
+        let mut interface_mask = vec![false; seq.len()];
+        interface_mask[14] = true; // Mask Cys15 as quaternary interface residue
 
         let (hotspots, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-            atoms: &atoms,
             residues: Some(&seq),
-            col_entropies: None,
-            plddt_per_residue: None,
-            quaternary_interface_mask: Some(&tm_mask),
+            quaternary_interface_mask: Some(&interface_mask),
+            ..HseSapInput::new(&atoms)
         });
         assert_eq!(summary.disulfide_pairs.len(), 1);
         assert_eq!(summary.disulfide_pairs[0].res_i_1based, 2);
@@ -2424,13 +2624,38 @@ mod tests {
         assert_eq!(
             hotspots[14].cys_redox_state,
             Some(CysRedoxState::BuriedFreeThiol),
-            "TM-masked cysteine must be classified as BuriedFreeThiol, not ExposedFreeThiol"
+            "Quaternary-interface-masked cysteine must be classified as BuriedFreeThiol, not ExposedFreeThiol"
         );
         assert!(
             !summary
                 .exposed_free_cysteines
                 .iter()
                 .any(|c| c.residue_1based == 15)
+        );
+
+        // Case 2b: topology_exclude_mask excludes Cys BEFORE pairing, leaves cys_redox_state = None,
+        // does not increment buried_free_cysteines_count or protected_interface_residues_count
+        let mut topo_mask = vec![false; seq.len()];
+        topo_mask[8] = true; // Exclude partner Cys9 into excised compartment/TM
+        topo_mask[14] = true; // Exclude Cys15 into excised compartment/TM
+        let (topo_hotspots, topo_summary) =
+            compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+                residues: Some(&seq),
+                topology_exclude_mask: Some(&topo_mask),
+                ..HseSapInput::new(&atoms)
+            });
+        assert_eq!(topo_summary.protected_interface_residues_count, 0);
+        assert!(
+            topo_summary.disulfide_pairs.is_empty(),
+            "Excluded Cys9 must not pair across compartments with active Cys2"
+        );
+        assert_eq!(topo_hotspots[8].cys_redox_state, None);
+        assert_eq!(topo_hotspots[14].cys_redox_state, None);
+        assert!(
+            !topo_summary
+                .exposed_free_cysteines
+                .iter()
+                .any(|c| c.residue_1based == 9 || c.residue_1based == 15)
         );
 
         // Case 3: Diverging antiparallel beta-strand cysteines at d(CA) = 4.70 A, d(CB) = 5.10 A must be rejected
@@ -2456,5 +2681,147 @@ mod tests {
         );
         assert!(is_alpha_helical_i_i4_segment(&helix_atoms, 0));
         assert!(!is_alpha_helical_i_i4_segment(&sheet_atoms, 0));
+    }
+
+    #[test]
+    fn test_per_domain_dipole_linker_partition_sparse_guard_and_propka_domain_identity() {
+        // Two 25-aa globular domains separated by a 35-aa flexible linker (total 85 aa).
+        // Domain 1 (0..25) is net neutral locally (+2 K, -2 E close together).
+        // Domain 2 (60..85) is also net neutral locally (+2 K, -2 E close together),
+        // translated +200 A away along X so any global COM lever arm if unsplit or charged would be huge;
+        // even stronger: give Domain 1 net +3 (K) and Domain 2 net -3 (E) separated by 200 A!
+        // Unsplit global dipole = 3 * 200 * 4.803 = ~2881.8 D (~5763 D/100 aa)!
+        // Per-domain independent COM dipole on each neutral-charge-distribution domain is tiny (< 80 D/100 aa)!
+        let mut seq = vec![Residue::A; 85];
+        seq[10] = Residue::K;
+        seq[11] = Residue::K;
+        seq[12] = Residue::K;
+        seq[70] = Residue::E;
+        seq[71] = Residue::E;
+        seq[72] = Residue::E;
+
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+        let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+        for atom in &mut atoms[60..85] {
+            atom.n[0] += 200.0;
+            atom.ca[0] += 200.0;
+            atom.c[0] += 200.0;
+            atom.cb[0] += 200.0;
+        }
+
+        let (_, unsplit_summary) =
+            compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+        assert!(
+            unsplit_summary.dipole_per_100aa > 1000.0,
+            "Without linker mask, cross-domain lever arm inflates dipole_per_100aa: {}",
+            unsplit_summary.dipole_per_100aa
+        );
+
+        let mut linker_mask = vec![false; seq.len()];
+        for m in &mut linker_mask[25..60] {
+            *m = true;
+        }
+        let (_, split_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            residues: Some(&seq),
+            dipole_exclude_mask: Some(&linker_mask),
+            ..HseSapInput::new(&atoms)
+        });
+        assert!(
+            split_summary.dipole_per_100aa < 150.0,
+            "35-aa dipole_exclude_mask linker must split rigid-body domains independently: {}",
+            split_summary.dipole_per_100aa
+        );
+        assert!(!split_summary.high_viscosity_dipole_risk);
+
+        // Sparse < 20-aa domain guard -> (0.0, 0.0, false)
+        let short_seq = vec![Residue::K; 19];
+        let short_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 19];
+        let short_atoms = synthesize_ideal_backbone(&short_seq, &short_angles);
+        let (_, short_summary) =
+            compute_spatial_conservation_hse_and_sap(&short_atoms, Some(&short_seq), None);
+        assert_eq!(short_summary.dipole_moment_debye, 0.0);
+        assert_eq!(short_summary.dipole_per_100aa, 0.0);
+        assert!(!short_summary.high_viscosity_dipole_risk);
+    }
+
+    #[test]
+    fn test_propka_domain_spec_insufficient_coverage_and_zero_perturbation_identity() {
+        let short_seq = vec![Residue::K; 19];
+        let short_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 19];
+        let short_atoms = synthesize_ideal_backbone(&short_seq, &short_angles);
+        // PropkaDomainSpec InsufficientCoverage -> None
+        let (_, insuff_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            residues: Some(&short_seq),
+            propka_domain: PropkaDomainSpec::InsufficientCoverage,
+            ..HseSapInput::new(&short_atoms)
+        });
+        assert_eq!(insuff_summary.isoelectric_point_3d, None);
+
+        // Zero-perturbation PropkaDomainSpec::MatureConstructSlice bit-exact identity vs AaComposition::isoelectric_point
+        // Construct an exposed extended chain (HSE_up == 0 -> burial_excess == 0) without opposite charges (n_salt == 0)
+        // and with unmodeled mature tail residues + excluded N-terminal signal peptide.
+        let sp_and_core = [
+            Residue::M,
+            Residue::K,
+            Residue::R, // 0..3 cleaved SP (excluded from mature_slice)
+            Residue::A,
+            Residue::G,
+            Residue::K,
+            Residue::G,
+            Residue::A,
+            Residue::H,
+            Residue::G,
+            Residue::A,
+            Residue::Y,
+            Residue::G,
+        ];
+        let unmodeled_tail = [Residue::D, Residue::E, Residue::K];
+        let mut full_mature = sp_and_core[3..].to_vec();
+        full_mature.extend_from_slice(&unmodeled_tail);
+        let expected_pi_1d = (pvault_core::biophysics::AaComposition::from_residues(&full_mature)
+            .isoelectric_point()
+            * 100.0)
+            .round()
+            / 100.0;
+
+        // Space CA/CB 20 A apart so HSE_up = 0 (zero burial shift) and zero salt bridges
+        let mut spaced_atoms = Vec::with_capacity(sp_and_core.len());
+        for idx in 0..sp_and_core.len() {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "test index <= 13 fits exactly in f32"
+            )]
+            let x = (idx as f32) * 20.0;
+            spaced_atoms.push(BackboneResidueAtoms {
+                n: [x - 1.0, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.0, 0.0, 0.0],
+                o: [x + 1.5, 1.0, 0.0],
+                cb: [x, 1.5, 0.0],
+            });
+        }
+        let mut atom_in_mature = vec![true; sp_and_core.len()];
+        atom_in_mature[0] = false;
+        atom_in_mature[1] = false;
+        atom_in_mature[2] = false;
+        let mut topo_sp = vec![false; sp_and_core.len()];
+        topo_sp[0] = true;
+        topo_sp[1] = true;
+        topo_sp[2] = true;
+
+        let (_, mature_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            residues: Some(&sp_and_core),
+            topology_exclude_mask: Some(&topo_sp),
+            propka_domain: PropkaDomainSpec::MatureConstructSlice {
+                atom_in_mature_mask: &atom_in_mature,
+                unmodeled_mature_residues: &unmodeled_tail,
+            },
+            ..HseSapInput::new(&spaced_atoms)
+        });
+        assert_eq!(
+            mature_summary.isoelectric_point_3d,
+            Some(expected_pi_1d),
+            "Zero-perturbation PropkaDomainSpec::MatureConstructSlice must match 1D active_pi bit-for-bit"
+        );
     }
 }

@@ -278,6 +278,27 @@ pub struct InterDomainLinkerAuditDto {
     pub is_geometrically_strained: bool,
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum TerminalCapDefectLocus {
+    #[default]
+    None = 0,
+    NTerminus = 1,
+    CTerminus = 2,
+    BothTermini = 3,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum TerminalCapNoteKind {
+    #[default]
+    None = 0,
+    UncleavedSpAndProline = 1,
+    UncleavedSp = 2,
+    CProlineOverhang = 3,
+    GenericCapOrOverhang = 4,
+}
+
 /// N/C-terminal boundary secondary-structure cap & hydrophobic overhang check.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalBoundaryCapAuditDto {
@@ -287,6 +308,14 @@ pub struct TerminalBoundaryCapAuditDto {
     pub snapped_end_1based: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_note: Option<String>,
+    #[serde(skip)]
+    defect_locus: TerminalCapDefectLocus,
+    #[serde(skip)]
+    note_kind: TerminalCapNoteKind,
+    #[serde(skip)]
+    eval_start_1based: u16,
+    #[serde(skip)]
+    eval_end_1based: u16,
 }
 
 impl TerminalBoundaryCapAuditDto {
@@ -294,6 +323,101 @@ impl TerminalBoundaryCapAuditDto {
     #[must_use]
     pub const fn has_cap_defect(&self) -> bool {
         self.cuts_structured_element || self.hydrophobic_overhang
+    }
+
+    /// Atomically updates `snapped_start_1based`, `snapped_end_1based`, and `boundary_note`
+    /// (`INV-BOUNDARY-CAP-UNIFIED-SNAP-1`) so prose and remediation bounds never diverge.
+    pub fn retarget_snap_bounds(&mut self, start_1based: u16, end_1based: u16) {
+        self.snapped_start_1based = start_1based;
+        self.snapped_end_1based = end_1based;
+        if self.has_cap_defect() {
+            let kind = if self.note_kind == TerminalCapNoteKind::None {
+                TerminalCapNoteKind::GenericCapOrOverhang
+            } else {
+                self.note_kind
+            };
+            self.boundary_note = format_terminal_boundary_note_from_kind(
+                kind,
+                usize::from(self.eval_start_1based.max(1)),
+                usize::from(self.eval_end_1based.max(1)),
+                usize::from(start_1based),
+                usize::from(end_1based),
+            );
+        }
+    }
+
+    /// Returns `true` when `snapped_{start,end}_1based` forms a valid, non-noop trim relative to
+    /// the evaluated bounds (`fallback_eval_start..=fallback_eval_end`).
+    #[inline]
+    #[must_use]
+    pub fn has_actionable_snap(&self, fallback_eval_start: u16, fallback_eval_end: u16) -> bool {
+        let eval_s = if self.eval_start_1based > 0 {
+            self.eval_start_1based
+        } else {
+            fallback_eval_start.max(1)
+        };
+        let eval_e = if self.eval_end_1based > 0 {
+            self.eval_end_1based
+        } else {
+            fallback_eval_end.max(eval_s)
+        };
+        self.has_cap_defect()
+            && self.snapped_start_1based >= 1
+            && self.snapped_end_1based >= self.snapped_start_1based
+            && (self.snapped_start_1based != eval_s || self.snapped_end_1based != eval_e)
+    }
+
+    /// Returns the valid closed 1-based offending span `[start, end]` (`1 <= start <= end <= eval_e`,
+    /// `INV-DIAG-OFFENDING-SPAN-1`) for `TERMINAL_BOUNDARY_CAP` diagnostics.
+    #[inline]
+    #[must_use]
+    pub fn offending_span_1based(
+        &self,
+        fallback_eval_start: u16,
+        fallback_eval_end: u16,
+    ) -> Option<[u16; 2]> {
+        if !self.has_cap_defect() {
+            return None;
+        }
+        let eval_s = if self.eval_start_1based > 0 {
+            self.eval_start_1based
+        } else {
+            fallback_eval_start.max(1)
+        };
+        let eval_e = if self.eval_end_1based > 0 {
+            self.eval_end_1based.max(eval_s)
+        } else {
+            fallback_eval_end.max(eval_s)
+        };
+        let locus = if self.defect_locus == TerminalCapDefectLocus::None {
+            match (
+                self.snapped_start_1based > eval_s,
+                self.snapped_end_1based < eval_e,
+            ) {
+                (true, false) => TerminalCapDefectLocus::NTerminus,
+                (false, true) => TerminalCapDefectLocus::CTerminus,
+                _ => TerminalCapDefectLocus::BothTermini,
+            }
+        } else {
+            self.defect_locus
+        };
+        Some(match locus {
+            TerminalCapDefectLocus::BothTermini | TerminalCapDefectLocus::None => [eval_s, eval_e],
+            TerminalCapDefectLocus::NTerminus => {
+                if self.snapped_start_1based > eval_s {
+                    [eval_s, (self.snapped_start_1based - 1).min(eval_e)]
+                } else {
+                    [eval_s, eval_s.saturating_add(1).min(eval_e)]
+                }
+            }
+            TerminalCapDefectLocus::CTerminus => {
+                if self.snapped_end_1based < eval_e {
+                    [(self.snapped_end_1based + 1).max(eval_s), eval_e]
+                } else {
+                    [eval_e.saturating_sub(1).max(eval_s), eval_e]
+                }
+            }
+        })
     }
 }
 
@@ -536,7 +660,10 @@ pub fn evaluate_cleavage_and_mature_profile(
             cleavage_pos_1based = Some(cursor as u16);
         }
     } else if let Some(sp_end) = signal_peptide_cleavage_pos(residues)
-        && intent == ConstructCompartmentIntent::Secreted
+        && matches!(
+            intent,
+            ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+        )
         && seq_len.saturating_sub(usize::from(sp_end)) >= MIN_MATURE_CORE_LEN
     {
         detected_tags.push(format!("Signal peptide (1..{sp_end})"));
@@ -1088,32 +1215,99 @@ const fn is_structured_helix_or_sheet_former(r: Residue) -> bool {
     )
 }
 
-fn format_terminal_boundary_note(
+fn classify_terminal_boundary_note_kind(
     has_uncleaved_sp: bool,
     c_proline_overhang: bool,
     has_hydro_or_ss_defect: bool,
+) -> TerminalCapNoteKind {
+    if has_uncleaved_sp && c_proline_overhang {
+        TerminalCapNoteKind::UncleavedSpAndProline
+    } else if has_uncleaved_sp {
+        TerminalCapNoteKind::UncleavedSp
+    } else if c_proline_overhang {
+        TerminalCapNoteKind::CProlineOverhang
+    } else if has_hydro_or_ss_defect {
+        TerminalCapNoteKind::GenericCapOrOverhang
+    } else {
+        TerminalCapNoteKind::None
+    }
+}
+
+fn format_terminal_boundary_note_from_kind(
+    kind: TerminalCapNoteKind,
+    eval_s_1based: usize,
+    eval_e_1based: usize,
     snapped_s_1based: usize,
     snapped_e_1based: usize,
 ) -> Option<String> {
-    if has_uncleaved_sp && c_proline_overhang {
+    let prefix = match kind {
+        TerminalCapNoteKind::None => return None,
+        TerminalCapNoteKind::UncleavedSpAndProline => {
+            "Terminal boundaries retain an uncleaved N-terminal signal peptide leader and C-terminal proline-rich overhang"
+        }
+        TerminalCapNoteKind::UncleavedSp => {
+            "N-terminal boundary retains an uncleaved hydrophobic signal peptide leader"
+        }
+        TerminalCapNoteKind::CProlineOverhang => {
+            "C-terminal boundary exposes a proline-rich disordered tail overhang"
+        }
+        TerminalCapNoteKind::GenericCapOrOverhang => {
+            "Terminal boundary exposes hydrophobic overhang or cuts secondary-structure cap"
+        }
+    };
+    if snapped_s_1based == eval_s_1based && snapped_e_1based == eval_e_1based {
         Some(format!(
-            "Terminal boundaries retain an uncleaved N-terminal signal peptide leader and C-terminal proline-rich overhang; consider snapping crop to aa {snapped_s_1based}..{snapped_e_1based}."
-        ))
-    } else if has_uncleaved_sp {
-        Some(format!(
-            "N-terminal boundary retains an uncleaved hydrophobic signal peptide leader; consider snapping crop to aa {snapped_s_1based}..{snapped_e_1based}."
-        ))
-    } else if c_proline_overhang {
-        Some(format!(
-            "C-terminal boundary exposes a proline-rich disordered tail overhang; consider snapping crop to aa {snapped_s_1based}..{snapped_e_1based}."
-        ))
-    } else if has_hydro_or_ss_defect {
-        Some(format!(
-            "Terminal boundary exposes hydrophobic overhang or cuts secondary-structure cap; consider snapping crop to aa {snapped_s_1based}..{snapped_e_1based}."
+            "{prefix} (no clean loop snap within 4 residues; inspect terminal cap manually)."
         ))
     } else {
-        None
+        Some(format!(
+            "{prefix}; consider snapping crop to aa {snapped_s_1based}..={snapped_e_1based}."
+        ))
     }
+}
+
+fn snap_terminal_cap_indices(
+    residues: &[Residue],
+    bounds: (usize, usize),
+    uncleaved_sp_end: Option<usize>,
+    defects: (bool, bool, bool),
+) -> (usize, usize) {
+    let (s_idx, e_idx) = bounds;
+    let (n_defect, c_defect, c_proline_overhang) = defects;
+    let mut snapped_s = s_idx;
+    if let Some(sp_e) = uncleaved_sp_end {
+        snapped_s = sp_e;
+    } else if n_defect {
+        for delta in 1..=4 {
+            let cand = s_idx + delta;
+            if cand + MIN_MATURE_CORE_LEN <= e_idx && !is_bulky_hydrophobic(residues[cand]) {
+                snapped_s = cand;
+                break;
+            }
+        }
+    }
+
+    let mut snapped_e = e_idx;
+    if c_proline_overhang {
+        while snapped_e > snapped_s + MIN_MATURE_CORE_LEN
+            && matches!(
+                residues[snapped_e],
+                Residue::P | Residue::G | Residue::S | Residue::T | Residue::Y | Residue::V
+            )
+            && e_idx.saturating_sub(snapped_e) < 16
+        {
+            snapped_e -= 1;
+        }
+    } else if c_defect {
+        for delta in 1..=4 {
+            let cand = e_idx.saturating_sub(delta);
+            if cand >= snapped_s + MIN_MATURE_CORE_LEN && !is_bulky_hydrophobic(residues[cand]) {
+                snapped_e = cand;
+                break;
+            }
+        }
+    }
+    (snapped_s, snapped_e)
 }
 
 /// Audits whether the construct's N/C-terminal boundaries (`start_1based..=end_1based`) slice into a
@@ -1139,14 +1333,10 @@ pub fn evaluate_terminal_boundary_caps(
     }
     let s_idx = usize::from(start_1based.saturating_sub(1)).min(seq_len - 1);
     let e_idx = usize::from(end_1based.saturating_sub(1)).min(seq_len - 1);
-
-    let uncleaved_sp_end = if s_idx == 0 {
-        signal_peptide_cleavage_pos(residues)
-            .map(usize::from)
-            .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx)
-    } else {
-        None
-    };
+    let uncleaved_sp_end = (s_idx == 0)
+        .then(|| signal_peptide_cleavage_pos(residues).map(usize::from))
+        .flatten()
+        .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx);
 
     let n_hydro_overhang = uncleaved_sp_end.is_some()
         || (s_idx + 2 < seq_len
@@ -1162,7 +1352,6 @@ pub fn evaluate_terminal_boundary_caps(
             .filter(|&&r| r == Residue::P)
             .count()
             >= 4;
-
     let n_cuts_ss = s_idx > 0
         && s_idx + 3 < seq_len
         && (s_idx.saturating_sub(1)..=(s_idx + 2))
@@ -1177,44 +1366,29 @@ pub fn evaluate_terminal_boundary_caps(
             >= 4)
         || c_proline_overhang;
 
-    let mut snapped_s = s_idx;
-    if let Some(sp_e) = uncleaved_sp_end {
-        snapped_s = sp_e;
-    } else if n_hydro_overhang || n_cuts_ss {
-        for delta in 1..=4 {
-            let cand = s_idx + delta;
-            if cand + MIN_MATURE_CORE_LEN <= e_idx && !is_bulky_hydrophobic(residues[cand]) {
-                snapped_s = cand;
-                break;
-            }
-        }
-    }
-
-    let mut snapped_e = e_idx;
-    if c_proline_overhang {
-        while snapped_e > snapped_s + MIN_MATURE_CORE_LEN
-            && matches!(
-                residues[snapped_e],
-                Residue::P | Residue::G | Residue::S | Residue::T | Residue::Y | Residue::V
-            )
-            && e_idx.saturating_sub(snapped_e) < 16
-        {
-            snapped_e -= 1;
-        }
-    } else if c_hydro_overhang || c_cuts_ss {
-        for delta in 1..=4 {
-            let cand = e_idx.saturating_sub(delta);
-            if cand >= snapped_s + MIN_MATURE_CORE_LEN && !is_bulky_hydrophobic(residues[cand]) {
-                snapped_e = cand;
-                break;
-            }
-        }
-    }
-
-    let boundary_note = format_terminal_boundary_note(
+    let n_defect = n_hydro_overhang || n_cuts_ss;
+    let c_defect = c_hydro_overhang || c_cuts_ss;
+    let (snapped_s, snapped_e) = snap_terminal_cap_indices(
+        residues,
+        (s_idx, e_idx),
+        uncleaved_sp_end,
+        (n_defect, c_defect, c_proline_overhang),
+    );
+    let defect_locus = match (n_defect, c_defect) {
+        (true, true) => TerminalCapDefectLocus::BothTermini,
+        (true, false) => TerminalCapDefectLocus::NTerminus,
+        (false, true) => TerminalCapDefectLocus::CTerminus,
+        (false, false) => TerminalCapDefectLocus::None,
+    };
+    let note_kind = classify_terminal_boundary_note_kind(
         uncleaved_sp_end.is_some(),
         c_proline_overhang,
-        n_hydro_overhang || c_hydro_overhang || n_cuts_ss || c_cuts_ss,
+        n_defect || c_defect,
+    );
+    let boundary_note = format_terminal_boundary_note_from_kind(
+        note_kind,
+        s_idx + 1,
+        e_idx + 1,
         snapped_s + 1,
         snapped_e + 1,
     );
@@ -1225,6 +1399,10 @@ pub fn evaluate_terminal_boundary_caps(
         snapped_start_1based: (snapped_s + 1) as u16,
         snapped_end_1based: (snapped_e + 1) as u16,
         boundary_note,
+        defect_locus,
+        note_kind,
+        eval_start_1based: (s_idx + 1) as u16,
+        eval_end_1based: (e_idx + 1) as u16,
     }
 }
 
@@ -1393,5 +1571,119 @@ mod tests {
                         .is_some_and(|t| t <= 7.0)),
             "3D beta-strand NS507/NS509 must not be flagged as <= 7 d rapid deamidation errors"
         );
+    }
+
+    #[test]
+    fn test_wave2_canonical_coiled_coil_mask_and_tm_exempt() {
+        const DAG1_HUMAN: &str = concat!(
+            "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEA",
+            "VPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTLEGL",
+            "PLDTDKGVHYISVSATRLGANGSHIPQTSSVFSIEVYPEDHSELQSVRTASPDPGEVVSS",
+            "ACAADEPVTVLTVILDADLTKMTPKQRIDLLHRMRSFSEVELHNMKLVPVVNNRLFDMSA",
+            "FMAGPGNAKKVVENGALLSWKLGCSLNQNSVPDIHGVEAPAREGAMSAQLGYPVVGWHIA",
+            "NKKPPLPKRVRRQIHATPTPVTAIGPPTTAIQEPPSRIVPTPTSPAIAPPTETMAPPVRD",
+            "PVPGKPTVTIRTRGAIIQTPTLGPIQPTRVSEAGTTVPGQIRPTMTIPGYVEPTAVATPP",
+            "TTTTKKPRVSTPKPATPSTDSTTTTTRRPTKKPRTPRPVPRVTTKVSITRLETASPPTRI",
+            "RTTTSGVPRGGEPNQRPELKNHIDRVDAWVGTYFEVKIPSDTFYDHEDTTTDKLKLTLKL",
+            "REQQLVGEKSWVQFNSNSQLMYGLPDSSHVGKHEYFMHATDKGGLSAVDAFEIHVHRRPQ",
+            "GDRAPARFKAKFVGDPALVLNDIHKKIALVKKLAFAFGDRNCSTITLQNITRGSIVVEWT",
+            "NNTLPLEPCPKEQIAGLSRRIAEDDGKPRPAFSNALEPDFKATSITVTGSGSCRHLQFIP",
+            "VVPPRRVPSEAPPTEVPDRDPEKSSEDDVYLHTVIPAVVVAAILLIAGIIAMICYRKKRK",
+            "GKLTLEDQATFIKKGVPIIFADELDDSKPPPSSSMPLILQEEKAPLPPPEYPNQSVPETT",
+            "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
+        );
+        let dag1 = parse_seq(DAG1_HUMAN);
+        let bio = crate::biophysics::BiophysicsSummaryDto::from_residues(&dag1);
+        assert_eq!(bio.coiled_coils, 0);
+
+        let crop = compute_soluble_core_crop(&dag1);
+        let mut dag1_cc_mask = vec![false; dag1.len()];
+        crop.mark_canonical_coiled_coil_heptad_mask(&dag1, &mut dag1_cc_mask);
+        assert!(
+            !dag1_cc_mask.iter().any(|&b| b),
+            "coiled_coils == 0 must set zero 1D heptad mask bits (including cytosolic 776..796)"
+        );
+        assert!(!crop.has_excised_coiled_coil_span(dag1.len()));
+        assert_eq!(crop.primary_tm_span_1based(), Some([747, 778]));
+        let idr_span = crop
+            .longest_idr_span_1based()
+            .expect("mucin stalk IDR span");
+        assert_ne!(idr_span, [30, 718]);
+        assert!(idr_span[0] >= 300 && idr_span[1] <= 530);
+
+        // Soluble compartment masks exclude 1..=29 and 719..=895 (including Lys793, Ile799, Cys770)
+        let (comp_surf, comp_dip) = crop.build_compartment_surface_and_dipole_masks(
+            dag1.len(),
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert!(comp_surf[0] && comp_surf[28] && !comp_surf[29] && !comp_surf[717]);
+        assert!(
+            comp_surf[718] && comp_surf[769] && comp_surf[792] && comp_surf[798] && comp_surf[894]
+        );
+        assert!(
+            comp_dip[350],
+            "Mucin stalk linker masked in dipole_exclude_mask"
+        );
+
+        // Soluble-intent TM +- 5 aa and SP exemption vs Membrane preservation
+        assert!(crop.is_soluble_tm_or_leader_exempt(15, ConstructCompartmentIntent::Cytosolic));
+        assert!(crop.is_soluble_tm_or_leader_exempt(776, ConstructCompartmentIntent::Cytosolic));
+        assert!(!crop.is_soluble_tm_or_leader_exempt(776, ConstructCompartmentIntent::Membrane));
+
+        // Canonical GCN4 leucine zipper coiled-coil positive preservation (>= 28 aa)
+        let gcn4 = parse_seq("MKQLEDKVEELLSKNYHLENEVARLKKLVGERMKQLEDKVEELLSKNYHLENEVARLKKLVGER");
+        let mut gcn4_crop = compute_soluble_core_crop(&gcn4);
+        let mut gcn4_mask = vec![false; gcn4.len()];
+        gcn4_crop.mark_canonical_coiled_coil_heptad_mask(&gcn4, &mut gcn4_mask);
+        assert!(gcn4_mask.iter().filter(|&&b| b).count() >= 8);
+        gcn4_crop.recommended_start_pos = 20;
+        gcn4_crop.crop_applied = true;
+        assert!(gcn4_crop.has_excised_coiled_coil_span(gcn4.len()));
+    }
+
+    #[test]
+    fn test_wave2_boundary_cap_retarget_unsnappable_and_membrane_sp_cleavage() {
+        let seq = parse_seq("LLGSAKRDEQSTNGHIKLMNPQVV");
+        let seq_len_u16 = u16::try_from(seq.len()).unwrap();
+        let mut cap = evaluate_terminal_boundary_caps(&seq, 1, seq_len_u16);
+        assert!(cap.has_cap_defect());
+        cap.retarget_snap_bounds(4, 18);
+        assert_eq!(cap.snapped_start_1based, 4);
+        assert_eq!(cap.snapped_end_1based, 18);
+        assert!(
+            cap.boundary_note
+                .as_deref()
+                .is_some_and(|n| n.contains("aa 4..=18")),
+            "retarget_snap_bounds must synchronize boundary_note: {:?}",
+            cap.boundary_note
+        );
+        assert!(cap.has_actionable_snap(1, seq_len_u16));
+
+        // Unsnappable terminal overhang (all-proline/hydrophobic 14-aa peptide where no clean interior snap exists)
+        let unsnappable = parse_seq("LLLLLLLLLLLLLL");
+        let unsnap_len = u16::try_from(unsnappable.len()).unwrap();
+        let unsnap_cap = evaluate_terminal_boundary_caps(&unsnappable, 1, unsnap_len);
+        assert!(unsnap_cap.has_cap_defect());
+        assert!(!unsnap_cap.has_actionable_snap(1, unsnap_len));
+        let off = unsnap_cap
+            .offending_span_1based(1, unsnap_len)
+            .expect("offending span on unsnappable peptide");
+        assert!(off[0] >= 1 && off[0] <= off[1] && usize::from(off[1]) <= unsnappable.len());
+
+        // Signal peptide cleavage occurs under both Secreted and Membrane intents
+        let sp_protein = parse_seq(
+            "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEAVPTVVGIPDGTAVVGRSFR",
+        );
+        let sec_prof =
+            evaluate_cleavage_and_mature_profile(&sp_protein, ConstructCompartmentIntent::Secreted);
+        let mem_prof =
+            evaluate_cleavage_and_mature_profile(&sp_protein, ConstructCompartmentIntent::Membrane);
+        let cyt_prof = evaluate_cleavage_and_mature_profile(
+            &sp_protein,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert_eq!(sec_prof.mature_start_1based, 30);
+        assert_eq!(mem_prof.mature_start_1based, 30);
+        assert_eq!(cyt_prof.mature_start_1based, 1);
     }
 }
