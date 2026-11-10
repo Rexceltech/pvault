@@ -53,7 +53,7 @@ pub const MAX_EXPORT_ROWS: usize = 5_000;
 /// by a non-ordinal key (`FilterSortOrder != SeqIdAsc | SeqIdDesc`).
 pub const MAX_SORT_WINDOW: u64 = 50_000;
 
-/// Closed 21-variant sort order for sequence filter and motif search results
+/// Closed 38-variant sort order for sequence filter and motif search results
 /// (`Option<FilterSortOrder>` is 1 byte via niche optimization).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

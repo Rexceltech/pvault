@@ -1676,6 +1676,13 @@ impl EcNumber {
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(self.as_bytes()).unwrap_or("")
     }
+
+    /// Returns the top-level Enzyme Commission class (`1..=7`, e.g. `3` for hydrolases `3.2.1.17`).
+    #[inline]
+    #[must_use]
+    pub const fn top_level_class(&self) -> u8 {
+        self.bytes[0].saturating_sub(b'0')
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ProteinExistence>>() == 1);
