@@ -72,6 +72,36 @@ impl ColabFoldTsvQuartet {
             seq: self.seq.clone(),
         }
     }
+
+    /// Returns all resolved regular-file paths participating in this quartet (`Tsv` or `ExprofileFfindex`).
+    #[must_use]
+    pub fn component_paths(&self) -> Vec<PathBuf> {
+        match self.layout() {
+            ColabFoldQuartetLayout::Tsv { header, aln, seq } => vec![header, aln, seq],
+            ColabFoldQuartetLayout::ExprofileFfindex {
+                header_data,
+                header_index,
+                aln_data,
+                aln_index,
+                seq_data,
+                seq_index,
+                tax_mapping,
+            } => {
+                let mut paths = vec![
+                    header_data,
+                    header_index,
+                    aln_data,
+                    aln_index,
+                    seq_data,
+                    seq_index,
+                ];
+                if let Some(tm) = tax_mapping {
+                    paths.push(tm);
+                }
+                paths
+            }
+        }
+    }
 }
 
 #[inline]
@@ -159,7 +189,9 @@ fn resolve_quartet_in_dir_by_stem(dir: &Path, base_stem: &str) -> Option<ColabFo
     Some(ColabFoldTsvQuartet { header, aln, seq })
 }
 
-pub(crate) fn resolve_colabfold_tsv_quartet(input: &Path) -> Option<ColabFoldTsvQuartet> {
+/// Resolves a 4-file `ColabFold` `tsv2exprofiledb` or `exprofiledb` quartet from a directory or member file path.
+#[must_use]
+pub fn resolve_colabfold_tsv_quartet(input: &Path) -> Option<ColabFoldTsvQuartet> {
     if input.is_dir() {
         let mut names: Vec<String> = std::fs::read_dir(input)
             .ok()?
@@ -185,6 +217,58 @@ pub(crate) fn resolve_colabfold_tsv_quartet(input: &Path) -> Option<ColabFoldTsv
     let file_name = input.file_name()?.to_str()?;
     let base_stem = strip_colabfold_component_suffix(file_name)?;
     resolve_quartet_in_dir_by_stem(dir, base_stem)
+}
+
+/// Scans `dir` for `0`-byte regular files matching `ColabFold` quartet or `Pfam` alignment suffixes
+/// (e.g., stub files left behind by `--evict-source` even when `.index` companions were removed).
+#[must_use]
+pub fn find_evicted_source_stubs_in_dir(dir: &Path) -> Vec<PathBuf> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut stubs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() != 0 {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let is_source_stub = [
+            "_seq",
+            "_aln",
+            "_seq_h",
+            "_mapping",
+            ".index",
+            "_h.tsv",
+            "_aln.tsv",
+            "_seq.tsv",
+            "_h.tsv.gz",
+            "_aln.tsv.gz",
+            "_seq.tsv.gz",
+            ".seed",
+            ".seed.gz",
+            ".rp15",
+            ".rp15.gz",
+            ".rp35",
+            ".rp35.gz",
+        ]
+        .iter()
+        .any(|suf| lower.ends_with(suf));
+        if is_source_stub {
+            stubs.push(path);
+        }
+    }
+    stubs.sort();
+    stubs
 }
 
 const FFINDEX_EVICT_WINDOW_BYTES: usize = 64 * 1024 * 1024;

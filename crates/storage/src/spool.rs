@@ -1460,6 +1460,157 @@ impl BufRead for BufferedFileStream {
     }
 }
 
+/// Snapshot of unprivileged available and total filesystem bytes (`statvfs`, `INV-INGEST-PREFLIGHT-DAG`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FilesystemSpaceSnapshot {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Warning record for an existing target artifact whose POSIX link count exceeds `1` (`st_nlink > 1`),
+/// indicating that unlinking or overwriting the path alone will not free underlying filesystem blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardlinkedArtifactWarning {
+    pub path: PathBuf,
+    pub nlink: u64,
+    pub byte_len: u64,
+}
+
+/// Closed preflight disk-headroom policy mapping resolved regular-file `input_bytes` to minimum
+/// fail-fast and advisory warning byte thresholds (`INV-INGEST-PREFLIGHT-DAG`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DiskHeadroomPolicy {
+    /// Source files remain on disk throughout ingestion (`--keep-source` / default).
+    RetainSource = 0,
+    /// Source files are progressively hole-punched (`64 MiB` `FALLOC_FL_PUNCH_HOLE`) and truncated (`--evict-source`).
+    EvictSource = 1,
+    /// Zero-redecode `merge-3d` writing a complete consolidated `.p3d` quartet alongside input vault(s).
+    Merge3dCopy = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<DiskHeadroomPolicy>() == 1);
+
+impl DiskHeadroomPolicy {
+    /// Minimum unprivileged free filesystem bytes required before ingestion starts (`64 MiB` floor).
+    #[inline]
+    #[must_use]
+    pub const fn min_free_bytes(self, input_bytes: u64) -> u64 {
+        const MIN_FLOOR: u64 = 64 * 1024 * 1024;
+        match self {
+            Self::RetainSource => {
+                let half = input_bytes / 2;
+                if half > MIN_FLOOR { half } else { MIN_FLOOR }
+            }
+            Self::EvictSource => {
+                let fifth = input_bytes / 5;
+                if fifth > MIN_FLOOR { fifth } else { MIN_FLOOR }
+            }
+            Self::Merge3dCopy => input_bytes.saturating_add(MIN_FLOOR),
+        }
+    }
+
+    /// Advisory free-space threshold below which a preflight warning is emitted (`256 MiB` floor).
+    #[inline]
+    #[must_use]
+    pub const fn warn_free_bytes(self, input_bytes: u64) -> u64 {
+        const WARN_FLOOR: u64 = 256 * 1024 * 1024;
+        match self {
+            Self::RetainSource => {
+                if input_bytes > WARN_FLOOR {
+                    input_bytes
+                } else {
+                    WARN_FLOOR
+                }
+            }
+            Self::EvictSource => {
+                let third = input_bytes / 3;
+                if third > WARN_FLOOR {
+                    third
+                } else {
+                    WARN_FLOOR
+                }
+            }
+            Self::Merge3dCopy => {
+                let with_margin = input_bytes.saturating_add(input_bytes / 4);
+                if with_margin > WARN_FLOOR {
+                    with_margin
+                } else {
+                    WARN_FLOOR
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn saturating_u128_to_u64(val: u128) -> u64 {
+    u64::try_from(val).unwrap_or(u64::MAX)
+}
+
+/// Queries unprivileged available and total filesystem bytes via `statvfs` on `target_dir`
+/// (walking up to the nearest existing ancestor directory if `target_dir` has not been created yet).
+#[must_use]
+pub fn probe_filesystem_space(target_dir: &Path) -> Option<FilesystemSpaceSnapshot> {
+    #[cfg(target_os = "linux")]
+    {
+        let probe_path = target_dir
+            .ancestors()
+            .find(|p| !p.as_os_str().is_empty() && p.exists())
+            .unwrap_or_else(|| Path::new("."));
+        let stat = rustix::fs::statvfs(probe_path).ok()?;
+        let frsize = if stat.f_frsize > 0 {
+            u128::from(stat.f_frsize)
+        } else {
+            u128::from(stat.f_bsize)
+        };
+        if frsize == 0 {
+            return None;
+        }
+        let available_bytes =
+            saturating_u128_to_u64(u128::from(stat.f_bavail).saturating_mul(frsize));
+        let total_bytes = saturating_u128_to_u64(u128::from(stat.f_blocks).saturating_mul(frsize));
+        Some(FilesystemSpaceSnapshot {
+            available_bytes,
+            total_bytes,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = target_dir;
+        None
+    }
+}
+
+/// Inspects `paths` and returns a [`HardlinkedArtifactWarning`] for every existing regular file
+/// with POSIX `st_nlink > 1` (`INV-INGEST-PREFLIGHT-DAG`).
+#[must_use]
+pub fn detect_hardlink_shadows(paths: &[PathBuf]) -> Vec<HardlinkedArtifactWarning> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut warnings = Vec::new();
+        for path in paths {
+            if let Ok(meta) = fs::metadata(path)
+                && meta.is_file()
+                && meta.nlink() > 1
+            {
+                warnings.push(HardlinkedArtifactWarning {
+                    path: path.clone(),
+                    nlink: meta.nlink(),
+                    byte_len: meta.len(),
+                });
+            }
+        }
+        warnings
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1712,6 +1863,50 @@ mod tests {
         let artifact = lookup_or_hash_input_artifact(&out_path);
         assert_eq!(artifact.byte_len.get(), total_expected_bytes);
         assert!(artifact.sha256.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn test_filesystem_space_hardlink_shadows_and_headroom_monotonicity() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let missing_child = temp_dir.path().join("uncreated_staging_subdir");
+        let snap = probe_filesystem_space(&missing_child)
+            .ok_or_else(|| anyhow::anyhow!("expected statvfs snapshot on Linux"))?;
+        assert!(snap.total_bytes > 0);
+        assert!(snap.available_bytes <= snap.total_bytes);
+
+        let primary = temp_dir.path().join("vault.pvault");
+        let linked = temp_dir.path().join("live_vault.pvault");
+        fs::write(&primary, vec![0x55u8; 4096])?;
+        assert!(detect_hardlink_shadows(std::slice::from_ref(&primary)).is_empty());
+
+        fs::hard_link(&primary, &linked)?;
+        let shadows = detect_hardlink_shadows(std::slice::from_ref(&primary));
+        assert_eq!(shadows.len(), 1);
+        assert_eq!(shadows[0].nlink, 2);
+        assert_eq!(shadows[0].byte_len, 4096);
+
+        fs::remove_file(&linked)?;
+        assert!(detect_hardlink_shadows(std::slice::from_ref(&primary)).is_empty());
+
+        for policy in [
+            DiskHeadroomPolicy::RetainSource,
+            DiskHeadroomPolicy::EvictSource,
+            DiskHeadroomPolicy::Merge3dCopy,
+        ] {
+            let mut prev_min = 0u64;
+            let mut prev_warn = 0u64;
+            for gib in [0u64, 1, 10, 100, 300] {
+                let bytes = gib * 1024 * 1024 * 1024;
+                let min_b = policy.min_free_bytes(bytes);
+                let warn_b = policy.warn_free_bytes(bytes);
+                assert!(min_b >= prev_min);
+                assert!(warn_b >= prev_warn);
+                assert!(warn_b >= min_b);
+                prev_min = min_b;
+                prev_warn = warn_b;
+            }
+        }
         Ok(())
     }
 }

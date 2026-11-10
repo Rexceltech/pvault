@@ -47,6 +47,21 @@ impl IntegrityPolicy {
     }
 }
 
+/// Section 6 (`SoaBiophysIndex`) schema validation policy when opening a `.pvault` or `.p3d.p1d` index.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BiophysSchemaPolicy {
+    /// Strict validation required on all query, CLI `inspect`/`filter`/`search`/`audit`, MCP, and server paths.
+    #[default]
+    Strict = 0,
+    /// Used exclusively when opening an input `.p3d.p1d` inside `merge-3d`: validates Section 0 Header CRC32C,
+    /// tail footer CRC32C, `.pvpack` envelope CRC32C, and `Section 6` slice bounds/alignment, while degrading
+    /// a stale `Section 6` byte length or header layout cleanly to `BiophysIndexView { soa: None }`.
+    IgnoreMismatchForMerge = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<BiophysSchemaPolicy>() == 1);
+
 /// Section 0 Fixed Header (`stored in a 32,768-byte 4096B-aligned section`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -267,6 +282,20 @@ pub fn p3d_p1d_companion_path(p3d_path: &std::path::Path) -> std::path::PathBuf 
     let mut s = p3d_path.as_os_str().to_os_string();
     s.push(".p1d");
     std::path::PathBuf::from(s)
+}
+
+/// Returns all 4 files comprising a `.p3d` Structure Vault quartet:
+/// `[<stem>.p3d, <stem>.p3d.pack, <stem>.p3d.p1d, <stem>.p3d.p1d.pvpack]`.
+#[must_use]
+pub fn p3d_companion_quartet_paths(p3d_path: &std::path::Path) -> [std::path::PathBuf; 4] {
+    let p1d = p3d_p1d_companion_path(p3d_path);
+    let p1d_pack = pvpack_companion_path(&p1d);
+    [
+        p3d_path.to_path_buf(),
+        p3d_pack_companion_path(p3d_path),
+        p1d,
+        p1d_pack,
+    ]
 }
 
 /// Derives the companion `.pdom` domain/tier sidecar path for a `.pvault` or `core.p1d` path.
@@ -848,6 +877,62 @@ pub fn compute_header_crc32c(header: &RawHeader) -> u32 {
     crc32c::crc32c(bytemuck::bytes_of(&copy))
 }
 
+/// Test-support helper that shrinks `Section 6 (SoaBiophysIndex)` `byte_len` by `64` bytes on an
+/// on-disk `.p3d.p1d` companion while keeping all Section 0/6, `.pvpack`, and `.p3d` `SidecarHeader`
+/// CRC32C envelopes self-consistent, simulating a prior-schema `Section 6` for `BiophysSchemaPolicy` tests.
+#[doc(hidden)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "test fixture .p1d files are a few KiB and fit trivially in usize"
+)]
+pub fn simulate_stale_p3d_p1d_section6(p3d_path: &std::path::Path) -> anyhow::Result<()> {
+    let p1d_path = p3d_p1d_companion_path(p3d_path);
+    let p1d_pack_path = pvpack_companion_path(&p1d_path);
+
+    let mut p1d_bytes = std::fs::read(&p1d_path)?;
+    let hdr_len = core::mem::size_of::<RawHeader>();
+    let mut hdr: RawHeader = bytemuck::pod_read_unaligned(&p1d_bytes[..hdr_len]);
+    let sec6 = hdr.descriptor_mut(SectionKind::BiophysIndex);
+    anyhow::ensure!(sec6.byte_len >= 64, "Section 6 too small to shrink");
+    sec6.byte_len -= 64;
+    let s6_start = sec6.offset as usize;
+    let s6_end = s6_start + (sec6.byte_len as usize);
+    sec6.crc32c = crc32c::crc32c(&p1d_bytes[s6_start..s6_end]);
+
+    let new_hdr_crc = compute_header_crc32c(&hdr);
+    hdr.descriptor_mut(SectionKind::Header).crc32c = new_hdr_crc;
+    p1d_bytes[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+
+    let ftr_start = p1d_bytes.len() - 64;
+    let mut ftr: RawFooter = bytemuck::pod_read_unaligned(&p1d_bytes[ftr_start..]);
+    ftr.header_crc32c = new_hdr_crc;
+    p1d_bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&ftr));
+    ftr.footer_crc32c = crc32c::crc32c(&p1d_bytes[ftr_start..ftr_start + 44]);
+    p1d_bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&ftr));
+    std::fs::write(&p1d_path, &p1d_bytes)?;
+
+    let mut pack_bytes = std::fs::read(&p1d_pack_path)?;
+    let mut pack_hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(&pack_bytes[..64]);
+    pack_hdr.header_crc32c = new_hdr_crc;
+    pack_hdr.pack_header_crc32c = compute_pvpack_header_crc32c(&pack_hdr);
+    pack_bytes[..64].copy_from_slice(bytemuck::bytes_of(&pack_hdr));
+
+    let pack_ftr_start = pack_bytes.len() - 64;
+    let mut pack_ftr: RawPvpackFooter = bytemuck::pod_read_unaligned(&pack_bytes[pack_ftr_start..]);
+    pack_ftr.header_crc32c = new_hdr_crc;
+    pack_ftr.footer_crc32c = compute_pvpack_footer_crc32c(&pack_ftr);
+    pack_bytes[pack_ftr_start..].copy_from_slice(bytemuck::bytes_of(&pack_ftr));
+    std::fs::write(&p1d_pack_path, &pack_bytes)?;
+
+    let mut p3d_bytes = std::fs::read(p3d_path)?;
+    let mut sidecar: SidecarHeader = bytemuck::pod_read_unaligned(&p3d_bytes[..64]);
+    sidecar.parent_p1d_crc32c = new_hdr_crc;
+    sidecar.header_crc32c = compute_sidecar_header_crc32c(&sidecar);
+    p3d_bytes[..64].copy_from_slice(bytemuck::bytes_of(&sidecar));
+    std::fs::write(p3d_path, &p3d_bytes)?;
+    Ok(())
+}
+
 /// Exponential galloping search over a monotonic `u32` `seq_offsets` slice (`len = K + 1`)
 /// returning the largest cluster index `rel < K` such that `seq_offsets[rel] <= raw_id`
 /// (`INV-SORT-CLUSTER-GALLOP-11`, `INV-CLUSTER-DIR-HOT-CSR`).
@@ -989,6 +1074,16 @@ impl<'a> PinnedIndexView<'a> {
     /// Validates magic, section bounds, alignment, and CRC32C checksums (per `policy`) before casting
     /// the pinned index slices via `bytemuck`.
     pub fn parse_and_validate(raw: &'a [u8], policy: IntegrityPolicy) -> anyhow::Result<Self> {
+        Self::parse_and_validate_with_biophys_policy(raw, policy, BiophysSchemaPolicy::Strict)
+    }
+
+    /// Validates `raw` under `policy` and explicit `biophys_policy` (`BiophysSchemaPolicy::IgnoreMismatchForMerge`
+    /// is restricted to `merge-3d` input `.p1d` migration).
+    pub fn parse_and_validate_with_biophys_policy(
+        raw: &'a [u8],
+        policy: IntegrityPolicy,
+        biophys_policy: BiophysSchemaPolicy,
+    ) -> anyhow::Result<Self> {
         let header_size = core::mem::size_of::<RawHeader>();
         if raw.len() < HEADER_PAGE_BYTES {
             anyhow::bail!(
@@ -1052,7 +1147,7 @@ impl<'a> PinnedIndexView<'a> {
         let metadata_arena = Self::slice_section(raw, header, SectionKind::MetadataArena, policy)?;
         let syncmer_arena = Self::slice_section(raw, header, SectionKind::SyncmerIndex, policy)?;
         let _ = SyncmerIndexView::parse_and_validate(syncmer_arena, header.num_clusters)?;
-        let biophys_index = Self::parse_biophys_index_section(raw, header, policy)?;
+        let biophys_index = Self::parse_biophys_index_section(raw, header, policy, biophys_policy)?;
 
         Ok(Self {
             raw,
@@ -1108,13 +1203,19 @@ impl<'a> PinnedIndexView<'a> {
         let syncmer_arena = slice_fast(SectionKind::SyncmerIndex);
 
         let biophys_bytes = slice_fast(SectionKind::BiophysIndex);
-        let biophys_index = if biophys_bytes.is_empty() {
-            BiophysIndexView { soa: None }
-        } else {
-            BiophysIndexView {
-                soa: SoaBiophysView::from_bytes(biophys_bytes, num_seqs, num_multi),
-            }
-        };
+        let expected_biophys_bytes = expected_soa_biophys_index_byte_len(
+            num_seqs,
+            num_multi,
+            header.multi_member_seq_end as usize,
+        );
+        let biophys_index =
+            if biophys_bytes.is_empty() || biophys_bytes.len() != expected_biophys_bytes {
+                BiophysIndexView { soa: None }
+            } else {
+                BiophysIndexView {
+                    soa: SoaBiophysView::from_bytes(biophys_bytes, num_seqs, num_multi),
+                }
+            };
 
         Self {
             raw,
@@ -1346,6 +1447,7 @@ impl<'a> PinnedIndexView<'a> {
         raw: &'a [u8],
         header: &RawHeader,
         policy: IntegrityPolicy,
+        biophys_policy: BiophysSchemaPolicy,
     ) -> anyhow::Result<BiophysIndexView<'a>> {
         let bytes = Self::slice_section(raw, header, SectionKind::BiophysIndex, policy)?;
         let num_seqs = header.num_seqs as usize;
@@ -1354,6 +1456,9 @@ impl<'a> PinnedIndexView<'a> {
         let expected_bytes =
             expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters, multi_member_seq_end);
         if bytes.len() != expected_bytes {
+            if matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge) {
+                return Ok(BiophysIndexView { soa: None });
+            }
             anyhow::bail!(
                 "Section 6 (SoaBiophysIndex) byte length {} != expected {} for {num_seqs} sequences and {num_multi_clusters} multi-member clusters",
                 bytes.len(),
@@ -1363,10 +1468,12 @@ impl<'a> PinnedIndexView<'a> {
         if bytes.is_empty() {
             return Ok(BiophysIndexView { soa: None });
         }
-        let soa =
-            SoaBiophysView::from_bytes(bytes, num_seqs, num_multi_clusters).ok_or_else(|| {
-                anyhow::anyhow!("Invalid Section 6 (SoaBiophysView) header or column descriptors")
-            })?;
+        let Some(soa) = SoaBiophysView::from_bytes(bytes, num_seqs, num_multi_clusters) else {
+            if matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge) {
+                return Ok(BiophysIndexView { soa: None });
+            }
+            anyhow::bail!("Invalid Section 6 (SoaBiophysView) header or column descriptors");
+        };
         Ok(BiophysIndexView { soa: Some(soa) })
     }
 

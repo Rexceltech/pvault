@@ -30,11 +30,18 @@ pvault ingest \
 > [!NOTE]
 > **Companion `.pvpack` Files**: By default, `pvault` separates hot index/centroid arenas (`.pvault`) from cold compressed sequence header pages and rANS delta streams (`.pvpack`) so hot homology searches never pollute OS page cache with cold description strings.
 
+### Pre-Ingest Preflight Validation & Reference Table Enrichment
+Before allocating temporary spools or scanning multi-gigabyte archives, `pvault ingest`, `pvault ingest-3d`, and `pvault merge-3d` run fail-fast preflight checks:
+- **Evicted Stub & Empty Input Detection**: Rejects missing or `0`-byte source files (including `ColabFold` 4-file quartet stubs previously punched/truncated via `--evict-source`) with actionable restoration guidance.
+- **UniProt Reference Enrichment (`--speclist`, `--uniprot-dat`, `--no-reference-join`)**: Automatically discovers `<output_dir>/.reference/speclist.txt` and `<output_dir>/.reference/uniprot_sprot.dat[.gz]` (including parent `.reference/` lookup when staging into dot-prefixed directories such as `.p3d_staging`). Canonical sequence presets (`sprot`, `pfam`, `uniref30`, `envdb`) require both reference tables unless `--no-reference-join` is passed.
+- **Companion 3D Vault Compatibility**: When a companion `structures.p3d` (or `--p3d <path>`) is present alongside `pvault ingest`, its `.p3d` and `.p3d.p1d` headers are verified up front so stale companion schemas fail immediately rather than after multi-hour sequence parsing.
+- **Hardlink Shadow & Disk Headroom Checks**: Warns when existing target vaults have `st_nlink > 1` (where unlinking the target path alone will not reclaim filesystem extents) and checks `statvfs` free-space floors before streaming begins.
+
 ---
 
 ## 2. 3D Structure Ingestion (`pvault ingest-3d`) & Merging (`pvault merge-3d`)
 
-`pvault ingest-3d` converts atomic coordinates (`N`, `CA`, `C`, `O`, `CB`) and `HETATM` cofactors from `.pdb`, `.cif` (mmCIF / ModelCIF), `.gz`, directories, or AlphaFold `.tar` bundles into a `.p3d` v2 Structure Vault containing:
+`pvault ingest-3d` converts atomic coordinates (`N`, `CA`, `C`, `O`, `CB`) and `HETATM` cofactors from `.pdb`, `.cif` (mmCIF / ModelCIF), `.gz`, flat or divided 2-character shard directories (such as `wwPDB` `mmCIF` trees, deduplicating `.pdb`/`.ent` entries when a matching `.cif` stem exists in the same directory), or AlphaFold `.tar` bundles into a `.p3d` v2 Structure Vault containing:
 - Anchored NeRF v2 internal coordinates (`ANCHOR_STRIDE = 25` residues + bond-angle residuals, `< 0.02 Å` closed-loop reconstruction RMSD)
 - Precomputed 5-bit packed Foldseek-compatible `State3Di-v2` structural alphabets and `Syncmer3DiIndex` (`Section 6`)
 - Embedded `PV3DCOF1` cofactor contact sub-arena ($\le 4.5\text{ Å}$ `HETATM` bitmaps) and sorted UniProt/PDB chain join keys
@@ -51,8 +58,8 @@ pvault ingest-3d \
   --citation "Varadi et al., Nucleic Acids Research (2024)"
 ```
 
-### Zero-Redecode Structure Vault Merging (`pvault merge-3d`)
-Combine multiple `.p3d` vaults (for example, experimental `wwPDB` structures and predicted `AFDB` models) into a unified `structures.p3d` + co-indexed `structures.p3d.p1d` sequence companion without re-decoding NeRF geometry. Pass `--sifts <pdb_chain_uniprot.tsv.gz>` and `--sifts-taxonomy <pdb_chain_taxonomy.tsv.gz>` (supported on both `pvault ingest-3d` and `pvault merge-3d`) to backfill per-chain EBI SIFTS UniProt cross-references, 1-based domain starts, and NCBI `TaxId`s:
+### Zero-Redecode Structure Vault Merging & Schema Upgrades (`pvault merge-3d`)
+Combine multiple `.p3d` vaults (for example, experimental `wwPDB` structures and predicted `AFDB` models) into a unified `structures.p3d` + co-indexed `structures.p3d.p1d` sequence companion without re-decoding NeRF geometry. `pvault merge-3d` can also upgrade a single existing `.p3d` vault in-place across `.p1d` `Section 6` biophysical column schema updates without re-parsing raw `.cif` archives. Pass `--sifts <pdb_chain_uniprot.tsv.gz>` and `--sifts-taxonomy <pdb_chain_taxonomy.tsv.gz>` (and optional `--speclist` / `--uniprot-dat` / `--no-reference-join`, supported on both `pvault ingest-3d` and `pvault merge-3d`) to backfill per-chain EBI SIFTS UniProt cross-references, 1-based domain starts, and NCBI `TaxId`s:
 
 ```bash
 pvault merge-3d \

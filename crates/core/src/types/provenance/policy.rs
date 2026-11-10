@@ -602,7 +602,9 @@ impl ProvenancePreset {
             "colabfold-envdb" | "colabfold_envdb" | "envdb" | "mgnify" => {
                 Some(Self::ColabFoldEnvDb)
             }
-            "pdb" | "wwpdb" | "pdb100" | "pdb70" | "pdb-cc0" => Some(Self::WwPdb),
+            "pdb" | "wwpdb" | "pdb100" | "pdb70" | "pdb-cc0" | "scope40" | "scope" => {
+                Some(Self::WwPdb)
+            }
             "afdb" | "afdb-v4" | "alphafold" | "afdb-cc-by-4.0" => Some(Self::AlphaFoldDbV4),
             "structures" | "unified-3d" | "unified_3d" | "structures-3d" => {
                 Some(Self::UnifiedStructures3d)

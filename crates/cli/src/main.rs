@@ -304,6 +304,20 @@ pub(crate) struct ProvenanceCliOpts {
     pub(crate) citation: Option<String>,
 }
 
+/// Reusable CLI `UniProt` reference join options shared across `ingest`, `ingest-3d`, and `merge-3d`.
+#[derive(Args, Debug, Default, Clone)]
+pub(crate) struct ReferenceJoinCliOpts {
+    /// Optional override path to `UniProt` `speclist.txt` (auto-discovered in `<output_dir>/.reference/speclist.txt` when omitted)
+    #[arg(long)]
+    pub(crate) speclist: Option<PathBuf>,
+    /// Optional override path to `UniProt` `uniprot_sprot.dat[.gz]` (auto-discovered in `<output_dir>/.reference/uniprot_sprot.dat.gz` when omitted)
+    #[arg(long)]
+    pub(crate) uniprot_dat: Option<PathBuf>,
+    /// Disable automatic `UniProt` reference table (`speclist.txt` + `uniprot_sprot.dat.gz`) joint enrichment
+    #[arg(long)]
+    pub(crate) no_reference_join: bool,
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct IngestArgs {
     /// Input file path(s) (`.sto`/`.seed.gz`, `.a3m`/`.a3m.gz`, `.a3m.tar.gz`/`.tgz`, `.ffdata`/`.ffindex`, `.fasta`/`.fa`, or `*_db.tsv`; defaults from `--source-preset` when omitted)
@@ -321,15 +335,8 @@ pub(crate) struct IngestArgs {
     /// Optional explicit `.ffindex` path when `--input` is an `MMseqs2` `.ffdata` file
     #[arg(long)]
     pub(crate) ffindex: Option<PathBuf>,
-    /// Optional override path to `UniProt` `speclist.txt` (auto-discovered in `<output_dir>/.reference/speclist.txt` when omitted)
-    #[arg(long)]
-    pub(crate) speclist: Option<PathBuf>,
-    /// Optional override path to `UniProt` `uniprot_sprot.dat[.gz]` (auto-discovered in `<output_dir>/.reference/uniprot_sprot.dat.gz` when omitted)
-    #[arg(long)]
-    pub(crate) uniprot_dat: Option<PathBuf>,
-    /// Disable automatic `UniProt` reference table (`speclist.txt` + `uniprot_sprot.dat.gz`) joint enrichment
-    #[arg(long)]
-    pub(crate) no_reference_join: bool,
+    #[command(flatten)]
+    pub(crate) reference: ReferenceJoinCliOpts,
     /// Compression codec for Section 4 description pages (`none`, `lz4`, or `zstd`)
     #[arg(long, value_enum, default_value_t = CliHeaderCodec::Lz4)]
     pub(crate) header_codec: CliHeaderCodec,
@@ -409,6 +416,8 @@ pub(crate) struct Ingest3dArgs {
     #[arg(long)]
     pub(crate) sifts_taxonomy: Option<PathBuf>,
     #[command(flatten)]
+    pub(crate) reference: ReferenceJoinCliOpts,
+    #[command(flatten)]
     pub(crate) provenance: ProvenanceCliOpts,
     /// Emit structured JSON summary
     #[arg(long)]
@@ -432,6 +441,8 @@ pub(crate) struct Merge3dArgs {
     /// Optional EBI SIFTS `pdb_chain_taxonomy.tsv[.gz]` path to backfill missing per-chain NCBI `TaxId` and scientific names
     #[arg(long)]
     pub(crate) sifts_taxonomy: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) reference: ReferenceJoinCliOpts,
     /// Emit structured JSON summary
     #[arg(long)]
     pub(crate) json: bool,

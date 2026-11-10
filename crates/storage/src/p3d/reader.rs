@@ -9,7 +9,9 @@ use super::format::{
     P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
 };
 use crate::backend::{LocalMmapStorage, VaultStorage};
-use crate::format::{IntegrityPolicy, PinnedIndexView, p3d_p1d_companion_path};
+use crate::format::{
+    BiophysSchemaPolicy, IntegrityPolicy, PinnedIndexView, p3d_p1d_companion_path,
+};
 use crate::metadata::MetadataIndex;
 use crate::reader::VaultReader;
 use crate::syncmer_index::SyncmerIndexView;
@@ -182,6 +184,14 @@ impl StructureVaultReader<LocalP3dMmapStorage> {
         let storage = LocalP3dMmapStorage::open(path)?;
         Self::open(storage)
     }
+
+    /// Opens an input `.p3d` + `.p3d.p1d` vault exclusively for zero-redecode `merge-3d` upgrades,
+    /// tolerating a stale `Section 6 (SoaBiophysIndex)` layout on the input `.p1d` while keeping
+    /// all `.p3d` and `.p1d` header, footer, `.pvpack` envelope, and Sections 1–5 checks strict.
+    pub fn open_path_for_merge(path: &Path) -> anyhow::Result<Self> {
+        let storage = LocalP3dMmapStorage::open(path)?;
+        Self::open_for_merge(storage)
+    }
 }
 
 impl<S: VaultStorage> StructureVaultReader<S> {
@@ -189,6 +199,18 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     /// section bounds, Section 4 (`SoaStructure3dArena`), and the companion `.p3d.p1d` 1D core (`INV-P3-UNIFIED-PK`),
     /// and building L2-resident 12-bit rANS decode LUTs.
     pub fn open(storage: S) -> anyhow::Result<Self> {
+        Self::open_with_biophys_policy(storage, BiophysSchemaPolicy::Strict)
+    }
+
+    /// Initializes a `StructureVaultReader` over `storage` for `merge-3d` schema migration.
+    pub fn open_for_merge(storage: S) -> anyhow::Result<Self> {
+        Self::open_with_biophys_policy(storage, BiophysSchemaPolicy::IgnoreMismatchForMerge)
+    }
+
+    fn open_with_biophys_policy(
+        storage: S,
+        biophys_policy: BiophysSchemaPolicy,
+    ) -> anyhow::Result<Self> {
         let view = P3dPinnedIndexView::parse_and_validate(
             storage.index_bytes(),
             IntegrityPolicy::HeaderOnlyFastOpen,
@@ -201,14 +223,28 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             )
         })?;
         let p1d_path = p3d_p1d_companion_path(local_path);
-        let p1d_storage = LocalMmapStorage::open(&p1d_path).map_err(|e| {
-            anyhow::anyhow!(
-                "Failed to open companion 1D core {} for {}: {e}",
-                p1d_path.display(),
-                local_path.display()
-            )
-        })?;
-        let companion_p1d = Arc::new(VaultReader::open(p1d_storage)?);
+        let companion_p1d = match biophys_policy {
+            BiophysSchemaPolicy::Strict => {
+                let p1d_storage = LocalMmapStorage::open(&p1d_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to open companion 1D core {} for {}: {e}",
+                        p1d_path.display(),
+                        local_path.display()
+                    )
+                })?;
+                Arc::new(VaultReader::open(p1d_storage)?)
+            }
+            BiophysSchemaPolicy::IgnoreMismatchForMerge => {
+                let p1d_storage = LocalMmapStorage::open_for_merge(&p1d_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to open companion 1D core {} for {}: {e}",
+                        p1d_path.display(),
+                        local_path.display()
+                    )
+                })?;
+                Arc::new(VaultReader::open_for_merge(p1d_storage)?)
+            }
+        };
 
         let sidecar_hdr = view.sidecar_header();
         let p1d_hdr = companion_p1d.index_view().header();

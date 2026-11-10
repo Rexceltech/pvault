@@ -35,7 +35,8 @@ pub use quartet_spool::{
 };
 pub use quartet_types::{
     ColabFoldQuartetLayout, ColabFoldTsvQuartet, CorpusSeqSpan, MemberSeqId, PackedHeaderSpan,
-    PackedRecordSpan, QuartetCorpusLimits,
+    PackedRecordSpan, QuartetCorpusLimits, find_evicted_source_stubs_in_dir,
+    resolve_colabfold_tsv_quartet,
 };
 pub use tar::{parse_a3m_tar_stream, parse_mmseqs_ffindex};
 
@@ -333,6 +334,44 @@ impl<'a> IngestSource<'a> {
             Ok(Self::A3mFile { path: input })
         } else {
             Ok(Self::StockholmFile { path: input })
+        }
+    }
+
+    /// Enumerates all resolved regular-file paths participating in this [`IngestSource`]
+    /// (expanding 4-file `ColabFold` quartets, `MMseqs2` `.ffindex` pairs, `FASTA+TSV` pairs, and `Pfam` multi-tier files).
+    #[must_use]
+    pub fn resolved_input_files(&self) -> Vec<PathBuf> {
+        match self {
+            Self::StockholmFile { path }
+            | Self::A3mFile { path }
+            | Self::A3mTarballFile { path } => vec![(*path).to_path_buf()],
+            Self::MmseqsFfindexPair {
+                ffdata_path,
+                ffindex_path,
+            } => vec![ffdata_path.clone(), ffindex_path.clone()],
+            Self::FastaWithClusterTsv {
+                fasta_path,
+                clusters_tsv_path,
+            } => vec![
+                (*fasta_path).to_path_buf(),
+                (*clusters_tsv_path).to_path_buf(),
+            ],
+            Self::ColabFoldTsv { path } => quartet_types::resolve_colabfold_tsv_quartet(path)
+                .map_or_else(|| vec![(*path).to_path_buf()], |q| q.component_paths()),
+            Self::PfamMultiTier {
+                seed_path,
+                rp15_path,
+                rp35_path,
+            } => {
+                let mut files = vec![seed_path.clone()];
+                if let Some(p) = rp15_path {
+                    files.push(p.clone());
+                }
+                if let Some(p) = rp35_path {
+                    files.push(p.clone());
+                }
+                files
+            }
         }
     }
 }

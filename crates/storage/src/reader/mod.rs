@@ -18,7 +18,8 @@ pub use sequence_decode::{
 
 use crate::backend::{ScopedSequentialGuard, VaultStorage};
 use crate::format::{
-    ClusterDirView, DomainSidecarView, IntegrityPolicy, PinnedIndexView, RawHeader,
+    BiophysSchemaPolicy, ClusterDirView, DomainSidecarView, IntegrityPolicy, PinnedIndexView,
+    RawHeader,
 };
 use crate::metadata::{FamilyMappingMode, MetadataIndex};
 use pvault_codec::tables::StaticDecodeLutTables;
@@ -60,9 +61,24 @@ impl<S: VaultStorage> VaultReader<S> {
     /// `MetadataIndex` header spans in $O(1)$ time and building the L2-resident
     /// 12-bit rANS decode LUTs.
     pub fn open(storage: S) -> anyhow::Result<Self> {
-        let view = PinnedIndexView::parse_and_validate(
+        Self::open_with_biophys_policy(storage, BiophysSchemaPolicy::Strict)
+    }
+
+    /// Opens an input `.p3d.p1d` (or `.pvault`) for zero-redecode `merge-3d` schema migration,
+    /// tolerating a stale `Section 6 (SoaBiophysIndex)` layout (`BiophysIndexView { soa: None }`)
+    /// while keeping all other header, metadata, and sidecar validations strict.
+    pub fn open_for_merge(storage: S) -> anyhow::Result<Self> {
+        Self::open_with_biophys_policy(storage, BiophysSchemaPolicy::IgnoreMismatchForMerge)
+    }
+
+    fn open_with_biophys_policy(
+        storage: S,
+        biophys_policy: BiophysSchemaPolicy,
+    ) -> anyhow::Result<Self> {
+        let view = PinnedIndexView::parse_and_validate_with_biophys_policy(
             storage.index_bytes(),
             IntegrityPolicy::HeaderOnlyFastOpen,
+            biophys_policy,
         )?;
         let expected_seqs = view.header().num_seqs;
         let decode_luts = view.header().global_rans_cdfs.build_decode_luts();

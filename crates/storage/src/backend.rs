@@ -11,8 +11,9 @@
 //!   request counter instrumentation to prove 1-RTT cluster MSA retrieval.
 
 use crate::format::{
-    CACHE_LINE_ALIGN, IntegrityPolicy, PVAULT_MAGIC, PinnedIndexView, RawFooter, RawHeader,
-    dom_sidecar_companion_path, pvpack_companion_path, validate_pvpack_envelope,
+    BiophysSchemaPolicy, CACHE_LINE_ALIGN, IntegrityPolicy, PVAULT_MAGIC, PinnedIndexView,
+    RawFooter, RawHeader, dom_sidecar_companion_path, pvpack_companion_path,
+    validate_pvpack_envelope,
 };
 use crate::metadata::MetadataIndex;
 use bytes::Bytes;
@@ -602,12 +603,26 @@ pub(crate) const MAX_STARTUP_WILLNEED_BYTES: usize = 512 * 1024 * 1024;
 impl LocalMmapStorage {
     /// Opens a Monolithic `.pvault` (or directory containing `core.p1d`) and its companion `.pvpack` using `mmap`.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_biophys_policy(path, BiophysSchemaPolicy::Strict)
+    }
+
+    /// Opens an input `.p3d.p1d` (or `.pvault`) for zero-redecode `merge-3d` schema migration,
+    /// tolerating a stale `Section 6 (SoaBiophysIndex)` layout while keeping all header, footer,
+    /// `.pvpack` envelope, and Sections 1–5 validations strict.
+    pub fn open_for_merge(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_biophys_policy(path, BiophysSchemaPolicy::IgnoreMismatchForMerge)
+    }
+
+    fn open_with_biophys_policy(
+        path: &Path,
+        biophys_policy: BiophysSchemaPolicy,
+    ) -> anyhow::Result<Self> {
         let resolved = if path.is_dir() && path.join("core.p1d").is_file() {
             path.join("core.p1d")
         } else {
             path.to_path_buf()
         };
-        Self::open_monolithic(&resolved)
+        Self::open_monolithic(&resolved, biophys_policy)
     }
 
     /// Applies sub-section-aware `MADV_HUGEPAGE`, page-safe interior `MADV_RANDOM`, and budget-bounded
@@ -813,7 +828,10 @@ impl LocalMmapStorage {
         parsed_meta_spans
     }
 
-    fn open_monolithic(file_path: &Path) -> anyhow::Result<Self> {
+    fn open_monolithic(
+        file_path: &Path,
+        biophys_policy: BiophysSchemaPolicy,
+    ) -> anyhow::Result<Self> {
         let file = File::open(file_path)?;
         #[expect(
             unsafe_code,
@@ -844,9 +862,10 @@ impl LocalMmapStorage {
         let arc_mmap = Arc::new(mmap);
 
         // Validate header & footer CRC32C and section alignment/bounds in O(1) time
-        let view = PinnedIndexView::parse_and_validate(
+        let view = PinnedIndexView::parse_and_validate_with_biophys_policy(
             &arc_mmap[..index_byte_len],
             IntegrityPolicy::HeaderOnlyFastOpen,
+            biophys_policy,
         )?;
         Self::apply_index_section_madvise(&arc_mmap, &view);
 

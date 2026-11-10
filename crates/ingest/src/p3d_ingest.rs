@@ -13,7 +13,7 @@ use pvault_core::types::{
 };
 use pvault_storage::backend::{AccessPatternHint, VaultStorage};
 use pvault_storage::config::PvaultResourceConfig;
-use pvault_storage::format::p3d_pack_companion_path;
+use pvault_storage::format::{p3d_companion_quartet_paths, p3d_pack_companion_path};
 use pvault_storage::metadata::HeaderPageCodec;
 use pvault_storage::p3d::format::{P3dChainInput, P3dVariantInput};
 use pvault_storage::p3d::reader::StructureVaultReader;
@@ -876,46 +876,83 @@ fn stream_tar_archive<R: BufRead>(
     Ok(())
 }
 
-fn collect_directory_structure_files(dir: &Path) -> anyhow::Result<(Vec<PathBuf>, u64)> {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let is_file = match entry.file_type() {
-            Ok(ft) => ft.is_file() || (ft.is_symlink() && path.is_file()),
-            Err(_) => path.is_file(),
-        };
-        if is_file {
-            entries.push(path);
-        }
-    }
-    entries.sort();
+/// Deterministic recursive scan summary for a 3D structure directory tree
+/// (supporting both flat directories and divided 2-character `wwPDB` / `SCOPe` shard trees).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectoryStructureScan {
+    /// Deterministically ordered regular structure file paths after per-directory `.cif`-over-`.pdb` deduplication.
+    pub files: Vec<PathBuf>,
+    /// Exact sum of regular-file payload sizes (`st_size`) across `files`.
+    pub total_bytes: u64,
+    /// Number of `.pdb`/`.ent` files skipped because a matching `.cif`/`.mmcif` stem existed in the same directory.
+    pub deduplicated_pdb_entries: u64,
+    /// Structure files encountered with `st_size == 0` (e.g., evicted stubs or truncated downloads).
+    pub zero_byte_files: Vec<PathBuf>,
+}
 
-    let mut cif_stems: HashSet<String> = HashSet::new();
-    for path in &entries {
-        if let Some(fname) = path.file_name().and_then(|s| s.to_str())
-            && let Some((stem, true)) = strip_structure_extensions(fname)
-        {
-            cif_stems.insert(stem.to_owned());
+/// Scans `dir` iteratively across nested non-hidden subdirectories without following directory symlinks,
+/// deduplicating `.pdb`/`.ent` entries against `.cif`/`.mmcif` stems per parent directory and summing exact
+/// regular-file `st_size` bytes.
+pub fn scan_directory_structure_files(dir: &Path) -> anyhow::Result<DirectoryStructureScan> {
+    let mut scan = DirectoryStructureScan::default();
+    let mut dir_stack = vec![dir.to_path_buf()];
+
+    while let Some(current_dir) = dir_stack.pop() {
+        let mut regular_files: Vec<(PathBuf, u64)> = Vec::new();
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&current_dir)? {
+            let entry = entry?;
+            let fname_os = entry.file_name();
+            let Some(fname) = fname_os.to_str() else {
+                continue;
+            };
+            if fname.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if !ft.is_symlink() && ft.is_dir() {
+                subdirs.push(path);
+            } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
+                && strip_structure_extensions(fname).is_some()
+            {
+                let byte_len = fs::metadata(&path)?.len();
+                regular_files.push((path, byte_len));
+            }
+        }
+        subdirs.sort();
+        dir_stack.extend(subdirs.into_iter().rev());
+        regular_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut cif_stems: HashSet<String> = HashSet::new();
+        for (path, _) in &regular_files {
+            if let Some(fname) = path.file_name().and_then(|s| s.to_str())
+                && let Some((stem, true)) = strip_structure_extensions(fname)
+            {
+                cif_stems.insert(stem.to_owned());
+            }
+        }
+
+        for (path, byte_len) in regular_files {
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some((stem, is_cif)) = strip_structure_extensions(fname) else {
+                continue;
+            };
+            if !is_cif && cif_stems.contains(stem) {
+                scan.deduplicated_pdb_entries += 1;
+                continue;
+            }
+            if byte_len == 0 {
+                scan.zero_byte_files.push(path.clone());
+            }
+            scan.total_bytes = scan.total_bytes.saturating_add(byte_len);
+            scan.files.push(path);
         }
     }
 
-    let mut filtered = Vec::with_capacity(entries.len());
-    let mut deduped = 0u64;
-    for path in entries {
-        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some((stem, is_cif)) = strip_structure_extensions(fname) else {
-            continue;
-        };
-        if !is_cif && cif_stems.contains(stem) {
-            deduped += 1;
-            continue;
-        }
-        filtered.push(path);
-    }
-    Ok((filtered, deduped))
+    Ok(scan)
 }
 
 fn ingest_directory_batches(
@@ -924,8 +961,15 @@ fn ingest_directory_batches(
     writer: &mut StructureVaultWriter,
     acc: &mut BatchMetricsAccumulator,
 ) -> anyhow::Result<u64> {
-    let (files, deduped) = collect_directory_structure_files(input_path)?;
-    acc.deduplicated_pdb_entries += deduped;
+    let scan = scan_directory_structure_files(input_path)?;
+    if let Some(zero_path) = scan.zero_byte_files.first() {
+        anyhow::bail!(
+            "Structure input file is empty (0 bytes): {}",
+            zero_path.display()
+        );
+    }
+    acc.deduplicated_pdb_entries += scan.deduplicated_pdb_entries;
+    let files = scan.files;
     let trigger = PvaultResourceConfig::global()
         .ingest
         .writer_encode_trigger();
@@ -1529,10 +1573,11 @@ pub fn merge_p3d_vaults(
 
     let mut guards = Vec::with_capacity(input_vaults.len());
     for vault_path in input_vaults {
-        let hot_bytes = fs::metadata(vault_path).map_or(0, |m| m.len());
-        let pack_bytes = fs::metadata(p3d_pack_companion_path(vault_path)).map_or(0, |m| m.len());
-        total_input_bytes += hot_bytes + pack_bytes;
-        let reader = StructureVaultReader::open_path(vault_path)?;
+        for qpath in p3d_companion_quartet_paths(vault_path) {
+            total_input_bytes =
+                total_input_bytes.saturating_add(fs::metadata(&qpath).map_or(0, |m| m.len()));
+        }
+        let reader = StructureVaultReader::open_path_for_merge(vault_path)?;
         guards.push(ScopedP3dMergeSequentialGuard::new(reader));
     }
 
@@ -2006,5 +2051,110 @@ ATOM 9 C C . LEU A 3 ? 17.212 8.818 -3.922 20.00 1
                 c2.ensemble.variant_deltas.len()
             );
         }
+    }
+
+    #[test]
+    fn test_scan_directory_structure_files_walks_nested_shards_dedups_and_flags_zero_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_root = dir.path().join("empty_wwpdb");
+        fs::create_dir_all(&empty_root).unwrap();
+        let empty_scan = scan_directory_structure_files(&empty_root).unwrap();
+        assert!(empty_scan.files.is_empty());
+        assert_eq!(empty_scan.total_bytes, 0);
+
+        let wwpdb = dir.path().join("wwpdb_mmcif");
+        let shard_ab = wwpdb.join("ab");
+        let shard_cd = wwpdb.join("cd");
+        let hidden_dir = wwpdb.join(".staging");
+        fs::create_dir_all(&shard_ab).unwrap();
+        fs::create_dir_all(&shard_cd).unwrap();
+        fs::create_dir_all(&hidden_dir).unwrap();
+
+        let (cif_a, cif_b) = write_multi_and_single_model_test_cifs(dir.path());
+        let bytes_a = fs::read(&cif_a).unwrap();
+        let bytes_b = fs::read(&cif_b).unwrap();
+
+        fs::write(shard_ab.join("1abc.cif"), &bytes_a).unwrap();
+        fs::write(shard_ab.join("1abc.pdb"), b"HEADER    DUPLICATE PDB\n").unwrap();
+        fs::write(shard_cd.join("2cde.cif"), &bytes_b).unwrap();
+        fs::write(hidden_dir.join("9hid.cif"), &bytes_a).unwrap();
+
+        let scan = scan_directory_structure_files(&wwpdb).unwrap();
+        assert_eq!(
+            scan.files,
+            vec![shard_ab.join("1abc.cif"), shard_cd.join("2cde.cif")]
+        );
+        assert_eq!(scan.deduplicated_pdb_entries, 1);
+        assert_eq!(scan.total_bytes, (bytes_a.len() + bytes_b.len()) as u64);
+        assert!(scan.zero_byte_files.is_empty());
+
+        // End-to-end directory ingestion over nested 2-level shard subdirectories succeeds
+        let out_p3d = dir.path().join("nested_wwpdb.p3d");
+        let rep = ingest_3d_paths(
+            std::slice::from_ref(&wwpdb),
+            &out_p3d,
+            &P3dIngestOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.num_chains, 2);
+        assert_eq!(rep.deduplicated_pdb_entries, 1);
+
+        // Zero-byte stub inside a nested shard is flagged by scan and rejected by ingest
+        let zero_stub = shard_cd.join("3zer.cif.gz");
+        fs::write(&zero_stub, b"").unwrap();
+        let scan_with_stub = scan_directory_structure_files(&wwpdb).unwrap();
+        assert_eq!(scan_with_stub.zero_byte_files, vec![zero_stub]);
+        let err = ingest_3d_paths(
+            &[wwpdb],
+            &dir.path().join("should_fail.p3d"),
+            &P3dIngestOptions::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("0 bytes"));
+    }
+
+    #[test]
+    fn test_merge_p3d_vaults_tolerates_stale_p1d_section6_schema_and_rebuilds_strict_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cif_a, cif_b) = write_multi_and_single_model_test_cifs(dir.path());
+        let stale_p3d = dir.path().join("stale_structures.p3d");
+        let opts = P3dIngestOptions::default();
+        ingest_3d_paths(&[cif_a, cif_b], &stale_p3d, &opts).unwrap();
+
+        pvault_storage::format::simulate_stale_p3d_p1d_section6(&stale_p3d).unwrap();
+
+        // Strict open_path rejects the stale Section 6 byte length
+        let strict_err = StructureVaultReader::open_path(&stale_p3d)
+            .err()
+            .expect("strict StructureVaultReader::open_path must reject stale Section 6");
+        assert!(
+            strict_err
+                .to_string()
+                .contains("Section 6 (SoaBiophysIndex) byte length"),
+            "unexpected strict error: {strict_err:#}"
+        );
+
+        // Zero-redecode merge-3d succeeds via open_path_for_merge and writes a fresh strict Section 6
+        let upgraded_p3d = dir.path().join("upgraded_structures.p3d");
+        let rep = merge_p3d_vaults(std::slice::from_ref(&stale_p3d), &upgraded_p3d, &opts).unwrap();
+        assert_eq!(rep.num_chains, 2);
+        assert_eq!(rep.num_conformations, 3);
+
+        let expected_quartet_bytes: u64 = p3d_companion_quartet_paths(&stale_p3d)
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().len())
+            .sum();
+        assert_eq!(rep.input_bytes, expected_quartet_bytes);
+
+        let upgraded_reader = StructureVaultReader::open_path(&upgraded_p3d).unwrap();
+        upgraded_reader.verify_checksums().unwrap();
+        upgraded_reader.companion_p1d().verify_checksums().unwrap();
+        assert!(
+            upgraded_reader
+                .companion_p1d()
+                .index_view()
+                .soa_biophys()
+                .is_some_and(|s| s.column_stats().is_some())
+        );
     }
 }

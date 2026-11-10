@@ -2,6 +2,7 @@
 
 mod analysis;
 mod ingest_inspect;
+mod ingest_preflight;
 
 pub(crate) use self::analysis::{cmd_asr, cmd_filter, cmd_lookup, cmd_msa};
 pub(crate) use self::ingest_inspect::{

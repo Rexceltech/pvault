@@ -1,15 +1,20 @@
 //! Ingest, 3D Ingest, PDB Export, Vault/Cluster Inspect, and 3Di Training CLI Handlers.
 
+use super::ingest_preflight::{
+    Merge3dPreflightCtx, ReferenceJoinPolicy, SeqIngestPreflightCtx, StructureIngestPreflightCtx,
+    ValidatedReferencePaths, output_parent_dir, run_merge_3d_preflight, run_seq_ingest_preflight,
+    run_structure_ingest_preflight,
+};
 use super::{build_provenance_from_cli, open_vault_service, read_proc_status_mib};
 use crate::{
     ExportPdbArgs, Ingest3dArgs, IngestArgs, IngestTaxonomyArgs, InspectArgs, InspectScope,
-    Merge3dArgs, Train3diArgs,
+    Merge3dArgs, ReferenceJoinCliOpts, Train3diArgs,
 };
 use pvault_core::types::{
     ClusterId, DatasetProvenance, P3dSectionKind, ProvenancePreset, Residue, SeqId,
     StructureSourceSummaryDto, TopologyMode,
 };
-use pvault_ingest::a3m_ingest::{IngestSource, ingest_from_source_into_writer_with_lineage};
+use pvault_ingest::a3m_ingest::ingest_from_source_into_writer_with_lineage;
 use pvault_ingest::p3d_ingest::{P3dIngestErrorPolicy, P3dIngestOptions, merge_p3d_vaults};
 use pvault_ingest::{Train3diConfig, ingest_3d_paths, run_train_3di_pipeline};
 use pvault_query::reader::ClusterSelector;
@@ -17,6 +22,7 @@ use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
 use pvault_storage::p3d::{P3D_FLAG_HAS_PACKED_RESIDUES, StructureVaultReader};
+use pvault_storage::spool::DiskHeadroomPolicy;
 use pvault_storage::writer::VaultWriter;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,7 +43,7 @@ fn resolve_ingest_paths(args: &IngestArgs) -> anyhow::Result<(Vec<PathBuf>, Path
             ProvenancePreset::UniProtSwissProt => PathBuf::from("data/sprot2503.pvault"),
             ProvenancePreset::PfamA => PathBuf::from("data/pfam_a.pvault"),
             ProvenancePreset::UniRef30 => PathBuf::from("data/uniref30_2601.pvault"),
-            ProvenancePreset::ColabFoldEnvDb => PathBuf::from("data/colabfold_envdb.pvault"),
+            ProvenancePreset::ColabFoldEnvDb => PathBuf::from("data/colabfold_envdb_2023.pvault"),
             _ => anyhow::bail!(
                 "--output is required unless --source-preset is sprot, pfam, uniref30, or envdb"
             ),
@@ -118,53 +124,28 @@ fn resolve_ingest_paths(args: &IngestArgs) -> anyhow::Result<(Vec<PathBuf>, Path
     Ok((input_paths, output_path))
 }
 
-fn discover_reference_file(
-    explicit: Option<&Path>,
-    output_dir: &Path,
-    candidates: &[&str],
-) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        return Some(p.to_path_buf());
-    }
-    for rel in candidates {
-        let p = output_dir.join(rel);
-        if p.is_file() {
-            return Some(p);
+fn build_reference_join_policy(
+    opts: &ReferenceJoinCliOpts,
+    preset: Option<ProvenancePreset>,
+) -> ReferenceJoinPolicy<'_> {
+    if opts.no_reference_join {
+        ReferenceJoinPolicy::Disabled
+    } else {
+        ReferenceJoinPolicy::Enabled {
+            explicit_speclist: opts.speclist.as_deref(),
+            explicit_uniprot_dat: opts.uniprot_dat.as_deref(),
+            preset,
         }
     }
-    for rel in candidates {
-        let p = Path::new("data").join(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
 }
 
-fn auto_load_reference_table(
-    explicit_speclist: Option<&Path>,
-    explicit_sprot_dat: Option<&Path>,
-    output_dir: &Path,
+fn load_validated_reference_table(
+    paths: &ValidatedReferencePaths,
 ) -> anyhow::Result<Vec<pvault_core::types::OwnedInputArtifact>> {
-    let speclist_path = discover_reference_file(
-        explicit_speclist,
-        output_dir,
-        &[".reference/speclist.txt", "speclist.txt"],
-    );
-    let sprot_dat_path = discover_reference_file(
-        explicit_sprot_dat,
-        output_dir,
-        &[
-            ".reference/uniprot_sprot.dat.gz",
-            "uniprot_sprot.dat.gz",
-            ".reference/uniprot_sprot.dat",
-            "uniprot_sprot.dat",
-        ],
-    );
-    if speclist_path.is_some() || sprot_dat_path.is_some() {
+    if paths.speclist.is_some() || paths.uniprot_dat.is_some() {
         let ref_table = UniProtReferenceTable::load_from_paths(
-            speclist_path.as_deref(),
-            sprot_dat_path.as_deref(),
+            paths.speclist.as_deref(),
+            paths.uniprot_dat.as_deref(),
         )?;
         println!(
             "Loaded UniProt reference table: {} organism codes, {} Swiss-Prot entries",
@@ -175,15 +156,13 @@ fn auto_load_reference_table(
         set_global_uniprot_reference(Some(Arc::new(ref_table)));
         Ok(arts)
     } else {
+        set_global_uniprot_reference(None);
         Ok(Vec::new())
     }
 }
 
 fn refresh_sibling_tax_pvtax(output_path: &Path) {
-    let output_dir = output_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let output_dir = output_parent_dir(output_path);
     let tax_path = output_dir.join("tax.pvtax");
     if !tax_path.is_file() {
         return;
@@ -201,38 +180,41 @@ pub(crate) fn cmd_ingest(
 ) -> anyhow::Result<()> {
     pvault_storage::spool::set_evict_consumed_source_files(args.evict_source);
     let (input_paths, output_path) = resolve_ingest_paths(args)?;
-    let source = IngestSource::resolve_multi(
-        &input_paths,
-        args.format.into(),
-        args.clusters_tsv.as_deref(),
-        args.ffindex.as_deref(),
-    )?;
+    let preset_opt = args
+        .provenance
+        .source_preset
+        .as_deref()
+        .and_then(ProvenancePreset::parse_cli);
+    let preflight = run_seq_ingest_preflight(&SeqIngestPreflightCtx {
+        raw_inputs: &input_paths,
+        format: args.format.into(),
+        clusters_tsv: args.clusters_tsv.as_deref(),
+        ffindex: args.ffindex.as_deref(),
+        output_path: &output_path,
+        explicit_p3d,
+        preset: preset_opt,
+        reference_policy: build_reference_join_policy(&args.reference, preset_opt),
+        headroom_policy: if args.evict_source {
+            DiskHeadroomPolicy::EvictSource
+        } else {
+            DiskHeadroomPolicy::RetainSource
+        },
+    })?;
     let fallback_name = output_path
         .file_name()
         .or_else(|| input_paths.first().and_then(|p| p.file_name()))
         .and_then(|s| s.to_str())
         .unwrap_or("vault.pvault");
     let mut prov = build_provenance_from_cli(&args.provenance, fallback_name)?;
-    let spool_dir = output_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-
-    if args.no_reference_join {
-        set_global_uniprot_reference(None);
-    } else {
-        prov.reference_artifacts = auto_load_reference_table(
-            args.speclist.as_deref(),
-            args.uniprot_dat.as_deref(),
-            spool_dir,
-        )?;
-    }
+    let spool_dir = output_parent_dir(&output_path);
+    prov.reference_artifacts = load_validated_reference_table(&preflight.reference_paths)?;
 
     let t0 = Instant::now();
     let mut writer = VaultWriter::new(TopologyMode::Monolithic)
         .with_header_codec(args.header_codec.into())
         .with_spool_dir(spool_dir);
-    let (count, lineage) = ingest_from_source_into_writer_with_lineage(&source, &mut writer)?;
+    let (count, lineage) =
+        ingest_from_source_into_writer_with_lineage(&preflight.source, &mut writer)?;
     let total_seqs = writer.total_ingested_seqs();
     let total_residues = writer.total_ingested_residues();
     prov.topology = Some(lineage);
@@ -357,6 +339,19 @@ fn refresh_sibling_p3d_join_sidecars(p3d_output_path: &std::path::Path) {
 }
 
 pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyhow::Result<()> {
+    let preset_opt = args
+        .provenance
+        .source_preset
+        .as_deref()
+        .and_then(ProvenancePreset::parse_cli);
+    let ref_paths = run_structure_ingest_preflight(&StructureIngestPreflightCtx {
+        raw_inputs: &args.input,
+        output_path: &args.output,
+        sifts_uniprot: args.sifts.as_deref(),
+        sifts_taxonomy: args.sifts_taxonomy.as_deref(),
+        preset: preset_opt,
+        reference_policy: build_reference_join_policy(&args.reference, None),
+    })?;
     let has_explicit_prov = args.provenance.source_preset.is_some()
         || args.provenance.release.is_some()
         || args.provenance.source_url.is_some()
@@ -391,12 +386,7 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
         error_policy: P3dIngestErrorPolicy::SkipMalformedEntries,
         ..P3dIngestOptions::default()
     };
-    let out_dir = args
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let _ = auto_load_reference_table(None, None, out_dir)?;
+    let _ = load_validated_reference_table(&ref_paths)?;
     let t0 = Instant::now();
     let stats = ingest_3d_paths(&args.input, &args.output, &options)?;
     refresh_sibling_p3d_join_sidecars(&args.output);
@@ -449,12 +439,14 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
 }
 
 pub(crate) fn cmd_merge_3d(args: &Merge3dArgs, compute_threads: usize) -> anyhow::Result<()> {
-    let out_dir = args
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let _ = auto_load_reference_table(None, None, out_dir)?;
+    let ref_paths = run_merge_3d_preflight(&Merge3dPreflightCtx {
+        input_vaults: &args.input,
+        output_path: &args.output,
+        sifts_uniprot: args.sifts.as_deref(),
+        sifts_taxonomy: args.sifts_taxonomy.as_deref(),
+        reference_policy: build_reference_join_policy(&args.reference, None),
+    })?;
+    let _ = load_validated_reference_table(&ref_paths)?;
     let t0 = Instant::now();
     let options = P3dIngestOptions {
         exclude_source: args
