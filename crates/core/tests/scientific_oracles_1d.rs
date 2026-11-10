@@ -261,6 +261,21 @@ fn blast_11_1_gap_penalty_and_four_terminus_free_overhangs() {
         staggered_aln.score, exact_score,
         "staggered N/C overhangs on query and target must be free"
     );
+
+    // Purely negative interior (WWWWW vs GGGGG, BLOSUM62(W, G) = -2) must not bypass the interior
+    // via corner free overhangs (aligned_cols >= 1) while flooring the returned score at 0.
+    let neg_q = parse_seq(b"WWWWW");
+    let neg_t = parse_seq(b"GGGGG");
+    let neg_aln =
+        align_query_to_centroid_with_seq_options(&neg_q, &neg_t, exact_opts, &mut scratch).unwrap();
+    assert_eq!(
+        neg_aln.score, 0,
+        "purely negative overlap score must floor at 0"
+    );
+    assert!(
+        neg_aln.cov_query > 0 && neg_aln.cov_target > 0,
+        "corner anti-bypass guards must require at least one aligned residue pair"
+    );
 }
 
 /// Golden Oracle `1D-12`, `1D-13`, `1D-14`: Entropy-weighted & PSSM score rescaling,

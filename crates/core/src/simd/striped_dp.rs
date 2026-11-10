@@ -1043,6 +1043,9 @@ pub fn score_uniform_i16_matrix_scalar(
     }
     let free_query_overhang = true;
     let free_target_overhang = true;
+    if free_target_overhang {
+        h_row[centroid_len] = NEG_INF_I16;
+    }
     let (f_open_last, f_ext_last) = if free_query_overhang {
         (0i16, 0i16)
     } else {
@@ -1068,7 +1071,7 @@ pub fn score_uniform_i16_matrix_scalar(
 
         let mut prev_h_diag = h_row[0];
         h_row[0] = if free_query_overhang {
-            0
+            if is_last_q { NEG_INF_I16 } else { 0 }
         } else {
             i16::try_from(q_idx + 1)
                 .unwrap_or(i16::MAX)
@@ -1119,7 +1122,7 @@ pub fn score_uniform_i16_matrix_scalar(
         h_row[centroid_len] = select_max_i16(v_curr, e_curr);
     }
 
-    i32::from(h_row[centroid_len])
+    i32::from(h_row[centroid_len]).max(0)
 }
 
 /// Evaluates the full `rows.len() x centroid.len()` 16-bit `i16` score-only uniform-gap Gotoh
@@ -1413,7 +1416,7 @@ impl Avx2UniformDpCtx<'_> {
     unsafe fn step_single_row(
         &self,
         row: &PrecomputedSimdRowI16,
-        q_idx: usize,
+        h0: i16,
         e_open: i16,
         e_ext: i16,
         h_ptr: *mut i16,
@@ -1423,7 +1426,6 @@ impl Avx2UniformDpCtx<'_> {
             __m256i, _mm256_loadu_si256, _mm256_set1_epi16, _mm256_storeu_si256,
         };
 
-        const GAP_EXT_I16: i16 = -1;
         let num_blocks = self.c_chunks.len();
 
         // SAFETY: `h_ptr` and `f_ptr` have `centroid_len + 17` elements (`num_blocks * 16 + 1`).
@@ -1432,13 +1434,6 @@ impl Avx2UniformDpCtx<'_> {
             let r_tail =
                 r.with_tail_f_mask(self.v_f_open_last, self.v_f_ext_last, self.v_last_mask);
             let prev_h_diag = *h_ptr;
-            let h0 = if self.free_query_overhang {
-                0i16
-            } else {
-                i16::try_from(q_idx + 1)
-                    .unwrap_or(i16::MAX)
-                    .saturating_mul(GAP_EXT_I16)
-            };
             *h_ptr = h0;
             *f_ptr = NEG_INF_I16;
 
@@ -1514,6 +1509,9 @@ unsafe fn score_uniform_i16_matrix_avx2(
     let centroid_len = centroid.len();
     let free_query_overhang = true;
     let free_target_overhang = true;
+    if free_target_overhang {
+        h_row[centroid_len] = NEG_INF_I16;
+    }
 
     let num_blocks = centroid_len.div_ceil(16);
     let full_blocks = centroid_len / 16;
@@ -1566,6 +1564,13 @@ unsafe fn score_uniform_i16_matrix_avx2(
         while q_idx < query_len {
             let row = &rows[q_idx];
             let is_last_q = q_idx + 1 == query_len;
+            let h0 = if free_query_overhang {
+                if is_last_q { NEG_INF_I16 } else { 0i16 }
+            } else {
+                i16::try_from(q_idx + 1)
+                    .unwrap_or(i16::MAX)
+                    .saturating_mul(GAP_EXT_I16)
+            };
             let (e_open, e_ext) = if is_last_q {
                 if free_target_overhang {
                     (0i16, 0i16)
@@ -1578,12 +1583,12 @@ unsafe fn score_uniform_i16_matrix_avx2(
                 (row.gap_open, row.gap_ext)
             };
 
-            ctx.step_single_row(row, q_idx, e_open, e_ext, h_ptr, f_ptr);
+            ctx.step_single_row(row, h0, e_open, e_ext, h_ptr, f_ptr);
             q_idx += 1;
         }
     }
 
-    i32::from(h_row[centroid_len])
+    i32::from(h_row[centroid_len]).max(0)
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1606,7 +1611,7 @@ impl WasmUniformDpCtx<'_> {
     unsafe fn step_row(
         &self,
         row: &PrecomputedSimdRowI16,
-        q_idx: usize,
+        h0: i16,
         e_open: i16,
         e_ext: i16,
         h_ptr: *mut i16,
@@ -1618,7 +1623,6 @@ impl WasmUniformDpCtx<'_> {
             v128_or, v128_store,
         };
 
-        const GAP_EXT_I16: i16 = -1;
         let num_blocks = self.c_chunks.len();
 
         // SAFETY: `h_ptr` and `f_ptr` have `centroid_len + 17` elements.
@@ -1637,13 +1641,6 @@ impl WasmUniformDpCtx<'_> {
             let v_4e_ext = i16x8_splat(e_ext.saturating_mul(4));
 
             let mut prev_h_diag = *h_ptr;
-            let h0 = if self.free_query_overhang {
-                0i16
-            } else {
-                i16::try_from(q_idx + 1)
-                    .unwrap_or(i16::MAX)
-                    .saturating_mul(GAP_EXT_I16)
-            };
             *h_ptr = h0;
             *f_ptr = NEG_INF_I16;
 
@@ -1735,6 +1732,9 @@ unsafe fn score_uniform_i16_matrix_wasm_simd128(
     let centroid_len = centroid.len();
     let free_query_overhang = true;
     let free_target_overhang = true;
+    if free_target_overhang {
+        h_row[centroid_len] = NEG_INF_I16;
+    }
 
     let num_blocks = centroid_len.div_ceil(8);
     let full_blocks = centroid_len / 8;
@@ -1780,6 +1780,13 @@ unsafe fn score_uniform_i16_matrix_wasm_simd128(
 
         for (q_idx, row) in rows.iter().enumerate() {
             let is_last_q = q_idx + 1 == query_len;
+            let h0 = if free_query_overhang {
+                if is_last_q { NEG_INF_I16 } else { 0i16 }
+            } else {
+                i16::try_from(q_idx + 1)
+                    .unwrap_or(i16::MAX)
+                    .saturating_mul(GAP_EXT_I16)
+            };
             let (e_open, e_ext) = if is_last_q {
                 if free_target_overhang {
                     (0i16, 0i16)
@@ -1792,11 +1799,11 @@ unsafe fn score_uniform_i16_matrix_wasm_simd128(
                 (row.gap_open, row.gap_ext)
             };
 
-            ctx.step_row(row, q_idx, e_open, e_ext, h_ptr, f_ptr);
+            ctx.step_row(row, h0, e_open, e_ext, h_ptr, f_ptr);
         }
     }
 
-    i32::from(h_row[centroid_len])
+    i32::from(h_row[centroid_len]).max(0)
 }
 
 /// 32-byte aligned 16-lane `i16` SIMD vector (`1 x __m256i` on `AVX2`, `2 x v128` on `wasm32 simd128`)
@@ -1935,7 +1942,7 @@ impl StripedPssmProfileI16 {
 
         let mut sub_vecs = vec![SimdVecI16::ZERO; Residue::COUNT * num_segs].into_boxed_slice();
         let mut h_init_penalized = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
-        let h_init_free_query = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
+        let mut h_init_free_query = vec![SimdVecI16::NEG_INF; num_segs].into_boxed_slice();
         let mut e_open_free_query = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
         let mut e_ext_free_query = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
         let mut e_open_free_target = vec![SimdVecI16::ZERO; num_segs].into_boxed_slice();
@@ -1960,6 +1967,11 @@ impl StripedPssmProfileI16 {
                     }
                     valid_q_mask[seg].0[k] = -1i16;
                     h_init_penalized[seg].0[k] = -i16::try_from(q + 1).unwrap_or(i16::MAX);
+                    h_init_free_query[seg].0[k] = if q + 1 == query_len {
+                        NEG_INF_I16
+                    } else {
+                        0i16
+                    };
                     let (go, ge) = col_gaps[q];
                     let go_first = go.saturating_add(ge);
                     if q + 1 == query_len {
@@ -2057,7 +2069,7 @@ pub fn score_striped_pssm_i16_scalar(profile: &StripedPssmProfileI16, centroid: 
     for (c_idx, &c_res) in centroid.iter().enumerate() {
         let is_last_col = c_idx + 1 == centroid_len;
         let h_0_curr = if free_target_overhang {
-            0i16
+            if is_last_col { NEG_INF_I16 } else { 0i16 }
         } else {
             -i16::try_from(c_idx + 1).unwrap_or(i16::MAX)
         };
@@ -2079,7 +2091,7 @@ pub fn score_striped_pssm_i16_scalar(profile: &StripedPssmProfileI16, centroid: 
                 v_max_w = v_max_w.max(w_curr);
                 v_diag = h_prev;
             }
-            return i32::from(select_max_i16(v_max_w.horizontal_max(), h_0_curr));
+            return i32::from(select_max_i16(v_max_w.horizontal_max(), h_0_curr)).max(0);
         }
 
         let (nf_open, nf_ext, col_first_f_open) = if is_last_col {
@@ -2134,7 +2146,7 @@ pub fn score_striped_pssm_i16_scalar(profile: &StripedPssmProfileI16, centroid: 
         }
     }
 
-    i32::from(v_h[profile.last_q_seg].0[profile.last_q_lane])
+    i32::from(v_h[profile.last_q_seg].0[profile.last_q_lane]).max(0)
 }
 
 /// Evaluates the column-outer vertical Farrar striped 16-bit `i16` PSSM Gotoh DP recurrence
@@ -2323,7 +2335,7 @@ unsafe fn score_striped_pssm_i16_avx2(
         for (c_idx, &c_res) in centroid.iter().enumerate() {
             let is_last_col = c_idx + 1 == centroid_len;
             let h_0_curr = if free_target_overhang {
-                0i16
+                if is_last_col { NEG_INF_I16 } else { 0i16 }
             } else {
                 -i16::try_from(c_idx + 1).unwrap_or(i16::MAX)
             };
@@ -2351,7 +2363,8 @@ unsafe fn score_striped_pssm_i16_avx2(
                     v_max_w = _mm256_max_epi16(v_max_w, w_valid);
                     v_diag = h_prev;
                 }
-                return i32::from(select_max_i16(horizontal_max_i16_avx2(v_max_w), h_0_curr));
+                return i32::from(select_max_i16(horizontal_max_i16_avx2(v_max_w), h_0_curr))
+                    .max(0);
             }
 
             let (nf_open, nf_ext, col_first_f_open) = if is_last_col {
@@ -2390,7 +2403,7 @@ unsafe fn score_striped_pssm_i16_avx2(
             core::ptr::from_mut(&mut last_seg).cast::<__m256i>(),
             v_h[profile.last_q_seg],
         );
-        i32::from(last_seg.0[profile.last_q_lane])
+        i32::from(last_seg.0[profile.last_q_lane]).max(0)
     }
 }
 
@@ -2585,7 +2598,7 @@ unsafe fn score_striped_pssm_i16_wasm_simd128(
         for (c_idx, &c_res) in centroid.iter().enumerate() {
             let is_last_col = c_idx + 1 == centroid_len;
             let h_0_curr = if free_target_overhang {
-                0i16
+                if is_last_col { NEG_INF_I16 } else { 0i16 }
             } else {
                 -i16::try_from(c_idx + 1).unwrap_or(i16::MAX)
             };
@@ -2607,7 +2620,7 @@ unsafe fn score_striped_pssm_i16_wasm_simd128(
                     v_max_w = v_max_w.max(w_curr);
                     v_diag = h_prev;
                 }
-                return i32::from(select_max_i16(v_max_w.horizontal_max(), h_0_curr));
+                return i32::from(select_max_i16(v_max_w.horizontal_max(), h_0_curr)).max(0);
             }
 
             let (nf_open, nf_ext, col_first_f_open) = if is_last_col {
@@ -2643,7 +2656,7 @@ unsafe fn score_striped_pssm_i16_wasm_simd128(
 
         let mut last_seg = SimdVecI16::ZERO;
         v_h[profile.last_q_seg].store(&mut last_seg);
-        i32::from(last_seg.0[profile.last_q_lane])
+        i32::from(last_seg.0[profile.last_q_lane]).max(0)
     }
 }
 

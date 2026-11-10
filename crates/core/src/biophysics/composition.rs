@@ -369,8 +369,10 @@ impl AaComposition {
         self.net_charge_ph74_with_total_and_termini(total_len, true, true)
     }
 
+    /// Computes net charge $Z(\text{pH } 7.4)$ given an explicit `total_len` and optional free termini.
     #[inline]
-    pub(super) fn net_charge_ph74_with_total_and_termini(
+    #[must_use]
+    pub fn net_charge_ph74_with_total_and_termini(
         &self,
         total_len: u32,
         include_n_term: bool,

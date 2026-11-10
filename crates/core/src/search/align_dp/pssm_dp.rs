@@ -913,7 +913,7 @@ fn score_pass1_pssm_with_options(
         let prev_h_diag = h_row[0];
 
         h_row[0] = if overhang.free_query_overhang() {
-            0
+            if is_last_q { NEG_INF } else { 0 }
         } else {
             i32::try_from(q_idx + 1).unwrap_or(i32::MAX) * GAP_EXTEND
         };
@@ -939,7 +939,7 @@ fn score_pass1_pssm_with_options(
         }
     }
 
-    h_row[centroid_len]
+    h_row[centroid_len].max(0)
 }
 
 #[inline]
@@ -979,7 +979,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
         let col_gap = pssm.col_gap_penalty(q_idx - 1);
         let prev_h_diag = h_row[0];
         h_row[0] = if overhang.free_query_overhang() {
-            0
+            if is_last_q { NEG_INF } else { 0 }
         } else {
             i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
         };

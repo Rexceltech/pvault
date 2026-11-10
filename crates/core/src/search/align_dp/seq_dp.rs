@@ -266,7 +266,7 @@ fn score_pass1_seq_with_options(
         let prev_h_diag = h_row[0];
 
         h_row[0] = if overhang.free_query_overhang() {
-            0
+            if is_last_q { NEG_INF } else { 0 }
         } else {
             i32::try_from(q_idx + 1).unwrap_or(i32::MAX) * GAP_EXTEND
         };
@@ -292,7 +292,7 @@ fn score_pass1_seq_with_options(
         }
     }
 
-    h_row[centroid_len]
+    h_row[centroid_len].max(0)
 }
 
 #[inline]
@@ -328,7 +328,7 @@ fn score_and_stats_pass1_with_options(
 
         // Advancing along column 0 is a pure Delete on Q (matches = 0, aligned_cols = 0)
         if overhang.free_query_overhang() {
-            h_packed[0] = 0;
+            h_packed[0] = if is_last_q { NEG_INF_PACKED } else { 0 };
         } else {
             let q_row_i32 = i32::try_from(q_idx + 1).unwrap_or(i32::MAX);
             h_packed[0] = pack_dp_score_only(q_row_i32 * GAP_EXTEND);
@@ -392,7 +392,7 @@ fn align_with_trace_into_scratch_with_options(
         let scores_q = &BLOSUM62_SCORES[query[q_idx - 1].as_usize()];
         let prev_h_diag = h_row[0];
         h_row[0] = if overhang.free_query_overhang() {
-            0
+            if is_last_q { NEG_INF } else { 0 }
         } else {
             i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
         };

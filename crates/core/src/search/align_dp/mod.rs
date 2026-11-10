@@ -10,7 +10,8 @@ pub use seq_dp::*;
 
 use crate::delta::{AlignedCol, extract_delta};
 use crate::simd::{
-    ScoreOnlySimdRowParams, ScoreOnlySimdRowState, select_max_i32, step_score_only_row_uniform_simd,
+    NEG_INF_I16, ScoreOnlySimdRowParams, ScoreOnlySimdRowState, select_max_i32,
+    step_score_only_row_uniform_simd,
 };
 use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta, State3Di};
 use core::fmt::Write as _;
@@ -1079,7 +1080,8 @@ pub(super) fn init_score_only_first_row(
     overhang: OverhangMode,
 ) {
     if overhang.free_target_overhang() {
-        h_row[..=centroid_len].fill(0);
+        h_row[..centroid_len].fill(0);
+        h_row[centroid_len] = NEG_INF;
         return;
     }
     h_row[0] = 0;
@@ -1100,7 +1102,8 @@ pub(super) fn init_score_only_first_row_i16(
     overhang: OverhangMode,
 ) {
     if overhang.free_target_overhang() {
-        h_row[..=centroid_len].fill(0);
+        h_row[..centroid_len].fill(0);
+        h_row[centroid_len] = NEG_INF_I16;
         return;
     }
     h_row[0] = 0;
@@ -1121,7 +1124,8 @@ pub(super) fn init_pass1_first_row(
     overhang: OverhangMode,
 ) {
     if overhang.free_target_overhang() {
-        h_packed[..=centroid_len].fill(0);
+        h_packed[..centroid_len].fill(0);
+        h_packed[centroid_len] = NEG_INF_PACKED;
         return;
     }
     h_packed[0] = 0;
@@ -1148,7 +1152,7 @@ pub(super) fn init_trace_first_row(
     for c_idx in 1..=centroid_len {
         let c_i32 = i32::try_from(c_idx).unwrap_or(i32::MAX);
         h_row[c_idx] = if overhang.free_target_overhang() {
-            0
+            if c_idx == centroid_len { NEG_INF } else { 0 }
         } else if overhang.free_query_overhang() {
             GAP_OPEN + (c_i32 - 1) * GAP_EXTEND
         } else {
