@@ -230,6 +230,31 @@ fn push_or_merge_tm_topology_span(
     });
 }
 
+/// Maximum 19-aa Kyte-Doolittle sum in tenths (`2.20 * 190 == 418`) where interior charged-pair
+/// rejection applies (`INV-WAVE5-TM-CHARGED-GUARD-1`). Genuine multi-leucine transmembrane helices
+/// with mean hydropathy `>= 2.20` always pass.
+const KD_TM_CHARGED_GUARD_CEILING_TENTHS: i32 = 418;
+
+#[inline]
+fn is_globular_charged_beta_strand_window(window: &[Residue], kd_sum_tenths: i32) -> bool {
+    if kd_sum_tenths >= KD_TM_CHARGED_GUARD_CEILING_TENTHS
+        || window.len() < KYTE_DOOLITTLE_TM_WINDOW
+    {
+        return false;
+    }
+    let interior = &window[1..KYTE_DOOLITTLE_TM_WINDOW - 1];
+    let mut interior_charged = 0u8;
+    for &r in interior {
+        if matches!(r, Residue::D | Residue::E | Residue::K | Residue::R) {
+            interior_charged += 1;
+            if interior_charged >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -246,10 +271,13 @@ pub(super) fn append_tm_topology_spans(
         return;
     }
     let mut kd_sum = 0i32;
-    for &r in &residues[mature_start..mature_start + KYTE_DOOLITTLE_TM_WINDOW] {
+    let first_win = &residues[mature_start..mature_start + KYTE_DOOLITTLE_TM_WINDOW];
+    for &r in first_win {
         kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(r.as_u8() & 0x1F)]);
     }
-    if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
+    if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS
+        && !is_globular_charged_beta_strand_window(first_win, kd_sum)
+    {
         push_or_merge_tm_topology_span(
             spans,
             ResidueSpan1Based::new(
@@ -260,14 +288,17 @@ pub(super) fn append_tm_topology_spans(
         );
     }
     for i in (mature_start + KYTE_DOOLITTLE_TM_WINDOW)..seq_len {
+        let win_start = i + 1 - KYTE_DOOLITTLE_TM_WINDOW;
         let out_r = residues[i - KYTE_DOOLITTLE_TM_WINDOW];
         let in_r = residues[i];
         kd_sum += i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(in_r.as_u8() & 0x1F)])
             - i32::from(KYTE_DOOLITTLE_TENTHS_32[usize::from(out_r.as_u8() & 0x1F)]);
-        if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS {
+        if kd_sum >= KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS
+            && !is_globular_charged_beta_strand_window(&residues[win_start..=i], kd_sum)
+        {
             push_or_merge_tm_topology_span(
                 spans,
-                ResidueSpan1Based::new((i + 2 - KYTE_DOOLITTLE_TM_WINDOW) as u16, (i + 1) as u16),
+                ResidueSpan1Based::new((win_start + 1) as u16, (i + 1) as u16),
                 ((kd_sum as f32) / 190.0 * 100.0).round() / 100.0,
             );
         }

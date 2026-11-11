@@ -1282,8 +1282,8 @@ impl<S: VaultStorage> VaultService<S> {
             {
                 return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
             }
-            if idx == 0 {
-                for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(4) {
+            if idx < 4 {
+                for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(8) {
                     if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
                         && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
                         && let Some(s3di) = adapt_seed(p3d_entry.chain_id)
@@ -1339,8 +1339,8 @@ impl<S: VaultStorage> VaultService<S> {
             if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id) {
                 buf.extend(core::iter::once(p3d_entry.chain_id));
             }
-            if idx == 0 {
-                for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(16) {
+            if idx < 4 {
+                for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(32) {
                     if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
                         && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
                     {
@@ -1507,20 +1507,27 @@ fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32 {
 pub(super) fn boost_shared_quaternary_template_hits(
     per_chain_hits: &mut [Vec<P3dStructuralSearchHitDto>],
 ) {
-    let mut stem_chain_mask: std::collections::HashMap<String, u64> =
+    let mut stem_chain_mask: std::collections::HashMap<String, (u64, HashSet<String>)> =
         std::collections::HashMap::new();
     for (chain_idx, hits) in per_chain_hits.iter().enumerate() {
         let bit = 1u64 << (chain_idx.min(63));
         for hit in hits {
-            let stem = normalize_colabfold_template_id(hit_raw_accession_source(hit), hit.chain_id);
+            let (stem, pdb_chain) =
+                split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
             if stem.len() == 4 {
-                *stem_chain_mask.entry(stem).or_insert(0) |= bit;
+                let entry = stem_chain_mask
+                    .entry(stem)
+                    .or_insert_with(|| (0, HashSet::new()));
+                entry.0 |= bit;
+                entry.1.insert(pdb_chain);
             }
         }
     }
     let shared_stems: HashSet<String> = stem_chain_mask
         .into_iter()
-        .filter_map(|(stem, mask)| (mask.count_ones() >= 2).then_some(stem))
+        .filter_map(|(stem, (mask, chains))| {
+            (mask.count_ones() >= 2 && chains.len() >= 2).then_some(stem)
+        })
         .collect();
     if shared_stems.is_empty() {
         return;

@@ -19,7 +19,8 @@ mod sap_electrostatics;
 mod tests;
 
 pub use self::cys_metal::{
-    detect_3d_metal_and_disulfide_anchor_spans, has_3d_third_metal_ligand_near_hx3h,
+    detect_3d_metal_and_disulfide_anchor_spans, find_3d_third_metal_ligand_near_hx3h,
+    has_3d_third_metal_ligand_near_hx3h,
 };
 pub use self::dto::{
     CysRedoxState, DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A,

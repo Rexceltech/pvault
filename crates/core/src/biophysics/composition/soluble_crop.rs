@@ -167,14 +167,7 @@ impl SolubleCoreCropDto {
                     dipole_mask[start_idx..dipole_end].fill(true);
                 }
                 TopologySpanKind::LowComplexityIdr => {
-                    if span
-                        .end_pos
-                        .saturating_sub(span.start_pos)
-                        .saturating_add(1)
-                        >= 25
-                    {
-                        dipole_mask[start_idx..end_idx].fill(true);
-                    }
+                    dipole_mask[start_idx..end_idx].fill(true);
                 }
                 TopologySpanKind::CoiledCoil => {}
             }

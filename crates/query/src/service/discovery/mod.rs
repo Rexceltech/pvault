@@ -606,12 +606,17 @@ impl<S: VaultStorage> VaultService<S> {
         let clade = self
             .reader
             .compute_filtered_column_profile(cluster_id, filtered_seqs)?;
+        let candidate_top_k = if precomputed_3d.is_some() {
+            top_k.saturating_mul(8).max(64)
+        } else {
+            top_k
+        };
         let mut hoisted = self.reader.build_hoisted_epistasis_table_with_dims(
             cluster_id,
             &clade,
             filtered_seqs,
             max_active_cols,
-            top_k,
+            candidate_top_k,
         )?;
         if let Some(p3d_ctx) = precomputed_3d
             && let Some(ca_coords) =
@@ -623,11 +628,55 @@ impl<S: VaultStorage> VaultService<S> {
                 DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
             );
             if !contacts.neighbors.is_empty() {
+                hoisted.epistasis_report.top_couplings.retain(|c| {
+                    c.distance_angstroms
+                        .is_some_and(|d| d <= DEFAULT_EPISTASIS_CONTACT_CUTOFF_A)
+                });
                 hoisted.gating_mode = EpistasisGatingMode::Contact3dGated;
                 hoisted.contacts_3d = Some(contacts);
             }
         }
+        hoisted.epistasis_report.top_couplings.truncate(top_k);
         Ok((clade, hoisted))
+    }
+
+    pub(crate) fn load_p3d_chain_as_precomputed(
+        &self,
+        p3d_cid: pvault_core::types::P3dChainId,
+    ) -> Option<PrecomputedCluster3d> {
+        let p3d = self.structure_vault.as_ref()?;
+        let chain = p3d.load_chain(p3d_cid).ok()?;
+        let atoms0 = chain
+            .ensemble
+            .state0
+            .reconstruct_full(&chain.residues)
+            .ok()?;
+        let resolved_3d = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+            source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: p3d_cid,
+            },
+            structure_source: Some(chain.source),
+            license: Some(chain.license),
+            chain_residues: chain.residues.clone(),
+            ensemble: chain.ensemble,
+            states_3di: Some(chain.states_3di),
+            span: Some(chain.span),
+            full_chain_len: Some(chain.full_chain_len),
+            mean_plddt: chain.mean_plddt,
+            mean_b_factor: chain.mean_b_factor,
+            resolution_angstroms: chain
+                .resolution
+                .map(pvault_core::types::ExperimentalResolution::angstroms),
+            primary_accession: Some(chain.accession),
+            secondary_accession: chain.secondary_accession,
+            bound_cofactors: chain.bound_cofactors,
+            cofactor_contact_positions: chain.cofactor_contact_positions,
+        };
+        Some(PrecomputedCluster3d {
+            rep_residues: chain.residues,
+            resolved_3d,
+            atoms0,
+        })
     }
 
     pub(crate) fn resolve_chain_precomputed_3d(
@@ -655,35 +704,9 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
             if let Some(&p3d_cid) = candidate_cids.first()
-                && let Ok(chain) = p3d.load_chain(p3d_cid)
-                && let Ok(atoms0) = chain.ensemble.state0.reconstruct_full(&chain.residues)
+                && let Some(loaded) = self.load_p3d_chain_as_precomputed(p3d_cid)
             {
-                let resolved_3d = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
-                    source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
-                        chain_id: p3d_cid,
-                    },
-                    structure_source: Some(chain.source),
-                    license: Some(chain.license),
-                    chain_residues: chain.residues.clone(),
-                    ensemble: chain.ensemble,
-                    states_3di: Some(chain.states_3di),
-                    span: Some(chain.span),
-                    full_chain_len: Some(chain.full_chain_len),
-                    mean_plddt: chain.mean_plddt,
-                    mean_b_factor: chain.mean_b_factor,
-                    resolution_angstroms: chain
-                        .resolution
-                        .map(pvault_core::types::ExperimentalResolution::angstroms),
-                    primary_accession: Some(chain.accession),
-                    secondary_accession: chain.secondary_accession,
-                    bound_cofactors: chain.bound_cofactors,
-                    cofactor_contact_positions: chain.cofactor_contact_positions,
-                };
-                return Some(PrecomputedCluster3d {
-                    rep_residues: chain.residues,
-                    resolved_3d,
-                    atoms0,
-                });
+                return Some(loaded);
             }
         }
         target_cid.and_then(|cid| self.resolve_precomputed_cluster_3d(cid))

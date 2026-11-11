@@ -162,24 +162,33 @@ pub(super) fn append_chain_linker_diagnostics(
                 action_payload: None,
             });
         } else if let Some(ref prot) = lnk.protease_liability {
+            let is_natural = lnk.linker_class == "natural_interdomain";
+            let (sev, rem) = if is_natural {
+                (
+                    ConstructDiagnosticSeverity::Info,
+                    "Add protease inhibitors during lysis if limited proteolysis is observed at this natural inter-domain linker.",
+                )
+            } else {
+                (
+                    ConstructDiagnosticSeverity::Warning,
+                    "Replace dibasic/protease-sensitive synthetic linker motif with a neutral (GGGGS)n or (EAAAK)n spacer.",
+                )
+            };
             out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
+                severity: sev,
                 category: ConstructDiagnosticCategory::CleavageAndTermini,
                 chain_index: Some(chain.chain_index),
                 chain_header: Some(chain.header.clone()),
                 span_1based: Some([lnk.start_1based, lnk.end_1based]),
                 code: "INTER_DOMAIN_LINKER_LIABILITY".to_owned(),
                 message: format!(
-                    "Inter-domain linker '{}' ({}..={}, class: {}) carries protease liability ({prot}).",
+                    "Inter-domain linker '{}' ({}..={}, class: {}) carries protease motif ({prot}).",
                     lnk.sequence,
                     lnk.start_1based,
                     lnk.end_1based,
                     lnk.linker_class,
                 ),
-                remediation: Some(
-                    "Replace dibasic/protease-sensitive linker motif with a neutral (GGGGS)n or (EAAAK)n spacer."
-                        .to_owned(),
-                ),
+                remediation: Some(rem.to_owned()),
                 action_kind: None,
                 action_payload: None,
             });
@@ -236,8 +245,35 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
     let degron_risk =
         nd.ecoli_direct.tier.is_destabilizing() || nd.eukaryotic_direct.tier.is_destabilizing();
     if degron_risk {
+        let conditional_met1_cytosolic = intent == ConstructCompartmentIntent::Cytosolic
+            && cp.detected_tags.is_empty()
+            && nd.first_residue == 'M'
+            && !nd.ecoli_direct.tier.is_destabilizing();
+        let (sev, msg) = if conditional_met1_cytosolic {
+            (
+                ConstructDiagnosticSeverity::Info,
+                format!(
+                    "Retained native Met1 ('{}{}') is stable in E. coli ({}) but exposes a conditional N-degron in eukaryotic cytosol ({}) or after flush Ulp1/SUMO cleavage.",
+                    nd.first_residue,
+                    nd.penultimate_residue,
+                    nd.ecoli_direct.estimated_half_life,
+                    nd.eukaryotic_direct.estimated_half_life,
+                ),
+            )
+        } else {
+            (
+                ConstructDiagnosticSeverity::Warning,
+                format!(
+                    "Exposed N-terminus ('{}{}') triggers N-degron proteolysis (E. coli t1/2: {}, Eukaryotic t1/2: {}).",
+                    nd.first_residue,
+                    nd.penultimate_residue,
+                    nd.ecoli_direct.estimated_half_life,
+                    nd.eukaryotic_direct.estimated_half_life,
+                ),
+            )
+        };
         out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
+            severity: sev,
             category: ConstructDiagnosticCategory::CleavageAndTermini,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
@@ -248,13 +284,7 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
                     .min(cp.mature_end_1based),
             ]),
             code: "N_DEGRON_HALF_LIFE_RISK".to_owned(),
-            message: format!(
-                "Exposed N-terminus ('{}{}') triggers N-degron proteolysis (E. coli t1/2: {}, Eukaryotic t1/2: {}).",
-                nd.first_residue,
-                nd.penultimate_residue,
-                nd.ecoli_direct.estimated_half_life,
-                nd.eukaryotic_direct.estimated_half_life,
-            ),
+            message: msg,
             remediation: Some(nd.recommendation.clone()),
             action_kind: None,
             action_payload: None,
@@ -332,6 +362,26 @@ fn append_chain_boundary_cap_diagnostic(
             message: format!(
                 "N/C-terminal boundaries ({}..={}) are cleanly loop-capped without hydrophobic overhang.",
                 cap.snapped_start_1based, cap.snapped_end_1based
+            ),
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        });
+    } else {
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Skipped,
+            category: ConstructDiagnosticCategory::CleavageAndTermini,
+            chain_index: Some(chain.chain_index),
+            chain_header: Some(chain.header.clone()),
+            span_1based: Some([
+                chain.soluble_core_crop.recommended_start_pos,
+                chain.soluble_core_crop.recommended_end_pos,
+            ]),
+            code: "TERMINAL_BOUNDARY_CAP_SKIPPED".to_owned(),
+            message: format!(
+                "Full-length terminal boundary cap check superseded by recommended soluble core crop ({}..={}).",
+                chain.soluble_core_crop.recommended_start_pos,
+                chain.soluble_core_crop.recommended_end_pos
             ),
             remediation: None,
             action_kind: None,
@@ -676,20 +726,20 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
         });
     }
 
-    if chain.gravy > 0.0 && intent != ConstructCompartmentIntent::Membrane {
+    if chain.gravy >= 0.10 && intent != ConstructCompartmentIntent::Membrane {
         out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
+            severity: ConstructDiagnosticSeverity::Info,
             category: ConstructDiagnosticCategory::TopologyAndIntent,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: None,
             code: "POSITIVE_GRAVY_HYDROPHOBIC".to_owned(),
             message: format!(
-                "Positive GRAVY ({:+.2}) indicates net hydrophobic sequence; elevated inclusion-body risk.",
+                "Elevated sequence GRAVY ({:+.2} >= +0.10) indicates moderately hydrophobic composition.",
                 chain.gravy
             ),
             remediation: Some(
-                "Use a solubility fusion tag (His6-SUMO / His6-MBP) or apply PROSS surface solubilization."
+                "Consider a solubility fusion tag (His6-SUMO / His6-MBP) if inclusion bodies occur."
                     .to_owned(),
             ),
             action_kind: None,
@@ -726,7 +776,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
             span_1based: None,
             code: "ISOELECTRIC_CRASH_PH74".to_owned(),
             message: format!(
-                "Isoelectric precipitation zone at pH 7.4: active pI = {:.2}, net charge Z(pH 7.4) = {:+.1} (|Z| < 2.0 risks aggregation during IMAC/lysis).",
+                "Isoelectric precipitation zone at pH 7.4: active pI = {:.2}, net charge Z(pH 7.4) = {:+.2} (|Z| < 2.00 risks aggregation during IMAC/lysis).",
                 buf.active_pi, buf.net_charge_ph74
             ),
             remediation: Some(format!(
@@ -808,33 +858,30 @@ fn append_chain_chemical_degradation_diagnostics(
                 )
             })
             .collect();
-        let (sev, code, target_pos) = if let Some(rapid) = rapid_site {
-            (
-                ConstructDiagnosticSeverity::Warning,
-                "DEAMIDATION_RAPID_HALF_LIFE_WARN",
-                rapid.pos_1based,
-            )
+        let total_sites = chain.chemical_liabilities.len();
+        let more_suffix = if total_sites > preview.len() {
+            format!(" (+{} more)", total_sites - preview.len())
         } else {
-            (
-                ConstructDiagnosticSeverity::Warning,
-                "COIL_CHEMICAL_DEGRADATION",
-                first.pos_1based,
-            )
+            String::new()
+        };
+        let (code, target_pos) = if let Some(rapid) = rapid_site {
+            ("DEAMIDATION_HOTSPOT_INFO", rapid.pos_1based)
+        } else {
+            ("COIL_CHEMICAL_DEGRADATION", first.pos_1based)
         };
         out.push(ConstructDiagnosticItemDto {
-            severity: sev,
+            severity: ConstructDiagnosticSeverity::Info,
             category: ConstructDiagnosticCategory::ChemicalLiability,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: Some([target_pos, target_pos.saturating_add(1)]),
             code: code.to_owned(),
             message: format!(
-                "{} coil/surface-exposed chemical degradation site(s) detected: {}.",
-                chain.chemical_liabilities.len(),
+                "{total_sites} coil/surface-exposed chemical degradation site(s) detected: {}{more_suffix}.",
                 preview.join(", ")
             ),
             remediation: Some(
-                "Consider conservative substitution (e.g., Asn->Gln or Asp->Glu) at rapid deamidation/isomerization loop hotspots."
+                "Formulate storage buffers at pH 6.0-6.8 (4 C / -80 C) or substitute Asn->Gln / Asp->Glu only if long-term 37 C shelf stability is required."
                     .to_owned(),
             ),
             action_kind: None,

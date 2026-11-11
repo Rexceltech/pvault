@@ -2,8 +2,8 @@
 
 use super::{
     ChainQuery, DEFAULT_MAX_CLUSTERS, MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_MSA_ROWS,
-    MAX_COLABFOLD_QUERY_RESIDUES, PairedMsaQuery, PairedOrthologRow, ParalogPairingStrategy,
-    SynthesizedPairedMsa,
+    MAX_COLABFOLD_QUERY_RESIDUES, MAX_PAIRING_CHAINS, PairedMsaQuery, PairedOrthologRow,
+    ParalogPairingStrategy, SynthesizedPairedMsa,
 };
 use crate::reader::export::VaultExportExt;
 use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
@@ -390,7 +390,7 @@ impl AmbiguousSpeciesCsr {
     fn push_species_tuples(
         &mut self,
         tax_id: TaxId,
-        tuples: &[([ChainTaxCandidate; MAX_COLABFOLD_CHAINS], u8)],
+        tuples: &[([ChainTaxCandidate; MAX_PAIRING_CHAINS], u8)],
     ) {
         if tuples.is_empty() {
             return;
@@ -821,7 +821,7 @@ pub(crate) fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
 ) -> MultimerPairingSummary {
     let num_chains = per_chain_inputs.len();
     let total_chains = u8::try_from(num_chains).unwrap_or(u8::MAX);
-    if !(2..=MAX_COLABFOLD_CHAINS).contains(&num_chains) {
+    if !(2..=MAX_PAIRING_CHAINS).contains(&num_chains) {
         return MultimerPairingSummary {
             total_chains,
             ..MultimerPairingSummary::default()
@@ -904,9 +904,9 @@ fn intersect_species_paralog_tuples(
     }
     let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
     let candidate_species = collect_candidate_species_union(per_chain_tax_csr);
-    let mut cursors = [0usize; MAX_COLABFOLD_CHAINS];
-    let mut chain_lists: [&[ChainTaxCandidate]; MAX_COLABFOLD_CHAINS] = [&[]; MAX_COLABFOLD_CHAINS];
-    let mut resolved_vecs: [Vec<ChainTaxCandidate>; MAX_COLABFOLD_CHAINS] =
+    let mut cursors = [0usize; MAX_PAIRING_CHAINS];
+    let mut chain_lists: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] = [&[]; MAX_PAIRING_CHAINS];
+    let mut resolved_vecs: [Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS] =
         core::array::from_fn(|_| Vec::new());
     let mut raw_max_subset = 0usize;
 
@@ -942,7 +942,7 @@ fn intersect_species_paralog_tuples(
                 dst.push(ChainTaxCandidate { acc_rank, ..cand });
             }
         }
-        let active_refs: [&[ChainTaxCandidate]; MAX_COLABFOLD_CHAINS] =
+        let active_refs: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] =
             core::array::from_fn(|i| resolved_vecs[i].as_slice());
         let active_lists = &active_refs[..num_chains];
         append_species_paralog_candidates(
@@ -1551,8 +1551,8 @@ fn extract_disjoint_operon_tuples(
     let max_delta_u64 = u64::from(max_delta);
     let num_chains = chain_lists.len();
     let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
-    let mut candidates: Vec<(u64, u32, [ChainTaxCandidate; MAX_COLABFOLD_CHAINS])> = Vec::new();
-    let mut current = [first_seed; MAX_COLABFOLD_CHAINS];
+    let mut candidates: Vec<(u64, u32, [ChainTaxCandidate; MAX_PAIRING_CHAINS])> = Vec::new();
+    let mut current = [first_seed; MAX_PAIRING_CHAINS];
 
     for &seed in chain_lists[0] {
         current[0] = seed;
@@ -1622,13 +1622,13 @@ fn extract_disjoint_operon_tuples(
 fn enumerate_candidate_paralog_tuples(
     chain_lists: &[&[ChainTaxCandidate]],
     first_seed: ChainTaxCandidate,
-) -> Vec<([ChainTaxCandidate; MAX_COLABFOLD_CHAINS], u8)> {
+) -> Vec<([ChainTaxCandidate; MAX_PAIRING_CHAINS], u8)> {
     let num_chains = chain_lists.len();
     let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
-    let mut out: Vec<([ChainTaxCandidate; MAX_COLABFOLD_CHAINS], u8)> =
+    let mut out: Vec<([ChainTaxCandidate; MAX_PAIRING_CHAINS], u8)> =
         Vec::with_capacity(MAX_CANDIDATE_TUPLES_PER_SPECIES);
 
-    let mut primary = [first_seed; MAX_COLABFOLD_CHAINS];
+    let mut primary = [first_seed; MAX_PAIRING_CHAINS];
     let Some(primary_sum) =
         select_best_identity_paralog_tuple(chain_lists, &mut primary[..num_chains])
     else {
@@ -1643,7 +1643,7 @@ fn enumerate_candidate_paralog_tuples(
 
     // Generate up to MAX_CANDIDATE_TUPLES_PER_SPECIES - 1 alternative paralog combinations by
     // substituting runner-up paralogs in chains with > 1 candidate.
-    let mut alt_candidates: Vec<(u32, [ChainTaxCandidate; MAX_COLABFOLD_CHAINS])> = Vec::new();
+    let mut alt_candidates: Vec<(u32, [ChainTaxCandidate; MAX_PAIRING_CHAINS])> = Vec::new();
     for (vary_chain, &list) in chain_lists.iter().enumerate() {
         if list.len() <= 1 {
             continue;
@@ -1706,7 +1706,7 @@ fn append_winning_paralog_tuple(
         return;
     }
     let num_chains = chain_lists.len();
-    let mut chosen = [first_seed; MAX_COLABFOLD_CHAINS];
+    let mut chosen = [first_seed; MAX_PAIRING_CHAINS];
 
     let selected_sum_pct = match strategy {
         ParalogPairingStrategy::BestIdentity => {

@@ -11,7 +11,8 @@ pub const MIN_MATURE_CORE_LEN: usize = 12;
 /// Maximum chemical degradation liability sites reported per chain (`16`).
 pub const MAX_CHEMICAL_LIABILITY_SITES: usize = 16;
 
-/// Closed 4-tier severity for construct audit diagnostics (`Option<ConstructDiagnosticSeverity>` is 1 byte).
+/// Closed 5-tier severity for construct audit diagnostics (`Option<ConstructDiagnosticSeverity>` is 1 byte,
+/// `INV-AUDIT-5TIER-SEVERITY-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,10 +21,12 @@ pub enum ConstructDiagnosticSeverity {
     Skipped = 1,
     /// Verified wet-lab, structural, or evolutionary check that passed cleanly (`"pass"`).
     Pass = 2,
+    /// Non-blocking biophysical telemetry, buffer hygiene, template availability, or optional upgrade (`"info"`).
+    Info = 3,
     /// Actionable wet-lab expression, CMC stability, or folding risk (`"warning"`).
-    Warning = 3,
+    Warning = 4,
     /// Syntactic or biological blocker contradicting design intent (`"error"`).
-    Error = 4,
+    Error = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ConstructDiagnosticSeverity>>() == 1);
@@ -35,6 +38,7 @@ impl ConstructDiagnosticSeverity {
         match self {
             Self::Skipped => "skipped",
             Self::Pass => "pass",
+            Self::Info => "info",
             Self::Warning => "warning",
             Self::Error => "error",
         }
@@ -765,6 +769,224 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
     }
 }
 
+/// Mature subunit titration input for complex-wide co-lysis buffer pH sweep (`INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct ComplexSubunitTitrationInput {
+    pub chain_index: usize,
+    pub composition: AaComposition,
+    pub pi_1d: f32,
+    pub pi_3d: Option<f32>,
+}
+
+impl ComplexSubunitTitrationInput {
+    /// Builds a titration input from mature subunit `residues` and optional 3D shifted `pi_3d`.
+    #[must_use]
+    pub fn from_mature_residues(
+        chain_index: usize,
+        mature_residues: &[Residue],
+        pi_3d: Option<f32>,
+    ) -> Self {
+        let composition = AaComposition::from_residues(mature_residues);
+        let pi_1d = round_2dp(composition.isoelectric_point());
+        Self {
+            chain_index,
+            composition,
+            pi_1d,
+            pi_3d,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn active_pi(&self) -> f32 {
+        self.pi_3d.unwrap_or(self.pi_1d)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn delta_pi_3d(&self) -> f32 {
+        self.pi_3d.map_or(0.0, |p3| p3 - self.pi_1d)
+    }
+
+    /// Evaluates $Z_{\text{eff}}(\text{pH}) = Z_{1\text{D}}(\text{pH} - \Delta\text{pI}_{3\text{D}})$
+    /// (`INV-WAVE5-COMPLEX-PH-WINDOW-1`), guaranteeing $Z_{\text{eff}}(\text{pI}_{\text{active}}) = 0$.
+    #[inline]
+    #[must_use]
+    pub fn effective_charge_at_ph(&self, ph: f32) -> f32 {
+        self.composition.net_charge_at_ph(ph - self.delta_pi_3d())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn crashes_at_ph74(&self) -> bool {
+        let pi_1d_crash =
+            (self.pi_1d - 7.4).abs() <= 0.50 || self.composition.net_charge_ph74().abs() < 2.0;
+        let pi_3d_crash = self.pi_3d.is_some_and(|p3| {
+            (p3 - 7.4).abs() <= 0.50 || self.effective_charge_at_ph(7.4).abs() < 2.0
+        });
+        pi_1d_crash || pi_3d_crash
+    }
+}
+
+/// Outcome of the 36-point (`pH 5.5..=9.0`, step `0.1`) complex-wide co-lysis pH sweep
+/// (`INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ComplexPhWindowEvaluation {
+    /// Standard physiological lysis buffer (`pH 7.4`) avoids the precipitation zone across all subunits.
+    AllSafeAtPh74,
+    /// Standard `pH 7.4` crashes `>= 1` subunit, and a contiguous joint safe Good's buffer window exists.
+    JointSafeWindow {
+        ph_min: f32,
+        ph_max: f32,
+        optimal_ph: f32,
+        recommended_buffer: &'static str,
+        min_margin_ph: f32,
+        min_abs_charge: f32,
+        crashed_ph74_chains: Vec<usize>,
+    },
+    /// Standard `pH 7.4` crashes `>= 1` subunit, and subunit `pI` values span across `[5.5, 9.0]` leaving no zero-crash pH.
+    NoJointSafeWindow {
+        best_compromise_ph: f32,
+        best_compromise_buffer: &'static str,
+        min_crashed_subunits: usize,
+        crashed_ph74_chains: Vec<usize>,
+    },
+}
+
+/// Maps a target lysis/IMAC buffer pH in `[5.5, 9.0]` to its canonical non-chelating Good's buffer.
+#[inline]
+#[must_use]
+pub fn recommend_goods_buffer_for_ph(ph: f32) -> &'static str {
+    if ph <= 6.45 {
+        "MES"
+    } else if ph <= 7.05 {
+        "Bis-Tris / PIPES"
+    } else if ph <= 7.65 {
+        "HEPES"
+    } else if ph <= 8.35 {
+        "Tris-HCl"
+    } else {
+        "Bicine"
+    }
+}
+
+#[inline]
+fn evaluate_ph_grid_point(subunits: &[ComplexSubunitTitrationInput], ph: f32) -> (usize, f32, f32) {
+    let mut crashed = 0usize;
+    let mut min_margin = f32::INFINITY;
+    let mut min_abs_z = f32::INFINITY;
+    for sub in subunits {
+        let margin = (ph - sub.active_pi()).abs();
+        let abs_z = sub.effective_charge_at_ph(ph).abs();
+        if margin < 0.35 || abs_z < 2.0 {
+            crashed += 1;
+        }
+        min_margin = min_margin.min(margin);
+        min_abs_z = min_abs_z.min(abs_z);
+    }
+    (crashed, min_margin, min_abs_z)
+}
+
+/// Sweeps candidate lysis/purification buffer pH values across `5.5..=9.0` (`0.1` step, 36 stack points)
+/// for multi-subunit complexes (`subunits.len() >= 2`, `INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Grid index k in 0..36 fits exactly in f32"
+)]
+pub fn evaluate_complex_colysis_ph_window(
+    subunits: &[ComplexSubunitTitrationInput],
+) -> ComplexPhWindowEvaluation {
+    if subunits.len() < 2 {
+        return ComplexPhWindowEvaluation::AllSafeAtPh74;
+    }
+    let crashed_ph74_chains: Vec<usize> = subunits
+        .iter()
+        .filter(|s| s.crashes_at_ph74())
+        .map(|s| s.chain_index)
+        .collect();
+    if crashed_ph74_chains.is_empty() {
+        return ComplexPhWindowEvaluation::AllSafeAtPh74;
+    }
+
+    let mut safe_grid = [false; 36];
+    let mut min_margins = [0.0f32; 36];
+    let mut min_charges = [0.0f32; 36];
+    let mut best_compromise = (usize::MAX, f32::NEG_INFINITY, 7.4f32);
+
+    for k in 0..36usize {
+        let ph = ((55 + k) as f32) * 0.1;
+        let (crashed, margin, abs_z) = evaluate_ph_grid_point(subunits, ph);
+        safe_grid[k] = crashed == 0;
+        min_margins[k] = margin;
+        min_charges[k] = abs_z;
+        let score = abs_z - 0.15 * (ph - 7.4).abs();
+        if crashed < best_compromise.0
+            || (crashed == best_compromise.0 && score > best_compromise.1)
+        {
+            best_compromise = (crashed, score, round_2dp(ph));
+        }
+    }
+
+    let mut best_run: Option<(usize, usize, f32)> = None;
+    let mut k = 0usize;
+    while k < 36 {
+        if !safe_grid[k] {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        while k + 1 < 36 && safe_grid[k + 1] {
+            k += 1;
+        }
+        let end = k;
+        let width = end - start + 1;
+        let mid_ph = ((55 + start + end) as f32) * 0.05;
+        let peak_z = min_charges[start..=end]
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let run_rank = (width as f32) * 10.0 + peak_z - 0.5 * (mid_ph - 7.4).abs();
+        if best_run.is_none_or(|(_, _, prev_rank)| run_rank > prev_rank) {
+            best_run = Some((start, end, run_rank));
+        }
+        k += 1;
+    }
+
+    if let Some((start, end, _)) = best_run {
+        let mut opt_k = usize::midpoint(start, end);
+        let mut best_safety = f32::NEG_INFINITY;
+        for idx in start..=end {
+            let ph = ((55 + idx) as f32) * 0.1;
+            let safety =
+                (min_margins[idx] / 0.35).min(min_charges[idx] / 2.0) - 0.08 * (ph - 7.4).abs();
+            if safety > best_safety {
+                best_safety = safety;
+                opt_k = idx;
+            }
+        }
+        let ph_min = round_2dp(((55 + start) as f32) * 0.1);
+        let ph_max = round_2dp(((55 + end) as f32) * 0.1);
+        let optimal_ph = round_2dp(((55 + opt_k) as f32) * 0.1);
+        ComplexPhWindowEvaluation::JointSafeWindow {
+            ph_min,
+            ph_max,
+            optimal_ph,
+            recommended_buffer: recommend_goods_buffer_for_ph(optimal_ph),
+            min_margin_ph: round_2dp(min_margins[opt_k]),
+            min_abs_charge: round_2dp(min_charges[opt_k]),
+            crashed_ph74_chains,
+        }
+    } else {
+        ComplexPhWindowEvaluation::NoJointSafeWindow {
+            best_compromise_ph: best_compromise.2,
+            best_compromise_buffer: recommend_goods_buffer_for_ph(best_compromise.2),
+            min_crashed_subunits: best_compromise.0,
+            crashed_ph74_chains,
+        }
+    }
+}
+
 /// Chou-Fasman coil/turn propensity weight (scaled $\times 100$) indexed by canonical `Residue` (`0..20`).
 const COIL_TURN_PROPENSITY_X100: [u16; 20] = [
     66,  // A
@@ -1338,12 +1560,15 @@ pub fn evaluate_terminal_boundary_caps(
         .flatten()
         .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx);
 
+    let is_uncropped_full_length_met =
+        s_idx == 0 && e_idx + 1 == seq_len && residues[0] == Residue::M;
     let n_hydro_overhang = uncleaved_sp_end.is_some()
         || (s_idx + 2 < seq_len
             && residues[s_idx] != Residue::M
             && is_bulky_hydrophobic(residues[s_idx])
             && is_bulky_hydrophobic(residues[s_idx + 1]));
-    let c_hydro_overhang = e_idx >= 2
+    let c_hydro_overhang = !is_uncropped_full_length_met
+        && e_idx >= 2
         && is_bulky_hydrophobic(residues[e_idx])
         && is_bulky_hydrophobic(residues[e_idx - 1]);
     let c_proline_overhang = e_idx >= 5
@@ -1604,7 +1829,7 @@ mod tests {
             "coiled_coils == 0 must set zero 1D heptad mask bits (including cytosolic 776..796)"
         );
         assert!(!crop.has_excised_coiled_coil_span(dag1.len()));
-        assert_eq!(crop.primary_tm_span_1based(), Some([747, 778]));
+        assert_eq!(crop.primary_tm_span_1based(), Some([747, 777]));
         let idr_span = crop
             .longest_idr_span_1based()
             .expect("mucin stalk IDR span");
@@ -1685,5 +1910,137 @@ mod tests {
         assert_eq!(sec_prof.mature_start_1based, 30);
         assert_eq!(mem_prof.mature_start_1based, 30);
         assert_eq!(cyt_prof.mature_start_1based, 1);
+    }
+
+    #[test]
+    fn test_wave5_severity_tier_tm_charged_guard_metalloclusters_and_complex_ph() {
+        use crate::biophysics::{TopologySpanKind, compute_soluble_core_crop};
+
+        assert!(ConstructDiagnosticSeverity::Error > ConstructDiagnosticSeverity::Warning);
+        assert!(ConstructDiagnosticSeverity::Warning > ConstructDiagnosticSeverity::Info);
+        assert!(ConstructDiagnosticSeverity::Info > ConstructDiagnosticSeverity::Pass);
+        assert!(ConstructDiagnosticSeverity::Pass > ConstructDiagnosticSeverity::Skipped);
+        assert_eq!(ConstructDiagnosticSeverity::Info.as_str(), "info");
+        assert_eq!(
+            ConstructPreFlightStatus::from_counts(0, 0),
+            ConstructPreFlightStatus::Pass
+        );
+
+        // Uncropped Met1 full-length sequence ending in native hydrophobic dyad (-LV) passes cap check,
+        // whereas an internal C-terminal crop (1..=N-1 ending in -LV) flags hydrophobic overhang.
+        let wt_full = parse_seq("MGSAKRDEQSTNGHIKLMNPQRLVV");
+        let wt_len = u16::try_from(wt_full.len()).unwrap();
+        let wt_cap = evaluate_terminal_boundary_caps(&wt_full, 1, wt_len);
+        assert!(
+            !wt_cap.has_cap_defect(),
+            "native Met1 full-length C-terminus must not false-warn"
+        );
+        let cropped_cap = evaluate_terminal_boundary_caps(&wt_full, 1, wt_len - 1);
+        assert!(
+            cropped_cap.has_cap_defect(),
+            "cropped hydrophobic C-terminus must warn"
+        );
+
+        // Buried Rossmann/lumenal beta-strands with >= 2 interior charged residues must not fire TM
+        let nife_strand = parse_seq("MKGAAIFVYATCVPAMIGDDIVAVKQR");
+        let nife_crop = compute_soluble_core_crop(&nife_strand);
+        assert!(
+            !nife_crop
+                .topology_spans
+                .iter()
+                .any(|s| s.kind == TopologySpanKind::TransmembraneHelix),
+            "NifE buried DD Rossmann beta-strand must not fire TM"
+        );
+        let cis3_strand = parse_seq("MQSALPSIILKIDFFKYLILLVHGGVYK");
+        let cis3_crop = compute_soluble_core_crop(&cis3_strand);
+        assert!(
+            !cis3_crop
+                .topology_spans
+                .iter()
+                .any(|s| s.kind == TopologySpanKind::TransmembraneHelix),
+            "P47124 buried K,D,K lumenal strand must not fire TM"
+        );
+        // Genuine Type-II Golgi TM anchor retains TM span
+        let mnn9_tm = parse_seq("MSLSLVNPWVNIFLPVLAIFLIYIIFFQRDQSLLK");
+        let mnn9_crop = compute_soluble_core_crop(&mnn9_tm);
+        assert!(
+            mnn9_crop
+                .topology_spans
+                .iter()
+                .any(|s| s.kind == TopologySpanKind::TransmembraneHelix),
+            "Genuine MNN9 Type-II TM helix must be retained"
+        );
+
+        // Radical-SAM CxxxCxxC and non-Pro 4Fe-4S CxxCxxCxxxC extract as structural metal clusters
+        let nifb_seq = parse_seq("MAGVCNIQCNYCTGKLAACVGCAGCTGRCPV");
+        let clusters = crate::prosite::extract_curated_structural_metal_clusters(&nifb_seq);
+        assert!(
+            clusters
+                .iter()
+                .any(|c| c.motif_id == "radical_sam_cxxxcyyc")
+        );
+        assert!(clusters.iter().any(|c| c.motif_id == "fe4s4_ferredoxin"));
+
+        // NifQ [Mo-3Fe-4S] C-terminal cluster (C184..C194..C216) extracts and protects C216 from C-terminal IDR crop
+        let nifq_seq = parse_seq(concat!(
+            "METQGHIRTTCTSWSRSATNGRLTRPASIVQSMDLEPPLNCEVDFDRYVLTGVLLHAFEK",
+            "GAARSMTARRSKGFSATELDDALCPSTPLSQAFAMPNLQTAESSVEEEDLLGLLLAHTRP",
+            "DNAMSAFFAAIIAGTAMSHDHLWLAVGLYDWSELSHLLGAHVPTLAAGNTNSMRWKKYLY",
+            "RKLCEADGHISMGCTKLPTAHGAPDLLRTRRRRKTCKKPVGERSPSLLPVNGRRERFGTY",
+            "KEERQ"
+        ));
+        let nifq_clusters = crate::prosite::extract_curated_structural_metal_clusters(&nifq_seq);
+        assert!(
+            nifq_clusters
+                .iter()
+                .any(|c| c.motif_id == "nifq_mofes" && c.start_pos == 184 && c.end_pos == 216),
+            "NifQ PF08892 [Mo-3Fe-4S] cluster (184..=216) must be extracted: {nifq_clusters:?}"
+        );
+        let nifq_crop = compute_soluble_core_crop(&nifq_seq);
+        assert!(
+            nifq_crop.recommended_end_pos >= 216,
+            "Soluble core crop must preserve NifQ C216 ligand (got {}..={})",
+            nifq_crop.recommended_start_pos,
+            nifq_crop.recommended_end_pos
+        );
+    }
+
+    #[test]
+    fn test_wave5_complex_colysis_ph_window() {
+        // Complex-wide co-lysis pH sweep: Case A (joint MES acidic window via His protonation)
+        // & Case B (opposing subunits crashing across the entire [5.5, 9.0] pH range)
+        let sub_crash74 = ComplexSubunitTitrationInput::from_mature_residues(
+            0,
+            &parse_seq("MKKKKDDDDHHHHHHGGSSTTAALL"),
+            None,
+        );
+        let sub_basic = ComplexSubunitTitrationInput::from_mature_residues(
+            1,
+            &parse_seq("MKKKKRRRRGGSSTTAALLDD"),
+            None,
+        );
+        match evaluate_complex_colysis_ph_window(&[sub_crash74, sub_basic]) {
+            ComplexPhWindowEvaluation::JointSafeWindow {
+                optimal_ph,
+                crashed_ph74_chains,
+                ..
+            } => {
+                assert!(
+                    (5.5..=6.6).contains(&optimal_ph),
+                    "expected acidic MES safe window where His protonates, got {optimal_ph}"
+                );
+                assert_eq!(crashed_ph74_chains, vec![0]);
+            }
+            other => panic!("expected JointSafeWindow, got {other:?}"),
+        }
+        let sub_neutral_low_z = ComplexSubunitTitrationInput::from_mature_residues(
+            0,
+            &parse_seq("MGGSSTTAALLGGSSTTAALL"),
+            None,
+        );
+        assert!(matches!(
+            evaluate_complex_colysis_ph_window(&[sub_neutral_low_z, sub_basic]),
+            ComplexPhWindowEvaluation::NoJointSafeWindow { .. }
+        ));
     }
 }

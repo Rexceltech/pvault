@@ -130,20 +130,25 @@ const fn is_serp_high_entropy_residue(res: Residue) -> bool {
     matches!(res, Residue::K | Residue::E | Residue::Q)
 }
 
+struct SerpEvalInputs<'a> {
+    atoms: &'a [BackboneResidueAtoms],
+    hotspots: &'a [ResidueSpatialHotspot],
+    priors: &'a [ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'a>,
+    exp_z_scores: Option<&'a [f32]>,
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Window length win_len in 3..=5 and keq_indices.len() <= 5 (< 2^24) are exact in IEEE-754 f32 mantissa"
 )]
 fn evaluate_serp_window(
-    atoms: &[BackboneResidueAtoms],
-    hotspots: &[ResidueSpatialHotspot],
-    priors: &[ResidueEvolutionaryPrior],
-    exp_z_scores: Option<&[f32]>,
+    inp: &SerpEvalInputs<'_>,
     start: usize,
     win_len: usize,
 ) -> Option<(f32, SerpPatchDto)> {
     let end = start + win_len;
-    let first_pos = priors[start].construct_pos_1based;
+    let first_pos = inp.priors[start].construct_pos_1based;
     if first_pos == 0 {
         return None;
     }
@@ -158,15 +163,20 @@ fn evaluate_serp_window(
     let mut motif = String::with_capacity(win_len);
 
     for idx in start..end {
-        let spot = &hotspots[idx];
-        let prior = &priors[idx];
+        if let PerResidue3dQuality::PredictedPlddt(ps) = inp.quality_track
+            && ps.get(idx).copied().is_some_and(|p| p < 50)
+        {
+            return None;
+        }
+        let spot = &inp.hotspots[idx];
+        let prior = &inp.priors[idx];
         let rel_offset = u16::try_from(idx - start).unwrap_or(u16::MAX);
         let expected_pos = first_pos.saturating_add(rel_offset);
         if prior.construct_pos_1based != expected_pos
             || prior.is_protected_site
             || spot.hse_up > HOTSPOT_HSE_UP_THRESHOLD
             || spot.quadrant == HotspotQuadrant::SurfaceHotspot
-            || is_helical_or_sheet_core(atoms, idx)
+            || is_helical_or_sheet_core(inp.atoms, idx)
         {
             return None;
         }
@@ -176,7 +186,7 @@ fn evaluate_serp_window(
         if spot.sap_8a > max_sap {
             max_sap = spot.sap_8a;
         }
-        if let Some(z) = exp_z_scores.and_then(|zs| zs.get(idx).copied()) {
+        if let Some(z) = inp.exp_z_scores.and_then(|zs| zs.get(idx).copied()) {
             sum_mobility_bonus += 0.5 * z.clamp(0.0, 3.0);
         }
         if prior.has_msa_coverage {
@@ -209,7 +219,7 @@ fn evaluate_serp_window(
     let solubility_guarded = max_sap >= 0.80 || mean_sap >= 0.65;
     let mut suggested_substitutions = Vec::new();
     for &k_idx in &keq_indices {
-        let p = &priors[k_idx];
+        let p = &inp.priors[k_idx];
         let pos = p.construct_pos_1based;
         let wt_ch = p.wt_residue.to_char();
         if solubility_guarded {
@@ -235,7 +245,7 @@ fn evaluate_serp_window(
         score,
         SerpPatchDto {
             start_1based: first_pos,
-            end_1based: priors[end - 1].construct_pos_1based,
+            end_1based: inp.priors[end - 1].construct_pos_1based,
             motif,
             mean_hse_up: mean_hse,
             mean_sap_8a: mean_sap,
@@ -267,6 +277,13 @@ pub fn detect_serp_crystallization_patches(
         }
         PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
     };
+    let eval_inp = SerpEvalInputs {
+        atoms,
+        hotspots,
+        priors,
+        quality_track,
+        exp_z_scores: exp_z_scores.as_deref(),
+    };
 
     let mut candidates: Vec<(usize, usize, f32, SerpPatchDto)> = Vec::new();
     for start in 0..(n - 2) {
@@ -275,16 +292,10 @@ pub fn detect_serp_crystallization_patches(
             if start + win_len > n {
                 break;
             }
-            if let Some((score, patch)) = evaluate_serp_window(
-                atoms,
-                hotspots,
-                priors,
-                exp_z_scores.as_deref(),
-                start,
-                win_len,
-            ) && best_for_start
-                .as_ref()
-                .is_none_or(|(_, b_score, _)| score > *b_score)
+            if let Some((score, patch)) = evaluate_serp_window(&eval_inp, start, win_len)
+                && best_for_start
+                    .as_ref()
+                    .is_none_or(|(_, b_score, _)| score > *b_score)
             {
                 best_for_start = Some((start + win_len, score, patch));
             }

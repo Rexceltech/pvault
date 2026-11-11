@@ -19,6 +19,7 @@ pub(super) struct CysAuditOutcome {
     pub(super) per_residue_state: Vec<Option<CysRedoxState>>,
     pub(super) disulfide_pairs: Vec<DisulfideCysPairDto>,
     pub(super) exposed_free_cysteines: Vec<ExposedFreeCysDto>,
+    pub(super) exposed_free_cysteines_total_count: u16,
     pub(super) buried_free_cysteines_count: u16,
     pub(super) metal_coordinated_cysteines_count: u16,
     pub(super) metal_coordinated_residues: Vec<u16>,
@@ -651,6 +652,7 @@ pub(super) fn audit_3d_cysteines(
             per_residue_state,
             disulfide_pairs: Vec::new(),
             exposed_free_cysteines: Vec::new(),
+            exposed_free_cysteines_total_count: 0,
             buried_free_cysteines_count: 0,
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
@@ -675,6 +677,7 @@ pub(super) fn audit_3d_cysteines(
             per_residue_state,
             disulfide_pairs: Vec::new(),
             exposed_free_cysteines: Vec::new(),
+            exposed_free_cysteines_total_count: 0,
             buried_free_cysteines_count: 0,
             metal_coordinated_cysteines_count: metal_cys_count,
             metal_coordinated_residues,
@@ -708,6 +711,7 @@ pub(super) fn audit_3d_cysteines(
     );
 
     let mut exposed_free_cysteines = Vec::new();
+    let mut exposed_free_cysteines_total_count = 0u16;
     let mut buried_free_cysteines_count = 0u16;
     for &i in &cys_positions {
         if per_residue_state[i].is_some() {
@@ -717,6 +721,8 @@ pub(super) fn audit_3d_cysteines(
         let up = frames[i].up;
         if !is_masked && up <= SURFACE_LIABILITY_HSE_UP_MAX {
             per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
+            exposed_free_cysteines_total_count =
+                exposed_free_cysteines_total_count.saturating_add(1);
             if exposed_free_cysteines.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES {
                 exposed_free_cysteines.push(ExposedFreeCysDto {
                     residue_1based: saturating_1based_u16(i),
@@ -734,24 +740,30 @@ pub(super) fn audit_3d_cysteines(
         per_residue_state,
         disulfide_pairs,
         exposed_free_cysteines,
+        exposed_free_cysteines_total_count,
         buried_free_cysteines_count,
         metal_coordinated_cysteines_count,
         metal_coordinated_residues,
     }
 }
 
-/// Returns `true` if `start_idx ..= start_idx + 4` is an $\alpha$-helical `H-x(3)-H` dyad **and**
-/// at least one 3rd divalent metal-coordinating residue (`Cys, His, Asp, Glu`) lies within
-/// $d(C_\beta) \le 8.50\text{ \AA}$ of the `H_i..H_{i+4}` $C_\beta$ midpoint (`INV-WAVE3-METAL-COORD-3D-1`).
+/// Finds the closest 0-based index of a sequence-distant 3rd divalent metal-coordinating residue
+/// (`Cys, His, Asp, Glu`) when `start_idx ..= start_idx + 4` is an $\alpha$-helical `H-x(3)-H` dyad
+/// (`INV-WAVE3-METAL-COORD-3D-1`, `INV-WAVE5-HX3H-3D-ONLY-1`).
+///
+/// Requires:
+/// - Sequence separation $\min(|k - i|, |k - (i+4)|) \ge 6$ (rejecting intra-helical $i \pm 3, i \pm 4$ salt bridges),
+/// - Steric non-clash $\min(d(C_{\beta,k}, C_{\beta,i}), d(C_{\beta,k}, C_{\beta,i+4})) \ge 3.20\text{ \AA}$, and
+/// - Tetrahedral coordination sphere $d(C_{\beta,k}, \mathbf{m}) \le 8.00\text{ \AA}$ around the `H_i..H_{i+4}` $C_\beta$ midpoint $\mathbf{m}$.
 #[must_use]
-pub fn has_3d_third_metal_ligand_near_hx3h(
+pub fn find_3d_third_metal_ligand_near_hx3h(
     atoms: &[BackboneResidueAtoms],
     residues: &[Residue],
     start_idx: usize,
-) -> bool {
+) -> Option<usize> {
     let n = atoms.len().min(residues.len());
     if start_idx + 4 >= n || !is_alpha_helical_i_i4_segment(atoms, start_idx) {
-        return false;
+        return None;
     }
     let cb0 = resolve_residue_cb(&atoms[start_idx]);
     let cb4 = resolve_residue_cb(&atoms[start_idx + 4]);
@@ -760,17 +772,38 @@ pub fn has_3d_third_metal_ligand_near_hx3h(
         f32::midpoint(cb0[1], cb4[1]),
         f32::midpoint(cb0[2], cb4[2]),
     ];
+    let mut best: Option<(usize, f32)> = None;
     for (k, &res) in residues.iter().take(n).enumerate() {
-        if k == start_idx || k == start_idx + 4 {
+        if k.abs_diff(start_idx) < 6 || k.abs_diff(start_idx + 4) < 6 {
             continue;
         }
-        if matches!(res, Residue::C | Residue::H | Residue::D | Residue::E) {
-            let cb_k = resolve_residue_cb(&atoms[k]);
-            let d = sub(cb_k, mid);
-            if dot(d, d) <= 8.50 * 8.50 {
-                return true;
-            }
+        if !matches!(res, Residue::C | Residue::H | Residue::D | Residue::E) {
+            continue;
+        }
+        let cb_k = resolve_residue_cb(&atoms[k]);
+        let d0 = sub(cb_k, cb0);
+        let d4 = sub(cb_k, cb4);
+        if dot(d0, d0).min(dot(d4, d4)) < 3.20 * 3.20 {
+            continue;
+        }
+        let dm = sub(cb_k, mid);
+        let dm_sq = dot(dm, dm);
+        if dm_sq <= 8.00 * 8.00 && best.is_none_or(|(_, b_sq)| dm_sq < b_sq) {
+            best = Some((k, dm_sq));
         }
     }
-    false
+    best.map(|(k, _)| k)
+}
+
+/// Returns `true` if `start_idx ..= start_idx + 4` is an $\alpha$-helical `H-x(3)-H` dyad **and**
+/// at least one sequence-distant 3rd divalent metal-coordinating residue (`Cys, His, Asp, Glu`)
+/// satisfies [`find_3d_third_metal_ligand_near_hx3h`].
+#[inline]
+#[must_use]
+pub fn has_3d_third_metal_ligand_near_hx3h(
+    atoms: &[BackboneResidueAtoms],
+    residues: &[Residue],
+    start_idx: usize,
+) -> bool {
+    find_3d_third_metal_ligand_near_hx3h(atoms, residues, start_idx).is_some()
 }

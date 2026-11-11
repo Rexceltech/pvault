@@ -23,11 +23,12 @@ pvault inspect \
   --construct-seq "ACDEFGHIKLMNPQRSTVWY..."
 
 # Unified Pre-Flight Construct Audit: evaluate single- or multi-chain FASTA
-# constructs (--fasta or --construct-seq), compartment intent (--intent
-# cytosolic|secreted|membrane), multimer pairing (--pairing greedy|operon),
-# pre-/post-cleavage profile, pH 7.4 buffer stability, rank a batch of up to
-# 128 FASTA candidates (--batch-fasta), and scan a 1-indexed saturation
-# mutagenesis window (--dms-window; pass --no-rescue to skip ortholog search)
+# constructs (--fasta or --construct-seq, up to 16 chains / 16,384 aa),
+# compartment intent (--intent cytosolic|secreted|membrane), multimer pairing
+# (--pairing greedy|operon), pre-/post-cleavage profile, pH 7.4 buffer stability,
+# rank a batch of up to 128 FASTA candidates (--batch-fasta), and scan a
+# 1-indexed saturation mutagenesis window (--dms-window; pass --rescue to opt in
+# to sequence-mutating PROSS / SERp / Cys-scrub variant synthesis)
 pvault audit \
   --vault pfam_seed.pvault \
   --p3d structures.p3d \
@@ -42,7 +43,7 @@ pvault audit \
   --json
 ```
 
-`pvault audit` supports both cluster-pinned and *de novo* / multi-chain FASTA constructs (`--fasta` or `--construct-seq`) and flattens `--json` directly onto the canonical 4-surface `ConstructAuditReportDto` (`status: "pass" | "warning" | "error"`, `error_count`, `warning_count`, `pass_count`, `skipped_count`, sorted `diagnostics`, per-chain `chains` including `recommended_variants` from the 5-Variant Panel Compiler, and optional `epistasis`, `batch_leaderboard`, and `dms_window`, plus `vault` and optional `cluster_id` / `exported_path` / `exported_bytes` when `--output` is supplied) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`) and **4 severity tiers** (`error`, `warning`, `pass`, and `skipped`).
+`pvault audit` supports both cluster-pinned and *de novo* / multi-chain FASTA constructs (`--fasta` or `--construct-seq`, up to `16` chains / `16,384 aa`) and flattens `--json` directly onto the canonical 4-surface `ConstructAuditReportDto` (`status: "pass" | "warning" | "error"`, `error_count`, `warning_count`, `info_count`, `pass_count`, `skipped_count`, sorted `diagnostics`, per-chain `chains` including non-mutating `wt_cropped_core` and opt-in `--rescue` mutagenic `recommended_variants`, and optional `epistasis`, `batch_leaderboard`, and `dms_window`, plus `vault` and optional `cluster_id` / `exported_path` / `exported_bytes` when `--output` is supplied) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`) and **5 severity tiers** (`error`, `warning`, `info`, `pass`, and `skipped`).
 
 ---
 

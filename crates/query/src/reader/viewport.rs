@@ -115,6 +115,10 @@ pub struct ConstructViolationEvalSpec<'a> {
     pub clade_profile: Option<&'a CladeConservationProfile>,
     pub contact_positions: &'a [u16],
     pub is_exact_vault_member: bool,
+    /// `true` when the caller anchored an explicit reference cluster/parent (`cluster_selector`,
+    /// `batch_construct_seqs`, `dms_span_1idx`, or MSA viewport inspection); `false` for unanchored
+    /// standalone FASTA construct audits (`INV-WAVE5-CLADE-ENTROPY-1`).
+    pub has_explicit_reference_parent: bool,
 }
 
 /// Unified domain-envelope alignment and violation report shared by `audit`, MCP, and viewport surfaces.
@@ -139,17 +143,20 @@ struct ProjectedQueryColumns {
 }
 
 /// Severity tier for a clade-conservation or cofactor-contact column violation
-/// (`1 byte`, non-zero niche; `INV-WAVE4-CLADE-LOG-ODDS-TOLERANCE-3`).
+/// (`1 byte`, non-zero niche; `INV-WAVE5-CLADE-ENTROPY-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ViolationSeverityTier {
-    /// Blocking pre-flight `Error`: ultraconserved non-conservative substitution (`s <= 0`, `H_emp <= 0.15`),
-    /// active-site / cofactor-ligand mutation, or ultraconserved/functional column deletion.
+    /// Blocking pre-flight `Error`: ultraconserved non-conservative substitution (`s <= 0`, `H_emp <= 0.15`,
+    /// `H_smooth <= 0.25`) or functional-site mutation on an explicitly anchored parent, or a multi-residue
+    /// internal conserved domain deletion (`>= 3` contiguous conserved columns).
     #[default]
     UltraconservedError = 1,
-    /// Non-blocking pre-flight `Warning`: deep-clade conservative substitution (`s >= +1`, `H(q) <= 0.25`)
-    /// on a non-member construct, or moderate-conservation (`0.15 < H_emp <= 0.25`) non-functional defect.
+    /// Non-blocking pre-flight `Warning`: conserved substitution on an explicitly anchored parent.
     ConservativeWarning = 2,
+    /// Informational note (`Info`): natural clade divergence against an auto-matched homolog cluster
+    /// when no explicit reference parent was specified (`!has_explicit_reference_parent`).
+    CladeDivergenceInfo = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<ViolationSeverityTier>>() == 1);
@@ -296,6 +303,7 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
                     clade_profile: query.clade_profile,
                     contact_positions: &[],
                     is_exact_vault_member,
+                    has_explicit_reference_parent: true,
                 };
                 let aln = align_query_to_centroid(q_res, &profile.residues);
                 let proj =
@@ -805,42 +813,158 @@ fn compute_blosum62_regularized_entropy_bits(col_stat: &ColumnConservationStats,
     h_q.max(0.0)
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ReferenceAnchorMode {
+    ExplicitParent,
+    AutoMatchedClade,
+}
+
+impl ReferenceAnchorMode {
+    #[inline]
+    const fn from_explicit_flag(has_explicit: bool) -> Self {
+        if has_explicit {
+            Self::ExplicitParent
+        } else {
+            Self::AutoMatchedClade
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct ViolationSeverityContext {
+    neff: f32,
+    anchor_mode: ReferenceAnchorMode,
+    is_functional_site: bool,
+    is_exact_vault_member: bool,
+    in_multi_col_internal_deletion: bool,
+}
+
 fn classify_violation_severity(
     defect: ConstructDefect,
     dominant_residue: Residue,
     col_stat: &ColumnConservationStats,
-    neff: f32,
-    is_functional_site: bool,
-    is_exact_vault_member: bool,
+    ctx: ViolationSeverityContext,
 ) -> Option<ViolationSeverityTier> {
-    let h_emp = col_stat.shannon_entropy_bits;
+    if ctx.anchor_mode == ReferenceAnchorMode::AutoMatchedClade {
+        return match defect {
+            ConstructDefect::Deleted { .. } => ctx
+                .in_multi_col_internal_deletion
+                .then_some(ViolationSeverityTier::UltraconservedError),
+            ConstructDefect::Substituted { actual, .. } => {
+                let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
+                if ctx.is_exact_vault_member && s > 0 {
+                    None
+                } else {
+                    Some(ViolationSeverityTier::CladeDivergenceInfo)
+                }
+            }
+        };
+    }
+
+    let is_ultra = col_stat.shannon_entropy_bits <= 0.15 && col_stat.smoothed_entropy_bits <= 0.25;
     match defect {
         ConstructDefect::Deleted { .. } => {
-            if is_functional_site || h_emp <= 0.15 {
+            if ctx.is_functional_site || is_ultra {
                 Some(ViolationSeverityTier::UltraconservedError)
             } else {
                 Some(ViolationSeverityTier::ConservativeWarning)
             }
         }
         ConstructDefect::Substituted { actual, .. } => {
-            if is_functional_site {
+            if ctx.is_functional_site {
                 return Some(ViolationSeverityTier::UltraconservedError);
             }
             let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
             if s <= 0 {
-                if h_emp <= 0.15 {
+                if is_ultra {
                     Some(ViolationSeverityTier::UltraconservedError)
                 } else {
                     Some(ViolationSeverityTier::ConservativeWarning)
                 }
-            } else if is_exact_vault_member {
+            } else if ctx.is_exact_vault_member {
                 None
             } else {
-                let h_q = compute_blosum62_regularized_entropy_bits(col_stat, neff);
+                let h_q = compute_blosum62_regularized_entropy_bits(col_stat, ctx.neff);
                 (h_q <= 0.25).then_some(ViolationSeverityTier::ConservativeWarning)
             }
         }
     }
+}
+
+#[inline]
+fn passes_smoothed_clade_conservation_gate(col_stat: &ColumnConservationStats) -> bool {
+    col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
+        && col_stat.occupancy >= 0.50
+        && col_stat.dominant_frequency() >= 0.90
+        && col_stat.smoothed_entropy_bits <= 0.58
+}
+
+fn has_local_register_coherence(
+    c: usize,
+    c_len: usize,
+    centroid: &[Residue],
+    prof: &CladeConservationProfile,
+    query_at_centroid_col: &[Option<(QueryPos, Residue)>],
+) -> bool {
+    if c_len <= 1 {
+        return true;
+    }
+    let lo = c.saturating_sub(4);
+    let hi = (c + 4).min(c_len - 1);
+    let mut aligned_flanks = 0usize;
+    let mut positive_flanks = 0usize;
+    for w in lo..=hi {
+        if w == c {
+            continue;
+        }
+        if let Some((_, q_aa)) = query_at_centroid_col[w] {
+            aligned_flanks += 1;
+            let dom_match = prof
+                .columns
+                .get(w)
+                .is_some_and(|st| q_aa == st.dominant_residue);
+            if dom_match || BLOSUM62_SCORES[q_aa.as_usize()][centroid[w].as_usize()] > 0 {
+                positive_flanks += 1;
+            }
+        }
+    }
+    aligned_flanks > 0 && positive_flanks >= 2.min(aligned_flanks)
+}
+
+fn build_multi_col_internal_deletion_mask(
+    c_len: usize,
+    prof: &CladeConservationProfile,
+    query_at_centroid_col: &[Option<(QueryPos, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+) -> Vec<bool> {
+    let mut mask = vec![false; c_len];
+    let Some((first_c, last_c)) = envelope.anchored_centroid_span else {
+        return mask;
+    };
+    if last_c <= first_c + 3 {
+        return mask;
+    }
+    let mut run_start: Option<usize> = None;
+    for c in (first_c + 1)..last_c {
+        let is_conserved_del = query_at_centroid_col[c].is_none()
+            && prof
+                .columns
+                .get(c)
+                .is_some_and(passes_smoothed_clade_conservation_gate);
+        if is_conserved_del {
+            run_start.get_or_insert(c);
+        } else if let Some(s) = run_start.take()
+            && c - s >= 3
+        {
+            mask[s..c].fill(true);
+        }
+    }
+    if let Some(s) = run_start
+        && last_c - s >= 3
+    {
+        mask[s..last_c].fill(true);
+    }
+    mask
 }
 
 fn collect_construct_violations(
@@ -855,6 +979,8 @@ fn collect_construct_violations(
     let c_len = spec.centroid.len().min(query_at_centroid_col.len());
     let mut centroid_functional_mask = vec![false; spec.centroid.len()];
     mark_catalytic_and_cofactor_conserved_residues(spec.centroid, &mut centroid_functional_mask);
+    let internal_del_mask =
+        build_multi_col_internal_deletion_mask(c_len, prof, query_at_centroid_col, envelope);
 
     for col_stat in &prof.columns {
         let c = col_stat.col_idx.0 as usize;
@@ -862,10 +988,12 @@ fn collect_construct_violations(
             continue;
         }
         let in_cofactor = spec.contact_positions.contains(&col_stat.col_idx.0);
-        let passes_clade_gate = col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
-            && col_stat.occupancy >= 0.50
-            && col_stat.shannon_entropy_bits <= 0.25;
-        if !passes_clade_gate && !in_cofactor {
+        if !passes_smoothed_clade_conservation_gate(col_stat) && !in_cofactor {
+            continue;
+        }
+        if query_at_centroid_col[c].is_some()
+            && !has_local_register_coherence(c, c_len, spec.centroid, prof, query_at_centroid_col)
+        {
             continue;
         }
         let is_functional_site =
@@ -881,24 +1009,63 @@ fn collect_construct_violations(
             defect,
             col_stat.dominant_residue,
             col_stat,
-            prof.neff,
-            is_functional_site,
-            spec.is_exact_vault_member,
+            ViolationSeverityContext {
+                neff: prof.neff,
+                anchor_mode: ReferenceAnchorMode::from_explicit_flag(
+                    spec.has_explicit_reference_parent,
+                ),
+                is_functional_site,
+                is_exact_vault_member: spec.is_exact_vault_member,
+                in_multi_col_internal_deletion: internal_del_mask[c],
+            },
         ) {
             violations.push(ConstructViolation {
                 centroid_col: col_stat.col_idx,
                 conserved_residue: col_stat.dominant_residue,
                 defect,
-                shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                shannon_entropy_bits: col_stat.smoothed_entropy_bits,
                 clade_occupancy: col_stat.occupancy,
                 severity_tier,
             });
         }
     }
 
+    append_extra_cofactor_contact_violations(
+        prof,
+        query_at_centroid_col,
+        envelope,
+        &internal_del_mask,
+        spec,
+        &mut violations,
+    );
+
+    violations.sort_by_key(|v| {
+        (
+            v.severity_tier,
+            !spec.contact_positions.contains(&v.centroid_col.0),
+            v.centroid_col.0,
+        )
+    });
+    violations
+}
+
+fn append_extra_cofactor_contact_violations(
+    prof: &CladeConservationProfile,
+    query_at_centroid_col: &[Option<(QueryPos, Residue)>],
+    envelope: &AlignedDomainEnvelope,
+    internal_del_mask: &[bool],
+    spec: &ConstructViolationEvalSpec<'_>,
+    violations: &mut Vec<ConstructViolation>,
+) {
+    let c_len = spec.centroid.len().min(query_at_centroid_col.len());
     for &c_idx in spec.contact_positions {
         let c = usize::from(c_idx);
         if c >= c_len || violations.iter().any(|v| v.centroid_col.0 == c_idx) {
+            continue;
+        }
+        if query_at_centroid_col[c].is_some()
+            && !has_local_register_coherence(c, c_len, spec.centroid, prof, query_at_centroid_col)
+        {
             continue;
         }
         let Some(col_stat) = prof.columns.get(c) else {
@@ -915,29 +1082,26 @@ fn collect_construct_violations(
             defect,
             col_stat.dominant_residue,
             col_stat,
-            prof.neff,
-            true,
-            spec.is_exact_vault_member,
+            ViolationSeverityContext {
+                neff: prof.neff,
+                anchor_mode: ReferenceAnchorMode::from_explicit_flag(
+                    spec.has_explicit_reference_parent,
+                ),
+                is_functional_site: true,
+                is_exact_vault_member: spec.is_exact_vault_member,
+                in_multi_col_internal_deletion: internal_del_mask[c],
+            },
         ) {
             violations.push(ConstructViolation {
                 centroid_col: CentroidPos(c_idx),
                 conserved_residue: col_stat.dominant_residue,
                 defect,
-                shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                shannon_entropy_bits: col_stat.smoothed_entropy_bits,
                 clade_occupancy: col_stat.occupancy,
                 severity_tier,
             });
         }
     }
-
-    violations.sort_by_key(|v| {
-        (
-            v.severity_tier,
-            !spec.contact_positions.contains(&v.centroid_col.0),
-            v.centroid_col.0,
-        )
-    });
-    violations
 }
 
 fn compute_pinned_query_span_meta(

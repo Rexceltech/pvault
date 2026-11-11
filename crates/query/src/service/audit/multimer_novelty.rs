@@ -2,15 +2,20 @@
 //! (`pvault_query::service::audit::multimer_novelty`).
 
 use super::super::VaultService;
-use super::super::colabfold::{hit_raw_accession_source, normalize_colabfold_template_id};
+use super::super::colabfold::{
+    hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
+};
 use super::dto::{
     ChainViabilityDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus, SharedPdbAssemblyDto,
 };
-use crate::colabfold::{MultimerPairingSummary, SynthesizedPairedMsa};
-use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
+use crate::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
+use pvault_core::biophysics::{
+    ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructDiagnosticCategory,
+    ConstructDiagnosticSeverity, evaluate_complex_colysis_ph_window,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct PdbNoveltyEvaluation {
     pub(super) novelty_status: ConstructNoveltyStatus,
@@ -84,12 +89,13 @@ fn emit_multimer_pairing_and_compartment_outcome(
         };
     }
     if paired_species_count == 0 {
+        let has_partial_subset = summary.max_subset_chains_paired >= 2;
         let msg = if chains.len() >= 3
-            && summary.max_subset_chains_paired >= 2
+            && has_partial_subset
             && usize::from(summary.max_subset_chains_paired) < chains.len()
         {
             format!(
-                "0 shared species found across all {} chains in taxonomic pairing index (up to {}/{} chains share a common species); full complex may not co-evolve in a single organism or 1+ subunits have narrow clade coverage.",
+                "0 shared species found across all {} chains in taxonomic pairing index (up to {}/{} chains share a common species); audit against a wider taxonomic vault (e.g., UniRef30) for full N-way pairing.",
                 chains.len(),
                 summary.max_subset_chains_paired,
                 chains.len()
@@ -97,8 +103,13 @@ fn emit_multimer_pairing_and_compartment_outcome(
         } else {
             "0 shared species found across chains in taxonomic pairing index; chains may not co-evolve in the same organism.".to_owned()
         };
+        let severity = if has_partial_subset {
+            ConstructDiagnosticSeverity::Info
+        } else {
+            ConstructDiagnosticSeverity::Warning
+        };
         diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
+            severity,
             category: ConstructDiagnosticCategory::MultimerCoEvolution,
             chain_index: None,
             chain_header: None,
@@ -232,87 +243,166 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
         }
-        if !all_cofactors.is_empty() {
-            let message = if has_verified_3d_cofactor {
-                format!(
-                    "Structurally coordinated cofactor(s) verified: {}.",
-                    all_cofactors.join(", ")
-                )
-            } else {
-                format!(
-                    "Putative sequence/3D cofactor motif candidate(s): {} (not yet verified by bound 3D ligand coordinates).",
-                    all_cofactors.join(", ")
-                )
-            };
+        if all_cofactors.is_empty() {
             diagnostics.push(ConstructDiagnosticItemDto {
                 severity: ConstructDiagnosticSeverity::Pass,
                 category: ConstructDiagnosticCategory::ChemicalLiability,
                 chain_index: None,
                 chain_header: None,
                 span_1based: None,
-                code: "COFACTOR_SUPPLEMENTATION_HINT".to_owned(),
-                message,
+                code: "APO_NO_COFACTOR_PASS".to_owned(),
+                message: "0 prosthetic metal or organic cofactor motifs detected across construct chain(s) (apo-compatible).".to_owned(),
+                remediation: None,
+                action_kind: None,
+                action_payload: None,
+            });
+            return all_cofactors;
+        }
+        if all_cofactors.iter().any(|cf| is_o2_labile_fes_hint(cf)) {
+            diagnostics.push(ConstructDiagnosticItemDto {
+                severity: ConstructDiagnosticSeverity::Warning,
+                category: ConstructDiagnosticCategory::ChemicalLiability,
+                chain_index: None,
+                chain_header: None,
+                span_1based: None,
+                code: "FE_S_CLUSTER_O2_LABILE_WARN".to_owned(),
+                message: format!(
+                    "O2-labile iron-sulfur / Radical SAM cofactor motif(s) detected: {}.",
+                    all_cofactors.join(", ")
+                ),
                 remediation: Some(
-                    "Supplement expression media and lysis/purification buffers with required metal ions or prosthetic cofactors.".to_owned(),
+                    "Supplement expression media with Fe2+/S2- (ferric ammonium citrate + L-cysteine), co-express isc/suf Fe-S assembly operons, and purify under reducing/anaerobic conditions (never use oxidizing SHuffle/Origami strains).".to_owned(),
                 ),
                 action_kind: None,
                 action_payload: None,
             });
+            return all_cofactors;
         }
+        let message = if has_verified_3d_cofactor {
+            format!(
+                "Structurally coordinated cofactor(s) verified: {}.",
+                all_cofactors.join(", ")
+            )
+        } else {
+            format!(
+                "Cofactor / metal-binding motif candidate(s) detected: {}.",
+                all_cofactors.join(", ")
+            )
+        };
+        diagnostics.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Info,
+            category: ConstructDiagnosticCategory::ChemicalLiability,
+            chain_index: None,
+            chain_header: None,
+            span_1based: None,
+            code: "COFACTOR_SUPPLEMENTATION_HINT".to_owned(),
+            message,
+            remediation: Some(
+                "Supplement expression media and lysis/purification buffers with required metal ions or prosthetic cofactors (omit EDTA for metalloproteins).".to_owned(),
+            ),
+            action_kind: None,
+            action_payload: None,
+        });
         all_cofactors
     }
 
+    pub(super) fn evaluate_complex_colysis_ph_diagnostics(
+        parsed_chains: &[ParsedFastaChain],
+        chains: &[ChainViabilityDto],
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+    ) {
+        if chains.len() < 2 || parsed_chains.len() < chains.len() {
+            return;
+        }
+        let mut subunits = Vec::with_capacity(chains.len());
+        for (pc, dto) in parsed_chains.iter().zip(chains.iter()) {
+            let cp = &dto.cleavage_profile;
+            let s0 = usize::from(cp.mature_start_1based.saturating_sub(1)).min(pc.residues.len());
+            let e0 = usize::from(cp.mature_end_1based)
+                .min(pc.residues.len())
+                .max(s0);
+            let mature_slice = pc
+                .residues
+                .get(s0..e0)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&pc.residues);
+            subunits.push(ComplexSubunitTitrationInput::from_mature_residues(
+                dto.chain_index,
+                mature_slice,
+                dto.buffer_audit.isoelectric_point_3d,
+            ));
+        }
+        let (message, remediation) = match evaluate_complex_colysis_ph_window(&subunits) {
+            ComplexPhWindowEvaluation::AllSafeAtPh74 => return,
+            ComplexPhWindowEvaluation::JointSafeWindow {
+                ph_min,
+                ph_max,
+                optimal_ph,
+                recommended_buffer,
+                min_abs_charge,
+                crashed_ph74_chains,
+                ..
+            } => (
+                format!(
+                    "{}/{} complex subunit(s) fall inside the pH 7.4 isoelectric precipitation zone (|pH - pI| <= 0.5 or |Z| < 2.0); joint complex-safe co-lysis window identified at pH {ph_min:.1}..{ph_max:.1} (optimal pH {optimal_ph:.1}, min subunit |Z| = {min_abs_charge:.2}).",
+                    crashed_ph74_chains.len(),
+                    chains.len(),
+                ),
+                format!(
+                    "Co-lyse and purify complex at pH {optimal_ph:.1} using {recommended_buffer} (safe window pH {ph_min:.1}..{ph_max:.1}) with >= 150-300 mM NaCl."
+                ),
+            ),
+            ComplexPhWindowEvaluation::NoJointSafeWindow {
+                best_compromise_ph,
+                best_compromise_buffer,
+                min_crashed_subunits,
+                crashed_ph74_chains,
+            } => (
+                format!(
+                    "No single buffer pH in 5.5..9.0 keeps all {} subunits outside their isoelectric precipitation zones ({}/{} subunit(s) crash at pH 7.4; min conflict count = {min_crashed_subunits} near pH {best_compromise_ph:.1}).",
+                    chains.len(),
+                    crashed_ph74_chains.len(),
+                    chains.len(),
+                ),
+                format!(
+                    "Use high ionic strength (300-500 mM NaCl + 5-10% glycerol + 0.01-0.05% non-ionic detergent) around pH {best_compromise_ph:.1} ({best_compromise_buffer}) or purify acidic/basic sub-complexes separately before reconstitution."
+                ),
+            ),
+        };
+        for d in diagnostics.iter_mut() {
+            if matches!(
+                d.code.as_str(),
+                "ISOELECTRIC_CRASH_PH74" | "ISOELECTRIC_3D_SHIFT_CRASH"
+            ) && d.severity == ConstructDiagnosticSeverity::Warning
+            {
+                d.severity = ConstructDiagnosticSeverity::Info;
+            }
+        }
+        diagnostics.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Warning,
+            category: ConstructDiagnosticCategory::BufferAndIsoelectric,
+            chain_index: None,
+            chain_header: None,
+            span_1based: None,
+            code: "COMPLEX_BUFFER_PH_CONFLICT".to_owned(),
+            message,
+            remediation: Some(remediation),
+            action_kind: None,
+            action_payload: None,
+        });
+    }
+
     pub(super) fn evaluate_stage5_pdb_novelty(
-        num_chains: usize,
+        parsed_chains: &[ParsedFastaChain],
         per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
     ) -> PdbNoveltyEvaluation {
+        let num_chains = parsed_chains.len().max(per_chain_hits.len());
         if num_chains <= 1 {
             return Self::evaluate_monomer_pdb_novelty(
                 per_chain_hits.first().map_or(&[], Vec::as_slice),
             );
         }
-        let mut by_stem: BTreeMap<String, SharedPdbAssemblyDto> = BTreeMap::new();
-        for (chain_idx, hits) in per_chain_hits.iter().enumerate() {
-            for hit in hits {
-                let stem =
-                    normalize_colabfold_template_id(hit_raw_accession_source(hit), hit.chain_id);
-                if stem.len() != 4 {
-                    continue;
-                }
-                let entry = by_stem
-                    .entry(stem.to_ascii_uppercase())
-                    .or_insert_with_key(|pdb_id| SharedPdbAssemblyDto {
-                        pdb_id: pdb_id.clone(),
-                        matched_chains: Vec::new(),
-                        template_accessions: Vec::new(),
-                        max_pct_id_1d: 0,
-                        max_cov_query: 0,
-                        max_tm_score: 0.0,
-                    });
-                if !entry.matched_chains.contains(&chain_idx) {
-                    entry.matched_chains.push(chain_idx);
-                }
-                if !entry.template_accessions.contains(&hit.accession) {
-                    entry.template_accessions.push(hit.accession.clone());
-                }
-                entry.max_pct_id_1d = entry.max_pct_id_1d.max(hit.pct_id_1d);
-                entry.max_cov_query = entry.max_cov_query.max(hit.cov_query);
-                entry.max_tm_score = entry.max_tm_score.max(hit.tm_score);
-            }
-        }
-        let mut shared: Vec<SharedPdbAssemblyDto> = by_stem
-            .into_values()
-            .filter(|a| a.matched_chains.len() >= 2)
-            .collect();
-        shared.sort_by(|a, b| {
-            b.matched_chains
-                .len()
-                .cmp(&a.matched_chains.len())
-                .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
-                .then_with(|| b.max_cov_query.cmp(&a.max_cov_query))
-                .then_with(|| b.max_tm_score.total_cmp(&a.max_tm_score))
-        });
-        shared.truncate(8);
+        let shared = collect_bipartite_shared_pdb_assemblies(parsed_chains, per_chain_hits);
 
         if let Some(top) = shared.first() {
             if top.matched_chains.len() == num_chains
@@ -417,4 +507,158 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
     }
+}
+
+#[inline]
+pub(in crate::service::audit) fn is_o2_labile_fes_hint(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("radical sam")
+        || lower.contains("4fe-4s")
+        || lower.contains("3fe-4s")
+        || lower.contains("2fe-2s")
+        || lower.contains("rieske")
+        || matches!(raw.trim(), "SF4" | "F4S" | "FES" | "F3S")
+}
+
+struct StemCandidateAccumulator {
+    asm: SharedPdbAssemblyDto,
+    chain_pdb_ids: BTreeMap<usize, BTreeSet<String>>,
+}
+
+fn collect_bipartite_shared_pdb_assemblies(
+    parsed_chains: &[ParsedFastaChain],
+    per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
+) -> Vec<SharedPdbAssemblyDto> {
+    let mut by_stem: BTreeMap<String, StemCandidateAccumulator> = BTreeMap::new();
+    for (chain_idx, hits) in per_chain_hits.iter().enumerate() {
+        for hit in hits {
+            let (stem, pdb_chain) =
+                split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
+            if stem.len() != 4 {
+                continue;
+            }
+            let acc = by_stem
+                .entry(stem.to_ascii_uppercase())
+                .or_insert_with_key(|pdb_id| StemCandidateAccumulator {
+                    asm: SharedPdbAssemblyDto {
+                        pdb_id: pdb_id.clone(),
+                        matched_chains: Vec::new(),
+                        template_accessions: Vec::new(),
+                        max_pct_id_1d: 0,
+                        max_cov_query: 0,
+                        max_tm_score: 0.0,
+                    },
+                    chain_pdb_ids: BTreeMap::new(),
+                });
+            acc.chain_pdb_ids
+                .entry(chain_idx)
+                .or_default()
+                .insert(pdb_chain);
+            if !acc.asm.template_accessions.contains(&hit.accession) {
+                acc.asm.template_accessions.push(hit.accession.clone());
+            }
+            acc.asm.max_pct_id_1d = acc.asm.max_pct_id_1d.max(hit.pct_id_1d);
+            acc.asm.max_cov_query = acc.asm.max_cov_query.max(hit.cov_query);
+            acc.asm.max_tm_score = acc.asm.max_tm_score.max(hit.tm_score);
+        }
+    }
+
+    let mut shared = Vec::new();
+    for mut acc in by_stem.into_values() {
+        let matched = select_bipartite_matched_query_chains(parsed_chains, &acc.chain_pdb_ids);
+        if matched.len() >= 2 {
+            acc.asm.matched_chains = matched;
+            shared.push(acc.asm);
+        }
+    }
+    shared.sort_by(|a, b| {
+        b.matched_chains
+            .len()
+            .cmp(&a.matched_chains.len())
+            .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
+            .then_with(|| b.max_cov_query.cmp(&a.max_cov_query))
+            .then_with(|| b.max_tm_score.total_cmp(&a.max_tm_score))
+    });
+    shared.truncate(8);
+    shared
+}
+
+fn select_bipartite_matched_query_chains(
+    parsed_chains: &[ParsedFastaChain],
+    chain_pdb_ids: &BTreeMap<usize, BTreeSet<String>>,
+) -> Vec<usize> {
+    if chain_pdb_ids.len() < 2 {
+        return Vec::new();
+    }
+    let mut distinct_pdb_chains: Vec<&str> = Vec::new();
+    for set in chain_pdb_ids.values() {
+        for c in set {
+            if !distinct_pdb_chains.contains(&c.as_str()) {
+                distinct_pdb_chains.push(c.as_str());
+            }
+        }
+    }
+    if distinct_pdb_chains.len() < 2 {
+        return Vec::new();
+    }
+    let query_indices: Vec<usize> = chain_pdb_ids.keys().copied().collect();
+    let mut pdb_owner: Vec<Option<usize>> = vec![None; distinct_pdb_chains.len()];
+    let mut matched_q = Vec::new();
+    for (qi_pos, &q_idx) in query_indices.iter().enumerate() {
+        let mut visited = vec![false; distinct_pdb_chains.len()];
+        let can_share_homomer = parsed_chains.get(q_idx).is_some_and(|pc| {
+            matched_q.iter().any(|&prev| {
+                parsed_chains
+                    .get(prev)
+                    .is_some_and(|ppc: &ParsedFastaChain| ppc.residues == pc.residues)
+            })
+        });
+        if try_augment_bipartite(
+            qi_pos,
+            &query_indices,
+            chain_pdb_ids,
+            &distinct_pdb_chains,
+            &mut visited,
+            &mut pdb_owner,
+        ) || can_share_homomer
+        {
+            matched_q.push(q_idx);
+        }
+    }
+    matched_q.sort_unstable();
+    matched_q
+}
+
+fn try_augment_bipartite(
+    qi_pos: usize,
+    query_indices: &[usize],
+    chain_pdb_ids: &BTreeMap<usize, BTreeSet<String>>,
+    distinct_pdb_chains: &[&str],
+    visited: &mut [bool],
+    pdb_owner: &mut [Option<usize>],
+) -> bool {
+    let q_idx = query_indices[qi_pos];
+    let Some(cands) = chain_pdb_ids.get(&q_idx) else {
+        return false;
+    };
+    for (p_idx, &p_name) in distinct_pdb_chains.iter().enumerate() {
+        if visited[p_idx] || !cands.contains(p_name) {
+            continue;
+        }
+        visited[p_idx] = true;
+        if pdb_owner[p_idx].is_none_or(|prev_qi| {
+            try_augment_bipartite(
+                prev_qi,
+                query_indices,
+                chain_pdb_ids,
+                distinct_pdb_chains,
+                visited,
+                pdb_owner,
+            )
+        }) {
+            pdb_owner[p_idx] = Some(qi_pos);
+            return true;
+        }
+    }
+    false
 }

@@ -778,12 +778,13 @@ impl StructuralMetalMotifSpan {
     }
 }
 
-const MULTI_KNUCKLE_STRUCTURAL_METAL_IDS: [&str; 9] = [
+const MULTI_KNUCKLE_STRUCTURAL_METAL_IDS: [&str; 10] = [
     "gata_zinc_finger",
     "zinc_finger_c2h2",
     "ring_finger_c3hc4",
     "phd_zinc_finger",
     "nuclear_receptor_c4",
+    "radical_sam_cxxxcyyc",
     "fe2s2_ferredoxin",
     "fe4s4_ferredoxin",
     "rieske_2fe2s",
@@ -811,21 +812,22 @@ fn collect_cys_his_in_1based_range(
     out
 }
 
-/// Scans `residues` against the 9 curated $\ge 4$-ligand structural metal-coordination motifs using an
-/// $O(1)$ [`AaComposition`] pre-gate (`cys >= 2 && cys + his >= 4`), partitioning each matched span into
+/// Scans `residues` against the 10 curated structural metal-coordination motifs (`>= 3` ligands for
+/// Radical-SAM `CxxxCxxC`, `>= 4` ligands for multi-knuckle zinc/iron-sulfur cages) using an $O(1)$
+/// [`AaComposition`] pre-gate (`cys >= 2 && cys + his >= 3`), partitioning each matched span into
 /// N-knuckle and C-knuckle `{Cys, His}` ligand sets while excluding 2-Cys redox/hook/prosthetic motifs.
 #[must_use]
 pub fn extract_curated_structural_metal_clusters(
     residues: &[Residue],
 ) -> Vec<StructuralMetalMotifSpan> {
-    if residues.len() < 9 {
+    if residues.len() < 8 {
         return Vec::new();
     }
     let comp = AaComposition::from_residues(residues);
     let counts = comp.canonical_counts();
     let cys = counts[Residue::C.as_usize()];
     let his = counts[Residue::H.as_usize()];
-    if cys < 2 || cys.saturating_add(his) < 4 {
+    if cys < 2 || cys.saturating_add(his) < 3 {
         return Vec::new();
     }
 
@@ -840,6 +842,7 @@ pub fn extract_curated_structural_metal_clusters(
         {
             continue;
         }
+        let min_ligands = if id == "radical_sam_cxxxcyyc" { 3 } else { 4 };
         for span in item.compiled.find_all_spans(residues) {
             let s = span.start_pos.get();
             let e = span.end_pos.get();
@@ -859,13 +862,15 @@ pub fn extract_curated_structural_metal_clusters(
                 let all = collect_cys_his_in_1based_range(residues, s, e);
                 if all.len() >= 4 {
                     (all[..2].to_vec(), all[2..].to_vec())
+                } else if id == "radical_sam_cxxxcyyc" && all.len() >= 3 {
+                    (all[..1].to_vec(), all[1..].to_vec())
                 } else {
                     (Vec::new(), Vec::new())
                 }
             };
             if !n_knuckle_ligands.is_empty()
                 && !c_knuckle_ligands.is_empty()
-                && n_knuckle_ligands.len() + c_knuckle_ligands.len() >= 4
+                && n_knuckle_ligands.len() + c_knuckle_ligands.len() >= min_ligands
             {
                 out.push(StructuralMetalMotifSpan {
                     motif_id: id,
@@ -877,7 +882,64 @@ pub fn extract_curated_structural_metal_clusters(
             }
         }
     }
+    if cys >= 3 && his >= 1 {
+        append_nifq_mofes_clusters(residues, &mut out);
+    }
     out
+}
+
+/// Detects the canonical `PF08892` `NifQ` `[Mo-3Fe-4S]` cluster-binding motif
+/// (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with $\ge 2$ molybdate-coordinating basic `R/K`
+/// residues in the C-terminal loop; Hernandez et al., *PNAS* 2008) without altering the
+/// fixed 92-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
+fn append_nifq_mofes_clusters(residues: &[Residue], out: &mut Vec<StructuralMetalMotifSpan>) {
+    let n = residues.len();
+    if n < 24 {
+        return;
+    }
+    for i in 0..n.saturating_sub(23) {
+        if residues[i] != Residue::C
+            || !matches!(residues[i + 1], Residue::D | Residue::E)
+            || !matches!(residues[i + 3], Residue::D | Residue::E)
+            || residues[i + 5] != Residue::H
+        {
+            continue;
+        }
+        let c2_hi = (i + 11).min(n.saturating_sub(15));
+        let Some(c2) = ((i + 9)..=c2_hi).find(|&k| residues[k] == Residue::C) else {
+            continue;
+        };
+        let c3_lo = c2 + 14;
+        let c3_hi = (c2 + 25).min(n - 1);
+        if c3_lo > c3_hi {
+            continue;
+        }
+        let Some(c3) = (c3_lo..=c3_hi).find(|&k| {
+            residues[k] == Residue::C
+                && residues[(c2 + 1)..k]
+                    .iter()
+                    .filter(|&&r| matches!(r, Residue::R | Residue::K))
+                    .count()
+                    >= 2
+        }) else {
+            continue;
+        };
+        let (Ok(s_1b), Ok(h_1b), Ok(c2_1b), Ok(e_1b)) = (
+            u16::try_from(i + 1),
+            u16::try_from(i + 6),
+            u16::try_from(c2 + 1),
+            u16::try_from(c3 + 1),
+        ) else {
+            continue;
+        };
+        out.push(StructuralMetalMotifSpan {
+            motif_id: "nifq_mofes",
+            start_pos: s_1b,
+            end_pos: e_1b,
+            n_knuckle_ligands: vec![s_1b, h_1b, c2_1b],
+            c_knuckle_ligands: vec![e_1b],
+        });
+    }
 }
 
 /// Marks 0-based active-site and metal-coordinating positions on a wild-type reference/centroid sequence

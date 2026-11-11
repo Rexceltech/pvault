@@ -254,6 +254,7 @@ impl<S: VaultStorage> VaultService<S> {
         if range.is_empty() {
             return Vec::new();
         }
+        let q_bio = BiophysicsSummaryDto::from_residues(query_residues);
         let q_len = u32::try_from(query_residues.len()).unwrap_or(u32::MAX);
         let first_raw_sid = range.start;
         let mut cluster_cache = None;
@@ -298,7 +299,7 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             let bio = BiophysicsSummaryDto::from_residues(&seq_scratch);
-            if bio.tm_helices > 0 || bio.gravy > 0.15 {
+            if is_non_improving_backup_ortholog(&q_bio, &bio) {
                 continue;
             }
             let sequence: String = seq_scratch
@@ -315,33 +316,7 @@ impl<S: VaultStorage> VaultService<S> {
                 .then_with(|| a.2.cys_count.cmp(&b.2.cys_count))
                 .then_with(|| b.1.cmp(&a.1))
         });
-        raw_candidates
-            .into_iter()
-            .take(3)
-            .map(|(sid, pct_id_to_centroid, bio, sequence)| {
-                let raw_sid = sid.get();
-                let (accession, desc) = meta
-                    .get_header(sid)
-                    .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
-                let taxon_label = meta
-                    .seq_tax_id(sid)
-                    .map(|tid| meta.taxon_display_label(tid))
-                    .or_else(|| extract_bracket_tag(&desc, "OS="))
-                    .unwrap_or_else(|| "Homolog".to_owned());
-                OrthologBackupDto {
-                    seq_id: raw_sid,
-                    accession,
-                    taxon_label,
-                    seq_len: sequence.len(),
-                    pct_id_to_centroid,
-                    tm_helices: bio.tm_helices,
-                    gravy: bio.gravy,
-                    cys_count: bio.cys_count,
-                    aliphatic_index: bio.aliphatic_index,
-                    sequence,
-                }
-            })
-            .collect()
+        format_top_backup_orthologs(meta, raw_candidates)
     }
 
     #[expect(
@@ -417,4 +392,53 @@ impl<S: VaultStorage> VaultService<S> {
         let raw = sum_neff.clamp(1.0, (total_members as f32).max(1.0));
         (total_members, (raw * 10.0).round() / 10.0)
     }
+}
+
+#[inline]
+fn is_non_improving_backup_ortholog(
+    q_bio: &BiophysicsSummaryDto,
+    cand_bio: &BiophysicsSummaryDto,
+) -> bool {
+    if cand_bio.tm_helices > 0 || cand_bio.gravy > 0.15 {
+        return true;
+    }
+    if (q_bio.cys_count >= 4 && cand_bio.cys_count > q_bio.cys_count)
+        || cand_bio.cys_count > q_bio.cys_count.saturating_add(4)
+    {
+        return true;
+    }
+    q_bio.gravy >= 0.10 && cand_bio.gravy >= q_bio.gravy
+}
+
+fn format_top_backup_orthologs(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    raw_candidates: Vec<(SeqId, u8, BiophysicsSummaryDto, String)>,
+) -> Vec<OrthologBackupDto> {
+    raw_candidates
+        .into_iter()
+        .take(3)
+        .map(|(sid, pct_id_to_centroid, bio, sequence)| {
+            let raw_sid = sid.get();
+            let (accession, desc) = meta
+                .get_header(sid)
+                .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
+            let taxon_label = meta
+                .seq_tax_id(sid)
+                .map(|tid| meta.taxon_display_label(tid))
+                .or_else(|| extract_bracket_tag(&desc, "OS="))
+                .unwrap_or_else(|| "Homolog".to_owned());
+            OrthologBackupDto {
+                seq_id: raw_sid,
+                accession,
+                taxon_label,
+                seq_len: sequence.len(),
+                pct_id_to_centroid,
+                tm_helices: bio.tm_helices,
+                gravy: bio.gravy,
+                cys_count: bio.cys_count,
+                aliphatic_index: bio.aliphatic_index,
+                sequence,
+            }
+        })
+        .collect()
 }

@@ -473,7 +473,7 @@ impl<S: VaultStorage> McpServer<S> {
                     return Ok(ResolvedEvaluateTarget {
                         vault_name,
                         svc,
-                        explicit_cid: Some(cid),
+                        explicit_cid: spec.has_suite_req.then_some(cid),
                         where_bm: None,
                     });
                 }

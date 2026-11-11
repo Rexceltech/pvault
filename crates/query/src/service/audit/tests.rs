@@ -143,6 +143,7 @@ fn skipped_diagnostics_and_rm116_variant_panel_synthesized_correctly() {
                 hse_up: 3,
                 coord_8a: 2,
             }],
+            exposed_free_cysteines_total_count: 1,
             buried_free_cysteines_count: 0,
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
@@ -152,6 +153,7 @@ fn skipped_diagnostics_and_rm116_variant_panel_synthesized_correctly() {
             high_viscosity_dipole_risk: true,
             isoelectric_point_3d: Some(7.35),
             protected_interface_residues_count: 2,
+            ..ChainSurfaceAuditDto::default()
         }),
         construct_rescue: None,
     };
@@ -184,7 +186,7 @@ fn skipped_diagnostics_and_rm116_variant_panel_synthesized_correctly() {
         diags
             .iter()
             .any(|d| d.code == "ELECTROSTATIC_DIPOLE_VISCOSITY_RISK"
-                && d.severity == ConstructDiagnosticSeverity::Warning)
+                && d.severity == ConstructDiagnosticSeverity::Info)
     );
 }
 
@@ -311,7 +313,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
     };
     let novelty_partial =
         VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
-            1,
+            &[],
             &[vec![hit_partial.clone()]],
         );
     assert_eq!(
@@ -325,7 +327,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
     hit_full.cov_query = 88;
     let novelty_full =
         VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
-            1,
+            &[],
             &[vec![hit_full]],
         );
     assert_eq!(
@@ -333,8 +335,8 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
         ConstructNoveltyStatus::AlreadySolved
     );
 
-    // 2. Motif partitioning: beta-sheet HVGKH (his_metal_hx3h) is rejected by 3D alpha-helix gate, while SEA GSVV is flagged
-    let sheet_seq: Vec<Residue> = "LGSIVHVGKHA"
+    // 2. Motif partitioning: beta-sheet HVGKH (his_metal_hx3h) is rejected without 3D 3-ligand corroboration, while canonical 5-mer SEA GSIVV is flagged
+    let sheet_seq: Vec<Residue> = "LGSIVVHVGKHA"
         .bytes()
         .filter_map(Residue::from_ascii)
         .collect();
@@ -359,6 +361,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             atoms0: Some(&sheet_atoms),
             states_3di: None,
             refuted_3d_metal_spans: &[],
+            verified_3d_hx3h_spans: &[],
         },
     );
     assert!(
@@ -389,6 +392,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
             atoms0: None,
             states_3di: None,
             refuted_3d_metal_spans: &[],
+            verified_3d_hx3h_spans: &[],
         },
     );
     let mut dto = ChainViabilityDto {
@@ -460,6 +464,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
             high_viscosity_dipole_risk: false,
             isoelectric_point_3d: Some(7.61),
             protected_interface_residues_count: 52,
+            ..ChainSurfaceAuditDto::default()
         }),
         construct_rescue: None,
     };
@@ -759,7 +764,7 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
         .iter()
         .find(|d| d.code == "TM_IN_CYTOSOLIC")
         .expect("TM_IN_CYTOSOLIC present");
-    assert_eq!(tm_diag.span_1based, Some([747, 778]));
+    assert_eq!(tm_diag.span_1based, Some([747, 777]));
     assert_eq!(tm_diag.action_payload.as_deref(), Some("30:718"));
     let idr_diag = diags
         .iter()
@@ -1358,8 +1363,8 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
     assert!(
         flz1_diags_cyto
             .iter()
-            .any(|d| d.code == "DEAMIDATION_RAPID_HALF_LIFE_WARN"
-                && d.severity == ConstructDiagnosticSeverity::Warning)
+            .any(|d| d.code == "DEAMIDATION_HOTSPOT_INFO"
+                && d.severity == ConstructDiagnosticSeverity::Info)
     );
     assert!(
         !flz1_diags_cyto
@@ -1383,7 +1388,7 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
 
 #[test]
 fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
-    let bare_hx3h: Vec<Residue> = "AAAHQKHHAAAA"
+    let bare_hx3h: Vec<Residue> = "AAAHQKHHAAAAAAAA"
         .bytes()
         .filter_map(Residue::from_ascii)
         .collect();
@@ -1407,15 +1412,37 @@ fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
         bare_m.cofactor_hints
     );
     let mut site_hx3h = bare_hx3h;
-    site_hx3h[10] = Residue::E;
+    site_hx3h[14] = Residue::E;
     let mut site_atoms = bare_atoms;
     let mid_cb = [
         f32::midpoint(site_atoms[3].cb[0], site_atoms[7].cb[0]),
         f32::midpoint(site_atoms[3].cb[1], site_atoms[7].cb[1]),
         f32::midpoint(site_atoms[3].cb[2], site_atoms[7].cb[2]),
     ];
-    site_atoms[10].cb = [mid_cb[0] + 4.5, mid_cb[1], mid_cb[2]];
-    site_atoms[10].ca = [mid_cb[0] + 6.0, mid_cb[1], mid_cb[2]];
+    let axis = [
+        site_atoms[7].cb[0] - site_atoms[3].cb[0],
+        site_atoms[7].cb[1] - site_atoms[3].cb[1],
+        site_atoms[7].cb[2] - site_atoms[3].cb[2],
+    ];
+    // Construct an unit normal strictly perpendicular to the H4..H8 C_beta chord so
+    // d(Cb_15, mid) = 4.5 A and d(Cb_15, Cb_H) = sqrt(4.5^2 + (|axis|/2)^2) > 5.0 A >= 3.20 A.
+    let raw_perp = [-axis[1], axis[0], 0.0];
+    let perp_norm = (raw_perp[0] * raw_perp[0] + raw_perp[1] * raw_perp[1]).sqrt();
+    let perp = if perp_norm > 1e-4 {
+        [raw_perp[0] / perp_norm, raw_perp[1] / perp_norm, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    site_atoms[14].cb = [
+        mid_cb[0] + 4.5 * perp[0],
+        mid_cb[1] + 4.5 * perp[1],
+        mid_cb[2] + 4.5 * perp[2],
+    ];
+    site_atoms[14].ca = [
+        mid_cb[0] + 6.0 * perp[0],
+        mid_cb[1] + 6.0 * perp[1],
+        mid_cb[2] + 6.0 * perp[2],
+    ];
     let site_p3d = build_synthetic_precomputed_3d(&site_hx3h, site_atoms, None);
     let site_m = scan_and_partition_chain_motifs(
         &site_hx3h,
@@ -1430,7 +1457,7 @@ fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
             .cofactor_hints
             .iter()
             .any(|h| h.to_ascii_lowercase().contains("metal")),
-        "3-ligand H-x(3)-H + Glu within 4.5 A must emit cofactor hint: {:?}",
+        "3-ligand H-x(3)-H + sequence-distant Glu15 within 4.5 A must emit cofactor hint: {:?}",
         site_m.cofactor_hints
     );
 }
@@ -1514,6 +1541,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         clade_profile: Some(&clade),
         aligned_query_cols: Some(&aligned_cols),
         quaternary_interface_mask: &iface_mask,
+        include_mutagenic_rescue: true,
     });
     let cys_var = panel
         .iter()
@@ -1797,4 +1825,246 @@ fn audit_construct_fails_closed_on_missing_or_empty_clade_and_discovers_batch_se
         .batch_leaderboard
         .expect("batch leaderboard present");
     assert_eq!(lb.len(), 2);
+}
+
+#[test]
+fn wave5_info_tier_rollup_and_opt_in_rescue_default() {
+    let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
+    let q_default = ConstructAuditQuery::new(&seqs[0]);
+    assert!(
+        !q_default.include_rescue,
+        "ConstructAuditQuery::new must default include_rescue to false"
+    );
+
+    // Mutate N-terminus to initiator Met1 and conserved column 20 ('Y' -> 'A') WITHOUT explicit cluster_selector (unanchored wild-type FASTA)
+    let mut divergent = seqs[0].clone().into_bytes();
+    divergent[0] = b'M';
+    divergent[19] = b'A';
+    let fasta = format!(
+        ">unanchored_ortholog [COFACTOR=Zn(2+)]\n{}",
+        String::from_utf8(divergent).expect("ascii")
+    );
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("audit unanchored");
+    assert_eq!(rep.error_count, 0);
+    assert_eq!(rep.warning_count, 0);
+    assert!(
+        rep.info_count >= 2,
+        "expected Info items, got diagnostics: {:?}",
+        rep.diagnostics
+    );
+    assert_eq!(rep.status, ConstructPreFlightStatus::Pass);
+    assert_eq!(rep.chains[0].status, ConstructPreFlightStatus::Pass);
+    assert!(
+        rep.diagnostics.iter().any(|d| {
+            d.code == "CONSERVED_CLADE_DIVERGENCE_INFO"
+                && d.severity == ConstructDiagnosticSeverity::Info
+                && d.message.contains("Query A20 != consensus")
+        }),
+        "expected CONSERVED_CLADE_DIVERGENCE_INFO with explicit Query coord, got: {:?}",
+        rep.diagnostics
+    );
+    assert!(rep.diagnostics.iter().any(|d| {
+        d.code == "COFACTOR_SUPPLEMENTATION_HINT" && d.severity == ConstructDiagnosticSeverity::Info
+    }));
+}
+
+#[test]
+fn wave5_unanchored_internal_conserved_deletion_still_emits_error() {
+    let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
+    // Delete 4 contiguous ultraconserved residues inside columns 14..18 while leaving flanks intact
+    let deleted_internal = format!("{}{}", &seqs[0][..14], &seqs[0][18..]);
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&deleted_internal))
+        .expect("audit internal deletion");
+    assert!(
+        rep.diagnostics.iter().any(|d| {
+            d.code == "ULTRACONSERVED_VIOLATION" && d.severity == ConstructDiagnosticSeverity::Error
+        }),
+        "Multi-column internal deletion must still emit ULTRACONSERVED_VIOLATION Error when unanchored: {:?}",
+        rep.diagnostics
+    );
+}
+
+#[test]
+fn wave5_compartment_proteases_1d_hx3h_pruning_and_radical_sam_fes() {
+    let parse = |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    // Cytosolic bacterial Radical SAM enzyme with RDKR (furin), GTS (bare 3-mer), HVGKH (1D Hx3H), and CNIQCNYC (Radical SAM)
+    let nifb_like = parse("MAKRDKRLGTSAAAHVGKHAAACNIQCNYCAAAKL");
+    let m_cyto = scan_and_partition_chain_motifs(
+        &nifb_like,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        0,
+        &[],
+        None,
+    );
+    assert!(
+        !m_cyto.liability_motifs.iter().any(|s| {
+            s.contains("furin_dibasic")
+                || s.contains("dibasic_kr")
+                || s.contains("sea_autoproteolysis")
+        }),
+        "Cytosolic enzyme must suppress furin/dibasic and bare 3-mer GTS SEA false positives: {:?}",
+        m_cyto.liability_motifs
+    );
+    assert!(
+        !m_cyto
+            .cofactor_hints
+            .iter()
+            .any(|h| h.contains("His") || h.contains("H-x(3)-H")),
+        "1D sequence-only HxxxH must be pruned without 3D 3-ligand corroboration: {:?}",
+        m_cyto.cofactor_hints
+    );
+    assert!(
+        m_cyto
+            .cofactor_hints
+            .iter()
+            .any(|h| h.to_ascii_lowercase().contains("radical sam")),
+        "Radical SAM CxxxCxxC must be detected in 1D: {:?}",
+        m_cyto.cofactor_hints
+    );
+}
+
+#[test]
+fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
+    let mk_hit = |acc: &str, cid: u32| P3dStructuralSearchHitDto {
+        chain_id: cid,
+        accession: acc.to_owned(),
+        secondary_accession: Some(acc.to_owned()),
+        description: "template".to_owned(),
+        tax_id: None,
+        span_len: 300,
+        mean_plddt: None,
+        mean_b_factor: Some(20.0),
+        resolution_angstroms: Some(2.0),
+        source: "wwpdb".to_owned(),
+        license: String::new(),
+        alignment_score: 600,
+        bit_score: 280.0,
+        e_value: 1e-50,
+        pct_id_1d: 48,
+        pct_id_3di: 55,
+        cov_query: 85,
+        cov_target: 85,
+        query_start: 1,
+        query_end: 280,
+        target_start: 1,
+        target_end: 280,
+        cigar: "280M".to_owned(),
+        tm_score: 0.82,
+        superposed_rmsd_angstroms: Some(1.8),
+        lddt: Some(0.80),
+        fold_similarity_class: "same_fold".to_owned(),
+    };
+    let parsed_ab = parse_audit_chains_tolerant(
+        ">chain_A\nMDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n>chain_B\nMHHHHHHKRDEDKRDEDKRDEDKRDEDHHHHHH\n",
+    );
+    // Both distinct paralogs hit ONLY monomer chain 3ZF8_A -> must NOT masquerade as a co-complex!
+    let nov_mono = VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+        &parsed_ab.chains,
+        &[vec![mk_hit("3ZF8_A", 0)], vec![mk_hit("3ZF8_A", 0)]],
+    );
+    assert!(
+        nov_mono.shared_pdb_assemblies.is_empty(),
+        "Monomer 3ZF8_A hit by distinct paralogs must be rejected: {:?}",
+        nov_mono.shared_pdb_assemblies
+    );
+    // Distinct chains 3PDI_A + 3PDI_B -> genuine bipartite co-complex!
+    let nov_hetero = VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+        &parsed_ab.chains,
+        &[vec![mk_hit("3PDI_A", 0)], vec![mk_hit("3PDI_B", 1)]],
+    );
+    assert_eq!(nov_hetero.shared_pdb_assemblies.len(), 1);
+    assert_eq!(nov_hetero.shared_pdb_assemblies[0].pdb_id, "3PDI");
+
+    // Co-lysis pH evaluation on multi-chain audit demotes per-chain ISOELECTRIC_CRASH_PH74 to Info
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+    let fasta_ph = concat!(
+        ">acidic_subunit\nMDDDDDDDDEEEEEEEEACDEFGHIKLMNPQ\n",
+        ">neutral_pi_subunit\nMHHHHHHKRDEDKRDEDKRDEDKRDEDHHHH\n"
+    );
+    let rep_ph = svc
+        .audit_construct(&ConstructAuditQuery::new(fasta_ph))
+        .expect("audit pH pair");
+    assert!(
+        rep_ph.diagnostics.iter().all(|d| {
+            !(d.code == "ISOELECTRIC_CRASH_PH74"
+                && d.severity == ConstructDiagnosticSeverity::Warning)
+        }),
+        "Multimer co-lysis evaluation must demote per-chain ISOELECTRIC_CRASH_PH74 Warning to Info: {:?}",
+        rep_ph.diagnostics
+    );
+}
+
+#[test]
+fn wave5_nifq_mofes_hint_and_conserved_cys_local_knuckle_promotion() {
+    let nifq_seq: Vec<Residue> = concat!(
+        "METQGHIRTTCTSWSRSATNGRLTRPASIVQSMDLEPPLNCEVDFDRYVLTGVLLHAFEK",
+        "GAARSMTARRSKGFSATELDDALCPSTPLSQAFAMPNLQTAESSVEEEDLLGLLLAHTRP",
+        "DNAMSAFFAAIIAGTAMSHDHLWLAVGLYDWSELSHLLGAHVPTLAAGNTNSMRWKKYLY",
+        "RKLCEADGHISMGCTKLPTAHGAPDLLRTRRRRKTCKKPVGERSPSLLPVNGRRERFGTY",
+        "KEERQ"
+    )
+    .bytes()
+    .filter_map(Residue::from_ascii)
+    .collect();
+    let nifq_motifs = super::chain_eval::scan_and_partition_chain_motifs(
+        &nifq_seq,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        0,
+        &[],
+        None,
+    );
+    assert!(
+        nifq_motifs
+            .cofactor_hints
+            .iter()
+            .any(|h| h.contains("NifQ [Mo-3Fe-4S]")),
+        "NifQ sequence must emit O2-labile [Mo-3Fe-4S] cofactor hint: {:?}",
+        nifq_motifs.cofactor_hints
+    );
+
+    let mut surf = super::dto::ChainSurfaceAuditDto {
+        max_sap_8a: 0.4,
+        surface_aggregation_patches: Vec::new(),
+        surface_aggregation_patch_total_count: 0,
+        folded_surface_residues_count: 100,
+        disulfide_pairs: vec![
+            pvault_3d::DisulfideCysPairDto {
+                res_i_1based: 448,
+                res_j_1based: 453,
+                cb_distance_a: 4.38,
+                ca_distance_a: 4.68,
+            },
+            pvault_3d::DisulfideCysPairDto {
+                res_i_1based: 41,
+                res_j_1based: 120,
+                cb_distance_a: 3.90,
+                ca_distance_a: 5.40,
+            },
+        ],
+        exposed_free_cysteines: Vec::new(),
+        exposed_free_cysteines_total_count: 0,
+        buried_free_cysteines_count: 0,
+        metal_coordinated_cysteines_count: 0,
+        metal_coordinated_residues: Vec::new(),
+        electrostatic_patches: Vec::new(),
+        electrostatic_patch_total_count: 0,
+        dipole_moment_debye: 50.0,
+        dipole_per_100aa: 10.0,
+        high_viscosity_dipole_risk: false,
+        isoelectric_point_3d: Some(6.0),
+        protected_interface_residues_count: 0,
+    };
+    super::chain_eval::promote_conserved_cys_to_metal_coordinated(&mut surf, &[417, 429, 448, 453]);
+    assert_eq!(
+        surf.disulfide_pairs.len(),
+        1,
+        "Local C-x(4)-C conserved knuckle (448-453) must be promoted while non-local disulfide (41-120) is preserved"
+    );
+    assert_eq!(surf.disulfide_pairs[0].res_i_1based, 41);
+    assert_eq!(surf.metal_coordinated_cysteines_count, 4);
 }

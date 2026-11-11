@@ -81,6 +81,7 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
+    pub(crate) verified_3d_hx3h_spans: Vec<[u16; 2]>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
 }
 
@@ -102,6 +103,7 @@ impl PrecomputedChainSpineCore {
                 owned_atom_seq: None,
                 motif_metal_ligand_mask: Vec::new(),
                 refuted_3d_metal_spans: Vec::new(),
+                verified_3d_hx3h_spans: Vec::new(),
                 soluble_core_crop: compute_soluble_core_crop_with_anchors(
                     construct_residues,
                     &anchors,
@@ -128,6 +130,7 @@ impl PrecomputedChainSpineCore {
 
         let mut motif_metal_ligand_mask = vec![false; atoms0.len()];
         let mut refuted_3d_metal_spans = Vec::new();
+        let mut verified_3d_hx3h_spans = Vec::new();
         let mut anchors = Vec::with_capacity(metal_spans.len() + 4);
         corroborate_3d_apo_metal_spans(
             &metal_spans,
@@ -137,6 +140,18 @@ impl PrecomputedChainSpineCore {
             &mut ApoMetalCorroborationOut {
                 motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
                 refuted_3d_metal_spans: &mut refuted_3d_metal_spans,
+                anchors: &mut anchors,
+            },
+        );
+        corroborate_3d_hx3h_metal_spans(
+            construct_residues,
+            seq_for_audit,
+            &proj,
+            atoms0,
+            seq_len_u16,
+            &mut Hx3hCorroborationOut {
+                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+                verified_3d_hx3h_spans: &mut verified_3d_hx3h_spans,
                 anchors: &mut anchors,
             },
         );
@@ -156,8 +171,70 @@ impl PrecomputedChainSpineCore {
             owned_atom_seq,
             motif_metal_ligand_mask,
             refuted_3d_metal_spans,
+            verified_3d_hx3h_spans,
             soluble_core_crop,
         }
+    }
+}
+
+struct Hx3hCorroborationOut<'a> {
+    motif_metal_ligand_mask: &'a mut [bool],
+    verified_3d_hx3h_spans: &'a mut Vec<[u16; 2]>,
+    anchors: &'a mut Vec<ProtectedCoreAnchor>,
+}
+
+fn corroborate_3d_hx3h_metal_spans(
+    construct_residues: &[Residue],
+    seq_for_audit: &[Residue],
+    proj: &AtomConstructProjection,
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    seq_len_u16: u16,
+    out: &mut Hx3hCorroborationOut<'_>,
+) {
+    for (q_h0, w) in construct_residues.windows(5).enumerate() {
+        if w[0] != Residue::H || w[4] != Residue::H {
+            continue;
+        }
+        let (Some(a_h0), Some(a_h4)) = (
+            proj.construct_to_atom.get(q_h0).copied().flatten(),
+            proj.construct_to_atom.get(q_h0 + 4).copied().flatten(),
+        ) else {
+            continue;
+        };
+        if a_h4 != a_h0 + 4 || a_h4 >= atoms0.len() {
+            continue;
+        }
+        if !pvault_3d::is_alpha_helical_i_i4_segment(atoms0, a_h0) {
+            continue;
+        }
+        let Some(a_third) =
+            pvault_3d::find_3d_third_metal_ligand_near_hx3h(atoms0, seq_for_audit, a_h0)
+        else {
+            continue;
+        };
+        for a in [a_h0, a_h4, a_third] {
+            if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
+                *slot = true;
+            }
+        }
+        let Ok(s_1b) = u16::try_from(q_h0 + 1) else {
+            continue;
+        };
+        let e_1b = s_1b.saturating_add(4);
+        out.verified_3d_hx3h_spans.push([s_1b, e_1b]);
+        let third_1b = proj
+            .atom_to_construct
+            .get(a_third)
+            .copied()
+            .flatten()
+            .and_then(|q| u16::try_from(q + 1).ok());
+        let anchor_s = third_1b.map_or(s_1b, |t| s_1b.min(t));
+        let anchor_e = third_1b.map_or(e_1b, |t| e_1b.max(t));
+        out.anchors.push(ProtectedCoreAnchor::metal_cluster(
+            anchor_s,
+            anchor_e,
+            seq_len_u16,
+        ));
     }
 }
 
@@ -198,9 +275,15 @@ fn corroborate_3d_apo_metal_spans(
             .filter(|&a| a < atoms0.len())
             .collect();
 
+        let span_len = span
+            .end_pos
+            .saturating_sub(span.start_pos)
+            .saturating_add(1);
+        let requires_cross_knuckle_3d_gate = span_len >= 14;
         if !mapped_n.is_empty() && !mapped_c.is_empty() {
-            if min_cross_knuckle_cb_dist_sq(atoms0, &mapped_n, &mapped_c)
-                <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+            if !requires_cross_knuckle_3d_gate
+                || min_cross_knuckle_cb_dist_sq(atoms0, &mapped_n, &mapped_c)
+                    <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
             {
                 for &a in mapped_n.iter().chain(mapped_c.iter()) {
                     if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {

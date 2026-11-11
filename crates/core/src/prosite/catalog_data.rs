@@ -161,7 +161,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 92] = [
     },
     CuratedMotifEntry {
         id: "radical_sam_cxxxcyyc",
-        category: MotifCategory::Catalytic,
+        category: MotifCategory::CofactorMetal,
         name: "Radical SAM [4Fe-4S] CxxxCxxC Motif",
         pattern: "C-x(3)-C-x(2)-C",
         prosite_accession: None,
@@ -219,9 +219,9 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 92] = [
         id: "fe4s4_ferredoxin",
         category: MotifCategory::CofactorMetal,
         name: "4Fe-4S Ferredoxin Cluster Signature",
-        pattern: "C-x(2)-C-x(2)-C-x(3)-C-[P]",
+        pattern: "C-x(2)-C-x(2)-C-x(3)-C",
         prosite_accession: Some("PS00198"),
-        description: "Bacterial-type cubane [4Fe-4S] ferredoxin Cys4-Pro coordination motif",
+        description: "Bacterial-type cubane [4Fe-4S] ferredoxin CxxCxxCxxxC coordination motif",
     },
     CuratedMotifEntry {
         id: "rieske_2fe2s",

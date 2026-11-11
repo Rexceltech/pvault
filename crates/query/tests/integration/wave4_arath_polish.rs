@@ -627,6 +627,7 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
         clade_profile: Some(&prof_shallow),
         contact_positions: &[],
         is_exact_vault_member: false,
+        has_explicit_reference_parent: true,
     })
     .unwrap();
     assert!(eval_shallow.violations.is_empty());
@@ -639,6 +640,7 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
         clade_profile: Some(&prof_deep),
         contact_positions: &[],
         is_exact_vault_member: false,
+        has_explicit_reference_parent: true,
     })
     .unwrap();
     assert_eq!(eval_deep.violations.len(), 1);
@@ -661,6 +663,7 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
         clade_profile: Some(&prof_mid_ent),
         contact_positions: &[],
         is_exact_vault_member: false,
+        has_explicit_reference_parent: true,
     })
     .unwrap();
     assert_eq!(eval_mid.violations.len(), 1);
@@ -668,6 +671,12 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
         eval_mid.violations[0].severity_tier,
         ViolationSeverityTier::ConservativeWarning
     );
+}
+
+#[test]
+fn wave4_active_site_and_lipase_triad_errors() {
+    let kin10_wt = parse_aa(KIN10_SEQ);
+    let prof_shallow = build_synthetic_clade_profile(&kin10_wt, 5.0, None);
 
     // (d) Active-site / cofactor-contact / radical substitutions MUST emit UltraconservedError (`Error`)!
     for (idx, mutant_aa, contacts, label) in [
@@ -685,6 +694,7 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
             clade_profile: Some(&prof_shallow),
             contact_positions: contacts,
             is_exact_vault_member: false,
+            has_explicit_reference_parent: true,
         })
         .unwrap();
         assert_eq!(
@@ -715,6 +725,7 @@ fn wave4_calibrated_beta060_clade_monotonicity_and_active_site_errors() {
         clade_profile: Some(&prof_lip),
         contact_positions: &[],
         is_exact_vault_member: false,
+        has_explicit_reference_parent: true,
     })
     .unwrap();
     assert_eq!(

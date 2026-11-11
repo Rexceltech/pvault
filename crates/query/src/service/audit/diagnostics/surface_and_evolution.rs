@@ -3,9 +3,10 @@
 
 use super::super::super::ConstructRescueReportDto;
 use super::super::dto::{
-    ChainSurfaceAuditDto, ChainViabilityDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus,
-    DiagnosticActionKind, SharedPdbAssemblyDto,
+    ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto, ConstructDefectKind,
+    ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind, SharedPdbAssemblyDto,
 };
+use super::super::multimer_novelty::is_o2_labile_fes_hint;
 use super::make_chain_pass_diagnostic;
 use crate::reader::ViolationSeverityTier;
 use pvault_core::biophysics::{
@@ -34,21 +35,35 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
         action_payload: None,
     });
     if chain.cys_count >= 8 && intent == ConstructCompartmentIntent::Cytosolic {
+        let (message, remediation) = if chain.cofactor_hints.is_empty() {
+            (
+                format!(
+                    "High cysteine count ({} Cys) under reducing Cytosolic intent; maintain reducing thiol buffer hygiene.",
+                    chain.cys_count
+                ),
+                "Maintain 1-5 mM TCEP/DTT in purification and storage buffers (use SHuffle/Origami or Secreted pathway only if native structural disulfides are confirmed)."
+                    .to_owned(),
+            )
+        } else {
+            (
+                format!(
+                    "High cysteine count ({} Cys) with cofactor/metal-coordination motif(s) ({}) under reducing Cytosolic intent.",
+                    chain.cys_count,
+                    chain.cofactor_hints.join(", ")
+                ),
+                "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene with appropriate metal/cofactor supplementation; do NOT express in oxidizing SHuffle/Origami strains or Secreted pathway."
+                    .to_owned(),
+            )
+        };
         out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
+            severity: ConstructDiagnosticSeverity::Info,
             category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: None,
             code: "CYSTEINE_REDOX_RISK".to_owned(),
-            message: format!(
-                "High cysteine count ({} Cys) under reducing Cytosolic intent; disulfide scrambling risk.",
-                chain.cys_count
-            ),
-            remediation: Some(
-                "Express in disulfide-isomerase chaperone strain (SHuffle / Origami) or switch to Secreted pathway if disulfides are native."
-                    .to_owned(),
-            ),
+            message,
+            remediation: Some(remediation),
             action_kind: None,
             action_payload: None,
         });
@@ -86,19 +101,40 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
     }
 }
 
+fn format_free_cys_preview(surf: &ChainSurfaceAuditDto, total_free: usize) -> String {
+    let shown = surf.exposed_free_cysteines.len().min(4);
+    let preview = surf
+        .exposed_free_cysteines
+        .iter()
+        .take(shown)
+        .map(|c| format!("Cys{}", c.residue_1based))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if total_free > shown {
+        format!(" [{preview} (+{} more)]", total_free - shown)
+    } else if !preview.is_empty() {
+        format!(" [{preview}]")
+    } else {
+        String::new()
+    }
+}
+
 fn append_chain_3d_cys_and_disulfide_diagnostics(
     chain: &ChainViabilityDto,
     surf: &ChainSurfaceAuditDto,
     intent: ConstructCompartmentIntent,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> bool {
-    let cys_warn = !surf.exposed_free_cysteines.is_empty()
+    let cys_diag = !surf.exposed_free_cysteines.is_empty()
         && matches!(
             intent,
             ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted
         );
-    if cys_warn {
+    if cys_diag {
         let first_cys = surf.exposed_free_cysteines[0].residue_1based;
+        let total_free = usize::from(surf.exposed_free_cysteines_total_count)
+            .max(surf.exposed_free_cysteines.len());
+        let preview_clause = format_free_cys_preview(surf, total_free);
         let metal_clause = if surf.metal_coordinated_cysteines_count > 0 {
             format!(
                 ", {} metal-coordinated Cys",
@@ -107,29 +143,41 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
         } else {
             String::new()
         };
+        let (severity, remediation) = if intent == ConstructCompartmentIntent::Secreted {
+            (
+                ConstructDiagnosticSeverity::Warning,
+                "Mutate exposed unpaired free Cys to Ser/Ala to prevent intermolecular disulfide scrambling in the secretory pathway.",
+            )
+        } else {
+            (
+                ConstructDiagnosticSeverity::Info,
+                "Maintain 1-5 mM TCEP/DTT reducing buffer hygiene during purification and storage.",
+            )
+        };
         out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
+            severity,
             category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: Some([first_cys, first_cys]),
             code: "EXPOSED_FREE_CYSTEINE_3D".to_owned(),
             message: format!(
-                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
-                surf.exposed_free_cysteines.len(),
+                "{total_free} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
                 surf.disulfide_pairs.len(),
                 surf.buried_free_cysteines_count
             ),
-            remediation: Some(
-                "Mutate exposed free Cys to Ser/Ala or maintain 1-5 mM TCEP/DTT in purification buffers."
-                    .to_owned(),
-            ),
+            remediation: Some(remediation.to_owned()),
             action_kind: None,
             action_payload: None,
         });
     }
-    let disulfide_cytosolic_warn =
-        !surf.disulfide_pairs.is_empty() && intent == ConstructCompartmentIntent::Cytosolic;
+    let has_fes = chain
+        .cofactor_hints
+        .iter()
+        .any(|cf| is_o2_labile_fes_hint(cf));
+    let disulfide_cytosolic_warn = !surf.disulfide_pairs.is_empty()
+        && intent == ConstructCompartmentIntent::Cytosolic
+        && !has_fes;
     if disulfide_cytosolic_warn {
         let first_pair = &surf.disulfide_pairs[0];
         let pairs_str = surf
@@ -162,7 +210,39 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
             action_payload: Some("secreted".to_owned()),
         });
     }
-    cys_warn || disulfide_cytosolic_warn
+    cys_diag || disulfide_cytosolic_warn
+}
+
+fn format_sap_patch_message(surf: &ChainSurfaceAuditDto) -> String {
+    let shown = surf.surface_aggregation_patches.len().min(4);
+    let total_sap_u16 = surf
+        .surface_aggregation_patch_total_count
+        .max(u16::try_from(surf.surface_aggregation_patches.len()).unwrap_or(u16::MAX));
+    let total_sap = usize::from(total_sap_u16);
+    let pct_clause = if surf.folded_surface_residues_count > 0 {
+        let pct = f32::from(total_sap_u16) * 100.0 / f32::from(surf.folded_surface_residues_count);
+        format!(" ({pct:.1}% of folded surface)")
+    } else {
+        String::new()
+    };
+    let preview = surf
+        .surface_aggregation_patches
+        .iter()
+        .take(shown)
+        .map(|p| format!("{}{}", p.residue, p.residue_1based))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let preview_clause = if total_sap > shown {
+        format!(" [{preview} (+{} more)]", total_sap - shown)
+    } else if !preview.is_empty() {
+        format!(" [{preview}]")
+    } else {
+        String::new()
+    };
+    format!(
+        "{total_sap} solvent-exposed hydrophobic patch residue(s){pct_clause} with SAP-8Å >= 1.25 (max SAP-8Å = {:.2}){preview_clause}.",
+        surf.max_sap_8a
+    )
 }
 
 fn append_chain_3d_surface_diagnostics(
@@ -171,28 +251,24 @@ fn append_chain_3d_surface_diagnostics(
     intent: ConstructCompartmentIntent,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let any_cys_or_ss_warn =
+    let any_cys_or_ss_diag =
         append_chain_3d_cys_and_disulfide_diagnostics(chain, surf, intent, out);
-    let sap_warn = !surf.surface_aggregation_patches.is_empty();
-    if sap_warn {
+    let sap_diag = !surf.surface_aggregation_patches.is_empty();
+    if sap_diag {
         let first_patch = surf.surface_aggregation_patches[0].residue_1based;
         let pross_payload = format_pross_rescue_payload(chain.construct_rescue.as_ref());
         out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
+            severity: ConstructDiagnosticSeverity::Info,
             category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: Some([first_patch, first_patch]),
             code: "SURFACE_HYDROPHOBIC_PATCH_SAP".to_owned(),
-            message: format!(
-                "{} solvent-exposed hydrophobic patch residue(s) with SAP-8Å >= 1.25 (max SAP-8Å = {:.2}).",
-                surf.surface_aggregation_patches.len(),
-                surf.max_sap_8a
-            ),
+            message: format_sap_patch_message(surf),
             remediation: Some(if let Some(ref muts) = pross_payload {
-                format!("Apply evolutionarily tolerated PROSS surface solubilizing mutation(s): {muts}.")
+                format!("Optional formulation / PROSS surface solubilizing mutation(s) if high-concentration aggregation occurs: {muts}.")
             } else {
-                "Consider surface solubilizing point mutations on high-SAP hydrophobic residues.".to_owned()
+                "Include mild non-ionic detergent/glycerol if high-concentration self-association occurs, or opt in to PROSS rescue (--include-rescue).".to_owned()
             }),
             action_kind: pross_payload
                 .as_ref()
@@ -200,8 +276,8 @@ fn append_chain_3d_surface_diagnostics(
             action_payload: pross_payload,
         });
     }
-    append_chain_3d_electrostatic_diagnostics(chain, surf, out);
-    if !any_cys_or_ss_warn && !sap_warn && !surf.high_viscosity_dipole_risk {
+    let any_elec_diag = append_chain_3d_electrostatic_diagnostics(chain, surf, out);
+    if !any_cys_or_ss_diag && !sap_diag && !any_elec_diag {
         let metal_note = if surf.metal_coordinated_cysteines_count > 0 {
             format!(
                 ", {} metal-coordinated Cys",
@@ -225,47 +301,69 @@ fn append_chain_3d_surface_diagnostics(
     }
 }
 
+fn format_electrostatic_preview(surf: &ChainSurfaceAuditDto, total_ep: usize) -> String {
+    let shown = surf.electrostatic_patches.len().min(4);
+    let preview = surf
+        .electrostatic_patches
+        .iter()
+        .take(shown)
+        .map(|p| format!("{}{}", p.residue, p.residue_1based))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if total_ep > shown {
+        format!(" [{preview} (+{} more)]", total_ep - shown)
+    } else if !preview.is_empty() {
+        format!(" [{preview}]")
+    } else {
+        String::new()
+    }
+}
+
 fn append_chain_3d_electrostatic_diagnostics(
     chain: &ChainViabilityDto,
     surf: &ChainSurfaceAuditDto,
     out: &mut Vec<ConstructDiagnosticItemDto>,
-) {
+) -> bool {
+    let total_ep =
+        usize::from(surf.electrostatic_patch_total_count).max(surf.electrostatic_patches.len());
     if surf.high_viscosity_dipole_risk {
         let first_ep = surf
             .electrostatic_patches
             .first()
             .map(|p| [p.residue_1based, p.residue_1based]);
+        let preview_clause = format_electrostatic_preview(surf, total_ep);
         out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
+            severity: ConstructDiagnosticSeverity::Info,
             category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: first_ep,
             code: "ELECTROSTATIC_DIPOLE_VISCOSITY_RISK".to_owned(),
             message: format!(
-                "High 3D electrostatic dipole moment ({:.1} D, {:.1} D/100 aa) with opposite-polarity surface patches ({} patch residue(s)) risks head-to-tail self-association and high viscosity.",
+                "Elevated 3D electrostatic dipole moment ({:.1} D, {:.1} D/100 aa) with opposite-polarity surface patches ({total_ep} patch residue(s){preview_clause}) may increase viscosity at high protein concentration.",
                 surf.dipole_moment_debye,
                 surf.dipole_per_100aa,
-                surf.electrostatic_patches.len()
             ),
             remediation: Some(
-                "Maintain >= 150-300 mM NaCl ionic strength or neutralize intense surface charge patch residues."
+                "Maintain >= 150-300 mM NaCl ionic strength during purification and concentration to screen electrostatic self-association."
                     .to_owned(),
             ),
             action_kind: None,
             action_payload: None,
         });
-    } else if let Some(first_ep) = surf.electrostatic_patches.first() {
+        return true;
+    }
+    if let Some(first_ep) = surf.electrostatic_patches.first() {
+        let preview_clause = format_electrostatic_preview(surf, total_ep);
         out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
+            severity: ConstructDiagnosticSeverity::Info,
             category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
             span_1based: Some([first_ep.residue_1based, first_ep.residue_1based]),
             code: "ELECTROSTATIC_SURFACE_PATCH".to_owned(),
             message: format!(
-                "{} intense solvent-exposed electrostatic patch residue(s) detected (|Phi| >= {:.2}; top: {}{} Phi = {:+.2}, dipole = {:.1} D).",
-                surf.electrostatic_patches.len(),
+                "{total_ep} concentrated solvent-exposed electrostatic patch residue(s) detected{preview_clause} (|Phi| >= {:.2}; top: {}{} Phi = {:+.2}, dipole = {:.1} D).",
                 pvault_3d::ELECTROSTATIC_PATCH_PHI_THRESHOLD,
                 first_ep.residue,
                 first_ep.residue_1based,
@@ -279,7 +377,9 @@ fn append_chain_3d_electrostatic_diagnostics(
             action_kind: None,
             action_payload: None,
         });
+        return true;
     }
+    false
 }
 
 fn format_pross_rescue_payload(rescue: Option<&ConstructRescueReportDto>) -> Option<String> {
@@ -294,38 +394,76 @@ fn format_pross_rescue_payload(rescue: Option<&ConstructRescueReportDto>) -> Opt
         })
 }
 
+fn format_top_violation_detail(top_v: &ConstructColumnViolationDto, total_count: usize) -> String {
+    let cofactor_tag = if top_v.in_cofactor_contact {
+        ", cofactor contact"
+    } else {
+        ""
+    };
+    let lead = match top_v.defect_kind {
+        ConstructDefectKind::Substituted => {
+            let q_tok = match (&top_v.actual_residue, top_v.query_pos_1based) {
+                (Some(aa), Some(pos)) => format!("Query {aa}{pos}"),
+                (_, Some(pos)) => format!("Query aa {pos}"),
+                _ => "Query".to_owned(),
+            };
+            format!(
+                "{q_tok} != consensus '{}' (MSA col {}, H = {:.2} bits{cofactor_tag})",
+                top_v.conserved_residue, top_v.centroid_col_1based, top_v.shannon_entropy_bits
+            )
+        }
+        ConstructDefectKind::Deleted => {
+            let q_loc = top_v.query_pos_1based.map_or_else(
+                || "internal gap".to_owned(),
+                |pos| format!("near Query aa {pos}"),
+            );
+            format!(
+                "Deleted consensus '{}' {q_loc} (MSA col {}, H = {:.2} bits{cofactor_tag})",
+                top_v.conserved_residue, top_v.centroid_col_1based, top_v.shannon_entropy_bits
+            )
+        }
+    };
+    if total_count > 1 {
+        format!("{lead} (+{} more)", total_count - 1)
+    } else {
+        lead
+    }
+}
+
 pub(super) fn append_chain_evolutionary_diagnostics(
     chain: &ChainViabilityDto,
     include_rescue: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
-    if let Some(first_v) = chain.violations.first() {
-        let has_critical = chain
+    if let Some(min_tier) = chain.violations.iter().map(|v| v.severity_tier).min() {
+        let top_v = chain
             .violations
             .iter()
-            .any(|v| v.severity_tier == ViolationSeverityTier::UltraconservedError);
-        let span_pos = first_v
-            .query_pos_1based
-            .unwrap_or(first_v.centroid_col_1based);
-        let (sev, code, rem) = if has_critical {
-            (
+            .find(|v| v.severity_tier == min_tier)
+            .unwrap_or(&chain.violations[0]);
+        let span_pos = top_v.query_pos_1based.unwrap_or(top_v.centroid_col_1based);
+        let (sev, code, noun, rem) = match min_tier {
+            ViolationSeverityTier::UltraconservedError => (
                 ConstructDiagnosticSeverity::Error,
                 "ULTRACONSERVED_VIOLATION",
-                "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions.",
-            )
-        } else {
-            (
+                "conserved clade column violation(s)",
+                "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions or repair internal conserved domain deletion.",
+            ),
+            ViolationSeverityTier::ConservativeWarning => (
                 ConstructDiagnosticSeverity::Warning,
                 "CONSERVED_COLUMN_VIOLATION",
-                "Inspect conservative or moderate-entropy clade substitutions if wild-type consensus stability is required.",
-            )
+                "conserved clade column substitution(s)",
+                "Inspect conservative or moderate-entropy clade substitutions against the reference parent if consensus stability is required.",
+            ),
+            ViolationSeverityTier::CladeDivergenceInfo => (
+                ConstructDiagnosticSeverity::Info,
+                "CONSERVED_CLADE_DIVERGENCE_INFO",
+                "clade-divergent conserved column position(s)",
+                "Natural ortholog divergence relative to auto-matched homolog cluster consensus; pass an explicit reference cluster if auditing engineered point mutants.",
+            ),
         };
-        let cofactor_tag = if first_v.in_cofactor_contact {
-            ", cofactor contact"
-        } else {
-            ""
-        };
+        let detail = format_top_violation_detail(top_v, chain.violations.len());
         out.push(ConstructDiagnosticItemDto {
             severity: sev,
             category: cat,
@@ -333,13 +471,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             chain_header: Some(chain.header.clone()),
             span_1based: Some([span_pos, span_pos]),
             code: code.to_owned(),
-            message: format!(
-                "{} conserved clade column violation(s) detected (top: column {} expects '{}', H = {:.2} bits{cofactor_tag}).",
-                chain.violations.len(),
-                first_v.centroid_col_1based,
-                first_v.conserved_residue,
-                first_v.shannon_entropy_bits,
-            ),
+            message: format!("{} {noun} detected ({detail}).", chain.violations.len()),
             remediation: Some(rem.to_owned()),
             action_kind: None,
             action_payload: None,
@@ -385,7 +517,7 @@ fn append_pross_rescue_skipped_diagnostic(
 ) {
     let msg = if !include_rescue {
         Some(
-            "3D PROSS surface solubilization and SERp entropy-patch rescue disabled by query option (--no-rescue)."
+            "Mutagenic 3D PROSS/SERp rescue variants not requested (opt-in via include_rescue=true / --include-rescue)."
                 .to_owned(),
         )
     } else if chain.surface_audit.is_none() {
@@ -418,7 +550,7 @@ fn append_backup_ortholog_diagnostic(
 ) {
     if let Some(top_orth) = chain.backup_orthologs.first() {
         out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Pass,
+            severity: ConstructDiagnosticSeverity::Info,
             category: ConstructDiagnosticCategory::EvolutionaryEpistasis,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
@@ -453,7 +585,7 @@ pub(in crate::service::audit) fn append_novelty_diagnostics(
     match novelty_status {
         ConstructNoveltyStatus::AlreadySolved => {
             diagnostics.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
+                severity: ConstructDiagnosticSeverity::Info,
                 category: ConstructDiagnosticCategory::StructuralNovelty,
                 chain_index: None,
                 chain_header: None,
@@ -473,14 +605,16 @@ pub(in crate::service::audit) fn append_novelty_diagnostics(
         }
         ConstructNoveltyStatus::HomologComplexKnown => {
             diagnostics.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Pass,
+                severity: ConstructDiagnosticSeverity::Info,
                 category: ConstructDiagnosticCategory::StructuralNovelty,
                 chain_index: None,
                 chain_header: None,
                 span_1based: None,
                 code: "PDB_HOMOLOG_TEMPLATE_AVAILABLE".to_owned(),
                 message: novelty_note.to_owned(),
-                remediation: None,
+                remediation: top_pdb.as_ref().map(|id| {
+                    format!("Use homologous experimental PDB template {id} to guide domain boundaries and interface geometry.")
+                }),
                 action_kind: top_pdb
                     .as_ref()
                     .map(|_| DiagnosticActionKind::OpenPdb.into()),

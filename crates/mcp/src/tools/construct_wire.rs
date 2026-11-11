@@ -218,6 +218,7 @@ pub(super) struct McpAuditReportWire {
     pub(super) status: ConstructPreFlightStatus,
     pub(super) error_count: usize,
     pub(super) warning_count: usize,
+    pub(super) info_count: usize,
     pub(super) skipped_count: usize,
     pub(super) pass_count: usize,
     pub(super) intent: ConstructCompartmentIntent,
@@ -246,6 +247,7 @@ impl From<ConstructAuditReportDto> for McpAuditReportWire {
             status: r.status,
             error_count: r.error_count,
             warning_count: r.warning_count,
+            info_count: r.info_count,
             skipped_count: r.skipped_count,
             pass_count: r.pass_count,
             intent: r.intent,
@@ -272,7 +274,15 @@ impl From<ConstructAuditReportDto> for McpAuditReportWire {
 
 fn truncate_utf8_chars(s: &mut String, max_chars: usize) {
     if let Some((byte_idx, _)) = s.char_indices().nth(max_chars) {
-        s.truncate(byte_idx);
+        let prefix = &s[..byte_idx];
+        let min_word_cut = byte_idx / 2;
+        let clean_cut = prefix
+            .rfind([' ', ',', ';'])
+            .filter(|&idx| idx >= min_word_cut)
+            .unwrap_or(byte_idx);
+        s.truncate(clean_cut);
+        let trimmed_len = s.trim_end_matches([' ', ',', ';']).len();
+        s.truncate(trimmed_len);
         s.push_str("...");
     }
 }

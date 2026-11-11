@@ -34,6 +34,9 @@ pub struct VariantSynthesisContext<'a> {
     pub clade_profile: Option<&'a CladeConservationProfile>,
     pub aligned_query_cols: Option<&'a [Option<CentroidPos>]>,
     pub quaternary_interface_mask: &'a [bool],
+    /// When `false` (`ConstructAuditQuery.include_rescue == false`), only the non-mutating
+    /// `wt_cropped_core` variant is emitted (`INV-WAVE5-OPTION-A-RESCUE-OPTIN-6`).
+    pub include_mutagenic_rescue: bool,
 }
 
 fn collect_gated_cys_scrub_candidates(
@@ -104,6 +107,7 @@ pub fn synthesize_variant_panel_from_components(
         clade_profile: None,
         aligned_query_cols: None,
         quaternary_interface_mask: &[],
+        include_mutagenic_rescue: true,
     })
 }
 
@@ -127,6 +131,9 @@ pub fn synthesize_variant_panel_with_context(
     let mut panel = Vec::with_capacity(5);
 
     append_cropped_core_variant(ctx, wt_gravy, &mut panel);
+    if !ctx.include_mutagenic_rescue {
+        return panel;
+    }
     append_cys_scrubbed_variant(ctx, wt_gravy, full_span, &mut panel);
 
     if let Some(rescue) = ctx.construct_rescue {

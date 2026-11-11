@@ -17,7 +17,9 @@ use pvault_core::types::Residue;
 
 pub(super) struct SapAndElectrostaticsOutcome {
     pub(super) sap_scores: Vec<f32>,
+    pub(super) folded_surface_residues_count: u16,
     pub(super) electrostatic_patches: Vec<ElectrostaticPatchDto>,
+    pub(super) electrostatic_patch_total_count: u16,
     pub(super) dipole_moment_debye: f32,
     pub(super) dipole_per_100aa: f32,
     pub(super) high_viscosity_dipole_risk: bool,
@@ -88,17 +90,13 @@ fn exposed_hydro_for_residue(aa_idx: usize, hse_up: u8) -> f32 {
 fn clear_masked_sap_scores(
     sap: &mut [f32],
     input: &HseSapInput<'_>,
+    structured_flags: &[bool],
     cys_states: &[Option<CysRedoxState>],
     has_metal_cys: bool,
 ) {
-    if input.topology_exclude_mask.is_none()
-        && input.quaternary_interface_mask.is_none()
-        && !has_metal_cys
-    {
-        return;
-    }
     for (i, s) in sap.iter_mut().enumerate() {
-        if is_mask_set(input.topology_exclude_mask, i)
+        if !structured_flags.get(i).copied().unwrap_or(false)
+            || is_mask_set(input.topology_exclude_mask, i)
             || is_mask_set(input.quaternary_interface_mask, i)
             || (has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated))
         {
@@ -121,7 +119,9 @@ pub(super) fn compute_sap_and_electrostatics(
     let Some(seq) = input.residues.filter(|s| !s.is_empty() && n > 0) else {
         return SapAndElectrostaticsOutcome {
             sap_scores: sap,
+            folded_surface_residues_count: 0,
             electrostatic_patches: Vec::new(),
+            electrostatic_patch_total_count: 0,
             dipole_moment_debye: 0.0,
             dipole_per_100aa: 0.0,
             high_viscosity_dipole_risk: false,
@@ -137,6 +137,7 @@ pub(super) fn compute_sap_and_electrostatics(
     let mut salt_bridges = vec![0u8; len];
     let mut structured_flags = vec![false; len];
     let mut resolved_cbs = Vec::with_capacity(len);
+    let mut folded_surface_residues_count = 0u16;
     let exp_z_scores = match input.quality_track {
         PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
             Some(compute_experimental_bfactor_z_scores(qs, len))
@@ -151,8 +152,13 @@ pub(super) fn compute_sap_and_electrostatics(
         let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
         structured_flags[i] = !is_dipole_excluded
             && is_quality_track_structured(input.quality_track, exp_z_scores.as_deref(), i);
-        if !is_topo_excluded && !is_interface && !is_metal_cys {
-            exposed_hydro[i] = exposed_hydro_for_residue(seq[i].as_usize(), frames[i].up);
+        if structured_flags[i] && !is_topo_excluded && !is_interface {
+            if frames[i].up <= SURFACE_LIABILITY_HSE_UP_MAX {
+                folded_surface_residues_count = folded_surface_residues_count.saturating_add(1);
+            }
+            if !is_metal_cys {
+                exposed_hydro[i] = exposed_hydro_for_residue(seq[i].as_usize(), frames[i].up);
+            }
         }
         sap[i] = exposed_hydro[i];
         if !is_topo_excluded {
@@ -173,7 +179,13 @@ pub(super) fn compute_sap_and_electrostatics(
         phi: &mut phi,
         salt_bridges: &mut salt_bridges,
     });
-    clear_masked_sap_scores(&mut sap[..len], input, cys_states, has_metal_cys);
+    clear_masked_sap_scores(
+        &mut sap[..len],
+        input,
+        &structured_flags,
+        cys_states,
+        has_metal_cys,
+    );
 
     let dipole_outcome = collect_electrostatic_patches_and_dipole(&ElectrostaticPatchDipoleInput {
         resolved_cbs: &resolved_cbs,
@@ -195,7 +207,9 @@ pub(super) fn compute_sap_and_electrostatics(
 
     SapAndElectrostaticsOutcome {
         sap_scores: sap,
+        folded_surface_residues_count,
         electrostatic_patches: dipole_outcome.patches,
+        electrostatic_patch_total_count: dipole_outcome.total_count,
         dipole_moment_debye: dipole_outcome.dipole_moment_debye,
         dipole_per_100aa: dipole_outcome.dipole_per_100aa,
         high_viscosity_dipole_risk: dipole_outcome.high_viscosity_dipole_risk,
@@ -217,6 +231,7 @@ struct ElectrostaticPatchDipoleInput<'a> {
 
 struct ElectrostaticDipoleOutcome {
     patches: Vec<ElectrostaticPatchDto>,
+    total_count: u16,
     dipole_moment_debye: f32,
     dipole_per_100aa: f32,
     high_viscosity_dipole_risk: bool,
@@ -642,12 +657,14 @@ fn collect_electrostatic_patches_and_dipole(
             })
             .then_with(|| a.1.residue_1based.cmp(&b.1.residue_1based))
     });
+    let total_count = u16::try_from(tagged_patches.len()).unwrap_or(u16::MAX);
     tagged_patches.truncate(MAX_REPORTED_HOTSPOTS);
     let patches = tagged_patches.into_iter().map(|(_, p)| p).collect();
 
     if let Some(win) = best_dom {
         ElectrostaticDipoleOutcome {
             patches,
+            total_count,
             dipole_moment_debye: win.dipole_moment_debye,
             dipole_per_100aa: win.dipole_per_100aa,
             high_viscosity_dipole_risk: win.high_viscosity_dipole_risk,
@@ -655,6 +672,7 @@ fn collect_electrostatic_patches_and_dipole(
     } else {
         ElectrostaticDipoleOutcome {
             patches,
+            total_count,
             dipole_moment_debye: 0.0,
             dipole_per_100aa: 0.0,
             high_viscosity_dipole_risk: false,

@@ -1166,20 +1166,81 @@ fn test_wave3_ionizable_only_electrostatic_patches_and_hx3h_third_ligand_gate() 
         Residue::A,
         Residue::A,
         Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::A,
+        Residue::A,
     ];
     let hx3h_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); hx3h_seq.len()];
-    let hx3h_atoms = synthesize_ideal_backbone(&hx3h_seq, &hx3h_angles);
+    let mut hx3h_atoms = synthesize_ideal_backbone(&hx3h_seq, &hx3h_angles);
     assert!(
         !has_3d_third_metal_ligand_near_hx3h(&hx3h_atoms, &hx3h_seq, 2),
         "Bare alpha-helical H-x(3)-H without a 3rd C/H/D/E ligand must return false"
     );
 
-    // Add a 3rd coordinating Glu on the adjacent helical turn (`i + 3` -> idx 5, `d_CB < 8.50 Å`)
+    // Adjacent intra-helical Glu (`i + 3` -> idx 5, |5 - 2| = 3 < 6, `TPS11` surface salt-bridge false positive)
+    // MUST return false under `INV-WAVE5-HX3H-3D-ONLY-1`!
     hx3h_seq[5] = Residue::E;
     assert!(
-        has_3d_third_metal_ligand_near_hx3h(&hx3h_atoms, &hx3h_seq, 2),
-        "Alpha-helical H-x(3)-H with nearby Glu ligand within 8.50 Å must return true"
+        !has_3d_third_metal_ligand_near_hx3h(&hx3h_atoms, &hx3h_seq, 2),
+        "Intra-helical i+3 Glu salt-bridge partner (|k - i| < 6) must NOT trigger 3D H-x(3)-H metal coordination"
     );
+
+    // Sequence-distant 3rd coordinating His (`idx 13`, min(|13-2|, |13-6|) = 7 >= 6) folded back into
+    // tetrahedral coordination distance (`d_CB >= 3.20 Å` to both His2/His6 and `<= 8.00 Å` to midpoint)
+    hx3h_seq[13] = Residue::H;
+    let cb2 = hx3h_atoms[2].cb;
+    let cb6 = hx3h_atoms[6].cb;
+    let mid = [
+        f32::midpoint(cb2[0], cb6[0]),
+        f32::midpoint(cb2[1], cb6[1]),
+        f32::midpoint(cb2[2], cb6[2]),
+    ];
+    hx3h_atoms[13].ca = [mid[0] + 5.8, mid[1], mid[2]];
+    hx3h_atoms[13].cb = [mid[0] + 4.6, mid[1], mid[2]];
+    assert_eq!(
+        pvault_3d::find_3d_third_metal_ligand_near_hx3h(&hx3h_atoms, &hx3h_seq, 2),
+        Some(13),
+        "Sequence-distant 3rd coordinating His with valid tetrahedral C_beta geometry must return Some(13)"
+    );
+    assert!(has_3d_third_metal_ligand_near_hx3h(
+        &hx3h_atoms,
+        &hx3h_seq,
+        2
+    ));
+}
+
+#[test]
+fn test_wave5_idr_sap_zeroing_and_pre_truncation_patch_counts() {
+    // Wave 5 IDR masking (`dipole_exclude_mask` & `pLDDT < 50`) zeroes `SAP-8Å` & excludes from `PROSS`,
+    // while `surface_aggregation_patch_total_count` preserves true pre-truncation (> 8) counts!
+    let mut idr_and_core_seq = vec![Residue::F; 20];
+    let idr_and_core_angles =
+        vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); idr_and_core_seq.len()];
+    let idr_and_core_atoms = synthesize_ideal_backbone(&idr_and_core_seq, &idr_and_core_angles);
+    let mut idr_mask = vec![false; 20];
+    for m in &mut idr_mask[0..6] {
+        *m = true;
+    }
+    let mut plddt = vec![90u8; 20];
+    plddt[6] = 35;
+    plddt[7] = 35;
+    idr_and_core_seq[0] = Residue::W;
+    let (idr_spots, idr_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&idr_and_core_seq),
+        dipole_exclude_mask: Some(&idr_mask),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
+        ..HseSapInput::new(&idr_and_core_atoms)
+    });
+    for (k, spot) in idr_spots.iter().enumerate().take(8) {
+        assert_eq!(
+            spot.sap_8a, 0.0,
+            "IDR or pLDDT < 50 residue idx {k} must have sap_8a == 0.0"
+        );
+    }
+    assert_eq!(idr_sum.surface_aggregation_patches.len(), 8);
+    assert_eq!(idr_sum.surface_aggregation_patch_total_count, 12);
+    assert_eq!(idr_sum.folded_surface_residues_count, 12);
 }
 
 /// (`RM-120` a/b): `ResidueAtomAccumulator` atom-order & duplicate-altloc permutation invariance,

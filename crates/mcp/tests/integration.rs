@@ -1430,3 +1430,60 @@ fn test_service_vs_mcp_evaluate_construct_pdom_linker_parity() -> anyhow::Result
     assert_eq!(mcp_val["status"], serde_json::to_value(svc_report.status)?);
     Ok(())
 }
+
+#[test]
+fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> anyhow::Result<()> {
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+
+    // 1. Unanchored monomer (`fasta_query` without `cluster_id`) with catalytic D14->E substitution:
+    // Because no explicit reference parent was specified, clade divergence emits `info` (`error_count == 0`).
+    let mut unanchored_bytes = seq0.into_bytes();
+    unanchored_bytes[13] = b'E';
+    let unanchored_seq = String::from_utf8(unanchored_bytes)?;
+    let unanchored_fasta = format!(">unanchored_homolog [COFACTOR=Mg(2+)]\n{unanchored_seq}");
+    let raw_unanchored = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(501),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "fasta_query": unanchored_fasta }
+        }),
+    })?;
+    assert!(raw_unanchored.len() < MAX_MCP_RESPONSE_BYTES);
+    let unanchored_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "fasta_query": unanchored_fasta }),
+    )?;
+    assert_eq!(unanchored_val["error_count"].as_u64(), Some(0));
+    assert!(unanchored_val["info_count"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(unanchored_val["cluster_id"].as_u64(), Some(0));
+
+    // 2. 16-chain heterocomplex stays strictly below 4,096 B (`INV-5.1`) over JSON-RPC.
+    let mut fasta_16 = String::new();
+    for idx in 0..16usize {
+        use std::fmt::Write as _;
+        let _ = writeln!(fasta_16, ">subunit_{idx:02}\n{unanchored_seq}");
+    }
+    let raw_16 = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(502),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "fasta_query": fasta_16 }
+        }),
+    })?;
+    assert!(
+        raw_16.len() < MAX_MCP_RESPONSE_BYTES,
+        "16-chain MCP response exceeded 4096 B: {} B",
+        raw_16.len()
+    );
+    Ok(())
+}

@@ -110,6 +110,36 @@ pub use pvault_core::epistasis::{
     WindowedDmsReport,
 };
 
+/// Dirichlet pseudocount concentration $\alpha = 0.10$ distributed over normalized canonical
+/// 20-state [`BLOSUM62_BG_PROBS`] (`INV-WAVE5-CLADE-ENTROPY-1`).
+pub const CLADE_DIRICHLET_ALPHA: f32 = 0.10;
+
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Sequence counts in a single cluster fit within f32 mantissa for smoothed entropy"
+)]
+fn compute_dirichlet_smoothed_entropy_bits(
+    counts: &[u32; Residue::COUNT],
+    non_gap_total: u32,
+) -> f32 {
+    if non_gap_total == 0 {
+        return 20.0f32.log2();
+    }
+    let bg_sum: f32 = BLOSUM62_BG_PROBS[..20].iter().sum();
+    let inv_bg = if bg_sum > 0.0 { 1.0 / bg_sum } else { 0.05 };
+    let inv_denom = 1.0 / ((non_gap_total as f32) + CLADE_DIRICHLET_ALPHA);
+    let mut h_smooth = 0.0f32;
+    for (r_idx, &q_raw) in BLOSUM62_BG_PROBS[..20].iter().enumerate() {
+        let q_a = q_raw * inv_bg;
+        let p_a = ((counts[r_idx] as f32) + CLADE_DIRICHLET_ALPHA * q_a) * inv_denom;
+        if p_a > 0.0 {
+            h_smooth -= p_a * p_a.log2();
+        }
+    }
+    h_smooth.max(0.0)
+}
+
 /// Per-column evolutionary conservation, logo, and zero-shot DMS statistics computed across a filtered clade.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnConservationStats {
@@ -118,6 +148,9 @@ pub struct ColumnConservationStats {
     pub non_gap_count: u32,
     pub occupancy: f32,
     pub shannon_entropy_bits: f32,
+    /// Dirichlet-smoothed 20-state column entropy ($\alpha = 0.10$) preventing artificial
+    /// `H = 0.00 bits` collapse on finite clades while leaving empirical `shannon_entropy_bits` untouched.
+    pub smoothed_entropy_bits: f32,
     pub info_content_bits: f32,
     pub top_residues: [LogoResidueCount; 4],
     /// Empirical non-gap amino acid frequency distribution across the 20 canonical amino acids
@@ -203,6 +236,7 @@ impl ColumnConservationStats {
             }
         }
 
+        let smoothed_entropy_bits = compute_dirichlet_smoothed_entropy_bits(counts, non_gap_total);
         let info_content_bits = if non_gap_total > 0 {
             (occupancy * (max_entropy_bits - entropy).max(0.0)).max(0.0)
         } else {
@@ -214,6 +248,7 @@ impl ColumnConservationStats {
             non_gap_count: non_gap_total,
             occupancy,
             shannon_entropy_bits: entropy,
+            smoothed_entropy_bits,
             info_content_bits,
             top_residues: ranked,
             aa_frequencies,
@@ -221,14 +256,30 @@ impl ColumnConservationStats {
         }
     }
 
-    /// Returns `true` when this column satisfies the `RM-19` ultraconserved evolutionary lock threshold
-    /// (`non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT && occupancy >= 0.50 && shannon_entropy_bits <= 0.25`).
+    /// Empirical frequency of the dominant residue (`top_residues[0].count / non_gap_count`).
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Sequence counts in a single cluster fit within f32 mantissa"
+    )]
+    pub fn dominant_frequency(&self) -> f32 {
+        if self.non_gap_count == 0 {
+            0.0
+        } else {
+            (self.top_residues[0].count as f32) / (self.non_gap_count as f32)
+        }
+    }
+
+    /// Returns `true` when this column satisfies the Dirichlet-smoothed ultraconserved lock threshold
+    /// (`non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT && occupancy >= 0.70 && dominant_frequency >= 0.90 && smoothed_entropy_bits <= 0.25`).
     #[inline]
     #[must_use]
     pub fn is_ultraconserved(&self) -> bool {
         self.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
-            && self.occupancy >= 0.50
-            && self.shannon_entropy_bits <= 0.25
+            && self.occupancy >= 0.70
+            && self.dominant_frequency() >= 0.90
+            && self.smoothed_entropy_bits <= 0.25
     }
 }
 

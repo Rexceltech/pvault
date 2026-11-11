@@ -1,12 +1,18 @@
 //! Tolerant Multi-Chain FASTA & Raw-Sequence Parser (`pvault_query::service::audit::fasta_input`).
 
 use super::dto::{ConstructAuditReportDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus};
-use crate::colabfold::{MAX_COLABFOLD_CHAINS, MAX_COLABFOLD_QUERY_RESIDUES, ParsedFastaChain};
+use crate::colabfold::ParsedFastaChain;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus,
 };
 use pvault_core::types::Residue;
+
+/// Maximum number of polypeptide chains supported in a single Construct Audit request (`16`).
+pub const MAX_AUDIT_CHAINS: usize = 16;
+
+/// Maximum total amino-acid residues supported across all chains in a single Construct Audit request (`16,384`).
+pub const MAX_AUDIT_RESIDUES: usize = 16_384;
 
 /// Parsed multi-chain FASTA / raw amino-acid result alongside non-fatal input validation diagnostics.
 #[derive(Clone, Debug)]
@@ -22,7 +28,7 @@ struct RawAuditChainRecord {
 }
 
 /// Tolerantly parses one or more FASTA records (or `:`-separated raw amino-acid chains) up to
-/// [`MAX_COLABFOLD_CHAINS`] and [`MAX_COLABFOLD_QUERY_RESIDUES`], stripping non-IUPAC formatting
+/// [`MAX_AUDIT_CHAINS`] and [`MAX_AUDIT_RESIDUES`], stripping non-IUPAC formatting
 /// characters while recording structured validation diagnostics.
 #[must_use]
 pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
@@ -49,26 +55,26 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     }
 
     let raw_records = extract_raw_audit_records(trimmed);
-    let mut chains = Vec::new();
+    let raw_chain_count = raw_records.len();
+    let mut chains: Vec<ParsedFastaChain> = Vec::new();
     let mut diagnostics = Vec::new();
     let mut total_residues = 0usize;
+    let mut residue_budget_truncated = false;
 
-    for (idx, record) in raw_records
-        .into_iter()
-        .take(MAX_COLABFOLD_CHAINS)
-        .enumerate()
-    {
+    for (idx, record) in raw_records.into_iter().take(MAX_AUDIT_CHAINS).enumerate() {
         let Some(mut residues) =
             parse_single_audit_chain_record(idx, &record.header, &record.raw_seq, &mut diagnostics)
         else {
             continue;
         };
-        let rem = MAX_COLABFOLD_QUERY_RESIDUES.saturating_sub(total_residues);
+        let rem = MAX_AUDIT_RESIDUES.saturating_sub(total_residues);
         if rem == 0 {
+            residue_budget_truncated = true;
             break;
         }
         if residues.len() > rem {
             residues.truncate(rem);
+            residue_budget_truncated = true;
         }
         total_residues += residues.len();
         chains.push(ParsedFastaChain {
@@ -79,9 +85,69 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
         });
     }
 
+    append_truncation_and_duplicate_diagnostics(
+        raw_chain_count,
+        residue_budget_truncated,
+        &chains,
+        &mut diagnostics,
+    );
+
     TolerantParsedChains {
         chains,
         diagnostics,
+    }
+}
+
+fn append_truncation_and_duplicate_diagnostics(
+    raw_chain_count: usize,
+    residue_budget_truncated: bool,
+    chains: &[ParsedFastaChain],
+    diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+) {
+    if raw_chain_count > MAX_AUDIT_CHAINS || residue_budget_truncated {
+        diagnostics.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Warning,
+            category: ConstructDiagnosticCategory::InputValidation,
+            chain_index: None,
+            chain_header: None,
+            span_1based: None,
+            code: "AUDIT_INPUT_TRUNCATED_WARN".to_owned(),
+            message: format!(
+                "Audit input exceeded ceiling ({raw_chain_count} chain(s) submitted; capped at {MAX_AUDIT_CHAINS} chains and {MAX_AUDIT_RESIDUES} total aa)."
+            ),
+            remediation: Some(
+                "Split giant hetero-oligomeric assemblies into sub-complexes of <= 16 chains and <= 16,384 aa."
+                    .to_owned(),
+            ),
+            action_kind: None,
+            action_payload: None,
+        });
+    }
+    for (j, cj) in chains.iter().enumerate() {
+        if let Some((i, ci)) = chains[..j]
+            .iter()
+            .enumerate()
+            .find(|(_, prev)| prev.residues == cj.residues)
+        {
+            diagnostics.push(ConstructDiagnosticItemDto {
+                severity: ConstructDiagnosticSeverity::Info,
+                category: ConstructDiagnosticCategory::InputValidation,
+                chain_index: Some(j),
+                chain_header: Some(cj.header.clone()),
+                span_1based: None,
+                code: "DUPLICATE_CHAIN_SEQUENCE".to_owned(),
+                message: format!(
+                    "Chain #{} ('{}') is sequence-identical to Chain #{} ('{}'); auditing as homo-oligomeric subunit stoichiometry.",
+                    j + 1,
+                    cj.header,
+                    i + 1,
+                    ci.header
+                ),
+                remediation: None,
+                action_kind: None,
+                action_payload: None,
+            });
+        }
     }
 }
 
@@ -234,9 +300,11 @@ pub(super) fn finalize_empty_audit_report(
     diagnostics: Vec<ConstructDiagnosticItemDto>,
 ) -> ConstructAuditReportDto {
     let mut rep = ConstructAuditReportDto {
+        vault: None,
         status: ConstructPreFlightStatus::Error,
         error_count: 0,
         warning_count: 0,
+        info_count: 0,
         skipped_count: 0,
         pass_count: 0,
         intent,
@@ -275,6 +343,11 @@ pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReport
         .iter()
         .filter(|d| d.severity == ConstructDiagnosticSeverity::Warning)
         .count();
+    report.info_count = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == ConstructDiagnosticSeverity::Info)
+        .count();
     report.skipped_count = report
         .diagnostics
         .iter()
@@ -285,5 +358,24 @@ pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReport
         .iter()
         .filter(|d| d.severity == ConstructDiagnosticSeverity::Pass)
         .count();
+    for chain in &mut report.chains {
+        let c_err = report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.chain_index == Some(chain.chain_index)
+                    && d.severity == ConstructDiagnosticSeverity::Error
+            })
+            .count();
+        let c_warn = report
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.chain_index == Some(chain.chain_index)
+                    && d.severity == ConstructDiagnosticSeverity::Warning
+            })
+            .count();
+        chain.status = ConstructPreFlightStatus::from_counts(c_err, c_warn);
+    }
     report.status = ConstructPreFlightStatus::from_counts(report.error_count, report.warning_count);
 }

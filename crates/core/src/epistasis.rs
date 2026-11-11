@@ -44,8 +44,8 @@ pub const MIN_EPISTASIS_SEQ_SEP: usize = 3;
 /// Maximum number of candidate construct sequences evaluated in a single hoisted batch call (`RM-43`).
 pub const MAX_CONSTRUCT_BATCH_SIZE: usize = 128;
 
-/// Maximum candidate construct amino-acid length (`RM-43`).
-pub const MAX_CONSTRUCT_SEQ_LEN: usize = 4096;
+/// Maximum candidate construct amino-acid length (`RM-43`, `INV-WAVE5-16CHAIN-16K-AUDIT-1`).
+pub const MAX_CONSTRUCT_SEQ_LEN: usize = 16_384;
 
 /// Maximum column span width $W = \text{col\_end} - \text{col\_start} + 1$ for windowed saturation mutagenesis (`RM-43`).
 pub const MAX_DMS_WINDOW_COLS: u16 = 64;

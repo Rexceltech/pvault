@@ -32,9 +32,9 @@ pub use crate::hse::{
     compute_experimental_bfactor_z_scores, compute_outward_sidechain_unit_vector,
     compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
     compute_spatial_conservation_hse_sap_with_input, detect_3d_metal_and_disulfide_anchor_spans,
-    detect_serp_crystallization_patches, has_3d_third_metal_ligand_near_hx3h,
-    is_alpha_helical_i_i4_segment, is_helical_or_sheet_core, is_residue_in_alpha_helix_3d,
-    mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
+    detect_serp_crystallization_patches, find_3d_third_metal_ligand_near_hx3h,
+    has_3d_third_metal_ligand_near_hx3h, is_alpha_helical_i_i4_segment, is_helical_or_sheet_core,
+    is_residue_in_alpha_helix_3d, mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,

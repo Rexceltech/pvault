@@ -641,6 +641,7 @@ fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_term
         clade_profile: Some(&prof),
         contact_positions: &[10, 35],
         is_exact_vault_member: true,
+        has_explicit_reference_parent: true,
     })
     .expect("eval");
 

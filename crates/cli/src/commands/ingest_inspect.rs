@@ -1099,12 +1099,24 @@ fn print_audit_construct_text(
     resolved_cid: Option<u32>,
     val: &serde_json::Value,
 ) {
+    print!("{}", format_audit_construct_text(args, resolved_cid, val));
+}
+
+fn format_audit_construct_text(
+    args: &crate::AuditArgs,
+    resolved_cid: Option<u32>,
+    val: &serde_json::Value,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(1024);
     let status = val["status"]
         .as_str()
         .unwrap_or("pass")
         .to_ascii_uppercase();
     let err_cnt = val["error_count"].as_u64().unwrap_or(0);
     let warn_cnt = val["warning_count"].as_u64().unwrap_or(0);
+    let info_cnt = val["info_count"].as_u64().unwrap_or(0);
     let skipped_cnt = val["skipped_count"].as_u64().unwrap_or(0);
     let pass_cnt = val["pass_count"].as_u64().unwrap_or(0);
     let n_chains = val["chains"].as_array().map_or(0, Vec::len);
@@ -1113,13 +1125,14 @@ fn print_audit_construct_text(
         None if n_chains > 1 => format!("{n_chains}-Chain Complex in {}", args.vault.display()),
         None => format!("De Novo in {}", args.vault.display()),
     };
-    println!(
-        "Pre-Flight Construct Audit ({scope_label}): {status} [errors={err_cnt}, warnings={warn_cnt}, passed={pass_cnt}, skipped={skipped_cnt}]"
+    let _ = writeln!(
+        out,
+        "Pre-Flight Construct Audit ({scope_label}): {status} [errors={err_cnt}, warnings={warn_cnt}, info={info_cnt}, passed={pass_cnt}, skipped={skipped_cnt}]"
     );
     if let Some(diags) = val.get("diagnostics").and_then(serde_json::Value::as_array)
         && !diags.is_empty()
     {
-        println!("  Pre-Flight Diagnostics ({}):", diags.len());
+        let _ = writeln!(out, "  Pre-Flight Diagnostics ({}):", diags.len());
         for d in diags {
             let sev = d["severity"]
                 .as_str()
@@ -1128,24 +1141,44 @@ fn print_audit_construct_text(
             let cat = d["category"].as_str().unwrap_or("sequence");
             let code = d["code"].as_str().unwrap_or("-");
             let msg = d["message"].as_str().unwrap_or("-");
-            println!("    [{sev:<7}] ({cat:<9}) {code}: {msg}");
+            let chain_prefix = if n_chains > 1
+                && let Some(c_idx) = d["chain_index"].as_u64()
+            {
+                let c_hdr = d["chain_header"].as_str().unwrap_or("-");
+                format!("[Chain #{}: {c_hdr}] ", c_idx + 1)
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "    [{sev:<7}] ({cat:<9}) {chain_prefix}{code}: {msg}");
             if let Some(rem) = d["remediation"].as_str() {
-                println!("              Remediation: {rem}");
+                let _ = writeln!(out, "              Remediation: {rem}");
             }
         }
     }
     if let Some(chains) = val.get("chains").and_then(serde_json::Value::as_array) {
         for ch in chains {
-            print_audit_chain_text(ch, chains.len() > 1);
+            append_audit_chain_text(&mut out, ch, chains.len() > 1);
         }
     }
+    append_batch_and_dms_audit_text(&mut out, args.top_k.max(1), val);
+    out
+}
+
+fn append_batch_and_dms_audit_text(out: &mut String, top_k: usize, val: &serde_json::Value) {
+    use std::fmt::Write as _;
+
     if let Some(lb) = val
         .get("batch_leaderboard")
         .and_then(serde_json::Value::as_array)
     {
-        println!("  Batch Construct Leaderboard ({} candidates):", lb.len());
-        for row in lb.iter().take(args.top_k.max(1)) {
-            println!(
+        let _ = writeln!(
+            out,
+            "  Batch Construct Leaderboard ({} candidates):",
+            lb.len()
+        );
+        for row in lb.iter().take(top_k) {
+            let _ = writeln!(
+                out,
                 "    #{:<3} {:<24} score={:+.3} (indep={:+.3}, epistatic={:+.3}, muts={}, ultra_viol={}, top_defect={})",
                 row["rank"].as_u64().unwrap_or(0),
                 row["construct_label"].as_str().unwrap_or("-"),
@@ -1159,13 +1192,16 @@ fn print_audit_construct_text(
         }
     }
     if let Some(dms) = val.get("dms_window") {
-        print_dms_window_text(args.top_k.max(1), dms);
+        append_dms_window_text(out, top_k, dms);
     }
 }
 
-fn print_audit_chain_text(ch: &serde_json::Value, multi_chain: bool) {
+fn append_audit_chain_text(out: &mut String, ch: &serde_json::Value, multi_chain: bool) {
+    use std::fmt::Write as _;
+
     if multi_chain {
-        println!(
+        let _ = writeln!(
+            out,
             "  Chain [{}] '{}' (len={}, cluster_id={:?}):",
             ch["chain_index"].as_u64().unwrap_or(0),
             ch["header"].as_str().unwrap_or("-"),
@@ -1178,9 +1214,14 @@ fn print_audit_chain_text(ch: &serde_json::Value, multi_chain: bool) {
         .and_then(serde_json::Value::as_array)
         && !variants.is_empty()
     {
-        println!("  Synthesized Construct Variants ({}):", variants.len());
+        let _ = writeln!(
+            out,
+            "  Synthesized Construct Variants ({}):",
+            variants.len()
+        );
         for v in variants {
-            println!(
+            let _ = writeln!(
+                out,
                 "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}]",
                 v["variant_id"].as_str().unwrap_or("-"),
                 v["label"].as_str().unwrap_or("-"),
@@ -1191,10 +1232,21 @@ fn print_audit_chain_text(ch: &serde_json::Value, multi_chain: bool) {
             );
         }
     }
-    if let Some(fit) = ch.get("construct_fitness") {
-        println!("  Single Construct Fitness: {fit}");
+    if let Some(fit) = ch.get("construct_fitness")
+        && fit.is_object()
+    {
+        let total = fit["total_score"].as_f64().unwrap_or(0.0);
+        let indep = fit["delta_log_odds"].as_f64().unwrap_or(0.0);
+        let epistatic = fit["epistatic_delta"].as_f64().unwrap_or(0.0);
+        let muts = fit["mutated_sites"].as_u64().unwrap_or(0);
+        let effect = fit["effect_class"].as_str().unwrap_or("neutral_like");
+        let _ = writeln!(
+            out,
+            "  Single Construct Fitness: ΔE_total = {total:+.2} (ΔE_indep = {indep:+.2}, ΔE_epistatic = {epistatic:+.2}, muts = {muts}, effect = {effect})"
+        );
     }
-    println!(
+    let _ = writeln!(
+        out,
         "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
         ch["has_signal_peptide"].as_bool().unwrap_or(false),
         ch["signal_peptide_cleavage_pos"].as_u64(),
@@ -1203,12 +1255,15 @@ fn print_audit_chain_text(ch: &serde_json::Value, multi_chain: bool) {
         ch["longest_idr"].as_u64().unwrap_or(0),
     );
     if let Some(rescue) = ch.get("construct_rescue") {
-        print_construct_rescue_text(rescue);
+        append_construct_rescue_text(out, rescue);
     }
 }
 
-fn print_dms_window_text(top_k: usize, dms: &serde_json::Value) {
-    println!(
+fn append_dms_window_text(out: &mut String, top_k: usize, dms: &serde_json::Value) {
+    use std::fmt::Write as _;
+
+    let _ = writeln!(
+        out,
         "  Windowed In-Silico DMS [{}..={}]: mutable_cols={}, locked_cols={} (mask={})",
         dms["col_start"].as_u64().unwrap_or(0),
         dms["col_end"].as_u64().unwrap_or(0),
@@ -1217,9 +1272,10 @@ fn print_dms_window_text(top_k: usize, dms: &serde_json::Value) {
         dms["locked_columns_hex"].as_str().unwrap_or("0x0"),
     );
     if let Some(singles) = dms["top_single_mutants"].as_array() {
-        println!("    Top Single Mutants ({}):", singles.len());
+        let _ = writeln!(out, "    Top Single Mutants ({}):", singles.len());
         for m in singles.iter().take(top_k) {
-            println!(
+            let _ = writeln!(
+                out,
                 "      #{:<2} {:<8} score={:+.3} (indep={:+.3}, epistatic={:+.3}, locked={})",
                 m["rank"].as_u64().unwrap_or(0),
                 m["mutation_code"].as_str().unwrap_or("-"),
@@ -1231,9 +1287,14 @@ fn print_dms_window_text(top_k: usize, dms: &serde_json::Value) {
         }
     }
     if let Some(doubles) = dms["top_double_mutants"].as_array() {
-        println!("    Top Synergistic Double Mutants ({}):", doubles.len());
+        let _ = writeln!(
+            out,
+            "    Top Synergistic Double Mutants ({}):",
+            doubles.len()
+        );
         for m in doubles.iter().take(top_k) {
-            println!(
+            let _ = writeln!(
+                out,
                 "      #{:<2} {:<16} score={:+.3} (indep={:+.3}, synergy={:+.3}, mi_apc={:.3})",
                 m["rank"].as_u64().unwrap_or(0),
                 m["mutation_code"].as_str().unwrap_or("-"),
@@ -1246,9 +1307,12 @@ fn print_dms_window_text(top_k: usize, dms: &serde_json::Value) {
     }
 }
 
-fn print_construct_rescue_text(rescue: &serde_json::Value) {
+fn append_construct_rescue_text(out: &mut String, rescue: &serde_json::Value) {
+    use std::fmt::Write as _;
+
     let nd = &rescue["n_degron_audit"];
-    println!(
+    let _ = writeln!(
+        out,
         "  Wet-Lab Construct Rescue (E16/E18/E19): N-term={}{}, MAP={} ({}%), recommendation={}",
         nd["first_residue"].as_str().unwrap_or("?"),
         nd["penultimate_residue"].as_str().unwrap_or("?"),
@@ -1259,9 +1323,10 @@ fn print_construct_rescue_text(rescue: &serde_json::Value) {
     if let Some(muts) = rescue["pross_rescue_mutations"].as_array()
         && !muts.is_empty()
     {
-        println!("    PROSS Surface Rescue Mutations ({}):", muts.len());
+        let _ = writeln!(out, "    PROSS Surface Rescue Mutations ({}):", muts.len());
         for m in muts {
-            println!(
+            let _ = writeln!(
+                out,
                 "      {}{}{} (SAP={:.2}, dSAP={:+.2}, freq={}%, log2_odds={:+.2})",
                 m["wt_aa"].as_str().unwrap_or("?"),
                 m["position_1based"].as_u64().unwrap_or(0),
@@ -1276,7 +1341,7 @@ fn print_construct_rescue_text(rescue: &serde_json::Value) {
     if let Some(patches) = rescue["serp_patches"].as_array()
         && !patches.is_empty()
     {
-        println!("    SERP Crystallization Patches ({}):", patches.len());
+        let _ = writeln!(out, "    SERP Crystallization Patches ({}):", patches.len());
         for p in patches {
             let subs = p["suggested_substitutions"].as_array().map_or_else(
                 || "-".to_owned(),
@@ -1287,7 +1352,8 @@ fn print_construct_rescue_text(rescue: &serde_json::Value) {
                         .join("+")
                 },
             );
-            println!(
+            let _ = writeln!(
+                out,
                 "      {} [motif={} {}..={}, H={:.2} bits, mean_SAP={:.2}, trevino_guarded={}]",
                 subs,
                 p["motif"].as_str().unwrap_or("-"),
@@ -1524,5 +1590,32 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
         args.max_active_cols = 1;
         let err = build_cli_audit_json_value(&args, None).expect_err("max_active_cols=1 must fail");
         assert!(err.to_string().contains("--max-active-cols"));
+    }
+
+    #[test]
+    fn cmd_audit_formats_info_count_multimer_chain_attribution_and_clean_fitness() {
+        let (_tmp, vault_path) = write_test_cli_vault();
+        let mut multi_args = default_audit_args(vault_path);
+        multi_args.include_rescue = false;
+        multi_args.fasta = Some(
+            ">subA [COFACTOR=Zn(2+)]\nMKVLWALLVTFLAGACDEFGHIKL\n>subB\nMADEELLKKADEELLKKADEELLK"
+                .to_owned(),
+        );
+        let (multi_cid, multi_val) =
+            build_cli_audit_json_value(&multi_args, None).expect("multimer audit");
+        assert!(multi_val["info_count"].as_u64().unwrap_or(0) >= 1);
+        let rendered = format_audit_construct_text(&multi_args, multi_cid, &multi_val);
+        assert!(
+            rendered.contains("info="),
+            "CLI banner must include info=<N>: {rendered}"
+        );
+        assert!(
+            rendered.contains("[Chain #1: subA]"),
+            "Multimer CLI diagnostics must attribute subunit header: {rendered}"
+        );
+        assert!(
+            rendered.contains("ΔE_total =") && !rendered.contains("\"delta_log_odds\":"),
+            "CLI fitness line must format ΔE cleanly instead of raw JSON: {rendered}"
+        );
     }
 }

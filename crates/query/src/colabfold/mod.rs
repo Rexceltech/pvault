@@ -53,8 +53,11 @@ pub use multimer::{
 /// Maximum total residues allowed across all chains in a single `ColabFold` request (`4,096`).
 pub const MAX_COLABFOLD_QUERY_RESIDUES: usize = 4_096;
 
-/// Maximum number of polypeptide chains in a multimer request (`8`).
+/// Maximum number of polypeptide chains in a multimer `.a3m` synthesis request (`8`).
 pub const MAX_COLABFOLD_CHAINS: usize = 8;
+
+/// Maximum number of polypeptide chains supported in fast pre-flight taxonomic/operon species pairing (`16`).
+pub const MAX_PAIRING_CHAINS: usize = 16;
 
 /// Hard ceiling on decoded MSA rows returned by a single `ColabFold` synthesis call (`16,384`).
 pub const MAX_COLABFOLD_MSA_ROWS: u32 = 16_384;

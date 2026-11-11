@@ -593,10 +593,16 @@ pub struct SpatialConservationSummaryDto {
     pub max_sap_8a: f32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_aggregation_patches: Vec<SurfaceAggregationPatchDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub surface_aggregation_patch_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub folded_surface_residues_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disulfide_pairs: Vec<DisulfideCysPairDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exposed_free_cysteines: Vec<ExposedFreeCysDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub exposed_free_cysteines_total_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub buried_free_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -605,6 +611,8 @@ pub struct SpatialConservationSummaryDto {
     pub metal_coordinated_residues: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub electrostatic_patches: Vec<ElectrostaticPatchDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub electrostatic_patch_total_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub dipole_moment_debye: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]

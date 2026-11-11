@@ -383,6 +383,28 @@ fn record_hotspot_quadrant_and_candidate(
     }
 }
 
+fn finalize_sorted_hotspots_and_sap_patches(
+    surface_hotspot_candidates: &mut Vec<HotspotResidueDto>,
+    sap_patch_candidates: &mut Vec<SurfaceAggregationPatchDto>,
+) -> u16 {
+    surface_hotspot_candidates.sort_by(|a, b| {
+        a.contact_entropy_8a
+            .total_cmp(&b.contact_entropy_8a)
+            .then_with(|| a.shannon_entropy_bits.total_cmp(&b.shannon_entropy_bits))
+            .then_with(|| a.residue_idx.cmp(&b.residue_idx))
+    });
+    surface_hotspot_candidates.truncate(MAX_REPORTED_HOTSPOTS);
+
+    sap_patch_candidates.sort_by(|a, b| {
+        b.sap_8a
+            .total_cmp(&a.sap_8a)
+            .then_with(|| a.residue_1based.cmp(&b.residue_1based))
+    });
+    let total_count = u16::try_from(sap_patch_candidates.len()).unwrap_or(u16::MAX);
+    sap_patch_candidates.truncate(MAX_REPORTED_HOTSPOTS);
+    total_count
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Chain length n <= 65535 and sums <= 65535 * 255 = 16,711,425 < 2^24 are exact in IEEE-754 f32 mantissa"
@@ -407,10 +429,7 @@ fn build_spatial_summary_and_hotspots(
 
     for (i, frame) in frames.iter().enumerate() {
         let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
-        let up = frame.up;
-        let down = frame.down;
-        let c8 = frame.c8;
-        let c10 = up.saturating_add(down);
+        let (up, down, c8) = (frame.up, frame.down, frame.c8);
         let (h_8a, h_1d, is_mapped) = resolve_residue_entropies(map_buf, i);
         let quadrant = HotspotQuadrant::classify_pooled(h_8a, h_1d, c8, up);
         record_hotspot_quadrant_and_candidate(
@@ -455,7 +474,7 @@ fn build_spatial_summary_and_hotspots(
             hse_up: up,
             hse_down: down,
             coord_8a: c8,
-            coord_10a: c10,
+            coord_10a: up.saturating_add(down),
             shannon_entropy_bits: h_1d,
             contact_entropy_8a: h_8a,
             quadrant,
@@ -464,20 +483,10 @@ fn build_spatial_summary_and_hotspots(
         });
     }
 
-    surface_hotspot_candidates.sort_by(|a, b| {
-        a.contact_entropy_8a
-            .total_cmp(&b.contact_entropy_8a)
-            .then_with(|| a.shannon_entropy_bits.total_cmp(&b.shannon_entropy_bits))
-            .then_with(|| a.residue_idx.cmp(&b.residue_idx))
-    });
-    surface_hotspot_candidates.truncate(MAX_REPORTED_HOTSPOTS);
-
-    sap_patch_candidates.sort_by(|a, b| {
-        b.sap_8a
-            .total_cmp(&a.sap_8a)
-            .then_with(|| a.residue_1based.cmp(&b.residue_1based))
-    });
-    sap_patch_candidates.truncate(MAX_REPORTED_HOTSPOTS);
+    let surface_aggregation_patch_total_count = finalize_sorted_hotspots_and_sap_patches(
+        &mut surface_hotspot_candidates,
+        &mut sap_patch_candidates,
+    );
 
     let inv_n = 1.0 / (n as f32);
     let summary = SpatialConservationSummaryDto {
@@ -489,12 +498,16 @@ fn build_spatial_summary_and_hotspots(
         top_surface_hotspots: surface_hotspot_candidates,
         max_sap_8a,
         surface_aggregation_patches: sap_patch_candidates,
+        surface_aggregation_patch_total_count,
+        folded_surface_residues_count: sap_elec.folded_surface_residues_count,
         disulfide_pairs: cys_audit.disulfide_pairs,
         exposed_free_cysteines: cys_audit.exposed_free_cysteines,
+        exposed_free_cysteines_total_count: cys_audit.exposed_free_cysteines_total_count,
         buried_free_cysteines_count: cys_audit.buried_free_cysteines_count,
         metal_coordinated_cysteines_count: cys_audit.metal_coordinated_cysteines_count,
         metal_coordinated_residues: cys_audit.metal_coordinated_residues,
         electrostatic_patches: sap_elec.electrostatic_patches,
+        electrostatic_patch_total_count: sap_elec.electrostatic_patch_total_count,
         dipole_moment_debye: sap_elec.dipole_moment_debye,
         dipole_per_100aa: sap_elec.dipole_per_100aa,
         high_viscosity_dipole_risk: sap_elec.high_viscosity_dipole_risk,
@@ -560,12 +573,16 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
                 top_surface_hotspots: Vec::new(),
                 max_sap_8a: 0.0,
                 surface_aggregation_patches: Vec::new(),
+                surface_aggregation_patch_total_count: 0,
+                folded_surface_residues_count: 0,
                 disulfide_pairs: Vec::new(),
                 exposed_free_cysteines: Vec::new(),
+                exposed_free_cysteines_total_count: 0,
                 buried_free_cysteines_count: 0,
                 metal_coordinated_cysteines_count: 0,
                 metal_coordinated_residues: Vec::new(),
                 electrostatic_patches: Vec::new(),
+                electrostatic_patch_total_count: 0,
                 dipole_moment_debye: 0.0,
                 dipole_per_100aa: 0.0,
                 high_viscosity_dipole_risk: false,

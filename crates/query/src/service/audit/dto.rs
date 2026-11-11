@@ -94,8 +94,14 @@ const fn is_zero_u16(v: &u16) -> bool {
 pub struct ChainSurfaceAuditDto {
     pub max_sap_8a: f32,
     pub surface_aggregation_patches: Vec<pvault_3d::SurfaceAggregationPatchDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub surface_aggregation_patch_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub folded_surface_residues_count: u16,
     pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
     pub exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub exposed_free_cysteines_total_count: u16,
     pub buried_free_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
@@ -103,6 +109,8 @@ pub struct ChainSurfaceAuditDto {
     pub metal_coordinated_residues: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub electrostatic_patches: Vec<pvault_3d::ElectrostaticPatchDto>,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub electrostatic_patch_total_count: u16,
     #[serde(default)]
     pub dipole_moment_debye: f32,
     #[serde(default)]
@@ -345,9 +353,12 @@ impl ConstructDiagnosticItemDto {
 /// Unified Pre-Flight Construct Audit report returned across REST, CLI, MCP, Python SDK, and Web Workbench.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ConstructAuditReportDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
     pub status: ConstructPreFlightStatus,
     pub error_count: usize,
     pub warning_count: usize,
+    pub info_count: usize,
     pub skipped_count: usize,
     pub pass_count: usize,
     pub intent: ConstructCompartmentIntent,
@@ -412,7 +423,7 @@ impl<'a> ConstructAuditQuery<'a> {
             top_k: 16,
             dms_top_k: None,
             include_epistasis: false,
-            include_rescue: true,
+            include_rescue: false,
             batch_construct_seqs: None,
             dms_span_1idx: None,
         }

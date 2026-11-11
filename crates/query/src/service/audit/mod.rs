@@ -27,7 +27,9 @@ pub use dto::{
     ConstructDiagnosticItemDto, ConstructNoveltyStatus, DEFAULT_MAX_ACTIVE_COLS,
     DiagnosticActionKind, OrthologBackupDto, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
 };
-pub use fasta_input::{TolerantParsedChains, parse_audit_chains_tolerant};
+pub use fasta_input::{
+    MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
+};
 pub use surface_and_rescue::{
     Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,
 };
@@ -39,8 +41,8 @@ pub use variants::{
 use super::VaultService;
 use super::colabfold::{ChainClusterHitCsr, boost_shared_quaternary_template_hits};
 use crate::colabfold::{
-    MAX_COLABFOLD_QUERY_RESIDUES, MultimerChainTaxInput, MultimerPairingSummary, ParsedFastaChain,
-    SynthesizedMsaBundle, SynthesizedPairedMsa, count_paired_species_and_operons_from_hits,
+    MultimerChainTaxInput, MultimerPairingSummary, ParsedFastaChain, SynthesizedMsaBundle,
+    SynthesizedPairedMsa, count_paired_species_and_operons_from_hits,
 };
 use crate::reader::{
     HoistedClusterEpistasisTable, MAX_CONSTRUCT_BATCH_SIZE, MAX_DMS_WINDOW_COLS, VaultSearchExt,
@@ -310,9 +312,9 @@ impl<S: VaultStorage> VaultService<S> {
             if chain.residues.is_empty() {
                 anyhow::bail!("Query sequence cannot be empty");
             }
-            if chain.residues.len() > MAX_COLABFOLD_QUERY_RESIDUES {
+            if chain.residues.len() > MAX_AUDIT_RESIDUES {
                 anyhow::bail!(
-                    "Query length ({}) exceeds maximum ({MAX_COLABFOLD_QUERY_RESIDUES})",
+                    "Query length ({}) exceeds maximum ({MAX_AUDIT_RESIDUES})",
                     chain.residues.len()
                 );
             }
@@ -370,6 +372,7 @@ impl<S: VaultStorage> VaultService<S> {
         let chain_spines = self.precompute_chain_spines(
             input.parsed_chains,
             input.primary_clusters,
+            input.per_chain_hits,
             input.explicit_cid,
         );
 
@@ -404,25 +407,22 @@ impl<S: VaultStorage> VaultService<S> {
             chains.push(chain_dto);
         }
 
+        Self::evaluate_complex_colysis_ph_diagnostics(
+            input.parsed_chains,
+            &chains,
+            &mut diagnostics,
+        );
         let pairing_eval = self.evaluate_complex_pairing_and_compartments(
             &chains,
             input.paired_msa,
             input.precomputed_paired_counts,
             &mut diagnostics,
         );
-        let any_verified_3d_cofactor = chain_spines.iter().any(|sp| {
-            sp.pre_resolved_3d
-                .as_ref()
-                .is_some_and(|c| !c.resolved_3d.bound_cofactors.is_empty())
-        }) || chains.iter().any(|c| {
-            c.surface_audit
-                .as_ref()
-                .is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
-        });
+        let any_verified_3d_cofactor = has_any_verified_3d_cofactor(&chain_spines, &chains);
         let cofactor_summary =
             Self::collect_complex_cofactors(&chains, any_verified_3d_cofactor, &mut diagnostics);
         let novelty_eval =
-            Self::evaluate_stage5_pdb_novelty(input.parsed_chains.len(), input.per_chain_hits);
+            Self::evaluate_stage5_pdb_novelty(input.parsed_chains, input.per_chain_hits);
         append_novelty_diagnostics(
             novelty_eval.novelty_status,
             &novelty_eval.novelty_note,
@@ -437,9 +437,11 @@ impl<S: VaultStorage> VaultService<S> {
         )?;
 
         let mut report = ConstructAuditReportDto {
+            vault: None,
             status: ConstructPreFlightStatus::Pass,
             error_count: 0,
             warning_count: 0,
+            info_count: 0,
             skipped_count: 0,
             pass_count: 0,
             intent: input.query.intent,
@@ -460,4 +462,19 @@ impl<S: VaultStorage> VaultService<S> {
         recompute_report_counts_and_sort(&mut report);
         Ok(report)
     }
+}
+
+fn has_any_verified_3d_cofactor(
+    chain_spines: &[chain_eval::PrecomputedChainSpine],
+    chains: &[ChainViabilityDto],
+) -> bool {
+    chain_spines.iter().any(|sp| {
+        sp.pre_resolved_3d
+            .as_ref()
+            .is_some_and(|c| !c.resolved_3d.bound_cofactors.is_empty())
+    }) || chains.iter().any(|c| {
+        c.surface_audit
+            .as_ref()
+            .is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
+    })
 }
