@@ -555,6 +555,7 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) projection: Option<AtomConstructProjection>,
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
+    pub(crate) refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
 }
 
@@ -575,6 +576,7 @@ impl PrecomputedChainSpineCore {
                 projection: None,
                 owned_atom_seq: None,
                 motif_metal_ligand_mask: Vec::new(),
+                refuted_3d_metal_spans: Vec::new(),
                 soluble_core_crop: compute_soluble_core_crop_with_anchors(
                     construct_residues,
                     &anchors,
@@ -600,14 +602,18 @@ impl PrecomputedChainSpineCore {
         let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(construct_residues);
 
         let mut motif_metal_ligand_mask = vec![false; atoms0.len()];
+        let mut refuted_3d_metal_spans = Vec::new();
         let mut anchors = Vec::with_capacity(metal_spans.len() + 4);
         corroborate_3d_apo_metal_spans(
             &metal_spans,
             &proj,
             atoms0,
             seq_len_u16,
-            &mut motif_metal_ligand_mask,
-            &mut anchors,
+            &mut ApoMetalCorroborationOut {
+                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+                refuted_3d_metal_spans: &mut refuted_3d_metal_spans,
+                anchors: &mut anchors,
+            },
         );
         append_3d_holo_metal_and_disulfide_anchors(
             atoms0,
@@ -624,9 +630,16 @@ impl PrecomputedChainSpineCore {
             projection: Some(proj),
             owned_atom_seq,
             motif_metal_ligand_mask,
+            refuted_3d_metal_spans,
             soluble_core_crop,
         }
     }
+}
+
+struct ApoMetalCorroborationOut<'a> {
+    motif_metal_ligand_mask: &'a mut [bool],
+    refuted_3d_metal_spans: &'a mut Vec<(&'static str, [u16; 2])>,
+    anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
 
 fn corroborate_3d_apo_metal_spans(
@@ -634,8 +647,7 @@ fn corroborate_3d_apo_metal_spans(
     proj: &AtomConstructProjection,
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     seq_len_u16: u16,
-    motif_metal_ligand_mask: &mut [bool],
-    anchors: &mut Vec<ProtectedCoreAnchor>,
+    out: &mut ApoMetalCorroborationOut<'_>,
 ) {
     for span in metal_spans {
         let mapped_n: Vec<usize> = span
@@ -666,18 +678,21 @@ fn corroborate_3d_apo_metal_spans(
                 <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
             {
                 for &a in mapped_n.iter().chain(mapped_c.iter()) {
-                    if let Some(slot) = motif_metal_ligand_mask.get_mut(a) {
+                    if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
                         *slot = true;
                     }
                 }
-                anchors.push(ProtectedCoreAnchor::metal_cluster(
+                out.anchors.push(ProtectedCoreAnchor::metal_cluster(
                     span.start_pos,
                     span.end_pos,
                     seq_len_u16,
                 ));
+            } else {
+                out.refuted_3d_metal_spans
+                    .push((span.motif_id, [span.start_pos, span.end_pos]));
             }
         } else {
-            anchors.push(ProtectedCoreAnchor::metal_cluster(
+            out.anchors.push(ProtectedCoreAnchor::metal_cluster(
                 span.start_pos,
                 span.end_pos,
                 seq_len_u16,
@@ -2337,7 +2352,7 @@ struct ContextualMotifContext<'a> {
     topology_spans: &'a [TopologySpanDto],
     atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
     states_3di: Option<&'a [pvault_core::types::State3Di]>,
-    motif_metal_ligand_mask: Option<&'a [bool]>,
+    refuted_3d_metal_spans: &'a [(&'static str, [u16; 2])],
 }
 
 #[cfg(test)]
@@ -2364,8 +2379,7 @@ fn scan_and_partition_chain_motifs(
         topology_spans,
         atoms0: atoms0_slice,
         states_3di: states_3di_slice,
-        motif_metal_ligand_mask: (!spine_core.motif_metal_ligand_mask.is_empty())
-            .then_some(&spine_core.motif_metal_ligand_mask),
+        refuted_3d_metal_spans: &spine_core.refuted_3d_metal_spans,
     };
     let mut out = partition_chain_motifs(&matched_motifs, &ctx);
     if let Some(p3d) = pre_resolved_3d {
@@ -2400,8 +2414,7 @@ fn partition_spine_chain_motifs(
         topology_spans: &spine.core.soluble_core_crop.topology_spans,
         atoms0: atoms0_slice,
         states_3di: states_3di_slice,
-        motif_metal_ligand_mask: (!spine.core.motif_metal_ligand_mask.is_empty())
-            .then_some(&spine.core.motif_metal_ligand_mask),
+        refuted_3d_metal_spans: &spine.core.refuted_3d_metal_spans,
     };
     let mut out = partition_chain_motifs(&spine.matched_motifs, &ctx);
     if let Some(p3d) = pre_resolved_3d {
@@ -2517,13 +2530,10 @@ fn partition_chain_motifs(
                 continue;
             }
             if is_multi_knuckle_structural_metal_motif_id(&m.id)
-                && ctx.atoms0.is_some()
-                && !m.spans.iter().any(|sp| {
-                    ctx.motif_metal_ligand_mask.is_some_and(|mask| {
-                        let lo = usize::from(sp.start_pos.saturating_sub(1));
-                        let hi = usize::from(sp.end_pos).min(mask.len());
-                        lo < hi && mask[lo..hi].iter().any(|&b| b)
-                    })
+                && !m.spans.is_empty()
+                && m.spans.iter().all(|sp| {
+                    ctx.refuted_3d_metal_spans
+                        .contains(&(m.id.as_str(), [sp.start_pos, sp.end_pos]))
                 })
             {
                 continue;
@@ -3941,7 +3951,7 @@ mod tests {
                 topology_spans: &[],
                 atoms0: Some(&sheet_atoms),
                 states_3di: None,
-                motif_metal_ligand_mask: None,
+                refuted_3d_metal_spans: &[],
             },
         );
         assert!(
@@ -3971,7 +3981,7 @@ mod tests {
                 topology_spans: &soluble_core_crop.topology_spans,
                 atoms0: None,
                 states_3di: None,
-                motif_metal_ligand_mask: None,
+                refuted_3d_metal_spans: &[],
             },
         );
         let mut dto = ChainViabilityDto {

@@ -1584,3 +1584,36 @@ fn test_wave4_domak_tps11_packed_subsegment_eliminates_denominator_inflation() {
         "Packed 28-aa sub-segment must merge into the 328-aa core and eliminate D/100aa inflation: {packed_sum:?}"
     );
 }
+
+/// Wave 4 (`INV-WAVE4-CORE-ANCHOR-UNION-1`): `detect_3d_metal_and_disulfide_anchor_spans` preserves
+/// all `20` disulfide bridges (`> MAX_REPORTED_CYS_AUDIT_ENTRIES = 16`) without wire-cap truncation,
+/// while inline `SpatialConservationSummary::disulfide_pairs` stays bounded at `16`.
+#[test]
+fn test_wave4_disulfide_anchor_spans_never_truncated_at_16() {
+    let mut seq = vec![Residue::A; 200];
+    let mut atoms = spaced_coil_scaffold(&seq);
+    for k in 0..20usize {
+        let i = k * 10 + 1;
+        let j = k * 10 + 6;
+        seq[i] = Residue::C;
+        seq[j] = Residue::C;
+        let base_x = (k as f32) * 50.0;
+        let cb_gap = 3.60 + (k as f32) * 0.02;
+        atoms[i].ca = [base_x, 0.0, 0.0];
+        atoms[i].cb = [base_x, 0.85, 0.0];
+        atoms[j].ca = [base_x, 5.55, 0.0];
+        atoms[j].cb = [base_x, 0.85 + cb_gap, 0.0];
+    }
+    let (holo_metal_spans, disulfide_spans) =
+        pvault_3d::detect_3d_metal_and_disulfide_anchor_spans(&atoms, &seq, None);
+    assert!(holo_metal_spans.is_empty());
+    assert_eq!(
+        disulfide_spans.len(),
+        20,
+        "All 20 3D disulfide spans must be returned for core-anchor protection without truncation at 16"
+    );
+    assert!(disulfide_spans.contains(&[192, 197]));
+
+    let (_, sum) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+    assert_eq!(sum.disulfide_pairs.len(), 16);
+}

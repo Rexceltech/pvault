@@ -500,6 +500,73 @@ fn wave4_distant_unfolded_cxxc_3d_negative_control_rejects_apo_metal_mask() {
         "3D-refuted unfolded CxxC..CxxC coincidence must suppress GATA cofactor hint, got {:?}",
         rep.chains[0].cofactor_hints
     );
+
+    // Tagged construct (`StrepII-TEV` N-terminal leader -> `atoms0.len() == 50 != residues.len() == 68`):
+    // `AtomConstructProjection` maps the construct knuckles into `atoms0` and refutes the unfolded coincidence!
+    let tagged_fasta = format!(">ROD1_StrepII_TEV\nMASWSHPQFEKENLYFQG{rod_seq}\n");
+    let mut tagged_q = ConstructAuditQuery::new(&tagged_fasta);
+    tagged_q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
+    let tagged_rep = svc.audit_construct(&tagged_q).unwrap();
+    assert!(
+        tagged_rep.chains[0].cofactor_hints.is_empty(),
+        "Tagged construct (`atoms0.len() != residues.len()`) must STILL suppress 3D-refuted GATA cofactor hint, got {:?}",
+        tagged_rep.chains[0].cofactor_hints
+    );
+}
+
+#[test]
+fn wave4_unmodeled_partial_p3d_template_preserves_unrefuted_znf_anchor_and_cofactor_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_path = dir.path().join("flz1_partial.pvault");
+    let p3d_path = dir.path().join("structures.p3d");
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FLZ_Partial\n#=GF AC PF04570.1\n#=GS Q9FGQ9/1-177 DE TaxID=3702\nQ9FGQ9/1-177 {FLZ1_SEQ}\n//\n"
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&vault_path).unwrap();
+
+    // Partial `.p3d` structure covering only residues 1..=60 (leaving the 101..=128 ZnF unmodeled)
+    let partial_res = parse_aa(&FLZ1_SEQ[..60]);
+    let angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); partial_res.len()];
+    let partial_atoms = synthesize_ideal_backbone(&partial_res, &angles);
+    let mut p3d_writer = StructureVaultWriter::new();
+    push_p3d_chain(
+        &mut p3d_writer,
+        "Q9FGQ9/1-60",
+        Some("Q9FGQ9"),
+        partial_res,
+        &partial_atoms,
+    );
+    p3d_writer.finish(&p3d_path).unwrap();
+
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).unwrap()).unwrap(),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d_reader);
+
+    let fasta = format!(">sp|Q9FGQ9|FLZ1_ARATH\n{FLZ1_SEQ}\n");
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
+    let rep = svc.audit_construct(&q).unwrap();
+    let ch = &rep.chains[0];
+    assert_eq!(
+        (
+            ch.soluble_core_crop.recommended_start_pos,
+            ch.soluble_core_crop.recommended_end_pos
+        ),
+        (68, 134),
+        "Unmodeled ZnF outside partial .p3d template must remain protected at 68..=134"
+    );
+    assert!(
+        ch.cofactor_hints
+            .iter()
+            .any(|h| h.contains("GATA") || h.contains("Zinc")),
+        "Unmodeled ZnF outside partial .p3d template must NOT have its cofactor hint falsely suppressed, got {:?}",
+        ch.cofactor_hints
+    );
 }
 
 fn build_synthetic_clade_profile(

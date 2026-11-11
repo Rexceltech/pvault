@@ -2355,11 +2355,15 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans(
             }
         }
     }
-    let disulfide_spans =
-        pair_remaining_disulfide_cysteines(atoms, &cys_positions, &mut per_residue_state)
-            .into_iter()
-            .map(|p| [p.res_i_1based, p.res_j_1based])
-            .collect();
+    let disulfide_spans = pair_remaining_disulfide_cysteines(
+        atoms,
+        &cys_positions,
+        &mut per_residue_state,
+        usize::MAX,
+    )
+    .into_iter()
+    .map(|p| [p.res_i_1based, p.res_j_1based])
+    .collect();
     (holo_metal_spans, disulfide_spans)
 }
 
@@ -2440,6 +2444,7 @@ fn pair_remaining_disulfide_cysteines(
     atoms: &[BackboneResidueAtoms],
     cys_positions: &[usize],
     per_residue_state: &mut [Option<CysRedoxState>],
+    max_reported: usize,
 ) -> Vec<DisulfideCysPairDto> {
     let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &i) in cys_positions.iter().enumerate() {
@@ -2466,7 +2471,7 @@ fn pair_remaining_disulfide_cysteines(
         if per_residue_state[i].is_none() && per_residue_state[j].is_none() {
             per_residue_state[i] = Some(CysRedoxState::DisulfideBridged);
             per_residue_state[j] = Some(CysRedoxState::DisulfideBridged);
-            if disulfide_pairs.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES {
+            if disulfide_pairs.len() < max_reported {
                 disulfide_pairs.push(DisulfideCysPairDto {
                     res_i_1based: (i + 1) as u16,
                     res_j_1based: (j + 1) as u16,
@@ -2540,8 +2545,12 @@ fn audit_3d_cysteines(input: &HseSapInput<'_>, frames: &[ResidueHseFrame]) -> Cy
         &mut metal_coordinated_residues,
     );
 
-    let disulfide_pairs =
-        pair_remaining_disulfide_cysteines(input.atoms, &cys_positions, &mut per_residue_state);
+    let disulfide_pairs = pair_remaining_disulfide_cysteines(
+        input.atoms,
+        &cys_positions,
+        &mut per_residue_state,
+        MAX_REPORTED_CYS_AUDIT_ENTRIES,
+    );
 
     let mut exposed_free_cysteines = Vec::new();
     let mut buried_free_cysteines_count = 0u16;
