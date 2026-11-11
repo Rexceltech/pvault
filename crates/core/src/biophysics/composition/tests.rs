@@ -10,14 +10,14 @@ use crate::biophysics::composition::{
     SolubleCoreCropDto, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind, TopologySpanDto,
     TopologySpanKind, VON_HEIJNE_MINUS1_WEIGHTS_32, VON_HEIJNE_MINUS3_WEIGHTS_32,
     compute_hydropathy_window_19_profile, compute_soluble_core_crop,
-    compute_soluble_core_crop_with_anchors, count_coiled_coils_28, count_coiled_coils_28_packed,
-    count_tm_helices_19, count_tm_helices_19_packed, eval_construct_topology_packed,
-    eval_construct_topology_residues, eval_terminal_biophysics_packed,
-    eval_terminal_biophysics_residues, eval_terminal_biophysics_subwindow, hydropathy_window_19_at,
-    inferred_len_bounds_for_mw, instability_index_packed_5bit, instability_index_residues,
-    longest_idr_seg20, longest_idr_seg20_packed, longest_idr_seg20_residues,
-    max_hydropathy_window_19, residue_charge_ph74, signal_peptide_cleavage_pos,
-    signal_peptide_cleavage_pos_packed,
+    compute_soluble_core_crop_ignoring_tm, compute_soluble_core_crop_with_anchors,
+    count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
+    count_tm_helices_19_packed, eval_construct_topology_packed, eval_construct_topology_residues,
+    eval_terminal_biophysics_packed, eval_terminal_biophysics_residues,
+    eval_terminal_biophysics_subwindow, hydropathy_window_19_at, inferred_len_bounds_for_mw,
+    instability_index_packed_5bit, instability_index_residues, longest_idr_seg20,
+    longest_idr_seg20_packed, longest_idr_seg20_residues, max_hydropathy_window_19,
+    residue_charge_ph74, signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_packed,
 };
 use crate::packed::pack_residues_5bit;
 use crate::types::Residue;
@@ -243,4 +243,51 @@ fn test_mw_bounds_hydropathy_profile_and_empty_soluble_crop() {
     let anchored = compute_soluble_core_crop_with_anchors(&seq40, &[inv_anchor]);
     let spans: &[TopologySpanDto] = &anchored.topology_spans;
     assert!(spans.is_empty());
+}
+
+#[test]
+fn test_soluble_crop_ignoring_refuted_tm_preserves_cterm_metal_anchor_and_trims_idr_tail() {
+    // 60-aa N-core + 19-aa internal hydrophobic segment (61..79) + 45-aa C-core with C-terminal
+    // metal anchor (105..118, expanded ±6 -> 99..124) + 30-aa extreme C-terminal poly-GS IDR tail (125..154)
+    let raw = concat!(
+        "MKVLVTGAGFIGSHVVRLLEAGYTVRGLVRNPEKAAELAKAGVELVVGDLRDPKSLAKAV",
+        "AAIVVVAAIVVVAAIVVVA",
+        "KDGVHLVHTASPVTDDPEEMRKLNVEGTKNVIDACAKSGLKCCVC",
+        "GSGSGSGSGSGSGSGSGSGSGSGSGSGSGS"
+    );
+    let seq = parse_seq(raw);
+    let seq_len = u16::try_from(seq.len()).expect("fits u16");
+    let cys_anchor = ProtectedCoreAnchor::metal_cluster(105, 118, seq_len);
+
+    let with_tm = compute_soluble_core_crop_with_anchors(&seq, &[cys_anchor]);
+    assert!(with_tm.has_any_transmembrane_span());
+    assert!(
+        with_tm.recommended_end_pos <= 60,
+        "Unrefuted internal TM partitions before aa 61: {with_tm:?}"
+    );
+
+    let ignoring_tm = compute_soluble_core_crop_ignoring_tm(&seq, &[cys_anchor]);
+    assert!(
+        !ignoring_tm.has_any_transmembrane_span(),
+        "Refuted TM mode must suppress TransmembraneHelix spans"
+    );
+    assert_eq!(ignoring_tm.recommended_start_pos, 1);
+    let anchor_end = cys_anchor.end_pos;
+    let rationale = &ignoring_tm.rationale;
+    assert!(
+        ignoring_tm.recommended_end_pos >= anchor_end && ignoring_tm.recommended_end_pos < seq_len,
+        "Refuted TM crop must retain C-terminal metal anchor (..={anchor_end}) while trimming unprotected poly-GS tail (len={seq_len}): {ignoring_tm:?}"
+    );
+    assert!(
+        rationale
+            .iter()
+            .any(|r| r.contains("metal-coordination core")),
+        "Expected canonical metal-anchor rationale: {rationale:?}"
+    );
+    assert!(
+        !rationale
+            .iter()
+            .any(|r| r.to_ascii_lowercase().contains("transmembrane")),
+        "Refuted TM crop rationale must not retain stale TM partition text: {rationale:?}"
+    );
 }

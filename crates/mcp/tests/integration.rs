@@ -525,7 +525,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
             "name": "pvault_evaluate_construct",
             "arguments": {
                 "cluster_id": 0,
-                "construct_seq": "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
+                "construct_seq": "ACDEFWHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"
             }
         }),
     })?;

@@ -583,6 +583,7 @@ impl<S: VaultStorage> VaultService<S> {
         evo_3d: &mut ChainEvolutionaryAnd3dExtras,
     ) -> (SolubleCoreCropDto, bool) {
         let mut crop = spine.core.soluble_core_crop.clone();
+        let mut anchors = spine.core.anchors.clone();
         let clade_cys_positions = detect_clade_conserved_cys_cluster(
             residues,
             intent,
@@ -596,13 +597,6 @@ impl<S: VaultStorage> VaultService<S> {
             (clade_cys_positions.first(), clade_cys_positions.last())
         {
             let seq_len_u16 = u16::try_from(residues.len()).unwrap_or(u16::MAX);
-            let mut anchors: Vec<ProtectedCoreAnchor> =
-                pvault_core::prosite::extract_curated_structural_metal_clusters(residues)
-                    .iter()
-                    .map(|s| {
-                        ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16)
-                    })
-                    .collect();
             anchors.push(ProtectedCoreAnchor::metal_cluster(
                 first_c,
                 last_c,
@@ -626,7 +620,8 @@ impl<S: VaultStorage> VaultService<S> {
             && bio.max_hydro_19 < 2.20
             && self.is_single_internal_tm_refuted(residues, tm_spans[0], top_hit, spine)
         {
-            strip_refuted_tm_from_soluble_crop(residues.len(), &mut crop);
+            crop =
+                pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(residues, &anchors);
             bio.tm_helices = 0;
         }
         (crop, has_clade_cys)
@@ -832,34 +827,6 @@ fn is_tm_span_buried_in_globular_3d(
         }
     }
     (total_neighbors as f32) / (mapped_atoms.len() as f32) >= 14.0
-}
-
-fn strip_refuted_tm_from_soluble_crop(seq_len: usize, crop: &mut SolubleCoreCropDto) {
-    crop.topology_spans
-        .retain(|s| s.kind != TopologySpanKind::TransmembraneHelix);
-    let end_u16 = u16::try_from(seq_len).unwrap_or(u16::MAX).max(1);
-    let mut start = 1u16;
-    let mut end = end_u16;
-    for sp in &crop.topology_spans {
-        if sp.kind == TopologySpanKind::SignalPeptide && sp.start_pos == 1 {
-            start = start.max(sp.end_pos.saturating_add(1).min(end_u16));
-        }
-    }
-    for sp in &crop.topology_spans {
-        if sp.kind == TopologySpanKind::LowComplexityIdr {
-            let len = sp.end_pos.saturating_sub(sp.start_pos) + 1;
-            if len >= 25 && sp.start_pos <= start {
-                start = sp.end_pos.saturating_add(1).min(end_u16);
-            } else if len >= 25 && sp.end_pos >= end && sp.start_pos > start {
-                end = sp.start_pos.saturating_sub(1).max(start);
-            }
-        }
-    }
-    crop.recommended_start_pos = start;
-    crop.recommended_end_pos = end;
-    crop.trimmed_n_term_residues = start.saturating_sub(1);
-    crop.trimmed_c_term_residues = end_u16.saturating_sub(end);
-    crop.crop_applied = start > 1 || end < end_u16;
 }
 
 fn mark_pairwise_interchain_3d_interfaces(spines: &mut [PrecomputedChainSpine]) {

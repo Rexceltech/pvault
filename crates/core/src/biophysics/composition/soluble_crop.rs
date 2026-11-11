@@ -344,11 +344,19 @@ impl ProtectedCoreAnchor {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum TmSpanPolicy {
+    IncludePredictedTm = 1,
+    SuppressRefutedTm = 2,
+}
+
 fn collect_construct_topology_spans_and_anchors(
     residues: &[Residue],
     sp_end: u8,
     seq_len_u16: u16,
     explicit_anchors: &[ProtectedCoreAnchor],
+    tm_policy: TmSpanPolicy,
 ) -> (Vec<TopologySpanDto>, Vec<ProtectedCoreAnchor>) {
     let mut spans = Vec::new();
     let seq_len = usize::from(seq_len_u16);
@@ -363,7 +371,9 @@ fn collect_construct_topology_spans_and_anchors(
         });
     }
     let mature_start = usize::from(sp_end).min(seq_len);
-    append_tm_topology_spans(residues, mature_start, seq_len_u16, &mut spans);
+    if tm_policy == TmSpanPolicy::IncludePredictedTm {
+        append_tm_topology_spans(residues, mature_start, seq_len_u16, &mut spans);
+    }
     append_coiled_coil_topology_spans(residues, seq_len_u16, &mut spans);
     trim_coiled_coil_terminal_pg_overhangs(residues, &mut spans);
 
@@ -763,13 +773,32 @@ fn filter_soluble_core_anchors(
 /// topology span intervals, and pH 7.4 isoelectric dead-zone risk with explicit structural core anchors
 /// (`INV-WAVE4-CORE-ANCHOR-UNION-1`).
 #[must_use]
+pub fn compute_soluble_core_crop_with_anchors(
+    residues: &[Residue],
+    explicit_anchors: &[ProtectedCoreAnchor],
+) -> SolubleCoreCropDto {
+    compute_soluble_core_crop_impl(residues, explicit_anchors, TmSpanPolicy::IncludePredictedTm)
+}
+
+/// Re-evaluates the canonical soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
+/// coiled-coil protection, `explicit_anchors` protection, and `MIN_FOLDED_CORE_LEN` bounds after a
+/// candidate 1D transmembrane span has been structurally refuted (`INV-WAVE5-TM-CHARGED-GUARD-1`).
+#[must_use]
+pub fn compute_soluble_core_crop_ignoring_tm(
+    residues: &[Residue],
+    explicit_anchors: &[ProtectedCoreAnchor],
+) -> SolubleCoreCropDto {
+    compute_soluble_core_crop_impl(residues, explicit_anchors, TmSpanPolicy::SuppressRefutedTm)
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "residues.len() is explicitly clamped to usize::from(u16::MAX)"
 )]
-pub fn compute_soluble_core_crop_with_anchors(
+fn compute_soluble_core_crop_impl(
     residues: &[Residue],
     explicit_anchors: &[ProtectedCoreAnchor],
+    tm_policy: TmSpanPolicy,
 ) -> SolubleCoreCropDto {
     let seq_len = residues.len().min(usize::from(u16::MAX)) as u16;
     if seq_len == 0 {
@@ -793,8 +822,13 @@ pub fn compute_soluble_core_crop_with_anchors(
     let sp_end = sp_cleave.unwrap_or(0);
     let sp_end_u16 = u16::from(sp_end);
 
-    let (topology_spans, soluble_anchors) =
-        collect_construct_topology_spans_and_anchors(residues, sp_end, seq_len, explicit_anchors);
+    let (topology_spans, soluble_anchors) = collect_construct_topology_spans_and_anchors(
+        residues,
+        sp_end,
+        seq_len,
+        explicit_anchors,
+        tm_policy,
+    );
 
     let mut state = CoreCropWindowState::new(
         &topology_spans,

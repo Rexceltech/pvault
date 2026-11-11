@@ -2068,3 +2068,55 @@ fn wave5_nifq_mofes_hint_and_conserved_cys_local_knuckle_promotion() {
     assert_eq!(surf.disulfide_pairs[0].res_i_1based, 41);
     assert_eq!(surf.metal_coordinated_cysteines_count, 4);
 }
+
+#[test]
+fn wave5_contact_3d_gating_enforces_seq_sep_and_falls_back_when_zero_couplings_pass() {
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+    let (_, mut hoisted) = svc
+        .build_hoisted_epistasis_table_with_clade_and_given_3d(ClusterId::ZERO, None, 12, 8, None)
+        .expect("build ungated hoisted table");
+
+    // Place col 0 at origin, col 2 at 5.5 Å (violates |0 - 2| < 3), col 5 at 6.0 Å (valid 3D contact),
+    // and col 10 at 30.0 Å (non-contacting).
+    let mut ca_coords = vec![None; hoisted.centroid_residues.len()];
+    ca_coords[0] = Some([0.0, 0.0, 0.0]);
+    ca_coords[2] = Some([5.5, 0.0, 0.0]);
+    ca_coords[5] = Some([6.0, 0.0, 0.0]);
+    ca_coords[10] = Some([30.0, 0.0, 0.0]);
+
+    // Case 1: Only local (0, 2) and distant (0, 10) couplings -> 0 pass 3D contact gate -> must preserve APC fallback!
+    let mk_pair = |i: u16, j: u16, d: f32| pvault_core::epistasis::ColumnEpistasisCoupling {
+        col_i: CentroidPos(i),
+        col_j: CentroidPos(j),
+        raw_mi_bits: 0.45,
+        mi_apc_bits: 0.32,
+        distance_angstroms: Some(d),
+    };
+    hoisted.epistasis_report.top_couplings = vec![mk_pair(0, 2, 5.5), mk_pair(0, 10, 30.0)];
+    let mut fallback_hoisted = hoisted.clone();
+    VaultService::<LocalMmapStorage>::apply_3d_contact_gating_or_fallback(
+        &mut fallback_hoisted,
+        &ca_coords,
+    );
+    assert_eq!(
+        fallback_hoisted.gating_mode,
+        pvault_core::epistasis::EpistasisGatingMode::ApcBackgroundCorrected,
+        "Zero passing 3D couplings must fall back to ApcBackgroundCorrected instead of wiping top_couplings"
+    );
+    assert_eq!(fallback_hoisted.epistasis_report.top_couplings.len(), 2);
+    assert!(fallback_hoisted.contacts_3d.is_none());
+
+    // Case 2: Adding valid spatial contact (0, 5) engages Contact3dGated and filters out |0 - 2| < 3 and 30 Å pairs!
+    hoisted
+        .epistasis_report
+        .top_couplings
+        .push(mk_pair(0, 5, 6.0));
+    VaultService::<LocalMmapStorage>::apply_3d_contact_gating_or_fallback(&mut hoisted, &ca_coords);
+    assert_eq!(
+        hoisted.gating_mode,
+        pvault_core::epistasis::EpistasisGatingMode::Contact3dGated
+    );
+    assert_eq!(hoisted.epistasis_report.top_couplings.len(), 1);
+    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_i.0, 0);
+    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_j.0, 5);
+}

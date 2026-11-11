@@ -537,8 +537,8 @@ pub(crate) struct AuditArgs {
     /// Top-K coupled pairs or DMS mutants to report (`1..=64`, default `16`)
     #[arg(long, default_value_t = 16)]
     pub(crate) top_k: usize,
-    /// Include wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN, `E18` `SERp`, `E19` N-Degron & `MAP`)
-    #[arg(long)]
+    /// Include sequence-mutating construct rescue variants (`E16` PROSS/SolubleMPNN, `E18` `SERp`, `Cys`-scrub)
+    #[arg(long, visible_alias = "rescue")]
     pub(crate) include_rescue: bool,
     /// Optional output path to write the full JSON construct audit & DMS landscape report
     #[arg(short, long)]
@@ -1105,5 +1105,21 @@ mod tests {
             );
         }
         assert_eq!(count, 16, "Expected 16 canonical pvault CLI subcommands");
+
+        for flag in ["--include-rescue", "--rescue"] {
+            let parsed = Cli::try_parse_from([
+                "pvault",
+                "audit",
+                "--vault",
+                "test.pvault",
+                "--construct-seq",
+                "MKTIILSYL",
+                flag,
+            ]);
+            match parsed.map(|c| c.command) {
+                Ok(Commands::Audit(args)) => assert!(args.include_rescue),
+                other => panic!("expected Audit subcommand for {flag}, got {other:?}"),
+            }
+        }
     }
 }

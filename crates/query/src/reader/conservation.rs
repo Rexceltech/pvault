@@ -272,13 +272,14 @@ impl ColumnConservationStats {
     }
 
     /// Returns `true` when this column satisfies the Dirichlet-smoothed ultraconserved lock threshold
-    /// (`non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT && occupancy >= 0.70 && dominant_frequency >= 0.90 && smoothed_entropy_bits <= 0.25`).
+    /// (`non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT && occupancy >= 0.70 && dominant_frequency >= 0.90 && shannon_entropy_bits <= 0.15 && smoothed_entropy_bits <= 0.25`).
     #[inline]
     #[must_use]
     pub fn is_ultraconserved(&self) -> bool {
         self.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
             && self.occupancy >= 0.70
             && self.dominant_frequency() >= 0.90
+            && self.shannon_entropy_bits <= 0.15
             && self.smoothed_entropy_bits <= 0.25
     }
 }

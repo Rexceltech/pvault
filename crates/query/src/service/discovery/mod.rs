@@ -623,21 +623,33 @@ impl<S: VaultStorage> VaultService<S> {
                 Self::extract_centroid_ca_coords_from_3d(p3d_ctx, &hoisted.centroid_residues)
         {
             Self::annotate_coupling_3d_distances(&mut hoisted.epistasis_report, &ca_coords);
-            let contacts = HoistedColumn3dContacts::from_ca_coords(
-                &ca_coords,
-                DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
-            );
-            if !contacts.neighbors.is_empty() {
-                hoisted.epistasis_report.top_couplings.retain(|c| {
-                    c.distance_angstroms
-                        .is_some_and(|d| d <= DEFAULT_EPISTASIS_CONTACT_CUTOFF_A)
-                });
-                hoisted.gating_mode = EpistasisGatingMode::Contact3dGated;
-                hoisted.contacts_3d = Some(contacts);
-            }
+            Self::apply_3d_contact_gating_or_fallback(&mut hoisted, &ca_coords);
         }
         hoisted.epistasis_report.top_couplings.truncate(top_k);
         Ok((clade, hoisted))
+    }
+
+    pub(crate) fn apply_3d_contact_gating_or_fallback(
+        hoisted: &mut crate::reader::HoistedClusterEpistasisTable,
+        ca_coords: &[Option<[f32; 3]>],
+    ) {
+        let contacts =
+            HoistedColumn3dContacts::from_ca_coords(ca_coords, DEFAULT_EPISTASIS_CONTACT_CUTOFF_A);
+        if contacts.neighbors.is_empty() {
+            return;
+        }
+        let gated_couplings: Vec<_> = hoisted
+            .epistasis_report
+            .top_couplings
+            .iter()
+            .filter(|c| contacts.are_contacting(usize::from(c.col_i.0), usize::from(c.col_j.0)))
+            .copied()
+            .collect();
+        if hoisted.epistasis_report.top_couplings.is_empty() || !gated_couplings.is_empty() {
+            hoisted.epistasis_report.top_couplings = gated_couplings;
+            hoisted.gating_mode = EpistasisGatingMode::Contact3dGated;
+            hoisted.contacts_3d = Some(contacts);
+        }
     }
 
     pub(crate) fn load_p3d_chain_as_precomputed(

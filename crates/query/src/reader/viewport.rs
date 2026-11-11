@@ -861,7 +861,7 @@ fn classify_violation_severity(
         };
     }
 
-    let is_ultra = col_stat.shannon_entropy_bits <= 0.15 && col_stat.smoothed_entropy_bits <= 0.25;
+    let is_ultra = col_stat.is_ultraconserved();
     match defect {
         ConstructDefect::Deleted { .. } => {
             if ctx.is_functional_site || is_ultra {
@@ -947,10 +947,9 @@ fn build_multi_col_internal_deletion_mask(
     let mut run_start: Option<usize> = None;
     for c in (first_c + 1)..last_c {
         let is_conserved_del = query_at_centroid_col[c].is_none()
-            && prof
-                .columns
-                .get(c)
-                .is_some_and(passes_smoothed_clade_conservation_gate);
+            && prof.columns.get(c).is_some_and(|st| {
+                st.occupancy >= 0.70 && passes_smoothed_clade_conservation_gate(st)
+            });
         if is_conserved_del {
             run_start.get_or_insert(c);
         } else if let Some(s) = run_start.take()
@@ -1152,4 +1151,49 @@ pub fn evaluate_construct_domain_violations(
         span_meta: proj.span_meta,
         violations: proj.violations,
     })
+}
+
+#[cfg(test)]
+mod wave5_occupancy_tests {
+    use super::*;
+
+    #[test]
+    fn gappy_column_below_070_occupancy_never_escalates_to_ultraconserved_error() {
+        let mut counts = [0u32; Residue::COUNT];
+        counts[Residue::W.as_usize()] = 6;
+        // 6 non-gap / 10 matched sequences => accessory-domain occupancy = 0.60 in [0.50, 0.70):
+        // passes moderate clade gate (so multi-domain KINB2 CBM truncations emit ConservativeWarning),
+        // but NEVER satisfies is_ultraconserved() or emits UltraconservedError!
+        let accessory_col =
+            ColumnConservationStats::from_counts(CentroidPos(3), &counts, 10, Residue::W);
+        assert!(!accessory_col.is_ultraconserved());
+        assert!(passes_smoothed_clade_conservation_gate(&accessory_col));
+        let tier = classify_violation_severity(
+            ConstructDefect::Substituted {
+                actual: Residue::A,
+                query_pos: QueryPos(3),
+            },
+            Residue::W,
+            &accessory_col,
+            ViolationSeverityContext {
+                neff: 25.0,
+                anchor_mode: ReferenceAnchorMode::from_explicit_flag(true),
+                is_functional_site: false,
+                is_exact_vault_member: false,
+                in_multi_col_internal_deletion: false,
+            },
+        );
+        assert_eq!(tier, Some(ViolationSeverityTier::ConservativeWarning));
+
+        // 6 non-gap / 15 matched sequences => occupancy = 0.40 < 0.50 => rejected completely
+        let sparse_col =
+            ColumnConservationStats::from_counts(CentroidPos(3), &counts, 15, Residue::W);
+        assert!(!passes_smoothed_clade_conservation_gate(&sparse_col));
+
+        // 6 non-gap / 8 matched sequences => occupancy = 0.75 >= 0.70 => ultraconserved
+        let dense_col =
+            ColumnConservationStats::from_counts(CentroidPos(3), &counts, 8, Residue::W);
+        assert!(dense_col.is_ultraconserved());
+        assert!(passes_smoothed_clade_conservation_gate(&dense_col));
+    }
 }

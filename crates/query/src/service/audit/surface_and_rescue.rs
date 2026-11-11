@@ -82,6 +82,7 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
     pub(crate) refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
     pub(crate) verified_3d_hx3h_spans: Vec<[u16; 2]>,
+    pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
 }
 
@@ -98,16 +99,16 @@ impl PrecomputedChainSpineCore {
                 .iter()
                 .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
                 .collect();
+            let soluble_core_crop =
+                compute_soluble_core_crop_with_anchors(construct_residues, &anchors);
             return Self {
                 projection: None,
                 owned_atom_seq: None,
                 motif_metal_ligand_mask: Vec::new(),
                 refuted_3d_metal_spans: Vec::new(),
                 verified_3d_hx3h_spans: Vec::new(),
-                soluble_core_crop: compute_soluble_core_crop_with_anchors(
-                    construct_residues,
-                    &anchors,
-                ),
+                anchors,
+                soluble_core_crop,
             };
         };
 
@@ -172,6 +173,7 @@ impl PrecomputedChainSpineCore {
             motif_metal_ligand_mask,
             refuted_3d_metal_spans,
             verified_3d_hx3h_spans,
+            anchors,
             soluble_core_crop,
         }
     }
