@@ -1,0 +1,52 @@
+//! 3D Spatial Conservation Pooling ($\bar{H}_{8\text{\AA}}$ & Global Moran's $I_{8\text{\AA}}$),
+//! Half-Sphere Exposure (`HSE-up` / `HSE-down`) × Clade Entropy 4-Quadrant Hotspot Discovery (`RM-44`),
+//! Spatial Aggregation Propensity (`SAP-8Å`, Chennamsetty et al., 2009), 3D Electrostatics / DOMAK
+//! Domain Dipole / `PROPKA-lite` $\text{pI}_{\text{3D}}$ (`RM-116`), 3D Cysteine Disulfide vs.
+//! Exposed Free-Thiol (`-SH`) & Metal Coordination Audit (`INV-CYS-DISULFIDE-EXPOSED-3D-1`,
+//! `INV-WAVE3-METAL-COORD-3D-1`), and `PROSS` / `SERp` Surface Rescue (`E16`, `E18`).
+//!
+//! Operates in a single fused upper-triangle $0 \le i < j < L$ distance pass over `BackboneResidueAtoms`
+//! without `sqrt()` calls in the inner neighbor loop (`INV-CONTACT-ENTROPY-WELL-DEFINED`,
+//! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
+
+mod cys_metal;
+mod dto;
+mod exposure;
+mod propka_pi;
+mod rescue;
+mod sap_electrostatics;
+#[cfg(test)]
+mod tests;
+
+pub use self::cys_metal::{
+    detect_3d_metal_and_disulfide_anchor_spans, has_3d_third_metal_ligand_near_hx3h,
+};
+pub use self::dto::{
+    CysRedoxState, DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A,
+    DISULFIDE_CB_SHORT_SEP_MAX_A, DisulfideCysPairDto, ELECTROSTATIC_PATCH_PHI_THRESHOLD,
+    ElectrostaticPatchDto, ElectrostaticPatchPolarity, ExposedFreeCysDto,
+    HOTSPOT_ENTROPY_THRESHOLD_BITS, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant,
+    HotspotQuadrantCounts, HotspotResidueDto, HseSapInput, MAX_REPORTED_CYS_AUDIT_ENTRIES,
+    MAX_REPORTED_HOTSPOTS, MAX_REPORTED_PROSS_MUTATIONS, MAX_REPORTED_SERP_PATCHES,
+    PerResidue3dQuality, PropkaDomainSpec, ProssRescueMutationDto, ResidueEvolutionaryPrior,
+    ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
+    SpatialConservationSummaryDto, SpatialConservationTier, SurfaceAggregationPatchDto,
+    compute_experimental_bfactor_z_scores,
+};
+pub use self::exposure::{
+    compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
+    compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_with_input,
+    is_alpha_helical_i_i4_segment, is_helical_or_sheet_core, is_residue_in_alpha_helix_3d,
+};
+pub use self::rescue::{detect_serp_crystallization_patches, propose_pross_surface_rescue};
+pub use self::sap_electrostatics::mark_interchain_3d_interface_pair;
+
+#[inline]
+pub(super) fn is_mask_set(mask: Option<&[bool]>, idx: usize) -> bool {
+    mask.and_then(|m| m.get(idx).copied()).unwrap_or(false)
+}
+
+#[inline]
+pub(super) fn saturating_1based_u16(idx_0based: usize) -> u16 {
+    u16::try_from(idx_0based.saturating_add(1)).unwrap_or(u16::MAX)
+}

@@ -1,0 +1,310 @@
+//! 3D Surface Solubilization & Crystallization Rescue (`INV-CONSTRUCT-RESCUE-3D-1`):
+//! `E16` `PROSS` Evolutionarily Tolerated Surface-Solubilizing Mutations (Goldenzweig et al., 2016)
+//! and `E18` `SERp` Surface-Entropy Reduction Crystallization Patches (Derewenda 2004/2011;
+//! Trevino & Derewenda 2007).
+
+use super::dto::{
+    CysRedoxState, HOTSPOT_HSE_UP_THRESHOLD, HotspotQuadrant, MAX_REPORTED_PROSS_MUTATIONS,
+    MAX_REPORTED_SERP_PATCHES, PerResidue3dQuality, ProssRescueMutationDto,
+    ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
+    SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, compute_experimental_bfactor_z_scores,
+};
+use super::exposure::is_helical_or_sheet_core;
+use crate::nerf::BackboneResidueAtoms;
+use pvault_core::KYTE_DOOLITTLE_HYDROPATHY;
+use pvault_core::types::Residue;
+
+/// Candidate polar/charged solubilizing target amino acids (`D, E, K, R, N, Q, S, T, H`) for
+/// `E16` PROSS surface aggregation patch rescue.
+const PROSS_SOLUBILIZING_TARGETS: [Residue; 9] = [
+    Residue::D,
+    Residue::E,
+    Residue::K,
+    Residue::R,
+    Residue::N,
+    Residue::Q,
+    Residue::S,
+    Residue::T,
+    Residue::H,
+];
+
+#[inline]
+const fn is_surface_hydrophobic_wt(res: Residue) -> bool {
+    matches!(
+        res,
+        Residue::L | Residue::I | Residue::V | Residue::F | Residue::Y | Residue::W | Residue::M
+    )
+}
+
+/// Proposes evolutionarily tolerated surface-solubilizing point mutations (`E16`, Goldenzweig et al.
+/// 2016 PROSS) at solvent-exposed hydrophobic aggregation patches (`SAP-8Å >= 1.25`, `HSE-up <= 12`).
+///
+/// Enforces all 5 safety guards:
+/// 1. Mapped to an active construct position (`construct_pos_1based > 0`) with multi-sequence MSA coverage.
+/// 2. Not a protected catalytic, active-site, disulfide-bridged, or ligand-contact residue.
+/// 3. Non-gap MSA column occupancy $\ge 0.75$ (excludes indel-variable loops).
+/// 4. Wild-type residue is a surface-exposed hydrophobic (`L, I, V, F, Y, W, M`) with `SAP-8Å >= 1.25` and `HSE-up <= 12`.
+/// 5. Target polar/charged substitution (`D, E, K, R, N, Q, S, T, H`) has positive evolutionary log-odds
+///    ($\Delta\text{PSSM} \ge 0.0$), homolog frequency $\ge 5\%$, and predicted $\Delta\text{SAP}_{8\text{\AA}} \le -0.25$.
+#[must_use]
+pub fn propose_pross_surface_rescue(
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+) -> Vec<ProssRescueMutationDto> {
+    let n = hotspots.len().min(priors.len());
+    let mut proposals = Vec::new();
+
+    for i in 0..n {
+        let spot = &hotspots[i];
+        let prior = &priors[i];
+        if prior.construct_pos_1based == 0
+            || !prior.has_msa_coverage
+            || prior.is_protected_site
+            || prior.occupancy < 0.75
+            || spot.hse_up > SURFACE_LIABILITY_HSE_UP_MAX
+            || spot.sap_8a < SAP_8A_PATCH_THRESHOLD
+            || matches!(
+                spot.cys_redox_state,
+                Some(CysRedoxState::DisulfideBridged | CysRedoxState::MetalCoordinated)
+            )
+            || !is_surface_hydrophobic_wt(prior.wt_residue)
+        {
+            continue;
+        }
+
+        let wt_idx = prior.wt_residue.as_usize();
+        if wt_idx >= 20 {
+            continue;
+        }
+        let kd_wt = KYTE_DOOLITTLE_HYDROPATHY[wt_idx].max(0.0);
+        let exposure = (1.0 - f32::from(spot.hse_up) / 20.0).max(0.0);
+        let direct_delta_sap = -((exposure * kd_wt * 1000.0).round() / 1000.0);
+        if direct_delta_sap > -0.25 {
+            continue;
+        }
+
+        let mut best_target: Option<(Residue, f32, u8)> = None;
+        for &target_res in &PROSS_SOLUBILIZING_TARGETS {
+            let t_idx = target_res.as_usize();
+            let log2_odds = prior.aa_log2_odds[t_idx];
+            let freq_pct = prior.aa_freq_pct[t_idx];
+            if log2_odds >= 0.0 && freq_pct >= 5 {
+                let is_better = best_target.is_none_or(|(_, best_odds, best_freq)| {
+                    log2_odds
+                        .total_cmp(&best_odds)
+                        .then_with(|| freq_pct.cmp(&best_freq))
+                        .is_gt()
+                });
+                if is_better {
+                    best_target = Some((target_res, log2_odds, freq_pct));
+                }
+            }
+        }
+
+        if let Some((target_res, log2_odds, freq_pct)) = best_target {
+            proposals.push(ProssRescueMutationDto {
+                position_1based: prior.construct_pos_1based,
+                wt_aa: prior.wt_residue.to_char(),
+                target_aa: target_res.to_char(),
+                wt_sap_8a: spot.sap_8a,
+                predicted_delta_sap_8a: direct_delta_sap,
+                pssm_log2_odds: (log2_odds * 100.0).round() / 100.0,
+                homolog_freq_pct: freq_pct,
+                shannon_entropy_bits: (prior.shannon_entropy_bits * 100.0).round() / 100.0,
+            });
+        }
+    }
+
+    proposals.sort_by(|a, b| {
+        a.predicted_delta_sap_8a
+            .total_cmp(&b.predicted_delta_sap_8a)
+            .then_with(|| b.pssm_log2_odds.total_cmp(&a.pssm_log2_odds))
+            .then_with(|| a.position_1based.cmp(&b.position_1based))
+    });
+    proposals.truncate(MAX_REPORTED_PROSS_MUTATIONS);
+    proposals
+}
+
+#[inline]
+const fn is_serp_high_entropy_residue(res: Residue) -> bool {
+    matches!(res, Residue::K | Residue::E | Residue::Q)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Window length win_len in 3..=5 and keq_indices.len() <= 5 (< 2^24) are exact in IEEE-754 f32 mantissa"
+)]
+fn evaluate_serp_window(
+    atoms: &[BackboneResidueAtoms],
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    exp_z_scores: Option<&[f32]>,
+    start: usize,
+    win_len: usize,
+) -> Option<(f32, SerpPatchDto)> {
+    let end = start + win_len;
+    let first_pos = priors[start].construct_pos_1based;
+    if first_pos == 0 {
+        return None;
+    }
+
+    let mut sum_hse = 0.0f32;
+    let mut sum_sap = 0.0f32;
+    let mut max_sap = 0.0f32;
+    let mut sum_entropy = 0.0f32;
+    let mut sum_mobility_bonus = 0.0f32;
+    let mut any_msa = false;
+    let mut keq_indices = Vec::new();
+    let mut motif = String::with_capacity(win_len);
+
+    for idx in start..end {
+        let spot = &hotspots[idx];
+        let prior = &priors[idx];
+        let rel_offset = u16::try_from(idx - start).unwrap_or(u16::MAX);
+        let expected_pos = first_pos.saturating_add(rel_offset);
+        if prior.construct_pos_1based != expected_pos
+            || prior.is_protected_site
+            || spot.hse_up > HOTSPOT_HSE_UP_THRESHOLD
+            || spot.quadrant == HotspotQuadrant::SurfaceHotspot
+            || is_helical_or_sheet_core(atoms, idx)
+        {
+            return None;
+        }
+        motif.push(prior.wt_residue.to_char());
+        sum_hse += f32::from(spot.hse_up);
+        sum_sap += spot.sap_8a;
+        if spot.sap_8a > max_sap {
+            max_sap = spot.sap_8a;
+        }
+        if let Some(z) = exp_z_scores.and_then(|zs| zs.get(idx).copied()) {
+            sum_mobility_bonus += 0.5 * z.clamp(0.0, 3.0);
+        }
+        if prior.has_msa_coverage {
+            any_msa = true;
+            sum_entropy += prior.shannon_entropy_bits;
+        }
+        if is_serp_high_entropy_residue(prior.wt_residue)
+            && spot.hse_up <= 8
+            && (!prior.has_msa_coverage || prior.shannon_entropy_bits >= 0.80)
+        {
+            keq_indices.push(idx);
+        }
+    }
+
+    if keq_indices.len() < 2 {
+        return None;
+    }
+    let inv_w = 1.0 / (win_len as f32);
+    let mean_entropy = if any_msa { sum_entropy * inv_w } else { 0.0 };
+    if any_msa && mean_entropy < 0.80 {
+        return None;
+    }
+
+    let mean_hse = (sum_hse * inv_w * 100.0).round() / 100.0;
+    let mean_sap = (sum_sap * inv_w * 1000.0).round() / 1000.0;
+    let mean_mobility_bonus = sum_mobility_bonus * inv_w;
+    // Trevino-Derewenda (2007) solubility guard: when the local neighborhood is already
+    // moderately hydrophobic (`max_sap >= 0.80` or `mean_sap >= 0.65`), preserve solubilizing
+    // Glu (`E`) negative charges and mutate Lys/Gln (`K/Q`) to polar Ser/Thr instead of Ala.
+    let solubility_guarded = max_sap >= 0.80 || mean_sap >= 0.65;
+    let mut suggested_substitutions = Vec::new();
+    for &k_idx in &keq_indices {
+        let p = &priors[k_idx];
+        let pos = p.construct_pos_1based;
+        let wt_ch = p.wt_residue.to_char();
+        if solubility_guarded {
+            match p.wt_residue {
+                Residue::K => suggested_substitutions.push(format!("{wt_ch}{pos}S")),
+                Residue::Q => suggested_substitutions.push(format!("{wt_ch}{pos}T")),
+                _ => {} // Retain Glu (E) negative charge to prevent aggregation
+            }
+        } else {
+            suggested_substitutions.push(format!("{wt_ch}{pos}A"));
+        }
+        if suggested_substitutions.len() >= 3 {
+            break;
+        }
+    }
+    if suggested_substitutions.is_empty() {
+        return None;
+    }
+
+    let score =
+        (keq_indices.len() as f32) * 10.0 + (10.0 - mean_hse) + mean_entropy + mean_mobility_bonus;
+    Some((
+        score,
+        SerpPatchDto {
+            start_1based: first_pos,
+            end_1based: priors[end - 1].construct_pos_1based,
+            motif,
+            mean_hse_up: mean_hse,
+            mean_sap_8a: mean_sap,
+            mean_shannon_entropy_bits: (mean_entropy * 100.0).round() / 100.0,
+            trevino_solubility_guarded: solubility_guarded,
+            suggested_substitutions,
+        },
+    ))
+}
+
+/// Detects surface conformational-entropy reduction (`SERP`, Derewenda 2004/2011) patches (`E18`)
+/// across exposed non-helical loops (`HSE-up <= 10`, $\ge 2$ `Lys`/`Glu`/`Gln` residues in a 3–5 aa window),
+/// enforcing the Trevino-Derewenda (2007) solubility guard when local `SAP-8Å >= 0.80` and weighting
+/// experimental loop mobility via Carugo-Argos normalized $B'$-factor $z$-scores (`RM-120`).
+#[must_use]
+pub fn detect_serp_crystallization_patches(
+    atoms: &[BackboneResidueAtoms],
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'_>,
+) -> Vec<SerpPatchDto> {
+    let n = atoms.len().min(hotspots.len()).min(priors.len());
+    if n < 3 {
+        return Vec::new();
+    }
+    let exp_z_scores = match quality_track {
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            Some(compute_experimental_bfactor_z_scores(qs, n))
+        }
+        PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+    };
+
+    let mut candidates: Vec<(usize, usize, f32, SerpPatchDto)> = Vec::new();
+    for start in 0..(n - 2) {
+        let mut best_for_start: Option<(usize, f32, SerpPatchDto)> = None;
+        for win_len in 3..=5 {
+            if start + win_len > n {
+                break;
+            }
+            if let Some((score, patch)) = evaluate_serp_window(
+                atoms,
+                hotspots,
+                priors,
+                exp_z_scores.as_deref(),
+                start,
+                win_len,
+            ) && best_for_start
+                .as_ref()
+                .is_none_or(|(_, b_score, _)| score > *b_score)
+            {
+                best_for_start = Some((start + win_len, score, patch));
+            }
+        }
+        if let Some((end, score, patch)) = best_for_start {
+            candidates.push((start, end, score, patch));
+        }
+    }
+
+    candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut chosen: Vec<(usize, usize, SerpPatchDto)> = Vec::new();
+    for (start, end, _, patch) in candidates {
+        if chosen.iter().all(|&(cs, ce, _)| end <= cs || start >= ce) {
+            chosen.push((start, end, patch));
+            if chosen.len() >= MAX_REPORTED_SERP_PATCHES {
+                break;
+            }
+        }
+    }
+    chosen.sort_by_key(|c| c.0);
+    chosen.into_iter().map(|(_, _, p)| p).collect()
+}

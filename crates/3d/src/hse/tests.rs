@@ -1,0 +1,681 @@
+use super::exposure::{
+    ResidueHseFrame, accumulate_hse_and_coord_8a_mapped, accumulate_hse_and_coord_8a_unmapped,
+    accumulate_hse_mapped_span, accumulate_hse_unmapped_span, init_entropy_mapping,
+};
+use super::*;
+use crate::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
+use pvault_core::types::Residue;
+use std::f32::consts::PI;
+
+#[test]
+fn test_hotspot_quadrant_uses_3d_pooled_8a_with_isolated_1d_fallback() {
+    let len = 24usize;
+    let seq = vec![Residue::A; len];
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); len];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+
+    let last = &mut atoms[len - 1];
+    for pt in [
+        &mut last.n,
+        &mut last.ca,
+        &mut last.c,
+        &mut last.o,
+        &mut last.cb,
+    ] {
+        pt[0] += 100.0;
+        pt[1] += 100.0;
+        pt[2] += 100.0;
+    }
+
+    let mut entropies = vec![0.20f32; len];
+    entropies[5] = 1.65;
+    entropies[len - 1] = 0.40;
+
+    let (hotspots, _) = compute_spatial_conservation_and_hse(&atoms, Some(&entropies));
+    let res5 = &hotspots[5];
+    assert!(res5.coord_8a > 0);
+    assert!(res5.shannon_entropy_bits > HOTSPOT_ENTROPY_THRESHOLD_BITS);
+    assert!(res5.contact_entropy_8a <= HOTSPOT_ENTROPY_THRESHOLD_BITS);
+    assert_eq!(res5.quadrant, HotspotQuadrant::SurfaceHotspot);
+
+    let isolated = &hotspots[len - 1];
+    assert_eq!(isolated.coord_8a, 0);
+    assert_eq!(isolated.quadrant, HotspotQuadrant::SurfaceHotspot);
+}
+
+#[test]
+fn test_disulfide_vs_exposed_free_cys_and_sap8a_patches() {
+    let mut seq = vec![Residue::I; 12];
+    seq[1] = Residue::C;
+    seq[6] = Residue::C;
+    seq[10] = Residue::C;
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 12];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    // Bring Cys 2 (idx 1) and Cys 7 (idx 6) within 3.8 A C_beta distance to form a disulfide bridge
+    atoms[6].cb = [atoms[1].cb[0] + 3.6, atoms[1].cb[1], atoms[1].cb[2]];
+    atoms[6].ca = [atoms[1].ca[0] + 5.2, atoms[1].ca[1], atoms[1].ca[2]];
+
+    let (hotspots, summary) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+    assert_eq!(summary.disulfide_pairs.len(), 1);
+    assert_eq!(summary.disulfide_pairs[0].res_i_1based, 2);
+    assert_eq!(summary.disulfide_pairs[0].res_j_1based, 7);
+    assert_eq!(
+        hotspots[1].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(
+        hotspots[6].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(summary.exposed_free_cysteines.len(), 1);
+    assert_eq!(summary.exposed_free_cysteines[0].residue_1based, 11);
+    assert_eq!(
+        hotspots[10].cys_redox_state,
+        Some(CysRedoxState::ExposedFreeThiol)
+    );
+    assert!(summary.max_sap_8a > SAP_8A_PATCH_THRESHOLD);
+    assert!(!summary.surface_aggregation_patches.is_empty());
+}
+
+#[test]
+fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
+    for len in [0usize, 1, 15, 16, 17, 47, 48, 49, 128, 393] {
+        let seq: Vec<Residue> = (0..len).map(|i| Residue::ALL[i % 20]).collect();
+        let angles: Vec<(f32, f32, f32)> = (0..len)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "test length <= 393 fits in f32")]
+                let fi = i as f32;
+                (
+                    -1.05 + (fi * 0.03).sin() * 0.25,
+                    -0.78 + (fi * 0.03).cos() * 0.25,
+                    PI,
+                )
+            })
+            .collect();
+        let atoms = synthesize_ideal_backbone(&seq, &angles);
+        let entropies: Vec<f32> = (0..len)
+            .map(|i| {
+                #[expect(clippy::cast_precision_loss, reason = "test length <= 393 fits in f32")]
+                let fi = i as f32;
+                0.35 + (fi * 0.17).sin().abs() * 2.2
+            })
+            .collect();
+
+        // Unmapped path equivalence against full-span reference
+        let mut frames_pruned: Vec<ResidueHseFrame> = (0..len)
+            .map(|i| ResidueHseFrame {
+                ca: atoms[i].ca,
+                unit_dir: compute_outward_sidechain_unit_vector(&atoms, i),
+                up: 0,
+                down: 0,
+                c8: 0,
+            })
+            .collect();
+        let mut frames_ref = frames_pruned.clone();
+        accumulate_hse_and_coord_8a_unmapped(&mut frames_pruned);
+        for i in 0..len {
+            let (head, tail) = frames_ref.split_at_mut(i + 1);
+            accumulate_hse_unmapped_span(&mut head[i], tail);
+        }
+        for i in 0..len {
+            assert_eq!(frames_pruned[i].up, frames_ref[i].up);
+            assert_eq!(frames_pruned[i].down, frames_ref[i].down);
+            assert_eq!(frames_pruned[i].c8, frames_ref[i].c8);
+        }
+
+        // Mapped path bit-for-bit IEEE-754 equivalence
+        let mut frames_mapped_pruned: Vec<ResidueHseFrame> = (0..len)
+            .map(|i| ResidueHseFrame {
+                ca: atoms[i].ca,
+                unit_dir: compute_outward_sidechain_unit_vector(&atoms, i),
+                up: 0,
+                down: 0,
+                c8: 0,
+            })
+            .collect();
+        let mut frames_mapped_ref = frames_mapped_pruned.clone();
+        let mut map_pruned = init_entropy_mapping(len, Some(&entropies));
+        let mut map_ref = init_entropy_mapping(len, Some(&entropies));
+        let (m_num_p, m_w_p) =
+            accumulate_hse_and_coord_8a_mapped(&mut frames_mapped_pruned, &mut map_pruned);
+        let mut moran_ref = (0.0f32, 0.0f32);
+        for i in 0..len {
+            let (head, tail) = frames_mapped_ref.split_at_mut(i + 1);
+            accumulate_hse_mapped_span(i, i + 1, &mut head[i], tail, &mut map_ref, &mut moran_ref);
+        }
+        assert_eq!(m_num_p.to_bits(), moran_ref.0.to_bits());
+        assert_eq!(m_w_p.to_bits(), moran_ref.1.to_bits());
+        for i in 0..len {
+            assert_eq!(frames_mapped_pruned[i].up, frames_mapped_ref[i].up);
+            assert_eq!(frames_mapped_pruned[i].down, frames_mapped_ref[i].down);
+            assert_eq!(frames_mapped_pruned[i].c8, frames_mapped_ref[i].c8);
+            assert_eq!(
+                map_pruned.weighted_h_sum[i].to_bits(),
+                map_ref.weighted_h_sum[i].to_bits()
+            );
+            assert_eq!(
+                map_pruned.weight_sum[i].to_bits(),
+                map_ref.weight_sum[i].to_bits()
+            );
+        }
+    }
+}
+
+#[test]
+fn test_e16_pross_surface_rescue_guards() {
+    // E16 PROSS surface solubilization: exposed hydrophobic cluster (Ile) with polar homolog tolerance
+    let seq_pross = vec![Residue::I; 10];
+    let angles_pross = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 10];
+    let atoms_pross = synthesize_ideal_backbone(&seq_pross, &angles_pross);
+    let (hotspots, _) =
+        compute_spatial_conservation_hse_and_sap(&atoms_pross, Some(&seq_pross), None);
+
+    let mut priors: Vec<ResidueEvolutionaryPrior> = (0..10)
+        .map(|i| {
+            let mut aa_log2_odds = [-2.0f32; 20];
+            let mut aa_freq_pct = [0u8; 20];
+            aa_log2_odds[Residue::E.as_usize()] = 1.45;
+            aa_freq_pct[Residue::E.as_usize()] = 28;
+            aa_log2_odds[Residue::K.as_usize()] = 0.85;
+            aa_freq_pct[Residue::K.as_usize()] = 14;
+            ResidueEvolutionaryPrior {
+                construct_pos_1based: u16::try_from(i + 1).expect("pos fits u16"),
+                wt_residue: Residue::I,
+                aa_log2_odds,
+                aa_freq_pct,
+                shannon_entropy_bits: 1.65,
+                occupancy: 0.92,
+                is_protected_site: false,
+                has_msa_coverage: true,
+            }
+        })
+        .collect();
+    priors[0].is_protected_site = true;
+    priors[1].occupancy = 0.50;
+
+    let mutations = propose_pross_surface_rescue(&hotspots, &priors);
+    assert!(!mutations.is_empty());
+    assert!(mutations.len() <= MAX_REPORTED_PROSS_MUTATIONS);
+    for m in &mutations {
+        assert!(
+            m.position_1based >= 3,
+            "protected or low-occupancy sites must be excluded"
+        );
+        assert_eq!(m.wt_aa, 'I');
+        assert_eq!(m.target_aa, 'E');
+        assert!(m.predicted_delta_sap_8a <= -0.25);
+        assert!(m.pssm_log2_odds >= 0.0);
+        assert!(m.homolog_freq_pct >= 5);
+    }
+}
+
+#[test]
+fn test_e18_serp_crystallization_patches_guards() {
+    // E18 SERP surface-entropy reduction: extended coil with K/E/Q motif at surface-exposed loop
+    let seq_serp = vec![
+        Residue::G,
+        Residue::K,
+        Residue::E,
+        Residue::K,
+        Residue::Q,
+        Residue::G,
+        Residue::A,
+        Residue::G,
+    ];
+    // Extended coil angles (phi = -120 deg, psi = +120 deg) so C_alpha(i)..C_alpha(i+3) > 8 A (not an alpha-helix)
+    let angles_serp = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); seq_serp.len()];
+    let atoms_serp = synthesize_ideal_backbone(&seq_serp, &angles_serp);
+    let (hotspots_serp, _) =
+        compute_spatial_conservation_hse_and_sap(&atoms_serp, Some(&seq_serp), None);
+    let priors_serp: Vec<ResidueEvolutionaryPrior> = seq_serp
+        .iter()
+        .enumerate()
+        .map(|(i, &wt)| ResidueEvolutionaryPrior {
+            construct_pos_1based: u16::try_from(i + 1).expect("pos fits u16"),
+            wt_residue: wt,
+            aa_log2_odds: [0.5; 20],
+            aa_freq_pct: [12; 20],
+            shannon_entropy_bits: 1.85,
+            occupancy: 0.90,
+            is_protected_site: false,
+            has_msa_coverage: true,
+        })
+        .collect();
+
+    let patches = detect_serp_crystallization_patches(
+        &atoms_serp,
+        &hotspots_serp,
+        &priors_serp,
+        PerResidue3dQuality::Unannotated,
+    );
+    assert_eq!(patches.len(), 1);
+    assert!(!patches[0].trevino_solubility_guarded);
+    assert!(
+        patches[0]
+            .suggested_substitutions
+            .iter()
+            .all(|s| s.ends_with('A'))
+    );
+
+    // Now test Trevino-Derewenda solubility guard when local SAP-8A is elevated (>= 0.80):
+    // Glu (E) is preserved and Lys/Gln (K/Q) are mutated to polar Ser/Thr instead of Ala
+    let mut hotspots_hydro = hotspots_serp.clone();
+    for h in &mut hotspots_hydro {
+        h.sap_8a = 0.95;
+    }
+    let guarded_patches = detect_serp_crystallization_patches(
+        &atoms_serp,
+        &hotspots_hydro,
+        &priors_serp,
+        PerResidue3dQuality::Unannotated,
+    );
+    assert_eq!(guarded_patches.len(), 1);
+    assert!(guarded_patches[0].trevino_solubility_guarded);
+    for mut_code in &guarded_patches[0].suggested_substitutions {
+        assert!(
+            !mut_code.starts_with('E'),
+            "Solubilizing Glu must be preserved when trevino_solubility_guarded is true: {mut_code}"
+        );
+        assert!(
+            mut_code.ends_with('S') || mut_code.ends_with('T'),
+            "Guarded K/Q substitutions must use polar S/T instead of A: {mut_code}"
+        );
+    }
+}
+
+#[test]
+fn test_rm116_electrostatic_patches_dipole_propka_3d_and_interface_masking() {
+    assert_eq!(std::mem::size_of::<ElectrostaticPatchPolarity>(), 1);
+    assert_eq!(std::mem::size_of::<Option<ElectrostaticPatchPolarity>>(), 1);
+
+    // Build a 24-residue alpha-helix with an N-terminal basic cluster (KKKK) and a C-terminal acidic cluster (EEEE)
+    let mut seq = vec![Residue::I; 24];
+    for r in &mut seq[0..5] {
+        *r = Residue::K;
+    }
+    for r in &mut seq[19..24] {
+        *r = Residue::E;
+    }
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+
+    let (_, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        ..HseSapInput::new(&atoms)
+    });
+    assert!(
+        !summary.electrostatic_patches.is_empty(),
+        "Clustered K/E ends should produce electrostatic surface patches"
+    );
+    assert!(
+        summary
+            .electrostatic_patches
+            .iter()
+            .any(|p| p.polarity == ElectrostaticPatchPolarity::Positive)
+    );
+    assert!(
+        summary
+            .electrostatic_patches
+            .iter()
+            .any(|p| p.polarity == ElectrostaticPatchPolarity::Negative)
+    );
+    assert!(
+        summary.dipole_moment_debye > 100.0,
+        "Opposite charge clusters at helix termini must produce a large 3D dipole: {}",
+        summary.dipole_moment_debye
+    );
+    assert!(summary.high_viscosity_dipole_risk);
+    assert!(summary.isoelectric_point_3d.is_some());
+
+    // Verify quaternary interface mask suppresses SAP-8A patches on masked residues
+    let mut mask = vec![false; seq.len()];
+    for m in &mut mask[5..19] {
+        *m = true;
+    }
+    let (_, masked_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        quaternary_interface_mask: Some(&mask),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(masked_summary.protected_interface_residues_count, 14);
+    assert!(
+        masked_summary.surface_aggregation_patches.is_empty(),
+        "All hydrophobic Ile residues were masked as quaternary interface, so 0 SAP patches should be emitted"
+    );
+
+    // Verify mark_interchain_3d_interface_pair marks close inter-chain contacts
+    let mut mask_a = vec![false; atoms.len()];
+    let mut mask_b = vec![false; atoms.len()];
+    let mut atoms_b = atoms.clone();
+    for a in &mut atoms_b {
+        a.ca[0] += 6.0;
+        a.cb[0] += 6.0;
+    }
+    mark_interchain_3d_interface_pair(&atoms, &mut mask_a, &atoms_b, &mut mask_b);
+    assert!(mask_a.iter().any(|&b| b));
+    assert!(mask_b.iter().any(|&b| b));
+}
+
+#[test]
+fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask() {
+    let mut seq = vec![Residue::A; 16];
+    seq[1] = Residue::C;
+    seq[8] = Residue::C;
+    seq[11] = Residue::C;
+    seq[14] = Residue::C;
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+
+    // Case 1: Convergent NeRF-reconstructed disulfide at |i - j| = 7 (idx 1 & 8),
+    // d(CA) = 5.60 A, d(CB) = 5.19 A (< d(CA) + 0.30 A), with C_alpha->C_beta vectors pointing toward each other
+    atoms[1].ca = [0.0, 0.0, 0.0];
+    atoms[1].cb = [0.205, 1.50, 0.0];
+    atoms[8].ca = [5.60, 0.0, 0.0];
+    atoms[8].cb = [5.395, 1.50, 0.0];
+
+    // Case 2: CXXC metal motif (|11 - 14| = 3) with d(CB) = 4.45 A (> 4.20 A short-sep cutoff) must NOT pair
+    atoms[11].ca = [20.0, 0.0, 0.0];
+    atoms[11].cb = [20.2, 1.50, 0.0];
+    atoms[14].ca = [24.85, 0.0, 0.0];
+    atoms[14].cb = [24.65, 1.50, 0.0];
+
+    let mut interface_mask = vec![false; seq.len()];
+    interface_mask[14] = true; // Mask Cys15 as quaternary interface residue
+
+    let (hotspots, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        quaternary_interface_mask: Some(&interface_mask),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(summary.disulfide_pairs.len(), 1);
+    assert_eq!(summary.disulfide_pairs[0].res_i_1based, 2);
+    assert_eq!(summary.disulfide_pairs[0].res_j_1based, 9);
+    assert_eq!(
+        hotspots[1].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(
+        hotspots[8].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(
+        hotspots[14].cys_redox_state,
+        Some(CysRedoxState::BuriedFreeThiol),
+        "Quaternary-interface-masked cysteine must be classified as BuriedFreeThiol, not ExposedFreeThiol"
+    );
+    assert!(
+        !summary
+            .exposed_free_cysteines
+            .iter()
+            .any(|c| c.residue_1based == 15)
+    );
+
+    // Case 2b: topology_exclude_mask excludes Cys BEFORE pairing, leaves cys_redox_state = None,
+    // does not increment buried_free_cysteines_count or protected_interface_residues_count
+    let mut topo_mask = vec![false; seq.len()];
+    topo_mask[8] = true; // Exclude partner Cys9 into excised compartment/TM
+    topo_mask[14] = true; // Exclude Cys15 into excised compartment/TM
+    let (topo_hotspots, topo_summary) =
+        compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            residues: Some(&seq),
+            topology_exclude_mask: Some(&topo_mask),
+            ..HseSapInput::new(&atoms)
+        });
+    assert_eq!(topo_summary.protected_interface_residues_count, 0);
+    assert!(
+        topo_summary.disulfide_pairs.is_empty(),
+        "Excluded Cys9 must not pair across compartments with active Cys2"
+    );
+    assert_eq!(topo_hotspots[8].cys_redox_state, None);
+    assert_eq!(topo_hotspots[14].cys_redox_state, None);
+    assert!(
+        !topo_summary
+            .exposed_free_cysteines
+            .iter()
+            .any(|c| c.residue_1based == 9 || c.residue_1based == 15)
+    );
+
+    // Case 3: Diverging antiparallel beta-strand cysteines at d(CA) = 4.70 A, d(CB) = 5.10 A must be rejected
+    atoms[1].ca = [0.0, 0.0, 0.0];
+    atoms[1].cb = [-0.20, 1.50, 0.0];
+    atoms[8].ca = [4.70, 0.0, 0.0];
+    atoms[8].cb = [4.90, 1.50, 0.0];
+    let (_, summary_diverging) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+    assert!(
+        summary_diverging.disulfide_pairs.is_empty(),
+        "Diverging beta-strand cysteines with d(CB) > d(CA) + 0.30 A must not pair as a disulfide"
+    );
+
+    // Verify is_alpha_helical_i_i4_segment accepts alpha-helix and rejects extended beta-strand
+    let helix_atoms = synthesize_ideal_backbone(
+        &[Residue::A; 8],
+        &[(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 8],
+    );
+    let sheet_atoms = synthesize_ideal_backbone(
+        &[Residue::A; 8],
+        &[(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); 8],
+    );
+    assert!(is_alpha_helical_i_i4_segment(&helix_atoms, 0));
+    assert!(!is_alpha_helical_i_i4_segment(&sheet_atoms, 0));
+}
+
+#[test]
+fn test_per_domain_dipole_linker_partition_sparse_guard_and_propka_domain_identity() {
+    let mut seq = vec![Residue::A; 85];
+    seq[10] = Residue::K;
+    seq[11] = Residue::K;
+    seq[12] = Residue::K;
+    seq[70] = Residue::E;
+    seq[71] = Residue::E;
+    seq[72] = Residue::E;
+
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    for atom in &mut atoms[60..85] {
+        atom.n[0] += 200.0;
+        atom.ca[0] += 200.0;
+        atom.c[0] += 200.0;
+        atom.cb[0] += 200.0;
+    }
+
+    let (_, unsplit_summary) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+    assert!(
+        unsplit_summary.dipole_per_100aa > 1000.0,
+        "Without linker mask, cross-domain lever arm inflates dipole_per_100aa: {}",
+        unsplit_summary.dipole_per_100aa
+    );
+
+    let mut linker_mask = vec![false; seq.len()];
+    for m in &mut linker_mask[25..60] {
+        *m = true;
+    }
+    let (_, split_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        dipole_exclude_mask: Some(&linker_mask),
+        ..HseSapInput::new(&atoms)
+    });
+    assert!(
+        split_summary.dipole_per_100aa < 150.0,
+        "35-aa dipole_exclude_mask linker must split rigid-body domains independently: {}",
+        split_summary.dipole_per_100aa
+    );
+    assert!(!split_summary.high_viscosity_dipole_risk);
+
+    // Sparse < 20-aa domain guard -> (0.0, 0.0, false)
+    let short_seq = vec![Residue::K; 19];
+    let short_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 19];
+    let short_atoms = synthesize_ideal_backbone(&short_seq, &short_angles);
+    let (_, short_summary) =
+        compute_spatial_conservation_hse_and_sap(&short_atoms, Some(&short_seq), None);
+    assert_eq!(short_summary.dipole_moment_debye, 0.0);
+    assert_eq!(short_summary.dipole_per_100aa, 0.0);
+    assert!(!short_summary.high_viscosity_dipole_risk);
+}
+
+#[test]
+fn test_propka_domain_spec_insufficient_coverage_and_zero_perturbation_identity() {
+    let short_seq = vec![Residue::K; 19];
+    let short_angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 19];
+    let short_atoms = synthesize_ideal_backbone(&short_seq, &short_angles);
+    // PropkaDomainSpec InsufficientCoverage -> None
+    let (_, insuff_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&short_seq),
+        propka_domain: PropkaDomainSpec::InsufficientCoverage,
+        ..HseSapInput::new(&short_atoms)
+    });
+    assert_eq!(insuff_summary.isoelectric_point_3d, None);
+
+    // Zero-perturbation PropkaDomainSpec::MatureConstructSlice bit-exact identity vs AaComposition::isoelectric_point
+    let sp_and_core = [
+        Residue::M,
+        Residue::K,
+        Residue::R, // 0..3 cleaved SP (excluded from mature_slice)
+        Residue::A,
+        Residue::G,
+        Residue::K,
+        Residue::G,
+        Residue::A,
+        Residue::H,
+        Residue::G,
+        Residue::A,
+        Residue::Y,
+        Residue::G,
+    ];
+    let unmodeled_tail = [Residue::D, Residue::E, Residue::K];
+    let mut full_mature = sp_and_core[3..].to_vec();
+    full_mature.extend_from_slice(&unmodeled_tail);
+    let expected_pi_1d = (pvault_core::biophysics::AaComposition::from_residues(&full_mature)
+        .isoelectric_point()
+        * 100.0)
+        .round()
+        / 100.0;
+
+    // Space CA/CB 20 A apart so HSE_up = 0 (zero burial shift) and zero salt bridges
+    let mut spaced_atoms = Vec::with_capacity(sp_and_core.len());
+    for idx in 0..sp_and_core.len() {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "test index <= 13 fits exactly in f32"
+        )]
+        let x = (idx as f32) * 20.0;
+        spaced_atoms.push(BackboneResidueAtoms {
+            n: [x - 1.0, 0.0, 0.0],
+            ca: [x, 0.0, 0.0],
+            c: [x + 1.0, 0.0, 0.0],
+            o: [x + 1.5, 1.0, 0.0],
+            cb: [x, 1.5, 0.0],
+        });
+    }
+    let mut atom_in_mature = vec![true; sp_and_core.len()];
+    atom_in_mature[0] = false;
+    atom_in_mature[1] = false;
+    atom_in_mature[2] = false;
+    let mut topo_sp = vec![false; sp_and_core.len()];
+    topo_sp[0] = true;
+    topo_sp[1] = true;
+    topo_sp[2] = true;
+
+    let (_, mature_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&sp_and_core),
+        topology_exclude_mask: Some(&topo_sp),
+        propka_domain: PropkaDomainSpec::MatureConstructSlice {
+            atom_in_mature_mask: &atom_in_mature,
+            unmodeled_mature_residues: &unmodeled_tail,
+        },
+        ..HseSapInput::new(&spaced_atoms)
+    });
+    assert_eq!(
+        mature_summary.isoelectric_point_3d,
+        Some(expected_pi_1d),
+        "Zero-perturbation PropkaDomainSpec::MatureConstructSlice must match 1D active_pi bit-for-bit"
+    );
+}
+
+#[test]
+fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
+    // 1. Verify production submodule line budgets (strictly <= 900 lines each)
+    let prod_files: [(&str, &str); 7] = [
+        ("mod.rs", include_str!("mod.rs")),
+        ("dto.rs", include_str!("dto.rs")),
+        ("exposure.rs", include_str!("exposure.rs")),
+        (
+            "sap_electrostatics.rs",
+            include_str!("sap_electrostatics.rs"),
+        ),
+        ("propka_pi.rs", include_str!("propka_pi.rs")),
+        ("cys_metal.rs", include_str!("cys_metal.rs")),
+        ("rescue.rs", include_str!("rescue.rs")),
+    ];
+    for (name, src) in prod_files {
+        let lines = src.lines().count();
+        assert!(
+            lines <= 900,
+            "hse/{name} has {lines} lines, exceeding the 900-line modularization ceiling"
+        );
+    }
+
+    // 2. Verify all public constants & re-exports resolve via crate::hse::*
+    assert_eq!(crate::hse::MAX_REPORTED_HOTSPOTS, 8);
+    assert_eq!(crate::hse::MAX_REPORTED_CYS_AUDIT_ENTRIES, 16);
+    assert_eq!(crate::hse::MAX_REPORTED_PROSS_MUTATIONS, 6);
+    assert_eq!(crate::hse::MAX_REPORTED_SERP_PATCHES, 4);
+    assert!((crate::hse::HOTSPOT_ENTROPY_THRESHOLD_BITS - 1.20).abs() < 1e-6);
+    assert_eq!(crate::hse::HOTSPOT_HSE_UP_THRESHOLD, 10);
+    assert_eq!(crate::hse::SURFACE_LIABILITY_HSE_UP_MAX, 12);
+    assert!((crate::hse::SAP_8A_PATCH_THRESHOLD - 1.25).abs() < 1e-6);
+    assert!((crate::hse::DISULFIDE_CB_CUTOFF_A - 4.50).abs() < 1e-6);
+    assert!((crate::hse::DISULFIDE_CB_NERF_MAX_A - 5.30).abs() < 1e-6);
+    assert!((crate::hse::DISULFIDE_CB_SHORT_SEP_MAX_A - 4.20).abs() < 1e-6);
+    assert!((crate::hse::DISULFIDE_CA_CUTOFF_A - 6.50).abs() < 1e-6);
+    assert!((crate::hse::ELECTROSTATIC_PATCH_PHI_THRESHOLD - 1.50).abs() < 1e-6);
+
+    // 3. Verify degenerate n = 0, n = 1, NaN/Inf entropies, short B-factors, and u16 saturation
+    let (empty_spots, empty_sum) = compute_spatial_conservation_and_hse(&[], None);
+    assert!(empty_spots.is_empty());
+    assert_eq!(
+        empty_sum.spatial_tier,
+        SpatialConservationTier::InsufficientData
+    );
+    assert_eq!(empty_sum.morans_i_8a, None);
+    assert_eq!(empty_sum.isoelectric_point_3d, None);
+    assert_eq!(
+        compute_outward_sidechain_unit_vector(&[], 0),
+        [0.0, 1.0, 0.0]
+    );
+    assert!(!is_residue_in_alpha_helix_3d(&[], 0));
+    assert!(!is_helical_or_sheet_core(&[], 0));
+    assert!(!has_3d_third_metal_ligand_near_hx3h(&[], &[], 0));
+    assert_eq!(
+        detect_3d_metal_and_disulfide_anchor_spans(&[], &[], None),
+        (Vec::new(), Vec::new())
+    );
+
+    let degen_atom = BackboneResidueAtoms {
+        n: [0.0, 0.0, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [0.0, 0.0, 0.0],
+        o: [0.0, 0.0, 0.0],
+        cb: [0.0, 0.0, 0.0],
+    };
+    assert_eq!(
+        compute_outward_sidechain_unit_vector(&[degen_atom], 0),
+        [0.0, 1.0, 0.0]
+    );
+    let (nan_spots, nan_sum) =
+        compute_spatial_conservation_and_hse(&[degen_atom], Some(&[f32::NAN, f32::INFINITY]));
+    assert_eq!(nan_spots.len(), 1);
+    assert!(nan_spots[0].shannon_entropy_bits.is_finite());
+    assert_eq!(nan_sum.morans_i_8a, None);
+
+    assert_eq!(
+        compute_experimental_bfactor_z_scores(&[40; 5], 5),
+        vec![0.0; 5]
+    );
+    assert_eq!(
+        compute_experimental_bfactor_z_scores(&[40; 12], 12),
+        vec![0.0; 12]
+    );
+    assert_eq!(saturating_1based_u16(0), 1);
+    assert_eq!(saturating_1based_u16(65_534), 65_535);
+    assert_eq!(saturating_1based_u16(100_000), u16::MAX);
+}
