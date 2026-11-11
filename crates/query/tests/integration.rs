@@ -20,3 +20,6 @@ mod wave3_arath_multimer;
 
 #[path = "integration/wave4_arath_polish.rs"]
 mod wave4_arath_polish;
+
+#[path = "integration/wave5_public_corpus.rs"]
+mod wave5_public_corpus;

@@ -6,6 +6,7 @@
 *.seed.gz
 *.fasta
 *.fasta.gz
+!crates/**/tests/fixtures/**/*.fasta
 .DS_Store
 /target-host
 /web/node_modules/
