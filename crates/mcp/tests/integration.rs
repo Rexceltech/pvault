@@ -530,9 +530,13 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         }),
     })?;
     assert!(violations_str.len() < MAX_MCP_RESPONSE_BYTES);
-    let violations_val: Value = serde_json::from_str(&violations_str)?;
-    assert!(violations_val["result"]["structuredContent"]["construct_fitness"].is_object());
-    assert!(violations_val["result"]["structuredContent"]["violations"].is_array());
+    let violations_payload = unwrap_rpc_tool_payload(&violations_str)?;
+    assert!(violations_payload["chains"][0]["construct_fitness"].is_object());
+    assert!(
+        violations_payload["chains"][0]["violations"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
 
     let epistasis_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -548,9 +552,9 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
         }),
     })?;
     assert!(epistasis_str.len() < MAX_MCP_RESPONSE_BYTES);
-    let epistasis_val: Value = serde_json::from_str(&epistasis_str)?;
-    assert!(epistasis_val["result"]["structuredContent"]["top_couplings"].is_array());
-    assert!(epistasis_val["result"]["structuredContent"]["construct_fitness"].is_object());
+    let epistasis_payload = unwrap_rpc_tool_payload(&epistasis_str)?;
+    assert!(epistasis_payload["epistasis"]["top_couplings"].is_array());
+    assert!(epistasis_payload["chains"][0]["construct_fitness"].is_object());
 
     let subclade_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -1203,24 +1207,26 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
             "arguments": { "cluster_id": 0, "construct_seq": kinb3 }
         }),
     })?;
-    assert!(raw_kinb3.len() <= MAX_MCP_RESPONSE_BYTES);
+    assert!(raw_kinb3.len() < MAX_MCP_RESPONSE_BYTES);
     assert!(!raw_kinb3.contains("metal_coordinated_residues"));
     let kinb3_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 0, "construct_seq": kinb3 }),
     )?;
-    assert_eq!(kinb3_val["violation_count"].as_u64(), Some(0));
+    assert!(kinb3_val["chains"][0].get("violations").is_none());
 
     let kinb2_del = format!("{}{}", &kinb2[..139], &kinb2[155..]);
     let del_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 0, "construct_seq": kinb2_del }),
     )?;
-    assert!(del_val["violation_count"].as_u64().unwrap_or(0) > 0);
-    let viols = del_val["violations"].as_array().expect("violations array");
+    let viols = del_val["chains"][0]["violations"]
+        .as_array()
+        .expect("violations array");
+    assert!(!viols.is_empty());
     assert!(viols.iter().any(|v| {
-        v["defect"]["kind"].as_str() == Some("deleted")
-            && v["defect"]["query_pos_1based"]
+        v["defect_kind"].as_str() == Some("deleted")
+            && v["query_pos_1based"]
                 .as_u64()
                 .is_some_and(|p| (1..=(kinb2_del.len() as u64)).contains(&p))
     }));
@@ -1229,20 +1235,12 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 0, "construct_seq": gcn4 }),
     )?;
-    assert_eq!(
-        gcn4_val["construct_topology"]["longest_idr"].as_u64(),
-        Some(0)
-    );
+    assert_eq!(gcn4_val["chains"][0]["longest_idr"].as_u64(), Some(0));
     let flz1_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 0, "construct_seq": flz1 }),
     )?;
-    assert!(
-        flz1_val["construct_topology"]["longest_idr"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 45
-    );
+    assert!(flz1_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0) >= 45);
     Ok(())
 }
 
@@ -1305,17 +1303,21 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
             "arguments": { "cluster_id": 0, "construct_seq": seq_cons_str }
         }),
     })?;
-    assert!(raw_warn.len() <= MAX_MCP_RESPONSE_BYTES);
+    assert!(raw_warn.len() < MAX_MCP_RESPONSE_BYTES);
     let warn_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 0, "construct_seq": seq_cons_str }),
     )?;
     assert_eq!(warn_val["status"].as_str(), Some("warning"));
     assert_eq!(warn_val["error_count"].as_u64(), Some(0));
-    assert!(warn_val["violation_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        warn_val["chains"][0]["violations"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
     let warn_diags = warn_val["diagnostics"].as_array().expect("diagnostics");
     assert!(warn_diags.iter().any(|d| {
-        d["code"].as_str() == Some("CONSERVED_COLUMN_VIOLATIONS")
+        d["code"].as_str() == Some("CONSERVED_COLUMN_VIOLATION")
             && d["severity"].as_str() == Some("warning")
     }));
 
@@ -1334,7 +1336,7 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
             "arguments": { "cluster_id": 0, "construct_seq": seq_dfg_str }
         }),
     })?;
-    assert!(raw_err.len() <= MAX_MCP_RESPONSE_BYTES);
+    assert!(raw_err.len() < MAX_MCP_RESPONSE_BYTES);
     let err_val = server.call_tool(
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 0, "construct_seq": seq_dfg_str }),
@@ -1357,18 +1359,74 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
             "arguments": { "cluster_id": 1, "construct_seq": flz1 }
         }),
     })?;
-    assert!(raw_flz1.len() <= MAX_MCP_RESPONSE_BYTES);
+    assert!(raw_flz1.len() < MAX_MCP_RESPONSE_BYTES);
     let flz1_mcp = server.call_tool(
         "pvault_evaluate_construct",
         &json!({ "cluster_id": 1, "construct_seq": flz1 }),
     )?;
     assert_eq!(
-        flz1_mcp["soluble_core_crop"]["recommended_start_pos"].as_u64(),
+        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_start_pos"].as_u64(),
         Some(68)
     );
     assert_eq!(
-        flz1_mcp["soluble_core_crop"]["recommended_end_pos"].as_u64(),
+        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_end_pos"].as_u64(),
         Some(134)
     );
+    Ok(())
+}
+
+fn unwrap_rpc_tool_payload(rpc_str: &str) -> anyhow::Result<Value> {
+    let parsed: Value = serde_json::from_str(rpc_str)?;
+    if parsed["result"]["structuredContent"].is_object() {
+        return Ok(parsed["result"]["structuredContent"].clone());
+    }
+    let text = parsed["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing content[0].text in MCP response"))?;
+    Ok(serde_json::from_str(text)?)
+}
+
+#[test]
+fn test_service_vs_mcp_evaluate_construct_pdom_linker_parity() -> anyhow::Result<()> {
+    use pvault_query::service::ConstructAuditQuery;
+
+    let dom1 = "ACDEFGHIKLMNPQRSTVWY";
+    let linker = "GGGGSGGGGSG";
+    let dom2 = "YWVTSRQPNMLKIHGFEDCA";
+    let full_seq = format!("{dom1}{linker}{dom2}");
+    let fasta = format!(">P99999_HUMAN\n{full_seq}");
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DomN\n#=GF AC PF95001.1\nP99999_HUMAN/1-20 {dom1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID DomC\n#=GF AC PF95002.1\nP99999_HUMAN/32-51 {dom2}\n//\n"
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("pdom_parity.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    assert!(reader.domain_sidecar().is_some());
+    let svc = pvault_query::service::VaultService::new(std::sync::Arc::clone(&reader));
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.include_epistasis = true;
+    q.max_active_cols = 8;
+    let svc_report = svc.audit_construct(&q)?;
+    assert_eq!(svc_report.chains[0].inter_domain_linkers.len(), 1);
+
+    let mcp_reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let mut mcp = McpServer::new(mcp_reader);
+    let mcp_val = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "fasta_query": fasta,
+            "include_epistasis": true,
+            "max_active_cols": 8,
+        }),
+    )?;
+    let svc_linkers = serde_json::to_value(&svc_report.chains[0].inter_domain_linkers)?;
+    assert_eq!(mcp_val["chains"][0]["inter_domain_linkers"], svc_linkers);
+    assert_eq!(mcp_val["status"], serde_json::to_value(svc_report.status)?);
     Ok(())
 }

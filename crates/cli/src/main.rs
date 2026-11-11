@@ -531,6 +531,9 @@ pub(crate) struct AuditArgs {
     /// Optional 1-indexed inclusive column span `START..END` (width <= 64) for windowed saturation mutagenesis (`RM-43`)
     #[arg(long)]
     pub(crate) dms_window: Option<String>,
+    /// Maximum information-content-sorted active alignment columns for APC epistasis (`2..=64`, default `48`)
+    #[arg(long, default_value_t = pvault_query::service::DEFAULT_MAX_ACTIVE_COLS)]
+    pub(crate) max_active_cols: usize,
     /// Top-K coupled pairs or DMS mutants to report (`1..=64`, default `16`)
     #[arg(long, default_value_t = 16)]
     pub(crate) top_k: usize,
@@ -1029,10 +1032,15 @@ mod tests {
             "candidates.fasta",
             "--dms-window",
             "1..32",
+            "--max-active-cols",
+            "24",
             "--json",
         ])
         .unwrap();
-        assert!(matches!(cli_audit.command, Commands::Audit(_)));
+        match cli_audit.command {
+            Commands::Audit(ref a) => assert_eq!(a.max_active_cols, 24),
+            ref other => panic!("expected Audit subcommand, got {other:?}"),
+        }
     }
 
     #[test]

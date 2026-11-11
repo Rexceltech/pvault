@@ -29,4 +29,5 @@ serde_json.workspace = true
 tikv-jemallocator.workspace = true
 
 [dev-dependencies]
+pvault-test-utils.workspace = true
 tempfile.workspace = true

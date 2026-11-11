@@ -35,13 +35,14 @@ pvault audit \
   --fasta candidate_complex.fasta \
   --intent cytosolic \
   --pairing operon \
+  --max-active-cols 48 \
   --batch-fasta candidates.fasta \
   --dms-window 1..32 \
   --top-k 16 \
   --json
 ```
 
-`pvault audit` returns a unified pre-flight report (`status: "pass" | "warning" | "error"`, `error_count`, `warning_count`, `pass_count`, `skipped_count`, a sorted `diagnostics` array, and per-chain `recommended_variants` from the 5-Variant Panel Compiler) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`) and **4 severity tiers** (`error`, `warning`, `pass`, and `skipped`).
+`pvault audit` supports both cluster-pinned and *de novo* / multi-chain FASTA constructs (`--fasta` or `--construct-seq`) and flattens `--json` directly onto the canonical 4-surface `ConstructAuditReportDto` (`status: "pass" | "warning" | "error"`, `error_count`, `warning_count`, `pass_count`, `skipped_count`, sorted `diagnostics`, per-chain `chains` including `recommended_variants` from the 5-Variant Panel Compiler, and optional `epistasis`, `batch_leaderboard`, and `dms_window`, plus `vault` and optional `cluster_id` / `exported_path` / `exported_bytes` when `--output` is supplied) across **9 diagnostic categories** (`input_validation`, `cleavage_and_termini`, `topology_and_intent`, `buffer_and_isoelectric`, `chemical_liability`, `surface_and_disulfide`, `evolutionary_epistasis`, `multimer_co_evolution`, and `structural_novelty`) and **4 severity tiers** (`error`, `warning`, `pass`, and `skipped`).
 
 ---
 

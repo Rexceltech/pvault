@@ -1,0 +1,770 @@
+//! Unified 3D `HSE`/`SAP`/`PROPKA-lite` Surface Audit & `PROSS`/`SERp` Construct Rescue Engine
+//! (`pvault_query::service::audit::surface_and_rescue`).
+
+use super::super::discovery::PrecomputedCluster3d;
+use super::super::{ConstructRescueReportDto, VaultService, evaluate_n_degron_audit};
+use super::dto::ChainSurfaceAuditDto;
+use super::projection::{
+    AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
+};
+use crate::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
+use pvault_core::biophysics::{
+    ConstructCompartmentIntent, ProtectedCoreAnchor, SolubleCoreCropDto, compute_soluble_core_crop,
+    compute_soluble_core_crop_with_anchors, evaluate_cleavage_and_mature_profile,
+};
+use pvault_core::types::{CentroidPos, ClusterId, CofactorCode, Residue};
+use pvault_storage::backend::VaultStorage;
+
+/// Request descriptor for [`VaultService::evaluate_construct_rescue_report_for_intent`].
+pub struct ClusterRescueEvalSpec<'a> {
+    pub cluster_id: ClusterId,
+    pub construct_residues: &'a [Residue],
+    pub intent: ConstructCompartmentIntent,
+    pub clade_profile: &'a CladeConservationProfile,
+    pub hoisted: &'a HoistedClusterEpistasisTable,
+    pub max_mutations: usize,
+    pub max_patches: usize,
+}
+
+/// Request descriptor for [`VaultService::evaluate_cluster_3d_surface_and_rescue`].
+pub struct Cluster3dConstructEvalRequest<'a> {
+    pub cluster_id: ClusterId,
+    pub construct_residues: &'a [Residue],
+    pub intent: ConstructCompartmentIntent,
+    pub rescue_spec: Option<(
+        &'a CladeConservationProfile,
+        &'a HoistedClusterEpistasisTable,
+        usize,
+        usize,
+    )>,
+}
+
+/// Unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue bundle (`INV-AUDIT-PARITY-3`).
+pub struct PreparedCluster3dConstructAudit {
+    pub bound_cofactors: Vec<CofactorCode>,
+    pub cofactor_contact_positions: Vec<u16>,
+    pub surface_audit: Option<ChainSurfaceAuditDto>,
+    pub construct_rescue: Option<ConstructRescueReportDto>,
+    pub soluble_core_crop: SolubleCoreCropDto,
+}
+
+pub(crate) struct RescueEval3dContext<'a> {
+    pub(crate) precomputed_3d: Option<&'a PrecomputedCluster3d>,
+    pub(crate) cached_active_hse: Option<&'a [pvault_3d::ResidueSpatialHotspot]>,
+    pub(crate) projection: Option<&'a AtomConstructProjection>,
+    pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
+    pub(crate) construct_topology_exclude_mask: Option<&'a [bool]>,
+    pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
+    pub(crate) metal_coordinated_construct_positions: Option<&'a [u16]>,
+    pub(crate) intent: ConstructCompartmentIntent,
+}
+
+#[derive(Default)]
+pub(crate) struct Chain3dSurfaceAndContacts {
+    pub(crate) contact_positions: Vec<u16>,
+    pub(crate) surface_audit: Option<ChainSurfaceAuditDto>,
+    pub(crate) exposed_3d_mask: Option<Vec<bool>>,
+    pub(crate) structured_3d_core_mask: Option<Vec<bool>>,
+    pub(crate) hse_up_per_residue: Option<Vec<u8>>,
+    pub(crate) cached_active_hse: Option<Vec<pvault_3d::ResidueSpatialHotspot>>,
+    pub(crate) construct_topo_mask: Vec<bool>,
+    pub(crate) atom_topo_mask: Vec<bool>,
+    pub(crate) projection: Option<AtomConstructProjection>,
+}
+
+/// Maximum cross-knuckle $d^2(\mathbf{C}_\beta, \mathbf{C}_\beta)$ (`11.50^2 = 132.25 Å^2`) for Stage-2
+/// 3D corroboration of apo-relaxed multi-knuckle `{Cys, His}` metal clusters (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
+const APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ: f32 = 11.50 * 11.50;
+
+pub(crate) struct PrecomputedChainSpineCore {
+    pub(crate) projection: Option<AtomConstructProjection>,
+    pub(crate) owned_atom_seq: Option<Vec<Residue>>,
+    pub(crate) motif_metal_ligand_mask: Vec<bool>,
+    pub(crate) refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
+    pub(crate) soluble_core_crop: SolubleCoreCropDto,
+}
+
+impl PrecomputedChainSpineCore {
+    pub(crate) fn build(
+        construct_residues: &[Residue],
+        pre_resolved_3d: Option<&PrecomputedCluster3d>,
+    ) -> Self {
+        let seq_len_u16 = u16::try_from(construct_residues.len()).unwrap_or(u16::MAX);
+        let metal_spans =
+            pvault_core::prosite::extract_curated_structural_metal_clusters(construct_residues);
+        let Some(p3d_ctx) = pre_resolved_3d else {
+            let anchors: Vec<ProtectedCoreAnchor> = metal_spans
+                .iter()
+                .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
+                .collect();
+            return Self {
+                projection: None,
+                owned_atom_seq: None,
+                motif_metal_ligand_mask: Vec::new(),
+                refuted_3d_metal_spans: Vec::new(),
+                soluble_core_crop: compute_soluble_core_crop_with_anchors(
+                    construct_residues,
+                    &anchors,
+                ),
+            };
+        };
+
+        let atoms0 = &p3d_ctx.atoms0;
+        let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
+        let owned_atom_seq = (!proj.is_identity).then(|| {
+            let active_full = p3d_ctx.active_3d_residues();
+            let mut overlaid = active_full[..atoms0.len().min(active_full.len())].to_vec();
+            for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
+                if let Some(q_idx) = opt_q
+                    && let (Some(dst), Some(&src)) =
+                        (overlaid.get_mut(a_idx), construct_residues.get(q_idx))
+                {
+                    *dst = src;
+                }
+            }
+            overlaid
+        });
+        let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(construct_residues);
+
+        let mut motif_metal_ligand_mask = vec![false; atoms0.len()];
+        let mut refuted_3d_metal_spans = Vec::new();
+        let mut anchors = Vec::with_capacity(metal_spans.len() + 4);
+        corroborate_3d_apo_metal_spans(
+            &metal_spans,
+            &proj,
+            atoms0,
+            seq_len_u16,
+            &mut ApoMetalCorroborationOut {
+                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+                refuted_3d_metal_spans: &mut refuted_3d_metal_spans,
+                anchors: &mut anchors,
+            },
+        );
+        append_3d_holo_metal_and_disulfide_anchors(
+            atoms0,
+            seq_for_audit,
+            &motif_metal_ligand_mask,
+            &proj,
+            seq_len_u16,
+            &mut anchors,
+        );
+
+        let soluble_core_crop =
+            compute_soluble_core_crop_with_anchors(construct_residues, &anchors);
+        Self {
+            projection: Some(proj),
+            owned_atom_seq,
+            motif_metal_ligand_mask,
+            refuted_3d_metal_spans,
+            soluble_core_crop,
+        }
+    }
+}
+
+struct ApoMetalCorroborationOut<'a> {
+    motif_metal_ligand_mask: &'a mut [bool],
+    refuted_3d_metal_spans: &'a mut Vec<(&'static str, [u16; 2])>,
+    anchors: &'a mut Vec<ProtectedCoreAnchor>,
+}
+
+fn corroborate_3d_apo_metal_spans(
+    metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
+    proj: &AtomConstructProjection,
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    seq_len_u16: u16,
+    out: &mut ApoMetalCorroborationOut<'_>,
+) {
+    for span in metal_spans {
+        let mapped_n: Vec<usize> = span
+            .n_knuckle_ligands
+            .iter()
+            .filter_map(|&pos| {
+                proj.construct_to_atom
+                    .get(usize::from(pos.saturating_sub(1)))
+                    .copied()
+                    .flatten()
+            })
+            .filter(|&a| a < atoms0.len())
+            .collect();
+        let mapped_c: Vec<usize> = span
+            .c_knuckle_ligands
+            .iter()
+            .filter_map(|&pos| {
+                proj.construct_to_atom
+                    .get(usize::from(pos.saturating_sub(1)))
+                    .copied()
+                    .flatten()
+            })
+            .filter(|&a| a < atoms0.len())
+            .collect();
+
+        if !mapped_n.is_empty() && !mapped_c.is_empty() {
+            if min_cross_knuckle_cb_dist_sq(atoms0, &mapped_n, &mapped_c)
+                <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+            {
+                for &a in mapped_n.iter().chain(mapped_c.iter()) {
+                    if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
+                        *slot = true;
+                    }
+                }
+                out.anchors.push(ProtectedCoreAnchor::metal_cluster(
+                    span.start_pos,
+                    span.end_pos,
+                    seq_len_u16,
+                ));
+            } else {
+                out.refuted_3d_metal_spans
+                    .push((span.motif_id, [span.start_pos, span.end_pos]));
+            }
+        } else {
+            out.anchors.push(ProtectedCoreAnchor::metal_cluster(
+                span.start_pos,
+                span.end_pos,
+                seq_len_u16,
+            ));
+        }
+    }
+}
+
+fn min_cross_knuckle_cb_dist_sq(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    mapped_n: &[usize],
+    mapped_c: &[usize],
+) -> f32 {
+    let mut min_sq = f32::INFINITY;
+    for &a in mapped_n {
+        let cb_a = pvault_3d::state3di::resolve_residue_cb(&atoms0[a]);
+        for &b in mapped_c {
+            let cb_b = pvault_3d::state3di::resolve_residue_cb(&atoms0[b]);
+            let dx = cb_b[0] - cb_a[0];
+            let dy = cb_b[1] - cb_a[1];
+            let dz = cb_b[2] - cb_a[2];
+            min_sq = min_sq.min(dx * dx + dy * dy + dz * dz);
+        }
+    }
+    min_sq
+}
+
+fn append_3d_holo_metal_and_disulfide_anchors(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    seq_for_audit: &[Residue],
+    motif_metal_ligand_mask: &[bool],
+    proj: &AtomConstructProjection,
+    seq_len_u16: u16,
+    anchors: &mut Vec<ProtectedCoreAnchor>,
+) {
+    let (holo_metal_spans, disulfide_spans) = pvault_3d::detect_3d_metal_and_disulfide_anchor_spans(
+        atoms0,
+        seq_for_audit,
+        Some(motif_metal_ligand_mask),
+    );
+    let map_atom_1based = |a_pos: u16| -> Option<u16> {
+        let q_idx = proj
+            .atom_to_construct
+            .get(usize::from(a_pos.saturating_sub(1)))
+            .copied()
+            .flatten()?;
+        u16::try_from(q_idx.saturating_add(1)).ok()
+    };
+    for [a_s, a_e] in holo_metal_spans {
+        if let (Some(q_s), Some(q_e)) = (map_atom_1based(a_s), map_atom_1based(a_e)) {
+            anchors.push(ProtectedCoreAnchor::metal_cluster(
+                q_s.min(q_e),
+                q_s.max(q_e),
+                seq_len_u16,
+            ));
+        }
+    }
+    for [a_i, a_j] in disulfide_spans {
+        if let (Some(q_i), Some(q_j)) = (map_atom_1based(a_i), map_atom_1based(a_j)) {
+            anchors.push(ProtectedCoreAnchor::disulfide_bridge(
+                q_i.min(q_j),
+                q_i.max(q_j),
+                seq_len_u16,
+            ));
+        }
+    }
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    /// Evaluates the unified wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN
+    /// surface solubilization, `E18` `SERp` crystallization patch advisor, and `E19` multi-branch
+    /// N-Degron & `MAP` half-life audit).
+    #[must_use]
+    pub fn evaluate_construct_rescue_report(
+        &self,
+        cluster_id: ClusterId,
+        construct_residues: &[Residue],
+        clade_profile: &CladeConservationProfile,
+        hoisted: &HoistedClusterEpistasisTable,
+        max_mutations: usize,
+        max_patches: usize,
+    ) -> ConstructRescueReportDto {
+        self.evaluate_construct_rescue_report_for_intent(&ClusterRescueEvalSpec {
+            cluster_id,
+            construct_residues,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            clade_profile,
+            hoisted,
+            max_mutations,
+            max_patches,
+        })
+    }
+
+    /// Evaluates 3D PROSS/SERp rescue for `spec` with explicit [`ConstructCompartmentIntent`]
+    /// compartment isolation (`INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
+    #[must_use]
+    pub fn evaluate_construct_rescue_report_for_intent(
+        &self,
+        spec: &ClusterRescueEvalSpec<'_>,
+    ) -> ConstructRescueReportDto {
+        let p3d_ctx =
+            self.resolve_chain_precomputed_3d("", spec.construct_residues, Some(spec.cluster_id));
+        let mut cc_mask = vec![false; spec.construct_residues.len()];
+        compute_soluble_core_crop(spec.construct_residues)
+            .mark_canonical_coiled_coil_heptad_mask(spec.construct_residues, &mut cc_mask);
+        let surf_ctx = Self::compute_chain_3d_surface_and_contacts(
+            p3d_ctx.as_ref(),
+            spec.construct_residues,
+            spec.intent,
+            &cc_mask,
+        );
+        Self::evaluate_construct_rescue_report_with_3d(
+            spec.construct_residues,
+            spec.clade_profile,
+            spec.hoisted,
+            &RescueEval3dContext {
+                precomputed_3d: p3d_ctx.as_ref(),
+                cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
+                projection: surf_ctx.projection.as_ref(),
+                quaternary_interface_mask: Some(&cc_mask),
+                construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
+                atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+                metal_coordinated_construct_positions: surf_ctx
+                    .surface_audit
+                    .as_ref()
+                    .map(|s| s.metal_coordinated_residues.as_slice()),
+                intent: spec.intent,
+            },
+            (spec.max_mutations, spec.max_patches),
+        )
+    }
+
+    /// Executes a unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue evaluation
+    /// for a cluster-scoped construct (`INV-AUDIT-PARITY-3`), eliminating duplicate `NeRF` + HSE/SAP passes.
+    #[must_use]
+    pub fn evaluate_cluster_3d_surface_and_rescue(
+        &self,
+        req: &Cluster3dConstructEvalRequest<'_>,
+    ) -> PreparedCluster3dConstructAudit {
+        let Some(p3d_ctx) =
+            self.resolve_chain_precomputed_3d("", req.construct_residues, Some(req.cluster_id))
+        else {
+            let soluble_core_crop = compute_soluble_core_crop(req.construct_residues);
+            let construct_rescue = req.rescue_spec.map(|_| ConstructRescueReportDto {
+                n_degron_audit: evaluate_n_degron_audit(req.construct_residues),
+                pross_rescue_mutations: Vec::new(),
+                serp_patches: Vec::new(),
+                rescue_note: Some(
+                    "No linked .p3d 3D structure for cluster; 3D PROSS/SERp rescue omitted."
+                        .to_owned(),
+                ),
+            });
+            return PreparedCluster3dConstructAudit {
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+                surface_audit: None,
+                construct_rescue,
+                soluble_core_crop,
+            };
+        };
+        let spine_core = PrecomputedChainSpineCore::build(req.construct_residues, Some(&p3d_ctx));
+        let mut cc_mask = vec![false; req.construct_residues.len()];
+        spine_core
+            .soluble_core_crop
+            .mark_canonical_coiled_coil_heptad_mask(req.construct_residues, &mut cc_mask);
+        let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine(
+            Some(&p3d_ctx),
+            req.construct_residues,
+            req.intent,
+            &spine_core,
+            &cc_mask,
+        );
+        let construct_rescue =
+            req.rescue_spec
+                .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
+                    Self::evaluate_construct_rescue_report_with_3d(
+                        req.construct_residues,
+                        clade_profile,
+                        hoisted,
+                        &RescueEval3dContext {
+                            precomputed_3d: Some(&p3d_ctx),
+                            cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
+                            projection: surf_ctx.projection.as_ref(),
+                            quaternary_interface_mask: Some(&cc_mask),
+                            construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
+                            atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+                            metal_coordinated_construct_positions: surf_ctx
+                                .surface_audit
+                                .as_ref()
+                                .map(|s| s.metal_coordinated_residues.as_slice()),
+                            intent: req.intent,
+                        },
+                        (max_mutations, max_patches),
+                    )
+                });
+        PreparedCluster3dConstructAudit {
+            bound_cofactors: p3d_ctx.resolved_3d.bound_cofactors,
+            cofactor_contact_positions: surf_ctx.contact_positions,
+            surface_audit: surf_ctx.surface_audit,
+            construct_rescue,
+            soluble_core_crop: spine_core.soluble_core_crop,
+        }
+    }
+
+    pub(crate) fn evaluate_construct_rescue_report_with_3d(
+        construct_residues: &[Residue],
+        clade_profile: &CladeConservationProfile,
+        hoisted: &HoistedClusterEpistasisTable,
+        ctx_3d: &RescueEval3dContext<'_>,
+        caps: (usize, usize),
+    ) -> ConstructRescueReportDto {
+        let (max_mutations, max_patches) = caps;
+        let n_degron_audit = evaluate_n_degron_audit(construct_residues);
+        let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
+            return ConstructRescueReportDto {
+                n_degron_audit,
+                pross_rescue_mutations: Vec::new(),
+                serp_patches: Vec::new(),
+                rescue_note: Some(
+                    "No linked .p3d 3D structure for cluster; 3D PROSS/SERp rescue omitted."
+                        .to_owned(),
+                ),
+            };
+        };
+        let active_3d_residues = p3d_ctx.active_3d_residues();
+        let atoms0 = &p3d_ctx.atoms0;
+        let fallback_surf;
+        let (hse_sap_slice, proj_opt, construct_topo_opt, atom_topo_opt, metal_pos_opt) =
+            if let (Some(cached), Some(proj), Some(c_topo), Some(a_topo)) = (
+                ctx_3d.cached_active_hse,
+                ctx_3d.projection,
+                ctx_3d.construct_topology_exclude_mask,
+                ctx_3d.atom_topology_exclude_mask,
+            ) {
+                (
+                    cached,
+                    Some(proj),
+                    Some(c_topo),
+                    Some(a_topo),
+                    ctx_3d.metal_coordinated_construct_positions,
+                )
+            } else {
+                fallback_surf = Self::compute_chain_3d_surface_and_contacts(
+                    Some(p3d_ctx),
+                    construct_residues,
+                    ctx_3d.intent,
+                    ctx_3d.quaternary_interface_mask.unwrap_or(&[]),
+                );
+                (
+                    fallback_surf.cached_active_hse.as_deref().unwrap_or(&[]),
+                    fallback_surf.projection.as_ref(),
+                    Some(fallback_surf.construct_topo_mask.as_slice()),
+                    Some(fallback_surf.atom_topo_mask.as_slice()),
+                    fallback_surf
+                        .surface_audit
+                        .as_ref()
+                        .map(|s| s.metal_coordinated_residues.as_slice()),
+                )
+            };
+        let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+            active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
+            construct_residues,
+            clade_profile,
+            hoisted,
+            resolved_3d: &p3d_ctx.resolved_3d,
+            projection: proj_opt,
+            quaternary_interface_mask: ctx_3d.quaternary_interface_mask,
+            construct_topology_exclude_mask: construct_topo_opt,
+            atom_topology_exclude_mask: atom_topo_opt,
+            metal_coordinated_construct_positions: metal_pos_opt,
+        });
+
+        let mut pross_rescue_mutations =
+            pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
+        pross_rescue_mutations.truncate(max_mutations);
+        let mut serp_patches = pvault_3d::detect_serp_crystallization_patches(
+            atoms0,
+            hse_sap_slice,
+            &priors,
+            p3d_ctx.quality_track(),
+        );
+        serp_patches.truncate(max_patches);
+
+        ConstructRescueReportDto {
+            n_degron_audit,
+            pross_rescue_mutations,
+            serp_patches,
+            rescue_note: None,
+        }
+    }
+
+    pub(crate) fn compute_chain_3d_surface_and_contacts(
+        precomputed_3d: Option<&PrecomputedCluster3d>,
+        construct_residues: &[Residue],
+        intent: ConstructCompartmentIntent,
+        quaternary_interface_mask: &[bool],
+    ) -> Chain3dSurfaceAndContacts {
+        let Some(p3d_ctx) = precomputed_3d else {
+            return Chain3dSurfaceAndContacts::default();
+        };
+        let spine_core = PrecomputedChainSpineCore::build(construct_residues, Some(p3d_ctx));
+        Self::compute_chain_3d_surface_and_contacts_with_spine(
+            Some(p3d_ctx),
+            construct_residues,
+            intent,
+            &spine_core,
+            quaternary_interface_mask,
+        )
+    }
+
+    pub(crate) fn compute_chain_3d_surface_and_contacts_with_spine(
+        precomputed_3d: Option<&PrecomputedCluster3d>,
+        construct_residues: &[Residue],
+        intent: ConstructCompartmentIntent,
+        spine_core: &PrecomputedChainSpineCore,
+        quaternary_interface_mask: &[bool],
+    ) -> Chain3dSurfaceAndContacts {
+        let Some(p3d_ctx) = precomputed_3d else {
+            return Chain3dSurfaceAndContacts::default();
+        };
+        let atoms0 = &p3d_ctx.atoms0;
+        let proj = spine_core
+            .projection
+            .clone()
+            .unwrap_or_else(|| AtomConstructProjection::build(p3d_ctx, construct_residues));
+        let (construct_topo_mask, construct_dipole_mask) = spine_core
+            .soluble_core_crop
+            .build_compartment_surface_and_dipole_masks(construct_residues.len(), intent);
+        let atom_interface_mask =
+            proj.project_construct_mask_to_atoms(quaternary_interface_mask, false);
+        let atom_topo_mask = proj.project_construct_mask_to_atoms(&construct_topo_mask, true);
+        let atom_dipole_mask = proj.project_construct_mask_to_atoms(&construct_dipole_mask, true);
+
+        let seq_for_audit: &[Residue] = spine_core
+            .owned_atom_seq
+            .as_deref()
+            .unwrap_or(construct_residues);
+
+        let (mature_cov_ok, atom_in_mature_mask, unmodeled_mature_residues) =
+            build_propka_mature_domain_buffers(construct_residues, intent, atoms0.len(), &proj);
+        let propka_domain = if mature_cov_ok {
+            pvault_3d::PropkaDomainSpec::MatureConstructSlice {
+                atom_in_mature_mask: &atom_in_mature_mask,
+                unmodeled_mature_residues: &unmodeled_mature_residues,
+            }
+        } else {
+            pvault_3d::PropkaDomainSpec::InsufficientCoverage
+        };
+        let motif_metal_mask = (!spine_core.motif_metal_ligand_mask.is_empty())
+            .then_some(spine_core.motif_metal_ligand_mask.as_slice());
+
+        let (per_res, s) =
+            pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
+                atoms: atoms0,
+                residues: Some(seq_for_audit),
+                col_entropies: None,
+                quality_track: p3d_ctx.quality_track(),
+                quaternary_interface_mask: Some(&atom_interface_mask),
+                topology_exclude_mask: Some(&atom_topo_mask),
+                dipole_exclude_mask: Some(&atom_dipole_mask),
+                motif_metal_ligand_mask: motif_metal_mask,
+                propka_domain,
+            });
+        let has_mapped_construct =
+            !construct_residues.is_empty() && proj.construct_to_atom.iter().any(Option::is_some);
+        let exposed_mask = has_mapped_construct.then(|| {
+            proj.construct_to_atom
+                .iter()
+                .map(|&opt_a| {
+                    opt_a.is_none_or(|a| {
+                        per_res
+                            .get(a)
+                            .is_none_or(|r| r.hse_up <= pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX)
+                    })
+                })
+                .collect()
+        });
+        let structured_3d_core_mask = has_mapped_construct.then(|| {
+            proj.construct_to_atom
+                .iter()
+                .map(|&opt_a| opt_a.is_some_and(|a| pvault_3d::is_helical_or_sheet_core(atoms0, a)))
+                .collect()
+        });
+        let hse_up_per_residue = has_mapped_construct.then(|| {
+            proj.construct_to_atom
+                .iter()
+                .map(|&opt_a| opt_a.and_then(|a| per_res.get(a)).map_or(0, |r| r.hse_up))
+                .collect()
+        });
+        let surf = proj.project_surface_summary(s, construct_residues);
+        Chain3dSurfaceAndContacts {
+            contact_positions: p3d_ctx.resolved_3d.cofactor_contact_positions.clone(),
+            surface_audit: Some(surf),
+            exposed_3d_mask: exposed_mask,
+            structured_3d_core_mask,
+            hse_up_per_residue,
+            cached_active_hse: Some(per_res),
+            construct_topo_mask,
+            atom_topo_mask,
+            projection: Some(proj),
+        }
+    }
+}
+
+fn build_propka_mature_domain_buffers(
+    construct_residues: &[Residue],
+    intent: ConstructCompartmentIntent,
+    atoms_len: usize,
+    proj: &AtomConstructProjection,
+) -> (bool, Vec<bool>, Vec<Residue>) {
+    if construct_residues.is_empty() || atoms_len == 0 {
+        return (false, Vec::new(), Vec::new());
+    }
+    let cleavage = evaluate_cleavage_and_mature_profile(construct_residues, intent);
+    let m_start =
+        usize::from(cleavage.mature_start_1based.saturating_sub(1)).min(construct_residues.len());
+    let m_end = usize::from(cleavage.mature_end_1based)
+        .min(construct_residues.len())
+        .max(m_start);
+    let (m_lo, m_hi) = if m_end > m_start {
+        (m_start, m_end)
+    } else {
+        (0, construct_residues.len())
+    };
+    let mature_len = m_hi.saturating_sub(m_lo);
+    if mature_len == 0 {
+        return (false, Vec::new(), Vec::new());
+    }
+    let mut atom_in_mature_mask = vec![false; atoms_len];
+    let mut unmodeled_mature_residues = Vec::new();
+    let mut mapped_count = 0usize;
+    for q_idx in m_lo..m_hi {
+        if let Some(Some(a_idx)) = proj.construct_to_atom.get(q_idx)
+            && let Some(slot) = atom_in_mature_mask.get_mut(*a_idx)
+        {
+            *slot = true;
+            mapped_count += 1;
+        } else if let Some(&res) = construct_residues.get(q_idx) {
+            unmodeled_mature_residues.push(res);
+        }
+    }
+    let cov_ok = mapped_count * 5 >= mature_len * 4;
+    (cov_ok, atom_in_mature_mask, unmodeled_mature_residues)
+}
+
+pub(super) fn build_single_sequence_clade_and_hoisted(
+    residues: &[Residue],
+) -> (
+    crate::reader::CladeConservationProfile,
+    pvault_core::epistasis::HoistedClusterEpistasisTable,
+) {
+    let cid = ClusterId::new(1).unwrap_or(ClusterId::ZERO);
+    let single_clade = crate::reader::CladeConservationProfile {
+        cluster_id: cid,
+        matched_seq_count: 1,
+        total_cluster_seqs: 1,
+        neff: 1.0,
+        neff_per_sqrt_len: 1.0,
+        foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
+        columns: residues
+            .iter()
+            .enumerate()
+            .map(|(idx, &r)| {
+                let mut counts = [0u32; Residue::COUNT];
+                counts[r.as_usize()] = 1;
+                crate::reader::ColumnConservationStats::from_counts(
+                    CentroidPos(u16::try_from(idx).unwrap_or(u16::MAX)),
+                    &counts,
+                    1,
+                    r,
+                )
+            })
+            .collect(),
+    };
+    let single_hoisted = pvault_core::epistasis::HoistedClusterEpistasisTable::new(
+        residues.to_vec(),
+        1,
+        Vec::new(),
+        vec![[0.0; 20]; residues.len()],
+        vec![false; residues.len()],
+        residues.to_vec(),
+        pvault_core::epistasis::ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: 1,
+            active_columns: 0,
+            top_couplings: Vec::new(),
+        },
+    );
+    (single_clade, single_hoisted)
+}
+
+pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
+    construct_residues: &[Residue],
+    precomputed_3d: Option<&PrecomputedCluster3d>,
+    surf_ctx: &Chain3dSurfaceAndContacts,
+    quaternary_interface_mask: &[bool],
+) -> ConstructRescueReportDto {
+    let n_degron_audit = evaluate_n_degron_audit(construct_residues);
+    let (Some(p3d_ctx), Some(hse_sap_slice)) =
+        (precomputed_3d, surf_ctx.cached_active_hse.as_deref())
+    else {
+        return ConstructRescueReportDto {
+            n_degron_audit,
+            pross_rescue_mutations: Vec::new(),
+            serp_patches: Vec::new(),
+            rescue_note: Some(
+                "No matched homologous cluster or linked .p3d structure in active vault; 3D PROSS/SERp rescue omitted."
+                    .to_owned(),
+            ),
+        };
+    };
+    let active_3d_residues = p3d_ctx.active_3d_residues();
+    let atoms0 = &p3d_ctx.atoms0;
+    let (single_clade, single_hoisted) =
+        build_single_sequence_clade_and_hoisted(construct_residues);
+    let priors = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+        active_3d_residues: &active_3d_residues[..atoms0.len().min(active_3d_residues.len())],
+        construct_residues,
+        clade_profile: &single_clade,
+        hoisted: &single_hoisted,
+        resolved_3d: &p3d_ctx.resolved_3d,
+        projection: surf_ctx.projection.as_ref(),
+        quaternary_interface_mask: Some(quaternary_interface_mask),
+        construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
+        atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+        metal_coordinated_construct_positions: surf_ctx
+            .surface_audit
+            .as_ref()
+            .map(|s| s.metal_coordinated_residues.as_slice()),
+    });
+    let mut pross_rescue_mutations =
+        pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
+    pross_rescue_mutations.truncate(8);
+    let mut serp_patches = pvault_3d::detect_serp_crystallization_patches(
+        atoms0,
+        hse_sap_slice,
+        &priors,
+        p3d_ctx.quality_track(),
+    );
+    serp_patches.truncate(4);
+    ConstructRescueReportDto {
+        n_degron_audit,
+        pross_rescue_mutations,
+        serp_patches,
+        rescue_note: Some(
+            "De novo / orphan target (Neff = 1.0): 3D PROSS/SERp rescue evaluated using State3Di-v2 structural-context Dirichlet priors."
+                .to_owned(),
+        ),
+    }
+}

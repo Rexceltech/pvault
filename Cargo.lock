@@ -1107,6 +1107,7 @@ dependencies = [
  "pvault-mcp",
  "pvault-query",
  "pvault-storage",
+ "pvault-test-utils",
  "serde_json",
  "tempfile",
  "tikv-jemallocator",

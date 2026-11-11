@@ -884,21 +884,32 @@ pub(crate) fn cmd_audit(
     args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    let (resolved_cid, val) = build_cli_audit_json_value(args, explicit_p3d)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+    print_audit_construct_text(args, resolved_cid, &val);
+    Ok(())
+}
+
+fn build_cli_audit_json_value(
+    args: &crate::AuditArgs,
+    explicit_p3d: Option<&std::path::Path>,
+) -> anyhow::Result<(Option<u32>, serde_json::Value)> {
     use pvault_query::reader::{
         MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
     };
 
+    anyhow::ensure!(
+        (2..=64).contains(&args.max_active_cols),
+        "--max-active-cols must be in 2..=64 (got {})",
+        args.max_active_cols
+    );
+
     let service = open_vault_service(&args.vault, explicit_p3d)?;
     let vault_label = args.vault.display().to_string();
     let raw_fasta_or_seq = resolve_cli_audit_fasta_or_seq(args)?;
-    let group = pvault_query::service::ResolvedVaultTargets::single(vault_label.clone(), service);
-    let (_, service, cid) = group.resolve_construct_cluster_target(
-        args.cluster_id,
-        args.family.as_deref(),
-        raw_fasta_or_seq.as_deref(),
-        None,
-    )?;
-
     let batch_seqs = match args.batch_fasta.as_deref() {
         Some(fasta_path) => {
             let raw_fasta = std::fs::read_to_string(fasta_path)?;
@@ -910,94 +921,98 @@ pub(crate) fn cmd_audit(
         Some(win_spec) => Some(parse_dms_window_spec(win_spec)?),
         None => None,
     };
-    let effective_top_k = if args.output.is_some() && dms_span_1idx.is_some() {
-        usize::from(MAX_DMS_WINDOW_COLS) * 19
-    } else {
-        args.top_k.max(1)
-    };
-
+    let explicit_cid = resolve_cli_audit_explicit_cluster(args, &service)?;
     let effective_fasta = raw_fasta_or_seq.as_deref().unwrap_or("");
+    anyhow::ensure!(
+        explicit_cid.is_some() || !effective_fasta.trim().is_empty() || batch_seqs.is_some(),
+        "Provide --cluster-id, --family, --construct-seq, --fasta, or --batch-fasta"
+    );
+
+    let inline_top_k = args.top_k.clamp(1, 64);
+    let dms_top_k = (args.output.is_some() && dms_span_1idx.is_some())
+        .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
+
     let audit_report = service.audit_construct(&pvault_query::service::ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
-        cluster_selector: Some(ClusterSelector::ById(cid)),
+        cluster_selector: explicit_cid.map(ClusterSelector::ById),
         candidate_seqs: None,
         intent: args.intent.into(),
         pairing_strategy: args.pairing.into(),
         pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
-        top_k: effective_top_k,
+        max_active_cols: args.max_active_cols,
+        top_k: inline_top_k,
+        dms_top_k,
         include_epistasis: true,
         include_rescue: args.include_rescue,
         batch_construct_seqs: batch_seqs.as_deref(),
         dms_span_1idx,
     })?;
 
-    let mut val = serde_json::json!({
-        "vault": vault_label,
-        "cluster_id": cid.get(),
-        "status": audit_report.status,
-        "error_count": audit_report.error_count,
-        "warning_count": audit_report.warning_count,
-        "skipped_count": audit_report.skipped_count,
-        "pass_count": audit_report.pass_count,
-        "intent": audit_report.intent,
-        "diagnostics": audit_report.diagnostics,
-        "audit": audit_report,
-    });
-
-    populate_cli_audit_top_level_fields(&audit_report, raw_fasta_or_seq.is_some(), &mut val)?;
-
+    let resolved_cid = infer_cli_audit_cluster_id(explicit_cid, &audit_report);
+    let mut val = serde_json::to_value(&audit_report)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("vault".to_owned(), serde_json::Value::String(vault_label));
+        if let Some(cid_u32) = resolved_cid {
+            obj.insert("cluster_id".to_owned(), serde_json::json!(cid_u32));
+        }
+    }
     if let Some(ref out_path) = args.output {
         let json_bytes = serde_json::to_vec_pretty(&val)?;
         std::fs::write(out_path, &json_bytes)?;
-        val["exported_path"] = serde_json::json!(out_path.display().to_string());
-        val["exported_bytes"] = serde_json::json!(json_bytes.len());
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "exported_path".to_owned(),
+                serde_json::Value::String(out_path.display().to_string()),
+            );
+            obj.insert(
+                "exported_bytes".to_owned(),
+                serde_json::json!(json_bytes.len()),
+            );
+        }
     }
-
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-        return Ok(());
-    }
-    print_audit_construct_text(args, cid, &val);
-    Ok(())
+    Ok((resolved_cid, val))
 }
 
-fn populate_cli_audit_top_level_fields(
+fn resolve_cli_audit_explicit_cluster<S: pvault_storage::backend::VaultStorage>(
+    args: &crate::AuditArgs,
+    service: &VaultService<S>,
+) -> anyhow::Result<Option<ClusterId>> {
+    match (args.cluster_id, args.family.as_deref()) {
+        (Some(raw), None) => {
+            let cid =
+                ClusterId::new(raw).ok_or_else(|| anyhow::anyhow!("Invalid cluster_id {raw}"))?;
+            Ok(Some(
+                service
+                    .reader()
+                    .resolve_cluster(ClusterSelector::ById(cid))?,
+            ))
+        }
+        (None, Some(fam)) => Ok(Some(
+            service
+                .reader()
+                .resolve_cluster(ClusterSelector::ByFamily(fam))?,
+        )),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => anyhow::bail!("Specify either --cluster-id or --family, not both"),
+    }
+}
+
+fn infer_cli_audit_cluster_id(
+    explicit_cid: Option<ClusterId>,
     audit_report: &pvault_query::service::ConstructAuditReportDto,
-    has_explicit_seq: bool,
-    val: &mut serde_json::Value,
-) -> anyhow::Result<()> {
-    if let Some(gating) = audit_report.epistasis_gating_mode {
-        val["epistasis_gating_mode"] = serde_json::to_value(gating)?;
+) -> Option<u32> {
+    if let Some(cid) = explicit_cid {
+        return Some(cid.get());
     }
-    if let Some(ref ep) = audit_report.epistasis {
-        val["epistasis"] = serde_json::to_value(ep)?;
+    if audit_report.chains.len() == 1 {
+        return audit_report.chains[0]
+            .cluster_id
+            .or_else(|| audit_report.epistasis.as_ref().map(|e| e.cluster_id.get()));
     }
-    if let Some(ref lb) = audit_report.batch_leaderboard {
-        val["batch_leaderboard"] = serde_json::to_value(lb)?;
+    if audit_report.chains.is_empty() {
+        return audit_report.epistasis.as_ref().map(|e| e.cluster_id.get());
     }
-    if let Some(ref dms) = audit_report.dms_window {
-        val["dms_window"] = serde_json::to_value(dms)?;
-    }
-    if has_explicit_seq && let Some(ch0) = audit_report.chains.first() {
-        if let Some(ref fit) = ch0.construct_fitness {
-            val["construct_fitness"] = serde_json::to_value(fit)?;
-        }
-        val["construct_topology"] = serde_json::json!({
-            "has_signal_peptide": ch0.has_signal_peptide,
-            "signal_peptide_cleavage_pos": ch0.signal_peptide_cleavage_pos,
-            "tm_helices": ch0.tm_helices,
-            "coiled_coils": ch0.coiled_coils,
-            "longest_idr": ch0.longest_idr,
-        });
-        val["soluble_core_crop"] = serde_json::to_value(&ch0.soluble_core_crop)?;
-        if let Some(ref rescue) = ch0.construct_rescue {
-            val["construct_rescue"] = serde_json::to_value(rescue)?;
-        }
-        if !ch0.recommended_variants.is_empty() {
-            val["recommended_variants"] = serde_json::to_value(&ch0.recommended_variants)?;
-        }
-    }
-    Ok(())
+    None
 }
 
 fn resolve_cli_audit_fasta_or_seq(args: &crate::AuditArgs) -> anyhow::Result<Option<String>> {
@@ -1079,7 +1094,11 @@ fn attach_cli_hoisted_suite(
     Ok(())
 }
 
-fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &serde_json::Value) {
+fn print_audit_construct_text(
+    args: &crate::AuditArgs,
+    resolved_cid: Option<u32>,
+    val: &serde_json::Value,
+) {
     let status = val["status"]
         .as_str()
         .unwrap_or("pass")
@@ -1088,15 +1107,14 @@ fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &ser
     let warn_cnt = val["warning_count"].as_u64().unwrap_or(0);
     let skipped_cnt = val["skipped_count"].as_u64().unwrap_or(0);
     let pass_cnt = val["pass_count"].as_u64().unwrap_or(0);
+    let n_chains = val["chains"].as_array().map_or(0, Vec::len);
+    let scope_label = match resolved_cid {
+        Some(cid) => format!("Cluster {cid} in {}", args.vault.display()),
+        None if n_chains > 1 => format!("{n_chains}-Chain Complex in {}", args.vault.display()),
+        None => format!("De Novo in {}", args.vault.display()),
+    };
     println!(
-        "Pre-Flight Construct Audit (Cluster {} in {}): {} [errors={}, warnings={}, passed={}, skipped={}]",
-        cid.get(),
-        args.vault.display(),
-        status,
-        err_cnt,
-        warn_cnt,
-        pass_cnt,
-        skipped_cnt,
+        "Pre-Flight Construct Audit ({scope_label}): {status} [errors={err_cnt}, warnings={warn_cnt}, passed={pass_cnt}, skipped={skipped_cnt}]"
     );
     if let Some(diags) = val.get("diagnostics").and_then(serde_json::Value::as_array)
         && !diags.is_empty()
@@ -1116,36 +1134,10 @@ fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &ser
             }
         }
     }
-    if let Some(variants) = val
-        .get("recommended_variants")
-        .and_then(serde_json::Value::as_array)
-        && !variants.is_empty()
-    {
-        println!("  Synthesized Construct Variants ({}):", variants.len());
-        for v in variants {
-            println!(
-                "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}]",
-                v["variant_id"].as_str().unwrap_or("-"),
-                v["label"].as_str().unwrap_or("-"),
-                v["mutation_count"].as_u64().unwrap_or(0),
-                v["predicted_delta_sap_8a"].as_f64().unwrap_or(0.0),
-                v["isoelectric_point"].as_f64().unwrap_or(7.0),
-                v["gravy"].as_f64().unwrap_or(0.0),
-            );
+    if let Some(chains) = val.get("chains").and_then(serde_json::Value::as_array) {
+        for ch in chains {
+            print_audit_chain_text(ch, chains.len() > 1);
         }
-    }
-    if let Some(fit) = val.get("construct_fitness") {
-        println!("  Single Construct Fitness: {fit}");
-    }
-    if let Some(topo) = val.get("construct_topology") {
-        println!(
-            "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
-            topo["has_signal_peptide"].as_bool().unwrap_or(false),
-            topo["signal_peptide_cleavage_pos"].as_u64(),
-            topo["tm_helices"].as_u64().unwrap_or(0),
-            topo["coiled_coils"].as_u64().unwrap_or(0),
-            topo["longest_idr"].as_u64().unwrap_or(0),
-        );
     }
     if let Some(lb) = val
         .get("batch_leaderboard")
@@ -1169,7 +1161,48 @@ fn print_audit_construct_text(args: &crate::AuditArgs, cid: ClusterId, val: &ser
     if let Some(dms) = val.get("dms_window") {
         print_dms_window_text(args.top_k.max(1), dms);
     }
-    if let Some(rescue) = val.get("construct_rescue") {
+}
+
+fn print_audit_chain_text(ch: &serde_json::Value, multi_chain: bool) {
+    if multi_chain {
+        println!(
+            "  Chain [{}] '{}' (len={}, cluster_id={:?}):",
+            ch["chain_index"].as_u64().unwrap_or(0),
+            ch["header"].as_str().unwrap_or("-"),
+            ch["seq_len"].as_u64().unwrap_or(0),
+            ch["cluster_id"].as_u64(),
+        );
+    }
+    if let Some(variants) = ch
+        .get("recommended_variants")
+        .and_then(serde_json::Value::as_array)
+        && !variants.is_empty()
+    {
+        println!("  Synthesized Construct Variants ({}):", variants.len());
+        for v in variants {
+            println!(
+                "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}]",
+                v["variant_id"].as_str().unwrap_or("-"),
+                v["label"].as_str().unwrap_or("-"),
+                v["mutation_count"].as_u64().unwrap_or(0),
+                v["predicted_delta_sap_8a"].as_f64().unwrap_or(0.0),
+                v["isoelectric_point"].as_f64().unwrap_or(7.0),
+                v["gravy"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    if let Some(fit) = ch.get("construct_fitness") {
+        println!("  Single Construct Fitness: {fit}");
+    }
+    println!(
+        "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
+        ch["has_signal_peptide"].as_bool().unwrap_or(false),
+        ch["signal_peptide_cleavage_pos"].as_u64(),
+        ch["tm_helices"].as_u64().unwrap_or(0),
+        ch["coiled_coils"].as_u64().unwrap_or(0),
+        ch["longest_idr"].as_u64().unwrap_or(0),
+    );
+    if let Some(rescue) = ch.get("construct_rescue") {
         print_construct_rescue_text(rescue);
     }
 }
@@ -1387,5 +1420,109 @@ mod tests {
         ));
         assert!(rendered.contains("URL:      https://scop.berkeley.edu/"));
         assert!(rendered.contains("Chandonia et al. (2022) Nucleic Acids Res. 50:D553-D559"));
+    }
+
+    fn write_test_cli_vault() -> (tempfile::TempDir, PathBuf) {
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::io::Cursor;
+
+        let sto = "\
+# STOCKHOLM 1.0
+#=GF ID TestFam
+#=GF AC PF99999.1
+seq1/1-24 MKVLWALLVTFLAGACDEFGHIKL
+seq2/1-24 MKVLWALLVTFLAGACDEFGHIKM
+seq3/1-24 MKVLWALLVTFLAGACDEFGHIKN
+seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
+//
+";
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("ingest stockholm");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault_path = tmp.path().join("cli_audit.pvault");
+        writer.finish(&vault_path).expect("finish vault");
+        (tmp, vault_path)
+    }
+
+    fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
+        crate::AuditArgs {
+            vault,
+            cluster_id: None,
+            family: None,
+            construct_seq: None,
+            fasta: None,
+            intent: crate::CliCompartmentIntent::Cytosolic,
+            pairing: crate::CliPairingStrategy::Greedy,
+            batch_fasta: None,
+            dms_window: None,
+            max_active_cols: 48,
+            top_k: 8,
+            include_rescue: true,
+            output: None,
+            json: true,
+        }
+    }
+
+    #[test]
+    fn cmd_audit_flattens_canonical_dto_and_supports_de_novo_and_multimer() {
+        let (_tmp, vault_path) = write_test_cli_vault();
+
+        // 1. Homologous single-chain construct flattens ConstructAuditReportDto with zero "audit" wrapper
+        let mut homolog_args = default_audit_args(vault_path.clone());
+        homolog_args.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
+        let (cid, val) = build_cli_audit_json_value(&homolog_args, None).expect("homolog audit");
+        assert_eq!(cid, Some(0));
+        assert_eq!(val["cluster_id"].as_u64(), Some(0));
+        assert!(
+            val.get("audit").is_none(),
+            "legacy nested 'audit' wrapper must be absent"
+        );
+        assert!(
+            val.get("construct_topology").is_none(),
+            "legacy top-level 'construct_topology' shim must be absent"
+        );
+        assert_eq!(val["chains"].as_array().map(Vec::len), Some(1));
+        assert_eq!(val["chains"][0]["cluster_id"].as_u64(), Some(0));
+
+        // 2. De novo (<15% identity) construct succeeds without --cluster-id
+        let mut denovo_args = default_audit_args(vault_path.clone());
+        denovo_args.construct_seq = Some("WWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
+        let (denovo_cid, denovo_val) =
+            build_cli_audit_json_value(&denovo_args, None).expect("de novo audit");
+        assert_eq!(denovo_cid, None);
+        assert!(denovo_val.get("cluster_id").is_none());
+        assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
+
+        // 3. Multi-chain FASTA succeeds without --cluster-id
+        let mut multi_args = default_audit_args(vault_path);
+        multi_args.fasta =
+            Some(">subA\nMKVLWALLVTFLAGACDEFGHIKL\n>subB\nWWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
+        let (multi_cid, multi_val) =
+            build_cli_audit_json_value(&multi_args, None).expect("multimer audit");
+        assert_eq!(multi_cid, None);
+        assert_eq!(multi_val["chains"].as_array().map(Vec::len), Some(2));
+        assert_eq!(multi_val["chains"][0]["cluster_id"].as_u64(), Some(0));
+        assert!(multi_val["chains"][1]["cluster_id"].is_null());
+    }
+
+    #[test]
+    fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
+        let (_tmp, vault_path) = write_test_cli_vault();
+        let mut args = default_audit_args(vault_path);
+        args.cluster_id = Some(0);
+        args.max_active_cols = 3;
+        let (_cid, val) = build_cli_audit_json_value(&args, None).expect("cluster audit");
+        let active_cols = val["epistasis"]["active_columns"]
+            .as_u64()
+            .expect("epistasis.active_columns");
+        assert!(
+            active_cols <= 3,
+            "expected active_columns <= 3, got {active_cols}"
+        );
+
+        args.max_active_cols = 1;
+        let err = build_cli_audit_json_value(&args, None).expect_err("max_active_cols=1 must fail");
+        assert!(err.to_string().contains("--max-active-cols"));
     }
 }

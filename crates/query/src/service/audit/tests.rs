@@ -1,0 +1,1800 @@
+//! Unit tests for `pvault_query::service::audit`.
+
+use super::chain_eval::{
+    ContextualMotifContext, evaluate_mature_buffer_and_boundary_caps, partition_chain_motifs,
+    scan_and_partition_chain_motifs,
+};
+use super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
+use super::linkers_orthologs::extract_chain_header_annotations;
+use super::projection::{
+    AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
+};
+use super::surface_and_rescue::{
+    RescueEval3dContext, build_single_sequence_clade_and_hoisted,
+    evaluate_standalone_3d_rescue_without_cluster,
+};
+use super::variants::synthesize_chain_variant_panel;
+use super::*;
+use crate::reader::{ClusterSelector, VaultReader};
+use pvault_core::biophysics::{
+    BiophysicsSummaryDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
+    ConstructDiagnosticSeverity, ConstructPreFlightStatus, compute_soluble_core_crop,
+    evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
+    evaluate_terminal_boundary_caps, scan_coil_gated_chemical_liabilities_with_3d,
+    signal_peptide_cleavage_pos,
+};
+use pvault_core::types::{CentroidPos, ClusterId, Residue, TopologyMode};
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::P3dStructuralSearchHitDto;
+use pvault_storage::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
+use roaring::RoaringBitmap;
+use std::io::Cursor;
+use std::sync::Arc;
+
+fn build_test_chain_diagnostics(
+    chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    include_rescue: bool,
+    nglyc_spans: &[[u16; 2]],
+    quaternary_interface_mask: &[bool],
+) -> Vec<ConstructDiagnosticItemDto> {
+    build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain,
+        intent,
+        include_rescue,
+        nglyc_spans,
+        quaternary_interface_mask,
+    })
+}
+
+#[test]
+fn parse_audit_chains_tolerant_flags_empty_and_nucleotide_input() {
+    let empty_rep = parse_audit_chains_tolerant("   ");
+    assert!(empty_rep.chains.is_empty());
+    assert_eq!(empty_rep.diagnostics.len(), 1);
+    assert_eq!(empty_rep.diagnostics[0].code, "EMPTY_SEQUENCE");
+    assert_eq!(
+        empty_rep.diagnostics[0].severity,
+        ConstructDiagnosticSeverity::Error
+    );
+
+    let dna_rep = parse_audit_chains_tolerant(">cds_seq\nATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAG");
+    assert_eq!(dna_rep.chains.len(), 1);
+    assert!(
+        dna_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "NUCLEOTIDE_LIKE_SEQUENCE"
+                && d.severity == ConstructDiagnosticSeverity::Error)
+    );
+}
+
+#[test]
+fn preflight_status_rolls_up_error_warning_pass() {
+    assert_eq!(
+        ConstructPreFlightStatus::from_counts(0, 0),
+        ConstructPreFlightStatus::Pass
+    );
+    assert_eq!(
+        ConstructPreFlightStatus::from_counts(0, 2),
+        ConstructPreFlightStatus::Warning
+    );
+    assert_eq!(
+        ConstructPreFlightStatus::from_counts(1, 3),
+        ConstructPreFlightStatus::Error
+    );
+}
+
+#[test]
+fn skipped_diagnostics_and_rm116_variant_panel_synthesized_correctly() {
+    let seq_str = "MKTIIALSYIFCLVFADYKDDDDKLEVLFQGPACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let residues: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+    let bio = BiophysicsSummaryDto::from_residues(&residues);
+    let cleavage_profile =
+        evaluate_cleavage_and_mature_profile(&residues, ConstructCompartmentIntent::Cytosolic);
+    let buffer_audit = evaluate_isoelectric_buffer_audit(&residues);
+    let boundary_cap_audit =
+        evaluate_terminal_boundary_caps(&residues, 1, u16::try_from(residues.len()).unwrap_or(1));
+    let soluble_core_crop = compute_soluble_core_crop(&residues);
+    let mut chain_dto = ChainViabilityDto {
+        chain_index: 0,
+        chain_id: 1,
+        header: "test_chain".to_owned(),
+        seq_len: residues.len(),
+        matched_accession: None,
+        matched_seq_id: None,
+        cluster_id: None,
+        family_name: None,
+        neff: 1.0,
+        homolog_count: 0,
+        has_signal_peptide: bio.has_signal_peptide,
+        signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(&residues),
+        tm_helices: bio.tm_helices,
+        coiled_coils: bio.coiled_coils,
+        longest_idr: bio.longest_idr,
+        max_hydro_19: bio.max_hydro_19,
+        gravy: bio.gravy,
+        cys_count: bio.cys_count,
+        aliphatic_index: bio.aliphatic_index,
+        net_charge_ph74: bio.net_charge_ph74,
+        status: ConstructPreFlightStatus::Pass,
+        liability_motifs: Vec::new(),
+        compartment_hints: Vec::new(),
+        cofactor_hints: Vec::new(),
+        backup_orthologs: Vec::new(),
+        cleavage_profile,
+        buffer_audit,
+        chemical_liabilities: pvault_core::biophysics::scan_coil_gated_chemical_liabilities(
+            &residues, None,
+        ),
+        boundary_cap_audit,
+        soluble_core_crop,
+        inter_domain_linkers: Vec::new(),
+        recommended_variants: Vec::new(),
+        violations: Vec::new(),
+        construct_fitness: None,
+        surface_audit: Some(ChainSurfaceAuditDto {
+            max_sap_8a: 1.6,
+            surface_aggregation_patches: Vec::new(),
+            disulfide_pairs: Vec::new(),
+            exposed_free_cysteines: vec![pvault_3d::ExposedFreeCysDto {
+                residue_1based: 34,
+                hse_up: 3,
+                coord_8a: 2,
+            }],
+            buried_free_cysteines_count: 0,
+            metal_coordinated_cysteines_count: 0,
+            metal_coordinated_residues: Vec::new(),
+            electrostatic_patches: Vec::new(),
+            dipole_moment_debye: 520.0,
+            dipole_per_100aa: 180.0,
+            high_viscosity_dipole_risk: true,
+            isoelectric_point_3d: Some(7.35),
+            protected_interface_residues_count: 2,
+        }),
+        construct_rescue: None,
+    };
+    chain_dto.recommended_variants = synthesize_chain_variant_panel(&residues, &chain_dto);
+    assert!(
+        chain_dto
+            .recommended_variants
+            .iter()
+            .any(|v| v.variant_id == "cys_scrubbed" && v.remaining_exposed_free_cys == 0)
+    );
+
+    let diags = build_test_chain_diagnostics(
+        &chain_dto,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        &[],
+        &[],
+    );
+    assert!(diags.iter().any(|d| d.code == "INTER_DOMAIN_LINKER_SKIPPED"
+        && d.severity == ConstructDiagnosticSeverity::Skipped));
+    assert!(diags.iter().any(|d| d.code == "SECRETED_NGLYC_SKIPPED"
+        && d.severity == ConstructDiagnosticSeverity::Skipped));
+    assert!(diags.iter().any(|d| d.code == "CLADE_CONSERVATION_SKIPPED"
+        && d.severity == ConstructDiagnosticSeverity::Skipped));
+    assert!(
+        diags.iter().any(|d| d.code == "PROSS_RESCUE_SKIPPED"
+            && d.severity == ConstructDiagnosticSeverity::Skipped)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "ELECTROSTATIC_DIPOLE_VISCOSITY_RISK"
+                && d.severity == ConstructDiagnosticSeverity::Warning)
+    );
+}
+
+#[test]
+fn fasta_header_preserves_short_id_and_extracts_subcell_cofactor_ec_annotations() {
+    let fasta = ">chain_A [SUBCELL=Cytoplasm] [COFACTOR=Zn(2+)] EC=3.2.1.17\nACDEFGHIKLMNPQRSTVWY";
+    let parsed = parse_audit_chains_tolerant(fasta);
+    assert!(parsed.diagnostics.is_empty());
+    assert_eq!(parsed.chains.len(), 1);
+    let chain = &parsed.chains[0];
+    assert_eq!(chain.header, "chain_A");
+    assert_eq!(
+        chain.raw_header,
+        "chain_A [SUBCELL=Cytoplasm] [COFACTOR=Zn(2+)] EC=3.2.1.17"
+    );
+
+    let mut compartments = Vec::new();
+    let mut cofactors = Vec::new();
+    let ec_class = extract_chain_header_annotations(chain, &mut compartments, &mut cofactors);
+    assert_eq!(compartments, vec!["Cytoplasm".to_owned()]);
+    assert_eq!(ec_class, Some(3));
+    assert!(cofactors.contains(&"Zn(2+)".to_owned()));
+    assert!(cofactors.contains(&"EC 3.2.1.17".to_owned()));
+
+    let colabfold_chains =
+        crate::colabfold::parse_colabfold_fasta(fasta).expect("parse colabfold fasta");
+    assert_eq!(colabfold_chains.len(), 1);
+    assert_eq!(colabfold_chains[0].header, "chain_A");
+    assert_eq!(
+        colabfold_chains[0].raw_header,
+        "chain_A [SUBCELL=Cytoplasm] [COFACTOR=Zn(2+)] EC=3.2.1.17"
+    );
+}
+
+#[test]
+fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
+    for (status, expected) in [
+        (ConstructNoveltyStatus::AlreadySolved, "already_solved"),
+        (
+            ConstructNoveltyStatus::HomologComplexKnown,
+            "homolog_complex_known",
+        ),
+        (ConstructNoveltyStatus::NovelComplex, "novel_complex"),
+        (ConstructNoveltyStatus::NovelMonomer, "novel_monomer"),
+        (ConstructNoveltyStatus::None, "none"),
+    ] {
+        assert_eq!(status.as_str(), expected);
+        assert_eq!(status.to_string(), expected);
+        assert_eq!(&*status, expected);
+        assert_eq!(status, expected);
+    }
+
+    for (defect, expected) in [
+        (ConstructDefectKind::Deleted, "deleted"),
+        (ConstructDefectKind::Substituted, "substituted"),
+    ] {
+        assert_eq!(defect.as_str(), expected);
+        assert_eq!(defect.to_string(), expected);
+        assert_eq!(&*defect, expected);
+        assert_eq!(defect, expected);
+    }
+
+    for (action, expected) in [
+        (DiagnosticActionKind::CropCore, "crop_core"),
+        (DiagnosticActionKind::StripSignal, "strip_signal"),
+        (DiagnosticActionKind::SwitchIntent, "switch_intent"),
+        (DiagnosticActionKind::ApplyPross, "apply_pross"),
+        (DiagnosticActionKind::SwapOrtholog, "swap_ortholog"),
+        (DiagnosticActionKind::OpenPdb, "open_pdb"),
+    ] {
+        assert_eq!(action.as_str(), expected);
+        assert_eq!(action.to_string(), expected);
+        assert_eq!(&*action, expected);
+        assert_eq!(action, expected);
+        assert_eq!(DiagnosticActionKind::from_str_token(expected), Some(action));
+        let diag = ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Warning,
+            category: ConstructDiagnosticCategory::TopologyAndIntent,
+            chain_index: Some(0),
+            chain_header: Some("chain_A".to_owned()),
+            span_1based: None,
+            code: "TEST".to_owned(),
+            message: "test".to_owned(),
+            remediation: None,
+            action_kind: Some(action.into()),
+            action_payload: None,
+        };
+        assert_eq!(diag.action_kind.as_deref(), Some(expected));
+        assert_eq!(diag.action_kind_enum(), Some(action));
+    }
+}
+
+#[test]
+fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
+    // 1. PDB novelty coverage gate: 9C3C_A at 93% identity but 44% query coverage must NOT report AlreadySolved
+    let hit_partial = P3dStructuralSearchHitDto {
+        chain_id: 0,
+        accession: "9C3C_A".to_owned(),
+        secondary_accession: Some("9C3C_A".to_owned()),
+        description: "Rabbit dystroglycan partial ectodomain".to_owned(),
+        tax_id: None,
+        span_len: 393,
+        mean_plddt: None,
+        mean_b_factor: Some(22.0),
+        resolution_angstroms: Some(1.9),
+        source: "wwpdb".to_owned(),
+        license: String::new(),
+        alignment_score: 900,
+        bit_score: 400.0,
+        e_value: 1e-80,
+        pct_id_1d: 93,
+        pct_id_3di: 90,
+        cov_query: 44,
+        cov_target: 100,
+        query_start: 30,
+        query_end: 422,
+        target_start: 1,
+        target_end: 393,
+        cigar: "393M".to_owned(),
+        tm_score: 0.94,
+        superposed_rmsd_angstroms: Some(1.1),
+        lddt: Some(0.91),
+        fold_similarity_class: "same_fold".to_owned(),
+    };
+    let novelty_partial =
+        VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+            1,
+            &[vec![hit_partial.clone()]],
+        );
+    assert_eq!(
+        novelty_partial.novelty_status,
+        ConstructNoveltyStatus::HomologComplexKnown
+    );
+    assert_eq!(novelty_partial.shared_pdb_assemblies[0].max_cov_query, 44);
+    assert!(novelty_partial.novelty_note.contains("44% query coverage"));
+
+    let mut hit_full = hit_partial;
+    hit_full.cov_query = 88;
+    let novelty_full =
+        VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+            1,
+            &[vec![hit_full]],
+        );
+    assert_eq!(
+        novelty_full.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved
+    );
+
+    // 2. Motif partitioning: beta-sheet HVGKH (his_metal_hx3h) is rejected by 3D alpha-helix gate, while SEA GSVV is flagged
+    let sheet_seq: Vec<Residue> = "LGSIVHVGKHA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let sheet_angles = vec![
+        (
+            -120.0 * std::f32::consts::PI / 180.0,
+            120.0 * std::f32::consts::PI / 180.0,
+            std::f32::consts::PI
+        );
+        sheet_seq.len()
+    ];
+    let sheet_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&sheet_seq, &sheet_angles);
+    let raw_motifs = crate::prosite::scan_sequence_motifs(&sheet_seq, None, false);
+    let partitioned = partition_chain_motifs(
+        &raw_motifs,
+        &ContextualMotifContext {
+            residues: &sheet_seq,
+            intent: ConstructCompartmentIntent::Secreted,
+            has_signal_peptide: false,
+            tm_helices: 0,
+            topology_spans: &[],
+            atoms0: Some(&sheet_atoms),
+            states_3di: None,
+            refuted_3d_metal_spans: &[],
+        },
+    );
+    assert!(
+        partitioned.cofactor_hints.is_empty(),
+        "Non-helical beta-strand H-x(3)-H must be filtered out when 3D coordinates are present"
+    );
+    assert!(
+        partitioned
+            .liability_motifs
+            .iter()
+            .any(|m| m.starts_with("@sea_autoproteolysis")),
+        "SEA-like GSI autoproteolysis motif must be recorded under Secreted context"
+    );
+}
+
+fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
+    let mut bio = BiophysicsSummaryDto::from_residues(dag1);
+    let soluble_core_crop = compute_soluble_core_crop(dag1);
+    bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
+    let dag1_motifs = partition_chain_motifs(
+        &crate::prosite::scan_sequence_motifs(dag1, None, false),
+        &ContextualMotifContext {
+            residues: dag1,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            has_signal_peptide: bio.has_signal_peptide,
+            tm_helices: bio.tm_helices,
+            topology_spans: &soluble_core_crop.topology_spans,
+            atoms0: None,
+            states_3di: None,
+            refuted_3d_metal_spans: &[],
+        },
+    );
+    let mut dto = ChainViabilityDto {
+        chain_index: 0,
+        chain_id: 1,
+        header: "DAG1_HUMAN".to_owned(),
+        seq_len: dag1.len(),
+        matched_accession: Some("Q14118".to_owned()),
+        matched_seq_id: Some(1),
+        cluster_id: Some(1),
+        family_name: None,
+        neff: 64.0,
+        homolog_count: 120,
+        has_signal_peptide: bio.has_signal_peptide,
+        signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(dag1),
+        tm_helices: bio.tm_helices,
+        coiled_coils: bio.coiled_coils,
+        longest_idr: bio.longest_idr,
+        max_hydro_19: bio.max_hydro_19,
+        gravy: bio.gravy,
+        cys_count: bio.cys_count,
+        aliphatic_index: bio.aliphatic_index,
+        net_charge_ph74: bio.net_charge_ph74,
+        status: ConstructPreFlightStatus::Error,
+        liability_motifs: dag1_motifs.liability_motifs,
+        compartment_hints: Vec::new(),
+        cofactor_hints: Vec::new(),
+        backup_orthologs: Vec::new(),
+        cleavage_profile: evaluate_cleavage_and_mature_profile(
+            dag1,
+            ConstructCompartmentIntent::Cytosolic,
+        ),
+        buffer_audit: {
+            let mut b = evaluate_isoelectric_buffer_audit(dag1);
+            b.attach_3d_pi(Some(7.61));
+            b
+        },
+        chemical_liabilities: Vec::new(),
+        boundary_cap_audit: evaluate_terminal_boundary_caps(dag1, 1, 895),
+        soluble_core_crop,
+        inter_domain_linkers: Vec::new(),
+        recommended_variants: Vec::new(),
+        violations: Vec::new(),
+        construct_fitness: None,
+        surface_audit: Some(ChainSurfaceAuditDto {
+            max_sap_8a: 0.92,
+            surface_aggregation_patches: Vec::new(),
+            disulfide_pairs: vec![
+                pvault_3d::DisulfideCysPairDto {
+                    res_i_1based: 182,
+                    res_j_1based: 264,
+                    cb_distance_a: 5.19,
+                    ca_distance_a: 5.58,
+                },
+                pvault_3d::DisulfideCysPairDto {
+                    res_i_1based: 669,
+                    res_j_1based: 713,
+                    cb_distance_a: 5.18,
+                    ca_distance_a: 5.61,
+                },
+            ],
+            exposed_free_cysteines: Vec::new(),
+            buried_free_cysteines_count: 1,
+            metal_coordinated_cysteines_count: 0,
+            metal_coordinated_residues: Vec::new(),
+            electrostatic_patches: Vec::new(),
+            dipole_moment_debye: 280.0,
+            dipole_per_100aa: 56.0,
+            high_viscosity_dipole_risk: false,
+            isoelectric_point_3d: Some(7.61),
+            protected_interface_residues_count: 52,
+        }),
+        construct_rescue: None,
+    };
+    dto.recommended_variants = synthesize_chain_variant_panel(dag1, &dto);
+    dto
+}
+
+#[test]
+fn wave1_dag1_human_diagnostics_and_cropped_variant() {
+    const DAG1_HUMAN: &str = concat!(
+        "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEA",
+        "VPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTLEGL",
+        "PLDTDKGVHYISVSATRLGANGSHIPQTSSVFSIEVYPEDHSELQSVRTASPDPGEVVSS",
+        "ACAADEPVTVLTVILDADLTKMTPKQRIDLLHRMRSFSEVELHNMKLVPVVNNRLFDMSA",
+        "FMAGPGNAKKVVENGALLSWKLGCSLNQNSVPDIHGVEAPAREGAMSAQLGYPVVGWHIA",
+        "NKKPPLPKRVRRQIHATPTPVTAIGPPTTAIQEPPSRIVPTPTSPAIAPPTETMAPPVRD",
+        "PVPGKPTVTIRTRGAIIQTPTLGPIQPTRVSEAGTTVPGQIRPTMTIPGYVEPTAVATPP",
+        "TTTTKKPRVSTPKPATPSTDSTTTTTRRPTKKPRTPRPVPRVTTKVSITRLETASPPTRI",
+        "RTTTSGVPRGGEPNQRPELKNHIDRVDAWVGTYFEVKIPSDTFYDHEDTTTDKLKLTLKL",
+        "REQQLVGEKSWVQFNSNSQLMYGLPDSSHVGKHEYFMHATDKGGLSAVDAFEIHVHRRPQ",
+        "GDRAPARFKAKFVGDPALVLNDIHKKIALVKKLAFAFGDRNCSTITLQNITRGSIVVEWT",
+        "NNTLPLEPCPKEQIAGLSRRIAEDDGKPRPAFSNALEPDFKATSITVTGSGSCRHLQFIP",
+        "VVPPRRVPSEAPPTEVPDRDPEKSSEDDVYLHTVIPAVVVAAILLIAGIIAMICYRKKRK",
+        "GKLTLEDQATFIKKGVPIIFADELDDSKPPPSSSMPLILQEEKAPLPPPEYPNQSVPETT",
+        "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
+    );
+    let dag1: Vec<Residue> = DAG1_HUMAN.bytes().filter_map(Residue::from_ascii).collect();
+    let dag1_dto = build_test_dag1_chain_dto(&dag1);
+    let wt_crop_var = dag1_dto
+        .recommended_variants
+        .iter()
+        .find(|v| v.variant_id == "wt_cropped_core")
+        .expect("wt_cropped_core variant present");
+    assert_eq!(wt_crop_var.crop_span_1based, [30, 718]);
+    assert_eq!(wt_crop_var.sequence.len(), 689);
+
+    let diags = build_test_chain_diagnostics(
+        &dag1_dto,
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        &[],
+        &[],
+    );
+    let tm_diag = diags
+        .iter()
+        .find(|d| d.code == "TM_IN_CYTOSOLIC")
+        .expect("TM_IN_CYTOSOLIC present");
+    assert_eq!(tm_diag.action_payload.as_deref(), Some("30:718"));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE")
+    );
+    assert!(diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"));
+    assert!(diags.iter().any(|d| d.code == "LONG_DISORDERED_SEGMENT"));
+    assert!(diags.iter().any(|d| d.code == "TERMINAL_BOUNDARY_CAP"));
+    let buf_diag = diags
+        .iter()
+        .find(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH")
+        .expect("ISOELECTRIC_3D_SHIFT_CRASH present when pi_3d=7.61");
+    assert!(
+        buf_diag.message.contains("folded pI_3D to 7.61 (1D pI = "),
+        "unexpected buf_diag message: {}",
+        buf_diag.message
+    );
+    assert!(dag1_dto.buffer_audit.active_pi > 8.0);
+    assert_eq!(dag1_dto.buffer_audit.isoelectric_point_3d, Some(7.61));
+}
+
+fn build_synthetic_precomputed_3d(
+    chain_residues: &[Residue],
+    atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    span: Option<pvault_core::types::ResidueSpan>,
+) -> crate::service::discovery::PrecomputedCluster3d {
+    let mut frame0 =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(chain_residues, &atoms0, None)
+            .expect("valid cartesian frame");
+    frame0.quality_q = vec![88u8; chain_residues.len()];
+    let states_3di = Some(pvault_3d::state3di::extract_3di_sequence(&atoms0));
+    crate::service::discovery::PrecomputedCluster3d {
+        rep_residues: chain_residues.to_vec(),
+        resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
+            source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
+                chain_id: pvault_core::types::P3dChainId::new(0).expect("valid P3dChainId"),
+            },
+            structure_source: Some(pvault_core::types::StructureSource::AlphaFold3),
+            license: None,
+            chain_residues: chain_residues.to_vec(),
+            ensemble: pvault_storage::p3d::StoredEnsemble3D {
+                state0: frame0,
+                variant_deltas: Vec::new(),
+            },
+            states_3di,
+            span,
+            full_chain_len: u16::try_from(chain_residues.len()).ok(),
+            mean_plddt: Some(88),
+            mean_b_factor: None,
+            resolution_angstroms: None,
+            primary_accession: Some("AF-Q14118-F1".to_owned()),
+            secondary_accession: Some("Q14118".to_owned()),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        },
+        atoms0,
+    }
+}
+
+fn dag1_human_residues() -> Vec<Residue> {
+    const DAG1_HUMAN: &str = concat!(
+        "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEA",
+        "VPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTLEGL",
+        "PLDTDKGVHYISVSATRLGANGSHIPQTSSVFSIEVYPEDHSELQSVRTASPDPGEVVSS",
+        "ACAADEPVTVLTVILDADLTKMTPKQRIDLLHRMRSFSEVELHNMKLVPVVNNRLFDMSA",
+        "FMAGPGNAKKVVENGALLSWKLGCSLNQNSVPDIHGVEAPAREGAMSAQLGYPVVGWHIA",
+        "NKKPPLPKRVRRQIHATPTPVTAIGPPTTAIQEPPSRIVPTPTSPAIAPPTETMAPPVRD",
+        "PVPGKPTVTIRTRGAIIQTPTLGPIQPTRVSEAGTTVPGQIRPTMTIPGYVEPTAVATPP",
+        "TTTTKKPRVSTPKPATPSTDSTTTTTRRPTKKPRTPRPVPRVTTKVSITRLETASPPTRI",
+        "RTTTSGVPRGGEPNQRPELKNHIDRVDAWVGTYFEVKIPSDTFYDHEDTTTDKLKLTLKL",
+        "REQQLVGEKSWVQFNSNSQLMYGLPDSSHVGKHEYFMHATDKGGLSAVDAFEIHVHRRPQ",
+        "GDRAPARFKAKFVGDPALVLNDIHKKIALVKKLAFAFGDRNCSTITLQNITRGSIVVEWT",
+        "NNTLPLEPCPKEQIAGLSRRIAEDDGKPRPAFSNALEPDFKATSITVTGSGSCRHLQFIP",
+        "VVPPRRVPSEAPPTEVPDRDPEKSSEDDVYLHTVIPAVVVAAILLIAGIIAMICYRKKRK",
+        "GKLTLEDQATFIKKGVPIIFADELDDSKPPPSSSMPLILQEEKAPLPPPEYPNQSVPETT",
+        "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
+    );
+    DAG1_HUMAN.bytes().filter_map(Residue::from_ascii).collect()
+}
+
+fn synthesize_dag1_two_domain_bundle_atoms(
+    dag1: &[Residue],
+) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+    let pi = std::f32::consts::PI;
+    let angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); dag1.len()];
+    let mut atoms0 = pvault_3d::nerf::synthesize_ideal_backbone(dag1, &angles);
+    // Pack Domain 1 (0..313) and Domain 2 (485..718) into compact 25-aa helix bundles (~30 A diameter)
+    // separated by 400 A across the mucin stalk (313..485), plus cytosolic tail at +600 A.
+    for (idx, atom) in atoms0.iter_mut().enumerate() {
+        let base_ca = atom.ca;
+        let target = if idx < 313 {
+            let seg = idx / 25;
+            let rem = if seg % 2 == 0 {
+                idx % 25
+            } else {
+                24 - (idx % 25)
+            };
+            #[expect(clippy::cast_precision_loss, reason = "small test indices <= 313")]
+            [
+                ((seg * 7) % 4) as f32 * 4.0,
+                ((seg * 5) % 3) as f32 * 4.0,
+                rem as f32 * 0.5,
+            ]
+        } else if idx < 485 {
+            #[expect(clippy::cast_precision_loss, reason = "small test indices <= 485")]
+            [40.0 + (idx - 313) as f32 * 2.2, 0.0, 0.0]
+        } else if idx < 718 {
+            let d_idx = idx - 485;
+            let seg = d_idx / 25;
+            let rem = if seg % 2 == 0 {
+                d_idx % 25
+            } else {
+                24 - (d_idx % 25)
+            };
+            #[expect(clippy::cast_precision_loss, reason = "small test indices <= 233")]
+            [
+                450.0 + ((seg * 7) % 3) as f32 * 4.0,
+                ((seg * 5) % 3) as f32 * 4.0,
+                rem as f32 * 0.5,
+            ]
+        } else {
+            #[expect(clippy::cast_precision_loss, reason = "small test indices <= 895")]
+            [600.0 + (idx - 718) as f32 * 1.5, 0.0, 0.0]
+        };
+        let shift = [
+            target[0] - base_ca[0],
+            target[1] - base_ca[1],
+            target[2] - base_ca[2],
+        ];
+        for pt in [
+            &mut atom.n,
+            &mut atom.ca,
+            &mut atom.c,
+            &mut atom.o,
+            &mut atom.cb,
+        ] {
+            pt[0] += shift[0];
+            pt[1] += shift[1];
+            pt[2] += shift[2];
+        }
+    }
+    atoms0
+}
+
+#[test]
+fn wave2_dag1_human_3d_compartment_isolation_and_mucin_dipole() {
+    let dag1 = dag1_human_residues();
+    let atoms0 = synthesize_dag1_two_domain_bundle_atoms(&dag1);
+    let p3d_ctx = build_synthetic_precomputed_3d(&dag1, atoms0, None);
+
+    let mut iface_mask = vec![false; dag1.len()];
+    compute_soluble_core_crop(&dag1).mark_canonical_coiled_coil_heptad_mask(&dag1, &mut iface_mask);
+    assert!(!iface_mask.iter().any(|&b| b));
+
+    let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&p3d_ctx),
+        &dag1,
+        ConstructCompartmentIntent::Cytosolic,
+        &iface_mask,
+    );
+    let surf = surf_ctx.surface_audit.as_ref().expect("3D surface audit");
+    assert_eq!(surf.protected_interface_residues_count, 0);
+    assert!(
+        surf.dipole_per_100aa < 200.0 && !surf.high_viscosity_dipole_risk,
+        "Per-domain dipole must split across mucin stalk 314..485: got {} D/100aa",
+        surf.dipole_per_100aa
+    );
+    assert!(
+        surf.surface_aggregation_patches
+            .iter()
+            .all(|p| p.residue_1based >= 30 && p.residue_1based <= 718)
+    );
+    assert!(
+        surf.electrostatic_patches
+            .iter()
+            .all(|p| p.residue_1based >= 30 && p.residue_1based <= 718)
+    );
+    assert!(
+        surf.exposed_free_cysteines
+            .iter()
+            .all(|c| c.residue_1based >= 30 && c.residue_1based <= 718)
+    );
+    assert!(
+        surf.disulfide_pairs
+            .iter()
+            .all(|d| d.res_i_1based <= 718 && d.res_j_1based <= 718)
+    );
+
+    let rescue = evaluate_standalone_3d_rescue_without_cluster(
+        &dag1,
+        Some(&p3d_ctx),
+        &surf_ctx,
+        &iface_mask,
+    );
+    assert!(
+        rescue
+            .pross_rescue_mutations
+            .iter()
+            .all(|m| m.position_1based >= 30 && m.position_1based <= 718)
+    );
+    assert!(
+        rescue
+            .serp_patches
+            .iter()
+            .all(|p| p.start_1based >= 30 && p.end_1based <= 718)
+    );
+}
+
+#[test]
+fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
+    let dag1 = dag1_human_residues();
+    let iface_mask = vec![false; dag1.len()];
+    let (cleavage, buffer, cap, crop) = evaluate_mature_buffer_and_boundary_caps(
+        &dag1,
+        ConstructCompartmentIntent::Cytosolic,
+        Some(7.61),
+    );
+    let mut dag1_dto = build_test_dag1_chain_dto(&dag1);
+    dag1_dto.cleavage_profile = cleavage;
+    dag1_dto.buffer_audit = buffer;
+    dag1_dto.boundary_cap_audit = cap;
+    dag1_dto.soluble_core_crop = crop;
+    dag1_dto.recommended_variants = synthesize_chain_variant_panel(&dag1, &dag1_dto);
+
+    let diags = build_test_chain_diagnostics(
+        &dag1_dto,
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        &[],
+        &iface_mask,
+    );
+    assert!(
+        !diags
+            .iter()
+            .any(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE"),
+        "Monomeric DAG1_HUMAN must never emit CROP_DISRUPTS_OLIGOMER_INTERFACE"
+    );
+    let cap_diag = diags
+        .iter()
+        .find(|d| d.code == "TERMINAL_BOUNDARY_CAP")
+        .expect("TERMINAL_BOUNDARY_CAP present");
+    assert!(
+        cap_diag.message.contains("aa 30..=718") && !cap_diag.message.contains("887"),
+        "boundary_note must match retargeted snap 30..=718: {}",
+        cap_diag.message
+    );
+    assert_ne!(cap_diag.span_1based, Some([30, 718]));
+    let tm_diag = diags
+        .iter()
+        .find(|d| d.code == "TM_IN_CYTOSOLIC")
+        .expect("TM_IN_CYTOSOLIC present");
+    assert_eq!(tm_diag.span_1based, Some([747, 778]));
+    assert_eq!(tm_diag.action_payload.as_deref(), Some("30:718"));
+    let idr_diag = diags
+        .iter()
+        .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        .expect("LONG_DISORDERED_SEGMENT present");
+    assert_ne!(idr_diag.span_1based, Some([30, 718]));
+    let sp_diag = diags
+        .iter()
+        .find(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
+        .expect("SIGNAL_PEPTIDE_IN_CYTOSOLIC present");
+    assert_eq!(sp_diag.span_1based, Some([1, 29]));
+    assert!(
+        sp_diag
+            .remediation
+            .as_deref()
+            .is_some_and(|r| r.contains("30..=718"))
+    );
+}
+
+#[test]
+fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
+    let mut dag1_with_cys = dag1_human_residues();
+    // Place an unpaired solvent-exposed Cys at full-length position 39 (cropped construct pos 10)
+    dag1_with_cys[38] = Residue::C;
+    let cropped_689 = dag1_with_cys[29..718].to_vec();
+    assert_eq!(cropped_689.len(), 689);
+    assert_eq!(cropped_689[9], Residue::C);
+
+    // Space atoms 20 A apart so pos 39 (index 38) has HSE_up = 0 (exposed free thiol)
+    let spaced_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..dag1_with_cys.len())
+        .map(|idx| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "test index <= 895 fits exactly in f32"
+            )]
+            let x = (idx as f32) * 20.0;
+            pvault_3d::nerf::BackboneResidueAtoms {
+                n: [x - 1.0, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.0, 0.0, 0.0],
+                o: [x + 1.5, 1.0, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    let full_p3d = build_synthetic_precomputed_3d(&dag1_with_cys, spaced_atoms.clone(), None);
+    let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&full_p3d),
+        &cropped_689,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let surf = surf_ctx.surface_audit.expect("projected 3D surface");
+    assert!(
+        surf.exposed_free_cysteines
+            .iter()
+            .any(|c| c.residue_1based == 10),
+        "Full-length atom pos 39 must project to construct pos 10: {:?}",
+        surf.exposed_free_cysteines
+    );
+    let crop_dto = compute_soluble_core_crop(&cropped_689);
+    let variants = synthesize_variant_panel_from_components(
+        "DAG1_30_718",
+        &cropped_689,
+        &crop_dto,
+        Some(&surf),
+        None,
+    );
+    let cys_var = variants
+        .iter()
+        .find(|v| v.variant_id == "cys_scrubbed")
+        .expect("cys_scrubbed variant");
+    assert_eq!(cys_var.sequence.len(), 689);
+    assert_eq!(cys_var.sequence.as_bytes()[9], b'S');
+
+    // Partial 393-aa .p3d domain template against 895-aa full-length DAG1 -> < 80% coverage -> pI_3D == None
+    let partial_seq = dag1_with_cys[29..422].to_vec();
+    let partial_atoms = spaced_atoms[29..422].to_vec();
+    let partial_span = pvault_core::types::ResidueSpan::from_raw(29, 393);
+    let partial_p3d = build_synthetic_precomputed_3d(&partial_seq, partial_atoms, partial_span);
+    let partial_surf = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&partial_p3d),
+        &dag1_with_cys,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    )
+    .surface_audit
+    .expect("partial 3D surface");
+    assert_eq!(partial_surf.isoelectric_point_3d, None);
+}
+
+#[test]
+fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
+    let make_spaced = |n: usize| -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+        (0..n)
+            .map(|idx| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "test index <= 128 fits exactly in f32"
+                )]
+                let x = (idx as f32) * 20.0;
+                pvault_3d::nerf::BackboneResidueAtoms {
+                    n: [x - 1.0, 0.0, 0.0],
+                    ca: [x, 0.0, 0.0],
+                    c: [x + 1.0, 0.0, 0.0],
+                    o: [x + 1.5, 1.0, 0.0],
+                    cb: [x, 1.5, 0.0],
+                }
+            })
+            .collect()
+    };
+    let core_str = "GSHWPKAVAGKGAHGAYGKGHAYGVAGKGAHGAYGKA";
+    // 1. Cytosolic + His6-TEV tag
+    let his_tev: Vec<Residue> = format!("MHHHHHHSSGVDLGTENLYFQS{core_str}")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let p3d_his = build_synthetic_precomputed_3d(&his_tev, make_spaced(his_tev.len()), None);
+    let pi3d_his = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&p3d_his),
+        &his_tev,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    )
+    .surface_audit
+    .and_then(|s| s.isoelectric_point_3d);
+    let (_, buf_his, _, _) = evaluate_mature_buffer_and_boundary_caps(
+        &his_tev,
+        ConstructCompartmentIntent::Cytosolic,
+        pi3d_his,
+    );
+    assert_eq!(buf_his.isoelectric_point_3d, Some(buf_his.active_pi));
+
+    // 2 & 3. Secreted and Membrane with cleavable 29-aa SP
+    let sp_seq: Vec<Residue> = format!("MRMSVGLSLLLPLSGRTFLLLLSVVMAQS{core_str}")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let p3d_sp = build_synthetic_precomputed_3d(&sp_seq, make_spaced(sp_seq.len()), None);
+    for intent in [
+        ConstructCompartmentIntent::Secreted,
+        ConstructCompartmentIntent::Membrane,
+    ] {
+        let pi3d = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+            Some(&p3d_sp),
+            &sp_seq,
+            intent,
+            &[],
+        )
+        .surface_audit
+        .and_then(|s| s.isoelectric_point_3d);
+        let (_, buf, _, _) = evaluate_mature_buffer_and_boundary_caps(&sp_seq, intent, pi3d);
+        assert_eq!(buf.isoelectric_point_3d, Some(buf.active_pi));
+    }
+
+    // 4. 90% modeled .p3d template (36/40 mature residues modeled + 4 charged unmodeled tail residues)
+    let full_40: Vec<Residue> = format!("{core_str}DED")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    assert_eq!(full_40.len(), 40);
+    let modeled_36 = full_40[..36].to_vec();
+    let span_36 = pvault_core::types::ResidueSpan::from_raw(0, 36);
+    let p3d_90 = build_synthetic_precomputed_3d(&modeled_36, make_spaced(36), span_36);
+    let pi3d_90 = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&p3d_90),
+        &full_40,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    )
+    .surface_audit
+    .and_then(|s| s.isoelectric_point_3d);
+    let (_, buf_90, _, _) = evaluate_mature_buffer_and_boundary_caps(
+        &full_40,
+        ConstructCompartmentIntent::Cytosolic,
+        pi3d_90,
+    );
+    assert_eq!(buf_90.isoelectric_point_3d, Some(buf_90.active_pi));
+}
+
+#[test]
+fn wave2_oligomer_interface_wording_and_offending_span_cases() {
+    // Case A: Non-coiled-coil construct with 3 real inter-chain 3D contacts at excised residues 731..=735
+    // plus 4 TM-region contacts at 755..=758 (which must be exempted under Cytosolic intent!)
+    let mut dag1 = dag1_human_residues();
+    let mut dto_3d_contact = build_test_dag1_chain_dto(&dag1);
+    let mut mask_3d_only = vec![false; dag1.len()];
+    mask_3d_only[730] = true; // pos 731
+    mask_3d_only[732] = true; // pos 733
+    mask_3d_only[734] = true; // pos 735
+    mask_3d_only[754] = true; // TM pos 755 (exempt)
+    mask_3d_only[755] = true; // TM pos 756 (exempt)
+    mask_3d_only[756] = true; // TM pos 757 (exempt)
+    mask_3d_only[757] = true; // TM pos 758 (exempt)
+    let diags_3d = build_test_chain_diagnostics(
+        &dto_3d_contact,
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        &[],
+        &mask_3d_only,
+    );
+    let olig_3d = diags_3d
+        .iter()
+        .find(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
+        .expect("real non-TM 3D contact in excised tail triggers warning");
+    assert_eq!(olig_3d.span_1based, Some([731, 735]));
+    assert!(
+        olig_3d
+            .message
+            .contains("removes 3 protected inter-chain oligomerization interface residues")
+    );
+    assert!(!olig_3d.message.contains("coiled-coil heptad core"));
+
+    // Case B: Canonical GCN4 coiled-coil in excised region cites "coiled-coil heptad core"
+    let gcn4_tail: Vec<Residue> =
+        "MKQLEDKVEELLSKNYHLENEVARLKKLVGERMKQLEDKVEELLSKNYHLENEVARLKKLVGER"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+    dag1.splice(820..884, gcn4_tail);
+    dto_3d_contact.coiled_coils = BiophysicsSummaryDto::from_residues(&dag1).coiled_coils;
+    dto_3d_contact.soluble_core_crop = compute_soluble_core_crop(&dag1);
+    dto_3d_contact.soluble_core_crop.recommended_start_pos = 30;
+    dto_3d_contact.soluble_core_crop.recommended_end_pos = 718;
+    dto_3d_contact.soluble_core_crop.crop_applied = true;
+    let mut gcn4_mask = vec![false; dag1.len()];
+    dto_3d_contact
+        .soluble_core_crop
+        .mark_canonical_coiled_coil_heptad_mask(&dag1, &mut gcn4_mask);
+    let diags_cc = build_test_chain_diagnostics(
+        &dto_3d_contact,
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        &[],
+        &gcn4_mask,
+    );
+    let olig_cc = diags_cc
+        .iter()
+        .find(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
+        .expect("excised GCN4 coiled coil triggers warning");
+    assert!(olig_cc.message.contains("coiled-coil heptad core"));
+    let sp = olig_cc.span_1based.expect("offending span");
+    assert!(
+        sp[0] >= 805 && sp[1] <= 895 && sp != [30, 718],
+        "unexpected excised GCN4 span: {sp:?}"
+    );
+}
+
+struct PartialDomainRescueFixture {
+    dag1: Vec<Residue>,
+    partial_seq: Vec<Residue>,
+    partial_p3d: crate::service::discovery::PrecomputedCluster3d,
+    full_clade: crate::reader::CladeConservationProfile,
+    full_hoisted: pvault_core::epistasis::HoistedClusterEpistasisTable,
+}
+
+fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
+    let dag1 = dag1_human_residues();
+    let partial_seq = dag1[29..422].to_vec();
+    let pi = std::f32::consts::PI;
+    let helix_angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); partial_seq.len()];
+    let partial_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&partial_seq, &helix_angles);
+    let mut partial_p3d = build_synthetic_precomputed_3d(
+        &partial_seq,
+        partial_atoms,
+        pvault_core::types::ResidueSpan::from_raw(0, 393),
+    );
+    partial_p3d.rep_residues.clone_from(&dag1);
+    let (_, full_hoisted) = build_single_sequence_clade_and_hoisted(&dag1);
+    let cid = ClusterId::new(1).expect("valid cid");
+    let full_clade = crate::reader::CladeConservationProfile {
+        cluster_id: cid,
+        matched_seq_count: 20,
+        total_cluster_seqs: 20,
+        neff: 15.0,
+        neff_per_sqrt_len: 1.5,
+        foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
+        columns: dag1
+            .iter()
+            .enumerate()
+            .map(|(idx, &r)| {
+                let mut counts = [0u32; Residue::COUNT];
+                counts[r.as_usize()] = 8;
+                counts[Residue::E.as_usize()] += 12;
+                crate::reader::ColumnConservationStats::from_counts(
+                    CentroidPos(u16::try_from(idx).unwrap_or(u16::MAX)),
+                    &counts,
+                    20,
+                    r,
+                )
+            })
+            .collect(),
+    };
+    PartialDomainRescueFixture {
+        dag1,
+        partial_seq,
+        partial_p3d,
+        full_clade,
+        full_hoisted,
+    }
+}
+
+#[test]
+fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
+    let fx = build_partial_domain_rescue_fixture();
+    let surf_full = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&fx.partial_p3d),
+        &fx.dag1,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let priors_full = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+        active_3d_residues: &fx.partial_seq,
+        construct_residues: &fx.dag1,
+        clade_profile: &fx.full_clade,
+        hoisted: &fx.full_hoisted,
+        resolved_3d: &fx.partial_p3d.resolved_3d,
+        projection: surf_full.projection.as_ref(),
+        quaternary_interface_mask: None,
+        construct_topology_exclude_mask: Some(&surf_full.construct_topo_mask),
+        atom_topology_exclude_mask: Some(&surf_full.atom_topo_mask),
+        metal_coordinated_construct_positions: surf_full
+            .surface_audit
+            .as_ref()
+            .map(|s| s.metal_coordinated_residues.as_slice()),
+    });
+    for (atom_idx, prior) in priors_full.iter().enumerate() {
+        assert_eq!(usize::from(prior.construct_pos_1based), 30 + atom_idx);
+        assert_eq!(prior.wt_residue, fx.dag1[29 + atom_idx]);
+    }
+    let pross_full = pvault_3d::propose_pross_surface_rescue(
+        surf_full.cached_active_hse.as_deref().expect("cached hse"),
+        &priors_full,
+    );
+    assert!(!pross_full.is_empty());
+    for m in &pross_full {
+        assert!((30..=422).contains(&m.position_1based));
+        assert_eq!(
+            m.wt_aa,
+            fx.dag1[usize::from(m.position_1based) - 1].to_char()
+        );
+    }
+    let rescue_orphan = evaluate_standalone_3d_rescue_without_cluster(
+        &fx.dag1,
+        Some(&fx.partial_p3d),
+        &surf_full,
+        &[],
+    );
+    for p in &rescue_orphan.serp_patches {
+        assert!((30..=422).contains(&p.start_1based) && (30..=422).contains(&p.end_1based));
+    }
+    for m in &rescue_orphan.pross_rescue_mutations {
+        assert!((30..=422).contains(&m.position_1based));
+        assert_eq!(
+            m.wt_aa,
+            fx.dag1[usize::from(m.position_1based) - 1].to_char()
+        );
+    }
+}
+
+#[test]
+fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
+    let fx = build_partial_domain_rescue_fixture();
+    let cropped_689 = fx.dag1[29..718].to_vec();
+    let surf_crop = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&fx.partial_p3d),
+        &cropped_689,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let priors_crop = build_atom_evolutionary_priors_with_input(&AtomEvolutionaryPriorInput {
+        active_3d_residues: &fx.partial_seq,
+        construct_residues: &cropped_689,
+        clade_profile: &fx.full_clade,
+        hoisted: &fx.full_hoisted,
+        resolved_3d: &fx.partial_p3d.resolved_3d,
+        projection: surf_crop.projection.as_ref(),
+        quaternary_interface_mask: None,
+        construct_topology_exclude_mask: Some(&surf_crop.construct_topo_mask),
+        atom_topology_exclude_mask: Some(&surf_crop.atom_topo_mask),
+        metal_coordinated_construct_positions: surf_crop
+            .surface_audit
+            .as_ref()
+            .map(|s| s.metal_coordinated_residues.as_slice()),
+    });
+    for (atom_idx, prior) in priors_crop.iter().enumerate().take(391).skip(2) {
+        assert_eq!(usize::from(prior.construct_pos_1based), 1 + atom_idx);
+        assert_eq!(prior.wt_residue, cropped_689[atom_idx]);
+    }
+    let pross_crop = pvault_3d::propose_pross_surface_rescue(
+        surf_crop.cached_active_hse.as_deref().expect("cached hse"),
+        &priors_crop,
+    );
+    assert!(!pross_crop.is_empty());
+    for m in &pross_crop {
+        assert!((1..=393).contains(&m.position_1based));
+        assert_eq!(
+            m.wt_aa,
+            cropped_689[usize::from(m.position_1based) - 1].to_char()
+        );
+    }
+}
+
+fn make_wave3_metal_atom(
+    zn: [f32; 3],
+    dir_raw: [f32; 3],
+    r_cb: f32,
+    cos_u: f32,
+) -> pvault_3d::nerf::BackboneResidueAtoms {
+    let len_d =
+        (dir_raw[0] * dir_raw[0] + dir_raw[1] * dir_raw[1] + dir_raw[2] * dir_raw[2]).sqrt();
+    let d_out = [dir_raw[0] / len_d, dir_raw[1] / len_d, dir_raw[2] / len_d];
+    let d_to_zn = [-d_out[0], -d_out[1], -d_out[2]];
+    let cb = [
+        zn[0] + r_cb * d_out[0],
+        zn[1] + r_cb * d_out[1],
+        zn[2] + r_cb * d_out[2],
+    ];
+    let seed = if d_to_zn[0].abs() < 0.8 {
+        [1.0_f32, 0.0, 0.0]
+    } else {
+        [0.0_f32, 1.0, 0.0]
+    };
+    let p_raw = pvault_3d::nerf::cross(d_to_zn, seed);
+    let p_len = (p_raw[0] * p_raw[0] + p_raw[1] * p_raw[1] + p_raw[2] * p_raw[2]).sqrt();
+    let perp = [p_raw[0] / p_len, p_raw[1] / p_len, p_raw[2] / p_len];
+    let sin_u = (1.0 - cos_u * cos_u).max(0.0).sqrt();
+    let u_cb = [
+        cos_u * d_to_zn[0] + sin_u * perp[0],
+        cos_u * d_to_zn[1] + sin_u * perp[1],
+        cos_u * d_to_zn[2] + sin_u * perp[2],
+    ];
+    let ca = [
+        cb[0] - 1.521 * u_cb[0],
+        cb[1] - 1.521 * u_cb[1],
+        cb[2] - 1.521 * u_cb[2],
+    ];
+    pvault_3d::nerf::BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1] + 0.7, ca[2]],
+        ca,
+        c: [ca[0] + 1.2, ca[1] + 0.8, ca[2]],
+        o: [ca[0] + 2.0, ca[1] + 1.2, ca[2]],
+        cb,
+    }
+}
+
+#[test]
+fn wave3_metal_serde_crop_recount_and_c2h2_pross_serp_protection() {
+    let zn = [0.0_f32, 0.0, 0.0];
+    let dirs = [
+        [1.0_f32, 1.0, 1.0],
+        [1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+    ];
+    // Zif268-like C2-H2 construct (36 aa): Cys at 5, 8 (1-based 6, 9); distal NE2 His at 21, 25 (1-based 22, 26)
+    let mut seq = vec![Residue::K; 36];
+    seq[5] = Residue::C;
+    seq[8] = Residue::C;
+    seq[21] = Residue::H;
+    seq[25] = Residue::H;
+    let mut atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..seq.len())
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "test idx <= 36")]
+            let x = (i as f32) * 18.0 + 100.0;
+            pvault_3d::nerf::BackboneResidueAtoms {
+                n: [x - 1.0, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.0, 0.0, 0.0],
+                o: [x + 1.5, 1.0, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    atoms[5] = make_wave3_metal_atom(zn, dirs[0], 3.40, 0.45);
+    atoms[8] = make_wave3_metal_atom(zn, dirs[1], 3.40, 0.45);
+    atoms[21] = make_wave3_metal_atom(zn, dirs[2], 5.55, 0.55);
+    atoms[25] = make_wave3_metal_atom(zn, dirs[3], 5.55, 0.55);
+
+    let p3d = build_synthetic_precomputed_3d(&seq, atoms, None);
+    let surf_full = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&p3d),
+        &seq,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let sa = surf_full.surface_audit.as_ref().expect("surface audit");
+    assert_eq!(sa.metal_coordinated_cysteines_count, 2);
+    assert_eq!(sa.metal_coordinated_residues, vec![6, 9, 22, 26]);
+    assert!(sa.exposed_free_cysteines.is_empty());
+
+    // Crop construct to aa 12..=36 (retaining only His22/His26, excising Cys6/Cys9):
+    // projected metal_coordinated_cysteines_count MUST recount mapped Cys -> 0 (while protecting mapped His!)
+    let cropped = seq[11..].to_vec();
+    let proj_crop = AtomConstructProjection::build(&p3d, &cropped);
+    let (_, raw_sum) =
+        pvault_3d::compute_spatial_conservation_hse_and_sap(&p3d.atoms0, Some(&seq), None);
+    let cropped_sa = proj_crop.project_surface_summary(raw_sum, &cropped);
+    assert_eq!(cropped_sa.metal_coordinated_cysteines_count, 0);
+    assert_eq!(cropped_sa.metal_coordinated_residues, vec![11, 15]);
+
+    // Verify PROSS & SERp protect BOTH coordinating Cys (6, 9) and coordinating His (22, 26)
+    let rescue_orphan =
+        evaluate_standalone_3d_rescue_without_cluster(&seq, Some(&p3d), &surf_full, &[]);
+    for m in &rescue_orphan.pross_rescue_mutations {
+        assert!(
+            ![6u16, 9, 22, 26].contains(&m.position_1based),
+            "PROSS mutated coordinating Cys/His: {m:?}"
+        );
+    }
+    for p in &rescue_orphan.serp_patches {
+        for pos in p.start_1based..=p.end_1based {
+            assert!(
+                ![6u16, 9, 22, 26].contains(&pos),
+                "SERp mutated coordinating Cys/His at {pos}: {p:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
+    let parse = |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let kin10 = parse(concat!(
+        "MDGSGTGSRSGVESILPNYKLGRTLGIGSFGRVKIAEHALTGHKVAIKILNRRKIKNMEM",
+        "EEKVRREIKILRLFMHPHIIRLYEVIETPTDIYLVMEYVNSGELFDYIVEKGRLQEDEAR",
+        "NFFQQIISGVEYCHRNMVVHRDLKPENLLLDSKCNVKIADFGLSNIMRDGHFLKTSCGSP",
+        "NYAAPEVISGKLYAGPEVDVWSCGVILYALLCGTLPFDDENIPNLFKKIKGGIYTLPSHL",
+        "SPGARDLIPRMLVVDPMKRVTIPEIRQHPWFQAHLPRYLAVPPPDTVQQAKKIDEEILQE",
+        "VINMGFDRNHLIESLRNRTQNDGTVTYYLILDNRFRASSGYLGAEFQETMEGTPRMHPAE",
+        "SVASPVSHRLPGLMEYQGVGLRSQYPVERKWALGLQSRAHPREIMTEVLKALQDLNVCWK",
+        "KIGHYNMKCRWVPNSSADGMLSNSMHDNNYFGDESSIIENEAAVKSPNVVKFEIQLYKTR",
+        "DDKYLLDLQRVQGPQFLFLDLCAAFLAQLRVL"
+    ));
+    let flz1 = parse(concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    ));
+
+    let kin10_crop = compute_soluble_core_crop(&kin10);
+    for intent in [
+        ConstructCompartmentIntent::Cytosolic,
+        ConstructCompartmentIntent::Secreted,
+    ] {
+        let m = scan_and_partition_chain_motifs(
+            &kin10,
+            intent,
+            false,
+            0,
+            &kin10_crop.topology_spans,
+            None,
+        );
+        assert!(
+            !m.liability_motifs
+                .iter()
+                .any(|s| s.contains("sea_autoproteolysis")),
+            "KIN10 P-loop GSFG must never trigger @sea_autoproteolysis: {:?}",
+            m.liability_motifs
+        );
+        assert_eq!(m.nglyc_spans.len(), 2);
+    }
+
+    let flz1_crop = compute_soluble_core_crop(&flz1);
+    let flz1_m = scan_and_partition_chain_motifs(
+        &flz1,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        0,
+        &flz1_crop.topology_spans,
+        None,
+    );
+    assert_eq!(flz1_m.nglyc_spans.len(), 3);
+    let mut flz1_dto = build_test_dag1_chain_dto(&flz1);
+    flz1_dto.has_signal_peptide = false;
+    flz1_dto.tm_helices = 0;
+    flz1_dto.soluble_core_crop = flz1_crop;
+    flz1_dto.chemical_liabilities =
+        scan_coil_gated_chemical_liabilities_with_3d(&flz1, None, None, None);
+    let flz1_diags_cyto = build_test_chain_diagnostics(
+        &flz1_dto,
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        &flz1_m.nglyc_spans,
+        &[],
+    );
+    let nglyc_skip = flz1_diags_cyto
+        .iter()
+        .find(|d| d.code == "SECRETED_NGLYC_SKIPPED")
+        .expect("SECRETED_NGLYC_SKIPPED");
+    assert!(
+        nglyc_skip
+            .message
+            .contains("(3 N-X-[S/T] motif(s) inactive)")
+    );
+    assert!(
+        flz1_diags_cyto
+            .iter()
+            .any(|d| d.code == "DEAMIDATION_RAPID_HALF_LIFE_WARN"
+                && d.severity == ConstructDiagnosticSeverity::Warning)
+    );
+    assert!(
+        !flz1_diags_cyto
+            .iter()
+            .any(|d| d.code == "DEAMIDATION_RAPID_HALF_LIFE_ERROR")
+    );
+    let flz1_diags_sec = build_test_chain_diagnostics(
+        &flz1_dto,
+        ConstructCompartmentIntent::Secreted,
+        true,
+        &flz1_m.nglyc_spans,
+        &[],
+    );
+    assert!(
+        flz1_diags_sec
+            .iter()
+            .any(|d| d.code == "SECRETED_N_GLYCOSYLATION"
+                && d.severity == ConstructDiagnosticSeverity::Warning)
+    );
+}
+
+#[test]
+fn wave3_hx3h_bare_helix_vs_third_ligand_3d_gate() {
+    let bare_hx3h: Vec<Residue> = "AAAHQKHHAAAA"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let pi = std::f32::consts::PI;
+    let bare_atoms = pvault_3d::nerf::synthesize_ideal_backbone(
+        &bare_hx3h,
+        &vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); bare_hx3h.len()],
+    );
+    let bare_p3d = build_synthetic_precomputed_3d(&bare_hx3h, bare_atoms.clone(), None);
+    let bare_m = scan_and_partition_chain_motifs(
+        &bare_hx3h,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        0,
+        &[],
+        Some(&bare_p3d),
+    );
+    assert!(
+        !bare_m.cofactor_hints.iter().any(|h| h.contains("metal")),
+        "Bare helical H-x(3)-H without 3rd ligand must be suppressed: {:?}",
+        bare_m.cofactor_hints
+    );
+    let mut site_hx3h = bare_hx3h;
+    site_hx3h[10] = Residue::E;
+    let mut site_atoms = bare_atoms;
+    let mid_cb = [
+        f32::midpoint(site_atoms[3].cb[0], site_atoms[7].cb[0]),
+        f32::midpoint(site_atoms[3].cb[1], site_atoms[7].cb[1]),
+        f32::midpoint(site_atoms[3].cb[2], site_atoms[7].cb[2]),
+    ];
+    site_atoms[10].cb = [mid_cb[0] + 4.5, mid_cb[1], mid_cb[2]];
+    site_atoms[10].ca = [mid_cb[0] + 6.0, mid_cb[1], mid_cb[2]];
+    let site_p3d = build_synthetic_precomputed_3d(&site_hx3h, site_atoms, None);
+    let site_m = scan_and_partition_chain_motifs(
+        &site_hx3h,
+        ConstructCompartmentIntent::Cytosolic,
+        false,
+        0,
+        &[],
+        Some(&site_p3d),
+    );
+    assert!(
+        site_m
+            .cofactor_hints
+            .iter()
+            .any(|h| h.to_ascii_lowercase().contains("metal")),
+        "3-ligand H-x(3)-H + Glu within 4.5 A must emit cofactor hint: {:?}",
+        site_m.cofactor_hints
+    );
+}
+
+#[test]
+fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
+    // 8 exposed Cys on a 30-aa construct:
+    // - pos 2 (idx 1): conserved in MSA (Cys freq = 0.80) -> MUST NOT mutate
+    // - pos 5 (idx 4): hse_up = 9 (> 6) -> MUST NOT mutate
+    // - pos 8 (idx 7): in quaternary_interface_mask -> MUST NOT mutate
+    // - pos 11, 14, 17, 20, 23 (5 hyper-exposed unconserved Cys, hse_up = 1..=5, Cys freq = 0.05) -> cap at 4!
+    let mut seq = vec![Residue::A; 30];
+    let cys_positions_1b = [2u16, 5, 8, 11, 14, 17, 20, 23];
+    for &p in &cys_positions_1b {
+        seq[usize::from(p - 1)] = Residue::C;
+    }
+    let cid = ClusterId::new(1).expect("cid");
+    let columns: Vec<crate::reader::ColumnConservationStats> = seq
+        .iter()
+        .enumerate()
+        .map(|(idx, &r)| {
+            let mut counts = [1u32; Residue::COUNT]; // high entropy > 4 bits
+            if idx == 1 {
+                counts = [0u32; Residue::COUNT];
+                counts[Residue::C.as_usize()] = 16;
+                counts[Residue::S.as_usize()] = 4; // Cys freq = 0.80 >= 0.50
+            } else {
+                counts[Residue::C.as_usize()] = 1; // Cys freq = 1/20 = 0.05 < 0.50
+            }
+            let total: u32 = counts.iter().sum();
+            crate::reader::ColumnConservationStats::from_counts(
+                CentroidPos(u16::try_from(idx).unwrap_or(0)),
+                &counts,
+                total,
+                r,
+            )
+        })
+        .collect();
+    let clade = crate::reader::CladeConservationProfile {
+        cluster_id: cid,
+        matched_seq_count: 20,
+        total_cluster_seqs: 20,
+        neff: 18.0,
+        neff_per_sqrt_len: 3.0,
+        foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+        columns,
+    };
+    let aligned_cols: Vec<Option<CentroidPos>> = (0..seq.len())
+        .map(|i| Some(CentroidPos(u16::try_from(i).unwrap_or(0))))
+        .collect();
+    let mut iface_mask = vec![false; seq.len()];
+    iface_mask[7] = true; // pos 8 protected by quaternary interface
+    let exposed: Vec<pvault_3d::ExposedFreeCysDto> = [
+        (2u16, 2u8),
+        (5, 9),
+        (8, 1),
+        (11, 5),
+        (14, 2),
+        (17, 1),
+        (20, 4),
+        (23, 3),
+    ]
+    .into_iter()
+    .map(|(residue_1based, hse_up)| pvault_3d::ExposedFreeCysDto {
+        residue_1based,
+        hse_up,
+        coord_8a: 2,
+    })
+    .collect();
+    let surf = ChainSurfaceAuditDto {
+        exposed_free_cysteines: exposed,
+        ..ChainSurfaceAuditDto::default()
+    };
+    let crop = compute_soluble_core_crop(&seq);
+    let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
+        header: "TPS11_LIKE",
+        raw_residues: &seq,
+        soluble_core_crop: &crop,
+        surface_audit: Some(&surf),
+        construct_rescue: None,
+        clade_profile: Some(&clade),
+        aligned_query_cols: Some(&aligned_cols),
+        quaternary_interface_mask: &iface_mask,
+    });
+    let cys_var = panel
+        .iter()
+        .find(|v| v.variant_id == "cys_scrubbed")
+        .expect("cys_scrubbed variant");
+    assert_eq!(cys_var.mutation_count, 4);
+    assert_eq!(
+        cys_var.mutations_applied,
+        vec!["C14S", "C17S", "C20S", "C23S"],
+        "Expected top-4 lowest-HSE unconserved non-interface Cys (17:1, 14:2, 23:3, 20:4) sorted in sequence order"
+    );
+}
+
+#[test]
+fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() {
+    let mut fx = build_partial_domain_rescue_fixture();
+    for (off, aa) in [Residue::K, Residue::E, Residue::Q, Residue::K]
+        .into_iter()
+        .enumerate()
+    {
+        fx.partial_seq[12 + off] = aa;
+        fx.dag1[29 + 12 + off] = aa;
+        fx.full_hoisted.centroid_residues[29 + 12 + off] = aa;
+    }
+    let pi = std::f32::consts::PI;
+    let mut angles = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); fx.partial_seq.len()];
+    for ang in &mut angles[10..20] {
+        *ang = (1.1, 0.4, pi);
+    }
+    let loop_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&fx.partial_seq, &angles);
+    fx.partial_p3d = build_synthetic_precomputed_3d(
+        &fx.partial_seq,
+        loop_atoms,
+        pvault_core::types::ResidueSpan::from_raw(0, 393),
+    );
+    fx.partial_p3d.rep_residues.clone_from(&fx.dag1);
+    fx.partial_p3d.resolved_3d.structure_source = Some(pvault_core::types::StructureSource::WwPdb);
+    fx.partial_p3d.resolved_3d.mean_plddt = None;
+    fx.partial_p3d.resolved_3d.mean_b_factor = Some(22.5);
+    fx.partial_p3d.resolved_3d.resolution_angstroms = Some(1.85);
+    let len = fx.partial_seq.len();
+    let mut quality_q = vec![36u8; len];
+    for q in &mut quality_q[10..20] {
+        *q = 110;
+    }
+    fx.partial_p3d.resolved_3d.ensemble.state0.quality_q = quality_q;
+
+    let surf_cached = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&fx.partial_p3d),
+        &fx.dag1,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let z_vec = pvault_3d::compute_experimental_bfactor_z_scores(
+        &fx.partial_p3d.resolved_3d.ensemble.state0.quality_q,
+        len,
+    );
+    assert!(
+        z_vec.iter().any(|&z| z > 1.5),
+        "Experimental crystal loop must carry positive Carugo-Argos B'-factor z-score"
+    );
+    let orphan_audit = evaluate_standalone_3d_rescue_without_cluster(
+        &fx.dag1,
+        Some(&fx.partial_p3d),
+        &surf_cached,
+        &[],
+    );
+    assert!(!orphan_audit.serp_patches.is_empty());
+
+    let via_cached = VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
+        &fx.dag1,
+        &fx.full_clade,
+        &fx.full_hoisted,
+        &RescueEval3dContext {
+            precomputed_3d: Some(&fx.partial_p3d),
+            cached_active_hse: surf_cached.cached_active_hse.as_deref(),
+            projection: surf_cached.projection.as_ref(),
+            quaternary_interface_mask: None,
+            construct_topology_exclude_mask: Some(&surf_cached.construct_topo_mask),
+            atom_topology_exclude_mask: Some(&surf_cached.atom_topo_mask),
+            metal_coordinated_construct_positions: None,
+            intent: ConstructCompartmentIntent::Cytosolic,
+        },
+        (8, 8),
+    );
+    let via_uncached = VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
+        &fx.dag1,
+        &fx.full_clade,
+        &fx.full_hoisted,
+        &RescueEval3dContext {
+            precomputed_3d: Some(&fx.partial_p3d),
+            cached_active_hse: None,
+            projection: None,
+            quaternary_interface_mask: None,
+            construct_topology_exclude_mask: None,
+            atom_topology_exclude_mask: None,
+            metal_coordinated_construct_positions: None,
+            intent: ConstructCompartmentIntent::Cytosolic,
+        },
+        (8, 8),
+    );
+    assert_eq!(via_cached.serp_patches, via_uncached.serp_patches);
+    assert_eq!(
+        via_cached.pross_rescue_mutations,
+        via_uncached.pross_rescue_mutations
+    );
+}
+
+fn build_polymorphic_audit_test_service() -> (
+    tempfile::TempDir,
+    VaultService<LocalMmapStorage>,
+    Vec<String>,
+) {
+    use std::fmt::Write as _;
+
+    let base = b"ACDEFGHIKLMNPQRSTVWYACDE";
+    let alt_aas = *b"VLISTNQKREDF";
+    let mut seqs = Vec::with_capacity(16);
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID PolyAuditFam\n#=GF AC PF09999.1\n");
+    for row in 0..16usize {
+        let mut s = base.to_vec();
+        // Make columns 0..12 polymorphic across members while keeping >= 50% identity for Syncmer/SW homolog hits
+        for col in 0..12usize {
+            if (row + col) % 3 == 1 {
+                s[col] = alt_aas[(row + col) % alt_aas.len()];
+            }
+        }
+        let seq_str = String::from_utf8(s).expect("ascii aa");
+        let _ = writeln!(sto, "POLY_{row:02}/1-24 {seq_str}");
+        seqs.push(seq_str);
+    }
+    sto.push_str("//\n");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("ingest polymorphic stockholm");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("poly_audit.pvault");
+    writer.finish(&vault_path).expect("finish vault");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open mmap"))
+            .expect("open reader"),
+    );
+    (tmp, VaultService::new(reader), seqs)
+}
+
+#[test]
+fn audit_construct_explicit_invalid_input_does_not_substitute_centroid_while_empty_does() {
+    let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
+
+    for invalid_raw in ["12345", "---"] {
+        let mut q_invalid = ConstructAuditQuery::new(invalid_raw);
+        q_invalid.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+        let rep = svc
+            .audit_construct(&q_invalid)
+            .expect("invalid sequence without batch/dms returns structured error report");
+        assert_eq!(rep.status, ConstructPreFlightStatus::Error);
+        assert!(
+            rep.chains.is_empty(),
+            "must not substitute cluster centroid for {invalid_raw:?}"
+        );
+        assert!(rep.diagnostics.iter().any(|d| d.code == "EMPTY_SEQUENCE"));
+
+        let mut q_invalid_dms = ConstructAuditQuery::new(invalid_raw);
+        q_invalid_dms.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+        q_invalid_dms.dms_span_1idx = Some([1, 4]);
+        assert!(
+            svc.audit_construct(&q_invalid_dms).is_err(),
+            "non-empty invalid input with dms_span_1idx must fail closed"
+        );
+    }
+
+    let mut q_empty = ConstructAuditQuery::new("   ");
+    q_empty.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    let centroid_rep = svc
+        .audit_construct(&q_empty)
+        .expect("empty sequence with explicit cluster_selector audits cluster centroid");
+    assert_eq!(centroid_rep.chains.len(), 1);
+    assert_eq!(centroid_rep.chains[0].header, "cluster_0_centroid");
+    assert_eq!(centroid_rep.chains[0].seq_len, seqs[0].len());
+}
+
+#[test]
+fn audit_construct_propagates_max_active_cols_into_hoisted_epistasis() {
+    let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
+
+    let mut q_small = ConstructAuditQuery::new(&seqs[0]);
+    q_small.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    q_small.include_epistasis = true;
+    q_small.max_active_cols = 4;
+    let rep_small = svc
+        .audit_construct(&q_small)
+        .expect("audit max_active_cols=4");
+    let ep_small = rep_small.epistasis.expect("epistasis present");
+    assert_eq!(ep_small.active_columns, 4);
+
+    let mut q_large = ConstructAuditQuery::new(&seqs[0]);
+    q_large.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    q_large.include_epistasis = true;
+    q_large.max_active_cols = 10;
+    let rep_large = svc
+        .audit_construct(&q_large)
+        .expect("audit max_active_cols=10");
+    let ep_large = rep_large.epistasis.expect("epistasis present");
+    assert_eq!(ep_large.active_columns, 10);
+    assert!(ep_large.active_columns > ep_small.active_columns);
+}
+
+#[test]
+fn audit_construct_decouples_dms_top_k_from_epistasis_top_k() {
+    let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
+
+    let mut q = ConstructAuditQuery::new(&seqs[0]);
+    q.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    q.include_epistasis = true;
+    q.top_k = 3;
+    q.dms_top_k = Some(45);
+    q.dms_span_1idx = Some([1, 5]);
+
+    let rep = svc
+        .audit_construct(&q)
+        .expect("audit with decoupled dms_top_k");
+    let ep = rep.epistasis.expect("epistasis report");
+    assert!(ep.top_couplings.len() <= 3);
+    let dms = rep.dms_window.expect("dms window report");
+    assert_eq!(dms.top_single_mutants.len(), 45);
+    assert!(dms.top_single_mutants.len() > ep.top_couplings.len());
+}
+
+#[test]
+fn audit_construct_fails_closed_on_missing_or_empty_clade_and_discovers_batch_seed_cluster() {
+    let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
+
+    // 1. Malformed batch / DMS bounds fail closed before any early return
+    let empty_batch: &[String] = &[];
+    let mut q_empty_batch = ConstructAuditQuery::new("");
+    q_empty_batch.batch_construct_seqs = Some(empty_batch);
+    assert!(svc.audit_construct(&q_empty_batch).is_err());
+
+    let mut q_bad_dms = ConstructAuditQuery::new("");
+    q_bad_dms.dms_span_1idx = Some([0, 4]);
+    assert!(svc.audit_construct(&q_bad_dms).is_err());
+
+    let mut q_wide_dms = ConstructAuditQuery::new("");
+    q_wide_dms.dms_span_1idx = Some([1, 66]);
+    assert!(svc.audit_construct(&q_wide_dms).is_err());
+
+    // 2. Empty sequence + no cluster + DMS fails closed
+    let mut q_orphan_dms = ConstructAuditQuery::new("");
+    q_orphan_dms.dms_span_1idx = Some([1, 4]);
+    assert!(svc.audit_construct(&q_orphan_dms).is_err());
+
+    // 3. Unmatched orphan construct + batch fails closed
+    let orphan_seq = "WWWWWWWWWWWWWWWWWWWWWWWW";
+    let orphan_batch = [orphan_seq.to_owned()];
+    let mut q_orphan_batch = ConstructAuditQuery::new(orphan_seq);
+    q_orphan_batch.batch_construct_seqs = Some(&orphan_batch);
+    assert!(svc.audit_construct(&q_orphan_batch).is_err());
+
+    // 4. Explicit cluster + empty WHERE bitmap + DMS fails closed
+    let empty_bm = RoaringBitmap::new();
+    let mut q_empty_clade = ConstructAuditQuery::new(&seqs[0]);
+    q_empty_clade.cluster_selector = Some(ClusterSelector::ById(ClusterId::ZERO));
+    q_empty_clade.candidate_seqs = Some(&empty_bm);
+    q_empty_clade.dms_span_1idx = Some([1, 4]);
+    assert!(svc.audit_construct(&q_empty_clade).is_err());
+
+    // 5. Empty fasta_or_seq + no explicit cluster + homologous batch_construct_seqs[0] auto-discovers cluster 0!
+    let batch_candidates = [
+        format!(">cand_wt\n{}", seqs[0]),
+        format!(">cand_var\n{}", seqs[1]),
+    ];
+    let mut q_batch_only = ConstructAuditQuery::new("");
+    q_batch_only.batch_construct_seqs = Some(&batch_candidates);
+    let batch_rep = svc
+        .audit_construct(&q_batch_only)
+        .expect("batch_construct_seqs[0] auto-discovers cluster 0");
+    assert_eq!(batch_rep.chains.len(), 1);
+    assert_eq!(batch_rep.chains[0].cluster_id, Some(0));
+    let lb = batch_rep
+        .batch_leaderboard
+        .expect("batch leaderboard present");
+    assert_eq!(lb.len(), 2);
+}

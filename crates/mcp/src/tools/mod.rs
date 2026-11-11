@@ -5,6 +5,7 @@
 //! co-evolutionary epistasis, and phylogenetic subclade slicing to [`VaultService<S>`] while keeping
 //! stateful `ResultSetStore` handle registration in the MCP session layer.
 
+mod construct_wire;
 mod formatting;
 mod msa_construct;
 mod search_lookup;
@@ -593,6 +594,8 @@ mod tests {
                 "cluster_id",
                 "family_name",
                 "construct_seq",
+                "fasta_query",
+                "pairing_strategy",
                 "construct_seqs",
                 "scan_mutagenesis_span",
                 "output_path",
@@ -789,16 +792,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyhow::Result<()> {
-        use crate::McpServer;
-        use crate::compaction::fit_tool_call_response;
+    fn build_rm43_mcp_test_server() -> anyhow::Result<(
+        tempfile::TempDir,
+        crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+    )> {
         use pvault_core::types::TopologyMode;
         use pvault_storage::backend::LocalMmapStorage;
         use pvault_storage::reader::VaultReader;
         use pvault_storage::writer::VaultWriter;
         use pvault_test_utils::parse_stockholm_stream;
-        use serde_json::json;
         use std::fmt::Write as _;
         use std::io::Cursor;
 
@@ -818,9 +820,16 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let vault_path = tmp.path().join("mcp_rm43.pvault");
         writer.finish(&vault_path)?;
-
         let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
-        let mcp = McpServer::new(reader);
+        Ok((tmp, crate::McpServer::new(reader)))
+    }
+
+    #[test]
+    fn test_rm43_evaluate_construct_batch_and_dms_mcp_inv_5_1_frame_budget() -> anyhow::Result<()> {
+        use crate::compaction::fit_tool_call_response;
+        use serde_json::json;
+
+        let (tmp, mcp) = build_rm43_mcp_test_server()?;
         let export_file = tmp.path().join("full_landscape.json");
         let batch_128: Vec<String> = (0..128)
             .map(|i| {
@@ -832,6 +841,7 @@ mod tests {
             })
             .collect();
 
+        let uuid_id = json!("550e8400-e29b-41d4-a716-446655440000");
         let args = json!({
             "cluster_id": 0,
             "construct_seq": "MWDEFGHIKLMNPQRSTVWY",
@@ -839,18 +849,20 @@ mod tests {
             "scan_mutagenesis_span": [1, 20],
             "include_epistasis": true,
             "include_rescue": true,
+            "top_k": 4,
             "output_path": export_file.to_string_lossy(),
         });
 
-        let payload = mcp.tool_evaluate_construct(&args)?;
+        let payload = mcp.tool_evaluate_construct_for_id(&args, &uuid_id)?;
         assert_eq!(payload["batch_evaluated_count"].as_u64(), Some(128));
         assert!(payload["batch_leaderboard"].as_array().is_some());
         assert_eq!(
-            payload["construct_rescue"]["n_degron_audit"]["first_residue"].as_str(),
+            payload["chains"][0]["construct_rescue"]["n_degron_audit"]["first_residue"].as_str(),
             Some("M")
         );
         assert_eq!(
-            payload["construct_rescue"]["n_degron_audit"]["penultimate_residue"].as_str(),
+            payload["chains"][0]["construct_rescue"]["n_degron_audit"]["penultimate_residue"]
+                .as_str(),
             Some("W")
         );
         assert!(payload["dms_window"]["top_single_mutants"].is_array());
@@ -871,10 +883,22 @@ mod tests {
                 .map(Vec::len),
             Some(20 * 19),
         );
+        assert!(
+            exported_val["epistasis"]["top_couplings"]
+                .as_array()
+                .is_some_and(|arr| arr.len() <= 4),
+            "top_k=4 must remain decoupled from full DMS export"
+        );
 
-        let rpc_frame = fit_tool_call_response(json!(1), payload)?;
+        let rpc_frame = fit_tool_call_response(uuid_id, payload)?;
         assert!(rpc_frame.len() < MAX_MCP_RESPONSE_BYTES);
         let rpc_parsed: serde_json::Value = serde_json::from_str(&rpc_frame)?;
+        assert!(
+            rpc_parsed["result"]["structuredContent"]["truncated"]
+                .as_bool()
+                .is_none(),
+            "must never fall through to Stage C sentinel"
+        );
         let inner_text = rpc_parsed["result"]["content"][0]["text"]
             .as_str()
             .expect("inner content text");
@@ -940,13 +964,18 @@ mod tests {
                 "include_rescue": true,
             }))?;
             if intent == "cytosolic" || intent == "secreted" {
+                let expected_tm_code = if intent == "cytosolic" {
+                    "TM_IN_CYTOSOLIC"
+                } else {
+                    "TM_ANCHOR_IN_SECRETED"
+                };
                 let diags = payload["diagnostics"]
                     .as_array()
                     .expect("diagnostics array");
                 let tm_diag = diags
                     .iter()
-                    .find(|d| d["code"].as_str() == Some("TM_HELIX_SOLUBLE_MISMATCH"))
-                    .expect("TM_HELIX_SOLUBLE_MISMATCH present");
+                    .find(|d| d["code"].as_str() == Some(expected_tm_code))
+                    .expect("expected canonical TM diagnostic code");
                 let span = tm_diag["span_1based"]
                     .as_array()
                     .expect("TM offending span");
@@ -956,7 +985,7 @@ mod tests {
                     s0 >= 130 && s1 <= 170 && s0 <= s1,
                     "TM_HELIX_SOLUBLE_MISMATCH span_1based must identify offending TM helix, got [{s0}, {s1}]"
                 );
-                let crop_end = payload["soluble_core_crop"]["recommended_end_pos"]
+                let crop_end = payload["chains"][0]["soluble_core_crop"]["recommended_end_pos"]
                     .as_u64()
                     .expect("recommended_end_pos");
                 assert!(
@@ -968,7 +997,7 @@ mod tests {
                     Some(
                         format!(
                             "{}:{crop_end}",
-                            payload["soluble_core_crop"]["recommended_start_pos"]
+                            payload["chains"][0]["soluble_core_crop"]["recommended_start_pos"]
                                 .as_u64()
                                 .expect("recommended_start_pos")
                         )
@@ -987,7 +1016,7 @@ mod tests {
                 let exported: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&out_path)?)?;
                 assert_eq!(
-                    exported["cleavage_profile"]["mature_start_1based"].as_u64(),
+                    exported["chains"][0]["cleavage_profile"]["mature_start_1based"].as_u64(),
                     Some(30)
                 );
                 let stage_a_frame = fit_tool_call_response(json!(2), stage_a)?;
@@ -996,6 +1025,160 @@ mod tests {
             let rpc_frame = fit_tool_call_response(json!(1), payload)?;
             assert!(rpc_frame.len() < MAX_MCP_RESPONSE_BYTES);
         }
+        Ok(())
+    }
+
+    fn build_two_family_mcp_test_server() -> anyhow::Result<(
+        tempfile::TempDir,
+        crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+    )> {
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::fmt::Write as _;
+        use std::io::Cursor;
+
+        let mut sto = String::from(
+            "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GF AC PF91001.1\nA00 MKVLWALLVTFLAGACDEFGHIKL\n",
+        );
+        for i in 1..10 {
+            let _ = writeln!(sto, "A{i:02} MKVLWALLVTFLAGACDEFGHIKM");
+        }
+        sto.push_str(
+            "//\n# STOCKHOLM 1.0\n#=GF ID FamB\n#=GF AC PF91002.1\nB00 RRRKKKEEEQQQNNNDDDAAAVVV\n",
+        );
+        for i in 1..10 {
+            let _ = writeln!(sto, "B{i:02} RRRKKKEEEQQQNNNDDDAAAVVL");
+        }
+        sto.push_str("//\n");
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("mcp_multimer8.pvault");
+        writer.finish(&vault_path)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        Ok((tmp, crate::McpServer::new(reader)))
+    }
+
+    #[test]
+    fn test_evaluate_construct_eight_chain_multimer_inv_5_1() -> anyhow::Result<()> {
+        use crate::protocol::JsonRpcRequest;
+        use serde_json::json;
+        use std::fmt::Write as _;
+
+        let (tmp, mut mcp) = build_two_family_mcp_test_server()?;
+        let mut fasta_8 = String::new();
+        for idx in 0..8 {
+            let seq = if idx % 2 == 0 {
+                "MKVLWALLVTFLAGACDEFGHIKL"
+            } else {
+                "WWWWYYYYWWWWYYYYWWWWYYYY"
+            };
+            let _ = writeln!(fasta_8, ">subunit_{idx}_heteromer_chain\n{seq}");
+        }
+        let multimer_out = tmp.path().join("multimer_8chain_full.json");
+        let multimer_rpc = mcp.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_owned(),
+            id: json!("888e8400-e29b-41d4-a716-446655449999"),
+            method: "tools/call".to_owned(),
+            params: json!({
+                "name": "pvault_evaluate_construct",
+                "arguments": {
+                    "fasta_query": fasta_8,
+                    "pairing_strategy": "operon",
+                    "include_rescue": true,
+                    "include_epistasis": true,
+                    "output_path": multimer_out.to_string_lossy(),
+                }
+            }),
+        })?;
+        assert!(
+            multimer_rpc.len() < MAX_MCP_RESPONSE_BYTES,
+            "8-chain multimer JSON-RPC frame ({}) must be strictly < {MAX_MCP_RESPONSE_BYTES}",
+            multimer_rpc.len()
+        );
+        let rpc_val: serde_json::Value = serde_json::from_str(&multimer_rpc)?;
+        assert!(
+            rpc_val["result"]["structuredContent"]["truncated"]
+                .as_bool()
+                .is_none(),
+            "8-chain multimer must never fall through to Stage C truncated sentinel"
+        );
+        let inline_json: serde_json::Value = serde_json::from_str(
+            rpc_val["result"]["content"][0]["text"]
+                .as_str()
+                .expect("content[0].text"),
+        )?;
+        assert_eq!(inline_json["chain_count"].as_u64(), Some(8));
+        assert_eq!(inline_json["preview_truncated"].as_bool(), Some(true));
+        let full_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&multimer_out)?)?;
+        assert_eq!(full_disk["chains"].as_array().map(Vec::len), Some(8));
+        Ok(())
+    }
+
+    #[test]
+    fn test_evaluate_construct_de_novo_and_where_handle_parity() -> anyhow::Result<()> {
+        use serde_json::json;
+
+        let (_tmp, mut mcp) = build_two_family_mcp_test_server()?;
+        let denovo_val = mcp.call_tool(
+            "pvault_evaluate_construct",
+            &json!({ "construct_seq": "WWWWYYYYWWWWYYYYWWWWYYYY" }),
+        )?;
+        assert!(denovo_val.get("cluster_id").is_none());
+        assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
+        assert!(
+            denovo_val["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .iter()
+                .any(|d| d["code"].as_str() == Some("CLADE_CONSERVATION_SKIPPED"))
+        );
+
+        let h_fam_a = mcp.call_tool(
+            "pvault_filter_metadata",
+            &json!({ "where": "family = 'PF91001'" }),
+        )?;
+        let hid_a = h_fam_a["handle_id"].as_str().expect("handle_id");
+        let ep_val = mcp.call_tool(
+            "pvault_evaluate_construct",
+            &json!({
+                "where": format!("@{hid_a}"),
+                "include_epistasis": true,
+                "max_active_cols": 4,
+            }),
+        )?;
+        assert_eq!(ep_val["cluster_id"].as_u64(), Some(0));
+        assert!(
+            ep_val["epistasis"]["active_columns"]
+                .as_u64()
+                .is_some_and(|c| c <= 4)
+        );
+
+        let h_all = mcp.call_tool("pvault_filter_metadata", &json!({}))?;
+        let hid_all = h_all["handle_id"].as_str().expect("handle_id all");
+        let multi_err = mcp
+            .call_tool(
+                "pvault_evaluate_construct",
+                &json!({
+                    "where": format!("@{hid_all}"),
+                    "include_epistasis": true,
+                }),
+            )
+            .expect_err("multi-cluster WHERE without cluster_id must fail closed");
+        assert!(multi_err.to_string().contains("multiple clusters"));
+
+        let bad_err = mcp
+            .call_tool(
+                "pvault_evaluate_construct",
+                &json!({ "cluster_id": 0, "construct_seq": "12345---" }),
+            )
+            .expect_err("invalid non-AA construct_seq must fail closed");
+        assert!(bad_err.to_string().contains("canonical amino acid"));
+
         Ok(())
     }
 }

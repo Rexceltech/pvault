@@ -1,0 +1,463 @@
+//! Unified Pre-Flight Construct Audit & Wet-Lab Developability Engine
+//! (`pvault_query::service::audit`).
+//!
+//! Consolidates 1D biophysical profiling, pre-/post-cleavage mature tag stripping, N-degron
+//! half-life stability, pH 7.4 isoelectric buffer crash detection, coil/3D-gated chemical
+//! degradation motifs, terminal boundary cap checks, 3D surface (`HSE-up` / `SAP-8Å` / `Cys`
+//! redox) auditing, `PROSS`/`SERp` rescue, multimer species/operon pairing, and PDB novelty
+//! into a single fast pre-flight pass (`INV-AUDIT-NO-A3M-1`, `INV-AUDIT-DEVELOPABILITY-2`,
+//! `INV-AUDIT-PARITY-3`).
+
+mod chain_eval;
+mod diagnostics;
+mod dto;
+mod fasta_input;
+mod linkers_orthologs;
+mod multimer_novelty;
+mod projection;
+mod surface_and_rescue;
+mod variants;
+
+#[cfg(test)]
+mod tests;
+
+pub use dto::{
+    ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
+    ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
+    ConstructDiagnosticItemDto, ConstructNoveltyStatus, DEFAULT_MAX_ACTIVE_COLS,
+    DiagnosticActionKind, OrthologBackupDto, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+};
+pub use fasta_input::{TolerantParsedChains, parse_audit_chains_tolerant};
+pub use surface_and_rescue::{
+    Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,
+};
+pub use variants::{
+    VariantSynthesisContext, synthesize_variant_panel_from_components,
+    synthesize_variant_panel_with_context,
+};
+
+use super::VaultService;
+use super::colabfold::{ChainClusterHitCsr, boost_shared_quaternary_template_hits};
+use crate::colabfold::{
+    MAX_COLABFOLD_QUERY_RESIDUES, MultimerChainTaxInput, MultimerPairingSummary, ParsedFastaChain,
+    SynthesizedMsaBundle, SynthesizedPairedMsa, count_paired_species_and_operons_from_hits,
+};
+use crate::reader::{
+    HoistedClusterEpistasisTable, MAX_CONSTRUCT_BATCH_SIZE, MAX_DMS_WINDOW_COLS, VaultSearchExt,
+    parse_labeled_construct_sequence,
+};
+use chain_eval::SingleChainAuditInput;
+use diagnostics::append_novelty_diagnostics;
+use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
+use pvault_core::biophysics::ConstructPreFlightStatus;
+use pvault_core::search::HomologSearchPassMode;
+use pvault_core::types::{ClusterId, Residue};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::P3dStructuralSearchHitDto;
+use roaring::RoaringBitmap;
+
+#[derive(Copy, Clone)]
+pub(super) struct AuditCoreInput<'a> {
+    pub(super) parsed_chains: &'a [ParsedFastaChain],
+    pub(super) primary_clusters: &'a ChainClusterHitCsr,
+    pub(super) primary_bundles: &'a [SynthesizedMsaBundle],
+    pub(super) per_chain_hits: &'a [Vec<P3dStructuralSearchHitDto>],
+    pub(super) paired_msa: Option<&'a SynthesizedPairedMsa>,
+    pub(super) precomputed_paired_counts: Option<MultimerPairingSummary>,
+    pub(super) query: &'a ConstructAuditQuery<'a>,
+    pub(super) explicit_cid: Option<ClusterId>,
+}
+
+fn validate_batch_and_dms_request(
+    query: &ConstructAuditQuery<'_>,
+) -> anyhow::Result<Option<Vec<Residue>>> {
+    let mut first_batch_seed: Option<Vec<Residue>> = None;
+    if let Some(seqs) = query.batch_construct_seqs {
+        if seqs.is_empty() {
+            anyhow::bail!("construct_seqs cannot be empty");
+        }
+        if seqs.len() > MAX_CONSTRUCT_BATCH_SIZE {
+            anyhow::bail!(
+                "construct_seqs batch size {} exceeds maximum allowed ({MAX_CONSTRUCT_BATCH_SIZE})",
+                seqs.len()
+            );
+        }
+        for (idx, raw) in seqs.iter().enumerate() {
+            let (_, res) = parse_labeled_construct_sequence(raw.as_ref(), idx)?;
+            if idx == 0 {
+                first_batch_seed = Some(res);
+            }
+        }
+    }
+    if let Some([col_start, col_end]) = query.dms_span_1idx {
+        if col_start == 0 {
+            anyhow::bail!("scan_mutagenesis_span start column must be >= 1 (1-indexed)");
+        }
+        if col_end < col_start {
+            anyhow::bail!(
+                "scan_mutagenesis_span end column ({col_end}) must be >= start column ({col_start})"
+            );
+        }
+        let width = col_end - col_start + 1;
+        if width > MAX_DMS_WINDOW_COLS {
+            anyhow::bail!(
+                "scan_mutagenesis_span width {width} exceeds maximum allowed ({MAX_DMS_WINDOW_COLS} columns)"
+            );
+        }
+    }
+    Ok(first_batch_seed)
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
+    /// synthesizing `.a3m` member strings, environmental MSA expansions, `.cif` coordinates, or `.tar.gz` archives.
+    pub fn audit_construct(
+        &self,
+        query: &ConstructAuditQuery<'_>,
+    ) -> anyhow::Result<ConstructAuditReportDto> {
+        let first_batch_seed = validate_batch_and_dms_request(query)?;
+        let raw_is_empty = query.fasta_or_seq.trim().is_empty();
+        let mut parsed = parse_audit_chains_tolerant(query.fasta_or_seq);
+        let mut explicit_cid = match query.cluster_selector {
+            Some(sel) => Some(self.reader.resolve_cluster(sel)?),
+            None => None,
+        };
+
+        if let Some(empty_report) = self.seed_or_bail_on_empty_chains(
+            query,
+            raw_is_empty,
+            first_batch_seed.as_deref(),
+            &mut explicit_cid,
+            &mut parsed,
+        )? {
+            return Ok(empty_report);
+        }
+        if parsed.chains.len() >= 2
+            && (query.batch_construct_seqs.is_some() || query.dms_span_1idx.is_some())
+        {
+            anyhow::bail!(
+                "Batch construct ranking and windowed DMS scanning require a single-chain target (got {} chains)",
+                parsed.chains.len()
+            );
+        }
+
+        let primary_clusters = self.search_audit_chain_clusters(
+            &parsed.chains,
+            explicit_cid,
+            query.pass_mode,
+            query.candidate_seqs,
+        )?;
+        let per_chain_hits = self.collect_audit_p3d_novelty_hits(&parsed.chains, &primary_clusters);
+        let paired_counts = self.compute_audit_multimer_paired_counts(
+            &parsed.chains,
+            &primary_clusters,
+            query.pairing_strategy,
+        );
+
+        let mut report = self.build_construct_audit_report_core(AuditCoreInput {
+            parsed_chains: &parsed.chains,
+            primary_clusters: &primary_clusters,
+            primary_bundles: &[],
+            per_chain_hits: &per_chain_hits,
+            paired_msa: None,
+            precomputed_paired_counts: paired_counts,
+            query,
+            explicit_cid,
+        })?;
+        if !parsed.diagnostics.is_empty() {
+            report.diagnostics.extend(parsed.diagnostics);
+            recompute_report_counts_and_sort(&mut report);
+        }
+        Ok(report)
+    }
+
+    fn seed_or_bail_on_empty_chains(
+        &self,
+        query: &ConstructAuditQuery<'_>,
+        raw_is_empty: bool,
+        first_batch_seed: Option<&[Residue]>,
+        explicit_cid: &mut Option<ClusterId>,
+        parsed: &mut TolerantParsedChains,
+    ) -> anyhow::Result<Option<ConstructAuditReportDto>> {
+        if !parsed.chains.is_empty() {
+            return Ok(None);
+        }
+        let has_suite_req = query.batch_construct_seqs.is_some() || query.dms_span_1idx.is_some();
+        if !raw_is_empty {
+            if has_suite_req {
+                anyhow::bail!(
+                    "construct_seq/fasta_query must contain at least one canonical amino acid"
+                );
+            }
+            return Ok(Some(finalize_empty_audit_report(
+                query.intent,
+                std::mem::take(&mut parsed.diagnostics),
+            )));
+        }
+
+        if explicit_cid.is_none()
+            && let Some(seed_res) = first_batch_seed
+        {
+            let hits = self.reader.search_audit_homologous_clusters(
+                seed_res,
+                None,
+                query.pass_mode,
+                query.candidate_seqs,
+            );
+            let Some(top) = hits.first() else {
+                anyhow::bail!(
+                    "No homologous cluster found for batch construct_seqs[0] in the active vault/filter"
+                );
+            };
+            *explicit_cid = Some(top.cluster_id);
+        }
+
+        if let Some(cid) = *explicit_cid {
+            let profile = self.reader.unpack_centroid_profile(cid)?;
+            if !profile.residues.is_empty() {
+                parsed.diagnostics.clear();
+                let centroid_hdr = format!("cluster_{}_centroid", cid.get());
+                parsed.chains.push(ParsedFastaChain {
+                    chain_id: 0,
+                    header: centroid_hdr.clone(),
+                    raw_header: centroid_hdr,
+                    residues: profile.residues,
+                });
+                return Ok(None);
+            }
+        }
+
+        if has_suite_req {
+            anyhow::bail!(
+                "scan_mutagenesis_span / construct_seqs requires a resolved cluster_id/family or homologous construct sequence"
+            );
+        }
+        Ok(Some(finalize_empty_audit_report(
+            query.intent,
+            std::mem::take(&mut parsed.diagnostics),
+        )))
+    }
+
+    fn collect_audit_p3d_novelty_hits(
+        &self,
+        chains: &[ParsedFastaChain],
+        primary_clusters: &ChainClusterHitCsr,
+    ) -> Vec<Vec<P3dStructuralSearchHitDto>> {
+        let Some(ref p3d) = self.structure_vault else {
+            return Vec::new();
+        };
+        let is_multimer = chains.len() >= 2;
+        let mut per_chain_hits = Vec::with_capacity(chains.len());
+        for (idx, chain) in chains.iter().enumerate() {
+            let q_id = chain
+                .header
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("query");
+            per_chain_hits.push(self.resolve_audit_p3d_novelty_hits(
+                p3d,
+                q_id,
+                &chain.residues,
+                primary_clusters.hits_for_chain(idx),
+                is_multimer,
+            ));
+        }
+        if is_multimer {
+            boost_shared_quaternary_template_hits(&mut per_chain_hits);
+        }
+        per_chain_hits
+    }
+
+    fn compute_audit_multimer_paired_counts(
+        &self,
+        chains: &[ParsedFastaChain],
+        primary_clusters: &ChainClusterHitCsr,
+        pairing_strategy: crate::colabfold::ParalogPairingStrategy,
+    ) -> Option<MultimerPairingSummary> {
+        if chains.len() < 2 {
+            return None;
+        }
+        let tax_inputs: Vec<MultimerChainTaxInput<'_>> = chains
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| MultimerChainTaxInput {
+                header: if c.raw_header.is_empty() {
+                    &c.header
+                } else {
+                    &c.raw_header
+                },
+                query_len: u16::try_from(c.residues.len()).unwrap_or(u16::MAX),
+                hits: primary_clusters.hits_for_chain(idx),
+            })
+            .collect();
+        Some(count_paired_species_and_operons_from_hits(
+            &self.reader,
+            &tax_inputs,
+            pairing_strategy,
+        ))
+    }
+
+    fn search_audit_chain_clusters(
+        &self,
+        parsed_chains: &[ParsedFastaChain],
+        explicit_cid: Option<ClusterId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<ChainClusterHitCsr> {
+        let mut clusters = ChainClusterHitCsr::with_chain_capacity(parsed_chains.len());
+        let is_monomer = parsed_chains.len() == 1;
+        for (idx, chain) in parsed_chains.iter().enumerate() {
+            if chain.residues.is_empty() {
+                anyhow::bail!("Query sequence cannot be empty");
+            }
+            if chain.residues.len() > MAX_COLABFOLD_QUERY_RESIDUES {
+                anyhow::bail!(
+                    "Query length ({}) exceeds maximum ({MAX_COLABFOLD_QUERY_RESIDUES})",
+                    chain.residues.len()
+                );
+            }
+            let mut header_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
+            if header_cid.is_none()
+                && let Some(q_id) = chain.header.split_whitespace().next()
+                && !q_id.is_empty()
+                && let Some(sid) = self.reader.metadata().lookup_accession(q_id)
+            {
+                header_cid = self.reader.index_view().cluster_id_for_seq(sid);
+            }
+            let search_forced_cid = if is_monomer { header_cid } else { None };
+            let mut matched = self.reader.search_audit_homologous_clusters(
+                &chain.residues,
+                search_forced_cid,
+                pass_mode,
+                candidate_seqs,
+            );
+            if !is_monomer && let Some(h_cid) = header_cid {
+                if let Some(pos) = matched.iter().position(|h| h.cluster_id == h_cid) {
+                    if pos > 0 {
+                        let exact_hit = matched.remove(pos);
+                        matched.insert(0, exact_hit);
+                    }
+                } else if let Some(exact_hit) = self
+                    .reader
+                    .search_audit_homologous_clusters(
+                        &chain.residues,
+                        Some(h_cid),
+                        pass_mode,
+                        candidate_seqs,
+                    )
+                    .into_iter()
+                    .next()
+                {
+                    matched.insert(0, exact_hit);
+                }
+            }
+            matched.truncate(512);
+            clusters.push_chain_hits(matched);
+        }
+        Ok(clusters)
+    }
+
+    pub(super) fn build_construct_audit_report_core(
+        &self,
+        input: AuditCoreInput<'_>,
+    ) -> anyhow::Result<ConstructAuditReportDto> {
+        let mut diagnostics = Vec::new();
+        let mut chains = Vec::with_capacity(input.parsed_chains.len());
+        let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
+        let mut epistasis_gating_mode = None;
+        let mut epistasis = None;
+
+        let chain_spines = self.precompute_chain_spines(
+            input.parsed_chains,
+            input.primary_clusters,
+            input.explicit_cid,
+        );
+
+        for ((idx, chain), spine) in input
+            .parsed_chains
+            .iter()
+            .enumerate()
+            .zip(chain_spines.iter())
+        {
+            let forced_cid = (idx == 0).then_some(input.explicit_cid).flatten();
+            let chain_input = SingleChainAuditInput {
+                idx,
+                chain,
+                cluster_hits: input.primary_clusters.hits_for_chain(idx),
+                bundle_opt: input.primary_bundles.get(idx),
+                query: input.query,
+                forced_cid,
+                spine,
+            };
+            let (chain_dto, chain_diags, hoisted_opt) =
+                self.evaluate_single_chain_audit(&chain_input);
+            if idx == 0
+                && let Some((gating, ep_rep, h_table)) = hoisted_opt
+            {
+                epistasis_gating_mode = Some(gating);
+                if input.query.include_epistasis {
+                    epistasis = Some(ep_rep);
+                }
+                primary_hoisted = Some(h_table);
+            }
+            diagnostics.extend(chain_diags);
+            chains.push(chain_dto);
+        }
+
+        let pairing_eval = self.evaluate_complex_pairing_and_compartments(
+            &chains,
+            input.paired_msa,
+            input.precomputed_paired_counts,
+            &mut diagnostics,
+        );
+        let any_verified_3d_cofactor = chain_spines.iter().any(|sp| {
+            sp.pre_resolved_3d
+                .as_ref()
+                .is_some_and(|c| !c.resolved_3d.bound_cofactors.is_empty())
+        }) || chains.iter().any(|c| {
+            c.surface_audit
+                .as_ref()
+                .is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
+        });
+        let cofactor_summary =
+            Self::collect_complex_cofactors(&chains, any_verified_3d_cofactor, &mut diagnostics);
+        let novelty_eval =
+            Self::evaluate_stage5_pdb_novelty(input.parsed_chains.len(), input.per_chain_hits);
+        append_novelty_diagnostics(
+            novelty_eval.novelty_status,
+            &novelty_eval.novelty_note,
+            &novelty_eval.shared_pdb_assemblies,
+            &mut diagnostics,
+        );
+
+        let (batch_leaderboard, dms_window) = Self::evaluate_optional_batch_and_dms(
+            input.parsed_chains.first().map(|c| c.residues.as_slice()),
+            primary_hoisted.as_ref(),
+            input.query,
+        )?;
+
+        let mut report = ConstructAuditReportDto {
+            status: ConstructPreFlightStatus::Pass,
+            error_count: 0,
+            warning_count: 0,
+            skipped_count: 0,
+            pass_count: 0,
+            intent: input.query.intent,
+            novelty_status: novelty_eval.novelty_status,
+            paired_species_count: pairing_eval.paired_species_count,
+            operon_pair_count: pairing_eval.operon_pair_count,
+            compartment_conflict: pairing_eval.compartment_conflict,
+            compartment_summary: pairing_eval.compartment_summary,
+            cofactor_summary,
+            shared_pdb_assemblies: novelty_eval.shared_pdb_assemblies,
+            diagnostics,
+            chains,
+            epistasis_gating_mode,
+            epistasis,
+            batch_leaderboard,
+            dms_window,
+        };
+        recompute_report_counts_and_sort(&mut report);
+        Ok(report)
+    }
+}

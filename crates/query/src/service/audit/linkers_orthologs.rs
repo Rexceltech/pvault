@@ -1,0 +1,420 @@
+//! Vault Header Annotation, `.pdom` Inter-Domain Linker, Clade $N_{\text{eff}}$, & Soluble Backup Ortholog Resolution
+//! (`pvault_query::service::audit::linkers_orthologs`).
+
+use super::super::VaultService;
+use super::super::colabfold::extract_bracket_tag;
+use super::super::discovery::PrecomputedCluster3d;
+use super::dto::OrthologBackupDto;
+use crate::colabfold::{MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle};
+use crate::reader::VaultConservationExt;
+use crate::reader::search::TransitiveClusterHit;
+use pvault_core::biophysics::{
+    BiophysicsSummaryDto, InterDomainLinkerAuditDto, audit_inter_domain_linkers,
+};
+use pvault_core::types::{ClusterId, EcNumber, Residue, SeqId, SubcellularLocation};
+use pvault_storage::backend::VaultStorage;
+use roaring::RoaringBitmap;
+
+pub(super) struct ChainVaultAnnotations {
+    pub(super) matched_accession: Option<String>,
+    pub(super) matched_seq_id: Option<u32>,
+    pub(super) cluster_id: Option<u32>,
+    pub(super) family_name: Option<String>,
+    pub(super) compartment_hints: Vec<String>,
+}
+
+pub(super) fn extract_chain_header_annotations(
+    chain: &ParsedFastaChain,
+    compartment_hints: &mut Vec<String>,
+    cofactor_hints: &mut Vec<String>,
+) -> Option<u8> {
+    let header_for_tags = if chain.raw_header.is_empty() {
+        chain.header.as_str()
+    } else {
+        chain.raw_header.as_str()
+    };
+    if let Some(sub) = extract_bracket_tag(header_for_tags, "SUBCELL=") {
+        compartment_hints.push(sub);
+    }
+    let ec = EcNumber::extract_from_description(header_for_tags);
+    if let Some(ec_num) = ec {
+        let ec_tag = format!("EC {}", ec_num.as_str());
+        if !cofactor_hints.contains(&ec_tag) {
+            cofactor_hints.push(ec_tag);
+        }
+    }
+    if let Some(cf) = extract_bracket_tag(header_for_tags, "COFACTOR=")
+        && !cofactor_hints.contains(&cf)
+    {
+        cofactor_hints.push(cf);
+    }
+    ec.map(|e| e.top_level_class())
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    pub(super) fn evaluate_chain_inter_domain_linkers(
+        &self,
+        chain: &ParsedFastaChain,
+        matched_seq_id: Option<u32>,
+        matched_accession: Option<&str>,
+        pre_resolved_3d: Option<&PrecomputedCluster3d>,
+    ) -> Vec<InterDomainLinkerAuditDto> {
+        let mut domain_spans = matched_seq_id
+            .and_then(SeqId::new)
+            .map(|sid| self.resolve_domain_spans_for_seq_id(sid))
+            .unwrap_or_default();
+        if domain_spans.len() < 2 {
+            for cand in [matched_accession, chain.header.split_whitespace().next()]
+                .into_iter()
+                .flatten()
+            {
+                if !cand.is_empty() {
+                    let spans = self.resolve_domain_spans_by_stem_fast(cand);
+                    if spans.len() >= 2 {
+                        domain_spans = spans;
+                        break;
+                    }
+                }
+            }
+        }
+        let ca_coords: Option<Vec<[f32; 3]>> = pre_resolved_3d
+            .filter(|p3d| p3d.atoms0.len() == chain.residues.len())
+            .map(|p3d| p3d.atoms0.iter().map(|a| a.ca).collect());
+        audit_inter_domain_linkers(&chain.residues, &domain_spans, ca_coords.as_deref())
+    }
+
+    fn resolve_domain_spans_for_seq_id(&self, seq_id: SeqId) -> Vec<[u16; 2]> {
+        let Some(dom) = self.reader.domain_sidecar() else {
+            return Vec::new();
+        };
+        if !dom.has_protein_csr() {
+            return Vec::new();
+        }
+        let Some(pid) = dom.protein_id_for_seq(seq_id) else {
+            return Vec::new();
+        };
+        let dom_sids = dom.protein_domains(pid);
+        if dom_sids.len() < 2 {
+            return Vec::new();
+        }
+        dom_sids
+            .iter()
+            .filter_map(|&raw_sid| {
+                let sid = SeqId::new(raw_sid)?;
+                let (s, e) = dom.domain_bounds_for_seq(sid)?;
+                Some([s.get(), e.get()])
+            })
+            .collect()
+    }
+
+    fn resolve_domain_spans_by_stem_fast(&self, uniprot_stem: &str) -> Vec<[u16; 2]> {
+        let stem = pvault_storage::pdom::extract_uniprot_protein_stem(uniprot_stem);
+        if stem.is_empty() {
+            return Vec::new();
+        }
+        let spans = self.scan_domain_spans_by_exact_stem_prefix(stem);
+        if spans.len() >= 2 {
+            return spans;
+        }
+        if let Some(ref p3d) = self.structure_vault {
+            for cid in p3d.resolve_join(pvault_storage::p3d::CrossTableJoinKey::ByAccession(stem)) {
+                if let Some(sec) = p3d.secondary_accession(cid) {
+                    let bridged = self.scan_domain_spans_by_exact_stem_prefix(
+                        pvault_storage::pdom::extract_uniprot_protein_stem(sec),
+                    );
+                    if bridged.len() >= 2 {
+                        return bridged;
+                    }
+                }
+            }
+        }
+        spans
+    }
+
+    fn scan_domain_spans_by_exact_stem_prefix(&self, stem: &str) -> Vec<[u16; 2]> {
+        if stem.is_empty() {
+            return Vec::new();
+        }
+        let limit = std::num::NonZeroU32::new(16).unwrap_or(std::num::NonZeroU32::MIN);
+        let hits = self.reader.metadata().scan_accession_prefix(stem, limit);
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        let dom = self.reader.domain_sidecar();
+        if dom.is_some_and(|d| d.has_protein_csr()) {
+            for (seq_id, acc) in &hits {
+                if pvault_storage::pdom::extract_uniprot_protein_stem(acc)
+                    .eq_ignore_ascii_case(stem)
+                {
+                    let csr_spans = self.resolve_domain_spans_for_seq_id(*seq_id);
+                    if csr_spans.len() >= 2 {
+                        return csr_spans;
+                    }
+                }
+            }
+        }
+        let mut spans = Vec::with_capacity(hits.len());
+        for (seq_id, acc) in hits {
+            if !pvault_storage::pdom::extract_uniprot_protein_stem(&acc).eq_ignore_ascii_case(stem)
+            {
+                continue;
+            }
+            if let Some((s, e)) = dom.and_then(|d| d.domain_bounds_for_seq(seq_id)) {
+                spans.push([s.get(), e.get()]);
+            } else if let Some(sp) =
+                pvault_storage::metadata::index::parse_accession_residue_span(&acc)
+            {
+                spans.push([sp.start.0.saturating_add(1), sp.end_exclusive()]);
+            }
+        }
+        spans.sort_unstable();
+        spans.dedup();
+        spans
+    }
+
+    pub(super) fn resolve_chain_vault_annotations(
+        &self,
+        chain: &ParsedFastaChain,
+        top_hit: Option<&TransitiveClusterHit>,
+        forced_cid: Option<ClusterId>,
+        cofactor_hints: &mut Vec<String>,
+    ) -> ChainVaultAnnotations {
+        let meta = self.reader.metadata();
+        let mut matched_accession = None;
+        let mut matched_seq_id = None;
+        let mut cluster_id = None;
+        let mut family_name = None;
+        let mut compartment_hints = Vec::new();
+        extract_chain_header_annotations(chain, &mut compartment_hints, cofactor_hints);
+
+        if let Some(hit) = top_hit {
+            let sid = hit.centroid_seq_id;
+            matched_seq_id = Some(sid.get());
+            cluster_id = Some(hit.cluster_id.get());
+            family_name = self
+                .reader
+                .family_for_cluster(hit.cluster_id)
+                .map(|(_, name)| name.into_owned());
+            if let Ok((acc, desc)) = meta.get_header(sid) {
+                matched_accession = Some(acc);
+                if compartment_hints.is_empty() {
+                    for loc in SubcellularLocation::ALL {
+                        if meta.bitmap_for_location(loc).contains(sid.get()) {
+                            compartment_hints.push(loc.as_str().to_owned());
+                        }
+                    }
+                    if compartment_hints.is_empty()
+                        && let Some(sub) = extract_bracket_tag(&desc, "SUBCELL=")
+                    {
+                        compartment_hints.push(sub);
+                    }
+                }
+                if let Some(ec) = EcNumber::extract_from_description(&desc)
+                    .map(|e| e.as_str().to_owned())
+                    .or_else(|| extract_bracket_tag(&desc, "EC="))
+                {
+                    let ec_tag = format!("EC {ec}");
+                    if !cofactor_hints.contains(&ec_tag) {
+                        cofactor_hints.push(ec_tag);
+                    }
+                }
+                if let Some(cf) = extract_bracket_tag(&desc, "COFACTOR=")
+                    && !cofactor_hints.contains(&cf)
+                {
+                    cofactor_hints.push(cf);
+                }
+            }
+        } else if let Some(cid) = forced_cid {
+            cluster_id = Some(cid.get());
+            family_name = self
+                .reader
+                .family_for_cluster(cid)
+                .map(|(_, name)| name.into_owned());
+        }
+        ChainVaultAnnotations {
+            matched_accession,
+            matched_seq_id,
+            cluster_id,
+            family_name,
+            compartment_hints,
+        }
+    }
+
+    pub(super) fn collect_cluster_backup_orthologs(
+        &self,
+        top_hit: &TransitiveClusterHit,
+        query_residues: &[Residue],
+    ) -> Vec<OrthologBackupDto> {
+        if top_hit.cov_query < 80 || query_residues.is_empty() {
+            return Vec::new();
+        }
+        let view = self.reader.index_view();
+        let meta = self.reader.metadata();
+        let range = view.cluster_seq_id_range(top_hit.cluster_id);
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let q_len = u32::try_from(query_residues.len()).unwrap_or(u32::MAX);
+        let first_raw_sid = range.start;
+        let mut cluster_cache = None;
+        let mut seq_scratch = Vec::new();
+        let mut raw_candidates = Vec::new();
+        let mut decoded_count = 0usize;
+        for raw_sid in range.take(96) {
+            if decoded_count >= 24 {
+                break;
+            }
+            let Some(sid) = SeqId::new(raw_sid) else {
+                continue;
+            };
+            let Some(entry) = view.seq_entry(sid) else {
+                continue;
+            };
+            let cand_len = u32::from(entry.seq_len);
+            if cand_len * 100 < q_len * 85 || cand_len * 100 > q_len * 115 {
+                continue;
+            }
+            let (pct_id_to_centroid, cov_to_centroid) = if raw_sid == first_raw_sid {
+                (100u8, 100u8)
+            } else {
+                (entry.pct_id_to_centroid, entry.cov_to_centroid)
+            };
+            if cov_to_centroid < 80 {
+                continue;
+            }
+            if self
+                .reader
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut seq_scratch)
+                .is_err()
+            {
+                continue;
+            }
+            decoded_count += 1;
+            if seq_scratch == query_residues {
+                continue;
+            }
+            let actual_len = u32::try_from(seq_scratch.len()).unwrap_or(u32::MAX);
+            if actual_len * 100 < q_len * 85 || actual_len * 100 > q_len * 115 {
+                continue;
+            }
+            let bio = BiophysicsSummaryDto::from_residues(&seq_scratch);
+            if bio.tm_helices > 0 || bio.gravy > 0.15 {
+                continue;
+            }
+            let sequence: String = seq_scratch
+                .iter()
+                .map(|r| char::from(r.to_ascii_upper()))
+                .collect();
+            raw_candidates.push((sid, pct_id_to_centroid, bio, sequence));
+        }
+        raw_candidates.sort_by(|a, b| {
+            a.2.tm_helices
+                .cmp(&b.2.tm_helices)
+                .then_with(|| (b.1 / 10).cmp(&(a.1 / 10)))
+                .then_with(|| a.2.gravy.total_cmp(&b.2.gravy))
+                .then_with(|| a.2.cys_count.cmp(&b.2.cys_count))
+                .then_with(|| b.1.cmp(&a.1))
+        });
+        raw_candidates
+            .into_iter()
+            .take(3)
+            .map(|(sid, pct_id_to_centroid, bio, sequence)| {
+                let raw_sid = sid.get();
+                let (accession, desc) = meta
+                    .get_header(sid)
+                    .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
+                let taxon_label = meta
+                    .seq_tax_id(sid)
+                    .map(|tid| meta.taxon_display_label(tid))
+                    .or_else(|| extract_bracket_tag(&desc, "OS="))
+                    .unwrap_or_else(|| "Homolog".to_owned());
+                OrthologBackupDto {
+                    seq_id: raw_sid,
+                    accession,
+                    taxon_label,
+                    seq_len: sequence.len(),
+                    pct_id_to_centroid,
+                    tm_helices: bio.tm_helices,
+                    gravy: bio.gravy,
+                    cys_count: bio.cys_count,
+                    aliphatic_index: bio.aliphatic_index,
+                    sequence,
+                }
+            })
+            .collect()
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "MSA cluster and row counts are bounded by 16_384, well within f32 exact mantissa"
+    )]
+    pub(super) fn compute_chain_homolog_count_and_neff(
+        &self,
+        cluster_hits: &[TransitiveClusterHit],
+        bundle_opt: Option<&SynthesizedMsaBundle>,
+        primary_cid: Option<ClusterId>,
+        primary_clade_neff: Option<f32>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> (usize, f32) {
+        if let Some(b) = bundle_opt {
+            let count = b.member_rows.len();
+            if b.matched_clusters.is_empty() {
+                return (count, 1.0);
+            }
+            let mut sum_neff = 0.0f32;
+            for hit in b.matched_clusters.iter().take(32) {
+                let cid_neff = if Some(hit.cluster_id) == primary_cid
+                    && let Some(n) = primary_clade_neff
+                {
+                    n
+                } else {
+                    self.reader
+                        .compute_filtered_column_profile(hit.cluster_id, candidate_seqs)
+                        .map_or(1.0, |c| c.neff)
+                };
+                sum_neff += cid_neff;
+            }
+            let raw = sum_neff.max(1.0);
+            return (count, (raw * 10.0).round() / 10.0);
+        }
+        if cluster_hits.is_empty() {
+            if let Some(cid) = primary_cid {
+                let count = self
+                    .reader
+                    .cluster_meta(cid)
+                    .map_or(1, |m| m.member_count as usize);
+                let neff = primary_clade_neff
+                    .or_else(|| {
+                        self.reader
+                            .compute_filtered_column_profile(cid, candidate_seqs)
+                            .ok()
+                            .map(|c| c.neff)
+                    })
+                    .unwrap_or(1.0)
+                    .max(1.0);
+                return (count, (neff * 10.0).round() / 10.0);
+            }
+            return (0, 1.0);
+        }
+        let total_members = cluster_hits
+            .iter()
+            .map(|h| h.member_count as usize)
+            .sum::<usize>()
+            .min(MAX_COLABFOLD_MSA_ROWS as usize);
+        let mut sum_neff = 0.0f32;
+        for hit in cluster_hits.iter().take(32) {
+            let cid_neff = if Some(hit.cluster_id) == primary_cid
+                && let Some(n) = primary_clade_neff
+            {
+                n
+            } else {
+                self.reader
+                    .compute_filtered_column_profile(hit.cluster_id, candidate_seqs)
+                    .map_or(1.0, |c| c.neff)
+            };
+            sum_neff += cid_neff;
+        }
+        let raw = sum_neff.clamp(1.0, (total_members as f32).max(1.0));
+        (total_members, (raw * 10.0).round() / 10.0)
+    }
+}

@@ -422,6 +422,18 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     fn handle_tools_call(&mut self, id: Value, params: &Value) -> anyhow::Result<String> {
+        if serde_json::to_string(&id).map_or(usize::MAX, |s| s.len()) > 512 {
+            let err_resp = JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id: Value::Null,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32600,
+                    message: "Invalid Request: JSON-RPC id exceeds 512 bytes".to_string(),
+                }),
+            };
+            return compaction::enforce_frame_budget(err_resp, MAX_MCP_RESPONSE_BYTES);
+        }
         let tool_name = params
             .get("name")
             .and_then(Value::as_str)
@@ -431,7 +443,7 @@ impl<S: VaultStorage> McpServer<S> {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
-        match self.call_tool(tool_name, &args) {
+        match self.call_tool_for_id(tool_name, &args, &id) {
             Ok(tool_payload) => compaction::fit_tool_call_response(id, tool_payload),
             Err(e) => {
                 let err_resp = JsonRpcResponse {
@@ -553,6 +565,15 @@ impl<S: VaultStorage> McpServer<S> {
 
     /// Executes one of the 8 consolidated `pvault_*` MCP tools (`INV-MCP-SURFACE-8`).
     pub fn call_tool(&mut self, name: &str, args: &Value) -> anyhow::Result<Value> {
+        self.call_tool_for_id(name, args, &json!(1))
+    }
+
+    fn call_tool_for_id(
+        &mut self,
+        name: &str,
+        args: &Value,
+        req_id: &Value,
+    ) -> anyhow::Result<Value> {
         match name {
             "pvault_vault_overview" => self.tool_vault_overview(args),
             "pvault_lookup_accession" => self.tool_lookup_accession(args),
@@ -561,7 +582,7 @@ impl<S: VaultStorage> McpServer<S> {
             "pvault_inspect_cluster" => self.tool_inspect_cluster(args),
             "pvault_measure_3d_geometry" => self.tool_measure_3d_geometry(args),
             "pvault_materialize_msa" => self.tool_materialize_msa(args),
-            "pvault_evaluate_construct" => self.tool_evaluate_construct(args),
+            "pvault_evaluate_construct" => self.tool_evaluate_construct_for_id(args, req_id),
             _ => anyhow::bail!("Unknown tool: {name}"),
         }
     }

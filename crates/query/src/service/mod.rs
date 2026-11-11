@@ -4,7 +4,6 @@
 //! behind strongly-typed, niche-optimized domain structs and closed sum types.
 
 pub mod audit;
-pub mod audit_diagnostics;
 pub mod catalog;
 pub mod colabfold;
 pub mod discovery;
@@ -28,10 +27,12 @@ pub use crate::dsl::{
 pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::{PrositeScanMode, ViolationSeverityTier};
 pub use audit::{
-    ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
-    ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
-    ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind, OrthologBackupDto,
-    SharedPdbAssemblyDto, SynthesizedConstructVariantDto, VariantSynthesisContext,
+    ChainSurfaceAuditDto, ChainViabilityDto, Cluster3dConstructEvalRequest, ClusterRescueEvalSpec,
+    ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
+    ConstructColumnViolationDto, ConstructDefectKind, ConstructDiagnosticItemDto,
+    ConstructNoveltyStatus, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto,
+    PreparedCluster3dConstructAudit, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+    TolerantParsedChains, VariantSynthesisContext, parse_audit_chains_tolerant,
     synthesize_variant_panel_from_components, synthesize_variant_panel_with_context,
 };
 pub use catalog::{
@@ -59,9 +60,6 @@ pub use dto::{
     ResidueContactMeasurementDto, ResidueContactQuery, ResidueEvolutionaryPrior,
     SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto, StoredEnsemble3D, TaxonCountDto,
     TerminalBoundaryCapAuditDto, VaultOverviewDto, VaultSectionDto, evaluate_n_degron_audit,
-};
-pub use overview::{
-    Cluster3dConstructEvalRequest, ClusterRescueEvalSpec, PreparedCluster3dConstructAudit,
 };
 pub use pvault_3d::{
     HseSapInput, PropkaDomainSpec, compute_spatial_conservation_hse_and_sap,

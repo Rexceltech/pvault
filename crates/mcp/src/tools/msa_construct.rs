@@ -1,23 +1,27 @@
-//! Monomer/Multimer MSA Materialization and Unified Construct Violation & Epistasis MCP Tools.
+//! Monomer/Multimer MSA Materialization and Unified Canonical Construct Audit MCP Tools.
 
+use super::construct_wire::{McpEvaluateConstructResponse, compact_evaluate_construct_for_id};
 use super::parse_subsampling_mode;
 use crate::McpServer;
 use crate::protocol::{
-    ConstructAuditMode, EvaluateConstructParams, MaterializeMsaParams, McpHeaderFormat,
-    MsaSynthesisRequest,
+    EvaluateConstructParams, MaterializeMsaParams, McpHeaderFormat, MsaSynthesisRequest,
 };
+use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ColumnWindow, ConstructDefect, Percentage, PercentageRange, Residue,
+    CentroidPos, ClusterId, ColumnWindow, Percentage, PercentageRange, Residue, SeqId,
 };
 use pvault_query::colabfold::{
     ColabFoldSearchMode, DEFAULT_MAX_TOTAL_SEQS, MultiClusterMsaQuery, ParalogPairingStrategy,
     VaultColabFoldExt,
 };
 use pvault_query::reader::{
-    ClusterFacetFilter, ClusterSelector, ColumnConstraint, MsaExportQuery, MsaHeaderFormat,
-    MsaProjectionMode, MsaSubsamplingMode, VaultExportExt, VaultViewportExt,
+    ClusterFacetFilter, ClusterSelector, ColumnConstraint, MAX_DMS_WINDOW_COLS, MsaExportQuery,
+    MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
+    parse_labeled_construct_sequence,
 };
-use pvault_query::service::VaultService;
+use pvault_query::service::{
+    ConstructAuditQuery, ConstructAuditReportDto, VaultService, parse_audit_chains_tolerant,
+};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use serde_json::{Value, json};
@@ -37,6 +41,20 @@ struct MsaMaterializeContext<'a, S: VaultStorage> {
     subsampling: MsaSubsamplingMode,
     where_bm: Option<&'a RoaringBitmap>,
     start: Instant,
+}
+
+struct EvaluateTargetSpec<'a> {
+    params: &'a EvaluateConstructParams,
+    fasta_or_seq: &'a str,
+    chain_count: usize,
+    has_suite_req: bool,
+}
+
+struct ResolvedEvaluateTarget<S: VaultStorage> {
+    vault_name: String,
+    svc: VaultService<S>,
+    explicit_cid: Option<ClusterId>,
+    where_bm: Option<RoaringBitmap>,
 }
 
 impl<S: VaultStorage> McpServer<S> {
@@ -288,953 +306,265 @@ impl<S: VaultStorage> McpServer<S> {
         }))
     }
 
-    /// Tool 7: `pvault_evaluate_construct`
-    /// Unified construct audit tool dispatching on [`ConstructAuditMode`] (`ViolationsOnly`, `EpistasisOnly`,
-    /// or `ViolationsAndEpistasis`) plus optional hoisted batch leaderboard (`construct_seqs`) and windowed
-    /// saturation mutagenesis (`scan_mutagenesis_span`, `RM-43`).
+    /// Tool 7: `pvault_evaluate_construct` (defaulting `req_id` to `1` for direct Rust callers).
+    #[cfg(test)]
     pub(crate) fn tool_evaluate_construct(&self, args: &Value) -> anyhow::Result<Value> {
-        let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
-        let audit_mode = params.resolve_audit_mode()?;
-        let seq_hint = params.construct_seq.as_deref().or_else(|| {
-            params
-                .construct_seqs
-                .as_ref()
-                .and_then(|v| v.first())
-                .map(String::as_str)
-        });
-        let (concrete_vname, svc, cluster_id) = self.resolve_construct_vault_and_cluster(
-            params.vault.as_deref(),
-            params.cluster_id,
-            params.family_name.as_deref(),
-            seq_hint,
-            params.where_clause.as_deref(),
-        )?;
-        let scope_bm = self.resolve_optional_where_bitmap(
-            params.where_clause.as_deref(),
-            &svc,
-            Some(concrete_vname.as_str()),
-        )?;
+        self.tool_evaluate_construct_for_id(args, &json!(1))
+    }
 
+    /// Tool 7: `pvault_evaluate_construct`
+    /// Delegates monomer, multimer, *de novo*, batch-leaderboard, and windowed-DMS construct evaluation
+    /// directly to [`VaultService::audit_construct`], serializes uncompacted exports when `output_path`
+    /// is provided, and enforces deterministic typed `< 4,096 B` (`INV-5.1`) compaction.
+    pub(crate) fn tool_evaluate_construct_for_id(
+        &self,
+        args: &Value,
+        req_id: &Value,
+    ) -> anyhow::Result<Value> {
+        let params: EvaluateConstructParams = serde_json::from_value(args.clone())?;
+        let fasta_or_seq = params.resolve_fasta_or_seq()?;
+        let max_active_cols = params.resolve_max_active_cols()?;
+        let inline_top_k = params.resolve_top_k()?;
+        let include_epistasis = params.resolve_include_epistasis(fasta_or_seq);
+        let chain_count = if fasta_or_seq.is_empty() {
+            0
+        } else {
+            parse_audit_chains_tolerant(fasta_or_seq).chains.len()
+        };
         let has_batch = params
             .construct_seqs
             .as_ref()
             .is_some_and(|v| !v.is_empty());
         let has_dms = params.scan_mutagenesis_span.is_some();
 
-        let (ep_max_cols, ep_top_k) = Self::epistasis_bounds(&params, &audit_mode);
-        let (clade_profile, hoisted) = svc.build_hoisted_epistasis_table_with_clade(
-            ClusterSelector::ById(cluster_id),
-            scope_bm.as_ref(),
-            ep_max_cols,
-            ep_top_k,
-        )?;
+        let target = self.resolve_evaluate_construct_target(&EvaluateTargetSpec {
+            params: &params,
+            fasta_or_seq,
+            chain_count,
+            has_suite_req: has_batch || has_dms,
+        })?;
 
-        let include_epistasis = matches!(
-            audit_mode,
-            ConstructAuditMode::ViolationsAndEpistasis { .. }
-        );
-        let mut val = match audit_mode {
-            ConstructAuditMode::EpistasisOnly { .. } => {
-                let report = &hoisted.epistasis_report;
-                json!({
-                    "vault": concrete_vname,
-                    "cluster_id": report.cluster_id.get(),
-                    "evaluated_seqs": clade_profile.matched_seq_count,
-                    "epistasis_gating_mode": hoisted.gating_mode,
-                    "active_columns": report.active_columns,
-                    "top_couplings": report.top_couplings,
-                })
-            }
-            ConstructAuditMode::ViolationsOnly { construct_residues }
-            | ConstructAuditMode::ViolationsAndEpistasis {
-                construct_residues, ..
-            } => {
-                let eval_ctx = McpViolationEvalCtx {
-                    svc: &svc,
-                    concrete_vname: &concrete_vname,
-                    cluster_id,
-                    construct_residues: &construct_residues,
-                    clade_profile: &clade_profile,
-                    hoisted: &hoisted,
-                    intent: params.resolve_intent(),
-                    include_rescue: params.include_rescue,
-                };
-                let mut v = Self::evaluate_construct_violations_json(&eval_ctx)?;
-                if include_epistasis && let Some(obj) = v.as_object_mut() {
-                    let report = &hoisted.epistasis_report;
-                    obj.insert("active_columns".to_owned(), json!(report.active_columns));
-                    obj.insert("top_couplings".to_owned(), json!(report.top_couplings));
-                }
-                v
-            }
-        };
-
-        if has_batch || has_dms {
-            self.attach_hoisted_batch_and_dms(&hoisted, &params, &mut val)?;
-        } else if let Some(ref out_path) = params.output_path {
-            let full_bytes = serde_json::to_vec_pretty(&val)?;
-            self.stamp_exported_artifact(out_path, full_bytes, &mut val)?;
-        }
-        Self::enforce_evaluate_construct_frame_budget(&mut val, params.include_rescue);
-
-        Ok(val)
-    }
-
-    #[inline]
-    fn epistasis_bounds(
-        params: &EvaluateConstructParams,
-        audit_mode: &ConstructAuditMode,
-    ) -> (usize, usize) {
-        match *audit_mode {
-            ConstructAuditMode::EpistasisOnly {
-                max_active_cols,
-                top_k,
-            }
-            | ConstructAuditMode::ViolationsAndEpistasis {
-                max_active_cols,
-                top_k,
-                ..
-            } => (max_active_cols, top_k),
-            ConstructAuditMode::ViolationsOnly { .. } => (
-                params.max_active_cols.unwrap_or(32).clamp(2, 64),
-                params.top_k.unwrap_or(8).clamp(1, 16),
-            ),
-        }
-    }
-
-    fn stamp_exported_artifact(
-        &self,
-        out_path: &str,
-        full_bytes: Vec<u8>,
-        val: &mut Value,
-    ) -> anyhow::Result<()> {
-        let exported_bytes = full_bytes.len();
-        let (written_path, download_url) =
-            self.write_or_sink_artifact(Some(out_path), full_bytes)?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("exported_path".to_owned(), json!(written_path));
-            obj.insert("exported_bytes".to_owned(), json!(exported_bytes));
-            obj.insert("output_path".to_owned(), json!(written_path));
-            obj.insert("download_url".to_owned(), json!(download_url));
-        }
-        Ok(())
-    }
-
-    fn enforce_evaluate_construct_frame_budget(val: &mut Value, include_rescue: bool) {
-        const STAGE_A_PAYLOAD_TARGET_BYTES: usize = 1500;
-        const RESCUE_PAYLOAD_TARGET_BYTES: usize = 3600;
-        let target_bytes = if include_rescue {
-            RESCUE_PAYLOAD_TARGET_BYTES
-        } else {
-            STAGE_A_PAYLOAD_TARGET_BYTES
-        };
-        Self::prune_non_active_developability_fields(val);
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
-            return;
-        }
-        if let Some(obj) = val.as_object_mut() {
-            if obj
-                .get("cleavage_profile")
-                .and_then(|c| c.get("cleavage_pos_1based"))
-                .is_none_or(Value::is_null)
-            {
-                obj.remove("cleavage_profile");
-            }
-            if !obj
-                .get("buffer_audit")
-                .and_then(|b| b.get("in_precipitation_zone"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                obj.remove("buffer_audit");
-            }
-        }
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
-            return;
-        }
-        Self::truncate_stage1_construct_arrays(val);
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
-            return;
-        }
-        if let Some(obj) = val.as_object_mut()
-            && let Some(crop) = obj
-                .get_mut("soluble_core_crop")
-                .and_then(Value::as_object_mut)
-        {
-            crop.remove("topology_spans");
-            crop.remove("rationale");
-        }
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
-            return;
-        }
-        Self::truncate_stage2_construct_arrays(val, target_bytes);
-    }
-
-    fn prune_non_active_developability_fields(val: &mut Value) {
-        let Some(obj) = val.as_object_mut() else {
-            return;
-        };
-        if let Some(arr) = obj
-            .get_mut("recommended_variants")
-            .and_then(Value::as_array_mut)
-        {
-            for item in arr {
-                if let Some(v_obj) = item.as_object_mut() {
-                    v_obj.remove("sequence");
-                    v_obj.remove("fasta_snippet");
-                }
-            }
-        }
-        if let Some(crop) = obj
-            .get_mut("soluble_core_crop")
-            .and_then(Value::as_object_mut)
-            && !crop
-                .get("crop_applied")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        {
-            crop.remove("topology_spans");
-        }
-        if let Some(cleav) = obj
-            .get_mut("cleavage_profile")
-            .and_then(Value::as_object_mut)
-            && cleav
-                .get("detected_tags")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
-        {
-            cleav.remove("detected_tags");
-            cleav.remove("mature_n_degron");
-        }
-        if let Some(buf) = obj.get_mut("buffer_audit").and_then(Value::as_object_mut)
-            && !buf
-                .get("in_precipitation_zone")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        {
-            buf.remove("recommended_acidic_buffer");
-            buf.remove("recommended_basic_buffer");
-        }
-    }
-
-    fn truncate_stage2_construct_arrays(val: &mut Value, target_bytes: usize) {
-        if let Some(obj) = val.as_object_mut() {
-            if let Some(arr) = obj.get_mut("diagnostics").and_then(Value::as_array_mut) {
-                arr.truncate(3);
-                for d in arr.iter_mut() {
-                    if let Some(d_obj) = d.as_object_mut() {
-                        d_obj.remove("remediation");
-                    }
-                }
-            }
-            if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
-                arr.truncate(4);
-            }
-            if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
-                arr.truncate(4);
-            }
-            if let Some(rescue) = obj
-                .get_mut("construct_rescue")
-                .and_then(Value::as_object_mut)
-            {
-                if let Some(arr) = rescue
-                    .get_mut("pross_rescue_mutations")
-                    .and_then(Value::as_array_mut)
-                {
-                    arr.truncate(2);
-                }
-                if let Some(arr) = rescue.get_mut("serp_patches").and_then(Value::as_array_mut) {
-                    arr.truncate(1);
-                }
-            }
-        }
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
-            return;
-        }
-        if let Some(obj) = val.as_object_mut() {
-            obj.remove("surface_audit");
-            obj.remove("cleavage_profile");
-            obj.remove("buffer_audit");
-            obj.remove("inter_domain_linkers");
-            obj.remove("recommended_variants");
-        }
-        if serde_json::to_vec(val).map_or(0, |b| b.len()) <= target_bytes {
-            return;
-        }
-        if let Some(obj) = val.as_object_mut() {
-            if let Some(arr) = obj.get_mut("diagnostics").and_then(Value::as_array_mut) {
-                arr.truncate(1);
-            }
-            if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
-                arr.truncate(2);
-            }
-            if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
-                arr.truncate(2);
-            }
-        }
-    }
-
-    fn truncate_stage1_construct_arrays(val: &mut Value) {
-        let Some(obj) = val.as_object_mut() else {
-            return;
-        };
-        if let Some(arr) = obj.get_mut("diagnostics").and_then(Value::as_array_mut) {
-            arr.retain(|d| {
-                !matches!(
-                    d.get("severity").and_then(Value::as_str),
-                    Some("pass" | "skipped")
-                )
-            });
-            arr.truncate(5);
-        }
-        if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
-            arr.truncate(6);
-        }
-        if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
-            arr.truncate(6);
-        }
-        if let Some(arr) = obj
-            .get_mut("recommended_variants")
-            .and_then(Value::as_array_mut)
-        {
-            arr.truncate(2);
-        }
-        if let Some(arr) = obj
-            .get_mut("inter_domain_linkers")
-            .and_then(Value::as_array_mut)
-        {
-            arr.truncate(2);
-        }
-        if let Some(rescue) = obj
-            .get_mut("construct_rescue")
-            .and_then(Value::as_object_mut)
-        {
-            if let Some(arr) = rescue
-                .get_mut("pross_rescue_mutations")
-                .and_then(Value::as_array_mut)
-            {
-                arr.truncate(4);
-            }
-            if let Some(arr) = rescue.get_mut("serp_patches").and_then(Value::as_array_mut) {
-                arr.truncate(2);
-            }
-        }
-        if let Some(surf) = obj.get_mut("surface_audit").and_then(Value::as_object_mut) {
-            if let Some(arr) = surf
-                .get_mut("surface_aggregation_patches")
-                .and_then(Value::as_array_mut)
-            {
-                arr.truncate(2);
-            }
-            if let Some(arr) = surf
-                .get_mut("exposed_free_cysteines")
-                .and_then(Value::as_array_mut)
-            {
-                arr.truncate(2);
-            }
-            if let Some(arr) = surf
-                .get_mut("electrostatic_patches")
-                .and_then(Value::as_array_mut)
-            {
-                arr.truncate(2);
-            }
-        }
-        if let Some(crop) = obj
-            .get_mut("soluble_core_crop")
-            .and_then(Value::as_object_mut)
-            && let Some(arr) = crop.get_mut("topology_spans").and_then(Value::as_array_mut)
-        {
-            arr.truncate(4);
-        }
-    }
-
-    fn attach_hoisted_batch_and_dms(
-        &self,
-        hoisted: &pvault_query::reader::HoistedClusterEpistasisTable,
-        params: &EvaluateConstructParams,
-        val: &mut Value,
-    ) -> anyhow::Result<()> {
-        let top_k = params.top_k.unwrap_or(10).clamp(1, 16);
-        let base_residues: Option<Vec<Residue>> = params
-            .construct_seq
+        let has_output_path = params
+            .output_path
             .as_deref()
-            .map(pvault_core::epistasis::extract_construct_residues_clean)
-            .filter(|v: &Vec<Residue>| !v.is_empty());
-        let dms_cap = if params.output_path.is_some() {
-            usize::from(pvault_query::reader::MAX_DMS_WINDOW_COLS) * 19
-        } else {
-            64
-        };
-        let mut suite =
-            hoisted.evaluate_suite(&pvault_query::reader::HoistedConstructSuiteRequest {
-                base_residues: base_residues.as_deref(),
-                include_single_fitness: false,
-                batch_construct_seqs: params.construct_seqs.as_deref(),
-                dms_span_1idx: params.scan_mutagenesis_span,
-                dms_top_k: dms_cap,
-            })?;
+            .is_some_and(|s| !s.trim().is_empty());
+        let dms_top_k =
+            (has_output_path && has_dms).then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
-        if let Some(ref out_path) = params.output_path {
-            let mut full_export = val.clone();
-            if let (Some(obj), Some(suite_obj)) = (
-                full_export.as_object_mut(),
-                serde_json::to_value(&suite)?.as_object(),
-            ) {
-                obj.extend(suite_obj.clone());
-            }
-            let full_bytes = serde_json::to_vec_pretty(&full_export)?;
-            self.stamp_exported_artifact(out_path, full_bytes, val)?;
-        }
+        let report = target.svc.audit_construct(&ConstructAuditQuery {
+            fasta_or_seq,
+            cluster_selector: target.explicit_cid.map(ClusterSelector::ById),
+            candidate_seqs: target.where_bm.as_ref(),
+            intent: params.resolve_intent(),
+            pairing_strategy: params.resolve_pairing_strategy(),
+            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+            max_active_cols,
+            top_k: inline_top_k,
+            dms_top_k,
+            include_epistasis,
+            include_rescue: params.include_rescue,
+            batch_construct_seqs: params.construct_seqs.as_deref(),
+            dms_span_1idx: params.scan_mutagenesis_span,
+        })?;
 
-        let inline_lb_cap = if suite.dms_window.is_some() {
-            top_k.min(8)
-        } else {
-            top_k.min(16)
-        };
-        let inline_dms_cap = if suite.batch_leaderboard.is_some() {
-            top_k.min(6)
-        } else {
-            top_k.min(10)
-        };
-        suite.truncate_inline(inline_lb_cap, inline_dms_cap);
+        let resolved_cid = infer_mcp_cluster_id(target.explicit_cid, &report);
+        let mut resp =
+            McpEvaluateConstructResponse::from_report(target.vault_name, resolved_cid, report);
 
-        if let Some(obj) = val.as_object_mut() {
-            if let Some(arr) = obj.get_mut("top_couplings").and_then(Value::as_array_mut) {
-                arr.truncate(6);
-            }
-            if let Some(arr) = obj.get_mut("violations").and_then(Value::as_array_mut) {
-                arr.truncate(6);
-            }
-            if let Some(suite_obj) = serde_json::to_value(&suite)?.as_object() {
-                obj.extend(suite_obj.clone());
+        if let Some(out_path) = params
+            .output_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let full_bytes = serde_json::to_vec_pretty(&resp)?;
+            let exported_bytes = full_bytes.len();
+            let (written_path, download_url) =
+                self.write_or_sink_artifact(Some(out_path), full_bytes)?;
+            resp.output_path.clone_from(&written_path);
+            resp.exported_path = written_path;
+            resp.exported_bytes = Some(exported_bytes);
+            resp.download_url = download_url;
+            if let Some(ref mut dms) = resp.report.dms_window {
+                dms.top_single_mutants.truncate(inline_top_k);
+                dms.top_double_mutants.truncate(inline_top_k);
             }
         }
-        Ok(())
+
+        compact_evaluate_construct_for_id(&mut resp, req_id)
     }
 
-    fn evaluate_construct_violations_json(
-        ctx: &McpViolationEvalCtx<'_, S>,
-    ) -> anyhow::Result<Value> {
-        let reader = ctx.svc.reader();
-        let fitness = ctx
-            .hoisted
-            .evaluate_construct_residues(ctx.construct_residues);
-        let prepared_3d = ctx.svc.evaluate_cluster_3d_surface_and_rescue(
-            &pvault_query::service::Cluster3dConstructEvalRequest {
-                cluster_id: ctx.cluster_id,
-                construct_residues: ctx.construct_residues,
-                intent: ctx.intent,
-                rescue_spec: ctx
-                    .include_rescue
-                    .then_some((ctx.clade_profile, ctx.hoisted, 6, 3)),
-            },
-        );
-        let pi_3d = prepared_3d
-            .surface_audit
-            .as_ref()
-            .and_then(|s| s.isoelectric_point_3d);
-        let summary = Self::build_construct_violations(
-            reader,
-            ctx.cluster_id,
-            &ctx.hoisted.centroid_residues,
-            ctx.construct_residues,
-            ctx.clade_profile,
-            &prepared_3d.cofactor_contact_positions,
-        );
-        let mut biophys =
-            pvault_core::biophysics::BiophysicsSummaryDto::from_residues(ctx.construct_residues);
-        let sp_cleavage_pos =
-            pvault_core::biophysics::signal_peptide_cleavage_pos(ctx.construct_residues);
-        let soluble_core_crop = &prepared_3d.soluble_core_crop;
-        biophys.longest_idr = soluble_core_crop.max_idr_span_len_q();
-        let cleavage_profile = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
-            ctx.construct_residues,
-            ctx.intent,
-        );
-        let buffer_audit =
-            compute_mcp_mature_buffer_audit(ctx.construct_residues, &cleavage_profile, pi_3d);
-        let inter_domain_linkers =
-            pvault_core::biophysics::audit_inter_domain_linkers(ctx.construct_residues, &[], None);
-        let variants = build_mcp_construct_variants(
-            ctx.construct_residues,
-            soluble_core_crop,
-            &prepared_3d,
-            ctx.clade_profile,
-            summary.aligned_query_cols.as_deref(),
-        );
-        let preflight = build_mcp_preflight_summary(&McpPreflightInput {
-            intent: ctx.intent,
-            biophys: &biophys,
-            cleavage: &cleavage_profile,
-            buffer: &buffer_audit,
-            soluble_core_crop,
-            violation_count: summary.violation_count,
-            ultraconserved_error_count: summary.ultraconserved_error_count,
-            has_3d: prepared_3d.surface_audit.is_some(),
-        });
-        let mut out = json!({
-            "vault": ctx.concrete_vname,
-            "cluster_id": ctx.cluster_id.get(),
-            "status": preflight.status,
-            "error_count": preflight.error_count,
-            "warning_count": preflight.warning_count,
-            "skipped_count": preflight.skipped_count,
-            "pass_count": preflight.pass_count,
-            "intent": ctx.intent,
-            "diagnostics": preflight.diagnostics,
-            "evaluated_seqs": ctx.clade_profile.matched_seq_count,
-            "epistasis_gating_mode": ctx.hoisted.gating_mode,
-            "construct_len": ctx.construct_residues.len(),
-            "pct_id_to_centroid": summary.pct_id_to_centroid,
-            "cov_to_centroid": summary.cov_to_centroid,
-            "bound_cofactors": prepared_3d.bound_cofactors,
-            "violation_count": summary.violation_count,
-            "violations": summary.violations,
-            "construct_fitness": fitness,
-            "construct_topology": {
-                "has_signal_peptide": biophys.has_signal_peptide,
-                "signal_peptide_cleavage_pos": sp_cleavage_pos,
-                "tm_helices": biophys.tm_helices,
-                "coiled_coils": biophys.coiled_coils,
-                "longest_idr": biophys.longest_idr,
-            },
-            "cleavage_profile": cleavage_profile,
-            "buffer_audit": buffer_audit,
-            "soluble_core_crop": soluble_core_crop,
-        });
-        attach_optional_mcp_construct_fields(
-            &mut out,
-            &inter_domain_linkers,
-            &prepared_3d,
-            &variants,
-        )?;
-        Ok(out)
-    }
+    fn resolve_evaluate_construct_target(
+        &self,
+        spec: &EvaluateTargetSpec<'_>,
+    ) -> anyhow::Result<ResolvedEvaluateTarget<S>> {
+        let params = spec.params;
+        let has_explicit_cluster = params.cluster_id.is_some()
+            || params
+                .family_name
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let has_where = params
+            .where_clause
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let clean_batch_seed = extract_clean_first_batch_seq(params.construct_seqs.as_deref())?;
+        let seq_hint = (!spec.fasta_or_seq.is_empty())
+            .then_some(spec.fasta_or_seq)
+            .or(clean_batch_seed.as_deref());
 
-    fn build_construct_violations(
-        reader: &pvault_storage::reader::VaultReader<S>,
-        cluster_id: ClusterId,
-        centroid_res: &[Residue],
-        construct_res: &[Residue],
-        clade_profile: &pvault_query::reader::CladeConservationProfile,
-        contact_positions: &[u16],
-    ) -> ConstructViolationsSummary {
-        let is_exact_vault_member =
-            reader.is_exact_cluster_member(cluster_id, centroid_res, construct_res);
-        let Some(eval) = pvault_query::reader::evaluate_construct_domain_violations(
-            &pvault_query::reader::ConstructViolationEvalSpec {
-                query: construct_res,
-                centroid: centroid_res,
-                clade_profile: Some(clade_profile),
-                contact_positions,
-                is_exact_vault_member,
-            },
-        ) else {
-            return ConstructViolationsSummary {
-                pct_id_to_centroid: None,
-                cov_to_centroid: None,
-                violation_count: 0,
-                ultraconserved_error_count: 0,
-                violations: Vec::new(),
-                aligned_query_cols: None,
+        if has_explicit_cluster {
+            let (vault_name, svc, cid) = self.resolve_construct_vault_and_cluster(
+                params.vault.as_deref(),
+                params.cluster_id,
+                params.family_name.as_deref(),
+                seq_hint,
+                params.where_clause.as_deref(),
+            )?;
+            let where_bm = self.resolve_optional_where_bitmap(
+                params.where_clause.as_deref(),
+                &svc,
+                Some(vault_name.as_str()),
+            )?;
+            return Ok(ResolvedEvaluateTarget {
+                vault_name,
+                svc,
+                explicit_cid: Some(cid),
+                where_bm,
+            });
+        }
+
+        if spec.chain_count >= 2 || has_where {
+            let (vault_name, svc) = self.resolve_smart_primary_vault(
+                params.vault.as_deref(),
+                None,
+                params.where_clause.as_deref(),
+            )?;
+            let where_bm = self.resolve_optional_where_bitmap(
+                params.where_clause.as_deref(),
+                &svc,
+                Some(vault_name.as_str()),
+            )?;
+            let explicit_cid = if spec.chain_count < 2 && seq_hint.is_none() {
+                let bm_ref = where_bm
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("WHERE filter matched no sequences"))?;
+                Some(infer_unique_cluster_from_bitmap(svc.reader(), bm_ref)?)
+            } else {
+                None
             };
+            return Ok(ResolvedEvaluateTarget {
+                vault_name,
+                svc,
+                explicit_cid,
+                where_bm,
+            });
+        }
+
+        if let Some(hint) = seq_hint {
+            match self.resolve_construct_vault_and_cluster(
+                params.vault.as_deref(),
+                None,
+                None,
+                Some(hint),
+                None,
+            ) {
+                Ok((vault_name, svc, cid)) => {
+                    return Ok(ResolvedEvaluateTarget {
+                        vault_name,
+                        svc,
+                        explicit_cid: Some(cid),
+                        where_bm: None,
+                    });
+                }
+                Err(err) if spec.has_suite_req => return Err(err),
+                Err(_) => {
+                    let (vault_name, svc) =
+                        self.resolve_smart_primary_vault(params.vault.as_deref(), None, None)?;
+                    return Ok(ResolvedEvaluateTarget {
+                        vault_name,
+                        svc,
+                        explicit_cid: None,
+                        where_bm: None,
+                    });
+                }
+            }
+        }
+
+        anyhow::bail!(
+            "Must provide cluster_id, family_name, construct_seq, fasta_query, construct_seqs, or a single-cluster WHERE filter"
+        )
+    }
+}
+
+fn extract_clean_first_batch_seq(batch: Option<&[String]>) -> anyhow::Result<Option<String>> {
+    let Some(first_raw) = batch.and_then(|v| v.first()) else {
+        return Ok(None);
+    };
+    let (_, residues) = parse_labeled_construct_sequence(first_raw, 0)?;
+    let s: String = residues
+        .into_iter()
+        .map(|r| char::from(r.to_ascii_upper()))
+        .collect();
+    Ok(Some(s))
+}
+
+fn infer_unique_cluster_from_bitmap<S: VaultStorage>(
+    reader: &pvault_storage::reader::VaultReader<S>,
+    bm: &RoaringBitmap,
+) -> anyhow::Result<ClusterId> {
+    if bm.is_empty() {
+        anyhow::bail!("WHERE filter matched 0 sequences; cannot infer target cluster");
+    }
+    let mut unique_cid: Option<ClusterId> = None;
+    let mut extra_cids: Vec<u32> = Vec::new();
+    for raw_sid in bm {
+        let Some(sid) = SeqId::new(raw_sid) else {
+            continue;
         };
-        let violation_count = eval.violations.len();
-        let ultraconserved_error_count = eval
-            .violations
-            .iter()
-            .filter(|v| {
-                v.severity_tier == pvault_query::reader::ViolationSeverityTier::UltraconservedError
-            })
-            .count();
-        let violations: Vec<Value> = eval
-            .violations
-            .iter()
-            .take(16)
-            .map(|v| {
-                let defect_val = match v.defect {
-                    ConstructDefect::Deleted { junction_query_pos } => {
-                        if junction_query_pos.0 == u16::MAX {
-                            json!({ "kind": "deleted" })
-                        } else {
-                            json!({
-                                "kind": "deleted",
-                                "query_pos_1based": junction_query_pos.0.saturating_add(1),
-                            })
-                        }
+        let Some(cid) = reader.index_view().cluster_id_for_seq(sid) else {
+            continue;
+        };
+        match unique_cid {
+            None => unique_cid = Some(cid),
+            Some(first) if first == cid => {}
+            Some(_) => {
+                if !extra_cids.contains(&cid.get()) {
+                    extra_cids.push(cid.get());
+                    if extra_cids.len() >= 3 {
+                        break;
                     }
-                    ConstructDefect::Substituted { query_pos, actual } => json!({
-                        "kind": "substituted",
-                        "query_pos_1based": query_pos.0.saturating_add(1),
-                        "actual_residue": char::from(actual.to_ascii_upper()).to_string(),
-                    }),
-                };
-                let in_cofactor_contact = contact_positions.contains(&v.centroid_col.0);
-                json!({
-                    "centroid_col": v.centroid_col.0,
-                    "centroid_col_1based": v.centroid_col.0.saturating_add(1),
-                    "conserved_residue": char::from(v.conserved_residue.to_ascii_upper()).to_string(),
-                    "shannon_entropy_bits": v.shannon_entropy_bits,
-                    "clade_occupancy": v.clade_occupancy,
-                    "in_cofactor_contact": in_cofactor_contact,
-                    "defect": defect_val,
-                })
-            })
-            .collect();
-        ConstructViolationsSummary {
-            pct_id_to_centroid: Some(eval.pct_id_to_centroid.get()),
-            cov_to_centroid: Some(eval.cov_to_centroid.get()),
-            violation_count,
-            ultraconserved_error_count,
-            violations,
-            aligned_query_cols: Some(eval.query_to_centroid_col),
+                }
+            }
         }
     }
-}
-
-struct ConstructViolationsSummary {
-    pct_id_to_centroid: Option<u8>,
-    cov_to_centroid: Option<u8>,
-    violation_count: usize,
-    ultraconserved_error_count: usize,
-    violations: Vec<Value>,
-    aligned_query_cols: Option<Vec<Option<CentroidPos>>>,
-}
-
-struct McpViolationEvalCtx<'a, S: VaultStorage> {
-    svc: &'a pvault_query::service::VaultService<S>,
-    concrete_vname: &'a str,
-    cluster_id: ClusterId,
-    construct_residues: &'a [Residue],
-    clade_profile: &'a pvault_query::reader::CladeConservationProfile,
-    hoisted: &'a pvault_query::reader::HoistedClusterEpistasisTable,
-    intent: pvault_core::biophysics::ConstructCompartmentIntent,
-    include_rescue: bool,
-}
-
-struct McpPreflightInput<'a> {
-    intent: pvault_core::biophysics::ConstructCompartmentIntent,
-    biophys: &'a pvault_core::biophysics::BiophysicsSummaryDto,
-    cleavage: &'a pvault_core::biophysics::CleavageMatureProfileDto,
-    buffer: &'a pvault_core::biophysics::IsoelectricBufferAuditDto,
-    soluble_core_crop: &'a pvault_core::biophysics::SolubleCoreCropDto,
-    violation_count: usize,
-    ultraconserved_error_count: usize,
-    has_3d: bool,
-}
-
-struct McpPreflightSummary {
-    status: pvault_core::biophysics::ConstructPreFlightStatus,
-    error_count: usize,
-    warning_count: usize,
-    skipped_count: usize,
-    pass_count: usize,
-    diagnostics: Vec<pvault_query::service::ConstructDiagnosticItemDto>,
-}
-
-fn build_mcp_construct_variants(
-    construct_residues: &[Residue],
-    soluble_core_crop: &pvault_core::biophysics::SolubleCoreCropDto,
-    prepared_3d: &pvault_query::service::PreparedCluster3dConstructAudit,
-    clade_profile: &pvault_query::reader::CladeConservationProfile,
-    aligned_query_cols: Option<&[Option<CentroidPos>]>,
-) -> Vec<pvault_query::service::SynthesizedConstructVariantDto> {
-    let mut cc_mask = vec![false; construct_residues.len()];
-    soluble_core_crop.mark_canonical_coiled_coil_heptad_mask(construct_residues, &mut cc_mask);
-    pvault_query::service::synthesize_variant_panel_with_context(
-        &pvault_query::service::VariantSynthesisContext {
-            header: "construct",
-            raw_residues: construct_residues,
-            soluble_core_crop,
-            surface_audit: prepared_3d.surface_audit.as_ref(),
-            construct_rescue: prepared_3d.construct_rescue.as_ref(),
-            clade_profile: Some(clade_profile),
-            aligned_query_cols,
-            quaternary_interface_mask: &cc_mask,
-        },
-    )
-}
-
-fn make_mcp_diag(
-    severity: pvault_core::biophysics::ConstructDiagnosticSeverity,
-    category: pvault_core::biophysics::ConstructDiagnosticCategory,
-    span_1based: Option<[u16; 2]>,
-    code: &str,
-    message: String,
-    remediation: Option<&str>,
-    action_kind: Option<&str>,
-) -> pvault_query::service::ConstructDiagnosticItemDto {
-    pvault_query::service::ConstructDiagnosticItemDto {
-        severity,
-        category,
-        chain_index: Some(0),
-        chain_header: None,
-        span_1based,
-        code: code.to_owned(),
-        message,
-        remediation: remediation.map(str::to_owned),
-        action_kind: action_kind.map(str::to_owned),
-        action_payload: None,
-    }
-}
-
-fn build_mcp_preflight_summary(input: &McpPreflightInput<'_>) -> McpPreflightSummary {
-    use pvault_core::biophysics::{
-        ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
+    let Some(first_cid) = unique_cid else {
+        anyhow::bail!("WHERE filter matched 0 clustered sequences");
     };
-
-    let mut diags = build_mcp_topology_and_buffer_diags(
-        input.intent,
-        input.biophys,
-        input.buffer,
-        input.soluble_core_crop,
-    );
-    if !input.has_3d {
-        diags.push(make_mcp_diag(
-            ConstructDiagnosticSeverity::Skipped,
-            ConstructDiagnosticCategory::SurfaceAndDisulfide,
-            None,
-            "SURFACE_3D_SKIPPED",
-            "No linked .p3d 3D structure resolved for cluster; 3D SAP-8Å, PROPKA-lite 3D pI, and 3D disulfide checks skipped."
-                .to_owned(),
-            None,
-            None,
-        ));
-    }
-    diags.extend(build_mcp_nt_and_violation_diags(
-        input.cleavage,
-        input.violation_count,
-        input.ultraconserved_error_count,
-    ));
-    diags.sort_by_key(|a| std::cmp::Reverse(a.severity));
-    let error_count = diags
-        .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Error)
-        .count();
-    let warning_count = diags
-        .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Warning)
-        .count();
-    let skipped_count = diags
-        .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Skipped)
-        .count();
-    let pass_count = diags
-        .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Pass)
-        .count();
-    McpPreflightSummary {
-        status: ConstructPreFlightStatus::from_counts(error_count, warning_count),
-        error_count,
-        warning_count,
-        skipped_count,
-        pass_count,
-        diagnostics: diags,
-    }
-}
-
-fn build_mcp_topology_and_buffer_diags(
-    intent: pvault_core::biophysics::ConstructCompartmentIntent,
-    biophys: &pvault_core::biophysics::BiophysicsSummaryDto,
-    buffer: &pvault_core::biophysics::IsoelectricBufferAuditDto,
-    soluble_core_crop: &pvault_core::biophysics::SolubleCoreCropDto,
-) -> Vec<pvault_query::service::ConstructDiagnosticItemDto> {
-    use pvault_core::biophysics::{
-        ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
-    };
-
-    let mut diags = Vec::with_capacity(5);
-    if biophys.tm_helices > 0 && intent != ConstructCompartmentIntent::Membrane {
-        let can_crop_tm =
-            soluble_core_crop.crop_applied && !soluble_core_crop.contains_transmembrane_helix();
-        let mut tm_diag = make_mcp_diag(
-            ConstructDiagnosticSeverity::Warning,
-            ConstructDiagnosticCategory::TopologyAndIntent,
-            soluble_core_crop.primary_tm_span_1based(),
-            "TM_HELIX_SOLUBLE_MISMATCH",
-            format!(
-                "{} TM helix span(s) detected under {} intent.",
-                biophys.tm_helices,
-                intent.as_str()
-            ),
-            Some("Apply soluble-core crop or switch intent to membrane."),
-            can_crop_tm.then_some("crop_soluble_core"),
+    if !extra_cids.is_empty() {
+        let mut all = vec![first_cid.get()];
+        all.extend(extra_cids);
+        anyhow::bail!(
+            "WHERE filter spans multiple clusters ({all:?}); pass explicit cluster_id or family_name"
         );
-        if can_crop_tm {
-            tm_diag.action_payload = Some(format!(
-                "{}:{}",
-                soluble_core_crop.recommended_start_pos, soluble_core_crop.recommended_end_pos
-            ));
-        }
-        diags.push(tm_diag);
-    } else {
-        diags.push(make_mcp_diag(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::TopologyAndIntent,
-            None,
-            "TOPOLOGY_INTENT_PASS",
-            format!(
-                "TM helix topology ({} TM) matches {} intent.",
-                biophys.tm_helices,
-                intent.as_str()
-            ),
-            None,
-            None,
-        ));
     }
-    if buffer.in_precipitation_zone {
-        let rem = format!(
-            "Shift buffer to {} or {}.",
-            buffer.recommended_acidic_buffer, buffer.recommended_basic_buffer
-        );
-        diags.push(make_mcp_diag(
-            ConstructDiagnosticSeverity::Warning,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            None,
-            "ISOELECTRIC_BUFFER_CRASH_PH74",
-            format!(
-                "Mature pI {:.2} (net charge {:+.1} at pH 7.4) is in the isoelectric precipitation zone.",
-                buffer.active_pi, buffer.net_charge_ph74
-            ),
-            Some(&rem),
-            None,
-        ));
-    } else {
-        diags.push(make_mcp_diag(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::BufferAndIsoelectric,
-            None,
-            "BUFFER_SOLUBILITY_PH74_PASS",
-            format!(
-                "Safe pH 7.4 solubility buffer window (pI {:.2}, Z = {:+.1}).",
-                buffer.active_pi, buffer.net_charge_ph74
-            ),
-            None,
-            None,
-        ));
-    }
-    diags
+    Ok(first_cid)
 }
 
-fn build_mcp_nt_and_violation_diags(
-    cleavage: &pvault_core::biophysics::CleavageMatureProfileDto,
-    violation_count: usize,
-    ultraconserved_error_count: usize,
-) -> [pvault_query::service::ConstructDiagnosticItemDto; 2] {
-    use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
-
-    let nt_span = Some([cleavage.mature_start_1based, cleavage.mature_start_1based]);
-    let nt_diag = if cleavage.nt_pyroglutamate_risk {
-        make_mcp_diag(
-            ConstructDiagnosticSeverity::Warning,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            nt_span,
-            "MATURE_NT_PYROGLUTAMATE_RISK",
-            format!(
-                "Mature N-terminus '{}' risks pyroglutamate cyclization.",
-                cleavage.neo_n_terminus
-            ),
-            Some("Use TEV (ENLYFQ/G) or SUMO scarless cleavage."),
-            None,
-        )
-    } else {
-        make_mcp_diag(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::CleavageAndTermini,
-            nt_span,
-            "N_TERM_HALF_LIFE_PASS",
-            format!(
-                "Mature N-terminus '{}' has no pyroglutamate cyclization risk.",
-                cleavage.neo_n_terminus
-            ),
-            None,
-            None,
-        )
-    };
-    let viol_diag = if ultraconserved_error_count > 0 {
-        make_mcp_diag(
-            ConstructDiagnosticSeverity::Error,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            None,
-            "ULTRACONSERVED_VIOLATION",
-            format!(
-                "{violation_count} conserved MSA column violation(s) detected ({ultraconserved_error_count} ultraconserved/active-site error(s))."
-            ),
-            Some(
-                "Restore wild-type clade consensus at ultraconserved / active-site / cofactor positions.",
-            ),
-            None,
-        )
-    } else if violation_count > 0 {
-        make_mcp_diag(
-            ConstructDiagnosticSeverity::Warning,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            None,
-            "CONSERVED_COLUMN_VIOLATIONS",
-            format!("{violation_count} conserved MSA column warning(s) detected."),
-            Some("Inspect violations array if wild-type consensus stability is required."),
-            None,
-        )
-    } else {
-        make_mcp_diag(
-            ConstructDiagnosticSeverity::Pass,
-            ConstructDiagnosticCategory::EvolutionaryEpistasis,
-            None,
-            "CLADE_CONSERVATION_PASS",
-            "0 conserved MSA column violations detected.".to_owned(),
-            None,
-            None,
-        )
-    };
-    [nt_diag, viol_diag]
-}
-
-fn compute_mcp_mature_buffer_audit(
-    construct_residues: &[Residue],
-    cleavage_profile: &pvault_core::biophysics::CleavageMatureProfileDto,
-    pi_3d: Option<f32>,
-) -> pvault_core::biophysics::IsoelectricBufferAuditDto {
-    let mature_start_idx = usize::from(cleavage_profile.mature_start_1based.saturating_sub(1))
-        .min(construct_residues.len());
-    let mature_end_idx = usize::from(cleavage_profile.mature_end_1based)
-        .min(construct_residues.len())
-        .max(mature_start_idx);
-    let mature_slice = &construct_residues[mature_start_idx..mature_end_idx];
-    let mut buffer_audit =
-        pvault_core::biophysics::evaluate_isoelectric_buffer_audit(if mature_slice.is_empty() {
-            construct_residues
-        } else {
-            mature_slice
-        });
-    buffer_audit.attach_3d_pi(pi_3d);
-    buffer_audit
-}
-
-fn attach_optional_mcp_construct_fields(
-    out: &mut Value,
-    inter_domain_linkers: &[pvault_core::biophysics::InterDomainLinkerAuditDto],
-    prepared_3d: &pvault_query::service::PreparedCluster3dConstructAudit,
-    variants: &[pvault_query::service::SynthesizedConstructVariantDto],
-) -> anyhow::Result<()> {
-    if let Some(obj) = out.as_object_mut() {
-        if !inter_domain_linkers.is_empty() {
-            obj.insert(
-                "inter_domain_linkers".to_owned(),
-                serde_json::to_value(inter_domain_linkers)?,
-            );
-        }
-        if let Some(ref surf) = prepared_3d.surface_audit {
-            obj.insert("surface_audit".to_owned(), serde_json::to_value(surf)?);
-        }
-        if let Some(ref rescue) = prepared_3d.construct_rescue {
-            obj.insert("construct_rescue".to_owned(), serde_json::to_value(rescue)?);
-        }
-        if !variants.is_empty() {
-            obj.insert(
-                "recommended_variants".to_owned(),
-                serde_json::to_value(variants)?,
-            );
-        }
+fn infer_mcp_cluster_id(
+    explicit_cid: Option<ClusterId>,
+    report: &ConstructAuditReportDto,
+) -> Option<u32> {
+    if let Some(cid) = explicit_cid {
+        return Some(cid.get());
     }
-    Ok(())
+    if report.chains.len() == 1 {
+        return report.chains[0]
+            .cluster_id
+            .or_else(|| report.epistasis.as_ref().map(|e| e.cluster_id.get()));
+    }
+    if report.chains.is_empty() {
+        return report.epistasis.as_ref().map(|e| e.cluster_id.get());
+    }
+    None
 }

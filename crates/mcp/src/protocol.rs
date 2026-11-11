@@ -674,23 +674,6 @@ impl InspectClusterParams {
     }
 }
 
-/// Mutually exclusive audit mode for `pvault_evaluate_construct`.
-#[derive(Clone, Debug)]
-pub enum ConstructAuditMode {
-    ViolationsOnly {
-        construct_residues: Vec<Residue>,
-    },
-    EpistasisOnly {
-        max_active_cols: usize,
-        top_k: usize,
-    },
-    ViolationsAndEpistasis {
-        construct_residues: Vec<Residue>,
-        max_active_cols: usize,
-        top_k: usize,
-    },
-}
-
 /// Typed parameters for `pvault_evaluate_construct`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct EvaluateConstructParams {
@@ -702,6 +685,10 @@ pub struct EvaluateConstructParams {
     pub family_name: Option<String>,
     #[serde(default)]
     pub construct_seq: Option<String>,
+    #[serde(default, alias = "fasta", alias = "query")]
+    pub fasta_query: Option<String>,
+    #[serde(default)]
+    pub pairing_strategy: Option<String>,
     #[serde(default)]
     pub construct_seqs: Option<Vec<String>>,
     #[serde(default)]
@@ -729,42 +716,75 @@ impl EvaluateConstructParams {
         pvault_core::biophysics::ConstructCompartmentIntent::parse_str(self.intent.as_deref())
     }
 
-    /// Resolves wire parameters into a validated [`ConstructAuditMode`].
-    pub fn resolve_audit_mode(&self) -> anyhow::Result<ConstructAuditMode> {
-        let construct_residues: Vec<Residue> = self
+    /// Resolves the multi-chain paralog pairing strategy (defaulting to greedy best-identity).
+    #[must_use]
+    pub fn resolve_pairing_strategy(&self) -> ParalogPairingStrategy {
+        ParalogPairingStrategy::from_wire_strategy(self.pairing_strategy.as_deref(), 20)
+    }
+
+    /// Validates and returns the effective `fasta_or_seq` input (`""` when omitted), rejecting
+    /// conflicting `construct_seq` vs. `fasta_query` or explicit non-amino-acid strings.
+    pub fn resolve_fasta_or_seq(&self) -> anyhow::Result<&str> {
+        let cs = self
             .construct_seq
             .as_deref()
-            .map(pvault_core::epistasis::extract_construct_residues_clean)
-            .unwrap_or_default();
-        if self
-            .construct_seq
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let fq = self
+            .fasta_query
             .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            && construct_residues.is_empty()
-        {
-            anyhow::bail!("construct_seq must contain at least one canonical amino acid");
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw = match (cs, fq) {
+            (Some(a), Some(b)) if a != b => {
+                anyhow::bail!("Specify either construct_seq or fasta_query, not both")
+            }
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => return Ok(""),
+        };
+        let parsed = pvault_query::service::parse_audit_chains_tolerant(raw);
+        if parsed.chains.is_empty() {
+            anyhow::bail!(
+                "construct_seq / fasta_query must contain at least one canonical amino acid"
+            );
         }
+        Ok(raw)
+    }
+
+    /// Validates `max_active_cols` (`2..=64`, default `48`).
+    pub fn resolve_max_active_cols(&self) -> anyhow::Result<usize> {
+        match self.max_active_cols {
+            Some(cols) => {
+                anyhow::ensure!(
+                    (2..=64).contains(&cols),
+                    "max_active_cols must be in 2..=64 (got {cols})"
+                );
+                Ok(cols)
+            }
+            None => Ok(pvault_query::service::DEFAULT_MAX_ACTIVE_COLS),
+        }
+    }
+
+    /// Validates `top_k` (`1..=64`, default `8`).
+    pub fn resolve_top_k(&self) -> anyhow::Result<usize> {
+        match self.top_k {
+            Some(k) => {
+                anyhow::ensure!((1..=64).contains(&k), "top_k must be in 1..=64 (got {k})");
+                Ok(k)
+            }
+            None => Ok(8),
+        }
+    }
+
+    /// Determines whether `ConstructAuditReportDto::epistasis` (`ColumnEpistasisReport`) should be populated.
+    #[must_use]
+    pub fn resolve_include_epistasis(&self, fasta_or_seq: &str) -> bool {
         let has_batch_or_dms = self.construct_seqs.as_ref().is_some_and(|v| !v.is_empty())
             || self.scan_mutagenesis_span.is_some();
-        let wants_epistasis = self.include_epistasis
+        self.include_epistasis
             || self.max_active_cols.is_some()
-            || self.top_k.is_some()
-            || (construct_residues.is_empty() && !has_batch_or_dms);
-        let max_active_cols = self.max_active_cols.unwrap_or(32).clamp(2, 64);
-        let top_k = self.top_k.unwrap_or(8).clamp(1, 16);
-
-        match (!construct_residues.is_empty(), wants_epistasis) {
-            (true, false) => Ok(ConstructAuditMode::ViolationsOnly { construct_residues }),
-            (false, _) => Ok(ConstructAuditMode::EpistasisOnly {
-                max_active_cols,
-                top_k,
-            }),
-            (true, true) => Ok(ConstructAuditMode::ViolationsAndEpistasis {
-                construct_residues,
-                max_active_cols,
-                top_k,
-            }),
-        }
+            || (fasta_or_seq.is_empty() && !has_batch_or_dms)
     }
 }
 
@@ -998,7 +1018,7 @@ fn schema_filter_metadata() -> Value {
             "type": "object",
             "properties": {
                 "vault": { "type": "string", "description": "Vault, 'all', or 'v1,v2'." },
-                "where": { "type": "string", "description": "Filter (e.g. \"tax_id = 9606 AND ec ^= '2.4.' AND location = 'Cytoplasm'\" or \"@h_0001\")." },
+                "where": { "type": "string", "description": "WHERE filter or @h_xxxx handle." },
                 "offset": { "type": "integer", "description": "0-based page offset." },
                 "limit": { "type": "integer", "description": "Preview rows (0..=16)." },
                 "sort": { "type": "string", "description": "Sort: seq_id_asc, len_desc, pct_id_desc, members_desc, gravy_asc, pi_asc, mw_desc." },
@@ -1147,23 +1167,25 @@ fn schema_materialize_msa() -> Value {
 fn schema_evaluate_construct() -> Value {
     json!({
         "name": "pvault_evaluate_construct",
-        "description": "Audit construct ΔE fitness, rank batch constructs, or scan windowed DMS & MI_APC epistasis.",
+        "description": "Audit monomer/multimer constructs, ΔE fitness, batch ranking, & DMS/epistasis.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "vault": { "type": "string", "description": "Vault name." },
                 "cluster_id": { "type": "integer", "description": "Numeric cluster_id." },
-                "family_name": { "type": "string", "description": "Family name if cluster_id omitted." },
-                "construct_seq": { "type": "string", "description": "Construct sequence for ΔE audit." },
-                "construct_seqs": { "type": "array", "description": "Up to 128 constructs for batch ranking." },
-                "scan_mutagenesis_span": { "type": "array", "description": "1-based [col_start, col_end] DMS window (<=64 cols)." },
-                "output_path": { "type": "string", "description": "Path to export full batch/DMS JSON." },
-                "where": { "type": "string", "description": "WHERE filter or @h_xxxx handle." },
+                "family_name": { "type": "string", "description": "Family name." },
+                "construct_seq": { "type": "string", "description": "Sequence or inline FASTA." },
+                "fasta_query": { "type": "string", "description": "Monomer/multimer FASTA." },
+                "pairing_strategy": { "type": "string", "enum": ["greedy", "best", "operon"], "description": "Multimer pairing." },
+                "construct_seqs": { "type": "array", "description": "<=128 batch constructs." },
+                "scan_mutagenesis_span": { "type": "array", "description": "1-based [start, end] DMS span (<=64)." },
+                "output_path": { "type": "string", "description": "Full report JSON path." },
+                "where": { "type": "string", "description": "WHERE filter or @h_xxxx." },
                 "include_epistasis": { "type": "boolean", "description": "Include MI_APC couplings." },
-                "include_rescue": { "type": "boolean", "description": "Include PROSS/SERp/N-degron rescue." },
+                "include_rescue": { "type": "boolean", "description": "Include PROSS/SERp rescue." },
                 "intent": { "type": "string", "enum": ["cytosolic", "secreted", "membrane"], "description": "Compartment intent." },
-                "max_active_cols": { "type": "integer", "description": "Active columns (2..=64)." },
-                "top_k": { "type": "integer", "description": "Top pairs/mutants (1..=16)." }
+                "max_active_cols": { "type": "integer", "description": "Active cols (2..=64)." },
+                "top_k": { "type": "integer", "description": "Top pairs/mutants (1..=64)." }
             }
         }
     })

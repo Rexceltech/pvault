@@ -26,10 +26,10 @@ const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "most_conserved_columns",
     "top_tax_ids",
     "sample_members",
-    "violations",
-    "top_couplings",
     "pair_distances",
     "batch_leaderboard",
+    "diagnostics",
+    "shared_pdb_assemblies",
     "top_single_mutants",
     "top_double_mutants",
 ];
@@ -142,16 +142,24 @@ const NESTED_TRIMMABLE_PREVIEW_ARRAYS: &[(&str, &str)] = &[
     ("spatial_conservation", "disulfide_pairs"),
     ("spatial_conservation", "exposed_free_cysteines"),
     ("spatial_conservation", "electrostatic_patches"),
-    ("soluble_core_crop", "topology_spans"),
-    ("soluble_core_crop", "rationale"),
+    ("epistasis", "top_couplings"),
     ("dms_window", "top_double_mutants"),
     ("dms_window", "top_single_mutants"),
+];
+
+const CHAIN_ELEMENT_TRIMMABLE_ARRAYS: &[&str] = &[
+    "recommended_variants",
+    "backup_orthologs",
+    "violations",
+    "inter_domain_linkers",
+    "chemical_liabilities",
 ];
 
 #[derive(Copy, Clone)]
 enum TrimmableArrayTarget {
     TopLevel(&'static str),
     Nested(&'static str, &'static str),
+    ChainElement(usize, &'static str),
 }
 
 fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'static str, usize)> {
@@ -182,8 +190,34 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
         }
     }
 
+    if let Some(chains) = obj.get("chains").and_then(Value::as_array) {
+        for (idx, chain_val) in chains.iter().enumerate() {
+            for &child_key in CHAIN_ELEMENT_TRIMMABLE_ARRAYS {
+                if let Some(arr_len) = chain_val
+                    .get(child_key)
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    && arr_len > best_len
+                {
+                    best_len = arr_len;
+                    best_target = Some(TrimmableArrayTarget::ChainElement(idx, child_key));
+                }
+            }
+        }
+        if best_target.is_none() && chains.len() > 1 {
+            best_target = Some(TrimmableArrayTarget::TopLevel("chains"));
+        }
+    }
+
     match best_target? {
         TrimmableArrayTarget::TopLevel(key) => {
+            if key == "chains" && !obj.contains_key("chain_count") {
+                let n = obj
+                    .get("chains")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                obj.insert("chain_count".to_owned(), json!(n));
+            }
             let arr = obj.get_mut(key).and_then(Value::as_array_mut)?;
             arr.pop();
             Some((key, arr.len()))
@@ -193,6 +227,17 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
                 .get_mut(parent_key)
                 .and_then(Value::as_object_mut)
                 .and_then(|p| p.get_mut(child_key))
+                .and_then(Value::as_array_mut)?;
+            arr.pop();
+            Some((child_key, arr.len()))
+        }
+        TrimmableArrayTarget::ChainElement(idx, child_key) => {
+            let arr = obj
+                .get_mut("chains")
+                .and_then(Value::as_array_mut)
+                .and_then(|chains| chains.get_mut(idx))
+                .and_then(Value::as_object_mut)
+                .and_then(|c| c.get_mut(child_key))
                 .and_then(Value::as_array_mut)?;
             arr.pop();
             Some((child_key, arr.len()))
