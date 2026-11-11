@@ -9,8 +9,10 @@ use super::audit::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus,
     DiagnosticActionKind, SharedPdbAssemblyDto,
 };
+use crate::reader::ViolationSeverityTier;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
+    SolubleCoreCropDto,
 };
 
 pub(super) fn build_single_chain_diagnostics(
@@ -345,7 +347,7 @@ fn append_chain_boundary_cap_diagnostic(
             action_payload: actionable
                 .then(|| format!("{}:{}", cap.snapped_start_1based, cap.snapped_end_1based)),
         });
-    } else {
+    } else if !chain.soluble_core_crop.crop_applied {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Pass,
             category: ConstructDiagnosticCategory::CleavageAndTermini,
@@ -618,6 +620,29 @@ fn append_chain_tm_diagnostics(
     }
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IdrLocusKind {
+    ExcisedTerminal = 1,
+    RetainedInternalWithinCrop = 2,
+    RetainedFullLength = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<IdrLocusKind>>() == 1);
+
+fn classify_idr_locus(crop: &SolubleCoreCropDto, idr_span: Option<[u16; 2]>) -> IdrLocusKind {
+    if !crop.crop_applied {
+        return IdrLocusKind::RetainedFullLength;
+    }
+    if let Some([idr_s, idr_e]) = idr_span
+        && idr_s >= crop.recommended_start_pos
+        && idr_e <= crop.recommended_end_pos
+    {
+        return IdrLocusKind::RetainedInternalWithinCrop;
+    }
+    IdrLocusKind::ExcisedTerminal
+}
+
 fn append_chain_disorder_and_gravy_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -625,27 +650,62 @@ fn append_chain_disorder_and_gravy_diagnostics(
 ) {
     let crop = &chain.soluble_core_crop;
     if chain.longest_idr >= 50 {
+        let idr_span = crop.longest_idr_span_1based();
+        let locus = classify_idr_locus(crop, idr_span);
+        let (remediation, action_kind, action_payload) = match locus {
+            IdrLocusKind::ExcisedTerminal => (
+                format!(
+                    "Crop disordered terminal tail(s) to structured core ({}..={}).",
+                    crop.recommended_start_pos, crop.recommended_end_pos
+                ),
+                Some(DiagnosticActionKind::CropCore.into()),
+                Some(format!(
+                    "{}:{}",
+                    crop.recommended_start_pos, crop.recommended_end_pos
+                )),
+            ),
+            IdrLocusKind::RetainedInternalWithinCrop => {
+                let span_lbl = idr_span.map_or_else(
+                    || "internal linker".to_owned(),
+                    |[s, e]| format!("aa {s}..={e}"),
+                );
+                (
+                    format!(
+                        "Internal low-complexity/disordered linker ({span_lbl}) sits inside soluble core ({}..={}) and is not removed by terminal cropping; consider internal loop deletion (Δloop -> GGS) or isolated sub-domain constructs.",
+                        crop.recommended_start_pos, crop.recommended_end_pos
+                    ),
+                    None,
+                    None,
+                )
+            }
+            IdrLocusKind::RetainedFullLength => {
+                let span_lbl = idr_span.map_or_else(
+                    || "internal segment".to_owned(),
+                    |[s, e]| format!("aa {s}..={e}"),
+                );
+                (
+                    format!(
+                        "Internal low-complexity/disordered region ({span_lbl}) sits between N/C-terminal segments and is not removed by terminal cropping; consider internal loop deletion (Δloop -> GGS) or isolated sub-domain constructs."
+                    ),
+                    None,
+                    None,
+                )
+            }
+        };
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::TopologyAndIntent,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
-            span_1based: crop.longest_idr_span_1based(),
+            span_1based: idr_span,
             code: "LONG_DISORDERED_SEGMENT".to_owned(),
             message: format!(
                 "Long low-complexity/disordered region detected (longest IDR = {} aa >= 50 aa); elevated proteolysis and crystallization risk.",
                 chain.longest_idr
             ),
-            remediation: Some(format!(
-                "Crop disordered terminal tail(s) to structured core ({}..={}).",
-                crop.recommended_start_pos, crop.recommended_end_pos
-            )),
-            action_kind: crop
-                .crop_applied
-                .then(|| DiagnosticActionKind::CropCore.into()),
-            action_payload: crop
-                .crop_applied
-                .then(|| format!("{}:{}", crop.recommended_start_pos, crop.recommended_end_pos)),
+            remediation: Some(remediation),
+            action_kind,
+            action_payload,
         });
     }
 
@@ -969,6 +1029,14 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
         );
     if cys_warn {
         let first_cys = surf.exposed_free_cysteines[0].residue_1based;
+        let metal_clause = if surf.metal_coordinated_cysteines_count > 0 {
+            format!(
+                ", {} metal-coordinated Cys",
+                surf.metal_coordinated_cysteines_count
+            )
+        } else {
+            String::new()
+        };
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -977,7 +1045,7 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
             span_1based: Some([first_cys, first_cys]),
             code: "EXPOSED_FREE_CYSTEINE_3D".to_owned(),
             message: format!(
-                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure (HSE-up <= 12; {} disulfide pair(s), {} buried free Cys).",
+                "{} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
                 surf.exposed_free_cysteines.len(),
                 surf.disulfide_pairs.len(),
                 surf.buried_free_cysteines_count
@@ -1166,19 +1234,21 @@ fn append_chain_evolutionary_diagnostics(
         let has_critical = chain
             .violations
             .iter()
-            .any(|v| v.in_cofactor_contact || v.shannon_entropy_bits <= 0.15);
+            .any(|v| v.severity_tier == ViolationSeverityTier::UltraconservedError);
         let span_pos = first_v
             .query_pos_1based
             .unwrap_or(first_v.centroid_col_1based);
-        let (sev, code) = if has_critical {
+        let (sev, code, rem) = if has_critical {
             (
                 ConstructDiagnosticSeverity::Error,
                 "ULTRACONSERVED_VIOLATION",
+                "Restore wild-type clade consensus residue(s) at ultraconserved / active-site / cofactor-contact positions.",
             )
         } else {
             (
                 ConstructDiagnosticSeverity::Warning,
                 "CONSERVED_COLUMN_VIOLATION",
+                "Inspect conservative or moderate-entropy clade substitutions if wild-type consensus stability is required.",
             )
         };
         let cofactor_tag = if first_v.in_cofactor_contact {
@@ -1200,7 +1270,7 @@ fn append_chain_evolutionary_diagnostics(
                 first_v.conserved_residue,
                 first_v.shannon_entropy_bits,
             ),
-            remediation: Some("Restore wild-type clade consensus residue(s) at ultraconserved / cofactor-contact positions.".to_owned()),
+            remediation: Some(rem.to_owned()),
             action_kind: None,
             action_payload: None,
         });

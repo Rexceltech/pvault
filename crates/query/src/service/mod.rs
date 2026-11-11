@@ -26,7 +26,7 @@ pub use crate::dsl::{
     PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
 };
 pub use crate::prosite::MatchedCatalogMotifDto;
-pub use crate::reader::PrositeScanMode;
+pub use crate::reader::{PrositeScanMode, ViolationSeverityTier};
 pub use audit::{
     ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,

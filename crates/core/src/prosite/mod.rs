@@ -30,8 +30,9 @@ pub use self::ast::*;
 pub use self::catalog::{
     CuratedMotifEntry, MAX_SPANS_PER_MATCHED_MOTIF, MatchedCatalogMotifDto, MotifCatalogPageDto,
     MotifCatalogSource, MotifCategory, MotifSpanDto, NamedMotifDto, PrositeCatalogEntry,
-    ResolvedNamedMotif, is_high_frequency_catalog_motif, resolve_named_motif, scan_sequence_motifs,
-    search_motif_catalog, suggest_named_motifs,
+    ResolvedNamedMotif, StructuralMetalMotifSpan, extract_curated_structural_metal_clusters,
+    is_high_frequency_catalog_motif, mark_catalytic_and_cofactor_conserved_residues,
+    resolve_named_motif, scan_sequence_motifs, search_motif_catalog, suggest_named_motifs,
 };
 pub use self::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
 pub use self::evaluator::*;

@@ -745,8 +745,7 @@ impl<S: VaultStorage> McpServer<S> {
             pvault_core::biophysics::BiophysicsSummaryDto::from_residues(ctx.construct_residues);
         let sp_cleavage_pos =
             pvault_core::biophysics::signal_peptide_cleavage_pos(ctx.construct_residues);
-        let soluble_core_crop =
-            pvault_core::biophysics::compute_soluble_core_crop(ctx.construct_residues);
+        let soluble_core_crop = &prepared_3d.soluble_core_crop;
         biophys.longest_idr = soluble_core_crop.max_idr_span_len_q();
         let cleavage_profile = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(
             ctx.construct_residues,
@@ -758,7 +757,7 @@ impl<S: VaultStorage> McpServer<S> {
             pvault_core::biophysics::audit_inter_domain_linkers(ctx.construct_residues, &[], None);
         let variants = build_mcp_construct_variants(
             ctx.construct_residues,
-            &soluble_core_crop,
+            soluble_core_crop,
             &prepared_3d,
             ctx.clade_profile,
             summary.aligned_query_cols.as_deref(),
@@ -768,8 +767,9 @@ impl<S: VaultStorage> McpServer<S> {
             biophys: &biophys,
             cleavage: &cleavage_profile,
             buffer: &buffer_audit,
-            soluble_core_crop: &soluble_core_crop,
+            soluble_core_crop,
             violation_count: summary.violation_count,
+            ultraconserved_error_count: summary.ultraconserved_error_count,
             has_3d: prepared_3d.surface_audit.is_some(),
         });
         let mut out = json!({
@@ -834,11 +834,19 @@ impl<S: VaultStorage> McpServer<S> {
                 pct_id_to_centroid: None,
                 cov_to_centroid: None,
                 violation_count: 0,
+                ultraconserved_error_count: 0,
                 violations: Vec::new(),
                 aligned_query_cols: None,
             };
         };
         let violation_count = eval.violations.len();
+        let ultraconserved_error_count = eval
+            .violations
+            .iter()
+            .filter(|v| {
+                v.severity_tier == pvault_query::reader::ViolationSeverityTier::UltraconservedError
+            })
+            .count();
         let violations: Vec<Value> = eval
             .violations
             .iter()
@@ -861,7 +869,7 @@ impl<S: VaultStorage> McpServer<S> {
                         "actual_residue": char::from(actual.to_ascii_upper()).to_string(),
                     }),
                 };
-                let in_cofactor_contact = contact_positions.binary_search(&v.centroid_col.0).is_ok();
+                let in_cofactor_contact = contact_positions.contains(&v.centroid_col.0);
                 json!({
                     "centroid_col": v.centroid_col.0,
                     "centroid_col_1based": v.centroid_col.0.saturating_add(1),
@@ -877,6 +885,7 @@ impl<S: VaultStorage> McpServer<S> {
             pct_id_to_centroid: Some(eval.pct_id_to_centroid.get()),
             cov_to_centroid: Some(eval.cov_to_centroid.get()),
             violation_count,
+            ultraconserved_error_count,
             violations,
             aligned_query_cols: Some(eval.query_to_centroid_col),
         }
@@ -887,6 +896,7 @@ struct ConstructViolationsSummary {
     pct_id_to_centroid: Option<u8>,
     cov_to_centroid: Option<u8>,
     violation_count: usize,
+    ultraconserved_error_count: usize,
     violations: Vec<Value>,
     aligned_query_cols: Option<Vec<Option<CentroidPos>>>,
 }
@@ -909,6 +919,7 @@ struct McpPreflightInput<'a> {
     buffer: &'a pvault_core::biophysics::IsoelectricBufferAuditDto,
     soluble_core_crop: &'a pvault_core::biophysics::SolubleCoreCropDto,
     violation_count: usize,
+    ultraconserved_error_count: usize,
     has_3d: bool,
 }
 
@@ -993,6 +1004,7 @@ fn build_mcp_preflight_summary(input: &McpPreflightInput<'_>) -> McpPreflightSum
     diags.extend(build_mcp_nt_and_violation_diags(
         input.cleavage,
         input.violation_count,
+        input.ultraconserved_error_count,
     ));
     diags.sort_by_key(|a| std::cmp::Reverse(a.severity));
     let error_count = diags
@@ -1107,6 +1119,7 @@ fn build_mcp_topology_and_buffer_diags(
 fn build_mcp_nt_and_violation_diags(
     cleavage: &pvault_core::biophysics::CleavageMatureProfileDto,
     violation_count: usize,
+    ultraconserved_error_count: usize,
 ) -> [pvault_query::service::ConstructDiagnosticItemDto; 2] {
     use pvault_core::biophysics::{ConstructDiagnosticCategory, ConstructDiagnosticSeverity};
 
@@ -1138,14 +1151,28 @@ fn build_mcp_nt_and_violation_diags(
             None,
         )
     };
-    let viol_diag = if violation_count > 0 {
+    let viol_diag = if ultraconserved_error_count > 0 {
+        make_mcp_diag(
+            ConstructDiagnosticSeverity::Error,
+            ConstructDiagnosticCategory::EvolutionaryEpistasis,
+            None,
+            "ULTRACONSERVED_VIOLATION",
+            format!(
+                "{violation_count} conserved MSA column violation(s) detected ({ultraconserved_error_count} ultraconserved/active-site error(s))."
+            ),
+            Some(
+                "Restore wild-type clade consensus at ultraconserved / active-site / cofactor positions.",
+            ),
+            None,
+        )
+    } else if violation_count > 0 {
         make_mcp_diag(
             ConstructDiagnosticSeverity::Warning,
             ConstructDiagnosticCategory::EvolutionaryEpistasis,
             None,
             "CONSERVED_COLUMN_VIOLATIONS",
-            format!("{violation_count} conserved MSA column violation(s) detected."),
-            Some("Inspect violations array to restore wild-type consensus."),
+            format!("{violation_count} conserved MSA column warning(s) detected."),
+            Some("Inspect violations array if wild-type consensus stability is required."),
             None,
         )
     } else {

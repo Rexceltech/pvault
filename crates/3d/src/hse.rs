@@ -364,6 +364,7 @@ pub struct HseSapInput<'a> {
     pub quaternary_interface_mask: Option<&'a [bool]>,
     pub topology_exclude_mask: Option<&'a [bool]>,
     pub dipole_exclude_mask: Option<&'a [bool]>,
+    pub motif_metal_ligand_mask: Option<&'a [bool]>,
     pub propka_domain: PropkaDomainSpec<'a>,
 }
 
@@ -379,6 +380,7 @@ impl<'a> HseSapInput<'a> {
             quaternary_interface_mask: None,
             topology_exclude_mask: None,
             dipole_exclude_mask: None,
+            motif_metal_ligand_mask: None,
             propka_domain: PropkaDomainSpec::FullAtomChain,
         }
     }
@@ -954,14 +956,13 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
         None
     };
 
-    let cys_audit = audit_3d_cysteines(
-        atoms,
+    let cys_audit = audit_3d_cysteines(input, &frames);
+    let sap_elec = compute_sap_and_electrostatics(
+        input,
         &frames,
-        input.residues,
-        input.quaternary_interface_mask,
-        input.topology_exclude_mask,
+        &cys_audit.per_residue_state,
+        cys_audit.metal_coordinated_cysteines_count > 0,
     );
-    let sap_elec = compute_sap_and_electrostatics(input, &frames, &cys_audit.per_residue_state);
     build_spatial_summary_and_hotspots(&frames, &map_buf, morans_i_8a, input, sap_elec, cys_audit)
 }
 
@@ -978,6 +979,9 @@ struct SapAndElectrostaticsOutcome {
 const DIPOLE_IDR_BREAK_MIN_LEN: usize = 30;
 const DIPOLE_TM_BREAK_MIN_LEN: usize = 18;
 const DIPOLE_MIN_DOMAIN_ACTIVE_RESIDUES: usize = 20;
+const DOMAK_MIN_CONTACT_PAIRS: usize = 5;
+const DOMAK_MIN_SEQ_SEP: usize = 5;
+const DOMAK_CONTACT_DIST_SQ_MAX: f32 = 100.0;
 
 #[inline]
 fn is_mask_set(mask: Option<&[bool]>, idx: usize) -> bool {
@@ -1020,10 +1024,50 @@ fn is_quality_track_structured(
     }
 }
 
+#[inline]
+fn exposed_hydro_for_residue(aa_idx: usize, hse_up: u8) -> f32 {
+    if aa_idx >= 20 {
+        return 0.0;
+    }
+    let kd = KYTE_DOOLITTLE_HYDROPATHY[aa_idx];
+    let exposure = (1.0 - f32::from(hse_up) / 20.0).max(0.0);
+    if kd > 0.0 {
+        exposure * kd
+    } else if kd < -0.4 {
+        // Signed hydrophilic gatekeeper reduction (shifted so Gly = -0.4 -> 0.0; Chennamsetty et al., 2009)
+        exposure * (kd + 0.4) * 0.15
+    } else {
+        0.0
+    }
+}
+
+fn clear_masked_sap_scores(
+    sap: &mut [f32],
+    input: &HseSapInput<'_>,
+    cys_states: &[Option<CysRedoxState>],
+    has_metal_cys: bool,
+) {
+    if input.topology_exclude_mask.is_none()
+        && input.quaternary_interface_mask.is_none()
+        && !has_metal_cys
+    {
+        return;
+    }
+    for (i, s) in sap.iter_mut().enumerate() {
+        if is_mask_set(input.topology_exclude_mask, i)
+            || is_mask_set(input.quaternary_interface_mask, i)
+            || (has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated))
+        {
+            *s = 0.0;
+        }
+    }
+}
+
 fn compute_sap_and_electrostatics(
     input: &HseSapInput<'_>,
     frames: &[ResidueHseFrame],
     cys_states: &[Option<CysRedoxState>],
+    has_metal_cys: bool,
 ) -> SapAndElectrostaticsOutcome {
     let n = frames.len();
     let mut sap = vec![0.0f32; n];
@@ -1059,19 +1103,12 @@ fn compute_sap_and_electrostatics(
     for i in 0..len {
         let is_topo_excluded = is_mask_set(input.topology_exclude_mask, i);
         let is_interface = is_mask_set(input.quaternary_interface_mask, i);
+        let is_metal_cys = has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated);
         let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
         structured_flags[i] = !is_dipole_excluded
             && is_quality_track_structured(input.quality_track, exp_z_scores.as_deref(), i);
-        let aa_idx = seq[i].as_usize();
-        if !is_topo_excluded && !is_interface && aa_idx < 20 {
-            let kd = KYTE_DOOLITTLE_HYDROPATHY[aa_idx];
-            let exposure = (1.0 - f32::from(frames[i].up) / 20.0).max(0.0);
-            if kd > 0.0 {
-                exposed_hydro[i] = exposure * kd;
-            } else if kd < -0.4 {
-                // Signed hydrophilic gatekeeper reduction (shifted so Gly = -0.4 -> 0.0; Chennamsetty et al., 2009)
-                exposed_hydro[i] = exposure * (kd + 0.4) * 0.15;
-            }
+        if !is_topo_excluded && !is_interface && !is_metal_cys {
+            exposed_hydro[i] = exposed_hydro_for_residue(seq[i].as_usize(), frames[i].up);
         }
         sap[i] = exposed_hydro[i];
         if !is_topo_excluded {
@@ -1092,13 +1129,7 @@ fn compute_sap_and_electrostatics(
         phi: &mut phi,
         salt_bridges: &mut salt_bridges,
     });
-    for (i, s) in sap.iter_mut().enumerate().take(len) {
-        if is_mask_set(input.topology_exclude_mask, i)
-            || is_mask_set(input.quaternary_interface_mask, i)
-        {
-            *s = 0.0;
-        }
-    }
+    clear_masked_sap_scores(&mut sap[..len], input, cys_states, has_metal_cys);
 
     let (electrostatic_patches, dipole_moment_debye, dipole_per_100aa, high_viscosity_dipole_risk) =
         collect_electrostatic_patches_and_dipole(&ElectrostaticPatchDipoleInput {
@@ -1154,6 +1185,14 @@ struct DomainDipoleAccumulator {
 }
 
 #[derive(Copy, Clone)]
+struct DipoleStructuredSegment {
+    compartment_id: u16,
+    start_idx: usize,
+    end_idx: usize,
+    acc: DomainDipoleAccumulator,
+}
+
+#[derive(Copy, Clone)]
 struct FinalizedDomainDipole {
     domain_id: u16,
     start_idx: usize,
@@ -1195,6 +1234,25 @@ impl DomainDipoleAccumulator {
         }
     }
 
+    #[inline]
+    fn merge_from(&mut self, other: &Self) {
+        if other.active_count > 0 {
+            if self.active_count == 0 || other.start_idx < self.start_idx {
+                self.start_idx = other.start_idx;
+            }
+            self.active_count += other.active_count;
+            self.sum_ca[0] += other.sum_ca[0];
+            self.sum_ca[1] += other.sum_ca[1];
+            self.sum_ca[2] += other.sum_ca[2];
+            self.sum_q_cb[0] += other.sum_q_cb[0];
+            self.sum_q_cb[1] += other.sum_q_cb[1];
+            self.sum_q_cb[2] += other.sum_q_cb[2];
+            self.sum_q += other.sum_q;
+        }
+        self.has_pos_patch |= other.has_pos_patch;
+        self.has_neg_patch |= other.has_neg_patch;
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
@@ -1231,6 +1289,170 @@ impl DomainDipoleAccumulator {
     }
 }
 
+#[derive(Copy, Clone, Default)]
+struct DistinctCap3 {
+    ids: [usize; 3],
+    len: u8,
+}
+
+impl DistinctCap3 {
+    #[inline]
+    fn insert(&mut self, id: usize) {
+        let n = usize::from(self.len);
+        if n < 3 && !self.ids[..n].contains(&id) {
+            self.ids[n] = id;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    const fn has_at_least_3(&self) -> bool {
+        self.len >= 3
+    }
+}
+
+#[inline]
+fn aabb_min_dist_sq(a: &CaBlockAabb, b: &CaBlockAabb) -> f32 {
+    let dx = (a.min_x - b.max_x).max(b.min_x - a.max_x).max(0.0);
+    let dy = (a.min_y - b.max_y).max(b.min_y - a.max_y).max(0.0);
+    let dz = (a.min_z - b.max_z).max(b.min_z - a.max_z).max(0.0);
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn find_uf_root(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn segments_share_domak_packing(
+    seg_a: &DipoleStructuredSegment,
+    seg_b: &DipoleStructuredSegment,
+    frames: &[ResidueHseFrame],
+    structured_flags: &[bool],
+    blocks: &[CaBlockAabb],
+) -> bool {
+    let n = frames.len();
+    let ba_start = seg_a.start_idx / CA_BLOCK_LEN;
+    let ba_end = seg_a.end_idx / CA_BLOCK_LEN;
+    let bb_start = seg_b.start_idx / CA_BLOCK_LEN;
+    let bb_end = seg_b.end_idx / CA_BLOCK_LEN;
+
+    let mut contact_pairs = 0usize;
+    let mut dist_a = DistinctCap3::default();
+    let mut dist_b = DistinctCap3::default();
+
+    for (ba, blk_a) in blocks.iter().enumerate().take(ba_end + 1).skip(ba_start) {
+        let ia_lo = (ba * CA_BLOCK_LEN).max(seg_a.start_idx);
+        let ia_hi = ((ba + 1) * CA_BLOCK_LEN - 1).min(seg_a.end_idx).min(n - 1);
+        for (bb, blk_b) in blocks.iter().enumerate().take(bb_end + 1).skip(bb_start) {
+            if aabb_min_dist_sq(blk_a, blk_b) > DOMAK_CONTACT_DIST_SQ_MAX {
+                continue;
+            }
+            let ib_lo = (bb * CA_BLOCK_LEN).max(seg_b.start_idx);
+            let ib_hi = ((bb + 1) * CA_BLOCK_LEN - 1).min(seg_b.end_idx).min(n - 1);
+            for i in ia_lo..=ia_hi {
+                if !structured_flags[i] {
+                    continue;
+                }
+                let ca_i = frames[i].ca;
+                for j in ib_lo..=ib_hi {
+                    if !structured_flags[j] || j.abs_diff(i) < DOMAK_MIN_SEQ_SEP {
+                        continue;
+                    }
+                    let d = sub(frames[j].ca, ca_i);
+                    if dot(d, d) <= DOMAK_CONTACT_DIST_SQ_MAX {
+                        contact_pairs += 1;
+                        dist_a.insert(i);
+                        dist_b.insert(j);
+                        if contact_pairs >= DOMAK_MIN_CONTACT_PAIRS
+                            && dist_a.has_at_least_3()
+                            && dist_b.has_at_least_3()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Segment count <= 65535 fits in u16"
+)]
+fn merge_domak_packed_dipole_segments(
+    segments: &mut [DipoleStructuredSegment],
+    frames: &[ResidueHseFrame],
+    structured_flags: &[bool],
+    tagged_patches: &mut [(u16, ElectrostaticPatchDto)],
+) {
+    let k = segments.len();
+    let has_same_compartment_pair = segments
+        .windows(2)
+        .any(|w| w[0].compartment_id == w[1].compartment_id);
+    if !has_same_compartment_pair {
+        return;
+    }
+
+    let blocks = CaBlockAabb::from_points_with(frames, |f| f.ca);
+    let mut stack_parent = [0usize; 16];
+    let mut heap_parent: Vec<usize> = Vec::new();
+    let parent: &mut [usize] = if k <= stack_parent.len() {
+        for (idx, slot) in stack_parent[..k].iter_mut().enumerate() {
+            *slot = idx;
+        }
+        &mut stack_parent[..k]
+    } else {
+        heap_parent.extend(0..k);
+        &mut heap_parent
+    };
+
+    for a in 0..k {
+        for b in (a + 1)..k {
+            if segments[a].compartment_id != segments[b].compartment_id {
+                continue;
+            }
+            let ra = find_uf_root(parent, a);
+            let rb = find_uf_root(parent, b);
+            if ra == rb {
+                continue;
+            }
+            if segments_share_domak_packing(
+                &segments[a],
+                &segments[b],
+                frames,
+                structured_flags,
+                &blocks,
+            ) {
+                let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                parent[hi] = lo;
+            }
+        }
+    }
+
+    for s in 0..k {
+        let r = find_uf_root(parent, s);
+        if r != s {
+            let child_acc = segments[s].acc;
+            segments[r].acc.merge_from(&child_acc);
+            segments[s].acc.active_count = 0;
+        }
+    }
+
+    for (dom_id, _) in tagged_patches.iter_mut() {
+        let idx = usize::from(*dom_id);
+        if idx < k {
+            *dom_id = find_uf_root(parent, idx) as u16;
+        }
+    }
+}
+
 fn update_best_domain_dipole(
     best: &mut Option<FinalizedDomainDipole>,
     cand: FinalizedDomainDipole,
@@ -1250,48 +1472,60 @@ fn update_best_domain_dipole(
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Residue index i + 1 <= 65535 fits in u16"
+    reason = "Residue index i + 1 and segment count <= 65535 fit in u16"
 )]
-fn collect_electrostatic_patches_and_dipole(
+fn partition_structured_dipole_segments(
     input: &ElectrostaticPatchDipoleInput<'_>,
-) -> (Vec<ElectrostaticPatchDto>, f32, f32, bool) {
-    let mut tagged_patches: Vec<(u16, ElectrostaticPatchDto)> = Vec::new();
-    let mut next_domain_id = 0u16;
-    let mut cur_dom = DomainDipoleAccumulator::new(next_domain_id);
-    let mut best_dom: Option<FinalizedDomainDipole> = None;
+    tagged_patches: &mut Vec<(u16, ElectrostaticPatchDto)>,
+) -> Vec<DipoleStructuredSegment> {
+    let n = input.frames.len();
+    let mut segments: Vec<DipoleStructuredSegment> = Vec::with_capacity(2);
+    let mut cur_seg: Option<DipoleStructuredSegment> = None;
+    let mut compartment_id = 0u16;
     let mut unstructured_run = 0usize;
     let mut topo_excluded_run = 0usize;
+    let mut in_tm_barrier = false;
 
-    for i in 0..input.frames.len() {
-        let is_topo_excluded = is_mask_set(input.topology_exclude_mask, i);
-        if is_topo_excluded {
+    for i in 0..n {
+        if is_mask_set(input.topology_exclude_mask, i) {
             topo_excluded_run += 1;
+            if topo_excluded_run >= DIPOLE_TM_BREAK_MIN_LEN && !in_tm_barrier {
+                in_tm_barrier = true;
+                if let Some(seg) = cur_seg.take() {
+                    segments.push(seg);
+                }
+                compartment_id = compartment_id.saturating_add(1);
+            }
         } else {
             topo_excluded_run = 0;
+            in_tm_barrier = false;
         }
 
         if !input.structured_flags[i] {
             unstructured_run += 1;
-            if cur_dom.active_count > 0
-                && (unstructured_run >= DIPOLE_IDR_BREAK_MIN_LEN
-                    || topo_excluded_run >= DIPOLE_TM_BREAK_MIN_LEN)
+            if unstructured_run >= DIPOLE_IDR_BREAK_MIN_LEN
+                && let Some(seg) = cur_seg.take()
             {
-                if let Some(fin) = cur_dom.finalize() {
-                    update_best_domain_dipole(&mut best_dom, fin);
-                }
-                next_domain_id = next_domain_id.saturating_add(1);
-                cur_dom = DomainDipoleAccumulator::new(next_domain_id);
+                segments.push(seg);
             }
             continue;
         }
 
         unstructured_run = 0;
-        topo_excluded_run = 0;
+        let seg_id = segments.len() as u16;
+        let seg = cur_seg.get_or_insert_with(|| DipoleStructuredSegment {
+            compartment_id,
+            start_idx: i,
+            end_idx: i,
+            acc: DomainDipoleAccumulator::new(seg_id),
+        });
+        seg.end_idx = i;
+
         if is_mask_set(input.quaternary_interface_mask, i) {
             continue;
         }
 
-        cur_dom.record_residue(
+        seg.acc.record_residue(
             i,
             input.frames[i].ca,
             input.resolved_cbs[i],
@@ -1304,14 +1538,14 @@ fn collect_electrostatic_patches_and_dipole(
             && phi_val.abs() >= ELECTROSTATIC_PATCH_PHI_THRESHOLD
         {
             let polarity = if phi_val > 0.0 {
-                cur_dom.has_pos_patch = true;
+                seg.acc.has_pos_patch = true;
                 ElectrostaticPatchPolarity::Positive
             } else {
-                cur_dom.has_neg_patch = true;
+                seg.acc.has_neg_patch = true;
                 ElectrostaticPatchPolarity::Negative
             };
             tagged_patches.push((
-                cur_dom.domain_id,
+                seg_id,
                 ElectrostaticPatchDto {
                     residue_1based: (i + 1) as u16,
                     residue: input.seq[i].to_char(),
@@ -1323,10 +1557,31 @@ fn collect_electrostatic_patches_and_dipole(
         }
     }
 
-    if cur_dom.active_count > 0
-        && let Some(fin) = cur_dom.finalize()
-    {
-        update_best_domain_dipole(&mut best_dom, fin);
+    if let Some(seg) = cur_seg.take() {
+        segments.push(seg);
+    }
+
+    segments
+}
+
+fn collect_electrostatic_patches_and_dipole(
+    input: &ElectrostaticPatchDipoleInput<'_>,
+) -> (Vec<ElectrostaticPatchDto>, f32, f32, bool) {
+    let mut tagged_patches: Vec<(u16, ElectrostaticPatchDto)> = Vec::new();
+    let mut segments = partition_structured_dipole_segments(input, &mut tagged_patches);
+
+    merge_domak_packed_dipole_segments(
+        &mut segments,
+        input.frames,
+        input.structured_flags,
+        &mut tagged_patches,
+    );
+
+    let mut best_dom: Option<FinalizedDomainDipole> = None;
+    for seg in &segments {
+        if let Some(fin) = seg.acc.finalize() {
+            update_best_domain_dipole(&mut best_dom, fin);
+        }
     }
 
     let prioritized_dom = best_dom
@@ -1918,29 +2173,42 @@ fn solve_clique_metal_center(nodes: &[&MetalLigandNode]) -> Option<f32> {
     best_err
 }
 
+struct MetalCliqueCommitState<'a> {
+    nodes: &'a [MetalLigandNode],
+    assigned: &'a mut [bool],
+    per_residue_state: &'a mut [Option<CysRedoxState>],
+    coordinated_1based: &'a mut Vec<u16>,
+    clique_spans_1based: &'a mut Vec<[u16; 2]>,
+    metal_cys_count: &'a mut u16,
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "1-based residue positions <= 65535 fit in u16"
 )]
 fn commit_disjoint_metal_cliques<const K: usize>(
     mut candidates: Vec<(f32, [usize; K])>,
-    nodes: &[MetalLigandNode],
-    assigned: &mut [bool],
-    per_residue_state: &mut [Option<CysRedoxState>],
-    coordinated_1based: &mut Vec<u16>,
-    metal_cys_count: &mut u16,
+    state: &mut MetalCliqueCommitState<'_>,
 ) {
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (_, group) in candidates {
-        if group.iter().all(|&u| !assigned[u]) {
+        if group.iter().all(|&u| !state.assigned[u]) {
+            let mut min_pos = u16::MAX;
+            let mut max_pos = 0u16;
             for u in group {
-                assigned[u] = true;
-                let idx = nodes[u].seq_idx;
-                coordinated_1based.push((idx + 1) as u16);
-                if nodes[u].is_cys {
-                    per_residue_state[idx] = Some(CysRedoxState::MetalCoordinated);
-                    *metal_cys_count = metal_cys_count.saturating_add(1);
+                state.assigned[u] = true;
+                let idx = state.nodes[u].seq_idx;
+                let pos_1based = (idx + 1) as u16;
+                min_pos = min_pos.min(pos_1based);
+                max_pos = max_pos.max(pos_1based);
+                state.coordinated_1based.push(pos_1based);
+                if state.nodes[u].is_cys {
+                    state.per_residue_state[idx] = Some(CysRedoxState::MetalCoordinated);
+                    *state.metal_cys_count = state.metal_cys_count.saturating_add(1);
                 }
+            }
+            if min_pos <= max_pos {
+                state.clique_spans_1based.push([min_pos, max_pos]);
             }
         }
     }
@@ -1948,12 +2216,16 @@ fn commit_disjoint_metal_cliques<const K: usize>(
 
 fn detect_metal_coordination_cliques(
     atoms: &[BackboneResidueAtoms],
-    frames: &[ResidueHseFrame],
+    frames: Option<&[ResidueHseFrame]>,
     seq: &[Residue],
     topology_exclude_mask: Option<&[bool]>,
     per_residue_state: &mut [Option<CysRedoxState>],
+    clique_spans_1based: &mut Vec<[u16; 2]>,
 ) -> (u16, Vec<u16>) {
-    let len = frames.len().min(seq.len());
+    let len = atoms
+        .len()
+        .min(seq.len())
+        .min(frames.map_or(usize::MAX, <[ResidueHseFrame]>::len));
     let nodes: Vec<MetalLigandNode> = (0..len)
         .filter(|&i| {
             matches!(seq[i], Residue::C | Residue::H) && !is_mask_set(topology_exclude_mask, i)
@@ -1963,7 +2235,10 @@ fn detect_metal_coordination_cliques(
             is_cys: seq[i] == Residue::C,
             ca: atoms[i].ca,
             cb: resolve_residue_cb(&atoms[i]),
-            unit_dir: frames[i].unit_dir,
+            unit_dir: frames.map_or_else(
+                || compute_outward_sidechain_unit_vector(atoms, i),
+                |fs| fs[i].unit_dir,
+            ),
         })
         .collect();
     let m = nodes.len();
@@ -2008,27 +2283,28 @@ fn detect_metal_coordination_cliques(
             }
         }
     }
-    commit_disjoint_metal_cliques(
-        cliques4,
-        &nodes,
-        &mut assigned,
+    let mut commit_state = MetalCliqueCommitState {
+        nodes: &nodes,
+        assigned: &mut assigned,
         per_residue_state,
-        &mut coordinated_1based,
-        &mut metal_cys_count,
-    );
+        coordinated_1based: &mut coordinated_1based,
+        clique_spans_1based,
+        metal_cys_count: &mut metal_cys_count,
+    };
+    commit_disjoint_metal_cliques(cliques4, &mut commit_state);
 
     // Pass 2: disjoint 3-ligand cliques (`|K| = 3`) over remaining unassigned `{Cys, His}` ligands
     let mut cliques3: Vec<(f32, [usize; 3])> = Vec::new();
     for u0 in 0..m {
-        if assigned[u0] {
+        if commit_state.assigned[u0] {
             continue;
         }
         for (p1, &u1) in adj[u0].iter().enumerate() {
-            if assigned[u1] {
+            if commit_state.assigned[u1] {
                 continue;
             }
             for &u2 in adj[u0].iter().skip(p1 + 1) {
-                if !assigned[u2]
+                if !commit_state.assigned[u2]
                     && edge_mat[u1 * m + u2]
                     && let Some(err) =
                         solve_clique_metal_center(&[&nodes[u0], &nodes[u1], &nodes[u2]])
@@ -2038,18 +2314,53 @@ fn detect_metal_coordination_cliques(
             }
         }
     }
-    commit_disjoint_metal_cliques(
-        cliques3,
-        &nodes,
-        &mut assigned,
-        per_residue_state,
-        &mut coordinated_1based,
-        &mut metal_cys_count,
-    );
+    commit_disjoint_metal_cliques(cliques3, &mut commit_state);
 
     coordinated_1based.sort_unstable();
     coordinated_1based.dedup();
     (metal_cys_count, coordinated_1based)
+}
+
+/// Fast $O(|C + H|)$ Stage-2 helper extracting 1-based `(holo_metal_spans, disulfide_bridge_spans)`
+/// on `atoms` without running full $O(N^2)$ hemisphere neighbor counts (`INV-WAVE4-CORE-ANCHOR-UNION-1`,
+/// `INV-WAVE4-SPINE-DAG-6`).
+#[must_use]
+pub fn detect_3d_metal_and_disulfide_anchor_spans(
+    atoms: &[BackboneResidueAtoms],
+    seq: &[Residue],
+    motif_metal_ligand_mask: Option<&[bool]>,
+) -> (Vec<[u16; 2]>, Vec<[u16; 2]>) {
+    let len = atoms.len().min(seq.len());
+    if len == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let cys_positions: Vec<usize> = (0..len).filter(|&i| seq[i] == Residue::C).collect();
+    if cys_positions.is_empty() && !seq[..len].contains(&Residue::H) {
+        return (Vec::new(), Vec::new());
+    }
+    let mut per_residue_state = vec![None; len];
+    let mut holo_metal_spans = Vec::new();
+    let _ = detect_metal_coordination_cliques(
+        atoms,
+        None,
+        seq,
+        None,
+        &mut per_residue_state,
+        &mut holo_metal_spans,
+    );
+    if let Some(mask) = motif_metal_ligand_mask {
+        for i in 0..len.min(mask.len()) {
+            if mask[i] && seq[i] == Residue::C {
+                per_residue_state[i] = Some(CysRedoxState::MetalCoordinated);
+            }
+        }
+    }
+    let disulfide_spans =
+        pair_remaining_disulfide_cysteines(atoms, &cys_positions, &mut per_residue_state)
+            .into_iter()
+            .map(|p| [p.res_i_1based, p.res_j_1based])
+            .collect();
+    (holo_metal_spans, disulfide_spans)
 }
 
 #[inline]
@@ -2094,49 +2405,42 @@ fn evaluate_disulfide_pair_candidate(
     clippy::cast_possible_truncation,
     reason = "Residue 1-based positions <= 65535 fit in u16"
 )]
-fn audit_3d_cysteines(
-    atoms: &[BackboneResidueAtoms],
-    frames: &[ResidueHseFrame],
-    residues: Option<&[Residue]>,
-    quaternary_interface_mask: Option<&[bool]>,
-    topology_exclude_mask: Option<&[bool]>,
-) -> CysAuditOutcome {
-    let n = frames.len();
-    let mut per_residue_state = vec![None; n];
-    let Some(seq) = residues else {
-        return CysAuditOutcome {
-            per_residue_state,
-            disulfide_pairs: Vec::new(),
-            exposed_free_cysteines: Vec::new(),
-            buried_free_cysteines_count: 0,
-            metal_coordinated_cysteines_count: 0,
-            metal_coordinated_residues: Vec::new(),
-        };
+fn apply_motif_metal_ligand_mask(
+    input: &HseSapInput<'_>,
+    seq: &[Residue],
+    len: usize,
+    per_residue_state: &mut [Option<CysRedoxState>],
+    metal_cys_count: &mut u16,
+    metal_coordinated_residues: &mut Vec<u16>,
+) {
+    let Some(mask) = input.motif_metal_ligand_mask else {
+        return;
     };
-    let len = n.min(seq.len());
-    let cys_positions: Vec<usize> = (0..len)
-        .filter(|&i| seq[i] == Residue::C && !is_mask_set(topology_exclude_mask, i))
-        .collect();
-    if cys_positions.is_empty() {
-        return CysAuditOutcome {
-            per_residue_state,
-            disulfide_pairs: Vec::new(),
-            exposed_free_cysteines: Vec::new(),
-            buried_free_cysteines_count: 0,
-            metal_coordinated_cysteines_count: 0,
-            metal_coordinated_residues: Vec::new(),
-        };
+    for i in 0..len.min(mask.len()) {
+        if !mask[i] || is_mask_set(input.topology_exclude_mask, i) {
+            continue;
+        }
+        if matches!(seq[i], Residue::C | Residue::H) {
+            metal_coordinated_residues.push((i + 1) as u16);
+            if seq[i] == Residue::C && per_residue_state[i].is_none() {
+                per_residue_state[i] = Some(CysRedoxState::MetalCoordinated);
+                *metal_cys_count = metal_cys_count.saturating_add(1);
+            }
+        }
     }
+    metal_coordinated_residues.sort_unstable();
+    metal_coordinated_residues.dedup();
+}
 
-    let (metal_coordinated_cysteines_count, metal_coordinated_residues) =
-        detect_metal_coordination_cliques(
-            atoms,
-            frames,
-            seq,
-            topology_exclude_mask,
-            &mut per_residue_state,
-        );
-
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Residue 1-based positions <= 65535 fit in u16"
+)]
+fn pair_remaining_disulfide_cysteines(
+    atoms: &[BackboneResidueAtoms],
+    cys_positions: &[usize],
+    per_residue_state: &mut [Option<CysRedoxState>],
+) -> Vec<DisulfideCysPairDto> {
     let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &i) in cys_positions.iter().enumerate() {
         if per_residue_state[i].is_some() {
@@ -2172,6 +2476,72 @@ fn audit_3d_cysteines(
             }
         }
     }
+    disulfide_pairs
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Residue 1-based positions <= 65535 fit in u16"
+)]
+fn audit_3d_cysteines(input: &HseSapInput<'_>, frames: &[ResidueHseFrame]) -> CysAuditOutcome {
+    let n = frames.len();
+    let mut per_residue_state = vec![None; n];
+    let Some(seq) = input.residues else {
+        return CysAuditOutcome {
+            per_residue_state,
+            disulfide_pairs: Vec::new(),
+            exposed_free_cysteines: Vec::new(),
+            buried_free_cysteines_count: 0,
+            metal_coordinated_cysteines_count: 0,
+            metal_coordinated_residues: Vec::new(),
+        };
+    };
+    let len = n.min(seq.len());
+    let cys_positions: Vec<usize> = (0..len)
+        .filter(|&i| seq[i] == Residue::C && !is_mask_set(input.topology_exclude_mask, i))
+        .collect();
+    if cys_positions.is_empty() {
+        let mut metal_cys_count = 0u16;
+        let mut metal_coordinated_residues = Vec::new();
+        apply_motif_metal_ligand_mask(
+            input,
+            seq,
+            len,
+            &mut per_residue_state,
+            &mut metal_cys_count,
+            &mut metal_coordinated_residues,
+        );
+        return CysAuditOutcome {
+            per_residue_state,
+            disulfide_pairs: Vec::new(),
+            exposed_free_cysteines: Vec::new(),
+            buried_free_cysteines_count: 0,
+            metal_coordinated_cysteines_count: metal_cys_count,
+            metal_coordinated_residues,
+        };
+    }
+
+    let mut unused_clique_spans = Vec::new();
+    let (mut metal_coordinated_cysteines_count, mut metal_coordinated_residues) =
+        detect_metal_coordination_cliques(
+            input.atoms,
+            Some(frames),
+            seq,
+            input.topology_exclude_mask,
+            &mut per_residue_state,
+            &mut unused_clique_spans,
+        );
+    apply_motif_metal_ligand_mask(
+        input,
+        seq,
+        len,
+        &mut per_residue_state,
+        &mut metal_coordinated_cysteines_count,
+        &mut metal_coordinated_residues,
+    );
+
+    let disulfide_pairs =
+        pair_remaining_disulfide_cysteines(input.atoms, &cys_positions, &mut per_residue_state);
 
     let mut exposed_free_cysteines = Vec::new();
     let mut buried_free_cysteines_count = 0u16;
@@ -2179,7 +2549,8 @@ fn audit_3d_cysteines(
         if per_residue_state[i].is_some() {
             continue;
         }
-        let is_masked = quaternary_interface_mask
+        let is_masked = input
+            .quaternary_interface_mask
             .and_then(|m| m.get(i).copied())
             .unwrap_or(false);
         let up = frames[i].up;

@@ -67,7 +67,7 @@ pub static CURATED_MOTIFS: [CuratedMotifEntry; 92] = [
         id: "kinase_dfg",
         category: MotifCategory::Catalytic,
         name: "Protein Kinase Activation Loop (DFG)",
-        pattern: "[LIVM]-x-[LIVM]-D-F-G-[STAG]",
+        pattern: "[LIVMFYC]-x(1,2)-[LIVMFYCASTG]-D-F-G-[STAGLVMCF]",
         prosite_accession: None,
         description: "Protein kinase Mg2+-chelating DFG activation-segment switch",
     },

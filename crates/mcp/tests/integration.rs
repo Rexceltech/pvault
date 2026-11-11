@@ -1245,3 +1245,130 @@ fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_p
     );
     Ok(())
 }
+
+fn build_wave4_mcp_server(
+    dir: &std::path::Path,
+    flz1: &str,
+) -> anyhow::Result<(McpServer<LocalMmapStorage>, String)> {
+    use std::fmt::Write as _;
+
+    let alphabet = b"AEKLNQRVYH";
+    let conserved_head = "MDGSGTGSSVKIADFGLS"; // col 8 = 'S' (non-functional), cols 9..18 = VKIADFGLS (@kinase_dfg, D at idx 13)
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID DeepKinase\n#=GF AC PF99044.1\n");
+    let mut seq0 = String::new();
+    for row in 0..36usize {
+        let mut tail = String::with_capacity(42);
+        for pos in 0..42usize {
+            let idx = (row * 7 + pos * 3 + (row * pos) % 5) % alphabet.len();
+            tail.push(alphabet[idx] as char);
+        }
+        let full = format!("{conserved_head}{tail}");
+        if row == 0 {
+            seq0.clone_from(&full);
+        }
+        let _ = writeln!(sto, "HOM_{row:02}/1-60 {full}");
+    }
+    let _ = write!(
+        sto,
+        "//\n# STOCKHOLM 1.0\n#=GF ID FLZ1_MCP\n#=GF AC PF04570.1\nQ9FGQ9/1-177 {flz1}\n//\n"
+    );
+
+    let vault_path = dir.join("wave4_mcp.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    Ok((McpServer::new(reader), seq0))
+}
+
+#[test]
+fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> anyhow::Result<()> {
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+
+    // 1. Deep-clade (`neff >= 25`) conservative S9->T substitution (`!is_exact_vault_member`):
+    // MUST emit status == "warning", error_count == 0, diagnostic CONSERVED_COLUMN_VIOLATIONS ("warning")!
+    let mut seq_cons = seq0.into_bytes();
+    seq_cons[8] = b'T';
+    let seq_cons_str = String::from_utf8(seq_cons.clone())?;
+    let raw_warn = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(401),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "cluster_id": 0, "construct_seq": seq_cons_str }
+        }),
+    })?;
+    assert!(raw_warn.len() <= MAX_MCP_RESPONSE_BYTES);
+    let warn_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": seq_cons_str }),
+    )?;
+    assert_eq!(warn_val["status"].as_str(), Some("warning"));
+    assert_eq!(warn_val["error_count"].as_u64(), Some(0));
+    assert!(warn_val["violation_count"].as_u64().unwrap_or(0) >= 1);
+    let warn_diags = warn_val["diagnostics"].as_array().expect("diagnostics");
+    assert!(warn_diags.iter().any(|d| {
+        d["code"].as_str() == Some("CONSERVED_COLUMN_VIOLATIONS")
+            && d["severity"].as_str() == Some("warning")
+    }));
+
+    // 2. Catalytic `@kinase_dfg` Asp14 -> Glu (`BLOSUM62 = +2` on DFG active site):
+    // MUST emit status == "error", error_count >= 1, diagnostic ULTRACONSERVED_VIOLATION ("error")!
+    let mut seq_dfg_mut = seq_cons;
+    seq_dfg_mut[8] = b'S';
+    seq_dfg_mut[13] = b'E';
+    let seq_dfg_str = String::from_utf8(seq_dfg_mut)?;
+    let raw_err = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(402),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "cluster_id": 0, "construct_seq": seq_dfg_str }
+        }),
+    })?;
+    assert!(raw_err.len() <= MAX_MCP_RESPONSE_BYTES);
+    let err_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": seq_dfg_str }),
+    )?;
+    assert_eq!(err_val["status"].as_str(), Some("error"));
+    assert!(err_val["error_count"].as_u64().unwrap_or(0) >= 1);
+    let err_diags = err_val["diagnostics"].as_array().expect("diagnostics");
+    assert!(err_diags.iter().any(|d| {
+        d["code"].as_str() == Some("ULTRACONSERVED_VIOLATION")
+            && d["severity"].as_str() == Some("error")
+    }));
+
+    // 3. FLZ1 (cluster 1): MCP soluble_core_crop protects C101..C128 + 6-aa cap (68..=134) within < 4096 B!
+    let raw_flz1 = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(403),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "cluster_id": 1, "construct_seq": flz1 }
+        }),
+    })?;
+    assert!(raw_flz1.len() <= MAX_MCP_RESPONSE_BYTES);
+    let flz1_mcp = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 1, "construct_seq": flz1 }),
+    )?;
+    assert_eq!(
+        flz1_mcp["soluble_core_crop"]["recommended_start_pos"].as_u64(),
+        Some(68)
+    );
+    assert_eq!(
+        flz1_mcp["soluble_core_crop"]["recommended_end_pos"].as_u64(),
+        Some(134)
+    );
+    Ok(())
+}

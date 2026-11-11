@@ -1364,3 +1364,223 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
     assert_eq!(b_factor_rgba(50.0), [0.961, 0.620, 0.043, 1.0]);
     assert_eq!(b_factor_rgba(80.0), [0.937, 0.267, 0.267, 1.0]);
 }
+
+/// Wave 4 (`INV-WAVE4-APO-METAL-CYS-MASK-2`): Apo-relaxed `FLZ1` (`4/4` Cys) and `FLZ13` (`5` Zn-knuckle
+/// Cys `[154, 155, 157, 176, 180]`) receive `CysRedoxState::MetalCoordinated` and `sap_8a == 0.0` via
+/// `motif_metal_ligand_mask`, while leaving non-knuckle `C87` and `C194` on `FLZ13` exposed.
+#[test]
+fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
+    let flz1_seq: Vec<Residue> = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    )
+    .bytes()
+    .filter_map(Residue::from_ascii)
+    .collect();
+    assert_eq!(flz1_seq.len(), 177);
+
+    // Build an apo-relaxed ZnF geometry where `DSCFLC` (99..104) and `TPFCSEEC` (121..128) pack within ~7.2 Å
+    // (relaxed apo thiol spacing without an exact 4-sphere holo Zn center), with Phe102/Leu103 adjacent to Cys104.
+    let flz1_angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); flz1_seq.len()];
+    let mut flz1_atoms = synthesize_ideal_backbone(&flz1_seq, &flz1_angles);
+    let anchor_ca = flz1_atoms[100].ca;
+    for (offset, idx) in [123usize, 127].into_iter().enumerate() {
+        let shift_y = 6.8 + (offset as f32) * 1.4;
+        flz1_atoms[idx].ca = [anchor_ca[0] + 2.0, anchor_ca[1] + shift_y, anchor_ca[2]];
+        flz1_atoms[idx].cb = [
+            anchor_ca[0] + 1.5,
+            anchor_ca[1] + shift_y - 0.8,
+            anchor_ca[2],
+        ];
+        flz1_atoms[idx].n = [anchor_ca[0] + 1.0, anchor_ca[1] + shift_y, anchor_ca[2]];
+        flz1_atoms[idx].c = [anchor_ca[0] + 3.0, anchor_ca[1] + shift_y, anchor_ca[2]];
+    }
+    let mut flz1_mask = vec![false; flz1_seq.len()];
+    for &pos_1based in &[101usize, 104, 124, 128] {
+        flz1_mask[pos_1based - 1] = true;
+    }
+    let (flz1_hotspots, flz1_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&flz1_seq),
+        motif_metal_ligand_mask: Some(&flz1_mask),
+        ..HseSapInput::new(&flz1_atoms)
+    });
+    assert_eq!(flz1_sum.metal_coordinated_cysteines_count, 4);
+    assert_eq!(
+        flz1_sum.metal_coordinated_residues,
+        vec![101, 104, 124, 128]
+    );
+    assert!(flz1_sum.exposed_free_cysteines.is_empty());
+    assert_eq!(flz1_sum.buried_free_cysteines_count, 0);
+    assert!(flz1_sum.disulfide_pairs.is_empty());
+    for &pos_1based in &[101usize, 104, 124, 128] {
+        let hs = &flz1_hotspots[pos_1based - 1];
+        assert_eq!(hs.cys_redox_state, Some(CysRedoxState::MetalCoordinated));
+        assert_eq!(
+            hs.sap_8a, 0.0,
+            "Metal-coordinated Cys{pos_1based} must have sap_8a == 0.0"
+        );
+    }
+    assert!(
+        !flz1_sum
+            .surface_aggregation_patches
+            .iter()
+            .any(|p| p.residue_1based == 104),
+        "Cys104 must never be flagged as a surface SAP patch"
+    );
+
+    // FLZ13 (222 aa): 5 Zn-knuckle Cys [154, 155, 157, 176, 180] masked, leaving ONLY C87 and C194 exposed!
+    let flz13_seq: Vec<Residue> = concat!(
+        "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL",
+        "GIVAALEETSNGINRHDPVRYSGRFRCPEIDLSDEEYTYVTSPNGPTKVYYNDDGFELSE",
+        "NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC",
+        "RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF"
+    )
+    .bytes()
+    .filter_map(Residue::from_ascii)
+    .collect();
+    let flz13_angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); flz13_seq.len()];
+    let flz13_atoms = synthesize_ideal_backbone(&flz13_seq, &flz13_angles);
+    let mut flz13_mask = vec![false; flz13_seq.len()];
+    for &pos_1based in &[154usize, 155, 157, 176, 180] {
+        flz13_mask[pos_1based - 1] = true;
+    }
+    let (_, flz13_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&flz13_seq),
+        motif_metal_ligand_mask: Some(&flz13_mask),
+        ..HseSapInput::new(&flz13_atoms)
+    });
+    assert_eq!(flz13_sum.metal_coordinated_cysteines_count, 5);
+    assert_eq!(
+        flz13_sum.metal_coordinated_residues,
+        vec![154, 155, 157, 176, 180]
+    );
+    let exposed_pos: Vec<u16> = flz13_sum
+        .exposed_free_cysteines
+        .iter()
+        .map(|e| e.residue_1based)
+        .collect();
+    assert_eq!(exposed_pos, vec![87, 194]);
+}
+
+/// Wave 4 (`INV-WAVE4-DOMAK-DIPOLE-MERGE-4`): DOMAK 3D contact-density dipole & patch-polarity merging
+/// merges packed intra-compartment sub-segments (`>= 5` $C_\alpha$ contacts $\le 10.0\text{ \AA}$ across
+/// `>= 3` distinct residues per segment) while keeping mucin-separated and TM-separated domains isolated.
+#[test]
+fn test_wave4_domak_3d_contact_density_dipole_and_patch_polarity_merging() {
+    // 1. Packed opposite-polarity lobes (`0..25` positive Lys patch + `60..85` negative Glu patch)
+    // separated in sequence by a 35-aa unstructured loop (`25..60`), folded back to pack within ~8.5 Å:
+    let mut seq = vec![Residue::A; 85];
+    for r in &mut seq[0..6] {
+        *r = Residue::K;
+    }
+    for r in &mut seq[79..85] {
+        *r = Residue::E;
+    }
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let mut packed_atoms = synthesize_ideal_backbone(&seq, &angles);
+    // Place lobe B (`60..85`) parallel to lobe A (`0..25`) shifted by +8.2 Å in Y so residues 15..25
+    // and 60..70 form >= 8 C_alpha contacts <= 10.0 Å across >= 5 distinct residues per lobe!
+    for j in 60..85 {
+        let ref_atom = packed_atoms[j - 60];
+        packed_atoms[j] = BackboneResidueAtoms {
+            n: [ref_atom.n[0] + 18.0, ref_atom.n[1] + 8.2, ref_atom.n[2]],
+            ca: [ref_atom.ca[0] + 18.0, ref_atom.ca[1] + 8.2, ref_atom.ca[2]],
+            c: [ref_atom.c[0] + 18.0, ref_atom.c[1] + 8.2, ref_atom.c[2]],
+            o: [ref_atom.o[0] + 18.0, ref_atom.o[1] + 8.2, ref_atom.o[2]],
+            cb: [ref_atom.cb[0] + 18.0, ref_atom.cb[1] + 8.2, ref_atom.cb[2]],
+        };
+    }
+    // Guarantee >= 6 exact inter-segment C_alpha contacts at 7.5 Å between 19..25 and 60..66
+    for k in 0..6 {
+        let ca_a = packed_atoms[19 + k].ca;
+        packed_atoms[60 + k].ca = [ca_a[0], ca_a[1] + 7.5, ca_a[2]];
+        packed_atoms[60 + k].cb = [ca_a[0], ca_a[1] + 8.5, ca_a[2]];
+    }
+
+    let mut linker_mask = vec![false; seq.len()];
+    for m in &mut linker_mask[25..60] {
+        *m = true;
+    }
+    let (_, merged_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        dipole_exclude_mask: Some(&linker_mask),
+        ..HseSapInput::new(&packed_atoms)
+    });
+    assert!(
+        merged_sum.high_viscosity_dipole_risk,
+        "Packed intra-compartment lobes with + patch on A and - patch on B must merge dipole & patch polarity: {merged_sum:?}"
+    );
+
+    // 2. Cross-membrane isolation: if a 20-aa transmembrane helix (`topology_exclude_mask` on `30..50`)
+    // separates the two segments into different compartments (`compartment_id` 0 vs 1), they MUST NOT merge
+    // even with identical 3D coordinates (`>= 6` contacts <= 10.0 Å)!
+    let mut tm_mask = vec![false; seq.len()];
+    for m in &mut tm_mask[30..50] {
+        *m = true;
+    }
+    let (_, tm_isolated_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        dipole_exclude_mask: Some(&linker_mask),
+        topology_exclude_mask: Some(&tm_mask),
+        ..HseSapInput::new(&packed_atoms)
+    });
+    assert!(
+        !tm_isolated_sum.high_viscosity_dipole_risk,
+        "Cross-membrane segments in distinct compartments must never merge dipole/patch polarity: {tm_isolated_sum:?}"
+    );
+}
+
+#[test]
+fn test_wave4_domak_tps11_packed_subsegment_eliminates_denominator_inflation() {
+    // 300-aa neutral globular scaffold (`0..300`) + 32-aa unstructured loop (`300..332`) + 28-aa
+    // locally bipolar C-terminal helix (`332..360`, K4 vs E4 => ~360 D < 450 D: ~1285 D/100aa if unmerged
+    // over 28 aa, vs ~110 D/100aa < 150 D/100aa once DOMAK-merged into the 328-aa folded core!).
+    let mut seq = vec![Residue::A; 360];
+    for r in &mut seq[332..336] {
+        *r = Residue::K;
+    }
+    for r in &mut seq[346..350] {
+        *r = Residue::E;
+    }
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    let mut linker_mask = vec![false; seq.len()];
+    for m in &mut linker_mask[300..332] {
+        *m = true;
+    }
+
+    let mut detached_atoms = atoms.clone();
+    for atom in &mut detached_atoms[332..360] {
+        atom.n[0] += 200.0;
+        atom.ca[0] += 200.0;
+        atom.c[0] += 200.0;
+        atom.cb[0] += 200.0;
+    }
+    let (_, detached_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        dipole_exclude_mask: Some(&linker_mask),
+        ..HseSapInput::new(&detached_atoms)
+    });
+    assert!(detached_sum.high_viscosity_dipole_risk);
+
+    for k in 0..28 {
+        let ref_atom = atoms[240 + k];
+        atoms[332 + k] = BackboneResidueAtoms {
+            n: [ref_atom.n[0], ref_atom.n[1] + 7.5, ref_atom.n[2]],
+            ca: [ref_atom.ca[0], ref_atom.ca[1] + 7.5, ref_atom.ca[2]],
+            c: [ref_atom.c[0], ref_atom.c[1] + 7.5, ref_atom.c[2]],
+            o: [ref_atom.o[0], ref_atom.o[1] + 7.5, ref_atom.o[2]],
+            cb: [ref_atom.cb[0], ref_atom.cb[1] + 8.5, ref_atom.cb[2]],
+        };
+    }
+    let (_, packed_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        dipole_exclude_mask: Some(&linker_mask),
+        ..HseSapInput::new(&atoms)
+    });
+    assert!(
+        packed_sum.dipole_per_100aa < 150.0 && !packed_sum.high_viscosity_dipole_risk,
+        "Packed 28-aa sub-segment must merge into the 328-aa core and eliminate D/100aa inflation: {packed_sum:?}"
+    );
+}

@@ -17,3 +17,6 @@ mod colabfold_syncmer;
 
 #[path = "integration/wave3_arath_multimer.rs"]
 mod wave3_arath_multimer;
+
+#[path = "integration/wave4_arath_polish.rs"]
+mod wave4_arath_polish;

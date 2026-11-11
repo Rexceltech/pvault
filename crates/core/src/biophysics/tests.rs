@@ -1070,3 +1070,161 @@ fn test_wave3_polar_sticker_rs_ry_idr_retained_while_amphipathic_helix_vetoed() 
         strand_crop.topology_spans
     );
 }
+
+#[test]
+fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
+    use crate::prosite::extract_curated_structural_metal_clusters;
+
+    let parse_seq = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .filter_map(Residue::from_ascii)
+            .collect()
+    };
+
+    // 1. FLZ1_ARATH (177 aa): C2-C2 ZnF (C101, C104, C124, C128) + 6-aa cap => crops cleanly to 68..=134
+    let flz1 = parse_seq(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS\
+         LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD\
+         TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA",
+    );
+    let flz1_clusters = extract_curated_structural_metal_clusters(&flz1);
+    assert!(
+        flz1_clusters.iter().any(|c| {
+            c.motif_id == "gata_zinc_finger"
+                && c.n_knuckle_ligands == vec![101, 104]
+                && c.c_knuckle_ligands == vec![124, 128]
+        }),
+        "expected FLZ1 [101, 104] + [124, 128], got {flz1_clusters:?}"
+    );
+    let flz1_crop = compute_soluble_core_crop(&flz1);
+    assert_eq!(
+        (
+            flz1_crop.recommended_start_pos,
+            flz1_crop.recommended_end_pos
+        ),
+        (68, 134),
+        "expected FLZ1 crop 68..=134 protecting C101..C128 + 6-aa cap, got {flz1_crop:?}"
+    );
+    assert!(flz1_crop.max_idr_span_len() >= 45);
+
+    // 2. FLZ13_ARATH (222 aa): spacer-adjacent C155 inside SSCCLC (154, 155, 157) + GFCSAEC (176, 180)
+    let flz13 = parse_seq(
+        "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL\
+         GIVAALEETSNGINRHDPVRYSGRFRCPEIDLSDEEYTYVTSPNGPTKVYYNDDGFELSE\
+         NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC\
+         RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF",
+    );
+    let flz13_clusters = extract_curated_structural_metal_clusters(&flz13);
+    let flz13_znf = flz13_clusters
+        .iter()
+        .find(|c| c.motif_id == "gata_zinc_finger")
+        .expect("expected gata_zinc_finger on FLZ13");
+    assert_eq!(flz13_znf.n_knuckle_ligands, vec![154, 155, 157]);
+    assert_eq!(flz13_znf.c_knuckle_ligands, vec![176, 180]);
+    let all_ligs: Vec<u16> = flz13_znf.all_ligands().collect();
+    assert!(!all_ligs.contains(&87) && !all_ligs.contains(&194));
+    let flz13_crop = compute_soluble_core_crop(&flz13);
+    assert!(
+        flz13_crop.recommended_start_pos <= 148 && flz13_crop.recommended_end_pos >= 186,
+        "expected FLZ13 ZnF core 148..=186 intact, got {}..={}",
+        flz13_crop.recommended_start_pos,
+        flz13_crop.recommended_end_pos
+    );
+
+    // 3. Negative controls: Rad50 CPxC hook & Thioredoxin CGPC redox motif are NOT multi-knuckle clusters
+    let rad50_hook = parse_seq("KQLEEELRKLEERLKCPVCGRPIDELKKQLEELRKLEERLK");
+    let trx_cgpc = parse_seq("MVKQIESKTAFQEALDAAGDKLVVVDFSATWCGPCKMIKPFFHSLSEKYSNVIFLEVDVD");
+    assert!(extract_curated_structural_metal_clusters(&rad50_hook).is_empty());
+    assert!(extract_curated_structural_metal_clusters(&trx_cgpc).is_empty());
+}
+
+#[test]
+fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
+    use crate::prosite::{mark_catalytic_and_cofactor_conserved_residues, scan_sequence_motifs};
+
+    let parse_seq = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .filter_map(Residue::from_ascii)
+            .collect()
+    };
+
+    // 1. KINB2_ARATH (289 aa -> 67..=289) & DAG1_HUMAN (895 aa -> 30..=718, including 3D disulfide bridge):
+    let kinb2 = parse_seq(
+        "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP\
+         LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS\
+         WDNWKTRSRLQRSGKDFTIMKVLPSGVYEYRFIVDGQWRHAPELPLARDDAGNTFNILDL\
+         QDYVPEDIQSISGFEPPQSPENSYSNLLLGAEDYSKEPPVVPPHLQMTLLNLPAANPDIP\
+         SPLPRPQHVILNHLYMQKGKSGPSVVALGSTHRFLAKYVTVVLYKSLQR",
+    );
+    let kinb2_crop = compute_soluble_core_crop(&kinb2);
+    assert_eq!(
+        (
+            kinb2_crop.recommended_start_pos,
+            kinb2_crop.recommended_end_pos
+        ),
+        (67, 289)
+    );
+
+    let dag1 = parse_seq(concat!(
+        "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEA",
+        "VPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTLEGL",
+        "PLDTDKGVHYISVSATRLGANGSHIPQTSSVFSIEVYPEDHSELQSVRTASPDPGEVVSS",
+        "ACAADEPVTVLTVILDADLTKMTPKQRIDLLHRMRSFSEVELHNMKLVPVVNNRLFDMSA",
+        "FMAGPGNAKKVVENGALLSWKLGCSLNQNSVPDIHGVEAPAREGAMSAQLGYPVVGWHIA",
+        "NKKPPLPKRVRRQIHATPTPVTAIGPPTTAIQEPPSRIVPTPTSPAIAPPTETMAPPVRD",
+        "PVPGKPTVTIRTRGAIIQTPTLGPIQPTRVSEAGTTVPGQIRPTMTIPGYVEPTAVATPP",
+        "TTTTKKPRVSTPKPATPSTDSTTTTTRRPTKKPRTPRPVPRVTTKVSITRLETASPPTRI",
+        "RTTTSGVPRGGEPNQRPELKNHIDRVDAWVGTYFEVKIPSDTFYDHEDTTTDKLKLTLKL",
+        "REQQLVGEKSWVQFNSNSQLMYGLPDSSHVGKHEYFMHATDKGGLSAVDAFEIHVHRRPQ",
+        "GDRAPARFKAKFVGDPALVLNDIHKKIALVKKLAFAFGDRNCSTITLQNITRGSIVVEWT",
+        "NNTLPLEPCPKEQIAGLSRRIAEDDGKPRPAFSNALEPDFKATSITVTGSGSCRHLQFIP",
+        "VVPPRRVPSEAPPTEVPDRDPEKSSEDDVYLHTVIPAVVVAAILLIAGIIAMICYRKKRK",
+        "GKLTLEDQATFIKKGVPIIFADELDDSKPPPSSSMPLILQEEKAPLPPPEYPNQSVPETT",
+        "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
+    ));
+    let dag1_anchors = [ProtectedCoreAnchor::disulfide_bridge(669, 713, 895)];
+    let dag1_crop = compute_soluble_core_crop_with_anchors(&dag1, &dag1_anchors);
+    assert_eq!(
+        (
+            dag1_crop.recommended_start_pos,
+            dag1_crop.recommended_end_pos
+        ),
+        (30, 718)
+    );
+
+    // 2. Generalized @kinase_dfg matches KIN10_ARATH (`V-K-I-A-D-F-G-L-S`) and marks active-site residues
+    // (`VAIK` K48, `HRD` D139/K141/N144, `DFG` D157/F158/G159) while leaving x(5,18) spacer unmarked!
+    let kin10 = parse_seq(
+        "MDGSGTGSRSGVESILPNYKLGRTLGIGSFGRVKIAEHALTGHKVAIKILNRRKIKNMEM\
+         EEKVRREIKILRLFMHPHIIRLYEVIETPTDIYLVMEYVNSGELFDYIVEKGRLQEDEAR\
+         NFFQQIISGVEYCHRNMVVHRDLKPENLLLDSKCNVKIADFGLSNIMRDGHFLKTSCGSP\
+         NYAAPEVISGKLYAGPEVDVWSCGVILYALLCGTLPFDDENIPNLFKKIKGGIYTLPSHL\
+         SPGARDLIPRMLVVDPMKRVTIPEIRQHPWFQAHLPRYLAVPPPDTVQQAKKIDEEILQE\
+         VINMGFDRNHLIESLRNRTQNDGTVTYYLILDNRFRASSGYLGAEFQETMEGTPRMHPAE\
+         SVASPVSHRLPGLMEYQGVGLRSQYPVERKWALGLQSRAHPREIMTEVLKALQDLNVCWK\
+         KIGHYNMKCRWVPNSSADGMLSNSMHDNNYFGDESSIIENEAAVKSPNVVKFEIQLYKTR\
+         DDKYLLDLQRVQGPQFLFLDLCAAFLAQLRVL",
+    );
+    let kin10_motifs = scan_sequence_motifs(&kin10, None, false);
+    assert!(
+        kin10_motifs.iter().any(|m| m.id == "kinase_dfg"),
+        "expected generalized @kinase_dfg to match KIN10_ARATH KIADFGL, got {kin10_motifs:?}"
+    );
+    let mut func_mask = vec![false; kin10.len()];
+    mark_catalytic_and_cofactor_conserved_residues(&kin10, &mut func_mask);
+    assert!(func_mask[47], "VAIK catalytic Lys48 must be marked");
+    assert!(
+        func_mask[141] && func_mask[143] && func_mask[146],
+        "HRDLKPEN catalytic triad (D142/K144/N147) must be marked"
+    );
+    assert!(
+        func_mask[159] && func_mask[160] && func_mask[161],
+        "DFG Asp160/Phe161/Gly162 must be marked"
+    );
+    assert!(
+        !func_mask[39],
+        "variable x(5,18) spacer residue must not be marked"
+    );
+}

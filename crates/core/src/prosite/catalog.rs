@@ -755,3 +755,170 @@ pub fn scan_sequence_motifs(
     });
     hits
 }
+
+/// Curated multi-knuckle ($\ge 4$-ligand) structural metal-chelation motif match with partitioned
+/// N-knuckle and C-knuckle 1-based `{Cys, His}` coordinating positions (`INV-WAVE4-CORE-ANCHOR-UNION-1`,
+/// `INV-WAVE4-APO-METAL-CYS-MASK-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuralMetalMotifSpan {
+    pub motif_id: &'static str,
+    pub start_pos: u16,
+    pub end_pos: u16,
+    pub n_knuckle_ligands: Vec<u16>,
+    pub c_knuckle_ligands: Vec<u16>,
+}
+
+impl StructuralMetalMotifSpan {
+    /// Iterates all 1-based `{Cys, His}` coordinating positions across both knuckles in ascending order.
+    pub fn all_ligands(&self) -> impl Iterator<Item = u16> + '_ {
+        self.n_knuckle_ligands
+            .iter()
+            .copied()
+            .chain(self.c_knuckle_ligands.iter().copied())
+    }
+}
+
+const MULTI_KNUCKLE_STRUCTURAL_METAL_IDS: [&str; 9] = [
+    "gata_zinc_finger",
+    "zinc_finger_c2h2",
+    "ring_finger_c3hc4",
+    "phd_zinc_finger",
+    "nuclear_receptor_c4",
+    "fe2s2_ferredoxin",
+    "fe4s4_ferredoxin",
+    "rieske_2fe2s",
+    "rubredoxin_fe_c4",
+];
+
+fn collect_cys_his_in_1based_range(
+    residues: &[Residue],
+    start_1based: u16,
+    end_1based: u16,
+) -> Vec<u16> {
+    if start_1based == 0 || end_1based < start_1based {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(4);
+    for pos in start_1based..=end_1based {
+        let idx = usize::from(pos - 1);
+        if residues
+            .get(idx)
+            .is_some_and(|&r| matches!(r, Residue::C | Residue::H))
+        {
+            out.push(pos);
+        }
+    }
+    out
+}
+
+/// Scans `residues` against the 9 curated $\ge 4$-ligand structural metal-coordination motifs using an
+/// $O(1)$ [`AaComposition`] pre-gate (`cys >= 2 && cys + his >= 4`), partitioning each matched span into
+/// N-knuckle and C-knuckle `{Cys, His}` ligand sets while excluding 2-Cys redox/hook/prosthetic motifs.
+#[must_use]
+pub fn extract_curated_structural_metal_clusters(
+    residues: &[Residue],
+) -> Vec<StructuralMetalMotifSpan> {
+    if residues.len() < 9 {
+        return Vec::new();
+    }
+    let comp = AaComposition::from_residues(residues);
+    let counts = comp.canonical_counts();
+    let cys = counts[Residue::C.as_usize()];
+    let his = counts[Residue::H.as_usize()];
+    if cys < 2 || cys.saturating_add(his) < 4 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for item in COMPILED_CATALOG_MOTIFS.iter().take(CURATED_MOTIFS.len()) {
+        let id = item.meta.handle_id;
+        if !MULTI_KNUCKLE_STRUCTURAL_METAL_IDS.contains(&id) {
+            continue;
+        }
+        if residues.len() < item.compiled.min_len()
+            || !item.compiled.composition_bounds().is_satisfied_by(&comp)
+        {
+            continue;
+        }
+        for span in item
+            .compiled
+            .find_all_spans(residues)
+            .into_iter()
+            .take(MAX_SPANS_PER_MATCHED_MOTIF)
+        {
+            let s = span.start_pos.get();
+            let e = span.end_pos.get();
+            let span_len = e.saturating_sub(s).saturating_add(1);
+            let (n_knuckle_ligands, c_knuckle_ligands) = if span_len >= 13 {
+                let n_end = s.saturating_add(5).min(e);
+                let c_start = if id == "phd_zinc_finger" {
+                    e.saturating_sub(12).max(n_end.saturating_add(1))
+                } else {
+                    e.saturating_sub(5).max(n_end.saturating_add(1))
+                };
+                (
+                    collect_cys_his_in_1based_range(residues, s, n_end),
+                    collect_cys_his_in_1based_range(residues, c_start, e),
+                )
+            } else {
+                let all = collect_cys_his_in_1based_range(residues, s, e);
+                if all.len() >= 4 {
+                    (all[..2].to_vec(), all[2..].to_vec())
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            };
+            if !n_knuckle_ligands.is_empty()
+                && !c_knuckle_ligands.is_empty()
+                && n_knuckle_ligands.len() + c_knuckle_ligands.len() >= 4
+            {
+                out.push(StructuralMetalMotifSpan {
+                    motif_id: id,
+                    start_pos: s,
+                    end_pos: e,
+                    n_knuckle_ligands,
+                    c_knuckle_ligands,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Marks 0-based active-site and metal-coordinating positions on a wild-type reference/centroid sequence
+/// (`mask.len() >= residues.len()`) matched by tightly constrained tokens (`popcnt <= 2`) of curated
+/// [`MotifCategory::Catalytic`] and [`MotifCategory::CofactorMetal`] signatures (`INV-WAVE4-CLADE-LOG-ODDS-TOLERANCE-3`).
+pub fn mark_catalytic_and_cofactor_conserved_residues(residues: &[Residue], mask: &mut [bool]) {
+    if residues.is_empty() || mask.len() < residues.len() {
+        return;
+    }
+    let comp = AaComposition::from_residues(residues);
+    for item in COMPILED_CATALOG_MOTIFS.iter().take(CURATED_MOTIFS.len()) {
+        if !matches!(
+            item.meta.category,
+            MotifCategory::Catalytic | MotifCategory::CofactorMetal
+        ) || item.meta.handle_id == "his_metal_hx3h"
+        {
+            continue;
+        }
+        if residues.len() < item.compiled.min_len()
+            || !item.compiled.composition_bounds().is_satisfied_by(&comp)
+        {
+            continue;
+        }
+        for span in item
+            .compiled
+            .find_all_spans(residues)
+            .into_iter()
+            .take(MAX_SPANS_PER_MATCHED_MOTIF)
+        {
+            item.compiled.mark_constrained_match_positions(
+                residues,
+                span.start_pos.get(),
+                span.end_pos.get(),
+                2,
+                mask,
+            );
+        }
+    }
+}

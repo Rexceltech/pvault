@@ -57,7 +57,7 @@ pub use tree::{
 pub use viewport::{
     AlignedDomainEnvelope, ConstructDomainEvaluation, ConstructViolation,
     ConstructViolationEvalSpec, PinnedQuerySpanMeta, VaultViewportExt, ViewportMsaRow,
-    ViewportMsaTile, ViewportQuery, evaluate_construct_domain_violations,
+    ViewportMsaTile, ViewportQuery, ViolationSeverityTier, evaluate_construct_domain_violations,
 };
 
 use crate::colabfold::VaultColabFoldExt;

@@ -1,9 +1,11 @@
 //! Virtualized 2D MSA Viewport Tiles & Construct Pinning (`pvault_query::reader::viewport`).
 
-use crate::reader::conservation::MIN_VIOLATION_NON_GAP_COUNT;
+use crate::reader::conservation::{ColumnConservationStats, MIN_VIOLATION_NON_GAP_COUNT};
 use crate::reader::{CentroidProfile, CladeConservationProfile, VaultReader};
 use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_a3m_sliced_with_lut_into};
+use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
+use pvault_core::prosite::mark_catalytic_and_cofactor_conserved_residues;
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
     CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, ConstructDefect, DeltaOp, MemberPos,
@@ -12,6 +14,7 @@ use pvault_core::types::{
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
+use std::sync::LazyLock;
 
 /// 1-based aligned query span and slice-offset telemetry for a pinned construct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +138,22 @@ struct ProjectedQueryColumns {
     violations: Vec<ConstructViolation>,
 }
 
+/// Severity tier for a clade-conservation or cofactor-contact column violation
+/// (`1 byte`, non-zero niche; `INV-WAVE4-CLADE-LOG-ODDS-TOLERANCE-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ViolationSeverityTier {
+    /// Blocking pre-flight `Error`: ultraconserved non-conservative substitution (`s <= 0`, `H_emp <= 0.15`),
+    /// active-site / cofactor-ligand mutation, or ultraconserved/functional column deletion.
+    #[default]
+    UltraconservedError = 1,
+    /// Non-blocking pre-flight `Warning`: deep-clade conservative substitution (`s >= +1`, `H(q) <= 0.25`)
+    /// on a non-member construct, or moderate-conservation (`0.15 < H_emp <= 0.25`) non-functional defect.
+    ConservativeWarning = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ViolationSeverityTier>>() == 1);
+
 /// Conserved-residue violation flagged when an engineered construct (`Q`) mutates or deletes a low-entropy column.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstructViolation {
@@ -143,6 +162,7 @@ pub struct ConstructViolation {
     pub defect: ConstructDefect,
     pub shannon_entropy_bits: f32,
     pub clade_occupancy: f32,
+    pub severity_tier: ViolationSeverityTier,
 }
 
 /// Single decoded row inside a virtualized 2D MSA viewport.
@@ -736,6 +756,93 @@ fn classify_column_defect(
     }
 }
 
+/// Calibrated BLOSUM62 pseudocount weight $\beta = 0.60$ tuned to [`compute_weighted_neff`]'s
+/// asymptotic upper bound ($\sim [45, 95]$ on conserved globular families; `INV-WAVE4-CLADE-LOG-ODDS-TOLERANCE-3`).
+const CLADE_PSEUDOCOUNT_BETA: f32 = 0.60;
+
+static BLOSUM62_CONDITIONAL_TARGET_20: LazyLock<[[f32; 20]; 20]> = LazyLock::new(|| {
+    let mut out = [[0.0f32; 20]; 20];
+    for (c_star, row) in out.iter_mut().enumerate() {
+        let mut z = 0.0f32;
+        for (a, slot) in row.iter_mut().enumerate() {
+            let s = f32::from(BLOSUM62_SCORES[a][c_star]);
+            let w = BLOSUM62_BG_PROBS[a] * (0.5 * s).exp2();
+            *slot = w;
+            z += w;
+        }
+        if z > 0.0 {
+            let inv_z = 1.0 / z;
+            for slot in row.iter_mut() {
+                *slot *= inv_z;
+            }
+        }
+    }
+    out
+});
+
+fn compute_blosum62_regularized_entropy_bits(col_stat: &ColumnConservationStats, neff: f32) -> f32 {
+    let neff_col = (neff * col_stat.occupancy).max(1.0);
+    let denom = neff_col + CLADE_PSEUDOCOUNT_BETA;
+    let c_idx = col_stat.dominant_residue.as_usize();
+    let prior: &[f32] = if c_idx < 20 {
+        &BLOSUM62_CONDITIONAL_TARGET_20[c_idx]
+    } else {
+        &BLOSUM62_BG_PROBS[..20]
+    };
+    let f_sum: f32 = col_stat.aa_frequencies.iter().sum();
+    let f_scale = if f_sum > 0.0 && (f_sum - 1.0).abs() > 1e-4 {
+        1.0 / f_sum
+    } else {
+        1.0
+    };
+    let mut h_q = 0.0f32;
+    for (&f_a, &g_a) in col_stat.aa_frequencies.iter().zip(prior.iter()) {
+        let q_a = (neff_col * (f_a * f_scale) + CLADE_PSEUDOCOUNT_BETA * g_a) / denom;
+        if q_a > 0.0 {
+            h_q -= q_a * q_a.log2();
+        }
+    }
+    h_q.max(0.0)
+}
+
+fn classify_violation_severity(
+    defect: ConstructDefect,
+    dominant_residue: Residue,
+    col_stat: &ColumnConservationStats,
+    neff: f32,
+    is_functional_site: bool,
+    is_exact_vault_member: bool,
+) -> Option<ViolationSeverityTier> {
+    let h_emp = col_stat.shannon_entropy_bits;
+    match defect {
+        ConstructDefect::Deleted { .. } => {
+            if is_functional_site || h_emp <= 0.15 {
+                Some(ViolationSeverityTier::UltraconservedError)
+            } else {
+                Some(ViolationSeverityTier::ConservativeWarning)
+            }
+        }
+        ConstructDefect::Substituted { actual, .. } => {
+            if is_functional_site {
+                return Some(ViolationSeverityTier::UltraconservedError);
+            }
+            let s = BLOSUM62_SCORES[actual.as_usize()][dominant_residue.as_usize()];
+            if s <= 0 {
+                if h_emp <= 0.15 {
+                    Some(ViolationSeverityTier::UltraconservedError)
+                } else {
+                    Some(ViolationSeverityTier::ConservativeWarning)
+                }
+            } else if is_exact_vault_member {
+                None
+            } else {
+                let h_q = compute_blosum62_regularized_entropy_bits(col_stat, neff);
+                (h_q <= 0.25).then_some(ViolationSeverityTier::ConservativeWarning)
+            }
+        }
+    }
+}
+
 fn collect_construct_violations(
     query_at_centroid_col: &[Option<(QueryPos, Residue)>],
     envelope: &AlignedDomainEnvelope,
@@ -746,66 +853,90 @@ fn collect_construct_violations(
         return violations;
     };
     let c_len = spec.centroid.len().min(query_at_centroid_col.len());
+    let mut centroid_functional_mask = vec![false; spec.centroid.len()];
+    mark_catalytic_and_cofactor_conserved_residues(spec.centroid, &mut centroid_functional_mask);
+
     for col_stat in &prof.columns {
         let c = col_stat.col_idx.0 as usize;
-        if c < c_len
-            && col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
+        if c >= c_len {
+            continue;
+        }
+        let in_cofactor = spec.contact_positions.contains(&col_stat.col_idx.0);
+        let passes_clade_gate = col_stat.non_gap_count >= MIN_VIOLATION_NON_GAP_COUNT
             && col_stat.occupancy >= 0.50
-            && col_stat.shannon_entropy_bits <= 0.25
-            && let Some(defect) = classify_column_defect(
-                c,
-                c_len,
-                col_stat.dominant_residue,
-                query_at_centroid_col,
-                envelope,
-                spec,
-            )
-        {
+            && col_stat.shannon_entropy_bits <= 0.25;
+        if !passes_clade_gate && !in_cofactor {
+            continue;
+        }
+        let is_functional_site =
+            in_cofactor || centroid_functional_mask.get(c).copied().unwrap_or(false);
+        if let Some(defect) = classify_column_defect(
+            c,
+            c_len,
+            col_stat.dominant_residue,
+            query_at_centroid_col,
+            envelope,
+            spec,
+        ) && let Some(severity_tier) = classify_violation_severity(
+            defect,
+            col_stat.dominant_residue,
+            col_stat,
+            prof.neff,
+            is_functional_site,
+            spec.is_exact_vault_member,
+        ) {
             violations.push(ConstructViolation {
                 centroid_col: col_stat.col_idx,
                 conserved_residue: col_stat.dominant_residue,
                 defect,
                 shannon_entropy_bits: col_stat.shannon_entropy_bits,
                 clade_occupancy: col_stat.occupancy,
+                severity_tier,
             });
         }
     }
 
-    if !spec.contact_positions.is_empty() {
-        for &c_idx in spec.contact_positions {
-            let c = usize::from(c_idx);
-            if c >= c_len || violations.iter().any(|v| v.centroid_col.0 == c_idx) {
-                continue;
-            }
-            let Some(col_stat) = prof.columns.get(c) else {
-                continue;
-            };
-            if let Some(defect) = classify_column_defect(
-                c,
-                c_len,
-                col_stat.dominant_residue,
-                query_at_centroid_col,
-                envelope,
-                spec,
-            ) {
-                violations.push(ConstructViolation {
-                    centroid_col: CentroidPos(c_idx),
-                    conserved_residue: col_stat.dominant_residue,
-                    defect,
-                    shannon_entropy_bits: col_stat.shannon_entropy_bits,
-                    clade_occupancy: col_stat.occupancy,
-                });
-            }
+    for &c_idx in spec.contact_positions {
+        let c = usize::from(c_idx);
+        if c >= c_len || violations.iter().any(|v| v.centroid_col.0 == c_idx) {
+            continue;
         }
-        violations.sort_by_key(|v| {
-            (
-                spec.contact_positions
-                    .binary_search(&v.centroid_col.0)
-                    .is_err(),
-                v.centroid_col.0,
-            )
-        });
+        let Some(col_stat) = prof.columns.get(c) else {
+            continue;
+        };
+        if let Some(defect) = classify_column_defect(
+            c,
+            c_len,
+            col_stat.dominant_residue,
+            query_at_centroid_col,
+            envelope,
+            spec,
+        ) && let Some(severity_tier) = classify_violation_severity(
+            defect,
+            col_stat.dominant_residue,
+            col_stat,
+            prof.neff,
+            true,
+            spec.is_exact_vault_member,
+        ) {
+            violations.push(ConstructViolation {
+                centroid_col: CentroidPos(c_idx),
+                conserved_residue: col_stat.dominant_residue,
+                defect,
+                shannon_entropy_bits: col_stat.shannon_entropy_bits,
+                clade_occupancy: col_stat.occupancy,
+                severity_tier,
+            });
+        }
     }
+
+    violations.sort_by_key(|v| {
+        (
+            v.severity_tier,
+            !spec.contact_positions.contains(&v.centroid_col.0),
+            v.centroid_col.0,
+        )
+    });
     violations
 }
 

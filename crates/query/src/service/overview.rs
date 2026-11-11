@@ -1,6 +1,7 @@
 //! Vault Overview, Cluster Conservation Inspection, & `.p3d` Presence Lookups
 //! (`pvault_query::service::overview`).
 
+use super::audit::PrecomputedChainSpineCore;
 use super::{
     ChainSurfaceAuditDto, ClusterInspectionDto, ConservedColumnDto, ConstructCompartmentIntent,
     ConstructRescueReportDto, P3dJoinIndex, P3dJoinParentStamp, ResidueEvolutionaryPrior,
@@ -11,7 +12,7 @@ use super::{
 use crate::reader::{
     CladeConservationProfile, ClusterSelector, HoistedClusterEpistasisTable, VaultConservationExt,
 };
-use pvault_core::biophysics::compute_soluble_core_crop;
+use pvault_core::biophysics::{SolubleCoreCropDto, compute_soluble_core_crop};
 use pvault_core::types::{ClusterId, CofactorCode, Residue, SectionKind, SeqHash64, SeqId, TaxId};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::CrossTableJoinKey;
@@ -576,6 +577,7 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(p3d_ctx) =
             self.resolve_chain_precomputed_3d("", req.construct_residues, Some(req.cluster_id))
         else {
+            let soluble_core_crop = compute_soluble_core_crop(req.construct_residues);
             let construct_rescue = req.rescue_spec.map(|_| ConstructRescueReportDto {
                 n_degron_audit: evaluate_n_degron_audit(req.construct_residues),
                 pross_rescue_mutations: Vec::new(),
@@ -590,15 +592,19 @@ impl<S: VaultStorage> VaultService<S> {
                 cofactor_contact_positions: Vec::new(),
                 surface_audit: None,
                 construct_rescue,
+                soluble_core_crop,
             };
         };
+        let spine_core = PrecomputedChainSpineCore::build(req.construct_residues, Some(&p3d_ctx));
         let mut cc_mask = vec![false; req.construct_residues.len()];
-        compute_soluble_core_crop(req.construct_residues)
+        spine_core
+            .soluble_core_crop
             .mark_canonical_coiled_coil_heptad_mask(req.construct_residues, &mut cc_mask);
-        let surf_ctx = Self::compute_chain_3d_surface_and_contacts(
+        let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine(
             Some(&p3d_ctx),
             req.construct_residues,
             req.intent,
+            &spine_core,
             &cc_mask,
         );
         let construct_rescue =
@@ -629,6 +635,7 @@ impl<S: VaultStorage> VaultService<S> {
             cofactor_contact_positions: surf_ctx.contact_positions,
             surface_audit: surf_ctx.surface_audit,
             construct_rescue,
+            soluble_core_crop: spine_core.soluble_core_crop,
         }
     }
 
@@ -750,8 +757,10 @@ pub struct PreparedCluster3dConstructAudit {
     pub cofactor_contact_positions: Vec<u16>,
     pub surface_audit: Option<ChainSurfaceAuditDto>,
     pub construct_rescue: Option<ConstructRescueReportDto>,
+    pub soluble_core_crop: SolubleCoreCropDto,
 }
 
+#[derive(Clone)]
 pub(crate) struct AtomConstructProjection {
     pub(crate) atom_to_construct: Vec<Option<usize>>,
     pub(crate) construct_to_atom: Vec<Option<usize>>,

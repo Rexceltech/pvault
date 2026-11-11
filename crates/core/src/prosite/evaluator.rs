@@ -1755,6 +1755,121 @@ impl PrositePattern {
         }
         false
     }
+
+    /// Marks 0-based positions in `mask` (`len >= residues.len()`) within a matched 1-based inclusive
+    /// span `[start_pos..=end_pos]` (`<= 64` residues) that align to any token whose canonical 20-AA
+    /// allowed set has cardinality `1..=max_canon_allowed` (`INV-WAVE4-CLADE-LOG-ODDS-TOLERANCE-3`).
+    pub fn mark_constrained_match_positions(
+        &self,
+        residues: &[Residue],
+        start_pos: u16,
+        end_pos: u16,
+        max_canon_allowed: usize,
+        mask: &mut [bool],
+    ) {
+        let Some(s0) = start_pos.checked_sub(1).map(usize::from) else {
+            return;
+        };
+        let e0 = usize::from(end_pos);
+        if s0 >= e0 || e0 > residues.len() || e0 > mask.len() {
+            return;
+        }
+        let sub = &residues[s0..e0];
+        if sub.len() > 63 {
+            return;
+        }
+        for branch in &self.branches {
+            branch.mark_constrained_slice_positions(sub, max_canon_allowed, &mut mask[s0..e0]);
+        }
+    }
+}
+
+impl PrositeBranch {
+    fn mark_constrained_slice_positions(
+        &self,
+        sub: &[Residue],
+        max_canon_allowed: usize,
+        sub_mask: &mut [bool],
+    ) {
+        let m = sub.len();
+        let ntok = self.tokens.len();
+        if m == 0 || m > 63 || ntok == 0 || ntok > 64 {
+            return;
+        }
+        let mut tok_match_masks = [0u64; 64];
+        let mut fwd_reach = [0u64; 65];
+        fwd_reach[0] = 1u64;
+
+        for (t, tok) in self.tokens.iter().enumerate() {
+            let mut mm = 0u64;
+            for (p, &res) in sub.iter().enumerate() {
+                if tok.allowed[res.as_usize()] {
+                    mm |= 1u64 << p;
+                }
+            }
+            tok_match_masks[t] = mm;
+            let cur = fwd_reach[t];
+            if cur == 0 {
+                return;
+            }
+            let min_r = tok.quantifier.min_usize();
+            let max_r = tok.quantifier.max_usize();
+            let mut next = 0u64;
+            for pos in 0..=m {
+                if ((cur >> pos) & 1) == 0 {
+                    continue;
+                }
+                for rep in 0..=max_r {
+                    if rep >= min_r {
+                        next |= 1u64 << (pos + rep);
+                    }
+                    if rep < max_r && pos + rep < m && ((mm >> (pos + rep)) & 1) != 0 {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            fwd_reach[t + 1] = next;
+        }
+
+        if ((fwd_reach[ntok] >> m) & 1) == 0 {
+            return;
+        }
+
+        let mut bwd_reach = 1u64 << m;
+        for t in (0..ntok).rev() {
+            let tok = &self.tokens[t];
+            let mm = tok_match_masks[t];
+            let cur_fwd = fwd_reach[t];
+            let min_r = tok.quantifier.min_usize();
+            let max_r = tok.quantifier.max_usize();
+            let canon_count = tok.allowed[..20].iter().filter(|&&b| b).count();
+            let is_constrained = (1..=max_canon_allowed).contains(&canon_count);
+            let mut prev_bwd = 0u64;
+
+            for pos in 0..=m {
+                if ((cur_fwd >> pos) & 1) == 0 {
+                    continue;
+                }
+                for rep in 0..=max_r {
+                    let end_p = pos + rep;
+                    if rep >= min_r && ((bwd_reach >> end_p) & 1) != 0 {
+                        prev_bwd |= 1u64 << pos;
+                        if is_constrained {
+                            for slot in &mut sub_mask[pos..end_p] {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    if rep < max_r && end_p < m && ((mm >> end_p) & 1) != 0 {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            bwd_reach = prev_bwd;
+        }
+    }
 }
 
 #[inline]
