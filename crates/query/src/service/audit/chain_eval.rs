@@ -1191,7 +1191,7 @@ fn evaluate_mature_buffer_and_boundary_caps_with_crop(
         .filter(|s| !s.is_empty())
         .unwrap_or(residues);
     let mut buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
-    buffer_audit.attach_3d_pi(pi_3d);
+    buffer_audit.attach_3d_pi_for_residues(mature_slice, pi_3d);
     let end_1based = u16::try_from(residues.len()).unwrap_or(u16::MAX).max(1);
     let mut boundary_cap_audit = evaluate_terminal_boundary_caps(
         residues,

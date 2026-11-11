@@ -766,8 +766,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let buf = &chain.buffer_audit;
-    let is_1d_crash = (buf.active_pi - 7.4).abs() <= 0.5 || buf.net_charge_ph74.abs() < 2.0;
-    if is_1d_crash {
+    if buf.crashes_1d_at_ph74() {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -789,9 +788,10 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
             action_kind: None,
             action_payload: None,
         });
-    } else if let Some(pi_3d) = buf.isoelectric_point_3d
-        && (pi_3d - 7.4).abs() <= 0.5
-    {
+    } else if let Some((pi_3d, z_eff_opt)) = buf.crashes_3d_at_ph74() {
+        let z_eff_detail = z_eff_opt
+            .map(|z| format!(", effective folded Z_3D(pH 7.4) = {z:+.2}"))
+            .unwrap_or_default();
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -800,8 +800,8 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
             span_1based: None,
             code: "ISOELECTRIC_3D_SHIFT_CRASH".to_owned(),
             message: format!(
-                "PROPKA-lite 3D burial desolvation / salt-bridge network shifts folded pI_3D to {:.2} (1D pI = {:.2}), entering the pH 7.4 precipitation zone.",
-                pi_3d, buf.active_pi
+                "PROPKA-lite 3D burial desolvation / salt-bridge network shifts folded pI_3D to {pi_3d:.2} (1D pI = {:.2}{z_eff_detail}), entering the pH 7.4 precipitation zone.",
+                buf.active_pi
             ),
             remediation: Some(format!(
                 "Use {} or {} with >= 150 mM NaCl to maintain electrostatic repulsion in the folded state.",

@@ -206,6 +206,8 @@ pub struct IsoelectricBufferAuditDto {
     pub active_pi: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isoelectric_point_3d: Option<f32>,
+    #[serde(skip)]
+    pub effective_charge_3d_ph74: Option<f32>,
     pub net_charge_ph74: f32,
     pub charge_mes_ph60: f32,
     pub charge_bicine_ph85: f32,
@@ -215,17 +217,65 @@ pub struct IsoelectricBufferAuditDto {
 }
 
 impl IsoelectricBufferAuditDto {
+    /// Returns `true` when the 1D sequence baseline falls inside the pH 7.4 precipitation zone
+    /// ($|\text{pI}_{1\text{D}} - 7.4| \le 0.50$ or $|Z_{1\text{D}}(\text{pH } 7.4)| < 2.0$).
+    #[inline]
+    #[must_use]
+    pub fn crashes_1d_at_ph74(&self) -> bool {
+        (self.active_pi - 7.4).abs() <= 0.50 || self.net_charge_ph74.abs() < 2.0
+    }
+
+    /// Returns `Some((pi_3d, effective_charge_3d_ph74))` when a 3D `PROPKA-lite` shifted isoelectric point
+    /// puts the folded state inside the pH 7.4 precipitation zone
+    /// ($|\text{pI}_{3\text{D}} - 7.4| \le 0.50$ or $|Z_{\text{eff}}(\text{pH } 7.4)| < 2.0$).
+    #[inline]
+    #[must_use]
+    pub fn crashes_3d_at_ph74(&self) -> Option<(f32, Option<f32>)> {
+        let p3 = self.isoelectric_point_3d?;
+        if (p3 - 7.4).abs() <= 0.50 || self.effective_charge_3d_ph74.is_some_and(|z| z.abs() < 2.0)
+        {
+            Some((p3, self.effective_charge_3d_ph74))
+        } else {
+            None
+        }
+    }
+
     /// Attaches an optional 3D structure-shifted `PROPKA-lite` isoelectric point (`pi_3d`)
-    /// while preserving `active_pi` as the 1D sequence baseline and updating `in_precipitation_zone`
-    /// if either the 1D or 3D $\text{pI}$ enters the pH 7.4 dead-zone ($|\text{pI} - 7.4| \le 0.5$).
+    /// without mature residue titration context, updating `in_precipitation_zone` if
+    /// $|\text{pI}_{3\text{D}} - 7.4| \le 0.50$.
     #[inline]
     pub fn attach_3d_pi(&mut self, pi_3d: Option<f32>) {
         self.isoelectric_point_3d = pi_3d;
+        self.effective_charge_3d_ph74 = None;
         if let Some(p3) = pi_3d
-            && (p3 - 7.4).abs() <= 0.5
+            && (p3 - 7.4).abs() <= 0.50
         {
             self.in_precipitation_zone = true;
         }
+    }
+
+    /// Attaches an optional 3D `PROPKA-lite` isoelectric point (`pi_3d`) alongside `mature_residues`,
+    /// computing $Z_{\text{eff}}(\text{pH } 7.4) = Z_{1\text{D}}(7.4 - \Delta\text{pI}_{3\text{D}})$
+    /// so monomer diagnostics and multimer co-lysis sweeps share exact precipitation parity (`INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+    #[inline]
+    pub fn attach_3d_pi_for_residues(&mut self, mature_residues: &[Residue], pi_3d: Option<f32>) {
+        self.isoelectric_point_3d = pi_3d;
+        self.effective_charge_3d_ph74 = None;
+        if mature_residues.is_empty() {
+            if let Some(p3) = pi_3d
+                && (p3 - 7.4).abs() <= 0.50
+            {
+                self.in_precipitation_zone = true;
+            }
+            return;
+        }
+        if let Some(p3) = pi_3d {
+            let sub =
+                ComplexSubunitTitrationInput::from_mature_residues(0, mature_residues, Some(p3));
+            self.effective_charge_3d_ph74 = Some(round_2dp(sub.effective_charge_at_ph(7.4)));
+        }
+        self.in_precipitation_zone =
+            self.crashes_1d_at_ph74() || self.crashes_3d_at_ph74().is_some();
     }
 }
 
@@ -730,6 +780,7 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
             in_precipitation_zone: false,
             active_pi: 7.0,
             isoelectric_point_3d: None,
+            effective_charge_3d_ph74: None,
             net_charge_ph74: 0.0,
             charge_mes_ph60: 0.0,
             charge_bicine_ph85: 0.0,
@@ -743,7 +794,7 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
     let z74 = round_2dp(comp.net_charge_ph74());
     let z60 = round_2dp(comp.net_charge_at_ph(6.0));
     let z85 = round_2dp(comp.net_charge_at_ph(8.5));
-    let in_precipitation_zone = (pi - 7.4).abs() <= 0.5 || z74.abs() < 2.0;
+    let in_precipitation_zone = (pi - 7.4).abs() <= 0.50 || z74.abs() < 2.0;
 
     let n_to_c_charge_dipole_1d = if mature_residues.len() < 10 {
         0.0
@@ -760,6 +811,7 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
         in_precipitation_zone,
         active_pi: pi,
         isoelectric_point_3d: None,
+        effective_charge_3d_ph74: None,
         net_charge_ph74: z74,
         charge_mes_ph60: z60,
         charge_bicine_ph85: z85,
@@ -819,16 +871,22 @@ impl ComplexSubunitTitrationInput {
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_ph74(&self) -> bool {
-        (self.pi_1d - 7.4).abs() <= 0.50 || self.composition.net_charge_ph74().abs() < 2.0
+        (self.pi_1d - 7.4).abs() <= 0.50
+            || round_2dp(self.composition.net_charge_ph74()).abs() < 2.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn crashes_3d_at_ph74(&self) -> bool {
+        self.pi_3d.is_some_and(|p3| {
+            (p3 - 7.4).abs() <= 0.50 || round_2dp(self.effective_charge_at_ph(7.4)).abs() < 2.0
+        })
     }
 
     #[inline]
     #[must_use]
     pub fn crashes_at_ph74(&self) -> bool {
-        let pi_3d_crash = self.pi_3d.is_some_and(|p3| {
-            (p3 - 7.4).abs() <= 0.50 || self.effective_charge_at_ph(7.4).abs() < 2.0
-        });
-        self.crashes_1d_at_ph74() || pi_3d_crash
+        self.crashes_1d_at_ph74() || self.crashes_3d_at_ph74()
     }
 }
 
@@ -886,15 +944,17 @@ fn evaluate_ph_grid_point(
     for sub in subunits {
         let margin_1d = (ph - sub.pi_1d).abs();
         let abs_z_1d = if k == 19 {
-            sub.composition.net_charge_ph74().abs()
+            round_2dp(sub.composition.net_charge_ph74()).abs()
         } else {
             sub.composition.net_charge_at_ph(ph).abs()
         };
         let (margin, abs_z) = if let Some(p3) = sub.pi_3d {
-            (
-                margin_1d.min((ph - p3).abs()),
-                abs_z_1d.min(sub.effective_charge_at_ph(ph).abs()),
-            )
+            let abs_z_3d = if k == 19 {
+                round_2dp(sub.effective_charge_at_ph(7.4)).abs()
+            } else {
+                sub.effective_charge_at_ph(ph).abs()
+            };
+            (margin_1d.min((ph - p3).abs()), abs_z_1d.min(abs_z_3d))
         } else {
             (margin_1d, abs_z_1d)
         };
@@ -986,12 +1046,13 @@ pub fn evaluate_complex_colysis_ph_window(
         safe_grid[k] = crashed == 0;
         min_margins[k] = margin;
         min_charges[k] = abs_z;
-        let ph74_penalty = if k == 19 { 0.50 } else { 0.0 };
-        let score = abs_z - 0.15 * (ph - 7.4).abs() - ph74_penalty;
-        if crashed < best_compromise.0
-            || (crashed == best_compromise.0 && score > best_compromise.1)
-        {
-            best_compromise = (crashed, score, round_2dp(ph));
+        if k != 19 {
+            let score = abs_z - 0.15 * (ph - 7.4).abs();
+            if crashed < best_compromise.0
+                || (crashed == best_compromise.0 && score > best_compromise.1)
+            {
+                best_compromise = (crashed, score, round_2dp(ph));
+            }
         }
     }
 
@@ -2165,5 +2226,46 @@ mod tests {
             }
             other => panic!("expected JointSafeWindow outside [6.45, 8.35], got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_wave5_no_joint_safe_window_excludes_ph74_and_matches_buffer_dto_parity() {
+        // Steep His-rich subunits spanning 5.6..=8.6 guarantee crashed >= 1 across 5.5..=9.0
+        // with large |dZ/dpH| around pH 7.4; NoJointSafeWindow must strictly exclude pH 7.4.
+        let his_rich = crate::biophysics::AaComposition::from_residues(&parse_seq(
+            "MHHHHHHHHHHHHHHHHHHHHHHHHKKKKKKKKDDDDDDDDGGSSTT",
+        ));
+        let dense_subunits: Vec<ComplexSubunitTitrationInput> =
+            [5.60f32, 6.20, 6.80, 7.40, 8.00, 8.60]
+                .into_iter()
+                .enumerate()
+                .map(|(chain_index, pi_1d)| ComplexSubunitTitrationInput {
+                    chain_index,
+                    composition: his_rich,
+                    pi_1d,
+                    pi_3d: None,
+                })
+                .collect();
+        match evaluate_complex_colysis_ph_window(&dense_subunits) {
+            ComplexPhWindowEvaluation::NoJointSafeWindow {
+                best_compromise_ph, ..
+            } => assert!(
+                (best_compromise_ph - 7.4).abs() > 0.05,
+                "NoJointSafeWindow must strictly exclude pH 7.4 even on steep His-rich complexes: {best_compromise_ph}"
+            ),
+            other => panic!("expected NoJointSafeWindow, got {other:?}"),
+        }
+
+        // Exact monomer vs. multimer parity when pI_3D = 6.70 (|pI_3D - 7.4| = 0.70 > 0.50)
+        // shifts folded effective charge into |Z_eff(7.4)| < 2.0 while 1D remains safe.
+        let seq_3d_low_zeff = parse_seq("MDDDKAAGGSSAAGGSSAAGGSSAA");
+        let mut buf = evaluate_isoelectric_buffer_audit(&seq_3d_low_zeff);
+        assert!(!buf.crashes_1d_at_ph74() && !buf.in_precipitation_zone);
+        buf.attach_3d_pi_for_residues(&seq_3d_low_zeff, Some(6.70));
+        let sub =
+            ComplexSubunitTitrationInput::from_mature_residues(0, &seq_3d_low_zeff, Some(6.70));
+        assert!(!sub.crashes_1d_at_ph74() && sub.crashes_3d_at_ph74());
+        assert_eq!(sub.crashes_at_ph74(), buf.in_precipitation_zone);
+        assert!(buf.in_precipitation_zone && buf.crashes_3d_at_ph74().is_some());
     }
 }

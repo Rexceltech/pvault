@@ -2317,3 +2317,71 @@ fn wave5_clade_conserved_cys_promotion_protects_pross_and_serp_rescue() {
         }
     }
 }
+
+#[test]
+fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
+    let fasta =
+        ">sub_3d_zeff\nMDDDKAAGGSSAAGGSSAAGGSSAA\n>sub_acidic\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n";
+    let parsed = parse_audit_chains_tolerant(fasta);
+    let seq0 = &parsed.chains[0].residues;
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+    let mut rep = svc
+        .audit_construct(&ConstructAuditQuery::new(fasta))
+        .expect("audit 2-chain fixture");
+    assert_eq!(rep.chains.len(), 2);
+    // Attach pI_3D = 6.70 (|6.70 - 7.4| = 0.70 > 0.50, but |Z_eff(7.4)| < 2.0) to chain 0
+    rep.chains[0]
+        .buffer_audit
+        .attach_3d_pi_for_residues(seq0, Some(6.70));
+    assert!(rep.chains[0].buffer_audit.in_precipitation_zone);
+
+    let mono_diags = build_test_chain_diagnostics(
+        &rep.chains[0],
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        &[],
+        &[],
+    );
+    assert!(
+        mono_diags
+            .iter()
+            .any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.message.contains("effective folded Z_3D(pH 7.4) =")),
+        "Monomer with pI_3D=6.70 and |Z_eff(7.4)| < 2.0 must emit ISOELECTRIC_3D_SHIFT_CRASH: {mono_diags:?}"
+    );
+    assert!(
+        !mono_diags
+            .iter()
+            .any(|d| d.code == "BUFFER_SOLUBILITY_PH74_PASS"),
+        "Must never emit BUFFER_SOLUBILITY_PH74_PASS when |Z_eff(7.4)| < 2.0: {mono_diags:?}"
+    );
+
+    let mut multi_diags = mono_diags;
+    multi_diags.extend(build_test_chain_diagnostics(
+        &rep.chains[1],
+        ConstructCompartmentIntent::Cytosolic,
+        true,
+        &[],
+        &[],
+    ));
+    VaultService::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
+        &parsed.chains,
+        &rep.chains,
+        &mut multi_diags,
+    );
+    assert!(
+        multi_diags
+            .iter()
+            .any(|d| d.code == "COMPLEX_BUFFER_PH_CONFLICT"
+                && d.severity == ConstructDiagnosticSeverity::Warning),
+        "Multimer must emit COMPLEX_BUFFER_PH_CONFLICT: {multi_diags:?}"
+    );
+    assert!(
+        multi_diags
+            .iter()
+            .any(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH"
+                && d.severity == ConstructDiagnosticSeverity::Info),
+        "Multimer must demote ISOELECTRIC_3D_SHIFT_CRASH to Info: {multi_diags:?}"
+    );
+}
