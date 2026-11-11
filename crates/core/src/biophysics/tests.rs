@@ -1030,3 +1030,43 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
         }
     }
 }
+
+#[test]
+fn test_wave3_polar_sticker_rs_ry_idr_retained_while_amphipathic_helix_vetoed() {
+    let parse_seq = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .filter_map(Residue::from_ascii)
+            .collect()
+    };
+
+    // Eukaryotic RS/RY splicing-factor / phase-separation sticker IDR with period-2 charge/aromatic alternation:
+    // must NOT be vetoed by period-2 alternation (longest_idr >= 25).
+    let rs_ry_idr = parse_seq("RYSKRTHNRYSKRTHNRYSKRTHNRYSKRT");
+    let rs_ry_crop = compute_soluble_core_crop(&rs_ry_idr);
+    assert!(
+        rs_ry_crop.max_idr_span_len() >= 25,
+        "expected RS/RY polar-sticker IDR >= 25 aa, got {} ({:?})",
+        rs_ry_crop.max_idr_span_len(),
+        rs_ry_crop.topology_spans
+    );
+
+    // Single unbroken 25-aa amphipathic alpha-helix (mu_H,100 >= 0.30, {P, G} == 0) and
+    // West & Hecht (1995) binary-patterned amphipathic beta-strand (`KLKLTLKL`): both vetoed to 0.
+    let amphipathic_helix = parse_seq("DNQRATNLHSNVQRATNHIDRLHQN");
+    let helix_crop = compute_soluble_core_crop(&amphipathic_helix);
+    assert_eq!(
+        helix_crop.max_idr_span_len(),
+        0,
+        "expected unbroken amphipathic alpha-helix longest_idr == 0, got {:?}",
+        helix_crop.topology_spans
+    );
+    let amphipathic_strand = parse_seq("PSDTFYDHEDTTTDKLKLTLKLREQ");
+    let strand_crop = compute_soluble_core_crop(&amphipathic_strand);
+    assert_eq!(
+        strand_crop.max_idr_span_len(),
+        0,
+        "expected binary-patterned amphipathic beta-strand longest_idr == 0, got {:?}",
+        strand_crop.topology_spans
+    );
+}

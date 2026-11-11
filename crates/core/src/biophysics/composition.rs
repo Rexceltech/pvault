@@ -3010,7 +3010,7 @@ const POLAR_COIL_CHARGED_AA_MASK: u32 = (1 << 2)
 const STRONG_ALIPHATIC_CORE_AA_MASK: u32 =
     (1 << 1) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 17) | (1 << 18);
 
-/// Bitmask of helix-breaking residues (`G, P`).
+/// Bitmask of helix/strand-breaking residues (`G, P`).
 const HELIX_BREAKER_PG_AA_MASK: u32 = (1 << 5) | (1 << 12);
 
 /// Eisenberg et al. (*J. Mol. Biol.* 1984, Table 1) normalized consensus hydrophobicity scale
@@ -3050,6 +3050,7 @@ const POLAR_IDR_MIN_POLAR_RESIDUES: i32 = 16;
 const POLAR_IDR_MAX_STRONG_ALIPHATIC: i32 = 4;
 const POLAR_IDR_MAX_ORDER_RESIDUES: i32 = 7;
 const POLAR_IDR_HELIX_VETO_MAX_PG: i32 = 2;
+const POLAR_IDR_BETA_VETO_MIN_STRONG_CORE: i32 = 3;
 const POLAR_IDR_HELIX_MOMENT_VETO: f32 = 0.30;
 /// Maximum 20-residue Kyte-Doolittle sum (in tenths, `< +1.00` mean KD) permitted for a `SEG20`
 /// low-complexity window to qualify as a polar/non-hydrophobic IDR rather than a hydrophobic
@@ -3075,7 +3076,7 @@ const fn is_order_promoting_code(code: usize) -> i32 {
     clippy::cast_precision_loss,
     reason = "k is bounded to 0..25 and IDR_PROPENSITY_WINDOW == 25 fits exactly in f32"
 )]
-fn eisenberg_amphipathic_moment_25(window: &[Residue]) -> f32 {
+fn eisenberg_moments_25(window: &[Residue]) -> (f32, f32) {
     let step_rad = 100.0_f32.to_radians();
     let mut sum_cos = 0.0_f32;
     let mut sum_sin = 0.0_f32;
@@ -3085,16 +3086,13 @@ fn eisenberg_amphipathic_moment_25(window: &[Residue]) -> f32 {
         let (sin_k, cos_k) = (step_rad * (k as f32)).sin_cos();
         sum_cos += h * cos_k;
         sum_sin += h * sin_k;
-        if k % 2 == 0 {
-            sum_alt_180 += h;
-        } else {
-            sum_alt_180 -= h;
-        }
+        sum_alt_180 += if (k & 1) == 0 { h } else { -h };
     }
-    let inv_win = 1.0_f32 / (IDR_PROPENSITY_WINDOW as f32);
-    let mu_helix_100 = sum_cos.hypot(sum_sin) * inv_win;
-    let mu_sheet_180 = sum_alt_180.abs() * inv_win;
-    mu_helix_100.max(mu_sheet_180)
+    let inv_len = 1.0_f32 / (IDR_PROPENSITY_WINDOW as f32);
+    (
+        sum_cos.hypot(sum_sin) * inv_len,
+        sum_alt_180.abs() * inv_len,
+    )
 }
 
 #[expect(
@@ -3251,10 +3249,14 @@ impl PolarStickerWindowState {
         {
             return false;
         }
-        if self.pg_cnt <= POLAR_IDR_HELIX_VETO_MAX_PG
-            && eisenberg_amphipathic_moment_25(window) >= POLAR_IDR_HELIX_MOMENT_VETO
-        {
-            return false;
+        if self.pg_cnt <= POLAR_IDR_HELIX_VETO_MAX_PG {
+            let (mu_helix_100, mu_sheet_180) = eisenberg_moments_25(window);
+            if mu_helix_100 >= POLAR_IDR_HELIX_MOMENT_VETO
+                || (self.strong_core_cnt >= POLAR_IDR_BETA_VETO_MIN_STRONG_CORE
+                    && mu_sheet_180 >= POLAR_IDR_HELIX_MOMENT_VETO)
+            {
+                return false;
+            }
         }
         true
     }

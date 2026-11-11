@@ -597,3 +597,61 @@ fn wave3_live_longest_idr_subtracts_gcn4_tpm1_and_poly_ile_tm() {
         );
     }
 }
+
+#[test]
+fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_terminal_deleted() {
+    use pvault_core::types::{CentroidPos, ConstructDefect, QueryPos};
+    use pvault_query::reader::{
+        CladeConservationProfile, ColumnConservationStats, ConstructViolationEvalSpec,
+        FoldabilityTier, evaluate_construct_domain_violations,
+    };
+
+    // 40-aa non-repetitive centroid; query is a 30-aa exact cluster member (missing 10 C-terminal
+    // cols 30..40, AND carrying a substitution M -> G at anchored ultraconserved col 10).
+    let centroid = parse_aa("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    let mut query = centroid[..30].to_vec();
+    query[10] = Residue::G;
+    let columns: Vec<ColumnConservationStats> = centroid
+        .iter()
+        .enumerate()
+        .map(|(c, &dom)| {
+            let mut counts = [0u32; Residue::COUNT];
+            counts[dom.as_usize()] = 10;
+            ColumnConservationStats::from_counts(
+                CentroidPos(u16::try_from(c).unwrap()),
+                &counts,
+                10,
+                dom,
+            )
+        })
+        .collect();
+    let prof = CladeConservationProfile {
+        cluster_id: ClusterId::new(0).unwrap(),
+        matched_seq_count: 10,
+        total_cluster_seqs: 10,
+        neff: 8.0,
+        neff_per_sqrt_len: 1.2,
+        foldability_tier: FoldabilityTier::ModerateConfidence,
+        columns,
+    };
+    let eval = evaluate_construct_domain_violations(&ConstructViolationEvalSpec {
+        query: &query,
+        centroid: &centroid,
+        clade_profile: Some(&prof),
+        contact_positions: &[10, 35],
+        is_exact_vault_member: true,
+    })
+    .expect("eval");
+
+    // Must STILL report ConstructDefect::Substituted at col 10 (query_pos 10 -> G),
+    // while suppressing terminal Deleted overhangs on cols 30..40 (including contact col 35)!
+    assert_eq!(eval.violations.len(), 1, "got: {:?}", eval.violations);
+    assert_eq!(eval.violations[0].centroid_col, CentroidPos(10));
+    assert_eq!(
+        eval.violations[0].defect,
+        ConstructDefect::Substituted {
+            query_pos: QueryPos(10),
+            actual: Residue::G,
+        }
+    );
+}

@@ -674,7 +674,7 @@ fn classify_column_defect(
     spec: &ConstructViolationEvalSpec<'_>,
 ) -> Option<ConstructDefect> {
     if let Some((query_pos, actual)) = query_at_centroid_col.get(c).copied().flatten() {
-        if actual == dominant_residue || spec.is_exact_vault_member {
+        if actual == dominant_residue {
             return None;
         }
         return envelope
