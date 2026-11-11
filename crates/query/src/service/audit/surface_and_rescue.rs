@@ -9,7 +9,7 @@ use super::projection::{
 };
 use crate::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_core::biophysics::{
-    ConstructCompartmentIntent, ProtectedCoreAnchor, SolubleCoreCropDto, compute_soluble_core_crop,
+    ConstructCompartmentIntent, ProtectedCoreAnchor, SolubleCoreCropDto,
     compute_soluble_core_crop_with_anchors, evaluate_cleavage_and_mature_profile,
 };
 use pvault_core::types::{CentroidPos, ClusterId, CofactorCode, Residue};
@@ -84,6 +84,7 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) verified_3d_hx3h_spans: Vec<[u16; 2]>,
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
     pub(crate) soluble_core_crop: SolubleCoreCropDto,
+    pub(crate) tm_refuted: bool,
 }
 
 impl PrecomputedChainSpineCore {
@@ -109,6 +110,7 @@ impl PrecomputedChainSpineCore {
                 verified_3d_hx3h_spans: Vec::new(),
                 anchors,
                 soluble_core_crop,
+                tm_refuted: false,
             };
         };
 
@@ -165,8 +167,8 @@ impl PrecomputedChainSpineCore {
             &mut anchors,
         );
 
-        let soluble_core_crop =
-            compute_soluble_core_crop_with_anchors(construct_residues, &anchors);
+        let (soluble_core_crop, tm_refuted) =
+            build_spine_crop_with_3d_tm_guard(construct_residues, &anchors, atoms0, &proj);
         Self {
             projection: Some(proj),
             owned_atom_seq,
@@ -175,8 +177,102 @@ impl PrecomputedChainSpineCore {
             verified_3d_hx3h_spans,
             anchors,
             soluble_core_crop,
+            tm_refuted,
         }
     }
+}
+
+pub(super) fn single_non_signal_tm_span(crop: &SolubleCoreCropDto) -> Option<[u16; 2]> {
+    let mut found: Option<[u16; 2]> = None;
+    for s in &crop.topology_spans {
+        match s.kind {
+            pvault_core::biophysics::TopologySpanKind::SignalPeptide => return None,
+            pvault_core::biophysics::TopologySpanKind::TransmembraneHelix => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some([s.start_pos, s.end_pos]);
+            }
+            pvault_core::biophysics::TopologySpanKind::CoiledCoil
+            | pvault_core::biophysics::TopologySpanKind::LowComplexityIdr => {}
+        }
+    }
+    found
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "19-aa TM span atom count fits exactly in f32 mantissa"
+)]
+pub(super) fn is_single_internal_tm_buried_in_globular_3d(
+    seq_len: usize,
+    tm_span_1based: [u16; 2],
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    proj: &AtomConstructProjection,
+) -> bool {
+    let [tm_s, tm_e] = tm_span_1based;
+    if tm_s <= 35 || usize::from(tm_e).saturating_add(15) >= seq_len || atoms.len() < 40 {
+        return false;
+    }
+    let span_len = usize::from(tm_e.saturating_sub(tm_s)) + 1;
+    let mut mapped_atoms = Vec::with_capacity(span_len);
+    for pos_1b in tm_s..=tm_e {
+        if let Some(a_idx) = proj
+            .construct_to_atom
+            .get(usize::from(pos_1b.saturating_sub(1)))
+            .copied()
+            .flatten()
+            && a_idx < atoms.len()
+        {
+            mapped_atoms.push(a_idx);
+        }
+    }
+    if mapped_atoms.len() * 10 < span_len * 7 {
+        return false;
+    }
+    let mut total_neighbors = 0usize;
+    for &a_i in &mapped_atoms {
+        let ca_i = atoms[a_i].ca;
+        for (a_j, atom_j) in atoms.iter().enumerate() {
+            if a_i.abs_diff(a_j) <= 2 {
+                continue;
+            }
+            let dx = atom_j.ca[0] - ca_i[0];
+            let dy = atom_j.ca[1] - ca_i[1];
+            let dz = atom_j.ca[2] - ca_i[2];
+            if dx * dx + dy * dy + dz * dz <= 100.0 {
+                total_neighbors += 1;
+            }
+        }
+    }
+    (total_neighbors as f32) / (mapped_atoms.len() as f32) >= 14.0
+}
+
+fn build_spine_crop_with_3d_tm_guard(
+    construct_residues: &[Residue],
+    anchors: &[ProtectedCoreAnchor],
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    proj: &AtomConstructProjection,
+) -> (SolubleCoreCropDto, bool) {
+    let crop = compute_soluble_core_crop_with_anchors(construct_residues, anchors);
+    if let Some(tm_span) = single_non_signal_tm_span(&crop)
+        && pvault_core::biophysics::max_hydropathy_window_19(construct_residues) < 2.20
+        && is_single_internal_tm_buried_in_globular_3d(
+            construct_residues.len(),
+            tm_span,
+            atoms0,
+            proj,
+        )
+    {
+        return (
+            pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
+                construct_residues,
+                anchors,
+            ),
+            true,
+        );
+    }
+    (crop, false)
 }
 
 struct Hx3hCorroborationOut<'a> {
@@ -403,36 +499,26 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         spec: &ClusterRescueEvalSpec<'_>,
     ) -> ConstructRescueReportDto {
-        let p3d_ctx =
-            self.resolve_chain_precomputed_3d("", spec.construct_residues, Some(spec.cluster_id));
-        let mut cc_mask = vec![false; spec.construct_residues.len()];
-        compute_soluble_core_crop(spec.construct_residues)
-            .mark_canonical_coiled_coil_heptad_mask(spec.construct_residues, &mut cc_mask);
-        let surf_ctx = Self::compute_chain_3d_surface_and_contacts(
-            p3d_ctx.as_ref(),
-            spec.construct_residues,
-            spec.intent,
-            &cc_mask,
-        );
-        Self::evaluate_construct_rescue_report_with_3d(
-            spec.construct_residues,
-            spec.clade_profile,
-            spec.hoisted,
-            &RescueEval3dContext {
-                precomputed_3d: p3d_ctx.as_ref(),
-                cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
-                projection: surf_ctx.projection.as_ref(),
-                quaternary_interface_mask: Some(&cc_mask),
-                construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
-                atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
-                metal_coordinated_construct_positions: surf_ctx
-                    .surface_audit
-                    .as_ref()
-                    .map(|s| s.metal_coordinated_residues.as_slice()),
-                intent: spec.intent,
-            },
-            (spec.max_mutations, spec.max_patches),
-        )
+        self.evaluate_cluster_3d_surface_and_rescue(&Cluster3dConstructEvalRequest {
+            cluster_id: spec.cluster_id,
+            construct_residues: spec.construct_residues,
+            intent: spec.intent,
+            rescue_spec: Some((
+                spec.clade_profile,
+                spec.hoisted,
+                spec.max_mutations,
+                spec.max_patches,
+            )),
+        })
+        .construct_rescue
+        .unwrap_or_else(|| ConstructRescueReportDto {
+            n_degron_audit: evaluate_n_degron_audit(spec.construct_residues),
+            pross_rescue_mutations: Vec::new(),
+            serp_patches: Vec::new(),
+            rescue_note: Some(
+                "No linked .p3d 3D structure for cluster; 3D PROSS/SERp rescue omitted.".to_owned(),
+            ),
+        })
     }
 
     /// Executes a unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue evaluation
@@ -445,7 +531,8 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(p3d_ctx) =
             self.resolve_chain_precomputed_3d("", req.construct_residues, Some(req.cluster_id))
         else {
-            let soluble_core_crop = compute_soluble_core_crop(req.construct_residues);
+            let soluble_core_crop =
+                PrecomputedChainSpineCore::build(req.construct_residues, None).soluble_core_crop;
             let construct_rescue = req.rescue_spec.map(|_| ConstructRescueReportDto {
                 n_degron_audit: evaluate_n_degron_audit(req.construct_residues),
                 pross_rescue_mutations: Vec::new(),
@@ -464,20 +551,45 @@ impl<S: VaultStorage> VaultService<S> {
             };
         };
         let spine_core = PrecomputedChainSpineCore::build(req.construct_residues, Some(&p3d_ctx));
+        let mut soluble_core_crop = spine_core.soluble_core_crop.clone();
         let mut cc_mask = vec![false; req.construct_residues.len()];
-        spine_core
-            .soluble_core_crop
+        soluble_core_crop
             .mark_canonical_coiled_coil_heptad_mask(req.construct_residues, &mut cc_mask);
-        let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine(
+        let mut surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
             Some(&p3d_ctx),
             req.construct_residues,
             req.intent,
             &spine_core,
+            &soluble_core_crop,
             &cc_mask,
         );
         let construct_rescue =
             req.rescue_spec
                 .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
+                    let aligned_cols = resolve_aligned_query_cols(
+                        req.construct_residues,
+                        &hoisted.centroid_residues,
+                        clade_profile,
+                        &surf_ctx.contact_positions,
+                    );
+                    let has_sp = soluble_core_crop.topology_spans.iter().any(|s| {
+                        s.kind == pvault_core::biophysics::TopologySpanKind::SignalPeptide
+                    });
+                    let _ = apply_clade_conserved_cys_refinement(
+                        &CladeCysSurfaceRefinementCtx {
+                            construct_residues: req.construct_residues,
+                            intent: req.intent,
+                            has_signal_peptide: has_sp,
+                            pre_resolved_3d: Some(&p3d_ctx),
+                            spine_core: &spine_core,
+                            quaternary_interface_mask: &cc_mask,
+                            tm_refuted: spine_core.tm_refuted,
+                            clade_profile: Some(clade_profile),
+                            aligned_query_cols: aligned_cols.as_deref(),
+                        },
+                        &mut soluble_core_crop,
+                        &mut surf_ctx,
+                    );
                     Self::evaluate_construct_rescue_report_with_3d(
                         req.construct_residues,
                         clade_profile,
@@ -503,7 +615,7 @@ impl<S: VaultStorage> VaultService<S> {
             cofactor_contact_positions: surf_ctx.contact_positions,
             surface_audit: surf_ctx.surface_audit,
             construct_rescue,
-            soluble_core_crop: spine_core.soluble_core_crop,
+            soluble_core_crop,
         }
     }
 
@@ -620,6 +732,24 @@ impl<S: VaultStorage> VaultService<S> {
         spine_core: &PrecomputedChainSpineCore,
         quaternary_interface_mask: &[bool],
     ) -> Chain3dSurfaceAndContacts {
+        Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
+            precomputed_3d,
+            construct_residues,
+            intent,
+            spine_core,
+            &spine_core.soluble_core_crop,
+            quaternary_interface_mask,
+        )
+    }
+
+    pub(crate) fn compute_chain_3d_surface_and_contacts_with_spine_and_crop(
+        precomputed_3d: Option<&PrecomputedCluster3d>,
+        construct_residues: &[Residue],
+        intent: ConstructCompartmentIntent,
+        spine_core: &PrecomputedChainSpineCore,
+        active_crop: &SolubleCoreCropDto,
+        quaternary_interface_mask: &[bool],
+    ) -> Chain3dSurfaceAndContacts {
         let Some(p3d_ctx) = precomputed_3d else {
             return Chain3dSurfaceAndContacts::default();
         };
@@ -628,8 +758,7 @@ impl<S: VaultStorage> VaultService<S> {
             .projection
             .clone()
             .unwrap_or_else(|| AtomConstructProjection::build(p3d_ctx, construct_residues));
-        let (construct_topo_mask, construct_dipole_mask) = spine_core
-            .soluble_core_crop
+        let (construct_topo_mask, construct_dipole_mask) = active_crop
             .build_compartment_surface_and_dipole_masks(construct_residues.len(), intent);
         let atom_interface_mask =
             proj.project_construct_mask_to_atoms(quaternary_interface_mask, false);
@@ -852,4 +981,95 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
                 .to_owned(),
         ),
     }
+}
+
+pub(super) struct CladeCysSurfaceRefinementCtx<'a> {
+    pub(super) construct_residues: &'a [Residue],
+    pub(super) intent: ConstructCompartmentIntent,
+    pub(super) has_signal_peptide: bool,
+    pub(super) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
+    pub(super) spine_core: &'a PrecomputedChainSpineCore,
+    pub(super) quaternary_interface_mask: &'a [bool],
+    pub(super) tm_refuted: bool,
+    pub(super) clade_profile: Option<&'a CladeConservationProfile>,
+    pub(super) aligned_query_cols: Option<&'a [Option<CentroidPos>]>,
+}
+
+pub(super) fn apply_clade_conserved_cys_refinement(
+    ctx: &CladeCysSurfaceRefinementCtx<'_>,
+    soluble_core_crop: &mut SolubleCoreCropDto,
+    surf_ctx: &mut Chain3dSurfaceAndContacts,
+) -> bool {
+    let clade_cys_positions = super::chain_eval::detect_clade_conserved_cys_cluster(
+        ctx.construct_residues,
+        ctx.intent,
+        ctx.has_signal_peptide,
+        ctx.clade_profile,
+        ctx.aligned_query_cols,
+        surf_ctx.surface_audit.as_ref(),
+    );
+    let (Some(&first_c), Some(&last_c)) = (clade_cys_positions.first(), clade_cys_positions.last())
+    else {
+        return false;
+    };
+    let seq_len_u16 = u16::try_from(ctx.construct_residues.len()).unwrap_or(u16::MAX);
+    let mut anchors = ctx.spine_core.anchors.clone();
+    anchors.push(ProtectedCoreAnchor::metal_cluster(
+        first_c,
+        last_c,
+        seq_len_u16,
+    ));
+    let new_crop = if ctx.tm_refuted {
+        pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
+            ctx.construct_residues,
+            &anchors,
+        )
+    } else {
+        compute_soluble_core_crop_with_anchors(ctx.construct_residues, &anchors)
+    };
+    if ctx.pre_resolved_3d.is_some() {
+        let (new_topo, _) = new_crop
+            .build_compartment_surface_and_dipole_masks(ctx.construct_residues.len(), ctx.intent);
+        if new_topo != surf_ctx.construct_topo_mask {
+            *surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
+                ctx.pre_resolved_3d,
+                ctx.construct_residues,
+                ctx.intent,
+                ctx.spine_core,
+                &new_crop,
+                ctx.quaternary_interface_mask,
+            );
+        }
+    }
+    *soluble_core_crop = new_crop;
+    if let Some(ref mut surf) = surf_ctx.surface_audit {
+        super::chain_eval::promote_conserved_cys_to_metal_coordinated(surf, &clade_cys_positions);
+    }
+    true
+}
+
+fn resolve_aligned_query_cols(
+    construct_residues: &[Residue],
+    centroid_residues: &[Residue],
+    clade_profile: &CladeConservationProfile,
+    contact_positions: &[u16],
+) -> Option<Vec<Option<CentroidPos>>> {
+    if construct_residues == centroid_residues {
+        return Some(
+            (0..construct_residues.len())
+                .map(|i| u16::try_from(i).ok().map(CentroidPos))
+                .collect(),
+        );
+    }
+    crate::reader::evaluate_construct_domain_violations(
+        &crate::reader::ConstructViolationEvalSpec {
+            query: construct_residues,
+            centroid: centroid_residues,
+            clade_profile: Some(clade_profile),
+            contact_positions,
+            is_exact_vault_member: false,
+            has_explicit_reference_parent: true,
+        },
+    )
+    .map(|e| e.query_to_centroid_col)
 }

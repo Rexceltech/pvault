@@ -818,13 +818,17 @@ impl ComplexSubunitTitrationInput {
 
     #[inline]
     #[must_use]
+    pub fn crashes_1d_at_ph74(&self) -> bool {
+        (self.pi_1d - 7.4).abs() <= 0.50 || self.composition.net_charge_ph74().abs() < 2.0
+    }
+
+    #[inline]
+    #[must_use]
     pub fn crashes_at_ph74(&self) -> bool {
-        let pi_1d_crash =
-            (self.pi_1d - 7.4).abs() <= 0.50 || self.composition.net_charge_ph74().abs() < 2.0;
         let pi_3d_crash = self.pi_3d.is_some_and(|p3| {
             (p3 - 7.4).abs() <= 0.50 || self.effective_charge_at_ph(7.4).abs() < 2.0
         });
-        pi_1d_crash || pi_3d_crash
+        self.crashes_1d_at_ph74() || pi_3d_crash
     }
 }
 
@@ -871,20 +875,78 @@ pub fn recommend_goods_buffer_for_ph(ph: f32) -> &'static str {
 }
 
 #[inline]
-fn evaluate_ph_grid_point(subunits: &[ComplexSubunitTitrationInput], ph: f32) -> (usize, f32, f32) {
+fn evaluate_ph_grid_point(
+    subunits: &[ComplexSubunitTitrationInput],
+    k: usize,
+    ph: f32,
+) -> (usize, f32, f32) {
     let mut crashed = 0usize;
     let mut min_margin = f32::INFINITY;
     let mut min_abs_z = f32::INFINITY;
     for sub in subunits {
-        let margin = (ph - sub.active_pi()).abs();
-        let abs_z = sub.effective_charge_at_ph(ph).abs();
-        if margin < 0.35 || abs_z < 2.0 {
+        let margin_1d = (ph - sub.pi_1d).abs();
+        let abs_z_1d = if k == 19 {
+            sub.composition.net_charge_ph74().abs()
+        } else {
+            sub.composition.net_charge_at_ph(ph).abs()
+        };
+        let (margin, abs_z) = if let Some(p3) = sub.pi_3d {
+            (
+                margin_1d.min((ph - p3).abs()),
+                abs_z_1d.min(sub.effective_charge_at_ph(ph).abs()),
+            )
+        } else {
+            (margin_1d, abs_z_1d)
+        };
+        let sub_crashes = if k == 19 {
+            sub.crashes_at_ph74()
+        } else if sub.crashes_at_ph74() {
+            margin <= 0.50 || abs_z < 2.0
+        } else {
+            margin < 0.35 || abs_z < 2.0
+        };
+        if sub_crashes {
             crashed += 1;
         }
         min_margin = min_margin.min(margin);
         min_abs_z = min_abs_z.min(abs_z);
     }
     (crashed, min_margin, min_abs_z)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Grid index k in 0..36 fits exactly in f32"
+)]
+fn select_best_safe_ph_run(
+    safe_grid: &[bool; 36],
+    min_charges: &[f32; 36],
+) -> Option<(usize, usize)> {
+    let mut best_run: Option<(usize, usize, f32)> = None;
+    let mut k = 0usize;
+    while k < 36 {
+        if !safe_grid[k] {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        while k + 1 < 36 && safe_grid[k + 1] {
+            k += 1;
+        }
+        let end = k;
+        let width = end - start + 1;
+        let mid_ph = ((55 + start + end) as f32) * 0.05;
+        let peak_z = min_charges[start..=end]
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max);
+        let run_rank = (width as f32) * 10.0 + peak_z - 0.5 * (mid_ph - 7.4).abs();
+        if best_run.is_none_or(|(_, _, prev_rank)| run_rank > prev_rank) {
+            best_run = Some((start, end, run_rank));
+        }
+        k += 1;
+    }
+    best_run.map(|(s, e, _)| (s, e))
 }
 
 /// Sweeps candidate lysis/purification buffer pH values across `5.5..=9.0` (`0.1` step, 36 stack points)
@@ -912,15 +974,20 @@ pub fn evaluate_complex_colysis_ph_window(
     let mut safe_grid = [false; 36];
     let mut min_margins = [0.0f32; 36];
     let mut min_charges = [0.0f32; 36];
-    let mut best_compromise = (usize::MAX, f32::NEG_INFINITY, 7.4f32);
+    let mut best_compromise = (usize::MAX, f32::NEG_INFINITY, 6.0f32);
 
     for k in 0..36usize {
-        let ph = ((55 + k) as f32) * 0.1;
-        let (crashed, margin, abs_z) = evaluate_ph_grid_point(subunits, ph);
+        let ph = if k == 19 {
+            7.4
+        } else {
+            ((55 + k) as f32) * 0.1
+        };
+        let (crashed, margin, abs_z) = evaluate_ph_grid_point(subunits, k, ph);
         safe_grid[k] = crashed == 0;
         min_margins[k] = margin;
         min_charges[k] = abs_z;
-        let score = abs_z - 0.15 * (ph - 7.4).abs();
+        let ph74_penalty = if k == 19 { 0.50 } else { 0.0 };
+        let score = abs_z - 0.15 * (ph - 7.4).abs() - ph74_penalty;
         if crashed < best_compromise.0
             || (crashed == best_compromise.0 && score > best_compromise.1)
         {
@@ -928,32 +995,7 @@ pub fn evaluate_complex_colysis_ph_window(
         }
     }
 
-    let mut best_run: Option<(usize, usize, f32)> = None;
-    let mut k = 0usize;
-    while k < 36 {
-        if !safe_grid[k] {
-            k += 1;
-            continue;
-        }
-        let start = k;
-        while k + 1 < 36 && safe_grid[k + 1] {
-            k += 1;
-        }
-        let end = k;
-        let width = end - start + 1;
-        let mid_ph = ((55 + start + end) as f32) * 0.05;
-        let peak_z = min_charges[start..=end]
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max);
-        let run_rank = (width as f32) * 10.0 + peak_z - 0.5 * (mid_ph - 7.4).abs();
-        if best_run.is_none_or(|(_, _, prev_rank)| run_rank > prev_rank) {
-            best_run = Some((start, end, run_rank));
-        }
-        k += 1;
-    }
-
-    if let Some((start, end, _)) = best_run {
+    if let Some((start, end)) = select_best_safe_ph_run(&safe_grid, &min_charges) {
         let mut opt_k = usize::midpoint(start, end);
         let mut best_safety = f32::NEG_INFINITY;
         for idx in start..=end {
@@ -2038,9 +2080,90 @@ mod tests {
             &parse_seq("MGGSSTTAALLGGSSTTAALL"),
             None,
         );
-        assert!(matches!(
-            evaluate_complex_colysis_ph_window(&[sub_neutral_low_z, sub_basic]),
-            ComplexPhWindowEvaluation::NoJointSafeWindow { .. }
+        match evaluate_complex_colysis_ph_window(&[sub_neutral_low_z, sub_basic]) {
+            ComplexPhWindowEvaluation::NoJointSafeWindow {
+                best_compromise_ph, ..
+            } => assert!(
+                (best_compromise_ph - 7.4).abs() > 0.05,
+                "best_compromise_ph must not needlessly sit on pH 7.4: {best_compromise_ph}"
+            ),
+            other => panic!("expected NoJointSafeWindow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_wave5_complex_colysis_ph74_exclusion_and_1d_3d_shift_guard() {
+        // Case C: Subunit with 1D pI = 7.30 (crashes at pH 7.4) and 3D-shifted pI_3D = 6.10
+        // paired with a pI = 8.50 subunit must NEVER recommend pH 7.4 or overlap pH 7.30 / 6.10.
+        let rich_his_comp = crate::biophysics::AaComposition::from_residues(&parse_seq(
+            "MHHHHHHHHHHKKKKKKKKDDDDDDDDDDGGSSTT",
         ));
+        let sub_1d_crash_3d_shifted = ComplexSubunitTitrationInput {
+            chain_index: 0,
+            composition: rich_his_comp,
+            pi_1d: 7.30,
+            pi_3d: Some(6.10),
+        };
+        let sub_850 = ComplexSubunitTitrationInput {
+            chain_index: 1,
+            composition: crate::biophysics::AaComposition::from_residues(&parse_seq(
+                "MKKKKKKKKRRRRRRRRDDDDDDDDGGSSTT",
+            )),
+            pi_1d: 8.50,
+            pi_3d: None,
+        };
+        assert!(sub_1d_crash_3d_shifted.crashes_at_ph74());
+        match evaluate_complex_colysis_ph_window(&[sub_1d_crash_3d_shifted, sub_850]) {
+            ComplexPhWindowEvaluation::JointSafeWindow {
+                ph_min,
+                ph_max,
+                optimal_ph,
+                ..
+            } => {
+                assert!(
+                    !(ph_min <= 7.4 && 7.4 <= ph_max) && (optimal_ph - 7.4).abs() > 0.05,
+                    "JointSafeWindow [{ph_min}, {ph_max}] (opt {optimal_ph}) must never contain pH 7.4"
+                );
+                assert!(
+                    (optimal_ph - 7.30).abs() > 0.50 && (optimal_ph - 6.10).abs() > 0.50,
+                    "optimal_ph {optimal_ph} must clear both pi_1d=7.30 and pi_3d=6.10 by > 0.50"
+                );
+            }
+            other => panic!("expected JointSafeWindow outside 6.10/7.30/7.40, got {other:?}"),
+        }
+
+        // Case D: Deadband boundary pair (pI = 6.95 and pI = 7.85, |pI - 7.4| = 0.45 <= 0.50, |Z(7.4)| > 2.0)
+        // must never mark pH 7.3..7.5 safe or include 7.4 inside JointSafeWindow.
+        let sub_695 = ComplexSubunitTitrationInput {
+            chain_index: 0,
+            composition: crate::biophysics::AaComposition::from_residues(&parse_seq(
+                "MHHHHHHHHKKKKKKKKDDDDDDDDDDDDEEEE",
+            )),
+            pi_1d: 6.95,
+            pi_3d: None,
+        };
+        let sub_785 = ComplexSubunitTitrationInput {
+            chain_index: 1,
+            composition: crate::biophysics::AaComposition::from_residues(&parse_seq(
+                "MHHHHHHHHKKKKKKKKKKKKDDDDDDDDEEEE",
+            )),
+            pi_1d: 7.85,
+            pi_3d: None,
+        };
+        assert!(sub_695.crashes_at_ph74() && sub_785.crashes_at_ph74());
+        match evaluate_complex_colysis_ph_window(&[sub_695, sub_785]) {
+            ComplexPhWindowEvaluation::JointSafeWindow {
+                ph_min,
+                ph_max,
+                optimal_ph,
+                ..
+            } => {
+                assert!(
+                    ph_max < 6.45 || ph_min > 8.35,
+                    "Deadband pair (6.95, 7.85) safe window [{ph_min}, {ph_max}] (opt {optimal_ph}) must stay outside [6.45, 8.35]"
+                );
+            }
+            other => panic!("expected JointSafeWindow outside [6.45, 8.35], got {other:?}"),
+        }
     }
 }

@@ -1982,8 +1982,8 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
     // Co-lysis pH evaluation on multi-chain audit demotes per-chain ISOELECTRIC_CRASH_PH74 to Info
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let fasta_ph = concat!(
-        ">acidic_subunit\nMDDDDDDDDEEEEEEEEACDEFGHIKLMNPQ\n",
-        ">neutral_pi_subunit\nMHHHHHHKRDEDKRDEDKRDEDKRDEDHHHH\n"
+        ">acidic_subunit\nMDDDDDDDDEEEEEEEEACFGILMNPQSTVWY\n",
+        ">neutral_pi_subunit\nMKKKKRRRRDDDDEEEEHHHHACFGILMNPQSTVW\n"
     );
     let rep_ph = svc
         .audit_construct(&ConstructAuditQuery::new(fasta_ph))
@@ -1996,6 +1996,21 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         "Multimer co-lysis evaluation must demote per-chain ISOELECTRIC_CRASH_PH74 Warning to Info: {:?}",
         rep_ph.diagnostics
     );
+    let demoted_info: Vec<_> = rep_ph
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "ISOELECTRIC_CRASH_PH74")
+        .collect();
+    assert!(!demoted_info.is_empty(), "expected demoted Info row");
+    for d in demoted_info {
+        assert_eq!(d.severity, ConstructDiagnosticSeverity::Info);
+        assert!(
+            d.remediation.as_deref().is_some_and(|r| r.contains(
+                "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT)"
+            )),
+            "Demoted multimer pI Info row must cross-reference COMPLEX_BUFFER_PH_CONFLICT: {d:?}"
+        );
+    }
 }
 
 #[test]
@@ -2119,4 +2134,186 @@ fn wave5_contact_3d_gating_enforces_seq_sep_and_falls_back_when_zero_couplings_p
     assert_eq!(hoisted.epistasis_report.top_couplings.len(), 1);
     assert_eq!(hoisted.epistasis_report.top_couplings[0].col_i.0, 0);
     assert_eq!(hoisted.epistasis_report.top_couplings[0].col_j.0, 5);
+}
+
+#[test]
+fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
+    let seq: Vec<Residue> = concat!(
+        "MKWQEYHNRDFTPKLSQACVGIMNPWYFHDERKSTQACVGIMNPWYFHDERK",
+        "GAVAGAAVGAAVGAAVGAA",
+        "MKWQEYHNRDFTPKLSQACVGIMNP"
+    )
+    .bytes()
+    .filter_map(Residue::from_ascii)
+    .collect();
+    assert_eq!(seq.len(), 96);
+    let raw_crop = compute_soluble_core_crop(&seq);
+    assert!(
+        raw_crop.has_any_transmembrane_span() && raw_crop.crop_applied,
+        "Raw 1D crop must trigger false-positive internal TM crop before 3D burial refutation: {raw_crop:?}"
+    );
+
+    let atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..seq.len())
+        .map(|idx| {
+            #[expect(clippy::cast_precision_loss, reason = "test idx < 96")]
+            let x = ((idx % 4) as f32) * 4.2;
+            #[expect(clippy::cast_precision_loss, reason = "test idx < 96")]
+            let y = (((idx / 4) % 4) as f32) * 4.2;
+            #[expect(clippy::cast_precision_loss, reason = "test idx < 96")]
+            let z = ((idx / 16) as f32) * 4.2;
+            pvault_3d::nerf::BackboneResidueAtoms {
+                n: [x - 1.1, y, z],
+                ca: [x, y, z],
+                c: [x + 1.1, y, z],
+                o: [x + 1.6, y + 0.9, z],
+                cb: [x, y + 1.5, z],
+            }
+        })
+        .collect();
+    let p3d = build_synthetic_precomputed_3d(&seq, atoms, None);
+    let spine_core = super::surface_and_rescue::PrecomputedChainSpineCore::build(&seq, Some(&p3d));
+    assert!(
+        spine_core.tm_refuted && !spine_core.soluble_core_crop.has_any_transmembrane_span(),
+        "Globular 3D core burial must refute single internal 1D TM span inside spine_core: {:?}",
+        spine_core.soluble_core_crop
+    );
+    let surf_ctx =
+        VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine(
+            Some(&p3d),
+            &seq,
+            ConstructCompartmentIntent::Cytosolic,
+            &spine_core,
+            &[],
+        );
+    assert!(
+        surf_ctx.construct_topo_mask.iter().all(|&b| !b),
+        "Refuted globular TM span must NOT half-mask 3D surface topology_exclude_mask"
+    );
+}
+
+fn build_test_clade_cys_profile(cys_seq: &[Residue]) -> crate::reader::CladeConservationProfile {
+    let cid = ClusterId::new(1).expect("cid");
+    let columns: Vec<crate::reader::ColumnConservationStats> = cys_seq
+        .iter()
+        .enumerate()
+        .map(|(idx, &r)| {
+            let mut counts = [0u32; Residue::COUNT];
+            let dom = if r == Residue::C {
+                counts[Residue::C.as_usize()] = 15;
+                counts[Residue::E.as_usize()] = 5;
+                Residue::C
+            } else {
+                counts[Residue::E.as_usize()] = 18;
+                counts[Residue::L.as_usize()] = 2;
+                Residue::E
+            };
+            crate::reader::ColumnConservationStats::from_counts(
+                CentroidPos(u16::try_from(idx).unwrap_or(0)),
+                &counts,
+                20,
+                dom,
+            )
+        })
+        .collect();
+    crate::reader::CladeConservationProfile {
+        cluster_id: cid,
+        matched_seq_count: 20,
+        total_cluster_seqs: 20,
+        neff: 16.0,
+        neff_per_sqrt_len: 2.5,
+        foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+        columns,
+    }
+}
+
+#[test]
+fn wave5_clade_conserved_cys_promotion_protects_pross_and_serp_rescue() {
+    let mut cys_seq = vec![Residue::L; 42];
+    for &p in &[10usize, 22, 34] {
+        cys_seq[p - 1] = Residue::C;
+    }
+    let linear_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..cys_seq.len())
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "test idx < 42")]
+            let x = (i as f32) * 6.5;
+            pvault_3d::nerf::BackboneResidueAtoms {
+                n: [x - 1.1, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.1, 0.0, 0.0],
+                o: [x + 1.6, 0.9, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    let cys_p3d = build_synthetic_precomputed_3d(&cys_seq, linear_atoms, None);
+    let cys_spine =
+        super::surface_and_rescue::PrecomputedChainSpineCore::build(&cys_seq, Some(&cys_p3d));
+    let mut cys_crop = cys_spine.soluble_core_crop.clone();
+    let mut surf_ctx =
+        VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
+            Some(&cys_p3d),
+            &cys_seq,
+            ConstructCompartmentIntent::Cytosolic,
+            &cys_spine,
+            &cys_crop,
+            &[],
+        );
+    let clade = build_test_clade_cys_profile(&cys_seq);
+    let aligned_cols: Vec<Option<CentroidPos>> = (0..cys_seq.len())
+        .map(|i| Some(CentroidPos(u16::try_from(i).unwrap_or(0))))
+        .collect();
+    let promoted = super::surface_and_rescue::apply_clade_conserved_cys_refinement(
+        &super::surface_and_rescue::CladeCysSurfaceRefinementCtx {
+            construct_residues: &cys_seq,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            has_signal_peptide: false,
+            pre_resolved_3d: Some(&cys_p3d),
+            spine_core: &cys_spine,
+            quaternary_interface_mask: &[],
+            tm_refuted: cys_spine.tm_refuted,
+            clade_profile: Some(&clade),
+            aligned_query_cols: Some(&aligned_cols),
+        },
+        &mut cys_crop,
+        &mut surf_ctx,
+    );
+    assert!(
+        promoted,
+        "3 clade-conserved Cys must promote to metal-coordinated"
+    );
+    let (_, single_hoisted) =
+        super::surface_and_rescue::build_single_sequence_clade_and_hoisted(&cys_seq);
+    let rescue = VaultService::<LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
+        &cys_seq,
+        &clade,
+        &single_hoisted,
+        &super::surface_and_rescue::RescueEval3dContext {
+            precomputed_3d: Some(&cys_p3d),
+            cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
+            projection: surf_ctx.projection.as_ref(),
+            quaternary_interface_mask: None,
+            construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
+            atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
+            metal_coordinated_construct_positions: surf_ctx
+                .surface_audit
+                .as_ref()
+                .map(|s| s.metal_coordinated_residues.as_slice()),
+            intent: ConstructCompartmentIntent::Cytosolic,
+        },
+        (8, 4),
+    );
+    for m in &rescue.pross_rescue_mutations {
+        assert!(
+            ![10u16, 22, 34].contains(&m.position_1based),
+            "PROSS mutated clade-promoted metal Cys: {m:?}"
+        );
+    }
+    for p in &rescue.serp_patches {
+        for pos in p.start_1based..=p.end_1based {
+            assert!(
+                ![10u16, 22, 34].contains(&pos),
+                "SERp mutated clade-promoted metal Cys at {pos}: {p:?}"
+            );
+        }
+    }
 }

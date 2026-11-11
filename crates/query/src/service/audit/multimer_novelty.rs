@@ -376,6 +376,15 @@ impl<S: VaultStorage> VaultService<S> {
             ) && d.severity == ConstructDiagnosticSeverity::Warning
             {
                 d.severity = ConstructDiagnosticSeverity::Info;
+                let prev = d.remediation.take().unwrap_or_default();
+                d.remediation = Some(if prev.is_empty() {
+                    "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT)."
+                        .to_owned()
+                } else {
+                    format!(
+                        "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT). Monomer note: {prev}"
+                    )
+                });
             }
         }
         diagnostics.push(ConstructDiagnosticItemDto {
