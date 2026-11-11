@@ -672,53 +672,98 @@ impl<'a> RawAccessionSlotRef<'a> {
     where
         F: Fn(usize) -> Option<&'s str>,
     {
-        let target_bytes = target.as_bytes();
-        match cmp_short_ascii_prefix(self.stem_bytes, target_bytes) {
-            std::cmp::Ordering::Less => return std::cmp::Ordering::Less,
-            std::cmp::Ordering::Greater => return std::cmp::Ordering::Greater,
-            std::cmp::Ordering::Equal => {}
-        }
-        if target_bytes.len() < self.stem_bytes.len() {
-            return std::cmp::Ordering::Greater;
-        }
-        let mut rem = &target_bytes[self.stem_bytes.len()..];
+        self.cmp_full_accession_prefix(species_lookup, target)
+            .ordering()
+    }
 
+    /// Compares the full reconstructed accession `<stem_bytes>[_<species>][/<start>-<end>]` against
+    /// `prefix` in exact lexicographical ASCII byte order with zero heap allocation, returning an
+    /// exhaustive [`PrefixCompareOutcome`] with illegal states unrepresentable.
+    #[inline]
+    pub fn cmp_full_accession_prefix<'s, F>(
+        &self,
+        species_lookup: F,
+        prefix: &str,
+    ) -> PrefixCompareOutcome
+    where
+        F: Fn(usize) -> Option<&'s str>,
+    {
+        let mut rem = prefix.as_bytes();
+        if let Some(done) = advance_prefix_segment(self.stem_bytes, &mut rem) {
+            return done;
+        }
         if self.sp_id != 0
             && let Some(sp) = species_lookup((self.sp_id - 1) as usize)
         {
-            let Some(&first) = rem.first() else {
-                return std::cmp::Ordering::Greater;
-            };
-            match b'_'.cmp(&first) {
-                std::cmp::Ordering::Less => return std::cmp::Ordering::Less,
-                std::cmp::Ordering::Greater => return std::cmp::Ordering::Greater,
-                std::cmp::Ordering::Equal => {}
+            if let Some(done) = advance_prefix_segment(b"_", &mut rem) {
+                return done;
             }
-            rem = &rem[1..];
-            let sp_bytes = sp.as_bytes();
-            match cmp_short_ascii_prefix(sp_bytes, rem) {
-                std::cmp::Ordering::Less => return std::cmp::Ordering::Less,
-                std::cmp::Ordering::Greater => return std::cmp::Ordering::Greater,
-                std::cmp::Ordering::Equal => {}
+            if let Some(done) = advance_prefix_segment(sp.as_bytes(), &mut rem) {
+                return done;
             }
-            if rem.len() < sp_bytes.len() {
-                return std::cmp::Ordering::Greater;
-            }
-            rem = &rem[sp_bytes.len()..];
         }
-
-        match self.range {
-            None => {
-                if rem.is_empty() {
-                    std::cmp::Ordering::Equal
-                } else {
-                    std::cmp::Ordering::Less
-                }
+        if let Some(r) = self.range {
+            let mut range_buf = [0u8; 16];
+            let range_bytes = format_range_ascii_stack(r, &mut range_buf);
+            if let Some(done) = advance_prefix_segment(range_bytes, &mut rem) {
+                return done;
             }
-            Some(r) => {
-                let mut range_buf = [0u8; 16];
-                let range_bytes = format_range_ascii_stack(r, &mut range_buf);
-                cmp_short_ascii_slices(range_bytes, rem)
+        }
+        if rem.is_empty() {
+            PrefixCompareOutcome::ExactPrefix
+        } else {
+            PrefixCompareOutcome::BeforePrefix
+        }
+    }
+}
+
+/// Exhaustive 4-state lexicographical + prefix outcome comparing a slot accession against `prefix`
+/// (eliminating impossible `(Less, true)` / `(Equal, false)` tuple states).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PrefixCompareOutcome {
+    BeforePrefix = 0,
+    ExactPrefix = 1,
+    StartsWithPrefix = 2,
+    AfterPrefix = 3,
+}
+
+impl PrefixCompareOutcome {
+    #[inline]
+    #[must_use]
+    pub const fn ordering(self) -> std::cmp::Ordering {
+        match self {
+            Self::BeforePrefix => std::cmp::Ordering::Less,
+            Self::ExactPrefix => std::cmp::Ordering::Equal,
+            Self::StartsWithPrefix | Self::AfterPrefix => std::cmp::Ordering::Greater,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn starts_with_prefix(self) -> bool {
+        matches!(self, Self::ExactPrefix | Self::StartsWithPrefix)
+    }
+}
+
+#[inline]
+fn advance_prefix_segment(seg: &[u8], rem: &mut &[u8]) -> Option<PrefixCompareOutcome> {
+    if seg.is_empty() {
+        return None;
+    }
+    if rem.is_empty() {
+        return Some(PrefixCompareOutcome::StartsWithPrefix);
+    }
+    let common = seg.len().min(rem.len());
+    match cmp_short_ascii_slices(&seg[..common], &rem[..common]) {
+        std::cmp::Ordering::Less => Some(PrefixCompareOutcome::BeforePrefix),
+        std::cmp::Ordering::Greater => Some(PrefixCompareOutcome::AfterPrefix),
+        std::cmp::Ordering::Equal => {
+            *rem = &rem[common..];
+            if rem.is_empty() && common < seg.len() {
+                Some(PrefixCompareOutcome::StartsWithPrefix)
+            } else {
+                None
             }
         }
     }
@@ -1194,4 +1239,72 @@ pub fn parse_accession_residue_span(accession: &str) -> Option<pvault_core::type
     let start0 = start_1based - 1;
     let len = end_1based.saturating_sub(start_1based).saturating_add(1);
     pvault_core::types::ResidueSpan::from_raw(start0, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_accession_slot_cmp_and_starts_with_matches_reconstructed_oracle() {
+        let cases = [
+            (
+                b"sp|P04637|P53".as_slice(),
+                1u16,
+                None,
+                "sp|P04637|P53_HUMAN",
+            ),
+            (
+                b"NOTC1".as_slice(),
+                1u16,
+                Some(AccessionRange {
+                    start: 19,
+                    span: 37,
+                }),
+                "NOTC1_HUMAN/19-56",
+            ),
+            (
+                b"UniRef100_P04637".as_slice(),
+                0u16,
+                None,
+                "UniRef100_P04637",
+            ),
+        ];
+        let sp_lookup = |idx: usize| (idx == 0).then_some("HUMAN");
+        for (stem_bytes, sp_id, range, full) in cases {
+            let slot = RawAccessionSlotRef {
+                stem_bytes,
+                sp_id,
+                range,
+                seq_id_raw: 7,
+                next_cursor: 0,
+            };
+            for prefix_len in 0..=full.len() {
+                let prefix = &full[..prefix_len];
+                let out = slot.cmp_full_accession_prefix(sp_lookup, prefix);
+                assert_eq!(
+                    (out.ordering(), out.starts_with_prefix()),
+                    (full.cmp(prefix), full.starts_with(prefix)),
+                    "prefix='{prefix}' on full='{full}'"
+                );
+            }
+            for probe in [
+                "sp|P04636|",
+                "sp|P04637|",
+                "sp|P04637-2|",
+                "sp|P04638|",
+                "NOTC1_HUMAN/19-55",
+                "NOTC1_HUMAN/19-57",
+                "NOTC1_HUMAN/19-560",
+                "UniRef100_P046370",
+            ] {
+                let out = slot.cmp_full_accession_prefix(sp_lookup, probe);
+                assert_eq!(
+                    (out.ordering(), out.starts_with_prefix()),
+                    (full.cmp(probe), full.starts_with(probe)),
+                    "probe='{probe}' on full='{full}'"
+                );
+            }
+        }
+    }
 }

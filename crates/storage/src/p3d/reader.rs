@@ -488,16 +488,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let parsed_acc = query.accession.map(AccessionDomainQuery::parse);
 
         if let Some(ref pa) = parsed_acc {
-            for probe in pa.join_probes() {
-                if probe.is_empty() {
-                    continue;
-                }
+            for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
                 for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
                     if !candidates.contains(&cid) {
                         candidates.push(cid);
                     }
                 }
-            }
+            });
         }
 
         self.sort_p3d_candidates_by_priority(&mut candidates, u16::try_from(seq_len).ok());
@@ -572,27 +569,25 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             P3dChainSelector::ByAccession(trimmed) => {
                 let pa = AccessionDomainQuery::parse(trimmed);
                 let mut candidates = Vec::new();
-                for probe in pa.join_probes() {
-                    if probe.is_empty() {
-                        continue;
-                    }
+                for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
                     for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
                         if !candidates.contains(&cid) {
                             candidates.push(cid);
                         }
                     }
-                }
+                });
                 if candidates.is_empty() && !pa.stem_without_range.is_empty() {
-                    for (sid, _) in self
-                        .metadata()
-                        .scan_accession_prefix(pa.stem_without_range, NonZeroU32::MIN)
-                    {
-                        if let Some(cid) = P3dChainId::new(sid.get())
-                            && !candidates.contains(&cid)
-                        {
-                            candidates.push(cid);
-                        }
-                    }
+                    self.metadata().for_each_accession_prefix_seq_id(
+                        pa.stem_without_range,
+                        NonZeroU32::MIN,
+                        |sid| {
+                            if let Some(cid) = P3dChainId::new(sid.get())
+                                && !candidates.contains(&cid)
+                            {
+                                candidates.push(cid);
+                            }
+                        },
+                    );
                 }
 
                 let target_dom_len = pa
@@ -670,6 +665,18 @@ fn format_pipe_prefix_stack<'a>(
         buf[3 + token.len()] = b'|';
     }
     core::str::from_utf8(&buf[..needed]).ok()
+}
+
+#[inline]
+fn for_each_unique_nonempty_probe<'a, F>(probes: &[&'a str], mut visitor: F)
+where
+    F: FnMut(&'a str),
+{
+    for (idx, &probe) in probes.iter().enumerate() {
+        if !probe.is_empty() && !probes[..idx].contains(&probe) {
+            visitor(probe);
+        }
+    }
 }
 
 impl ChainSearchQualityFilter {
@@ -787,16 +794,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 continue;
             }
             let pa = AccessionDomainQuery::parse(trimmed);
-            for probe in pa.join_probes() {
-                if probe.is_empty() {
-                    continue;
-                }
+            for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
                 for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
                     if !candidates.contains(&cid) {
                         candidates.push(cid);
                     }
                 }
-            }
+            });
         }
         self.sort_p3d_candidates_by_priority(&mut candidates, None);
         let no_filter = ChainSearchQualityFilter::default();
@@ -953,13 +957,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             }
             CrossTableJoinKey::ByAccession(acc) => {
                 let mut out = Vec::new();
-                for seq_id in self.metadata().lookup_all_accessions(acc) {
-                    if let Some(cid) = P3dChainId::new(seq_id.get())
-                        && !out.contains(&cid)
-                    {
-                        out.push(cid);
-                    }
-                }
+                self.metadata()
+                    .for_each_exact_accession_seq_id(acc, |seq_id| {
+                        if let Some(cid) = P3dChainId::new(seq_id.get())
+                            && !out.contains(&cid)
+                        {
+                            out.push(cid);
+                        }
+                    });
                 self.append_pipe_prefixed_accession_matches(acc, &mut out);
                 // Also check all secondary UniProt entry codes (`CH60_ECOLI`) indexed via `ExplicitFamilyNames` (`O(log N)`)
                 for fam_id in self.metadata().resolve_all_family_names(acc) {
@@ -1031,13 +1036,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             let Some(prefix) = format_pipe_prefix_stack(&mut prefix_buf, *tag, acc, true) else {
                 continue;
             };
-            for (seq_id, _) in self.metadata().scan_accession_prefix(prefix, cap) {
-                if let Some(cid) = P3dChainId::new(seq_id.get())
-                    && !out.contains(&cid)
-                {
-                    out.push(cid);
-                }
-            }
+            self.metadata()
+                .for_each_accession_prefix_seq_id(prefix, cap, |seq_id| {
+                    if let Some(cid) = P3dChainId::new(seq_id.get())
+                        && !out.contains(&cid)
+                    {
+                        out.push(cid);
+                    }
+                });
         }
     }
 
@@ -1055,10 +1061,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 continue;
             }
             if let Some(prefix) = format_pipe_prefix_stack(&mut prefix_buf, *tag, acc, true)
-                && !self
-                    .metadata()
-                    .scan_accession_prefix(prefix, NonZeroU32::MIN)
-                    .is_empty()
+                && self.metadata().has_accession_prefix(prefix)
             {
                 return true;
             }
@@ -1074,21 +1077,21 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     ) {
         let pa = AccessionDomainQuery::parse(q.q_trim);
         let mut join_cids = Vec::new();
-        for probe in [
-            q.q_trim,
-            q.q_upper,
-            pa.stem_without_range,
-            pa.bare_accession,
-        ] {
-            if probe.is_empty() {
-                continue;
-            }
-            for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                if seen.insert(cid) {
-                    join_cids.push(cid);
+        for_each_unique_nonempty_probe(
+            &[
+                q.q_trim,
+                q.q_upper,
+                pa.stem_without_range,
+                pa.bare_accession,
+            ],
+            |probe| {
+                for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                    if seen.insert(cid) {
+                        join_cids.push(cid);
+                    }
                 }
-            }
-        }
+            },
+        );
         self.sort_p3d_candidates_by_priority(&mut join_cids, None);
         for cid in join_cids {
             if let Some(hit) = self.build_chain_search_hit(cid, q.filter) {
@@ -1108,22 +1111,24 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let Some(lim) = NonZeroU32::new(prefix_cap) else {
             return;
         };
-        for (sid, _) in self.metadata().scan_accession_prefix(q.q_upper, lim) {
-            if let Some(cid) = P3dChainId::new(sid.get())
-                && seen.insert(cid)
-                && let Some(hit) = self.build_chain_search_hit(cid, q.filter)
-            {
-                out.push(hit);
-                if out.len() >= q.cap {
-                    return;
+        self.metadata()
+            .for_each_accession_prefix_seq_id(q.q_upper, lim, |sid| {
+                if out.len() < q.cap
+                    && let Some(cid) = P3dChainId::new(sid.get())
+                    && seen.insert(cid)
+                    && let Some(hit) = self.build_chain_search_hit(cid, q.filter)
+                {
+                    out.push(hit);
                 }
-            }
+            });
+        if out.len() >= q.cap {
+            return;
         }
         if !q.q_upper.contains('|') && q.q_upper.len() <= 56 && out.len() < q.cap {
             let pipe = self.pipe_presence();
             let mut prefix_buf = [0u8; 64];
             for (enabled, tag) in [(pipe.has_sp_pipe, b"sp"), (pipe.has_tr_pipe, b"tr")] {
-                if !enabled {
+                if !enabled || out.len() >= q.cap {
                     continue;
                 }
                 let Some(pipe_prefix) =
@@ -1131,17 +1136,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 else {
                     continue;
                 };
-                for (sid, _) in self.metadata().scan_accession_prefix(pipe_prefix, lim) {
-                    if let Some(cid) = P3dChainId::new(sid.get())
-                        && seen.insert(cid)
-                        && let Some(hit) = self.build_chain_search_hit(cid, q.filter)
-                    {
-                        out.push(hit);
-                        if out.len() >= q.cap {
-                            return;
+                self.metadata()
+                    .for_each_accession_prefix_seq_id(pipe_prefix, lim, |sid| {
+                        if out.len() < q.cap
+                            && let Some(cid) = P3dChainId::new(sid.get())
+                            && seen.insert(cid)
+                            && let Some(hit) = self.build_chain_search_hit(cid, q.filter)
+                        {
+                            out.push(hit);
                         }
-                    }
-                }
+                    });
             }
         }
     }
@@ -1159,10 +1163,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let pa = AccessionDomainQuery::parse(pvault_acc);
         let view = self.index_view();
         let mut out = Vec::new();
-        for probe in pa.join_probes() {
-            if probe.is_empty() {
-                continue;
-            }
+        for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
             for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
                 if out.contains(&cid) {
                     continue;
@@ -1181,7 +1182,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 }
                 out.push(cid);
             }
-        }
+        });
         out
     }
 

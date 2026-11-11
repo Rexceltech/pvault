@@ -620,28 +620,33 @@ impl MetadataIndex {
         b_idx
     }
 
-    /// Multi-match exact accession lookup returning all `SeqId`s with exact `accession`
-    /// across front-coded buckets (used by unified `.p3d` vaults where multiple datasets
-    /// share the same primary accession).
-    #[must_use]
-    pub fn lookup_all_accessions(&self, accession: &str) -> Vec<SeqId> {
+    /// Visits every `SeqId` matching exact `accession` across front-coded buckets in $O(\log B)$
+    /// time with zero heap allocation (`TLS_DECOMPRESSED_ACC_BUCKET` + `RawAccessionSlotRef`).
+    pub fn for_each_exact_accession_seq_id<F>(&self, accession: &str, mut visitor: F)
+    where
+        F: FnMut(SeqId),
+    {
         let n_buckets = self.bucket_count();
         if n_buckets == 0 || accession.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut out = Vec::new();
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
         for b_idx in self.find_first_candidate_bucket(accession)..n_buckets {
             let mut keep_going = true;
-            self.scan_bucket(
-                b_idx,
-                ACC_BUCKET_SIZE,
-                |_, acc_str, seq_id_raw| match acc_str.cmp(accession) {
+            self.scan_bucket_raw(b_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
+                let slot_ref = RawAccessionSlotRef {
+                    stem_bytes,
+                    sp_id: raw_slot.sp_id,
+                    range: raw_slot.range,
+                    seq_id_raw: raw_slot.seq_id_raw,
+                    next_cursor: 0,
+                };
+                match slot_ref.cmp_full_accession(sp_lookup, accession) {
                     std::cmp::Ordering::Less => true,
                     std::cmp::Ordering::Equal => {
-                        if let Some(sid) = SeqId::new(seq_id_raw)
-                            && !out.contains(&sid)
-                        {
-                            out.push(sid);
+                        if let Some(sid) = SeqId::new(raw_slot.seq_id_raw) {
+                            visitor(sid);
                         }
                         true
                     }
@@ -649,13 +654,89 @@ impl MetadataIndex {
                         keep_going = false;
                         false
                     }
-                },
-            );
+                }
+            });
             if !keep_going {
                 break;
             }
         }
+    }
+
+    /// Multi-match exact accession lookup returning all `SeqId`s with exact `accession`
+    /// across front-coded buckets (used by unified `.p3d` vaults where multiple datasets
+    /// share the same primary accession). Allocates `0 B` on misses.
+    #[must_use]
+    pub fn lookup_all_accessions(&self, accession: &str) -> Vec<SeqId> {
+        let mut out = Vec::new();
+        self.for_each_exact_accession_seq_id(accession, |sid| {
+            if !out.contains(&sid) {
+                out.push(sid);
+            }
+        });
         out
+    }
+
+    /// Visits up to `limit` `SeqId`s whose full accession begins with `prefix` in $O(\log B)$
+    /// time with zero heap allocation (`TLS_DECOMPRESSED_ACC_BUCKET` + `RawAccessionSlotRef`).
+    pub fn for_each_accession_prefix_seq_id<F>(
+        &self,
+        prefix: &str,
+        limit: NonZeroU32,
+        mut visitor: F,
+    ) where
+        F: FnMut(SeqId),
+    {
+        let n_buckets = self.bucket_count();
+        if n_buckets == 0 {
+            return;
+        }
+        let max_matches = limit.get() as usize;
+        let mut count = 0usize;
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
+        for b_idx in self.find_first_candidate_bucket(prefix)..n_buckets {
+            let mut keep_going = true;
+            self.scan_bucket_raw(b_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
+                let slot_ref = RawAccessionSlotRef {
+                    stem_bytes,
+                    sp_id: raw_slot.sp_id,
+                    range: raw_slot.range,
+                    seq_id_raw: raw_slot.seq_id_raw,
+                    next_cursor: 0,
+                };
+                match slot_ref.cmp_full_accession_prefix(sp_lookup, prefix) {
+                    crate::metadata::accession::PrefixCompareOutcome::BeforePrefix => true,
+                    crate::metadata::accession::PrefixCompareOutcome::ExactPrefix
+                    | crate::metadata::accession::PrefixCompareOutcome::StartsWithPrefix => {
+                        if let Some(seq_id) = SeqId::new(raw_slot.seq_id_raw) {
+                            visitor(seq_id);
+                            count += 1;
+                        }
+                        keep_going = count < max_matches;
+                        keep_going
+                    }
+                    crate::metadata::accession::PrefixCompareOutcome::AfterPrefix => {
+                        keep_going = false;
+                        false
+                    }
+                }
+            });
+            if !keep_going {
+                break;
+            }
+        }
+    }
+
+    /// Returns `true` in $O(\log B)$ time with zero heap allocation if at least one accession
+    /// in this index begins with `prefix`.
+    #[inline]
+    #[must_use]
+    pub fn has_accession_prefix(&self, prefix: &str) -> bool {
+        let mut found = false;
+        self.for_each_accession_prefix_seq_id(prefix, NonZeroU32::MIN, |_| {
+            found = true;
+        });
+        found
     }
 
     /// Bounded prefix scan over sorted front-coded accession buckets.
@@ -815,40 +896,30 @@ impl MetadataIndex {
         if n_buckets == 0 || exact_prefix.is_empty() {
             return;
         }
-        let prefix_bytes = exact_prefix.as_bytes();
         let raw_all = &self.data.raw_bytes[..];
         let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
-        let mut full_str = String::with_capacity(64);
         for b_idx in self.find_first_candidate_bucket(exact_prefix)..n_buckets {
             let mut keep_going = true;
             self.scan_bucket_raw(b_idx, ACC_BUCKET_SIZE, |_, stem_bytes, raw_slot| {
-                if raw_slot.sp_id == 0 && raw_slot.range.is_none() {
-                    if stem_bytes < prefix_bytes {
-                        true
-                    } else if stem_bytes.starts_with(prefix_bytes) {
+                let slot_ref = RawAccessionSlotRef {
+                    stem_bytes,
+                    sp_id: raw_slot.sp_id,
+                    range: raw_slot.range,
+                    seq_id_raw: raw_slot.seq_id_raw,
+                    next_cursor: 0,
+                };
+                match slot_ref.cmp_full_accession_prefix(sp_lookup, exact_prefix) {
+                    crate::metadata::accession::PrefixCompareOutcome::BeforePrefix => true,
+                    crate::metadata::accession::PrefixCompareOutcome::ExactPrefix
+                    | crate::metadata::accession::PrefixCompareOutcome::StartsWithPrefix => {
                         if raw_slot.seq_id_raw < num_seqs
                             && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
                         {
                             batch.push(raw_slot.seq_id_raw);
                         }
                         true
-                    } else {
-                        keep_going = false;
-                        false
                     }
-                } else {
-                    format_decoded_accession_slot(stem_bytes, raw_slot, sp_lookup, &mut full_str);
-                    let acc_bytes = full_str.as_bytes();
-                    if acc_bytes < prefix_bytes {
-                        true
-                    } else if acc_bytes.starts_with(prefix_bytes) {
-                        if raw_slot.seq_id_raw < num_seqs
-                            && candidates.is_none_or(|c| c.contains(raw_slot.seq_id_raw))
-                        {
-                            batch.push(raw_slot.seq_id_raw);
-                        }
-                        true
-                    } else {
+                    crate::metadata::accession::PrefixCompareOutcome::AfterPrefix => {
                         keep_going = false;
                         false
                     }
@@ -863,31 +934,22 @@ impl MetadataIndex {
         }
     }
 
-    /// Probes in $O(\log B)$ time whether any accession in this index begins with `"UniRef100_"`.
+    /// Probes in $O(\log B)$ time with zero heap allocation whether any accession in this index begins with `"UniRef100_"`.
     #[must_use]
     pub fn uniref100_prefix_presence(&self) -> UniRef100PrefixPresence {
-        if self
-            .scan_accession_prefix("UniRef100_", NonZeroU32::MIN)
-            .is_empty()
-        {
-            UniRef100PrefixPresence::Absent
-        } else {
+        if self.has_accession_prefix("UniRef100_") {
             UniRef100PrefixPresence::Present
+        } else {
+            UniRef100PrefixPresence::Absent
         }
     }
 
-    /// Probes in $O(\log B)$ time whether any accession in this index begins with `"sp|"` or `"tr|"`.
+    /// Probes in $O(\log B)$ time with zero heap allocation whether any accession in this index begins with `"sp|"` or `"tr|"`.
     #[must_use]
     pub fn uniprot_pipe_prefix_presence(&self) -> UniProtPipePrefixPresence {
-        let has_sp_pipe = !self
-            .scan_accession_prefix("sp|", NonZeroU32::MIN)
-            .is_empty();
-        let has_tr_pipe = !self
-            .scan_accession_prefix("tr|", NonZeroU32::MIN)
-            .is_empty();
         UniProtPipePrefixPresence {
-            has_sp_pipe,
-            has_tr_pipe,
+            has_sp_pipe: self.has_accession_prefix("sp|"),
+            has_tr_pipe: self.has_accession_prefix("tr|"),
         }
     }
 
