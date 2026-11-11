@@ -835,7 +835,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     }
                 }
             }
-            if let Some(lim) = NonZeroU32::new(u32::try_from(cap).unwrap_or(25)) {
+            let has_quality_gate =
+                filter.min_plddt.is_some_and(|p| p > 0) || filter.max_b_factor.is_some();
+            let prefix_cap = if has_quality_gate {
+                u32::try_from(MAX_P3D_SEARCH_SCAN).unwrap_or(16_384)
+            } else {
+                u32::try_from(cap).unwrap_or(25)
+            };
+            if let Some(lim) = NonZeroU32::new(prefix_cap) {
                 for (sid, _) in self.metadata().scan_accession_prefix(&q_upper, lim) {
                     if let Some(cid) = P3dChainId::new(sid.get())
                         && seen.insert(cid)
@@ -1377,5 +1384,94 @@ mod tests {
         assert_eq!(breakdown.len(), 1);
         assert_eq!(breakdown[0].source_id, StructureSource::WwPdb.as_str());
         assert_eq!(breakdown[0].chain_count, 1);
+    }
+
+    #[test]
+    fn test_search_chains_filtered_scans_past_100_predicted_and_prefix_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d_path = dir.path().join("mixed_modality_123.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+
+        let residues: Vec<Residue> = b"ACDEFG"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame =
+            AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+        let span_len = NonZeroU16::new(6).expect("non-zero");
+
+        for idx in 0..123u16 {
+            let (acc, src, col0_q, col1_q, res) = match idx {
+                0..=119 => (
+                    format!("SHARED_{idx:03}"),
+                    StructureSource::AfdbSwissProt,
+                    92,
+                    85,
+                    None,
+                ),
+                120 => (
+                    "SHARED_NMR_1".to_owned(),
+                    StructureSource::WwPdb,
+                    0,
+                    0,
+                    None,
+                ),
+                121 => (
+                    "SHARED_HIGHB_1".to_owned(),
+                    StructureSource::WwPdb,
+                    90,
+                    110,
+                    ExperimentalResolution::from_angstroms(2.6),
+                ),
+                _ => (
+                    "SHARED_EXP_1".to_owned(),
+                    StructureSource::WwPdb,
+                    36,
+                    44,
+                    ExperimentalResolution::from_angstroms(1.8),
+                ),
+            };
+            writer
+                .add_chain(P3dChainInput {
+                    accession: acc,
+                    secondary_accession: None,
+                    description: "Shared family test construct".to_owned(),
+                    tax_id: TaxId::new(9606),
+                    span: ResidueSpan {
+                        start: MemberPos(idx),
+                        len: span_len,
+                    },
+                    resolution: res,
+                    source: src,
+                    col0_quality_q: col0_q,
+                    col1_worst_quality_q: col1_q,
+                    residues: residues.clone(),
+                    states_3di: states_3di.clone(),
+                    state0_frame: state0_frame.clone(),
+                    variants: Vec::new(),
+                    bound_cofactors: Vec::new(),
+                    cofactor_contact_positions: Vec::new(),
+                })
+                .expect("add_chain");
+        }
+        writer.finish(&p3d_path).expect("finish");
+
+        let reader = StructureVaultReader::open_path(&p3d_path).expect("open_path");
+        // Empty-query scan must look past the 120 leading predicted chains to find chain_id == 122
+        let hits_empty = reader.search_chains_filtered("", None, Some(25.0), 10);
+        assert_eq!(hits_empty.len(), 1);
+        assert_eq!(hits_empty[0].accession, "SHARED_EXP_1");
+        assert_eq!(hits_empty[0].chain_id, 122);
+        assert_eq!(hits_empty[0].mean_b_factor, Some(18.0));
+        assert_eq!(hits_empty[0].mean_plddt, None);
+
+        // Prefix scan must also look past >100 leading "SHARED_" predicted chains when gated
+        let hits_prefix = reader.search_chains_filtered("SHARED_", None, Some(25.0), 10);
+        assert_eq!(hits_prefix.len(), 1);
+        assert_eq!(hits_prefix[0].accession, "SHARED_EXP_1");
+        assert_eq!(hits_prefix[0].chain_id, 122);
     }
 }
