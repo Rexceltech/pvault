@@ -177,6 +177,7 @@ pub struct StructureVaultReader<S: VaultStorage = LocalP3dMmapStorage> {
     decode_luts: Box<StaticDecodeLutTables>,
     source_breakdown: std::sync::OnceLock<Vec<StructureSourceSummaryDto>>,
     column_stats: std::sync::OnceLock<Box<pvault_core::column_stats::P3dColumnStats>>,
+    pipe_presence: std::sync::OnceLock<crate::metadata::UniProtPipePrefixPresence>,
 }
 
 impl StructureVaultReader<LocalP3dMmapStorage> {
@@ -276,6 +277,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             decode_luts,
             source_breakdown: std::sync::OnceLock::new(),
             column_stats: std::sync::OnceLock::new(),
+            pipe_presence: std::sync::OnceLock::new(),
         })
     }
 
@@ -634,6 +636,42 @@ struct ChainSearchQualityFilter {
     max_b_factor: Option<f32>,
 }
 
+#[derive(Copy, Clone)]
+struct ChainSearchIndexedQuery<'a> {
+    q_trim: &'a str,
+    q_upper: &'a str,
+    filter: ChainSearchQualityFilter,
+    cap: usize,
+}
+
+#[inline]
+fn format_pipe_prefix_stack<'a>(
+    buf: &'a mut [u8; 64],
+    tag: [u8; 2],
+    token: &str,
+    trailing_pipe: bool,
+) -> Option<&'a str> {
+    if !token.is_ascii() {
+        return None;
+    }
+    let needed = 3usize
+        .saturating_add(token.len())
+        .saturating_add(usize::from(trailing_pipe));
+    if needed > buf.len() {
+        return None;
+    }
+    buf[0] = tag[0];
+    buf[1] = tag[1];
+    buf[2] = b'|';
+    for (dst, src) in buf[3..3 + token.len()].iter_mut().zip(token.bytes()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    if trailing_pipe {
+        buf[3 + token.len()] = b'|';
+    }
+    core::str::from_utf8(&buf[..needed]).ok()
+}
+
 impl ChainSearchQualityFilter {
     #[inline]
     fn decode_and_match(
@@ -814,47 +852,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let mut seen = std::collections::HashSet::with_capacity(cap);
 
         if !q_trim.is_empty() {
-            let pa = AccessionDomainQuery::parse(q_trim);
-            let mut join_cids = Vec::new();
-            for probe in [q_trim, &q_upper, pa.stem_without_range, pa.bare_accession] {
-                if probe.is_empty() {
-                    continue;
-                }
-                for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                    if seen.insert(cid) {
-                        join_cids.push(cid);
-                    }
-                }
-            }
-            self.sort_p3d_candidates_by_priority(&mut join_cids, None);
-            for cid in join_cids {
-                if let Some(hit) = self.build_chain_search_hit(cid, filter) {
-                    out.push(hit);
-                    if out.len() >= cap {
-                        return out;
-                    }
-                }
-            }
-            let has_quality_gate =
-                filter.min_plddt.is_some_and(|p| p > 0) || filter.max_b_factor.is_some();
-            let prefix_cap = if has_quality_gate {
-                u32::try_from(MAX_P3D_SEARCH_SCAN).unwrap_or(16_384)
-            } else {
-                u32::try_from(cap).unwrap_or(25)
-            };
-            if let Some(lim) = NonZeroU32::new(prefix_cap) {
-                for (sid, _) in self.metadata().scan_accession_prefix(&q_upper, lim) {
-                    if let Some(cid) = P3dChainId::new(sid.get())
-                        && seen.insert(cid)
-                        && let Some(hit) = self.build_chain_search_hit(cid, filter)
-                    {
-                        out.push(hit);
-                        if out.len() >= cap {
-                            return out;
-                        }
-                    }
-                }
-            }
+            self.collect_indexed_search_hits(
+                ChainSearchIndexedQuery {
+                    q_trim,
+                    q_upper: &q_upper,
+                    filter,
+                    cap,
+                },
+                &mut seen,
+                &mut out,
+            );
             if !out.is_empty() {
                 return out;
             }
@@ -953,6 +960,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                         out.push(cid);
                     }
                 }
+                self.append_pipe_prefixed_accession_matches(acc, &mut out);
                 // Also check all secondary UniProt entry codes (`CH60_ECOLI`) indexed via `ExplicitFamilyNames` (`O(log N)`)
                 for fam_id in self.metadata().resolve_all_family_names(acc) {
                     if let Some(cid) = P3dChainId::new(fam_id.get())
@@ -994,6 +1002,146 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             CrossTableJoinKey::ByAccession(acc) => {
                 self.metadata().lookup_accession(acc).is_some()
                     || self.metadata().resolve_family_name(acc).is_some()
+                    || self.has_pipe_prefixed_accession_match(acc)
+            }
+        }
+    }
+
+    #[inline]
+    fn pipe_presence(&self) -> crate::metadata::UniProtPipePrefixPresence {
+        *self
+            .pipe_presence
+            .get_or_init(|| self.metadata().uniprot_pipe_prefix_presence())
+    }
+
+    fn append_pipe_prefixed_accession_matches(&self, acc: &str, out: &mut Vec<P3dChainId>) {
+        if acc.is_empty() || acc.len() > 56 || acc.contains('|') || acc.contains('/') {
+            return;
+        }
+        let pipe = self.pipe_presence();
+        if !pipe.has_sp_pipe && !pipe.has_tr_pipe {
+            return;
+        }
+        let cap = NonZeroU32::new(64).unwrap_or(NonZeroU32::MIN);
+        let mut prefix_buf = [0u8; 64];
+        for (enabled, tag) in [(pipe.has_sp_pipe, b"sp"), (pipe.has_tr_pipe, b"tr")] {
+            if !enabled {
+                continue;
+            }
+            let Some(prefix) = format_pipe_prefix_stack(&mut prefix_buf, *tag, acc, true) else {
+                continue;
+            };
+            for (seq_id, _) in self.metadata().scan_accession_prefix(prefix, cap) {
+                if let Some(cid) = P3dChainId::new(seq_id.get())
+                    && !out.contains(&cid)
+                {
+                    out.push(cid);
+                }
+            }
+        }
+    }
+
+    fn has_pipe_prefixed_accession_match(&self, acc: &str) -> bool {
+        if acc.is_empty() || acc.len() > 56 || acc.contains('|') || acc.contains('/') {
+            return false;
+        }
+        let pipe = self.pipe_presence();
+        if !pipe.has_sp_pipe && !pipe.has_tr_pipe {
+            return false;
+        }
+        let mut prefix_buf = [0u8; 64];
+        for (enabled, tag) in [(pipe.has_sp_pipe, b"sp"), (pipe.has_tr_pipe, b"tr")] {
+            if !enabled {
+                continue;
+            }
+            if let Some(prefix) = format_pipe_prefix_stack(&mut prefix_buf, *tag, acc, true)
+                && !self
+                    .metadata()
+                    .scan_accession_prefix(prefix, NonZeroU32::MIN)
+                    .is_empty()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn collect_indexed_search_hits(
+        &self,
+        q: ChainSearchIndexedQuery<'_>,
+        seen: &mut std::collections::HashSet<P3dChainId>,
+        out: &mut Vec<P3dChainSearchHitDto>,
+    ) {
+        let pa = AccessionDomainQuery::parse(q.q_trim);
+        let mut join_cids = Vec::new();
+        for probe in [
+            q.q_trim,
+            q.q_upper,
+            pa.stem_without_range,
+            pa.bare_accession,
+        ] {
+            if probe.is_empty() {
+                continue;
+            }
+            for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                if seen.insert(cid) {
+                    join_cids.push(cid);
+                }
+            }
+        }
+        self.sort_p3d_candidates_by_priority(&mut join_cids, None);
+        for cid in join_cids {
+            if let Some(hit) = self.build_chain_search_hit(cid, q.filter) {
+                out.push(hit);
+                if out.len() >= q.cap {
+                    return;
+                }
+            }
+        }
+        let has_quality_gate =
+            q.filter.min_plddt.is_some_and(|p| p > 0) || q.filter.max_b_factor.is_some();
+        let prefix_cap = if has_quality_gate {
+            u32::try_from(MAX_P3D_SEARCH_SCAN).unwrap_or(16_384)
+        } else {
+            u32::try_from(q.cap).unwrap_or(25)
+        };
+        let Some(lim) = NonZeroU32::new(prefix_cap) else {
+            return;
+        };
+        for (sid, _) in self.metadata().scan_accession_prefix(q.q_upper, lim) {
+            if let Some(cid) = P3dChainId::new(sid.get())
+                && seen.insert(cid)
+                && let Some(hit) = self.build_chain_search_hit(cid, q.filter)
+            {
+                out.push(hit);
+                if out.len() >= q.cap {
+                    return;
+                }
+            }
+        }
+        if !q.q_upper.contains('|') && q.q_upper.len() <= 56 && out.len() < q.cap {
+            let pipe = self.pipe_presence();
+            let mut prefix_buf = [0u8; 64];
+            for (enabled, tag) in [(pipe.has_sp_pipe, b"sp"), (pipe.has_tr_pipe, b"tr")] {
+                if !enabled {
+                    continue;
+                }
+                let Some(pipe_prefix) =
+                    format_pipe_prefix_stack(&mut prefix_buf, *tag, q.q_upper, false)
+                else {
+                    continue;
+                };
+                for (sid, _) in self.metadata().scan_accession_prefix(pipe_prefix, lim) {
+                    if let Some(cid) = P3dChainId::new(sid.get())
+                        && seen.insert(cid)
+                        && let Some(hit) = self.build_chain_search_hit(cid, q.filter)
+                    {
+                        out.push(hit);
+                        if out.len() >= q.cap {
+                            return;
+                        }
+                    }
+                }
             }
         }
     }

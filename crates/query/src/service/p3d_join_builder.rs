@@ -95,24 +95,36 @@ impl<S: VaultStorage> VaultService<S> {
             spans: Vec::with_capacity(cfg.chains.len()),
             arena: String::with_capacity(cfg.chains.len().saturating_mul(10)),
         };
+        let mut saw_pipe_primary = false;
         for b_idx in 0..p3d_buckets {
             cfg.p3d_meta
                 .for_each_accession_in_bucket(b_idx, |p3d_seq_id, acc| {
                     let idx = p3d_seq_id.get() as usize;
-                    if idx < cfg.chains.len()
-                        && let Some(chain_id) = P3dChainId::new(p3d_seq_id.get())
-                        && let Some(span_len) = NonZeroU16::new(cfg.chains[idx].span_len)
-                        && let Ok(acc_u16) = u16::try_from(acc.len())
-                        && let Some(acc_len) = NonZeroU16::new(acc_u16)
-                        && let Ok(acc_start) = u32::try_from(bucket_records.arena.len())
-                    {
-                        bucket_records.arena.push_str(acc);
-                        bucket_records.spans.push(P3dChainAccSpan {
-                            chain_id,
-                            span_len,
-                            acc_start,
-                            acc_len,
-                        });
+                    let (Some(chain_id), Some(span_len)) = (
+                        (idx < cfg.chains.len())
+                            .then(|| P3dChainId::new(p3d_seq_id.get()))
+                            .flatten(),
+                        cfg.chains
+                            .get(idx)
+                            .and_then(|c| NonZeroU16::new(c.span_len)),
+                    ) else {
+                        return;
+                    };
+                    if acc.starts_with("sp|") || acc.starts_with("tr|") {
+                        saw_pipe_primary = true;
+                        let pa = pvault_storage::p3d::AccessionDomainQuery::parse(acc);
+                        bucket_records.push(chain_id, span_len, pa.bare_accession);
+                        if cfg.probe_bare_stems
+                            && pa.stem_without_range != pa.bare_accession
+                            && cfg
+                                .p3d_meta
+                                .family_name_by_index(idx)
+                                .is_none_or(str::is_empty)
+                        {
+                            bucket_records.push(chain_id, span_len, pa.stem_without_range);
+                        }
+                    } else {
+                        bucket_records.push(chain_id, span_len, acc);
                     }
                 });
         }
@@ -128,29 +140,12 @@ impl<S: VaultStorage> VaultService<S> {
                 && !sec.contains('_')
                 && let Some(chain_id) = P3dChainId::new(chain_idx_u32)
                 && let Some(span_len) = NonZeroU16::new(cfg.chains[idx].span_len)
-                && let Ok(acc_u16) = u16::try_from(sec.len())
-                && let Some(acc_len) = NonZeroU16::new(acc_u16)
-                && let Ok(acc_start) = u32::try_from(bucket_records.arena.len())
             {
-                bucket_records.arena.push_str(sec);
-                bucket_records.spans.push(P3dChainAccSpan {
-                    chain_id,
-                    span_len,
-                    acc_start,
-                    acc_len,
-                });
+                bucket_records.push(chain_id, span_len, sec);
             }
         }
-        if bucket_records.spans.len() > primary_only_len {
-            let P3dBucketAccArena { spans, arena } = &mut bucket_records;
-            let arena_ref = arena.as_str();
-            spans.par_sort_unstable_by(|a, b| {
-                let sa = &arena_ref
-                    [a.acc_start as usize..(a.acc_start as usize) + usize::from(a.acc_len.get())];
-                let sb = &arena_ref
-                    [b.acc_start as usize..(b.acc_start as usize) + usize::from(b.acc_len.get())];
-                sa.cmp(sb).then_with(|| a.chain_id.cmp(&b.chain_id))
-            });
+        if saw_pipe_primary || bucket_records.spans.len() > primary_only_len {
+            bucket_records.sort_and_dedup();
         }
 
         let mut probes = Self::collect_sorted_p3d_bucket_probes(cfg, &bucket_records);
@@ -550,6 +545,41 @@ struct P3dBucketAccArena {
 }
 
 impl P3dBucketAccArena {
+    #[inline]
+    fn push(&mut self, chain_id: P3dChainId, span_len: NonZeroU16, acc: &str) {
+        if let Ok(acc_u16) = u16::try_from(acc.len())
+            && let Some(acc_len) = NonZeroU16::new(acc_u16)
+            && let Ok(acc_start) = u32::try_from(self.arena.len())
+        {
+            self.arena.push_str(acc);
+            self.spans.push(P3dChainAccSpan {
+                chain_id,
+                span_len,
+                acc_start,
+                acc_len,
+            });
+        }
+    }
+
+    fn sort_and_dedup(&mut self) {
+        let Self { spans, arena } = self;
+        let arena_ref = arena.as_str();
+        spans.par_sort_unstable_by(|a, b| {
+            let sa = &arena_ref
+                [a.acc_start as usize..(a.acc_start as usize) + usize::from(a.acc_len.get())];
+            let sb = &arena_ref
+                [b.acc_start as usize..(b.acc_start as usize) + usize::from(b.acc_len.get())];
+            sa.cmp(sb).then_with(|| a.chain_id.cmp(&b.chain_id))
+        });
+        spans.dedup_by(|a, b| {
+            a.chain_id == b.chain_id
+                && arena_ref
+                    [a.acc_start as usize..(a.acc_start as usize) + usize::from(a.acc_len.get())]
+                    == arena_ref[b.acc_start as usize
+                        ..(b.acc_start as usize) + usize::from(b.acc_len.get())]
+        });
+    }
+
     #[inline]
     fn acc_str(&self, span: P3dChainAccSpan) -> &str {
         let s = span.acc_start as usize;

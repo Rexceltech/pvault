@@ -25,8 +25,8 @@ use std::sync::{Arc, OnceLock};
 /// Magic bytes for the persistent bidirectional `.p3djoin` sidecar header (`"P3DJOIN2"`, `INV-P3DJOIN-BIDIRECTIONAL`).
 pub const P3D_JOIN_MAGIC: [u8; 8] = *b"P3DJOIN2";
 
-/// Format version for bidirectional `.p3djoin` sidecars (`4`, `INV-P3D-SUBFRAGMENT-JOIN-2`).
-pub const P3D_JOIN_VERSION: u32 = 4;
+/// Format version for bidirectional `.p3djoin` sidecars (`5`, `INV-P3D-PIPE-ACCESSION-JOIN-3`).
+pub const P3D_JOIN_VERSION: u32 = 5;
 
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(1);
 

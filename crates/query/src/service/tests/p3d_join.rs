@@ -1070,3 +1070,260 @@ fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> a
 
     Ok(())
 }
+
+fn build_j6_pipe_prefixed_p3d_fixture(
+    p3d_path: &std::path::Path,
+) -> anyhow::Result<Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>> {
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, Residue, ResidueSpan, StructureSource};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+
+    let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).unwrap())
+        .collect();
+    let ens = build_test_ensemble(&residues, 0.18)?;
+    let span = ResidueSpan::new(
+        MemberPos(0),
+        NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),
+    );
+    let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&residues)?);
+
+    // Build 265 chains (>256 so `is_large_proteome_p3d` activates `P3dJoinIndex`):
+    // - 0..260: `sp|P{i:05}|ENT{i:05}_HUMAN` (even i have `secondary_accession: None` to prove
+    //   fallback `ENTRY_SPECIES` extraction directly from pipe primary accession; i == 5 uses `tr|Q00005|TRM00005_HUMAN`).
+    // - 260..264: non-pipe `A0A00{k}` chains so bucket sorting interleaves `0x31` ("1TUP_A"), `0x41` ("A0A..."), and `0x73` ("sp|...").
+    // - 264: experimental `1TUP_A` (`WwPdb`, `resolution = 1.60 A`, `b_factor = 18.0 A^2`) linked via `secondary_accession = Some("P00001")`.
+    let mut writer = StructureVaultWriter::new();
+    for i in 0..260u32 {
+        let (accession, secondary_accession) = if i == 5 {
+            ("tr|Q00005|TRM00005_HUMAN".to_owned(), None)
+        } else {
+            let entry = format!("ENT{i:05}_HUMAN");
+            (format!("sp|P{i:05}|{entry}"), (i % 2 == 1).then_some(entry))
+        };
+        writer.add_chain(P3dChainInput {
+            accession,
+            secondary_accession,
+            description: format!("AFDB pipe chain {i}"),
+            tax_id: TaxId::new(9606),
+            residues: residues.clone(),
+            span,
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: if i % 4 == 0 { 65 } else { 92 },
+            col1_worst_quality_q: if i % 4 == 0 { 55 } else { 86 },
+            states_3di: states_3di.clone(),
+            state0_frame: ens.state0.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    for k in 0..4u32 {
+        writer.add_chain(P3dChainInput {
+            accession: format!("A0A00{k}"),
+            secondary_accession: None,
+            description: format!("Bare TrEMBL {k}"),
+            tax_id: TaxId::new(9606),
+            residues: residues.clone(),
+            span,
+            resolution: None,
+            source: StructureSource::AfdbProteome,
+            col0_quality_q: 88,
+            col1_worst_quality_q: 80,
+            states_3di: states_3di.clone(),
+            state0_frame: ens.state0.clone(),
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    writer.add_chain(P3dChainInput {
+        accession: "1TUP_A".to_owned(),
+        secondary_accession: Some("P00001".to_owned()),
+        description: "Experimental p53 crystal chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues,
+        span,
+        resolution: ExperimentalResolution::from_hundredths(160),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 36,
+        col1_worst_quality_q: 48,
+        states_3di,
+        state0_frame: ens.state0,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    writer.finish(p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open(
+        LocalP3dMmapStorage::open(p3d_path)?,
+    )?))
+}
+
+fn write_stockholm_vault_from_names(
+    pvault_path: &std::path::Path,
+    names: &[String],
+) -> anyhow::Result<Arc<VaultReader<LocalMmapStorage>>> {
+    use std::fmt::Write as _;
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID J6JoinFam\n#=GF AC PF29999.1\n");
+    for name in names {
+        let _ = writeln!(sto, "#=GS {name} DE J6 member TaxID=9606");
+    }
+    for name in names {
+        // Use slightly distinct residues (`Y` -> `F` at tail) so cross-table join relies on accession probes, not `SeqHash64`!
+        let _ = writeln!(sto, "{name} ACDEFGHIKLMNPQRSTVWF");
+    }
+    sto.push_str("//\n");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(pvault_path)?;
+    Ok(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        pvault_path,
+    )?)?))
+}
+
+fn assert_j6_point_and_search_parity(
+    p3d_reader: &pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>,
+) -> anyhow::Result<()> {
+    use pvault_storage::p3d::CrossTableJoinKey;
+
+    assert!(p3d_reader.contains_join(CrossTableJoinKey::ByAccession("P00000")));
+    assert!(p3d_reader.contains_join(CrossTableJoinKey::ByAccession("p00000")));
+    assert!(p3d_reader.contains_join(CrossTableJoinKey::ByAccession("Q00005")));
+    assert!(!p3d_reader.contains_join(CrossTableJoinKey::ByAccession("P0000")));
+    assert_eq!(
+        p3d_reader
+            .resolve_and_load_chain_by_selector("P00000")?
+            .accession,
+        "sp|P00000|ENT00000_HUMAN"
+    );
+    assert_eq!(
+        p3d_reader
+            .resolve_and_load_chain_by_selector("UniRef100_Q00005")?
+            .accession,
+        "tr|Q00005|TRM00005_HUMAN"
+    );
+    // Experimental-first priority for `P00001` selects `1TUP_A`, and `resolve_linked_chains` discovers sibling `sp|P00001|ENT00001_HUMAN`!
+    let resolved_p1 = p3d_reader.resolve_and_load_chain_by_selector("P00001")?;
+    assert_eq!(resolved_p1.accession, "1TUP_A");
+    let linked = p3d_reader.resolve_linked_chains(&resolved_p1, Some("P00001"));
+    assert_eq!(linked.len(), 2);
+    assert_eq!(linked[0].accession, "1TUP_A");
+    assert_eq!(linked[1].accession, "sp|P00001|ENT00001_HUMAN");
+
+    let search_hits = p3d_reader.search_chains_filtered("P0025", Some(85), None, 10);
+    assert!(!search_hits.is_empty());
+    assert!(
+        search_hits
+            .iter()
+            .all(|h| h.accession.starts_with("sp|P0025") && h.mean_plddt.unwrap_or(0) >= 85)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_j6_pipe_prefixed_p3d_accession_joins_and_point_lookup_parity() -> anyhow::Result<()> {
+    use crate::service::p3d_join_cache::{P3D_JOIN_VERSION, p3djoin_companion_path};
+
+    let tmp = tempfile::tempdir()?;
+    let p3d_path = tmp.path().join("j6_structures.p3d");
+    let p3d_reader = build_j6_pipe_prefixed_p3d_fixture(&p3d_path)?;
+
+    // 1. Exclusively `UniRef100_*` vault (models `uniref30_2601`): all 260 pipe-prefixed chains + 4 A0A chains join!
+    let mut u100_names: Vec<String> = (0..260u32)
+        .map(|i| {
+            if i == 5 {
+                "UniRef100_Q00005".to_owned()
+            } else {
+                format!("UniRef100_P{i:05}")
+            }
+        })
+        .collect();
+    for k in 0..4u32 {
+        u100_names.push(format!("UniRef100_A0A00{k}"));
+    }
+    u100_names.push("UniRef100_ZZZZ99".to_owned());
+    let u100_path = tmp.path().join("j6_u100.pvault");
+    let u100_reader = write_stockholm_vault_from_names(&u100_path, &u100_names)?;
+    let u100_svc =
+        VaultService::new(Arc::clone(&u100_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+    let u100_has3d = u100_svc.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
+    assert_eq!(u100_has3d.len(), 264);
+    assert!(!u100_has3d.contains(264));
+
+    // Verify `P3D_JOIN_VERSION == 5` sidecar persistence & automatic invalidation of `version = 4` sidecars
+    let sidecar_path = p3djoin_companion_path(&u100_path);
+    let mut raw_sidecar = std::fs::read(&sidecar_path)?;
+    assert_eq!(
+        u32::from_le_bytes(raw_sidecar[8..12].try_into().unwrap()),
+        P3D_JOIN_VERSION
+    );
+    raw_sidecar[8..12].copy_from_slice(&4u32.to_le_bytes());
+    let v4_crc = crc32c::crc32c(&raw_sidecar[..60]);
+    raw_sidecar[60..64].copy_from_slice(&v4_crc.to_le_bytes());
+    std::fs::write(&sidecar_path, &raw_sidecar)?;
+    let u100_rebuilt =
+        VaultService::new(Arc::clone(&u100_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+    assert_eq!(
+        u100_rebuilt
+            .evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?
+            .len(),
+        264
+    );
+    let refreshed_sidecar = std::fs::read(&sidecar_path)?;
+    assert_eq!(
+        u32::from_le_bytes(refreshed_sidecar[8..12].try_into().unwrap()),
+        P3D_JOIN_VERSION
+    );
+
+    // 2. Mixed `sp|...|`, `tr|...|`, and Pfam `ENTRY_SPECIES/1-20` vault (models `sprot2503` + `pfam_a`),
+    //    including `secondary_accession == None` (`ENT00000_HUMAN/1-20` & `TRM00005_HUMAN/1-20`) and multi-chain `P00001` (`1TUP_A` + `sp|P00001|...`)!
+    let mixed_names = vec![
+        "ENT00000_HUMAN/1-20".to_owned(),
+        "sp|P00001|ENT00001_HUMAN".to_owned(),
+        "tr|Q00005|TRM00005_HUMAN".to_owned(),
+        "TRM00005_HUMAN/1-20".to_owned(),
+        "sp|P99999|UNMATCHED_HUMAN".to_owned(),
+    ];
+    let mixed_path = tmp.path().join("j6_mixed.pvault");
+    let mixed_reader = write_stockholm_vault_from_names(&mixed_path, &mixed_names)?;
+    let mixed_svc = VaultService::new(mixed_reader).with_structure_vault(Arc::clone(&p3d_reader));
+    assert_eq!(
+        mixed_svc
+            .evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
+    assert_eq!(
+        mixed_svc
+            .evaluate_filter_expr(&FilterExpr::parse("b_factor <= 20.0")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(
+        mixed_svc
+            .evaluate_filter_expr(&FilterExpr::parse("seq_id = 1 AND plddt >= 90")?)?
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    // `1TUP_A` must NOT false-join a bare `"1TUP"` sequence (`1HHB_A` guard)!
+    let guard_path = tmp.path().join("j6_pdb_guard.pvault");
+    let guard_reader = write_stockholm_vault_from_names(
+        &guard_path,
+        &["1TUP".to_owned(), "UniRef100_1TUP".to_owned()],
+    )?;
+    let guard_svc = VaultService::new(guard_reader).with_structure_vault(Arc::clone(&p3d_reader));
+    assert!(
+        guard_svc
+            .evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?
+            .is_empty()
+    );
+
+    assert_j6_point_and_search_parity(&p3d_reader)
+}
