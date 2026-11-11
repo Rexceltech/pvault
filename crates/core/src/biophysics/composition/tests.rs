@@ -1,0 +1,246 @@
+//! Module-boundary export parity and 5-bit packed vs. `&[Residue]` equivalence tests
+//! for `pvault_core::biophysics::composition`.
+
+use crate::biophysics::composition::{
+    AaComposition, COILED_COIL_28_THRESHOLD, COILED_COIL_WINDOW, CoiledCoilOligomerState,
+    ConstructTopologyMetrics, CoreAnchorKind, DEFAULT_TERMINAL_WINDOW_LEN, IsoelectricRiskTier,
+    KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS, LUPAS_MTIDK_LOG_ODDS_32, MAX_TERMINAL_WINDOW_LEN,
+    MIN_SIGNAL_PEPTIDE_SEQ_LEN, MIN_TERMINAL_WINDOW_LEN, PackedSubwindowSlice, ProtectedCoreAnchor,
+    SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10, SP_SCAN_WINDOW,
+    SolubleCoreCropDto, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind, TopologySpanDto,
+    TopologySpanKind, VON_HEIJNE_MINUS1_WEIGHTS_32, VON_HEIJNE_MINUS3_WEIGHTS_32,
+    compute_hydropathy_window_19_profile, compute_soluble_core_crop,
+    compute_soluble_core_crop_with_anchors, count_coiled_coils_28, count_coiled_coils_28_packed,
+    count_tm_helices_19, count_tm_helices_19_packed, eval_construct_topology_packed,
+    eval_construct_topology_residues, eval_terminal_biophysics_packed,
+    eval_terminal_biophysics_residues, eval_terminal_biophysics_subwindow, hydropathy_window_19_at,
+    inferred_len_bounds_for_mw, instability_index_packed_5bit, instability_index_residues,
+    longest_idr_seg20, longest_idr_seg20_packed, longest_idr_seg20_residues,
+    max_hydropathy_window_19, residue_charge_ph74, signal_peptide_cleavage_pos,
+    signal_peptide_cleavage_pos_packed,
+};
+use crate::packed::pack_residues_5bit;
+use crate::types::Residue;
+
+fn parse_seq(ascii: &str) -> Vec<Residue> {
+    ascii.bytes().filter_map(Residue::from_ascii).collect()
+}
+
+#[test]
+fn test_three_surface_reexport_parity() {
+    assert_eq!(
+        DEFAULT_TERMINAL_WINDOW_LEN,
+        crate::DEFAULT_TERMINAL_WINDOW_LEN
+    );
+    assert_eq!(
+        MIN_TERMINAL_WINDOW_LEN,
+        crate::biophysics::MIN_TERMINAL_WINDOW_LEN
+    );
+    assert_eq!(MAX_TERMINAL_WINDOW_LEN, crate::MAX_TERMINAL_WINDOW_LEN);
+    assert_eq!(
+        KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS,
+        crate::biophysics::KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS
+    );
+    assert_eq!(
+        MIN_SIGNAL_PEPTIDE_SEQ_LEN,
+        crate::MIN_SIGNAL_PEPTIDE_SEQ_LEN
+    );
+    assert_eq!(COILED_COIL_WINDOW, crate::COILED_COIL_WINDOW);
+    assert_eq!(COILED_COIL_28_THRESHOLD, crate::COILED_COIL_28_THRESHOLD);
+    assert_eq!(SEG_IDR_WINDOW, crate::SEG_IDR_WINDOW);
+    assert_eq!(
+        SEG20_LOW_COMPLEXITY_SUM_Q10,
+        crate::SEG20_LOW_COMPLEXITY_SUM_Q10
+    );
+    assert_eq!(SP_SCAN_WINDOW, 35);
+    assert_eq!(VON_HEIJNE_MINUS1_WEIGHTS_32[0], 32);
+    assert_eq!(VON_HEIJNE_MINUS3_WEIGHTS_32[0], 28);
+    assert_eq!(LUPAS_MTIDK_LOG_ODDS_32[9][3], 42);
+    assert_eq!(SEG20_ENTROPY_DELTA_Q10[1], 2048);
+
+    let seq = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+    let comp_a = AaComposition::from_residues(&seq);
+    let comp_b = crate::biophysics::AaComposition::from_residues(&seq);
+    let comp_c = crate::AaComposition::from_residues(&seq);
+    assert_eq!(comp_a, comp_b);
+    assert_eq!(comp_b, comp_c);
+
+    let q = residue_charge_ph74(Residue::K, true, false);
+    assert!((q - crate::residue_charge_ph74(Residue::K, true, false)).abs() < f32::EPSILON);
+
+    assert_eq!(core::mem::size_of::<Option<TerminusKind>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<TerminalMetricKind>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<TopologySpanKind>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<CoiledCoilOligomerState>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<IsoelectricRiskTier>>(), 1);
+    assert_eq!(core::mem::size_of::<Option<CoreAnchorKind>>(), 1);
+}
+
+#[test]
+fn test_packed_vs_residues_equivalence_across_tail_remainders() {
+    let template = parse_seq(concat!(
+        "MRMSVGLSLLLPLSGRTFLLLLSVVMAQS",
+        "AVRDWENQLEASMHSVLSDLHEAVPTVVG",
+        "RMKQLEDKVEELLSKNYHLENEVARLKKLVGER",
+        "GGGGSSSSGGGGSSSSGGGGSSSS",
+        "LLLLIIIILLLLIIIILLLLIXBZ"
+    ));
+
+    for len in [
+        0usize,
+        1,
+        2,
+        7,
+        8,
+        9,
+        18,
+        19,
+        20,
+        23,
+        24,
+        25,
+        27,
+        28,
+        34,
+        35,
+        36,
+        63,
+        64,
+        65,
+        127,
+        template.len(),
+    ] {
+        let sub = &template[..len.min(template.len())];
+        let packed = pack_residues_5bit(sub);
+        let len_u16 = u16::try_from(sub.len()).expect("test len fits in u16");
+
+        let comp_res = AaComposition::from_residues(sub);
+        let comp_pck =
+            AaComposition::from_packed_5bit(&packed, len_u16).expect("valid packed slice");
+        assert_eq!(comp_res, comp_pck, "AaComposition mismatch at len={len}");
+
+        let ii_res = instability_index_residues(sub);
+        let ii_pck = instability_index_packed_5bit(&packed, sub.len());
+        assert!(
+            (ii_res - ii_pck).abs() <= 1e-5,
+            "instability_index mismatch at len={len}: {ii_res} vs {ii_pck}"
+        );
+
+        assert_eq!(
+            signal_peptide_cleavage_pos(sub),
+            signal_peptide_cleavage_pos_packed(&packed, sub.len()),
+            "signal_peptide_cleavage_pos mismatch at len={len}"
+        );
+        assert_eq!(
+            count_tm_helices_19(sub),
+            count_tm_helices_19_packed(&packed, sub.len()),
+            "count_tm_helices_19 mismatch at len={len}"
+        );
+        assert_eq!(
+            count_coiled_coils_28(sub),
+            count_coiled_coils_28_packed(&packed, sub.len()),
+            "count_coiled_coils_28 mismatch at len={len}"
+        );
+        assert_eq!(
+            longest_idr_seg20(sub),
+            longest_idr_seg20_packed(&packed, sub.len()),
+            "longest_idr_seg20 mismatch at len={len}"
+        );
+        assert_eq!(longest_idr_seg20(sub), longest_idr_seg20_residues(sub));
+        assert_eq!(
+            eval_construct_topology_residues(sub),
+            eval_construct_topology_packed(&packed, sub.len()),
+            "eval_construct_topology mismatch at len={len}"
+        );
+
+        for win in [8u8, 19, 24, 32, 64] {
+            for term in [TerminusKind::NTerm, TerminusKind::CTerm] {
+                let m_res = eval_terminal_biophysics_residues(sub, term, win);
+                let m_pck = eval_terminal_biophysics_packed(&packed, sub.len(), term, win);
+                assert!(
+                    (m_res.gravy - m_pck.gravy).abs() <= 1e-6
+                        && (m_res.net_charge_ph7 - m_pck.net_charge_ph7).abs() <= 1e-5,
+                    "terminal biophysics mismatch at len={len}, win={win}, term={term:?}: {m_res:?} vs {m_pck:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_subwindow_unaligned_bit_shifts_and_truncated_inputs() {
+    let seq = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    let packed = pack_residues_5bit(&seq);
+
+    for start in 0..8 {
+        let slice_len = 31;
+        let sub_res = &seq[start..start + slice_len];
+        let sub_desc = PackedSubwindowSlice {
+            packed_seq: &packed,
+            chain_len: seq.len(),
+            start_0based: start,
+            slice_len,
+        };
+        for term in [TerminusKind::NTerm, TerminusKind::CTerm] {
+            for win in [13u8, 24] {
+                let expected = eval_terminal_biophysics_residues(sub_res, term, win);
+                let actual = eval_terminal_biophysics_subwindow(sub_desc, term, win);
+                assert!(
+                    (expected.metric_value(TerminalMetricKind::Gravy)
+                        - actual.metric_value(TerminalMetricKind::Gravy))
+                    .abs()
+                        <= 1e-6
+                );
+                assert!(
+                    (expected.metric_value(TerminalMetricKind::NetChargePh74)
+                        - actual.metric_value(TerminalMetricKind::NetChargePh74))
+                    .abs()
+                        <= 1e-5
+                );
+            }
+        }
+    }
+
+    // Truncated buffer & invalid lane 31 checks
+    assert!(AaComposition::from_packed_5bit(&packed[..2], 20).is_none());
+    assert!(AaComposition::from_packed_5bit_with_max_cys(&packed, 20, 0).is_none());
+    let invalid_lane = [0xFFu8; 5];
+    assert!(AaComposition::from_packed_5bit(&invalid_lane, 8).is_none());
+    assert_eq!(
+        eval_terminal_biophysics_packed(&packed[..2], 20, TerminusKind::NTerm, 24),
+        TerminalBiophysMetrics::default()
+    );
+    assert_eq!(instability_index_packed_5bit(&packed[..2], 20), 0.0);
+    assert_eq!(
+        eval_construct_topology_packed(&packed[..2], 40),
+        ConstructTopologyMetrics::default()
+    );
+}
+
+#[test]
+fn test_mw_bounds_hydropathy_profile_and_empty_soluble_crop() {
+    assert_eq!(inferred_len_bounds_for_mw(f32::NAN, 1000.0), (1, 0));
+    assert_eq!(inferred_len_bounds_for_mw(2000.0, 1000.0), (1, 0));
+    assert_eq!(inferred_len_bounds_for_mw(-500.0, -100.0), (1, 0));
+    let (_, inf_max) = inferred_len_bounds_for_mw(0.0, f32::INFINITY);
+    assert_eq!(inf_max, u16::MAX);
+
+    assert_eq!(max_hydropathy_window_19(&[]), 0.0);
+    assert_eq!(hydropathy_window_19_at(&[], 0), 0.0);
+    assert!(compute_hydropathy_window_19_profile(&[]).is_empty());
+
+    let empty_crop: SolubleCoreCropDto = compute_soluble_core_crop(&[]);
+    assert_eq!(empty_crop.recommended_start_pos, 0);
+    assert_eq!(empty_crop.recommended_end_pos, 0);
+    assert!(!empty_crop.crop_applied);
+    assert_eq!(empty_crop.isoelectric_risk, IsoelectricRiskTier::Safe);
+
+    // Inverted anchor endpoints normalize cleanly and clamp within 1..=seq_len
+    let inv_anchor = ProtectedCoreAnchor::metal_cluster(45, 20, 40);
+    assert_eq!(inv_anchor.start_pos, 14);
+    assert_eq!(inv_anchor.end_pos, 40);
+    let seq40 = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
+    let anchored = compute_soluble_core_crop_with_anchors(&seq40, &[inv_anchor]);
+    let spans: &[TopologySpanDto] = &anchored.topology_spans;
+    assert!(spans.is_empty());
+}

@@ -1,0 +1,879 @@
+//! Deterministic 1-click soluble folded-core cropping, structural metal/disulfide core anchors
+//! (`INV-WAVE4-CORE-ANCHOR-UNION-1`), and compartment-aware 3D surface/dipole exclusion masks.
+
+use super::super::Residue;
+use super::super::developability::{ConstructCompartmentIntent, mark_coiled_coil_heptad_core_mask};
+use super::aa_composition::AaComposition;
+use super::topology::signal_peptide_cleavage_pos;
+use super::topology_spans::{
+    CoiledCoilOligomerState, MatureChainIdrScanCtx, ResidueSpan1Based, TopologySpanDto,
+    TopologySpanKind, append_coiled_coil_topology_spans, append_idr_propensity_topology_spans,
+    append_polar_sticker_idr_topology_spans, append_seg_idr_topology_spans,
+    append_tm_topology_spans, trim_coiled_coil_terminal_pg_overhangs,
+};
+use serde::{Deserialize, Serialize};
+
+/// Closed 2-variant isoelectric precipitation risk classification around physiological/lysis buffer pH 7.4
+/// (`size_of::<Option<IsoelectricRiskTier>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IsoelectricRiskTier {
+    #[default]
+    Safe = 1,
+    CytosolicDeadZone = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<IsoelectricRiskTier>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<IsoelectricRiskTier>>() == 1);
+
+impl IsoelectricRiskTier {
+    /// Flags `CytosolicDeadZone` when `pi` falls inside `[6.90, 7.90]` ($\pm 0.5\text{ pH}$ units of pH 7.4).
+    #[inline]
+    #[must_use]
+    pub fn from_pi(pi: f32) -> Self {
+        if (6.90..=7.90).contains(&pi) {
+            Self::CytosolicDeadZone
+        } else {
+            Self::Safe
+        }
+    }
+}
+
+/// Deterministic 1-click soluble folded-core crop recommendation and construct topology span audit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SolubleCoreCropDto {
+    pub recommended_start_pos: u16,
+    pub recommended_end_pos: u16,
+    pub crop_applied: bool,
+    pub trimmed_n_term_residues: u16,
+    pub trimmed_c_term_residues: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_peptide_cleavage_pos: Option<u8>,
+    pub isoelectric_risk: IsoelectricRiskTier,
+    pub topology_spans: Vec<TopologySpanDto>,
+    pub rationale: Vec<String>,
+}
+
+impl SolubleCoreCropDto {
+    /// Returns the maximum length (in residues) among all `LowComplexityIdr` topology spans
+    /// (`SEG20` non-hydrophobic low-complexity $\cup$ `TOP-IDP25` intrinsic disorder propensity,
+    /// `INV-IDR-PROPENSITY-SEPARATION-1`).
+    #[inline]
+    #[must_use]
+    pub fn max_idr_span_len(&self) -> u16 {
+        self.topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+            .map(|s| s.end_pos.saturating_sub(s.start_pos).saturating_add(1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns [`Self::max_idr_span_len`] quantized to `u8` with saturation sentinel `255`
+    /// (`TOPOLOGY_IDR_SENTINEL`).
+    #[inline]
+    #[must_use]
+    pub fn max_idr_span_len_q(&self) -> u8 {
+        let len = self.max_idr_span_len();
+        u8::try_from(len).unwrap_or(crate::types::TOPOLOGY_IDR_SENTINEL)
+    }
+
+    /// Returns `true` if `recommended_start_pos..=recommended_end_pos` still overlaps any
+    /// `TransmembraneHelix` topology span (e.g. when a multi-pass membrane protein lacks a
+    /// contiguous $\ge 40\text{ aa}$ soluble domain, `INV-CROP-TM-PARTITION-1`).
+    #[inline]
+    #[must_use]
+    pub fn contains_transmembrane_helix(&self) -> bool {
+        self.recommended_start_pos > 0
+            && self.recommended_end_pos >= self.recommended_start_pos
+            && self.topology_spans.iter().any(|s| {
+                s.kind == TopologySpanKind::TransmembraneHelix
+                    && s.start_pos <= self.recommended_end_pos
+                    && s.end_pos >= self.recommended_start_pos
+            })
+    }
+
+    /// Returns `true` if the construct contains at least one `TransmembraneHelix` topology span.
+    #[inline]
+    #[must_use]
+    pub fn has_any_transmembrane_span(&self) -> bool {
+        self.topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+    }
+
+    /// Returns the 1-based closed `[start_pos, end_pos]` coordinates of the primary (highest-scoring,
+    /// earliest-start tie-broken) `TransmembraneHelix` span when present (`INV-DIAG-OFFENDING-SPAN-1`).
+    #[inline]
+    #[must_use]
+    pub fn primary_tm_span_1based(&self) -> Option<[u16; 2]> {
+        self.topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+            .max_by(|a, b| {
+                a.peak_score
+                    .total_cmp(&b.peak_score)
+                    .then_with(|| b.start_pos.cmp(&a.start_pos))
+            })
+            .map(|s| [s.start_pos, s.end_pos])
+    }
+
+    /// Returns the 1-based closed `[start_pos, end_pos]` coordinates of the longest `LowComplexityIdr`
+    /// span (earliest-start tie-broken) when present (`INV-DIAG-OFFENDING-SPAN-1`).
+    #[inline]
+    #[must_use]
+    pub fn longest_idr_span_1based(&self) -> Option<[u16; 2]> {
+        self.topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+            .max_by_key(|s| {
+                (
+                    s.end_pos.saturating_sub(s.start_pos),
+                    core::cmp::Reverse(s.start_pos),
+                )
+            })
+            .map(|s| [s.start_pos, s.end_pos])
+    }
+
+    /// Builds 0-based per-residue boolean exclusion masks (`len == seq_len`) for 3D surface
+    /// aggregation/thiol/PROSS/SERp (`surface_exclude_mask`, covering `SignalPeptide` and
+    /// `TransmembraneHelix`) and 3D Debye dipole integration (`dipole_exclude_mask`, additionally
+    /// covering cationic juxtamembrane stop-transfer flanks and $\ge 25\text{-aa}$ `LowComplexityIdr`
+    /// spans, `INV-3D-TOPOLOGY-SURFACE-MASK-1`).
+    #[must_use]
+    pub fn build_surface_and_dipole_exclusion_masks(
+        &self,
+        seq_len: usize,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let mut surface_mask = vec![false; seq_len];
+        let mut dipole_mask = vec![false; seq_len];
+        for span in &self.topology_spans {
+            let start_idx = usize::from(span.start_pos.saturating_sub(1)).min(seq_len);
+            let end_idx = usize::from(span.end_pos).min(seq_len);
+            if start_idx >= end_idx {
+                continue;
+            }
+            match span.kind {
+                TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix => {
+                    surface_mask[start_idx..end_idx].fill(true);
+                    let dipole_end = if span.kind == TopologySpanKind::TransmembraneHelix {
+                        end_idx.saturating_add(6).min(seq_len)
+                    } else {
+                        end_idx
+                    };
+                    dipole_mask[start_idx..dipole_end].fill(true);
+                }
+                TopologySpanKind::LowComplexityIdr => {
+                    if span
+                        .end_pos
+                        .saturating_sub(span.start_pos)
+                        .saturating_add(1)
+                        >= 25
+                    {
+                        dipole_mask[start_idx..end_idx].fill(true);
+                    }
+                }
+                TopologySpanKind::CoiledCoil => {}
+            }
+        }
+        (surface_mask, dipole_mask)
+    }
+
+    /// Builds compartment-aware 0-based `(topology_exclude_mask, dipole_exclude_mask)` (`len == seq_len`,
+    /// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
+    ///
+    /// Under soluble intents (`Cytosolic` or `Secreted`), whenever the construct contains $\ge 1$
+    /// `TransmembraneHelix` and [`SolubleCoreCropDto`] isolates a non-TM soluble core
+    /// (`crop_applied && !contains_transmembrane_helix()`), all positions outside
+    /// `recommended_start_pos..=recommended_end_pos` (such as excised post-TM cytosolic/lumenal tails)
+    /// are excluded in both masks.
+    #[must_use]
+    pub fn build_compartment_surface_and_dipole_masks(
+        &self,
+        seq_len: usize,
+        intent: ConstructCompartmentIntent,
+    ) -> (Vec<bool>, Vec<bool>) {
+        let (mut surface_mask, mut dipole_mask) =
+            self.build_surface_and_dipole_exclusion_masks(seq_len);
+        if intent != ConstructCompartmentIntent::Membrane
+            && self.has_any_transmembrane_span()
+            && self.crop_applied
+            && !self.contains_transmembrane_helix()
+        {
+            let core_start_idx =
+                usize::from(self.recommended_start_pos.saturating_sub(1)).min(seq_len);
+            let core_end_idx = usize::from(self.recommended_end_pos).min(seq_len);
+            surface_mask[..core_start_idx].fill(true);
+            dipole_mask[..core_start_idx].fill(true);
+            if core_end_idx < seq_len {
+                surface_mask[core_end_idx..seq_len].fill(true);
+                dipole_mask[core_end_idx..seq_len].fill(true);
+            }
+        }
+        (surface_mask, dipole_mask)
+    }
+
+    /// Marks hydrophobic `a` and `d` coiled-coil heptad core positions strictly within intervals
+    /// validated as [`TopologySpanKind::CoiledCoil`] by the canonical 28-aa Lupas `MTIDK` predictor
+    /// (`INV-OLIGOMER-MASK-CANONICAL-CC-AND-TM-EXEMPT-1`).
+    pub fn mark_canonical_coiled_coil_heptad_mask(&self, residues: &[Residue], mask: &mut [bool]) {
+        let cap = residues.len().min(mask.len());
+        for span in &self.topology_spans {
+            if span.kind != TopologySpanKind::CoiledCoil {
+                continue;
+            }
+            let start_idx = usize::from(span.start_pos.saturating_sub(1)).min(cap);
+            let end_idx = usize::from(span.end_pos).min(cap);
+            if end_idx > start_idx {
+                mark_coiled_coil_heptad_core_mask(
+                    &residues[start_idx..end_idx],
+                    &mut mask[start_idx..end_idx],
+                );
+            }
+        }
+    }
+
+    /// Returns `true` if 1-based position `pos_1based` falls within a `SignalPeptide` span or within
+    /// $\pm 5\text{ aa}$ of any `TransmembraneHelix` span under soluble intents (`Cytosolic` or `Secreted`,
+    /// `INV-OLIGOMER-MASK-CANONICAL-CC-AND-TM-EXEMPT-1`).
+    #[inline]
+    #[must_use]
+    pub fn is_soluble_tm_or_leader_exempt(
+        &self,
+        pos_1based: u16,
+        intent: ConstructCompartmentIntent,
+    ) -> bool {
+        if intent == ConstructCompartmentIntent::Membrane {
+            return false;
+        }
+        self.topology_spans.iter().any(|span| match span.kind {
+            TopologySpanKind::SignalPeptide => {
+                pos_1based >= span.start_pos && pos_1based <= span.end_pos
+            }
+            TopologySpanKind::TransmembraneHelix => {
+                pos_1based >= span.start_pos.saturating_sub(5)
+                    && pos_1based <= span.end_pos.saturating_add(5)
+            }
+            TopologySpanKind::CoiledCoil | TopologySpanKind::LowComplexityIdr => false,
+        })
+    }
+
+    /// Returns `true` if `crop_applied` excises at least one residue belonging to a canonical
+    /// [`TopologySpanKind::CoiledCoil`] span.
+    #[inline]
+    #[must_use]
+    pub fn has_excised_coiled_coil_span(&self, seq_len: usize) -> bool {
+        if !self.crop_applied || seq_len == 0 {
+            return false;
+        }
+        let end_1based = u16::try_from(seq_len).unwrap_or(u16::MAX);
+        self.topology_spans.iter().any(|span| {
+            span.kind == TopologySpanKind::CoiledCoil
+                && (span.start_pos < self.recommended_start_pos
+                    || (span.end_pos > self.recommended_end_pos && span.start_pos <= end_1based))
+        })
+    }
+}
+
+/// Closed classification of hard no-cut structural anchors during soluble folded-core cropping
+/// (`INV-WAVE4-CORE-ANCHOR-UNION-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CoreAnchorKind {
+    /// Canonical heptad coiled-coil oligomerization span (`[start_pos, end_pos]`).
+    CoiledCoil = 1,
+    /// Multi-knuckle structural metal-coordination cluster (`[max(1, s - 6), min(L, e + 6)]`).
+    MetalCluster = 2,
+    /// Verified 3D structural disulfide bridge (`[max(1, i - 2), min(L, j + 2)]`).
+    DisulfideBridge = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CoreAnchorKind>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CoreAnchorKind>>() == 1);
+
+/// 1-based inclusive `[start_pos, end_pos]` structural core anchor protected from terminal IDR cropping
+/// (`INV-WAVE4-CORE-ANCHOR-UNION-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ProtectedCoreAnchor {
+    pub start_pos: u16,
+    pub end_pos: u16,
+    pub kind: CoreAnchorKind,
+    core_start_pos: u16,
+    core_end_pos: u16,
+}
+
+impl ProtectedCoreAnchor {
+    #[inline]
+    const fn expanded(kind: CoreAnchorKind, a: u16, b: u16, cap_aa: u16, seq_len: u16) -> Self {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let core_s = if lo < 1 {
+            1
+        } else if lo > seq_len {
+            seq_len
+        } else {
+            lo
+        };
+        let core_e = if hi < 1 {
+            1
+        } else if hi > seq_len {
+            seq_len
+        } else {
+            hi
+        };
+        let s = core_s.saturating_sub(cap_aa);
+        let clamped_s = if s < 1 { 1 } else { s };
+        let e = core_e.saturating_add(cap_aa);
+        let clamped_e = if e > seq_len { seq_len } else { e };
+        Self {
+            start_pos: clamped_s,
+            end_pos: clamped_e,
+            kind,
+            core_start_pos: core_s,
+            core_end_pos: core_e,
+        }
+    }
+
+    /// Expands a multi-knuckle metal-chelation span `[start_pos, end_pos]` by a `±6 aa` structural cap.
+    #[inline]
+    #[must_use]
+    pub const fn metal_cluster(start_pos: u16, end_pos: u16, seq_len: u16) -> Self {
+        Self::expanded(CoreAnchorKind::MetalCluster, start_pos, end_pos, 6, seq_len)
+    }
+
+    /// Expands a 3D structural disulfide bridge `[res_i, res_j]` by a `±2 aa` structural cap.
+    #[inline]
+    #[must_use]
+    pub const fn disulfide_bridge(res_i: u16, res_j: u16, seq_len: u16) -> Self {
+        Self::expanded(CoreAnchorKind::DisulfideBridge, res_i, res_j, 2, seq_len)
+    }
+}
+
+fn collect_construct_topology_spans_and_anchors(
+    residues: &[Residue],
+    sp_end: u8,
+    seq_len_u16: u16,
+    explicit_anchors: &[ProtectedCoreAnchor],
+) -> (Vec<TopologySpanDto>, Vec<ProtectedCoreAnchor>) {
+    let mut spans = Vec::new();
+    let seq_len = usize::from(seq_len_u16);
+    if sp_end > 0 {
+        spans.push(TopologySpanDto {
+            kind: TopologySpanKind::SignalPeptide,
+            start_pos: 1,
+            end_pos: u16::from(sp_end),
+            peak_score: f32::from(sp_end),
+            oligomer_state: None,
+            heptad_stutters: None,
+        });
+    }
+    let mature_start = usize::from(sp_end).min(seq_len);
+    append_tm_topology_spans(residues, mature_start, seq_len_u16, &mut spans);
+    append_coiled_coil_topology_spans(residues, seq_len_u16, &mut spans);
+    trim_coiled_coil_terminal_pg_overhangs(residues, &mut spans);
+
+    let soluble_anchors =
+        filter_soluble_core_anchors(explicit_anchors, &spans, sp_end, seq_len_u16);
+    let metal_exclusions: Vec<ResidueSpan1Based> = soluble_anchors
+        .iter()
+        .filter(|a| a.kind == CoreAnchorKind::MetalCluster)
+        .map(|a| ResidueSpan1Based::new(a.start_pos, a.end_pos))
+        .collect();
+
+    let idr_ctx = MatureChainIdrScanCtx {
+        residues,
+        mature_start,
+        seq_len_u16,
+        metal_exclusions: &metal_exclusions,
+    };
+    append_seg_idr_topology_spans(&idr_ctx, &mut spans);
+    append_idr_propensity_topology_spans(&idr_ctx, &mut spans);
+    append_polar_sticker_idr_topology_spans(&idr_ctx, &mut spans);
+    spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
+    (spans, soluble_anchors)
+}
+
+#[inline]
+fn has_tm_in_range(topology_spans: &[TopologySpanDto], lo: u16, hi: u16) -> bool {
+    lo <= hi
+        && topology_spans.iter().any(|s| {
+            s.kind == TopologySpanKind::TransmembraneHelix && s.start_pos <= hi && s.end_pos >= lo
+        })
+}
+
+/// Cohesive mutable crop state machine encapsulating segment bounds, active crop bounds,
+/// and human-readable rationale during N/C-terminal overhang trimming and internal TM partitioning.
+struct CoreCropWindowState<'a> {
+    topology_spans: &'a [TopologySpanDto],
+    soluble_anchors: &'a [ProtectedCoreAnchor],
+    seg_bounds: ResidueSpan1Based,
+    crop_bounds: ResidueSpan1Based,
+    rationale: Vec<String>,
+}
+
+impl<'a> CoreCropWindowState<'a> {
+    const MIN_FOLDED_CORE_LEN: u16 = 30;
+    const TERMINAL_TRIM_REACH: u16 = 15;
+    const MIN_PARTITIONED_ECTODOMAIN_LEN: u16 = 40;
+
+    fn new(
+        topology_spans: &'a [TopologySpanDto],
+        soluble_anchors: &'a [ProtectedCoreAnchor],
+        initial_bounds: ResidueSpan1Based,
+    ) -> Self {
+        Self {
+            topology_spans,
+            soluble_anchors,
+            seg_bounds: initial_bounds,
+            crop_bounds: initial_bounds,
+            rationale: Vec::new(),
+        }
+    }
+
+    fn segment_protected_bounds(&self) -> Option<ResidueSpan1Based> {
+        let mut min_s = u16::MAX;
+        let mut max_e = 0u16;
+        for cc in self
+            .topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
+        {
+            if cc.start_pos >= self.seg_bounds.start_pos && cc.end_pos <= self.seg_bounds.end_pos {
+                min_s = min_s.min(cc.start_pos);
+                max_e = max_e.max(cc.end_pos);
+            }
+        }
+        for anchor in self.soluble_anchors {
+            if anchor.start_pos >= self.seg_bounds.start_pos
+                && anchor.end_pos <= self.seg_bounds.end_pos
+            {
+                min_s = min_s.min(anchor.start_pos);
+                max_e = max_e.max(anchor.end_pos);
+            }
+        }
+        (min_s <= max_e).then_some(ResidueSpan1Based::new(min_s, max_e))
+    }
+
+    fn preserve_core_anchor_boundaries(&mut self) {
+        let seg_min = self.seg_bounds.start_pos;
+        let seg_max = self.seg_bounds.end_pos;
+        for cc in self
+            .topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
+        {
+            if cc.start_pos < seg_min || cc.end_pos > seg_max {
+                continue;
+            }
+            if self.crop_bounds.start_pos > cc.start_pos
+                && self.crop_bounds.start_pos <= cc.end_pos
+                && !has_tm_in_range(
+                    self.topology_spans,
+                    cc.start_pos,
+                    self.crop_bounds.start_pos.saturating_sub(1),
+                )
+            {
+                self.crop_bounds.start_pos = cc.start_pos;
+            }
+            if self.crop_bounds.end_pos >= cc.start_pos
+                && self.crop_bounds.end_pos < cc.end_pos
+                && !has_tm_in_range(
+                    self.topology_spans,
+                    self.crop_bounds.end_pos.saturating_add(1),
+                    cc.end_pos,
+                )
+            {
+                self.crop_bounds.end_pos = cc.end_pos;
+            }
+            if cc.start_pos >= self.crop_bounds.start_pos && cc.end_pos <= self.crop_bounds.end_pos
+            {
+                let olig = cc
+                    .oligomer_state
+                    .unwrap_or(CoiledCoilOligomerState::ParallelDimer)
+                    .as_str();
+                let stutters = cc.heptad_stutters.unwrap_or(0);
+                if stutters > 0 {
+                    self.rationale.push(format!(
+                        "Retained intact coiled-coil heptad domain (aa {}..{}, {olig}, {stutters} heptad stutter shift(s))",
+                        cc.start_pos, cc.end_pos
+                    ));
+                } else {
+                    self.rationale.push(format!(
+                        "Retained intact coiled-coil heptad domain (aa {}..{}, {olig})",
+                        cc.start_pos, cc.end_pos
+                    ));
+                }
+            }
+        }
+
+        for anchor in self.soluble_anchors {
+            if anchor.start_pos < seg_min || anchor.end_pos > seg_max {
+                continue;
+            }
+            if self.crop_bounds.start_pos > anchor.start_pos
+                && !has_tm_in_range(
+                    self.topology_spans,
+                    anchor.start_pos,
+                    self.crop_bounds.start_pos.saturating_sub(1),
+                )
+            {
+                self.crop_bounds.start_pos = anchor.start_pos;
+            }
+            if self.crop_bounds.end_pos < anchor.end_pos
+                && !has_tm_in_range(
+                    self.topology_spans,
+                    self.crop_bounds.end_pos.saturating_add(1),
+                    anchor.end_pos,
+                )
+            {
+                self.crop_bounds.end_pos = anchor.end_pos;
+            }
+            if anchor.kind == CoreAnchorKind::MetalCluster
+                && anchor.start_pos >= self.crop_bounds.start_pos
+                && anchor.end_pos <= self.crop_bounds.end_pos
+            {
+                self.rationale.push(format!(
+                    "Retained intact structural metal-coordination core (aa {}..{})",
+                    anchor.start_pos, anchor.end_pos
+                ));
+            }
+        }
+    }
+
+    fn trim_n_terminal_overhangs(&mut self) {
+        let mut protected_bounds = self.segment_protected_bounds();
+        let mut n_reach = Self::TERMINAL_TRIM_REACH;
+        while let Some(span) = self.topology_spans.iter().find(|s| {
+            let trim_from = self.crop_bounds.start_pos.max(s.start_pos);
+            matches!(
+                s.kind,
+                TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
+            ) && s.start_pos <= self.crop_bounds.start_pos.saturating_add(n_reach)
+                && s.end_pos >= self.crop_bounds.start_pos
+                && (s.kind != TopologySpanKind::LowComplexityIdr
+                    || protected_bounds.is_none_or(|prot| trim_from < prot.start_pos))
+        }) {
+            let trim_from = self.crop_bounds.start_pos.max(span.start_pos);
+            let mut trim_end = span.end_pos;
+            if span.kind == TopologySpanKind::LowComplexityIdr
+                && let Some(prot) = protected_bounds
+            {
+                trim_end = trim_end.min(prot.start_pos.saturating_sub(1));
+            }
+            if trim_end < trim_from {
+                break;
+            }
+            let cand_start = trim_end.saturating_add(1);
+            if self
+                .crop_bounds
+                .end_pos
+                .saturating_sub(cand_start)
+                .saturating_add(1)
+                >= Self::MIN_FOLDED_CORE_LEN
+            {
+                let label = match span.kind {
+                    TopologySpanKind::LowComplexityIdr => "N-terminal low-complexity IDR tail",
+                    TopologySpanKind::TransmembraneHelix => "N-terminal transmembrane anchor",
+                    _ => "N-terminal segment",
+                };
+                self.rationale
+                    .push(format!("Trimmed {label} (aa {trim_from}..{trim_end})"));
+                self.crop_bounds.start_pos = cand_start;
+                n_reach = 0;
+                if span.kind == TopologySpanKind::TransmembraneHelix {
+                    self.seg_bounds.start_pos = cand_start;
+                    protected_bounds = self.segment_protected_bounds();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn trim_c_terminal_overhangs(&mut self) {
+        let mut protected_bounds = self.segment_protected_bounds();
+        let mut c_reach = Self::TERMINAL_TRIM_REACH;
+        while let Some(span) = self.topology_spans.iter().rev().find(|s| {
+            let trim_to = self.crop_bounds.end_pos.min(s.end_pos);
+            matches!(
+                s.kind,
+                TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
+            ) && s.end_pos.saturating_add(c_reach) >= self.crop_bounds.end_pos
+                && s.start_pos <= self.crop_bounds.end_pos
+                && s.start_pos > self.crop_bounds.start_pos
+                && (s.kind != TopologySpanKind::LowComplexityIdr
+                    || protected_bounds.is_none_or(|prot| trim_to > prot.end_pos))
+        }) {
+            let trim_to = self.crop_bounds.end_pos.min(span.end_pos);
+            let mut trim_start = span.start_pos;
+            if span.kind == TopologySpanKind::LowComplexityIdr
+                && let Some(prot) = protected_bounds
+            {
+                trim_start = trim_start.max(prot.end_pos.saturating_add(1));
+            }
+            if trim_start > trim_to || trim_start <= self.crop_bounds.start_pos {
+                break;
+            }
+            let cand_end = trim_start.saturating_sub(1);
+            if cand_end
+                .saturating_sub(self.crop_bounds.start_pos)
+                .saturating_add(1)
+                >= Self::MIN_FOLDED_CORE_LEN
+            {
+                let label = match span.kind {
+                    TopologySpanKind::LowComplexityIdr => "C-terminal low-complexity IDR tail",
+                    TopologySpanKind::TransmembraneHelix => "C-terminal transmembrane anchor",
+                    _ => "C-terminal segment",
+                };
+                self.rationale
+                    .push(format!("Trimmed {label} (aa {trim_start}..{trim_to})"));
+                self.crop_bounds.end_pos = cand_end;
+                c_reach = 0;
+                if span.kind == TopologySpanKind::TransmembraneHelix {
+                    self.seg_bounds.end_pos = cand_end;
+                    protected_bounds = self.segment_protected_bounds();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn apply_terminal_core_trims(&mut self) {
+        self.seg_bounds = self.crop_bounds;
+        self.trim_n_terminal_overhangs();
+        self.trim_c_terminal_overhangs();
+        self.preserve_core_anchor_boundaries();
+    }
+
+    /// When one or more internal `TransmembraneHelix` spans remain inside `self.crop_bounds`
+    /// after terminal trimming (e.g., Type-I single-pass receptors like `DAG1_HUMAN`), partitions
+    /// the range around internal TM spans, applies terminal IDR trimming to each non-TM segment,
+    /// and selects the longest contiguous soluble domain ($\ge 40\text{ aa}$, `INV-CROP-TM-PARTITION-1`).
+    fn partition_around_internal_tm_spans(&mut self, seq_len: u16) {
+        let internal_tms: Vec<&TopologySpanDto> = self
+            .topology_spans
+            .iter()
+            .filter(|s| {
+                s.kind == TopologySpanKind::TransmembraneHelix
+                    && s.start_pos <= self.crop_bounds.end_pos
+                    && s.end_pos >= self.crop_bounds.start_pos
+            })
+            .collect();
+        if internal_tms.is_empty() {
+            return;
+        }
+
+        let mut segments: Vec<ResidueSpan1Based> = Vec::new();
+        let mut cursor = self.crop_bounds.start_pos;
+        for tm in &internal_tms {
+            if tm.start_pos > cursor {
+                segments.push(ResidueSpan1Based::new(
+                    cursor,
+                    tm.start_pos.saturating_sub(1),
+                ));
+            }
+            cursor = tm.end_pos.saturating_add(1);
+        }
+        if cursor <= self.crop_bounds.end_pos {
+            segments.push(ResidueSpan1Based::new(cursor, self.crop_bounds.end_pos));
+        }
+
+        let mut best_seg: Option<(ResidueSpan1Based, Vec<String>)> = None;
+        for seg in segments {
+            if seg.len() < Self::MIN_PARTITIONED_ECTODOMAIN_LEN {
+                continue;
+            }
+            let mut sub_state = Self::new(self.topology_spans, self.soluble_anchors, seg);
+            sub_state.apply_terminal_core_trims();
+            let trimmed_len = sub_state.crop_bounds.len();
+            if trimmed_len >= Self::MIN_PARTITIONED_ECTODOMAIN_LEN
+                && best_seg
+                    .as_ref()
+                    .is_none_or(|(best_bounds, _)| trimmed_len > best_bounds.len())
+            {
+                best_seg = Some((sub_state.crop_bounds, sub_state.rationale));
+            }
+        }
+
+        if let Some((best_bounds, seg_rat)) = best_seg {
+            let first_tm = internal_tms[0];
+            self.rationale.push(format!(
+                "Partitioned around internal transmembrane helix (aa {}..{}) to isolate primary soluble core (aa {}..{})",
+                first_tm.start_pos, first_tm.end_pos, best_bounds.start_pos, best_bounds.end_pos
+            ));
+            self.rationale.extend(seg_rat);
+            self.crop_bounds = best_bounds;
+        } else {
+            self.crop_bounds = ResidueSpan1Based::new(1, seq_len);
+            self.rationale.clear();
+            self.rationale.push(
+                "Multi-pass or short transmembrane topology lacks a contiguous >= 40 aa soluble domain; use Membrane/Detergent intent"
+                    .to_owned(),
+            );
+        }
+    }
+}
+
+fn filter_soluble_core_anchors(
+    explicit_anchors: &[ProtectedCoreAnchor],
+    topology_spans: &[TopologySpanDto],
+    sp_end: u8,
+    seq_len: u16,
+) -> Vec<ProtectedCoreAnchor> {
+    let sp_end_u16 = u16::from(sp_end);
+    let mut active = Vec::with_capacity(explicit_anchors.len());
+    for anchor in explicit_anchors {
+        let core_s = anchor.core_start_pos.max(1).min(seq_len);
+        let core_e = anchor.core_end_pos.max(1).min(seq_len);
+        if core_s > core_e || (sp_end_u16 > 0 && core_s <= sp_end_u16) {
+            continue;
+        }
+        let mut comp_min = sp_end_u16.saturating_add(1).max(1);
+        let mut comp_max = seq_len;
+        let mut overlaps_tm = false;
+        for tm in topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        {
+            if core_s <= tm.end_pos && core_e >= tm.start_pos {
+                overlaps_tm = true;
+                break;
+            }
+            if tm.end_pos < core_s {
+                comp_min = comp_min.max(tm.end_pos.saturating_add(1));
+            } else if tm.start_pos > core_e {
+                comp_max = comp_max.min(tm.start_pos.saturating_sub(1));
+            }
+        }
+        if overlaps_tm || comp_min > comp_max {
+            continue;
+        }
+        let clamped_s = anchor.start_pos.max(comp_min).min(core_s);
+        let clamped_e = anchor.end_pos.min(comp_max).max(core_e);
+        active.push(ProtectedCoreAnchor {
+            start_pos: clamped_s,
+            end_pos: clamped_e,
+            kind: anchor.kind,
+            core_start_pos: core_s,
+            core_end_pos: core_e,
+        });
+    }
+    active.sort_by_key(|a| (a.start_pos, a.end_pos, a.kind as u8));
+    active.dedup_by_key(|a| (a.start_pos, a.end_pos, a.kind));
+    active
+}
+
+/// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
+/// topology span intervals, and pH 7.4 isoelectric dead-zone risk with explicit structural core anchors
+/// (`INV-WAVE4-CORE-ANCHOR-UNION-1`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "residues.len() is explicitly clamped to usize::from(u16::MAX)"
+)]
+pub fn compute_soluble_core_crop_with_anchors(
+    residues: &[Residue],
+    explicit_anchors: &[ProtectedCoreAnchor],
+) -> SolubleCoreCropDto {
+    let seq_len = residues.len().min(usize::from(u16::MAX)) as u16;
+    if seq_len == 0 {
+        return SolubleCoreCropDto {
+            recommended_start_pos: 0,
+            recommended_end_pos: 0,
+            crop_applied: false,
+            trimmed_n_term_residues: 0,
+            trimmed_c_term_residues: 0,
+            signal_peptide_cleavage_pos: None,
+            isoelectric_risk: IsoelectricRiskTier::Safe,
+            topology_spans: Vec::new(),
+            rationale: Vec::new(),
+        };
+    }
+
+    let comp = AaComposition::from_residues(residues);
+    let pi = comp.isoelectric_point();
+    let isoelectric_risk = IsoelectricRiskTier::from_pi(pi);
+    let sp_cleave = signal_peptide_cleavage_pos(residues);
+    let sp_end = sp_cleave.unwrap_or(0);
+    let sp_end_u16 = u16::from(sp_end);
+
+    let (topology_spans, soluble_anchors) =
+        collect_construct_topology_spans_and_anchors(residues, sp_end, seq_len, explicit_anchors);
+
+    let mut state = CoreCropWindowState::new(
+        &topology_spans,
+        &soluble_anchors,
+        ResidueSpan1Based::new(1, seq_len),
+    );
+
+    if sp_end > 0 {
+        let cand_start = sp_end_u16.saturating_add(1);
+        if seq_len.saturating_sub(cand_start).saturating_add(1)
+            >= CoreCropWindowState::MIN_FOLDED_CORE_LEN
+        {
+            state.crop_bounds.start_pos = cand_start;
+            state.rationale.push(format!(
+                "Trimmed N-terminal secretory signal peptide (aa 1..{sp_end})"
+            ));
+        }
+    }
+
+    state.apply_terminal_core_trims();
+    state.partition_around_internal_tm_spans(seq_len);
+
+    if isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
+        state.rationale.push(format!(
+            "Isoelectric point pI={pi:.2} falls inside cytosolic pH 7.4 dead-zone [6.90, 7.90]; consider solubility tag or buffer pH shift"
+        ));
+    }
+
+    let CoreCropWindowState {
+        crop_bounds,
+        rationale,
+        ..
+    } = state;
+    let start_pos = crop_bounds.start_pos;
+    let end_pos = crop_bounds.end_pos;
+    let trimmed_n = start_pos.saturating_sub(1);
+    let trimmed_c = seq_len.saturating_sub(end_pos);
+    let crop_applied = trimmed_n > 0 || trimmed_c > 0;
+
+    SolubleCoreCropDto {
+        recommended_start_pos: start_pos,
+        recommended_end_pos: end_pos,
+        crop_applied,
+        trimmed_n_term_residues: trimmed_n,
+        trimmed_c_term_residues: trimmed_c,
+        signal_peptide_cleavage_pos: sp_cleave,
+        isoelectric_risk,
+        topology_spans,
+        rationale,
+    }
+}
+
+/// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
+/// topology span intervals, and pH 7.4 isoelectric dead-zone risk for an unpacked `residues` slice.
+///
+/// Automatically extracts 1D curated multi-knuckle structural metal-chelation core anchors via
+/// [`crate::prosite::extract_curated_structural_metal_clusters`] (`INV-WAVE4-CORE-ANCHOR-UNION-1`),
+/// ensuring 100% parity across Rust CLI, REST, MCP, and `wasm32-unknown-unknown` (`workbench-wasm`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "residues.len() is explicitly clamped to usize::from(u16::MAX)"
+)]
+pub fn compute_soluble_core_crop(residues: &[Residue]) -> SolubleCoreCropDto {
+    let seq_len = residues.len().min(usize::from(u16::MAX)) as u16;
+    if seq_len == 0 {
+        return compute_soluble_core_crop_with_anchors(residues, &[]);
+    }
+    let anchors: Vec<ProtectedCoreAnchor> =
+        crate::prosite::extract_curated_structural_metal_clusters(residues)
+            .into_iter()
+            .map(|span| ProtectedCoreAnchor::metal_cluster(span.start_pos, span.end_pos, seq_len))
+            .collect();
+    compute_soluble_core_crop_with_anchors(residues, &anchors)
+}
