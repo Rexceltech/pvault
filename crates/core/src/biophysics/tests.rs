@@ -1,4 +1,7 @@
 use super::*;
+use crate::prosite::{
+    extract_curated_structural_metal_clusters, mark_catalytic_and_cofactor_conserved_residues,
+};
 use crate::types::ClusterBiophysZone;
 
 fn parse_seq(s: &str) -> Vec<Residue> {
@@ -1226,5 +1229,109 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
     assert!(
         !func_mask[39],
         "variable x(5,18) spacer residue must not be marked"
+    );
+}
+
+#[test]
+fn test_wave4_hx5h_c2h2_phd_and_35repeat_znf_knuckle_bounds() {
+    // 1. Canonical H-x(5)-H `@zinc_finger_c2h2` (`YKCPECGKSFSQSSNLQKHQRTGTH` = 25 aa, `H-Q-R-T-G-T-H` C-knuckle)
+    let c2h2_hx5h = parse_seq("AAAYKCPECGKSFSQSSNLQKHQRTGTHAAA");
+    let c2h2_spans = extract_curated_structural_metal_clusters(&c2h2_hx5h);
+    assert_eq!(
+        c2h2_spans.len(),
+        1,
+        "H-x(5)-H C2H2 finger must be extracted"
+    );
+    assert_eq!(c2h2_spans[0].n_knuckle_ligands.len(), 2);
+    assert_eq!(
+        c2h2_spans[0].c_knuckle_ligands.len(),
+        2,
+        "Both His in H-x(5)-H (`e - 6` and `e`) must be captured: {:?}",
+        c2h2_spans[0]
+    );
+
+    // 2. `@phd_zinc_finger` with maximal 15-aa C-half (`C-x(4)-C-x(5)-H-x(2)-C`: `[e - 14 ..= e]`)
+    let phd_max = parse_seq("AAACICDDEEAAGGKKWFCAAAACAAAAAHKACAAA");
+    let phd_spans = extract_curated_structural_metal_clusters(&phd_max);
+    let phd = phd_spans
+        .iter()
+        .find(|s| s.motif_id == "phd_zinc_finger")
+        .expect("expected phd_zinc_finger match");
+    assert_eq!(phd.n_knuckle_ligands.len(), 2);
+    assert_eq!(
+        phd.c_knuckle_ligands.len(),
+        4,
+        "All 4 C-half ligands across 15-aa C-x(4)-C-x(5)-H-x(2)-C must be captured: {phd:?}"
+    );
+
+    // 3. 35-repeat tandem C2H2 poly-ZnF (`> MAX_SPANS_PER_MATCHED_MOTIF = 32`): zero truncation!
+    let tandem_35_str = "TGEKPYKCPECGKSFSQSSNLQKHQRTHTG".repeat(35);
+    let tandem_35 = parse_seq(&tandem_35_str);
+    let tandem_spans = extract_curated_structural_metal_clusters(&tandem_35);
+    assert_eq!(
+        tandem_spans
+            .iter()
+            .filter(|s| s.motif_id == "zinc_finger_c2h2")
+            .count(),
+        35,
+        "All 35 tandem C2H2 repeats must be extracted without truncation at 32"
+    );
+    let mut tandem_mask = vec![false; tandem_35.len()];
+    mark_catalytic_and_cofactor_conserved_residues(&tandem_35, &mut tandem_mask);
+    let last_repeat_base = 34 * 30;
+    assert!(
+        tandem_mask[last_repeat_base + 7] && tandem_mask[last_repeat_base + 27],
+        "35th tandem C2H2 repeat ligands must be marked in active/cofactor conservation mask"
+    );
+}
+
+#[test]
+fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
+    // 1. Juxta-SignalPeptide N-terminal anchor (`sp_end = 27`, `Cys30..Cys49` MetalCluster whose `-6` cap = `24 <= 27`):
+    // Signal peptide `MRMSVGLSLLLPLSGRTFLLLLSVVMA` (`1..=27`, `sp_cleave == Some(27)`) followed by `Q28-S29`
+    // and a 37-aa polar loop (`30..=66`) anchored at `Cys30..Cys49` + folded core:
+    let juxta_sp_seq = parse_seq(concat!(
+        "MRMSVGLSLLLPLSGRTFLLLLSVVMAQS",
+        "CNNQQNNQQDDQQNNQQNNCNNQQNNQQDDQQNNQQ",
+        "AVRDWENQLEASMHSVLSDLHEAVPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVS"
+    ));
+    let unanchored_sp_crop = compute_soluble_core_crop(&juxta_sp_seq);
+    assert_eq!(unanchored_sp_crop.signal_peptide_cleavage_pos, Some(27));
+    assert!(
+        unanchored_sp_crop.recommended_start_pos > 60,
+        "Unanchored polar loop after SP should be cropped: {unanchored_sp_crop:?}"
+    );
+    let sp_len_u16 = u16::try_from(juxta_sp_seq.len()).unwrap();
+    let juxta_sp_crop = compute_soluble_core_crop_with_anchors(
+        &juxta_sp_seq,
+        &[ProtectedCoreAnchor::metal_cluster(30, 49, sp_len_u16)],
+    );
+    assert_eq!(juxta_sp_crop.signal_peptide_cleavage_pos, Some(27));
+    assert_eq!(
+        juxta_sp_crop.recommended_start_pos, 28,
+        "Mature Cys30-Cys49 anchor (raw -6 cap = 24 <= sp_end=27) must clamp to sp_end + 1 = 28, got {juxta_sp_crop:?}"
+    );
+
+    // 2. C-terminal TransmembraneHelix (`81..=101`) followed by a short 10-aa cytosolic tail (`102..=111`)
+    // containing a proximal `Cys104-Cys109` anchor: trimming the C-terminal TM helix MUST NOT snap back!
+    let c_tm_tail_seq = parse_seq(concat!(
+        "AVRDWENQLEASMHSVLSDLHEAVPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVSAAGKEALPSWLHWDSQSHTL",
+        "LLLLIIIILLLLIIIILLLLI",
+        "RKCAAACRKR"
+    ));
+    let c_tm_len = u16::try_from(c_tm_tail_seq.len()).unwrap();
+    let c_tm_crop = compute_soluble_core_crop_with_anchors(
+        &c_tm_tail_seq,
+        &[ProtectedCoreAnchor::disulfide_bridge(104, 109, c_tm_len)],
+    );
+    let tm_start = c_tm_crop
+        .topology_spans
+        .iter()
+        .find(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        .expect("expected C-terminal TM helix")
+        .start_pos;
+    assert!(
+        c_tm_crop.recommended_end_pos < tm_start,
+        "preserve_core_anchor_boundaries must NEVER snap end_pos across a trimmed C-terminal TM helix (tm_start={tm_start}, crop={c_tm_crop:?})"
     );
 }

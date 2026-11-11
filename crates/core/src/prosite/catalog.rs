@@ -840,21 +840,16 @@ pub fn extract_curated_structural_metal_clusters(
         {
             continue;
         }
-        for span in item
-            .compiled
-            .find_all_spans(residues)
-            .into_iter()
-            .take(MAX_SPANS_PER_MATCHED_MOTIF)
-        {
+        for span in item.compiled.find_all_spans(residues) {
             let s = span.start_pos.get();
             let e = span.end_pos.get();
             let span_len = e.saturating_sub(s).saturating_add(1);
             let (n_knuckle_ligands, c_knuckle_ligands) = if span_len >= 13 {
                 let n_end = s.saturating_add(5).min(e);
-                let c_start = if id == "phd_zinc_finger" {
-                    e.saturating_sub(12).max(n_end.saturating_add(1))
-                } else {
-                    e.saturating_sub(5).max(n_end.saturating_add(1))
+                let c_start = match id {
+                    "phd_zinc_finger" => e.saturating_sub(14).max(n_end.saturating_add(1)),
+                    "zinc_finger_c2h2" => e.saturating_sub(6).max(n_end.saturating_add(1)),
+                    _ => e.saturating_sub(5).max(n_end.saturating_add(1)),
                 };
                 (
                     collect_cys_his_in_1based_range(residues, s, n_end),
@@ -906,12 +901,7 @@ pub fn mark_catalytic_and_cofactor_conserved_residues(residues: &[Residue], mask
         {
             continue;
         }
-        for span in item
-            .compiled
-            .find_all_spans(residues)
-            .into_iter()
-            .take(MAX_SPANS_PER_MATCHED_MOTIF)
-        {
+        for span in item.compiled.find_all_spans(residues) {
             item.compiled.mark_constrained_match_positions(
                 residues,
                 span.start_pos.get(),

@@ -3513,6 +3513,8 @@ pub struct ProtectedCoreAnchor {
     pub start_pos: u16,
     pub end_pos: u16,
     pub kind: CoreAnchorKind,
+    core_start_pos: u16,
+    core_end_pos: u16,
 }
 
 impl ProtectedCoreAnchor {
@@ -3520,14 +3522,40 @@ impl ProtectedCoreAnchor {
     #[inline]
     #[must_use]
     pub const fn metal_cluster(start_pos: u16, end_pos: u16, seq_len: u16) -> Self {
-        let s = start_pos.saturating_sub(6);
+        let lo = if start_pos <= end_pos {
+            start_pos
+        } else {
+            end_pos
+        };
+        let hi = if start_pos <= end_pos {
+            end_pos
+        } else {
+            start_pos
+        };
+        let core_s = if lo < 1 {
+            1
+        } else if lo > seq_len {
+            seq_len
+        } else {
+            lo
+        };
+        let core_e = if hi < 1 {
+            1
+        } else if hi > seq_len {
+            seq_len
+        } else {
+            hi
+        };
+        let s = core_s.saturating_sub(6);
         let clamped_s = if s < 1 { 1 } else { s };
-        let e = end_pos.saturating_add(6);
+        let e = core_e.saturating_add(6);
         let clamped_e = if e > seq_len { seq_len } else { e };
         Self {
             start_pos: clamped_s,
             end_pos: clamped_e,
             kind: CoreAnchorKind::MetalCluster,
+            core_start_pos: core_s,
+            core_end_pos: core_e,
         }
     }
 
@@ -3537,25 +3565,42 @@ impl ProtectedCoreAnchor {
     pub const fn disulfide_bridge(res_i: u16, res_j: u16, seq_len: u16) -> Self {
         let lo = if res_i <= res_j { res_i } else { res_j };
         let hi = if res_i <= res_j { res_j } else { res_i };
-        let s = lo.saturating_sub(2);
+        let core_s = if lo < 1 {
+            1
+        } else if lo > seq_len {
+            seq_len
+        } else {
+            lo
+        };
+        let core_e = if hi < 1 {
+            1
+        } else if hi > seq_len {
+            seq_len
+        } else {
+            hi
+        };
+        let s = core_s.saturating_sub(2);
         let clamped_s = if s < 1 { 1 } else { s };
-        let e = hi.saturating_add(2);
+        let e = core_e.saturating_add(2);
         let clamped_e = if e > seq_len { seq_len } else { e };
         Self {
             start_pos: clamped_s,
             end_pos: clamped_e,
             kind: CoreAnchorKind::DisulfideBridge,
+            core_start_pos: core_s,
+            core_end_pos: core_e,
         }
     }
 }
 
-fn collect_construct_topology_spans(
+fn collect_construct_topology_spans_and_anchors(
     residues: &[Residue],
     sp_end: u8,
-    metal_idr_exclusions: &[(u16, u16)],
-) -> Vec<TopologySpanDto> {
+    seq_len_u16: u16,
+    explicit_anchors: &[ProtectedCoreAnchor],
+) -> (Vec<TopologySpanDto>, Vec<ProtectedCoreAnchor>) {
     let mut spans = Vec::new();
-    let seq_len = residues.len().min(usize::from(u16::MAX));
+    let seq_len = usize::from(seq_len_u16);
     if sp_end > 0 {
         spans.push(TopologySpanDto {
             kind: TopologySpanKind::SignalPeptide,
@@ -3570,29 +3615,38 @@ fn collect_construct_topology_spans(
     append_tm_topology_spans(residues, mature_start, seq_len, &mut spans);
     append_coiled_coil_topology_spans(residues, seq_len, &mut spans);
     trim_coiled_coil_terminal_pg_overhangs(residues, &mut spans);
+
+    let soluble_anchors =
+        filter_soluble_core_anchors(explicit_anchors, &spans, sp_end, seq_len_u16);
+    let metal_idr_exclusions: Vec<(u16, u16)> = soluble_anchors
+        .iter()
+        .filter(|a| a.kind == CoreAnchorKind::MetalCluster)
+        .map(|a| (a.start_pos, a.end_pos))
+        .collect();
+
     append_seg_idr_topology_spans(
         residues,
         mature_start,
         seq_len,
-        metal_idr_exclusions,
+        &metal_idr_exclusions,
         &mut spans,
     );
     append_idr_propensity_topology_spans(
         residues,
         mature_start,
         seq_len,
-        metal_idr_exclusions,
+        &metal_idr_exclusions,
         &mut spans,
     );
     append_polar_sticker_idr_topology_spans(
         residues,
         mature_start,
         seq_len,
-        metal_idr_exclusions,
+        &metal_idr_exclusions,
         &mut spans,
     );
     spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
-    spans
+    (spans, soluble_anchors)
 }
 
 fn segment_protected_bounds(
@@ -3621,15 +3675,23 @@ fn segment_protected_bounds(
     (min_s <= max_e).then_some((min_s, max_e))
 }
 
+#[inline]
+fn has_tm_in_range(topology_spans: &[TopologySpanDto], lo: u16, hi: u16) -> bool {
+    lo <= hi
+        && topology_spans.iter().any(|s| {
+            s.kind == TopologySpanKind::TransmembraneHelix && s.start_pos <= hi && s.end_pos >= lo
+        })
+}
+
 fn preserve_core_anchor_boundaries(
     topology_spans: &[TopologySpanDto],
     soluble_anchors: &[ProtectedCoreAnchor],
-    seg_min: u16,
-    seg_max: u16,
+    seg_bounds: (u16, u16),
     start_pos: &mut u16,
     end_pos: &mut u16,
     rationale: &mut Vec<String>,
 ) {
+    let (seg_min, seg_max) = seg_bounds;
     for cc in topology_spans
         .iter()
         .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
@@ -3637,10 +3699,16 @@ fn preserve_core_anchor_boundaries(
         if cc.start_pos < seg_min || cc.end_pos > seg_max {
             continue;
         }
-        if *start_pos > cc.start_pos && *start_pos <= cc.end_pos {
+        if *start_pos > cc.start_pos
+            && *start_pos <= cc.end_pos
+            && !has_tm_in_range(topology_spans, cc.start_pos, start_pos.saturating_sub(1))
+        {
             *start_pos = cc.start_pos;
         }
-        if *end_pos >= cc.start_pos && *end_pos < cc.end_pos {
+        if *end_pos >= cc.start_pos
+            && *end_pos < cc.end_pos
+            && !has_tm_in_range(topology_spans, end_pos.saturating_add(1), cc.end_pos)
+        {
             *end_pos = cc.end_pos;
         }
         if cc.start_pos >= *start_pos && cc.end_pos <= *end_pos {
@@ -3667,10 +3735,18 @@ fn preserve_core_anchor_boundaries(
         if anchor.start_pos < seg_min || anchor.end_pos > seg_max {
             continue;
         }
-        if *start_pos > anchor.start_pos {
+        if *start_pos > anchor.start_pos
+            && !has_tm_in_range(
+                topology_spans,
+                anchor.start_pos,
+                start_pos.saturating_sub(1),
+            )
+        {
             *start_pos = anchor.start_pos;
         }
-        if *end_pos < anchor.end_pos {
+        if *end_pos < anchor.end_pos
+            && !has_tm_in_range(topology_spans, end_pos.saturating_add(1), anchor.end_pos)
+        {
             *end_pos = anchor.end_pos;
         }
         if anchor.kind == CoreAnchorKind::MetalCluster
@@ -3685,33 +3761,30 @@ fn preserve_core_anchor_boundaries(
     }
 }
 
-fn apply_terminal_core_trims(
+fn trim_n_terminal_overhangs(
     topology_spans: &[TopologySpanDto],
     soluble_anchors: &[ProtectedCoreAnchor],
-    start_pos: &mut u16,
-    end_pos: &mut u16,
+    seg_bounds: &mut (u16, u16),
+    crop_bounds: &mut (u16, u16),
     rationale: &mut Vec<String>,
 ) {
     const MIN_FOLDED_CORE_LEN: u16 = 30;
     const TERMINAL_TRIM_REACH: u16 = 15;
 
-    let seg_min = *start_pos;
-    let seg_max = *end_pos;
-    let protected_bounds =
-        segment_protected_bounds(topology_spans, soluble_anchors, seg_min, seg_max);
-
+    let mut protected_bounds =
+        segment_protected_bounds(topology_spans, soluble_anchors, seg_bounds.0, seg_bounds.1);
     let mut n_reach = TERMINAL_TRIM_REACH;
     while let Some(span) = topology_spans.iter().find(|s| {
-        let trim_from = (*start_pos).max(s.start_pos);
+        let trim_from = crop_bounds.0.max(s.start_pos);
         matches!(
             s.kind,
             TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
-        ) && s.start_pos <= start_pos.saturating_add(n_reach)
-            && s.end_pos >= *start_pos
+        ) && s.start_pos <= crop_bounds.0.saturating_add(n_reach)
+            && s.end_pos >= crop_bounds.0
             && (s.kind != TopologySpanKind::LowComplexityIdr
                 || protected_bounds.is_none_or(|(min_s, _)| trim_from < min_s))
     }) {
-        let trim_from = (*start_pos).max(span.start_pos);
+        let trim_from = crop_bounds.0.max(span.start_pos);
         let mut trim_end = span.end_pos;
         if span.kind == TopologySpanKind::LowComplexityIdr
             && let Some((min_s, _)) = protected_bounds
@@ -3722,62 +3795,118 @@ fn apply_terminal_core_trims(
             break;
         }
         let cand_start = trim_end.saturating_add(1);
-        if end_pos.saturating_sub(cand_start).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
+        if crop_bounds.1.saturating_sub(cand_start).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
             let label = match span.kind {
                 TopologySpanKind::LowComplexityIdr => "N-terminal low-complexity IDR tail",
                 TopologySpanKind::TransmembraneHelix => "N-terminal transmembrane anchor",
                 _ => "N-terminal segment",
             };
             rationale.push(format!("Trimmed {label} (aa {trim_from}..{trim_end})"));
-            *start_pos = cand_start;
+            crop_bounds.0 = cand_start;
             n_reach = 0;
+            if span.kind == TopologySpanKind::TransmembraneHelix {
+                seg_bounds.0 = cand_start;
+                protected_bounds = segment_protected_bounds(
+                    topology_spans,
+                    soluble_anchors,
+                    seg_bounds.0,
+                    seg_bounds.1,
+                );
+            }
         } else {
             break;
         }
     }
+}
 
+fn trim_c_terminal_overhangs(
+    topology_spans: &[TopologySpanDto],
+    soluble_anchors: &[ProtectedCoreAnchor],
+    seg_bounds: &mut (u16, u16),
+    crop_bounds: &mut (u16, u16),
+    rationale: &mut Vec<String>,
+) {
+    const MIN_FOLDED_CORE_LEN: u16 = 30;
+    const TERMINAL_TRIM_REACH: u16 = 15;
+
+    let mut protected_bounds =
+        segment_protected_bounds(topology_spans, soluble_anchors, seg_bounds.0, seg_bounds.1);
     let mut c_reach = TERMINAL_TRIM_REACH;
     while let Some(span) = topology_spans.iter().rev().find(|s| {
-        let trim_to = (*end_pos).min(s.end_pos);
+        let trim_to = crop_bounds.1.min(s.end_pos);
         matches!(
             s.kind,
             TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
-        ) && s.end_pos.saturating_add(c_reach) >= *end_pos
-            && s.start_pos <= *end_pos
-            && s.start_pos > *start_pos
+        ) && s.end_pos.saturating_add(c_reach) >= crop_bounds.1
+            && s.start_pos <= crop_bounds.1
+            && s.start_pos > crop_bounds.0
             && (s.kind != TopologySpanKind::LowComplexityIdr
                 || protected_bounds.is_none_or(|(_, max_e)| trim_to > max_e))
     }) {
-        let trim_to = (*end_pos).min(span.end_pos);
+        let trim_to = crop_bounds.1.min(span.end_pos);
         let mut trim_start = span.start_pos;
         if span.kind == TopologySpanKind::LowComplexityIdr
             && let Some((_, max_e)) = protected_bounds
         {
             trim_start = trim_start.max(max_e.saturating_add(1));
         }
-        if trim_start > trim_to || trim_start <= *start_pos {
+        if trim_start > trim_to || trim_start <= crop_bounds.0 {
             break;
         }
         let cand_end = trim_start.saturating_sub(1);
-        if cand_end.saturating_sub(*start_pos).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
+        if cand_end.saturating_sub(crop_bounds.0).saturating_add(1) >= MIN_FOLDED_CORE_LEN {
             let label = match span.kind {
                 TopologySpanKind::LowComplexityIdr => "C-terminal low-complexity IDR tail",
                 TopologySpanKind::TransmembraneHelix => "C-terminal transmembrane anchor",
                 _ => "C-terminal segment",
             };
             rationale.push(format!("Trimmed {label} (aa {trim_start}..{trim_to})"));
-            *end_pos = cand_end;
+            crop_bounds.1 = cand_end;
             c_reach = 0;
+            if span.kind == TopologySpanKind::TransmembraneHelix {
+                seg_bounds.1 = cand_end;
+                protected_bounds = segment_protected_bounds(
+                    topology_spans,
+                    soluble_anchors,
+                    seg_bounds.0,
+                    seg_bounds.1,
+                );
+            }
         } else {
             break;
         }
     }
+}
 
+fn apply_terminal_core_trims(
+    topology_spans: &[TopologySpanDto],
+    soluble_anchors: &[ProtectedCoreAnchor],
+    start_pos: &mut u16,
+    end_pos: &mut u16,
+    rationale: &mut Vec<String>,
+) {
+    let mut seg_bounds = (*start_pos, *end_pos);
+    let mut crop_bounds = (*start_pos, *end_pos);
+    trim_n_terminal_overhangs(
+        topology_spans,
+        soluble_anchors,
+        &mut seg_bounds,
+        &mut crop_bounds,
+        rationale,
+    );
+    trim_c_terminal_overhangs(
+        topology_spans,
+        soluble_anchors,
+        &mut seg_bounds,
+        &mut crop_bounds,
+        rationale,
+    );
+    *start_pos = crop_bounds.0;
+    *end_pos = crop_bounds.1;
     preserve_core_anchor_boundaries(
         topology_spans,
         soluble_anchors,
-        seg_min,
-        seg_max,
+        seg_bounds,
         start_pos,
         end_pos,
         rationale,
@@ -3874,25 +4003,43 @@ fn filter_soluble_core_anchors(
     let sp_end_u16 = u16::from(sp_end);
     let mut active = Vec::with_capacity(explicit_anchors.len());
     for anchor in explicit_anchors {
-        let s = anchor.start_pos.max(1).min(seq_len);
-        let e = anchor.end_pos.max(1).min(seq_len);
-        if s > e || (sp_end_u16 > 0 && s <= sp_end_u16) {
+        let core_s = anchor.core_start_pos.max(1).min(seq_len);
+        let core_e = anchor.core_end_pos.max(1).min(seq_len);
+        if core_s > core_e || (sp_end_u16 > 0 && core_s <= sp_end_u16) {
             continue;
         }
-        let overlaps_tm = topology_spans.iter().any(|tm| {
-            tm.kind == TopologySpanKind::TransmembraneHelix && s <= tm.end_pos && e >= tm.start_pos
-        });
-        if overlaps_tm {
+        let mut comp_min = sp_end_u16.saturating_add(1).max(1);
+        let mut comp_max = seq_len;
+        let mut overlaps_tm = false;
+        for tm in topology_spans
+            .iter()
+            .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
+        {
+            if core_s <= tm.end_pos && core_e >= tm.start_pos {
+                overlaps_tm = true;
+                break;
+            }
+            if tm.end_pos < core_s {
+                comp_min = comp_min.max(tm.end_pos.saturating_add(1));
+            } else if tm.start_pos > core_e {
+                comp_max = comp_max.min(tm.start_pos.saturating_sub(1));
+            }
+        }
+        if overlaps_tm || comp_min > comp_max {
             continue;
         }
+        let clamped_s = anchor.start_pos.max(comp_min).min(core_s);
+        let clamped_e = anchor.end_pos.min(comp_max).max(core_e);
         active.push(ProtectedCoreAnchor {
-            start_pos: s,
-            end_pos: e,
+            start_pos: clamped_s,
+            end_pos: clamped_e,
             kind: anchor.kind,
+            core_start_pos: core_s,
+            core_end_pos: core_e,
         });
     }
     active.sort_by_key(|a| (a.start_pos, a.end_pos, a.kind as u8));
-    active.dedup();
+    active.dedup_by_key(|a| (a.start_pos, a.end_pos, a.kind));
     active
 }
 
@@ -3932,19 +4079,8 @@ pub fn compute_soluble_core_crop_with_anchors(
     let sp_end = sp_cleave.unwrap_or(0);
     let sp_end_u16 = u16::from(sp_end);
 
-    let metal_idr_exclusions: Vec<(u16, u16)> = explicit_anchors
-        .iter()
-        .filter(|a| a.kind == CoreAnchorKind::MetalCluster)
-        .filter_map(|a| {
-            let s = a.start_pos.max(1).min(seq_len);
-            let e = a.end_pos.max(1).min(seq_len);
-            (s <= e && (sp_end_u16 == 0 || s > sp_end_u16)).then_some((s, e))
-        })
-        .collect();
-
-    let topology_spans = collect_construct_topology_spans(residues, sp_end, &metal_idr_exclusions);
-    let soluble_anchors =
-        filter_soluble_core_anchors(explicit_anchors, &topology_spans, sp_end, seq_len);
+    let (topology_spans, soluble_anchors) =
+        collect_construct_topology_spans_and_anchors(residues, sp_end, seq_len, explicit_anchors);
 
     let mut start_pos: u16 = 1;
     let mut end_pos: u16 = seq_len;
