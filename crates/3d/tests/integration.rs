@@ -570,6 +570,35 @@ fn test_spatial_conservation_pooling_morans_i_and_hse_quadrants() {
     );
 }
 
+#[test]
+fn test_unannotated_quality_fallback_modes() {
+    use pvault_3d::ribbon::{
+        RibbonColorMode, UNANNOTATED_QUALITY_RGBA, resolve_residue_color_with_mode,
+    };
+    use pvault_core::types::SecondaryStructure;
+
+    // When column stats, 3Di states, target sequences, or lDDT are missing,
+    // Modes 0, 3, 5, 11, 12, 13, 14 must return UNANNOTATED_QUALITY_RGBA.
+    let modes = [
+        RibbonColorMode::ConservationEntropy,
+        RibbonColorMode::TargetSequenceMatch,
+        RibbonColorMode::StructuralState3Di,
+        RibbonColorMode::MutationalSensitivityDms,
+        RibbonColorMode::LocalSuperpositionLddt,
+        RibbonColorMode::ContactEntropy8A,
+        RibbonColorMode::HotspotQuadrantHse,
+    ];
+
+    for mode in modes {
+        let rgba =
+            resolve_residue_color_with_mode(0, 10, SecondaryStructure::Helix, mode, None, false);
+        assert_eq!(
+            rgba, UNANNOTATED_QUALITY_RGBA,
+            "Mode {mode:?} should emit UNANNOTATED_QUALITY_RGBA on missing data"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(500))]
 

@@ -617,20 +617,6 @@ impl PrecomputedChain3dColoring {
             .as_ref()
             .and_then(|spots| spots.get(r))
     }
-
-    #[inline]
-    #[must_use]
-    fn derived_lddt(&self, r: usize, ss: SecondaryStructure) -> Option<f32> {
-        let spot = self.hotspot(r)?;
-        let ss_bonus = match ss {
-            SecondaryStructure::Helix | SecondaryStructure::Sheet => 0.14,
-            SecondaryStructure::Turn => 0.06,
-            SecondaryStructure::Loop => 0.0,
-        };
-        let c8 = f32::from(spot.coord_8a);
-        let c10 = f32::from(spot.coord_10a);
-        Some((0.35 + c8 * 0.042 + c10 * 0.011 + ss_bonus).clamp(0.20, 0.99))
-    }
 }
 
 /// Shared styling context across all residues in a ribbon mesh.
@@ -667,9 +653,9 @@ impl ResolvedResidueStyle {
             .violated_cols
             .binary_search(&CentroidPos(centroid_col))
             .is_ok();
-        let (is_target_gap, is_target_sub) =
-            classify_target_column(ctx.centroid_seq, ctx.valid_target, r);
-        let flags = encode_vertex_flags(is_violated, is_target_gap, is_target_sub);
+        let target_class = classify_target_column(ctx.centroid_seq, ctx.valid_target, r);
+        let is_target_gap = target_class == TargetColumnClass::Gap;
+        let flags = encode_vertex_flags(is_violated, target_class);
         let active_res =
             resolve_active_residue(ctx.centroid_seq, ctx.valid_target, ctx.col_stats, r);
         let ribbon_color_rgba = resolve_residue_color_with_context(
@@ -681,7 +667,7 @@ impl ResolvedResidueStyle {
                 active_res,
                 centroid_seq: ctx.centroid_seq,
                 col_stats: ctx.col_stats,
-                flags: ResidueTargetFlags::from_bools(is_violated, is_target_gap, is_target_sub),
+                flags: ResidueTargetFlags::from_parts(is_violated, target_class),
                 precomputed_3d: ctx.precomputed_3d,
                 plddt_per_res: ctx.plddt_per_res,
                 b_factor_per_res: ctx.b_factor_per_res,
@@ -852,39 +838,53 @@ pub fn build_ribbon_mesh(spec: &RibbonMeshSpec<'_>) -> RibbonMesh {
     }
 }
 
+/// Classification of a residue against an aligned target sequence.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TargetColumnClass {
+    #[default]
+    Absent,
+    Match,
+    Substitution,
+    Gap,
+}
+
 #[inline]
 fn classify_target_column(
     centroid_seq: &[Residue],
     target_aligned_ascii: Option<&[u8]>,
     col_idx: usize,
-) -> (bool, bool) {
+) -> TargetColumnClass {
     let Some(target) = target_aligned_ascii else {
-        return (false, false);
+        return TargetColumnClass::Absent;
     };
     let Some(&tb) = target.get(col_idx) else {
-        return (false, false);
+        return TargetColumnClass::Absent;
     };
     if tb == b'-' {
-        return (true, false);
+        return TargetColumnClass::Gap;
     }
     let centroid_upper = centroid_seq
         .get(col_idx)
         .map_or(b'X', |r| r.to_ascii_upper());
     let target_upper = tb.to_ascii_uppercase();
-    (false, target_upper != centroid_upper)
+    if target_upper == centroid_upper {
+        TargetColumnClass::Match
+    } else {
+        TargetColumnClass::Substitution
+    }
 }
 
 #[inline]
-const fn encode_vertex_flags(is_violated: bool, is_target_gap: bool, is_target_sub: bool) -> u8 {
-    let mut f = 0u8;
-    if is_violated {
-        f |= VERTEX_FLAG_VIOLATED;
-    }
-    if is_target_gap {
-        f |= VERTEX_FLAG_TARGET_GAP;
-    }
-    if is_target_sub {
-        f |= VERTEX_FLAG_TARGET_SUB;
+const fn encode_vertex_flags(is_violated: bool, target_class: TargetColumnClass) -> u8 {
+    let mut f = if is_violated {
+        VERTEX_FLAG_VIOLATED
+    } else {
+        0u8
+    };
+    match target_class {
+        TargetColumnClass::Absent | TargetColumnClass::Match => {}
+        TargetColumnClass::Gap => f |= VERTEX_FLAG_TARGET_GAP,
+        TargetColumnClass::Substitution => f |= VERTEX_FLAG_TARGET_SUB,
     }
     f
 }
@@ -1136,21 +1136,25 @@ impl ResidueTargetFlags {
     const VIOLATED: u8 = 1 << 0;
     const TARGET_GAP: u8 = 1 << 1;
     const TARGET_SUB: u8 = 1 << 2;
+    const HAS_TARGET: u8 = 1 << 3;
 
     #[inline]
     #[must_use]
-    pub const fn from_bools(is_violated: bool, is_target_gap: bool, is_target_sub: bool) -> Self {
-        let mut bits = 0u8;
-        if is_violated {
-            bits |= Self::VIOLATED;
-        }
-        if is_target_gap {
-            bits |= Self::TARGET_GAP;
-        }
-        if is_target_sub {
-            bits |= Self::TARGET_SUB;
+    pub const fn from_parts(is_violated: bool, target_class: TargetColumnClass) -> Self {
+        let mut bits = if is_violated { Self::VIOLATED } else { 0 };
+        match target_class {
+            TargetColumnClass::Absent => {}
+            TargetColumnClass::Match => bits |= Self::HAS_TARGET,
+            TargetColumnClass::Substitution => bits |= Self::HAS_TARGET | Self::TARGET_SUB,
+            TargetColumnClass::Gap => bits |= Self::HAS_TARGET | Self::TARGET_GAP,
         }
         Self(bits)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn from_violated(is_violated: bool) -> Self {
+        Self::from_parts(is_violated, TargetColumnClass::Absent)
     }
 
     #[inline]
@@ -1169,6 +1173,12 @@ impl ResidueTargetFlags {
     #[must_use]
     pub const fn is_target_sub(self) -> bool {
         (self.0 & Self::TARGET_SUB) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_target(self) -> bool {
+        (self.0 & Self::HAS_TARGET) != 0
     }
 }
 
@@ -1200,7 +1210,7 @@ pub fn resolve_residue_color_with_mode(
         ss,
         mode,
         col_stats,
-        ResidueTargetFlags::from_bools(is_violated, false, false),
+        ResidueTargetFlags::from_violated(is_violated),
     )
 }
 
@@ -1245,6 +1255,9 @@ fn resolve_residue_color_with_context(
         return [1.0, 0.22, 0.18, 1.0];
     }
     if mode == RibbonColorMode::TargetSequenceMatch {
+        if !ctx.flags.has_target() {
+            return UNANNOTATED_QUALITY_RGBA;
+        }
         if ctx.flags.is_target_gap() {
             return [0.32, 0.38, 0.48, 1.0];
         }
@@ -1270,19 +1283,19 @@ fn resolve_residue_color_with_context(
             {
                 conservation_entropy_rgba(stat.shannon_entropy_bits, stat.occupancy)
             } else {
-                secondary_structure_rgba(ss)
+                UNANNOTATED_QUALITY_RGBA
             }
         }
         RibbonColorMode::SecondaryStructure => secondary_structure_rgba(ss),
         RibbonColorMode::RainbowNToC => rainbow_n_to_c_rgba(r, seq_len),
-        RibbonColorMode::TargetSequenceMatch => [0.12, 0.76, 0.70, 1.0],
+        RibbonColorMode::TargetSequenceMatch => UNANNOTATED_QUALITY_RGBA,
         RibbonColorMode::AiConfidencePlddt => resolve_plddt_color(r, ctx),
         RibbonColorMode::StructuralState3Di => {
-            let code = ctx
-                .precomputed_3d
-                .and_then(|p| p.state_3di_code(r))
-                .unwrap_or(res_idx);
-            state_3di_rgba(code)
+            if let Some(code) = ctx.precomputed_3d.and_then(|p| p.state_3di_code(r)) {
+                state_3di_rgba(code)
+            } else {
+                UNANNOTATED_QUALITY_RGBA
+            }
         }
         RibbonColorMode::HydrophobicityKd => hydrophobicity_kd_rgba(kd),
         RibbonColorMode::ShapelyAminoAcid => shapely_residue_rgba(active_res),
@@ -1313,11 +1326,11 @@ fn resolve_residue_color_with_context(
                 let delta_e_proxy = -((4.321_928 - h) * 1.4) * stat.occupancy.clamp(0.0, 1.0);
                 dms_sensitivity_rgba(delta_e_proxy)
             } else {
-                dms_sensitivity_rgba(0.0)
+                UNANNOTATED_QUALITY_RGBA
             }
         }
-        RibbonColorMode::LocalSuperpositionLddt => resolve_lddt_color(r, ss, ctx),
-        RibbonColorMode::ContactEntropy8A => resolve_contact_entropy_8a_color(r, ss, ctx),
+        RibbonColorMode::LocalSuperpositionLddt => resolve_lddt_color(r, ctx),
+        RibbonColorMode::ContactEntropy8A => resolve_contact_entropy_8a_color(r, ctx),
         RibbonColorMode::HotspotQuadrantHse => resolve_hotspot_quadrant_hse_color(r, kd, ctx),
     };
     if is_target_gap {
@@ -1352,27 +1365,15 @@ fn resolve_plddt_color(r: usize, ctx: &ResidueColorContext<'_>) -> [f32; 4] {
 }
 
 #[inline]
-fn resolve_lddt_color(r: usize, ss: SecondaryStructure, ctx: &ResidueColorContext<'_>) -> [f32; 4] {
+fn resolve_lddt_color(r: usize, ctx: &ResidueColorContext<'_>) -> [f32; 4] {
     if let Some(val) = ctx.lddt_per_res.and_then(|s| s.get(r)).copied() {
         return lddt_rgba(val);
     }
-    if let Some(val) = ctx.precomputed_3d.and_then(|p| p.derived_lddt(r, ss)) {
-        return lddt_rgba(val);
-    }
-    let fallback = match ss {
-        SecondaryStructure::Helix | SecondaryStructure::Sheet => 0.88,
-        SecondaryStructure::Turn => 0.74,
-        SecondaryStructure::Loop => 0.58,
-    };
-    lddt_rgba(fallback)
+    UNANNOTATED_QUALITY_RGBA
 }
 
 #[inline]
-fn resolve_contact_entropy_8a_color(
-    r: usize,
-    ss: SecondaryStructure,
-    ctx: &ResidueColorContext<'_>,
-) -> [f32; 4] {
+fn resolve_contact_entropy_8a_color(r: usize, ctx: &ResidueColorContext<'_>) -> [f32; 4] {
     if let Some(spot) = ctx.precomputed_3d.and_then(|p| p.hotspot(r)) {
         return contact_entropy_8a_rgba(spot.contact_entropy_8a);
     }
@@ -1381,7 +1382,7 @@ fn resolve_contact_entropy_8a_color(
     {
         contact_entropy_8a_rgba(stat.shannon_entropy_bits)
     } else {
-        secondary_structure_rgba(ss)
+        UNANNOTATED_QUALITY_RGBA
     }
 }
 
@@ -1407,7 +1408,7 @@ fn resolve_hotspot_quadrant_hse_color(
         let quad = HotspotQuadrant::classify(stat.shannon_entropy_bits, hse_proxy);
         hotspot_quadrant_rgba(quad)
     } else {
-        hotspot_quadrant_rgba(HotspotQuadrant::SurfaceMutable)
+        UNANNOTATED_QUALITY_RGBA
     }
 }
 
