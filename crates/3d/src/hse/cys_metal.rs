@@ -489,18 +489,35 @@ fn detect_metal_coordination_cliques(
 /// Fast $O(|C + H|)$ Stage-2 helper extracting 1-based `(holo_metal_spans, disulfide_bridge_spans)`
 /// on `atoms` without running full $O(N^2)$ hemisphere neighbor counts (`INV-WAVE4-CORE-ANCHOR-UNION-1`,
 /// `INV-WAVE4-SPINE-DAG-6`).
+#[inline]
 #[must_use]
 pub fn detect_3d_metal_and_disulfide_anchor_spans(
     atoms: &[BackboneResidueAtoms],
     seq: &[Residue],
     motif_metal_ligand_mask: Option<&[bool]>,
 ) -> (Vec<[u16; 2]>, Vec<[u16; 2]>) {
+    detect_3d_metal_and_disulfide_anchor_spans_masked(atoms, seq, motif_metal_ligand_mask, None)
+}
+
+/// Construct-crop-aware variant of [`detect_3d_metal_and_disulfide_anchor_spans`] that skips
+/// excised/unmapped template atoms where `topology_exclude_mask[i] == true`.
+#[must_use]
+pub fn detect_3d_metal_and_disulfide_anchor_spans_masked(
+    atoms: &[BackboneResidueAtoms],
+    seq: &[Residue],
+    motif_metal_ligand_mask: Option<&[bool]>,
+    topology_exclude_mask: Option<&[bool]>,
+) -> (Vec<[u16; 2]>, Vec<[u16; 2]>) {
     let len = atoms.len().min(seq.len());
     if len == 0 {
         return (Vec::new(), Vec::new());
     }
-    let cys_positions: Vec<usize> = (0..len).filter(|&i| seq[i] == Residue::C).collect();
-    if cys_positions.is_empty() && !seq[..len].contains(&Residue::H) {
+    let cys_positions: Vec<usize> = (0..len)
+        .filter(|&i| seq[i] == Residue::C && !is_mask_set(topology_exclude_mask, i))
+        .collect();
+    if cys_positions.is_empty()
+        && !(0..len).any(|i| seq[i] == Residue::H && !is_mask_set(topology_exclude_mask, i))
+    {
         return (Vec::new(), Vec::new());
     }
     let mut per_residue_state = vec![None; len];
@@ -509,13 +526,13 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans(
         atoms,
         None,
         seq,
-        None,
+        topology_exclude_mask,
         &mut per_residue_state,
         &mut holo_metal_spans,
     );
     if let Some(mask) = motif_metal_ligand_mask {
         for i in 0..len.min(mask.len()) {
-            if mask[i] && seq[i] == Residue::C {
+            if mask[i] && seq[i] == Residue::C && !is_mask_set(topology_exclude_mask, i) {
                 per_residue_state[i] = Some(CysRedoxState::MetalCoordinated);
             }
         }
@@ -755,14 +772,31 @@ pub(super) fn audit_3d_cysteines(
 /// - Sequence separation $\min(|k - i|, |k - (i+4)|) \ge 6$ (rejecting intra-helical $i \pm 3, i \pm 4$ salt bridges),
 /// - Steric non-clash $\min(d(C_{\beta,k}, C_{\beta,i}), d(C_{\beta,k}, C_{\beta,i+4})) \ge 3.20\text{ \AA}$, and
 /// - Tetrahedral coordination sphere $d(C_{\beta,k}, \mathbf{m}) \le 8.00\text{ \AA}$ around the `H_i..H_{i+4}` $C_\beta$ midpoint $\mathbf{m}$.
+#[inline]
 #[must_use]
 pub fn find_3d_third_metal_ligand_near_hx3h(
     atoms: &[BackboneResidueAtoms],
     residues: &[Residue],
     start_idx: usize,
 ) -> Option<usize> {
+    find_3d_third_metal_ligand_near_hx3h_masked(atoms, residues, start_idx, None)
+}
+
+/// Construct-crop-aware variant of [`find_3d_third_metal_ligand_near_hx3h`] that skips
+/// excised/unmapped template atoms where `topology_exclude_mask[k] == true`.
+#[must_use]
+pub fn find_3d_third_metal_ligand_near_hx3h_masked(
+    atoms: &[BackboneResidueAtoms],
+    residues: &[Residue],
+    start_idx: usize,
+    topology_exclude_mask: Option<&[bool]>,
+) -> Option<usize> {
     let n = atoms.len().min(residues.len());
-    if start_idx + 4 >= n || !is_alpha_helical_i_i4_segment(atoms, start_idx) {
+    if start_idx + 4 >= n
+        || is_mask_set(topology_exclude_mask, start_idx)
+        || is_mask_set(topology_exclude_mask, start_idx + 4)
+        || !is_alpha_helical_i_i4_segment(atoms, start_idx)
+    {
         return None;
     }
     let cb0 = resolve_residue_cb(&atoms[start_idx]);
@@ -774,7 +808,10 @@ pub fn find_3d_third_metal_ligand_near_hx3h(
     ];
     let mut best: Option<(usize, f32)> = None;
     for (k, &res) in residues.iter().take(n).enumerate() {
-        if k.abs_diff(start_idx) < 6 || k.abs_diff(start_idx + 4) < 6 {
+        if is_mask_set(topology_exclude_mask, k)
+            || k.abs_diff(start_idx) < 6
+            || k.abs_diff(start_idx + 4) < 6
+        {
             continue;
         }
         if !matches!(res, Residue::C | Residue::H | Residue::D | Residue::E) {

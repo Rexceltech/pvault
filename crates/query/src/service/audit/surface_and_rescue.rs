@@ -281,6 +281,18 @@ struct Hx3hCorroborationOut<'a> {
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
 
+fn unmapped_atom_exclude_mask(
+    proj: &AtomConstructProjection,
+    atom_len: usize,
+    construct_len: usize,
+) -> Option<Vec<bool>> {
+    (!proj.is_identity || construct_len < atom_len).then(|| {
+        (0..atom_len)
+            .map(|a| proj.atom_to_construct.get(a).copied().flatten().is_none())
+            .collect()
+    })
+}
+
 fn corroborate_3d_hx3h_metal_spans(
     construct_residues: &[Residue],
     seq_for_audit: &[Residue],
@@ -289,6 +301,7 @@ fn corroborate_3d_hx3h_metal_spans(
     seq_len_u16: u16,
     out: &mut Hx3hCorroborationOut<'_>,
 ) {
+    let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), construct_residues.len());
     for (q_h0, w) in construct_residues.windows(5).enumerate() {
         if w[0] != Residue::H || w[4] != Residue::H {
             continue;
@@ -302,12 +315,22 @@ fn corroborate_3d_hx3h_metal_spans(
         if a_h4 != a_h0 + 4 || a_h4 >= atoms0.len() {
             continue;
         }
-        if !pvault_3d::is_alpha_helical_i_i4_segment(atoms0, a_h0) {
+        let Some(a_third) = pvault_3d::find_3d_third_metal_ligand_near_hx3h_masked(
+            atoms0,
+            seq_for_audit,
+            a_h0,
+            unmapped_mask.as_deref(),
+        ) else {
             continue;
-        }
-        let Some(a_third) =
-            pvault_3d::find_3d_third_metal_ligand_near_hx3h(atoms0, seq_for_audit, a_h0)
-        else {
+        };
+        let (Ok(s_1b), Some(t_1b)) = (
+            u16::try_from(q_h0 + 1),
+            proj.atom_to_construct
+                .get(a_third)
+                .copied()
+                .flatten()
+                .and_then(|q| u16::try_from(q + 1).ok()),
+        ) else {
             continue;
         };
         for a in [a_h0, a_h4, a_third] {
@@ -315,24 +338,22 @@ fn corroborate_3d_hx3h_metal_spans(
                 *slot = true;
             }
         }
-        let Ok(s_1b) = u16::try_from(q_h0 + 1) else {
-            continue;
-        };
         let e_1b = s_1b.saturating_add(4);
         out.verified_3d_hx3h_spans.push([s_1b, e_1b]);
-        let third_1b = proj
-            .atom_to_construct
-            .get(a_third)
-            .copied()
-            .flatten()
-            .and_then(|q| u16::try_from(q + 1).ok());
-        let anchor_s = third_1b.map_or(s_1b, |t| s_1b.min(t));
-        let anchor_e = third_1b.map_or(e_1b, |t| e_1b.max(t));
-        out.anchors.push(ProtectedCoreAnchor::metal_cluster(
-            anchor_s,
-            anchor_e,
-            seq_len_u16,
-        ));
+        let anchor_s = s_1b.min(t_1b);
+        let anchor_e = e_1b.max(t_1b);
+        if anchor_e.saturating_sub(anchor_s) <= 25 {
+            out.anchors.push(ProtectedCoreAnchor::metal_cluster(
+                anchor_s,
+                anchor_e,
+                seq_len_u16,
+            ));
+        } else {
+            out.anchors
+                .push(ProtectedCoreAnchor::metal_cluster(s_1b, e_1b, seq_len_u16));
+            out.anchors
+                .push(ProtectedCoreAnchor::metal_cluster(t_1b, t_1b, seq_len_u16));
+        }
     }
 }
 
@@ -434,11 +455,14 @@ fn append_3d_holo_metal_and_disulfide_anchors(
     seq_len_u16: u16,
     anchors: &mut Vec<ProtectedCoreAnchor>,
 ) {
-    let (holo_metal_spans, disulfide_spans) = pvault_3d::detect_3d_metal_and_disulfide_anchor_spans(
-        atoms0,
-        seq_for_audit,
-        Some(motif_metal_ligand_mask),
-    );
+    let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), usize::from(seq_len_u16));
+    let (holo_metal_spans, disulfide_spans) =
+        pvault_3d::detect_3d_metal_and_disulfide_anchor_spans_masked(
+            atoms0,
+            seq_for_audit,
+            Some(motif_metal_ligand_mask),
+            unmapped_mask.as_deref(),
+        );
     let map_atom_1based = |a_pos: u16| -> Option<u16> {
         let q_idx = proj
             .atom_to_construct
@@ -449,11 +473,14 @@ fn append_3d_holo_metal_and_disulfide_anchors(
     };
     for [a_s, a_e] in holo_metal_spans {
         if let (Some(q_s), Some(q_e)) = (map_atom_1based(a_s), map_atom_1based(a_e)) {
-            anchors.push(ProtectedCoreAnchor::metal_cluster(
-                q_s.min(q_e),
-                q_s.max(q_e),
-                seq_len_u16,
-            ));
+            let lo = q_s.min(q_e);
+            let hi = q_s.max(q_e);
+            if hi.saturating_sub(lo) <= 25 {
+                anchors.push(ProtectedCoreAnchor::metal_cluster(lo, hi, seq_len_u16));
+            } else {
+                anchors.push(ProtectedCoreAnchor::metal_cluster(lo, lo, seq_len_u16));
+                anchors.push(ProtectedCoreAnchor::metal_cluster(hi, hi, seq_len_u16));
+            }
         }
     }
     for [a_i, a_j] in disulfide_spans {
@@ -995,6 +1022,27 @@ pub(super) struct CladeCysSurfaceRefinementCtx<'a> {
     pub(super) aligned_query_cols: Option<&'a [Option<CentroidPos>]>,
 }
 
+fn append_local_clade_cys_metal_anchors(
+    clade_cys_positions: &[u16],
+    seq_len_u16: u16,
+    anchors: &mut Vec<ProtectedCoreAnchor>,
+) {
+    let mut i = 0usize;
+    while i < clade_cys_positions.len() {
+        let first = clade_cys_positions[i];
+        let mut last = first;
+        i += 1;
+        while i < clade_cys_positions.len()
+            && clade_cys_positions[i].saturating_sub(first) <= 45
+            && clade_cys_positions[i].saturating_sub(last) <= 20
+        {
+            last = clade_cys_positions[i];
+            i += 1;
+        }
+        anchors.push(ProtectedCoreAnchor::metal_cluster(first, last, seq_len_u16));
+    }
+}
+
 pub(super) fn apply_clade_conserved_cys_refinement(
     ctx: &CladeCysSurfaceRefinementCtx<'_>,
     soluble_core_crop: &mut SolubleCoreCropDto,
@@ -1008,17 +1056,12 @@ pub(super) fn apply_clade_conserved_cys_refinement(
         ctx.aligned_query_cols,
         surf_ctx.surface_audit.as_ref(),
     );
-    let (Some(&first_c), Some(&last_c)) = (clade_cys_positions.first(), clade_cys_positions.last())
-    else {
+    if clade_cys_positions.is_empty() {
         return false;
-    };
+    }
     let seq_len_u16 = u16::try_from(ctx.construct_residues.len()).unwrap_or(u16::MAX);
     let mut anchors = ctx.spine_core.anchors.clone();
-    anchors.push(ProtectedCoreAnchor::metal_cluster(
-        first_c,
-        last_c,
-        seq_len_u16,
-    ));
+    append_local_clade_cys_metal_anchors(&clade_cys_positions, seq_len_u16, &mut anchors);
     let new_crop = if ctx.tm_refuted {
         pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
             ctx.construct_residues,

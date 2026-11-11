@@ -2385,3 +2385,110 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         "Multimer must demote ISOELECTRIC_3D_SHIFT_CRASH to Info: {multi_diags:?}"
     );
 }
+
+#[test]
+fn wave5_cropped_construct_hx3h_masks_excised_third_ligand_and_finds_retained() {
+    let tpl_str = b"MKVHAALHKQFNPWYRSTVGDEKLNAMTVEQRW";
+    let tpl_seq: Vec<Residue> = tpl_str
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let mut atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..tpl_seq.len())
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "test idx < 35")]
+            let fi = i as f32;
+            let theta = fi * (100.0_f32).to_radians();
+            let ca = [2.30 * theta.cos(), 2.30 * theta.sin(), 1.50 * fi];
+            let cb = [3.60 * theta.cos(), 3.60 * theta.sin(), 1.50 * fi];
+            pvault_3d::nerf::BackboneResidueAtoms {
+                n: [ca[0] - 0.5, ca[1], ca[2] - 0.5],
+                ca,
+                c: [ca[0] + 0.5, ca[1], ca[2] + 0.5],
+                o: [ca[0] + 0.9, ca[1], ca[2] + 0.9],
+                cb,
+            }
+        })
+        .collect();
+    let mid = [
+        f32::midpoint(atoms[3].cb[0], atoms[7].cb[0]),
+        f32::midpoint(atoms[3].cb[1], atoms[7].cb[1]),
+        f32::midpoint(atoms[3].cb[2], atoms[7].cb[2]),
+    ];
+    // Candidate 1: closer E22 (0-based 21, 4.2 A from H4..H8 midpoint)
+    atoms[21].ca = [mid[0] + 5.2, mid[1], mid[2]];
+    atoms[21].cb = [mid[0] + 4.2, mid[1], mid[2]];
+    // Candidate 2: slightly farther E30 (0-based 29, 5.4 A from H4..H8 midpoint)
+    atoms[29].ca = [mid[0], mid[1] + 6.4, mid[2]];
+    atoms[29].cb = [mid[0], mid[1] + 5.4, mid[2]];
+    let p3d = build_synthetic_precomputed_3d(&tpl_seq, atoms, None);
+
+    let full_spine =
+        super::surface_and_rescue::PrecomputedChainSpineCore::build(&tpl_seq, Some(&p3d));
+    assert_eq!(full_spine.verified_3d_hx3h_spans, vec![[4, 8]]);
+
+    // C-terminal crop (1..=16) excises both E22 and E30: broken 2-His dyad must NOT verify
+    let cropped = &tpl_seq[..16];
+    let cropped_spine =
+        super::surface_and_rescue::PrecomputedChainSpineCore::build(cropped, Some(&p3d));
+    assert!(
+        cropped_spine.verified_3d_hx3h_spans.is_empty(),
+        "Excised 3rd ligands must not corroborate cropped 2-His dyad"
+    );
+
+    // Internal deletion excising D21..K23 (indices 20..23) drops closer E22 while retaining E30
+    let mut del_loop = tpl_seq[..20].to_vec();
+    del_loop.extend_from_slice(&tpl_seq[23..]);
+    let del_spine =
+        super::surface_and_rescue::PrecomputedChainSpineCore::build(&del_loop, Some(&p3d));
+    assert_eq!(
+        del_spine.verified_3d_hx3h_spans,
+        vec![[4, 8]],
+        "Retained E30 must corroborate H4..H8 when closer E22 was excised"
+    );
+}
+
+#[test]
+fn wave5_distant_clade_cys_clusters_preserve_intervening_internal_idr_linker() {
+    let mut seq = Vec::with_capacity(132);
+    let n_dom = b"MKVLIFWCAACIVCYKQFNPWYRSTVGD";
+    let linker = b"GSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGS";
+    let c_dom = b"MKVLIFWCAACIVCYKQFNPWYRSTVGDEKLN";
+    for &b in n_dom.iter().chain(linker.iter()).chain(c_dom.iter()) {
+        seq.push(Residue::from_ascii(b).expect("aa"));
+    }
+    let spine = super::surface_and_rescue::PrecomputedChainSpineCore::build(&seq, None);
+    assert!(
+        spine.soluble_core_crop.max_idr_span_len_q() >= 50,
+        "Baseline 60-aa GS linker must register as LowComplexityIdr"
+    );
+    let mut crop = spine.soluble_core_crop.clone();
+    let mut surf_ctx = super::surface_and_rescue::Chain3dSurfaceAndContacts::default();
+    let clade = build_test_clade_cys_profile(&seq);
+    let aligned_cols: Vec<Option<CentroidPos>> = (0..seq.len())
+        .map(|i| Some(CentroidPos(u16::try_from(i).unwrap_or(0))))
+        .collect();
+    let refined = super::surface_and_rescue::apply_clade_conserved_cys_refinement(
+        &super::surface_and_rescue::CladeCysSurfaceRefinementCtx {
+            construct_residues: &seq,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            has_signal_peptide: false,
+            pre_resolved_3d: None,
+            spine_core: &spine,
+            quaternary_interface_mask: &[],
+            tm_refuted: false,
+            clade_profile: Some(&clade),
+            aligned_query_cols: Some(&aligned_cols),
+        },
+        &mut crop,
+        &mut surf_ctx,
+    );
+    assert!(refined, "Two conserved 3-Cys clusters must refine anchors");
+    assert!(
+        crop.recommended_start_pos <= 3 && crop.recommended_end_pos >= 113,
+        "Outer terminal bounds of both Cys clusters must remain protected: {crop:?}"
+    );
+    assert!(
+        crop.max_idr_span_len_q() >= 50,
+        "Local <=45aa MetalCluster anchors must NOT erase intervening 60-aa IDR linker: {crop:?}"
+    );
+}

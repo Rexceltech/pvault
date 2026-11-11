@@ -19,7 +19,8 @@ mod sap_electrostatics;
 mod tests;
 
 pub use self::cys_metal::{
-    detect_3d_metal_and_disulfide_anchor_spans, find_3d_third_metal_ligand_near_hx3h,
+    detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
+    find_3d_third_metal_ligand_near_hx3h, find_3d_third_metal_ligand_near_hx3h_masked,
     has_3d_third_metal_ligand_near_hx3h,
 };
 pub use self::dto::{
