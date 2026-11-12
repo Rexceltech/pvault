@@ -357,6 +357,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             intent: ConstructCompartmentIntent::Secreted,
             has_signal_peptide: false,
             tm_helices: 0,
+            target_core_bounds: [1, u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX)],
             topology_spans: &[],
             atoms0: Some(&sheet_atoms),
             states_3di: None,
@@ -388,6 +389,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
             intent: ConstructCompartmentIntent::Cytosolic,
             has_signal_peptide: bio.has_signal_peptide,
             tm_helices: bio.tm_helices,
+            target_core_bounds: [1, u16::try_from(dag1.len()).unwrap_or(u16::MAX)],
             topology_spans: &soluble_core_crop.topology_spans,
             atoms0: None,
             states_3di: None,
@@ -2490,5 +2492,114 @@ fn wave5_distant_clade_cys_clusters_preserve_intervening_internal_idr_linker() {
     assert!(
         crop.max_idr_span_len_q() >= 50,
         "Local <=45aa MetalCluster anchors must NOT erase intervening 60-aa IDR linker: {crop:?}"
+    );
+}
+
+#[test]
+fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabilities() {
+    let (_tmp, svc, _seqs) = build_polymorphic_audit_test_service();
+    let domain = "KTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+
+    // 1. Cropped cytosolic inserts starting with 'G' or destabilizing 'K' emit Info (Status::Pass)
+    for lead in ["G", "K"] {
+        let cropped_insert = format!(">cropped_{lead}\n{lead}{domain}");
+        let rep = svc
+            .audit_construct(&ConstructAuditQuery::new(&cropped_insert))
+            .expect("cropped insert audit");
+        assert_eq!(
+            rep.status,
+            ConstructPreFlightStatus::Pass,
+            "Cropped cytosolic insert ({lead}...) must Pass without Warning taint: {:?}",
+            rep.diagnostics
+        );
+        assert!(rep.diagnostics.iter().any(|d| {
+            d.code == "MISSING_INITIATOR_MET" && d.severity == ConstructDiagnosticSeverity::Info
+        }));
+    }
+
+    // 2. Retained 3xFLAG (contains DG) + Twin-Strep (contains GGGSGGGSGGS): zero false liabilities/linkers
+    let retained_tags = format!(
+        ">retained_3xflag_twinstrep\nMDYKDHDGDYKDHDIDYKDDDDKGGSM{domain}SAWSHPQFEKGGGSGGGSGGSAWSHPQFEK"
+    );
+    let rep_ret = svc
+        .audit_construct(&ConstructAuditQuery::new(&retained_tags))
+        .expect("retained tags audit");
+    let ch_ret = &rep_ret.chains[0];
+    assert_eq!(ch_ret.cleavage_profile.protease_site, None);
+    assert!(
+        ch_ret.chemical_liabilities.iter().all(|s| {
+            s.pos_1based >= ch_ret.cleavage_profile.target_core_start_1based
+                && s.pos_1based <= ch_ret.cleavage_profile.target_core_end_1based
+        }),
+        "3xFLAG DG (pos 8) must be excluded while preserving in-core DG (pos 68): {:?}",
+        ch_ret.chemical_liabilities
+    );
+    assert_eq!(ch_ret.chemical_liabilities.len(), 1);
+    assert!(
+        ch_ret.inter_domain_linkers.is_empty(),
+        "Twin-Strep GGGS spacer must be excluded from inter_domain_linkers: {:?}",
+        ch_ret.inter_domain_linkers
+    );
+    assert!(
+        rep_ret
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RETAINED_AFFINITY_TAG_DETECTED")
+    );
+
+    // 3. TEV P1' = Gln (ENLYFQ|Q) fires CLEAVABLE_TAG_DETECTED + NEO_NTERM_PYROGLUTAMATE Warning
+    let tev_pyro = format!(">his_tev_gln\nMHHHHHHSSGENLYFQQ{domain}");
+    let rep_pyro = svc
+        .audit_construct(&ConstructAuditQuery::new(&tev_pyro))
+        .expect("tev pyroglutamate audit");
+    assert!(
+        rep_pyro
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CLEAVABLE_TAG_DETECTED")
+    );
+    assert!(rep_pyro.diagnostics.iter().any(|d| {
+        d.code == "NEO_NTERM_PYROGLUTAMATE" && d.severity == ConstructDiagnosticSeverity::Warning
+    }));
+}
+
+#[test]
+fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misordered_warning() {
+    let (_tmp, svc, _seqs) = build_polymorphic_audit_test_service();
+    let domain = "KTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    // 1..=17 His6-TEV + 18..=33 secretory signal peptide + globular domain
+    let masked_sp_seq = format!(">his_tev_masked_sp\nMHHHHHHSSGENLYFQGMKTIIALSYIFCLVFADDE{domain}");
+
+    let rep_cyto = svc
+        .audit_construct(&ConstructAuditQuery::new(&masked_sp_seq))
+        .expect("masked SP cytosolic audit");
+    let sp_diag = rep_cyto
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
+        .expect("SIGNAL_PEPTIDE_IN_CYTOSOLIC must fire on masked SP");
+    assert_eq!(sp_diag.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(sp_diag.span_1based, Some([18, 33]));
+
+    let mut q_sec = ConstructAuditQuery::new(&masked_sp_seq);
+    q_sec.intent = ConstructCompartmentIntent::Secreted;
+    let rep_sec = svc
+        .audit_construct(&q_sec)
+        .expect("masked SP secreted audit");
+    assert!(
+        rep_sec.diagnostics.iter().any(|d| {
+            d.code == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.span_1based == Some([1, 33])
+        }),
+        "Upstream tag before SP under Secreted intent must emit MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE: {:?}",
+        rep_sec.diagnostics
+    );
+    assert!(
+        !rep_sec
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SIGNAL_PEPTIDE_DETECTED"),
+        "Misordered tag before SP must NOT emit Pass SIGNAL_PEPTIDE_DETECTED"
     );
 }

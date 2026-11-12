@@ -1245,6 +1245,11 @@ fn append_audit_chain_text(out: &mut String, ch: &serde_json::Value, multi_chain
             "  Single Construct Fitness: ΔE_total = {total:+.2} (ΔE_indep = {indep:+.2}, ΔE_epistatic = {epistatic:+.2}, muts = {muts}, effect = {effect})"
         );
     }
+    if let Some(cp) = ch.get("cleavage_profile")
+        && cp.is_object()
+    {
+        append_cleavage_profile_text(out, cp);
+    }
     let _ = writeln!(
         out,
         "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
@@ -1256,6 +1261,39 @@ fn append_audit_chain_text(out: &mut String, ch: &serde_json::Value, multi_chain
     );
     if let Some(rescue) = ch.get("construct_rescue") {
         append_construct_rescue_text(out, rescue);
+    }
+}
+
+fn append_cleavage_profile_text(out: &mut String, cp: &serde_json::Value) {
+    use std::fmt::Write as _;
+
+    let tags: Vec<&str> = cp["detected_tags"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let prot = cp["protease_site"].as_str();
+    if tags.is_empty() && prot.is_none() {
+        return;
+    }
+    let tag_str = if tags.is_empty() {
+        "none".to_owned()
+    } else {
+        tags.join(" + ")
+    };
+    let m_s = cp["mature_start_1based"].as_u64().unwrap_or(1);
+    let m_e = cp["mature_end_1based"].as_u64().unwrap_or(0);
+    let c_s = cp["target_core_start_1based"].as_u64().unwrap_or(m_s);
+    let c_e = cp["target_core_end_1based"].as_u64().unwrap_or(m_e);
+    if let Some(ps) = prot {
+        let _ = writeln!(
+            out,
+            "  Cleavage & Tags: tags=[{tag_str}] protease={ps} mature={m_s}..={m_e} target_core={c_s}..={c_e}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  Cleavage & Tags: tags=[{tag_str}] (retained, uncleaved; mature=1..={m_e}, target_core={c_s}..={c_e})"
+        );
     }
 }
 

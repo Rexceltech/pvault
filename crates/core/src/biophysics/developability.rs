@@ -1,7 +1,10 @@
 //! Wet-Lab Construct Cleavage, Isoelectric Buffer Crash, Coil-Gated Chemical Liability,
 //! and Terminal Cap Boundary Evaluators (`pvault_core::biophysics::developability`).
 
-use super::{AaComposition, NDegronAuditDto, evaluate_n_degron_audit, signal_peptide_cleavage_pos};
+use super::{
+    AaComposition, NDegronAuditDto, evaluate_n_degron_audit, scan_terminal_engineering_cassettes,
+    signal_peptide_cleavage_pos,
+};
 use crate::types::Residue;
 use serde::{Deserialize, Serialize};
 
@@ -181,8 +184,12 @@ pub struct CleavageMatureProfileDto {
     pub protease_site: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleavage_pos_1based: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub c_cleavage_pos_1based: Option<u16>,
     pub mature_start_1based: u16,
     pub mature_end_1based: u16,
+    pub target_core_start_1based: u16,
+    pub target_core_end_1based: u16,
     pub expressed_len: u16,
     pub expressed_mw_da: f32,
     pub expressed_pi: f32,
@@ -475,56 +482,6 @@ impl TerminalBoundaryCapAuditDto {
     }
 }
 
-const STREP_II_MOTIF: [Residue; 8] = [
-    Residue::W,
-    Residue::S,
-    Residue::H,
-    Residue::P,
-    Residue::Q,
-    Residue::F,
-    Residue::E,
-    Residue::K,
-];
-const FLAG_TAG_MOTIF: [Residue; 8] = [
-    Residue::D,
-    Residue::Y,
-    Residue::K,
-    Residue::D,
-    Residue::D,
-    Residue::D,
-    Residue::D,
-    Residue::K,
-];
-const MYC_TAG_MOTIF: [Residue; 10] = [
-    Residue::E,
-    Residue::Q,
-    Residue::K,
-    Residue::L,
-    Residue::I,
-    Residue::S,
-    Residue::E,
-    Residue::E,
-    Residue::D,
-    Residue::L,
-];
-const HA_TAG_MOTIF: [Residue; 9] = [
-    Residue::Y,
-    Residue::P,
-    Residue::Y,
-    Residue::D,
-    Residue::V,
-    Residue::P,
-    Residue::D,
-    Residue::Y,
-    Residue::A,
-];
-const AFFINITY_TAG_MOTIFS: [(&str, &[Residue]); 4] = [
-    ("Strep-tag II", &STREP_II_MOTIF),
-    ("FLAG", &FLAG_TAG_MOTIF),
-    ("Myc", &MYC_TAG_MOTIF),
-    ("HA", &HA_TAG_MOTIF),
-];
-
 #[inline]
 fn compute_molar_extinction_280(comp: &AaComposition, intent: ConstructCompartmentIntent) -> u32 {
     if intent == ConstructCompartmentIntent::Cytosolic {
@@ -539,141 +496,25 @@ fn round_2dp(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
 }
 
-#[inline]
-fn matches_motif(slice: &[Residue], pattern: &[Residue]) -> bool {
-    slice.len() >= pattern.len() && &slice[..pattern.len()] == pattern
+fn format_combined_protease_site(
+    n_prot: Option<&'static str>,
+    c_prot: Option<&'static str>,
+) -> Option<String> {
+    match (n_prot, c_prot) {
+        (Some(n), Some(c)) => Some(format!("{n} + C-term {c}")),
+        (Some(n), None) => Some(n.to_owned()),
+        (None, Some(c)) => Some(format!("C-term {c}")),
+        (None, None) => None,
+    }
 }
 
-fn find_subslice(haystack: &[Residue], needle: &[Residue]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn scan_terminal_affinity_tags(residues: &[Residue]) -> (Vec<String>, usize, usize) {
-    let len = residues.len();
-    let n_window = &residues[..len.min(36)];
-    let c_start = len.saturating_sub(36);
-    let c_window = &residues[c_start..];
-
-    let mut tags = Vec::new();
-    let mut n_trim = 0usize;
-    let mut c_trim = 0usize;
-
-    if let Some(h_pos) = n_window
-        .windows(6)
-        .position(|w| w.iter().all(|&r| r == Residue::H))
-        && h_pos <= 6
-    {
-        let mut h_end = h_pos + 6;
-        while h_end < n_window.len() && n_window[h_end] == Residue::H {
-            h_end += 1;
-        }
-        tags.push("N-term His-tag".to_owned());
-        n_trim = n_trim.max(h_end);
-    }
-    for (label, pat) in AFFINITY_TAG_MOTIFS {
-        if let Some(pos) = find_subslice(n_window, pat)
-            && pos <= 12
-        {
-            tags.push(format!("N-term {label}"));
-            n_trim = n_trim.max(pos + pat.len());
-        }
-    }
-
-    if let Some(h_pos) = c_window
-        .windows(6)
-        .rposition(|w| w.iter().all(|&r| r == Residue::H))
-    {
-        let mut h_end = h_pos + 6;
-        while h_end < c_window.len() && c_window[h_end] == Residue::H {
-            h_end += 1;
-        }
-        if c_window.len().saturating_sub(h_end) <= 4 {
-            tags.push("C-term His-tag".to_owned());
-            c_trim = c_trim.max(c_window.len() - h_pos);
-        }
-    }
-    for (label, pat) in AFFINITY_TAG_MOTIFS {
-        if let Some(pos) = find_subslice(c_window, pat)
-            && c_window.len().saturating_sub(pos + pat.len()) <= 6
-        {
-            tags.push(format!("C-term {label}"));
-            c_trim = c_trim.max(c_window.len() - pos);
-        }
-    }
-
-    (tags, n_trim, c_trim)
-}
-
-fn detect_n_terminal_protease_cleavage(residues: &[Residue]) -> Option<(&'static str, usize)> {
-    const TEV_CORE: [Residue; 6] = [
-        Residue::E,
-        Residue::N,
-        Residue::L,
-        Residue::Y,
-        Residue::F,
-        Residue::Q,
-    ];
-    const HRV3C_CORE: [Residue; 6] = [
-        Residue::L,
-        Residue::E,
-        Residue::V,
-        Residue::L,
-        Residue::F,
-        Residue::Q,
-    ];
-    const THROMBIN: [Residue; 6] = [
-        Residue::L,
-        Residue::V,
-        Residue::P,
-        Residue::R,
-        Residue::G,
-        Residue::S,
-    ];
-    const ENTEROKINASE: [Residue; 5] = [Residue::D, Residue::D, Residue::D, Residue::D, Residue::K];
-
-    let scan_end = residues.len().min(48);
-    let win = &residues[..scan_end];
-
-    for i in 0..win.len() {
-        if matches_motif(&win[i..], &TEV_CORE)
-            && win
-                .get(i + 6)
-                .is_some_and(|&r| matches!(r, Residue::G | Residue::S | Residue::A))
-        {
-            return Some(("TEV (ENLYFQ↓G/S)", i + 6));
-        }
-        if matches_motif(&win[i..], &HRV3C_CORE)
-            && win.get(i + 6) == Some(&Residue::G)
-            && win.get(i + 7) == Some(&Residue::P)
-        {
-            return Some(("HRV-3C (LEVLFQ↓GP)", i + 6));
-        }
-        if matches_motif(&win[i..], &THROMBIN) {
-            return Some(("Thrombin (LVPR↓GS)", i + 4));
-        }
-        if win.len() >= i + 4
-            && win[i] == Residue::I
-            && matches!(win[i + 1], Residue::E | Residue::D)
-            && win[i + 2] == Residue::G
-            && win[i + 3] == Residue::R
-        {
-            return Some(("Factor Xa (IEGR↓)", i + 4));
-        }
-        if matches_motif(&win[i..], &ENTEROKINASE) {
-            return Some(("Enterokinase (DDDDK↓)", i + 5));
-        }
-    }
-    None
-}
-
-/// Evaluates both the expressed (tagged/leader) construct and the post-cleavage mature protein (`MIN_MATURE_CORE_LEN = 12`).
+/// Evaluates the expressed construct (`1..=expressed_len`), the physically produced mature
+/// polypeptide (`mature_start_1based..=mature_end_1based`), and the tag-free biological target
+/// insert (`target_core_start_1based..=target_core_end_1based`, `MIN_MATURE_CORE_LEN = 12`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Sequence indices and lengths are clamped to <= u16::MAX"
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
 )]
 pub fn evaluate_cleavage_and_mature_profile(
     residues: &[Residue],
@@ -688,73 +529,75 @@ pub fn evaluate_cleavage_and_mature_profile(
         };
     }
 
-    let (mut detected_tags, tag_n_trim, tag_c_trim) = scan_terminal_affinity_tags(residues);
-    let mut mature_start = 0usize;
-    let mut mature_end = seq_len;
-    let mut protease_site = None;
-    let mut cleavage_pos_1based = None;
+    let slice = &residues[..seq_len];
+    let outer_sp = signal_peptide_cleavage_pos(slice);
+    let cassette = scan_terminal_engineering_cassettes(slice, outer_sp);
+    let mut detected_tags = cassette.detected_tags;
 
-    if let Some((prot_name, cut_idx)) = detect_n_terminal_protease_cleavage(residues) {
-        if seq_len.saturating_sub(cut_idx) >= MIN_MATURE_CORE_LEN {
-            protease_site = Some(prot_name.to_owned());
-            cleavage_pos_1based = Some(cut_idx as u16);
-            mature_start = cut_idx;
-        }
-    } else if tag_n_trim > 0 && seq_len.saturating_sub(tag_n_trim) >= MIN_MATURE_CORE_LEN {
-        // Strip leading linker (G/S) immediately following N-terminal affinity tag
-        let mut cursor = tag_n_trim;
-        while cursor < tag_n_trim + 6
-            && cursor < seq_len
-            && matches!(residues[cursor], Residue::G | Residue::S)
-        {
-            cursor += 1;
-        }
-        if seq_len.saturating_sub(cursor) >= MIN_MATURE_CORE_LEN {
-            mature_start = cursor;
-            cleavage_pos_1based = Some(cursor as u16);
-        }
-    } else if let Some(sp_end) = signal_peptide_cleavage_pos(residues)
-        && matches!(
+    let secreted_sp = outer_sp.filter(|&sp| {
+        matches!(
             intent,
             ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-        )
-        && seq_len.saturating_sub(usize::from(sp_end)) >= MIN_MATURE_CORE_LEN
+        ) && seq_len.saturating_sub(usize::from(sp)) >= MIN_MATURE_CORE_LEN
+    });
+    if let Some(sp_end) = secreted_sp {
+        detected_tags.insert(0, format!("Signal peptide (1..{sp_end})"));
+    }
+
+    let (mature_start, cleavage_pos_1based, n_prot_label) = match (cassette.n_protease, secreted_sp)
     {
-        detected_tags.push(format!("Signal peptide (1..{sp_end})"));
-        protease_site = Some("Signal peptidase I".to_owned());
-        cleavage_pos_1based = Some(u16::from(sp_end));
-        mature_start = usize::from(sp_end);
+        (Some(np), sp_opt) if sp_opt.is_none_or(|sp| np.scissile_cut >= usize::from(sp)) => (
+            np.scissile_cut,
+            Some(np.scissile_cut as u16),
+            Some(np.label),
+        ),
+        (_, Some(sp_end)) => (
+            usize::from(sp_end),
+            Some(u16::from(sp_end)),
+            Some("Signal peptidase I"),
+        ),
+        _ => (0usize, None, None),
+    };
+
+    let (mature_end, c_cleavage_pos_1based, c_prot_label) = if let Some(cp) = cassette.c_protease
+        && cp.scissile_cut >= mature_start + MIN_MATURE_CORE_LEN
+        && cp.scissile_cut < seq_len
+    {
+        (
+            cp.scissile_cut,
+            Some(cp.scissile_cut as u16),
+            Some(cp.label),
+        )
+    } else {
+        (seq_len, None, None)
+    };
+
+    let protease_site = format_combined_protease_site(n_prot_label, c_prot_label);
+
+    let mut core_s0 = cassette.n_synthetic_end.max(mature_start);
+    let mut core_e0 = cassette.c_synthetic_start.min(mature_end);
+    let min_core = MIN_MATURE_CORE_LEN.min(mature_end.saturating_sub(mature_start));
+    if core_e0.saturating_sub(core_s0) < min_core {
+        core_s0 = mature_start;
+        core_e0 = mature_end;
     }
 
-    if tag_c_trim > 0 {
-        let mut cand_end = seq_len.saturating_sub(tag_c_trim);
-        while cand_end > mature_start + MIN_MATURE_CORE_LEN
-            && cand_end + 6 >= seq_len.saturating_sub(tag_c_trim)
-            && matches!(
-                residues[cand_end - 1],
-                Residue::G | Residue::S | Residue::L | Residue::E
-            )
-        {
-            cand_end -= 1;
-        }
-        if cand_end.saturating_sub(mature_start) >= MIN_MATURE_CORE_LEN {
-            mature_end = cand_end;
-        }
-    }
-
-    let expressed_comp = AaComposition::from_residues(&residues[..seq_len]);
-    let mature_slice = &residues[mature_start..mature_end];
+    let expressed_comp = AaComposition::from_residues(slice);
+    let mature_slice = &slice[mature_start..mature_end];
     let mature_comp = AaComposition::from_residues(mature_slice);
     let neo_n = mature_slice.first().map_or('-', |r| r.to_char());
-    let was_cleaved = mature_start > 0;
-    let nt_pyroglutamate_risk = was_cleaved && matches!(neo_n, 'Q' | 'E');
+    let was_n_cleaved = cleavage_pos_1based.is_some();
+    let nt_pyroglutamate_risk = was_n_cleaved && matches!(neo_n, 'Q' | 'E');
 
     CleavageMatureProfileDto {
         detected_tags,
         protease_site,
         cleavage_pos_1based,
+        c_cleavage_pos_1based,
         mature_start_1based: (mature_start + 1) as u16,
         mature_end_1based: mature_end as u16,
+        target_core_start_1based: (core_s0 + 1) as u16,
+        target_core_end_1based: core_e0 as u16,
         expressed_len: seq_len as u16,
         expressed_mw_da: round_2dp(expressed_comp.molecular_weight_da()),
         expressed_pi: round_2dp(expressed_comp.isoelectric_point()),
@@ -1479,9 +1322,9 @@ pub fn audit_inter_domain_linkers(
     while idx + 5 <= n.saturating_sub(4) {
         let mut matched: Option<(&str, usize)> = None;
         for (cls, motif) in SYNTHETIC_LINKER_MOTIFS {
-            if matches_motif(&residues[idx..], motif) {
+            if residues[idx..].starts_with(motif) {
                 let mut end_idx = idx + motif.len();
-                while end_idx + motif.len() <= n && matches_motif(&residues[end_idx..], motif) {
+                while end_idx + motif.len() <= n && residues[end_idx..].starts_with(motif) {
                     end_idx += motif.len();
                 }
                 matched = Some((cls, end_idx));
@@ -1734,6 +1577,75 @@ pub fn evaluate_terminal_boundary_caps(
     }
 }
 
+/// Evaluates N/C-terminal secondary-structure cap and hydrophobic overhang defects on the isolated
+/// biological `target_core` slice when synthetic terminal tags or cleavage cassettes are present,
+/// translating defective terminal coordinates back to 1-based full-construct space while preserving
+/// undamaged opposite-terminus tags (`1` or `seq_len`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
+)]
+pub fn evaluate_target_core_boundary_caps(
+    residues: &[Residue],
+    cleavage: &CleavageMatureProfileDto,
+) -> TerminalBoundaryCapAuditDto {
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    if seq_len == 0 {
+        return TerminalBoundaryCapAuditDto::default();
+    }
+    let full_end_1based = seq_len as u16;
+    if cleavage.detected_tags.is_empty() && cleavage.protease_site.is_none() {
+        return evaluate_terminal_boundary_caps(residues, 1, full_end_1based);
+    }
+
+    let core_s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1)).min(seq_len);
+    let core_e0 = usize::from(cleavage.target_core_end_1based)
+        .min(seq_len)
+        .max(core_s0);
+    let core_slice = &residues[core_s0..core_e0];
+    if core_slice.len() < MIN_MATURE_CORE_LEN {
+        return evaluate_terminal_boundary_caps(residues, 1, full_end_1based);
+    }
+
+    let core_len_u16 = core_slice.len() as u16;
+    let mut cap = evaluate_terminal_boundary_caps(core_slice, 1, core_len_u16);
+    let n_def = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::NTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    let c_def = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::CTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    let offset_u16 = core_s0 as u16;
+    let eval_s_full = if n_def { offset_u16 + 1 } else { 1 };
+    let snapped_s_full = if n_def {
+        offset_u16 + cap.snapped_start_1based
+    } else {
+        1
+    };
+    let eval_e_full = if c_def {
+        offset_u16 + core_len_u16
+    } else {
+        full_end_1based
+    };
+    let snapped_e_full = if c_def {
+        offset_u16 + cap.snapped_end_1based
+    } else {
+        full_end_1based
+    };
+    cap.eval_start_1based = eval_s_full;
+    cap.eval_end_1based = eval_e_full;
+    if cap.has_cap_defect() {
+        cap.retarget_snap_bounds(snapped_s_full, snapped_e_full);
+    } else {
+        cap.snapped_start_1based = snapped_s_full;
+        cap.snapped_end_1based = snapped_e_full;
+    }
+    cap
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::compute_soluble_core_crop;
@@ -1745,19 +1657,36 @@ mod tests {
 
     #[test]
     fn test_cleavage_mature_profile_his_tev_and_pyroglutamate() {
-        // M-HHHHHH-SSG-ENLYFQ|Q-ACDEFGHIKLMNPQRSTVWY
+        // Kapust et al. (2002): ENLYFQ|Q cleaves efficiently and exposes neo-N-terminal Gln (pyroglutamate risk)
         let seq = parse_seq("MHHHHHHSSGENLYFQQACDEFGHIKLMNPQRSTVWY");
         let prof =
             evaluate_cleavage_and_mature_profile(&seq, ConstructCompartmentIntent::Cytosolic);
         assert!(prof.detected_tags.iter().any(|t| t.contains("His-tag")));
-        assert_eq!(prof.protease_site, None);
+        assert_eq!(prof.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
+        assert_eq!(prof.cleavage_pos_1based, Some(16));
+        assert_eq!(prof.mature_start_1based, 17);
+        assert_eq!(prof.target_core_start_1based, 17);
+        assert_eq!(prof.neo_n_terminus, 'Q');
+        assert!(prof.nt_pyroglutamate_risk);
 
-        // Now with canonical TEV P1' = Gly: M-HHHHHH-SSG-ENLYFQ|G-QACDEFGIKLMNPQRSTVWY
+        // ENLYFQ|P (P1' = Pro) is sterically blocked and must NOT cleave
+        let seq_pro = parse_seq("MHHHHHHSSGENLYFQPACDEFGHIKLMNPQRSTVWY");
+        let prof_pro =
+            evaluate_cleavage_and_mature_profile(&seq_pro, ConstructCompartmentIntent::Cytosolic);
+        assert!(prof_pro.detected_tags.iter().any(|t| t.contains("His-tag")));
+        assert_eq!(prof_pro.protease_site, None);
+        assert_eq!(prof_pro.cleavage_pos_1based, None);
+        assert_eq!(prof_pro.mature_start_1based, 1);
+        assert!(!prof_pro.nt_pyroglutamate_risk);
+
+        // Canonical TEV P1' = Gly: M-HHHHHH-SSG-ENLYFQ|G-QACDEFGIKLMNPQRSTVWY
         let seq_tev = parse_seq("MHHHHHHSSGENLYFQGQACDEFGIKLMNPQRSTVWY");
         let prof_tev =
             evaluate_cleavage_and_mature_profile(&seq_tev, ConstructCompartmentIntent::Cytosolic);
-        assert_eq!(prof_tev.protease_site.as_deref(), Some("TEV (ENLYFQ↓G/S)"));
+        assert_eq!(prof_tev.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
         assert_eq!(prof_tev.neo_n_terminus, 'G');
+        assert_eq!(prof_tev.mature_start_1based, 17);
+        assert_eq!(prof_tev.target_core_start_1based, 18);
         assert!(prof_tev.mature_len < prof_tev.expressed_len);
         assert!(prof_tev.mature_mw_da < prof_tev.expressed_mw_da);
         assert!((prof_tev.mature_pi - prof_tev.expressed_pi).abs() > 0.05);
@@ -2267,5 +2196,197 @@ mod tests {
         assert!(!sub.crashes_1d_at_ph74() && sub.crashes_3d_at_ph74());
         assert_eq!(sub.crashes_at_ph74(), buf.in_precipitation_zone);
         assert!(buf.in_precipitation_zone && buf.crashes_3d_at_ph74().is_some());
+    }
+
+    #[test]
+    fn test_step1_retained_tags_preserve_mature_mass_pi_and_a280_while_isolating_target_core() {
+        let domain = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAK";
+        // Retained C-terminal Strep-tag II (Trp adds +5500 M^-1 cm^-1 to physical mature A280)
+        let strep_c = parse_seq(&format!("{domain}SAWSHPQFEK"));
+        let prof_strep =
+            evaluate_cleavage_and_mature_profile(&strep_c, ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(prof_strep.detected_tags, vec!["C-term Strep-tag II"]);
+        assert_eq!(prof_strep.protease_site, None);
+        assert_eq!(prof_strep.cleavage_pos_1based, None);
+        assert_eq!(prof_strep.c_cleavage_pos_1based, None);
+        assert_eq!(prof_strep.mature_start_1based, 1);
+        assert_eq!(prof_strep.mature_end_1based, prof_strep.expressed_len);
+        assert_eq!(
+            prof_strep.mature_a280_molar,
+            prof_strep.expressed_a280_molar
+        );
+        assert_eq!(prof_strep.target_core_start_1based, 1);
+        assert_eq!(usize::from(prof_strep.target_core_end_1based), domain.len());
+
+        // Twin-Strep, 3xFLAG (not Enterokinase), AviTag, SpyTag003, and extreme C-tag (EPEA vs EPEAG)
+        let twin = parse_seq(&format!("MSAWSHPQFEKGGGSGGGSGGSAWSHPQFEKGGS{domain}"));
+        let prof_twin =
+            evaluate_cleavage_and_mature_profile(&twin, ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(prof_twin.detected_tags, vec!["N-term Twin-Strep"]);
+        assert_eq!(prof_twin.protease_site, None);
+        assert_eq!(prof_twin.target_core_start_1based, 35);
+
+        let flag3x = parse_seq(&format!("MDYKDHDGDYKDHDIDYKDDDDK{domain}"));
+        let prof_f3 =
+            evaluate_cleavage_and_mature_profile(&flag3x, ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(prof_f3.detected_tags, vec!["N-term 3xFLAG"]);
+        assert_eq!(prof_f3.protease_site, None);
+        assert_eq!(prof_f3.mature_start_1based, 1);
+        assert_eq!(prof_f3.target_core_start_1based, 24);
+
+        let avi_spy_ctag = parse_seq(&format!(
+            "MGLNDIFEAQKIEWHEGGS{domain}GGSRGVPHIVMVDAYKRYKGGSEPEA"
+        ));
+        let prof_multi = evaluate_cleavage_and_mature_profile(
+            &avi_spy_ctag,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert_eq!(
+            prof_multi.detected_tags,
+            vec!["N-term AviTag", "C-term SpyTag", "C-term C-tag"]
+        );
+
+        let blocked_ctag = parse_seq(&format!("{domain}EPEAG"));
+        let prof_blocked = evaluate_cleavage_and_mature_profile(
+            &blocked_ctag,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert!(prof_blocked.detected_tags.is_empty());
+    }
+
+    #[test]
+    fn test_step1_c_terminal_protease_and_sortase_scars_and_specificity_guards() {
+        let domain = "GSHWPKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        // Target - GGS - ENLYFQ|G - HHHHHH: mature retains -GGSENLYFQ scar, target_core strips full C-cassette
+        let c_tev = parse_seq(&format!("{domain}GGSENLYFQGHHHHHH"));
+        let prof_ctev =
+            evaluate_cleavage_and_mature_profile(&c_tev, ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(prof_ctev.detected_tags, vec!["C-term His-tag"]);
+        assert_eq!(
+            prof_ctev.protease_site.as_deref(),
+            Some("C-term TEV (ENLYFQ↓X)")
+        );
+        assert_eq!(prof_ctev.cleavage_pos_1based, None);
+        assert_eq!(usize::from(prof_ctev.mature_end_1based), domain.len() + 9);
+        assert_eq!(
+            prof_ctev.c_cleavage_pos_1based,
+            Some(prof_ctev.mature_end_1based)
+        );
+        assert_eq!(usize::from(prof_ctev.target_core_end_1based), domain.len());
+
+        // Sortase A LPET|G cleaves, whereas diproline LPPTG is sterically blocked
+        let sortase_ok = parse_seq(&format!("{domain}GGSLPETGGHHHHHH"));
+        let prof_srt = evaluate_cleavage_and_mature_profile(
+            &sortase_ok,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert_eq!(
+            prof_srt.protease_site.as_deref(),
+            Some("C-term Sortase A (LPXT↓G)")
+        );
+        assert_eq!(usize::from(prof_srt.mature_end_1based), domain.len() + 7);
+        assert_eq!(usize::from(prof_srt.target_core_end_1based), domain.len());
+
+        let sortase_pro = parse_seq(&format!("{domain}GGSLPPTGGHHHHHH"));
+        let prof_srt_pro = evaluate_cleavage_and_mature_profile(
+            &sortase_pro,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert_eq!(prof_srt_pro.protease_site, None);
+
+        // WELQut, Factor Xa, Enterokinase with N-tag vs internal globular negative control; G/S-initial domain invariance
+        let welq = parse_seq(&format!("MHHHHHHSSGWELQ{domain}"));
+        let prof_welq =
+            evaluate_cleavage_and_mature_profile(&welq, ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(prof_welq.protease_site.as_deref(), Some("WELQut (WELQ↓X)"));
+        assert_eq!(prof_welq.neo_n_terminus, 'G');
+        assert_eq!(prof_welq.target_core_start_1based, 15);
+
+        let ek = parse_seq(&format!("MHHHHHHSSGDDDDK{domain}"));
+        let prof_ek =
+            evaluate_cleavage_and_mature_profile(&ek, ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(
+            prof_ek.protease_site.as_deref(),
+            Some("Enterokinase (DDDDK↓X)")
+        );
+        assert_eq!(prof_ek.target_core_start_1based, 16);
+
+        // Polylinker MHHHHHHSSGVDLGTENLYFQS followed by G/S-initial domain GSHWPK... must keep GSHWPK in target_core
+        let polylinker_gs = parse_seq(&format!("MHHHHHHSSGVDLGTENLYFQS{domain}"));
+        let prof_poly = evaluate_cleavage_and_mature_profile(
+            &polylinker_gs,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert_eq!(prof_poly.mature_start_1based, 22);
+        assert_eq!(prof_poly.target_core_start_1based, 23);
+
+        // Internal WELQ / IEGR / LPETG inside untagged globular sequence must NOT false-fire
+        let untagged_internal =
+            parse_seq("MKTAYIAKQRQISFVKSHFSRQLEWELQIEGRLPETGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALP");
+        let prof_internal = evaluate_cleavage_and_mature_profile(
+            &untagged_internal,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert!(prof_internal.detected_tags.is_empty());
+        assert_eq!(prof_internal.protease_site, None);
+    }
+
+    #[test]
+    fn test_step1_cassette_crop_anchor_alignment_and_boundary_cap_invariance() {
+        // Clean globular core with N-terminal C2H2 metal cluster (2 Cys + 2 His)
+        let zn_domain = "MKCPICGKSFKQSNLKVHQRTHGGEKPYKCNECGKAFSQKSNLTEHQRIHTGEKPYECNECGKAFSQKSNL";
+        // 52-aa leader: MHHHHHH-SS-SAWSHPQFEKGGGSGGGSGGSAWSHPQFEK-GGGGS-ENLYFQS (1+6+2+30+5+7+1 = 52 aa)
+        let leader52 = "MHHHHHHSSSAWSHPQFEKGGGSGGGSGGSAWSHPQFEKGGGGSENLYFQS";
+        assert_eq!(leader52.len(), 51);
+        let tagged_zn = parse_seq(&format!("{leader52}G{zn_domain}"));
+        let crop = compute_soluble_core_crop(&tagged_zn);
+        assert!(
+            !crop.crop_applied,
+            "Clean folded core behind 52-aa His-TwinStrep-GGGGS-TEV leader must not be cropped: {crop:?}"
+        );
+        assert_eq!(crop.recommended_start_pos, 1);
+        assert_eq!(usize::from(crop.recommended_end_pos), tagged_zn.len());
+
+        // Post-SP 3xFLAG-GGGS-HRV3C leader: SP (1..=16) trimmed, post-SP 3xFLAG-HRV3C preserved at aa 17..
+        let post_sp = parse_seq(&format!(
+            "MKTIIALSYIFCLVFADYKDHDGDYKDHDIDYKDDDDKGGGSLEVLFQGP{zn_domain}"
+        ));
+        let crop_post_sp = compute_soluble_core_crop(&post_sp);
+        assert_eq!(crop_post_sp.signal_peptide_cleavage_pos, Some(16));
+        assert_eq!(crop_post_sp.recommended_start_pos, 17);
+        let prof_sec =
+            evaluate_cleavage_and_mature_profile(&post_sp, ConstructCompartmentIntent::Secreted);
+        assert_eq!(
+            prof_sec.protease_site.as_deref(),
+            Some("HRV-3C (LEVLFQ↓GP)")
+        );
+        assert_eq!(
+            prof_sec.detected_tags,
+            vec!["Signal peptide (1..16)", "N-term 3xFLAG"]
+        );
+
+        // Masked signal peptide behind cytosolic His6-TEV leader (1..=17) -> SP span at [18, 33]
+        let masked_sp = parse_seq(&format!("MHHHHHHSSGENLYFQGMKTIIALSYIFCLVFADDE{zn_domain}"));
+        let crop_masked = compute_soluble_core_crop(&masked_sp);
+        assert_eq!(crop_masked.signal_peptide_cleavage_pos, Some(33));
+        assert_eq!(crop_masked.recommended_start_pos, 34);
+        assert!(crop_masked.topology_spans.iter().any(|s| {
+            s.kind == crate::biophysics::TopologySpanKind::SignalPeptide
+                && s.start_pos == 18
+                && s.end_pos == 33
+        }));
+
+        // Boundary cap tag-invariance: C-tagged clean domain keeps undamaged N/C caps and preserves tag on opposite defect
+        let clean_dom = parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
+        let c_his_dom =
+            parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKLEHHHHHH");
+        let prof_clean =
+            evaluate_cleavage_and_mature_profile(&clean_dom, ConstructCompartmentIntent::Cytosolic);
+        let prof_chis =
+            evaluate_cleavage_and_mature_profile(&c_his_dom, ConstructCompartmentIntent::Cytosolic);
+        assert_eq!(
+            evaluate_target_core_boundary_caps(&clean_dom, &prof_clean).defect_locus,
+            evaluate_target_core_boundary_caps(&c_his_dom, &prof_chis).defect_locus
+        );
     }
 }

@@ -74,8 +74,12 @@ pub(super) struct McpCleavageProfileWire {
     pub(super) protease_site: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cleavage_pos_1based: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) c_cleavage_pos_1based: Option<u16>,
     pub(super) mature_start_1based: u16,
     pub(super) mature_end_1based: u16,
+    pub(super) target_core_start_1based: u16,
+    pub(super) target_core_end_1based: u16,
     pub(super) expressed_len: u16,
     pub(super) expressed_mw_da: f32,
     pub(super) expressed_pi: f32,
@@ -98,8 +102,11 @@ impl From<CleavageMatureProfileDto> for McpCleavageProfileWire {
             detected_tags: p.detected_tags,
             protease_site: p.protease_site,
             cleavage_pos_1based: p.cleavage_pos_1based,
+            c_cleavage_pos_1based: p.c_cleavage_pos_1based,
             mature_start_1based: p.mature_start_1based,
             mature_end_1based: p.mature_end_1based,
+            target_core_start_1based: p.target_core_start_1based,
+            target_core_end_1based: p.target_core_end_1based,
             expressed_len: p.expressed_len,
             expressed_mw_da: p.expressed_mw_da,
             expressed_pi: p.expressed_pi,
@@ -424,6 +431,7 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
         dms.top_single_mutants.truncate(2);
         dms.top_double_mutants.truncate(1);
     }
+    let is_single_chain = report.chains.len() <= 1;
     for ch in &mut report.chains {
         ch.backup_orthologs.clear();
         ch.violations.truncate(3);
@@ -432,7 +440,9 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
         ch.liability_motifs.clear();
         ch.compartment_hints.truncate(1);
         ch.cofactor_hints.truncate(1);
-        ch.cleavage_profile = None;
+        if !is_single_chain {
+            ch.cleavage_profile = None;
+        }
         ch.buffer_audit = None;
         ch.boundary_cap_audit = None;
         ch.surface_audit = None;
@@ -463,6 +473,7 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
         dms.top_double_mutants.truncate(1);
     }
     for ch in &mut report.chains {
+        ch.cleavage_profile = None;
         ch.violations.clear();
         ch.inter_domain_linkers.clear();
         ch.compartment_hints.clear();

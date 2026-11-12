@@ -1,0 +1,737 @@
+//! Deterministic Terminal Affinity-Tag & Protease Cassette Scanner (`pvault_core::biophysics::cassette`).
+//!
+//! Separates the three distinct coordinate spans of an engineered recombinant construct:
+//! 1. **Expressed Construct (`1..=expressed_len`)**: Full translated polypeptide.
+//! 2. **Physical Mature Polypeptide (`mature_start_1based..=mature_end_1based`)**: Actual chain in
+//!    solution after enzymatic cleavage (`protease_site.is_some()`), retaining uncleaved affinity
+//!    tags (`mature == expressed` when `protease_site.is_none()`) and C-terminal protease `P6..P1`
+//!    recognition scars (`-ENLYFQ`, `-LEVLFQ`, `-LVPR`, `-LPXT`).
+//! 3. **Biological Target Core (`target_core_start_1based..=target_core_end_1based`)**: Tag- and
+//!    cassette-free target insert used for soluble-core cropping, boundary-cap checks, and
+//!    target-domain chemical/linker/motif liability gating.
+
+use super::developability::MIN_MATURE_CORE_LEN;
+use crate::types::Residue;
+
+/// Maximum terminal window (in residues from N- or C-terminus) inspected for tandem affinity/protease cassettes.
+pub const TERMINAL_CASSETTE_SCAN_WINDOW: usize = 64;
+
+/// Maximum vector polylinker length tolerated between adjacent recognized terminal cassette elements.
+const MAX_INTRA_CASSETTE_POLYLINKER: usize = 12;
+
+/// Maximum `{G, S}` flexible spacer length trimmed at the cassette-to-target-domain junction.
+const MAX_JUNCTION_GS_LINKER: usize = 6;
+
+const STREP_II_MOTIF: [Residue; 8] = [
+    Residue::W,
+    Residue::S,
+    Residue::H,
+    Residue::P,
+    Residue::Q,
+    Residue::F,
+    Residue::E,
+    Residue::K,
+];
+const THREE_X_FLAG_MOTIF: [Residue; 22] = [
+    Residue::D,
+    Residue::Y,
+    Residue::K,
+    Residue::D,
+    Residue::H,
+    Residue::D,
+    Residue::G,
+    Residue::D,
+    Residue::Y,
+    Residue::K,
+    Residue::D,
+    Residue::H,
+    Residue::D,
+    Residue::I,
+    Residue::D,
+    Residue::Y,
+    Residue::K,
+    Residue::D,
+    Residue::D,
+    Residue::D,
+    Residue::D,
+    Residue::K,
+];
+const FLAG_TAG_MOTIF: [Residue; 8] = [
+    Residue::D,
+    Residue::Y,
+    Residue::K,
+    Residue::D,
+    Residue::D,
+    Residue::D,
+    Residue::D,
+    Residue::K,
+];
+const MYC_TAG_MOTIF: [Residue; 10] = [
+    Residue::E,
+    Residue::Q,
+    Residue::K,
+    Residue::L,
+    Residue::I,
+    Residue::S,
+    Residue::E,
+    Residue::E,
+    Residue::D,
+    Residue::L,
+];
+const HA_TAG_MOTIF: [Residue; 9] = [
+    Residue::Y,
+    Residue::P,
+    Residue::Y,
+    Residue::D,
+    Residue::V,
+    Residue::P,
+    Residue::D,
+    Residue::Y,
+    Residue::A,
+];
+const AVITAG_MOTIF: [Residue; 15] = [
+    Residue::G,
+    Residue::L,
+    Residue::N,
+    Residue::D,
+    Residue::I,
+    Residue::F,
+    Residue::E,
+    Residue::A,
+    Residue::Q,
+    Residue::K,
+    Residue::I,
+    Residue::E,
+    Residue::W,
+    Residue::H,
+    Residue::E,
+];
+const SPYTAG003_MOTIF: [Residue; 16] = [
+    Residue::R,
+    Residue::G,
+    Residue::V,
+    Residue::P,
+    Residue::H,
+    Residue::I,
+    Residue::V,
+    Residue::M,
+    Residue::V,
+    Residue::D,
+    Residue::A,
+    Residue::Y,
+    Residue::K,
+    Residue::R,
+    Residue::Y,
+    Residue::K,
+];
+const SPYTAG002_MOTIF: [Residue; 14] = [
+    Residue::V,
+    Residue::P,
+    Residue::T,
+    Residue::I,
+    Residue::V,
+    Residue::M,
+    Residue::V,
+    Residue::D,
+    Residue::A,
+    Residue::Y,
+    Residue::K,
+    Residue::R,
+    Residue::Y,
+    Residue::K,
+];
+const SPYTAG001_MOTIF: [Residue; 13] = [
+    Residue::A,
+    Residue::H,
+    Residue::I,
+    Residue::V,
+    Residue::M,
+    Residue::V,
+    Residue::D,
+    Residue::A,
+    Residue::Y,
+    Residue::K,
+    Residue::P,
+    Residue::T,
+    Residue::K,
+];
+const C_TAG_MOTIF: [Residue; 4] = [Residue::E, Residue::P, Residue::E, Residue::A];
+
+const TEV_CORE: [Residue; 6] = [
+    Residue::E,
+    Residue::N,
+    Residue::L,
+    Residue::Y,
+    Residue::F,
+    Residue::Q,
+];
+const HRV3C_FULL: [Residue; 8] = [
+    Residue::L,
+    Residue::E,
+    Residue::V,
+    Residue::L,
+    Residue::F,
+    Residue::Q,
+    Residue::G,
+    Residue::P,
+];
+const THROMBIN_FULL: [Residue; 6] = [
+    Residue::L,
+    Residue::V,
+    Residue::P,
+    Residue::R,
+    Residue::G,
+    Residue::S,
+];
+const ENTEROKINASE_CORE: [Residue; 5] =
+    [Residue::D, Residue::D, Residue::D, Residue::D, Residue::K];
+const WELQUT_CORE: [Residue; 4] = [Residue::W, Residue::E, Residue::L, Residue::Q];
+
+const LONG_UNAMBIGUOUS_TAG_MOTIFS: [(&str, &[Residue]); 8] = [
+    ("3xFLAG", &THREE_X_FLAG_MOTIF),
+    ("FLAG", &FLAG_TAG_MOTIF),
+    ("Myc", &MYC_TAG_MOTIF),
+    ("HA", &HA_TAG_MOTIF),
+    ("AviTag", &AVITAG_MOTIF),
+    ("SpyTag", &SPYTAG003_MOTIF),
+    ("SpyTag", &SPYTAG002_MOTIF),
+    ("SpyTag", &SPYTAG001_MOTIF),
+];
+
+/// Site-specific protease recognition and scissile cleavage descriptor (`0`-based slice offsets).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ProteaseCutHit {
+    /// Canonical display name (e.g. `"TEV (ENLYFQ↓X)"`, `"HRV-3C (LEVLFQ↓GP)"`).
+    pub label: &'static str,
+    /// `0`-based inclusive start index of the recognition motif in full `residues`.
+    pub motif_start: usize,
+    /// `0`-based scissile bond index (`residues[..scissile_cut]` precedes the cut; `residues[scissile_cut..]` follows it).
+    pub scissile_cut: usize,
+    /// `0`-based end index of the recognition motif including intrinsic `P1'`/`P2'` scar residues (`GP` for 3C, `GS` for Thrombin, `G`/`S` for TEV).
+    pub motif_recognition_end: usize,
+}
+
+/// Deterministic N- and C-terminal engineering cassette scan result.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalCassetteScan {
+    /// Detected affinity/epitope tags in N-to-C order (`"N-term ..."`, `"C-term ..."`).
+    pub detected_tags: Vec<String>,
+    /// Innermost N-terminal site-specific protease cleavage hit, if any.
+    pub n_protease: Option<ProteaseCutHit>,
+    /// Innermost C-terminal site-specific protease cleavage hit, if any.
+    pub c_protease: Option<ProteaseCutHit>,
+    /// `0`-based start of the biological target core (`0` when no synthetic N-cassette is present).
+    pub n_synthetic_end: usize,
+    /// `0`-based exclusive end of the biological target core (`residues.len()` when no synthetic C-cassette is present).
+    pub c_synthetic_start: usize,
+}
+
+#[derive(Copy, Clone)]
+struct CandidateTagSpan {
+    label: &'static str,
+    start: usize,
+    end: usize,
+    is_poly_his: bool,
+}
+
+#[inline]
+fn matches_prefix(slice: &[Residue], pattern: &[Residue]) -> bool {
+    slice.len() >= pattern.len() && &slice[..pattern.len()] == pattern
+}
+
+#[inline]
+fn overlaps_any(spans: &[CandidateTagSpan], start: usize, end: usize) -> bool {
+    spans.iter().any(|s| start < s.end && end > s.start)
+}
+
+fn collect_strep_tag_candidates(
+    win: &[Residue],
+    win_start: usize,
+    cands: &mut Vec<CandidateTagSpan>,
+) {
+    // 1. Twin-Strep: WSHPQFEK + 8..=16 {G,S,A} spacer + WSHPQFEK (with optional leading SA)
+    let mut i = 0usize;
+    while i + STREP_II_MOTIF.len() * 2 + 8 <= win.len() {
+        if matches_prefix(&win[i..], &STREP_II_MOTIF) {
+            let first_end = i + STREP_II_MOTIF.len();
+            let mut matched_twin = None;
+            let max_sp = 16.min(win.len().saturating_sub(first_end + STREP_II_MOTIF.len()));
+            for sp_len in 8..=max_sp {
+                let spacer = &win[first_end..(first_end + sp_len)];
+                if spacer
+                    .iter()
+                    .all(|&r| matches!(r, Residue::G | Residue::S | Residue::A))
+                    && matches_prefix(&win[(first_end + sp_len)..], &STREP_II_MOTIF)
+                {
+                    matched_twin = Some(first_end + sp_len + STREP_II_MOTIF.len());
+                    break;
+                }
+            }
+            if let Some(twin_end_rel) = matched_twin {
+                let tag_start_rel =
+                    if i >= 2 && win[i - 2] == Residue::S && win[i - 1] == Residue::A {
+                        i - 2
+                    } else {
+                        i
+                    };
+                cands.push(CandidateTagSpan {
+                    label: "Twin-Strep",
+                    start: win_start + tag_start_rel,
+                    end: win_start + twin_end_rel,
+                    is_poly_his: false,
+                });
+                i = twin_end_rel;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Single Strep-tag II (skipping Twin-Strep spans)
+    for pos in 0..win.len() {
+        if matches_prefix(&win[pos..], &STREP_II_MOTIF) {
+            let tag_start_rel =
+                if pos >= 2 && win[pos - 2] == Residue::S && win[pos - 1] == Residue::A {
+                    pos - 2
+                } else {
+                    pos
+                };
+            let abs_s = win_start + tag_start_rel;
+            let abs_e = win_start + pos + STREP_II_MOTIF.len();
+            if !overlaps_any(cands, abs_s, abs_e) {
+                cands.push(CandidateTagSpan {
+                    label: "Strep-tag II",
+                    start: abs_s,
+                    end: abs_e,
+                    is_poly_his: false,
+                });
+            }
+        }
+    }
+}
+
+fn collect_window_tag_candidates(
+    residues: &[Residue],
+    win_start: usize,
+    win_end: usize,
+    allow_extreme_c_tag: bool,
+) -> Vec<CandidateTagSpan> {
+    let mut cands: Vec<CandidateTagSpan> = Vec::new();
+    let win = &residues[win_start..win_end];
+    collect_strep_tag_candidates(win, win_start, &mut cands);
+
+    // 3. Long unambiguous tags (3xFLAG before FLAG, Myc, HA, AviTag, SpyTag003/002/001)
+    for (label, pat) in LONG_UNAMBIGUOUS_TAG_MOTIFS {
+        for pos in 0..win.len() {
+            if matches_prefix(&win[pos..], pat) {
+                let abs_s = win_start + pos;
+                let abs_e = abs_s + pat.len();
+                if !overlaps_any(&cands, abs_s, abs_e) {
+                    cands.push(CandidateTagSpan {
+                        label,
+                        start: abs_s,
+                        end: abs_e,
+                        is_poly_his: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Maximal poly-His runs (6..=10 consecutive H)
+    let mut h_idx = 0usize;
+    while h_idx < win.len() {
+        if win[h_idx] == Residue::H {
+            let run_start = h_idx;
+            while h_idx < win.len() && win[h_idx] == Residue::H {
+                h_idx += 1;
+            }
+            let run_len = h_idx - run_start;
+            if (6..=10).contains(&run_len) {
+                let abs_s = win_start + run_start;
+                let abs_e = win_start + h_idx;
+                if !overlaps_any(&cands, abs_s, abs_e) {
+                    cands.push(CandidateTagSpan {
+                        label: "His-tag",
+                        start: abs_s,
+                        end: abs_e,
+                        is_poly_his: true,
+                    });
+                }
+            }
+        } else {
+            h_idx += 1;
+        }
+    }
+
+    // 5. CaptureSelect C-tag (EPEA) strictly at extreme C-terminus
+    if allow_extreme_c_tag
+        && win_end == residues.len()
+        && residues.len() >= C_TAG_MOTIF.len()
+        && residues[(residues.len() - C_TAG_MOTIF.len())..] == C_TAG_MOTIF
+    {
+        let abs_s = residues.len() - C_TAG_MOTIF.len();
+        let abs_e = residues.len();
+        if !overlaps_any(&cands, abs_s, abs_e) {
+            cands.push(CandidateTagSpan {
+                label: "C-tag",
+                start: abs_s,
+                end: abs_e,
+                is_poly_his: false,
+            });
+        }
+    }
+
+    cands
+}
+
+fn filter_anchored_n_tags(
+    mut cands: Vec<CandidateTagSpan>,
+    anchor_base: usize,
+) -> Vec<CandidateTagSpan> {
+    cands.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut accepted: Vec<CandidateTagSpan> = Vec::new();
+    let mut frontier = 0usize;
+    for cand in cands {
+        if accepted.iter().any(|a| cand.start < a.end) {
+            continue;
+        }
+        let max_lead = if cand.is_poly_his { 6 } else { 12 };
+        let anchored_at_zero = cand.start <= max_lead;
+        let anchored_after_sp =
+            anchor_base > 0 && cand.start >= anchor_base && cand.start <= anchor_base + max_lead;
+        let chained_after_prev =
+            !accepted.is_empty() && cand.start <= frontier + MAX_INTRA_CASSETTE_POLYLINKER;
+        if anchored_at_zero || anchored_after_sp || chained_after_prev {
+            frontier = frontier.max(cand.end);
+            accepted.push(cand);
+        }
+    }
+    accepted
+}
+
+fn filter_anchored_c_tags(
+    mut cands: Vec<CandidateTagSpan>,
+    seq_len: usize,
+) -> Vec<CandidateTagSpan> {
+    cands.sort_by(|a, b| b.end.cmp(&a.end).then_with(|| a.start.cmp(&b.start)));
+    let mut accepted_rev: Vec<CandidateTagSpan> = Vec::new();
+    let mut frontier = seq_len;
+    for cand in cands {
+        if accepted_rev.iter().any(|a| cand.end > a.start) {
+            continue;
+        }
+        let max_trail = if cand.is_poly_his { 4 } else { 6 };
+        let anchored_at_cterm = seq_len.saturating_sub(cand.end) <= max_trail;
+        let chained_before_next = !accepted_rev.is_empty()
+            && cand.end <= frontier
+            && (frontier - cand.end) <= MAX_INTRA_CASSETTE_POLYLINKER;
+        if anchored_at_cterm || chained_before_next {
+            frontier = frontier.min(cand.start);
+            accepted_rev.push(cand);
+        }
+    }
+    accepted_rev.reverse();
+    accepted_rev
+}
+
+#[inline]
+fn is_flag_embedded_enterokinase(residues: &[Residue], pos: usize) -> bool {
+    pos >= 3 && residues[(pos - 3)..pos] == [Residue::D, Residue::Y, Residue::K]
+}
+
+fn match_protease_at(
+    residues: &[Residue],
+    pos: usize,
+    allow_sortase: bool,
+) -> Option<ProteaseCutHit> {
+    let rem = &residues[pos..];
+    if matches_prefix(rem, &TEV_CORE)
+        && let Some(&p1_prime) = rem.get(6)
+        && p1_prime != Residue::P
+    {
+        let scar_extra = usize::from(matches!(p1_prime, Residue::G | Residue::S));
+        return Some(ProteaseCutHit {
+            label: "TEV (ENLYFQ↓X)",
+            motif_start: pos,
+            scissile_cut: pos + 6,
+            motif_recognition_end: pos + 6 + scar_extra,
+        });
+    }
+    if matches_prefix(rem, &HRV3C_FULL) {
+        return Some(ProteaseCutHit {
+            label: "HRV-3C (LEVLFQ↓GP)",
+            motif_start: pos,
+            scissile_cut: pos + 6,
+            motif_recognition_end: pos + 8,
+        });
+    }
+    if matches_prefix(rem, &THROMBIN_FULL) {
+        return Some(ProteaseCutHit {
+            label: "Thrombin (LVPR↓GS)",
+            motif_start: pos,
+            scissile_cut: pos + 4,
+            motif_recognition_end: pos + 6,
+        });
+    }
+    if rem.len() >= 5
+        && rem[0] == Residue::I
+        && matches!(rem[1], Residue::E | Residue::D)
+        && rem[2] == Residue::G
+        && rem[3] == Residue::R
+        && rem[4] != Residue::P
+    {
+        return Some(ProteaseCutHit {
+            label: "Factor Xa (IEGR↓X)",
+            motif_start: pos,
+            scissile_cut: pos + 4,
+            motif_recognition_end: pos + 4,
+        });
+    }
+    if matches_prefix(rem, &ENTEROKINASE_CORE)
+        && !is_flag_embedded_enterokinase(residues, pos)
+        && rem.get(5).is_some_and(|&r| r != Residue::P)
+    {
+        return Some(ProteaseCutHit {
+            label: "Enterokinase (DDDDK↓X)",
+            motif_start: pos,
+            scissile_cut: pos + 5,
+            motif_recognition_end: pos + 5,
+        });
+    }
+    if !allow_sortase
+        && matches_prefix(rem, &WELQUT_CORE)
+        && rem.get(4).is_some_and(|&r| r != Residue::P)
+    {
+        return Some(ProteaseCutHit {
+            label: "WELQut (WELQ↓X)",
+            motif_start: pos,
+            scissile_cut: pos + 4,
+            motif_recognition_end: pos + 4,
+        });
+    }
+    if allow_sortase
+        && rem.len() >= 5
+        && rem[0] == Residue::L
+        && rem[1] == Residue::P
+        && rem[2] != Residue::P
+        && rem[3] == Residue::T
+        && rem[4] == Residue::G
+    {
+        return Some(ProteaseCutHit {
+            label: "Sortase A (LPXT↓G)",
+            motif_start: pos,
+            scissile_cut: pos + 4,
+            motif_recognition_end: pos + 5,
+        });
+    }
+    None
+}
+
+fn detect_innermost_n_protease(
+    residues: &[Residue],
+    scan_end: usize,
+    anchor_base: usize,
+    n_tags: &[CandidateTagSpan],
+) -> Option<ProteaseCutHit> {
+    let seq_len = residues.len();
+    let mut best: Option<ProteaseCutHit> = None;
+    for pos in 0..scan_end {
+        let Some(hit) = match_protease_at(residues, pos, false) else {
+            continue;
+        };
+        if hit.motif_recognition_end > scan_end
+            || seq_len.saturating_sub(hit.scissile_cut) < MIN_MATURE_CORE_LEN
+        {
+            continue;
+        }
+        let preceded_by_tag = n_tags
+            .iter()
+            .any(|t| t.end <= pos && (pos - t.end) <= MAX_INTRA_CASSETTE_POLYLINKER);
+        let motif_len = hit.scissile_cut - hit.motif_start;
+        let is_short_4_or_5 = motif_len <= 5;
+        let allowed = if is_short_4_or_5 {
+            let max_lead = if hit.label.starts_with("WELQut") {
+                4
+            } else {
+                6
+            };
+            let lead_clean = pos <= max_lead
+                && residues[..pos]
+                    .iter()
+                    .all(|&r| matches!(r, Residue::M | Residue::G | Residue::S | Residue::A));
+            let sp_anchored =
+                anchor_base > 0 && pos >= anchor_base && pos <= anchor_base + max_lead;
+            preceded_by_tag || lead_clean || sp_anchored
+        } else {
+            true
+        };
+        if allowed {
+            best = Some(hit);
+        }
+    }
+    best
+}
+
+fn detect_innermost_c_protease(
+    residues: &[Residue],
+    c_scan_start: usize,
+    min_start: usize,
+    c_tags: &[CandidateTagSpan],
+) -> Option<ProteaseCutHit> {
+    let seq_len = residues.len();
+    for pos in c_scan_start.max(min_start)..seq_len {
+        let Some(hit) = match_protease_at(residues, pos, true) else {
+            continue;
+        };
+        if hit.motif_start < min_start {
+            continue;
+        }
+        let followed_by_tag = c_tags.iter().any(|t| {
+            t.start >= hit.scissile_cut
+                && t.start <= hit.motif_recognition_end + MAX_INTRA_CASSETTE_POLYLINKER
+        });
+        let motif_len = hit.motif_recognition_end - hit.motif_start;
+        let allowed = if hit.label.starts_with("Sortase") {
+            let near_cterm = seq_len.saturating_sub(hit.motif_start) <= 12;
+            let in_sortase_zone = seq_len.saturating_sub(hit.motif_start) <= 24;
+            in_sortase_zone && (near_cterm || followed_by_tag)
+        } else if motif_len <= 5 {
+            followed_by_tag
+        } else {
+            seq_len.saturating_sub(hit.motif_recognition_end) <= 12 || followed_by_tag
+        };
+        if allowed {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn resolve_n_terminal_cassette(
+    residues: &[Residue],
+    anchor_base: usize,
+) -> (Vec<CandidateTagSpan>, Option<ProteaseCutHit>, usize) {
+    let seq_len = residues.len();
+    let n_scan_end = seq_len.min(TERMINAL_CASSETTE_SCAN_WINDOW);
+    let raw_n_cands = collect_window_tag_candidates(residues, 0, n_scan_end, false);
+    let mut n_tags = filter_anchored_n_tags(raw_n_cands, anchor_base);
+    let mut n_protease = detect_innermost_n_protease(residues, n_scan_end, anchor_base, &n_tags);
+
+    if let Some(np) = n_protease {
+        n_tags.retain(|t| t.end <= np.motif_start || t.start >= np.motif_recognition_end);
+    }
+
+    let last_n_tag_end = n_tags.last().map_or(0, |t| t.end);
+    let mut n_synthetic_end = match n_protease {
+        Some(np) if np.motif_recognition_end >= last_n_tag_end => np.motif_recognition_end,
+        _ if last_n_tag_end > 0 => {
+            let mut cursor = last_n_tag_end;
+            while cursor < last_n_tag_end + MAX_JUNCTION_GS_LINKER
+                && cursor < seq_len
+                && seq_len.saturating_sub(cursor + 1) >= MIN_MATURE_CORE_LEN
+                && matches!(residues[cursor], Residue::G | Residue::S)
+            {
+                cursor += 1;
+            }
+            cursor
+        }
+        _ => 0,
+    };
+    if seq_len.saturating_sub(n_synthetic_end) < MIN_MATURE_CORE_LEN {
+        n_synthetic_end = 0;
+        n_protease = None;
+        n_tags.clear();
+    }
+    (n_tags, n_protease, n_synthetic_end)
+}
+
+fn resolve_c_terminal_cassette(
+    residues: &[Residue],
+    n_synthetic_end: usize,
+) -> (Vec<CandidateTagSpan>, Option<ProteaseCutHit>, usize) {
+    let seq_len = residues.len();
+    let c_scan_start = seq_len
+        .saturating_sub(TERMINAL_CASSETTE_SCAN_WINDOW)
+        .max(n_synthetic_end);
+    let raw_c_cands = collect_window_tag_candidates(residues, c_scan_start, seq_len, true);
+    let mut c_tags = filter_anchored_c_tags(raw_c_cands, seq_len);
+    let min_c_start = n_synthetic_end + MIN_MATURE_CORE_LEN;
+    c_tags.retain(|t| t.start >= min_c_start);
+    let mut c_protease = detect_innermost_c_protease(residues, c_scan_start, min_c_start, &c_tags);
+    if let Some(cp) = c_protease {
+        c_tags.retain(|t| t.end <= cp.motif_start || t.start >= cp.scissile_cut);
+    }
+
+    let first_c_tag_start = c_tags.first().map_or(seq_len, |t| t.start);
+    let raw_c_start = c_protease.map_or(first_c_tag_start, |cp| {
+        cp.motif_start.min(first_c_tag_start)
+    });
+    let mut c_synthetic_start = if raw_c_start < seq_len {
+        let mut cursor = raw_c_start;
+        // Exact XhoI `LE` dinucleotide scar immediately before a C-terminal poly-His tag
+        if c_tags
+            .first()
+            .is_some_and(|t| t.is_poly_his && t.start == cursor)
+            && cursor >= 2
+            && cursor.saturating_sub(2) >= min_c_start
+            && residues[(cursor - 2)..cursor] == [Residue::L, Residue::E]
+        {
+            cursor -= 2;
+        }
+        let gs_floor = cursor.saturating_sub(MAX_JUNCTION_GS_LINKER);
+        while cursor > gs_floor
+            && cursor > min_c_start
+            && matches!(residues[cursor - 1], Residue::G | Residue::S)
+        {
+            cursor -= 1;
+        }
+        cursor
+    } else {
+        seq_len
+    };
+
+    if c_synthetic_start.saturating_sub(n_synthetic_end) < MIN_MATURE_CORE_LEN {
+        c_synthetic_start = seq_len;
+        c_protease = None;
+        c_tags.clear();
+    }
+    (c_tags, c_protease, c_synthetic_start)
+}
+
+/// Scans up to `64 aa` at both termini of `residues` for affinity/epitope tags and site-specific
+/// protease cleavage cassettes, supporting optional leading secretory signal-peptide anchoring (`outer_sp_end`).
+#[must_use]
+pub fn scan_terminal_engineering_cassettes(
+    residues: &[Residue],
+    outer_sp_end: Option<u8>,
+) -> TerminalCassetteScan {
+    let seq_len = residues.len();
+    if seq_len < MIN_MATURE_CORE_LEN {
+        return TerminalCassetteScan {
+            c_synthetic_start: seq_len,
+            ..TerminalCassetteScan::default()
+        };
+    }
+
+    let anchor_base = usize::from(outer_sp_end.unwrap_or(0));
+    let (n_tags, n_protease, n_synthetic_end) = resolve_n_terminal_cassette(residues, anchor_base);
+    let (c_tags, c_protease, c_synthetic_start) =
+        resolve_c_terminal_cassette(residues, n_synthetic_end);
+
+    let mut detected_tags = Vec::with_capacity(n_tags.len() + c_tags.len());
+    for t in &n_tags {
+        detected_tags.push(format!("N-term {}", t.label));
+    }
+    for t in &c_tags {
+        detected_tags.push(format!("C-term {}", t.label));
+    }
+
+    TerminalCassetteScan {
+        detected_tags,
+        n_protease,
+        c_protease,
+        n_synthetic_end,
+        c_synthetic_start,
+    }
+}

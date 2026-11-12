@@ -58,6 +58,7 @@ impl<S: VaultStorage> VaultService<S> {
         matched_seq_id: Option<u32>,
         matched_accession: Option<&str>,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
+        target_core_bounds: [u16; 2],
     ) -> Vec<InterDomainLinkerAuditDto> {
         let mut domain_spans = matched_seq_id
             .and_then(SeqId::new)
@@ -80,7 +81,13 @@ impl<S: VaultStorage> VaultService<S> {
         let ca_coords: Option<Vec<[f32; 3]>> = pre_resolved_3d
             .filter(|p3d| p3d.atoms0.len() == chain.residues.len())
             .map(|p3d| p3d.atoms0.iter().map(|a| a.ca).collect());
-        audit_inter_domain_linkers(&chain.residues, &domain_spans, ca_coords.as_deref())
+        let mut linkers =
+            audit_inter_domain_linkers(&chain.residues, &domain_spans, ca_coords.as_deref());
+        let [core_s, core_e] = target_core_bounds;
+        if core_e > 0 && core_s <= core_e {
+            linkers.retain(|lnk| lnk.start_1based >= core_s && lnk.end_1based <= core_e);
+        }
+        linkers
     }
 
     fn resolve_domain_spans_for_seq_id(&self, seq_id: SeqId) -> Vec<[u16; 2]> {

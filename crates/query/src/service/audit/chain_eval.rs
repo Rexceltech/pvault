@@ -35,7 +35,7 @@ use pvault_core::biophysics::{
     InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, SolubleCoreCropDto,
     TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
     evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
-    evaluate_terminal_boundary_caps, scan_coil_gated_chemical_liabilities_with_3d,
+    evaluate_target_core_boundary_caps, scan_coil_gated_chemical_liabilities_with_3d,
     signal_peptide_cleavage_pos,
 };
 use pvault_core::types::{CentroidPos, ClusterId, ConstructDefect, Residue, SeqId};
@@ -109,6 +109,7 @@ pub(super) struct ContextualMotifContext<'a> {
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) has_signal_peptide: bool,
     pub(super) tm_helices: u8,
+    pub(super) target_core_bounds: [u16; 2],
     pub(super) topology_spans: &'a [TopologySpanDto],
     pub(super) atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
     pub(super) states_3di: Option<&'a [pvault_core::types::State3Di]>,
@@ -225,26 +226,27 @@ impl<S: VaultStorage> VaultService<S> {
             );
         bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
 
-        let mut motifs = partition_spine_chain_motifs(
+        let target_core_bounds = [
+            cleavage_profile.target_core_start_1based,
+            cleavage_profile.target_core_end_1based,
+        ];
+        let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
             spine,
-            &chain.residues,
-            query.intent,
-            bio.has_signal_peptide,
-            bio.tm_helices,
-            &soluble_core_crop.topology_spans,
-        );
+            residues: &chain.residues,
+            intent: query.intent,
+            has_signal_peptide: bio.has_signal_peptide,
+            tm_helices: bio.tm_helices,
+            target_core_bounds,
+            topology_spans: &soluble_core_crop.topology_spans,
+        });
         merge_extra_cofactor_hints(
             &mut motifs.cofactor_hints,
             raw_cofactor_hints,
             evo_3d.surface_audit.as_ref(),
             has_clade_cys_cluster,
         );
-        let chemical_liabilities = scan_coil_gated_chemical_liabilities_with_3d(
-            &chain.residues,
-            evo_3d.exposed_3d_mask.as_deref(),
-            evo_3d.structured_3d_core_mask.as_deref(),
-            evo_3d.hse_up_per_residue.as_deref(),
-        );
+        let chemical_liabilities =
+            scan_target_core_chemical_liabilities(&chain.residues, &evo_3d, target_core_bounds);
         let backup_orthologs = top_hit
             .map(|h| self.collect_cluster_backup_orthologs(h, &chain.residues))
             .unwrap_or_default();
@@ -253,6 +255,7 @@ impl<S: VaultStorage> VaultService<S> {
             annotations.matched_seq_id,
             annotations.matched_accession.as_deref(),
             spine.pre_resolved_3d.as_ref(),
+            target_core_bounds,
         );
         let (chain_dto, chain_diags) = assemble_and_finalize_chain_viability(
             ChainViabilityBuildParts {
@@ -578,6 +581,9 @@ impl<S: VaultStorage> VaultService<S> {
         bio: &mut BiophysicsSummaryDto,
     ) -> (SolubleCoreCropDto, bool) {
         let mut crop = spine.core.soluble_core_crop.clone();
+        if crop.signal_peptide_cleavage_pos.is_some() {
+            bio.has_signal_peptide = true;
+        }
         if spine.core.tm_refuted {
             bio.tm_helices = 0;
             return (crop, true);
@@ -852,7 +858,10 @@ fn assemble_and_finalize_chain_viability(
         neff: parts.neff,
         homolog_count: parts.homolog_count,
         has_signal_peptide: bio.has_signal_peptide,
-        signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(&chain.residues),
+        signal_peptide_cleavage_pos: parts
+            .soluble_core_crop
+            .signal_peptide_cleavage_pos
+            .or_else(|| signal_peptide_cleavage_pos(&chain.residues)),
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         longest_idr: bio.longest_idr,
@@ -906,11 +915,13 @@ pub(super) fn scan_and_partition_chain_motifs(
     let atoms0_slice = aligned_3d.map(|p3d| p3d.atoms0.as_slice());
     let matched_motifs = crate::prosite::scan_sequence_motifs(residues, states_3di_slice, false);
     let spine_core = PrecomputedChainSpineCore::build(residues, pre_resolved_3d);
+    let cp = evaluate_cleavage_and_mature_profile(residues, intent);
     let ctx = ContextualMotifContext {
         residues,
         intent,
         has_signal_peptide,
         tm_helices,
+        target_core_bounds: [cp.target_core_start_1based, cp.target_core_end_1based],
         topology_spans,
         atoms0: atoms0_slice,
         states_3di: states_3di_slice,
@@ -929,32 +940,36 @@ pub(super) fn scan_and_partition_chain_motifs(
     out
 }
 
-fn partition_spine_chain_motifs(
-    spine: &PrecomputedChainSpine,
-    residues: &[Residue],
+struct SpineMotifPartitionSpec<'a> {
+    spine: &'a PrecomputedChainSpine,
+    residues: &'a [Residue],
     intent: ConstructCompartmentIntent,
     has_signal_peptide: bool,
     tm_helices: u8,
-    topology_spans: &[TopologySpanDto],
-) -> PartitionedChainMotifs {
-    let pre_resolved_3d = spine.pre_resolved_3d.as_ref();
-    let aligned_3d = pre_resolved_3d.filter(|p3d| p3d.atoms0.len() == residues.len());
+    target_core_bounds: [u16; 2],
+    topology_spans: &'a [TopologySpanDto],
+}
+
+fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
+    let pre_resolved_3d = spec.spine.pre_resolved_3d.as_ref();
+    let aligned_3d = pre_resolved_3d.filter(|p3d| p3d.atoms0.len() == spec.residues.len());
     let states_3di_slice = aligned_3d
         .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
-        .filter(|s| s.len() == residues.len());
+        .filter(|s| s.len() == spec.residues.len());
     let atoms0_slice = aligned_3d.map(|p3d| p3d.atoms0.as_slice());
     let ctx = ContextualMotifContext {
-        residues,
-        intent,
-        has_signal_peptide,
-        tm_helices,
-        topology_spans,
+        residues: spec.residues,
+        intent: spec.intent,
+        has_signal_peptide: spec.has_signal_peptide,
+        tm_helices: spec.tm_helices,
+        target_core_bounds: spec.target_core_bounds,
+        topology_spans: spec.topology_spans,
         atoms0: atoms0_slice,
         states_3di: states_3di_slice,
-        refuted_3d_metal_spans: &spine.core.refuted_3d_metal_spans,
-        verified_3d_hx3h_spans: &spine.core.verified_3d_hx3h_spans,
+        refuted_3d_metal_spans: &spec.spine.core.refuted_3d_metal_spans,
+        verified_3d_hx3h_spans: &spec.spine.core.verified_3d_hx3h_spans,
     };
-    let mut out = partition_chain_motifs(&spine.matched_motifs, &ctx);
+    let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
     if let Some(p3d) = pre_resolved_3d {
         for cf in &p3d.resolved_3d.bound_cofactors {
             let cf_str = cf.as_str().to_owned();
@@ -1055,9 +1070,20 @@ pub(super) fn partition_chain_motifs(
             {
                 continue;
             }
-            let span_suffix = m
-                .spans
-                .first()
+            let [core_s, core_e] = ctx.target_core_bounds;
+            let first_core_span = if core_e > 0 && core_s <= core_e && !m.spans.is_empty() {
+                let found = m
+                    .spans
+                    .iter()
+                    .find(|sp| sp.start_pos >= core_s && sp.end_pos <= core_e);
+                let Some(sp) = found else {
+                    continue;
+                };
+                Some(sp)
+            } else {
+                m.spans.first()
+            };
+            let span_suffix = first_core_span
                 .map(|sp| format!(" [{}..={}]", sp.start_pos, sp.end_pos))
                 .unwrap_or_default();
             let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());
@@ -1128,6 +1154,10 @@ fn append_sea_autoproteolysis_if_eligible(
         }
         let start_1based = u16::try_from(i + 1).unwrap_or(u16::MAX);
         let end_1based = start_1based.saturating_add(4);
+        let [core_s, core_e] = ctx.target_core_bounds;
+        if core_e > 0 && core_s <= core_e && (start_1based < core_s || end_1based > core_e) {
+            continue;
+        }
         let overlaps_ploop = ploop_spans
             .iter()
             .any(|&[ps, pe]| ps <= end_1based && pe >= start_1based);
@@ -1192,12 +1222,7 @@ fn evaluate_mature_buffer_and_boundary_caps_with_crop(
         .unwrap_or(residues);
     let mut buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
     buffer_audit.attach_3d_pi_for_residues(mature_slice, pi_3d);
-    let end_1based = u16::try_from(residues.len()).unwrap_or(u16::MAX).max(1);
-    let mut boundary_cap_audit = evaluate_terminal_boundary_caps(
-        residues,
-        cleavage_profile.mature_start_1based.max(1),
-        cleavage_profile.mature_end_1based.clamp(1, end_1based),
-    );
+    let mut boundary_cap_audit = evaluate_target_core_boundary_caps(residues, &cleavage_profile);
     if boundary_cap_audit.has_cap_defect()
         && soluble_core_crop.crop_applied
         && !soluble_core_crop.contains_transmembrane_helix()
@@ -1295,4 +1320,24 @@ fn attach_variants_and_finalize_diagnostics(
         .count();
     chain_dto.status = ConstructPreFlightStatus::from_counts(c_err, c_warn);
     chain_diags
+}
+
+fn scan_target_core_chemical_liabilities(
+    residues: &[Residue],
+    evo_3d: &ChainEvolutionaryAnd3dExtras,
+    target_core_bounds: [u16; 2],
+) -> Vec<ChemicalDegradationSiteDto> {
+    let mut sites = scan_coil_gated_chemical_liabilities_with_3d(
+        residues,
+        evo_3d.exposed_3d_mask.as_deref(),
+        evo_3d.structured_3d_core_mask.as_deref(),
+        evo_3d.hse_up_per_residue.as_deref(),
+    );
+    if target_core_bounds[1] > 0 && target_core_bounds[0] <= target_core_bounds[1] {
+        sites.retain(|site| {
+            site.pos_1based >= target_core_bounds[0]
+                && site.pos_1based.saturating_add(1) <= target_core_bounds[1]
+        });
+    }
+    sites
 }

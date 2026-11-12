@@ -887,20 +887,31 @@ fn build_propka_mature_domain_buffers(
     if mature_len == 0 {
         return (false, Vec::new(), Vec::new());
     }
+    let c_start =
+        usize::from(cleavage.target_core_start_1based.saturating_sub(1)).clamp(m_lo, m_hi);
+    let c_end = usize::from(cleavage.target_core_end_1based).clamp(c_start, m_hi);
+    let (c_lo, c_hi) = if c_end > c_start {
+        (c_start, c_end)
+    } else {
+        (m_lo, m_hi)
+    };
+    let core_len = c_hi.saturating_sub(c_lo).max(1);
     let mut atom_in_mature_mask = vec![false; atoms_len];
     let mut unmodeled_mature_residues = Vec::new();
-    let mut mapped_count = 0usize;
+    let mut core_mapped_count = 0usize;
     for q_idx in m_lo..m_hi {
         if let Some(Some(a_idx)) = proj.construct_to_atom.get(q_idx)
             && let Some(slot) = atom_in_mature_mask.get_mut(*a_idx)
         {
             *slot = true;
-            mapped_count += 1;
+            if (c_lo..c_hi).contains(&q_idx) {
+                core_mapped_count += 1;
+            }
         } else if let Some(&res) = construct_residues.get(q_idx) {
             unmodeled_mature_residues.push(res);
         }
     }
-    let cov_ok = mapped_count * 5 >= mature_len * 4;
+    let cov_ok = core_mapped_count * 5 >= core_len * 4;
     (cov_ok, atom_in_mature_mask, unmodeled_mature_residues)
 }
 

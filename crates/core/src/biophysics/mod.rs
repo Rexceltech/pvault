@@ -481,6 +481,7 @@ impl BiophysicsSummaryDto {
     }
 }
 
+pub mod cassette;
 pub mod composition;
 pub mod developability;
 pub mod isoelectric;
@@ -488,6 +489,7 @@ pub mod n_degron;
 pub mod predicate;
 pub mod soa_view;
 
+pub use self::cassette::*;
 pub use self::composition::*;
 pub use self::developability::*;
 pub use self::isoelectric::*;

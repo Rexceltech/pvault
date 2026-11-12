@@ -1179,6 +1179,21 @@ mod tests {
             .expect_err("invalid non-AA construct_seq must fail closed");
         assert!(bad_err.to_string().contains("canonical amino acid"));
 
+        // Step 1 C-terminal TEV + His6 wire contract and < 4096 B ceiling
+        let ctev_seq =
+            "GSHWPKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKGGSENLYFQGHHHHHH";
+        let ctev_val = mcp.call_tool(
+            "pvault_evaluate_construct",
+            &json!({ "construct_seq": ctev_seq }),
+        )?;
+        let cp = &ctev_val["chains"][0]["cleavage_profile"];
+        assert_eq!(cp["c_cleavage_pos_1based"].as_u64(), Some(73));
+        assert_eq!(cp["mature_end_1based"].as_u64(), Some(73));
+        assert_eq!(cp["target_core_start_1based"].as_u64(), Some(1));
+        assert_eq!(cp["target_core_end_1based"].as_u64(), Some(64));
+        let ctev_frame = crate::compaction::fit_tool_call_response(json!(99), ctev_val)?;
+        assert!(ctev_frame.len() < MAX_MCP_RESPONSE_BYTES);
+
         Ok(())
     }
 }

@@ -2,7 +2,10 @@
 //! (`INV-WAVE4-CORE-ANCHOR-UNION-1`), and compartment-aware 3D surface/dipole exclusion masks.
 
 use super::super::Residue;
-use super::super::developability::{ConstructCompartmentIntent, mark_coiled_coil_heptad_core_mask};
+use super::super::cassette::scan_terminal_engineering_cassettes;
+use super::super::developability::{
+    ConstructCompartmentIntent, MIN_MATURE_CORE_LEN, mark_coiled_coil_heptad_core_mask,
+};
 use super::aa_composition::AaComposition;
 use super::topology::signal_peptide_cleavage_pos;
 use super::topology_spans::{
@@ -377,8 +380,12 @@ fn collect_construct_topology_spans_and_anchors(
     append_coiled_coil_topology_spans(residues, seq_len_u16, &mut spans);
     trim_coiled_coil_terminal_pg_overhangs(residues, &mut spans);
 
-    let soluble_anchors =
-        filter_soluble_core_anchors(explicit_anchors, &spans, sp_end, seq_len_u16);
+    let soluble_anchors = filter_soluble_core_anchors(
+        explicit_anchors,
+        &spans,
+        sp_end,
+        ResidueSpan1Based::new(1, seq_len_u16),
+    );
     let metal_exclusions: Vec<ResidueSpan1Based> = soluble_anchors
         .iter()
         .filter(|a| a.kind == CoreAnchorKind::MetalCluster)
@@ -655,7 +662,7 @@ impl<'a> CoreCropWindowState<'a> {
     /// after terminal trimming (e.g., Type-I single-pass receptors like `DAG1_HUMAN`), partitions
     /// the range around internal TM spans, applies terminal IDR trimming to each non-TM segment,
     /// and selects the longest contiguous soluble domain ($\ge 40\text{ aa}$, `INV-CROP-TM-PARTITION-1`).
-    fn partition_around_internal_tm_spans(&mut self, seq_len: u16) {
+    fn partition_around_internal_tm_spans(&mut self, fallback_bounds: ResidueSpan1Based) {
         let internal_tms: Vec<&TopologySpanDto> = self
             .topology_spans
             .iter()
@@ -710,7 +717,7 @@ impl<'a> CoreCropWindowState<'a> {
             self.rationale.extend(seg_rat);
             self.crop_bounds = best_bounds;
         } else {
-            self.crop_bounds = ResidueSpan1Based::new(1, seq_len);
+            self.crop_bounds = fallback_bounds;
             self.rationale.clear();
             self.rationale.push(
                 "Multi-pass or short transmembrane topology lacks a contiguous >= 40 aa soluble domain; use Membrane/Detergent intent"
@@ -724,18 +731,23 @@ fn filter_soluble_core_anchors(
     explicit_anchors: &[ProtectedCoreAnchor],
     topology_spans: &[TopologySpanDto],
     sp_end: u8,
-    seq_len: u16,
+    core_bounds: ResidueSpan1Based,
 ) -> Vec<ProtectedCoreAnchor> {
     let sp_end_u16 = u16::from(sp_end);
+    let min_bound = core_bounds.start_pos.max(1);
+    let max_bound = core_bounds.end_pos;
     let mut active = Vec::with_capacity(explicit_anchors.len());
     for anchor in explicit_anchors {
-        let core_s = anchor.core_start_pos.max(1).min(seq_len);
-        let core_e = anchor.core_end_pos.max(1).min(seq_len);
+        if anchor.core_start_pos < min_bound || anchor.core_end_pos > max_bound {
+            continue;
+        }
+        let core_s = anchor.core_start_pos.max(min_bound).min(max_bound);
+        let core_e = anchor.core_end_pos.max(min_bound).min(max_bound);
         if core_s > core_e || (sp_end_u16 > 0 && core_s <= sp_end_u16) {
             continue;
         }
-        let mut comp_min = sp_end_u16.saturating_add(1).max(1);
-        let mut comp_max = seq_len;
+        let mut comp_min = sp_end_u16.saturating_add(1).max(min_bound);
+        let mut comp_max = max_bound;
         let mut overlaps_tm = false;
         for tm in topology_spans
             .iter()
@@ -769,6 +781,242 @@ fn filter_soluble_core_anchors(
     active
 }
 
+struct CassetteTopologyEvaluation {
+    sp_cleave: Option<u8>,
+    sp_span: Option<ResidueSpan1Based>,
+    topology_spans: Vec<TopologySpanDto>,
+    soluble_anchors: Vec<ProtectedCoreAnchor>,
+}
+
+fn resolve_cassette_signal_peptide(
+    core_slice: &[Residue],
+    core_s0: usize,
+    core_start_1based: u16,
+    outer_sp: Option<u8>,
+) -> (Option<u8>, Option<ResidueSpan1Based>, usize) {
+    if let Some(sp_outer) = outer_sp {
+        let mature_rel = usize::from(sp_outer)
+            .saturating_sub(core_s0)
+            .min(core_slice.len());
+        return (
+            Some(sp_outer),
+            Some(ResidueSpan1Based::new(1, u16::from(sp_outer))),
+            mature_rel,
+        );
+    }
+    if core_s0 > 0
+        && let Some(sp_rel) = signal_peptide_cleavage_pos(core_slice)
+        && let Ok(sp_full_u8) = u8::try_from(core_s0 + usize::from(sp_rel))
+    {
+        return (
+            Some(sp_full_u8),
+            Some(ResidueSpan1Based::new(
+                core_start_1based,
+                u16::from(sp_full_u8),
+            )),
+            usize::from(sp_rel).min(core_slice.len()),
+        );
+    }
+    (None, None, 0)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "core_s0 and core_slice.len() are bounded by residues.len() <= u16::MAX"
+)]
+fn evaluate_cassette_core_topology(
+    core_slice: &[Residue],
+    core_s0: usize,
+    outer_sp: Option<u8>,
+    explicit_anchors: &[ProtectedCoreAnchor],
+    tm_policy: TmSpanPolicy,
+) -> CassetteTopologyEvaluation {
+    let core_offset_u16 = core_s0 as u16;
+    let core_len_u16 = core_slice.len() as u16;
+    let core_bounds = ResidueSpan1Based::new(core_offset_u16 + 1, core_offset_u16 + core_len_u16);
+    let (sp_cleave, sp_span, mature_start_rel) =
+        resolve_cassette_signal_peptide(core_slice, core_s0, core_bounds.start_pos, outer_sp);
+    let sp_end = sp_cleave.unwrap_or(0);
+
+    let mut spans: Vec<TopologySpanDto> = Vec::new();
+    if let Some(sp) = sp_span {
+        spans.push(TopologySpanDto {
+            kind: TopologySpanKind::SignalPeptide,
+            start_pos: sp.start_pos,
+            end_pos: sp.end_pos,
+            peak_score: f32::from(sp.len()),
+            oligomer_state: None,
+            heptad_stutters: None,
+        });
+    }
+
+    let mut core_spans: Vec<TopologySpanDto> = Vec::new();
+    if tm_policy == TmSpanPolicy::IncludePredictedTm {
+        append_tm_topology_spans(core_slice, mature_start_rel, core_len_u16, &mut core_spans);
+    }
+    append_coiled_coil_topology_spans(core_slice, core_len_u16, &mut core_spans);
+    trim_coiled_coil_terminal_pg_overhangs(core_slice, &mut core_spans);
+    for mut s in core_spans {
+        s.start_pos = s.start_pos.saturating_add(core_offset_u16);
+        s.end_pos = s.end_pos.saturating_add(core_offset_u16);
+        spans.push(s);
+    }
+
+    let soluble_anchors =
+        filter_soluble_core_anchors(explicit_anchors, &spans, sp_end, core_bounds);
+    let metal_exclusions: Vec<ResidueSpan1Based> = soluble_anchors
+        .iter()
+        .filter(|a| a.kind == CoreAnchorKind::MetalCluster)
+        .map(|a| {
+            ResidueSpan1Based::new(
+                a.start_pos.saturating_sub(core_offset_u16),
+                a.end_pos.saturating_sub(core_offset_u16),
+            )
+        })
+        .collect();
+
+    let idr_ctx = MatureChainIdrScanCtx {
+        residues: core_slice,
+        mature_start: mature_start_rel,
+        seq_len_u16: core_len_u16,
+        metal_exclusions: &metal_exclusions,
+    };
+    let mut idr_spans: Vec<TopologySpanDto> = Vec::new();
+    append_seg_idr_topology_spans(&idr_ctx, &mut idr_spans);
+    append_idr_propensity_topology_spans(&idr_ctx, &mut idr_spans);
+    append_polar_sticker_idr_topology_spans(&idr_ctx, &mut idr_spans);
+    for mut s in idr_spans {
+        s.start_pos = s.start_pos.saturating_add(core_offset_u16);
+        s.end_pos = s.end_pos.saturating_add(core_offset_u16);
+        spans.push(s);
+    }
+    spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
+
+    CassetteTopologyEvaluation {
+        sp_cleave,
+        sp_span,
+        topology_spans: spans,
+        soluble_anchors,
+    }
+}
+
+struct CassetteCropParams<'a> {
+    residues: &'a [Residue],
+    core_s0: usize,
+    core_e0: usize,
+    outer_sp: Option<u8>,
+    pi: f32,
+    isoelectric_risk: IsoelectricRiskTier,
+    explicit_anchors: &'a [ProtectedCoreAnchor],
+    tm_policy: TmSpanPolicy,
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "residues.len(), core_s0, and core_e0 are bounded by u16::MAX"
+)]
+fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleCoreCropDto {
+    let seq_len = params.residues.len() as u16;
+    let core_slice = &params.residues[params.core_s0..params.core_e0];
+    let core_offset_u16 = params.core_s0 as u16;
+    let core_len_u16 = core_slice.len() as u16;
+    let core_bounds = ResidueSpan1Based::new(core_offset_u16 + 1, core_offset_u16 + core_len_u16);
+    let eval = evaluate_cassette_core_topology(
+        core_slice,
+        params.core_s0,
+        params.outer_sp,
+        params.explicit_anchors,
+        params.tm_policy,
+    );
+
+    let mut state =
+        CoreCropWindowState::new(&eval.topology_spans, &eval.soluble_anchors, core_bounds);
+    if let Some(sp) = eval.sp_span
+        && sp.end_pos >= core_bounds.start_pos
+    {
+        let cand_start = sp.end_pos.saturating_add(1);
+        if core_bounds
+            .end_pos
+            .saturating_sub(cand_start)
+            .saturating_add(1)
+            >= CoreCropWindowState::MIN_FOLDED_CORE_LEN
+        {
+            state.crop_bounds.start_pos = cand_start;
+            if sp.start_pos == 1 {
+                state.rationale.push(format!(
+                    "Trimmed N-terminal secretory signal peptide (aa 1..{})",
+                    sp.end_pos
+                ));
+            } else {
+                state.rationale.push(format!(
+                    "Trimmed masked N-terminal secretory signal peptide and upstream tag cassette (aa 1..{})",
+                    sp.end_pos
+                ));
+            }
+        }
+    }
+
+    state.apply_terminal_core_trims();
+    state.partition_around_internal_tm_spans(core_bounds);
+
+    if state.crop_bounds.start_pos == core_bounds.start_pos {
+        if let Some(sp_outer) = params.outer_sp {
+            let post_sp_start = u16::from(sp_outer).saturating_add(1);
+            if state
+                .crop_bounds
+                .end_pos
+                .saturating_sub(post_sp_start)
+                .saturating_add(1)
+                >= CoreCropWindowState::MIN_FOLDED_CORE_LEN
+            {
+                state.crop_bounds.start_pos = post_sp_start;
+                if params.core_s0 > 0 {
+                    state.rationale.insert(
+                        0,
+                        format!("Trimmed N-terminal secretory signal peptide (aa 1..{sp_outer})"),
+                    );
+                }
+            } else {
+                state.crop_bounds.start_pos = 1;
+            }
+        } else {
+            state.crop_bounds.start_pos = 1;
+        }
+    }
+    if state.crop_bounds.end_pos == core_bounds.end_pos {
+        state.crop_bounds.end_pos = seq_len;
+    }
+
+    if params.isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
+        state.rationale.push(format!(
+            "Isoelectric point pI={:.2} falls inside cytosolic pH 7.4 dead-zone [6.90, 7.90]; consider solubility tag or buffer pH shift",
+            params.pi
+        ));
+    }
+
+    let CoreCropWindowState {
+        crop_bounds,
+        rationale,
+        ..
+    } = state;
+    let start_pos = crop_bounds.start_pos;
+    let end_pos = crop_bounds.end_pos;
+    let trimmed_n = start_pos.saturating_sub(1);
+    let trimmed_c = seq_len.saturating_sub(end_pos);
+
+    SolubleCoreCropDto {
+        recommended_start_pos: start_pos,
+        recommended_end_pos: end_pos,
+        crop_applied: trimmed_n > 0 || trimmed_c > 0,
+        trimmed_n_term_residues: trimmed_n,
+        trimmed_c_term_residues: trimmed_c,
+        signal_peptide_cleavage_pos: eval.sp_cleave,
+        isoelectric_risk: params.isoelectric_risk,
+        topology_spans: eval.topology_spans,
+        rationale,
+    }
+}
+
 /// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
 /// topology span intervals, and pH 7.4 isoelectric dead-zone risk with explicit structural core anchors
 /// (`INV-WAVE4-CORE-ANCHOR-UNION-1`).
@@ -800,7 +1048,9 @@ fn compute_soluble_core_crop_impl(
     explicit_anchors: &[ProtectedCoreAnchor],
     tm_policy: TmSpanPolicy,
 ) -> SolubleCoreCropDto {
-    let seq_len = residues.len().min(usize::from(u16::MAX)) as u16;
+    let seq_len_usize = residues.len().min(usize::from(u16::MAX));
+    let residues = &residues[..seq_len_usize];
+    let seq_len = seq_len_usize as u16;
     if seq_len == 0 {
         return SolubleCoreCropDto {
             recommended_start_pos: 0,
@@ -819,6 +1069,22 @@ fn compute_soluble_core_crop_impl(
     let pi = comp.isoelectric_point();
     let isoelectric_risk = IsoelectricRiskTier::from_pi(pi);
     let sp_cleave = signal_peptide_cleavage_pos(residues);
+    let cassette = scan_terminal_engineering_cassettes(residues, sp_cleave);
+    let core_s0 = cassette.n_synthetic_end.min(seq_len_usize);
+    let core_e0 = cassette.c_synthetic_start.min(seq_len_usize).max(core_s0);
+    if (core_s0 > 0 || core_e0 < seq_len_usize) && (core_e0 - core_s0) >= MIN_MATURE_CORE_LEN {
+        return compute_cassette_aware_core_crop(&CassetteCropParams {
+            residues,
+            core_s0,
+            core_e0,
+            outer_sp: sp_cleave,
+            pi,
+            isoelectric_risk,
+            explicit_anchors,
+            tm_policy,
+        });
+    }
+
     let sp_end = sp_cleave.unwrap_or(0);
     let sp_end_u16 = u16::from(sp_end);
 
@@ -849,7 +1115,7 @@ fn compute_soluble_core_crop_impl(
     }
 
     state.apply_terminal_core_trims();
-    state.partition_around_internal_tm_spans(seq_len);
+    state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len));
 
     if isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
         state.rationale.push(format!(
