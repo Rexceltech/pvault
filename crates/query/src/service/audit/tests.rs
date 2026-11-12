@@ -2636,4 +2636,21 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
             .any(|d| d.code == "SIGNAL_PEPTIDE_DETECTED"),
         "Misordered tag before SP must NOT emit Pass SIGNAL_PEPTIDE_DETECTED"
     );
+
+    // Unpartitionable SP + MultiPassTM + C-His6 under Membrane intent keeps crop_applied == false and TERMINAL_BOUNDARY_CAP_PASS
+    let multipass_tm_fasta = ">sp_multipass_chis\nMKTIIALSYIFCLVFAKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLEHHHHHH";
+    let mut q_mem = ConstructAuditQuery::new(multipass_tm_fasta);
+    q_mem.intent = ConstructCompartmentIntent::Membrane;
+    let rep_mem = svc
+        .audit_construct(&q_mem)
+        .expect("SP + MultiPassTM + C-His6 Membrane audit");
+    assert!(!rep_mem.chains[0].soluble_core_crop.crop_applied);
+    assert!(
+        rep_mem
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
+        "Membrane multi-pass TM construct with unpartitionable fallback must preserve TERMINAL_BOUNDARY_CAP_PASS: {:?}",
+        rep_mem.diagnostics
+    );
 }

@@ -662,7 +662,9 @@ impl<'a> CoreCropWindowState<'a> {
     /// after terminal trimming (e.g., Type-I single-pass receptors like `DAG1_HUMAN`), partitions
     /// the range around internal TM spans, applies terminal IDR trimming to each non-TM segment,
     /// and selects the longest contiguous soluble domain ($\ge 40\text{ aa}$, `INV-CROP-TM-PARTITION-1`).
-    fn partition_around_internal_tm_spans(&mut self, fallback_bounds: ResidueSpan1Based) {
+    /// Returns `true` when unpartitionable multi-pass/short TM topology resets `self.crop_bounds`
+    /// to `fallback_bounds` (lacking any $\ge 40\text{ aa}$ soluble domain).
+    fn partition_around_internal_tm_spans(&mut self, fallback_bounds: ResidueSpan1Based) -> bool {
         let internal_tms: Vec<&TopologySpanDto> = self
             .topology_spans
             .iter()
@@ -673,7 +675,7 @@ impl<'a> CoreCropWindowState<'a> {
             })
             .collect();
         if internal_tms.is_empty() {
-            return;
+            return false;
         }
 
         let mut segments: Vec<ResidueSpan1Based> = Vec::new();
@@ -716,6 +718,7 @@ impl<'a> CoreCropWindowState<'a> {
             ));
             self.rationale.extend(seg_rat);
             self.crop_bounds = best_bounds;
+            false
         } else {
             self.crop_bounds = fallback_bounds;
             self.rationale.clear();
@@ -723,6 +726,7 @@ impl<'a> CoreCropWindowState<'a> {
                 "Multi-pass or short transmembrane topology lacks a contiguous >= 40 aa soluble domain; use Membrane/Detergent intent"
                     .to_owned(),
             );
+            true
         }
     }
 }
@@ -911,6 +915,45 @@ struct CassetteCropParams<'a> {
     tm_policy: TmSpanPolicy,
 }
 
+impl CassetteCropParams<'_> {
+    fn snap_preserved_cassette_termini(
+        &self,
+        state: &mut CoreCropWindowState<'_>,
+        core_bounds: ResidueSpan1Based,
+        seq_len: u16,
+    ) {
+        if state.crop_bounds.start_pos == core_bounds.start_pos {
+            if let Some(sp_outer) = self.outer_sp {
+                let post_sp_start = u16::from(sp_outer).saturating_add(1);
+                if state
+                    .crop_bounds
+                    .end_pos
+                    .saturating_sub(post_sp_start)
+                    .saturating_add(1)
+                    >= CoreCropWindowState::MIN_FOLDED_CORE_LEN
+                {
+                    state.crop_bounds.start_pos = post_sp_start;
+                    if self.core_s0 > 0 {
+                        state.rationale.insert(
+                            0,
+                            format!(
+                                "Trimmed N-terminal secretory signal peptide (aa 1..{sp_outer})"
+                            ),
+                        );
+                    }
+                } else {
+                    state.crop_bounds.start_pos = 1;
+                }
+            } else {
+                state.crop_bounds.start_pos = 1;
+            }
+        }
+        if state.crop_bounds.end_pos == core_bounds.end_pos {
+            state.crop_bounds.end_pos = seq_len;
+        }
+    }
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "residues.len(), core_s0, and core_e0 are bounded by u16::MAX"
@@ -957,34 +1000,10 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     }
 
     state.apply_terminal_core_trims();
-    state.partition_around_internal_tm_spans(core_bounds);
-
-    if state.crop_bounds.start_pos == core_bounds.start_pos {
-        if let Some(sp_outer) = params.outer_sp {
-            let post_sp_start = u16::from(sp_outer).saturating_add(1);
-            if state
-                .crop_bounds
-                .end_pos
-                .saturating_sub(post_sp_start)
-                .saturating_add(1)
-                >= CoreCropWindowState::MIN_FOLDED_CORE_LEN
-            {
-                state.crop_bounds.start_pos = post_sp_start;
-                if params.core_s0 > 0 {
-                    state.rationale.insert(
-                        0,
-                        format!("Trimmed N-terminal secretory signal peptide (aa 1..{sp_outer})"),
-                    );
-                }
-            } else {
-                state.crop_bounds.start_pos = 1;
-            }
-        } else {
-            state.crop_bounds.start_pos = 1;
-        }
-    }
-    if state.crop_bounds.end_pos == core_bounds.end_pos {
-        state.crop_bounds.end_pos = seq_len;
+    let unpartitionable_tm_fallback =
+        state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len));
+    if !unpartitionable_tm_fallback {
+        params.snap_preserved_cassette_termini(&mut state, core_bounds, seq_len);
     }
 
     if params.isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
@@ -1115,7 +1134,7 @@ fn compute_soluble_core_crop_impl(
     }
 
     state.apply_terminal_core_trims();
-    state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len));
+    let _ = state.partition_around_internal_tm_spans(ResidueSpan1Based::new(1, seq_len));
 
     if isoelectric_risk == IsoelectricRiskTier::CytosolicDeadZone {
         state.rationale.push(format!(

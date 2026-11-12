@@ -2413,5 +2413,32 @@ mod tests {
             evaluate_target_core_boundary_caps(&clean_dom, &prof_clean).defect_locus,
             evaluate_target_core_boundary_caps(&c_his_dom, &prof_chis).defect_locus
         );
+
+        // Unpartitionable multi-pass TM + SP + tag (no >= 40 aa soluble domain) must reset to 1..=seq_len with crop_applied == false
+        let multipass_tm_body =
+            "KDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDK";
+        let sp_tm_chis = parse_seq(&format!("MKTIIALSYIFCLVFA{multipass_tm_body}LEHHHHHH"));
+        let crop_sp_tm_chis = compute_soluble_core_crop(&sp_tm_chis);
+        assert!(
+            !crop_sp_tm_chis.crop_applied,
+            "Unpartitionable SP + MultiPassTM + C-His6 must not falsely report crop_applied: {crop_sp_tm_chis:?}"
+        );
+        assert_eq!(crop_sp_tm_chis.recommended_start_pos, 1);
+        assert_eq!(
+            usize::from(crop_sp_tm_chis.recommended_end_pos),
+            sp_tm_chis.len()
+        );
+
+        let sp_nhis_tm = parse_seq(&format!("MKTIIALSYIFCLVFAHHHHHHSSG{multipass_tm_body}"));
+        let crop_sp_nhis_tm = compute_soluble_core_crop(&sp_nhis_tm);
+        assert!(
+            !crop_sp_nhis_tm.crop_applied,
+            "Unpartitionable SP + N-His6 + MultiPassTM must not falsely report crop_applied: {crop_sp_nhis_tm:?}"
+        );
+        assert_eq!(crop_sp_nhis_tm.recommended_start_pos, 1);
+        assert_eq!(
+            usize::from(crop_sp_nhis_tm.recommended_end_pos),
+            sp_nhis_tm.len()
+        );
     }
 }
