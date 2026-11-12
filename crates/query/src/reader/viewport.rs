@@ -8,8 +8,9 @@ use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
 use pvault_core::prosite::mark_catalytic_and_cofactor_conserved_residues;
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, ConstructDefect, DeltaOp, MemberPos,
-    Percentage, QueryPos, RawClusterMeta, Residue, RowWindow, SeqId, SequenceDelta, TaxId,
+    CentroidCol, CentroidCol0, CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow,
+    ConstructDefect, DeltaOp, FrameProjection, MemberPos, ModelAtom, ModelAtomIdx0, Percentage,
+    QueryPos, RawClusterMeta, Residue, RowWindow, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -113,12 +114,38 @@ pub struct ConstructViolationEvalSpec<'a> {
     pub query: &'a [Residue],
     pub centroid: &'a [Residue],
     pub clade_profile: Option<&'a CladeConservationProfile>,
-    pub contact_positions: &'a [u16],
+    /// Projected, sorted `0-based` cluster centroid columns (`CentroidCol0`) carrying `.p3d` cofactor contacts
+    /// (`INV-COFACTOR-AND-ENTROPY-3D-PROJ-1`).
+    pub contact_positions: &'a [CentroidCol0],
     pub is_exact_vault_member: bool,
     /// `true` when the caller anchored an explicit reference cluster/parent (`cluster_selector`,
     /// `batch_construct_seqs`, `dms_span_1idx`, or MSA viewport inspection); `false` for unanchored
     /// standalone FASTA construct audits (`INV-WAVE5-CLADE-ENTROPY-1`).
     pub has_explicit_reference_parent: bool,
+}
+
+/// Projects raw `.p3d` `0-based` `ModelAtom` `cofactor_contact_positions` onto `0-based` cluster
+/// centroid columns (`CentroidCol0`) via [`FrameProjection<ModelAtom, CentroidCol>`]
+/// (`INV-COFACTOR-AND-ENTROPY-3D-PROJ-1`).
+#[must_use]
+pub fn project_model_atom_contacts_to_centroid_cols(
+    active_3d_residues: &[Residue],
+    centroid_residues: &[Residue],
+    raw_atom_contacts: &[u16],
+) -> Vec<CentroidCol0> {
+    if raw_atom_contacts.is_empty() || active_3d_residues.is_empty() || centroid_residues.is_empty()
+    {
+        return Vec::new();
+    }
+    let proj =
+        FrameProjection::<ModelAtom, CentroidCol>::build(active_3d_residues, centroid_residues);
+    let mut out: Vec<CentroidCol0> = raw_atom_contacts
+        .iter()
+        .filter_map(|&raw_atom| ModelAtomIdx0::new(raw_atom).and_then(|a| proj.project_0based(a)))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Unified domain-envelope alignment and violation report shared by `audit`, MCP, and viewport surfaces.
@@ -986,7 +1013,8 @@ fn collect_construct_violations(
         if c >= c_len {
             continue;
         }
-        let in_cofactor = spec.contact_positions.contains(&col_stat.col_idx.0);
+        let in_cofactor = CentroidCol0::from_centroid_pos(col_stat.col_idx)
+            .is_some_and(|col0| spec.contact_positions.contains(&col0));
         if !passes_smoothed_clade_conservation_gate(col_stat) && !in_cofactor {
             continue;
         }
@@ -1039,11 +1067,9 @@ fn collect_construct_violations(
     );
 
     violations.sort_by_key(|v| {
-        (
-            v.severity_tier,
-            !spec.contact_positions.contains(&v.centroid_col.0),
-            v.centroid_col.0,
-        )
+        let is_cofactor = CentroidCol0::from_centroid_pos(v.centroid_col)
+            .is_some_and(|col0| spec.contact_positions.contains(&col0));
+        (v.severity_tier, !is_cofactor, v.centroid_col.0)
     });
     violations
 }
@@ -1057,8 +1083,9 @@ fn append_extra_cofactor_contact_violations(
     violations: &mut Vec<ConstructViolation>,
 ) {
     let c_len = spec.centroid.len().min(query_at_centroid_col.len());
-    for &c_idx in spec.contact_positions {
-        let c = usize::from(c_idx);
+    for &col0 in spec.contact_positions {
+        let c_idx = col0.get();
+        let c = col0.as_usize();
         if c >= c_len || violations.iter().any(|v| v.centroid_col.0 == c_idx) {
             continue;
         }
@@ -1092,7 +1119,7 @@ fn append_extra_cofactor_contact_violations(
             },
         ) {
             violations.push(ConstructViolation {
-                centroid_col: CentroidPos(c_idx),
+                centroid_col: col0.to_centroid_pos(),
                 conserved_residue: col_stat.dominant_residue,
                 defect,
                 shannon_entropy_bits: col_stat.smoothed_entropy_bits,

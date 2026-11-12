@@ -72,23 +72,27 @@ pub fn evaluate_3d_geometry_report_with_entropy(
 ) -> anyhow::Result<Geometry3dReportDto> {
     let seq_len = seq_residues.len();
     for pair in contact_pairs {
-        let r1 = pair.r1.0 as usize;
-        let r2 = pair.r2.0 as usize;
-        if r1 >= seq_len || r2 >= seq_len {
-            anyhow::bail!("Residue pair ({r1}, {r2}) out of bounds for sequence len {seq_len}");
+        let r1_0 = pair.r1.to_0based().as_usize();
+        let r2_0 = pair.r2.to_0based().as_usize();
+        if r1_0 >= seq_len || r2_0 >= seq_len {
+            anyhow::bail!(
+                "1-based residue pair ({}, {}) out of bounds for sequence len {seq_len} (valid range: 1..={seq_len})",
+                pair.r1.get(),
+                pair.r2.get()
+            );
         }
     }
 
     let mut pair_distances = Vec::with_capacity(contact_pairs.len());
     for pair in contact_pairs {
-        let r1 = pair.r1.0 as usize;
-        let r2 = pair.r2.0 as usize;
+        let r1_0 = pair.r1.to_0based().as_usize();
+        let r2_0 = pair.r2.to_0based().as_usize();
         let seg1 = ensemble
             .state0
-            .reconstruct_segment(seq_residues, r1..r1 + 1)?;
+            .reconstruct_segment(seq_residues, r1_0..r1_0 + 1)?;
         let seg2 = ensemble
             .state0
-            .reconstruct_segment(seq_residues, r2..r2 + 1)?;
+            .reconstruct_segment(seq_residues, r2_0..r2_0 + 1)?;
         let a1 = &seg1[0];
         let a2 = &seg2[0];
 
@@ -98,9 +102,9 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         let cb_rounded = (cb_dist * 1000.0).round() / 1000.0;
 
         pair_distances.push(ResidueContactMeasurementDto {
-            r1: pair.r1.0,
-            r2: pair.r2.0,
-            anchor_blocks_decoded: [r1 / ANCHOR_STRIDE, r2 / ANCHOR_STRIDE],
+            r1: pair.r1.get(),
+            r2: pair.r2.get(),
+            anchor_blocks_decoded: [r1_0 / ANCHOR_STRIDE, r2_0 / ANCHOR_STRIDE],
             ca_ca_angstroms: ca_rounded,
             cb_cb_angstroms: cb_rounded,
             contact_8a: cb_dist <= 8.0,
@@ -352,5 +356,58 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let coords0 = state0.reconstruct_full(&residues)?;
         let coords1 = frame1.reconstruct_full(&residues)?;
         Ok(compute_backbone_rmsd(&coords0, &coords1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::ModelAtomPos1;
+
+    #[test]
+    fn residue_contact_query_enforces_1based_bounds_and_echoes_1based_indices() -> anyhow::Result<()>
+    {
+        assert!(ModelAtomPos1::new(0).is_none());
+        assert!(ResidueContactQuery::from_1based(0, 1).is_none());
+        assert!(ResidueContactQuery::from_1based(1, 0).is_none());
+
+        let seq = [
+            Residue::A,
+            Residue::C,
+            Residue::D,
+            Residue::E,
+            Residue::F,
+            Residue::G,
+        ];
+        let atoms = synthesize_ideal_backbone(&seq, &[(-1.0, -0.8, core::f32::consts::PI); 6]);
+        let state0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None)?;
+        let ensemble = StoredEnsemble3D {
+            state0,
+            variant_deltas: Vec::new(),
+        };
+        let p_first_last = ResidueContactQuery::from_1based(1, 6)
+            .ok_or_else(|| anyhow::anyhow!("expected valid 1-based pair"))?;
+        let report = evaluate_3d_geometry_report(
+            1,
+            "TEST_1".to_owned(),
+            &seq,
+            &ensemble,
+            None,
+            &[p_first_last],
+        )?;
+        assert_eq!(report.pair_distances.len(), 1);
+        assert_eq!(report.pair_distances[0].r1, 1);
+        assert_eq!(report.pair_distances[0].r2, 6);
+        assert_eq!(report.pair_distances[0].anchor_blocks_decoded, [0, 0]);
+        assert!(report.pair_distances[0].ca_ca_angstroms > 0.0);
+
+        let p_oob = ResidueContactQuery::from_1based(1, 7)
+            .ok_or_else(|| anyhow::anyhow!("expected non-zero 1-based pair"))?;
+        assert!(
+            evaluate_3d_geometry_report(1, "TEST_1".to_owned(), &seq, &ensemble, None, &[p_oob])
+                .is_err()
+        );
+        Ok(())
     }
 }

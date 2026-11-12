@@ -3,15 +3,19 @@
 
 use super::super::VaultService;
 use super::super::colabfold::extract_bracket_tag;
-use super::super::discovery::PrecomputedCluster3d;
+use super::chain_eval::PrecomputedChainSpine;
 use super::dto::OrthologBackupDto;
 use crate::colabfold::{MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle};
 use crate::reader::VaultConservationExt;
 use crate::reader::search::TransitiveClusterHit;
 use pvault_core::biophysics::{
-    BiophysicsSummaryDto, InterDomainLinkerAuditDto, audit_inter_domain_linkers,
+    BiophysicsSummaryDto, InterDomainLinkerAuditDto, audit_inter_domain_linkers_with_optional_ca,
 };
-use pvault_core::types::{ClusterId, EcNumber, Residue, SeqId, SubcellularLocation};
+use pvault_core::blosum::BLOSUM62_SCORES;
+use pvault_core::types::{
+    Canonical, CanonicalPos1, ClusterId, Construct, EcNumber, FrameProjection, Member, MemberPos0,
+    Residue, SeqId, SubcellularLocation,
+};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 
@@ -51,38 +55,156 @@ pub(super) fn extract_chain_header_annotations(
     ec.map(|e| e.top_level_class())
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ResolvedDomainRecord {
+    canon_span_1based: [u16; 2],
+    seq_id: Option<SeqId>,
+}
+
+fn project_member_domain_onto_construct_tail(
+    member_seq: &[Residue],
+    rem_construct: &[Residue],
+    offset_0based: usize,
+) -> Option<[u16; 2]> {
+    if member_seq.is_empty() || rem_construct.is_empty() {
+        return None;
+    }
+    let proj = FrameProjection::<Member, Construct>::build(member_seq, rem_construct);
+    let mut mapped_count = 0usize;
+    let mut conserved_count = 0usize;
+    let mut first_rel: Option<usize> = None;
+    let mut last_rel: Option<usize> = None;
+    for (m_idx, &m_res) in member_seq.iter().enumerate() {
+        if let Some(m0) = MemberPos0::try_from_usize(m_idx)
+            && let Some(c0) = proj.project_0based(m0)
+        {
+            let c_rel = c0.as_usize();
+            let Some(&c_res) = rem_construct.get(c_rel) else {
+                continue;
+            };
+            mapped_count += 1;
+            if m_res == c_res || BLOSUM62_SCORES[m_res.as_usize()][c_res.as_usize()] > 0 {
+                conserved_count += 1;
+            }
+            first_rel = Some(first_rel.map_or(c_rel, |prev| prev.min(c_rel)));
+            last_rel = Some(last_rel.map_or(c_rel, |prev| prev.max(c_rel)));
+        }
+    }
+    if mapped_count * 10 < member_seq.len() * 7 || conserved_count * 2 < mapped_count {
+        return None;
+    }
+    let (s_rel, e_rel) = (first_rel?, last_rel?);
+    if e_rel < s_rel {
+        return None;
+    }
+    let s1 = u16::try_from(offset_0based.checked_add(s_rel)?.checked_add(1)?).ok()?;
+    let e1 = u16::try_from(offset_0based.checked_add(e_rel)?.checked_add(1)?).ok()?;
+    (s1 <= e1).then_some([s1, e1])
+}
+
+fn project_canonical_domains_with_parent(
+    parent_seq: &[Residue],
+    construct_residues: &[Residue],
+    records: &[ResolvedDomainRecord],
+) -> Vec<[u16; 2]> {
+    let proj = FrameProjection::<Canonical, Construct>::build(parent_seq, construct_residues);
+    let mut out: Vec<[u16; 2]> = Vec::with_capacity(records.len());
+    let mut prev_end_1b = 0u16;
+    for rec in records {
+        let [cs, ce] = rec.canon_span_1based;
+        if cs == 0 || ce < cs || usize::from(ce) > parent_seq.len() {
+            continue;
+        }
+        let canon_len = usize::from(ce - cs) + 1;
+        let mut mapped = 0usize;
+        let mut first_q: Option<u16> = None;
+        let mut last_q: Option<u16> = None;
+        for c_pos in cs..=ce {
+            if let Some(cp1) = CanonicalPos1::new(c_pos)
+                && let Some(qp1) = proj.project_1based(cp1)
+            {
+                let q = qp1.get();
+                mapped += 1;
+                first_q = Some(first_q.map_or(q, |prev| prev.min(q)));
+                last_q = Some(last_q.map_or(q, |prev| prev.max(q)));
+            }
+        }
+        if mapped * 10 < canon_len * 7 {
+            continue;
+        }
+        if let (Some(qs), Some(qe)) = (first_q, last_q)
+            && qs <= qe
+            && qs > prev_end_1b
+        {
+            out.push([qs, qe]);
+            prev_end_1b = qe;
+        }
+    }
+    out
+}
+
 impl<S: VaultStorage> VaultService<S> {
     pub(super) fn evaluate_chain_inter_domain_linkers(
         &self,
         chain: &ParsedFastaChain,
         matched_seq_id: Option<u32>,
         matched_accession: Option<&str>,
-        pre_resolved_3d: Option<&PrecomputedCluster3d>,
+        spine: &PrecomputedChainSpine,
         target_core_bounds: [u16; 2],
     ) -> Vec<InterDomainLinkerAuditDto> {
-        let mut domain_spans = matched_seq_id
+        let mut records = matched_seq_id
             .and_then(SeqId::new)
-            .map(|sid| self.resolve_domain_spans_for_seq_id(sid))
+            .map(|sid| self.resolve_domain_records_for_seq_id(sid))
             .unwrap_or_default();
-        if domain_spans.len() < 2 {
+        if records.len() < 2 {
             for cand in [matched_accession, chain.header.split_whitespace().next()]
                 .into_iter()
                 .flatten()
             {
                 if !cand.is_empty() {
-                    let spans = self.resolve_domain_spans_by_stem_fast(cand);
-                    if spans.len() >= 2 {
-                        domain_spans = spans;
+                    let found = self.resolve_domain_records_by_stem_fast(cand);
+                    if found.len() >= 2 {
+                        records = found;
                         break;
                     }
                 }
             }
         }
-        let ca_coords: Option<Vec<[f32; 3]>> = pre_resolved_3d
-            .filter(|p3d| p3d.atoms0.len() == chain.residues.len())
-            .map(|p3d| p3d.atoms0.iter().map(|a| a.ca).collect());
-        let mut linkers =
-            audit_inter_domain_linkers(&chain.residues, &domain_spans, ca_coords.as_deref());
+        if records.len() < 2 {
+            return Vec::new();
+        }
+
+        let projected_spans = self.project_domain_records_onto_construct(
+            &records,
+            &chain.residues,
+            matched_seq_id,
+            spine,
+        );
+        if projected_spans.len() < 2 {
+            return Vec::new();
+        }
+
+        let ca_coords: Option<Vec<Option<[f32; 3]>>> = spine
+            .pre_resolved_3d
+            .as_ref()
+            .zip(spine.core.projection.as_ref())
+            .map(|(p3d, proj)| {
+                (0..chain.residues.len())
+                    .map(|q_idx| {
+                        proj.construct_to_atom
+                            .get(q_idx)
+                            .copied()
+                            .flatten()
+                            .and_then(|a_idx| p3d.atoms0.get(a_idx))
+                            .map(|a| a.ca)
+                    })
+                    .collect()
+            });
+        let mut linkers = audit_inter_domain_linkers_with_optional_ca(
+            &chain.residues,
+            &projected_spans,
+            ca_coords.as_deref(),
+        );
         let [core_s, core_e] = target_core_bounds;
         if core_e > 0 && core_s <= core_e {
             linkers.retain(|lnk| lnk.start_1based >= core_s && lnk.end_1based <= core_e);
@@ -90,7 +212,77 @@ impl<S: VaultStorage> VaultService<S> {
         linkers
     }
 
-    fn resolve_domain_spans_for_seq_id(&self, seq_id: SeqId) -> Vec<[u16; 2]> {
+    fn project_domain_records_onto_construct(
+        &self,
+        records: &[ResolvedDomainRecord],
+        construct_residues: &[Residue],
+        matched_seq_id: Option<u32>,
+        spine: &PrecomputedChainSpine,
+    ) -> Vec<[u16; 2]> {
+        let mut ordered = records.to_vec();
+        ordered.sort_unstable_by_key(|r| r.canon_span_1based);
+        ordered.dedup_by_key(|r| r.canon_span_1based);
+
+        let mut member_spans: Vec<[u16; 2]> = Vec::with_capacity(ordered.len());
+        let mut search_offset = 0usize;
+        for rec in &ordered {
+            if search_offset >= construct_residues.len() {
+                break;
+            }
+            let Some(sid) = rec.seq_id else {
+                continue;
+            };
+            let Ok(member_seq) = self.reader.decode_sequence(sid) else {
+                continue;
+            };
+            if let Some([s1, e1]) = project_member_domain_onto_construct_tail(
+                &member_seq,
+                &construct_residues[search_offset..],
+                search_offset,
+            ) {
+                member_spans.push([s1, e1]);
+                search_offset = usize::from(e1);
+            }
+        }
+        if member_spans.len() >= 2 {
+            return member_spans;
+        }
+
+        let max_canon_end = ordered
+            .iter()
+            .map(|r| usize::from(r.canon_span_1based[1]))
+            .max()
+            .unwrap_or(0);
+        if max_canon_end == 0 {
+            return Vec::new();
+        }
+        if let Some(sid) = matched_seq_id.and_then(SeqId::new)
+            && let Ok(parent_seq) = self.reader.decode_sequence(sid)
+            && parent_seq.len() >= max_canon_end
+        {
+            let spans =
+                project_canonical_domains_with_parent(&parent_seq, construct_residues, &ordered);
+            if spans.len() >= 2 {
+                return spans;
+            }
+        }
+        if let Some(p3d) = spine.pre_resolved_3d.as_ref()
+            && p3d.resolved_3d.span.is_none_or(|s| s.start.0 == 0)
+            && p3d.active_3d_residues().len() >= max_canon_end
+        {
+            let spans = project_canonical_domains_with_parent(
+                p3d.active_3d_residues(),
+                construct_residues,
+                &ordered,
+            );
+            if spans.len() >= 2 {
+                return spans;
+            }
+        }
+        Vec::new()
+    }
+
+    fn resolve_domain_records_for_seq_id(&self, seq_id: SeqId) -> Vec<ResolvedDomainRecord> {
         let Some(dom) = self.reader.domain_sidecar() else {
             return Vec::new();
         };
@@ -109,24 +301,27 @@ impl<S: VaultStorage> VaultService<S> {
             .filter_map(|&raw_sid| {
                 let sid = SeqId::new(raw_sid)?;
                 let (s, e) = dom.domain_bounds_for_seq(sid)?;
-                Some([s.get(), e.get()])
+                Some(ResolvedDomainRecord {
+                    canon_span_1based: [s.get(), e.get()],
+                    seq_id: Some(sid),
+                })
             })
             .collect()
     }
 
-    fn resolve_domain_spans_by_stem_fast(&self, uniprot_stem: &str) -> Vec<[u16; 2]> {
+    fn resolve_domain_records_by_stem_fast(&self, uniprot_stem: &str) -> Vec<ResolvedDomainRecord> {
         let stem = pvault_storage::pdom::extract_uniprot_protein_stem(uniprot_stem);
         if stem.is_empty() {
             return Vec::new();
         }
-        let spans = self.scan_domain_spans_by_exact_stem_prefix(stem);
+        let spans = self.scan_domain_records_by_exact_stem_prefix(stem);
         if spans.len() >= 2 {
             return spans;
         }
         if let Some(ref p3d) = self.structure_vault {
             for cid in p3d.resolve_join(pvault_storage::p3d::CrossTableJoinKey::ByAccession(stem)) {
                 if let Some(sec) = p3d.secondary_accession(cid) {
-                    let bridged = self.scan_domain_spans_by_exact_stem_prefix(
+                    let bridged = self.scan_domain_records_by_exact_stem_prefix(
                         pvault_storage::pdom::extract_uniprot_protein_stem(sec),
                     );
                     if bridged.len() >= 2 {
@@ -138,7 +333,7 @@ impl<S: VaultStorage> VaultService<S> {
         spans
     }
 
-    fn scan_domain_spans_by_exact_stem_prefix(&self, stem: &str) -> Vec<[u16; 2]> {
+    fn scan_domain_records_by_exact_stem_prefix(&self, stem: &str) -> Vec<ResolvedDomainRecord> {
         if stem.is_empty() {
             return Vec::new();
         }
@@ -153,7 +348,7 @@ impl<S: VaultStorage> VaultService<S> {
                 if pvault_storage::pdom::extract_uniprot_protein_stem(acc)
                     .eq_ignore_ascii_case(stem)
                 {
-                    let csr_spans = self.resolve_domain_spans_for_seq_id(*seq_id);
+                    let csr_spans = self.resolve_domain_records_for_seq_id(*seq_id);
                     if csr_spans.len() >= 2 {
                         return csr_spans;
                     }
@@ -167,15 +362,21 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             if let Some((s, e)) = dom.and_then(|d| d.domain_bounds_for_seq(seq_id)) {
-                spans.push([s.get(), e.get()]);
+                spans.push(ResolvedDomainRecord {
+                    canon_span_1based: [s.get(), e.get()],
+                    seq_id: Some(seq_id),
+                });
             } else if let Some(sp) =
                 pvault_storage::metadata::index::parse_accession_residue_span(&acc)
             {
-                spans.push([sp.start.0.saturating_add(1), sp.end_exclusive()]);
+                spans.push(ResolvedDomainRecord {
+                    canon_span_1based: [sp.start.0.saturating_add(1), sp.end_exclusive()],
+                    seq_id: Some(seq_id),
+                });
             }
         }
-        spans.sort_unstable();
-        spans.dedup();
+        spans.sort_unstable_by_key(|r| r.canon_span_1based);
+        spans.dedup_by_key(|r| r.canon_span_1based);
         spans
     }
 

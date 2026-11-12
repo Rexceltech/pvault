@@ -480,6 +480,7 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
         ch.cofactor_hints.clear();
         if has_suite {
             ch.construct_fitness = None;
+            ch.soluble_core_crop = None;
         }
     }
 }

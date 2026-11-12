@@ -558,24 +558,7 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(p3d_ctx) =
             self.resolve_chain_precomputed_3d("", req.construct_residues, Some(req.cluster_id))
         else {
-            let soluble_core_crop =
-                PrecomputedChainSpineCore::build(req.construct_residues, None).soluble_core_crop;
-            let construct_rescue = req.rescue_spec.map(|_| ConstructRescueReportDto {
-                n_degron_audit: evaluate_n_degron_audit(req.construct_residues),
-                pross_rescue_mutations: Vec::new(),
-                serp_patches: Vec::new(),
-                rescue_note: Some(
-                    "No linked .p3d 3D structure for cluster; 3D PROSS/SERp rescue omitted."
-                        .to_owned(),
-                ),
-            });
-            return PreparedCluster3dConstructAudit {
-                bound_cofactors: Vec::new(),
-                cofactor_contact_positions: Vec::new(),
-                surface_audit: None,
-                construct_rescue,
-                soluble_core_crop,
-            };
+            return build_no_3d_cluster_construct_audit(req);
         };
         let spine_core = PrecomputedChainSpineCore::build(req.construct_residues, Some(&p3d_ctx));
         let mut soluble_core_crop = spine_core.soluble_core_crop.clone();
@@ -590,6 +573,8 @@ impl<S: VaultStorage> VaultService<S> {
             &soluble_core_crop,
             &cc_mask,
         );
+        let projected_contacts =
+            self.project_cluster_atom_contacts(req, &p3d_ctx, &surf_ctx.contact_positions);
         let construct_rescue =
             req.rescue_spec
                 .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
@@ -597,7 +582,7 @@ impl<S: VaultStorage> VaultService<S> {
                         req.construct_residues,
                         &hoisted.centroid_residues,
                         clade_profile,
-                        &surf_ctx.contact_positions,
+                        &projected_contacts,
                     );
                     let has_sp = soluble_core_crop.topology_spans.iter().any(|s| {
                         s.kind == pvault_core::biophysics::TopologySpanKind::SignalPeptide
@@ -639,10 +624,36 @@ impl<S: VaultStorage> VaultService<S> {
                 });
         PreparedCluster3dConstructAudit {
             bound_cofactors: p3d_ctx.resolved_3d.bound_cofactors,
-            cofactor_contact_positions: surf_ctx.contact_positions,
+            cofactor_contact_positions: projected_contacts
+                .into_iter()
+                .map(pvault_core::types::CentroidCol0::get)
+                .collect(),
             surface_audit: surf_ctx.surface_audit,
             construct_rescue,
             soluble_core_crop,
+        }
+    }
+
+    fn project_cluster_atom_contacts(
+        &self,
+        req: &Cluster3dConstructEvalRequest<'_>,
+        p3d_ctx: &PrecomputedCluster3d,
+        raw_contacts: &[u16],
+    ) -> Vec<pvault_core::types::CentroidCol0> {
+        if let Some((_, hoisted, _, _)) = req.rescue_spec {
+            crate::reader::project_model_atom_contacts_to_centroid_cols(
+                p3d_ctx.active_3d_residues(),
+                &hoisted.centroid_residues,
+                raw_contacts,
+            )
+        } else if let Ok(cp) = self.reader.unpack_centroid_profile(req.cluster_id) {
+            crate::reader::project_model_atom_contacts_to_centroid_cols(
+                p3d_ctx.active_3d_residues(),
+                &cp.residues,
+                raw_contacts,
+            )
+        } else {
+            Vec::new()
         }
     }
 
@@ -1106,7 +1117,7 @@ fn resolve_aligned_query_cols(
     construct_residues: &[Residue],
     centroid_residues: &[Residue],
     clade_profile: &CladeConservationProfile,
-    contact_positions: &[u16],
+    contact_positions: &[pvault_core::types::CentroidCol0],
 ) -> Option<Vec<Option<CentroidPos>>> {
     if construct_residues == centroid_residues {
         return Some(
@@ -1126,4 +1137,26 @@ fn resolve_aligned_query_cols(
         },
     )
     .map(|e| e.query_to_centroid_col)
+}
+
+fn build_no_3d_cluster_construct_audit(
+    req: &Cluster3dConstructEvalRequest<'_>,
+) -> PreparedCluster3dConstructAudit {
+    let soluble_core_crop =
+        PrecomputedChainSpineCore::build(req.construct_residues, None).soluble_core_crop;
+    let construct_rescue = req.rescue_spec.map(|_| ConstructRescueReportDto {
+        n_degron_audit: evaluate_n_degron_audit(req.construct_residues),
+        pross_rescue_mutations: Vec::new(),
+        serp_patches: Vec::new(),
+        rescue_note: Some(
+            "No linked .p3d 3D structure for cluster; 3D PROSS/SERp rescue omitted.".to_owned(),
+        ),
+    });
+    PreparedCluster3dConstructAudit {
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+        surface_audit: None,
+        construct_rescue,
+        soluble_core_crop,
+    }
 }

@@ -16,6 +16,7 @@ use pvault_core::biophysics::{
 pub(super) fn append_chain_surface_and_cys_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    post_sp_cys_count: u16,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     if let Some(ref surf) = chain.surface_audit {
@@ -67,7 +68,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             action_kind: None,
             action_payload: None,
         });
-    } else if chain.cys_count % 2 == 1 && intent == ConstructCompartmentIntent::Secreted {
+    } else if post_sp_cys_count % 2 == 1 && intent == ConstructCompartmentIntent::Secreted {
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::SurfaceAndDisulfide,
@@ -76,8 +77,7 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             span_1based: None,
             code: "ODD_CYSTEINE_COUNT_SECRETED".to_owned(),
             message: format!(
-                "Odd cysteine count ({} Cys) under oxidizing Secreted intent leaves at least 1 unpaired thiol.",
-                chain.cys_count
+                "Odd mature cysteine count ({post_sp_cys_count} Cys) under oxidizing Secreted intent leaves at least 1 unpaired thiol."
             ),
             remediation: Some(
                 "Identify and mutate the unpaired free cysteine to Ser/Ala to prevent intermolecular dimerization."
@@ -87,14 +87,18 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             action_payload: None,
         });
     } else {
+        let effective_cys = if intent == ConstructCompartmentIntent::Secreted {
+            post_sp_cys_count
+        } else {
+            chain.cys_count
+        };
         out.push(make_chain_pass_diagnostic(
             chain,
             ConstructDiagnosticCategory::SurfaceAndDisulfide,
             None,
             "CYSTEINE_1D_COUNT_PASS",
             format!(
-                "1D cysteine count ({} Cys) is compatible with {} expression intent.",
-                chain.cys_count,
+                "1D cysteine count ({effective_cys} Cys) is compatible with {} expression intent.",
                 intent.as_str()
             ),
         ));

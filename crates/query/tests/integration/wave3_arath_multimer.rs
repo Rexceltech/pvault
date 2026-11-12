@@ -639,7 +639,10 @@ fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_term
         query: &query,
         centroid: &centroid,
         clade_profile: Some(&prof),
-        contact_positions: &[10, 35],
+        contact_positions: &[
+            pvault_core::types::coords::CentroidCol0::new(10).unwrap(),
+            pvault_core::types::coords::CentroidCol0::new(35).unwrap(),
+        ],
         is_exact_vault_member: true,
         has_explicit_reference_parent: true,
     })

@@ -104,8 +104,8 @@ impl FoldabilityTier {
 
 pub use pvault_core::epistasis::{
     ColumnEpistasisCoupling, ColumnEpistasisReport, ConstructBatchRankEntry,
-    ConstructFitnessSummary, DEFAULT_DMS_TOP_K, DmsDoubleMutantEntry, DmsSingleMutantEntry,
-    EpistasisGatingMode, HoistedColumn3dContacts, MAX_CONSTRUCT_BATCH_SIZE,
+    ConstructFitnessSummary, DEFAULT_DMS_TOP_K, DmsCoordinateFrame, DmsDoubleMutantEntry,
+    DmsSingleMutantEntry, EpistasisGatingMode, HoistedColumn3dContacts, MAX_CONSTRUCT_BATCH_SIZE,
     MAX_CONSTRUCT_MUTATED_SITES, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS, MutationalEffectClass,
     WindowedDmsReport,
 };

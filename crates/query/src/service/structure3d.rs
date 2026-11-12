@@ -12,8 +12,9 @@ use crate::reader::{StructureVaultSearchExt, VaultLookupExt};
 use core::num::NonZeroU32;
 use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
 use pvault_core::types::{
-    DatasetProvenance, ExperimentalResolution, MemberPos, P3dChainId, Residue, SeqHash64, SeqId,
-    StructureSource, decode_modality_scalar_quality,
+    CentroidCol, DatasetProvenance, ExperimentalResolution, FrameProjection, ModelAtom,
+    ModelAtomIdx0, P3dChainId, Residue, SeqHash64, SeqId, StructureSource,
+    decode_modality_scalar_quality,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -250,17 +251,30 @@ impl<S: VaultStorage> VaultService<S> {
                 &seq_residues
             };
 
+        let max_entropy_bits = 20.0f32.log2();
         let col_entropies: Option<Vec<f32>> = self
             .reader
             .index_view()
             .cluster_id_for_seq(query.seq_id)
-            .and_then(|cid| self.reader.compute_filtered_column_profile(cid, None).ok())
-            .filter(|prof| prof.columns.len() == active_residues.len())
-            .map(|prof| {
-                prof.columns
-                    .iter()
-                    .map(|c| c.shannon_entropy_bits)
-                    .collect()
+            .and_then(|cid| {
+                let prof = self
+                    .reader
+                    .compute_filtered_column_profile(cid, None)
+                    .ok()?;
+                let centroid_prof = self.reader.unpack_centroid_profile(cid).ok()?;
+                let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
+                    active_residues,
+                    &centroid_prof.residues,
+                );
+                let projected: Vec<f32> = (0..active_residues.len())
+                    .map(|a_idx| {
+                        ModelAtomIdx0::try_from_usize(a_idx)
+                            .and_then(|a0| proj.project_0based(a0))
+                            .and_then(|c0| prof.columns.get(c0.as_usize()))
+                            .map_or(max_entropy_bits, |c| c.shannon_entropy_bits)
+                    })
+                    .collect();
+                Some(projected)
             });
 
         let mut report = evaluate_3d_geometry_report_with_entropy(
@@ -415,7 +429,8 @@ impl<S: VaultStorage> VaultService<S> {
         anyhow::bail!("No sequence or .p3d chain found matching accession '{trimmed}'")
     }
 
-    /// Parses a comma-separated list of `r1:r2` 0-based residue contact pairs (e.g. `"2:10,5:32"`).
+    /// Parses a comma-separated list of `r1:r2` `1-based` residue contact pairs (e.g. `"2:10,5:32"`,
+    /// `INV-GEOM-PAIRS-1BASED-1`).
     pub fn parse_residue_contact_pairs(raw: &str) -> anyhow::Result<Vec<ResidueContactQuery>> {
         let mut pairs = Vec::new();
         for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -430,7 +445,12 @@ impl<S: VaultStorage> VaultService<S> {
                 .trim()
                 .parse()
                 .map_err(|_| anyhow::anyhow!("Invalid r2 residue index in '{token}'"))?;
-            pairs.push(ResidueContactQuery::new(MemberPos(r1), MemberPos(r2)));
+            let pair = ResidueContactQuery::from_1based(r1, r2).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Residue contact indices are 1-based (>= 1); got '{token}' (0 is invalid)"
+                )
+            })?;
+            pairs.push(pair);
             if pairs.len() >= MAX_CONTACT_PAIRS {
                 break;
             }

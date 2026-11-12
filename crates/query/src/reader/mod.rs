@@ -13,9 +13,9 @@ pub mod viewport;
 pub use conservation::{
     CladeConservationProfile, ColumnConservationStats, ColumnEpistasisCoupling,
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, DEFAULT_DMS_TOP_K,
-    DmsDoubleMutantEntry, DmsSingleMutantEntry, FoldabilityTier, MAX_CONSTRUCT_BATCH_SIZE,
-    MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS, MIN_VIOLATION_NON_GAP_COUNT, MutationalEffectClass,
-    VaultConservationExt, WindowedDmsReport,
+    DmsCoordinateFrame, DmsDoubleMutantEntry, DmsSingleMutantEntry, FoldabilityTier,
+    MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS,
+    MIN_VIOLATION_NON_GAP_COUNT, MutationalEffectClass, VaultConservationExt, WindowedDmsReport,
 };
 pub use epistasis::{
     DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, EpistasisGatingMode, HoistedClusterEpistasisTable,
@@ -58,6 +58,7 @@ pub use viewport::{
     AlignedDomainEnvelope, ConstructDomainEvaluation, ConstructViolation,
     ConstructViolationEvalSpec, PinnedQuerySpanMeta, VaultViewportExt, ViewportMsaRow,
     ViewportMsaTile, ViewportQuery, ViolationSeverityTier, evaluate_construct_domain_violations,
+    project_model_atom_contacts_to_centroid_cols,
 };
 
 use crate::colabfold::VaultColabFoldExt;

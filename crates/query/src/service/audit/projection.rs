@@ -5,7 +5,10 @@ use super::super::ResidueEvolutionaryPrior;
 use super::super::discovery::PrecomputedCluster3d;
 use super::dto::ChainSurfaceAuditDto;
 use crate::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
-use pvault_core::types::Residue;
+use pvault_core::types::{
+    CentroidCol, CentroidCol0, Construct, ConstructPos0, FrameProjection, ModelAtom, ModelAtomIdx0,
+    Residue,
+};
 
 #[derive(Clone)]
 pub(crate) struct AtomConstructProjection {
@@ -27,68 +30,40 @@ impl AtomConstructProjection {
                 is_identity: false,
             };
         }
-        if atoms_len == construct_len
-            && (active_seq == construct_residues
-                || p3d_ctx.rep_residues.len() == atoms_len
-                || ungapped_identity_at_least_half(active_seq, construct_residues))
+        if active_seq.len() == atoms_len
+            && atoms_len < construct_len
+            && let Some(sp) = p3d_ctx.resolved_3d.span
         {
-            return Self {
-                atom_to_construct: (0..atoms_len).map(Some).collect(),
-                construct_to_atom: (0..construct_len).map(Some).collect(),
-                is_identity: true,
-            };
-        }
-        if construct_len <= active_seq.len()
-            && let Some(a_off) = active_seq
-                .windows(construct_len)
-                .position(|w| w == construct_residues)
-        {
-            return Self::from_offset(atoms_len, construct_len, a_off, 0, construct_len);
-        }
-        if active_seq.len() == atoms_len && atoms_len <= construct_len {
-            let has_explicit_chain_seq = p3d_ctx.resolved_3d.chain_residues.len() == atoms_len;
-            if has_explicit_chain_seq
-                && let Some(q_off) = construct_residues
-                    .windows(atoms_len)
-                    .position(|w| w == active_seq)
+            let s0 = usize::from(sp.start.0);
+            if s0 + atoms_len <= construct_len
+                && &construct_residues[s0..s0 + atoms_len] == active_seq
             {
-                return Self::from_offset(atoms_len, construct_len, 0, q_off, atoms_len);
-            }
-            if let Some(sp) = p3d_ctx.resolved_3d.span {
-                let s0 = usize::from(sp.start.0);
-                if s0 + atoms_len <= construct_len
-                    && ((!has_explicit_chain_seq && construct_residues == p3d_ctx.rep_residues)
-                        || ungapped_identity_at_least_half(
-                            active_seq,
-                            &construct_residues[s0..s0 + atoms_len],
-                        ))
-                {
-                    return Self::from_offset(atoms_len, construct_len, 0, s0, atoms_len);
-                }
-            }
-            if !has_explicit_chain_seq
-                && let Some(q_off) = construct_residues
-                    .windows(atoms_len)
-                    .position(|w| w == active_seq)
-            {
-                return Self::from_offset(atoms_len, construct_len, 0, q_off, atoms_len);
+                return Self::from_offset(atoms_len, construct_len, 0, s0, atoms_len);
             }
         }
-        let col_map = map_construct_to_centroid_columns(construct_residues, active_seq);
-        let mut atom_to_construct = vec![None; atoms_len];
-        let mut construct_to_atom = vec![None; construct_len];
-        for (a_idx, &opt_q) in col_map.iter().enumerate().take(atoms_len) {
-            if let Some(q_idx) = opt_q
-                && q_idx < construct_len
-            {
-                atom_to_construct[a_idx] = Some(q_idx);
-                construct_to_atom[q_idx] = Some(a_idx);
-            }
-        }
+        let proj = FrameProjection::<ModelAtom, Construct>::build(active_seq, construct_residues);
+        let is_identity = atoms_len == active_seq.len()
+            && atoms_len == construct_len
+            && proj.is_exact_sequence_identity();
+        let atom_to_construct = (0..atoms_len)
+            .map(|a_idx| {
+                ModelAtomIdx0::try_from_usize(a_idx)
+                    .and_then(|a0| proj.project_0based(a0))
+                    .map(ConstructPos0::as_usize)
+            })
+            .collect();
+        let construct_to_atom = (0..construct_len)
+            .map(|q_idx| {
+                ConstructPos0::try_from_usize(q_idx)
+                    .and_then(|q0| proj.project_back_0based(q0))
+                    .map(ModelAtomIdx0::as_usize)
+                    .filter(|&a| a < atoms_len)
+            })
+            .collect();
         Self {
             atom_to_construct,
             construct_to_atom,
-            is_identity: false,
+            is_identity,
         }
     }
 
@@ -332,15 +307,6 @@ fn normalize_projected_metal_residues(
         metal_coordinated_residues,
         metal_coordinated_cysteines_count,
     )
-}
-
-#[inline]
-fn ungapped_identity_at_least_half(a: &[Residue], b: &[Residue]) -> bool {
-    if a.len() != b.len() || a.is_empty() {
-        return false;
-    }
-    let matches = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
-    matches * 2 >= a.len()
 }
 
 pub(crate) struct AtomEvolutionaryPriorInput<'a> {
@@ -611,42 +577,15 @@ pub(crate) fn map_construct_to_centroid_columns(
     if c_len == 0 || construct_residues.is_empty() {
         return vec![None; c_len];
     }
-    if construct_residues == centroid_residues {
-        return (0..c_len).map(Some).collect();
-    }
-    let aln = pvault_core::search::align_query_to_centroid(construct_residues, centroid_residues);
-    let mut col_map = vec![None; c_len];
-    let mut q_pos = usize::from(aln.query_to_centroid.start_pos.0).min(construct_residues.len());
-    let mut c_pos = 0usize;
-    for op in &aln.query_to_centroid.ops {
-        match op {
-            pvault_core::types::DeltaOp::Match { len } => {
-                for _ in 0..usize::from(len.get()) {
-                    if c_pos < c_len && q_pos < construct_residues.len() {
-                        col_map[c_pos] = Some(q_pos);
-                    }
-                    q_pos += 1;
-                    c_pos += 1;
-                }
-            }
-            pvault_core::types::DeltaOp::Substitute { ranks } => {
-                for _ in 0..ranks.len() {
-                    if c_pos < c_len && q_pos < construct_residues.len() {
-                        col_map[c_pos] = Some(q_pos);
-                    }
-                    q_pos += 1;
-                    c_pos += 1;
-                }
-            }
-            pvault_core::types::DeltaOp::Insert { residues } => {
-                c_pos += residues.len();
-            }
-            pvault_core::types::DeltaOp::Delete { len } => {
-                q_pos += usize::from(len.get());
-            }
-        }
-    }
-    col_map
+    let proj =
+        FrameProjection::<Construct, CentroidCol>::build(construct_residues, centroid_residues);
+    (0..c_len)
+        .map(|c_idx| {
+            CentroidCol0::try_from_usize(c_idx)
+                .and_then(|c0| proj.project_back_0based(c0))
+                .map(ConstructPos0::as_usize)
+        })
+        .collect()
 }
 
 pub(crate) fn has_clean_5col_window(col_map: &[Option<usize>], c_col: usize) -> Option<usize> {

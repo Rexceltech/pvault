@@ -6,8 +6,14 @@ use super::{
     SMALL_P3D_VAULT_CHAIN_CAP, TaxonCountDto, VaultOverviewDto, VaultSectionDto, VaultService,
     p3djoin_companion_path, try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
-use crate::reader::{CladeConservationProfile, ClusterSelector, VaultConservationExt};
-use pvault_core::types::{ClusterId, SectionKind, SeqHash64, SeqId, TaxId};
+use crate::reader::{
+    CladeConservationProfile, ClusterSelector, VaultConservationExt,
+    project_model_atom_contacts_to_centroid_cols,
+};
+use pvault_core::types::{
+    CentroidCol, CentroidCol0, ClusterId, FrameProjection, ModelAtom, ModelAtomIdx0, SectionKind,
+    SeqHash64, SeqId, TaxId,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::CrossTableJoinKey;
 use roaring::RoaringBitmap;
@@ -454,24 +460,52 @@ impl<S: VaultStorage> VaultService<S> {
         let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(sid, &residues) else {
             return (None, Vec::new(), Vec::new());
         };
+        let active_residues: &[pvault_core::types::Residue] =
+            if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
+                &resolved_3d.chain_residues
+            } else {
+                &residues
+            };
+        let centroid_prof = self.reader.unpack_centroid_profile(cluster_id).ok();
+        let projected_contacts = centroid_prof.as_ref().map_or_else(Vec::new, |cp| {
+            project_model_atom_contacts_to_centroid_cols(
+                active_residues,
+                &cp.residues,
+                &resolved_3d.cofactor_contact_positions,
+            )
+            .into_iter()
+            .map(CentroidCol0::get)
+            .collect()
+        });
+        let max_entropy_bits = 20.0f32.log2();
         let summary = resolved_3d
             .ensemble
             .state0
-            .reconstruct_full(&residues)
+            .reconstruct_full(active_residues)
             .ok()
             .map(|atoms0| {
-                let col_entropies: Vec<f32> = profile
-                    .columns
-                    .iter()
-                    .map(|c| c.shannon_entropy_bits)
-                    .collect();
+                let active_slice = &active_residues[..atoms0.len().min(active_residues.len())];
+                let col_entropies: Option<Vec<f32>> = centroid_prof.as_ref().map(|cp| {
+                    let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
+                        active_slice,
+                        &cp.residues,
+                    );
+                    (0..atoms0.len())
+                        .map(|a_idx| {
+                            ModelAtomIdx0::try_from_usize(a_idx)
+                                .and_then(|a0| proj.project_0based(a0))
+                                .and_then(|c0| profile.columns.get(c0.as_usize()))
+                                .map_or(max_entropy_bits, |c| c.shannon_entropy_bits)
+                        })
+                        .collect()
+                });
                 let is_exp = resolved_3d
                     .structure_source
                     .is_some_and(pvault_core::types::StructureSource::is_experimental);
                 let (_, s) = pvault_3d::compute_spatial_conservation_hse_sap_with_input(
                     &pvault_3d::HseSapInput {
-                        residues: Some(&residues),
-                        col_entropies: Some(&col_entropies),
+                        residues: Some(active_slice),
+                        col_entropies: col_entropies.as_deref(),
                         quality_track: pvault_3d::PerResidue3dQuality::from_quality_q(
                             is_exp,
                             &resolved_3d.ensemble.state0.quality_q,
@@ -488,7 +522,7 @@ impl<S: VaultStorage> VaultService<S> {
                 .iter()
                 .map(|c| c.as_str().to_owned())
                 .collect(),
-            resolved_3d.cofactor_contact_positions,
+            projected_contacts,
         )
     }
 }

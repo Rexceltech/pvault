@@ -5,7 +5,7 @@ use super::{
     AaComposition, NDegronAuditDto, evaluate_n_degron_audit, scan_terminal_engineering_cassettes,
     signal_peptide_cleavage_pos,
 };
-use crate::types::Residue;
+use crate::types::{Canonical, Construct, FrameProjection, Residue};
 use serde::{Deserialize, Serialize};
 
 /// Minimum mature core length (`12 aa`) required before stripping terminal affinity tags or signal peptides.
@@ -1239,12 +1239,12 @@ fn detect_linker_protease_liability(slice: &[Residue]) -> Option<String> {
     clippy::cast_possible_truncation,
     reason = "Linker coordinates and 1-based spans fit in u16 and f32"
 )]
-fn build_linker_audit_entry(
+fn build_linker_audit_entry_resolved_anchors(
     residues: &[Residue],
     start_0: usize,
     end_0_excl: usize,
     base_class: &str,
-    ca_coords: Option<&[[f32; 3]]>,
+    anchor_ca_pair: Option<([f32; 3], [f32; 3])>,
 ) -> InterDomainLinkerAuditDto {
     let slice = &residues[start_0..end_0_excl];
     let seq_str: String = slice.iter().map(|r| r.to_char()).collect();
@@ -1255,15 +1255,11 @@ fn build_linker_audit_entry(
         base_class.to_owned()
     };
     let protease_liability = detect_linker_protease_liability(slice);
-    let anchor_a = start_0.saturating_sub(1);
-    let anchor_b = end_0_excl.min(residues.len().saturating_sub(1));
-    let end_to_end_distance_a = ca_coords.and_then(|coords| {
-        let ca_a = *coords.get(anchor_a)?;
-        let ca_b = *coords.get(anchor_b)?;
+    let end_to_end_distance_a = anchor_ca_pair.map(|(ca_a, ca_b)| {
         let dx = ca_b[0] - ca_a[0];
         let dy = ca_b[1] - ca_a[1];
         let dz = ca_b[2] - ca_a[2];
-        Some(round_2dp((dx * dx + dy * dy + dz * dz).sqrt()))
+        round_2dp((dx * dx + dy * dy + dz * dz).sqrt())
     });
     let max_relaxed_reach = 3.20 * (slice.len() as f32);
     let is_geometrically_strained =
@@ -1280,15 +1276,34 @@ fn build_linker_audit_entry(
     }
 }
 
-/// Scans `residues` and optional multi-domain `domain_spans_1based` + 3D `ca_coords` for synthetic
-/// fusion linkers (`GGGGS`, `EAAAK`, `GSAGSA`, `PAPAP`) and natural inter-domain connectors (`4..=60 aa`),
-/// auditing protease cleavage liabilities, hydrophobic collapse, and 3D Euclidean distance strain (`RM-116`).
-#[must_use]
-pub fn audit_inter_domain_linkers(
+#[inline]
+fn resolve_dense_anchor_pair(
+    ca_coords: Option<&[[f32; 3]]>,
+    anchor_a: usize,
+    anchor_b: usize,
+) -> Option<([f32; 3], [f32; 3])> {
+    let coords = ca_coords?;
+    Some((*coords.get(anchor_a)?, *coords.get(anchor_b)?))
+}
+
+#[inline]
+fn resolve_optional_anchor_pair(
+    ca_coords: Option<&[Option<[f32; 3]>]>,
+    anchor_a: usize,
+    anchor_b: usize,
+) -> Option<([f32; 3], [f32; 3])> {
+    let coords = ca_coords?;
+    Some(((*coords.get(anchor_a)?)?, (*coords.get(anchor_b)?)?))
+}
+
+fn scan_inter_domain_linkers_with_anchor_lookup<F>(
     residues: &[Residue],
     domain_spans_1based: &[[u16; 2]],
-    ca_coords: Option<&[[f32; 3]]>,
-) -> Vec<InterDomainLinkerAuditDto> {
+    lookup_anchors: F,
+) -> Vec<InterDomainLinkerAuditDto>
+where
+    F: Fn(usize, usize) -> Option<([f32; 3], [f32; 3])>,
+{
     let n = residues.len().min(usize::from(u16::MAX));
     if n < 10 {
         return Vec::new();
@@ -1306,12 +1321,14 @@ pub fn audit_inter_domain_linkers(
                 let gap_end_0 = next_start_1.saturating_sub(1).min(n);
                 let gap_len = gap_end_0.saturating_sub(gap_start_0);
                 if (4..=60).contains(&gap_len) {
-                    results.push(build_linker_audit_entry(
+                    let anchor_a = gap_start_0.saturating_sub(1);
+                    let anchor_b = gap_end_0.min(n.saturating_sub(1));
+                    results.push(build_linker_audit_entry_resolved_anchors(
                         residues,
                         gap_start_0,
                         gap_end_0,
                         "natural_interdomain",
-                        ca_coords,
+                        lookup_anchors(anchor_a, anchor_b),
                     ));
                 }
             }
@@ -1347,8 +1364,14 @@ pub fn audit_inter_domain_linkers(
                 .iter()
                 .any(|r| r.start_1based <= end_1 && r.end_1based >= start_1)
             {
-                results.push(build_linker_audit_entry(
-                    residues, idx, end_idx, cls, ca_coords,
+                let anchor_a = idx.saturating_sub(1);
+                let anchor_b = end_idx.min(n.saturating_sub(1));
+                results.push(build_linker_audit_entry_resolved_anchors(
+                    residues,
+                    idx,
+                    end_idx,
+                    cls,
+                    lookup_anchors(anchor_a, anchor_b),
                 ));
             }
             idx = end_idx;
@@ -1358,6 +1381,34 @@ pub fn audit_inter_domain_linkers(
     }
 
     results
+}
+
+/// Scans `residues` and optional multi-domain `domain_spans_1based` + dense 3D `ca_coords` for synthetic
+/// fusion linkers (`GGGGS`, `EAAAK`, `GSAGSA`, `PAPAP`) and natural inter-domain connectors (`4..=60 aa`),
+/// auditing protease cleavage liabilities, hydrophobic collapse, and 3D Euclidean distance strain (`RM-116`).
+#[must_use]
+pub fn audit_inter_domain_linkers(
+    residues: &[Residue],
+    domain_spans_1based: &[[u16; 2]],
+    ca_coords: Option<&[[f32; 3]]>,
+) -> Vec<InterDomainLinkerAuditDto> {
+    scan_inter_domain_linkers_with_anchor_lookup(residues, domain_spans_1based, |a, b| {
+        resolve_dense_anchor_pair(ca_coords, a, b)
+    })
+}
+
+/// Scans `residues` and optional multi-domain `domain_spans_1based` + per-residue optional `ca_coords`
+/// (`None` on unmodeled terminal tags/loops, `Some([x, y, z])` on resolved 3D core residues) so 3D linker
+/// Euclidean strain remains active across tagged constructs without fabricating `[0.0, 0.0, 0.0]` (`[CRITICAL-5]`).
+#[must_use]
+pub fn audit_inter_domain_linkers_with_optional_ca(
+    residues: &[Residue],
+    domain_spans_1based: &[[u16; 2]],
+    ca_coords: Option<&[Option<[f32; 3]>]>,
+) -> Vec<InterDomainLinkerAuditDto> {
+    scan_inter_domain_linkers_with_anchor_lookup(residues, domain_spans_1based, |a, b| {
+        resolve_optional_anchor_pair(ca_coords, a, b)
+    })
 }
 
 #[inline]
@@ -1643,6 +1694,130 @@ pub fn evaluate_target_core_boundary_caps(
         cap.snapped_start_1based = snapped_s_full;
         cap.snapped_end_1based = snapped_e_full;
     }
+    cap
+}
+
+/// Evaluates N/C-terminal boundary caps with optional homologous biological reference context
+/// (`reference_residues`, e.g., cluster centroid or canonical parent, `[MEDIUM-1]`).
+///
+/// - **Tag-Invariance Preserved**: Synthetic terminal tags/scars (`LEHHHHHH`, `ENLYFQG`) appended to
+///   an uncropped biological core do **not** advance `reference_residues` beyond its true biological
+///   terminus (`ref_idx == 0` or `ref_idx + 1 == ref_seq.len()`), so synthetic cloning scars never
+///   trigger false-positive secondary-structure cut warnings.
+/// - **Biological Mid-Element Truncation Detected**: When `target_core` genuinely truncates `reference_residues`
+///   (`ref_n0 > 0` or `ref_c0 + 1 < ref_seq.len()`) inside a 4-residue structured helix/sheet run,
+///   `cuts_structured_element` fires and snaps the affected terminus back into an adjacent loop residue.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
+)]
+pub fn evaluate_target_core_boundary_caps_with_reference(
+    residues: &[Residue],
+    cleavage: &CleavageMatureProfileDto,
+    reference_residues: Option<&[Residue]>,
+) -> TerminalBoundaryCapAuditDto {
+    let mut cap = evaluate_target_core_boundary_caps(residues, cleavage);
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    let Some(ref_seq) = reference_residues.filter(|r| r.len() >= MIN_MATURE_CORE_LEN) else {
+        return cap;
+    };
+    if seq_len < MIN_MATURE_CORE_LEN {
+        return cap;
+    }
+
+    let has_tags = !cleavage.detected_tags.is_empty() || cleavage.protease_site.is_some();
+    let (core_s0, core_e0) = if has_tags {
+        let s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(cleavage.target_core_end_1based)
+            .min(seq_len)
+            .max(s0);
+        (s0, e0)
+    } else {
+        (0, seq_len)
+    };
+    let core_slice = &residues[core_s0..core_e0];
+    if core_slice.len() < MIN_MATURE_CORE_LEN {
+        return cap;
+    }
+
+    let proj = FrameProjection::<Construct, Canonical>::build(core_slice, ref_seq);
+    let n_cuts_ref = proj
+        .project_raw_0based(0)
+        .map(crate::types::Pos0::as_usize)
+        .is_some_and(|ref_n0| {
+            ref_n0 > 0
+                && core_slice.len() >= 3
+                && is_structured_helix_or_sheet_former(ref_seq[ref_n0 - 1])
+                && is_structured_helix_or_sheet_former(core_slice[0])
+                && is_structured_helix_or_sheet_former(core_slice[1])
+                && is_structured_helix_or_sheet_former(core_slice[2])
+        });
+    let last_c = core_slice.len() - 1;
+    let c_cuts_ref = proj
+        .project_raw_0based(last_c)
+        .map(crate::types::Pos0::as_usize)
+        .is_some_and(|ref_c0| {
+            ref_c0 + 1 < ref_seq.len()
+                && core_slice.len() >= 3
+                && is_structured_helix_or_sheet_former(core_slice[last_c - 2])
+                && is_structured_helix_or_sheet_former(core_slice[last_c - 1])
+                && is_structured_helix_or_sheet_former(core_slice[last_c])
+                && is_structured_helix_or_sheet_former(ref_seq[ref_c0 + 1])
+        });
+
+    if !n_cuts_ref && !c_cuts_ref {
+        return cap;
+    }
+
+    let prev_n = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::NTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    let prev_c = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::CTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    let n_def = prev_n || n_cuts_ref;
+    let c_def = prev_c || c_cuts_ref;
+    let c_proline = cap.note_kind == TerminalCapNoteKind::CProlineOverhang
+        || cap.note_kind == TerminalCapNoteKind::UncleavedSpAndProline;
+    let (snapped_core_s, snapped_core_e) =
+        snap_terminal_cap_indices(core_slice, (0, last_c), None, (n_def, c_def, c_proline));
+
+    let full_end_1based = seq_len as u16;
+    let offset_u16 = core_s0 as u16;
+    let core_len_u16 = core_slice.len() as u16;
+    let eval_s_full = if n_def { offset_u16 + 1 } else { 1 };
+    let snapped_s_full = if n_def {
+        offset_u16 + (snapped_core_s as u16) + 1
+    } else {
+        1
+    };
+    let eval_e_full = if c_def {
+        offset_u16 + core_len_u16
+    } else {
+        full_end_1based
+    };
+    let snapped_e_full = if c_def {
+        offset_u16 + (snapped_core_e as u16) + 1
+    } else {
+        full_end_1based
+    };
+
+    cap.cuts_structured_element = true;
+    cap.defect_locus = match (n_def, c_def) {
+        (true, true) => TerminalCapDefectLocus::BothTermini,
+        (true, false) => TerminalCapDefectLocus::NTerminus,
+        (false, true) => TerminalCapDefectLocus::CTerminus,
+        (false, false) => TerminalCapDefectLocus::None,
+    };
+    if cap.note_kind == TerminalCapNoteKind::None {
+        cap.note_kind = TerminalCapNoteKind::GenericCapOrOverhang;
+    }
+    cap.eval_start_1based = eval_s_full;
+    cap.eval_end_1based = eval_e_full;
+    cap.retarget_snap_bounds(snapped_s_full, snapped_e_full);
     cap
 }
 
@@ -2440,5 +2615,62 @@ mod tests {
             usize::from(crop_sp_nhis_tm.recommended_end_pos),
             sp_nhis_tm.len()
         );
+    }
+
+    #[test]
+    fn test_reference_boundary_caps_preserve_tag_invariance_and_detect_biological_truncation() {
+        let ref_wt =
+            parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALALVISRGK");
+        // Full-length wild-type + LEHHHHHH C-tag: must NOT flag synthetic LE scar
+        let wt_c_his = parse_seq(
+            "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALALVISRGKLEHHHHHH",
+        );
+        let prof_wt_chis =
+            evaluate_cleavage_and_mature_profile(&wt_c_his, ConstructCompartmentIntent::Cytosolic);
+        let cap_wt_chis = evaluate_target_core_boundary_caps_with_reference(
+            &wt_c_his,
+            &prof_wt_chis,
+            Some(&ref_wt),
+        );
+        assert!(
+            !cap_wt_chis.cuts_structured_element,
+            "Full-length WT + LEHHHHHH must remain tag-invariant: {cap_wt_chis:?}"
+        );
+
+        // Mid-helix C-truncated construct (...KVKALA) + LEHHHHHH against ref_wt (...KVKALALVISRGK):
+        // Ends with [A, L, A] followed by wild-type [L] in ref_wt -> cuts_structured_element!
+        let trunc_c_his =
+            parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALALEHHHHHH");
+        let prof_trunc = evaluate_cleavage_and_mature_profile(
+            &trunc_c_his,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        let cap_trunc = evaluate_target_core_boundary_caps_with_reference(
+            &trunc_c_his,
+            &prof_trunc,
+            Some(&ref_wt),
+        );
+        assert!(cap_trunc.cuts_structured_element);
+    }
+
+    #[test]
+    fn test_audit_inter_domain_linkers_with_optional_ca_handles_unmodeled_tag_overhang() {
+        // 8-aa N-tag (None in ca_coords) + Domain 1 (12 aa) + 5-aa GGGGS linker + Domain 2 (12 aa)
+        let seq = parse_seq("MHHHHHHGACDEFGHIKLMNGGGGSACDEFGHIKLMN");
+        let spans = [[9u16, 20u16], [26u16, 37u16]];
+        let mut opt_ca: Vec<Option<[f32; 3]>> = vec![None; seq.len()];
+        // Unmodeled N-tag [0..8] stays None; Domain 1 end anchor [19] = (0,0,0), Domain 2 start anchor [25] = (25,0,0)
+        for slot in &mut opt_ca[8..20] {
+            *slot = Some([0.0, 0.0, 0.0]);
+        }
+        for slot in &mut opt_ca[25..37] {
+            *slot = Some([25.0, 0.0, 0.0]);
+        }
+        let linkers = audit_inter_domain_linkers_with_optional_ca(&seq, &spans, Some(&opt_ca));
+        assert_eq!(linkers.len(), 1);
+        assert_eq!(linkers[0].start_1based, 21);
+        assert_eq!(linkers[0].end_1based, 25);
+        assert_eq!(linkers[0].end_to_end_distance_a, Some(25.0));
+        assert!(linkers[0].is_geometrically_strained);
     }
 }

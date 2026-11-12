@@ -768,43 +768,18 @@ impl<S: VaultStorage> VaultService<S> {
             return None;
         }
         let c_len = centroid_residues.len();
-        if residues.len() == c_len {
-            return Some(atoms0.iter().map(|a| Some(a.ca)).collect());
-        }
-        let aln = pvault_core::align_query_to_centroid(centroid_residues, residues);
-        let mut col_ca = vec![None; c_len];
-        let mut c_pos = usize::from(aln.query_to_centroid.start_pos.0);
-        let mut q_pos = 0usize;
-        for op in &aln.query_to_centroid.ops {
-            match op {
-                pvault_core::types::DeltaOp::Match { len } => {
-                    let n = usize::from(len.get());
-                    for k in 0..n {
-                        if c_pos + k < c_len && q_pos + k < atoms0.len() {
-                            col_ca[c_pos + k] = Some(atoms0[q_pos + k].ca);
-                        }
-                    }
-                    c_pos = c_pos.saturating_add(n);
-                    q_pos = q_pos.saturating_add(n);
-                }
-                pvault_core::types::DeltaOp::Substitute { ranks } => {
-                    let n = ranks.len();
-                    for k in 0..n {
-                        if c_pos + k < c_len && q_pos + k < atoms0.len() {
-                            col_ca[c_pos + k] = Some(atoms0[q_pos + k].ca);
-                        }
-                    }
-                    c_pos = c_pos.saturating_add(n);
-                    q_pos = q_pos.saturating_add(n);
-                }
-                pvault_core::types::DeltaOp::Delete { len } => {
-                    c_pos = c_pos.saturating_add(usize::from(len.get()));
-                }
-                pvault_core::types::DeltaOp::Insert { residues: ins } => {
-                    q_pos = q_pos.saturating_add(ins.len());
-                }
-            }
-        }
+        let proj = pvault_core::types::FrameProjection::<
+            pvault_core::types::ModelAtom,
+            pvault_core::types::CentroidCol,
+        >::build(residues, centroid_residues);
+        let col_ca = (0..c_len)
+            .map(|c| {
+                pvault_core::types::CentroidCol0::try_from_usize(c)
+                    .and_then(|col0| proj.project_back_0based(col0))
+                    .and_then(|atom0| atoms0.get(atom0.as_usize()))
+                    .map(|a| a.ca)
+            })
+            .collect();
         Some(col_ca)
     }
 

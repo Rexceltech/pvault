@@ -100,6 +100,14 @@ impl Residue {
         self as usize
     }
 
+    /// Returns `true` iff `self` is one of the 20 standard genetically encoded amino acids
+    /// (`A..=Y`, discriminants `0..20`), excluding extended/ambiguous IUPAC symbols (`B, Z, J, U, O, X`).
+    #[inline]
+    #[must_use]
+    pub const fn is_canonical(self) -> bool {
+        (self as u8) < 20
+    }
+
     /// 256-entry branchless lookup table mapping any ASCII byte (`'A'..='Z'` or `'a'..='z'`) to `Option<Residue>`.
     /// Exploits `Residue`'s niche (`size_of::<Option<Residue>>() == 1`) so the entire table occupies 256 bytes (4 cache lines).
     pub const ASCII_LUT: [Option<Self>; 256] = {

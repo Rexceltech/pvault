@@ -684,7 +684,12 @@ fn wave4_active_site_and_lipase_triad_errors() {
         (141, Residue::E, &[][..], "KIN10 HRD D142E"),
         (159, Residue::E, &[][..], "KIN10 DFG D160E"),
         (9, Residue::W, &[][..], "Radical S10W"),
-        (9, Residue::T, &[9u16][..], "Cofactor-contact S10T"),
+        (
+            9,
+            Residue::T,
+            &[pvault_core::types::coords::CentroidCol0::new(9).unwrap()][..],
+            "Cofactor-contact S10T",
+        ),
     ] {
         let mut mut_q = kin10_wt.clone();
         mut_q[idx] = mutant_aa;

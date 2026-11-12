@@ -27,7 +27,8 @@ pvault inspect \
 # compartment intent (--intent cytosolic|secreted|membrane), multimer pairing
 # (--pairing greedy|operon), pre-/post-cleavage profile, pH 7.4 buffer stability,
 # rank a batch of up to 128 FASTA candidates (--batch-fasta), and scan a
-# 1-indexed saturation mutagenesis window (--dms-window; pass --include-rescue
+# 1-based saturation mutagenesis window (--dms-window: construct coordinates when
+# --fasta/--construct-seq is supplied, else centroid columns; pass --include-rescue
 # or --rescue to opt in to sequence-mutating PROSS / SERp / Cys-scrub variant synthesis)
 pvault audit \
   --vault pfam_seed.pvault \
@@ -144,7 +145,7 @@ pvault asr \
   --node 0 \
   --json
 
-# Measure local anchored NeRF Cα/Cβ distances, 3Di states, or batch 3D active-site constellations
+# Measure local anchored NeRF Cα/Cβ distances (1-based --pairs), 3Di states, or batch 3D active-site constellations
 pvault measure-3d \
   --vault structures.p3d \
   --accession "AF-P00533-F1" \

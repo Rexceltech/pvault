@@ -16,9 +16,7 @@ use pvault_3d::ribbon::{
     recolor_ribbon_mesh_with_target_in_place,
 };
 use pvault_3d::state3di::extract_3di_sequence;
-use pvault_core::types::{
-    CentroidPos, MemberPos, P3dChainId, Residue, SecondaryStructure, SeqHash64, SeqId,
-};
+use pvault_core::types::{CentroidPos, P3dChainId, Residue, SecondaryStructure, SeqHash64, SeqId};
 use pvault_query::service::{ResidueContactQuery, StoredEnsemble3D};
 use pvault_storage::p3d::{ChainLookupQuery, CrossTableJoinKey, P3dChainSelector};
 use std::hint::black_box;
@@ -198,8 +196,8 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
         let p3d_arc = common::swissprot_p3d_reader();
         let fx = p53_fixture();
         let contact_pairs = [
-            ResidueContactQuery::new(MemberPos(45), MemberPos(280)),
-            ResidueContactQuery::new(MemberPos(100), MemberPos(200)),
+            ResidueContactQuery::from_1based(46, 281).expect("valid 1-based pair"),
+            ResidueContactQuery::from_1based(101, 201).expect("valid 1-based pair"),
         ];
         b.iter(|| {
             let rep = p3d_arc

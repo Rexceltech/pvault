@@ -954,14 +954,14 @@ mod tests {
             assert!(l0 < l1 && l1 < l2);
         }
 
-        let wt_str = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let wt_str = "ACDEFGHIKLMNPQRSTVWY".repeat(6);
         let mut sto = format!(
             "# STOCKHOLM 1.0\n#=GF ID StrideAndMutCountTest\n#=GF AC PF90099.1\nM0000 {wt_str}\n"
         );
         for i in 1..1024 {
             let _ = writeln!(sto, "M{i:04} {wt_str}");
         }
-        let tail_mut_str = "VLDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let tail_mut_str = format!("VL{}", &wt_str[2..]);
         for i in 1024..1100 {
             let _ = writeln!(sto, "M{i:04} {tail_mut_str}");
         }
@@ -992,11 +992,12 @@ mod tests {
         );
 
         let mut cand = reader.unpack_centroid_profile(cid)?.residues;
-        for slot in cand.iter_mut().take(36) {
-            *slot = if *slot == Residue::W {
-                Residue::Y
+        for step in 0..36usize {
+            let slot = &mut cand[1 + step * 3];
+            *slot = if *slot == Residue::V {
+                Residue::I
             } else {
-                Residue::W
+                Residue::V
             };
         }
         let unhoisted = reader.evaluate_construct_fitness(cid, &clade, &cand)?;

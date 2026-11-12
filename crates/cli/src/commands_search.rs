@@ -254,10 +254,17 @@ fn write_homolog_search_results(
     }
     if matches!(args.format, Some(CliOutputFormat::BlastM8)) {
         for c in &dto.clusters {
-            let aln_len = c
-                .query_end
-                .saturating_sub(c.query_start)
-                .max(c.centroid_end.saturating_sub(c.centroid_start));
+            let q_span = if c.query_start > 0 && c.query_end >= c.query_start {
+                c.query_end - c.query_start + 1
+            } else {
+                0
+            };
+            let c_span = if c.centroid_start > 0 && c.centroid_end >= c.centroid_start {
+                c.centroid_end - c.centroid_start + 1
+            } else {
+                0
+            };
+            let aln_len = q_span.max(c_span);
             let mismatches = u32::from(aln_len) * u32::from(100 - c.pct_id_to_query) / 100;
             writeln!(
                 out,
@@ -266,9 +273,9 @@ fn write_homolog_search_results(
                 f32::from(c.pct_id_to_query),
                 aln_len,
                 mismatches,
-                c.query_start + 1,
+                c.query_start,
                 c.query_end,
-                c.centroid_start + 1,
+                c.centroid_start,
                 c.centroid_end,
                 c.e_value,
                 c.bit_score
@@ -656,5 +663,101 @@ mod tests {
         let loaded_gz =
             load_cli_3di_query_or_inline(gz_path.to_str().expect("utf8")).expect("load gz");
         assert_eq!(loaded_gz, pdb_text);
+    }
+
+    #[test]
+    fn test_write_homolog_search_blast_m8_1based_inclusive_spans() {
+        use super::write_homolog_search_results;
+        use crate::{CliOutputFormat, CliSearchTarget, SearchArgs, SearchScoringArgs};
+        use pvault_query::service::{HomologClusterHitDto, HomologSearchDto};
+        use std::num::NonZeroU32;
+        use std::path::PathBuf;
+
+        let args = SearchArgs {
+            vault: vec![PathBuf::from("dummy.pvault")],
+            target: CliSearchTarget {
+                pattern: None,
+                seq: Some("ACDEFGHIKLMNPQRSTVWY".to_owned()),
+                chain_3d: None,
+            },
+            min_id: 25,
+            min_cov: 0,
+            max_eval: None,
+            scoring: SearchScoringArgs {
+                no_comp_bias: false,
+                entropy_weighted: false,
+                two_pass: false,
+            },
+            deep_members: false,
+            where_clause: None,
+            min_plddt: None,
+            max_b_factor: None,
+            limit: NonZeroU32::new(25).expect("nonzero"),
+            format: Some(CliOutputFormat::BlastM8),
+            json: false,
+        };
+
+        let make_hit = |acc: &str, qs: u16, qe: u16, cs: u16, ce: u16| HomologClusterHitDto {
+            vault: None,
+            cluster_id: 0,
+            family_name: None,
+            centroid_seq_id: 0,
+            centroid_accession: acc.to_owned(),
+            centroid_description: String::new(),
+            centroid_tax_id: None,
+            centroid_taxon_label: None,
+            alignment_score: 100,
+            bit_score: 48.5,
+            e_value: 1.0e-12,
+            pct_id_to_query: 100,
+            pct_id_aligned: 100,
+            core_pct_id: 100,
+            cov_query: 100,
+            cov_target: 100,
+            query_start: qs,
+            query_end: qe,
+            centroid_start: cs,
+            centroid_end: ce,
+            centroid_len: 20,
+            cigar: "20M".to_owned(),
+            member_count: 10,
+            has_3d: false,
+        };
+
+        let dto = HomologSearchDto {
+            query_len: 20,
+            min_pct_id: 25,
+            matched_cluster_count: 2,
+            total_homolog_seqs: 20,
+            clusters: vec![
+                make_hit("HIT_FULL_20", 1, 20, 1, 20),
+                make_hit("HIT_SINGLE_AA", 5, 5, 8, 8),
+            ],
+        };
+
+        let mut buf = Vec::new();
+        write_homolog_search_results(&args, &dto, &mut buf).expect("m8 write");
+        let text = String::from_utf8(buf).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        let cols0: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(cols0[1], "HIT_FULL_20");
+        assert_eq!(
+            cols0[3], "20",
+            "1..=20 inclusive span must report aln_len=20"
+        );
+        assert_eq!(cols0[6], "1", "qstart must remain 1 (no +1 double-shift)");
+        assert_eq!(cols0[7], "20");
+        assert_eq!(cols0[8], "1", "sstart must remain 1 (no +1 double-shift)");
+        assert_eq!(cols0[9], "20");
+
+        let cols1: Vec<&str> = lines[1].split('\t').collect();
+        assert_eq!(cols1[1], "HIT_SINGLE_AA");
+        assert_eq!(cols1[3], "1", "5..=5 1-aa span must report aln_len=1");
+        assert_eq!(cols1[6], "5");
+        assert_eq!(cols1[7], "5");
+        assert_eq!(cols1[8], "8");
+        assert_eq!(cols1[9], "8");
     }
 }

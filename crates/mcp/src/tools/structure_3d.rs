@@ -2,7 +2,6 @@
 
 use crate::McpServer;
 use crate::protocol::{InspectClusterParams, Measure3dGeometryParams};
-use pvault_core::types::MemberPos;
 use pvault_query::reader::{ClusterSelector, TreeBuildQuery, TreeNodeId, VaultTreeExt};
 use pvault_query::service::{Geometry3dQuery, ResidueContactQuery};
 use pvault_storage::backend::VaultStorage;
@@ -161,14 +160,7 @@ impl<S: VaultStorage> McpServer<S> {
         }
 
         let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
-        let mut contact_pairs = Vec::with_capacity(params.residue_pairs.len().min(16));
-        for &[r1, r2] in params.residue_pairs.iter().take(16) {
-            let p1 =
-                u16::try_from(r1).map_err(|_| anyhow::anyhow!("Residue index {r1} > u16::MAX"))?;
-            let p2 =
-                u16::try_from(r2).map_err(|_| anyhow::anyhow!("Residue index {r2} > u16::MAX"))?;
-            contact_pairs.push(ResidueContactQuery::new(MemberPos(p1), MemberPos(p2)));
-        }
+        let contact_pairs = parse_mcp_residue_contact_pairs(&params.residue_pairs)?;
         let parsed_constellation = raw_constellation
             .map(pvault_query::service::ConstellationSpec::parse)
             .transpose()?;
@@ -279,4 +271,19 @@ impl<S: VaultStorage> McpServer<S> {
             "hits": res.dto.hits,
         }))
     }
+}
+
+fn parse_mcp_residue_contact_pairs(
+    raw_pairs: &[[usize; 2]],
+) -> anyhow::Result<Vec<ResidueContactQuery>> {
+    let mut contact_pairs = Vec::with_capacity(raw_pairs.len().min(16));
+    for &[r1, r2] in raw_pairs.iter().take(16) {
+        let p1 = u16::try_from(r1).map_err(|_| anyhow::anyhow!("Residue index {r1} > u16::MAX"))?;
+        let p2 = u16::try_from(r2).map_err(|_| anyhow::anyhow!("Residue index {r2} > u16::MAX"))?;
+        let pair = ResidueContactQuery::from_1based(p1, p2).ok_or_else(|| {
+            anyhow::anyhow!("residue_pairs [{p1}, {p2}] must use 1-based residue indices (>= 1)")
+        })?;
+        contact_pairs.push(pair);
+    }
+    Ok(contact_pairs)
 }

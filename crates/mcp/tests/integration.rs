@@ -163,6 +163,28 @@ fn verify_inspect_and_geometry_turns(
             .len(),
         2
     );
+    assert_eq!(
+        turn4_val["result"]["structuredContent"]["pair_distances"][0]["r1"].as_u64(),
+        Some(2),
+        "echoed r1 must be 1-based"
+    );
+    assert_eq!(
+        turn4_val["result"]["structuredContent"]["pair_distances"][0]["r2"].as_u64(),
+        Some(10),
+        "echoed r2 must be 1-based"
+    );
+    assert!(
+        server
+            .call_tool(
+                "pvault_measure_3d_geometry",
+                &json!({
+                    "seq_id": 0,
+                    "residue_pairs": [[0, 10]]
+                }),
+            )
+            .is_err(),
+        "0-based residue_pairs must be rejected by pvault_measure_3d_geometry"
+    );
     assert!(
         turn4_val["result"]["structuredContent"]["conformation_comparison"]
             ["backbone_rmsd_angstroms"]
@@ -1484,6 +1506,91 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
         raw_16.len() < MAX_MCP_RESPONSE_BYTES,
         "16-chain MCP response exceeded 4096 B: {} B",
         raw_16.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+    let mut unanchored_bytes = seq0.into_bytes();
+    unanchored_bytes[13] = b'E';
+    let unanchored_seq = String::from_utf8(unanchored_bytes)?;
+
+    // Cluster-only vs construct-native `scan_mutagenesis_span` coordinate_frame parity (< 4,096 B INV-5.1).
+    let raw_cluster_dms = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(503),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": {
+                "cluster_id": 0,
+                "scan_mutagenesis_span": [1, 12]
+            }
+        }),
+    })?;
+    assert!(raw_cluster_dms.len() < MAX_MCP_RESPONSE_BYTES);
+    let cluster_dms_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "cluster_id": 0,
+            "scan_mutagenesis_span": [1, 12]
+        }),
+    )?;
+    assert_eq!(
+        cluster_dms_val["dms_window"]["coordinate_frame"].as_str(),
+        Some("centroid")
+    );
+    assert_eq!(
+        cluster_dms_val["dms_window"]["span_start_1based"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        cluster_dms_val["dms_window"]["span_end_1based"].as_u64(),
+        Some(12)
+    );
+
+    let tagged_construct = format!("MHHHHHHSSGENLYFQG{unanchored_seq}");
+    let raw_tagged_dms = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(504),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": {
+                "cluster_id": 0,
+                "construct_seq": tagged_construct,
+                "scan_mutagenesis_span": [1, 25]
+            }
+        }),
+    })?;
+    assert!(raw_tagged_dms.len() < MAX_MCP_RESPONSE_BYTES);
+    let tagged_dms_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "cluster_id": 0,
+            "construct_seq": tagged_construct,
+            "scan_mutagenesis_span": [1, 25]
+        }),
+    )?;
+    assert_eq!(
+        tagged_dms_val["dms_window"]["coordinate_frame"].as_str(),
+        Some("construct")
+    );
+    assert_eq!(
+        tagged_dms_val["dms_window"]["span_start_1based"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        tagged_dms_val["dms_window"]["span_end_1based"].as_u64(),
+        Some(25)
     );
     Ok(())
 }

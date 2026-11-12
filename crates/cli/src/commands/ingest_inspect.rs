@@ -1300,11 +1300,25 @@ fn append_cleavage_profile_text(out: &mut String, cp: &serde_json::Value) {
 fn append_dms_window_text(out: &mut String, top_k: usize, dms: &serde_json::Value) {
     use std::fmt::Write as _;
 
+    let frame = dms["coordinate_frame"].as_str().unwrap_or("centroid");
+    let span_start = dms["span_start_1based"]
+        .as_u64()
+        .or_else(|| dms["col_start"].as_u64())
+        .unwrap_or(0);
+    let span_end = dms["span_end_1based"]
+        .as_u64()
+        .or_else(|| dms["col_end"].as_u64())
+        .unwrap_or(0);
+    let col_start = dms["col_start"].as_u64().unwrap_or(0);
+    let col_end = dms["col_end"].as_u64().unwrap_or(0);
+    let cols_suffix = if frame == "construct" && col_start > 0 {
+        format!(", cols={col_start}..={col_end}")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "  Windowed In-Silico DMS [{}..={}]: mutable_cols={}, locked_cols={} (mask={})",
-        dms["col_start"].as_u64().unwrap_or(0),
-        dms["col_end"].as_u64().unwrap_or(0),
+        "  Windowed In-Silico DMS [{span_start}..={span_end}] (frame={frame}{cols_suffix}): mutable_cols={}, locked_cols={} (mask={})",
         dms["mutable_columns_count"].as_u64().unwrap_or(0),
         dms["locked_columns_count"].as_u64().unwrap_or(0),
         dms["locked_columns_hex"].as_str().unwrap_or("0x0"),

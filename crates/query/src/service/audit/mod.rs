@@ -430,8 +430,11 @@ impl<S: VaultStorage> VaultService<S> {
             &mut diagnostics,
         );
 
+        let explicit_primary_residues = (!input.query.fasta_or_seq.trim().is_empty())
+            .then(|| input.parsed_chains.first().map(|c| c.residues.as_slice()))
+            .flatten();
         let (batch_leaderboard, dms_window) = Self::evaluate_optional_batch_and_dms(
-            input.parsed_chains.first().map(|c| c.residues.as_slice()),
+            explicit_primary_residues,
             primary_hoisted.as_ref(),
             input.query,
         )?;

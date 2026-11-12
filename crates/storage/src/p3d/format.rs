@@ -16,7 +16,7 @@ use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::packed::packed_5bit_byte_len;
 pub use pvault_core::types::RawP3dColumnStats;
 use pvault_core::types::{
-    CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind, MemberPos,
+    CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind, ModelAtomPos1,
     P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, ProvenanceView,
     RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, Residue, ResidueSpan,
     STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView,
@@ -51,22 +51,32 @@ impl StoredEnsemble3D {
     }
 }
 
-/// Validated 0-based residue coordinate pair for local `NeRF` 3D contact/distance measurement.
+/// Validated 1-based residue coordinate pair (`1..=seq_len`) for local `NeRF` 3D contact/distance measurement (`INV-GEOM-PAIRS-1BASED-1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidueContactQuery {
-    pub r1: MemberPos,
-    pub r2: MemberPos,
+    pub r1: ModelAtomPos1,
+    pub r2: ModelAtomPos1,
 }
 
 impl ResidueContactQuery {
     #[inline]
     #[must_use]
-    pub const fn new(r1: MemberPos, r2: MemberPos) -> Self {
+    pub const fn new(r1: ModelAtomPos1, r2: ModelAtomPos1) -> Self {
         Self { r1, r2 }
+    }
+
+    /// Constructs a validated `1-based` residue contact query (`r1 >= 1 && r2 >= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn from_1based(r1: u16, r2: u16) -> Option<Self> {
+        match (ModelAtomPos1::new(r1), ModelAtomPos1::new(r2)) {
+            (Some(p1), Some(p2)) => Some(Self { r1: p1, r2: p2 }),
+            _ => None,
+        }
     }
 }
 
-/// Local `NeRF` segment distance measurement for a single residue pair.
+/// Local `NeRF` segment distance measurement for a single `1-based` residue pair (`r1, r2` in `1..=seq_len`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResidueContactMeasurementDto {
     pub r1: u16,
@@ -109,6 +119,7 @@ pub struct Geometry3dReportDto {
     pub spatial_conservation: Option<SpatialConservationSummaryDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_cofactors: Vec<String>,
+    /// `0-based` `ModelAtomIdx0` residue positions (`0..seq_len`) on the resolved 3D chain within `<= 4.5 Å` of any bound cofactor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactor_contact_positions: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

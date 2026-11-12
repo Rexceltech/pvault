@@ -7,7 +7,8 @@ use core::ops::ControlFlow;
 use pvault_core::biophysics::AaComposition;
 use pvault_core::blosum::{decode_sub_rank, decode_sub_rank_ascii_upper};
 use pvault_core::types::{
-    CentroidPos, ColumnWindow, DeltaOp, EntropyBin, Residue, SequenceDelta, SubRank,
+    CentroidPos, ColumnWindow, DeltaOp, EntropyBin, InsertJunction, QueryCol, Residue,
+    SequenceDelta, SubRank,
 };
 
 // ============================================================================
@@ -1075,6 +1076,12 @@ impl TransitiveA3mDecodeVisitor<'_> {
     }
 
     #[inline]
+    fn should_emit_insertion(&self) -> bool {
+        InsertJunction::<QueryCol>::from_emitted_match_cols(self.q_pos)
+            .is_some_and(|j| j.in_half_open_window(self.win_start, self.win_end))
+    }
+
+    #[inline]
     fn consume_deleted_centroid_span(
         &mut self,
         mut c_pos: usize,
@@ -1170,7 +1177,7 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
                 }
                 QcRunKind::Insert { rem: qc_rem } => {
                     let s = rem.min(qc_rem);
-                    if self.q_pos > self.win_start && self.q_pos <= self.win_end {
+                    if self.should_emit_insertion() {
                         pvault_core::simd::extend_residues_ascii_lower(
                             self.out,
                             &centroid[c_pos..c_pos + s],
@@ -1205,7 +1212,7 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
                 }
             }
             QcRunKind::Insert { rem } => {
-                if self.q_pos > self.win_start && self.q_pos <= self.win_end {
+                if self.should_emit_insertion() {
                     self.out
                         .push(decode_sub_rank(ref_aa, rank).to_ascii_lower());
                 }
@@ -1222,7 +1229,7 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
 
     #[inline]
     fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
-        if self.q_pos > self.win_start && self.q_pos <= self.win_end {
+        if self.should_emit_insertion() {
             self.out.push(ins_aa.to_ascii_lower());
         }
         Ok(())
@@ -1581,7 +1588,9 @@ mod tests {
         let mut ref_col = 0usize;
         for &b in a3m_ascii {
             if b.is_ascii_lowercase() {
-                if ref_col > start && ref_col <= end {
+                if InsertJunction::<QueryCol>::from_emitted_match_cols(ref_col)
+                    .is_some_and(|j| j.in_half_open_window(start, end))
+                {
                     out.push(b);
                 }
             } else {
@@ -1592,6 +1601,106 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn transitive_query_a3m_preserves_leading_i0_insertions_at_origin() -> anyhow::Result<()> {
+        use Residue::{A, C, F, G, K, M, W};
+        let tables = FrozenStaticCdfTables::default_biological_ref();
+        let luts = FrozenStaticCdfTables::default_decode_luts();
+        let nz = |v: u16| NonZeroU16::new(v).ok_or_else(|| anyhow::anyhow!("nz"));
+
+        // Q = "AC", C = "MKAC" (2 leading I_0 residues on C), S_k = "GMKACw" (leading 'g' + 'mk' + "AC" + trailing 'w')
+        let query = [A, C];
+        let centroid = [M, K, A, C];
+        let bins = [EntropyBin::Low; 4];
+        let q_to_c = SequenceDelta {
+            start_pos: CentroidPos(0),
+            ops: vec![
+                DeltaOp::Insert {
+                    residues: vec![M, K],
+                },
+                DeltaOp::Match { len: nz(2)? },
+            ],
+        };
+        let member_deltas = [
+            // Match + leading member insert + trailing member insert -> "gmkACw"
+            SequenceDelta {
+                start_pos: CentroidPos(0),
+                ops: vec![
+                    DeltaOp::Insert { residues: vec![G] },
+                    DeltaOp::Match { len: nz(4)? },
+                    DeltaOp::Insert { residues: vec![W] },
+                ],
+            },
+            // Substitute inside C's leading insert -> "gfkAC"
+            SequenceDelta {
+                start_pos: CentroidPos(0),
+                ops: vec![
+                    DeltaOp::Insert { residues: vec![G] },
+                    DeltaOp::Substitute {
+                        ranks: vec![
+                            pvault_core::blosum::encode_sub_rank(M, F)
+                                .ok_or_else(|| anyhow::anyhow!("sub_rank"))?,
+                        ],
+                    },
+                    DeltaOp::Match { len: nz(3)? },
+                ],
+            },
+        ];
+
+        let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 80);
+        for c_to_m in &member_deltas {
+            let record = encode_delta_record(tables, &centroid, &bins, 80, c_to_m);
+            let decoded_c_to_m = decode_delta_record_with_lut(&ctx, &record)?;
+            let composed =
+                pvault_core::delta::compose_delta(&query, &centroid, &q_to_c, &decoded_c_to_m)?;
+            let mut expected = Vec::new();
+            pvault_core::delta::transcode_to_a3m_into(&query, &composed, &mut expected)?;
+
+            let mut actual = Vec::new();
+            decode_record_to_transitive_query_a3m_with_lut_into(
+                &ctx,
+                &record,
+                query.len(),
+                &q_to_c,
+                &mut actual,
+            )?;
+            assert_eq!(actual, expected);
+
+            for start in 0..query.len() {
+                for len in 1..=(query.len() - start) {
+                    let win = ColumnWindow::new(
+                        CentroidPos(u16::try_from(start)?),
+                        nz(u16::try_from(len)?)?,
+                    );
+                    let mut sliced_actual = Vec::new();
+                    decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+                        &ctx,
+                        &record,
+                        query.len(),
+                        &q_to_c,
+                        win,
+                        &mut sliced_actual,
+                    )?;
+                    assert_eq!(
+                        sliced_actual,
+                        slice_ref_window(&expected, start, start + len)
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            slice_ref_window(b"gmkACw", 0, 2),
+            b"gmkACw",
+            "win_start == 0 must preserve leading I_0"
+        );
+        assert_eq!(
+            slice_ref_window(b"gmkACw", 1, 2),
+            b"Cw",
+            "win_start == 1 must exclude leading I_0"
+        );
+        Ok(())
     }
 
     #[test]

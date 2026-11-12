@@ -143,6 +143,7 @@ pub fn synthesize_variant_panel_with_context(
                 raw_residues,
                 wt_gravy,
                 soluble_core_crop: ctx.soluble_core_crop,
+                surface_audit: ctx.surface_audit,
                 full_span,
                 wt_exposed_cys,
             },
@@ -225,7 +226,9 @@ fn append_cys_scrubbed_variant(
     let mut mutated = ctx.raw_residues.to_vec();
     let mut mut_labels = Vec::with_capacity(chosen_positions.len());
     for pos_1based in chosen_positions {
-        let idx0 = usize::from(pos_1based.saturating_sub(1));
+        let Some(idx0) = pos_1based.checked_sub(1).map(usize::from) else {
+            continue;
+        };
         if idx0 < mutated.len() && mutated[idx0] == Residue::C {
             mutated[idx0] = Residue::S;
             mut_labels.push(format!("C{pos_1based}S"));
@@ -260,8 +263,29 @@ struct ProssSerpVariantCtx<'a> {
     raw_residues: &'a [Residue],
     wt_gravy: f32,
     soluble_core_crop: &'a SolubleCoreCropDto,
+    surface_audit: Option<&'a ChainSurfaceAuditDto>,
     full_span: [u16; 2],
     wt_exposed_cys: usize,
+}
+
+fn count_remaining_exposed_cys_in_span(
+    surface_audit: Option<&ChainSurfaceAuditDto>,
+    span_1based: [u16; 2],
+    variant_seq: &[Residue],
+) -> usize {
+    let [s1, e1] = span_1based;
+    surface_audit.map_or(0usize, |s| {
+        s.exposed_free_cysteines
+            .iter()
+            .filter(|c| {
+                c.residue_1based >= s1
+                    && c.residue_1based <= e1
+                    && variant_seq
+                        .get(usize::from(c.residue_1based - s1))
+                        .is_some_and(|&r| r == Residue::C)
+            })
+            .count()
+    })
 }
 
 fn append_pross_and_serp_variants(
@@ -270,120 +294,159 @@ fn append_pross_and_serp_variants(
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
     if !rescue.pross_rescue_mutations.is_empty() {
-        let cons_slice =
-            &rescue.pross_rescue_mutations[..rescue.pross_rescue_mutations.len().min(3)];
-        let (cons_seq, cons_muts, cons_dsap) =
-            apply_pross_mutations_to_slice(ctx.raw_residues, cons_slice);
-        if !cons_muts.is_empty() {
-            panel.push(build_synthesized_variant_entry(VariantEntrySpec {
-                header: ctx.header,
-                wt_gravy: ctx.wt_gravy,
-                variant_id: "pross_conservative",
-                label: "PROSS Conservative (Top 3)",
-                rationale:
-                    "Applies up to 3 highest-confidence surface solubilizing mutations reducing SAP-8Å."
-                        .to_owned(),
-                crop_span_1based: ctx.full_span,
-                mutations_applied: cons_muts,
-                predicted_delta_sap_8a: cons_dsap,
-                remaining_exposed_free_cys: ctx.wt_exposed_cys,
-                variant_residues: &cons_seq,
-            }));
-        }
+        append_pross_variants(ctx, &rescue.pross_rescue_mutations, panel);
+    }
+    if let Some(patch) = rescue.serp_patches.first() {
+        append_serp_variant(ctx, patch, panel);
+    }
+}
 
-        if rescue.pross_rescue_mutations.len() >= 4 {
-            let agg_slice =
-                &rescue.pross_rescue_mutations[..rescue.pross_rescue_mutations.len().min(8)];
-            let (mut agg_seq, agg_muts, agg_dsap) =
-                apply_pross_mutations_to_slice(ctx.raw_residues, agg_slice);
-            let mut span = ctx.full_span;
-            let crop = ctx.soluble_core_crop;
-            if crop.crop_applied {
-                let s0 =
-                    usize::from(crop.recommended_start_pos.saturating_sub(1)).min(agg_seq.len());
-                let e0 = usize::from(crop.recommended_end_pos)
-                    .min(agg_seq.len())
-                    .max(s0);
-                if e0 > s0 {
-                    agg_seq = agg_seq[s0..e0].to_vec();
-                    span = [crop.recommended_start_pos, crop.recommended_end_pos];
-                }
-            }
-            if !agg_muts.is_empty() {
-                panel.push(build_synthesized_variant_entry(VariantEntrySpec {
-                    header: ctx.header,
-                    wt_gravy: ctx.wt_gravy,
-                    variant_id: "pross_aggressive",
-                    label: "PROSS Aggressive Solubilized",
-                    rationale:
-                        "Applies up to 8 evolutionarily tolerated surface solubilizing mutations combined with soluble core boundaries."
-                            .to_owned(),
-                    crop_span_1based: span,
-                    mutations_applied: agg_muts,
-                    predicted_delta_sap_8a: agg_dsap,
-                    remaining_exposed_free_cys: ctx.wt_exposed_cys,
-                    variant_residues: &agg_seq,
-                }));
-            }
-        }
+fn append_pross_variants(
+    ctx: &ProssSerpVariantCtx<'_>,
+    pross_mutations: &[pvault_3d::ProssRescueMutationDto],
+    panel: &mut Vec<SynthesizedConstructVariantDto>,
+) {
+    let cons_slice = &pross_mutations[..pross_mutations.len().min(3)];
+    let (cons_seq, cons_muts, cons_dsap) =
+        apply_pross_mutations_in_span(ctx.raw_residues, cons_slice, ctx.full_span);
+    if !cons_muts.is_empty() {
+        panel.push(build_synthesized_variant_entry(VariantEntrySpec {
+            header: ctx.header,
+            wt_gravy: ctx.wt_gravy,
+            variant_id: "pross_conservative",
+            label: "PROSS Conservative (Top 3)",
+            rationale:
+                "Applies up to 3 highest-confidence surface solubilizing mutations reducing SAP-8Å."
+                    .to_owned(),
+            crop_span_1based: ctx.full_span,
+            mutations_applied: cons_muts,
+            predicted_delta_sap_8a: cons_dsap,
+            remaining_exposed_free_cys: count_remaining_exposed_cys_in_span(
+                ctx.surface_audit,
+                ctx.full_span,
+                &cons_seq,
+            ),
+            variant_residues: &cons_seq,
+        }));
     }
 
-    if let Some(patch) = rescue.serp_patches.first() {
-        let mut serp_seq = ctx.raw_residues.to_vec();
-        let mut serp_muts = Vec::new();
-        for token in &patch.suggested_substitutions {
-            let tok = token.trim();
-            if tok.len() >= 3
-                && let (Some(wt_b), Some(tgt_b)) = (tok.bytes().next(), tok.bytes().last())
-                && let Ok(pos1) = tok[1..tok.len() - 1].parse::<u16>()
-                && let Some(tgt_res) = Residue::from_ascii(tgt_b)
-            {
-                let idx0 = usize::from(pos1.saturating_sub(1));
-                if idx0 < serp_seq.len() {
-                    serp_seq[idx0] = tgt_res;
-                    serp_muts.push(format!(
-                        "{}{}{}",
-                        char::from(wt_b.to_ascii_uppercase()),
-                        pos1,
-                        char::from(tgt_b.to_ascii_uppercase())
-                    ));
-                }
+    if pross_mutations.len() >= 4 {
+        let agg_slice = &pross_mutations[..pross_mutations.len().min(8)];
+        let mut span = ctx.full_span;
+        let crop = ctx.soluble_core_crop;
+        if crop.crop_applied {
+            let s0 = usize::from(crop.recommended_start_pos.saturating_sub(1))
+                .min(ctx.raw_residues.len());
+            let e0 = usize::from(crop.recommended_end_pos)
+                .min(ctx.raw_residues.len())
+                .max(s0);
+            if e0 > s0 && crop.recommended_start_pos >= 1 {
+                span = [crop.recommended_start_pos, crop.recommended_end_pos];
             }
         }
-        if !serp_muts.is_empty() {
+        let (agg_seq, agg_muts, agg_dsap) =
+            apply_pross_mutations_in_span(ctx.raw_residues, agg_slice, span);
+        if !agg_muts.is_empty() {
+            let rem_cys = count_remaining_exposed_cys_in_span(ctx.surface_audit, span, &agg_seq);
             panel.push(build_synthesized_variant_entry(VariantEntrySpec {
                 header: ctx.header,
                 wt_gravy: ctx.wt_gravy,
-                variant_id: "serp_crystallography",
-                label: "SERp Crystallography Patch",
-                rationale: format!(
-                    "Reduces surface conformational entropy across loop {}..={} ({}) to promote crystal lattice contacts.",
-                    patch.start_1based, patch.end_1based, patch.motif
-                ),
-                crop_span_1based: ctx.full_span,
-                mutations_applied: serp_muts,
-                predicted_delta_sap_8a: 0.0,
-                remaining_exposed_free_cys: ctx.wt_exposed_cys,
-                variant_residues: &serp_seq,
+                variant_id: "pross_aggressive",
+                label: "PROSS Aggressive Solubilized",
+                rationale:
+                    "Applies up to 8 evolutionarily tolerated surface solubilizing mutations combined with soluble core boundaries."
+                        .to_owned(),
+                crop_span_1based: span,
+                mutations_applied: agg_muts,
+                predicted_delta_sap_8a: agg_dsap,
+                remaining_exposed_free_cys: rem_cys,
+                variant_residues: &agg_seq,
             }));
         }
     }
 }
 
-fn apply_pross_mutations_to_slice(
+fn append_serp_variant(
+    ctx: &ProssSerpVariantCtx<'_>,
+    patch: &pvault_3d::SerpPatchDto,
+    panel: &mut Vec<SynthesizedConstructVariantDto>,
+) {
+    let mut serp_seq = ctx.raw_residues.to_vec();
+    let mut serp_muts = Vec::new();
+    for token in &patch.suggested_substitutions {
+        let tok = token.trim();
+        if tok.len() >= 3
+            && let (Some(wt_b), Some(tgt_b)) = (tok.bytes().next(), tok.bytes().last())
+            && let Ok(pos1) = tok[1..tok.len() - 1].parse::<u16>()
+            && let Some(idx0) = pos1.checked_sub(1).map(usize::from)
+            && let (Some(wt_res), Some(tgt_res)) =
+                (Residue::from_ascii(wt_b), Residue::from_ascii(tgt_b))
+            && idx0 < serp_seq.len()
+            && serp_seq[idx0] == wt_res
+            && tgt_res != wt_res
+        {
+            serp_seq[idx0] = tgt_res;
+            serp_muts.push(format!("{}{pos1}{}", wt_res.to_char(), tgt_res.to_char()));
+        }
+    }
+    if !serp_muts.is_empty() {
+        panel.push(build_synthesized_variant_entry(VariantEntrySpec {
+            header: ctx.header,
+            wt_gravy: ctx.wt_gravy,
+            variant_id: "serp_crystallography",
+            label: "SERp Crystallography Patch",
+            rationale: format!(
+                "Reduces surface conformational entropy across loop {}..={} ({}) to promote crystal lattice contacts.",
+                patch.start_1based, patch.end_1based, patch.motif
+            ),
+            crop_span_1based: ctx.full_span,
+            mutations_applied: serp_muts,
+            predicted_delta_sap_8a: 0.0,
+            remaining_exposed_free_cys: if ctx.surface_audit.is_some() {
+                count_remaining_exposed_cys_in_span(ctx.surface_audit, ctx.full_span, &serp_seq)
+            } else {
+                ctx.wt_exposed_cys
+            },
+            variant_residues: &serp_seq,
+        }));
+    }
+}
+
+fn apply_pross_mutations_in_span(
     raw_residues: &[Residue],
     muts: &[pvault_3d::ProssRescueMutationDto],
+    span_1based: [u16; 2],
 ) -> (Vec<Residue>, Vec<String>, f32) {
-    let mut seq = raw_residues.to_vec();
+    let [s1, e1] = span_1based;
+    if s1 == 0 || e1 < s1 || raw_residues.is_empty() {
+        return (Vec::new(), Vec::new(), 0.0);
+    }
+    let s0 = usize::from(s1 - 1).min(raw_residues.len());
+    let e0 = usize::from(e1).min(raw_residues.len()).max(s0);
+    let mut seq = raw_residues[s0..e0].to_vec();
     let mut applied = Vec::with_capacity(muts.len());
     let mut delta_sap = 0.0f32;
     for m in muts {
-        let idx0 = usize::from(m.position_1based.saturating_sub(1));
-        if idx0 < seq.len()
-            && let Some(tgt) = Residue::from_ascii(m.target_aa as u8)
+        if m.position_1based < s1 || m.position_1based > e1 {
+            continue;
+        }
+        let local_pos1 = m.position_1based - s1 + 1;
+        let local_idx0 = usize::from(local_pos1 - 1);
+        let (Ok(wt_b), Ok(tgt_b)) = (u8::try_from(m.wt_aa), u8::try_from(m.target_aa)) else {
+            continue;
+        };
+        if local_idx0 < seq.len()
+            && let (Some(wt_res), Some(tgt_res)) =
+                (Residue::from_ascii(wt_b), Residue::from_ascii(tgt_b))
+            && seq[local_idx0] == wt_res
+            && tgt_res != wt_res
         {
-            seq[idx0] = tgt;
-            applied.push(format!("{}{}{}", m.wt_aa, m.position_1based, m.target_aa));
+            seq[local_idx0] = tgt_res;
+            applied.push(format!(
+                "{}{local_pos1}{}",
+                wt_res.to_char(),
+                tgt_res.to_char()
+            ));
             delta_sap += m.predicted_delta_sap_8a;
         }
     }

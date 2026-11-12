@@ -12,8 +12,8 @@ use pvault_codec::delta_codec::{
 use pvault_core::delta::{transcode_to_a3m, transcode_to_a3m_into};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::types::{
-    ByteExtent, ClusterId, ClusterMemberRole, ColumnWindow, EntropyBin, RawClusterMeta,
-    RawSeqEntry, Residue, SeqId, SequenceDelta,
+    ByteExtent, ClusterId, ClusterMemberRole, ColumnWindow, EntropyBin, InsertJunction, QueryCol,
+    RawClusterMeta, RawSeqEntry, Residue, SeqId, SequenceDelta,
 };
 
 /// Unpacked 1D centroid profile from Section 3 (`CentroidArena`).
@@ -441,10 +441,15 @@ impl<S: VaultStorage> VaultReader<S> {
 fn slice_a3m_window_into(a3m_ascii: &[u8], cols: ColumnWindow, out: &mut Vec<u8>) {
     let start = cols.start.0 as usize;
     let end = usize::from(cols.end_exclusive());
+    if start >= end {
+        return;
+    }
     let mut ref_col = 0usize;
     for &b in a3m_ascii {
         if b.is_ascii_lowercase() {
-            if ref_col > start && ref_col <= end {
+            if InsertJunction::<QueryCol>::from_emitted_match_cols(ref_col)
+                .is_some_and(|j| j.in_half_open_window(start, end))
+            {
                 out.push(b);
             }
         } else {
@@ -456,5 +461,31 @@ fn slice_a3m_window_into(a3m_ascii: &[u8], cols: ColumnWindow, out: &mut Vec<u8>
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::num::NonZeroU16;
+    use pvault_core::types::CentroidPos;
+
+    #[test]
+    fn slice_a3m_window_preserves_leading_i0_insertions_at_origin() -> anyhow::Result<()> {
+        let nz = |v: u16| NonZeroU16::new(v).ok_or_else(|| anyhow::anyhow!("nz"));
+        let full = b"gmkACdeF";
+        let mut out = Vec::new();
+
+        slice_a3m_window_into(full, ColumnWindow::new(CentroidPos(0), nz(3)?), &mut out);
+        assert_eq!(out, b"gmkACdeF");
+
+        out.clear();
+        slice_a3m_window_into(full, ColumnWindow::new(CentroidPos(0), nz(2)?), &mut out);
+        assert_eq!(out, b"gmkACde");
+
+        out.clear();
+        slice_a3m_window_into(full, ColumnWindow::new(CentroidPos(1), nz(2)?), &mut out);
+        assert_eq!(out, b"CdeF");
+        Ok(())
     }
 }

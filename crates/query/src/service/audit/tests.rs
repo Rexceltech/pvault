@@ -2,7 +2,7 @@
 
 use super::chain_eval::{
     ContextualMotifContext, evaluate_mature_buffer_and_boundary_caps, partition_chain_motifs,
-    scan_and_partition_chain_motifs,
+    scan_and_partition_chain_motifs, scan_sequence_motifs_with_projected_3di,
 };
 use super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
 use super::linkers_orthologs::extract_chain_header_annotations;
@@ -45,6 +45,7 @@ fn build_test_chain_diagnostics(
         include_rescue,
         nglyc_spans,
         quaternary_interface_mask,
+        post_sp_cys_count: chain.cys_count,
     })
 }
 
@@ -360,6 +361,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             target_core_bounds: [1, u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX)],
             topology_spans: &[],
             atoms0: Some(&sheet_atoms),
+            projection: None,
             states_3di: None,
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
@@ -392,6 +394,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
             target_core_bounds: [1, u16::try_from(dag1.len()).unwrap_or(u16::MAX)],
             topology_spans: &soluble_core_crop.topology_spans,
             atoms0: None,
+            projection: None,
             states_3di: None,
             refuted_3d_metal_spans: &[],
             verified_3d_hx3h_spans: &[],
@@ -2652,5 +2655,330 @@ fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misorde
             .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
         "Membrane multi-pass TM construct with unpartitionable fallback must preserve TERMINAL_BOUNDARY_CAP_PASS: {:?}",
         rep_mem.diagnostics
+    );
+}
+
+#[test]
+fn wave0_critical1_c42s_and_equal_length_crop_tag_projection_witness() {
+    let pi = std::f32::consts::PI;
+    // Trace B: 60-aa WT chain with Cys at 1-based 42 and 48; construct mutates C42S (equal length 60 == 60).
+    let wt_str = "KTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDCTQDNLCPAEKAVQVKVKA";
+    assert_eq!(wt_str.len(), 60);
+    assert_eq!(wt_str.as_bytes()[41], b'C');
+    assert_eq!(wt_str.as_bytes()[47], b'C');
+    let wt_seq: Vec<Residue> = wt_str.bytes().filter_map(Residue::from_ascii).collect();
+    let mut c42s_seq = wt_seq.clone();
+    c42s_seq[41] = Residue::S;
+
+    let angles_60 = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); wt_seq.len()];
+    let atoms_60 = pvault_3d::nerf::synthesize_ideal_backbone(&wt_seq, &angles_60);
+    let wt_p3d = build_synthetic_precomputed_3d(&wt_seq, atoms_60, None);
+
+    let proj_c42s = AtomConstructProjection::build(&wt_p3d, &c42s_seq);
+    assert!(
+        !proj_c42s.is_identity,
+        "C42S substitution must never claim exact sequence identity"
+    );
+    let surf_c42s = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&wt_p3d),
+        &c42s_seq,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let audit_c42s = surf_c42s.surface_audit.expect("surface audit");
+    assert!(
+        audit_c42s
+            .exposed_free_cysteines
+            .iter()
+            .all(|c| c.residue_1based != 42),
+        "Mutated C42S residue 42 must never appear in exposed_free_cysteines: {:?}",
+        audit_c42s.exposed_free_cysteines
+    );
+    assert!(
+        audit_c42s
+            .disulfide_pairs
+            .iter()
+            .all(|p| p.res_i_1based != 42 && p.res_j_1based != 42),
+        "Mutated C42S residue 42 must never appear in disulfide_pairs: {:?}",
+        audit_c42s.disulfide_pairs
+    );
+
+    // Trace A: 80-aa WT (`20-aa N-leader + 60-aa core`) vs 80-aa construct (`60-aa core + 20-aa C-tag`).
+    let n20 = "MSVGLSLLLPLSGRTFLLLL";
+    let c20 = "GGSGGSGGSGGSGGSHHHHH";
+    let wt_80_seq: Vec<Residue> = format!("{n20}{wt_str}")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let construct_80_seq: Vec<Residue> = format!("{wt_str}{c20}")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    assert_eq!(wt_80_seq.len(), 80);
+    assert_eq!(construct_80_seq.len(), 80);
+
+    let angles_80 = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); 80];
+    let atoms_80 = pvault_3d::nerf::synthesize_ideal_backbone(&wt_80_seq, &angles_80);
+    let mut p3d_80 = build_synthetic_precomputed_3d(&wt_80_seq, atoms_80, None);
+    p3d_80.resolved_3d.states_3di = Some(vec![pvault_core::types::State3Di::S0; 80]);
+
+    let proj_crop_tag = AtomConstructProjection::build(&p3d_80, &construct_80_seq);
+    assert!(!proj_crop_tag.is_identity);
+    assert_eq!(proj_crop_tag.atom_to_construct[0], None);
+    assert_eq!(proj_crop_tag.atom_to_construct[19], None);
+    assert_eq!(proj_crop_tag.atom_to_construct[20], Some(0));
+    assert_eq!(proj_crop_tag.atom_to_construct[79], Some(59));
+
+    let rebased_motifs = scan_sequence_motifs_with_projected_3di(
+        &construct_80_seq,
+        Some(&p3d_80),
+        Some(&proj_crop_tag),
+    );
+    for m in rebased_motifs.iter().filter(|m| m.is_3di) {
+        for sp in &m.spans {
+            assert!(
+                sp.end_pos <= 60,
+                "3Di motif span {sp:?} on 80-aa cropped+tagged construct must rebase into 1..=60 core"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave0_critical5_pdom_tagged_two_domain_linker_and_cropped_fail_closed() {
+    let dom1 = "KTAYIAKQRQISFVKSHFSRQLEER"; // 25 aa
+    let linker = "SNATAPASN"; // 9 aa natural inter-domain connector (canonical 26..=34)
+    let dom2 = "LGLIEVQAPILSRVGDGTQDNLSGA"; // 25 aa (canonical 35..=59)
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DomA\n#=GF AC PF91001.1\nP77777_HUMAN/1-25 {dom1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID DomB\n#=GF AC PF91002.1\nP77777_HUMAN/35-59 {dom2}\n//\n"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("pdom_linker_wave0.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("stockholm ingest");
+    writer.finish(&vault_path).expect("finish vault");
+
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let svc = VaultService::new(Arc::clone(&reader));
+
+    // Prepend 28-aa His6-TEV leader -> canonical linker 26..=34 shifts by +28 to 54..=62!
+    let leader_28 = "MHHHHHHSSGVDLGTENLYFQSNATAPA";
+    assert_eq!(leader_28.len(), 28);
+    let tagged_fasta = format!(">P77777_HUMAN tagged_construct\n{leader_28}{dom1}{linker}{dom2}");
+    let rep_tagged = svc
+        .audit_construct(&ConstructAuditQuery::new(&tagged_fasta))
+        .expect("tagged 2-domain audit");
+    assert_eq!(rep_tagged.chains[0].inter_domain_linkers.len(), 1);
+    let lnk = &rep_tagged.chains[0].inter_domain_linkers[0];
+    assert_eq!(lnk.start_1based, 54);
+    assert_eq!(lnk.end_1based, 62);
+    assert_eq!(lnk.sequence.len(), 9);
+
+    // Cropping construct to only Domain 1 (`leader_28 + dom1`) fails closed -> 0 linkers!
+    let single_dom_fasta = format!(">P77777_HUMAN dom1_only\n{leader_28}{dom1}");
+    let rep_single = svc
+        .audit_construct(&ConstructAuditQuery::new(&single_dom_fasta))
+        .expect("single-domain cropped audit");
+    assert!(
+        rep_single.chains[0].inter_domain_linkers.is_empty(),
+        "Single-domain cropped construct must fail closed with empty inter_domain_linkers: {:?}",
+        rep_single.chains[0].inter_domain_linkers
+    );
+}
+
+#[test]
+fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
+    let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
+
+    // 1. HIGH-2: 3D chain with 5-aa N-terminal overhang before 10-aa centroid shifts atom contact 7 -> centroid col 2,
+    // and drops overhang contact 2.
+    let centroid: Vec<Residue> = "KTAYIAKQRQ"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let atom_chain: Vec<Residue> = "HHHHHKTAYIAKQRQ"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let mapped_contacts = crate::reader::project_model_atom_contacts_to_centroid_cols(
+        &atom_chain,
+        &centroid,
+        &[2, 7],
+    );
+    assert_eq!(
+        mapped_contacts,
+        vec![pvault_core::types::coords::CentroidCol0::new(2).expect("col 2")]
+    );
+
+    // 2. HIGH-3: Cluster-only `audit_construct` (`fasta_or_seq == ""`) uses `coordinate_frame == Centroid`.
+    let mut q_cluster_only = ConstructAuditQuery::new("");
+    q_cluster_only.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).expect("cid")));
+    q_cluster_only.dms_span_1idx = Some([1, 8]);
+    let rep_cluster = svc
+        .audit_construct(&q_cluster_only)
+        .expect("cluster-only DMS audit");
+    let dms_cluster = rep_cluster.dms_window.expect("cluster-only dms_window");
+    assert_eq!(
+        dms_cluster.coordinate_frame,
+        crate::reader::DmsCoordinateFrame::Centroid
+    );
+    assert_eq!(dms_cluster.span_start_1based, 1);
+    assert_eq!(dms_cluster.span_end_1based, 8);
+    assert_eq!(dms_cluster.col_start, 1);
+    assert_eq!(dms_cluster.col_end, 8);
+    assert!(
+        dms_cluster
+            .top_single_mutants
+            .iter()
+            .all(|m| m.construct_pos_1based.is_none())
+    );
+
+    // 3. HIGH-3: Construct-native `audit_construct` with 17-aa His6-TEV N-tag + 24-aa cluster member:
+    // Window [1, 24] skips 1..=17 tag overhang and projects 18..=24 onto centroid columns 1..=7!
+    let tagged_member = format!("MHHHHHHSSGENLYFQG{}", seqs[0]);
+    let mut q_tagged = ConstructAuditQuery::new(&tagged_member);
+    q_tagged.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).expect("cid")));
+    q_tagged.dms_span_1idx = Some([1, 24]);
+    let rep_tagged = svc
+        .audit_construct(&q_tagged)
+        .expect("construct-native DMS audit");
+    let dms_tagged = rep_tagged.dms_window.expect("construct-native dms_window");
+    assert_eq!(
+        dms_tagged.coordinate_frame,
+        crate::reader::DmsCoordinateFrame::Construct
+    );
+    assert_eq!(dms_tagged.span_start_1based, 1);
+    assert_eq!(dms_tagged.span_end_1based, 24);
+    assert_eq!(dms_tagged.col_start, 1);
+    assert_eq!(dms_tagged.col_end, 7);
+    assert_eq!(dms_tagged.window_cols, 7);
+    for m in &dms_tagged.top_single_mutants {
+        let cpos = m
+            .construct_pos_1based
+            .expect("construct-native mutant must carry construct_pos_1based");
+        assert!((18..=24).contains(&cpos), "got construct_pos_1based={cpos}");
+        assert_eq!(cpos - 17, m.col);
+    }
+}
+
+#[test]
+fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
+    // Cropped `pross_aggressive` variant drops tail mutations/Cys, rebases core mutations to 1..=L_variant,
+    // recomputes `predicted_delta_sap_8a`, and rejects `pos == 0` or mismatched `wt_aa`.
+    let raw_50 = "GGGGCGGGGGKTAYIAKQRQLSFVCSHFSRQLEERLGLIEGGGGGGGGGG";
+    assert_eq!(raw_50.len(), 50);
+    let raw_residues: Vec<Residue> = raw_50.bytes().filter_map(Residue::from_ascii).collect();
+    assert_eq!(raw_residues[4], Residue::C); // 1-based 5 (in excised N-tail)
+    assert_eq!(raw_residues[20], Residue::L); // 1-based 21 (core)
+    assert_eq!(raw_residues[24], Residue::C); // 1-based 25 (core)
+    let mut crop = compute_soluble_core_crop(&raw_residues);
+    crop.crop_applied = true;
+    crop.recommended_start_pos = 11;
+    crop.recommended_end_pos = 40;
+    let surf = ChainSurfaceAuditDto {
+        max_sap_8a: 1.8,
+        surface_aggregation_patches: Vec::new(),
+        surface_aggregation_patch_total_count: 0,
+        folded_surface_residues_count: 30,
+        disulfide_pairs: Vec::new(),
+        exposed_free_cysteines: vec![
+            pvault_3d::ExposedFreeCysDto {
+                residue_1based: 5,
+                hse_up: 2,
+                coord_8a: 3,
+            },
+            pvault_3d::ExposedFreeCysDto {
+                residue_1based: 25,
+                hse_up: 2,
+                coord_8a: 3,
+            },
+        ],
+        exposed_free_cysteines_total_count: 2,
+        buried_free_cysteines_count: 0,
+        metal_coordinated_cysteines_count: 0,
+        metal_coordinated_residues: Vec::new(),
+        electrostatic_patches: Vec::new(),
+        electrostatic_patch_total_count: 0,
+        dipole_moment_debye: 0.0,
+        dipole_per_100aa: 0.0,
+        high_viscosity_dipole_risk: false,
+        isoelectric_point_3d: Some(7.1),
+        protected_interface_residues_count: 0,
+    };
+    let mk_mut = |pos: u16, wt: char, tgt: char, dsap: f32| pvault_3d::ProssRescueMutationDto {
+        position_1based: pos,
+        wt_aa: wt,
+        target_aa: tgt,
+        wt_sap_8a: 1.5,
+        predicted_delta_sap_8a: dsap,
+        pssm_log2_odds: 1.8,
+        homolog_freq_pct: 55,
+        shannon_entropy_bits: 1.6,
+    };
+    let rescue = crate::service::ConstructRescueReportDto {
+        n_degron_audit: pvault_core::biophysics::evaluate_n_degron_audit(&raw_residues),
+        pross_rescue_mutations: vec![
+            mk_mut(0, 'G', 'S', -0.5),
+            mk_mut(5, 'G', 'D', -0.4),
+            mk_mut(21, 'L', 'E', -0.75),
+            mk_mut(22, 'W', 'K', -0.6),
+        ],
+        serp_patches: Vec::new(),
+        rescue_note: None,
+    };
+    let panel = super::variants::synthesize_variant_panel_from_components(
+        "test_crop_rebase",
+        &raw_residues,
+        &crop,
+        Some(&surf),
+        Some(&rescue),
+    );
+    let aggr = panel
+        .iter()
+        .find(|v| v.variant_id == "pross_aggressive")
+        .expect("pross_aggressive must be synthesized");
+    assert_eq!(aggr.sequence.len(), 30);
+    assert_eq!(aggr.crop_span_1based, [11, 40]);
+    assert_eq!(aggr.mutations_applied, vec!["L11E".to_owned()]);
+    assert_eq!(aggr.sequence.as_bytes()[10], b'E');
+    assert!((aggr.predicted_delta_sap_8a - (-0.75)).abs() < 1e-5);
+    assert_eq!(aggr.remaining_exposed_free_cys, 1);
+}
+
+#[test]
+fn wave1_high10_and_low3_pairs_1based_and_secreted_sp_cys() {
+    assert!(
+        VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("0:5").is_err(),
+        "0-based residue contact pair must be rejected"
+    );
+    let ok_pairs =
+        VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:5").expect("1:5 valid");
+    assert_eq!(ok_pairs.len(), 1);
+    assert_eq!(ok_pairs[0].r1.get(), 1);
+    assert_eq!(ok_pairs[0].r2.get(), 5);
+
+    // 3. LOW-3: Secreted construct with 16-aa signal peptide containing 1 Cys (`MKTIIALSYIFCLVFA`) + mature 2-Cys core
+    // + leader N-X-S/T sequon (`MKNTSIALSYIFCLVFA` if N-T-S in leader): verify mature even-Cys (2) suppresses ODD_CYSTEINE_COUNT_SECRETED!
+    let (_tmp, svc, _seqs) = build_polymorphic_audit_test_service();
+    let sp_1cys_mature_2cys =
+        ">secreted_sp_cys\nMKTIIALSYIFCLVFADDEKTAYIAKQRQICFVKSHFSRQLEERLGLICVQAPILSRVG";
+    let mut q_sec = ConstructAuditQuery::new(sp_1cys_mature_2cys);
+    q_sec.intent = ConstructCompartmentIntent::Secreted;
+    let rep_sec = svc
+        .audit_construct(&q_sec)
+        .expect("secreted SP + 2 mature Cys audit");
+    assert!(rep_sec.chains[0].has_signal_peptide);
+    assert_eq!(rep_sec.chains[0].cys_count, 3);
+    assert!(
+        !rep_sec
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
+        "Cleaved signal-peptide Cys must not trigger ODD_CYSTEINE_COUNT_SECRETED when mature domain has 2 Cys: {:?}",
+        rep_sec.diagnostics
     );
 }

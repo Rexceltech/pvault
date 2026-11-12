@@ -130,7 +130,7 @@ impl AccessionRange {
     #[inline]
     #[must_use]
     pub const fn end(self) -> u16 {
-        self.start + self.span
+        self.start.saturating_add(self.span)
     }
 }
 
@@ -1306,5 +1306,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn accession_range_end_saturates_at_u16_max() {
+        let exact_max = AccessionRange {
+            start: 10,
+            span: u16::MAX - 10,
+        };
+        assert_eq!(exact_max.end(), u16::MAX);
+
+        let overflowing = AccessionRange {
+            start: u16::MAX - 2,
+            span: 10,
+        };
+        assert_eq!(overflowing.end(), u16::MAX);
     }
 }

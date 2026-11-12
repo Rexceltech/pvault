@@ -494,7 +494,7 @@ pub(crate) struct InspectArgs {
     /// Evaluate a batch of up to 128 candidate constructs from a FASTA file against the hoisted epistasis table (`RM-43`)
     #[arg(long)]
     pub(crate) batch_fasta: Option<PathBuf>,
-    /// Perform windowed in-silico saturation mutagenesis (`START..END`, 1-indexed inclusive, width <= 64, `RM-43`)
+    /// Perform windowed in-silico saturation mutagenesis (`START..END`, 1-based inclusive: construct residues when `--construct-seq` is given, else centroid columns; width <= 64, `RM-43`)
     #[arg(long)]
     pub(crate) dms_window: Option<String>,
     /// Emit structured JSON instead of formatted text for vault overview
@@ -528,7 +528,7 @@ pub(crate) struct AuditArgs {
     /// Optional FASTA file of up to 128 candidate constructs for hoisted leaderboard ranking (`RM-43`)
     #[arg(long)]
     pub(crate) batch_fasta: Option<PathBuf>,
-    /// Optional 1-indexed inclusive column span `START..END` (width <= 64) for windowed saturation mutagenesis (`RM-43`)
+    /// Optional 1-based inclusive span `START..END` (construct residues when `--construct-seq`/`--fasta` is given, else centroid columns; width <= 64) for windowed saturation mutagenesis (`RM-43`)
     #[arg(long)]
     pub(crate) dms_window: Option<String>,
     /// Maximum information-content-sorted active alignment columns for APC epistasis (`2..=64`, default `48`)
@@ -733,7 +733,7 @@ pub(crate) struct Measure3dArgs {
     /// Accession or domain slice (e.g. `P0A6F5`, `CH60_ECOLI`, or `CH60_ECOLI/19-524`)
     #[arg(short, long, conflicts_with = "seq_id")]
     pub(crate) accession: Option<String>,
-    /// Comma-separated 0-based residue contact pairs `r1:r2` (e.g. `2:10,5:32`)
+    /// Comma-separated 1-based residue contact pairs `r1:r2` (e.g. `2:10,5:32`)
     #[arg(short, long, default_value = "")]
     pub(crate) pairs: String,
     /// 3D geometric constellation / catalytic triad specification (e.g. `"S-H:2.5..5.5, H-D:2.5..5.0"` or `"195S-57H:2.5..5.5"`)

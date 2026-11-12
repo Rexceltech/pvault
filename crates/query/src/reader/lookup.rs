@@ -64,39 +64,11 @@ impl ColumnConstraint {
         if t.is_empty() {
             anyhow::bail!("Empty SDP column constraint");
         }
-        if let Some(rest) = t.strip_prefix('+') {
-            let (col_str, min_str) = rest.split_once(':').unwrap_or((rest, "1"));
-            let col_1based: u16 = col_str
-                .trim()
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Invalid 1-based column in '{token}'"))?;
-            if col_1based == 0 {
-                anyhow::bail!("SDP column coordinates are 1-based (got 0 in '{token}')");
-            }
-            let min_val: u16 = min_str
-                .trim()
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Invalid insertion min_len in '{token}'"))?;
-            let min_len = NonZeroU16::new(min_val.max(1)).unwrap_or(NonZeroU16::MIN);
-            return Ok(Self::HasInsertionAt {
-                col: CentroidPos(col_1based - 1),
-                min_len,
-            });
-        }
-        if let Some(rest) = t.strip_prefix('-') {
-            let col_1based: u16 = rest
-                .trim()
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Invalid 1-based column in '{token}'"))?;
-            if col_1based == 0 {
-                anyhow::bail!("SDP column coordinates are 1-based (got 0 in '{token}')");
-            }
-            return Ok(Self::HasDeletionAt {
-                col: CentroidPos(col_1based - 1),
-            });
+        if let Some(prefix_rule) = Self::parse_prefix_indel_sdp_rule(t, token)? {
+            return Ok(prefix_rule);
         }
 
-        let (negated, body) = if let Some(stripped) = t.strip_prefix('!') {
+        let (prefix_negated, body) = if let Some(stripped) = t.strip_prefix('!') {
             (true, stripped.trim())
         } else {
             (false, t)
@@ -105,23 +77,81 @@ impl ColumnConstraint {
         let num_end = body.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| {
             anyhow::anyhow!("Missing residue specification in SDP rule '{token}'")
         })?;
-        let col_1based: u16 = body[..num_end]
+        let col = Self::parse_1based_sdp_col(&body[..num_end], token)?;
+        let raw_spec = body[num_end..].trim();
+        let (inline_negated, spec_part) = if let Some(rest) = raw_spec.strip_prefix("=!") {
+            (true, rest.trim())
+        } else if let Some(rest) = raw_spec.strip_prefix("!=") {
+            (true, rest.trim())
+        } else if let Some(rest) = raw_spec.strip_prefix('=') {
+            (false, rest.trim())
+        } else if let Some(rest) = raw_spec.strip_prefix('!') {
+            (true, rest.trim())
+        } else {
+            (false, raw_spec)
+        };
+        if prefix_negated && inline_negated {
+            anyhow::bail!("Double negation is not permitted in SDP rule '{token}'");
+        }
+        Self::parse_column_spec_part(col, prefix_negated || inline_negated, spec_part, token)
+    }
+
+    fn parse_1based_sdp_col(col_str: &str, token: &str) -> anyhow::Result<CentroidPos> {
+        let col_1based: u16 = col_str
+            .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("Invalid 1-based column in '{token}'"))?;
         if col_1based == 0 {
             anyhow::bail!("SDP column coordinates are 1-based (got 0 in '{token}')");
         }
-        let col = CentroidPos(col_1based - 1);
-        let spec_part = body[num_end..].trim();
+        Ok(CentroidPos(col_1based - 1))
+    }
 
+    fn parse_prefix_indel_sdp_rule(t: &str, token: &str) -> anyhow::Result<Option<Self>> {
+        if let Some(rest) = t.strip_prefix('+') {
+            let (col_str, min_str) = rest.split_once(':').unwrap_or((rest, "1"));
+            let col = Self::parse_1based_sdp_col(col_str, token)?;
+            let min_val: u16 = min_str
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Invalid insertion min_len in '{token}'"))?;
+            let min_len = NonZeroU16::new(min_val.max(1)).unwrap_or(NonZeroU16::MIN);
+            return Ok(Some(Self::HasInsertionAt { col, min_len }));
+        }
+        if let Some(rest) = t.strip_prefix('-') {
+            let col = Self::parse_1based_sdp_col(rest, token)?;
+            return Ok(Some(Self::HasDeletionAt { col }));
+        }
+        Ok(None)
+    }
+
+    fn parse_column_spec_part(
+        col: CentroidPos,
+        negated: bool,
+        spec_part: &str,
+        token: &str,
+    ) -> anyhow::Result<Self> {
         if spec_part == "-" {
+            if negated {
+                anyhow::bail!("Negated indel constraints are not supported in SDP rule '{token}'");
+            }
             return Ok(Self::HasDeletionAt { col });
         }
         if let Some(ins_part) = spec_part.strip_prefix('+') {
-            let min_val = if ins_part.is_empty() {
+            if negated {
+                anyhow::bail!("Negated indel constraints are not supported in SDP rule '{token}'");
+            }
+            let trimmed_ins = ins_part.trim();
+            let min_val = if trimmed_ins.is_empty() {
                 1u16
             } else {
-                ins_part.parse::<u16>().unwrap_or(1).max(1)
+                let parsed = trimmed_ins
+                    .parse::<u16>()
+                    .map_err(|_| anyhow::anyhow!("Invalid insertion min_len in '{token}'"))?;
+                if parsed == 0 {
+                    anyhow::bail!("Insertion min_len must be >= 1 in SDP rule '{token}'");
+                }
+                parsed
             };
             return Ok(Self::HasInsertionAt {
                 col,
@@ -1334,5 +1364,61 @@ mod tests {
             assert!(!vis.failed);
             assert_eq!(vis.next_rule_idx, 2);
         }
+    }
+
+    #[test]
+    fn column_constraint_parse_supports_equals_and_negated_sdp_syntax() {
+        let parsed = ColumnConstraint::parse_rule_list(
+            "42C, 42=C, 8=[KR], !12P, !12=P, 12=!P, 12!=P, 12!P, 42=-, 42=+2",
+        )
+        .expect("all documented SDP forms must parse");
+        assert_eq!(parsed.len(), 10);
+        assert_eq!(parsed[0], parsed[1]);
+        assert_eq!(
+            parsed[2],
+            ColumnConstraint::ResidueIn {
+                col: CentroidPos(7),
+                allowed_mask: (1u32 << Residue::K.as_u8()) | (1u32 << Residue::R.as_u8()),
+            }
+        );
+        for neg_rule in &parsed[3..8] {
+            assert_eq!(
+                *neg_rule,
+                ColumnConstraint::ResidueNotIn {
+                    col: CentroidPos(11),
+                    forbidden_mask: 1u32 << Residue::P.as_u8(),
+                }
+            );
+        }
+        assert_eq!(
+            parsed[8],
+            ColumnConstraint::HasDeletionAt {
+                col: CentroidPos(41)
+            }
+        );
+        assert_eq!(
+            parsed[9],
+            ColumnConstraint::HasInsertionAt {
+                col: CentroidPos(41),
+                min_len: NonZeroU16::new(2).expect("nonzero"),
+            }
+        );
+
+        assert!(
+            ColumnConstraint::parse_rule_list("!12=!P").is_err(),
+            "double negation must be rejected"
+        );
+        assert!(
+            ColumnConstraint::parse_rule_list("12!=-").is_err(),
+            "negated gap must be rejected"
+        );
+        assert!(
+            ColumnConstraint::parse_rule_list("12!=+2").is_err(),
+            "negated insertion must be rejected"
+        );
+        assert!(
+            ColumnConstraint::parse_rule_list("0=C").is_err(),
+            "0-based SDP column must be rejected"
+        );
     }
 }

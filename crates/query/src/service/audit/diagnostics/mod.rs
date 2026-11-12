@@ -28,6 +28,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) include_rescue: bool,
     pub(super) nglyc_spans: &'a [[u16; 2]],
     pub(super) quaternary_interface_mask: &'a [bool],
+    pub(super) post_sp_cys_count: u16,
 }
 
 pub(super) fn build_single_chain_diagnostics(
@@ -50,7 +51,12 @@ pub(super) fn build_single_chain_diagnostics(
         input.nglyc_spans,
         &mut out,
     );
-    append_chain_surface_and_cys_diagnostics(input.chain, input.intent, &mut out);
+    append_chain_surface_and_cys_diagnostics(
+        input.chain,
+        input.intent,
+        input.post_sp_cys_count,
+        &mut out,
+    );
     append_chain_evolutionary_diagnostics(input.chain, input.include_rescue, &mut out);
     out
 }
