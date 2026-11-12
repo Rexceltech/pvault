@@ -1392,7 +1392,8 @@ impl<S: VaultStorage> VaultService<S> {
                     span_start_0based: chain_entry.span_start,
                     template_id: &template_id,
                     pdb_chain_id: &pdb_chain_id,
-                    hit,
+                    accession: &hit.accession,
+                    description: &hit.description,
                     active_start: usize::from(t_start - 1),
                     active_end: usize::from(t_end),
                 },
@@ -1400,6 +1401,17 @@ impl<S: VaultStorage> VaultService<S> {
                 return false;
             }
             state.query_chain_cif_templates.insert(template_id.clone());
+        } else if state.template_mode == ColabFoldTemplateMode::M8AndCif {
+            state.bundle.deferred_cif_hits.push(DeferredCifHit {
+                cid,
+                span_start_0based: chain_entry.span_start,
+                template_id: template_id.clone(),
+                pdb_chain_id: pdb_chain_id.clone(),
+                accession: hit.accession.clone(),
+                description: hit.description.clone(),
+                active_start: usize::from(t_start - 1),
+                active_end: usize::from(t_end),
+            });
         }
         state
             .bundle
@@ -1442,7 +1454,19 @@ struct CifHitRecordSpec<'a> {
     span_start_0based: u16,
     template_id: &'a str,
     pdb_chain_id: &'a str,
-    hit: &'a P3dStructuralSearchHitDto,
+    accession: &'a str,
+    description: &'a str,
+    active_start: usize,
+    active_end: usize,
+}
+
+struct DeferredCifHit {
+    cid: P3dChainId,
+    span_start_0based: u16,
+    template_id: String,
+    pdb_chain_id: String,
+    accession: String,
+    description: String,
     active_start: usize,
     active_end: usize,
 }
@@ -1452,6 +1476,7 @@ struct ColabFoldTemplateBundleState {
     bound_subjects: std::collections::HashMap<(String, String), P3dChainId>,
     admitted_cif_templates: HashSet<String>,
     pending_cif_slices: Vec<PendingMmcifChainSlice>,
+    deferred_cif_hits: Vec<DeferredCifHit>,
 }
 
 impl ColabFoldTemplateBundleState {
@@ -1494,7 +1519,8 @@ impl ColabFoldTemplateBundleState {
             return false;
         }
         let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(src, mean_quality_q);
-        self.admitted_cif_templates
+        let newly_admitted = self
+            .admitted_cif_templates
             .insert(spec.template_id.to_owned());
         let mut active_ranges = Vec::with_capacity(2);
         active_ranges.push(clamped_start..clamped_end);
@@ -1502,8 +1528,8 @@ impl ColabFoldTemplateBundleState {
             template_id: spec.template_id.to_owned(),
             pdb_chain_id: spec.pdb_chain_id.to_owned(),
             chain_id: spec.cid,
-            accession: spec.hit.accession.clone(),
-            description: spec.hit.description.clone(),
+            accession: spec.accession.to_owned(),
+            description: spec.description.to_owned(),
             residues: full_res,
             frame: full_frame,
             span_start_1based: spec.span_start_0based.saturating_add(1),
@@ -1512,7 +1538,42 @@ impl ColabFoldTemplateBundleState {
             mean_b_factor,
             active_ranges,
         });
+        if newly_admitted {
+            self.replay_deferred_for_template(p3d, spec.template_id);
+        }
         true
+    }
+
+    fn replay_deferred_for_template(
+        &mut self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        template_id: &str,
+    ) {
+        let mut remaining = Vec::with_capacity(self.deferred_cif_hits.len());
+        let mut matching = Vec::new();
+        for item in core::mem::take(&mut self.deferred_cif_hits) {
+            if item.template_id == template_id {
+                matching.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.deferred_cif_hits = remaining;
+        for d in matching {
+            let _ = self.record_cif_hit(
+                p3d,
+                CifHitRecordSpec {
+                    cid: d.cid,
+                    span_start_0based: d.span_start_0based,
+                    template_id: &d.template_id,
+                    pdb_chain_id: &d.pdb_chain_id,
+                    accession: &d.accession,
+                    description: &d.description,
+                    active_start: d.active_start,
+                    active_end: d.active_end,
+                },
+            );
+        }
     }
 }
 
@@ -1656,6 +1717,7 @@ fn coalesce_pending_cif_slices(slices: &[PendingMmcifChainSlice]) -> Vec<(String
         if chain_specs.is_empty() {
             continue;
         }
+        chain_specs.sort_by(|a, b| a.chain_id.cmp(b.chain_id));
         if let Ok(cif_str) = format_multichain_mmcif_template(tid, &chain_specs) {
             out.push((format!("{tid}.cif"), cif_str.into_bytes()));
         }
@@ -2000,7 +2062,8 @@ mod tests {
         writer.add_chain(make_chain("1ABC_A", 200, 19)).expect("c0");
         // cid 1: conflicting duplicate subject 1ABC:A (different chain_id, 150 aa)
         writer.add_chain(make_chain("1ABC:A", 150, 0)).expect("c1");
-        // cid 2..=5: 4 other distinct templates to fill per-chain CIF quota
+        // cid 2..=6: 1ABC_B + 4 other distinct templates to fill per-chain CIF quota
+        writer.add_chain(make_chain("1ABC_B", 120, 0)).expect("c_b");
         for stem in ["2DEF_A", "3GHI_A", "4JKL_A", "5MNO_A"] {
             writer.add_chain(make_chain(stem, 80, 0)).expect("other");
         }
@@ -2128,5 +2191,95 @@ mod tests {
         assert!(cif_1abc.contains(" A 1 120 ? ") && cif_1abc.contains(" 139 TYR A CA 1\n"));
         assert!(cif_1abc.contains(" A 1 150 ? ") && cif_1abc.contains(" 169 LEU A CA 1\n"));
         assert!(cif_1abc.contains(" A 1 175 ? ") && cif_1abc.contains(" 194 ARG A CA 1\n"));
+    }
+
+    #[test]
+    fn emit_p3d_templates_multimer_replays_deferred_rank5_hits_order_independently() {
+        type VaultSvc = VaultService<pvault_storage::backend::LocalMmapStorage>;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d = build_colabfold_test_p3d(dir.path());
+        let cid_of = |acc: &str| p3d.metadata().lookup_accession(acc).expect("cid").get();
+        let cid_1abc_a = cid_of("1ABC_A");
+        let cid_1abc_b = cid_of("1ABC_B");
+
+        // Query chain 101 fills all 4 CIF slots first, then emits Rank-5 & Rank-6 .m8 rows on 1ABC_A & 1ABC_B.
+        let chain101_hits = vec![
+            make_cf_test_hit(cid_of("2DEF_A"), "2DEF_A", 1, 60, 1, 60),
+            make_cf_test_hit(cid_of("3GHI_A"), "3GHI_A", 1, 60, 1, 60),
+            make_cf_test_hit(cid_of("4JKL_A"), "4JKL_A", 1, 60, 1, 60),
+            make_cf_test_hit(cid_of("5MNO_A"), "5MNO_A", 1, 60, 1, 60),
+            make_cf_test_hit(cid_1abc_a, "1ABC_A", 50, 120, 50, 120),
+            make_cf_test_hit(cid_1abc_b, "1ABC_B", 80, 110, 80, 110),
+        ];
+        // Query chain 102 admits 1abc at Rank 1 via 1ABC_B (1..=40) and 1ABC_A (10..=25).
+        let chain102_hits = vec![
+            make_cf_test_hit(cid_1abc_b, "1ABC_B", 1, 40, 1, 40),
+            make_cf_test_hit(cid_1abc_a, "1ABC_A", 10, 25, 10, 25),
+        ];
+
+        // Order A: Chain 101 (deferred Rank-5/6 on 1abc) -> Chain 102 (admits 1abc at Rank 1)
+        let mut m8_ab = Vec::new();
+        let mut st_ab = ColabFoldTemplateBundleState::default();
+        assert!(VaultSvc::emit_p3d_templates_for_chain(
+            &p3d,
+            "101",
+            &chain101_hits,
+            ColabFoldTemplateMode::M8AndCif,
+            &mut m8_ab,
+            &mut st_ab,
+        ));
+        assert!(VaultSvc::emit_p3d_templates_for_chain(
+            &p3d,
+            "102",
+            &chain102_hits,
+            ColabFoldTemplateMode::M8AndCif,
+            &mut m8_ab,
+            &mut st_ab,
+        ));
+        let cifs_ab = coalesce_pending_cif_slices(&st_ab.pending_cif_slices);
+        let cif_1abc_ab = &cifs_ab
+            .iter()
+            .find(|(n, _)| n == "1abc.cif")
+            .expect("1abc.cif present")
+            .1;
+
+        // Order B: Chain 102 (admits 1abc first) -> Chain 101 (hits 1abc after 4 other templates)
+        let mut m8_ba = Vec::new();
+        let mut st_ba = ColabFoldTemplateBundleState::default();
+        assert!(VaultSvc::emit_p3d_templates_for_chain(
+            &p3d,
+            "102",
+            &chain102_hits,
+            ColabFoldTemplateMode::M8AndCif,
+            &mut m8_ba,
+            &mut st_ba,
+        ));
+        assert!(VaultSvc::emit_p3d_templates_for_chain(
+            &p3d,
+            "101",
+            &chain101_hits,
+            ColabFoldTemplateMode::M8AndCif,
+            &mut m8_ba,
+            &mut st_ba,
+        ));
+        let cifs_ba = coalesce_pending_cif_slices(&st_ba.pending_cif_slices);
+        let cif_1abc_ba = &cifs_ba
+            .iter()
+            .find(|(n, _)| n == "1abc.cif")
+            .expect("1abc.cif present")
+            .1;
+
+        assert_eq!(
+            cif_1abc_ab, cif_1abc_ba,
+            "1abc.cif must be byte-identical independent of query chain evaluation order"
+        );
+        let text = std::str::from_utf8(cif_1abc_ab).expect("utf8");
+        // Verify Chain 101's deferred Rank-5/6 segments (1ABC_A 50..=120 auth 69..=139, 1ABC_B 80..=110) AND Chain 102's segments are all present!
+        assert!(text.contains(" A 1 10 ? ") && text.contains(" 29 LEU A CA 1\n"));
+        assert!(text.contains(" A 1 50 ? ") && text.contains(" 69 LEU A CA 1\n"));
+        assert!(text.contains(" A 1 120 ? ") && text.contains(" 139 TYR A CA 1\n"));
+        assert!(text.contains(" B 2 1 ? ") && text.contains(" 1 ALA B CA 1\n"));
+        assert!(text.contains(" B 2 80 ? ") && text.contains(" 80 TYR B CA 1\n"));
     }
 }

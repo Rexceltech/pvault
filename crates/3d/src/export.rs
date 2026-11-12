@@ -1081,10 +1081,23 @@ fn reconstruct_chain_active_segments(
     chain: &MmcifChainSliceSpec<'_>,
 ) -> anyhow::Result<(Vec<ReconstructedMmcifSegment>, usize)> {
     let full_len = chain.residues.len();
+    if full_len == 0 {
+        anyhow::bail!(
+            "Cannot format mmCIF template chain '{}' with empty residue sequence",
+            chain.chain_id
+        );
+    }
     if full_len != chain.frame.len() {
         anyhow::bail!("Sequence len {full_len} != frame len {}", chain.frame.len());
     }
     let ranges = normalize_active_mmcif_ranges(chain.active_ranges, full_len);
+    if ranges.is_empty() {
+        anyhow::bail!(
+            "Cannot format mmCIF template chain '{}': active_ranges {:?} produced zero modeled residues within 0..{full_len}",
+            chain.chain_id,
+            chain.active_ranges
+        );
+    }
     let mut segments = Vec::with_capacity(ranges.len());
     let mut residue_count = 0usize;
     for seg in ranges {
@@ -1156,6 +1169,9 @@ pub fn format_multichain_mmcif_template(
     template_id: &str,
     chains: &[MmcifChainSliceSpec<'_>],
 ) -> anyhow::Result<String> {
+    if chains.is_empty() {
+        anyhow::bail!("Cannot format mmCIF template '{template_id}' with zero chains");
+    }
     let mut reconstructed = Vec::with_capacity(chains.len());
     let mut total_modeled_residues = 0usize;
     for chain in chains {
@@ -1522,5 +1538,46 @@ mod tests {
         assert!(out_pdb.content.contains("88.00"));
         assert!(out_pdb.content.contains("72.00"));
         assert!(out_pdb.content.contains("91.00"));
+    }
+
+    #[test]
+    fn test_format_multichain_mmcif_template_rejects_empty_chains_or_ranges() {
+        assert!(format_multichain_mmcif_template("1abc", &[]).is_err());
+
+        let seq = [Residue::A, Residue::C, Residue::D, Residue::E];
+        let frame = sample_frame(&seq);
+
+        let empty_r = 2..2;
+        let oob_r = 10..20;
+        for bad_ranges in [
+            core::slice::from_ref(&empty_r),
+            core::slice::from_ref(&oob_r),
+        ] {
+            let spec = MmcifChainSliceSpec {
+                chain_id: "A",
+                accession: "1ABC_A",
+                description: "test",
+                residues: &seq,
+                frame: &frame,
+                span_start_1based: 1,
+                temp_factors: ExportTempFactorTrack::Unannotated,
+                active_ranges: bad_ranges,
+            };
+            assert!(format_multichain_mmcif_template("1abc", &[spec]).is_err());
+        }
+
+        let mut empty_frame = frame.clone();
+        empty_frame.torsions.clear();
+        let empty_seq_spec = MmcifChainSliceSpec {
+            chain_id: "A",
+            accession: "1ABC_A",
+            description: "empty",
+            residues: &[],
+            frame: &empty_frame,
+            span_start_1based: 1,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            active_ranges: &[],
+        };
+        assert!(format_multichain_mmcif_template("1abc", &[empty_seq_spec]).is_err());
     }
 }
