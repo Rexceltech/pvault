@@ -18,8 +18,9 @@ use pvault_core::types::{
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
-    ChainLookupQuery, CrossTableJoinKey, EnsembleResolutionSource, P3dChainSelector,
-    P3dStructuralQueryInput, P3dStructuralSearchHitDto, ResolvedSequenceEnsemble3D,
+    AccessionDomainQuery, ChainLookupQuery, CrossTableJoinKey, EnsembleResolutionSource,
+    P3dCanonicalSpan, P3dChainSelector, P3dStructuralQueryInput, P3dStructuralSearchHitDto,
+    ResolvedSequenceEnsemble3D,
 };
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
@@ -145,6 +146,67 @@ impl<S: VaultStorage> VaultService<S> {
         None
     }
 
+    #[inline]
+    fn explicit_canonical_domain_for_seq(
+        &self,
+        seq_id: SeqId,
+    ) -> Option<(core::num::NonZeroU16, core::num::NonZeroU16)> {
+        let acc = self.reader.metadata().get_accession(seq_id).ok()?;
+        AccessionDomainQuery::parse(&acc).domain_range_1based
+    }
+
+    fn try_slice_join_entry_chain(
+        entry: P3dJoinEntry,
+        mut resolved: pvault_storage::p3d::ResolvedP3dChain,
+        seq_residues: &[Residue],
+        explicit_domain: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
+    ) -> Option<ResolvedSequenceEnsemble3D> {
+        let full_len = usize::from(resolved.span.len.get());
+        if entry.is_anchored() {
+            let s0 = usize::from(entry.chain_start_0based);
+            let e0 = s0.saturating_add(usize::from(entry.slice_len));
+            if s0 == 0 && e0 == full_len {
+                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+            }
+            if e0 <= full_len && resolved.slice_to_range(s0..e0) {
+                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+            }
+            return None;
+        }
+        if let Some((s1, e1)) = explicit_domain {
+            let local_range =
+                P3dCanonicalSpan::from(resolved.span).translate_1based_inclusive(s1, e1)?;
+            if local_range.len() != seq_residues.len() {
+                return None;
+            }
+            if local_range.start == 0 && local_range.end == full_len {
+                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+            }
+            if resolved.slice_to_range(local_range) {
+                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+            }
+            return None;
+        }
+        let seq_len = seq_residues.len();
+        if seq_len == full_len {
+            return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+        }
+        if seq_len > 0
+            && seq_len < full_len
+            && let Some(start) = resolved
+                .residues
+                .windows(seq_len)
+                .position(|w| w == seq_residues)
+            && resolved.slice_to_range(start..start + seq_len)
+        {
+            return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+        }
+        if full_len > 0 && full_len < seq_len {
+            return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+        }
+        None
+    }
+
     /// Resolves the 3D conformational ensemble and precomputed `3Di` state sequence for `seq_id`
     /// exclusively from the attached `.p3d` Structural Vault (`INV-AUTHENTIC-3D-ONLY`, `INV-P3DJOIN-POINT-RESOLVE`).
     pub fn resolve_sequence_ensemble_3d(
@@ -172,38 +234,23 @@ impl<S: VaultStorage> VaultService<S> {
                         )
                     });
                 }
+                let mut explicit_domain: Option<
+                    Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
+                > = None;
                 for entry in run_entries {
-                    let Ok(mut resolved) = p3d.load_chain(entry.chain_id) else {
+                    let Ok(resolved) = p3d.load_chain(entry.chain_id) else {
                         continue;
                     };
-                    let full_len = usize::from(resolved.span.len.get());
-                    if entry.is_anchored() {
-                        let s0 = usize::from(entry.chain_start_0based);
-                        let e0 = s0.saturating_add(usize::from(entry.slice_len));
-                        if s0 == 0 && e0 == full_len {
-                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
-                        }
-                        if e0 <= full_len && resolved.slice_to_range(s0..e0) {
-                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
-                        }
+                    let dom = if entry.is_anchored() {
+                        None
                     } else {
-                        let seq_len = seq_residues.len();
-                        if seq_len == full_len {
-                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
-                        }
-                        if seq_len > 0
-                            && seq_len < full_len
-                            && let Some(start) = resolved
-                                .residues
-                                .windows(seq_len)
-                                .position(|w| w == seq_residues)
-                            && resolved.slice_to_range(start..start + seq_len)
-                        {
-                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
-                        }
-                        if full_len > 0 && full_len < seq_len {
-                            return Ok(Self::into_resolved_sequence_ensemble_3d(resolved));
-                        }
+                        *explicit_domain
+                            .get_or_insert_with(|| self.explicit_canonical_domain_for_seq(seq_id))
+                    };
+                    if let Some(ens) =
+                        Self::try_slice_join_entry_chain(entry, resolved, seq_residues, dom)
+                    {
+                        return Ok(ens);
                     }
                 }
             }
@@ -869,13 +916,36 @@ impl<S: VaultStorage> VaultService<S> {
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         seq_id: SeqId,
         entry: P3dJoinEntry,
-        span_len: u16,
+        chain_entry: &pvault_core::types::RawP3dChainEntry,
         scratch_res: &mut Vec<Residue>,
     ) -> anyhow::Result<Option<(u16, u16)>> {
         let (start_0based, eff_len) = if entry.is_anchored() {
             (entry.chain_start_0based, entry.slice_len)
+        } else if let Some((s1, e1)) = self.explicit_canonical_domain_for_seq(seq_id) {
+            let Some(chain_span) =
+                P3dCanonicalSpan::from_raw(chain_entry.span_start, chain_entry.span_len)
+            else {
+                return Ok(None);
+            };
+            let Some(local_range) = chain_span.translate_1based_inclusive(s1, e1) else {
+                return Ok(None);
+            };
+            if self
+                .reader
+                .seq_entry(seq_id)
+                .is_none_or(|se| usize::from(se.seq_len) != local_range.len())
+            {
+                return Ok(None);
+            }
+            let (Ok(s0), Ok(len_u16)) = (
+                u16::try_from(local_range.start),
+                u16::try_from(local_range.len()),
+            ) else {
+                return Ok(None);
+            };
+            (s0, len_u16)
         } else {
-            (0, span_len)
+            (0, chain_entry.span_len)
         };
         if eff_len == 0 {
             return Ok(None);
@@ -908,13 +978,8 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
                 continue;
             };
-            let Some((start_0based, _eff_len)) = self.unpack_join_entry_residues(
-                p3d,
-                seq_id,
-                entry,
-                chain_entry.span_len,
-                scratch_res,
-            )?
+            let Some((start_0based, _eff_len)) =
+                self.unpack_join_entry_residues(p3d, seq_id, entry, chain_entry, scratch_res)?
             else {
                 continue;
             };
@@ -991,13 +1056,8 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
                 continue;
             };
-            let Some((start_0based, _eff_len)) = self.unpack_join_entry_residues(
-                p3d,
-                seq_id,
-                entry,
-                chain_entry.span_len,
-                scratch_res,
-            )?
+            let Some((start_0based, _eff_len)) =
+                self.unpack_join_entry_residues(p3d, seq_id, entry, chain_entry, scratch_res)?
             else {
                 continue;
             };
@@ -1031,13 +1091,8 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
                 continue;
             };
-            let Some((start_0based, eff_len)) = self.unpack_join_entry_residues(
-                p3d,
-                seq_id,
-                entry,
-                chain_entry.span_len,
-                scratch_res,
-            )?
+            let Some((start_0based, eff_len)) =
+                self.unpack_join_entry_residues(p3d, seq_id, entry, chain_entry, scratch_res)?
             else {
                 continue;
             };

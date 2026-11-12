@@ -146,6 +146,7 @@ pvault asr \
   --json
 
 # Measure local anchored NeRF Cα/Cβ distances (1-based --pairs), 3Di states, or batch 3D active-site constellations
+# (position-anchored constellation tokens such as 57H-102D:2.5..6.0@CB use canonical 1-based sequence coordinates)
 pvault measure-3d \
   --vault structures.p3d \
   --accession "AF-P00533-F1" \

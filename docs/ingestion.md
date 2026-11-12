@@ -70,6 +70,15 @@ pvault merge-3d \
   --json
 ```
 
+To regenerate companion `<vault>.p3djoin` v6 cross-vault join sidecars against an existing `structures.p3d` archive without re-merging `.p3d` payloads (automatically skipping `colabfold-envdb` metagenomic vaults and co-indexed `.p3d.p1d` companions):
+
+```bash
+pvault merge-3d \
+  --output structures.p3d \
+  --refresh-p3djoin \
+  --json
+```
+
 ---
 
 ## 3. NCBI Taxonomy Sidecar Ingestion (`pvault ingest-taxonomy`)

@@ -503,4 +503,98 @@ mod tests {
         assert_eq!(mat[20][20], 0);
         assert!((Z_CLAMP - 10.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn test_join_p3d_with_pfam_vaults_translates_partial_chain_span_start() {
+        use crate::stockholm::parse_stockholm_stream;
+        use pvault_3d::nerf::AnchoredTorsionFrame;
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{
+            ExperimentalResolution, MemberPos, ResidueSpan, StructureSource, TaxId, TopologyMode,
+        };
+        use pvault_storage::p3d::format::P3dChainInput;
+        use pvault_storage::p3d::writer::StructureVaultWriter;
+        use pvault_storage::writer::VaultWriter;
+        use std::io::Cursor;
+        use std::num::NonZeroU16;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d_path = dir.path().join("partial_corpus.p3d");
+        let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+
+        let res_201: Vec<Residue> = (0..201usize)
+            .map(|i| Residue::ALL[(i * 7 + 3) % 20])
+            .collect();
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); 201];
+        let atoms = synthesize_ideal_backbone(&res_201, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let frame = AnchoredTorsionFrame::from_cartesian(&res_201, &atoms, None).expect("frame");
+
+        p3d_writer
+            .add_chain(P3dChainInput {
+                accession: "P12345".to_owned(),
+                secondary_accession: Some("TEST_HUMAN".to_owned()),
+                description: "Partial construct 100..=300".to_owned(),
+                tax_id: TaxId::new(9606),
+                span: ResidueSpan {
+                    start: MemberPos(99),
+                    len: NonZeroU16::new(201).expect("nz"),
+                },
+                resolution: ExperimentalResolution::from_angstroms(1.5),
+                source: StructureSource::WwPdb,
+                col0_quality_q: 28,
+                col1_worst_quality_q: 38,
+                residues: res_201.clone(),
+                states_3di,
+                state0_frame: frame,
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })
+            .expect("add_chain");
+        p3d_writer.finish(&p3d_path).expect("finish p3d");
+
+        let dom_in_bounds: String = res_201[20..120]
+            .iter()
+            .map(|r| char::from(r.to_ascii_upper()))
+            .collect();
+        let dom_sec_in_bounds: String = res_201[101..201]
+            .iter()
+            .map(|r| char::from(r.to_ascii_upper()))
+            .collect();
+        let dom_out_dummy: String = res_201[0..100]
+            .iter()
+            .map(|r| char::from(r.to_ascii_upper()))
+            .collect();
+
+        let stockholm = format!(
+            "# STOCKHOLM 1.0\n\
+             #=GF ID TestDom\n\
+             #=GF AC PF90001.1\n\
+             P12345/120-219    {dom_in_bounds}\n\
+             TEST_HUMAN/201-300 {dom_sec_in_bounds}\n\
+             P12345/50-149     {dom_out_dummy}\n\
+             P12345/250-349    {dom_out_dummy}\n\
+             //\n"
+        );
+        let vault_path = dir.path().join("pfam_partial.pvault");
+        let mut v_writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |c| {
+            v_writer.add_cluster(c)
+        })
+        .expect("parse stockholm");
+        v_writer.finish(&vault_path).expect("finish vault");
+
+        let p3d_reader = StructureVaultReader::open_path(&p3d_path).expect("open p3d");
+        let v_reader =
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open storage"))
+                .expect("open vault");
+        let joined = join_p3d_with_pfam_vaults(&p3d_reader, &[v_reader], 70);
+        let refs = joined.get("PF90001").expect("PF90001 joined");
+        let mut starts: Vec<(u16, u16)> = refs.iter().map(|r| (r.dom_start0, r.dom_len)).collect();
+        starts.sort_unstable();
+        // P12345/120-219 -> local start (120 - 1) - 99 = 20; TEST_HUMAN/201-300 -> local start (201 - 1) - 99 = 101;
+        // Out-of-bounds 50-149 and 250-349 are strictly excluded!
+        assert_eq!(starts, vec![(20, 100), (101, 100)]);
+    }
 }

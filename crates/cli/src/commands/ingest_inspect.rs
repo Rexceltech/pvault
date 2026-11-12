@@ -299,11 +299,11 @@ fn prewarm_companion_p3d_join_for_vault(
     if let Ok(service) = open_vault_service(vault_path, explicit_p3d)
         && service.structure_vault().is_some()
     {
-        service.prewarm_p3d_join_index();
+        let _ = service.rebuild_and_save_p3d_join_sidecar();
     }
 }
 
-fn refresh_sibling_p3d_join_sidecars(p3d_output_path: &std::path::Path) {
+fn discover_sibling_pvaults_for_p3d(p3d_output_path: &std::path::Path) -> Vec<PathBuf> {
     let parent = p3d_output_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -315,8 +315,9 @@ fn refresh_sibling_p3d_join_sidecars(p3d_output_path: &std::path::Path) {
             n.eq_ignore_ascii_case("structures.p3d") || n.eq_ignore_ascii_case("structures_new.p3d")
         });
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return Vec::new();
     };
+    let mut vaults = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let p = entry.path();
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
@@ -333,9 +334,91 @@ fn refresh_sibling_p3d_join_sidecars(p3d_output_path: &std::path::Path) {
                 .is_some_and(|comp| comp == p3d_output_path)
                 || (is_shared_structures_output && !p.with_extension("p3d").is_file()))
         {
-            prewarm_companion_p3d_join_for_vault(&p, Some(p3d_output_path));
+            vaults.push(p);
         }
     }
+    vaults.sort();
+    vaults
+}
+
+fn refresh_sibling_p3d_join_sidecars(p3d_output_path: &std::path::Path) {
+    for p in discover_sibling_pvaults_for_p3d(p3d_output_path) {
+        prewarm_companion_p3d_join_for_vault(&p, Some(p3d_output_path));
+    }
+}
+
+fn cmd_refresh_p3djoin_only(args: &Merge3dArgs, compute_threads: usize) -> anyhow::Result<()> {
+    let t0 = Instant::now();
+    let p3d_reader = Arc::new(StructureVaultReader::open_path(&args.output).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to open target .p3d vault '{}' for --refresh-p3djoin: {e}",
+            args.output.display()
+        )
+    })?);
+    let target_vaults = if args.vault.is_empty() {
+        discover_sibling_pvaults_for_p3d(&args.output)
+    } else {
+        args.vault.clone()
+    };
+
+    let mut refreshed = Vec::with_capacity(target_vaults.len());
+    let mut skipped = Vec::new();
+    for pv_path in &target_vaults {
+        let name = pv_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if name.ends_with(".p3d.p1d") {
+            skipped.push(pv_path.display().to_string());
+            continue;
+        }
+        let storage = LocalMmapStorage::open(pv_path)?;
+        let reader = Arc::new(pvault_storage::reader::VaultReader::open(storage)?);
+        let svc = VaultService::new(reader).with_structure_vault(Arc::clone(&p3d_reader));
+        if let Some(stats) = svc.rebuild_and_save_p3d_join_sidecar()? {
+            refreshed.push(stats);
+        } else {
+            skipped.push(pv_path.display().to_string());
+        }
+    }
+
+    let elapsed = t0.elapsed();
+    let peak_rss = read_proc_status_mib("VmHWM:");
+    if args.json {
+        let val = serde_json::json!({
+            "output_path": args.output,
+            "compute_threads": compute_threads,
+            "refreshed_count": refreshed.len(),
+            "skipped_count": skipped.len(),
+            "sidecars": refreshed,
+            "skipped_vaults": skipped,
+            "elapsed_secs": elapsed.as_secs_f64(),
+            "peak_rss_mib": peak_rss,
+        });
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!(
+            "Refreshed {} .p3djoin v{} sidecar(s) against {} (skipped={}) [threads={compute_threads}, {:.2?}, Peak RSS: {:.1} MiB]",
+            refreshed.len(),
+            pvault_query::service::P3D_JOIN_VERSION,
+            args.output.display(),
+            skipped.len(),
+            elapsed,
+            peak_rss,
+        );
+        for s in &refreshed {
+            println!(
+                "  -> {} (matched_seqs={}/{}, entries={}, clusters_with_3d={}, {:.2} MiB)",
+                s.sidecar_path,
+                s.matched_seqs,
+                s.pvault_num_seqs,
+                s.entries_count,
+                s.clusters_with_3d,
+                (s.bytes_written as f64) / (1024.0 * 1024.0),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyhow::Result<()> {
@@ -439,6 +522,9 @@ pub(crate) fn cmd_ingest_3d(args: &Ingest3dArgs, compute_threads: usize) -> anyh
 }
 
 pub(crate) fn cmd_merge_3d(args: &Merge3dArgs, compute_threads: usize) -> anyhow::Result<()> {
+    if args.refresh_p3djoin {
+        return cmd_refresh_p3djoin_only(args, compute_threads);
+    }
     let ref_paths = run_merge_3d_preflight(&Merge3dPreflightCtx {
         input_vaults: &args.input,
         output_path: &args.output,
@@ -1668,6 +1754,95 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
         assert!(
             rendered.contains("ΔE_total =") && !rendered.contains("\"delta_log_odds\":"),
             "CLI fitness line must format ΔE cleanly instead of raw JSON: {rendered}"
+        );
+    }
+
+    #[test]
+    fn cmd_merge_3d_refresh_p3djoin_rebuilds_v6_and_skips_colabfold_envdb() {
+        use core::num::NonZeroU16;
+        use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{MemberPos, ResidueSpan, TaxId};
+        use pvault_query::service::{P3D_JOIN_VERSION, p3djoin_companion_path};
+        use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::io::Cursor;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sprot_path = tmp.path().join("sprot.pvault");
+        let env_path = tmp.path().join("colabfold_envdb_2023.pvault");
+        let p3d_path = tmp.path().join("structures.p3d");
+
+        let sto = "# STOCKHOLM 1.0\n#=GF ID SprotFam\n#=GF AC PF10001.1\nsp|P12345|TEST_HUMAN ACDEFGHIKLMNPQRSTVWY\n//\n";
+        let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| sw.add_cluster(c)).expect("parse");
+        sw.finish(&sprot_path).expect("finish sprot");
+
+        let mut ew = VaultWriter::new(TopologyMode::Monolithic).with_provenance(
+            DatasetProvenance::from_preset(ProvenancePreset::ColabFoldEnvDb, "2023"),
+        );
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| ew.add_cluster(c)).expect("parse");
+        ew.finish(&env_path).expect("finish envdb");
+
+        let res: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).expect("frame");
+        let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+        pw.add_chain(P3dChainInput {
+            accession: "P12345".to_owned(),
+            secondary_accession: Some("TEST_HUMAN".to_owned()),
+            description: "Test chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            span: ResidueSpan {
+                start: MemberPos(0),
+                len: NonZeroU16::new(20).expect("nz"),
+            },
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 92,
+            col1_worst_quality_q: 88,
+            residues: res,
+            states_3di,
+            state0_frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add chain");
+        pw.finish(&p3d_path).expect("finish p3d");
+
+        let args = Merge3dArgs {
+            input: Vec::new(),
+            output: p3d_path,
+            refresh_p3djoin: true,
+            vault: Vec::new(),
+            exclude_source: None,
+            sifts: None,
+            sifts_taxonomy: None,
+            reference: ReferenceJoinCliOpts {
+                speclist: None,
+                uniprot_dat: None,
+                no_reference_join: true,
+            },
+            json: true,
+        };
+        cmd_merge_3d(&args, 2).expect("refresh-p3djoin");
+
+        let sprot_sidecar = p3djoin_companion_path(&sprot_path);
+        assert!(sprot_sidecar.is_file(), "sprot.p3djoin must be created");
+        let raw = std::fs::read(&sprot_sidecar).expect("read sidecar");
+        assert_eq!(
+            u32::from_le_bytes(raw[8..12].try_into().expect("ver")),
+            P3D_JOIN_VERSION
+        );
+        assert!(
+            !p3djoin_companion_path(&env_path).exists(),
+            "ColabFoldEnvDb vault must be skipped during --refresh-p3djoin"
         );
     }
 }

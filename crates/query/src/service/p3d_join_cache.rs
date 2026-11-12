@@ -25,8 +25,33 @@ use std::sync::{Arc, OnceLock};
 /// Magic bytes for the persistent bidirectional `.p3djoin` sidecar header (`"P3DJOIN2"`, `INV-P3DJOIN-BIDIRECTIONAL`).
 pub const P3D_JOIN_MAGIC: [u8; 8] = *b"P3DJOIN2";
 
-/// Format version for bidirectional `.p3djoin` sidecars (`5`, `INV-P3D-PIPE-ACCESSION-JOIN-3`).
-pub const P3D_JOIN_VERSION: u32 = 5;
+/// Format version for bidirectional `.p3djoin` sidecars (`6`, `INV-P3D-SUBCHAIN-SPAN-START-1` & `INV-P1-EQUIV-PARTIAL-CHAIN-2`).
+pub const P3D_JOIN_VERSION: u32 = 6;
+
+/// Controls how [`super::VaultService`] initializes its `.p3djoin` cross-vault join index (`INV-P3DJOIN-SERVER-FAILFAST-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum P3dJoinLoadPolicy {
+    /// Loads `<vault>.p3djoin` when valid, or builds in-memory and best-effort saves on miss/mismatch.
+    #[default]
+    AllowBuildAndSave = 0,
+    /// Strictly loads a prebuilt `<vault>.p3djoin` sidecar; never executes `build_p3d_join_index` on runtime threads.
+    PrebuiltSidecarOnly = 1,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<P3dJoinLoadPolicy>>() == 1);
+
+/// Telemetry receipt emitted when offline CLI refreshes a `<vault>.p3djoin` sidecar (`INV-P3DJOIN-SERVER-FAILFAST-3`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct P3dJoinSidecarRefreshStats {
+    pub sidecar_path: String,
+    pub pvault_num_seqs: u64,
+    pub p3d_num_chains: u64,
+    pub entries_count: u64,
+    pub matched_seqs: u64,
+    pub clusters_with_3d: u64,
+    pub bytes_written: u64,
+}
 
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -512,6 +537,7 @@ pub const MAX_FULL_VALIDATE_P3DJOIN_ENTRIES: usize = 1_024;
 fn entry_within_parent_bounds(entry: P3dJoinEntry, stamp: &P3dJoinParentStamp) -> bool {
     u64::from(entry.pvault_seq_id) < stamp.pvault_num_seqs
         && u64::from(entry.chain_id.get()) < stamp.p3d_num_chains
+        && (entry.is_anchored() || entry.chain_start_0based == 0)
 }
 
 enum ValidatedP3dJoinEntries {
@@ -693,24 +719,28 @@ pub fn try_load_p3djoin_sidecar(
     })
 }
 
-/// Atomically persists a [`super::P3dJoinIndex`] to `<vault>.p3djoin` via `<vault>.p3djoin.tmp.<pid>.<nonce>`.
-/// Silently ignores write errors on read-only volumes (`EROFS` / `EACCES` / `ENOSPC`).
-pub fn try_save_p3djoin_sidecar(
+/// Atomically persists a [`super::P3dJoinIndex`] to `<vault>.p3djoin` via `<vault>.p3djoin.tmp.<pid>.<nonce>`
+/// and returns the written sidecar size in bytes (`INV-PVAULT-DEPLOY-3`, `INV-P3DJOIN-SERVER-FAILFAST-3`).
+pub fn save_p3djoin_sidecar(
     sidecar_path: &Path,
     stamp: &P3dJoinParentStamp,
     join_idx: &super::P3dJoinIndex,
-) {
-    let Some(parent_dir) = sidecar_path.parent() else {
-        return;
-    };
-    let Some(file_name) = sidecar_path.file_name().and_then(|s| s.to_str()) else {
-        return;
-    };
+) -> anyhow::Result<u64> {
+    let parent_dir = sidecar_path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Sidecar path '{}' has no parent directory",
+            sidecar_path.display()
+        )
+    })?;
+    let file_name = sidecar_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("Invalid sidecar filename '{}'", sidecar_path.display()))?;
     let pid = std::process::id();
     let nonce = TEMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{pid}.{nonce}"));
 
-    let write_res = (|| -> std::io::Result<()> {
+    let write_res = (|| -> std::io::Result<u64> {
         let bitmap_bytes =
             serialize_dual_p3djoin_bitmaps(&join_idx.acc_matches, &join_idx.clusters_with_3d)?;
         let bitmap_crc32c = crc32c::crc32c(&bitmap_bytes);
@@ -762,13 +792,32 @@ pub fn try_save_p3djoin_sidecar(
         writer.write_all(chain_to_seq_bytes)?;
         writer.write_all(&bitmap_bytes)?;
         writer.flush()?;
+        let total_bytes =
+            (chain_to_seq_offset + chain_to_seq_bytes.len() + bitmap_bytes.len()) as u64;
         std::fs::rename(&tmp_path, sidecar_path)?;
-        Ok(())
+        Ok(total_bytes)
     })();
 
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+    match write_res {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(anyhow::anyhow!(
+                "Failed to write .p3djoin sidecar '{}': {err}",
+                sidecar_path.display()
+            ))
+        }
     }
+}
+
+/// Atomically persists a [`super::P3dJoinIndex`] to `<vault>.p3djoin` via `<vault>.p3djoin.tmp.<pid>.<nonce>`.
+/// Silently ignores write errors on read-only volumes (`EROFS` / `EACCES` / `ENOSPC`).
+pub fn try_save_p3djoin_sidecar(
+    sidecar_path: &Path,
+    stamp: &P3dJoinParentStamp,
+    join_idx: &super::P3dJoinIndex,
+) {
+    let _ = save_p3djoin_sidecar(sidecar_path, stamp, join_idx);
 }
 
 #[cfg(test)]
@@ -914,5 +963,13 @@ mod tests {
         }
         let crc = crc32c::crc32c(&raw);
         assert!(validate_p3djoin_entries(&raw, crc, &stamp).is_none());
+
+        // Rejects unanchored entry (`slice_len == 0`) with dirty non-zero `chain_start_0based`
+        let dirty_small = P3dJoinEntry::anchored(0, P3dChainId::new(0).expect("valid"), 17, 0);
+        let small_raw = dirty_small.to_le_bytes();
+        assert!(
+            validate_p3djoin_entries(&small_raw, crc32c::crc32c(&small_raw), &dummy_stamp(10, 10))
+                .is_none()
+        );
     }
 }

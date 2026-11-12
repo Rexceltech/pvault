@@ -296,15 +296,14 @@ impl ConstellationSpec {
         }
 
         let nodes = self.nodes();
+        let span_off = usize::from(span_start_0based);
         for node in nodes {
             if let Some(pos_1based) = node.pos_1based {
                 let target_0based = usize::from(pos_1based.get() - 1);
-                let direct_ok = residues.get(target_0based) == Some(&node.residue);
-                let span_ok = span_start_0based > 0
-                    && target_0based >= usize::from(span_start_0based)
-                    && residues.get(target_0based - usize::from(span_start_0based))
-                        == Some(&node.residue);
-                if !direct_ok && !span_ok {
+                let Some(rel) = target_0based.checked_sub(span_off) else {
+                    return false;
+                };
+                if residues.get(rel) != Some(&node.residue) {
                     return false;
                 }
             }
@@ -491,27 +490,18 @@ impl ConstellationSpec {
             return false;
         }
 
+        let span_off = usize::from(span_start_0based);
         for (v, node) in nodes.iter().enumerate() {
             let start_len = out.len();
             out.offsets[v] = start_len;
             if let Some(pos_1based) = node.pos_1based {
                 let target_0based = usize::from(pos_1based.get() - 1);
-                if target_0based < len && residues[target_0based] == node.residue {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "target_0based < len <= u16::MAX"
-                    )]
-                    out.push(target_0based as u16);
-                }
-                if span_start_0based > 0 && target_0based >= usize::from(span_start_0based) {
-                    let rel = target_0based - usize::from(span_start_0based);
-                    if rel < len && rel != target_0based && residues[rel] == node.residue {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "rel < len <= u16::MAX"
-                        )]
-                        out.push(rel as u16);
-                    }
+                if let Some(rel) = target_0based.checked_sub(span_off)
+                    && rel < len
+                    && residues[rel] == node.residue
+                {
+                    #[expect(clippy::cast_possible_truncation, reason = "rel < len <= u16::MAX")]
+                    out.push(rel as u16);
                 }
             } else if let Some(prev_v) = (0..v)
                 .find(|&pv| nodes[pv].pos_1based.is_none() && nodes[pv].residue == node.residue)
@@ -1084,5 +1074,41 @@ mod tests {
                 .unwrap();
             assert_eq!(dto_sub_atoms, dto_sub_frame);
         }
+
+        // INV-CONSTELLATION-CANONICAL-FRAME-1: On sub_seq (s0 = 33, triad at slice 49..=51 -> canonical 83..=85),
+        // canonical 83S-84H-85D matches and reports 83..=85, whereas slice-relative 50S-51H-52D is rejected
+        // (even if canonical positions 50..=52 inside sub_seq[16..=18] do not harbor S-H-D, and never mixes frames).
+        let s0 = 33usize;
+        let e0 = 140usize;
+        let sub_seq = &seq[s0..e0];
+        let sub_atoms = frame.reconstruct_segment(&seq, s0..e0).unwrap();
+        let canonical_spec =
+            ConstellationSpec::parse("83S-84H:2.0..9.0@CB, 84H-85D:2.0..9.0@CB").unwrap();
+        assert!(canonical_spec.matches_stage1_residues(sub_seq, 33));
+        let canonical_dtos = canonical_spec
+            .evaluate_stage2_match(sub_seq, &sub_atoms, 33)
+            .expect("canonical anchor coordinates match sub-chain slice");
+        assert_eq!(canonical_dtos[0].pos_a_1based, 83);
+        assert_eq!(canonical_dtos[0].pos_b_1based, 84);
+        assert_eq!(canonical_dtos[1].pos_a_1based, 84);
+        assert_eq!(canonical_dtos[1].pos_b_1based, 85);
+
+        let slice_relative_spec =
+            ConstellationSpec::parse("50S-51H:2.0..9.0@CB, 51H-52D:2.0..9.0@CB").unwrap();
+        assert!(!slice_relative_spec.matches_stage1_residues(sub_seq, 33));
+        assert!(!slice_relative_spec.matches_stage2_atoms(sub_seq, &sub_atoms, 33));
+        assert!(
+            !slice_relative_spec
+                .matches_stage2_frame(sub_seq, &frame, s0, 33)
+                .unwrap()
+        );
+
+        let mixed_frame_spec = ConstellationSpec::parse("50S-84H:2.0..9.0@CB").unwrap();
+        assert!(!mixed_frame_spec.matches_stage1_residues(sub_seq, 33));
+        assert!(!mixed_frame_spec.matches_stage2_atoms(sub_seq, &sub_atoms, 33));
+
+        let underflow_spec = ConstellationSpec::parse("10S-84H:2.0..9.0@CB").unwrap();
+        assert!(!underflow_spec.matches_stage1_residues(sub_seq, 33));
+        assert!(!underflow_spec.matches_stage2_atoms(sub_seq, &sub_atoms, 33));
     }
 }

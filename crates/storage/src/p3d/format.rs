@@ -678,6 +678,60 @@ pub struct ResolvedSequenceEnsemble3D {
     pub cofactor_contact_positions: Vec<u16>,
 }
 
+/// Canonical 0-based coverage span of a `.p3d` chain (`[span_start_0based .. span_start_0based + span_len)`),
+/// providing checked translation of 1-based inclusive canonical domains `[s1..=e1]` into chain-local
+/// `0`-based `Range<usize>` slices (`INV-P3D-SUBCHAIN-SPAN-START-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct P3dCanonicalSpan {
+    pub span_start_0based: u16,
+    pub span_len: NonZeroU16,
+}
+
+impl P3dCanonicalSpan {
+    /// Constructs a [`P3dCanonicalSpan`] from raw `RawP3dChainEntry` `(span_start, span_len)` fields.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw(span_start_0based: u16, span_len: u16) -> Option<Self> {
+        match NonZeroU16::new(span_len) {
+            Some(len) => Some(Self {
+                span_start_0based,
+                span_len: len,
+            }),
+            None => None,
+        }
+    }
+
+    /// Translates a 1-based inclusive canonical domain `[s1..=e1]` into a chain-local `0`-based
+    /// half-open range `local_s0..local_e0` within `0..usize::from(self.span_len.get())`, returning
+    /// `None` if `e1 < s1`, `s1 - 1 < span_start_0based`, or `local_e0 > span_len`.
+    #[inline]
+    #[must_use]
+    pub fn translate_1based_inclusive(
+        self,
+        s1: NonZeroU16,
+        e1: NonZeroU16,
+    ) -> Option<core::ops::Range<usize>> {
+        if e1 < s1 {
+            return None;
+        }
+        let s0_canonical = usize::from(s1.get() - 1);
+        let local_s0 = s0_canonical.checked_sub(usize::from(self.span_start_0based))?;
+        let dom_len = usize::from(e1.get() - s1.get()) + 1;
+        let local_e0 = local_s0.checked_add(dom_len)?;
+        (local_e0 <= usize::from(self.span_len.get())).then_some(local_s0..local_e0)
+    }
+}
+
+impl From<ResidueSpan> for P3dCanonicalSpan {
+    #[inline]
+    fn from(span: ResidueSpan) -> Self {
+        Self {
+            span_start_0based: span.start.0,
+            span_len: span.len,
+        }
+    }
+}
+
 /// Cohesive query parameter struct for cross-vault `.pvault` $\rightarrow$ `.p3d` chain resolution.
 #[derive(Copy, Clone, Debug)]
 pub struct ChainLookupQuery<'a> {

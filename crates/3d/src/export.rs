@@ -993,7 +993,14 @@ pub struct MmcifTemplateExportSpec<'a> {
     pub temp_factors: ExportTempFactorTrack<'a>,
 }
 
-/// Cohesive specification for a single chain slice inside a multi-chain `mmCIF` template (`INV-CF-QUATERNARY-EXP-5`).
+/// Cohesive specification for a single chain inside a multi-chain `mmCIF` template
+/// (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`).
+///
+/// `residues` and `frame` hold the complete `.p3d` chain polymer (`0..full_len`) emitted in
+/// `_entity_poly_seq.num` (`1..=full_len`), while `active_ranges` specifies 0-based chain-local
+/// `[start..end)` intervals reconstructed into `_atom_site` (`_atom_site.label_seq_id = idx0 + 1`,
+/// `_atom_site.auth_seq_id = span_start_1based + idx0`). When `active_ranges` is empty, the full
+/// chain `[0..residues.len())` is reconstructed.
 #[derive(Copy, Clone, Debug)]
 pub struct MmcifChainSliceSpec<'a> {
     pub chain_id: &'a str,
@@ -1003,6 +1010,7 @@ pub struct MmcifChainSliceSpec<'a> {
     pub frame: &'a AnchoredTorsionFrame,
     pub span_start_1based: u16,
     pub temp_factors: ExportTempFactorTrack<'a>,
+    pub active_ranges: &'a [core::ops::Range<usize>],
 }
 
 /// Formats reconstructed Cartesian `(N, CA, C, O, CB)` coordinates into a standards-compliant
@@ -1016,43 +1024,106 @@ pub fn format_mmcif_template(spec: &MmcifTemplateExportSpec<'_>) -> anyhow::Resu
         frame: spec.frame,
         span_start_1based: spec.span_start_1based,
         temp_factors: spec.temp_factors,
+        active_ranges: &[],
     }];
     format_multichain_mmcif_template(spec.template_id, &single)
 }
 
-/// Formats one or more domain-sliced chains sharing a 4-character PDB `template_id` into a single
-/// standards-compliant multi-chain `mmCIF` (`.cif`) template file (`INV-CF-QUATERNARY-EXP-5`).
-pub fn format_multichain_mmcif_template(
-    template_id: &str,
-    chains: &[MmcifChainSliceSpec<'_>],
-) -> anyhow::Result<String> {
-    let mut reconstructed = Vec::with_capacity(chains.len());
-    let mut total_atoms = 0usize;
-    for chain in chains {
-        let atoms = chain.frame.reconstruct_full(chain.residues)?;
-        total_atoms = total_atoms.saturating_add(atoms.len());
-        reconstructed.push(atoms);
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ActiveResidueSpan {
+    start: usize,
+    end: usize,
+}
+
+fn normalize_active_mmcif_ranges(
+    active_ranges: &[core::ops::Range<usize>],
+    full_len: usize,
+) -> Vec<ActiveResidueSpan> {
+    if full_len == 0 {
+        return Vec::new();
+    }
+    if active_ranges.is_empty() {
+        return vec![ActiveResidueSpan {
+            start: 0,
+            end: full_len,
+        }];
     }
 
-    let mut out = String::with_capacity(768 + total_atoms * 480);
-    write_mmcif_template_preamble(&mut out, template_id, chains);
+    let mut clamped: Vec<ActiveResidueSpan> = active_ranges
+        .iter()
+        .filter_map(|r| {
+            let start = r.start.min(full_len);
+            let end = r.end.min(full_len);
+            (start < end).then_some(ActiveResidueSpan { start, end })
+        })
+        .collect();
+    clamped.sort_unstable();
 
-    let mut serial: u32 = 1;
-    for (chain_idx, (chain, atoms)) in chains.iter().zip(reconstructed.iter()).enumerate() {
-        let entity_id = chain_idx + 1;
-        let chain_id = if chain.chain_id.trim().is_empty() {
-            "A"
+    let mut coalesced: Vec<ActiveResidueSpan> = Vec::with_capacity(clamped.len());
+    for span in clamped {
+        if let Some(last) = coalesced.last_mut()
+            && span.start <= last.end
+        {
+            last.end = last.end.max(span.end);
         } else {
-            chain.chain_id.trim()
-        };
-        let base_auth_seq = u32::from(chain.span_start_1based.max(1));
+            coalesced.push(span);
+        }
+    }
+    coalesced
+}
 
-        for (idx, (&res, bb)) in chain.residues.iter().zip(atoms.iter()).enumerate() {
+struct ReconstructedMmcifSegment {
+    start_idx0: usize,
+    atoms: Vec<BackboneResidueAtoms>,
+}
+
+fn reconstruct_chain_active_segments(
+    chain: &MmcifChainSliceSpec<'_>,
+) -> anyhow::Result<(Vec<ReconstructedMmcifSegment>, usize)> {
+    let full_len = chain.residues.len();
+    if full_len != chain.frame.len() {
+        anyhow::bail!("Sequence len {full_len} != frame len {}", chain.frame.len());
+    }
+    let ranges = normalize_active_mmcif_ranges(chain.active_ranges, full_len);
+    let mut segments = Vec::with_capacity(ranges.len());
+    let mut residue_count = 0usize;
+    for seg in ranges {
+        let start_idx0 = seg.start;
+        let atoms = chain
+            .frame
+            .reconstruct_segment(chain.residues, seg.start..seg.end)?;
+        residue_count = residue_count.saturating_add(atoms.len());
+        segments.push(ReconstructedMmcifSegment { start_idx0, atoms });
+    }
+    Ok((segments, residue_count))
+}
+
+fn append_mmcif_template_chain_atoms(
+    out: &mut String,
+    serial: &mut u32,
+    entity_id: usize,
+    chain: &MmcifChainSliceSpec<'_>,
+    segments: &[ReconstructedMmcifSegment],
+) {
+    let chain_id = if chain.chain_id.trim().is_empty() {
+        "A"
+    } else {
+        chain.chain_id.trim()
+    };
+    let base_auth_seq = u32::from(chain.span_start_1based.max(1));
+
+    for seg in segments {
+        for (rel_idx, bb) in seg.atoms.iter().enumerate() {
+            let idx0 = seg.start_idx0 + rel_idx;
+            let res = chain.residues[idx0];
             let comp = residue_to_three_letter(res);
-            let b_val = chain.temp_factors.value_at(idx);
-            let label_seq = idx + 1;
-            #[expect(clippy::cast_possible_truncation, reason = "Residue index fits in u32")]
-            let auth_seq = base_auth_seq + (idx as u32);
+            let b_val = chain.temp_factors.value_at(idx0);
+            let label_seq = idx0 + 1;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "0-based chain residue index fits in u32 (max chain len <= u16::MAX)"
+            )]
+            let auth_seq = base_auth_seq + (idx0 as u32);
 
             let emit_row = |buf: &mut String,
                             ser: &mut u32,
@@ -1067,14 +1138,39 @@ pub fn format_multichain_mmcif_template(
                 *ser += 1;
             };
 
-            emit_row(&mut out, &mut serial, "N", "N", bb.n);
-            emit_row(&mut out, &mut serial, "CA", "C", bb.ca);
-            emit_row(&mut out, &mut serial, "C", "C", bb.c);
-            emit_row(&mut out, &mut serial, "O", "O", bb.o);
+            emit_row(out, serial, "N", "N", bb.n);
+            emit_row(out, serial, "CA", "C", bb.ca);
+            emit_row(out, serial, "C", "C", bb.c);
+            emit_row(out, serial, "O", "O", bb.o);
             if res != Residue::G {
-                emit_row(&mut out, &mut serial, "CB", "C", bb.cb);
+                emit_row(out, serial, "CB", "C", bb.cb);
             }
         }
+    }
+}
+
+/// Formats one or more chains sharing a 4-character PDB `template_id` into a single
+/// standards-compliant multi-chain `mmCIF` (`.cif`) template file
+/// (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`).
+pub fn format_multichain_mmcif_template(
+    template_id: &str,
+    chains: &[MmcifChainSliceSpec<'_>],
+) -> anyhow::Result<String> {
+    let mut reconstructed = Vec::with_capacity(chains.len());
+    let mut total_modeled_residues = 0usize;
+    for chain in chains {
+        let (segments, seg_residues) = reconstruct_chain_active_segments(chain)?;
+        total_modeled_residues = total_modeled_residues.saturating_add(seg_residues);
+        reconstructed.push(segments);
+    }
+
+    let full_poly_rows: usize = chains.iter().map(|c| c.residues.len()).sum();
+    let mut out = String::with_capacity(768 + full_poly_rows * 16 + total_modeled_residues * 480);
+    write_mmcif_template_preamble(&mut out, template_id, chains);
+
+    let mut serial: u32 = 1;
+    for (chain_idx, (chain, segments)) in chains.iter().zip(reconstructed.iter()).enumerate() {
+        append_mmcif_template_chain_atoms(&mut out, &mut serial, chain_idx + 1, chain, segments);
     }
     let _ = writeln!(out, "#");
     Ok(out)
@@ -1168,6 +1264,7 @@ mod tests {
                         per_residue: &plddt_a,
                         fallback_mean: Some(83),
                     },
+                    active_ranges: &[],
                 },
                 MmcifChainSliceSpec {
                     chain_id: "B",
@@ -1180,6 +1277,7 @@ mod tests {
                         per_residue: &bfac_b,
                         fallback_mean_ang_sq: Some(20.5),
                     },
+                    active_ranges: &[],
                 },
             ],
         )
@@ -1194,6 +1292,74 @@ mod tests {
         assert!(cif.contains("ATOM 15 N N . VAL B 2 1 ?"));
         assert!(cif.contains("0.00 10 VAL B N 1"));
         assert!(cif.contains("20.50 11 LEU B N 1"));
+    }
+
+    #[test]
+    fn format_multichain_mmcif_preserves_full_polymer_seq_and_coalesces_active_ranges() {
+        let mut seq = Vec::with_capacity(200);
+        let mut plddt = Vec::with_capacity(200);
+        for idx in 0..200usize {
+            seq.push(Residue::ALL[idx % 20]);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded modulo 90 fits in u8"
+            )]
+            plddt.push(10 + ((idx % 90) as u8));
+        }
+        let frame = sample_frame(&seq);
+        // Short 2-residue hit (10..=11 -> 0-based 9..11) + overlapping hits (50..=75 and 60..=120 -> 0-based 49..120)
+        let active_ranges = [49..75, 9..11, 59..120];
+        let cif = format_multichain_mmcif_template(
+            "4xyz",
+            &[MmcifChainSliceSpec {
+                chain_id: "A",
+                accession: "4XYZ_A",
+                description: "Full polymer with disjoint and overlapping active slices",
+                residues: &seq,
+                frame: &frame,
+                span_start_1based: 20,
+                temp_factors: ExportTempFactorTrack::PredictedPlddt {
+                    per_residue: &plddt,
+                    fallback_mean: Some(80),
+                },
+                active_ranges: &active_ranges,
+            }],
+        )
+        .expect("full-polymer active-range mmCIF formatting succeeds");
+
+        let poly_rows: Vec<&str> = cif.lines().filter(|l| l.starts_with("1 ")).collect();
+        assert_eq!(
+            poly_rows.len(),
+            200,
+            "_entity_poly_seq must emit all 200 polymer residues"
+        );
+        assert!(poly_rows[0].starts_with("1 1 "));
+        assert!(poly_rows[199].starts_with("1 200 "));
+
+        let mut ca_label_seqs = Vec::new();
+        let mut ca_auth_seqs = Vec::new();
+        for line in cif.lines().filter(|l| l.starts_with("ATOM ")) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols[3] == "CA" {
+                let label_seq: usize = cols[8].parse().expect("label_seq_id");
+                let b_iso: f32 = cols[14].parse().expect("B_iso");
+                let auth_seq: usize = cols[15].parse().expect("auth_seq_id");
+                let idx0 = label_seq - 1;
+                assert!(
+                    (b_iso - f32::from(plddt[idx0])).abs() < 1e-3,
+                    "B-factor at idx0={idx0} must read full-chain track ({} vs {b_iso})",
+                    plddt[idx0]
+                );
+                ca_label_seqs.push(label_seq);
+                ca_auth_seqs.push(auth_seq);
+            }
+        }
+
+        let mut expected_labels: Vec<usize> = (10..=11).chain(50..=120).collect();
+        let expected_auths: Vec<usize> = expected_labels.iter().map(|&l| 19 + l).collect();
+        assert_eq!(ca_label_seqs, expected_labels);
+        assert_eq!(ca_auth_seqs, expected_auths);
+        expected_labels.clear();
     }
 
     #[test]

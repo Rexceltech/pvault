@@ -14,7 +14,7 @@ use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::format::PinnedIndexView;
 use pvault_storage::metadata::SortedStemJoinCursor;
 use pvault_storage::p3d::backend::LocalP3dMmapStorage;
-use pvault_storage::p3d::format::P3dPinnedIndexView;
+use pvault_storage::p3d::format::{P3dCanonicalSpan, P3dPinnedIndexView};
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
 use rayon::prelude::*;
@@ -36,6 +36,7 @@ struct ChainJoinProbe<'a> {
     vault_idx: u8,
     probe: &'a str,
     p3d_cid: P3dChainId,
+    span_start: u16,
     span_len: u16,
 }
 
@@ -106,14 +107,22 @@ fn collect_stem_matches_for_chain(
         if pa.stem_without_range != query.probe && pa.bare_accession != query.probe {
             return;
         }
+        let Some(chain_span) = P3dCanonicalSpan::from_raw(query.span_start, query.span_len) else {
+            return;
+        };
         let (dom_start0, dom_len) = if let Some((s1, e1)) = pa.domain_range_1based {
-            let d_len = e1.get().saturating_sub(s1.get()).saturating_add(1);
-            if e1.get() > query.span_len || d_len != seq_entry.seq_len {
+            let Some(local_range) = chain_span.translate_1based_inclusive(s1, e1) else {
+                return;
+            };
+            if local_range.len() != usize::from(seq_entry.seq_len) {
                 return;
             }
-            (s1.get() - 1, d_len)
+            let Ok(local_s0) = u16::try_from(local_range.start) else {
+                return;
+            };
+            (local_s0, seq_entry.seq_len)
         } else {
-            if seq_entry.seq_len != query.span_len {
+            if query.span_start != 0 || seq_entry.seq_len != query.span_len {
                 return;
             }
             (0, seq_entry.seq_len)
@@ -180,6 +189,7 @@ fn scan_vault_primary_and_secondary_joins(
                             vault_idx,
                             probe: acc,
                             p3d_cid,
+                            span_start: entry.span_start,
                             span_len: entry.span_len,
                         },
                         &mut local,
@@ -224,6 +234,7 @@ fn scan_vault_primary_and_secondary_joins(
                             vault_idx,
                             probe: sec,
                             p3d_cid,
+                            span_start: entry.span_start,
                             span_len: entry.span_len,
                         },
                         &mut local,

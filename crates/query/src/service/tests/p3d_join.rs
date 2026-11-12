@@ -1327,3 +1327,393 @@ fn test_j6_pipe_prefixed_p3d_accession_joins_and_point_lookup_parity() -> anyhow
 
     assert_j6_point_and_search_parity(&p3d_reader)
 }
+
+struct Wave2TestChainSpec<'a> {
+    acc: &'a str,
+    sec: Option<&'a str>,
+    span_start: u16,
+    residues: Vec<Residue>,
+    source: pvault_core::types::StructureSource,
+    res_hundredths: Option<u16>,
+    quality_q: u8,
+}
+
+fn push_wave2_test_chain(
+    writer: &mut pvault_storage::p3d::StructureVaultWriter,
+    spec: Wave2TestChainSpec<'_>,
+) -> anyhow::Result<()> {
+    use core::num::NonZeroU16;
+    use pvault_core::types::{ExperimentalResolution, ResidueSpan};
+    use pvault_storage::p3d::P3dChainInput;
+
+    let ens = build_test_ensemble(&spec.residues, 0.15)?;
+    let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&spec.residues)?);
+    let span = ResidueSpan::new(
+        MemberPos(spec.span_start),
+        NonZeroU16::new(u16::try_from(spec.residues.len())?).unwrap(),
+    );
+    writer.add_chain(P3dChainInput {
+        accession: spec.acc.to_owned(),
+        secondary_accession: spec.sec.map(str::to_owned),
+        description: format!("Wave 2 chain {}", spec.acc),
+        tax_id: TaxId::new(9606),
+        residues: spec.residues,
+        span,
+        resolution: spec
+            .res_hundredths
+            .and_then(ExperimentalResolution::from_hundredths),
+        source: spec.source,
+        col0_quality_q: spec.quality_q,
+        col1_worst_quality_q: spec.quality_q,
+        states_3di,
+        state0_frame: ens.state0,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+}
+
+struct Wave2PartialChainFixtures {
+    pv_reader: Arc<VaultReader<LocalMmapStorage>>,
+    p3d_cryst: Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>,
+    p3d_both: Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>,
+}
+
+fn build_wave2_partial_chain_fixtures(
+    dir: &std::path::Path,
+) -> anyhow::Result<Wave2PartialChainFixtures> {
+    use pvault_core::types::StructureSource;
+    use pvault_storage::p3d::{StructureVaultReader, StructureVaultWriter};
+    use std::fmt::Write as _;
+
+    // Canonical 300-aa wild-type sequence with S-H-D triad at canonical 230, 231, 232 (0-based 229, 230, 231)
+    let mut wt_300: Vec<Residue> = b"ACDEFGIKLMNPQRTV"
+        .iter()
+        .cycle()
+        .take(300)
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    wt_300[124] = Residue::Y; // canonical 125 (inside 120..=219)
+    wt_300[229] = Residue::S; // canonical 230
+    wt_300[230] = Residue::H; // canonical 231
+    wt_300[231] = Residue::D; // canonical 232
+
+    // Crystal chain covers canonical 100..=300 (span_start = 99, len = 201) with mutation Y->W at canonical 125 (local 25)
+    let mut crystal_201 = wt_300[99..300].to_vec();
+    crystal_201[25] = Residue::W;
+
+    let to_ascii =
+        |s: &[Residue]| -> String { s.iter().map(|r| char::from(r.to_ascii_upper())).collect() };
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID Wave2DomFam\n#=GF AC PF30001.1\n");
+    let _ = writeln!(sto, "P12345/120-219 {}", to_ascii(&wt_300[119..219]));
+    let _ = writeln!(sto, "TEST_HUMAN/200-299 {}", to_ascii(&wt_300[199..299]));
+    let _ = writeln!(sto, "P12345/50-149 {}", to_ascii(&wt_300[49..149]));
+    sto.push_str("//\n");
+
+    let pv_path = dir.join("wave2_pfam.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&pv_path)?;
+    let pv_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+
+    let p3d_cryst_path = dir.join("wave2_cryst.p3d");
+    let mut w_cryst = StructureVaultWriter::new();
+    push_wave2_test_chain(
+        &mut w_cryst,
+        Wave2TestChainSpec {
+            acc: "P12345",
+            sec: Some("TEST_HUMAN"),
+            span_start: 99,
+            residues: crystal_201.clone(),
+            source: StructureSource::WwPdb,
+            res_hundredths: Some(120),
+            quality_q: 36,
+        },
+    )?;
+    w_cryst.finish(&p3d_cryst_path)?;
+
+    let p3d_both_path = dir.join("wave2_both.p3d");
+    let mut w_both = StructureVaultWriter::new();
+    push_wave2_test_chain(
+        &mut w_both,
+        Wave2TestChainSpec {
+            acc: "P12345",
+            sec: Some("TEST_HUMAN"),
+            span_start: 99,
+            residues: crystal_201,
+            source: StructureSource::WwPdb,
+            res_hundredths: Some(120),
+            quality_q: 36,
+        },
+    )?;
+    push_wave2_test_chain(
+        &mut w_both,
+        Wave2TestChainSpec {
+            acc: "P12345",
+            sec: Some("TEST_HUMAN"),
+            span_start: 0,
+            residues: wt_300,
+            source: StructureSource::AfdbSwissProt,
+            res_hundredths: None,
+            quality_q: 90,
+        },
+    )?;
+    w_both.finish(&p3d_both_path)?;
+
+    Ok(Wave2PartialChainFixtures {
+        pv_reader,
+        p3d_cryst: Arc::new(StructureVaultReader::open_path(&p3d_cryst_path)?),
+        p3d_both: Arc::new(StructureVaultReader::open_path(&p3d_both_path)?),
+    })
+}
+
+#[test]
+fn test_partial_chain_p3djoin_v6_mutated_domain_confinement_and_constellation_frame()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let Wave2PartialChainFixtures {
+        pv_reader,
+        p3d_cryst,
+        p3d_both,
+    } = build_wave2_partial_chain_fixtures(tmp.path())?;
+    let svc_cryst = VaultService::new(Arc::clone(&pv_reader)).with_structure_vault(p3d_cryst);
+
+    // 1. Out-of-bounds P12345/50-149 (seq 2) must NOT join 100..=300 partial chain; seq 0 & seq 1 join
+    let has_3d = svc_cryst.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
+    assert_eq!(has_3d.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+    // 2. seq 1 (TEST_HUMAN/200-299 via SecondaryStem) anchors at local 100..200 (NOT 199..299!)
+    let e1 = svc_cryst
+        .resolve_p3d_chain_for_seq(SeqId::new(1).unwrap())
+        .expect("seq 1 joined");
+    assert!(e1.is_anchored());
+    assert_eq!((e1.chain_start_0based, e1.slice_len), (100, 100));
+    let ens1 = svc_cryst.resolve_sequence_ensemble_3d(
+        SeqId::new(1).unwrap(),
+        &pv_reader.decode_sequence(SeqId::new(1).unwrap())?,
+    )?;
+    assert_eq!(ens1.span.expect("span").start.0, 199);
+
+    // 3. seq 0 (P12345/120-219) carries crystal mutation Y->W: Stage 2 resets strictly to unanchored (0, 0),
+    //    preserving 1D motif Y match (`INV-P1-EQUIV`), confining constellation away from sibling 230S-231H-232D,
+    //    and slicing 120..=219 (`span.start == 119`) cleanly!
+    let e0 = svc_cryst
+        .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
+        .expect("seq 0 joined");
+    assert_eq!((e0.chain_start_0based, e0.slice_len), (0, 0));
+    let motif_y = svc_cryst.evaluate_filter_expr(&FilterExpr::parse("motif = 'Y'")?)?;
+    assert!(
+        motif_y.contains(0),
+        "1D motif must decode wild-type .pvpack Y"
+    );
+
+    let canon_triad = svc_cryst.evaluate_filter_expr(&FilterExpr::parse(
+        "triad = '230S-231H:2.0..9.0@CB, 231H-232D:2.0..9.0@CB'",
+    )?)?;
+    assert_eq!(
+        canon_triad.iter().collect::<Vec<_>>(),
+        vec![1],
+        "seq 0 (120-219) must not bleed into sibling 230-232 triad; seq 1 (200-299) must match canonical coords"
+    );
+    let slice_rel_triad = svc_cryst.evaluate_filter_expr(&FilterExpr::parse(
+        "triad = '31S-32H:2.0..9.0@CB, 32H-33D:2.0..9.0@CB'",
+    )?)?;
+    assert!(
+        slice_rel_triad.is_empty(),
+        "slice-relative constellation coordinates must be rejected when span_start > 0"
+    );
+
+    let seq0_res = pv_reader.decode_sequence(SeqId::new(0).unwrap())?;
+    let ens0_cryst = svc_cryst.resolve_sequence_ensemble_3d(SeqId::new(0).unwrap(), &seq0_res)?;
+    assert_eq!(ens0_cryst.span.expect("span").start.0, 119);
+    assert_eq!(ens0_cryst.chain_residues.len(), 100);
+
+    // 4. With both mutated crystal (unanchored) and wild-type AFDB (anchored at 119, len 100),
+    //    anchored wild-type AFDB entry wins sequence-exact priority (`!entry.is_anchored()` rank key)
+    let _ = std::fs::remove_file(crate::service::p3djoin_companion_path(
+        &tmp.path().join("wave2_pfam.pvault"),
+    ));
+    let svc_both = VaultService::new(pv_reader).with_structure_vault(p3d_both);
+    let e0_both = svc_both
+        .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
+        .expect("joined both");
+    assert_eq!((e0_both.chain_start_0based, e0_both.slice_len), (119, 100));
+    Ok(())
+}
+
+#[test]
+fn test_uniref100_mutated_experimental_and_tandem_repeat_no_hijack() -> anyhow::Result<()> {
+    use pvault_core::types::StructureSource;
+    use pvault_storage::p3d::{StructureVaultReader, StructureVaultWriter};
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::tempdir()?;
+    let unit76: Vec<Residue> = b"ACDEFGIKLMNPQRTV"
+        .iter()
+        .cycle()
+        .take(76)
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let mut tandem152 = unit76.clone();
+    tandem152[0] = Residue::W; // Repeat 1 (1..=76) mutated A->W; Repeat 2 (77..=152) wild-type!
+    tandem152.extend_from_slice(&unit76);
+
+    let mut mut100 = unit76.iter().copied().cycle().take(100).collect::<Vec<_>>();
+    let wt100 = mut100.clone();
+    mut100[0] = Residue::W;
+
+    let p3d_path = tmp.path().join("tandem_u100.p3d");
+    let mut pw = StructureVaultWriter::new();
+    push_wave2_test_chain(
+        &mut pw,
+        Wave2TestChainSpec {
+            acc: "P55555",
+            sec: None,
+            span_start: 0,
+            residues: mut100,
+            source: StructureSource::WwPdb,
+            res_hundredths: Some(150),
+            quality_q: 38,
+        },
+    )?;
+    push_wave2_test_chain(
+        &mut pw,
+        Wave2TestChainSpec {
+            acc: "UBC_HUMAN",
+            sec: None,
+            span_start: 0,
+            residues: tandem152,
+            source: StructureSource::WwPdb,
+            res_hundredths: Some(140),
+            quality_q: 36,
+        },
+    )?;
+    pw.finish(&p3d_path)?;
+    let p3d_reader = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+
+    let to_ascii =
+        |s: &[Residue]| -> String { s.iter().map(|r| char::from(r.to_ascii_upper())).collect() };
+    // 1. Exclusively UniRef100_* vault (`Deferred` policy): mutated WwPdb construct must stay unanchored `(0, 0)`
+    let mut sto_def = String::from("# STOCKHOLM 1.0\n#=GF ID U100Def\n#=GF AC PF30002.1\n");
+    let _ = writeln!(sto_def, "UniRef100_P55555 {}", to_ascii(&wt100));
+    sto_def.push_str("//\n");
+    let def_path = tmp.path().join("u100_def.pvault");
+    let mut w_def = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_def.as_bytes()), |c| w_def.add_cluster(c))?;
+    w_def.finish(&def_path)?;
+    let def_svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &def_path,
+    )?)?))
+    .with_structure_vault(Arc::clone(&p3d_reader));
+    let def_e = def_svc
+        .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
+        .expect("joined");
+    assert_eq!((def_e.chain_start_0based, def_e.slice_len), (0, 0));
+    assert!(
+        def_svc
+            .evaluate_filter_expr(&FilterExpr::parse("motif = 'W'")?)?
+            .is_empty()
+    );
+
+    // 2. Mixed Immediate vault with UniRef100_P55555 + UBC_HUMAN/1-76: Repeat 1 must NOT hijack Repeat 2!
+    let mut sto_imm = String::from("# STOCKHOLM 1.0\n#=GF ID U100ImmA\n#=GF AC PF30003.1\n");
+    let _ = writeln!(sto_imm, "UniRef100_P55555 {}", to_ascii(&wt100));
+    sto_imm.push_str("//\n# STOCKHOLM 1.0\n#=GF ID U100ImmB\n#=GF AC PF30004.1\n");
+    let _ = writeln!(sto_imm, "UBC_HUMAN/1-76 {}", to_ascii(&unit76));
+    sto_imm.push_str("//\n");
+    let imm_path = tmp.path().join("u100_imm.pvault");
+    let mut w_imm = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_imm.as_bytes()), |c| w_imm.add_cluster(c))?;
+    w_imm.finish(&imm_path)?;
+    let imm_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&imm_path)?)?);
+    let imm_svc = VaultService::new(Arc::clone(&imm_reader)).with_structure_vault(p3d_reader);
+
+    let e_imm = imm_svc
+        .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
+        .expect("joined");
+    assert_eq!((e_imm.chain_start_0based, e_imm.slice_len), (0, 0));
+    let e_ubc = imm_svc
+        .resolve_p3d_chain_for_seq(SeqId::new(1).unwrap())
+        .expect("ubc joined");
+    assert_eq!((e_ubc.chain_start_0based, e_ubc.slice_len), (0, 0));
+    let ens_ubc = imm_svc.resolve_sequence_ensemble_3d(SeqId::new(1).unwrap(), &unit76)?;
+    assert_eq!(
+        ens_ubc.span.expect("span").start.0,
+        0,
+        "must slice Repeat 1 (0..76), never Repeat 2 (76..152)"
+    );
+    assert_eq!(ens_ubc.chain_residues[0], Residue::W);
+    Ok(())
+}
+
+#[test]
+fn test_prebuilt_sidecar_only_policy_and_colabfold_envdb_skip() -> anyhow::Result<()> {
+    use crate::service::{P3dJoinLoadPolicy, p3djoin_companion_path};
+    use pvault_core::types::{DatasetProvenance, ProvenancePreset};
+
+    let tmp = tempfile::tempdir()?;
+    let p3d_path = tmp.path().join("failfast_structures.p3d");
+    let p3d_reader = build_j6_pipe_prefixed_p3d_fixture(&p3d_path)?;
+
+    let pv_path = tmp.path().join("failfast_sprot.pvault");
+    let pv_reader =
+        write_stockholm_vault_from_names(&pv_path, &["sp|P00000|ENT00000_HUMAN".to_owned()])?;
+    let sidecar_path = p3djoin_companion_path(&pv_path);
+
+    // 1. Missing sidecar fails fast under PrebuiltSidecarOnly and never writes to disk
+    let strict_missing = VaultService::new(Arc::clone(&pv_reader))
+        .with_structure_vault(Arc::clone(&p3d_reader))
+        .with_p3d_join_policy(P3dJoinLoadPolicy::PrebuiltSidecarOnly);
+    let err_missing = strict_missing
+        .load_prebuilt_p3d_join_sidecar()
+        .expect_err("missing sidecar must fail fast");
+    assert!(err_missing.to_string().contains("--refresh-p3djoin"));
+    assert!(!sidecar_path.exists());
+
+    // 2. Offline rebuild_and_save_p3d_join_sidecar writes v6 sidecar; strict load then succeeds
+    let builder_svc =
+        VaultService::new(Arc::clone(&pv_reader)).with_structure_vault(Arc::clone(&p3d_reader));
+    let stats = builder_svc
+        .rebuild_and_save_p3d_join_sidecar()?
+        .expect("sprot requires sidecar");
+    assert_eq!(stats.matched_seqs, 1);
+    assert!(stats.bytes_written >= 64);
+
+    let strict_ok = VaultService::new(Arc::clone(&pv_reader))
+        .with_structure_vault(Arc::clone(&p3d_reader))
+        .with_p3d_join_policy(P3dJoinLoadPolicy::PrebuiltSidecarOnly);
+    strict_ok.load_prebuilt_p3d_join_sidecar()?;
+
+    // 3. Downgrading version 6 -> 5 causes fail-fast rejection
+    let mut raw = std::fs::read(&sidecar_path)?;
+    raw[8..12].copy_from_slice(&5u32.to_le_bytes());
+    let v5_crc = crc32c::crc32c(&raw[..60]);
+    raw[60..64].copy_from_slice(&v5_crc.to_le_bytes());
+    std::fs::write(&sidecar_path, &raw)?;
+    let strict_v5 = VaultService::new(pv_reader)
+        .with_structure_vault(Arc::clone(&p3d_reader))
+        .with_p3d_join_policy(P3dJoinLoadPolicy::PrebuiltSidecarOnly);
+    assert!(strict_v5.load_prebuilt_p3d_join_sidecar().is_err());
+
+    // 4. ColabFoldEnvDb vault skips .p3djoin requirement in both offline rebuild and strict server load
+    let env_path = tmp.path().join("colabfold_envdb_2023.pvault");
+    let mut env_w = VaultWriter::new(TopologyMode::Monolithic).with_provenance(
+        DatasetProvenance::from_preset(ProvenancePreset::ColabFoldEnvDb, "2023"),
+    );
+    parse_stockholm_stream(
+        Cursor::new(
+            b"# STOCKHOLM 1.0\n#=GF ID Env\n#=GF AC PF99999.1\nENV1 ACDEFGHIKLMNPQRSTVWY\n//\n",
+        ),
+        |c| env_w.add_cluster(c),
+    )?;
+    env_w.finish(&env_path)?;
+    let env_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&env_path)?)?);
+    let env_svc = VaultService::new(env_reader)
+        .with_structure_vault(p3d_reader)
+        .with_p3d_join_policy(P3dJoinLoadPolicy::PrebuiltSidecarOnly);
+    assert!(!env_svc.requires_p3d_join_sidecar());
+    assert!(env_svc.rebuild_and_save_p3d_join_sidecar()?.is_none());
+    env_svc.load_prebuilt_p3d_join_sidecar()?;
+    assert!(!p3djoin_companion_path(&env_path).exists());
+    Ok(())
+}

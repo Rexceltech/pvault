@@ -26,12 +26,6 @@ fn build_sample_stockholm() -> String {
         let _ = writeln!(out, "#=GF ID Family_{fam_idx}");
         let _ = writeln!(out, "#=GF AC PF{:05}.1", fam_idx + 1);
         for seq_idx in 0..16 {
-            let name = format!("SEQ_{fam_idx}_{seq_idx}/1-40");
-            let tax_id = if seq_idx % 2 == 0 { 9606 } else { 562 };
-            let _ = writeln!(
-                out,
-                "#=GS {name} DE TaxID={tax_id} Sample protein {seq_idx}"
-            );
             let seq = if seq_idx == 0 {
                 "ACDEFGHIKLMNPQRSTVWY..ACDEFGHIKLMNPQRSTVWY".to_string()
             } else if seq_idx % 3 == 0 {
@@ -39,6 +33,13 @@ fn build_sample_stockholm() -> String {
             } else {
                 "ACDEFGHIKLMNPQRSTVWYacACDEFGHIKLMNPQRSTVWY".to_string()
             };
+            let ungapped_len = seq.bytes().filter(|&b| b != b'.' && b != b'-').count();
+            let name = format!("SEQ_{fam_idx}_{seq_idx}/1-{ungapped_len}");
+            let tax_id = if seq_idx % 2 == 0 { 9606 } else { 562 };
+            let _ = writeln!(
+                out,
+                "#=GS {name} DE TaxID={tax_id} Sample protein {seq_idx}"
+            );
             let _ = writeln!(out, "{name} {seq}");
         }
         out.push_str("//\n");

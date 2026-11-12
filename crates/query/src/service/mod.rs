@@ -69,7 +69,8 @@ pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto
 
 pub use p3d_join_cache::{
     P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dChainToSeqMap, P3dJoinEntries, P3dJoinEntriesView,
-    P3dJoinEntry, P3dJoinParentStamp, p3djoin_companion_path, try_load_p3djoin_sidecar,
+    P3dJoinEntry, P3dJoinLoadPolicy, P3dJoinParentStamp, P3dJoinSidecarRefreshStats,
+    p3djoin_companion_path, save_p3djoin_sidecar, try_load_p3djoin_sidecar,
     try_save_p3djoin_sidecar,
 };
 
@@ -201,6 +202,8 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) p3d_universe_acc_cache: Arc<OnceLock<RoaringBitmap>>,
     /// Optional sequence universe restriction bitmap (used by virtual tier aliases such as `pfam_a_seed`).
     pub(crate) universe_mask: Option<Arc<RoaringBitmap>>,
+    /// Controls whether `.p3djoin` misses build in-memory (`AllowBuildAndSave`) or require a prebuilt sidecar (`PrebuiltSidecarOnly`).
+    pub(crate) p3d_join_policy: P3dJoinLoadPolicy,
 }
 
 impl<S: VaultStorage> Clone for VaultService<S> {
@@ -212,6 +215,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             p3d_join_cache: Arc::clone(&self.p3d_join_cache),
             p3d_universe_acc_cache: Arc::clone(&self.p3d_universe_acc_cache),
             universe_mask: self.universe_mask.as_ref().map(Arc::clone),
+            p3d_join_policy: self.p3d_join_policy,
         }
     }
 }
@@ -227,6 +231,7 @@ impl<S: VaultStorage> VaultService<S> {
             p3d_join_cache: Arc::new(OnceLock::new()),
             p3d_universe_acc_cache: Arc::new(OnceLock::new()),
             universe_mask: None,
+            p3d_join_policy: P3dJoinLoadPolicy::AllowBuildAndSave,
         }
     }
 
@@ -327,6 +332,20 @@ impl<S: VaultStorage> VaultService<S> {
         self
     }
 
+    /// Configures the [`P3dJoinLoadPolicy`] on this [`VaultService`] (`INV-P3DJOIN-SERVER-FAILFAST-3`).
+    #[must_use]
+    pub const fn with_p3d_join_policy(mut self, policy: P3dJoinLoadPolicy) -> Self {
+        self.p3d_join_policy = policy;
+        self
+    }
+
+    /// Returns the configured [`P3dJoinLoadPolicy`] on this [`VaultService`].
+    #[inline]
+    #[must_use]
+    pub const fn p3d_join_policy(&self) -> P3dJoinLoadPolicy {
+        self.p3d_join_policy
+    }
+
     #[must_use]
     pub const fn reader(&self) -> &Arc<VaultReader<S>> {
         &self.reader
@@ -371,7 +390,9 @@ impl<S: VaultStorage> VaultService<S> {
 
         let p3d_meta = p3d.metadata();
         let pvault_meta = self.reader.metadata();
-        let chains = p3d.index_view().chains();
+        let p3d_view = p3d.index_view();
+        let chains = p3d_view.chains();
+        let soa_3d = p3d_view.soa_3d();
         let exclusively_uniref100 = pvault_meta.is_exclusively_uniref100();
         let probe_uniref = matches!(
             pvault_meta.uniref100_prefix_presence(),
@@ -399,11 +420,12 @@ impl<S: VaultStorage> VaultService<S> {
             pvault_meta.acc_bucket_arena_relative_span(),
         );
 
-        let mut matched_pairs =
+        let mut candidates =
             self.sweep_target_bucket_sorted_p3d_probes(structure3d::P3dSortedProbeSweepConfig {
                 p3d_meta,
                 pvault_meta,
                 chains,
+                soa_3d: &soa_3d,
                 probe_uniref,
                 pipe_presence,
                 probe_bare_stems,
@@ -412,16 +434,16 @@ impl<S: VaultStorage> VaultService<S> {
                 limit: DOMAIN_SCAN_LIMIT,
             });
 
-        matched_pairs.sort_unstable_by_key(|e| {
+        candidates.sort_unstable_by_key(|c| {
             (
-                e.pvault_seq_id,
-                e.chain_id.get(),
-                std::cmp::Reverse(e.slice_len),
+                c.pvault_seq_id,
+                c.chain_id.get(),
+                c.state,
+                std::cmp::Reverse(c.expected_len),
             )
         });
-        matched_pairs
-            .dedup_by(|a, b| a.pvault_seq_id == b.pvault_seq_id && a.chain_id == b.chain_id);
-        self.anchor_p3d_join_entries(p3d, chains, &mut matched_pairs);
+        candidates.dedup_by(|a, b| a.pvault_seq_id == b.pvault_seq_id && a.chain_id == b.chain_id);
+        let matched_pairs = self.anchor_p3d_join_entries(p3d, chains, &candidates);
         let acc_matches = Self::build_sorted_acc_matches_bitmap(&matched_pairs);
         let clusters_with_3d = self.build_clusters_with_3d_bitmap(&matched_pairs);
         let chain_to_seq_id = Self::build_chain_to_seq_map(chains.len(), &matched_pairs);

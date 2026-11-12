@@ -426,12 +426,18 @@ pub(crate) struct Ingest3dArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct Merge3dArgs {
-    /// Input `.p3d` vault path(s) to merge (accepts comma-separated paths or repeated `--input`)
-    #[arg(short, long = "input", visible_alias = "inputs", value_delimiter = ',', num_args = 1.., required = true)]
+    /// Input `.p3d` vault path(s) to merge (accepts comma-separated paths or repeated `--input`; required unless `--refresh-p3djoin` is set)
+    #[arg(short, long = "input", visible_alias = "inputs", value_delimiter = ',', num_args = 1.., required_unless_present = "refresh_p3djoin")]
     pub(crate) input: Vec<PathBuf>,
-    /// Output unified `.p3d` 3D Structure & Conformation Vault file path
+    /// Output unified `.p3d` 3D Structure & Conformation Vault file path (or existing `.p3d` path when `--refresh-p3djoin` is set)
     #[arg(short, long)]
     pub(crate) output: PathBuf,
+    /// Refresh companion `<vault>.p3djoin` v6 sidecars against an existing `--output <structures.p3d>` without modifying the `.p3d` archive
+    #[arg(long, conflicts_with = "input")]
+    pub(crate) refresh_p3djoin: bool,
+    /// Optional `.pvault` file path(s) to refresh when `--refresh-p3djoin` is set (defaults to all sibling `.pvault` archives in `<output_dir>`)
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) vault: Vec<PathBuf>,
     /// Optional structure source to exclude from the first input vault during zero-redecode merge (`pdb`, `afdb-swissprot`, `afdb-proteome`, `scope40`, `esmatlas`, `boltz`, `af3`, or `custom`)
     #[arg(long, value_enum)]
     pub(crate) exclude_source: Option<CliStructureSource>,
@@ -1120,6 +1126,24 @@ mod tests {
                 Ok(Commands::Audit(args)) => assert!(args.include_rescue),
                 other => panic!("expected Audit subcommand for {flag}, got {other:?}"),
             }
+        }
+
+        let refresh_parsed = Cli::try_parse_from([
+            "pvault",
+            "merge-3d",
+            "--output",
+            "data/structures.p3d",
+            "--refresh-p3djoin",
+            "--vault",
+            "data/sprot2503.pvault,data/pfam_a.pvault",
+        ]);
+        match refresh_parsed.map(|c| c.command) {
+            Ok(Commands::Merge3d(args)) => {
+                assert!(args.refresh_p3djoin);
+                assert!(args.input.is_empty());
+                assert_eq!(args.vault.len(), 2);
+            }
+            other => panic!("expected Merge3d --refresh-p3djoin, got {other:?}"),
         }
     }
 }

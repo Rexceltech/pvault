@@ -5,8 +5,8 @@ pub use super::geometry::{evaluate_3d_geometry_report, evaluate_3d_geometry_repo
 use super::backend::LocalP3dMmapStorage;
 use super::format::{
     AccessionDomainQuery, ChainLookupQuery, ChainPriorityRankKey, CrossTableJoinKey,
-    MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3dChainSearchHitDto, P3dChainSelector,
-    P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
+    MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3dCanonicalSpan, P3dChainSearchHitDto,
+    P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
 };
 use crate::backend::{LocalMmapStorage, VaultStorage};
 use crate::format::{
@@ -498,46 +498,48 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         }
 
         self.sort_p3d_candidates_by_priority(&mut candidates, u16::try_from(seq_len).ok());
+        let view = self.index_view();
+        let explicit_domain = parsed_acc.and_then(|pa| pa.domain_range_1based);
 
         for chain_id in candidates {
+            if let Some((s1, e1)) = explicit_domain {
+                let Some(entry) = view.chain_entry(chain_id) else {
+                    continue;
+                };
+                let Some(local_range) =
+                    P3dCanonicalSpan::from_raw(entry.span_start, entry.span_len)
+                        .and_then(|cs| cs.translate_1based_inclusive(s1, e1))
+                else {
+                    continue;
+                };
+                if local_range.len() != seq_len {
+                    continue;
+                }
+                let mut resolved = self.load_chain(chain_id)?;
+                let full_len = usize::from(resolved.span.len.get());
+                if local_range == (0..full_len) || resolved.slice_to_range(local_range) {
+                    return Ok(Some(resolved));
+                }
+                continue;
+            }
+
             let mut resolved = self.load_chain(chain_id)?;
             let full_len = usize::from(resolved.span.len.get());
-
             if full_len == seq_len {
                 return Ok(Some(resolved));
             }
-
-            // Domain sub-segment slice when the .pvault sequence
-            // is a domain slice (e.g. `CH60_ECOLI/19-524`) of a full-length .p3d chain.
             if seq_len < full_len {
-                let explicit_range =
-                    parsed_acc
-                        .and_then(|pa| pa.domain_range_1based)
-                        .and_then(|(s1, e1)| {
-                            let s0 = (s1.get() as usize).saturating_sub(1);
-                            let e0 = e1.get() as usize;
-                            (e0 <= full_len && e0.saturating_sub(s0) == seq_len).then_some(s0..e0)
-                        });
-
-                let matched_range = if let Some(ref r) = explicit_range
-                    && resolved.residues.get(r.clone()) == Some(query.target_residues)
-                {
-                    Some(r.clone())
-                } else {
-                    resolved
-                        .residues
-                        .windows(seq_len)
-                        .position(|w| w == query.target_residues)
-                        .map(|start| start..start + seq_len)
-                        .or(explicit_range)
-                };
-
+                let matched_range = resolved
+                    .residues
+                    .windows(seq_len)
+                    .position(|w| w == query.target_residues)
+                    .map(|start| start..start + seq_len);
                 if let Some(range) = matched_range
                     && resolved.slice_to_range(range)
                 {
                     return Ok(Some(resolved));
                 }
-            } else if full_len > 0 && parsed_acc.is_none_or(|pa| pa.domain_range_1based.is_none()) {
+            } else if full_len > 0 {
                 return Ok(Some(resolved));
             }
         }
@@ -594,17 +596,26 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     .domain_range_1based
                     .map(|(s1, e1)| e1.get().saturating_sub(s1.get()).saturating_add(1));
                 self.sort_p3d_candidates_by_priority(&mut candidates, target_dom_len);
+                let view = self.index_view();
 
                 for cid in candidates {
-                    let mut resolved = self.load_chain(cid)?;
                     if let Some((s1, e1)) = pa.domain_range_1based {
-                        let s0 = (s1.get() as usize).saturating_sub(1);
-                        let e0 = e1.get() as usize;
-                        if resolved.slice_to_range(s0..e0) {
+                        let Some(entry) = view.chain_entry(cid) else {
+                            continue;
+                        };
+                        let Some(local_range) =
+                            P3dCanonicalSpan::from_raw(entry.span_start, entry.span_len)
+                                .and_then(|cs| cs.translate_1based_inclusive(s1, e1))
+                        else {
+                            continue;
+                        };
+                        let mut resolved = self.load_chain(cid)?;
+                        let full_len = usize::from(resolved.span.len.get());
+                        if local_range == (0..full_len) || resolved.slice_to_range(local_range) {
                             return Ok(resolved);
                         }
                     } else {
-                        return Ok(resolved);
+                        return self.load_chain(cid);
                     }
                 }
 
@@ -1171,12 +1182,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 let Some(entry) = view.chain_entry(cid) else {
                     continue;
                 };
-                if entry.span_len == 0 {
+                let Some(chain_span) = P3dCanonicalSpan::from_raw(entry.span_start, entry.span_len)
+                else {
                     continue;
-                }
+                };
                 if let Some((s1, e1)) = pa.domain_range_1based {
-                    let dom_len = e1.get().saturating_sub(s1.get()).saturating_add(1);
-                    if entry.span_len < seq_len || e1.get() > entry.span_len || dom_len != seq_len {
+                    let Some(local_range) = chain_span.translate_1based_inclusive(s1, e1) else {
+                        continue;
+                    };
+                    if local_range.len() != usize::from(seq_len) {
                         continue;
                     }
                 }
@@ -1622,5 +1636,178 @@ mod tests {
         assert_eq!(hits_prefix.len(), 1);
         assert_eq!(hits_prefix[0].accession, "SHARED_EXP_1");
         assert_eq!(hits_prefix[0].chain_id, 122);
+    }
+
+    fn make_ideal_test_chain(
+        accession: &str,
+        secondary: Option<&str>,
+        span_start: u16,
+        residues: Vec<Residue>,
+        res_angstroms: f32,
+    ) -> P3dChainInput {
+        let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
+        let atoms = synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let state0_frame =
+            AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+        let len_u16 = u16::try_from(residues.len()).expect("len u16");
+        P3dChainInput {
+            accession: accession.to_owned(),
+            secondary_accession: secondary.map(str::to_owned),
+            description: format!("Synthetic construct {accession}"),
+            tax_id: TaxId::new(9606),
+            span: ResidueSpan {
+                start: MemberPos(span_start),
+                len: NonZeroU16::new(len_u16).expect("nz"),
+            },
+            resolution: ExperimentalResolution::from_angstroms(res_angstroms),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 30,
+            col1_worst_quality_q: 40,
+            residues,
+            states_3di,
+            state0_frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_partial_chain_span_start_domain_slicing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d_path = dir.path().join("partial_span_domains.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+
+        let res_201: Vec<Residue> = (0..201usize)
+            .map(|idx| Residue::ALL[(idx * 7 + 3) % 20])
+            .collect();
+        let res_100 = res_201[..100].to_vec();
+        writer
+            .add_chain(make_ideal_test_chain(
+                "P12345",
+                Some("TEST_HUMAN"),
+                99,
+                res_201.clone(),
+                1.5,
+            ))
+            .expect("add chain 0");
+        writer
+            .add_chain(make_ideal_test_chain(
+                "Q99999",
+                None,
+                99,
+                res_100.clone(),
+                1.8,
+            ))
+            .expect("add chain 1");
+        writer.finish(&p3d_path).expect("finish");
+
+        let reader = StructureVaultReader::open_path(&p3d_path).expect("open_path");
+        assert_eq!(
+            reader.resolve_matching_chain_ids_for_accession("P12345/120-219", 100),
+            vec![P3dChainId::new(0).expect("cid")]
+        );
+        assert_eq!(
+            reader.resolve_matching_chain_ids_for_accession("TEST_HUMAN/201-300", 100),
+            vec![P3dChainId::new(0).expect("cid")]
+        );
+        assert!(
+            reader
+                .resolve_matching_chain_ids_for_accession("P12345/50-149", 100)
+                .is_empty()
+        );
+        assert!(
+            reader
+                .resolve_matching_chain_ids_for_accession("P12345/250-349", 100)
+                .is_empty()
+        );
+
+        let dom_120_219 = &res_201[20..120];
+        let resolved_dom = reader
+            .resolve_and_load_matching_chain(ChainLookupQuery {
+                seq_hash: pvault_core::types::SeqHash64::compute(dom_120_219),
+                accession: Some("P12345/120-219"),
+                target_residues: dom_120_219,
+            })
+            .expect("lookup")
+            .expect("matched domain");
+        assert_eq!(resolved_dom.span.start.0, 119);
+        assert_eq!(resolved_dom.span.len.get(), 100);
+        assert_eq!(resolved_dom.residues, dom_120_219);
+
+        let rejected_eq_len = reader
+            .resolve_and_load_matching_chain(ChainLookupQuery {
+                seq_hash: pvault_core::types::SeqHash64::compute(&res_100),
+                accession: Some("Q99999/50-149"),
+                target_residues: &res_100,
+            })
+            .expect("lookup");
+        assert!(rejected_eq_len.is_none());
+
+        let exact_eq_len = reader
+            .resolve_and_load_matching_chain(ChainLookupQuery {
+                seq_hash: pvault_core::types::SeqHash64::compute(&res_100),
+                accession: Some("Q99999/100-199"),
+                target_residues: &res_100,
+            })
+            .expect("lookup")
+            .expect("in-bounds equal-length domain");
+        assert_eq!(exact_eq_len.span.start.0, 99);
+        assert_eq!(exact_eq_len.span.len.get(), 100);
+
+        let sel_ok = reader
+            .resolve_and_load_chain_by_selector("P12345/120-219")
+            .expect("selector 120-219");
+        assert_eq!(sel_ok.span.start.0, 119);
+        assert_eq!(sel_ok.residues, dom_120_219);
+        assert!(
+            reader
+                .resolve_and_load_chain_by_selector("P12345/50-149")
+                .is_err()
+        );
+        assert!(
+            reader
+                .resolve_and_load_chain_by_selector("P12345/250-349")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_tandem_repeat_explicit_domain_confinement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d_path = dir.path().join("tandem_repeat.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+
+        let mut wt_repeat = Vec::with_capacity(76);
+        wt_repeat.push(Residue::M);
+        for idx in 1..76usize {
+            wt_repeat.push(Residue::ALL[(idx * 5 + 1) % 20]);
+        }
+        let mut tandem_152 = wt_repeat.clone();
+        tandem_152[0] = Residue::W;
+        tandem_152.extend_from_slice(&wt_repeat);
+        writer
+            .add_chain(make_ideal_test_chain(
+                "P0CG48",
+                Some("UBC_HUMAN"),
+                0,
+                tandem_152,
+                1.4,
+            ))
+            .expect("add chain");
+        writer.finish(&p3d_path).expect("finish");
+
+        let reader = StructureVaultReader::open_path(&p3d_path).expect("open_path");
+        let repeat_resolved = reader
+            .resolve_and_load_matching_chain(ChainLookupQuery {
+                seq_hash: pvault_core::types::SeqHash64::compute(&wt_repeat),
+                accession: Some("UBC_HUMAN/1-76"),
+                target_residues: &wt_repeat,
+            })
+            .expect("repeat lookup")
+            .expect("repeat 1 resolved");
+        assert_eq!(repeat_resolved.span.start.0, 0);
+        assert_eq!(repeat_resolved.residues[0], Residue::W);
     }
 }

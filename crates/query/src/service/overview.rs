@@ -2,17 +2,18 @@
 //! (`pvault_query::service::overview`).
 
 use super::{
-    ClusterInspectionDto, ConservedColumnDto, P3dJoinIndex, P3dJoinParentStamp,
-    SMALL_P3D_VAULT_CHAIN_CAP, TaxonCountDto, VaultOverviewDto, VaultSectionDto, VaultService,
-    p3djoin_companion_path, try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
+    ClusterInspectionDto, ConservedColumnDto, P3D_JOIN_VERSION, P3dJoinIndex, P3dJoinLoadPolicy,
+    P3dJoinParentStamp, P3dJoinSidecarRefreshStats, SMALL_P3D_VAULT_CHAIN_CAP, TaxonCountDto,
+    VaultOverviewDto, VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
+    try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
 use crate::reader::{
     CladeConservationProfile, ClusterSelector, VaultConservationExt,
     project_model_atom_contacts_to_centroid_cols,
 };
 use pvault_core::types::{
-    CentroidCol, CentroidCol0, ClusterId, FrameProjection, ModelAtom, ModelAtomIdx0, SectionKind,
-    SeqHash64, SeqId, TaxId,
+    CentroidCol, CentroidCol0, ClusterId, FrameProjection, ModelAtom, ModelAtomIdx0,
+    ProvenancePreset, SectionKind, SeqHash64, SeqId, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::CrossTableJoinKey;
@@ -35,6 +36,16 @@ impl<S: VaultStorage> VaultService<S> {
             && u64::from(p3d_sidecar.expected_num_seqs) == p1d_hdr.num_seqs
     }
 
+    /// Returns `true` when this service has an attached non-coindexed `.p3d` structure vault and is not
+    /// an auxiliary metagenomic `ColabFoldEnvDb` vault (`INV-P3DJOIN-SERVER-FAILFAST-3`).
+    #[inline]
+    #[must_use]
+    pub fn requires_p3d_join_sidecar(&self) -> bool {
+        self.structure_vault.is_some()
+            && !self.is_coindexed_p3d()
+            && self.reader.provenance().preset != ProvenancePreset::ColabFoldEnvDb
+    }
+
     #[inline]
     pub(crate) fn warm_p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
         self.p3d_join_cache.get()
@@ -48,19 +59,37 @@ impl<S: VaultStorage> VaultService<S> {
         self.init_p3d_join_bitmaps_slow()
     }
 
+    fn small_p3d_chain_lengths(
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    ) -> RoaringBitmap {
+        let chains = p3d.index_view().chains();
+        let mut chain_lengths = RoaringBitmap::new();
+        if chains.len() <= SMALL_P3D_VAULT_CHAIN_CAP {
+            chain_lengths.extend(chains.iter().map(|c| u32::from(c.span_len)));
+        }
+        chain_lengths
+    }
+
     #[cold]
     fn init_p3d_join_bitmaps_slow(&self) -> Option<&P3dJoinIndex> {
-        if self.is_coindexed_p3d() {
+        if !self.requires_p3d_join_sidecar() {
             return None;
         }
         let p3d = self.structure_vault.as_ref()?;
+        if self.p3d_join_policy == P3dJoinLoadPolicy::PrebuiltSidecarOnly {
+            let chain_lengths = Self::small_p3d_chain_lengths(p3d);
+            let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
+            let sidecar_path = self
+                .reader
+                .storage()
+                .local_index_path()
+                .map(p3djoin_companion_path)?;
+            let cached = try_load_p3djoin_sidecar(&sidecar_path, &stamp, &chain_lengths)?;
+            let _ = self.p3d_join_cache.set(cached);
+            return self.p3d_join_cache.get();
+        }
         Some(self.p3d_join_cache.get_or_init(|| {
-            let chains = p3d.index_view().chains();
-            let mut chain_lengths = RoaringBitmap::new();
-            if chains.len() <= SMALL_P3D_VAULT_CHAIN_CAP {
-                chain_lengths.extend(chains.iter().map(|c| u32::from(c.span_len)));
-            }
-
+            let chain_lengths = Self::small_p3d_chain_lengths(p3d);
             let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
             let sidecar_path = self
                 .reader
@@ -79,6 +108,99 @@ impl<S: VaultStorage> VaultService<S> {
             }
             built
         }))
+    }
+
+    /// Synchronously validates and `mmap`-loads a prebuilt `<vault>.p3djoin` (`P3D_JOIN_VERSION == 6`)
+    /// sidecar without ever rebuilding at runtime (`INV-P3DJOIN-SERVER-FAILFAST-3`).
+    /// No-op (`Ok(())`) when `!self.requires_p3d_join_sidecar()`.
+    pub fn load_prebuilt_p3d_join_sidecar(&self) -> anyhow::Result<()> {
+        if !self.requires_p3d_join_sidecar() {
+            return Ok(());
+        }
+        if let Some(join_idx) = self.p3d_join_cache.get() {
+            let _ = self.p3d_acc_matches_for_universe(join_idx);
+            return Ok(());
+        }
+        let Some(ref p3d) = self.structure_vault else {
+            return Ok(());
+        };
+        let vault_path = self.reader.storage().local_index_path().ok_or_else(|| {
+            anyhow::anyhow!("Prebuilt .p3djoin sidecar requires a local .pvault file path")
+        })?;
+        let sidecar_path = p3djoin_companion_path(vault_path);
+        let p3d_hint = p3d
+            .companion_p1d()
+            .storage()
+            .local_index_path()
+            .map_or_else(
+                || "<structures.p3d>".to_owned(),
+                |p| p.with_extension("").display().to_string(),
+            );
+        let chain_lengths = Self::small_p3d_chain_lengths(p3d);
+        let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
+        let Some(cached) = try_load_p3djoin_sidecar(&sidecar_path, &stamp, &chain_lengths) else {
+            let reason = if sidecar_path.exists() {
+                format!(
+                    "stale, corrupt, or schema/parent-stamp mismatched (expected P3D_JOIN_VERSION={P3D_JOIN_VERSION})"
+                )
+            } else {
+                "missing".to_owned()
+            };
+            anyhow::bail!(
+                "Companion .p3djoin sidecar '{}' for vault '{}' is {reason}. Regenerate offline via: pvault merge-3d --output {p3d_hint} --refresh-p3djoin --vault {}",
+                sidecar_path.display(),
+                vault_path.display(),
+                vault_path.display()
+            );
+        };
+        let _ = self.p3d_join_cache.set(cached);
+        if let Some(join_idx) = self.p3d_join_cache.get() {
+            let _ = self.p3d_acc_matches_for_universe(join_idx);
+        }
+        Ok(())
+    }
+
+    /// Offline helper that builds a fresh `P3dJoinIndex` (`P3D_JOIN_VERSION == 6`), writes `<vault>.p3djoin`
+    /// atomically via `.tmp.<pid>.<nonce>` + `rename`, verifies `mmap` reload, and returns telemetry stats.
+    /// Returns `Ok(None)` when `!self.requires_p3d_join_sidecar()` (`ColabFoldEnvDb` or co-indexed `.p3d.p1d`).
+    pub fn rebuild_and_save_p3d_join_sidecar(
+        &self,
+    ) -> anyhow::Result<Option<P3dJoinSidecarRefreshStats>> {
+        if !self.requires_p3d_join_sidecar() {
+            return Ok(None);
+        }
+        let Some(ref p3d) = self.structure_vault else {
+            return Ok(None);
+        };
+        let vault_path = self.reader.storage().local_index_path().ok_or_else(|| {
+            anyhow::anyhow!("Cannot write .p3djoin sidecar without a local .pvault path")
+        })?;
+        let sidecar_path = p3djoin_companion_path(vault_path);
+        let chain_lengths = Self::small_p3d_chain_lengths(p3d);
+        let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
+        let built = self.build_p3d_join_index(p3d, chain_lengths.clone());
+        let bytes_written = save_p3djoin_sidecar(&sidecar_path, &stamp, &built)?;
+        let loaded =
+            try_load_p3djoin_sidecar(&sidecar_path, &stamp, &chain_lengths).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Newly written .p3djoin sidecar '{}' failed immediate validation",
+                    sidecar_path.display()
+                )
+            })?;
+        let stats = P3dJoinSidecarRefreshStats {
+            sidecar_path: sidecar_path.display().to_string(),
+            pvault_num_seqs: stamp.pvault_num_seqs,
+            p3d_num_chains: stamp.p3d_num_chains,
+            entries_count: loaded.seq_to_chain.len() as u64,
+            matched_seqs: loaded.acc_matches.len(),
+            clusters_with_3d: loaded.clusters_with_3d.len(),
+            bytes_written,
+        };
+        let _ = self.p3d_join_cache.set(loaded);
+        if let Some(join_idx) = self.p3d_join_cache.get() {
+            let _ = self.p3d_acc_matches_for_universe(join_idx);
+        }
+        Ok(Some(stats))
     }
 
     /// Returns `join_idx.acc_matches` restricted to `self.universe_mask` (if any), caching the
