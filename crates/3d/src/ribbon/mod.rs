@@ -772,7 +772,13 @@ pub fn build_ribbon_mesh(spec: &RibbonMeshSpec<'_>) -> RibbonMesh {
     let valid_target = spec
         .target_aligned_ascii
         .filter(|t| t.len() == spec.seq.len());
-    let active_seq = build_active_residue_vec(&spec.seq[..n], valid_target, spec.col_stats, n);
+    let active_seq = build_active_residue_vec(
+        &spec.seq[..n],
+        valid_target,
+        spec.mapped_col_mask,
+        spec.col_stats,
+        n,
+    );
     let fallback_ss: Vec<SecondaryStructure>;
     let ss_slice: &[SecondaryStructure] = if spec.ss_per_res.len() >= n {
         &spec.ss_per_res[..n]
@@ -878,7 +884,13 @@ pub fn recolor_ribbon_mesh_in_place(mesh: &mut RibbonMesh, spec: &RibbonMeshSpec
     let valid_target = spec
         .target_aligned_ascii
         .filter(|t| t.len() == spec.seq.len());
-    let active_seq = build_active_residue_vec(spec.seq, valid_target, spec.col_stats, n);
+    let active_seq = build_active_residue_vec(
+        spec.seq,
+        valid_target,
+        spec.mapped_col_mask,
+        spec.col_stats,
+        n,
+    );
     let fallback_ss: Vec<SecondaryStructure>;
     let ss_slice: &[SecondaryStructure] = if !spec.ss_per_res.is_empty() {
         spec.ss_per_res
@@ -914,8 +926,7 @@ pub fn recolor_ribbon_mesh_in_place(mesh: &mut RibbonMesh, spec: &RibbonMeshSpec
             .violated_cols
             .binary_search(&CentroidPos(v.centroid_col))
             .is_ok();
-        let target_class =
-            classify_target_column(style_ctx.centroid_seq, style_ctx.valid_target, r);
+        let target_class = style_ctx.classify_target_at(r);
         let dyn_flags = encode_dynamic_vertex_flags(is_violated, target_class);
         let final_flags = dyn_flags | static_bits;
         let hetero_tag = VertexHeteroatomTag::from_flags_byte(static_bits);

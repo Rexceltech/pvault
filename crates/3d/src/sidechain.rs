@@ -499,6 +499,15 @@ fn append_sidechain_beyond_cb(
 ) {
     let [n_idx, _ca_idx, cb_idx] = backbone_slots;
     let (n, ca) = (bb.n, bb.ca);
+    let parent = SidechainBranchParent {
+        res,
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+    };
     match res {
         Residue::S => {
             let og = place(n, ca, cb, 1.417, 110.8, chis[0]);
@@ -558,20 +567,28 @@ fn append_sidechain_beyond_cb(
             out.push_bond(cg_i, cd2_i, false);
         }
         Residue::P => append_proline_ring(out, col, [n_idx, cb_idx], n, ca, cb, chis),
-        Residue::D
-        | Residue::N
-        | Residue::E
-        | Residue::Q
-        | Residue::M
-        | Residue::K
-        | Residue::R => {
-            append_polar_or_linear_sidechain(out, res, col, cb_idx, n, ca, cb, chis);
+        Residue::D | Residue::N | Residue::E | Residue::Q => {
+            append_carboxyl_or_amide_sidechain(out, &parent);
+        }
+        Residue::M | Residue::K | Residue::R => {
+            append_linear_basic_or_thioether_sidechain(out, &parent);
         }
         Residue::F | Residue::Y | Residue::H | Residue::W => {
-            append_aromatic_ring_sidechain(out, res, col, cb_idx, n, ca, cb, chis);
+            append_aromatic_ring_sidechain(out, &parent);
         }
         _ => {}
     }
+}
+
+#[derive(Copy, Clone)]
+struct SidechainBranchParent {
+    res: Residue,
+    col: u16,
+    cb_idx: u8,
+    n: [f32; 3],
+    ca: [f32; 3],
+    cb: [f32; 3],
+    chis: [f32; 4],
 }
 
 fn append_proline_ring(
@@ -599,20 +616,16 @@ fn append_proline_ring(
     out.push_bond(cd_i, n_idx, false);
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal sidechain branch dispatcher taking exact parent triad (n, ca, cb) and chi array without heap indirection"
-)]
-fn append_polar_or_linear_sidechain(
-    out: &mut ResidueAllAtoms,
-    res: Residue,
-    col: u16,
-    cb_idx: u8,
-    n: [f32; 3],
-    ca: [f32; 3],
-    cb: [f32; 3],
-    chis: [f32; 4],
-) {
+fn append_carboxyl_or_amide_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        res,
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+    } = parent;
     match res {
         Residue::D | Residue::N => {
             let cg = place(n, ca, cb, 1.516, 112.6, chis[0]);
@@ -659,6 +672,24 @@ fn append_polar_or_linear_sidechain(
                 out.push_bond(cd_i, ne2_i, false);
             }
         }
+        _ => {}
+    }
+}
+
+fn append_linear_basic_or_thioether_sidechain(
+    out: &mut ResidueAllAtoms,
+    parent: &SidechainBranchParent,
+) {
+    let &SidechainBranchParent {
+        res,
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+    } = parent;
+    match res {
         Residue::M => {
             let cg = place(n, ca, cb, 1.520, 114.1, chis[0]);
             let sd = place(ca, cb, cg, 1.807, 112.7, chis[1]);
@@ -708,20 +739,16 @@ fn append_polar_or_linear_sidechain(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal aromatic ring builder taking exact parent triad (n, ca, cb) and chi array without heap indirection"
-)]
-fn append_aromatic_ring_sidechain(
-    out: &mut ResidueAllAtoms,
-    res: Residue,
-    col: u16,
-    cb_idx: u8,
-    n: [f32; 3],
-    ca: [f32; 3],
-    cb: [f32; 3],
-    chis: [f32; 4],
-) {
+fn append_aromatic_ring_sidechain(out: &mut ResidueAllAtoms, parent: &SidechainBranchParent) {
+    let &SidechainBranchParent {
+        res,
+        col,
+        cb_idx,
+        n,
+        ca,
+        cb,
+        chis,
+    } = parent;
     match res {
         Residue::F | Residue::Y => {
             let cg = place(n, ca, cb, 1.507, 113.8, chis[0]);

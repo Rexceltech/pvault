@@ -194,6 +194,15 @@ impl<'a> RibbonStyleContext<'a> {
     }
 
     #[inline]
+    pub(super) fn classify_target_at(&self, r: usize) -> TargetColumnClass {
+        if self.is_col_mapped(r) {
+            classify_target_column(self.centroid_seq, self.valid_target, r)
+        } else {
+            TargetColumnClass::Absent
+        }
+    }
+
+    #[inline]
     pub(super) fn sap_ao_kd_basis(&self, r: usize) -> f32 {
         let active_res = self.active_seq.get(r).copied().unwrap_or(Residue::A);
         let kd = residue_kd(active_res);
@@ -232,7 +241,7 @@ impl ResolvedResidueStyle {
             .violated_cols
             .binary_search(&CentroidPos(centroid_col))
             .is_ok();
-        let target_class = classify_target_column(ctx.centroid_seq, ctx.valid_target, r);
+        let target_class = ctx.classify_target_at(r);
         let is_target_gap = target_class == TargetColumnClass::Gap;
         let dynamic_flags = encode_dynamic_vertex_flags(is_violated, target_class);
         let ribbon_color_rgba = resolve_styled_vertex_rgba(
@@ -259,11 +268,16 @@ impl ResolvedResidueStyle {
 pub(super) fn build_active_residue_vec(
     centroid_seq: &[Residue],
     valid_target: Option<&[u8]>,
+    mapped_col_mask: Option<&[bool]>,
     col_stats: Option<&[WireColumnStat]>,
     n: usize,
 ) -> Vec<Residue> {
     (0..n)
-        .map(|r| resolve_active_residue(centroid_seq, valid_target, col_stats, r))
+        .map(|r| {
+            let is_mapped = mapped_col_mask.is_none_or(|m| m.get(r).copied().unwrap_or(false));
+            let target_for_col = if is_mapped { valid_target } else { None };
+            resolve_active_residue(centroid_seq, target_for_col, col_stats, r)
+        })
         .collect()
 }
 
@@ -418,8 +432,10 @@ fn resolve_base_residue_rgba(
         return resolve_target_match_rgba(flags);
     }
 
+    let mapped = ctx.is_col_mapped(r);
     let active_res = ctx.active_seq.get(r).copied().unwrap_or_else(|| {
-        resolve_active_residue(ctx.centroid_seq, ctx.valid_target, ctx.col_stats, r)
+        let target_for_col = if mapped { ctx.valid_target } else { None };
+        resolve_active_residue(ctx.centroid_seq, target_for_col, ctx.col_stats, r)
     });
     let kd = residue_kd(active_res);
     let ss = ctx
@@ -427,7 +443,6 @@ fn resolve_base_residue_rgba(
         .get(r)
         .copied()
         .unwrap_or(SecondaryStructure::Loop);
-    let mapped = ctx.is_col_mapped(r);
 
     match ctx.mode {
         RibbonColorMode::ConservationEntropy => resolve_conservation_rgba(r, mapped, ctx),

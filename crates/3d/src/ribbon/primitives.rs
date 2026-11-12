@@ -8,7 +8,7 @@ use super::coloring::{
 };
 use super::{
     AtomImpostorInstance, BondImpostorInstance, RibbonColorMode, RibbonVertex, TargetColumnClass,
-    catmull_rom_point, classify_target_column, encode_dynamic_vertex_flags,
+    catmull_rom_point, encode_dynamic_vertex_flags,
 };
 use crate::nerf::{BackboneResidueAtoms, cross, dist_sq, dot, normalize, sub};
 use crate::sidechain::{
@@ -449,7 +449,7 @@ fn resolve_atom_endpoint(
         .violated_cols
         .binary_search(&pvault_core::types::CentroidPos(atom.col_idx))
         .is_ok();
-    let target_class = classify_target_column(ctx.centroid_seq, ctx.valid_target, r);
+    let target_class = ctx.classify_target_at(r);
     let dyn_flags = encode_dynamic_vertex_flags(is_violated, target_class);
     let flags = dyn_flags | atom.hetero_tag.to_flags_nibble();
     let rgba = resolve_styled_vertex_rgba(
@@ -556,7 +556,7 @@ pub(super) fn append_vdw_spheres_for_chain(
 ) {
     for atom in &chain_atoms.atoms {
         let r = usize::from(atom.col_idx);
-        let target_class = classify_target_column(ctx.centroid_seq, ctx.valid_target, r);
+        let target_class = ctx.classify_target_at(r);
         let is_gap = target_class == TargetColumnClass::Gap;
         if is_gap && atom.cif_name != "CA" {
             continue;
@@ -625,7 +625,7 @@ pub(super) fn build_surface_with_inner_trace(
             .violated_cols
             .binary_search(&pvault_core::types::CentroidPos(col_u16))
             .is_ok();
-        let target_class = classify_target_column(ctx.centroid_seq, ctx.valid_target, r);
+        let target_class = ctx.classify_target_at(r);
         let dyn_flags = encode_dynamic_vertex_flags(is_violated, target_class);
         let trace_rgba = resolve_styled_vertex_rgba(
             r,
@@ -674,9 +674,7 @@ pub(super) fn build_surface_with_inner_trace(
             .copied()
             .filter(|a| {
                 let r = usize::from(a.col_idx);
-                classify_target_column(ctx.centroid_seq, ctx.valid_target, r)
-                    != TargetColumnClass::Gap
-                    || a.is_main_chain
+                ctx.classify_target_at(r) != TargetColumnClass::Gap || a.is_main_chain
             })
             .collect();
         &filtered_atoms

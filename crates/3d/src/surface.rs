@@ -124,16 +124,15 @@ pub fn append_gaussian_molecular_surface(
         &mut best_contrib,
         &mut nearest_atom,
     );
-    polygonize_marching_cubes(
+    let field = MarchingCubesField {
         atoms,
         residue_styles,
         sap_ao_modulate,
-        &grid,
-        &density,
-        &nearest_atom,
-        out_vertices,
-        out_indices,
-    );
+        grid: &grid,
+        density: &density,
+        nearest_atom: &nearest_atom,
+    };
+    polygonize_marching_cubes(&field, out_vertices, out_indices);
 }
 
 fn splat_all_atoms_into_grid(
@@ -268,20 +267,22 @@ fn safe_normalize_up(v: [f32; 3]) -> [f32; 3] {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal Marching Cubes polygonizer writing directly into output vertex and index slabs"
-)]
+struct MarchingCubesField<'a> {
+    atoms: &'a [PlacedHeavyAtom],
+    residue_styles: &'a [SurfaceResidueStyle],
+    sap_ao_modulate: Option<&'a [f32]>,
+    grid: &'a VolumeGridSpec,
+    density: &'a [f32],
+    nearest_atom: &'a [u32],
+}
+
 fn polygonize_marching_cubes(
-    atoms: &[PlacedHeavyAtom],
-    residue_styles: &[SurfaceResidueStyle],
-    sap_ao_modulate: Option<&[f32]>,
-    grid: &VolumeGridSpec,
-    density: &[f32],
-    nearest_atom: &[u32],
+    field: &MarchingCubesField<'_>,
     out_vertices: &mut Vec<RibbonVertex>,
     out_indices: &mut Vec<u32>,
 ) {
+    let grid = field.grid;
+    let density = field.density;
     // 2-slice Z-ring canonical edge cache: 2 * 3 * slice_stride u32 vertex indices (<= 124 KiB)
     let ring_slice_len = 3 * grid.slice_stride;
     let mut edge_ring = vec![u32::MAX; 2 * ring_slice_len];
@@ -334,16 +335,7 @@ fn polygonize_marching_cubes(
                         continue;
                     }
 
-                    let vertex = interpolate_canonical_edge_vertex(
-                        atoms,
-                        residue_styles,
-                        sap_ao_modulate,
-                        grid,
-                        density,
-                        nearest_atom,
-                        [ax, ay, az],
-                        spec.axis,
-                    );
+                    let vertex = interpolate_canonical_edge_vertex(field, [ax, ay, az], spec.axis);
                     let v_idx = u32::try_from(out_vertices.len()).unwrap_or(u32::MAX);
                     out_vertices.push(vertex);
                     edge_ring[ring_slot] = v_idx;
@@ -362,20 +354,13 @@ fn polygonize_marching_cubes(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal canonical edge interpolator avoiding heap wrapper overhead per Marching Cubes edge"
-)]
 fn interpolate_canonical_edge_vertex(
-    atoms: &[PlacedHeavyAtom],
-    residue_styles: &[SurfaceResidueStyle],
-    sap_ao_modulate: Option<&[f32]>,
-    grid: &VolumeGridSpec,
-    density: &[f32],
-    nearest_atom: &[u32],
+    field: &MarchingCubesField<'_>,
     anchor: [usize; 3],
     axis: usize,
 ) -> RibbonVertex {
+    let grid = field.grid;
+    let density = field.density;
     let [x0, y0, z0] = anchor;
     let [x1, y1, z1] = match axis {
         0 => [x0 + 1, y0, z0],
@@ -411,13 +396,13 @@ fn interpolate_canonical_edge_vertex(
     ]);
 
     let chosen_vi = if mu < 0.5 { vi0 } else { vi1 };
-    let atom_idx = (nearest_atom[chosen_vi] as usize).min(atoms.len() - 1);
-    let atom = &atoms[atom_idx];
-    let col_usize = usize::from(atom.col_idx).min(residue_styles.len() - 1);
-    let style = &residue_styles[col_usize];
+    let atom_idx = (field.nearest_atom[chosen_vi] as usize).min(field.atoms.len() - 1);
+    let atom = &field.atoms[atom_idx];
+    let col_usize = usize::from(atom.col_idx).min(field.residue_styles.len() - 1);
+    let style = &field.residue_styles[col_usize];
     let rgb = if (style.dynamic_flags & VERTEX_FLAG_VIOLATED) != 0 {
         [1.0, 0.22, 0.18]
-    } else if let Some(sap_ao_basis) = sap_ao_modulate {
+    } else if let Some(sap_ao_basis) = field.sap_ao_modulate {
         let base_kd = sap_ao_basis.get(col_usize).copied().unwrap_or(0.0);
         let raw_rgb = crate::ribbon::sap_score_with_ao_to_rgb(base_kd, atom.ao_byte);
         if (style.dynamic_flags & VERTEX_FLAG_TARGET_GAP) != 0 {

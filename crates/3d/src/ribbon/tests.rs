@@ -256,3 +256,68 @@ fn sidechain_heteroatom_preserves_property_scale_and_accents_structural_modes() 
     assert!(sc_n_stick[2] > 0.85);
     assert!(sc_n_sphere[2] > 0.82 && sc_n_sphere[2] < sc_n_stick[2]);
 }
+
+#[test]
+fn unmapped_flanking_residues_preserve_native_sidechains_and_neutral_target_match() {
+    // 6-residue chain: flanking W (0) and K (5) are unmapped; central M G P E (1..5) are mapped
+    let seq = [
+        Residue::W,
+        Residue::M,
+        Residue::G,
+        Residue::P,
+        Residue::E,
+        Residue::K,
+    ];
+    let ca = make_helix_ca_trace(seq.len());
+    let atoms = synthesize_backbone_from_ca_trace(&seq, &ca);
+    let ss = classify_ca_secondary_structure(&atoms);
+    let mapped_mask = [false, true, true, true, true, false];
+    // Even if target_aligned_ascii carries 'A' on unmapped indices 0 and 5, mapped_col_mask
+    // must preserve native W/K heavy sidechains and neutral TargetSequenceMatch color.
+    let target_ascii = *b"AMGPDA";
+
+    let spec_sphere_native = RibbonMeshSpec::new(&seq, &atoms, &ss)
+        .with_rep_mode(StructureRepMode::Sphere)
+        .with_color_mode(RibbonColorMode::TargetSequenceMatch)
+        .with_mapped_col_mask(&mapped_mask);
+    let mesh_native = build_scene_representation_mesh(&spec_sphere_native);
+
+    let spec_sphere_target = RibbonMeshSpec::new(&seq, &atoms, &ss)
+        .with_rep_mode(StructureRepMode::Sphere)
+        .with_color_mode(RibbonColorMode::TargetSequenceMatch)
+        .with_mapped_col_mask(&mapped_mask)
+        .with_target_aligned_ascii(&target_ascii);
+    let mesh_target = build_scene_representation_mesh(&spec_sphere_target);
+
+    let col0_verts_native: Vec<&RibbonVertex> = mesh_native
+        .vertices
+        .iter()
+        .filter(|v| v.centroid_col == 0)
+        .collect();
+    let col0_verts_target: Vec<&RibbonVertex> = mesh_target
+        .vertices
+        .iter()
+        .filter(|v| v.centroid_col == 0)
+        .collect();
+    // Native W has 14 heavy atoms (many more sphere vertices than Alanine's 5 heavy atoms)
+    assert_eq!(col0_verts_target.len(), col0_verts_native.len());
+    for v in &col0_verts_target {
+        assert_eq!(
+            v.flags & VERTEX_FLAG_TARGET_SUB,
+            0,
+            "Unmapped flanking residue must not receive VERTEX_FLAG_TARGET_SUB"
+        );
+        // Mode 3 (TargetSequenceMatch) on unmapped column renders UNANNOTATED_QUALITY_RGBA on carbon atoms
+        if VertexHeteroatomTag::from_flags_byte(v.flags) == VertexHeteroatomTag::NoneOrCarbon {
+            assert_eq!(v.color_rgba, UNANNOTATED_QUALITY_RGBA);
+        }
+    }
+    // Mapped substitution at residue 4 (E -> D) receives VERTEX_FLAG_TARGET_SUB
+    assert!(
+        mesh_target
+            .vertices
+            .iter()
+            .filter(|v| v.centroid_col == 4)
+            .all(|v| (v.flags & VERTEX_FLAG_TARGET_SUB) != 0)
+    );
+}
