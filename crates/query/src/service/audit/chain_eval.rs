@@ -1322,22 +1322,36 @@ fn attach_variants_and_finalize_diagnostics(
     chain_diags
 }
 
+fn subslice_3d_track<T>(opt: Option<&[T]>, s0: usize, e0: usize) -> Option<&[T]> {
+    opt.map(|m| m.get(s0..e0.min(m.len())).unwrap_or(&[]))
+}
+
 fn scan_target_core_chemical_liabilities(
     residues: &[Residue],
     evo_3d: &ChainEvolutionaryAnd3dExtras,
     target_core_bounds: [u16; 2],
 ) -> Vec<ChemicalDegradationSiteDto> {
-    let mut sites = scan_coil_gated_chemical_liabilities_with_3d(
+    if target_core_bounds[1] > 0 && target_core_bounds[0] <= target_core_bounds[1] {
+        let core_s0 = usize::from(target_core_bounds[0].saturating_sub(1)).min(residues.len());
+        let core_e0 = usize::from(target_core_bounds[1])
+            .min(residues.len())
+            .max(core_s0);
+        let offset = u16::try_from(core_s0).unwrap_or(u16::MAX);
+        let mut sites = scan_coil_gated_chemical_liabilities_with_3d(
+            &residues[core_s0..core_e0],
+            subslice_3d_track(evo_3d.exposed_3d_mask.as_deref(), core_s0, core_e0),
+            subslice_3d_track(evo_3d.structured_3d_core_mask.as_deref(), core_s0, core_e0),
+            subslice_3d_track(evo_3d.hse_up_per_residue.as_deref(), core_s0, core_e0),
+        );
+        for site in &mut sites {
+            site.pos_1based = site.pos_1based.saturating_add(offset);
+        }
+        return sites;
+    }
+    scan_coil_gated_chemical_liabilities_with_3d(
         residues,
         evo_3d.exposed_3d_mask.as_deref(),
         evo_3d.structured_3d_core_mask.as_deref(),
         evo_3d.hse_up_per_residue.as_deref(),
-    );
-    if target_core_bounds[1] > 0 && target_core_bounds[0] <= target_core_bounds[1] {
-        sites.retain(|site| {
-            site.pos_1based >= target_core_bounds[0]
-                && site.pos_1based.saturating_add(1) <= target_core_bounds[1]
-        });
-    }
-    sites
+    )
 }

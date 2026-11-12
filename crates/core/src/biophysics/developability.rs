@@ -2320,6 +2320,31 @@ mod tests {
         assert_eq!(prof_poly.mature_start_1based, 22);
         assert_eq!(prof_poly.target_core_start_1based, 23);
 
+        // N-terminal 6-mer Thrombin (LVPR↓GS) after T7-tag leader or un-tagged MK leader
+        let t7_thrombin = parse_seq(&format!("MASMTGGQQMGRGSLVPRGS{domain}"));
+        let prof_t7_thr = evaluate_cleavage_and_mature_profile(
+            &t7_thrombin,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert_eq!(
+            prof_t7_thr.protease_site.as_deref(),
+            Some("Thrombin (LVPR↓GS)")
+        );
+        assert_eq!(prof_t7_thr.cleavage_pos_1based, Some(18));
+        assert_eq!(prof_t7_thr.mature_start_1based, 19);
+
+        let mk_thrombin = parse_seq(&format!("MKLVPRGS{domain}"));
+        let prof_mk_thr = evaluate_cleavage_and_mature_profile(
+            &mk_thrombin,
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        assert_eq!(
+            prof_mk_thr.protease_site.as_deref(),
+            Some("Thrombin (LVPR↓GS)")
+        );
+        assert_eq!(prof_mk_thr.cleavage_pos_1based, Some(6));
+        assert_eq!(prof_mk_thr.mature_start_1based, 7);
+
         // Internal WELQ / IEGR / LPETG inside untagged globular sequence must NOT false-fire
         let untagged_internal =
             parse_seq("MKTAYIAKQRQISFVKSHFSRQLEWELQIEGRLPETGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALP");

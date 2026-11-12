@@ -548,7 +548,7 @@ fn detect_innermost_n_protease(
         let preceded_by_tag = n_tags
             .iter()
             .any(|t| t.end <= pos && (pos - t.end) <= MAX_INTRA_CASSETTE_POLYLINKER);
-        let motif_len = hit.scissile_cut - hit.motif_start;
+        let motif_len = hit.motif_recognition_end - hit.motif_start;
         let is_short_4_or_5 = motif_len <= 5;
         let allowed = if is_short_4_or_5 {
             let max_lead = if hit.label.starts_with("WELQut") {

@@ -2561,6 +2561,40 @@ fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabili
     assert!(rep_pyro.diagnostics.iter().any(|d| {
         d.code == "NEO_NTERM_PYROGLUTAMATE" && d.severity == ConstructDiagnosticSeverity::Warning
     }));
+
+    // 4. Coil-bleed invariance: MHHHHHHGGGGS spacer adjacent to helical/ordered N-terminal NS must not bleed coil propensity
+    let ordered_ns_core = "NSLLLLKLLLLAAAKAAALAAAK";
+    let rep_untagged_ns = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">untagged_ns\n{ordered_ns_core}"
+        )))
+        .expect("untagged NS audit");
+    let rep_tagged_ns = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">his_ggggs_ns\nMHHHHHHGGGGS{ordered_ns_core}"
+        )))
+        .expect("His-GGGGS NS audit");
+    assert_eq!(rep_untagged_ns.chains[0].chemical_liabilities.len(), 0);
+    assert_eq!(
+        rep_tagged_ns.chains[0].chemical_liabilities.len(),
+        0,
+        "GGGGS spacer must not bleed coil propensity into target_core N-terminus: {:?}",
+        rep_tagged_ns.chains[0].chemical_liabilities
+    );
+
+    // 5. Pre-slice capacity invariance: 3xFLAG (containing DG) before 16 target_core NG sites retains all 16 NG sites
+    let sixteen_ng_core = format!("{}KTAYIAKQRQISFVK", "GGSNG".repeat(16));
+    let rep_16ng = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">flag3x_16ng\nMDYKDHDGDYKDHDIDYKDDDDKGGSM{sixteen_ng_core}"
+        )))
+        .expect("3xFLAG + 16 NG audit");
+    let ch_16ng = &rep_16ng.chains[0];
+    assert_eq!(ch_16ng.chemical_liabilities.len(), 16);
+    assert!(
+        ch_16ng.chemical_liabilities.iter().all(|s| s.motif == "NG"
+            && s.pos_1based >= ch_16ng.cleavage_profile.target_core_start_1based)
+    );
 }
 
 #[test]
