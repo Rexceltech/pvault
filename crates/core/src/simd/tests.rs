@@ -737,3 +737,122 @@ fn eval_u32_adj_diff_range_mask64_matches_scalar_across_bounds_and_active_masks(
         }
     }
 }
+
+#[test]
+fn fast_exp_f32_scalar_matches_std_exp_within_tight_relative_error() {
+    for step in -2500i32..=10_000 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "bounded loop index [-2500..=10000] is exact in f32"
+        )]
+        let u = (step as f32) * 0.001;
+        let x = -u;
+        let got = fast_exp_f32_scalar(x);
+        let exp = x.exp();
+        let rel_err = ((got - exp).abs()) / exp.max(1e-30);
+        assert!(
+            rel_err < 2e-5,
+            "fast_exp_f32_scalar({x}) = {got}, std = {exp}, rel_err = {rel_err}"
+        );
+    }
+}
+
+#[test]
+fn splat_gaussian_density_row_matches_scalar_across_lengths_and_overlaps() {
+    for len in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 72] {
+        let mut d_simd = vec![0.125_f32; len];
+        let mut b_simd = vec![0.0_f32; len];
+        let mut n_simd = vec![u32::MAX; len];
+        let mut d_ref = d_simd.clone();
+        let mut b_ref = b_simd.clone();
+        let mut n_ref = n_simd.clone();
+
+        for (atom_idx, (dx0, r2_yz, r_eff)) in [
+            (-5.2_f32, 0.36_f32, 2.12_f32),
+            (-11.4_f32, 3.25_f32, 1.94_f32),
+            (-2.1_f32, 18.0_f32, 2.22_f32),
+            (-24.0_f32, 1.10_f32, 2.32_f32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let beta = 2.25_f32;
+            let cutoff = 2.15_f32 * r_eff;
+            let params = GaussianRowSplatParams {
+                dx0,
+                step: 1.30,
+                r2_yz,
+                cutoff2: cutoff * cutoff,
+                inv_r_eff2_beta: beta / (r_eff * r_eff),
+                beta,
+                atom_index: u32::try_from(atom_idx).unwrap_or(0),
+            };
+            splat_gaussian_density_row(params, &mut d_simd, &mut b_simd, &mut n_simd);
+            splat_gaussian_density_row_scalar(params, &mut d_ref, &mut b_ref, &mut n_ref);
+        }
+
+        for i in 0..len {
+            let diff_d = (d_simd[i] - d_ref[i]).abs();
+            let diff_b = (b_simd[i] - b_ref[i]).abs();
+            assert!(
+                diff_d <= 1e-5 * d_ref[i].max(1.0),
+                "density mismatch at len={len}, i={i}: simd={} vs ref={}",
+                d_simd[i],
+                d_ref[i]
+            );
+            assert!(
+                diff_b <= 1e-5 * b_ref[i].max(1.0),
+                "best_contrib mismatch at len={len}, i={i}: simd={} vs ref={}",
+                b_simd[i],
+                b_ref[i]
+            );
+            assert_eq!(
+                n_simd[i], n_ref[i],
+                "nearest_atom mismatch at len={len}, i={i}"
+            );
+        }
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn proptest_gaussian_splat_simd_equivalence(
+        len in 0usize..=72,
+        dx0 in -30.0_f32..10.0_f32,
+        step in 1.10_f32..2.50_f32,
+        r2_yz in 0.0_f32..25.0_f32,
+        r_eff in 1.80_f32..2.40_f32,
+        atom_index in 0u32..4096,
+    ) {
+        let beta = 2.25_f32;
+        let cutoff = 2.15_f32 * r_eff;
+        let params = GaussianRowSplatParams {
+            dx0,
+            step,
+            r2_yz,
+            cutoff2: cutoff * cutoff,
+            inv_r_eff2_beta: beta / (r_eff * r_eff),
+            beta,
+            atom_index,
+        };
+        let mut d_simd = vec![0.05_f32; len];
+        let mut b_simd = vec![0.20_f32; len];
+        let mut n_simd = vec![7u32; len];
+        let mut d_ref = d_simd.clone();
+        let mut b_ref = b_simd.clone();
+        let mut n_ref = n_simd.clone();
+
+        splat_gaussian_density_row(params, &mut d_simd, &mut b_simd, &mut n_simd);
+        splat_gaussian_density_row_scalar(params, &mut d_ref, &mut b_ref, &mut n_ref);
+
+        for i in 0..len {
+            let tol_d = 1e-5 * d_ref[i].max(1.0);
+            let tol_b = 1e-5 * b_ref[i].max(1.0);
+            proptest::prop_assert!((d_simd[i] - d_ref[i]).abs() <= tol_d);
+            proptest::prop_assert!((b_simd[i] - b_ref[i]).abs() <= tol_b);
+            if (b_simd[i] - 0.20).abs() > 1e-4 {
+                proptest::prop_assert_eq!(n_simd[i], n_ref[i]);
+            }
+        }
+    }
+}

@@ -21,13 +21,20 @@ pub const BOND_LEN_CA_C: f32 = 1.525;
 pub const BOND_LEN_C_N: f32 = 1.329;
 pub const BOND_LEN_C_O: f32 = 1.231;
 pub const BOND_LEN_CA_CB: f32 = 1.521;
+pub const BOND_LEN_CA_CB_PRO: f32 = 1.530;
 
 pub const BOND_ANGLE_N_CA_C: f32 = 111.2 * PI / 180.0;
 pub const BOND_ANGLE_CA_C_N: f32 = 116.2 * PI / 180.0;
 pub const BOND_ANGLE_C_N_CA: f32 = 121.7 * PI / 180.0;
 pub const BOND_ANGLE_CA_C_O: f32 = 120.8 * PI / 180.0;
 pub const BOND_ANGLE_N_C_CA_CB: f32 = 110.5 * PI / 180.0;
-pub const DIHEDRAL_N_C_CA_CB: f32 = -122.5 * PI / 180.0;
+/// True `(2S)` L-amino acid improper dihedral `dihedral(N, C, CA, CB) = +122.5 deg`
+/// (equivalent to `dihedral(N, CA, C, CB) = -122.5 deg` and agreeing within `0.012 A` with
+/// Foldseek's `calc_virtual_cb`).
+pub const DIHEDRAL_N_C_CA_CB: f32 = 122.5 * PI / 180.0;
+/// Endocyclic `(2S)` L-Proline improper dihedral `dihedral(N, C, CA, CB) = +114.0 deg`,
+/// yielding Engh & Huber's pyrrolidine interior angle `angle(N-CA-CB) ~= 103.0 deg`.
+pub const DIHEDRAL_N_C_CA_CB_PRO: f32 = 114.0 * PI / 180.0;
 
 /// Quantization step (`0.0020 rad ≈ 0.1146 deg`) for 8-bit signed bond-angle residuals (`±14.55 deg` range).
 pub const BOND_ANGLE_RESIDUAL_STEP_RAD: f32 = 0.0020;
@@ -278,6 +285,12 @@ impl PackedTorsionMeta {
     #[inline]
     pub const fn with_secondary_structure(self, ss: SecondaryStructure) -> Self {
         Self((self.0 & !0x03) | (ss.as_u8() & 0x03))
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn with_chi_mask(self, chi_mask: ChiMask) -> Self {
+        Self((self.0 & 0x0F) | ((chi_mask.0 & 0x0F) << 4))
     }
 }
 
@@ -891,7 +904,9 @@ impl AnchoredTorsionFrame {
 
         let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
         let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+        let geom_ca_cb_pro = NerfBondGeometry::from_bond(BOND_LEN_CA_CB_PRO, BOND_ANGLE_N_C_CA_CB);
         let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+        let (cb_pro_sin, cb_pro_cos) = DIHEDRAL_N_C_CA_CB_PRO.sin_cos();
 
         let mut out = Vec::with_capacity(range.len());
 
@@ -922,13 +937,20 @@ impl AnchoredTorsionFrame {
                         curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi,
                     );
 
-                    // Place C_beta (or virtual C_beta for Gly) using precomputed tetrahedral geometry around (N_r, C_r, Ca_r)
-                    let cb_pos = if res_aa == Residue::G {
-                        curr_ca
-                    } else {
-                        nerf_place_atom_with_sincos(
+                    // Place (2S) L-amino acid C_beta around (N_r, C_r, Ca_r), with Proline endocyclic geometry
+                    let cb_pos = match res_aa {
+                        Residue::G => curr_ca,
+                        Residue::P => nerf_place_atom_with_sincos(
+                            curr_n,
+                            curr_c,
+                            curr_ca,
+                            geom_ca_cb_pro,
+                            cb_pro_sin,
+                            cb_pro_cos,
+                        ),
+                        _ => nerf_place_atom_with_sincos(
                             curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos,
-                        )
+                        ),
                     };
 
                     out.push(BackboneResidueAtoms {
@@ -1038,7 +1060,9 @@ impl AnchoredTorsionFrame {
         }
 
         let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+        let geom_ca_cb_pro = NerfBondGeometry::from_bond(BOND_LEN_CA_CB_PRO, BOND_ANGLE_N_C_CA_CB);
         let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+        let (cb_pro_sin, cb_pro_cos) = DIHEDRAL_N_C_CA_CB_PRO.sin_cos();
 
         for (b_offset, &mask) in block_masks[min_b..=max_b].iter().enumerate() {
             if mask == 0 {
@@ -1055,12 +1079,19 @@ impl AnchoredTorsionFrame {
                 let intra = res_idx - block_start;
                 if (mask & (1u32 << intra)) != 0 {
                     let rel_idx = res_idx - frame_offset;
-                    let cb_pos = if sub_seq[rel_idx] == Residue::G {
-                        curr_ca
-                    } else {
-                        nerf_place_atom_with_sincos(
+                    let cb_pos = match sub_seq[rel_idx] {
+                        Residue::G => curr_ca,
+                        Residue::P => nerf_place_atom_with_sincos(
+                            curr_n,
+                            curr_c,
+                            curr_ca,
+                            geom_ca_cb_pro,
+                            cb_pro_sin,
+                            cb_pro_cos,
+                        ),
+                        _ => nerf_place_atom_with_sincos(
                             curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos,
-                        )
+                        ),
                     };
                     for (cand_slot, &cand_pos) in out_ca_cb.iter_mut().zip(cand_flat) {
                         if usize::from(cand_pos) == rel_idx {
@@ -1295,10 +1326,12 @@ pub fn synthesize_ideal_backbone(
 
     let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
     let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+    let geom_ca_cb_pro = NerfBondGeometry::from_bond(BOND_LEN_CA_CB_PRO, BOND_ANGLE_N_C_CA_CB);
     let geom_c_n = NerfBondGeometry::from_bond(BOND_LEN_C_N, BOND_ANGLE_CA_C_N);
     let geom_n_ca = NerfBondGeometry::from_bond(BOND_LEN_N_CA, BOND_ANGLE_C_N_CA);
     let geom_ca_c = NerfBondGeometry::from_bond(BOND_LEN_CA_C, BOND_ANGLE_N_CA_C);
     let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+    let (cb_pro_sin, cb_pro_cos) = DIHEDRAL_N_C_CA_CB_PRO.sin_cos();
 
     let mut out = Vec::with_capacity(n);
     let mut curr_n = [0.0f32, 0.0, 0.0];
@@ -1310,10 +1343,17 @@ pub fn synthesize_ideal_backbone(
         let (sin_psi, cos_psi) = psi.sin_cos();
         let o_pos =
             nerf_place_atom_with_sincos(curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi);
-        let cb_pos = if seq[r] == Residue::G {
-            curr_ca
-        } else {
-            nerf_place_atom_with_sincos(curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos)
+        let cb_pos = match seq[r] {
+            Residue::G => curr_ca,
+            Residue::P => nerf_place_atom_with_sincos(
+                curr_n,
+                curr_c,
+                curr_ca,
+                geom_ca_cb_pro,
+                cb_pro_sin,
+                cb_pro_cos,
+            ),
+            _ => nerf_place_atom_with_sincos(curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos),
         };
         out.push(BackboneResidueAtoms {
             n: curr_n,

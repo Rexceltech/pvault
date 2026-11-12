@@ -384,7 +384,7 @@ fn test_3d_07_state3di_terminus_partner_tangent() {
     let angles_hp = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); 8];
     let mut atoms_hp = synthesize_ideal_backbone(&seq_hp, &angles_hp);
     let v5_target = [
-        atoms_hp[5].ca[0] + 4.2,
+        atoms_hp[5].ca[0] + 2.5,
         atoms_hp[5].ca[1],
         atoms_hp[5].ca[2],
     ];
@@ -1365,11 +1365,11 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
     let flat_zs = compute_experimental_bfactor_z_scores(&[40u8; 16], 16);
     assert!(flat_zs.iter().all(|&z| z == 0.0));
 
-    // 4 disjoint KEQ loops across a 21-residue extended coil (`KEQGGGKEQGGGKEQGGGKEQ`):
-    // `MAX_REPORTED_SERP_PATCHES == 3`, so under Unannotated only loops at 1, 7, 13 survive;
-    // giving loop #4 (19..=21, indices 18..21) elevated crystallographic mobility (60 A^2 -> q=120)
-    // promotes loop #4 into the top-3 chosen patches!
-    let seq: Vec<Residue> = b"KEQGGGKEQGGGKEQGGGKEQ"
+    // 4 disjoint KEQ loops across a 32-residue extended coil (`GGGGKEQGGGGKEQGGGGKEQGGGGKEQGGGG`):
+    // `MAX_REPORTED_SERP_PATCHES == 3`, so under Unannotated loops at 5, 12, 19 outrank loop #4;
+    // giving loop #4 (26..=28, indices 25..28) elevated crystallographic mobility (60 A^2 -> q=120,
+    // Carugo-Argos z = sqrt(29/3) > 3.0 -> +1.50 mobility bonus) promotes loop #4 into the top-3 patches!
+    let seq: Vec<Residue> = b"GGGGKEQGGGGKEQGGGGKEQGGGGKEQGGGG"
         .iter()
         .map(|&b| Residue::from_ascii(b).unwrap())
         .collect();
@@ -1384,7 +1384,7 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
             wt_residue: wt,
             aa_log2_odds: [0.5; 20],
             aa_freq_pct: [15; 20],
-            shannon_entropy_bits: 1.80,
+            shannon_entropy_bits: if i >= 24 { 1.00 } else { 2.15 },
             occupancy: 0.95,
             is_protected_site: false,
             has_msa_coverage: true,
@@ -1396,12 +1396,15 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
         &priors,
         PerResidue3dQuality::Unannotated,
     );
-    assert!(unannot_serp.iter().all(|p| p.start_1based < 19));
+    assert!(
+        unannot_serp.iter().all(|p| p.start_1based < 26),
+        "Unexpected loop #4 in unannotated top-3: {unannot_serp:?}"
+    );
 
-    let mut loop4_mobile = [30u8; 21];
-    loop4_mobile[18] = 120;
-    loop4_mobile[19] = 120;
-    loop4_mobile[20] = 120;
+    let mut loop4_mobile = [30u8; 32];
+    loop4_mobile[25] = 120;
+    loop4_mobile[26] = 120;
+    loop4_mobile[27] = 120;
     let mobile_serp = detect_serp_crystallization_patches(
         &atoms,
         &hotspots,
@@ -1409,8 +1412,8 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
         PerResidue3dQuality::ExperimentalHalfBFactor(&loop4_mobile),
     );
     assert!(
-        mobile_serp.iter().any(|p| p.start_1based == 19),
-        "Hypermobile loop #4 (pos 19..21) must rank into top-3 SERp patches: {mobile_serp:?}"
+        mobile_serp.iter().any(|p| p.start_1based == 26),
+        "Hypermobile loop #4 (pos 26..28) must rank into top-3 SERp patches: {mobile_serp:?}"
     );
 
     assert_eq!(plddt_rgba(95.0), [0.0, 0.325, 0.839, 1.0]);

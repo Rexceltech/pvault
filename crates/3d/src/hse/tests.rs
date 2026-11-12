@@ -594,7 +594,7 @@ fn test_propka_domain_spec_insufficient_coverage_and_zero_perturbation_identity(
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 7] = [
+    let prod_files: [(&str, &str); 8] = [
         ("mod.rs", include_str!("mod.rs")),
         ("dto.rs", include_str!("dto.rs")),
         ("exposure.rs", include_str!("exposure.rs")),
@@ -605,6 +605,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
         ("propka_pi.rs", include_str!("propka_pi.rs")),
         ("cys_metal.rs", include_str!("cys_metal.rs")),
         ("rescue.rs", include_str!("rescue.rs")),
+        ("workbench_profile.rs", include_str!("workbench_profile.rs")),
     ];
     for (name, src) in prod_files {
         let lines = src.lines().count();
@@ -678,4 +679,73 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     assert_eq!(saturating_1based_u16(0), 1);
     assert_eq!(saturating_1based_u16(65_534), 65_535);
     assert_eq!(saturating_1based_u16(100_000), u16::MAX);
+}
+
+#[test]
+fn test_workbench_spatial_profile_block_aabb_parity_and_masked_flanks() {
+    // Compare 80-aa chain (CaBlockAabb active at len >= 64) against 60-aa threshold behavior
+    let len = 80usize;
+    let seq: Vec<Residue> = (0..len).map(|i| Residue::ALL[i % 20]).collect();
+    let angles: Vec<(f32, f32, f32)> = (0..len)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "test index <= 80 fits in f32")]
+            let fi = i as f32;
+            (
+                -1.05 + (fi * 0.05).sin() * 0.20,
+                -0.78 + (fi * 0.05).cos() * 0.20,
+                PI,
+            )
+        })
+        .collect();
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+    let entropies: Vec<f32> = (0..len)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "test index <= 80 fits in f32")]
+            let fi = i as f32;
+            0.25 + (fi * 0.13).sin().abs() * 2.1
+        })
+        .collect();
+    let dms: Vec<f32> = (0..len)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "test index <= 80 fits in f32")]
+            let fi = i as f32;
+            -3.5 + (fi * 0.11).cos() * 2.5
+        })
+        .collect();
+    let mut mapped_mask = vec![true; len];
+    for flag in &mut mapped_mask[0..6] {
+        *flag = false;
+    }
+
+    let report = compute_workbench_spatial_profile(&WorkbenchSpatialProfileInput {
+        atoms: &atoms,
+        active_residues: &seq,
+        shannon_entropies: Some(&entropies),
+        mapped_mask: Some(&mapped_mask),
+        residue_to_msa_col: None,
+        dms_scores: Some(&dms),
+    });
+
+    assert_eq!(report.contact_entropy_8a.len(), len);
+    assert_eq!(report.dms_delta_e_8a.len(), len);
+    assert_eq!(report.sphere_kd_8a.len(), len);
+    assert_eq!(report.outward_kd_8a.len(), len);
+    assert_eq!(report.surface_sap_8a.len(), len);
+    assert_eq!(report.surface_sap_1d.len(), len);
+    assert_eq!(report.electrostatic_phi_15a.len(), len);
+    assert_eq!(report.hse_up.len(), len);
+    assert_eq!(report.hse_down.len(), len);
+    assert_eq!(report.coord_8a.len(), len);
+    assert_eq!(report.coord_10a.len(), len);
+    assert_eq!(report.quadrant.len(), len);
+    assert_eq!(report.quadrant_1d.len(), len);
+    assert!(report.morans_i_8a.is_some());
+    assert!(report.electrostatic_phi_15a.iter().all(|v| v.is_finite()));
+    assert!(report.surface_sap_8a.iter().all(|v| v.is_finite()));
+    assert!(report.sphere_kd_8a.iter().all(|v| v.is_finite()));
+    assert!(report.dms_delta_e_8a.iter().all(|v| v.is_finite()));
+    // Flanking unmapped residues must never appear in top_surface_hotspots
+    for item in &report.top_surface_hotspots {
+        assert!(item.res_idx0 >= 6);
+    }
 }

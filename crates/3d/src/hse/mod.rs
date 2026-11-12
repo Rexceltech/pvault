@@ -17,6 +17,7 @@ mod rescue;
 mod sap_electrostatics;
 #[cfg(test)]
 mod tests;
+mod workbench_profile;
 
 pub use self::cys_metal::{
     detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
@@ -42,6 +43,10 @@ pub use self::exposure::{
 };
 pub use self::rescue::{detect_serp_crystallization_patches, propose_pross_surface_rescue};
 pub use self::sap_electrostatics::mark_interchain_3d_interface_pair;
+pub use self::workbench_profile::{
+    WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,
+    compute_workbench_spatial_profile,
+};
 
 #[inline]
 pub(super) fn is_mask_set(mask: Option<&[bool]>, idx: usize) -> bool {

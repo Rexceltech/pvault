@@ -20,9 +20,10 @@ use pvault_3d::nerf::{
 use pvault_3d::pdb_ingest::encode_inline_structure_query;
 use pvault_3d::picking::{SpatialContactRadius, find_spatial_contacts_angstroms};
 use pvault_3d::ribbon::{
-    RibbonColorMode, build_cartoon_ribbon_mesh_with_target,
-    recolor_ribbon_mesh_with_target_in_place,
+    RibbonColorMode, RibbonMeshSpec, StructureRepMode, build_cartoon_ribbon_mesh_with_target,
+    build_ribbon_mesh, recolor_ribbon_mesh_with_target_in_place,
 };
+use pvault_3d::sidechain::reconstruct_chain_heavy_atoms;
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::types::{CentroidPos, Residue, SecondaryStructure};
 use std::hint::black_box;
@@ -228,6 +229,46 @@ fn bench_p3d(c: &mut Criterion) {
             black_box(mesh.vertices[0].flags)
         });
     });
+
+    group.bench_function("reconstruct_chain_heavy_atoms_393aa", |b| {
+        let fx = fixture_393aa();
+        b.iter(|| {
+            let chain = reconstruct_chain_heavy_atoms(
+                black_box(&fx.seq),
+                black_box(&fx.atoms),
+                Some(black_box(&fx.frame)),
+            );
+            black_box((chain.atoms.len(), chain.bonds.len()))
+        });
+    });
+
+    for (bench_name, rep_mode) in [
+        ("build_stick_mesh_393aa", StructureRepMode::Stick),
+        ("build_sphere_mesh_393aa", StructureRepMode::Sphere),
+        (
+            "build_gaussian_surface_mesh_393aa",
+            StructureRepMode::Surface,
+        ),
+    ] {
+        group.bench_function(bench_name, |b| {
+            let fx = fixture_393aa();
+            b.iter(|| {
+                let spec = RibbonMeshSpec::new(
+                    black_box(&fx.seq),
+                    black_box(&fx.atoms),
+                    black_box(&fx.ss),
+                )
+                .with_rep_mode(rep_mode)
+                .with_spatial_pooling_3d(true)
+                .with_chi_frame(black_box(&fx.frame))
+                .with_color_mode(RibbonColorMode::HydrophobicityKd)
+                .with_violated_cols(black_box(&fx.violated_cols))
+                .with_target_aligned_ascii(black_box(&fx.target_ascii));
+                let mesh = build_ribbon_mesh(&spec);
+                black_box((mesh.vertices.len(), mesh.opaque_index_count))
+            });
+        });
+    }
 
     group.throughput(Throughput::Elements(300));
     group.bench_function("inline_pdb_encode_3di_300aa", |b| {

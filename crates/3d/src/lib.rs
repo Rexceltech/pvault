@@ -1,5 +1,5 @@
-//! `pvault_3d` (`pvault-3d`): 3D Internal Coordinates (`NeRF`), `State3Di` Extractor,
-//! and Sparse Bitmasked Conformational Deltas.
+//! `pvault_3d` (`pvault-3d`): 3D Internal Coordinates (`NeRF`), All-Atom Heavy Sidechains,
+//! SIMD Gaussian Surface Meshing, `State3Di` Extractor, and Sparse Conformational Deltas.
 
 pub mod conf_delta;
 pub mod constellation;
@@ -11,8 +11,10 @@ pub mod nerf;
 pub mod pdb_ingest;
 pub mod picking;
 pub mod ribbon;
+pub mod sidechain;
 pub mod state3di;
 pub mod state3di_weights;
+pub mod surface;
 pub mod wire;
 
 pub use crate::constellation::{
@@ -29,13 +31,15 @@ pub use crate::hse::{
     ProssRescueMutationDto, ResidueEvolutionaryPrior, ResidueSpatialHotspot,
     SAP_8A_PATCH_THRESHOLD, SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto,
     SpatialConservationSummaryDto, SpatialConservationTier, SurfaceAggregationPatchDto,
+    WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,
     compute_experimental_bfactor_z_scores, compute_outward_sidechain_unit_vector,
     compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
-    compute_spatial_conservation_hse_sap_with_input, detect_3d_metal_and_disulfide_anchor_spans,
-    detect_3d_metal_and_disulfide_anchor_spans_masked, detect_serp_crystallization_patches,
-    find_3d_third_metal_ligand_near_hx3h, find_3d_third_metal_ligand_near_hx3h_masked,
-    has_3d_third_metal_ligand_near_hx3h, is_alpha_helical_i_i4_segment, is_helical_or_sheet_core,
-    is_residue_in_alpha_helix_3d, mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
+    compute_spatial_conservation_hse_sap_with_input, compute_workbench_spatial_profile,
+    detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
+    detect_serp_crystallization_patches, find_3d_third_metal_ligand_near_hx3h,
+    find_3d_third_metal_ligand_near_hx3h_masked, has_3d_third_metal_ligand_near_hx3h,
+    is_alpha_helical_i_i4_segment, is_helical_or_sheet_core, is_residue_in_alpha_helix_3d,
+    mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,

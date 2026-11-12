@@ -20,8 +20,8 @@ pub use pdb::*;
 
 use crate::nerf::{
     AnchoredTorsionFrame, BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_LEN_C_O, BOND_LEN_CA_CB,
-    BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, NerfBondGeometry, dihedral_angle,
-    nerf_place_atom_with_sincos,
+    BOND_LEN_CA_CB_PRO, BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, DIHEDRAL_N_C_CA_CB_PRO,
+    NerfBondGeometry, dihedral_angle, nerf_place_atom_with_sincos,
 };
 use crate::state3di::extract_3di_sequence;
 use core::num::NonZeroU16;
@@ -332,9 +332,16 @@ impl ResidueAtomAccumulator {
 
     #[inline]
     pub fn record_chi_atom(&mut self, slot: ChiAtomSlot, xyz: [f32; 3]) {
-        let bit = slot.bit();
+        // In wwPDB CCD, `SE` is the delta selenium in Selenomethionine (`MSE` -> `Residue::M`)
+        // and the gamma selenium in Selenocysteine (`SEC` -> `Residue::U`).
+        let effective_slot = if self.residue == Residue::U && slot == ChiAtomSlot::Delta {
+            ChiAtomSlot::Gamma
+        } else {
+            slot
+        };
+        let bit = effective_slot.bit();
         if (self.chi_present_mask & bit) == 0 {
-            self.chi_coords[slot as usize] = xyz;
+            self.chi_coords[effective_slot as usize] = xyz;
             self.chi_present_mask |= bit;
         }
     }
@@ -423,6 +430,10 @@ impl ResidueAtomAccumulator {
             ca
         } else if (self.present_mask & BackboneAtomSlot::Cb.bit()) != 0 {
             self.coords[BackboneAtomSlot::Cb as usize]
+        } else if self.residue == Residue::P {
+            let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB_PRO, BOND_ANGLE_N_C_CA_CB);
+            let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB_PRO.sin_cos();
+            nerf_place_atom_with_sincos(n, c, ca, geom_ca_cb, cb_sin, cb_cos)
         } else {
             let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
             let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
