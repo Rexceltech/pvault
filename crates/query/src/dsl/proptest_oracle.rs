@@ -498,10 +498,7 @@ static ORACLE_FIXTURE: std::sync::LazyLock<OracleFixture> =
     std::sync::LazyLock::new(OracleFixture::build);
 
 proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 256,
-        .. ProptestConfig::default()
-    })]
+    #![proptest_config(ProptestConfig::default())]
 
     #[test]
     fn proptest_oracle_where_dsl_and_pagination_parity(
