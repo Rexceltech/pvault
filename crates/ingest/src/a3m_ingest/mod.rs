@@ -34,9 +34,9 @@ pub use quartet_spool::{
     parse_colabfold_tsv_quartet_with_limits,
 };
 pub use quartet_types::{
-    ColabFoldQuartetLayout, ColabFoldTsvQuartet, CorpusSeqSpan, MemberSeqId, PackedHeaderSpan,
-    PackedRecordSpan, QuartetCorpusLimits, find_evicted_source_stubs_in_dir,
-    resolve_colabfold_tsv_quartet,
+    ColabFoldQuartetLayout, ColabFoldTsvQuartet, CorpusSeqSpan, MAX_QUARTET_SEQ_LEN, MemberSeqId,
+    PackedHeaderSpan, PackedRecordSpan, QuartetCorpusLimits, find_evicted_source_stubs_in_dir,
+    last_quartet_oversize_skipped_count, resolve_colabfold_tsv_quartet,
 };
 pub use tar::{parse_a3m_tar_stream, parse_mmseqs_ffindex};
 

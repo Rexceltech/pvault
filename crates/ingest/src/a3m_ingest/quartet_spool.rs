@@ -13,8 +13,9 @@ use super::orphan_headers::{
     stream_headers_to_channel_deferred,
 };
 use super::quartet_types::{
-    ColabFoldQuartetLayout, ColabFoldTsvQuartet, KeyedRecordStream, MemberSeqId, PackedRecordSpan,
-    QuartetCorpusLimits, UNIFIED_SPOOL_RECORD_PREFIX_BYTES, encode_unified_spool_payload,
+    ColabFoldQuartetLayout, ColabFoldTsvQuartet, KeyedRecordStream, MAX_QUARTET_SEQ_LEN,
+    MemberSeqId, PackedRecordSpan, QuartetCorpusLimits, UNIFIED_SPOOL_RECORD_PREFIX_BYTES,
+    encode_unified_spool_payload, record_quartet_oversize_skipped_summary,
     resolve_writable_spool_dir,
 };
 use super::{MAX_DENSE_ROUTER_MID, packed_5bit_byte_len};
@@ -1620,6 +1621,7 @@ struct Pass2StagedRow {
 struct Pass2ChunkBuckets {
     payloads: [Vec<u8>; ClusterBucketId::COUNT],
     rec_counts: [usize; ClusterBucketId::COUNT],
+    skipped_oversize: u64,
 }
 
 impl Pass2ChunkBuckets {
@@ -1627,8 +1629,26 @@ impl Pass2ChunkBuckets {
         Self {
             payloads: core::array::from_fn(|_| Vec::new()),
             rec_counts: [0; ClusterBucketId::COUNT],
+            skipped_oversize: 0,
         }
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Pass2RowEncodeOutcome {
+    Encoded { ascii_len: usize },
+    SkippedEmpty,
+    SkippedOversize,
+}
+
+#[inline]
+fn is_oversize_canonical_seq(seq_raw: &[u8]) -> bool {
+    seq_raw.len() > MAX_QUARTET_SEQ_LEN
+        && seq_raw
+            .iter()
+            .filter(|&&b| Residue::from_ascii(b).is_some())
+            .count()
+            > MAX_QUARTET_SEQ_LEN
 }
 
 fn encode_staged_pass2_row(
@@ -1637,22 +1657,23 @@ fn encode_staged_pass2_row(
     row_seq_scratch: &mut Vec<Residue>,
     packed_seq_scratch: &mut Vec<u8>,
     record_scratch: &mut Vec<u8>,
-) -> anyhow::Result<Option<usize>> {
+) -> anyhow::Result<Pass2RowEncodeOutcome> {
     let seq_raw = &staged_bytes[row.seq_start as usize..row.seq_end as usize];
     row_seq_scratch.clear();
-    row_seq_scratch.reserve(seq_raw.len());
+    row_seq_scratch.reserve(seq_raw.len().min(MAX_QUARTET_SEQ_LEN + 1));
     row_seq_scratch.extend(seq_raw.iter().filter_map(|&b| Residue::from_ascii(b)));
-    if row_seq_scratch.is_empty() || u16::try_from(row_seq_scratch.len()).is_err() {
-        return Ok(None);
+    if row_seq_scratch.is_empty() {
+        return Ok(Pass2RowEncodeOutcome::SkippedEmpty);
     }
-    let (hdr_ref, ascii_len) = if row.has_hdr {
+    if row_seq_scratch.len() > MAX_QUARTET_SEQ_LEN {
+        return Ok(Pass2RowEncodeOutcome::SkippedOversize);
+    }
+    let hdr_ref = if row.has_hdr {
         let acc = &staged_bytes[row.acc_start as usize..row.acc_end as usize];
         let desc = &staged_bytes[row.desc_start as usize..row.desc_end as usize];
-        let a_len = usize::from(u16::try_from(acc.len()).unwrap_or(u16::MAX));
-        let d_len = usize::from(u16::try_from(desc.len()).unwrap_or(u16::MAX));
-        (Some((acc, desc, row.tax_id)), a_len + d_len)
+        Some((acc, desc, row.tax_id))
     } else {
-        (None, 0)
+        None
     };
     if !encode_unified_spool_payload(
         record_scratch,
@@ -1660,11 +1681,16 @@ fn encode_staged_pass2_row(
         row.mid,
         hdr_ref,
         row_seq_scratch,
-    )? {
-        return Ok(None);
+    ) {
+        return Ok(Pass2RowEncodeOutcome::SkippedEmpty);
     }
     let _ = PackedRecordSpan::new(0, record_scratch.len())?;
-    Ok(Some(ascii_len))
+    let encoded_acc_len = usize::from(u16::from_le_bytes([record_scratch[12], record_scratch[13]]));
+    let encoded_desc_len =
+        usize::from(u16::from_le_bytes([record_scratch[14], record_scratch[15]]));
+    Ok(Pass2RowEncodeOutcome::Encoded {
+        ascii_len: encoded_acc_len + encoded_desc_len,
+    })
 }
 
 fn flush_pass2_batch(
@@ -1673,25 +1699,30 @@ fn flush_pass2_batch(
     router: &MidBucketRouter,
     seq_spools: &mut [BucketSeqSpool; ClusterBucketId::COUNT],
     spool_writer: &mut Pass2SpoolWriter,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     if staged_rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let mut skipped_oversize = 0u64;
     let num_threads = rayon::current_num_threads().max(1);
     if staged_rows.len() < 256 {
         let mut row_seq_scratch = Vec::with_capacity(1024);
         let mut packed_seq_scratch = Vec::with_capacity(512);
         let mut record_scratch = Vec::with_capacity(1024);
         for row in staged_rows {
-            let Some(ascii_len) = encode_staged_pass2_row(
+            let ascii_len = match encode_staged_pass2_row(
                 row,
                 staged_bytes,
                 &mut row_seq_scratch,
                 &mut packed_seq_scratch,
                 &mut record_scratch,
-            )?
-            else {
-                continue;
+            )? {
+                Pass2RowEncodeOutcome::Encoded { ascii_len } => ascii_len,
+                Pass2RowEncodeOutcome::SkippedEmpty => continue,
+                Pass2RowEncodeOutcome::SkippedOversize => {
+                    skipped_oversize += 1;
+                    continue;
+                }
             };
             router.for_each_bucket_ordinal(MemberSeqId(row.mid), |bucket, local_ord| {
                 record_scratch[0..4].copy_from_slice(&local_ord.to_le_bytes());
@@ -1708,16 +1739,19 @@ fn flush_pass2_batch(
                 let mut packed_seq_scratch = Vec::with_capacity(512);
                 let mut record_scratch = Vec::with_capacity(1024);
                 for row in chunk {
-                    if encode_staged_pass2_row(
+                    match encode_staged_pass2_row(
                         row,
                         staged_bytes,
                         &mut row_seq_scratch,
                         &mut packed_seq_scratch,
                         &mut record_scratch,
-                    )?
-                    .is_none()
-                    {
-                        continue;
+                    )? {
+                        Pass2RowEncodeOutcome::Encoded { .. } => {}
+                        Pass2RowEncodeOutcome::SkippedEmpty => continue,
+                        Pass2RowEncodeOutcome::SkippedOversize => {
+                            out.skipped_oversize += 1;
+                            continue;
+                        }
                     }
                     router.for_each_bucket_ordinal(MemberSeqId(row.mid), |bucket, local_ord| {
                         let b_idx = bucket.as_usize();
@@ -1731,6 +1765,9 @@ fn flush_pass2_batch(
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
 
+        for chunk in &chunk_outputs {
+            skipped_oversize += chunk.skipped_oversize;
+        }
         seq_spools.par_iter_mut().enumerate().try_for_each(
             |(b_idx, spool)| -> anyhow::Result<()> {
                 for chunk in &chunk_outputs {
@@ -1754,7 +1791,7 @@ fn flush_pass2_batch(
             })?;
         spool_writer.submit_batch(io_batch)?;
     }
-    Ok(())
+    Ok(skipped_oversize)
 }
 
 fn resolve_staged_header_span(
@@ -1804,91 +1841,98 @@ fn finalize_pass2_spools(
     Ok(())
 }
 
+struct RoutedPass2Spools {
+    seq_spools: [BucketSeqSpool; ClusterBucketId::COUNT],
+    orphan_headers: OrphanHeaderStore,
+    skipped_oversize: u64,
+}
+
+fn count_oversize_sequences_in_stream(seq_path: &Path) -> anyhow::Result<u64> {
+    let mut seq_reader = KeyedRecordStream::open(seq_path)?;
+    let mut skipped_oversize = 0u64;
+    while let Some((_mid, seq_raw)) = seq_reader.next_record()? {
+        if is_oversize_canonical_seq(seq_raw) {
+            skipped_oversize += 1;
+        }
+    }
+    Ok(skipped_oversize)
+}
+
 fn route_sequences_and_headers_into_buckets(
     header_path: &Path,
     seq_path: &Path,
     spool_dir: &Path,
     router: &MidBucketRouter,
-) -> anyhow::Result<([BucketSeqSpool; ClusterBucketId::COUNT], OrphanHeaderStore)> {
+) -> anyhow::Result<RoutedPass2Spools> {
     let pass2_trigger = pvault_storage::config::PvaultResourceConfig::global()
         .ingest
         .pass2_spool_trigger();
     let (tx, rx) = std::sync::mpsc::sync_channel::<anyhow::Result<HeaderStreamBatch>>(8);
-    std::thread::scope(
-        |s| -> anyhow::Result<([BucketSeqSpool; ClusterBucketId::COUNT], OrphanHeaderStore)> {
-            s.spawn(move || {
-                let tx_owned = tx;
-                stream_headers_to_channel_deferred(header_path, &tx_owned);
-            });
+    std::thread::scope(|s| -> anyhow::Result<RoutedPass2Spools> {
+        s.spawn(move || {
+            let tx_owned = tx;
+            stream_headers_to_channel_deferred(header_path, &tx_owned);
+        });
 
-            let mut hdr_cursor = HeaderStreamCursor::new(rx);
-            let mut orphan_headers = OrphanHeaderBuilder::new();
-            let mut seq_spools: [BucketSeqSpool; ClusterBucketId::COUNT] =
-                core::array::from_fn(BucketSeqSpool::new);
-            let mut spool_writer = Pass2SpoolWriter::spawn(spool_dir)?;
-            let mut seq_reader = KeyedRecordStream::open(seq_path)?;
-            let mut staged_rows = Vec::with_capacity(
-                pass2_trigger
-                    .max_items
-                    .get()
-                    .min(PASS2_PARALLEL_BATCH_ROWS * 2),
-            );
-            let mut staged_bytes =
-                Vec::with_capacity(pass2_trigger.max_bytes.as_usize().min(64 * 1024 * 1024));
+        let mut hdr_cursor = HeaderStreamCursor::new(rx);
+        let mut orphan_headers = OrphanHeaderBuilder::new();
+        let mut seq_spools: [BucketSeqSpool; ClusterBucketId::COUNT] =
+            core::array::from_fn(BucketSeqSpool::new);
+        let mut spool_writer = Pass2SpoolWriter::spawn(spool_dir)?;
+        let mut seq_reader = KeyedRecordStream::open(seq_path)?;
+        let mut staged_rows = Vec::with_capacity(
+            pass2_trigger
+                .max_items
+                .get()
+                .min(PASS2_PARALLEL_BATCH_ROWS * 2),
+        );
+        let mut staged_bytes =
+            Vec::with_capacity(pass2_trigger.max_bytes.as_usize().min(64 * 1024 * 1024));
+        let mut skipped_oversize = 0u64;
 
-            while let Some((mid, seq_raw)) = seq_reader.next_record()? {
-                let row_byte_start = staged_bytes.len();
-                let matched_hdr = hdr_cursor.append_matching_or_stash_into(
-                    mid,
-                    &mut staged_bytes,
-                    |stashed_mid, view| orphan_headers.insert(stashed_mid, view, spool_dir),
-                )?;
+        while let Some((mid, seq_raw)) = seq_reader.next_record()? {
+            let row_byte_start = staged_bytes.len();
+            let matched_hdr = hdr_cursor.append_matching_or_stash_into(
+                mid,
+                &mut staged_bytes,
+                |stashed_mid, view| orphan_headers.insert(stashed_mid, view, spool_dir),
+            )?;
 
-                if !router.has_ordinal_routing(MemberSeqId(mid)) || seq_raw.is_empty() {
-                    staged_bytes.truncate(row_byte_start);
-                    continue;
+            if !router.has_ordinal_routing(MemberSeqId(mid)) || seq_raw.is_empty() {
+                if is_oversize_canonical_seq(seq_raw) {
+                    skipped_oversize += 1;
                 }
-
-                let (has_hdr, acc_start, acc_end, desc_start, desc_end, tax_id) =
-                    resolve_staged_header_span(
-                        mid,
-                        row_byte_start,
-                        matched_hdr,
-                        &orphan_headers,
-                        &mut staged_bytes,
-                    )?;
-
-                let seq_start = u32::try_from(staged_bytes.len())?;
-                staged_bytes.extend_from_slice(seq_raw);
-                let seq_end = u32::try_from(staged_bytes.len())?;
-
-                staged_rows.push(Pass2StagedRow {
-                    mid,
-                    seq_start,
-                    seq_end,
-                    acc_start,
-                    acc_end,
-                    desc_start,
-                    desc_end,
-                    has_hdr,
-                    tax_id,
-                });
-
-                if pass2_trigger.should_flush(staged_bytes.len() as u64, staged_rows.len()) {
-                    flush_pass2_batch(
-                        &staged_rows,
-                        &staged_bytes,
-                        router,
-                        &mut seq_spools,
-                        &mut spool_writer,
-                    )?;
-                    staged_rows.clear();
-                    staged_bytes.clear();
-                }
+                staged_bytes.truncate(row_byte_start);
+                continue;
             }
 
-            if !staged_rows.is_empty() {
-                flush_pass2_batch(
+            let (has_hdr, acc_start, acc_end, desc_start, desc_end, tax_id) =
+                resolve_staged_header_span(
+                    mid,
+                    row_byte_start,
+                    matched_hdr,
+                    &orphan_headers,
+                    &mut staged_bytes,
+                )?;
+
+            let seq_start = u32::try_from(staged_bytes.len())?;
+            staged_bytes.extend_from_slice(seq_raw);
+            let seq_end = u32::try_from(staged_bytes.len())?;
+
+            staged_rows.push(Pass2StagedRow {
+                mid,
+                seq_start,
+                seq_end,
+                acc_start,
+                acc_end,
+                desc_start,
+                desc_end,
+                has_hdr,
+                tax_id,
+            });
+
+            if pass2_trigger.should_flush(staged_bytes.len() as u64, staged_rows.len()) {
+                skipped_oversize += flush_pass2_batch(
                     &staged_rows,
                     &staged_bytes,
                     router,
@@ -1898,15 +1942,31 @@ fn route_sequences_and_headers_into_buckets(
                 staged_rows.clear();
                 staged_bytes.clear();
             }
+        }
 
-            finalize_pass2_spools(&mut seq_spools, spool_writer)?;
+        if !staged_rows.is_empty() {
+            skipped_oversize += flush_pass2_batch(
+                &staged_rows,
+                &staged_bytes,
+                router,
+                &mut seq_spools,
+                &mut spool_writer,
+            )?;
+            staged_rows.clear();
+            staged_bytes.clear();
+        }
 
-            hdr_cursor
-                .drain_remaining(|rem_mid, view| orphan_headers.insert(rem_mid, view, spool_dir))?;
+        finalize_pass2_spools(&mut seq_spools, spool_writer)?;
 
-            Ok((seq_spools, orphan_headers.finish()?))
-        },
-    )
+        hdr_cursor
+            .drain_remaining(|rem_mid, view| orphan_headers.insert(rem_mid, view, spool_dir))?;
+
+        Ok(RoutedPass2Spools {
+            seq_spools,
+            orphan_headers: orphan_headers.finish()?,
+            skipped_oversize,
+        })
+    })
 }
 
 /// Prefetched bucket alignment spool and compressed `LZ4` slab delivered by
@@ -2193,10 +2253,16 @@ fn parse_colabfold_tsv_quartet_bucketed_sequential_into_sink<S: QuartetClusterSi
     let (router, aln_spools, total_aln_clusters) =
         partition_aln_into_buckets(&quartet.aln, spool_dir)?;
     if total_aln_clusters == 0 {
+        let skipped_oversize = count_oversize_sequences_in_stream(&quartet.seq)?;
+        record_quartet_oversize_skipped_summary(skipped_oversize);
         return Ok(0);
     }
 
-    let (seq_spools, orphan_headers) = route_sequences_and_headers_into_buckets(
+    let RoutedPass2Spools {
+        seq_spools,
+        orphan_headers,
+        skipped_oversize,
+    } = route_sequences_and_headers_into_buckets(
         &quartet.header,
         &quartet.seq,
         spool_dir,
@@ -2210,6 +2276,7 @@ fn parse_colabfold_tsv_quartet_bucketed_sequential_into_sink<S: QuartetClusterSi
         .filter(|(aln_spool, _)| aln_spool.cluster_count > 0)
         .collect();
     if active_buckets.is_empty() {
+        record_quartet_oversize_skipped_summary(skipped_oversize);
         return Ok(0);
     }
 
@@ -2276,6 +2343,87 @@ fn parse_colabfold_tsv_quartet_bucketed_sequential_into_sink<S: QuartetClusterSi
             }
         }
     }
+    record_quartet_oversize_skipped_summary(skipped_oversize);
+    Ok(cluster_count)
+}
+
+fn run_direct_ffindex_quartet_into_sink<S: QuartetClusterSink + ?Sized>(
+    quartet: &ColabFoldTsvQuartet,
+    direct: &DirectFfindexCorpus,
+    sink: &mut S,
+) -> anyhow::Result<usize> {
+    let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
+    let mut batch = CigarClusterBatch::new();
+    let source = BatchRecordSource::DirectFfindexMmap { corpus: direct };
+    let mut cluster_count = 0usize;
+    loop {
+        batch.clear();
+        let eof = aln_stream.read_next_batch_visiting(&mut batch, Some(direct))?;
+        if !batch.is_empty() {
+            cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+        }
+        if eof {
+            break;
+        }
+    }
+    batch.clear();
+    direct.seq_dir().for_each_entry(|mid, span| {
+        if !direct.is_visited(mid)
+            && !direct.is_known_oversize(mid)
+            && let Some(raw_seq) = direct.raw_seq_slice(span)
+        {
+            let seq_len = raw_seq
+                .iter()
+                .filter(|&&b| Residue::from_ascii(b).is_some())
+                .count();
+            if seq_len > MAX_QUARTET_SEQ_LEN {
+                direct.record_oversize_once(mid);
+            } else if seq_len > 0 {
+                batch.push_singleton_identity(mid, seq_len);
+                if batch.should_flush() {
+                    cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+                    batch.clear();
+                }
+            }
+        }
+        Ok(())
+    })?;
+    if !batch.is_empty() {
+        cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+        batch.clear();
+    }
+    direct.record_inline_input_artifacts();
+    record_quartet_oversize_skipped_summary(direct.skipped_oversize_count());
+    Ok(cluster_count)
+}
+
+fn run_in_memory_quartet_into_sink<S: QuartetClusterSink + ?Sized>(
+    quartet: &ColabFoldTsvQuartet,
+    in_mem: &InMemoryQuartetCorpus,
+    sink: &mut S,
+) -> anyhow::Result<usize> {
+    let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
+    let mut batch = CigarClusterBatch::new();
+    let source = BatchRecordSource::InMemory {
+        hdr_arena: &in_mem.hdr_arena,
+        hdr_spans: &in_mem.hdr_spans,
+        hdr_index: &in_mem.hdr_index,
+        seq_arena: &in_mem.seq_arena,
+        seq_spans: &in_mem.seq_spans,
+        seq_index: &in_mem.seq_index,
+    };
+    let mut cluster_count = 0usize;
+    loop {
+        batch.clear();
+        let eof = aln_stream.read_next_batch(&mut batch)?;
+        if !batch.is_empty() {
+            cluster_count += sink.emit_batch_from_source(&source, &batch)?;
+        }
+        if eof {
+            break;
+        }
+    }
+    record_quartet_oversize_skipped_summary(in_mem.skipped_oversize);
     Ok(cluster_count)
 }
 
@@ -2301,71 +2449,12 @@ pub(crate) fn parse_colabfold_tsv_quartet_into_sink_with_limits<S: QuartetCluste
                 &seq_index,
                 limits,
             )? {
-                let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
-                let mut batch = CigarClusterBatch::new();
-                let source = BatchRecordSource::DirectFfindexMmap { corpus: &direct };
-                let mut cluster_count = 0usize;
-                loop {
-                    batch.clear();
-                    let eof = aln_stream.read_next_batch(&mut batch)?;
-                    if !batch.is_empty() {
-                        cluster_count += sink.emit_batch_from_source(&source, &batch)?;
-                    }
-                    if eof {
-                        break;
-                    }
-                }
-                batch.clear();
-                direct.seq_dir().for_each_entry(|mid, span| {
-                    if !direct.is_visited(mid)
-                        && let Some(raw_seq) = direct.raw_seq_slice(span)
-                    {
-                        let seq_len = raw_seq
-                            .iter()
-                            .filter(|&&b| Residue::from_ascii(b).is_some())
-                            .count();
-                        if seq_len > 0 {
-                            batch.push_singleton_identity(mid, seq_len);
-                            if batch.should_flush() {
-                                cluster_count += sink.emit_batch_from_source(&source, &batch)?;
-                                batch.clear();
-                            }
-                        }
-                    }
-                    Ok(())
-                })?;
-                if !batch.is_empty() {
-                    cluster_count += sink.emit_batch_from_source(&source, &batch)?;
-                    batch.clear();
-                }
-                direct.record_inline_input_artifacts();
-                return Ok(cluster_count);
+                return run_direct_ffindex_quartet_into_sink(quartet, &direct, sink);
             }
         } else if let Some(in_mem) =
             InMemoryQuartetCorpus::try_load(&quartet.header, &quartet.seq, limits)?
         {
-            let mut aln_stream = AlnClusterStream::open(&quartet.aln)?;
-            let mut batch = CigarClusterBatch::new();
-            let source = BatchRecordSource::InMemory {
-                hdr_arena: &in_mem.hdr_arena,
-                hdr_spans: &in_mem.hdr_spans,
-                hdr_index: &in_mem.hdr_index,
-                seq_arena: &in_mem.seq_arena,
-                seq_spans: &in_mem.seq_spans,
-                seq_index: &in_mem.seq_index,
-            };
-            let mut cluster_count = 0usize;
-            loop {
-                batch.clear();
-                let eof = aln_stream.read_next_batch(&mut batch)?;
-                if !batch.is_empty() {
-                    cluster_count += sink.emit_batch_from_source(&source, &batch)?;
-                }
-                if eof {
-                    break;
-                }
-            }
-            return Ok(cluster_count);
+            return run_in_memory_quartet_into_sink(quartet, &in_mem, sink);
         }
     }
     parse_colabfold_tsv_quartet_bucketed_sequential_into_sink(quartet, spool_dir, sink)
@@ -2507,16 +2596,13 @@ mod tests {
                 let desc = format!(
                     "Cluster: Kinase {i} n=1 Tax=Escherichia coli TaxID=562 RepID=A0A{i:05}_ECOLI"
                 );
-                assert!(
-                    encode_unified_spool_payload(
-                        &mut record_scratch,
-                        &mut packed_seq_scratch,
-                        i,
-                        Some((acc.as_bytes(), desc.as_bytes(), None)),
-                        &seq,
-                    )
-                    .unwrap()
-                );
+                assert!(encode_unified_spool_payload(
+                    &mut record_scratch,
+                    &mut packed_seq_scratch,
+                    i,
+                    Some((acc.as_bytes(), desc.as_bytes(), None)),
+                    &seq,
+                ));
                 batch_payload.extend_from_slice(&record_scratch);
             }
             let mut io_batch = spool_writer.checkout_batch().unwrap();

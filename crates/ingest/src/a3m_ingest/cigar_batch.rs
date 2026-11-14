@@ -9,9 +9,10 @@ use super::orphan_headers::{
 use super::quartet_spool::BucketRecordArena;
 use super::quartet_types::{
     CompactIdIndex, CorpusSeqSpan, FfindexRecordStream, FfindexSpanDirectory, KeyedRecordStream,
-    MemberSeqId, PackedFfindexSpan, QuartetCorpusLimits, SpanSlot, decode_unified_spool_record,
-    decode_unified_spool_record_full, decode_unified_spool_record_window, ffindex_companion_path,
-    map_readonly_optional, trim_ffindex_record_bytes,
+    MAX_QUARTET_SEQ_LEN, MemberSeqId, PackedFfindexSpan, QuartetCorpusLimits, SpanSlot,
+    decode_unified_spool_record, decode_unified_spool_record_full,
+    decode_unified_spool_record_window, ffindex_companion_path, map_readonly_optional,
+    trim_ffindex_record_bytes,
 };
 use super::{
     BorrowedHeaderView, BufferedFileStream, PARALLEL_CIGAR_CLUSTER_BATCH, PARALLEL_CIGAR_ROW_BATCH,
@@ -35,6 +36,8 @@ use pvault_core::types::{
     ProteinExistence, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
+use pvault_storage::metadata::accession::{AccessionRange, strip_canonical_accession_range_bytes};
+use pvault_storage::metadata::page_builder::PreDecomposedDescMeta;
 use pvault_storage::writer::{
     EncodedCluster, EncodedMemberMetaRecord, clamp_str_to_u16_char_boundary, hash_family_accession,
 };
@@ -42,6 +45,7 @@ use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::io::{BufRead, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) struct InMemoryQuartetCorpus {
     pub(crate) hdr_arena: String,
@@ -50,6 +54,7 @@ pub(crate) struct InMemoryQuartetCorpus {
     pub(crate) seq_arena: Vec<Residue>,
     pub(crate) seq_spans: Vec<CorpusSeqSpan>,
     pub(crate) seq_index: CompactIdIndex,
+    pub(crate) skipped_oversize: u64,
 }
 
 impl InMemoryQuartetCorpus {
@@ -67,6 +72,7 @@ impl InMemoryQuartetCorpus {
             seq_arena: Vec::with_capacity(init_seq_cap),
             seq_spans: Vec::with_capacity(init_spans_cap),
             seq_index: CompactIdIndex::with_capacity(init_spans_cap),
+            skipped_oversize: 0,
         }
     }
 
@@ -161,13 +167,19 @@ impl InMemoryQuartetCorpus {
                     return Ok(None);
                 }
 
-                let offset = corpus.seq_arena.len() as u64;
+                let offset_usize = corpus.seq_arena.len();
+                let offset = offset_usize as u64;
                 corpus.seq_arena.reserve(seq_raw.len());
                 corpus
                     .seq_arena
                     .extend(seq_raw.iter().filter_map(|&b| Residue::from_ascii(b)));
-                let len_u64 = (corpus.seq_arena.len() as u64).saturating_sub(offset);
-                if let Ok(len_u16) = u16::try_from(len_u64)
+                let parsed_len = corpus.seq_arena.len().saturating_sub(offset_usize);
+                if parsed_len == 0 {
+                    corpus.seq_arena.truncate(offset_usize);
+                } else if parsed_len > MAX_QUARTET_SEQ_LEN {
+                    corpus.seq_arena.truncate(offset_usize);
+                    corpus.skipped_oversize += 1;
+                } else if let Ok(len_u16) = u16::try_from(parsed_len)
                     && let Some(nz_len) = NonZeroU16::new(len_u16)
                 {
                     let slot = SpanSlot::from_index(corpus.seq_spans.len())?;
@@ -208,7 +220,9 @@ pub(crate) struct DirectFfindexCorpus {
     seq_mmap: Option<memmap2::Mmap>,
     seq_dir: FfindexSpanDirectory,
     tax_mapping: Option<TaxMappingLookup>,
-    visited_words: Vec<std::sync::atomic::AtomicU64>,
+    visited_words: Vec<AtomicU64>,
+    oversize_words: Vec<AtomicU64>,
+    skipped_oversize: AtomicU64,
 }
 
 impl DirectFfindexCorpus {
@@ -245,13 +259,12 @@ impl DirectFfindexCorpus {
                 )
             },
         );
-        let seq_dir = seq_res?;
-        let hdr_dir = hdr_res?;
+        let (seq_dir, skipped_oversize_spans) = seq_res?;
+        let (hdr_dir, _) = hdr_res?;
         let tax_mapping = TaxMappingLookup::open_optional(header_data)?;
         let num_words = seq_dir.max_member_id_bound().div_ceil(64);
-        let visited_words = (0..num_words)
-            .map(|_| std::sync::atomic::AtomicU64::new(0))
-            .collect();
+        let visited_words = (0..num_words).map(|_| AtomicU64::new(0)).collect();
+        let oversize_words = (0..num_words).map(|_| AtomicU64::new(0)).collect();
         Ok(Some(Self {
             header_path: header_data.to_path_buf(),
             seq_path: seq_data.to_path_buf(),
@@ -261,6 +274,8 @@ impl DirectFfindexCorpus {
             seq_dir,
             tax_mapping,
             visited_words,
+            oversize_words,
+            skipped_oversize: AtomicU64::new(skipped_oversize_spans),
         }))
     }
 
@@ -292,7 +307,7 @@ impl DirectFfindexCorpus {
         let word_idx = (mid.0 as usize) >> 6;
         let bit = 1u64 << (mid.0 & 63);
         if let Some(w) = self.visited_words.get(word_idx) {
-            w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            w.fetch_or(bit, Ordering::Relaxed);
         }
     }
 
@@ -302,7 +317,58 @@ impl DirectFfindexCorpus {
         let bit = 1u64 << (mid.0 & 63);
         self.visited_words
             .get(word_idx)
-            .is_some_and(|w| (w.load(std::sync::atomic::Ordering::Relaxed) & bit) != 0)
+            .is_some_and(|w| (w.load(Ordering::Relaxed) & bit) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn is_known_oversize(&self, mid: MemberSeqId) -> bool {
+        let word_idx = (mid.0 as usize) >> 6;
+        let bit = 1u64 << (mid.0 & 63);
+        self.oversize_words
+            .get(word_idx)
+            .is_some_and(|w| (w.load(Ordering::Relaxed) & bit) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn record_oversize_once(&self, mid: MemberSeqId) {
+        let word_idx = (mid.0 as usize) >> 6;
+        let bit = 1u64 << (mid.0 & 63);
+        if let Some(w) = self.oversize_words.get(word_idx) {
+            let prev = w.fetch_or(bit, Ordering::Relaxed);
+            if (prev & bit) == 0 {
+                self.skipped_oversize.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.skipped_oversize.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn inspect_and_record_oversize(&self, mid: MemberSeqId) {
+        if self.is_known_oversize(mid) {
+            return;
+        }
+        let Some(span) = self.seq_dir.get(mid) else {
+            return;
+        };
+        let Some(raw) = self.raw_seq_slice(span) else {
+            return;
+        };
+        if raw.len() <= MAX_QUARTET_SEQ_LEN {
+            return;
+        }
+        let canonical_len = raw
+            .iter()
+            .filter(|&&b| Residue::from_ascii(b).is_some())
+            .count();
+        if canonical_len > MAX_QUARTET_SEQ_LEN {
+            self.record_oversize_once(mid);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn skipped_oversize_count(&self) -> u64 {
+        self.skipped_oversize.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -335,13 +401,182 @@ struct QuartetColumnCountScratch {
     u32_counts: Vec<[u32; Residue::COUNT]>,
 }
 
+/// Reusable per-worker scratch buffers for header resolution and `/{s1}-{e1}` subsequence range composition.
+struct HeaderResolveScratch {
+    header_bytes: Vec<u8>,
+    fallback_acc: String,
+    ranged_acc: String,
+}
+
+impl Default for HeaderResolveScratch {
+    fn default() -> Self {
+        Self {
+            header_bytes: Vec::new(),
+            fallback_acc: String::new(),
+            ranged_acc: String::with_capacity(64),
+        }
+    }
+}
+
 #[derive(Default)]
 struct QuartetWorkerScratch {
     centroid_seq: Vec<Residue>,
     member_seq: Vec<Residue>,
-    header_bytes: Vec<u8>,
-    fallback_acc: String,
+    hdr: HeaderResolveScratch,
     col_counts: QuartetColumnCountScratch,
+}
+
+/// Outcome of mapping a 0-based inclusive `MMseqs2` member window `(t_start, t_end)` onto
+/// `1-based` inclusive [`AccessionRange`] provenance (`RM-123` `[HIGH-9]`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SubsliceRangeComposition {
+    /// Full-length homolog (`t_start == 0 && t_end + 1 == full_seq_len`); accession is unchanged.
+    FullLengthUnchanged,
+    /// Strict proper subsequence (`t_start > 0 || t_end + 1 < full_seq_len`) mapped to 1-based `range`.
+    ComposedProperSlice {
+        leading_ws_and_base_len: usize,
+        range: AccessionRange,
+    },
+    /// Contradictory pre-ranged header where `orig_s + t_end` overflows `u16::MAX`, or empty stem.
+    OverflowSkip,
+}
+
+#[inline]
+fn classify_subslice_range(
+    accession: &str,
+    t_start: u16,
+    t_end: u16,
+    full_seq_len: usize,
+) -> SubsliceRangeComposition {
+    if t_start == 0 && usize::from(t_end) + 1 == full_seq_len {
+        return SubsliceRangeComposition::FullLengthUnchanged;
+    }
+    let leading_ws_len = accession.len() - accession.trim_start().len();
+    let trimmed = accession.trim();
+    let (base_bytes, existing_range) = strip_canonical_accession_range_bytes(trimmed.as_bytes());
+    if base_bytes.is_empty() {
+        return SubsliceRangeComposition::OverflowSkip;
+    }
+    let (new_s1, new_e1) = if let Some(orig) = existing_range {
+        let (Some(s1), Some(e1)) = (
+            orig.start.checked_add(t_start),
+            orig.start.checked_add(t_end),
+        ) else {
+            return SubsliceRangeComposition::OverflowSkip;
+        };
+        (s1, e1)
+    } else {
+        // Caller verified `usize::from(t_end) < full_seq_len <= MAX_QUARTET_SEQ_LEN (65_535)`,
+        // so `t_start <= t_end <= 65_534` and `t_start + 1 ..= t_end + 1` fits strictly in `1..=65_535`.
+        (t_start + 1, t_end + 1)
+    };
+    SubsliceRangeComposition::ComposedProperSlice {
+        leading_ws_and_base_len: leading_ws_len + base_bytes.len(),
+        range: AccessionRange {
+            start: new_s1,
+            span: new_e1 - new_s1,
+        },
+    }
+}
+
+#[inline]
+fn write_u16_decimal_ascii(val: u16, out: &mut [u8]) -> usize {
+    if val == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    let mut digits = [0u8; 5];
+    let mut idx = digits.len();
+    let mut n = val;
+    while n > 0 {
+        idx -= 1;
+        digits[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let len = digits.len() - idx;
+    out[..len].copy_from_slice(&digits[idx..]);
+    len
+}
+
+#[inline]
+fn format_accession_range_suffix(range: AccessionRange, buf: &mut [u8; 16]) -> &str {
+    buf[0] = b'/';
+    let mut pos = 1 + write_u16_decimal_ascii(range.start, &mut buf[1..]);
+    buf[pos] = b'-';
+    pos += 1;
+    pos += write_u16_decimal_ascii(range.end(), &mut buf[pos..]);
+    core::str::from_utf8(&buf[..pos]).unwrap_or("")
+}
+
+#[inline]
+fn clamp_str_to_max_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[inline]
+fn apply_subslice_range_to_header_view<'hr>(
+    view: &mut BorrowedHeaderView<'hr>,
+    t_start: u16,
+    t_end: u16,
+    full_seq_len: usize,
+    ranged_acc: &'hr mut String,
+) -> bool {
+    let (leading_ws_and_base_len, new_range) =
+        match classify_subslice_range(view.accession, t_start, t_end, full_seq_len) {
+            SubsliceRangeComposition::FullLengthUnchanged => return true,
+            SubsliceRangeComposition::OverflowSkip => return false,
+            SubsliceRangeComposition::ComposedProperSlice {
+                leading_ws_and_base_len,
+                range,
+            } => (leading_ws_and_base_len, range),
+        };
+
+    let mut suffix_buf = [0u8; 16];
+    let suffix = format_accession_range_suffix(new_range, &mut suffix_buf);
+    let prefix_and_base = &view.accession[..leading_ws_and_base_len];
+    let max_base_bytes = usize::from(u16::MAX).saturating_sub(suffix.len());
+    let clamped_base = clamp_str_to_max_char_boundary(prefix_and_base, max_base_bytes);
+    let base_was_clamped = clamped_base.len() < prefix_and_base.len();
+
+    ranged_acc.clear();
+    ranged_acc.reserve(clamped_base.len() + suffix.len());
+    ranged_acc.push_str(clamped_base);
+    ranged_acc.push_str(suffix);
+    let new_acc = ranged_acc.as_str();
+    view.accession = new_acc;
+
+    if let Some(mut pre) = view.pre_meta {
+        if base_was_clamped {
+            let (recomputed, resolved_tax) = PreDecomposedMemberMeta::from_member_with_resolved_tax(
+                new_acc,
+                view.description,
+                view.tax_id,
+            );
+            view.tax_id = resolved_tax;
+            view.pre_meta = Some(recomputed);
+        } else {
+            pre.range = Some(new_range);
+            if let PreDecomposedDescMeta::Parsed {
+                tax_span,
+                rep_match: Some(_),
+            } = pre.desc
+            {
+                pre.desc = PreDecomposedDescMeta::Parsed {
+                    tax_span,
+                    rep_match: None,
+                };
+            }
+            view.pre_meta = Some(pre);
+        }
+    }
+    true
 }
 
 pub(crate) enum BatchRecordSource<'a> {
@@ -377,6 +612,16 @@ struct ResolvedMemberSliceRecord<'s, 'hr, 'c> {
 
 impl BatchRecordSource<'_> {
     #[inline]
+    fn note_skipped_cluster_members(&self, rows: &[CompactCigarRow]) {
+        if let Self::DirectFfindexMmap { corpus } = self {
+            for r in rows {
+                corpus.mark_visited(r.mid);
+                corpus.inspect_and_record_oversize(r.mid);
+            }
+        }
+    }
+
+    #[inline]
     fn peek_seq_len(&self, mid: MemberSeqId) -> Option<u16> {
         match self {
             Self::InMemory {
@@ -389,6 +634,9 @@ impl BatchRecordSource<'_> {
                 Some(sp.len.get())
             }
             Self::DirectFfindexMmap { corpus } => {
+                if corpus.is_known_oversize(mid) {
+                    return None;
+                }
                 let span = corpus.seq_dir.get(mid)?;
                 let slice = corpus.raw_seq_slice(span)?;
                 u16::try_from(slice.len()).ok()
@@ -404,13 +652,13 @@ impl BatchRecordSource<'_> {
     }
 
     #[inline]
-    fn resolve_seq_borrowed<'s, 'b>(
-        &'s self,
+    fn resolve_seq_borrowed<'src, 'seq>(
+        &'src self,
         mid: MemberSeqId,
-        seq_out: &'b mut Vec<Residue>,
-    ) -> anyhow::Result<Option<&'b [Residue]>>
+        seq_out: &'seq mut Vec<Residue>,
+    ) -> anyhow::Result<Option<&'seq [Residue]>>
     where
-        's: 'b,
+        'src: 'seq,
     {
         match self {
             Self::InMemory {
@@ -430,6 +678,10 @@ impl BatchRecordSource<'_> {
                 Ok(seq_arena.get(s..e))
             }
             Self::DirectFfindexMmap { corpus } => {
+                corpus.mark_visited(mid);
+                if corpus.is_known_oversize(mid) {
+                    return Ok(None);
+                }
                 let Some(span) = corpus.seq_dir.get(mid) else {
                     return Ok(None);
                 };
@@ -437,9 +689,14 @@ impl BatchRecordSource<'_> {
                     return Ok(None);
                 };
                 seq_out.clear();
-                seq_out.reserve(raw.len());
+                seq_out.reserve(raw.len().min(MAX_QUARTET_SEQ_LEN + 1));
                 seq_out.extend(raw.iter().filter_map(|&b| Residue::from_ascii(b)));
                 if seq_out.is_empty() {
+                    return Ok(None);
+                }
+                if seq_out.len() > MAX_QUARTET_SEQ_LEN {
+                    seq_out.clear();
+                    corpus.record_oversize_once(mid);
                     return Ok(None);
                 }
                 Ok(Some(seq_out.as_slice()))
@@ -455,15 +712,15 @@ impl BatchRecordSource<'_> {
     }
 
     #[inline]
-    fn resolve_seq_and_header_borrowed<'s, 'hr>(
-        &'s self,
+    fn resolve_seq_and_header_borrowed<'src, 'seq, 'hr>(
+        &'src self,
         mid: MemberSeqId,
-        seq_out: &'s mut Vec<Residue>,
+        seq_out: &'seq mut Vec<Residue>,
         hdr_scratch: &'hr mut Vec<u8>,
         fallback_acc: &'hr mut String,
-    ) -> anyhow::Result<Option<(&'s [Residue], BorrowedHeaderView<'hr>)>>
+    ) -> anyhow::Result<Option<(&'seq [Residue], BorrowedHeaderView<'hr>)>>
     where
-        's: 'hr,
+        'src: 'seq + 'hr,
     {
         match self {
             Self::InMemory {
@@ -569,15 +826,14 @@ impl BatchRecordSource<'_> {
     }
 
     #[inline]
-    fn resolve_centroid_and_biophys_borrowed<'s, 'hr>(
-        &'s self,
+    fn resolve_centroid_and_biophys_borrowed<'src, 'seq, 'hr>(
+        &'src self,
         cid: MemberSeqId,
-        seq_out: &'s mut Vec<Residue>,
-        hdr_scratch: &'hr mut Vec<u8>,
-        fallback_acc: &'hr mut String,
-    ) -> anyhow::Result<Option<ResolvedCentroidRecord<'s, 'hr>>>
+        seq_out: &'seq mut Vec<Residue>,
+        hdr: &'hr mut HeaderResolveScratch,
+    ) -> anyhow::Result<Option<ResolvedCentroidRecord<'seq, 'hr>>>
     where
-        's: 'hr,
+        'src: 'seq + 'hr,
     {
         if let Self::BucketArena {
             arena,
@@ -592,8 +848,8 @@ impl BatchRecordSource<'_> {
                 decoded.orig_mid,
                 decoded.header,
                 orphan_headers,
-                hdr_scratch,
-                fallback_acc,
+                &mut hdr.header_bytes,
+                &mut hdr.fallback_acc,
             )?;
             return Ok(Some(ResolvedCentroidRecord {
                 seq: seq_out.as_slice(),
@@ -602,7 +858,12 @@ impl BatchRecordSource<'_> {
             }));
         }
         Ok(self
-            .resolve_seq_and_header_borrowed(cid, seq_out, hdr_scratch, fallback_acc)?
+            .resolve_seq_and_header_borrowed(
+                cid,
+                seq_out,
+                &mut hdr.header_bytes,
+                &mut hdr.fallback_acc,
+            )?
             .map(|(seq, view)| ResolvedCentroidRecord {
                 seq,
                 view,
@@ -611,17 +872,16 @@ impl BatchRecordSource<'_> {
     }
 
     #[inline]
-    fn resolve_member_slice_and_biophys_borrowed<'s, 'hr, 'c>(
-        &'s self,
+    fn resolve_member_slice_and_biophys_borrowed<'src, 'seq, 'hr, 'c>(
+        &'src self,
         cid: MemberSeqId,
         row: &CompactCigarRow,
         cigar_arena: &'c [u8],
-        seq_out: &'s mut Vec<Residue>,
-        hdr_scratch: &'hr mut Vec<u8>,
-        fallback_acc: &'hr mut String,
-    ) -> anyhow::Result<Option<ResolvedMemberSliceRecord<'s, 'hr, 'c>>>
+        seq_out: &'seq mut Vec<Residue>,
+        hdr: &'hr mut HeaderResolveScratch,
+    ) -> anyhow::Result<Option<ResolvedMemberSliceRecord<'seq, 'hr, 'c>>>
     where
-        's: 'hr,
+        'src: 'seq + 'hr,
     {
         if row.mid == cid {
             return Ok(None);
@@ -629,6 +889,8 @@ impl BatchRecordSource<'_> {
         let c_off = row.cigar_offset as usize;
         let c_end = c_off + usize::from(row.cigar_len.get());
         let cigar_bytes = &cigar_arena[c_off..c_end];
+        let t_s = usize::from(row.t_start);
+        let t_e = usize::from(row.t_end);
         if let Self::BucketArena {
             arena,
             orphan_headers,
@@ -637,22 +899,30 @@ impl BatchRecordSource<'_> {
             let Some(raw) = arena.get_raw_record(row.mid) else {
                 return Ok(None);
             };
-            let t_s = usize::from(row.t_start);
-            let t_e = usize::from(row.t_end);
             let Some((window_slice, decoded)) =
                 decode_unified_spool_record_window(raw, t_s, t_e, seq_out)?
             else {
                 return Ok(None);
             };
-            let view = Self::resolve_bucket_header_view(
+            let full_seq_len = usize::from(decoded.seq_len);
+            let mut view = Self::resolve_bucket_header_view(
                 decoded.orig_mid,
                 decoded.header,
                 orphan_headers,
-                hdr_scratch,
-                fallback_acc,
+                &mut hdr.header_bytes,
+                &mut hdr.fallback_acc,
             )?;
-            let precomputed_biophys = (t_s == 0 && t_e + 1 == usize::from(decoded.seq_len))
-                .then_some(decoded.full_biophys);
+            if !apply_subslice_range_to_header_view(
+                &mut view,
+                row.t_start,
+                row.t_end,
+                full_seq_len,
+                &mut hdr.ranged_acc,
+            ) {
+                return Ok(None);
+            }
+            let precomputed_biophys =
+                (t_s == 0 && t_e + 1 == full_seq_len).then_some(decoded.full_biophys);
             return Ok(Some(ResolvedMemberSliceRecord {
                 seq_slice: window_slice,
                 cigar_bytes,
@@ -660,14 +930,26 @@ impl BatchRecordSource<'_> {
                 precomputed_biophys,
             }));
         }
-        let Some((m_seq, m_view)) =
-            self.resolve_seq_and_header_borrowed(row.mid, seq_out, hdr_scratch, fallback_acc)?
+        let Some((m_seq, mut m_view)) = self.resolve_seq_and_header_borrowed(
+            row.mid,
+            seq_out,
+            &mut hdr.header_bytes,
+            &mut hdr.fallback_acc,
+        )?
         else {
             return Ok(None);
         };
-        let t_s = usize::from(row.t_start);
-        let t_e = usize::from(row.t_end);
-        if t_e >= m_seq.len() || t_s > t_e {
+        let full_seq_len = m_seq.len();
+        if t_e >= full_seq_len || t_s > t_e {
+            return Ok(None);
+        }
+        if !apply_subslice_range_to_header_view(
+            &mut m_view,
+            row.t_start,
+            row.t_end,
+            full_seq_len,
+            &mut hdr.ranged_acc,
+        ) {
             return Ok(None);
         }
         Ok(Some(ResolvedMemberSliceRecord {
@@ -679,24 +961,32 @@ impl BatchRecordSource<'_> {
     }
 
     #[inline]
-    fn resolve_direct_ffindex_seq_and_header<'s, 'hr>(
-        corpus: &'s DirectFfindexCorpus,
+    fn resolve_direct_ffindex_seq_and_header<'src, 'seq, 'hr>(
+        corpus: &'src DirectFfindexCorpus,
         mid: MemberSeqId,
-        seq_out: &'s mut Vec<Residue>,
+        seq_out: &'seq mut Vec<Residue>,
         fallback_acc: &'hr mut String,
-    ) -> Option<(&'s [Residue], BorrowedHeaderView<'hr>)>
+    ) -> Option<(&'seq [Residue], BorrowedHeaderView<'hr>)>
     where
-        's: 'hr,
+        'src: 'seq + 'hr,
     {
+        corpus.mark_visited(mid);
+        if corpus.is_known_oversize(mid) {
+            return None;
+        }
         let seq_span = corpus.seq_dir.get(mid)?;
         let raw_seq = corpus.raw_seq_slice(seq_span)?;
         seq_out.clear();
-        seq_out.reserve(raw_seq.len());
+        seq_out.reserve(raw_seq.len().min(MAX_QUARTET_SEQ_LEN + 1));
         seq_out.extend(raw_seq.iter().filter_map(|&b| Residue::from_ascii(b)));
         if seq_out.is_empty() {
             return None;
         }
-        corpus.mark_visited(mid);
+        if seq_out.len() > MAX_QUARTET_SEQ_LEN {
+            seq_out.clear();
+            corpus.record_oversize_once(mid);
+            return None;
+        }
         let mapped_tax = corpus
             .tax_mapping
             .as_ref()
@@ -1024,10 +1314,10 @@ fn build_cluster_from_cigar_slice(
     let Some(c_resolved) = source.resolve_centroid_and_biophys_borrowed(
         cid,
         &mut scratch.centroid_seq,
-        &mut scratch.header_bytes,
-        &mut scratch.fallback_acc,
+        &mut scratch.hdr,
     )?
     else {
+        source.note_skipped_cluster_members(rows);
         return Ok(None);
     };
     let c_acc = c_resolved.view.accession.to_owned();
@@ -1070,8 +1360,7 @@ fn build_cluster_from_cigar_slice(
             row,
             cigar_arena,
             &mut scratch.member_seq,
-            &mut scratch.header_bytes,
-            &mut scratch.fallback_acc,
+            &mut scratch.hdr,
         )?
         else {
             continue;
@@ -1325,8 +1614,7 @@ impl ClusterDeltaAccumulator {
 struct FusedCigarWorkerScratch {
     centroid_seq: Vec<Residue>,
     member_seq: Vec<Residue>,
-    header_bytes: Vec<u8>,
-    fallback_acc: String,
+    hdr: HeaderResolveScratch,
     acc: ClusterDeltaAccumulator,
 }
 
@@ -1367,6 +1655,7 @@ fn calibrate_single_cigar_cluster(
         return Ok(());
     }
     let Some(c_seq) = source.resolve_seq_borrowed(cid, &mut scratch.centroid_seq)? else {
+        source.note_skipped_cluster_members(rows);
         return Ok(());
     };
     let Some(centroid_len_u16) = u16::try_from(c_seq.len()).ok() else {
@@ -1385,8 +1674,7 @@ fn calibrate_single_cigar_cluster(
             row,
             &batch.cigar_arena,
             &mut scratch.member_seq,
-            &mut scratch.header_bytes,
-            &mut scratch.fallback_acc,
+            &mut scratch.hdr,
         )?
         else {
             continue;
@@ -1572,10 +1860,10 @@ fn encode_cluster_from_cigar_slice_directly(
     let Some(c_resolved) = source.resolve_centroid_and_biophys_borrowed(
         cid,
         &mut scratch.centroid_seq,
-        &mut scratch.header_bytes,
-        &mut scratch.fallback_acc,
+        &mut scratch.hdr,
     )?
     else {
+        source.note_skipped_cluster_members(rows);
         return Ok(None);
     };
     let centroid_seq = c_resolved.seq;
@@ -1605,8 +1893,7 @@ fn encode_cluster_from_cigar_slice_directly(
             row,
             cigar_arena,
             &mut scratch.member_seq,
-            &mut scratch.header_bytes,
-            &mut scratch.fallback_acc,
+            &mut scratch.hdr,
         )?
         else {
             continue;
@@ -1736,6 +2023,14 @@ impl AlnClusterStream {
         &mut self,
         batch: &mut CigarClusterBatch,
     ) -> anyhow::Result<bool> {
+        self.read_next_batch_visiting(batch, None)
+    }
+
+    pub(crate) fn read_next_batch_visiting(
+        &mut self,
+        batch: &mut CigarClusterBatch,
+        visited_corpus: Option<&DirectFfindexCorpus>,
+    ) -> anyhow::Result<bool> {
         match self {
             Self::Tsv {
                 reader,
@@ -1743,7 +2038,7 @@ impl AlnClusterStream {
                 cur_cid,
                 pending_first_row,
             } => read_next_cigar_batch(reader, raw_line, cur_cid, pending_first_row, batch),
-            Self::Ffindex(ff) => read_next_ffindex_cigar_batch(ff, batch),
+            Self::Ffindex(ff) => read_next_ffindex_cigar_batch(ff, batch, visited_corpus),
         }
     }
 }
@@ -1778,6 +2073,21 @@ fn parse_tab_cigar_row(trimmed: &[u8]) -> Option<ParsedTabCigarRow<'_>> {
     let mut rem_cols = trimmed;
     let cid_s = next_tab_field(&mut rem_cols)?;
     let mid_s = next_tab_field(&mut rem_cols)?;
+    if rem_cols.is_empty() {
+        return None;
+    }
+    let cid = MemberSeqId(parse_ascii_u32(cid_s)?);
+    let mid = MemberSeqId(parse_ascii_u32(mid_s)?);
+    if cid == mid {
+        return Some(ParsedTabCigarRow {
+            cid,
+            mid,
+            q_start: 0,
+            t_start: 0,
+            t_end: 0,
+            cigar_raw: b"",
+        });
+    }
     let _score = next_tab_field(&mut rem_cols);
     let _seq_id = next_tab_field(&mut rem_cols);
     let _eval = next_tab_field(&mut rem_cols);
@@ -1789,8 +2099,8 @@ fn parse_tab_cigar_row(trimmed: &[u8]) -> Option<ParsedTabCigarRow<'_>> {
     let _tl_s = next_tab_field(&mut rem_cols);
     let cigar_raw = next_tab_field(&mut rem_cols)?;
     Some(ParsedTabCigarRow {
-        cid: MemberSeqId(parse_ascii_u32(cid_s)?),
-        mid: MemberSeqId(parse_ascii_u32(mid_s)?),
+        cid,
+        mid,
         q_start: parse_ascii_u16(qs_s)?,
         t_start: parse_ascii_u16(ts_s)?,
         t_end: parse_ascii_u16(te_s)?,
@@ -1801,6 +2111,7 @@ fn parse_tab_cigar_row(trimmed: &[u8]) -> Option<ParsedTabCigarRow<'_>> {
 fn read_next_ffindex_cigar_batch(
     ff: &mut FfindexRecordStream,
     batch: &mut CigarClusterBatch,
+    visited_corpus: Option<&DirectFfindexCorpus>,
 ) -> anyhow::Result<bool> {
     while let Some((_profile_id, payload)) = ff.next_record()? {
         let mut cluster_cid: Option<MemberSeqId> = None;
@@ -1823,6 +2134,23 @@ fn read_next_ffindex_cigar_batch(
                 .split(u8::is_ascii_whitespace)
                 .filter(|s| !s.is_empty());
             let Some(mid_s) = cols.next() else { continue };
+            let Some(mid_u32) = parse_ascii_u32(mid_s) else {
+                if cluster_cid.is_none() {
+                    break;
+                }
+                continue;
+            };
+            let mid = MemberSeqId(mid_u32);
+            if let Some(corpus) = visited_corpus {
+                corpus.mark_visited(mid);
+            }
+            let Some(cid) = cluster_cid else {
+                cluster_cid = Some(mid);
+                continue;
+            };
+            if mid == cid {
+                continue;
+            }
             let _score = cols.next();
             let _seq_id = cols.next();
             let _eval = cols.next();
@@ -1835,38 +2163,35 @@ fn read_next_ffindex_cigar_batch(
             let Some(cigar_raw) = cols.next() else {
                 continue;
             };
-
-            let (Some(mid_u32), Some(q_start), Some(t_start), Some(t_end)) = (
-                parse_ascii_u32(mid_s),
+            let (Some(q_start), Some(t_start), Some(t_end)) = (
                 parse_ascii_u16(qs_s),
                 parse_ascii_u16(ts_s),
                 parse_ascii_u16(te_s),
             ) else {
+                if let Some(corpus) = visited_corpus {
+                    corpus.inspect_and_record_oversize(mid);
+                }
                 continue;
             };
-            let mid = MemberSeqId(mid_u32);
-            let cid = *cluster_cid.get_or_insert(mid);
-            if mid != cid {
-                let cigar_bytes = trim_ascii_slice(cigar_raw);
-                let Some(cigar_len) = u16::try_from(cigar_bytes.len())
-                    .ok()
-                    .and_then(NonZeroU16::new)
-                else {
-                    continue;
-                };
-                let cigar_offset = u32::try_from(batch.cigar_arena.len())
-                    .map_err(|_| anyhow::anyhow!("CIGAR batch arena offset overflows u32"))?;
-                batch.cigar_arena.extend_from_slice(cigar_bytes);
-                batch.rows.push(CompactCigarRow {
-                    mid,
-                    cigar_offset,
-                    q_start,
-                    t_start,
-                    t_end,
-                    cigar_len,
-                    _pad: 0,
-                });
-            }
+            let cigar_bytes = trim_ascii_slice(cigar_raw);
+            let Some(cigar_len) = u16::try_from(cigar_bytes.len())
+                .ok()
+                .and_then(NonZeroU16::new)
+            else {
+                continue;
+            };
+            let cigar_offset = u32::try_from(batch.cigar_arena.len())
+                .map_err(|_| anyhow::anyhow!("CIGAR batch arena offset overflows u32"))?;
+            batch.cigar_arena.extend_from_slice(cigar_bytes);
+            batch.rows.push(CompactCigarRow {
+                mid,
+                cigar_offset,
+                q_start,
+                t_start,
+                t_end,
+                cigar_len,
+                _pad: 0,
+            });
         }
         if let Some(cid) = cluster_cid {
             batch.finish_cluster(cid);

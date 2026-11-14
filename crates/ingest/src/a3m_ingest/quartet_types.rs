@@ -15,6 +15,36 @@ use std::fs::File;
 use std::io::{BufRead, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Maximum canonical IUPAC residue length (`65,535` = `u16::MAX`) representable in a `.pvault`
+/// (`PVAULT30`) `RawSeqEntry`, `CompactDeltaOp`, and 1-based [`AccessionRange`](pvault_storage::metadata::accession::AccessionRange).
+///
+/// Raw quartet sequences with `0` or `> MAX_QUARTET_SEQ_LEN` canonical residues are deterministically
+/// skipped across `InMemoryQuartetCorpus`, `DirectFfindexCorpus`, and `UnifiedSpool` without aborting ingestion.
+pub const MAX_QUARTET_SEQ_LEN: usize = u16::MAX as usize;
+
+static LAST_QUARTET_OVERSIZE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the number of oversize (`> 65,535` canonical residues) quartet sequences skipped
+/// by the most recently completed quartet ingestion run in this process.
+#[inline]
+#[must_use]
+pub fn last_quartet_oversize_skipped_count() -> u64 {
+    LAST_QUARTET_OVERSIZE_SKIPPED.load(Ordering::Acquire)
+}
+
+/// Records the completed quartet run's skipped-oversize sequence count and emits a single
+/// summary diagnostic line to `stderr` when `skipped_oversize > 0`.
+#[inline]
+pub(crate) fn record_quartet_oversize_skipped_summary(skipped_oversize: u64) {
+    LAST_QUARTET_OVERSIZE_SKIPPED.store(skipped_oversize, Ordering::Release);
+    if skipped_oversize > 0 {
+        eprintln!(
+            "[pvault-ingest] quartet ingest skipped {skipped_oversize} sequence(s) exceeding {MAX_QUARTET_SEQ_LEN} canonical residues"
+        );
+    }
+}
 
 /// Closed sum type distinguishing legacy `.tsv`/`.tsv.gz` quartets from prebuilt `MMseqs2`
 /// `exprofiledb` `ffindex` quartets (`2503` / `2601` / `2023+`, `INV-INGEST-EXPROFILE-ZERO-EXPAND`).
@@ -801,9 +831,9 @@ impl FfindexSpanDirectory {
         index_path: &Path,
         data_file_len: u64,
         max_dense_mem_id: u32,
-    ) -> anyhow::Result<Self> {
+    ) -> anyhow::Result<(Self, u64)> {
         let Some(idx_mmap) = map_readonly_optional(index_path)? else {
-            return Ok(Self::DenseByMemberRank(Vec::new()));
+            return Ok((Self::DenseByMemberRank(Vec::new()), 0));
         };
         let bytes = &idx_mmap[..];
         let est_records = peek_last_ffindex_record_id(bytes)
@@ -815,6 +845,7 @@ impl FfindexSpanDirectory {
         let mut dense: Option<Vec<Option<PackedFfindexSpan>>> =
             Some(Vec::with_capacity(est_records));
         let mut sparse_pairs: Vec<(u32, PackedFfindexSpan)> = Vec::new();
+        let mut skipped_oversize_spans = 0u64;
         let mut cursor = 0usize;
 
         while cursor < bytes.len() {
@@ -851,6 +882,13 @@ impl FfindexSpanDirectory {
                     index_path.display()
                 );
             }
+            if length == 0 {
+                continue;
+            }
+            if length > PackedFfindexSpan::LEN_MASK {
+                skipped_oversize_spans += 1;
+                continue;
+            }
             let Some(span) = PackedFfindexSpan::new(offset, length) else {
                 anyhow::bail!(
                     "Invalid ffindex span offset={offset} length={length} in {}",
@@ -883,7 +921,7 @@ impl FfindexSpanDirectory {
         }
 
         if let Some(d_vec) = dense {
-            Ok(Self::DenseByMemberRank(d_vec))
+            Ok((Self::DenseByMemberRank(d_vec), skipped_oversize_spans))
         } else {
             if !sparse_pairs.is_sorted_by_key(|&(mid, _)| mid) {
                 sparse_pairs.sort_unstable_by_key(|&(mid, _)| mid);
@@ -894,7 +932,7 @@ impl FfindexSpanDirectory {
                 mids.push(m);
                 spans.push(s);
             }
-            Ok(Self::SparseSorted { mids, spans })
+            Ok((Self::SparseSorted { mids, spans }, skipped_oversize_spans))
         }
     }
 
@@ -1327,13 +1365,13 @@ pub(crate) fn encode_unified_spool_payload(
     mid: u32,
     header: Option<(&[u8], &[u8], Option<TaxId>)>,
     residues: &[Residue],
-) -> anyhow::Result<bool> {
-    let seq_len = u16::try_from(residues.len()).map_err(|_| {
-        anyhow::anyhow!("Sequence {mid} length {} exceeds u16::MAX", residues.len())
-    })?;
-    if seq_len == 0 {
-        return Ok(false);
+) -> bool {
+    if residues.is_empty() || residues.len() > MAX_QUARTET_SEQ_LEN {
+        return false;
     }
+    let Ok(seq_len) = u16::try_from(residues.len()) else {
+        return false;
+    };
     let (acc_bytes, desc_bytes, maybe_tax_id) = header.unwrap_or((&[], &[], None));
     let raw_acc_len = u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX);
     let desc_len = u16::try_from(desc_bytes.len()).unwrap_or(u16::MAX);
@@ -1386,7 +1424,7 @@ pub(crate) fn encode_unified_spool_payload(
     record_scratch.extend_from_slice(&final_acc_bytes[..usize::from(acc_len)]);
     record_scratch.extend_from_slice(&desc_bytes[..usize::from(desc_len)]);
     record_scratch.extend_from_slice(packed_seq_scratch);
-    Ok(true)
+    true
 }
 
 /// Validated 75-byte prefix summary of a self-indexing `UnifiedSpoolRecord`.
