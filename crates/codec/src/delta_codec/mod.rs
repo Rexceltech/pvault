@@ -7,6 +7,8 @@
 //! - Unifies all 6 forward rANS delta decode projections through a single monomorphized
 //!   `#[inline(always)]` [`drive_rans_delta_visitor`] driver over [`DeltaOpVisitor`].
 
+#[cfg(test)]
+mod proptest_slicing;
 mod visitors;
 
 pub use visitors::{

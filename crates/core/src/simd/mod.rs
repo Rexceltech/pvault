@@ -226,4 +226,6 @@ pub use self::swar_pack::*;
 pub use self::teddy::*;
 
 #[cfg(test)]
+mod proptest_kernels;
+#[cfg(test)]
 mod tests;
