@@ -19,6 +19,8 @@ mod surface_and_rescue;
 mod variants;
 
 #[cfg(test)]
+mod proptest_metamorphic;
+#[cfg(test)]
 mod tests;
 
 pub use dto::{
