@@ -706,32 +706,19 @@ fn collect_planar_biophys_u8_hist(
     bounds: SortDomainBounds,
     k: usize,
 ) -> TopKHist256 {
-    let mut hist = TopKHist256::with_capacity(k);
-    push_planar_biophys_bitmap_into_hist(
-        soa,
-        bitmap,
-        col_id,
-        dir,
-        bounds.min_possible_bucket(dir),
-        &mut hist,
-    );
-    hist
-}
-
-pub(super) fn push_planar_biophys_bitmap_into_hist(
-    soa: &SoaBiophysView<'_>,
-    bitmap: &RoaringBitmap,
-    col_id: BiophysicsColumnId,
-    dir: SortDirection,
-    min_possible_bucket: u8,
-    hist: &mut TopKHist256,
-) {
     let col = soa.column(col_id);
+    let mut hist = TopKHist256::with_capacity(k);
+    let min_possible_bucket = bounds.min_possible_bucket(dir);
 
     match classify_bitmap_scan(bitmap, col.len()) {
         BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
-            let _ =
-                push_planar_biophys_slice(hist, &col[range], start_id, dir, min_possible_bucket);
+            let _ = push_planar_biophys_slice(
+                &mut hist,
+                &col[range],
+                start_id,
+                dir,
+                min_possible_bucket,
+            );
         }
         BitmapScanStrategy::ContiguousRuns => {
             let mut it = bitmap.iter();
@@ -739,8 +726,13 @@ pub(super) fn push_planar_biophys_bitmap_into_hist(
                 let Some((start_id, range)) = clamp_inclusive_run(range_inc, col.len()) else {
                     break;
                 };
-                if push_planar_biophys_slice(hist, &col[range], start_id, dir, min_possible_bucket)
-                {
+                if push_planar_biophys_slice(
+                    &mut hist,
+                    &col[range],
+                    start_id,
+                    dir,
+                    min_possible_bucket,
+                ) {
                     break;
                 }
             }
@@ -760,6 +752,25 @@ pub(super) fn push_planar_biophys_bitmap_into_hist(
             }
         }
     }
+    hist
+}
+
+pub(super) fn push_planar_biophys_bitmap_into_u64_selector(
+    soa: &SoaBiophysView<'_>,
+    bitmap: &RoaringBitmap,
+    col_id: BiophysicsColumnId,
+    dir: SortDirection,
+    selector: &mut TopKU64Selector,
+) {
+    let col = soa.column(col_id);
+    for raw_id in bitmap {
+        let Some(&val) = col.get(raw_id as usize) else {
+            break;
+        };
+        let bucket = dir.to_u8_bucket(val);
+        selector.push(u32::from(bucket), raw_id);
+    }
+    selector.tighten_threshold();
 }
 
 fn select_planar_biophys_u8(

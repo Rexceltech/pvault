@@ -632,11 +632,13 @@ impl<S: VaultStorage> VaultService<S> {
         ordered.sort_by_key(|&(min_b, key, _)| (min_b, key));
 
         let num_seqs = reader.metadata().num_seqs();
-        let mut hist = pvault_core::sort::TopKHist256::with_capacity(k);
+        let mut selector = pvault_core::sort::TopKU64Selector::with_capacity(k);
         let mut seen = RoaringBitmap::new();
 
         for (branch_min_bucket, _, branch) in ordered {
-            if hist.is_full() && branch_min_bucket > hist.cutoff_bucket() {
+            if selector.threshold() < u64::MAX
+                && u32::from(branch_min_bucket) > selector.threshold_primary_u32()
+            {
                 break;
             }
             let mut branch_bm = self.eval_expr_with_candidates(branch, candidates)?;
@@ -646,19 +648,18 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             seen |= &branch_bm;
-            sort::push_planar_biophys_bitmap_into_hist(
+            sort::push_planar_biophys_bitmap_into_u64_selector(
                 &soa,
                 &branch_bm,
                 col_id,
                 dir,
-                branch_min_bucket,
-                &mut hist,
+                &mut selector,
             );
         }
 
         let offset_usize = usize::try_from(page.offset).unwrap_or(0);
         let take_count = usize::from(page.limit);
-        Ok(hist.into_page(offset_usize, take_count))
+        Ok(selector.into_page(offset_usize, take_count))
     }
 
     /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`,

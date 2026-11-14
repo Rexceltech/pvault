@@ -1502,5 +1502,22 @@ fn test_explain_tiny_probe_and_or_topk_exactness() -> anyhow::Result<()> {
     let full_ids = service.select_sorted_page_raw_ids_with_expr(&union_bm, page, Some(&or_expr))?;
     assert_eq!(pushed_ids, full_ids);
 
+    // 4. Out-of-order OR tie-breaking: Branch 1 (cheaper/tighter or earlier) matches raw_id=2,
+    // Branch 2 matches raw_id=0 with identical GRAVY bucket -> raw_id=0 must still win SeqIdAsc tie-break!
+    let tie_expr =
+        FilterExpr::parse("(seq_id = 2 AND gravy >= -5.0) OR (seq_id = 0 AND gravy >= -5.0)")?;
+    for lim in [1u16, 2] {
+        let tie_page =
+            FilterPageRequest::new_interactive(0, Some(lim)).with_sort(FilterSortOrder::GravyAsc);
+        let pushed_tie = service.select_sorted_page_raw_ids_for_expr(&tie_expr, None, tie_page)?;
+        let union_tie = service.evaluate_filter_expr(&tie_expr)?;
+        let full_tie =
+            service.select_sorted_page_raw_ids_with_expr(&union_tie, tie_page, Some(&tie_expr))?;
+        assert_eq!(
+            pushed_tie, full_tie,
+            "OR tie-break parity failed for limit={lim}"
+        );
+    }
+
     Ok(())
 }
