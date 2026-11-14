@@ -40,11 +40,11 @@ pub use catalog::{
 };
 pub use colabfold::{ColabFoldArchiveBundle, ColabFoldSynthesisOptions};
 pub use discovery::{
-    CrossVaultDedupSet, FederatedClusterFilterPageRequest, federated_export_filtered_fasta,
-    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
-    federated_lookup, federated_materialize_filtered_seq_page,
-    federated_resolve_domain_architecture, federated_search_3di_by_query_str,
-    federated_search_homologs, federated_search_prosite,
+    CrossVaultDedupSet, FederatedClusterFilterPageRequest, federated_explain_filter_metadata,
+    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
+    federated_filter_metadata_with_summary, federated_lookup,
+    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
+    federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
 };
 pub use dto::{
     ChemicalDegradationSiteDto, CleavageMatureProfileDto, ClusterInspectionDto,

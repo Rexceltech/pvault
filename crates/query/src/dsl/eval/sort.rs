@@ -51,7 +51,7 @@ pub(super) struct SortPageSlice {
 /// Canonical sort direction for 1D and cluster top-$K$ selection kernels.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SortDirection {
+pub(crate) enum SortDirection {
     Asc = 0,
     Desc = 1,
 }
@@ -142,9 +142,9 @@ impl TopologyField {
 /// Tightest provable raw `u8` domain bounds `[min_raw_u8, max_raw_u8]` for a `1 B/seq`
 /// [`BiophysicsColumnId`] over a filtered candidate bitmap (`INV-SORT-DOMAIN-SATURATION`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) struct SortDomainBounds {
-    pub(super) min_raw_u8: u8,
-    pub(super) max_raw_u8: u8,
+pub(crate) struct SortDomainBounds {
+    pub(crate) min_raw_u8: u8,
+    pub(crate) max_raw_u8: u8,
 }
 
 impl SortDomainBounds {
@@ -152,7 +152,7 @@ impl SortDomainBounds {
     /// conjunctive [`FieldPredicate::Biophysics1d`] predicates on `col_id` in `expr`.
     #[inline]
     #[must_use]
-    pub(super) fn for_expr(expr: Option<&FilterExpr>, col_id: BiophysicsColumnId) -> Self {
+    pub(crate) fn for_expr(expr: Option<&FilterExpr>, col_id: BiophysicsColumnId) -> Self {
         let (dom_lo, dom_hi) = col_id.physical_raw_u8_domain();
         let mut bounds = Self {
             min_raw_u8: dom_lo,
@@ -218,7 +218,7 @@ impl SortDomainBounds {
 }
 
 #[inline]
-const fn biophys_column_for_sort(
+pub(crate) const fn biophys_column_for_sort(
     sort: FilterSortOrder,
 ) -> Option<(BiophysicsColumnId, SortDirection)> {
     match sort {
@@ -706,19 +706,32 @@ fn collect_planar_biophys_u8_hist(
     bounds: SortDomainBounds,
     k: usize,
 ) -> TopKHist256 {
-    let col = soa.column(col_id);
     let mut hist = TopKHist256::with_capacity(k);
-    let min_possible_bucket = bounds.min_possible_bucket(dir);
+    push_planar_biophys_bitmap_into_hist(
+        soa,
+        bitmap,
+        col_id,
+        dir,
+        bounds.min_possible_bucket(dir),
+        &mut hist,
+    );
+    hist
+}
+
+pub(super) fn push_planar_biophys_bitmap_into_hist(
+    soa: &SoaBiophysView<'_>,
+    bitmap: &RoaringBitmap,
+    col_id: BiophysicsColumnId,
+    dir: SortDirection,
+    min_possible_bucket: u8,
+    hist: &mut TopKHist256,
+) {
+    let col = soa.column(col_id);
 
     match classify_bitmap_scan(bitmap, col.len()) {
         BitmapScanStrategy::SingleContiguousRange { start_id, range } => {
-            let _ = push_planar_biophys_slice(
-                &mut hist,
-                &col[range],
-                start_id,
-                dir,
-                min_possible_bucket,
-            );
+            let _ =
+                push_planar_biophys_slice(hist, &col[range], start_id, dir, min_possible_bucket);
         }
         BitmapScanStrategy::ContiguousRuns => {
             let mut it = bitmap.iter();
@@ -726,13 +739,8 @@ fn collect_planar_biophys_u8_hist(
                 let Some((start_id, range)) = clamp_inclusive_run(range_inc, col.len()) else {
                     break;
                 };
-                if push_planar_biophys_slice(
-                    &mut hist,
-                    &col[range],
-                    start_id,
-                    dir,
-                    min_possible_bucket,
-                ) {
+                if push_planar_biophys_slice(hist, &col[range], start_id, dir, min_possible_bucket)
+                {
                     break;
                 }
             }
@@ -752,7 +760,6 @@ fn collect_planar_biophys_u8_hist(
             }
         }
     }
-    hist
 }
 
 fn select_planar_biophys_u8(

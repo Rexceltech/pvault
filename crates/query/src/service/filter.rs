@@ -47,6 +47,18 @@ impl<S: VaultStorage> VaultService<S> {
         )
     }
 
+    /// Returns the read-only `EXPLAIN` query plan for `spec` without scanning vault arenas
+    /// (`INV-EXPLAIN-ZERO-SCAN`).
+    #[must_use]
+    pub fn explain_filter_metadata(
+        &self,
+        spec: &MetadataFilterSpec,
+        vault_label: Option<&str>,
+        raw_where: Option<&str>,
+    ) -> crate::dsl::QueryExplainPlanDto {
+        crate::dsl::build_explain_plan(self, vault_label, spec, raw_where)
+    }
+
     /// Projects a pre-evaluated `RoaringBitmap` of matched `SeqId`s into a paginated slice of
     /// [`FilteredClusterRecordDto`] entries (`INV-WHERE-CLUSTER-PROJECTION-2`).
     ///

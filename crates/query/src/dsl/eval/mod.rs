@@ -12,13 +12,13 @@
 pub(crate) mod fused;
 mod p3d_bridge;
 mod predicates;
-mod sort;
+pub(crate) mod sort;
 
 use bytes::Bytes;
 use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto, inferred_len_bounds_for_mw};
 use pvault_core::types::{
-    ClusterId, LengthBucket, Residue, SeqId, SeqLenInterval, TOPOLOGY_CC_SENTINEL,
-    TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL, TaxId,
+    BiophysicsColumnId, ClusterId, LengthBucket, Residue, SeqId, SeqLenInterval,
+    TOPOLOGY_CC_SENTINEL, TOPOLOGY_IDR_SENTINEL, TOPOLOGY_TM_SENTINEL, TaxId,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -515,8 +515,9 @@ impl<S: VaultStorage> VaultService<S> {
         if children.len() == 1 {
             return self.eval_expr_with_candidates(&children[0], candidates);
         }
+        let stats = self.reader().column_stats();
         let mut sorted: Vec<&FilterExpr> = children.iter().collect();
-        sorted.sort_by_key(|c| (c.max_cost_tier(), c.contains_prosite_motif()));
+        sorted.sort_by_key(|c| or_branch_sort_key(c, stats));
         let mut union_bm = RoaringBitmap::new();
         let mut remaining: Option<RoaringBitmap> = None;
 
@@ -567,6 +568,97 @@ impl<S: VaultStorage> VaultService<S> {
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u32>> {
         self.select_sorted_page_raw_ids_with_expr(bitmap, page, None)
+    }
+
+    /// Evaluates `expr` and selects `[offset .. offset + limit)` sorted raw `u32` sequence IDs,
+    /// pushing `ORDER BY` + `LIMIT` across `OR` branches when sorting by a biophysical column
+    /// (`INV-OR-TOPK-EXACTNESS`).
+    pub fn select_sorted_page_raw_ids_for_expr(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<u32>> {
+        let opt = optimize_filter_expr(expr).expr;
+        if page.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let window = page.offset.saturating_add(u64::from(page.limit));
+        if let FilterExpr::Or(branches) = &opt
+            && page.effective_sort_chain().len() <= 1
+            && window <= MAX_SORT_WINDOW
+            && let Some((col_id, dir)) = sort::biophys_column_for_sort(page.sort)
+        {
+            return self.select_sorted_page_raw_ids_for_or(branches, candidates, page, col_id, dir);
+        }
+        let bm = self.eval_expr_with_candidates(&opt, candidates)?;
+        self.select_sorted_page_raw_ids_with_expr(&bm, page, Some(&opt))
+    }
+
+    fn select_sorted_page_raw_ids_for_or(
+        &self,
+        branches: &[FilterExpr],
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+        col_id: BiophysicsColumnId,
+        dir: sort::SortDirection,
+    ) -> anyhow::Result<Vec<u32>> {
+        let reader = self.reader();
+        let view = reader.index_view();
+        let Some(soa) = view.soa_biophys() else {
+            let mut union_bm = RoaringBitmap::new();
+            let num_seqs = reader.metadata().num_seqs();
+            for b in branches {
+                let bm = self.eval_expr_with_candidates(b, candidates)?;
+                union_bm |= bm;
+            }
+            Self::clamp_bitmap_to_vault(&mut union_bm, num_seqs);
+            return self.select_sorted_page_raw_ids_with_expr(&union_bm, page, None);
+        };
+
+        let k = usize::try_from(page.offset.saturating_add(u64::from(page.limit))).unwrap_or(0);
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let stats = reader.column_stats();
+        let mut ordered: Vec<(u8, (super::ast::EvalCostTier, bool, u16), &FilterExpr)> = branches
+            .iter()
+            .map(|b| {
+                let min_b =
+                    sort::SortDomainBounds::for_expr(Some(b), col_id).min_possible_bucket(dir);
+                (min_b, or_branch_sort_key(b, stats), b)
+            })
+            .collect();
+        ordered.sort_by_key(|&(min_b, key, _)| (min_b, key));
+
+        let num_seqs = reader.metadata().num_seqs();
+        let mut hist = pvault_core::sort::TopKHist256::with_capacity(k);
+        let mut seen = RoaringBitmap::new();
+
+        for (branch_min_bucket, _, branch) in ordered {
+            if hist.is_full() && branch_min_bucket > hist.cutoff_bucket() {
+                break;
+            }
+            let mut branch_bm = self.eval_expr_with_candidates(branch, candidates)?;
+            Self::clamp_bitmap_to_vault(&mut branch_bm, num_seqs);
+            branch_bm -= &seen;
+            if branch_bm.is_empty() {
+                continue;
+            }
+            seen |= &branch_bm;
+            sort::push_planar_biophys_bitmap_into_hist(
+                &soa,
+                &branch_bm,
+                col_id,
+                dir,
+                branch_min_bucket,
+                &mut hist,
+            );
+        }
+
+        let offset_usize = usize::try_from(page.offset).unwrap_or(0);
+        let take_count = usize::from(page.limit);
+        Ok(hist.into_page(offset_usize, take_count))
     }
 
     /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`,
@@ -1432,6 +1524,55 @@ impl Drop for TlsPageSeqScratchGuard {
 fn with_tls_page_seq_scratch<R>(f: impl FnOnce(&mut Vec<Residue>) -> R) -> R {
     let mut guard = TlsPageSeqScratchGuard::acquire();
     f(guard.get_mut())
+}
+
+pub(crate) fn or_branch_sort_key(
+    expr: &FilterExpr,
+    stats: &pvault_core::column_stats::VaultColumnStats,
+) -> (super::ast::EvalCostTier, bool, u16) {
+    (
+        expr.max_cost_tier(),
+        expr.contains_prosite_motif(),
+        est_branch_selectivity_permille(expr, stats),
+    )
+}
+
+fn est_branch_selectivity_permille(
+    expr: &FilterExpr,
+    stats: &pvault_core::column_stats::VaultColumnStats,
+) -> u16 {
+    match expr {
+        FilterExpr::Empty => 0,
+        FilterExpr::All => 1000,
+        FilterExpr::Pred(pred) => match pred {
+            FieldPredicate::SeqId(NumericPredicate::Compare { op: CompOp::Eq, .. })
+            | FieldPredicate::Accession(super::ast::StringMatchPredicate::Exact { .. }) => 1,
+            FieldPredicate::ClusterId(NumericPredicate::Compare { op: CompOp::Eq, .. })
+            | FieldPredicate::FamilyId(NumericPredicate::Compare { op: CompOp::Eq, .. })
+            | FieldPredicate::TaxId(NumericPredicate::Compare { op: CompOp::Eq, .. }) => 10,
+            FieldPredicate::SeqLen(np) => {
+                if let super::ast::DiscreteBounds::Interval { min, max } =
+                    np.exact_discrete_bounds(0, u16::MAX)
+                    && let Some(iv) = SeqLenInterval::try_new(min, max)
+                {
+                    return stats.estimate_seq_len_survival_permille(iv);
+                }
+                500
+            }
+            FieldPredicate::Biophysics1d { metric, pred } => pred
+                .compile_biophys_predicate(*metric)
+                .est_survival_permille(Some(stats)),
+            _ => 500,
+        },
+        FilterExpr::And(children) => {
+            let mut min_pm = 1000u16;
+            for c in children {
+                min_pm = min_pm.min(est_branch_selectivity_permille(c, stats));
+            }
+            min_pm
+        }
+        _ => 500,
+    }
 }
 
 #[cfg(test)]

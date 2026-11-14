@@ -10,10 +10,11 @@ use super::{
     FederatedDedupMode, FilterPageRequest, FilteredClusterRecordDto, FilteredSeqRecordDto,
     HomologSearchDto, MetadataFilterSpec, MetadataFilterSummaryDto, P3dStructuralSearchHitDto,
     PrositeScanMode, PrositeSearchDto, SequenceLookupRecordDto, VaultService,
-    federated_export_filtered_fasta, federated_filter_clusters_with_summary,
-    federated_filter_metadata_with_summary, federated_lookup,
-    federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
-    federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
+    federated_explain_filter_metadata, federated_export_filtered_fasta,
+    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
+    federated_lookup, federated_materialize_filtered_seq_page,
+    federated_resolve_domain_architecture, federated_search_3di_by_query_str,
+    federated_search_homologs, federated_search_prosite,
 };
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -306,6 +307,20 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
                 .summary);
         }
         federated_filter_metadata_with_summary(&self.targets, spec)
+    }
+
+    /// Returns the read-only `EXPLAIN` query plan across this resolved vault group (`INV-EXPLAIN-ZERO-SCAN`).
+    pub fn explain_filter_metadata(
+        &self,
+        spec: &MetadataFilterSpec,
+        raw_where: Option<&str>,
+    ) -> anyhow::Result<crate::dsl::QueryExplainPlanDto> {
+        if self.omit_single_vault_tag() {
+            return Ok(self.targets[0]
+                .1
+                .explain_filter_metadata(spec, None, raw_where));
+        }
+        federated_explain_filter_metadata(&self.targets, Some(&self.target_label), spec, raw_where)
     }
 
     /// Evaluates a 4-tier [`MetadataFilterSpec`] across all member vaults in this group and projects matching clusters.

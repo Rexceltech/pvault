@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod eval;
+pub mod explain;
 pub mod optimizer;
 pub mod parser;
 pub mod presets;
@@ -20,6 +21,12 @@ pub use ast::{
     Structure3dMetric, TerminalWindowPredicate,
 };
 pub use eval::ClusterCountSource;
+pub use explain::{
+    ExplainBiophysPredDto, ExplainClusterBoundsStatus, ExplainFusedAndDto, ExplainOrBranchDto,
+    ExplainP3dSchedule, ExplainPass12Mode, ExplainPassesDto, ExplainRoleFilter, ExplainSortPlanDto,
+    ExplainTier0ExprDto, ExplainTier0SubCost, ExplainTopLevelStrategy, QueryExplainPlanDto,
+    build_explain_plan, format_filter_expr,
+};
 pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
 pub use presets::{
     QueryPresetCategory, QueryPresetDto, QueryPresetEntry, SCIENTIFIC_QUERY_PLAYBOOK,

@@ -17,8 +17,8 @@ use pvault_core::biophysics::{
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
 
 use super::ast::{
-    CompOp, FieldPredicate, FilterExpr, FusedDescriptionPredicate, NumericPredicate,
-    PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    CompOp, FieldPredicate, FilterExpr, FusedDescriptionPredicate, MAX_EXPR_NODES,
+    NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
 };
 use crate::service::ConformationFilter;
 
@@ -1842,6 +1842,557 @@ fn strip_exact_conjunct_if_redundant(branch: FilterExpr, target: &FilterExpr) ->
     }
 }
 
+#[derive(Copy, Clone)]
+struct F32Interval {
+    lo: f32,
+    lo_incl: bool,
+    hi: f32,
+    hi_incl: bool,
+}
+
+impl F32Interval {
+    fn from_pred(np: &NumericPredicate<f32>) -> Option<Self> {
+        match *np {
+            NumericPredicate::Compare { op, val } if !val.is_nan() => match op {
+                CompOp::Eq => Some(Self {
+                    lo: val,
+                    lo_incl: true,
+                    hi: val,
+                    hi_incl: true,
+                }),
+                CompOp::Ge => Some(Self {
+                    lo: val,
+                    lo_incl: true,
+                    hi: f32::INFINITY,
+                    hi_incl: false,
+                }),
+                CompOp::Gt => Some(Self {
+                    lo: val,
+                    lo_incl: false,
+                    hi: f32::INFINITY,
+                    hi_incl: false,
+                }),
+                CompOp::Le => Some(Self {
+                    lo: f32::NEG_INFINITY,
+                    lo_incl: false,
+                    hi: val,
+                    hi_incl: true,
+                }),
+                CompOp::Lt => Some(Self {
+                    lo: f32::NEG_INFINITY,
+                    lo_incl: false,
+                    hi: val,
+                    hi_incl: false,
+                }),
+                CompOp::Ne => None,
+            },
+            NumericPredicate::Between {
+                min,
+                max,
+                polarity: PredicatePolarity::Positive,
+            } if !min.is_nan() && !max.is_nan() && min <= max => Some(Self {
+                lo: min,
+                lo_incl: true,
+                hi: max,
+                hi_incl: true,
+            }),
+            _ => None,
+        }
+    }
+
+    fn can_merge_with(self, next: Self) -> bool {
+        if next.lo < self.hi {
+            true
+        } else if (next.lo - self.hi).abs() == 0.0 {
+            self.hi_incl || next.lo_incl
+        } else {
+            false
+        }
+    }
+
+    fn merge(self, next: Self) -> Self {
+        let (hi, hi_incl) = if next.hi > self.hi {
+            (next.hi, next.hi_incl)
+        } else if (next.hi - self.hi).abs() == 0.0 {
+            (self.hi, self.hi_incl || next.hi_incl)
+        } else {
+            (self.hi, self.hi_incl)
+        };
+        Self {
+            lo: self.lo,
+            lo_incl: self.lo_incl,
+            hi,
+            hi_incl,
+        }
+    }
+
+    fn to_pred(self) -> Option<NumericPredicate<f32>> {
+        if self.lo.is_infinite() && self.lo.is_sign_negative() && self.hi.is_finite() {
+            return Some(NumericPredicate::Compare {
+                op: if self.hi_incl { CompOp::Le } else { CompOp::Lt },
+                val: self.hi,
+            });
+        }
+        if self.hi.is_infinite() && self.hi.is_sign_positive() && self.lo.is_finite() {
+            return Some(NumericPredicate::Compare {
+                op: if self.lo_incl { CompOp::Ge } else { CompOp::Gt },
+                val: self.lo,
+            });
+        }
+        if self.lo.is_finite() && self.hi.is_finite() && self.lo_incl && self.hi_incl {
+            if (self.lo - self.hi).abs() == 0.0 {
+                return Some(NumericPredicate::Compare {
+                    op: CompOp::Eq,
+                    val: self.lo,
+                });
+            }
+            return Some(NumericPredicate::Between {
+                min: self.lo,
+                max: self.hi,
+                polarity: PredicatePolarity::Positive,
+            });
+        }
+        None
+    }
+}
+
+fn coalesce_positive_ord_set<T: Ord + Copy>(
+    items: &mut Vec<FilterExpr>,
+    extract: impl Fn(&FilterExpr) -> Option<&NumericPredicate<T>>,
+    wrap: impl Fn(NumericPredicate<T>) -> FilterExpr,
+    rewrites: &mut u16,
+) {
+    let mut indices = Vec::new();
+    let mut vals: Vec<T> = Vec::new();
+    for (idx, expr) in items.iter().enumerate() {
+        let Some(np) = extract(expr) else {
+            continue;
+        };
+        match np {
+            NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val,
+            } => {
+                indices.push(idx);
+                vals.push(*val);
+            }
+            NumericPredicate::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            } => {
+                indices.push(idx);
+                vals.extend(values.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    if indices.len() < 2 {
+        return;
+    }
+    vals.sort();
+    vals.dedup();
+    if vals.len() > MAX_EXPR_NODES {
+        return;
+    }
+    bump_rewrite(rewrites);
+    let replacement = if vals.len() == 1 {
+        wrap(NumericPredicate::Compare {
+            op: CompOp::Eq,
+            val: vals[0],
+        })
+    } else {
+        wrap(NumericPredicate::InSet {
+            values: vals,
+            polarity: PredicatePolarity::Positive,
+        })
+    };
+    let first_idx = indices[0];
+    items[first_idx] = replacement;
+    for &idx in indices[1..].iter().rev() {
+        items.remove(idx);
+    }
+}
+
+fn coalesce_positive_string_set(
+    items: &mut Vec<FilterExpr>,
+    extract: impl Fn(&FilterExpr) -> Option<&StringMatchPredicate>,
+    wrap: impl Fn(StringMatchPredicate) -> FilterExpr,
+    rewrites: &mut u16,
+) {
+    let mut indices = Vec::new();
+    let mut vals: Vec<String> = Vec::new();
+    for (idx, expr) in items.iter().enumerate() {
+        let Some(sp) = extract(expr) else {
+            continue;
+        };
+        match sp {
+            StringMatchPredicate::Exact {
+                pattern,
+                polarity: PredicatePolarity::Positive,
+            } => {
+                indices.push(idx);
+                if !vals.iter().any(|v| v.eq_ignore_ascii_case(pattern)) {
+                    vals.push(pattern.clone());
+                }
+            }
+            StringMatchPredicate::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            } => {
+                indices.push(idx);
+                for pat in values {
+                    if !vals.iter().any(|v| v.eq_ignore_ascii_case(pat)) {
+                        vals.push(pat.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if indices.len() < 2 || vals.len() > MAX_EXPR_NODES {
+        return;
+    }
+    bump_rewrite(rewrites);
+    let replacement = if vals.len() == 1 {
+        wrap(StringMatchPredicate::Exact {
+            pattern: vals.into_iter().next().unwrap_or_default(),
+            polarity: PredicatePolarity::Positive,
+        })
+    } else {
+        wrap(StringMatchPredicate::InSet {
+            values: vals,
+            polarity: PredicatePolarity::Positive,
+        })
+    };
+    let first_idx = indices[0];
+    items[first_idx] = replacement;
+    for &idx in indices[1..].iter().rev() {
+        items.remove(idx);
+    }
+}
+
+fn coalesce_u16_intervals(
+    items: &mut Vec<FilterExpr>,
+    extract: impl Fn(&FilterExpr) -> Option<&NumericPredicate<u16>>,
+    wrap: impl Fn(NumericPredicate<u16>) -> FilterExpr,
+    rewrites: &mut u16,
+) {
+    let mut indices = Vec::new();
+    let mut intervals: Vec<(u16, u16)> = Vec::new();
+    for (idx, expr) in items.iter().enumerate() {
+        let Some(np) = extract(expr) else {
+            continue;
+        };
+        let mut iv = DiscreteInterval::full(0u16, u16::MAX);
+        if is_positive_interval_pred(np) {
+            tighten_interval(&mut iv, np);
+            if !iv.is_contradictory() {
+                indices.push(idx);
+                intervals.push((iv.lo, iv.hi));
+            }
+        }
+    }
+    if indices.len() < 2 {
+        return;
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    if merged.len() >= indices.len() {
+        return;
+    }
+    bump_rewrite(rewrites);
+    for &idx in indices.iter().rev() {
+        items.remove(idx);
+    }
+    for (lo, hi) in merged {
+        items.push(wrap(interval_to_u16_pred(lo, hi)));
+    }
+}
+
+fn coalesce_f32_intervals(
+    items: &mut Vec<FilterExpr>,
+    extract: impl Fn(&FilterExpr) -> Option<&NumericPredicate<f32>>,
+    wrap: impl Fn(NumericPredicate<f32>) -> FilterExpr,
+    rewrites: &mut u16,
+) {
+    let mut indices = Vec::new();
+    let mut ivs: Vec<F32Interval> = Vec::new();
+    for (idx, expr) in items.iter().enumerate() {
+        if let Some(np) = extract(expr)
+            && let Some(iv) = F32Interval::from_pred(np)
+        {
+            indices.push(idx);
+            ivs.push(iv);
+        }
+    }
+    if indices.len() < 2 {
+        return;
+    }
+    ivs.sort_by(|a, b| {
+        a.lo.total_cmp(&b.lo)
+            .then_with(|| b.lo_incl.cmp(&a.lo_incl))
+    });
+    let mut merged: Vec<F32Interval> = Vec::with_capacity(ivs.len());
+    for iv in ivs {
+        if let Some(last) = merged.last_mut()
+            && last.can_merge_with(iv)
+        {
+            let combined = last.merge(iv);
+            if combined.to_pred().is_some() {
+                *last = combined;
+                continue;
+            }
+        }
+        merged.push(iv);
+    }
+    if merged.len() >= indices.len() {
+        return;
+    }
+    let preds: Option<Vec<FilterExpr>> = merged
+        .into_iter()
+        .map(|iv| iv.to_pred().map(&wrap))
+        .collect();
+    let Some(new_exprs) = preds else {
+        return;
+    };
+    bump_rewrite(rewrites);
+    for &idx in indices.iter().rev() {
+        items.remove(idx);
+    }
+    items.extend(new_exprs);
+}
+
+fn coalesce_or_branches(branches: &mut Vec<FilterExpr>, rewrites: &mut u16) {
+    coalesce_or_ord_sets(branches, rewrites);
+    coalesce_or_string_sets_and_intervals(branches, rewrites);
+}
+
+fn coalesce_or_ord_sets(branches: &mut Vec<FilterExpr>, rewrites: &mut u16) {
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::TaxId(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::TaxId(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::ClusterId(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::ClusterId(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::SeqId(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::SeqId(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::FamilyId(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::FamilyId(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::Pe(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::Pe(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::ClusterSize(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::ClusterSize(np)),
+        rewrites,
+    );
+}
+
+fn coalesce_or_string_sets_and_intervals(branches: &mut Vec<FilterExpr>, rewrites: &mut u16) {
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::TaxId(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::TaxId(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::ClusterId(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::ClusterId(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::SeqId(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::SeqId(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::FamilyId(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::FamilyId(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::Pe(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::Pe(np)),
+        rewrites,
+    );
+    coalesce_positive_ord_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::ClusterSize(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::ClusterSize(np)),
+        rewrites,
+    );
+    coalesce_positive_string_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::Accession(sp)) => Some(sp),
+            _ => None,
+        },
+        |sp| FilterExpr::Pred(FieldPredicate::Accession(sp)),
+        rewrites,
+    );
+    coalesce_positive_string_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::FamilyName(sp)) => Some(sp),
+            _ => None,
+        },
+        |sp| FilterExpr::Pred(FieldPredicate::FamilyName(sp)),
+        rewrites,
+    );
+    coalesce_positive_string_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::Gene(sp)) => Some(sp),
+            _ => None,
+        },
+        |sp| FilterExpr::Pred(FieldPredicate::Gene(sp)),
+        rewrites,
+    );
+    coalesce_positive_string_set(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::Ec(sp)) => Some(sp),
+            _ => None,
+        },
+        |sp| FilterExpr::Pred(FieldPredicate::Ec(sp)),
+        rewrites,
+    );
+    coalesce_or_numeric_intervals(branches, rewrites);
+}
+
+fn coalesce_or_numeric_intervals(branches: &mut Vec<FilterExpr>, rewrites: &mut u16) {
+    coalesce_u16_intervals(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::SeqLen(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::SeqLen(np)),
+        rewrites,
+    );
+    coalesce_u16_intervals(
+        branches,
+        |e| match e {
+            FilterExpr::Pred(FieldPredicate::CentroidLen(np)) => Some(np),
+            _ => None,
+        },
+        |np| FilterExpr::Pred(FieldPredicate::CentroidLen(np)),
+        rewrites,
+    );
+
+    // Coalesce overlapping continuous f32 intervals per distinct BiophysicsMetric / Structure3dMetric.
+    let mut biophys_metrics = Vec::new();
+    let mut s3d_metrics = Vec::new();
+    for b in branches.iter() {
+        match b {
+            FilterExpr::Pred(FieldPredicate::Biophysics1d { metric, .. })
+                if !biophys_metrics.contains(metric) =>
+            {
+                biophys_metrics.push(*metric);
+            }
+            FilterExpr::Pred(FieldPredicate::Structure3d { metric, .. })
+                if !s3d_metrics.contains(metric) =>
+            {
+                s3d_metrics.push(*metric);
+            }
+            _ => {}
+        }
+    }
+    for m in biophys_metrics {
+        coalesce_f32_intervals(
+            branches,
+            |e| match e {
+                FilterExpr::Pred(FieldPredicate::Biophysics1d { metric, pred }) if *metric == m => {
+                    Some(pred)
+                }
+                _ => None,
+            },
+            |pred| FilterExpr::Pred(FieldPredicate::Biophysics1d { metric: m, pred }),
+            rewrites,
+        );
+    }
+    for m in s3d_metrics {
+        coalesce_f32_intervals(
+            branches,
+            |e| match e {
+                FilterExpr::Pred(FieldPredicate::Structure3d { metric, pred }) if *metric == m => {
+                    Some(pred)
+                }
+                _ => None,
+            },
+            |pred| FilterExpr::Pred(FieldPredicate::Structure3d { metric: m, pred }),
+            rewrites,
+        );
+    }
+}
+
 fn optimize_or(
     children: &[FilterExpr],
     rewrites: &mut u16,
@@ -1901,6 +2452,14 @@ fn optimize_or(
     // (e.g., `has_3d = true` or merged `len BETWEEN lo AND hi`).
     if let Some(factored) = try_factor_common_or_conjuncts(&branches, rewrites, out_len_bounds) {
         return factored;
+    }
+
+    // Disjunctive OR-to-IN and overlapping interval coalescing (`INV-OPT-OR-COALESCE-EQUIV`):
+    coalesce_or_branches(&mut branches, rewrites);
+    if branches.len() == 1 {
+        let single = branches.pop().unwrap_or(FilterExpr::Empty);
+        *out_len_bounds = branch_seq_len_interval(&single);
+        return single;
     }
 
     // Disjunctive `SeqLenInterval` bounding-hull hoisting: when every OR branch constrains
@@ -2253,5 +2812,69 @@ mod tests {
             .expect("parse");
         let neg_plan = optimize_filter_expr(&neg_only);
         assert!(matches!(neg_plan.expr, FilterExpr::And(_)));
+    }
+
+    #[test]
+    fn test_or_to_in_and_interval_coalescing() {
+        let tax_or =
+            FilterExpr::parse("tax_id = 9606 OR tax_id = 10090 OR tax_id = 9606").expect("parse");
+        let tax_plan = optimize_filter_expr(&tax_or);
+        assert!(matches!(
+            tax_plan.expr,
+            FilterExpr::Pred(FieldPredicate::TaxId(NumericPredicate::InSet { .. }))
+        ));
+
+        let acc_or =
+            FilterExpr::parse("accession = 'P01308' OR accession = 'P04637'").expect("parse");
+        let acc_plan = optimize_filter_expr(&acc_or);
+        assert!(matches!(
+            acc_plan.expr,
+            FilterExpr::Pred(FieldPredicate::Accession(
+                super::super::ast::StringMatchPredicate::InSet { .. }
+            ))
+        ));
+
+        // Overlapping discrete u16 intervals coalesce into a single [100, 300] interval
+        let len_or =
+            FilterExpr::parse("(len >= 100 AND len <= 200) OR (len >= 150 AND len <= 300)")
+                .expect("parse");
+        let len_plan = optimize_filter_expr(&len_or);
+        assert!(matches!(
+            len_plan.expr,
+            FilterExpr::Pred(FieldPredicate::SeqLen(_))
+        ));
+
+        // Disjoint with a gap (20 vs 22) must NOT merge
+        let len_gap = FilterExpr::parse("(len >= 10 AND len <= 20) OR (len >= 22 AND len <= 30)")
+            .expect("parse");
+        let len_gap_plan = optimize_filter_expr(&len_gap);
+        assert!(matches!(len_gap_plan.expr, FilterExpr::Or(ref b) if b.len() == 2));
+
+        // Inclusive-touch continuous f32 intervals merge; exclusive-touch does NOT merge
+        let bio_touch = FilterExpr::parse("gravy = -1.0..0.5 OR gravy = 0.5..2.0").expect("parse");
+        let bio_touch_plan = optimize_filter_expr(&bio_touch);
+        assert!(matches!(
+            bio_touch_plan.expr,
+            FilterExpr::Pred(FieldPredicate::Biophysics1d {
+                metric: BiophysicsMetric::Gravy,
+                ..
+            })
+        ));
+
+        let bio_half_open = FilterExpr::parse("gravy >= 0.5 OR gravy >= 1.0").expect("parse");
+        let bio_half_plan = optimize_filter_expr(&bio_half_open);
+        assert!(matches!(
+            bio_half_plan.expr,
+            FilterExpr::Pred(FieldPredicate::Biophysics1d {
+                metric: BiophysicsMetric::Gravy,
+                ..
+            })
+        ));
+
+        let bio_excl =
+            FilterExpr::parse("(gravy > 0.0 AND gravy < 1.0) OR (gravy > 1.0 AND gravy < 2.0)")
+                .expect("parse");
+        let bio_excl_plan = optimize_filter_expr(&bio_excl);
+        assert!(matches!(bio_excl_plan.expr, FilterExpr::Or(ref b) if b.len() == 2));
     }
 }

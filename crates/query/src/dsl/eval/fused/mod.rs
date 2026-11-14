@@ -17,7 +17,7 @@ use super::p3d_bridge::P3dBaseGuarantee;
 
 /// Execution schedule for cross-vault `.p3d` predicates within `eval_fused_and` (`INV-P3D-1D-PREFILTER-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum P3dPassSchedule {
+pub(crate) enum P3dPassSchedule {
     /// Either no `.p3d` predicates exist or the attached `.p3d` vault is small (`<= 256` chains).
     StandardPass3B,
     /// Large `.p3d` vault with no 1D Pass 1 / Pass 2 / `SoaBiophysView` predicates: evaluate `.p3d`
@@ -149,7 +149,7 @@ impl<S: VaultStorage> VaultService<S> {
             .unwrap_or_else(|| self.full_universe_bitmap()))
     }
 
-    fn choose_p3d_pass_schedule(
+    pub(crate) fn choose_p3d_pass_schedule(
         &self,
         plan: &FusedAndPlan<'_>,
         candidates: Option<&RoaringBitmap>,

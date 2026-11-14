@@ -1,7 +1,11 @@
 //! Pass 0 (Index Bitmaps), Pass 1 (`ClusterDir`), and Pass 2 (`SeqDir` + `SeqBiophys`) scan evaluators (`pvault_query::dsl::eval::fused::pass_scans`).
 
-use pvault_core::types::{LengthBucket, SeqLenInterval};
+use pvault_core::types::{LengthBucket, SeqId, SeqLenInterval};
 use roaring::RoaringBitmap;
+
+/// Candidate cardinality threshold below which fused scans switch from parallel shard scans to
+/// direct $O(|C|)$ point probes (`INV-TINY-CANDIDATE-PROBE`).
+const TINY_CANDIDATE_PROBE_CAP: u64 = 128;
 
 use crate::reader::{
     ClusterPass1ScanConfig, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
@@ -184,7 +188,12 @@ impl<S: VaultStorage> VaultService<S> {
         let _ent_guard = (base_cands.is_none() && !plan.conserved_pct_preds.is_empty())
             .then(|| reader.scoped_sequential_centroid_entropy());
 
-        let mut outcome = if fuse_exact_biophys || view.soa_biophys().is_some() {
+        let mut outcome = if deferred_pass0.is_none()
+            && let Some(cands) = base_cands
+            && cands.len() <= TINY_CANDIDATE_PROBE_CAP
+        {
+            Self::probe_tiny_candidates_pipelined(plan, &view, cands, fuse_exact_biophys)
+        } else if fuse_exact_biophys || view.soa_biophys().is_some() {
             let seq_len_bounds = plan.fused_soa_seq_len_bounds();
             let fuse_seq_len = seq_len_bounds.is_some();
             let has_seq_pred = plan.has_residual_seq_dir_pass2(fuse_seq_len);
@@ -308,15 +317,21 @@ impl<S: VaultStorage> VaultService<S> {
                 .then(|| reader.scoped_sequential_centroid_entropy());
             let singleton_policy =
                 SingletonScanPolicy::from_can_match(plan.can_match_any_singleton());
-            let outcome = reader.filter_by_cluster_bounds_and_predicate_with_policy_opt(
-                base_cands,
-                ClusterPass1ScanConfig {
-                    cluster_bounds: plan.cluster_bounds,
-                    has_residual_pred: plan.has_residual_cluster_pass1(),
-                    singleton_policy,
-                },
-                |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
-            );
+            let outcome = if let Some(cands) = base_cands
+                && cands.len() <= TINY_CANDIDATE_PROBE_CAP
+            {
+                Self::probe_tiny_candidates_cluster_pass1(plan, &view, cands)
+            } else {
+                reader.filter_by_cluster_bounds_and_predicate_with_policy_opt(
+                    base_cands,
+                    ClusterPass1ScanConfig {
+                        cluster_bounds: plan.cluster_bounds,
+                        has_residual_pred: plan.has_residual_cluster_pass1(),
+                        singleton_policy,
+                    },
+                    |cid, cmeta| plan.matches_cluster_pass1(&view, cid, cmeta),
+                )
+            };
             if outcome.bitmap.is_empty() {
                 return Ok(false);
             }
@@ -348,11 +363,29 @@ impl<S: VaultStorage> VaultService<S> {
             if base_cands.is_some_and(RoaringBitmap::is_empty) {
                 return Ok(false);
             }
-            let out = self
-                .reader()
-                .filter_by_seq_entry_predicate(base_cands, |_, entry| {
-                    plan.matches_seq_dir_pass2(*entry)
-                });
+            let out = if let Some(cands) = base_cands
+                && cands.len() <= TINY_CANDIDATE_PROBE_CAP
+            {
+                let view = self.reader().index_view();
+                let mut bm = RoaringBitmap::new();
+                for raw_id in cands {
+                    let Some(seq_id) = SeqId::new(raw_id) else {
+                        continue;
+                    };
+                    let Some(entry) = view.seq_entry(seq_id) else {
+                        continue;
+                    };
+                    if plan.matches_seq_dir_pass2(entry) {
+                        bm.insert(raw_id);
+                    }
+                }
+                bm
+            } else {
+                self.reader()
+                    .filter_by_seq_entry_predicate(base_cands, |_, entry| {
+                        plan.matches_seq_dir_pass2(*entry)
+                    })
+            };
             if out.is_empty() {
                 return Ok(false);
             }
@@ -368,5 +401,95 @@ impl<S: VaultStorage> VaultService<S> {
             *running = Some(next);
         }
         Ok(true)
+    }
+
+    /// Direct point-probe evaluation for tiny candidate sets (`<= 128` `SeqId`s), avoiding
+    /// parallel superblock/shard scan dispatch (`INV-TINY-CANDIDATE-PROBE`).
+    fn probe_tiny_candidates_pipelined(
+        plan: &FusedAndPlan<'_>,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        cands: &RoaringBitmap,
+        fuse_exact_biophys: bool,
+    ) -> crate::reader::ClusterFilterOutcome {
+        let soa = fuse_exact_biophys.then(|| view.soa_biophys()).flatten();
+        if fuse_exact_biophys && soa.is_none() {
+            return crate::reader::ClusterFilterOutcome::default();
+        }
+        let multi_end = view.header().multi_member_seq_end;
+        let can_singleton = plan.can_match_any_singleton();
+        let mut out = crate::reader::ClusterFilterOutcome::default();
+        let mut last_cid: Option<u32> = None;
+        for raw_id in cands {
+            if u64::from(raw_id) >= multi_end && !can_singleton {
+                continue;
+            }
+            let Some(seq_id) = SeqId::new(raw_id) else {
+                continue;
+            };
+            let Some(cid) = view.cluster_id_for_seq(seq_id) else {
+                continue;
+            };
+            let Some(cmeta) = view.cluster_meta(cid) else {
+                continue;
+            };
+            if !plan.matches_cluster_pass1(view, cid, &cmeta) {
+                continue;
+            }
+            let Some(entry) = view.seq_entry(seq_id) else {
+                continue;
+            };
+            if !plan.matches_seq_dir_pass2(entry) {
+                continue;
+            }
+            if let Some(soa_view) = &soa
+                && !soa_view.evaluate_member(
+                    &plan.compiled_exact_biophys,
+                    raw_id as usize,
+                    entry.seq_len,
+                )
+            {
+                continue;
+            }
+            out.bitmap.insert(raw_id);
+            if last_cid != Some(cid.get()) {
+                out.matched_cluster_count += 1;
+                last_cid = Some(cid.get());
+            }
+        }
+        out
+    }
+
+    fn probe_tiny_candidates_cluster_pass1(
+        plan: &FusedAndPlan<'_>,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
+        cands: &RoaringBitmap,
+    ) -> crate::reader::ClusterFilterOutcome {
+        let multi_end = view.header().multi_member_seq_end;
+        let can_singleton = plan.can_match_any_singleton();
+        let mut out = crate::reader::ClusterFilterOutcome::default();
+        let mut last_cid: Option<u32> = None;
+        for raw_id in cands {
+            if u64::from(raw_id) >= multi_end && !can_singleton {
+                continue;
+            }
+            let Some(seq_id) = SeqId::new(raw_id) else {
+                continue;
+            };
+            let Some(cid) = view.cluster_id_for_seq(seq_id) else {
+                continue;
+            };
+            let Some(cmeta) = view.cluster_meta(cid) else {
+                continue;
+            };
+            if !plan.matches_cluster_pass1(view, cid, &cmeta) {
+                continue;
+            }
+            out.bitmap.insert(raw_id);
+            if last_cid != Some(cid.get()) {
+                out.matched_cluster_count += 1;
+                last_cid = Some(cid.get());
+            }
+        }
+        out
     }
 }

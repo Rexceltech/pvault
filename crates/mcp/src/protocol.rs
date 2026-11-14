@@ -367,6 +367,8 @@ pub struct FilterMetadataParams {
     pub include: Vec<FilterIncludeField>,
     #[serde(default)]
     pub output_path: Option<String>,
+    #[serde(default)]
+    pub explain: bool,
 }
 
 impl FilterMetadataParams {
@@ -428,6 +430,8 @@ pub struct LookupAccessionParams {
     pub include: Vec<LookupIncludeField>,
     #[serde(default)]
     pub output_path: Option<String>,
+    #[serde(default)]
+    pub explain: bool,
 }
 
 impl LookupAccessionParams {
@@ -577,6 +581,8 @@ pub struct SearchHomologsParams {
     pub include: Vec<SearchIncludeField>,
     #[serde(default)]
     pub output_path: Option<String>,
+    #[serde(default)]
+    pub explain: bool,
 }
 
 impl SearchHomologsParams {
@@ -1027,8 +1033,9 @@ fn schema_filter_metadata() -> Value {
                     "enum": ["centroid_fast", "deep"],
                     "description": "Motif scan depth."
                 },
-                "include": { "type": "array", "description": "Extra: 'sequence', 'biophysics', 'description', 'histograms'." },
-                "output_path": { "type": "string", "description": "Export path (.tsv, .jsonl, .fasta)." }
+                "include": { "type": "array", "description": "Extra: sequence/biophysics/description/histograms." },
+                "output_path": { "type": "string", "description": "Export path (.tsv, .jsonl, .fasta)." },
+                "explain": { "type": "boolean", "description": "Explain plan." }
             }
         }
     })

@@ -201,6 +201,12 @@ fn cmd_filter_federated(
         page = page.with_sort_chain(chain);
     }
     let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
+    if args.explain {
+        let plan = group.explain_filter_metadata(&spec, args.where_clause.as_deref())?;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
+        return Ok(());
+    }
     let export_limit = if args.all { u16::MAX } else { page_limit };
     let mut export_page = FilterPageRequest::new(args.offset, export_limit, spec.page.sort);
     if let Some(chain) = sort_chain {
@@ -261,6 +267,13 @@ pub(crate) fn cmd_filter(
     }
 
     let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
+    if args.explain {
+        let label = first_vault.file_stem().and_then(|s| s.to_str());
+        let plan = service.explain_filter_metadata(&spec, label, args.where_clause.as_deref());
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
+        return Ok(());
+    }
 
     let mut out = std::io::stdout().lock();
 

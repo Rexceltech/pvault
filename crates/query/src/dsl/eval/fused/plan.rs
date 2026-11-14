@@ -19,7 +19,7 @@ use crate::service::ConformationFilter;
 /// Sub-cost ordering for Tier-0 index/bitmap predicates (`PERF-3`, `Option<Tier0SubCost>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Tier0SubCost {
+pub(crate) enum Tier0SubCost {
     /// $O(1)$ precomputed bitmap or direct ID (`SeqId(Eq/Between/InSet)`, `ClusterId(Eq/Between/InSet)`,
     /// `TaxId(Eq/InSet)`, `FamilyId(Eq/InSet)`, `Reviewed`, `Pe`, `Tier`, `Handle`, `Bitmap`).
     PrecomputedBitmapOrId = 1,
@@ -42,7 +42,7 @@ const _: () = assert!(core::mem::size_of::<Option<Tier0SubCost>>() == 1);
 
 impl Tier0SubCost {
     #[inline]
-    pub(super) fn of_expr(expr: &FilterExpr) -> Self {
+    pub(crate) fn of_expr(expr: &FilterExpr) -> Self {
         match expr {
             FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
                 Self::PrecomputedBitmapOrId
@@ -129,7 +129,7 @@ impl Tier0SubCost {
 /// Cluster member role constraint inside a [`FusedAndPlan`] (`Option<CentroidRoleFilter>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum CentroidRoleFilter {
+pub(crate) enum CentroidRoleFilter {
     /// Only cluster centroids (`is_centroid = true`, `local_delta_len == 0`).
     CentroidOnly = 1,
     /// Only non-centroid delta members (`is_centroid = false`, `local_delta_len > 0`).
@@ -173,7 +173,7 @@ impl CentroidRoleFilter {
 /// Pre-fused cluster bounds classification for [`FusedAndPlan`] (`INV-FUSED-CLUSTER-BOUNDS-HOIST`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum ClusterBoundsStatus {
+pub(crate) enum ClusterBoundsStatus {
     /// All cluster predicates are fully represented by `cluster_bounds: ClusterMetaBounds`.
     ExactOnly = 0,
     /// At least one residual cluster predicate (`!=`, `NOT IN`, multi-value `IN`, or `conserved_pct`) must run.
@@ -183,42 +183,42 @@ pub(super) enum ClusterBoundsStatus {
 }
 
 /// Partitioned 5-pass execution plan for a flattened `FilterExpr::And` conjunction.
-pub(super) struct FusedAndPlan<'a> {
-    pub(super) tier0_exprs: Vec<&'a FilterExpr>,
-    pub(super) deferred_post_1d_exprs: Vec<&'a FilterExpr>,
-    pub(super) deferred_cold_desc_exprs: Vec<&'a FilterExpr>,
-    pub(super) hoisted_len_bounds: Vec<SeqLenInterval>,
-    pub(super) has_3d_with_ensemble: bool,
+pub(crate) struct FusedAndPlan<'a> {
+    pub(crate) tier0_exprs: Vec<&'a FilterExpr>,
+    pub(crate) deferred_post_1d_exprs: Vec<&'a FilterExpr>,
+    pub(crate) deferred_cold_desc_exprs: Vec<&'a FilterExpr>,
+    pub(crate) hoisted_len_bounds: Vec<SeqLenInterval>,
+    pub(crate) has_3d_with_ensemble: bool,
 
-    pub(super) cluster_bounds: ClusterMetaBounds,
-    pub(super) cluster_bounds_status: ClusterBoundsStatus,
-    pub(super) cluster_size_preds: Vec<&'a NumericPredicate<u32>>,
-    pub(super) centroid_len_preds: Vec<&'a NumericPredicate<u16>>,
-    pub(super) conserved_pct_preds: Vec<&'a NumericPredicate<f32>>,
-    pub(super) tier1_other_exprs: Vec<&'a FilterExpr>,
+    pub(crate) cluster_bounds: ClusterMetaBounds,
+    pub(crate) cluster_bounds_status: ClusterBoundsStatus,
+    pub(crate) cluster_size_preds: Vec<&'a NumericPredicate<u32>>,
+    pub(crate) centroid_len_preds: Vec<&'a NumericPredicate<u16>>,
+    pub(crate) conserved_pct_preds: Vec<&'a NumericPredicate<f32>>,
+    pub(crate) tier1_other_exprs: Vec<&'a FilterExpr>,
 
-    pub(super) role_filter: Option<CentroidRoleFilter>,
-    pub(super) member_bounds: MemberSimilarityBounds,
-    pub(super) has_residual_member_preds: bool,
-    pub(super) seq_len_preds: Vec<&'a NumericPredicate<u16>>,
-    pub(super) pct_id_preds: Vec<&'a NumericPredicate<Percentage>>,
-    pub(super) cov_preds: Vec<&'a NumericPredicate<Percentage>>,
-    pub(super) tier2_other_exprs: Vec<&'a FilterExpr>,
+    pub(crate) role_filter: Option<CentroidRoleFilter>,
+    pub(crate) member_bounds: MemberSimilarityBounds,
+    pub(crate) has_residual_member_preds: bool,
+    pub(crate) seq_len_preds: Vec<&'a NumericPredicate<u16>>,
+    pub(crate) pct_id_preds: Vec<&'a NumericPredicate<Percentage>>,
+    pub(crate) cov_preds: Vec<&'a NumericPredicate<Percentage>>,
+    pub(crate) tier2_other_exprs: Vec<&'a FilterExpr>,
 
-    pub(super) p3d_preds: Vec<&'a FieldPredicate>,
-    pub(super) constellation_preds: Vec<(&'a pvault_3d::ConstellationSpec, PredicatePolarity)>,
-    pub(super) tier3b_other_exprs: Vec<&'a FilterExpr>,
+    pub(crate) p3d_preds: Vec<&'a FieldPredicate>,
+    pub(crate) constellation_preds: Vec<(&'a pvault_3d::ConstellationSpec, PredicatePolarity)>,
+    pub(crate) tier3b_other_exprs: Vec<&'a FilterExpr>,
 
-    pub(super) exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
-    pub(super) compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
-    pub(super) terminal_biophys_preds: Vec<&'a TerminalWindowPredicate>,
-    pub(super) tm_helices_preds: Vec<&'a NumericPredicate<u8>>,
-    pub(super) coiled_coils_preds: Vec<&'a NumericPredicate<u8>>,
-    pub(super) longest_idr_preds: Vec<&'a NumericPredicate<u16>>,
-    pub(super) topology_mask: Option<TopologyComponentMask>,
-    pub(super) longest_idr_mask: Option<[u64; 4]>,
-    pub(super) exact_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
-    pub(super) tier3a_other_exprs: Vec<&'a FilterExpr>,
+    pub(crate) exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
+    pub(crate) compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
+    pub(crate) terminal_biophys_preds: Vec<&'a TerminalWindowPredicate>,
+    pub(crate) tm_helices_preds: Vec<&'a NumericPredicate<u8>>,
+    pub(crate) coiled_coils_preds: Vec<&'a NumericPredicate<u8>>,
+    pub(crate) longest_idr_preds: Vec<&'a NumericPredicate<u16>>,
+    pub(crate) topology_mask: Option<TopologyComponentMask>,
+    pub(crate) longest_idr_mask: Option<[u64; 4]>,
+    pub(crate) exact_motif_preds: Vec<(&'a PrositePattern, PredicatePolarity)>,
+    pub(crate) tier3a_other_exprs: Vec<&'a FilterExpr>,
 }
 
 static STATIC_HYDRO19_GE_1_6: NumericPredicate<f32> = NumericPredicate::Compare {
@@ -339,7 +339,7 @@ impl<'a> FusedAndPlan<'a> {
 
     /// Partitions `flat` into the 5-pass plan, ordering compiled biophysical predicates by
     /// empirical survival from `stats` when available (`INV-HIST-PRED-ORDER-2`).
-    pub(super) fn from_flat_conjuncts_with_stats(
+    pub(crate) fn from_flat_conjuncts_with_stats(
         flat: Vec<&'a FilterExpr>,
         stats: Option<&VaultColumnStats>,
     ) -> Self {
@@ -407,10 +407,20 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     fn finalize_biophys_and_tier0_order(&mut self, stats: Option<&VaultColumnStats>) {
-        self.tier0_exprs
-            .sort_by_key(|e| (is_complement_tier0_expr(e), Tier0SubCost::of_expr(e)));
-        self.deferred_cold_desc_exprs
-            .sort_by_key(|e| (is_complement_tier0_expr(e), Tier0SubCost::of_expr(e)));
+        self.tier0_exprs.sort_by_key(|e| {
+            (
+                is_complement_tier0_expr(e),
+                Tier0SubCost::of_expr(e),
+                tier0_cardinality_hint(e),
+            )
+        });
+        self.deferred_cold_desc_exprs.sort_by_key(|e| {
+            (
+                is_complement_tier0_expr(e),
+                Tier0SubCost::of_expr(e),
+                tier0_cardinality_hint(e),
+            )
+        });
         self.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
         self.terminal_biophys_preds
@@ -806,7 +816,7 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
-    pub(super) const fn is_pure_centroid_motif_scan(&self) -> bool {
+    pub(crate) const fn is_pure_centroid_motif_scan(&self) -> bool {
         self.only_centroids()
             && !self.exact_motif_preds.is_empty()
             && self.deferred_post_1d_exprs.is_empty()
@@ -851,14 +861,14 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
-    pub(super) const fn can_fuse_cluster_and_seq_dir(&self) -> bool {
+    pub(crate) const fn can_fuse_cluster_and_seq_dir(&self) -> bool {
         self.tier1_other_exprs.is_empty()
             && self.has_seq_dir_pass2()
             && (self.has_cluster_pass1() || self.member_bounds.is_active())
     }
 
     #[inline]
-    pub(super) const fn can_fuse_exact_biophys_with_pass1_or_pass2(
+    pub(crate) const fn can_fuse_exact_biophys_with_pass1_or_pass2(
         &self,
         has_large_p3d: bool,
     ) -> bool {
@@ -878,7 +888,7 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     #[inline]
-    pub(super) const fn is_contradictory(&self) -> bool {
+    pub(crate) const fn is_contradictory(&self) -> bool {
         matches!(self.role_filter, Some(CentroidRoleFilter::Contradictory))
             || matches!(
                 self.cluster_bounds_status,
@@ -887,24 +897,51 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     /// Estimates the fraction (permille, `0..=1000`) of sequences surviving the fused `SoaBiophysView`
-    /// biophysical conjunction and fused `seq_len` bounds, assuming column independence
-    /// (`INV-HIST-CROSSOVER-4`). Returns `None` when the plan has no fused 1D scan predicates.
+    /// biophysical conjunction and fused `seq_len` bounds using correlated-column exponential backoff
+    /// damping (`INV-HIST-CORRELATED-DAMPING`). Returns `None` when the plan has no fused 1D scan predicates.
     ///
     /// Used strictly for execution scheduling; never for result approximation.
     #[must_use]
-    pub(super) fn est_fused_1d_survival_permille(&self, stats: &VaultColumnStats) -> Option<u16> {
+    pub(crate) fn est_fused_1d_survival_permille(&self, stats: &VaultColumnStats) -> Option<u16> {
         let len_bounds = self.fused_soa_seq_len_bounds();
         if self.compiled_exact_biophys.is_empty() && len_bounds.is_none() {
             return None;
         }
-        let mut pm: u32 = 1000;
+        let mut groups: [Vec<u16>; CorrelationGroup::COUNT] = Default::default();
         if let Some(iv) = len_bounds {
-            pm = pm * u32::from(stats.estimate_seq_len_survival_permille(iv)) / 1000;
+            groups[CorrelationGroup::LengthMass as usize]
+                .push(stats.estimate_seq_len_survival_permille(iv));
         }
         for cp in &self.compiled_exact_biophys {
-            pm = pm * u32::from(cp.est_survival_permille(Some(stats))) / 1000;
+            let g = CorrelationGroup::of_metric(cp.metric()) as usize;
+            groups[g].push(cp.est_survival_permille(Some(stats)));
         }
-        Some(u16::try_from(pm.min(1000)).unwrap_or(1000))
+
+        let mut overall_survival = 1.0_f64;
+        for group in &mut groups {
+            if group.is_empty() {
+                continue;
+            }
+            group.sort_unstable();
+            if group[0] == 0 {
+                return Some(0);
+            }
+            let mut group_survival = 1.0_f64;
+            let mut weight = 1.0_f64;
+            for &pm in group.iter() {
+                let s = f64::from(pm) / 1000.0;
+                group_survival *= s.powf(weight);
+                weight *= 0.5;
+            }
+            overall_survival *= group_survival;
+        }
+        let scaled = (overall_survival * 1000.0).round().clamp(0.0, 1000.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "scaled is rounded and clamped to finite [0.0, 1000.0] before u16 cast"
+        )]
+        Some(scaled as u16)
     }
 
     #[inline]
@@ -1305,7 +1342,99 @@ fn longest_idr_sentinel_status(np: &NumericPredicate<u16>) -> (bool, bool) {
     }
 }
 
-pub(super) fn collect_and_conjuncts<'a>(children: &'a [FilterExpr], out: &mut Vec<&'a FilterExpr>) {
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CorrelationGroup {
+    LengthMass = 0,
+    HydrophobicityTm = 1,
+    Electrostatics = 2,
+    DisorderProline = 3,
+    AromaticExtinction = 4,
+    Sulfur = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CorrelationGroup>>() == 1);
+
+impl CorrelationGroup {
+    const COUNT: usize = 6;
+
+    const fn of_metric(metric: BiophysicsMetric) -> Self {
+        match metric {
+            BiophysicsMetric::MolecularWeightDa => Self::LengthMass,
+            BiophysicsMetric::Gravy
+            | BiophysicsMetric::MaxHydropathyWindow19
+            | BiophysicsMetric::AliphaticIndex
+            | BiophysicsMetric::Topology => Self::HydrophobicityTm,
+            BiophysicsMetric::IsoelectricPoint
+            | BiophysicsMetric::NetChargePh74
+            | BiophysicsMetric::FractionChargedResidues => Self::Electrostatics,
+            BiophysicsMetric::LongestIdr
+            | BiophysicsMetric::ProCount
+            | BiophysicsMetric::ProPct
+            | BiophysicsMetric::ShannonEntropyBits => Self::DisorderProline,
+            BiophysicsMetric::TrpTyrCount
+            | BiophysicsMetric::AromaticPct
+            | BiophysicsMetric::Uv280Extinction => Self::AromaticExtinction,
+            BiophysicsMetric::CysCount | BiophysicsMetric::CysPct => Self::Sulfur,
+        }
+    }
+}
+
+fn tier0_cardinality_hint(expr: &FilterExpr) -> u64 {
+    let FilterExpr::Pred(pred) = expr else {
+        return u64::MAX / 2;
+    };
+    match pred {
+        FieldPredicate::SeqId(np) => match np {
+            NumericPredicate::Compare { op: CompOp::Eq, .. } => 1,
+            NumericPredicate::InSet { values, .. } => u64::try_from(values.len()).unwrap_or(64),
+            NumericPredicate::Between { min, max, .. } => {
+                u64::from(max.get().saturating_sub(min.get())).saturating_add(1)
+            }
+            NumericPredicate::Compare { .. } => 10_000,
+        },
+        FieldPredicate::ClusterId(np) => match np {
+            NumericPredicate::Compare { op: CompOp::Eq, .. } => 8,
+            NumericPredicate::InSet { values, .. } => {
+                u64::try_from(values.len()).unwrap_or(64).saturating_mul(8)
+            }
+            NumericPredicate::Between { min, max, .. } => {
+                u64::from(max.get().saturating_sub(min.get()))
+                    .saturating_add(1)
+                    .saturating_mul(8)
+            }
+            NumericPredicate::Compare { .. } => 50_000,
+        },
+        FieldPredicate::FamilyId(np) => match np {
+            NumericPredicate::Compare { op: CompOp::Eq, .. } => 16,
+            NumericPredicate::InSet { values, .. } => {
+                u64::try_from(values.len()).unwrap_or(64).saturating_mul(16)
+            }
+            _ => 50_000,
+        },
+        FieldPredicate::TaxId(np) => match np {
+            NumericPredicate::Compare { op: CompOp::Eq, .. } => 32,
+            NumericPredicate::InSet { values, .. } => {
+                u64::try_from(values.len()).unwrap_or(64).saturating_mul(32)
+            }
+            _ => 100_000,
+        },
+        FieldPredicate::Accession(StringMatchPredicate::Exact { .. })
+        | FieldPredicate::FamilyName(StringMatchPredicate::Exact { .. }) => 16,
+        FieldPredicate::Gene(_)
+        | FieldPredicate::Ec(_)
+        | FieldPredicate::Species(_)
+        | FieldPredicate::Clade { .. } => 1_024,
+        FieldPredicate::Reviewed(_)
+        | FieldPredicate::Has3d(_)
+        | FieldPredicate::Pe(_)
+        | FieldPredicate::Tier { .. }
+        | FieldPredicate::Location { .. } => 100_000,
+        _ => u64::MAX / 2,
+    }
+}
+
+pub(crate) fn collect_and_conjuncts<'a>(children: &'a [FilterExpr], out: &mut Vec<&'a FilterExpr>) {
     for child in children {
         if let FilterExpr::And(nested) = child {
             collect_and_conjuncts(nested, out);
@@ -1369,5 +1498,35 @@ mod tests {
         let plan = build_plan(&expr);
         assert!(!plan.is_contradictory());
         assert!(!plan.can_match_any_singleton());
+    }
+
+    #[test]
+    fn correlated_selectivity_damping_and_tier0_cardinality_hint() {
+        let stats = pvault_core::column_stats::VaultColumnStats::default();
+        let single_expr = FilterExpr::parse("gravy >= 0.5").expect("parse");
+        let multi_corr_expr =
+            FilterExpr::parse("gravy >= 0.5 AND max_hydro_19 >= 1.5 AND aromatic_pct >= 10")
+                .expect("parse");
+        let p1 = build_plan(&single_expr);
+        let p3 = build_plan(&multi_corr_expr);
+        let s1 = p1.est_fused_1d_survival_permille(&stats).unwrap_or(1000);
+        let s3 = p3.est_fused_1d_survival_permille(&stats).unwrap_or(1000);
+        assert!(s3 <= s1, "monotonicity: {s3} <= {s1}");
+        assert!(s3 <= 1000);
+
+        let mixed =
+            FilterExpr::parse("tax_id IN (9606, 10090) AND motif = 'C-x(2)-C' AND seq_id = 42")
+                .expect("parse");
+        let opt = optimize_filter_expr(&mixed);
+        let mixed_plan = build_plan(&opt.expr);
+        // Tier-0 exact seq_id must sort ahead of tax_id IN (...) and motif
+        assert!(
+            matches!(
+                mixed_plan.tier0_exprs.first(),
+                Some(FilterExpr::Pred(FieldPredicate::SeqId(_)))
+            ),
+            "expected seq_id first in tier0_exprs, got {:?}",
+            mixed_plan.tier0_exprs
+        );
     }
 }

@@ -609,6 +609,9 @@ pub(crate) struct FilterArgs {
     /// Output format (`json`, `tsv`, `m8`, `fasta`, `a3m`)
     #[arg(long, value_enum, default_value_t = CliOutputFormat::Json)]
     pub(crate) format: CliOutputFormat,
+    /// Print the optimizer and physical execution plan (`EXPLAIN`) as JSON without scanning
+    #[arg(long)]
+    pub(crate) explain: bool,
 }
 
 #[derive(Args, Debug)]

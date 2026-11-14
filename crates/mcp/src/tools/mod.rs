@@ -23,12 +23,13 @@ use crate::protocol::{
 };
 use pvault_core::types::{ClusterId, SeqId};
 use pvault_query::dsl::{
-    ClusterCountSource, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortChain,
+    ClusterCountSource, ExplainPassesDto, FilterExpr, FilterHistogramPolicy, FilterPageRequest,
+    FilterSortChain, QueryExplainPlanDto,
 };
 use pvault_query::reader::{ClusterSelector, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
-    FederatedDedupMode, MetadataFilterSpec, VaultService, federated_filter_metadata_with_summary,
-    federated_search_prosite,
+    FederatedDedupMode, MetadataFilterSpec, VaultService, federated_explain_filter_metadata,
+    federated_filter_metadata_with_summary, federated_search_prosite,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -253,6 +254,15 @@ impl<S: VaultStorage> McpServer<S> {
             .with_histograms(histogram_policy)
             .with_projection(mask.to_record_projection_chain(sort_chain));
         let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
+        if params.explain {
+            let plan = federated_explain_filter_metadata(
+                targets,
+                Some(target_label),
+                &spec,
+                params.where_clause.as_deref(),
+            )?;
+            return Ok(compact_explain_plan_to_budget(&plan, 3_600));
+        }
         let summary = federated_filter_metadata_with_summary(targets, &spec)?;
 
         let mut motif_patterns = Vec::new();
@@ -429,6 +439,16 @@ impl<S: VaultStorage> McpServer<S> {
             svc.reader(),
             concrete_vault_opt,
         )?;
+        if params.explain {
+            let page = FilterPageRequest::default().with_sort_chain(sort_chain);
+            let explain_spec = spec.with_page(page);
+            let plan = svc.explain_filter_metadata(
+                &explain_spec,
+                concrete_vault_opt,
+                params.where_clause.as_deref(),
+            );
+            return Ok(compact_explain_plan_to_budget(&plan, 3_600));
+        }
 
         if params.prosite_scan_mode.is_some()
             && let Some((motif_raw, rest_expr)) = extract_standalone_prosite_query(&spec.expr)
@@ -493,6 +513,95 @@ impl<S: VaultStorage> McpServer<S> {
     }
 }
 
+fn compact_explain_plan_to_budget(plan: &QueryExplainPlanDto, max_bytes: usize) -> Value {
+    let mut compacted = plan.clone();
+    if let Ok(val) = serde_json::to_value(&compacted)
+        && serde_json::to_vec(&val).is_ok_and(|v| v.len() <= max_bytes)
+    {
+        return val;
+    }
+
+    compacted.truncated = true;
+    if !compacted.or_branches.is_empty() {
+        compacted.total_or_branches = Some(compacted.or_branches.len());
+        compacted.or_branches.truncate(4);
+    }
+    if !compacted.federated_vaults.is_empty() {
+        compacted.total_federated_vaults = Some(compacted.federated_vaults.len());
+        compacted.federated_vaults.truncate(2);
+    }
+    truncate_utf8_preview(&mut compacted.raw_where, 256);
+    truncate_utf8_preview(&mut compacted.optimized_where, 256);
+
+    if let Ok(val) = serde_json::to_value(&compacted)
+        && serde_json::to_vec(&val).is_ok_and(|v| v.len() <= max_bytes)
+    {
+        return val;
+    }
+
+    if let Some(ref mut fused) = compacted.fused_and {
+        truncate_string_list(&mut fused.passes.pass1_cluster, 4);
+        truncate_string_list(&mut fused.passes.pass2_seq_dir, 4);
+        truncate_string_list(&mut fused.passes.pass3a_motifs_and_terminal, 4);
+        truncate_string_list(&mut fused.passes.pass3b_p3d, 4);
+        truncate_string_list(&mut fused.passes.deferred_post_1d, 4);
+        truncate_string_list(&mut fused.passes.deferred_cold_desc, 4);
+        fused.passes.pass0_tier0.truncate(4);
+        fused.passes.pass2_3a_biophys_1d.truncate(4);
+        for item in &mut fused.passes.pass0_tier0 {
+            truncate_utf8_preview(&mut item.expr, 80);
+        }
+    }
+    for branch in &mut compacted.or_branches {
+        truncate_utf8_preview(&mut branch.expr, 80);
+    }
+
+    if let Ok(val) = serde_json::to_value(&compacted)
+        && serde_json::to_vec(&val).is_ok_and(|v| v.len() <= max_bytes)
+    {
+        return val;
+    }
+
+    compacted.or_branches.clear();
+    compacted.federated_vaults.clear();
+    if let Some(ref mut fused) = compacted.fused_and {
+        fused.passes = ExplainPassesDto::default();
+    }
+    truncate_utf8_preview(&mut compacted.raw_where, 96);
+    truncate_utf8_preview(&mut compacted.optimized_where, 96);
+
+    serde_json::to_value(&compacted).unwrap_or_else(|_| {
+        json!({
+            "top_level_strategy": format!("{:?}", plan.top_level_strategy),
+            "short_circuited_empty": plan.short_circuited_empty,
+            "truncated": true
+        })
+    })
+}
+
+fn truncate_utf8_preview(s: &mut String, max_len: usize) {
+    if s.len() <= max_len {
+        return;
+    }
+    let mut end = max_len.saturating_sub(3);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str("...");
+}
+
+fn truncate_string_list(list: &mut Vec<String>, cap: usize) {
+    if list.len() > cap {
+        let rem = list.len() - cap;
+        list.truncate(cap);
+        list.push(format!("... (+{rem} more)"));
+    }
+    for s in list.iter_mut() {
+        truncate_utf8_preview(s, 80);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::protocol::{OverviewIncludeField, OverviewProjectionMask, list_tools_payload};
@@ -516,6 +625,7 @@ mod tests {
                 "prosite_scan_mode",
                 "include",
                 "output_path",
+                "explain",
             ],
         ),
         (
@@ -1193,6 +1303,24 @@ mod tests {
         assert_eq!(cp["target_core_end_1based"].as_u64(), Some(64));
         let ctev_frame = crate::compaction::fit_tool_call_response(json!(99), ctev_val)?;
         assert!(ctev_frame.len() < MAX_MCP_RESPONSE_BYTES);
+
+        // Step 1/6 MCP explain=true < 4096 B ceiling even for huge OR queries
+        let huge_or = (1..=40)
+            .map(|i| format!("(tax_id = {i} AND len >= 10)"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let explain_val = mcp.call_tool(
+            "pvault_filter_metadata",
+            &json!({ "where": huge_or, "explain": true }),
+        )?;
+        assert!(explain_val.get("top_level_strategy").is_some());
+        let explain_frame = crate::compaction::fit_tool_call_response(json!(100), explain_val)?;
+        assert!(
+            explain_frame.len() < MAX_MCP_RESPONSE_BYTES,
+            "explain response {} bytes exceeded {}",
+            explain_frame.len(),
+            MAX_MCP_RESPONSE_BYTES
+        );
 
         Ok(())
     }

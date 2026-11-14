@@ -1448,3 +1448,59 @@ fn test_multi_key_quantized_bucket_boundary_tie_retention_and_pagination() -> an
 
     Ok(())
 }
+
+#[test]
+fn test_explain_tiny_probe_and_or_topk_exactness() -> anyhow::Result<()> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID OptA\n",
+        "#=GF AC PF92001.1\n",
+        "#=GS S1/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS S2/1-20 DE Tax=Mus musculus TaxID=10090\n",
+        "S1/1-20 IIIIIIIIIIVVVVVVVVVV\n",
+        "S2/1-20 DDDDDDDDDDEEEEEEEEEE\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID OptB\n",
+        "#=GF AC PF92002.1\n",
+        "#=GS S3/1-20 DE Tax=Homo sapiens TaxID=9606\n",
+        "#=GS S4/1-20 DE Tax=Danio rerio TaxID=7955\n",
+        "S3/1-20 AAAAAAAAAACCCCCCCCCC\n",
+        "S4/1-20 KKKKKKKKKKRRRRRRRRRR\n",
+        "//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("opt_explain_topk.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let service = VaultService::new(reader);
+
+    // 1. Explain plan inspection across FusedAndPipeline & OrDisjunction
+    let fused_spec =
+        MetadataFilterSpec::parse_where(Some("tax_id = 9606 AND len >= 10 AND gravy > 0"))?;
+    let explain = service.explain_filter_metadata(&fused_spec, None, None);
+    assert_eq!(
+        explain.top_level_strategy,
+        crate::dsl::ExplainTopLevelStrategy::FusedAndPipeline
+    );
+    let fused_info = explain.fused_and.expect("fused_and explain");
+    assert!(!fused_info.passes.pass0_tier0.is_empty());
+    assert!(!fused_info.passes.pass2_3a_biophys_1d.is_empty());
+
+    // 2. Tiny-candidate probe (<= 128) matches full scan
+    let tiny_bm = service.filter_metadata(&fused_spec)?;
+    assert_eq!(tiny_bm.iter().collect::<Vec<_>>(), vec![0, 2]);
+
+    // 3. OR Top-K pushdown equivalence + deduplication across overlapping branches
+    let or_expr =
+        FilterExpr::parse("(tax_id = 9606 AND gravy > -1.0) OR (len = 20 AND gravy <= 5.0)")?;
+    let page = FilterPageRequest::new_interactive(0, Some(2)).with_sort(FilterSortOrder::GravyDesc);
+    let pushed_ids = service.select_sorted_page_raw_ids_for_expr(&or_expr, None, page)?;
+    let union_bm = service.evaluate_filter_expr(&or_expr)?;
+    let full_ids = service.select_sorted_page_raw_ids_with_expr(&union_bm, page, Some(&or_expr))?;
+    assert_eq!(pushed_ids, full_ids);
+
+    Ok(())
+}
