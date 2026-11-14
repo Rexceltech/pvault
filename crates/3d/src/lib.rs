@@ -10,6 +10,8 @@ pub mod morph;
 pub mod nerf;
 pub mod pdb_ingest;
 pub mod picking;
+#[cfg(test)]
+mod proptest_se3;
 pub mod ribbon;
 pub mod sidechain;
 pub mod state3di;

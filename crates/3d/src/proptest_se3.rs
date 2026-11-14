@@ -1,0 +1,353 @@
+//! `SE(3)` Rigid-Motion Invariance Property Tests (`RM-122` Wave 4).
+//!
+//! Verifies that proper rigid transformations `(R in SO(3), t in R^3)` preserve:
+//! 1. `NeRF v2` internal coordinates, `Kabsch TM-score`, and `lDDT`.
+//! 2. `State3Di-v2` 10D continuous descriptors and discrete structural tokens.
+//! 3. `HSE` / `SAP` burial geometry and coordination counts.
+//! 4. `ConstellationSpec` active-site distance bounds and match evaluations.
+
+use crate::constellation::{ConstellationSpec, MAX_CONSTELLATION_DIST_ANGSTROM};
+use crate::hse::compute_spatial_conservation_hse_and_sap;
+use crate::metrics::{LddtInclusionRadius, compute_ca_lddt, compute_kabsch_tm_score};
+use crate::nerf::{
+    AnchoredTorsionFrame, BackboneResidueAtoms, compute_backbone_rmsd, dist,
+    synthesize_ideal_backbone,
+};
+use crate::state3di::{
+    extract_3di_descriptors, extract_3di_sequence, extract_legacy_grid_3di_sequence,
+};
+use proptest::prelude::*;
+use pvault_core::types::Residue;
+
+const CANONICAL_RESIDUES: [Residue; 20] = [
+    Residue::A,
+    Residue::C,
+    Residue::D,
+    Residue::E,
+    Residue::F,
+    Residue::G,
+    Residue::H,
+    Residue::I,
+    Residue::K,
+    Residue::L,
+    Residue::M,
+    Residue::N,
+    Residue::P,
+    Residue::Q,
+    Residue::R,
+    Residue::S,
+    Residue::T,
+    Residue::V,
+    Residue::W,
+    Residue::Y,
+];
+
+fn quaternion_to_so3(quat: [f64; 4]) -> [[f64; 3]; 3] {
+    let norm =
+        (quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3]).sqrt();
+    let (qw, qx, qy, qz) = (
+        quat[0] / norm,
+        quat[1] / norm,
+        quat[2] / norm,
+        quat[3] / norm,
+    );
+    [
+        [
+            1.0 - 2.0 * (qy * qy + qz * qz),
+            2.0 * (qx * qy - qz * qw),
+            2.0 * (qx * qz + qy * qw),
+        ],
+        [
+            2.0 * (qx * qy + qz * qw),
+            1.0 - 2.0 * (qx * qx + qz * qz),
+            2.0 * (qy * qz - qx * qw),
+        ],
+        [
+            2.0 * (qx * qz - qy * qw),
+            2.0 * (qy * qz + qx * qw),
+            1.0 - 2.0 * (qx * qx + qy * qy),
+        ],
+    ]
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Rigid-body transformed coordinates are bounded in Angstroms and fit in f32"
+)]
+fn transform_point(p: [f32; 3], rot: &[[f64; 3]; 3], trans: [f64; 3]) -> [f32; 3] {
+    let px = f64::from(p[0]);
+    let py = f64::from(p[1]);
+    let pz = f64::from(p[2]);
+    [
+        (rot[0][0] * px + rot[0][1] * py + rot[0][2] * pz + trans[0]) as f32,
+        (rot[1][0] * px + rot[1][1] * py + rot[1][2] * pz + trans[1]) as f32,
+        (rot[2][0] * px + rot[2][1] * py + rot[2][2] * pz + trans[2]) as f32,
+    ]
+}
+
+fn transform_atoms(
+    atoms: &[BackboneResidueAtoms],
+    rot: &[[f64; 3]; 3],
+    trans: [f64; 3],
+) -> Vec<BackboneResidueAtoms> {
+    atoms
+        .iter()
+        .map(|a| BackboneResidueAtoms {
+            n: transform_point(a.n, rot, trans),
+            ca: transform_point(a.ca, rot, trans),
+            c: transform_point(a.c, rot, trans),
+            o: transform_point(a.o, rot, trans),
+            cb: transform_point(a.cb, rot, trans),
+        })
+        .collect()
+}
+
+fn arb_so3_se3() -> impl Strategy<Value = ([[f64; 3]; 3], [f64; 3])> {
+    let q_comp = -1.0f64..=1.0f64;
+    let t_comp = -500.0f64..=500.0f64;
+    (
+        (q_comp.clone(), q_comp.clone(), q_comp.clone(), q_comp)
+            .prop_filter("non-degenerate quaternion", |(w, x, y, z)| {
+                w * w + x * x + y * y + z * z > 1e-4
+            })
+            .prop_map(|(w, x, y, z)| quaternion_to_so3([w, x, y, z])),
+        (t_comp.clone(), t_comp.clone(), t_comp).prop_map(|(tx, ty, tz)| [tx, ty, tz]),
+    )
+}
+
+fn arb_chain(
+    min_len: usize,
+    max_len: usize,
+) -> impl Strategy<Value = (Vec<Residue>, Vec<BackboneResidueAtoms>, Vec<f32>)> {
+    let res_strat = (0..CANONICAL_RESIDUES.len()).prop_map(|i| CANONICAL_RESIDUES[i]);
+    let angle_strat = (
+        -std::f32::consts::PI..=std::f32::consts::PI,
+        -std::f32::consts::PI..=std::f32::consts::PI,
+        // Keep omega near trans peptide bond (pi +- 0.1 rad) for physical chains
+        (std::f32::consts::PI - 0.1)..=(std::f32::consts::PI + 0.1),
+    );
+    let entropy_strat = 0.0f32..=4.32f32;
+    proptest::collection::vec((res_strat, angle_strat, entropy_strat), min_len..=max_len).prop_map(
+        |items| {
+            let mut seq = Vec::with_capacity(items.len());
+            let mut angles = Vec::with_capacity(items.len());
+            let mut entropies = Vec::with_capacity(items.len());
+            for (r, ang, ent) in items {
+                seq.push(r);
+                angles.push(ang);
+                entropies.push(ent);
+            }
+            let atoms = synthesize_ideal_backbone(&seq, &angles);
+            (seq, atoms, entropies)
+        },
+    )
+}
+
+fn residue_code(r: Residue) -> char {
+    char::from(r.to_ascii_lower()).to_ascii_uppercase()
+}
+
+proptest! {
+    #[test]
+    fn prop_se3_invariance_nerf_tm_lddt(
+        (seq, atoms, _) in arb_chain(6, 40),
+        (rot, trans) in arb_so3_se3(),
+    ) {
+        let atoms_xform = transform_atoms(&atoms, &rot, trans);
+
+        // 1. Direct SE(3) invariance of lDDT and Kabsch TM-score
+        let lddt = compute_ca_lddt(&atoms, &atoms_xform, LddtInclusionRadius::default());
+        prop_assert!(
+            lddt.global_lddt >= 0.999 && lddt.min_residue_lddt >= 0.999,
+            "lDDT not SE(3) invariant: global={}, min={}",
+            lddt.global_lddt,
+            lddt.min_residue_lddt
+        );
+
+        let tm = compute_kabsch_tm_score(&atoms, &atoms_xform);
+        prop_assert!(
+            tm.tm_score >= 0.999 && tm.superposed_rmsd <= 1e-2,
+            "Kabsch TM-score not SE(3) invariant: tm={}, rmsd={}",
+            tm.tm_score,
+            tm.superposed_rmsd
+        );
+
+        // 2. NeRF v2 round-trip invariance under SE(3)
+        let frame_orig = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None)
+            .expect("orig from_cartesian");
+        let frame_xform = AnchoredTorsionFrame::from_cartesian(&seq, &atoms_xform, None)
+            .expect("xform from_cartesian");
+
+        let recon_orig = frame_orig.reconstruct_full(&seq).expect("orig reconstruct");
+        let recon_xform = frame_xform.reconstruct_full(&seq).expect("xform reconstruct");
+
+        let tm_recon = compute_kabsch_tm_score(&recon_orig, &recon_xform);
+        prop_assert!(
+            tm_recon.tm_score >= 0.995,
+            "NeRF reconstructed TM-score diverged under SE(3): tm={}, rmsd={}",
+            tm_recon.tm_score,
+            tm_recon.superposed_rmsd
+        );
+
+        let rmsd_orig = compute_backbone_rmsd(&atoms, &recon_orig);
+        let rmsd_xform = compute_backbone_rmsd(&atoms_xform, &recon_xform);
+        prop_assert!(
+            (rmsd_orig - rmsd_xform).abs() <= 0.05,
+            "NeRF reconstruction RMSD differed under SE(3): {rmsd_orig} vs {rmsd_xform}"
+        );
+    }
+
+    #[test]
+    fn prop_se3_invariance_state3di(
+        (_, atoms, _) in arb_chain(8, 40),
+        (rot, trans) in arb_so3_se3(),
+    ) {
+        let atoms_xform = transform_atoms(&atoms, &rot, trans);
+
+        // Continuous 10D descriptors must be SE(3)-invariant up to f32 rounding
+        // (allow at most 1 residue to experience a nearest-neighbor distance tie-break flip).
+        let desc1 = extract_3di_descriptors(&atoms);
+        let desc2 = extract_3di_descriptors(&atoms_xform);
+        prop_assert_eq!(desc1.len(), desc2.len());
+        let mut desc_tie_flips = 0usize;
+        for (i, (d1, d2)) in desc1.iter().zip(desc2.iter()).enumerate() {
+            match (d1, d2) {
+                (Some(a), Some(b)) => {
+                    let diverged = a
+                        .0
+                        .iter()
+                        .zip(b.0.iter())
+                        .any(|(&va, &vb)| (va - vb).abs() > 1e-3);
+                    if diverged {
+                        desc_tie_flips += 1;
+                    }
+                }
+                (None, None) => {}
+                _ => prop_assert!(false, "3Di descriptor presence differed at residue {i}"),
+            }
+        }
+        prop_assert!(
+            desc_tie_flips <= 1,
+            "3Di descriptors diverged at {desc_tie_flips} residues under SE(3)"
+        );
+
+        // Discrete tokens: allow at most 2 Voronoi/tie-break boundary flips on random f32 noise
+        let tok1 = extract_3di_sequence(&atoms);
+        let tok2 = extract_3di_sequence(&atoms_xform);
+        let mismatches = tok1.iter().zip(tok2.iter()).filter(|(a, b)| a != b).count();
+        prop_assert!(
+            mismatches <= 2,
+            "State3Di tokens had {mismatches} mismatches under SE(3) (len={})",
+            tok1.len()
+        );
+
+        let leg1 = extract_legacy_grid_3di_sequence(&atoms);
+        let leg2 = extract_legacy_grid_3di_sequence(&atoms_xform);
+        let leg_mismatches = leg1.iter().zip(leg2.iter()).filter(|(a, b)| a != b).count();
+        prop_assert!(
+            leg_mismatches <= 2,
+            "Legacy State3Di tokens had {leg_mismatches} mismatches under SE(3)"
+        );
+    }
+
+    #[test]
+    fn prop_se3_invariance_hse_and_sap(
+        (seq, atoms, entropies) in arb_chain(8, 36),
+        (rot, trans) in arb_so3_se3(),
+    ) {
+        let atoms_xform = transform_atoms(&atoms, &rot, trans);
+
+        let (hot1, sum1) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), Some(&entropies));
+        let (hot2, sum2) =
+            compute_spatial_conservation_hse_and_sap(&atoms_xform, Some(&seq), Some(&entropies));
+
+        prop_assert_eq!(hot1.len(), hot2.len());
+        prop_assert!((sum1.mean_coord_8a - sum2.mean_coord_8a).abs() <= 1.0);
+        prop_assert!((sum1.mean_hse_up - sum2.mean_hse_up).abs() <= 1.0);
+        let any_boundary_crossed = hot1.iter().zip(hot2.iter()).any(|(a, b)| {
+            a.coord_8a != b.coord_8a
+                || a.coord_10a != b.coord_10a
+                || a.hse_up != b.hse_up
+                || a.hse_down != b.hse_down
+        });
+        let sap_tol = if any_boundary_crossed { 1.5 } else { 0.05 };
+        for (i, (h1, h2)) in hot1.iter().zip(hot2.iter()).enumerate() {
+            prop_assert!(
+                h1.hse_up.abs_diff(h2.hse_up) <= 1 && h1.hse_down.abs_diff(h2.hse_down) <= 1,
+                "HSE counts differed at {i}: ({}, {}) vs ({}, {})",
+                h1.hse_up,
+                h1.hse_down,
+                h2.hse_up,
+                h2.hse_down
+            );
+            prop_assert!(
+                h1.coord_8a.abs_diff(h2.coord_8a) <= 1 && h1.coord_10a.abs_diff(h2.coord_10a) <= 1,
+                "Coord counts differed at {i}: ({}, {}) vs ({}, {})",
+                h1.coord_8a,
+                h1.coord_10a,
+                h2.coord_8a,
+                h2.coord_10a
+            );
+            prop_assert!(
+                (h1.sap_8a - h2.sap_8a).abs() <= sap_tol,
+                "SAP-8A differed at {i}: {} vs {} (any_boundary_crossed={any_boundary_crossed})",
+                h1.sap_8a,
+                h2.sap_8a
+            );
+        }
+    }
+
+    #[test]
+    fn prop_se3_invariance_constellation_matching(
+        (seq, atoms, _) in arb_chain(8, 30),
+        (rot, trans) in arb_so3_se3(),
+        idx_seed in (0usize..30, 0usize..30, 0usize..30),
+    ) {
+        let n = seq.len();
+        let mut idxs = [idx_seed.0 % n, idx_seed.1 % n, idx_seed.2 % n];
+        idxs.sort_unstable();
+        if idxs[0] == idxs[1] || idxs[1] == idxs[2] {
+            return Ok(());
+        }
+        let (i, j, k) = (idxs[0], idxs[1], idxs[2]);
+        let dij = dist(atoms[i].ca, atoms[j].ca);
+        let djk = dist(atoms[j].ca, atoms[k].ca);
+        let dik = dist(atoms[i].ca, atoms[k].ca);
+        let max_allowed = MAX_CONSTELLATION_DIST_ANGSTROM - 1.0;
+        if dij > max_allowed || djk > max_allowed || dik > max_allowed || dij < 1.0 || djk < 1.0 || dik < 1.0 {
+            return Ok(());
+        }
+
+        let spec_str = format!(
+            "{}{}-{}{}:{:.2}..{:.2}@CA, {}{}-{}{}:{:.2}..{:.2}@CA, {}{}-{}{}:{:.2}..{:.2}@CA",
+            i + 1, residue_code(seq[i]),
+            j + 1, residue_code(seq[j]),
+            (dij - 0.5).max(0.5), dij + 0.5,
+            j + 1, residue_code(seq[j]),
+            k + 1, residue_code(seq[k]),
+            (djk - 0.5).max(0.5), djk + 0.5,
+            i + 1, residue_code(seq[i]),
+            k + 1, residue_code(seq[k]),
+            (dik - 0.5).max(0.5), dik + 0.5,
+        );
+        let spec = ConstellationSpec::parse(&spec_str).expect("valid constellation spec");
+        let atoms_xform = transform_atoms(&atoms, &rot, trans);
+
+        let m_orig = spec.evaluate_stage2_match(&seq, &atoms, 0);
+        let m_xform = spec.evaluate_stage2_match(&seq, &atoms_xform, 0);
+        prop_assert_eq!(m_orig.is_some(), m_xform.is_some());
+        if let (Some(mo), Some(mx)) = (m_orig, m_xform) {
+            prop_assert_eq!(mo.len(), mx.len());
+            for (c1, c2) in mo.iter().zip(mx.iter()) {
+                prop_assert_eq!(c1.pos_a_1based, c2.pos_a_1based);
+                prop_assert_eq!(c1.pos_b_1based, c2.pos_b_1based);
+                prop_assert!(
+                    (c1.distance_angstroms - c2.distance_angstroms).abs() <= 1e-2,
+                    "Constellation measured dist differed: {} vs {}",
+                    c1.distance_angstroms,
+                    c2.distance_angstroms
+                );
+            }
+        }
+    }
+}

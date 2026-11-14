@@ -216,16 +216,17 @@ impl<'a> SortedStemJoinCursor<'a> {
                 self.load_bucket(target_b);
             }
         } else {
+            self.slot_cursor = 0;
             if self.meta.bucket_first_stem_gt_non_prefix(0, stem) {
+                self.cached_bucket_idx = None;
                 return None;
             }
             let cand_b = self.meta.find_candidate_bucket_by_stem(stem);
             if self.meta.bucket_first_stem_gt_non_prefix(cand_b, stem) {
+                self.cached_bucket_idx = None;
                 return None;
             }
-            if self.cached_bucket_idx == Some(cand_b) {
-                self.slot_cursor = 0;
-            } else {
+            if self.cached_bucket_idx != Some(cand_b) {
                 self.load_bucket(cand_b);
             }
         }
@@ -509,5 +510,168 @@ mod tests {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod proptest_stem_join {
+    use super::*;
+    use crate::metadata::{CsrStringSpool, HeaderPageCodec, StreamingMetadataBuilder};
+    use proptest::prelude::*;
+    use pvault_core::types::TaxId;
+    use std::collections::HashMap;
+
+    fn arb_accession_record() -> impl Strategy<Value = String> {
+        let base_id = (0u16..80).prop_map(|n| format!("P{n:05}"));
+        let isoform = prop_oneof![Just(String::new()), (1u8..=4).prop_map(|i| format!("-{i}")),];
+        let species = prop_oneof![
+            Just(String::new()),
+            Just("_HUMAN".to_owned()),
+            Just("_MOUSE".to_owned()),
+            Just("_ECOLI".to_owned()),
+            Just("_YEAST".to_owned()),
+        ];
+        let prefix = prop_oneof![Just(""), Just("sp|"), Just("tr|")];
+        let range = prop_oneof![
+            Just(String::new()),
+            (1u16..=50, 10u16..=80).prop_map(|(s, span)| format!("/{s}-{}", s + span)),
+        ];
+        (prefix, base_id, isoform, species, range).prop_map(|(pfx, id, iso, sp, rng)| {
+            if pfx.is_empty() {
+                format!("{id}{iso}{sp}{rng}")
+            } else {
+                let gene = if sp.is_empty() { "PROT" } else { "GENE" };
+                format!("{pfx}{id}{iso}|{gene}{sp}{rng}")
+            }
+        })
+    }
+
+    fn arb_probe() -> impl Strategy<Value = String> {
+        prop_oneof![
+            (0u16..90).prop_map(|n| format!("P{n:05}")),
+            (0u16..80, 1u8..=4).prop_map(|(n, i)| format!("P{n:05}-{i}")),
+            (0u16..80).prop_map(|n| format!("P{n:05}_HUMAN")),
+            (0u16..80).prop_map(|n| format!("sp|P{n:05}|GENE_HUMAN")),
+            (0u16..80).prop_map(|n| format!("P{n:04}")), // shorter prefix
+            Just("AAA_BEFORE".to_owned()),
+            Just("ZZZ_AFTER".to_owned()),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+        #[test]
+        fn prop_sorted_stem_join_cursor_matches_stateless_and_exact_oracle(
+            accs in proptest::collection::vec(arb_accession_record(), 1..=160),
+            mut probes in proptest::collection::vec(arb_probe(), 1..=20),
+            sort_probes in any::<bool>(),
+            limit_val in prop_oneof![Just(1u32), Just(4u32), Just(16u32), Just(512u32)],
+        ) {
+            let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+            let mut first_sid_by_exact: HashMap<String, SeqId> = HashMap::new();
+            for (idx, acc) in accs.iter().enumerate() {
+                builder
+                    .push_sequence(acc, "desc", TaxId::new(9606), None, 60)
+                    .expect("push_sequence");
+                let sid = SeqId::new(u32::try_from(idx).expect("idx fits u32")).expect("valid SeqId");
+                first_sid_by_exact.entry(acc.clone()).or_insert(sid);
+            }
+            let bytes = builder.finish(CsrStringSpool::new()).expect("finish");
+            let index = MetadataIndex::from_bytes(&bytes).expect("from_bytes");
+
+            if sort_probes {
+                probes.sort();
+            }
+
+            let limit = NonZeroU32::new(limit_val).expect("non-zero");
+            let mut cursor = SortedStemJoinCursor::new(&index);
+
+            for probe in &probes {
+                // 1. Stateful scan_stem_matches vs fresh stateless scan_stem_matches
+                let mut expected = Vec::new();
+                SortedStemJoinCursor::new(&index).scan_stem_matches(probe, limit, |e| {
+                    expected.push((
+                        e.seq_id,
+                        e.stem_with_species.to_owned(),
+                        e.domain_range.map(|r| (r.start, r.span)),
+                    ));
+                });
+
+                let mut actual = Vec::new();
+                cursor.scan_stem_matches(probe, limit, |e| {
+                    actual.push((
+                        e.seq_id,
+                        e.stem_with_species.to_owned(),
+                        e.domain_range.map(|r| (r.start, r.span)),
+                    ));
+                });
+
+                prop_assert_eq!(
+                    actual.len().min(limit_val as usize),
+                    actual.len(),
+                    "scan_stem_matches exceeded limit"
+                );
+                prop_assert_eq!(
+                    actual,
+                    expected,
+                    "SortedStemJoinCursor scan_stem_matches mismatch on probe '{}'",
+                    probe
+                );
+
+                // 2. Stateful lookup_exact_monotonic vs index.lookup_accession
+                prop_assert_eq!(
+                    cursor.lookup_exact_monotonic(probe),
+                    index.lookup_accession(probe),
+                    "lookup_exact_monotonic mismatch on probe '{}'",
+                    probe
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_non_monotonic_early_none_resets_cursor_and_cached_bucket() {
+        // Regression 1: non-monotonic early-None before bucket 0 must reset slot_cursor.
+        let mut b1 = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        b1.push_sequence("P00074", "d", TaxId::new(9606), None, 60)
+            .expect("push");
+        b1.push_sequence("sp|P00000|PROT", "d", TaxId::new(9606), None, 60)
+            .expect("push");
+        let idx1 = MetadataIndex::from_bytes(&b1.finish(CsrStringSpool::new()).expect("finish"))
+            .expect("from_bytes");
+        let mut c1 = SortedStemJoinCursor::new(&idx1);
+        let limit = NonZeroU32::new(1).expect("non-zero");
+        for probe in ["ZZZ_AFTER", "P00000", "P00074"] {
+            let mut got = Vec::new();
+            c1.scan_stem_matches(probe, limit, |e| got.push(e.seq_id));
+            let mut exp = Vec::new();
+            SortedStemJoinCursor::new(&idx1)
+                .scan_stem_matches(probe, limit, |e| exp.push(e.seq_id));
+            assert_eq!(got, exp, "mismatch on probe {probe}");
+        }
+
+        // Regression 2: non-monotonic early-None from bucket 1 must invalidate cached_bucket_idx.
+        let mut b2 = StreamingMetadataBuilder::new(HeaderPageCodec::Lz4);
+        b2.push_sequence("P00001-2_YEAST", "d", TaxId::new(9606), None, 60)
+            .expect("push");
+        for i in 0..130u32 {
+            b2.push_sequence(&format!("P{i:05}"), "d", TaxId::new(9606), None, 60)
+                .expect("push");
+        }
+        b2.push_sequence("sp|P00047|GENE_HUMAN", "d", TaxId::new(9606), None, 60)
+            .expect("push");
+        let idx2 = MetadataIndex::from_bytes(&b2.finish(CsrStringSpool::new()).expect("finish"))
+            .expect("from_bytes");
+        let mut c2 = SortedStemJoinCursor::new(&idx2);
+        let limit4 = NonZeroU32::new(4).expect("non-zero");
+        for probe in ["sp|P00047|GENE_HUMAN", "AAA_BEFORE", "P00001-2"] {
+            let mut got = Vec::new();
+            c2.scan_stem_matches(probe, limit4, |e| got.push(e.seq_id));
+            let mut exp = Vec::new();
+            SortedStemJoinCursor::new(&idx2)
+                .scan_stem_matches(probe, limit4, |e| exp.push(e.seq_id));
+            assert_eq!(got, exp, "multi-bucket mismatch on probe {probe}");
+        }
     }
 }
