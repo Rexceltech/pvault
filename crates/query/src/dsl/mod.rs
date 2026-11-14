@@ -6,6 +6,8 @@ pub mod explain;
 pub mod optimizer;
 pub mod parser;
 pub mod presets;
+#[cfg(test)]
+mod proptest_oracle;
 
 pub use ast::{
     ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, CompOp,

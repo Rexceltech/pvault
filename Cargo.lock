@@ -1193,6 +1193,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "object_store",
+ "proptest",
  "pvault-3d",
  "pvault-codec",
  "pvault-core",
@@ -1240,6 +1241,7 @@ name = "pvault-test-utils"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "proptest",
  "pvault-core",
  "pvault-ingest",
  "pvault-storage",

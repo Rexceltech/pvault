@@ -1,6 +1,8 @@
 //! Shared deterministic corpus generators and test fixtures for `pvault`
 //! single-binary integration suites.
 
+pub mod proptest_strategies;
+
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::types::{Residue, SubRank, TopologyMode};
 pub use pvault_ingest::stockholm::{IngestCluster, IngestMember, parse_stockholm_stream};
