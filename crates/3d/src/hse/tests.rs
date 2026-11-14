@@ -811,3 +811,136 @@ fn test_gapped_cys80_cys95_disulfide_and_broken_helix_contiguity_guards() {
         detect_3d_metal_and_disulfide_anchor_spans_with_gaps(&atoms, &seq, None, None, &gaps);
     assert_eq!(ss_spans, vec![[4, 5]]);
 }
+
+fn make_gapped_antiparallel_sheet() -> Vec<BackboneResidueAtoms> {
+    let deg = PI / 180.0;
+    let strand_seq = vec![Residue::V; 3];
+    let strand_angles = vec![(-135.0 * deg, 135.0 * deg, PI); 3];
+    let strand_a = synthesize_ideal_backbone(&strand_seq, &strand_angles);
+    let mut strand_b = strand_a.clone();
+    strand_b.reverse();
+    for at in &mut strand_b {
+        for pt in [&mut at.n, &mut at.ca, &mut at.c, &mut at.o, &mut at.cb] {
+            pt[1] += 4.8;
+        }
+    }
+    let mut gapped_sheet = strand_a;
+    gapped_sheet.extend(strand_b);
+    gapped_sheet
+}
+
+#[test]
+fn test_nicked_helix_and_gapped_beta_hairpin_core_guards() {
+    use pvault_core::types::PolymerGapRun;
+
+    let seq_hx = vec![Residue::A; 8];
+    let deg = PI / 180.0;
+    let angles_hx = vec![(-57.0 * deg, -47.0 * deg, PI); 8];
+    let mut nicked_hx = synthesize_ideal_backbone(&seq_hx, &angles_hx);
+    assert!(is_alpha_helical_i_i4_segment(&nicked_hx, 1));
+    assert!(is_helical_or_sheet_core(&nicked_hx, 3));
+    nicked_hx[3].c = [
+        nicked_hx[4].n[0] + 3.1,
+        nicked_hx[4].n[1],
+        nicked_hx[4].n[2],
+    ];
+    assert!(
+        crate::nerf::dist(nicked_hx[3].ca, nicked_hx[4].ca) <= 4.5,
+        "CA-CA remains <= 4.5 A while C-N is nicked (> 2.5 A)"
+    );
+    assert!(!is_alpha_helical_i_i4_segment(&nicked_hx, 1));
+    assert!(!is_helical_or_sheet_core(&nicked_hx, 3));
+
+    let gapped_sheet = make_gapped_antiparallel_sheet();
+    let sheet_gap = [PolymerGapRun::new(3, 3)];
+    assert!(
+        is_helical_or_sheet_core_with_gaps(&gapped_sheet, 2, &sheet_gap),
+        "beta-strand residue adjacent to unmodeled turn must pair across gap via polymer_sep >= 3"
+    );
+}
+
+#[test]
+fn test_serp_break_isolation_and_uncanonicalized_gap_runs() {
+    use crate::constellation::ConstellationSpec;
+    use crate::state3di::extract_3di_sequence_with_gaps;
+    use pvault_core::types::PolymerGapRun;
+
+    let deg = PI / 180.0;
+    let loop_seq = [
+        Residue::G,
+        Residue::K,
+        Residue::E,
+        Residue::Q,
+        Residue::K,
+        Residue::G,
+    ];
+    let loop_angles = vec![(-75.0 * deg, 145.0 * deg, PI); 6];
+    let loop_atoms = synthesize_ideal_backbone(&loop_seq, &loop_angles);
+    let (loop_hotspots, _) =
+        compute_spatial_conservation_hse_and_sap(&loop_atoms, Some(&loop_seq), None);
+    let priors: Vec<ResidueEvolutionaryPrior> = loop_seq
+        .iter()
+        .enumerate()
+        .map(|(i, &wt)| ResidueEvolutionaryPrior {
+            construct_pos_1based: u16::try_from(i + 1).unwrap(),
+            wt_residue: wt,
+            aa_log2_odds: [0.5; 20],
+            aa_freq_pct: [12; 20],
+            shannon_entropy_bits: 1.85,
+            occupancy: 0.90,
+            is_protected_site: false,
+            has_msa_coverage: true,
+        })
+        .collect();
+    assert!(
+        !detect_serp_crystallization_patches(
+            &loop_atoms,
+            &loop_hotspots,
+            &priors,
+            PerResidue3dQuality::Unannotated,
+        )
+        .is_empty()
+    );
+    let mid_break = [PolymerGapRun::new(3, 4)];
+    let gapped_patches = detect_serp_crystallization_patches_with_gaps(
+        &loop_atoms,
+        &loop_hotspots,
+        &priors,
+        PerResidue3dQuality::Unannotated,
+        &mid_break,
+    );
+    assert!(
+        gapped_patches
+            .iter()
+            .all(|p| p.end_1based <= 3 || p.start_1based >= 4),
+        "SERp patches must never span across PolymerGapRun at atom_idx = 3: {gapped_patches:?}"
+    );
+
+    let gapped_sheet = make_gapped_antiparallel_sheet();
+    let messy_gaps = [
+        PolymerGapRun::new(0, 9),
+        PolymerGapRun::new(99, 5),
+        PolymerGapRun::new(3, 1),
+        PolymerGapRun::new(1, 0),
+        PolymerGapRun::new(3, 2),
+    ];
+    let canon_gaps = [PolymerGapRun::new(1, 0), PolymerGapRun::new(3, 3)];
+    assert_eq!(
+        extract_3di_sequence_with_gaps(&gapped_sheet, &messy_gaps),
+        extract_3di_sequence_with_gaps(&gapped_sheet, &canon_gaps)
+    );
+    assert_eq!(
+        is_helical_or_sheet_core_with_gaps(&gapped_sheet, 2, &messy_gaps),
+        is_helical_or_sheet_core_with_gaps(&gapped_sheet, 2, &canon_gaps)
+    );
+    let spec = ConstellationSpec::parse("1V-7V:3.0..12.0").unwrap();
+    let val_seq = [Residue::V; 6];
+    assert_eq!(
+        spec.matches_stage1_residues_with_gaps(&val_seq, 0, &messy_gaps),
+        spec.matches_stage1_residues_with_gaps(&val_seq, 0, &canon_gaps)
+    );
+    assert_eq!(
+        spec.evaluate_stage2_match_with_gaps(&val_seq, &gapped_sheet, 0, &messy_gaps),
+        spec.evaluate_stage2_match_with_gaps(&val_seq, &gapped_sheet, 0, &canon_gaps)
+    );
+}

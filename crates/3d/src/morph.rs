@@ -11,8 +11,9 @@ use crate::metrics::UnitQuaternion;
 use crate::nerf::{
     ANCHOR_STRIDE, AnchoredTorsionFrame, BOND_ANGLE_N_CA_C, BOND_LEN_CA_C, BOND_LEN_N_CA,
     BackboneResidueAtoms, PolymerGapRun, QuantizedAngle, QuantizedBondAngleResiduals,
-    QuantizedResidueTorsion, RigidAnchor, classify_secondary_structure, cross, dot, normalize,
-    quantize_rama_basin, sub, synthesize_ideal_backbone,
+    QuantizedResidueTorsion, RigidAnchor, canonicalize_polymer_gap_runs,
+    classify_secondary_structure, cross, dot, normalize, quantize_rama_basin, sub,
+    synthesize_ideal_backbone,
 };
 use pvault_core::types::Residue;
 use serde::{Deserialize, Serialize};
@@ -461,7 +462,9 @@ pub fn morph_torsion_frames_to_cartesian(
     let b_valid =
         !frame_b.anchors.is_empty() && frame_b.anchors.len() == frame_b.anchor_residues.len();
     if a_valid && b_valid {
-        let gap_runs = merge_sorted_gap_runs(&frame_a.gap_runs, &frame_b.gap_runs);
+        let canon_ga = canonicalize_polymer_gap_runs(&frame_a.gap_runs, n);
+        let canon_gb = canonicalize_polymer_gap_runs(&frame_b.gap_runs, n);
+        let gap_runs = merge_sorted_gap_runs(canon_ga.as_ref(), canon_gb.as_ref());
         zero_cross_break_residuals(&mut bond_residuals, &gap_runs);
         let (anchors, anchor_residues) = if frame_a.anchor_residues == frame_b.anchor_residues {
             let interp: Vec<RigidAnchor> = frame_a

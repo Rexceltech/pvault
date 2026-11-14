@@ -60,17 +60,11 @@ pub fn evaluate_3d_geometry_report(
     )
 }
 
-/// Evaluates 3D residue pair distances, `3Di` state prefixes, conformational comparison, and
-/// $8.0\text{ \AA}$ contact-pooled conservation / `HSE × H` hotspot summary (`RM-44`).
-pub fn evaluate_3d_geometry_report_with_entropy(
-    seq_id: u32,
-    accession: String,
+fn measure_requested_contact_pairs(
     seq_residues: &[Residue],
-    ensemble: &StoredEnsemble3D,
-    precomputed_3di: Option<&[State3Di]>,
+    state0: &pvault_3d::nerf::AnchoredTorsionFrame,
     contact_pairs: &[ResidueContactQuery],
-    col_entropies: Option<&[f32]>,
-) -> anyhow::Result<Geometry3dReportDto> {
+) -> anyhow::Result<Vec<ResidueContactMeasurementDto>> {
     let seq_len = seq_residues.len();
     for pair in contact_pairs {
         let r1_0 = pair.r1.to_0based().as_usize();
@@ -88,12 +82,8 @@ pub fn evaluate_3d_geometry_report_with_entropy(
     for pair in contact_pairs {
         let r1_0 = pair.r1.to_0based().as_usize();
         let r2_0 = pair.r2.to_0based().as_usize();
-        let seg1 = ensemble
-            .state0
-            .reconstruct_segment(seq_residues, r1_0..r1_0 + 1)?;
-        let seg2 = ensemble
-            .state0
-            .reconstruct_segment(seq_residues, r2_0..r2_0 + 1)?;
+        let seg1 = state0.reconstruct_segment(seq_residues, r1_0..r1_0 + 1)?;
+        let seg2 = state0.reconstruct_segment(seq_residues, r2_0..r2_0 + 1)?;
         let a1 = &seg1[0];
         let a2 = &seg2[0];
 
@@ -106,15 +96,34 @@ pub fn evaluate_3d_geometry_report_with_entropy(
             r1: pair.r1.get(),
             r2: pair.r2.get(),
             anchor_blocks_decoded: [
-                ensemble.state0.anchor_block_index(r1_0),
-                ensemble.state0.anchor_block_index(r2_0),
+                state0.anchor_block_index(r1_0),
+                state0.anchor_block_index(r2_0),
             ],
             ca_ca_angstroms: ca_rounded,
             cb_cb_angstroms: cb_rounded,
             contact_8a: cb_dist <= 8.0,
         });
     }
+    Ok(pair_distances)
+}
 
+/// Evaluates 3D residue pair distances, `3Di` state prefixes, conformational comparison, and
+/// $8.0\text{ \AA}$ contact-pooled conservation / `HSE × H` hotspot summary (`RM-44`).
+pub fn evaluate_3d_geometry_report_with_entropy(
+    seq_id: u32,
+    accession: String,
+    seq_residues: &[Residue],
+    ensemble: &StoredEnsemble3D,
+    precomputed_3di: Option<&[State3Di]>,
+    contact_pairs: &[ResidueContactQuery],
+    col_entropies: Option<&[f32]>,
+) -> anyhow::Result<Geometry3dReportDto> {
+    let seq_len = seq_residues.len();
+    let pair_distances =
+        measure_requested_contact_pairs(seq_residues, &ensemble.state0, contact_pairs)?;
+
+    let canon_gap_runs =
+        pvault_core::types::canonicalize_polymer_gap_runs(&ensemble.state0.gap_runs, seq_len);
     let mut full_atoms0_state = FullChainAtomsState::NotMaterialized;
     let computed_3di;
     let states_3di: &[State3Di] = match precomputed_3di {
@@ -122,7 +131,7 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         _ => {
             let full_atoms0 =
                 full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
-            computed_3di = extract_3di_sequence_with_gaps(full_atoms0, &ensemble.state0.gap_runs);
+            computed_3di = extract_3di_sequence_with_gaps(full_atoms0, canon_gap_runs.as_ref());
             &computed_3di
         }
     };
@@ -159,7 +168,7 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         pvault_3d::compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
             residues: Some(seq_residues),
             col_entropies,
-            polymer_gap_runs: &ensemble.state0.gap_runs,
+            polymer_gap_runs: canon_gap_runs.as_ref(),
             ..HseSapInput::new(full_atoms0)
         });
 
@@ -175,6 +184,7 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
         constellation_matches: Vec::new(),
+        polymer_gap_runs: canon_gap_runs.into_owned(),
     })
 }
 

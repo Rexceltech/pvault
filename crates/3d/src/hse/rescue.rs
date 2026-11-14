@@ -9,10 +9,10 @@ use super::dto::{
     ResidueEvolutionaryPrior, ResidueSpatialHotspot, SAP_8A_PATCH_THRESHOLD,
     SURFACE_LIABILITY_HSE_UP_MAX, SerpPatchDto, compute_experimental_bfactor_z_scores,
 };
-use super::exposure::is_helical_or_sheet_core;
+use super::exposure::{is_helical_or_sheet_core_canonical, is_peptide_window_contiguous};
 use crate::nerf::BackboneResidueAtoms;
 use pvault_core::KYTE_DOOLITTLE_HYDROPATHY;
-use pvault_core::types::Residue;
+use pvault_core::types::{PolymerGapRun, Residue, canonicalize_polymer_gap_runs};
 
 /// Candidate polar/charged solubilizing target amino acids (`D, E, K, R, N, Q, S, T, H`) for
 /// `E16` PROSS surface aggregation patch rescue.
@@ -131,6 +131,8 @@ const fn is_serp_high_entropy_residue(res: Residue) -> bool {
 }
 
 struct SerpEvalInputs<'a> {
+    atoms: &'a [BackboneResidueAtoms],
+    gap_runs: &'a [PolymerGapRun],
     core_mask: &'a [bool],
     hotspots: &'a [ResidueSpatialHotspot],
     priors: &'a [ResidueEvolutionaryPrior],
@@ -175,7 +177,7 @@ fn evaluate_serp_window(
 ) -> Option<(f32, SerpPatchDto)> {
     let end = start + win_len;
     let first_pos = inp.priors[start].construct_pos_1based;
-    if first_pos == 0 {
+    if first_pos == 0 || !is_peptide_window_contiguous(inp.atoms, start, end - 1, inp.gap_runs) {
         return None;
     }
 
@@ -274,6 +276,7 @@ fn evaluate_serp_window(
 /// across exposed non-helical loops (`HSE-up <= 10`, $\ge 2$ `Lys`/`Glu`/`Gln` residues in a 3–5 aa window),
 /// enforcing the Trevino-Derewenda (2007) solubility guard when local `SAP-8Å >= 0.80` and weighting
 /// experimental loop mobility via Carugo-Argos normalized $B'$-factor $z$-scores (`RM-120`).
+#[inline]
 #[must_use]
 pub fn detect_serp_crystallization_patches(
     atoms: &[BackboneResidueAtoms],
@@ -281,10 +284,25 @@ pub fn detect_serp_crystallization_patches(
     priors: &[ResidueEvolutionaryPrior],
     quality_track: PerResidue3dQuality<'_>,
 ) -> Vec<SerpPatchDto> {
+    detect_serp_crystallization_patches_with_gaps(atoms, hotspots, priors, quality_track, &[])
+}
+
+/// Polymer-gap-aware variant of [`detect_serp_crystallization_patches`]
+/// (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
+#[must_use]
+pub fn detect_serp_crystallization_patches_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    hotspots: &[ResidueSpatialHotspot],
+    priors: &[ResidueEvolutionaryPrior],
+    quality_track: PerResidue3dQuality<'_>,
+    gap_runs: &[PolymerGapRun],
+) -> Vec<SerpPatchDto> {
     let n = atoms.len().min(hotspots.len()).min(priors.len());
     if n < 3 {
         return Vec::new();
     }
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
+    let gap_runs = canon_gaps.as_ref();
     let exp_z_scores = match quality_track {
         PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
             Some(compute_experimental_bfactor_z_scores(qs, n))
@@ -292,9 +310,11 @@ pub fn detect_serp_crystallization_patches(
         PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
     };
     let core_mask: Vec<bool> = (0..n)
-        .map(|idx| is_helical_or_sheet_core(atoms, idx))
+        .map(|idx| is_helical_or_sheet_core_canonical(&atoms[..n], idx, gap_runs))
         .collect();
     let eval_inp = SerpEvalInputs {
+        atoms: &atoms[..n],
+        gap_runs,
         core_mask: &core_mask,
         hotspots,
         priors,

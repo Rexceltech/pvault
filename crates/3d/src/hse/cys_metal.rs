@@ -11,7 +11,9 @@ use super::exposure::{ResidueHseFrame, compute_outward_sidechain_unit_vector};
 use super::{is_mask_set, saturating_1based_u16};
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, cross, dist_sq, dot, sub};
 use crate::state3di::resolve_residue_cb;
-use pvault_core::types::{PolymerGapRun, Residue, has_gap_run_at_slice, polymer_sep_slice};
+use pvault_core::types::{
+    PolymerGapRun, Residue, canonicalize_polymer_gap_runs, has_gap_run_at_slice, polymer_sep_slice,
+};
 
 pub(super) struct CysAuditOutcome {
     pub(super) per_residue_state: Vec<Option<CysRedoxState>>,
@@ -616,6 +618,8 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
     if len == 0 {
         return (Vec::new(), Vec::new());
     }
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, len);
+    let gap_runs = canon_gaps.as_ref();
     let cys_positions: Vec<usize> = (0..len)
         .filter(|&i| seq[i] == Residue::C && !is_mask_set(topology_exclude_mask, i))
         .collect();

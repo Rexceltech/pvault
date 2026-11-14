@@ -125,6 +125,10 @@ pub struct Geometry3dReportDto {
     pub cofactor_contact_positions: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constellation_matches: Vec<pvault_3d::ConstellationConstraintMatchDto>,
+    /// Canonicalized polymer chain-break & missing-density runs (`1 <= atom_idx < seq_len`,
+    /// omitted when empty) mapping `ModelAtomIdx0` indices onto polymer offsets (`INV-3D-4SURFACE-PARITY-7`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polymer_gap_runs: Vec<PolymerGapRun>,
 }
 
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).

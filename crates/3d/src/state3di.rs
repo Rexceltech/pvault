@@ -19,7 +19,9 @@ use crate::state3di_weights::{
     AlignedTransposedVqVaeWeights, DEFAULT_3DI_VQVAE_WEIGHTS, DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED,
     NUM_3DI_FEATURES, VQVAE_LATENT_DIM, VQVAE_NUM_CENTROIDS, VqVaeEncoderWeights,
 };
-use pvault_core::types::{PolymerGapRun, State3Di, has_gap_run_at_slice, polymer_sep_slice};
+use pvault_core::types::{
+    PolymerGapRun, State3Di, canonicalize_polymer_gap_runs, has_gap_run_at_slice, polymer_sep_slice,
+};
 
 /// Maximum squared virtual-center contact distance (`15.0 Å * 15.0 Å = 225.0 Å²`).
 /// Residues with no non-sequential virtual interaction partner within `15.0 Å` (e.g., isolated
@@ -945,6 +947,8 @@ pub fn extract_3di_descriptors_with_gaps(
     if n < 3 {
         return vec![None; n];
     }
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
+    let gap_runs = canon_gaps.as_ref();
     let (nearest_partners, kin) = precompute_chain_kinematics_with_gaps(atoms, gap_runs);
     if kin.seg_bounds.is_some() {
         return extract_gapped_3di_descriptors(&nearest_partners, &kin);
@@ -1010,6 +1014,8 @@ pub fn extract_3di_sequence_with_weights_and_gaps(
     if n < 3 {
         return vec![State3Di::Unknown; n];
     }
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
+    let gap_runs = canon_gaps.as_ref();
     let owned_trans;
     let trans = if std::ptr::eq(weights, &DEFAULT_3DI_VQVAE_WEIGHTS) {
         &DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED

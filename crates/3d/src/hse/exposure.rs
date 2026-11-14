@@ -11,11 +11,15 @@ use super::dto::{
 };
 use super::is_mask_set;
 use super::sap_electrostatics::{SapAndElectrostaticsOutcome, compute_sap_and_electrostatics};
-use crate::nerf::{BackboneResidueAtoms, cross, dist_sq, dot, normalize, sub};
+use crate::nerf::{
+    BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, cross, dist_sq, dot, normalize, sub,
+};
 use crate::state3di::{
     CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, calc_virtual_cb, resolve_residue_cb,
 };
-use pvault_core::types::{PolymerGapRun, Residue, has_gap_run_at_slice, polymer_sep_slice};
+use pvault_core::types::{
+    PolymerGapRun, Residue, canonicalize_polymer_gap_runs, has_gap_run_at_slice, polymer_sep_slice,
+};
 
 /// Computes the outward sidechain unit direction vector $\hat{\mathbf{u}}_i$ for residue $i$
 /// (`INV-HSE-HEMISPHERE-ORTHONORMAL`, Hamelryck 2005).
@@ -594,6 +598,13 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
         );
     }
 
+    let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, n);
+    let canon_input = HseSapInput {
+        polymer_gap_runs: canon_gaps.as_ref(),
+        ..*input
+    };
+    let input = &canon_input;
+
     let mut frames: Vec<ResidueHseFrame> = (0..n)
         .map(|i| ResidueHseFrame {
             ca: atoms[i].ca,
@@ -632,40 +643,31 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
 const CA_CONTIGUOUS_DIST_SQ_MAX: f32 = 4.5 * 4.5;
 
 #[inline]
-fn is_peptide_window_contiguous(
+pub(super) fn is_peptide_window_contiguous(
     atoms: &[BackboneResidueAtoms],
     start: usize,
     end_inclusive: usize,
     gap_runs: &[PolymerGapRun],
 ) -> bool {
     if gap_runs.is_empty() {
-        (start..end_inclusive)
-            .all(|k| dist_sq(atoms[k].ca, atoms[k + 1].ca) <= CA_CONTIGUOUS_DIST_SQ_MAX)
+        (start..end_inclusive).all(|k| {
+            dist_sq(atoms[k].ca, atoms[k + 1].ca) <= CA_CONTIGUOUS_DIST_SQ_MAX
+                && dist_sq(atoms[k].c, atoms[k + 1].n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
+        })
     } else {
         (start..end_inclusive).all(|k| {
             !has_gap_run_at_slice(gap_runs, k + 1)
                 && dist_sq(atoms[k].ca, atoms[k + 1].ca) <= CA_CONTIGUOUS_DIST_SQ_MAX
+                && dist_sq(atoms[k].c, atoms[k + 1].n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX
         })
     }
 }
 
-/// Returns `true` if the 5-residue segment `start_idx ..= start_idx + 4` has canonical
-/// $\alpha$-helical backbone $C_\alpha$ geometry ($d_{C_\alpha}(i, i+3)^2 \in [20.25, 33.64]\text{ \AA}^2$
-/// and $d_{C_\alpha}(i, i+4)^2 \in [25.00, 46.24]\text{ \AA}^2$, i.e. $4.5..5.8\text{ \AA}$ and $5.0..6.8\text{ \AA}$)
-/// **and** zero internal peptide breaks (`INV-COFACTOR-3D-HELIX-GATE-1`, `INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
 #[inline]
-#[must_use]
-pub fn is_alpha_helical_i_i4_segment(atoms: &[BackboneResidueAtoms], start_idx: usize) -> bool {
-    is_alpha_helical_i_i4_segment_with_gaps(atoms, start_idx, &[])
-}
-
-/// Polymer-gap-aware variant of [`is_alpha_helical_i_i4_segment`].
-#[inline]
-#[must_use]
-pub fn is_alpha_helical_i_i4_segment_with_gaps(
+fn is_alpha_helical_i_i4_segment_canonical(
     atoms: &[BackboneResidueAtoms],
     start_idx: usize,
-    gap_runs: &[PolymerGapRun],
+    canon_gap_runs: &[PolymerGapRun],
 ) -> bool {
     if start_idx + 4 >= atoms.len() {
         return false;
@@ -676,7 +678,29 @@ pub fn is_alpha_helical_i_i4_segment_with_gaps(
     let d4_sq = dot(d4, d4);
     (20.25..=33.64).contains(&d3_sq)
         && (25.00..=46.24).contains(&d4_sq)
-        && is_peptide_window_contiguous(atoms, start_idx, start_idx + 4, gap_runs)
+        && is_peptide_window_contiguous(atoms, start_idx, start_idx + 4, canon_gap_runs)
+}
+
+/// Returns `true` if the 5-residue segment `start_idx ..= start_idx + 4` has canonical
+/// $\alpha$-helical backbone $C_\alpha$ geometry ($d_{C_\alpha}(i, i+3)^2 \in [20.25, 33.64]\text{ \AA}^2$
+/// and $d_{C_\alpha}(i, i+4)^2 \in [25.00, 46.24]\text{ \AA}^2$, i.e. $4.5..5.8\text{ \AA}$ and $5.0..6.8\text{ \AA}$)
+/// **and** zero internal peptide breaks (`INV-COFACTOR-3D-HELIX-GATE-1`, `INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
+#[inline]
+#[must_use]
+pub fn is_alpha_helical_i_i4_segment(atoms: &[BackboneResidueAtoms], start_idx: usize) -> bool {
+    is_alpha_helical_i_i4_segment_canonical(atoms, start_idx, &[])
+}
+
+/// Polymer-gap-aware variant of [`is_alpha_helical_i_i4_segment`].
+#[inline]
+#[must_use]
+pub fn is_alpha_helical_i_i4_segment_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    start_idx: usize,
+    gap_runs: &[PolymerGapRun],
+) -> bool {
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
+    is_alpha_helical_i_i4_segment_canonical(atoms, start_idx, canon_gaps.as_ref())
 }
 
 /// Returns `true` if 0-based `idx` belongs to any overlapping 5-residue $\alpha$-helical segment.
@@ -697,8 +721,10 @@ pub fn is_residue_in_alpha_helix_3d_with_gaps(
     if idx >= atoms.len() {
         return false;
     }
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
+    let canon_slice = canon_gaps.as_ref();
     (idx.saturating_sub(4)..=idx)
-        .any(|h| is_alpha_helical_i_i4_segment_with_gaps(atoms, h, gap_runs))
+        .any(|h| is_alpha_helical_i_i4_segment_canonical(atoms, h, canon_slice))
 }
 
 /// Returns `true` if residue `idx` belongs to an $\alpha$-helix or paired $\beta$-sheet secondary-structure
@@ -706,13 +732,11 @@ pub fn is_residue_in_alpha_helix_3d_with_gaps(
 #[inline]
 #[must_use]
 pub fn is_helical_or_sheet_core(atoms: &[BackboneResidueAtoms], idx: usize) -> bool {
-    is_helical_or_sheet_core_with_gaps(atoms, idx, &[])
+    is_helical_or_sheet_core_canonical(atoms, idx, &[])
 }
 
-/// Polymer-gap-aware variant of [`is_helical_or_sheet_core`] (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
 #[inline]
-#[must_use]
-pub fn is_helical_or_sheet_core_with_gaps(
+pub(super) fn is_helical_or_sheet_core_canonical(
     atoms: &[BackboneResidueAtoms],
     idx: usize,
     gap_runs: &[PolymerGapRun],
@@ -749,7 +773,10 @@ pub fn is_helical_or_sheet_core_with_gaps(
                     for r in w..=w + 2 {
                         let ca_r = atoms[r].ca;
                         for (j, atom_j) in atoms.iter().enumerate() {
-                            if r.abs_diff(j) >= 3 {
+                            if r.abs_diff(j) >= 3
+                                || (!gap_runs.is_empty()
+                                    && polymer_sep_slice(gap_runs, r.min(j), r.max(j)) >= 3)
+                            {
                                 let d_rj = sub(atom_j.ca, ca_r);
                                 if dot(d_rj, d_rj) <= 33.64 {
                                     return true;
@@ -762,6 +789,18 @@ pub fn is_helical_or_sheet_core_with_gaps(
         }
     }
     false
+}
+
+/// Polymer-gap-aware variant of [`is_helical_or_sheet_core`] (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
+#[inline]
+#[must_use]
+pub fn is_helical_or_sheet_core_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    idx: usize,
+    gap_runs: &[PolymerGapRun],
+) -> bool {
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, atoms.len());
+    is_helical_or_sheet_core_canonical(atoms, idx, canon_gaps.as_ref())
 }
 
 /// Finds the closest 0-based index of a sequence-distant 3rd divalent metal-coordinating residue
@@ -805,10 +844,12 @@ pub fn find_3d_third_metal_ligand_near_hx3h_with_gaps(
     gap_runs: &[PolymerGapRun],
 ) -> Option<usize> {
     let n = atoms.len().min(residues.len());
+    let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, n);
+    let gap_runs = canon_gaps.as_ref();
     if start_idx + 4 >= n
         || is_mask_set(topology_exclude_mask, start_idx)
         || is_mask_set(topology_exclude_mask, start_idx + 4)
-        || !is_alpha_helical_i_i4_segment_with_gaps(atoms, start_idx, gap_runs)
+        || !is_alpha_helical_i_i4_segment_canonical(&atoms[..n], start_idx, gap_runs)
     {
         return None;
     }

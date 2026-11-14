@@ -259,32 +259,12 @@ impl PolymerGapRun {
     }
 }
 
-/// Canonicalizes an arbitrary `PolymerGapRun` slice against `modeled_len` (`0..modeled_len`):
-/// filters out invalid boundary indices (`atom_idx == 0` or `usize::from(atom_idx) >= modeled_len`),
-/// sorts strictly ascending by `atom_idx`, and coalesces duplicate `atom_idx` entries via
-/// `missing_residues.saturating_add`.
-///
-/// Returns `Cow::Borrowed` with zero heap allocation whenever `runs` is already canonical.
-#[must_use]
-pub fn canonicalize_polymer_gap_runs(
+#[cold]
+#[inline(never)]
+fn canonicalize_polymer_gap_runs_slow(
     runs: &[PolymerGapRun],
     modeled_len: usize,
 ) -> std::borrow::Cow<'_, [PolymerGapRun]> {
-    if runs.is_empty() || modeled_len <= 1 {
-        return std::borrow::Cow::Borrowed(&[]);
-    }
-    let mut prev = 0u16;
-    let mut is_canonical = true;
-    for g in runs {
-        if g.atom_idx == 0 || usize::from(g.atom_idx) >= modeled_len || g.atom_idx <= prev {
-            is_canonical = false;
-            break;
-        }
-        prev = g.atom_idx;
-    }
-    if is_canonical {
-        return std::borrow::Cow::Borrowed(runs);
-    }
     let mut valid: Vec<PolymerGapRun> = runs
         .iter()
         .copied()
@@ -305,6 +285,31 @@ pub fn canonicalize_polymer_gap_runs(
         }
     }
     std::borrow::Cow::Owned(coalesced)
+}
+
+/// Canonicalizes an arbitrary `PolymerGapRun` slice against `modeled_len` (`0..modeled_len`):
+/// filters out invalid boundary indices (`atom_idx == 0` or `usize::from(atom_idx) >= modeled_len`),
+/// sorts strictly ascending by `atom_idx`, and coalesces duplicate `atom_idx` entries via
+/// `missing_residues.saturating_add`.
+///
+/// Returns `Cow::Borrowed` with zero heap allocation whenever `runs` is already canonical.
+#[inline]
+#[must_use]
+pub fn canonicalize_polymer_gap_runs(
+    runs: &[PolymerGapRun],
+    modeled_len: usize,
+) -> std::borrow::Cow<'_, [PolymerGapRun]> {
+    if runs.is_empty() || modeled_len <= 1 {
+        return std::borrow::Cow::Borrowed(&[]);
+    }
+    let mut prev = 0u16;
+    for g in runs {
+        if g.atom_idx == 0 || usize::from(g.atom_idx) >= modeled_len || g.atom_idx <= prev {
+            return canonicalize_polymer_gap_runs_slow(runs, modeled_len);
+        }
+        prev = g.atom_idx;
+    }
+    std::borrow::Cow::Borrowed(runs)
 }
 
 /// Computes the 0-based polymer sequence offset `r + sum_{g.atom_idx <= r} g.missing_residues`

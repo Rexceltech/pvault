@@ -16,7 +16,8 @@
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq};
 use core::num::NonZeroU16;
 use pvault_core::types::{
-    PolymerGapRun, Residue, polymer_offset_0based_slice, translate_canonical_1based_exact,
+    PolymerGapRun, Residue, canonicalize_polymer_gap_runs, polymer_offset_0based_slice,
+    translate_canonical_1based_exact,
 };
 use serde::{Deserialize, Serialize};
 
@@ -310,6 +311,8 @@ impl ConstellationSpec {
         {
             return false;
         }
+        let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, residues.len());
+        let gap_runs = canon_gaps.as_ref();
 
         let nodes = self.nodes();
         for node in nodes {
@@ -375,6 +378,8 @@ impl ConstellationSpec {
         gap_runs: &[PolymerGapRun],
     ) -> bool {
         let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
+        let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, len);
+        let gap_runs = canon_gaps.as_ref();
         let mut cands = CandidateTable::default();
         if !self.collect_candidates(&residues[..len], span_start_0based, gap_runs, &mut cands) {
             return false;
@@ -403,11 +408,12 @@ impl ConstellationSpec {
             );
         }
         let len = residues.len().min(usize::from(u16::MAX));
+        let canon_frame_gaps = canonicalize_polymer_gap_runs(&frame.gap_runs, frame.len());
         let rebased_gaps;
         let active_gaps: &[PolymerGapRun] = if frame_offset == 0 && sub_end == frame.len() {
-            &frame.gap_runs
+            canon_frame_gaps.as_ref()
         } else {
-            rebased_gaps = rebase_subslice_gaps(&frame.gap_runs, frame_offset, sub_end);
+            rebased_gaps = rebase_subslice_gaps(canon_frame_gaps.as_ref(), frame_offset, sub_end);
             &rebased_gaps
         };
         let mut cands = CandidateTable::default();
@@ -442,6 +448,8 @@ impl ConstellationSpec {
         gap_runs: &[PolymerGapRun],
     ) -> Option<Vec<ConstellationConstraintMatchDto>> {
         let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
+        let canon_gaps = canonicalize_polymer_gap_runs(gap_runs, len);
+        let gap_runs = canon_gaps.as_ref();
         let mut cands = CandidateTable::default();
         if !self.collect_candidates(&residues[..len], span_start_0based, gap_runs, &mut cands) {
             return None;
@@ -476,11 +484,12 @@ impl ConstellationSpec {
             );
         }
         let len = residues.len().min(usize::from(u16::MAX));
+        let canon_frame_gaps = canonicalize_polymer_gap_runs(&frame.gap_runs, frame.len());
         let rebased_gaps;
         let active_gaps: &[PolymerGapRun] = if frame_offset == 0 && sub_end == frame.len() {
-            &frame.gap_runs
+            canon_frame_gaps.as_ref()
         } else {
-            rebased_gaps = rebase_subslice_gaps(&frame.gap_runs, frame_offset, sub_end);
+            rebased_gaps = rebase_subslice_gaps(canon_frame_gaps.as_ref(), frame_offset, sub_end);
             &rebased_gaps
         };
         let mut cands = CandidateTable::default();

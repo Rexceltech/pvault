@@ -752,9 +752,11 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
         );
     }
 
+    let strand2 = synthesize_ideal_backbone(&seq_sheet[6..12], &angles_ext);
+    let x_sum = strand1[0].ca[0] + strand1[5].ca[0];
+    let y_sum = strand1[0].ca[1] + strand1[5].ca[1] + 4.8;
     let mut paired_atoms = strand1.clone();
-    for r in (0..6).rev() {
-        let mut partner = strand1[r];
+    for mut partner in strand2 {
         for pt in [
             &mut partner.n,
             &mut partner.ca,
@@ -762,7 +764,8 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
             &mut partner.o,
             &mut partner.cb,
         ] {
-            pt[1] += 4.8;
+            pt[0] = x_sum - pt[0];
+            pt[1] = y_sum - pt[1];
         }
         paired_atoms.push(partner);
     }

@@ -44,7 +44,10 @@ pub use self::exposure::{
     is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps, is_residue_in_alpha_helix_3d,
     is_residue_in_alpha_helix_3d_with_gaps,
 };
-pub use self::rescue::{detect_serp_crystallization_patches, propose_pross_surface_rescue};
+pub use self::rescue::{
+    detect_serp_crystallization_patches, detect_serp_crystallization_patches_with_gaps,
+    propose_pross_surface_rescue,
+};
 pub use self::sap_electrostatics::mark_interchain_3d_interface_pair;
 pub use self::workbench_profile::{
     WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,

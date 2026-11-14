@@ -1603,6 +1603,13 @@ mod tests {
             .unwrap();
         assert_eq!(ens0.span.unwrap().start_1based(), 95);
         assert_eq!(ens0.chain_residues, dom_post_26);
+        let geo0 = svc
+            .measure_3d_geometry(&Geometry3dQuery::new(SeqId::new(0).unwrap(), Vec::new()))
+            .unwrap();
+        assert!(
+            geo0.polymer_gap_runs.is_empty(),
+            "contiguous post-gap domain slice must have empty polymer_gap_runs"
+        );
 
         // SeqId(1) (`GAP1_HUMAN/25-120`) straddles the 14-aa missing loop: must be admitted as
         // unanchored (`slice_len == 0`) and resolve the 82 modeled residues cleanly!
@@ -1615,6 +1622,14 @@ mod tests {
             .unwrap();
         assert_eq!(ens1.span.unwrap().start_1based(), 25);
         assert_eq!(ens1.chain_residues.len(), 82);
+        let geo1 = svc
+            .measure_3d_geometry(&Geometry3dQuery::new(SeqId::new(1).unwrap(), Vec::new()))
+            .unwrap();
+        assert_eq!(
+            geo1.polymer_gap_runs,
+            vec![pvault_core::types::PolymerGapRun::new(56, 14)],
+            "Geometry3dReportDto must expose canonicalized polymer_gap_runs for CLI/MCP/SDK/REST parity"
+        );
 
         // SeqId(2) (`GAP1_HUMAN`, 12-aa unranged substring matching `modeled_82[50..62]` across
         // `atom_idx = 56`) must NOT be anchored or sliced across the internal missing-density loop!

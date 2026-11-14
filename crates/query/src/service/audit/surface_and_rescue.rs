@@ -747,11 +747,12 @@ impl<S: VaultStorage> VaultService<S> {
         let mut pross_rescue_mutations =
             pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
         pross_rescue_mutations.truncate(max_mutations);
-        let mut serp_patches = pvault_3d::detect_serp_crystallization_patches(
+        let mut serp_patches = pvault_3d::detect_serp_crystallization_patches_with_gaps(
             atoms0,
             hse_sap_slice,
             &priors,
             p3d_ctx.quality_track(),
+            &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
         );
         serp_patches.truncate(max_patches);
 
@@ -1038,11 +1039,12 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
     let mut pross_rescue_mutations =
         pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
     pross_rescue_mutations.truncate(8);
-    let mut serp_patches = pvault_3d::detect_serp_crystallization_patches(
+    let mut serp_patches = pvault_3d::detect_serp_crystallization_patches_with_gaps(
         atoms0,
         hse_sap_slice,
         &priors,
         p3d_ctx.quality_track(),
+        &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
     );
     serp_patches.truncate(4);
     ConstructRescueReportDto {
