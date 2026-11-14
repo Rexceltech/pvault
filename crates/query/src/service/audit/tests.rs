@@ -3188,3 +3188,96 @@ fn wave4a_mature_secreted_nglyc_and_cys_exclude_sp_and_cleaved_tags() {
         nglyc_diag.message
     );
 }
+
+#[test]
+fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
+    use super::chain_eval::{MultiDomainFitnessAccumulator, compute_domain_cover_windows};
+    use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
+    use pvault_core::types::{ClusterId, SeqId, SequenceDelta};
+
+    // 1) Permutation invariance across [Destabilizing, Beneficial] and [WT, Beneficial]
+    let destab = ConstructFitnessSummary {
+        mutated_positions: 1,
+        delta_e_indep: -1.3,
+        delta_e_epistatic: 0.0,
+        delta_e_total: -1.3,
+        effect_class: MutationalEffectClass::Destabilizing,
+    };
+    let benef = ConstructFitnessSummary {
+        mutated_positions: 1,
+        delta_e_indep: 0.6,
+        delta_e_epistatic: 0.0,
+        delta_e_total: 0.6,
+        effect_class: MutationalEffectClass::Beneficial,
+    };
+    let wt = ConstructFitnessSummary::default();
+
+    let mut ab = MultiDomainFitnessAccumulator::default();
+    ab.push(destab);
+    ab.push(benef);
+    let mut ba = MultiDomainFitnessAccumulator::default();
+    ba.push(benef);
+    ba.push(destab);
+    assert_eq!(
+        ab.summary.effect_class,
+        MutationalEffectClass::Destabilizing
+    );
+    assert_eq!(ab.summary.effect_class, ba.summary.effect_class);
+
+    let mut wt_b = MultiDomainFitnessAccumulator::default();
+    wt_b.push(wt);
+    wt_b.push(benef);
+    let mut b_wt = MultiDomainFitnessAccumulator::default();
+    b_wt.push(benef);
+    b_wt.push(wt);
+    assert_eq!(wt_b.summary.effect_class, MutationalEffectClass::Beneficial);
+    assert_eq!(wt_b.summary.effect_class, b_wt.summary.effect_class);
+
+    // 2) Disjoint half-open windows + <=4 aa flank slack on odd gaps and 1..=10 aa overlaps
+    let mk_hit =
+        |qs: u16, qe: u16, cs: u16, ce: u16, clen: u16| crate::reader::TransitiveClusterHit {
+            cluster_id: ClusterId::new(0).expect("valid"),
+            centroid_seq_id: SeqId::new(1).expect("valid"),
+            alignment_score: 200,
+            bit_score: 100.0,
+            e_value: 1e-20,
+            pct_id_to_query: 50,
+            pct_id_aligned: 95,
+            core_pct_id: 95,
+            cov_query: 45,
+            cov_target: 90,
+            query_start: qs,
+            query_end: qe,
+            centroid_start: cs,
+            centroid_end: ce,
+            centroid_len: clen,
+            member_count: 10,
+            cigar: String::new(),
+            query_to_centroid: SequenceDelta {
+                start_pos: 0,
+                ops: Vec::new(),
+            },
+        };
+    // Odd gap (e0 = 90, next_s0 = 99) + large centroid overhang (cs = 25, clen - ce = 30)
+    let h_odd_a = mk_hit(21, 90, 25, 94, 124);
+    let h_odd_b = mk_hit(100, 160, 15, 75, 105);
+    let wins_odd = compute_domain_cover_windows(&[&h_odd_a, &h_odd_b], 180);
+    assert!(
+        wins_odd[0].1 <= wins_odd[1].0,
+        "Odd-gap windows must be strictly disjoint: {wins_odd:?}"
+    );
+    assert_eq!(wins_odd[0].0, 16, "Left flank slack must be capped at 4 aa");
+    assert_eq!(
+        wins_odd[1].1, 164,
+        "Right flank slack must be capped at 4 aa"
+    );
+
+    // 7-aa boundary overlap (1..=52 and 46..=100)
+    let h_ov_a = mk_hit(1, 52, 1, 52, 52);
+    let h_ov_b = mk_hit(46, 100, 1, 55, 55);
+    let wins_ov = compute_domain_cover_windows(&[&h_ov_a, &h_ov_b], 100);
+    assert!(
+        wins_ov[0].1 <= wins_ov[1].0,
+        "Overlapping domain cover hits must partition cleanly at a single shared cut: {wins_ov:?}"
+    );
+}

@@ -154,40 +154,50 @@ fn select_non_overlapping_domain_cover(
     cover
 }
 
-fn compute_domain_cover_windows(
+const MAX_DOMAIN_WINDOW_FLANK_SLACK: usize = 4;
+
+pub(super) fn compute_domain_cover_windows(
     cover: &[&TransitiveClusterHit],
     seq_len: usize,
 ) -> Vec<(usize, usize)> {
+    if cover.is_empty() {
+        return Vec::new();
+    }
     let mut indexed: Vec<(usize, usize, usize, usize, usize)> = cover
         .iter()
         .enumerate()
         .map(|(idx, h)| {
             let s0 = usize::from(h.query_start.saturating_sub(1)).min(seq_len);
             let e0 = usize::from(h.query_end).min(seq_len).max(s0);
-            let left_slack = usize::from(h.centroid_start.saturating_sub(1));
-            let right_slack = usize::from(h.centroid_len.saturating_sub(h.centroid_end));
+            let left_slack =
+                usize::from(h.centroid_start.saturating_sub(1)).min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
+            let right_slack = usize::from(h.centroid_len.saturating_sub(h.centroid_end))
+                .min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
             (idx, s0, e0, left_slack, right_slack)
         })
         .collect();
     indexed.sort_unstable_by_key(|&(_, s0, e0, _, _)| (s0, e0));
-    let mut windows = vec![(0usize, seq_len); cover.len()];
-    for i in 0..indexed.len() {
+
+    let n = indexed.len();
+    let mut cuts = vec![0usize; n + 1];
+    cuts[n] = seq_len;
+    for i in 1..n {
+        let (_, prev_s0, prev_e0, _, _) = indexed[i - 1];
+        let (_, next_s0, next_e0, _, _) = indexed[i];
+        let lo = prev_s0.min(next_e0);
+        let hi = prev_e0.max(next_s0).max(lo);
+        let mid = usize::midpoint(prev_e0, next_s0);
+        cuts[i] = mid.clamp(lo, hi).max(cuts[i - 1]).min(seq_len);
+    }
+
+    let mut windows = vec![(0usize, seq_len); n];
+    for i in 0..n {
         let (orig_idx, s0, e0, left_slack, right_slack) = indexed[i];
-        let left_bound = if i == 0 {
-            0
-        } else {
-            let prev_e0 = indexed[i - 1].2.min(s0);
-            prev_e0 + (s0 - prev_e0) / 2
-        };
-        let right_bound = if i + 1 == indexed.len() {
-            seq_len
-        } else {
-            let next_s0 = indexed[i + 1].1.max(e0);
-            e0 + (next_s0 - e0).div_ceil(2)
-        };
-        let win_s0 = s0.saturating_sub(left_slack).max(left_bound);
-        let win_e0 = e0.saturating_add(right_slack).min(right_bound).min(seq_len);
-        windows[orig_idx] = (win_s0, win_e0.max(win_s0));
+        let left_bound = cuts[i];
+        let right_bound = cuts[i + 1];
+        let win_s0 = s0.saturating_sub(left_slack).clamp(left_bound, right_bound);
+        let win_e0 = e0.saturating_add(right_slack).clamp(win_s0, right_bound);
+        windows[orig_idx] = (win_s0, win_e0);
     }
     windows
 }
@@ -211,15 +221,34 @@ fn merge_window_violations(
     }
 }
 
-fn accumulate_domain_fitness(acc: &mut ConstructFitnessSummary, win_fit: ConstructFitnessSummary) {
-    acc.mutated_positions = acc
-        .mutated_positions
-        .saturating_add(win_fit.mutated_positions);
-    acc.delta_e_indep += win_fit.delta_e_indep;
-    acc.delta_e_epistatic += win_fit.delta_e_epistatic;
-    acc.delta_e_total += win_fit.delta_e_total;
-    acc.effect_class =
-        MutationalEffectClass::from_delta_e(acc.delta_e_total).min(win_fit.effect_class);
+#[derive(Copy, Clone, Debug, Default)]
+pub(super) struct MultiDomainFitnessAccumulator {
+    pub(super) summary: ConstructFitnessSummary,
+    worst_mutated_tier: Option<MutationalEffectClass>,
+}
+
+impl MultiDomainFitnessAccumulator {
+    pub(super) fn push(&mut self, win_fit: ConstructFitnessSummary) {
+        self.summary.mutated_positions = self
+            .summary
+            .mutated_positions
+            .saturating_add(win_fit.mutated_positions);
+        self.summary.delta_e_indep += win_fit.delta_e_indep;
+        self.summary.delta_e_epistatic += win_fit.delta_e_epistatic;
+        self.summary.delta_e_total += win_fit.delta_e_total;
+        if win_fit.mutated_positions > 0
+            || win_fit.effect_class == MutationalEffectClass::Destabilizing
+        {
+            self.worst_mutated_tier = Some(
+                self.worst_mutated_tier
+                    .map_or(win_fit.effect_class, |prev| prev.min(win_fit.effect_class)),
+            );
+        }
+        let global_tier = MutationalEffectClass::from_delta_e(self.summary.delta_e_total);
+        self.summary.effect_class = self
+            .worst_mutated_tier
+            .map_or(global_tier, |worst| global_tier.min(worst));
+    }
 }
 
 struct WindowViolationEvalArgs<'a> {
@@ -658,7 +687,7 @@ impl<S: VaultStorage> VaultService<S> {
             HoistedClusterEpistasisTable,
         )> = Vec::with_capacity(domain_cover.len());
         let mut merged_violations: Vec<ConstructColumnViolationDto> = Vec::new();
-        let mut acc_fitness = ConstructFitnessSummary::default();
+        let mut acc_fitness = MultiDomainFitnessAccumulator::default();
         let mut any_evaluated = false;
         let mut primary_bundle: Option<PrimaryDomainEvoBundle> = None;
 
@@ -687,10 +716,7 @@ impl<S: VaultStorage> VaultService<S> {
                 table_cache.len() - 1
             };
             let (_, ref clade_profile, ref hoisted) = table_cache[idx_in_cache];
-            accumulate_domain_fitness(
-                &mut acc_fitness,
-                hoisted.evaluate_construct_residues(win_slice),
-            );
+            acc_fitness.push(hoisted.evaluate_construct_residues(win_slice));
             any_evaluated = true;
 
             let is_exact_member = self.reader.is_exact_cluster_member(
@@ -739,7 +765,7 @@ impl<S: VaultStorage> VaultService<S> {
         finalize_multidomain_evo_extras(
             any_evaluated,
             merged_violations,
-            acc_fitness,
+            acc_fitness.summary,
             primary_bundle,
         )
     }

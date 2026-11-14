@@ -1011,7 +1011,68 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
         }
     }
 
+    if plans.len() > 1 {
+        dedup_identical_seq_projections(&mut member_rows);
+    }
+
     Ok((member_rows, total_candidate_seqs))
+}
+
+fn dedup_identical_seq_projections(rows: &mut Vec<ScoredProjectedRow>) {
+    let mut seen_once = RoaringBitmap::new();
+    let mut multi_seq = RoaringBitmap::new();
+    for r in rows.iter() {
+        if let Some(sid) = r.row.seq_id
+            && !seen_once.insert(sid.get())
+        {
+            multi_seq.insert(sid.get());
+        }
+    }
+    if multi_seq.is_empty() {
+        return;
+    }
+
+    let mut groups: std::collections::HashMap<u32, Vec<usize>> =
+        std::collections::HashMap::with_capacity(
+            usize::try_from(multi_seq.len()).unwrap_or(rows.len()),
+        );
+    for (idx, r) in rows.iter().enumerate() {
+        if let Some(sid) = r.row.seq_id
+            && multi_seq.contains(sid.get())
+        {
+            groups.entry(sid.get()).or_default().push(idx);
+        }
+    }
+
+    let mut drop_mask = vec![false; rows.len()];
+    for indices in groups.values() {
+        for a in 0..indices.len() {
+            let idx_a = indices[a];
+            if drop_mask[idx_a] {
+                continue;
+            }
+            for &idx_b in &indices[(a + 1)..] {
+                if drop_mask[idx_b] {
+                    continue;
+                }
+                if rows[idx_a].row.a3m_ascii == rows[idx_b].row.a3m_ascii {
+                    let key_a = (rows[idx_a].domain_cov, rows[idx_a].qcov);
+                    let key_b = (rows[idx_b].domain_cov, rows[idx_b].qcov);
+                    if key_b > key_a {
+                        rows.swap(idx_a, idx_b);
+                    }
+                    drop_mask[idx_b] = true;
+                }
+            }
+        }
+    }
+
+    let mut pos = 0usize;
+    rows.retain(|_| {
+        let keep = !drop_mask[pos];
+        pos += 1;
+        keep
+    });
 }
 
 /// Filters projected `.a3m` rows by member-level query coverage (`>= 50%` global or `>= 50%`
@@ -1511,9 +1572,17 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
         };
         let direct_m =
             compute_projected_a3m_metrics(dctx.query_ascii, &direct_a3m, domain_span_0based);
-        let improves = if domain_span_0based.is_some() {
-            direct_m.qcov >= 50 && direct_m.qcov > metrics.qcov
-                || direct_m.domain_cov > metrics.domain_cov
+        let improves = if let Some((ds0, de0)) = domain_span_0based {
+            let dom_len = usize::from(de0.saturating_sub(ds0));
+            if dom_len * 2 <= tctx.query.len() {
+                (direct_m.qcov >= 50
+                    && direct_m.qcov > metrics.qcov
+                    && direct_m.domain_cov >= metrics.domain_cov.max(25))
+                    || direct_m.domain_cov > metrics.domain_cov
+            } else {
+                direct_m.qcov >= 50 && direct_m.qcov > metrics.qcov
+                    || direct_m.domain_cov > metrics.domain_cov
+            }
         } else {
             direct_m.qcov > metrics.qcov
         };
@@ -1985,5 +2054,41 @@ mod tests {
             "Synthesized MSA must retain both DomA and DomB rows"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_dedup_identical_seq_projections_collapses_identical_rescues_and_keeps_disjoint_repeats()
+    {
+        let sid = SeqId::new(7).expect("nonzero");
+        let full_a3m = b"ACDEFGHIKLMNPQRSTVWY".to_vec();
+        let rep1_a3m = b"ACDEFGHIKL----------".to_vec();
+        let rep2_a3m = b"----------MNPQRSTVWY".to_vec();
+        let mk_row =
+            |a3m_ascii: Vec<u8>, qcov: u8, domain_cov: u8, g: u16| super::ScoredProjectedRow {
+                row: super::ExportedA3mRow {
+                    seq_id: Some(sid),
+                    header: ">m7".to_owned(),
+                    a3m_ascii,
+                },
+                qcov,
+                qid: 90,
+                domain_cov,
+                domain_group: Some(g),
+                non_gap_cols: 10,
+                first_q_col: 0,
+                last_q_col: 19,
+            };
+
+        let mut rows = vec![
+            mk_row(full_a3m.clone(), 100, 80, 0),
+            mk_row(full_a3m, 100, 95, 1),
+            mk_row(rep1_a3m.clone(), 50, 100, 0),
+            mk_row(rep2_a3m.clone(), 50, 100, 1),
+        ];
+        super::dedup_identical_seq_projections(&mut rows);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].domain_cov, 95);
+        assert_eq!(rows[1].row.a3m_ascii, rep1_a3m);
+        assert_eq!(rows[2].row.a3m_ascii, rep2_a3m);
     }
 }
