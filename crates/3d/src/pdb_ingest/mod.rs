@@ -21,9 +21,10 @@ pub use pdb::*;
 use crate::nerf::{
     AnchoredTorsionFrame, BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_LEN_C_O, BOND_LEN_CA_CB,
     BOND_LEN_CA_CB_PRO, BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, DIHEDRAL_N_C_CA_CB_PRO,
-    NerfBondGeometry, dihedral_angle, nerf_place_atom_with_sincos,
+    NerfBondGeometry, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, PolymerGapRun, dihedral_angle,
+    nerf_place_atom_with_sincos,
 };
-use crate::state3di::extract_3di_sequence;
+use crate::state3di::extract_3di_sequence_with_gaps;
 use core::num::NonZeroU16;
 use pvault_core::types::{
     COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, ExperimentalResolution,
@@ -31,6 +32,7 @@ use pvault_core::types::{
     decode_modality_scalar_quality, dequantize_experimental_bfactor_half,
     quantize_experimental_bfactor_half,
 };
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// Hard upper bound (`4 MiB`) on raw inline `.pdb` / `.cif` coordinate text accepted by
@@ -272,6 +274,42 @@ pub const fn is_hydrogen_atom_bytes(atom_name_bytes: &[u8], element_bytes: &[u8]
     false
 }
 
+/// Closed discriminator for polymer sequence-number coordinate origin (`INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SeqIdOrigin {
+    /// 1-based entity polymer coordinate (`_atom_site.label_seq_id` / SIFTS `RES_BEG`).
+    #[default]
+    LabelPolySeq = 0,
+    /// Author-assigned residue sequence number (`PDB` `resSeq` / `_atom_site.auth_seq_id` / SIFTS `PDB_BEG`).
+    AuthorResSeq = 1,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ResidueAccumulatorKey {
+    pub(super) seq_origin: SeqIdOrigin,
+    pub(super) res_seq: i32,
+    pub(super) ins_code: u8,
+}
+
+/// Normalizes an alternate-location indicator byte slice (`' '`, `'.'`, `'?'`, `'A'`, `'B'`, `'1'`, ...)
+/// to `b' '` (blank/shared conformer) or an uppercase ASCII conformer byte (`b'A'`, `b'B'`, ...).
+#[inline]
+#[must_use]
+pub(super) const fn normalize_alt_loc_byte(altloc: &[u8]) -> u8 {
+    let bytes = trim_ascii_fast(altloc);
+    if bytes.is_empty() || matches!(bytes[0], b'.' | b'?') {
+        b' '
+    } else {
+        bytes[0].to_ascii_uppercase()
+    }
+}
+
+#[inline]
+const fn is_preferred_primary_alt_loc(alt: u8) -> bool {
+    matches!(alt, b'A' | b'1')
+}
+
 /// Single `MODEL 1` heavy `HETATM` atom belonging to a non-solvent biological cofactor or ligand.
 #[derive(Copy, Clone, Debug)]
 pub struct HetatmHeavyAtom {
@@ -288,7 +326,12 @@ pub struct ResidueAtomAccumulator {
     pub sidechain_coords: [[f32; 3]; 6],
     pub sidechain_count: u8,
     pub present_mask: u8,
+    pub locked_alt_loc: u8,
+    pub backbone_nonblank_mask: u8,
+    pub chi_nonblank_mask: u8,
+    pub sidechain_nonblank_mask: u8,
     pub ca_b_factor: f32,
+    pub seq_origin: SeqIdOrigin,
     pub res_seq: i32,
     pub ins_code: u8,
     pub residue: Residue,
@@ -298,6 +341,17 @@ impl ResidueAtomAccumulator {
     #[inline]
     #[must_use]
     pub const fn new(res_seq: i32, ins_code: u8, residue: Residue) -> Self {
+        Self::new_with_origin(SeqIdOrigin::LabelPolySeq, res_seq, ins_code, residue)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn new_with_origin(
+        seq_origin: SeqIdOrigin,
+        res_seq: i32,
+        ins_code: u8,
+        residue: Residue,
+    ) -> Self {
         Self {
             coords: [[0.0; 3]; 5],
             chi_coords: [[0.0; 3]; 4],
@@ -305,7 +359,12 @@ impl ResidueAtomAccumulator {
             sidechain_coords: [[0.0; 3]; 6],
             sidechain_count: 0,
             present_mask: 0,
+            locked_alt_loc: b' ',
+            backbone_nonblank_mask: 0,
+            chi_nonblank_mask: 0,
+            sidechain_nonblank_mask: 0,
             ca_b_factor: 0.0,
+            seq_origin,
             res_seq,
             ins_code,
             residue,
@@ -313,13 +372,106 @@ impl ResidueAtomAccumulator {
     }
 
     #[inline]
-    pub fn record_atom(&mut self, slot: BackboneAtomSlot, xyz: [f32; 3], b_factor: f32) {
+    pub(super) const fn key(&self) -> ResidueAccumulatorKey {
+        ResidueAccumulatorKey {
+            seq_origin: self.seq_origin,
+            res_seq: self.res_seq,
+            ins_code: self.ins_code,
+        }
+    }
+
+    /// Evaluates per-residue `altLoc` conformer compatibility and upgrades a secondary-locked
+    /// residue (e.g. `'B'` seen before `'A'`) to preferred primary (`'A'` or `'1'`) while retaining
+    /// any shared blank `' '` atoms (`INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+    #[inline]
+    fn accept_or_upgrade_alt_loc(&mut self, alt_loc: u8) -> bool {
+        if alt_loc == b' ' {
+            return true;
+        }
+        if self.locked_alt_loc == b' ' {
+            self.locked_alt_loc = alt_loc;
+            return true;
+        }
+        if self.locked_alt_loc == alt_loc {
+            return true;
+        }
+        if is_preferred_primary_alt_loc(alt_loc)
+            && !is_preferred_primary_alt_loc(self.locked_alt_loc)
+        {
+            self.present_mask &= !self.backbone_nonblank_mask;
+            if (self.backbone_nonblank_mask & BackboneAtomSlot::Ca.bit()) != 0 {
+                self.ca_b_factor = 0.0;
+            }
+            self.backbone_nonblank_mask = 0;
+            self.chi_present_mask &= !self.chi_nonblank_mask;
+            self.chi_nonblank_mask = 0;
+            if self.sidechain_nonblank_mask != 0 {
+                let mut dst = 0usize;
+                for src in 0..usize::from(self.sidechain_count) {
+                    if (self.sidechain_nonblank_mask & (1u8 << src)) == 0 {
+                        self.sidechain_coords[dst] = self.sidechain_coords[src];
+                        dst += 1;
+                    }
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "dst <= sidechain_count <= 6 fits in u8"
+                )]
+                {
+                    self.sidechain_count = dst as u8;
+                }
+                self.sidechain_nonblank_mask = 0;
+            }
+            self.locked_alt_loc = alt_loc;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn will_accept_backbone_slot(
+        &self,
+        alt_loc: u8,
+        slot: BackboneAtomSlot,
+    ) -> bool {
         let bit = slot.bit();
-        // Keep the first occurrence (e.g. "O" over "OXT" or primary altloc 'A'), ensuring
-        // primary-altloc CA B-factor / pLDDT extraction is 100% invariant to atom row order.
+        if alt_loc == b' ' || self.locked_alt_loc == b' ' || self.locked_alt_loc == alt_loc {
+            return (self.present_mask & bit) == 0;
+        }
+        if is_preferred_primary_alt_loc(alt_loc)
+            && !is_preferred_primary_alt_loc(self.locked_alt_loc)
+        {
+            return ((self.present_mask & !self.backbone_nonblank_mask) & bit) == 0;
+        }
+        false
+    }
+
+    #[inline]
+    pub fn record_atom(&mut self, slot: BackboneAtomSlot, xyz: [f32; 3], b_factor: f32) {
+        self.record_atom_with_alt(b' ', slot, xyz, b_factor);
+    }
+
+    #[inline]
+    pub fn record_atom_with_alt(
+        &mut self,
+        alt_loc: u8,
+        slot: BackboneAtomSlot,
+        xyz: [f32; 3],
+        b_factor: f32,
+    ) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+            return;
+        }
+        let bit = slot.bit();
+        // Keep the first compatible occurrence (e.g. "O" over "OXT"), ensuring CA B-factor / pLDDT
+        // extraction is invariant to atom row order while upgrading 'B' -> 'A' deterministically.
         if (self.present_mask & bit) == 0 {
             self.coords[slot as usize] = xyz;
             self.present_mask |= bit;
+            if alt_loc != b' ' {
+                self.backbone_nonblank_mask |= bit;
+            }
             if slot == BackboneAtomSlot::Ca {
                 self.ca_b_factor = if b_factor.is_finite() && b_factor > 0.0 {
                     b_factor
@@ -332,6 +484,14 @@ impl ResidueAtomAccumulator {
 
     #[inline]
     pub fn record_chi_atom(&mut self, slot: ChiAtomSlot, xyz: [f32; 3]) {
+        self.record_chi_atom_with_alt(b' ', slot, xyz);
+    }
+
+    #[inline]
+    pub fn record_chi_atom_with_alt(&mut self, alt_loc: u8, slot: ChiAtomSlot, xyz: [f32; 3]) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+            return;
+        }
         // In wwPDB CCD, `SE` is the delta selenium in Selenomethionine (`MSE` -> `Residue::M`)
         // and the gamma selenium in Selenocysteine (`SEC` -> `Residue::U`).
         let effective_slot = if self.residue == Residue::U && slot == ChiAtomSlot::Delta {
@@ -343,14 +503,28 @@ impl ResidueAtomAccumulator {
         if (self.chi_present_mask & bit) == 0 {
             self.chi_coords[effective_slot as usize] = xyz;
             self.chi_present_mask |= bit;
+            if alt_loc != b' ' {
+                self.chi_nonblank_mask |= bit;
+            }
         }
     }
 
     #[inline]
     pub fn record_sidechain_atom(&mut self, xyz: [f32; 3]) {
+        self.record_sidechain_atom_with_alt(b' ', xyz);
+    }
+
+    #[inline]
+    pub fn record_sidechain_atom_with_alt(&mut self, alt_loc: u8, xyz: [f32; 3]) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+            return;
+        }
         let idx = self.sidechain_count as usize;
         if idx < self.sidechain_coords.len() {
             self.sidechain_coords[idx] = xyz;
+            if alt_loc != b' ' {
+                self.sidechain_nonblank_mask |= 1u8 << idx;
+            }
             self.sidechain_count += 1;
         }
     }
@@ -629,6 +803,15 @@ pub struct ParsedConformationModel {
     pub raw_b_factors: Vec<f32>,
     pub global_plddt_override: Option<f32>,
     pub span_start_1based: u16,
+    /// Sequence number of the first modeled residue in `seq_origin` coordinates.
+    pub first_modeled_polymer_seq: Option<i32>,
+    /// Coordinate origin (`LabelPolySeq` vs `AuthorResSeq`) of `first_modeled_polymer_seq`.
+    pub seq_origin: SeqIdOrigin,
+    /// `true` iff `span_start_1based` was resolved from an explicit in-file `DBREF` / `_struct_ref_seq`
+    /// / `_ma_target_ref_db_details` alignment record rather than raw residue numbering.
+    pub has_explicit_db_align: bool,
+    /// Sparse polymer and physical chain-break table (`ModelAtomIdx0` jumps in `1..N`).
+    pub gap_runs: Vec<PolymerGapRun>,
 }
 
 impl ParsedConformationModel {
@@ -642,13 +825,29 @@ impl ParsedConformationModel {
         )
     }
 
-    /// Extracts an [`AnchoredTorsionFrame`] from this conformational model's backbone atoms and
-    /// parsed IUPAC sidechain `chi_1..chi_4` dihedral angles (without source quality metadata).
+    /// Extracts an [`AnchoredTorsionFrame`] from this conformational model's backbone atoms,
+    /// parsed IUPAC sidechain `chi_1..chi_4` dihedral angles, and `gap_runs` (without source quality metadata).
     pub fn to_anchored_torsion_frame(&self) -> anyhow::Result<AnchoredTorsionFrame> {
-        AnchoredTorsionFrame::from_cartesian(
+        AnchoredTorsionFrame::from_cartesian_with_gaps(
             &self.residues,
             &self.atoms,
             Some(&self.chi_radians_per_res),
+            &self.gap_runs,
+        )
+    }
+
+    /// Extracts an [`AnchoredTorsionFrame`] whose anchor schedule unions `ref_anchor_residues`
+    /// (`State 0`'s anchors) with this model's own chain breaks (`States 1..M`).
+    pub fn to_anchored_torsion_frame_with_reference_anchors(
+        &self,
+        ref_anchor_residues: &[u16],
+    ) -> anyhow::Result<AnchoredTorsionFrame> {
+        AnchoredTorsionFrame::from_cartesian_with_gaps_and_anchors(
+            &self.residues,
+            &self.atoms,
+            Some(&self.chi_radians_per_res),
+            &self.gap_runs,
+            ref_anchor_residues,
         )
     }
 
@@ -787,12 +986,6 @@ pub fn parse_alphafold_identifier(raw_stem_or_entry: &str) -> Option<(&str, Alph
     let frag_num: u16 = frag_digits.parse().ok()?;
     let frag_id = AlphaFoldFragmentId::new(frag_num)?;
     Some((acc, frag_id))
-}
-
-#[inline]
-pub(super) const fn is_primary_altloc_bytes(altloc: &[u8]) -> bool {
-    let bytes = trim_ascii_fast(altloc);
-    bytes.is_empty() || matches!(bytes[0], b'.' | b'?' | b'A' | b'a' | b'1')
 }
 
 const POW10_F32: [f32; 8] = [
@@ -982,6 +1175,60 @@ pub(super) struct StructRefExtractedMeta {
     pub(super) db_code: String,
 }
 
+/// Reference database sequence alignment anchor for a polymer chain (`INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChainRefAlignment {
+    /// 1-based `_struct_ref_seq.seq_align_beg` (`LabelPolySeq` origin).
+    pub(super) label_poly_pos: Option<i32>,
+    /// Author `DBREF` `seqBegin` / `_struct_ref_seq.pdbx_auth_seq_align_beg` (`AuthorResSeq` origin).
+    pub(super) auth_res_seq: Option<i32>,
+    /// 1-based target database alignment start (`dbseqBegin` / `seq_db_align_begin`).
+    pub(super) uniprot_db_start: Option<u16>,
+}
+
+impl ChainRefAlignment {
+    #[inline]
+    pub(super) fn merge_earliest(&mut self, candidate: Self) {
+        let Some(cand_db) = candidate.uniprot_db_start else {
+            return;
+        };
+        if self.uniprot_db_start.is_none_or(|prev| cand_db < prev) {
+            *self = candidate;
+        } else if self.uniprot_db_start == Some(cand_db) {
+            self.label_poly_pos = self.label_poly_pos.or(candidate.label_poly_pos);
+            self.auth_res_seq = self.auth_res_seq.or(candidate.auth_res_seq);
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn resolve_span_start_1based(
+        self,
+        first_modeled_seq: i32,
+        seq_origin: SeqIdOrigin,
+    ) -> (u16, bool) {
+        let Some(db_beg) = self.uniprot_db_start else {
+            let fallback = u16::try_from(first_modeled_seq.max(1)).unwrap_or(1);
+            return (fallback, false);
+        };
+        let ref_seq_beg = match seq_origin {
+            SeqIdOrigin::LabelPolySeq => self.label_poly_pos.unwrap_or(1),
+            SeqIdOrigin::AuthorResSeq => self
+                .auth_res_seq
+                .or(self.label_poly_pos)
+                .unwrap_or(first_modeled_seq),
+        };
+        let delta_lead = i64::from(first_modeled_seq) - i64::from(ref_seq_beg);
+        let mapped = (i64::from(db_beg) + delta_lead).clamp(1, i64::from(u16::MAX));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "mapped is clamped to [1, u16::MAX] before u16 cast"
+        )]
+        (mapped as u16, true)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct PerChainExtractedMeta {
     pub(super) chain_label: String,
@@ -989,7 +1236,7 @@ pub(super) struct PerChainExtractedMeta {
     pub(super) ref_id: String,
     pub(super) db_accession: String,
     pub(super) db_code: String,
-    pub(super) align_begin_1based: Option<u16>,
+    pub(super) ref_align: ChainRefAlignment,
 }
 
 #[derive(Default)]
@@ -1005,7 +1252,7 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) source: Option<StructureSource>,
     pub(super) resolution: Option<ExperimentalResolution>,
     pub(super) global_plddt: Option<f32>,
-    pub(super) align_begin_1based: Option<u16>,
+    pub(super) ref_align: ChainRefAlignment,
     pub(super) entities: Vec<PerEntityExtractedMeta>,
     pub(super) struct_refs: Vec<StructRefExtractedMeta>,
     pub(super) chains: Vec<PerChainExtractedMeta>,
@@ -1089,9 +1336,9 @@ impl ExtractedStructureMeta {
     }
 
     #[must_use]
-    pub(super) fn resolve_chain_align_begin(&self, chain_label: &str) -> Option<u16> {
+    pub(super) fn resolve_chain_ref_align(&self, chain_label: &str) -> ChainRefAlignment {
         if self.chains.is_empty() {
-            return self.align_begin_1based;
+            return self.ref_align;
         }
         let chain_entry = self
             .chains
@@ -1104,11 +1351,11 @@ impl ExtractedStructureMeta {
                     .iter()
                     .find(|r| r.ref_id == ce.ref_id)
                     .is_none_or(|r| r.is_uniprot);
-            if ref_valid && let Some(beg) = ce.align_begin_1based {
-                return Some(beg);
+            if ref_valid && ce.ref_align.uniprot_db_start.is_some() {
+                return ce.ref_align;
             }
         }
-        self.align_begin_1based
+        self.ref_align
     }
 
     fn resolve_entity_and_struct_ref<'a>(
@@ -1244,7 +1491,7 @@ impl ExtractedStructureMeta {
             .unwrap_or(&self.title)
             .to_owned();
         let tax_id = entity_entry.and_then(|e| e.tax_id).or(self.tax_id);
-        let align_begin_1based = self.resolve_chain_align_begin(chain_label);
+        let ref_align = self.resolve_chain_ref_align(chain_label);
 
         Some(Self {
             entry_id: self.entry_id.clone(),
@@ -1258,7 +1505,7 @@ impl ExtractedStructureMeta {
             source: self.source,
             resolution: self.resolution,
             global_plddt: self.global_plddt,
-            align_begin_1based,
+            ref_align,
             entities: Vec::new(),
             struct_refs: Vec::new(),
             chains: Vec::new(),
@@ -1405,6 +1652,7 @@ pub(super) struct ChainModelBuilder {
     pub(super) model_num: u16,
     pub(super) sifts_accession: String,
     pub(super) accumulators: Vec<ResidueAtomAccumulator>,
+    pub(super) index_by_key: HashMap<ResidueAccumulatorKey, usize>,
 }
 
 pub(super) struct FinalizedChainModel {
@@ -1503,93 +1751,144 @@ fn compute_chain_cofactor_contacts(
     (bound_cofactors, contact_positions)
 }
 
+#[derive(Copy, Clone, Debug)]
+pub(super) struct ResidueAtomHeader {
+    pub(super) key: ResidueAccumulatorKey,
+    pub(super) alt_loc: u8,
+    pub(super) residue: Residue,
+}
+
+fn extract_polymer_gap_runs(
+    accumulators: &[ResidueAtomAccumulator],
+    valid_indices: &[usize],
+    atoms: &[BackboneResidueAtoms],
+) -> Vec<PolymerGapRun> {
+    let mut gap_runs = Vec::new();
+    for pos in 1..valid_indices.len() {
+        let Ok(pos_u16) = u16::try_from(pos) else {
+            break;
+        };
+        let prev = &accumulators[valid_indices[pos - 1]];
+        let curr = &accumulators[valid_indices[pos]];
+        let physical_break =
+            dist_sq_xyz(atoms[pos - 1].c, atoms[pos].n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
+        let missing_polymer: u16 = if prev.seq_origin == curr.seq_origin {
+            let raw_delta = i64::from(curr.res_seq) - i64::from(prev.res_seq);
+            let zero_skipping_author_tag = curr.seq_origin == SeqIdOrigin::AuthorResSeq
+                && prev.res_seq == -1
+                && curr.res_seq == 1
+                && !physical_break;
+            if raw_delta > 1 && !zero_skipping_author_tag {
+                let missing = (raw_delta - 1).min(i64::from(u16::MAX));
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "missing is in 1..=u16::MAX"
+                )]
+                {
+                    missing as u16
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if missing_polymer > 0 {
+            gap_runs.push(PolymerGapRun {
+                atom_idx: pos_u16,
+                missing_residues: missing_polymer,
+            });
+        } else if physical_break {
+            gap_runs.push(PolymerGapRun {
+                atom_idx: pos_u16,
+                missing_residues: 0,
+            });
+        }
+    }
+    gap_runs
+}
+
 impl ChainModelBuilder {
-    /// Returns `true` iff `record_atom` will actually consume `b_factor` for `(res_seq, ins_code, slot)`.
     #[inline]
-    pub(super) fn needs_b_factor(
-        &self,
-        res_seq: i32,
-        ins_code: u8,
-        slot: BackboneAtomSlot,
-    ) -> bool {
+    fn resolve_or_insert_accumulator_mut(
+        &mut self,
+        key: ResidueAccumulatorKey,
+        residue: Residue,
+    ) -> &mut ResidueAtomAccumulator {
+        if self
+            .accumulators
+            .last()
+            .is_some_and(|last| last.key() == key)
+        {
+            let last_idx = self.accumulators.len() - 1;
+            return &mut self.accumulators[last_idx];
+        }
+        if let Some(&existing_idx) = self.index_by_key.get(&key) {
+            return &mut self.accumulators[existing_idx];
+        }
+        let new_idx = self.accumulators.len();
+        self.accumulators
+            .push(ResidueAtomAccumulator::new_with_origin(
+                key.seq_origin,
+                key.res_seq,
+                key.ins_code,
+                residue,
+            ));
+        self.index_by_key.insert(key, new_idx);
+        &mut self.accumulators[new_idx]
+    }
+
+    /// Returns `true` iff `record_atom_with_alt` will actually consume `b_factor` for `(hdr, slot)`.
+    #[inline]
+    pub(super) fn needs_b_factor(&self, hdr: ResidueAtomHeader, slot: BackboneAtomSlot) -> bool {
         if slot != BackboneAtomSlot::Ca {
             return false;
         }
-        match self.accumulators.last() {
-            Some(last) if last.res_seq == res_seq && last.ins_code == ins_code => {
-                (last.present_mask & BackboneAtomSlot::Ca.bit()) == 0
-            }
-            _ => true,
+        if let Some(last) = self.accumulators.last()
+            && last.key() == hdr.key
+        {
+            return last.will_accept_backbone_slot(hdr.alt_loc, slot);
         }
+        if let Some(&idx) = self.index_by_key.get(&hdr.key) {
+            return self.accumulators[idx].will_accept_backbone_slot(hdr.alt_loc, slot);
+        }
+        true
     }
 
     #[inline]
     pub(super) fn push_atom(
         &mut self,
-        res_seq: i32,
-        ins_code: u8,
-        residue: Residue,
+        hdr: ResidueAtomHeader,
         slot: BackboneAtomSlot,
         xyz: [f32; 3],
         b_factor: f32,
     ) {
-        if let Some(last) = self.accumulators.last_mut()
-            && last.res_seq == res_seq
-            && last.ins_code == ins_code
-        {
-            last.record_atom(slot, xyz, b_factor);
-            return;
-        }
-        let mut acc = ResidueAtomAccumulator::new(res_seq, ins_code, residue);
-        acc.record_atom(slot, xyz, b_factor);
-        self.accumulators.push(acc);
+        self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
+            .record_atom_with_alt(hdr.alt_loc, slot, xyz, b_factor);
     }
 
     #[inline]
     pub(super) fn push_chi_atom(
         &mut self,
-        res_seq: i32,
-        ins_code: u8,
-        residue: Residue,
+        hdr: ResidueAtomHeader,
         slot: ChiAtomSlot,
         xyz: [f32; 3],
     ) {
-        if let Some(last) = self.accumulators.last_mut()
-            && last.res_seq == res_seq
-            && last.ins_code == ins_code
-        {
-            last.record_chi_atom(slot, xyz);
-            return;
-        }
-        let mut acc = ResidueAtomAccumulator::new(res_seq, ins_code, residue);
-        acc.record_chi_atom(slot, xyz);
-        self.accumulators.push(acc);
+        self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
+            .record_chi_atom_with_alt(hdr.alt_loc, slot, xyz);
     }
 
     #[inline]
-    pub(super) fn push_sidechain_atom(
-        &mut self,
-        res_seq: i32,
-        ins_code: u8,
-        residue: Residue,
-        xyz: [f32; 3],
-    ) {
-        if let Some(last) = self.accumulators.last_mut()
-            && last.res_seq == res_seq
-            && last.ins_code == ins_code
-        {
-            last.record_sidechain_atom(xyz);
-            return;
-        }
-        let mut acc = ResidueAtomAccumulator::new(res_seq, ins_code, residue);
-        acc.record_sidechain_atom(xyz);
-        self.accumulators.push(acc);
+    pub(super) fn push_sidechain_atom(&mut self, hdr: ResidueAtomHeader, xyz: [f32; 3]) {
+        self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
+            .record_sidechain_atom_with_alt(hdr.alt_loc, xyz);
     }
 
     pub(super) fn finalize_model(
         self,
         global_plddt_override: Option<f32>,
-        align_begin_override: Option<u16>,
+        ref_align: ChainRefAlignment,
         hetatm_atoms: &[HetatmHeavyAtom],
     ) -> Option<FinalizedChainModel> {
         let valid_indices: Vec<usize> = self
@@ -1609,9 +1908,11 @@ impl ChainModelBuilder {
 
         for (pos, &idx) in valid_indices.iter().enumerate() {
             let acc = &self.accumulators[idx];
-            let next_n = valid_indices
-                .get(pos + 1)
-                .map(|&next_idx| self.accumulators[next_idx].coords[BackboneAtomSlot::N as usize]);
+            let next_n = valid_indices.get(pos + 1).and_then(|&next_idx| {
+                let cand_n = self.accumulators[next_idx].coords[BackboneAtomSlot::N as usize];
+                let curr_c = acc.coords[BackboneAtomSlot::C as usize];
+                (dist_sq_xyz(curr_c, cand_n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX).then_some(cand_n)
+            });
             let (bb_atoms, ca_b) = acc.finalize(next_n)?;
             let chi_rads = acc.finalize_chi_radians(&bb_atoms);
             residues.push(acc.residue);
@@ -1619,6 +1920,8 @@ impl ChainModelBuilder {
             chi_radians_per_res.push(chi_rads);
             raw_b_factors.push(ca_b);
         }
+
+        let gap_runs = extract_polymer_gap_runs(&self.accumulators, &valid_indices, &atoms);
 
         let (bound_cofactors, cofactor_contact_positions) = if self.model_num == 1 {
             compute_chain_cofactor_contacts(
@@ -1631,9 +1934,11 @@ impl ChainModelBuilder {
             (Vec::new(), Vec::new())
         };
 
-        let first_res_seq = self.accumulators[valid_indices[0]].res_seq;
-        let span_start_1based = align_begin_override
-            .unwrap_or_else(|| u16::try_from(first_res_seq.max(1)).unwrap_or(1));
+        let first_acc = &self.accumulators[valid_indices[0]];
+        let first_res_seq = first_acc.res_seq;
+        let seq_origin = first_acc.seq_origin;
+        let (span_start_1based, has_explicit_db_align) =
+            ref_align.resolve_span_start_1based(first_res_seq, seq_origin);
 
         Some(FinalizedChainModel {
             chain_label: self.chain_label,
@@ -1646,6 +1951,10 @@ impl ChainModelBuilder {
                 raw_b_factors,
                 global_plddt_override,
                 span_start_1based,
+                first_modeled_polymer_seq: Some(first_res_seq),
+                seq_origin,
+                has_explicit_db_align,
+                gap_runs,
             },
             bound_cofactors,
             cofactor_contact_positions,
@@ -1678,6 +1987,7 @@ pub(super) fn resolve_or_create_builder_idx(
         model_num,
         sifts_accession: String::new(),
         accumulators: Vec::with_capacity(256),
+        index_by_key: HashMap::with_capacity(256),
     });
     builders.len() - 1
 }
@@ -1698,8 +2008,8 @@ pub(super) fn group_builders_into_chains(
 
     let mut models_by_chain: Vec<ChainModelsAccum> = Vec::new();
     for builder in builders {
-        let chain_align_begin = meta.resolve_chain_align_begin(&builder.chain_label);
-        let Some(fin) = builder.finalize_model(meta.global_plddt, chain_align_begin, hetatm_atoms)
+        let chain_ref_align = meta.resolve_chain_ref_align(&builder.chain_label);
+        let Some(fin) = builder.finalize_model(meta.global_plddt, chain_ref_align, hetatm_atoms)
         else {
             continue;
         };
@@ -1857,7 +2167,7 @@ pub fn encode_inline_structure_query(raw_text: &str) -> anyhow::Result<InlineStr
             MAX_3DI_QUERY_RESIDUES
         );
     }
-    let states_3di = extract_3di_sequence(&model.atoms);
+    let states_3di = extract_3di_sequence_with_gaps(&model.atoms, &model.gap_runs);
     let (frame, q) = model.to_anchored_torsion_frame_for_source(chain.source)?;
     let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(chain.source, q.col0_mean_q);
     Ok(InlineStructureQuery {
@@ -2421,5 +2731,170 @@ ATOM 16 O O . HIS B 2 ? 26.050 11.620 10.000 22.00 1
         assert!(chain_b.description.contains("HEMOGLOBIN SUBUNIT BETA"));
         assert!(chain_b.description.contains("GN=HBB"));
         assert!(chain_b.description.contains("[OS=Pan troglodytes]"));
+    }
+
+    #[test]
+    fn test_pdb_dbref_and_mmcif_omitted_n_tail_and_his6_tag_span_start() {
+        // 1. PDB with 80-col DBREF (blank insertBegin/insertEnd!) and omitted N-tail 1..=24:
+        //    modeled ATOMs start at resSeq = 25, jumps across missing loop 27..=39 to resSeq = 40.
+        let pdb_omitted_tail = concat!(
+            "HEADER    TEST                                    01-JAN-26   1GAP\n",
+            "DBREF  1GAP A    1   120  UNP    P12345   TEST_HUMAN       1    120\n",
+            "ATOM      1  N   ALA A  25      10.000  10.000  10.000  1.00 20.00           N\n",
+            "ATOM      2  CA  ALA A  25      11.458  10.000  10.000  1.00 20.00           C\n",
+            "ATOM      3  C   ALA A  25      12.009  11.420  10.000  1.00 20.00           C\n",
+            "ATOM      4  O   ALA A  25      11.251  12.390  10.000  1.00 20.00           O\n",
+            "ATOM      5  N   VAL A  26      13.330  11.540  10.000  1.00 20.00           N\n",
+            "ATOM      6  CA  VAL A  26      13.980  12.840  10.000  1.00 20.00           C\n",
+            "ATOM      7  C   VAL A  26      15.490  12.710  10.000  1.00 20.00           C\n",
+            "ATOM      8  O   VAL A  26      16.050  11.620  10.000  1.00 20.00           O\n",
+            "ATOM      9  N   GLY A  40      33.500  12.710  10.000  1.00 25.00           N\n",
+            "ATOM     10  CA  GLY A  40      34.958  12.710  10.000  1.00 25.00           C\n",
+            "ATOM     11  C   GLY A  40      35.509  14.130  10.000  1.00 25.00           C\n",
+            "ATOM     12  O   GLY A  40      34.751  15.100  10.000  1.00 25.00           O\n",
+            "END\n",
+        );
+        let parsed_pdb = parse_pdb_bytes(pdb_omitted_tail.as_bytes(), Some("1gap.pdb")).unwrap();
+        assert_eq!(parsed_pdb.len(), 1);
+        let m_pdb = &parsed_pdb[0].models[0];
+        assert_eq!(
+            parsed_pdb[0].secondary_entry_code.as_deref(),
+            Some("P12345")
+        );
+        assert_eq!(m_pdb.span_start_1based, 25);
+        assert!(m_pdb.has_explicit_db_align);
+        assert_eq!(
+            m_pdb.gap_runs,
+            vec![PolymerGapRun {
+                atom_idx: 2,
+                missing_residues: 13
+            }]
+        );
+
+        // 2. PDB with N-terminal His-tag (-1 -> 1 zero-skipping peptide bond) and DBREF starting at 1:
+        //    span_start_1based clamps cleanly to 1, and -1 -> 1 produces zero false gap_runs.
+        let pdb_tag = concat!(
+            "HEADER    TAGGED                                  01-JAN-26   1TAG\n",
+            "DBREF  1TAG A    1   100  UNP    P12345   TEST_HUMAN       1    100\n",
+            "ATOM      1  N   HIS A  -1      10.000  10.000  10.000  1.00 20.00           N\n",
+            "ATOM      2  CA  HIS A  -1      11.458  10.000  10.000  1.00 20.00           C\n",
+            "ATOM      3  C   HIS A  -1      12.009  11.420  10.000  1.00 20.00           C\n",
+            "ATOM      4  O   HIS A  -1      11.251  12.390  10.000  1.00 20.00           O\n",
+            "ATOM      5  N   MET A   1      13.330  11.540  10.000  1.00 20.00           N\n",
+            "ATOM      6  CA  MET A   1      13.980  12.840  10.000  1.00 20.00           C\n",
+            "ATOM      7  C   MET A   1      15.490  12.710  10.000  1.00 20.00           C\n",
+            "ATOM      8  O   MET A   1      16.050  11.620  10.000  1.00 20.00           O\n",
+            "END\n",
+        );
+        let parsed_tag = parse_pdb_bytes(pdb_tag.as_bytes(), Some("1tag.pdb")).unwrap();
+        assert_eq!(parsed_tag[0].models[0].span_start_1based, 1);
+        assert!(parsed_tag[0].models[0].gap_runs.is_empty());
+
+        // 3. mmCIF with _struct_ref_seq (seq_align_beg=1, seq_db_align_begin=1) and omitted N-tail 1..=24
+        let cif_omitted_tail = br"data_1GAP
+_entry.id 1GAP
+loop_
+_struct_ref.id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+_struct_ref.entity_id
+1 UNP TEST_HUMAN P12345 1
+#
+loop_
+_struct_ref_seq.align_id
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.pdbx_auth_seq_align_beg
+_struct_ref_seq.seq_db_align_begin
+_struct_ref_seq.pdbx_db_accession
+1 1 A 1 1 1 P12345
+#
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA A 25 25 ? 10.000 10.000 10.000 20.00 1
+ATOM 2 C CA . ALA A 25 25 ? 11.458 10.000 10.000 20.00 1
+ATOM 3 C C . ALA A 25 25 ? 12.009 11.420 10.000 20.00 1
+ATOM 4 O O . ALA A 25 25 ? 11.251 12.390 10.000 20.00 1
+ATOM 5 N N . VAL A 26 26 ? 13.330 11.540 10.000 20.00 1
+ATOM 6 C CA . VAL A 26 26 ? 13.980 12.840 10.000 20.00 1
+ATOM 7 C C . VAL A 26 26 ? 15.490 12.710 10.000 20.00 1
+ATOM 8 O O . VAL A 26 26 ? 16.050 11.620 10.000 20.00 1
+";
+        let parsed_cif = parse_mmcif_bytes(cif_omitted_tail, Some("1gap.cif")).unwrap();
+        assert_eq!(parsed_cif[0].models[0].span_start_1based, 25);
+        assert!(parsed_cif[0].models[0].gap_runs.is_empty());
+    }
+
+    #[test]
+    fn test_nonadjacent_coalescing_altloc_locking_and_mmcif_dot_label_seq_fallback() {
+        // Tests:
+        // - Residue 10: 'B' appears BEFORE 'A' on CA/C while N is shared blank ' ' -> upgrades to 'A'
+        //   (CA B-factor = 15.0, not 77.0) while preserving shared N!
+        // - Residue 11: 'B'-only + conflicting 'C' -> locks strictly to 'B' (CA B-factor = 28.0) and ignores 'C'!
+        // - Residue 12: non-adjacent ATOM rows (N/CA before residue 11's O, C/O after) coalesce into residue 12!
+        // - label_seq_id is '.' on all rows -> falls back cleanly to auth_seq_id (10, 11, 12) without colliding on 0!
+        let cif_weird = br"data_1ALT
+_entry.id 1ALT
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A . 10 ? 10.000 10.000 10.000 12.00 1
+ATOM 2 C CA B MET A . 10 ? 99.000 99.000 99.000 77.00 1
+ATOM 3 C C B MET A . 10 ? 98.000 98.000 98.000 77.00 1
+ATOM 4 C CA A MET A . 10 ? 11.458 10.000 10.000 15.00 1
+ATOM 5 C C A MET A . 10 ? 12.009 11.420 10.000 15.00 1
+ATOM 6 O O . MET A . 10 ? 11.251 12.390 10.000 15.00 1
+ATOM 7 N N B ALA A . 11 ? 13.330 11.540 10.000 28.00 1
+ATOM 8 C CA B ALA A . 11 ? 13.980 12.840 10.000 28.00 1
+ATOM 9 C CA C ALA A . 11 ? 88.000 88.000 88.000 91.00 1
+ATOM 10 C C B ALA A . 11 ? 15.490 12.710 10.000 28.00 1
+ATOM 11 N N . SER A . 12 ? 16.140 13.870 10.000 33.00 1
+ATOM 12 C CA . SER A . 12 ? 17.590 13.910 10.000 33.00 1
+ATOM 13 O O B ALA A . 11 ? 16.050 11.620 10.000 28.00 1
+ATOM 14 C C . SER A . 12 ? 18.140 15.330 10.000 33.00 1
+ATOM 15 O O . SER A . 12 ? 17.380 16.300 10.000 33.00 1
+";
+        let chains = parse_mmcif_bytes(cif_weird, Some("1alt.cif")).unwrap();
+        assert_eq!(chains.len(), 1);
+        let m = &chains[0].models[0];
+        assert_eq!(m.residues, vec![Residue::M, Residue::A, Residue::S]);
+        assert_eq!(m.seq_origin, SeqIdOrigin::AuthorResSeq);
+        assert_eq!(m.span_start_1based, 10);
+        assert!(m.gap_runs.is_empty());
+        assert!((m.atoms[0].ca[0] - 11.458).abs() < 1e-3);
+        assert!((m.raw_b_factors[0] - 15.0).abs() < 1e-3);
+        assert!((m.atoms[1].ca[0] - 13.980).abs() < 1e-3);
+        assert!((m.raw_b_factors[1] - 28.0).abs() < 1e-3);
+        assert!((m.atoms[2].ca[0] - 17.590).abs() < 1e-3);
+        assert!((m.raw_b_factors[2] - 33.0).abs() < 1e-3);
     }
 }

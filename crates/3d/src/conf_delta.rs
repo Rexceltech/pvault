@@ -8,12 +8,20 @@
 //!   conditioned on `SecondaryStructure` (`Helix, Sheet, Loop, Turn`) using Reverse-Encode / Forward-Decode
 //!   rANS discipline.
 
-use crate::nerf::{AnchoredTorsionFrame, QuantizedResidueTorsion, RigidAnchor};
+use crate::nerf::{
+    AnchoredTorsionFrame, PolymerGapRun, QuantizedResidueTorsion, RigidAnchor,
+    validate_anchor_and_gap_schedule,
+};
+use bytemuck::Zeroable;
 use pvault_codec::delta_codec::{
     read_varint_u16_from_tail, resolve_decode_luts, write_varint_u16_rev,
 };
 use pvault_codec::rans::{RansDecoder, RansEncoder};
 use pvault_codec::tables::{FrozenStaticCdfTables, StaticDecodeLutTables};
+
+const DELTA_MASK_FLAG_HAS_VARIANT_BREAKS: u16 = 0x8000;
+const DELTA_MASK_FLAG_RESERVED: u16 = 0x4000;
+const DELTA_MASK_RAW_LEN_MASK: u16 = 0x3FFF;
 
 /// ZigZag-folds a signed 16-bit circular angular delta `d in -32768..=32767` into `u16` (`0..=65535`).
 #[inline]
@@ -52,8 +60,12 @@ impl FoldedAngleDelta {
 /// into a variant `AnchoredTorsionFrame` (State $m \ge 1$).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConformationDelta {
-    /// Updated rigid anchors for the variant conformation (`anchors.len() == ref_frame.anchors.len()`).
+    /// Updated rigid anchors for the variant conformation.
     pub variant_anchors: Vec<RigidAnchor>,
+    /// Optional distinct anchor residue schedule when the variant's break schedule differs from State 0.
+    pub variant_anchor_residues: Option<Vec<u16>>,
+    /// Optional distinct `PolymerGapRun` list when the variant's break schedule differs from State 0.
+    pub variant_gap_runs: Option<Vec<PolymerGapRun>>,
     /// Bitmask (`ceil(N / 8)` bytes) where bit `r % 8` of byte `r / 8` is `1` if residue `r`
     /// has non-zero torsion deltas relative to State 0.
     pub active_residue_mask: Vec<u8>,
@@ -118,8 +130,22 @@ impl ConformationDelta {
             }
         }
 
+        let (variant_anchor_residues, variant_gap_runs) = if var_frame.anchor_residues
+            == ref_frame.anchor_residues
+            && var_frame.gap_runs == ref_frame.gap_runs
+        {
+            (None, None)
+        } else {
+            (
+                Some(var_frame.anchor_residues.clone()),
+                Some(var_frame.gap_runs.clone()),
+            )
+        };
+
         Ok(Self {
             variant_anchors: var_frame.anchors.clone(),
+            variant_anchor_residues,
+            variant_gap_runs,
             active_residue_mask,
             folded_backbone_deltas,
             folded_chi_deltas,
@@ -129,6 +155,29 @@ impl ConformationDelta {
     /// Applies this `ConformationDelta` to `ref_frame` (State 0) to reconstruct the exact variant `AnchoredTorsionFrame`.
     pub fn apply(&self, ref_frame: &AnchoredTorsionFrame) -> anyhow::Result<AnchoredTorsionFrame> {
         let n = ref_frame.len();
+        if self.active_residue_mask.len() != n.div_ceil(8) {
+            anyhow::bail!(
+                "ConformationDelta mask len {} != ceil({n}/8)",
+                self.active_residue_mask.len()
+            );
+        }
+        let anchor_residues = self
+            .variant_anchor_residues
+            .clone()
+            .unwrap_or_else(|| ref_frame.anchor_residues.clone());
+        let gap_runs = self
+            .variant_gap_runs
+            .clone()
+            .unwrap_or_else(|| ref_frame.gap_runs.clone());
+        if self.variant_anchors.len() != anchor_residues.len() {
+            anyhow::bail!(
+                "ConformationDelta variant_anchors len {} != anchor_residues len {}",
+                self.variant_anchors.len(),
+                anchor_residues.len()
+            );
+        }
+        validate_anchor_and_gap_schedule(n, &anchor_residues, &gap_runs)?;
+
         let mut torsions: Vec<QuantizedResidueTorsion> = Vec::with_capacity(n);
         let mut chi_slab = ref_frame.chi_slab.clone();
 
@@ -179,12 +228,25 @@ impl ConformationDelta {
             }
         }
 
+        let mut bond_residuals = ref_frame.bond_residuals.clone();
+        if bond_residuals.len() == n {
+            for g in &gap_runs {
+                let r_break = usize::from(g.atom_idx);
+                if r_break > 0 && r_break < n {
+                    bond_residuals[r_break - 1].d_theta_c = 0;
+                    bond_residuals[r_break].d_theta_n = 0;
+                }
+            }
+        }
+
         Ok(AnchoredTorsionFrame {
             anchors: self.variant_anchors.clone(),
+            anchor_residues,
+            gap_runs,
             torsions,
             chi_offsets: ref_frame.chi_offsets.clone(),
             chi_slab,
-            bond_residuals: ref_frame.bond_residuals.clone(),
+            bond_residuals,
             quality_q: ref_frame.quality_q.clone(),
         })
     }
@@ -199,23 +261,64 @@ impl ConformationDelta {
         ref_frame: &AnchoredTorsionFrame,
     ) -> Vec<u8> {
         let anchor_bytes: &[u8] = bytemuck::cast_slice(&self.variant_anchors);
-        let mut out =
-            Vec::with_capacity(8 + anchor_bytes.len() + self.active_residue_mask.len() + 32);
+        let has_var_breaks =
+            self.variant_anchor_residues.is_some() || self.variant_gap_runs.is_some();
+        let extra_break_bytes = if has_var_breaks {
+            let ar = self
+                .variant_anchor_residues
+                .as_deref()
+                .unwrap_or(&ref_frame.anchor_residues);
+            let gr = self
+                .variant_gap_runs
+                .as_deref()
+                .unwrap_or(&ref_frame.gap_runs);
+            2 + ar.len() * 2 + gr.len() * 4
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(
+            4 + anchor_bytes.len() + self.active_residue_mask.len() + extra_break_bytes + 32,
+        );
 
         debug_assert!(u16::try_from(self.variant_anchors.len()).is_ok());
-        debug_assert!(u16::try_from(self.active_residue_mask.len()).is_ok());
+        debug_assert!(self.active_residue_mask.len() <= usize::from(DELTA_MASK_RAW_LEN_MASK));
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "variant_anchors count and active_residue_mask byte length fit in u16"
+            reason = "variant_anchors count fits in u16 and active_residue_mask len <= 8192 fits in 14-bit mask"
         )]
-        let (num_anchors, mask_len) = (
+        let (num_anchors, raw_mask_len) = (
             self.variant_anchors.len() as u16,
             self.active_residue_mask.len() as u16,
         );
+        let mask_len_and_flags = if has_var_breaks {
+            raw_mask_len | DELTA_MASK_FLAG_HAS_VARIANT_BREAKS
+        } else {
+            raw_mask_len
+        };
         out.extend_from_slice(&num_anchors.to_le_bytes());
-        out.extend_from_slice(&mask_len.to_le_bytes());
+        out.extend_from_slice(&mask_len_and_flags.to_le_bytes());
         out.extend_from_slice(anchor_bytes);
         out.extend_from_slice(&self.active_residue_mask);
+        if has_var_breaks {
+            let ar = self
+                .variant_anchor_residues
+                .as_deref()
+                .unwrap_or(&ref_frame.anchor_residues);
+            let gr = self
+                .variant_gap_runs
+                .as_deref()
+                .unwrap_or(&ref_frame.gap_runs);
+            debug_assert_eq!(ar.len(), self.variant_anchors.len());
+            debug_assert!(u16::try_from(gr.len()).is_ok());
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "gap_runs count fits in u16"
+            )]
+            let num_gaps = gr.len() as u16;
+            out.extend_from_slice(&num_gaps.to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(ar));
+            out.extend_from_slice(bytemuck::cast_slice(gr));
+        }
 
         if self.folded_backbone_deltas.is_empty() {
             return out;
@@ -276,19 +379,109 @@ impl ConformationDelta {
 
     /// Counts the number of active hinge residues (`POPCNT` of `active_residue_mask`) directly
     /// from the unencoded header prefix of a `ConformationDelta` record in $O(\text{mask\_len})$
-    /// with **zero heap allocation and zero rANS decoding**.
+    /// with **zero heap allocation, zero `State 0` dependency, and zero rANS decoding**.
     pub fn active_residue_count_from_bytes(record: &[u8]) -> anyhow::Result<u32> {
         if record.len() < 4 {
             anyhow::bail!("ConformationDelta record too short (< 4B)");
         }
         let num_anchors = u16::from_le_bytes([record[0], record[1]]) as usize;
-        let mask_len = u16::from_le_bytes([record[2], record[3]]) as usize;
+        let mask_word = u16::from_le_bytes([record[2], record[3]]);
+        if (mask_word & DELTA_MASK_FLAG_RESERVED) != 0 {
+            anyhow::bail!("ConformationDelta reserved mask flag bit 0x4000 set");
+        }
+        let mask_len = usize::from(mask_word & DELTA_MASK_RAW_LEN_MASK);
         let anchor_byte_len = num_anchors * core::mem::size_of::<RigidAnchor>();
-        let header_end = 4 + anchor_byte_len + mask_len;
+        let mask_end = 4 + anchor_byte_len + mask_len;
         let mask_slice = record
-            .get(4 + anchor_byte_len..header_end)
+            .get(4 + anchor_byte_len..mask_end)
             .ok_or_else(|| anyhow::anyhow!("ConformationDelta truncated in header/mask"))?;
         Ok(mask_slice.iter().map(|b| b.count_ones()).sum())
+    }
+}
+
+struct ParsedDeltaPrefix {
+    variant_anchors: Vec<RigidAnchor>,
+    variant_anchor_residues: Option<Vec<u16>>,
+    variant_gap_runs: Option<Vec<PolymerGapRun>>,
+    active_residue_mask: Vec<u8>,
+    header_end: usize,
+}
+
+impl ConformationDelta {
+    fn parse_prefix_and_optional_breaks(
+        ref_frame: &AnchoredTorsionFrame,
+        record: &[u8],
+    ) -> anyhow::Result<ParsedDeltaPrefix> {
+        if record.len() < 4 {
+            anyhow::bail!("ConformationDelta record too short (< 4B)");
+        }
+        let num_anchors = u16::from_le_bytes([record[0], record[1]]) as usize;
+        let mask_word = u16::from_le_bytes([record[2], record[3]]);
+        if (mask_word & DELTA_MASK_FLAG_RESERVED) != 0 {
+            anyhow::bail!("ConformationDelta reserved mask flag bit 0x4000 set");
+        }
+        let has_var_breaks = (mask_word & DELTA_MASK_FLAG_HAS_VARIANT_BREAKS) != 0;
+        let mask_len = usize::from(mask_word & DELTA_MASK_RAW_LEN_MASK);
+        if mask_len != ref_frame.len().div_ceil(8) {
+            anyhow::bail!(
+                "ConformationDelta mask_len {mask_len} != expected {}",
+                ref_frame.len().div_ceil(8)
+            );
+        }
+
+        let anchor_byte_len = num_anchors * core::mem::size_of::<RigidAnchor>();
+        let mask_end = 4 + anchor_byte_len + mask_len;
+        if record.len() < mask_end {
+            anyhow::bail!("ConformationDelta truncated in header/mask");
+        }
+
+        let mut variant_anchors = vec![RigidAnchor::zeroed(); num_anchors];
+        bytemuck::cast_slice_mut(&mut variant_anchors)
+            .copy_from_slice(&record[4..4 + anchor_byte_len]);
+        let active_residue_mask = record[4 + anchor_byte_len..mask_end].to_vec();
+
+        if !has_var_breaks {
+            if num_anchors != ref_frame.anchors.len() {
+                anyhow::bail!(
+                    "ConformationDelta num_anchors {num_anchors} != ref_frame anchors {}",
+                    ref_frame.anchors.len()
+                );
+            }
+            return Ok(ParsedDeltaPrefix {
+                variant_anchors,
+                variant_anchor_residues: None,
+                variant_gap_runs: None,
+                active_residue_mask,
+                header_end: mask_end,
+            });
+        }
+
+        if record.len() < mask_end + 2 {
+            anyhow::bail!("ConformationDelta truncated in variant break header");
+        }
+        let num_gaps = u16::from_le_bytes([record[mask_end], record[mask_end + 1]]) as usize;
+        let ar_bytes = num_anchors * core::mem::size_of::<u16>();
+        let gr_bytes = num_gaps * core::mem::size_of::<PolymerGapRun>();
+        let header_end = mask_end + 2 + ar_bytes + gr_bytes;
+        if record.len() < header_end {
+            anyhow::bail!("ConformationDelta truncated in variant break arrays");
+        }
+        let mut ar = vec![0u16; num_anchors];
+        bytemuck::cast_slice_mut(&mut ar)
+            .copy_from_slice(&record[mask_end + 2..mask_end + 2 + ar_bytes]);
+        let mut gr = vec![PolymerGapRun::zeroed(); num_gaps];
+        if gr_bytes > 0 {
+            bytemuck::cast_slice_mut(&mut gr)
+                .copy_from_slice(&record[mask_end + 2 + ar_bytes..header_end]);
+        }
+        validate_anchor_and_gap_schedule(ref_frame.len(), &ar, &gr)?;
+        Ok(ParsedDeltaPrefix {
+            variant_anchors,
+            variant_anchor_residues: Some(ar),
+            variant_gap_runs: Some(gr),
+            active_residue_mask,
+            header_end,
+        })
     }
 
     /// Decodes a `ConformationDelta` from its headerless rANS bitstream using precomputed $O(1)$
@@ -299,29 +492,13 @@ impl ConformationDelta {
         ref_frame: &AnchoredTorsionFrame,
         record: &[u8],
     ) -> anyhow::Result<Self> {
-        if record.len() < 4 {
-            anyhow::bail!("ConformationDelta record too short (< 4B)");
-        }
-        let num_anchors = u16::from_le_bytes([record[0], record[1]]) as usize;
-        let mask_len = u16::from_le_bytes([record[2], record[3]]) as usize;
-
-        let anchor_byte_len = num_anchors * core::mem::size_of::<RigidAnchor>();
-        let header_end = 4 + anchor_byte_len + mask_len;
-        if record.len() < header_end {
-            anyhow::bail!("ConformationDelta truncated in header/mask");
-        }
-
-        let mut variant_anchors = vec![
-            RigidAnchor {
-                n: [0.0; 3],
-                ca: [0.0; 3],
-                c: [0.0; 3],
-            };
-            num_anchors
-        ];
-        bytemuck::cast_slice_mut(&mut variant_anchors)
-            .copy_from_slice(&record[4..4 + anchor_byte_len]);
-        let active_residue_mask = record[4 + anchor_byte_len..header_end].to_vec();
+        let ParsedDeltaPrefix {
+            variant_anchors,
+            variant_anchor_residues,
+            variant_gap_runs,
+            active_residue_mask,
+            header_end,
+        } = Self::parse_prefix_and_optional_breaks(ref_frame, record)?;
 
         let active_count: usize = active_residue_mask
             .iter()
@@ -330,6 +507,8 @@ impl ConformationDelta {
         if active_count == 0 {
             return Ok(Self {
                 variant_anchors,
+                variant_anchor_residues,
+                variant_gap_runs,
                 active_residue_mask,
                 folded_backbone_deltas: Vec::new(),
                 folded_chi_deltas: Vec::new(),
@@ -387,6 +566,8 @@ impl ConformationDelta {
 
         Ok(Self {
             variant_anchors,
+            variant_anchor_residues,
+            variant_gap_runs,
             active_residue_mask,
             folded_backbone_deltas,
             folded_chi_deltas,

@@ -38,18 +38,23 @@ pub use crate::hse::{
     compute_spatial_conservation_and_hse, compute_spatial_conservation_hse_and_sap,
     compute_spatial_conservation_hse_sap_with_input, compute_workbench_spatial_profile,
     detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
-    detect_serp_crystallization_patches, find_3d_third_metal_ligand_near_hx3h,
-    find_3d_third_metal_ligand_near_hx3h_masked, has_3d_third_metal_ligand_near_hx3h,
-    is_alpha_helical_i_i4_segment, is_helical_or_sheet_core, is_residue_in_alpha_helix_3d,
-    mark_interchain_3d_interface_pair, propose_pross_surface_rescue,
+    detect_3d_metal_and_disulfide_anchor_spans_with_gaps, detect_serp_crystallization_patches,
+    find_3d_third_metal_ligand_near_hx3h, find_3d_third_metal_ligand_near_hx3h_masked,
+    find_3d_third_metal_ligand_near_hx3h_with_gaps, has_3d_third_metal_ligand_near_hx3h,
+    is_alpha_helical_i_i4_segment, is_alpha_helical_i_i4_segment_with_gaps,
+    is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps, is_residue_in_alpha_helix_3d,
+    is_residue_in_alpha_helix_3d_with_gaps, mark_interchain_3d_interface_pair,
+    propose_pross_surface_rescue,
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,
     compute_ca_lddt, compute_kabsch_tm_score,
 };
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
+pub use crate::nerf::PolymerGapRun;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
 use crate::ribbon::{RibbonMesh, build_cartoon_ribbon_mesh};
+pub use crate::state3di::{extract_3di_descriptors_with_gaps, extract_3di_sequence_with_gaps};
 use crate::wire::WireColumnStat;
 use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure};
 

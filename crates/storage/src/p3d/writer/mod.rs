@@ -28,12 +28,13 @@ use pvault_core::search::extract_open_syncmers_packed_3di_5bit;
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, CanonicalSpan0, CofactorCode,
     DatasetProvenance, ExperimentalResolution, LicenseKind, P3dSectionKind,
-    PROVENANCE_BLOCK_OFFSET, PV3D_COFACTOR_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC,
-    RawCofactorSubArenaHeader, RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats,
-    RawProvenanceBlock, RawSectionDescriptor, RawSoaStructure3dHeader, Residue,
-    STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, ShardId, SidecarHeader, SidecarKind,
-    State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
-    aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
+    PROVENANCE_BLOCK_OFFSET, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SIDECAR_MAGIC,
+    PV3D_SOA_MAGIC, PolymerGapRun, RawCofactorSubArenaHeader, RawConformationEntry,
+    RawP3dChainEntry, RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawProvenanceBlock,
+    RawSectionDescriptor, RawSoaStructure3dHeader, Residue, STATE3DI_CHECKPOINT_STRIDE,
+    SectionKind, SeqHash64, ShardId, SidecarHeader, SidecarKind, State3Di, Structure3dColumnId,
+    StructureSource, TaxId, TopologyMode, aligned_p3d_u8_col_byte_len,
+    aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -186,6 +187,7 @@ pub struct P3dChainCommon {
     pub residues: Vec<Residue>,
     pub bound_cofactors: Vec<CofactorCode>,
     pub cofactor_contact_positions: Vec<u16>,
+    pub gap_runs: Vec<PolymerGapRun>,
 }
 
 /// Mutually exclusive state-0 conformation payload representation on [`PreparedP3dChain`].
@@ -633,6 +635,7 @@ impl StructureVaultWriter {
                 chain.residues.len()
             );
         }
+        chain.state0_frame.validate_invariants()?;
         let expected_mask_bytes = chain.residues.len().div_ceil(8);
         let expected_anchors = chain.state0_frame.anchors.len();
         for (v_idx, var) in chain.variants.iter().enumerate() {
@@ -653,9 +656,14 @@ impl StructureVaultWriter {
                     var.delta.folded_backbone_deltas.len()
                 );
             }
-            if var.delta.variant_anchors.len() != expected_anchors {
+            let expected_var_anchors = var
+                .delta
+                .variant_anchor_residues
+                .as_ref()
+                .map_or(expected_anchors, Vec::len);
+            if var.delta.variant_anchors.len() != expected_var_anchors {
                 anyhow::bail!(
-                    "Chain '{}' variant {v_idx} variant_anchors len ({}) != state0 anchors len ({expected_anchors})",
+                    "Chain '{}' variant {v_idx} variant_anchors len ({}) != expected anchors len ({expected_var_anchors})",
                     chain.accession,
                     var.delta.variant_anchors.len()
                 );
@@ -696,6 +704,7 @@ impl StructureVaultWriter {
         );
 
         let num_conformations = 1 + (chain.variants.len() as u64);
+        let gap_runs = chain.state0_frame.gap_runs.clone();
         let state0 = if chain.variants.is_empty() {
             PreparedState0Payload::RawBytes(chain.state0_frame.to_bytes())
         } else {
@@ -725,6 +734,7 @@ impl StructureVaultWriter {
                 residues: chain.residues,
                 bound_cofactors: chain.bound_cofactors,
                 cofactor_contact_positions: chain.cofactor_contact_positions,
+                gap_runs,
             },
             state0,
             num_conformations,
@@ -865,17 +875,87 @@ impl StructureVaultWriter {
         Ok(Some(buf))
     }
 
+    fn build_gap_sub_arena(chains: &[StagedP3dChain]) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut gap_chain_ids: Vec<u32> = Vec::new();
+        let mut gap_run_offsets: Vec<u32> = vec![0];
+        let mut gap_runs_flat: Vec<PolymerGapRun> = Vec::new();
+
+        for (c_idx, chain) in chains.iter().enumerate() {
+            if chain.gap_runs.is_empty() {
+                continue;
+            }
+            let max_atom = chain.span.len_u16();
+            let mut valid_runs: Vec<PolymerGapRun> = chain
+                .gap_runs
+                .iter()
+                .copied()
+                .filter(|g| g.atom_idx >= 1 && g.atom_idx < max_atom && g.missing_residues >= 1)
+                .collect();
+            if valid_runs.is_empty() {
+                continue;
+            }
+            valid_runs.sort_unstable_by_key(|g| g.atom_idx);
+            let mut coalesced: Vec<PolymerGapRun> = Vec::with_capacity(valid_runs.len());
+            for g in valid_runs {
+                if let Some(last) = coalesced.last_mut()
+                    && last.atom_idx == g.atom_idx
+                {
+                    last.missing_residues =
+                        last.missing_residues.saturating_add(g.missing_residues);
+                } else {
+                    coalesced.push(g);
+                }
+            }
+            gap_chain_ids.push(u32::try_from(c_idx)?);
+            gap_runs_flat.extend_from_slice(&coalesced);
+            gap_run_offsets.push(u32::try_from(gap_runs_flat.len())?);
+        }
+
+        if gap_chain_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let raw_len = core::mem::size_of::<RawPolymerGapSubArenaHeader>()
+            + core::mem::size_of_val(gap_chain_ids.as_slice())
+            + core::mem::size_of_val(gap_run_offsets.as_slice())
+            + core::mem::size_of_val(gap_runs_flat.as_slice());
+        let padded_len = align_up(raw_len, CACHE_LINE_ALIGN);
+        let hdr = RawPolymerGapSubArenaHeader {
+            magic: PV3D_GAP_MAGIC,
+            num_gapped_chains: u32::try_from(gap_chain_ids.len())?,
+            total_gap_runs: u32::try_from(gap_runs_flat.len())?,
+            padded_byte_len: u32::try_from(padded_len)?,
+            reserved: [0; 3],
+        };
+
+        let mut buf = Vec::with_capacity(padded_len);
+        buf.extend_from_slice(bytemuck::bytes_of(&hdr));
+        buf.extend_from_slice(bytemuck::cast_slice(&gap_chain_ids));
+        buf.extend_from_slice(bytemuck::cast_slice(&gap_run_offsets));
+        buf.extend_from_slice(bytemuck::cast_slice(&gap_runs_flat));
+        buf.resize(padded_len, 0);
+        Ok(Some(buf))
+    }
+
     fn init_soa_3d_arena(
         num_chains: usize,
         cofactor_sub_arena: Option<&[u8]>,
+        gap_sub_arena: Option<&[u8]>,
     ) -> anyhow::Result<Soa3dArenaBuilder> {
         let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
+        let cof_len = cofactor_sub_arena.map_or(0, <[u8]>::len);
+        let gap_len = gap_sub_arena.map_or(0, <[u8]>::len);
         let (cofactor_arena_offset, cofactor_index_byte_len) = match cofactor_sub_arena {
             Some(cof_bytes) => (
                 u32::try_from(expected_soa_len)?,
                 u32::try_from(cof_bytes.len())?,
             ),
             None => (0, 0),
+        };
+        let gap_arena_offset = if gap_sub_arena.is_some() {
+            u32::try_from(expected_soa_len + cof_len)?
+        } else {
+            0
         };
         let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
         let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
@@ -892,7 +972,7 @@ impl StructureVaultWriter {
         let license_col_offset = u32::try_from(
             base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
         )?;
-        let total_soa_len = expected_soa_len + cofactor_sub_arena.map_or(0, <[u8]>::len);
+        let total_soa_len = expected_soa_len + cof_len + gap_len;
         let mut buf = vec![0u8; total_soa_len];
         let soa_hdr = RawSoaStructure3dHeader {
             magic: PV3D_SOA_MAGIC,
@@ -903,11 +983,15 @@ impl StructureVaultWriter {
             license_col_offset,
             cofactor_arena_offset,
             cofactor_index_byte_len,
-            reserved: [0; 4],
+            gap_arena_offset,
         };
         buf[..base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
         if let Some(cof_bytes) = cofactor_sub_arena {
-            buf[expected_soa_len..expected_soa_len + cof_bytes.len()].copy_from_slice(cof_bytes);
+            buf[expected_soa_len..expected_soa_len + cof_len].copy_from_slice(cof_bytes);
+        }
+        if let Some(gap_bytes) = gap_sub_arena {
+            let gap_start = expected_soa_len + cof_len;
+            buf[gap_start..gap_start + gap_len].copy_from_slice(gap_bytes);
         }
         Ok(Soa3dArenaBuilder {
             buf,
@@ -958,25 +1042,17 @@ impl StructureVaultWriter {
         let mut state3di_data = Vec::with_capacity(num_chains * 128);
 
         let cofactor_sub_arena = Self::build_cofactor_sub_arena(&self.chains)?;
-        let mut soa_builder = Self::init_soa_3d_arena(num_chains, cofactor_sub_arena.as_deref())?;
+        let gap_sub_arena = Self::build_gap_sub_arena(&self.chains)?;
+        let mut soa_builder = Self::init_soa_3d_arena(
+            num_chains,
+            cofactor_sub_arena.as_deref(),
+            gap_sub_arena.as_deref(),
+        )?;
 
-        let spool_dir = self.spool_dir.as_deref();
         self.pre_sort_spool.flush_for_random_read()?;
+        let mut direct_splice_cursor = self.prepare_direct_pack_splice()?;
+        let spool_dir = self.spool_dir.as_deref();
         let mut pre_sort_scratch = Vec::new();
-        let can_direct_splice = self.direct_pack_splice.is_some()
-            && self.chains.iter().enumerate().all(|(idx, c)| {
-                (c.input_ordinal as usize) == idx
-                    && matches!(c.state0, StagedState0Frame::PreEncodedConfs(_))
-            });
-        let mut direct_splice_cursor = can_direct_splice.then_some(64u64);
-        if can_direct_splice && let Some(ref spec) = self.direct_pack_splice {
-            self.cold_pack.splice_existing_pack_payload(
-                &spec.src_pack_path,
-                spec.payload_bytes,
-                spec.payload_crc32c,
-                spool_dir,
-            )?;
-        }
 
         let mut syncmer_3di_sink = SyncmerIndexSink::new();
         let mut syncmer_buckets_scratch = Vec::new();
@@ -1054,6 +1130,24 @@ impl StructureVaultWriter {
             syncmer_3di_sink,
             total_residues,
         })
+    }
+
+    fn prepare_direct_pack_splice(&mut self) -> anyhow::Result<Option<u64>> {
+        let can_direct_splice = self.direct_pack_splice.is_some()
+            && self.chains.iter().enumerate().all(|(idx, c)| {
+                (c.input_ordinal as usize) == idx
+                    && matches!(c.state0, StagedState0Frame::PreEncodedConfs(_))
+            });
+        if can_direct_splice && let Some(ref spec) = self.direct_pack_splice {
+            self.cold_pack.splice_existing_pack_payload(
+                &spec.src_pack_path,
+                spec.payload_bytes,
+                spec.payload_crc32c,
+                self.spool_dir.as_deref(),
+            )?;
+            return Ok(Some(64u64));
+        }
+        Ok(None)
     }
 }
 

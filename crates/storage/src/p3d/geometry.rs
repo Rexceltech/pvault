@@ -9,11 +9,12 @@ use super::reader::StructureVaultReader;
 use crate::backend::VaultStorage;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
+use pvault_3d::hse::HseSapInput;
 use pvault_3d::nerf::{
     ANCHOR_STRIDE, AnchoredTorsionFrame, BackboneResidueAtoms, LddtInclusionRadius,
     compute_backbone_rmsd, compute_ca_lddt, compute_kabsch_tm_score, dist_sq,
 };
-use pvault_3d::state3di::extract_3di_sequence;
+use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::types::{ByteExtent, P3dChainId, Residue, State3Di};
 
 enum FullChainAtomsState {
@@ -104,7 +105,10 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         pair_distances.push(ResidueContactMeasurementDto {
             r1: pair.r1.get(),
             r2: pair.r2.get(),
-            anchor_blocks_decoded: [r1_0 / ANCHOR_STRIDE, r2_0 / ANCHOR_STRIDE],
+            anchor_blocks_decoded: [
+                ensemble.state0.anchor_block_index(r1_0),
+                ensemble.state0.anchor_block_index(r2_0),
+            ],
             ca_ca_angstroms: ca_rounded,
             cb_cb_angstroms: cb_rounded,
             contact_8a: cb_dist <= 8.0,
@@ -118,7 +122,7 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         _ => {
             let full_atoms0 =
                 full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
-            computed_3di = extract_3di_sequence(full_atoms0);
+            computed_3di = extract_3di_sequence_with_gaps(full_atoms0, &ensemble.state0.gap_runs);
             &computed_3di
         }
     };
@@ -151,11 +155,13 @@ pub fn evaluate_3d_geometry_report_with_entropy(
     };
 
     let full_atoms0 = full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
-    let (_, spatial_summary) = pvault_3d::compute_spatial_conservation_hse_and_sap(
-        full_atoms0,
-        Some(seq_residues),
-        col_entropies,
-    );
+    let (_, spatial_summary) =
+        pvault_3d::compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+            residues: Some(seq_residues),
+            col_entropies,
+            polymer_gap_runs: &ensemble.state0.gap_runs,
+            ..HseSapInput::new(full_atoms0)
+        });
 
     Ok(Geometry3dReportDto {
         seq_id,
@@ -188,13 +194,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         if let Some(spec) = constellation {
             let resolved = self.resolve_and_load_chain_by_p3d_selector(parsed)?;
             let span_start_0based = resolved.span.start().get();
-            if spec.matches_stage1_residues(&resolved.residues, span_start_0based) {
+            let gap_runs = &resolved.ensemble.state0.gap_runs;
+            if spec.matches_stage1_residues_with_gaps(
+                &resolved.residues,
+                span_start_0based,
+                gap_runs,
+            ) {
                 let atoms = resolved
                     .ensemble
                     .state0
                     .reconstruct_full(&resolved.residues)?;
                 report.constellation_matches = spec
-                    .evaluate_stage2_match(&resolved.residues, &atoms, span_start_0based)
+                    .evaluate_stage2_match_with_gaps(
+                        &resolved.residues,
+                        &atoms,
+                        span_start_0based,
+                        gap_runs,
+                    )
                     .unwrap_or_default();
             }
         }

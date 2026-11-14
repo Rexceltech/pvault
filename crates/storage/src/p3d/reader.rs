@@ -506,9 +506,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 let Some(entry) = view.chain_entry(chain_id) else {
                     continue;
                 };
+                let gap_runs = view.soa_3d().chain_gap_runs(chain_id.get() as usize);
                 let Some(local_range) =
                     P3dCanonicalSpan::from_raw(entry.span_start, entry.span_len)
-                        .and_then(|cs| cs.translate_1based_inclusive(s1, e1))
+                        .and_then(|cs| cs.translate_1based_inclusive_with_gaps(gap_runs, s1, e1))
                 else {
                     continue;
                 };
@@ -529,11 +530,20 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 return Ok(Some(resolved));
             }
             if seq_len < full_len {
-                let matched_range = resolved
-                    .residues
-                    .windows(seq_len)
-                    .position(|w| w == query.target_residues)
-                    .map(|start| start..start + seq_len);
+                let gap_runs = &resolved.ensemble.state0.gap_runs;
+                let matched_range =
+                    resolved
+                        .residues
+                        .windows(seq_len)
+                        .enumerate()
+                        .find_map(|(start, w)| {
+                            (w == query.target_residues
+                                && !gap_runs.iter().any(|g| {
+                                    let idx = usize::from(g.atom_idx);
+                                    idx > start && idx < start + seq_len
+                                }))
+                            .then_some(start..start + seq_len)
+                        });
                 if let Some(range) = matched_range
                     && resolved.slice_to_range(range)
                 {
@@ -603,10 +613,17 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                         let Some(entry) = view.chain_entry(cid) else {
                             continue;
                         };
-                        let Some(local_range) =
-                            P3dCanonicalSpan::from_raw(entry.span_start, entry.span_len)
-                                .and_then(|cs| cs.translate_1based_inclusive(s1, e1))
-                        else {
+                        let gap_runs = view.soa_3d().chain_gap_runs(cid.get() as usize);
+                        let Some(local_range) = P3dCanonicalSpan::from_raw(
+                            entry.span_start,
+                            entry.span_len,
+                        )
+                        .and_then(|cs| {
+                            cs.translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+                                .or_else(|| {
+                                    cs.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
+                                })
+                        }) else {
                             continue;
                         };
                         let mut resolved = self.load_chain(cid)?;
@@ -1187,7 +1204,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     continue;
                 };
                 if let Some((s1, e1)) = pa.domain_range_1based {
-                    let Some(local_range) = chain_span.translate_1based_inclusive(s1, e1) else {
+                    let gap_runs = view.soa_3d().chain_gap_runs(cid.get() as usize);
+                    let Some(local_range) =
+                        chain_span.translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+                    else {
                         continue;
                     };
                     if local_range.len() != usize::from(seq_len) {
@@ -1432,6 +1452,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let bound_cofactors = soa.chain_cofactors(c_idx);
         let cofactor_contact_positions = soa.chain_cofactor_contact_positions(c_idx).to_vec();
 
+        let full_chain_len = u16::try_from(
+            span.start()
+                .as_usize()
+                .saturating_add(ensemble.state0.polymer_span_len()),
+        )
+        .unwrap_or(u16::MAX);
+
         Ok(ResolvedP3dChain {
             chain_id,
             accession,
@@ -1440,7 +1467,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             tax_id,
             seq_hash,
             span,
-            full_chain_len: span.len_u16(),
+            full_chain_len,
             mean_plddt,
             mean_b_factor,
             col0_quality_q,

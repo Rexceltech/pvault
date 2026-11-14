@@ -115,6 +115,7 @@ impl PrecomputedChainSpineCore {
         };
 
         let atoms0 = &p3d_ctx.atoms0;
+        let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
         let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
         let owned_atom_seq = (!proj.is_identity).then(|| {
             let active_full = p3d_ctx.active_3d_residues();
@@ -150,7 +151,7 @@ impl PrecomputedChainSpineCore {
             construct_residues,
             seq_for_audit,
             &proj,
-            atoms0,
+            (atoms0, gap_runs),
             seq_len_u16,
             &mut Hx3hCorroborationOut {
                 motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
@@ -159,7 +160,7 @@ impl PrecomputedChainSpineCore {
             },
         );
         append_3d_holo_metal_and_disulfide_anchors(
-            atoms0,
+            (atoms0, gap_runs),
             seq_for_audit,
             &motif_metal_ligand_mask,
             &proj,
@@ -167,8 +168,12 @@ impl PrecomputedChainSpineCore {
             &mut anchors,
         );
 
-        let (soluble_core_crop, tm_refuted) =
-            build_spine_crop_with_3d_tm_guard(construct_residues, &anchors, atoms0, &proj);
+        let (soluble_core_crop, tm_refuted) = build_spine_crop_with_3d_tm_guard(
+            construct_residues,
+            &anchors,
+            (atoms0, gap_runs),
+            &proj,
+        );
         Self {
             projection: Some(proj),
             owned_atom_seq,
@@ -207,7 +212,10 @@ pub(super) fn single_non_signal_tm_span(crop: &SolubleCoreCropDto) -> Option<[u1
 pub(super) fn is_single_internal_tm_buried_in_globular_3d(
     seq_len: usize,
     tm_span_1based: [u16; 2],
-    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    (atoms, gap_runs): (
+        &[pvault_3d::nerf::BackboneResidueAtoms],
+        &[pvault_3d::PolymerGapRun],
+    ),
     proj: &AtomConstructProjection,
 ) -> bool {
     let [tm_s, tm_e] = tm_span_1based;
@@ -234,7 +242,7 @@ pub(super) fn is_single_internal_tm_buried_in_globular_3d(
     for &a_i in &mapped_atoms {
         let ca_i = atoms[a_i].ca;
         for (a_j, atom_j) in atoms.iter().enumerate() {
-            if a_i.abs_diff(a_j) <= 2 {
+            if pvault_core::types::polymer_sep_slice(gap_runs, a_i.min(a_j), a_i.max(a_j)) <= 2 {
                 continue;
             }
             let dx = atom_j.ca[0] - ca_i[0];
@@ -251,7 +259,10 @@ pub(super) fn is_single_internal_tm_buried_in_globular_3d(
 fn build_spine_crop_with_3d_tm_guard(
     construct_residues: &[Residue],
     anchors: &[ProtectedCoreAnchor],
-    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    atoms_and_gaps: (
+        &[pvault_3d::nerf::BackboneResidueAtoms],
+        &[pvault_3d::PolymerGapRun],
+    ),
     proj: &AtomConstructProjection,
 ) -> (SolubleCoreCropDto, bool) {
     let crop = compute_soluble_core_crop_with_anchors(construct_residues, anchors);
@@ -260,7 +271,7 @@ fn build_spine_crop_with_3d_tm_guard(
         && is_single_internal_tm_buried_in_globular_3d(
             construct_residues.len(),
             tm_span,
-            atoms0,
+            atoms_and_gaps,
             proj,
         )
     {
@@ -297,7 +308,10 @@ fn corroborate_3d_hx3h_metal_spans(
     construct_residues: &[Residue],
     seq_for_audit: &[Residue],
     proj: &AtomConstructProjection,
-    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    (atoms0, gap_runs): (
+        &[pvault_3d::nerf::BackboneResidueAtoms],
+        &[pvault_3d::PolymerGapRun],
+    ),
     seq_len_u16: u16,
     out: &mut Hx3hCorroborationOut<'_>,
 ) {
@@ -315,11 +329,12 @@ fn corroborate_3d_hx3h_metal_spans(
         if a_h4 != a_h0 + 4 || a_h4 >= atoms0.len() {
             continue;
         }
-        let Some(a_third) = pvault_3d::find_3d_third_metal_ligand_near_hx3h_masked(
+        let Some(a_third) = pvault_3d::find_3d_third_metal_ligand_near_hx3h_with_gaps(
             atoms0,
             seq_for_audit,
             a_h0,
             unmapped_mask.as_deref(),
+            gap_runs,
         ) else {
             continue;
         };
@@ -448,7 +463,10 @@ fn min_cross_knuckle_cb_dist_sq(
 }
 
 fn append_3d_holo_metal_and_disulfide_anchors(
-    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    (atoms0, gap_runs): (
+        &[pvault_3d::nerf::BackboneResidueAtoms],
+        &[pvault_3d::PolymerGapRun],
+    ),
     seq_for_audit: &[Residue],
     motif_metal_ligand_mask: &[bool],
     proj: &AtomConstructProjection,
@@ -457,11 +475,12 @@ fn append_3d_holo_metal_and_disulfide_anchors(
 ) {
     let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), usize::from(seq_len_u16));
     let (holo_metal_spans, disulfide_spans) =
-        pvault_3d::detect_3d_metal_and_disulfide_anchor_spans_masked(
+        pvault_3d::detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
             atoms0,
             seq_for_audit,
             Some(motif_metal_ligand_mask),
             unmapped_mask.as_deref(),
+            gap_runs,
         );
     let map_atom_1based = |a_pos: u16| -> Option<u16> {
         let q_idx = proj
@@ -821,6 +840,7 @@ impl<S: VaultStorage> VaultService<S> {
         let motif_metal_mask = (!spine_core.motif_metal_ligand_mask.is_empty())
             .then_some(spine_core.motif_metal_ligand_mask.as_slice());
 
+        let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
         let (per_res, s) =
             pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
                 atoms: atoms0,
@@ -832,6 +852,7 @@ impl<S: VaultStorage> VaultService<S> {
                 dipole_exclude_mask: Some(&atom_dipole_mask),
                 motif_metal_ligand_mask: motif_metal_mask,
                 propka_domain,
+                polymer_gap_runs: gap_runs,
             });
         let has_mapped_construct =
             !construct_residues.is_empty() && proj.construct_to_atom.iter().any(Option::is_some);
@@ -850,7 +871,11 @@ impl<S: VaultStorage> VaultService<S> {
         let structured_3d_core_mask = has_mapped_construct.then(|| {
             proj.construct_to_atom
                 .iter()
-                .map(|&opt_a| opt_a.is_some_and(|a| pvault_3d::is_helical_or_sheet_core(atoms0, a)))
+                .map(|&opt_a| {
+                    opt_a.is_some_and(|a| {
+                        pvault_3d::is_helical_or_sheet_core_with_gaps(atoms0, a, gap_runs)
+                    })
+                })
                 .collect()
         });
         let hse_up_per_residue = has_mapped_construct.then(|| {

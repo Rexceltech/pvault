@@ -2,12 +2,93 @@
 //! (`pvault_3d::pdb_ingest::pdb`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ChiAtomSlot, ExtractedStructureMeta, HetatmHeavyAtom,
-    ParsedStructureChain, group_builders_into_chains, is_coordinating_sidechain_atom_bytes,
-    is_hydrogen_atom_bytes, is_primary_altloc_bytes, parse_f32_fast_bytes, parse_i32_fast_bytes,
-    parse_three_letter_residue_bytes, resolve_or_create_builder_idx,
+    BackboneAtomSlot, ChainModelBuilder, ChainRefAlignment, ChiAtomSlot, ExtractedStructureMeta,
+    HetatmHeavyAtom, ParsedStructureChain, ResidueAccumulatorKey, ResidueAtomHeader, SeqIdOrigin,
+    group_builders_into_chains, is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes,
+    normalize_alt_loc_byte, parse_f32_fast_bytes, parse_i32_fast_bytes,
+    parse_three_letter_residue_bytes, parse_u16_fast_bytes, resolve_or_create_builder_idx,
+    trim_ascii_fast,
 };
 use pvault_core::types::{CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, TaxId};
+
+#[inline]
+fn parse_dbref_seq_token(tok: &str) -> Option<i32> {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(v) = parse_i32_fast_bytes(trimmed.as_bytes()) {
+        return Some(v);
+    }
+    // Strip an attached 1-character insertion code (e.g. "1A" or "-1B")
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[bytes.len() - 1].is_ascii_alphabetic() {
+        return parse_i32_fast_bytes(&bytes[..bytes.len() - 1]);
+    }
+    None
+}
+
+fn parse_pdb_dbref_line(line: &str) -> Option<(&str, &str, &str, ChainRefAlignment)> {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 60
+        && bytes[11] == b' '
+        && bytes[13] == b' '
+        && bytes[25] == b' '
+        && bytes[32] == b' '
+        && bytes[41] == b' '
+        && bytes[54] == b' '
+        && line.is_ascii()
+    {
+        let db_name = trim_ascii_fast(&bytes[26..32]);
+        if db_name.eq_ignore_ascii_case(b"UNP") || db_name.eq_ignore_ascii_case(b"SWS") {
+            let chain_raw = line[12..13].trim();
+            let chain_id = if chain_raw.is_empty() { "A" } else { chain_raw };
+            let auth_seq_beg = parse_i32_fast_bytes(&bytes[14..18]);
+            let db_acc = line[33..41].trim();
+            let db_code = line[42..54].trim();
+            let db_beg = parse_u16_fast_bytes(&bytes[55..60]).filter(|&v| v > 0);
+            if !db_acc.is_empty() {
+                return Some((
+                    chain_id,
+                    db_acc,
+                    db_code,
+                    ChainRefAlignment {
+                        label_poly_pos: None,
+                        auth_res_seq: auth_seq_beg,
+                        uniprot_db_start: db_beg,
+                    },
+                ));
+            }
+        }
+    }
+
+    let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+    if tokens.len() < 7 {
+        return None;
+    }
+    let db_idx = (4..tokens.len()).find(|&idx| {
+        tokens[idx].eq_ignore_ascii_case("UNP") || tokens[idx].eq_ignore_ascii_case("SWS")
+    })?;
+    let chain_id = tokens.get(2).copied()?;
+    let auth_seq_beg = tokens.get(3).and_then(|t| parse_dbref_seq_token(t));
+    let db_acc = tokens.get(db_idx + 1).copied()?;
+    let db_code = tokens.get(db_idx + 2).copied().unwrap_or("");
+    let db_beg = tokens
+        .get(db_idx + 3)
+        .and_then(|t| parse_dbref_seq_token(t))
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|&v| v > 0);
+    Some((
+        chain_id,
+        db_acc,
+        db_code,
+        ChainRefAlignment {
+            label_poly_pos: None,
+            auth_res_seq: auth_seq_beg,
+            uniprot_db_start: db_beg,
+        },
+    ))
+}
 
 #[inline]
 fn apply_pdb_metadata_line(
@@ -80,32 +161,22 @@ fn apply_pdb_metadata_line(
             }
         }
     } else if line.starts_with("DBREF ") {
-        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
-        // Standard DBREF: DBREF <idCode> <chainID> <seqBegin> <insertBegin> <seqEnd> <insertEnd> <database> <dbAccession> <dbIdCode> <dbseqBegin> ...
-        if tokens.len() >= 9 && (tokens[6] == "UNP" || tokens[6] == "SWS") {
-            if meta.db_accession.is_empty() {
-                tokens[7].clone_into(&mut meta.db_accession);
+        if let Some((chain_id, db_acc, db_code, align)) = parse_pdb_dbref_line(line) {
+            if meta.db_accession.is_empty() && !db_acc.is_empty() {
+                db_acc.clone_into(&mut meta.db_accession);
             }
-            if meta.db_code.is_empty() {
-                tokens[8].clone_into(&mut meta.db_code);
+            if meta.db_code.is_empty() && !db_code.is_empty() {
+                db_code.clone_into(&mut meta.db_code);
             }
-            let chain_entry = meta.upsert_chain_mut(tokens[2]);
-            if chain_entry.db_accession.is_empty() {
-                tokens[7].clone_into(&mut chain_entry.db_accession);
+            meta.ref_align.merge_earliest(align);
+            let chain_entry = meta.upsert_chain_mut(chain_id);
+            if chain_entry.db_accession.is_empty() && !db_acc.is_empty() {
+                db_acc.clone_into(&mut chain_entry.db_accession);
             }
-            if chain_entry.db_code.is_empty() {
-                tokens[8].clone_into(&mut chain_entry.db_code);
+            if chain_entry.db_code.is_empty() && !db_code.is_empty() {
+                db_code.clone_into(&mut chain_entry.db_code);
             }
-            if let Some(db_beg_raw) = tokens.get(9)
-                && let Ok(db_beg) = db_beg_raw.parse::<u16>()
-                && db_beg > 0
-            {
-                chain_entry.align_begin_1based = Some(
-                    chain_entry
-                        .align_begin_1based
-                        .map_or(db_beg, |prev| prev.min(db_beg)),
-                );
-            }
+            chain_entry.ref_align.merge_earliest(align);
         }
     } else if let Some(rest) = line.strip_prefix("MODEL ")
         && let Some(tok) = rest.split_ascii_whitespace().next()
@@ -126,9 +197,7 @@ fn push_pdb_atom_line(
     if bytes.len() < 54 {
         return;
     }
-    if !is_primary_altloc_bytes(&bytes[16..17]) {
-        return;
-    }
+    let alt_loc = normalize_alt_loc_byte(&bytes[16..17]);
     let atom_name_bytes = &bytes[12..16];
     let comp_bytes = &bytes[17..20];
     let is_hetatm = bytes.starts_with(b"HETATM");
@@ -176,9 +245,11 @@ fn push_pdb_atom_line(
     } else {
         chain_ch
     }];
-    let res_seq: i32 = parse_i32_fast_bytes(&bytes[22..26])
+    let Some(res_seq) = parse_i32_fast_bytes(&bytes[22..26])
         .or_else(|| crate::export::decode_hybrid36_i32(&bytes[22..26]))
-        .unwrap_or(0);
+    else {
+        return;
+    };
     let ins_code = bytes.get(26).copied().unwrap_or(b' ');
 
     let (Some(x), Some(y), Some(z)) = (
@@ -189,10 +260,19 @@ fn push_pdb_atom_line(
         return;
     };
 
+    let hdr = ResidueAtomHeader {
+        key: ResidueAccumulatorKey {
+            seq_origin: SeqIdOrigin::AuthorResSeq,
+            res_seq,
+            ins_code,
+        },
+        alt_loc,
+        residue,
+    };
     let b_idx = resolve_or_create_builder_idx(builders, &chain_buf, current_model_num);
     let builder = &mut builders[b_idx];
     if let Some(slot) = slot_opt {
-        let b_factor = if builder.needs_b_factor(res_seq, ins_code, slot) {
+        let b_factor = if builder.needs_b_factor(hdr, slot) {
             bytes
                 .get(60..66)
                 .and_then(parse_f32_fast_bytes)
@@ -200,13 +280,13 @@ fn push_pdb_atom_line(
         } else {
             0.0
         };
-        builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_factor);
+        builder.push_atom(hdr, slot, [x, y, z], b_factor);
     } else {
         if let Some(chi_slot) = chi_slot_opt {
-            builder.push_chi_atom(res_seq, ins_code, residue, chi_slot, [x, y, z]);
+            builder.push_chi_atom(hdr, chi_slot, [x, y, z]);
         }
         if is_coord_sc {
-            builder.push_sidechain_atom(res_seq, ins_code, residue, [x, y, z]);
+            builder.push_sidechain_atom(hdr, [x, y, z]);
         }
     }
 }

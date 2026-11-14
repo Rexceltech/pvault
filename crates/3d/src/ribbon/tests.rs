@@ -399,3 +399,53 @@ fn cartoon_ribbon_splits_across_chain_breaks_and_skips_isolated_singletons() {
             .any(|v| v.model_atom_idx == 6)
     );
 }
+
+#[test]
+fn short_target_aligned_ascii_treats_trailing_residues_as_unmapped_gaps() {
+    let seq = [
+        Residue::M,
+        Residue::K,
+        Residue::A,
+        Residue::V,
+        Residue::W,
+        Residue::R,
+    ];
+    let atoms = synthesize_backbone_from_ca_trace(&seq, &make_helix_ca_trace(seq.len()));
+    let ss = classify_ca_secondary_structure(&atoms);
+    // Short target (length 3 < 6): index 0 matches M, index 1 substitutes K->E, index 2 is '-',
+    // and trailing indices 3..6 must render as TargetColumnClass::Gap (not fallback to native).
+    let short_target = b"ME-";
+    let spec = RibbonMeshSpec::new(&seq, &atoms, &ss)
+        .with_rep_mode(StructureRepMode::Sphere)
+        .with_color_mode(RibbonColorMode::TargetSequenceMatch)
+        .with_target_aligned_ascii(short_target);
+    let mesh = build_scene_representation_mesh(&spec);
+
+    // Index 1 (substitution K -> E) must carry VERTEX_FLAG_TARGET_SUB
+    assert!(
+        mesh.vertices
+            .iter()
+            .filter(|v| v.model_atom_idx == 1)
+            .all(|v| (v.flags & VERTEX_FLAG_TARGET_SUB) != 0)
+    );
+    // Trailing index 4 (native W, outside short_target) must NOT carry VERTEX_FLAG_TARGET_SUB
+    // and must render identical slate-grey TargetColumnClass::Gap RGBA ([0.34, 0.40, 0.50, 1.0])
+    // to explicit gap index 2 ('-'), rather than Identity teal or unannotated fallback.
+    let explicit_gap_rgba = mesh
+        .vertices
+        .iter()
+        .find(|v| {
+            v.model_atom_idx == 2
+                && VertexHeteroatomTag::from_flags_byte(v.flags)
+                    == VertexHeteroatomTag::NoneOrCarbon
+        })
+        .expect("explicit gap carbon vertex")
+        .color_rgba;
+    assert_eq!(explicit_gap_rgba, [0.34, 0.40, 0.50, 1.0]);
+    for v in mesh.vertices.iter().filter(|v| v.model_atom_idx == 4) {
+        assert_eq!(v.flags & VERTEX_FLAG_TARGET_SUB, 0);
+        if VertexHeteroatomTag::from_flags_byte(v.flags) == VertexHeteroatomTag::NoneOrCarbon {
+            assert_eq!(v.color_rgba, explicit_gap_rgba);
+        }
+    }
+}

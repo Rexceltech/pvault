@@ -35,10 +35,17 @@ impl AtomConstructProjection {
             && let Some(sp) = p3d_ctx.resolved_3d.span
         {
             let s0 = sp.start().as_usize();
-            if s0 + atoms_len <= construct_len
-                && &construct_residues[s0..s0 + atoms_len] == active_seq
+            let state0 = &p3d_ctx.resolved_3d.ensemble.state0;
+            if state0.gap_runs.is_empty() {
+                if s0 + atoms_len <= construct_len
+                    && &construct_residues[s0..s0 + atoms_len] == active_seq
+                {
+                    return Self::from_offset(atoms_len, construct_len, 0, s0, atoms_len);
+                }
+            } else if let Some(gapped_proj) =
+                Self::try_from_gapped_span(state0, active_seq, construct_residues, s0)
             {
-                return Self::from_offset(atoms_len, construct_len, 0, s0, atoms_len);
+                return gapped_proj;
             }
         }
         let proj = FrameProjection::<ModelAtom, Construct>::build(active_seq, construct_residues);
@@ -89,6 +96,35 @@ impl AtomConstructProjection {
             construct_to_atom,
             is_identity: false,
         }
+    }
+
+    fn try_from_gapped_span(
+        state0: &pvault_3d::nerf::AnchoredTorsionFrame,
+        active_seq: &[Residue],
+        construct_residues: &[Residue],
+        s0: usize,
+    ) -> Option<Self> {
+        let atoms_len = active_seq.len();
+        let construct_len = construct_residues.len();
+        let poly_span = state0.polymer_span_len();
+        if s0.checked_add(poly_span)? > construct_len {
+            return None;
+        }
+        let mut atom_to_construct = vec![None; atoms_len];
+        let mut construct_to_atom = vec![None; construct_len];
+        for (a_idx, &res) in active_seq.iter().enumerate() {
+            let q_idx = s0 + state0.polymer_offset_0based(a_idx);
+            if construct_residues.get(q_idx).copied() != Some(res) {
+                return None;
+            }
+            atom_to_construct[a_idx] = Some(q_idx);
+            construct_to_atom[q_idx] = Some(a_idx);
+        }
+        Some(Self {
+            atom_to_construct,
+            construct_to_atom,
+            is_identity: false,
+        })
     }
 
     pub(crate) fn project_construct_mask_to_atoms(

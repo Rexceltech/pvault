@@ -2,11 +2,12 @@
 //! (`pvault_3d::pdb_ingest::mmcif`).
 
 use super::{
-    BackboneAtomSlot, ChainModelBuilder, ChiAtomSlot, ExtractedStructureMeta, HetatmHeavyAtom,
-    ParsedStructureChain, group_builders_into_chains, is_coordinating_sidechain_atom_bytes,
-    is_hydrogen_atom_bytes, is_primary_altloc_bytes, is_uniprot_db_name, parse_f32_fast_bytes,
-    parse_i32_fast_bytes, parse_three_letter_residue_bytes, parse_u16_fast_bytes,
-    resolve_or_create_builder_idx, trim_ascii_fast,
+    BackboneAtomSlot, ChainModelBuilder, ChainRefAlignment, ChiAtomSlot, ExtractedStructureMeta,
+    HetatmHeavyAtom, ParsedStructureChain, ResidueAccumulatorKey, ResidueAtomHeader, SeqIdOrigin,
+    group_builders_into_chains, is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes,
+    is_uniprot_db_name, normalize_alt_loc_byte, parse_f32_fast_bytes, parse_i32_fast_bytes,
+    parse_three_letter_residue_bytes, parse_u16_fast_bytes, resolve_or_create_builder_idx,
+    trim_ascii_fast,
 };
 use pvault_core::types::{
     CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, Residue, StructureSource,
@@ -33,7 +34,8 @@ struct MmcifAtomSiteColumns {
     alt_id: Option<u8>,
     comp_id: Option<u8>,
     asym_id: Option<u8>,
-    seq_id: Option<u8>,
+    label_seq_id: Option<u8>,
+    auth_seq_id: Option<u8>,
     ins_code: Option<u8>,
     cartn_x: Option<u8>,
     cartn_y: Option<u8>,
@@ -58,7 +60,7 @@ impl MmcifAtomSiteColumns {
         self.atom_id.is_some()
             && self.comp_id.is_some()
             && self.asym_id.is_some()
-            && self.seq_id.is_some()
+            && (self.label_seq_id.is_some() || self.auth_seq_id.is_some())
             && self.cartn_x.is_some()
             && self.cartn_y.is_some()
             && self.cartn_z.is_some()
@@ -80,7 +82,8 @@ impl MmcifAtomSiteColumns {
             alt_id: None,
             comp_id: None,
             asym_id: None,
-            seq_id: None,
+            label_seq_id: None,
+            auth_seq_id: None,
             ins_code: None,
             cartn_x: None,
             cartn_y: None,
@@ -104,6 +107,9 @@ impl MmcifAtomSiteColumns {
                     cols.atom_id = Some(idx);
                 }
                 "_atom_site.label_alt_id" => cols.alt_id = Some(idx),
+                "_atom_site.auth_alt_id" if cols.alt_id.is_none() => {
+                    cols.alt_id = Some(idx);
+                }
                 "_atom_site.label_comp_id" => cols.comp_id = Some(idx),
                 "_atom_site.auth_comp_id" if cols.comp_id.is_none() => {
                     cols.comp_id = Some(idx);
@@ -112,10 +118,8 @@ impl MmcifAtomSiteColumns {
                 "_atom_site.label_asym_id" if cols.asym_id.is_none() => {
                     cols.asym_id = Some(idx);
                 }
-                "_atom_site.label_seq_id" => cols.seq_id = Some(idx),
-                "_atom_site.auth_seq_id" if cols.seq_id.is_none() => {
-                    cols.seq_id = Some(idx);
-                }
+                "_atom_site.label_seq_id" => cols.label_seq_id = Some(idx),
+                "_atom_site.auth_seq_id" => cols.auth_seq_id = Some(idx),
                 "_atom_site.pdbx_PDB_ins_code" => cols.ins_code = Some(idx),
                 "_atom_site.Cartn_x" => cols.cartn_x = Some(idx),
                 "_atom_site.Cartn_y" => cols.cartn_y = Some(idx),
@@ -132,7 +136,8 @@ impl MmcifAtomSiteColumns {
             cols.atom_id,
             cols.alt_id,
             cols.comp_id,
-            cols.seq_id,
+            cols.label_seq_id,
+            cols.auth_seq_id,
             cols.ins_code,
             cols.cartn_x,
             cols.cartn_y,
@@ -214,16 +219,24 @@ fn cursor_matches_row_tokens(
     cursor: &ActiveMmcifResidueCursor<'_>,
     tokens_so_far: &[&[u8]],
 ) -> bool {
-    if MmcifAtomSiteColumns::tok(cols.seq_id, tokens_so_far) != Some(cursor.seq_tok)
+    let lbl_tok = MmcifAtomSiteColumns::tok(cols.label_seq_id, tokens_so_far).unwrap_or(&[]);
+    let auth_tok = MmcifAtomSiteColumns::tok(cols.auth_seq_id, tokens_so_far).unwrap_or(&[]);
+    if lbl_tok != cursor.label_seq_tok
+        || auth_tok != cursor.auth_seq_tok
         || MmcifAtomSiteColumns::tok(cols.comp_id, tokens_so_far) != Some(cursor.comp_tok)
     {
+        return false;
+    }
+    let alt_loc =
+        MmcifAtomSiteColumns::tok(cols.alt_id, tokens_so_far).map_or(b' ', normalize_alt_loc_byte);
+    if alt_loc != cursor.alt_loc {
         return false;
     }
     let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens_so_far)
         .and_then(clean_mmcif_val_bytes)
         .and_then(|s| s.first().copied())
         .unwrap_or(b' ');
-    ins_code == cursor.ins_code
+    ins_code == cursor.raw_ins_code
 }
 
 /// Scans an `_atom_site` row into a fixed stack slice array up to `max_target_col`,
@@ -354,24 +367,50 @@ const fn clean_mmcif_val_bytes(val: &[u8]) -> Option<&[u8]> {
 struct ActiveMmcifResidueCursor<'a> {
     valid: bool,
     seen_slots_mask: u8,
-    seq_tok: &'a [u8],
-    ins_code: u8,
+    label_seq_tok: &'a [u8],
+    auth_seq_tok: &'a [u8],
+    raw_ins_code: u8,
+    alt_loc: u8,
     comp_tok: &'a [u8],
     asym_tok: &'a [u8],
     model_tok: &'a [u8],
+    seq_origin: SeqIdOrigin,
     res_seq: i32,
+    eff_ins_code: u8,
     residue: Option<Residue>,
     builder_idx: usize,
 }
 
 #[derive(Copy, Clone)]
 struct MmcifRowResidueKey<'a> {
-    seq_tok: &'a [u8],
-    ins_code: u8,
+    label_seq_tok: &'a [u8],
+    auth_seq_tok: &'a [u8],
+    raw_ins_code: u8,
+    alt_loc: u8,
     comp_tok: &'a [u8],
     asym_tok: &'a [u8],
     model_tok: &'a [u8],
     slot_bit: u8,
+}
+
+#[inline]
+fn parse_mmcif_seq_coord(
+    label_seq_tok: &[u8],
+    auth_seq_tok: &[u8],
+    raw_ins_code: u8,
+) -> Option<(SeqIdOrigin, i32, u8)> {
+    if let Some(lbl_clean) = clean_mmcif_val_bytes(label_seq_tok)
+        && let Some(seq) = parse_i32_fast_bytes(lbl_clean)
+    {
+        return Some((SeqIdOrigin::LabelPolySeq, seq, b' '));
+    }
+    if let Some(auth_clean) = clean_mmcif_val_bytes(auth_seq_tok)
+        && let Some(seq) = parse_i32_fast_bytes(auth_clean)
+            .or_else(|| crate::export::decode_hybrid36_i32(auth_clean))
+    {
+        return Some((SeqIdOrigin::AuthorResSeq, seq, raw_ins_code));
+    }
+    None
 }
 
 impl<'a> ActiveMmcifResidueCursor<'a> {
@@ -380,19 +419,38 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
         &mut self,
         key: MmcifRowResidueKey<'a>,
         builders: &mut Vec<ChainModelBuilder>,
-    ) -> Option<(i32, Residue, usize)> {
+    ) -> Option<(ResidueAtomHeader, usize)> {
         if self.valid
-            && self.seq_tok == key.seq_tok
-            && self.ins_code == key.ins_code
+            && self.label_seq_tok == key.label_seq_tok
+            && self.auth_seq_tok == key.auth_seq_tok
+            && self.raw_ins_code == key.raw_ins_code
             && self.comp_tok == key.comp_tok
             && self.asym_tok == key.asym_tok
             && self.model_tok == key.model_tok
         {
-            self.seen_slots_mask |= key.slot_bit;
-            return Some((self.res_seq, self.residue?, self.builder_idx));
+            if self.alt_loc == key.alt_loc {
+                self.seen_slots_mask |= key.slot_bit;
+            } else {
+                self.alt_loc = key.alt_loc;
+                self.seen_slots_mask = key.slot_bit;
+            }
+            let res = self.residue?;
+            return Some((
+                ResidueAtomHeader {
+                    key: ResidueAccumulatorKey {
+                        seq_origin: self.seq_origin,
+                        res_seq: self.res_seq,
+                        ins_code: self.eff_ins_code,
+                    },
+                    alt_loc: key.alt_loc,
+                    residue: res,
+                },
+                self.builder_idx,
+            ));
         }
         let parsed_res = parse_three_letter_residue_bytes(key.comp_tok);
-        let parsed_seq = parse_i32_fast_bytes(key.seq_tok).unwrap_or(0);
+        let (seq_origin, parsed_seq, eff_ins_code) =
+            parse_mmcif_seq_coord(key.label_seq_tok, key.auth_seq_tok, key.raw_ins_code)?;
         let b_idx = if parsed_res.is_some() {
             let chain_bytes = clean_mmcif_val_bytes(key.asym_tok).unwrap_or(b"A");
             let model_num = parse_u16_fast_bytes(key.model_tok).unwrap_or(1);
@@ -403,16 +461,31 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
         *self = Self {
             valid: true,
             seen_slots_mask: key.slot_bit,
-            seq_tok: key.seq_tok,
-            ins_code: key.ins_code,
+            label_seq_tok: key.label_seq_tok,
+            auth_seq_tok: key.auth_seq_tok,
+            raw_ins_code: key.raw_ins_code,
+            alt_loc: key.alt_loc,
             comp_tok: key.comp_tok,
             asym_tok: key.asym_tok,
             model_tok: key.model_tok,
+            seq_origin,
             res_seq: parsed_seq,
+            eff_ins_code,
             residue: parsed_res,
             builder_idx: b_idx,
         };
-        Some((parsed_seq, parsed_res?, b_idx))
+        Some((
+            ResidueAtomHeader {
+                key: ResidueAccumulatorKey {
+                    seq_origin,
+                    res_seq: parsed_seq,
+                    ins_code: eff_ins_code,
+                },
+                alt_loc: key.alt_loc,
+                residue: parsed_res?,
+            },
+            b_idx,
+        ))
     }
 }
 
@@ -460,32 +533,46 @@ fn resolve_mmcif_row_residue<'a>(
     tokens: &[&'a [u8]],
     same_res_continuation: bool,
     slot_bit: u8,
+    alt_loc: u8,
     cursor: &mut ActiveMmcifResidueCursor<'a>,
     builders: &mut Vec<ChainModelBuilder>,
-) -> Option<(i32, u8, Residue, usize)> {
+) -> Option<(ResidueAtomHeader, usize)> {
     if same_res_continuation {
         let res = cursor.residue?;
         cursor.seen_slots_mask |= slot_bit;
-        return Some((cursor.res_seq, cursor.ins_code, res, cursor.builder_idx));
+        return Some((
+            ResidueAtomHeader {
+                key: ResidueAccumulatorKey {
+                    seq_origin: cursor.seq_origin,
+                    res_seq: cursor.res_seq,
+                    ins_code: cursor.eff_ins_code,
+                },
+                alt_loc,
+                residue: res,
+            },
+            cursor.builder_idx,
+        ));
     }
     let comp_tok = MmcifAtomSiteColumns::tok(cols.comp_id, tokens)?;
-    let seq_tok = MmcifAtomSiteColumns::tok(cols.seq_id, tokens)?;
+    let label_seq_tok = MmcifAtomSiteColumns::tok(cols.label_seq_id, tokens).unwrap_or(&[]);
+    let auth_seq_tok = MmcifAtomSiteColumns::tok(cols.auth_seq_id, tokens).unwrap_or(&[]);
     let asym_tok = MmcifAtomSiteColumns::tok(cols.asym_id, tokens).unwrap_or(b"A");
-    let ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens)
+    let raw_ins_code = MmcifAtomSiteColumns::tok(cols.ins_code, tokens)
         .and_then(clean_mmcif_val_bytes)
         .and_then(|s| s.first().copied())
         .unwrap_or(b' ');
     let model_tok = MmcifAtomSiteColumns::tok(cols.model_num, tokens).unwrap_or(b"1");
     let key = MmcifRowResidueKey {
-        seq_tok,
-        ins_code,
+        label_seq_tok,
+        auth_seq_tok,
+        raw_ins_code,
+        alt_loc,
         comp_tok,
         asym_tok,
         model_tok,
         slot_bit,
     };
-    let (r_seq, res, b_idx) = cursor.resolve_or_update(key, builders)?;
-    Some((r_seq, ins_code, res, b_idx))
+    cursor.resolve_or_update(key, builders)
 }
 
 #[inline]
@@ -520,11 +607,8 @@ fn push_mmcif_atom_row<'a>(
         false
     };
 
-    if let Some(alt) = MmcifAtomSiteColumns::tok(cols.alt_id, tokens)
-        && !is_primary_altloc_bytes(alt)
-    {
-        return;
-    }
+    let alt_loc =
+        MmcifAtomSiteColumns::tok(cols.alt_id, tokens).map_or(b' ', normalize_alt_loc_byte);
 
     if is_hetatm && try_push_mmcif_non_polymer_hetatm(cols, tokens, hetatm_atoms) {
         return;
@@ -536,11 +620,12 @@ fn push_mmcif_atom_row<'a>(
         MmcifAtomKind::HetatmLigand => return,
     };
 
-    let Some((res_seq, ins_code, residue, builder_idx)) = resolve_mmcif_row_residue(
+    let Some((hdr, builder_idx)) = resolve_mmcif_row_residue(
         cols,
         tokens,
         same_res_continuation,
         slot_bit,
+        alt_loc,
         cursor,
         builders,
     ) else {
@@ -571,24 +656,24 @@ fn push_mmcif_atom_row<'a>(
 
     match atom_kind {
         MmcifAtomKind::Backbone(slot) => {
-            let b_iso = if builder.needs_b_factor(res_seq, ins_code, slot) {
+            let b_iso = if builder.needs_b_factor(hdr, slot) {
                 MmcifAtomSiteColumns::tok(cols.b_iso, tokens)
                     .and_then(parse_f32_fast_bytes)
                     .unwrap_or(0.0)
             } else {
                 0.0
             };
-            builder.push_atom(res_seq, ins_code, residue, slot, [x, y, z], b_iso);
+            builder.push_atom(hdr, slot, [x, y, z], b_iso);
         }
         MmcifAtomKind::Sidechain {
             chi_slot,
             coordinating,
         } => {
             if let Some(c_slot) = chi_slot {
-                builder.push_chi_atom(res_seq, ins_code, residue, c_slot, [x, y, z]);
+                builder.push_chi_atom(hdr, c_slot, [x, y, z]);
             }
             if coordinating && builder.model_num == 1 {
-                builder.push_sidechain_atom(res_seq, ins_code, residue, [x, y, z]);
+                builder.push_sidechain_atom(hdr, [x, y, z]);
             }
         }
         MmcifAtomKind::HetatmLigand => {}
@@ -646,9 +731,19 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
         "_ma_target_ref_db_details.seq_db_align_begin"
         | "_struct_ref_seq.seq_db_align_begin"
         | "_struct_ref_seq.db_align_beg"
-            if meta.align_begin_1based.is_none() =>
+            if meta.ref_align.uniprot_db_start.is_none() =>
         {
-            meta.align_begin_1based = val.parse::<u16>().ok().filter(|&v| v > 0);
+            meta.ref_align.uniprot_db_start = val.parse::<u16>().ok().filter(|&v| v > 0);
+        }
+        "_struct_ref_seq.seq_align_beg" | "_ma_target_ref_db_details.seq_label_begin"
+            if meta.ref_align.label_poly_pos.is_none() =>
+        {
+            meta.ref_align.label_poly_pos = val.parse::<i32>().ok();
+        }
+        "_struct_ref_seq.pdbx_auth_seq_align_beg" | "_struct_ref_seq.auth_seq_align_beg"
+            if meta.ref_align.auth_res_seq.is_none() =>
+        {
+            meta.ref_align.auth_res_seq = val.parse::<i32>().ok();
         }
         "_ma_qa_metric_global.metric_value" if meta.global_plddt.is_none() => {
             meta.global_plddt = val.parse::<f32>().ok();
@@ -708,6 +803,8 @@ struct MmcifMetaLoopTable {
     col_c: Option<u8>,
     col_d: Option<u8>,
     col_e: Option<u8>,
+    col_f: Option<u8>,
+    col_g: Option<u8>,
 }
 
 impl MmcifMetaLoopTable {
@@ -724,6 +821,8 @@ impl MmcifMetaLoopTable {
             col_c: None,
             col_d: None,
             col_e: None,
+            col_f: None,
+            col_g: None,
         };
         for (i, &h) in headers.iter().enumerate() {
             let idx = u8::try_from(i).ok()?;
@@ -776,6 +875,16 @@ impl MmcifMetaLoopTable {
                 ) if table.col_d.is_none() => table.col_d = Some(idx),
                 (MmcifMetadataTableKind::StructRef, "_struct_ref.pdbx_db_accession") => {
                     table.col_e = Some(idx);
+                }
+                (MmcifMetadataTableKind::StructRefSeq, "_struct_ref_seq.seq_align_beg") => {
+                    table.col_f = Some(idx);
+                }
+                (
+                    MmcifMetadataTableKind::StructRefSeq,
+                    "_struct_ref_seq.pdbx_auth_seq_align_beg"
+                    | "_struct_ref_seq.auth_seq_align_beg",
+                ) if table.col_g.is_none() => {
+                    table.col_g = Some(idx);
                 }
                 _ => {}
             }
@@ -907,9 +1016,16 @@ impl MmcifMetaLoopTable {
         };
         let ref_id = Self::cell(self.col_a, row).unwrap_or("");
         let db_acc = Self::cell(self.col_c, row).unwrap_or("");
-        let align_beg = Self::cell(self.col_d, row)
+        let db_align_beg = Self::cell(self.col_d, row)
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|&v| v > 0);
+        let seq_align_beg = Self::cell(self.col_f, row).and_then(|v| v.parse::<i32>().ok());
+        let auth_seq_align_beg = Self::cell(self.col_g, row).and_then(|v| v.parse::<i32>().ok());
+        let cand_align = ChainRefAlignment {
+            label_poly_pos: seq_align_beg,
+            auth_res_seq: auth_seq_align_beg,
+            uniprot_db_start: db_align_beg,
+        };
         let ref_is_unp = ref_id.is_empty()
             || meta
                 .struct_refs
@@ -926,15 +1042,14 @@ impl MmcifMetaLoopTable {
         if ce.db_accession.is_empty() && !db_acc.is_empty() {
             db_acc.clone_into(&mut ce.db_accession);
         }
-        if let Some(beg) = align_beg
-            && (ce.db_accession.is_empty()
-                || db_acc.is_empty()
-                || ce.db_accession.eq_ignore_ascii_case(db_acc))
+        if ce.db_accession.is_empty()
+            || db_acc.is_empty()
+            || ce.db_accession.eq_ignore_ascii_case(db_acc)
         {
-            ce.align_begin_1based = Some(ce.align_begin_1based.map_or(beg, |prev| prev.min(beg)));
+            ce.ref_align.merge_earliest(cand_align);
         }
-        if meta.align_begin_1based.is_none() {
-            meta.align_begin_1based = align_beg;
+        if meta.ref_align.uniprot_db_start.is_none() {
+            meta.ref_align.merge_earliest(cand_align);
         }
     }
 }

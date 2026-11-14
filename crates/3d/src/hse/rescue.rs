@@ -131,16 +131,42 @@ const fn is_serp_high_entropy_residue(res: Residue) -> bool {
 }
 
 struct SerpEvalInputs<'a> {
-    atoms: &'a [BackboneResidueAtoms],
+    core_mask: &'a [bool],
     hotspots: &'a [ResidueSpatialHotspot],
     priors: &'a [ResidueEvolutionaryPrior],
     quality_track: PerResidue3dQuality<'a>,
     exp_z_scores: Option<&'a [f32]>,
 }
 
+fn build_serp_substitutions(
+    priors: &[ResidueEvolutionaryPrior],
+    keq_indices: &[usize],
+    solubility_guarded: bool,
+) -> Vec<String> {
+    let mut suggested_substitutions = Vec::new();
+    for &k_idx in keq_indices {
+        let p = &priors[k_idx];
+        let pos = p.construct_pos_1based;
+        let wt_ch = p.wt_residue.to_char();
+        if solubility_guarded {
+            match p.wt_residue {
+                Residue::K => suggested_substitutions.push(format!("{wt_ch}{pos}S")),
+                Residue::Q => suggested_substitutions.push(format!("{wt_ch}{pos}T")),
+                _ => {} // Retain Glu (E) negative charge to prevent aggregation
+            }
+        } else {
+            suggested_substitutions.push(format!("{wt_ch}{pos}A"));
+        }
+        if suggested_substitutions.len() >= 3 {
+            break;
+        }
+    }
+    suggested_substitutions
+}
+
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Window length win_len in 3..=5 and keq_indices.len() <= 5 (< 2^24) are exact in IEEE-754 f32 mantissa"
+    reason = "Window length win_len in 3..=5 and keq_len <= 5 (< 2^24) are exact in IEEE-754 f32 mantissa"
 )]
 fn evaluate_serp_window(
     inp: &SerpEvalInputs<'_>,
@@ -159,8 +185,8 @@ fn evaluate_serp_window(
     let mut sum_entropy = 0.0f32;
     let mut sum_mobility_bonus = 0.0f32;
     let mut any_msa = false;
-    let mut keq_indices = Vec::new();
-    let mut motif = String::with_capacity(win_len);
+    let mut keq_indices = [0usize; 5];
+    let mut keq_len = 0usize;
 
     for idx in start..end {
         if let PerResidue3dQuality::PredictedPlddt(ps) = inp.quality_track
@@ -176,11 +202,10 @@ fn evaluate_serp_window(
             || prior.is_protected_site
             || spot.hse_up > HOTSPOT_HSE_UP_THRESHOLD
             || spot.quadrant == HotspotQuadrant::SurfaceHotspot
-            || is_helical_or_sheet_core(inp.atoms, idx)
+            || inp.core_mask[idx]
         {
             return None;
         }
-        motif.push(prior.wt_residue.to_char());
         sum_hse += f32::from(spot.hse_up);
         sum_sap += spot.sap_8a;
         if spot.sap_8a > max_sap {
@@ -197,11 +222,12 @@ fn evaluate_serp_window(
             && spot.hse_up <= 8
             && (!prior.has_msa_coverage || prior.shannon_entropy_bits >= 0.80)
         {
-            keq_indices.push(idx);
+            keq_indices[keq_len] = idx;
+            keq_len += 1;
         }
     }
 
-    if keq_indices.len() < 2 {
+    if keq_len < 2 {
         return None;
     }
     let inv_w = 1.0 / (win_len as f32);
@@ -217,30 +243,18 @@ fn evaluate_serp_window(
     // moderately hydrophobic (`max_sap >= 0.80` or `mean_sap >= 0.65`), preserve solubilizing
     // Glu (`E`) negative charges and mutate Lys/Gln (`K/Q`) to polar Ser/Thr instead of Ala.
     let solubility_guarded = max_sap >= 0.80 || mean_sap >= 0.65;
-    let mut suggested_substitutions = Vec::new();
-    for &k_idx in &keq_indices {
-        let p = &inp.priors[k_idx];
-        let pos = p.construct_pos_1based;
-        let wt_ch = p.wt_residue.to_char();
-        if solubility_guarded {
-            match p.wt_residue {
-                Residue::K => suggested_substitutions.push(format!("{wt_ch}{pos}S")),
-                Residue::Q => suggested_substitutions.push(format!("{wt_ch}{pos}T")),
-                _ => {} // Retain Glu (E) negative charge to prevent aggregation
-            }
-        } else {
-            suggested_substitutions.push(format!("{wt_ch}{pos}A"));
-        }
-        if suggested_substitutions.len() >= 3 {
-            break;
-        }
-    }
+    let suggested_substitutions =
+        build_serp_substitutions(inp.priors, &keq_indices[..keq_len], solubility_guarded);
     if suggested_substitutions.is_empty() {
         return None;
     }
 
-    let score =
-        (keq_indices.len() as f32) * 10.0 + (10.0 - mean_hse) + mean_entropy + mean_mobility_bonus;
+    let mut motif = String::with_capacity(win_len);
+    for idx in start..end {
+        motif.push(inp.priors[idx].wt_residue.to_char());
+    }
+
+    let score = (keq_len as f32) * 10.0 + (10.0 - mean_hse) + mean_entropy + mean_mobility_bonus;
     Some((
         score,
         SerpPatchDto {
@@ -277,8 +291,11 @@ pub fn detect_serp_crystallization_patches(
         }
         PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
     };
+    let core_mask: Vec<bool> = (0..n)
+        .map(|idx| is_helical_or_sheet_core(atoms, idx))
+        .collect();
     let eval_inp = SerpEvalInputs {
-        atoms,
+        core_mask: &core_mask,
         hotspots,
         priors,
         quality_track,

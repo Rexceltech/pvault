@@ -211,6 +211,214 @@ pub const PV3D_SOA_MAGIC: [u8; 8] = *b"PV3DSOA2";
 /// 8-byte magic identifier for the Section 4 Cofactor & Ligand Contact Sub-Arena (`"PV3DCOF1"`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
 pub const PV3D_COFACTOR_MAGIC: [u8; 8] = *b"PV3DCOF1";
 
+/// 8-byte magic identifier for the Section 4 Polymer Gap Sub-Arena (`"PV3DGAP1"`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+pub const PV3D_GAP_MAGIC: [u8; 8] = *b"PV3DGAP1";
+
+/// Compact 4-byte polymer gap / chain-break descriptor (`INV-NERF-MULTI-ANCHOR-GAPS-1`).
+///
+/// Records a polymer or physical peptide break immediately preceding 0-based `ModelAtomIdx0`
+/// `atom_idx` (`1 <= atom_idx < num_res`):
+/// - `missing_residues >= 1`: `missing_residues` unmodeled polymer sequence positions occur
+///   between `atom_idx - 1` and `atom_idx`.
+/// - `missing_residues == 0`: physical-only peptide discontinuity (`dist_sq(C_{r-1}, N_r) > 6.25 Å²`)
+///   with consecutive polymer sequence numbers.
+#[repr(C, align(4))]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    bytemuck::Pod,
+    bytemuck::Zeroable,
+)]
+pub struct PolymerGapRun {
+    /// 0-based `ModelAtomIdx0` (`1..num_res`) immediately following the gap/break.
+    pub atom_idx: u16,
+    /// Number of unmodeled polymer sequence positions (`0` for physical-only break).
+    pub missing_residues: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<PolymerGapRun>() == 4);
+const _: () = assert!(core::mem::align_of::<PolymerGapRun>() == 4);
+
+impl PolymerGapRun {
+    #[inline]
+    #[must_use]
+    pub const fn new(atom_idx: u16, missing_residues: u16) -> Self {
+        Self {
+            atom_idx,
+            missing_residues,
+        }
+    }
+}
+
+/// Computes the 0-based polymer sequence offset `r + sum_{g.atom_idx <= r} g.missing_residues`
+/// for 0-based `ModelAtomIdx0` `r` against sorted `gap_runs`.
+///
+/// Executes in $O(1)$ (`return r`) when `gap_runs` is empty.
+#[inline]
+#[must_use]
+pub fn polymer_offset_0based_slice(gap_runs: &[PolymerGapRun], r: usize) -> usize {
+    if gap_runs.is_empty() {
+        return r;
+    }
+    let mut missing_sum = 0usize;
+    for g in gap_runs {
+        if usize::from(g.atom_idx) > r {
+            break;
+        }
+        missing_sum = missing_sum.saturating_add(usize::from(g.missing_residues));
+    }
+    r.saturating_add(missing_sum)
+}
+
+/// Computes the total polymer span length (`last_polymer_offset + 1`, or `0` when `modeled_len == 0`)
+/// covered from `r == 0` through `r == modeled_len - 1` inclusive of internal `missing_residues`.
+#[inline]
+#[must_use]
+pub fn polymer_span_len_slice(gap_runs: &[PolymerGapRun], modeled_len: usize) -> usize {
+    if modeled_len == 0 {
+        0
+    } else {
+        polymer_offset_0based_slice(gap_runs, modeled_len - 1).saturating_add(1)
+    }
+}
+
+/// Computes the exact unsigned polymer sequence separation `|polymer_offset(j) - polymer_offset(i)|`
+/// between two 0-based `ModelAtomIdx0` indices `i` and `j`.
+#[inline]
+#[must_use]
+pub fn polymer_sep_slice(gap_runs: &[PolymerGapRun], i: usize, j: usize) -> usize {
+    let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
+    if gap_runs.is_empty() {
+        return hi - lo;
+    }
+    polymer_offset_0based_slice(gap_runs, hi)
+        .saturating_sub(polymer_offset_0based_slice(gap_runs, lo))
+}
+
+/// Returns `true` iff sorted `gap_runs` contains an entry with `atom_idx == r_next`.
+#[inline]
+#[must_use]
+pub fn has_gap_run_at_slice(gap_runs: &[PolymerGapRun], r_next: usize) -> bool {
+    if gap_runs.is_empty() {
+        return false;
+    }
+    let Ok(target) = u16::try_from(r_next) else {
+        return false;
+    };
+    gap_runs
+        .binary_search_by_key(&target, |g| g.atom_idx)
+        .is_ok()
+}
+
+/// Translates an inclusive 1-based canonical residue span `[s1..=e1]` onto an **exact** half-open
+/// `ModelAtomIdx0` range `r_start..r_end_excl` iff every canonical position in `[s1..=e1]` is
+/// modeled without internal missing polymer residues (`r_end_excl - r_start == e1 - s1 + 1`).
+#[must_use]
+pub fn translate_canonical_1based_exact(
+    chain_span_start0: u16,
+    modeled_len: usize,
+    gap_runs: &[PolymerGapRun],
+    s1: usize,
+    e1: usize,
+) -> Option<Range<usize>> {
+    if modeled_len == 0 || s1 == 0 || s1 > e1 {
+        return None;
+    }
+    let chain_start1 = usize::from(chain_span_start0) + 1;
+    if gap_runs.is_empty() {
+        let chain_end1 = chain_start1.saturating_add(modeled_len - 1);
+        if s1 >= chain_start1 && e1 <= chain_end1 {
+            return Some((s1 - chain_start1)..(e1 - chain_start1 + 1));
+        }
+        return None;
+    }
+    let canon_at = |r: usize| chain_start1.saturating_add(polymer_offset_0based_slice(gap_runs, r));
+    let mut lo = 0usize;
+    let mut hi = modeled_len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if canon_at(mid) < s1 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let r_start = lo;
+    if r_start >= modeled_len || canon_at(r_start) != s1 {
+        return None;
+    }
+    let req_len = e1 - s1 + 1;
+    let r_end_excl = r_start.checked_add(req_len)?;
+    if r_end_excl > modeled_len || canon_at(r_end_excl - 1) != e1 {
+        return None;
+    }
+    Some(r_start..r_end_excl)
+}
+
+/// Translates an inclusive 1-based canonical residue span `[s1..=e1]` contained within the chain's
+/// polymer envelope `[chain_start1..=chain_end1]` onto the non-empty half-open `ModelAtomIdx0`
+/// sub-range `r_start..r_end_excl` of all modeled residues inside `[s1..=e1]` (admitting chains
+/// with internal missing-density loops while rejecting out-of-bounds `[s1..=e1]` spans under
+/// `INV-P3D-SUBCHAIN-SPAN-START-1`).
+#[must_use]
+pub fn translate_canonical_1based_modeled_subspan(
+    chain_span_start0: u16,
+    modeled_len: usize,
+    gap_runs: &[PolymerGapRun],
+    s1: usize,
+    e1: usize,
+) -> Option<Range<usize>> {
+    if modeled_len == 0 || s1 == 0 || s1 > e1 {
+        return None;
+    }
+    let chain_start1 = usize::from(chain_span_start0) + 1;
+    if gap_runs.is_empty() {
+        let chain_end1 = chain_start1.saturating_add(modeled_len - 1);
+        if s1 >= chain_start1 && e1 <= chain_end1 {
+            return Some((s1 - chain_start1)..(e1 - chain_start1 + 1));
+        }
+        return None;
+    }
+    let chain_end1 =
+        chain_start1.saturating_add(polymer_offset_0based_slice(gap_runs, modeled_len - 1));
+    if s1 < chain_start1 || e1 > chain_end1 {
+        return None;
+    }
+    let canon_at = |r: usize| chain_start1.saturating_add(polymer_offset_0based_slice(gap_runs, r));
+    let mut lo = 0usize;
+    let mut hi = modeled_len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if canon_at(mid) < s1 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let r_start = lo;
+    let mut lo2 = r_start;
+    let mut hi2 = modeled_len;
+    while lo2 < hi2 {
+        let mid = lo2 + ((hi2 - lo2) >> 1);
+        if canon_at(mid) <= e1 {
+            lo2 = mid + 1;
+        } else {
+            hi2 = mid;
+        }
+    }
+    let r_end_excl = lo2;
+    (r_start < r_end_excl).then_some(r_start..r_end_excl)
+}
+
 /// Maximum heavy-atom Euclidean contact distance (`4.5 Å`) squared (`20.25 Å^2`) for cofactor/ligand binding residues.
 pub const COFACTOR_CONTACT_DIST_SQ_ANGSTROM: f32 = 20.25;
 
@@ -376,6 +584,25 @@ const _: () = assert!(core::mem::align_of::<CofactorCode>() == 8);
 const _: () = assert!(core::mem::size_of::<RawCofactorSubArenaHeader>() == 32);
 const _: () = assert!(core::mem::align_of::<RawCofactorSubArenaHeader>() == 32);
 
+/// 32-byte header at `gap_arena_offset` inside `.p3d` Section 4 (`ChainMetadataArena`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+///
+/// Followed immediately by 4-byte-aligned CSR arrays (zero-padded to `padded_byte_len`, a multiple of `64 B`):
+/// 1. `gap_chain_ids: [u32; num_gapped_chains]` (`4B` alignment, strictly ascending `P3dChainId`s)
+/// 2. `gap_run_offsets: [u32; num_gapped_chains + 1]` (`4B` alignment, monotonic CSR offsets into `gap_runs`)
+/// 3. `gap_runs: [PolymerGapRun; total_gap_runs]` (`4B` alignment, per-chain strictly ascending `atom_idx >= 1`)
+#[repr(C, align(32))]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawPolymerGapSubArenaHeader {
+    pub magic: [u8; 8],
+    pub num_gapped_chains: u32,
+    pub total_gap_runs: u32,
+    pub padded_byte_len: u32,
+    pub reserved: [u32; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<RawPolymerGapSubArenaHeader>() == 32);
+const _: () = assert!(core::mem::align_of::<RawPolymerGapSubArenaHeader>() == 32);
+
 /// Canonical stride (`64` chains) for `state3di_checkpoints: [u64; num_chains.div_ceil(64)]`
 /// inside `State3DiArena` (`INV-P3-3DI-ARENA`).
 pub const STATE3DI_CHECKPOINT_STRIDE: usize = 64;
@@ -490,8 +717,8 @@ impl Structure3dColumnId {
 /// 64-byte (`1 CPU cache line`) header at the start of `.p3d` Section 4 (`ChainMetadataArena`) in `PVAULT32` (`INV-P3-SOA-3D`).
 ///
 /// Bytes `0..48` preserve the exact binary layout of legacy 6-column `.p3d` vaults, `license_col_offset`
-/// occupies bytes `48..52`, `cofactor_arena_offset` occupies bytes `52..56`, and `cofactor_index_byte_len`
-/// occupies bytes `56..60` (`0` when absent).
+/// occupies bytes `48..52`, `cofactor_arena_offset` occupies bytes `52..56`, `cofactor_index_byte_len`
+/// occupies bytes `56..60`, and `gap_arena_offset` occupies bytes `60..64` (`0` when absent).
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSoaStructure3dHeader {
@@ -503,7 +730,7 @@ pub struct RawSoaStructure3dHeader {
     pub license_col_offset: u32,
     pub cofactor_arena_offset: u32,
     pub cofactor_index_byte_len: u32,
-    pub reserved: [u8; 4],
+    pub gap_arena_offset: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<RawSoaStructure3dHeader>() == 64);
@@ -514,6 +741,7 @@ const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, license_col
 const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, cofactor_arena_offset) == 52);
 const _: () =
     assert!(core::mem::offset_of!(RawSoaStructure3dHeader, cofactor_index_byte_len) == 56);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, gap_arena_offset) == 60);
 
 /// Computes the 64-byte aligned byte length of a `[u8; num_chains]` column in `SoaStructure3dView`.
 #[inline]
@@ -1351,6 +1579,113 @@ impl<'a> CofactorSubArenaView<'a> {
     }
 }
 
+/// Zero-copy view over the Section 4 Polymer Gap Sub-Arena (`PV3DGAP1`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PolymerGapSubArenaView<'a> {
+    present: bool,
+    gap_chain_ids: &'a [u32],
+    gap_run_offsets: &'a [u32],
+    gap_runs: &'a [PolymerGapRun],
+}
+
+impl<'a> PolymerGapSubArenaView<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            present: false,
+            gap_chain_ids: &[],
+            gap_run_offsets: &[],
+            gap_runs: &[],
+        }
+    }
+
+    fn slice_sub_arena(
+        sub_bytes: &'a [u8],
+    ) -> Option<(Self, &'a RawPolymerGapSubArenaHeader, usize)> {
+        let hdr_size = core::mem::size_of::<RawPolymerGapSubArenaHeader>();
+        let hdr: &RawPolymerGapSubArenaHeader =
+            bytemuck::try_from_bytes(sub_bytes.get(..hdr_size)?).ok()?;
+        if hdr.magic != PV3D_GAP_MAGIC || hdr.reserved != [0; 3] {
+            return None;
+        }
+        let num_gapped = hdr.num_gapped_chains as usize;
+        let total_runs = hdr.total_gap_runs as usize;
+        let padded_len = hdr.padded_byte_len as usize;
+        let mut cursor = hdr_size;
+        let gap_chain_ids =
+            CofactorSubArenaView::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_gapped)?;
+        let gap_run_offsets = CofactorSubArenaView::take_pod_slice::<u32>(
+            sub_bytes,
+            &mut cursor,
+            num_gapped.checked_add(1)?,
+        )?;
+        let gap_runs = CofactorSubArenaView::take_pod_slice::<PolymerGapRun>(
+            sub_bytes,
+            &mut cursor,
+            total_runs,
+        )?;
+        let aligned_cursor = (cursor.checked_add(63)?) & !63;
+        if padded_len != aligned_cursor || sub_bytes.len() != padded_len {
+            return None;
+        }
+        Some((
+            Self {
+                present: true,
+                gap_chain_ids,
+                gap_run_offsets,
+                gap_runs,
+            },
+            hdr,
+            cursor,
+        ))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_validated_sub_slice(
+        sub_bytes: &'a [u8],
+        expected_num_chains: usize,
+    ) -> Option<Self> {
+        let (view, _, _) = Self::slice_sub_arena(sub_bytes)?;
+        if view
+            .gap_chain_ids
+            .last()
+            .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+        {
+            return None;
+        }
+        Some(view)
+    }
+
+    #[must_use]
+    pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        let (view, hdr, cursor) = Self::slice_sub_arena(sub_bytes)?;
+        if !view.gap_chain_ids.windows(2).all(|w| w[0] < w[1])
+            || view
+                .gap_chain_ids
+                .last()
+                .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+            || !CofactorSubArenaView::is_monotonic_offsets(view.gap_run_offsets, hdr.total_gap_runs)
+            || view.gap_run_offsets.windows(2).any(|w| w[0] >= w[1])
+            || !sub_bytes[cursor..].iter().all(|&b| b == 0)
+        {
+            return None;
+        }
+        for k in 0..view.gap_chain_ids.len() {
+            let s = view.gap_run_offsets[k] as usize;
+            let e = view.gap_run_offsets[k + 1] as usize;
+            let slice = view.gap_runs.get(s..e)?;
+            if slice.first().is_some_and(|g| g.atom_idx == 0)
+                || !slice.windows(2).all(|w| w[0].atom_idx < w[1].atom_idx)
+            {
+                return None;
+            }
+        }
+        Some(view)
+    }
+}
+
 /// Zero-copy Structure-of-Arrays (`SoA`) view over the structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaStructure3dView<'a> {
@@ -1361,6 +1696,7 @@ pub struct SoaStructure3dView<'a> {
     resolution_hundredths: &'a [u16],
     conf_counts: &'a [u16],
     cofactors: CofactorSubArenaView<'a>,
+    polymer_gaps: PolymerGapSubArenaView<'a>,
     column_stats: Option<&'a crate::column_stats::P3dColumnStats>,
 }
 
@@ -1377,6 +1713,7 @@ impl<'a> SoaStructure3dView<'a> {
             resolution_hundredths: &[],
             conf_counts: &[],
             cofactors: CofactorSubArenaView::empty(),
+            polymer_gaps: PolymerGapSubArenaView::empty(),
             column_stats: None,
         }
     }
@@ -1465,32 +1802,13 @@ impl<'a> SoaStructure3dView<'a> {
         };
 
         let stats_size = core::mem::size_of::<RawP3dColumnStats>();
-        let (cofactors, tail_offset) = if hdr.cofactor_arena_offset != 0 {
-            let cof_start = hdr.cofactor_arena_offset as usize;
-            let cof_len = hdr.cofactor_index_byte_len as usize;
-            let expected_soa_len = expected_soa_structure3d_byte_len(expected_num_chains);
-            let cof_end = cof_start.checked_add(cof_len)?;
-            if cof_start != expected_soa_len || cof_len == 0 {
-                return None;
-            }
-            let sub_slice = section_bytes.get(cof_start..cof_end)?;
-            let view = if full_cofactor_validation {
-                CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
-            } else {
-                CofactorSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
-            };
-            (view, cof_end)
-        } else {
-            if hdr.cofactor_index_byte_len != 0 {
-                return None;
-            }
-            let base_end = if has_explicit_license_col {
-                expected_soa_structure3d_byte_len(expected_num_chains)
-            } else {
-                expected_legacy_soa_structure3d_byte_len(expected_num_chains)
-            };
-            (CofactorSubArenaView::default(), base_end)
-        };
+        let (cofactors, polymer_gaps, tail_offset) = Self::parse_optional_sub_arenas(
+            section_bytes,
+            hdr,
+            expected_num_chains,
+            has_explicit_license_col,
+            full_cofactor_validation,
+        )?;
         let tail_len = section_bytes.len().checked_sub(tail_offset)?;
         if !is_valid_soa_section4_tail_len(tail_len) {
             return None;
@@ -1511,8 +1829,71 @@ impl<'a> SoaStructure3dView<'a> {
             resolution_hundredths,
             conf_counts,
             cofactors,
+            polymer_gaps,
             column_stats,
         })
+    }
+
+    fn parse_optional_sub_arenas(
+        section_bytes: &'a [u8],
+        hdr: &RawSoaStructure3dHeader,
+        expected_num_chains: usize,
+        has_explicit_license_col: bool,
+        full_sub_arena_validation: bool,
+    ) -> Option<(CofactorSubArenaView<'a>, PolymerGapSubArenaView<'a>, usize)> {
+        let (cofactors, after_cofactor) = if hdr.cofactor_arena_offset != 0 {
+            let cof_start = hdr.cofactor_arena_offset as usize;
+            let cof_len = hdr.cofactor_index_byte_len as usize;
+            let expected_soa_len = expected_soa_structure3d_byte_len(expected_num_chains);
+            let cof_end = cof_start.checked_add(cof_len)?;
+            if cof_start != expected_soa_len || cof_len == 0 {
+                return None;
+            }
+            let sub_slice = section_bytes.get(cof_start..cof_end)?;
+            let view = if full_sub_arena_validation {
+                CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+            } else {
+                CofactorSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            };
+            (view, cof_end)
+        } else {
+            if hdr.cofactor_index_byte_len != 0 {
+                return None;
+            }
+            let base_end = if has_explicit_license_col {
+                expected_soa_structure3d_byte_len(expected_num_chains)
+            } else {
+                expected_legacy_soa_structure3d_byte_len(expected_num_chains)
+            };
+            (CofactorSubArenaView::default(), base_end)
+        };
+
+        let (polymer_gaps, tail_offset) = if hdr.gap_arena_offset != 0 {
+            let gap_start = hdr.gap_arena_offset as usize;
+            if gap_start != after_cofactor || !gap_start.is_multiple_of(64) {
+                return None;
+            }
+            let gap_hdr_size = core::mem::size_of::<RawPolymerGapSubArenaHeader>();
+            let gap_hdr: &RawPolymerGapSubArenaHeader =
+                bytemuck::try_from_bytes(section_bytes.get(gap_start..gap_start + gap_hdr_size)?)
+                    .ok()?;
+            let gap_len = gap_hdr.padded_byte_len as usize;
+            if gap_len == 0 || !gap_len.is_multiple_of(64) {
+                return None;
+            }
+            let gap_end = gap_start.checked_add(gap_len)?;
+            let sub_slice = section_bytes.get(gap_start..gap_end)?;
+            let view = if full_sub_arena_validation {
+                PolymerGapSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+            } else {
+                PolymerGapSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            };
+            (view, gap_end)
+        } else {
+            (PolymerGapSubArenaView::default(), after_cofactor)
+        };
+
+        Some((cofactors, polymer_gaps, tail_offset))
     }
 
     /// Returns the zero-copy persisted [`crate::column_stats::P3dColumnStats`] if present in
@@ -1521,6 +1902,39 @@ impl<'a> SoaStructure3dView<'a> {
     #[must_use]
     pub const fn column_stats(&self) -> Option<&'a crate::column_stats::P3dColumnStats> {
         self.column_stats
+    }
+
+    /// Returns `true` when Section 4 contains a `PV3DGAP1` Polymer Gap Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub const fn has_polymer_gap_sub_arena(&self) -> bool {
+        self.polymer_gaps.present
+    }
+
+    /// Returns the sorted `P3dChainId` (`u32`) list of all chains with internal polymer/peptide breaks.
+    #[inline]
+    #[must_use]
+    pub const fn gap_chain_ids(&self) -> &'a [u32] {
+        self.polymer_gaps.gap_chain_ids
+    }
+
+    /// Looks up the zero-copy sorted [`PolymerGapRun`] slice for `chain_idx` in $O(\log N_{\text{gapped}})$ time
+    /// (`&[]` when `chain_idx` is 100% contiguous).
+    #[inline]
+    #[must_use]
+    pub fn chain_gap_runs(&self, chain_idx: usize) -> &'a [PolymerGapRun] {
+        if !self.polymer_gaps.present {
+            return &[];
+        }
+        let Ok(chain_u32) = u32::try_from(chain_idx) else {
+            return &[];
+        };
+        let Ok(pos) = self.polymer_gaps.gap_chain_ids.binary_search(&chain_u32) else {
+            return &[];
+        };
+        let start = self.polymer_gaps.gap_run_offsets[pos] as usize;
+        let end = self.polymer_gaps.gap_run_offsets[pos + 1] as usize;
+        self.polymer_gaps.gap_runs.get(start..end).unwrap_or(&[])
     }
 
     /// Returns `true` when Section 4 contains a `PV3DCOF1` Cofactor & Ligand Contact Sub-Arena.
@@ -2096,7 +2510,7 @@ mod tests {
             license_col_offset,
             cofactor_arena_offset: u32::try_from(cof_off).expect("fits"),
             cofactor_index_byte_len: u32::try_from(cofactor_bytes.len()).expect("fits"),
-            reserved: [0; 4],
+            gap_arena_offset: 0,
         };
         buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
         buf[cof_off..cof_off + cofactor_bytes.len()].copy_from_slice(cofactor_bytes);
@@ -2147,7 +2561,7 @@ mod tests {
             license_col_offset,
             cofactor_arena_offset: 0,
             cofactor_index_byte_len: 0,
-            reserved: [0; 4],
+            gap_arena_offset: 0,
         };
         raw_buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
         let col0 = [37u8, 170, 0, 92, UNANNOTATED_PLDDT_SENTINEL];
@@ -2256,5 +2670,78 @@ mod tests {
             });
         assert_eq!(pred_bf_le40.est_survival_permille(view.column_stats()), 140);
         assert_eq!(pred_helix.est_survival_permille(view.column_stats()), 1000);
+    }
+
+    #[test]
+    fn test_polymer_gap_sub_arena_and_canonical_domain_translation() {
+        let gaps = [PolymerGapRun::new(56, 14)];
+        // Modeled: 25..=80 (r = 0..=55), missing loop 81..=94 (14 aa), 95..=120 (r = 56..=81)
+        assert_eq!(polymer_offset_0based_slice(&gaps, 0), 0);
+        assert_eq!(polymer_offset_0based_slice(&gaps, 55), 55);
+        assert_eq!(polymer_offset_0based_slice(&gaps, 56), 70);
+        assert_eq!(polymer_offset_0based_slice(&gaps, 81), 95);
+        assert_eq!(polymer_span_len_slice(&gaps, 82), 96);
+        assert_eq!(polymer_sep_slice(&gaps, 55, 56), 15);
+        assert!(has_gap_run_at_slice(&gaps, 56));
+        assert!(!has_gap_run_at_slice(&gaps, 55));
+
+        assert_eq!(
+            translate_canonical_1based_exact(24, 82, &gaps, 95, 120),
+            Some(56..82)
+        );
+        assert_eq!(
+            translate_canonical_1based_exact(24, 82, &gaps, 95, 106),
+            Some(56..68)
+        );
+        assert_eq!(
+            translate_canonical_1based_exact(24, 82, &gaps, 25, 80),
+            Some(0..56)
+        );
+        assert_eq!(
+            translate_canonical_1based_exact(24, 82, &gaps, 25, 120),
+            None,
+            "Domain spanning missing internal loop must not claim exact 1:1 span"
+        );
+        assert_eq!(
+            translate_canonical_1based_modeled_subspan(24, 82, &gaps, 25, 120),
+            Some(0..82)
+        );
+        assert_eq!(
+            translate_canonical_1based_modeled_subspan(24, 82, &gaps, 85, 120),
+            Some(56..82)
+        );
+        assert_eq!(
+            translate_canonical_1based_modeled_subspan(24, 82, &gaps, 82, 90),
+            None
+        );
+        assert_eq!(
+            translate_canonical_1based_modeled_subspan(24, 82, &gaps, 200, 250),
+            None
+        );
+
+        let mut raw = Vec::new();
+        let raw_unpadded_len = core::mem::size_of::<RawPolymerGapSubArenaHeader>() + 4 + 8 + 4;
+        let padded_len = (raw_unpadded_len + 63) & !63;
+        let gap_hdr = RawPolymerGapSubArenaHeader {
+            magic: PV3D_GAP_MAGIC,
+            num_gapped_chains: 1,
+            total_gap_runs: 1,
+            padded_byte_len: u32::try_from(padded_len).expect("fits"),
+            reserved: [0; 3],
+        };
+        raw.extend_from_slice(bytemuck::bytes_of(&gap_hdr));
+        raw.extend_from_slice(bytemuck::cast_slice(&[2u32]));
+        raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 1]));
+        raw.extend_from_slice(bytemuck::cast_slice(&gaps));
+        raw.resize(padded_len, 0);
+        let mut aligned_words: Vec<RawSoaStructure3dHeader> =
+            vec![bytemuck::Zeroable::zeroed(); padded_len / 64];
+        bytemuck::cast_slice_mut::<_, u8>(&mut aligned_words).copy_from_slice(&raw);
+        let sub_bytes: &[u8] = bytemuck::cast_slice(&aligned_words);
+        let gv = PolymerGapSubArenaView::from_sub_slice(sub_bytes, 4).expect("valid gap sub-arena");
+        assert!(gv.present);
+        assert_eq!(gv.gap_chain_ids, &[2]);
+        assert_eq!(gv.gap_runs, &gaps);
+        assert!(PolymerGapSubArenaView::from_sub_slice(sub_bytes, 2).is_none());
     }
 }

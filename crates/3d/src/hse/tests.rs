@@ -749,3 +749,65 @@ fn test_workbench_spatial_profile_block_aabb_parity_and_masked_flanks() {
         assert!(item.res_idx0 >= 6);
     }
 }
+
+#[test]
+fn test_gapped_cys80_cys95_disulfide_and_broken_helix_contiguity_guards() {
+    use pvault_core::types::PolymerGapRun;
+
+    let mut seq = vec![Residue::A; 8];
+    seq[3] = Residue::C;
+    seq[4] = Residue::C;
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 8];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    assert!(is_alpha_helical_i_i4_segment(&atoms, 1));
+    assert!(is_helical_or_sheet_core(&atoms, 3));
+
+    // Separate 4-residue segments 0..4 and 4..8 across a 14-residue missing loop (81..=94),
+    // bringing Cys80 (idx 3) and Cys95 (idx 4) into canonical disulfide geometry (d_CB = 3.9 A, d_CA = 5.6 A).
+    let base_ca = atoms[3].ca;
+    let base_cb = atoms[3].cb;
+    let shift = [
+        (base_ca[0] + 5.6) - atoms[4].ca[0],
+        base_ca[1] - atoms[4].ca[1],
+        base_ca[2] - atoms[4].ca[2],
+    ];
+    for at in &mut atoms[4..] {
+        for pt in [&mut at.n, &mut at.ca, &mut at.c, &mut at.o, &mut at.cb] {
+            pt[0] += shift[0];
+            pt[1] += shift[1];
+            pt[2] += shift[2];
+        }
+    }
+    atoms[4].cb = [base_cb[0] + 3.9, base_cb[1], base_cb[2]];
+
+    let gaps = [PolymerGapRun {
+        atom_idx: 4,
+        missing_residues: 14,
+    }];
+    // Window 1..=5 straddles the break between 3 and 4 -> neither 4-aa half forms a 5-aa helix core
+    assert!(!is_alpha_helical_i_i4_segment_with_gaps(&atoms, 1, &gaps));
+    assert!(!is_alpha_helical_i_i4_segment(&atoms, 1));
+    assert!(!is_helical_or_sheet_core_with_gaps(&atoms, 3, &gaps));
+
+    let (hotspots, summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        polymer_gap_runs: &gaps,
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(summary.disulfide_pairs.len(), 1);
+    // DTO indices remain strictly in Domain 3 (ModelAtomPos1: 4 and 5)
+    assert_eq!(summary.disulfide_pairs[0].res_i_1based, 4);
+    assert_eq!(summary.disulfide_pairs[0].res_j_1based, 5);
+    assert_eq!(summary.exposed_free_cysteines_total_count, 0);
+    assert_eq!(
+        hotspots[3].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(
+        hotspots[4].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    let (_, ss_spans) =
+        detect_3d_metal_and_disulfide_anchor_spans_with_gaps(&atoms, &seq, None, None, &gaps);
+    assert_eq!(ss_spans, vec![[4, 5]]);
+}

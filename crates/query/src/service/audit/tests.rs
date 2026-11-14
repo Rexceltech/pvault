@@ -363,6 +363,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             mature_bounds_1based: [1, u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX)],
             topology_spans: &[],
             atoms0: Some(&sheet_atoms),
+            gap_runs: &[],
             projection: None,
             states_3di: None,
             refuted_3d_metal_spans: &[],
@@ -398,6 +399,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
             mature_bounds_1based: [1, u16::try_from(dag1.len()).unwrap_or(u16::MAX)],
             topology_spans: &soluble_core_crop.topology_spans,
             atoms0: None,
+            gap_runs: &[],
             projection: None,
             states_3di: None,
             refuted_3d_metal_spans: &[],
@@ -2404,33 +2406,36 @@ fn wave5_cropped_construct_hx3h_masks_excised_third_ligand_and_finds_retained() 
         .iter()
         .map(|&b| Residue::from_ascii(b).expect("aa"))
         .collect();
-    let mut atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..tpl_seq.len())
-        .map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "test idx < 35")]
-            let fi = i as f32;
-            let theta = fi * (100.0_f32).to_radians();
-            let ca = [2.30 * theta.cos(), 2.30 * theta.sin(), 1.50 * fi];
-            let cb = [3.60 * theta.cos(), 3.60 * theta.sin(), 1.50 * fi];
-            pvault_3d::nerf::BackboneResidueAtoms {
-                n: [ca[0] - 0.5, ca[1], ca[2] - 0.5],
-                ca,
-                c: [ca[0] + 0.5, ca[1], ca[2] + 0.5],
-                o: [ca[0] + 0.9, ca[1], ca[2] + 0.9],
-                cb,
-            }
-        })
-        .collect();
+    let angles = vec![
+        (
+            (-57.0_f32).to_radians(),
+            (-47.0_f32).to_radians(),
+            core::f32::consts::PI,
+        );
+        tpl_seq.len()
+    ];
+    let mut atoms = pvault_3d::nerf::synthesize_ideal_backbone(&tpl_seq, &angles);
     let mid = [
         f32::midpoint(atoms[3].cb[0], atoms[7].cb[0]),
         f32::midpoint(atoms[3].cb[1], atoms[7].cb[1]),
         f32::midpoint(atoms[3].cb[2], atoms[7].cb[2]),
     ];
-    // Candidate 1: closer E22 (0-based 21, 4.2 A from H4..H8 midpoint)
-    atoms[21].ca = [mid[0] + 5.2, mid[1], mid[2]];
-    atoms[21].cb = [mid[0] + 4.2, mid[1], mid[2]];
-    // Candidate 2: slightly farther E30 (0-based 29, 5.4 A from H4..H8 midpoint)
-    atoms[29].ca = [mid[0], mid[1] + 6.4, mid[2]];
-    atoms[29].cb = [mid[0], mid[1] + 5.4, mid[2]];
+    for (idx, target_cb) in [
+        (21usize, [mid[0] + 4.2, mid[1], mid[2]]),
+        (29usize, [mid[0], mid[1] + 5.4, mid[2]]),
+    ] {
+        let a = &mut atoms[idx];
+        let shift = [
+            target_cb[0] - a.cb[0],
+            target_cb[1] - a.cb[1],
+            target_cb[2] - a.cb[2],
+        ];
+        for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            p[0] += shift[0];
+            p[1] += shift[1];
+            p[2] += shift[2];
+        }
+    }
     let p3d = build_synthetic_precomputed_3d(&tpl_seq, atoms, None);
 
     let full_spine =

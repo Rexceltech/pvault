@@ -10,9 +10,9 @@
 use crate::metrics::UnitQuaternion;
 use crate::nerf::{
     ANCHOR_STRIDE, AnchoredTorsionFrame, BOND_ANGLE_N_CA_C, BOND_LEN_CA_C, BOND_LEN_N_CA,
-    BackboneResidueAtoms, QuantizedAngle, QuantizedBondAngleResiduals, QuantizedResidueTorsion,
-    RigidAnchor, classify_secondary_structure, cross, dot, normalize, quantize_rama_basin, sub,
-    synthesize_ideal_backbone,
+    BackboneResidueAtoms, PolymerGapRun, QuantizedAngle, QuantizedBondAngleResiduals,
+    QuantizedResidueTorsion, RigidAnchor, classify_secondary_structure, cross, dot, normalize,
+    quantize_rama_basin, sub, synthesize_ideal_backbone,
 };
 use pvault_core::types::Residue;
 use serde::{Deserialize, Serialize};
@@ -267,15 +267,157 @@ fn interpolate_quality_track(
     }
 }
 
+fn merge_sorted_gap_runs(a: &[PolymerGapRun], b: &[PolymerGapRun]) -> Vec<PolymerGapRun> {
+    if a == b {
+        return a.to_vec();
+    }
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    while ia < a.len() && ib < b.len() {
+        match a[ia].atom_idx.cmp(&b[ib].atom_idx) {
+            core::cmp::Ordering::Less => {
+                out.push(a[ia]);
+                ia += 1;
+            }
+            core::cmp::Ordering::Greater => {
+                out.push(b[ib]);
+                ib += 1;
+            }
+            core::cmp::Ordering::Equal => {
+                out.push(PolymerGapRun::new(
+                    a[ia].atom_idx,
+                    a[ia].missing_residues.max(b[ib].missing_residues),
+                ));
+                ia += 1;
+                ib += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[ia..]);
+    out.extend_from_slice(&b[ib..]);
+    out
+}
+
+fn merge_sorted_anchor_residues(a: &[u16], b: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    while ia < a.len() && ib < b.len() {
+        match a[ia].cmp(&b[ib]) {
+            core::cmp::Ordering::Less => {
+                out.push(a[ia]);
+                ia += 1;
+            }
+            core::cmp::Ordering::Greater => {
+                out.push(b[ib]);
+                ib += 1;
+            }
+            core::cmp::Ordering::Equal => {
+                out.push(a[ia]);
+                ia += 1;
+                ib += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[ia..]);
+    out.extend_from_slice(&b[ib..]);
+    out
+}
+
+fn resolve_anchor_at_residue(
+    frame: &AnchoredTorsionFrame,
+    seq: &[Residue],
+    r_u16: u16,
+) -> anyhow::Result<RigidAnchor> {
+    if let Ok(idx) = frame.anchor_residues.binary_search(&r_u16) {
+        return Ok(frame.anchors[idx]);
+    }
+    let r = usize::from(r_u16);
+    let atom = &frame.reconstruct_segment(seq, r..r + 1)?[0];
+    Ok(RigidAnchor {
+        n: atom.n,
+        ca: atom.ca,
+        c: atom.c,
+    })
+}
+
+fn zero_cross_break_residuals(
+    bond_residuals: &mut [QuantizedBondAngleResiduals],
+    gap_runs: &[PolymerGapRun],
+) {
+    let n = bond_residuals.len();
+    for g in gap_runs {
+        let rb = usize::from(g.atom_idx);
+        if rb > 0 && rb < n {
+            bond_residuals[rb - 1].d_theta_c = 0;
+            bond_residuals[rb].d_theta_n = 0;
+        }
+    }
+}
+
 /// Interpolates between `frame_a` (State 0) and `frame_b` (State 1) in internal torsion + $SE(3)$ anchor space
 /// at `alpha` and reconstructs the Cartesian `BackboneResidueAtoms` via closed-loop `NeRF` v2 forward kinematics.
 ///
 /// - At `alpha == 0.0`, returns the exact reconstruction of `frame_a`.
 /// - At `alpha == 1.0`, returns the exact reconstruction of `frame_b`.
 /// - For `0.0 < alpha < 1.0`, interpolates $(\phi, \psi, \omega)$ along the shortest modular arc,
-///   interpolates `RigidAnchor` frames on $SE(3)$ (`lerp` + `SO(3)` quaternion `slerp`), interpolates
-///   per-residue `QuantizedBondAngleResiduals`, and reconstructs via `AnchoredTorsionFrame::reconstruct_full`
-///   to guarantee $C^0$ continuity across $\alpha \in [0.0, 1.0]$ (`INV-MORPH-SE3-C0-CONTINUITY`).
+struct InterpolatedMorphTorsions {
+    torsions: Vec<QuantizedResidueTorsion>,
+    angles_rad: Vec<(f32, f32, f32)>,
+    bond_residuals: Vec<QuantizedBondAngleResiduals>,
+}
+
+fn interpolate_torsions_and_residuals(
+    frame_a: &AnchoredTorsionFrame,
+    frame_b: &AnchoredTorsionFrame,
+    alpha: InterpolationAlpha,
+) -> InterpolatedMorphTorsions {
+    let n = frame_a.len();
+    let mut torsions = Vec::with_capacity(n);
+    let mut angles_rad = Vec::with_capacity(n);
+    for (ta, tb) in frame_a.torsions.iter().zip(frame_b.torsions.iter()) {
+        let phi = slerp_quantized_angle(ta.phi, tb.phi, alpha);
+        let psi = slerp_quantized_angle(ta.psi, tb.psi, alpha);
+        let omega = slerp_quantized_angle(ta.omega, tb.omega, alpha);
+        let (phi_rad, psi_rad, omega_rad) =
+            (phi.to_radians(), psi.to_radians(), omega.to_radians());
+        angles_rad.push((phi_rad, psi_rad, omega_rad));
+        let ss = classify_secondary_structure(phi_rad, psi_rad);
+        torsions.push(QuantizedResidueTorsion {
+            phi,
+            psi,
+            omega,
+            packed_meta: ta.packed_meta.with_secondary_structure(ss),
+            rama_basin: quantize_rama_basin(phi_rad, psi_rad),
+        });
+    }
+    let bond_residuals = if frame_a.bond_residuals.len() == n && frame_b.bond_residuals.len() == n {
+        frame_a
+            .bond_residuals
+            .iter()
+            .zip(&frame_b.bond_residuals)
+            .map(|(&ra, &rb)| lerp_bond_angle_residuals(ra, rb, alpha))
+            .collect()
+    } else {
+        vec![QuantizedBondAngleResiduals::ZERO; n]
+    };
+    InterpolatedMorphTorsions {
+        torsions,
+        angles_rad,
+        bond_residuals,
+    }
+}
+
+/// Morphs between `frame_a` (`alpha = 0.0`) and `frame_b` (`alpha = 1.0`) in Torsion Space:
+/// - At exact endpoints (`alpha <= 0.0` or `alpha >= 1.0`), returns exact anchored forward
+///   kinematics (`AnchoredTorsionFrame::reconstruct_full`) so endpoints are 100% continuous with
+///   static state views.
+/// - For interior `alpha in (0.0, 1.0)`, interpolates backbone `(phi, psi, omega)`, sidechain
+///   `chi`, and non-ideal `(d_theta_n, d_theta_ca, d_theta_c)` bond-angle residuals per residue,
+///   unifies multi-anchor schedules across chain breaks, interpolates every `RigidAnchor` on $SE(3)$
+///   (`lerp` + `SO(3)` quaternion `slerp`), zeroes cross-break `bond_residuals`, and reconstructs via
+///   `AnchoredTorsionFrame::reconstruct_full` (`INV-MORPH-SE3-BREAK-DISJOINT-2`).
 pub fn morph_torsion_frames_to_cartesian(
     seq: &[Residue],
     frame_a: &AnchoredTorsionFrame,
@@ -290,6 +432,9 @@ pub fn morph_torsion_frames_to_cartesian(
             frame_b.len()
         );
     }
+    if n == 0 {
+        return Ok((frame_a.clone(), Vec::new()));
+    }
     if alpha.get() <= 0.0 {
         let atoms = frame_a.reconstruct_full(seq)?;
         return Ok((frame_a.clone(), atoms));
@@ -299,59 +444,48 @@ pub fn morph_torsion_frames_to_cartesian(
         return Ok((frame_b.clone(), atoms));
     }
 
-    let mut torsions = Vec::with_capacity(n);
-    let mut angles_rad = Vec::with_capacity(n);
-    for (ta, tb) in frame_a.torsions.iter().zip(frame_b.torsions.iter()) {
-        let phi = slerp_quantized_angle(ta.phi, tb.phi, alpha);
-        let psi = slerp_quantized_angle(ta.psi, tb.psi, alpha);
-        let omega = slerp_quantized_angle(ta.omega, tb.omega, alpha);
-        let phi_rad = phi.to_radians();
-        let psi_rad = psi.to_radians();
-        let omega_rad = omega.to_radians();
-        angles_rad.push((phi_rad, psi_rad, omega_rad));
-        let ss = classify_secondary_structure(phi_rad, psi_rad);
-        let packed_meta = ta.packed_meta.with_secondary_structure(ss);
-        let rama_basin = quantize_rama_basin(phi_rad, psi_rad);
-        torsions.push(QuantizedResidueTorsion {
-            phi,
-            psi,
-            omega,
-            packed_meta,
-            rama_basin,
-        });
-    }
-
-    let bond_residuals = if frame_a.bond_residuals.len() == n && frame_b.bond_residuals.len() == n {
-        frame_a
-            .bond_residuals
-            .iter()
-            .zip(&frame_b.bond_residuals)
-            .map(|(&ra, &rb)| lerp_bond_angle_residuals(ra, rb, alpha))
-            .collect()
-    } else {
-        vec![QuantizedBondAngleResiduals::ZERO; n]
-    };
+    let InterpolatedMorphTorsions {
+        torsions,
+        angles_rad,
+        mut bond_residuals,
+    } = interpolate_torsions_and_residuals(frame_a, frame_b, alpha);
 
     let mut chi_slab = Vec::with_capacity(frame_a.chi_slab.len());
     for (&ca, &cb) in frame_a.chi_slab.iter().zip(frame_b.chi_slab.iter()) {
         chi_slab.push(slerp_quantized_angle(ca, cb, alpha));
     }
-
     let quality_q = interpolate_quality_track(frame_a, frame_b, n, alpha);
 
-    let expected_anchors = n.div_ceil(ANCHOR_STRIDE);
-    if expected_anchors > 0
-        && frame_a.anchors.len() == expected_anchors
-        && frame_b.anchors.len() == expected_anchors
-    {
-        let anchors: Vec<RigidAnchor> = frame_a
-            .anchors
-            .iter()
-            .zip(&frame_b.anchors)
-            .map(|(aa, ab)| interpolate_rigid_anchor_se3(aa, ab, alpha))
-            .collect();
+    let a_valid =
+        !frame_a.anchors.is_empty() && frame_a.anchors.len() == frame_a.anchor_residues.len();
+    let b_valid =
+        !frame_b.anchors.is_empty() && frame_b.anchors.len() == frame_b.anchor_residues.len();
+    if a_valid && b_valid {
+        let gap_runs = merge_sorted_gap_runs(&frame_a.gap_runs, &frame_b.gap_runs);
+        zero_cross_break_residuals(&mut bond_residuals, &gap_runs);
+        let (anchors, anchor_residues) = if frame_a.anchor_residues == frame_b.anchor_residues {
+            let interp: Vec<RigidAnchor> = frame_a
+                .anchors
+                .iter()
+                .zip(&frame_b.anchors)
+                .map(|(aa, ab)| interpolate_rigid_anchor_se3(aa, ab, alpha))
+                .collect();
+            (interp, frame_a.anchor_residues.clone())
+        } else {
+            let merged_ar =
+                merge_sorted_anchor_residues(&frame_a.anchor_residues, &frame_b.anchor_residues);
+            let mut interp = Vec::with_capacity(merged_ar.len());
+            for &r_u16 in &merged_ar {
+                let aa = resolve_anchor_at_residue(frame_a, seq, r_u16)?;
+                let ab = resolve_anchor_at_residue(frame_b, seq, r_u16)?;
+                interp.push(interpolate_rigid_anchor_se3(&aa, &ab, alpha));
+            }
+            (interp, merged_ar)
+        };
         let morphed = AnchoredTorsionFrame {
             anchors,
+            anchor_residues,
+            gap_runs,
             torsions,
             chi_offsets: frame_a.chi_offsets.clone(),
             chi_slab,
@@ -362,10 +496,14 @@ pub fn morph_torsion_frames_to_cartesian(
         return Ok((morphed, atoms));
     }
 
+    let expected_anchors = n.div_ceil(ANCHOR_STRIDE);
     let atoms = synthesize_ideal_backbone(seq, &angles_rad);
     let mut anchors = Vec::with_capacity(expected_anchors);
+    let mut anchor_residues = Vec::with_capacity(expected_anchors);
     for a_idx in 0..expected_anchors {
         let r = a_idx * ANCHOR_STRIDE;
+        #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
+        anchor_residues.push(r as u16);
         anchors.push(RigidAnchor {
             n: atoms[r].n,
             ca: atoms[r].ca,
@@ -375,6 +513,8 @@ pub fn morph_torsion_frames_to_cartesian(
 
     let morphed = AnchoredTorsionFrame {
         anchors,
+        anchor_residues,
+        gap_runs: Vec::new(),
         torsions,
         chi_offsets: frame_a.chi_offsets.clone(),
         chi_slab,
@@ -522,5 +662,106 @@ mod tests {
             assert!((dist(atom.n, atom.ca) - BOND_LEN_N_CA).abs() < 1e-2);
             assert!((dist(atom.ca, atom.c) - BOND_LEN_CA_C).abs() < 3e-2);
         }
+    }
+
+    fn translate_backbone_slice(atoms: &mut [BackboneResidueAtoms], shift: [f32; 3]) {
+        for at in atoms {
+            for pt in [&mut at.n, &mut at.ca, &mut at.c, &mut at.o, &mut at.cb] {
+                pt[0] += shift[0];
+                pt[1] += shift[1];
+                pt[2] += shift[2];
+            }
+        }
+    }
+
+    #[test]
+    fn test_morph_and_conf_delta_preserve_18a_missing_loop_without_bridging() {
+        use crate::conf_delta::ConformationDelta;
+        use pvault_codec::tables::FrozenStaticCdfTables;
+        use pvault_core::types::PolymerGapRun;
+
+        let seq = vec![Residue::A; 30];
+        let angles_0 = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 30];
+        let mut angles_1 = angles_0.clone();
+        for slot in angles_1.iter_mut().skip(6) {
+            slot.0 += 4.0 * PI / 180.0;
+            slot.1 -= 3.0 * PI / 180.0;
+        }
+        let mut atoms_0 = synthesize_ideal_backbone(&seq, &angles_0);
+        let mut atoms_1 = synthesize_ideal_backbone(&seq, &angles_1);
+        let shift_0 = [
+            atoms_0[5].c[0] + 18.0 - atoms_0[6].n[0],
+            atoms_0[5].c[1] + 2.0 - atoms_0[6].n[1],
+            atoms_0[5].c[2] - 1.0 - atoms_0[6].n[2],
+        ];
+        translate_backbone_slice(&mut atoms_0[6..], shift_0);
+        let shift_1 = [
+            atoms_1[5].c[0] + 19.5 - atoms_1[6].n[0],
+            atoms_1[5].c[1] - 1.5 - atoms_1[6].n[1],
+            atoms_1[5].c[2] + 2.5 - atoms_1[6].n[2],
+        ];
+        translate_backbone_slice(&mut atoms_1[6..], shift_1);
+
+        let gaps = [PolymerGapRun::new(6, 12)];
+        let frame_0 = AnchoredTorsionFrame::from_cartesian_with_gaps(&seq, &atoms_0, None, &gaps)
+            .expect("frame_0");
+        let frame_1 = AnchoredTorsionFrame::from_cartesian_with_gaps(&seq, &atoms_1, None, &gaps)
+            .expect("frame_1");
+
+        for alpha_raw in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let (morphed, morphed_atoms) = morph_torsion_frames_to_cartesian(
+                &seq,
+                &frame_0,
+                &frame_1,
+                InterpolationAlpha::new_clamped(alpha_raw),
+            )
+            .expect("morph");
+            assert_eq!(morphed.gap_runs, gaps);
+            let gap_dist = dist(morphed_atoms[5].c, morphed_atoms[6].n);
+            assert!(
+                gap_dist >= 15.0,
+                "alpha={alpha_raw} collapsed missing loop to {gap_dist} A"
+            );
+        }
+
+        // ConformationDelta round-trip: matching break schedule (0 extra break bytes)
+        let tables = FrozenStaticCdfTables::default_biological();
+        let luts = tables.build_decode_luts();
+        let delta_same = ConformationDelta::extract(&frame_0, &frame_1, 0).expect("delta_same");
+        assert!(delta_same.variant_anchor_residues.is_none());
+        let enc_same = delta_same.encode_rans(&tables, &frame_0);
+        assert!(ConformationDelta::active_residue_count_from_bytes(&enc_same).expect("cnt") > 0);
+        let dec_same = ConformationDelta::decode_rans_with_lut(&tables, &luts, &frame_0, &enc_same)
+            .expect("decode_same");
+        let applied_1 = dec_same.apply(&frame_0).expect("apply_same");
+        assert!(compute_backbone_rmsd(&applied_1.reconstruct_full(&seq).unwrap(), &atoms_1) < 0.05);
+
+        // ConformationDelta + morph when variant introduces an additional break at r = 15
+        let mut atoms_2 = atoms_1.clone();
+        translate_backbone_slice(&mut atoms_2[15..], [0.0, 16.0, 0.0]);
+        let gaps_2 = [PolymerGapRun::new(6, 12), PolymerGapRun::new(15, 0)];
+        let frame_2 = AnchoredTorsionFrame::from_cartesian_with_gaps(&seq, &atoms_2, None, &gaps_2)
+            .expect("frame_2");
+        let delta_diff = ConformationDelta::extract(&frame_0, &frame_2, 0).expect("delta_diff");
+        assert!(delta_diff.variant_anchor_residues.is_some());
+        let enc_diff = delta_diff.encode_rans(&tables, &frame_0);
+        assert!(ConformationDelta::active_residue_count_from_bytes(&enc_diff).expect("cnt") > 0);
+        let dec_diff = ConformationDelta::decode_rans_with_lut(&tables, &luts, &frame_0, &enc_diff)
+            .expect("decode_diff");
+        let applied_2 = dec_diff.apply(&frame_0).expect("apply_diff");
+        assert_eq!(applied_2.gap_runs, gaps_2);
+        assert_eq!(applied_2.bond_residuals[14].d_theta_c, 0);
+        assert_eq!(applied_2.bond_residuals[15].d_theta_n, 0);
+        assert!(compute_backbone_rmsd(&applied_2.reconstruct_full(&seq).unwrap(), &atoms_2) < 0.05);
+
+        let (union_morph, union_atoms) = morph_torsion_frames_to_cartesian(
+            &seq,
+            &frame_0,
+            &frame_2,
+            InterpolationAlpha::new_clamped(0.5),
+        )
+        .expect("union_morph");
+        assert!(union_morph.anchor_residues.contains(&15));
+        assert!(dist(union_atoms[5].c, union_atoms[6].n) >= 15.0);
     }
 }

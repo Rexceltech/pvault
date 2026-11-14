@@ -2,7 +2,7 @@
 //! and Wire/JSON Summary DTOs for `pvault_3d::hse`.
 
 use crate::nerf::BackboneResidueAtoms;
-use pvault_core::types::Residue;
+use pvault_core::types::{PolymerGapRun, Residue};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
@@ -357,6 +357,7 @@ pub struct HseSapInput<'a> {
     pub dipole_exclude_mask: Option<&'a [bool]>,
     pub motif_metal_ligand_mask: Option<&'a [bool]>,
     pub propka_domain: PropkaDomainSpec<'a>,
+    pub polymer_gap_runs: &'a [PolymerGapRun],
 }
 
 impl<'a> HseSapInput<'a> {
@@ -373,6 +374,7 @@ impl<'a> HseSapInput<'a> {
             dipole_exclude_mask: None,
             motif_metal_ligand_mask: None,
             propka_domain: PropkaDomainSpec::FullAtomChain,
+            polymer_gap_runs: &[],
         }
     }
 }

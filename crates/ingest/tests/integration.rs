@@ -830,3 +830,371 @@ fn test_provenance_section0_multifile_lineage() {
     fs::write(&vault_path, &raw_bytes).unwrap();
     assert!(LocalMmapStorage::open(&vault_path).is_err());
 }
+
+struct PdbResidueAtomRow<'a> {
+    chain_id: char,
+    res_seq: i32,
+    alt_loc: char,
+    res_3: &'a str,
+    atom: &'a pvault_3d::nerf::BackboneResidueAtoms,
+    cys_sg: Option<[f32; 3]>,
+}
+
+fn format_pdb_residue_atoms(pdb: &mut String, serial: &mut u32, row: &PdbResidueAtomRow<'_>) {
+    let mut push_atom = |atom_name: &str, elem: &str, xyz: [f32; 3]| {
+        *serial += 1;
+        let _ = writeln!(
+            pdb,
+            "ATOM  {:5} {:<4}{}{:>3} {}{:4}    {:8.3}{:8.3}{:8.3}  1.00 22.00          {:>2}",
+            *serial,
+            atom_name,
+            row.alt_loc,
+            row.res_3,
+            row.chain_id,
+            row.res_seq,
+            xyz[0],
+            xyz[1],
+            xyz[2],
+            elem,
+        );
+    };
+    push_atom(" N  ", "N", row.atom.n);
+    push_atom(" CA ", "C", row.atom.ca);
+    push_atom(" C  ", "C", row.atom.c);
+    push_atom(" O  ", "O", row.atom.o);
+    if row.res_3 != "GLY" {
+        push_atom(" CB ", "C", row.atom.cb);
+    }
+    if let Some(sg) = row.cys_sg {
+        push_atom(" SG ", "S", sg);
+    }
+}
+
+fn orient_facing_disulfide_segment(
+    anchor_cys: &pvault_3d::nerf::BackboneResidueAtoms,
+    seg_b: &mut [pvault_3d::nerf::BackboneResidueAtoms],
+) {
+    let u_raw = [
+        anchor_cys.cb[0] - anchor_cys.ca[0],
+        anchor_cys.cb[1] - anchor_cys.ca[1],
+        anchor_cys.cb[2] - anchor_cys.ca[2],
+    ];
+    let u_len = (u_raw[0] * u_raw[0] + u_raw[1] * u_raw[1] + u_raw[2] * u_raw[2]).sqrt();
+    let u = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
+    let v0_raw = [
+        seg_b[0].cb[0] - seg_b[0].ca[0],
+        seg_b[0].cb[1] - seg_b[0].ca[1],
+        seg_b[0].cb[2] - seg_b[0].ca[2],
+    ];
+    let v0_len = (v0_raw[0] * v0_raw[0] + v0_raw[1] * v0_raw[1] + v0_raw[2] * v0_raw[2]).sqrt();
+    let bis_raw = [
+        v0_raw[0] / v0_len - u[0],
+        v0_raw[1] / v0_len - u[1],
+        v0_raw[2] / v0_len - u[2],
+    ];
+    let bis_len =
+        (bis_raw[0] * bis_raw[0] + bis_raw[1] * bis_raw[1] + bis_raw[2] * bis_raw[2]).sqrt();
+    let bis = [
+        bis_raw[0] / bis_len,
+        bis_raw[1] / bis_len,
+        bis_raw[2] / bis_len,
+    ];
+    for a in seg_b.iter_mut() {
+        for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            let dot_bp = bis[0] * p[0] + bis[1] * p[1] + bis[2] * p[2];
+            *p = [
+                2.0 * dot_bp * bis[0] - p[0],
+                2.0 * dot_bp * bis[1] - p[1],
+                2.0 * dot_bp * bis[2] - p[2],
+            ];
+        }
+    }
+    let shift_b = [
+        anchor_cys.cb[0] + 3.00 * u[0] - seg_b[0].cb[0],
+        anchor_cys.cb[1] + 3.00 * u[1] - seg_b[0].cb[1],
+        anchor_cys.cb[2] + 3.00 * u[2] - seg_b[0].cb[2],
+    ];
+    for a in seg_b {
+        for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            p[0] += shift_b[0];
+            p[1] += shift_b[1];
+            p[2] += shift_b[2];
+        }
+    }
+}
+
+fn build_rm123_gapped_shard1_fixture(
+    shard1_src: &std::path::Path,
+) -> (Vec<Residue>, Vec<pvault_3d::nerf::BackboneResidueAtoms>) {
+    use pvault_3d::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
+
+    let mut seq1 = vec![Residue::A; 82];
+    for (idx, r) in seq1.iter_mut().enumerate() {
+        *r = match idx % 5 {
+            0 => Residue::A,
+            1 => Residue::L,
+            2 => Residue::E,
+            3 => Residue::K,
+            _ => Residue::V,
+        };
+    }
+    seq1[55] = Residue::C;
+    seq1[56] = Residue::C;
+    let angles1 = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); 82];
+    let seg_a = synthesize_ideal_backbone(&seq1[..56], &angles1[..56]);
+    let mut seg_b = synthesize_ideal_backbone(&seq1[56..], &angles1[56..]);
+    orient_facing_disulfide_segment(&seg_a[55], &mut seg_b);
+    let mut expected_atoms1: Vec<BackboneResidueAtoms> = seg_a;
+    expected_atoms1.extend(seg_b);
+    let cb55 = expected_atoms1[55].cb;
+    let cb56 = expected_atoms1[56].cb;
+    let mid_s = [
+        f32::midpoint(cb55[0], cb56[0]),
+        f32::midpoint(cb55[1], cb56[1]),
+        f32::midpoint(cb55[2], cb56[2]),
+    ];
+    let sg55 = [mid_s[0] - 0.95, mid_s[1], mid_s[2]];
+    let sg56 = [mid_s[0] + 0.95, mid_s[1], mid_s[2]];
+
+    let mut pdb1 = String::from(
+        "HEADER    HYDROLASE                               01-JAN-26   1GAP\n\
+         REMARK   2 RESOLUTION.    1.85 ANGSTROMS.\n\
+         DBREF  1GAP A    1   120  UNP    P12345   GAP1_HUMAN       1    120\n",
+    );
+    let mut serial = 0u32;
+    for (idx, atom) in expected_atoms1.iter().enumerate() {
+        let res_seq = if idx < 56 {
+            25 + i32::try_from(idx).unwrap()
+        } else {
+            95 + i32::try_from(idx - 56).unwrap()
+        };
+        let alt_loc = if idx == 5 { 'B' } else { ' ' };
+        let res_3 = match seq1[idx] {
+            Residue::L => "LEU",
+            Residue::E => "GLU",
+            Residue::K => "LYS",
+            Residue::V => "VAL",
+            Residue::C => "CYS",
+            _ => "ALA",
+        };
+        let cys_sg = if idx == 55 {
+            Some(sg55)
+        } else if idx == 56 {
+            Some(sg56)
+        } else {
+            None
+        };
+        format_pdb_residue_atoms(
+            &mut pdb1,
+            &mut serial,
+            &PdbResidueAtomRow {
+                chain_id: 'A',
+                res_seq,
+                alt_loc,
+                res_3,
+                atom,
+                cys_sg,
+            },
+        );
+    }
+    pdb1.push_str("END\n");
+    fs::write(shard1_src.join("pdb1gap.ent"), &pdb1).unwrap();
+    (seq1, expected_atoms1)
+}
+
+fn build_rm123_sifts_shard2_fixture(
+    shard2_src: &std::path::Path,
+    tmp_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+
+    let seq2 = [Residue::A; 30];
+    let angles2 = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); 30];
+    let h1 = synthesize_ideal_backbone(&seq2[..15], &angles2[..15]);
+    let mut h2 = synthesize_ideal_backbone(&seq2[15..], &angles2[15..]);
+    let c14 = h1[14].c;
+    let shift_h2 = [
+        c14[0] + 18.0 - h2[0].n[0],
+        c14[1] - h2[0].n[1],
+        c14[2] - h2[0].n[2],
+    ];
+    for a in &mut h2 {
+        for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            p[0] += shift_h2[0];
+            p[1] += shift_h2[1];
+            p[2] += shift_h2[2];
+        }
+    }
+    let mut expected_atoms2 = h1;
+    expected_atoms2.extend(h2);
+    let mut pdb2 = String::from(
+        "HEADER    TRANSFERASE                             01-JAN-26   2SIF\n\
+         REMARK   2 RESOLUTION.    2.10 ANGSTROMS.\n",
+    );
+    let mut serial2 = 0u32;
+    for (idx, atom) in expected_atoms2.iter().enumerate() {
+        let res_seq = if idx < 15 {
+            1010 + i32::try_from(idx).unwrap()
+        } else {
+            1038 + i32::try_from(idx - 15).unwrap()
+        };
+        format_pdb_residue_atoms(
+            &mut pdb2,
+            &mut serial2,
+            &PdbResidueAtomRow {
+                chain_id: 'B',
+                res_seq,
+                alt_loc: ' ',
+                res_3: "ALA",
+                atom,
+                cys_sg: None,
+            },
+        );
+    }
+    pdb2.push_str("END\n");
+    fs::write(shard2_src.join("pdb2sif.ent"), &pdb2).unwrap();
+    let sifts_path = tmp_dir.join("pdb_chain_uniprot.tsv");
+    fs::write(
+        &sifts_path,
+        "# SIFTS 9-column mapping\n\
+         PDB\tCHAIN\tSP_PRIMARY\tRES_BEG\tRES_END\tPDB_BEG\tPDB_END\tSP_BEG\tSP_END\n\
+         2sif\tB\tP99887\t1\t100\t1001\t1100\t25\t124\n",
+    )
+    .unwrap();
+    sifts_path
+}
+
+fn compute_backbone_rmsd(
+    recon: &[pvault_3d::nerf::BackboneResidueAtoms],
+    expected: &[pvault_3d::nerf::BackboneResidueAtoms],
+) -> f64 {
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for (a, b) in recon.iter().zip(expected) {
+        for (pa, pb) in [(a.n, b.n), (a.ca, b.ca), (a.c, b.c), (a.o, b.o)] {
+            let dx = f64::from(pa[0] - pb[0]);
+            let dy = f64::from(pa[1] - pb[1]);
+            let dz = f64::from(pa[2] - pb[2]);
+            sum_sq += dx * dx + dy * dy + dz * dz;
+            count += 1;
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "test backbone atom count <= 400 fits lossless f64"
+    )]
+    let denom = count as f64;
+    (sum_sq / denom).sqrt()
+}
+
+#[test]
+fn test_rm123_p3d_v3_gapped_structure_sifts_merge_and_domain_slice_roundtrip() {
+    use pvault_core::types::{PolymerGapRun, StructureSource};
+    use pvault_ingest::p3d_ingest::{P3dIngestOptions, ingest_3d_path, merge_p3d_vaults};
+    use pvault_storage::p3d::StructureVaultReader;
+    use pvault_storage::p3d::format::P3D_VERSION;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let shard1_src = tmp.path().join("shard1_src");
+    let shard2_src = tmp.path().join("shard2_src");
+    fs::create_dir_all(&shard1_src).unwrap();
+    fs::create_dir_all(&shard2_src).unwrap();
+
+    let (seq1, expected_atoms1) = build_rm123_gapped_shard1_fixture(&shard1_src);
+    let sifts_path = build_rm123_sifts_shard2_fixture(&shard2_src, tmp.path());
+
+    let shard1_p3d = tmp.path().join("shard1.p3d");
+    let shard2_p3d = tmp.path().join("shard2.p3d");
+    let merged_p3d = tmp.path().join("merged.p3d");
+    ingest_3d_path(
+        &shard1_src,
+        &shard1_p3d,
+        &P3dIngestOptions {
+            source_override: Some(StructureSource::WwPdb),
+            ..P3dIngestOptions::default()
+        },
+    )
+    .unwrap();
+    ingest_3d_path(
+        &shard2_src,
+        &shard2_p3d,
+        &P3dIngestOptions {
+            source_override: Some(StructureSource::WwPdb),
+            sifts_uniprot_tsv: Some(sifts_path),
+            ..P3dIngestOptions::default()
+        },
+    )
+    .unwrap();
+    let merge_stats = merge_p3d_vaults(
+        &[shard1_p3d, shard2_p3d],
+        &merged_p3d,
+        &P3dIngestOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(merge_stats.num_chains, 2);
+
+    let reader = StructureVaultReader::open_path(&merged_p3d).unwrap();
+    assert_eq!(reader.index_view().header().version, P3D_VERSION);
+    let soa_3d = reader.index_view().soa_3d();
+    assert!(soa_3d.has_polymer_gap_sub_arena());
+
+    let c1 = reader.resolve_and_load_chain_by_selector("P12345").unwrap();
+    assert_eq!(c1.span.start_1based(), 25);
+    assert_eq!(c1.residues.len(), 82);
+    assert_eq!(
+        soa_3d.chain_gap_runs(c1.chain_id.get() as usize),
+        &[PolymerGapRun {
+            atom_idx: 56,
+            missing_residues: 14,
+        }]
+    );
+    let recon1 = c1.ensemble.state0.reconstruct_full(&c1.residues).unwrap();
+    let post_gap_rmsd = compute_backbone_rmsd(&recon1[56..], &expected_atoms1[56..]);
+    assert!(
+        post_gap_rmsd < 0.05,
+        "Post-gap reconstruction RMSD must be < 0.05 A, got {post_gap_rmsd:.4}"
+    );
+
+    let (_, hse_summary) =
+        pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
+            residues: Some(&c1.residues),
+            polymer_gap_runs: &c1.ensemble.state0.gap_runs,
+            ..pvault_3d::HseSapInput::new(&recon1)
+        });
+    assert_eq!(hse_summary.disulfide_pairs.len(), 1);
+    assert_eq!(hse_summary.disulfide_pairs[0].res_i_1based, 56);
+    assert_eq!(hse_summary.disulfide_pairs[0].res_j_1based, 57);
+    assert!(hse_summary.exposed_free_cysteines.is_empty());
+
+    let dom_post = reader
+        .resolve_and_load_chain_by_selector("P12345/95-120")
+        .unwrap();
+    assert_eq!(dom_post.span.start_1based(), 95);
+    assert_eq!(dom_post.residues, &seq1[56..82]);
+    let dom_sub = reader
+        .resolve_and_load_chain_by_selector("P12345/95-106")
+        .unwrap();
+    assert_eq!(dom_sub.span.start_1based(), 95);
+    assert_eq!(dom_sub.residues, &seq1[56..68]);
+    let dom_straddle = reader
+        .resolve_and_load_chain_by_selector("P12345/25-120")
+        .unwrap();
+    assert_eq!(dom_straddle.span.start_1based(), 25);
+    assert_eq!(dom_straddle.residues.len(), 82);
+
+    let c2 = reader.resolve_and_load_chain_by_selector("P99887").unwrap();
+    assert_eq!(c2.span.start_1based(), 34);
+    assert_eq!(
+        soa_3d.chain_gap_runs(c2.chain_id.get() as usize),
+        &[PolymerGapRun {
+            atom_idx: 15,
+            missing_residues: 13,
+        }]
+    );
+    let recon2 = c2.ensemble.state0.reconstruct_full(&c2.residues).unwrap();
+    let gap_jump = pvault_3d::nerf::dist(recon2[14].c, recon2[15].n);
+    assert!(
+        (gap_jump - 18.0).abs() < 0.05,
+        "18 A missing-density gap must be preserved across merge_p3d_vaults, got {gap_jump:.3} A"
+    );
+}

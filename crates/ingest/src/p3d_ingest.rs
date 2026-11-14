@@ -1,11 +1,13 @@
 //! Streaming Tar/Directory/File 3D Structure Ingestion Pipeline (`pvault_ingest::p3d_ingest`).
 
-use crate::pdb_ingest::{CompressionWrapping, ParsedStructureChain, parse_structure_bytes};
+use crate::pdb_ingest::{
+    CompressionWrapping, ParsedStructureChain, SeqIdOrigin, parse_structure_bytes,
+};
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use flate2::{Decompress, FlushDecompress, Status};
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::compute_backbone_rmsd;
-use pvault_3d::state3di::extract_3di_sequence;
+use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
     CanonicalSpan0, DatasetProvenance, LicenseKind, OwnedInputArtifact, OwnedInputLineageTopology,
@@ -216,10 +218,19 @@ impl Default for P3dIngestOptions {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct SiftsChainProvenance {
+    first_modeled_polymer_seq: Option<i32>,
+    seq_origin: SeqIdOrigin,
+    has_explicit_db_align: bool,
+}
+
 #[derive(Clone, Debug)]
 struct SiftsChainUniprotEntry {
     uniprot_accession: Box<str>,
     span_start_1based: Option<NonZeroU16>,
+    res_beg: Option<i32>,
+    pdb_beg: Option<i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -300,11 +311,22 @@ impl SiftsCrossRefTable {
                 {
                     let sp_trimmed = sp_col.trim();
                     if !sp_trimmed.is_empty() && sp_trimmed != "?" && sp_trimmed != "." {
-                        // Standard 9-column SIFTS has SP_BEG at col index 7 (4th remaining after col 2);
-                        // 4-column simplified TSV has SP_BEG at col index 3 (1st remaining after col 2).
+                        // Standard 9-column SIFTS: col3 = RES_BEG, col5 = PDB_BEG, col7 = SP_BEG;
+                        // 4-column simplified TSV: col3 = SP_BEG (cols 4..8 absent).
                         let c3 = cols.next();
-                        let c7 = cols.nth(3);
-                        let sp_beg_raw = c7.or(c3).unwrap_or("");
+                        let _c4 = cols.next();
+                        let c5 = cols.next();
+                        let _c6 = cols.next();
+                        let c7 = cols.next();
+                        let (sp_beg_raw, res_beg, pdb_beg) = if let Some(sp7) = c7 {
+                            (
+                                sp7,
+                                c3.and_then(|s| s.trim().parse::<i32>().ok()),
+                                c5.and_then(|s| s.trim().parse::<i32>().ok()),
+                            )
+                        } else {
+                            (c3.unwrap_or(""), None, None)
+                        };
                         let sp_beg = sp_beg_raw
                             .trim()
                             .parse::<u16>()
@@ -315,17 +337,18 @@ impl SiftsCrossRefTable {
                             .and_modify(|existing| {
                                 if existing.uniprot_accession.as_ref() == sp_trimmed
                                     && let Some(new_beg) = sp_beg
+                                    && existing.span_start_1based.is_none_or(|prev| new_beg < prev)
                                 {
-                                    existing.span_start_1based = Some(
-                                        existing
-                                            .span_start_1based
-                                            .map_or(new_beg, |prev| prev.min(new_beg)),
-                                    );
+                                    existing.span_start_1based = Some(new_beg);
+                                    existing.res_beg = res_beg;
+                                    existing.pdb_beg = pdb_beg;
                                 }
                             })
                             .or_insert_with(|| SiftsChainUniprotEntry {
                                 uniprot_accession: sp_trimmed.into(),
                                 span_start_1based: sp_beg,
+                                res_beg,
+                                pdb_beg,
                             });
                     }
                 }
@@ -368,7 +391,11 @@ impl SiftsCrossRefTable {
     }
 
     #[inline]
-    fn enrich_prepared_chain(&self, chain: &mut PreparedP3dChain) {
+    fn enrich_prepared_chain(
+        &self,
+        chain: &mut PreparedP3dChain,
+        prov: Option<SiftsChainProvenance>,
+    ) {
         if self.is_empty() {
             return;
         }
@@ -383,12 +410,29 @@ impl SiftsCrossRefTable {
             {
                 chain.secondary_accession = Some(unp.uniprot_accession.to_string());
             }
-            if chain.span.start().get() == 0
-                && let Some(sp_beg) = unp.span_start_1based
-                && let Some(updated_span) =
-                    CanonicalSpan0::from_raw(sp_beg.get().saturating_sub(1), chain.span.len_u16())
-            {
-                chain.span = updated_span;
+            let allow_span_override = prov.map_or_else(
+                || chain.span.start().get() == 0,
+                |p| !p.has_explicit_db_align,
+            );
+            if allow_span_override && let Some(sp_beg) = unp.span_start_1based {
+                let delta_lead = prov
+                    .and_then(|p| {
+                        let first_mod = p.first_modeled_polymer_seq?;
+                        let sifts_beg = match p.seq_origin {
+                            SeqIdOrigin::LabelPolySeq => unp.res_beg,
+                            SeqIdOrigin::AuthorResSeq => unp.pdb_beg.or(unp.res_beg),
+                        }?;
+                        (first_mod >= sifts_beg)
+                            .then(|| u16::try_from(first_mod - sifts_beg).ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let sp_start_0based = sp_beg.get().saturating_sub(1).saturating_add(delta_lead);
+                if let Some(updated_span) =
+                    CanonicalSpan0::from_raw(sp_start_0based, chain.span.len_u16())
+                {
+                    chain.span = updated_span;
+                }
             }
         }
         if let Some(tax) = self.taxonomy_by_chain.get(&key) {
@@ -428,7 +472,7 @@ struct RawArchiveEntry {
 }
 
 struct DecodedBatchItem {
-    chains: Vec<PreparedP3dChain>,
+    chains: Vec<(PreparedP3dChain, SiftsChainProvenance)>,
     sampled_rmsd_sum: f64,
     sampled_rmsd_max: f32,
     sampled_rmsd_count: u64,
@@ -568,17 +612,20 @@ fn decode_structure_entry(
         if let Some(src) = source_override {
             parsed.source = src;
         }
-        if let Some(chain_input) = convert_parsed_chain_to_p3d_input(
+        if let Some((chain_input, sifts_prov)) = convert_parsed_chain_to_p3d_input(
             parsed,
             measure_rmsd,
             &mut sampled_rmsd_sum,
             &mut sampled_rmsd_max,
             &mut sampled_rmsd_count,
         )? {
-            out_chains.push(StructureVaultWriter::prepare_chain_input_with_license(
-                chain_input,
-                license_override,
-            )?);
+            out_chains.push((
+                StructureVaultWriter::prepare_chain_input_with_license(
+                    chain_input,
+                    license_override,
+                )?,
+                sifts_prov,
+            ));
         }
     }
 
@@ -603,11 +650,16 @@ fn convert_parsed_chain_to_p3d_input(
     sampled_rmsd_sum: &mut f64,
     sampled_rmsd_max: &mut f32,
     sampled_rmsd_count: &mut u64,
-) -> anyhow::Result<Option<P3dChainInput>> {
+) -> anyhow::Result<Option<(P3dChainInput, SiftsChainProvenance)>> {
     let num_models = parsed.models.len();
     let mut models_iter = parsed.models.into_iter();
     let Some(model0) = models_iter.next() else {
         return Ok(None);
+    };
+    let sifts_prov = SiftsChainProvenance {
+        first_modeled_polymer_seq: model0.first_modeled_polymer_seq,
+        seq_origin: model0.seq_origin,
+        has_explicit_db_align: model0.has_explicit_db_align,
     };
     let Ok(len_u16) = u16::try_from(model0.residues.len()) else {
         return Ok(None);
@@ -628,13 +680,16 @@ fn convert_parsed_chain_to_p3d_input(
         *sampled_rmsd_count += 1;
     }
 
-    let states_3di = extract_3di_sequence(&model0.atoms);
+    let states_3di = extract_3di_sequence_with_gaps(&model0.atoms, &model0.gap_runs);
     let mut variants = Vec::with_capacity(num_models.saturating_sub(1));
     for (v_idx, var_model) in models_iter.enumerate() {
         if var_model.residues.len() != model0.residues.len() {
             continue;
         }
-        let (var_frame, q_var) = var_model.to_anchored_torsion_frame_for_source(parsed.source)?;
+        let q_var = var_model.quantize_quality(parsed.source);
+        let var_frame = var_model
+            .to_anchored_torsion_frame_with_reference_anchors(&state0_frame.anchor_residues)?
+            .with_quality_q(q_var.quality_q.clone())?;
         let delta = ConformationDelta::extract(&state0_frame, &var_frame, 0)?;
         let cond_id = u16::try_from(v_idx + 1).unwrap_or(u16::MAX);
         variants.push(P3dVariantInput {
@@ -645,23 +700,26 @@ fn convert_parsed_chain_to_p3d_input(
         });
     }
 
-    Ok(Some(P3dChainInput {
-        accession: parsed.primary_accession,
-        secondary_accession: parsed.secondary_entry_code,
-        description: parsed.description,
-        tax_id: parsed.tax_id,
-        residues: model0.residues,
-        span,
-        resolution: parsed.resolution,
-        source: parsed.source,
-        col0_quality_q: q0.col0_mean_q,
-        col1_worst_quality_q: q0.col1_worst_q,
-        states_3di,
-        state0_frame,
-        variants,
-        bound_cofactors: parsed.bound_cofactors,
-        cofactor_contact_positions: parsed.cofactor_contact_positions,
-    }))
+    Ok(Some((
+        P3dChainInput {
+            accession: parsed.primary_accession,
+            secondary_accession: parsed.secondary_entry_code,
+            description: parsed.description,
+            tax_id: parsed.tax_id,
+            residues: model0.residues,
+            span,
+            resolution: parsed.resolution,
+            source: parsed.source,
+            col0_quality_q: q0.col0_mean_q,
+            col1_worst_quality_q: q0.col1_worst_q,
+            states_3di,
+            state0_frame,
+            variants,
+            bound_cofactors: parsed.bound_cofactors,
+            cofactor_contact_positions: parsed.cofactor_contact_positions,
+        },
+        sifts_prov,
+    )))
 }
 
 fn process_entry_batch(
@@ -701,8 +759,9 @@ fn process_entry_batch(
                     acc.sampled_rmsd_max = item.sampled_rmsd_max;
                 }
                 acc.sampled_rmsd_count += item.sampled_rmsd_count;
-                for mut chain in item.chains {
-                    acc.sifts.enrich_prepared_chain(&mut chain);
+                for (mut chain, sifts_prov) in item.chains {
+                    acc.sifts
+                        .enrich_prepared_chain(&mut chain, Some(sifts_prov));
                     acc.total_residues += u64::from(chain.span.len_u16());
                     acc.num_conformations += chain.num_conformations;
                     writer.add_prepared_chain(chain)?;
@@ -1477,6 +1536,7 @@ fn append_vault_chains_to_writer(
                     cofactor_contact_positions: soa
                         .chain_cofactor_contact_positions(c_idx)
                         .to_vec(),
+                    gap_runs: soa.chain_gap_runs(c_idx).to_vec(),
                 },
                 state0: pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(
                     pre_encoded_confs,
@@ -1486,7 +1546,7 @@ fn append_vault_chains_to_writer(
         } else {
             prepare_multi_conf_merged_chain(reader, cid, entry, conf_count, confs, source, license)?
         };
-        sink.sifts.enrich_prepared_chain(&mut prepared);
+        sink.sifts.enrich_prepared_chain(&mut prepared, None);
         *sink.total_residues += u64::from(prepared.span.len_u16());
         *sink.num_conformations += prepared.num_conformations;
         sink.writer.add_prepared_chain(prepared)?;
@@ -1754,15 +1814,15 @@ ATOM 27 C C . VAL C 3 ? 37.212 8.818 -3.922 20.00 1
             decode_structure_entry(&entry, false, Some(StructureSource::WwPdb), None, None)
                 .unwrap();
         assert_eq!(decoded.chains.len(), 2);
-        assert_eq!(decoded.chains[0].accession, "1TST_A");
-        assert_eq!(decoded.chains[1].accession, "1TST_C");
+        assert_eq!(decoded.chains[0].0.common.accession, "1TST_A");
+        assert_eq!(decoded.chains[1].0.common.accession, "1TST_C");
 
         // With explicit chain_filter = Some('B'): chain B is explicitly selected
         let decoded_b =
             decode_structure_entry(&entry, false, Some(StructureSource::WwPdb), None, Some('B'))
                 .unwrap();
         assert_eq!(decoded_b.chains.len(), 1);
-        assert_eq!(decoded_b.chains[0].accession, "1TST_B");
+        assert_eq!(decoded_b.chains[0].0.common.accession, "1TST_B");
     }
 
     #[test]
@@ -2317,7 +2377,7 @@ ATOM 9 C C . SER A 3 ? 17.212 8.818 -3.922 38.00 1\n"
 
         let angles = vec![(-1.0f32, -0.8f32, core::f32::consts::PI); residues.len()];
         let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
-        let states_3di = extract_3di_sequence(&atoms);
+        let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
         let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
         let span = CanonicalSpan0::from_raw(0, 40).unwrap();
         let p3d_path = dir.path().join("train_mini.p3d");

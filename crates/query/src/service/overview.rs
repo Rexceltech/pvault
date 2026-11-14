@@ -110,7 +110,7 @@ impl<S: VaultStorage> VaultService<S> {
         }))
     }
 
-    /// Synchronously validates and `mmap`-loads a prebuilt `<vault>.p3djoin` (`P3D_JOIN_VERSION == 6`)
+    /// Synchronously validates and `mmap`-loads a prebuilt `<vault>.p3djoin` (`P3D_JOIN_VERSION == 7`)
     /// sidecar without ever rebuilding at runtime (`INV-P3DJOIN-SERVER-FAILFAST-3`).
     /// No-op (`Ok(())`) when `!self.requires_p3d_join_sidecar()`.
     pub fn load_prebuilt_p3d_join_sidecar(&self) -> anyhow::Result<()> {
@@ -160,7 +160,7 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(())
     }
 
-    /// Offline helper that builds a fresh `P3dJoinIndex` (`P3D_JOIN_VERSION == 6`), writes `<vault>.p3djoin`
+    /// Offline helper that builds a fresh `P3dJoinIndex` (`P3D_JOIN_VERSION == 7`), writes `<vault>.p3djoin`
     /// atomically via `.tmp.<pid>.<nonce>` + `rename`, verifies `mmap` reload, and returns telemetry stats.
     /// Returns `Ok(None)` when `!self.requires_p3d_join_sidecar()` (`ColabFoldEnvDb` or co-indexed `.p3d.p1d`).
     pub fn rebuild_and_save_p3d_join_sidecar(
@@ -632,6 +632,7 @@ impl<S: VaultStorage> VaultService<S> {
                             is_exp,
                             &resolved_3d.ensemble.state0.quality_q,
                         ),
+                        polymer_gap_runs: &resolved_3d.ensemble.state0.gap_runs,
                         ..pvault_3d::HseSapInput::new(&atoms0)
                     },
                 );

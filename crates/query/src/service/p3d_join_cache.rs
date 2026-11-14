@@ -25,8 +25,8 @@ use std::sync::{Arc, OnceLock};
 /// Magic bytes for the persistent bidirectional `.p3djoin` sidecar header (`"P3DJOIN2"`, `INV-P3DJOIN-BIDIRECTIONAL`).
 pub const P3D_JOIN_MAGIC: [u8; 8] = *b"P3DJOIN2";
 
-/// Format version for bidirectional `.p3djoin` sidecars (`6`, `INV-P3D-SUBCHAIN-SPAN-START-1` & `INV-P1-EQUIV-PARTIAL-CHAIN-2`).
-pub const P3D_JOIN_VERSION: u32 = 6;
+/// Format version for bidirectional `.p3djoin` sidecars (`7`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`, `INV-P3D-SUBCHAIN-SPAN-START-1` & `INV-P1-EQUIV-PARTIAL-CHAIN-2`).
+pub const P3D_JOIN_VERSION: u32 = 7;
 
 /// Controls how [`super::VaultService`] initializes its `.p3djoin` cross-vault join index (`INV-P3DJOIN-SERVER-FAILFAST-3`).
 #[repr(u8)]

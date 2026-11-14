@@ -264,12 +264,15 @@ proptest! {
         prop_assert_eq!(hot1.len(), hot2.len());
         prop_assert!((sum1.mean_coord_8a - sum2.mean_coord_8a).abs() <= 1.0);
         prop_assert!((sum1.mean_hse_up - sum2.mean_hse_up).abs() <= 1.0);
-        let any_boundary_crossed = hot1.iter().zip(hot2.iter()).any(|(a, b)| {
-            a.coord_8a != b.coord_8a
-                || a.coord_10a != b.coord_10a
-                || a.hse_up != b.hse_up
-                || a.hse_down != b.hse_down
-        });
+        let any_boundary_crossed = sum1.metal_coordinated_cysteines_count
+            != sum2.metal_coordinated_cysteines_count
+            || sum1.disulfide_pairs.len() != sum2.disulfide_pairs.len()
+            || hot1.iter().zip(hot2.iter()).any(|(a, b)| {
+                a.coord_8a != b.coord_8a
+                    || a.coord_10a != b.coord_10a
+                    || a.hse_up != b.hse_up
+                    || a.hse_down != b.hse_down
+            });
         let sap_tol = if any_boundary_crossed { 1.5 } else { 0.05 };
         for (i, (h1, h2)) in hot1.iter().zip(hot2.iter()).enumerate() {
             prop_assert!(

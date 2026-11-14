@@ -178,7 +178,7 @@ impl<'a> RibbonStyleContext<'a> {
             violated_atoms: spec.violated_atoms,
             valid_target: spec
                 .target_aligned_ascii
-                .filter(|t| t.len() == spec.seq.len()),
+                .filter(|t| !t.is_empty() && t.len() <= spec.seq.len()),
             states_3di,
             spatial_report,
             plddt_per_res: spec.plddt_per_res,

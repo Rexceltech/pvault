@@ -12,12 +12,14 @@
 //!   features + 8 exact chiral `sin/cos(phi, psi)` backbone torsion components for `i` and `j`) and
 //!   quantizes through a 4D VQ-VAE encoder (`18 -> 16 -> 16 -> 4 -> 20 centroids`).
 
-use crate::nerf::{BackboneResidueAtoms, cross, dot, normalize, sub};
+use crate::nerf::{
+    BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, cross, dist_sq, dot, normalize, sub,
+};
 use crate::state3di_weights::{
     AlignedTransposedVqVaeWeights, DEFAULT_3DI_VQVAE_WEIGHTS, DEFAULT_3DI_VQVAE_WEIGHTS_TRANSPOSED,
     NUM_3DI_FEATURES, VQVAE_LATENT_DIM, VQVAE_NUM_CENTROIDS, VqVaeEncoderWeights,
 };
-use pvault_core::types::State3Di;
+use pvault_core::types::{PolymerGapRun, State3Di, has_gap_run_at_slice, polymer_sep_slice};
 
 /// Maximum squared virtual-center contact distance (`15.0 Å * 15.0 Å = 225.0 Å²`).
 /// Residues with no non-sequential virtual interaction partner within `15.0 Å` (e.g., isolated
@@ -274,72 +276,143 @@ pub fn encode_descriptor_with_weights(
     }
 }
 
-#[inline]
-fn build_residue_descriptor(
-    i: usize,
-    j: usize,
-    n: usize,
-    atoms: &[BackboneResidueAtoms],
-    ca_steps: &[[f32; 3]],
-    sincos_torsions: &[[f32; 4]],
-) -> Chiral3DiDescriptor {
-    let u1 = ca_steps[i];
-    let u2 = ca_steps[i + 1];
-    let u3 = ca_steps[j.max(1)];
-    let u4 = ca_steps[(j + 1).min(n - 1)];
+struct Chain3DiKinematics<'a> {
+    atoms: &'a [BackboneResidueAtoms],
+    gap_runs: &'a [PolymerGapRun],
+    ca_steps: Vec<[f32; 3]>,
+    sincos_torsions: Vec<[f32; 4]>,
+    seg_bounds: Option<Vec<(usize, usize)>>,
+}
 
-    let ca_ij = sub(atoms[j].ca, atoms[i].ca);
-    let ca_dist_sq = dot(ca_ij, ca_ij);
-    let ca_dist = ca_dist_sq.sqrt();
-    let u5 = if ca_dist > 1e-6 {
-        let inv = 1.0 / ca_dist;
-        [ca_ij[0] * inv, ca_ij[1] * inv, ca_ij[2] * inv]
-    } else {
-        [0.0, 0.0, 0.0]
-    };
+#[derive(Copy, Clone)]
+struct SegmentUnitVectors {
+    u1: [f32; 3],
+    u2: [f32; 3],
+    u3: [f32; 3],
+    u4: [f32; 3],
+}
 
-    let cos_12 = dot(u1, u2).clamp(-1.0, 1.0);
-    let cos_34 = dot(u3, u4).clamp(-1.0, 1.0);
-    let cos_15 = dot(u1, u5).clamp(-1.0, 1.0);
-    let cos_35 = dot(u3, u5).clamp(-1.0, 1.0);
-    let cos_14 = dot(u1, u4).clamp(-1.0, 1.0);
-    let cos_23 = dot(u2, u3).clamp(-1.0, 1.0);
-    let cos_13 = dot(u1, u3).clamp(-1.0, 1.0);
+impl Chain3DiKinematics<'_> {
+    #[inline]
+    fn is_interior_residue(&self, i: usize) -> bool {
+        let n = self.atoms.len();
+        if let Some(bounds) = &self.seg_bounds {
+            let (s, e) = bounds[i];
+            e - s >= 3 && i > s && i + 1 < e
+        } else {
+            i > 0 && i + 1 < n
+        }
+    }
 
-    let seq_sep = i.abs_diff(j);
-    let seq_sign = if j >= i { 1.0f32 } else { -1.0f32 };
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "protein chain length seq_sep <= 65535 fits in f32 mantissa"
-    )]
-    let (clamped_sep, log_sep) = (
-        seq_sign * (seq_sep.min(4) as f32),
-        seq_sign * ((seq_sep as f32) + 1.0).ln(),
-    );
+    #[inline]
+    fn finish_descriptor(
+        &self,
+        i: usize,
+        j: usize,
+        uv: SegmentUnitVectors,
+        seq_sep: usize,
+    ) -> Chiral3DiDescriptor {
+        let ca_ij = sub(self.atoms[j].ca, self.atoms[i].ca);
+        let ca_dist = dot(ca_ij, ca_ij).sqrt();
+        let u5 = if ca_dist > 1e-6 {
+            let inv = 1.0 / ca_dist;
+            [ca_ij[0] * inv, ca_ij[1] * inv, ca_ij[2] * inv]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
 
-    let ti = sincos_torsions[i];
-    let tj = sincos_torsions[j];
+        let cos_12 = dot(uv.u1, uv.u2).clamp(-1.0, 1.0);
+        let cos_34 = dot(uv.u3, uv.u4).clamp(-1.0, 1.0);
+        let cos_15 = dot(uv.u1, u5).clamp(-1.0, 1.0);
+        let cos_35 = dot(uv.u3, u5).clamp(-1.0, 1.0);
+        let cos_14 = dot(uv.u1, uv.u4).clamp(-1.0, 1.0);
+        let cos_23 = dot(uv.u2, uv.u3).clamp(-1.0, 1.0);
+        let cos_13 = dot(uv.u1, uv.u3).clamp(-1.0, 1.0);
 
-    Chiral3DiDescriptor([
-        cos_12,
-        cos_34,
-        cos_15,
-        cos_35,
-        cos_14,
-        cos_23,
-        cos_13,
-        ca_dist,
-        clamped_sep,
-        log_sep,
-        ti[0],
-        ti[1],
-        ti[2],
-        ti[3],
-        tj[0],
-        tj[1],
-        tj[2],
-        tj[3],
-    ])
+        let seq_sign = if j >= i { 1.0f32 } else { -1.0f32 };
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "protein chain length seq_sep <= 65535 fits in f32 mantissa"
+        )]
+        let (clamped_sep, log_sep) = (
+            seq_sign * (seq_sep.min(4) as f32),
+            seq_sign * ((seq_sep as f32) + 1.0).ln(),
+        );
+
+        let ti = self.sincos_torsions[i];
+        let tj = self.sincos_torsions[j];
+
+        Chiral3DiDescriptor([
+            cos_12,
+            cos_34,
+            cos_15,
+            cos_35,
+            cos_14,
+            cos_23,
+            cos_13,
+            ca_dist,
+            clamped_sep,
+            log_sep,
+            ti[0],
+            ti[1],
+            ti[2],
+            ti[3],
+            tj[0],
+            tj[1],
+            tj[2],
+            tj[3],
+        ])
+    }
+
+    #[inline]
+    fn build_descriptor_contiguous(&self, i: usize, j: usize) -> Chiral3DiDescriptor {
+        let n = self.atoms.len();
+        self.finish_descriptor(
+            i,
+            j,
+            SegmentUnitVectors {
+                u1: self.ca_steps[i],
+                u2: self.ca_steps[i + 1],
+                u3: self.ca_steps[j.max(1)],
+                u4: self.ca_steps[(j + 1).min(n - 1)],
+            },
+            i.abs_diff(j),
+        )
+    }
+
+    #[inline]
+    fn build_descriptor(&self, i: usize, j: usize) -> Chiral3DiDescriptor {
+        let n = self.atoms.len();
+        let u1 = self.ca_steps[i];
+        let u2 = self.ca_steps[i + 1];
+        let (u3, u4) = if let Some(bounds) = &self.seg_bounds {
+            let (sj, ej) = bounds[j];
+            if ej - sj < 2 {
+                let d_nc = sub(self.atoms[j].c, self.atoms[j].n);
+                let nc_sq = dot(d_nc, d_nc);
+                let u_intra = if nc_sq > 1e-12 {
+                    let inv = 1.0 / nc_sq.sqrt();
+                    [d_nc[0] * inv, d_nc[1] * inv, d_nc[2] * inv]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                (u_intra, u_intra)
+            } else {
+                (
+                    self.ca_steps[j.max(sj + 1)],
+                    self.ca_steps[(j + 1).min(ej - 1)],
+                )
+            }
+        } else {
+            (self.ca_steps[j.max(1)], self.ca_steps[(j + 1).min(n - 1)])
+        };
+        let seq_sep = if self.gap_runs.is_empty() {
+            i.abs_diff(j)
+        } else {
+            polymer_sep_slice(self.gap_runs, i.min(j), i.max(j))
+        };
+        self.finish_descriptor(i, j, SegmentUnitVectors { u1, u2, u3, u4 }, seq_sep)
+    }
 }
 
 pub(crate) const CA_BLOCK_LEN: usize = 16;
@@ -637,12 +710,87 @@ impl PartnerSearchScratch {
     }
 }
 
-fn precompute_chain_kinematics(
+#[inline]
+fn compute_segment_torsions(
     atoms: &[BackboneResidueAtoms],
-) -> (Vec<NearestVirtualPartner>, Vec<[f32; 3]>, Vec<[f32; 4]>) {
-    let n = atoms.len();
-    let vc = VirtualCenters::from_atoms(atoms);
-    let blocks = VcBlockAabb::build_blocks(&vc, n);
+    seg_start: usize,
+    seg_end: usize,
+    sincos_torsions: &mut [[f32; 4]],
+) {
+    if seg_end - seg_start < 2 {
+        sincos_torsions[seg_start] = [0.0, 1.0, 0.0, 1.0];
+        return;
+    }
+    let b_n_ca_0 = sub(atoms[seg_start].ca, atoms[seg_start].n);
+    let b_ca_c_0 = sub(atoms[seg_start].c, atoms[seg_start].ca);
+    let b_c_next_n_0 = sub(atoms[seg_start + 1].n, atoms[seg_start].c);
+    let n_n_ca_c_0 = cross(b_n_ca_0, b_ca_c_0);
+    let n_ca_c_next_0 = cross(b_ca_c_0, b_c_next_n_0);
+    let len_ca_c_0 = dot(b_ca_c_0, b_ca_c_0).sqrt().max(1e-12);
+    let (sin_psi_0, cos_psi_0) =
+        sincos_dihedral_from_normals(b_n_ca_0, b_ca_c_0, len_ca_c_0, n_n_ca_c_0, n_ca_c_next_0);
+    sincos_torsions[seg_start] = [0.0, 1.0, sin_psi_0, cos_psi_0];
+
+    let last = seg_end - 1;
+    let b_c_prev_n = sub(atoms[last].n, atoms[last - 1].c);
+    let b_n_ca = sub(atoms[last].ca, atoms[last].n);
+    let b_ca_c = sub(atoms[last].c, atoms[last].ca);
+    let n_prev_n_ca = cross(b_c_prev_n, b_n_ca);
+    let n_n_ca_c = cross(b_n_ca, b_ca_c);
+    let len_n_ca = dot(b_n_ca, b_n_ca).sqrt().max(1e-12);
+    let (sin_phi_last, cos_phi_last) =
+        sincos_dihedral_from_normals(b_c_prev_n, b_n_ca, len_n_ca, n_prev_n_ca, n_n_ca_c);
+    sincos_torsions[last] = [sin_phi_last, cos_phi_last, 0.0, 1.0];
+
+    for r in (seg_start + 1)..last {
+        sincos_torsions[r] =
+            compute_residue_phi_psi_sincos(atoms[r - 1].c, &atoms[r], atoms[r + 1].n);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_gap_run_sequential_partners(
+    vc: &VirtualCenters,
+    n: usize,
+    gap_runs: &[PolymerGapRun],
+    scratch: &mut PartnerSearchScratch,
+) {
+    for g in gap_runs {
+        let r = usize::from(g.atom_idx);
+        if g.missing_residues >= 1 && r >= 1 && r < n {
+            let i = r - 1;
+            let d2 = vc.dist_sq(i, r);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "protein chain length n fits well within u32"
+            )]
+            let (i_u32, r_u32) = (i as u32, r as u32);
+            if d2 < scratch.best_dist_sq[i]
+                || (d2.to_bits() == scratch.best_dist_sq[i].to_bits()
+                    && r_u32 < scratch.best_partner_idx[i])
+            {
+                scratch.best_dist_sq[i] = d2;
+                scratch.best_partner_idx[i] = r_u32;
+            }
+            if d2 < scratch.best_dist_sq[r]
+                || (d2.to_bits() == scratch.best_dist_sq[r].to_bits()
+                    && i_u32 < scratch.best_partner_idx[r])
+            {
+                scratch.best_dist_sq[r] = d2;
+                scratch.best_partner_idx[r] = i_u32;
+            }
+        }
+    }
+}
+
+#[inline]
+fn find_nearest_virtual_partners(
+    vc: &VirtualCenters,
+    n: usize,
+    gap_runs: &[PolymerGapRun],
+) -> Vec<NearestVirtualPartner> {
+    let blocks = VcBlockAabb::build_blocks(vc, n);
     let mut scratch = PartnerSearchScratch::new(n);
 
     for i in 0..n.saturating_sub(2) {
@@ -656,7 +804,7 @@ fn precompute_chain_kinematics(
         let near_end = ((b_i + 1) * VC_BLOCK_LEN).max(i + 4).min(n);
         let first_far_block = (b_i + 1).min(blocks.len());
 
-        scratch.eval_span(&vc, i, (i + 2)..near_end, &mut best_d2_i, &mut best_idx_i);
+        scratch.eval_span(vc, i, (i + 2)..near_end, &mut best_d2_i, &mut best_idx_i);
 
         for (b_j, blk) in blocks.iter().enumerate().skip(first_far_block) {
             let threshold = best_d2_i.max(blk.max_ub_d2);
@@ -666,7 +814,7 @@ fn precompute_chain_kinematics(
             let block_start = (b_j * VC_BLOCK_LEN).max(near_end);
             let block_end = ((b_j + 1) * VC_BLOCK_LEN).min(n);
             scratch.eval_span(
-                &vc,
+                vc,
                 i,
                 block_start..block_end,
                 &mut best_d2_i,
@@ -678,71 +826,193 @@ fn precompute_chain_kinematics(
         scratch.best_partner_idx[i] = best_idx_i;
     }
 
-    let nearest_partners = scratch.into_partners();
+    if !gap_runs.is_empty() {
+        apply_gap_run_sequential_partners(vc, n, gap_runs, &mut scratch);
+    }
+
+    scratch.into_partners()
+}
+
+#[cold]
+#[inline(never)]
+fn build_gapped_segment_bounds_and_torsions(
+    atoms: &[BackboneResidueAtoms],
+    gap_runs: &[PolymerGapRun],
+    sincos_torsions: &mut [[f32; 4]],
+) -> Vec<(usize, usize)> {
+    let n = atoms.len();
+    let mut bounds = vec![(0usize, n); n];
+    let mut seg_start = 0usize;
+    for r in 1..=n {
+        let is_break = r == n
+            || has_gap_run_at_slice(gap_runs, r)
+            || dist_sq(atoms[r - 1].ca, atoms[r].ca) > 25.0
+            || dist_sq(atoms[r - 1].c, atoms[r].n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
+        if is_break {
+            bounds[seg_start..r].fill((seg_start, r));
+            compute_segment_torsions(atoms, seg_start, r, sincos_torsions);
+            seg_start = r;
+        }
+    }
+    bounds
+}
+
+#[inline]
+fn precompute_chain_kinematics_with_gaps<'a>(
+    atoms: &'a [BackboneResidueAtoms],
+    gap_runs: &'a [PolymerGapRun],
+) -> (Vec<NearestVirtualPartner>, Chain3DiKinematics<'a>) {
+    let n = atoms.len();
+    let vc = VirtualCenters::from_atoms(atoms);
+    let nearest_partners = find_nearest_virtual_partners(&vc, n, gap_runs);
 
     let mut ca_steps = vec![[0.0f32; 3]; n];
+    let mut has_breaks = !gap_runs.is_empty();
     for r in 1..n {
-        ca_steps[r] = normalize(sub(atoms[r].ca, atoms[r - 1].ca));
+        let prev = &atoms[r - 1];
+        let curr = &atoms[r];
+        let d_ca = sub(curr.ca, prev.ca);
+        let ca_sq = dot(d_ca, d_ca);
+        if ca_sq > 1e-16 {
+            let inv = 1.0 / ca_sq.sqrt();
+            ca_steps[r] = [d_ca[0] * inv, d_ca[1] * inv, d_ca[2] * inv];
+        }
+        let dc_n = sub(curr.n, prev.c);
+        if ca_sq > 25.0 || dot(dc_n, dc_n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX {
+            has_breaks = true;
+        }
     }
 
     let mut sincos_torsions = vec![[0.0f32, 1.0, 0.0, 1.0]; n];
-    {
-        let b_n_ca_0 = sub(atoms[0].ca, atoms[0].n);
-        let b_ca_c_0 = sub(atoms[0].c, atoms[0].ca);
-        let b_c_next_n_0 = sub(atoms[1].n, atoms[0].c);
-        let n_n_ca_c_0 = cross(b_n_ca_0, b_ca_c_0);
-        let n_ca_c_next_0 = cross(b_ca_c_0, b_c_next_n_0);
-        let len_ca_c_0 = dot(b_ca_c_0, b_ca_c_0).sqrt().max(1e-12);
-        let (sin_psi_0, cos_psi_0) =
-            sincos_dihedral_from_normals(b_n_ca_0, b_ca_c_0, len_ca_c_0, n_n_ca_c_0, n_ca_c_next_0);
-        sincos_torsions[0] = [0.0, 1.0, sin_psi_0, cos_psi_0];
+    let seg_bounds = if has_breaks {
+        Some(build_gapped_segment_bounds_and_torsions(
+            atoms,
+            gap_runs,
+            &mut sincos_torsions,
+        ))
+    } else {
+        compute_segment_torsions(atoms, 0, n, &mut sincos_torsions);
+        None
+    };
 
-        let last = n - 1;
-        let b_c_prev_n = sub(atoms[last].n, atoms[last - 1].c);
-        let b_n_ca = sub(atoms[last].ca, atoms[last].n);
-        let b_ca_c = sub(atoms[last].c, atoms[last].ca);
-        let n_prev_n_ca = cross(b_c_prev_n, b_n_ca);
-        let n_n_ca_c = cross(b_n_ca, b_ca_c);
-        let len_n_ca = dot(b_n_ca, b_n_ca).sqrt().max(1e-12);
-        let (sin_phi_last, cos_phi_last) =
-            sincos_dihedral_from_normals(b_c_prev_n, b_n_ca, len_n_ca, n_prev_n_ca, n_n_ca_c);
-        sincos_torsions[last] = [sin_phi_last, cos_phi_last, 0.0, 1.0];
-    }
-    for r in 1..(n - 1) {
-        sincos_torsions[r] =
-            compute_residue_phi_psi_sincos(atoms[r - 1].c, &atoms[r], atoms[r + 1].n);
-    }
+    (
+        nearest_partners,
+        Chain3DiKinematics {
+            atoms,
+            gap_runs,
+            ca_steps,
+            sincos_torsions,
+            seg_bounds,
+        },
+    )
+}
 
-    (nearest_partners, ca_steps, sincos_torsions)
+#[cfg(test)]
+fn precompute_chain_kinematics(
+    atoms: &[BackboneResidueAtoms],
+) -> (Vec<NearestVirtualPartner>, Vec<[f32; 3]>, Vec<[f32; 4]>) {
+    let (nearest_partners, kin) = precompute_chain_kinematics_with_gaps(atoms, &[]);
+    (nearest_partners, kin.ca_steps, kin.sincos_torsions)
+}
+
+#[cold]
+#[inline(never)]
+fn extract_gapped_3di_descriptors(
+    nearest_partners: &[NearestVirtualPartner],
+    kin: &Chain3DiKinematics<'_>,
+) -> Vec<Option<Chiral3DiDescriptor>> {
+    let mut out = Vec::with_capacity(nearest_partners.len());
+    for (i, partner) in nearest_partners.iter().enumerate() {
+        if !kin.is_interior_residue(i) {
+            out.push(None);
+            continue;
+        }
+        let desc = partner
+            .partner_index_within_cutoff()
+            .map(|j| kin.build_descriptor(i, j));
+        out.push(desc);
+    }
+    out
 }
 
 /// Extracts per-residue 18D [`Chiral3DiDescriptor`] vectors (`len == atoms.len()`), returning `None`
-/// for chain termini (`0` and `n - 1`) and isolated residues with no partner within `15.0 Å`.
+/// for chain termini (`0` and `n - 1`), internal chain-break endpoints, and isolated residues (`> 15.0 Å`).
+#[inline]
 #[must_use]
 pub fn extract_3di_descriptors(atoms: &[BackboneResidueAtoms]) -> Vec<Option<Chiral3DiDescriptor>> {
+    extract_3di_descriptors_with_gaps(atoms, &[])
+}
+
+/// Polymer-gap-aware variant of [`extract_3di_descriptors`] (`INV-POLYMER-SEP-AND-3DI-BREAK-BIJECTION-3`).
+#[must_use]
+pub fn extract_3di_descriptors_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    gap_runs: &[PolymerGapRun],
+) -> Vec<Option<Chiral3DiDescriptor>> {
     let n = atoms.len();
     if n < 3 {
         return vec![None; n];
     }
-    let (nearest_partners, ca_steps, sincos_torsions) = precompute_chain_kinematics(atoms);
+    let (nearest_partners, kin) = precompute_chain_kinematics_with_gaps(atoms, gap_runs);
+    if kin.seg_bounds.is_some() {
+        return extract_gapped_3di_descriptors(&nearest_partners, &kin);
+    }
     let mut out = Vec::with_capacity(n);
     out.push(None);
     for (i, partner) in nearest_partners.iter().enumerate().take(n - 1).skip(1) {
         let desc = partner
             .partner_index_within_cutoff()
-            .map(|j| build_residue_descriptor(i, j, n, atoms, &ca_steps, &sincos_torsions));
+            .map(|j| kin.build_descriptor_contiguous(i, j));
         out.push(desc);
     }
     out.push(None);
     out
 }
 
+#[cold]
+#[inline(never)]
+fn encode_gapped_3di_sequence(
+    nearest_partners: &[NearestVirtualPartner],
+    kin: &Chain3DiKinematics<'_>,
+    weights: &VqVaeEncoderWeights,
+    trans: &AlignedTransposedVqVaeWeights,
+) -> Vec<State3Di> {
+    let mut out = Vec::with_capacity(nearest_partners.len());
+    for (i, partner) in nearest_partners.iter().enumerate() {
+        if !kin.is_interior_residue(i) {
+            out.push(State3Di::Unknown);
+            continue;
+        }
+        let Some(j) = partner.partner_index_within_cutoff() else {
+            out.push(State3Di::Unknown);
+            continue;
+        };
+        let desc = kin.build_descriptor(i, j);
+        out.push(encode_descriptor_with_transposed_weights(
+            &desc, weights, trans,
+        ));
+    }
+    out
+}
+
 /// Extracts a 1-to-1 `Vec<State3Di>` structural alphabet string (`len == atoms.len()`)
 /// from a protein's `BackboneResidueAtoms` using explicit `VqVaeEncoderWeights`.
+#[inline]
 #[must_use]
 pub fn extract_3di_sequence_with_weights(
     atoms: &[BackboneResidueAtoms],
     weights: &VqVaeEncoderWeights,
+) -> Vec<State3Di> {
+    extract_3di_sequence_with_weights_and_gaps(atoms, weights, &[])
+}
+
+/// Polymer-gap-aware variant of [`extract_3di_sequence_with_weights`].
+#[inline]
+#[must_use]
+pub fn extract_3di_sequence_with_weights_and_gaps(
+    atoms: &[BackboneResidueAtoms],
+    weights: &VqVaeEncoderWeights,
+    gap_runs: &[PolymerGapRun],
 ) -> Vec<State3Di> {
     let n = atoms.len();
     if n < 3 {
@@ -755,7 +1025,10 @@ pub fn extract_3di_sequence_with_weights(
         owned_trans = AlignedTransposedVqVaeWeights::from_weights(weights);
         &owned_trans
     };
-    let (nearest_partners, ca_steps, sincos_torsions) = precompute_chain_kinematics(atoms);
+    let (nearest_partners, kin) = precompute_chain_kinematics_with_gaps(atoms, gap_runs);
+    if kin.seg_bounds.is_some() {
+        return encode_gapped_3di_sequence(&nearest_partners, &kin, weights, trans);
+    }
     let mut out = Vec::with_capacity(n);
     out.push(State3Di::Unknown);
     for (i, partner) in nearest_partners.iter().enumerate().take(n - 1).skip(1) {
@@ -763,7 +1036,7 @@ pub fn extract_3di_sequence_with_weights(
             out.push(State3Di::Unknown);
             continue;
         };
-        let desc = build_residue_descriptor(i, j, n, atoms, &ca_steps, &sincos_torsions);
+        let desc = kin.build_descriptor_contiguous(i, j);
         out.push(encode_descriptor_with_transposed_weights(
             &desc, weights, trans,
         ));
@@ -774,9 +1047,20 @@ pub fn extract_3di_sequence_with_weights(
 
 /// Extracts a 1-to-1 `Vec<State3Di>` structural alphabet string (`len == atoms.len()`)
 /// from a protein's `BackboneResidueAtoms` using the compiled `DEFAULT_3DI_VQVAE_WEIGHTS`.
+#[inline]
 #[must_use]
 pub fn extract_3di_sequence(atoms: &[BackboneResidueAtoms]) -> Vec<State3Di> {
-    extract_3di_sequence_with_weights(atoms, &DEFAULT_3DI_VQVAE_WEIGHTS)
+    extract_3di_sequence_with_weights_and_gaps(atoms, &DEFAULT_3DI_VQVAE_WEIGHTS, &[])
+}
+
+/// Polymer-gap-aware variant of [`extract_3di_sequence`].
+#[inline]
+#[must_use]
+pub fn extract_3di_sequence_with_gaps(
+    atoms: &[BackboneResidueAtoms],
+    gap_runs: &[PolymerGapRun],
+) -> Vec<State3Di> {
+    extract_3di_sequence_with_weights_and_gaps(atoms, &DEFAULT_3DI_VQVAE_WEIGHTS, gap_runs)
 }
 
 /// Extracts the legacy 3-feature hand-crafted grid (`2 curvature x 5 direction x 2 distance = 20 states`)
@@ -787,7 +1071,8 @@ pub fn extract_legacy_grid_3di_sequence(atoms: &[BackboneResidueAtoms]) -> Vec<S
     if n < 3 {
         return vec![State3Di::Unknown; n];
     }
-    let (nearest_partners, ca_steps, _sincos_torsions) = precompute_chain_kinematics(atoms);
+    let (nearest_partners, kin) = precompute_chain_kinematics_with_gaps(atoms, &[]);
+    let ca_steps = &kin.ca_steps;
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let idx_prev = if i > 0 { i - 1 } else { 1 };
@@ -964,5 +1249,81 @@ mod tests {
         // Degenerate zero-norm triad safely falls back to ca without NaN
         let degen_cb = calc_virtual_cb([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0]);
         assert_eq!(degen_cb, [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn test_two_domain_missing_loop_3di_bijection_and_1aa_island() {
+        use crate::nerf::synthesize_ideal_backbone;
+        use pvault_core::types::Residue;
+        use std::f32::consts::PI;
+
+        let seq_a = vec![Residue::A; 12];
+        let angles_a = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 12];
+        let dom_a = synthesize_ideal_backbone(&seq_a, &angles_a);
+
+        let seq_b = vec![Residue::V; 12];
+        let angles_b = vec![(-120.0 * PI / 180.0, 125.0 * PI / 180.0, PI); 12];
+        let mut dom_b = synthesize_ideal_backbone(&seq_b, &angles_b);
+        for at in &mut dom_b {
+            for pt in [&mut at.n, &mut at.ca, &mut at.c, &mut at.o, &mut at.cb] {
+                pt[0] += 80.0;
+                pt[1] += 80.0;
+            }
+        }
+
+        let standalone_a = extract_3di_sequence(&dom_a);
+        let standalone_b = extract_3di_sequence(&dom_b);
+        assert_eq!(standalone_a[0], State3Di::Unknown);
+        assert_eq!(standalone_a[11], State3Di::Unknown);
+        assert_eq!(standalone_b[0], State3Di::Unknown);
+        assert_eq!(standalone_b[11], State3Di::Unknown);
+
+        let mut combined = dom_a.clone();
+        combined.extend_from_slice(&dom_b);
+        let gaps = [PolymerGapRun {
+            atom_idx: 12,
+            missing_residues: 10,
+        }];
+        let s3di_combined = extract_3di_sequence_with_gaps(&combined, &gaps);
+        assert_eq!(s3di_combined[11], State3Di::Unknown);
+        assert_eq!(s3di_combined[12], State3Di::Unknown);
+        assert_eq!(&s3di_combined[..12], standalone_a.as_slice());
+        assert_eq!(&s3di_combined[12..], standalone_b.as_slice());
+
+        let desc_combined = extract_3di_descriptors_with_gaps(&combined, &gaps);
+        assert!(desc_combined[11].is_none());
+        assert!(desc_combined[12].is_none());
+
+        // Consecutive 1-residue islands must emit State3Di::Unknown without out-of-bounds panic
+        let mut island_chain = Vec::new();
+        island_chain.push(dom_a[0]);
+        let mut mid_island = dom_a[0];
+        for pt in [
+            &mut mid_island.n,
+            &mut mid_island.ca,
+            &mut mid_island.c,
+            &mut mid_island.o,
+            &mut mid_island.cb,
+        ] {
+            pt[0] += 12.0;
+        }
+        island_chain.push(mid_island);
+        island_chain.extend_from_slice(&dom_b[..4]);
+        let island_gaps = [
+            PolymerGapRun {
+                atom_idx: 1,
+                missing_residues: 3,
+            },
+            PolymerGapRun {
+                atom_idx: 2,
+                missing_residues: 5,
+            },
+        ];
+        let island_3di = extract_3di_sequence_with_gaps(&island_chain, &island_gaps);
+        assert_eq!(island_3di.len(), 6);
+        assert_eq!(island_3di[0], State3Di::Unknown);
+        assert_eq!(island_3di[1], State3Di::Unknown);
+        assert_eq!(island_3di[2], State3Di::Unknown);
+        assert_eq!(island_3di[5], State3Di::Unknown);
     }
 }

@@ -8,7 +8,8 @@ use super::VaultService;
 use super::p3d_join_cache::P3dJoinEntry;
 use core::num::{NonZeroU16, NonZeroU32};
 use pvault_core::types::{
-    P3dChainId, RawP3dChainEntry, Residue, SeqId, SoaStructure3dView, StructureSource,
+    P3dChainId, PolymerGapRun, RawP3dChainEntry, Residue, SeqId, SoaStructure3dView,
+    StructureSource,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::P3dCanonicalSpan;
@@ -80,7 +81,8 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(chain_span) = P3dCanonicalSpan::from_raw(probe.span_start, probe.span_len) else {
             return;
         };
-        let needs_verify = probe.span_start > 0 || probe.is_experimental;
+        let has_gaps = !probe.gap_runs.is_empty();
+        let needs_verify = probe.span_start > 0 || probe.is_experimental || has_gaps;
         cursor.scan_stem_matches(probe_prefix, probe.limit, |stem_entry| {
             let pvault_seq_id = stem_entry.seq_id;
             let Some(entry) = self.reader.seq_entry(pvault_seq_id) else {
@@ -94,26 +96,42 @@ impl<S: VaultStorage> VaultService<S> {
                 return;
             }
             if let Some((s1, e1)) = pa.domain_range_1based {
-                let Some(local_range) = chain_span.translate_1based_inclusive(s1, e1) else {
-                    return;
-                };
-                if local_range.len() != usize::from(entry.seq_len) {
-                    return;
+                if let Some(local_range) =
+                    chain_span.translate_1based_inclusive_with_gaps(probe.gap_runs, s1, e1)
+                {
+                    if local_range.len() != usize::from(entry.seq_len) {
+                        return;
+                    }
+                    let Ok(cand_local_s0) = u16::try_from(local_range.start) else {
+                        return;
+                    };
+                    out.push(Stage1JoinCandidate {
+                        pvault_seq_id: pvault_seq_id.get(),
+                        chain_id: probe.chain_id,
+                        cand_local_s0,
+                        expected_len: entry.seq_len,
+                        state: if needs_verify {
+                            Stage1AnchorState::NeedsResidueVerifyExplicitDomain
+                        } else {
+                            Stage1AnchorState::VerifiedAnchored
+                        },
+                    });
+                } else if has_gaps
+                    && let Some(sub_range) = chain_span.translate_1based_modeled_subspan_with_gaps(
+                        probe.gap_runs,
+                        s1,
+                        e1,
+                    )
+                    && !sub_range.is_empty()
+                {
+                    out.push(Stage1JoinCandidate {
+                        pvault_seq_id: pvault_seq_id.get(),
+                        chain_id: probe.chain_id,
+                        cand_local_s0: 0,
+                        expected_len: 0,
+                        state: Stage1AnchorState::UnanchoredSubfragment,
+                    });
                 }
-                let Ok(cand_local_s0) = u16::try_from(local_range.start) else {
-                    return;
-                };
-                out.push(Stage1JoinCandidate {
-                    pvault_seq_id: pvault_seq_id.get(),
-                    chain_id: probe.chain_id,
-                    cand_local_s0,
-                    expected_len: entry.seq_len,
-                    state: if needs_verify {
-                        Stage1AnchorState::NeedsResidueVerifyExplicitDomain
-                    } else {
-                        Stage1AnchorState::VerifiedAnchored
-                    },
-                });
             } else if entry.seq_len == probe.span_len {
                 out.push(Stage1JoinCandidate {
                     pvault_seq_id: pvault_seq_id.get(),
@@ -200,7 +218,8 @@ impl<S: VaultStorage> VaultService<S> {
                     let is_experimental = cfg
                         .soa_3d
                         .source(idx)
-                        .is_some_and(StructureSource::is_experimental);
+                        .is_some_and(StructureSource::is_experimental)
+                        || !cfg.soa_3d.chain_gap_runs(idx).is_empty();
                     if acc.starts_with("sp|") || acc.starts_with("tr|") {
                         saw_pipe_primary = true;
                         let pa = pvault_storage::p3d::AccessionDomainQuery::parse(acc);
@@ -253,7 +272,8 @@ impl<S: VaultStorage> VaultService<S> {
                 let is_experimental = cfg
                     .soa_3d
                     .source(idx)
-                    .is_some_and(StructureSource::is_experimental);
+                    .is_some_and(StructureSource::is_experimental)
+                    || !cfg.soa_3d.chain_gap_runs(idx).is_empty();
                 bucket_records.push(
                     chain_id,
                     cfg.chains[idx].span_start,
@@ -423,15 +443,18 @@ impl<S: VaultStorage> VaultService<S> {
             if let Some(chain_entry) = cfg.chains.get(idx)
                 && let Some(secc) = cursors.sec_cursor.as_mut()
             {
+                let gap_runs = cfg.soa_3d.chain_gap_runs(idx);
                 let is_experimental = cfg
                     .soa_3d
                     .source(idx)
-                    .is_some_and(StructureSource::is_experimental);
+                    .is_some_and(StructureSource::is_experimental)
+                    || !gap_runs.is_empty();
                 let join_probe = P3dChainJoinProbe {
                     target_acc: sec,
                     span_start: chain_entry.span_start,
                     span_len: chain_entry.span_len,
                     is_experimental,
+                    gap_runs,
                     chain_id,
                     limit: cfg.limit,
                 };
@@ -449,6 +472,7 @@ impl<S: VaultStorage> VaultService<S> {
             span_start: span.span_start,
             span_len: span.span_len.get(),
             is_experimental: span.is_experimental,
+            gap_runs: cfg.soa_3d.chain_gap_runs(span.chain_id.get() as usize),
             chain_id: span.chain_id,
             limit: cfg.limit,
         };
@@ -613,7 +637,10 @@ impl<S: VaultStorage> VaultService<S> {
         if pv_entry.seq_len > chain.span_len {
             return Some(P3dJoinEntry::unanchored(cand.pvault_seq_id, cand.chain_id));
         }
+        let gap_runs = ctx.soa_3d.chain_gap_runs(c_idx);
+        let has_polymer_gaps = gap_runs.iter().any(|g| g.missing_residues > 0);
         let needs_verify = chain.span_start > 0
+            || !gap_runs.is_empty()
             || ctx
                 .soa_3d
                 .source(c_idx)
@@ -659,7 +686,7 @@ impl<S: VaultStorage> VaultService<S> {
             && scratch.chain_residues.len() >= scratch.seq_residues.len()
         {
             if pv_entry.seq_len == chain.span_len {
-                if scratch.chain_residues == scratch.seq_residues {
+                if !has_polymer_gaps && scratch.chain_residues == scratch.seq_residues {
                     return Some(P3dJoinEntry::anchored(
                         cand.pvault_seq_id,
                         cand.chain_id,
@@ -670,7 +697,16 @@ impl<S: VaultStorage> VaultService<S> {
             } else if let Some(pos) = scratch
                 .chain_residues
                 .windows(scratch.seq_residues.len())
-                .position(|w| w == scratch.seq_residues.as_slice())
+                .enumerate()
+                .find_map(|(pos, w)| {
+                    (w == scratch.seq_residues.as_slice()
+                        && !gap_runs.iter().any(|g| {
+                            g.missing_residues > 0
+                                && (pos + 1..pos + scratch.seq_residues.len())
+                                    .contains(&usize::from(g.atom_idx))
+                        }))
+                    .then_some(pos)
+                })
                 && let Ok(start_0based) = u16::try_from(pos)
             {
                 return Some(P3dJoinEntry::anchored(
@@ -856,6 +892,7 @@ struct P3dChainJoinProbe<'a> {
     span_start: u16,
     span_len: u16,
     is_experimental: bool,
+    gap_runs: &'a [PolymerGapRun],
     chain_id: P3dChainId,
     limit: NonZeroU32,
 }

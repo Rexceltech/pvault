@@ -7,9 +7,11 @@ use super::{
 };
 use flate2::read::GzDecoder;
 use pvault_3d::nerf::{BackboneResidueAtoms, compute_kabsch_tm_score_normalized, dist_sq};
-use pvault_3d::state3di::extract_3di_descriptors;
+use pvault_3d::state3di::extract_3di_descriptors_with_gaps;
 use pvault_3d::state3di_weights::{DEFAULT_3DI_VQVAE_WEIGHTS, NUM_3DI_FEATURES};
-use pvault_core::types::{ByteExtent, P3dChainId, SoaStructure3dView, StructureSource};
+use pvault_core::types::{
+    ByteExtent, P3dChainId, PolymerGapRun, SoaStructure3dView, StructureSource,
+};
 use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::format::PinnedIndexView;
 use pvault_storage::metadata::SortedStemJoinCursor;
@@ -111,7 +113,12 @@ fn collect_stem_matches_for_chain(
             return;
         };
         let (dom_start0, dom_len) = if let Some((s1, e1)) = pa.domain_range_1based {
-            let Some(local_range) = chain_span.translate_1based_inclusive(s1, e1) else {
+            let gap_runs = p3d_view
+                .soa_3d()
+                .chain_gap_runs(query.p3d_cid.get() as usize);
+            let Some(local_range) =
+                chain_span.translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+            else {
                 return;
             };
             if local_range.len() != usize::from(seq_entry.seq_len) {
@@ -755,11 +762,12 @@ pub fn refine_3d_correspondence(
     }
 }
 
-/// Reconstructs the 3D domain slice `[dom_start0 .. dom_start0 + dom_len)` (`INV-3DI-TRAIN-MEM-6`).
+/// Reconstructs the 3D domain slice `[dom_start0 .. dom_start0 + dom_len)` (`INV-3DI-TRAIN-MEM-6`)
+/// alongside its rebased `PolymerGapRun` table.
 fn load_domain_atoms(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     dom: JoinedPfamDomainRef,
-) -> Option<Vec<BackboneResidueAtoms>> {
+) -> Option<(Vec<BackboneResidueAtoms>, Vec<PolymerGapRun>)> {
     let (frame, _, _) = p3d.load_state0_frame(dom.p3d_chain_id).ok()?;
     let full_residues = p3d.unpack_chain_residues(dom.p3d_chain_id).ok()?;
     let start = usize::from(dom.dom_start0);
@@ -767,7 +775,27 @@ fn load_domain_atoms(
     if start >= end || end > frame.len() || full_residues.len() != frame.len() {
         return None;
     }
-    frame.reconstruct_segment(&full_residues, start..end).ok()
+    let atoms = frame.reconstruct_segment(&full_residues, start..end).ok()?;
+    let rebased_gaps = if frame.gap_runs.is_empty() {
+        Vec::new()
+    } else {
+        frame
+            .gap_runs
+            .iter()
+            .filter_map(|g| {
+                let idx = usize::from(g.atom_idx);
+                if idx > start && idx < end {
+                    u16::try_from(idx - start).ok().map(|rel| PolymerGapRun {
+                        atom_idx: rel,
+                        missing_residues: g.missing_residues,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    Some((atoms, rebased_gaps))
 }
 
 /// Streams candidate domain pairs in bounded chunks (`DOMAIN_PAIR_CHUNK_SIZE = 2,048`) with sorted
@@ -809,11 +837,11 @@ pub fn extract_homologous_descriptor_corpus(
         let chunk_results: Vec<Vec<HomologousDescriptorPair>> = chunk
             .par_iter()
             .filter_map(|pair| {
-                let atoms_a = load_domain_atoms(p3d, pair.dom_a)?;
-                let atoms_b = load_domain_atoms(p3d, pair.dom_b)?;
+                let (atoms_a, gaps_a) = load_domain_atoms(p3d, pair.dom_a)?;
+                let (atoms_b, gaps_b) = load_domain_atoms(p3d, pair.dom_b)?;
                 let (_tm, aligned_uv) = refine_3d_correspondence(&atoms_a, &atoms_b)?;
-                let desc_a = extract_3di_descriptors(&atoms_a);
-                let desc_b = extract_3di_descriptors(&atoms_b);
+                let desc_a = extract_3di_descriptors_with_gaps(&atoms_a, &gaps_a);
+                let desc_b = extract_3di_descriptors_with_gaps(&atoms_b, &gaps_b);
                 let mut pairs_out = Vec::with_capacity(aligned_uv.len());
                 for (u, v) in aligned_uv {
                     if let (Some(Some(du)), Some(Some(dv))) =

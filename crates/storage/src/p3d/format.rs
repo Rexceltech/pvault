@@ -18,11 +18,12 @@ pub use pvault_core::types::RawP3dColumnStats;
 use pvault_core::types::{
     CanonicalSpan0, CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind,
     ModelAtomPos1, P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC,
-    ProvenanceView, RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, Residue,
-    STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView,
+    PolymerGapRun, ProvenanceView, RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor,
+    Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView,
     State3Di, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
     dequantize_experimental_bfactor_half, expected_legacy_soa_structure3d_byte_len,
     expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
+    translate_canonical_1based_exact, translate_canonical_1based_modeled_subspan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -129,8 +130,8 @@ pub struct Geometry3dReportDto {
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).
 pub const P3D_MAGIC: [u8; 8] = *b"PVAULT32";
 
-/// Current `.p3d` binary format version (`2`).
-pub const P3D_VERSION: u8 = 2;
+/// Current `.p3d` binary format version (`3`: multi-anchor `AnchoredTorsionFrame` v3 + `PV3DGAP1` sub-arena).
+pub const P3D_VERSION: u8 = 3;
 
 /// Byte offset inside Section 0 (`32 KiB`) where `RawP3dHeader` starts immediately after the 64-byte `SidecarHeader`.
 pub const P3D_HEADER_OFFSET: usize = core::mem::size_of::<SidecarHeader>();
@@ -400,11 +401,13 @@ impl ResolvedP3dChain {
         let Ok(len_u16) = u16::try_from(slice_len) else {
             return false;
         };
-        let start_pos = self
-            .span
-            .start()
-            .get()
-            .saturating_add(u16::try_from(range.start).unwrap_or(0));
+        let start_offset_u32 = self.ensemble.state0.polymer_offset_0based(range.start);
+        let Ok(start_offset_u16) = u16::try_from(start_offset_u32) else {
+            return false;
+        };
+        let Some(start_pos) = self.span.start().get().checked_add(start_offset_u16) else {
+            return false;
+        };
         let Some(new_span) = CanonicalSpan0::from_raw(start_pos, len_u16) else {
             return false;
         };
@@ -711,14 +714,47 @@ impl P3dCanonicalSpan {
         s1: NonZeroU16,
         e1: NonZeroU16,
     ) -> Option<core::ops::Range<usize>> {
-        if e1 < s1 {
-            return None;
-        }
-        let s0_canonical = usize::from(s1.get() - 1);
-        let local_s0 = s0_canonical.checked_sub(usize::from(self.span_start_0based))?;
-        let dom_len = usize::from(e1.get() - s1.get()) + 1;
-        let local_e0 = local_s0.checked_add(dom_len)?;
-        (local_e0 <= usize::from(self.span_len.get())).then_some(local_s0..local_e0)
+        self.translate_1based_inclusive_with_gaps(&[], s1, e1)
+    }
+
+    /// Translates a 1-based inclusive canonical domain `[s1..=e1]` into an exact chain-local `0`-based
+    /// half-open `ModelAtomIdx0` range `local_s0..local_e0` honoring internal `gap_runs`
+    /// (`INV-P3D-GAP-RUN-BIJECTION-4`), returning `None` if `s1` or `e1` falls inside an unmodeled loop.
+    #[inline]
+    #[must_use]
+    pub fn translate_1based_inclusive_with_gaps(
+        self,
+        gap_runs: &[PolymerGapRun],
+        s1: NonZeroU16,
+        e1: NonZeroU16,
+    ) -> Option<core::ops::Range<usize>> {
+        translate_canonical_1based_exact(
+            self.span_start_0based,
+            usize::from(self.span_len.get()),
+            gap_runs,
+            usize::from(s1.get()),
+            usize::from(e1.get()),
+        )
+    }
+
+    /// Translates a 1-based inclusive canonical domain `[s1..=e1]` into the modeled `ModelAtomIdx0`
+    /// sub-range intersecting `[s1..=e1]` (`INV-P3D-GAP-RUN-BIJECTION-4`), even when `s1` or `e1`
+    /// straddles an internal missing-density loop.
+    #[inline]
+    #[must_use]
+    pub fn translate_1based_modeled_subspan_with_gaps(
+        self,
+        gap_runs: &[PolymerGapRun],
+        s1: NonZeroU16,
+        e1: NonZeroU16,
+    ) -> Option<core::ops::Range<usize>> {
+        translate_canonical_1based_modeled_subspan(
+            self.span_start_0based,
+            usize::from(self.span_len.get()),
+            gap_runs,
+            usize::from(s1.get()),
+            usize::from(e1.get()),
+        )
     }
 }
 
@@ -984,7 +1020,7 @@ impl<'a> P3dPinnedIndexView<'a> {
                     "Invalid P3D Section 4 (SoaStructure3dView) header, column offsets, or trailing stats length"
                 )
             })?;
-        if !soa_3d.has_cofactor_sub_arena() {
+        if !soa_3d.has_cofactor_sub_arena() && !soa_3d.has_polymer_gap_sub_arena() {
             let base_soa_len = if soa_3d.has_explicit_license_column() {
                 expected_soa_len
             } else {
@@ -1089,7 +1125,7 @@ impl<'a> P3dPinnedIndexView<'a> {
 
         if header.magic != P3D_MAGIC || header.version != P3D_VERSION {
             anyhow::bail!(
-                "Invalid .p3d magic or version: magic={:?}, version={} (expected {:?} v{P3D_VERSION})",
+                "Invalid or outdated .p3d magic/version: magic={:?}, version={} (expected {:?} v{P3D_VERSION}; rebuild .p3d via `pvault ingest-3d` / `./scripts/run-reingest.sh --raw-p3d p3d`)",
                 header.magic,
                 header.version,
                 P3D_MAGIC
@@ -1683,7 +1719,7 @@ mod tests {
             license_col_offset,
             cofactor_arena_offset: 0,
             cofactor_index_byte_len: 0,
-            reserved: [0; 4],
+            gap_arena_offset: 0,
         };
         buf[soa_offset..soa_offset + base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
         let conf_count_col_off = soa_offset + (conf_count_offset as usize);

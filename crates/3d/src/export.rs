@@ -377,12 +377,8 @@ pub fn format_pdb_with_provenance(spec: &PdbExportSpec<'_>) -> anyhow::Result<St
     for (idx, (&res, bb)) in spec.residues.iter().zip(atoms.iter()).enumerate() {
         let res_name = residue_to_three_letter(res);
         let b_val = spec.temp_factors.value_at(idx);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_possible_wrap,
-            reason = "Residue index fits in i32"
-        )]
-        let res_seq = base_seq + (idx as i32);
+        let poly_off = i32::try_from(spec.frame.polymer_offset_0based(idx)).unwrap_or(i32::MAX);
+        let res_seq = base_seq.saturating_add(poly_off);
         let col_u16 = u16::try_from(idx).unwrap_or(u16::MAX);
 
         let q_slice = spec.frame.chi_angles(idx);
@@ -598,7 +594,7 @@ struct PreparedExportResidue {
 }
 
 struct PreparedExportPayload {
-    poly_mon_ids: Vec<&'static str>,
+    poly_seq_entries: Vec<(usize, &'static str)>,
     records: Vec<PreparedExportResidue>,
     breaks: Vec<UnclosedBackboneBreak>,
 }
@@ -678,25 +674,25 @@ pub fn format_structure_export(spec: &StructureExportSpec<'_>) -> StructureExpor
 }
 
 struct ExportPolymerTable {
-    poly_mon_ids: Vec<&'static str>,
+    poly_seq_entries: Vec<(usize, &'static str)>,
     per_idx0_active: Vec<Option<(usize, Residue)>>,
 }
 
 fn build_export_polymer_table(
     spec: &StructureExportSpec<'_>,
+    valid_chi: Option<&AnchoredTorsionFrame>,
     total_residues: usize,
 ) -> ExportPolymerTable {
     let threaded_target = (spec.sequence_mode == ExportSequenceMode::ThreadedConstruct)
         .then_some(spec.target_aligned_ascii)
-        .flatten()
-        .filter(|s| !s.is_empty());
+        .flatten();
 
-    let mut poly_mon_ids = Vec::with_capacity(total_residues);
+    let mut poly_seq_entries = Vec::with_capacity(total_residues);
     let mut per_idx0_active = Vec::with_capacity(total_residues);
     if let Some(target) = threaded_target {
         for idx0 in 0..total_residues {
             let Some(&t_byte) = target.get(idx0) else {
-                // Skip trailing template overhang (`idx0 >= target.len()`) cleanly.
+                // Skip trailing template overhang (`idx0 >= target.len()`) cleanly without native fallback.
                 per_idx0_active.push(None);
                 continue;
             };
@@ -705,17 +701,20 @@ fn build_export_polymer_table(
                 continue;
             }
             let res = Residue::from_ascii(t_byte).unwrap_or(Residue::X);
-            poly_mon_ids.push(residue_to_three_letter(res));
-            per_idx0_active.push(Some((poly_mon_ids.len(), res)));
+            let label_num = poly_seq_entries.len() + 1;
+            poly_seq_entries.push((label_num, residue_to_three_letter(res)));
+            per_idx0_active.push(Some((label_num, res)));
         }
     } else {
         for (idx0, &res) in spec.native_residues.iter().take(total_residues).enumerate() {
-            poly_mon_ids.push(residue_to_three_letter(res));
-            per_idx0_active.push(Some((idx0 + 1, res)));
+            let poly_off = valid_chi.map_or(idx0, |f| f.polymer_offset_0based(idx0));
+            let label_num = poly_off.saturating_add(1);
+            poly_seq_entries.push((label_num, residue_to_three_letter(res)));
+            per_idx0_active.push(Some((label_num, res)));
         }
     }
     ExportPolymerTable {
-        poly_mon_ids,
+        poly_seq_entries,
         per_idx0_active,
     }
 }
@@ -730,7 +729,7 @@ fn collect_export_residues(
     let valid_chi = spec
         .chi_frame
         .filter(|f| f.torsions.len() >= total_residues);
-    let poly_table = build_export_polymer_table(spec, total_residues);
+    let poly_table = build_export_polymer_table(spec, valid_chi, total_residues);
 
     let mut records = Vec::with_capacity(end_1based - start_1based + 1);
     let mut chi_buf = [0.0_f32; 4];
@@ -777,12 +776,9 @@ fn collect_export_residues(
             ExportAtomScope::AllAtom => full_slice.to_vec(),
         };
 
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_possible_wrap,
-            reason = "0-based residue index fits in i32"
-        )]
-        let auth_seq_id = base_auth_seq + (idx0 as i32);
+        let poly_off = i32::try_from(valid_chi.map_or(idx0, |f| f.polymer_offset_0based(idx0)))
+            .unwrap_or(i32::MAX);
+        let auth_seq_id = base_auth_seq.saturating_add(poly_off);
         records.push(PreparedExportResidue {
             label_seq_id,
             auth_seq_id,
@@ -809,7 +805,7 @@ fn collect_export_residues(
         .collect();
 
     PreparedExportPayload {
-        poly_mon_ids: poly_table.poly_mon_ids,
+        poly_seq_entries: poly_table.poly_seq_entries,
         records,
         breaks,
     }
@@ -883,7 +879,7 @@ fn format_mmcif_export_lines(
         120,
     );
 
-    let mut lines = Vec::with_capacity(48 + prepared.poly_mon_ids.len() + records.len() * 12);
+    let mut lines = Vec::with_capacity(48 + prepared.poly_seq_entries.len() + records.len() * 12);
     lines.push(format!("data_{entry_id}"));
     lines.push("#".to_owned());
     lines.push(format!("_entry.id {entry_id}"));
@@ -943,8 +939,8 @@ fn format_mmcif_export_lines(
     lines.push("_entity_poly_seq.num".to_owned());
     lines.push("_entity_poly_seq.mon_id".to_owned());
     lines.push("_entity_poly_seq.hetero".to_owned());
-    for (num0, &mon_id) in prepared.poly_mon_ids.iter().enumerate() {
-        lines.push(format!("1 {} {mon_id} n", num0 + 1));
+    for &(poly_num, mon_id) in &prepared.poly_seq_entries {
+        lines.push(format!("1 {poly_num} {mon_id} n"));
     }
 
     let atom_count = append_mmcif_atom_and_qa_loops(&mut lines, records, &chain_id);
@@ -2102,5 +2098,96 @@ mod tests {
                 .content
                 .contains("REMARK 300 UNCLOSED_BACKBONE_BREAKS: 1")
         );
+    }
+
+    #[test]
+    fn test_export_advances_resseq_across_polymer_gap_runs_and_empty_threaded_target() {
+        use crate::nerf::synthesize_ideal_backbone;
+        use pvault_core::types::PolymerGapRun;
+        use std::f32::consts::PI;
+
+        let seq = vec![Residue::A; 10];
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 10];
+        let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+        for at in &mut atoms[6..] {
+            for pt in [&mut at.n, &mut at.ca, &mut at.c, &mut at.o, &mut at.cb] {
+                pt[0] += 18.0;
+            }
+        }
+        let gaps = [PolymerGapRun {
+            atom_idx: 6,
+            missing_residues: 12,
+        }];
+        let frame = AnchoredTorsionFrame::from_cartesian_with_gaps(&seq, &atoms, None, &gaps)
+            .expect("frame");
+
+        let pdb_prov = format_pdb_with_provenance(&PdbExportSpec {
+            accession: "GAP_EXP",
+            description: "Gap export test",
+            residues: &seq,
+            frame: &frame,
+            span_start_1based: 1,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            provenance: None,
+        })
+        .expect("format_pdb");
+        assert!(pdb_prov.contains("ALA A   6 "));
+        assert!(pdb_prov.contains("ALA A  19 "));
+        assert!(!pdb_prov.contains("ALA A   7 "));
+
+        let native_cif = format_structure_export(&StructureExportSpec {
+            format: ExportFormat::Mmcif,
+            atom_scope: ExportAtomScope::CaTrace,
+            b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+            sequence_mode: ExportSequenceMode::Native,
+            start_1based: 1,
+            end_1based: 10,
+            include_provenance: false,
+            accession: "GAP_EXP",
+            title: "Gap mmCIF",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 1,
+            native_residues: &seq,
+            backbone_atoms: &atoms,
+            chi_frame: Some(&frame),
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: None,
+            global_lddt: None,
+            target_aligned_ascii: None,
+            target_label: None,
+            provenance: None,
+        });
+        assert!(native_cif.content.contains("1 6 ALA n\n1 19 ALA n\n"));
+        assert!(native_cif.content.contains("ALA A 1 19 ?"));
+
+        // [MEDIUM-8]: empty target_aligned_ascii = Some(b"") in ThreadedConstruct must emit 0 residues
+        let empty_threaded = format_structure_export(&StructureExportSpec {
+            format: ExportFormat::Pdb,
+            atom_scope: ExportAtomScope::CaTrace,
+            b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+            sequence_mode: ExportSequenceMode::ThreadedConstruct,
+            start_1based: 1,
+            end_1based: 10,
+            include_provenance: false,
+            accession: "EMPTY_THR",
+            title: "Empty target",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 1,
+            native_residues: &seq,
+            backbone_atoms: &atoms,
+            chi_frame: Some(&frame),
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: None,
+            global_lddt: None,
+            target_aligned_ascii: Some(b""),
+            target_label: Some("Empty"),
+            provenance: None,
+        });
+        assert_eq!(empty_threaded.emitted_residue_count, 0);
+        assert_eq!(empty_threaded.emitted_atom_count, 0);
     }
 }

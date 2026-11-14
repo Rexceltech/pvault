@@ -174,11 +174,21 @@ impl<S: VaultStorage> VaultService<S> {
             return None;
         }
         if let Some((s1, e1)) = explicit_domain {
+            let span = P3dCanonicalSpan::from(resolved.span);
+            let gap_runs = resolved.ensemble.state0.gap_runs.as_slice();
             let local_range =
-                P3dCanonicalSpan::from(resolved.span).translate_1based_inclusive(s1, e1)?;
-            if local_range.len() != seq_residues.len() {
-                return None;
-            }
+                if let Some(exact) = span.translate_1based_inclusive_with_gaps(gap_runs, s1, e1) {
+                    if exact.len() != seq_residues.len() {
+                        return None;
+                    }
+                    exact
+                } else {
+                    let sub = span.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)?;
+                    if sub.is_empty() || sub.len() >= seq_residues.len() {
+                        return None;
+                    }
+                    sub
+                };
             if local_range.start == 0 && local_range.end == full_len {
                 return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
             }
@@ -341,7 +351,11 @@ impl<S: VaultStorage> VaultService<S> {
         report.cofactor_contact_positions = resolved_3d.cofactor_contact_positions;
         if let Some(ref spec) = query.constellation {
             let span_start_0based = resolved_3d.span.map_or(0, |s| s.start().get());
-            if spec.matches_stage1_residues(active_residues, span_start_0based) {
+            if spec.matches_stage1_residues_with_gaps(
+                active_residues,
+                span_start_0based,
+                &resolved_3d.ensemble.state0.gap_runs,
+            ) {
                 report.constellation_matches = spec
                     .evaluate_stage2_frame(
                         active_residues,
@@ -929,16 +943,29 @@ impl<S: VaultStorage> VaultService<S> {
             else {
                 return Ok(None);
             };
-            let Some(local_range) = chain_span.translate_1based_inclusive(s1, e1) else {
+            let chain_gaps = p3d
+                .index_view()
+                .soa_3d()
+                .chain_gap_runs(entry.chain_id.get() as usize);
+            let Some(se) = self.reader.seq_entry(seq_id) else {
                 return Ok(None);
             };
-            if self
-                .reader
-                .seq_entry(seq_id)
-                .is_none_or(|se| usize::from(se.seq_len) != local_range.len())
+            let local_range = if let Some(exact) =
+                chain_span.translate_1based_inclusive_with_gaps(chain_gaps, s1, e1)
             {
+                if usize::from(se.seq_len) != exact.len() {
+                    return Ok(None);
+                }
+                exact
+            } else if let Some(sub) =
+                chain_span.translate_1based_modeled_subspan_with_gaps(chain_gaps, s1, e1)
+                && !sub.is_empty()
+                && sub.len() < usize::from(se.seq_len)
+            {
+                sub
+            } else {
                 return Ok(None);
-            }
+            };
             let (Ok(s0), Ok(len_u16)) = (
                 u16::try_from(local_range.start),
                 u16::try_from(local_range.len()),
@@ -976,22 +1003,35 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(false);
         }
         let view = p3d.index_view();
+        let soa_3d = view.soa_3d();
+        let mut slice_gaps = Vec::new();
         for &entry in &*run_entries {
             let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
                 continue;
             };
-            let Some((start_0based, _eff_len)) =
+            let Some((start_0based, eff_len)) =
                 self.unpack_join_entry_residues(p3d, seq_id, entry, chain_entry, scratch_res)?
             else {
                 continue;
             };
-            let span_start_0based = chain_entry.span_start.saturating_add(start_0based);
+            let chain_gaps = soa_3d.chain_gap_runs(entry.chain_id.get() as usize);
+            let (span_start_0based, eff_gaps) = resolve_join_entry_span_and_slice_gaps(
+                chain_entry,
+                chain_gaps,
+                start_0based,
+                eff_len,
+                &mut slice_gaps,
+            );
 
             // Coupled Stage 1 (~50 ns/chain): evaluate all predicates on unpacked 5-bit residues first.
             let mut chain_rejected_stage1 = false;
             let mut needs_stage2 = false;
             for &(spec, polarity) in preds {
-                let s1 = spec.matches_stage1_residues(scratch_res, span_start_0based);
+                let s1 = spec.matches_stage1_residues_with_gaps(
+                    scratch_res,
+                    span_start_0based,
+                    eff_gaps,
+                );
                 match (s1, polarity) {
                     (false, crate::dsl::PredicatePolarity::Positive) => {
                         chain_rejected_stage1 = true;
@@ -1019,7 +1059,11 @@ impl<S: VaultStorage> VaultService<S> {
             let s0 = usize::from(start_0based);
             let mut all_pass = true;
             for &(spec, polarity) in preds {
-                let s1 = spec.matches_stage1_residues(scratch_res, span_start_0based);
+                let s1 = spec.matches_stage1_residues_with_gaps(
+                    scratch_res,
+                    span_start_0based,
+                    eff_gaps,
+                );
                 if !s1 {
                     if !polarity.apply(false) {
                         all_pass = false;
@@ -1053,18 +1097,27 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok((false, false));
         }
         let view = p3d.index_view();
+        let soa_3d = view.soa_3d();
+        let mut slice_gaps = Vec::new();
         let mut any_stage1 = false;
         for &entry in &*run_entries {
             let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
                 continue;
             };
-            let Some((start_0based, _eff_len)) =
+            let Some((start_0based, eff_len)) =
                 self.unpack_join_entry_residues(p3d, seq_id, entry, chain_entry, scratch_res)?
             else {
                 continue;
             };
-            let span_start_0based = chain_entry.span_start.saturating_add(start_0based);
-            if !spec.matches_stage1_residues(scratch_res, span_start_0based) {
+            let chain_gaps = soa_3d.chain_gap_runs(entry.chain_id.get() as usize);
+            let (span_start_0based, eff_gaps) = resolve_join_entry_span_and_slice_gaps(
+                chain_entry,
+                chain_gaps,
+                start_0based,
+                eff_len,
+                &mut slice_gaps,
+            );
+            if !spec.matches_stage1_residues_with_gaps(scratch_res, span_start_0based, eff_gaps) {
                 continue;
             }
             any_stage1 = true;
@@ -1089,6 +1142,8 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<Option<ConstellationChainHitDto>> {
         self.collect_candidate_p3d_entries_for_seq(p3d, seq_id, run_entries, scratch_res);
         let view = p3d.index_view();
+        let soa_3d = view.soa_3d();
+        let mut slice_gaps = Vec::new();
         for &entry in &*run_entries {
             let Some(chain_entry) = view.chain_entry(entry.chain_id) else {
                 continue;
@@ -1098,8 +1153,15 @@ impl<S: VaultStorage> VaultService<S> {
             else {
                 continue;
             };
-            let span_start_0based = chain_entry.span_start.saturating_add(start_0based);
-            if !spec.matches_stage1_residues(scratch_res, span_start_0based) {
+            let chain_gaps = soa_3d.chain_gap_runs(entry.chain_id.get() as usize);
+            let (span_start_0based, eff_gaps) = resolve_join_entry_span_and_slice_gaps(
+                chain_entry,
+                chain_gaps,
+                start_0based,
+                eff_len,
+                &mut slice_gaps,
+            );
+            if !spec.matches_stage1_residues_with_gaps(scratch_res, span_start_0based, eff_gaps) {
                 continue;
             }
             let Ok((state0, mean_quality_q, src)) = p3d.load_state0_frame(entry.chain_id) else {
@@ -1130,6 +1192,42 @@ impl<S: VaultStorage> VaultService<S> {
         }
         Ok(None)
     }
+}
+
+#[inline]
+fn resolve_join_entry_span_and_slice_gaps<'a>(
+    chain_entry: &pvault_core::types::RawP3dChainEntry,
+    chain_gaps: &'a [pvault_core::types::PolymerGapRun],
+    start_0based: u16,
+    eff_len: u16,
+    owned_slice_gaps: &'a mut Vec<pvault_core::types::PolymerGapRun>,
+) -> (u16, &'a [pvault_core::types::PolymerGapRun]) {
+    if chain_gaps.is_empty() {
+        return (chain_entry.span_start.saturating_add(start_0based), &[]);
+    }
+    let s0 = usize::from(start_0based);
+    let poly_off = pvault_core::types::polymer_offset_0based_slice(chain_gaps, s0);
+    let span_start_0based =
+        u16::try_from(usize::from(chain_entry.span_start).saturating_add(poly_off))
+            .unwrap_or(u16::MAX);
+    if s0 == 0 && eff_len == chain_entry.span_len {
+        return (span_start_0based, chain_gaps);
+    }
+    owned_slice_gaps.clear();
+    let end = s0.saturating_add(usize::from(eff_len));
+    for g in chain_gaps {
+        let a = usize::from(g.atom_idx);
+        if a > s0
+            && a < end
+            && let Ok(rel) = u16::try_from(a - s0)
+        {
+            owned_slice_gaps.push(pvault_core::types::PolymerGapRun {
+                atom_idx: rel,
+                missing_residues: g.missing_residues,
+            });
+        }
+    }
+    (span_start_0based, owned_slice_gaps.as_slice())
 }
 
 #[cfg(test)]
@@ -1357,5 +1455,149 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["P04637", "8RBC_A", "9C5S_A"]
         );
+    }
+
+    fn write_gapped_pfam_and_p3d_fixture(
+        pvault_path: &std::path::Path,
+        p3d_path: &std::path::Path,
+        spool_dir: &std::path::Path,
+    ) -> (Vec<Residue>, Vec<Residue>) {
+        use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+        use pvault_core::types::PolymerGapRun;
+
+        let canonical_120: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .cycle()
+            .take(120)
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let mut modeled_82 = canonical_120[24..80].to_vec();
+        modeled_82.extend_from_slice(&canonical_120[94..120]);
+        let dom_post_26 = canonical_120[94..120].to_vec();
+        let dom_straddle_96 = canonical_120[24..120].to_vec();
+
+        let mut v_writer = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(spool_dir);
+        for (fam_acc, fam_name, centroid, member_acc, seq_len) in [
+            (
+                "PF99991.1",
+                "PostGapDom",
+                &dom_post_26,
+                "GAP1_HUMAN/95-120",
+                26u16,
+            ),
+            (
+                "PF99992.1",
+                "StraddleDom",
+                &dom_straddle_96,
+                "GAP1_HUMAN/25-120",
+                96u16,
+            ),
+        ] {
+            v_writer
+                .add_cluster(IngestCluster {
+                    family_accession: fam_acc.to_owned(),
+                    family_id_name: fam_name.to_owned(),
+                    centroid: centroid.clone(),
+                    col_entropy_bins: Vec::new(),
+                    members: vec![IngestMember::centroid(
+                        member_acc.to_owned(),
+                        fam_name.to_owned(),
+                        TaxId::new(9606),
+                        seq_len,
+                    )],
+                })
+                .unwrap();
+        }
+        v_writer.finish(pvault_path).unwrap();
+
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); 82];
+        let mut atoms = synthesize_ideal_backbone(&modeled_82[..56], &angles[..56]);
+        let mut seg_b = synthesize_ideal_backbone(&modeled_82[56..], &angles[56..]);
+        let shift = [
+            atoms[55].c[0] + 18.0 - seg_b[0].n[0],
+            atoms[55].c[1] - seg_b[0].n[1],
+            atoms[55].c[2] - seg_b[0].n[2],
+        ];
+        for a in &mut seg_b {
+            for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o] {
+                for (coord, delta) in p.iter_mut().zip(shift) {
+                    *coord += delta;
+                }
+            }
+        }
+        atoms.extend(seg_b);
+        let gap_runs = [PolymerGapRun {
+            atom_idx: 56,
+            missing_residues: 14,
+        }];
+        let states_3di = extract_3di_sequence_with_gaps(&atoms, &gap_runs);
+        let state0_frame =
+            AnchoredTorsionFrame::from_cartesian_with_gaps(&modeled_82, &atoms, None, &gap_runs)
+                .unwrap();
+        let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(spool_dir);
+        p3d_writer
+            .add_chain(P3dChainInput {
+                accession: "1GAP_A".to_owned(),
+                secondary_accession: Some("GAP1_HUMAN".to_owned()),
+                description: "Gapped experimental crystal chain".to_owned(),
+                tax_id: TaxId::new(9606),
+                span: CanonicalSpan0::from_raw(24, 82).unwrap(),
+                resolution: None,
+                source: StructureSource::WwPdb,
+                col0_quality_q: 40,
+                col1_worst_quality_q: 48,
+                residues: modeled_82,
+                states_3di,
+                state0_frame,
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })
+            .unwrap();
+        p3d_writer.finish(p3d_path).unwrap();
+        (dom_post_26, dom_straddle_96)
+    }
+
+    #[test]
+    fn p3djoin_v7_resolves_post_gap_and_straddling_pfam_domains() {
+        let dir = tempfile::tempdir().unwrap();
+        let pvault_path = dir.path().join("pfam_gap_test.pvault");
+        let p3d_path = dir.path().join("pdb_gap_test.p3d");
+        let (dom_post_26, dom_straddle_96) =
+            write_gapped_pfam_and_p3d_fixture(&pvault_path, &p3d_path, dir.path());
+
+        let v_reader = Arc::new(
+            VaultReader::open(
+                pvault_storage::backend::LocalMmapStorage::open(&pvault_path).unwrap(),
+            )
+            .unwrap(),
+        );
+        let p3d_reader = Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap());
+        let svc = VaultService::new(v_reader).with_structure_vault(p3d_reader);
+
+        // SeqId(0) (`GAP1_HUMAN/95-120`) must be anchored at `s0 = 56, slice_len = 26`!
+        let j0 = svc
+            .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
+            .unwrap();
+        assert!(j0.is_anchored());
+        assert_eq!(j0.chain_start_0based, 56);
+        assert_eq!(j0.slice_len, 26);
+        let ens0 = svc
+            .resolve_sequence_ensemble_3d(SeqId::new(0).unwrap(), &dom_post_26)
+            .unwrap();
+        assert_eq!(ens0.span.unwrap().start_1based(), 95);
+        assert_eq!(ens0.chain_residues, dom_post_26);
+
+        // SeqId(1) (`GAP1_HUMAN/25-120`) straddles the 14-aa missing loop: must be admitted as
+        // unanchored (`slice_len == 0`) and resolve the 82 modeled residues cleanly!
+        let j1 = svc
+            .resolve_p3d_chain_for_seq(SeqId::new(1).unwrap())
+            .unwrap();
+        assert!(!j1.is_anchored());
+        let ens1 = svc
+            .resolve_sequence_ensemble_3d(SeqId::new(1).unwrap(), &dom_straddle_96)
+            .unwrap();
+        assert_eq!(ens1.span.unwrap().start_1based(), 25);
+        assert_eq!(ens1.chain_residues.len(), 82);
     }
 }

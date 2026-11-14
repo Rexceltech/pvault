@@ -118,6 +118,7 @@ pub(super) struct ContextualMotifContext<'a> {
     pub(super) mature_bounds_1based: [u16; 2],
     pub(super) topology_spans: &'a [TopologySpanDto],
     pub(super) atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
+    pub(super) gap_runs: &'a [pvault_3d::PolymerGapRun],
     pub(super) projection: Option<&'a AtomConstructProjection>,
     pub(super) states_3di: Option<&'a [pvault_core::types::State3Di]>,
     pub(super) refuted_3d_metal_spans: &'a [(&'static str, [u16; 2])],
@@ -1394,6 +1395,9 @@ pub(super) fn scan_and_partition_chain_motifs(
         mature_bounds_1based: [cp.mature_start_1based, cp.mature_end_1based],
         topology_spans,
         atoms0: atoms0_slice,
+        gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
+            p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
+        }),
         projection: spine_core.projection.as_ref(),
         states_3di: states_3di_slice,
         refuted_3d_metal_spans: &spine_core.refuted_3d_metal_spans,
@@ -1439,6 +1443,9 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         mature_bounds_1based: spec.mature_bounds_1based,
         topology_spans: spec.topology_spans,
         atoms0: atoms0_slice,
+        gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
+            p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
+        }),
         projection: spec.spine.core.projection.as_ref(),
         states_3di: states_3di_slice,
         refuted_3d_metal_spans: &spec.spine.core.refuted_3d_metal_spans,
@@ -1701,8 +1708,9 @@ fn append_sea_autoproteolysis_if_eligible(
             } else {
                 (atoms.len() == ctx.residues.len()).then_some(i + 1)
             };
-            atom_idx_opt
-                .is_some_and(|atom_idx| pvault_3d::is_residue_in_alpha_helix_3d(atoms, atom_idx))
+            atom_idx_opt.is_some_and(|atom_idx| {
+                pvault_3d::is_residue_in_alpha_helix_3d_with_gaps(atoms, atom_idx, ctx.gap_runs)
+            })
         });
         if !overlaps_ploop && !helical_cleavage_site {
             liability_motifs.push(format!(

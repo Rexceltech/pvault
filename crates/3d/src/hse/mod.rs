@@ -21,8 +21,7 @@ mod workbench_profile;
 
 pub use self::cys_metal::{
     detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
-    find_3d_third_metal_ligand_near_hx3h, find_3d_third_metal_ligand_near_hx3h_masked,
-    has_3d_third_metal_ligand_near_hx3h,
+    detect_3d_metal_and_disulfide_anchor_spans_with_gaps,
 };
 pub use self::dto::{
     CysRedoxState, DISULFIDE_CA_CUTOFF_A, DISULFIDE_CB_CUTOFF_A, DISULFIDE_CB_NERF_MAX_A,
@@ -39,7 +38,11 @@ pub use self::dto::{
 pub use self::exposure::{
     compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,
     compute_spatial_conservation_hse_and_sap, compute_spatial_conservation_hse_sap_with_input,
-    is_alpha_helical_i_i4_segment, is_helical_or_sheet_core, is_residue_in_alpha_helix_3d,
+    find_3d_third_metal_ligand_near_hx3h, find_3d_third_metal_ligand_near_hx3h_masked,
+    find_3d_third_metal_ligand_near_hx3h_with_gaps, has_3d_third_metal_ligand_near_hx3h,
+    is_alpha_helical_i_i4_segment, is_alpha_helical_i_i4_segment_with_gaps,
+    is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps, is_residue_in_alpha_helix_3d,
+    is_residue_in_alpha_helix_3d_with_gaps,
 };
 pub use self::rescue::{detect_serp_crystallization_patches, propose_pross_surface_rescue};
 pub use self::sap_electrostatics::mark_interchain_3d_interface_pair;

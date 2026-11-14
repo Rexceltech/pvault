@@ -10,7 +10,11 @@
 //!   a single anchored segment `[r_1..r_2)` without decoding the entire protein.
 
 use bytemuck::Zeroable;
-use pvault_core::types::{RamachandranClass, Residue, SecondaryStructure};
+pub use pvault_core::types::PolymerGapRun;
+use pvault_core::types::{
+    RamachandranClass, Residue, SecondaryStructure, has_gap_run_at_slice,
+    polymer_offset_0based_slice, polymer_sep_slice, polymer_span_len_slice,
+};
 use std::f32::consts::PI;
 
 pub const ANCHOR_STRIDE: usize = 25;
@@ -41,12 +45,22 @@ pub const BOND_ANGLE_RESIDUAL_STEP_RAD: f32 = 0.0020;
 
 /// Maximum peptide `C_{i-1} - N_i` distance (in Angstroms) considered a continuous covalent peptide bond.
 pub const MAX_PEPTIDE_BOND_GAP_ANGSTROMS: f32 = 2.5;
-const MAX_PEPTIDE_BOND_GAP_SQ: f32 =
+pub const MAX_PEPTIDE_BOND_GAP_SQ: f32 =
     MAX_PEPTIDE_BOND_GAP_ANGSTROMS * MAX_PEPTIDE_BOND_GAP_ANGSTROMS;
+/// Alias for squared peptide `C_{i-1} - N_i` contiguity threshold (`6.25 Å²`).
+pub const PEPTIDE_BREAK_C_N_DIST_SQ_MAX: f32 = MAX_PEPTIDE_BOND_GAP_SQ;
 
 /// Bit 31 flag in the serialized `AnchoredTorsionFrame` header `num_res` word indicating
 /// explicit 3-byte [`QuantizedBondAngleResiduals`].
 pub const TORSION_FRAME_V2_RESIDUALS_FLAG: u32 = 0x8000_0000;
+
+/// Serialized v3 `AnchoredTorsionFrame` 16-byte header size (`num_res: u32, num_anchors: u16, num_gap_runs: u16, num_chis: u32, flags: u16, reserved: u16`).
+pub const TORSION_FRAME_V3_HEADER_BYTES: usize = 16;
+/// v3 `flags` bit 0: explicit 3-byte [`QuantizedBondAngleResiduals`] array is present.
+pub const FRAME_V3_FLAG_BOND_RESIDUALS: u16 = 0x0001;
+/// v3 `flags` bit 1: explicit 1-byte `quality_q` array is present.
+pub const FRAME_V3_FLAG_QUALITY_Q: u16 = 0x0002;
+const FRAME_V3_KNOWN_FLAGS: u16 = FRAME_V3_FLAG_BOND_RESIDUALS | FRAME_V3_FLAG_QUALITY_Q;
 
 /// Per-residue 8-bit signed covalent bond-angle residuals (`3 bytes`, `1 lsb = 0.0020 rad ≈ 0.1146 deg`)
 /// relative to Engh & Huber equilibrium angles (`BOND_ANGLE_C_N_CA`, `BOND_ANGLE_N_CA_C`, `BOND_ANGLE_CA_C_N`).
@@ -363,10 +377,9 @@ impl ClosedLoopAnchorState {
         anchor: &RigidAnchor,
         atoms: &[BackboneResidueAtoms],
         block_start: usize,
+        prev_contiguous: bool,
     ) -> Self {
-        let phi_rad = if block_start > 0
-            && dist_sq(atoms[block_start - 1].c, atoms[block_start].n) <= MAX_PEPTIDE_BOND_GAP_SQ
-        {
+        let phi_rad = if block_start > 0 && prev_contiguous {
             dihedral_angle(
                 atoms[block_start - 1].c,
                 atoms[block_start].n,
@@ -387,19 +400,12 @@ impl ClosedLoopAnchorState {
     #[inline]
     fn step_intra_block_residue(
         &mut self,
-        curr_atom: &BackboneResidueAtoms,
         next_atom: &BackboneResidueAtoms,
         default_geoms: &DefaultNerfGeometries,
         residual_pair: &mut [QuantizedBondAngleResiduals],
     ) -> (f32, f32) {
-        let next_contiguous = dist_sq(curr_atom.c, next_atom.n) <= MAX_PEPTIDE_BOND_GAP_SQ;
-
         let psi_rad = dihedral_angle(self.n, self.ca, self.c, next_atom.n);
-        let delta_c = if next_contiguous {
-            interior_bond_angle(self.ca, self.c, next_atom.n) - BOND_ANGLE_CA_C_N
-        } else {
-            0.0
-        };
+        let delta_c = interior_bond_angle(self.ca, self.c, next_atom.n) - BOND_ANGLE_CA_C_N;
         let d_theta_c = quantize_bond_angle_residual(delta_c);
         residual_pair[0].d_theta_c = d_theta_c;
 
@@ -412,11 +418,7 @@ impl ClosedLoopAnchorState {
         let next_n = nerf_place_atom_precomputed(self.n, self.ca, self.c, geom_c_n, psi_q_rad);
 
         let omega_rad = dihedral_angle(self.ca, self.c, next_n, next_atom.ca);
-        let delta_n_next = if next_contiguous {
-            interior_bond_angle(self.c, next_n, next_atom.ca) - BOND_ANGLE_C_N_CA
-        } else {
-            0.0
-        };
+        let delta_n_next = interior_bond_angle(self.c, next_n, next_atom.ca) - BOND_ANGLE_C_N_CA;
         let d_theta_n_next = quantize_bond_angle_residual(delta_n_next);
         residual_pair[1].d_theta_n = d_theta_n_next;
 
@@ -450,9 +452,179 @@ impl ClosedLoopAnchorState {
     }
 }
 
-/// State 0 (Reference Conformation) anchored internal coordinate frame.
-/// - `torsions.len() == seq_len` (1-to-1 lockstep with sequence residue index `r in 0..seq_len`).
-/// - `anchors.len() == seq_len.div_ceil(ANCHOR_STRIDE)` (`K = 25 <= 32`).
+/// Validates that `(anchor_residues, gap_runs)` form a legal multi-anchor schedule for `num_res`
+/// (`INV-NERF-MULTI-ANCHOR-GAPS-1`).
+pub(crate) fn validate_anchor_and_gap_schedule(
+    num_res: usize,
+    anchor_residues: &[u16],
+    gap_runs: &[PolymerGapRun],
+) -> anyhow::Result<()> {
+    if num_res == 0 {
+        if !anchor_residues.is_empty() || !gap_runs.is_empty() {
+            anyhow::bail!("Empty AnchoredTorsionFrame must have 0 anchors and 0 gap_runs");
+        }
+        return Ok(());
+    }
+    if num_res > usize::from(u16::MAX) {
+        anyhow::bail!("AnchoredTorsionFrame num_res {num_res} exceeds u16::MAX");
+    }
+    let Some(&first_a) = anchor_residues.first() else {
+        anyhow::bail!("Non-empty AnchoredTorsionFrame missing anchor_residues[0]");
+    };
+    if first_a != 0 {
+        anyhow::bail!("AnchoredTorsionFrame anchor_residues[0] must be 0, got {first_a}");
+    }
+    for win in anchor_residues.windows(2) {
+        if win[0] >= win[1] {
+            anyhow::bail!("AnchoredTorsionFrame anchor_residues not strictly ascending");
+        }
+        if usize::from(win[1] - win[0]) > ANCHOR_STRIDE {
+            anyhow::bail!(
+                "AnchoredTorsionFrame anchor stride {} exceeds ANCHOR_STRIDE={ANCHOR_STRIDE}",
+                win[1] - win[0]
+            );
+        }
+    }
+    let last_a = usize::from(*anchor_residues.last().unwrap_or(&0));
+    if last_a >= num_res || (num_res - last_a) > ANCHOR_STRIDE {
+        anyhow::bail!(
+            "AnchoredTorsionFrame trailing anchor {last_a} invalid for num_res={num_res}"
+        );
+    }
+    for (idx, g) in gap_runs.iter().enumerate() {
+        let a_idx = usize::from(g.atom_idx);
+        if a_idx == 0 || a_idx >= num_res {
+            anyhow::bail!("PolymerGapRun atom_idx {a_idx} out of bounds 1..{num_res}");
+        }
+        if idx > 0 && gap_runs[idx - 1].atom_idx >= g.atom_idx {
+            anyhow::bail!("PolymerGapRun list not strictly ascending by atom_idx");
+        }
+        if anchor_residues.binary_search(&g.atom_idx).is_err() {
+            anyhow::bail!(
+                "PolymerGapRun atom_idx {} missing required break RigidAnchor",
+                g.atom_idx
+            );
+        }
+    }
+    Ok(())
+}
+
+struct BuiltAnchorSchedule {
+    anchors: Vec<RigidAnchor>,
+    anchor_residues: Vec<u16>,
+    gap_runs: Vec<PolymerGapRun>,
+}
+
+fn build_anchor_schedule(
+    atoms: &[BackboneResidueAtoms],
+    input_gap_runs: &[PolymerGapRun],
+    extra_anchor_residues: &[u16],
+) -> anyhow::Result<BuiltAnchorSchedule> {
+    let n = atoms.len();
+    if n == 0 {
+        return Ok(BuiltAnchorSchedule {
+            anchors: Vec::new(),
+            anchor_residues: Vec::new(),
+            gap_runs: Vec::new(),
+        });
+    }
+    if n > usize::from(u16::MAX) {
+        anyhow::bail!("Chain residue count {n} exceeds u16::MAX");
+    }
+    let cap = n.div_ceil(ANCHOR_STRIDE) + input_gap_runs.len() + extra_anchor_residues.len();
+    let mut anchors = Vec::with_capacity(cap);
+    let mut anchor_residues = Vec::with_capacity(cap);
+    let mut gap_runs = Vec::new();
+
+    anchors.push(RigidAnchor {
+        n: atoms[0].n,
+        ca: atoms[0].ca,
+        c: atoms[0].c,
+    });
+    anchor_residues.push(0);
+    let mut prev_anchor = 0usize;
+
+    if input_gap_runs.is_empty() && extra_anchor_residues.is_empty() {
+        for r in 1..n {
+            let physical_break = dist_sq(atoms[r - 1].c, atoms[r].n) > MAX_PEPTIDE_BOND_GAP_SQ;
+            if physical_break {
+                #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
+                gap_runs.push(PolymerGapRun::new(r as u16, 0));
+            }
+            if physical_break || (r - prev_anchor) >= ANCHOR_STRIDE {
+                #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
+                anchor_residues.push(r as u16);
+                anchors.push(RigidAnchor {
+                    n: atoms[r].n,
+                    ca: atoms[r].ca,
+                    c: atoms[r].c,
+                });
+                prev_anchor = r;
+            }
+        }
+        return Ok(BuiltAnchorSchedule {
+            anchors,
+            anchor_residues,
+            gap_runs,
+        });
+    }
+
+    let mut gap_cur = 0usize;
+    let mut extra_cur = 0usize;
+
+    for r in 1..n {
+        while gap_cur < input_gap_runs.len() && usize::from(input_gap_runs[gap_cur].atom_idx) < r {
+            gap_cur += 1;
+        }
+        let explicit_missing = (gap_cur < input_gap_runs.len()
+            && usize::from(input_gap_runs[gap_cur].atom_idx) == r)
+            .then(|| {
+                let m = input_gap_runs[gap_cur].missing_residues;
+                gap_cur += 1;
+                m
+            });
+        let physical_break = dist_sq(atoms[r - 1].c, atoms[r].n) > MAX_PEPTIDE_BOND_GAP_SQ;
+        let is_break = explicit_missing.is_some() || physical_break;
+        if is_break {
+            #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
+            gap_runs.push(PolymerGapRun::new(r as u16, explicit_missing.unwrap_or(0)));
+        }
+        while extra_cur < extra_anchor_residues.len()
+            && usize::from(extra_anchor_residues[extra_cur]) < r
+        {
+            extra_cur += 1;
+        }
+        let is_extra = extra_cur < extra_anchor_residues.len()
+            && usize::from(extra_anchor_residues[extra_cur]) == r;
+        if is_extra {
+            extra_cur += 1;
+        }
+        if is_break || is_extra || (r - prev_anchor) >= ANCHOR_STRIDE {
+            #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
+            anchor_residues.push(r as u16);
+            anchors.push(RigidAnchor {
+                n: atoms[r].n,
+                ca: atoms[r].ca,
+                c: atoms[r].c,
+            });
+            prev_anchor = r;
+        }
+    }
+
+    Ok(BuiltAnchorSchedule {
+        anchors,
+        anchor_residues,
+        gap_runs,
+    })
+}
+
+/// State 0 (Reference Conformation) multi-anchor internal coordinate frame (`INV-NERF-MULTI-ANCHOR-GAPS-1`).
+/// - `torsions.len() == seq_len` (1-to-1 lockstep with modeled residue index `r in 0..seq_len`).
+/// - `anchor_residues` (`anchors.len() == anchor_residues.len()`) stores strictly ascending 0-based
+///   anchor indices (`0 == a_0 < ... < a_{K-1} < seq_len`) with max consecutive step `<= ANCHOR_STRIDE = 25`,
+///   emitting a `RigidAnchor` at `r == 0`, every `25` contiguous residues, and immediately at `r`
+///   following any polymer gap or physical peptide break (`dist(C_{r-1}, N_r) > 2.5 Å`).
+/// - `gap_runs` stores sparse `PolymerGapRun` descriptors (`0 B` on heap and disk for contiguous chains).
 /// - `chi_slab` stores only the active sidechain $\chi$ angles indicated by each residue's `ChiMask`.
 /// - `bond_residuals` (`len() == seq_len`) stores 3-byte per-residue covalent bond-angle deviations
 ///   (`d_theta_n, d_theta_ca, d_theta_c`) for `< 0.10 Å` real-structure backbone RMSD.
@@ -463,6 +635,8 @@ impl ClosedLoopAnchorState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnchoredTorsionFrame {
     pub anchors: Vec<RigidAnchor>,
+    pub anchor_residues: Vec<u16>,
+    pub gap_runs: Vec<PolymerGapRun>,
     pub torsions: Vec<QuantizedResidueTorsion>,
     pub chi_offsets: Vec<u32>,
     pub chi_slab: Vec<QuantizedAngle>,
@@ -481,6 +655,111 @@ impl AnchoredTorsionFrame {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.torsions.is_empty()
+    }
+
+    /// Validates all `AnchoredTorsionFrame` v3 structural invariants (`INV-NERF-MULTI-ANCHOR-GAPS-1`).
+    pub fn validate_invariants(&self) -> anyhow::Result<()> {
+        let num_res = self.torsions.len();
+        if self.anchors.len() != self.anchor_residues.len() {
+            anyhow::bail!(
+                "AnchoredTorsionFrame anchors len ({}) != anchor_residues len ({})",
+                self.anchors.len(),
+                self.anchor_residues.len()
+            );
+        }
+        validate_anchor_and_gap_schedule(num_res, &self.anchor_residues, &self.gap_runs)?;
+        if self.chi_offsets.len() != num_res {
+            anyhow::bail!(
+                "AnchoredTorsionFrame chi_offsets len ({}) != torsions len ({num_res})",
+                self.chi_offsets.len()
+            );
+        }
+        if !self.bond_residuals.is_empty() && self.bond_residuals.len() != num_res {
+            anyhow::bail!(
+                "AnchoredTorsionFrame bond_residuals len ({}) != 0 and != torsions len ({num_res})",
+                self.bond_residuals.len()
+            );
+        }
+        if !self.quality_q.is_empty() && self.quality_q.len() != num_res {
+            anyhow::bail!(
+                "AnchoredTorsionFrame quality_q len ({}) != 0 and != torsions len ({num_res})",
+                self.quality_q.len()
+            );
+        }
+        Ok(())
+    }
+
+    /// $O(1)$ exact check whether `anchor_residues == [0, 25, 50, ...]` with zero chain breaks.
+    ///
+    /// Because `0 == a_0 < a_1 < ... < a_{K-1}` with `a_{i+1} - a_i <= 25`, telescoping sums satisfy
+    /// `a_{K-1} == (K - 1) * 25` iff `a_i == i * 25` for every `i in 0..K`.
+    #[inline]
+    #[must_use]
+    pub fn has_uniform_anchor_stride(&self) -> bool {
+        self.gap_runs.is_empty()
+            && self.anchors.len() == self.anchor_residues.len()
+            && self.anchor_residues.last().is_none_or(|&last| {
+                usize::from(last) == (self.anchor_residues.len() - 1) * ANCHOR_STRIDE
+            })
+    }
+
+    /// Returns the 0-based anchor block index `b` satisfying `anchor_residues[b] <= r < anchor_residues[b + 1]`.
+    #[inline]
+    #[must_use]
+    pub fn anchor_block_index(&self, r: usize) -> usize {
+        if self.has_uniform_anchor_stride() {
+            return r / ANCHOR_STRIDE;
+        }
+        let Ok(r_u16) = u16::try_from(r) else {
+            return self.anchor_residues.len().saturating_sub(1);
+        };
+        self.anchor_residues
+            .partition_point(|&a| a <= r_u16)
+            .saturating_sub(1)
+    }
+
+    /// Computes the 0-based polymer sequence offset `r + sum_{g.atom_idx <= r} g.missing_residues`
+    /// (`O(1)` identity `r` when `gap_runs` is empty).
+    #[inline]
+    #[must_use]
+    pub fn polymer_offset_0based(&self, r: usize) -> usize {
+        polymer_offset_0based_slice(&self.gap_runs, r)
+    }
+
+    /// Total polymer span length from `r == 0` through `r == self.len() - 1` inclusive of internal gaps.
+    #[inline]
+    #[must_use]
+    pub fn polymer_span_len(&self) -> usize {
+        polymer_span_len_slice(&self.gap_runs, self.len())
+    }
+
+    /// Exact unsigned polymer sequence separation between modeled residue indices `i` and `j`.
+    #[inline]
+    #[must_use]
+    pub fn polymer_sep(&self, i: usize, j: usize) -> usize {
+        polymer_sep_slice(&self.gap_runs, i, j)
+    }
+
+    /// Returns `true` iff `r + 1 < self.len()` and `(r, r + 1)` has no polymer or physical break.
+    #[inline]
+    #[must_use]
+    pub fn is_peptide_contiguous(&self, r: usize) -> bool {
+        r + 1 < self.len() && !has_gap_run_at_slice(&self.gap_runs, r + 1)
+    }
+
+    /// Returns `true` iff `(r, r + 1)` is peptide-contiguous in both `gap_runs` and optional `atoms`.
+    #[inline]
+    #[must_use]
+    pub fn is_peptide_contiguous_with_atoms(
+        &self,
+        r: usize,
+        atoms_opt: Option<&[BackboneResidueAtoms]>,
+    ) -> bool {
+        self.is_peptide_contiguous(r)
+            && atoms_opt.is_none_or(|atoms| {
+                r + 1 < atoms.len()
+                    && dist_sq(atoms[r].c, atoms[r + 1].n) <= MAX_PEPTIDE_BOND_GAP_SQ
+            })
     }
 
     /// Attaches a per-residue quantized quality vector (`Vec::new()` when elided, or `len == self.len()`).
@@ -505,120 +784,202 @@ impl AnchoredTorsionFrame {
         &self.chi_slab[start..start + count]
     }
 
-    /// Serializes this `AnchoredTorsionFrame` into compact bytes (`~11-17 bytes/residue`) for Section 5 storage.
+    /// Serializes this `AnchoredTorsionFrame` into compact v3 bytes (`16 B` header + multi-anchor schedule)
+    /// for `.p3d` Section 5 / `.p3d.pack` storage (`INV-NERF-MULTI-ANCHOR-GAPS-1`).
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        debug_assert!(u32::try_from(self.torsions.len()).is_ok());
-        debug_assert!(u32::try_from(self.anchors.len()).is_ok());
+        debug_assert!(u16::try_from(self.torsions.len()).is_ok());
+        debug_assert_eq!(self.anchors.len(), self.anchor_residues.len());
+        debug_assert!(u16::try_from(self.anchors.len()).is_ok());
+        debug_assert!(u16::try_from(self.gap_runs.len()).is_ok());
         debug_assert!(u32::try_from(self.chi_slab.len()).is_ok());
         debug_assert!(self.quality_q.is_empty() || self.quality_q.len() == self.torsions.len());
+
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "sequence, anchor, and chi_slab lengths fit in u32"
+            reason = "num_res, num_anchors, and num_gap_runs fit in u16; num_chis fits in u32"
         )]
-        let (num_res, num_anchors, num_chis) = (
+        let (num_res, num_anchors, num_gap_runs, num_chis) = (
             self.torsions.len() as u32,
-            self.anchors.len() as u32,
+            self.anchors.len() as u16,
+            self.gap_runs.len() as u16,
             self.chi_slab.len() as u32,
         );
 
-        let header_word0 = num_res | TORSION_FRAME_V2_RESIDUALS_FLAG;
+        let emit_residuals =
+            !self.torsions.is_empty() && self.bond_residuals.len() == self.torsions.len();
+        let emit_quality = !self.torsions.is_empty() && self.quality_q.len() == self.torsions.len();
+        let mut flags = 0u16;
+        if emit_residuals {
+            flags |= FRAME_V3_FLAG_BOND_RESIDUALS;
+        }
+        if emit_quality {
+            flags |= FRAME_V3_FLAG_QUALITY_Q;
+        }
 
         let anchor_bytes: &[u8] = bytemuck::cast_slice(&self.anchors);
+        let anchor_res_bytes: &[u8] = bytemuck::cast_slice(&self.anchor_residues);
+        let gap_bytes: &[u8] = bytemuck::cast_slice(&self.gap_runs);
         let torsion_bytes: &[u8] = bytemuck::cast_slice(&self.torsions);
         let chi_bytes: &[u8] = bytemuck::cast_slice(&self.chi_slab);
-        let residual_bytes: &[u8] = bytemuck::cast_slice(&self.bond_residuals);
-        let emit_quality = !self.torsions.is_empty() && self.quality_q.len() == self.torsions.len();
-        let quality_len = if emit_quality {
-            self.quality_q.len()
+        let residual_bytes: &[u8] = if emit_residuals {
+            bytemuck::cast_slice(&self.bond_residuals)
         } else {
-            0
+            &[]
         };
+        let quality_bytes: &[u8] = if emit_quality { &self.quality_q } else { &[] };
 
         let mut out = Vec::with_capacity(
-            12 + anchor_bytes.len()
+            TORSION_FRAME_V3_HEADER_BYTES
+                + anchor_bytes.len()
+                + anchor_res_bytes.len()
+                + gap_bytes.len()
                 + torsion_bytes.len()
                 + chi_bytes.len()
                 + residual_bytes.len()
-                + quality_len,
+                + quality_bytes.len(),
         );
-        out.extend_from_slice(&header_word0.to_le_bytes());
+        out.extend_from_slice(&num_res.to_le_bytes());
         out.extend_from_slice(&num_anchors.to_le_bytes());
+        out.extend_from_slice(&num_gap_runs.to_le_bytes());
         out.extend_from_slice(&num_chis.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(anchor_bytes);
+        out.extend_from_slice(anchor_res_bytes);
+        out.extend_from_slice(gap_bytes);
         out.extend_from_slice(torsion_bytes);
         out.extend_from_slice(chi_bytes);
         out.extend_from_slice(residual_bytes);
-        if emit_quality {
-            out.extend_from_slice(&self.quality_q);
-        }
+        out.extend_from_slice(quality_bytes);
         out
     }
 
-    /// Deserializes an `AnchoredTorsionFrame` from raw bytes.
+    /// Deserializes an `AnchoredTorsionFrame` from v3 bytes, validating multi-anchor and gap invariants.
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
-        if bytes.len() < 12 {
-            anyhow::bail!("AnchoredTorsionFrame buffer too short (< 12B)");
+        if bytes.len() < TORSION_FRAME_V3_HEADER_BYTES {
+            anyhow::bail!(
+                "AnchoredTorsionFrame buffer too short (< {TORSION_FRAME_V3_HEADER_BYTES}B)"
+            );
         }
-        let raw_word0 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let num_res = (raw_word0 & !TORSION_FRAME_V2_RESIDUALS_FLAG) as usize;
-        let num_anchors = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        let num_res = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let num_anchors = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+        let num_gap_runs = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
         let num_chis = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let flags = u16::from_le_bytes([bytes[12], bytes[13]]);
+        let reserved = u16::from_le_bytes([bytes[14], bytes[15]]);
 
-        let anchor_byte_len = num_anchors
-            .checked_mul(core::mem::size_of::<RigidAnchor>())
-            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame anchor byte length overflow"))?;
-        let torsion_byte_len = num_res
-            .checked_mul(core::mem::size_of::<QuantizedResidueTorsion>())
-            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame torsion byte length overflow"))?;
+        if (flags & !FRAME_V3_KNOWN_FLAGS) != 0 || reserved != 0 {
+            anyhow::bail!(
+                "AnchoredTorsionFrame invalid v3 header flags=0x{flags:04x}, reserved=0x{reserved:04x}"
+            );
+        }
+        if num_res == 0 {
+            if num_anchors != 0
+                || num_gap_runs != 0
+                || num_chis != 0
+                || flags != 0
+                || bytes.len() != TORSION_FRAME_V3_HEADER_BYTES
+            {
+                anyhow::bail!("Empty AnchoredTorsionFrame has non-zero payload");
+            }
+            return Ok(Self {
+                anchors: Vec::new(),
+                anchor_residues: Vec::new(),
+                gap_runs: Vec::new(),
+                torsions: Vec::new(),
+                chi_offsets: Vec::new(),
+                chi_slab: Vec::new(),
+                bond_residuals: Vec::new(),
+                quality_q: Vec::new(),
+            });
+        }
+        if num_res > usize::from(u16::MAX) {
+            anyhow::bail!("AnchoredTorsionFrame num_res {num_res} exceeds u16::MAX");
+        }
+
+        Self::decode_non_empty_v3(bytes, num_res, num_anchors, num_gap_runs, num_chis, flags)
+    }
+
+    fn decode_non_empty_v3(
+        bytes: &[u8],
+        num_res: usize,
+        num_anchors: usize,
+        num_gap_runs: usize,
+        num_chis: usize,
+        flags: u16,
+    ) -> anyhow::Result<Self> {
+        let has_residuals = (flags & FRAME_V3_FLAG_BOND_RESIDUALS) != 0;
+        let has_quality = (flags & FRAME_V3_FLAG_QUALITY_Q) != 0;
+
+        let anchor_byte_len = num_anchors * core::mem::size_of::<RigidAnchor>();
+        let anchor_res_byte_len = num_anchors * core::mem::size_of::<u16>();
+        let gap_byte_len = num_gap_runs * core::mem::size_of::<PolymerGapRun>();
+        let torsion_byte_len = num_res * core::mem::size_of::<QuantizedResidueTorsion>();
         let chi_byte_len = num_chis
             .checked_mul(core::mem::size_of::<i16>())
             .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame chi byte length overflow"))?;
-        let residual_byte_len = num_res
-            .checked_mul(core::mem::size_of::<QuantizedBondAngleResiduals>())
-            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame residual byte length overflow"))?;
+        let residual_byte_len = if has_residuals {
+            num_res * core::mem::size_of::<QuantizedBondAngleResiduals>()
+        } else {
+            0
+        };
+        let quality_byte_len = if has_quality { num_res } else { 0 };
 
-        let base_len = 12usize
+        let expected_len = TORSION_FRAME_V3_HEADER_BYTES
             .checked_add(anchor_byte_len)
+            .and_then(|v| v.checked_add(anchor_res_byte_len))
+            .and_then(|v| v.checked_add(gap_byte_len))
             .and_then(|v| v.checked_add(torsion_byte_len))
             .and_then(|v| v.checked_add(chi_byte_len))
             .and_then(|v| v.checked_add(residual_byte_len))
-            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame base byte length overflow"))?;
-        let with_quality_len = base_len
-            .checked_add(num_res)
-            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame quality byte length overflow"))?;
-
-        let has_quality = if bytes.len() == base_len {
-            false
-        } else if num_res > 0 && bytes.len() == with_quality_len {
-            true
-        } else {
+            .and_then(|v| v.checked_add(quality_byte_len))
+            .ok_or_else(|| anyhow::anyhow!("AnchoredTorsionFrame total byte length overflow"))?;
+        if bytes.len() != expected_len {
             anyhow::bail!(
-                "AnchoredTorsionFrame byte length mismatch: expected {base_len} or {with_quality_len}, got {}",
+                "AnchoredTorsionFrame v3 byte length mismatch: expected {expected_len}, got {}",
                 bytes.len()
             );
-        };
+        }
 
+        let mut cursor = TORSION_FRAME_V3_HEADER_BYTES;
         let mut anchors = vec![RigidAnchor::zeroed(); num_anchors];
-        bytemuck::cast_slice_mut(&mut anchors).copy_from_slice(&bytes[12..12 + anchor_byte_len]);
+        bytemuck::cast_slice_mut(&mut anchors)
+            .copy_from_slice(&bytes[cursor..cursor + anchor_byte_len]);
+        cursor += anchor_byte_len;
+
+        let mut anchor_residues = vec![0u16; num_anchors];
+        bytemuck::cast_slice_mut(&mut anchor_residues)
+            .copy_from_slice(&bytes[cursor..cursor + anchor_res_byte_len]);
+        cursor += anchor_res_byte_len;
+
+        let mut gap_runs = vec![PolymerGapRun::zeroed(); num_gap_runs];
+        if gap_byte_len > 0 {
+            bytemuck::cast_slice_mut(&mut gap_runs)
+                .copy_from_slice(&bytes[cursor..cursor + gap_byte_len]);
+        }
+        cursor += gap_byte_len;
+
+        validate_anchor_and_gap_schedule(num_res, &anchor_residues, &gap_runs)?;
 
         let mut torsions = vec![QuantizedResidueTorsion::zeroed(); num_res];
-        let t_start = 12 + anchor_byte_len;
         bytemuck::cast_slice_mut(&mut torsions)
-            .copy_from_slice(&bytes[t_start..t_start + torsion_byte_len]);
+            .copy_from_slice(&bytes[cursor..cursor + torsion_byte_len]);
+        cursor += torsion_byte_len;
 
         let mut chi_slab = vec![QuantizedAngle::default(); num_chis];
-        let c_start = t_start + torsion_byte_len;
         bytemuck::cast_slice_mut(&mut chi_slab)
-            .copy_from_slice(&bytes[c_start..c_start + chi_byte_len]);
+            .copy_from_slice(&bytes[cursor..cursor + chi_byte_len]);
+        cursor += chi_byte_len;
 
         let mut bond_residuals = vec![QuantizedBondAngleResiduals::ZERO; num_res];
-        let r_start = c_start + chi_byte_len;
-        bytemuck::cast_slice_mut(&mut bond_residuals)
-            .copy_from_slice(&bytes[r_start..r_start + residual_byte_len]);
-
+        if has_residuals {
+            bytemuck::cast_slice_mut(&mut bond_residuals)
+                .copy_from_slice(&bytes[cursor..cursor + residual_byte_len]);
+            cursor += residual_byte_len;
+        }
         let quality_q = if has_quality {
-            bytes[base_len..with_quality_len].to_vec()
+            bytes[cursor..cursor + quality_byte_len].to_vec()
         } else {
             Vec::new()
         };
@@ -639,6 +1000,8 @@ impl AnchoredTorsionFrame {
 
         Ok(Self {
             anchors,
+            anchor_residues,
+            gap_runs,
             torsions,
             chi_offsets,
             chi_slab,
@@ -673,59 +1036,86 @@ impl AnchoredTorsionFrame {
     }
 
     /// Inverse Kinematics: extracts an `AnchoredTorsionFrame` from a sequence and its Cartesian
-    /// `BackboneResidueAtoms` array (`residues.len() == atoms.len()`).
+    /// `BackboneResidueAtoms` array (`residues.len() == atoms.len()`), automatically emitting
+    /// break `RigidAnchor`s across any physical peptide breaks (`dist(C_r, N_{r+1}) > 2.5 Å`).
+    #[inline]
     pub fn from_cartesian(
         seq: &[Residue],
         atoms: &[BackboneResidueAtoms],
         chi_radians_per_res: Option<&[[f32; 4]]>,
+    ) -> anyhow::Result<Self> {
+        Self::from_cartesian_with_gaps_and_anchors(seq, atoms, chi_radians_per_res, &[], &[])
+    }
+
+    /// Inverse Kinematics with explicit `PolymerGapRun` descriptors (`INV-NERF-MULTI-ANCHOR-GAPS-1`).
+    #[inline]
+    pub fn from_cartesian_with_gaps(
+        seq: &[Residue],
+        atoms: &[BackboneResidueAtoms],
+        chi_radians_per_res: Option<&[[f32; 4]]>,
+        input_gap_runs: &[PolymerGapRun],
+    ) -> anyhow::Result<Self> {
+        Self::from_cartesian_with_gaps_and_anchors(
+            seq,
+            atoms,
+            chi_radians_per_res,
+            input_gap_runs,
+            &[],
+        )
+    }
+
+    /// Inverse Kinematics with explicit `PolymerGapRun`s and optional extra anchor residue indices
+    /// (used to align NMR / conformational ensemble anchor schedules to `State 0`).
+    pub fn from_cartesian_with_gaps_and_anchors(
+        seq: &[Residue],
+        atoms: &[BackboneResidueAtoms],
+        chi_radians_per_res: Option<&[[f32; 4]]>,
+        input_gap_runs: &[PolymerGapRun],
+        extra_anchor_residues: &[u16],
     ) -> anyhow::Result<Self> {
         let n = seq.len();
         if atoms.len() != n {
             anyhow::bail!("Sequence length {n} != atom array length {}", atoms.len());
         }
 
-        let num_anchors = n.div_ceil(ANCHOR_STRIDE);
-        let anchors: Vec<RigidAnchor> = (0..num_anchors)
-            .map(|a_idx| {
-                let r = a_idx * ANCHOR_STRIDE;
-                RigidAnchor {
-                    n: atoms[r].n,
-                    ca: atoms[r].ca,
-                    c: atoms[r].c,
-                }
-            })
-            .collect();
+        let BuiltAnchorSchedule {
+            anchors,
+            anchor_residues,
+            gap_runs,
+        } = build_anchor_schedule(atoms, input_gap_runs, extra_anchor_residues)?;
 
         let mut torsions = Vec::with_capacity(n);
         let mut chi_offsets = Vec::with_capacity(n);
         let mut chi_slab = Vec::with_capacity(n.saturating_mul(2));
         let mut bond_residuals = vec![QuantizedBondAngleResiduals::ZERO; n];
         let default_geoms = DefaultNerfGeometries::new();
+        let default_chi_q = QuantizedAngle::from_radians(PI / 3.0);
+        let has_gaps = !gap_runs.is_empty();
 
-        // Single-pass closed-loop (decoder-synchronized) NeRF extraction and torsion quantization:
-        // Within each 25-residue anchor block, track the exact decoder backbone state `(curr_n, curr_ca, curr_c)`
-        // and carry `curr_phi_rad` in a scalar register so `(phi, psi, omega)` are quantized on the fly
-        // without allocating temporary `Vec<f32>` angle buffers.
         for (a_idx, anchor) in anchors.iter().enumerate() {
-            let block_start = a_idx * ANCHOR_STRIDE;
-            let block_end = ((a_idx + 1) * ANCHOR_STRIDE).min(n);
-            let mut state = ClosedLoopAnchorState::from_anchor(anchor, atoms, block_start);
+            let block_start = usize::from(anchor_residues[a_idx]);
+            let block_end = anchor_residues
+                .get(a_idx + 1)
+                .map_or(n, |&next_r| usize::from(next_r));
+            let prev_contiguous =
+                block_start > 0 && (!has_gaps || !has_gap_run_at_slice(&gap_runs, block_start));
+            let mut state =
+                ClosedLoopAnchorState::from_anchor(anchor, atoms, block_start, prev_contiguous);
 
             for r in block_start..block_end {
                 let phi_rad = state.phi_rad;
                 let (psi_rad, omega_rad) = if r + 1 < block_end {
                     state.step_intra_block_residue(
-                        &atoms[r],
                         &atoms[r + 1],
                         &default_geoms,
                         &mut bond_residuals[r..=r + 1],
                     )
-                } else if let Some(next_anchor) = anchors.get(a_idx + 1) {
-                    if dist_sq(atoms[r].c, next_anchor.n) <= MAX_PEPTIDE_BOND_GAP_SQ {
-                        let delta_c = interior_bond_angle(state.ca, state.c, next_anchor.n)
-                            - BOND_ANGLE_CA_C_N;
-                        bond_residuals[r].d_theta_c = quantize_bond_angle_residual(delta_c);
-                    }
+                } else if let Some(next_anchor) = anchors.get(a_idx + 1)
+                    && (!has_gaps || !has_gap_run_at_slice(&gap_runs, block_end))
+                {
+                    let delta_c =
+                        interior_bond_angle(state.ca, state.c, next_anchor.n) - BOND_ANGLE_CA_C_N;
+                    bond_residuals[r].d_theta_c = quantize_bond_angle_residual(delta_c);
                     (
                         dihedral_angle(state.n, state.ca, state.c, next_anchor.n),
                         dihedral_angle(state.ca, state.c, next_anchor.n, next_anchor.ca),
@@ -738,15 +1128,21 @@ impl AnchoredTorsionFrame {
                 };
 
                 let ss = classify_secondary_structure(phi_rad, psi_rad);
-                let rama_class = RamachandranClass::classify(seq[r], seq.get(r + 1).copied());
+                let rama_class = if has_gaps && has_gap_run_at_slice(&gap_runs, r + 1) {
+                    RamachandranClass::classify(seq[r], None)
+                } else {
+                    RamachandranClass::classify(seq[r], seq.get(r + 1).copied())
+                };
                 let chi_mask = ChiMask::for_residue(seq[r]);
 
                 chi_offsets.push(u32::try_from(chi_slab.len())?);
-                for c_idx in 0..chi_mask.count() {
-                    let rad = chi_radians_per_res
-                        .and_then(|v| v.get(r))
-                        .map_or(PI / 3.0, |chis| chis[c_idx]);
-                    chi_slab.push(QuantizedAngle::from_radians(rad));
+                let chi_count = chi_mask.count();
+                if let Some(chis) = chi_radians_per_res.and_then(|v| v.get(r)) {
+                    for &rad in chis.iter().take(chi_count) {
+                        chi_slab.push(QuantizedAngle::from_radians(rad));
+                    }
+                } else {
+                    chi_slab.extend(core::iter::repeat_n(default_chi_q, chi_count));
                 }
 
                 torsions.push(QuantizedResidueTorsion {
@@ -761,6 +1157,8 @@ impl AnchoredTorsionFrame {
 
         Ok(Self {
             anchors,
+            anchor_residues,
+            gap_runs,
             torsions,
             chi_offsets,
             chi_slab,
@@ -771,7 +1169,7 @@ impl AnchoredTorsionFrame {
 
     /// Synthesizes a smooth conformational hinge variant (`State 1`) directly in `self`'s (`State 0`)
     /// original crystal coordinate frame while preserving pre-hinge coordinates, `bond_residuals`,
-    /// and sidechain `chi_slab` (`3D-04`).
+    /// sidechain `chi_slab`, and rigid inter-segment translations across missing loops (`INV-MORPH-SE3-BREAK-DISJOINT-2`).
     #[expect(
         clippy::cast_precision_loss,
         reason = "Residue index i <= 65535 is exact in f32 for smooth trigonometric hinge synthesis"
@@ -785,9 +1183,10 @@ impl AnchoredTorsionFrame {
             );
         }
         let mut frame_1 = self.clone();
-        if n == 0 {
+        if n == 0 || frame_1.anchors.is_empty() {
             return Ok(frame_1);
         }
+        let atoms_0 = self.reconstruct_full(seq)?;
         let hinge_start = n / 3;
         let hinge_end = (n * 2) / 3;
         let span = (hinge_end.saturating_sub(hinge_start)).max(1) as f32;
@@ -806,38 +1205,84 @@ impl AnchoredTorsionFrame {
             t.rama_basin = quantize_rama_basin(phi_q, psi_q);
         }
 
-        let start_anchor = hinge_start / ANCHOR_STRIDE;
-        if start_anchor + 1 < frame_1.anchors.len() {
-            let start_res = start_anchor * ANCHOR_STRIDE;
-            let anchor0 = frame_1.anchors[start_anchor];
-            let (mut curr_n, mut curr_ca, mut curr_c) = (anchor0.n, anchor0.ca, anchor0.c);
-            for res_idx in start_res..(n - 1) {
-                let t = &frame_1.torsions[res_idx];
+        frame_1.propagate_hinged_anchors(&atoms_0, hinge_start);
+        Ok(frame_1)
+    }
+
+    fn propagate_hinged_anchors(&mut self, atoms_0: &[BackboneResidueAtoms], hinge_start: usize) {
+        let n = self.len();
+        let start_b = self.anchor_block_index(hinge_start);
+        let mut cum_rot = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut pivot_0 = [0.0f32; 3];
+        let mut pivot_1 = [0.0f32; 3];
+        let mut prev_triad = [
+            self.anchors[start_b].n,
+            self.anchors[start_b].ca,
+            self.anchors[start_b].c,
+        ];
+
+        for b in start_b..self.anchors.len() {
+            let bs = usize::from(self.anchor_residues[b]);
+            let be = self
+                .anchor_residues
+                .get(b + 1)
+                .map_or(n, |&nr| usize::from(nr));
+            let [mut curr_n, mut curr_ca, mut curr_c] = if b == start_b {
+                prev_triad
+            } else if self.is_peptide_contiguous(bs - 1) {
+                let t = &self.torsions[bs - 1];
                 let (sin_psi, cos_psi) = t.psi.to_radians().sin_cos();
-                let omega = t.omega.to_radians();
-                (curr_n, curr_ca, curr_c) = frame_1.propagate_next_backbone_step(
+                let stepped = self.propagate_next_backbone_step(
+                    bs - 1,
+                    prev_triad,
+                    sin_psi,
+                    cos_psi,
+                    t.omega.to_radians(),
+                );
+                self.anchors[b] = RigidAnchor {
+                    n: stepped.0,
+                    ca: stepped.1,
+                    c: stepped.2,
+                };
+                [stepped.0, stepped.1, stepped.2]
+            } else {
+                let orig = self.anchors[b];
+                let moved = RigidAnchor {
+                    n: apply_se3_point(cum_rot, pivot_0, pivot_1, orig.n),
+                    ca: apply_se3_point(cum_rot, pivot_0, pivot_1, orig.ca),
+                    c: apply_se3_point(cum_rot, pivot_0, pivot_1, orig.c),
+                };
+                self.anchors[b] = moved;
+                [moved.n, moved.ca, moved.c]
+            };
+
+            for res_idx in bs..be.saturating_sub(1) {
+                let t = &self.torsions[res_idx];
+                let (sin_psi, cos_psi) = t.psi.to_radians().sin_cos();
+                (curr_n, curr_ca, curr_c) = self.propagate_next_backbone_step(
                     res_idx,
                     [curr_n, curr_ca, curr_c],
                     sin_psi,
                     cos_psi,
-                    omega,
+                    t.omega.to_radians(),
                 );
-                if (res_idx + 1).is_multiple_of(ANCHOR_STRIDE) {
-                    let next_a_idx = (res_idx + 1) / ANCHOR_STRIDE;
-                    frame_1.anchors[next_a_idx] = RigidAnchor {
-                        n: curr_n,
-                        ca: curr_ca,
-                        c: curr_c,
-                    };
-                }
             }
+            prev_triad = [curr_n, curr_ca, curr_c];
+            let last_r = be - 1;
+            let r0 =
+                triad_orthonormal_basis(atoms_0[last_r].n, atoms_0[last_r].ca, atoms_0[last_r].c);
+            let r1 = triad_orthonormal_basis(curr_n, curr_ca, curr_c);
+            cum_rot = mul_mat3_transpose_b(r1, r0);
+            pivot_0 = atoms_0[last_r].ca;
+            pivot_1 = curr_ca;
         }
-        Ok(frame_1)
     }
 
     /// Re-anchors a domain sub-segment `range: Range<usize>` (`0 <= start < end <= len`) in
-    /// $O(\text{domain\_len})$ time by reconstructing `[start..end)` from the nearest preceding
-    /// 25-residue anchor checkpoint.
+    /// $O(\text{domain\_len})$ time without double-quantizing internal torsions: rebases
+    /// `anchor_residues` inside `(start..end)`, materializes exact reconstructed `(N, CA, C)` at
+    /// `start` as `anchor[0]` if `start` was mid-block, and rebases `gap_runs` strictly inside
+    /// `(start + 1)..end` (`INV-MORPH-SE3-BREAK-DISJOINT-2`).
     pub fn slice_domain(
         &self,
         full_seq: &[Residue],
@@ -859,24 +1304,125 @@ impl AnchoredTorsionFrame {
         if range == (0..self.len()) {
             return Ok((full_seq.to_vec(), self.clone()));
         }
-        let domain_atoms = self.reconstruct_segment(full_seq, range.clone())?;
+
+        let start = range.start;
+        let end = range.end;
+        let slice_len = range.len();
         let domain_seq = full_seq[range.clone()].to_vec();
-        let mut domain_frame = Self::from_cartesian(&domain_seq, &domain_atoms, None)?;
-        if self.quality_q.len() == self.len() {
-            domain_frame.quality_q = self.quality_q[range.clone()].to_vec();
+
+        let first_anchor = if let Some(existing_idx) = u16::try_from(start)
+            .ok()
+            .and_then(|s_u16| self.anchor_residues.binary_search(&s_u16).ok())
+        {
+            self.anchors[existing_idx]
+        } else {
+            let first_atom = &self.reconstruct_segment(full_seq, start..start + 1)?[0];
+            RigidAnchor {
+                n: first_atom.n,
+                ca: first_atom.ca,
+                c: first_atom.c,
+            }
+        };
+
+        let mut anchors = vec![first_anchor];
+        let mut anchor_residues = vec![0u16];
+        for (idx, &a_res) in self.anchor_residues.iter().enumerate() {
+            let a_usize = usize::from(a_res);
+            if a_usize > start && a_usize < end {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "a_usize - start < end <= u16::MAX"
+                )]
+                anchor_residues.push((a_usize - start) as u16);
+                anchors.push(self.anchors[idx]);
+            }
         }
-        for (dom_r, src_r) in range.enumerate() {
-            let dst_start = domain_frame.chi_offsets[dom_r] as usize;
-            let src_chis = self.chi_angles(src_r);
-            domain_frame.chi_slab[dst_start..dst_start + src_chis.len()].copy_from_slice(src_chis);
+
+        let gap_runs: Vec<PolymerGapRun> = self
+            .gap_runs
+            .iter()
+            .filter_map(|g| {
+                let idx = usize::from(g.atom_idx);
+                if idx > start && idx < end {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "idx - start < end <= u16::MAX"
+                    )]
+                    Some(PolymerGapRun::new((idx - start) as u16, g.missing_residues))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut torsions = self.torsions[range.clone()].to_vec();
+        let last_atom = &self.reconstruct_segment(full_seq, (end - 1)..end)?[0];
+        let end_psi_rad = dihedral_angle(last_atom.n, last_atom.ca, last_atom.c, last_atom.o) - PI;
+        torsions[slice_len - 1].psi = QuantizedAngle::from_radians(end_psi_rad);
+        torsions[slice_len - 1].omega = QuantizedAngle::from_radians(PI);
+
+        let mut bond_residuals = if self.bond_residuals.len() == self.len() {
+            self.bond_residuals[range.clone()].to_vec()
+        } else {
+            vec![QuantizedBondAngleResiduals::ZERO; slice_len]
+        };
+        bond_residuals[0].d_theta_n = 0;
+        bond_residuals[slice_len - 1].d_theta_c = 0;
+
+        let mut chi_offsets = Vec::with_capacity(slice_len);
+        let mut chi_slab = Vec::new();
+        for src_r in range.clone() {
+            chi_offsets.push(u32::try_from(chi_slab.len())?);
+            chi_slab.extend_from_slice(self.chi_angles(src_r));
         }
-        Ok((domain_seq, domain_frame))
+
+        let quality_q = if self.quality_q.len() == self.len() {
+            self.quality_q[range].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        Ok((
+            domain_seq,
+            Self {
+                anchors,
+                anchor_residues,
+                gap_runs,
+                torsions,
+                chi_offsets,
+                chi_slab,
+                bond_residuals,
+                quality_q,
+            },
+        ))
     }
 
     /// Forward Kinematics (`NeRF`): Reconstructs the entire protein backbone `[0..len)`
     /// by resetting to the exact `RigidAnchor` every `ANCHOR_STRIDE = 25` residues.
     pub fn reconstruct_full(&self, seq: &[Residue]) -> anyhow::Result<Vec<BackboneResidueAtoms>> {
         self.reconstruct_segment(seq, 0..self.len())
+    }
+
+    #[inline]
+    fn anchor_block_bounds(
+        &self,
+        anchor_idx: usize,
+        uniform: bool,
+        total_len: usize,
+    ) -> (usize, usize) {
+        if uniform {
+            (
+                anchor_idx * ANCHOR_STRIDE,
+                ((anchor_idx + 1) * ANCHOR_STRIDE).min(total_len),
+            )
+        } else {
+            let bs = usize::from(self.anchor_residues[anchor_idx]);
+            let fbe = self
+                .anchor_residues
+                .get(anchor_idx + 1)
+                .map_or(total_len, |&nr| usize::from(nr));
+            (bs, fbe)
+        }
     }
 
     /// Local Segment Forward Kinematics:
@@ -899,8 +1445,15 @@ impl AnchoredTorsionFrame {
             anyhow::bail!("Segment {range:?} exceeds frame len {total_len}");
         }
 
-        let start_anchor_idx = range.start / ANCHOR_STRIDE;
-        let end_anchor_idx = (range.end - 1) / ANCHOR_STRIDE;
+        let uniform = self.has_uniform_anchor_stride();
+        let (start_anchor_idx, end_anchor_idx) = if uniform {
+            (range.start / ANCHOR_STRIDE, (range.end - 1) / ANCHOR_STRIDE)
+        } else {
+            (
+                self.anchor_block_index(range.start),
+                self.anchor_block_index(range.end - 1),
+            )
+        };
 
         let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
         let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
@@ -911,14 +1464,12 @@ impl AnchoredTorsionFrame {
         let mut out = Vec::with_capacity(range.len());
 
         for anchor_idx in start_anchor_idx..=end_anchor_idx {
-            let block_start = anchor_idx * ANCHOR_STRIDE;
-            let full_block_end = ((anchor_idx + 1) * ANCHOR_STRIDE).min(total_len);
+            let (block_start, full_block_end) =
+                self.anchor_block_bounds(anchor_idx, uniform, total_len);
             let block_end = full_block_end.min(range.end);
 
             let anchor = &self.anchors[anchor_idx];
-            let mut curr_n = anchor.n;
-            let mut curr_ca = anchor.ca;
-            let mut curr_c = anchor.c;
+            let (mut curr_n, mut curr_ca, mut curr_c) = (anchor.n, anchor.ca, anchor.c);
 
             for (offset, (&res_aa, t)) in seq[block_start..block_end]
                 .iter()
@@ -926,18 +1477,12 @@ impl AnchoredTorsionFrame {
                 .enumerate()
             {
                 let res_idx = block_start + offset;
-                let psi = t.psi.to_radians();
-                let omega = t.omega.to_radians();
-                let (sin_psi, cos_psi) = psi.sin_cos();
+                let (sin_psi, cos_psi) = t.psi.to_radians().sin_cos();
 
                 if res_idx >= range.start {
-                    // Place carbonyl oxygen O_r using dihedral(N_r, Ca_r, C_r, O_r) = psi_r + PI:
-                    // sin(psi + PI) = -sin(psi), cos(psi + PI) = -cos(psi)
                     let o_pos = nerf_place_atom_with_sincos(
                         curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi,
                     );
-
-                    // Place (2S) L-amino acid C_beta around (N_r, C_r, Ca_r), with Proline endocyclic geometry
                     let cb_pos = match res_aa {
                         Residue::G => curr_ca,
                         Residue::P => nerf_place_atom_with_sincos(
@@ -952,7 +1497,6 @@ impl AnchoredTorsionFrame {
                             curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos,
                         ),
                     };
-
                     out.push(BackboneResidueAtoms {
                         n: curr_n,
                         ca: curr_ca,
@@ -962,31 +1506,25 @@ impl AnchoredTorsionFrame {
                     });
                 }
 
-                // Propagate to residue res_idx + 1 if within the same anchor block
                 if res_idx + 1 < block_end {
-                    let (next_n, next_ca, next_c) = self.propagate_next_backbone_step(
+                    (curr_n, curr_ca, curr_c) = self.propagate_next_backbone_step(
                         res_idx,
                         [curr_n, curr_ca, curr_c],
                         sin_psi,
                         cos_psi,
-                        omega,
+                        t.omega.to_radians(),
                     );
-                    curr_n = next_n;
-                    curr_ca = next_ca;
-                    curr_c = next_c;
                 }
             }
 
-            // At internal anchor block boundaries (block_end == full_block_end and anchor_idx + 1 < anchors.len()),
-            // synchronize the block-terminal carbonyl oxygen O_r directly with the next block's anchor nitrogen N_{r+1},
-            // falling back to psi_r + PI only at the true chain C-terminus.
             if block_end == full_block_end
                 && block_end > range.start
+                && (uniform || self.is_peptide_contiguous(full_block_end - 1))
                 && let Some(next_anchor) = self.anchors.get(anchor_idx + 1)
                 && let Some(boundary_atom) = out.last_mut()
             {
-                let boundary_psi = self.torsions[full_block_end - 1].psi.to_radians();
-                let (sin_psi, cos_psi) = boundary_psi.sin_cos();
+                let (sin_psi, cos_psi) =
+                    self.torsions[full_block_end - 1].psi.to_radians().sin_cos();
                 boundary_atom.o = place_carbonyl_o_from_next_n(
                     boundary_atom.n,
                     boundary_atom.ca,
@@ -1041,8 +1579,8 @@ impl AnchoredTorsionFrame {
             &mut heap_masks
         };
 
-        let mut min_b = num_anchors;
-        let mut max_b = 0usize;
+        let uniform = self.has_uniform_anchor_stride();
+        let (mut min_b, mut max_b) = (num_anchors, 0usize);
         for &rel_pos_u16 in cand_flat {
             let rel_pos = usize::from(rel_pos_u16);
             if rel_pos >= sub_seq.len() {
@@ -1052,8 +1590,12 @@ impl AnchoredTorsionFrame {
                 );
             }
             let frame_idx = frame_offset + rel_pos;
-            let b = frame_idx / ANCHOR_STRIDE;
-            let intra = frame_idx % ANCHOR_STRIDE;
+            let (b, intra) = if uniform {
+                (frame_idx / ANCHOR_STRIDE, frame_idx % ANCHOR_STRIDE)
+            } else {
+                let bi = self.anchor_block_index(frame_idx);
+                (bi, frame_idx - usize::from(self.anchor_residues[bi]))
+            };
             block_masks[b] |= 1u32 << intra;
             min_b = min_b.min(b);
             max_b = max_b.max(b);
@@ -1069,15 +1611,14 @@ impl AnchoredTorsionFrame {
                 continue;
             }
             let b = min_b + b_offset;
-            let block_start = b * ANCHOR_STRIDE;
+            let (block_start, full_block_end) = self.anchor_block_bounds(b, uniform, total_len);
             let max_intra = 31 - (mask.leading_zeros() as usize);
-            let block_end = (block_start + max_intra + 1).min(total_len);
+            let block_end = (block_start + max_intra + 1).min(full_block_end);
             let anchor = &self.anchors[b];
             let (mut curr_n, mut curr_ca, mut curr_c) = (anchor.n, anchor.ca, anchor.c);
 
             for res_idx in block_start..block_end {
-                let intra = res_idx - block_start;
-                if (mask & (1u32 << intra)) != 0 {
+                if (mask & (1u32 << (res_idx - block_start))) != 0 {
                     let rel_idx = res_idx - frame_offset;
                     let cb_pos = match sub_seq[rel_idx] {
                         Residue::G => curr_ca,
@@ -1103,13 +1644,12 @@ impl AnchoredTorsionFrame {
                 if res_idx + 1 < block_end {
                     let t = &self.torsions[res_idx];
                     let (sin_psi, cos_psi) = t.psi.to_radians().sin_cos();
-                    let omega = t.omega.to_radians();
                     (curr_n, curr_ca, curr_c) = self.propagate_next_backbone_step(
                         res_idx,
                         [curr_n, curr_ca, curr_c],
                         sin_psi,
                         cos_psi,
-                        omega,
+                        t.omega.to_radians(),
                     );
                 }
             }
@@ -1474,6 +2014,66 @@ pub fn normalize(v: [f32; 3]) -> [f32; 3] {
     [v[0] / len, v[1] / len, v[2] / len]
 }
 
+#[inline]
+fn triad_orthonormal_basis(n: [f32; 3], ca: [f32; 3], c: [f32; 3]) -> [[f32; 3]; 3] {
+    let e1 = normalize(sub(c, ca));
+    let vn = normalize(sub(n, ca));
+    let w = cross(e1, vn);
+    let w_len_sq = dot(w, w);
+    let e3 = if w_len_sq > 1e-12 {
+        let inv = w_len_sq.sqrt().recip();
+        [w[0] * inv, w[1] * inv, w[2] * inv]
+    } else {
+        let axis = if e1[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        normalize(cross(e1, axis))
+    };
+    let e2 = normalize(cross(e3, e1));
+    [
+        [e1[0], e2[0], e3[0]],
+        [e1[1], e2[1], e3[1]],
+        [e1[2], e2[2], e3[2]],
+    ]
+}
+
+#[inline]
+fn mul_mat3_transpose_b(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut out = [[0.0f32; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0].mul_add(b[c][0], a[r][1].mul_add(b[c][1], a[r][2] * b[c][2]));
+        }
+    }
+    out
+}
+
+#[inline]
+fn apply_se3_point(
+    rot: [[f32; 3]; 3],
+    pivot_0: [f32; 3],
+    pivot_1: [f32; 3],
+    pt: [f32; 3],
+) -> [f32; 3] {
+    let d = sub(pt, pivot_0);
+    [
+        rot[0][0].mul_add(
+            d[0],
+            rot[0][1].mul_add(d[1], rot[0][2].mul_add(d[2], pivot_1[0])),
+        ),
+        rot[1][0].mul_add(
+            d[0],
+            rot[1][1].mul_add(d[1], rot[1][2].mul_add(d[2], pivot_1[1])),
+        ),
+        rot[2][0].mul_add(
+            d[0],
+            rot[2][1].mul_add(d[1], rot[2][2].mul_add(d[2], pivot_1[2])),
+        ),
+    ]
+}
+
 pub use crate::metrics::*;
 
 #[cfg(test)]
@@ -1537,5 +2137,118 @@ mod tests {
                 boundary_r + 1
             );
         }
+    }
+
+    #[test]
+    fn test_two_helices_missing_18a_loop_counterexample_and_slice_domain() {
+        let seq: Vec<Residue> = (0..30).map(|i| Residue::ALL[i % 20]).collect();
+        let angles: Vec<(f32, f32, f32)> = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); 30];
+        let helix_a = synthesize_ideal_backbone(&seq[0..6], &angles[0..6]);
+        let mut helix_b = synthesize_ideal_backbone(&seq[6..30], &angles[6..30]);
+        let c5 = helix_a[5].c;
+        let shift = [
+            c5[0] + 18.0 - helix_b[0].n[0],
+            c5[1] - helix_b[0].n[1],
+            c5[2] - helix_b[0].n[2],
+        ];
+        for atom in &mut helix_b {
+            for coord in [
+                &mut atom.n,
+                &mut atom.ca,
+                &mut atom.c,
+                &mut atom.o,
+                &mut atom.cb,
+            ] {
+                coord[0] += shift[0];
+                coord[1] += shift[1];
+                coord[2] += shift[2];
+            }
+        }
+        let mut orig_atoms = helix_a;
+        orig_atoms.extend_from_slice(&helix_b);
+        assert!((dist(orig_atoms[5].c, orig_atoms[6].n) - 18.0).abs() < 1e-4);
+
+        let gap_runs = [PolymerGapRun::new(6, 12)];
+        let frame =
+            AnchoredTorsionFrame::from_cartesian_with_gaps(&seq, &orig_atoms, None, &gap_runs)
+                .expect("from_cartesian_with_gaps");
+        assert_eq!(frame.anchor_residues, vec![0, 6]);
+        assert_eq!(frame.gap_runs, gap_runs);
+        assert!(!frame.is_peptide_contiguous(5));
+        assert!(frame.is_peptide_contiguous(24));
+        assert_eq!(frame.polymer_offset_0based(5), 5);
+        assert_eq!(frame.polymer_offset_0based(6), 18);
+        assert_eq!(frame.polymer_sep(5, 6), 13);
+        assert_eq!(frame.polymer_span_len(), 42);
+
+        let encoded = frame.to_bytes();
+        let decoded = AnchoredTorsionFrame::from_bytes(&encoded).expect("v3 from_bytes");
+        assert_eq!(decoded, frame);
+
+        let recon = decoded.reconstruct_full(&seq).expect("reconstruct_full");
+        let rmsd_backbone = compute_backbone_rmsd(&orig_atoms, &recon);
+        assert!(
+            rmsd_backbone < 0.05,
+            "Expected < 0.05 Å backbone RMSD across 30-residue gapped chain, got {rmsd_backbone}"
+        );
+        for r in 0..30 {
+            let o_err = dist(orig_atoms[r].o, recon[r].o);
+            assert!(
+                o_err < 0.05,
+                "Expected < 0.05 Å carbonyl O error at residue {r}, got {o_err}"
+            );
+        }
+        let gap_dist = dist(recon[5].c, recon[6].n);
+        assert!(
+            (gap_dist - 18.0).abs() < 0.02,
+            "Expected ~18.0 Å chain break across r=5->6, got {gap_dist}"
+        );
+        let step_24_25 = dist(recon[24].c, recon[25].n);
+        assert!(
+            (step_24_25 - BOND_LEN_C_N).abs() < 0.02,
+            "Expected continuous 1.329 Å peptide bond at r=24->25, got {step_24_25}"
+        );
+
+        let (sub_seq, sub_frame) = decoded.slice_domain(&seq, 4..28).expect("slice_domain");
+        assert_eq!(sub_frame.anchor_residues, vec![0, 2]);
+        assert_eq!(sub_frame.gap_runs, vec![PolymerGapRun::new(2, 12)]);
+        let sub_recon = sub_frame
+            .reconstruct_full(&sub_seq)
+            .expect("sub reconstruct");
+        assert!(compute_backbone_rmsd(&orig_atoms[4..28], &sub_recon) < 0.05);
+        assert!((dist(sub_recon[1].c, sub_recon[2].n) - 18.0).abs() < 0.02);
+
+        let hinged = decoded
+            .synthesize_hinged_variant(&seq)
+            .expect("hinged variant");
+        let hinged_atoms = hinged.reconstruct_full(&seq).expect("hinged reconstruct");
+        assert!(
+            (dist(hinged_atoms[5].c, hinged_atoms[6].n) - 18.0).abs() < 0.05,
+            "Hinged variant must preserve 18.0 Å missing-loop jump"
+        );
+    }
+
+    #[test]
+    fn test_physical_break_at_anchor_multiple_25_is_recorded() {
+        let seq: Vec<Residue> = (0..35).map(|i| Residue::ALL[i % 20]).collect();
+        let angles: Vec<(f32, f32, f32)> = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); 35];
+        let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+        for atom in &mut atoms[25..] {
+            for coord in [
+                &mut atom.n,
+                &mut atom.ca,
+                &mut atom.c,
+                &mut atom.o,
+                &mut atom.cb,
+            ] {
+                coord[0] += 15.0;
+            }
+        }
+        let frame = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("frame");
+        assert_eq!(frame.anchor_residues, vec![0, 25]);
+        assert_eq!(frame.gap_runs, vec![PolymerGapRun::new(25, 0)]);
+        assert!(!frame.is_peptide_contiguous(24));
+        let recon = frame.reconstruct_full(&seq).expect("recon");
+        assert!(compute_backbone_rmsd(&atoms, &recon) < 0.05);
     }
 }

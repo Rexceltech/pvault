@@ -145,7 +145,7 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
         license_col_offset: 0, // Legacy 6-column .p3d file
         cofactor_arena_offset: 0,
         cofactor_index_byte_len: 0,
-        reserved: [0; 4],
+        gap_arena_offset: 0,
     };
     let legacy_buf: &mut [u8] = bytemuck::cast_slice_mut(&mut legacy_blocks);
     // SourceKind is column 2 (offset 192)

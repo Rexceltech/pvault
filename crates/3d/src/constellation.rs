@@ -15,7 +15,9 @@
 
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq};
 use core::num::NonZeroU16;
-use pvault_core::types::Residue;
+use pvault_core::types::{
+    PolymerGapRun, Residue, polymer_offset_0based_slice, translate_canonical_1based_exact,
+};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of pairwise distance constraints permitted in a single [`ConstellationSpec`] (`6`).
@@ -291,19 +293,38 @@ impl ConstellationSpec {
     #[inline]
     #[must_use]
     pub fn matches_stage1_residues(&self, residues: &[Residue], span_start_0based: u16) -> bool {
-        if usize::from(self.total_required_aa) > residues.len() {
+        self.matches_stage1_residues_with_gaps(residues, span_start_0based, &[])
+    }
+
+    /// Polymer-gap-aware Stage-1 residue prefilter (`INV-P3D-GAP-RUN-BIJECTION-4`).
+    #[inline]
+    #[must_use]
+    pub fn matches_stage1_residues_with_gaps(
+        &self,
+        residues: &[Residue],
+        span_start_0based: u16,
+        gap_runs: &[PolymerGapRun],
+    ) -> bool {
+        if usize::from(self.total_required_aa) > residues.len()
+            || u16::try_from(residues.len()).is_err()
+        {
             return false;
         }
 
         let nodes = self.nodes();
-        let span_off = usize::from(span_start_0based);
         for node in nodes {
             if let Some(pos_1based) = node.pos_1based {
-                let target_0based = usize::from(pos_1based.get() - 1);
-                let Some(rel) = target_0based.checked_sub(span_off) else {
+                let p1 = usize::from(pos_1based.get());
+                let Some(rel_range) = translate_canonical_1based_exact(
+                    span_start_0based,
+                    residues.len(),
+                    gap_runs,
+                    p1,
+                    p1,
+                ) else {
                     return false;
                 };
-                if residues.get(rel) != Some(&node.residue) {
+                if residues.get(rel_range.start) != Some(&node.residue) {
                     return false;
                 }
             }
@@ -341,9 +362,21 @@ impl ConstellationSpec {
         atoms: &[BackboneResidueAtoms],
         span_start_0based: u16,
     ) -> bool {
+        self.matches_stage2_atoms_with_gaps(residues, atoms, span_start_0based, &[])
+    }
+
+    /// Polymer-gap-aware variant of [`Self::matches_stage2_atoms`].
+    #[must_use]
+    pub fn matches_stage2_atoms_with_gaps(
+        &self,
+        residues: &[Residue],
+        atoms: &[BackboneResidueAtoms],
+        span_start_0based: u16,
+        gap_runs: &[PolymerGapRun],
+    ) -> bool {
         let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
         let mut cands = CandidateTable::default();
-        if !self.collect_candidates(&residues[..len], span_start_0based, &mut cands) {
+        if !self.collect_candidates(&residues[..len], span_start_0based, gap_runs, &mut cands) {
             return false;
         }
         let mut coords = CandidateCoordBuf::default();
@@ -370,8 +403,15 @@ impl ConstellationSpec {
             );
         }
         let len = residues.len().min(usize::from(u16::MAX));
+        let rebased_gaps;
+        let active_gaps: &[PolymerGapRun] = if frame_offset == 0 && sub_end == frame.len() {
+            &frame.gap_runs
+        } else {
+            rebased_gaps = rebase_subslice_gaps(&frame.gap_runs, frame_offset, sub_end);
+            &rebased_gaps
+        };
         let mut cands = CandidateTable::default();
-        if !self.collect_candidates(&residues[..len], span_start_0based, &mut cands) {
+        if !self.collect_candidates(&residues[..len], span_start_0based, active_gaps, &mut cands) {
             return Ok(false);
         }
         let mut coords = CandidateCoordBuf::default();
@@ -389,9 +429,21 @@ impl ConstellationSpec {
         atoms: &[BackboneResidueAtoms],
         span_start_0based: u16,
     ) -> Option<Vec<ConstellationConstraintMatchDto>> {
+        self.evaluate_stage2_match_with_gaps(residues, atoms, span_start_0based, &[])
+    }
+
+    /// Polymer-gap-aware variant of [`Self::evaluate_stage2_match`].
+    #[must_use]
+    pub fn evaluate_stage2_match_with_gaps(
+        &self,
+        residues: &[Residue],
+        atoms: &[BackboneResidueAtoms],
+        span_start_0based: u16,
+        gap_runs: &[PolymerGapRun],
+    ) -> Option<Vec<ConstellationConstraintMatchDto>> {
         let len = residues.len().min(atoms.len()).min(usize::from(u16::MAX));
         let mut cands = CandidateTable::default();
-        if !self.collect_candidates(&residues[..len], span_start_0based, &mut cands) {
+        if !self.collect_candidates(&residues[..len], span_start_0based, gap_runs, &mut cands) {
             return None;
         }
         let mut coords = CandidateCoordBuf::default();
@@ -402,6 +454,7 @@ impl ConstellationSpec {
             &assigned_cand_idx,
             coords.slice(),
             span_start_0based,
+            gap_runs,
         ))
     }
 
@@ -423,8 +476,15 @@ impl ConstellationSpec {
             );
         }
         let len = residues.len().min(usize::from(u16::MAX));
+        let rebased_gaps;
+        let active_gaps: &[PolymerGapRun] = if frame_offset == 0 && sub_end == frame.len() {
+            &frame.gap_runs
+        } else {
+            rebased_gaps = rebase_subslice_gaps(&frame.gap_runs, frame_offset, sub_end);
+            &rebased_gaps
+        };
         let mut cands = CandidateTable::default();
-        if !self.collect_candidates(&residues[..len], span_start_0based, &mut cands) {
+        if !self.collect_candidates(&residues[..len], span_start_0based, active_gaps, &mut cands) {
             return Ok(None);
         }
         let mut coords = CandidateCoordBuf::default();
@@ -439,6 +499,7 @@ impl ConstellationSpec {
             &assigned_cand_idx,
             coords.slice(),
             span_start_0based,
+            active_gaps,
         )))
     }
 
@@ -448,6 +509,7 @@ impl ConstellationSpec {
         assigned_cand_idx: &[usize; MAX_CONSTELLATION_NODES],
         cand_ca_cb: &[[[f32; 3]; 2]],
         span_start_0based: u16,
+        gap_runs: &[PolymerGapRun],
     ) -> Vec<ConstellationConstraintMatchDto> {
         let constraints = self.constraints();
         let mut out = Vec::with_capacity(constraints.len());
@@ -459,10 +521,20 @@ impl ConstellationSpec {
             let coord_b = cand_ca_cb[assigned_cand_idx[node_b]][slot];
             let dist = dist_sq(coord_a, coord_b).sqrt();
             let dist_rounded = (dist * 1000.0).round() / 1000.0;
-            let pos_a_1based = assigned_pos[node_a]
+            let poly_off_a = u16::try_from(polymer_offset_0based_slice(
+                gap_runs,
+                usize::from(assigned_pos[node_a]),
+            ))
+            .unwrap_or(u16::MAX);
+            let poly_off_b = u16::try_from(polymer_offset_0based_slice(
+                gap_runs,
+                usize::from(assigned_pos[node_b]),
+            ))
+            .unwrap_or(u16::MAX);
+            let pos_a_1based = poly_off_a
                 .saturating_add(span_start_0based)
                 .saturating_add(1);
-            let pos_b_1based = assigned_pos[node_b]
+            let pos_b_1based = poly_off_b
                 .saturating_add(span_start_0based)
                 .saturating_add(1);
             out.push(ConstellationConstraintMatchDto {
@@ -481,6 +553,7 @@ impl ConstellationSpec {
         &self,
         residues: &[Residue],
         span_start_0based: u16,
+        gap_runs: &[PolymerGapRun],
         out: &mut CandidateTable,
     ) -> bool {
         let len = residues.len().min(usize::from(u16::MAX));
@@ -489,19 +562,24 @@ impl ConstellationSpec {
         if n_nodes == 0 || len < n_nodes {
             return false;
         }
+        if u16::try_from(len).is_err() {
+            return false;
+        }
 
-        let span_off = usize::from(span_start_0based);
         for (v, node) in nodes.iter().enumerate() {
             let start_len = out.len();
             out.offsets[v] = start_len;
             if let Some(pos_1based) = node.pos_1based {
-                let target_0based = usize::from(pos_1based.get() - 1);
-                if let Some(rel) = target_0based.checked_sub(span_off)
-                    && rel < len
-                    && residues[rel] == node.residue
+                let p1 = usize::from(pos_1based.get());
+                if let Some(rel_range) =
+                    translate_canonical_1based_exact(span_start_0based, len, gap_runs, p1, p1)
+                    && residues[rel_range.start] == node.residue
                 {
-                    #[expect(clippy::cast_possible_truncation, reason = "rel < len <= u16::MAX")]
-                    out.push(rel as u16);
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "rel_range.start < len <= u16::MAX"
+                    )]
+                    out.push(rel_range.start as u16);
                 }
             } else if let Some(prev_v) = (0..v)
                 .find(|&pv| nodes[pv].pos_1based.is_none() && nodes[pv].residue == node.residue)
@@ -609,6 +687,33 @@ impl ConstellationSpec {
 }
 
 const STACK_CAND_CAP: usize = 128;
+
+#[inline]
+fn rebase_subslice_gaps(
+    gap_runs: &[PolymerGapRun],
+    frame_offset: usize,
+    sub_end: usize,
+) -> Vec<PolymerGapRun> {
+    if gap_runs.is_empty() {
+        return Vec::new();
+    }
+    gap_runs
+        .iter()
+        .filter_map(|g| {
+            let idx = usize::from(g.atom_idx);
+            if idx > frame_offset && idx < sub_end {
+                u16::try_from(idx - frame_offset)
+                    .ok()
+                    .map(|rel| PolymerGapRun {
+                        atom_idx: rel,
+                        missing_residues: g.missing_residues,
+                    })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
 
 struct CandidateTable {
     offsets: [usize; MAX_CONSTELLATION_NODES + 1],

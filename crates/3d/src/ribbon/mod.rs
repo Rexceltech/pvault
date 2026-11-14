@@ -440,7 +440,7 @@ pub(super) fn classify_target_column(
         return TargetColumnClass::Absent;
     };
     let Some(&tb) = target.get(col_idx) else {
-        return TargetColumnClass::Absent;
+        return TargetColumnClass::Gap;
     };
     if tb == b'-' || tb == b'.' {
         return TargetColumnClass::Gap;
@@ -773,7 +773,7 @@ pub fn build_ribbon_mesh(spec: &RibbonMeshSpec<'_>) -> RibbonMesh {
 
     let valid_target = spec
         .target_aligned_ascii
-        .filter(|t| t.len() == spec.seq.len());
+        .filter(|t| !t.is_empty() && t.len() <= spec.seq.len());
     let active_seq = build_active_residue_vec(
         &spec.seq[..n],
         valid_target,
@@ -885,7 +885,7 @@ pub fn recolor_ribbon_mesh_in_place(mesh: &mut RibbonMesh, spec: &RibbonMeshSpec
     let n = spec.seq.len().max(spec.atoms.len()).max(1);
     let valid_target = spec
         .target_aligned_ascii
-        .filter(|t| t.len() == spec.seq.len());
+        .filter(|t| !t.is_empty() && t.len() <= spec.seq.len());
     let active_seq = build_active_residue_vec(
         spec.seq,
         valid_target,
