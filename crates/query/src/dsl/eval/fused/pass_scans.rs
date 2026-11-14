@@ -442,10 +442,11 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             if let Some(soa_view) = &soa
-                && !soa_view.evaluate_member(
+                && !soa_view.evaluate_member_for_cluster(
                     &plan.compiled_exact_biophys,
                     raw_id as usize,
                     entry.seq_len,
+                    usize::try_from(cid.get()).unwrap_or(usize::MAX),
                 )
             {
                 continue;

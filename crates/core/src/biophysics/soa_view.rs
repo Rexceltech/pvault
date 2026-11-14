@@ -830,6 +830,32 @@ impl<'a> SoaBiophysView<'a> {
         self.evaluate_member_with_mass(preds, seq_idx, seq_len, mass_q)
     }
 
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s for a sequence `seq_idx` belonging
+    /// to `cluster_idx`, resolving `mean_res_mass_q` from `MeanResidueMass` for singletons and
+    /// `cluster_mean_res_mass_q[cluster_idx]` for multi-member sequences.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_member_for_cluster(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_idx: usize,
+        seq_len: u16,
+        cluster_idx: usize,
+    ) -> bool {
+        let mass_q = if seq_idx >= self.multi_member_seq_end {
+            self.columns[BiophysicsColumnId::MeanResidueMass.as_usize()]
+                .get(seq_idx - self.multi_member_seq_end)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            self.cluster_mean_res_mass_q()
+                .get(cluster_idx)
+                .copied()
+                .unwrap_or(0)
+        };
+        self.evaluate_member_with_mass(preds, seq_idx, seq_len, mass_q)
+    }
+
     /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s for a single sequence `seq_idx`
     /// with an explicit `mean_res_mass_q: u8` (`INV-SOA-COL13-SINGLETON`).
     #[inline]

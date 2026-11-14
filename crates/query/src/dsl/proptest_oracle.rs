@@ -538,7 +538,6 @@ proptest! {
 }
 
 #[test]
-#[ignore = "RM-122 Finding 4: Not(MolecularWeightDa Between) inside OR drops matching TaxId==9606 rows"]
 fn proptest_oracle_repro_finding4_mw_negated_between() {
     let fixture = &*ORACLE_FIXTURE;
     let expr = FilterExpr::Or(vec![
