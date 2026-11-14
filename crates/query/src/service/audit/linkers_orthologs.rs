@@ -267,7 +267,7 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         if let Some(p3d) = spine.pre_resolved_3d.as_ref()
-            && p3d.resolved_3d.span.is_none_or(|s| s.start.0 == 0)
+            && p3d.resolved_3d.span.is_none_or(|s| s.start().get() == 0)
             && p3d.active_3d_residues().len() >= max_canon_end
         {
             let spans = project_canonical_domains_with_parent(
@@ -370,7 +370,7 @@ impl<S: VaultStorage> VaultService<S> {
                 pvault_storage::metadata::index::parse_accession_residue_span(&acc)
             {
                 spans.push(ResolvedDomainRecord {
-                    canon_span_1based: [sp.start.0.saturating_add(1), sp.end_exclusive()],
+                    canon_span_1based: [sp.start_1based(), sp.end_1based()],
                     seq_id: Some(seq_id),
                 });
             }

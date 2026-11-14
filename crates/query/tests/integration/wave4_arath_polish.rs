@@ -11,8 +11,8 @@ use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
 };
 use pvault_core::types::{
-    CentroidPos, ClusterId, ConstructDefect, MemberPos, QueryPos, Residue, ResidueSpan,
-    StructureSource, TaxId, TopologyMode,
+    CanonicalSpan0, CentroidCol0, ClusterId, ConstructDefect, QueryCol0, Residue, StructureSource,
+    TaxId, TopologyMode,
 };
 use pvault_query::reader::{
     CladeConservationProfile, ClusterSelector, ColumnConservationStats, ConstructViolationEvalSpec,
@@ -29,7 +29,6 @@ use pvault_test_utils::parse_stockholm_stream;
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::io::Cursor;
-use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -194,7 +193,7 @@ fn push_p3d_chain(
     residues: Vec<Residue>,
     atoms0: &[BackboneResidueAtoms],
 ) {
-    let span_len = NonZeroU16::new(u16::try_from(residues.len()).unwrap()).unwrap();
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap();
     let frame0 = AnchoredTorsionFrame::from_cartesian(&residues, atoms0, None).unwrap();
     let states_3di = extract_3di_sequence(atoms0);
     writer
@@ -204,7 +203,7 @@ fn push_p3d_chain(
             description: accession.to_owned(),
             tax_id: TaxId::new(3702),
             residues,
-            span: ResidueSpan::new(MemberPos(0), span_len),
+            span,
             resolution: None,
             source: StructureSource::AfdbSwissProt,
             col0_quality_q: 88,
@@ -592,7 +591,7 @@ fn build_synthetic_clade_profile(
                 counts[dom.as_usize()] = 40;
             }
             ColumnConservationStats::from_counts(
-                CentroidPos(u16::try_from(c).unwrap()),
+                CentroidCol0::new(u16::try_from(c).unwrap()).unwrap(),
                 &counts,
                 non_gap,
                 dom,
@@ -715,7 +714,7 @@ fn wave4_active_site_and_lipase_triad_errors() {
         assert_eq!(
             eval_err.violations[0].defect,
             ConstructDefect::Substituted {
-                query_pos: QueryPos(u16::try_from(idx).unwrap()),
+                query_pos: QueryCol0::new(u16::try_from(idx).unwrap()).unwrap(),
                 actual: mutant_aa,
             }
         );

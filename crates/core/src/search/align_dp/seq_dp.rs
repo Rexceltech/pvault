@@ -17,7 +17,7 @@ use crate::search::stats::{CompositionBiasMode, ScoringMode, compute_local_compo
 use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, score_uniform_i16_matrix_simd,
 };
-use crate::types::{EntropyBin, QueryPos, Residue};
+use crate::types::{EntropyBin, Residue};
 
 /// Bundled scoring, threshold, and precomputed composition-bias options for 1D sequence-to-centroid
 /// Gotoh dynamic programming (`INV-DP-SCORE-GATE-1`).
@@ -438,7 +438,7 @@ fn align_with_trace_into_scratch_with_options(
         core_pct_id: pct_id_aligned,
         cov_query,
         cov_target,
-        query_start: QueryPos(delta.start_pos.0),
+        query_start: delta.start_pos,
         query_to_centroid: delta,
     };
     if let Some(bins) = entropy_bins {

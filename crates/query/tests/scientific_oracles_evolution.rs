@@ -13,9 +13,7 @@ use pvault_core::epistasis::{
     pairwise_epistatic_log2_bits,
 };
 use pvault_core::simd::a3m_match_identity_pct;
-use pvault_core::types::{
-    CentroidPos, ClusterId, MemberPos, Percentage, Residue, SeqId, TopologyMode,
-};
+use pvault_core::types::{CentroidCol0, ClusterId, Percentage, Residue, SeqId, TopologyMode};
 use pvault_query::colabfold::{extract_accession_numeric_id, resolve_operon_numeric_id};
 use pvault_query::reader::tree::asr::{
     AsrSubstitutionModel, asr_rate_matrix_and_stationary_probs, build_asr_gamma4_transition_matrix,
@@ -285,7 +283,7 @@ fn test_phy1_phy2_bionj_24_permutation_invariance_on_asymmetric_4_taxon_matrix()
                     taxon_label: names[orig_idx].to_owned(),
                     pct_id_to_centroid: Percentage::FULL,
                     cov_to_centroid: Percentage::FULL,
-                    seq_len: MemberPos(100),
+                    seq_len: 100,
                     is_centroid: false,
                     is_pinned_construct: false,
                     selected_col_residue: None,
@@ -376,7 +374,7 @@ fn test_phy2_upgma_24_permutation_invariance_on_tied_4_taxon_matrix() {
                     taxon_label: names[orig_idx].to_owned(),
                     pct_id_to_centroid: Percentage::FULL,
                     cov_to_centroid: Percentage::FULL,
-                    seq_len: MemberPos(100),
+                    seq_len: 100,
                     is_centroid: false,
                     is_pinned_construct: false,
                     selected_col_residue: None,
@@ -480,7 +478,7 @@ fn make_test_leaf_node(id: u16, parent: u16, bl: f32, dist: f32, name: &str) -> 
             taxon_label: name.to_owned(),
             pct_id_to_centroid: Percentage::FULL,
             cov_to_centroid: Percentage::FULL,
-            seq_len: MemberPos(2),
+            seq_len: 2,
             is_centroid: false,
             is_pinned_construct: false,
             selected_col_residue: None,
@@ -558,12 +556,12 @@ fn test_asr3_asr4_root_fitch_occupancy_tie_breaking() {
             AsrSubstitutionModel::LgEmpirical,
         )
         .unwrap();
-    assert_eq!(root_asr.columns[0].col, CentroidPos(0));
+    assert_eq!(root_asr.columns[0].col, CentroidCol0::new(0).unwrap());
     assert_eq!(
         root_asr.columns[0].residue, None,
         "Root 0b11 tie with 1/3 occupancy (< 0.50) must resolve to gap (None)"
     );
-    assert_eq!(root_asr.columns[1].col, CentroidPos(1));
+    assert_eq!(root_asr.columns[1].col, CentroidCol0::new(1).unwrap());
     assert_eq!(
         root_asr.columns[1].residue,
         Some(Residue::A),
@@ -668,7 +666,7 @@ fn test_gascuel_1997_bionj_published_additive_reference() {
                 taxon_label: name.to_owned(),
                 pct_id_to_centroid: Percentage::FULL,
                 cov_to_centroid: Percentage::FULL,
-                seq_len: MemberPos(100),
+                seq_len: 100,
                 is_centroid: false,
                 is_pinned_construct: false,
                 selected_col_residue: None,

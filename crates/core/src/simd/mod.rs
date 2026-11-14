@@ -12,7 +12,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::packed::{unpack_3di_at, unpack_residue_at};
-use crate::types::{CentroidPos, RawSeqBiophys, Residue, State3Di};
+use crate::types::{CentroidCol0, ModelAtomIdx0, RawSeqBiophys, Residue, State3Di};
 use core::ops::ControlFlow;
 
 /// Scalar reference implementation for computing the maximum `u16` across a 64-bin `DiagonalHistogram`.

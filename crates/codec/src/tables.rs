@@ -80,7 +80,7 @@ impl CorpusTrainer {
     ) {
         let id_bucket = RawSeqEntry::pct_id_to_bucket(pct_id_to_centroid);
         let mut prev_op = OP_MATCH;
-        let mut c_pos = delta.start_pos.0 as usize;
+        let mut c_pos = usize::from(delta.start_pos);
 
         for op in &delta.ops {
             let (op_tag, run) = match op {
@@ -142,7 +142,7 @@ impl CorpusTrainer {
             let op_tag = op.kind.as_usize();
             let prev_op = op.prev_op.as_usize();
             let run = usize::from(op.run_len.get());
-            let mut c_pos = usize::from(op.c_pos.0);
+            let mut c_pos = usize::from(op.c_pos);
 
             self.op_transition[prev_op][id_bucket][op_tag] += 1;
             let len_sym = (run.saturating_sub(1)).min(63);

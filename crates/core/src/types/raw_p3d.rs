@@ -1,7 +1,8 @@
 //! Orthogonal `.p3d` Structural Vault & Cross-Table Join Types (`pvault_core::types::raw_p3d`).
 
 use crate::types::alphabet::Residue;
-use crate::types::ids::{ConfId, MemberPos, SeqId, ShardId, StructureSource};
+use crate::types::coords::CanonicalSpan0;
+use crate::types::ids::{ConfId, SeqId, ShardId, StructureSource};
 use crate::types::provenance::LicenseKind;
 use crate::types::raw_pvault::SectionKind;
 use crate::types::windows::ByteExtent;
@@ -62,59 +63,6 @@ impl SeqHash64 {
             Some(nz) => Self(nz),
             None => unreachable!(),
         }
-    }
-}
-
-/// Validated non-empty residue coordinate span `[start..start + len)` (`size_of::<Option<ResidueSpan>>() == 4`).
-///
-/// Exploits `NonZeroU16`'s memory niche so zero-length spans are unrepresentable at compile time.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ResidueSpan {
-    pub start: MemberPos,
-    pub len: NonZeroU16,
-}
-
-impl ResidueSpan {
-    #[inline]
-    #[must_use]
-    pub const fn new(start: MemberPos, len: NonZeroU16) -> Self {
-        Self { start, len }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn from_raw(start: u16, len: u16) -> Option<Self> {
-        match NonZeroU16::new(len) {
-            Some(nz) => Some(Self {
-                start: MemberPos(start),
-                len: nz,
-            }),
-            None => None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn end_exclusive(self) -> u16 {
-        self.start.0.saturating_add(self.len.get())
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn start_1based(self) -> u16 {
-        self.start.0.saturating_add(1)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn end_1based(self) -> u16 {
-        self.end_exclusive()
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn overlaps(self, other: Self) -> bool {
-        self.start.0 < other.end_exclusive() && other.start.0 < self.end_exclusive()
     }
 }
 
@@ -443,17 +391,17 @@ pub struct RawP3dChainEntry {
     pub seq_hash64: u64,
     /// Contiguous starting `ConfId` in `.p3d` Section 2 (`ConformationDir`); `first_conf_id` is always `State 0`.
     pub first_conf_id: u32,
-    /// 0-based starting residue coordinate on the full sequence (`ResidueSpan.start`).
+    /// 0-based starting residue coordinate on the full canonical sequence (`CanonicalSpan0::start`).
     pub span_start: u16,
-    /// Non-zero residue count modeled by this structural chain (`ResidueSpan.len`).
+    /// Non-zero residue count modeled by this structural chain (`CanonicalSpan0::len_u16`).
     pub span_len: u16,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<SectionKind>>() == 1);
 const _: () = assert!(core::mem::size_of::<SeqHash64>() == 8);
 const _: () = assert!(core::mem::size_of::<Option<SeqHash64>>() == 8);
-const _: () = assert!(core::mem::size_of::<ResidueSpan>() == 4);
-const _: () = assert!(core::mem::size_of::<Option<ResidueSpan>>() == 4);
+const _: () = assert!(core::mem::size_of::<CanonicalSpan0>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<CanonicalSpan0>>() == 4);
 const _: () = assert!(core::mem::size_of::<ExperimentalResolution>() == 2);
 const _: () = assert!(core::mem::size_of::<Option<ExperimentalResolution>>() == 2);
 const _: () = assert!(core::mem::size_of::<P3dChainId>() == 4);
@@ -479,8 +427,8 @@ impl RawP3dChainEntry {
 
     #[inline]
     #[must_use]
-    pub const fn residue_span(&self) -> Option<ResidueSpan> {
-        ResidueSpan::from_raw(self.span_start, self.span_len)
+    pub const fn residue_span(&self) -> Option<CanonicalSpan0> {
+        CanonicalSpan0::from_raw(self.span_start, self.span_len)
     }
 
     #[inline]

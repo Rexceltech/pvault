@@ -105,11 +105,9 @@ fn test_vault_target_query_classification_and_catalog_resolution() -> anyhow::Re
     reason = "End-to-end verification of unified .p3d source/license columns, zero-redecode merge-3d, multi-hit accession ranking, per-chain PDB REMARK 800 provenance, standalone 1D license fallback, and INV-P3D-JOIN-COUPLED"
 )]
 fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Result<()> {
-    use core::num::NonZeroU16;
     use pvault_core::types::{
-        DatasetProvenance, ExperimentalResolution, LicenseKind, ProvenancePreset,
-        RawSoaStructure3dHeader, ResidueSpan, SoaStructure3dView, Structure3dColumnId,
-        StructureSource,
+        CanonicalSpan0, DatasetProvenance, ExperimentalResolution, LicenseKind, ProvenancePreset,
+        RawSoaStructure3dHeader, SoaStructure3dView, Structure3dColumnId, StructureSource,
     };
     use pvault_ingest::p3d_ingest::{P3dIngestOptions, merge_p3d_vaults};
     use pvault_storage::p3d::{
@@ -227,10 +225,7 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
     // - Vault B (pdb_and_af3_part.p3d): P00533 as WwPdb (plddt=88, res=1.80A, CC0-1.0) + Q14118 as AlphaFold3 (plddt=92, NonCommercial)
     let seq_residues = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
     let ens = build_test_ensemble(&seq_residues, 0.15)?;
-    let span = ResidueSpan::new(
-        MemberPos(0),
-        NonZeroU16::new(u16::try_from(seq_residues.len())?).unwrap(),
-    );
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(seq_residues.len())?).unwrap();
     let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&seq_residues)?);
 
     let p3d_a_path = tmp.path().join("afdb_part.p3d");

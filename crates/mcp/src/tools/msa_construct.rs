@@ -8,7 +8,7 @@ use crate::protocol::{
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ColumnWindow, Percentage, PercentageRange, Residue, SeqId,
+    CentroidColSpan0, ClusterId, Percentage, PercentageRange, QueryColSpan0, Residue, SeqId,
 };
 use pvault_query::colabfold::{
     ColabFoldSearchMode, DEFAULT_MAX_TOTAL_SEQS, MultiClusterMsaQuery, ParalogPairingStrategy,
@@ -237,28 +237,52 @@ impl<S: VaultStorage> McpServer<S> {
             .cluster_meta(cluster_id)
             .ok_or_else(|| anyhow::anyhow!("Cluster {} not found", cluster_id.get()))?;
 
-        let cols = match (ctx.col_start, ctx.col_len) {
-            (Some(s), Some(l)) => Some(
-                ColumnWindow::from_raw(CentroidPos(s), l)
-                    .ok_or_else(|| anyhow::anyhow!("col_len must be > 0"))?,
-            ),
+        let raw_cols = match (ctx.col_start, ctx.col_len) {
+            (Some(s), Some(l)) => {
+                if l == 0 {
+                    anyhow::bail!("col_len must be > 0");
+                }
+                if s == u16::MAX {
+                    anyhow::bail!("col_start out of bounds");
+                }
+                Some((s, l.min(u16::MAX - s)))
+            }
             (Some(s), None) => {
                 let rem = meta.centroid_len.saturating_sub(s);
-                Some(
-                    ColumnWindow::from_raw(CentroidPos(s), rem)
-                        .ok_or_else(|| anyhow::anyhow!("col_start out of centroid bounds"))?,
-                )
+                if rem == 0 || s == u16::MAX {
+                    anyhow::bail!("col_start out of centroid bounds");
+                }
+                Some((s, rem.min(u16::MAX - s)))
             }
-            (None, Some(l)) => Some(
-                ColumnWindow::from_raw(CentroidPos(0), l)
-                    .ok_or_else(|| anyhow::anyhow!("col_len must be > 0"))?,
-            ),
+            (None, Some(l)) => {
+                if l == 0 {
+                    anyhow::bail!("col_len must be > 0");
+                }
+                Some((0, l))
+            }
             (None, None) => None,
         };
         let mode = if ctx.query_residues.is_empty() {
-            MsaProjectionMode::CentroidAnchored
+            let cols = match raw_cols {
+                Some((s, l)) => Some(
+                    CentroidColSpan0::from_raw(s, l)
+                        .ok_or_else(|| anyhow::anyhow!("Invalid centroid column window"))?,
+                ),
+                None => None,
+            };
+            MsaProjectionMode::CentroidAnchored { cols }
         } else {
-            MsaProjectionMode::QueryProjected(ctx.query_residues)
+            let cols = match raw_cols {
+                Some((s, l)) => Some(
+                    QueryColSpan0::from_raw(s, l)
+                        .ok_or_else(|| anyhow::anyhow!("Invalid query column window"))?,
+                ),
+                None => None,
+            };
+            MsaProjectionMode::QueryProjected {
+                query: ctx.query_residues,
+                cols,
+            }
         };
         let max_rows = u32::try_from(ctx.params.max_sequences.unwrap_or(1_000))
             .ok()
@@ -285,7 +309,6 @@ impl<S: VaultStorage> McpServer<S> {
             },
             prosite_pattern: None,
             sdp_constraints: ctx.sdp_constraints,
-            cols,
             max_rows,
             header_format,
         };

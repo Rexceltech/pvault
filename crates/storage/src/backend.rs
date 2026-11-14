@@ -1584,7 +1584,7 @@ mod tests {
 
     fn build_test_madvise_cluster() -> crate::writer::IngestCluster {
         use crate::writer::{IngestCluster, IngestMember};
-        use pvault_core::types::{CentroidPos, EntropyBin, Residue, SequenceDelta, TaxId};
+        use pvault_core::types::{EntropyBin, Residue, SequenceDelta, TaxId};
 
         let centroid: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
             .iter()
@@ -1610,7 +1610,7 @@ mod tests {
                     95,
                     100,
                     SequenceDelta {
-                        start_pos: CentroidPos(0),
+                        start_pos: 0,
                         ops: Vec::new(),
                     },
                 ),

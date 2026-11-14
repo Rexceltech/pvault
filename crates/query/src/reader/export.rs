@@ -13,7 +13,8 @@ use pvault_core::search::{
     align_query_to_centroid_with_seq_options, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
-    ClusterId, ClusterMemberRole, ColumnWindow, Percentage, RawClusterMeta, Residue, SeqId,
+    CentroidColSpan0, ClusterId, ClusterMemberRole, Percentage, QueryColSpan0, RawClusterMeta,
+    Residue, SeqId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -23,11 +24,22 @@ use std::num::{NonZeroU8, NonZeroU16, NonZeroU32};
 pub use pvault_storage::reader::ClusterSelector;
 
 /// Selects between direct centroid-anchored MSA decoding and transitive query-anchored projection.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MsaProjectionMode<'a> {
-    #[default]
-    CentroidAnchored,
-    QueryProjected(&'a [Residue]),
+    CentroidAnchored {
+        cols: Option<CentroidColSpan0>,
+    },
+    QueryProjected {
+        query: &'a [Residue],
+        cols: Option<QueryColSpan0>,
+    },
+}
+
+impl Default for MsaProjectionMode<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self::CentroidAnchored { cols: None }
+    }
 }
 
 /// Controls how sequence headers (`>`) are formatted when exporting `.a3m` alignments.
@@ -118,7 +130,6 @@ pub struct MsaExportQuery<'a> {
     pub filter: ClusterFacetFilter<'a>,
     pub prosite_pattern: Option<&'a PrositePattern>,
     pub sdp_constraints: &'a [ColumnConstraint],
-    pub cols: Option<ColumnWindow>,
     pub max_rows: Option<NonZeroU32>,
     pub header_format: MsaHeaderFormat,
 }
@@ -127,11 +138,10 @@ impl Default for MsaExportQuery<'_> {
     fn default() -> Self {
         Self {
             cluster_id: ClusterId::ZERO,
-            mode: MsaProjectionMode::CentroidAnchored,
+            mode: MsaProjectionMode::default(),
             filter: ClusterFacetFilter::default(),
             prosite_pattern: None,
             sdp_constraints: &[],
-            cols: None,
             max_rows: None,
             header_format: MsaHeaderFormat::OrdinalSeqId,
         }
@@ -287,7 +297,8 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
             candidate_raw_ids = slice;
         }
 
-        if candidate_raw_ids.is_empty() && matches!(query.mode, MsaProjectionMode::CentroidAnchored)
+        if candidate_raw_ids.is_empty()
+            && matches!(query.mode, MsaProjectionMode::CentroidAnchored { .. })
         {
             return Ok(Vec::new());
         }
@@ -312,11 +323,11 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         };
 
         let rows = match query.mode {
-            MsaProjectionMode::CentroidAnchored => {
-                export_centroid_anchored_rows(self, &ctx, query.cols, query.header_format)?
+            MsaProjectionMode::CentroidAnchored { cols } => {
+                export_centroid_anchored_rows(self, &ctx, cols, query.header_format)?
             }
-            MsaProjectionMode::QueryProjected(q_res) => {
-                export_query_projected_rows(self, &ctx, q_res, query.cols, query.header_format)?
+            MsaProjectionMode::QueryProjected { query: q_res, cols } => {
+                export_query_projected_rows(self, &ctx, q_res, cols, query.header_format)?
             }
         };
 
@@ -402,7 +413,7 @@ fn select_filtered_member_ids<S: VaultStorage>(
 fn export_centroid_anchored_rows<S: VaultStorage>(
     reader: &VaultReader<S>,
     ctx: &ClusterBlockContext<'_>,
-    cols: Option<ColumnWindow>,
+    cols: Option<CentroidColSpan0>,
     header_format: MsaHeaderFormat,
 ) -> anyhow::Result<Vec<ExportedA3mRow>> {
     let view = reader.index_view();
@@ -425,7 +436,7 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
             let mut a3m_ascii = Vec::with_capacity(ctx.profile.residues.len() + 8);
             match (role, cols) {
                 (ClusterMemberRole::Centroid, Some(win)) => {
-                    let rng = win.clamp_to_centroid(ctx.profile.residues.len());
+                    let rng = win.clamp_to_len(ctx.profile.residues.len());
                     pvault_core::simd::extend_residues_ascii_upper(
                         &mut a3m_ascii,
                         &ctx.profile.residues[rng],
@@ -479,7 +490,7 @@ fn export_query_projected_rows<S: VaultStorage>(
     reader: &VaultReader<S>,
     ctx: &ClusterBlockContext<'_>,
     query: &[Residue],
-    cols: Option<ColumnWindow>,
+    cols: Option<QueryColSpan0>,
     header_format: MsaHeaderFormat,
 ) -> anyhow::Result<Vec<ExportedA3mRow>> {
     let q_to_c = with_tls_aligner_scratch(|scratch| {
@@ -520,7 +531,7 @@ fn export_query_projected_rows<S: VaultStorage>(
         q_to_c,
         block_bytes: ctx.block_bytes,
     };
-    let cap_hint = cols.map_or(query.len(), |w| usize::from(w.count.get())) + 8;
+    let cap_hint = cols.map_or(query.len(), QueryColSpan0::len) + 8;
 
     let member_rows: anyhow::Result<Vec<ExportedA3mRow>> = ctx
         .candidate_raw_ids
@@ -553,8 +564,8 @@ fn export_query_projected_rows<S: VaultStorage>(
 /// Slices an `.a3m` ASCII alignment row to the reference match/gap coordinate window `cols` (`[start..end)`),
 /// preserving internal lowercase insertion characters inside the window.
 #[must_use]
-fn slice_a3m_by_ref_window(a3m_ascii: &[u8], cols: ColumnWindow) -> Vec<u8> {
-    let start = cols.start.0 as usize;
+fn slice_a3m_by_ref_window(a3m_ascii: &[u8], cols: QueryColSpan0) -> Vec<u8> {
+    let start = cols.start().as_usize();
     let end = usize::from(cols.end_exclusive());
     let mut out = Vec::with_capacity(end.saturating_sub(start) + 8);
     let mut ref_col = 0usize;

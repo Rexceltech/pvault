@@ -1,6 +1,6 @@
 //! On-Disk `.pvault` Pod Boundary Structs (`pvault_core::types::raw_pvault`).
 
-use crate::types::ids::{CentroidPos, IdentityBucket, MemberPos, SeqId, ShardId};
+use crate::types::ids::{IdentityBucket, SeqId, ShardId};
 use crate::types::windows::ByteExtent;
 use core::ops::Range;
 
@@ -252,8 +252,8 @@ impl RawClusterMeta {
 
     #[inline]
     #[must_use]
-    pub const fn centroid_len(&self) -> CentroidPos {
-        CentroidPos(self.centroid_len)
+    pub const fn centroid_len(&self) -> u16 {
+        self.centroid_len
     }
 
     #[inline]
@@ -419,8 +419,8 @@ const _: () = assert!(core::mem::align_of::<RawSeqEntry>() == 2);
 impl RawSeqEntry {
     #[inline]
     #[must_use]
-    pub const fn seq_len(&self) -> MemberPos {
-        MemberPos(self.seq_len)
+    pub const fn seq_len(&self) -> u16 {
+        self.seq_len
     }
 
     #[inline]

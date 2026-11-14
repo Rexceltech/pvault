@@ -2,7 +2,7 @@
 
 use super::DeltaEncoder;
 use crate::blosum::decode_sub_rank;
-use crate::types::{CentroidPos, DeltaOp, Residue, SequenceDelta, SubRank};
+use crate::types::{DeltaOp, Residue, SequenceDelta, SubRank};
 use core::num::NonZeroU16;
 
 /// Extracts `SequenceDelta` from an `.a3m` row string (`&[u8]`) against a known reference `centroid: &[Residue]`.
@@ -11,7 +11,7 @@ pub fn extract_delta_from_a3m(
     a3m_row: &[u8],
 ) -> anyhow::Result<SequenceDelta> {
     let mut centroid_idx = 0usize;
-    let mut encoder = DeltaEncoder::with_leading_overhang(CentroidPos(0), 8);
+    let mut encoder = DeltaEncoder::with_leading_overhang(0, 8);
 
     for &b in a3m_row {
         match b {
@@ -119,7 +119,7 @@ pub fn decode_sequence_into(
     out: &mut Vec<Residue>,
 ) -> anyhow::Result<()> {
     out.clear();
-    let mut c_pos = delta.start_pos.0 as usize;
+    let mut c_pos = usize::from(delta.start_pos);
     if c_pos > centroid.len() {
         anyhow::bail!(
             "Delta start_pos {} exceeds centroid length {}",
@@ -196,7 +196,7 @@ pub fn transcode_to_a3m_into(
     delta: &SequenceDelta,
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
-    let mut c_pos = delta.start_pos.0 as usize;
+    let mut c_pos = usize::from(delta.start_pos);
     if c_pos > centroid.len() {
         anyhow::bail!(
             "Delta start_pos {} exceeds centroid length {}",
@@ -298,10 +298,10 @@ pub fn compose_delta(
     q_to_c: &SequenceDelta,
     c_to_m: &SequenceDelta,
 ) -> anyhow::Result<SequenceDelta> {
-    let q_start = (q_to_c.start_pos.0 as usize).min(query.len());
+    let q_start = usize::from(q_to_c.start_pos).min(query.len());
     let mut composer = A3mRunComposer {
         encoder: DeltaEncoder::with_leading_overhang(
-            CentroidPos(u16::try_from(q_start).unwrap_or(u16::MAX)),
+            u16::try_from(q_start).unwrap_or(u16::MAX),
             q_to_c.ops.len() + c_to_m.ops.len(),
         ),
         query,
@@ -312,7 +312,7 @@ pub fn compose_delta(
     let mut qc_iter = OpCursor::new(&q_to_c.ops);
     let mut cm_iter = OpCursor::new(&c_to_m.ops);
     let mut c_pos = 0usize;
-    let cm_start = (c_to_m.start_pos.0 as usize).min(centroid.len());
+    let cm_start = usize::from(c_to_m.start_pos).min(centroid.len());
 
     loop {
         if c_pos >= cm_start {

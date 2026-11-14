@@ -11,7 +11,7 @@ use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::types::{
-    ClusterId, MemberPos, Percentage, Residue, SectionKind, SeqHash64, TaxId, TopologyMode,
+    ClusterId, Percentage, Residue, SectionKind, SeqHash64, TaxId, TopologyMode,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::metadata::FamilyMappingMode;
@@ -276,8 +276,7 @@ fn test_identity_cluster_centroid_family_mode_and_pure1d_layout() -> anyhow::Res
     reason = "End-to-end integration test across .pvault + .p3d cross-table join and domain service methods"
 )]
 fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<()> {
-    use core::num::NonZeroU16;
-    use pvault_core::types::{ExperimentalResolution, P3dChainId, ResidueSpan, StructureSource};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, P3dChainId, StructureSource};
     use pvault_storage::p3d::{
         P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter,
     };
@@ -299,10 +298,7 @@ fn test_p3d_structure_vault_roundtrip_and_cross_table_join() -> anyhow::Result<(
         &seq0_residues,
         0.25, // distinct 0.25 rad hinge perturbation
     )?;
-    let span = ResidueSpan::new(
-        MemberPos(0),
-        NonZeroU16::new(u16::try_from(seq0_residues.len())?).unwrap(),
-    );
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(seq0_residues.len())?).unwrap();
     let res = ExperimentalResolution::from_hundredths(185).unwrap(); // 1.85 A
     let states_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?);
 

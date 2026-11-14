@@ -10,7 +10,7 @@ use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_prefix_with_lut_into,
 };
 pub use pvault_core::epistasis::*;
-use pvault_core::types::{CentroidPos, ClusterId, ClusterMemberRole, Residue, SeqId};
+use pvault_core::types::{CentroidCol0, ClusterId, ClusterMemberRole, Residue, SeqId};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 
@@ -651,18 +651,20 @@ fn select_top_apc_couplings_from_mi_matrix(
 
     pair_buf
         .into_iter()
-        .map(|(score_rank, ab_packed)| {
+        .filter_map(|(score_rank, ab_packed)| {
             let a = (ab_packed >> 16) as usize;
             let b = (ab_packed & 0xFFFF) as usize;
+            let col_i = CentroidCol0::try_from_usize(ranked_cols[a])?;
+            let col_j = CentroidCol0::try_from_usize(ranked_cols[b])?;
             let mi_apc_bits = f32::from_bits(!((score_rank >> 32) as u32));
             let raw_mi_bits = f32::from_bits(!((score_rank & 0xFFFF_FFFF) as u32));
-            ColumnEpistasisCoupling {
-                col_i: CentroidPos(ranked_cols[a] as u16),
-                col_j: CentroidPos(ranked_cols[b] as u16),
+            Some(ColumnEpistasisCoupling {
+                col_i,
+                col_j,
                 raw_mi_bits,
                 mi_apc_bits,
                 distance_angstroms: None,
-            }
+            })
         })
         .collect()
 }

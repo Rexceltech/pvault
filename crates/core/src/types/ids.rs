@@ -780,18 +780,6 @@ impl TopologyMode {
     }
 }
 
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
-pub struct CentroidPos(pub u16);
-
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
-pub struct QueryPos(pub u16);
-
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Serialize, Deserialize)]
-pub struct MemberPos(pub u16);
-
 /// Bounded integer percentage in `0..=100` backed by `NonMaxU8` (`size_of::<Option<Percentage>>() == 1`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]

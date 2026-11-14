@@ -7,7 +7,7 @@ use super::dto::ChainViabilityDto;
 use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto};
 use crate::reader::CladeConservationProfile;
 use pvault_core::biophysics::{BiophysicsSummaryDto, SolubleCoreCropDto};
-use pvault_core::types::{CentroidPos, Residue};
+use pvault_core::types::{CentroidCol0, Residue};
 
 #[cfg(test)]
 pub(super) fn synthesize_chain_variant_panel(
@@ -32,7 +32,7 @@ pub struct VariantSynthesisContext<'a> {
     pub surface_audit: Option<&'a ChainSurfaceAuditDto>,
     pub construct_rescue: Option<&'a ConstructRescueReportDto>,
     pub clade_profile: Option<&'a CladeConservationProfile>,
-    pub aligned_query_cols: Option<&'a [Option<CentroidPos>]>,
+    pub aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
     pub quaternary_interface_mask: &'a [bool],
     /// When `false` (`ConstructAuditQuery.include_rescue == false`), only the non-mutating
     /// `wt_cropped_core` variant is emitted (`INV-WAVE5-OPTION-A-RESCUE-OPTIN-6`).
@@ -67,7 +67,7 @@ fn collect_gated_cys_scrub_candidates(
         let mut wt_cys_freq = 0.0f32;
         if let (Some(prof), Some(cols)) = (ctx.clade_profile, ctx.aligned_query_cols)
             && let Some(Some(c_pos)) = cols.get(idx0)
-            && let Some(col_stat) = prof.columns.get(usize::from(c_pos.0))
+            && let Some(col_stat) = prof.columns.get(c_pos.as_usize())
             && col_stat.non_gap_count >= 2
         {
             wt_cys_freq = col_stat.aa_frequencies[Residue::C.as_usize()];

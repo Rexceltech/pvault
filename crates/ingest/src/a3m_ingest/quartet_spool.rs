@@ -352,7 +352,7 @@ impl BucketAlnSpool {
         for row in rows {
             write_scratch.extend_from_slice(&row.mid.0.to_le_bytes());
             write_scratch.extend_from_slice(&local_cigar_off.to_le_bytes());
-            write_scratch.extend_from_slice(&row.q_start.0.to_le_bytes());
+            write_scratch.extend_from_slice(&row.q_start.to_le_bytes());
             write_scratch.extend_from_slice(&row.t_start.to_le_bytes());
             write_scratch.extend_from_slice(&row.t_end.to_le_bytes());
             write_scratch.extend_from_slice(&row.cigar_len.get().to_le_bytes());

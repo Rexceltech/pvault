@@ -23,7 +23,7 @@ use pvault_core::biophysics::{
     evaluate_terminal_boundary_caps, scan_coil_gated_chemical_liabilities_with_3d,
     signal_peptide_cleavage_pos,
 };
-use pvault_core::types::{CentroidPos, ClusterId, Residue, TopologyMode};
+use pvault_core::types::{CanonicalSpan0, CentroidCol0, ClusterId, Residue, TopologyMode};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use pvault_storage::writer::VaultWriter;
@@ -542,7 +542,7 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
 fn build_synthetic_precomputed_3d(
     chain_residues: &[Residue],
     atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
-    span: Option<pvault_core::types::ResidueSpan>,
+    span: Option<CanonicalSpan0>,
 ) -> crate::service::discovery::PrecomputedCluster3d {
     let mut frame0 =
         pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(chain_residues, &atoms0, None)
@@ -848,7 +848,7 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
     // Partial 393-aa .p3d domain template against 895-aa full-length DAG1 -> < 80% coverage -> pI_3D == None
     let partial_seq = dag1_with_cys[29..422].to_vec();
     let partial_atoms = spaced_atoms[29..422].to_vec();
-    let partial_span = pvault_core::types::ResidueSpan::from_raw(29, 393);
+    let partial_span = CanonicalSpan0::from_raw(29, 393);
     let partial_p3d = build_synthetic_precomputed_3d(&partial_seq, partial_atoms, partial_span);
     let partial_surf = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&partial_p3d),
@@ -932,7 +932,7 @@ fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
         .collect();
     assert_eq!(full_40.len(), 40);
     let modeled_36 = full_40[..36].to_vec();
-    let span_36 = pvault_core::types::ResidueSpan::from_raw(0, 36);
+    let span_36 = CanonicalSpan0::from_raw(0, 36);
     let p3d_90 = build_synthetic_precomputed_3d(&modeled_36, make_spaced(36), span_36);
     let pi3d_90 = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d_90),
@@ -1035,7 +1035,7 @@ fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
     let mut partial_p3d = build_synthetic_precomputed_3d(
         &partial_seq,
         partial_atoms,
-        pvault_core::types::ResidueSpan::from_raw(0, 393),
+        CanonicalSpan0::from_raw(0, 393),
     );
     partial_p3d.rep_residues.clone_from(&dag1);
     let (_, full_hoisted) = build_single_sequence_clade_and_hoisted(&dag1);
@@ -1056,7 +1056,7 @@ fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
                 counts[r.as_usize()] = 8;
                 counts[Residue::E.as_usize()] += 12;
                 crate::reader::ColumnConservationStats::from_counts(
-                    CentroidPos(u16::try_from(idx).unwrap_or(u16::MAX)),
+                    CentroidCol0::try_from_usize(idx).expect("col"),
                     &counts,
                     20,
                     r,
@@ -1495,7 +1495,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
             }
             let total: u32 = counts.iter().sum();
             crate::reader::ColumnConservationStats::from_counts(
-                CentroidPos(u16::try_from(idx).unwrap_or(0)),
+                CentroidCol0::try_from_usize(idx).expect("col"),
                 &counts,
                 total,
                 r,
@@ -1512,9 +1512,8 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         centroid_residues: seq.clone(),
         columns,
     };
-    let aligned_cols: Vec<Option<CentroidPos>> = (0..seq.len())
-        .map(|i| Some(CentroidPos(u16::try_from(i).unwrap_or(0))))
-        .collect();
+    let aligned_cols: Vec<Option<CentroidCol0>> =
+        (0..seq.len()).map(CentroidCol0::try_from_usize).collect();
     let mut iface_mask = vec![false; seq.len()];
     iface_mask[7] = true; // pos 8 protected by quaternary interface
     let exposed: Vec<pvault_3d::ExposedFreeCysDto> = [
@@ -1582,7 +1581,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
     fx.partial_p3d = build_synthetic_precomputed_3d(
         &fx.partial_seq,
         loop_atoms,
-        pvault_core::types::ResidueSpan::from_raw(0, 393),
+        CanonicalSpan0::from_raw(0, 393),
     );
     fx.partial_p3d.rep_residues.clone_from(&fx.dag1);
     fx.partial_p3d.resolved_3d.structure_source = Some(pvault_core::types::StructureSource::WwPdb);
@@ -2108,8 +2107,8 @@ fn wave5_contact_3d_gating_enforces_seq_sep_and_falls_back_when_zero_couplings_p
 
     // Case 1: Only local (0, 2) and distant (0, 10) couplings -> 0 pass 3D contact gate -> must preserve APC fallback!
     let mk_pair = |i: u16, j: u16, d: f32| pvault_core::epistasis::ColumnEpistasisCoupling {
-        col_i: CentroidPos(i),
-        col_j: CentroidPos(j),
+        col_i: CentroidCol0::new(i).expect("col_i"),
+        col_j: CentroidCol0::new(j).expect("col_j"),
         raw_mi_bits: 0.45,
         mi_apc_bits: 0.32,
         distance_angstroms: Some(d),
@@ -2139,8 +2138,8 @@ fn wave5_contact_3d_gating_enforces_seq_sep_and_falls_back_when_zero_couplings_p
         pvault_core::epistasis::EpistasisGatingMode::Contact3dGated
     );
     assert_eq!(hoisted.epistasis_report.top_couplings.len(), 1);
-    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_i.0, 0);
-    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_j.0, 5);
+    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_i.get(), 0);
+    assert_eq!(hoisted.epistasis_report.top_couplings[0].col_j.get(), 5);
 }
 
 #[test]
@@ -2215,7 +2214,7 @@ fn build_test_clade_cys_profile(cys_seq: &[Residue]) -> crate::reader::CladeCons
                 Residue::E
             };
             crate::reader::ColumnConservationStats::from_counts(
-                CentroidPos(u16::try_from(idx).unwrap_or(0)),
+                CentroidCol0::try_from_usize(idx).expect("col"),
                 &counts,
                 20,
                 dom,
@@ -2267,8 +2266,8 @@ fn wave5_clade_conserved_cys_promotion_protects_pross_and_serp_rescue() {
             &[],
         );
     let clade = build_test_clade_cys_profile(&cys_seq);
-    let aligned_cols: Vec<Option<CentroidPos>> = (0..cys_seq.len())
-        .map(|i| Some(CentroidPos(u16::try_from(i).unwrap_or(0))))
+    let aligned_cols: Vec<Option<CentroidCol0>> = (0..cys_seq.len())
+        .map(CentroidCol0::try_from_usize)
         .collect();
     let promoted = super::surface_and_rescue::apply_clade_conserved_cys_refinement(
         &super::surface_and_rescue::CladeCysSurfaceRefinementCtx {
@@ -2472,9 +2471,8 @@ fn wave5_distant_clade_cys_clusters_preserve_intervening_internal_idr_linker() {
     let mut crop = spine.soluble_core_crop.clone();
     let mut surf_ctx = super::surface_and_rescue::Chain3dSurfaceAndContacts::default();
     let clade = build_test_clade_cys_profile(&seq);
-    let aligned_cols: Vec<Option<CentroidPos>> = (0..seq.len())
-        .map(|i| Some(CentroidPos(u16::try_from(i).unwrap_or(0))))
-        .collect();
+    let aligned_cols: Vec<Option<CentroidCol0>> =
+        (0..seq.len()).map(CentroidCol0::try_from_usize).collect();
     let refined = super::surface_and_rescue::apply_clade_conserved_cys_refinement(
         &super::surface_and_rescue::CladeCysSurfaceRefinementCtx {
             construct_residues: &seq,

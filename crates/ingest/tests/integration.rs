@@ -14,7 +14,7 @@ use flate2::write::GzEncoder;
 use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_a3m_with_lut_into};
 use pvault_core::delta::{CigarOp, CigarParser, decode_cigar_to_delta, strip_a3m_row};
 use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len, unpack_residues_5bit};
-use pvault_core::types::{CentroidPos, ClusterId, FamilyId, Residue, SeqId, TaxId, TopologyMode};
+use pvault_core::types::{ClusterId, FamilyId, Residue, SeqId, TaxId, TopologyMode};
 use pvault_ingest::a3m_ingest::{
     ClusterBucketId, ColabFoldTsvQuartet, CorpusSeqSpan, IngestFormat, IngestSource, MemberSeqId,
     MidBucketRouter, MidBucketSlot, PackedHeaderSpan, PackedRecordSpan, QuartetCorpusLimits,
@@ -503,16 +503,7 @@ fn test_niche_and_cigar_parser_invariants() {
     let centroid_test = [Residue::A, Residue::C, Residue::D, Residue::E];
     let mem_test = [Residue::A, Residue::C, Residue::D, Residue::E];
     let mut dummy_counts = vec![[0u32; Residue::COUNT]; 4];
-    assert!(
-        decode_cigar_to_delta(
-            &centroid_test,
-            &mem_test,
-            CentroidPos(0),
-            b"5M",
-            &mut dummy_counts
-        )
-        .is_err()
-    );
+    assert!(decode_cigar_to_delta(&centroid_test, &mem_test, 0, b"5M", &mut dummy_counts).is_err());
 }
 
 #[test]

@@ -16,7 +16,7 @@ use crate::simd::{
     packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq, packed_12x_5bit_has_pair_eq,
     packed_12x_5bit_lane_eq_mask, packed_12x_5bit_pair_eq_mask, unpack_packed_window_fixed64,
 };
-use crate::types::{CentroidPos, Residue, State3Di};
+use crate::types::{MemberPos0, ModelAtomIdx0, Residue, State3Di};
 use core::num::NonZeroU16;
 
 pub mod ast;

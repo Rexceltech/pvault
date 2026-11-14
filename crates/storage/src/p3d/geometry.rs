@@ -187,7 +187,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let mut report = self.measure_chain_geometry_by_selector(parsed, contact_pairs)?;
         if let Some(spec) = constellation {
             let resolved = self.resolve_and_load_chain_by_p3d_selector(parsed)?;
-            let span_start_0based = resolved.span.start.0;
+            let span_start_0based = resolved.span.start().get();
             if spec.matches_stage1_residues(&resolved.residues, span_start_0based) {
                 let atoms = resolved
                     .ensemble
@@ -242,7 +242,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             description: &resolved.description,
             residues: &resolved.residues,
             frame: &frame,
-            span_start_1based: resolved.span.start.0.saturating_add(1),
+            span_start_1based: resolved.span.start_1based(),
             temp_factors: resolved.export_temp_factors(&frame),
             provenance: Some(&chain_prov),
         })

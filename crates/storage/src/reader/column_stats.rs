@@ -255,12 +255,9 @@ mod tests {
     use crate::p3d::writer::StructureVaultWriter;
     use crate::reader::VaultReader;
     use crate::writer::{IngestCluster, IngestMember, VaultWriter};
-    use core::num::NonZeroU16;
     use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
     use pvault_3d::state3di::extract_3di_sequence;
-    use pvault_core::types::{
-        MemberPos, Residue, ResidueSpan, StructureSource, TaxId, TopologyMode,
-    };
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId, TopologyMode};
 
     fn write_two_modality_test_p3d(p3d_path: &std::path::Path) -> anyhow::Result<()> {
         let centroid: Vec<Residue> = b"ACDEF"
@@ -275,10 +272,7 @@ mod tests {
         let atoms = synthesize_ideal_backbone(&centroid, &angles);
         let states_3di = extract_3di_sequence(&atoms);
         let state0_frame = AnchoredTorsionFrame::from_cartesian(&centroid, &atoms, None)?;
-        let span = ResidueSpan {
-            start: MemberPos(0),
-            len: NonZeroU16::new(5).expect("len 5"),
-        };
+        let span = CanonicalSpan0::from_raw(0, 5).expect("len 5");
         p3d_writer.add_chain(P3dChainInput {
             accession: "AF-P001-F1".to_string(),
             secondary_accession: Some("P001_HUMAN".to_string()),

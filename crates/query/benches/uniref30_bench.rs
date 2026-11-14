@@ -15,7 +15,7 @@ use pvault_codec::delta_codec::{
     decode_record_to_a3m_with_lut_into,
 };
 use pvault_core::types::{
-    CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, LengthBucket, Residue, SeqId,
+    CentroidColSpan0, ClusterId, ClusterMemberRole, LengthBucket, Residue, SeqId,
 };
 use pvault_query::dsl::FilterPageRequest;
 use pvault_query::prosite::PrositePattern;
@@ -74,7 +74,7 @@ struct UniRef30SingleThreadClusterFixture {
     member_count: u32,
     profile: CentroidProfile,
     block_bytes: Bytes,
-    slice_win: ColumnWindow,
+    slice_win: CentroidColSpan0,
     all_cands: RoaringBitmap,
     active_rules: Vec<ColumnConstraint>,
 }
@@ -95,8 +95,7 @@ impl UniRef30SingleThreadClusterFixture {
             .storage()
             .fetch_extent(extent)
             .expect("fetch delta_extent");
-        let slice_win =
-            ColumnWindow::from_raw(CentroidPos(20), 80).expect("valid 80-col viewport window");
+        let slice_win = CentroidColSpan0::from_raw(20, 80).expect("valid 80-col viewport window");
         let mut all_cands = RoaringBitmap::new();
         all_cands.insert_range(meta.first_seq_id..(meta.first_seq_id + meta.member_count));
         let col1 = profile.residues[0].to_char();
@@ -444,7 +443,7 @@ fn bench_uniref30_single_thread(c: &mut Criterion) {
                     )
                     .expect("decode sliced a3m");
                 } else {
-                    let rng = fx.slice_win.clamp_to_centroid(fx.profile.residues.len());
+                    let rng = fx.slice_win.clamp_to_len(fx.profile.residues.len());
                     pvault_core::simd::extend_residues_ascii_upper(
                         &mut a3m_scratch,
                         &fx.profile.residues[rng],

@@ -9,8 +9,8 @@ use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use pvault_core::delta::strip_a3m_row;
 use pvault_core::types::{
-    ByteExtent, CentroidPos, ClusterId, ColumnWindow, ConstructDefect, FamilyId, LengthBucket,
-    LogoResidueCount, Percentage, PercentageRange, QueryPos, Residue, RowWindow, SeqId, ShardId,
+    ByteExtent, CentroidCol0, CentroidColSpan0, ClusterId, ConstructDefect, FamilyId, LengthBucket,
+    LogoResidueCount, Percentage, PercentageRange, QueryCol0, Residue, RowWindow, SeqId, ShardId,
     TaxId, TopologyMode,
 };
 use pvault_query::prosite::PrositePattern;
@@ -58,7 +58,7 @@ fn export_transitive_cluster_a3m<S: VaultStorage>(
     reader
         .export_cluster_a3m(&MsaExportQuery {
             cluster_id,
-            mode: MsaProjectionMode::QueryProjected(query),
+            mode: MsaProjectionMode::QueryProjected { query, cols: None },
             ..Default::default()
         })
         .unwrap()
@@ -452,7 +452,7 @@ fn test_workbench_viewport_and_differential_clade_entropy() {
         cluster_id: cid,
         filtered_seqs: Some(&filtered_bm),
         rows: RowWindow::from_raw(5, 20).unwrap(),
-        cols: ColumnWindow::from_raw(CentroidPos(0), 40),
+        cols: CentroidColSpan0::from_raw(0, 40),
         pinned_query: Some(&engineered_construct),
         clade_profile: Some(&profile),
     };
@@ -460,15 +460,15 @@ fn test_workbench_viewport_and_differential_clade_entropy() {
 
     assert_eq!(tile.total_matched_seqs, filtered_bm.len() as u32);
     assert_eq!(tile.member_rows.len(), 20);
-    assert_eq!(tile.cols.start, CentroidPos(0));
+    assert_eq!(tile.cols.start().get(), 0);
     assert_eq!(tile.cols.end_exclusive(), 40);
     assert!(
         tile.construct_violations.iter().any(|v| {
-            v.centroid_col == CentroidPos(2)
+            v.centroid_col == CentroidCol0::new(2).unwrap()
                 && v.conserved_residue == Residue::A
                 && v.defect
                     == ConstructDefect::Substituted {
-                        query_pos: QueryPos(2),
+                        query_pos: QueryCol0::new(2).unwrap(),
                         actual: Residue::W,
                     }
         }),
@@ -529,16 +529,15 @@ fn test_lookup_zero_perm_and_filtered_sliced_msa_export() {
     assert_eq!(cid1, ClusterId::new(1).unwrap());
 
     let tax_human = TaxId::new(9606).unwrap();
-    let cols = ColumnWindow::from_raw(CentroidPos(0), 6).unwrap();
+    let cols = CentroidColSpan0::from_raw(0, 6).unwrap();
     let export_q = MsaExportQuery {
         cluster_id: ClusterId::new(0).unwrap(),
-        mode: MsaProjectionMode::CentroidAnchored,
+        mode: MsaProjectionMode::CentroidAnchored { cols: Some(cols) },
         filter: ClusterFacetFilter {
             tax_ids: &[tax_human],
             pct_id: PercentageRange::new(Percentage::new(70).unwrap(), Percentage::FULL).unwrap(),
             ..Default::default()
         },
-        cols: Some(cols),
         max_rows: NonZeroU32::new(4),
         header_format: MsaHeaderFormat::OrdinalSeqId,
         ..Default::default()

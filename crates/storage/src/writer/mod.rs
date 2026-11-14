@@ -1099,7 +1099,7 @@ mod tests {
     use super::*;
     use crate::backend::LocalMmapStorage;
     use crate::reader::VaultReader;
-    use pvault_core::types::{CentroidPos, EntropyBin, Residue, SeqId, SequenceDelta, TaxId};
+    use pvault_core::types::{EntropyBin, Residue, SeqId, SequenceDelta, TaxId};
 
     fn build_multi_member_cluster(cluster_idx: usize, members_per_cluster: usize) -> IngestCluster {
         let centroid: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
@@ -1122,7 +1122,7 @@ mod tests {
                 95,
                 100,
                 SequenceDelta {
-                    start_pos: CentroidPos(0),
+                    start_pos: 0,
                     ops: Vec::new(),
                 },
             ));

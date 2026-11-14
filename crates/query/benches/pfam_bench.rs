@@ -16,8 +16,7 @@ use pvault_codec::delta_codec::{
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::search::{QueryKmerScorer, align_query_to_centroid};
 use pvault_core::types::{
-    CentroidPos, ClusterId, ClusterMemberRole, ColumnWindow, LengthBucket, Residue, SeqId,
-    SequenceDelta,
+    CentroidColSpan0, ClusterId, ClusterMemberRole, LengthBucket, Residue, SeqId, SequenceDelta,
 };
 use pvault_query::dsl::{FilterExpr, FilterPageRequest};
 use pvault_query::prosite::PrositePattern;
@@ -45,7 +44,7 @@ struct PfamSeedSingleThreadClusterFixture {
     member_count: u32,
     profile: CentroidProfile,
     block_bytes: Bytes,
-    slice_win: ColumnWindow,
+    slice_win: CentroidColSpan0,
     unaligned_construct: Vec<Residue>,
     q_to_c: SequenceDelta,
     c_to_m: SequenceDelta,
@@ -74,8 +73,7 @@ fn seed_single_thread_cluster_fixture() -> &'static PfamSeedSingleThreadClusterF
             .storage()
             .fetch_extent(large_extent)
             .expect("fetch large_cid delta_extent");
-        let slice_win =
-            ColumnWindow::from_raw(CentroidPos(20), 80).expect("valid 80-col viewport window");
+        let slice_win = CentroidColSpan0::from_raw(20, 80).expect("valid 80-col viewport window");
 
         let mut mutated_construct = profile.residues.clone();
         let mut mut_applied = 0usize;
@@ -348,7 +346,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                             )
                             .expect("decode sliced a3m");
                         } else {
-                            let rng = fx.slice_win.clamp_to_centroid(fx.profile.residues.len());
+                            let rng = fx.slice_win.clamp_to_len(fx.profile.residues.len());
                             pvault_core::simd::extend_residues_ascii_upper(
                                 &mut a3m_scratch,
                                 &fx.profile.residues[rng],

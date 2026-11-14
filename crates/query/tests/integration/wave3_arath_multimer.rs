@@ -4,7 +4,7 @@
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    ClusterId, CofactorCode, MemberPos, Percentage, Residue, ResidueSpan, StructureSource, TaxId,
+    CanonicalSpan0, ClusterId, CofactorCode, Percentage, Residue, StructureSource, TaxId,
     TopologyMode,
 };
 use pvault_query::colabfold::{
@@ -454,7 +454,7 @@ fn build_kinb_envelope_service(dir: &Path) -> VaultService<LocalMmapStorage> {
             description: "KINB2 template".to_owned(),
             tax_id: TaxId::new(3702),
             residues: kinb2_res,
-            span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(289).unwrap()),
+            span: CanonicalSpan0::from_raw(0, 289).unwrap(),
             resolution: None,
             source: StructureSource::AfdbSwissProt,
             col0_quality_q: 90,
@@ -601,7 +601,7 @@ fn wave3_live_longest_idr_subtracts_gcn4_tpm1_and_poly_ile_tm() {
 
 #[test]
 fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_terminal_deleted() {
-    use pvault_core::types::{CentroidPos, ConstructDefect, QueryPos};
+    use pvault_core::types::{CentroidCol0, ConstructDefect, QueryCol0};
     use pvault_query::reader::{
         CladeConservationProfile, ColumnConservationStats, ConstructViolationEvalSpec,
         FoldabilityTier, evaluate_construct_domain_violations,
@@ -619,7 +619,7 @@ fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_term
             let mut counts = [0u32; Residue::COUNT];
             counts[dom.as_usize()] = 10;
             ColumnConservationStats::from_counts(
-                CentroidPos(u16::try_from(c).unwrap()),
+                CentroidCol0::new(u16::try_from(c).unwrap()).unwrap(),
                 &counts,
                 10,
                 dom,
@@ -641,8 +641,8 @@ fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_term
         centroid: &centroid,
         clade_profile: Some(&prof),
         contact_positions: &[
-            pvault_core::types::coords::CentroidCol0::new(10).unwrap(),
-            pvault_core::types::coords::CentroidCol0::new(35).unwrap(),
+            CentroidCol0::new(10).unwrap(),
+            CentroidCol0::new(35).unwrap(),
         ],
         is_exact_vault_member: true,
         has_explicit_reference_parent: true,
@@ -652,11 +652,14 @@ fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_term
     // Must STILL report ConstructDefect::Substituted at col 10 (query_pos 10 -> G),
     // while suppressing terminal Deleted overhangs on cols 30..40 (including contact col 35)!
     assert_eq!(eval.violations.len(), 1, "got: {:?}", eval.violations);
-    assert_eq!(eval.violations[0].centroid_col, CentroidPos(10));
+    assert_eq!(
+        eval.violations[0].centroid_col,
+        CentroidCol0::new(10).unwrap()
+    );
     assert_eq!(
         eval.violations[0].defect,
         ConstructDefect::Substituted {
-            query_pos: QueryPos(10),
+            query_pos: QueryCol0::new(10).unwrap(),
             actual: Residue::G,
         }
     );

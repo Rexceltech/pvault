@@ -1,6 +1,8 @@
 //! 64-bit SWAR 5-bit residue/3Di unpacking and lane match kernels.
 
-use super::{CentroidPos, ControlFlow, Residue, State3Di, unpack_3di_at, unpack_residue_at};
+use super::{
+    CentroidCol0, ControlFlow, ModelAtomIdx0, Residue, State3Di, unpack_3di_at, unpack_residue_at,
+};
 
 pub(super) const LANE_LSB_5BIT: u64 = 0x0000_0008_4210_8421;
 pub(super) const LANE_MSB_5BIT: u64 = 0x0000_0084_2108_4210;
@@ -381,7 +383,7 @@ where
             reason = "idx < usize::from(len: u16) guarantees idx fits in u16"
         )]
         let pos = idx as u16;
-        let Some(res) = unpack_residue_at(packed, CentroidPos(pos)) else {
+        let Some(res) = CentroidCol0::new(pos).and_then(|p| unpack_residue_at(packed, p)) else {
             return ControlFlow::Continue(pos);
         };
         if visitor(pos, res).is_break() {
@@ -444,10 +446,10 @@ pub fn unpack_packed_window_fixed64(
         return true;
     }
     for (rel, slot) in out[k..win_len].iter_mut().enumerate() {
-        let Ok(pos) = u16::try_from(win_start + k + rel) else {
+        let Some(pos) = CentroidCol0::try_from_usize(win_start + k + rel) else {
             return false;
         };
-        let Some(res) = unpack_residue_at(packed, CentroidPos(pos)) else {
+        let Some(res) = unpack_residue_at(packed, pos) else {
             return false;
         };
         *slot = res;
@@ -522,7 +524,7 @@ pub fn unpack_packed_residue_window_5bit(
             reason = "start_usize + k < end_usize <= u16::MAX fits in u16"
         )]
         let pos = (start_usize + k) as u16;
-        let Some(res) = unpack_residue_at(packed, CentroidPos(pos)) else {
+        let Some(res) = CentroidCol0::new(pos).and_then(|p| unpack_residue_at(packed, p)) else {
             out.clear();
             return false;
         };
@@ -603,7 +605,7 @@ where
             reason = "idx < usize::from(len: u16) guarantees idx fits in u16"
         )]
         let pos = idx as u16;
-        let Some(st) = unpack_3di_at(packed, CentroidPos(pos)) else {
+        let Some(st) = ModelAtomIdx0::new(pos).and_then(|p| unpack_3di_at(packed, p)) else {
             return ControlFlow::Continue(pos);
         };
         if visitor(pos, st).is_break() {

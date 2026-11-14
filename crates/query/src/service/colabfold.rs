@@ -2016,9 +2016,8 @@ mod tests {
     fn build_colabfold_test_p3d(
         dir: &std::path::Path,
     ) -> StructureVaultReader<LocalP3dMmapStorage> {
-        use core::num::NonZeroU16;
         use pvault_3d::state3di::extract_3di_sequence;
-        use pvault_core::types::{MemberPos, ResidueSpan, TaxId};
+        use pvault_core::types::{CanonicalSpan0, TaxId};
         use pvault_storage::p3d::format::P3dChainInput;
         use pvault_storage::p3d::writer::StructureVaultWriter;
 
@@ -2039,10 +2038,8 @@ mod tests {
                 secondary_accession: None,
                 description: format!("Template {acc}"),
                 tax_id: TaxId::new(9606),
-                span: ResidueSpan {
-                    start: MemberPos(span_start),
-                    len: NonZeroU16::new(u16::try_from(len).expect("u16")).expect("nz"),
-                },
+                span: CanonicalSpan0::from_raw(span_start, u16::try_from(len).expect("u16"))
+                    .expect("span"),
                 resolution: pvault_core::types::ExperimentalResolution::from_hundredths(180),
                 source: StructureSource::WwPdb,
                 col0_quality_q: 40,

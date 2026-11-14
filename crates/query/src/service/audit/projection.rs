@@ -34,7 +34,7 @@ impl AtomConstructProjection {
             && atoms_len < construct_len
             && let Some(sp) = p3d_ctx.resolved_3d.span
         {
-            let s0 = usize::from(sp.start.0);
+            let s0 = sp.start().as_usize();
             if s0 + atoms_len <= construct_len
                 && &construct_residues[s0..s0 + atoms_len] == active_seq
             {
@@ -494,7 +494,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
         .evaluate_all_column_epistasis_for_construct(construct_residues);
     let c_len = clade_profile.columns.len();
     let span_start_0based = if num_atoms < c_len {
-        resolved_3d.span.map_or(0, |s| usize::from(s.start.0))
+        resolved_3d.span.map_or(0, |s| s.start().as_usize())
     } else {
         0
     };

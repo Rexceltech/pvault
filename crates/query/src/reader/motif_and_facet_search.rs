@@ -8,8 +8,7 @@ use crate::prosite::{MotifSpan, PrositePattern, query_prosite_candidate_clusters
 use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_with_lut_into};
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::types::{
-    BiophysicsColumnId, ClusterId, ClusterMemberRole, LengthBucket, MemberPos, PercentageRange,
-    SeqId, TaxId,
+    BiophysicsColumnId, ClusterId, ClusterMemberRole, LengthBucket, PercentageRange, SeqId, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::MonotonicRunBitmap;
@@ -50,7 +49,7 @@ pub struct ClusterFacetFilter<'a> {
     pub length_buckets: &'a [LengthBucket],
     pub pct_id: PercentageRange,
     pub coverage: PercentageRange,
-    pub seq_len_range: Option<core::ops::RangeInclusive<MemberPos>>,
+    pub seq_len_range: Option<core::ops::RangeInclusive<u16>>,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
 }
 
@@ -648,7 +647,7 @@ pub(super) fn filter_cluster_members<S: VaultStorage>(
             continue;
         }
         if let Some(ref len_rng) = filter.seq_len_range
-            && !len_rng.contains(&MemberPos(entry.seq_len))
+            && !len_rng.contains(&entry.seq_len)
         {
             continue;
         }
@@ -661,7 +660,6 @@ pub(super) fn filter_cluster_members<S: VaultStorage>(
 #[cfg(test)]
 mod tests {
     use super::{ClusterFacetFilter, PrositeScanMode};
-    use pvault_core::types::MemberPos;
 
     #[test]
     fn cluster_facet_filter_default_is_unconstrained() {
@@ -669,7 +667,7 @@ mod tests {
         assert!(default_filter.is_unconstrained());
 
         let constrained = ClusterFacetFilter {
-            seq_len_range: Some(MemberPos(10)..=MemberPos(200)),
+            seq_len_range: Some(10..=200),
             ..ClusterFacetFilter::default()
         };
         assert!(!constrained.is_unconstrained());

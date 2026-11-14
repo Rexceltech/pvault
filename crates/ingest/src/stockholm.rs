@@ -7,7 +7,7 @@
 
 use pvault_core::delta::{DeltaEncoder, EncodedMemberDelta};
 use pvault_core::packed::compute_column_entropy_bins;
-use pvault_core::types::{CentroidPos, PfamTier, Residue, TaxId};
+use pvault_core::types::{PfamTier, Residue, TaxId};
 pub use pvault_storage::writer::{IngestCluster, IngestMember};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -469,7 +469,7 @@ fn encode_stockholm_member_delta(
     col_counts: &mut [[u32; Residue::COUNT]],
 ) -> anyhow::Result<EncodedMemberDelta> {
     let centroid_len = centroid.len();
-    let mut encoder = DeltaEncoder::with_leading_overhang(CentroidPos(0), 8);
+    let mut encoder = DeltaEncoder::with_leading_overhang(0, 8);
     let mut ci = 0usize;
     let mut mi = 0usize;
     while ci < centroid_len || mi < m_cols.len() {

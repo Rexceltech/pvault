@@ -17,7 +17,6 @@
 use crate::blosum::BLOSUM62_SCORES;
 use crate::search::align_dp::align_query_to_centroid;
 use crate::types::alphabet::Residue;
-use crate::types::ids::{CentroidPos, MemberPos, QueryPos};
 use crate::types::windows::DeltaOp;
 use core::cmp::Ordering;
 use core::fmt;
@@ -317,53 +316,13 @@ pub type MemberPos1 = Pos1<Member>;
 pub type QueryCol0 = Pos0<QueryCol>;
 pub type QueryCol1 = Pos1<QueryCol>;
 
-impl CentroidCol0 {
-    /// Lossless bridge into legacy `0-based` [`CentroidPos`].
-    #[inline]
-    #[must_use]
-    pub const fn to_centroid_pos(self) -> CentroidPos {
-        CentroidPos(self.get())
-    }
-
-    /// Checked bridge from legacy `0-based` [`CentroidPos`] (`0..=65,534`).
-    #[inline]
-    #[must_use]
-    pub const fn from_centroid_pos(pos: CentroidPos) -> Option<Self> {
-        Self::new(pos.0)
-    }
-}
-
-impl QueryCol0 {
-    /// Lossless bridge into legacy `0-based` [`QueryPos`].
-    #[inline]
-    #[must_use]
-    pub const fn to_query_pos(self) -> QueryPos {
-        QueryPos(self.get())
-    }
-
-    /// Checked bridge from legacy `0-based` [`QueryPos`] (`0..=65,534`).
-    #[inline]
-    #[must_use]
-    pub const fn from_query_pos(pos: QueryPos) -> Option<Self> {
-        Self::new(pos.0)
-    }
-}
-
-impl MemberPos0 {
-    /// Lossless bridge into legacy `0-based` [`MemberPos`].
-    #[inline]
-    #[must_use]
-    pub const fn to_member_pos(self) -> MemberPos {
-        MemberPos(self.get())
-    }
-
-    /// Checked bridge from legacy `0-based` [`MemberPos`] (`0..=65,534`).
-    #[inline]
-    #[must_use]
-    pub const fn from_member_pos(pos: MemberPos) -> Option<Self> {
-        Self::new(pos.0)
-    }
-}
+/// Canonical domain-specific `0-based` half-open span aliases (`[start, start + len)`, `4 B`).
+pub type CanonicalSpan0 = Span0<Canonical>;
+pub type ConstructSpan0 = Span0<Construct>;
+pub type ModelAtomSpan0 = Span0<ModelAtom>;
+pub type CentroidColSpan0 = Span0<CentroidCol>;
+pub type MemberSpan0 = Span0<Member>;
+pub type QueryColSpan0 = Span0<QueryCol>;
 
 /// Validated non-empty half-open `0-based` interval `[start, start + len)` in coordinate space `S`
 /// (`size_of::<Option<Span0<S>>>() == 4`).
@@ -390,6 +349,23 @@ impl<S> PartialEq for Span0<S> {
 
 impl<S> Eq for Span0<S> {}
 
+impl<S> PartialOrd for Span0<S> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<S> Ord for Span0<S> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        match self.start.cmp(&other.start) {
+            Ordering::Equal => self.len.cmp(&other.len),
+            ord => ord,
+        }
+    }
+}
+
 impl<S> Hash for Span0<S> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -408,6 +384,32 @@ impl<S> fmt::Debug for Span0<S> {
     }
 }
 
+impl<S> Serialize for Span0<S> {
+    fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut st = serializer.serialize_struct("Span0", 2)?;
+        st.serialize_field("start", &self.start.get())?;
+        st.serialize_field("len", &self.len.get())?;
+        st.end()
+    }
+}
+
+impl<'de, S> Deserialize<'de> for Span0<S> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawSpan0 {
+            start: u16,
+            len: u16,
+        }
+        let raw = RawSpan0::deserialize(deserializer)?;
+        Self::from_raw(raw.start, raw.len).ok_or_else(|| {
+            serde::de::Error::custom(
+                "Span0 requires start < 65535, len >= 1, and start + len <= 65535",
+            )
+        })
+    }
+}
+
 impl<S> Span0<S> {
     /// Constructs a validated non-empty half-open interval `[start, start + len)` iff
     /// `start + len <= u16::MAX` (so every element fits in `Pos0<S>` `0..=65,534`).
@@ -420,6 +422,20 @@ impl<S> Span0<S> {
         } else {
             None
         }
+    }
+
+    /// Constructs a validated `Span0<S>` from raw `(start, len)` `u16` values iff
+    /// `start < u16::MAX`, `len >= 1`, and `start + len <= u16::MAX`.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw(start: u16, len: u16) -> Option<Self> {
+        let Some(pos) = Pos0::new(start) else {
+            return None;
+        };
+        let Some(nz) = NonZeroU16::new(len) else {
+            return None;
+        };
+        Self::try_new(pos, nz)
     }
 
     /// Inclusive start coordinate (`0-based`).
@@ -436,12 +452,44 @@ impl<S> Span0<S> {
         self.len
     }
 
+    /// Raw `u16` interval length (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn len_u16(self) -> u16 {
+        self.len.get()
+    }
+
+    /// `usize` interval length (`>= 1`).
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "Span0<S> wraps NonZeroU16 and is guaranteed non-empty by construction"
+    )]
+    pub const fn len(self) -> usize {
+        self.len.get() as usize
+    }
+
     /// Exclusive `0-based` end bound (`start + len <= 65,535`).
     #[inline]
     #[must_use]
     pub const fn end_exclusive(self) -> u16 {
         // Validated `start + len <= u16::MAX` in `try_new`.
         self.start.get() + self.len.get()
+    }
+
+    /// Inclusive `1-based` start coordinate (`1..=65,535`).
+    #[inline]
+    #[must_use]
+    pub const fn start_1based(self) -> u16 {
+        self.start.get() + 1
+    }
+
+    /// Inclusive `1-based` end coordinate (`1..=65,535`).
+    #[inline]
+    #[must_use]
+    pub const fn end_1based(self) -> u16 {
+        self.end_exclusive()
     }
 
     /// Slice-ready `usize` range `start..end_exclusive`.
@@ -451,11 +499,28 @@ impl<S> Span0<S> {
         self.start.as_usize()..(self.end_exclusive() as usize)
     }
 
+    /// Clamps `[start, start + len)` to `[0, max_len)` as a `Range<usize>`.
+    #[inline]
+    #[must_use]
+    pub fn clamp_to_len(self, max_len: usize) -> core::ops::Range<usize> {
+        let s = self.start.as_usize().min(max_len);
+        let e = (self.end_exclusive() as usize).min(max_len);
+        s..e
+    }
+
     /// Returns `true` iff `pos` lies inside `[start, end_exclusive)`.
     #[inline]
     #[must_use]
     pub const fn contains(self, pos: Pos0<S>) -> bool {
         pos.get() >= self.start.get() && pos.get() < self.end_exclusive()
+    }
+
+    /// Returns `true` iff `[self.start, self.end_exclusive())` and `[other.start, other.end_exclusive())`
+    /// share at least one element.
+    #[inline]
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start.get() < other.end_exclusive() && other.start.get() < self.end_exclusive()
     }
 
     /// Lossless bijection to closed `1-based` [`Span1<S>`] `[start + 1, start + len]`.
@@ -1131,7 +1196,7 @@ fn build_via_gotoh_alignment<Src, Dst>(
     let aln = align_query_to_centroid(src, dst);
     let mut src_to_dst = vec![None; src.len()];
     let mut dst_to_src = vec![None; dst.len()];
-    let mut s_pos = usize::from(aln.query_to_centroid.start_pos.0);
+    let mut s_pos = usize::from(aln.query_to_centroid.start_pos);
     let mut d_pos = 0usize;
     let mut aligned_pairs = 0u16;
 
@@ -1211,8 +1276,18 @@ const _: () = {
     assert!(core::mem::size_of::<QueryCol1>() == 2);
     assert!(core::mem::size_of::<Option<QueryCol1>>() == 2);
 
-    assert!(core::mem::size_of::<Span0<Construct>>() == 4);
-    assert!(core::mem::size_of::<Option<Span0<Construct>>>() == 4);
+    assert!(core::mem::size_of::<CanonicalSpan0>() == 4);
+    assert!(core::mem::size_of::<Option<CanonicalSpan0>>() == 4);
+    assert!(core::mem::size_of::<ConstructSpan0>() == 4);
+    assert!(core::mem::size_of::<Option<ConstructSpan0>>() == 4);
+    assert!(core::mem::size_of::<ModelAtomSpan0>() == 4);
+    assert!(core::mem::size_of::<Option<ModelAtomSpan0>>() == 4);
+    assert!(core::mem::size_of::<CentroidColSpan0>() == 4);
+    assert!(core::mem::size_of::<Option<CentroidColSpan0>>() == 4);
+    assert!(core::mem::size_of::<MemberSpan0>() == 4);
+    assert!(core::mem::size_of::<Option<MemberSpan0>>() == 4);
+    assert!(core::mem::size_of::<QueryColSpan0>() == 4);
+    assert!(core::mem::size_of::<Option<QueryColSpan0>>() == 4);
     assert!(core::mem::size_of::<Span1<Construct>>() == 4);
     assert!(core::mem::size_of::<Option<Span1<Construct>>>() == 4);
     assert!(core::mem::size_of::<InsertJunction<QueryCol>>() == 2);
@@ -1247,6 +1322,28 @@ mod tests {
         assert_eq!(sp1.len_nonzero().get(), u16::MAX);
         assert_eq!(sp1.to_span0().to_span1(), sp1);
         assert!(Span1::<Construct>::from_raw_1based(10, 9).is_none());
+
+        let full_65535 = CanonicalSpan0::from_raw(0, u16::MAX).expect("0..65535 valid");
+        assert_eq!(full_65535.end_exclusive(), u16::MAX);
+        assert_eq!(full_65535.start_1based(), 1);
+        assert_eq!(full_65535.end_1based(), u16::MAX);
+        assert_eq!(full_65535.clamp_to_len(40), 0..40);
+
+        let tail_1 = CanonicalSpan0::from_raw(u16::MAX - 1, 1).expect("65534..65535 valid");
+        assert!(full_65535.overlaps(tail_1));
+        assert!(full_65535 < tail_1);
+        assert!(CanonicalSpan0::from_raw(0, 0).is_none());
+        assert!(CanonicalSpan0::from_raw(u16::MAX, 1).is_none());
+        assert!(CanonicalSpan0::from_raw(1, u16::MAX).is_none());
+
+        let json = serde_json::to_string(&CanonicalSpan0::from_raw(20, 80).expect("valid"))
+            .expect("serialize span0");
+        assert_eq!(json, r#"{"start":20,"len":80}"#);
+        let roundtrip: CanonicalSpan0 = serde_json::from_str(&json).expect("deserialize span0");
+        assert_eq!(roundtrip, CanonicalSpan0::from_raw(20, 80).expect("valid"));
+        assert!(serde_json::from_str::<CanonicalSpan0>(r#"{"start":0,"len":0}"#).is_err());
+        assert!(serde_json::from_str::<CanonicalSpan0>(r#"{"start":65535,"len":1}"#).is_err());
+        assert!(serde_json::from_str::<CanonicalSpan0>(r#"{"start":10,"len":65530}"#).is_err());
     }
 
     #[test]

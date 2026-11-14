@@ -10,7 +10,7 @@
 //! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `1`).
 
 use crate::types::{
-    CentroidCol, CentroidPos, ClusterId, Construct, ConstructPos1, FrameProjection, Residue,
+    CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, FrameProjection, Residue,
 };
 use serde::{Deserialize, Serialize};
 
@@ -397,13 +397,13 @@ pub struct WindowedDmsReport {
     pub top_double_mutants: Vec<DmsDoubleMutantEntry>,
 }
 
-/// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)` (`0-based` [`CentroidPos`]).
+/// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)` (`0-based` [`CentroidCol0`]).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColumnEpistasisCoupling {
     /// `0-based` cluster centroid column `i` (`0..M`).
-    pub col_i: CentroidPos,
+    pub col_i: CentroidCol0,
     /// `0-based` cluster centroid column `j` (`0..M`).
-    pub col_j: CentroidPos,
+    pub col_j: CentroidCol0,
     pub raw_mi_bits: f32,
     pub mi_apc_bits: f32,
     pub distance_angstroms: Option<f32>,
@@ -414,14 +414,14 @@ impl ColumnEpistasisCoupling {
     #[inline]
     #[must_use]
     pub const fn col_i_1based(self) -> u16 {
-        self.col_i.0.saturating_add(1)
+        self.col_i.to_1based().get()
     }
 
     /// Explicit `1-based` centroid column `j` (`1..=M`).
     #[inline]
     #[must_use]
     pub const fn col_j_1based(self) -> u16 {
-        self.col_j.0.saturating_add(1)
+        self.col_j.to_1based().get()
     }
 }
 
@@ -1525,8 +1525,8 @@ impl HoistedClusterEpistasisTable {
     ) -> Vec<(usize, usize, f32)> {
         let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
         for c in &self.epistasis_report.top_couplings {
-            let ci = usize::from(c.col_i.0);
-            let cj = usize::from(c.col_j.0);
+            let ci = c.col_i.as_usize();
+            let cj = c.col_j.as_usize();
             let (lo, hi) = if ci <= cj { (ci, cj) } else { (cj, ci) };
             let in_window = ctx
                 .targets
@@ -1738,8 +1738,8 @@ impl HoistedClusterEpistasisTable {
             out.extend_from_slice(&nbr.to_le_bytes());
         }
         for c in couplings {
-            out.extend_from_slice(&c.col_i.0.to_le_bytes());
-            out.extend_from_slice(&c.col_j.0.to_le_bytes());
+            out.extend_from_slice(&c.col_i.get().to_le_bytes());
+            out.extend_from_slice(&c.col_j.get().to_le_bytes());
         }
         out.extend_from_slice(sparse_slots);
         for &r in &self.centroid_residues {
@@ -1825,7 +1825,7 @@ impl HoistedClusterEpistasisTable {
             hdr.n_couplings,
             couplings_f32_start,
             couplings_cols_start,
-        );
+        )?;
         let contacts_3d =
             if hdr.gating_mode == EpistasisGatingMode::Contact3dGated || hdr.n_contacts > 0 {
                 Some(HoistedColumn3dContacts {
@@ -1975,7 +1975,7 @@ fn decode_pvep_couplings(
     n_couplings: usize,
     couplings_f32_start: usize,
     couplings_cols_start: usize,
-) -> Vec<ColumnEpistasisCoupling> {
+) -> anyhow::Result<Vec<ColumnEpistasisCoupling>> {
     let mut top_couplings = Vec::with_capacity(n_couplings);
     for k in 0..n_couplings {
         let f_base = couplings_f32_start + k * 12;
@@ -1983,8 +1983,12 @@ fn decode_pvep_couplings(
         let raw_mi_bits = read_f32_le(bytes, f_base);
         let mi_apc_bits = read_f32_le(bytes, f_base + 4);
         let dist = read_f32_le(bytes, f_base + 8);
-        let col_i = CentroidPos(read_u16_le(bytes, c_base));
-        let col_j = CentroidPos(read_u16_le(bytes, c_base + 2));
+        let raw_i = read_u16_le(bytes, c_base);
+        let raw_j = read_u16_le(bytes, c_base + 2);
+        let col_i = CentroidCol0::new(raw_i)
+            .ok_or_else(|| anyhow::anyhow!("PVEP coupling col_i {raw_i} exceeds Pos0::MAX_RAW"))?;
+        let col_j = CentroidCol0::new(raw_j)
+            .ok_or_else(|| anyhow::anyhow!("PVEP coupling col_j {raw_j} exceeds Pos0::MAX_RAW"))?;
         top_couplings.push(ColumnEpistasisCoupling {
             col_i,
             col_j,
@@ -1993,7 +1997,7 @@ fn decode_pvep_couplings(
             distance_angstroms: dist.is_finite().then_some(dist),
         });
     }
-    top_couplings
+    Ok(top_couplings)
 }
 
 /// Ranks mutated sites by descending $|\Delta E_{\text{indep}}|$ when `sites.len() > MAX_CONSTRUCT_MUTATED_SITES` (`512`),
@@ -2524,8 +2528,8 @@ mod tests {
             evaluated_seqs: 300,
             active_columns: 5,
             top_couplings: vec![ColumnEpistasisCoupling {
-                col_i: CentroidPos(0),
-                col_j: CentroidPos(4),
+                col_i: CentroidCol0::ZERO,
+                col_j: CentroidCol0::new(4).unwrap(),
                 raw_mi_bits: 0.42,
                 mi_apc_bits: 0.31,
                 distance_angstroms: Some(3.6),
@@ -2686,8 +2690,8 @@ mod tests {
             evaluated_seqs: 256,
             active_columns: 2,
             top_couplings: vec![ColumnEpistasisCoupling {
-                col_i: CentroidPos(2),
-                col_j: CentroidPos(25),
+                col_i: CentroidCol0::new(2).unwrap(),
+                col_j: CentroidCol0::new(25).unwrap(),
                 raw_mi_bits: 0.7,
                 mi_apc_bits: 0.6,
                 distance_angstroms: Some(5.0),
@@ -2784,8 +2788,8 @@ mod tests {
             evaluated_seqs: 256,
             active_columns: 2,
             top_couplings: vec![ColumnEpistasisCoupling {
-                col_i: CentroidPos(2),
-                col_j: CentroidPos(25),
+                col_i: CentroidCol0::new(2).unwrap(),
+                col_j: CentroidCol0::new(25).unwrap(),
                 raw_mi_bits: 0.7,
                 mi_apc_bits: 0.6,
                 distance_angstroms: Some(5.0),

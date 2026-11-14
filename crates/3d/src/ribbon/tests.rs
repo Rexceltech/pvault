@@ -1,7 +1,7 @@
 use super::*;
 use crate::nerf::AnchoredTorsionFrame;
 use crate::surface::SURFACE_SHELL_ALPHA;
-use pvault_core::types::CentroidPos;
+use pvault_core::types::CentroidCol0;
 
 fn make_helix_ca_trace(n: usize) -> Vec<[f32; 3]> {
     (0..n)
@@ -117,7 +117,7 @@ fn build_test_stats_10(seq: &[Residue; 10]) -> Vec<WireColumnStat> {
         .map(|i| {
             let h = if i < 5 { 0.20 } else { 2.15 };
             WireColumnStat {
-                col_idx: CentroidPos(u16::try_from(i).unwrap_or(0)),
+                col_idx: CentroidCol0::try_from_usize(i).unwrap_or(CentroidCol0::ZERO),
                 dominant_residue: seq[i],
                 occupancy: 0.95,
                 shannon_entropy_bits: h,

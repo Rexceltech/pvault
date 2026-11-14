@@ -5,7 +5,7 @@ use crate::reader::VaultReader;
 use pvault_codec::delta_codec::{DeltaDecodeContext, accumulate_record_column_counts_with_lut};
 use pvault_core::blosum::BLOSUM62_BG_PROBS;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ClusterMemberRole, IdentityBucket, LogoResidueCount, Residue, SeqId,
+    CentroidCol0, ClusterId, ClusterMemberRole, IdentityBucket, LogoResidueCount, Residue, SeqId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -143,7 +143,7 @@ fn compute_dirichlet_smoothed_entropy_bits(
 /// Per-column evolutionary conservation, logo, and zero-shot DMS statistics computed across a filtered clade.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnConservationStats {
-    pub col_idx: CentroidPos,
+    pub col_idx: CentroidCol0,
     pub dominant_residue: Residue,
     pub non_gap_count: u32,
     pub occupancy: f32,
@@ -169,7 +169,7 @@ impl ColumnConservationStats {
         reason = "Sequence counts in a single cluster fit within f32 mantissa for entropy/DMS ratios"
     )]
     pub fn from_counts(
-        col_idx: CentroidPos,
+        col_idx: CentroidCol0,
         counts: &[u32; Residue::COUNT],
         matched_seq_count: u32,
         fallback_aa: Residue,
@@ -380,7 +380,9 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
                 counts[centroid_aa.as_usize()] =
                     counts[centroid_aa.as_usize()].saturating_add(running_matches.cast_unsigned());
             }
-            let c_pos = CentroidPos(u16::try_from(col_idx).unwrap_or(u16::MAX));
+            let Some(c_pos) = CentroidCol0::try_from_usize(col_idx) else {
+                continue;
+            };
             let col_stat =
                 ColumnConservationStats::from_counts(c_pos, counts, matched_seq_count, centroid_aa);
             entropy_sum += col_stat.shannon_entropy_bits;

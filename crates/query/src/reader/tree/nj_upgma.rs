@@ -610,7 +610,7 @@ pub fn ladderize_and_populate_distances(root: TreeNodeId, nodes: &mut [TreeNode]
                 meta.taxon_label.clone(),
                 meta.pct_id_to_centroid.get(),
                 meta.cov_to_centroid.get(),
-                meta.seq_len.0,
+                meta.seq_len,
             );
         }
     }

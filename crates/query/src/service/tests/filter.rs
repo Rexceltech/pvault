@@ -186,8 +186,7 @@ fn test_rm42_boolean_algebra_in_query_service() -> anyhow::Result<()> {
     reason = "End-to-end verification of 1D PROSITE motifs, 3Di structural motifs, MW/Aliphatic Index, and multi-state hinge predicates"
 )]
 fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
-    use core::num::NonZeroU16;
-    use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource};
     use pvault_storage::p3d::{
         P3dChainInput, P3dVariantInput, StructureVaultReader, StructureVaultWriter,
     };
@@ -230,7 +229,7 @@ fn test_dsl_motifs_biophysics_and_hinge_predicates() -> anyhow::Result<()> {
     // Chain 0 (A1/1-20, seq 0): 2 conformations with 0.35 rad hinge perturbation
     let ens0 = build_test_ensemble(&seq0_res, 0.35)?;
     let states0_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_res)?);
-    let span20 = ResidueSpan::new(MemberPos(0), NonZeroU16::new(20).unwrap());
+    let span20 = CanonicalSpan0::from_raw(0, 20).unwrap();
 
     // Chain 1 (B1/1-20, seq 3): 1 conformation only (single-state static structure)
     let ens3 = build_test_ensemble(&seq3_res, 0.0)?;

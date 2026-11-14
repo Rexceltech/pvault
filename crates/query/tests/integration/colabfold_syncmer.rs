@@ -452,14 +452,14 @@ fn test_prosite_strict_syncmer_anchor_prefilter_and_parallel_scan() -> anyhow::R
 fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
     use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
     use pvault_3d::state3di::extract_3di_sequence;
-    use pvault_core::types::{MemberPos, ResidueSpan, StructureSource, TaxId};
+    use pvault_core::types::{CanonicalSpan0, StructureSource, TaxId};
     use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
     use pvault_query::service::VaultService;
     use pvault_storage::p3d::{
         LocalP3dMmapStorage, P3dChainInput, P3dChainSelector, P3dStructuralQueryInput,
         StructureVaultReader, StructureVaultWriter,
     };
-    use std::num::{NonZeroU16, NonZeroU32};
+    use std::num::NonZeroU32;
     use std::sync::Arc;
 
     let dir = tempfile::tempdir()?;
@@ -509,7 +509,7 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
         secondary_accession: Some("CH60_ECOLI".to_owned()),
         description: "Chaperonin GroEL".to_owned(),
         tax_id: TaxId::new(562),
-        span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(32).unwrap()),
+        span: CanonicalSpan0::from_raw(0, 32).unwrap(),
         residues: seq1.clone(),
         states_3di: s3di1,
         state0_frame: frame1,
@@ -543,7 +543,7 @@ fn test_madvise_3di_search_and_colabfold_templates() -> anyhow::Result<()> {
         secondary_accession: Some("OTHER_HUMAN".to_owned()),
         description: "Beta sheet protein".to_owned(),
         tax_id: TaxId::new(9606),
-        span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(32).unwrap()),
+        span: CanonicalSpan0::from_raw(0, 32).unwrap(),
         residues: seq2,
         states_3di: s3di2,
         state0_frame: frame2,

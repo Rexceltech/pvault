@@ -784,7 +784,7 @@ mod tests {
 
     #[test]
     fn test_expand_pssm_open_syncmers_recalls_mutated_homolog_syncmers() {
-        use crate::types::{CentroidPos, DeltaOp, SequenceDelta};
+        use crate::types::{DeltaOp, SequenceDelta};
         use core::num::NonZeroU16;
 
         let query: Vec<Residue> = b"MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNTNGVITK"
@@ -799,7 +799,7 @@ mod tests {
         homolog[19] = Residue::W; // D (AcidicAmide) -> W (Aromatic)
 
         let delta = SequenceDelta {
-            start_pos: CentroidPos(0),
+            start_pos: 0,
             ops: vec![DeltaOp::Match {
                 len: NonZeroU16::new(query.len() as u16).expect("non-zero"),
             }],

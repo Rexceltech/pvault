@@ -4,7 +4,7 @@
 use crate::reader::tree::{PhylogeneticTree, TreeNode, TreeNodeId, TreeNodeKind};
 use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
 use pvault_core::blosum::{BLOSUM62_BG_PROBS, BLOSUM62_SCORES};
-use pvault_core::types::{CentroidPos, Residue};
+use pvault_core::types::{CentroidCol0, Residue};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -176,7 +176,7 @@ const _: () = {
 /// Marginal empirical Bayesian reconstruction at a single centroid column.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AncestralColumnCall {
-    pub col: CentroidPos,
+    pub col: CentroidCol0,
     /// `None` when Fitch indel parsimony determines the ancestor is deleted at this centroid column.
     pub residue: Option<Residue>,
     pub posterior_prob: f32,
@@ -648,10 +648,6 @@ impl PhylogeneticTree {
 
     /// Reconstructs the ancestral sequence at `node_id` using 2-pass Felsenstein marginal empirical
     /// Bayesian pruning + Fitch indel state parsimony over `self.leaf_projection_slab`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "c_len is self.centroid_len (u16), so column indices c < c_len fit in u16"
-    )]
     pub fn reconstruct_ancestral_node(
         &self,
         node_id: TreeNodeId,
@@ -691,11 +687,14 @@ impl PhylogeneticTree {
         let mut ambiguous_count = 0_u16;
 
         for c in 0..c_len {
+            let Some(col) = CentroidCol0::try_from_usize(c) else {
+                continue;
+            };
             let (is_present, target_down) =
                 ancestor_path.resolve_column(self, c, root_idx, model, &up_slab, &indel_slab);
             if !is_present {
                 columns.push(AncestralColumnCall {
-                    col: CentroidPos(c as u16),
+                    col,
                     residue: None,
                     posterior_prob: 1.0,
                     alt_residue: None,
@@ -706,11 +705,7 @@ impl PhylogeneticTree {
             }
 
             let base = (target_idx * c_len + c) * 20;
-            let call = classify_posterior_column(
-                CentroidPos(c as u16),
-                &up_slab[base..base + 20],
-                &target_down,
-            );
+            let call = classify_posterior_column(col, &up_slab[base..base + 20], &target_down);
             if call.ambiguity == AncestralAmbiguity::Ambiguous {
                 ambiguous_count = ambiguous_count.saturating_add(1);
             }
@@ -745,7 +740,7 @@ impl PhylogeneticTree {
 
 #[inline]
 fn classify_posterior_column(
-    col: CentroidPos,
+    col: CentroidCol0,
     up_col: &[f32],
     down_col: &[f32; 20],
 ) -> AncestralColumnCall {

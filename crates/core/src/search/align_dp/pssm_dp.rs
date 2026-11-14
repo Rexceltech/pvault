@@ -19,7 +19,7 @@ use crate::simd::{
     MAX_I16_SCORE_ONLY_DP_LEN, NEG_INF_I16, PrecomputedSimdRowI16, StripedPssmProfileI16,
     score_striped_pssm_i16_simd, score_uniform_i16_matrix_simd,
 };
-use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta};
+use crate::types::{DeltaOp, EntropyBin, Residue, SequenceDelta};
 use std::sync::LazyLock;
 
 /// Precomputed $20 \times 20$ BLOSUM62 conditional target probability table
@@ -95,7 +95,7 @@ impl ProjectedSeedMsa {
 
         for (s_idx, seed) in seeds.iter().enumerate() {
             let row_base = s_idx * q_len;
-            let mut q_pos = usize::from(seed.query_to_centroid.start_pos.0);
+            let mut q_pos = usize::from(seed.query_to_centroid.start_pos);
             let mut c_pos = 0usize;
             for op in &seed.query_to_centroid.ops {
                 match op {
@@ -1025,7 +1025,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
         core_pct_id: pct_id_aligned,
         cov_query,
         cov_target,
-        query_start: QueryPos(delta.start_pos.0),
+        query_start: delta.start_pos,
         query_to_centroid: delta,
     };
     if let Some(bins) = entropy_bins {

@@ -516,7 +516,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     continue;
                 }
                 let mut resolved = self.load_chain(chain_id)?;
-                let full_len = usize::from(resolved.span.len.get());
+                let full_len = resolved.span.len();
                 if local_range == (0..full_len) || resolved.slice_to_range(local_range) {
                     return Ok(Some(resolved));
                 }
@@ -524,7 +524,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             }
 
             let mut resolved = self.load_chain(chain_id)?;
-            let full_len = usize::from(resolved.span.len.get());
+            let full_len = resolved.span.len();
             if full_len == seq_len {
                 return Ok(Some(resolved));
             }
@@ -610,7 +610,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                             continue;
                         };
                         let mut resolved = self.load_chain(cid)?;
-                        let full_len = usize::from(resolved.span.len.get());
+                        let full_len = resolved.span.len();
                         if local_range == (0..full_len) || resolved.slice_to_range(local_range) {
                             return Ok(resolved);
                         }
@@ -1401,7 +1401,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("Invalid SeqHash64 in RawP3dChainEntry"))?;
         let span = entry
             .residue_span()
-            .ok_or_else(|| anyhow::anyhow!("Invalid ResidueSpan in RawP3dChainEntry"))?;
+            .ok_or_else(|| anyhow::anyhow!("Invalid canonical span in RawP3dChainEntry"))?;
         let soa = view.soa_3d();
         let resolution = soa.resolution(c_idx);
         let (state0_conf, state_roles, ensemble) =
@@ -1440,7 +1440,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             tax_id,
             seq_hash,
             span,
-            full_chain_len: span.len.get(),
+            full_chain_len: span.len_u16(),
             mean_plddt,
             mean_b_factor,
             col0_quality_q,
@@ -1490,7 +1490,7 @@ mod tests {
     use crate::p3d::writer::StructureVaultWriter;
     use pvault_3d::nerf::synthesize_ideal_backbone;
     use pvault_3d::state3di::extract_3di_sequence;
-    use pvault_core::types::{ExperimentalResolution, MemberPos, ResidueSpan};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution};
 
     #[test]
     fn test_structure_vault_reader_lazy_source_breakdown() {
@@ -1507,10 +1507,7 @@ mod tests {
         let states_3di = extract_3di_sequence(&atoms);
         let state0_frame =
             AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
-        let span = ResidueSpan {
-            start: MemberPos(0),
-            len: NonZeroU16::new(5).expect("non-zero"),
-        };
+        let span = CanonicalSpan0::from_raw(0, 5).expect("non-zero");
 
         writer
             .add_chain(P3dChainInput {
@@ -1564,7 +1561,6 @@ mod tests {
         let states_3di = extract_3di_sequence(&atoms);
         let state0_frame =
             AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
-        let span_len = NonZeroU16::new(6).expect("non-zero");
 
         for idx in 0..123u16 {
             let (acc, src, col0_q, col1_q, res) = match idx {
@@ -1603,10 +1599,7 @@ mod tests {
                     secondary_accession: None,
                     description: "Shared family test construct".to_owned(),
                     tax_id: TaxId::new(9606),
-                    span: ResidueSpan {
-                        start: MemberPos(idx),
-                        len: span_len,
-                    },
+                    span: CanonicalSpan0::from_raw(idx, 6).expect("span"),
                     resolution: res,
                     source: src,
                     col0_quality_q: col0_q,
@@ -1656,10 +1649,7 @@ mod tests {
             secondary_accession: secondary.map(str::to_owned),
             description: format!("Synthetic construct {accession}"),
             tax_id: TaxId::new(9606),
-            span: ResidueSpan {
-                start: MemberPos(span_start),
-                len: NonZeroU16::new(len_u16).expect("nz"),
-            },
+            span: CanonicalSpan0::from_raw(span_start, len_u16).expect("span"),
             resolution: ExperimentalResolution::from_angstroms(res_angstroms),
             source: StructureSource::WwPdb,
             col0_quality_q: 30,
@@ -1732,8 +1722,8 @@ mod tests {
             })
             .expect("lookup")
             .expect("matched domain");
-        assert_eq!(resolved_dom.span.start.0, 119);
-        assert_eq!(resolved_dom.span.len.get(), 100);
+        assert_eq!(resolved_dom.span.start().get(), 119);
+        assert_eq!(resolved_dom.span.len_u16(), 100);
         assert_eq!(resolved_dom.residues, dom_120_219);
 
         let rejected_eq_len = reader
@@ -1753,13 +1743,13 @@ mod tests {
             })
             .expect("lookup")
             .expect("in-bounds equal-length domain");
-        assert_eq!(exact_eq_len.span.start.0, 99);
-        assert_eq!(exact_eq_len.span.len.get(), 100);
+        assert_eq!(exact_eq_len.span.start().get(), 99);
+        assert_eq!(exact_eq_len.span.len_u16(), 100);
 
         let sel_ok = reader
             .resolve_and_load_chain_by_selector("P12345/120-219")
             .expect("selector 120-219");
-        assert_eq!(sel_ok.span.start.0, 119);
+        assert_eq!(sel_ok.span.start().get(), 119);
         assert_eq!(sel_ok.residues, dom_120_219);
         assert!(
             reader
@@ -1807,7 +1797,7 @@ mod tests {
             })
             .expect("repeat lookup")
             .expect("repeat 1 resolved");
-        assert_eq!(repeat_resolved.span.start.0, 0);
+        assert_eq!(repeat_resolved.span.start().get(), 0);
         assert_eq!(repeat_resolved.residues[0], Residue::W);
     }
 }

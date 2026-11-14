@@ -1137,6 +1137,7 @@ dependencies = [
  "nonmax",
  "proptest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

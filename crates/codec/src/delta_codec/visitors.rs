@@ -7,7 +7,7 @@ use core::ops::ControlFlow;
 use pvault_core::biophysics::AaComposition;
 use pvault_core::blosum::{decode_sub_rank, decode_sub_rank_ascii_upper};
 use pvault_core::types::{
-    CentroidPos, ColumnWindow, DeltaOp, EntropyBin, InsertJunction, QueryCol, Residue,
+    CentroidColSpan0, DeltaOp, EntropyBin, InsertJunction, QueryCol, QueryColSpan0, Residue,
     SequenceDelta, SubRank,
 };
 
@@ -16,7 +16,7 @@ use pvault_core::types::{
 // ============================================================================
 
 struct VecDeltaVisitor {
-    start_pos: CentroidPos,
+    start_pos: u16,
     ops: Vec<DeltaOp>,
     cur_ranks: Vec<SubRank>,
     cur_ins: Vec<Residue>,
@@ -39,7 +39,7 @@ impl DeltaOpVisitor for VecDeltaVisitor {
         op_count: usize,
         _c_len: usize,
     ) -> anyhow::Result<ControlFlow<()>> {
-        self.start_pos = CentroidPos(u16::try_from(start_pos).unwrap_or(u16::MAX));
+        self.start_pos = u16::try_from(start_pos).unwrap_or(u16::MAX);
         if op_count == 0 {
             return Ok(ControlFlow::Break(()));
         }
@@ -135,7 +135,7 @@ pub fn decode_delta_record_with_lut(
     record: &[u8],
 ) -> anyhow::Result<SequenceDelta> {
     let mut visitor = VecDeltaVisitor {
-        start_pos: CentroidPos(0),
+        start_pos: 0,
         ops: Vec::new(),
         cur_ranks: Vec::new(),
         cur_ins: Vec::new(),
@@ -671,14 +671,14 @@ impl DeltaOpVisitor for SlicedA3mVisitor<'_> {
     }
 }
 
-/// Column-sliced streaming `.a3m` decoder (`window: ColumnWindow` on `[0..centroid.len())`).
+/// Column-sliced streaming `.a3m` decoder (`window: CentroidColSpan0` on `[0..centroid.len())`).
 pub fn decode_record_to_a3m_sliced_into(
     tables: &FrozenStaticCdfTables,
     centroid: &[Residue],
     col_entropy_bins: &[EntropyBin],
     pct_id_to_centroid: u8,
     record: &[u8],
-    window: ColumnWindow,
+    window: CentroidColSpan0,
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
     let luts = resolve_decode_luts(tables);
@@ -696,11 +696,11 @@ pub fn decode_record_to_a3m_sliced_into(
 pub fn decode_record_to_a3m_sliced_with_lut_into(
     ctx: &DeltaDecodeContext<'_>,
     record: &[u8],
-    window: ColumnWindow,
+    window: CentroidColSpan0,
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
     let c_len = ctx.centroid.len();
-    let win = window.clamp_to_centroid(c_len);
+    let win = window.clamp_to_len(c_len);
     if win.start == 0 && win.end >= c_len {
         return decode_record_to_a3m_with_lut_into(ctx, record, out);
     }
@@ -1267,7 +1267,7 @@ pub fn decode_record_to_transitive_query_a3m_with_lut_into(
     q_to_c: &SequenceDelta,
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
-    let q_start = (q_to_c.start_pos.0 as usize).min(query_len);
+    let q_start = usize::from(q_to_c.start_pos).min(query_len);
     let mut visitor = TransitiveA3mDecodeVisitor {
         query_len,
         c_len: ctx.centroid.len(),
@@ -1290,12 +1290,13 @@ pub fn decode_record_to_transitive_query_a3m_sliced_with_lut_into(
     record: &[u8],
     query_len: usize,
     q_to_c: &SequenceDelta,
-    window: ColumnWindow,
+    window: QueryColSpan0,
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
-    let q_start = (q_to_c.start_pos.0 as usize).min(query_len);
-    let win_start = (window.start.0 as usize).min(query_len);
-    let win_end = usize::from(window.end_exclusive()).min(query_len);
+    let q_start = usize::from(q_to_c.start_pos).min(query_len);
+    let win = window.clamp_to_len(query_len);
+    let win_start = win.start;
+    let win_end = win.end;
     let mut visitor = TransitiveA3mDecodeVisitor {
         query_len,
         c_len: ctx.centroid.len(),
@@ -1336,7 +1337,7 @@ mod tests {
         ];
         let bins = [EntropyBin::Low; 12];
         let delta = SequenceDelta {
-            start_pos: CentroidPos(2),
+            start_pos: 2,
             ops: vec![
                 DeltaOp::Match {
                     len: NonZeroU16::new(3).ok_or_else(|| anyhow::anyhow!("nz"))?,
@@ -1411,7 +1412,7 @@ mod tests {
         ];
         let bins = [EntropyBin::Medium; 10];
         let delta = SequenceDelta {
-            start_pos: CentroidPos(1),
+            start_pos: 1,
             ops: vec![
                 DeltaOp::Substitute {
                     ranks: vec![
@@ -1437,27 +1438,17 @@ mod tests {
         let mut full_a3m = Vec::new();
         decode_record_to_a3m_with_lut_into(&ctx, &record, &mut full_a3m)?;
         let mut sliced_full = Vec::new();
-        let full_count = NonZeroU16::new(u16::try_from(centroid.len())?)
+        let full_win = CentroidColSpan0::from_raw(0, u16::try_from(centroid.len())?)
             .ok_or_else(|| anyhow::anyhow!("non-zero centroid len"))?;
-        decode_record_to_a3m_sliced_with_lut_into(
-            &ctx,
-            &record,
-            ColumnWindow::new(CentroidPos(0), full_count),
-            &mut sliced_full,
-        )?;
+        decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, full_win, &mut sliced_full)?;
         assert_eq!(sliced_full, full_a3m);
 
         // Verify every sub-window inside and straddling the 6-residue substitution run (cols 1..7)
         for end in 1..=centroid.len() {
             let mut out = Vec::new();
-            let count = NonZeroU16::new(u16::try_from(end)?)
+            let win = CentroidColSpan0::from_raw(0, u16::try_from(end)?)
                 .ok_or_else(|| anyhow::anyhow!("non-zero window end"))?;
-            decode_record_to_a3m_sliced_with_lut_into(
-                &ctx,
-                &record,
-                ColumnWindow::new(CentroidPos(0), count),
-                &mut out,
-            )?;
+            decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, win, &mut out)?;
             let upper_or_gap_count = out
                 .iter()
                 .filter(|&&b| b == b'-' || b.is_ascii_uppercase())
@@ -1486,7 +1477,7 @@ mod tests {
         let nz = |v: u16| NonZeroU16::new(v).ok_or_else(|| anyhow::anyhow!("nz"));
 
         let q_to_c = SequenceDelta {
-            start_pos: CentroidPos(1),
+            start_pos: 1,
             ops: vec![
                 DeltaOp::Match { len: nz(2)? },
                 DeltaOp::Delete { len: nz(1)? },
@@ -1507,7 +1498,7 @@ mod tests {
 
         let member_deltas = [
             SequenceDelta {
-                start_pos: CentroidPos(0),
+                start_pos: 0,
                 ops: vec![
                     DeltaOp::Insert {
                         residues: vec![S, T],
@@ -1523,7 +1514,7 @@ mod tests {
                 ],
             },
             SequenceDelta {
-                start_pos: CentroidPos(3),
+                start_pos: 3,
                 ops: vec![
                     DeltaOp::Insert { residues: vec![Q] },
                     DeltaOp::Substitute {
@@ -1534,7 +1525,7 @@ mod tests {
                 ],
             },
             SequenceDelta {
-                start_pos: CentroidPos(2),
+                start_pos: 2,
                 ops: Vec::new(),
             },
         ];
@@ -1560,10 +1551,9 @@ mod tests {
 
             for start in 0..query.len() {
                 for len in 1..=(query.len() - start) {
-                    let Some(win) = ColumnWindow::from_raw(
-                        CentroidPos(u16::try_from(start)?),
-                        u16::try_from(len)?,
-                    ) else {
+                    let Some(win) =
+                        QueryColSpan0::from_raw(u16::try_from(start)?, u16::try_from(len)?)
+                    else {
                         continue;
                     };
                     let mut sliced_actual = Vec::new();
@@ -1615,7 +1605,7 @@ mod tests {
         let centroid = [M, K, A, C];
         let bins = [EntropyBin::Low; 4];
         let q_to_c = SequenceDelta {
-            start_pos: CentroidPos(0),
+            start_pos: 0,
             ops: vec![
                 DeltaOp::Insert {
                     residues: vec![M, K],
@@ -1626,7 +1616,7 @@ mod tests {
         let member_deltas = [
             // Match + leading member insert + trailing member insert -> "gmkACw"
             SequenceDelta {
-                start_pos: CentroidPos(0),
+                start_pos: 0,
                 ops: vec![
                     DeltaOp::Insert { residues: vec![G] },
                     DeltaOp::Match { len: nz(4)? },
@@ -1635,7 +1625,7 @@ mod tests {
             },
             // Substitute inside C's leading insert -> "gfkAC"
             SequenceDelta {
-                start_pos: CentroidPos(0),
+                start_pos: 0,
                 ops: vec![
                     DeltaOp::Insert { residues: vec![G] },
                     DeltaOp::Substitute {
@@ -1670,10 +1660,8 @@ mod tests {
 
             for start in 0..query.len() {
                 for len in 1..=(query.len() - start) {
-                    let win = ColumnWindow::new(
-                        CentroidPos(u16::try_from(start)?),
-                        nz(u16::try_from(len)?)?,
-                    );
+                    let win = QueryColSpan0::from_raw(u16::try_from(start)?, u16::try_from(len)?)
+                        .ok_or_else(|| anyhow::anyhow!("valid query window"))?;
                     let mut sliced_actual = Vec::new();
                     decode_record_to_transitive_query_a3m_sliced_with_lut_into(
                         &ctx,
@@ -1715,7 +1703,7 @@ mod tests {
 
         // 1. Span [2..6) preserved across OP_MATCH runs and boundary insertions (at c_pos == 2 and c_pos == 6).
         let preserved_delta = SequenceDelta {
-            start_pos: CentroidPos(0),
+            start_pos: 0,
             ops: vec![
                 DeltaOp::Match { len: nz(2)? },
                 DeltaOp::Insert { residues: vec![K] },
@@ -1739,7 +1727,7 @@ mod tests {
 
         // 2. Interior insertion at c_pos == 4 inside (2, 6) invalidates span and decodes full sequence.
         let ins_mutated_delta = SequenceDelta {
-            start_pos: CentroidPos(0),
+            start_pos: 0,
             ops: vec![
                 DeltaOp::Match { len: nz(4)? },
                 DeltaOp::Insert { residues: vec![K] },
@@ -1760,7 +1748,7 @@ mod tests {
 
         // 3. Substitution overlapping [2, 6) invalidates span and decodes full sequence.
         let sub_mutated_delta = SequenceDelta {
-            start_pos: CentroidPos(0),
+            start_pos: 0,
             ops: vec![
                 DeltaOp::Match { len: nz(5)? },
                 DeltaOp::Substitute {

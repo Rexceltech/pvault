@@ -12,9 +12,9 @@ use pvault_core::blosum::decode_sub_rank;
 use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len};
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    CentroidPos, ClusterBiophysZone, ClusterId, ClusterMemberRole, FamilyId, MemberPos, Percentage,
-    RawSeqBiophys, RawSyncmerShardMeta, Residue, ResidueSpan, SYNCMER_SHARD_CLUSTERS, SeqId,
-    SubRank, TaxId,
+    CanonicalSpan0, CentroidCol0, CentroidCol1, ClusterBiophysZone, ClusterId, ClusterMemberRole,
+    FamilyId, Percentage, RawSeqBiophys, RawSyncmerShardMeta, Residue, SYNCMER_SHARD_CLUSTERS,
+    SeqId, SubRank, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::format::PinnedIndexView;
@@ -29,19 +29,22 @@ use std::num::{NonZeroU16, NonZeroU32};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ColumnConstraint {
     /// Centroid column `col` (0-based) must carry one of the residues in the 26-bit `allowed_mask`.
-    ResidueIn { col: CentroidPos, allowed_mask: u32 },
+    ResidueIn {
+        col: CentroidCol0,
+        allowed_mask: u32,
+    },
     /// Centroid column `col` (0-based) must not carry any residue in the 26-bit `forbidden_mask`.
     ResidueNotIn {
-        col: CentroidPos,
+        col: CentroidCol0,
         forbidden_mask: u32,
     },
     /// Centroid column `col` (0-based) must have an insertion of length `>= min_len`.
     HasInsertionAt {
-        col: CentroidPos,
+        col: CentroidCol0,
         min_len: NonZeroU16,
     },
     /// Centroid column `col` (0-based) must be deleted (gap `-`) in the member sequence.
-    HasDeletionAt { col: CentroidPos },
+    HasDeletionAt { col: CentroidCol0 },
 }
 
 impl ColumnConstraint {
@@ -96,15 +99,15 @@ impl ColumnConstraint {
         Self::parse_column_spec_part(col, prefix_negated || inline_negated, spec_part, token)
     }
 
-    fn parse_1based_sdp_col(col_str: &str, token: &str) -> anyhow::Result<CentroidPos> {
+    fn parse_1based_sdp_col(col_str: &str, token: &str) -> anyhow::Result<CentroidCol0> {
         let col_1based: u16 = col_str
             .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("Invalid 1-based column in '{token}'"))?;
-        if col_1based == 0 {
-            anyhow::bail!("SDP column coordinates are 1-based (got 0 in '{token}')");
-        }
-        Ok(CentroidPos(col_1based - 1))
+        let col1 = CentroidCol1::new(col_1based).ok_or_else(|| {
+            anyhow::anyhow!("SDP column coordinates are 1-based (got 0 in '{token}')")
+        })?;
+        Ok(col1.to_0based())
     }
 
     fn parse_prefix_indel_sdp_rule(t: &str, token: &str) -> anyhow::Result<Option<Self>> {
@@ -126,7 +129,7 @@ impl ColumnConstraint {
     }
 
     fn parse_column_spec_part(
-        col: CentroidPos,
+        col: CentroidCol0,
         negated: bool,
         spec_part: &str,
         token: &str,
@@ -201,7 +204,7 @@ pub struct DomainBrick {
     pub family_id: FamilyId,
     pub family_name: String,
     pub accession: String,
-    pub residue_span: Option<ResidueSpan>,
+    pub residue_span: Option<CanonicalSpan0>,
     pub seq_len: u16,
 }
 
@@ -246,7 +249,7 @@ pub struct SequenceLookupRecord {
     pub family_name: Option<String>,
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
-    pub seq_len: MemberPos,
+    pub seq_len: u16,
     pub residues: Vec<Residue>,
 }
 
@@ -295,7 +298,7 @@ impl ColumnConstraint {
             Self::ResidueIn { col, .. }
             | Self::ResidueNotIn { col, .. }
             | Self::HasInsertionAt { col, .. }
-            | Self::HasDeletionAt { col } => col.0 as usize,
+            | Self::HasDeletionAt { col } => col.as_usize(),
         }
     }
 
@@ -304,8 +307,8 @@ impl ColumnConstraint {
         match self {
             Self::ResidueIn { col, .. }
             | Self::ResidueNotIn { col, .. }
-            | Self::HasDeletionAt { col } => col.0 as usize,
-            Self::HasInsertionAt { col, .. } => (col.0 as usize) + 1,
+            | Self::HasDeletionAt { col } => col.as_usize(),
+            Self::HasInsertionAt { col, .. } => col.as_usize() + 1,
         }
     }
 }
@@ -322,21 +325,21 @@ impl CompiledColumnConstraints {
             let col = match rule {
                 ColumnConstraint::ResidueIn { col, .. }
                 | ColumnConstraint::ResidueNotIn { col, .. } => {
-                    let c = usize::from(col.0);
+                    let c = col.as_usize();
                     min_required_residue_col =
                         Some(min_required_residue_col.map_or(c, |prev| prev.min(c)));
                     constrained_cols.push(c);
                     c
                 }
                 ColumnConstraint::HasInsertionAt { col, .. } => {
-                    let c = usize::from(col.0);
+                    let c = col.as_usize();
                     min_required_insertion_col =
                         Some(min_required_insertion_col.map_or(c, |prev| prev.min(c)));
                     insertion_cols.push(c);
                     c
                 }
                 ColumnConstraint::HasDeletionAt { col } => {
-                    let c = usize::from(col.0);
+                    let c = col.as_usize();
                     constrained_cols.push(c);
                     c
                 }
@@ -709,20 +712,10 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
                 .and_then(|d| d.domain_bounds_for_seq(seq_id))
                 .and_then(|(s, e)| {
                     let s0 = s.get().checked_sub(1)?;
-                    let len = NonZeroU16::new(e.get().checked_sub(s0)?)?;
-                    Some(ResidueSpan {
-                        start: MemberPos(s0),
-                        len,
-                    })
+                    CanonicalSpan0::from_raw(s0, e.get().checked_sub(s0)?)
                 })
                 .or_else(|| parse_accession_residue_span(&accession))
-                .or_else(|| {
-                    let len = NonZeroU16::new(entry.seq_len.max(1))?;
-                    Some(ResidueSpan {
-                        start: MemberPos(0),
-                        len,
-                    })
-                });
+                .or_else(|| CanonicalSpan0::from_raw(0, entry.seq_len.max(1)));
             bricks.push(DomainBrick {
                 vault: None,
                 seq_id,
@@ -738,7 +731,7 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
         bricks.sort_unstable_by_key(|b| {
             let (s, e) = b
                 .residue_span
-                .map_or((0, b.seq_len), |sp| (sp.start.0, sp.end_exclusive()));
+                .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
             (s, e, b.seq_id.get())
         });
 
@@ -1238,7 +1231,7 @@ fn decode_lookup_record<S: VaultStorage>(
         family_name,
         pct_id_to_centroid: Percentage::new(entry.pct_id_to_centroid).unwrap_or(Percentage::FULL),
         cov_to_centroid: Percentage::new(entry.cov_to_centroid).unwrap_or(Percentage::FULL),
-        seq_len: MemberPos(entry.seq_len),
+        seq_len: entry.seq_len,
         residues,
     })
 }
@@ -1254,7 +1247,7 @@ pub fn evaluate_column_constraint(
 ) -> bool {
     match rule {
         ColumnConstraint::ResidueIn { col, allowed_mask } => col_residues
-            .get(usize::from(col.0))
+            .get(col.as_usize())
             .copied()
             .flatten()
             .is_some_and(|r| (allowed_mask & (1u32 << r.as_u8())) != 0),
@@ -1262,16 +1255,16 @@ pub fn evaluate_column_constraint(
             col,
             forbidden_mask,
         } => col_residues
-            .get(usize::from(col.0))
+            .get(col.as_usize())
             .copied()
             .flatten()
             .is_some_and(|r| (forbidden_mask & (1u32 << r.as_u8())) == 0),
         ColumnConstraint::HasInsertionAt { col, min_len } => col_ins_len
-            .get(usize::from(col.0))
+            .get(col.as_usize())
             .copied()
             .is_some_and(|len| len >= min_len.get()),
         ColumnConstraint::HasDeletionAt { col } => col_residues
-            .get(usize::from(col.0))
+            .get(col.as_usize())
             .copied()
             .is_some_and(|opt| opt.is_none()),
     }
@@ -1297,11 +1290,11 @@ mod tests {
         ];
         let rules = [
             ColumnConstraint::ResidueIn {
-                col: CentroidPos(1),
+                col: CentroidCol0::new(1).expect("valid col"),
                 allowed_mask: 1u32 << Residue::C.as_u8(),
             },
             ColumnConstraint::HasInsertionAt {
-                col: CentroidPos(3),
+                col: CentroidCol0::new(3).expect("valid col"),
                 min_len: NonZeroU16::new(2).expect("nonzero"),
             },
         ];
@@ -1377,7 +1370,7 @@ mod tests {
         assert_eq!(
             parsed[2],
             ColumnConstraint::ResidueIn {
-                col: CentroidPos(7),
+                col: CentroidCol0::new(7).expect("valid col"),
                 allowed_mask: (1u32 << Residue::K.as_u8()) | (1u32 << Residue::R.as_u8()),
             }
         );
@@ -1385,7 +1378,7 @@ mod tests {
             assert_eq!(
                 *neg_rule,
                 ColumnConstraint::ResidueNotIn {
-                    col: CentroidPos(11),
+                    col: CentroidCol0::new(11).expect("valid col"),
                     forbidden_mask: 1u32 << Residue::P.as_u8(),
                 }
             );
@@ -1393,13 +1386,13 @@ mod tests {
         assert_eq!(
             parsed[8],
             ColumnConstraint::HasDeletionAt {
-                col: CentroidPos(41)
+                col: CentroidCol0::new(41).expect("valid col")
             }
         );
         assert_eq!(
             parsed[9],
             ColumnConstraint::HasInsertionAt {
-                col: CentroidPos(41),
+                col: CentroidCol0::new(41).expect("valid col"),
                 min_len: NonZeroU16::new(2).expect("nonzero"),
             }
         );

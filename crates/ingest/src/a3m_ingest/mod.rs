@@ -1006,7 +1006,7 @@ pub(crate) fn accumulate_col_counts_from_delta<C: ColumnCountSlice + ?Sized>(
     delta: &SequenceDelta,
     col_counts: &mut C,
 ) {
-    let mut c_pos = delta.start_pos.0 as usize;
+    let mut c_pos = delta.start_pos as usize;
     for op in &delta.ops {
         match op {
             DeltaOp::Match { len } => {

@@ -16,9 +16,7 @@ pub use pvault_core::biophysics::{
     IsoelectricBufferAuditDto, MapExcisionOutcome, NDegronAuditDto, NDegronPathway,
     NDegronStabilityTier, TerminalBoundaryCapAuditDto, evaluate_n_degron_audit,
 };
-use pvault_core::types::{
-    DatasetProvenance, LengthBucket, MemberPos, SeqId, StructureSourceSummaryDto,
-};
+use pvault_core::types::{DatasetProvenance, LengthBucket, SeqId, StructureSourceSummaryDto};
 pub use pvault_storage::p3d::{
     ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
     ResidueContactQuery, StoredEnsemble3D,
@@ -29,19 +27,19 @@ use serde::{Deserialize, Serialize};
 /// Hard upper bound on residue contact pairs evaluated per `measure_3d_geometry` call.
 pub const MAX_CONTACT_PAIRS: usize = 64;
 
-/// Validated inclusive sequence-length window `[min..=max]` (`min.0 <= max.0`).
+/// Validated inclusive sequence-length window `[min..=max]` (`min <= max`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LengthWindow {
-    min: MemberPos,
-    max: MemberPos,
+    min: u16,
+    max: u16,
 }
 
 impl LengthWindow {
-    /// Constructs a validated `LengthWindow` if and only if `min.0 <= max.0`.
+    /// Constructs a validated `LengthWindow` if and only if `min <= max`.
     #[inline]
     #[must_use]
-    pub const fn new(min: MemberPos, max: MemberPos) -> Option<Self> {
-        if min.0 <= max.0 {
+    pub const fn new(min: u16, max: u16) -> Option<Self> {
+        if min <= max {
             Some(Self { min, max })
         } else {
             None
@@ -57,14 +55,10 @@ impl LengthWindow {
         match (min_len, max_len) {
             (None, None) => Ok(None),
             (lo, hi) => {
-                let min = MemberPos(lo.unwrap_or(0));
-                let max = MemberPos(hi.unwrap_or(u16::MAX));
+                let min = lo.unwrap_or(0);
+                let max = hi.unwrap_or(u16::MAX);
                 let win = Self::new(min, max).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Invalid length window: min_len ({}) > max_len ({})",
-                        min.0,
-                        max.0
-                    )
+                    anyhow::anyhow!("Invalid length window: min_len ({min}) > max_len ({max})")
                 })?;
                 Ok(Some(win))
             }
@@ -73,20 +67,20 @@ impl LengthWindow {
 
     #[inline]
     #[must_use]
-    pub const fn min(self) -> MemberPos {
+    pub const fn min(self) -> u16 {
         self.min
     }
 
     #[inline]
     #[must_use]
-    pub const fn max(self) -> MemberPos {
+    pub const fn max(self) -> u16 {
         self.max
     }
 
     #[inline]
     #[must_use]
     pub const fn contains(self, seq_len: u16) -> bool {
-        seq_len >= self.min.0 && seq_len <= self.max.0
+        seq_len >= self.min && seq_len <= self.max
     }
 }
 

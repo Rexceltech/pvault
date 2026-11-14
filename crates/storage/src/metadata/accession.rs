@@ -1224,10 +1224,10 @@ pub fn extract_uniprot_protein_stem(accession: &str) -> &str {
 }
 
 /// Parses an optional 1-based `/start-end` Pfam/UniProt domain coordinate suffix from an accession
-/// header (e.g. `"P00533_HUMAN/712-979"` -> `Some(ResidueSpan { start: MemberPos(711), len: 268 })`).
+/// header (e.g. `"P00533_HUMAN/712-979"` -> `Some(CanonicalSpan0::from_raw(711, 268))`).
 #[inline]
 #[must_use]
-pub fn parse_accession_residue_span(accession: &str) -> Option<pvault_core::types::ResidueSpan> {
+pub fn parse_accession_residue_span(accession: &str) -> Option<pvault_core::types::CanonicalSpan0> {
     let (_, range_part) = accession.trim().split_once('/')?;
     let clean_range = range_part.split_whitespace().next().unwrap_or(range_part);
     let (s_str, e_str) = clean_range.split_once('-')?;
@@ -1238,7 +1238,7 @@ pub fn parse_accession_residue_span(accession: &str) -> Option<pvault_core::type
     }
     let start0 = start_1based - 1;
     let len = end_1based.saturating_sub(start_1based).saturating_add(1);
-    pvault_core::types::ResidueSpan::from_raw(start0, len)
+    pvault_core::types::CanonicalSpan0::from_raw(start0, len)
 }
 
 #[cfg(test)]

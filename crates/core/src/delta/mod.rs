@@ -17,7 +17,7 @@ pub use a3m::{
 };
 
 use crate::blosum::{decode_sub_rank, encode_sub_rank};
-use crate::types::{CentroidPos, DeltaOp, Residue, SequenceDelta, SubRank};
+use crate::types::{DeltaOp, Residue, SequenceDelta, SubRank};
 use core::num::NonZeroU16;
 
 /// 1-byte operation tag matching rANS transition symbol tags (`OP_MATCH = 0..=OP_DEL = 3`).
@@ -48,7 +48,7 @@ pub struct CompactDeltaOp {
     pub kind: CompactDeltaOpKind,
     pub prev_op: CompactDeltaOpKind,
     pub run_len: NonZeroU16,
-    pub c_pos: CentroidPos,
+    pub c_pos: u16,
     pub payload_offset: u32,
 }
 
@@ -202,15 +202,15 @@ impl Iterator for CigarParser<'_> {
 pub enum DeltaEncodingPhase {
     /// Leading N-terminal overhang before the first `MatchOrSub` or `Insert`;
     /// any centroid deletions advance `start_pos` in $O(1)$ without emitting a `DeltaOp::Delete`.
-    LeadingOverhang { start_pos: CentroidPos },
+    LeadingOverhang { start_pos: u16 },
     /// Active alignment body anchored at `start_pos`.
-    Active { start_pos: CentroidPos },
+    Active { start_pos: u16 },
 }
 
 impl DeltaEncodingPhase {
     #[inline]
     #[must_use]
-    pub const fn start_pos(self) -> CentroidPos {
+    pub const fn start_pos(self) -> u16 {
         match self {
             Self::LeadingOverhang { start_pos } | Self::Active { start_pos } => start_pos,
         }
@@ -248,14 +248,12 @@ impl Default for DeltaEncoder {
 }
 
 impl DeltaEncoder {
-    /// Creates a new encoder starting at `CentroidPos(0)`.
+    /// Creates a new encoder starting at `0`.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            phase: DeltaEncodingPhase::LeadingOverhang {
-                start_pos: CentroidPos(0),
-            },
+            phase: DeltaEncodingPhase::LeadingOverhang { start_pos: 0 },
             ops: Vec::new(),
             matches: 0,
             subs: 0,
@@ -266,7 +264,7 @@ impl DeltaEncoder {
     /// Creates a new encoder initialized with a leading centroid overhang `q_start` and pre-allocated `ops` capacity.
     #[inline]
     #[must_use]
-    pub fn with_leading_overhang(q_start: CentroidPos, op_capacity: usize) -> Self {
+    pub fn with_leading_overhang(q_start: u16, op_capacity: usize) -> Self {
         Self {
             phase: DeltaEncodingPhase::LeadingOverhang { start_pos: q_start },
             ops: Vec::with_capacity(op_capacity),
@@ -288,7 +286,7 @@ impl DeltaEncoder {
     pub fn emit_delete_run(&mut self, len: NonZeroU16) {
         match &mut self.phase {
             DeltaEncodingPhase::LeadingOverhang { start_pos } => {
-                start_pos.0 = start_pos.0.saturating_add(len.get());
+                *start_pos = start_pos.saturating_add(len.get());
             }
             DeltaEncodingPhase::Active { .. } => {
                 push_delete(&mut self.ops, len.get());
@@ -461,8 +459,8 @@ impl DeltaEncoder {
 /// Summary metadata returned by [`decode_cigar_to_delta_into`] while populating a reusable `Vec<DeltaOp>`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct DecodedCigarStats {
-    /// Leading centroid column offset where the alignment starts.
-    pub start_pos: CentroidPos,
+    /// Leading centroid column offset (`0..=65,535`) where the alignment starts.
+    pub start_pos: u16,
     /// Unaligned residue length of member sequence `S_i`.
     pub seq_len: u16,
     /// Percentage sequence identity to the centroid in `0..=100`.
@@ -476,7 +474,7 @@ pub struct DecodedCigarStats {
 pub fn decode_cigar_to_delta_into<C: ColumnCountSlice + ?Sized>(
     centroid: &[Residue],
     member_slice: &[Residue],
-    q_start: CentroidPos,
+    q_start: u16,
     cigar_bytes: &[u8],
     col_counts: &mut C,
     ops_out: &mut Vec<DeltaOp>,
@@ -489,7 +487,7 @@ pub fn decode_cigar_to_delta_into<C: ColumnCountSlice + ?Sized>(
         subs: 0,
         seq_len: 0,
     };
-    let mut q_idx = usize::from(q_start.0);
+    let mut q_idx = usize::from(q_start);
     let mut t_idx = 0usize;
 
     for op_res in CigarParser::new(cigar_bytes) {
@@ -573,7 +571,7 @@ pub fn decode_cigar_to_delta_into<C: ColumnCountSlice + ?Sized>(
 pub struct DecodedCompactCigarStats {
     pub ops_start: u32,
     pub ops_end: u32,
-    pub start_pos: CentroidPos,
+    pub start_pos: u16,
     pub seq_len: u16,
     pub pct_id: u8,
     pub cov: u8,
@@ -592,13 +590,13 @@ struct CompactDeltaBuilder<'a> {
 
 impl<'a> CompactDeltaBuilder<'a> {
     #[inline]
-    fn new(arena: &'a mut DeltaOpArena, q_start: CentroidPos, centroid_len: usize) -> Self {
+    fn new(arena: &'a mut DeltaOpArena, q_start: u16, centroid_len: usize) -> Self {
         let ops_start = arena.ops.len();
         Self {
             arena,
             ops_start,
             phase: DeltaEncodingPhase::LeadingOverhang { start_pos: q_start },
-            c_pos: q_start.0,
+            c_pos: q_start,
             matches: 0,
             subs: 0,
             seq_len: 0,
@@ -610,7 +608,7 @@ impl<'a> CompactDeltaBuilder<'a> {
     fn transition_to_active(&mut self) {
         if let DeltaEncodingPhase::LeadingOverhang { start_pos } = self.phase {
             self.phase = DeltaEncodingPhase::Active { start_pos };
-            self.c_pos = start_pos.0;
+            self.c_pos = start_pos;
         }
     }
 
@@ -642,7 +640,7 @@ impl<'a> CompactDeltaBuilder<'a> {
             kind: CompactDeltaOpKind::Match,
             prev_op,
             run_len: nz_count,
-            c_pos: CentroidPos(self.c_pos),
+            c_pos: self.c_pos,
             payload_offset: 0,
         });
         self.c_pos = self.c_pos.saturating_add(count);
@@ -667,7 +665,7 @@ impl<'a> CompactDeltaBuilder<'a> {
             kind: CompactDeltaOpKind::Delete,
             prev_op,
             run_len: nz_count,
-            c_pos: CentroidPos(self.c_pos),
+            c_pos: self.c_pos,
             payload_offset: 0,
         });
         self.c_pos = self.c_pos.saturating_add(count);
@@ -691,7 +689,7 @@ impl<'a> CompactDeltaBuilder<'a> {
             kind: CompactDeltaOpKind::Substitute,
             prev_op,
             run_len: NonZeroU16::MIN,
-            c_pos: CentroidPos(self.c_pos),
+            c_pos: self.c_pos,
             payload_offset,
         });
         self.c_pos = self.c_pos.saturating_add(1);
@@ -702,8 +700,8 @@ impl<'a> CompactDeltaBuilder<'a> {
         let n = len.get();
         match &mut self.phase {
             DeltaEncodingPhase::LeadingOverhang { start_pos } => {
-                start_pos.0 = start_pos.0.saturating_add(n);
-                self.c_pos = start_pos.0;
+                *start_pos = start_pos.saturating_add(n);
+                self.c_pos = *start_pos;
             }
             DeltaEncodingPhase::Active { .. } => {
                 self.push_delete(n);
@@ -741,7 +739,7 @@ impl<'a> CompactDeltaBuilder<'a> {
             kind: CompactDeltaOpKind::Insert,
             prev_op,
             run_len: nz_len,
-            c_pos: CentroidPos(self.c_pos),
+            c_pos: self.c_pos,
             payload_offset: payload_start,
         });
         Ok(())
@@ -824,13 +822,13 @@ impl<'a> CompactDeltaBuilder<'a> {
 pub fn decode_cigar_to_compact_delta_into<C: ColumnCountSlice + ?Sized>(
     centroid: &[Residue],
     member_slice: &[Residue],
-    q_start: CentroidPos,
+    q_start: u16,
     cigar_bytes: &[u8],
     col_counts: &mut C,
     arena: &mut DeltaOpArena,
 ) -> anyhow::Result<DecodedCompactCigarStats> {
     let mut builder = CompactDeltaBuilder::new(arena, q_start, centroid.len());
-    let mut q_idx = usize::from(q_start.0);
+    let mut q_idx = usize::from(q_start);
     let mut t_idx = 0usize;
 
     for op_res in CigarParser::new(cigar_bytes) {
@@ -906,7 +904,7 @@ pub fn decode_cigar_to_compact_delta_into<C: ColumnCountSlice + ?Sized>(
 pub fn decode_cigar_to_delta<C: ColumnCountSlice + ?Sized>(
     centroid: &[Residue],
     member_slice: &[Residue],
-    q_start: CentroidPos,
+    q_start: u16,
     cigar_bytes: &[u8],
     col_counts: &mut C,
 ) -> anyhow::Result<EncodedMemberDelta> {
@@ -941,7 +939,7 @@ pub enum AlignedCol {
     Delete { ref_aa: Residue },
 }
 
-/// Extracts a normalized, maximal-run `SequenceDelta` (`(CentroidPos, Vec<DeltaOp>)`) from an iterator
+/// Extracts a normalized, maximal-run `SequenceDelta` (`(u16, Vec<DeltaOp>)`) from an iterator
 /// of `AlignedCol` columns.
 pub fn extract_delta<I>(cols: I) -> SequenceDelta
 where
@@ -974,10 +972,7 @@ where
         }
     }
 
-    SequenceDelta {
-        start_pos: CentroidPos(start_pos),
-        ops,
-    }
+    SequenceDelta { start_pos, ops }
 }
 
 #[inline]
@@ -1039,7 +1034,7 @@ pub fn project_delta_columns(
     col_residues.fill(None);
     col_ins_len.fill(0);
     let c_len = centroid.len();
-    let mut c_pos = usize::from(delta.start_pos.0);
+    let mut c_pos = usize::from(delta.start_pos);
 
     for op in &delta.ops {
         match op {

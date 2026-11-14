@@ -8,7 +8,7 @@ use crate::stockholm::IngestCluster;
 use core::num::NonZeroU16;
 use pvault_core::delta::{DeltaEncoder, EncodedMemberDelta};
 use pvault_core::simd::first_mismatch_offset;
-use pvault_core::types::{CentroidPos, Residue};
+use pvault_core::types::Residue;
 use rayon::prelude::*;
 use std::io::BufRead;
 
@@ -237,7 +237,7 @@ fn encode_member_delta_gapless_centroid<C: pvault_core::delta::ColumnCountSlice 
 ) -> anyhow::Result<EncodedMemberDelta> {
     let centroid_len = centroid.len();
     let mut c_idx = 0usize;
-    let mut encoder = DeltaEncoder::with_leading_overhang(CentroidPos(0), 8);
+    let mut encoder = DeltaEncoder::with_leading_overhang(0, 8);
 
     for &slice in m_slices {
         let mut s_pos = 0usize;
@@ -328,7 +328,7 @@ fn encode_member_delta_gapped_master<C: pvault_core::delta::ColumnCountSlice + ?
 ) -> anyhow::Result<EncodedMemberDelta> {
     let master_len = master_cols.len();
     let mut m_idx = 0usize;
-    let mut encoder = DeltaEncoder::with_leading_overhang(CentroidPos(0), 8);
+    let mut encoder = DeltaEncoder::with_leading_overhang(0, 8);
 
     for &slice in m_slices {
         for &b in slice {

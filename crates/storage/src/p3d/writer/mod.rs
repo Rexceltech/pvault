@@ -26,11 +26,11 @@ use pvault_core::column_stats::{
 use pvault_core::packed::pack_3di_5bit;
 use pvault_core::search::extract_open_syncmers_packed_3di_5bit;
 use pvault_core::types::{
-    BiologicalContentAccumulator, BiologicalContentDigest, CofactorCode, DatasetProvenance,
-    ExperimentalResolution, LicenseKind, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
-    PV3D_COFACTOR_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, RawCofactorSubArenaHeader,
-    RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats, RawProvenanceBlock,
-    RawSectionDescriptor, RawSoaStructure3dHeader, Residue, ResidueSpan,
+    BiologicalContentAccumulator, BiologicalContentDigest, CanonicalSpan0, CofactorCode,
+    DatasetProvenance, ExperimentalResolution, LicenseKind, P3dSectionKind,
+    PROVENANCE_BLOCK_OFFSET, PV3D_COFACTOR_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC,
+    RawCofactorSubArenaHeader, RawConformationEntry, RawP3dChainEntry, RawP3dColumnStats,
+    RawProvenanceBlock, RawSectionDescriptor, RawSoaStructure3dHeader, Residue,
     STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, ShardId, SidecarHeader, SidecarKind,
     State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
     aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
@@ -173,7 +173,7 @@ pub struct P3dChainCommon {
     pub description: String,
     pub tax_id: Option<TaxId>,
     pub seq_hash: SeqHash64,
-    pub span: ResidueSpan,
+    pub span: CanonicalSpan0,
     pub resolution: Option<ExperimentalResolution>,
     pub source: StructureSource,
     pub license: LicenseKind,
@@ -299,7 +299,7 @@ impl P3dColumnStatsAccumulator {
             1;
         self.resolution[quantize_resolution_bin(res_hundredths) as usize] += 1;
         self.conf_count[conf_count.min(255) as usize] += 1;
-        self.chain_len[quantize_seq_len_bin(chain.span.len.get()) as usize] += 1;
+        self.chain_len[quantize_seq_len_bin(chain.span.len_u16()) as usize] += 1;
     }
 
     fn build_raw_stats(&self) -> RawP3dColumnStats {
@@ -596,7 +596,7 @@ impl StructureVaultWriter {
                 chain.seq_hash,
                 chain.tax_id,
                 &chain.accession,
-                chain.span.len.get(),
+                chain.span.len_u16(),
             );
         }
         acc.finalize()
@@ -617,11 +617,11 @@ impl StructureVaultWriter {
                 chain.residues.len()
             );
         }
-        if usize::from(chain.span.len.get()) != chain.residues.len() {
+        if chain.span.len() != chain.residues.len() {
             anyhow::bail!(
-                "Chain '{}' ResidueSpan len ({}) != residues len ({})",
+                "Chain '{}' span len ({}) != residues len ({})",
                 chain.accession,
-                chain.span.len.get(),
+                chain.span.len_u16(),
                 chain.residues.len()
             );
         }
@@ -947,7 +947,7 @@ impl StructureVaultWriter {
         let total_residues: u64 = self
             .chains
             .iter()
-            .map(|c| u64::from(c.span.len.get()))
+            .map(|c| u64::from(c.span.len_u16()))
             .sum();
         let mut raw_chains = Vec::with_capacity(num_chains);
         let mut raw_confs = Vec::with_capacity(num_chains);
@@ -1001,12 +1001,12 @@ impl StructureVaultWriter {
 
             extract_open_syncmers_packed_3di_5bit(
                 &chain.packed_3di,
-                chain.span.len.get(),
+                chain.span.len_u16(),
                 &mut syncmer_buckets_scratch,
             );
             syncmer_3di_sink.append_cluster(
                 chain_ord,
-                chain.span.len.get(),
+                chain.span.len_u16(),
                 &syncmer_buckets_scratch,
                 spool_dir,
             )?;
@@ -1019,8 +1019,8 @@ impl StructureVaultWriter {
             raw_chains.push(RawP3dChainEntry {
                 seq_hash64: chain.seq_hash.get(),
                 first_conf_id,
-                span_start: chain.span.start.0,
-                span_len: chain.span.len.get(),
+                span_start: chain.span.start().get(),
+                span_len: chain.span.len_u16(),
             });
 
             soa_builder.write_chain_row(chain_idx, chain, res_hundredths, conf_count);
@@ -1108,7 +1108,7 @@ impl StructureVaultWriter {
             p1d_writer = p1d_writer.with_provenance(prov.clone());
         }
         for (chain_idx, chain) in self.chains.iter_mut().enumerate() {
-            let seq_len = chain.span.len.get();
+            let seq_len = chain.span.len_u16();
             let residues = std::mem::take(&mut chain.residues);
             if residues.len() != usize::from(seq_len) {
                 anyhow::bail!(
@@ -1315,8 +1315,8 @@ impl StructureVaultWriter {
         self.chains.par_sort_by_cached_key(|c| {
             (
                 c.seq_hash.get(),
-                c.span.start.0,
-                c.span.len.get(),
+                c.span.start().get(),
+                c.span.len_u16(),
                 c.source.priority_rank(),
                 c.accession.clone(),
             )
@@ -1454,11 +1454,10 @@ mod tests {
     use crate::metadata::{CsrStringSpool, StreamingMetadataBuilder};
     use crate::p3d::format::CrossTableJoinKey;
     use crate::p3d::reader::StructureVaultReader;
-    use core::num::NonZeroU16;
     use pvault_3d::conf_delta::ConformationDelta;
     use pvault_3d::nerf::synthesize_ideal_backbone;
     use pvault_3d::state3di::extract_3di_sequence;
-    use pvault_core::types::{FamilyId, MemberPos, Residue, SeqId};
+    use pvault_core::types::{FamilyId, Residue, SeqId};
 
     #[test]
     fn p3d_multi_batch_header_pages_preserve_all_accessions_in_cold_pack() {
@@ -1474,10 +1473,7 @@ mod tests {
         let atoms = synthesize_ideal_backbone(&residues, &angles);
         let states_3di = extract_3di_sequence(&atoms);
         let state0_frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
-        let span = ResidueSpan {
-            start: MemberPos(0),
-            len: NonZeroU16::new(5).unwrap(),
-        };
+        let span = CanonicalSpan0::from_raw(0, 5).unwrap();
 
         // 8,250 chains > 8,192 (PARALLEL_PAGE_BATCH_LIMIT = 64 pages * 128 chains/page)
         let total_chains = 8_250usize;
@@ -1606,10 +1602,7 @@ mod tests {
         let atoms = synthesize_ideal_backbone(&residues, &angles);
         let states_3di = extract_3di_sequence(&atoms);
         let state0_frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
-        let span = ResidueSpan {
-            start: MemberPos(0),
-            len: NonZeroU16::new(u16::try_from(residues.len()).unwrap()).unwrap(),
-        };
+        let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap();
 
         // Add 16 identical chains (e.g. a homo-16-mer biological assembly sharing "P04637").
         for chain_idx in 0..16u32 {
@@ -1694,10 +1687,7 @@ mod tests {
             let states_3di = extract_3di_sequence(&atoms);
             let state0_frame =
                 AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
-            let span = ResidueSpan {
-                start: MemberPos(0),
-                len: NonZeroU16::new(u16::try_from(residues.len()).unwrap()).unwrap(),
-            };
+            let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap();
             let variants = if idx % 5 == 0 {
                 let mut alt_angles = angles.clone();
                 alt_angles[2].0 += 0.25;

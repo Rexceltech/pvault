@@ -8,8 +8,7 @@ use super::*;
     reason = "Verifies J2 UniRef100_* monotonic cursor join and J3 cached-join cost model + multi-chain equivalence across >256 .p3d chains"
 )]
 fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Result<()> {
-    use core::num::NonZeroU16;
-    use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource};
     use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
     use std::fmt::Write as _;
 
@@ -44,10 +43,7 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
     let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pvault_path)?)?);
     let seq0_residues = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
     let ens0 = build_test_ensemble(&seq0_residues, 0.20)?;
-    let span = ResidueSpan::new(
-        MemberPos(0),
-        NonZeroU16::new(u16::try_from(seq0_residues.len())?).unwrap(),
-    );
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(seq0_residues.len())?).unwrap();
     let states_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_residues)?);
 
     // Build >256 .p3d chains (270 chains) so `is_large_proteome_p3d` (>256) activates `P3dJoinIndex`.
@@ -323,8 +319,7 @@ fn test_j2_j3_large_p3d_cached_join_and_cost_model_equivalence() -> anyhow::Resu
 )]
 fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Result<()> {
     use crate::service::p3djoin_companion_path;
-    use core::num::NonZeroU16;
-    use pvault_core::types::{ExperimentalResolution, Residue, ResidueSpan, StructureSource};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, Residue, StructureSource};
     use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
 
     // Build a 1-cluster Stockholm alignment where:
@@ -367,10 +362,7 @@ fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Resu
                 .map(|b| Residue::from_ascii(b).unwrap())
                 .collect();
             let ens = build_test_ensemble(&residues, 0.15)?;
-            let span = ResidueSpan::new(
-                MemberPos(0),
-                NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),
-            );
+            let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len())?).unwrap();
             let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&residues)?);
             Ok(P3dChainInput {
                 accession: acc.to_owned(),
@@ -524,9 +516,8 @@ fn test_phase1_p3d_5bit_motif_bridge_and_p3djoin_sidecar_cache() -> anyhow::Resu
     reason = "Verifies Phase 3 Gene/PE/Reviewed indexing, Zipf top-K taxonomy summary, and unified .p3d.p1d + columnar PVAULT32 sidecar invariants"
 )]
 fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::Result<()> {
-    use core::num::NonZeroU16;
     use pvault_core::types::{
-        ExperimentalResolution, PV3D_SIDECAR_MAGIC, Residue, ResidueSpan, SidecarKind,
+        CanonicalSpan0, ExperimentalResolution, PV3D_SIDECAR_MAGIC, Residue, SidecarKind,
         StructureSource,
     };
     use pvault_storage::p3d::{
@@ -604,10 +595,7 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
         .map(|&b| Residue::from_ascii(b).unwrap())
         .collect();
     let ens = build_test_ensemble(&residues, 0.15)?;
-    let span = ResidueSpan::new(
-        MemberPos(0),
-        NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),
-    );
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len())?).unwrap();
     let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&residues)?);
 
     let mut p3d_writer = StructureVaultWriter::new();
@@ -700,8 +688,7 @@ fn test_phase3_gene_pe_reviewed_indexing_and_columnar_p3d_sidecar() -> anyhow::R
 
 #[test]
 fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyhow::Result<()> {
-    use core::num::NonZeroU16;
-    use pvault_core::types::{ExperimentalResolution, P3dChainId, ResidueSpan, StructureSource};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, P3dChainId, StructureSource};
     use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
 
     let sto = concat!(
@@ -728,10 +715,7 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
 
     let ens0 = build_test_ensemble(&seq0_residues, 0.20)?;
     let ens1 = build_test_ensemble(&seq1_residues, 0.15)?;
-    let span = ResidueSpan::new(
-        MemberPos(0),
-        NonZeroU16::new(u16::try_from(seq0_residues.len())?).unwrap(),
-    );
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(seq0_residues.len())?).unwrap();
 
     let mut p3d_writer = StructureVaultWriter::new();
     p3d_writer.add_chain(P3dChainInput {
@@ -802,8 +786,7 @@ fn test_p3d_join_uniprot_pipe_prefixes_and_structure_sources_breakdown() -> anyh
 
 fn write_rm104_bidirectional_fixture()
 -> anyhow::Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
-    use core::num::NonZeroU16;
-    use pvault_core::types::{ExperimentalResolution, ResidueSpan, StructureSource};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource};
     use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
     use std::fmt::Write as _;
 
@@ -831,7 +814,7 @@ fn write_rm104_bidirectional_fixture()
         .filter_map(Residue::from_ascii)
         .collect();
     let ens30 = build_test_ensemble(&full_30_res, 0.15)?;
-    let span30 = ResidueSpan::new(MemberPos(0), NonZeroU16::new(30).unwrap());
+    let span30 = CanonicalSpan0::from_raw(0, 30).unwrap();
     let states30_3di = extract_3di_sequence(&ens30.state0.reconstruct_full(&full_30_res)?);
 
     let mut p3d_writer = StructureVaultWriter::new();
@@ -952,8 +935,8 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
     let p10_res = pv_reader.decode_sequence(p10_sid)?;
     let ens10 = service.resolve_sequence_ensemble_3d(p10_sid, &p10_res)?;
     assert_eq!(ens10.full_chain_len, Some(30));
-    assert_eq!(ens10.span.unwrap().start, MemberPos(4));
-    assert_eq!(ens10.span.unwrap().len.get(), 20);
+    assert_eq!(ens10.span.unwrap().start().get(), 4);
+    assert_eq!(ens10.span.unwrap().len_u16(), 20);
 
     // 4. Verify `resolve_p3d_chain_for_seq` & `resolve_sequence_ensemble_3d` on subfragment (`U00001_HUMAN`, anchored at build time to `4..24`)
     let entry_u1 = service
@@ -965,8 +948,8 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
     let u1_res = pv_reader.decode_sequence(u1_sid)?;
     let ens_u1 = service.resolve_sequence_ensemble_3d(u1_sid, &u1_res)?;
     assert_eq!(ens_u1.full_chain_len, Some(30));
-    assert_eq!(ens_u1.span.unwrap().start, MemberPos(4));
-    assert_eq!(ens_u1.span.unwrap().len.get(), 20);
+    assert_eq!(ens_u1.span.unwrap().start().get(), 4);
+    assert_eq!(ens_u1.span.unwrap().len_u16(), 20);
 
     Ok(())
 }
@@ -1074,8 +1057,7 @@ fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> a
 fn build_j6_pipe_prefixed_p3d_fixture(
     p3d_path: &std::path::Path,
 ) -> anyhow::Result<Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>> {
-    use core::num::NonZeroU16;
-    use pvault_core::types::{ExperimentalResolution, Residue, ResidueSpan, StructureSource};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, Residue, StructureSource};
     use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
 
     let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
@@ -1083,10 +1065,7 @@ fn build_j6_pipe_prefixed_p3d_fixture(
         .map(|&b| Residue::from_ascii(b).unwrap())
         .collect();
     let ens = build_test_ensemble(&residues, 0.18)?;
-    let span = ResidueSpan::new(
-        MemberPos(0),
-        NonZeroU16::new(u16::try_from(residues.len())?).unwrap(),
-    );
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len())?).unwrap();
     let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&residues)?);
 
     // Build 265 chains (>256 so `is_large_proteome_p3d` activates `P3dJoinIndex`):
@@ -1342,16 +1321,13 @@ fn push_wave2_test_chain(
     writer: &mut pvault_storage::p3d::StructureVaultWriter,
     spec: Wave2TestChainSpec<'_>,
 ) -> anyhow::Result<()> {
-    use core::num::NonZeroU16;
-    use pvault_core::types::{ExperimentalResolution, ResidueSpan};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution};
     use pvault_storage::p3d::P3dChainInput;
 
     let ens = build_test_ensemble(&spec.residues, 0.15)?;
     let states_3di = extract_3di_sequence(&ens.state0.reconstruct_full(&spec.residues)?);
-    let span = ResidueSpan::new(
-        MemberPos(spec.span_start),
-        NonZeroU16::new(u16::try_from(spec.residues.len())?).unwrap(),
-    );
+    let span =
+        CanonicalSpan0::from_raw(spec.span_start, u16::try_from(spec.residues.len())?).unwrap();
     writer.add_chain(P3dChainInput {
         accession: spec.acc.to_owned(),
         secondary_accession: spec.sec.map(str::to_owned),
@@ -1492,7 +1468,7 @@ fn test_partial_chain_p3djoin_v6_mutated_domain_confinement_and_constellation_fr
         SeqId::new(1).unwrap(),
         &pv_reader.decode_sequence(SeqId::new(1).unwrap())?,
     )?;
-    assert_eq!(ens1.span.expect("span").start.0, 199);
+    assert_eq!(ens1.span.expect("span").start().get(), 199);
 
     // 3. seq 0 (P12345/120-219) carries crystal mutation Y->W: Stage 2 resets strictly to unanchored (0, 0),
     //    preserving 1D motif Y match (`INV-P1-EQUIV`), confining constellation away from sibling 230S-231H-232D,
@@ -1525,7 +1501,7 @@ fn test_partial_chain_p3djoin_v6_mutated_domain_confinement_and_constellation_fr
 
     let seq0_res = pv_reader.decode_sequence(SeqId::new(0).unwrap())?;
     let ens0_cryst = svc_cryst.resolve_sequence_ensemble_3d(SeqId::new(0).unwrap(), &seq0_res)?;
-    assert_eq!(ens0_cryst.span.expect("span").start.0, 119);
+    assert_eq!(ens0_cryst.span.expect("span").start().get(), 119);
     assert_eq!(ens0_cryst.chain_residues.len(), 100);
 
     // 4. With both mutated crystal (unanchored) and wild-type AFDB (anchored at 119, len 100),
@@ -1638,7 +1614,7 @@ fn test_uniref100_mutated_experimental_and_tandem_repeat_no_hijack() -> anyhow::
     assert_eq!((e_ubc.chain_start_0based, e_ubc.slice_len), (0, 0));
     let ens_ubc = imm_svc.resolve_sequence_ensemble_3d(SeqId::new(1).unwrap(), &unit76)?;
     assert_eq!(
-        ens_ubc.span.expect("span").start.0,
+        ens_ubc.span.expect("span").start().get(),
         0,
         "must slice Repeat 1 (0..76), never Repeat 2 (76..152)"
     );

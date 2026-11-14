@@ -31,7 +31,7 @@ use pvault_core::packed::{
 };
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
-    BiologicalContentAccumulator, CentroidPos, ClusterBiophysZone, ClusterDeltaOffset, EntropyBin,
+    BiologicalContentAccumulator, ClusterBiophysZone, ClusterDeltaOffset, EntropyBin,
     ProteinExistence, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
@@ -737,7 +737,7 @@ impl BatchRecordSource<'_> {
 pub(crate) struct CompactCigarRow {
     pub(crate) mid: MemberSeqId,
     pub(crate) cigar_offset: u32,
-    pub(crate) q_start: CentroidPos,
+    pub(crate) q_start: u16,
     pub(crate) t_start: u16,
     pub(crate) t_end: u16,
     pub(crate) cigar_len: NonZeroU16,
@@ -840,7 +840,7 @@ impl CigarClusterBatch {
         self.rows.push(CompactCigarRow {
             mid,
             cigar_offset,
-            q_start: CentroidPos(0),
+            q_start: 0,
             t_start: 0,
             t_end,
             cigar_len,
@@ -969,7 +969,7 @@ impl QuartetColumnCountScratch {
         &mut self,
         centroid: &[Residue],
         mem_slice: &[Residue],
-        q_start: CentroidPos,
+        q_start: u16,
         cigar_bytes: &[u8],
         width: ColumnCountWidth,
     ) -> anyhow::Result<pvault_core::delta::EncodedMemberDelta> {
@@ -1161,7 +1161,7 @@ impl ColumnCountWidth {
 struct StagedMemberDelta {
     ops_start: u32,
     ops_end: u32,
-    start_pos: CentroidPos,
+    start_pos: u16,
     seq_len: u16,
     pct_id: u8,
     cov: u8,
@@ -1219,7 +1219,7 @@ impl ClusterDeltaAccumulator {
         &mut self,
         c_seq: &[Residue],
         mem_slice: &[Residue],
-        q_start: CentroidPos,
+        q_start: u16,
         cigar_bytes: &[u8],
         width: ColumnCountWidth,
     ) -> anyhow::Result<pvault_core::delta::DecodedCompactCigarStats> {
@@ -1860,7 +1860,7 @@ fn read_next_ffindex_cigar_batch(
                 batch.rows.push(CompactCigarRow {
                     mid,
                     cigar_offset,
-                    q_start: CentroidPos(q_start),
+                    q_start,
                     t_start,
                     t_end,
                     cigar_len,
@@ -1934,7 +1934,7 @@ pub(crate) fn read_next_cigar_batch<R: BufRead + ?Sized>(
                             CompactCigarRow {
                                 mid,
                                 cigar_offset: 0,
-                                q_start: CentroidPos(q_start),
+                                q_start,
                                 t_start,
                                 t_end,
                                 cigar_len,
@@ -1962,7 +1962,7 @@ pub(crate) fn read_next_cigar_batch<R: BufRead + ?Sized>(
             batch.rows.push(CompactCigarRow {
                 mid,
                 cigar_offset,
-                q_start: CentroidPos(q_start),
+                q_start,
                 t_start,
                 t_end,
                 cigar_len,
@@ -1998,7 +1998,7 @@ pub(crate) fn read_next_bucket_aln_batch_with_scratch<R: Read>(
             for rbuf in raw_rows_scratch[..needed].as_chunks::<16>().0 {
                 let mid = MemberSeqId(u32::from_le_bytes([rbuf[0], rbuf[1], rbuf[2], rbuf[3]]));
                 let rel_off = u32::from_le_bytes([rbuf[4], rbuf[5], rbuf[6], rbuf[7]]);
-                let q_start = CentroidPos(u16::from_le_bytes([rbuf[8], rbuf[9]]));
+                let q_start = u16::from_le_bytes([rbuf[8], rbuf[9]]);
                 let t_start = u16::from_le_bytes([rbuf[10], rbuf[11]]);
                 let t_end = u16::from_le_bytes([rbuf[12], rbuf[13]]);
                 let cigar_len_raw = u16::from_le_bytes([rbuf[14], rbuf[15]]);
@@ -2082,7 +2082,7 @@ mod tests {
         batch.rows.push(CompactCigarRow {
             mid: MemberSeqId(11),
             cigar_offset: cigar_off,
-            q_start: CentroidPos(0),
+            q_start: 0,
             t_start: 0,
             t_end: 19,
             cigar_len: NonZeroU16::new(3).unwrap(),

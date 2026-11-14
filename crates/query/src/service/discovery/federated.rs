@@ -238,7 +238,9 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sy
             tax_id = arch.tax_id;
         }
         for brick in arch.bricks {
-            let span_key = brick.residue_span.map(|sp| (sp.start.0, sp.len.get()));
+            let span_key = brick
+                .residue_span
+                .map(|sp| (sp.start().get(), sp.len_u16()));
             if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
                 && !seen.insert((brick.family_name.clone(), span_key))
             {
@@ -251,10 +253,10 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sy
     bricks.sort_unstable_by(|a, b| {
         let (sa, ea) = a
             .residue_span
-            .map_or((0, a.seq_len), |sp| (sp.start.0, sp.end_exclusive()));
+            .map_or((0, a.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
         let (sb, eb) = b
             .residue_span
-            .map_or((0, b.seq_len), |sp| (sp.start.0, sp.end_exclusive()));
+            .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
         (sa, ea)
             .cmp(&(sb, eb))
             .then_with(|| a.vault.cmp(&b.vault))

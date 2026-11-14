@@ -1,7 +1,8 @@
 //! Viewport Windows, Sequence Deltas & Byte Extents (`pvault_core::types::windows`).
 
 use crate::types::alphabet::{Residue, SubRank};
-use crate::types::ids::{CentroidPos, Percentage, QueryPos, ShardId};
+use crate::types::coords::QueryCol0;
+use crate::types::ids::{Percentage, ShardId};
 use core::num::NonZeroU16;
 use core::ops::Range;
 
@@ -61,47 +62,6 @@ impl Default for PercentageRange {
     }
 }
 
-/// Non-empty horizontal centroid column window `[start..start + count)`
-/// (`size_of::<Option<ColumnWindow>>() == 4` via `NonZeroU16`'s niche).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct ColumnWindow {
-    pub start: CentroidPos,
-    pub count: NonZeroU16,
-}
-
-impl ColumnWindow {
-    #[inline]
-    #[must_use]
-    pub const fn new(start: CentroidPos, count: NonZeroU16) -> Self {
-        Self { start, count }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn from_raw(start: CentroidPos, count: u16) -> Option<Self> {
-        match NonZeroU16::new(count) {
-            Some(nz) => Some(Self { start, count: nz }),
-            None => None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn clamp_to_centroid(self, centroid_len: usize) -> Range<usize> {
-        let s = (self.start.0 as usize).min(centroid_len);
-        let e = s
-            .saturating_add(self.count.get() as usize)
-            .min(centroid_len);
-        s..e
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn end_exclusive(self) -> u16 {
-        self.start.0.saturating_add(self.count.get())
-    }
-}
-
 /// Non-empty vertical MSA viewport window `[offset..offset + limit)`
 /// (`size_of::<Option<RowWindow>>() == 8` via `NonZeroU16`'s niche).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -154,18 +114,20 @@ impl Default for RowWindow {
 pub enum ConstructDefect {
     /// Construct substituted `actual` at `query_pos` where the clade is conserved for a different residue.
     Substituted {
-        query_pos: QueryPos,
+        query_pos: QueryCol0,
         actual: Residue,
     },
     /// Construct deleted (gapped out) the conserved centroid column at `junction_query_pos`
-    /// (`QueryPos(u16::MAX)` sentinel only when unattributed).
-    Deleted { junction_query_pos: QueryPos },
+    /// (`None` when unattributed).
+    Deleted {
+        junction_query_pos: Option<QueryCol0>,
+    },
 }
 
 impl ConstructDefect {
-    /// Unattributed deletion sentinel (`QueryPos(u16::MAX)`).
+    /// Unattributed deletion (`junction_query_pos: None`, serialized as `0xFFFF` on `PVMT` binary wire).
     pub const DELETED_UNATTRIBUTED: Self = Self::Deleted {
-        junction_query_pos: QueryPos(u16::MAX),
+        junction_query_pos: None,
     };
 }
 
@@ -178,7 +140,6 @@ pub struct LogoResidueCount {
 }
 
 const _: () = assert!(core::mem::size_of::<Option<PercentageRange>>() == 2);
-const _: () = assert!(core::mem::size_of::<Option<ColumnWindow>>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<RowWindow>>() == 8);
 const _: () = assert!(core::mem::size_of::<ConstructDefect>() == 4);
 const _: () = assert!(core::mem::size_of::<Option<ConstructDefect>>() == 4);
@@ -194,12 +155,12 @@ pub enum DeltaOp {
 }
 
 /// Complete delta record transforming a reference sequence into a target sequence.
-/// `start_pos` indicates the starting 0-based position on the reference (Centroid);
-/// any prefix `0..start_pos` is implicitly deleted (unaligned N-terminal overhang of reference),
-/// or can be explicitly represented via `DeltaOp::Delete`.
+/// `start_pos` (`0..=65,535`) indicates the number of leading unaligned reference positions
+/// (`0..start_pos` implicitly deleted on the reference axis, which equals `65,535` when a
+/// maximum-length `65,535`-residue reference has zero aligned columns).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequenceDelta {
-    pub start_pos: CentroidPos,
+    pub start_pos: u16,
     pub ops: Vec<DeltaOp>,
 }
 

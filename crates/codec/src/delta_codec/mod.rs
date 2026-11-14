@@ -31,9 +31,7 @@ use crate::tables::{
 };
 use core::ops::ControlFlow;
 use pvault_core::delta::{CompactDeltaOp, CompactDeltaOpKind, DeltaOpArena};
-use pvault_core::types::{
-    CentroidPos, DeltaOp, EntropyBin, RawSeqEntry, Residue, SequenceDelta, SubRank,
-};
+use pvault_core::types::{DeltaOp, EntropyBin, RawSeqEntry, Residue, SequenceDelta, SubRank};
 use std::borrow::Cow;
 
 /// Resolves the 12-bit rANS decode slot lookup tables for `tables`, borrowing the process-wide
@@ -309,7 +307,7 @@ fn decode_next_op_header(
     Ok((op_tag, run_len))
 }
 
-/// Encodes a single `SequenceDelta` (`(CentroidPos, &[DeltaOp])`) into a self-contained, headerless
+/// Encodes a single `SequenceDelta` (`(u16, &[DeltaOp])`) into a self-contained, headerless
 /// rANS record:
 /// `[start_pos_on_centroid: u16 LE][op_count: u16 LE][rANS bitstream][reversed overflow varints]`
 #[must_use]
@@ -362,12 +360,12 @@ pub struct DeltaEncodeContext<'a> {
 }
 
 #[inline]
-fn populate_op_metas(start_pos: CentroidPos, ops: &[DeltaOp], scratch: &mut DeltaEncodeScratch) {
+fn populate_op_metas(start_pos: u16, ops: &[DeltaOp], scratch: &mut DeltaEncodeScratch) {
     scratch.metas.clear();
     scratch.overflow_rev.clear();
     scratch.words_rev.clear();
     let mut prev_op = OP_MATCH;
-    let mut c_pos = start_pos.0;
+    let mut c_pos = start_pos;
 
     for op in ops {
         let (op_tag, run_len) = match op {
@@ -409,13 +407,13 @@ fn populate_op_metas(start_pos: CentroidPos, ops: &[DeltaOp], scratch: &mut Delt
 /// (`0` heap allocations once `scratch` is warmed up).
 pub fn encode_delta_ops_with_scratch(
     ctx: &DeltaEncodeContext<'_>,
-    start_pos: CentroidPos,
+    start_pos: u16,
     ops: &[DeltaOp],
     scratch: &mut DeltaEncodeScratch,
     out: &mut Vec<u8>,
 ) {
     let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
-    out.extend_from_slice(&start_pos.0.to_le_bytes());
+    out.extend_from_slice(&start_pos.to_le_bytes());
     out.extend_from_slice(&op_count.to_le_bytes());
 
     if op_count == 0 {
@@ -495,14 +493,14 @@ pub fn encode_delta_ops_with_scratch(
 /// with zero `OpMeta` pre-pass and zero 4-way enum jump tables (`INV-INGEST-W2-COMPACT-DELTA-1`).
 pub fn encode_compact_delta_ops_with_scratch(
     ctx: &DeltaEncodeContext<'_>,
-    start_pos: CentroidPos,
+    start_pos: u16,
     ops: &[CompactDeltaOp],
     arena: &DeltaOpArena,
     scratch: &mut DeltaEncodeScratch,
     out: &mut Vec<u8>,
 ) {
     let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
-    out.extend_from_slice(&start_pos.0.to_le_bytes());
+    out.extend_from_slice(&start_pos.to_le_bytes());
     out.extend_from_slice(&op_count.to_le_bytes());
 
     if op_count == 0 {
@@ -523,7 +521,7 @@ pub fn encode_compact_delta_ops_with_scratch(
         let op_tag = op.kind.as_usize();
         let prev_op = op.prev_op.as_usize();
         let run_len = op.run_len.get();
-        let base_c_pos = usize::from(op.c_pos.0);
+        let base_c_pos = usize::from(op.c_pos);
 
         if op.kind == CompactDeltaOpKind::Substitute {
             let pay_start = op.payload_offset as usize;
@@ -638,7 +636,7 @@ pub fn encode_delta_record_into(
 #[must_use]
 pub fn encode_byte_aligned_opcodes(delta: &SequenceDelta) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + delta.ops.len() * 4);
-    out.extend_from_slice(&delta.start_pos.0.to_le_bytes());
+    out.extend_from_slice(&delta.start_pos.to_le_bytes());
     let op_count = u16::try_from(delta.ops.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&op_count.to_le_bytes());
     for op in &delta.ops {

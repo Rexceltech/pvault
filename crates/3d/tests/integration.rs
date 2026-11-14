@@ -30,8 +30,8 @@ use pvault_3d::{
 };
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ColumnWindow, ConstructDefect, LogoResidueCount, MemberPos,
-    ModelAtomIdx0, Percentage, QueryPos, Residue, RowWindow, SeqId, State3Di, TaxId,
+    CentroidCol0, CentroidColSpan0, ClusterId, ConstructDefect, LogoResidueCount, ModelAtomIdx0,
+    Percentage, QueryCol0, Residue, RowWindow, SeqId, State3Di, TaxId,
 };
 use std::f32::consts::PI;
 
@@ -132,7 +132,7 @@ fn test_wire_binary_roundtrip_profile_and_tile() {
         total_cluster_seqs: 1200,
         columns: vec![
             WireColumnStat {
-                col_idx: CentroidPos(0),
+                col_idx: CentroidCol0::ZERO,
                 dominant_residue: Residue::M,
                 occupancy: 1.0,
                 shannon_entropy_bits: 0.0,
@@ -157,7 +157,7 @@ fn test_wire_binary_roundtrip_profile_and_tile() {
                 ],
             },
             WireColumnStat {
-                col_idx: CentroidPos(1),
+                col_idx: CentroidCol0::new(1).unwrap(),
                 dominant_residue: Residue::W,
                 occupancy: 0.95,
                 shannon_entropy_bits: 0.12,
@@ -195,30 +195,30 @@ fn test_wire_binary_roundtrip_viewport_tile_and_deleted_junctions() {
         cluster_id: cid,
         total_matched_seqs: 84,
         rows: RowWindow::from_raw(0, 10).unwrap(),
-        cols: ColumnWindow::from_raw(CentroidPos(0), 4).unwrap(),
+        cols: CentroidColSpan0::from_raw(0, 4).unwrap(),
         pinned_query_a3m: Some(b"MAVL".to_vec()),
         construct_violations: vec![
             WireConstructViolation {
-                centroid_col: CentroidPos(1),
+                centroid_col: CentroidCol0::new(1).unwrap(),
                 conserved_residue: Residue::W,
                 defect: ConstructDefect::Substituted {
-                    query_pos: QueryPos(1),
+                    query_pos: QueryCol0::new(1).unwrap(),
                     actual: Residue::A,
                 },
                 shannon_entropy_bits: 0.12,
                 clade_occupancy: 0.95,
             },
             WireConstructViolation {
-                centroid_col: CentroidPos(2),
+                centroid_col: CentroidCol0::new(2).unwrap(),
                 conserved_residue: Residue::V,
                 defect: ConstructDefect::Deleted {
-                    junction_query_pos: QueryPos(32),
+                    junction_query_pos: QueryCol0::new(32),
                 },
                 shannon_entropy_bits: 0.05,
                 clade_occupancy: 0.98,
             },
             WireConstructViolation {
-                centroid_col: CentroidPos(3),
+                centroid_col: CentroidCol0::new(3).unwrap(),
                 conserved_residue: Residue::L,
                 defect: ConstructDefect::DELETED_UNATTRIBUTED,
                 shannon_entropy_bits: 0.08,
@@ -231,7 +231,7 @@ fn test_wire_binary_roundtrip_viewport_tile_and_deleted_junctions() {
             tax_id: TaxId::new(9606),
             pct_id_to_centroid: Percentage::new(92).unwrap(),
             cov_to_centroid: Percentage::FULL,
-            seq_len: MemberPos(4),
+            seq_len: 4,
             a3m_slice: b"MWVL".to_vec(),
         }],
     };

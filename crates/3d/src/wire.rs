@@ -5,8 +5,8 @@
 //! JSON parsing overhead on the hot path.
 
 use pvault_core::types::{
-    CentroidPos, ClusterId, ColumnWindow, ConstructDefect, LogoResidueCount, MemberPos, Percentage,
-    QueryPos, Residue, RowWindow, SeqId, TaxId,
+    CentroidCol0, CentroidColSpan0, ClusterId, ConstructDefect, LogoResidueCount, Percentage,
+    QueryCol0, Residue, RowWindow, SeqId, TaxId,
 };
 
 /// 4-byte magic tag for binary Clade Conservation Profile frames (`"PVCP"`).
@@ -69,7 +69,7 @@ pub struct BinaryViolationRecord {
     pub shannon_entropy_bits: f32,
     pub clade_occupancy: f32,
     pub centroid_col: u16,
-    /// `u16::MAX` when `defect == ConstructDefect::Deleted`, else `query_pos.0`.
+    /// `u16::MAX` when unattributed, else `0-based` `QueryCol0::get()`.
     pub query_pos_or_max: u16,
     pub conserved_residue: u8,
     /// `u8::MAX` when `defect == ConstructDefect::Deleted`, else `actual.as_u8()`.
@@ -98,7 +98,7 @@ const _: () = assert!(core::mem::size_of::<BinaryRowHeader>() == 16);
 /// Pure-Rust representation of a column's conservation statistics shared between backend and WASM.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WireColumnStat {
-    pub col_idx: CentroidPos,
+    pub col_idx: CentroidCol0,
     pub dominant_residue: Residue,
     pub occupancy: f32,
     pub shannon_entropy_bits: f32,
@@ -118,7 +118,7 @@ pub struct WireConservationProfile {
 /// Pure-Rust representation of a construct violation shared between backend and WASM.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WireConstructViolation {
-    pub centroid_col: CentroidPos,
+    pub centroid_col: CentroidCol0,
     pub conserved_residue: Residue,
     pub defect: ConstructDefect,
     pub shannon_entropy_bits: f32,
@@ -133,7 +133,7 @@ pub struct WireViewportRow {
     pub tax_id: Option<TaxId>,
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
-    pub seq_len: MemberPos,
+    pub seq_len: u16,
     pub a3m_slice: Vec<u8>,
 }
 
@@ -143,7 +143,7 @@ pub struct WireViewportTile {
     pub cluster_id: ClusterId,
     pub total_matched_seqs: u32,
     pub rows: RowWindow,
-    pub cols: ColumnWindow,
+    pub cols: CentroidColSpan0,
     pub pinned_query_a3m: Option<Vec<u8>>,
     pub construct_violations: Vec<WireConstructViolation>,
     pub member_rows: Vec<WireViewportRow>,
@@ -170,7 +170,7 @@ pub fn encode_conservation_profile_binary(profile: &WireConservationProfile) -> 
                 col.top_residues[2].count,
                 col.top_residues[3].count,
             ],
-            col_idx: col.col_idx.0,
+            col_idx: col.col_idx.get(),
             dominant_residue: col.dominant_residue.as_u8(),
             pad: 0,
             top_residues: [
@@ -225,8 +225,10 @@ pub fn decode_conservation_profile_binary(bytes: &[u8]) -> anyhow::Result<WireCo
                 count: pod.top_counts[slot],
             };
         }
+        let col_idx = CentroidCol0::new(pod.col_idx)
+            .ok_or_else(|| anyhow::anyhow!("Invalid CentroidCol0 in BinaryColumnStat"))?;
         columns.push(WireColumnStat {
-            col_idx: CentroidPos(pod.col_idx),
+            col_idx,
             dominant_residue,
             occupancy: pod.occupancy,
             shannon_entropy_bits: pod.shannon_entropy_bits,
@@ -253,8 +255,8 @@ pub fn encode_viewport_tile_binary(tile: &WireViewportTile) -> Vec<u8> {
         total_matched_seqs: tile.total_matched_seqs,
         row_offset: tile.rows.offset,
         row_limit: tile.rows.limit.get(),
-        col_start: tile.cols.start.0,
-        col_count: tile.cols.count.get(),
+        col_start: tile.cols.start().get(),
+        col_count: tile.cols.len_u16(),
         member_row_count: u16::try_from(tile.member_rows.len()).unwrap_or(u16::MAX),
         pinned_query_len: u16::try_from(pinned_bytes.len()).unwrap_or(u16::MAX),
         violation_count: u16::try_from(tile.construct_violations.len()).unwrap_or(u16::MAX),
@@ -264,13 +266,15 @@ pub fn encode_viewport_tile_binary(tile: &WireViewportTile) -> Vec<u8> {
     let mut violations_pod = Vec::with_capacity(tile.construct_violations.len());
     for v in &tile.construct_violations {
         let (query_pos_or_max, actual_residue_or_max) = match v.defect {
-            ConstructDefect::Substituted { query_pos, actual } => (query_pos.0, actual.as_u8()),
-            ConstructDefect::Deleted { junction_query_pos } => (junction_query_pos.0, u8::MAX),
+            ConstructDefect::Substituted { query_pos, actual } => (query_pos.get(), actual.as_u8()),
+            ConstructDefect::Deleted { junction_query_pos } => {
+                (junction_query_pos.map_or(u16::MAX, QueryCol0::get), u8::MAX)
+            }
         };
         violations_pod.push(BinaryViolationRecord {
             shannon_entropy_bits: v.shannon_entropy_bits,
             clade_occupancy: v.clade_occupancy,
-            centroid_col: v.centroid_col.0,
+            centroid_col: v.centroid_col.get(),
             query_pos_or_max,
             conserved_residue: v.conserved_residue.as_u8(),
             actual_residue_or_max,
@@ -290,7 +294,7 @@ pub fn encode_viewport_tile_binary(tile: &WireViewportTile) -> Vec<u8> {
         let row_hdr = BinaryRowHeader {
             seq_id: row.seq_id.get(),
             tax_id_or_max: row.tax_id.map_or(u32::MAX, TaxId::get),
-            seq_len: row.seq_len.0,
+            seq_len: row.seq_len,
             accession_len: u16::try_from(acc_bytes.len()).unwrap_or(u16::MAX),
             a3m_len: u16::try_from(row.a3m_slice.len()).unwrap_or(u16::MAX),
             pct_id_to_centroid: row.pct_id_to_centroid.get(),
@@ -318,8 +322,8 @@ pub fn decode_viewport_tile_binary(bytes: &[u8]) -> anyhow::Result<WireViewportT
         .ok_or_else(|| anyhow::anyhow!("Invalid ClusterId in BinaryTileHeader"))?;
     let rows = RowWindow::from_raw(header.row_offset, header.row_limit)
         .ok_or_else(|| anyhow::anyhow!("Invalid RowWindow in BinaryTileHeader"))?;
-    let cols = ColumnWindow::from_raw(CentroidPos(header.col_start), header.col_count)
-        .ok_or_else(|| anyhow::anyhow!("Invalid ColumnWindow in BinaryTileHeader"))?;
+    let cols = CentroidColSpan0::from_raw(header.col_start, header.col_count)
+        .ok_or_else(|| anyhow::anyhow!("Invalid CentroidColSpan0 in BinaryTileHeader"))?;
 
     let mut cursor = hdr_size;
     let pinned_len = header.pinned_query_len as usize;
@@ -344,20 +348,21 @@ pub fn decode_viewport_tile_binary(bytes: &[u8]) -> anyhow::Result<WireViewportT
         let pod: BinaryViolationRecord = bytemuck::pod_read_unaligned(v_slice);
         let conserved_residue = Residue::from_u8(pod.conserved_residue)
             .ok_or_else(|| anyhow::anyhow!("Invalid conserved_residue in violation"))?;
+        let centroid_col = CentroidCol0::new(pod.centroid_col)
+            .ok_or_else(|| anyhow::anyhow!("Invalid centroid_col in violation"))?;
         let defect = if pod.actual_residue_or_max == u8::MAX || pod.query_pos_or_max == u16::MAX {
             ConstructDefect::Deleted {
-                junction_query_pos: QueryPos(pod.query_pos_or_max),
+                junction_query_pos: QueryCol0::new(pod.query_pos_or_max),
             }
         } else {
             let actual = Residue::from_u8(pod.actual_residue_or_max)
                 .ok_or_else(|| anyhow::anyhow!("Invalid actual_residue in violation"))?;
-            ConstructDefect::Substituted {
-                query_pos: QueryPos(pod.query_pos_or_max),
-                actual,
-            }
+            let query_pos = QueryCol0::new(pod.query_pos_or_max)
+                .ok_or_else(|| anyhow::anyhow!("Invalid query_pos in Substituted violation"))?;
+            ConstructDefect::Substituted { query_pos, actual }
         };
         construct_violations.push(WireConstructViolation {
-            centroid_col: CentroidPos(pod.centroid_col),
+            centroid_col,
             conserved_residue,
             defect,
             shannon_entropy_bits: pod.shannon_entropy_bits,
@@ -422,7 +427,7 @@ fn decode_binary_member_rows(
             tax_id,
             pct_id_to_centroid,
             cov_to_centroid,
-            seq_len: MemberPos(hdr.seq_len),
+            seq_len: hdr.seq_len,
             a3m_slice: a3m_slice.to_vec(),
         });
     }

@@ -186,7 +186,7 @@ impl<S: VaultStorage> VaultService<S> {
             family_name: resolved.secondary_accession,
             pct_id_to_centroid: 100,
             cov_to_centroid: 100,
-            seq_len: resolved.span.len.get(),
+            seq_len: resolved.span.len_u16(),
             conf_count: u16::try_from(resolved.state_roles.len()).unwrap_or(1),
             has_3d: true,
             sequence,
@@ -642,7 +642,7 @@ impl<S: VaultStorage> VaultService<S> {
             .epistasis_report
             .top_couplings
             .iter()
-            .filter(|c| contacts.are_contacting(usize::from(c.col_i.0), usize::from(c.col_j.0)))
+            .filter(|c| contacts.are_contacting(c.col_i.as_usize(), c.col_j.as_usize()))
             .copied()
             .collect();
         if hoisted.epistasis_report.top_couplings.is_empty() || !gated_couplings.is_empty() {
@@ -788,8 +788,8 @@ impl<S: VaultStorage> VaultService<S> {
         ca_coords: &[Option<[f32; 3]>],
     ) {
         for c in &mut report.top_couplings {
-            let ci = usize::from(c.col_i.0);
-            let cj = usize::from(c.col_j.0);
+            let ci = c.col_i.as_usize();
+            let cj = c.col_j.as_usize();
             if let (Some(Some(ai)), Some(Some(aj))) = (ca_coords.get(ci), ca_coords.get(cj)) {
                 let dx = ai[0] - aj[0];
                 let dy = ai[1] - aj[1];
@@ -981,7 +981,7 @@ impl<S: VaultStorage> VaultService<S> {
                     family_name: r.family_name,
                     pct_id_to_centroid: r.pct_id_to_centroid.get(),
                     cov_to_centroid: r.cov_to_centroid.get(),
-                    seq_len: r.seq_len.0,
+                    seq_len: r.seq_len,
                     conf_count: u16::from(has_3d),
                     has_3d,
                     sequence,

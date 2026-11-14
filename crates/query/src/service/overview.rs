@@ -483,7 +483,7 @@ impl<S: VaultStorage> VaultService<S> {
             .columns
             .iter()
             .map(|c| {
-                let col_idx = c.col_idx.0 as usize;
+                let col_idx = c.col_idx.as_usize();
                 let non_gap: u32 = c.top_residues.iter().map(|r| r.count).sum();
                 let conservation = if non_gap > 0 {
                     (c.top_residues[0].count as f32) / denom
@@ -492,7 +492,7 @@ impl<S: VaultStorage> VaultService<S> {
                 };
                 ConservedColumnDto {
                     col: col_idx,
-                    col_1based: c.col_idx.0.saturating_add(1),
+                    col_1based: c.col_idx.to_1based().get(),
                     dominant_residue: char::from(c.dominant_residue.to_ascii_upper()).to_string(),
                     conservation: (conservation * 1000.0).round() / 1000.0,
                     occupancy: (c.occupancy * 1000.0).round() / 1000.0,

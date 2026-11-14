@@ -22,7 +22,7 @@ use self::nj_upgma::{
     finalize_tree_topology_and_csr,
 };
 use crate::reader::VaultReader;
-use pvault_core::types::{CentroidPos, ClusterId, MemberPos, Percentage, Residue, SeqId, TaxId};
+use pvault_core::types::{CentroidCol0, ClusterId, Percentage, Residue, SeqId, TaxId};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -266,7 +266,7 @@ pub struct TreeBuildQuery<'a> {
     pub metric: EvolutionaryDistanceMetric,
     pub max_leaves: TreeLeafLimit,
     pub min_col_occupancy: ColumnOccupancyThreshold,
-    pub selected_col: Option<CentroidPos>,
+    pub selected_col: Option<CentroidCol0>,
 }
 
 impl TreeBuildQuery<'_> {
@@ -296,7 +296,7 @@ pub struct TreeLeafMeta {
     pub taxon_label: String,
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
-    pub seq_len: MemberPos,
+    pub seq_len: u16,
     pub is_centroid: bool,
     pub is_pinned_construct: bool,
     pub selected_col_residue: Option<Residue>,
@@ -369,18 +369,18 @@ impl PhylogeneticTree {
         Some(RoaringBitmap::from_sorted_iter(ids).unwrap_or_default())
     }
 
-    /// Updates `selected_col_residue` across all leaf nodes for a newly selected `CentroidPos`
+    /// Updates `selected_col_residue` across all leaf nodes for a newly selected `CentroidCol0`
     /// without rebuilding the tree.
     pub fn refresh_selected_col_residues(
         &mut self,
         aligned_matrix: &[u8],
-        selected_col: Option<CentroidPos>,
+        selected_col: Option<CentroidCol0>,
     ) {
         let c_len = self.centroid_len as usize;
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             if let TreeNodeKind::Leaf(ref mut meta) = node.kind {
                 meta.selected_col_residue = selected_col.and_then(|col| {
-                    let c = col.0 as usize;
+                    let c = col.as_usize();
                     if c < c_len {
                         let byte = *aligned_matrix.get(idx * c_len + c)?;
                         Residue::from_u8(byte)

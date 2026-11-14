@@ -18,7 +18,7 @@ use pvault_core::biophysics::AaComposition;
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::delta::{AlignedCol, compute_delta_stats, extract_delta};
 use pvault_core::packed::compute_column_entropy_bins;
-use pvault_core::types::{CentroidPos, ColumnWindow, EntropyBin, Residue, SequenceDelta, SubRank};
+use pvault_core::types::{CentroidColSpan0, EntropyBin, Residue, SequenceDelta, SubRank};
 use std::hint::black_box;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -329,7 +329,7 @@ fn bench_cluster_visitors_1024_members(c: &mut Criterion) {
 
     group.bench_function("visitor_5_stream_a3m_sliced_80col", |b| {
         let fix = cluster_fixture();
-        let win = ColumnWindow::from_raw(CentroidPos(40), 80).expect("80-col window");
+        let win = CentroidColSpan0::from_raw(40, 80).expect("80-col window");
         let mut out = Vec::with_capacity(112);
         b.iter(|| {
             let mut total_bytes = 0usize;

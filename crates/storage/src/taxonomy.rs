@@ -2594,7 +2594,7 @@ mod tests {
                     100,
                     100,
                     SequenceDelta {
-                        start_pos: pvault_core::types::CentroidPos(0),
+                        start_pos: 0,
                         ops: Vec::new(),
                     },
                 ),
@@ -2606,7 +2606,7 @@ mod tests {
                     100,
                     100,
                     SequenceDelta {
-                        start_pos: pvault_core::types::CentroidPos(0),
+                        start_pos: 0,
                         ops: Vec::new(),
                     },
                 ),
@@ -2618,7 +2618,7 @@ mod tests {
                     100,
                     100,
                     SequenceDelta {
-                        start_pos: pvault_core::types::CentroidPos(0),
+                        start_pos: 0,
                         ops: Vec::new(),
                     },
                 ),

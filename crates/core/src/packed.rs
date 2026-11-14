@@ -7,7 +7,8 @@
 use std::sync::LazyLock;
 
 use crate::simd::{decode_8_residues_swar, decode_8_state3di_swar};
-use crate::types::{CentroidPos, EntropyBin, Residue, State3Di};
+use crate::types::coords::Pos0;
+use crate::types::{EntropyBin, Residue, State3Di};
 
 /// Number of precomputed `c * log2(c)` entries in [`C_LOG2_C_SMALL_LUT`] (`2 KiB` L1d-resident table covering `< 256`-member columns).
 const C_LOG2_C_SMALL_LUT_LEN: usize = 256;
@@ -145,8 +146,8 @@ fn pack_5bit_symbols_tail<T: PackedSymbol5Bit>(rem: &[T], tail_out: &mut [u8]) {
 }
 
 #[inline]
-fn unpack_5bit_symbol_at<T: PackedSymbol5Bit>(packed: &[u8], pos: CentroidPos) -> Option<T> {
-    let bit_offset = (pos.0 as usize) * 5;
+fn unpack_5bit_symbol_at<T: PackedSymbol5Bit, S>(packed: &[u8], pos: Pos0<S>) -> Option<T> {
+    let bit_offset = pos.as_usize() * 5;
     let byte_idx = bit_offset >> 3;
     let bit_shift = bit_offset & 7;
     if byte_idx >= packed.len() {
@@ -235,7 +236,7 @@ pub fn pack_residues_5bit_into(seq: &[Residue], out: &mut [u8]) {
 /// Unpacks a single `Residue` at `pos` in O(1) time with zero allocation from a 5-bit packed buffer.
 #[inline]
 #[must_use]
-pub fn unpack_residue_at(packed: &[u8], pos: CentroidPos) -> Option<Residue> {
+pub fn unpack_residue_at<S>(packed: &[u8], pos: Pos0<S>) -> Option<Residue> {
     unpack_5bit_symbol_at(packed, pos)
 }
 
@@ -301,7 +302,7 @@ pub fn pack_3di_5bit_into(states: &[State3Di], out: &mut [u8]) {
 /// Unpacks a single `State3Di` at `pos` in O(1) time from a 5-bit packed buffer.
 #[inline]
 #[must_use]
-pub fn unpack_3di_at(packed: &[u8], pos: CentroidPos) -> Option<State3Di> {
+pub fn unpack_3di_at<S>(packed: &[u8], pos: Pos0<S>) -> Option<State3Di> {
     unpack_5bit_symbol_at(packed, pos)
 }
 
@@ -683,7 +684,10 @@ mod tests {
             assert_eq!(packed.len(), packed_5bit_byte_len(len));
             for (pos, &expected) in seq.iter().enumerate() {
                 assert_eq!(
-                    unpack_residue_at(&packed, CentroidPos(u16::try_from(pos).unwrap())),
+                    unpack_residue_at(
+                        &packed,
+                        crate::types::CentroidCol0::try_from_usize(pos).unwrap()
+                    ),
                     Some(expected)
                 );
             }
@@ -725,7 +729,10 @@ mod tests {
             assert_eq!(packed.len(), packed_5bit_byte_len(len));
             for (pos, &expected) in states.iter().enumerate() {
                 assert_eq!(
-                    unpack_3di_at(&packed, CentroidPos(u16::try_from(pos).unwrap())),
+                    unpack_3di_at(
+                        &packed,
+                        crate::types::ModelAtomIdx0::try_from_usize(pos).unwrap()
+                    ),
                     Some(expected)
                 );
             }

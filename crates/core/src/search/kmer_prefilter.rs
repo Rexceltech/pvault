@@ -5,7 +5,7 @@ use crate::packed::unpack_residue_at;
 use crate::simd::{
     SimdBitmaskCounter16, max_u16_64, visit_packed_3di_5bit, visit_packed_residue_blocks_5bit,
 };
-use crate::types::{CentroidPos, QueryPos, Residue, State3Di};
+use crate::types::{CentroidCol0, ModelAtomIdx0, QueryCol0, Residue, State3Di};
 use core::num::NonZeroU16;
 use core::ops::ControlFlow;
 
@@ -208,7 +208,7 @@ impl RollingExact3Mer {
     }
 }
 
-/// Quantized 6-bit diagonal band index (`0..64`) for `(CentroidPos, QueryPos)` offset accumulation.
+/// Quantized 6-bit diagonal band index (`0..64`) for `(CentroidCol0, QueryCol0)` offset accumulation.
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DiagonalBin(u8);
@@ -225,8 +225,21 @@ impl DiagonalBin {
         clippy::cast_sign_loss,
         reason = "Bitwise AND with Self::MASK (63) restricts bin to 0..=63 before casting to u8"
     )]
-    pub const fn from_positions(centroid_pos: CentroidPos, query_pos: QueryPos) -> Self {
-        let diff = (centroid_pos.0 as i32).wrapping_sub(query_pos.0 as i32);
+    pub const fn from_positions(centroid_pos: CentroidCol0, query_pos: QueryCol0) -> Self {
+        let diff = (centroid_pos.get() as i32).wrapping_sub(query_pos.get() as i32);
+        let bin = (diff >> 3) & Self::MASK;
+        Self(bin as u8)
+    }
+
+    /// Computes the quantized diagonal band `((t_pos - q_pos) >> 3) & 63` for 3Di target chain atoms vs. query positions.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "Bitwise AND with Self::MASK (63) restricts bin to 0..=63 before casting to u8"
+    )]
+    pub const fn from_3di_positions(target_pos: ModelAtomIdx0, query_pos: QueryCol0) -> Self {
+        let diff = (target_pos.get() as i32).wrapping_sub(query_pos.get() as i32);
         let bin = (diff >> 3) & Self::MASK;
         Self(bin as u8)
     }
@@ -447,7 +460,7 @@ pub struct IndexedQueryKmers {
     /// CSR bucket offsets (`32,769` entries = `64 KiB` contiguous allocation).
     head_offsets: Box<[u16]>,
     /// Contiguous query start positions (`L_Q - 4` entries).
-    positions: Vec<QueryPos>,
+    positions: Vec<QueryCol0>,
     /// Exact 3-mer presence bitset (`512` `u64` words = `4 KiB`).
     exact_3mer_bits: Box<[u64]>,
     /// Reduced-alphabet 5-mer presence bitset (`512` `u64` words = `4 KiB`), keeping the hot
@@ -480,7 +493,7 @@ pub enum QueryKmerScorer {
 fn decimate_overflow_buckets_strided(
     head_offsets: &[u16],
     presence_bits: &[u64],
-    positions: &mut [QueryPos],
+    positions: &mut [QueryCol0],
 ) {
     for (word_idx, &word) in presence_bits.iter().enumerate() {
         let mut w = word;
@@ -550,13 +563,12 @@ impl QueryKmerScorer {
 
         // Pass 2: scatter query start positions into `positions` using `head_offsets` in-place
         let num_kmers = capped_len - (RollingMurphy5Mer::WINDOW - 1);
-        let mut positions = vec![QueryPos(0); num_kmers];
+        let mut positions = vec![QueryCol0::ZERO; num_kmers];
         let mut m5_roller2 = RollingMurphy5Mer::new();
         for (idx, &res) in query_slice.iter().enumerate() {
             if let Some(m5) = m5_roller2.push(res) {
-                let start_pos = QueryPos(
-                    u16::try_from(idx + 1 - RollingMurphy5Mer::WINDOW).unwrap_or(u16::MAX),
-                );
+                let start_pos = QueryCol0::try_from_usize(idx + 1 - RollingMurphy5Mer::WINDOW)
+                    .unwrap_or(QueryCol0::ZERO);
                 let bucket = m5.as_usize();
                 let dst = head_offsets[bucket] as usize;
                 if let Some(cell) = positions.get_mut(dst) {
@@ -680,7 +692,9 @@ impl QueryKmerScorer {
 
             if tail_start > 0 {
                 for c_idx in tail_start..centroid_len {
-                    let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                    let Some(res) =
+                        CentroidCol0::new(c_idx).and_then(|p| unpack_residue_at(packed_aa, p))
+                    else {
                         break;
                     };
                     Self::step_residue_primed(ix, res, c_idx, &mut m5_bits, &mut e3_bits, acc);
@@ -689,7 +703,9 @@ impl QueryKmerScorer {
                 let mut m5_roller = RollingMurphy5Mer::new();
                 let mut e3_roller = RollingExact3Mer::new();
                 for c_idx in 0..centroid_len {
-                    let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                    let Some(res) =
+                        CentroidCol0::new(c_idx).and_then(|p| unpack_residue_at(packed_aa, p))
+                    else {
                         break;
                     };
                     Self::step_residue(ix, res, c_idx, &mut m5_roller, &mut e3_roller, acc);
@@ -828,7 +844,7 @@ impl QueryKmerScorer {
         let m5 = Murphy5Mer(next_m5);
         let (mw, mmask) = m5.word_and_mask();
         if (ix.murphy_5mer_bits[mw] & mmask) != 0 {
-            let c_start = CentroidPos(c_idx - 4);
+            let c_start = CentroidCol0::new(c_idx - 4).unwrap_or(CentroidCol0::ZERO);
             let bucket = m5.as_usize();
             let start = ix.head_offsets[bucket] as usize;
             let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
@@ -863,7 +879,8 @@ impl QueryKmerScorer {
                     reason = "RollingMurphy5Mer::WINDOW is the constant 5, which fits in u16"
                 )]
                 let window_u16 = RollingMurphy5Mer::WINDOW as u16;
-                let c_start = CentroidPos(c_idx + 1 - window_u16);
+                let c_start =
+                    CentroidCol0::new(c_idx + 1 - window_u16).unwrap_or(CentroidCol0::ZERO);
                 let bucket = m5.as_usize();
                 let start = ix.head_offsets[bucket] as usize;
                 let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
@@ -891,14 +908,14 @@ const DUMMY_SCORER_IDX: u8 = MAX_MULTI_SCORERS as u8;
 struct MultiKmerPosting {
     scorer_idx: u8,
     has_overflow: u8,
-    query_pos: QueryPos,
+    query_pos: QueryCol0,
 }
 
 impl MultiKmerPosting {
     const EMPTY: Self = Self {
         scorer_idx: DUMMY_SCORER_IDX,
         has_overflow: 0,
-        query_pos: QueryPos(0),
+        query_pos: QueryCol0::ZERO,
     };
 }
 
@@ -1226,7 +1243,9 @@ impl MultiQueryKmerScorer {
 
             if tail_start > 0 {
                 for c_idx in tail_start..centroid_len {
-                    let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                    let Some(res) =
+                        CentroidCol0::new(c_idx).and_then(|p| unpack_residue_at(packed_aa, p))
+                    else {
                         break;
                     };
                     self.step_residue_primed(res, c_idx, &mut state);
@@ -1235,7 +1254,9 @@ impl MultiQueryKmerScorer {
                 let mut m5_roller = RollingMurphy5Mer::new();
                 let mut e3_roller = RollingExact3Mer::new();
                 for c_idx in 0..centroid_len {
-                    let Some(res) = unpack_residue_at(packed_aa, CentroidPos(c_idx)) else {
+                    let Some(res) =
+                        CentroidCol0::new(c_idx).and_then(|p| unpack_residue_at(packed_aa, p))
+                    else {
                         break;
                     };
                     self.step_residue(res, c_idx, &mut m5_roller, &mut e3_roller, &mut state);
@@ -1295,7 +1316,7 @@ impl MultiQueryKmerScorer {
     }
 
     #[inline]
-    fn record_m5_hit(&self, m5: Murphy5Mer, c_start: CentroidPos, acc: &mut MultiHitAccumulator) {
+    fn record_m5_hit(&self, m5: Murphy5Mer, c_start: CentroidCol0, acc: &mut MultiHitAccumulator) {
         let (mw, mmask) = m5.word_and_mask();
         if (self.union_m5_bits[mw] & mmask) != 0 {
             let bucket = m5.as_usize();
@@ -1344,7 +1365,7 @@ impl MultiQueryKmerScorer {
             let k_u16 = k as u16;
             self.record_m5_hit(
                 Murphy5Mer(m5_bits),
-                CentroidPos(base + k_u16 - 4),
+                CentroidCol0::new(base + k_u16 - 4).unwrap_or(CentroidCol0::ZERO),
                 state.acc,
             );
         }
@@ -1404,7 +1425,11 @@ impl MultiQueryKmerScorer {
         let grp = MurphyGroup::LUT_U16[(code as usize) & 31];
         let next_m5 = ((state.m5_bits << 3) | grp) & Murphy5Mer::MASK;
         state.m5_bits = next_m5;
-        self.record_m5_hit(Murphy5Mer(next_m5), CentroidPos(c_idx - 4), state.acc);
+        self.record_m5_hit(
+            Murphy5Mer(next_m5),
+            CentroidCol0::new(c_idx - 4).unwrap_or(CentroidCol0::ZERO),
+            state.acc,
+        );
     }
 
     #[inline]
@@ -1425,7 +1450,11 @@ impl MultiQueryKmerScorer {
                 reason = "RollingMurphy5Mer::WINDOW is the constant 5, which fits in u16"
             )]
             let window_u16 = RollingMurphy5Mer::WINDOW as u16;
-            self.record_m5_hit(m5, CentroidPos(c_idx + 1 - window_u16), state.acc);
+            self.record_m5_hit(
+                m5,
+                CentroidCol0::new(c_idx + 1 - window_u16).unwrap_or(CentroidCol0::ZERO),
+                state.acc,
+            );
         }
     }
 }
@@ -1625,7 +1654,7 @@ impl RollingExact3Di3Mer {
 pub struct IndexedQuery3DiKmers {
     query_len: NonZeroU16,
     head_offsets: Box<[u16]>,
-    positions: Vec<QueryPos>,
+    positions: Vec<QueryCol0>,
     exact_3mer_bits: Box<[u64]>,
     structural_5mer_bits: Box<[u64]>,
 }
@@ -1740,12 +1769,12 @@ impl Query3DiScorer {
         }
 
         let num_kmers = usize::from(running);
-        let mut positions = vec![QueryPos(0); num_kmers];
+        let mut positions = vec![QueryCol0::ZERO; num_kmers];
         let mut s5_roller2 = Rolling3Di5Mer::new();
         for (idx, &st) in query_slice.iter().enumerate() {
             if let Some(s5) = s5_roller2.push(st) {
-                let start_pos =
-                    QueryPos(u16::try_from(idx + 1 - Rolling3Di5Mer::WINDOW).unwrap_or(u16::MAX));
+                let start_pos = QueryCol0::try_from_usize(idx + 1 - Rolling3Di5Mer::WINDOW)
+                    .unwrap_or(QueryCol0::ZERO);
                 let bucket = s5.as_usize();
                 let dst = head_offsets[bucket] as usize;
                 if let Some(cell) = positions.get_mut(dst) {
@@ -1825,13 +1854,14 @@ impl Query3DiScorer {
                     reason = "Rolling3Di5Mer::WINDOW is the constant 5, which fits in u16"
                 )]
                 let window_u16 = Rolling3Di5Mer::WINDOW as u16;
-                let t_start = CentroidPos(t_idx + 1 - window_u16);
+                let t_start =
+                    ModelAtomIdx0::new(t_idx + 1 - window_u16).unwrap_or(ModelAtomIdx0::ZERO);
                 let bucket = s5.as_usize();
                 let start = ix.head_offsets[bucket] as usize;
                 let end = (ix.head_offsets[bucket + 1] as usize).min(start + MAX_POSTINGS_PER_KMER);
                 acc.diag_presence = DiagonalHitPresence::NonEmpty;
                 for &q_pos in &ix.positions[start..end] {
-                    let bin = DiagonalBin::from_positions(t_start, q_pos);
+                    let bin = DiagonalBin::from_3di_positions(t_start, q_pos);
                     acc.diag_hist.record_hit(bin);
                 }
             }
@@ -1965,8 +1995,8 @@ mod multi_scorer_tests {
             outer_acc.e3_hits[0] = 99;
             outer_acc.diag_presence_mask = 1;
             outer_acc.diag_hists[0].record_hit(super::DiagonalBin::from_positions(
-                crate::types::CentroidPos(10),
-                crate::types::QueryPos(2),
+                crate::types::CentroidCol0::new(10).expect("valid"),
+                crate::types::QueryCol0::new(2).expect("valid"),
             ));
             let nested = multi_3.evaluate_packed_centroid(&t_hit, t_hit_len, 50);
             assert_eq!(nested, res_3);

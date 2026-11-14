@@ -430,11 +430,10 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     // Build an authentic .p3d test structure vault for seq_id 0 (SEQ_0_0/1-40)
     let p3d_path = tmp_dir.join("agent_test.p3d");
     {
-        use core::num::NonZeroU16;
         use pvault_3d::conf_delta::ConformationDelta;
         use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
         use pvault_3d::state3di::extract_3di_sequence;
-        use pvault_core::types::{MemberPos, ResidueSpan, SeqId, StructureSource, TaxId};
+        use pvault_core::types::{CanonicalSpan0, SeqId, StructureSource, TaxId};
         use pvault_storage::p3d::{P3dChainInput, P3dVariantInput, StructureVaultWriter};
         use std::f32::consts::PI;
 
@@ -462,7 +461,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
             description: "Sample protein 0".to_owned(),
             tax_id: TaxId::new(9606),
             residues: seq0_res.clone(),
-            span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(u16::try_from(len)?).unwrap()),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(len)?).unwrap(),
             resolution: None,
             source: StructureSource::AfdbSwissProt,
             col0_quality_q: 92,
@@ -492,7 +491,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
             description: "Sample protein 1".to_owned(),
             tax_id: TaxId::new(562),
             residues: seq1_res,
-            span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(u16::try_from(len1)?).unwrap()),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(len1)?).unwrap(),
             resolution: pvault_core::types::ExperimentalResolution::from_hundredths(180),
             source: StructureSource::WwPdb,
             col0_quality_q: 38,
@@ -1121,10 +1120,9 @@ fn build_wave3_mcp_kinb2_server(
     dir: &std::path::Path,
     kinb2: &str,
 ) -> anyhow::Result<McpServer<LocalMmapStorage>> {
-    use core::num::NonZeroU16;
     use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
     use pvault_3d::state3di::extract_3di_sequence;
-    use pvault_core::types::{CofactorCode, MemberPos, ResidueSpan, StructureSource, TaxId};
+    use pvault_core::types::{CanonicalSpan0, CofactorCode, StructureSource, TaxId};
     use pvault_storage::p3d::{
         LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
     };
@@ -1177,7 +1175,7 @@ fn build_wave3_mcp_kinb2_server(
         description: "KINB2".to_owned(),
         tax_id: TaxId::new(3702),
         residues: kinb2_res,
-        span: ResidueSpan::new(MemberPos(0), NonZeroU16::new(289).unwrap()),
+        span: CanonicalSpan0::from_raw(0, 289).unwrap(),
         resolution: None,
         source: StructureSource::AfdbSwissProt,
         col0_quality_q: 91,

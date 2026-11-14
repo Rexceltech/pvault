@@ -161,7 +161,7 @@ impl<S: VaultStorage> VaultService<S> {
         seq_residues: &[Residue],
         explicit_domain: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
     ) -> Option<ResolvedSequenceEnsemble3D> {
-        let full_len = usize::from(resolved.span.len.get());
+        let full_len = resolved.span.len();
         if entry.is_anchored() {
             let s0 = usize::from(entry.chain_start_0based);
             let e0 = s0.saturating_add(usize::from(entry.slice_len));
@@ -340,7 +340,7 @@ impl<S: VaultStorage> VaultService<S> {
             .collect();
         report.cofactor_contact_positions = resolved_3d.cofactor_contact_positions;
         if let Some(ref spec) = query.constellation {
-            let span_start_0based = resolved_3d.span.map_or(0, |s| s.start.0);
+            let span_start_0based = resolved_3d.span.map_or(0, |s| s.start().get());
             if spec.matches_stage1_residues(active_residues, span_start_0based) {
                 report.constellation_matches = spec
                     .evaluate_stage2_frame(
@@ -385,7 +385,9 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             self.reader.provenance()
         };
-        let span_start_1based = resolved_3d.span.map_or(1, |s| s.start.0.saturating_add(1));
+        let span_start_1based = resolved_3d
+            .span
+            .map_or(1, pvault_core::types::Span0::start_1based);
         let is_exp = resolved_3d
             .structure_source
             .is_some_and(StructureSource::is_experimental);
@@ -1133,12 +1135,9 @@ impl<S: VaultStorage> VaultService<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::num::NonZeroU16;
     use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
     use pvault_3d::state3di::extract_3di_sequence;
-    use pvault_core::types::{
-        MemberPos, Residue, ResidueSpan, StructureSource, TaxId, TopologyMode,
-    };
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId, TopologyMode};
     use pvault_storage::p3d::format::P3dChainInput;
     use pvault_storage::p3d::reader::StructureVaultReader;
     use pvault_storage::p3d::writer::StructureVaultWriter;
@@ -1192,10 +1191,11 @@ mod tests {
                 secondary_accession: Some("P04637".to_owned()),
                 description: "TUMOR SUPPRESSOR P53 COMPLEXED WITH DNA".to_owned(),
                 tax_id: TaxId::new(9606),
-                span: ResidueSpan {
-                    start: MemberPos(10),
-                    len: NonZeroU16::new(u16::try_from(construct_residues.len()).unwrap()).unwrap(),
-                },
+                span: CanonicalSpan0::from_raw(
+                    10,
+                    u16::try_from(construct_residues.len()).unwrap(),
+                )
+                .unwrap(),
                 resolution: None,
                 source: StructureSource::WwPdb,
                 col0_quality_q: 40,
@@ -1251,10 +1251,7 @@ mod tests {
             secondary_accession: Some(sec.to_owned()),
             description: format!("Chain {acc}"),
             tax_id: TaxId::new(9606),
-            span: ResidueSpan {
-                start: MemberPos(0),
-                len: NonZeroU16::new(u16::try_from(seq.len()).unwrap()).unwrap(),
-            },
+            span: CanonicalSpan0::from_raw(0, u16::try_from(seq.len()).unwrap()).unwrap(),
             resolution: res_ang.and_then(ExperimentalResolution::from_angstroms),
             source: src,
             col0_quality_q: col0_q,

@@ -12,7 +12,7 @@ use pvault_core::biophysics::{
     ConstructCompartmentIntent, ProtectedCoreAnchor, SolubleCoreCropDto,
     compute_soluble_core_crop_with_anchors, evaluate_cleavage_and_mature_profile,
 };
-use pvault_core::types::{CentroidPos, ClusterId, CofactorCode, Residue};
+use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, Residue};
 use pvault_storage::backend::VaultStorage;
 
 /// Request descriptor for [`VaultService::evaluate_construct_rescue_report_for_intent`].
@@ -944,15 +944,13 @@ pub(super) fn build_single_sequence_clade_and_hoisted(
         columns: residues
             .iter()
             .enumerate()
-            .map(|(idx, &r)| {
+            .filter_map(|(idx, &r)| {
+                let col_idx = CentroidCol0::try_from_usize(idx)?;
                 let mut counts = [0u32; Residue::COUNT];
                 counts[r.as_usize()] = 1;
-                crate::reader::ColumnConservationStats::from_counts(
-                    CentroidPos(u16::try_from(idx).unwrap_or(u16::MAX)),
-                    &counts,
-                    1,
-                    r,
-                )
+                Some(crate::reader::ColumnConservationStats::from_counts(
+                    col_idx, &counts, 1, r,
+                ))
             })
             .collect(),
     };
@@ -1042,7 +1040,7 @@ pub(super) struct CladeCysSurfaceRefinementCtx<'a> {
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) tm_refuted: bool,
     pub(super) clade_profile: Option<&'a CladeConservationProfile>,
-    pub(super) aligned_query_cols: Option<&'a [Option<CentroidPos>]>,
+    pub(super) aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
 }
 
 fn append_local_clade_cys_metal_anchors(
@@ -1118,12 +1116,12 @@ fn resolve_aligned_query_cols(
     construct_residues: &[Residue],
     centroid_residues: &[Residue],
     clade_profile: &CladeConservationProfile,
-    contact_positions: &[pvault_core::types::CentroidCol0],
-) -> Option<Vec<Option<CentroidPos>>> {
+    contact_positions: &[CentroidCol0],
+) -> Option<Vec<Option<CentroidCol0>>> {
     if construct_residues == centroid_residues {
         return Some(
             (0..construct_residues.len())
-                .map(|i| u16::try_from(i).ok().map(CentroidPos))
+                .map(CentroidCol0::try_from_usize)
                 .collect(),
         );
     }

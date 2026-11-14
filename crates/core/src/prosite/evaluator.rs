@@ -1,8 +1,8 @@
 //! Compiled `PrositeBranch` & `PrositePattern` evaluation across packed 5-bit & 3Di streams.
 
 use super::{
-    CentroidPos, MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN,
-    MIN_TERMINAL_WINDOW_LEN, MotifCompositionBounds, MotifSpan, MotifSyntaxDialect, NonZeroU16,
+    MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
+    MemberPos0, ModelAtomIdx0, MotifCompositionBounds, MotifSpan, MotifSyntaxDialect, NonZeroU16,
     ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ShiftOrAutomaton, SmallClassCodes, State3Di,
     SyncmerBucketId, TeddyAnchorMasks, TeddyAnchorPair, TerminalAnchorSpec, TerminalMetricKind,
     TerminusKind, branch_terminal_lower_bounds, compute_branch_composition_bounds,
@@ -518,10 +518,10 @@ impl PrositeBranch {
         let code0 = if start_off == 0 {
             packed[0] & 0x1F
         } else {
-            let Ok(pos) = u16::try_from(start_off) else {
+            let Some(pos) = MemberPos0::try_from_usize(start_off) else {
                 return false;
             };
-            let Some(r) = unpack_residue_at(packed, CentroidPos(pos)) else {
+            let Some(r) = unpack_residue_at(packed, pos) else {
                 return false;
             };
             r.as_u8()
@@ -547,17 +547,20 @@ impl PrositeBranch {
 
     #[inline]
     fn passes_packed_cterm_gate(&self, packed: &[u8], len_usize: usize) -> bool {
-        let Ok(last_pos) = u16::try_from(len_usize - 1) else {
+        let Some(last_pos) = MemberPos0::try_from_usize(len_usize - 1) else {
             return false;
         };
-        let Some(r_last) = unpack_residue_at(packed, CentroidPos(last_pos)) else {
+        let Some(r_last) = unpack_residue_at(packed, last_pos) else {
             return false;
         };
         if (self.rev_first_entry_mask32 & (1u32 << r_last.as_u8())) == 0 {
             return false;
         }
-        if self.rev.opt_mask_0 == 0 && self.rev.min_len >= 2 && last_pos >= 1 {
-            let Some(r_prev) = unpack_residue_at(packed, CentroidPos(last_pos - 1)) else {
+        if self.rev.opt_mask_0 == 0
+            && self.rev.min_len >= 2
+            && let Some(prev_pos) = last_pos.get().checked_sub(1).and_then(MemberPos0::new)
+        {
+            let Some(r_prev) = unpack_residue_at(packed, prev_pos) else {
                 return false;
             };
             let s0 = (!self.rev.start_entry_mask) | self.rev.char_masks[r_last.as_usize()];
@@ -755,12 +758,8 @@ impl PrositeBranch {
                     m &= m - 1;
                     let lead_pos = idx + lane;
                     if lead_pos >= min_lead && lead_pos < tail_limit {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "lead_pos + delta < len_usize <= u16::MAX fits in u16"
-                        )]
-                        let Some(r_trail) =
-                            unpack_residue_at(packed, CentroidPos((lead_pos + delta) as u16))
+                        let Some(r_trail) = MemberPos0::try_from_usize(lead_pos + delta)
+                            .and_then(|p| unpack_residue_at(packed, p))
                         else {
                             return false;
                         };
@@ -913,11 +912,8 @@ impl PrositeBranch {
             } else {
                 lead_pos
             };
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "partner_pos < len_usize <= u16::MAX fits in u16"
-            )]
-            let Some(partner_res) = unpack_residue_at(packed, CentroidPos(partner_pos as u16))
+            let Some(partner_res) =
+                MemberPos0::try_from_usize(partner_pos).and_then(|p| unpack_residue_at(packed, p))
             else {
                 return false;
             };
@@ -1072,12 +1068,8 @@ impl PrositeBranch {
                     m &= m - 1;
                     let lead_pos = idx + lane;
                     if lead_pos >= min_lead && lead_pos < tail_limit {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "lead_pos + delta < len_usize <= u16::MAX fits in u16"
-                        )]
-                        let Some(r_trail) =
-                            unpack_residue_at(packed, CentroidPos((lead_pos + delta) as u16))
+                        let Some(r_trail) = MemberPos0::try_from_usize(lead_pos + delta)
+                            .and_then(|p| unpack_residue_at(packed, p))
                         else {
                             return false;
                         };
@@ -1146,11 +1138,9 @@ impl PrositeBranch {
     ) -> bool {
         let accept = self.fwd.accept_bit;
         while idx < len_usize {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "idx < len_usize <= u16::MAX fits in u16"
-            )]
-            let Some(res) = unpack_residue_at(packed, CentroidPos(idx as u16)) else {
+            let Some(res) =
+                MemberPos0::try_from_usize(idx).and_then(|p| unpack_residue_at(packed, p))
+            else {
                 return false;
             };
             state = self.fwd.step(state, res);
@@ -1180,8 +1170,9 @@ impl PrositeBranch {
                 return true;
             }
             while idx < first_aligned {
-                #[expect(clippy::cast_possible_truncation, reason = "idx < 8 fits in u16")]
-                let Some(res) = unpack_residue_at(packed, CentroidPos(idx as u16)) else {
+                let Some(res) =
+                    MemberPos0::try_from_usize(idx).and_then(|p| unpack_residue_at(packed, p))
+                else {
                     return false;
                 };
                 state = self.fwd.step(state, res);
@@ -1699,10 +1690,9 @@ impl PrositePattern {
                 }
             }
             while idx < len {
-                let Ok(pos) = u16::try_from(idx) else {
-                    return false;
-                };
-                let Some(st) = unpack_3di_at(packed, CentroidPos(pos)) else {
+                let Some(st) =
+                    ModelAtomIdx0::try_from_usize(idx).and_then(|p| unpack_3di_at(packed, p))
+                else {
                     return false;
                 };
                 state = (state << 1) | branch.fwd.char_masks[st.as_usize()];
@@ -1740,10 +1730,9 @@ impl PrositePattern {
                 }
             }
             while idx < len {
-                let Ok(pos) = u16::try_from(idx) else {
-                    return false;
-                };
-                let Some(st) = unpack_3di_at(packed, CentroidPos(pos)) else {
+                let Some(st) =
+                    ModelAtomIdx0::try_from_usize(idx).and_then(|p| unpack_3di_at(packed, p))
+                else {
                     return false;
                 };
                 state = branch.fwd.step_with_entry(state, st.as_usize(), true);

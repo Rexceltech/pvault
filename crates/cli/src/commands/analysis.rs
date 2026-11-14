@@ -2,7 +2,9 @@
 
 use super::{open_vault_group, open_vault_service};
 use crate::{AsrArgs, CliLookupFormat, CliOutputFormat, FilterArgs, LookupArgs, MsaArgs};
-use pvault_core::types::{CentroidPos, ColumnWindow, Percentage, PercentageRange, Residue, SeqId};
+use pvault_core::types::{
+    CanonicalSpan0, CentroidCol, Percentage, PercentageRange, QueryCol, Residue, SeqId, Span0,
+};
 use pvault_query::dsl::{FilterPageRequest, FilterSortChain};
 use pvault_query::reader::{
     AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, LookupQuery, MsaExportQuery,
@@ -48,9 +50,8 @@ fn run_lookup_domain_architecture(
                     out,
                     "{}\t{}-{}\t{}\t{}\tcluster_id={}\tseq_id={}{vault_suffix}",
                     b.accession,
-                    b.residue_span.map_or(1, |s| s.start.0 + 1),
-                    b.residue_span
-                        .map_or(b.seq_len, pvault_core::types::ResidueSpan::end_exclusive),
+                    b.residue_span.map_or(1, CanonicalSpan0::start_1based),
+                    b.residue_span.map_or(b.seq_len, CanonicalSpan0::end_1based),
                     b.family_id.get(),
                     b.family_name,
                     b.cluster_id.get(),
@@ -382,7 +383,7 @@ pub(crate) fn cmd_asr(
     Ok(())
 }
 
-fn parse_column_window(spec: &str) -> anyhow::Result<ColumnWindow> {
+fn parse_column_span<S>(spec: &str) -> anyhow::Result<Span0<S>> {
     if let Some((start_str, end_str)) = spec.split_once("..") {
         let start: u16 = start_str
             .trim()
@@ -395,7 +396,7 @@ fn parse_column_window(spec: &str) -> anyhow::Result<ColumnWindow> {
         let len = end
             .checked_sub(start)
             .ok_or_else(|| anyhow::anyhow!("Column end must be > start in '{spec}'"))?;
-        ColumnWindow::from_raw(CentroidPos(start), len)
+        Span0::from_raw(start, len)
             .ok_or_else(|| anyhow::anyhow!("Column window length must be > 0 in '{spec}'"))
     } else if let Some((start_str, len_str)) = spec.split_once(':') {
         let start: u16 = start_str
@@ -406,8 +407,14 @@ fn parse_column_window(spec: &str) -> anyhow::Result<ColumnWindow> {
             .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("Invalid column length in '{spec}'"))?;
-        ColumnWindow::from_raw(CentroidPos(start), len)
-            .ok_or_else(|| anyhow::anyhow!("Column window length must be > 0 in '{spec}'"))
+        if len == 0 {
+            anyhow::bail!("Column window length must be > 0 in '{spec}'");
+        }
+        if start == u16::MAX {
+            anyhow::bail!("Column start out of bounds in '{spec}'");
+        }
+        Span0::from_raw(start, len.min(u16::MAX - start))
+            .ok_or_else(|| anyhow::anyhow!("Invalid column window in '{spec}'"))
     } else {
         anyhow::bail!("Invalid --cols '{spec}'; expected START..END or START:LEN")
     }
@@ -429,19 +436,28 @@ pub(crate) fn cmd_msa(
         .ok_or_else(|| anyhow::anyhow!("--min-cov must be in 0..=100"))?;
     let where_spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
     let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
-    let cols = match args.cols.as_deref() {
-        Some(s) => Some(parse_column_window(s)?),
-        None => None,
-    };
     let q_res: Vec<Residue> = args
         .query
         .as_deref()
         .map(|q| q.bytes().filter_map(Residue::from_ascii).collect())
         .unwrap_or_default();
     let mode = if q_res.is_empty() {
-        MsaProjectionMode::CentroidAnchored
+        let cols = args
+            .cols
+            .as_deref()
+            .map(parse_column_span::<CentroidCol>)
+            .transpose()?;
+        MsaProjectionMode::CentroidAnchored { cols }
     } else {
-        MsaProjectionMode::QueryProjected(&q_res)
+        let cols = args
+            .cols
+            .as_deref()
+            .map(parse_column_span::<QueryCol>)
+            .transpose()?;
+        MsaProjectionMode::QueryProjected {
+            query: &q_res,
+            cols,
+        }
     };
     let subsampling = args
         .subsample
@@ -466,7 +482,6 @@ pub(crate) fn cmd_msa(
         },
         prosite_pattern: None,
         sdp_constraints: &sdp_rules,
-        cols,
         max_rows: args.max_seqs,
         header_format: args.headers.into(),
     };

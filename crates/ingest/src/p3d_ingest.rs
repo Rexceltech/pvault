@@ -8,8 +8,8 @@ use pvault_3d::nerf::compute_backbone_rmsd;
 use pvault_3d::state3di::extract_3di_sequence;
 use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
-    DatasetProvenance, LicenseKind, MemberPos, OwnedInputArtifact, OwnedInputLineageTopology,
-    P3dChainId, P3dSectionKind, ProvenancePreset, ResidueSpan, SeqId, StructureSource, TaxId,
+    CanonicalSpan0, DatasetProvenance, LicenseKind, OwnedInputArtifact, OwnedInputLineageTopology,
+    P3dChainId, P3dSectionKind, ProvenancePreset, SeqId, StructureSource, TaxId,
 };
 use pvault_storage::backend::{AccessPatternHint, VaultStorage};
 use pvault_storage::config::PvaultResourceConfig;
@@ -383,10 +383,12 @@ impl SiftsCrossRefTable {
             {
                 chain.secondary_accession = Some(unp.uniprot_accession.to_string());
             }
-            if chain.span.start.0 == 0
+            if chain.span.start().get() == 0
                 && let Some(sp_beg) = unp.span_start_1based
+                && let Some(updated_span) =
+                    CanonicalSpan0::from_raw(sp_beg.get().saturating_sub(1), chain.span.len_u16())
             {
-                chain.span.start = MemberPos(sp_beg.get().saturating_sub(1));
+                chain.span = updated_span;
             }
         }
         if let Some(tax) = self.taxonomy_by_chain.get(&key) {
@@ -610,13 +612,9 @@ fn convert_parsed_chain_to_p3d_input(
     let Ok(len_u16) = u16::try_from(model0.residues.len()) else {
         return Ok(None);
     };
-    let Some(len_nz) = NonZeroU16::new(len_u16) else {
-        return Ok(None);
-    };
     let span_start_0based = model0.span_start_1based.saturating_sub(1);
-    let span = ResidueSpan {
-        start: MemberPos(span_start_0based),
-        len: len_nz,
+    let Some(span) = CanonicalSpan0::from_raw(span_start_0based, len_u16) else {
+        return Ok(None);
     };
 
     let (state0_frame, q0) = model0.to_anchored_torsion_frame_for_source(parsed.source)?;
@@ -705,7 +703,7 @@ fn process_entry_batch(
                 acc.sampled_rmsd_count += item.sampled_rmsd_count;
                 for mut chain in item.chains {
                     acc.sifts.enrich_prepared_chain(&mut chain);
-                    acc.total_residues += u64::from(chain.span.len.get());
+                    acc.total_residues += u64::from(chain.span.len_u16());
                     acc.num_conformations += chain.num_conformations;
                     writer.add_prepared_chain(chain)?;
                 }
@@ -1489,7 +1487,7 @@ fn append_vault_chains_to_writer(
             prepare_multi_conf_merged_chain(reader, cid, entry, conf_count, confs, source, license)?
         };
         sink.sifts.enrich_prepared_chain(&mut prepared);
-        *sink.total_residues += u64::from(prepared.span.len.get());
+        *sink.total_residues += u64::from(prepared.span.len_u16());
         *sink.num_conformations += prepared.num_conformations;
         sink.writer.add_prepared_chain(prepared)?;
     }
@@ -2321,10 +2319,7 @@ ATOM 9 C C . SER A 3 ? 17.212 8.818 -3.922 38.00 1\n"
         let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
         let states_3di = extract_3di_sequence(&atoms);
         let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
-        let span = ResidueSpan {
-            start: MemberPos(0),
-            len: NonZeroU16::new(40).unwrap(),
-        };
+        let span = CanonicalSpan0::from_raw(0, 40).unwrap();
         let p3d_path = dir.path().join("train_mini.p3d");
         let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(dir.path());
         for (acc, src, res_a, c0, c1) in [

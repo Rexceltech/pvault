@@ -7,7 +7,7 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ClusterMemberRole, DeltaOp, IdentityBucket, MemberPos, Percentage,
+    CentroidCol0, ClusterId, ClusterMemberRole, DeltaOp, IdentityBucket, Percentage,
     RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
@@ -243,7 +243,7 @@ pub(super) struct LeafNodeBuildInput<'a> {
     pub(super) partition: &'a SamplingPartition,
     pub(super) pinned_query: Option<&'a [Residue]>,
     pub(super) aligned_matrix: &'a [u8],
-    pub(super) selected_col: Option<CentroidPos>,
+    pub(super) selected_col: Option<CentroidCol0>,
 }
 
 #[expect(
@@ -304,7 +304,7 @@ pub(super) fn build_initial_leaf_nodes<S: VaultStorage>(
                 taxon_label,
                 pct_id_to_centroid: Percentage::clamped(pct_id),
                 cov_to_centroid: Percentage::clamped(cov),
-                seq_len: MemberPos(seq_len),
+                seq_len,
                 is_centroid: rep.raw_seq_id == meta.first_seq_id,
                 is_pinned_construct: false,
                 selected_col_residue,
@@ -344,7 +344,7 @@ pub(super) fn build_initial_leaf_nodes<S: VaultStorage>(
                 taxon_label: "Engineered Construct".to_owned(),
                 pct_id_to_centroid: Percentage::clamped(pct_id),
                 cov_to_centroid: Percentage::clamped(cov),
-                seq_len: MemberPos(q_res.len().min(usize::from(u16::MAX)) as u16),
+                seq_len: q_res.len().min(usize::from(u16::MAX)) as u16,
                 is_centroid: false,
                 is_pinned_construct: true,
                 selected_col_residue,
@@ -553,7 +553,7 @@ fn assign_slots_to_representatives(
 fn project_query_delta_into_row(query: &[Residue], q_to_c: &SequenceDelta, out_row: &mut [u8]) {
     out_row.fill(CENTROID_GAP_BYTE);
     let c_len = out_row.len();
-    let mut q_pos = (q_to_c.start_pos.0 as usize).min(query.len());
+    let mut q_pos = usize::from(q_to_c.start_pos).min(query.len());
     let mut c_pos = 0usize;
 
     for op in &q_to_c.ops {
@@ -604,9 +604,9 @@ fn extract_selected_col_residue(
     aligned_matrix: &[u8],
     row_idx: usize,
     c_len: usize,
-    selected_col: Option<CentroidPos>,
+    selected_col: Option<CentroidCol0>,
 ) -> Option<Residue> {
-    let col = selected_col?.0 as usize;
+    let col = selected_col?.as_usize();
     if col >= c_len {
         return None;
     }

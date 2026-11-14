@@ -2,7 +2,7 @@
 
 use super::*;
 use proptest::prelude::*;
-use pvault_core::types::{ColumnWindow, Residue};
+use pvault_core::types::{CentroidColSpan0, QueryColSpan0, Residue};
 use std::num::NonZeroU16;
 
 fn residue_strategy() -> impl Strategy<Value = Residue> {
@@ -82,7 +82,7 @@ fn delta_for_centroid_len(c_len: usize) -> impl Strategy<Value = SequenceDelta> 
                 }
             }
             SequenceDelta {
-                start_pos: CentroidPos(u16::try_from(start_pos).unwrap_or(0)),
+                start_pos: u16::try_from(start_pos).unwrap_or(0),
                 ops,
             }
         })
@@ -140,7 +140,7 @@ fn qc_for_centroid_len(c_len: usize) -> impl Strategy<Value = SequenceDelta> {
                 ops.push(DeltaOp::Match { len: nz });
             }
             SequenceDelta {
-                start_pos: CentroidPos(q_start),
+                start_pos: q_start,
                 ops,
             }
         })
@@ -167,7 +167,7 @@ fn strip_gaps_and_uppercase(a3m: &[u8]) -> Vec<u8> {
 }
 
 fn eval_qc_query_len(q_to_c: &SequenceDelta) -> usize {
-    let mut q_len = usize::from(q_to_c.start_pos.0);
+    let mut q_len = usize::from(q_to_c.start_pos);
     for op in &q_to_c.ops {
         match op {
             DeltaOp::Match { len } | DeltaOp::Delete { len } => q_len += usize::from(len.get()),
@@ -211,13 +211,13 @@ proptest! {
         let split = split.min(c_len);
 
         let mut left = Vec::new();
-        if let Some(win_l) = ColumnWindow::from_raw(CentroidPos(0), u16::try_from(split).expect("u16")) {
+        if let Some(win_l) = CentroidColSpan0::from_raw(0, u16::try_from(split).expect("u16")) {
             decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, win_l, &mut left)
                 .expect("left slice decode");
         }
         let mut right = Vec::new();
-        if let Some(win_r) = ColumnWindow::from_raw(
-            CentroidPos(u16::try_from(split).expect("u16")),
+        if let Some(win_r) = CentroidColSpan0::from_raw(
+            u16::try_from(split).expect("u16"),
             u16::try_from(c_len - split).expect("u16"),
         ) {
             decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, win_r, &mut right)
@@ -310,7 +310,7 @@ proptest! {
             let split = split.min(query_len);
 
             let mut left = Vec::new();
-            if let Some(win_l) = ColumnWindow::from_raw(CentroidPos(0), u16::try_from(split).expect("u16")) {
+            if let Some(win_l) = QueryColSpan0::from_raw(0, u16::try_from(split).expect("u16")) {
                 decode_record_to_transitive_query_a3m_sliced_with_lut_into(
                     &ctx,
                     &record,
@@ -322,8 +322,8 @@ proptest! {
                 .expect("left transitive slice");
             }
             let mut right = Vec::new();
-            if let Some(win_r) = ColumnWindow::from_raw(
-                CentroidPos(u16::try_from(split).expect("u16")),
+            if let Some(win_r) = QueryColSpan0::from_raw(
+                u16::try_from(split).expect("u16"),
                 u16::try_from(query_len - split).expect("u16"),
             ) {
                 decode_record_to_transitive_query_a3m_sliced_with_lut_into(

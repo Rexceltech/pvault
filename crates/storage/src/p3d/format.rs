@@ -16,9 +16,9 @@ use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::packed::packed_5bit_byte_len;
 pub use pvault_core::types::RawP3dColumnStats;
 use pvault_core::types::{
-    CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind, ModelAtomPos1,
-    P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, ProvenanceView,
-    RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, Residue, ResidueSpan,
+    CanonicalSpan0, CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind,
+    ModelAtomPos1, P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC,
+    ProvenanceView, RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, Residue,
     STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView,
     State3Di, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
     dequantize_experimental_bfactor_half, expected_legacy_soa_structure3d_byte_len,
@@ -221,8 +221,11 @@ pub fn compute_p3d_header_crc32c(header: &RawP3dHeader) -> u32 {
 pub enum CrossTableJoinKey<'a> {
     /// Content-addressed 64-bit sequence hash match (`O(log N)` binary search over `ChainJoinDir`).
     BySeqHash(SeqHash64),
-    /// Content-addressed 64-bit sequence hash match restricted to an overlapping `ResidueSpan`.
-    BySeqHashAndSpan { hash: SeqHash64, span: ResidueSpan },
+    /// Content-addressed 64-bit sequence hash match restricted to an overlapping `CanonicalSpan0`.
+    BySeqHashAndSpan {
+        hash: SeqHash64,
+        span: CanonicalSpan0,
+    },
     /// Front-coded accession lookup (`O(log(N/128))`) via `.p3d` Section 4 (`ChainMetadataArena`).
     ByAccession(&'a str),
 }
@@ -322,7 +325,7 @@ pub struct P3dChainInput {
     pub description: String,
     pub tax_id: Option<TaxId>,
     pub residues: Vec<Residue>,
-    pub span: ResidueSpan,
+    pub span: CanonicalSpan0,
     pub resolution: Option<ExperimentalResolution>,
     pub source: StructureSource,
     /// Modality-tagged Section 4 Column `0` scalar (`mean_plddt_q` in `0..=100` or `255` for predicted;
@@ -356,7 +359,7 @@ pub struct ResolvedP3dChain {
     pub description: String,
     pub tax_id: Option<TaxId>,
     pub seq_hash: SeqHash64,
-    pub span: ResidueSpan,
+    pub span: CanonicalSpan0,
     pub full_chain_len: u16,
     /// Annotated predicted chain `mean_plddt` (`0..=100`); `None` for experimental and coordinate-only (`255`) chains.
     pub mean_plddt: Option<u8>,
@@ -381,7 +384,7 @@ impl ResolvedP3dChain {
     /// sliced `state0.quality_q` sub-range when present so cropped disordered tails never
     /// contaminate sub-domain summaries (`INV-P3D-PER-RESIDUE-CONFIDENCE`).
     pub fn slice_to_range(&mut self, range: core::ops::Range<usize>) -> bool {
-        let full_len = usize::from(self.span.len.get());
+        let full_len = self.span.len();
         if range.start >= range.end || range.end > full_len || self.residues.len() != full_len {
             return false;
         }
@@ -397,18 +400,15 @@ impl ResolvedP3dChain {
         let Ok(len_u16) = u16::try_from(slice_len) else {
             return false;
         };
-        let Some(len_nz) = NonZeroU16::new(len_u16) else {
-            return false;
-        };
         let start_pos = self
             .span
-            .start
-            .0
+            .start()
+            .get()
             .saturating_add(u16::try_from(range.start).unwrap_or(0));
-        self.span = ResidueSpan {
-            start: pvault_core::types::MemberPos(start_pos),
-            len: len_nz,
+        let Some(new_span) = CanonicalSpan0::from_raw(start_pos, len_u16) else {
+            return false;
         };
+        self.span = new_span;
         self.residues = sliced_residues;
         if self.states_3di.len() >= range.end {
             self.states_3di = self.states_3di[range.clone()].to_vec();
@@ -457,7 +457,7 @@ impl ResolvedP3dChain {
         self.state_roles.truncate(1);
         if let Some(first_role) = self.state_roles.first_mut() {
             *first_role = ConformationStateRole::ReferenceState0 {
-                residue_len: len_nz,
+                residue_len: new_span.len_nonzero(),
             };
         }
         true
@@ -667,7 +667,7 @@ pub struct ResolvedSequenceEnsemble3D {
     pub chain_residues: Vec<Residue>,
     pub ensemble: StoredEnsemble3D,
     pub states_3di: Option<Vec<State3Di>>,
-    pub span: Option<ResidueSpan>,
+    pub span: Option<CanonicalSpan0>,
     pub full_chain_len: Option<u16>,
     pub mean_plddt: Option<u8>,
     pub mean_b_factor: Option<f32>,
@@ -722,12 +722,12 @@ impl P3dCanonicalSpan {
     }
 }
 
-impl From<ResidueSpan> for P3dCanonicalSpan {
+impl From<CanonicalSpan0> for P3dCanonicalSpan {
     #[inline]
-    fn from(span: ResidueSpan) -> Self {
+    fn from(span: CanonicalSpan0) -> Self {
         Self {
-            span_start_0based: span.start.0,
-            span_len: span.len,
+            span_start_0based: span.start().get(),
+            span_len: span.len_nonzero(),
         }
     }
 }
@@ -1162,7 +1162,7 @@ impl<'a> P3dPinnedIndexView<'a> {
             anyhow::bail!("Chain {idx} has zero SeqHash64");
         }
         if chain.residue_span().is_none() {
-            anyhow::bail!("Chain {idx} has zero-length ResidueSpan");
+            anyhow::bail!("Chain {idx} has invalid canonical span");
         }
         let conf_count = soa_3d.conf_count(idx);
         let conf_start = chain.first_conf_id as usize;

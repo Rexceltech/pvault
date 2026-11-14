@@ -41,7 +41,7 @@ fn test_nj_and_upgma_tree_invariants_and_partition_completeness() {
 
     // 1. Standard 5-sequence NJ + Kimura tree
     let mut query = TreeBuildQuery::new(cid);
-    query.selected_col = Some(CentroidPos(11));
+    query.selected_col = CentroidCol0::new(11);
     let nj_tree = reader.compute_cluster_phylogeny(&query).unwrap();
     assert_eq!(nj_tree.total_active_seqs, 5);
     assert_eq!(nj_tree.sampled_leaf_count, 5);

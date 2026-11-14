@@ -510,13 +510,12 @@ mod tests {
         use pvault_3d::nerf::AnchoredTorsionFrame;
         use pvault_3d::state3di::extract_3di_sequence;
         use pvault_core::types::{
-            ExperimentalResolution, MemberPos, ResidueSpan, StructureSource, TaxId, TopologyMode,
+            CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId, TopologyMode,
         };
         use pvault_storage::p3d::format::P3dChainInput;
         use pvault_storage::p3d::writer::StructureVaultWriter;
         use pvault_storage::writer::VaultWriter;
         use std::io::Cursor;
-        use std::num::NonZeroU16;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let p3d_path = dir.path().join("partial_corpus.p3d");
@@ -536,10 +535,7 @@ mod tests {
                 secondary_accession: Some("TEST_HUMAN".to_owned()),
                 description: "Partial construct 100..=300".to_owned(),
                 tax_id: TaxId::new(9606),
-                span: ResidueSpan {
-                    start: MemberPos(99),
-                    len: NonZeroU16::new(201).expect("nz"),
-                },
+                span: CanonicalSpan0::from_raw(99, 201).expect("span"),
                 resolution: ExperimentalResolution::from_angstroms(1.5),
                 source: StructureSource::WwPdb,
                 col0_quality_q: 28,

@@ -1,5 +1,5 @@
 use pvault_core::types::{
-    CentroidPos, ClusterId, ColumnWindow, ConstructDefect, QueryPos, Residue, RowWindow,
+    CentroidCol0, CentroidColSpan0, ClusterId, ConstructDefect, QueryCol0, Residue, RowWindow,
     TopologyMode,
 };
 use pvault_query::reader::conservation::ColumnConservationStats;
@@ -15,8 +15,12 @@ use std::io::Cursor;
 #[test]
 fn test_zero_occupancy_entropy_small_clade_gate_and_pinned_a3m_insertions() {
     let zero_counts = [0u32; Residue::COUNT];
-    let zero_stat =
-        ColumnConservationStats::from_counts(CentroidPos(0), &zero_counts, 10, Residue::A);
+    let zero_stat = ColumnConservationStats::from_counts(
+        CentroidCol0::new(0).unwrap(),
+        &zero_counts,
+        10,
+        Residue::A,
+    );
     assert_eq!(zero_stat.non_gap_count, 0);
     assert!((zero_stat.occupancy - 0.0).abs() < 1e-6);
     assert!((zero_stat.shannon_entropy_bits - 20.0f32.log2()).abs() < 1e-5);
@@ -54,7 +58,7 @@ fn test_zero_occupancy_entropy_small_clade_gate_and_pinned_a3m_insertions() {
             cluster_id: cid0,
             filtered_seqs: None,
             rows: RowWindow::DEFAULT_60,
-            cols: ColumnWindow::from_raw(CentroidPos(0), 10),
+            cols: CentroidColSpan0::from_raw(0, 10),
             pinned_query: Some(&construct_q),
             clade_profile: Some(&small_prof),
         })
@@ -96,17 +100,17 @@ fn test_zero_occupancy_entropy_small_clade_gate_and_pinned_a3m_insertions() {
             cluster_id: cid0,
             filtered_seqs: None,
             rows: RowWindow::DEFAULT_60,
-            cols: ColumnWindow::from_raw(CentroidPos(0), 10),
+            cols: CentroidColSpan0::from_raw(0, 10),
             pinned_query: Some(&construct_q),
             clade_profile: Some(&five_prof),
         })
         .unwrap();
     assert!(vp_five.construct_violations.iter().any(|v| {
-        v.centroid_col == CentroidPos(0)
+        v.centroid_col == CentroidCol0::new(0).unwrap()
             && v.conserved_residue == Residue::A
             && v.defect
                 == ConstructDefect::Substituted {
-                    query_pos: QueryPos(2),
+                    query_pos: QueryCol0::new(2).unwrap(),
                     actual: Residue::W,
                 }
     }));
@@ -139,7 +143,7 @@ fn test_pinned_query_span_meta_and_scrolled_slice_boundaries() {
             cluster_id: cid0,
             filtered_seqs: None,
             rows: RowWindow::DEFAULT_60,
-            cols: ColumnWindow::from_raw(CentroidPos(0), 10),
+            cols: CentroidColSpan0::from_raw(0, 10),
             pinned_query: Some(&construct_q),
             clade_profile: None,
         })
@@ -150,14 +154,14 @@ fn test_pinned_query_span_meta_and_scrolled_slice_boundaries() {
     assert_eq!(span.aligned_start_1based.get(), 3);
     assert_eq!(span.aligned_end_1based.get(), 14);
     assert_eq!(span.query_len.get(), 14);
-    assert_eq!(span.slice_query_offset, QueryPos(0));
+    assert_eq!(span.slice_query_offset, 0);
 
     let vp_scrolled = reader
         .reconstruct_cluster_viewport(&ViewportQuery {
             cluster_id: cid0,
             filtered_seqs: None,
             rows: RowWindow::DEFAULT_60,
-            cols: ColumnWindow::from_raw(CentroidPos(4), 6),
+            cols: CentroidColSpan0::from_raw(4, 6),
             pinned_query: Some(&construct_q),
             clade_profile: None,
         })
@@ -170,12 +174,11 @@ fn test_pinned_query_span_meta_and_scrolled_slice_boundaries() {
     let scrolled_span = vp_scrolled.pinned_query_span.unwrap();
     assert_eq!(scrolled_span.aligned_start_1based.get(), 3);
     assert_eq!(scrolled_span.aligned_end_1based.get(), 14);
-    assert_eq!(scrolled_span.slice_query_offset, QueryPos(8));
+    assert_eq!(scrolled_span.slice_query_offset, 8);
 }
 
 #[test]
 fn test_storage_discovery_and_epistasis_asr_invariants() {
-    use pvault_core::types::CentroidPos;
     use pvault_query::prosite::PrositePattern;
     use pvault_query::reader::{
         AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, MsaExportQuery,
@@ -257,7 +260,10 @@ fn test_storage_discovery_and_epistasis_asr_invariants() {
     assert!(!epi.top_couplings.is_empty());
     assert_eq!(
         (epi.top_couplings[0].col_i, epi.top_couplings[0].col_j),
-        (CentroidPos(0), CentroidPos(11))
+        (
+            CentroidCol0::new(0).unwrap(),
+            CentroidCol0::new(11).unwrap()
+        )
     );
     let bad_construct: Vec<Residue> = b"GGGGGGGGGGGG"
         .iter()

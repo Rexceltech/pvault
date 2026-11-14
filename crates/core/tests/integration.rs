@@ -23,12 +23,11 @@ use pvault_core::search::{
 };
 use pvault_core::simd::{max_u16_64, max_u16_64_scalar, visit_packed_residues_5bit};
 use pvault_core::types::{
-    ByteExtent, CentroidPos, ClusterId, ConfId, ConformationStateRole, EntropyBin,
+    ByteExtent, CanonicalSpan0, CentroidCol0, ClusterId, ConfId, ConformationStateRole, EntropyBin,
     ExperimentalResolution, FamilyId, GeneSymbol, IdentityBucket, LengthBucket, P3dChainId,
-    P3dSectionKind, ProteinExistence, QueryPos, RamachandranClass, RawClusterMeta,
-    RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, RawSeqEntry, Residue,
-    ResidueSpan, SecondaryStructure, SectionKind, SeqHash64, SeqId, ShardId, State3Di,
-    StructureSource, SubRank, TaxId,
+    P3dSectionKind, ProteinExistence, RamachandranClass, RawClusterMeta, RawConformationEntry,
+    RawP3dChainEntry, RawSectionDescriptor, RawSeqEntry, Residue, SecondaryStructure, SectionKind,
+    SeqHash64, SeqId, ShardId, State3Di, StructureSource, SubRank, TaxId,
 };
 
 #[test]
@@ -52,7 +51,7 @@ fn test_niche_and_pod_sizes() {
     assert_eq!(core::mem::size_of::<Option<SectionKind>>(), 1);
     assert_eq!(core::mem::size_of::<Option<P3dSectionKind>>(), 1);
     assert_eq!(core::mem::size_of::<Option<SeqHash64>>(), 8);
-    assert_eq!(core::mem::size_of::<Option<ResidueSpan>>(), 4);
+    assert_eq!(core::mem::size_of::<Option<CanonicalSpan0>>(), 4);
     assert_eq!(core::mem::size_of::<Option<ExperimentalResolution>>(), 2);
     assert_eq!(core::mem::size_of::<Option<P3dChainId>>(), 4);
     assert_eq!(core::mem::size_of::<Option<ConformationStateRole>>(), 8);
@@ -344,7 +343,8 @@ proptest! {
         });
         let mut scalar_visited = Vec::new();
         for i in 0..claimed_len {
-            let Some(res) = unpack_residue_at(&raw_bytes, CentroidPos(i)) else {
+            let Some(res) = CentroidCol0::new(i).and_then(|p| unpack_residue_at(&raw_bytes, p))
+            else {
                 break;
             };
             scalar_visited.push((i, res));
@@ -400,8 +400,8 @@ fn test_free_terminal_overhangs_and_alignment_span() {
         centroid
     );
     assert_eq!(aln.pct_id, 100);
-    assert_eq!(aln.query_start, QueryPos(6));
-    assert_eq!(aln.query_to_centroid.start_pos, CentroidPos(6));
+    assert_eq!(aln.query_start, 6);
+    assert_eq!(aln.query_to_centroid.start_pos, 6);
     assert_eq!(aln.alignment_span_1based(), (7, 26, 1, 20));
 
     let mut scratch = AlignerScratch::new();

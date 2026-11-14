@@ -39,7 +39,7 @@ use pvault_core::biophysics::{
     evaluate_target_core_boundary_caps_with_reference,
     scan_coil_gated_chemical_liabilities_with_3d, signal_peptide_cleavage_pos,
 };
-use pvault_core::types::{CentroidCol0, CentroidPos, ClusterId, ConstructDefect, Residue, SeqId};
+use pvault_core::types::{CentroidCol0, ClusterId, ConstructDefect, Residue, SeqId};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 
@@ -61,7 +61,7 @@ struct ChainEvolutionaryAnd3dExtras {
     hse_up_per_residue: Option<Vec<u8>>,
     clade_neff: Option<f32>,
     clade_profile: Option<CladeConservationProfile>,
-    aligned_query_cols: Option<Vec<Option<CentroidPos>>>,
+    aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
 }
 
 pub(super) struct PrecomputedChainSpine {
@@ -468,7 +468,7 @@ impl<S: VaultStorage> VaultService<S> {
         has_explicit_reference_parent: bool,
     ) -> (
         Vec<ConstructColumnViolationDto>,
-        Option<Vec<Option<CentroidPos>>>,
+        Option<Vec<Option<CentroidCol0>>>,
     ) {
         let Some(eval) = evaluate_construct_domain_violations(&ConstructViolationEvalSpec {
             query: construct_res,
@@ -488,24 +488,22 @@ impl<S: VaultStorage> VaultService<S> {
                 let (defect_kind, query_pos_1based, actual_residue) = match v.defect {
                     ConstructDefect::Deleted { junction_query_pos } => (
                         ConstructDefectKind::Deleted,
-                        (junction_query_pos.0 != u16::MAX)
-                            .then(|| junction_query_pos.0.saturating_add(1)),
+                        junction_query_pos.map(|qp| qp.to_1based().get()),
                         None,
                     ),
                     ConstructDefect::Substituted { query_pos, actual } => (
                         ConstructDefectKind::Substituted,
-                        Some(query_pos.0.saturating_add(1)),
+                        Some(query_pos.to_1based().get()),
                         Some(char::from(actual.to_ascii_upper()).to_string()),
                     ),
                 };
                 ConstructColumnViolationDto {
-                    centroid_col: v.centroid_col.0,
-                    centroid_col_1based: v.centroid_col.0.saturating_add(1),
+                    centroid_col: v.centroid_col.get(),
+                    centroid_col_1based: v.centroid_col.to_1based().get(),
                     conserved_residue: char::from(v.conserved_residue.to_ascii_upper()).to_string(),
                     shannon_entropy_bits: v.shannon_entropy_bits,
                     clade_occupancy: v.clade_occupancy,
-                    in_cofactor_contact: CentroidCol0::from_centroid_pos(v.centroid_col)
-                        .is_some_and(|col0| contact_positions.contains(&col0)),
+                    in_cofactor_contact: contact_positions.contains(&v.centroid_col),
                     defect_kind,
                     query_pos_1based,
                     actual_residue,
@@ -719,7 +717,7 @@ pub(super) fn detect_clade_conserved_cys_cluster(
     intent: ConstructCompartmentIntent,
     has_signal_peptide: bool,
     clade_profile: Option<&CladeConservationProfile>,
-    aligned_query_cols: Option<&[Option<CentroidPos>]>,
+    aligned_query_cols: Option<&[Option<CentroidCol0>]>,
     surface_audit: Option<&ChainSurfaceAuditDto>,
 ) -> Vec<u16> {
     if intent == ConstructCompartmentIntent::Secreted
@@ -743,7 +741,7 @@ pub(super) fn detect_clade_conserved_cys_cluster(
         let Some(Some(c_pos)) = cols.get(idx0) else {
             continue;
         };
-        let Some(st) = prof.columns.get(usize::from(c_pos.0)) else {
+        let Some(st) = prof.columns.get(c_pos.as_usize()) else {
             continue;
         };
         if st.non_gap_count >= 5
@@ -1391,7 +1389,7 @@ fn attach_variants_and_finalize_diagnostics(
     raw_residues: &[Residue],
     query: &ConstructAuditQuery<'_>,
     clade_profile: Option<&CladeConservationProfile>,
-    aligned_query_cols: Option<&[Option<CentroidPos>]>,
+    aligned_query_cols: Option<&[Option<CentroidCol0>]>,
     nglyc_spans: &[[u16; 2]],
     spine: &PrecomputedChainSpine,
 ) -> Vec<ConstructDiagnosticItemDto> {

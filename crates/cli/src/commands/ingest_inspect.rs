@@ -1759,10 +1759,9 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
 
     #[test]
     fn cmd_merge_3d_refresh_p3djoin_rebuilds_v6_and_skips_colabfold_envdb() {
-        use core::num::NonZeroU16;
         use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
         use pvault_3d::state3di::extract_3di_sequence;
-        use pvault_core::types::{MemberPos, ResidueSpan, TaxId};
+        use pvault_core::types::{CanonicalSpan0, TaxId};
         use pvault_query::service::{P3D_JOIN_VERSION, p3djoin_companion_path};
         use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
         use pvault_test_utils::parse_stockholm_stream;
@@ -1798,10 +1797,7 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
             secondary_accession: Some("TEST_HUMAN".to_owned()),
             description: "Test chain".to_owned(),
             tax_id: TaxId::new(9606),
-            span: ResidueSpan {
-                start: MemberPos(0),
-                len: NonZeroU16::new(20).expect("nz"),
-            },
+            span: CanonicalSpan0::from_raw(0, 20).expect("span"),
             resolution: None,
             source: StructureSource::AfdbSwissProt,
             col0_quality_q: 92,

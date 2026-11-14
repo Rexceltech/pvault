@@ -13,7 +13,7 @@ use crate::simd::{
     NEG_INF_I16, ScoreOnlySimdRowParams, ScoreOnlySimdRowState, select_max_i32,
     step_score_only_row_uniform_simd,
 };
-use crate::types::{DeltaOp, EntropyBin, QueryPos, Residue, SequenceDelta, State3Di};
+use crate::types::{DeltaOp, EntropyBin, Residue, SequenceDelta, State3Di};
 use core::fmt::Write as _;
 
 /// Result of aligning a Query `Q` against a Centroid `C_k`.
@@ -28,7 +28,7 @@ pub struct CentroidAlignment {
     pub cov_query: u8,
     /// Percentage of the target centroid covered by aligned columns (`(matches + subs) * 100 / centroid_len`).
     pub cov_target: u8,
-    pub query_start: QueryPos,
+    pub query_start: u16,
     /// `Delta(Q -> C_k)` ready for immediate $O(L)$ composition with any member `Delta(C_k -> S_i)`!
     pub query_to_centroid: SequenceDelta,
 }
@@ -67,7 +67,7 @@ impl CentroidAlignment {
     /// across matched or substituted positions.
     #[must_use]
     pub fn alignment_span_1based(&self) -> (u16, u16, u16, u16) {
-        let mut q_pos = self.query_to_centroid.start_pos.0;
+        let mut q_pos = self.query_to_centroid.start_pos;
         let mut c_pos = 0u16;
         let mut first_q: Option<u16> = None;
         let mut last_q: u16 = 0;
@@ -1000,7 +1000,7 @@ pub(super) fn empty_centroid_alignment(
         core_pct_id: 0,
         cov_query: 0,
         cov_target: 0,
-        query_start: QueryPos(0),
+        query_start: 0,
         query_to_centroid: delta,
     }
 }
