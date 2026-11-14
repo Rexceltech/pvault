@@ -1,6 +1,7 @@
 use super::*;
 use crate::nerf::AnchoredTorsionFrame;
 use crate::surface::SURFACE_SHELL_ALPHA;
+use pvault_core::types::CentroidPos;
 
 fn make_helix_ca_trace(n: usize) -> Vec<[f32; 3]> {
     (0..n)
@@ -94,7 +95,7 @@ fn mode5_structural_state_3di_uses_3d_geometry_not_1d_residue_index() {
             helix_mesh
                 .vertices
                 .iter()
-                .find(|v| usize::from(v.centroid_col) == r)
+                .find(|v| usize::from(v.model_atom_idx) == r)
                 .map_or([0.0; 4], |v| v.color_rgba)
         })
         .collect();
@@ -103,12 +104,31 @@ fn mode5_structural_state_3di_uses_3d_geometry_not_1d_residue_index() {
             sheet_mesh
                 .vertices
                 .iter()
-                .find(|v| usize::from(v.centroid_col) == r)
+                .find(|v| usize::from(v.model_atom_idx) == r)
                 .map_or([0.0; 4], |v| v.color_rgba)
         })
         .collect();
 
     assert_ne!(helix_colors, sheet_colors);
+}
+
+fn build_test_stats_10(seq: &[Residue; 10]) -> Vec<WireColumnStat> {
+    (0..seq.len())
+        .map(|i| {
+            let h = if i < 5 { 0.20 } else { 2.15 };
+            WireColumnStat {
+                col_idx: CentroidPos(u16::try_from(i).unwrap_or(0)),
+                dominant_residue: seq[i],
+                occupancy: 0.95,
+                shannon_entropy_bits: h,
+                info_content_bits: 4.321_928 - h,
+                top_residues: [pvault_core::types::LogoResidueCount {
+                    residue: seq[i],
+                    count: 10,
+                }; 4],
+            }
+        })
+        .collect()
 }
 
 #[test]
@@ -129,27 +149,15 @@ fn all_four_representations_match_in_place_recolor_across_all_15_modes() {
     let ss = vec![SecondaryStructure::Helix; n];
     let atoms = synthesize_backbone_from_ca_trace(&seq, &make_helix_ca_trace(n));
     let frame = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("valid frame");
-    let stats: Vec<WireColumnStat> = (0..n)
-        .map(|i| {
-            let h = if i < 5 { 0.20 } else { 2.15 };
-            WireColumnStat {
-                col_idx: CentroidPos(u16::try_from(i).unwrap_or(0)),
-                dominant_residue: seq[i],
-                occupancy: 0.95,
-                shannon_entropy_bits: h,
-                info_content_bits: 4.321_928 - h,
-                top_residues: [pvault_core::types::LogoResidueCount {
-                    residue: seq[i],
-                    count: 10,
-                }; 4],
-            }
-        })
-        .collect();
+    let stats = build_test_stats_10(&seq);
     let plddt: Vec<f32> = (0..n).map(|i| 48.0 + (i as f32) * 5.0).collect();
     let lddt: Vec<f32> = (0..n).map(|i| 0.42 + (i as f32) * 0.05).collect();
     let dms: Vec<f32> = (0..n).map(|i| -3.6 + (i as f32) * 0.35).collect();
-    let focus = [CentroidPos(1), CentroidPos(7)];
-    let violated = [CentroidPos(3)];
+    let focus = [
+        ModelAtomIdx0::new(1).expect("valid"),
+        ModelAtomIdx0::new(7).expect("valid"),
+    ];
+    let violated = [ModelAtomIdx0::new(3).expect("valid")];
     let mut target_ascii: Vec<u8> = seq.iter().map(|r| r.to_ascii_upper()).collect();
     target_ascii[6] = b'-';
     target_ascii[8] = b'F';
@@ -168,8 +176,8 @@ fn all_four_representations_match_in_place_recolor_across_all_15_modes() {
                 .with_dms_scores(&dms)
                 .with_plddt_per_res(&plddt)
                 .with_lddt_per_res(&lddt)
-                .with_focus_cols(&focus)
-                .with_violated_cols(&violated)
+                .with_focus_atoms(&focus)
+                .with_violated_atoms(&violated)
                 .with_target_aligned_ascii(&target_ascii),
         );
         assert!(!base_mesh.vertices.is_empty());
@@ -203,8 +211,8 @@ fn all_four_representations_match_in_place_recolor_across_all_15_modes() {
                     .with_dms_scores(&dms)
                     .with_plddt_per_res(&plddt)
                     .with_lddt_per_res(&lddt)
-                    .with_focus_cols(&focus)
-                    .with_violated_cols(&violated)
+                    .with_focus_atoms(&focus)
+                    .with_violated_atoms(&violated)
                     .with_target_aligned_ascii(&target_ascii);
                 let direct = build_scene_representation_mesh(&spec);
                 recolor_ribbon_mesh_in_place(&mut base_mesh, &spec);
@@ -292,12 +300,12 @@ fn unmapped_flanking_residues_preserve_native_sidechains_and_neutral_target_matc
     let col0_verts_native: Vec<&RibbonVertex> = mesh_native
         .vertices
         .iter()
-        .filter(|v| v.centroid_col == 0)
+        .filter(|v| v.model_atom_idx == 0)
         .collect();
     let col0_verts_target: Vec<&RibbonVertex> = mesh_target
         .vertices
         .iter()
-        .filter(|v| v.centroid_col == 0)
+        .filter(|v| v.model_atom_idx == 0)
         .collect();
     // Native W has 14 heavy atoms (many more sphere vertices than Alanine's 5 heavy atoms)
     assert_eq!(col0_verts_target.len(), col0_verts_native.len());
@@ -317,7 +325,77 @@ fn unmapped_flanking_residues_preserve_native_sidechains_and_neutral_target_matc
         mesh_target
             .vertices
             .iter()
-            .filter(|v| v.centroid_col == 4)
+            .filter(|v| v.model_atom_idx == 4)
             .all(|v| (v.flags & VERTEX_FLAG_TARGET_SUB) != 0)
+    );
+}
+
+#[test]
+fn cartoon_ribbon_splits_across_chain_breaks_and_skips_isolated_singletons() {
+    let n = 14usize;
+    let seq = vec![Residue::A; n];
+    let ss = vec![SecondaryStructure::Helix; n];
+    let mut ca = make_helix_ca_trace(n);
+    // Introduce an 18.0 A missing-density crystal break between residue 5 and residue 6.
+    for pt in &mut ca[6..] {
+        pt[0] += 18.0;
+    }
+    let atoms = synthesize_backbone_from_ca_trace(&seq, &ca);
+    assert!(dist(atoms[5].ca, atoms[6].ca) > 15.0);
+
+    let mesh = build_ribbon_mesh(&RibbonMeshSpec::new(&seq, &atoms, &ss));
+    assert!(!mesh.vertices.is_empty());
+    assert!(!mesh.indices.is_empty());
+    // Both sub-segments (0..=5 and 6..14) must emit ribbon vertices.
+    assert!(mesh.vertices.iter().any(|v| v.model_atom_idx == 5));
+    assert!(mesh.vertices.iter().any(|v| v.model_atom_idx == 6));
+
+    // Zero triangles may bridge segment A (model_atom_idx <= 5) and segment B (model_atom_idx >= 6).
+    for &tri in mesh.indices.as_chunks::<3>().0 {
+        let a = mesh.vertices[tri[0] as usize].model_atom_idx;
+        let b = mesh.vertices[tri[1] as usize].model_atom_idx;
+        let c = mesh.vertices[tri[2] as usize].model_atom_idx;
+        let in_first = usize::from(a <= 5) + usize::from(b <= 5) + usize::from(c <= 5);
+        assert!(
+            in_first == 0 || in_first == 3,
+            "Triangle ({a}, {b}, {c}) bridged across 18 A chain break at 5 -> 6"
+        );
+    }
+    // Zero Cartoon Ca-Ca BondImpostorInstances may span > 5.0 A across (5, 6).
+    for bond in &mesh.bond_impostors {
+        let d = dist(bond.start, bond.end);
+        assert!(
+            d <= 5.0,
+            "Cartoon BondImpostorInstance bridged across chain break with length {d:.2} A"
+        );
+    }
+
+    // Isolated 1-residue fragment at index 6 flanked by two 20 A breaks:
+    let mut ca_singleton = make_helix_ca_trace(n);
+    ca_singleton[6][0] += 20.0;
+    for pt in &mut ca_singleton[7..] {
+        pt[0] += 40.0;
+    }
+    let atoms_singleton = synthesize_backbone_from_ca_trace(&seq, &ca_singleton);
+    let cartoon_singleton = build_ribbon_mesh(&RibbonMeshSpec::new(&seq, &atoms_singleton, &ss));
+    for v in &cartoon_singleton.vertices {
+        assert!(
+            v.position.iter().all(|x| x.is_finite()) && v.normal.iter().all(|x| x.is_finite()),
+            "Singleton fragment must never emit NaN positions or normals"
+        );
+        assert_ne!(
+            v.model_atom_idx, 6,
+            "Isolated 1-residue fragment must not emit degenerate spline rings without focus sticks"
+        );
+    }
+    // Stick representation still renders heavy atoms for the isolated singleton residue 6.
+    let stick_singleton = build_ribbon_mesh(
+        &RibbonMeshSpec::new(&seq, &atoms_singleton, &ss).with_rep_mode(StructureRepMode::Stick),
+    );
+    assert!(
+        stick_singleton
+            .vertices
+            .iter()
+            .any(|v| v.model_atom_idx == 6)
     );
 }

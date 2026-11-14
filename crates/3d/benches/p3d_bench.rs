@@ -25,7 +25,7 @@ use pvault_3d::ribbon::{
 };
 use pvault_3d::sidechain::reconstruct_chain_heavy_atoms;
 use pvault_3d::state3di::extract_3di_sequence;
-use pvault_core::types::{CentroidPos, Residue, SecondaryStructure};
+use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure};
 use std::hint::black_box;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -35,7 +35,7 @@ struct SyntheticChainFixture {
     atoms: Vec<BackboneResidueAtoms>,
     frame: AnchoredTorsionFrame,
     ss: Vec<SecondaryStructure>,
-    violated_cols: Vec<CentroidPos>,
+    violated_atoms: Vec<ModelAtomIdx0>,
     target_ascii: Vec<u8>,
 }
 
@@ -58,10 +58,11 @@ impl SyntheticChainFixture {
             .iter()
             .map(QuantizedResidueTorsion::secondary_structure)
             .collect();
-        let violated_cols = vec![
-            CentroidPos(45),
-            CentroidPos(175.min(u16::try_from(len.saturating_sub(1)).unwrap_or(0))),
-            CentroidPos(248.min(u16::try_from(len.saturating_sub(1)).unwrap_or(0))),
+        let max_idx = u16::try_from(len.saturating_sub(1)).unwrap_or(0);
+        let violated_atoms = vec![
+            ModelAtomIdx0::new(45.min(max_idx)).expect("valid atom idx"),
+            ModelAtomIdx0::new(175.min(max_idx)).expect("valid atom idx"),
+            ModelAtomIdx0::new(248.min(max_idx)).expect("valid atom idx"),
         ];
         let target_ascii: Vec<u8> = seq.iter().map(|r| r.to_ascii_upper()).collect();
         Self {
@@ -69,7 +70,7 @@ impl SyntheticChainFixture {
             atoms,
             frame,
             ss,
-            violated_cols,
+            violated_atoms,
             target_ascii,
         }
     }
@@ -181,10 +182,11 @@ fn bench_p3d(c: &mut Criterion) {
 
     group.bench_function("spatial_contacts_5a_393aa", |b| {
         let fx = fixture_393aa();
+        let target_atom = ModelAtomIdx0::new(175).expect("valid atom idx");
         b.iter(|| {
             let hits = find_spatial_contacts_angstroms(
                 black_box(&fx.atoms),
-                black_box(CentroidPos(175)),
+                black_box(target_atom),
                 black_box(SpatialContactRadius::DEFAULT_5A),
             );
             black_box(hits.len())
@@ -199,7 +201,7 @@ fn bench_p3d(c: &mut Criterion) {
                 black_box(&fx.atoms),
                 black_box(&fx.ss),
                 None,
-                black_box(&fx.violated_cols),
+                black_box(&fx.violated_atoms),
                 Some(black_box(&fx.target_ascii)),
             );
             black_box(mesh.vertices.len())
@@ -213,7 +215,7 @@ fn bench_p3d(c: &mut Criterion) {
             &fx.atoms,
             &fx.ss,
             None,
-            &fx.violated_cols,
+            &fx.violated_atoms,
             Some(&fx.target_ascii),
         );
         b.iter(|| {
@@ -223,7 +225,7 @@ fn bench_p3d(c: &mut Criterion) {
                 fx.seq.len(),
                 black_box(RibbonColorMode::TargetSequenceMatch),
                 None,
-                black_box(&fx.violated_cols),
+                black_box(&fx.violated_atoms),
                 Some(black_box(&fx.target_ascii)),
             );
             black_box(mesh.vertices[0].flags)
@@ -262,7 +264,7 @@ fn bench_p3d(c: &mut Criterion) {
                 .with_spatial_pooling_3d(true)
                 .with_chi_frame(black_box(&fx.frame))
                 .with_color_mode(RibbonColorMode::HydrophobicityKd)
-                .with_violated_cols(black_box(&fx.violated_cols))
+                .with_violated_atoms(black_box(&fx.violated_atoms))
                 .with_target_aligned_ascii(black_box(&fx.target_ascii));
                 let mesh = build_ribbon_mesh(&spec);
                 black_box((mesh.vertices.len(), mesh.opaque_index_count))

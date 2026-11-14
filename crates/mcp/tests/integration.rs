@@ -1557,6 +1557,14 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
         cluster_dms_val["dms_window"]["span_end_1based"].as_u64(),
         Some(12)
     );
+    assert_eq!(
+        cluster_dms_val["dms_window"]["centroid_col_start_1based"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        cluster_dms_val["dms_window"]["centroid_col_end_1based"].as_u64(),
+        Some(12)
+    );
 
     let tagged_construct = format!("MHHHHHHSSGENLYFQG{unanchored_seq}");
     let raw_tagged_dms = server.handle_jsonrpc(JsonRpcRequest {
@@ -1592,6 +1600,14 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
     assert_eq!(
         tagged_dms_val["dms_window"]["span_end_1based"].as_u64(),
         Some(25)
+    );
+    assert_eq!(
+        tagged_dms_val["dms_window"]["centroid_col_start_1based"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        tagged_dms_val["dms_window"]["centroid_col_end_1based"].as_u64(),
+        Some(8)
     );
     Ok(())
 }

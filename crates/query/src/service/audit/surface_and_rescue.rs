@@ -940,6 +940,7 @@ pub(super) fn build_single_sequence_clade_and_hoisted(
         neff: 1.0,
         neff_per_sqrt_len: 1.0,
         foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
+        centroid_residues: residues.to_vec(),
         columns: residues
             .iter()
             .enumerate()

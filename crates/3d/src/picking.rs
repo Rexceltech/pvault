@@ -5,7 +5,7 @@
 //!   computing all residues within a validated `SpatialContactRadius` (e.g. `5.0 Å` active-site pocket).
 
 use crate::nerf::{BackboneResidueAtoms, dist_sq, dot, normalize, sub};
-use pvault_core::types::{CentroidPos, Residue};
+use pvault_core::types::{ModelAtomIdx0, Residue};
 use serde::{Deserialize, Serialize};
 
 /// Validated positive 3D spatial contact radius in Angstroms (`(0.0..=30.0]`).
@@ -39,16 +39,16 @@ impl Default for SpatialContactRadius {
     }
 }
 
-/// 3D Picking & Spatial Contact Neighborhood result.
+/// 3D Picking & Spatial Contact Neighborhood result in `Domain 3` (`ModelAtomIdx0`, `0..atoms.len()`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickedResidueHit {
-    pub centroid_col: CentroidPos,
+    pub model_atom_idx: ModelAtomIdx0,
     pub residue: Residue,
     pub distance_along_ray: f32,
     pub ca_pos: [f32; 3],
-    /// All centroid columns (including `centroid_col`) whose $C_\alpha$ or $C_\beta$ atom lies within
-    /// `contact_radius` Angstroms of the picked residue.
-    pub contact_columns: Vec<CentroidPos>,
+    /// All 0-based `Domain 3` model atom indices (including `model_atom_idx`) whose $C_\alpha$ or
+    /// $C_\beta$ atom lies within `contact_radius` Angstroms of the picked residue.
+    pub contact_atoms: Vec<ModelAtomIdx0>,
 }
 
 /// Intersects a 3D ray `(ray_origin, ray_dir)` against residue $C_\alpha$ and $C_\beta$ bounding spheres
@@ -70,7 +70,7 @@ pub fn pick_residue_ray(
     let dir = normalize(ray_dir);
     let r_sq = sphere_radius.max(0.5) * sphere_radius.max(0.5);
 
-    let mut best_col: Option<usize> = None;
+    let mut best_idx: Option<usize> = None;
     let mut best_t = f32::INFINITY;
 
     for (idx, atom) in atoms.iter().enumerate().take(n) {
@@ -79,21 +79,21 @@ pub fn pick_residue_ray(
                 && t < best_t
             {
                 best_t = t;
-                best_col = Some(idx);
+                best_idx = Some(idx);
             }
         }
     }
 
-    let hit_idx = best_col?;
-    let target_col = CentroidPos(u16::try_from(hit_idx).ok()?);
-    let contact_columns = find_spatial_contacts_angstroms(atoms, target_col, contact_radius);
+    let hit_idx = best_idx?;
+    let target_atom = ModelAtomIdx0::try_from_usize(hit_idx)?;
+    let contact_atoms = find_spatial_contacts_angstroms(atoms, target_atom, contact_radius);
 
     Some(PickedResidueHit {
-        centroid_col: target_col,
+        model_atom_idx: target_atom,
         residue: seq[hit_idx],
         distance_along_ray: best_t,
         ca_pos: atoms[hit_idx].ca,
-        contact_columns,
+        contact_atoms,
     })
 }
 
@@ -145,23 +145,24 @@ impl SpatialContactShell {
     }
 }
 
-/// Returns all centroid columns `[0..atoms.len())` whose $C_\alpha$ or $C_\beta$ atom lies within
-/// `radius` Angstroms of `target_col`'s $C_\alpha$ or $C_\beta$ atom.
+/// Returns all `Domain 3` model atom indices `[0..atoms.len())` whose $C_\alpha$ or $C_\beta$ atom
+/// lies within `radius` Angstroms of `target_atom`'s $C_\alpha$ or $C_\beta$ atom.
 #[must_use]
 pub fn find_spatial_contacts_angstroms(
     atoms: &[BackboneResidueAtoms],
-    target_col: CentroidPos,
+    target_atom: ModelAtomIdx0,
     radius: SpatialContactRadius,
-) -> Vec<CentroidPos> {
-    let idx = target_col.0 as usize;
-    let Some(target) = atoms.get(idx) else {
+) -> Vec<ModelAtomIdx0> {
+    let capped = &atoms[..atoms.len().min(usize::from(u16::MAX))];
+    let idx = target_atom.as_usize();
+    let Some(&target) = capped.get(idx) else {
         return Vec::new();
     };
-    let shell = SpatialContactShell::for_target(target, radius);
+    let shell = SpatialContactShell::for_target(&target, radius);
     let max_d2 = shell.inner_radius_sq;
-    let mut contacts = Vec::new();
+    let mut contacts = Vec::with_capacity(capped.len().min(32));
 
-    for (r, cand) in atoms.iter().enumerate() {
+    for (r, cand) in capped.iter().enumerate() {
         let d2_ca = dist_sq(target.ca, cand.ca);
         let is_contact = match shell.classify_ca_dist_sq(d2_ca) {
             CaDistanceClass::WithinContactRadius => true,
@@ -172,8 +173,8 @@ pub fn find_spatial_contacts_angstroms(
                     || dist_sq(target.cb, cand.ca) <= max_d2
             }
         };
-        if is_contact && let Ok(r_u16) = u16::try_from(r) {
-            contacts.push(CentroidPos(r_u16));
+        if is_contact && let Some(atom_idx) = ModelAtomIdx0::try_from_usize(r) {
+            contacts.push(atom_idx);
         }
     }
 

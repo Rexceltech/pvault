@@ -336,7 +336,7 @@ impl DmsCoordinateFrame {
 pub struct DmsSingleMutantEntry {
     pub rank: u16,
     /// `1-based` cluster centroid column (`1..=M`).
-    pub col: u16,
+    pub centroid_col_1based: u16,
     /// `1-based` construct residue position (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construct_pos_1based: Option<u16>,
@@ -354,14 +354,14 @@ pub struct DmsSingleMutantEntry {
 pub struct DmsDoubleMutantEntry {
     pub rank: u16,
     /// `1-based` cluster centroid column `i` (`1..=M`).
-    pub col_i: u16,
+    pub centroid_col_i_1based: u16,
     /// `1-based` construct position `i` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construct_pos_i_1based: Option<u16>,
     pub wt_i: char,
     pub mut_i: char,
     /// `1-based` cluster centroid column `j` (`1..=M`).
-    pub col_j: u16,
+    pub centroid_col_j_1based: u16,
     /// `1-based` construct position `j` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construct_pos_j_1based: Option<u16>,
@@ -383,9 +383,9 @@ pub struct WindowedDmsReport {
     /// Requested `1-based` inclusive end in `coordinate_frame` (`construct` or `centroid`).
     pub span_end_1based: u16,
     /// Minimum aligned `1-based` centroid column evaluated (`0` when 100% of a construct window falls in an unaligned tag).
-    pub col_start: u16,
+    pub centroid_col_start_1based: u16,
     /// Maximum aligned `1-based` centroid column evaluated (`0` when 100% of a construct window falls in an unaligned tag).
-    pub col_end: u16,
+    pub centroid_col_end_1based: u16,
     /// Exact count of evaluated aligned columns (`<= 64`, `mutable_columns_count + locked_columns_count == window_cols`).
     pub window_cols: u16,
     pub evaluated_single_mutants: u32,
@@ -846,7 +846,7 @@ impl HoistedClusterEpistasisTable {
             b.composite_score
                 .total_cmp(&a.composite_score)
                 .then_with(|| a.construct_pos_1based.cmp(&b.construct_pos_1based))
-                .then_with(|| a.col.cmp(&b.col))
+                .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
                 .then_with(|| a.mut_aa.cmp(&b.mut_aa))
         });
         single_mutants.truncate(effective_k);
@@ -861,8 +861,8 @@ impl HoistedClusterEpistasisTable {
                 .then_with(|| b.epistatic_synergy.total_cmp(&a.epistatic_synergy))
                 .then_with(|| a.construct_pos_i_1based.cmp(&b.construct_pos_i_1based))
                 .then_with(|| a.construct_pos_j_1based.cmp(&b.construct_pos_j_1based))
-                .then_with(|| a.col_i.cmp(&b.col_i))
-                .then_with(|| a.col_j.cmp(&b.col_j))
+                .then_with(|| a.centroid_col_i_1based.cmp(&b.centroid_col_i_1based))
+                .then_with(|| a.centroid_col_j_1based.cmp(&b.centroid_col_j_1based))
                 .then_with(|| a.mut_i.cmp(&b.mut_i))
                 .then_with(|| a.mut_j.cmp(&b.mut_j))
         });
@@ -875,8 +875,8 @@ impl HoistedClusterEpistasisTable {
             coordinate_frame: ctx.coordinate_frame,
             span_start_1based: ctx.span_start_1based,
             span_end_1based: ctx.span_end_1based,
-            col_start: ctx.col_start,
-            col_end: ctx.col_end,
+            centroid_col_start_1based: ctx.col_start,
+            centroid_col_end_1based: ctx.col_end,
             window_cols,
             evaluated_single_mutants,
             evaluated_double_mutants,
@@ -1402,7 +1402,7 @@ impl HoistedClusterEpistasisTable {
                 let mut_char = cand_aa.to_char();
                 singles.push(DmsSingleMutantEntry {
                     rank: 0,
-                    col: col_1idx,
+                    centroid_col_1based: col_1idx,
                     construct_pos_1based: target.construct_pos_1based,
                     wt_aa: ref_char,
                     mut_aa: mut_char,
@@ -1496,11 +1496,11 @@ impl HoistedClusterEpistasisTable {
 
                     doubles.push(DmsDoubleMutantEntry {
                         rank: 0,
-                        col_i: col_a_1idx,
+                        centroid_col_i_1based: col_a_1idx,
                         construct_pos_i_1based: pos_a_construct,
                         wt_i: wt_char_a,
                         mut_i: mut_char_a,
-                        col_j: col_b_1idx,
+                        centroid_col_j_1based: col_b_1idx,
                         construct_pos_j_1based: pos_b_construct,
                         wt_j: wt_char_b,
                         mut_j: mut_char_b,
@@ -2717,25 +2717,25 @@ mod tests {
         assert_eq!(dms_beyond.coordinate_frame, DmsCoordinateFrame::Construct);
         assert_eq!(dms_beyond.span_start_1based, 85);
         assert_eq!(dms_beyond.span_end_1based, 108);
-        assert_eq!(dms_beyond.col_start, 57);
-        assert_eq!(dms_beyond.col_end, 80);
+        assert_eq!(dms_beyond.centroid_col_start_1based, 57);
+        assert_eq!(dms_beyond.centroid_col_end_1based, 80);
         assert_eq!(dms_beyond.window_cols, 24);
         assert!(
             dms_beyond
                 .top_single_mutants
                 .iter()
-                .all(|m| m.construct_pos_1based == Some(m.col + 28))
+                .all(|m| m.construct_pos_1based == Some(m.centroid_col_1based + 28))
         );
 
-        // 3. 100% inside N-tag ([1, 20] inside 28-aa N-tag) -> valid empty report, col_start == 0:
+        // 3. 100% inside N-tag ([1, 20] inside 28-aa N-tag) -> valid empty report, centroid_col_start_1based == 0:
         let dms_tag_only = table
             .scan_windowed_dms(Some(&n_tagged), 1, 20, 8)
             .expect("tag-only window succeeds with 0 aligned columns");
         assert_eq!(dms_tag_only.coordinate_frame, DmsCoordinateFrame::Construct);
         assert_eq!(dms_tag_only.span_start_1based, 1);
         assert_eq!(dms_tag_only.span_end_1based, 20);
-        assert_eq!(dms_tag_only.col_start, 0);
-        assert_eq!(dms_tag_only.col_end, 0);
+        assert_eq!(dms_tag_only.centroid_col_start_1based, 0);
+        assert_eq!(dms_tag_only.centroid_col_end_1based, 0);
         assert_eq!(dms_tag_only.window_cols, 0);
         assert_eq!(dms_tag_only.evaluated_single_mutants, 0);
         assert_eq!(dms_tag_only.locked_columns_hex, "0x0000000000000000");
@@ -2817,8 +2817,8 @@ mod tests {
             .scan_windowed_dms(None, 21, 30, 8)
             .expect("cluster-only DMS");
         assert_eq!(dms_cluster.coordinate_frame, DmsCoordinateFrame::Centroid);
-        assert_eq!(dms_cluster.col_start, 21);
-        assert_eq!(dms_cluster.col_end, 30);
+        assert_eq!(dms_cluster.centroid_col_start_1based, 21);
+        assert_eq!(dms_cluster.centroid_col_end_1based, 30);
         assert!(
             dms_cluster
                 .top_single_mutants

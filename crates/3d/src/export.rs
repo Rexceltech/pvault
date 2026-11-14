@@ -1,10 +1,161 @@
 //! Provenance-Stamped All-Atom `.pdb`, Unified `.cif`/`.pdb` Structure Export, & `ColabFold`
 //! Template `.cif` (`mmCIF`) Exporters (`pvault_3d::export`).
 
-use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
+use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq};
 use crate::sidechain::{PlacedHeavyAtom, reconstruct_residue_heavy_atoms};
 use pvault_core::types::{DatasetProvenance, Residue, dequantize_experimental_bfactor_half};
 use std::fmt::Write as _;
+
+const BASE36_UPPER: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const BASE36_LOWER: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+const HYBRID36_W4_DECIMAL_MAX: i32 = 9_999;
+const HYBRID36_W4_UPPER_SPAN: i32 = 26 * 36 * 36 * 36; // 1,213,056
+const HYBRID36_W4_UPPER_MAX: i32 = 10_000 + HYBRID36_W4_UPPER_SPAN - 1; // 1,223,055
+const HYBRID36_W4_LOWER_MAX: i32 = HYBRID36_W4_UPPER_MAX + HYBRID36_W4_UPPER_SPAN; // 2,436,111
+const HYBRID36_W4_BASE_OFFSET: u32 = 10 * 36 * 36 * 36; // 466,560
+
+const HYBRID36_W5_DECIMAL_MAX: u32 = 99_999;
+const HYBRID36_W5_UPPER_SPAN: u64 = 26 * 36 * 36 * 36 * 36; // 43,670,016
+const HYBRID36_W5_UPPER_MAX: u64 = 100_000 + HYBRID36_W5_UPPER_SPAN - 1; // 43,770,015
+const HYBRID36_W5_LOWER_MAX: u64 = HYBRID36_W5_UPPER_MAX + HYBRID36_W5_UPPER_SPAN; // 87,440,031
+const HYBRID36_W5_BASE_OFFSET: u64 = 10 * 36 * 36 * 36 * 36; // 16,796,160
+
+/// Maximum contiguous peptide $C - N$ bond squared distance (`6.25 Å²` = `2.50 Å`, well above
+/// canonical Engh & Huber `1.329 Å` while catching deleted-gap or missing-density breaks).
+const MAX_CLOSED_PEPTIDE_C_N_DIST_SQ: f32 = 6.25;
+
+/// Encodes a signed PDB residue sequence number (`resSeq`, columns `23..=26`) into exact 4-column
+/// CCI Hybrid-36 ASCII (`-999..=9,999` decimal, `10,000..=1,223,055` `A000..ZZZZ`,
+/// `1,223,056..=2,436,111` `a000..zzzz`, saturating outside `[-999, 2,436,111]`).
+#[inline]
+#[must_use]
+pub fn encode_hybrid36_i32_4(res_seq: i32) -> [u8; 4] {
+    if res_seq <= HYBRID36_W4_DECIMAL_MAX {
+        let clamped = res_seq.max(-999);
+        let mut out = [b' '; 4];
+        let is_neg = clamped < 0;
+        let mut mag = clamped.unsigned_abs();
+        let mut pos = 4usize;
+        loop {
+            pos -= 1;
+            out[pos] = b'0' + u8::try_from(mag % 10).unwrap_or(0);
+            mag /= 10;
+            if mag == 0 {
+                break;
+            }
+        }
+        if is_neg && pos > 0 {
+            out[pos - 1] = b'-';
+        }
+        return out;
+    }
+    if res_seq > HYBRID36_W4_LOWER_MAX {
+        return *b"zzzz";
+    }
+    let (mut val, table) = if res_seq <= HYBRID36_W4_UPPER_MAX {
+        (
+            HYBRID36_W4_BASE_OFFSET + (res_seq - 10_000).cast_unsigned(),
+            BASE36_UPPER,
+        )
+    } else {
+        (
+            HYBRID36_W4_BASE_OFFSET + (res_seq - (HYBRID36_W4_UPPER_MAX + 1)).cast_unsigned(),
+            BASE36_LOWER,
+        )
+    };
+    let mut out = [b'0'; 4];
+    for slot in out.iter_mut().rev() {
+        *slot = table[usize::try_from(val % 36).unwrap_or(0)];
+        val /= 36;
+    }
+    out
+}
+
+/// Encodes an unsigned PDB atom/TER serial (`columns 7..=11`) into exact 5-column CCI Hybrid-36
+/// ASCII (`0..=99,999` decimal, `100,000..=43,770,015` `A0000..ZZZZZ`,
+/// `43,770,016..=87,440,031` `a0000..zzzzz`, saturating `> 87,440,031` to `"zzzzz"`).
+#[inline]
+#[must_use]
+pub fn encode_hybrid36_u32_5(serial: u32) -> [u8; 5] {
+    if serial <= HYBRID36_W5_DECIMAL_MAX {
+        let mut out = [b' '; 5];
+        let mut mag = serial;
+        let mut pos = 5usize;
+        loop {
+            pos -= 1;
+            out[pos] = b'0' + u8::try_from(mag % 10).unwrap_or(0);
+            mag /= 10;
+            if mag == 0 {
+                break;
+            }
+        }
+        return out;
+    }
+    let serial_u64 = u64::from(serial);
+    if serial_u64 > HYBRID36_W5_LOWER_MAX {
+        return *b"zzzzz";
+    }
+    let (mut val, table) = if serial_u64 <= HYBRID36_W5_UPPER_MAX {
+        (
+            HYBRID36_W5_BASE_OFFSET + (serial_u64 - 100_000),
+            BASE36_UPPER,
+        )
+    } else {
+        (
+            HYBRID36_W5_BASE_OFFSET + (serial_u64 - (HYBRID36_W5_UPPER_MAX + 1)),
+            BASE36_LOWER,
+        )
+    };
+    let mut out = [b'0'; 5];
+    for slot in out.iter_mut().rev() {
+        *slot = table[usize::try_from(val % 36).unwrap_or(0)];
+        val /= 36;
+    }
+    out
+}
+
+/// Decodes a 4- or 5-column decimal or CCI Hybrid-36 field (`resSeq` or `serial`) into `i32`.
+#[inline]
+#[must_use]
+pub fn decode_hybrid36_i32(raw: &[u8]) -> Option<i32> {
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() || trimmed.len() > 5 {
+        return None;
+    }
+    let first = trimmed[0];
+    if first.is_ascii_digit() || first == b'-' || first == b'+' {
+        let s = core::str::from_utf8(trimmed).ok()?;
+        return s.parse::<i32>().ok();
+    }
+    let is_upper = first.is_ascii_uppercase();
+    let is_lower = first.is_ascii_lowercase();
+    if !is_upper && !is_lower {
+        return None;
+    }
+
+    let mut val: i64 = 0;
+    for &b in trimmed {
+        let digit = if b.is_ascii_digit() {
+            i64::from(b - b'0')
+        } else if is_upper && b.is_ascii_uppercase() {
+            i64::from(b - b'A' + 10)
+        } else if is_lower && b.is_ascii_lowercase() {
+            i64::from(b - b'a' + 10)
+        } else {
+            return None;
+        };
+        val = val * 36 + digit;
+    }
+
+    let width = u32::try_from(trimmed.len()).ok()?;
+    let dec_ceil = 10_i64.pow(width);
+    let pow36 = 36_i64.pow(width - 1);
+    let base_offset = 10 * pow36;
+    let case_offset = if is_lower { 26 * pow36 } else { 0 };
+    let decoded = dec_ceil + case_offset + (val - base_offset);
+    i32::try_from(decoded).ok()
+}
 
 /// Modality-pure per-residue temperature-factor / confidence track for `.pdb` and `.cif` exports
 /// (`RM-120`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
@@ -251,7 +402,9 @@ pub fn format_pdb_with_provenance(spec: &PdbExportSpec<'_>) -> anyhow::Result<St
         }
     }
 
-    let _ = writeln!(out, "TER   {:>5}", serial.min(99_999));
+    let ter_serial_bytes = encode_hybrid36_u32_5(serial);
+    let ter_serial = core::str::from_utf8(&ter_serial_bytes).unwrap_or("99999");
+    let _ = writeln!(out, "TER   {ter_serial}");
     let _ = writeln!(out, "END");
     Ok(out)
 }
@@ -291,14 +444,16 @@ fn write_pdb_atom_record(
     b_val: f32,
     atom: &PlacedHeavyAtom,
 ) {
-    let s = (*serial).min(99_999);
-    let r = res_seq.clamp(-999, 9999);
+    let s_bytes = encode_hybrid36_u32_5(*serial);
+    let r_bytes = encode_hybrid36_i32_4(res_seq);
+    let s_str = core::str::from_utf8(&s_bytes).unwrap_or("99999");
+    let r_str = core::str::from_utf8(&r_bytes).unwrap_or("9999");
     let elem = atom.element.symbol();
     let atom_lbl = atom.pdb_label;
     let xyz = atom.pos;
     let _ = writeln!(
         buf,
-        "ATOM  {s:>5} {atom_lbl:<4} {res_name:>3} {chain_char}{r:>4}    {:>8.3}{:>8.3}{:>8.3}  1.00{:>6.2}          {elem:>2}",
+        "ATOM  {s_str} {atom_lbl:<4} {res_name:>3} {chain_char}{r_str}    {:>8.3}{:>8.3}{:>8.3}  1.00{:>6.2}          {elem:>2}",
         xyz[0], xyz[1], xyz[2], b_val
     );
     *serial = serial.saturating_add(1);
@@ -437,7 +592,23 @@ struct PreparedExportResidue {
     auth_seq_id: i32,
     comp_id: &'static str,
     b_factor: f32,
+    backbone_n: [f32; 3],
+    backbone_c: [f32; 3],
     atoms: Vec<PlacedHeavyAtom>,
+}
+
+struct PreparedExportPayload {
+    poly_mon_ids: Vec<&'static str>,
+    records: Vec<PreparedExportResidue>,
+    breaks: Vec<UnclosedBackboneBreak>,
+}
+
+struct UnclosedBackboneBreak {
+    prev_auth_seq_id: i32,
+    prev_comp_id: &'static str,
+    next_auth_seq_id: i32,
+    next_comp_id: &'static str,
+    c_n_dist_ang: f32,
 }
 
 /// Generates a standards-compliant `.cif` (`mmCIF`) or 80-column `.pdb` document plus a bounded
@@ -466,10 +637,11 @@ pub fn format_structure_export(spec: &StructureExportSpec<'_>) -> StructureExpor
         (raw_end, raw_start)
     };
 
-    let records = collect_export_residues(spec, start_1based, end_1based, total_residues);
+    let prepared = collect_export_residues(spec, start_1based, end_1based, total_residues);
+    let emitted_residue_count = prepared.records.len();
     let (lines, emitted_atom_count) = match spec.format {
-        ExportFormat::Mmcif => format_mmcif_export_lines(spec, &records, start_1based, end_1based),
-        ExportFormat::Pdb => format_pdb_export_lines(spec, &records, start_1based, end_1based),
+        ExportFormat::Mmcif => format_mmcif_export_lines(spec, &prepared, start_1based, end_1based),
+        ExportFormat::Pdb => format_pdb_export_lines(spec, &prepared, start_1based, end_1based),
     };
 
     let max_preview_lines = 40usize;
@@ -484,8 +656,7 @@ pub fn format_structure_export(spec: &StructureExportSpec<'_>) -> StructureExpor
         let omitted = lines.len() - max_preview_lines;
         let _ = write!(
             preview_text,
-            "\n# ... ({omitted} additional lines omitted in live preview; {emitted_atom_count} total atoms across {} residues)",
-            records.len()
+            "\n# ... ({omitted} additional lines omitted in live preview; {emitted_atom_count} total atoms across {emitted_residue_count} residues)",
         );
     }
 
@@ -498,11 +669,54 @@ pub fn format_structure_export(spec: &StructureExportSpec<'_>) -> StructureExpor
     StructureExportOutput {
         content,
         preview_text,
-        emitted_residue_count: records.len(),
+        emitted_residue_count,
         emitted_atom_count,
         start_1based,
         end_1based,
         total_residues,
+    }
+}
+
+struct ExportPolymerTable {
+    poly_mon_ids: Vec<&'static str>,
+    per_idx0_active: Vec<Option<(usize, Residue)>>,
+}
+
+fn build_export_polymer_table(
+    spec: &StructureExportSpec<'_>,
+    total_residues: usize,
+) -> ExportPolymerTable {
+    let threaded_target = (spec.sequence_mode == ExportSequenceMode::ThreadedConstruct)
+        .then_some(spec.target_aligned_ascii)
+        .flatten()
+        .filter(|s| !s.is_empty());
+
+    let mut poly_mon_ids = Vec::with_capacity(total_residues);
+    let mut per_idx0_active = Vec::with_capacity(total_residues);
+    if let Some(target) = threaded_target {
+        for idx0 in 0..total_residues {
+            let Some(&t_byte) = target.get(idx0) else {
+                // Skip trailing template overhang (`idx0 >= target.len()`) cleanly.
+                per_idx0_active.push(None);
+                continue;
+            };
+            if matches!(t_byte, b'-' | b'.' | b' ') {
+                per_idx0_active.push(None);
+                continue;
+            }
+            let res = Residue::from_ascii(t_byte).unwrap_or(Residue::X);
+            poly_mon_ids.push(residue_to_three_letter(res));
+            per_idx0_active.push(Some((poly_mon_ids.len(), res)));
+        }
+    } else {
+        for (idx0, &res) in spec.native_residues.iter().take(total_residues).enumerate() {
+            poly_mon_ids.push(residue_to_three_letter(res));
+            per_idx0_active.push(Some((idx0 + 1, res)));
+        }
+    }
+    ExportPolymerTable {
+        poly_mon_ids,
+        per_idx0_active,
     }
 }
 
@@ -511,31 +725,27 @@ fn collect_export_residues(
     start_1based: usize,
     end_1based: usize,
     total_residues: usize,
-) -> Vec<PreparedExportResidue> {
+) -> PreparedExportPayload {
     let base_auth_seq = i32::from(spec.domain_start_1based.max(1));
     let valid_chi = spec
         .chi_frame
         .filter(|f| f.torsions.len() >= total_residues);
-    let threaded_target = (spec.sequence_mode == ExportSequenceMode::ThreadedConstruct)
-        .then_some(spec.target_aligned_ascii)
-        .flatten()
-        .filter(|s| !s.is_empty());
+    let poly_table = build_export_polymer_table(spec, total_residues);
 
     let mut records = Vec::with_capacity(end_1based - start_1based + 1);
     let mut chi_buf = [0.0_f32; 4];
 
-    for idx0 in (start_1based - 1)..end_1based {
+    for (idx0, active_slot) in poly_table
+        .per_idx0_active
+        .iter()
+        .enumerate()
+        .take(end_1based)
+        .skip(start_1based - 1)
+    {
+        let Some((label_seq_id, active_res)) = *active_slot else {
+            continue;
+        };
         let native_res = spec.native_residues[idx0];
-        let mut active_res = native_res;
-        if let Some(target) = threaded_target
-            && let Some(&t_byte) = target.get(idx0)
-        {
-            if matches!(t_byte, b'-' | b'.' | b' ') {
-                continue;
-            }
-            active_res = Residue::from_ascii(t_byte).unwrap_or(Residue::X);
-        }
-
         let b_factor = resolve_export_bfactor(spec, idx0);
         let col_u16 = u16::try_from(idx0).unwrap_or(u16::MAX);
         let chis_opt = if active_res == native_res {
@@ -555,12 +765,8 @@ fn collect_export_residues(
             None
         };
 
-        let reconstructed = reconstruct_residue_heavy_atoms(
-            active_res,
-            col_u16,
-            &spec.backbone_atoms[idx0],
-            chis_opt,
-        );
+        let bb = &spec.backbone_atoms[idx0];
+        let reconstructed = reconstruct_residue_heavy_atoms(active_res, col_u16, bb, chis_opt);
         let full_slice = reconstructed.atom_slice();
         let scoped_atoms: Vec<PlacedHeavyAtom> = match spec.atom_scope {
             ExportAtomScope::CaTrace => full_slice.get(1..2).unwrap_or(&[]).to_vec(),
@@ -578,15 +784,35 @@ fn collect_export_residues(
         )]
         let auth_seq_id = base_auth_seq + (idx0 as i32);
         records.push(PreparedExportResidue {
-            label_seq_id: records.len() + 1,
+            label_seq_id,
             auth_seq_id,
             comp_id: residue_to_three_letter(active_res),
             b_factor,
+            backbone_n: bb.n,
+            backbone_c: bb.c,
             atoms: scoped_atoms,
         });
     }
 
-    records
+    let breaks = records
+        .windows(2)
+        .filter_map(|pair| {
+            let d2 = dist_sq(pair[0].backbone_c, pair[1].backbone_n);
+            (d2 > MAX_CLOSED_PEPTIDE_C_N_DIST_SQ).then(|| UnclosedBackboneBreak {
+                prev_auth_seq_id: pair[0].auth_seq_id,
+                prev_comp_id: pair[0].comp_id,
+                next_auth_seq_id: pair[1].auth_seq_id,
+                next_comp_id: pair[1].comp_id,
+                c_n_dist_ang: d2.sqrt(),
+            })
+        })
+        .collect();
+
+    PreparedExportPayload {
+        poly_mon_ids: poly_table.poly_mon_ids,
+        records,
+        breaks,
+    }
 }
 
 fn resolve_export_bfactor(spec: &StructureExportSpec<'_>, idx0: usize) -> f32 {
@@ -635,10 +861,11 @@ fn sanitize_chain_code(raw: &str, max_chars: usize) -> String {
 
 fn format_mmcif_export_lines(
     spec: &StructureExportSpec<'_>,
-    records: &[PreparedExportResidue],
+    prepared: &PreparedExportPayload,
     start_1based: usize,
     end_1based: usize,
 ) -> (Vec<String>, usize) {
+    let records = &prepared.records;
     let raw_acc = if spec.accession.trim().is_empty() {
         "PVAULT_3D"
     } else {
@@ -656,7 +883,7 @@ fn format_mmcif_export_lines(
         120,
     );
 
-    let mut lines = Vec::with_capacity(48 + records.len() * 12);
+    let mut lines = Vec::with_capacity(48 + prepared.poly_mon_ids.len() + records.len() * 12);
     lines.push(format!("data_{entry_id}"));
     lines.push("#".to_owned());
     lines.push(format!("_entry.id {entry_id}"));
@@ -681,6 +908,30 @@ fn format_mmcif_export_lines(
             sanitize_structure_header_text(lbl, 80)
         ));
     }
+    if !prepared.breaks.is_empty() {
+        let mut summary = String::with_capacity(prepared.breaks.len() * 20);
+        for (i, brk) in prepared.breaks.iter().take(8).enumerate() {
+            if i > 0 {
+                summary.push_str(", ");
+            }
+            let _ = write!(
+                summary,
+                "{}{}->{}{}:{:.2}A",
+                brk.prev_comp_id,
+                brk.prev_auth_seq_id,
+                brk.next_comp_id,
+                brk.next_auth_seq_id,
+                brk.c_n_dist_ang
+            );
+        }
+        if prepared.breaks.len() > 8 {
+            let _ = write!(summary, " (+{} more)", prepared.breaks.len() - 8);
+        }
+        lines.push(format!(
+            "_pvault_construct.unclosed_backbone_breaks '{}'",
+            sanitize_structure_header_text(&summary, 160)
+        ));
+    }
 
     if spec.include_provenance {
         append_mmcif_provenance_lines(&mut lines, spec.provenance, spec.coordinate_source);
@@ -692,8 +943,8 @@ fn format_mmcif_export_lines(
     lines.push("_entity_poly_seq.num".to_owned());
     lines.push("_entity_poly_seq.mon_id".to_owned());
     lines.push("_entity_poly_seq.hetero".to_owned());
-    for rec in records {
-        lines.push(format!("1 {} {} n", rec.label_seq_id, rec.comp_id));
+    for (num0, &mon_id) in prepared.poly_mon_ids.iter().enumerate() {
+        lines.push(format!("1 {} {mon_id} n", num0 + 1));
     }
 
     let atom_count = append_mmcif_atom_and_qa_loops(&mut lines, records, &chain_id);
@@ -847,10 +1098,11 @@ fn append_mmcif_provenance_lines(
 
 fn format_pdb_export_lines(
     spec: &StructureExportSpec<'_>,
-    records: &[PreparedExportResidue],
+    prepared: &PreparedExportPayload,
     start_1based: usize,
     end_1based: usize,
 ) -> (Vec<String>, usize) {
+    let records = &prepared.records;
     let raw_acc = if spec.accession.trim().is_empty() {
         "PVAULT_3D"
     } else {
@@ -871,7 +1123,7 @@ fn format_pdb_export_lines(
         68,
     );
 
-    let mut lines = Vec::with_capacity(24 + records.len() * 10);
+    let mut lines = Vec::with_capacity(28 + records.len() * 10);
     lines.push(format!(
         "HEADER    PVAULT 3D STRUCTURE EXPORT              {id_code}"
     ));
@@ -884,6 +1136,22 @@ fn format_pdb_export_lines(
         spec.b_factor_mode.pdb_tag(),
         spec.sequence_mode.pdb_tag()
     ));
+    if !prepared.breaks.is_empty() {
+        lines.push(format!(
+            "REMARK 300 UNCLOSED_BACKBONE_BREAKS: {}",
+            prepared.breaks.len()
+        ));
+        for brk in prepared.breaks.iter().take(16) {
+            lines.push(format!(
+                "REMARK 465 UNCLOSED PEPTIDE BREAK {chain_char} {:>3} {} -> {:>3} {} (C-N={:.2} A)",
+                brk.prev_comp_id,
+                brk.prev_auth_seq_id,
+                brk.next_comp_id,
+                brk.next_auth_seq_id,
+                brk.c_n_dist_ang
+            ));
+        }
+    }
 
     if spec.include_provenance {
         append_pdb_provenance_lines(&mut lines, spec.provenance, spec.coordinate_source);
@@ -910,7 +1178,9 @@ fn format_pdb_export_lines(
         }
     }
 
-    lines.push(format!("TER   {:>5}", serial.min(99_999)));
+    let ter_serial_bytes = encode_hybrid36_u32_5(serial);
+    let ter_serial = core::str::from_utf8(&ter_serial_bytes).unwrap_or("99999");
+    lines.push(format!("TER   {ter_serial}"));
     lines.push("END".to_owned());
     (lines, (serial as usize).saturating_sub(1))
 }
@@ -1244,6 +1514,7 @@ mod tests {
     use super::{
         ExportAtomScope, ExportBFactorMode, ExportFormat, ExportProvenanceInfo, ExportSequenceMode,
         ExportTempFactorTrack, MmcifChainSliceSpec, PdbExportSpec, StructureExportSpec,
+        decode_hybrid36_i32, encode_hybrid36_i32_4, encode_hybrid36_u32_5,
         format_multichain_mmcif_template, format_pdb_with_provenance, format_structure_export,
     };
     use crate::nerf::{AnchoredTorsionFrame, ChiMask, QuantizedAngle, synthesize_ideal_backbone};
@@ -1579,5 +1850,257 @@ mod tests {
             active_ranges: &[],
         };
         assert!(format_multichain_mmcif_template("1abc", &[empty_seq_spec]).is_err());
+    }
+
+    #[test]
+    fn hybrid36_pdb_numbering_bijection_and_reingest_roundtrip() {
+        let w4_vectors: &[(i32, &[u8; 4])] = &[
+            (-999, b"-999"),
+            (0, b"   0"),
+            (9_999, b"9999"),
+            (10_000, b"A000"),
+            (10_010, b"A00A"),
+            (65_535, b"B6UN"),
+            (1_223_055, b"ZZZZ"),
+            (1_223_056, b"a000"),
+            (2_436_111, b"zzzz"),
+        ];
+        for &(num, expected) in w4_vectors {
+            let enc = encode_hybrid36_i32_4(num);
+            assert_eq!(&enc, expected, "width-4 Hybrid-36 mismatch for {num}");
+            assert_eq!(
+                decode_hybrid36_i32(&enc),
+                Some(num),
+                "width-4 Hybrid-36 decode roundtrip failed for {num}"
+            );
+        }
+        assert_eq!(&encode_hybrid36_i32_4(-1_500), b"-999");
+        assert_eq!(&encode_hybrid36_i32_4(2_500_000), b"zzzz");
+
+        let w5_vectors: &[(u32, &[u8; 5])] = &[
+            (1, b"    1"),
+            (99_999, b"99999"),
+            (100_000, b"A0000"),
+            (43_770_015, b"ZZZZZ"),
+            (43_770_016, b"a0000"),
+            (87_440_031, b"zzzzz"),
+        ];
+        for &(num, expected) in w5_vectors {
+            let enc = encode_hybrid36_u32_5(num);
+            assert_eq!(&enc, expected, "width-5 Hybrid-36 mismatch for {num}");
+            assert_eq!(
+                decode_hybrid36_i32(&enc),
+                i32::try_from(num).ok(),
+                "width-5 Hybrid-36 decode roundtrip failed for {num}"
+            );
+        }
+        assert_eq!(&encode_hybrid36_u32_5(87_440_032), b"zzzzz");
+
+        // Verify PDB export at resSeq >= 10,000 preserves <= 80-col lines and re-ingests losslessly
+        let seq = [Residue::M, Residue::K, Residue::V, Residue::L];
+        let frame = sample_frame(&seq);
+        let pdb = format_pdb_with_provenance(&PdbExportSpec {
+            accession: "TITIN_SEG",
+            description: "Titin high residue span",
+            residues: &seq,
+            frame: &frame,
+            span_start_1based: 10_005,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            provenance: None,
+        })
+        .expect("format Hybrid-36 PDB");
+        for line in pdb.lines() {
+            assert!(
+                line.len() <= 80,
+                "PDB line exceeded 80 columns ({}): {line}",
+                line.len()
+            );
+        }
+        assert!(pdb.contains("A005"), "expected Hybrid-36 resSeq A005");
+        assert!(pdb.contains("A008"), "expected Hybrid-36 resSeq A008");
+
+        let reparsed = parse_pdb_bytes(pdb.as_bytes(), Some("titin.pdb")).expect("reparse PDB");
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].models[0].residues.len(), 4);
+    }
+
+    #[test]
+    fn threaded_construct_overhang_sliced_polymer_parity_and_break_annotations() {
+        let seq = [Residue::G, Residue::V, Residue::F, Residue::K];
+        let frame = sample_frame(&seq);
+        let atoms = frame.reconstruct_full(&seq).expect("backbone");
+        let lddt = [0.95_f32, 0.88, 0.72, 0.91];
+
+        // (a) Shorter target_aligned_ascii ("WV" on 4-aa template) skips trailing overhang (F, K)
+        let overhang_cif = format_structure_export(&StructureExportSpec {
+            format: ExportFormat::Mmcif,
+            atom_scope: ExportAtomScope::HeavyBackbone,
+            b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+            sequence_mode: ExportSequenceMode::ThreadedConstruct,
+            start_1based: 1,
+            end_1based: 4,
+            include_provenance: false,
+            accession: "OVH_TEST",
+            title: "Overhang skip",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 1,
+            native_residues: &seq,
+            backbone_atoms: &atoms,
+            chi_frame: None,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: None,
+            global_lddt: None,
+            target_aligned_ascii: Some(b"WV"),
+            target_label: Some("ShortTarget"),
+            provenance: None,
+        });
+        assert_eq!(overhang_cif.emitted_residue_count, 2);
+        assert!(overhang_cif.content.contains("1 1 TRP n\n1 2 VAL n\n"));
+        assert!(!overhang_cif.content.contains("PHE"));
+        assert!(!overhang_cif.content.contains("LYS"));
+
+        // (b) Sliced Native export (2..=4) retains full 4-aa _entity_poly_seq and label_seq_id = 2, 3, 4
+        let sliced_native_cif = format_structure_export(&StructureExportSpec {
+            format: ExportFormat::Mmcif,
+            atom_scope: ExportAtomScope::CaTrace,
+            b_factor_mode: ExportBFactorMode::Lddt,
+            sequence_mode: ExportSequenceMode::Native,
+            start_1based: 2,
+            end_1based: 4,
+            include_provenance: true,
+            accession: "NAT_SLICE",
+            title: "Native sliced export",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 21,
+            native_residues: &seq,
+            backbone_atoms: &atoms,
+            chi_frame: None,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: Some(&lddt),
+            global_lddt: Some(0.865),
+            target_aligned_ascii: None,
+            target_label: None,
+            provenance: None,
+        });
+        assert_eq!(sliced_native_cif.emitted_residue_count, 3);
+        assert!(
+            sliced_native_cif
+                .content
+                .contains("1 1 GLY n\n1 2 VAL n\n1 3 PHE n\n1 4 LYS n\n")
+        );
+        assert!(
+            sliced_native_cif
+                .content
+                .contains("ATOM 1 C CA . VAL A 1 2 ?")
+        );
+        assert!(
+            sliced_native_cif
+                .content
+                .contains("ATOM 3 C CA . LYS A 1 4 ?")
+        );
+        assert!(sliced_native_cif.content.contains("1 1 A 2 VAL 1 88.00\n"));
+        assert!(sliced_native_cif.content.contains("3 1 A 4 LYS 1 91.00\n"));
+    }
+
+    #[test]
+    fn threaded_construct_sliced_polymer_parity_and_break_annotations() {
+        let seq = [Residue::G, Residue::V, Residue::F, Residue::K];
+        let frame = sample_frame(&seq);
+        let atoms = frame.reconstruct_full(&seq).expect("backbone");
+        let lddt = [0.95_f32, 0.88, 0.72, 0.91];
+
+        // Sliced ThreadedConstruct (2..=4 on "WV-K") retains full 3-aa construct _entity_poly_seq
+        // (1 TRP, 2 VAL, 3 LYS), emits label_seq_id = 2 (VAL) and 3 (LYS), and annotates the
+        // unclosed spatial gap across deleted PHE(idx0=2)!
+        let sliced_threaded_cif = format_structure_export(&StructureExportSpec {
+            format: ExportFormat::Mmcif,
+            atom_scope: ExportAtomScope::CaTrace,
+            b_factor_mode: ExportBFactorMode::Lddt,
+            sequence_mode: ExportSequenceMode::ThreadedConstruct,
+            start_1based: 2,
+            end_1based: 4,
+            include_provenance: true,
+            accession: "THR_SLICE",
+            title: "Threaded sliced export",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 10,
+            native_residues: &seq,
+            backbone_atoms: &atoms,
+            chi_frame: None,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: Some(&lddt),
+            global_lddt: Some(0.865),
+            target_aligned_ascii: Some(b"WV-K"),
+            target_label: Some("Construct_Gap"),
+            provenance: None,
+        });
+        assert_eq!(sliced_threaded_cif.emitted_residue_count, 2);
+        assert!(
+            sliced_threaded_cif
+                .content
+                .contains("1 1 TRP n\n1 2 VAL n\n1 3 LYS n\n")
+        );
+        assert!(
+            sliced_threaded_cif
+                .content
+                .contains("ATOM 1 C CA . VAL A 1 2 ?")
+        );
+        assert!(
+            sliced_threaded_cif
+                .content
+                .contains("ATOM 2 C CA . LYS A 1 3 ?")
+        );
+        assert!(
+            sliced_threaded_cif
+                .content
+                .contains("1 1 A 2 VAL 1 88.00\n")
+        );
+        assert!(
+            sliced_threaded_cif
+                .content
+                .contains("2 1 A 3 LYS 1 91.00\n")
+        );
+        assert!(
+            sliced_threaded_cif
+                .content
+                .contains("_pvault_construct.unclosed_backbone_breaks 'VAL11->LYS13:")
+        );
+
+        let sliced_threaded_pdb = format_structure_export(&StructureExportSpec {
+            format: ExportFormat::Pdb,
+            atom_scope: ExportAtomScope::CaTrace,
+            b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+            sequence_mode: ExportSequenceMode::ThreadedConstruct,
+            start_1based: 2,
+            end_1based: 4,
+            include_provenance: true,
+            accession: "THR_SLICE",
+            title: "Threaded sliced PDB",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 10,
+            native_residues: &seq,
+            backbone_atoms: &atoms,
+            chi_frame: None,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: None,
+            global_lddt: None,
+            target_aligned_ascii: Some(b"WV-K"),
+            target_label: Some("Construct_Gap"),
+            provenance: None,
+        });
+        assert!(sliced_threaded_pdb.content.contains("REMARK 465"));
+        assert!(
+            sliced_threaded_pdb
+                .content
+                .contains("REMARK 300 UNCLOSED_BACKBONE_BREAKS: 1")
+        );
     }
 }

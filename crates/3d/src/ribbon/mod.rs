@@ -22,6 +22,7 @@ use self::coloring::{
     ResolvedResidueStyle, RibbonStyleContext, build_active_residue_vec, has_surface_flag,
     resolve_styled_vertex_rgba,
 };
+pub use self::primitives::MAX_CONTIGUOUS_CA_BOND_SQ_ANG;
 use self::primitives::{
     append_catmull_rom_cartoon_ribbon, append_licorice_sticks_for_chain,
     append_vdw_spheres_for_chain, build_impostor_buffers, build_surface_with_inner_trace,
@@ -35,7 +36,7 @@ use crate::nerf::{
 };
 use crate::sidechain::{VertexHeteroatomTag, reconstruct_chain_heavy_atoms_with_native};
 use crate::wire::WireColumnStat;
-use pvault_core::types::{CentroidPos, Residue, SecondaryStructure, State3Di};
+use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure, State3Di};
 use serde::{Deserialize, Serialize};
 
 /// 44-byte interleaved GPU vertex shared across `Cartoon`, `Stick`, `Sphere`, and `Surface`
@@ -48,7 +49,8 @@ pub struct RibbonVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub color_rgba: [f32; 4],
-    pub centroid_col: u16,
+    /// 0-based `Domain 3` model residue/atom index (`0..atoms.len()`).
+    pub model_atom_idx: u16,
     /// Ambient Occlusion byte (`0` = unoccluded `1.0`; `1..=255` = `[0.35, 1.0]`).
     pub ao_byte: u8,
     /// Packed low-nibble dynamic flags (`0x01` violated, `0x02` gap, `0x04` surface, `0x08` sub)
@@ -234,8 +236,8 @@ pub struct RibbonMeshSpec<'a> {
     pub col_stats: Option<&'a [WireColumnStat]>,
     pub mapped_col_mask: Option<&'a [bool]>,
     pub dms_scores: Option<&'a [f32]>,
-    pub violated_cols: &'a [CentroidPos],
-    pub focus_cols: &'a [CentroidPos],
+    pub violated_atoms: &'a [ModelAtomIdx0],
+    pub focus_atoms: &'a [ModelAtomIdx0],
     pub target_aligned_ascii: Option<&'a [u8]>,
     pub plddt_per_res: Option<&'a [f32]>,
     pub b_factor_per_res: Option<&'a [f32]>,
@@ -267,8 +269,8 @@ impl<'a> RibbonMeshSpec<'a> {
             col_stats: None,
             mapped_col_mask: None,
             dms_scores: None,
-            violated_cols: &[],
-            focus_cols: &[],
+            violated_atoms: &[],
+            focus_atoms: &[],
             target_aligned_ascii: None,
             plddt_per_res: None,
             b_factor_per_res: None,
@@ -337,15 +339,15 @@ impl<'a> RibbonMeshSpec<'a> {
 
     #[inline]
     #[must_use]
-    pub const fn with_violated_cols(mut self, violated_cols: &'a [CentroidPos]) -> Self {
-        self.violated_cols = violated_cols;
+    pub const fn with_violated_atoms(mut self, violated_atoms: &'a [ModelAtomIdx0]) -> Self {
+        self.violated_atoms = violated_atoms;
         self
     }
 
     #[inline]
     #[must_use]
-    pub const fn with_focus_cols(mut self, focus_cols: &'a [CentroidPos]) -> Self {
-        self.focus_cols = focus_cols;
+    pub const fn with_focus_atoms(mut self, focus_atoms: &'a [ModelAtomIdx0]) -> Self {
+        self.focus_atoms = focus_atoms;
         self.extrude_cartoon_focus_sticks = true;
         self
     }
@@ -661,9 +663,9 @@ pub fn build_cartoon_ribbon_mesh(
     atoms: &[BackboneResidueAtoms],
     ss_per_res: &[SecondaryStructure],
     col_stats: Option<&[WireColumnStat]>,
-    violated_cols: &[CentroidPos],
+    violated_atoms: &[ModelAtomIdx0],
 ) -> RibbonMesh {
-    build_cartoon_ribbon_mesh_with_target(seq, atoms, ss_per_res, col_stats, violated_cols, None)
+    build_cartoon_ribbon_mesh_with_target(seq, atoms, ss_per_res, col_stats, violated_atoms, None)
 }
 
 /// Builds a complete 3D `RibbonMesh` with optional target alignment projection (`target_aligned_ascii`).
@@ -673,15 +675,15 @@ pub fn build_cartoon_ribbon_mesh_with_target(
     atoms: &[BackboneResidueAtoms],
     ss_per_res: &[SecondaryStructure],
     col_stats: Option<&[WireColumnStat]>,
-    violated_cols: &[CentroidPos],
+    violated_atoms: &[ModelAtomIdx0],
     target_aligned_ascii: Option<&[u8]>,
 ) -> RibbonMesh {
     let mut spec = RibbonMeshSpec::new(seq, atoms, ss_per_res);
     if let Some(stats) = col_stats {
         spec = spec.with_col_stats(stats);
     }
-    if !violated_cols.is_empty() {
-        spec = spec.with_violated_cols(violated_cols);
+    if !violated_atoms.is_empty() {
+        spec = spec.with_violated_atoms(violated_atoms);
     }
     if let Some(target) = target_aligned_ascii {
         spec = spec.with_target_aligned_ascii(target);
@@ -722,12 +724,12 @@ fn build_cartoon_rep_mesh(
     );
 
     if spec.extrude_cartoon_focus_sticks
-        && (!spec.focus_cols.is_empty() || !spec.violated_cols.is_empty())
+        && (!spec.focus_atoms.is_empty() || !spec.violated_atoms.is_empty())
     {
         let mut focus_mask = vec![false; n];
         let mut any_focus = false;
-        for &CentroidPos(c) in spec.focus_cols.iter().chain(spec.violated_cols.iter()) {
-            let idx = usize::from(c);
+        for &atom_idx in spec.focus_atoms.iter().chain(spec.violated_atoms.iter()) {
+            let idx = atom_idx.as_usize();
             if idx < n {
                 focus_mask[idx] = true;
                 any_focus = true;
@@ -905,14 +907,14 @@ pub fn recolor_ribbon_mesh_in_place(mesh: &mut RibbonMesh, spec: &RibbonMeshSpec
     let style_ctx = RibbonStyleContext::from_spec(spec, &active_seq, ss_slice, &precomputed_3d);
     let is_sap_mode = spec.color_mode == RibbonColorMode::SurfaceAggregationPropensity;
 
-    // Cache key: (centroid_col, static_bits, sap_ao_key) -> (final_flags, final_rgba)
+    // Cache key: (model_atom_idx, static_bits, sap_ao_key) -> (final_flags, final_rgba)
     let mut cached: Option<(u16, u8, u8, u8, [f32; 4])> = None;
 
     for v in &mut mesh.vertices {
         let static_bits = v.flags & VERTEX_STATIC_FLAGS_MASK;
         let sap_ao_key = if is_sap_mode { v.ao_byte } else { 0 };
-        if let Some((c_col, c_stat, c_ao, c_flags, c_rgba)) = cached
-            && c_col == v.centroid_col
+        if let Some((c_atom, c_stat, c_ao, c_flags, c_rgba)) = cached
+            && c_atom == v.model_atom_idx
             && c_stat == static_bits
             && c_ao == sap_ao_key
         {
@@ -921,11 +923,8 @@ pub fn recolor_ribbon_mesh_in_place(mesh: &mut RibbonMesh, spec: &RibbonMeshSpec
             continue;
         }
 
-        let r = usize::from(v.centroid_col);
-        let is_violated = style_ctx
-            .violated_cols
-            .binary_search(&CentroidPos(v.centroid_col))
-            .is_ok();
+        let r = usize::from(v.model_atom_idx);
+        let is_violated = style_ctx.is_atom_violated(v.model_atom_idx);
         let target_class = style_ctx.classify_target_at(r);
         let dyn_flags = encode_dynamic_vertex_flags(is_violated, target_class);
         let final_flags = dyn_flags | static_bits;
@@ -943,7 +942,7 @@ pub fn recolor_ribbon_mesh_in_place(mesh: &mut RibbonMesh, spec: &RibbonMeshSpec
         v.flags = final_flags;
         v.color_rgba = final_rgba;
         cached = Some((
-            v.centroid_col,
+            v.model_atom_idx,
             static_bits,
             sap_ao_key,
             final_flags,
@@ -959,7 +958,7 @@ pub fn recolor_ribbon_mesh_with_target_in_place(
     seq_len: usize,
     mode: RibbonColorMode,
     col_stats: Option<&[WireColumnStat]>,
-    violated_cols: &[CentroidPos],
+    violated_atoms: &[ModelAtomIdx0],
     target_aligned_ascii: Option<&[u8]>,
 ) {
     let needs_atoms = mode.requires_3d_context() || mode == RibbonColorMode::SecondaryStructure;
@@ -972,8 +971,8 @@ pub fn recolor_ribbon_mesh_with_target_in_place(
     if let Some(stats) = col_stats {
         spec = spec.with_col_stats(stats);
     }
-    if !violated_cols.is_empty() {
-        spec = spec.with_violated_cols(violated_cols);
+    if !violated_atoms.is_empty() {
+        spec = spec.with_violated_atoms(violated_atoms);
     }
     if let Some(target) = target_aligned_ascii {
         spec = spec.with_target_aligned_ascii(target);

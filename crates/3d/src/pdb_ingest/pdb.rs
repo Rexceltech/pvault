@@ -176,7 +176,9 @@ fn push_pdb_atom_line(
     } else {
         chain_ch
     }];
-    let res_seq: i32 = parse_i32_fast_bytes(&bytes[22..26]).unwrap_or(0);
+    let res_seq: i32 = parse_i32_fast_bytes(&bytes[22..26])
+        .or_else(|| crate::export::decode_hybrid36_i32(&bytes[22..26]))
+        .unwrap_or(0);
     let ins_code = bytes.get(26).copied().unwrap_or(b' ');
 
     let (Some(x), Some(y), Some(z)) = (

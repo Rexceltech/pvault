@@ -633,6 +633,7 @@ fn wave3_exact_vault_member_reports_anchored_substitution_while_suppressing_term
         neff: 8.0,
         neff_per_sqrt_len: 1.2,
         foldability_tier: FoldabilityTier::ModerateConfidence,
+        centroid_residues: centroid.clone(),
         columns,
     };
     let eval = evaluate_construct_domain_violations(&ConstructViolationEvalSpec {

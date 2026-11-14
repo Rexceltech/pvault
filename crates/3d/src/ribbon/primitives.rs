@@ -20,6 +20,10 @@ use core::f32::consts::PI;
 use pvault_core::types::{Residue, SecondaryStructure};
 
 pub(super) const RING_SIDES: usize = 6;
+/// Maximum squared $C_\alpha - C_\alpha$ distance (`25.0 Å²` = `5.0 Å`) treated as a contiguous
+/// covalent peptide link in Cartoon ribbon splines and $C_\alpha$ cylinder impostors
+/// (`INV-RIBBON-CHAIN-BREAK-SPLIT-1`).
+pub const MAX_CONTIGUOUS_CA_BOND_SQ_ANG: f32 = 25.0;
 const HEX_COS_SIN: [(f32, f32); RING_SIDES] = [
     (1.0, 0.0),
     (0.5, 0.866_025_4),
@@ -116,7 +120,7 @@ impl RibbonCrossSectionBasis {
                         position: pos,
                         normal: norm,
                         color_rgba: style.ribbon_color_rgba,
-                        centroid_col: style.centroid_col,
+                        model_atom_idx: style.model_atom_idx,
                         ao_byte: 0,
                         flags: style.dynamic_flags,
                     });
@@ -139,7 +143,7 @@ impl RibbonCrossSectionBasis {
                         position: pos,
                         normal: norm,
                         color_rgba: style.ribbon_color_rgba,
-                        centroid_col: style.centroid_col,
+                        model_atom_idx: style.model_atom_idx,
                         ao_byte: 0,
                         flags: style.dynamic_flags,
                     });
@@ -190,8 +194,32 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-fn compute_smooth_peptide_normals(atoms: &[BackboneResidueAtoms]) -> Vec<[f32; 3]> {
-    let mut normals = Vec::with_capacity(atoms.len());
+#[derive(Copy, Clone, Debug)]
+struct CartoonCrossSections {
+    helix: RibbonRingCrossSection,
+    sheet: RibbonRingCrossSection,
+    coil: RibbonRingCrossSection,
+    gap: RibbonRingCrossSection,
+}
+
+impl CartoonCrossSections {
+    #[inline]
+    fn canonical() -> Self {
+        Self {
+            helix: RibbonRingCrossSection::from_dimensions(1.22, 0.30),
+            sheet: RibbonRingCrossSection::from_dimensions(1.42, 0.32),
+            coil: RibbonRingCrossSection::from_dimensions(0.36, 0.36),
+            gap: RibbonRingCrossSection::from_dimensions(0.20, 0.20),
+        }
+    }
+}
+
+fn compute_smooth_peptide_normals_into(
+    atoms: &[BackboneResidueAtoms],
+    normals: &mut Vec<[f32; 3]>,
+) {
+    normals.clear();
+    normals.reserve(atoms.len());
     let mut prev = [0.0f32, 1.0, 0.0];
     for a in atoms {
         let v1 = sub(a.c, a.ca);
@@ -203,13 +231,86 @@ fn compute_smooth_peptide_normals(atoms: &[BackboneResidueAtoms]) -> Vec<[f32; 3
         prev = n;
         normals.push(n);
     }
-    normals
 }
 
 #[expect(
     clippy::cast_precision_loss,
     reason = "Small subdivision step index s <= 4 is exact in f32"
 )]
+fn append_contiguous_cartoon_segment(
+    seg_atoms: &[BackboneResidueAtoms],
+    seg_styles: &[ResolvedResidueStyle],
+    cross_sections: &CartoonCrossSections,
+    normals_buf: &mut Vec<[f32; 3]>,
+    vertices: &mut Vec<RibbonVertex>,
+    indices: &mut Vec<u32>,
+) {
+    let seg_n = seg_styles.len().min(seg_atoms.len());
+    if seg_n < 2 {
+        return;
+    }
+    let subdivs = 4usize;
+    let seg_start_vert = vertices.len();
+    compute_smooth_peptide_normals_into(&seg_atoms[..seg_n], normals_buf);
+
+    for r in 0..(seg_n - 1) {
+        let p0 = seg_atoms[r.saturating_sub(1)].ca;
+        let p1 = seg_atoms[r].ca;
+        let p2 = seg_atoms[r + 1].ca;
+        let p3 = seg_atoms[(r + 2).min(seg_n - 1)].ca;
+
+        let style_r = seg_styles[r];
+        let style_next = seg_styles[r + 1];
+        let ss = style_r.secondary_structure;
+        let next_ss = style_next.secondary_structure;
+        let is_sheet_arrow =
+            ss == SecondaryStructure::Sheet && next_ss != SecondaryStructure::Sheet;
+        let base_cs = match ss {
+            SecondaryStructure::Helix => cross_sections.helix,
+            SecondaryStructure::Sheet => cross_sections.sheet,
+            SecondaryStructure::Turn | SecondaryStructure::Loop => cross_sections.coil,
+        };
+
+        let tangent = normalize(sub(p2, p1));
+        let steps = if r + 2 == seg_n { subdivs + 1 } else { subdivs };
+        for s in 0..steps {
+            let t = (s as f32) / (subdivs as f32);
+            let style = if t < 0.5 { style_r } else { style_next };
+            let cs = if style.is_target_gap {
+                cross_sections.gap
+            } else if is_sheet_arrow {
+                let arrow_hw = (base_cs.half_width * 1.55) * (1.0 - t * 0.78);
+                RibbonRingCrossSection::from_dimensions(arrow_hw, base_cs.half_thickness)
+            } else {
+                base_cs
+            };
+
+            let center = catmull_rom_point(p0, p1, p2, p3, t);
+            let n_interp = normalize(lerp3(normals_buf[r], normals_buf[r + 1], t));
+            RibbonCrossSectionBasis::from_tangent_and_normal(tangent, n_interp)
+                .emit_ring_vertices(center, &cs, &style, vertices);
+        }
+    }
+
+    let ring_count = (vertices.len() - seg_start_vert) / RING_SIDES;
+    let sides_u32 = 6u32;
+    for i in 0..ring_count.saturating_sub(1) {
+        let base = u32::try_from(seg_start_vert + i * RING_SIDES).unwrap_or(0);
+        let next = u32::try_from(seg_start_vert + (i + 1) * RING_SIDES).unwrap_or(0);
+        for k in 0..sides_u32 {
+            let k_next = (k + 1) % sides_u32;
+            indices.extend_from_slice(&[
+                base + k,
+                next + k,
+                next + k_next,
+                base + k,
+                next + k_next,
+                base + k_next,
+            ]);
+        }
+    }
+}
+
 pub(super) fn append_catmull_rom_cartoon_ribbon(
     atoms: &[BackboneResidueAtoms],
     residue_styles: &[ResolvedResidueStyle],
@@ -222,71 +323,30 @@ pub(super) fn append_catmull_rom_cartoon_ribbon(
     }
     let subdivs = 4usize;
     let total_samples = (n - 1) * subdivs + 1;
-    let start_vert = vertices.len();
     vertices.reserve(total_samples * RING_SIDES);
     indices.reserve(total_samples.saturating_sub(1) * RING_SIDES * 6);
 
-    let normals = compute_smooth_peptide_normals(&atoms[..n]);
-    let helix_cs = RibbonRingCrossSection::from_dimensions(1.22, 0.30);
-    let sheet_cs = RibbonRingCrossSection::from_dimensions(1.42, 0.32);
-    let coil_cs = RibbonRingCrossSection::from_dimensions(0.36, 0.36);
-    let gap_cs = RibbonRingCrossSection::from_dimensions(0.20, 0.20);
-
-    for r in 0..(n - 1) {
-        let p0 = atoms[r.saturating_sub(1)].ca;
-        let p1 = atoms[r].ca;
-        let p2 = atoms[r + 1].ca;
-        let p3 = atoms[(r + 2).min(n - 1)].ca;
-
-        let style_r = residue_styles[r];
-        let style_next = residue_styles[r + 1];
-        let ss = style_r.secondary_structure;
-        let next_ss = style_next.secondary_structure;
-        let is_sheet_arrow =
-            ss == SecondaryStructure::Sheet && next_ss != SecondaryStructure::Sheet;
-        let base_cs = match ss {
-            SecondaryStructure::Helix => helix_cs,
-            SecondaryStructure::Sheet => sheet_cs,
-            SecondaryStructure::Turn | SecondaryStructure::Loop => coil_cs,
-        };
-
-        let tangent = normalize(sub(p2, p1));
-        let steps = if r + 2 == n { subdivs + 1 } else { subdivs };
-        for s in 0..steps {
-            let t = (s as f32) / (subdivs as f32);
-            let style = if t < 0.5 { style_r } else { style_next };
-            let cs = if style.is_target_gap {
-                gap_cs
-            } else if is_sheet_arrow {
-                let arrow_hw = (base_cs.half_width * 1.55) * (1.0 - t * 0.78);
-                RibbonRingCrossSection::from_dimensions(arrow_hw, base_cs.half_thickness)
-            } else {
-                base_cs
-            };
-
-            let center = catmull_rom_point(p0, p1, p2, p3, t);
-            let n_interp = normalize(lerp3(normals[r], normals[r + 1], t));
-            RibbonCrossSectionBasis::from_tangent_and_normal(tangent, n_interp)
-                .emit_ring_vertices(center, &cs, &style, vertices);
+    let cross_sections = CartoonCrossSections::canonical();
+    let mut normals_buf = Vec::with_capacity(n);
+    let mut seg_start = 0usize;
+    while seg_start < n {
+        let mut seg_end = seg_start + 1;
+        while seg_end < n
+            && dist_sq(atoms[seg_end - 1].ca, atoms[seg_end].ca) <= MAX_CONTIGUOUS_CA_BOND_SQ_ANG
+        {
+            seg_end += 1;
         }
-    }
-
-    let ring_count = (vertices.len() - start_vert) / RING_SIDES;
-    let sides_u32 = 6u32;
-    for i in 0..ring_count.saturating_sub(1) {
-        let base = u32::try_from(start_vert + i * RING_SIDES).unwrap_or(0);
-        let next = u32::try_from(start_vert + (i + 1) * RING_SIDES).unwrap_or(0);
-        for k in 0..sides_u32 {
-            let k_next = (k + 1) % sides_u32;
-            indices.extend_from_slice(&[
-                base + k,
-                next + k,
-                next + k_next,
-                base + k,
-                next + k_next,
-                base + k_next,
-            ]);
+        if seg_end - seg_start >= 2 {
+            append_contiguous_cartoon_segment(
+                &atoms[seg_start..seg_end],
+                &residue_styles[seg_start..seg_end],
+                &cross_sections,
+                &mut normals_buf,
+                vertices,
+                indices,
+            );
         }
+        seg_start = seg_end;
     }
 }
 
@@ -324,7 +384,7 @@ pub(super) fn append_low_poly_sphere(
                 ],
                 normal: [nx, ny, nz],
                 color_rgba: spec.rgba,
-                centroid_col: spec.col_idx,
+                model_atom_idx: spec.col_idx,
                 ao_byte: spec.ao_byte,
                 flags: spec.flags,
             });
@@ -393,7 +453,7 @@ pub(super) fn append_split_cylinder(
                 ],
                 normal: [nx, ny, nz],
                 color_rgba: ep.rgba,
-                centroid_col: ep.col_idx,
+                model_atom_idx: ep.col_idx,
                 ao_byte: ep.ao_byte,
                 flags: ep.flags,
             });
@@ -445,10 +505,7 @@ fn resolve_atom_endpoint(
     ctx: &RibbonStyleContext<'_>,
 ) -> (CylinderEndpoint, TargetColumnClass) {
     let r = usize::from(atom.col_idx);
-    let is_violated = ctx
-        .violated_cols
-        .binary_search(&pvault_core::types::CentroidPos(atom.col_idx))
-        .is_ok();
+    let is_violated = ctx.is_atom_violated(atom.col_idx);
     let target_class = ctx.classify_target_at(r);
     let dyn_flags = encode_dynamic_vertex_flags(is_violated, target_class);
     let flags = dyn_flags | atom.hetero_tag.to_flags_nibble();
@@ -561,10 +618,7 @@ pub(super) fn append_vdw_spheres_for_chain(
         if is_gap && atom.cif_name != "CA" {
             continue;
         }
-        let is_violated = ctx
-            .violated_cols
-            .binary_search(&pvault_core::types::CentroidPos(atom.col_idx))
-            .is_ok();
+        let is_violated = ctx.is_atom_violated(atom.col_idx);
         let dyn_flags = encode_dynamic_vertex_flags(is_violated, target_class);
         let hetero = if is_gap {
             VertexHeteroatomTag::NoneOrCarbon
@@ -621,10 +675,7 @@ pub(super) fn build_surface_with_inner_trace(
             .get(r)
             .copied()
             .unwrap_or(255);
-        let is_violated = ctx
-            .violated_cols
-            .binary_search(&pvault_core::types::CentroidPos(col_u16))
-            .is_ok();
+        let is_violated = ctx.is_atom_violated(col_u16);
         let target_class = ctx.classify_target_at(r);
         let dyn_flags = encode_dynamic_vertex_flags(is_violated, target_class);
         let trace_rgba = resolve_styled_vertex_rgba(
@@ -733,7 +784,7 @@ pub(super) fn build_impostor_buffers(
                 color_rgba: base_color,
             });
         }
-        if r + 1 < n {
+        if r + 1 < n && dist_sq(atoms[r].ca, atoms[r + 1].ca) <= MAX_CONTIGUOUS_CA_BOND_SQ_ANG {
             bond_impostors.push(BondImpostorInstance {
                 start: atoms[r].ca,
                 radius: 0.28,

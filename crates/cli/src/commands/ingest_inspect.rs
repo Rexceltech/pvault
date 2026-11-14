@@ -1389,14 +1389,14 @@ fn append_dms_window_text(out: &mut String, top_k: usize, dms: &serde_json::Valu
     let frame = dms["coordinate_frame"].as_str().unwrap_or("centroid");
     let span_start = dms["span_start_1based"]
         .as_u64()
-        .or_else(|| dms["col_start"].as_u64())
+        .or_else(|| dms["centroid_col_start_1based"].as_u64())
         .unwrap_or(0);
     let span_end = dms["span_end_1based"]
         .as_u64()
-        .or_else(|| dms["col_end"].as_u64())
+        .or_else(|| dms["centroid_col_end_1based"].as_u64())
         .unwrap_or(0);
-    let col_start = dms["col_start"].as_u64().unwrap_or(0);
-    let col_end = dms["col_end"].as_u64().unwrap_or(0);
+    let col_start = dms["centroid_col_start_1based"].as_u64().unwrap_or(0);
+    let col_end = dms["centroid_col_end_1based"].as_u64().unwrap_or(0);
     let cols_suffix = if frame == "construct" && col_start > 0 {
         format!(", cols={col_start}..={col_end}")
     } else {

@@ -606,6 +606,7 @@ fn build_synthetic_clade_profile(
         neff,
         neff_per_sqrt_len: neff / (centroid.len() as f32).sqrt(),
         foldability_tier: FoldabilityTier::from_neff(neff),
+        centroid_residues: centroid.to_vec(),
         columns,
     }
 }

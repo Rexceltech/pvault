@@ -16,7 +16,9 @@ use pvault_3d::ribbon::{
     recolor_ribbon_mesh_with_target_in_place,
 };
 use pvault_3d::state3di::extract_3di_sequence;
-use pvault_core::types::{CentroidPos, P3dChainId, Residue, SecondaryStructure, SeqHash64, SeqId};
+use pvault_core::types::{
+    ModelAtomIdx0, P3dChainId, Residue, SecondaryStructure, SeqHash64, SeqId,
+};
 use pvault_query::service::{ResidueContactQuery, StoredEnsemble3D};
 use pvault_storage::p3d::{ChainLookupQuery, CrossTableJoinKey, P3dChainSelector};
 use std::hint::black_box;
@@ -29,7 +31,7 @@ struct P53Fixture {
     ensemble: StoredEnsemble3D,
     atoms: Vec<BackboneResidueAtoms>,
     ss: Vec<SecondaryStructure>,
-    violated: Vec<CentroidPos>,
+    violated: Vec<ModelAtomIdx0>,
     target_ascii: Vec<u8>,
     dbd_residues: Vec<Residue>,
     dbd_hash: SeqHash64,
@@ -61,7 +63,11 @@ fn p53_fixture() -> &'static P53Fixture {
             .iter()
             .map(QuantizedResidueTorsion::secondary_structure)
             .collect();
-        let violated = vec![CentroidPos(45), CentroidPos(175), CentroidPos(248)];
+        let violated = vec![
+            ModelAtomIdx0::new(45).expect("valid atom idx"),
+            ModelAtomIdx0::new(175).expect("valid atom idx"),
+            ModelAtomIdx0::new(248).expect("valid atom idx"),
+        ];
         let target_ascii: Vec<u8> = residues.iter().map(|r| r.to_ascii_upper()).collect();
         let dbd_residues = residues[94..288].to_vec();
         let dbd_hash = SeqHash64::compute(&dbd_residues);
@@ -212,10 +218,11 @@ fn bench_p3d_swissprot(c: &mut Criterion) {
 
     c.bench_function("p3d_swissprot_spatial_contacts_5a_393aa", |b| {
         let fx = p53_fixture();
+        let target_atom = ModelAtomIdx0::new(175).expect("valid atom idx");
         b.iter(|| {
             let hits = find_spatial_contacts_angstroms(
                 black_box(&fx.atoms),
-                black_box(CentroidPos(175)),
+                black_box(target_atom),
                 black_box(SpatialContactRadius::DEFAULT_5A),
             );
             black_box(hits.len())

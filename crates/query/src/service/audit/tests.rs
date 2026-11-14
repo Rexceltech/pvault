@@ -1047,6 +1047,7 @@ fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
         neff: 15.0,
         neff_per_sqrt_len: 1.5,
         foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
+        centroid_residues: dag1.clone(),
         columns: dag1
             .iter()
             .enumerate()
@@ -1508,6 +1509,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         neff: 18.0,
         neff_per_sqrt_len: 3.0,
         foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+        centroid_residues: seq.clone(),
         columns,
     };
     let aligned_cols: Vec<Option<CentroidPos>> = (0..seq.len())
@@ -2227,6 +2229,7 @@ fn build_test_clade_cys_profile(cys_seq: &[Residue]) -> crate::reader::CladeCons
         neff: 16.0,
         neff_per_sqrt_len: 2.5,
         foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+        centroid_residues: cys_seq.to_vec(),
         columns,
     }
 }
@@ -2828,8 +2831,8 @@ fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
     );
     assert_eq!(dms_cluster.span_start_1based, 1);
     assert_eq!(dms_cluster.span_end_1based, 8);
-    assert_eq!(dms_cluster.col_start, 1);
-    assert_eq!(dms_cluster.col_end, 8);
+    assert_eq!(dms_cluster.centroid_col_start_1based, 1);
+    assert_eq!(dms_cluster.centroid_col_end_1based, 8);
     assert!(
         dms_cluster
             .top_single_mutants
@@ -2853,15 +2856,15 @@ fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
     );
     assert_eq!(dms_tagged.span_start_1based, 1);
     assert_eq!(dms_tagged.span_end_1based, 24);
-    assert_eq!(dms_tagged.col_start, 1);
-    assert_eq!(dms_tagged.col_end, 7);
+    assert_eq!(dms_tagged.centroid_col_start_1based, 1);
+    assert_eq!(dms_tagged.centroid_col_end_1based, 7);
     assert_eq!(dms_tagged.window_cols, 7);
     for m in &dms_tagged.top_single_mutants {
         let cpos = m
             .construct_pos_1based
             .expect("construct-native mutant must carry construct_pos_1based");
         assert!((18..=24).contains(&cpos), "got construct_pos_1based={cpos}");
-        assert_eq!(cpos - 17, m.col);
+        assert_eq!(cpos - 17, m.centroid_col_1based);
     }
 }
 

@@ -51,7 +51,7 @@ use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
 use crate::ribbon::{RibbonMesh, build_cartoon_ribbon_mesh};
 use crate::wire::WireColumnStat;
-use pvault_core::types::{CentroidPos, Residue, SecondaryStructure};
+use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure};
 
 /// Computes the 3D Euclidean $C_\alpha - C_\alpha$ distance (in Angstroms) between residue `r1`
 /// and residue `r2` using **local anchored segment reconstruction** without decoding
@@ -78,14 +78,14 @@ pub fn synthesize_hinged_variant(
 
 /// Evaluates a complete 3D molecular scene at conformational morph parameter `alpha` (`0.0..=1.0`),
 /// returning both the reconstructed `BackboneResidueAtoms` and the `RibbonMesh` colored by `col_stats`
-/// and `violated_cols`.
+/// and `violated_atoms`.
 pub fn evaluate_morphed_scene(
     seq: &[Residue],
     frame_0: &AnchoredTorsionFrame,
     frame_1: &AnchoredTorsionFrame,
     alpha: InterpolationAlpha,
     col_stats: Option<&[WireColumnStat]>,
-    violated_cols: &[CentroidPos],
+    violated_atoms: &[ModelAtomIdx0],
 ) -> anyhow::Result<(Vec<BackboneResidueAtoms>, RibbonMesh)> {
     let (morphed_frame, atoms) = morph_torsion_frames_to_cartesian(seq, frame_0, frame_1, alpha)?;
     let ss_per_res: Vec<SecondaryStructure> = morphed_frame
@@ -93,6 +93,6 @@ pub fn evaluate_morphed_scene(
         .iter()
         .map(crate::nerf::QuantizedResidueTorsion::secondary_structure)
         .collect();
-    let mesh = build_cartoon_ribbon_mesh(seq, &atoms, &ss_per_res, col_stats, violated_cols);
+    let mesh = build_cartoon_ribbon_mesh(seq, &atoms, &ss_per_res, col_stats, violated_atoms);
     Ok((atoms, mesh))
 }

@@ -17,7 +17,7 @@ use crate::wire::WireColumnStat;
 use pvault_core::biophysics::{
     KYTE_DOOLITTLE_HYDROPATHY, hydropathy_window_19_at, residue_charge_ph74,
 };
-use pvault_core::types::{CentroidPos, Residue, SecondaryStructure, State3Di};
+use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure, State3Di};
 
 /// Neutral unannotated slate-gray RGBA (`#94a3b8`) emitted when 3D coordinate quality or
 /// aligned MSA profile data is absent.
@@ -141,7 +141,7 @@ pub(super) struct RibbonStyleContext<'a> {
     pub(super) col_stats: Option<&'a [WireColumnStat]>,
     pub(super) mapped_col_mask: Option<&'a [bool]>,
     pub(super) dms_scores: Option<&'a [f32]>,
-    pub(super) violated_cols: &'a [CentroidPos],
+    pub(super) violated_atoms: &'a [ModelAtomIdx0],
     pub(super) valid_target: Option<&'a [u8]>,
     pub(super) states_3di: Option<&'a [State3Di]>,
     pub(super) spatial_report: Option<&'a WorkbenchSpatialProfileReport>,
@@ -175,7 +175,7 @@ impl<'a> RibbonStyleContext<'a> {
             col_stats: spec.col_stats,
             mapped_col_mask: spec.mapped_col_mask,
             dms_scores: spec.dms_scores,
-            violated_cols: spec.violated_cols,
+            violated_atoms: spec.violated_atoms,
             valid_target: spec
                 .target_aligned_ascii
                 .filter(|t| t.len() == spec.seq.len()),
@@ -185,6 +185,12 @@ impl<'a> RibbonStyleContext<'a> {
             b_factor_per_res: spec.b_factor_per_res,
             lddt_per_res: spec.lddt_per_res,
         }
+    }
+
+    #[inline]
+    pub(super) fn is_atom_violated(&self, atom_idx_u16: u16) -> bool {
+        ModelAtomIdx0::new(atom_idx_u16)
+            .is_some_and(|idx| self.violated_atoms.binary_search(&idx).is_ok())
     }
 
     #[inline]
@@ -217,10 +223,10 @@ impl<'a> RibbonStyleContext<'a> {
     }
 }
 
-/// Pre-resolved piecewise-constant visual attributes for a single residue column (`ao_byte == 0`).
+/// Pre-resolved piecewise-constant visual attributes for a single residue (`ao_byte == 0`).
 #[derive(Copy, Clone, Debug)]
 pub(super) struct ResolvedResidueStyle {
-    pub(super) centroid_col: u16,
+    pub(super) model_atom_idx: u16,
     pub(super) secondary_structure: SecondaryStructure,
     pub(super) is_violated: bool,
     pub(super) is_target_gap: bool,
@@ -236,11 +242,8 @@ impl ResolvedResidueStyle {
             .get(r)
             .copied()
             .unwrap_or(SecondaryStructure::Loop);
-        let centroid_col = u16::try_from(r).unwrap_or(u16::MAX);
-        let is_violated = ctx
-            .violated_cols
-            .binary_search(&CentroidPos(centroid_col))
-            .is_ok();
+        let model_atom_idx = u16::try_from(r).unwrap_or(u16::MAX);
+        let is_violated = ctx.is_atom_violated(model_atom_idx);
         let target_class = ctx.classify_target_at(r);
         let is_target_gap = target_class == TargetColumnClass::Gap;
         let dynamic_flags = encode_dynamic_vertex_flags(is_violated, target_class);
@@ -254,7 +257,7 @@ impl ResolvedResidueStyle {
             ctx,
         );
         Self {
-            centroid_col,
+            model_atom_idx,
             secondary_structure: ss,
             is_violated,
             is_target_gap,
@@ -676,7 +679,7 @@ pub fn resolve_residue_color_with_target(
         col_stats,
         mapped_col_mask: None,
         dms_scores: None,
-        violated_cols: &[],
+        violated_atoms: &[],
         valid_target: None,
         states_3di: None,
         spatial_report: None,

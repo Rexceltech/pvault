@@ -422,7 +422,7 @@ fn interpolate_canonical_edge_vertex(
         position: pos,
         normal,
         color_rgba: [rgb[0], rgb[1], rgb[2], SURFACE_SHELL_ALPHA],
-        centroid_col: atom.col_idx,
+        model_atom_idx: atom.col_idx,
         ao_byte: atom.ao_byte,
         flags: style.dynamic_flags | VERTEX_FLAG_SURFACE,
     }

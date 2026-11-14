@@ -293,6 +293,8 @@ pub struct CladeConservationProfile {
     pub neff: f32,
     pub neff_per_sqrt_len: f32,
     pub foldability_tier: FoldabilityTier,
+    /// Unfiltered `M`-column cluster centroid reference sequence (`Domain 4`), invariant across facet filters.
+    pub centroid_residues: Vec<Residue>,
     pub columns: Vec<ColumnConservationStats>,
 }
 
@@ -336,6 +338,7 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
                 neff: 0.0,
                 neff_per_sqrt_len: 0.0,
                 foldability_tier: FoldabilityTier::InsufficientShallow,
+                centroid_residues: profile.residues,
                 columns: Vec::new(),
             });
         }
@@ -396,6 +399,7 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             neff,
             neff_per_sqrt_len,
             foldability_tier,
+            centroid_residues: profile.residues,
             columns,
         })
     }
@@ -559,6 +563,12 @@ mod tests {
 
         assert_eq!(prof_tight.matched_seq_count, 20);
         assert_eq!(prof_div.matched_seq_count, 20);
+        assert_eq!(prof_tight.centroid_residues.len(), 20);
+        let empty_bm = RoaringBitmap::new();
+        let prof_empty = reader.compute_filtered_column_profile(cid0, Some(&empty_bm))?;
+        assert_eq!(prof_empty.matched_seq_count, 0);
+        assert!(prof_empty.columns.is_empty());
+        assert_eq!(prof_empty.centroid_residues, prof_tight.centroid_residues);
         assert!(
             prof_tight.neff < prof_div.neff,
             "Tight paralog Neff ({}) must be strictly less than diverged Neff ({})",

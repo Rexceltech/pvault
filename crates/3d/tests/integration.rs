@@ -30,8 +30,8 @@ use pvault_3d::{
 };
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::types::{
-    CentroidPos, ClusterId, ColumnWindow, ConstructDefect, LogoResidueCount, MemberPos, Percentage,
-    QueryPos, Residue, RowWindow, SeqId, State3Di, TaxId,
+    CentroidPos, ClusterId, ColumnWindow, ConstructDefect, LogoResidueCount, MemberPos,
+    ModelAtomIdx0, Percentage, QueryPos, Residue, RowWindow, SeqId, State3Di, TaxId,
 };
 use std::f32::consts::PI;
 
@@ -270,7 +270,7 @@ fn test_3d_ribbon_picking_and_torsion_morph_bond_invariance() {
         SpatialContactRadius::DEFAULT_5A,
     )
     .unwrap();
-    assert!(hit.contact_columns.contains(&CentroidPos(15)));
+    assert!(hit.contact_atoms.contains(&ModelAtomIdx0::new(15).unwrap()));
 
     let (_, morphed_atoms) = morph_torsion_frames_to_cartesian(
         &seq,
@@ -434,10 +434,10 @@ fn test_dihedral_3di_picking_and_ribbon_equivalence() {
     let radius = SpatialContactRadius::new(6.5).unwrap();
     let max_d2 = radius.get() * radius.get();
     for t_idx in 0..len {
-        let target_col = CentroidPos(u16::try_from(t_idx).unwrap());
-        let fast_contacts = find_spatial_contacts_angstroms(&atoms, target_col, radius);
+        let target_atom = ModelAtomIdx0::try_from_usize(t_idx).unwrap();
+        let fast_contacts = find_spatial_contacts_angstroms(&atoms, target_atom, radius);
         let target = &atoms[t_idx];
-        let brute_contacts: Vec<CentroidPos> = atoms
+        let brute_contacts: Vec<ModelAtomIdx0> = atoms
             .iter()
             .enumerate()
             .filter_map(|(r, cand)| {
@@ -445,7 +445,7 @@ fn test_dihedral_3di_picking_and_ribbon_equivalence() {
                     .min(dist_sq(target.cb, cand.cb))
                     .min(dist_sq(target.ca, cand.cb))
                     .min(dist_sq(target.cb, cand.ca));
-                (d2 <= max_d2).then(|| CentroidPos(u16::try_from(r).unwrap()))
+                (d2 <= max_d2).then(|| ModelAtomIdx0::try_from_usize(r).unwrap())
             })
             .collect();
         assert_eq!(fast_contacts, brute_contacts);
@@ -455,7 +455,11 @@ fn test_dihedral_3di_picking_and_ribbon_equivalence() {
     let ss: Vec<SecondaryStructure> = (0..len)
         .map(|i| SecondaryStructure::from_u2(u8::try_from(i % 4).unwrap()))
         .collect();
-    let violated = vec![CentroidPos(3), CentroidPos(19), CentroidPos(42)];
+    let violated = vec![
+        ModelAtomIdx0::new(3).unwrap(),
+        ModelAtomIdx0::new(19).unwrap(),
+        ModelAtomIdx0::new(42).unwrap(),
+    ];
     let mut target_ascii: Vec<u8> = seq.iter().map(|r| r.to_ascii_upper()).collect();
     target_ascii[5] = b'-';
     target_ascii[12] = b'W';
