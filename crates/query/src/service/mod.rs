@@ -405,15 +405,6 @@ impl<S: VaultStorage> VaultService<S> {
                     pvault_meta.species_namespace_presence(),
                     pvault_storage::metadata::SpeciesNamespacePresence::Present
                 ));
-        let anchoring = if probe_uniref
-            && !probe_bare_stems
-            && !pipe_presence.has_sp_pipe
-            && !pipe_presence.has_tr_pipe
-        {
-            structure3d::UniRefAnchoringPolicy::Deferred
-        } else {
-            structure3d::UniRefAnchoringPolicy::Immediate
-        };
 
         let _acc_seq_guard = pvault_storage::ScopedSequentialGuard::acc_bucket_arena(
             self.reader.storage(),
@@ -430,7 +421,6 @@ impl<S: VaultStorage> VaultService<S> {
                 pipe_presence,
                 probe_bare_stems,
                 exclusively_uniref100,
-                anchoring,
                 limit: DOMAIN_SCAN_LIMIT,
             });
 

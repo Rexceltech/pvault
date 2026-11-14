@@ -5,7 +5,7 @@ use super::dto::{
     ConstellationBatchReportDto, ConstellationChainHitDto, Geometry3dQuery, Geometry3dReportDto,
     MAX_CONTACT_PAIRS, ResidueContactQuery,
 };
-pub(super) use super::p3d_join_builder::{P3dSortedProbeSweepConfig, UniRefAnchoringPolicy};
+pub(super) use super::p3d_join_builder::P3dSortedProbeSweepConfig;
 use super::p3d_join_cache::P3dJoinEntry;
 use crate::reader::conservation::VaultConservationExt;
 use crate::reader::{StructureVaultSearchExt, VaultLookupExt};

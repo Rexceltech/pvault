@@ -92,7 +92,14 @@ impl<S: VaultStorage> VaultService<S> {
                 return;
             }
             let pa = stem_entry.to_domain_query();
-            if pa.stem_without_range != probe.target_acc && pa.bare_accession != probe.target_acc {
+            let acc_matches = match probe.match_mode {
+                StemMatchMode::ExactStemWithoutRange => pa.stem_without_range == probe.target_acc,
+                StemMatchMode::StemOrBareAccession => {
+                    pa.stem_without_range == probe.target_acc
+                        || pa.bare_accession == probe.target_acc
+                }
+            };
+            if !acc_matches {
                 return;
             }
             if let Some((s1, e1)) = pa.domain_range_1based {
@@ -313,12 +320,14 @@ impl<S: VaultStorage> VaultService<S> {
                         uniref_buf.clear();
                         uniref_buf.push_str("UniRef100_");
                         uniref_buf.push_str(acc);
-                        let b = u32::try_from(cfg.pvault_meta.find_candidate_bucket(&uniref_buf))
-                            .unwrap_or(0);
+                        let b = u32::try_from(
+                            cfg.pvault_meta.find_candidate_bucket_by_stem(&uniref_buf),
+                        )
+                        .unwrap_or(0);
                         local.push(P3dBucketProbe {
                             target_bucket_idx: b,
                             p3d_item_idx,
-                            role: P3dProbeRole::UniRef100Exact,
+                            role: P3dProbeRole::UniRef100,
                         });
                     }
                     if cfg.pipe_presence.has_sp_pipe {
@@ -331,7 +340,7 @@ impl<S: VaultStorage> VaultService<S> {
                         local.push(P3dBucketProbe {
                             target_bucket_idx: b,
                             p3d_item_idx,
-                            role: P3dProbeRole::SpPipeStem,
+                            role: P3dProbeRole::SpPipe,
                         });
                     }
                     if cfg.pipe_presence.has_tr_pipe {
@@ -344,7 +353,7 @@ impl<S: VaultStorage> VaultService<S> {
                         local.push(P3dBucketProbe {
                             target_bucket_idx: b,
                             p3d_item_idx,
-                            role: P3dProbeRole::TrPipeStem,
+                            role: P3dProbeRole::TrPipe,
                         });
                     }
                     if cfg.probe_bare_stems {
@@ -353,7 +362,7 @@ impl<S: VaultStorage> VaultService<S> {
                         local.push(P3dBucketProbe {
                             target_bucket_idx: b,
                             p3d_item_idx,
-                            role: P3dProbeRole::BareStem,
+                            role: P3dProbeRole::Bare,
                         });
                     }
                 }
@@ -412,7 +421,7 @@ impl<S: VaultStorage> VaultService<S> {
                     local.push(P3dBucketProbe {
                         target_bucket_idx: b,
                         p3d_item_idx,
-                        role: P3dProbeRole::SecondaryStem,
+                        role: P3dProbeRole::Secondary,
                     });
                 }
                 local
@@ -429,7 +438,7 @@ impl<S: VaultStorage> VaultService<S> {
         cursors: &mut PrimaryJoinBucketCursors<'_>,
         out: &mut Vec<Stage1JoinCandidate>,
     ) {
-        if matches!(probe.role, P3dProbeRole::SecondaryStem) {
+        if matches!(probe.role, P3dProbeRole::Secondary) {
             let Some((chain_idx_u32, sec)) = cfg
                 .p3d_meta
                 .sorted_family_name_at(probe.p3d_item_idx as usize)
@@ -451,6 +460,7 @@ impl<S: VaultStorage> VaultService<S> {
                     || !gap_runs.is_empty();
                 let join_probe = P3dChainJoinProbe {
                     target_acc: sec,
+                    match_mode: StemMatchMode::StemOrBareAccession,
                     span_start: chain_entry.span_start,
                     span_len: chain_entry.span_len,
                     is_experimental,
@@ -469,6 +479,7 @@ impl<S: VaultStorage> VaultService<S> {
         let acc = bucket_records.acc_str(span);
         let join_probe = P3dChainJoinProbe {
             target_acc: acc,
+            match_mode: StemMatchMode::StemOrBareAccession,
             span_start: span.span_start,
             span_len: span.span_len.get(),
             is_experimental: span.is_experimental,
@@ -477,17 +488,24 @@ impl<S: VaultStorage> VaultService<S> {
             limit: cfg.limit,
         };
         match probe.role {
-            P3dProbeRole::UniRef100Exact => {
+            P3dProbeRole::UniRef100 => {
                 if let Some(uc) = cursors.uniref_cursor.as_mut() {
                     cursors.uniref_probe.clear();
                     cursors.uniref_probe.push_str("UniRef100_");
                     cursors.uniref_probe.push_str(acc);
-                    if let Some(sid) = uc.lookup_exact_monotonic(&cursors.uniref_probe) {
-                        self.push_uniref_join_match(sid, span, cursors.anchoring, out);
-                    }
+                    let uniref_join_probe = P3dChainJoinProbe {
+                        match_mode: StemMatchMode::ExactStemWithoutRange,
+                        ..join_probe
+                    };
+                    self.collect_pvault_matches_for_stem_with_target(
+                        uc,
+                        &cursors.uniref_probe,
+                        uniref_join_probe,
+                        out,
+                    );
                 }
             }
-            P3dProbeRole::SpPipeStem => {
+            P3dProbeRole::SpPipe => {
                 if let Some(spc) = cursors.sp_cursor.as_mut() {
                     cursors.pipe_probe.clear();
                     cursors.pipe_probe.push_str("sp|");
@@ -500,7 +518,7 @@ impl<S: VaultStorage> VaultService<S> {
                     );
                 }
             }
-            P3dProbeRole::TrPipeStem => {
+            P3dProbeRole::TrPipe => {
                 if let Some(trc) = cursors.tr_cursor.as_mut() {
                     cursors.pipe_probe.clear();
                     cursors.pipe_probe.push_str("tr|");
@@ -513,57 +531,12 @@ impl<S: VaultStorage> VaultService<S> {
                     );
                 }
             }
-            P3dProbeRole::BareStem => {
+            P3dProbeRole::Bare => {
                 if let Some(sc) = cursors.stem_cursor.as_mut() {
                     self.collect_pvault_matches_for_stem_with_target(sc, acc, join_probe, out);
                 }
             }
-            P3dProbeRole::SecondaryStem => {}
-        }
-    }
-
-    fn push_uniref_join_match(
-        &self,
-        sid: SeqId,
-        span: P3dChainAccSpan,
-        anchoring: UniRefAnchoringPolicy,
-        out: &mut Vec<Stage1JoinCandidate>,
-    ) {
-        let needs_verify = span.span_start > 0 || span.is_experimental;
-        match anchoring {
-            UniRefAnchoringPolicy::Deferred => {
-                out.push(Stage1JoinCandidate {
-                    pvault_seq_id: sid.get(),
-                    chain_id: span.chain_id,
-                    cand_local_s0: 0,
-                    expected_len: 0,
-                    state: Stage1AnchorState::NeedsResidueVerifyUnranged,
-                });
-            }
-            UniRefAnchoringPolicy::Immediate => {
-                let Some(e) = self.reader.seq_entry(sid).filter(|e| e.seq_len > 0) else {
-                    return;
-                };
-                let span_len = span.span_len.get();
-                let state = if e.seq_len > span_len {
-                    Stage1AnchorState::UnanchoredSubfragment
-                } else if e.seq_len == span_len && !needs_verify {
-                    Stage1AnchorState::VerifiedAnchored
-                } else {
-                    Stage1AnchorState::NeedsResidueVerifyUnranged
-                };
-                out.push(Stage1JoinCandidate {
-                    pvault_seq_id: sid.get(),
-                    chain_id: span.chain_id,
-                    cand_local_s0: 0,
-                    expected_len: if state == Stage1AnchorState::UnanchoredSubfragment {
-                        0
-                    } else {
-                        e.seq_len
-                    },
-                    state,
-                });
-            }
+            P3dProbeRole::Secondary => {}
         }
     }
 
@@ -846,12 +819,6 @@ impl P3dBucketAccArena {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum UniRefAnchoringPolicy {
-    Immediate,
-    Deferred,
-}
-
 #[derive(Copy, Clone)]
 pub(super) struct P3dSortedProbeSweepConfig<'a> {
     pub(super) p3d_meta: &'a pvault_storage::metadata::MetadataIndex,
@@ -862,18 +829,24 @@ pub(super) struct P3dSortedProbeSweepConfig<'a> {
     pub(super) pipe_presence: pvault_storage::metadata::UniProtPipePrefixPresence,
     pub(super) probe_bare_stems: bool,
     pub(super) exclusively_uniref100: bool,
-    pub(super) anchoring: UniRefAnchoringPolicy,
     pub(super) limit: NonZeroU32,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StemMatchMode {
+    ExactStemWithoutRange = 0,
+    StemOrBareAccession = 1,
 }
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum P3dProbeRole {
-    UniRef100Exact = 1,
-    SpPipeStem = 2,
-    TrPipeStem = 3,
-    BareStem = 4,
-    SecondaryStem = 5,
+    UniRef100 = 1,
+    SpPipe = 2,
+    TrPipe = 3,
+    Bare = 4,
+    Secondary = 5,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<P3dProbeRole>>() == 1);
@@ -888,6 +861,7 @@ struct P3dBucketProbe {
 #[derive(Copy, Clone)]
 struct P3dChainJoinProbe<'a> {
     target_acc: &'a str,
+    match_mode: StemMatchMode,
     span_start: u16,
     span_len: u16,
     is_experimental: bool,
@@ -904,7 +878,6 @@ struct PrimaryJoinBucketCursors<'a> {
     sec_cursor: Option<pvault_storage::metadata::SortedStemJoinCursor<'a>>,
     uniref_probe: String,
     pipe_probe: String,
-    anchoring: UniRefAnchoringPolicy,
 }
 
 impl<'a> PrimaryJoinBucketCursors<'a> {
@@ -928,7 +901,6 @@ impl<'a> PrimaryJoinBucketCursors<'a> {
                 .then(|| pvault_storage::metadata::SortedStemJoinCursor::new(cfg.pvault_meta)),
             uniref_probe: String::new(),
             pipe_probe: String::new(),
-            anchoring: cfg.anchoring,
         }
     }
 }

@@ -1693,3 +1693,111 @@ fn test_prebuilt_sidecar_only_policy_and_colabfold_envdb_skip() -> anyhow::Resul
     assert!(!p3djoin_companion_path(&env_path).exists());
     Ok(())
 }
+
+#[test]
+fn test_uniref100_ranged_homolog_slices_join_and_anchor_without_prefix_leak() -> anyhow::Result<()>
+{
+    use pvault_core::types::StructureSource;
+    use pvault_storage::p3d::{StructureVaultReader, StructureVaultWriter};
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::tempdir()?;
+    let wt_120: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .cycle()
+        .take(120)
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let p3d_path = tmp.path().join("u100_ranged.p3d");
+    let mut pw = StructureVaultWriter::new();
+    push_wave2_test_chain(
+        &mut pw,
+        Wave2TestChainSpec {
+            acc: "P00533",
+            sec: Some("EGFR_HUMAN"),
+            span_start: 0,
+            residues: wt_120.clone(),
+            source: StructureSource::AfdbSwissProt,
+            res_hundredths: None,
+            quality_q: 92,
+        },
+    )?;
+    push_wave2_test_chain(
+        &mut pw,
+        Wave2TestChainSpec {
+            acc: "A0A8N5HVV6",
+            sec: None,
+            span_start: 19,
+            residues: wt_120[19..100].to_vec(),
+            source: StructureSource::WwPdb,
+            res_hundredths: Some(180),
+            quality_q: 35,
+        },
+    )?;
+    push_wave2_test_chain(
+        &mut pw,
+        Wave2TestChainSpec {
+            acc: "1TUP_A",
+            sec: None,
+            span_start: 0,
+            residues: wt_120[0..40].to_vec(),
+            source: StructureSource::WwPdb,
+            res_hundredths: Some(200),
+            quality_q: 30,
+        },
+    )?;
+    pw.finish(&p3d_path)?;
+    let p3d_reader = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+
+    let to_ascii =
+        |s: &[Residue]| -> String { s.iter().map(|r| char::from(r.to_ascii_upper())).collect() };
+    let mut non_seqhash_40 = wt_120[0..40].to_vec();
+    non_seqhash_40[39] = Residue::F;
+    let seq_rows = [
+        // 0: Ranged AFDB homolog slice (21..=80 -> local 20..80, len 60, VerifiedAnchored)
+        ("UniRef100_P00533/21-80", to_ascii(&wt_120[20..80])),
+        // 1: Full-length AFDB entry (1..=120 -> local 0..120)
+        ("UniRef100_P00533", to_ascii(&wt_120)),
+        // 2: Ranged partial crystal slice (30..=90 inside 20..=100 -> local 10..71, len 61)
+        ("UniRef100_A0A8N5HVV6/30-90", to_ascii(&wt_120[29..90])),
+        // 3: Out-of-bounds ranged slice (10..=69 starts before crystal 20..=100 -> must NOT join)
+        ("UniRef100_A0A8N5HVV6/10-69", to_ascii(&wt_120[9..69])),
+        // 4: Isoform -2 must NOT false-join canonical P00533
+        ("UniRef100_P00533-2/21-80", to_ascii(&wt_120[20..80])),
+        // 5: Bare 1TUP ranged slice must NOT false-join 1TUP_A
+        ("UniRef100_1TUP/1-40", to_ascii(&non_seqhash_40)),
+        // 6: Heterodimer sibling chain 1TUP_B must NOT false-join 1TUP_A
+        ("UniRef100_1TUP_B/1-40", to_ascii(&non_seqhash_40)),
+    ];
+    let mut sto = String::new();
+    for (idx, (acc, seq)) in seq_rows.iter().enumerate() {
+        let _ = writeln!(
+            sto,
+            "# STOCKHOLM 1.0\n#=GF ID U100Ranged{idx}\n#=GF AC PF30{idx:03}.1\n{acc} {seq}\n//"
+        );
+    }
+
+    let pv_path = tmp.path().join("u100_ranged.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&pv_path)?;
+    let pv_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+    assert!(pv_reader.metadata().is_exclusively_uniref100());
+
+    let svc = VaultService::new(Arc::clone(&pv_reader)).with_structure_vault(p3d_reader);
+    let join_bm = &svc.p3d_join_bitmaps().expect("p3d join index").acc_matches;
+    assert_eq!(join_bm.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    let has_3d = svc.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
+    assert_eq!(has_3d.iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+
+    let e0 = svc
+        .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
+        .expect("seq 0 anchored");
+    assert_eq!((e0.chain_start_0based, e0.slice_len), (20, 60));
+
+    let e2 = svc
+        .resolve_p3d_chain_for_seq(SeqId::new(2).unwrap())
+        .expect("seq 2 anchored");
+    assert_eq!((e2.chain_start_0based, e2.slice_len), (10, 61));
+    Ok(())
+}
