@@ -700,6 +700,74 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         });
 
+        c.bench_function("pfam_seed_opt_or_to_in_16_taxids", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let q = (1..=16)
+                .map(|i| format!("tax_id = {}", 9600 + i))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let spec = MetadataFilterSpec::parse_where(Some(&q)).expect("parse 16-branch OR");
+            b.iter(|| {
+                let bm = seed_svc
+                    .filter_metadata(black_box(&spec))
+                    .expect("or_to_in");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_opt_tiny_probe_and", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "cluster_id = 1..2 AND len >= 50 AND gravy >= -0.5",
+            ))
+            .expect("parse tiny probe");
+            b.iter(|| {
+                let bm = seed_svc
+                    .filter_metadata(black_box(&spec))
+                    .expect("tiny_probe");
+                black_box(bm.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_opt_or_topk_pushdown", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let expr = pvault_query::dsl::FilterExpr::parse(
+                "(gravy >= 2.0 AND cys = 0) OR (gravy <= 0.5 AND len >= 50)",
+            )
+            .expect("parse or topk");
+            let page = FilterPageRequest::new_interactive(0, Some(20))
+                .with_sort(pvault_query::dsl::FilterSortOrder::GravyDesc);
+            b.iter(|| {
+                let ids = seed_svc
+                    .select_sorted_page_raw_ids_for_expr(black_box(&expr), None, page)
+                    .expect("or_topk_pushdown");
+                black_box(ids.len())
+            });
+        });
+
+        c.bench_function("pfam_seed_opt_or_topk_full_union", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let expr = pvault_query::dsl::FilterExpr::parse(
+                "(gravy >= 2.0 AND cys = 0) OR (gravy <= 0.5 AND len >= 50)",
+            )
+            .expect("parse or topk");
+            let page = FilterPageRequest::new_interactive(0, Some(20))
+                .with_sort(pvault_query::dsl::FilterSortOrder::GravyDesc);
+            b.iter(|| {
+                let bm = seed_svc
+                    .evaluate_filter_expr(black_box(&expr))
+                    .expect("or_topk_union");
+                let ids = seed_svc
+                    .select_sorted_page_raw_ids_with_expr(&bm, page, Some(&expr))
+                    .expect("or_topk_sort");
+                black_box(ids.len())
+            });
+        });
+
         c.bench_function("pfam_seed_4tier_where_centroid_biophysics_page50", |b| {
             common::ensure_rayon_pool();
             let seed_svc = common::pfam_seed_service_plain();

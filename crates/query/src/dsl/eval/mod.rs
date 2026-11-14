@@ -603,6 +603,13 @@ impl<S: VaultStorage> VaultService<S> {
         col_id: BiophysicsColumnId,
         dir: sort::SortDirection,
     ) -> anyhow::Result<Vec<u32>> {
+        struct OrTopKBranch<'a> {
+            min_bucket: u8,
+            sort_key: (super::ast::EvalCostTier, bool, u16),
+            bounds: sort::SortDomainBounds,
+            expr: &'a FilterExpr,
+        }
+
         let reader = self.reader();
         let view = reader.index_view();
         let Some(soa) = view.soa_biophys() else {
@@ -621,27 +628,31 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(Vec::new());
         }
         let stats = reader.column_stats();
-        let mut ordered: Vec<(u8, (super::ast::EvalCostTier, bool, u16), &FilterExpr)> = branches
+        let mut ordered: Vec<OrTopKBranch<'_>> = branches
             .iter()
             .map(|b| {
-                let min_b =
-                    sort::SortDomainBounds::for_expr(Some(b), col_id).min_possible_bucket(dir);
-                (min_b, or_branch_sort_key(b, stats), b)
+                let bounds = sort::SortDomainBounds::for_expr(Some(b), col_id);
+                OrTopKBranch {
+                    min_bucket: bounds.min_possible_bucket(dir),
+                    sort_key: or_branch_sort_key(b, stats),
+                    bounds,
+                    expr: b,
+                }
             })
             .collect();
-        ordered.sort_by_key(|&(min_b, key, _)| (min_b, key));
+        ordered.sort_by_key(|b| (b.min_bucket, b.sort_key));
 
         let num_seqs = reader.metadata().num_seqs();
         let mut selector = pvault_core::sort::TopKU64Selector::with_capacity(k);
         let mut seen = RoaringBitmap::new();
 
-        for (branch_min_bucket, _, branch) in ordered {
+        for b in ordered {
             if selector.threshold() < u64::MAX
-                && u32::from(branch_min_bucket) > selector.threshold_primary_u32()
+                && u32::from(b.min_bucket) > selector.threshold_primary_u32()
             {
                 break;
             }
-            let mut branch_bm = self.eval_expr_with_candidates(branch, candidates)?;
+            let mut branch_bm = self.eval_expr_with_candidates(b.expr, candidates)?;
             Self::clamp_bitmap_to_vault(&mut branch_bm, num_seqs);
             branch_bm -= &seen;
             if branch_bm.is_empty() {
@@ -653,6 +664,8 @@ impl<S: VaultStorage> VaultService<S> {
                 &branch_bm,
                 col_id,
                 dir,
+                b.bounds,
+                k,
                 &mut selector,
             );
         }

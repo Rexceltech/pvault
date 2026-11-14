@@ -760,15 +760,14 @@ pub(super) fn push_planar_biophys_bitmap_into_u64_selector(
     bitmap: &RoaringBitmap,
     col_id: BiophysicsColumnId,
     dir: SortDirection,
+    bounds: SortDomainBounds,
+    k: usize,
     selector: &mut TopKU64Selector,
 ) {
-    let col = soa.column(col_id);
-    for raw_id in bitmap {
-        let Some(&val) = col.get(raw_id as usize) else {
-            break;
-        };
-        let bucket = dir.to_u8_bucket(val);
-        selector.push(u32::from(bucket), raw_id);
+    let ranked =
+        collect_planar_biophys_u8_hist(soa, bitmap, col_id, dir, bounds, k).into_ranked_page(0, k);
+    for r in ranked {
+        selector.push(r.primary_rank, r.raw_seq_id);
     }
     selector.tighten_threshold();
 }
