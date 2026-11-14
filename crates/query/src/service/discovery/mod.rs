@@ -423,11 +423,18 @@ impl<S: VaultStorage> VaultService<S> {
         };
 
         let view = self.reader.index_view();
-        let mut ranges: Vec<core::ops::Range<u32>> = hits
-            .iter()
-            .map(|hit| view.cluster_seq_id_range(hit.cluster_id))
-            .filter(|r| !r.is_empty())
-            .collect();
+        let mut unique_clusters = roaring::RoaringBitmap::new();
+        let mut total_homolog_seqs: u64 = 0;
+        let mut ranges: Vec<core::ops::Range<u32>> = Vec::with_capacity(hits.len());
+        for hit in &hits {
+            if unique_clusters.insert(hit.cluster_id.get()) {
+                total_homolog_seqs = total_homolog_seqs.saturating_add(u64::from(hit.member_count));
+                let r = view.cluster_seq_id_range(hit.cluster_id);
+                if !r.is_empty() {
+                    ranges.push(r);
+                }
+            }
+        }
         ranges.sort_unstable_by_key(|r| r.start);
 
         let mut run_bm = pvault_storage::MonotonicRunBitmap::new();
@@ -439,7 +446,6 @@ impl<S: VaultStorage> VaultService<S> {
             matched_bitmap &= mask;
         }
 
-        let total_homolog_seqs: u64 = hits.iter().map(|h| u64::from(h.member_count)).sum();
         let matched_cluster_count = hits.len();
         let cap = (cluster_limit.get() as usize).min(crate::dsl::MAX_EXPORT_ROWS);
 

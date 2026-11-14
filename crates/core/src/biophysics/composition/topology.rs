@@ -33,8 +33,8 @@ pub const SEG20_LOW_COMPLEXITY_SUM_Q10: i32 = 43_457;
 pub struct ConstructTopologyMetrics {
     /// `true` iff a cleavable N-terminal secretory signal peptide (`aa 1..30`, `seq_len >= 35`) is detected.
     pub has_signal_peptide: bool,
-    /// 1-based end residue (`10..=30`, or `0` when `has_signal_peptide == false`) of the N-terminal signal peptide.
-    pub signal_peptide_end: u8,
+    /// 1-based end residue (`10..=34`, or `0` when `has_signal_peptide == false`) of the N-terminal signal peptide.
+    pub signal_peptide_end: u16,
     /// Exact non-overlapping 19-residue transmembrane helix count on the mature chain (`signal_peptide_end..seq_len`).
     pub tm_helices: u8,
     /// Exact non-overlapping 28-residue Lupas `COILS` (`MTIDK`) coiled-coil segment count (`0..=255`).
@@ -254,10 +254,10 @@ fn signal_peptide_cleavage_from_codes35(codes: &[u8; SP_SCAN_WINDOW]) -> Option<
 }
 
 /// Detects a cleavable N-terminal secretory signal peptide within `aa 1..35` (`residues.len() >= 35`),
-/// returning the 1-based cleavage end offset (`10..=34`, i.e., 0-based start of the mature chain).
+/// returning the 1-based cleavage end offset (`10..=34`, i.e., 0-based start of the mature chain) as `Option<u16>`.
 #[inline]
 #[must_use]
-pub fn signal_peptide_cleavage_pos(residues: &[Residue]) -> Option<u8> {
+pub fn signal_peptide_cleavage_pos(residues: &[Residue]) -> Option<u16> {
     if residues.len() < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
         return None;
     }
@@ -265,14 +265,14 @@ pub fn signal_peptide_cleavage_pos(residues: &[Residue]) -> Option<u8> {
     for (slot, &r) in codes.iter_mut().zip(residues.iter().take(SP_SCAN_WINDOW)) {
         *slot = r.as_u8() & 0x1F;
     }
-    signal_peptide_cleavage_from_codes35(&codes)
+    signal_peptide_cleavage_from_codes35(&codes).map(u16::from)
 }
 
 /// Detects a cleavable N-terminal secretory signal peptide within `aa 1..35` (`seq_len >= 35`)
 /// directly from a 5-bit packed `.pvpack` sequence slice with zero heap allocations.
 #[inline]
 #[must_use]
-pub fn signal_peptide_cleavage_pos_packed(packed_seq: &[u8], seq_len: usize) -> Option<u8> {
+pub fn signal_peptide_cleavage_pos_packed(packed_seq: &[u8], seq_len: usize) -> Option<u16> {
     if seq_len < MIN_SIGNAL_PEPTIDE_SEQ_LEN || packed_seq.len() < packed_5bit_byte_len(seq_len) {
         return None;
     }
@@ -291,7 +291,7 @@ pub fn signal_peptide_cleavage_pos_packed(packed_seq: &[u8], seq_len: usize) -> 
         *slot = (w_tail & 0x1F) as u8;
         w_tail >>= 5;
     }
-    signal_peptide_cleavage_from_codes35(&codes)
+    signal_peptide_cleavage_from_codes35(&codes).map(u16::from)
 }
 
 #[derive(Copy, Clone)]

@@ -504,13 +504,13 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
     }
 }
 
-fn resolve_signal_peptide_span_1based(chain: &ChainViabilityDto, sp_end: u8) -> [u16; 2] {
+fn resolve_signal_peptide_span_1based(chain: &ChainViabilityDto, sp_end: u16) -> [u16; 2] {
     chain
         .soluble_core_crop
         .topology_spans
         .iter()
         .find(|s| s.kind == TopologySpanKind::SignalPeptide)
-        .map_or([1, u16::from(sp_end)], |s| [s.start_pos, s.end_pos])
+        .map_or([1, sp_end], |s| [s.start_pos, s.end_pos])
 }
 
 fn append_chain_signal_diagnostics(

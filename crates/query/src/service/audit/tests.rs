@@ -357,8 +357,10 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             residues: &sheet_seq,
             intent: ConstructCompartmentIntent::Secreted,
             has_signal_peptide: false,
+            sp_cleavage_pos: None,
             tm_helices: 0,
             target_core_bounds: [1, u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX)],
+            mature_bounds_1based: [1, u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX)],
             topology_spans: &[],
             atoms0: Some(&sheet_atoms),
             projection: None,
@@ -390,8 +392,10 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
             residues: dag1,
             intent: ConstructCompartmentIntent::Cytosolic,
             has_signal_peptide: bio.has_signal_peptide,
+            sp_cleavage_pos: soluble_core_crop.signal_peptide_cleavage_pos,
             tm_helices: bio.tm_helices,
             target_core_bounds: [1, u16::try_from(dag1.len()).unwrap_or(u16::MAX)],
+            mature_bounds_1based: [1, u16::try_from(dag1.len()).unwrap_or(u16::MAX)],
             topology_spans: &soluble_core_crop.topology_spans,
             atoms0: None,
             projection: None,
@@ -2981,5 +2985,206 @@ fn wave1_high10_and_low3_pairs_1based_and_secreted_sp_cys() {
             .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
         "Cleaved signal-peptide Cys must not trigger ODD_CYSTEINE_COUNT_SECRETED when mature domain has 2 Cys: {:?}",
         rep_sec.diagnostics
+    );
+}
+
+#[test]
+fn wave4a_multidomain_chimera_audits_secondary_domain_violations_in_construct_frame() {
+    use std::fmt::Write as _;
+
+    // DomA = 90 aa (Cluster 0), DomB = 60 aa (Cluster 1) with ultraconserved catalytic His-Trp-Asp core at cols 40..60
+    let dom_a_base =
+        b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTLGQHDFSAGE";
+    let dom_b_base = b"QVRLSPLHSVYVDQWDWERVMGDGERQFSTLKSTVEAIWAHWDKATEAAVSEEFGLAPFL";
+    assert_eq!(dom_a_base.len(), 90);
+    assert_eq!(dom_b_base.len(), 60);
+    let alt_aas = *b"VLISTNQKREDF";
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID ChimeraDomA\n#=GF AC PF30001.1\n");
+    for row in 0..24usize {
+        let mut s = dom_a_base.to_vec();
+        for col in 0..36usize {
+            if row > 0 && (row + col) % 3 == 1 {
+                s[col] = alt_aas[(row + col) % alt_aas.len()];
+            }
+        }
+        let _ = writeln!(
+            sto,
+            "DOMA_{row:02}/1-90 {}",
+            std::str::from_utf8(&s).unwrap()
+        );
+    }
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID ChimeraDomB\n#=GF AC PF30002.1\n");
+    for row in 0..24usize {
+        let mut s = dom_b_base.to_vec();
+        for col in 0..24usize {
+            if row > 0 && (row + col) % 3 == 1 {
+                s[col] = alt_aas[(row + col) % alt_aas.len()];
+            }
+        }
+        let _ = writeln!(
+            sto,
+            "DOMB_{row:02}/1-60 {}",
+            std::str::from_utf8(&s).unwrap()
+        );
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("chimera_audit.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("ingest");
+    writer.finish(&vault_path).expect("finish");
+    let svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    ));
+
+    // Construct: WT DomA (1..=90) + 10-aa linker (91..=100) + mutated DomB (101..=160, mutating ultraconserved H41->G, W42->G at construct pos 141, 142)
+    let mut dom_b_mut = dom_b_base.to_vec();
+    assert_eq!(dom_b_mut[40], b'H');
+    assert_eq!(dom_b_mut[41], b'W');
+    dom_b_mut[40] = b'G';
+    dom_b_mut[41] = b'G';
+    let chimera = format!(
+        ">chimera_ab\n{}GGGGSGGGGS{}",
+        std::str::from_utf8(dom_a_base).unwrap(),
+        std::str::from_utf8(&dom_b_mut).unwrap()
+    );
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&chimera))
+        .expect("chimera audit");
+    let ch = &rep.chains[0];
+    // Primary cluster metadata stays anchored to higher-scoring DomA (Cluster 0)
+    assert_eq!(ch.cluster_id, Some(0));
+    assert_eq!(ch.family_name.as_deref(), Some("PF30001"));
+    // Secondary DomB ultraconserved violations must be surfaced in pure 1-based construct coordinates (141 / 142)!
+    assert!(
+        ch.violations
+            .iter()
+            .any(|v| v.query_pos_1based == Some(141) || v.query_pos_1based == Some(142)),
+        "Expected DomB ultraconserved violation at construct pos 141/142, got: {:?}",
+        ch.violations
+    );
+    let evo_diag = rep
+        .diagnostics
+        .iter()
+        .find(|d| {
+            d.code == "ULTRACONSERVED_VIOLATION"
+                || d.code == "CONSERVED_COLUMN_VIOLATION"
+                || d.code == "CONSERVED_CLADE_DIVERGENCE_INFO"
+        })
+        .expect("DomB conserved column violation diagnostic must be emitted");
+    let span = evo_diag.span_1based.expect("construct span_1based");
+    assert!(
+        span[0] >= 101 && span[0] <= 160,
+        "Diagnostic span_1based {span:?} must be in Domain 2 construct coordinates (101..=160), never Domain 4 centroid col (41/42)"
+    );
+}
+
+#[test]
+fn wave4a_tandem_repeat_interval_isolation_detects_second_repeat_without_double_counting() {
+    use std::fmt::Write as _;
+
+    let rep_base = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYHWDKATEAAVSEEFGL";
+    assert_eq!(rep_base.len(), 56);
+    let alt_aas = *b"VLISTNQKREDF";
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID TandemRep\n#=GF AC PF30003.1\n");
+    for row in 0..24usize {
+        let mut s = rep_base.to_vec();
+        for col in 0..22usize {
+            if row > 0 && (row + col) % 3 == 1 {
+                s[col] = alt_aas[(row + col) % alt_aas.len()];
+            }
+        }
+        let _ = writeln!(
+            sto,
+            "TREP_{row:02}/1-56 {}",
+            std::str::from_utf8(&s).unwrap()
+        );
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("tandem_audit.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("ingest");
+    writer.finish(&vault_path).expect("finish");
+    let svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    ));
+
+    // Repeat 1 (1..=56) is 100% WT; linker (57..=68) = 12 aa; Repeat 2 (69..=124) has a single mutation W42->G at construct pos 68 + 42 = 110!
+    let mut rep2_mut = rep_base.to_vec();
+    assert_eq!(rep2_mut[41], b'W');
+    rep2_mut[41] = b'G';
+    let construct = format!(
+        ">repeat1_wt_repeat2_mut\n{}GGGGSGGGGSGG{}",
+        std::str::from_utf8(rep_base).unwrap(),
+        std::str::from_utf8(&rep2_mut).unwrap()
+    );
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&construct))
+        .expect("tandem repeat audit");
+    let ch = &rep.chains[0];
+    assert!(
+        ch.violations
+            .iter()
+            .any(|v| v.query_pos_1based == Some(110)),
+        "Interval-anchored repeat evaluation must detect Repeat 2 mutation at construct pos 110: {:?}",
+        ch.violations
+    );
+    let fit = ch.construct_fitness.expect("construct_fitness");
+    assert_eq!(
+        fit.mutated_positions, 1,
+        "Repeat 1 (WT, 0 muts) + Repeat 2 (1 mut) must report mutated_positions == 1 without double-counting"
+    );
+}
+
+#[test]
+fn wave4a_mature_secreted_nglyc_and_cys_exclude_sp_and_cleaved_tags() {
+    let (_tmp, svc, _seqs) = build_polymorphic_audit_test_service();
+    // 19-aa signal peptide with internal `NTSA` sequon AND 1 Cys (`MKNTSIALSYIFCLVFAAA`)
+    // + mature secreted domain starting at pos 20 containing 2 Cys and 1 active sequon `NVTA` at 55..=58
+    // + C-terminal HRV-3C cleavage site (`LEVLFQGP`) followed by cleaved tail containing `1 Cys` + `NSTA`!
+    let sp_19 = "MKNTSIALSYIFCLVFAAA"; // 1..=19 (cleaves after 19; has NTSA at 3..=6 and Cys at 13)
+    let mature_pre = "DDEKTAYIAKQRQICFVKSHFSRQLEERLGLICVQ"; // 20..=54 (35 aa, 2 Cys)
+    let mature_nglyc = "NVTA"; // 55..=58 (active lumenal N-glyc sequon!)
+    let mature_post = "APILSRVGDGTQDQLSGAEKAVQVKVKALP"; // 59..=88 (30 aa, zero N-X-S/T sequons)
+    let hrv3c_tail = "LEVLFQGPCNSTAHHHHHH"; // 89..=107 (cleaves between Q94|G95; cleaved tail G95..=H107 has 1 Cys + NSTA + 6xHis!)
+    let full_seq =
+        format!(">sec_mature_scope\n{sp_19}{mature_pre}{mature_nglyc}{mature_post}{hrv3c_tail}");
+
+    let mut q = ConstructAuditQuery::new(&full_seq);
+    q.intent = ConstructCompartmentIntent::Secreted;
+    let rep = svc
+        .audit_construct(&q)
+        .expect("mature secreted scope audit");
+    let ch = &rep.chains[0];
+    assert_eq!(ch.signal_peptide_cleavage_pos, Some(19));
+    // Raw construct has 4 Cys (1 in SP + 2 in mature + 1 in cleaved C-tail), but mature lumenal slice has 2 Cys (even)!
+    assert_eq!(ch.cys_count, 4);
+    assert!(
+        !rep.diagnostics
+            .iter()
+            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
+        "SP Cys and cleaved C-terminal tag Cys must be excluded from mature secreted Cys parity: {:?}",
+        rep.diagnostics
+    );
+    let nglyc_diag = rep
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SECRETED_N_GLYCOSYLATION")
+        .expect("Mature sequon at 55..=58 must be reported");
+    assert_eq!(
+        nglyc_diag.span_1based,
+        Some([55, 58]),
+        "Only mature sequon [55, 58] must survive (excluding SP 3..=6 and cleaved C-tail): {nglyc_diag:?}"
+    );
+    assert!(
+        nglyc_diag
+            .message
+            .contains("1 N-linked glycosylation sequon"),
+        "Expected exactly 1 active mature sequon, got: {}",
+        nglyc_diag.message
     );
 }

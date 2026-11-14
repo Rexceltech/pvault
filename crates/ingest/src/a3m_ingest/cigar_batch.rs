@@ -21,7 +21,7 @@ use super::{
 use crate::stockholm::{IngestCluster, IngestMember};
 use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{
-    DeltaEncodeContext, DeltaEncodeScratch, encode_compact_delta_ops_with_scratch,
+    DeltaEncodeContext, DeltaEncodeScratch, try_encode_compact_delta_ops_with_scratch,
 };
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::delta::{DeltaOpArena, decode_cigar_to_compact_delta_into, decode_cigar_to_delta};
@@ -1290,7 +1290,7 @@ impl ClusterDeltaAccumulator {
         for md in &self.member_deltas {
             let rec_start = cluster_delta_buf.len();
             let ops_slice = &self.delta_arena.ops[md.ops_start as usize..md.ops_end as usize];
-            encode_compact_delta_ops_with_scratch(
+            try_encode_compact_delta_ops_with_scratch(
                 &DeltaEncodeContext {
                     tables,
                     centroid: centroid_seq,
@@ -1302,7 +1302,7 @@ impl ClusterDeltaAccumulator {
                 &self.delta_arena,
                 &mut self.rans_scratch,
                 &mut cluster_delta_buf,
-            );
+            )?;
             let rec_len = cluster_delta_buf.len() - rec_start;
             seq_entries.push(RawSeqEntry {
                 local_delta_len: u16::try_from(rec_len)?,

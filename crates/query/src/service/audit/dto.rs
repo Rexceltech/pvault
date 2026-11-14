@@ -274,7 +274,7 @@ pub struct ChainViabilityDto {
     pub neff: f32,
     pub homolog_count: usize,
     pub has_signal_peptide: bool,
-    pub signal_peptide_cleavage_pos: Option<u8>,
+    pub signal_peptide_cleavage_pos: Option<u16>,
     pub tm_helices: u8,
     pub coiled_coils: u8,
     pub longest_idr: u8,

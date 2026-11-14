@@ -139,7 +139,7 @@ pub(super) struct McpChainViabilityWire {
     pub(super) neff: f32,
     pub(super) homolog_count: usize,
     pub(super) has_signal_peptide: bool,
-    pub(super) signal_peptide_cleavage_pos: Option<u8>,
+    pub(super) signal_peptide_cleavage_pos: Option<u16>,
     pub(super) tm_helices: u8,
     pub(super) coiled_coils: u8,
     pub(super) longest_idr: u8,

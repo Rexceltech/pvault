@@ -19,7 +19,9 @@ pub use crate::reader::export::{
     compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
     select_coverage_aware_range_ids, select_strided_range_ids, select_strided_slice_ids,
 };
-use crate::reader::search::{HomologSearchParams, SeedCentroidEntry, VaultSearchExt};
+use crate::reader::search::{
+    HomologSearchParams, SeedCentroidEntry, VaultSearchExt, spans_1based_overlap,
+};
 use crate::reader::{
     ClusterFacetFilter, ExportedA3mRow, MsaHeaderFormat, MsaSubsamplingMode, TransitiveClusterHit,
     TransitiveQueryContext, VaultReader,
@@ -731,6 +733,8 @@ struct PreparedClusterCandidate<'a> {
     hit_cov_query: u8,
     hit_pct_id: u8,
     hit_q_to_c: &'a SequenceDelta,
+    domain_span_0based: Option<(u16, u16)>,
+    domain_group: u16,
     filtered_bitmap: Option<RoaringBitmap>,
     capacity: usize,
 }
@@ -740,6 +744,8 @@ struct PreparedClusterPlan<'a> {
     meta: RawClusterMeta,
     hit_pct_id: u8,
     hit_q_to_c: &'a SequenceDelta,
+    domain_span_0based: Option<(u16, u16)>,
+    domain_group: u16,
     selected_raw_ids: Vec<u32>,
 }
 
@@ -747,24 +753,153 @@ struct ScoredProjectedRow {
     row: ExportedA3mRow,
     qcov: u8,
     qid: u8,
+    domain_cov: u8,
+    domain_group: Option<u16>,
+    non_gap_cols: u16,
+    first_q_col: u16,
+    last_q_col: u16,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ProjectedRowMetrics {
+    qcov: u8,
+    qid: u8,
+    domain_cov: u8,
+    non_gap_cols: u16,
+    first_q_col: u16,
+    last_q_col: u16,
+}
+
+fn compute_projected_a3m_metrics(
+    query_ascii: &[u8],
+    a3m_ascii: &[u8],
+    domain_span_0based: Option<(u16, u16)>,
+) -> ProjectedRowMetrics {
+    if query_ascii.is_empty() {
+        return ProjectedRowMetrics {
+            qcov: 0,
+            qid: 0,
+            domain_cov: 0,
+            non_gap_cols: 0,
+            first_q_col: 0,
+            last_q_col: 0,
+        };
+    }
+    let q_len = query_ascii.len();
+    let dom_bounds = domain_span_0based.map(|(s, e)| (usize::from(s), usize::from(e).min(q_len)));
+    let mut ref_col = 0usize;
+    let mut non_gap = 0usize;
+    let mut matches = 0usize;
+    let mut dom_non_gap = 0usize;
+    let mut first_q: Option<usize> = None;
+    let mut last_q = 0usize;
+
+    for &b in a3m_ascii {
+        if b.is_ascii_lowercase() {
+            continue;
+        }
+        if ref_col >= q_len {
+            break;
+        }
+        let up = b.to_ascii_uppercase();
+        if up != b'-' && up != b'.' {
+            non_gap += 1;
+            if up == query_ascii[ref_col].to_ascii_uppercase() {
+                matches += 1;
+            }
+            if first_q.is_none() {
+                first_q = Some(ref_col);
+            }
+            last_q = ref_col;
+            if let Some((ds0, de0)) = dom_bounds
+                && ref_col >= ds0
+                && ref_col < de0
+            {
+                dom_non_gap += 1;
+            }
+        }
+        ref_col += 1;
+    }
+
+    let qcov = u8::try_from(((non_gap * 100) / q_len).min(100)).unwrap_or(100);
+    let qid = (matches * 100)
+        .checked_div(non_gap)
+        .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100));
+    let domain_cov = if let Some((ds0, de0)) = dom_bounds
+        && de0 > ds0
+    {
+        u8::try_from(((dom_non_gap * 100) / (de0 - ds0)).min(100)).unwrap_or(100)
+    } else {
+        0
+    };
+    ProjectedRowMetrics {
+        qcov,
+        qid,
+        domain_cov,
+        non_gap_cols: u16::try_from(non_gap).unwrap_or(u16::MAX),
+        first_q_col: u16::try_from(first_q.unwrap_or(0)).unwrap_or(u16::MAX),
+        last_q_col: u16::try_from(last_q).unwrap_or(u16::MAX),
+    }
+}
+
+fn hit_domain_span_0based(hit: &TransitiveClusterHit, query_len: usize) -> Option<(u16, u16)> {
+    if hit.query_start == 0 || hit.query_end < hit.query_start || query_len == 0 {
+        return None;
+    }
+    let s0 = usize::from(hit.query_start - 1).min(query_len);
+    let e0 = usize::from(hit.query_end).min(query_len);
+    (e0 > s0).then(|| {
+        (
+            u16::try_from(s0).unwrap_or(0),
+            u16::try_from(e0).unwrap_or(u16::MAX),
+        )
+    })
+}
+
+fn assign_domain_group(
+    group_spans: &mut Vec<(u16, u16)>,
+    span_0based: Option<(u16, u16)>,
+    query_len: usize,
+) -> u16 {
+    let (s0, e0) = span_0based.unwrap_or((0, u16::try_from(query_len).unwrap_or(u16::MAX)));
+    let cand_1based = (s0.saturating_add(1), e0.max(s0.saturating_add(1)));
+    for (idx, existing) in group_spans.iter_mut().enumerate() {
+        let ex_1based = (
+            existing.0.saturating_add(1),
+            existing.1.max(existing.0.saturating_add(1)),
+        );
+        if spans_1based_overlap(cand_1based, ex_1based, 10) {
+            existing.0 = existing.0.min(s0);
+            existing.1 = existing.1.max(e0);
+            return u16::try_from(idx).unwrap_or(0);
+        }
+    }
+    let idx = group_spans.len();
+    group_spans.push((s0, e0));
+    u16::try_from(idx).unwrap_or(0)
 }
 
 fn prepare_cluster_candidates<'a, S: VaultStorage>(
     reader: &VaultReader<S>,
+    query_len: usize,
     matched_clusters: &'a [TransitiveClusterHit],
     filter: &ClusterFacetFilter<'_>,
     max_per_cluster: usize,
-) -> anyhow::Result<(Vec<PreparedClusterCandidate<'a>>, u32)> {
+) -> anyhow::Result<(Vec<PreparedClusterCandidate<'a>>, usize, u32)> {
     let view = reader.index_view();
     let is_unconstrained = filter.is_unconstrained();
     let mut prepared = Vec::with_capacity(matched_clusters.len());
+    let mut unique_clusters = RoaringBitmap::new();
     let mut total_candidate_seqs = 0u32;
+    let mut group_spans: Vec<(u16, u16)> = Vec::with_capacity(4);
 
     for hit in matched_clusters {
         let Some(meta) = view.cluster_meta(hit.cluster_id) else {
             continue;
         };
-        total_candidate_seqs = total_candidate_seqs.saturating_add(meta.member_count);
+        if unique_clusters.insert(hit.cluster_id.get()) {
+            total_candidate_seqs = total_candidate_seqs.saturating_add(meta.member_count);
+        }
         let (avail, filtered_bitmap) = if is_unconstrained {
             (meta.member_count as usize, None)
         } else {
@@ -772,17 +907,21 @@ fn prepare_cluster_candidates<'a, S: VaultStorage>(
             let len = usize::try_from(bm.len()).unwrap_or(usize::MAX);
             (len, Some(bm))
         };
+        let domain_span_0based = hit_domain_span_0based(hit, query_len);
+        let domain_group = assign_domain_group(&mut group_spans, domain_span_0based, query_len);
         prepared.push(PreparedClusterCandidate {
             cluster_id: hit.cluster_id,
             meta,
             hit_cov_query: hit.cov_query,
             hit_pct_id: hit.pct_id_aligned,
             hit_q_to_c: &hit.query_to_centroid,
+            domain_span_0based,
+            domain_group,
             filtered_bitmap,
             capacity: avail.min(max_per_cluster),
         });
     }
-    Ok((prepared, total_candidate_seqs))
+    Ok((prepared, group_spans.len().max(1), total_candidate_seqs))
 }
 
 fn select_and_decode_stratified_members<S: VaultStorage>(
@@ -793,12 +932,18 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
     max_total: usize,
     max_per_cluster: usize,
 ) -> anyhow::Result<(Vec<ScoredProjectedRow>, u32)> {
-    let (prepared, total_candidate_seqs) =
-        prepare_cluster_candidates(reader, matched_clusters, filter, max_per_cluster)?;
+    let (prepared, num_groups, total_candidate_seqs) = prepare_cluster_candidates(
+        reader,
+        dctx.q_res.len(),
+        matched_clusters,
+        filter,
+        max_per_cluster,
+    )?;
     let capacities: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
     let quotas = compute_stratified_cluster_quotas(&capacities, max_total);
 
-    let mut emitted_seq_ids = RoaringBitmap::new();
+    let mut emitted_by_group: Vec<RoaringBitmap> =
+        (0..num_groups).map(|_| RoaringBitmap::new()).collect();
     let mut plans = Vec::with_capacity(prepared.len());
     let mut total_selected = 0usize;
 
@@ -807,6 +952,8 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
             continue;
         }
         let effective_quota = quota.min(max_total.saturating_sub(total_selected));
+        let g_idx = usize::from(cand.domain_group).min(emitted_by_group.len() - 1);
+        let emitted_seq_ids = &mut emitted_by_group[g_idx];
         let selected_raw_ids = if let Some(ref bm) = cand.filtered_bitmap {
             let candidates: Vec<u32> = bm
                 .iter()
@@ -820,7 +967,7 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
                 &cand.meta,
                 cand.hit_cov_query,
                 effective_quota,
-                &emitted_seq_ids,
+                emitted_seq_ids,
             )
         };
         if selected_raw_ids.is_empty() {
@@ -835,6 +982,8 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
             meta: cand.meta,
             hit_pct_id: cand.hit_pct_id,
             hit_q_to_c: cand.hit_q_to_c,
+            domain_span_0based: cand.domain_span_0based,
+            domain_group: cand.domain_group,
             selected_raw_ids,
         });
     }
@@ -865,8 +1014,9 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
     Ok((member_rows, total_candidate_seqs))
 }
 
-/// Filters projected `.a3m` rows by member-level query coverage (`>= 50%` with graceful fallback
-/// on fragment-only families) and stratifies them across the 10 sequence-identity buckets
+/// Filters projected `.a3m` rows by member-level query coverage (`>= 50%` global or `>= 50%`
+/// secondary-domain coverage on multi-domain queries, with graceful fallback on fragment-only
+/// families) and stratifies them across the 10 sequence-identity buckets
 /// (`[0.0-0.1] .. (0.9-1.0]`, `Mirdita et al. 2022` Methods §2.2.2) (`INV-CF-DIVERSITY-BUCKET-1`).
 #[must_use]
 pub fn filter_and_stratify_projected_rows(
@@ -880,17 +1030,190 @@ pub fn filter_and_stratify_projected_rows(
     let scored_rows: Vec<ScoredProjectedRow> = rows
         .into_iter()
         .map(|row| {
-            let (qcov, qid) = compute_projected_a3m_cov_and_qid(query_ascii, &row.a3m_ascii);
-            ScoredProjectedRow { row, qcov, qid }
+            let m = compute_projected_a3m_metrics(query_ascii, &row.a3m_ascii, None);
+            ScoredProjectedRow {
+                row,
+                qcov: m.qcov,
+                qid: m.qid,
+                domain_cov: 0,
+                domain_group: None,
+                non_gap_cols: m.non_gap_cols,
+                first_q_col: m.first_q_col,
+                last_q_col: m.last_q_col,
+            }
         })
         .collect();
     filter_and_stratify_scored_projected_rows(query_ascii.len(), scored_rows, max_total)
 }
 
+fn infer_plan_free_secondary_domains(
+    query_len: usize,
+    scored_rows: &mut [ScoredProjectedRow],
+    min_cov_floor: u8,
+) {
+    let has_sub_domain_cand = scored_rows.iter().any(|r| {
+        r.domain_group.is_none()
+            && r.qcov < min_cov_floor
+            && r.non_gap_cols >= 20
+            && r.last_q_col >= r.first_q_col
+    });
+    if !has_sub_domain_cand {
+        return;
+    }
+    let mut global_col_depth = vec![0u32; query_len];
+    let mut count_global_pass = 0usize;
+    for r in scored_rows.iter() {
+        if r.qcov < min_cov_floor {
+            continue;
+        }
+        count_global_pass += 1;
+        let mut col = 0usize;
+        for &b in &r.row.a3m_ascii {
+            if b.is_ascii_lowercase() {
+                continue;
+            }
+            if col >= query_len {
+                break;
+            }
+            if b != b'-' && b != b'.' {
+                global_col_depth[col] = global_col_depth[col].saturating_add(1);
+            }
+            col += 1;
+        }
+    }
+    if count_global_pass == 0 {
+        return;
+    }
+    let low_depth_thresh = u32::try_from((count_global_pass / 4).clamp(1, 32)).unwrap_or(32);
+    let mut group_spans: Vec<(u16, u16)> = vec![(0, u16::try_from(query_len).unwrap_or(u16::MAX))];
+    for r in scored_rows.iter_mut() {
+        if r.domain_group.is_some() {
+            continue;
+        }
+        if r.qcov >= min_cov_floor {
+            r.domain_group = Some(0);
+            continue;
+        }
+        if r.non_gap_cols < 20 || r.last_q_col < r.first_q_col {
+            continue;
+        }
+        let s0 = usize::from(r.first_q_col).min(query_len);
+        let e0 = (usize::from(r.last_q_col) + 1).min(query_len);
+        let span_len = e0.saturating_sub(s0);
+        if span_len < 20 || usize::from(r.non_gap_cols) * 2 < span_len {
+            continue;
+        }
+        let low_cov_cols = global_col_depth[s0..e0]
+            .iter()
+            .filter(|&&d| d < low_depth_thresh)
+            .count();
+        if low_cov_cols * 2 >= span_len {
+            r.domain_cov = u8::try_from(((usize::from(r.non_gap_cols) * 100) / span_len).min(100))
+                .unwrap_or(100);
+            let span_u16 = (
+                u16::try_from(s0).unwrap_or(0),
+                u16::try_from(e0).unwrap_or(u16::MAX),
+            );
+            // Match against secondary groups [1..], creating a new secondary group if disjoint
+            let cand_1based = (span_u16.0.saturating_add(1), span_u16.1.max(1));
+            let mut matched_g: Option<u16> = None;
+            for (g_idx, ex) in group_spans.iter_mut().enumerate().skip(1) {
+                if spans_1based_overlap(cand_1based, (ex.0.saturating_add(1), ex.1.max(1)), 10) {
+                    ex.0 = ex.0.min(span_u16.0);
+                    ex.1 = ex.1.max(span_u16.1);
+                    matched_g = u16::try_from(g_idx).ok();
+                    break;
+                }
+            }
+            let g = matched_g.unwrap_or_else(|| {
+                let idx = group_spans.len();
+                group_spans.push(span_u16);
+                u16::try_from(idx).unwrap_or(1)
+            });
+            r.domain_group = Some(g);
+        }
+    }
+}
+
+fn select_stratified_with_domain_floors(
+    scored_rows: &[ScoredProjectedRow],
+    buckets: &[Vec<usize>; 10],
+    bucket_caps: &[usize; 10],
+    max_total: usize,
+) -> Vec<usize> {
+    let max_group = scored_rows
+        .iter()
+        .filter_map(|r| r.domain_group)
+        .max()
+        .unwrap_or(0) as usize;
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(max_total);
+    let mut is_selected = vec![false; scored_rows.len()];
+
+    if max_group >= 1 {
+        let num_groups = max_group + 1;
+        let floor_per_group = (max_total / (num_groups * 2)).clamp(1, 16);
+        let mut by_group: Vec<Vec<usize>> = vec![Vec::new(); num_groups];
+        for &idx in buckets.iter().flatten() {
+            if let Some(g) = scored_rows[idx].domain_group {
+                by_group[usize::from(g).min(max_group)].push(idx);
+            }
+        }
+        for group_rows in &by_group {
+            if group_rows.is_empty() || selected_indices.len() >= max_total {
+                continue;
+            }
+            let q = floor_per_group.min(max_total - selected_indices.len());
+            for pos in crate::reader::search::select_strided_indices_pub(group_rows.len(), q) {
+                let row_idx = group_rows[pos];
+                if !is_selected[row_idx] {
+                    is_selected[row_idx] = true;
+                    selected_indices.push(row_idx);
+                }
+            }
+        }
+    }
+
+    let rem_budget = max_total.saturating_sub(selected_indices.len());
+    if rem_budget == 0 {
+        return selected_indices;
+    }
+    if selected_indices.is_empty() {
+        let bucket_quotas = compute_stratified_cluster_quotas(bucket_caps, rem_budget);
+        for (bucket, quota) in buckets.iter().zip(bucket_quotas) {
+            if quota == 0 {
+                continue;
+            }
+            for pos in crate::reader::search::select_strided_indices_pub(bucket.len(), quota) {
+                selected_indices.push(bucket[pos]);
+            }
+        }
+        return selected_indices;
+    }
+
+    let rem_buckets: [Vec<usize>; 10] = core::array::from_fn(|b| {
+        buckets[b]
+            .iter()
+            .copied()
+            .filter(|&idx| !is_selected[idx])
+            .collect()
+    });
+    let rem_caps: [usize; 10] = core::array::from_fn(|b| rem_buckets[b].len());
+    let bucket_quotas = compute_stratified_cluster_quotas(&rem_caps, rem_budget);
+    for (bucket, quota) in rem_buckets.iter().zip(bucket_quotas) {
+        if quota == 0 {
+            continue;
+        }
+        for pos in crate::reader::search::select_strided_indices_pub(bucket.len(), quota) {
+            selected_indices.push(bucket[pos]);
+        }
+    }
+    selected_indices
+}
+
 #[must_use]
 fn filter_and_stratify_scored_projected_rows(
     query_len: usize,
-    scored_rows: Vec<ScoredProjectedRow>,
+    mut scored_rows: Vec<ScoredProjectedRow>,
     max_total: usize,
 ) -> Vec<ExportedA3mRow> {
     if scored_rows.is_empty() || max_total == 0 || query_len == 0 {
@@ -907,11 +1230,14 @@ fn filter_and_stratify_scored_projected_rows(
         20
     };
 
+    infer_plan_free_secondary_domains(query_len, &mut scored_rows, min_cov_floor);
+
     let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
     let mut fallback_indices: Vec<usize> = Vec::new();
 
     for (idx, item) in scored_rows.iter().enumerate() {
-        if item.qcov >= min_cov_floor {
+        let passes_domain = item.domain_cov >= 50 && item.non_gap_cols >= 20;
+        if item.qcov >= min_cov_floor || passes_domain {
             let b = (usize::from(item.qid) / 10).min(9);
             buckets[b].push(idx);
         } else if item.qcov >= 20 {
@@ -933,17 +1259,8 @@ fn filter_and_stratify_scored_projected_rows(
             selected_indices.extend(fallback_indices.into_iter().take(need));
         }
     } else {
-        let bucket_quotas = compute_stratified_cluster_quotas(&bucket_caps, max_total);
-        for (bucket, quota) in buckets.iter().zip(bucket_quotas) {
-            if quota == 0 {
-                continue;
-            }
-            let strided_pos =
-                crate::reader::search::select_strided_indices_pub(bucket.len(), quota);
-            for pos in strided_pos {
-                selected_indices.push(bucket[pos]);
-            }
-        }
+        selected_indices =
+            select_stratified_with_domain_floors(&scored_rows, &buckets, &bucket_caps, max_total);
     }
 
     let rows: Vec<ExportedA3mRow> = scored_rows.into_iter().map(|s| s.row).collect();
@@ -1114,13 +1431,49 @@ fn align_centroid_for_projection(
     })
 }
 
+fn delta_query_span_1based(delta: &SequenceDelta) -> Option<(u16, u16)> {
+    use pvault_core::types::DeltaOp;
+    let mut q_pos = usize::from(delta.start_pos);
+    let mut first_q: Option<usize> = None;
+    let mut last_q = 0usize;
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = usize::from(len.get());
+                if first_q.is_none() {
+                    first_q = Some(q_pos + 1);
+                }
+                q_pos += n;
+                last_q = q_pos;
+            }
+            DeltaOp::Substitute { ranks } => {
+                if first_q.is_none() {
+                    first_q = Some(q_pos + 1);
+                }
+                q_pos += ranks.len();
+                last_q = q_pos;
+            }
+            DeltaOp::Delete { len } => {
+                q_pos += usize::from(len.get());
+            }
+            DeltaOp::Insert { .. } => {}
+        }
+    }
+    first_q.map(|fq| {
+        (
+            u16::try_from(fq).unwrap_or(u16::MAX),
+            u16::try_from(last_q.max(fq)).unwrap_or(u16::MAX),
+        )
+    })
+}
+
 fn rescue_member_with_direct_pssm<S: VaultStorage>(
     reader: &VaultReader<S>,
     tctx: &TransitiveQueryContext<'_>,
     dctx: &ClusterDecodeContext<'_>,
+    domain_span_0based: Option<(u16, u16)>,
     seq_id: SeqId,
-    trans_qcov: &mut u8,
-    trans_qid: &mut u8,
+    metrics: &mut ProjectedRowMetrics,
     a3m_ascii: &mut Vec<u8>,
 ) {
     let Some(pssm) = dctx.query_pssm else {
@@ -1135,7 +1488,7 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
             return;
         }
         let max_possible_qcov = (scratch.target_aa.len() * 100) / tctx.query.len().max(1);
-        if max_possible_qcov <= usize::from(*trans_qcov).saturating_add(5) {
+        if max_possible_qcov <= usize::from(metrics.qcov).saturating_add(5) {
             return;
         }
         let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
@@ -1156,11 +1509,16 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
         let Ok(direct_a3m) = transcode_to_a3m(tctx.query, &aln.query_to_centroid) else {
             return;
         };
-        let (direct_qcov, direct_qid) =
-            compute_projected_a3m_cov_and_qid(dctx.query_ascii, &direct_a3m);
-        if direct_qcov > *trans_qcov {
-            *trans_qcov = direct_qcov;
-            *trans_qid = direct_qid;
+        let direct_m =
+            compute_projected_a3m_metrics(dctx.query_ascii, &direct_a3m, domain_span_0based);
+        let improves = if domain_span_0based.is_some() {
+            direct_m.qcov >= 50 && direct_m.qcov > metrics.qcov
+                || direct_m.domain_cov > metrics.domain_cov
+        } else {
+            direct_m.qcov > metrics.qcov
+        };
+        if improves {
+            *metrics = direct_m;
             *a3m_ascii = direct_a3m;
         }
     });
@@ -1178,7 +1536,17 @@ fn decode_projected_cluster_members<S: VaultStorage>(
     let profile = reader.unpack_centroid_profile(cluster_id)?;
     let refined_q_to_c: Option<SequenceDelta> =
         if hit_pct_id < 50 && meta.member_count > 1 && dctx.query_pssm.is_some() {
-            Some(align_centroid_for_projection(dctx, &profile))
+            let cand = align_centroid_for_projection(dctx, &profile);
+            let keep = if let Some((ds0, de0)) = plan.domain_span_0based
+                && usize::from(de0.saturating_sub(ds0)) * 2 <= dctx.q_res.len()
+            {
+                delta_query_span_1based(&cand).is_some_and(|ref_span| {
+                    spans_1based_overlap(ref_span, (ds0.saturating_add(1), de0.max(1)), 10)
+                })
+            } else {
+                true
+            };
+            keep.then_some(cand)
         } else {
             None
         };
@@ -1205,6 +1573,8 @@ fn decode_projected_cluster_members<S: VaultStorage>(
         .query
         .rayon_grain_for_centroid_len(profile.residues.len());
     let seq_dir = reader.index_view().seq_dir();
+    let domain_span = plan.domain_span_0based;
+    let domain_group = Some(plan.domain_group);
 
     selected_raw_ids
         .par_iter()
@@ -1214,12 +1584,12 @@ fn decode_projected_cluster_members<S: VaultStorage>(
                 SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
             let mut a3m_ascii = Vec::with_capacity(dctx.q_res.len() + 16);
             reader.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut a3m_ascii)?;
-            let (mut qcov, mut qid) =
-                compute_projected_a3m_cov_and_qid(dctx.query_ascii, &a3m_ascii);
+            let mut m = compute_projected_a3m_metrics(dctx.query_ascii, &a3m_ascii, domain_span);
             if raw_id != meta.first_seq_id && dctx.query_pssm.is_some() {
-                let needs_rescue = if qcov < 50 {
+                let is_well_covered_subdomain = domain_span.is_some() && m.domain_cov >= 80;
+                let needs_rescue = if !is_well_covered_subdomain && m.qcov < 50 {
                     true
-                } else if hit_pct_id < 35 && qcov < 60 {
+                } else if hit_pct_id < 35 && m.qcov < 60 && !is_well_covered_subdomain {
                     seq_dir
                         .member_delta_attrs(seq_id, cluster_id, meta.first_seq_id)
                         .is_none_or(|(_, pct_id_to_c, _)| pct_id_to_c < 65)
@@ -1231,9 +1601,9 @@ fn decode_projected_cluster_members<S: VaultStorage>(
                         reader,
                         &tctx,
                         dctx,
+                        domain_span,
                         seq_id,
-                        &mut qcov,
-                        &mut qid,
+                        &mut m,
                         &mut a3m_ascii,
                     );
                 }
@@ -1245,8 +1615,13 @@ fn decode_projected_cluster_members<S: VaultStorage>(
                     header,
                     a3m_ascii,
                 },
-                qcov,
-                qid,
+                qcov: m.qcov,
+                qid: m.qid,
+                domain_cov: m.domain_cov,
+                domain_group,
+                non_gap_cols: m.non_gap_cols,
+                first_q_col: m.first_q_col,
+                last_q_col: m.last_q_col,
             })
         })
         .collect()
@@ -1507,5 +1882,108 @@ mod tests {
             ],
             "100%-identical 50%-coverage fragment (20 >= 16 shared non-gap columns) must be demoted behind diverse Tier-1 lineages"
         );
+    }
+
+    #[test]
+    fn test_two_domain_500aa_query_retains_100aa_secondary_domain_homologs() -> anyhow::Result<()> {
+        use super::{MultiClusterMsaQuery, VaultColabFoldExt};
+        use pvault_core::types::{Residue, TopologyMode};
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::fmt::Write as _;
+        use std::io::Cursor;
+
+        // 500-aa query: 350-aa Domain A (70% global cov) + 50-aa linker + 100-aa Domain B (20% global cov)
+        let dom_a_pat = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+        let dom_a: Vec<u8> = dom_a_pat.iter().copied().cycle().take(350).collect();
+        let linker: Vec<u8> = b"GGGGS".iter().copied().cycle().take(50).collect();
+        let dom_b_pat = b"HPHWFRKCLVNDYTWQSMPCVGHKLMNPQRTWYCFGHIKLMNPQRSTVWY";
+        let dom_b: Vec<u8> = dom_b_pat.iter().copied().cycle().take(100).collect();
+        let mut query_ascii = Vec::with_capacity(500);
+        query_ascii.extend_from_slice(&dom_a);
+        query_ascii.extend_from_slice(&linker);
+        query_ascii.extend_from_slice(&dom_b);
+        assert_eq!(query_ascii.len(), 500);
+
+        // 1) Plan-free `filter_and_stratify_projected_rows`: 70 Domain A homologs + 8 Domain B homologs
+        let mut raw_rows = Vec::with_capacity(78);
+        for i in 0..70u32 {
+            let mut a3m = dom_a.clone();
+            a3m[usize::try_from(i).unwrap() % 350] = b'A';
+            a3m.resize(500, b'-');
+            raw_rows.push(ExportedA3mRow {
+                seq_id: SeqId::new(i + 1),
+                header: format!(">domA_{i}"),
+                a3m_ascii: a3m,
+            });
+        }
+        for j in 0..8u32 {
+            let mut a3m = vec![b'-'; 400];
+            let mut db = dom_b.clone();
+            db[usize::try_from(j).unwrap() % 100] = b'V';
+            a3m.extend_from_slice(&db);
+            raw_rows.push(ExportedA3mRow {
+                seq_id: SeqId::new(100 + j),
+                header: format!(">domB_{j}"),
+                a3m_ascii: a3m,
+            });
+        }
+        let filtered = filter_and_stratify_projected_rows(&query_ascii, raw_rows, 200);
+        let retained_dom_b = filtered
+            .iter()
+            .filter(|r| r.header.starts_with(">domB_"))
+            .count();
+        assert_eq!(
+            retained_dom_b, 8,
+            "All 8 homologs of 100-aa Domain B must survive global >=50% filter on 500-aa query"
+        );
+
+        // 2) Full end-to-end `synthesize_query_msa` across a synthetic 2-family `.pvault`
+        let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID DomA_350\n#=GF AC PF20001.1\n");
+        let dom_a_str = std::str::from_utf8(&dom_a)?;
+        for i in 0..68usize {
+            let mut s = dom_a.clone();
+            s[i % 350] = b'A';
+            let _ = writeln!(sto, "DOMA_{i:02}/1-350 {}", std::str::from_utf8(&s)?);
+        }
+        let _ = writeln!(sto, "DOMA_WT/1-350 {dom_a_str}\n//");
+        sto.push_str("# STOCKHOLM 1.0\n#=GF ID DomB_100\n#=GF AC PF20002.1\n");
+        for j in 0..6usize {
+            let mut s = dom_b.clone();
+            if j > 0 {
+                s[j % 100] = b'V';
+            }
+            let _ = writeln!(sto, "DOMB_{j:02}/1-100 {}", std::str::from_utf8(&s)?);
+        }
+        sto.push_str("//\n");
+
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("colabfold_2dom.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let q_res: Vec<Residue> = query_ascii
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("valid"))
+            .collect();
+        let bundle = reader.synthesize_query_msa(&MultiClusterMsaQuery::new("101", &q_res))?;
+        assert_eq!(bundle.matched_clusters.len(), 2);
+        let has_dom_a = bundle
+            .member_rows
+            .iter()
+            .any(|r| r.header.contains("DOMA_"));
+        let has_dom_b = bundle
+            .member_rows
+            .iter()
+            .any(|r| r.header.contains("DOMB_"));
+        assert!(
+            has_dom_a && has_dom_b,
+            "Synthesized MSA must retain both DomA and DomB rows"
+        );
+        Ok(())
     }
 }

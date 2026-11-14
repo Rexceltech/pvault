@@ -355,3 +355,134 @@ fn test_rans_decode_lut_exhaustive_4096_slots() {
         }
     }
 }
+
+#[test]
+fn test_70k_insert_roundtrip() {
+    use core::num::NonZeroU16;
+    use pvault_codec::delta_codec::{decode_record_to_a3m_sliced_into, try_encode_delta_record};
+    use pvault_core::delta::{DeltaEncoder, strip_a3m_row};
+    use pvault_core::types::{DeltaOp, Span0};
+
+    let tables = FrozenStaticCdfTables::default_biological();
+    let centroid_4 = vec![Residue::M, Residue::K, Residue::L, Residue::A];
+    let ent_4 = vec![EntropyBin::Conserved; 4];
+    let ins_70k: Vec<Residue> = (0..70_000u32)
+        .map(|i| Residue::from_u8(u8::try_from(i % 20).unwrap()).unwrap())
+        .collect();
+
+    let mut enc = DeltaEncoder::new();
+    enc.emit_match_run(NonZeroU16::new(2).unwrap()).unwrap();
+    enc.emit_insert_slice(&ins_70k).unwrap();
+    enc.emit_match_run(NonZeroU16::new(2).unwrap()).unwrap();
+    let split_delta = enc.into_delta();
+    assert_eq!(split_delta.ops.len(), 4);
+
+    let unsplit_delta = SequenceDelta {
+        start_pos: 0,
+        ops: vec![
+            DeltaOp::Match {
+                len: NonZeroU16::new(2).unwrap(),
+            },
+            DeltaOp::Insert {
+                residues: ins_70k.clone(),
+            },
+            DeltaOp::Match {
+                len: NonZeroU16::new(2).unwrap(),
+            },
+        ],
+    };
+
+    for delta in [&split_delta, &unsplit_delta] {
+        let rec = try_encode_delta_record(&tables, &centroid_4, &ent_4, 100, delta).unwrap();
+        assert_eq!(u16::from_le_bytes([rec[2], rec[3]]), 4);
+
+        let mut seq_out = Vec::new();
+        decode_record_to_sequence_into(&tables, &centroid_4, &ent_4, 100, &rec, &mut seq_out)
+            .unwrap();
+        assert_eq!(seq_out.len(), 70_004);
+        assert_eq!(&seq_out[..2], &[Residue::M, Residue::K]);
+        assert_eq!(&seq_out[2..70_002], ins_70k.as_slice());
+        assert_eq!(&seq_out[70_002..], &[Residue::L, Residue::A]);
+
+        let mut a3m_out = Vec::new();
+        decode_record_to_a3m_into(&tables, &centroid_4, &ent_4, 100, &rec, &mut a3m_out).unwrap();
+        assert_eq!(strip_a3m_row(&a3m_out).unwrap(), seq_out);
+
+        let mut sliced_out = Vec::new();
+        decode_record_to_a3m_sliced_into(
+            &tables,
+            &centroid_4,
+            &ent_4,
+            100,
+            &rec,
+            Span0::from_raw(1, 2).unwrap(),
+            &mut sliced_out,
+        )
+        .unwrap();
+        assert_eq!(sliced_out.len(), 70_002);
+        assert_eq!(sliced_out[0], b'K');
+        assert_eq!(*sliced_out.last().unwrap(), b'L');
+    }
+}
+
+#[test]
+fn test_70k_substitute_and_op_count_overflow_guard() {
+    use core::num::NonZeroU16;
+    use pvault_codec::delta_codec::try_encode_delta_record;
+    use pvault_core::types::DeltaOp;
+
+    let tables = FrozenStaticCdfTables::default_biological();
+    let centroid_70k: Vec<Residue> = (0..70_000u32)
+        .map(|i| Residue::from_u8(u8::try_from(i % 20).unwrap()).unwrap())
+        .collect();
+    let ent_70k: Vec<EntropyBin> = (0..70_000u32)
+        .map(|i| EntropyBin::from_u2(u8::try_from(i % 4).unwrap()))
+        .collect();
+    let ranks_70k: Vec<SubRank> = (0..70_000u32)
+        .map(|i| SubRank::from_u8(u8::try_from(i % 8).unwrap()).unwrap())
+        .collect();
+    let expected_sub_seq: Vec<Residue> = centroid_70k
+        .iter()
+        .zip(ranks_70k.iter())
+        .map(|(&c, &r)| decode_sub_rank(c, r))
+        .collect();
+    let unsplit_sub = SequenceDelta {
+        start_pos: 0,
+        ops: vec![DeltaOp::Substitute { ranks: ranks_70k }],
+    };
+    let rec_sub =
+        try_encode_delta_record(&tables, &centroid_70k, &ent_70k, 50, &unsplit_sub).unwrap();
+    assert_eq!(u16::from_le_bytes([rec_sub[2], rec_sub[3]]), 2);
+
+    let mut sub_seq_out = Vec::new();
+    decode_record_to_sequence_into(
+        &tables,
+        &centroid_70k,
+        &ent_70k,
+        50,
+        &rec_sub,
+        &mut sub_seq_out,
+    )
+    .unwrap();
+    assert_eq!(sub_seq_out, expected_sub_seq);
+
+    let mut overflow_ops = Vec::with_capacity(65_536);
+    for i in 0..65_536usize {
+        if i % 2 == 0 {
+            overflow_ops.push(DeltaOp::Match {
+                len: NonZeroU16::MIN,
+            });
+        } else {
+            overflow_ops.push(DeltaOp::Delete {
+                len: NonZeroU16::MIN,
+            });
+        }
+    }
+    let overflow_delta = SequenceDelta {
+        start_pos: 0,
+        ops: overflow_ops,
+    };
+    assert!(
+        try_encode_delta_record(&tables, &centroid_70k, &ent_70k, 50, &overflow_delta).is_err()
+    );
+}

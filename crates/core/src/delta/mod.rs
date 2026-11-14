@@ -236,9 +236,9 @@ pub struct EncodedMemberDelta {
 pub struct DeltaEncoder {
     phase: DeltaEncodingPhase,
     ops: Vec<DeltaOp>,
-    matches: u16,
-    subs: u16,
-    seq_len: u16,
+    matches: u32,
+    subs: u32,
+    seq_len: u32,
 }
 
 impl Default for DeltaEncoder {
@@ -294,30 +294,49 @@ impl DeltaEncoder {
         }
     }
 
+    /// Emits `count` centroid deletions, splitting runs `> 65,535` into `u16::MAX` chunks.
+    #[inline]
+    pub fn emit_delete_usize(&mut self, mut count: usize) {
+        while count > 0 {
+            let chunk = u16::try_from(count).unwrap_or(u16::MAX);
+            if let Some(nz) = NonZeroU16::new(chunk) {
+                self.emit_delete_run(nz);
+            }
+            count -= usize::from(chunk);
+        }
+    }
+
     /// Emits a single centroid deletion column (`'-'`).
     #[inline]
     pub fn emit_delete_one(&mut self) {
         self.emit_delete_run(NonZeroU16::MIN);
     }
 
-    /// Emits a contiguous slice of member insertions in $O(1)$ slice copy time.
+    /// Emits a contiguous slice of member insertions, chunking runs at `u16::MAX` (`65,535`).
     #[inline]
     pub fn emit_insert_slice(&mut self, residues: &[Residue]) -> anyhow::Result<()> {
         if residues.is_empty() {
             return Ok(());
         }
         self.transition_to_active();
-        let add_len = u16::try_from(residues.len())
-            .map_err(|_| anyhow::anyhow!("Insert slice length exceeds u16::MAX"))?;
+        let add_len = u32::try_from(residues.len())
+            .map_err(|_| anyhow::anyhow!("Insert slice length exceeds u32::MAX"))?;
         self.seq_len = self
             .seq_len
             .checked_add(add_len)
-            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u16::MAX"))?;
-        if let Some(DeltaOp::Insert { residues: existing }) = self.ops.last_mut() {
-            existing.extend_from_slice(residues);
-        } else {
+            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u32::MAX"))?;
+        let max_chunk = usize::from(u16::MAX);
+        let mut rest = residues;
+        if let Some(DeltaOp::Insert { residues: existing }) = self.ops.last_mut()
+            && existing.len() < max_chunk
+        {
+            let take = (max_chunk - existing.len()).min(rest.len());
+            existing.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+        }
+        for chunk in rest.chunks(max_chunk) {
             self.ops.push(DeltaOp::Insert {
-                residues: residues.to_vec(),
+                residues: chunk.to_vec(),
             });
         }
         Ok(())
@@ -330,7 +349,7 @@ impl DeltaEncoder {
         self.seq_len = self
             .seq_len
             .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u16::MAX"))?;
+            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u32::MAX"))?;
         push_insert(&mut self.ops, target_aa);
         Ok(())
     }
@@ -340,12 +359,26 @@ impl DeltaEncoder {
     pub fn emit_match_run(&mut self, len: NonZeroU16) -> anyhow::Result<()> {
         self.transition_to_active();
         let n = len.get();
+        let n_u32 = u32::from(n);
         self.seq_len = self
             .seq_len
-            .checked_add(n)
-            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u16::MAX"))?;
+            .checked_add(n_u32)
+            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u32::MAX"))?;
         push_match(&mut self.ops, n);
-        self.matches = self.matches.saturating_add(n);
+        self.matches = self.matches.saturating_add(n_u32);
+        Ok(())
+    }
+
+    /// Emits `count` matching columns, splitting runs `> 65,535` into `u16::MAX` chunks.
+    #[inline]
+    pub fn emit_match_usize(&mut self, mut count: usize) -> anyhow::Result<()> {
+        while count > 0 {
+            let chunk = u16::try_from(count).unwrap_or(u16::MAX);
+            if let Some(nz) = NonZeroU16::new(chunk) {
+                self.emit_match_run(nz)?;
+            }
+            count -= usize::from(chunk);
+        }
         Ok(())
     }
 
@@ -360,7 +393,7 @@ impl DeltaEncoder {
         self.seq_len = self
             .seq_len
             .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u16::MAX"))?;
+            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u32::MAX"))?;
         if ref_aa != target_aa
             && let Some(rank) = encode_sub_rank(ref_aa, target_aa)
         {
@@ -398,33 +431,43 @@ impl DeltaEncoder {
             return Ok(());
         }
         self.transition_to_active();
-        let add_len = u16::try_from(ref_slice.len())
-            .map_err(|_| anyhow::anyhow!("Match/Sub slice length exceeds u16::MAX"))?;
+        let add_len = u32::try_from(ref_slice.len())
+            .map_err(|_| anyhow::anyhow!("Match/Sub slice length exceeds u32::MAX"))?;
         self.seq_len = self
             .seq_len
             .checked_add(add_len)
-            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u16::MAX"))?;
+            .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u32::MAX"))?;
 
         let mut match_run = 0u16;
         for (c, (&ref_aa, &target_aa)) in ref_slice.iter().zip(target_slice.iter()).enumerate() {
             col_counts.increment_col(c_offset + c, target_aa.as_usize());
             if ref_aa == target_aa {
+                if match_run == u16::MAX {
+                    push_match(&mut self.ops, u16::MAX);
+                    self.matches = self.matches.saturating_add(u32::from(u16::MAX));
+                    match_run = 0;
+                }
                 match_run += 1;
             } else if let Some(rank) = encode_sub_rank(ref_aa, target_aa) {
                 if match_run > 0 {
                     push_match(&mut self.ops, match_run);
-                    self.matches = self.matches.saturating_add(match_run);
+                    self.matches = self.matches.saturating_add(u32::from(match_run));
                     match_run = 0;
                 }
                 push_substitute(&mut self.ops, rank);
                 self.subs = self.subs.saturating_add(1);
             } else {
+                if match_run == u16::MAX {
+                    push_match(&mut self.ops, u16::MAX);
+                    self.matches = self.matches.saturating_add(u32::from(u16::MAX));
+                    match_run = 0;
+                }
                 match_run += 1;
             }
         }
         if match_run > 0 {
             push_match(&mut self.ops, match_run);
-            self.matches = self.matches.saturating_add(match_run);
+            self.matches = self.matches.saturating_add(u32::from(match_run));
         }
         Ok(())
     }
@@ -433,9 +476,9 @@ impl DeltaEncoder {
     #[inline]
     #[must_use]
     pub fn finish(self, centroid_len: usize) -> EncodedMemberDelta {
-        let matches = usize::from(self.matches);
-        let subs = usize::from(self.subs);
-        let aligned_cols = matches + subs;
+        let matches = usize::try_from(self.matches).unwrap_or(usize::MAX);
+        let subs = usize::try_from(self.subs).unwrap_or(usize::MAX);
+        let aligned_cols = matches.saturating_add(subs);
         let (pct_id, cov) = if let Some(cov_raw) = (aligned_cols * 100).checked_div(centroid_len) {
             let pid = (matches * 100)
                 .checked_div(aligned_cols)
@@ -449,7 +492,7 @@ impl DeltaEncoder {
                 start_pos: self.phase.start_pos(),
                 ops: self.ops,
             },
-            seq_len: self.seq_len,
+            seq_len: u16::try_from(self.seq_len).unwrap_or(u16::MAX),
             pct_id,
             cov,
         }
@@ -555,6 +598,9 @@ pub fn decode_cigar_to_delta_into<C: ColumnCountSlice + ?Sized>(
         }
     }
 
+    if encoder.seq_len > u32::from(u16::MAX) {
+        anyhow::bail!("Member sequence length exceeds u16::MAX");
+    }
     let encoded = encoder.finish(centroid.len());
     *ops_out = encoded.delta.ops;
     Ok(DecodedCigarStats {
@@ -976,36 +1022,48 @@ where
 }
 
 #[inline]
-pub(super) fn push_match(ops: &mut Vec<DeltaOp>, count: u16) {
-    let Some(nz_count) = NonZeroU16::new(count) else {
-        return;
-    };
-    if let Some(DeltaOp::Match { len }) = ops.last_mut()
-        && let Some(new_len) = len.checked_add(count)
-    {
-        *len = new_len;
+pub(super) fn push_match(ops: &mut Vec<DeltaOp>, mut count: u16) {
+    if count == 0 {
         return;
     }
-    ops.push(DeltaOp::Match { len: nz_count });
+    if let Some(DeltaOp::Match { len }) = ops.last_mut()
+        && len.get() < u16::MAX
+    {
+        let add = count.min(u16::MAX - len.get());
+        if let Some(new_len) = NonZeroU16::new(len.get() + add) {
+            *len = new_len;
+        }
+        count -= add;
+    }
+    if let Some(nz_count) = NonZeroU16::new(count) {
+        ops.push(DeltaOp::Match { len: nz_count });
+    }
 }
 
 #[inline]
-pub(super) fn push_delete(ops: &mut Vec<DeltaOp>, count: u16) {
-    let Some(nz_count) = NonZeroU16::new(count) else {
-        return;
-    };
-    if let Some(DeltaOp::Delete { len }) = ops.last_mut()
-        && let Some(new_len) = len.checked_add(count)
-    {
-        *len = new_len;
+pub(super) fn push_delete(ops: &mut Vec<DeltaOp>, mut count: u16) {
+    if count == 0 {
         return;
     }
-    ops.push(DeltaOp::Delete { len: nz_count });
+    if let Some(DeltaOp::Delete { len }) = ops.last_mut()
+        && len.get() < u16::MAX
+    {
+        let add = count.min(u16::MAX - len.get());
+        if let Some(new_len) = NonZeroU16::new(len.get() + add) {
+            *len = new_len;
+        }
+        count -= add;
+    }
+    if let Some(nz_count) = NonZeroU16::new(count) {
+        ops.push(DeltaOp::Delete { len: nz_count });
+    }
 }
 
 #[inline]
 pub(super) fn push_substitute(ops: &mut Vec<DeltaOp>, rank: SubRank) {
-    if let Some(DeltaOp::Substitute { ranks }) = ops.last_mut() {
+    if let Some(DeltaOp::Substitute { ranks }) = ops.last_mut()
+        && ranks.len() < usize::from(u16::MAX)
+    {
         ranks.push(rank);
         return;
     }
@@ -1014,7 +1072,9 @@ pub(super) fn push_substitute(ops: &mut Vec<DeltaOp>, rank: SubRank) {
 
 #[inline]
 pub(super) fn push_insert(ops: &mut Vec<DeltaOp>, res: Residue) {
-    if let Some(DeltaOp::Insert { residues }) = ops.last_mut() {
+    if let Some(DeltaOp::Insert { residues }) = ops.last_mut()
+        && residues.len() < usize::from(u16::MAX)
+    {
         residues.push(res);
         return;
     }
@@ -1024,17 +1084,21 @@ pub(super) fn push_insert(ops: &mut Vec<DeltaOp>, res: Residue) {
 }
 
 /// Projects a member [`SequenceDelta`] onto `0..centroid.len()` column states (`Option<Residue>`)
-/// and per-column insertion lengths (`u16`) in $O(|\text{ops}|)$ time.
+/// and per-column post-residue insertion lengths (`u16`) in $O(|\text{ops}|)$ time, returning
+/// the pre-alignment N-terminal overhang insertion length (`n_term_ins_len`, `I_0`,
+/// `INV-DELTA-I0-DISAMBIGUATION`).
 pub fn project_delta_columns(
     centroid: &[Residue],
     delta: &SequenceDelta,
     col_residues: &mut [Option<Residue>],
     col_ins_len: &mut [u16],
-) {
+) -> u16 {
     col_residues.fill(None);
     col_ins_len.fill(0);
     let c_len = centroid.len();
     let mut c_pos = usize::from(delta.start_pos);
+    let mut has_aligned_col = false;
+    let mut n_term_ins_len = 0u16;
 
     for op in &delta.ops {
         match op {
@@ -1045,6 +1109,7 @@ pub fn project_delta_columns(
                     col_residues[col] = Some(centroid[col]);
                 }
                 c_pos = c_pos.saturating_add(n);
+                has_aligned_col = true;
             }
             DeltaOp::Substitute { ranks } => {
                 for &rank in ranks {
@@ -1053,18 +1118,99 @@ pub fn project_delta_columns(
                     }
                     c_pos = c_pos.saturating_add(1);
                 }
+                if !ranks.is_empty() {
+                    has_aligned_col = true;
+                }
             }
             DeltaOp::Delete { len } => {
                 let n = usize::from(len.get());
                 c_pos = c_pos.saturating_add(n);
             }
             DeltaOp::Insert { residues } => {
-                if c_len > 0 {
-                    let target_col = c_pos.saturating_sub(1).min(c_len - 1);
-                    let ins_n = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+                let ins_n = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+                if !has_aligned_col {
+                    n_term_ins_len = n_term_ins_len.saturating_add(ins_n);
+                } else if c_pos >= 1 && (c_pos - 1) < c_len {
+                    let target_col = c_pos - 1;
                     col_ins_len[target_col] = col_ins_len[target_col].saturating_add(ins_n);
                 }
             }
         }
+    }
+    n_term_ins_len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_encoder_splits_70k_insert_and_substitute_runs_at_u16_max() {
+        let ins_70k = vec![Residue::G; 70_000];
+        let mut enc_ins = DeltaEncoder::new();
+        enc_ins
+            .emit_insert_slice(&ins_70k)
+            .expect("70k insert slice");
+        let delta_ins = enc_ins.into_delta();
+        assert_eq!(delta_ins.ops.len(), 2);
+        assert!(matches!(
+            &delta_ins.ops[0],
+            DeltaOp::Insert { residues } if residues.len() == 65_535
+        ));
+        assert!(matches!(
+            &delta_ins.ops[1],
+            DeltaOp::Insert { residues } if residues.len() == 4_465
+        ));
+        let decoded = decode_sequence(&[], &delta_ins).expect("decode 70k insert");
+        assert_eq!(decoded, ins_70k);
+
+        let centroid = vec![Residue::A; 70_000];
+        let member = vec![Residue::V; 70_000];
+        let mut enc_sub = DeltaEncoder::new();
+        for (&r, &t) in centroid.iter().zip(member.iter()) {
+            enc_sub.emit_match_or_sub_one(r, t).expect("sub one");
+        }
+        let delta_sub = enc_sub.into_delta();
+        assert_eq!(delta_sub.ops.len(), 2);
+        assert!(matches!(
+            &delta_sub.ops[0],
+            DeltaOp::Substitute { ranks } if ranks.len() == 65_535
+        ));
+        assert!(matches!(
+            &delta_sub.ops[1],
+            DeltaOp::Substitute { ranks } if ranks.len() == 4_465
+        ));
+        let decoded_sub = decode_sequence(&centroid, &delta_sub).expect("decode 70k sub");
+        assert_eq!(decoded_sub, member);
+    }
+
+    #[test]
+    fn project_delta_columns_disambiguates_leading_i0_and_pre_alignment_overhang() {
+        let centroid = vec![Residue::M, Residue::K, Residue::L, Residue::A];
+        let mut col_res = vec![None; centroid.len()];
+        let mut col_ins = vec![0u16; centroid.len()];
+
+        let delta_i0 = extract_delta_from_a3m(&centroid, b"ggMKLA").expect("a3m ggMKLA");
+        let n_term_i0 = project_delta_columns(&centroid, &delta_i0, &mut col_res, &mut col_ins);
+        assert_eq!(n_term_i0, 2);
+        assert_eq!(col_ins, vec![0, 0, 0, 0]);
+
+        let delta_post0 = extract_delta_from_a3m(&centroid, b"MggKLA").expect("a3m MggKLA");
+        let n_term_post0 =
+            project_delta_columns(&centroid, &delta_post0, &mut col_res, &mut col_ins);
+        assert_eq!(n_term_post0, 0);
+        assert_eq!(col_ins, vec![2, 0, 0, 0]);
+
+        let delta_both = extract_delta_from_a3m(&centroid, b"aaaMbbKLA").expect("a3m aaaMbbKLA");
+        let n_term_both = project_delta_columns(&centroid, &delta_both, &mut col_res, &mut col_ins);
+        assert_eq!(n_term_both, 3);
+        assert_eq!(col_ins, vec![2, 0, 0, 0]);
+
+        let delta_overhang = extract_delta_from_a3m(&centroid, b"--ggLA").expect("a3m --ggLA");
+        assert_eq!(delta_overhang.start_pos, 2);
+        let n_term_overhang =
+            project_delta_columns(&centroid, &delta_overhang, &mut col_res, &mut col_ins);
+        assert_eq!(n_term_overhang, 2);
+        assert_eq!(col_ins, vec![0, 0, 0, 0]);
     }
 }

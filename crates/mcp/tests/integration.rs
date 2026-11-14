@@ -258,7 +258,7 @@ fn verify_materialization_and_lookup_turns(
                 "output_path": sliced_a3m.to_str().unwrap(),
                 "where": "tax_id = 9606",
                 "col_start": 0,
-                "col_len": 10,
+                "col_count": 10,
                 "header_format": "accession"
             }
         }),

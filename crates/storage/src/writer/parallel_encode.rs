@@ -2,7 +2,7 @@
 
 use super::{IngestCluster, IngestMember};
 use crate::metadata::PreDecomposedMemberMeta;
-use pvault_codec::delta_codec::{DeltaEncodeScratch, encode_delta_record_with_scratch};
+use pvault_codec::delta_codec::{DeltaEncodeScratch, try_encode_delta_record_with_scratch};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::delta::decode_sequence_into;
 use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
@@ -350,7 +350,7 @@ fn encode_non_centroid_member_delta_and_biophys(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Non-centroid member missing SequenceDelta"))?;
     let rec_start = cluster_delta_buf.len();
-    encode_delta_record_with_scratch(
+    try_encode_delta_record_with_scratch(
         tables,
         &cluster.centroid,
         &cluster.col_entropy_bins,
@@ -358,7 +358,7 @@ fn encode_non_centroid_member_delta_and_biophys(
         delta,
         rans_scratch,
         cluster_delta_buf,
-    );
+    )?;
     let rec_len = cluster_delta_buf.len() - rec_start;
     let bio = if let Some(pre_bio) = member.pre_biophys {
         pre_bio

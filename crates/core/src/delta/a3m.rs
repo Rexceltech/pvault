@@ -3,7 +3,6 @@
 use super::DeltaEncoder;
 use crate::blosum::decode_sub_rank;
 use crate::types::{DeltaOp, Residue, SequenceDelta, SubRank};
-use core::num::NonZeroU16;
 
 /// Extracts `SequenceDelta` from an `.a3m` row string (`&[u8]`) against a known reference `centroid: &[Residue]`.
 pub fn extract_delta_from_a3m(
@@ -329,9 +328,7 @@ pub fn compose_delta(
                 );
             }
             composer.q_pos = q_end;
-            if let Some(nz) = NonZeroU16::new(u16::try_from(del_len).unwrap_or(u16::MAX)) {
-                composer.encoder.emit_delete_run(nz);
-            }
+            composer.encoder.emit_delete_usize(del_len);
             continue;
         }
 
@@ -417,17 +414,13 @@ impl<'a> A3mRunComposer<'a> {
                 CmCentroidRun::Deleted { .. },
             ) => {
                 let _ = self.advance_query_slice(step)?;
-                if let Some(nz) = NonZeroU16::new(u16::try_from(step).unwrap_or(u16::MAX)) {
-                    self.encoder.emit_delete_run(nz);
-                }
+                self.encoder.emit_delete_usize(step);
             }
             (QcCentroidRun::Match { .. }, CmCentroidRun::Match { .. }) => {
                 let q_slice = self.advance_query_slice(step)?;
                 let c_slice = &self.centroid[c_pos..c_pos + step];
                 if q_slice == c_slice {
-                    if let Some(nz) = NonZeroU16::new(u16::try_from(step).unwrap_or(u16::MAX)) {
-                        self.encoder.emit_match_run(nz)?;
-                    }
+                    self.encoder.emit_match_usize(step)?;
                 } else {
                     for (&q_aa, &c_aa) in q_slice.iter().zip(c_slice.iter()) {
                         self.encoder.emit_match_or_sub_one(q_aa, c_aa)?;
@@ -472,9 +465,7 @@ fn drain_trailing_composition(
                 anyhow::bail!("Trailing q_to_c Delete exceeds query length");
             }
             *q_pos = q_end;
-            if let Some(nz) = NonZeroU16::new(u16::try_from(del_len).unwrap_or(u16::MAX)) {
-                encoder.emit_delete_run(nz);
-            }
+            encoder.emit_delete_usize(del_len);
         } else {
             anyhow::bail!("Unexpected extra centroid-producing op in q_to_c after centroid end");
         }
@@ -482,9 +473,7 @@ fn drain_trailing_composition(
     if *q_pos < query.len() {
         let rem = query.len() - *q_pos;
         *q_pos = query.len();
-        if let Some(nz) = NonZeroU16::new(u16::try_from(rem).unwrap_or(u16::MAX)) {
-            encoder.emit_delete_run(nz);
-        }
+        encoder.emit_delete_usize(rem);
     }
     cm_iter.drain_pending_inserts(encoder)?;
     Ok(())

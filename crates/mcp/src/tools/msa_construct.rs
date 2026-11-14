@@ -35,7 +35,7 @@ struct MsaMaterializeContext<'a, S: VaultStorage> {
     min_pct: Percentage,
     min_cov: Percentage,
     col_start: Option<u16>,
-    col_len: Option<u16>,
+    col_count: Option<u16>,
     header_format: McpHeaderFormat,
     sdp_constraints: &'a [ColumnConstraint],
     subsampling: MsaSubsamplingMode,
@@ -170,7 +170,7 @@ impl<S: VaultStorage> McpServer<S> {
                 min_pct_id,
                 min_cov,
                 col_start,
-                col_len,
+                col_count,
                 query_residues,
                 header_format,
                 sdp_constraints,
@@ -210,7 +210,7 @@ impl<S: VaultStorage> McpServer<S> {
                     min_pct: min_pct_id,
                     min_cov,
                     col_start,
-                    col_len,
+                    col_count,
                     header_format,
                     sdp_constraints: &sdp_constraints,
                     subsampling,
@@ -237,10 +237,10 @@ impl<S: VaultStorage> McpServer<S> {
             .cluster_meta(cluster_id)
             .ok_or_else(|| anyhow::anyhow!("Cluster {} not found", cluster_id.get()))?;
 
-        let raw_cols = match (ctx.col_start, ctx.col_len) {
+        let raw_cols = match (ctx.col_start, ctx.col_count) {
             (Some(s), Some(l)) => {
                 if l == 0 {
-                    anyhow::bail!("col_len must be > 0");
+                    anyhow::bail!("col_count must be > 0");
                 }
                 if s == u16::MAX {
                     anyhow::bail!("col_start out of bounds");
@@ -256,7 +256,7 @@ impl<S: VaultStorage> McpServer<S> {
             }
             (None, Some(l)) => {
                 if l == 0 {
-                    anyhow::bail!("col_len must be > 0");
+                    anyhow::bail!("col_count must be > 0");
                 }
                 Some((0, l))
             }

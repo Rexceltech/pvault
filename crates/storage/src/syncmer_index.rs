@@ -1874,6 +1874,7 @@ impl SyncmerClusterIndex for Vec<pvault_core::types::RawClusterMeta> {
 pub struct SyncmerBatchQuerySpec<'a> {
     pub buckets: &'a [SyncmerBucketId],
     pub query_len: usize,
+    pub centroid_len_bounds: Option<(u16, u16)>,
     pub excluded_clusters: Option<&'a roaring::RoaringBitmap>,
     pub shortlist_gate: usize,
 }
@@ -2069,7 +2070,9 @@ fn build_batch_query_ctxs<'a, I: SyncmerClusterIndex + ?Sized>(
         .iter()
         .map(|&spec_idx| {
             let spec = &specs[spec_idx];
-            let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(spec.query_len);
+            let (min_centroid_len, max_centroid_len) = spec
+                .centroid_len_bounds
+                .unwrap_or_else(|| homolog_centroid_len_bounds(spec.query_len));
             let min_syncmer_hits: u8 =
                 if spec.buckets.len() >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS {
                     2
@@ -2199,34 +2202,32 @@ pub fn query_syncmer_shortlist_batch<I: SyncmerClusterIndex + ?Sized>(
     results
 }
 
-/// Evaluates Stage-0 `SyncmerIndex` shortlisting from pre-extracted (or PSSM-expanded / `State3Di`)
-/// deduplicated `query_buckets` with optional `candidate_seqs` and `excluded_clusters` filtering
-/// (`INV-PASS2-PSSM-SYNCMER-EXPAND-3` & `INV-P3D-3DI-SYNCMER-SHORTLIST-1`).
+/// Evaluates Stage-0 `SyncmerIndex` shortlisting from a [`SyncmerBatchQuerySpec`], honoring
+/// explicit `centroid_len_bounds` when set (`INV-MULTIDOMAIN-QUERY-COVERAGE`).
 #[must_use]
-pub fn query_syncmer_shortlist_from_buckets<I: SyncmerClusterIndex + ?Sized>(
+pub fn query_syncmer_shortlist_for_spec<I: SyncmerClusterIndex + ?Sized>(
     view: SyncmerIndexView<'_>,
-    query_buckets: &[SyncmerBucketId],
-    query_len: usize,
+    spec: &SyncmerBatchQuerySpec<'_>,
     index: &I,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
-    excluded_clusters: Option<&roaring::RoaringBitmap>,
-    shortlist_gate: usize,
 ) -> Option<Vec<usize>> {
     let total_clusters = index.num_clusters();
-    if query_len < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= shortlist_gate {
+    if spec.query_len < SYNCMER_BYPASS_QUERY_LEN || total_clusters <= spec.shortlist_gate {
         return None;
     }
     let num_shards = view.shards().len();
-    if query_buckets.is_empty() || num_shards == 0 {
+    if spec.buckets.is_empty() || num_shards == 0 {
         return None;
     }
-    let presliced = preslice_bucket_runs_by_shard(view, query_buckets, num_shards, total_clusters);
+    let presliced = preslice_bucket_runs_by_shard(view, spec.buckets, num_shards, total_clusters);
     if presliced.is_empty() {
         return Some(Vec::new());
     }
-    let (min_centroid_len, max_centroid_len) = homolog_centroid_len_bounds(query_len);
+    let (min_centroid_len, max_centroid_len) = spec
+        .centroid_len_bounds
+        .unwrap_or_else(|| homolog_centroid_len_bounds(spec.query_len));
     let min_syncmer_hits: u8 =
-        if query_buckets.len() >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS {
+        if spec.buckets.len() >= 12 && total_clusters > SYNCMER_SHARD_CLUSTERS {
             2
         } else {
             1
@@ -2235,12 +2236,13 @@ pub fn query_syncmer_shortlist_from_buckets<I: SyncmerClusterIndex + ?Sized>(
     let query_ctx = SyncmerShardQueryCtx {
         index,
         candidate_seqs,
-        excluded_clusters,
+        excluded_clusters: spec.excluded_clusters,
         min_syncmer_hits,
         min_centroid_len,
         max_centroid_len,
     };
 
+    let shortlist_gate = spec.shortlist_gate;
     let merged_selector = (0..num_shards)
         .into_par_iter()
         .with_min_len(16)
@@ -2268,6 +2270,29 @@ pub fn query_syncmer_shortlist_from_buckets<I: SyncmerClusterIndex + ?Sized>(
     Some(merged_selector.into_id_sorted_usize_vec())
 }
 
+/// Evaluates Stage-0 `SyncmerIndex` shortlisting from pre-extracted (or PSSM-expanded / `State3Di`)
+/// deduplicated `query_buckets` with optional `candidate_seqs` and `excluded_clusters` filtering
+/// (`INV-PASS2-PSSM-SYNCMER-EXPAND-3` & `INV-P3D-3DI-SYNCMER-SHORTLIST-1`).
+#[must_use]
+pub fn query_syncmer_shortlist_from_buckets<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    query_buckets: &[SyncmerBucketId],
+    query_len: usize,
+    index: &I,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+    excluded_clusters: Option<&roaring::RoaringBitmap>,
+    shortlist_gate: usize,
+) -> Option<Vec<usize>> {
+    let spec = SyncmerBatchQuerySpec {
+        buckets: query_buckets,
+        query_len,
+        centroid_len_bounds: None,
+        excluded_clusters,
+        shortlist_gate,
+    };
+    query_syncmer_shortlist_for_spec(view, &spec, index, candidate_seqs)
+}
+
 #[must_use]
 pub fn query_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
     view: SyncmerIndexView<'_>,
@@ -2279,11 +2304,12 @@ pub fn query_syncmer_shortlist<I: SyncmerClusterIndex + ?Sized>(
 }
 
 #[must_use]
-pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
+pub fn query_syncmer_shortlist_with_bounds<I: SyncmerClusterIndex + ?Sized>(
     view: SyncmerIndexView<'_>,
     query: &[pvault_core::types::Residue],
     index: &I,
     candidate_seqs: Option<&roaring::RoaringBitmap>,
+    centroid_len_bounds: (u16, u16),
     shortlist_gate: usize,
 ) -> Option<Vec<usize>> {
     let total_clusters = index.num_clusters();
@@ -2292,13 +2318,30 @@ pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
     }
     let mut query_buckets = Vec::with_capacity(query.len());
     extract_open_syncmers_residues(query, &mut query_buckets);
-    query_syncmer_shortlist_from_buckets(
+    let spec = SyncmerBatchQuerySpec {
+        buckets: &query_buckets,
+        query_len: query.len(),
+        centroid_len_bounds: Some(centroid_len_bounds),
+        excluded_clusters: None,
+        shortlist_gate,
+    };
+    query_syncmer_shortlist_for_spec(view, &spec, index, candidate_seqs)
+}
+
+#[must_use]
+pub fn query_syncmer_shortlist_with_gate<I: SyncmerClusterIndex + ?Sized>(
+    view: SyncmerIndexView<'_>,
+    query: &[pvault_core::types::Residue],
+    index: &I,
+    candidate_seqs: Option<&roaring::RoaringBitmap>,
+    shortlist_gate: usize,
+) -> Option<Vec<usize>> {
+    query_syncmer_shortlist_with_bounds(
         view,
-        &query_buckets,
-        query.len(),
+        query,
         index,
         candidate_seqs,
-        None,
+        homolog_centroid_len_bounds(query.len()),
         shortlist_gate,
     )
 }
@@ -2791,18 +2834,21 @@ mod tests {
             SyncmerBatchQuerySpec {
                 buckets: &b0,
                 query_len: c0.len(),
+                centroid_len_bounds: None,
                 excluded_clusters: None,
                 shortlist_gate: 1,
             },
             SyncmerBatchQuerySpec {
                 buckets: &b1,
                 query_len: c1.len(),
+                centroid_len_bounds: None,
                 excluded_clusters: None,
                 shortlist_gate: 1,
             },
             SyncmerBatchQuerySpec {
                 buckets: &b2,
                 query_len: c2.len(),
+                centroid_len_bounds: None,
                 excluded_clusters: None,
                 shortlist_gate: 1,
             },
@@ -2810,21 +2856,100 @@ mod tests {
 
         let expected: Vec<Option<Vec<usize>>> = specs
             .iter()
-            .map(|sp| {
-                query_syncmer_shortlist_from_buckets(
-                    view,
-                    sp.buckets,
-                    sp.query_len,
-                    &clusters,
-                    None,
-                    sp.excluded_clusters,
-                    sp.shortlist_gate,
-                )
-            })
+            .map(|sp| query_syncmer_shortlist_for_spec(view, sp, &clusters, None))
             .collect();
 
         let actual = query_syncmer_shortlist_batch(view, &specs, &clusters, None);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_query_syncmer_shortlist_with_bounds_recalls_short_repeat_centroid_above_gate() {
+        let mut sink = SyncmerIndexSink::new();
+        let mut clusters: Vec<RawClusterMeta> = Vec::new();
+        let repeat_unit: Vec<pvault_core::types::Residue> =
+            b"MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYL"
+                .iter()
+                .map(|&b| pvault_core::types::Residue::from_ascii(b).expect("ascii"))
+                .collect();
+        assert_eq!(repeat_unit.len(), 55);
+
+        let mut buckets_buf = Vec::new();
+        // Cluster 0: 55-aa repeat unit centroid.
+        extract_open_syncmers_residues(&repeat_unit, &mut buckets_buf);
+        sink.append_cluster(0, 55, &buckets_buf, None)
+            .expect("append repeat cluster");
+        clusters.push(RawClusterMeta {
+            first_seq_id: 0,
+            member_count: 10,
+            centroid_len: 55,
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        });
+
+        // Add 9 unrelated 180-aa decoy clusters so total_clusters (10) > shortlist_gate (2).
+        let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+        for decoy_idx in 1..10u32 {
+            let decoy: Vec<pvault_core::types::Residue> = (0..180usize)
+                .map(|p| {
+                    let b = alphabet[(p * 7 + decoy_idx as usize * 3) % alphabet.len()];
+                    pvault_core::types::Residue::from_ascii(b).expect("ascii")
+                })
+                .collect();
+            extract_open_syncmers_residues(&decoy, &mut buckets_buf);
+            sink.append_cluster(decoy_idx * 10, 180, &buckets_buf, None)
+                .expect("append decoy");
+            clusters.push(RawClusterMeta {
+                first_seq_id: decoy_idx * 10,
+                member_count: 10,
+                centroid_len: 180,
+                delta_shard_id: 0,
+                delta_block_len: 0,
+                delta_block_offset: 0,
+                centroid_data_offset: 0,
+            });
+        }
+
+        let index_bytes = sink
+            .build_single_shard_in_memory()
+            .expect("build in memory");
+        let view = SyncmerIndexView::from_validated(&index_bytes).expect("valid SyncmerIndexView");
+
+        // Build a 180-aa tandem-repeat query: 3x 55-aa repeat + 15-aa GS linker.
+        let mut query = Vec::with_capacity(180);
+        query.extend_from_slice(&repeat_unit);
+        query.extend(
+            b"GGGGSGGGGS"
+                .iter()
+                .map(|&b| pvault_core::types::Residue::from_ascii(b).expect("ascii")),
+        );
+        query.extend_from_slice(&repeat_unit);
+        query.extend(
+            b"GGGGS"
+                .iter()
+                .map(|&b| pvault_core::types::Residue::from_ascii(b).expect("ascii")),
+        );
+        query.extend_from_slice(&repeat_unit);
+        assert_eq!(query.len(), 180);
+
+        // Default homolog_centroid_len_bounds(180) = (72, 450), which filters out the 55-aa repeat!
+        let default_shortlist = query_syncmer_shortlist_with_gate(view, &query, &clusters, None, 2)
+            .expect("shortlist active");
+        assert!(
+            !default_shortlist.contains(&0),
+            "default Stage-0 bounds (72..=450) prune 55-aa repeat centroid on 180-aa query"
+        );
+
+        // Explicit fallback bounds (20, 450) propagate through Stage-0 and recall cluster 0!
+        let rescued_shortlist =
+            query_syncmer_shortlist_with_bounds(view, &query, &clusters, None, (20, 450), 2)
+                .expect("shortlist active");
+        assert!(
+            rescued_shortlist.contains(&0),
+            "explicit (20..=450) Stage-0 bounds must recall 55-aa repeat centroid"
+        );
     }
 
     #[test]

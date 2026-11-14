@@ -54,7 +54,7 @@ pub struct SolubleCoreCropDto {
     pub trimmed_n_term_residues: u16,
     pub trimmed_c_term_residues: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_peptide_cleavage_pos: Option<u8>,
+    pub signal_peptide_cleavage_pos: Option<u16>,
     pub isoelectric_risk: IsoelectricRiskTier,
     pub topology_spans: Vec<TopologySpanDto>,
     pub rationale: Vec<String>,
@@ -356,7 +356,7 @@ enum TmSpanPolicy {
 
 fn collect_construct_topology_spans_and_anchors(
     residues: &[Residue],
-    sp_end: u8,
+    sp_end: u16,
     seq_len_u16: u16,
     explicit_anchors: &[ProtectedCoreAnchor],
     tm_policy: TmSpanPolicy,
@@ -367,7 +367,7 @@ fn collect_construct_topology_spans_and_anchors(
         spans.push(TopologySpanDto {
             kind: TopologySpanKind::SignalPeptide,
             start_pos: 1,
-            end_pos: u16::from(sp_end),
+            end_pos: sp_end,
             peak_score: f32::from(sp_end),
             oligomer_state: None,
             heptad_stutters: None,
@@ -734,10 +734,9 @@ impl<'a> CoreCropWindowState<'a> {
 fn filter_soluble_core_anchors(
     explicit_anchors: &[ProtectedCoreAnchor],
     topology_spans: &[TopologySpanDto],
-    sp_end: u8,
+    sp_end_u16: u16,
     core_bounds: ResidueSpan1Based,
 ) -> Vec<ProtectedCoreAnchor> {
-    let sp_end_u16 = u16::from(sp_end);
     let min_bound = core_bounds.start_pos.max(1);
     let max_bound = core_bounds.end_pos;
     let mut active = Vec::with_capacity(explicit_anchors.len());
@@ -786,7 +785,7 @@ fn filter_soluble_core_anchors(
 }
 
 struct CassetteTopologyEvaluation {
-    sp_cleave: Option<u8>,
+    sp_cleave: Option<u16>,
     sp_span: Option<ResidueSpan1Based>,
     topology_spans: Vec<TopologySpanDto>,
     soluble_anchors: Vec<ProtectedCoreAnchor>,
@@ -796,28 +795,25 @@ fn resolve_cassette_signal_peptide(
     core_slice: &[Residue],
     core_s0: usize,
     core_start_1based: u16,
-    outer_sp: Option<u8>,
-) -> (Option<u8>, Option<ResidueSpan1Based>, usize) {
+    outer_sp: Option<u16>,
+) -> (Option<u16>, Option<ResidueSpan1Based>, usize) {
     if let Some(sp_outer) = outer_sp {
         let mature_rel = usize::from(sp_outer)
             .saturating_sub(core_s0)
             .min(core_slice.len());
         return (
             Some(sp_outer),
-            Some(ResidueSpan1Based::new(1, u16::from(sp_outer))),
+            Some(ResidueSpan1Based::new(1, sp_outer)),
             mature_rel,
         );
     }
     if core_s0 > 0
         && let Some(sp_rel) = signal_peptide_cleavage_pos(core_slice)
-        && let Ok(sp_full_u8) = u8::try_from(core_s0 + usize::from(sp_rel))
+        && let Ok(sp_full_u16) = u16::try_from(core_s0 + usize::from(sp_rel))
     {
         return (
-            Some(sp_full_u8),
-            Some(ResidueSpan1Based::new(
-                core_start_1based,
-                u16::from(sp_full_u8),
-            )),
+            Some(sp_full_u16),
+            Some(ResidueSpan1Based::new(core_start_1based, sp_full_u16)),
             usize::from(sp_rel).min(core_slice.len()),
         );
     }
@@ -831,7 +827,7 @@ fn resolve_cassette_signal_peptide(
 fn evaluate_cassette_core_topology(
     core_slice: &[Residue],
     core_s0: usize,
-    outer_sp: Option<u8>,
+    outer_sp: Option<u16>,
     explicit_anchors: &[ProtectedCoreAnchor],
     tm_policy: TmSpanPolicy,
 ) -> CassetteTopologyEvaluation {
@@ -908,7 +904,7 @@ struct CassetteCropParams<'a> {
     residues: &'a [Residue],
     core_s0: usize,
     core_e0: usize,
-    outer_sp: Option<u8>,
+    outer_sp: Option<u16>,
     pi: f32,
     isoelectric_risk: IsoelectricRiskTier,
     explicit_anchors: &'a [ProtectedCoreAnchor],
@@ -924,7 +920,7 @@ impl CassetteCropParams<'_> {
     ) {
         if state.crop_bounds.start_pos == core_bounds.start_pos {
             if let Some(sp_outer) = self.outer_sp {
-                let post_sp_start = u16::from(sp_outer).saturating_add(1);
+                let post_sp_start = sp_outer.saturating_add(1);
                 if state
                     .crop_bounds
                     .end_pos
@@ -1105,7 +1101,6 @@ fn compute_soluble_core_crop_impl(
     }
 
     let sp_end = sp_cleave.unwrap_or(0);
-    let sp_end_u16 = u16::from(sp_end);
 
     let (topology_spans, soluble_anchors) = collect_construct_topology_spans_and_anchors(
         residues,
@@ -1122,7 +1117,7 @@ fn compute_soluble_core_crop_impl(
     );
 
     if sp_end > 0 {
-        let cand_start = sp_end_u16.saturating_add(1);
+        let cand_start = sp_end.saturating_add(1);
         if seq_len.saturating_sub(cand_start).saturating_add(1)
             >= CoreCropWindowState::MIN_FOLDED_CORE_LEN
         {
@@ -1188,4 +1183,36 @@ pub fn compute_soluble_core_crop(residues: &[Residue]) -> SolubleCoreCropDto {
             .map(|span| ProtectedCoreAnchor::metal_cluster(span.start_pos, span.end_pos, seq_len))
             .collect();
     compute_soluble_core_crop_with_anchors(residues, &anchors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cassette_signal_peptide_cleavage_pos_preserves_offsets_above_255() {
+        let mut seq = "G".repeat(250);
+        seq.push_str("MKTIIALSYIFCLVFADDEKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVG");
+        let full: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+        let core_s0 = 250usize;
+        let core_slice = &full[core_s0..];
+        let (sp_cleave, sp_span, mature_rel) =
+            resolve_cassette_signal_peptide(core_slice, core_s0, 251, None);
+        assert_eq!(sp_cleave, Some(266));
+        assert_eq!(sp_span, Some(ResidueSpan1Based::new(251, 266)));
+        assert_eq!(mature_rel, 16);
+
+        let crop = compute_cassette_aware_core_crop(&CassetteCropParams {
+            residues: &full,
+            core_s0,
+            core_e0: full.len(),
+            outer_sp: None,
+            pi: 5.5,
+            isoelectric_risk: IsoelectricRiskTier::Safe,
+            explicit_anchors: &[],
+            tm_policy: TmSpanPolicy::IncludePredictedTm,
+        });
+        assert_eq!(crop.signal_peptide_cleavage_pos, Some(266));
+        assert_eq!(crop.recommended_start_pos, 267);
+    }
 }

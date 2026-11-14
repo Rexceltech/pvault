@@ -79,11 +79,15 @@ impl<'a> DeltaDecodeContext<'a> {
 
 #[derive(Copy, Clone, Debug)]
 struct OpMeta {
-    prev_op: usize,
-    op_tag: usize,
-    c_pos: u16,
+    c_pos: u32,
+    op_idx: u32,
+    payload_off: u32,
     run_len: u16,
+    prev_op: u8,
+    op_tag: u8,
 }
+
+const _: () = assert!(core::mem::size_of::<OpMeta>() == 16);
 
 #[inline]
 fn sub_rank_from_sym(sym: usize) -> anyhow::Result<SubRank> {
@@ -330,6 +334,27 @@ pub fn encode_delta_record(
     out
 }
 
+/// Fallible counterpart to [`encode_delta_record`] returning `Err` if emitted rANS operations
+/// exceed `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
+pub fn try_encode_delta_record(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    delta: &SequenceDelta,
+) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(16 + delta.ops.len() * 2);
+    try_encode_delta_record_into(
+        tables,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+        delta,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
 /// Reusable per-worker scratch buffers for zero-allocation rANS delta encoding.
 #[derive(Clone, Debug, Default)]
 pub struct DeltaEncodeScratch {
@@ -359,84 +384,186 @@ pub struct DeltaEncodeContext<'a> {
     pub pct_id_to_centroid: u8,
 }
 
+#[cold]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "chunk <= u16::MAX fits in u16"
+)]
+fn push_chunked_payload_metas_slow(
+    scratch: &mut DeltaEncodeScratch,
+    op_idx: u32,
+    op_tag: u8,
+    total_len: usize,
+    advance_c_pos: bool,
+    c_pos: &mut u32,
+    prev_op: &mut u8,
+) {
+    let mut off = 0usize;
+    while off < total_len {
+        let chunk = (total_len - off).min(usize::from(u16::MAX));
+        let run_len = chunk as u16;
+        if run_len >= 63 {
+            write_varint_u16_rev(&mut scratch.overflow_rev, run_len - 63);
+        }
+        scratch.metas.push(OpMeta {
+            c_pos: *c_pos,
+            op_idx,
+            payload_off: u32::try_from(off).unwrap_or(u32::MAX),
+            run_len,
+            prev_op: *prev_op,
+            op_tag,
+        });
+        if advance_c_pos {
+            *c_pos = c_pos.saturating_add(u32::from(run_len));
+        }
+        off += chunk;
+        *prev_op = op_tag;
+    }
+}
+
 #[inline]
+fn push_chunked_payload_metas(
+    scratch: &mut DeltaEncodeScratch,
+    op_idx: u32,
+    op_tag: u8,
+    total_len: usize,
+    advance_c_pos: bool,
+    c_pos: &mut u32,
+    prev_op: &mut u8,
+) {
+    if total_len == 0 {
+        return;
+    }
+    if let Ok(run_len) = u16::try_from(total_len) {
+        if run_len >= 63 {
+            write_varint_u16_rev(&mut scratch.overflow_rev, run_len - 63);
+        }
+        scratch.metas.push(OpMeta {
+            c_pos: *c_pos,
+            op_idx,
+            payload_off: 0,
+            run_len,
+            prev_op: *prev_op,
+            op_tag,
+        });
+        if advance_c_pos {
+            *c_pos = c_pos.saturating_add(u32::from(run_len));
+        }
+        *prev_op = op_tag;
+        return;
+    }
+    push_chunked_payload_metas_slow(
+        scratch,
+        op_idx,
+        op_tag,
+        total_len,
+        advance_c_pos,
+        c_pos,
+        prev_op,
+    );
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "OP_* constants are 0..=3 (fit in u8)"
+)]
 fn populate_op_metas(start_pos: u16, ops: &[DeltaOp], scratch: &mut DeltaEncodeScratch) {
     scratch.metas.clear();
     scratch.overflow_rev.clear();
     scratch.words_rev.clear();
-    let mut prev_op = OP_MATCH;
-    let mut c_pos = start_pos;
+    let mut prev_op = OP_MATCH as u8;
+    let mut c_pos = u32::from(start_pos);
 
-    for op in ops {
-        let (op_tag, run_len) = match op {
-            DeltaOp::Match { len } => (OP_MATCH, len.get()),
+    for (idx, op) in ops.iter().enumerate() {
+        let op_idx = u32::try_from(idx).unwrap_or(u32::MAX);
+        match op {
+            DeltaOp::Match { len } => {
+                let run_len = len.get();
+                let op_tag = OP_MATCH as u8;
+                if run_len >= 63 {
+                    write_varint_u16_rev(&mut scratch.overflow_rev, run_len - 63);
+                }
+                scratch.metas.push(OpMeta {
+                    c_pos,
+                    op_idx,
+                    payload_off: 0,
+                    run_len,
+                    prev_op,
+                    op_tag,
+                });
+                c_pos = c_pos.saturating_add(u32::from(run_len));
+                prev_op = op_tag;
+            }
+            DeltaOp::Delete { len } => {
+                let run_len = len.get();
+                let op_tag = OP_DEL as u8;
+                if run_len >= 63 {
+                    write_varint_u16_rev(&mut scratch.overflow_rev, run_len - 63);
+                }
+                scratch.metas.push(OpMeta {
+                    c_pos,
+                    op_idx,
+                    payload_off: 0,
+                    run_len,
+                    prev_op,
+                    op_tag,
+                });
+                c_pos = c_pos.saturating_add(u32::from(run_len));
+                prev_op = op_tag;
+            }
             DeltaOp::Substitute { ranks } => {
-                (OP_SUB, u16::try_from(ranks.len()).unwrap_or(u16::MAX))
+                push_chunked_payload_metas(
+                    scratch,
+                    op_idx,
+                    OP_SUB as u8,
+                    ranks.len(),
+                    true,
+                    &mut c_pos,
+                    &mut prev_op,
+                );
             }
             DeltaOp::Insert { residues } => {
-                (OP_INS, u16::try_from(residues.len()).unwrap_or(u16::MAX))
+                push_chunked_payload_metas(
+                    scratch,
+                    op_idx,
+                    OP_INS as u8,
+                    residues.len(),
+                    false,
+                    &mut c_pos,
+                    &mut prev_op,
+                );
             }
-            DeltaOp::Delete { len } => (OP_DEL, len.get()),
-        };
-
-        if run_len >= 63 {
-            write_varint_u16_rev(&mut scratch.overflow_rev, run_len - 63);
         }
-
-        scratch.metas.push(OpMeta {
-            prev_op,
-            op_tag,
-            c_pos,
-            run_len,
-        });
-
-        match op {
-            DeltaOp::Match { len } | DeltaOp::Delete { len } => {
-                c_pos = c_pos.saturating_add(len.get());
-            }
-            DeltaOp::Substitute { ranks } => {
-                c_pos = c_pos.saturating_add(u16::try_from(ranks.len()).unwrap_or(u16::MAX));
-            }
-            DeltaOp::Insert { .. } => {}
-        }
-        prev_op = op_tag;
     }
 }
 
-/// Encodes a slice of `DeltaOp`s starting at `start_pos` into `out` using reusable `scratch` buffers
-/// (`0` heap allocations once `scratch` is warmed up).
-pub fn encode_delta_ops_with_scratch(
+#[inline]
+fn encode_populated_metas_into(
     ctx: &DeltaEncodeContext<'_>,
-    start_pos: u16,
     ops: &[DeltaOp],
     scratch: &mut DeltaEncodeScratch,
     out: &mut Vec<u8>,
 ) {
-    let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
-    out.extend_from_slice(&start_pos.to_le_bytes());
-    out.extend_from_slice(&op_count.to_le_bytes());
-
-    if op_count == 0 {
-        return;
-    }
-
     let id_bucket = RawSeqEntry::pct_id_to_bucket(ctx.pct_id_to_centroid);
-    populate_op_metas(start_pos, ops, scratch);
-
     let tables = ctx.tables;
     let centroid = ctx.centroid;
     let col_entropy_bins = ctx.col_entropy_bins;
     let mut state = RANS_L;
     let words_rev = &mut scratch.words_rev;
 
-    for (op, meta) in ops.iter().zip(scratch.metas.iter()).rev() {
-        let op_tag = meta.op_tag;
+    for meta in scratch.metas.iter().rev() {
+        let op_tag = usize::from(meta.op_tag);
+        let prev_op = usize::from(meta.prev_op);
         let base_c_pos = meta.c_pos as usize;
+        let run_len = usize::from(meta.run_len);
 
-        match op {
+        match &ops[meta.op_idx as usize] {
             DeltaOp::Match { .. } | DeltaOp::Delete { .. } => {}
             DeltaOp::Substitute { ranks } => {
-                for (k, &rank) in ranks.iter().enumerate().rev() {
+                let pay_off = meta.payload_off as usize;
+                let sub_slice = &ranks[pay_off..pay_off + run_len];
+                for (k, &rank) in sub_slice.iter().enumerate().rev() {
                     let pos = base_c_pos + k;
                     let ref_aa = centroid.get(pos).copied().unwrap_or(Residue::A);
                     let ent_bin = col_entropy_bins
@@ -449,24 +576,22 @@ pub fn encode_delta_ops_with_scratch(
                 }
             }
             DeltaOp::Insert { residues } => {
+                let pay_off = meta.payload_off as usize;
+                let ins_slice = &residues[pay_off..pay_off + run_len];
                 let anchor_aa = if base_c_pos > 0 {
                     centroid.get(base_c_pos - 1).copied().unwrap_or(Residue::A)
                 } else {
                     centroid.first().copied().unwrap_or(Residue::A)
                 };
-                for (k, &res) in residues.iter().enumerate().rev() {
-                    let prev_aa = if k == 0 { anchor_aa } else { residues[k - 1] };
+                for (k, &res) in ins_slice.iter().enumerate().rev() {
+                    let prev_aa = if k == 0 { anchor_aa } else { ins_slice[k - 1] };
                     let model = &tables.cdf_ins_aa[prev_aa.as_usize()];
                     RansEncoder::put_with_scratch(&mut state, words_rev, model, res.as_usize());
                 }
             }
         }
 
-        let len_sym = if meta.run_len >= 63 {
-            63
-        } else {
-            (meta.run_len - 1) as usize
-        };
+        let len_sym = if meta.run_len >= 63 { 63 } else { run_len - 1 };
         RansEncoder::put_with_scratch(
             &mut state,
             words_rev,
@@ -476,7 +601,7 @@ pub fn encode_delta_ops_with_scratch(
         RansEncoder::put_with_scratch(
             &mut state,
             words_rev,
-            &tables.cdf_op_transition[meta.prev_op][id_bucket],
+            &tables.cdf_op_transition[prev_op][id_bucket],
             op_tag,
         );
     }
@@ -487,6 +612,91 @@ pub fn encode_delta_ops_with_scratch(
             out.push(b);
         }
     }
+}
+
+/// Fallible encoder for a slice of `DeltaOp`s starting at `start_pos`, returning `Err` if the
+/// chunk-expanded operation count exceeds `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
+pub fn try_encode_delta_ops_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    start_pos: u16,
+    ops: &[DeltaOp],
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    if ops.is_empty() {
+        out.extend_from_slice(&start_pos.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        return Ok(());
+    }
+    populate_op_metas(start_pos, ops, scratch);
+    let op_count = u16::try_from(scratch.metas.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "Encoded delta operation count {} exceeds u16::MAX",
+            scratch.metas.len()
+        )
+    })?;
+    out.extend_from_slice(&start_pos.to_le_bytes());
+    out.extend_from_slice(&op_count.to_le_bytes());
+    if op_count == 0 {
+        return Ok(());
+    }
+    encode_populated_metas_into(ctx, ops, scratch, out);
+    Ok(())
+}
+
+/// Encodes a slice of `DeltaOp`s starting at `start_pos` into `out` using reusable `scratch` buffers
+/// (`0` heap allocations once `scratch` is warmed up).
+pub fn encode_delta_ops_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    start_pos: u16,
+    ops: &[DeltaOp],
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) {
+    if ops.is_empty() {
+        out.extend_from_slice(&start_pos.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        return;
+    }
+    populate_op_metas(start_pos, ops, scratch);
+    let op_count = if let Ok(c) = u16::try_from(scratch.metas.len()) {
+        c
+    } else {
+        scratch.metas.truncate(usize::from(u16::MAX));
+        scratch.overflow_rev.clear();
+        for meta in &scratch.metas {
+            if meta.run_len >= 63 {
+                write_varint_u16_rev(&mut scratch.overflow_rev, meta.run_len - 63);
+            }
+        }
+        u16::MAX
+    };
+    out.extend_from_slice(&start_pos.to_le_bytes());
+    out.extend_from_slice(&op_count.to_le_bytes());
+    if op_count == 0 {
+        return;
+    }
+    encode_populated_metas_into(ctx, ops, scratch, out);
+}
+
+/// Fallible counterpart to [`encode_compact_delta_ops_with_scratch`], returning `Err` if
+/// `ops.len() > 65,535` (`INV-DELTA-RUN-CHUNK-65535`).
+pub fn try_encode_compact_delta_ops_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    start_pos: u16,
+    ops: &[CompactDeltaOp],
+    arena: &DeltaOpArena,
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    if u16::try_from(ops.len()).is_err() {
+        anyhow::bail!(
+            "Compact delta operation count {} exceeds u16::MAX",
+            ops.len()
+        );
+    }
+    encode_compact_delta_ops_with_scratch(ctx, start_pos, ops, arena, scratch, out);
+    Ok(())
 }
 
 /// Encodes a slice of `CompactDeltaOp`s backed by `arena` into `out` using reusable `scratch` buffers
@@ -500,6 +710,7 @@ pub fn encode_compact_delta_ops_with_scratch(
     out: &mut Vec<u8>,
 ) {
     let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
+    let ops = &ops[..usize::from(op_count)];
     out.extend_from_slice(&start_pos.to_le_bytes());
     out.extend_from_slice(&op_count.to_le_bytes());
 
@@ -610,6 +821,32 @@ pub fn encode_delta_record_with_scratch(
     );
 }
 
+/// Fallible counterpart to [`encode_delta_record_with_scratch`], returning `Err` if emitted rANS
+/// operations exceed `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
+#[inline]
+pub fn try_encode_delta_record_with_scratch(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    delta: &SequenceDelta,
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    try_encode_delta_ops_with_scratch(
+        &DeltaEncodeContext {
+            tables,
+            centroid,
+            col_entropy_bins,
+            pct_id_to_centroid,
+        },
+        delta.start_pos,
+        &delta.ops,
+        scratch,
+        out,
+    )
+}
+
 /// Appends the encoded rANS record for `delta` into `out`.
 pub fn encode_delta_record_into(
     tables: &FrozenStaticCdfTables,
@@ -629,6 +866,28 @@ pub fn encode_delta_record_into(
         &mut scratch,
         out,
     );
+}
+
+/// Fallible counterpart to [`encode_delta_record_into`], returning `Err` if emitted rANS
+/// operations exceed `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
+pub fn try_encode_delta_record_into(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    delta: &SequenceDelta,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let mut scratch = DeltaEncodeScratch::with_capacity(delta.ops.len());
+    try_encode_delta_record_with_scratch(
+        tables,
+        centroid,
+        col_entropy_bins,
+        pct_id_to_centroid,
+        delta,
+        &mut scratch,
+        out,
+    )
 }
 
 /// Baseline byte-aligned delta opcode encoding (used by benchmarks and compression ratio verification

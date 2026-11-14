@@ -553,7 +553,7 @@ pub fn evaluate_cleavage_and_mature_profile(
         ),
         (_, Some(sp_end)) => (
             usize::from(sp_end),
-            Some(u16::from(sp_end)),
+            Some(sp_end),
             Some("Signal peptidase I"),
         ),
         _ => (0usize, None, None),

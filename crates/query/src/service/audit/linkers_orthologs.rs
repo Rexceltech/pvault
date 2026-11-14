@@ -544,8 +544,12 @@ impl<S: VaultStorage> VaultService<S> {
             if b.matched_clusters.is_empty() {
                 return (count, 1.0);
             }
+            let mut unique_clusters = RoaringBitmap::new();
             let mut sum_neff = 0.0f32;
             for hit in b.matched_clusters.iter().take(32) {
+                if !unique_clusters.insert(hit.cluster_id.get()) {
+                    continue;
+                }
                 let cid_neff = if Some(hit.cluster_id) == primary_cid
                     && let Some(n) = primary_clade_neff
                 {
@@ -579,13 +583,19 @@ impl<S: VaultStorage> VaultService<S> {
             }
             return (0, 1.0);
         }
+        let mut unique_member_clusters = RoaringBitmap::new();
         let total_members = cluster_hits
             .iter()
+            .filter(|h| unique_member_clusters.insert(h.cluster_id.get()))
             .map(|h| h.member_count as usize)
             .sum::<usize>()
             .min(MAX_COLABFOLD_MSA_ROWS as usize);
+        let mut unique_neff_clusters = RoaringBitmap::new();
         let mut sum_neff = 0.0f32;
         for hit in cluster_hits.iter().take(32) {
+            if !unique_neff_clusters.insert(hit.cluster_id.get()) {
+                continue;
+            }
             let cid_neff = if Some(hit.cluster_id) == primary_cid
                 && let Some(n) = primary_clade_neff
             {

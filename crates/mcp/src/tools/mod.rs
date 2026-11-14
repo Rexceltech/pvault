@@ -688,7 +688,7 @@ mod tests {
                 "min_cov",
                 "where",
                 "col_start",
-                "col_len",
+                "col_count",
                 "query_seq",
                 "header_format",
                 "subsampling",

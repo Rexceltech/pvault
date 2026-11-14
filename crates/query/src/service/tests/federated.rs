@@ -634,3 +634,76 @@ fn test_coverage_aware_range_ids_two_pass_and_hhfilter_export_decile_waterfill()
     assert_eq!(rows[0].header, expected_hdr);
     Ok(())
 }
+
+#[test]
+fn test_federated_tandem_repeat_preserves_disjoint_spans_and_deduplicates_seq_counts()
+-> anyhow::Result<()> {
+    use crate::reader::HomologSearchParams;
+    use crate::service::discovery::federated_search_homologs;
+
+    let repeat_unit = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRS";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID WD40_Repeat\n#=GF AC PF00400.1\nREP1_HUMAN/1-56 {repeat_unit}\nREP2_MOUSE/1-56 {repeat_unit}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let path_a = tmp.path().join("rep_a.pvault");
+    let path_b = tmp.path().join("rep_b.pvault");
+
+    let mut w_a = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w_a.add_cluster(c))?;
+    w_a.finish(&path_a)?;
+
+    let mut w_b = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w_b.add_cluster(c))?;
+    w_b.finish(&path_b)?;
+
+    let svc_a = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &path_a,
+    )?)?));
+    let svc_b = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &path_b,
+    )?)?));
+
+    let query = format!("{repeat_unit}GGGGSGGGGSGG{repeat_unit}");
+    let single = svc_a.search_homologs_with_params(
+        &query,
+        &HomologSearchParams {
+            min_pct_id: 30,
+            ..Default::default()
+        },
+        &MetadataFilterSpec::default(),
+        NonZeroU32::new(10).unwrap(),
+    )?;
+    assert_eq!(single.dto.clusters.len(), 2);
+    assert_eq!(
+        single.dto.total_homolog_seqs, 2,
+        "Repeat cluster member_count (2) must be counted once in total_homolog_seqs"
+    );
+    assert_eq!(single.matched_bitmap.len(), 2);
+
+    let services = vec![("vault_a", svc_a), ("vault_b", svc_b)];
+    let fed = federated_search_homologs(
+        &services,
+        &query,
+        &HomologSearchParams {
+            min_pct_id: 30,
+            ..Default::default()
+        },
+        &MetadataFilterSpec::default(),
+        NonZeroU32::new(10).unwrap(),
+        FederatedDedupMode::DeduplicateByAccessionAndLength,
+    )?;
+    assert_eq!(
+        fed.clusters.len(),
+        2,
+        "Cross-vault dedup must collapse identical repeat spans across vaults while preserving both disjoint repeats"
+    );
+    let mut spans: Vec<(u16, u16)> = fed
+        .clusters
+        .iter()
+        .map(|c| (c.query_start, c.query_end))
+        .collect();
+    spans.sort_unstable();
+    assert_eq!(spans, vec![(1, 56), (69, 124)]);
+    Ok(())
+}

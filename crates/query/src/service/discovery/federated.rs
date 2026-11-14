@@ -2,6 +2,7 @@
 //! (`pvault_query::service::discovery::federated`).
 
 use crate::prosite::PrositePattern;
+use crate::reader::search::spans_1based_overlap;
 use crate::reader::{HomologSearchParams, LookupQuery, PrositeScanMode, ProteinDomainArchitecture};
 use crate::service::{
     FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec,
@@ -16,12 +17,12 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-/// Compact per-accession length set optimizing the single-length case inline (`2 B` + niche)
-/// without heap allocation while supporting arbitrary multi-length collisions.
+/// Compact per-accession `(len, query_span)` set optimizing the single-entry case inline
+/// without heap allocation while supporting arbitrary multi-length or disjoint-repeat collisions.
 #[derive(Clone, Debug)]
 enum SeenLengths {
-    Single(u16),
-    Multiple(Vec<u16>),
+    Single { len: u16, span: (u16, u16) },
+    Multiple(Vec<(u16, (u16, u16))>),
 }
 
 /// Borrow-first cross-vault `(accession, seq_len)` deduplication set (`INV-VAULT-GROUP-ZERO-ALLOC-DEDUP-4`).
@@ -54,25 +55,49 @@ impl CrossVaultDedupSet {
     /// returns `false` without allocating a `String`/`Box<str>` when `(key, len)` is a duplicate.
     #[inline]
     pub fn insert(&mut self, key: &str, len: u16) -> bool {
+        self.insert_with_span(key, len, (1, 1))
+    }
+
+    /// Span-aware cross-vault deduplication: treats `(key, len)` as a duplicate iff a prior hit
+    /// with identical `(key, len)` overlaps `span_1based` (`> 10 aa` or `>= 20%` of shorter span),
+    /// preserving disjoint tandem-repeat occurrences across or within vaults.
+    #[inline]
+    pub fn insert_with_span(&mut self, key: &str, len: u16, span_1based: (u16, u16)) -> bool {
         if let Some(seen) = self.by_key.get_mut(key) {
             match seen {
-                SeenLengths::Single(existing) => {
-                    if *existing == len {
+                SeenLengths::Single {
+                    len: existing_len,
+                    span: existing_span,
+                } => {
+                    if *existing_len == len && spans_1based_overlap(*existing_span, span_1based, 10)
+                    {
                         return false;
                     }
-                    *seen = SeenLengths::Multiple(vec![*existing, len]);
+                    *seen = SeenLengths::Multiple(vec![
+                        (*existing_len, *existing_span),
+                        (len, span_1based),
+                    ]);
                     return true;
                 }
                 SeenLengths::Multiple(list) => {
-                    if list.contains(&len) {
+                    if list
+                        .iter()
+                        .any(|&(el, es)| el == len && spans_1based_overlap(es, span_1based, 10))
+                    {
                         return false;
                     }
-                    list.push(len);
+                    list.push((len, span_1based));
                     return true;
                 }
             }
         }
-        self.by_key.insert(key.into(), SeenLengths::Single(len));
+        self.by_key.insert(
+            key.into(),
+            SeenLengths::Single {
+                len,
+                span: span_1based,
+            },
+        );
         true
     }
 }
@@ -518,26 +543,66 @@ fn merge_federated_homolog_dtos(
     });
 
     let cap = (cluster_limit.get() as usize).min(crate::dsl::MAX_EXPORT_ROWS);
-    let mut clusters = Vec::with_capacity(all_clusters.len().min(cap));
+    let mut deduped = Vec::with_capacity(all_clusters.len());
     let mut seen = CrossVaultDedupSet::with_capacity(all_clusters.len().min(cap));
     for hit in all_clusters {
-        if clusters.len() >= cap {
-            break;
-        }
         if dedup_mode == FederatedDedupMode::DeduplicateByAccessionAndLength
-            && !seen.insert(&hit.centroid_accession, hit.centroid_len)
+            && !seen.insert_with_span(
+                &hit.centroid_accession,
+                hit.centroid_len,
+                (hit.query_start, hit.query_end),
+            )
         {
             continue;
         }
-        clusters.push(hit);
+        deduped.push(hit);
     }
+    partition_dto_domain_leaders_first(&mut deduped);
+    deduped.truncate(cap);
 
     HomologSearchDto {
         query_len,
         min_pct_id,
         matched_cluster_count,
         total_homolog_seqs,
-        clusters,
+        clusters: deduped,
+    }
+}
+
+fn partition_dto_domain_leaders_first(hits: &mut [HomologClusterHitDto]) {
+    if hits.len() <= 2 {
+        return;
+    }
+    let primary_span = (hits[0].query_start, hits[0].query_end);
+    if hits[1..]
+        .iter()
+        .all(|h| spans_1based_overlap(primary_span, (h.query_start, h.query_end), 10))
+    {
+        return;
+    }
+    let mut leaders: Vec<HomologClusterHitDto> = Vec::with_capacity(8);
+    let mut rest: Vec<HomologClusterHitDto> = Vec::with_capacity(hits.len());
+    for hit in hits.iter().cloned() {
+        let span = (hit.query_start, hit.query_end);
+        let span_len = usize::from(span.1.saturating_sub(span.0)).saturating_add(1);
+        if leaders.len() < 16
+            && span.1 >= span.0
+            && span_len >= 15
+            && !leaders
+                .iter()
+                .any(|l| spans_1based_overlap((l.query_start, l.query_end), span, 10))
+        {
+            leaders.push(hit);
+        } else {
+            rest.push(hit);
+        }
+    }
+    let leader_len = leaders.len();
+    for (dst, src) in hits[..leader_len].iter_mut().zip(leaders) {
+        *dst = src;
+    }
+    for (dst, src) in hits[leader_len..].iter_mut().zip(rest) {
+        *dst = src;
     }
 }
 

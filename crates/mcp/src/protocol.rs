@@ -855,7 +855,7 @@ pub enum MsaSynthesisRequest {
         min_pct_id: Percentage,
         min_cov: Percentage,
         col_start: Option<u16>,
-        col_len: Option<u16>,
+        col_count: Option<u16>,
         query_residues: Vec<Residue>,
         header_format: McpHeaderFormat,
         sdp_constraints: Vec<ColumnConstraint>,
@@ -889,7 +889,7 @@ pub struct MaterializeMsaParams {
     #[serde(default)]
     pub col_start: Option<u16>,
     #[serde(default)]
-    pub col_len: Option<u16>,
+    pub col_count: Option<u16>,
     #[serde(default)]
     pub query_seq: Option<String>,
     #[serde(default)]
@@ -947,8 +947,8 @@ impl MaterializeMsaParams {
                     .ok_or_else(|| anyhow::anyhow!("min_pct_id must be in 0..=100"))?;
                 let min_cov = Percentage::new(self.min_cov.unwrap_or(0))
                     .ok_or_else(|| anyhow::anyhow!("min_cov must be in 0..=100"))?;
-                if matches!(self.col_len, Some(0)) {
-                    anyhow::bail!("col_len must be > 0");
+                if matches!(self.col_count, Some(0)) {
+                    anyhow::bail!("col_count must be > 0");
                 }
                 let query_residues = self
                     .query_seq
@@ -969,7 +969,7 @@ impl MaterializeMsaParams {
                     min_pct_id,
                     min_cov,
                     col_start: self.col_start,
-                    col_len: self.col_len,
+                    col_count: self.col_count,
                     query_residues,
                     header_format: self.header_format,
                     sdp_constraints,
@@ -1147,7 +1147,7 @@ fn schema_materialize_msa() -> Value {
                 "min_cov": { "type": "integer", "description": "Min % coverage 0..=100." },
                 "where": { "type": "string", "description": "WHERE filter scope." },
                 "col_start": { "type": "integer", "description": "0-based start column." },
-                "col_len": { "type": "integer", "description": "Column window length." },
+                "col_count": { "type": "integer", "description": "Column window count." },
                 "query_seq": { "type": "string", "description": "Query sequence for projected MSA." },
                 "header_format": {
                     "type": "string",

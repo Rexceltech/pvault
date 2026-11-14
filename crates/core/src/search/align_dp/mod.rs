@@ -63,6 +63,21 @@ pub struct AlignerScratch {
 }
 
 impl CentroidAlignment {
+    /// Returns the number of aligned columns (`Match` + `Substitute`) in `query_to_centroid`.
+    #[inline]
+    #[must_use]
+    pub fn aligned_cols(&self) -> usize {
+        self.query_to_centroid
+            .ops
+            .iter()
+            .map(|op| match op {
+                DeltaOp::Match { len } => usize::from(len.get()),
+                DeltaOp::Substitute { ranks } => ranks.len(),
+                DeltaOp::Insert { .. } | DeltaOp::Delete { .. } => 0,
+            })
+            .sum()
+    }
+
     /// Computes the 1-based inclusive alignment span `(query_start, query_end, centroid_start, centroid_end)`
     /// across matched or substituted positions.
     #[must_use]

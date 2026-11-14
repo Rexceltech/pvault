@@ -704,7 +704,7 @@ fn resolve_c_terminal_cassette(
 #[must_use]
 pub fn scan_terminal_engineering_cassettes(
     residues: &[Residue],
-    outer_sp_end: Option<u8>,
+    outer_sp_end: Option<u16>,
 ) -> TerminalCassetteScan {
     let seq_len = residues.len();
     if seq_len < MIN_MATURE_CORE_LEN {

@@ -429,6 +429,22 @@ impl QueryPssmProfile {
         }
     }
 
+    /// Extracts a contiguous `[start..end)` query-column sub-window of this PSSM profile
+    /// for intra-cluster disjoint tandem-repeat probing (`INV-MULTIDOMAIN-QUERY-COVERAGE`).
+    #[must_use]
+    pub fn slice_subwindow(&self, query_sub: &[Residue], start: usize, end: usize) -> Self {
+        let end = end.min(self.rows.len());
+        let start = start.min(end);
+        if query_sub.len() != end - start {
+            return Self::from_query_blosum62_prior(query_sub);
+        }
+        Self::from_rows_and_gaps(
+            query_sub,
+            self.rows[start..end].to_vec(),
+            self.col_gaps[start..end].to_vec(),
+        )
+    }
+
     /// Rescales a PSSM alignment score back to standard BLOSUM62 half-bit units using the
     /// profile's ungapped Karlin-Altschul $\lambda_{\text{PSSM}} / \lambda_{\text{B62}}$ ratio
     /// and any active [`ScoringMode::EntropyWeightedCore`] column weights (`1D-12`).

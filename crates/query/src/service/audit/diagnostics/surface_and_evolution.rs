@@ -446,7 +446,10 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             .iter()
             .find(|v| v.severity_tier == min_tier)
             .unwrap_or(&chain.violations[0]);
-        let span_pos = top_v.query_pos_1based.unwrap_or(top_v.centroid_col_1based);
+        let span_1based = top_v
+            .query_pos_1based
+            .or_else(|| (chain.seq_len > 0).then_some(1))
+            .map(|pos| [pos, pos]);
         let (sev, code, noun, rem) = match min_tier {
             ViolationSeverityTier::UltraconservedError => (
                 ConstructDiagnosticSeverity::Error,
@@ -473,7 +476,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             category: cat,
             chain_index: Some(chain.chain_index),
             chain_header: Some(chain.header.clone()),
-            span_1based: Some([span_pos, span_pos]),
+            span_1based,
             code: code.to_owned(),
             message: format!("{} {noun} detected ({detail}).", chain.violations.len()),
             remediation: Some(rem.to_owned()),

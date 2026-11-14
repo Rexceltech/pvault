@@ -360,9 +360,9 @@ impl CompiledColumnConstraints {
         insertion_cols.dedup();
 
         let max_valid_start_pos = match (min_required_residue_col, min_required_insertion_col) {
-            (Some(r), Some(i)) => r.min(i.saturating_add(1)),
+            (Some(r), Some(i)) => r.min(i),
             (Some(r), None) => r,
-            (None, Some(i)) => i.saturating_add(1),
+            (None, Some(i)) => i,
             (None, None) => usize::MAX,
         };
         let requires_nonempty_ops =
@@ -388,6 +388,7 @@ struct ColumnConstraintVisitor<'a> {
     c_len: usize,
     compiled: &'a ActiveColumnConstraints,
     next_rule_idx: usize,
+    has_aligned_col: bool,
     failed: bool,
     col_residues: &'a mut [Option<Residue>],
     col_ins_len: &'a mut [u16],
@@ -406,6 +407,7 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
             return Ok(ControlFlow::Break(()));
         }
         self.next_rule_idx = 0;
+        self.has_aligned_col = false;
         self.failed = false;
         for &c in &self.compiled.constrained_cols {
             if let Some(slot) = self.col_residues.get_mut(c) {
@@ -453,6 +455,9 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
         run_len: usize,
         centroid: &[Residue],
     ) -> anyhow::Result<()> {
+        if run_len > 0 {
+            self.has_aligned_col = true;
+        }
         let end = (c_pos + run_len).min(centroid.len());
         for &col in &self.compiled.constrained_cols {
             if col < c_pos {
@@ -469,12 +474,21 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
     }
 
     #[inline]
+    fn on_sub_start(&mut self, _c_pos: usize, run_len: usize) -> anyhow::Result<()> {
+        if run_len > 0 {
+            self.has_aligned_col = true;
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn resolve_sub_ref(&self, col: usize, centroid: &[Residue]) -> anyhow::Result<Residue> {
         Ok(centroid.get(col).copied().unwrap_or(Residue::A))
     }
 
     #[inline]
     fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
+        self.has_aligned_col = true;
         if let Some(slot) = self.col_residues.get_mut(col) {
             *slot = Some(decode_sub_rank(ref_aa, rank));
         }
@@ -483,12 +497,13 @@ impl DeltaOpVisitor for ColumnConstraintVisitor<'_> {
 
     #[inline]
     fn on_ins_start(&mut self, c_pos: usize, run_len: usize) -> anyhow::Result<()> {
-        if self.c_len > 0 && !self.col_ins_len.is_empty() {
-            let target_col = c_pos.saturating_sub(1).min(self.c_len - 1);
-            if let Some(slot) = self.col_ins_len.get_mut(target_col) {
-                let ins_n = u16::try_from(run_len).unwrap_or(u16::MAX);
-                *slot = slot.saturating_add(ins_n);
-            }
+        if self.has_aligned_col
+            && c_pos >= 1
+            && (c_pos - 1) < self.c_len
+            && let Some(slot) = self.col_ins_len.get_mut(c_pos - 1)
+        {
+            let ins_n = u16::try_from(run_len).unwrap_or(u16::MAX);
+            *slot = slot.saturating_add(ins_n);
         }
         Ok(())
     }
@@ -562,6 +577,7 @@ impl ClusterColumnConstraintEvaluator<'_> {
                     c_len: self.c_len,
                     compiled: &self.compiled,
                     next_rule_idx: 0,
+                    has_aligned_col: false,
                     failed: false,
                     col_residues: &mut self.col_residues,
                     col_ins_len: &mut self.col_ins_len,
@@ -1318,6 +1334,7 @@ mod tests {
                 c_len: centroid.len(),
                 compiled: &active,
                 next_rule_idx: 0,
+                has_aligned_col: false,
                 failed: false,
                 col_residues: &mut col_residues,
                 col_ins_len: &mut col_ins_len,
@@ -1339,6 +1356,7 @@ mod tests {
                 c_len: centroid.len(),
                 compiled: &active,
                 next_rule_idx: 0,
+                has_aligned_col: false,
                 failed: false,
                 col_residues: &mut col_residues,
                 col_ins_len: &mut col_ins_len,
@@ -1356,6 +1374,152 @@ mod tests {
             assert_eq!(vis.should_continue(5), ControlFlow::Break(()));
             assert!(!vis.failed);
             assert_eq!(vis.next_rule_idx, 2);
+        }
+    }
+
+    fn sample_i0_and_overhang_deltas() -> [pvault_core::types::SequenceDelta; 4] {
+        use pvault_core::types::{DeltaOp, SequenceDelta};
+        [
+            SequenceDelta {
+                start_pos: 0,
+                ops: vec![
+                    DeltaOp::Insert {
+                        residues: vec![Residue::G, Residue::S],
+                    },
+                    DeltaOp::Match {
+                        len: NonZeroU16::new(6).expect("nz"),
+                    },
+                ],
+            },
+            SequenceDelta {
+                start_pos: 0,
+                ops: vec![
+                    DeltaOp::Match {
+                        len: NonZeroU16::MIN,
+                    },
+                    DeltaOp::Insert {
+                        residues: vec![Residue::G, Residue::S],
+                    },
+                    DeltaOp::Match {
+                        len: NonZeroU16::new(5).expect("nz"),
+                    },
+                ],
+            },
+            SequenceDelta {
+                start_pos: 2,
+                ops: vec![
+                    DeltaOp::Insert {
+                        residues: vec![Residue::A, Residue::A, Residue::A],
+                    },
+                    DeltaOp::Match {
+                        len: NonZeroU16::new(4).expect("nz"),
+                    },
+                ],
+            },
+            SequenceDelta {
+                start_pos: 0,
+                ops: vec![
+                    DeltaOp::Insert {
+                        residues: vec![Residue::G],
+                    },
+                    DeltaOp::Substitute {
+                        ranks: vec![SubRank::R0],
+                    },
+                    DeltaOp::Insert {
+                        residues: vec![Residue::P, Residue::P],
+                    },
+                    DeltaOp::Match {
+                        len: NonZeroU16::new(5).expect("nz"),
+                    },
+                ],
+            },
+        ]
+    }
+
+    #[test]
+    fn column_constraint_visitor_matches_project_delta_columns_on_i0_and_overhangs() {
+        use pvault_codec::delta_codec::encode_delta_record;
+        use pvault_codec::tables::FrozenStaticCdfTables;
+        use pvault_core::types::EntropyBin;
+
+        let centroid = [
+            Residue::M,
+            Residue::K,
+            Residue::W,
+            Residue::V,
+            Residue::T,
+            Residue::F,
+        ];
+        let ent = [EntropyBin::Conserved; 6];
+        let tables = FrozenStaticCdfTables::default_biological();
+        let luts = FrozenStaticCdfTables::default_decode_luts();
+        let cases = sample_i0_and_overhang_deltas();
+
+        let candidate_rules = [
+            ColumnConstraint::HasInsertionAt {
+                col: CentroidCol0::new(0).expect("col 0"),
+                min_len: NonZeroU16::MIN,
+            },
+            ColumnConstraint::HasInsertionAt {
+                col: CentroidCol0::new(0).expect("col 0"),
+                min_len: NonZeroU16::new(2).expect("nz 2"),
+            },
+            ColumnConstraint::HasInsertionAt {
+                col: CentroidCol0::new(1).expect("col 1"),
+                min_len: NonZeroU16::MIN,
+            },
+            ColumnConstraint::HasDeletionAt {
+                col: CentroidCol0::new(1).expect("col 1"),
+            },
+        ];
+
+        for (case_idx, delta) in cases.iter().enumerate() {
+            let rec = encode_delta_record(&tables, &centroid, &ent, 90, delta);
+            let mut ast_res = vec![None; centroid.len()];
+            let mut ast_ins = vec![0u16; centroid.len()];
+            let _n_term = project_delta_columns(&centroid, delta, &mut ast_res, &mut ast_ins);
+
+            for &rule in &candidate_rules {
+                let expected = evaluate_column_constraint(rule, &ast_res, &ast_ins);
+                let CompiledColumnConstraints::Active(active) =
+                    CompiledColumnConstraints::compile(&[rule], centroid.len())
+                else {
+                    panic!("expected active compiled rule");
+                };
+                let start_pos = usize::from(u16::from_le_bytes([rec[0], rec[1]]));
+                let op_count = usize::from(u16::from_le_bytes([rec[2], rec[3]]));
+                let actual = if active.rejects_header(start_pos, op_count) {
+                    false
+                } else {
+                    let ctx = DeltaDecodeContext {
+                        tables: &tables,
+                        luts,
+                        centroid: &centroid,
+                        col_entropy_bins: &ent,
+                        pct_id_to_centroid: 90,
+                    };
+                    let mut vis_res = vec![None; centroid.len()];
+                    let mut vis_ins = vec![0u16; centroid.len()];
+                    let mut vis = ColumnConstraintVisitor {
+                        c_len: centroid.len(),
+                        compiled: &active,
+                        next_rule_idx: 0,
+                        has_aligned_col: false,
+                        failed: false,
+                        col_residues: &mut vis_res,
+                        col_ins_len: &mut vis_ins,
+                    };
+                    drive_rans_delta_visitor(&ctx, &rec, &mut vis).expect("rans decode");
+                    !vis.failed
+                        && active.rules[vis.next_rule_idx..]
+                            .iter()
+                            .all(|&r| evaluate_column_constraint(r, &vis_res, &vis_ins))
+                };
+                assert_eq!(
+                    actual, expected,
+                    "case {case_idx} mismatch on rule {rule:?}"
+                );
+            }
         }
     }
 
