@@ -884,27 +884,11 @@ impl StructureVaultWriter {
             if chain.gap_runs.is_empty() {
                 continue;
             }
-            let max_atom = chain.span.len_u16();
-            let mut valid_runs: Vec<PolymerGapRun> = chain
-                .gap_runs
-                .iter()
-                .copied()
-                .filter(|g| g.atom_idx >= 1 && g.atom_idx < max_atom && g.missing_residues >= 1)
-                .collect();
-            if valid_runs.is_empty() {
+            let max_atom = usize::from(chain.span.len_u16());
+            let coalesced =
+                pvault_core::types::canonicalize_polymer_gap_runs(&chain.gap_runs, max_atom);
+            if coalesced.is_empty() {
                 continue;
-            }
-            valid_runs.sort_unstable_by_key(|g| g.atom_idx);
-            let mut coalesced: Vec<PolymerGapRun> = Vec::with_capacity(valid_runs.len());
-            for g in valid_runs {
-                if let Some(last) = coalesced.last_mut()
-                    && last.atom_idx == g.atom_idx
-                {
-                    last.missing_residues =
-                        last.missing_residues.saturating_add(g.missing_residues);
-                } else {
-                    coalesced.push(g);
-                }
             }
             gap_chain_ids.push(u32::try_from(c_idx)?);
             gap_runs_flat.extend_from_slice(&coalesced);

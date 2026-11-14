@@ -638,9 +638,9 @@ impl<S: VaultStorage> VaultService<S> {
             return Some(P3dJoinEntry::unanchored(cand.pvault_seq_id, cand.chain_id));
         }
         let gap_runs = ctx.soa_3d.chain_gap_runs(c_idx);
-        let has_polymer_gaps = gap_runs.iter().any(|g| g.missing_residues > 0);
+        let has_any_chain_breaks = !gap_runs.is_empty();
         let needs_verify = chain.span_start > 0
-            || !gap_runs.is_empty()
+            || has_any_chain_breaks
             || ctx
                 .soa_3d
                 .source(c_idx)
@@ -686,7 +686,7 @@ impl<S: VaultStorage> VaultService<S> {
             && scratch.chain_residues.len() >= scratch.seq_residues.len()
         {
             if pv_entry.seq_len == chain.span_len {
-                if !has_polymer_gaps && scratch.chain_residues == scratch.seq_residues {
+                if !has_any_chain_breaks && scratch.chain_residues == scratch.seq_residues {
                     return Some(P3dJoinEntry::anchored(
                         cand.pvault_seq_id,
                         cand.chain_id,
@@ -701,9 +701,8 @@ impl<S: VaultStorage> VaultService<S> {
                 .find_map(|(pos, w)| {
                     (w == scratch.seq_residues.as_slice()
                         && !gap_runs.iter().any(|g| {
-                            g.missing_residues > 0
-                                && (pos + 1..pos + scratch.seq_residues.len())
-                                    .contains(&usize::from(g.atom_idx))
+                            (pos + 1..pos + scratch.seq_residues.len())
+                                .contains(&usize::from(g.atom_idx))
                         }))
                     .then_some(pos)
                 })

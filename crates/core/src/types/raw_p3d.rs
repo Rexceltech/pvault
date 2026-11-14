@@ -259,6 +259,54 @@ impl PolymerGapRun {
     }
 }
 
+/// Canonicalizes an arbitrary `PolymerGapRun` slice against `modeled_len` (`0..modeled_len`):
+/// filters out invalid boundary indices (`atom_idx == 0` or `usize::from(atom_idx) >= modeled_len`),
+/// sorts strictly ascending by `atom_idx`, and coalesces duplicate `atom_idx` entries via
+/// `missing_residues.saturating_add`.
+///
+/// Returns `Cow::Borrowed` with zero heap allocation whenever `runs` is already canonical.
+#[must_use]
+pub fn canonicalize_polymer_gap_runs(
+    runs: &[PolymerGapRun],
+    modeled_len: usize,
+) -> std::borrow::Cow<'_, [PolymerGapRun]> {
+    if runs.is_empty() || modeled_len <= 1 {
+        return std::borrow::Cow::Borrowed(&[]);
+    }
+    let mut prev = 0u16;
+    let mut is_canonical = true;
+    for g in runs {
+        if g.atom_idx == 0 || usize::from(g.atom_idx) >= modeled_len || g.atom_idx <= prev {
+            is_canonical = false;
+            break;
+        }
+        prev = g.atom_idx;
+    }
+    if is_canonical {
+        return std::borrow::Cow::Borrowed(runs);
+    }
+    let mut valid: Vec<PolymerGapRun> = runs
+        .iter()
+        .copied()
+        .filter(|g| g.atom_idx >= 1 && usize::from(g.atom_idx) < modeled_len)
+        .collect();
+    if valid.is_empty() {
+        return std::borrow::Cow::Borrowed(&[]);
+    }
+    valid.sort_unstable_by_key(|g| g.atom_idx);
+    let mut coalesced: Vec<PolymerGapRun> = Vec::with_capacity(valid.len());
+    for g in valid {
+        if let Some(last) = coalesced.last_mut()
+            && last.atom_idx == g.atom_idx
+        {
+            last.missing_residues = last.missing_residues.saturating_add(g.missing_residues);
+        } else {
+            coalesced.push(g);
+        }
+    }
+    std::borrow::Cow::Owned(coalesced)
+}
+
 /// Computes the 0-based polymer sequence offset `r + sum_{g.atom_idx <= r} g.missing_residues`
 /// for 0-based `ModelAtomIdx0` `r` against sorted `gap_runs`.
 ///
@@ -359,6 +407,12 @@ pub fn translate_canonical_1based_exact(
     let req_len = e1 - s1 + 1;
     let r_end_excl = r_start.checked_add(req_len)?;
     if r_end_excl > modeled_len || canon_at(r_end_excl - 1) != e1 {
+        return None;
+    }
+    if gap_runs.iter().any(|g| {
+        let idx = usize::from(g.atom_idx);
+        idx > r_start && idx < r_end_excl
+    }) {
         return None;
     }
     Some(r_start..r_end_excl)

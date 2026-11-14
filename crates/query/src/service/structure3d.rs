@@ -184,7 +184,7 @@ impl<S: VaultStorage> VaultService<S> {
                     exact
                 } else {
                     let sub = span.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)?;
-                    if sub.is_empty() || sub.len() >= seq_residues.len() {
+                    if sub.is_empty() || sub.len() > seq_residues.len() {
                         return None;
                     }
                     sub
@@ -203,10 +203,19 @@ impl<S: VaultStorage> VaultService<S> {
         }
         if seq_len > 0
             && seq_len < full_len
-            && let Some(start) = resolved
-                .residues
-                .windows(seq_len)
-                .position(|w| w == seq_residues)
+            && let Some(start) =
+                resolved
+                    .residues
+                    .windows(seq_len)
+                    .enumerate()
+                    .find_map(|(start, w)| {
+                        (w == seq_residues
+                            && !resolved.ensemble.state0.gap_runs.iter().any(|g| {
+                                let idx = usize::from(g.atom_idx);
+                                idx > start && idx < start + seq_len
+                            }))
+                        .then_some(start)
+                    })
             && resolved.slice_to_range(start..start + seq_len)
         {
             return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
@@ -960,7 +969,7 @@ impl<S: VaultStorage> VaultService<S> {
             } else if let Some(sub) =
                 chain_span.translate_1based_modeled_subspan_with_gaps(chain_gaps, s1, e1)
                 && !sub.is_empty()
-                && sub.len() < usize::from(se.seq_len)
+                && sub.len() <= usize::from(se.seq_len)
             {
                 sub
             } else {
@@ -1492,6 +1501,13 @@ mod tests {
                 "GAP1_HUMAN/25-120",
                 96u16,
             ),
+            (
+                "PF99993.1",
+                "CrossGapSub",
+                &modeled_82[50..62].to_vec(),
+                "GAP1_HUMAN",
+                12u16,
+            ),
         ] {
             v_writer
                 .add_cluster(IngestCluster {
@@ -1599,5 +1615,133 @@ mod tests {
             .unwrap();
         assert_eq!(ens1.span.unwrap().start_1based(), 25);
         assert_eq!(ens1.chain_residues.len(), 82);
+
+        // SeqId(2) (`GAP1_HUMAN`, 12-aa unranged substring matching `modeled_82[50..62]` across
+        // `atom_idx = 56`) must NOT be anchored or sliced across the internal missing-density loop!
+        let cross_gap_12: Vec<Residue> = b"KLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"[..12]
+            .iter()
+            .enumerate()
+            .map(|(k, _)| {
+                let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+                let idx = if 50 + k < 56 {
+                    24 + 50 + k
+                } else {
+                    38 + 50 + k
+                };
+                Residue::from_ascii(alphabet[(idx * 7 + (idx / 20) * 3) % 20]).unwrap()
+            })
+            .collect();
+        let j2 = svc
+            .resolve_p3d_chain_for_seq(SeqId::new(2).unwrap())
+            .unwrap();
+        assert!(!j2.is_anchored());
+        assert!(
+            svc.resolve_sequence_ensemble_3d(SeqId::new(2).unwrap(), &cross_gap_12)
+                .is_err(),
+            "unranged .windows(seq_len) must reject substrings straddling a PolymerGapRun"
+        );
+    }
+
+    #[test]
+    fn pv3dgap1_retains_zero_missing_physical_breaks_and_resolves_explicit_nicked_domain() {
+        use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+        use pvault_core::types::PolymerGapRun;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pvault_path = dir.path().join("nick_pfam.pvault");
+        let p3d_path = dir.path().join("nick_pdb.p3d");
+        let seq20: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).unwrap())
+            .collect();
+
+        let mut v_writer = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(dir.path());
+        v_writer
+            .add_cluster(IngestCluster {
+                family_accession: "PF99994.1".to_owned(),
+                family_id_name: "NickedDom".to_owned(),
+                centroid: seq20.clone(),
+                col_entropy_bins: Vec::new(),
+                members: vec![IngestMember::centroid(
+                    "NICK_HUMAN/1-20".to_owned(),
+                    "NickedDom".to_owned(),
+                    TaxId::new(9606),
+                    20,
+                )],
+            })
+            .unwrap();
+        v_writer.finish(&pvault_path).unwrap();
+
+        let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); 20];
+        let mut atoms = synthesize_ideal_backbone(&seq20[..10], &angles[..10]);
+        let mut seg_b = synthesize_ideal_backbone(&seq20[10..], &angles[10..]);
+        let shift = [
+            atoms[9].c[0] + 12.0 - seg_b[0].n[0],
+            atoms[9].c[1] - seg_b[0].n[1],
+            atoms[9].c[2] - seg_b[0].n[2],
+        ];
+        for a in &mut seg_b {
+            for p in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o] {
+                for (coord, delta) in p.iter_mut().zip(shift) {
+                    *coord += delta;
+                }
+            }
+        }
+        atoms.extend(seg_b);
+        let state0_frame = AnchoredTorsionFrame::from_cartesian(&seq20, &atoms, None).unwrap();
+        assert_eq!(state0_frame.gap_runs, vec![PolymerGapRun::new(10, 0)]);
+        let states_3di = extract_3di_sequence_with_gaps(&atoms, &state0_frame.gap_runs);
+
+        let mut p3d_writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+        p3d_writer
+            .add_chain(P3dChainInput {
+                accession: "1NCK_A".to_owned(),
+                secondary_accession: Some("NICK_HUMAN".to_owned()),
+                description: "Nicked crystal chain with 0 missing polymer residues".to_owned(),
+                tax_id: TaxId::new(9606),
+                span: CanonicalSpan0::from_raw(0, 20).unwrap(),
+                resolution: None,
+                source: StructureSource::WwPdb,
+                col0_quality_q: 36,
+                col1_worst_quality_q: 44,
+                residues: seq20.clone(),
+                states_3di,
+                state0_frame,
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })
+            .unwrap();
+        p3d_writer.finish(&p3d_path).unwrap();
+
+        let p3d_reader = Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap());
+        assert_eq!(
+            p3d_reader.index_view().soa_3d().chain_gap_runs(0),
+            &[PolymerGapRun::new(10, 0)],
+            "PV3DGAP1 must retain missing_residues == 0 physical peptide breaks"
+        );
+
+        let v_reader = Arc::new(
+            VaultReader::open(
+                pvault_storage::backend::LocalMmapStorage::open(&pvault_path).unwrap(),
+            )
+            .unwrap(),
+        );
+        let svc = VaultService::new(v_reader).with_structure_vault(p3d_reader);
+        let j0 = svc
+            .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
+            .unwrap();
+        assert!(
+            !j0.is_anchored(),
+            "nicked chain with physical break must not be marked contiguous anchored"
+        );
+        let ens = svc
+            .resolve_sequence_ensemble_3d(SeqId::new(0).unwrap(), &seq20)
+            .unwrap();
+        assert_eq!(ens.chain_residues, seq20);
+        assert_eq!(
+            ens.ensemble.state0.gap_runs,
+            vec![PolymerGapRun::new(10, 0)]
+        );
     }
 }

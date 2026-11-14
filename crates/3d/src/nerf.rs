@@ -10,7 +10,7 @@
 //!   a single anchored segment `[r_1..r_2)` without decoding the entire protein.
 
 use bytemuck::Zeroable;
-pub use pvault_core::types::PolymerGapRun;
+pub use pvault_core::types::{PolymerGapRun, canonicalize_polymer_gap_runs};
 use pvault_core::types::{
     RamachandranClass, Residue, SecondaryStructure, has_gap_run_at_slice,
     polymer_offset_0based_slice, polymer_sep_slice, polymer_span_len_slice,
@@ -515,6 +515,103 @@ struct BuiltAnchorSchedule {
     gap_runs: Vec<PolymerGapRun>,
 }
 
+fn canonicalize_extra_anchor_residues(extra: &[u16], n: usize) -> std::borrow::Cow<'_, [u16]> {
+    if extra.is_empty() || n <= 1 {
+        return std::borrow::Cow::Borrowed(&[]);
+    }
+    let mut prev = 0u16;
+    let mut is_canonical = true;
+    for &a in extra {
+        if a == 0 || usize::from(a) >= n || a <= prev {
+            is_canonical = false;
+            break;
+        }
+        prev = a;
+    }
+    if is_canonical {
+        return std::borrow::Cow::Borrowed(extra);
+    }
+    let mut valid: Vec<u16> = extra
+        .iter()
+        .copied()
+        .filter(|&a| a >= 1 && usize::from(a) < n)
+        .collect();
+    valid.sort_unstable();
+    valid.dedup();
+    std::borrow::Cow::Owned(valid)
+}
+
+#[cold]
+#[inline(never)]
+fn build_hinted_anchor_schedule(
+    atoms: &[BackboneResidueAtoms],
+    input_gap_runs: &[PolymerGapRun],
+    extra_anchor_residues: &[u16],
+) -> BuiltAnchorSchedule {
+    let n = atoms.len();
+    let canon_gaps = canonicalize_polymer_gap_runs(input_gap_runs, n);
+    let canon_extras = canonicalize_extra_anchor_residues(extra_anchor_residues, n);
+    let gap_slice = canon_gaps.as_ref();
+    let extra_slice = canon_extras.as_ref();
+    let cap = n.div_ceil(ANCHOR_STRIDE) + gap_slice.len() + extra_slice.len();
+    let mut anchors = Vec::with_capacity(cap);
+    let mut anchor_residues = Vec::with_capacity(cap);
+    let mut gap_runs = Vec::new();
+
+    anchors.push(RigidAnchor {
+        n: atoms[0].n,
+        ca: atoms[0].ca,
+        c: atoms[0].c,
+    });
+    anchor_residues.push(0);
+    let mut prev_anchor = 0usize;
+    let mut gap_cur = 0usize;
+    let mut extra_cur = 0usize;
+
+    for r in 1..n {
+        while gap_cur < gap_slice.len() && usize::from(gap_slice[gap_cur].atom_idx) < r {
+            gap_cur += 1;
+        }
+        let explicit_missing = (gap_cur < gap_slice.len()
+            && usize::from(gap_slice[gap_cur].atom_idx) == r)
+            .then(|| {
+                let m = gap_slice[gap_cur].missing_residues;
+                gap_cur += 1;
+                m
+            });
+        let physical_break = dist_sq(atoms[r - 1].c, atoms[r].n) > MAX_PEPTIDE_BOND_GAP_SQ;
+        let is_break = explicit_missing.is_some() || physical_break;
+        if is_break {
+            #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
+            gap_runs.push(PolymerGapRun::new(r as u16, explicit_missing.unwrap_or(0)));
+        }
+        while extra_cur < extra_slice.len() && usize::from(extra_slice[extra_cur]) < r {
+            extra_cur += 1;
+        }
+        let is_extra = extra_cur < extra_slice.len() && usize::from(extra_slice[extra_cur]) == r;
+        if is_extra {
+            extra_cur += 1;
+        }
+        if is_break || is_extra || (r - prev_anchor) >= ANCHOR_STRIDE {
+            #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
+            anchor_residues.push(r as u16);
+            anchors.push(RigidAnchor {
+                n: atoms[r].n,
+                ca: atoms[r].ca,
+                c: atoms[r].c,
+            });
+            prev_anchor = r;
+        }
+    }
+
+    BuiltAnchorSchedule {
+        anchors,
+        anchor_residues,
+        gap_runs,
+    }
+}
+
+#[inline]
 fn build_anchor_schedule(
     atoms: &[BackboneResidueAtoms],
     input_gap_runs: &[PolymerGapRun],
@@ -531,11 +628,18 @@ fn build_anchor_schedule(
     if n > usize::from(u16::MAX) {
         anyhow::bail!("Chain residue count {n} exceeds u16::MAX");
     }
-    let cap = n.div_ceil(ANCHOR_STRIDE) + input_gap_runs.len() + extra_anchor_residues.len();
+    if !input_gap_runs.is_empty() || !extra_anchor_residues.is_empty() {
+        return Ok(build_hinted_anchor_schedule(
+            atoms,
+            input_gap_runs,
+            extra_anchor_residues,
+        ));
+    }
+
+    let cap = n.div_ceil(ANCHOR_STRIDE);
     let mut anchors = Vec::with_capacity(cap);
     let mut anchor_residues = Vec::with_capacity(cap);
     let mut gap_runs = Vec::new();
-
     anchors.push(RigidAnchor {
         n: atoms[0].n,
         ca: atoms[0].ca,
@@ -543,63 +647,13 @@ fn build_anchor_schedule(
     });
     anchor_residues.push(0);
     let mut prev_anchor = 0usize;
-
-    if input_gap_runs.is_empty() && extra_anchor_residues.is_empty() {
-        for r in 1..n {
-            let physical_break = dist_sq(atoms[r - 1].c, atoms[r].n) > MAX_PEPTIDE_BOND_GAP_SQ;
-            if physical_break {
-                #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
-                gap_runs.push(PolymerGapRun::new(r as u16, 0));
-            }
-            if physical_break || (r - prev_anchor) >= ANCHOR_STRIDE {
-                #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
-                anchor_residues.push(r as u16);
-                anchors.push(RigidAnchor {
-                    n: atoms[r].n,
-                    ca: atoms[r].ca,
-                    c: atoms[r].c,
-                });
-                prev_anchor = r;
-            }
-        }
-        return Ok(BuiltAnchorSchedule {
-            anchors,
-            anchor_residues,
-            gap_runs,
-        });
-    }
-
-    let mut gap_cur = 0usize;
-    let mut extra_cur = 0usize;
-
     for r in 1..n {
-        while gap_cur < input_gap_runs.len() && usize::from(input_gap_runs[gap_cur].atom_idx) < r {
-            gap_cur += 1;
-        }
-        let explicit_missing = (gap_cur < input_gap_runs.len()
-            && usize::from(input_gap_runs[gap_cur].atom_idx) == r)
-            .then(|| {
-                let m = input_gap_runs[gap_cur].missing_residues;
-                gap_cur += 1;
-                m
-            });
         let physical_break = dist_sq(atoms[r - 1].c, atoms[r].n) > MAX_PEPTIDE_BOND_GAP_SQ;
-        let is_break = explicit_missing.is_some() || physical_break;
-        if is_break {
+        if physical_break {
             #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
-            gap_runs.push(PolymerGapRun::new(r as u16, explicit_missing.unwrap_or(0)));
+            gap_runs.push(PolymerGapRun::new(r as u16, 0));
         }
-        while extra_cur < extra_anchor_residues.len()
-            && usize::from(extra_anchor_residues[extra_cur]) < r
-        {
-            extra_cur += 1;
-        }
-        let is_extra = extra_cur < extra_anchor_residues.len()
-            && usize::from(extra_anchor_residues[extra_cur]) == r;
-        if is_extra {
-            extra_cur += 1;
-        }
-        if is_break || is_extra || (r - prev_anchor) >= ANCHOR_STRIDE {
+        if physical_break || (r - prev_anchor) >= ANCHOR_STRIDE {
             #[expect(clippy::cast_possible_truncation, reason = "r < n <= u16::MAX")]
             anchor_residues.push(r as u16);
             anchors.push(RigidAnchor {
@@ -610,7 +664,6 @@ fn build_anchor_schedule(
             prev_anchor = r;
         }
     }
-
     Ok(BuiltAnchorSchedule {
         anchors,
         anchor_residues,

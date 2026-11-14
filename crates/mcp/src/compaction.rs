@@ -27,6 +27,7 @@ const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
     "top_tax_ids",
     "sample_members",
     "pair_distances",
+    "polymer_gap_runs",
     "batch_leaderboard",
     "diagnostics",
     "shared_pdb_assemblies",
@@ -217,6 +218,12 @@ fn pop_one_from_largest_preview_array(tool_payload: &mut Value) -> Option<(&'sta
                     .and_then(Value::as_array)
                     .map_or(0, Vec::len);
                 obj.insert("chain_count".to_owned(), json!(n));
+            } else if key == "polymer_gap_runs" && !obj.contains_key("polymer_gap_run_count") {
+                let n = obj
+                    .get("polymer_gap_runs")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                obj.insert("polymer_gap_run_count".to_owned(), json!(n));
             }
             let arr = obj.get_mut(key).and_then(Value::as_array_mut)?;
             arr.pop();
@@ -299,4 +306,47 @@ fn build_irreducible_truncated_response(
         error: None,
     };
     Ok(serde_json::to_string(&truncated_resp)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_b2_trims_fragmented_polymer_gap_runs_preserving_scalar_geometry() {
+        let gap_runs: Vec<Value> = (1..=150u16)
+            .map(|k| json!({ "atom_idx": k * 2, "missing_residues": 3 }))
+            .collect();
+        let payload = json!({
+            "chain_id": 42,
+            "accession": "1FRAG_A",
+            "span_start_1based": 10,
+            "residue_count": 320,
+            "rmsd": 0.412,
+            "tm_score": 0.9412,
+            "global_lddt": 0.9185,
+            "polymer_gap_runs": gap_runs,
+        });
+        let fitted = fit_tool_call_response(json!(7), payload).expect("compaction succeeds");
+        assert!(
+            fitted.len() < MAX_MCP_RESPONSE_BYTES,
+            "fitted MCP frame {} bytes must be < {MAX_MCP_RESPONSE_BYTES}",
+            fitted.len()
+        );
+        let outer: Value = serde_json::from_str(&fitted).expect("valid JSON-RPC");
+        let inner_text = outer["result"]["content"][0]["text"]
+            .as_str()
+            .expect("Stage B text envelope");
+        let inner: Value = serde_json::from_str(inner_text).expect("valid inner JSON");
+        assert_eq!(inner["preview_truncated"], json!(true));
+        assert_eq!(inner["polymer_gap_run_count"], json!(150));
+        assert_eq!(inner["tm_score"], json!(0.9412));
+        assert_eq!(inner["global_lddt"], json!(0.9185));
+        assert_eq!(inner["rmsd"], json!(0.412));
+        let retained = inner["polymer_gap_runs"]
+            .as_array()
+            .expect("retained gap runs array")
+            .len();
+        assert!(retained > 0 && retained < 150);
+    }
 }

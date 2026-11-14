@@ -507,15 +507,19 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     continue;
                 };
                 let gap_runs = view.soa_3d().chain_gap_runs(chain_id.get() as usize);
-                let Some(local_range) =
-                    P3dCanonicalSpan::from_raw(entry.span_start, entry.span_len)
-                        .and_then(|cs| cs.translate_1based_inclusive_with_gaps(gap_runs, s1, e1))
+                let Some(cs) = P3dCanonicalSpan::from_raw(entry.span_start, entry.span_len) else {
+                    continue;
+                };
+                let Some(local_range) = cs
+                    .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+                    .filter(|r| r.len() == seq_len)
+                    .or_else(|| {
+                        cs.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
+                            .filter(|r| !r.is_empty() && r.len() <= seq_len)
+                    })
                 else {
                     continue;
                 };
-                if local_range.len() != seq_len {
-                    continue;
-                }
                 let mut resolved = self.load_chain(chain_id)?;
                 let full_len = resolved.span.len();
                 if local_range == (0..full_len) || resolved.slice_to_range(local_range) {
@@ -1205,12 +1209,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 };
                 if let Some((s1, e1)) = pa.domain_range_1based {
                     let gap_runs = view.soa_3d().chain_gap_runs(cid.get() as usize);
-                    let Some(local_range) =
-                        chain_span.translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
-                    else {
-                        continue;
-                    };
-                    if local_range.len() != usize::from(seq_len) {
+                    let req_len = usize::from(seq_len);
+                    let valid_domain = chain_span
+                        .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+                        .is_some_and(|r| r.len() == req_len)
+                        || chain_span
+                            .translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
+                            .is_some_and(|r| !r.is_empty() && r.len() <= req_len);
+                    if !valid_domain {
                         continue;
                     }
                 }

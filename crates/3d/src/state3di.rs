@@ -388,15 +388,7 @@ impl Chain3DiKinematics<'_> {
         let (u3, u4) = if let Some(bounds) = &self.seg_bounds {
             let (sj, ej) = bounds[j];
             if ej - sj < 2 {
-                let d_nc = sub(self.atoms[j].c, self.atoms[j].n);
-                let nc_sq = dot(d_nc, d_nc);
-                let u_intra = if nc_sq > 1e-12 {
-                    let inv = 1.0 / nc_sq.sqrt();
-                    [d_nc[0] * inv, d_nc[1] * inv, d_nc[2] * inv]
-                } else {
-                    [1.0, 0.0, 0.0]
-                };
-                (u_intra, u_intra)
+                ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
             } else {
                 (
                     self.ca_steps[j.max(sj + 1)],
@@ -1325,5 +1317,83 @@ mod tests {
         assert_eq!(island_3di[1], State3Di::Unknown);
         assert_eq!(island_3di[2], State3Di::Unknown);
         assert_eq!(island_3di[5], State3Di::Unknown);
+    }
+
+    #[test]
+    fn test_se3_invariance_single_residue_island_partner_and_degenerate_cn() {
+        use crate::nerf::synthesize_ideal_backbone;
+        use pvault_core::types::Residue;
+        use std::f32::consts::PI;
+
+        let seq: Vec<Residue> = b"ACDEFGHIK"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).unwrap())
+            .collect();
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 8];
+        let mut chain = synthesize_ideal_backbone(&seq[..8], &angles);
+        // Place a 1-residue island at index 8 right next to interior residue 3 (~6.0 A away)
+        // with degenerate `c == n` to verify exact SE(3) rotational + translational invariance.
+        let near_ca = [
+            chain[3].ca[0] + 5.5,
+            chain[3].ca[1] + 1.2,
+            chain[3].ca[2] - 0.8,
+        ];
+        chain.push(BackboneResidueAtoms {
+            n: near_ca,
+            ca: near_ca,
+            c: near_ca,
+            o: [near_ca[0], near_ca[1] + 1.2, near_ca[2]],
+            cb: [near_ca[0] - 0.8, near_ca[1] - 0.5, near_ca[2] + 0.4],
+        });
+        let gaps = [PolymerGapRun {
+            atom_idx: 8,
+            missing_residues: 9,
+        }];
+        let (partners, _) = precompute_chain_kinematics_with_gaps(&chain, &gaps);
+        assert_eq!(
+            partners[3].partner_index_within_cutoff(),
+            Some(8),
+            "interior residue 3 should select 1-residue island 8 as nearest tertiary partner"
+        );
+
+        let base_desc = extract_3di_descriptors_with_gaps(&chain, &gaps);
+        let base_seq = extract_3di_sequence_with_gaps(&chain, &gaps);
+
+        // Apply a non-trivial SO(3) rotation (first around Z by 1.13 rad, then around Y by 0.77 rad) + translation
+        let (sz, cz) = 1.13_f32.sin_cos();
+        let (sy, cy) = 0.77_f32.sin_cos();
+        let xform = |p: [f32; 3]| -> [f32; 3] {
+            let x1 = p[0] * cz - p[1] * sz;
+            let y1 = p[0] * sz + p[1] * cz;
+            let z1 = p[2];
+            [
+                x1 * cy + z1 * sy + 37.5,
+                y1 - 19.25,
+                -x1 * sy + z1 * cy + 84.0,
+            ]
+        };
+        let rotated: Vec<BackboneResidueAtoms> = chain
+            .iter()
+            .map(|a| BackboneResidueAtoms {
+                n: xform(a.n),
+                ca: xform(a.ca),
+                c: xform(a.c),
+                o: xform(a.o),
+                cb: xform(a.cb),
+            })
+            .collect();
+
+        let rot_desc = extract_3di_descriptors_with_gaps(&rotated, &gaps);
+        let rot_seq = extract_3di_sequence_with_gaps(&rotated, &gaps);
+        assert_eq!(rot_seq, base_seq);
+        let d0 = base_desc[3].expect("residue 3 descriptor");
+        let d1 = rot_desc[3].expect("rotated residue 3 descriptor");
+        assert_eq!(d0.0[1], 0.0); // cos_34 == 0 on 1-residue island
+        for (a, b) in d0.0.iter().zip(d1.0.iter()) {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "SE(3) drift on 1-residue island partner: {a} vs {b}"
+            );
+        }
     }
 }

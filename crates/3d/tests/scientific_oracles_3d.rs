@@ -377,33 +377,102 @@ fn test_3d_02_and_3d_04_anchor_boundary_residual_and_hinge_crystal_pose_preserva
     }
 }
 
-/// (c-1) `3D-07`: `State3Di-v2` one-sided terminal partner tangent and terminal torsion features.
+/// (c-1) `3D-07`: `State3Di-v2` one-sided terminal partner tangent (`cos_34 == 1.0` on contiguous
+/// and `>= 2`-aa sub-segment termini; `cos_34 == 0.0` zero tangent on severed 1-aa islands) and terminal torsion features.
 #[test]
 fn test_3d_07_state3di_terminus_partner_tangent() {
+    // 1. Covalently contiguous 8-aa antiparallel beta-hairpin (type-I' turn at residues 2..=3)
+    // bringing N-terminus j = 0 directly across the sheet from interior residue i = 5.
     let seq_hp = vec![Residue::A; 8];
-    let angles_hp = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); 8];
-    let mut atoms_hp = synthesize_ideal_backbone(&seq_hp, &angles_hp);
-    let v5_target = [
-        atoms_hp[5].ca[0] + 2.5,
-        atoms_hp[5].ca[1],
-        atoms_hp[5].ca[2],
+    let deg = PI / 180.0;
+    let angles_beta_hp = vec![
+        (-135.0 * deg, 135.0 * deg, PI),
+        (-135.0 * deg, 135.0 * deg, PI),
+        (60.0 * deg, 30.0 * deg, PI),
+        (90.0 * deg, 0.0 * deg, PI),
+        (-135.0 * deg, 135.0 * deg, PI),
+        (-135.0 * deg, 135.0 * deg, PI),
+        (-135.0 * deg, 135.0 * deg, PI),
+        (-135.0 * deg, 135.0 * deg, PI),
     ];
-    let shift0 = sub(v5_target, atoms_hp[0].ca);
-    let r0 = &mut atoms_hp[0];
+    let atoms_beta_hp = synthesize_ideal_backbone(&seq_hp, &angles_beta_hp);
+    for r in 0..7 {
+        assert!(
+            (dist(atoms_beta_hp[r].c, atoms_beta_hp[r + 1].n) - BOND_LEN_C_N).abs() < 0.02,
+            "Contiguous hairpin must preserve covalent C-N bond at {r}"
+        );
+    }
+    let descs_contig = extract_3di_descriptors(&atoms_beta_hp);
+    let desc5_contig = descs_contig[5].expect("interior residue 5 must have descriptor");
+    assert!(
+        (desc5_contig.0[1] - 1.0).abs() < 1e-5,
+        "Expected one-sided terminal partner tangent cos_34 == 1.0 at contiguous N-terminus j = 0, got {}",
+        desc5_contig.0[1]
+    );
+    assert!((desc5_contig.0[14] - 0.0).abs() < 1e-6);
+    assert!((desc5_contig.0[15] - 1.0).abs() < 1e-6);
+
+    // 2. Gapped 2-aa N-terminal sub-segment [0..2) placed near interior residue 6 -> one-sided tangent cos_34 == 1.0.
+    let seq_seg = vec![Residue::A; 9];
+    let angles_seg = vec![(-60.0 * deg, -45.0 * deg, PI); 9];
+    let mut atoms_seg = synthesize_ideal_backbone(&seq_seg, &angles_seg);
+    let shift_seg = sub(
+        [
+            atoms_seg[6].ca[0] + 2.5,
+            atoms_seg[6].ca[1],
+            atoms_seg[6].ca[2],
+        ],
+        atoms_seg[0].ca,
+    );
+    for r_item in &mut atoms_seg[..2] {
+        for pt in [
+            &mut r_item.n,
+            &mut r_item.ca,
+            &mut r_item.c,
+            &mut r_item.o,
+            &mut r_item.cb,
+        ] {
+            pt[0] += shift_seg[0];
+            pt[1] += shift_seg[1];
+            pt[2] += shift_seg[2];
+        }
+    }
+    let descs_seg = extract_3di_descriptors(&atoms_seg);
+    let desc6_seg = descs_seg[6].expect("interior residue 6 must have descriptor");
+    assert!(
+        (desc6_seg.0[1] - 1.0).abs() < 1e-5,
+        "Expected one-sided sub-segment terminal tangent cos_34 == 1.0 on 2-aa sub-segment, got {}",
+        desc6_seg.0[1]
+    );
+    assert!((desc6_seg.0[14] - 0.0).abs() < 1e-6);
+    assert!((desc6_seg.0[15] - 1.0).abs() < 1e-6);
+
+    // 3. Severed 1-aa island [0..1) placed near interior residue 5 -> SE(3)-invariant zero tangent cos_34 == 0.0.
+    let angles_hp = vec![(-60.0 * deg, -45.0 * deg, PI); 8];
+    let mut atoms_island = synthesize_ideal_backbone(&seq_hp, &angles_hp);
+    let shift0 = sub(
+        [
+            atoms_island[5].ca[0] + 2.5,
+            atoms_island[5].ca[1],
+            atoms_island[5].ca[2],
+        ],
+        atoms_island[0].ca,
+    );
+    let r0 = &mut atoms_island[0];
     for pt in [&mut r0.n, &mut r0.ca, &mut r0.c, &mut r0.o, &mut r0.cb] {
         pt[0] += shift0[0];
         pt[1] += shift0[1];
         pt[2] += shift0[2];
     }
-    let descs = extract_3di_descriptors(&atoms_hp);
-    let desc5 = descs[5].expect("interior residue 5 must have descriptor");
+    let descs_island = extract_3di_descriptors(&atoms_island);
+    let desc5_island = descs_island[5].expect("interior residue 5 must have descriptor");
     assert!(
-        (desc5.0[1] - 1.0).abs() < 1e-5,
-        "Expected one-sided terminal partner tangent cos_34 == 1.0 at j = 0, got {}",
-        desc5.0[1]
+        desc5_island.0[1].abs() < 1e-6,
+        "Expected zero partner tangent cos_34 == 0.0 on severed 1-aa island j = 0, got {}",
+        desc5_island.0[1]
     );
-    assert!((desc5.0[14] - 0.0).abs() < 1e-6);
-    assert!((desc5.0[15] - 1.0).abs() < 1e-6);
+    assert!((desc5_island.0[14] - 0.0).abs() < 1e-6);
+    assert!((desc5_island.0[15] - 1.0).abs() < 1e-6);
 }
 
 /// (c-2) `3D-08` & `3D-09`: Kabsch TM-score beyond 1,200 residues and 4-aa seed schedule.
