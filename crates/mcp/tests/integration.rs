@@ -575,7 +575,7 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
     })?;
     assert!(epistasis_str.len() < MAX_MCP_RESPONSE_BYTES);
     let epistasis_payload = unwrap_rpc_tool_payload(&epistasis_str)?;
-    assert!(epistasis_payload["epistasis"]["top_couplings"].is_array());
+    assert!(epistasis_payload["chains"][0]["epistasis"]["top_couplings"].is_array());
     assert!(epistasis_payload["chains"][0]["construct_fitness"].is_object());
 
     let subclade_str = server.handle_jsonrpc(JsonRpcRequest {

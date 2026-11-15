@@ -970,19 +970,23 @@ pub(crate) fn cmd_audit(
     args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    let (resolved_cid, val) = build_cli_audit_json_value(args, explicit_p3d)?;
+    let (resolved_cid, report, val) = build_cli_audit_report_and_json(args, explicit_p3d)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&val)?);
         return Ok(());
     }
-    print_audit_construct_text(args, resolved_cid, &val);
+    print_audit_construct_text(args, resolved_cid, &report);
     Ok(())
 }
 
-fn build_cli_audit_json_value(
+fn build_cli_audit_report_and_json(
     args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
-) -> anyhow::Result<(Option<u32>, serde_json::Value)> {
+) -> anyhow::Result<(
+    Option<u32>,
+    pvault_query::service::ConstructAuditReportDto,
+    serde_json::Value,
+)> {
     use pvault_query::reader::{
         MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
     };
@@ -1020,6 +1024,7 @@ fn build_cli_audit_json_value(
 
     let audit_report = service.audit_construct(&pvault_query::service::ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
+        vault_name: Some(vault_label.as_str()),
         cluster_selector: explicit_cid.map(ClusterSelector::ById),
         candidate_seqs: None,
         intent: args.intent.into(),
@@ -1056,7 +1061,7 @@ fn build_cli_audit_json_value(
             );
         }
     }
-    Ok((resolved_cid, val))
+    Ok((resolved_cid, audit_report, val))
 }
 
 fn resolve_cli_audit_explicit_cluster<S: pvault_storage::backend::VaultStorage>(
@@ -1091,12 +1096,12 @@ fn infer_cli_audit_cluster_id(
         return Some(cid.get());
     }
     if audit_report.chains.len() == 1 {
-        return audit_report.chains[0]
-            .cluster_id
-            .or_else(|| audit_report.epistasis.as_ref().map(|e| e.cluster_id.get()));
-    }
-    if audit_report.chains.is_empty() {
-        return audit_report.epistasis.as_ref().map(|e| e.cluster_id.get());
+        return audit_report.chains[0].cluster_id.or_else(|| {
+            audit_report.chains[0]
+                .epistasis
+                .as_ref()
+                .map(|e| e.cluster_id.get())
+        });
     }
     None
 }
@@ -1183,29 +1188,44 @@ fn attach_cli_hoisted_suite(
 fn print_audit_construct_text(
     args: &crate::AuditArgs,
     resolved_cid: Option<u32>,
-    val: &serde_json::Value,
+    report: &pvault_query::service::ConstructAuditReportDto,
 ) {
-    print!("{}", format_audit_construct_text(args, resolved_cid, val));
+    print!(
+        "{}",
+        format_audit_construct_text(args, resolved_cid, report)
+    );
+}
+
+fn mutational_effect_label(class: pvault_core::epistasis::MutationalEffectClass) -> &'static str {
+    use pvault_core::epistasis::MutationalEffectClass;
+    match class {
+        MutationalEffectClass::Destabilizing => "destabilizing",
+        MutationalEffectClass::NearlyNeutral => "nearly_neutral",
+        MutationalEffectClass::Beneficial => "beneficial",
+    }
+}
+
+fn map_outcome_label(outcome: pvault_query::service::MapExcisionOutcome) -> &'static str {
+    use pvault_query::service::MapExcisionOutcome;
+    match outcome {
+        MapExcisionOutcome::Cleaved => "cleaved",
+        MapExcisionOutcome::Partial => "partial",
+        MapExcisionOutcome::Retained => "retained",
+        MapExcisionOutcome::NotMetInitiated => "not_met_initiated",
+    }
 }
 
 fn format_audit_construct_text(
     args: &crate::AuditArgs,
     resolved_cid: Option<u32>,
-    val: &serde_json::Value,
+    report: &pvault_query::service::ConstructAuditReportDto,
 ) -> String {
+    use pvault_query::service::ConstructDiagnosticState;
     use std::fmt::Write as _;
 
-    let mut out = String::with_capacity(1024);
-    let status = val["status"]
-        .as_str()
-        .unwrap_or("pass")
-        .to_ascii_uppercase();
-    let err_cnt = val["error_count"].as_u64().unwrap_or(0);
-    let warn_cnt = val["warning_count"].as_u64().unwrap_or(0);
-    let info_cnt = val["info_count"].as_u64().unwrap_or(0);
-    let skipped_cnt = val["skipped_count"].as_u64().unwrap_or(0);
-    let pass_cnt = val["pass_count"].as_u64().unwrap_or(0);
-    let n_chains = val["chains"].as_array().map_or(0, Vec::len);
+    let mut out = String::with_capacity(1536);
+    let status = report.status.as_str().to_ascii_uppercase();
+    let n_chains = report.chains.len();
     let scope_label = match resolved_cid {
         Some(cid) => format!("Cluster {cid} in {}", args.vault.display()),
         None if n_chains > 1 => format!("{n_chains}-Chain Complex in {}", args.vault.display()),
@@ -1213,50 +1233,90 @@ fn format_audit_construct_text(
     };
     let _ = writeln!(
         out,
-        "Pre-Flight Construct Audit ({scope_label}): {status} [errors={err_cnt}, warnings={warn_cnt}, info={info_cnt}, passed={pass_cnt}, skipped={skipped_cnt}]"
+        "Pre-Flight Construct Audit ({scope_label}): {status} [errors={}, warnings={}, info={}, passed={}, skipped={}]",
+        report.error_count,
+        report.warning_count,
+        report.info_count,
+        report.pass_count,
+        report.skipped_count
     );
-    if let Some(diags) = val.get("diagnostics").and_then(serde_json::Value::as_array)
-        && !diags.is_empty()
-    {
-        let _ = writeln!(out, "  Pre-Flight Diagnostics ({}):", diags.len());
-        for d in diags {
-            let sev = d["severity"]
-                .as_str()
-                .unwrap_or("skipped")
-                .to_ascii_uppercase();
-            let cat = d["category"].as_str().unwrap_or("sequence");
-            let code = d["code"].as_str().unwrap_or("-");
-            let msg = d["message"].as_str().unwrap_or("-");
+    if !report.diagnostics.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Pre-Flight Diagnostics ({}):",
+            report.diagnostics.len()
+        );
+        for d in &report.diagnostics {
+            let sev = d.severity.as_str().to_ascii_uppercase();
+            let cat = d.category.as_str();
             let chain_prefix = if n_chains > 1
-                && let Some(c_idx) = d["chain_index"].as_u64()
+                && let Some(cid) = d.chain_id
             {
-                let c_hdr = d["chain_header"].as_str().unwrap_or("-");
-                format!("[Chain #{}: {c_hdr}] ", c_idx + 1)
+                let c_hdr = d.chain_header.as_deref().unwrap_or("-");
+                format!("[Chain #{cid}: {c_hdr}] ")
             } else {
                 String::new()
             };
-            let _ = writeln!(out, "    [{sev:<7}] ({cat:<9}) {chain_prefix}{code}: {msg}");
-            if let Some(rem) = d["remediation"].as_str() {
+            let state_tag = match d.construct_state {
+                Some(ConstructDiagnosticState::RawOnly) => "[raw_only] ",
+                Some(ConstructDiagnosticState::CroppedOnly) => "[cropped_only] ",
+                Some(ConstructDiagnosticState::Both) | None => "",
+            };
+            let _ = writeln!(
+                out,
+                "    [{sev:<7}] ({cat:<9}) {chain_prefix}{state_tag}{}: {}",
+                d.code, d.message
+            );
+            if let Some(ref rem) = d.remediation {
                 let _ = writeln!(out, "              Remediation: {rem}");
             }
         }
     }
-    if let Some(chains) = val.get("chains").and_then(serde_json::Value::as_array) {
-        for ch in chains {
-            append_audit_chain_text(&mut out, ch, chains.len() > 1);
+    if !report.shared_pdb_assemblies.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Shared PDB Assemblies ({}):",
+            report.shared_pdb_assemblies.len()
+        );
+        for asm in &report.shared_pdb_assemblies {
+            let mappings_str = asm
+                .subunit_mappings
+                .iter()
+                .map(|m| {
+                    format!(
+                        "Chain #{}->{}_{} (id={}%, cov={}%, TM={:.2})",
+                        m.query_chain_id,
+                        asm.pdb_id,
+                        m.pdb_chain,
+                        m.pct_id_1d,
+                        m.cov_query,
+                        m.tm_score
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "    - {} [max_id={}%, max_cov={}%, max_TM={:.2}]: {mappings_str}",
+                asm.pdb_id, asm.max_pct_id_1d, asm.max_cov_query, asm.max_tm_score
+            );
         }
     }
-    append_batch_and_dms_audit_text(&mut out, args.top_k.max(1), val);
+    for ch in &report.chains {
+        append_audit_chain_text(&mut out, ch, n_chains > 1);
+    }
+    append_batch_and_dms_audit_text(&mut out, args.top_k.max(1), report);
     out
 }
 
-fn append_batch_and_dms_audit_text(out: &mut String, top_k: usize, val: &serde_json::Value) {
+fn append_batch_and_dms_audit_text(
+    out: &mut String,
+    top_k: usize,
+    report: &pvault_query::service::ConstructAuditReportDto,
+) {
     use std::fmt::Write as _;
 
-    if let Some(lb) = val
-        .get("batch_leaderboard")
-        .and_then(serde_json::Value::as_array)
-    {
+    if let Some(ref lb) = report.batch_leaderboard {
         let _ = writeln!(
             out,
             "  Batch Construct Leaderboard ({} candidates):",
@@ -1266,111 +1326,152 @@ fn append_batch_and_dms_audit_text(out: &mut String, top_k: usize, val: &serde_j
             let _ = writeln!(
                 out,
                 "    #{:<3} {:<24} score={:+.3} (indep={:+.3}, epistatic={:+.3}, muts={}, ultra_viol={}, top_defect={})",
-                row["rank"].as_u64().unwrap_or(0),
-                row["construct_label"].as_str().unwrap_or("-"),
-                row["composite_score"].as_f64().unwrap_or(0.0),
-                row["delta_log_odds"].as_f64().unwrap_or(0.0),
-                row["epistatic_penalty"].as_f64().unwrap_or(0.0),
-                row["mutated_sites"].as_u64().unwrap_or(0),
-                row["ultraconserved_violations"].as_u64().unwrap_or(0),
-                row["top_defect"].as_str().unwrap_or("WT"),
+                row.rank,
+                row.construct_label,
+                row.composite_score,
+                row.delta_log_odds,
+                row.epistatic_penalty,
+                row.mutated_sites,
+                row.ultraconserved_violations,
+                row.top_defect,
             );
         }
     }
-    if let Some(dms) = val.get("dms_window") {
+    if let Some(ref dms) = report.dms_window {
         append_dms_window_text(out, top_k, dms);
     }
 }
 
-fn append_audit_chain_text(out: &mut String, ch: &serde_json::Value, multi_chain: bool) {
+fn append_audit_chain_text(
+    out: &mut String,
+    ch: &pvault_query::service::ChainViabilityDto,
+    multi_chain: bool,
+) {
     use std::fmt::Write as _;
 
     if multi_chain {
         let _ = writeln!(
             out,
-            "  Chain [{}] '{}' (len={}, cluster_id={:?}):",
-            ch["chain_index"].as_u64().unwrap_or(0),
-            ch["header"].as_str().unwrap_or("-"),
-            ch["seq_len"].as_u64().unwrap_or(0),
-            ch["cluster_id"].as_u64(),
+            "  Chain #{} '{}' (len={}, cluster_id={:?}):",
+            ch.chain_id, ch.header, ch.seq_len, ch.cluster_id,
         );
     }
-    if let Some(variants) = ch
-        .get("recommended_variants")
-        .and_then(serde_json::Value::as_array)
-        && !variants.is_empty()
-    {
+    append_chain_buffer_audit_text(out, "Buffer & Isoelectric", &ch.buffer_audit);
+    if let Some(ref cropped_buf) = ch.cropped_buffer_audit {
+        append_chain_buffer_audit_text(out, "Cropped Core Buffer", cropped_buf);
+    }
+    if !ch.soluble_core_crop.removed_functional_motifs.is_empty() {
+        let motifs_str = ch
+            .soluble_core_crop
+            .removed_functional_motifs
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} ({}..={})",
+                    m.motif_id, m.span_1based[0], m.span_1based[1]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(out, "  Excised Terminal Motifs: {motifs_str}");
+    }
+    if !ch.recommended_variants.is_empty() {
         let _ = writeln!(
             out,
             "  Synthesized Construct Variants ({}):",
-            variants.len()
+            ch.recommended_variants.len()
         );
-        for v in variants {
+        for v in &ch.recommended_variants {
             let _ = writeln!(
                 out,
                 "    - {} ({}) [muts={}, dSAP={:+.2}, pI={:.2}, GRAVY={:+.2}]",
-                v["variant_id"].as_str().unwrap_or("-"),
-                v["label"].as_str().unwrap_or("-"),
-                v["mutation_count"].as_u64().unwrap_or(0),
-                v["predicted_delta_sap_8a"].as_f64().unwrap_or(0.0),
-                v["isoelectric_point"].as_f64().unwrap_or(7.0),
-                v["gravy"].as_f64().unwrap_or(0.0),
+                v.variant_id,
+                v.label,
+                v.mutation_count,
+                v.predicted_delta_sap_8a,
+                v.isoelectric_point,
+                v.gravy,
             );
         }
     }
-    if let Some(fit) = ch.get("construct_fitness")
-        && fit.is_object()
-    {
-        let total = fit["total_score"].as_f64().unwrap_or(0.0);
-        let indep = fit["delta_log_odds"].as_f64().unwrap_or(0.0);
-        let epistatic = fit["epistatic_delta"].as_f64().unwrap_or(0.0);
-        let muts = fit["mutated_sites"].as_u64().unwrap_or(0);
-        let effect = fit["effect_class"].as_str().unwrap_or("neutral_like");
+    if let Some(ref fit) = ch.construct_fitness {
+        let effect = mutational_effect_label(fit.effect_class);
         let _ = writeln!(
             out,
-            "  Single Construct Fitness: ΔE_total = {total:+.2} (ΔE_indep = {indep:+.2}, ΔE_epistatic = {epistatic:+.2}, muts = {muts}, effect = {effect})"
+            "  Single Construct Fitness: ΔE_total = {:+.2} (ΔE_indep = {:+.2}, ΔE_epistatic = {:+.2}, muts = {}, effect = {effect})",
+            fit.delta_e_total, fit.delta_e_indep, fit.delta_e_epistatic, fit.mutated_positions,
         );
     }
-    if let Some(cp) = ch.get("cleavage_profile")
-        && cp.is_object()
-    {
-        append_cleavage_profile_text(out, cp);
+    if let Some(ref ep) = ch.epistasis {
+        let _ = writeln!(
+            out,
+            "  Cluster Epistasis: cluster_id={} evaluated_seqs={} active_cols={} top_couplings={}",
+            ep.cluster_id.get(),
+            ep.evaluated_seqs,
+            ep.active_columns,
+            ep.top_couplings.len(),
+        );
     }
+    append_cleavage_profile_text(out, &ch.cleavage_profile);
     let _ = writeln!(
         out,
         "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
-        ch["has_signal_peptide"].as_bool().unwrap_or(false),
-        ch["signal_peptide_cleavage_pos"].as_u64(),
-        ch["tm_helices"].as_u64().unwrap_or(0),
-        ch["coiled_coils"].as_u64().unwrap_or(0),
-        ch["longest_idr"].as_u64().unwrap_or(0),
+        ch.has_signal_peptide,
+        ch.signal_peptide_cleavage_pos,
+        ch.tm_helices,
+        ch.coiled_coils,
+        ch.longest_idr,
     );
-    if let Some(rescue) = ch.get("construct_rescue") {
+    if let Some(ref rescue) = ch.construct_rescue {
         append_construct_rescue_text(out, rescue);
     }
 }
 
-fn append_cleavage_profile_text(out: &mut String, cp: &serde_json::Value) {
+fn append_chain_buffer_audit_text(
+    out: &mut String,
+    label: &str,
+    buf: &pvault_query::service::IsoelectricBufferAuditDto,
+) {
     use std::fmt::Write as _;
 
-    let tags: Vec<&str> = cp["detected_tags"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
-        .unwrap_or_default();
-    let prot = cp["protease_site"].as_str();
-    if tags.is_empty() && prot.is_none() {
+    let acidic_esc = match (buf.recommended_acidic_buffer, buf.recommended_acidic_charge) {
+        (Some(name), Some(z)) => format!("{name} (Z={z:+.2})"),
+        _ => "abstained".to_owned(),
+    };
+    let basic_esc = match (buf.recommended_basic_buffer, buf.recommended_basic_charge) {
+        (Some(name), Some(z)) => format!("{name} (Z={z:+.2})"),
+        _ => "abstained".to_owned(),
+    };
+    let _ = writeln!(
+        out,
+        "  {label}: pI={:.2} Z(pH 7.4)={:+.2} Z(MES pH 6.0)={:+.2} Z(EPPS pH 8.5)={:+.2} crash_ph74={} [acidic={acidic_esc}, basic={basic_esc}]",
+        buf.active_pi,
+        buf.net_charge_ph74,
+        buf.charge_mes_ph60,
+        buf.charge_epps_ph85,
+        buf.in_precipitation_zone,
+    );
+}
+
+fn append_cleavage_profile_text(
+    out: &mut String,
+    cp: &pvault_query::service::CleavageMatureProfileDto,
+) {
+    use std::fmt::Write as _;
+
+    if cp.detected_tags.is_empty() && cp.protease_site.is_none() {
         return;
     }
-    let tag_str = if tags.is_empty() {
+    let tag_str = if cp.detected_tags.is_empty() {
         "none".to_owned()
     } else {
-        tags.join(" + ")
+        cp.detected_tags.join(" + ")
     };
-    let m_s = cp["mature_start_1based"].as_u64().unwrap_or(1);
-    let m_e = cp["mature_end_1based"].as_u64().unwrap_or(0);
-    let c_s = cp["target_core_start_1based"].as_u64().unwrap_or(m_s);
-    let c_e = cp["target_core_end_1based"].as_u64().unwrap_or(m_e);
-    if let Some(ps) = prot {
+    let m_s = cp.mature_start_1based;
+    let m_e = cp.mature_end_1based;
+    let c_s = cp.target_core_start_1based;
+    let c_e = cp.target_core_end_1based;
+    if let Some(ref ps) = cp.protease_site {
         let _ = writeln!(
             out,
             "  Cleavage & Tags: tags=[{tag_str}] protease={ps} mature={m_s}..={m_e} target_core={c_s}..={c_e}"
@@ -1383,20 +1484,18 @@ fn append_cleavage_profile_text(out: &mut String, cp: &serde_json::Value) {
     }
 }
 
-fn append_dms_window_text(out: &mut String, top_k: usize, dms: &serde_json::Value) {
+fn append_dms_window_text(
+    out: &mut String,
+    top_k: usize,
+    dms: &pvault_query::reader::WindowedDmsReport,
+) {
     use std::fmt::Write as _;
 
-    let frame = dms["coordinate_frame"].as_str().unwrap_or("centroid");
-    let span_start = dms["span_start_1based"]
-        .as_u64()
-        .or_else(|| dms["centroid_col_start_1based"].as_u64())
-        .unwrap_or(0);
-    let span_end = dms["span_end_1based"]
-        .as_u64()
-        .or_else(|| dms["centroid_col_end_1based"].as_u64())
-        .unwrap_or(0);
-    let col_start = dms["centroid_col_start_1based"].as_u64().unwrap_or(0);
-    let col_end = dms["centroid_col_end_1based"].as_u64().unwrap_or(0);
+    let frame = dms.coordinate_frame.as_str();
+    let span_start = dms.span_start_1based;
+    let span_end = dms.span_end_1based;
+    let col_start = dms.centroid_col_start_1based;
+    let col_end = dms.centroid_col_end_1based;
     let cols_suffix = if frame == "construct" && col_start > 0 {
         format!(", cols={col_start}..={col_end}")
     } else {
@@ -1405,101 +1504,106 @@ fn append_dms_window_text(out: &mut String, top_k: usize, dms: &serde_json::Valu
     let _ = writeln!(
         out,
         "  Windowed In-Silico DMS [{span_start}..={span_end}] (frame={frame}{cols_suffix}): mutable_cols={}, locked_cols={} (mask={})",
-        dms["mutable_columns_count"].as_u64().unwrap_or(0),
-        dms["locked_columns_count"].as_u64().unwrap_or(0),
-        dms["locked_columns_hex"].as_str().unwrap_or("0x0"),
+        dms.mutable_columns_count, dms.locked_columns_count, dms.locked_columns_hex,
     );
-    if let Some(singles) = dms["top_single_mutants"].as_array() {
-        let _ = writeln!(out, "    Top Single Mutants ({}):", singles.len());
-        for m in singles.iter().take(top_k) {
+    if !dms.top_single_mutants.is_empty() {
+        let _ = writeln!(
+            out,
+            "    Top Single Mutants ({}):",
+            dms.top_single_mutants.len()
+        );
+        for m in dms.top_single_mutants.iter().take(top_k) {
             let _ = writeln!(
                 out,
                 "      #{:<2} {:<8} score={:+.3} (indep={:+.3}, epistatic={:+.3}, locked={})",
-                m["rank"].as_u64().unwrap_or(0),
-                m["mutation_code"].as_str().unwrap_or("-"),
-                m["composite_score"].as_f64().unwrap_or(0.0),
-                m["delta_log_odds"].as_f64().unwrap_or(0.0),
-                m["epistatic_penalty"].as_f64().unwrap_or(0.0),
-                m["ultraconserved"].as_bool().unwrap_or(false),
+                m.rank,
+                m.mutation_code,
+                m.composite_score,
+                m.delta_log_odds,
+                m.epistatic_penalty,
+                m.ultraconserved,
             );
         }
     }
-    if let Some(doubles) = dms["top_double_mutants"].as_array() {
+    if !dms.top_double_mutants.is_empty() {
         let _ = writeln!(
             out,
             "    Top Synergistic Double Mutants ({}):",
-            doubles.len()
+            dms.top_double_mutants.len()
         );
-        for m in doubles.iter().take(top_k) {
+        for m in dms.top_double_mutants.iter().take(top_k) {
             let _ = writeln!(
                 out,
                 "      #{:<2} {:<16} score={:+.3} (indep={:+.3}, synergy={:+.3}, mi_apc={:.3})",
-                m["rank"].as_u64().unwrap_or(0),
-                m["mutation_code"].as_str().unwrap_or("-"),
-                m["composite_score"].as_f64().unwrap_or(0.0),
-                m["delta_log_odds"].as_f64().unwrap_or(0.0),
-                m["epistatic_synergy"].as_f64().unwrap_or(0.0),
-                m["mutual_info_apc_bits"].as_f64().unwrap_or(0.0),
+                m.rank,
+                m.mutation_code,
+                m.composite_score,
+                m.delta_log_odds,
+                m.epistatic_synergy,
+                m.mutual_info_apc_bits,
             );
         }
     }
 }
 
-fn append_construct_rescue_text(out: &mut String, rescue: &serde_json::Value) {
+fn append_construct_rescue_text(
+    out: &mut String,
+    rescue: &pvault_query::service::ConstructRescueReportDto,
+) {
     use std::fmt::Write as _;
 
-    let nd = &rescue["n_degron_audit"];
+    let nd = &rescue.n_degron_audit;
     let _ = writeln!(
         out,
         "  Wet-Lab Construct Rescue (E16/E18/E19): N-term={}{}, MAP={} ({}%), recommendation={}",
-        nd["first_residue"].as_str().unwrap_or("?"),
-        nd["penultimate_residue"].as_str().unwrap_or("?"),
-        nd["map_outcome"].as_str().unwrap_or("-"),
-        nd["map_excision_probability_pct"].as_u64().unwrap_or(0),
-        nd["recommendation"].as_str().unwrap_or("-"),
+        nd.first_residue,
+        nd.penultimate_residue,
+        map_outcome_label(nd.map_outcome),
+        nd.map_excision_probability_pct,
+        nd.recommendation,
     );
-    if let Some(muts) = rescue["pross_rescue_mutations"].as_array()
-        && !muts.is_empty()
-    {
-        let _ = writeln!(out, "    PROSS Surface Rescue Mutations ({}):", muts.len());
-        for m in muts {
+    if !rescue.pross_rescue_mutations.is_empty() {
+        let _ = writeln!(
+            out,
+            "    PROSS Surface Rescue Mutations ({}):",
+            rescue.pross_rescue_mutations.len()
+        );
+        for m in &rescue.pross_rescue_mutations {
             let _ = writeln!(
                 out,
                 "      {}{}{} (SAP={:.2}, dSAP={:+.2}, freq={}%, log2_odds={:+.2})",
-                m["wt_aa"].as_str().unwrap_or("?"),
-                m["position_1based"].as_u64().unwrap_or(0),
-                m["target_aa"].as_str().unwrap_or("?"),
-                m["wt_sap_8a"].as_f64().unwrap_or(0.0),
-                m["predicted_delta_sap_8a"].as_f64().unwrap_or(0.0),
-                m["homolog_freq_pct"].as_u64().unwrap_or(0),
-                m["pssm_log2_odds"].as_f64().unwrap_or(0.0),
+                m.wt_aa,
+                m.position_1based,
+                m.target_aa,
+                m.wt_sap_8a,
+                m.predicted_delta_sap_8a,
+                m.homolog_freq_pct,
+                m.pssm_log2_odds,
             );
         }
     }
-    if let Some(patches) = rescue["serp_patches"].as_array()
-        && !patches.is_empty()
-    {
-        let _ = writeln!(out, "    SERP Crystallization Patches ({}):", patches.len());
-        for p in patches {
-            let subs = p["suggested_substitutions"].as_array().map_or_else(
-                || "-".to_owned(),
-                |arr| {
-                    arr.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("+")
-                },
-            );
+    if !rescue.serp_patches.is_empty() {
+        let _ = writeln!(
+            out,
+            "    SERP Crystallization Patches ({}):",
+            rescue.serp_patches.len()
+        );
+        for p in &rescue.serp_patches {
+            let subs = if p.suggested_substitutions.is_empty() {
+                "-".to_owned()
+            } else {
+                p.suggested_substitutions.join("+")
+            };
             let _ = writeln!(
                 out,
                 "      {} [motif={} {}..={}, H={:.2} bits, mean_SAP={:.2}, trevino_guarded={}]",
                 subs,
-                p["motif"].as_str().unwrap_or("-"),
-                p["start_1based"].as_u64().unwrap_or(0),
-                p["end_1based"].as_u64().unwrap_or(0),
-                p["mean_shannon_entropy_bits"].as_f64().unwrap_or(0.0),
-                p["mean_sap_8a"].as_f64().unwrap_or(0.0),
-                p["trevino_solubility_guarded"].as_bool().unwrap_or(false),
+                p.motif,
+                p.start_1based,
+                p.end_1based,
+                p.mean_shannon_entropy_bits,
+                p.mean_sap_8a,
+                p.trevino_solubility_guarded,
             );
         }
     }
@@ -1675,7 +1779,8 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
         // 1. Homologous single-chain construct flattens ConstructAuditReportDto with zero "audit" wrapper
         let mut homolog_args = default_audit_args(vault_path.clone());
         homolog_args.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
-        let (cid, val) = build_cli_audit_json_value(&homolog_args, None).expect("homolog audit");
+        let (cid, _rep, val) =
+            build_cli_audit_report_and_json(&homolog_args, None).expect("homolog audit");
         assert_eq!(cid, Some(0));
         assert_eq!(val["cluster_id"].as_u64(), Some(0));
         assert!(
@@ -1687,13 +1792,15 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
             "legacy top-level 'construct_topology' shim must be absent"
         );
         assert_eq!(val["chains"].as_array().map(Vec::len), Some(1));
+        assert_eq!(val["chains"][0]["chain_id"].as_u64(), Some(1));
+        assert!(val["chains"][0].get("chain_index").is_none());
         assert_eq!(val["chains"][0]["cluster_id"].as_u64(), Some(0));
 
         // 2. De novo (<15% identity) construct succeeds without --cluster-id
         let mut denovo_args = default_audit_args(vault_path.clone());
         denovo_args.construct_seq = Some("WWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
-        let (denovo_cid, denovo_val) =
-            build_cli_audit_json_value(&denovo_args, None).expect("de novo audit");
+        let (denovo_cid, _denovo_rep, denovo_val) =
+            build_cli_audit_report_and_json(&denovo_args, None).expect("de novo audit");
         assert_eq!(denovo_cid, None);
         assert!(denovo_val.get("cluster_id").is_none());
         assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
@@ -1702,10 +1809,12 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
         let mut multi_args = default_audit_args(vault_path);
         multi_args.fasta =
             Some(">subA\nMKVLWALLVTFLAGACDEFGHIKL\n>subB\nWWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
-        let (multi_cid, multi_val) =
-            build_cli_audit_json_value(&multi_args, None).expect("multimer audit");
+        let (multi_cid, _multi_rep, multi_val) =
+            build_cli_audit_report_and_json(&multi_args, None).expect("multimer audit");
         assert_eq!(multi_cid, None);
         assert_eq!(multi_val["chains"].as_array().map(Vec::len), Some(2));
+        assert_eq!(multi_val["chains"][0]["chain_id"].as_u64(), Some(1));
+        assert_eq!(multi_val["chains"][1]["chain_id"].as_u64(), Some(2));
         assert_eq!(multi_val["chains"][0]["cluster_id"].as_u64(), Some(0));
         assert!(multi_val["chains"][1]["cluster_id"].is_null());
     }
@@ -1716,17 +1825,23 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
         let mut args = default_audit_args(vault_path);
         args.cluster_id = Some(0);
         args.max_active_cols = 3;
-        let (_cid, val) = build_cli_audit_json_value(&args, None).expect("cluster audit");
-        let active_cols = val["epistasis"]["active_columns"]
+        let (_cid, _rep, val) =
+            build_cli_audit_report_and_json(&args, None).expect("cluster audit");
+        assert!(
+            val.get("epistasis").is_none(),
+            "root epistasis must be removed in favor of chains[i].epistasis"
+        );
+        let active_cols = val["chains"][0]["epistasis"]["active_columns"]
             .as_u64()
-            .expect("epistasis.active_columns");
+            .expect("chains[0].epistasis.active_columns");
         assert!(
             active_cols <= 3,
             "expected active_columns <= 3, got {active_cols}"
         );
 
         args.max_active_cols = 1;
-        let err = build_cli_audit_json_value(&args, None).expect_err("max_active_cols=1 must fail");
+        let err =
+            build_cli_audit_report_and_json(&args, None).expect_err("max_active_cols=1 must fail");
         assert!(err.to_string().contains("--max-active-cols"));
     }
 
@@ -1736,24 +1851,35 @@ seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
         let mut multi_args = default_audit_args(vault_path);
         multi_args.include_rescue = false;
         multi_args.fasta = Some(
-            ">subA [COFACTOR=Zn(2+)]\nMKVLWALLVTFLAGACDEFGHIKL\n>subB\nMADEELLKKADEELLKKADEELLK"
+            ">subA [COFACTOR=Zn(2+)]\nMKVLWALLVTFLAGACDEFGHIKW\n>subB\nMADEELLKKADEELLKKADEELLK"
                 .to_owned(),
         );
-        let (multi_cid, multi_val) =
-            build_cli_audit_json_value(&multi_args, None).expect("multimer audit");
+        let (multi_cid, multi_rep, multi_val) =
+            build_cli_audit_report_and_json(&multi_args, None).expect("multimer audit");
         assert!(multi_val["info_count"].as_u64().unwrap_or(0) >= 1);
-        let rendered = format_audit_construct_text(&multi_args, multi_cid, &multi_val);
+        let rendered = format_audit_construct_text(&multi_args, multi_cid, &multi_rep);
         assert!(
             rendered.contains("info="),
             "CLI banner must include info=<N>: {rendered}"
         );
         assert!(
             rendered.contains("[Chain #1: subA]"),
-            "Multimer CLI diagnostics must attribute subunit header: {rendered}"
+            "Multimer CLI diagnostics must attribute 1-based subunit header: {rendered}"
         );
         assert!(
-            rendered.contains("ΔE_total =") && !rendered.contains("\"delta_log_odds\":"),
-            "CLI fitness line must format ΔE cleanly instead of raw JSON: {rendered}"
+            rendered.contains("Chain #1 'subA'") && rendered.contains("Chain #2 'subB'"),
+            "Multimer CLI sections must use 1-based Chain #1 / Chain #2 headings: {rendered}"
+        );
+        assert!(
+            rendered.contains("ΔE_total =")
+                && rendered.contains("muts = 1")
+                && !rendered
+                    .contains("ΔE_total = +0.00 (ΔE_indep = +0.00, ΔE_epistatic = +0.00, muts = 0"),
+            "CLI fitness line must format typed non-zero ΔE and muts=1 instead of zeroed keys: {rendered}"
+        );
+        assert!(
+            rendered.contains("Z(EPPS pH 8.5)="),
+            "CLI buffer line must render non-chelating EPPS pH 8.5 charge: {rendered}"
         );
     }
 

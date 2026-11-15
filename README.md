@@ -16,7 +16,7 @@ Licensed under **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-l
   - Sub-millisecond accession, prefix, stem, sequence-hash (`SeqHash64`), and multi-domain architecture lookup.
   - Clade-specific conservation ($N_{\text{eff}}$ & Shannon entropy), Neighbor-Joining / UPGMA phylogenetic trees, Felsenstein + Fitch Ancestral Sequence Reconstruction (ASR), and $\text{MI}_{\text{APC}}$ co-evolutionary epistasis.
   - Monomer and multimer (`pair.a3m` + `uniref.a3m` + `pdb70.m8`) ColabFold MSA bundle synthesis.
-- **Agent-Native MCP Server (`pvault-mcp` / `pvault serve-mcp`)**: Built-in JSON-RPC 2.0 `stdio` Model Context Protocol server exposing 11 scientific tools with stateful handle chaining and a hard `< 4096 B` response size ceiling to prevent LLM context-window blowouts.
+- **Agent-Native MCP Server (`pvault-mcp` / `pvault serve-mcp`)**: Built-in JSON-RPC 2.0 `stdio` Model Context Protocol server exposing 8 consolidated scientific tools with stateful handle chaining and a hard `< 16,384 B` (`16 KiB`) response size ceiling to prevent LLM context-window blowouts.
 
 ---
 
@@ -30,7 +30,7 @@ Licensed under **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-l
 | `crates/storage` | `pvault-storage` | `.pvault`/`.pvpack` and `.p3d`/`.p3d.pack` binary formats, `LocalMmapStorage`, `MetadataIndex`, `SyncmerIndex`, `VaultWriter`, `StructureVaultWriter`, and zero-copy `VaultReader` / `StructureVaultReader` |
 | `crates/ingest` | `pvault-ingest` | Streaming corpus ingestion for Stockholm, `.a3m`, `.a3m.tar.gz`, MMseqs2 `ffindex`/`ffdata`, `FASTA + cluster.tsv`, and ColabFold 4-file TSV quartets |
 | `crates/query` | `pvault-query` | Open Syncmer + SWAR Gotoh homology search, `3Di` structural search, clade conservation ($N_{\text{eff}}$ & Shannon entropy), phylogenetic trees (NJ/UPGMA) & ASR, $\text{MI}_{\text{APC}}$ epistasis & construct fitness, ColabFold multimer pairing, `.a3m` MSA export, and canonical `VaultService<S>` |
-| `crates/mcp` | `pvault-mcp` | JSON-RPC 2.0 Model Context Protocol (`stdio`) server enforcing the `< 4096 B` bounded agentic response invariant across 11 tools |
+| `crates/mcp` | `pvault-mcp` | JSON-RPC 2.0 Model Context Protocol (`stdio`) server enforcing the `< 16,384 B` (`16 KiB`) bounded agentic response invariant across 8 consolidated tools |
 | `crates/cli` | `pvault-cli` | Single-node `pvault` CLI (`ingest`, `ingest-3d`, `export-pdb`, `inspect`, `asr`, `lookup`, `filter`, `msa`, `colabfold`, `search`, `measure-3d`, `serve-mcp`) |
 | `crates/test-utils` | `pvault-test-utils` | Deterministic synthetic corpus and structure generators for unit and integration testing |
 

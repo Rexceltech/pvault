@@ -318,15 +318,16 @@ impl<'a> PerResidue3dQuality<'a> {
         !self.is_mobile_or_disordered_at(exp_z_scores, idx)
     }
 
-    /// Returns `true` when residue `idx` meets globular backbone confidence (`PredictedPlddt >= 70`,
-    /// non-mobile `ExperimentalHalfBFactor`, or `Unannotated`).
+    /// Returns `true` when residue `idx` belongs to a high-confidence globular fold
+    /// (`PredictedPlddt >= 70`, non-mobile `ExperimentalHalfBFactor` excluding `z > 3.5 && B >= 80.0 Å²`,
+    /// or `Unannotated` experimental NMR backbone) for multi-globule DOMAK 3D segmentation.
     #[inline]
     #[must_use]
     pub fn is_globular_structured_at(self, exp_z_scores: Option<&[f32]>, idx: usize) -> bool {
         match self {
             Self::Unannotated => true,
             Self::PredictedPlddt(ps) => ps.get(idx).copied().is_none_or(|p| p >= 70),
-            Self::ExperimentalHalfBFactor(_) => self.is_structured_at(exp_z_scores, idx),
+            Self::ExperimentalHalfBFactor(_) => !self.is_mobile_or_disordered_at(exp_z_scores, idx),
         }
     }
 }

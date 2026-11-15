@@ -994,7 +994,7 @@ mod tests {
             Some(20 * 19),
         );
         assert!(
-            exported_val["epistasis"]["top_couplings"]
+            exported_val["chains"][0]["epistasis"]["top_couplings"]
                 .as_array()
                 .is_some_and(|arr| arr.len() <= 4),
             "top_k=4 must remain decoupled from full DMS export"
@@ -1290,7 +1290,7 @@ mod tests {
         )?;
         assert_eq!(ep_val["cluster_id"].as_u64(), Some(0));
         assert!(
-            ep_val["epistasis"]["active_columns"]
+            ep_val["chains"][0]["epistasis"]["active_columns"]
                 .as_u64()
                 .is_some_and(|c| c <= 4)
         );

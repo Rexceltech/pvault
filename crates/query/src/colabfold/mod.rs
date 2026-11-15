@@ -446,7 +446,7 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
                     )?;
                     current_seq.clear();
                 }
-                let raw_hdr = hdr.trim().to_owned();
+                let raw_hdr = sanitize_glued_sv_suffix(hdr.trim());
                 let clean_hdr = raw_hdr
                     .split_whitespace()
                     .next()
@@ -484,6 +484,102 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
         );
     }
     Ok(chains)
+}
+
+/// Sanitizes glued `SV=<digits>_<annotation>` tokens in descriptive FASTA headers (e.g.
+/// `SV=1_cytosolic component` -> `SV=1 cytosolic component`) while leaving the primary
+/// FASTA identifier token completely untouched.
+#[must_use]
+pub(crate) fn sanitize_glued_sv_suffix(raw_hdr: &str) -> String {
+    let trimmed = raw_hdr.trim();
+    let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+        return trimmed.to_owned();
+    };
+    let (id_tok, rest) = trimmed.split_at(ws_idx);
+    if !rest.contains("SV=") {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    out.push_str(id_tok);
+    for (idx, tok) in rest.split_whitespace().enumerate() {
+        out.push(' ');
+        let _ = idx;
+        if let Some(after_sv) = tok.strip_prefix("SV=") {
+            let digits_end = after_sv
+                .bytes()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(after_sv.len());
+            if digits_end > 0
+                && after_sv.as_bytes().get(digits_end) == Some(&b'_')
+                && digits_end + 1 < after_sv.len()
+            {
+                out.push_str("SV=");
+                out.push_str(&after_sv[..digits_end]);
+                out.push(' ');
+                out.push_str(&after_sv[digits_end + 1..]);
+                continue;
+            }
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
+/// Extracts the canonical primary accession from a FASTA identifier token (e.g. `sp|Q8GRN0|FLZ13_ARATH`
+/// -> `Q8GRN0`, `Q9ZV48/1-862` -> `Q9ZV48`, `P04637.2` -> `P04637`).
+#[inline]
+#[must_use]
+pub(crate) fn extract_canonical_query_accession(header: &str) -> Option<&str> {
+    let tok = header
+        .trim()
+        .trim_start_matches('>')
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())?;
+    let core = if let Some((db, rest)) = tok.split_once('|')
+        && matches!(
+            db,
+            "sp" | "tr" | "SP" | "TR" | "ref" | "gb" | "emb" | "dbj" | "pdb"
+        ) {
+        rest.split('|').next().unwrap_or(tok)
+    } else {
+        tok
+    };
+    let no_span = core.split('/').next().unwrap_or(core);
+    let stem = no_span.split('.').next().unwrap_or(no_span);
+    (!stem.is_empty()).then_some(stem)
+}
+
+/// Resolves a FASTA header token against [`pvault_storage::metadata::MetadataIndex`] by probing
+/// the raw identifier token first, then the canonical decomposed accession (`sp|ACC|ENTRY` -> `ACC`),
+/// and finally `UniRef100_{ACC}` / `UniRef90_{ACC}` representative keys.
+#[must_use]
+pub(crate) fn lookup_header_accession_seq_id(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    header: &str,
+) -> Option<SeqId> {
+    let first_tok = header
+        .trim()
+        .trim_start_matches('>')
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())?;
+    if let Some(sid) = meta.lookup_accession(first_tok) {
+        return Some(sid);
+    }
+    let acc = extract_canonical_query_accession(first_tok)?;
+    if acc != first_tok
+        && let Some(sid) = meta.lookup_accession(acc)
+    {
+        return Some(sid);
+    }
+    for prefix in ["UniRef100_", "UniRef90_", "UniRef50_"] {
+        let candidate = format!("{prefix}{acc}");
+        if let Some(sid) = meta.lookup_accession(&candidate) {
+            return Some(sid);
+        }
+    }
+    None
 }
 
 fn push_parsed_chain(

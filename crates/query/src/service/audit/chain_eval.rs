@@ -108,6 +108,8 @@ struct ChainViabilityBuildParts<'a> {
     chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     evo_3d: ChainEvolutionaryAnd3dExtras,
+    epistasis_gating_mode: Option<EpistasisGatingMode>,
+    epistasis: Option<ColumnEpistasisReport>,
 }
 
 const MAX_AUDITED_DOMAIN_HITS: usize = 8;
@@ -578,6 +580,13 @@ impl<S: VaultStorage> VaultService<S> {
             spine,
             target_core_bounds,
         );
+        let (epistasis_gating_mode, epistasis) = match hoisted_tuple.as_ref() {
+            Some((gating, ep_rep, _)) => (
+                Some(*gating),
+                query.include_epistasis.then(|| ep_rep.clone()),
+            ),
+            None => (None, None),
+        };
         let (chain_dto, chain_diags) = assemble_and_finalize_chain_viability(
             ChainViabilityBuildParts {
                 input,
@@ -598,6 +607,8 @@ impl<S: VaultStorage> VaultService<S> {
                 chemical_liabilities,
                 inter_domain_linkers,
                 evo_3d,
+                epistasis_gating_mode,
+                epistasis,
             },
             &motifs.nglyc_spans,
         );
@@ -1297,10 +1308,8 @@ fn assemble_and_finalize_chain_viability(
     let bio = parts.bio;
     let annotations = parts.annotations;
     let evo_3d = parts.evo_3d;
-    let fallback_cid = u16::try_from(input.idx + 1).unwrap_or(1);
     let mut dto = ChainViabilityDto {
-        chain_index: input.idx,
-        chain_id: u32::from(chain.chain_id.max(fallback_cid)),
+        chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         header: chain.header.clone(),
         seq_len: chain.residues.len(),
         matched_accession: annotations.matched_accession,
@@ -1339,6 +1348,8 @@ fn assemble_and_finalize_chain_viability(
         construct_fitness: evo_3d.construct_fitness,
         surface_audit: evo_3d.surface_audit,
         construct_rescue: evo_3d.construct_rescue,
+        epistasis_gating_mode: parts.epistasis_gating_mode,
+        epistasis: parts.epistasis,
     };
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,

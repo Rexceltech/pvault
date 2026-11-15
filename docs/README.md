@@ -16,6 +16,6 @@ Welcome to the `pvault` user and developer documentation. This directory provide
    - MSA materialization (`msa`), Ancestral Sequence Reconstruction (`asr`), 3D geometry & constellation scanning (`measure-3d`), PDB reconstruction (`export-pdb`), ColabFold multimer synthesis (`colabfold`), and MCP serving (`serve-mcp`).
 3. [**MCP Server & Agent Integration (`mcp-server.md`)**](mcp-server.md)
    - Connecting AI agents (Claude Desktop, Cursor, Gemini CLI, custom MCP clients) to `pvault serve-mcp`.
-   - Multi-vault routing, `RoaringBitmap` handle chaining, and the `< 4096 B` (`INV-5.1`) response guarantee across all 8 MCP tools.
+   - Multi-vault routing, `RoaringBitmap` handle chaining, and the `< 16,384 B` (`INV-5.1`) response guarantee across all 8 MCP tools.
 4. [**Container Architecture & Binary Formats (`architecture.md`)**](architecture.md)
    - Overview of the `.pvault` (`PVAULT30`) and `.p3d` (v2) zero-copy `mmap` section layouts, companion cold packs (`.pvpack` / `.p3d.pack`), and sidecars (`.p3d.p1d`, `dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`).

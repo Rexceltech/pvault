@@ -703,6 +703,81 @@ fn classify_member_taxon(
     }
 }
 
+fn resolve_hit_seed_credit_candidate(
+    meta_index: &pvault_storage::metadata::MetadataIndex,
+    meta: &RawClusterMeta,
+    cluster_id: ClusterId,
+    header_exact_sid: Option<SeqId>,
+    hit_qid: u16,
+    hit_qcov: u16,
+) -> Option<ChainTaxCandidate> {
+    if let Some(ex_sid) = header_exact_sid
+        && meta.seq_id_range().contains(&ex_sid.get())
+    {
+        let acc_rank = u64::from(meta_index.accession_rank(ex_sid).unwrap_or(ex_sid.get()));
+        return Some(ChainTaxCandidate {
+            seq_id: ex_sid,
+            cluster_id,
+            pct_id: 100,
+            acc_rank,
+        });
+    }
+    if hit_qid >= 95
+        && hit_qcov >= 80
+        && let Some(cent_sid) = SeqId::new(meta.first_seq_id)
+    {
+        let acc_rank = u64::from(
+            meta_index
+                .accession_rank(cent_sid)
+                .unwrap_or(cent_sid.get()),
+        );
+        return Some(ChainTaxCandidate {
+            seq_id: cent_sid,
+            cluster_id,
+            pct_id: u8::try_from(hit_qid.min(100)).unwrap_or(100),
+            acc_rank,
+        });
+    }
+    None
+}
+
+#[derive(Default)]
+struct CollectedTaxBuckets {
+    pairs: Vec<(TaxId, ChainTaxCandidate)>,
+    fallback_pairs: Vec<(TaxId, ChainTaxCandidate)>,
+    lca_entries: Vec<NarrowCladeLcaEntry>,
+    fallback_lca_entries: Vec<NarrowCladeLcaEntry>,
+}
+
+impl CollectedTaxBuckets {
+    fn record(
+        &mut self,
+        taxon_kind: ClassifiedMemberTaxon,
+        is_primary: bool,
+        cand: ChainTaxCandidate,
+    ) {
+        match (taxon_kind, is_primary) {
+            (ClassifiedMemberTaxon::Species(sp_tid), true) => self.pairs.push((sp_tid, cand)),
+            (ClassifiedMemberTaxon::Species(sp_tid), false) => {
+                self.fallback_pairs.push((sp_tid, cand));
+            }
+            (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), true) => {
+                self.lca_entries.push(NarrowCladeLcaEntry {
+                    tax_id: lca_tid,
+                    cand,
+                });
+            }
+            (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), false) => {
+                self.fallback_lca_entries.push(NarrowCladeLcaEntry {
+                    tax_id: lca_tid,
+                    cand,
+                });
+            }
+            (ClassifiedMemberTaxon::Excluded, _) => {}
+        }
+    }
+}
+
 fn build_chain_tax_csr_from_input(
     view: &pvault_storage::format::PinnedIndexView<'_>,
     meta_index: &pvault_storage::metadata::MetadataIndex,
@@ -710,20 +785,17 @@ fn build_chain_tax_csr_from_input(
     include_deltas: bool,
 ) -> ChainTaxCsr {
     let pvtax = meta_index.taxonomy().map(std::sync::Arc::as_ref);
-    let header_seed_species = if input.hits.is_empty() {
-        None
-    } else {
-        extract_header_seed_species(input.header, pvtax)
-    };
+    let header_seed_species = (!input.hits.is_empty())
+        .then(|| extract_header_seed_species(input.header, pvtax))
+        .flatten();
     let mut cluster_deltas: HashMap<ClusterId, SequenceDelta> = if include_deltas {
         HashMap::with_capacity(input.hits.len())
     } else {
         HashMap::new()
     };
-    let mut pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
-    let mut fallback_pairs: Vec<(TaxId, ChainTaxCandidate)> = Vec::new();
-    let mut lca_entries: Vec<NarrowCladeLcaEntry> = Vec::new();
-    let mut fallback_lca_entries: Vec<NarrowCladeLcaEntry> = Vec::new();
+    let mut buckets = CollectedTaxBuckets::default();
+    let header_exact_sid = super::lookup_header_accession_seq_id(meta_index, input.header);
+    let mut seed_credit_cand: Option<ChainTaxCandidate> = None;
 
     for hit in input.hits {
         if include_deltas {
@@ -736,6 +808,16 @@ fn build_chain_tax_csr_from_input(
         };
         let hit_qid = u16::from(hit.pct_id_to_query.max(hit.pct_id_aligned));
         let hit_qcov = u16::from(hit.cov_query.max(1));
+        if seed_credit_cand.is_none() && header_seed_species.is_some() {
+            seed_credit_cand = resolve_hit_seed_credit_candidate(
+                meta_index,
+                &meta,
+                hit.cluster_id,
+                header_exact_sid,
+                hit_qid,
+                hit_qcov,
+            );
+        }
         for raw_id in meta.seq_id_range() {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
@@ -768,38 +850,33 @@ fn build_chain_tax_csr_from_input(
                 continue;
             }
             let acc_rank = u64::from(meta_index.accession_rank(seq_id).unwrap_or(raw_id));
-            let cand = ChainTaxCandidate {
-                seq_id,
-                cluster_id: hit.cluster_id,
-                pct_id: composite_qid,
-                acc_rank,
-            };
-            match (taxon_kind, is_primary) {
-                (ClassifiedMemberTaxon::Species(sp_tid), true) => pairs.push((sp_tid, cand)),
-                (ClassifiedMemberTaxon::Species(sp_tid), false) => {
-                    fallback_pairs.push((sp_tid, cand));
-                }
-                (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), true) => {
-                    lca_entries.push(NarrowCladeLcaEntry {
-                        tax_id: lca_tid,
-                        cand,
-                    });
-                }
-                (ClassifiedMemberTaxon::NarrowCladeLca(lca_tid), false) => {
-                    fallback_lca_entries.push(NarrowCladeLcaEntry {
-                        tax_id: lca_tid,
-                        cand,
-                    });
-                }
-                (ClassifiedMemberTaxon::Excluded, _) => {}
-            }
+            buckets.record(
+                taxon_kind,
+                is_primary,
+                ChainTaxCandidate {
+                    seq_id,
+                    cluster_id: hit.cluster_id,
+                    pct_id: composite_qid,
+                    acc_rank,
+                },
+            );
         }
     }
-    if pairs.len() + lca_entries.len() < 32 {
-        pairs.extend(fallback_pairs);
-        lca_entries.extend(fallback_lca_entries);
+    if buckets.pairs.len() + buckets.lca_entries.len() < 32 {
+        buckets.pairs.extend(buckets.fallback_pairs);
+        buckets.lca_entries.extend(buckets.fallback_lca_entries);
     }
-    ChainTaxCsr::from_pairs(pairs, lca_entries, header_seed_species, cluster_deltas)
+    if let (Some(seed_tid), Some(seed_cand)) = (header_seed_species, seed_credit_cand)
+        && !buckets.pairs.iter().any(|(tid, _)| *tid == seed_tid)
+    {
+        buckets.pairs.push((seed_tid, seed_cand));
+    }
+    ChainTaxCsr::from_pairs(
+        buckets.pairs,
+        buckets.lca_entries,
+        header_seed_species,
+        cluster_deltas,
+    )
 }
 
 #[inline]

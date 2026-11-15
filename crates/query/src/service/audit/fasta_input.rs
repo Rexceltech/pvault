@@ -1,7 +1,7 @@
 //! Tolerant Multi-Chain FASTA & Raw-Sequence Parser (`pvault_query::service::audit::fasta_input`).
 
 use super::dto::{ConstructAuditReportDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus};
-use crate::colabfold::ParsedFastaChain;
+use crate::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus,
@@ -58,16 +58,27 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     let mut residue_budget_truncated = false;
 
     for (idx, record) in raw_records.into_iter().take(MAX_AUDIT_CHAINS).enumerate() {
-        let Some(mut residues) =
-            parse_single_audit_chain_record(idx, &record.header, &record.raw_seq, &mut diagnostics)
-        else {
-            continue;
-        };
         let rem = MAX_AUDIT_RESIDUES.saturating_sub(total_residues);
         if rem == 0 {
-            residue_budget_truncated = true;
+            if record
+                .raw_seq
+                .bytes()
+                .any(|b| Residue::from_ascii(b).is_some())
+            {
+                residue_budget_truncated = true;
+            }
             break;
         }
+        let next_chain_id = u32::try_from(chains.len() + 1).unwrap_or(1);
+        let Some(mut residues) = parse_single_audit_chain_record(
+            idx,
+            next_chain_id,
+            &record.header,
+            &record.raw_seq,
+            &mut diagnostics,
+        ) else {
+            continue;
+        };
         if residues.len() > rem {
             residues.truncate(rem);
             residue_budget_truncated = true;
@@ -121,16 +132,16 @@ fn append_truncation_and_duplicate_diagnostics(
             .enumerate()
             .find(|(_, prev)| prev.residues == cj.residues)
         {
+            let cj_id = u32::try_from(j + 1).unwrap_or(1);
             diagnostics.push(ConstructDiagnosticItemDto::for_chain_header(
-                j,
+                Some(cj_id),
                 &cj.header,
                 ConstructDiagnosticSeverity::Info,
                 ConstructDiagnosticCategory::InputValidation,
                 None,
                 "DUPLICATE_CHAIN_SEQUENCE",
                 format!(
-                    "Chain #{} ('{}') is sequence-identical to Chain #{} ('{}'); auditing as homo-oligomeric subunit stoichiometry.",
-                    j + 1,
+                    "Chain #{cj_id} ('{}') is sequence-identical to Chain #{} ('{}'); auditing as homo-oligomeric subunit stoichiometry.",
                     cj.header,
                     i + 1,
                     ci.header
@@ -165,7 +176,7 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                         raw_seq: std::mem::take(&mut cur_seq),
                     });
                 }
-                let raw_trimmed = hdr.trim();
+                let raw_trimmed = sanitize_glued_sv_suffix(hdr.trim());
                 let clean = raw_trimmed
                     .split_whitespace()
                     .next()
@@ -175,7 +186,7 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
                 let full_raw = if raw_trimmed.is_empty() {
                     clean.clone()
                 } else {
-                    raw_trimmed.to_owned()
+                    raw_trimmed
                 };
                 cur_hdr = Some((clean, full_raw));
             } else {
@@ -203,7 +214,8 @@ fn extract_raw_audit_records(trimmed: &str) -> Vec<RawAuditChainRecord> {
 }
 
 fn parse_single_audit_chain_record(
-    idx: usize,
+    raw_record_idx: usize,
+    chain_id_1based: u32,
     hdr: &str,
     raw_seq: &str,
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
@@ -224,10 +236,28 @@ fn parse_single_audit_chain_record(
             invalid_chars += 1;
         }
     }
+    if residues.is_empty() {
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                None,
+                hdr,
+                ConstructDiagnosticSeverity::Error,
+                ConstructDiagnosticCategory::InputValidation,
+                None,
+                "EMPTY_SEQUENCE",
+                format!(
+                    "Chain {} contains zero canonical amino acid residues.",
+                    raw_record_idx + 1
+                ),
+            )
+            .with_remediation("Provide at least one valid amino acid residue."),
+        );
+        return None;
+    }
     if invalid_chars > 0 {
         diagnostics.push(
             ConstructDiagnosticItemDto::for_chain_header(
-                idx,
+                Some(chain_id_1based),
                 hdr,
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::InputValidation,
@@ -240,28 +270,10 @@ fn parse_single_audit_chain_record(
             ),
         );
     }
-    if residues.is_empty() {
-        diagnostics.push(
-            ConstructDiagnosticItemDto::for_chain_header(
-                idx,
-                hdr,
-                ConstructDiagnosticSeverity::Error,
-                ConstructDiagnosticCategory::InputValidation,
-                None,
-                "EMPTY_SEQUENCE",
-                format!(
-                    "Chain {} contains zero canonical amino acid residues.",
-                    idx + 1
-                ),
-            )
-            .with_remediation("Provide at least one valid amino acid residue."),
-        );
-        return None;
-    }
     if residues.len() >= 20 && acgtu_count * 100 >= residues.len() * 85 {
         diagnostics.push(
             ConstructDiagnosticItemDto::for_chain_header(
-                idx,
+                Some(chain_id_1based),
                 hdr,
                 ConstructDiagnosticSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
@@ -302,8 +314,6 @@ pub(super) fn finalize_empty_audit_report(
         shared_pdb_assemblies: Vec::new(),
         diagnostics,
         chains: Vec::new(),
-        epistasis_gating_mode: None,
-        epistasis: None,
         batch_leaderboard: None,
         dms_window: None,
     };
@@ -315,7 +325,7 @@ pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReport
     report.diagnostics.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
-            .then_with(|| a.chain_index.cmp(&b.chain_index))
+            .then_with(|| a.chain_id.cmp(&b.chain_id))
             .then_with(|| (a.category as u8).cmp(&(b.category as u8)))
             .then_with(|| a.construct_state.cmp(&b.construct_state))
     });
@@ -354,7 +364,7 @@ pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReport
             .iter()
             .filter(|d| {
                 d.is_active_in_raw_rollup()
-                    && d.chain_index == Some(chain.chain_index)
+                    && d.chain_id == Some(chain.chain_id)
                     && d.severity == ConstructDiagnosticSeverity::Error
             })
             .count();
@@ -363,7 +373,7 @@ pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReport
             .iter()
             .filter(|d| {
                 d.is_active_in_raw_rollup()
-                    && d.chain_index == Some(chain.chain_index)
+                    && d.chain_id == Some(chain.chain_id)
                     && d.severity == ConstructDiagnosticSeverity::Warning
             })
             .count();

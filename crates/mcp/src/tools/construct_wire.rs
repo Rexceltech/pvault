@@ -185,7 +185,6 @@ impl From<IsoelectricBufferAuditDto> for McpBufferAuditWire {
 /// typed Stage 1–4 progressive bounding (`INV-5.1`).
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct McpChainViabilityWire {
-    pub(super) chain_index: usize,
     pub(super) chain_id: u32,
     pub(super) header: String,
     pub(super) seq_len: usize,
@@ -233,12 +232,15 @@ pub(super) struct McpChainViabilityWire {
     pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) construct_rescue: Option<ConstructRescueReportDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) epistasis_gating_mode: Option<EpistasisGatingMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) epistasis: Option<ColumnEpistasisReport>,
 }
 
 impl From<ChainViabilityDto> for McpChainViabilityWire {
     fn from(c: ChainViabilityDto) -> Self {
         Self {
-            chain_index: c.chain_index,
             chain_id: c.chain_id,
             header: c.header,
             seq_len: c.seq_len,
@@ -275,6 +277,8 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             construct_fitness: c.construct_fitness,
             surface_audit: c.surface_audit,
             construct_rescue: c.construct_rescue,
+            epistasis_gating_mode: c.epistasis_gating_mode,
+            epistasis: c.epistasis,
         }
     }
 }
@@ -298,10 +302,6 @@ pub(super) struct McpAuditReportWire {
     pub(super) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
     pub(super) diagnostics: Vec<ConstructDiagnosticItemDto>,
     pub(super) chains: Vec<McpChainViabilityWire>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) epistasis_gating_mode: Option<EpistasisGatingMode>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) epistasis: Option<ColumnEpistasisReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -331,8 +331,6 @@ impl From<ConstructAuditReportDto> for McpAuditReportWire {
                 .into_iter()
                 .map(McpChainViabilityWire::from)
                 .collect(),
-            epistasis_gating_mode: r.epistasis_gating_mode,
-            epistasis: r.epistasis,
             batch_leaderboard: r.batch_leaderboard,
             dms_window: r.dms_window,
         }
@@ -444,9 +442,6 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
     }
     truncate_utf8_chars(&mut report.compartment_summary, 96);
     report.shared_pdb_assemblies.truncate(4);
-    if let Some(ref mut ep) = report.epistasis {
-        ep.top_couplings.truncate(8);
-    }
     if let Some(ref mut lb) = report.batch_leaderboard {
         lb.truncate(8);
     }
@@ -455,6 +450,9 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
         dms.top_double_mutants.truncate(4);
     }
     for ch in &mut report.chains {
+        if let Some(ref mut ep) = ch.epistasis {
+            ep.top_couplings.truncate(8);
+        }
         if !is_single_chain {
             truncate_utf8_chars(&mut ch.header, 48);
         }
@@ -523,9 +521,6 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
     truncate_utf8_chars(&mut report.compartment_summary, 64);
     report.cofactor_summary.truncate(2);
     report.shared_pdb_assemblies.truncate(2);
-    if let Some(ref mut ep) = report.epistasis {
-        ep.top_couplings.clear();
-    }
     if let Some(ref mut lb) = report.batch_leaderboard {
         lb.truncate(4);
     }
@@ -535,6 +530,9 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
     }
     let is_single_chain = report.chains.len() <= 1;
     for ch in &mut report.chains {
+        if let Some(ref mut ep) = ch.epistasis {
+            ep.top_couplings.clear();
+        }
         ch.recommended_variants.clear();
         ch.backup_orthologs.clear();
         ch.violations.truncate(3);
@@ -576,9 +574,6 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
     report.cofactor_summary.clear();
     report.shared_pdb_assemblies.clear();
     truncate_utf8_chars(&mut report.compartment_summary, 48);
-    if let Some(ref mut ep) = report.epistasis {
-        ep.top_couplings.clear();
-    }
     if let Some(ref mut lb) = report.batch_leaderboard {
         lb.truncate(2);
     }
@@ -587,6 +582,9 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
         dms.top_double_mutants.truncate(1);
     }
     for ch in &mut report.chains {
+        if let Some(ref mut ep) = ch.epistasis {
+            ep.top_couplings.clear();
+        }
         ch.cleavage_profile = None;
         ch.cropped_buffer_audit = None;
         ch.surface_audit = None;
@@ -623,13 +621,19 @@ fn apply_stage4_multimer_compaction(
         return Ok(serde_json::to_value(&*resp)?);
     }
     resp.chain_count = Some(resp.report.chains.len());
+    let preserve_chain_1_epistasis = resp
+        .report
+        .chains
+        .first()
+        .is_some_and(|c| c.epistasis.is_some());
     resp.report.chains.sort_by_key(|ch| {
+        let pin_first = u8::from(!(preserve_chain_1_epistasis && ch.chain_id == 1));
         let rank = match ch.status {
             ConstructPreFlightStatus::Error => 0u8,
             ConstructPreFlightStatus::Warning => 1u8,
             ConstructPreFlightStatus::Pass => 2u8,
         };
-        (rank, ch.chain_index)
+        (pin_first, rank, ch.chain_id)
     });
     for max_chains in [4usize, 2, 1, 0] {
         if resp.report.chains.len() > max_chains {
@@ -671,7 +675,6 @@ mod tests {
                 span_1based: [1, 6],
             });
         let chain = ChainViabilityDto {
-            chain_index: 0,
             chain_id: 1,
             header: "Q9SCY5".to_owned(),
             seq_len: seq.len(),
@@ -711,6 +714,13 @@ mod tests {
             construct_fitness: None,
             surface_audit: Some(ChainSurfaceAuditDto::default()),
             construct_rescue: None,
+            epistasis_gating_mode: Some(EpistasisGatingMode::Contact3dGated),
+            epistasis: Some(ColumnEpistasisReport {
+                cluster_id: pvault_core::types::ClusterId::new(1).unwrap(),
+                evaluated_seqs: 40,
+                active_columns: 12,
+                top_couplings: Vec::new(),
+            }),
         };
         ConstructAuditReportDto {
             vault: None,
@@ -730,8 +740,6 @@ mod tests {
             shared_pdb_assemblies: Vec::new(),
             diagnostics: Vec::new(),
             chains: vec![chain],
-            epistasis_gating_mode: None,
-            epistasis: None,
             batch_leaderboard: None,
             dms_window: None,
         }
@@ -790,6 +798,10 @@ mod tests {
             stage3_val["chains"][0]["soluble_core_crop"]
                 .get("removed_functional_motifs")
                 .is_none()
+        );
+        assert!(
+            stage3_val["chains"][0]["epistasis"].is_object(),
+            "Stage 3 compaction must retain scalar chains[0].epistasis summary"
         );
     }
 }

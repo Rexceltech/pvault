@@ -11,6 +11,7 @@
 mod chain_eval;
 mod crop_3d;
 mod diagnostics;
+mod domak_3d;
 mod dto;
 mod fasta_input;
 mod linkers_orthologs;
@@ -28,8 +29,8 @@ pub use dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
     ConstructDiagnosticItemDto, ConstructDiagnosticState, ConstructNoveltyStatus,
-    DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto, SharedPdbAssemblyDto,
-    SynthesizedConstructVariantDto,
+    DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto,
+    SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
 };
 pub use fasta_input::{
     MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -47,6 +48,7 @@ use super::colabfold::{ChainClusterHitCsr, boost_shared_quaternary_template_hits
 use crate::colabfold::{
     MultimerChainTaxInput, MultimerPairingSummary, ParsedFastaChain, SynthesizedMsaBundle,
     SynthesizedPairedMsa, count_paired_species_and_operons_from_hits,
+    lookup_header_accession_seq_id,
 };
 use crate::reader::{
     HoistedClusterEpistasisTable, MAX_CONSTRUCT_BATCH_SIZE, MAX_DMS_WINDOW_COLS, VaultSearchExt,
@@ -55,6 +57,7 @@ use crate::reader::{
 use chain_eval::SingleChainAuditInput;
 use diagnostics::append_novelty_diagnostics;
 use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
+use multimer_novelty::MultimerPairingContext;
 use pvault_core::biophysics::ConstructPreFlightStatus;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ClusterId, Residue};
@@ -129,13 +132,14 @@ impl<S: VaultStorage> VaultService<S> {
             None => None,
         };
 
-        if let Some(empty_report) = self.seed_or_bail_on_empty_chains(
+        if let Some(mut empty_report) = self.seed_or_bail_on_empty_chains(
             query,
             raw_is_empty,
             first_batch_seed.as_deref(),
             &mut explicit_cid,
             &mut parsed,
         )? {
+            empty_report.vault = query.vault_name.map(str::to_owned);
             return Ok(empty_report);
         }
         if parsed.chains.len() >= 2
@@ -324,9 +328,8 @@ impl<S: VaultStorage> VaultService<S> {
             }
             let mut header_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
             if header_cid.is_none()
-                && let Some(q_id) = chain.header.split_whitespace().next()
-                && !q_id.is_empty()
-                && let Some(sid) = self.reader.metadata().lookup_accession(q_id)
+                && let Some(sid) =
+                    lookup_header_accession_seq_id(self.reader.metadata(), &chain.header)
             {
                 header_cid = self.reader.index_view().cluster_id_for_seq(sid);
             }
@@ -370,8 +373,6 @@ impl<S: VaultStorage> VaultService<S> {
         let mut diagnostics = Vec::new();
         let mut chains = Vec::with_capacity(input.parsed_chains.len());
         let mut primary_hoisted: Option<HoistedClusterEpistasisTable> = None;
-        let mut epistasis_gating_mode = None;
-        let mut epistasis = None;
 
         let chain_spines = self.precompute_chain_spines(
             input.parsed_chains,
@@ -379,7 +380,90 @@ impl<S: VaultStorage> VaultService<S> {
             input.per_chain_hits,
             input.explicit_cid,
         );
+        self.evaluate_all_audit_chains(
+            &input,
+            &chain_spines,
+            &mut chains,
+            &mut diagnostics,
+            &mut primary_hoisted,
+        );
 
+        Self::evaluate_complex_colysis_ph_diagnostics(
+            input.parsed_chains,
+            &chains,
+            &mut diagnostics,
+        );
+        let novelty_eval = Self::evaluate_stage5_pdb_novelty(
+            input.parsed_chains,
+            input.per_chain_hits,
+            self.structure_vault.as_deref(),
+        );
+        let has_paralog_competition = !novelty_eval.paralog_competition_diagnostics.is_empty();
+        let pairing_ctx = MultimerPairingContext {
+            vault_name: input.query.vault_name,
+            is_uniref_vault: self.is_uniref_or_metagenomic_vault(input.query.vault_name),
+            has_paralog_competition,
+        };
+        let pairing_eval = self.evaluate_complex_pairing_and_compartments(
+            &chains,
+            input.paired_msa,
+            input.precomputed_paired_counts,
+            pairing_ctx,
+            &mut diagnostics,
+        );
+        let any_verified_3d_cofactor = has_any_verified_3d_cofactor(&chain_spines, &chains);
+        let cofactor_summary =
+            Self::collect_complex_cofactors(&chains, any_verified_3d_cofactor, &mut diagnostics);
+        diagnostics.extend(novelty_eval.paralog_competition_diagnostics);
+        append_novelty_diagnostics(
+            novelty_eval.novelty_status,
+            &novelty_eval.novelty_note,
+            &novelty_eval.shared_pdb_assemblies,
+            &mut diagnostics,
+        );
+
+        let explicit_primary_residues = (!input.query.fasta_or_seq.trim().is_empty())
+            .then(|| input.parsed_chains.first().map(|c| c.residues.as_slice()))
+            .flatten();
+        let (batch_leaderboard, dms_window) = Self::evaluate_optional_batch_and_dms(
+            explicit_primary_residues,
+            primary_hoisted.as_ref(),
+            input.query,
+        )?;
+
+        let mut report = ConstructAuditReportDto {
+            vault: input.query.vault_name.map(str::to_owned),
+            status: ConstructPreFlightStatus::Pass,
+            error_count: 0,
+            warning_count: 0,
+            info_count: 0,
+            skipped_count: 0,
+            pass_count: 0,
+            intent: input.query.intent,
+            novelty_status: novelty_eval.novelty_status,
+            paired_species_count: pairing_eval.paired_species_count,
+            operon_pair_count: pairing_eval.operon_pair_count,
+            compartment_conflict: pairing_eval.compartment_conflict,
+            compartment_summary: pairing_eval.compartment_summary,
+            cofactor_summary,
+            shared_pdb_assemblies: novelty_eval.shared_pdb_assemblies,
+            diagnostics,
+            chains,
+            batch_leaderboard,
+            dms_window,
+        };
+        recompute_report_counts_and_sort(&mut report);
+        Ok(report)
+    }
+
+    fn evaluate_all_audit_chains(
+        &self,
+        input: &AuditCoreInput<'_>,
+        chain_spines: &[chain_eval::PrecomputedChainSpine],
+        chains: &mut Vec<ChainViabilityDto>,
+        diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
+        primary_hoisted: &mut Option<HoistedClusterEpistasisTable>,
+    ) {
         let is_multimer = input.parsed_chains.len() >= 2;
         for ((idx, chain), spine) in input
             .parsed_chains
@@ -401,75 +485,13 @@ impl<S: VaultStorage> VaultService<S> {
             let (chain_dto, chain_diags, hoisted_opt) =
                 self.evaluate_single_chain_audit(&chain_input);
             if idx == 0
-                && let Some((gating, ep_rep, h_table)) = hoisted_opt
+                && let Some((_, _, h_table)) = hoisted_opt
             {
-                epistasis_gating_mode = Some(gating);
-                if input.query.include_epistasis {
-                    epistasis = Some(ep_rep);
-                }
-                primary_hoisted = Some(h_table);
+                *primary_hoisted = Some(h_table);
             }
             diagnostics.extend(chain_diags);
             chains.push(chain_dto);
         }
-
-        Self::evaluate_complex_colysis_ph_diagnostics(
-            input.parsed_chains,
-            &chains,
-            &mut diagnostics,
-        );
-        let pairing_eval = self.evaluate_complex_pairing_and_compartments(
-            &chains,
-            input.paired_msa,
-            input.precomputed_paired_counts,
-            &mut diagnostics,
-        );
-        let any_verified_3d_cofactor = has_any_verified_3d_cofactor(&chain_spines, &chains);
-        let cofactor_summary =
-            Self::collect_complex_cofactors(&chains, any_verified_3d_cofactor, &mut diagnostics);
-        let novelty_eval =
-            Self::evaluate_stage5_pdb_novelty(input.parsed_chains, input.per_chain_hits);
-        append_novelty_diagnostics(
-            novelty_eval.novelty_status,
-            &novelty_eval.novelty_note,
-            &novelty_eval.shared_pdb_assemblies,
-            &mut diagnostics,
-        );
-
-        let explicit_primary_residues = (!input.query.fasta_or_seq.trim().is_empty())
-            .then(|| input.parsed_chains.first().map(|c| c.residues.as_slice()))
-            .flatten();
-        let (batch_leaderboard, dms_window) = Self::evaluate_optional_batch_and_dms(
-            explicit_primary_residues,
-            primary_hoisted.as_ref(),
-            input.query,
-        )?;
-
-        let mut report = ConstructAuditReportDto {
-            vault: None,
-            status: ConstructPreFlightStatus::Pass,
-            error_count: 0,
-            warning_count: 0,
-            info_count: 0,
-            skipped_count: 0,
-            pass_count: 0,
-            intent: input.query.intent,
-            novelty_status: novelty_eval.novelty_status,
-            paired_species_count: pairing_eval.paired_species_count,
-            operon_pair_count: pairing_eval.operon_pair_count,
-            compartment_conflict: pairing_eval.compartment_conflict,
-            compartment_summary: pairing_eval.compartment_summary,
-            cofactor_summary,
-            shared_pdb_assemblies: novelty_eval.shared_pdb_assemblies,
-            diagnostics,
-            chains,
-            epistasis_gating_mode,
-            epistasis,
-            batch_leaderboard,
-            dms_window,
-        };
-        recompute_report_counts_and_sort(&mut report);
-        Ok(report)
     }
 }
 

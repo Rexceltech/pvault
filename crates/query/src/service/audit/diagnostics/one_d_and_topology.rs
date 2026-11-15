@@ -151,7 +151,7 @@ pub(super) fn append_chain_linker_diagnostics(
             ConstructDiagnosticCategory::CleavageAndTermini,
             None,
             "INTER_DOMAIN_LINKER_SKIPPED",
-            "Single-domain construct with no synthetic fusion linker motif or multi-domain boundary gap; inter-domain linker strain and protease audit skipped.".to_owned(),
+            "Domain boundaries unannotated — abstaining from inter-domain linker strain and protease audit (fewer than 2 annotated .pdom domains, segmented 3D globules, or synthetic fusion linkers resolved).".to_owned(),
         ));
         return;
     }

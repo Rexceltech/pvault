@@ -409,8 +409,8 @@ impl Chain3DiKinematics<'_> {
     }
 }
 
-pub(crate) const CA_BLOCK_LEN: usize = 16;
-pub(crate) const CA_BLOCK_MIN_CHAIN_LEN: usize = 48;
+pub const CA_BLOCK_LEN: usize = 16;
+pub const CA_BLOCK_MIN_CHAIN_LEN: usize = 48;
 const VC_BLOCK_LEN: usize = CA_BLOCK_LEN;
 
 struct VirtualCenters {
@@ -475,9 +475,9 @@ impl VirtualCenters {
 }
 
 /// 16-residue 3D axis-aligned bounding box (`24 B`) for $O(L)$ construction and branchless
-/// block-level Euclidean distance pruning across `3Di`, `HSE` / Moran's $I$, and `lDDT`.
+/// block-level Euclidean distance pruning across `3Di`, `HSE` / Moran's $I$, `DOMAK`, and `lDDT`.
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct CaBlockAabb {
+pub struct CaBlockAabb {
     pub(crate) min_x: f32,
     pub(crate) max_x: f32,
     pub(crate) min_y: f32,
@@ -488,10 +488,7 @@ pub(crate) struct CaBlockAabb {
 
 impl CaBlockAabb {
     #[inline]
-    pub(crate) fn from_points_with<T>(
-        items: &[T],
-        mut get_xyz: impl FnMut(&T) -> [f32; 3],
-    ) -> Vec<Self> {
+    pub fn from_points_with<T>(items: &[T], mut get_xyz: impl FnMut(&T) -> [f32; 3]) -> Vec<Self> {
         let n = items.len();
         let num_blocks = n.div_ceil(CA_BLOCK_LEN);
         let mut blocks = Vec::with_capacity(num_blocks);
@@ -537,12 +534,14 @@ impl CaBlockAabb {
     }
 
     #[inline]
-    pub(crate) fn from_ca_slice(points: &[[f32; 3]]) -> Vec<Self> {
+    #[must_use]
+    pub fn from_ca_slice(points: &[[f32; 3]]) -> Vec<Self> {
         Self::from_points_with(points, |&p| p)
     }
 
     #[inline]
-    pub(crate) fn min_dist_sq_to_point(&self, [px, py, pz]: [f32; 3]) -> f32 {
+    #[must_use]
+    pub fn min_dist_sq_to_point(&self, [px, py, pz]: [f32; 3]) -> f32 {
         let dx = (self.min_x - px).max(px - self.max_x).max(0.0);
         let dy = (self.min_y - py).max(py - self.max_y).max(0.0);
         let dz = (self.min_z - pz).max(pz - self.max_z).max(0.0);

@@ -376,6 +376,7 @@ impl<S: VaultStorage> McpServer<S> {
 
         let report = target.svc.audit_construct(&ConstructAuditQuery {
             fasta_or_seq,
+            vault_name: Some(target.vault_name.as_str()),
             cluster_selector: target.explicit_cid.map(ClusterSelector::ById),
             candidate_seqs: target.where_bm.as_ref(),
             intent: params.resolve_intent(),
@@ -582,12 +583,12 @@ fn infer_mcp_cluster_id(
         return Some(cid.get());
     }
     if report.chains.len() == 1 {
-        return report.chains[0]
-            .cluster_id
-            .or_else(|| report.epistasis.as_ref().map(|e| e.cluster_id.get()));
-    }
-    if report.chains.is_empty() {
-        return report.epistasis.as_ref().map(|e| e.cluster_id.get());
+        return report.chains[0].cluster_id.or_else(|| {
+            report.chains[0]
+                .epistasis
+                .as_ref()
+                .map(|e| e.cluster_id.get())
+        });
     }
     None
 }

@@ -353,12 +353,12 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_query::service::ConstructA
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.chain_index == Some(4) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
+            .any(|d| d.chain_id == Some(5) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
     );
     assert!(
         rep.diagnostics
             .iter()
-            .any(|d| d.chain_index == Some(4) && d.code == "LONG_DISORDERED_SEGMENT"),
+            .any(|d| d.chain_id == Some(5) && d.code == "LONG_DISORDERED_SEGMENT"),
         "FLZ1 LONG_DISORDERED_SEGMENT must still be reported"
     );
 
@@ -385,7 +385,7 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_query::service::ConstructA
     let flz13_cys_diag = rep
         .diagnostics
         .iter()
-        .find(|d| d.chain_index == Some(5) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
+        .find(|d| d.chain_id == Some(6) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
         .expect("FLZ13 EXPOSED_FREE_CYSTEINE_3D for C87, supernumerary SSCCLC Cys, & C194");
     assert!(
         flz13_cys_diag
@@ -429,7 +429,7 @@ fn wave4_arath_6chain_complex_apo_znf_crop_cys_mask_and_kinb3_tolerance() {
     assert!(
         !rep.diagnostics
             .iter()
-            .any(|d| d.chain_index == Some(2) && d.code == "ULTRACONSERVED_VIOLATION"),
+            .any(|d| d.chain_id == Some(3) && d.code == "ULTRACONSERVED_VIOLATION"),
         "KINB3 Thr95 vs 'S' must never emit ULTRACONSERVED_VIOLATION: {:?}",
         rep.diagnostics
     );

@@ -4,8 +4,12 @@
 use super::super::VaultService;
 use super::super::colabfold::extract_bracket_tag;
 use super::chain_eval::PrecomputedChainSpine;
+use super::domak_3d::segment_construct_domains_domak_3d;
 use super::dto::OrthologBackupDto;
-use crate::colabfold::{MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle};
+use crate::colabfold::{
+    MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle,
+    extract_canonical_query_accession,
+};
 use crate::reader::VaultConservationExt;
 use crate::reader::search::TransitiveClusterHit;
 use pvault_core::biophysics::{
@@ -157,9 +161,14 @@ impl<S: VaultStorage> VaultService<S> {
             .map(|sid| self.resolve_domain_records_for_seq_id(sid))
             .unwrap_or_default();
         if records.len() < 2 {
-            for cand in [matched_accession, chain.header.split_whitespace().next()]
-                .into_iter()
-                .flatten()
+            let header_stem = extract_canonical_query_accession(&chain.header);
+            for cand in [
+                matched_accession,
+                header_stem,
+                chain.header.split_whitespace().next(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 if !cand.is_empty() {
                     let found = self.resolve_domain_records_by_stem_fast(cand);
@@ -170,18 +179,24 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
         }
-        if records.len() < 2 {
-            return Vec::new();
-        }
 
-        let projected_spans = self.project_domain_records_onto_construct(
-            &records,
-            &chain.residues,
-            matched_seq_id,
-            spine,
-        );
-        if projected_spans.len() < 2 {
-            return Vec::new();
+        let mut projected_spans = if records.len() >= 2 {
+            self.project_domain_records_onto_construct(
+                &records,
+                &chain.residues,
+                matched_seq_id,
+                spine,
+            )
+        } else {
+            Vec::new()
+        };
+        if projected_spans.len() < 2
+            && let (Some(p3d), Some(proj)) = (
+                spine.pre_resolved_3d.as_ref(),
+                spine.core.projection.as_ref(),
+            )
+        {
+            projected_spans = segment_construct_domains_domak_3d(p3d, proj, chain.residues.len());
         }
 
         let ca_coords: Option<Vec<Option<[f32; 3]>>> = spine
@@ -200,9 +215,14 @@ impl<S: VaultStorage> VaultService<S> {
                     })
                     .collect()
             });
+        let domain_slice: &[[u16; 2]] = if projected_spans.len() >= 2 {
+            &projected_spans
+        } else {
+            &[]
+        };
         let mut linkers = audit_inter_domain_linkers_with_optional_ca(
             &chain.residues,
-            &projected_spans,
+            domain_slice,
             ca_coords.as_deref(),
         );
         let [core_s, core_e] = target_core_bounds;

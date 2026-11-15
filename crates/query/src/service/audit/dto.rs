@@ -308,7 +308,6 @@ pub struct ConstructColumnViolationDto {
 /// Per-chain biophysics, wet-lab developability, topology, 3D surface, evolutionary fitness, and ortholog-rescue assessment.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChainViabilityDto {
-    pub chain_index: usize,
     pub chain_id: u32,
     pub header: String,
     pub seq_len: usize,
@@ -352,14 +351,28 @@ pub struct ChainViabilityDto {
     pub surface_audit: Option<ChainSurfaceAuditDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construct_rescue: Option<ConstructRescueReportDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistasis_gating_mode: Option<EpistasisGatingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epistasis: Option<ColumnEpistasisReport>,
+}
+
+/// 1-to-1 assignment of a 1-based query subunit (`query_chain_id`) onto an experimental PDB template chain.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PdbSubunitMappingDto {
+    pub query_chain_id: u32,
+    pub pdb_chain: String,
+    pub template_accession: String,
+    pub pct_id_1d: u8,
+    pub cov_query: u8,
+    pub tm_score: f32,
 }
 
 /// Experimental PDB assembly shared across query chains (co-complex novelty check).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SharedPdbAssemblyDto {
     pub pdb_id: String,
-    pub matched_chains: Vec<usize>,
-    pub template_accessions: Vec<String>,
+    pub subunit_mappings: Vec<PdbSubunitMappingDto>,
     pub max_pct_id_1d: u8,
     #[serde(default)]
     pub max_cov_query: u8,
@@ -372,7 +385,7 @@ pub struct ConstructDiagnosticItemDto {
     pub severity: ConstructDiagnosticSeverity,
     pub category: ConstructDiagnosticCategory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chain_index: Option<usize>,
+    pub chain_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,7 +417,7 @@ impl ConstructDiagnosticItemDto {
         Self {
             severity,
             category,
-            chain_index: Some(chain.chain_index),
+            chain_id: Some(chain.chain_id),
             chain_header: Some(chain.header.clone()),
             construct_state: None,
             span_1based,
@@ -420,7 +433,7 @@ impl ConstructDiagnosticItemDto {
     #[inline]
     #[must_use]
     pub fn for_chain_header(
-        chain_index: usize,
+        chain_id: Option<u32>,
         header: &str,
         severity: ConstructDiagnosticSeverity,
         category: ConstructDiagnosticCategory,
@@ -431,9 +444,9 @@ impl ConstructDiagnosticItemDto {
         Self {
             severity,
             category,
-            chain_index: Some(chain_index),
+            chain_id,
             chain_header: Some(header.to_owned()),
-            construct_state: Some(ConstructDiagnosticState::Both),
+            construct_state: chain_id.map(|_| ConstructDiagnosticState::Both),
             span_1based,
             code: code.to_owned(),
             message,
@@ -443,7 +456,7 @@ impl ConstructDiagnosticItemDto {
         }
     }
 
-    /// Constructs an assembly/report-scoped diagnostic row (`chain_index: None`, `construct_state: None`).
+    /// Constructs an assembly/report-scoped diagnostic row (`chain_id: None`, `construct_state: None`).
     #[inline]
     #[must_use]
     pub fn for_complex(
@@ -455,7 +468,7 @@ impl ConstructDiagnosticItemDto {
         Self {
             severity,
             category,
-            chain_index: None,
+            chain_id: None,
             chain_header: None,
             construct_state: None,
             span_1based: None,
@@ -547,10 +560,6 @@ pub struct ConstructAuditReportDto {
     pub diagnostics: Vec<ConstructDiagnosticItemDto>,
     pub chains: Vec<ChainViabilityDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub epistasis_gating_mode: Option<EpistasisGatingMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub epistasis: Option<ColumnEpistasisReport>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dms_window: Option<WindowedDmsReport>,
@@ -563,6 +572,7 @@ pub type ComplexViabilityReportDto = ConstructAuditReportDto;
 #[derive(Clone, Debug)]
 pub struct ConstructAuditQuery<'a> {
     pub fasta_or_seq: &'a str,
+    pub vault_name: Option<&'a str>,
     pub cluster_selector: Option<ClusterSelector<'a>>,
     pub candidate_seqs: Option<&'a RoaringBitmap>,
     pub intent: ConstructCompartmentIntent,
@@ -589,6 +599,7 @@ impl<'a> ConstructAuditQuery<'a> {
     pub const fn new(fasta_or_seq: &'a str) -> Self {
         Self {
             fasta_or_seq,
+            vault_name: None,
             cluster_selector: None,
             candidate_seqs: None,
             intent: ConstructCompartmentIntent::Cytosolic,
@@ -602,5 +613,13 @@ impl<'a> ConstructAuditQuery<'a> {
             batch_construct_seqs: None,
             dms_span_1idx: None,
         }
+    }
+
+    /// Attaches the canonical vault label for vault-aware remediation diagnostics.
+    #[inline]
+    #[must_use]
+    pub const fn with_vault_name(mut self, vault_name: &'a str) -> Self {
+        self.vault_name = Some(vault_name);
+        self
     }
 }
