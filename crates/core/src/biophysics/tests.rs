@@ -1545,4 +1545,18 @@ fn test_wave6_phd_c2h2_ferredoxin_and_flz13_knuckle_merging() {
         .filter(|c| c.motif_id == "gata_zinc_finger")
         .collect();
     assert_eq!(tandem_hits.len(), 2);
+
+    // (h) Same-start variable-spacer C-knuckle `[1, 23]` + `[1, 26]` (`C1-A-A-C4-A(15)-C20-A-A-C23-A-A-C26`)
+    //     retains interior donor `Cys20` in `c_knuckle_candidates == [20, 23, 26]` and selects `[20, 23]`.
+    let triple_c_knuckle = parse_seq("CAACAAAAAAAAAAAAAAACAACAAC");
+    assert_eq!(triple_c_knuckle.len(), 26);
+    let c20_hits: Vec<_> = extract_curated_structural_metal_clusters(&triple_c_knuckle)
+        .into_iter()
+        .filter(|c| c.motif_id == "gata_zinc_finger")
+        .collect();
+    assert_eq!(c20_hits.len(), 1);
+    assert_eq!(c20_hits[0].n_knuckle_candidates, vec![1, 4]);
+    assert_eq!(c20_hits[0].c_knuckle_candidates, vec![20, 23, 26]);
+    assert_eq!(c20_hits[0].n_knuckle_ligands, vec![1, 4]);
+    assert_eq!(c20_hits[0].c_knuckle_ligands, vec![20, 23]);
 }

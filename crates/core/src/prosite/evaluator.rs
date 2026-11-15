@@ -1554,6 +1554,25 @@ impl PrositePattern {
         spans
     }
 
+    /// Scans an unpacked `&[Residue]` slice and returns all distinct 1-based inclusive
+    /// `(start_pos, end_pos)` [`MotifSpan`] intervals without collapsing variable-spacer
+    /// matches that share the same `start_pos` (`INV-METAL-MOTIF-STOICH-VALENCE-1`).
+    #[must_use]
+    pub(crate) fn find_all_distinct_spans(&self, seq: &[Residue]) -> Vec<MotifSpan> {
+        let mut spans = Vec::new();
+        if seq.len() < self.min_len {
+            return spans;
+        }
+        for branch in &self.branches {
+            branch.append_spans(seq, &mut spans);
+        }
+        if spans.len() > 1 {
+            spans.sort_unstable_by_key(|s| (s.start_pos, s.end_pos));
+            spans.dedup();
+        }
+        spans
+    }
+
     /// Returns `true` if `seq` matches the compiled PROSITE or ELM motif.
     #[inline]
     #[must_use]

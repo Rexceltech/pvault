@@ -923,7 +923,7 @@ impl MetalSpanScratch<'_> {
         let e0 = usize::from(e);
         self.n_mask_buf[s0..e0].fill(false);
         self.c_mask_buf[s0..e0].fill(false);
-        for s_cand in s..=s.saturating_add(4).min(e) {
+        for s_cand in s..=s.saturating_add(6).min(e) {
             let _ = compiled.mark_exact_token_range_match_positions(
                 self.residues,
                 s_cand,
@@ -1240,7 +1240,7 @@ pub fn extract_curated_structural_metal_clusters(
         {
             continue;
         }
-        for span in item.compiled.find_all_spans(residues) {
+        for span in item.compiled.find_all_distinct_spans(residues) {
             if let Some(cand) = extract_per_span_metal_candidates(
                 id,
                 &item.compiled,
@@ -1664,7 +1664,7 @@ pub fn mark_catalytic_and_cofactor_conserved_residues(residues: &[Residue], mask
         {
             continue;
         }
-        for span in item.compiled.find_all_spans(residues) {
+        for span in item.compiled.find_all_distinct_spans(residues) {
             item.compiled.mark_constrained_match_positions(
                 residues,
                 span.start_pos.get(),

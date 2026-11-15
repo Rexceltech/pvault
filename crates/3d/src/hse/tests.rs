@@ -1058,3 +1058,75 @@ fn test_wave6_long_range_ca_contact_mask_and_dual_cropped_propka_domain() {
         "Removing 20 Glu N-tail must shift cropped_isoelectric_point_3d BASIC ({raw_pi_3d} -> {crop_pi_3d})"
     );
 }
+
+#[test]
+fn test_wave6_variable_spacer_tetrahedral_zn_cage_retains_bystander_thiol() {
+    // Same-start variable-spacer C-knuckle `C1-A-A-C4-A(15)-C20-A-A-C23-A-A-C26`:
+    // when `(Cys1, Cys4, Cys20, Cys23)` form a 3D tetrahedral Zn2+ cage and `Cys26` is an exposed
+    // bystander thiol 18 Å away, `{1, 4, 20, 23}` are MetalCoordinated (4) and `Cys26` is ExposedFreeThiol (1).
+    let zn_seq: Vec<Residue> = "CAACAAAAAAAAAAAAAAACAACAAC"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let mut zn_atoms: Vec<BackboneResidueAtoms> = (0..zn_seq.len())
+        .map(|idx| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "test index <= 26 fits exactly in f32"
+            )]
+            let x = 30.0 + (idx as f32) * 15.0;
+            BackboneResidueAtoms {
+                n: [x - 1.0, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.0, 0.0, 0.0],
+                o: [x + 1.5, 1.0, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    let s = 1.0_f32 / 3.0_f32.sqrt();
+    let tet_dirs = [[s, s, s], [s, -s, -s], [-s, s, -s], [-s, -s, s]];
+    for (&res_idx, &u) in [0_usize, 3, 19, 22].iter().zip(&tet_dirs) {
+        let cb = [3.40 * u[0], 3.40 * u[1], 3.40 * u[2]];
+        let ca = [4.93 * u[0], 4.93 * u[1], 4.93 * u[2]];
+        zn_atoms[res_idx] = BackboneResidueAtoms {
+            n: [ca[0] - 0.8, ca[1], ca[2]],
+            ca,
+            c: [ca[0] + 0.8, ca[1], ca[2]],
+            o: [ca[0] + 1.2, ca[1] + 0.8, ca[2]],
+            cb,
+        };
+    }
+    // Place 5th bystander Cys26 (idx 25) adjacent to the Zn2+ cage (r_cb = 3.60 Å, HSE_up <= 12):
+    // disjoint tetrahedral 4-clique selection commits {1, 4, 20, 23} and leaves Cys26 as ExposedFreeThiol.
+    zn_atoms[25] = BackboneResidueAtoms {
+        n: [-0.8, 0.0, 5.13],
+        ca: [0.0, 0.0, 5.13],
+        c: [0.8, 0.0, 5.13],
+        o: [1.2, 0.8, 5.13],
+        cb: [0.0, 0.0, 3.60],
+    };
+    let (zn_hotspots, zn_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&zn_seq),
+        ..HseSapInput::new(&zn_atoms)
+    });
+    assert_eq!(zn_summary.metal_coordinated_cysteines_count, 4);
+    assert_eq!(zn_summary.exposed_free_cysteines_total_count, 1);
+    for idx in [0_usize, 3, 19, 22] {
+        assert_eq!(
+            zn_hotspots[idx].cys_redox_state,
+            Some(CysRedoxState::MetalCoordinated)
+        );
+    }
+    assert_eq!(
+        zn_hotspots[25].cys_redox_state,
+        Some(CysRedoxState::ExposedFreeThiol)
+    );
+    assert!(
+        zn_summary
+            .exposed_free_cysteines
+            .iter()
+            .any(|c| c.residue_1based == 26),
+        "Bystander Cys26 must remain ExposedFreeThiol while Cys20 is MetalCoordinated"
+    );
+}
