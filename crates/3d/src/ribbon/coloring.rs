@@ -15,7 +15,8 @@ use crate::state3di::extract_3di_sequence;
 use crate::surface::SURFACE_SHELL_ALPHA;
 use crate::wire::WireColumnStat;
 use pvault_core::biophysics::{
-    KYTE_DOOLITTLE_HYDROPATHY, hydropathy_window_19_at, residue_charge_ph74,
+    BLACK_MOULD_SHIFTED_HYDROPHOBICITY, KYTE_DOOLITTLE_HYDROPATHY, hydropathy_window_19_at,
+    residue_charge_ph74,
 };
 use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure, State3Di};
 
@@ -209,16 +210,26 @@ impl<'a> RibbonStyleContext<'a> {
     }
 
     #[inline]
-    pub(super) fn sap_ao_kd_basis(&self, r: usize) -> f32 {
-        let active_res = self.active_seq.get(r).copied().unwrap_or(Residue::A);
-        let kd = residue_kd(active_res);
+    pub(super) fn active_residue_at(&self, r: usize) -> Residue {
+        self.active_seq.get(r).copied().unwrap_or_else(|| {
+            let target_for_col = if self.is_col_mapped(r) {
+                self.valid_target
+            } else {
+                None
+            };
+            resolve_active_residue(self.centroid_seq, target_for_col, self.col_stats, r)
+        })
+    }
+
+    #[inline]
+    pub(super) fn sap_ao_bm_basis(&self, r: usize) -> f32 {
         if self.spatial_pooling_3d
             && let Some(sp) = self.spatial_report
-            && let Some(&out_kd) = sp.outward_kd_8a.get(r)
+            && let Some(&sap_8a) = sp.surface_sap_8a.get(r)
         {
-            out_kd
+            sap_8a
         } else {
-            kd
+            2.0 * residue_bm(self.active_residue_at(r))
         }
     }
 }
@@ -315,6 +326,16 @@ const fn residue_kd(res: Residue) -> f32 {
     let idx = res.as_usize();
     if idx < 20 {
         KYTE_DOOLITTLE_HYDROPATHY[idx]
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+const fn residue_bm(res: Residue) -> f32 {
+    let idx = res.as_usize();
+    if idx < 20 {
+        BLACK_MOULD_SHIFTED_HYDROPHOBICITY[idx]
     } else {
         0.0
     }
@@ -436,10 +457,7 @@ fn resolve_base_residue_rgba(
     }
 
     let mapped = ctx.is_col_mapped(r);
-    let active_res = ctx.active_seq.get(r).copied().unwrap_or_else(|| {
-        let target_for_col = if mapped { ctx.valid_target } else { None };
-        resolve_active_residue(ctx.centroid_seq, target_for_col, ctx.col_stats, r)
-    });
+    let active_res = ctx.active_residue_at(r);
     let kd = residue_kd(active_res);
     let ss = ctx
         .ss_per_res
@@ -487,7 +505,9 @@ fn resolve_base_residue_rgba(
             };
             electrostatic_charge_rgba(val)
         }
-        RibbonColorMode::SurfaceAggregationPropensity => resolve_sap_mode_rgba(r, ao_byte, kd, ctx),
+        RibbonColorMode::SurfaceAggregationPropensity => {
+            resolve_sap_mode_rgba(r, ao_byte, active_res, ctx)
+        }
         RibbonColorMode::MutationalSensitivityDms => resolve_dms_mode_rgba(r, mapped, ctx),
         RibbonColorMode::LocalSuperpositionLddt => {
             if let Some(val) = ctx.lddt_per_res.and_then(|s| s.get(r)).copied()
@@ -519,21 +539,27 @@ fn resolve_plddt_or_bfactor_rgba(r: usize, ctx: &RibbonStyleContext<'_>) -> [f32
 }
 
 #[inline]
-fn resolve_sap_mode_rgba(r: usize, ao_byte: u8, kd: f32, ctx: &RibbonStyleContext<'_>) -> [f32; 4] {
+fn resolve_sap_mode_rgba(
+    r: usize,
+    ao_byte: u8,
+    active_res: Residue,
+    ctx: &RibbonStyleContext<'_>,
+) -> [f32; 4] {
+    let bm = residue_bm(active_res);
     if ao_byte > 0 {
-        let basis = ctx.sap_ao_kd_basis(r);
+        let basis = ctx.sap_ao_bm_basis(r);
         let rgb = sap_score_with_ao_to_rgb(basis, ao_byte);
         return [rgb[0], rgb[1], rgb[2], 1.0];
     }
     if let Some(sp) = ctx.spatial_report {
         let sap = if ctx.spatial_pooling_3d {
-            sp.surface_sap_8a.get(r).copied().unwrap_or(kd * 0.5)
+            sp.surface_sap_8a.get(r).copied().unwrap_or(bm)
         } else {
-            sp.surface_sap_1d.get(r).copied().unwrap_or(kd * 0.5)
+            sp.surface_sap_1d.get(r).copied().unwrap_or(bm)
         };
         surface_sap_rgba(sap)
     } else {
-        surface_sap_rgba(kd * 0.5)
+        surface_sap_rgba(bm)
     }
 }
 
@@ -982,11 +1008,11 @@ pub fn electrostatic_charge_rgba(charge: f32) -> [f32; 4] {
     }
 }
 
-/// Maps signed Spatial Aggregation Propensity (`sap / 2.0` in `[-1.0, +1.0]`) to the 4-stop HUD ramp.
+/// Maps signed Spatial Aggregation Propensity (`sap / 0.85` in `[-1.0, +1.0]`, shifted Black & Mould 1991) to the 4-stop HUD ramp.
 #[inline]
 #[must_use]
 pub fn surface_sap_rgba(sap: f32) -> [f32; 4] {
-    let norm = (sap / 2.0).clamp(-1.0, 1.0);
+    let norm = (sap / 0.85).clamp(-1.0, 1.0);
     if norm <= -0.45 {
         let t = ((norm + 1.0) / 0.55).clamp(0.0, 1.0);
         [

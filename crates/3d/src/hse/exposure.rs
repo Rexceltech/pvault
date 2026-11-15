@@ -462,7 +462,10 @@ fn build_spatial_summary_and_hotspots(
         if !is_excluded_from_sap
             && sap_val >= SAP_8A_PATCH_THRESHOLD
             && up <= SURFACE_LIABILITY_HSE_UP_MAX
-            && let Some(aa) = input.residues.and_then(|s| s.get(i).copied())
+            && let Some(aa) = input
+                .residues
+                .and_then(|s| s.get(i).copied())
+                .filter(|&r| pvault_core::is_sap_hydrophobic_patch_center(r))
         {
             sap_patch_candidates.push(SurfaceAggregationPatchDto {
                 residue_1based: residue_idx.saturating_add(1),
@@ -568,34 +571,7 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
     let atoms = input.atoms;
     let n = atoms.len();
     if n == 0 {
-        return (
-            Vec::new(),
-            SpatialConservationSummaryDto {
-                morans_i_8a: None,
-                spatial_tier: SpatialConservationTier::InsufficientData,
-                mean_coord_8a: 0.0,
-                mean_hse_up: 0.0,
-                quadrant_counts: HotspotQuadrantCounts::default(),
-                top_surface_hotspots: Vec::new(),
-                max_sap_8a: 0.0,
-                surface_aggregation_patches: Vec::new(),
-                surface_aggregation_patch_total_count: 0,
-                folded_surface_residues_count: 0,
-                disulfide_pairs: Vec::new(),
-                exposed_free_cysteines: Vec::new(),
-                exposed_free_cysteines_total_count: 0,
-                buried_free_cysteines_count: 0,
-                metal_coordinated_cysteines_count: 0,
-                metal_coordinated_residues: Vec::new(),
-                electrostatic_patches: Vec::new(),
-                electrostatic_patch_total_count: 0,
-                dipole_moment_debye: 0.0,
-                dipole_per_100aa: 0.0,
-                high_viscosity_dipole_risk: false,
-                isoelectric_point_3d: None,
-                protected_interface_residues_count: 0,
-            },
-        );
+        return (Vec::new(), SpatialConservationSummaryDto::empty());
     }
 
     let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, n);

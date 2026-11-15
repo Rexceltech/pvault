@@ -12,7 +12,9 @@ use super::dto::{
 use super::exposure::compute_outward_sidechain_unit_vector;
 use crate::nerf::{BackboneResidueAtoms, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
-use pvault_core::biophysics::{KYTE_DOOLITTLE_HYDROPATHY, residue_charge_ph74};
+use pvault_core::biophysics::{
+    BLACK_MOULD_SHIFTED_HYDROPHOBICITY, KYTE_DOOLITTLE_HYDROPATHY, residue_charge_ph74,
+};
 use pvault_core::types::Residue;
 use serde::{Deserialize, Serialize};
 
@@ -472,6 +474,79 @@ fn record_workbench_quadrant(
     }
 }
 
+fn compute_signed_workbench_sap_8a(
+    ca: &[[f32; 3]],
+    active_residues: &[Residue],
+    hse_up: &[u8],
+) -> (Vec<f32>, Vec<f32>) {
+    let n = ca.len();
+    let mut exposed_bm = vec![0.0_f32; n];
+    let mut sap_1d = vec![0.0_f32; n];
+    let mut sap_8a = vec![0.0_f32; n];
+    for i in 0..n {
+        let res = active_residues.get(i).copied().unwrap_or(Residue::A);
+        let idx = res.as_usize();
+        let bm = if idx < 20 {
+            BLACK_MOULD_SHIFTED_HYDROPHOBICITY[idx]
+        } else {
+            0.0
+        };
+        let e_i = (1.0 - f32::from(hse_up[i]) / 14.0).max(0.0);
+        let eh = e_i * bm;
+        exposed_bm[i] = eh;
+        sap_1d[i] = 2.0 * eh;
+        sap_8a[i] = eh;
+    }
+
+    if n < CA_BLOCK_MIN_CHAIN_LEN {
+        for i in 0..n {
+            let ca_i = ca[i];
+            let eh_i = exposed_bm[i];
+            for j in (i + 1)..n {
+                let eh_j = exposed_bm[j];
+                if eh_i != 0.0 || eh_j != 0.0 {
+                    let d = sub(ca[j], ca_i);
+                    if dot(d, d) <= 64.0 {
+                        sap_8a[i] += eh_j;
+                        sap_8a[j] += eh_i;
+                    }
+                }
+            }
+        }
+    } else {
+        let blocks = CaBlockAabb::from_points_with(ca, |&p| p);
+        for i in 0..n {
+            let ca_i = ca[i];
+            let eh_i = exposed_bm[i];
+            let start_blk = (i + 1) / CA_BLOCK_LEN;
+            for (b, blk) in blocks.iter().enumerate().skip(start_blk) {
+                if blk.min_dist_sq_to_point(ca_i) > 64.0 {
+                    continue;
+                }
+                let j_start = (b * CA_BLOCK_LEN).max(i + 1);
+                let j_end = ((b + 1) * CA_BLOCK_LEN).min(n);
+                for j in j_start..j_end {
+                    let eh_j = exposed_bm[j];
+                    if eh_i != 0.0 || eh_j != 0.0 {
+                        let d = sub(ca[j], ca_i);
+                        if dot(d, d) <= 64.0 {
+                            sap_8a[i] += eh_j;
+                            sap_8a[j] += eh_i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        if hse_up[i] >= 14 {
+            sap_8a[i] = 0.0;
+        }
+    }
+    (sap_8a, sap_1d)
+}
+
 /// Evaluates the complete workbench spatial conservation & biophysical pooling profile in a
 /// single `CaBlockAabb`-pruned upper-triangle pass ($15.0\text{ \AA}$ outer cutoff).
 #[must_use]
@@ -490,6 +565,8 @@ pub fn compute_workbench_spatial_profile(
 
     let mut bufs = WorkbenchPairBuffers::from_input(input);
     bufs.accumulate_all_pairs();
+    let (surface_sap_8a, surface_sap_1d) =
+        compute_signed_workbench_sap_8a(&bufs.ca, input.active_residues, &bufs.hse_up);
 
     let morans_i_8a = finalize_morans_i_8a(&bufs);
     let spatial_tier = SpatialConservationTier::from_morans_i(morans_i_8a);
@@ -498,8 +575,6 @@ pub fn compute_workbench_spatial_profile(
     let mut dms_delta_e_8a = Vec::with_capacity(n);
     let mut sphere_kd_8a = Vec::with_capacity(n);
     let mut outward_kd_8a = Vec::with_capacity(n);
-    let mut surface_sap_8a = Vec::with_capacity(n);
-    let mut surface_sap_1d = Vec::with_capacity(n);
     let mut quadrant = Vec::with_capacity(n);
     let mut quadrant_1d = Vec::with_capacity(n);
     let mut quadrant_counts = HotspotQuadrantCounts::default();
@@ -525,14 +600,11 @@ pub fn compute_workbench_spatial_profile(
 
         let up = bufs.hse_up[i];
         let c8 = bufs.coord_8a[i];
-        let f_exp = ((18.0 - f32::from(up)) / 16.0).clamp(0.0, 1.0);
 
         contact_entropy_8a.push(h8a);
         dms_delta_e_8a.push(dms8a);
         sphere_kd_8a.push(kd8a);
         outward_kd_8a.push(out_kd);
-        surface_sap_1d.push(f_exp * bufs.raw_kd[i]);
-        surface_sap_8a.push(f_exp * out_kd);
 
         let h1d = if bufs.has_h[i] { bufs.raw_h[i] } else { h8a };
         let q1d = HotspotQuadrant::classify(h1d, up);

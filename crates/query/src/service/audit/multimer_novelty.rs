@@ -311,27 +311,19 @@ impl<S: VaultStorage> VaultService<S> {
         chains: &[ChainViabilityDto],
         diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
     ) {
-        if chains.len() < 2 || parsed_chains.len() < chains.len() {
+        let _ = parsed_chains;
+        if chains.len() < 2 {
             return;
         }
-        let mut subunits = Vec::with_capacity(chains.len());
-        for (pc, dto) in parsed_chains.iter().zip(chains.iter()) {
-            let cp = &dto.cleavage_profile;
-            let s0 = usize::from(cp.mature_start_1based.saturating_sub(1)).min(pc.residues.len());
-            let e0 = usize::from(cp.mature_end_1based)
-                .min(pc.residues.len())
-                .max(s0);
-            let mature_slice = pc
-                .residues
-                .get(s0..e0)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&pc.residues);
-            subunits.push(ComplexSubunitTitrationInput::from_mature_residues(
-                dto.chain_index,
-                mature_slice,
-                dto.buffer_audit.isoelectric_point_3d,
-            ));
-        }
+        let subunits: Vec<ComplexSubunitTitrationInput> = chains
+            .iter()
+            .map(|dto| {
+                ComplexSubunitTitrationInput::from_buffer_audit(
+                    usize::try_from(dto.chain_id).unwrap_or(0),
+                    dto.buffer_audit,
+                )
+            })
+            .collect();
         let (message, remediation) = match evaluate_complex_colysis_ph_window(&subunits) {
             ComplexPhWindowEvaluation::AllSafeAtPh74 => return,
             ComplexPhWindowEvaluation::JointSafeWindow {
@@ -339,34 +331,31 @@ impl<S: VaultStorage> VaultService<S> {
                 ph_max,
                 optimal_ph,
                 recommended_buffer,
+                min_margin_ph: _,
                 min_abs_charge,
                 crashed_ph74_chains,
-                ..
             } => (
                 format!(
-                    "{}/{} complex subunit(s) fall inside the pH 7.4 isoelectric precipitation zone (|pH - pI| <= 0.5 or |Z| < 2.0); joint complex-safe co-lysis window identified at pH {ph_min:.1}..{ph_max:.1} (optimal pH {optimal_ph:.1}, min subunit |Z| = {min_abs_charge:.2}).",
+                    "{}/{} complex subunit(s) fall inside the pH 7.40 isoelectric precipitation zone (|pH - pI| <= 0.50 or |Z| < 1.50); joint complex-safe co-lysis window identified at pH {ph_min:.2}..{ph_max:.2} (optimal pH {optimal_ph:.2}, {recommended_buffer}, min subunit |Z| = {min_abs_charge:.2}).",
                     crashed_ph74_chains.len(),
                     chains.len(),
                 ),
                 format!(
-                    "Co-lyse and purify complex at pH {optimal_ph:.1} using {recommended_buffer} (safe window pH {ph_min:.1}..{ph_max:.1}) with >= 150-300 mM NaCl."
+                    "Co-lyse and purify complex at pH {optimal_ph:.2} using {recommended_buffer} (safe window pH {ph_min:.2}..{ph_max:.2}) with >= 150-300 mM NaCl."
                 ),
             ),
             ComplexPhWindowEvaluation::NoJointSafeWindow {
-                best_compromise_ph,
-                best_compromise_buffer,
-                min_crashed_subunits,
                 crashed_ph74_chains,
+                min_crashed_subunits,
             } => (
                 format!(
-                    "No single buffer pH in 5.5..9.0 keeps all {} subunits outside their isoelectric precipitation zones ({}/{} subunit(s) crash at pH 7.4; min conflict count = {min_crashed_subunits} near pH {best_compromise_ph:.1}).",
+                    "No contiguous >= 0.40 pH co-lysis window in pH 6.00..=8.50 keeps all {} subunits outside their isoelectric precipitation zones ({}/{} subunit(s) crash at pH 7.40; min simultaneous crashes = {min_crashed_subunits}).",
                     chains.len(),
                     crashed_ph74_chains.len(),
                     chains.len(),
                 ),
-                format!(
-                    "Use high ionic strength (300-500 mM NaCl + 5-10% glycerol + 0.01-0.05% non-ionic detergent) around pH {best_compromise_ph:.1} ({best_compromise_buffer}) or purify acidic/basic sub-complexes separately before reconstitution."
-                ),
+                "Lyse and IMAC-purify acidic and basic sub-complexes separately in non-chelating Good's alkanesulfonate buffers (MES/MOPS vs. HEPES/EPPS), then reconstitute at high ionic strength (300-500 mM NaCl + 5-10% glycerol)."
+                    .to_owned(),
             ),
         };
         for d in diagnostics.iter_mut() {

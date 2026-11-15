@@ -715,7 +715,7 @@ pub(super) fn build_surface_with_inner_trace(
     let opaque_index_count = u32::try_from(indices.len()).unwrap_or(u32::MAX);
 
     let sap_basis: Option<Vec<f32>> = (ctx.mode == RibbonColorMode::SurfaceAggregationPropensity)
-        .then(|| (0..n).map(|r| ctx.sap_ao_kd_basis(r)).collect());
+        .then(|| (0..n).map(|r| ctx.sap_ao_bm_basis(r)).collect());
 
     let filtered_atoms: Vec<PlacedHeavyAtom>;
     let surface_atom_slice: &[PlacedHeavyAtom] = if ctx.valid_target.is_some() {

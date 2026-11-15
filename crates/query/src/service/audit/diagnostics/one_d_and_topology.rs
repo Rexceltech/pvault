@@ -849,6 +849,70 @@ pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     }
 }
 
+fn format_buffer_escape_remediation(
+    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+    folded_3d: bool,
+) -> String {
+    let ac = buf
+        .recommended_acidic_buffer
+        .zip(buf.recommended_acidic_charge);
+    let ba = buf
+        .recommended_basic_buffer
+        .zip(buf.recommended_basic_charge);
+    match (ac, ba) {
+        (Some((ac_buf, ac_z)), Some((ba_buf, ba_z))) => {
+            if folded_3d {
+                format!(
+                    "Use {ac_buf} (Z = {ac_z:+.1}) or {ba_buf} (Z = {ba_z:+.1}) with >= 150 mM NaCl to maintain electrostatic repulsion in the folded state."
+                )
+            } else {
+                format!(
+                    "Shift buffer pH away from pI: {ac_buf} (Z = {ac_z:+.1}) or {ba_buf} (Z = {ba_z:+.1}) with >= 150 mM NaCl."
+                )
+            }
+        }
+        (Some((esc_buf, esc_z)), None) | (None, Some((esc_buf, esc_z))) => {
+            if folded_3d {
+                format!(
+                    "Use {esc_buf} (Z = {esc_z:+.1}) with >= 150 mM NaCl to maintain electrostatic repulsion in the folded state."
+                )
+            } else {
+                format!(
+                    "Shift buffer pH away from pI using {esc_buf} (Z = {esc_z:+.1}) with >= 150 mM NaCl."
+                )
+            }
+        }
+        (None, None) => {
+            "No standard non-chelating sulfonate buffer in pH 6.0..=8.5 achieves |pH - pI| > 0.50 and |Z| >= 1.50; use high ionic strength (300-500 mM NaCl + 5-10% glycerol) to screen aggregation."
+                .to_owned()
+        }
+    }
+}
+
+fn format_ph74_crash_reason(pi: f32, z_ph74: Option<f32>, label_3d: bool) -> &'static str {
+    let near_pi = (7.40_f64 - f64::from(pi)).abs() <= 0.50;
+    let low_z = z_ph74.is_some_and(|z| f64::from(z).abs() < 1.50);
+    match (near_pi, low_z, label_3d) {
+        (true, true, false) => {
+            "|7.40 - pI| <= 0.50 and |Z| < 1.50 risk aggregation during IMAC/lysis"
+        }
+        (true, false, false) => {
+            "|7.40 - pI| <= 0.50 proximity to isoelectric point risks aggregation during IMAC/lysis"
+        }
+        (false, true, false) => {
+            "|Z| < 1.50 low net electrostatic repulsion risks aggregation during IMAC/lysis"
+        }
+        (true, true, true) => {
+            "|7.40 - pI_3D| <= 0.50 and |Z_3D| < 1.50 risk folded-state aggregation"
+        }
+        (true, false, true) => {
+            "|7.40 - pI_3D| <= 0.50 proximity to folded isoelectric point risks aggregation"
+        }
+        (false, true, true) => "|Z_3D| < 1.50 low folded electrostatic repulsion risks aggregation",
+        (false, false, _) => "precipitation-zone proximity risks aggregation during IMAC/lysis",
+    }
+}
+
 pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
@@ -857,6 +921,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
 ) {
     let buf = &chain.buffer_audit;
     if buf.crashes_1d_at_ph74() {
+        let reason = format_ph74_crash_reason(buf.active_pi, Some(buf.net_charge_ph74), false);
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -865,16 +930,10 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
             span_1based: None,
             code: "ISOELECTRIC_CRASH_PH74".to_owned(),
             message: format!(
-                "Isoelectric precipitation zone at pH 7.4: active pI = {:.2}, net charge Z(pH 7.4) = {:+.2} (|Z| < 2.00 risks aggregation during IMAC/lysis).",
+                "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}, net charge Z(pH 7.40) = {:+.2} ({reason}).",
                 buf.active_pi, buf.net_charge_ph74
             ),
-            remediation: Some(format!(
-                "Shift buffer pH away from pI: {} (Z = {:+.1}) or {} (Z = {:+.1}) with >= 150 mM NaCl.",
-                buf.recommended_acidic_buffer,
-                buf.charge_mes_ph60,
-                buf.recommended_basic_buffer,
-                buf.charge_bicine_ph85
-            )),
+            remediation: Some(format_buffer_escape_remediation(buf, false)),
             action_kind: None,
             action_payload: None,
         });
@@ -882,6 +941,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
         let z_eff_detail = z_eff_opt
             .map(|z| format!(", effective folded Z_3D(pH 7.4) = {z:+.2}"))
             .unwrap_or_default();
+        let reason = format_ph74_crash_reason(pi_3d, z_eff_opt, true);
         out.push(ConstructDiagnosticItemDto {
             severity: ConstructDiagnosticSeverity::Warning,
             category: ConstructDiagnosticCategory::BufferAndIsoelectric,
@@ -890,13 +950,10 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
             span_1based: None,
             code: "ISOELECTRIC_3D_SHIFT_CRASH".to_owned(),
             message: format!(
-                "PROPKA-lite 3D burial desolvation / salt-bridge network shifts folded pI_3D to {pi_3d:.2} (1D pI = {:.2}{z_eff_detail}), entering the pH 7.4 precipitation zone.",
+                "PROPKA-lite 3D burial desolvation / salt-bridge network shifts folded pI_3D to {pi_3d:.2} (1D pI = {:.2}{z_eff_detail}), entering the pH 7.40 precipitation zone ({reason}).",
                 buf.active_pi
             ),
-            remediation: Some(format!(
-                "Use {} or {} with >= 150 mM NaCl to maintain electrostatic repulsion in the folded state.",
-                buf.recommended_acidic_buffer, buf.recommended_basic_buffer
-            )),
+            remediation: Some(format_buffer_escape_remediation(buf, true)),
             action_kind: None,
             action_payload: None,
         });
@@ -911,7 +968,7 @@ pub(super) fn append_chain_buffer_and_chemical_diagnostics(
             None,
             "BUFFER_SOLUBILITY_PH74_PASS",
             format!(
-                "Safe pH 7.4 solubility buffer window: 1D sequence pI = {:.2}{pi3d_note}, net charge Z(pH 7.4) = {:+.1} (|Z| >= 2.0).",
+                "Safe pH 7.40 solubility buffer window: 1D sequence pI = {:.2}{pi3d_note}, net charge Z(pH 7.40) = {:+.1} (|pH - pI| > 0.50, |Z| >= 1.5).",
                 buf.active_pi, buf.net_charge_ph74
             ),
         ));

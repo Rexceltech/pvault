@@ -45,6 +45,14 @@ impl IsoelectricRiskTier {
     }
 }
 
+/// High-specificity terminal trafficking, lipidation, or nuclear sorting motif excised by auto-cropping.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedFunctionalMotifDto {
+    pub motif_id: String,
+    pub name: String,
+    pub span_1based: [u16; 2],
+}
+
 /// Deterministic 1-click soluble folded-core crop recommendation and construct topology span audit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SolubleCoreCropDto {
@@ -58,9 +66,42 @@ pub struct SolubleCoreCropDto {
     pub isoelectric_risk: IsoelectricRiskTier,
     pub topology_spans: Vec<TopologySpanDto>,
     pub rationale: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_functional_motifs: Vec<RemovedFunctionalMotifDto>,
 }
 
 impl SolubleCoreCropDto {
+    /// Populates [`Self::removed_functional_motifs`] from high-specificity terminal signaling motifs
+    /// excised outside `recommended_start_pos..=recommended_end_pos` whenever `crop_applied == true`,
+    /// excluding hits embedded inside cleaved hydrophobic `SignalPeptide` or `TransmembraneHelix` spans.
+    pub fn populate_removed_functional_motifs(&mut self, residues: &[Residue]) {
+        if !self.crop_applied {
+            self.removed_functional_motifs.clear();
+            return;
+        }
+        self.removed_functional_motifs = crate::prosite::scan_excised_terminal_functional_motifs(
+            residues,
+            self.recommended_start_pos,
+            self.recommended_end_pos,
+        )
+        .into_iter()
+        .filter(|hit| {
+            let [hs, he] = hit.span_1based;
+            !self.topology_spans.iter().any(|sp| {
+                matches!(
+                    sp.kind,
+                    TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
+                ) && hs <= sp.end_pos
+                    && he >= sp.start_pos
+            })
+        })
+        .map(|hit| RemovedFunctionalMotifDto {
+            motif_id: hit.motif_id.as_str().to_owned(),
+            name: hit.name.to_owned(),
+            span_1based: hit.span_1based,
+        })
+        .collect();
+    }
     /// Returns the maximum length (in residues) among all `LowComplexityIdr` topology spans
     /// (`SEG20` non-hydrophobic low-complexity $\cup$ `TOP-IDP25` intrinsic disorder propensity,
     /// `INV-IDR-PROPENSITY-SEPARATION-1`).
@@ -181,11 +222,10 @@ impl SolubleCoreCropDto {
     /// Builds compartment-aware 0-based `(topology_exclude_mask, dipole_exclude_mask)` (`len == seq_len`,
     /// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
     ///
-    /// Under soluble intents (`Cytosolic` or `Secreted`), whenever the construct contains $\ge 1$
-    /// `TransmembraneHelix` and [`SolubleCoreCropDto`] isolates a non-TM soluble core
-    /// (`crop_applied && !contains_transmembrane_helix()`), all positions outside
-    /// `recommended_start_pos..=recommended_end_pos` (such as excised post-TM cytosolic/lumenal tails)
-    /// are excluded in both masks.
+    /// Under soluble intents (`Cytosolic` or `Secreted`), whenever [`SolubleCoreCropDto`] isolates a
+    /// non-TM soluble core (`crop_applied && !contains_transmembrane_helix()`), all positions outside
+    /// `recommended_start_pos..=recommended_end_pos` (both 0-TM excised unstructured tails and excised
+    /// post-TM cytosolic/lumenal tails) are excluded in both masks.
     #[must_use]
     pub fn build_compartment_surface_and_dipole_masks(
         &self,
@@ -195,7 +235,6 @@ impl SolubleCoreCropDto {
         let (mut surface_mask, mut dipole_mask) =
             self.build_surface_and_dipole_exclusion_masks(seq_len);
         if intent != ConstructCompartmentIntent::Membrane
-            && self.has_any_transmembrane_span()
             && self.crop_applied
             && !self.contains_transmembrane_helix()
         {
@@ -425,7 +464,7 @@ struct CoreCropWindowState<'a> {
 
 impl<'a> CoreCropWindowState<'a> {
     const MIN_FOLDED_CORE_LEN: u16 = 30;
-    const TERMINAL_TRIM_REACH: u16 = 15;
+    const TERMINAL_TM_ANCHOR_REACH: u16 = 5;
     const MIN_PARTITIONED_ECTODOMAIN_LEN: u16 = 40;
 
     fn new(
@@ -440,30 +479,6 @@ impl<'a> CoreCropWindowState<'a> {
             crop_bounds: initial_bounds,
             rationale: Vec::new(),
         }
-    }
-
-    fn segment_protected_bounds(&self) -> Option<ResidueSpan1Based> {
-        let mut min_s = u16::MAX;
-        let mut max_e = 0u16;
-        for cc in self
-            .topology_spans
-            .iter()
-            .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
-        {
-            if cc.start_pos >= self.seg_bounds.start_pos && cc.end_pos <= self.seg_bounds.end_pos {
-                min_s = min_s.min(cc.start_pos);
-                max_e = max_e.max(cc.end_pos);
-            }
-        }
-        for anchor in self.soluble_anchors {
-            if anchor.start_pos >= self.seg_bounds.start_pos
-                && anchor.end_pos <= self.seg_bounds.end_pos
-            {
-                min_s = min_s.min(anchor.start_pos);
-                max_e = max_e.max(anchor.end_pos);
-            }
-        }
-        (min_s <= max_e).then_some(ResidueSpan1Based::new(min_s, max_e))
     }
 
     fn preserve_core_anchor_boundaries(&mut self) {
@@ -553,25 +568,14 @@ impl<'a> CoreCropWindowState<'a> {
     }
 
     fn trim_n_terminal_overhangs(&mut self) {
-        let mut protected_bounds = self.segment_protected_bounds();
-        let mut n_reach = Self::TERMINAL_TRIM_REACH;
+        let mut n_reach = Self::TERMINAL_TM_ANCHOR_REACH;
         while let Some(span) = self.topology_spans.iter().find(|s| {
-            let trim_from = self.crop_bounds.start_pos.max(s.start_pos);
-            matches!(
-                s.kind,
-                TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
-            ) && s.start_pos <= self.crop_bounds.start_pos.saturating_add(n_reach)
+            s.kind == TopologySpanKind::TransmembraneHelix
+                && s.start_pos <= self.crop_bounds.start_pos.saturating_add(n_reach)
                 && s.end_pos >= self.crop_bounds.start_pos
-                && (s.kind != TopologySpanKind::LowComplexityIdr
-                    || protected_bounds.is_none_or(|prot| trim_from < prot.start_pos))
         }) {
             let trim_from = self.crop_bounds.start_pos.max(span.start_pos);
-            let mut trim_end = span.end_pos;
-            if span.kind == TopologySpanKind::LowComplexityIdr
-                && let Some(prot) = protected_bounds
-            {
-                trim_end = trim_end.min(prot.start_pos.saturating_sub(1));
-            }
+            let trim_end = span.end_pos;
             if trim_end < trim_from {
                 break;
             }
@@ -583,19 +587,12 @@ impl<'a> CoreCropWindowState<'a> {
                 .saturating_add(1)
                 >= Self::MIN_FOLDED_CORE_LEN
             {
-                let label = match span.kind {
-                    TopologySpanKind::LowComplexityIdr => "N-terminal low-complexity IDR tail",
-                    TopologySpanKind::TransmembraneHelix => "N-terminal transmembrane anchor",
-                    _ => "N-terminal segment",
-                };
-                self.rationale
-                    .push(format!("Trimmed {label} (aa {trim_from}..{trim_end})"));
+                self.rationale.push(format!(
+                    "Trimmed N-terminal transmembrane anchor (aa {trim_from}..{trim_end})"
+                ));
                 self.crop_bounds.start_pos = cand_start;
+                self.seg_bounds.start_pos = cand_start;
                 n_reach = 0;
-                if span.kind == TopologySpanKind::TransmembraneHelix {
-                    self.seg_bounds.start_pos = cand_start;
-                    protected_bounds = self.segment_protected_bounds();
-                }
             } else {
                 break;
             }
@@ -603,26 +600,15 @@ impl<'a> CoreCropWindowState<'a> {
     }
 
     fn trim_c_terminal_overhangs(&mut self) {
-        let mut protected_bounds = self.segment_protected_bounds();
-        let mut c_reach = Self::TERMINAL_TRIM_REACH;
+        let mut c_reach = Self::TERMINAL_TM_ANCHOR_REACH;
         while let Some(span) = self.topology_spans.iter().rev().find(|s| {
-            let trim_to = self.crop_bounds.end_pos.min(s.end_pos);
-            matches!(
-                s.kind,
-                TopologySpanKind::LowComplexityIdr | TopologySpanKind::TransmembraneHelix
-            ) && s.end_pos.saturating_add(c_reach) >= self.crop_bounds.end_pos
+            s.kind == TopologySpanKind::TransmembraneHelix
+                && s.end_pos.saturating_add(c_reach) >= self.crop_bounds.end_pos
                 && s.start_pos <= self.crop_bounds.end_pos
                 && s.start_pos > self.crop_bounds.start_pos
-                && (s.kind != TopologySpanKind::LowComplexityIdr
-                    || protected_bounds.is_none_or(|prot| trim_to > prot.end_pos))
         }) {
             let trim_to = self.crop_bounds.end_pos.min(span.end_pos);
-            let mut trim_start = span.start_pos;
-            if span.kind == TopologySpanKind::LowComplexityIdr
-                && let Some(prot) = protected_bounds
-            {
-                trim_start = trim_start.max(prot.end_pos.saturating_add(1));
-            }
+            let trim_start = span.start_pos;
             if trim_start > trim_to || trim_start <= self.crop_bounds.start_pos {
                 break;
             }
@@ -632,19 +618,12 @@ impl<'a> CoreCropWindowState<'a> {
                 .saturating_add(1)
                 >= Self::MIN_FOLDED_CORE_LEN
             {
-                let label = match span.kind {
-                    TopologySpanKind::LowComplexityIdr => "C-terminal low-complexity IDR tail",
-                    TopologySpanKind::TransmembraneHelix => "C-terminal transmembrane anchor",
-                    _ => "C-terminal segment",
-                };
-                self.rationale
-                    .push(format!("Trimmed {label} (aa {trim_start}..{trim_to})"));
+                self.rationale.push(format!(
+                    "Trimmed C-terminal transmembrane anchor (aa {trim_start}..{trim_to})"
+                ));
                 self.crop_bounds.end_pos = cand_end;
+                self.seg_bounds.end_pos = cand_end;
                 c_reach = 0;
-                if span.kind == TopologySpanKind::TransmembraneHelix {
-                    self.seg_bounds.end_pos = cand_end;
-                    protected_bounds = self.segment_protected_bounds();
-                }
             } else {
                 break;
             }
@@ -652,16 +631,37 @@ impl<'a> CoreCropWindowState<'a> {
     }
 
     fn apply_terminal_core_trims(&mut self) {
+        // Universal 1D IDR Abstention: cleave strictly high-confidence SignalPeptide and
+        // soluble-intent TransmembraneHelix spans in 1D; IDR tail cropping requires 3D/MSA
+        // corroboration in pvault-query.
         self.seg_bounds = self.crop_bounds;
         self.trim_n_terminal_overhangs();
         self.trim_c_terminal_overhangs();
         self.preserve_core_anchor_boundaries();
     }
 
+    fn non_idr_residue_count(&self, bounds: ResidueSpan1Based) -> u16 {
+        if bounds.start_pos > bounds.end_pos {
+            return 0;
+        }
+        let mut ordered = 0u16;
+        for pos in bounds.start_pos..=bounds.end_pos {
+            let in_idr = self.topology_spans.iter().any(|s| {
+                s.kind == TopologySpanKind::LowComplexityIdr
+                    && pos >= s.start_pos
+                    && pos <= s.end_pos
+            });
+            if !in_idr {
+                ordered = ordered.saturating_add(1);
+            }
+        }
+        ordered
+    }
+
     /// When one or more internal `TransmembraneHelix` spans remain inside `self.crop_bounds`
     /// after terminal trimming (e.g., Type-I single-pass receptors like `DAG1_HUMAN`), partitions
-    /// the range around internal TM spans, applies terminal IDR trimming to each non-TM segment,
-    /// and selects the longest contiguous soluble domain ($\ge 40\text{ aa}$, `INV-CROP-TM-PARTITION-1`).
+    /// the range around internal TM spans without 1D IDR trimming and selects the soluble
+    /// compartment (`>= 40 aa`) with the largest ordered (non-IDR) folded core (`INV-CROP-TM-PARTITION-1`).
     /// Returns `true` when unpartitionable multi-pass/short TM topology resets `self.crop_bounds`
     /// to `fallback_bounds` (lacking any $\ge 40\text{ aa}$ soluble domain).
     fn partition_around_internal_tm_spans(&mut self, fallback_bounds: ResidueSpan1Based) -> bool {
@@ -693,7 +693,7 @@ impl<'a> CoreCropWindowState<'a> {
             segments.push(ResidueSpan1Based::new(cursor, self.crop_bounds.end_pos));
         }
 
-        let mut best_seg: Option<(ResidueSpan1Based, Vec<String>)> = None;
+        let mut best_seg: Option<((u16, u16), ResidueSpan1Based, Vec<String>)> = None;
         for seg in segments {
             if seg.len() < Self::MIN_PARTITIONED_ECTODOMAIN_LEN {
                 continue;
@@ -701,16 +701,20 @@ impl<'a> CoreCropWindowState<'a> {
             let mut sub_state = Self::new(self.topology_spans, self.soluble_anchors, seg);
             sub_state.apply_terminal_core_trims();
             let trimmed_len = sub_state.crop_bounds.len();
+            let ordered_len = self.non_idr_residue_count(sub_state.crop_bounds);
+            let rank_key = (ordered_len, trimmed_len);
             if trimmed_len >= Self::MIN_PARTITIONED_ECTODOMAIN_LEN
                 && best_seg
                     .as_ref()
-                    .is_none_or(|(best_bounds, _)| trimmed_len > best_bounds.len())
+                    .is_none_or(|(best_rank, _, _)| rank_key > *best_rank)
             {
-                best_seg = Some((sub_state.crop_bounds, sub_state.rationale));
+                best_seg = Some((rank_key, sub_state.crop_bounds, sub_state.rationale));
             }
         }
 
-        if let Some((best_bounds, seg_rat)) = best_seg {
+        if let Some((_, best_bounds, seg_rat)) = best_seg {
+            self.rationale
+                .retain(|r| !r.starts_with("Retained intact "));
             let first_tm = internal_tms[0];
             self.rationale.push(format!(
                 "Partitioned around internal transmembrane helix (aa {}..{}) to isolate primary soluble core (aa {}..{})",
@@ -1019,7 +1023,7 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     let trimmed_n = start_pos.saturating_sub(1);
     let trimmed_c = seq_len.saturating_sub(end_pos);
 
-    SolubleCoreCropDto {
+    let mut dto = SolubleCoreCropDto {
         recommended_start_pos: start_pos,
         recommended_end_pos: end_pos,
         crop_applied: trimmed_n > 0 || trimmed_c > 0,
@@ -1029,7 +1033,10 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
         isoelectric_risk: params.isoelectric_risk,
         topology_spans: eval.topology_spans,
         rationale,
-    }
+        removed_functional_motifs: Vec::new(),
+    };
+    dto.populate_removed_functional_motifs(params.residues);
+    dto
 }
 
 /// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
@@ -1077,6 +1084,7 @@ fn compute_soluble_core_crop_impl(
             isoelectric_risk: IsoelectricRiskTier::Safe,
             topology_spans: Vec::new(),
             rationale: Vec::new(),
+            removed_functional_motifs: Vec::new(),
         };
     }
 
@@ -1148,7 +1156,7 @@ fn compute_soluble_core_crop_impl(
     let trimmed_c = seq_len.saturating_sub(end_pos);
     let crop_applied = trimmed_n > 0 || trimmed_c > 0;
 
-    SolubleCoreCropDto {
+    let mut dto = SolubleCoreCropDto {
         recommended_start_pos: start_pos,
         recommended_end_pos: end_pos,
         crop_applied,
@@ -1158,7 +1166,10 @@ fn compute_soluble_core_crop_impl(
         isoelectric_risk,
         topology_spans,
         rationale,
-    }
+        removed_functional_motifs: Vec::new(),
+    };
+    dto.populate_removed_functional_motifs(residues);
+    dto
 }
 
 /// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),

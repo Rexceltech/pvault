@@ -22,9 +22,9 @@ pub const HOTSPOT_HSE_UP_THRESHOLD: u8 = 10;
 /// for solvent-exposed free-thiol cysteines and surface aggregation patches (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 pub const SURFACE_LIABILITY_HSE_UP_MAX: u8 = 12;
 
-/// Minimum $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å`) score to flag a surface
-/// hydrophobic aggregation patch (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
-pub const SAP_8A_PATCH_THRESHOLD: f32 = 1.25;
+/// Minimum $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å`, shifted Black & Mould 1991 scale)
+/// score to flag a surface hydrophobic aggregation patch (`INV-CYS-DISULFIDE-EXPOSED-3D-1`).
+pub const SAP_8A_PATCH_THRESHOLD: f32 = 0.85;
 
 /// Tight native $C_\beta - C_\beta$ distance cutoff (`4.50 Å`) for an unconditional 3D disulfide bridge (`|i - j| >= 4`).
 pub const DISULFIDE_CB_CUTOFF_A: f32 = 4.50;
@@ -193,7 +193,7 @@ pub struct ExposedFreeCysDto {
     pub coord_8a: u8,
 }
 
-/// Solvent-exposed hydrophobic patch residue with elevated $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å >= 1.25`).
+/// Solvent-exposed hydrophobic patch residue with elevated $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å >= 0.85`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceAggregationPatchDto {
     pub residue_1based: u16,
@@ -356,6 +356,7 @@ pub struct HseSapInput<'a> {
     pub topology_exclude_mask: Option<&'a [bool]>,
     pub dipole_exclude_mask: Option<&'a [bool]>,
     pub motif_metal_ligand_mask: Option<&'a [bool]>,
+    pub motif_binuclear_ligand_mask: Option<&'a [bool]>,
     pub propka_domain: PropkaDomainSpec<'a>,
     pub polymer_gap_runs: &'a [PolymerGapRun],
 }
@@ -373,6 +374,7 @@ impl<'a> HseSapInput<'a> {
             topology_exclude_mask: None,
             dipole_exclude_mask: None,
             motif_metal_ligand_mask: None,
+            motif_binuclear_ligand_mask: None,
             propka_domain: PropkaDomainSpec::FullAtomChain,
             polymer_gap_runs: &[],
         }
@@ -625,4 +627,40 @@ pub struct SpatialConservationSummaryDto {
     pub isoelectric_point_3d: Option<f32>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,
+}
+
+impl SpatialConservationSummaryDto {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            morans_i_8a: None,
+            spatial_tier: SpatialConservationTier::InsufficientData,
+            mean_coord_8a: 0.0,
+            mean_hse_up: 0.0,
+            quadrant_counts: HotspotQuadrantCounts {
+                surface_hotspot: 0,
+                buried_core: 0,
+                surface_mutable: 0,
+                buried_variable: 0,
+            },
+            top_surface_hotspots: Vec::new(),
+            max_sap_8a: 0.0,
+            surface_aggregation_patches: Vec::new(),
+            surface_aggregation_patch_total_count: 0,
+            folded_surface_residues_count: 0,
+            disulfide_pairs: Vec::new(),
+            exposed_free_cysteines: Vec::new(),
+            exposed_free_cysteines_total_count: 0,
+            buried_free_cysteines_count: 0,
+            metal_coordinated_cysteines_count: 0,
+            metal_coordinated_residues: Vec::new(),
+            electrostatic_patches: Vec::new(),
+            electrostatic_patch_total_count: 0,
+            dipole_moment_debye: 0.0,
+            dipole_per_100aa: 0.0,
+            high_viscosity_dipole_risk: false,
+            isoelectric_point_3d: None,
+            protected_interface_residues_count: 0,
+        }
+    }
 }

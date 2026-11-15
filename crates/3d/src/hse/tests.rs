@@ -45,12 +45,23 @@ fn test_hotspot_quadrant_uses_3d_pooled_8a_with_isolated_1d_fallback() {
 
 #[test]
 fn test_disulfide_vs_exposed_free_cys_and_sap8a_patches() {
-    let mut seq = vec![Residue::I; 12];
+    let mut seq = vec![Residue::I; 18];
     seq[1] = Residue::C;
     seq[6] = Residue::C;
     seq[10] = Residue::C;
-    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 12];
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
     let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    // Pack the second 9-residue helical half parallel to the first (`+6.5 A` in Y) so globular `up + down >= 10`
+    for j in 9..18 {
+        let r = atoms[j - 9];
+        atoms[j] = BackboneResidueAtoms {
+            n: [r.n[0], r.n[1] + 6.5, r.n[2]],
+            ca: [r.ca[0], r.ca[1] + 6.5, r.ca[2]],
+            c: [r.c[0], r.c[1] + 6.5, r.c[2]],
+            o: [r.o[0], r.o[1] + 6.5, r.o[2]],
+            cb: [r.cb[0], r.cb[1] + 6.5, r.cb[2]],
+        };
+    }
     // Bring Cys 2 (idx 1) and Cys 7 (idx 6) within 3.8 A C_beta distance to form a disulfide bridge
     atoms[6].cb = [atoms[1].cb[0] + 3.6, atoms[1].cb[1], atoms[1].cb[2]];
     atoms[6].ca = [atoms[1].ca[0] + 5.2, atoms[1].ca[1], atoms[1].ca[2]];
@@ -163,14 +174,24 @@ fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
 
 #[test]
 fn test_e16_pross_surface_rescue_guards() {
-    // E16 PROSS surface solubilization: exposed hydrophobic cluster (Ile) with polar homolog tolerance
-    let seq_pross = vec![Residue::I; 10];
-    let angles_pross = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 10];
-    let atoms_pross = synthesize_ideal_backbone(&seq_pross, &angles_pross);
+    // E16 PROSS surface solubilization: packed 16-aa Ile two-helix bundle (`up + down >= 10`) with polar homolog tolerance
+    let seq_pross = vec![Residue::I; 16];
+    let angles_pross = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq_pross.len()];
+    let mut atoms_pross = synthesize_ideal_backbone(&seq_pross, &angles_pross);
+    for j in 8..16 {
+        let r = atoms_pross[j - 8];
+        atoms_pross[j] = BackboneResidueAtoms {
+            n: [r.n[0], r.n[1] + 6.5, r.n[2]],
+            ca: [r.ca[0], r.ca[1] + 6.5, r.ca[2]],
+            c: [r.c[0], r.c[1] + 6.5, r.ca[2]],
+            o: [r.o[0], r.o[1] + 6.5, r.o[2]],
+            cb: [r.cb[0], r.cb[1] + 6.5, r.cb[2]],
+        };
+    }
     let (hotspots, _) =
         compute_spatial_conservation_hse_and_sap(&atoms_pross, Some(&seq_pross), None);
 
-    let mut priors: Vec<ResidueEvolutionaryPrior> = (0..10)
+    let mut priors: Vec<ResidueEvolutionaryPrior> = (0..16)
         .map(|i| {
             let mut aa_log2_odds = [-2.0f32; 20];
             let mut aa_freq_pct = [0u8; 20];
@@ -203,7 +224,7 @@ fn test_e16_pross_surface_rescue_guards() {
         );
         assert_eq!(m.wt_aa, 'I');
         assert_eq!(m.target_aa, 'E');
-        assert!(m.predicted_delta_sap_8a <= -0.25);
+        assert!(m.predicted_delta_sap_8a <= -0.15);
         assert!(m.pssm_log2_odds >= 0.0);
         assert!(m.homolog_freq_pct >= 5);
     }
@@ -623,7 +644,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     assert!((crate::hse::HOTSPOT_ENTROPY_THRESHOLD_BITS - 1.20).abs() < 1e-6);
     assert_eq!(crate::hse::HOTSPOT_HSE_UP_THRESHOLD, 10);
     assert_eq!(crate::hse::SURFACE_LIABILITY_HSE_UP_MAX, 12);
-    assert!((crate::hse::SAP_8A_PATCH_THRESHOLD - 1.25).abs() < 1e-6);
+    assert!((crate::hse::SAP_8A_PATCH_THRESHOLD - 0.85).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_CUTOFF_A - 4.50).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_NERF_MAX_A - 5.30).abs() < 1e-6);
     assert!((crate::hse::DISULFIDE_CB_SHORT_SEP_MAX_A - 4.20).abs() < 1e-6);

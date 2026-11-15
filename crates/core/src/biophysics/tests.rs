@@ -901,26 +901,19 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
         Some(CoiledCoilOligomerState::ParallelDimer)
     );
 
-    // 6. Coiled-coil protection against false SEG-20 IDR truncation (`INV-CC-SOLUBLE-CORE-PROTECT-3`):
-    // 22-residue Proline-Glycine disordered leader (`PGPG...`, aa 1..22) followed by a 35-residue
-    // low-entropy charged coiled coil ((IEKLKKE)_5, aa 23..57) and a 35-residue globular domain (aa 58..92).
-    // Even though (IEKLKKE)_5 has low 3-letter Shannon entropy (triggering SEG-20 LowComplexityIdr
-    // across aa 1..57), compute_soluble_core_crop MUST stop trimming at the coiled-coil boundary
-    // (`recommended_start_pos <= 23`) rather than truncating the coiled coil at aa 57!
+    // 6. Universal 1D IDR Abstention + Coiled-Coil retention (`INV-CC-SOLUBLE-CORE-PROTECT-3`):
+    // Without 3D coordinates, 1D `compute_soluble_core_crop` abstains on `LowComplexityIdr` tails
+    // (`1..=92`, `crop_applied == false`) while still annotating `CoiledCoil` topology spans.
     let gs_cc_glob = parse_seq(
         "PGPGPGPGPGPGPGPGPGPGPGIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQR",
     );
     let crop = compute_soluble_core_crop(&gs_cc_glob);
-    assert!(
-        (17..=23).contains(&crop.recommended_start_pos),
-        "expected N-terminal trim to stop at coiled-coil boundary (17..=23), got {}",
-        crop.recommended_start_pos
-    );
+    assert_eq!(crop.recommended_start_pos, 1);
     assert_eq!(
         crop.recommended_end_pos,
         u16::try_from(gs_cc_glob.len()).expect("fits")
     );
-    assert!(crop.crop_applied);
+    assert!(!crop.crop_applied);
     assert!(
         crop.rationale
             .iter()
@@ -1104,14 +1097,15 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
     assert_eq!(
         (
             flz1_crop.recommended_start_pos,
-            flz1_crop.recommended_end_pos
+            flz1_crop.recommended_end_pos,
+            flz1_crop.crop_applied,
         ),
-        (68, 134),
-        "expected FLZ1 crop 68..=134 protecting C101..C128 + 6-aa cap, got {flz1_crop:?}"
+        (1, 177, false),
+        "expected 1D IDR abstention on FLZ1 without 3D coordinates, got {flz1_crop:?}"
     );
     assert!(flz1_crop.max_idr_span_len() >= 45);
 
-    // 2. FLZ13_ARATH (222 aa): spacer-adjacent C155 inside SSCCLC (154, 155, 157) + GFCSAEC (176, 180)
+    // 2. FLZ13_ARATH (222 aa): spacer-adjacent C155 inside SSCCLC (candidates {154, 155, 157}, canonical 1D non-vicinal {154, 157}) + GFCSAEC (176, 180)
     let flz13 = parse_seq(
         "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL\
          GIVAALEETSNGINRHDPVRYSGRFRCPEIDLSDEEYTYVTSPNGPTKVYYNDDGFELSE\
@@ -1123,16 +1117,21 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
         .iter()
         .find(|c| c.motif_id == "gata_zinc_finger")
         .expect("expected gata_zinc_finger on FLZ13");
-    assert_eq!(flz13_znf.n_knuckle_ligands, vec![154, 155, 157]);
+    assert_eq!(flz13_znf.n_knuckle_candidates, vec![154, 155, 157]);
+    assert_eq!(flz13_znf.n_knuckle_ligands, vec![154, 157]);
     assert_eq!(flz13_znf.c_knuckle_ligands, vec![176, 180]);
     let all_ligs: Vec<u16> = flz13_znf.all_ligands().collect();
-    assert!(!all_ligs.contains(&87) && !all_ligs.contains(&194));
+    assert_eq!(all_ligs.len(), 4);
+    assert!(!all_ligs.contains(&155) && !all_ligs.contains(&87) && !all_ligs.contains(&194));
     let flz13_crop = compute_soluble_core_crop(&flz13);
-    assert!(
-        flz13_crop.recommended_start_pos <= 148 && flz13_crop.recommended_end_pos >= 186,
-        "expected FLZ13 ZnF core 148..=186 intact, got {}..={}",
-        flz13_crop.recommended_start_pos,
-        flz13_crop.recommended_end_pos
+    assert_eq!(
+        (
+            flz13_crop.recommended_start_pos,
+            flz13_crop.recommended_end_pos,
+            flz13_crop.crop_applied,
+        ),
+        (1, 222, false),
+        "expected 1D IDR abstention on FLZ13 without 3D coordinates, got {flz13_crop:?}"
     );
 
     // 3. Negative controls: Rad50 CPxC hook & Thioredoxin CGPC redox motif are NOT multi-knuckle clusters
@@ -1153,7 +1152,7 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
             .collect()
     };
 
-    // 1. KINB2_ARATH (289 aa -> 67..=289) & DAG1_HUMAN (895 aa -> 30..=718, including 3D disulfide bridge):
+    // 1. KINB2_ARATH (289 aa -> 1D abstains `1..=289`) & DAG1_HUMAN (895 aa -> 1D cleaves SP/TM to `30..=746`):
     let kinb2 = parse_seq(
         "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP\
          LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS\
@@ -1161,13 +1160,26 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
          QDYVPEDIQSISGFEPPQSPENSYSNLLLGAEDYSKEPPVVPPHLQMTLLNLPAANPDIP\
          SPLPRPQHVILNHLYMQKGKSGPSVVALGSTHRFLAKYVTVVLYKSLQR",
     );
-    let kinb2_crop = compute_soluble_core_crop(&kinb2);
+    let mut kinb2_crop = compute_soluble_core_crop(&kinb2);
     assert_eq!(
         (
             kinb2_crop.recommended_start_pos,
-            kinb2_crop.recommended_end_pos
+            kinb2_crop.recommended_end_pos,
+            kinb2_crop.crop_applied,
         ),
-        (67, 289)
+        (1, 289, false)
+    );
+    // When 3D crops KINB2 to 67..=289, removed_functional_motifs captures N-myristoylation Gly2 (`[1, 7]`).
+    kinb2_crop.recommended_start_pos = 67;
+    kinb2_crop.crop_applied = true;
+    kinb2_crop.populate_removed_functional_motifs(&kinb2);
+    assert!(
+        kinb2_crop
+            .removed_functional_motifs
+            .iter()
+            .any(|m| m.motif_id == "myristoylation_n_gly" && m.span_1based == [1, 7]),
+        "expected KINB2 Gly2 N-myristoylation motif [1, 7] in removed_functional_motifs, got {:?}",
+        kinb2_crop.removed_functional_motifs
     );
 
     let dag1 = parse_seq(concat!(
@@ -1194,7 +1206,7 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
             dag1_crop.recommended_start_pos,
             dag1_crop.recommended_end_pos
         ),
-        (30, 718)
+        (30, 746)
     );
 
     // 2. Generalized @kinase_dfg matches KIN10_ARATH (`V-K-I-A-D-F-G-L-S`) and marks active-site residues
@@ -1297,9 +1309,14 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
     ));
     let unanchored_sp_crop = compute_soluble_core_crop(&juxta_sp_seq);
     assert_eq!(unanchored_sp_crop.signal_peptide_cleavage_pos, Some(27));
+    assert_eq!(
+        unanchored_sp_crop.recommended_start_pos, 28,
+        "1D auto-cropper cleaves SP 1..27 and abstains on post-SP polar loop without 3D coordinates: {unanchored_sp_crop:?}"
+    );
     assert!(
-        unanchored_sp_crop.recommended_start_pos > 60,
-        "Unanchored polar loop after SP should be cropped: {unanchored_sp_crop:?}"
+        unanchored_sp_crop.removed_functional_motifs.is_empty(),
+        "Hydrophobic SP h-region must not emit false-positive NES in removed_functional_motifs: {:?}",
+        unanchored_sp_crop.removed_functional_motifs
     );
     let sp_len_u16 = u16::try_from(juxta_sp_seq.len()).unwrap();
     let juxta_sp_crop = compute_soluble_core_crop_with_anchors(
@@ -1334,4 +1351,198 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
         c_tm_crop.recommended_end_pos < tm_start,
         "preserve_core_anchor_boundaries must NEVER snap end_pos across a trimmed C-terminal TM helix (tm_start={tm_start}, crop={c_tm_crop:?})"
     );
+}
+
+#[test]
+fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
+    use crate::biophysics::{
+        AaComposition, BLACK_MOULD_SHIFTED_HYDROPHOBICITY, ConstructCompartmentIntent,
+        evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
+        evaluate_target_core_boundary_caps_with_reference, is_sap_hydrophobic_patch_center,
+    };
+
+    // 1. Shifted Black & Mould (1991) scale (`Gly = 0.0`, `[-0.501, +0.499]`) & patch center set
+    assert!((BLACK_MOULD_SHIFTED_HYDROPHOBICITY[Residue::G.as_usize()]).abs() < 1e-6);
+    assert!(BLACK_MOULD_SHIFTED_HYDROPHOBICITY[Residue::W.as_usize()] > 0.35);
+    assert!(BLACK_MOULD_SHIFTED_HYDROPHOBICITY[Residue::Y.as_usize()] > 0.35);
+    assert!(BLACK_MOULD_SHIFTED_HYDROPHOBICITY[Residue::K.as_usize()] < -0.20);
+    assert!(BLACK_MOULD_SHIFTED_HYDROPHOBICITY[Residue::R.as_usize()] < -0.50);
+    assert!(BLACK_MOULD_SHIFTED_HYDROPHOBICITY[Residue::D.as_usize()] < -0.45);
+    assert!(is_sap_hydrophobic_patch_center(Residue::F));
+    assert!(is_sap_hydrophobic_patch_center(Residue::W));
+    assert!(is_sap_hydrophobic_patch_center(Residue::Y));
+    assert!(!is_sap_hydrophobic_patch_center(Residue::P));
+    assert!(!is_sap_hydrophobic_patch_center(Residue::A));
+    assert!(!is_sap_hydrophobic_patch_center(Residue::K));
+
+    // 2. IEEE-754 f64 -> f32 17-point titration curves: L == 0 zeros + strict f64 / non-increasing f32 monotonicity
+    let empty_audit = evaluate_isoelectric_buffer_audit(&[]);
+    assert_eq!(empty_audit.charge_curve_ph55_95, [0.0; 17]);
+    assert!(!empty_audit.in_precipitation_zone);
+
+    let flz13 = parse_seq(
+        "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL\
+         GIVAALEETSNGINRHDPVRYSGRFRCPEIDLSDEEYTYVTSPNGPTKVYYNDDGFELSE\
+         NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC\
+         RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF",
+    );
+    let flz13_comp = AaComposition::from_residues(&flz13);
+    for k in 0..16 {
+        let ph_a = 5.50 + 0.25 * f64::from(u8::try_from(k).unwrap());
+        let ph_b = ph_a + 0.25;
+        assert!(flz13_comp.net_charge_at_ph_f64(ph_b) < flz13_comp.net_charge_at_ph_f64(ph_a));
+    }
+    let flz13_buf = evaluate_isoelectric_buffer_audit(&flz13);
+    for k in 0..16 {
+        assert!(flz13_buf.charge_curve_ph55_95[k + 1] <= flz13_buf.charge_curve_ph55_95[k]);
+    }
+
+    // 3. Crash-checked sulfonate escape selection:
+    //    - Tiny peptide with |Z(8.5)| < 1.50 abstains (`None`) on basic escape
+    //    - Globular polypeptide with pI in [7.50, 7.90] & |Z(8.5)| >= 1.50 chooses crash-free EPPS pH 8.5 (not EPPS pH 8.0)
+    let pi_78_tiny = parse_seq("MKKKKKEEEECCCCTNGHILNPQSTVWA");
+    let pi_78_tiny_buf = evaluate_isoelectric_buffer_audit(&pi_78_tiny);
+    assert_eq!(pi_78_tiny_buf.recommended_basic_buffer, None);
+
+    let pi_78_seq = parse_seq(
+        "MKKKKKEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHILNPQSTVWAKKKKKEEEEECCCCTNGHHILNPQSTVWAA",
+    );
+    let pi_78_buf = evaluate_isoelectric_buffer_audit(&pi_78_seq);
+    assert!(
+        (7.50..=7.90).contains(&pi_78_buf.active_pi),
+        "expected pI in [7.50, 7.90], got {}",
+        pi_78_buf.active_pi
+    );
+    assert_eq!(pi_78_buf.recommended_basic_buffer, Some("EPPS pH 8.5"));
+    assert!(pi_78_buf.recommended_basic_charge.is_some());
+
+    // 4. Native Met1 boundary guard on FLZ13 against an N-extended cluster centroid (`LLLL` upstream of `MIL...`):
+    let mut n_ext_ref = parse_seq("MKLLLLLL");
+    n_ext_ref.extend_from_slice(&flz13[..186]);
+    let flz13_cleavage =
+        evaluate_cleavage_and_mature_profile(&flz13[..186], ConstructCompartmentIntent::Cytosolic);
+    let flz13_cap = evaluate_target_core_boundary_caps_with_reference(
+        &flz13[..186],
+        &flz13_cleavage,
+        Some(&n_ext_ref),
+    );
+    assert_eq!(flz13_cap.snapped_start_1based, 1);
+    assert!(
+        !flz13_cap.cuts_structured_element,
+        "Full-length native Met1 must never be flagged as an N-terminal mid-helix truncation: {flz13_cap:?}"
+    );
+}
+
+#[test]
+fn test_wave6_11_metal_motifs_stoichiometry_and_zero_spacer_capture() {
+    use crate::prosite::{MetalClusterStoichiometry, extract_curated_structural_metal_clusters};
+
+    // (a) radical_sam_cxxxcyyc (`C-H-C-A-C-H-C-C` -> strictly K = 3 at s, s+4, e; spacer Cys/His excluded)
+    let rsam = parse_seq("AAACHCACHCCAAA");
+    let rsam_c = extract_curated_structural_metal_clusters(&rsam);
+    let rsam_hit = rsam_c
+        .iter()
+        .find(|c| c.motif_id == "radical_sam_cxxxcyyc")
+        .expect("expected radical_sam_cxxxcyyc");
+    assert_eq!(
+        rsam_hit.stoichiometry,
+        MetalClusterStoichiometry::Mononuclear3
+    );
+    assert_eq!(rsam_hit.n_knuckle_ligands, vec![4]);
+    assert_eq!(rsam_hit.c_knuckle_ligands, vec![8, 11]);
+
+    // (b) rieske_2fe2s (`1RIE`-like `CTHLGC...CPCHGS` -> [s, s+2] + [e-3, e], preserving s+5 and e-1 disulfide Cys)
+    let rieske = parse_seq("AAVPCTHLGCVVPLAGEEDGGVVCPCHGSAA");
+    let rieske_c = extract_curated_structural_metal_clusters(&rieske);
+    let rieske_hit = rieske_c
+        .iter()
+        .find(|c| c.motif_id == "rieske_2fe2s")
+        .expect("expected rieske_2fe2s");
+    assert_eq!(rieske_hit.n_knuckle_ligands, vec![5, 7]);
+    assert_eq!(rieske_hit.c_knuckle_ligands, vec![24, 27]);
+    let rieske_all: Vec<u16> = rieske_hit.all_ligands().collect();
+    assert!(!rieske_all.contains(&10) && !rieske_all.contains(&26));
+
+    // (c) ring_finger_c3hc4 (`C-x-H-x-[LIVMFY]-C-x(2)-C-[LIVMYA]` -> exact [s, s+2] + [s+5, s+8], zero spacer capture)
+    let ring = parse_seq("AAACCHCFCCACIAAA");
+    let ring_c = extract_curated_structural_metal_clusters(&ring);
+    let ring_hit = ring_c
+        .iter()
+        .find(|c| c.motif_id == "ring_finger_c3hc4")
+        .expect("expected ring_finger_c3hc4");
+    assert_eq!(
+        ring_hit.stoichiometry,
+        MetalClusterStoichiometry::Binuclear8
+    );
+    assert_eq!(ring_hit.n_knuckle_ligands, vec![4, 6]);
+    assert_eq!(ring_hit.c_knuckle_ligands, vec![9, 12]);
+    assert!(
+        !ring_hit.n_knuckle_ligands.contains(&5)
+            && !ring_hit.c_knuckle_ligands.contains(&7)
+            && !ring_hit.c_knuckle_ligands.contains(&10)
+    );
+
+    // (d) nifq_mofes (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with >= 2 R/K -> asymmetric (3, 1) K = 4)
+    let nifq = parse_seq("AAACDEDAHAACCAARAAAARAAAAACAAA");
+    let nifq_c = extract_curated_structural_metal_clusters(&nifq);
+    let nifq_hit = nifq_c
+        .iter()
+        .find(|c| c.motif_id == "nifq_mofes")
+        .expect("expected nifq_mofes");
+    assert_eq!(
+        nifq_hit.stoichiometry,
+        MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1
+    );
+    assert_eq!(nifq_hit.n_knuckle_ligands.len(), 3);
+    assert_eq!(nifq_hit.c_knuckle_ligands.len(), 1);
+}
+
+#[test]
+fn test_wave6_phd_c2h2_ferredoxin_and_flz13_knuckle_merging() {
+    use crate::prosite::{MetalClusterStoichiometry, extract_curated_structural_metal_clusters};
+
+    // (e) phd_zinc_finger (`C-x(1,2)-C-x(8,21)-C-x(2,4)-C-x(4,5)-H-x(2)-C` with spacer Cys at 10)
+    //     1..=3: AAA, 4:C, 5:A, 6:C, 7..=16: AAACAAAAAA (10 aa spacer with C at 10), 17:C, 18..=19:AA, 20:C, 21..=24:AAAA, 25:H, 26..=27:AA, 28:C
+    let phd = parse_seq("AAACACAAACAAAAAACAAACAAAAHAACAAA");
+    let phd_c = extract_curated_structural_metal_clusters(&phd);
+    let phd_hit = phd_c
+        .iter()
+        .find(|c| c.motif_id == "phd_zinc_finger")
+        .expect("expected phd_zinc_finger");
+    assert_eq!(phd_hit.stoichiometry, MetalClusterStoichiometry::Binuclear8);
+    assert_eq!(phd_hit.n_knuckle_ligands, vec![4, 6]);
+    assert_eq!(phd_hit.c_knuckle_ligands, vec![17, 21, 26, 29]);
+    assert!(!phd_hit.c_knuckle_ligands.contains(&10));
+
+    // (f) zinc_finger_c2h2 (`C-x(2,4)-C-x(3)-[LIVMFYWC]-x(8)-H-x(3,5)-H`: Cys-only N, His-only C)
+    let c2h2 = parse_seq("AAACHACACAAAFAAAAAACAHAAAHAAA");
+    let c2h2_c = extract_curated_structural_metal_clusters(&c2h2);
+    let c2h2_hit = c2h2_c
+        .iter()
+        .find(|c| c.motif_id == "zinc_finger_c2h2")
+        .expect("expected zinc_finger_c2h2");
+    assert_eq!(c2h2_hit.n_knuckle_ligands, vec![4, 9]);
+    assert_eq!(c2h2_hit.c_knuckle_ligands, vec![22, 26]);
+
+    // (g) FLZ13 `SSCCLC...FCSAECR` merges overlapping N-knuckle `{154, 155, 157}` + `{176, 180}`,
+    //     while tandem non-overlapping GATA fingers remain 2 distinct sites!
+    let flz13 = parse_seq(
+        "MILERFEIEIDRVCSGLTIRIRSYVKYGSNTFKRSLVRSDGHSVGIELKLSSSNRGSVNSVDRTLLFPSSPSSSLTFPPPFDRICACSLNLPPLSPPSSSSVPKSLSRSTSMKSASALAPTVASSEETKKPEAPAPAPVVVESKPKVVESKSSCCLCDEVGKVPEESGVILVFCSAECRGPSAGDDDCDSRSRLSAGLGSFGSGSFGRGNSAGVFVF",
+    );
+    let flz13_gata: Vec<_> = extract_curated_structural_metal_clusters(&flz13)
+        .into_iter()
+        .filter(|c| c.motif_id == "gata_zinc_finger")
+        .collect();
+    assert_eq!(flz13_gata.len(), 1);
+    assert_eq!(flz13_gata[0].n_knuckle_candidates, vec![154, 155, 157]);
+    assert_eq!(flz13_gata[0].n_knuckle_ligands, vec![154, 157]);
+    assert_eq!(flz13_gata[0].c_knuckle_ligands, vec![174, 178]);
+
+    let tandem_gata =
+        parse_seq("AAACACAAAAAAAAAAAAAAAACAAACAAAAAAAAAAAAAACACAAAAAAAAAAAAAAAACAAACAAA");
+    let tandem_hits: Vec<_> = extract_curated_structural_metal_clusters(&tandem_gata)
+        .into_iter()
+        .filter(|c| c.motif_id == "gata_zinc_finger")
+        .collect();
+    assert_eq!(tandem_hits.len(), 2);
 }

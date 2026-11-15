@@ -46,6 +46,7 @@ fn build_test_chain_diagnostics(
         nglyc_spans,
         quaternary_interface_mask,
         post_sp_cys_count: chain.cys_count,
+        fitness_abstained_pct_id: None,
     })
 }
 
@@ -509,8 +510,8 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
         .iter()
         .find(|v| v.variant_id == "wt_cropped_core")
         .expect("wt_cropped_core variant present");
-    assert_eq!(wt_crop_var.crop_span_1based, [30, 718]);
-    assert_eq!(wt_crop_var.sequence.len(), 689);
+    assert_eq!(wt_crop_var.crop_span_1based, [30, 746]);
+    assert_eq!(wt_crop_var.sequence.len(), 717);
 
     let diags = build_test_chain_diagnostics(
         &dag1_dto,
@@ -523,7 +524,7 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
         .iter()
         .find(|d| d.code == "TM_IN_CYTOSOLIC")
         .expect("TM_IN_CYTOSOLIC present");
-    assert_eq!(tm_diag.action_payload.as_deref(), Some("30:718"));
+    assert_eq!(tm_diag.action_payload.as_deref(), Some("30:746"));
     assert!(
         diags
             .iter()
@@ -766,22 +767,22 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
         .find(|d| d.code == "TERMINAL_BOUNDARY_CAP")
         .expect("TERMINAL_BOUNDARY_CAP present");
     assert!(
-        cap_diag.message.contains("aa 30..=718") && !cap_diag.message.contains("887"),
-        "boundary_note must match retargeted snap 30..=718: {}",
+        cap_diag.message.contains("aa 30..=746") && !cap_diag.message.contains("887"),
+        "boundary_note must match soluble ectodomain snap 30..=746: {}",
         cap_diag.message
     );
-    assert_ne!(cap_diag.span_1based, Some([30, 718]));
+    assert_ne!(cap_diag.span_1based, Some([30, 746]));
     let tm_diag = diags
         .iter()
         .find(|d| d.code == "TM_IN_CYTOSOLIC")
         .expect("TM_IN_CYTOSOLIC present");
     assert_eq!(tm_diag.span_1based, Some([747, 777]));
-    assert_eq!(tm_diag.action_payload.as_deref(), Some("30:718"));
+    assert_eq!(tm_diag.action_payload.as_deref(), Some("30:746"));
     let idr_diag = diags
         .iter()
         .find(|d| d.code == "LONG_DISORDERED_SEGMENT")
         .expect("LONG_DISORDERED_SEGMENT present");
-    assert_ne!(idr_diag.span_1based, Some([30, 718]));
+    assert_ne!(idr_diag.span_1based, Some([30, 746]));
     let sp_diag = diags
         .iter()
         .find(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
@@ -791,7 +792,7 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
         sp_diag
             .remediation
             .as_deref()
-            .is_some_and(|r| r.contains("30..=718"))
+            .is_some_and(|r| r.contains("30..=746"))
     );
 }
 
@@ -958,18 +959,18 @@ fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
 
 #[test]
 fn wave2_oligomer_interface_wording_and_offending_span_cases() {
-    // Case A: Non-coiled-coil construct with 3 real inter-chain 3D contacts at excised residues 731..=735
+    // Case A: Non-coiled-coil construct with 3 real inter-chain 3D contacts at excised residues 791..=795
     // plus 4 TM-region contacts at 755..=758 (which must be exempted under Cytosolic intent!)
     let mut dag1 = dag1_human_residues();
     let mut dto_3d_contact = build_test_dag1_chain_dto(&dag1);
     let mut mask_3d_only = vec![false; dag1.len()];
-    mask_3d_only[730] = true; // pos 731
-    mask_3d_only[732] = true; // pos 733
-    mask_3d_only[734] = true; // pos 735
     mask_3d_only[754] = true; // TM pos 755 (exempt)
     mask_3d_only[755] = true; // TM pos 756 (exempt)
     mask_3d_only[756] = true; // TM pos 757 (exempt)
     mask_3d_only[757] = true; // TM pos 758 (exempt)
+    mask_3d_only[790] = true; // excised C-tail pos 791
+    mask_3d_only[792] = true; // excised C-tail pos 793
+    mask_3d_only[794] = true; // excised C-tail pos 795
     let diags_3d = build_test_chain_diagnostics(
         &dto_3d_contact,
         ConstructCompartmentIntent::Cytosolic,
@@ -981,7 +982,7 @@ fn wave2_oligomer_interface_wording_and_offending_span_cases() {
         .iter()
         .find(|d| d.code == "CROP_DISRUPTS_OLIGOMER_INTERFACE")
         .expect("real non-TM 3D contact in excised tail triggers warning");
-    assert_eq!(olig_3d.span_1based, Some([731, 735]));
+    assert_eq!(olig_3d.span_1based, Some([791, 795]));
     assert!(
         olig_3d
             .message
@@ -2053,47 +2054,6 @@ fn wave5_nifq_mofes_hint_and_conserved_cys_local_knuckle_promotion() {
         "NifQ sequence must emit O2-labile [Mo-3Fe-4S] cofactor hint: {:?}",
         nifq_motifs.cofactor_hints
     );
-
-    let mut surf = super::dto::ChainSurfaceAuditDto {
-        max_sap_8a: 0.4,
-        surface_aggregation_patches: Vec::new(),
-        surface_aggregation_patch_total_count: 0,
-        folded_surface_residues_count: 100,
-        disulfide_pairs: vec![
-            pvault_3d::DisulfideCysPairDto {
-                res_i_1based: 448,
-                res_j_1based: 453,
-                cb_distance_a: 4.38,
-                ca_distance_a: 4.68,
-            },
-            pvault_3d::DisulfideCysPairDto {
-                res_i_1based: 41,
-                res_j_1based: 120,
-                cb_distance_a: 3.90,
-                ca_distance_a: 5.40,
-            },
-        ],
-        exposed_free_cysteines: Vec::new(),
-        exposed_free_cysteines_total_count: 0,
-        buried_free_cysteines_count: 0,
-        metal_coordinated_cysteines_count: 0,
-        metal_coordinated_residues: Vec::new(),
-        electrostatic_patches: Vec::new(),
-        electrostatic_patch_total_count: 0,
-        dipole_moment_debye: 50.0,
-        dipole_per_100aa: 10.0,
-        high_viscosity_dipole_risk: false,
-        isoelectric_point_3d: Some(6.0),
-        protected_interface_residues_count: 0,
-    };
-    super::chain_eval::promote_conserved_cys_to_metal_coordinated(&mut surf, &[417, 429, 448, 453]);
-    assert_eq!(
-        surf.disulfide_pairs.len(),
-        1,
-        "Local C-x(4)-C conserved knuckle (448-453) must be promoted while non-local disulfide (41-120) is preserved"
-    );
-    assert_eq!(surf.disulfide_pairs[0].res_i_1based, 41);
-    assert_eq!(surf.metal_coordinated_cysteines_count, 4);
 }
 
 #[test]
@@ -2203,132 +2163,158 @@ fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
     );
 }
 
-fn build_test_clade_cys_profile(cys_seq: &[Residue]) -> crate::reader::CladeConservationProfile {
-    let cid = ClusterId::new(1).expect("cid");
-    let columns: Vec<crate::reader::ColumnConservationStats> = cys_seq
-        .iter()
-        .enumerate()
-        .map(|(idx, &r)| {
-            let mut counts = [0u32; Residue::COUNT];
-            let dom = if r == Residue::C {
-                counts[Residue::C.as_usize()] = 15;
-                counts[Residue::E.as_usize()] = 5;
-                Residue::C
-            } else {
-                counts[Residue::E.as_usize()] = 18;
-                counts[Residue::L.as_usize()] = 2;
-                Residue::E
-            };
-            crate::reader::ColumnConservationStats::from_counts(
-                CentroidCol0::try_from_usize(idx).expect("col"),
-                &counts,
-                20,
-                dom,
-            )
-        })
-        .collect();
-    crate::reader::CladeConservationProfile {
-        cluster_id: cid,
-        matched_seq_count: 20,
-        total_cluster_seqs: 20,
-        neff: 16.0,
-        neff_per_sqrt_len: 2.5,
-        foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
-        centroid_residues: cys_seq.to_vec(),
-        columns,
+fn place_atom_with_cb(cb: [f32; 3]) -> pvault_3d::nerf::BackboneResidueAtoms {
+    pvault_3d::nerf::BackboneResidueAtoms {
+        n: [cb[0] - 1.2, cb[1] - 1.0, cb[2]],
+        ca: [cb[0], cb[1] - 1.5, cb[2]],
+        c: [cb[0] + 1.2, cb[1] - 1.0, cb[2]],
+        o: [cb[0] + 1.6, cb[1] - 0.2, cb[2]],
+        cb,
     }
 }
 
 #[test]
-fn wave5_clade_conserved_cys_promotion_protects_pross_and_serp_rescue() {
-    let mut cys_seq = vec![Residue::L; 42];
-    for &p in &[10usize, 22, 34] {
-        cys_seq[p - 1] = Residue::C;
-    }
-    let linear_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..cys_seq.len())
+fn test_wave6_flz13_apo_3d_tetrahedral_valence_4_and_rieske_disulfide() {
+    let flz13: Vec<Residue> = concat!(
+        "MILERFEIEIDRVCSGLTIRIRSYVKYGSNTFKRSLVRSDGHSVGIELKLSSSNRGSVNSVDRTLLFPSSPSSSLTFPPP",
+        "FDRICACSLNLPPLSPPSSSSVPKSLSRSTSMKSASALAPTVASSEETKKPEAPAPAPVVVESKPKVVESKSSCCLCDEV",
+        "GKVPEESGVILVFCSAECRGPSAGDDDCDSRSRLSAGLGSFGSGSFGRGNSAGVFVF"
+    )
+    .bytes()
+    .filter_map(Residue::from_ascii)
+    .collect();
+    let mut flz_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..flz13.len())
         .map(|i| {
-            #[expect(clippy::cast_precision_loss, reason = "test idx < 42")]
-            let x = (i as f32) * 6.5;
-            pvault_3d::nerf::BackboneResidueAtoms {
-                n: [x - 1.1, 0.0, 0.0],
-                ca: [x, 0.0, 0.0],
-                c: [x + 1.1, 0.0, 0.0],
-                o: [x + 1.6, 0.9, 0.0],
-                cb: [x, 1.5, 0.0],
-            }
+            #[expect(clippy::cast_precision_loss, reason = "test idx < 222")]
+            let x = (i as f32) * 3.8;
+            place_atom_with_cb([x, 0.0, 25.0])
         })
         .collect();
-    let cys_p3d = build_synthetic_precomputed_3d(&cys_seq, linear_atoms, None);
-    let cys_spine =
-        super::surface_and_rescue::PrecomputedChainSpineCore::build(&cys_seq, Some(&cys_p3d));
-    let mut cys_crop = cys_spine.soluble_core_crop.clone();
-    let mut surf_ctx =
-        VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
-            Some(&cys_p3d),
-            &cys_seq,
-            ConstructCompartmentIntent::Cytosolic,
-            &cys_spine,
-            &cys_crop,
-            &[],
-        );
-    let clade = build_test_clade_cys_profile(&cys_seq);
-    let aligned_cols: Vec<Option<CentroidCol0>> = (0..cys_seq.len())
-        .map(CentroidCol0::try_from_usize)
-        .collect();
-    let promoted = super::surface_and_rescue::apply_clade_conserved_cys_refinement(
-        &super::surface_and_rescue::CladeCysSurfaceRefinementCtx {
-            construct_residues: &cys_seq,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            has_signal_peptide: false,
-            pre_resolved_3d: Some(&cys_p3d),
-            spine_core: &cys_spine,
-            quaternary_interface_mask: &[],
-            tm_refuted: cys_spine.tm_refuted,
-            clade_profile: Some(&clade),
-            aligned_query_cols: Some(&aligned_cols),
-        },
-        &mut cys_crop,
-        &mut surf_ctx,
+    // Place apo-relaxed regular tetrahedron (edge ~ 8.0 Å <= 11.5 Å) on Cys154, Cys157, Cys174, Cys178,
+    // while vicinal Cys155 points outward into solvent!
+    flz_atoms[153] = place_atom_with_cb([0.0, 0.0, 0.0]);
+    flz_atoms[154] = place_atom_with_cb([-6.5, -6.5, -4.0]);
+    flz_atoms[156] = place_atom_with_cb([8.0, 0.0, 0.0]);
+    flz_atoms[173] = place_atom_with_cb([4.0, 6.93, 0.0]);
+    flz_atoms[177] = place_atom_with_cb([4.0, 2.31, 6.53]);
+
+    let flz_p3d = build_synthetic_precomputed_3d(&flz13, flz_atoms, None);
+    let surf_ctx = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&flz_p3d),
+        &flz13,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
     );
+    let surf = surf_ctx.surface_audit.expect("FLZ13 3D surface");
+    assert_eq!(surf.metal_coordinated_cysteines_count, 4);
+    assert_eq!(surf.metal_coordinated_residues, vec![154, 157, 174, 178]);
     assert!(
-        promoted,
-        "3 clade-conserved Cys must promote to metal-coordinated"
+        surf.exposed_free_cysteines
+            .iter()
+            .any(|c| c.residue_1based == 155),
+        "Supernumerary Cys155 adjacent to Zn2+ site must remain flagged as exposed free Cys: {:?}",
+        surf.exposed_free_cysteines
     );
-    let (_, single_hoisted) =
-        super::surface_and_rescue::build_single_sequence_clade_and_hoisted(&cys_seq);
-    let rescue = VaultService::<LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
-        &cys_seq,
-        &clade,
-        &single_hoisted,
-        &super::surface_and_rescue::RescueEval3dContext {
-            precomputed_3d: Some(&cys_p3d),
-            cached_active_hse: surf_ctx.cached_active_hse.as_deref(),
-            projection: surf_ctx.projection.as_ref(),
-            quaternary_interface_mask: None,
-            construct_topology_exclude_mask: Some(&surf_ctx.construct_topo_mask),
-            atom_topology_exclude_mask: Some(&surf_ctx.atom_topo_mask),
-            metal_coordinated_construct_positions: surf_ctx
-                .surface_audit
-                .as_ref()
-                .map(|s| s.metal_coordinated_residues.as_slice()),
-            intent: ConstructCompartmentIntent::Cytosolic,
-        },
-        (8, 4),
-    );
-    for m in &rescue.pross_rescue_mutations {
-        assert!(
-            ![10u16, 22, 34].contains(&m.position_1based),
-            "PROSS mutated clade-promoted metal Cys: {m:?}"
-        );
-    }
-    for p in &rescue.serp_patches {
-        for pos in p.start_1based..=p.end_1based {
-            assert!(
-                ![10u16, 22, 34].contains(&pos),
-                "SERp mutated clade-promoted metal Cys at {pos}: {p:?}"
-            );
+
+    // Rieske [2Fe-2S] (`CTHLGC...CPCHGS`): metal ligands at [5, 7, 24, 27] leave disulfide Cys10-Cys26 unmasked!
+    let rieske: Vec<Residue> = b"AAVPCTHLGCVVPLAGEEDGGVVCPCHGSAA"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let mut r_atoms: Vec<pvault_3d::nerf::BackboneResidueAtoms> = (0..rieske.len())
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "test idx < 32")]
+            let x = (i as f32) * 3.8;
+            place_atom_with_cb([x, 0.0, 20.0])
+        })
+        .collect();
+    r_atoms[4] = place_atom_with_cb([0.0, 0.0, 0.0]); // Cys5
+    r_atoms[6] = place_atom_with_cb([3.8, 0.0, 0.0]); // His7
+    r_atoms[23] = place_atom_with_cb([1.9, 3.3, 0.0]); // Cys24
+    r_atoms[26] = place_atom_with_cb([1.9, 1.1, 3.1]); // His27
+    r_atoms[9] = place_atom_with_cb([12.0, 0.0, 0.0]); // Cys10 disulfide
+    r_atoms[25] = place_atom_with_cb([12.0, 3.9, 0.0]); // Cys26 disulfide (d_CB = 3.9 Å, |26-10| = 16 >= 5)
+    let r_p3d = build_synthetic_precomputed_3d(&rieske, r_atoms, None);
+    let r_surf = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&r_p3d),
+        &rieske,
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    )
+    .surface_audit
+    .expect("Rieske 3D surface");
+    assert_eq!(r_surf.disulfide_pairs.len(), 1);
+    assert_eq!(r_surf.disulfide_pairs[0].res_i_1based, 10);
+    assert_eq!(r_surf.disulfide_pairs[0].res_j_1based, 26);
+}
+
+#[test]
+fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
+    let (_tmp, svc, _) = build_polymorphic_audit_test_service();
+    let centroid = svc
+        .reader
+        .unpack_centroid_profile(ClusterId::ZERO)
+        .expect("centroid")
+        .residues;
+
+    // 1. Point mutant and His6-TEV tagged point mutant (>= 90% aligned identity) retain construct_fitness
+    let mut point_mut = centroid.clone();
+    point_mut[0] = if point_mut[0] == Residue::A {
+        Residue::V
+    } else {
+        Residue::A
+    };
+    let pm_fasta: String = std::iter::once(">pm\n".to_owned())
+        .chain(point_mut.iter().map(|r| r.to_char().to_string()))
+        .collect();
+    let pm_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&pm_fasta))
+        .expect("audit point mutant");
+    assert!(pm_rep.chains[0].construct_fitness.is_some());
+
+    let tagged_fasta: String = std::iter::once(">tagged_pm\nMGSSHHHHHHSSENLYFQG".to_owned())
+        .chain(point_mut.iter().map(|r| r.to_char().to_string()))
+        .collect();
+    let tagged_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&tagged_fasta))
+        .expect("audit tagged point mutant");
+    assert!(tagged_rep.chains[0].construct_fitness.is_some());
+
+    // 2. Divergent natural homolog (~80% distributed identity across the aligned domain) abstains!
+    let mut div_homolog = centroid.clone();
+    for (idx, r) in div_homolog.iter_mut().enumerate() {
+        if idx % 5 == 2 {
+            *r = if *r == Residue::A {
+                Residue::S
+            } else {
+                Residue::A
+            };
         }
     }
+    let div_fasta: String = std::iter::once(">ortholog\n".to_owned())
+        .chain(div_homolog.iter().map(|r| r.to_char().to_string()))
+        .collect();
+    let div_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&div_fasta))
+        .expect("audit divergent ortholog");
+    assert!(
+        div_rep.chains[0].homolog_count > 0,
+        "80%-identity homolog must match cluster"
+    );
+    assert!(
+        div_rep.chains[0].construct_fitness.is_none(),
+        "Divergent ortholog (< 90% centroid identity) must abstain on construct_fitness: {:?}",
+        div_rep.chains[0].construct_fitness
+    );
+    assert!(
+        div_rep
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "EPISTASIS_FITNESS_SKIPPED"
+                && d.severity == ConstructDiagnosticSeverity::Skipped),
+        "Must emit EPISTASIS_FITNESS_SKIPPED: {:?}",
+        div_rep.diagnostics
+    );
 }
 
 #[test]
@@ -2342,10 +2328,10 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         .audit_construct(&ConstructAuditQuery::new(fasta))
         .expect("audit 2-chain fixture");
     assert_eq!(rep.chains.len(), 2);
-    // Attach pI_3D = 6.70 (|6.70 - 7.4| = 0.70 > 0.50, but |Z_eff(7.4)| < 2.0) to chain 0
+    // Attach pI_3D = 6.80 (|6.80 - 7.40| = 0.60 > 0.50, but |Z_eff(7.40)| < 1.50) to chain 0
     rep.chains[0]
         .buffer_audit
-        .attach_3d_pi_for_residues(seq0, Some(6.70));
+        .attach_3d_pi_for_residues(seq0, Some(6.80));
     assert!(rep.chains[0].buffer_audit.in_precipitation_zone);
 
     let mono_diags = build_test_chain_diagnostics(
@@ -2464,7 +2450,7 @@ fn wave5_cropped_construct_hx3h_masks_excised_third_ligand_and_finds_retained() 
 }
 
 #[test]
-fn wave5_distant_clade_cys_clusters_preserve_intervening_internal_idr_linker() {
+fn wave5_distant_curated_metal_clusters_preserve_intervening_internal_idr_linker() {
     let mut seq = Vec::with_capacity(132);
     let n_dom = b"MKVLIFWCAACIVCYKQFNPWYRSTVGD";
     let linker = b"GSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSGS";
@@ -2477,34 +2463,9 @@ fn wave5_distant_clade_cys_clusters_preserve_intervening_internal_idr_linker() {
         spine.soluble_core_crop.max_idr_span_len_q() >= 50,
         "Baseline 60-aa GS linker must register as LowComplexityIdr"
     );
-    let mut crop = spine.soluble_core_crop.clone();
-    let mut surf_ctx = super::surface_and_rescue::Chain3dSurfaceAndContacts::default();
-    let clade = build_test_clade_cys_profile(&seq);
-    let aligned_cols: Vec<Option<CentroidCol0>> =
-        (0..seq.len()).map(CentroidCol0::try_from_usize).collect();
-    let refined = super::surface_and_rescue::apply_clade_conserved_cys_refinement(
-        &super::surface_and_rescue::CladeCysSurfaceRefinementCtx {
-            construct_residues: &seq,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            has_signal_peptide: false,
-            pre_resolved_3d: None,
-            spine_core: &spine,
-            quaternary_interface_mask: &[],
-            tm_refuted: false,
-            clade_profile: Some(&clade),
-            aligned_query_cols: Some(&aligned_cols),
-        },
-        &mut crop,
-        &mut surf_ctx,
-    );
-    assert!(refined, "Two conserved 3-Cys clusters must refine anchors");
     assert!(
-        crop.recommended_start_pos <= 3 && crop.recommended_end_pos >= 113,
-        "Outer terminal bounds of both Cys clusters must remain protected: {crop:?}"
-    );
-    assert!(
-        crop.max_idr_span_len_q() >= 50,
-        "Local <=45aa MetalCluster anchors must NOT erase intervening 60-aa IDR linker: {crop:?}"
+        !spine.soluble_core_crop.crop_applied,
+        "1D IDR abstention contract must never trim 1D LowComplexityIdr regions without 3D coordinates"
     );
 }
 

@@ -321,13 +321,14 @@ fn build_wave4_arath_6chain_service(dir: &Path) -> VaultService<LocalMmapStorage
 
 fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_query::service::ConstructAuditReportDto) {
     let flz1 = &rep.chains[4];
+    // In this uniform high-pLDDT (`quality_q = 100`) synthetic fixture, 1D IDR tail auto-cropping abstains (`1..=177`).
     assert_eq!(
         (
             flz1.soluble_core_crop.recommended_start_pos,
             flz1.soluble_core_crop.recommended_end_pos
         ),
-        (68, 134),
-        "FLZ1 must protect C101..C128 + 6-aa cap (68..=134), got {:?}",
+        (1, 177),
+        "Uniform high-pLDDT FLZ1 fixture must abstain from 1D IDR tail cropping, got {:?}",
         flz1.soluble_core_crop
     );
     let flz1_surf = flz1.surface_audit.as_ref().expect("FLZ1 3D surface audit");
@@ -354,41 +355,44 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_query::service::ConstructA
             .iter()
             .any(|d| d.chain_index == Some(4) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
     );
-    let flz1_idr = rep
-        .diagnostics
-        .iter()
-        .find(|d| d.chain_index == Some(4) && d.code == "LONG_DISORDERED_SEGMENT")
-        .expect("FLZ1 LONG_DISORDERED_SEGMENT");
-    assert_eq!(flz1_idr.action_kind.as_deref(), Some("crop_core"));
-    assert_eq!(flz1_idr.action_payload.as_deref(), Some("68:134"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.chain_index == Some(4) && d.code == "LONG_DISORDERED_SEGMENT"),
+        "FLZ1 LONG_DISORDERED_SEGMENT must still be reported"
+    );
 
     let flz13 = &rep.chains[5];
-    assert!(
-        flz13.soluble_core_crop.recommended_start_pos <= 148
-            && flz13.soluble_core_crop.recommended_end_pos >= 186
-    );
     let flz13_surf = flz13
         .surface_audit
         .as_ref()
         .expect("FLZ13 3D surface audit");
-    assert_eq!(flz13_surf.metal_coordinated_cysteines_count, 5);
+    assert_eq!(
+        flz13_surf.metal_coordinated_cysteines_count, 4,
+        "FLZ13 C4 ZnF must enforce tetrahedral valence K = 4 (not 5)"
+    );
     let flz13_exp: Vec<u16> = flz13_surf
         .exposed_free_cysteines
         .iter()
         .map(|c| c.residue_1based)
         .collect();
-    assert_eq!(flz13_exp, vec![87, 194]);
+    assert_eq!(flz13_exp.len(), 3);
+    assert!(flz13_exp.contains(&87) && flz13_exp.contains(&194));
+    assert!(
+        flz13_exp.contains(&154) || flz13_exp.contains(&155),
+        "Supernumerary SSCCLC cysteine must remain exposed as a free thiol: {flz13_exp:?}"
+    );
     let flz13_cys_diag = rep
         .diagnostics
         .iter()
         .find(|d| d.chain_index == Some(5) && d.code == "EXPOSED_FREE_CYSTEINE_3D")
-        .expect("FLZ13 EXPOSED_FREE_CYSTEINE_3D for C87 & C194");
+        .expect("FLZ13 EXPOSED_FREE_CYSTEINE_3D for C87, supernumerary SSCCLC Cys, & C194");
     assert!(
         flz13_cys_diag
             .message
-            .contains("2 unpaired solvent-exposed")
+            .contains("3 unpaired solvent-exposed")
     );
-    assert!(flz13_cys_diag.message.contains("5 metal-coordinated Cys"));
+    assert!(flz13_cys_diag.message.contains("4 metal-coordinated Cys"));
 }
 
 #[test]
@@ -431,19 +435,6 @@ fn wave4_arath_6chain_complex_apo_znf_crop_cys_mask_and_kinb3_tolerance() {
     );
 
     assert_flz1_and_flz13_apo_metal_audit(&rep);
-
-    // TERMINAL_BOUNDARY_CAP_PASS must be suppressed on chains with crop_applied == true (KINB2 & FLZ1)
-    assert!(rep.chains[1].soluble_core_crop.crop_applied);
-    assert!(rep.chains[4].soluble_core_crop.crop_applied);
-    for cropped_idx in [1usize, 4] {
-        assert!(
-            !rep.diagnostics
-                .iter()
-                .any(|d| d.chain_index == Some(cropped_idx)
-                    && d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
-            "Cropped chain {cropped_idx} must not emit contradictory TERMINAL_BOUNDARY_CAP_PASS"
-        );
-    }
 }
 
 #[test]
@@ -551,13 +542,14 @@ fn wave4_unmodeled_partial_p3d_template_preserves_unrefuted_znf_anchor_and_cofac
     q.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).unwrap()));
     let rep = svc.audit_construct(&q).unwrap();
     let ch = &rep.chains[0];
+    assert!(!ch.soluble_core_crop.crop_applied);
     assert_eq!(
         (
             ch.soluble_core_crop.recommended_start_pos,
             ch.soluble_core_crop.recommended_end_pos
         ),
-        (68, 134),
-        "Unmodeled ZnF outside partial .p3d template must remain protected at 68..=134"
+        (1, 177),
+        "Partial .p3d template leaving 61..=177 unmodeled must abstain from IDR cropping at 1..=177"
     );
     assert!(
         ch.cofactor_hints
@@ -791,8 +783,8 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
             ch.soluble_core_crop.recommended_start_pos,
             ch.soluble_core_crop.recommended_end_pos
         ),
-        (30, 718),
-        "DAG1_HUMAN must retain 30..=718 crop protecting Cys669-Cys713 disulfide, got {:?}",
+        (30, 746),
+        "DAG1_HUMAN must retain 30..=746 soluble ectodomain crop protecting Cys669-Cys713 disulfide, got {:?}",
         ch.soluble_core_crop
     );
     assert!(
@@ -809,14 +801,14 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
     assert_eq!(idr_diag.severity, ConstructDiagnosticSeverity::Warning);
     assert!(
         idr_diag.action_kind.is_none() && idr_diag.action_payload.is_none(),
-        "Internal mucin IDR inside 30..=718 must NOT emit a terminal crop_core button: {idr_diag:?}"
+        "Internal mucin IDR inside 30..=746 must NOT emit a terminal crop_core button: {idr_diag:?}"
     );
     assert!(
         idr_diag
             .remediation
             .as_deref()
             .unwrap_or("")
-            .contains("sits inside soluble core (30..=718)"),
+            .contains("sits inside soluble core (30..=746)"),
         "Expected RetainedInternalWithinCrop guidance, got: {idr_diag:?}"
     );
 }

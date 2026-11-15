@@ -1177,7 +1177,7 @@ mod tests {
         assert_eq!(vname_auto, "pfam_a");
         assert_eq!(cid_auto.get(), 0);
 
-        // 4. Soluble core crop on N-terminal signal peptide + C-terminal SEG-20 IDR tail
+        // 4. 1D soluble core crop strips N-terminal signal peptide while abstaining on 1D C-terminal IDR tail without 3D
         let raw_seq =
             "MKKLLLLLLLLLLLSTPAQAACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYGSGSGSGSGSGSGSGSGSGSGSGS";
         let residues: Vec<Residue> = raw_seq.bytes().filter_map(Residue::from_ascii).collect();
@@ -1185,7 +1185,7 @@ mod tests {
         assert!(crop.crop_applied);
         assert_eq!(crop.signal_peptide_cleavage_pos, Some(20));
         assert_eq!(crop.recommended_start_pos, 21);
-        assert!(crop.trimmed_c_term_residues >= 20);
+        assert_eq!(crop.trimmed_c_term_residues, 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -11,7 +11,7 @@ use super::dto::{
 };
 use super::exposure::{is_helical_or_sheet_core_canonical, is_peptide_window_contiguous};
 use crate::nerf::BackboneResidueAtoms;
-use pvault_core::KYTE_DOOLITTLE_HYDROPATHY;
+use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
 use pvault_core::types::{PolymerGapRun, Residue, canonicalize_polymer_gap_runs};
 
 /// Candidate polar/charged solubilizing target amino acids (`D, E, K, R, N, Q, S, T, H`) for
@@ -43,9 +43,10 @@ const fn is_surface_hydrophobic_wt(res: Residue) -> bool {
 /// 1. Mapped to an active construct position (`construct_pos_1based > 0`) with multi-sequence MSA coverage.
 /// 2. Not a protected catalytic, active-site, disulfide-bridged, or ligand-contact residue.
 /// 3. Non-gap MSA column occupancy $\ge 0.75$ (excludes indel-variable loops).
-/// 4. Wild-type residue is a surface-exposed hydrophobic (`L, I, V, F, Y, W, M`) with `SAP-8Å >= 1.25` and `HSE-up <= 12`.
+/// 4. Surface-exposed residue (`HSE-up <= 12`) with `SAP-8Å >= 0.85`, or exposed hydrophobic
+///    (`L, I, V, F, Y, W, M`) with `SAP-8Å >= 0.45`.
 /// 5. Target polar/charged substitution (`D, E, K, R, N, Q, S, T, H`) has positive evolutionary log-odds
-///    ($\Delta\text{PSSM} \ge 0.0$), homolog frequency $\ge 5\%$, and predicted $\Delta\text{SAP}_{8\text{\AA}} \le -0.25$.
+///    ($\Delta\text{PSSM} \ge 0.0$), homolog frequency $\ge 5\%$, and predicted $\Delta\text{SAP}_{\text{self}} \le -0.15$.
 #[must_use]
 pub fn propose_pross_surface_rescue(
     hotspots: &[ResidueSpatialHotspot],
@@ -57,17 +58,18 @@ pub fn propose_pross_surface_rescue(
     for i in 0..n {
         let spot = &hotspots[i];
         let prior = &priors[i];
+        let qualifies_sap = spot.sap_8a >= SAP_8A_PATCH_THRESHOLD
+            || (is_surface_hydrophobic_wt(prior.wt_residue) && spot.sap_8a >= 0.45);
         if prior.construct_pos_1based == 0
             || !prior.has_msa_coverage
             || prior.is_protected_site
             || prior.occupancy < 0.75
             || spot.hse_up > SURFACE_LIABILITY_HSE_UP_MAX
-            || spot.sap_8a < SAP_8A_PATCH_THRESHOLD
+            || !qualifies_sap
             || matches!(
                 spot.cys_redox_state,
                 Some(CysRedoxState::DisulfideBridged | CysRedoxState::MetalCoordinated)
             )
-            || !is_surface_hydrophobic_wt(prior.wt_residue)
         {
             continue;
         }
@@ -76,32 +78,38 @@ pub fn propose_pross_surface_rescue(
         if wt_idx >= 20 {
             continue;
         }
-        let kd_wt = KYTE_DOOLITTLE_HYDROPATHY[wt_idx].max(0.0);
-        let exposure = (1.0 - f32::from(spot.hse_up) / 20.0).max(0.0);
-        let direct_delta_sap = -((exposure * kd_wt * 1000.0).round() / 1000.0);
-        if direct_delta_sap > -0.25 {
+        let bm_wt = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[wt_idx];
+        let exposure = (1.0 - f32::from(spot.hse_up) / 14.0).max(0.0);
+        if exposure <= 0.0 {
             continue;
         }
 
-        let mut best_target: Option<(Residue, f32, u8)> = None;
+        let mut best_target: Option<(Residue, f32, u8, f32)> = None;
         for &target_res in &PROSS_SOLUBILIZING_TARGETS {
             let t_idx = target_res.as_usize();
             let log2_odds = prior.aa_log2_odds[t_idx];
             let freq_pct = prior.aa_freq_pct[t_idx];
-            if log2_odds >= 0.0 && freq_pct >= 5 {
-                let is_better = best_target.is_none_or(|(_, best_odds, best_freq)| {
-                    log2_odds
-                        .total_cmp(&best_odds)
-                        .then_with(|| freq_pct.cmp(&best_freq))
-                        .is_gt()
-                });
-                if is_better {
-                    best_target = Some((target_res, log2_odds, freq_pct));
-                }
+            if log2_odds < 0.0 || freq_pct < 5 {
+                continue;
+            }
+            let bm_target = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[t_idx];
+            let delta_sap = ((exposure * (bm_target - bm_wt)) * 1000.0).round() / 1000.0;
+            if delta_sap > -0.15 {
+                continue;
+            }
+            let is_better = best_target.is_none_or(|(_, best_odds, best_freq, best_delta)| {
+                log2_odds
+                    .total_cmp(&best_odds)
+                    .then_with(|| freq_pct.cmp(&best_freq))
+                    .then_with(|| best_delta.total_cmp(&delta_sap))
+                    .is_gt()
+            });
+            if is_better {
+                best_target = Some((target_res, log2_odds, freq_pct, delta_sap));
             }
         }
 
-        if let Some((target_res, log2_odds, freq_pct)) = best_target {
+        if let Some((target_res, log2_odds, freq_pct, direct_delta_sap)) = best_target {
             proposals.push(ProssRescueMutationDto {
                 position_1based: prior.construct_pos_1based,
                 wt_aa: prior.wt_residue.to_char(),
@@ -141,16 +149,30 @@ struct SerpEvalInputs<'a> {
 }
 
 fn build_serp_substitutions(
+    hotspots: &[ResidueSpatialHotspot],
     priors: &[ResidueEvolutionaryPrior],
     keq_indices: &[usize],
-    solubility_guarded: bool,
-) -> Vec<String> {
+    window_solubility_guarded: bool,
+) -> (Vec<String>, bool) {
+    let bm_ala = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[Residue::A.as_usize()];
     let mut suggested_substitutions = Vec::new();
+    let mut any_guarded = window_solubility_guarded;
     for &k_idx in keq_indices {
         let p = &priors[k_idx];
+        let spot = &hotspots[k_idx];
         let pos = p.construct_pos_1based;
         let wt_ch = p.wt_residue.to_char();
-        if solubility_guarded {
+        let wt_idx = p.wt_residue.as_usize();
+        let bm_wt = if wt_idx < 20 {
+            BLACK_MOULD_SHIFTED_HYDROPHOBICITY[wt_idx]
+        } else {
+            0.0
+        };
+        let e_k = (1.0 - f32::from(spot.hse_up) / 14.0).max(0.0);
+        let post_ala_sap = spot.sap_8a + e_k * (bm_ala - bm_wt);
+        let guarded = window_solubility_guarded || post_ala_sap >= SAP_8A_PATCH_THRESHOLD;
+        any_guarded |= guarded;
+        if guarded {
             match p.wt_residue {
                 Residue::K => suggested_substitutions.push(format!("{wt_ch}{pos}S")),
                 Residue::Q => suggested_substitutions.push(format!("{wt_ch}{pos}T")),
@@ -163,7 +185,7 @@ fn build_serp_substitutions(
             break;
         }
     }
-    suggested_substitutions
+    (suggested_substitutions, any_guarded)
 }
 
 #[expect(
@@ -244,9 +266,13 @@ fn evaluate_serp_window(
     // Trevino-Derewenda (2007) solubility guard: when the local neighborhood is already
     // moderately hydrophobic (`max_sap >= 0.80` or `mean_sap >= 0.65`), preserve solubilizing
     // Glu (`E`) negative charges and mutate Lys/Gln (`K/Q`) to polar Ser/Thr instead of Ala.
-    let solubility_guarded = max_sap >= 0.80 || mean_sap >= 0.65;
-    let suggested_substitutions =
-        build_serp_substitutions(inp.priors, &keq_indices[..keq_len], solubility_guarded);
+    let window_solubility_guarded = max_sap >= 0.80 || mean_sap >= 0.65;
+    let (suggested_substitutions, solubility_guarded) = build_serp_substitutions(
+        inp.hotspots,
+        inp.priors,
+        &keq_indices[..keq_len],
+        window_solubility_guarded,
+    );
     if suggested_substitutions.is_empty() {
         return None;
     }

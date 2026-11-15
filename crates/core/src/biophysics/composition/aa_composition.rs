@@ -329,6 +329,76 @@ impl AaComposition {
         pos - neg
     }
 
+    /// Computes exact IEEE-754 `f64` Bjellqvist Henderson-Hasselbalch net electrostatic charge at `ph`
+    /// (`0.0` when `self.total_len() == 0`), guaranteeing strict `f64` monotonicity across dense pH grids.
+    #[inline]
+    #[must_use]
+    pub fn net_charge_at_ph_f64(&self, ph: f64) -> f64 {
+        if self.total_len() == 0 {
+            return 0.0;
+        }
+        let n_k = f64::from(self.counts[Residue::K.as_usize()]);
+        let n_r = f64::from(self.counts[Residue::R.as_usize()]);
+        let n_h = f64::from(self.counts[Residue::H.as_usize()]);
+        let n_d = f64::from(self.counts[Residue::D.as_usize()]);
+        let n_e = f64::from(self.counts[Residue::E.as_usize()]);
+        let n_c = f64::from(self.counts[Residue::C.as_usize()]);
+        let n_y = f64::from(self.counts[Residue::Y.as_usize()]);
+
+        let pos = (1.0 / (1.0 + 10.0_f64.powf(ph - 7.50)))
+            + n_k / (1.0 + 10.0_f64.powf(ph - 10.00))
+            + n_r / (1.0 + 10.0_f64.powf(ph - 12.00))
+            + n_h / (1.0 + 10.0_f64.powf(ph - 5.98));
+        let neg = (1.0 / (1.0 + 10.0_f64.powf(3.55 - ph)))
+            + n_d / (1.0 + 10.0_f64.powf(4.05 - ph))
+            + n_e / (1.0 + 10.0_f64.powf(4.45 - ph))
+            + n_c / (1.0 + 10.0_f64.powf(9.00 - ph))
+            + n_y / (1.0 + 10.0_f64.powf(10.00 - ph));
+        pos - neg
+    }
+
+    /// Evaluates the 17-knot unrounded `f64 -> f32` 1D Bjellqvist titration curve across
+    /// `pH 5.50..=9.50` (`step = 0.25 pH`, `k in 0..17`, `[0.0; 17]` when `self.total_len() == 0`).
+    #[must_use]
+    pub fn compute_charge_curve_ph55_95(&self) -> [f32; 17] {
+        if self.total_len() == 0 {
+            return [0.0; 17];
+        }
+        core::array::from_fn(|k| {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "k in 0..17 is exact in f64; bounded net charge (|Z| <= 65,536) fits finite IEEE-754 f32 with 0.5 ULP rounding"
+            )]
+            {
+                let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
+                self.net_charge_at_ph_f64(ph_k) as f32
+            }
+        })
+    }
+
+    /// Evaluates the 17-knot unrounded `f64 -> f32` 3D-shifted titration curve
+    /// $Z_{3\text{D}}(\text{pH}_k) = Z_{1\text{D}}(\text{pH}_k - (\text{pI}_{3\text{D}} - \text{pI}_{1\text{D}}))$
+    /// across `pH 5.50..=9.50` (`step = 0.25 pH`, `[0.0; 17]` when `self.total_len() == 0`).
+    #[must_use]
+    pub fn compute_shifted_charge_curve_ph55_95(&self, pi_1d: f32, pi_3d: f32) -> [f32; 17] {
+        if self.total_len() == 0 {
+            return [0.0; 17];
+        }
+        let delta_pi = f64::from(pi_3d) - f64::from(pi_1d);
+        core::array::from_fn(|k| {
+            #[expect(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                reason = "k in 0..17 is exact in f64; bounded net charge (|Z| <= 65,536) fits finite IEEE-754 f32 with 0.5 ULP rounding"
+            )]
+            {
+                let ph_k = 5.50_f64 + 0.25_f64 * (k as f64);
+                self.net_charge_at_ph_f64(ph_k - delta_pi) as f32
+            }
+        })
+    }
+
     /// Computes net electrostatic charge at physiological $\text{pH } 7.4$ in $O(1)$ without transcendental `powf`.
     #[inline]
     #[must_use]

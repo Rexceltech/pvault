@@ -12,7 +12,7 @@ use super::propka_pi::compute_propka_lite_3d_pi;
 use super::{is_mask_set, saturating_1based_u16};
 use crate::nerf::{BackboneResidueAtoms, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, resolve_residue_cb};
-use pvault_core::KYTE_DOOLITTLE_HYDROPATHY;
+use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
 use pvault_core::types::Residue;
 
 pub(super) struct SapAndElectrostaticsOutcome {
@@ -71,33 +71,41 @@ fn is_quality_track_structured(
 }
 
 #[inline]
+fn is_quality_track_sap_globular(
+    quality_track: PerResidue3dQuality<'_>,
+    exp_z_scores: Option<&[f32]>,
+    idx: usize,
+) -> bool {
+    match quality_track {
+        PerResidue3dQuality::Unannotated => true,
+        PerResidue3dQuality::PredictedPlddt(ps) => {
+            ps.get(idx).copied().is_none_or(|p| p > 100 || p >= 70)
+        }
+        PerResidue3dQuality::ExperimentalHalfBFactor(_) => {
+            is_quality_track_structured(quality_track, exp_z_scores, idx)
+        }
+    }
+}
+
+#[inline]
 fn exposed_hydro_for_residue(aa_idx: usize, hse_up: u8) -> f32 {
     if aa_idx >= 20 {
         return 0.0;
     }
-    let kd = KYTE_DOOLITTLE_HYDROPATHY[aa_idx];
-    let exposure = (1.0 - f32::from(hse_up) / 20.0).max(0.0);
-    if kd > 0.0 {
-        exposure * kd
-    } else if kd < -0.4 {
-        // Signed hydrophilic gatekeeper reduction (shifted so Gly = -0.4 -> 0.0; Chennamsetty et al., 2009)
-        exposure * (kd + 0.4) * 0.15
-    } else {
-        0.0
-    }
+    let exposure = (1.0 - f32::from(hse_up) / 14.0).max(0.0);
+    exposure * BLACK_MOULD_SHIFTED_HYDROPHOBICITY[aa_idx]
 }
 
 fn clear_masked_sap_scores(
     sap: &mut [f32],
-    input: &HseSapInput<'_>,
-    structured_flags: &[bool],
+    frames: &[ResidueHseFrame],
+    sap_globular_flags: &[bool],
     cys_states: &[Option<CysRedoxState>],
     has_metal_cys: bool,
 ) {
     for (i, s) in sap.iter_mut().enumerate() {
-        if !structured_flags.get(i).copied().unwrap_or(false)
-            || is_mask_set(input.topology_exclude_mask, i)
-            || is_mask_set(input.quaternary_interface_mask, i)
+        if !sap_globular_flags.get(i).copied().unwrap_or(false)
+            || frames[i].up >= 14
             || (has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated))
         {
             *s = 0.0;
@@ -105,37 +113,33 @@ fn clear_masked_sap_scores(
     }
 }
 
-pub(super) fn compute_sap_and_electrostatics(
+struct PerResidueSapState {
+    sap: Vec<f32>,
+    exposed_hydro: Vec<f32>,
+    charges: Vec<f32>,
+    phi: Vec<f32>,
+    salt_bridges: Vec<u8>,
+    structured_flags: Vec<bool>,
+    sap_globular_flags: Vec<bool>,
+    resolved_cbs: Vec<[f32; 3]>,
+    folded_surface_residues_count: u16,
+}
+
+fn init_per_residue_sap_state(
     input: &HseSapInput<'_>,
+    seq: &[Residue],
     frames: &[ResidueHseFrame],
     cys_states: &[Option<CysRedoxState>],
     has_metal_cys: bool,
-) -> SapAndElectrostaticsOutcome {
-    let n = frames.len();
-    let mut sap = vec![0.0f32; n];
-    let protected_interface_residues_count = input.quaternary_interface_mask.map_or(0u16, |m| {
-        u16::try_from(m.iter().take(n).filter(|&&b| b).count()).unwrap_or(u16::MAX)
-    });
-    let Some(seq) = input.residues.filter(|s| !s.is_empty() && n > 0) else {
-        return SapAndElectrostaticsOutcome {
-            sap_scores: sap,
-            folded_surface_residues_count: 0,
-            electrostatic_patches: Vec::new(),
-            electrostatic_patch_total_count: 0,
-            dipole_moment_debye: 0.0,
-            dipole_per_100aa: 0.0,
-            high_viscosity_dipole_risk: false,
-            isoelectric_point_3d: None,
-            protected_interface_residues_count,
-        };
-    };
+    n: usize,
+) -> PerResidueSapState {
     let len = n.min(seq.len());
-
+    let mut sap = vec![0.0f32; n];
     let mut exposed_hydro = vec![0.0f32; len];
     let mut charges = vec![0.0f32; len];
     let mut phi = vec![0.0f32; len];
-    let mut salt_bridges = vec![0u8; len];
     let mut structured_flags = vec![false; len];
+    let mut sap_globular_flags = vec![false; len];
     let mut resolved_cbs = Vec::with_capacity(len);
     let mut folded_surface_residues_count = 0u16;
     let exp_z_scores = match input.quality_track {
@@ -152,7 +156,12 @@ pub(super) fn compute_sap_and_electrostatics(
         let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
         structured_flags[i] = !is_dipole_excluded
             && is_quality_track_structured(input.quality_track, exp_z_scores.as_deref(), i);
-        if structured_flags[i] && !is_topo_excluded && !is_interface {
+        let sap_globular = !is_dipole_excluded
+            && !is_interface
+            && frames[i].up.saturating_add(frames[i].down) >= 10
+            && is_quality_track_sap_globular(input.quality_track, exp_z_scores.as_deref(), i);
+        sap_globular_flags[i] = sap_globular;
+        if sap_globular {
             if frames[i].up <= SURFACE_LIABILITY_HSE_UP_MAX {
                 folded_surface_residues_count = folded_surface_residues_count.saturating_add(1);
             }
@@ -168,46 +177,84 @@ pub(super) fn compute_sap_and_electrostatics(
         }
         resolved_cbs.push(resolve_residue_cb(&input.atoms[i]));
     }
+    PerResidueSapState {
+        sap,
+        exposed_hydro,
+        charges,
+        phi,
+        salt_bridges: vec![0u8; len],
+        structured_flags,
+        sap_globular_flags,
+        resolved_cbs,
+        folded_surface_residues_count,
+    }
+}
+
+pub(super) fn compute_sap_and_electrostatics(
+    input: &HseSapInput<'_>,
+    frames: &[ResidueHseFrame],
+    cys_states: &[Option<CysRedoxState>],
+    has_metal_cys: bool,
+) -> SapAndElectrostaticsOutcome {
+    let n = frames.len();
+    let protected_interface_residues_count = input.quaternary_interface_mask.map_or(0u16, |m| {
+        u16::try_from(m.iter().take(n).filter(|&&b| b).count()).unwrap_or(u16::MAX)
+    });
+    let Some(seq) = input.residues.filter(|s| !s.is_empty() && n > 0) else {
+        return SapAndElectrostaticsOutcome {
+            sap_scores: vec![0.0f32; n],
+            folded_surface_residues_count: 0,
+            electrostatic_patches: Vec::new(),
+            electrostatic_patch_total_count: 0,
+            dipole_moment_debye: 0.0,
+            dipole_per_100aa: 0.0,
+            high_viscosity_dipole_risk: false,
+            isoelectric_point_3d: None,
+            protected_interface_residues_count,
+        };
+    };
+    let len = n.min(seq.len());
+    let mut st = init_per_residue_sap_state(input, seq, frames, cys_states, has_metal_cys, n);
 
     accumulate_sap_and_debye_pairs(&mut SapDebyePairBuffers {
         frames: &frames[..len],
-        resolved_cbs: &resolved_cbs,
-        structured_flags: &structured_flags,
-        exposed_hydro: &exposed_hydro,
-        charges: &charges,
-        sap: &mut sap,
-        phi: &mut phi,
-        salt_bridges: &mut salt_bridges,
+        resolved_cbs: &st.resolved_cbs,
+        structured_flags: &st.structured_flags,
+        exposed_hydro: &st.exposed_hydro,
+        charges: &st.charges,
+        sap: &mut st.sap,
+        phi: &mut st.phi,
+        salt_bridges: &mut st.salt_bridges,
     });
     clear_masked_sap_scores(
-        &mut sap[..len],
-        input,
-        &structured_flags,
+        &mut st.sap[..len],
+        &frames[..len],
+        &st.sap_globular_flags,
         cys_states,
         has_metal_cys,
     );
 
     let dipole_outcome = collect_electrostatic_patches_and_dipole(&ElectrostaticPatchDipoleInput {
-        resolved_cbs: &resolved_cbs,
+        resolved_cbs: &st.resolved_cbs,
         frames: &frames[..len],
         seq: &seq[..len],
-        charges: &charges,
-        phi: &phi,
-        structured_flags: &structured_flags,
+        charges: &st.charges,
+        phi: &st.phi,
+        structured_flags: &st.structured_flags,
         quaternary_interface_mask: input.quaternary_interface_mask,
         topology_exclude_mask: input.topology_exclude_mask,
     });
     let isoelectric_point_3d = compute_propka_lite_3d_pi(
         input,
         &frames[..len],
-        &structured_flags,
-        &salt_bridges,
+        &st.structured_flags,
+        &st.salt_bridges,
         cys_states,
     );
 
     SapAndElectrostaticsOutcome {
-        sap_scores: sap,
-        folded_surface_residues_count,
+        sap_scores: st.sap,
+        folded_surface_residues_count: st.folded_surface_residues_count,
         electrostatic_patches: dipole_outcome.patches,
         electrostatic_patch_total_count: dipole_outcome.total_count,
         dipole_moment_debye: dipole_outcome.dipole_moment_debye,
@@ -711,9 +758,8 @@ fn eval_sap_debye_span(
                 let d_ca = sub(bufs.frames[j].ca, ca_i);
                 let d_ca_sq = dot(d_ca, d_ca);
                 if d_ca_sq <= 64.0 {
-                    let w = (-d_ca_sq / 36.0).exp();
-                    bufs.sap[i] += w * eh_j;
-                    bufs.sap[j] += w * eh_i;
+                    bufs.sap[i] += eh_j;
+                    bufs.sap[j] += eh_i;
                 }
             }
         }
@@ -767,9 +813,6 @@ fn accumulate_sap_and_debye_pairs(bufs: &mut SapDebyePairBuffers<'_>) {
                 eval_sap_debye_span(i, j_start..j_end, sap_close, bufs);
             }
         }
-    }
-    for s in bufs.sap.iter_mut() {
-        *s = s.max(0.0);
     }
 }
 

@@ -205,8 +205,100 @@ pub struct CleavageMatureProfileDto {
     pub mature_n_degron: NDegronAuditDto,
 }
 
-/// Isoelectric precipitation dead-zone check at standard pH 7.4 with alternative buffer recommendations,
-/// 1D N-to-C charge dipole asymmetry, and optional 3D `PROPKA-lite` structure-shifted $\text{pI}_{\text{3D}}$ (`RM-116`).
+/// Minimum pH (`x100`) of the 51-point unified precipitation/co-lysis sweep (`pH 6.00`).
+pub const PH_GRID_MIN_X100: u16 = 600;
+/// Step size (`x100`) of the 51-point unified precipitation/co-lysis sweep (`0.05 pH`).
+pub const PH_GRID_STEP_X100: u16 = 5;
+/// Number of grid points in `pH 6.00..=8.50` at `0.05 pH` resolution (`m in 0..51`).
+pub const PH_GRID_POINTS: usize = 51;
+/// Grid index for `MES pH 6.00` (`m = 0`).
+pub const PH_GRID_IDX_MES_60: usize = 0;
+/// Grid index for `MOPS pH 6.80` (`m = 16`).
+pub const PH_GRID_IDX_MOPS_68: usize = 16;
+/// Grid index for physiological `HEPES pH 7.40` (`m = 28`).
+pub const PH_GRID_IDX_HEPES_74: usize = 28;
+/// Grid index for `EPPS pH 8.00` (`m = 40`).
+pub const PH_GRID_IDX_EPPS_80: usize = 40;
+/// Grid index for `EPPS pH 8.50` (`m = 50`).
+pub const PH_GRID_IDX_EPPS_85: usize = 50;
+/// Minimum contiguous safe points (`>= 0.40 pH` width) required for a complex co-lysis window.
+pub const MIN_SAFE_PH_WINDOW_POINTS: usize = 9;
+/// Isoelectric proximity half-width (`|pH - pI| <= 0.50`) triggering precipitation risk.
+pub const ISOELECTRIC_CRASH_PI_MARGIN: f64 = 0.50;
+/// Minimum net electrostatic repulsion (`|Z(pH)| >= 1.50`) required to avoid low-charge aggregation.
+pub const ISOELECTRIC_CRASH_ABS_Z_FLOOR: f64 = 1.50;
+
+/// Converts grid index `m` (`0..=50`) into exact IEEE-754 `f64` pH (`(600 + 5 * m) / 100.0`).
+#[inline]
+#[must_use]
+pub fn ph_at_grid_index(m: usize) -> f64 {
+    let clamped = m.min(PH_GRID_POINTS - 1);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped <= 50 fits losslessly in u32"
+    )]
+    let ph_x100 = u32::from(PH_GRID_MIN_X100) + (clamped as u32) * u32::from(PH_GRID_STEP_X100);
+    f64::from(ph_x100) / 100.0_f64
+}
+
+/// Evaluates piecewise-linear IEEE-754 `f64` knot interpolation over `charge_curve_ph55_95`
+/// (`pH 5.50..=9.50`, `step = 0.25 pH`) at grid index `m` (`pH 6.00..=8.50`, `step = 0.05 pH`).
+#[inline]
+#[must_use]
+pub fn interpolate_charge_curve_at_grid(curve: &[f32; 17], m: usize) -> f64 {
+    let clamped = m.min(PH_GRID_POINTS - 1);
+    let offset_5 = clamped + 10;
+    let k = offset_5 / 5;
+    let rem = offset_5 % 5;
+    if rem == 0 || k >= 16 {
+        f64::from(curve[k.min(16)])
+    } else {
+        let z0 = f64::from(curve[k]);
+        let z1 = f64::from(curve[k + 1]);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "rem in 1..5 fits losslessly in u8"
+        )]
+        let alpha = f64::from(rem as u8) / 5.0_f64;
+        z0 + alpha * (z1 - z0)
+    }
+}
+
+#[inline]
+fn is_zero_charge_curve(curve: &[f32; 17]) -> bool {
+    curve.iter().all(|&z| z.to_bits().trailing_zeros() >= 31)
+}
+
+fn shift_17_point_curve_linear(base: &[f32; 17], delta_pi: f64) -> [f32; 17] {
+    if is_zero_charge_curve(base) {
+        return [0.0; 17];
+    }
+    core::array::from_fn(|k| {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "k in 0..17 fits in u8; clamped pos in 0.0..=16.0 maps into 0..=16 and bounded net charge fits f32"
+        )]
+        {
+            let target_ph = 5.50_f64 + 0.25_f64 * f64::from(k as u8) - delta_pi;
+            let pos = ((target_ph - 5.50_f64) / 0.25_f64).clamp(0.0_f64, 16.0_f64);
+            let idx = (pos.floor() as usize).min(16);
+            let frac = pos - (idx as f64);
+            let val = if idx >= 16 || frac == 0.0 {
+                f64::from(base[idx])
+            } else {
+                let z0 = f64::from(base[idx]);
+                let z1 = f64::from(base[idx + 1]);
+                z0 + frac * (z1 - z0)
+            };
+            val as f32
+        }
+    })
+}
+
+/// Isoelectric precipitation dead-zone check at standard pH 7.4 with crash-checked Good's alkanesulfonate
+/// escape buffer recommendations (`MES`/`MOPS`/`HEPES`/`EPPS`), 17-knot titration curves (`pH 5.50..=9.50`),
+/// 1D N-to-C charge dipole asymmetry, and optional 3D `PROPKA-lite` $\text{pI}_{\text{3D}}$ (`RM-116`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize)]
 pub struct IsoelectricBufferAuditDto {
     pub in_precipitation_zone: bool,
@@ -217,72 +309,206 @@ pub struct IsoelectricBufferAuditDto {
     pub effective_charge_3d_ph74: Option<f32>,
     pub net_charge_ph74: f32,
     pub charge_mes_ph60: f32,
-    pub charge_bicine_ph85: f32,
+    pub charge_epps_ph85: f32,
     pub n_to_c_charge_dipole_1d: f32,
-    pub recommended_acidic_buffer: &'static str,
-    pub recommended_basic_buffer: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_acidic_buffer: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_acidic_charge: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_basic_buffer: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_basic_charge: Option<f32>,
+    pub charge_curve_ph55_95: [f32; 17],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_curve_3d_ph55_95: Option<[f32; 17]>,
 }
 
 impl IsoelectricBufferAuditDto {
-    /// Returns `true` when the 1D sequence baseline falls inside the pH 7.4 precipitation zone
-    /// ($|\text{pI}_{1\text{D}} - 7.4| \le 0.50$ or $|Z_{1\text{D}}(\text{pH } 7.4)| < 2.0$).
+    /// Returns `true` iff this audit represents a degenerate zero-length ($L = 0$) polypeptide slice.
+    #[inline]
+    #[must_use]
+    pub fn is_empty_slice(&self) -> bool {
+        is_zero_charge_curve(&self.charge_curve_ph55_95)
+    }
+
+    /// Evaluates the 1D precipitation predicate at grid index `m` (`pH 6.00..=8.50`, `step = 0.05 pH`).
+    #[inline]
+    #[must_use]
+    pub fn crashes_1d_at_grid(&self, m: usize) -> bool {
+        if self.is_empty_slice() {
+            return false;
+        }
+        let ph = ph_at_grid_index(m);
+        let z_hat = interpolate_charge_curve_at_grid(&self.charge_curve_ph55_95, m);
+        (ph - f64::from(self.active_pi)).abs() <= ISOELECTRIC_CRASH_PI_MARGIN
+            || z_hat.abs() < ISOELECTRIC_CRASH_ABS_Z_FLOOR
+    }
+
+    /// Evaluates the 3D `PROPKA-lite` precipitation predicate at grid index `m` (`pH 6.00..=8.50`).
+    #[inline]
+    #[must_use]
+    pub fn crashes_3d_at_grid(&self, m: usize) -> bool {
+        if self.is_empty_slice() {
+            return false;
+        }
+        let Some(p3) = self.isoelectric_point_3d else {
+            return false;
+        };
+        let ph = ph_at_grid_index(m);
+        let low_z = self.charge_curve_3d_ph55_95.as_ref().is_some_and(|c3| {
+            interpolate_charge_curve_at_grid(c3, m).abs() < ISOELECTRIC_CRASH_ABS_Z_FLOOR
+        });
+        (ph - f64::from(p3)).abs() <= ISOELECTRIC_CRASH_PI_MARGIN || low_z
+    }
+
+    /// Unified single-chain and complex precipitation predicate at grid index `m` (`m = 28` is `pH 7.40`).
+    #[inline]
+    #[must_use]
+    pub fn crashes_at_grid(&self, m: usize) -> bool {
+        self.crashes_1d_at_grid(m) || self.crashes_3d_at_grid(m)
+    }
+
+    /// Returns the active (3D-shifted if available, otherwise 1D) interpolated net charge at grid index `m`.
+    #[inline]
+    #[must_use]
+    pub fn active_charge_at_grid_f64(&self, m: usize) -> f64 {
+        if let Some(c3) = &self.charge_curve_3d_ph55_95 {
+            interpolate_charge_curve_at_grid(c3, m)
+        } else {
+            interpolate_charge_curve_at_grid(&self.charge_curve_ph55_95, m)
+        }
+    }
+
+    /// Returns `true` when the 1D sequence baseline falls inside the pH 7.40 precipitation zone
+    /// ($|\text{pI}_{1\text{D}} - 7.40| \le 0.50$ or $|\hat{Z}_{1\text{D}}(7.40)| < 1.50$).
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_ph74(&self) -> bool {
-        (self.active_pi - 7.4).abs() <= 0.50 || self.net_charge_ph74.abs() < 2.0
+        self.crashes_1d_at_grid(PH_GRID_IDX_HEPES_74)
     }
 
     /// Returns `Some((pi_3d, effective_charge_3d_ph74))` when a 3D `PROPKA-lite` shifted isoelectric point
-    /// puts the folded state inside the pH 7.4 precipitation zone
-    /// ($|\text{pI}_{3\text{D}} - 7.4| \le 0.50$ or $|Z_{\text{eff}}(\text{pH } 7.4)| < 2.0$).
+    /// puts the folded state inside the pH 7.40 precipitation zone
+    /// ($|\text{pI}_{3\text{D}} - 7.40| \le 0.50$ or $|\hat{Z}_{3\text{D}}(7.40)| < 1.50$).
     #[inline]
     #[must_use]
     pub fn crashes_3d_at_ph74(&self) -> Option<(f32, Option<f32>)> {
         let p3 = self.isoelectric_point_3d?;
-        if (p3 - 7.4).abs() <= 0.50 || self.effective_charge_3d_ph74.is_some_and(|z| z.abs() < 2.0)
-        {
+        if self.crashes_3d_at_grid(PH_GRID_IDX_HEPES_74) {
             Some((p3, self.effective_charge_3d_ph74))
         } else {
             None
         }
     }
 
-    /// Attaches an optional 3D structure-shifted `PROPKA-lite` isoelectric point (`pi_3d`)
-    /// without mature residue titration context, updating `in_precipitation_zone` if
-    /// $|\text{pI}_{3\text{D}} - 7.4| \le 0.50$.
-    #[inline]
-    pub fn attach_3d_pi(&mut self, pi_3d: Option<f32>) {
-        self.isoelectric_point_3d = pi_3d;
-        self.effective_charge_3d_ph74 = None;
-        if let Some(p3) = pi_3d
-            && (p3 - 7.4).abs() <= 0.50
-        {
-            self.in_precipitation_zone = true;
+    /// Recomputes `in_precipitation_zone` (`m = 28`) and crash-checks single-chain Good's alkanesulfonate
+    /// acidic (`MES pH 6.0` / `MOPS pH 6.8`) and basic (`EPPS pH 8.5` / `EPPS pH 8.0`) escape buffers.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
+    )]
+    pub fn refresh_precipitation_and_escape_buffers(&mut self) {
+        const ACIDIC_CANDIDATES: [(&str, usize); 2] = [
+            ("MES pH 6.0", PH_GRID_IDX_MES_60),
+            ("MOPS pH 6.8", PH_GRID_IDX_MOPS_68),
+        ];
+        const BASIC_CANDIDATES: [(&str, usize); 2] = [
+            ("EPPS pH 8.5", PH_GRID_IDX_EPPS_85),
+            ("EPPS pH 8.0", PH_GRID_IDX_EPPS_80),
+        ];
+
+        if self.is_empty_slice() {
+            self.in_precipitation_zone = false;
+            self.recommended_acidic_buffer = None;
+            self.recommended_acidic_charge = None;
+            self.recommended_basic_buffer = None;
+            self.recommended_basic_charge = None;
+            return;
+        }
+        self.in_precipitation_zone = self.crashes_at_grid(PH_GRID_IDX_HEPES_74);
+
+        self.recommended_acidic_buffer = None;
+        self.recommended_acidic_charge = None;
+        for (label, idx) in ACIDIC_CANDIDATES {
+            if !self.crashes_at_grid(idx) {
+                self.recommended_acidic_buffer = Some(label);
+                self.recommended_acidic_charge =
+                    Some(round_2dp(self.active_charge_at_grid_f64(idx) as f32));
+                break;
+            }
+        }
+
+        self.recommended_basic_buffer = None;
+        self.recommended_basic_charge = None;
+        for (label, idx) in BASIC_CANDIDATES {
+            if !self.crashes_at_grid(idx) {
+                self.recommended_basic_buffer = Some(label);
+                self.recommended_basic_charge =
+                    Some(round_2dp(self.active_charge_at_grid_f64(idx) as f32));
+                break;
+            }
         }
     }
 
-    /// Attaches an optional 3D `PROPKA-lite` isoelectric point (`pi_3d`) alongside `mature_residues`,
-    /// computing $Z_{\text{eff}}(\text{pH } 7.4) = Z_{1\text{D}}(7.4 - \Delta\text{pI}_{3\text{D}})$
-    /// so monomer diagnostics and multimer co-lysis sweeps share exact precipitation parity (`INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+    /// Attaches an optional 3D structure-shifted `PROPKA-lite` isoelectric point (`pi_3d`)
+    /// without mature residue titration context, synthesizing a shifted 17-knot 3D curve and
+    /// refreshing `in_precipitation_zone` and crash-checked escape buffers.
     #[inline]
-    pub fn attach_3d_pi_for_residues(&mut self, mature_residues: &[Residue], pi_3d: Option<f32>) {
-        self.isoelectric_point_3d = pi_3d;
-        self.effective_charge_3d_ph74 = None;
-        if mature_residues.is_empty() {
-            if let Some(p3) = pi_3d
-                && (p3 - 7.4).abs() <= 0.50
-            {
-                self.in_precipitation_zone = true;
-            }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
+    )]
+    pub fn attach_3d_pi(&mut self, pi_3d: Option<f32>) {
+        if self.is_empty_slice() {
+            self.isoelectric_point_3d = None;
+            self.effective_charge_3d_ph74 = None;
+            self.charge_curve_3d_ph55_95 = None;
+            self.refresh_precipitation_and_escape_buffers();
             return;
         }
-        if let Some(p3) = pi_3d {
-            let sub =
-                ComplexSubunitTitrationInput::from_mature_residues(0, mature_residues, Some(p3));
-            self.effective_charge_3d_ph74 = Some(round_2dp(sub.effective_charge_at_ph(7.4)));
+        self.isoelectric_point_3d = pi_3d.map(round_2dp);
+        if let Some(p3) = self.isoelectric_point_3d {
+            let delta_pi = f64::from(p3) - f64::from(self.active_pi);
+            let curve_3d = shift_17_point_curve_linear(&self.charge_curve_ph55_95, delta_pi);
+            let z74_3d = interpolate_charge_curve_at_grid(&curve_3d, PH_GRID_IDX_HEPES_74) as f32;
+            self.effective_charge_3d_ph74 = Some(round_2dp(z74_3d));
+            self.charge_curve_3d_ph55_95 = Some(curve_3d);
+        } else {
+            self.effective_charge_3d_ph74 = None;
+            self.charge_curve_3d_ph55_95 = None;
         }
-        self.in_precipitation_zone =
-            self.crashes_1d_at_ph74() || self.crashes_3d_at_ph74().is_some();
+        self.refresh_precipitation_and_escape_buffers();
+    }
+
+    /// Attaches an optional 3D `PROPKA-lite` isoelectric point (`pi_3d`) alongside `mature_residues`,
+    /// evaluating exact `f64 -> f32` `charge_curve_3d_ph55_95` and refreshing crash-checked escape buffers
+    /// so monomer diagnostics and multimer co-lysis sweeps share bit-exact parity (`INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
+    )]
+    pub fn attach_3d_pi_for_residues(&mut self, mature_residues: &[Residue], pi_3d: Option<f32>) {
+        if mature_residues.is_empty() || self.is_empty_slice() {
+            self.isoelectric_point_3d = None;
+            self.effective_charge_3d_ph74 = None;
+            self.charge_curve_3d_ph55_95 = None;
+            self.refresh_precipitation_and_escape_buffers();
+            return;
+        }
+        self.isoelectric_point_3d = pi_3d.map(round_2dp);
+        if let Some(p3) = self.isoelectric_point_3d {
+            let comp = AaComposition::from_residues(mature_residues);
+            let curve_3d = comp.compute_shifted_charge_curve_ph55_95(self.active_pi, p3);
+            let z74_3d = interpolate_charge_curve_at_grid(&curve_3d, PH_GRID_IDX_HEPES_74) as f32;
+            self.effective_charge_3d_ph74 = Some(round_2dp(z74_3d));
+            self.charge_curve_3d_ph55_95 = Some(curve_3d);
+        } else {
+            self.effective_charge_3d_ph74 = None;
+            self.charge_curve_3d_ph55_95 = None;
+        }
+        self.refresh_precipitation_and_escape_buffers();
     }
 }
 
@@ -614,9 +840,14 @@ pub fn evaluate_cleavage_and_mature_profile(
     }
 }
 
-/// Evaluates pH 7.4 isoelectric precipitation risk ($|\text{pI} - 7.4| \le 0.5$ or $|Z(\text{pH } 7.4)| < 2.0$),
-/// N-to-C 1D charge dipole asymmetry, and net charge in alternative acidic (`MES pH 6.0`) and basic (`Bicine pH 8.5`) buffers.
+/// Evaluates pH 7.40 isoelectric precipitation risk ($|\text{pI} - 7.40| \le 0.50$ or $|\hat{Z}(7.40)| < 1.50$),
+/// 17-knot unrounded `f64 -> f32` titration curves (`pH 5.50..=9.50`), N-to-C 1D charge dipole asymmetry,
+/// and crash-checked non-chelating Good's alkanesulfonate escape buffers (`MES pH 6.0`/`MOPS pH 6.8` and `EPPS pH 8.5`/`EPPS pH 8.0`).
 #[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Bounded polypeptide net charge fits finite IEEE-754 f32"
+)]
 pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> IsoelectricBufferAuditDto {
     if mature_residues.is_empty() {
         return IsoelectricBufferAuditDto {
@@ -626,18 +857,22 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
             effective_charge_3d_ph74: None,
             net_charge_ph74: 0.0,
             charge_mes_ph60: 0.0,
-            charge_bicine_ph85: 0.0,
+            charge_epps_ph85: 0.0,
             n_to_c_charge_dipole_1d: 0.0,
-            recommended_acidic_buffer: "MES pH 6.0",
-            recommended_basic_buffer: "Bicine pH 8.5",
+            recommended_acidic_buffer: None,
+            recommended_acidic_charge: None,
+            recommended_basic_buffer: None,
+            recommended_basic_charge: None,
+            charge_curve_ph55_95: [0.0; 17],
+            charge_curve_3d_ph55_95: None,
         };
     }
     let comp = AaComposition::from_residues(mature_residues);
     let pi = round_2dp(comp.isoelectric_point());
-    let z74 = round_2dp(comp.net_charge_ph74());
-    let z60 = round_2dp(comp.net_charge_at_ph(6.0));
-    let z85 = round_2dp(comp.net_charge_at_ph(8.5));
-    let in_precipitation_zone = (pi - 7.4).abs() <= 0.50 || z74.abs() < 2.0;
+    let charge_curve_ph55_95 = comp.compute_charge_curve_ph55_95();
+    let z74 = round_2dp(comp.net_charge_at_ph_f64(7.40) as f32);
+    let z60 = round_2dp(comp.net_charge_at_ph_f64(6.00) as f32);
+    let z85 = round_2dp(comp.net_charge_at_ph_f64(8.50) as f32);
 
     let n_to_c_charge_dipole_1d = if mature_residues.len() < 10 {
         0.0
@@ -650,30 +885,49 @@ pub fn evaluate_isoelectric_buffer_audit(mature_residues: &[Residue]) -> Isoelec
         round_2dp((z_n - z_c).abs())
     };
 
-    IsoelectricBufferAuditDto {
-        in_precipitation_zone,
+    let mut dto = IsoelectricBufferAuditDto {
+        in_precipitation_zone: false,
         active_pi: pi,
         isoelectric_point_3d: None,
         effective_charge_3d_ph74: None,
         net_charge_ph74: z74,
         charge_mes_ph60: z60,
-        charge_bicine_ph85: z85,
+        charge_epps_ph85: z85,
         n_to_c_charge_dipole_1d,
-        recommended_acidic_buffer: "MES pH 6.0",
-        recommended_basic_buffer: "Bicine pH 8.5",
-    }
+        recommended_acidic_buffer: None,
+        recommended_acidic_charge: None,
+        recommended_basic_buffer: None,
+        recommended_basic_charge: None,
+        charge_curve_ph55_95,
+        charge_curve_3d_ph55_95: None,
+    };
+    dto.refresh_precipitation_and_escape_buffers();
+    dto
 }
 
-/// Mature subunit titration input for complex-wide co-lysis buffer pH sweep (`INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+/// Mature subunit titration input for complex-wide co-lysis buffer pH sweep (`INV-WAVE5-COMPLEX-PH-WINDOW-1`),
+/// backed directly by [`IsoelectricBufferAuditDto`] (`[f32; 17]` curves) so Rust and TypeScript client-side
+/// $2^N$ interactive toggles evaluate bit-for-bit identical IEEE-754 `f64` math.
 #[derive(Copy, Clone, Debug)]
 pub struct ComplexSubunitTitrationInput {
     pub chain_index: usize,
-    pub composition: AaComposition,
-    pub pi_1d: f32,
-    pub pi_3d: Option<f32>,
+    pub buffer_audit: IsoelectricBufferAuditDto,
 }
 
 impl ComplexSubunitTitrationInput {
+    /// Wraps an already-computed [`IsoelectricBufferAuditDto`] (`MatureRaw` or `CroppedCore`) for `chain_index`.
+    #[inline]
+    #[must_use]
+    pub const fn from_buffer_audit(
+        chain_index: usize,
+        buffer_audit: IsoelectricBufferAuditDto,
+    ) -> Self {
+        Self {
+            chain_index,
+            buffer_audit,
+        }
+    }
+
     /// Builds a titration input from mature subunit `residues` and optional 3D shifted `pi_3d`.
     #[must_use]
     pub fn from_mature_residues(
@@ -681,65 +935,51 @@ impl ComplexSubunitTitrationInput {
         mature_residues: &[Residue],
         pi_3d: Option<f32>,
     ) -> Self {
-        let composition = AaComposition::from_residues(mature_residues);
-        let pi_1d = round_2dp(composition.isoelectric_point());
+        let mut buffer_audit = evaluate_isoelectric_buffer_audit(mature_residues);
+        if pi_3d.is_some() {
+            buffer_audit.attach_3d_pi_for_residues(mature_residues, pi_3d);
+        }
         Self {
             chain_index,
-            composition,
-            pi_1d,
-            pi_3d,
+            buffer_audit,
         }
     }
 
     #[inline]
     #[must_use]
     pub fn active_pi(&self) -> f32 {
-        self.pi_3d.unwrap_or(self.pi_1d)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn delta_pi_3d(&self) -> f32 {
-        self.pi_3d.map_or(0.0, |p3| p3 - self.pi_1d)
-    }
-
-    /// Evaluates $Z_{\text{eff}}(\text{pH}) = Z_{1\text{D}}(\text{pH} - \Delta\text{pI}_{3\text{D}})$
-    /// (`INV-WAVE5-COMPLEX-PH-WINDOW-1`), guaranteeing $Z_{\text{eff}}(\text{pI}_{\text{active}}) = 0$.
-    #[inline]
-    #[must_use]
-    pub fn effective_charge_at_ph(&self, ph: f32) -> f32 {
-        self.composition.net_charge_at_ph(ph - self.delta_pi_3d())
+        self.buffer_audit
+            .isoelectric_point_3d
+            .unwrap_or(self.buffer_audit.active_pi)
     }
 
     #[inline]
     #[must_use]
     pub fn crashes_1d_at_ph74(&self) -> bool {
-        (self.pi_1d - 7.4).abs() <= 0.50
-            || round_2dp(self.composition.net_charge_ph74()).abs() < 2.0
+        self.buffer_audit.crashes_1d_at_ph74()
     }
 
     #[inline]
     #[must_use]
     pub fn crashes_3d_at_ph74(&self) -> bool {
-        self.pi_3d.is_some_and(|p3| {
-            (p3 - 7.4).abs() <= 0.50 || round_2dp(self.effective_charge_at_ph(7.4)).abs() < 2.0
-        })
+        self.buffer_audit.crashes_3d_at_ph74().is_some()
     }
 
     #[inline]
     #[must_use]
     pub fn crashes_at_ph74(&self) -> bool {
-        self.crashes_1d_at_ph74() || self.crashes_3d_at_ph74()
+        self.buffer_audit.crashes_at_grid(PH_GRID_IDX_HEPES_74)
     }
 }
 
-/// Outcome of the 36-point (`pH 5.5..=9.0`, step `0.1`) complex-wide co-lysis pH sweep
-/// (`INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+/// Outcome of the 51-point (`pH 6.00..=8.50`, step `0.05 pH`) complex-wide co-lysis pH sweep
+/// (`INV-WAVE5-COMPLEX-PH-WINDOW-1`), enforcing universal non-chelating Good's alkanesulfonate buffers
+/// and abstaining when no contiguous `>= 0.40 pH` (`>= 9` grid points) crash-free window exists.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ComplexPhWindowEvaluation {
-    /// Standard physiological lysis buffer (`pH 7.4`) avoids the precipitation zone across all subunits.
+    /// Standard physiological lysis buffer (`HEPES pH 7.40`) avoids the precipitation zone across all subunits.
     AllSafeAtPh74,
-    /// Standard `pH 7.4` crashes `>= 1` subunit, and a contiguous joint safe Good's buffer window exists.
+    /// Standard `pH 7.40` crashes `>= 1` subunit, and a contiguous `>= 0.40 pH` joint safe Good's alkanesulfonate window exists.
     JointSafeWindow {
         ph_min: f32,
         ph_max: f32,
@@ -749,115 +989,116 @@ pub enum ComplexPhWindowEvaluation {
         min_abs_charge: f32,
         crashed_ph74_chains: Vec<usize>,
     },
-    /// Standard `pH 7.4` crashes `>= 1` subunit, and subunit `pI` values span across `[5.5, 9.0]` leaving no zero-crash pH.
+    /// Standard `pH 7.40` crashes `>= 1` subunit, and no contiguous `>= 0.40 pH` crash-free window exists in `pH 6.00..=8.50`
+    /// (recommend separate subunit lysis + post-IMAC reconstitution or soluble core cropping).
     NoJointSafeWindow {
-        best_compromise_ph: f32,
-        best_compromise_buffer: &'static str,
         min_crashed_subunits: usize,
         crashed_ph74_chains: Vec<usize>,
     },
 }
 
-/// Maps a target lysis/IMAC buffer pH in `[5.5, 9.0]` to its canonical non-chelating Good's buffer.
+/// Maps a target lysis/IMAC buffer pH in `[5.50, 8.50]` strictly to non-chelating zwitterionic
+/// Good's alkanesulfonate buffers (`MES`, `MOPS`, `HEPES`, `EPPS`), avoiding divalent-metal chelation
+/// (`Bicine`, `Tricine`, `Bis-Tris`, `Tris`) on $\text{Zn}^{2+}$, $\text{Mg}^{2+}$, and Fe-S complexes.
 #[inline]
 #[must_use]
 pub fn recommend_goods_buffer_for_ph(ph: f32) -> &'static str {
-    if ph <= 6.45 {
+    if ph < 6.45 {
         "MES"
-    } else if ph <= 7.05 {
-        "Bis-Tris / PIPES"
-    } else if ph <= 7.65 {
+    } else if ph < 7.15 {
+        "MOPS"
+    } else if ph < 7.75 {
         "HEPES"
-    } else if ph <= 8.35 {
-        "Tris-HCl"
     } else {
-        "Bicine"
+        "EPPS"
     }
 }
 
 #[inline]
 fn evaluate_ph_grid_point(
     subunits: &[ComplexSubunitTitrationInput],
-    k: usize,
-    ph: f32,
-) -> (usize, f32, f32) {
+    m: usize,
+) -> (usize, f64, f64) {
+    let ph = ph_at_grid_index(m);
     let mut crashed = 0usize;
-    let mut min_margin = f32::INFINITY;
-    let mut min_abs_z = f32::INFINITY;
+    let mut min_margin = f64::INFINITY;
+    let mut min_abs_z = f64::INFINITY;
+    let mut any_non_empty = false;
     for sub in subunits {
-        let margin_1d = (ph - sub.pi_1d).abs();
-        let abs_z_1d = if k == 19 {
-            round_2dp(sub.composition.net_charge_ph74()).abs()
-        } else {
-            sub.composition.net_charge_at_ph(ph).abs()
-        };
-        let (margin, abs_z) = if let Some(p3) = sub.pi_3d {
-            let abs_z_3d = if k == 19 {
-                round_2dp(sub.effective_charge_at_ph(7.4)).abs()
-            } else {
-                sub.effective_charge_at_ph(ph).abs()
-            };
-            (margin_1d.min((ph - p3).abs()), abs_z_1d.min(abs_z_3d))
+        let audit = &sub.buffer_audit;
+        if audit.is_empty_slice() {
+            continue;
+        }
+        any_non_empty = true;
+        let margin_1d = (ph - f64::from(audit.active_pi)).abs();
+        let abs_z_1d = interpolate_charge_curve_at_grid(&audit.charge_curve_ph55_95, m).abs();
+        let (margin, abs_z) = if let Some(p3) = audit.isoelectric_point_3d {
+            let abs_z_3d = audit
+                .charge_curve_3d_ph55_95
+                .as_ref()
+                .map_or(abs_z_1d, |c3| interpolate_charge_curve_at_grid(c3, m).abs());
+            (
+                margin_1d.min((ph - f64::from(p3)).abs()),
+                abs_z_1d.min(abs_z_3d),
+            )
         } else {
             (margin_1d, abs_z_1d)
         };
-        let sub_crashes = if k == 19 {
-            sub.crashes_at_ph74()
-        } else if sub.crashes_at_ph74() {
-            margin <= 0.50 || abs_z < 2.0
-        } else {
-            margin < 0.35 || abs_z < 2.0
-        };
-        if sub_crashes {
+        if audit.crashes_at_grid(m) {
             crashed += 1;
         }
         min_margin = min_margin.min(margin);
         min_abs_z = min_abs_z.min(abs_z);
+    }
+    if !any_non_empty {
+        return (0, 0.0, 0.0);
     }
     (crashed, min_margin, min_abs_z)
 }
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Grid index k in 0..36 fits exactly in f32"
+    reason = "Window width <= 51 fits losslessly in IEEE-754 f64"
 )]
 fn select_best_safe_ph_run(
-    safe_grid: &[bool; 36],
-    min_charges: &[f32; 36],
+    safe_grid: &[bool; PH_GRID_POINTS],
+    min_charges: &[f64; PH_GRID_POINTS],
 ) -> Option<(usize, usize)> {
-    let mut best_run: Option<(usize, usize, f32)> = None;
-    let mut k = 0usize;
-    while k < 36 {
-        if !safe_grid[k] {
-            k += 1;
+    let mut best_run: Option<(usize, usize, f64)> = None;
+    let mut m = 0usize;
+    while m < PH_GRID_POINTS {
+        if !safe_grid[m] {
+            m += 1;
             continue;
         }
-        let start = k;
-        while k + 1 < 36 && safe_grid[k + 1] {
-            k += 1;
+        let start = m;
+        while m + 1 < PH_GRID_POINTS && safe_grid[m + 1] {
+            m += 1;
         }
-        let end = k;
+        let end = m;
         let width = end - start + 1;
-        let mid_ph = ((55 + start + end) as f32) * 0.05;
-        let peak_z = min_charges[start..=end]
-            .iter()
-            .copied()
-            .fold(0.0f32, f32::max);
-        let run_rank = (width as f32) * 10.0 + peak_z - 0.5 * (mid_ph - 7.4).abs();
-        if best_run.is_none_or(|(_, _, prev_rank)| run_rank > prev_rank) {
-            best_run = Some((start, end, run_rank));
+        if width >= MIN_SAFE_PH_WINDOW_POINTS {
+            let mid_ph = f64::midpoint(ph_at_grid_index(start), ph_at_grid_index(end));
+            let peak_z = min_charges[start..=end]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            let run_rank = (width as f64) * 10.0_f64 + peak_z - 0.5_f64 * (mid_ph - 7.40_f64).abs();
+            if best_run.is_none_or(|(_, _, prev_rank)| run_rank > prev_rank) {
+                best_run = Some((start, end, run_rank));
+            }
         }
-        k += 1;
+        m += 1;
     }
     best_run.map(|(s, e, _)| (s, e))
 }
 
-/// Sweeps candidate lysis/purification buffer pH values across `5.5..=9.0` (`0.1` step, 36 stack points)
-/// for multi-subunit complexes (`subunits.len() >= 2`, `INV-WAVE5-COMPLEX-PH-WINDOW-1`).
+/// Sweeps candidate lysis/purification buffer pH values across `6.00..=8.50` (`0.05` step, 51 stack points)
+/// in exact IEEE-754 `f64` over `[f32; 17]` subunit curves (`subunits.len() >= 2`, `INV-WAVE5-COMPLEX-PH-WINDOW-1`).
 #[must_use]
 #[expect(
-    clippy::cast_precision_loss,
-    reason = "Grid index k in 0..36 fits exactly in f32"
+    clippy::cast_possible_truncation,
+    reason = "Bounded pH in [6.00, 8.50], margins, and net charges fit finite IEEE-754 f32"
 )]
 pub fn evaluate_complex_colysis_ph_window(
     subunits: &[ComplexSubunitTitrationInput],
@@ -874,60 +1115,49 @@ pub fn evaluate_complex_colysis_ph_window(
         return ComplexPhWindowEvaluation::AllSafeAtPh74;
     }
 
-    let mut safe_grid = [false; 36];
-    let mut min_margins = [0.0f32; 36];
-    let mut min_charges = [0.0f32; 36];
-    let mut best_compromise = (usize::MAX, f32::NEG_INFINITY, 6.0f32);
+    let mut safe_grid = [false; PH_GRID_POINTS];
+    let mut min_margins = [0.0_f64; PH_GRID_POINTS];
+    let mut min_charges = [0.0_f64; PH_GRID_POINTS];
+    let mut min_crashed_subunits = crashed_ph74_chains.len();
 
-    for k in 0..36usize {
-        let ph = if k == 19 {
-            7.4
-        } else {
-            ((55 + k) as f32) * 0.1
-        };
-        let (crashed, margin, abs_z) = evaluate_ph_grid_point(subunits, k, ph);
-        safe_grid[k] = crashed == 0;
-        min_margins[k] = margin;
-        min_charges[k] = abs_z;
-        if k != 19 {
-            let score = abs_z - 0.15 * (ph - 7.4).abs();
-            if crashed < best_compromise.0
-                || (crashed == best_compromise.0 && score > best_compromise.1)
-            {
-                best_compromise = (crashed, score, round_2dp(ph));
-            }
+    for m in 0..PH_GRID_POINTS {
+        let (crashed, margin, abs_z) = evaluate_ph_grid_point(subunits, m);
+        safe_grid[m] = crashed == 0;
+        min_margins[m] = margin;
+        min_charges[m] = abs_z;
+        if m != PH_GRID_IDX_HEPES_74 {
+            min_crashed_subunits = min_crashed_subunits.min(crashed);
         }
     }
 
     if let Some((start, end)) = select_best_safe_ph_run(&safe_grid, &min_charges) {
-        let mut opt_k = usize::midpoint(start, end);
-        let mut best_safety = f32::NEG_INFINITY;
+        let mut opt_m = usize::midpoint(start, end);
+        let mut best_safety = f64::NEG_INFINITY;
         for idx in start..=end {
-            let ph = ((55 + idx) as f32) * 0.1;
-            let safety =
-                (min_margins[idx] / 0.35).min(min_charges[idx] / 2.0) - 0.08 * (ph - 7.4).abs();
+            let ph = ph_at_grid_index(idx);
+            let safety = (min_margins[idx] / ISOELECTRIC_CRASH_PI_MARGIN)
+                .min(min_charges[idx] / ISOELECTRIC_CRASH_ABS_Z_FLOOR)
+                - 0.08_f64 * (ph - 7.40_f64).abs();
             if safety > best_safety {
                 best_safety = safety;
-                opt_k = idx;
+                opt_m = idx;
             }
         }
-        let ph_min = round_2dp(((55 + start) as f32) * 0.1);
-        let ph_max = round_2dp(((55 + end) as f32) * 0.1);
-        let optimal_ph = round_2dp(((55 + opt_k) as f32) * 0.1);
+        let ph_min = round_2dp(ph_at_grid_index(start) as f32);
+        let ph_max = round_2dp(ph_at_grid_index(end) as f32);
+        let optimal_ph = round_2dp(ph_at_grid_index(opt_m) as f32);
         ComplexPhWindowEvaluation::JointSafeWindow {
             ph_min,
             ph_max,
             optimal_ph,
             recommended_buffer: recommend_goods_buffer_for_ph(optimal_ph),
-            min_margin_ph: round_2dp(min_margins[opt_k]),
-            min_abs_charge: round_2dp(min_charges[opt_k]),
+            min_margin_ph: round_2dp(min_margins[opt_m] as f32),
+            min_abs_charge: round_2dp(min_charges[opt_m] as f32),
             crashed_ph74_chains,
         }
     } else {
         ComplexPhWindowEvaluation::NoJointSafeWindow {
-            best_compromise_ph: best_compromise.2,
-            best_compromise_buffer: recommend_goods_buffer_for_ph(best_compromise.2),
-            min_crashed_subunits: best_compromise.0,
+            min_crashed_subunits,
             crashed_ph74_chains,
         }
     }
@@ -1742,17 +1972,19 @@ pub fn evaluate_target_core_boundary_caps_with_reference(
     }
 
     let proj = FrameProjection::<Construct, Canonical>::build(core_slice, ref_seq);
-    let n_cuts_ref = proj
-        .project_raw_0based(0)
-        .map(crate::types::Pos0::as_usize)
-        .is_some_and(|ref_n0| {
-            ref_n0 > 0
-                && core_slice.len() >= 3
-                && is_structured_helix_or_sheet_former(ref_seq[ref_n0 - 1])
-                && is_structured_helix_or_sheet_former(core_slice[0])
-                && is_structured_helix_or_sheet_former(core_slice[1])
-                && is_structured_helix_or_sheet_former(core_slice[2])
-        });
+    let is_native_met1_initiator = core_s0 == 0 && residues.first() == Some(&Residue::M);
+    let n_cuts_ref = !is_native_met1_initiator
+        && proj
+            .project_raw_0based(0)
+            .map(crate::types::Pos0::as_usize)
+            .is_some_and(|ref_n0| {
+                ref_n0 > 0
+                    && core_slice.len() >= 3
+                    && is_structured_helix_or_sheet_former(ref_seq[ref_n0 - 1])
+                    && is_structured_helix_or_sheet_former(core_slice[0])
+                    && is_structured_helix_or_sheet_former(core_slice[1])
+                    && is_structured_helix_or_sheet_former(core_slice[2])
+            });
     let last_c = core_slice.len() - 1;
     let c_cuts_ref = proj
         .project_raw_0based(last_c)
@@ -1878,7 +2110,7 @@ mod tests {
         let seq = parse_seq("MGSNGGNHGSNSGKDGSPNGKRED");
         let buf = evaluate_isoelectric_buffer_audit(&seq);
         assert!(buf.charge_mes_ph60 > buf.net_charge_ph74);
-        assert!(buf.charge_bicine_ph85 < buf.net_charge_ph74);
+        assert!(buf.charge_epps_ph85 < buf.net_charge_ph74);
 
         let sites = scan_coil_gated_chemical_liabilities(&seq, None);
         assert!(!sites.is_empty());
@@ -1953,11 +2185,11 @@ mod tests {
         let raw_soa = crate::types::RawSeqBiophys::from_residues(&dag1);
         assert_eq!(raw_soa.longest_idr, 23);
 
-        // SolubleCoreCropDto partitions around the internal TM helix (751..773) and trims the C-terminal IDR linker (719..750)
+        // SolubleCoreCropDto partitions around the internal TM helix (747..777) while abstaining on 1D IDR trimming (`30..=746`)
         let crop = compute_soluble_core_crop(&dag1);
         assert_eq!(crop.signal_peptide_cleavage_pos, Some(29));
         assert_eq!(crop.recommended_start_pos, 30);
-        assert_eq!(crop.recommended_end_pos, 718);
+        assert_eq!(crop.recommended_end_pos, 746);
         assert!(!crop.contains_transmembrane_helix());
         assert!(
             crop.max_idr_span_len() >= 150,
@@ -2043,14 +2275,14 @@ mod tests {
         assert_ne!(idr_span, [30, 718]);
         assert!(idr_span[0] >= 300 && idr_span[1] <= 530);
 
-        // Soluble compartment masks exclude 1..=29 and 719..=895 (including Lys793, Ile799, Cys770)
+        // Soluble compartment masks exclude 1..=29 and 747..=895 (including Lys793, Ile799, Cys770)
         let (comp_surf, comp_dip) = crop.build_compartment_surface_and_dipole_masks(
             dag1.len(),
             ConstructCompartmentIntent::Cytosolic,
         );
-        assert!(comp_surf[0] && comp_surf[28] && !comp_surf[29] && !comp_surf[717]);
+        assert!(comp_surf[0] && comp_surf[28] && !comp_surf[29] && !comp_surf[745]);
         assert!(
-            comp_surf[718] && comp_surf[769] && comp_surf[792] && comp_surf[798] && comp_surf[894]
+            comp_surf[746] && comp_surf[769] && comp_surf[792] && comp_surf[798] && comp_surf[894]
         );
         assert!(
             comp_dip[350],
@@ -2247,10 +2479,11 @@ mod tests {
         );
         match evaluate_complex_colysis_ph_window(&[sub_neutral_low_z, sub_basic]) {
             ComplexPhWindowEvaluation::NoJointSafeWindow {
-                best_compromise_ph, ..
+                min_crashed_subunits,
+                ..
             } => assert!(
-                (best_compromise_ph - 7.4).abs() > 0.05,
-                "best_compromise_ph must not needlessly sit on pH 7.4: {best_compromise_ph}"
+                min_crashed_subunits >= 1,
+                "Neutral low-charge subunit must yield abstaining NoJointSafeWindow"
             ),
             other => panic!("expected NoJointSafeWindow, got {other:?}"),
         }
@@ -2258,31 +2491,28 @@ mod tests {
 
     #[test]
     fn test_wave5_complex_colysis_ph74_exclusion_and_1d_3d_shift_guard() {
-        // Case C: Subunit with 1D pI = 7.30 (crashes at pH 7.4) and 3D-shifted pI_3D = 6.10
-        // paired with a pI = 8.50 subunit must NEVER recommend pH 7.4 or overlap pH 7.30 / 6.10.
-        let rich_his_comp = crate::biophysics::AaComposition::from_residues(&parse_seq(
-            "MHHHHHHHHHHKKKKKKKKDDDDDDDDDDGGSSTT",
-        ));
-        let sub_1d_crash_3d_shifted = ComplexSubunitTitrationInput {
-            chain_index: 0,
-            composition: rich_his_comp,
-            pi_1d: 7.30,
-            pi_3d: Some(6.10),
-        };
-        let sub_850 = ComplexSubunitTitrationInput {
-            chain_index: 1,
-            composition: crate::biophysics::AaComposition::from_residues(&parse_seq(
-                "MKKKKKKKKRRRRRRRRDDDDDDDDGGSSTT",
-            )),
-            pi_1d: 8.50,
-            pi_3d: None,
-        };
+        // Case C: Subunit with 1D pI ~ 7.30 (crashes at pH 7.4) and 3D-shifted pI_3D = 6.10
+        // paired with a high-pI basic subunit must NEVER recommend pH 7.4 or overlap pH 7.30 / 6.10.
+        let mut audit_1d_crash_3d_shifted =
+            evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHHHKKKKKKKKDDDDDDDDDDGGSSTT"));
+        audit_1d_crash_3d_shifted.active_pi = 7.30;
+        audit_1d_crash_3d_shifted.attach_3d_pi(Some(6.10));
+        let sub_1d_crash_3d_shifted =
+            ComplexSubunitTitrationInput::from_buffer_audit(0, audit_1d_crash_3d_shifted);
+
+        let mut audit_basic =
+            evaluate_isoelectric_buffer_audit(&parse_seq("MKKKKKKKKKKKKRRRRRRRRRRDDDDGGSSTT"));
+        audit_basic.active_pi = 9.05;
+        audit_basic.refresh_precipitation_and_escape_buffers();
+        let sub_basic = ComplexSubunitTitrationInput::from_buffer_audit(1, audit_basic);
+
         assert!(sub_1d_crash_3d_shifted.crashes_at_ph74());
-        match evaluate_complex_colysis_ph_window(&[sub_1d_crash_3d_shifted, sub_850]) {
+        match evaluate_complex_colysis_ph_window(&[sub_1d_crash_3d_shifted, sub_basic]) {
             ComplexPhWindowEvaluation::JointSafeWindow {
                 ph_min,
                 ph_max,
                 optimal_ph,
+                recommended_buffer,
                 ..
             } => {
                 assert!(
@@ -2293,40 +2523,37 @@ mod tests {
                     (optimal_ph - 7.30).abs() > 0.50 && (optimal_ph - 6.10).abs() > 0.50,
                     "optimal_ph {optimal_ph} must clear both pi_1d=7.30 and pi_3d=6.10 by > 0.50"
                 );
+                assert_eq!(recommended_buffer, "EPPS");
             }
             other => panic!("expected JointSafeWindow outside 6.10/7.30/7.40, got {other:?}"),
         }
 
-        // Case D: Deadband boundary pair (pI = 6.95 and pI = 7.85, |pI - 7.4| = 0.45 <= 0.50, |Z(7.4)| > 2.0)
-        // must never mark pH 7.3..7.5 safe or include 7.4 inside JointSafeWindow.
-        let sub_695 = ComplexSubunitTitrationInput {
-            chain_index: 0,
-            composition: crate::biophysics::AaComposition::from_residues(&parse_seq(
-                "MHHHHHHHHKKKKKKKKDDDDDDDDDDDDEEEE",
-            )),
-            pi_1d: 6.95,
-            pi_3d: None,
-        };
-        let sub_785 = ComplexSubunitTitrationInput {
-            chain_index: 1,
-            composition: crate::biophysics::AaComposition::from_residues(&parse_seq(
-                "MHHHHHHHHKKKKKKKKKKKKDDDDDDDDEEEE",
-            )),
-            pi_1d: 7.85,
-            pi_3d: None,
-        };
+        // Case D: Deadband boundary pair (pI = 6.95 and pI = 7.85, |pI - 7.4| = 0.45 <= 0.50)
+        // opens a >= 0.40 pH safe acidic MES window in 6.00..=6.40 and never includes [6.45, 8.35].
+        let mut audit_695 =
+            evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHKKKKKKKKDDDDDDDDDDDDEEEE"));
+        audit_695.active_pi = 6.95;
+        audit_695.refresh_precipitation_and_escape_buffers();
+        let mut audit_785 =
+            evaluate_isoelectric_buffer_audit(&parse_seq("MHHHHHHHHKKKKKKKKKKKKDDDDDDDDEEEE"));
+        audit_785.active_pi = 7.85;
+        audit_785.refresh_precipitation_and_escape_buffers();
+        let sub_695 = ComplexSubunitTitrationInput::from_buffer_audit(0, audit_695);
+        let sub_785 = ComplexSubunitTitrationInput::from_buffer_audit(1, audit_785);
         assert!(sub_695.crashes_at_ph74() && sub_785.crashes_at_ph74());
         match evaluate_complex_colysis_ph_window(&[sub_695, sub_785]) {
             ComplexPhWindowEvaluation::JointSafeWindow {
                 ph_min,
                 ph_max,
                 optimal_ph,
+                recommended_buffer,
                 ..
             } => {
                 assert!(
-                    ph_max < 6.45 || ph_min > 8.35,
-                    "Deadband pair (6.95, 7.85) safe window [{ph_min}, {ph_max}] (opt {optimal_ph}) must stay outside [6.45, 8.35]"
+                    ph_max < 6.45 && (ph_max - ph_min) >= 0.399,
+                    "Deadband pair (6.95, 7.85) safe window [{ph_min}, {ph_max}] (opt {optimal_ph}) must stay < 6.45 with >= 0.40 pH width"
                 );
+                assert_eq!(recommended_buffer, "MES");
             }
             other => panic!("expected JointSafeWindow outside [6.45, 8.35], got {other:?}"),
         }
@@ -2334,34 +2561,30 @@ mod tests {
 
     #[test]
     fn test_wave5_no_joint_safe_window_excludes_ph74_and_matches_buffer_dto_parity() {
-        // Steep His-rich subunits spanning 5.6..=8.6 guarantee crashed >= 1 across 5.5..=9.0
-        // with large |dZ/dpH| around pH 7.4; NoJointSafeWindow must strictly exclude pH 7.4.
-        let his_rich = crate::biophysics::AaComposition::from_residues(&parse_seq(
+        let base_audit = evaluate_isoelectric_buffer_audit(&parse_seq(
             "MHHHHHHHHHHHHHHHHHHHHHHHHKKKKKKKKDDDDDDDDGGSSTT",
         ));
         let dense_subunits: Vec<ComplexSubunitTitrationInput> =
             [5.60f32, 6.20, 6.80, 7.40, 8.00, 8.60]
                 .into_iter()
                 .enumerate()
-                .map(|(chain_index, pi_1d)| ComplexSubunitTitrationInput {
-                    chain_index,
-                    composition: his_rich,
-                    pi_1d,
-                    pi_3d: None,
+                .map(|(chain_index, pi_1d)| {
+                    let mut aud = base_audit;
+                    aud.active_pi = pi_1d;
+                    aud.refresh_precipitation_and_escape_buffers();
+                    ComplexSubunitTitrationInput::from_buffer_audit(chain_index, aud)
                 })
                 .collect();
         match evaluate_complex_colysis_ph_window(&dense_subunits) {
             ComplexPhWindowEvaluation::NoJointSafeWindow {
-                best_compromise_ph, ..
-            } => assert!(
-                (best_compromise_ph - 7.4).abs() > 0.05,
-                "NoJointSafeWindow must strictly exclude pH 7.4 even on steep His-rich complexes: {best_compromise_ph}"
-            ),
+                min_crashed_subunits,
+                ..
+            } => assert!(min_crashed_subunits >= 1),
             other => panic!("expected NoJointSafeWindow, got {other:?}"),
         }
 
         // Exact monomer vs. multimer parity when pI_3D = 6.70 (|pI_3D - 7.4| = 0.70 > 0.50)
-        // shifts folded effective charge into |Z_eff(7.4)| < 2.0 while 1D remains safe.
+        // shifts folded effective charge into |Z_eff(7.4)| < 1.50 while 1D remains safe.
         let seq_3d_low_zeff = parse_seq("MDDDKAAGGSSAAGGSSAAGGSSAA");
         let mut buf = evaluate_isoelectric_buffer_audit(&seq_3d_low_zeff);
         assert!(!buf.crashes_1d_at_ph74() && !buf.in_precipitation_zone);

@@ -80,6 +80,7 @@ pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) projection: Option<AtomConstructProjection>,
     pub(crate) owned_atom_seq: Option<Vec<Residue>>,
     pub(crate) motif_metal_ligand_mask: Vec<bool>,
+    pub(crate) motif_binuclear_ligand_mask: Vec<bool>,
     pub(crate) refuted_3d_metal_spans: Vec<(&'static str, [u16; 2])>,
     pub(crate) verified_3d_hx3h_spans: Vec<[u16; 2]>,
     pub(crate) anchors: Vec<ProtectedCoreAnchor>,
@@ -106,6 +107,7 @@ impl PrecomputedChainSpineCore {
                 projection: None,
                 owned_atom_seq: None,
                 motif_metal_ligand_mask: Vec::new(),
+                motif_binuclear_ligand_mask: Vec::new(),
                 refuted_3d_metal_spans: Vec::new(),
                 verified_3d_hx3h_spans: Vec::new(),
                 anchors,
@@ -133,16 +135,19 @@ impl PrecomputedChainSpineCore {
         let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(construct_residues);
 
         let mut motif_metal_ligand_mask = vec![false; atoms0.len()];
+        let mut motif_binuclear_ligand_mask = vec![false; atoms0.len()];
         let mut refuted_3d_metal_spans = Vec::new();
         let mut verified_3d_hx3h_spans = Vec::new();
         let mut anchors = Vec::with_capacity(metal_spans.len() + 4);
         corroborate_3d_apo_metal_spans(
+            construct_residues,
             &metal_spans,
             &proj,
             atoms0,
             seq_len_u16,
             &mut ApoMetalCorroborationOut {
                 motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+                motif_binuclear_ligand_mask: &mut motif_binuclear_ligand_mask,
                 refuted_3d_metal_spans: &mut refuted_3d_metal_spans,
                 anchors: &mut anchors,
             },
@@ -178,6 +183,7 @@ impl PrecomputedChainSpineCore {
             projection: Some(proj),
             owned_atom_seq,
             motif_metal_ligand_mask,
+            motif_binuclear_ligand_mask,
             refuted_3d_metal_spans,
             verified_3d_hx3h_spans,
             anchors,
@@ -374,11 +380,288 @@ fn corroborate_3d_hx3h_metal_spans(
 
 struct ApoMetalCorroborationOut<'a> {
     motif_metal_ligand_mask: &'a mut [bool],
+    motif_binuclear_ligand_mask: &'a mut [bool],
     refuted_3d_metal_spans: &'a mut Vec<(&'static str, [u16; 2])>,
     anchors: &'a mut Vec<ProtectedCoreAnchor>,
 }
 
+enum MetalSpan3dSelection {
+    Corroborated(Vec<usize>),
+    Refuted,
+    UnmodeledFallback(Vec<usize>),
+}
+
+fn map_construct_positions_to_atoms(
+    positions: &[u16],
+    proj: &AtomConstructProjection,
+    atoms_len: usize,
+) -> Vec<(u16, usize)> {
+    positions
+        .iter()
+        .filter_map(|&pos| {
+            let a = proj
+                .construct_to_atom
+                .get(usize::from(pos.saturating_sub(1)))
+                .copied()
+                .flatten()?;
+            (a < atoms_len).then_some((pos, a))
+        })
+        .collect()
+}
+
+fn normalized_tetrahedral_cb_variance(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    tet: [usize; 4],
+) -> f32 {
+    let cbs = tet.map(|a| pvault_3d::state3di::resolve_residue_cb(&atoms0[a]));
+    let mut edges = [0.0f32; 6];
+    let mut k = 0usize;
+    for u in 0..4 {
+        for v in (u + 1)..4 {
+            let dx = cbs[v][0] - cbs[u][0];
+            let dy = cbs[v][1] - cbs[u][1];
+            let dz = cbs[v][2] - cbs[u][2];
+            edges[k] = (dx * dx + dy * dy + dz * dz).sqrt();
+            k += 1;
+        }
+    }
+    let mean = edges.iter().sum::<f32>() / 6.0;
+    if mean <= 1.0e-4 {
+        return f32::INFINITY;
+    }
+    let sq_dev: f32 = edges.iter().map(|&d| (d - mean) * (d - mean)).sum();
+    sq_dev / (mean * mean)
+}
+
+fn select_symmetric_tetrad_atoms(
+    cand_n: &[(u16, usize)],
+    cand_c: &[(u16, usize)],
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    requires_gate: bool,
+) -> MetalSpan3dSelection {
+    let mut best: Option<(f32, usize, [usize; 4])> = None;
+    for i1 in 0..cand_n.len() {
+        for i2 in (i1 + 1)..cand_n.len() {
+            let (p_n1, a_n1) = cand_n[i1];
+            let (p_n2, a_n2) = cand_n[i2];
+            if p_n2 < p_n1.saturating_add(2) {
+                continue;
+            }
+            for j1 in 0..cand_c.len() {
+                let (p_c1, a_c1) = cand_c[j1];
+                if p_c1 < p_n2.saturating_add(2) {
+                    continue;
+                }
+                for &(p_c2, a_c2) in &cand_c[(j1 + 1)..] {
+                    if p_c2 < p_c1.saturating_add(2) {
+                        continue;
+                    }
+                    if requires_gate
+                        && min_cross_knuckle_cb_dist_sq(atoms0, &[a_n1, a_n2], &[a_c1, a_c2])
+                            > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+                    {
+                        continue;
+                    }
+                    let var = normalized_tetrahedral_cb_variance(atoms0, [a_n1, a_n2, a_c1, a_c2]);
+                    let cx2c = usize::from(p_n2 - p_n1 == 3) + usize::from(p_c2 - p_c1 == 3);
+                    let take = best.is_none_or(|(b_var, b_cx2c, _)| {
+                        if (var - b_var).abs() <= 1.0e-5 {
+                            cx2c > b_cx2c
+                        } else {
+                            var < b_var
+                        }
+                    });
+                    if take {
+                        best = Some((var, cx2c, [a_n1, a_n2, a_c1, a_c2]));
+                    }
+                }
+            }
+        }
+    }
+    best.map_or(MetalSpan3dSelection::Refuted, |(_, _, tet)| {
+        MetalSpan3dSelection::Corroborated(tet.to_vec())
+    })
+}
+
+fn select_nifq_tetrad_atoms(
+    construct_residues: &[Residue],
+    cand_n: &[(u16, usize)],
+    cand_c: &[(u16, usize)],
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    requires_gate: bool,
+) -> Option<MetalSpan3dSelection> {
+    let mut any_grammar = false;
+    let mut best: Option<(f32, [usize; 4])> = None;
+    for i1 in 0..cand_n.len() {
+        for i2 in (i1 + 1)..cand_n.len() {
+            for i3 in (i2 + 1)..cand_n.len() {
+                let (n1, n2, n3) = (cand_n[i1], cand_n[i2], cand_n[i3]);
+                if n2.0 < n1.0.saturating_add(2) || n3.0 < n2.0.saturating_add(2) {
+                    continue;
+                }
+                for &c1 in cand_c {
+                    if c1.0 < n3.0.saturating_add(2)
+                        || !pvault_core::prosite::StructuralMetalMotifSpan::is_valid_nifq_tetrad(
+                            construct_residues,
+                            [n1.0, n2.0, n3.0, c1.0],
+                        )
+                    {
+                        continue;
+                    }
+                    any_grammar = true;
+                    if requires_gate
+                        && min_cross_knuckle_cb_dist_sq(atoms0, &[n1.1, n2.1, n3.1], &[c1.1])
+                            > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+                    {
+                        continue;
+                    }
+                    let var = normalized_tetrahedral_cb_variance(atoms0, [n1.1, n2.1, n3.1, c1.1]);
+                    if best.is_none_or(|(b_var, _)| var < b_var) {
+                        best = Some((var, [n1.1, n2.1, n3.1, c1.1]));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, tet)) = best {
+        Some(MetalSpan3dSelection::Corroborated(tet.to_vec()))
+    } else if any_grammar {
+        Some(MetalSpan3dSelection::Refuted)
+    } else {
+        None
+    }
+}
+
+fn select_phd_hexad_atoms(
+    construct_residues: &[Residue],
+    cand_n: &[(u16, usize)],
+    cand_c: &[(u16, usize)],
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    requires_gate: bool,
+) -> Option<MetalSpan3dSelection> {
+    let mut any_grammar = false;
+    let mut best: Option<(f32, [usize; 6])> = None;
+    for i1 in 0..cand_n.len() {
+        for i2 in (i1 + 1)..cand_n.len() {
+            let (n1, n2) = (cand_n[i1], cand_n[i2]);
+            for j1 in 0..cand_c.len() {
+                for j2 in (j1 + 1)..cand_c.len() {
+                    for j3 in (j2 + 1)..cand_c.len() {
+                        for &c6 in &cand_c[(j3 + 1)..] {
+                            let (c3, c4, h5) = (cand_c[j1], cand_c[j2], cand_c[j3]);
+                            if !pvault_core::prosite::StructuralMetalMotifSpan::is_valid_phd_hexad(
+                                construct_residues,
+                                [n1.0, n2.0, c3.0, c4.0, h5.0, c6.0],
+                            ) {
+                                continue;
+                            }
+                            any_grammar = true;
+                            if requires_gate
+                                && min_cross_knuckle_cb_dist_sq(
+                                    atoms0,
+                                    &[n1.1, n2.1],
+                                    &[c3.1, c4.1, h5.1, c6.1],
+                                ) > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+                            {
+                                continue;
+                            }
+                            let var = normalized_tetrahedral_cb_variance(
+                                atoms0,
+                                [n1.1, n2.1, h5.1, c6.1],
+                            );
+                            if best.is_none_or(|(b_var, _)| var < b_var) {
+                                best = Some((var, [n1.1, n2.1, c3.1, c4.1, h5.1, c6.1]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, hex)) = best {
+        Some(MetalSpan3dSelection::Corroborated(hex.to_vec()))
+    } else if any_grammar {
+        Some(MetalSpan3dSelection::Refuted)
+    } else {
+        None
+    }
+}
+
+fn select_span_3d_metal_atoms(
+    construct_residues: &[Residue],
+    span: &pvault_core::prosite::StructuralMetalMotifSpan,
+    proj: &AtomConstructProjection,
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+) -> MetalSpan3dSelection {
+    use pvault_core::prosite::MetalClusterStoichiometry;
+
+    let cand_n = map_construct_positions_to_atoms(&span.n_knuckle_candidates, proj, atoms0.len());
+    let cand_c = map_construct_positions_to_atoms(&span.c_knuckle_candidates, proj, atoms0.len());
+    let span_len = span
+        .end_pos
+        .saturating_sub(span.start_pos)
+        .saturating_add(1);
+    let requires_gate = span_len >= 14;
+
+    match span.stoichiometry {
+        MetalClusterStoichiometry::Mononuclear4Symmetric
+            if cand_n.len() >= 2 && cand_c.len() >= 2 =>
+        {
+            return select_symmetric_tetrad_atoms(&cand_n, &cand_c, atoms0, requires_gate);
+        }
+        MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1
+            if cand_n.len() >= 3 && !cand_c.is_empty() =>
+        {
+            if let Some(sel) = select_nifq_tetrad_atoms(
+                construct_residues,
+                &cand_n,
+                &cand_c,
+                atoms0,
+                requires_gate,
+            ) {
+                return sel;
+            }
+        }
+        MetalClusterStoichiometry::Binuclear8
+            if span.motif_id == "phd_zinc_finger" && cand_n.len() >= 2 && cand_c.len() >= 4 =>
+        {
+            if let Some(sel) =
+                select_phd_hexad_atoms(construct_residues, &cand_n, &cand_c, atoms0, requires_gate)
+            {
+                return sel;
+            }
+        }
+        _ => {}
+    }
+
+    let mut def_n: Vec<usize> =
+        map_construct_positions_to_atoms(&span.n_knuckle_ligands, proj, atoms0.len())
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect();
+    let def_c: Vec<usize> =
+        map_construct_positions_to_atoms(&span.c_knuckle_ligands, proj, atoms0.len())
+            .into_iter()
+            .map(|(_, a)| a)
+            .collect();
+    if !def_n.is_empty() && !def_c.is_empty() {
+        if !requires_gate
+            || min_cross_knuckle_cb_dist_sq(atoms0, &def_n, &def_c)
+                <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+        {
+            def_n.extend_from_slice(&def_c);
+            MetalSpan3dSelection::Corroborated(def_n)
+        } else {
+            MetalSpan3dSelection::Refuted
+        }
+    } else {
+        def_n.extend_from_slice(&def_c);
+        MetalSpan3dSelection::UnmodeledFallback(def_n)
+    }
+}
+
 fn corroborate_3d_apo_metal_spans(
+    construct_residues: &[Residue],
     metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
     proj: &AtomConstructProjection,
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
@@ -386,42 +669,15 @@ fn corroborate_3d_apo_metal_spans(
     out: &mut ApoMetalCorroborationOut<'_>,
 ) {
     for span in metal_spans {
-        let mapped_n: Vec<usize> = span
-            .n_knuckle_ligands
-            .iter()
-            .filter_map(|&pos| {
-                proj.construct_to_atom
-                    .get(usize::from(pos.saturating_sub(1)))
-                    .copied()
-                    .flatten()
-            })
-            .filter(|&a| a < atoms0.len())
-            .collect();
-        let mapped_c: Vec<usize> = span
-            .c_knuckle_ligands
-            .iter()
-            .filter_map(|&pos| {
-                proj.construct_to_atom
-                    .get(usize::from(pos.saturating_sub(1)))
-                    .copied()
-                    .flatten()
-            })
-            .filter(|&a| a < atoms0.len())
-            .collect();
-
-        let span_len = span
-            .end_pos
-            .saturating_sub(span.start_pos)
-            .saturating_add(1);
-        let requires_cross_knuckle_3d_gate = span_len >= 14;
-        if !mapped_n.is_empty() && !mapped_c.is_empty() {
-            if !requires_cross_knuckle_3d_gate
-                || min_cross_knuckle_cb_dist_sq(atoms0, &mapped_n, &mapped_c)
-                    <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
-            {
-                for &a in mapped_n.iter().chain(mapped_c.iter()) {
+        match select_span_3d_metal_atoms(construct_residues, span, proj, atoms0) {
+            MetalSpan3dSelection::Corroborated(chosen_atoms) => {
+                let is_binuc = span.is_binuclear();
+                for a in chosen_atoms {
                     if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
                         *slot = true;
+                    }
+                    if is_binuc && let Some(bslot) = out.motif_binuclear_ligand_mask.get_mut(a) {
+                        *bslot = true;
                     }
                 }
                 out.anchors.push(ProtectedCoreAnchor::metal_cluster(
@@ -429,16 +685,27 @@ fn corroborate_3d_apo_metal_spans(
                     span.end_pos,
                     seq_len_u16,
                 ));
-            } else {
+            }
+            MetalSpan3dSelection::Refuted => {
                 out.refuted_3d_metal_spans
                     .push((span.motif_id, [span.start_pos, span.end_pos]));
             }
-        } else {
-            out.anchors.push(ProtectedCoreAnchor::metal_cluster(
-                span.start_pos,
-                span.end_pos,
-                seq_len_u16,
-            ));
+            MetalSpan3dSelection::UnmodeledFallback(mapped_partial) => {
+                let is_binuc = span.is_binuclear();
+                for a in mapped_partial {
+                    if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a) {
+                        *slot = true;
+                    }
+                    if is_binuc && let Some(bslot) = out.motif_binuclear_ligand_mask.get_mut(a) {
+                        *bslot = true;
+                    }
+                }
+                out.anchors.push(ProtectedCoreAnchor::metal_cluster(
+                    span.start_pos,
+                    span.end_pos,
+                    seq_len_u16,
+                ));
+            }
         }
     }
 }
@@ -580,11 +847,11 @@ impl<S: VaultStorage> VaultService<S> {
             return build_no_3d_cluster_construct_audit(req);
         };
         let spine_core = PrecomputedChainSpineCore::build(req.construct_residues, Some(&p3d_ctx));
-        let mut soluble_core_crop = spine_core.soluble_core_crop.clone();
+        let soluble_core_crop = spine_core.soluble_core_crop.clone();
         let mut cc_mask = vec![false; req.construct_residues.len()];
         soluble_core_crop
             .mark_canonical_coiled_coil_heptad_mask(req.construct_residues, &mut cc_mask);
-        let mut surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
+        let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
             Some(&p3d_ctx),
             req.construct_residues,
             req.intent,
@@ -597,30 +864,6 @@ impl<S: VaultStorage> VaultService<S> {
         let construct_rescue =
             req.rescue_spec
                 .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
-                    let aligned_cols = resolve_aligned_query_cols(
-                        req.construct_residues,
-                        &hoisted.centroid_residues,
-                        clade_profile,
-                        &projected_contacts,
-                    );
-                    let has_sp = soluble_core_crop.topology_spans.iter().any(|s| {
-                        s.kind == pvault_core::biophysics::TopologySpanKind::SignalPeptide
-                    });
-                    let _ = apply_clade_conserved_cys_refinement(
-                        &CladeCysSurfaceRefinementCtx {
-                            construct_residues: req.construct_residues,
-                            intent: req.intent,
-                            has_signal_peptide: has_sp,
-                            pre_resolved_3d: Some(&p3d_ctx),
-                            spine_core: &spine_core,
-                            quaternary_interface_mask: &cc_mask,
-                            tm_refuted: spine_core.tm_refuted,
-                            clade_profile: Some(clade_profile),
-                            aligned_query_cols: aligned_cols.as_deref(),
-                        },
-                        &mut soluble_core_crop,
-                        &mut surf_ctx,
-                    );
                     Self::evaluate_construct_rescue_report_with_3d(
                         req.construct_residues,
                         clade_profile,
@@ -840,6 +1083,8 @@ impl<S: VaultStorage> VaultService<S> {
         };
         let motif_metal_mask = (!spine_core.motif_metal_ligand_mask.is_empty())
             .then_some(spine_core.motif_metal_ligand_mask.as_slice());
+        let motif_binuclear_mask = (!spine_core.motif_binuclear_ligand_mask.is_empty())
+            .then_some(spine_core.motif_binuclear_ligand_mask.as_slice());
 
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
         let (per_res, s) =
@@ -852,6 +1097,7 @@ impl<S: VaultStorage> VaultService<S> {
                 topology_exclude_mask: Some(&atom_topo_mask),
                 dipole_exclude_mask: Some(&atom_dipole_mask),
                 motif_metal_ligand_mask: motif_metal_mask,
+                motif_binuclear_ligand_mask: motif_binuclear_mask,
                 propka_domain,
                 polymer_gap_runs: gap_runs,
             });
@@ -1056,113 +1302,6 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
                 .to_owned(),
         ),
     }
-}
-
-pub(super) struct CladeCysSurfaceRefinementCtx<'a> {
-    pub(super) construct_residues: &'a [Residue],
-    pub(super) intent: ConstructCompartmentIntent,
-    pub(super) has_signal_peptide: bool,
-    pub(super) pre_resolved_3d: Option<&'a PrecomputedCluster3d>,
-    pub(super) spine_core: &'a PrecomputedChainSpineCore,
-    pub(super) quaternary_interface_mask: &'a [bool],
-    pub(super) tm_refuted: bool,
-    pub(super) clade_profile: Option<&'a CladeConservationProfile>,
-    pub(super) aligned_query_cols: Option<&'a [Option<CentroidCol0>]>,
-}
-
-fn append_local_clade_cys_metal_anchors(
-    clade_cys_positions: &[u16],
-    seq_len_u16: u16,
-    anchors: &mut Vec<ProtectedCoreAnchor>,
-) {
-    let mut i = 0usize;
-    while i < clade_cys_positions.len() {
-        let first = clade_cys_positions[i];
-        let mut last = first;
-        i += 1;
-        while i < clade_cys_positions.len()
-            && clade_cys_positions[i].saturating_sub(first) <= 45
-            && clade_cys_positions[i].saturating_sub(last) <= 20
-        {
-            last = clade_cys_positions[i];
-            i += 1;
-        }
-        anchors.push(ProtectedCoreAnchor::metal_cluster(first, last, seq_len_u16));
-    }
-}
-
-pub(super) fn apply_clade_conserved_cys_refinement(
-    ctx: &CladeCysSurfaceRefinementCtx<'_>,
-    soluble_core_crop: &mut SolubleCoreCropDto,
-    surf_ctx: &mut Chain3dSurfaceAndContacts,
-) -> bool {
-    let clade_cys_positions = super::chain_eval::detect_clade_conserved_cys_cluster(
-        ctx.construct_residues,
-        ctx.intent,
-        ctx.has_signal_peptide,
-        ctx.clade_profile,
-        ctx.aligned_query_cols,
-        surf_ctx.surface_audit.as_ref(),
-    );
-    if clade_cys_positions.is_empty() {
-        return false;
-    }
-    let seq_len_u16 = u16::try_from(ctx.construct_residues.len()).unwrap_or(u16::MAX);
-    let mut anchors = ctx.spine_core.anchors.clone();
-    append_local_clade_cys_metal_anchors(&clade_cys_positions, seq_len_u16, &mut anchors);
-    let new_crop = if ctx.tm_refuted {
-        pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
-            ctx.construct_residues,
-            &anchors,
-        )
-    } else {
-        compute_soluble_core_crop_with_anchors(ctx.construct_residues, &anchors)
-    };
-    if ctx.pre_resolved_3d.is_some() {
-        let (new_topo, _) = new_crop
-            .build_compartment_surface_and_dipole_masks(ctx.construct_residues.len(), ctx.intent);
-        if new_topo != surf_ctx.construct_topo_mask {
-            *surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
-                ctx.pre_resolved_3d,
-                ctx.construct_residues,
-                ctx.intent,
-                ctx.spine_core,
-                &new_crop,
-                ctx.quaternary_interface_mask,
-            );
-        }
-    }
-    *soluble_core_crop = new_crop;
-    if let Some(ref mut surf) = surf_ctx.surface_audit {
-        super::chain_eval::promote_conserved_cys_to_metal_coordinated(surf, &clade_cys_positions);
-    }
-    true
-}
-
-fn resolve_aligned_query_cols(
-    construct_residues: &[Residue],
-    centroid_residues: &[Residue],
-    clade_profile: &CladeConservationProfile,
-    contact_positions: &[CentroidCol0],
-) -> Option<Vec<Option<CentroidCol0>>> {
-    if construct_residues == centroid_residues {
-        return Some(
-            (0..construct_residues.len())
-                .map(CentroidCol0::try_from_usize)
-                .collect(),
-        );
-    }
-    crate::reader::evaluate_construct_domain_violations(
-        &crate::reader::ConstructViolationEvalSpec {
-            query: construct_residues,
-            centroid: centroid_residues,
-            clade_profile: Some(clade_profile),
-            contact_positions,
-            is_exact_vault_member: false,
-            has_explicit_reference_parent: true,
-        },
-    )
-    .map(|e| e.query_to_centroid_col)
 }
 
 fn build_no_3d_cluster_construct_audit(

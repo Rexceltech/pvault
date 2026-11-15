@@ -275,8 +275,10 @@ fn test_soluble_crop_ignoring_refuted_tm_preserves_cterm_metal_anchor_and_trims_
     let anchor_end = cys_anchor.end_pos;
     let rationale = &ignoring_tm.rationale;
     assert!(
-        ignoring_tm.recommended_end_pos >= anchor_end && ignoring_tm.recommended_end_pos < seq_len,
-        "Refuted TM crop must retain C-terminal metal anchor (..={anchor_end}) while trimming unprotected poly-GS tail (len={seq_len}): {ignoring_tm:?}"
+        ignoring_tm.recommended_end_pos >= anchor_end
+            && ignoring_tm.recommended_end_pos == seq_len
+            && !ignoring_tm.crop_applied,
+        "Refuted TM 1D crop must retain C-terminal metal anchor (..={anchor_end}) and abstain on 1D IDR tail without 3D coordinates (len={seq_len}): {ignoring_tm:?}"
     );
     assert!(
         rationale

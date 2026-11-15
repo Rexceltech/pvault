@@ -244,7 +244,7 @@ fn format_sap_patch_message(surf: &ChainSurfaceAuditDto) -> String {
         String::new()
     };
     format!(
-        "{total_sap} solvent-exposed hydrophobic patch residue(s){pct_clause} with SAP-8Å >= 1.25 (max SAP-8Å = {:.2}){preview_clause}.",
+        "{total_sap} solvent-exposed hydrophobic patch residue(s){pct_clause} with SAP-8Å >= 0.85 (max SAP-8Å = {:.2}){preview_clause}.",
         surf.max_sap_8a
     )
 }
@@ -296,7 +296,7 @@ fn append_chain_3d_surface_diagnostics(
             None,
             "SURFACE_3D_AND_CYS_PASS",
             format!(
-                "3D surface, dipole ({:.1} D), and cysteine redox check passed (max SAP-8Å = {:.2} < 1.25, 0 exposed free Cys, {} disulfide pair(s){metal_note}).",
+                "3D surface, dipole ({:.1} D), and cysteine redox check passed (max SAP-8Å = {:.2} < 0.85, 0 exposed free Cys, {} disulfide pair(s){metal_note}).",
                 surf.dipole_moment_debye,
                 surf.max_sap_8a,
                 surf.disulfide_pairs.len()
@@ -437,6 +437,7 @@ fn format_top_violation_detail(top_v: &ConstructColumnViolationDto, total_count:
 pub(super) fn append_chain_evolutionary_diagnostics(
     chain: &ChainViabilityDto,
     include_rescue: bool,
+    fitness_abstained_pct_id: Option<f32>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cat = ConstructDiagnosticCategory::EvolutionaryEpistasis;
@@ -508,6 +509,22 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             span_1based: None,
             code: "CLADE_CONSERVATION_SKIPPED".to_owned(),
             message: "No homologous cluster matched in the active vault (Neff = 1.0); clade column conservation and co-evolutionary epistasis checks skipped.".to_owned(),
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        });
+    }
+    if let Some(pct_id) = fitness_abstained_pct_id {
+        out.push(ConstructDiagnosticItemDto {
+            severity: ConstructDiagnosticSeverity::Skipped,
+            category: cat,
+            chain_index: Some(chain.chain_index),
+            chain_header: Some(chain.header.clone()),
+            span_1based: None,
+            code: "EPISTASIS_FITNESS_SKIPPED".to_owned(),
+            message: format!(
+                "Mutational ΔE fitness scoring abstained: aligned identity to cluster centroid is {pct_id:.1}% (< 90.0% parent-reference threshold; natural ortholog divergence is not scored as engineered point mutations)."
+            ),
             remediation: None,
             action_kind: None,
             action_payload: None,

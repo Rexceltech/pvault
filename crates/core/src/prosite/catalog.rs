@@ -756,25 +756,105 @@ pub fn scan_sequence_motifs(
     hits
 }
 
-/// Curated multi-knuckle ($\ge 4$-ligand) structural metal-chelation motif match with partitioned
-/// N-knuckle and C-knuckle 1-based `{Cys, His}` coordinating positions (`INV-WAVE4-CORE-ANCHOR-UNION-1`,
-/// `INV-WAVE4-APO-METAL-CYS-MASK-2`).
+/// Closed stoichiometric coordination class for curated structural metal clusters (`INV-DOMAIN-ADT-NICHE-0`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetalClusterStoichiometry {
+    /// Mononuclear/cubane 3-protein-ligand cluster (`radical_sam_cxxxcyyc`: `(1, 2)` `Cys`).
+    Mononuclear3 = 1,
+    /// Mononuclear/cubane symmetric 4-ligand cluster (`(2, 2)` non-vicinal `{Cys, His}`).
+    Mononuclear4Symmetric = 2,
+    /// Heterometallic asymmetric 4-ligand cluster (`nifq_mofes`: `(3, 1)` `{Cys, His, Cys}` + `Cys`).
+    Mononuclear4Asymmetric3Plus1 = 3,
+    /// Cross-braced binuclear `2 x Zn2+` cage (`ring_finger_c3hc4`, `phd_zinc_finger`).
+    Binuclear8 = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MetalClusterStoichiometry>>() == 1);
+
+/// Curated multi-knuckle ($\ge 3$-ligand) structural metal-chelation motif match with grammar-exact
+/// candidate donor sets and 1D-disambiguated N-knuckle and C-knuckle `{Cys, His}` coordinating positions
+/// (`INV-WAVE4-CORE-ANCHOR-UNION-1`, `INV-WAVE4-APO-METAL-CYS-MASK-2`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StructuralMetalMotifSpan {
     pub motif_id: &'static str,
+    pub stoichiometry: MetalClusterStoichiometry,
     pub start_pos: u16,
     pub end_pos: u16,
     pub n_knuckle_ligands: Vec<u16>,
     pub c_knuckle_ligands: Vec<u16>,
+    pub n_knuckle_candidates: Vec<u16>,
+    pub c_knuckle_candidates: Vec<u16>,
 }
 
 impl StructuralMetalMotifSpan {
-    /// Iterates all 1-based `{Cys, His}` coordinating positions across both knuckles in ascending order.
+    /// Returns `true` iff this motif coordinates a cross-braced binuclear `2 x Zn2+` cage (`RING` / `PHD`).
+    #[inline]
+    #[must_use]
+    pub const fn is_binuclear(&self) -> bool {
+        matches!(self.stoichiometry, MetalClusterStoichiometry::Binuclear8)
+    }
+
+    /// Iterates all 1-based `{Cys, His}` 1D-disambiguated coordinating positions across both knuckles.
     pub fn all_ligands(&self) -> impl Iterator<Item = u16> + '_ {
         self.n_knuckle_ligands
             .iter()
             .copied()
             .chain(self.c_knuckle_ligands.iter().copied())
+    }
+
+    /// Returns `true` iff `hex = [c1, c2, c3, c4, h5, c6]` (1-based) satisfies the exact
+    /// `phd_zinc_finger` (`C-x(1,2)-C-x(8,21)-C-x(2,4)-C-x(4,5)-H-x(2)-C`) residue-type and spacing grammar.
+    #[must_use]
+    pub fn is_valid_phd_hexad(residues: &[Residue], hex: [u16; 6]) -> bool {
+        let [c1, c2, c3, c4, h5, c6] = hex;
+        if c1 == 0 || usize::from(c6) > residues.len() {
+            return false;
+        }
+        let r = |p: u16| residues[usize::from(p - 1)];
+        r(c1) == Residue::C
+            && r(c2) == Residue::C
+            && r(c3) == Residue::C
+            && r(c4) == Residue::C
+            && r(h5) == Residue::H
+            && r(c6) == Residue::C
+            && (2..=3).contains(&c2.saturating_sub(c1))
+            && (9..=22).contains(&c3.saturating_sub(c2))
+            && (3..=5).contains(&c4.saturating_sub(c3))
+            && (5..=6).contains(&h5.saturating_sub(c4))
+            && c6.saturating_sub(h5) == 3
+    }
+
+    /// Returns `true` iff `tet = [c1, h2, c3, c4]` (1-based) satisfies the exact `nifq_mofes`
+    /// (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with `>= 2` basic `R/K` loop residues) grammar.
+    #[must_use]
+    pub fn is_valid_nifq_tetrad(residues: &[Residue], tet: [u16; 4]) -> bool {
+        let [c1, h2, c3, c4] = tet;
+        if c1 == 0 || usize::from(c4) > residues.len() {
+            return false;
+        }
+        let i0 = usize::from(c1 - 1);
+        let c3_0 = usize::from(c3 - 1);
+        let c4_0 = usize::from(c4 - 1);
+        if i0 + 5 >= residues.len()
+            || residues[i0] != Residue::C
+            || !matches!(residues[i0 + 1], Residue::D | Residue::E)
+            || !matches!(residues[i0 + 3], Residue::D | Residue::E)
+            || residues[i0 + 5] != Residue::H
+            || h2 != c1.saturating_add(5)
+            || !(4..=6).contains(&c3.saturating_sub(h2))
+            || residues[c3_0] != Residue::C
+            || !(14..=25).contains(&c4.saturating_sub(c3))
+            || residues[c4_0] != Residue::C
+        {
+            return false;
+        }
+        residues[(c3_0 + 1)..c4_0]
+            .iter()
+            .filter(|&&res| matches!(res, Residue::R | Residue::K))
+            .count()
+            >= 2
     }
 }
 
@@ -791,20 +871,32 @@ const MULTI_KNUCKLE_STRUCTURAL_METAL_IDS: [&str; 10] = [
     "rubredoxin_fe_c4",
 ];
 
-fn collect_cys_his_in_1based_range(
+struct RawMetalCandidateSpan {
+    motif_id: &'static str,
+    stoichiometry: MetalClusterStoichiometry,
+    start_pos: u16,
+    end_pos: u16,
+    n_cands: Vec<u16>,
+    c_cands: Vec<u16>,
+}
+
+fn collect_masked_positions_filtered<F>(
     residues: &[Residue],
+    mask: &[bool],
     start_1based: u16,
     end_1based: u16,
-) -> Vec<u16> {
+    keep: F,
+) -> Vec<u16>
+where
+    F: Fn(Residue) -> bool,
+{
     if start_1based == 0 || end_1based < start_1based {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(6);
     for pos in start_1based..=end_1based {
         let idx = usize::from(pos - 1);
-        if residues
-            .get(idx)
-            .is_some_and(|&r| matches!(r, Residue::C | Residue::H))
+        if mask.get(idx).copied().unwrap_or(false) && residues.get(idx).copied().is_some_and(&keep)
         {
             out.push(pos);
         }
@@ -812,10 +904,308 @@ fn collect_cys_his_in_1based_range(
     out
 }
 
-/// Scans `residues` against the 10 curated structural metal-coordination motifs (`>= 3` ligands for
-/// Radical-SAM `CxxxCxxC`, `>= 4` ligands for multi-knuckle zinc/iron-sulfur cages) using an $O(1)$
-/// [`AaComposition`] pre-gate (`cys >= 2 && cys + his >= 3`), partitioning each matched span into
-/// N-knuckle and C-knuckle `{Cys, His}` ligand sets while excluding 2-Cys redox/hook/prosthetic motifs.
+struct MetalSpanScratch<'a> {
+    residues: &'a [Residue],
+    n_mask_buf: &'a mut [bool],
+    c_mask_buf: &'a mut [bool],
+}
+
+impl MetalSpanScratch<'_> {
+    fn probe_variable_knuckle_tokens(
+        &mut self,
+        compiled: &PrositePattern,
+        s: u16,
+        e: u16,
+        n_tokens: core::ops::Range<usize>,
+        c_tokens: core::ops::Range<usize>,
+    ) {
+        let s0 = usize::from(s - 1);
+        let e0 = usize::from(e);
+        self.n_mask_buf[s0..e0].fill(false);
+        self.c_mask_buf[s0..e0].fill(false);
+        for s_cand in s..=s.saturating_add(4).min(e) {
+            let _ = compiled.mark_exact_token_range_match_positions(
+                self.residues,
+                s_cand,
+                e,
+                n_tokens.clone(),
+                self.n_mask_buf,
+            );
+            let _ = compiled.mark_exact_token_range_match_positions(
+                self.residues,
+                s_cand,
+                e,
+                c_tokens.clone(),
+                self.c_mask_buf,
+            );
+        }
+    }
+}
+
+fn extract_per_span_metal_candidates(
+    id: &'static str,
+    compiled: &PrositePattern,
+    s: u16,
+    e: u16,
+    scratch: &mut MetalSpanScratch<'_>,
+) -> Option<RawMetalCandidateSpan> {
+    let (stoichiometry, n_cands, c_cands) = match id {
+        "radical_sam_cxxxcyyc" => (
+            MetalClusterStoichiometry::Mononuclear3,
+            vec![s],
+            vec![s.saturating_add(4), e],
+        ),
+        "fe2s2_ferredoxin" | "fe4s4_ferredoxin" => (
+            MetalClusterStoichiometry::Mononuclear4Symmetric,
+            vec![s, s.saturating_add(3)],
+            vec![s.saturating_add(6), s.saturating_add(10)],
+        ),
+        "rieske_2fe2s" => (
+            MetalClusterStoichiometry::Mononuclear4Symmetric,
+            vec![s, s.saturating_add(2)],
+            vec![e.saturating_sub(3), e],
+        ),
+        "nuclear_receptor_c4" | "rubredoxin_fe_c4" => (
+            MetalClusterStoichiometry::Mononuclear4Symmetric,
+            vec![s, s.saturating_add(3)],
+            vec![e.saturating_sub(3), e],
+        ),
+        "ring_finger_c3hc4" => (
+            MetalClusterStoichiometry::Binuclear8,
+            vec![s, s.saturating_add(2)],
+            vec![s.saturating_add(5), s.saturating_add(8)],
+        ),
+        "gata_zinc_finger" => {
+            scratch.probe_variable_knuckle_tokens(compiled, s, e, 0..3, 4..7);
+            (
+                MetalClusterStoichiometry::Mononuclear4Symmetric,
+                collect_masked_positions_filtered(
+                    scratch.residues,
+                    scratch.n_mask_buf,
+                    s,
+                    e,
+                    |r| r == Residue::C,
+                ),
+                collect_masked_positions_filtered(
+                    scratch.residues,
+                    scratch.c_mask_buf,
+                    s,
+                    e,
+                    |r| r == Residue::C,
+                ),
+            )
+        }
+        "zinc_finger_c2h2" => {
+            scratch.probe_variable_knuckle_tokens(compiled, s, e, 0..3, 6..9);
+            (
+                MetalClusterStoichiometry::Mononuclear4Symmetric,
+                collect_masked_positions_filtered(
+                    scratch.residues,
+                    scratch.n_mask_buf,
+                    s,
+                    e,
+                    |r| r == Residue::C,
+                ),
+                collect_masked_positions_filtered(
+                    scratch.residues,
+                    scratch.c_mask_buf,
+                    s,
+                    e,
+                    |r| r == Residue::H,
+                ),
+            )
+        }
+        "phd_zinc_finger" => {
+            scratch.probe_variable_knuckle_tokens(compiled, s, e, 0..3, 4..11);
+            (
+                MetalClusterStoichiometry::Binuclear8,
+                collect_masked_positions_filtered(
+                    scratch.residues,
+                    scratch.n_mask_buf,
+                    s,
+                    e,
+                    |r| r == Residue::C,
+                ),
+                collect_masked_positions_filtered(
+                    scratch.residues,
+                    scratch.c_mask_buf,
+                    s,
+                    e,
+                    |r| matches!(r, Residue::C | Residue::H),
+                ),
+            )
+        }
+        _ => return None,
+    };
+    if n_cands.is_empty() || c_cands.is_empty() {
+        return None;
+    }
+    Some(RawMetalCandidateSpan {
+        motif_id: id,
+        stoichiometry,
+        start_pos: s,
+        end_pos: e,
+        n_cands,
+        c_cands,
+    })
+}
+
+fn sorted_slices_intersect(a: &[u16], b: &[u16]) -> bool {
+    a.iter().any(|x| b.binary_search(x).is_ok())
+}
+
+fn merge_sorted_unique(dst: &mut Vec<u16>, src: &[u16]) {
+    dst.extend_from_slice(src);
+    dst.sort_unstable();
+    dst.dedup();
+}
+
+fn merge_same_side_overlapping_metal_spans(
+    raw: Vec<RawMetalCandidateSpan>,
+) -> Vec<RawMetalCandidateSpan> {
+    let mut merged: Vec<RawMetalCandidateSpan> = Vec::with_capacity(raw.len());
+    for cand in raw {
+        if let Some(existing) = merged.iter_mut().find(|m| {
+            m.motif_id == cand.motif_id
+                && (sorted_slices_intersect(&m.n_cands, &cand.n_cands)
+                    || sorted_slices_intersect(&m.c_cands, &cand.c_cands))
+        }) {
+            existing.start_pos = existing.start_pos.min(cand.start_pos);
+            existing.end_pos = existing.end_pos.max(cand.end_pos);
+            merge_sorted_unique(&mut existing.n_cands, &cand.n_cands);
+            merge_sorted_unique(&mut existing.c_cands, &cand.c_cands);
+        } else {
+            merged.push(cand);
+        }
+    }
+    merged
+}
+
+fn pick_canonical_non_vicinal_pair(
+    cands: &[u16],
+    min_pos: u16,
+    preferred_gap: u16,
+) -> Option<[u16; 2]> {
+    let mut best: Option<(u16, [u16; 2])> = None;
+    for (i, &a) in cands.iter().enumerate() {
+        if a < min_pos {
+            continue;
+        }
+        for &b in &cands[(i + 1)..] {
+            if b.saturating_sub(a) < 2 {
+                continue;
+            }
+            let gap_err = b.saturating_sub(a).abs_diff(preferred_gap);
+            match best {
+                None => best = Some((gap_err, [a, b])),
+                Some((best_err, _)) if gap_err < best_err => best = Some((gap_err, [a, b])),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, pair)| pair)
+}
+
+fn disambiguate_1d_metal_span(
+    residues: &[Residue],
+    raw: RawMetalCandidateSpan,
+) -> Option<StructuralMetalMotifSpan> {
+    let (n_knuckle_ligands, c_knuckle_ligands) = match raw.stoichiometry {
+        MetalClusterStoichiometry::Mononuclear3 => {
+            if raw.n_cands.len() != 1 || raw.c_cands.len() < 2 {
+                return None;
+            }
+            let c_pair =
+                pick_canonical_non_vicinal_pair(&raw.c_cands, raw.n_cands[0].saturating_add(2), 3)?;
+            (vec![raw.n_cands[0]], c_pair.to_vec())
+        }
+        MetalClusterStoichiometry::Mononuclear4Symmetric => {
+            let c_pref_gap = if raw.motif_id == "zinc_finger_c2h2" {
+                4
+            } else {
+                3
+            };
+            let n_pair = pick_canonical_non_vicinal_pair(&raw.n_cands, 1, 3)?;
+            let c_pair = pick_canonical_non_vicinal_pair(
+                &raw.c_cands,
+                n_pair[1].saturating_add(2),
+                c_pref_gap,
+            )?;
+            (n_pair.to_vec(), c_pair.to_vec())
+        }
+        MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1 => {
+            if raw.n_cands.len() < 3 || raw.c_cands.is_empty() {
+                return None;
+            }
+            let c1 = raw.n_cands[0];
+            let h2 = raw.n_cands[1];
+            let mut chosen: Option<([u16; 3], u16)> = None;
+            'nifq_search: for &c3 in &raw.n_cands[2..] {
+                for &c4 in &raw.c_cands {
+                    if StructuralMetalMotifSpan::is_valid_nifq_tetrad(residues, [c1, h2, c3, c4]) {
+                        chosen = Some(([c1, h2, c3], c4));
+                        break 'nifq_search;
+                    }
+                }
+            }
+            let (n3, c4) = chosen?;
+            (n3.to_vec(), vec![c4])
+        }
+        MetalClusterStoichiometry::Binuclear8 => {
+            if raw.motif_id == "ring_finger_c3hc4" {
+                let n_pair = pick_canonical_non_vicinal_pair(&raw.n_cands, 1, 2)?;
+                let c_pair =
+                    pick_canonical_non_vicinal_pair(&raw.c_cands, n_pair[1].saturating_add(2), 3)?;
+                (n_pair.to_vec(), c_pair.to_vec())
+            } else {
+                let mut best_hex: Option<(u16, [u16; 6])> = None;
+                for (i1, &c1) in raw.n_cands.iter().enumerate() {
+                    for &c2 in &raw.n_cands[(i1 + 1)..] {
+                        for (i3, &c3) in raw.c_cands.iter().enumerate() {
+                            for (i4, &c4) in raw.c_cands[(i3 + 1)..].iter().enumerate() {
+                                for (i5, &h5) in raw.c_cands[(i3 + 1 + i4 + 1)..].iter().enumerate()
+                                {
+                                    for &c6 in &raw.c_cands[(i3 + 1 + i4 + 1 + i5 + 1)..] {
+                                        let hex = [c1, c2, c3, c4, h5, c6];
+                                        if !StructuralMetalMotifSpan::is_valid_phd_hexad(
+                                            residues, hex,
+                                        ) {
+                                            continue;
+                                        }
+                                        let gap_err = c2
+                                            .saturating_sub(c1)
+                                            .abs_diff(3)
+                                            .saturating_add(c4.saturating_sub(c3).abs_diff(3));
+                                        if best_hex.is_none_or(|(be, _)| gap_err < be) {
+                                            best_hex = Some((gap_err, hex));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let (_, [c1, c2, c3, c4, h5, c6]) = best_hex?;
+                (vec![c1, c2], vec![c3, c4, h5, c6])
+            }
+        }
+    };
+    Some(StructuralMetalMotifSpan {
+        motif_id: raw.motif_id,
+        stoichiometry: raw.stoichiometry,
+        start_pos: raw.start_pos,
+        end_pos: raw.end_pos,
+        n_knuckle_ligands,
+        c_knuckle_ligands,
+        n_knuckle_candidates: raw.n_cands,
+        c_knuckle_candidates: raw.c_cands,
+    })
+}
+
+/// Scans `residues` against all 11 curated structural metal-coordination motifs (`K = 3` for
+/// Radical-SAM `CxxxCxxC`, `K = 4` for mononuclear/cubane/NifQ cages, and binuclear `RING`/`PHD`),
+/// extracting grammar-exact donor positions per span *before* merging overlapping same-side knuckles
+/// and applying deterministic non-vicinal 1D canonical disambiguation.
 #[must_use]
 pub fn extract_curated_structural_metal_clusters(
     residues: &[Residue],
@@ -831,7 +1221,15 @@ pub fn extract_curated_structural_metal_clusters(
         return Vec::new();
     }
 
-    let mut out = Vec::new();
+    let mut raw_spans = Vec::new();
+    let mut n_mask_buf = vec![false; residues.len()];
+    let mut c_mask_buf = vec![false; residues.len()];
+    let mut scratch = MetalSpanScratch {
+        residues,
+        n_mask_buf: &mut n_mask_buf,
+        c_mask_buf: &mut c_mask_buf,
+    };
+
     for item in COMPILED_CATALOG_MOTIFS.iter().take(CURATED_MOTIFS.len()) {
         let id = item.meta.handle_id;
         if !MULTI_KNUCKLE_STRUCTURAL_METAL_IDS.contains(&id) {
@@ -842,57 +1240,33 @@ pub fn extract_curated_structural_metal_clusters(
         {
             continue;
         }
-        let min_ligands = if id == "radical_sam_cxxxcyyc" { 3 } else { 4 };
         for span in item.compiled.find_all_spans(residues) {
-            let s = span.start_pos.get();
-            let e = span.end_pos.get();
-            let span_len = e.saturating_sub(s).saturating_add(1);
-            let (n_knuckle_ligands, c_knuckle_ligands) = if span_len >= 13 {
-                let n_end = s.saturating_add(5).min(e);
-                let c_start = match id {
-                    "phd_zinc_finger" => e.saturating_sub(14).max(n_end.saturating_add(1)),
-                    "zinc_finger_c2h2" => e.saturating_sub(6).max(n_end.saturating_add(1)),
-                    _ => e.saturating_sub(5).max(n_end.saturating_add(1)),
-                };
-                (
-                    collect_cys_his_in_1based_range(residues, s, n_end),
-                    collect_cys_his_in_1based_range(residues, c_start, e),
-                )
-            } else {
-                let all = collect_cys_his_in_1based_range(residues, s, e);
-                if all.len() >= 4 {
-                    (all[..2].to_vec(), all[2..].to_vec())
-                } else if id == "radical_sam_cxxxcyyc" && all.len() >= 3 {
-                    (all[..1].to_vec(), all[1..].to_vec())
-                } else {
-                    (Vec::new(), Vec::new())
-                }
-            };
-            if !n_knuckle_ligands.is_empty()
-                && !c_knuckle_ligands.is_empty()
-                && n_knuckle_ligands.len() + c_knuckle_ligands.len() >= min_ligands
-            {
-                out.push(StructuralMetalMotifSpan {
-                    motif_id: id,
-                    start_pos: s,
-                    end_pos: e,
-                    n_knuckle_ligands,
-                    c_knuckle_ligands,
-                });
+            if let Some(cand) = extract_per_span_metal_candidates(
+                id,
+                &item.compiled,
+                span.start_pos.get(),
+                span.end_pos.get(),
+                &mut scratch,
+            ) {
+                raw_spans.push(cand);
             }
         }
     }
     if cys >= 3 && his >= 1 {
-        append_nifq_mofes_clusters(residues, &mut out);
+        append_nifq_mofes_raw_candidates(residues, &mut raw_spans);
     }
-    out
+
+    merge_same_side_overlapping_metal_spans(raw_spans)
+        .into_iter()
+        .filter_map(|raw| disambiguate_1d_metal_span(residues, raw))
+        .collect()
 }
 
 /// Detects the canonical `PF08892` `NifQ` `[Mo-3Fe-4S]` cluster-binding motif
 /// (`C-[DE]-x-[DE]-x-H-x(3,5)-C-x(13,24)-C` with $\ge 2$ molybdate-coordinating basic `R/K`
 /// residues in the C-terminal loop; Hernandez et al., *PNAS* 2008) without altering the
 /// fixed 92-entry `CURATED_MOTIFS` table (`INV-NAMED-MOTIF-CATALOG`).
-fn append_nifq_mofes_clusters(residues: &[Residue], out: &mut Vec<StructuralMetalMotifSpan>) {
+fn append_nifq_mofes_raw_candidates(residues: &[Residue], out: &mut Vec<RawMetalCandidateSpan>) {
     let n = residues.len();
     if n < 24 {
         return;
@@ -905,41 +1279,368 @@ fn append_nifq_mofes_clusters(residues: &[Residue], out: &mut Vec<StructuralMeta
         {
             continue;
         }
-        let c2_hi = (i + 11).min(n.saturating_sub(15));
-        let Some(c2) = ((i + 9)..=c2_hi).find(|&k| residues[k] == Residue::C) else {
+        let (Ok(s_1b), Ok(h_1b)) = (u16::try_from(i + 1), u16::try_from(i + 6)) else {
             continue;
         };
-        let c3_lo = c2 + 14;
-        let c3_hi = (c2 + 25).min(n - 1);
-        if c3_lo > c3_hi {
+        let mut c2_cands = Vec::new();
+        let mut c3_cands = Vec::new();
+        let mut max_end = s_1b;
+        let c2_hi = (i + 11).min(n.saturating_sub(15));
+        for c2 in (i + 9)..=c2_hi {
+            if residues[c2] != Residue::C {
+                continue;
+            }
+            let Ok(c2_1b) = u16::try_from(c2 + 1) else {
+                continue;
+            };
+            let c3_lo = c2 + 14;
+            let c3_hi = (c2 + 25).min(n - 1);
+            if c3_lo > c3_hi {
+                continue;
+            }
+            let mut any_c3 = false;
+            for c3 in c3_lo..=c3_hi {
+                let Ok(c3_1b) = u16::try_from(c3 + 1) else {
+                    continue;
+                };
+                if StructuralMetalMotifSpan::is_valid_nifq_tetrad(
+                    residues,
+                    [s_1b, h_1b, c2_1b, c3_1b],
+                ) {
+                    any_c3 = true;
+                    max_end = max_end.max(c3_1b);
+                    if !c3_cands.contains(&c3_1b) {
+                        c3_cands.push(c3_1b);
+                    }
+                }
+            }
+            if any_c3 {
+                c2_cands.push(c2_1b);
+            }
+        }
+        if !c2_cands.is_empty() && !c3_cands.is_empty() {
+            c3_cands.sort_unstable();
+            let mut n_cands = Vec::with_capacity(2 + c2_cands.len());
+            n_cands.push(s_1b);
+            n_cands.push(h_1b);
+            n_cands.extend_from_slice(&c2_cands);
+            out.push(RawMetalCandidateSpan {
+                motif_id: "nifq_mofes",
+                stoichiometry: MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1,
+                start_pos: s_1b,
+                end_pos: max_end,
+                n_cands,
+                c_cands: c3_cands,
+            });
+        }
+    }
+}
+
+/// Closed typed registry of curated construct-engineering liability and internal protease motifs,
+/// decoupled from generic `ScanProsite` 4-mer frequency suppression.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CuratedLiabilityMotifId {
+    NLinkedGlycosylation = 1,
+    IntegrinRgd = 2,
+    FreeDithiolCx2c = 3,
+    PolyHisRun = 4,
+    PolyProStall = 5,
+    PolyGlnAggregation = 6,
+    HydrophobicPatch6 = 7,
+    DibasicProteolysis = 8,
+    NTermPyroGln = 9,
+    CTermLysClipping = 10,
+    TevProtease = 11,
+    Hrv3cPrescission = 12,
+    ThrombinSite = 13,
+    FactorXaSite = 14,
+    EnterokinaseSite = 15,
+    SortaseLpxtg = 16,
+    FurinDibasic = 17,
+    Caspase3Devd = 18,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CuratedLiabilityMotifId>>() == 1);
+
+impl CuratedLiabilityMotifId {
+    pub const ALL: [Self; 18] = [
+        Self::NLinkedGlycosylation,
+        Self::IntegrinRgd,
+        Self::FreeDithiolCx2c,
+        Self::PolyHisRun,
+        Self::PolyProStall,
+        Self::PolyGlnAggregation,
+        Self::HydrophobicPatch6,
+        Self::DibasicProteolysis,
+        Self::NTermPyroGln,
+        Self::CTermLysClipping,
+        Self::TevProtease,
+        Self::Hrv3cPrescission,
+        Self::ThrombinSite,
+        Self::FactorXaSite,
+        Self::EnterokinaseSite,
+        Self::SortaseLpxtg,
+        Self::FurinDibasic,
+        Self::Caspase3Devd,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NLinkedGlycosylation => "n_glycosylation",
+            Self::IntegrinRgd => "integrin_rgd",
+            Self::FreeDithiolCx2c => "free_dithiol_cx2c",
+            Self::PolyHisRun => "poly_his_run",
+            Self::PolyProStall => "poly_pro_stall",
+            Self::PolyGlnAggregation => "poly_gln_aggregation",
+            Self::HydrophobicPatch6 => "hydrophobic_patch_6",
+            Self::DibasicProteolysis => "dibasic_proteolysis",
+            Self::NTermPyroGln => "n_term_pyro_gln",
+            Self::CTermLysClipping => "c_term_lys_clipping",
+            Self::TevProtease => "tev_protease",
+            Self::Hrv3cPrescission => "hrv3c_prescission",
+            Self::ThrombinSite => "thrombin_site",
+            Self::FactorXaSite => "factor_xa_site",
+            Self::EnterokinaseSite => "enterokinase_site",
+            Self::SortaseLpxtg => "sortase_lpxtg",
+            Self::FurinDibasic => "furin_dibasic",
+            Self::Caspase3Devd => "caspase3_devd",
+        }
+    }
+
+    /// Returns `true` iff this liability applies strictly to secretory/extracellular compartments
+    /// (suppressed in `Cytosolic` constructs lacking signal peptides or TM helices).
+    #[inline]
+    #[must_use]
+    pub const fn is_secretory_compartment_only(self) -> bool {
+        matches!(
+            self,
+            Self::NLinkedGlycosylation
+                | Self::IntegrinRgd
+                | Self::DibasicProteolysis
+                | Self::CTermLysClipping
+                | Self::FurinDibasic
+        )
+    }
+}
+
+/// Matched curated construct liability entry returned by [`scan_curated_construct_liability_motifs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CuratedLiabilityMotifHit {
+    pub motif_id: CuratedLiabilityMotifId,
+    pub name: &'static str,
+    pub spans: Vec<MotifSpanDto>,
+}
+
+struct CompiledLiabilityMotif {
+    motif_id: CuratedLiabilityMotifId,
+    name: &'static str,
+    compiled: PrositePattern,
+}
+
+static COMPILED_LIABILITY_MOTIFS: LazyLock<Vec<CompiledLiabilityMotif>> = LazyLock::new(|| {
+    let mut out = Vec::with_capacity(CuratedLiabilityMotifId::ALL.len());
+    for motif_id in CuratedLiabilityMotifId::ALL {
+        let Some(entry) = CURATED_MOTIFS.iter().find(|e| e.id == motif_id.as_str()) else {
+            continue;
+        };
+        if let Ok(compiled) = PrositePattern::compile(entry.pattern) {
+            out.push(CompiledLiabilityMotif {
+                motif_id,
+                name: entry.name,
+                compiled,
+            });
+        }
+    }
+    out
+});
+
+/// Scans `residues` against all closed [`CuratedLiabilityMotifId`] patterns without 4-mer frequency suppression.
+#[must_use]
+pub fn scan_curated_construct_liability_motifs(
+    residues: &[Residue],
+) -> Vec<CuratedLiabilityMotifHit> {
+    if residues.is_empty() {
+        return Vec::new();
+    }
+    let comp = AaComposition::from_residues(residues);
+    let mut hits = Vec::new();
+    for item in COMPILED_LIABILITY_MOTIFS.iter() {
+        if residues.len() < item.compiled.min_len()
+            || !item.compiled.composition_bounds().is_satisfied_by(&comp)
+        {
             continue;
         }
-        let Some(c3) = (c3_lo..=c3_hi).find(|&k| {
-            residues[k] == Residue::C
-                && residues[(c2 + 1)..k]
-                    .iter()
-                    .filter(|&&r| matches!(r, Residue::R | Residue::K))
-                    .count()
-                    >= 2
-        }) else {
+        let raw_spans = item.compiled.find_all_spans(residues);
+        if raw_spans.is_empty() {
             continue;
-        };
-        let (Ok(s_1b), Ok(h_1b), Ok(c2_1b), Ok(e_1b)) = (
-            u16::try_from(i + 1),
-            u16::try_from(i + 6),
-            u16::try_from(c2 + 1),
-            u16::try_from(c3 + 1),
-        ) else {
-            continue;
-        };
-        out.push(StructuralMetalMotifSpan {
-            motif_id: "nifq_mofes",
-            start_pos: s_1b,
-            end_pos: e_1b,
-            n_knuckle_ligands: vec![s_1b, h_1b, c2_1b],
-            c_knuckle_ligands: vec![e_1b],
+        }
+        let spans = raw_spans
+            .into_iter()
+            .take(MAX_SPANS_PER_MATCHED_MOTIF)
+            .map(|s| MotifSpanDto {
+                start_pos: s.start_pos.get(),
+                end_pos: s.end_pos.get(),
+            })
+            .collect();
+        hits.push(CuratedLiabilityMotifHit {
+            motif_id: item.motif_id,
+            name: item.name,
+            spans,
         });
     }
+    hits
+}
+
+/// Closed typed registry of high-specificity terminal trafficking, lipidation, and nuclear sorting
+/// motifs tracked when auto-cropping excises N- or C-terminal tails.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExcisedFunctionalMotifId {
+    MyristoylationNGly = 1,
+    PrenylationCaax = 2,
+    PeroxisomePts1 = 3,
+    PeroxisomePts2 = 4,
+    ErRetentionKdel = 5,
+    ErDilysineKkxx = 6,
+    NlsMonopartite = 7,
+    BipartiteNls = 8,
+    NesCrm1 = 9,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ExcisedFunctionalMotifId>>() == 1);
+
+impl ExcisedFunctionalMotifId {
+    pub const ALL: [Self; 9] = [
+        Self::MyristoylationNGly,
+        Self::PrenylationCaax,
+        Self::PeroxisomePts1,
+        Self::PeroxisomePts2,
+        Self::ErRetentionKdel,
+        Self::ErDilysineKkxx,
+        Self::NlsMonopartite,
+        Self::BipartiteNls,
+        Self::NesCrm1,
+    ];
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MyristoylationNGly => "myristoylation_n_gly",
+            Self::PrenylationCaax => "prenylation_caax",
+            Self::PeroxisomePts1 => "peroxisomal_pts1",
+            Self::PeroxisomePts2 => "peroxisomal_pts2",
+            Self::ErRetentionKdel => "er_retention_kdel",
+            Self::ErDilysineKkxx => "er_dilysine_kkxx",
+            Self::NlsMonopartite => "nls_monopartite",
+            Self::BipartiteNls => "bipartite_nls",
+            Self::NesCrm1 => "nuclear_export_nes",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MyristoylationNGly => "N-Terminal Glycine Myristoylation",
+            Self::PrenylationCaax => "C-Terminal CAAX Prenylation Box",
+            Self::PeroxisomePts1 => "Peroxisomal Targeting Signal 1 (PTS1)",
+            Self::PeroxisomePts2 => "Peroxisomal Targeting Signal 2 (PTS2)",
+            Self::ErRetentionKdel => "ER Luminal Retention Signal (KDEL/HDEL)",
+            Self::ErDilysineKkxx => "ER Membrane COPI Dilysine (KKxx$)",
+            Self::NlsMonopartite => "Classical Monopartite Nuclear Localization (NLS)",
+            Self::BipartiteNls => "Classical Bipartite Nuclear Localization (NLS)",
+            Self::NesCrm1 => "CRM1 Leucine-Rich Nuclear Export (NES)",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn pattern(self) -> &'static str {
+        match self {
+            Self::MyristoylationNGly => "<M-G-{EDRHPFYW}-x(2)-[STAGCN]-{P}",
+            Self::PrenylationCaax => "C-{DENQ}-[LIVM]-x>",
+            Self::PeroxisomePts1 => "[SAPC]-[RKH]-[LMFI]$",
+            Self::PeroxisomePts2 => "<[RK]-[LVI]-x(5)-[HQ]-[LAF]",
+            Self::ErRetentionKdel => "[KRHQSA]-[DENQ]-E-L>",
+            Self::ErDilysineKkxx => "K-K-x(2)$",
+            Self::NlsMonopartite => "[PKR]-K-[KR]-[KR]",
+            Self::BipartiteNls => "[KR]{2}-x(10,12)-[KR]{3,5}",
+            Self::NesCrm1 => "[LIVFM]-x(2,3)-[LIVFM]-x(2,3)-[LIVFM]-x-[LIVFM]",
+        }
+    }
+}
+
+/// Matched terminal signaling motif excised by `[crop_start_1based..=crop_end_1based]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcisedFunctionalMotifHit {
+    pub motif_id: ExcisedFunctionalMotifId,
+    pub name: &'static str,
+    pub span_1based: [u16; 2],
+}
+
+struct CompiledFunctionalMotif {
+    motif_id: ExcisedFunctionalMotifId,
+    compiled: PrositePattern,
+}
+
+static COMPILED_FUNCTIONAL_MOTIFS: LazyLock<Vec<CompiledFunctionalMotif>> = LazyLock::new(|| {
+    let mut out = Vec::with_capacity(ExcisedFunctionalMotifId::ALL.len());
+    for motif_id in ExcisedFunctionalMotifId::ALL {
+        if let Ok(compiled) = PrositePattern::compile(motif_id.pattern()) {
+            out.push(CompiledFunctionalMotif { motif_id, compiled });
+        }
+    }
+    out
+});
+
+/// Scans `residues` for high-specificity terminal functional signaling motifs overlapping the N- or
+/// C-terminal overhangs excised when cropping to `[crop_start_1based..=crop_end_1based]`.
+#[must_use]
+pub fn scan_excised_terminal_functional_motifs(
+    residues: &[Residue],
+    crop_start_1based: u16,
+    crop_end_1based: u16,
+) -> Vec<ExcisedFunctionalMotifHit> {
+    let Ok(len_u16) = u16::try_from(residues.len()) else {
+        return Vec::new();
+    };
+    if len_u16 == 0
+        || crop_start_1based == 0
+        || crop_start_1based > crop_end_1based
+        || (crop_start_1based == 1 && crop_end_1based >= len_u16)
+    {
+        return Vec::new();
+    }
+    let comp = AaComposition::from_residues(residues);
+    let mut out = Vec::new();
+    for item in COMPILED_FUNCTIONAL_MOTIFS.iter() {
+        if residues.len() < item.compiled.min_len()
+            || !item.compiled.composition_bounds().is_satisfied_by(&comp)
+        {
+            continue;
+        }
+        for span in item.compiled.find_all_spans(residues) {
+            let s = span.start_pos.get();
+            let e = span.end_pos.get();
+            let excised_n = crop_start_1based > 1 && s < crop_start_1based;
+            let excised_c = crop_end_1based < len_u16 && e > crop_end_1based;
+            if excised_n || excised_c {
+                out.push(ExcisedFunctionalMotifHit {
+                    motif_id: item.motif_id,
+                    name: item.motif_id.label(),
+                    span_1based: [s, e],
+                });
+            }
+        }
+    }
+    out.sort_by_key(|h| (h.span_1based[0], h.span_1based[1], h.motif_id as u8));
+    out
 }
 
 /// Marks 0-based active-site and metal-coordinating positions on a wild-type reference/centroid sequence

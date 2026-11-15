@@ -807,12 +807,33 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
 /// (f-1) `3D-12`: Flanking Lys/Glu gatekeepers reduce local `sap_score_8a` relative to flanking Gly/Ala.
 #[test]
 fn test_3d_12_gatekeeper_sap_reduction_monotonicity() {
-    let angles = vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); 5];
-    let seq_gly_flanked = vec![Residue::G, Residue::G, Residue::I, Residue::G, Residue::G];
-    let seq_ala_flanked = vec![Residue::A, Residue::A, Residue::I, Residue::A, Residue::A];
-    let seq_ke_flanked = vec![Residue::K, Residue::E, Residue::I, Residue::K, Residue::E];
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 16];
+    let mut seq_gly_flanked = vec![Residue::G; 16];
+    let mut seq_ala_flanked = vec![Residue::G; 16];
+    let mut seq_ke_flanked = vec![Residue::G; 16];
+    seq_gly_flanked[3] = Residue::I;
+    seq_ala_flanked[1] = Residue::A;
+    seq_ala_flanked[2] = Residue::A;
+    seq_ala_flanked[3] = Residue::I;
+    seq_ala_flanked[4] = Residue::A;
+    seq_ala_flanked[5] = Residue::A;
+    seq_ke_flanked[1] = Residue::K;
+    seq_ke_flanked[2] = Residue::E;
+    seq_ke_flanked[3] = Residue::I;
+    seq_ke_flanked[4] = Residue::K;
+    seq_ke_flanked[5] = Residue::E;
 
-    let atoms = synthesize_ideal_backbone(&seq_ke_flanked, &angles);
+    let mut atoms = synthesize_ideal_backbone(&seq_ke_flanked, &angles);
+    for j in 8..16 {
+        let r = atoms[j - 8];
+        atoms[j] = BackboneResidueAtoms {
+            n: [r.n[0], r.n[1] + 6.5, r.n[2]],
+            ca: [r.ca[0], r.ca[1] + 6.5, r.ca[2]],
+            c: [r.c[0], r.c[1] + 6.5, r.c[2]],
+            o: [r.o[0], r.o[1] + 6.5, r.o[2]],
+            cb: [r.cb[0], r.cb[1] + 6.5, r.cb[2]],
+        };
+    }
     let (spots_gly, _) =
         compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq_gly_flanked), None);
     let (spots_ala, _) =
@@ -820,9 +841,9 @@ fn test_3d_12_gatekeeper_sap_reduction_monotonicity() {
     let (spots_ke, _) =
         compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq_ke_flanked), None);
 
-    let sap_ile_gly = spots_gly[2].sap_8a;
-    let sap_ile_ala = spots_ala[2].sap_8a;
-    let sap_ile_ke = spots_ke[2].sap_8a;
+    let sap_ile_gly = spots_gly[3].sap_8a;
+    let sap_ile_ala = spots_ala[3].sap_8a;
+    let sap_ile_ke = spots_ke[3].sap_8a;
 
     assert!(
         sap_ile_ke < sap_ile_gly,
@@ -832,9 +853,11 @@ fn test_3d_12_gatekeeper_sap_reduction_monotonicity() {
         sap_ile_ke < sap_ile_ala,
         "Flanking Lys/Glu gatekeepers ({sap_ile_ke:.3}) must reduce local sap_8a relative to flanking Ala ({sap_ile_ala:.3})"
     );
-    for s in &spots_ke {
-        assert!(s.sap_8a >= 0.0, "sap_8a must be clamped to >= 0.0");
-    }
+    assert!(
+        spots_ke[1].sap_8a < 0.0 && spots_ke[2].sap_8a < 0.0,
+        "Signed Black & Mould SAP-8A must remain negative on exposed Lys/Glu gatekeepers: {:?}",
+        &spots_ke[1..=5]
+    );
 }
 
 /// (f-2) `3D-13`: Debye-Hückel electrostatics includes pairs across `8.0 Å < d_CB <= 15.0 Å`.
@@ -1288,8 +1311,19 @@ fn test_wave5_idr_sap_zeroing_and_pre_truncation_patch_counts() {
     // while `surface_aggregation_patch_total_count` preserves true pre-truncation (> 8) counts!
     let mut idr_and_core_seq = vec![Residue::F; 20];
     let idr_and_core_angles =
-        vec![(-120.0 * PI / 180.0, 120.0 * PI / 180.0, PI); idr_and_core_seq.len()];
-    let idr_and_core_atoms = synthesize_ideal_backbone(&idr_and_core_seq, &idr_and_core_angles);
+        vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); idr_and_core_seq.len()];
+    let mut idr_and_core_atoms = synthesize_ideal_backbone(&idr_and_core_seq, &idr_and_core_angles);
+    // Pack the 12 structured core residues (`8..20`) as a 6+6 two-helix bundle (`+6.2 A` in Y) so all 12 have `up + down >= 10`
+    for j in 14..20 {
+        let r = idr_and_core_atoms[j - 6];
+        idr_and_core_atoms[j] = BackboneResidueAtoms {
+            n: [r.n[0], r.n[1] + 6.2, r.n[2]],
+            ca: [r.ca[0], r.ca[1] + 6.2, r.ca[2]],
+            c: [r.c[0], r.c[1] + 6.2, r.c[2]],
+            o: [r.o[0], r.o[1] + 6.2, r.o[2]],
+            cb: [r.cb[0], r.cb[1] + 6.2, r.cb[2]],
+        };
+    }
     let mut idr_mask = vec![false; 20];
     for m in &mut idr_mask[0..6] {
         *m = true;
@@ -1311,8 +1345,8 @@ fn test_wave5_idr_sap_zeroing_and_pre_truncation_patch_counts() {
         );
     }
     assert_eq!(idr_sum.surface_aggregation_patches.len(), 8);
-    assert_eq!(idr_sum.surface_aggregation_patch_total_count, 12);
-    assert_eq!(idr_sum.folded_surface_residues_count, 12);
+    assert_eq!(idr_sum.surface_aggregation_patch_total_count, 10);
+    assert_eq!(idr_sum.folded_surface_residues_count, 10);
 }
 
 /// (`RM-120` a/b): `ResidueAtomAccumulator` atom-order & duplicate-altloc permutation invariance,
@@ -1565,7 +1599,9 @@ fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
         "Cys104 must never be flagged as a surface SAP patch"
     );
 
-    // FLZ13 (222 aa): 5 Zn-knuckle Cys [154, 155, 157, 176, 180] masked, leaving ONLY C87 and C194 exposed!
+    // FLZ13 (222 aa): Wave 6 mononuclear K = 4 non-vicinal Zn-knuckle Cys [154, 157, 176, 180] masked;
+    // even if a 5th mononuclear candidate [155] lies within d_Cb <= 8.0 A of 4 already-coordinated donors,
+    // the saturated 4-clique guard blocks promoting it, leaving supernumerary C155 + C87 + C194 exposed!
     let flz13_seq: Vec<Residue> = concat!(
         "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL",
         "GIVAALEETSNGINRHDPVRYSGRFRCPEIDLSDEEYTYVTSPNGPTKVYYNDDGFELSE",
@@ -1576,9 +1612,21 @@ fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
     .filter_map(Residue::from_ascii)
     .collect();
     let flz13_angles = vec![(-75.0 * PI / 180.0, 145.0 * PI / 180.0, PI); flz13_seq.len()];
-    let flz13_atoms = synthesize_ideal_backbone(&flz13_seq, &flz13_angles);
+    let mut flz13_atoms = synthesize_ideal_backbone(&flz13_seq, &flz13_angles);
+    // Place [154, 157, 176, 180] + vicinal [155] within an apo-like <= 7.0 A C_beta cluster
+    let base_cb = flz13_atoms[153].cb;
+    for &(pos_1b, dx, dy, dz) in &[
+        (154usize, 0.0_f32, 0.0_f32, 0.0_f32),
+        (157, 3.8, 0.0, 0.0),
+        (176, 1.9, 3.3, 0.0),
+        (180, 1.9, 1.1, 3.1),
+        (155, 2.2, 1.5, 1.2),
+    ] {
+        flz13_atoms[pos_1b - 1].cb = [base_cb[0] + dx, base_cb[1] + dy, base_cb[2] + dz];
+        flz13_atoms[pos_1b - 1].ca = [base_cb[0] + dx, base_cb[1] + dy, base_cb[2] + dz - 1.5];
+    }
     let mut flz13_mask = vec![false; flz13_seq.len()];
-    for &pos_1based in &[154usize, 155, 157, 176, 180] {
+    for &pos_1based in &[154usize, 157, 176, 180] {
         flz13_mask[pos_1based - 1] = true;
     }
     let (_, flz13_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
@@ -1586,17 +1634,17 @@ fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
         motif_metal_ligand_mask: Some(&flz13_mask),
         ..HseSapInput::new(&flz13_atoms)
     });
-    assert_eq!(flz13_sum.metal_coordinated_cysteines_count, 5);
+    assert_eq!(flz13_sum.metal_coordinated_cysteines_count, 4);
     assert_eq!(
         flz13_sum.metal_coordinated_residues,
-        vec![154, 155, 157, 176, 180]
+        vec![154, 157, 176, 180]
     );
     let exposed_pos: Vec<u16> = flz13_sum
         .exposed_free_cysteines
         .iter()
         .map(|e| e.residue_1based)
         .collect();
-    assert_eq!(exposed_pos, vec![87, 194]);
+    assert_eq!(exposed_pos, vec![87, 155, 194]);
 }
 
 /// Wave 4 (`INV-WAVE4-DOMAK-DIPOLE-MERGE-4`): DOMAK 3D contact-density dipole & patch-polarity merging
@@ -1752,4 +1800,146 @@ fn test_wave4_disulfide_anchor_spans_never_truncated_at_16() {
 
     let (_, sum) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
     assert_eq!(sum.disulfide_pairs.len(), 16);
+}
+
+#[test]
+fn test_wave6_black_mould_workbench_sap_parity() {
+    use pvault_3d::hse::{WorkbenchSpatialProfileInput, compute_workbench_spatial_profile};
+
+    let seq = vec![
+        Residue::W,
+        Residue::Y,
+        Residue::F,
+        Residue::P,
+        Residue::K,
+        Residue::D,
+        Residue::I,
+        Residue::L,
+        Residue::V,
+        Residue::F,
+        Residue::W,
+        Residue::P,
+        Residue::A,
+        Residue::Y,
+        Residue::I,
+        Residue::L,
+        Residue::M,
+        Residue::V,
+    ];
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    for j in 6..12 {
+        let r = atoms[j - 6];
+        atoms[j] = BackboneResidueAtoms {
+            n: [r.n[0], r.n[1] + 5.8, r.n[2]],
+            ca: [r.ca[0], r.ca[1] + 5.8, r.ca[2]],
+            c: [r.c[0], r.c[1] + 5.8, r.c[2]],
+            o: [r.o[0], r.o[1] + 5.8, r.o[2]],
+            cb: [r.cb[0], r.cb[1] + 5.8, r.cb[2]],
+        };
+    }
+    for j in 12..18 {
+        let r = atoms[j - 12];
+        atoms[j] = BackboneResidueAtoms {
+            n: [r.n[0], r.n[1] + 2.9, r.n[2] + 5.0],
+            ca: [r.ca[0], r.ca[1] + 2.9, r.ca[2] + 5.0],
+            c: [r.c[0], r.c[1] + 2.9, r.c[2] + 5.0],
+            o: [r.o[0], r.o[1] + 2.9, r.o[2] + 5.0],
+            cb: [r.cb[0], r.cb[1] + 2.9, r.cb[2] + 5.0],
+        };
+    }
+    let (spots, sum) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
+    let wb = compute_workbench_spatial_profile(&WorkbenchSpatialProfileInput::new(&atoms, &seq));
+    for (i, spot) in spots.iter().enumerate().take(seq.len()) {
+        assert!(
+            spot.hse_up.saturating_add(spot.hse_down) >= 10,
+            "3-helix bundle residue {i} must be globular (up+down >= 10)"
+        );
+        assert_eq!(spot.hse_up, wb.hse_up[i]);
+        let rounded_wb = (wb.surface_sap_8a[i] * 1000.0).round() / 1000.0;
+        assert_eq!(
+            spot.sap_8a.to_bits(),
+            rounded_wb.to_bits(),
+            "Residue {i} must match signed Black & Mould SAP-8A bit-for-bit after 1e-3 DTO rounding"
+        );
+    }
+    for patch in &sum.surface_aggregation_patches {
+        assert!(
+            matches!(patch.residue, 'F' | 'I' | 'W' | 'Y' | 'L' | 'V' | 'M' | 'C'),
+            "Pro/Ala/polar/charged center must never be flagged as a SAP patch: {patch:?}"
+        );
+    }
+}
+
+#[test]
+fn test_wave6_binuclear_mask_and_propka_conservation() {
+    use pvault_3d::hse::PropkaDomainSpec;
+
+    let mut cys_seq = vec![Residue::G; 12];
+    for &idx in &[0usize, 2, 4, 6, 8, 10] {
+        cys_seq[idx] = Residue::C;
+    }
+    let mut cys_atoms = spaced_coil_scaffold(&cys_seq);
+    for (m, &idx) in [0usize, 2, 4, 6, 8, 10].iter().enumerate() {
+        let mf = m as f32;
+        cys_atoms[idx].ca = [mf * 2.1, 0.0, -1.5];
+        cys_atoms[idx].cb = [mf * 1.1, (mf % 2.0) * 2.4, (mf % 3.0) * 1.6];
+    }
+    let mut motif_mask = vec![false; 12];
+    for &idx in &[0usize, 2, 4, 6, 8, 10] {
+        motif_mask[idx] = true;
+    }
+    let (_, mono_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&cys_seq),
+        motif_metal_ligand_mask: Some(&motif_mask),
+        ..HseSapInput::new(&cys_atoms)
+    });
+    assert_eq!(
+        mono_sum.metal_coordinated_cysteines_count, 4,
+        "Mononuclear motif mask must stop at K = 4 when >= 4 donors already lie within d_Cb <= 8.0 A"
+    );
+    let (_, binuc_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&cys_seq),
+        motif_metal_ligand_mask: Some(&motif_mask),
+        motif_binuclear_ligand_mask: Some(&motif_mask),
+        ..HseSapInput::new(&cys_atoms)
+    });
+    assert_eq!(
+        binuc_sum.metal_coordinated_cysteines_count, 6,
+        "Binuclear RING/PHD mask must preserve cross-braced Site II cysteines within d_Cb <= 8.0 A"
+    );
+
+    let pi_seq = vec![
+        Residue::M,
+        Residue::K,
+        Residue::E,
+        Residue::D,
+        Residue::R,
+        Residue::H,
+        Residue::A,
+        Residue::S,
+    ];
+    let pi_atoms = spaced_coil_scaffold(&pi_seq);
+    let plddt_mix = [90u8, 35, 90, 35, 90, 90, 35, 90];
+    let in_mature = [true; 8];
+    let unmodeled = [Residue::K, Residue::E];
+    let mut full_comp = pvault_core::biophysics::AaComposition::from_residues(&pi_seq);
+    for &r in &unmodeled {
+        full_comp.add_residue(r);
+    }
+    let pi_1d = (full_comp.isoelectric_point() * 100.0).round() / 100.0;
+    let (_, pi_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&pi_seq),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&plddt_mix),
+        propka_domain: PropkaDomainSpec::MatureConstructSlice {
+            atom_in_mature_mask: &in_mature,
+            unmodeled_mature_residues: &unmodeled,
+        },
+        ..HseSapInput::new(&pi_atoms)
+    });
+    assert!(
+        (pi_sum.isoelectric_point_3d.expect("pi_3d") - pi_1d).abs() <= 0.02,
+        "Zero-shift PROPKA-lite on partially unstructured slice must conserve 1D pI ({pi_1d}): {:?}",
+        pi_sum.isoelectric_point_3d
+    );
 }

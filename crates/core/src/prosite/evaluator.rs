@@ -1756,20 +1756,63 @@ impl PrositePattern {
         max_canon_allowed: usize,
         mask: &mut [bool],
     ) {
+        let _ = self.mark_token_range_match_positions(
+            residues,
+            start_pos,
+            end_pos,
+            0..64,
+            max_canon_allowed,
+            mask,
+        );
+    }
+
+    /// Marks 0-based positions in `mask` (`len >= residues.len()`) within a candidate 1-based inclusive
+    /// span `[start_pos..=end_pos]` (`<= 63` residues) that align in a valid full-pattern parse to any
+    /// single-residue token (`canon_count == 1`) whose token index lies inside `token_range`, returning
+    /// `true` iff `[start_pos..=end_pos]` is a valid parse of at least one branch.
+    pub fn mark_exact_token_range_match_positions(
+        &self,
+        residues: &[Residue],
+        start_pos: u16,
+        end_pos: u16,
+        token_range: core::ops::Range<usize>,
+        mask: &mut [bool],
+    ) -> bool {
+        self.mark_token_range_match_positions(residues, start_pos, end_pos, token_range, 1, mask)
+    }
+
+    fn mark_token_range_match_positions(
+        &self,
+        residues: &[Residue],
+        start_pos: u16,
+        end_pos: u16,
+        token_range: core::ops::Range<usize>,
+        max_canon_allowed: usize,
+        mask: &mut [bool],
+    ) -> bool {
         let Some(s0) = start_pos.checked_sub(1).map(usize::from) else {
-            return;
+            return false;
         };
         let e0 = usize::from(end_pos);
         if s0 >= e0 || e0 > residues.len() || e0 > mask.len() {
-            return;
+            return false;
         }
         let sub = &residues[s0..e0];
         if sub.len() > 63 {
-            return;
+            return false;
         }
+        let mut any_matched = false;
         for branch in &self.branches {
-            branch.mark_constrained_slice_positions(sub, max_canon_allowed, &mut mask[s0..e0]);
+            if branch.mark_constrained_slice_positions(
+                sub,
+                &token_range,
+                max_canon_allowed,
+                &mut mask[s0..e0],
+            ) {
+                any_matched = true;
+            }
         }
+        any_matched
     }
 }
 
@@ -1777,13 +1820,14 @@ impl PrositeBranch {
     fn mark_constrained_slice_positions(
         &self,
         sub: &[Residue],
+        token_range: &core::ops::Range<usize>,
         max_canon_allowed: usize,
         sub_mask: &mut [bool],
-    ) {
+    ) -> bool {
         let m = sub.len();
         let ntok = self.tokens.len();
         if m == 0 || m > 63 || ntok == 0 || ntok > 64 {
-            return;
+            return false;
         }
         let mut tok_match_masks = [0u64; 64];
         let mut fwd_reach = [0u64; 65];
@@ -1799,7 +1843,7 @@ impl PrositeBranch {
             tok_match_masks[t] = mm;
             let cur = fwd_reach[t];
             if cur == 0 {
-                return;
+                return false;
             }
             let min_r = tok.quantifier.min_usize();
             let max_r = tok.quantifier.max_usize();
@@ -1822,7 +1866,7 @@ impl PrositeBranch {
         }
 
         if ((fwd_reach[ntok] >> m) & 1) == 0 {
-            return;
+            return false;
         }
 
         let mut bwd_reach = 1u64 << m;
@@ -1833,7 +1877,8 @@ impl PrositeBranch {
             let min_r = tok.quantifier.min_usize();
             let max_r = tok.quantifier.max_usize();
             let canon_count = tok.allowed[..20].iter().filter(|&&b| b).count();
-            let is_constrained = (1..=max_canon_allowed).contains(&canon_count);
+            let is_constrained =
+                token_range.contains(&t) && (1..=max_canon_allowed).contains(&canon_count);
             let mut prev_bwd = 0u64;
 
             for pos in 0..=m {
@@ -1858,6 +1903,7 @@ impl PrositeBranch {
             }
             bwd_reach = prev_bwd;
         }
+        true
     }
 }
 

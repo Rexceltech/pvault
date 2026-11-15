@@ -113,6 +113,65 @@ pub(super) const KYTE_DOOLITTLE_TENTHS_32: [i16; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+/// Glycine-zero-shifted Black & Mould (*Anal. Biochem.* 1991) physiological amino acid sidechain
+/// hydrophobicity scale (`h_bm - 0.501` in `[-0.501, +0.499]`, `Gly = 0.000`),
+/// canonical for Spatial Aggregation Propensity (`SAP-8Å`, Chennamsetty et al., *PNAS* 2009),
+/// indexed by canonical [`Residue`] (`0..20`, `A..=Y`).
+pub const BLACK_MOULD_SHIFTED_HYDROPHOBICITY: [f32; 20] = [
+    0.115,  // A (0)
+    0.179,  // C (1)
+    -0.473, // D (2)
+    -0.458, // E (3)
+    0.499,  // F (4)
+    0.000,  // G (5)
+    -0.336, // H (6)
+    0.442,  // I (7)
+    -0.218, // K (8)
+    0.442,  // L (9)
+    0.237,  // M (10)
+    -0.265, // N (11)
+    0.210,  // P (12)
+    -0.250, // Q (13)
+    -0.501, // R (14)
+    -0.142, // S (15)
+    -0.051, // T (16)
+    0.324,  // V (17)
+    0.377,  // W (18)
+    0.379,  // Y (19)
+];
+
+/// Returns the glycine-zero-shifted Black & Mould (1991) hydrophobicity $\tilde{h}_a \in [-0.501, +0.499]$
+/// for `res` (`0.000` for `Gly` and non-canonical ambiguity codes such as `X`).
+#[inline]
+#[must_use]
+pub const fn black_mould_hydrophobicity(res: Residue) -> f32 {
+    let idx = res.as_usize();
+    if idx < 20 {
+        BLACK_MOULD_SHIFTED_HYDROPHOBICITY[idx]
+    } else {
+        0.0
+    }
+}
+
+/// Returns `true` iff `res` belongs to the closed nonpolar/aromatic sidechain set
+/// `{Phe, Ile, Trp, Tyr, Leu, Val, Met, Cys}` eligible to nucleate a `SAP-8Å` hydrophobic patch
+/// (excluding `Pro`, `Ala`, `Gly`, and polar/charged residues).
+#[inline]
+#[must_use]
+pub const fn is_sap_hydrophobic_patch_center(res: Residue) -> bool {
+    matches!(
+        res,
+        Residue::F
+            | Residue::I
+            | Residue::W
+            | Residue::Y
+            | Residue::L
+            | Residue::V
+            | Residue::M
+            | Residue::C
+    )
+}
+
 /// Guruprasad, Reddy & Pandit (1990) $20 \times 20$ Dipeptide Instability Weight Value (`DIWV`) table
 /// indexed as `GURUPRASAD_DIWV_1990[first.as_usize()][second.as_usize()]` across the 20 canonical
 /// amino acids (`A, C, D, E, F, G, H, I, K, L, M, N, P, Q, R, S, T, V, W, Y`).
