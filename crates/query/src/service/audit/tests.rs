@@ -42,11 +42,14 @@ fn build_test_chain_diagnostics(
     build_single_chain_diagnostics(&ChainDiagnosticsInput {
         chain,
         intent,
+        is_multimer: false,
         include_rescue,
         nglyc_spans,
         quaternary_interface_mask,
         post_sp_cys_count: chain.cys_count,
         fitness_abstained_pct_id: None,
+        crop_abstention_reason: None,
+        is_cropped_slice: false,
     })
 }
 
@@ -127,6 +130,7 @@ fn skipped_diagnostics_and_rm116_variant_panel_synthesized_correctly() {
         backup_orthologs: Vec::new(),
         cleavage_profile,
         buffer_audit,
+        cropped_buffer_audit: None,
         chemical_liabilities: pvault_core::biophysics::scan_coil_gated_chemical_liabilities(
             &residues, None,
         ),
@@ -269,6 +273,7 @@ fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
             category: ConstructDiagnosticCategory::TopologyAndIntent,
             chain_index: Some(0),
             chain_header: Some("chain_A".to_owned()),
+            construct_state: Some(ConstructDiagnosticState::Both),
             span_1based: None,
             code: "TEST".to_owned(),
             message: "test".to_owned(),
@@ -442,6 +447,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
             b.attach_3d_pi(Some(7.61));
             b
         },
+        cropped_buffer_audit: None,
         chemical_liabilities: Vec::new(),
         boundary_cap_audit: evaluate_terminal_boundary_caps(dag1, 1, 895),
         soluble_core_crop,
@@ -532,7 +538,11 @@ fn wave1_dag1_human_diagnostics_and_cropped_variant() {
     );
     assert!(diags.iter().any(|d| d.code == "DISULFIDE_IN_CYTOSOLIC"));
     assert!(diags.iter().any(|d| d.code == "LONG_DISORDERED_SEGMENT"));
-    assert!(diags.iter().any(|d| d.code == "TERMINAL_BOUNDARY_CAP"));
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED")
+    );
     let buf_diag = diags
         .iter()
         .find(|d| d.code == "ISOELECTRIC_3D_SHIFT_CRASH")
@@ -764,14 +774,16 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
     );
     let cap_diag = diags
         .iter()
-        .find(|d| d.code == "TERMINAL_BOUNDARY_CAP")
-        .expect("TERMINAL_BOUNDARY_CAP present");
+        .find(|d| d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED")
+        .expect(
+            "TERMINAL_BOUNDARY_CAP_SKIPPED present when soluble_core_crop.crop_applied == true",
+        );
+    assert_eq!(cap_diag.span_1based, Some([30, 746]));
     assert!(
-        cap_diag.message.contains("aa 30..=746") && !cap_diag.message.contains("887"),
-        "boundary_note must match soluble ectodomain snap 30..=746: {}",
+        cap_diag.message.contains("30..=746") && !cap_diag.message.contains("887"),
+        "superseded boundary note must match soluble ectodomain crop 30..=746: {}",
         cap_diag.message
     );
-    assert_ne!(cap_diag.span_1based, Some([30, 746]));
     let tm_diag = diags
         .iter()
         .find(|d| d.code == "TM_IN_CYTOSOLIC")
@@ -2356,14 +2368,30 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         "Must never emit BUFFER_SOLUBILITY_PH74_PASS when |Z_eff(7.4)| < 2.0: {mono_diags:?}"
     );
 
-    let mut multi_diags = mono_diags;
-    multi_diags.extend(build_test_chain_diagnostics(
-        &rep.chains[1],
-        ConstructCompartmentIntent::Cytosolic,
-        true,
-        &[],
-        &[],
-    ));
+    let mut multi_diags = build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain: &rep.chains[0],
+        intent: ConstructCompartmentIntent::Cytosolic,
+        is_multimer: true,
+        include_rescue: true,
+        nglyc_spans: &[],
+        quaternary_interface_mask: &[],
+        post_sp_cys_count: rep.chains[0].cys_count,
+        fitness_abstained_pct_id: None,
+        crop_abstention_reason: None,
+        is_cropped_slice: false,
+    });
+    multi_diags.extend(build_single_chain_diagnostics(&ChainDiagnosticsInput {
+        chain: &rep.chains[1],
+        intent: ConstructCompartmentIntent::Cytosolic,
+        is_multimer: true,
+        include_rescue: true,
+        nglyc_spans: &[],
+        quaternary_interface_mask: &[],
+        post_sp_cys_count: rep.chains[1].cys_count,
+        fitness_abstained_pct_id: None,
+        crop_abstention_reason: None,
+        is_cropped_slice: false,
+    }));
     VaultService::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
         &parsed.chains,
         &rep.chains,
@@ -3246,4 +3274,239 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
         wins_ov[0].1 <= wins_ov[1].0,
         "Overlapping domain cover hits must partition cleanly at a single shared cut: {wins_ov:?}"
     );
+}
+
+fn build_wave6_p3d_vault_chain(
+    accession: &str,
+    seq_str: &str,
+    core_range_1based: std::ops::RangeInclusive<usize>,
+    span_0based: (u16, u16),
+) -> (Vec<Residue>, pvault_storage::p3d::P3dChainInput) {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{StructureSource, TaxId};
+
+    let full_res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+    let s0 = usize::from(span_0based.0);
+    let e0 = s0 + usize::from(span_0based.1);
+    let modeled_res = full_res[s0..e0].to_vec();
+    let pi = std::f32::consts::PI;
+    let angles = vec![(-60.0 * pi / 180.0, -45.0 * pi / 180.0, pi); modeled_res.len()];
+    let atoms0 = synthesize_ideal_backbone(&modeled_res, &angles);
+    let mut frame0 =
+        AnchoredTorsionFrame::from_cartesian(&modeled_res, &atoms0, None).expect("frame0");
+    frame0.quality_q = (0..modeled_res.len())
+        .map(|atom_idx| {
+            let construct_pos_1b = s0 + atom_idx + 1;
+            if core_range_1based.contains(&construct_pos_1b) {
+                88u8
+            } else {
+                32u8
+            }
+        })
+        .collect();
+    let states_3di = extract_3di_sequence(&atoms0);
+    let input = pvault_storage::p3d::P3dChainInput {
+        accession: accession.to_owned(),
+        secondary_accession: Some(accession.to_owned()),
+        description: accession.to_owned(),
+        tax_id: TaxId::new(3702),
+        residues: modeled_res,
+        span: CanonicalSpan0::from_raw(span_0based.0, span_0based.1).expect("span"),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 88,
+        col1_worst_quality_q: 32,
+        states_3di,
+        state0_frame: frame0,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    };
+    (full_res, input)
+}
+
+fn build_wave6_three_chain_crop_service(
+    dir: &std::path::Path,
+) -> (VaultService<LocalMmapStorage>, String) {
+    use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
+
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let kinb2 = concat!(
+        "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP",
+        "LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS",
+        "WDNWKTRSRLQRSGKDFTIMKVLPSGVYEYRFIVDGQWRHAPELPLARDDAGNTFNILDL",
+        "QDYVPEDIQSISGFEPPQSPENSYSNLLLGAEDYSKEPPVVPPHLQMTLLNLPAANPDIP",
+        "SPLPRPQHVILNHLYMQKGKSGPSVVALGSTHRFLAKYVTVVLYKSLQR"
+    );
+    let flz13 = concat!(
+        "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL",
+        "GIVAALEETSNGINRHDPVRYSGRFRCPEIDLSDEEYTYVTSPNGPTKVYYNDDGFELSE",
+        "NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC",
+        "RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF"
+    );
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FLZ1_Fam\nQ9FGQ9 {flz1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID KINB2_Fam\nQ9SCY5 {kinb2}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FLZ13_Fam\nQ8GRN0 {flz13}\n//\n"
+    );
+    let vault_path = dir.join("wave6_crop.pvault");
+    let p3d_path = dir.join("structures.p3d");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("sto");
+    writer.finish(&vault_path).expect("finish vault");
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer
+        .add_chain(build_wave6_p3d_vault_chain("Q9FGQ9", flz1, 74..=128, (0, 177)).1)
+        .expect("add flz1");
+    p3d_writer
+        .add_chain(build_wave6_p3d_vault_chain("Q9SCY5", kinb2, 73..=289, (0, 289)).1)
+        .expect("add kinb2");
+    p3d_writer
+        .add_chain(build_wave6_p3d_vault_chain("Q8GRN0", flz13, 1..=181, (0, 222)).1)
+        .expect("add flz13");
+    p3d_writer.finish(&p3d_path).expect("finish p3d");
+
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d reader"),
+    );
+    (
+        VaultService::new(reader).with_structure_vault(p3d_reader),
+        format!(">Q9FGQ9\n{flz1}\n>Q9SCY5\n{kinb2}\n>Q8GRN0\n{flz13}\n"),
+    )
+}
+
+#[test]
+fn wave6_4layer_cropper_microsnap_and_two_slice_rollup() {
+    for (state, token) in [
+        (ConstructDiagnosticState::Both, "both"),
+        (ConstructDiagnosticState::RawOnly, "raw_only"),
+        (ConstructDiagnosticState::CroppedOnly, "cropped_only"),
+    ] {
+        assert_eq!(state.as_str(), token);
+        assert_eq!(ConstructDiagnosticState::from_str_token(token), Some(state));
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (svc, fasta_3) = build_wave6_three_chain_crop_service(tmp.path());
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta_3))
+        .expect("3-chain wave6 audit");
+    assert_eq!(rep.chains.len(), 3);
+
+    let ch_flz1 = &rep.chains[0];
+    assert!(ch_flz1.soluble_core_crop.crop_applied);
+    assert_eq!(ch_flz1.soluble_core_crop.recommended_start_pos, 66);
+    assert_eq!(ch_flz1.soluble_core_crop.recommended_end_pos, 135);
+    let flz1_crop_buf = ch_flz1.cropped_buffer_audit.expect("cropped_buffer_audit");
+    assert!((flz1_crop_buf.active_pi - ch_flz1.buffer_audit.active_pi).abs() > 0.2);
+    assert!(rep.diagnostics.iter().any(|d| {
+        d.chain_index == Some(0)
+            && d.code == "DEAMIDATION_HOTSPOT_INFO"
+            && d.construct_state == Some(ConstructDiagnosticState::RawOnly)
+    }));
+    assert!(rep.diagnostics.iter().any(|d| {
+        d.chain_index == Some(0)
+            && d.code == "MISSING_INITIATOR_MET"
+            && d.span_1based == Some([66, 66])
+            && d.construct_state == Some(ConstructDiagnosticState::CroppedOnly)
+    }));
+
+    let ch_kinb2 = &rep.chains[1];
+    assert_eq!(ch_kinb2.soluble_core_crop.recommended_start_pos, 69);
+    assert_eq!(ch_kinb2.soluble_core_crop.recommended_end_pos, 289);
+    assert!(
+        ch_kinb2
+            .soluble_core_crop
+            .removed_functional_motifs
+            .iter()
+            .any(|m| m.motif_id == "myristoylation_n_gly" && m.span_1based == [1, 7])
+    );
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| { d.chain_index == Some(1) && d.code == "CROP_EXCISES_FUNCTIONAL_MOTIF" })
+    );
+
+    let ch_flz13 = &rep.chains[2];
+    assert_eq!(ch_flz13.soluble_core_crop.recommended_start_pos, 1);
+    assert_eq!(ch_flz13.soluble_core_crop.recommended_end_pos, 187);
+    assert!(
+        !rep.diagnostics
+            .iter()
+            .any(|d| d.chain_index == Some(2) && d.code == "TERMINAL_BOUNDARY_CAP")
+    );
+    assert!(rep.diagnostics.iter().any(|d| {
+        d.chain_index == Some(2)
+            && d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED"
+            && d.construct_state == Some(ConstructDiagnosticState::RawOnly)
+    }));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .filter(|d| d.code.starts_with("ISOELECTRIC_"))
+            .all(|d| d.severity == ConstructDiagnosticSeverity::Info)
+    );
+}
+
+#[test]
+fn wave6_partial_template_abstention_and_complex_ph_pass() {
+    use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
+
+    let partial_seq = format!(
+        "GGGGSGGGGSGGGGSGGGGS{}",
+        "KTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVH"
+    );
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID Partial_Fam\nPARTIAL1 {partial_seq}\n//\n");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("wave6_partial.pvault");
+    let p3d_path = tmp.path().join("structures.p3d");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("sto");
+    writer.finish(&vault_path).expect("finish vault");
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer
+        .add_chain(build_wave6_p3d_vault_chain("PARTIAL1", &partial_seq, 21..=90, (20, 70)).1)
+        .expect("add partial");
+    p3d_writer.finish(&p3d_path).expect("finish p3d");
+
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d reader"),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d_reader);
+
+    let rep_partial = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">PARTIAL1\n{partial_seq}"
+        )))
+        .expect("partial template audit");
+    assert!(!rep_partial.chains[0].soluble_core_crop.crop_applied);
+    assert!(rep_partial.chains[0].cropped_buffer_audit.is_none());
+    assert!(rep_partial.diagnostics.iter().any(|d| {
+        d.code == "SOLUBLE_CORE_CROP_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped
+    }));
+
+    let safe_dimer = ">A\nMEEEDDDKKKAEAAEAAEAAEAEE\n>B\nMEEEDDDKKKAEAAEAAEAAEAEE\n";
+    let rep_safe = svc
+        .audit_construct(&ConstructAuditQuery::new(safe_dimer))
+        .expect("safe dimer audit");
+    assert!(rep_safe.diagnostics.iter().any(|d| {
+        d.code == "COMPLEX_BUFFER_PH_PASS"
+            && d.severity == ConstructDiagnosticSeverity::Pass
+            && d.construct_state.is_none()
+    }));
 }

@@ -9,6 +9,7 @@
 //! `INV-AUDIT-PARITY-3`).
 
 mod chain_eval;
+mod crop_3d;
 mod diagnostics;
 mod dto;
 mod fasta_input;
@@ -26,8 +27,9 @@ mod tests;
 pub use dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
-    ConstructDiagnosticItemDto, ConstructNoveltyStatus, DEFAULT_MAX_ACTIVE_COLS,
-    DiagnosticActionKind, OrthologBackupDto, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+    ConstructDiagnosticItemDto, ConstructDiagnosticState, ConstructNoveltyStatus,
+    DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto, SharedPdbAssemblyDto,
+    SynthesizedConstructVariantDto,
 };
 pub use fasta_input::{
     MAX_AUDIT_CHAINS, MAX_AUDIT_RESIDUES, TolerantParsedChains, parse_audit_chains_tolerant,
@@ -378,6 +380,7 @@ impl<S: VaultStorage> VaultService<S> {
             input.explicit_cid,
         );
 
+        let is_multimer = input.parsed_chains.len() >= 2;
         for ((idx, chain), spine) in input
             .parsed_chains
             .iter()
@@ -387,6 +390,7 @@ impl<S: VaultStorage> VaultService<S> {
             let forced_cid = (idx == 0).then_some(input.explicit_cid).flatten();
             let chain_input = SingleChainAuditInput {
                 idx,
+                is_multimer,
                 chain,
                 cluster_hits: input.primary_clusters.hits_for_chain(idx),
                 bundle_opt: input.primary_bundles.get(idx),

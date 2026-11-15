@@ -9,6 +9,7 @@
 //! without `sqrt()` calls in the inner neighbor loop (`INV-CONTACT-ENTROPY-WELL-DEFINED`,
 //! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
 
+mod contacts;
 mod cys_metal;
 mod dto;
 mod exposure;
@@ -19,6 +20,7 @@ mod sap_electrostatics;
 mod tests;
 mod workbench_profile;
 
+pub use self::contacts::compute_long_range_ca_contact_mask;
 pub use self::cys_metal::{
     detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps,

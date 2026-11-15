@@ -692,10 +692,12 @@ fn read_workflows_guide() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MAX_MCP_RESPONSE_BYTES;
     use crate::protocol::JsonRpcResponse;
     use pvault_query::dsl::QueryPresetCategory;
     use pvault_query::prosite::MotifCategory;
+
+    /// Individual static/paged `INV-MCP-CATALOG-RESOURCES` pages remain compact (`< 4,096 B`).
+    const MAX_MCP_CATALOG_RESOURCE_BYTES: usize = 4_096;
 
     #[test]
     fn test_all_mcp_resources_and_templates_documented_in_mcp_server_md() {
@@ -738,8 +740,8 @@ mod tests {
             };
             let encoded = serde_json::to_string(&resp).unwrap();
             assert!(
-                encoded.len() <= MAX_MCP_RESPONSE_BYTES,
-                "Discovery response size {} > {MAX_MCP_RESPONSE_BYTES}",
+                encoded.len() <= MAX_MCP_CATALOG_RESOURCE_BYTES,
+                "Discovery response size {} > {MAX_MCP_CATALOG_RESOURCE_BYTES}",
                 encoded.len()
             );
         }
@@ -781,8 +783,8 @@ mod tests {
             };
             let encoded = serde_json::to_string(&resp).unwrap();
             assert!(
-                encoded.len() <= MAX_MCP_RESPONSE_BYTES,
-                "Resource '{uri}' JSON-RPC frame size {} exceeds {MAX_MCP_RESPONSE_BYTES} B",
+                encoded.len() <= MAX_MCP_CATALOG_RESOURCE_BYTES,
+                "Resource '{uri}' JSON-RPC frame size {} exceeds {MAX_MCP_CATALOG_RESOURCE_BYTES} B",
                 encoded.len()
             );
         }

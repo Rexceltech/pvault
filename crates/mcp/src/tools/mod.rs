@@ -1222,10 +1222,37 @@ mod tests {
                 .as_str()
                 .expect("content[0].text"),
         )?;
-        assert_eq!(inline_json["chain_count"].as_u64(), Some(8));
-        assert_eq!(inline_json["preview_truncated"].as_bool(), Some(true));
+        assert_eq!(
+            inline_json["chains"].as_array().map(Vec::len),
+            Some(8),
+            "Under 16 KiB INV-5.1 ceiling, 8-chain multimer with rescue+epistasis retains all 8 chains + scalar buffer fields in Stage 2 without Stage 4 chain truncation"
+        );
+        assert!(inline_json["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
         let full_disk: serde_json::Value = serde_json::from_slice(&std::fs::read(&multimer_out)?)?;
         assert_eq!(full_disk["chains"].as_array().map(Vec::len), Some(8));
+        assert_eq!(
+            full_disk["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
+                .as_array()
+                .map(Vec::len),
+            Some(17)
+        );
+
+        // Default 6-chain multimer pre-flight retains all 6 chains + full 17-point titration curves in Stage 0/1!
+        let mut fasta_6 = String::new();
+        for idx in 0..6 {
+            let _ = writeln!(fasta_6, ">subunit_{idx}\nMKVLWALLVTFLAGACDEFGHIKL");
+        }
+        let inline_6 = mcp.call_tool(
+            "pvault_evaluate_construct",
+            &json!({ "fasta_query": fasta_6 }),
+        )?;
+        assert_eq!(inline_6["chains"].as_array().map(Vec::len), Some(6));
+        assert_eq!(
+            inline_6["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
+                .as_array()
+                .map(Vec::len),
+            Some(17)
+        );
         Ok(())
     }
 

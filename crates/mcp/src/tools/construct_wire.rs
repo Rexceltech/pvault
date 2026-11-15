@@ -1,4 +1,4 @@
-//! Typed MCP Wire Envelope and Deterministic `< 4,096 B` (`INV-5.1`) Compaction
+//! Typed MCP Wire Envelope and Deterministic `< 16,384 B` (`INV-5.1`) Compaction
 //! for `pvault_evaluate_construct` (`pvault_mcp::tools::construct_wire`).
 
 use crate::compaction::{MAX_MCP_RESPONSE_BYTES, ToolEnvelopeMode};
@@ -65,8 +65,8 @@ impl McpEvaluateConstructResponse {
     }
 }
 
-/// Typed wire mirror of [`CleavageMatureProfileDto`] allowing Stage 2 inline omission of
-/// duplicate `mature_n_degron` under strict `< 4,096 B` (`INV-5.1`) compaction.
+/// Typed wire mirror of [`CleavageMatureProfileDto`] allowing Stage 1/2 inline omission of
+/// duplicate `mature_n_degron` under `< 16,384 B` (`INV-5.1`) compaction.
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct McpCleavageProfileWire {
     pub(super) detected_tags: Vec<String>,
@@ -124,8 +124,65 @@ impl From<CleavageMatureProfileDto> for McpCleavageProfileWire {
     }
 }
 
-/// Typed wire mirror of [`ChainViabilityDto`] whose uncompacted serialization is 100% identical
-/// to [`ChainViabilityDto`] while supporting typed Stage 2/3/4 sub-struct bounding (`INV-5.1`).
+/// Typed wire mirror of [`IsoelectricBufferAuditDto`] whose Stage 0–1 serialization is 100%
+/// identical to [`IsoelectricBufferAuditDto`], while allowing Stage 2 to strip only the 17-point
+/// titration arrays (`charge_curve_ph55_95`, `charge_curve_3d_ph55_95`) and preserve all scalar
+/// Good's alkanesulfonate buffer fields (`charge_epps_ph85`, crash-checked escape buffers).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize)]
+pub(super) struct McpBufferAuditWire {
+    pub(super) in_precipitation_zone: bool,
+    pub(super) active_pi: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) isoelectric_point_3d: Option<f32>,
+    pub(super) net_charge_ph74: f32,
+    pub(super) charge_mes_ph60: f32,
+    pub(super) charge_epps_ph85: f32,
+    pub(super) n_to_c_charge_dipole_1d: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recommended_acidic_buffer: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recommended_acidic_charge: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recommended_basic_buffer: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) recommended_basic_charge: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) charge_curve_ph55_95: Option<[f32; 17]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) charge_curve_3d_ph55_95: Option<[f32; 17]>,
+}
+
+impl McpBufferAuditWire {
+    #[inline]
+    pub(super) fn strip_titration_curves(&mut self) {
+        self.charge_curve_ph55_95 = None;
+        self.charge_curve_3d_ph55_95 = None;
+    }
+}
+
+impl From<IsoelectricBufferAuditDto> for McpBufferAuditWire {
+    fn from(b: IsoelectricBufferAuditDto) -> Self {
+        Self {
+            in_precipitation_zone: b.in_precipitation_zone,
+            active_pi: b.active_pi,
+            isoelectric_point_3d: b.isoelectric_point_3d,
+            net_charge_ph74: b.net_charge_ph74,
+            charge_mes_ph60: b.charge_mes_ph60,
+            charge_epps_ph85: b.charge_epps_ph85,
+            n_to_c_charge_dipole_1d: b.n_to_c_charge_dipole_1d,
+            recommended_acidic_buffer: b.recommended_acidic_buffer,
+            recommended_acidic_charge: b.recommended_acidic_charge,
+            recommended_basic_buffer: b.recommended_basic_buffer,
+            recommended_basic_charge: b.recommended_basic_charge,
+            charge_curve_ph55_95: Some(b.charge_curve_ph55_95),
+            charge_curve_3d_ph55_95: b.charge_curve_3d_ph55_95,
+        }
+    }
+}
+
+/// Typed wire mirror of [`ChainViabilityDto`] whose Stage 0 serialization is 100% identical to
+/// [`ChainViabilityDto`] (aside from stripped inline variant/ortholog sequences) while supporting
+/// typed Stage 1–4 progressive bounding (`INV-5.1`).
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct McpChainViabilityWire {
     pub(super) chain_index: usize,
@@ -156,7 +213,9 @@ pub(super) struct McpChainViabilityWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) cleavage_profile: Option<McpCleavageProfileWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) buffer_audit: Option<IsoelectricBufferAuditDto>,
+    pub(super) buffer_audit: Option<McpBufferAuditWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) cropped_buffer_audit: Option<McpBufferAuditWire>,
     pub(super) chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) boundary_cap_audit: Option<TerminalBoundaryCapAuditDto>,
@@ -205,7 +264,8 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             cofactor_hints: c.cofactor_hints,
             backup_orthologs: c.backup_orthologs,
             cleavage_profile: Some(McpCleavageProfileWire::from(c.cleavage_profile)),
-            buffer_audit: Some(c.buffer_audit),
+            buffer_audit: Some(McpBufferAuditWire::from(c.buffer_audit)),
+            cropped_buffer_audit: c.cropped_buffer_audit.map(McpBufferAuditWire::from),
             chemical_liabilities: c.chemical_liabilities,
             boundary_cap_audit: Some(c.boundary_cap_audit),
             soluble_core_crop: Some(c.soluble_core_crop),
@@ -298,17 +358,35 @@ fn fits_mcp_frame_budget(
     resp: &McpEvaluateConstructResponse,
     req_id: &Value,
 ) -> anyhow::Result<bool> {
+    fits_mcp_frame_budget_with_limit(resp, req_id, MAX_MCP_RESPONSE_BYTES)
+}
+
+fn fits_mcp_frame_budget_with_limit(
+    resp: &McpEvaluateConstructResponse,
+    req_id: &Value,
+    max_bytes: usize,
+) -> anyhow::Result<bool> {
     let val = serde_json::to_value(resp)?;
     let single = ToolEnvelopeMode::TextContentOnly.wrap_tool_payload(req_id.clone(), &val)?;
     let single_len = serde_json::to_string(&single)?.len();
-    Ok(single_len < MAX_MCP_RESPONSE_BYTES)
+    Ok(single_len < max_bytes)
 }
 
 pub(super) fn compact_evaluate_construct_for_id(
     resp: &mut McpEvaluateConstructResponse,
     req_id: &Value,
 ) -> anyhow::Result<Value> {
-    // Stage 0: Strip multi-hundred-byte inline variant/ortholog sequences and cap pathological headers.
+    compact_evaluate_construct_with_limit(resp, req_id, MAX_MCP_RESPONSE_BYTES)
+}
+
+fn compact_evaluate_construct_with_limit(
+    resp: &mut McpEvaluateConstructResponse,
+    req_id: &Value,
+    max_bytes: usize,
+) -> anyhow::Result<Value> {
+    // Stage 0: Strip multi-hundred-byte inline variant/ortholog sequences and cap pathological headers;
+    // retain full untruncated chains, buffer_audit + cropped_buffer_audit ([f32; 17] curves), surface_audit,
+    // removed_functional_motifs, and epistasis (`preview_truncated = false`).
     for ch in &mut resp.report.chains {
         truncate_utf8_chars(&mut ch.header, 80);
         for v in &mut ch.recommended_variants {
@@ -324,27 +402,27 @@ pub(super) fn compact_evaluate_construct_for_id(
             truncate_utf8_chars(hdr, 80);
         }
     }
-    if fits_mcp_frame_budget(resp, req_id)? {
+    if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
         return Ok(serde_json::to_value(&*resp)?);
     }
 
     resp.preview_truncated = true;
     apply_stage1_construct_compaction(&mut resp.report);
-    if fits_mcp_frame_budget(resp, req_id)? {
+    if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
         return Ok(serde_json::to_value(&*resp)?);
     }
 
     apply_stage2_construct_compaction(resp);
-    if fits_mcp_frame_budget(resp, req_id)? {
+    if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
         return Ok(serde_json::to_value(&*resp)?);
     }
 
     apply_stage3_construct_compaction(&mut resp.report);
-    if fits_mcp_frame_budget(resp, req_id)? {
+    if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
         return Ok(serde_json::to_value(&*resp)?);
     }
 
-    apply_stage4_multimer_compaction(resp, req_id)
+    apply_stage4_multimer_compaction(resp, req_id, max_bytes)
 }
 
 fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
@@ -352,54 +430,78 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
     report
         .diagnostics
         .retain(|d| d.severity != ConstructDiagnosticSeverity::Pass);
-    report.diagnostics.truncate(12);
+    report
+        .diagnostics
+        .truncate(if is_single_chain { 16 } else { 12 });
     for d in &mut report.diagnostics {
         d.remediation = None;
         if is_single_chain {
             d.chain_header = None;
+        } else if let Some(ref mut hdr) = d.chain_header {
+            truncate_utf8_chars(hdr, 36);
         }
-        truncate_utf8_chars(&mut d.message, 96);
+        truncate_utf8_chars(&mut d.message, if is_single_chain { 120 } else { 96 });
     }
     truncate_utf8_chars(&mut report.compartment_summary, 96);
-    report.shared_pdb_assemblies.truncate(2);
+    report.shared_pdb_assemblies.truncate(4);
     if let Some(ref mut ep) = report.epistasis {
-        ep.top_couplings.truncate(3);
+        ep.top_couplings.truncate(8);
     }
     if let Some(ref mut lb) = report.batch_leaderboard {
-        lb.truncate(4);
+        lb.truncate(8);
     }
     if let Some(ref mut dms) = report.dms_window {
-        dms.top_single_mutants.truncate(3);
-        dms.top_double_mutants.truncate(2);
+        dms.top_single_mutants.truncate(6);
+        dms.top_double_mutants.truncate(4);
     }
     for ch in &mut report.chains {
-        ch.recommended_variants.clear();
-        ch.backup_orthologs.truncate(1);
-        ch.violations.truncate(4);
-        ch.inter_domain_linkers.truncate(2);
-        ch.chemical_liabilities.truncate(2);
-        ch.liability_motifs.truncate(2);
+        if !is_single_chain {
+            truncate_utf8_chars(&mut ch.header, 48);
+        }
+        ch.recommended_variants
+            .truncate(if is_single_chain { 2 } else { 1 });
+        if is_single_chain {
+            ch.backup_orthologs.truncate(1);
+        } else {
+            ch.backup_orthologs.clear();
+        }
+        ch.violations.truncate(if is_single_chain { 4 } else { 2 });
+        ch.inter_domain_linkers
+            .truncate(if is_single_chain { 2 } else { 1 });
+        ch.chemical_liabilities
+            .truncate(if is_single_chain { 4 } else { 2 });
+        ch.liability_motifs
+            .truncate(if is_single_chain { 4 } else { 2 });
         ch.compartment_hints.truncate(2);
         ch.cofactor_hints.truncate(2);
         if let Some(ref mut crop) = ch.soluble_core_crop {
             crop.topology_spans.clear();
             crop.rationale.clear();
+            // Retain `crop.removed_functional_motifs` across Stages 0..=2.
         }
-        if let Some(ref mut cp) = ch.cleavage_profile {
-            cp.mature_n_degron = None;
-        }
-        if let Some(ref mut cap) = ch.boundary_cap_audit {
-            cap.boundary_note = None;
+        if is_single_chain {
+            if let Some(ref mut cp) = ch.cleavage_profile {
+                cp.mature_n_degron = None;
+            }
+            if let Some(ref mut cap) = ch.boundary_cap_audit {
+                cap.boundary_note = None;
+            }
+        } else {
+            ch.cleavage_profile = None;
+            ch.boundary_cap_audit = None;
         }
         if let Some(ref mut surf) = ch.surface_audit {
-            surf.surface_aggregation_patches.truncate(1);
-            surf.exposed_free_cysteines.truncate(2);
-            surf.disulfide_pairs.truncate(1);
-            surf.electrostatic_patches.truncate(1);
+            let cap = if is_single_chain { 2 } else { 1 };
+            surf.surface_aggregation_patches.truncate(cap);
+            surf.exposed_free_cysteines.truncate(cap);
+            surf.disulfide_pairs.truncate(cap);
+            surf.electrostatic_patches.truncate(cap);
         }
         if let Some(ref mut rescue) = ch.construct_rescue {
             rescue.n_degron_audit.recommendation.clear();
-            rescue.pross_rescue_mutations.truncate(2);
+            rescue
+                .pross_rescue_mutations
+                .truncate(if is_single_chain { 2 } else { 1 });
             rescue.serp_patches.truncate(1);
             rescue.rescue_note = None;
         }
@@ -420,19 +522,20 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
     report.diagnostics.truncate(8);
     truncate_utf8_chars(&mut report.compartment_summary, 64);
     report.cofactor_summary.truncate(2);
-    report.shared_pdb_assemblies.clear();
+    report.shared_pdb_assemblies.truncate(2);
     if let Some(ref mut ep) = report.epistasis {
-        ep.top_couplings.truncate(2);
+        ep.top_couplings.clear();
     }
     if let Some(ref mut lb) = report.batch_leaderboard {
-        lb.truncate(2);
+        lb.truncate(4);
     }
     if let Some(ref mut dms) = report.dms_window {
-        dms.top_single_mutants.truncate(2);
-        dms.top_double_mutants.truncate(1);
+        dms.top_single_mutants.truncate(3);
+        dms.top_double_mutants.truncate(2);
     }
     let is_single_chain = report.chains.len() <= 1;
     for ch in &mut report.chains {
+        ch.recommended_variants.clear();
         ch.backup_orthologs.clear();
         ch.violations.truncate(3);
         ch.inter_domain_linkers.truncate(2);
@@ -443,9 +546,19 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
         if !is_single_chain {
             ch.cleavage_profile = None;
         }
-        ch.buffer_audit = None;
+        if let Some(ref mut buf) = ch.buffer_audit {
+            buf.strip_titration_curves();
+        }
+        if let Some(ref mut cbuf) = ch.cropped_buffer_audit {
+            cbuf.strip_titration_curves();
+        }
         ch.boundary_cap_audit = None;
-        ch.surface_audit = None;
+        if let Some(ref mut surf) = ch.surface_audit {
+            surf.surface_aggregation_patches.clear();
+            surf.exposed_free_cysteines.clear();
+            surf.disulfide_pairs.clear();
+            surf.electrostatic_patches.clear();
+        }
         if let Some(ref mut rescue) = ch.construct_rescue {
             rescue.pross_rescue_mutations.clear();
             rescue.serp_patches.clear();
@@ -456,17 +569,18 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
 
 fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
     let has_suite = report.batch_leaderboard.is_some() || report.dms_window.is_some();
-    report.diagnostics.truncate(if has_suite { 1 } else { 4 });
+    report.diagnostics.truncate(if has_suite { 2 } else { 4 });
     for d in &mut report.diagnostics {
         truncate_utf8_chars(&mut d.message, 80);
     }
     report.cofactor_summary.clear();
+    report.shared_pdb_assemblies.clear();
     truncate_utf8_chars(&mut report.compartment_summary, 48);
     if let Some(ref mut ep) = report.epistasis {
-        ep.top_couplings.truncate(1);
+        ep.top_couplings.clear();
     }
     if let Some(ref mut lb) = report.batch_leaderboard {
-        lb.truncate(1);
+        lb.truncate(2);
     }
     if let Some(ref mut dms) = report.dms_window {
         dms.top_single_mutants.truncate(1);
@@ -474,10 +588,17 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
     }
     for ch in &mut report.chains {
         ch.cleavage_profile = None;
+        ch.cropped_buffer_audit = None;
+        ch.surface_audit = None;
+        ch.construct_rescue = None;
+        ch.recommended_variants.clear();
         ch.violations.clear();
         ch.inter_domain_linkers.clear();
         ch.compartment_hints.clear();
         ch.cofactor_hints.clear();
+        if let Some(ref mut crop) = ch.soluble_core_crop {
+            crop.removed_functional_motifs.clear();
+        }
         if has_suite {
             ch.construct_fitness = None;
             ch.soluble_core_crop = None;
@@ -488,13 +609,17 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
 fn apply_stage4_multimer_compaction(
     resp: &mut McpEvaluateConstructResponse,
     req_id: &Value,
+    max_bytes: usize,
 ) -> anyhow::Result<Value> {
     resp.report.diagnostics.truncate(2);
     for ch in &mut resp.report.chains {
+        ch.buffer_audit = None;
         ch.construct_rescue = None;
         ch.soluble_core_crop = None;
     }
-    if fits_mcp_frame_budget(resp, req_id)? {
+    if fits_mcp_frame_budget(resp, req_id)?
+        && fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)?
+    {
         return Ok(serde_json::to_value(&*resp)?);
     }
     resp.chain_count = Some(resp.report.chains.len());
@@ -506,16 +631,165 @@ fn apply_stage4_multimer_compaction(
         };
         (rank, ch.chain_index)
     });
-    for max_chains in [2usize, 1, 0] {
+    for max_chains in [4usize, 2, 1, 0] {
         if resp.report.chains.len() > max_chains {
             resp.report.chains.truncate(max_chains);
         }
         if max_chains == 0 {
             resp.report.diagnostics.clear();
         }
-        if fits_mcp_frame_budget(resp, req_id)? {
+        if fits_mcp_frame_budget_with_limit(resp, req_id, max_bytes)? {
             return Ok(serde_json::to_value(&*resp)?);
         }
     }
     Ok(serde_json::to_value(&*resp)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::biophysics::{
+        RemovedFunctionalMotifDto, compute_soluble_core_crop, evaluate_cleavage_and_mature_profile,
+        evaluate_isoelectric_buffer_audit, evaluate_terminal_boundary_caps,
+    };
+    use pvault_core::types::Residue;
+    use serde_json::json;
+
+    fn make_stage2_test_report() -> ConstructAuditReportDto {
+        let seq: Vec<Residue> = "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP"
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let mut crop = compute_soluble_core_crop(&seq);
+        crop.crop_applied = true;
+        crop.recommended_start_pos = 16;
+        crop.recommended_end_pos = 60;
+        crop.removed_functional_motifs
+            .push(RemovedFunctionalMotifDto {
+                motif_id: "myristoylation_n_gly".to_owned(),
+                name: "N-myristoylation".to_owned(),
+                span_1based: [1, 6],
+            });
+        let chain = ChainViabilityDto {
+            chain_index: 0,
+            chain_id: 1,
+            header: "Q9SCY5".to_owned(),
+            seq_len: seq.len(),
+            matched_accession: Some("Q9SCY5".to_owned()),
+            matched_seq_id: Some(0),
+            cluster_id: Some(0),
+            family_name: None,
+            neff: 32.0,
+            homolog_count: 40,
+            has_signal_peptide: false,
+            signal_peptide_cleavage_pos: None,
+            tm_helices: 0,
+            coiled_coils: 0,
+            longest_idr: 30,
+            max_hydro_19: 0.4,
+            gravy: -0.6,
+            cys_count: 1,
+            aliphatic_index: 65.0,
+            net_charge_ph74: -6.0,
+            status: ConstructPreFlightStatus::Warning,
+            liability_motifs: Vec::new(),
+            compartment_hints: Vec::new(),
+            cofactor_hints: Vec::new(),
+            backup_orthologs: Vec::new(),
+            cleavage_profile: evaluate_cleavage_and_mature_profile(
+                &seq,
+                ConstructCompartmentIntent::Cytosolic,
+            ),
+            buffer_audit: evaluate_isoelectric_buffer_audit(&seq),
+            cropped_buffer_audit: Some(evaluate_isoelectric_buffer_audit(&seq[15..])),
+            chemical_liabilities: Vec::new(),
+            boundary_cap_audit: evaluate_terminal_boundary_caps(&seq, 1, 60),
+            soluble_core_crop: crop,
+            inter_domain_linkers: Vec::new(),
+            recommended_variants: Vec::new(),
+            violations: Vec::new(),
+            construct_fitness: None,
+            surface_audit: Some(ChainSurfaceAuditDto::default()),
+            construct_rescue: None,
+        };
+        ConstructAuditReportDto {
+            vault: None,
+            status: ConstructPreFlightStatus::Warning,
+            error_count: 0,
+            warning_count: 1,
+            info_count: 0,
+            skipped_count: 0,
+            pass_count: 0,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            novelty_status: ConstructNoveltyStatus::None,
+            paired_species_count: 0,
+            operon_pair_count: 0,
+            compartment_conflict: false,
+            compartment_summary: "Cytosolic".to_owned(),
+            cofactor_summary: Vec::new(),
+            shared_pdb_assemblies: Vec::new(),
+            diagnostics: Vec::new(),
+            chains: vec![chain],
+            epistasis_gating_mode: None,
+            epistasis: None,
+            batch_leaderboard: None,
+            dms_window: None,
+        }
+    }
+
+    #[test]
+    fn stage2_strips_curves_while_retaining_scalar_cropped_buffer_and_motifs_until_stage3() {
+        let report = make_stage2_test_report();
+
+        let mut resp =
+            McpEvaluateConstructResponse::from_report("test".to_owned(), Some(0), report);
+        let stage0_val = compact_evaluate_construct_for_id(&mut resp.clone(), &json!(1)).unwrap();
+        assert_eq!(
+            stage0_val["chains"][0]["buffer_audit"]["charge_curve_ph55_95"]
+                .as_array()
+                .map(Vec::len),
+            Some(17)
+        );
+        assert_eq!(
+            stage0_val["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
+                .as_array()
+                .map(Vec::len),
+            Some(17)
+        );
+        assert!(stage0_val["chains"][0]["buffer_audit"]["charge_epps_ph85"].is_number());
+
+        apply_stage1_construct_compaction(&mut resp.report);
+        apply_stage2_construct_compaction(&mut resp);
+        let stage2_val = serde_json::to_value(&resp).unwrap();
+        assert!(
+            stage2_val["chains"][0]["buffer_audit"]
+                .get("charge_curve_ph55_95")
+                .is_none()
+        );
+        assert!(
+            stage2_val["chains"][0]["cropped_buffer_audit"]
+                .get("charge_curve_ph55_95")
+                .is_none()
+        );
+        assert!(stage2_val["chains"][0]["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
+        assert_eq!(
+            stage2_val["chains"][0]["soluble_core_crop"]["removed_functional_motifs"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        apply_stage3_construct_compaction(&mut resp.report);
+        let stage3_val = serde_json::to_value(&resp).unwrap();
+        assert!(
+            stage3_val["chains"][0]
+                .get("cropped_buffer_audit")
+                .is_none()
+        );
+        assert!(
+            stage3_val["chains"][0]["soluble_core_crop"]
+                .get("removed_functional_motifs")
+                .is_none()
+        );
+    }
 }

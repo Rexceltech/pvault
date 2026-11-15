@@ -737,9 +737,19 @@ fn test_multi_turn_agent_exploration_and_response_size_gate() -> anyhow::Result<
 
 #[test]
 fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
-    let raw_sto = build_sample_stockholm();
+    let mut wide_sto = String::from("# STOCKHOLM 1.0\n#=GF ID WideCompaction\n#=GF AC PF90999.1\n");
+    let wide_seq = "ACDEFGHIKLMNPQRSTVWY".repeat(12);
+    for seq_idx in 0..64 {
+        let name = format!("WIDE_{seq_idx:03}/1-240");
+        let _ = writeln!(
+            wide_sto,
+            "#=GS {name} DE TaxID=9606 Wide multidomain cytosolic test protein record {seq_idx} with rich metadata"
+        );
+        let _ = writeln!(wide_sto, "{name} {wide_seq}");
+    }
+    wide_sto.push_str("//\n");
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(raw_sto.as_bytes()), |cluster| {
+    parse_stockholm_stream(Cursor::new(wide_sto.as_bytes()), |cluster| {
         writer.add_cluster(cluster)
     })?;
 
@@ -755,8 +765,8 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
     let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
     let mut server = McpServer::new(reader);
 
-    // Request limit=16 with wide inline fields (`include: ["sequence", "biophysics", "description", "histograms"]`)
-    // so dual-envelope (and raw 16-record array) exceeds 4096 bytes,
+    // Request limit=64 with wide 240-aa inline fields (`include: ["sequence", "biophysics", "description", "histograms"]`)
+    // so dual-envelope (and raw 64-record array) exceeds 16,384 bytes,
     // triggering Stage B envelope deduplication + progressive array tail trimming.
     let resp_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
@@ -765,7 +775,7 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
         params: json!({
             "name": "pvault_filter_metadata",
             "arguments": {
-                "limit": 16,
+                "limit": 64,
                 "sort": "soluble",
                 "include": ["sequence", "biophysics", "description", "histograms"]
             }
@@ -786,12 +796,12 @@ fn test_stage_b_adaptive_compaction_and_paging_handoff() -> anyhow::Result<()> {
         .expect("content[0].text present");
     let payload: Value = serde_json::from_str(inner_text)?;
     let handle_id = payload["handle_id"].as_str().expect("handle_id preserved");
-    assert_eq!(payload["matched_seq_count"].as_u64(), Some(48));
+    assert_eq!(payload["matched_seq_count"].as_u64(), Some(64));
     assert_eq!(payload["sort"].as_str(), Some("gravy_asc"));
     assert_eq!(payload["preview_truncated"].as_bool(), Some(true));
     assert_eq!(payload["has_more"].as_bool(), Some(true));
     let returned = payload["returned_count"].as_u64().expect("returned_count");
-    assert!(returned > 0 && returned < 16);
+    assert!(returned > 0 && returned < 64);
     assert_eq!(
         payload["records"].as_array().map(Vec::len),
         Some(usize::try_from(returned).unwrap())
@@ -1370,7 +1380,7 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
             && d["severity"].as_str() == Some("error")
     }));
 
-    // 3. FLZ1 (cluster 1): MCP soluble_core_crop protects C101..C128 + 6-aa cap (68..=134) within < 4096 B!
+    // 3. FLZ1 (cluster 1, 1D-only without .p3d): hard-abstains from IDR cropping (1..=177) + emits SOLUBLE_CORE_CROP_SKIPPED!
     let raw_flz1 = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_owned(),
         id: json!(403),
@@ -1386,12 +1396,100 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
         &json!({ "cluster_id": 1, "construct_seq": flz1 }),
     )?;
     assert_eq!(
+        flz1_mcp["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
         flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_start_pos"].as_u64(),
-        Some(68)
+        Some(1)
     );
     assert_eq!(
         flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_end_pos"].as_u64(),
-        Some(134)
+        Some(177)
+    );
+    assert!(
+        flz1_mcp["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
+    );
+    Ok(())
+}
+
+#[test]
+fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyhow::Result<()> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (server, _) = build_wave4_mcp_server(tmp.path(), flz1)?;
+
+    let p3d_path = tmp.path().join("structures.p3d");
+    let flz1_res: Vec<Residue> = flz1.bytes().filter_map(Residue::from_ascii).collect();
+    let angles = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); flz1_res.len()];
+    let atoms0 = synthesize_ideal_backbone(&flz1_res, &angles);
+    let mut frame0 = AnchoredTorsionFrame::from_cartesian(&flz1_res, &atoms0, None)?;
+    frame0.quality_q = (0..flz1_res.len())
+        .map(|idx| if (73..128).contains(&idx) { 88u8 } else { 32u8 })
+        .collect();
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "Q9FGQ9/1-177".to_owned(),
+        secondary_accession: Some("Q9FGQ9".to_owned()),
+        description: "FLZ1".to_owned(),
+        tax_id: TaxId::new(3702),
+        residues: flz1_res,
+        span: CanonicalSpan0::from_raw(0, 177).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 88,
+        col1_worst_quality_q: 32,
+        states_3di: extract_3di_sequence(&atoms0),
+        state0_frame: frame0,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+    let p3d_reader = std::sync::Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let mut server_3d = server.with_structure_vault(p3d_reader);
+    let flz1_3d_mcp = server_3d.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 1, "construct_seq": flz1 }),
+    )?;
+    assert_eq!(
+        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_start_pos"].as_u64(),
+        Some(66),
+        "micro-snap steps N-terminus from Tyr68 to Ser66 to avoid aromatic N-degron"
+    );
+    assert_eq!(
+        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_end_pos"].as_u64(),
+        Some(135),
+        "micro-snap steps C-terminus from Glu134 (penultimate Ile133) to Arg135 to avoid hydrophobic C-plug"
+    );
+    assert!(flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
+    assert_eq!(
+        flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
+            .as_array()
+            .map(Vec::len),
+        Some(17)
     );
     Ok(())
 }
@@ -1486,7 +1584,7 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
     assert!(unanchored_val["info_count"].as_u64().unwrap_or(0) >= 2);
     assert_eq!(unanchored_val["cluster_id"].as_u64(), Some(0));
 
-    // 2. 16-chain heterocomplex stays strictly below 4,096 B (`INV-5.1`) over JSON-RPC.
+    // 2. 16-chain heterocomplex stays strictly below 16,384 B (`INV-5.1`) over JSON-RPC.
     let mut fasta_16 = String::new();
     for idx in 0..16usize {
         use std::fmt::Write as _;
@@ -1503,7 +1601,7 @@ fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> an
     })?;
     assert!(
         raw_16.len() < MAX_MCP_RESPONSE_BYTES,
-        "16-chain MCP response exceeded 4096 B: {} B",
+        "16-chain MCP response exceeded {MAX_MCP_RESPONSE_BYTES} B: {} B",
         raw_16.len()
     );
     Ok(())

@@ -242,6 +242,51 @@ impl DiagnosticActionKind {
 
 impl_str_backed_enum_traits!(DiagnosticActionKind);
 
+/// Slice applicability state for chain-scoped diagnostics (`INV-AUDIT-SLICE-ROLLUP-1`).
+///
+/// Niche-optimized (`size_of::<Option<ConstructDiagnosticState>>() == 1`):
+/// - `Both`: applies identically to both `MatureRaw` and `CroppedCore` (or when `crop_applied == false`).
+/// - `RawOnly`: present only on the uncropped `MatureRaw` sequence (removed by `CroppedCore`).
+/// - `CroppedOnly`: emerges only when `CroppedCore` is active (excluded from default `MatureRaw` rollup).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstructDiagnosticState {
+    Both = 1,
+    RawOnly = 2,
+    CroppedOnly = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<ConstructDiagnosticState>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ConstructDiagnosticState>>() == 1);
+
+impl ConstructDiagnosticState {
+    /// Returns the canonical lowercase `snake_case` wire string for this diagnostic state.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::RawOnly => "raw_only",
+            Self::CroppedOnly => "cropped_only",
+        }
+    }
+
+    /// Parses a wire string token into a typed [`ConstructDiagnosticState`].
+    #[inline]
+    #[must_use]
+    pub fn from_str_token(raw: &str) -> Option<Self> {
+        match raw {
+            "both" => Some(Self::Both),
+            "raw_only" => Some(Self::RawOnly),
+            "cropped_only" => Some(Self::CroppedOnly),
+            _ => None,
+        }
+    }
+}
+
+impl_str_backed_enum_traits!(ConstructDiagnosticState);
+
 /// Conserved MSA or cofactor-contact column defect detected on a construct chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConstructColumnViolationDto {
@@ -290,6 +335,8 @@ pub struct ChainViabilityDto {
     pub backup_orthologs: Vec<OrthologBackupDto>,
     pub cleavage_profile: CleavageMatureProfileDto,
     pub buffer_audit: IsoelectricBufferAuditDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
     pub chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     pub boundary_cap_audit: TerminalBoundaryCapAuditDto,
     pub soluble_core_crop: SolubleCoreCropDto,
@@ -329,6 +376,8 @@ pub struct ConstructDiagnosticItemDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct_state: Option<ConstructDiagnosticState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span_1based: Option<[u16; 2]>,
     pub code: String,
     pub message: String,
@@ -341,6 +390,132 @@ pub struct ConstructDiagnosticItemDto {
 }
 
 impl ConstructDiagnosticItemDto {
+    /// Constructs a chain-scoped diagnostic row (leave `construct_state` unset prior to two-slice reconciliation).
+    #[inline]
+    #[must_use]
+    pub fn for_chain(
+        chain: &ChainViabilityDto,
+        severity: ConstructDiagnosticSeverity,
+        category: ConstructDiagnosticCategory,
+        span_1based: Option<[u16; 2]>,
+        code: &str,
+        message: String,
+    ) -> Self {
+        Self {
+            severity,
+            category,
+            chain_index: Some(chain.chain_index),
+            chain_header: Some(chain.header.clone()),
+            construct_state: None,
+            span_1based,
+            code: code.to_owned(),
+            message,
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        }
+    }
+
+    /// Constructs a chain-scoped input-validation diagnostic before [`ChainViabilityDto`] assembly.
+    #[inline]
+    #[must_use]
+    pub fn for_chain_header(
+        chain_index: usize,
+        header: &str,
+        severity: ConstructDiagnosticSeverity,
+        category: ConstructDiagnosticCategory,
+        span_1based: Option<[u16; 2]>,
+        code: &str,
+        message: String,
+    ) -> Self {
+        Self {
+            severity,
+            category,
+            chain_index: Some(chain_index),
+            chain_header: Some(header.to_owned()),
+            construct_state: Some(ConstructDiagnosticState::Both),
+            span_1based,
+            code: code.to_owned(),
+            message,
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        }
+    }
+
+    /// Constructs an assembly/report-scoped diagnostic row (`chain_index: None`, `construct_state: None`).
+    #[inline]
+    #[must_use]
+    pub fn for_complex(
+        severity: ConstructDiagnosticSeverity,
+        category: ConstructDiagnosticCategory,
+        code: &str,
+        message: String,
+    ) -> Self {
+        Self {
+            severity,
+            category,
+            chain_index: None,
+            chain_header: None,
+            construct_state: None,
+            span_1based: None,
+            code: code.to_owned(),
+            message,
+            remediation: None,
+            action_kind: None,
+            action_payload: None,
+        }
+    }
+
+    /// Attaches optional remediation prose.
+    #[inline]
+    #[must_use]
+    pub fn with_remediation(mut self, remediation: impl Into<String>) -> Self {
+        self.remediation = Some(remediation.into());
+        self
+    }
+
+    /// Attaches optional remediation prose from an `Option<String>`.
+    #[inline]
+    #[must_use]
+    pub fn with_opt_remediation(mut self, remediation: Option<String>) -> Self {
+        self.remediation = remediation;
+        self
+    }
+
+    /// Attaches a typed one-click remediation action and payload.
+    #[inline]
+    #[must_use]
+    pub fn with_action(mut self, kind: DiagnosticActionKind, payload: impl Into<String>) -> Self {
+        self.action_kind = Some(kind.into());
+        self.action_payload = Some(payload.into());
+        self
+    }
+
+    /// Attaches an optional action kind and payload pair.
+    #[inline]
+    #[must_use]
+    pub fn with_opt_action(mut self, kind: Option<String>, payload: Option<String>) -> Self {
+        self.action_kind = kind;
+        self.action_payload = payload;
+        self
+    }
+
+    /// Explicitly stamps [`Self::construct_state`].
+    #[inline]
+    #[must_use]
+    pub const fn with_state(mut self, state: ConstructDiagnosticState) -> Self {
+        self.construct_state = Some(state);
+        self
+    }
+
+    /// Returns `true` when this diagnostic is active under the default `MatureRaw` rollup (`INV-AUDIT-SLICE-ROLLUP-1`).
+    #[inline]
+    #[must_use]
+    pub fn is_active_in_raw_rollup(&self) -> bool {
+        self.construct_state != Some(ConstructDiagnosticState::CroppedOnly)
+    }
+
     /// Parses [`Self::action_kind`] into a typed [`DiagnosticActionKind`] when present.
     #[must_use]
     pub fn action_kind_enum(&self) -> Option<DiagnosticActionKind> {

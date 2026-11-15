@@ -1,7 +1,7 @@
 //! Deterministic Three-Stage MCP Response Compaction & Paging Handoff (`pvault_mcp::compaction`).
 //!
-//! Enforces `INV-5.1` (`< MAX_MCP_RESPONSE_BYTES` = 4,096 UTF-8 bytes on all runtime JSON-RPC
-//! frames) and `MAX_MCP_TOOLS_LIST_BYTES` (8,192 UTF-8 bytes on the static `tools/list` schema
+//! Enforces `INV-5.1` (`< MAX_MCP_RESPONSE_BYTES` = 16,384 UTF-8 bytes on all runtime JSON-RPC
+//! frames) and `MAX_MCP_TOOLS_LIST_BYTES` (16,384 UTF-8 bytes on the static `tools/list` schema
 //! discovery handshake) without discarding computed `ResultSetHandleId` references or scalar
 //! summary telemetry.
 
@@ -9,11 +9,11 @@ use crate::protocol::JsonRpcResponse;
 use serde_json::{Map, Value, json};
 
 /// Hard upper bound on any runtime MCP JSON-RPC response (`tools/call`, `initialize`, `ping`, errors).
-pub const MAX_MCP_RESPONSE_BYTES: usize = 4096;
+pub const MAX_MCP_RESPONSE_BYTES: usize = 16_384;
 
-/// Static schema discovery ceiling for `tools/list` (`8 KiB`, `INV-MCP-SURFACE-8`) so all 8 tools
+/// Static schema discovery ceiling for `tools/list` (`16 KiB`, `INV-MCP-SURFACE-8`) so all 8 tools
 /// carry explicit JSON Schema parameter types and self-contained usage descriptions.
-pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 8_192;
+pub const MAX_MCP_TOOLS_LIST_BYTES: usize = 16_384;
 
 /// Ordered list of preview array keys eligible for progressive tail trimming in Stage B.
 const TRIMMABLE_PREVIEW_ARRAY_KEYS: &[&str] = &[
@@ -314,7 +314,7 @@ mod tests {
 
     #[test]
     fn stage_b2_trims_fragmented_polymer_gap_runs_preserving_scalar_geometry() {
-        let gap_runs: Vec<Value> = (1..=150u16)
+        let gap_runs: Vec<Value> = (1..=520u16)
             .map(|k| json!({ "atom_idx": k * 2, "missing_residues": 3 }))
             .collect();
         let payload = json!({
@@ -339,7 +339,7 @@ mod tests {
             .expect("Stage B text envelope");
         let inner: Value = serde_json::from_str(inner_text).expect("valid inner JSON");
         assert_eq!(inner["preview_truncated"], json!(true));
-        assert_eq!(inner["polymer_gap_run_count"], json!(150));
+        assert_eq!(inner["polymer_gap_run_count"], json!(520));
         assert_eq!(inner["tm_score"], json!(0.9412));
         assert_eq!(inner["global_lddt"], json!(0.9185));
         assert_eq!(inner["rmsd"], json!(0.412));
@@ -347,6 +347,6 @@ mod tests {
             .as_array()
             .expect("retained gap runs array")
             .len();
-        assert!(retained > 0 && retained < 150);
+        assert!(retained > 0 && retained < 520);
     }
 }

@@ -521,6 +521,7 @@ fn build_spatial_summary_and_hotspots(
         dipole_per_100aa: sap_elec.dipole_per_100aa,
         high_viscosity_dipole_risk: sap_elec.high_viscosity_dipole_risk,
         isoelectric_point_3d: sap_elec.isoelectric_point_3d,
+        cropped_isoelectric_point_3d: sap_elec.cropped_isoelectric_point_3d,
         protected_interface_residues_count: sap_elec.protected_interface_residues_count,
     };
 

@@ -615,8 +615,9 @@ fn test_propka_domain_spec_insufficient_coverage_and_zero_perturbation_identity(
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 8] = [
+    let prod_files: [(&str, &str); 9] = [
         ("mod.rs", include_str!("mod.rs")),
+        ("contacts.rs", include_str!("contacts.rs")),
         ("dto.rs", include_str!("dto.rs")),
         ("exposure.rs", include_str!("exposure.rs")),
         (
@@ -963,5 +964,97 @@ fn test_serp_break_isolation_and_uncanonicalized_gap_runs() {
     assert_eq!(
         spec.evaluate_stage2_match_with_gaps(&val_seq, &gapped_sheet, 0, &messy_gaps),
         spec.evaluate_stage2_match_with_gaps(&val_seq, &gapped_sheet, 0, &canon_gaps)
+    );
+}
+
+#[test]
+fn test_wave6_long_range_ca_contact_mask_and_dual_cropped_propka_domain() {
+    let n = 80usize;
+    let mut seq = vec![Residue::A; n];
+    // Acidic N-tail (0..20) + basic folded core (20..80) so MatureRaw vs CroppedCore pI_3D diverge cleanly.
+    for r in &mut seq[0..20] {
+        *r = Residue::E;
+    }
+    for r in &mut seq[25..35] {
+        *r = Residue::K;
+    }
+    let mut atoms: Vec<BackboneResidueAtoms> = (0..n)
+        .map(|idx| {
+            #[expect(clippy::cast_precision_loss, reason = "test index <= 80 fits in f32")]
+            let x = (idx as f32) * 15.0;
+            BackboneResidueAtoms {
+                n: [x - 1.0, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.0, 0.0, 0.0],
+                o: [x + 1.5, 1.0, 0.0],
+                cb: [x, 1.5, 0.0],
+            }
+        })
+        .collect();
+    // Bring core atom 22 and atom 60 within 5.5 A (|60 - 22| = 38 >= 12 -> anchored!).
+    atoms[60].ca = [atoms[22].ca[0], 5.5, 0.0];
+    // Bring spaghetti N-tail atom 2 (pLDDT = 35 < 50) within 5.0 A of core atom 40 -> must NOT anchor either!
+    atoms[2].ca = [atoms[40].ca[0], -5.0, 0.0];
+    // Bring short-range neighbor atom 52 within 4.5 A of isolated core atom 48 (|52 - 48| = 4 < 12) -> must NOT anchor either!
+    atoms[52].ca = [atoms[48].ca[0] + 4.5, 0.0, 0.0];
+
+    let mut plddt = vec![88u8; n];
+    for q in &mut plddt[0..20] {
+        *q = 35;
+    }
+    let mask_aabb = compute_long_range_ca_contact_mask(
+        &atoms,
+        &[],
+        PerResidue3dQuality::PredictedPlddt(&plddt),
+        12,
+        8.0,
+    );
+    assert!(mask_aabb[22] && mask_aabb[60]);
+    assert!(
+        !mask_aabb[2] && !mask_aabb[40],
+        "pLDDT < 50 spaghetti tail atom 2 must neither self-anchor nor anchor core atom 40"
+    );
+    assert!(
+        !mask_aabb[48] && !mask_aabb[52],
+        "Short-range |i - j| = 4 < 12 contact must not anchor"
+    );
+
+    // Also verify < 64 direct scan path agrees identically on a 48-atom slice (atoms 20..68).
+    let mask_short = compute_long_range_ca_contact_mask(
+        &atoms[20..68],
+        &[],
+        PerResidue3dQuality::PredictedPlddt(&plddt[20..68]),
+        12,
+        8.0,
+    );
+    assert!(mask_short[2] && mask_short[40]);
+    assert!(!mask_short[28] && !mask_short[32]);
+
+    // Single-pass dual PROPKA-lite pI_3D: full 0..80 (acidic tail + basic core) vs cropped 20..80 (basic core only).
+    let full_mask = vec![true; n];
+    let mut cropped_mask = vec![false; n];
+    cropped_mask[20..n].fill(true);
+    let (_, dual_summary) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        quality_track: PerResidue3dQuality::PredictedPlddt(&plddt),
+        propka_domain: PropkaDomainSpec::MatureConstructSlice {
+            atom_in_mature_mask: &full_mask,
+            unmodeled_mature_residues: &[],
+        },
+        cropped_propka_domain: PropkaDomainSpec::MatureConstructSlice {
+            atom_in_mature_mask: &cropped_mask,
+            unmodeled_mature_residues: &[],
+        },
+        ..HseSapInput::new(&atoms)
+    });
+    let raw_pi_3d = dual_summary
+        .isoelectric_point_3d
+        .expect("MatureRaw pI_3D present");
+    let crop_pi_3d = dual_summary
+        .cropped_isoelectric_point_3d
+        .expect("CroppedCore pI_3D present");
+    assert!(
+        raw_pi_3d < 5.5 && crop_pi_3d > 9.5,
+        "Removing 20 Glu N-tail must shift cropped_isoelectric_point_3d BASIC ({raw_pi_3d} -> {crop_pi_3d})"
     );
 }

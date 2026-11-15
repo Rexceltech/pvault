@@ -338,7 +338,7 @@ impl<S: VaultStorage> McpServer<S> {
     /// Tool 7: `pvault_evaluate_construct`
     /// Delegates monomer, multimer, *de novo*, batch-leaderboard, and windowed-DMS construct evaluation
     /// directly to [`VaultService::audit_construct`], serializes uncompacted exports when `output_path`
-    /// is provided, and enforces deterministic typed `< 4,096 B` (`INV-5.1`) compaction.
+    /// is provided, and enforces deterministic typed `< 16,384 B` (`INV-5.1`) compaction.
     pub(crate) fn tool_evaluate_construct_for_id(
         &self,
         args: &Value,

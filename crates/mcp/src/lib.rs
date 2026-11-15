@@ -2,7 +2,7 @@
 //!
 //! Architecture & Invariants:
 //! 1. No MCP `tools/call` response may ever return unbounded raw sequence lists, full FASTA dumps, or raw 3D
-//!    coordinate arrays exceeding **4096 bytes** (`MAX_MCP_RESPONSE_BYTES`) into the LLM context window.
+//!    coordinate arrays exceeding **16,384 bytes** (`MAX_MCP_RESPONSE_BYTES`) into the LLM context window.
 //!    Static `tools/list` schema discovery is bounded by `MAX_MCP_TOOLS_LIST_BYTES` (`16,384` bytes).
 //! 2. Multi-record queries return:
 //!    - A lightweight `ResultSetHandleId` (backed by a bounded `ResultSetStore` of `RoaringBitmap`s,
@@ -460,7 +460,7 @@ impl<S: VaultStorage> McpServer<S> {
         }
     }
 
-    /// Dispatches a JSON-RPC 2.0 request, enforcing `< MAX_MCP_RESPONSE_BYTES` (`4096 B`) on `tools/call`
+    /// Dispatches a JSON-RPC 2.0 request, enforcing `< MAX_MCP_RESPONSE_BYTES` (`16384 B`) on `tools/call`
     /// and `< MAX_MCP_TOOLS_LIST_BYTES` (`16384 B`) on static `tools/list` schema discovery.
     pub fn handle_jsonrpc(&mut self, req: JsonRpcRequest) -> anyhow::Result<String> {
         match req.method.as_str() {

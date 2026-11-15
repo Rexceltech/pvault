@@ -9,7 +9,7 @@ mod surface_and_evolution;
 
 pub(super) use surface_and_evolution::append_novelty_diagnostics;
 
-use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto};
+use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState};
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
     append_chain_disorder_and_gravy_diagnostics, append_chain_linker_diagnostics,
@@ -25,11 +25,14 @@ use surface_and_evolution::{
 pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) chain: &'a ChainViabilityDto,
     pub(super) intent: ConstructCompartmentIntent,
+    pub(super) is_multimer: bool,
     pub(super) include_rescue: bool,
     pub(super) nglyc_spans: &'a [[u16; 2]],
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) post_sp_cys_count: u16,
     pub(super) fitness_abstained_pct_id: Option<f32>,
+    pub(super) crop_abstention_reason: Option<&'a str>,
+    pub(super) is_cropped_slice: bool,
 }
 
 pub(super) fn build_single_chain_diagnostics(
@@ -37,7 +40,12 @@ pub(super) fn build_single_chain_diagnostics(
 ) -> Vec<ConstructDiagnosticItemDto> {
     let mut out = Vec::new();
     append_chain_cleavage_tag_diagnostics(input.chain, &mut out);
-    append_chain_nterm_and_cap_diagnostics(input.chain, input.intent, &mut out);
+    append_chain_nterm_and_cap_diagnostics(
+        input.chain,
+        input.intent,
+        input.is_cropped_slice,
+        &mut out,
+    );
     append_chain_linker_diagnostics(input.chain, &mut out);
     append_chain_signal_and_tm_diagnostics(
         input.chain,
@@ -45,10 +53,16 @@ pub(super) fn build_single_chain_diagnostics(
         input.quaternary_interface_mask,
         &mut out,
     );
-    append_chain_disorder_and_gravy_diagnostics(input.chain, input.intent, &mut out);
+    append_chain_disorder_and_gravy_diagnostics(
+        input.chain,
+        input.intent,
+        input.crop_abstention_reason,
+        &mut out,
+    );
     append_chain_buffer_and_chemical_diagnostics(
         input.chain,
         input.intent,
+        input.is_multimer,
         input.nglyc_spans,
         &mut out,
     );
@@ -67,6 +81,72 @@ pub(super) fn build_single_chain_diagnostics(
     out
 }
 
+pub(super) fn reconcile_two_slice_chain_diagnostics(
+    mut raw_diags: Vec<ConstructDiagnosticItemDto>,
+    cropped_diags_opt: Option<Vec<ConstructDiagnosticItemDto>>,
+) -> Vec<ConstructDiagnosticItemDto> {
+    let Some(cropped_diags) = cropped_diags_opt else {
+        for d in &mut raw_diags {
+            d.construct_state
+                .get_or_insert(ConstructDiagnosticState::Both);
+        }
+        return raw_diags;
+    };
+
+    let mut used_cropped = vec![false; cropped_diags.len()];
+    let mut out = Vec::with_capacity(raw_diags.len() + cropped_diags.len());
+
+    for mut r in raw_diags {
+        if r.construct_state.is_some() {
+            out.push(r);
+            continue;
+        }
+        let exact_match = cropped_diags.iter().enumerate().position(|(idx, c)| {
+            !used_cropped[idx]
+                && c.construct_state.is_none()
+                && c.code == r.code
+                && c.severity == r.severity
+                && c.span_1based == r.span_1based
+                && c.message == r.message
+                && c.remediation == r.remediation
+        });
+        let matched_idx = exact_match.or_else(|| {
+            matches!(
+                r.severity,
+                ConstructDiagnosticSeverity::Pass | ConstructDiagnosticSeverity::Skipped
+            )
+            .then(|| {
+                cropped_diags.iter().enumerate().position(|(idx, c)| {
+                    !used_cropped[idx]
+                        && c.construct_state.is_none()
+                        && c.code == r.code
+                        && c.severity == r.severity
+                        && c.message == r.message
+                        && c.remediation == r.remediation
+                })
+            })
+            .flatten()
+        });
+        if let Some(idx) = matched_idx {
+            used_cropped[idx] = true;
+            r.construct_state = Some(ConstructDiagnosticState::Both);
+        } else {
+            r.construct_state = Some(ConstructDiagnosticState::RawOnly);
+        }
+        out.push(r);
+    }
+
+    for (idx, mut c) in cropped_diags.into_iter().enumerate() {
+        if !used_cropped[idx] {
+            c.construct_state
+                .get_or_insert(ConstructDiagnosticState::CroppedOnly);
+            out.push(c);
+        }
+    }
+
+    out
+}
+
 pub(super) fn make_chain_pass_diagnostic(
     chain: &ChainViabilityDto,
     category: ConstructDiagnosticCategory,
@@ -79,16 +159,12 @@ pub(super) fn make_chain_pass_diagnostic(
         (cp.mature_end_1based >= cp.mature_start_1based && cp.mature_end_1based >= 1)
             .then_some([cp.mature_start_1based, cp.mature_end_1based])
     });
-    ConstructDiagnosticItemDto {
-        severity: ConstructDiagnosticSeverity::Pass,
+    ConstructDiagnosticItemDto::for_chain(
+        chain,
+        ConstructDiagnosticSeverity::Pass,
         category,
-        chain_index: Some(chain.chain_index),
-        chain_header: Some(chain.header.clone()),
-        span_1based: resolved_span,
-        code: code.to_owned(),
+        resolved_span,
+        code,
         message,
-        remediation: None,
-        action_kind: None,
-        action_payload: None,
-    }
+    )
 }

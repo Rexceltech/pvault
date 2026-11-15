@@ -30,10 +30,11 @@ pub use audit::{
     ChainSurfaceAuditDto, ChainViabilityDto, Cluster3dConstructEvalRequest, ClusterRescueEvalSpec,
     ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
     ConstructColumnViolationDto, ConstructDefectKind, ConstructDiagnosticItemDto,
-    ConstructNoveltyStatus, DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto,
-    PreparedCluster3dConstructAudit, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
-    TolerantParsedChains, VariantSynthesisContext, parse_audit_chains_tolerant,
-    synthesize_variant_panel_from_components, synthesize_variant_panel_with_context,
+    ConstructDiagnosticState, ConstructNoveltyStatus, DEFAULT_MAX_ACTIVE_COLS,
+    DiagnosticActionKind, OrthologBackupDto, PreparedCluster3dConstructAudit, SharedPdbAssemblyDto,
+    SynthesizedConstructVariantDto, TolerantParsedChains, VariantSynthesisContext,
+    parse_audit_chains_tolerant, synthesize_variant_panel_from_components,
+    synthesize_variant_panel_with_context,
 };
 pub use catalog::{
     ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,

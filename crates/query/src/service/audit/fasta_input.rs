@@ -36,21 +36,17 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
     if trimmed.is_empty() {
         return TolerantParsedChains {
             chains: Vec::new(),
-            diagnostics: vec![ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Error,
-                category: ConstructDiagnosticCategory::InputValidation,
-                chain_index: None,
-                chain_header: None,
-                span_1based: None,
-                code: "EMPTY_SEQUENCE".to_owned(),
-                message: "No amino acid sequence provided for construct audit.".to_owned(),
-                remediation: Some(
-                    "Paste one or more protein sequences in FASTA or raw amino acid format."
-                        .to_owned(),
+            diagnostics: vec![
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Error,
+                    ConstructDiagnosticCategory::InputValidation,
+                    "EMPTY_SEQUENCE",
+                    "No amino acid sequence provided for construct audit.".to_owned(),
+                )
+                .with_remediation(
+                    "Paste one or more protein sequences in FASTA or raw amino acid format.",
                 ),
-                action_kind: None,
-                action_payload: None,
-            }],
+            ],
         };
     }
 
@@ -105,23 +101,19 @@ fn append_truncation_and_duplicate_diagnostics(
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     if raw_chain_count > MAX_AUDIT_CHAINS || residue_budget_truncated {
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::InputValidation,
-            chain_index: None,
-            chain_header: None,
-            span_1based: None,
-            code: "AUDIT_INPUT_TRUNCATED_WARN".to_owned(),
-            message: format!(
-                "Audit input exceeded ceiling ({raw_chain_count} chain(s) submitted; capped at {MAX_AUDIT_CHAINS} chains and {MAX_AUDIT_RESIDUES} total aa)."
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                "AUDIT_INPUT_TRUNCATED_WARN",
+                format!(
+                    "Audit input exceeded ceiling ({raw_chain_count} chain(s) submitted; capped at {MAX_AUDIT_CHAINS} chains and {MAX_AUDIT_RESIDUES} total aa)."
+                ),
+            )
+            .with_remediation(
+                "Split giant hetero-oligomeric assemblies into sub-complexes of <= 16 chains and <= 16,384 aa.",
             ),
-            remediation: Some(
-                "Split giant hetero-oligomeric assemblies into sub-complexes of <= 16 chains and <= 16,384 aa."
-                    .to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
     }
     for (j, cj) in chains.iter().enumerate() {
         if let Some((i, ci)) = chains[..j]
@@ -129,24 +121,21 @@ fn append_truncation_and_duplicate_diagnostics(
             .enumerate()
             .find(|(_, prev)| prev.residues == cj.residues)
         {
-            diagnostics.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Info,
-                category: ConstructDiagnosticCategory::InputValidation,
-                chain_index: Some(j),
-                chain_header: Some(cj.header.clone()),
-                span_1based: None,
-                code: "DUPLICATE_CHAIN_SEQUENCE".to_owned(),
-                message: format!(
+            diagnostics.push(ConstructDiagnosticItemDto::for_chain_header(
+                j,
+                &cj.header,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::InputValidation,
+                None,
+                "DUPLICATE_CHAIN_SEQUENCE",
+                format!(
                     "Chain #{} ('{}') is sequence-identical to Chain #{} ('{}'); auditing as homo-oligomeric subunit stoichiometry.",
                     j + 1,
                     cj.header,
                     i + 1,
                     ci.header
                 ),
-                remediation: None,
-                action_kind: None,
-                action_payload: None,
-            });
+            ));
         }
     }
 }
@@ -236,61 +225,57 @@ fn parse_single_audit_chain_record(
         }
     }
     if invalid_chars > 0 {
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::InputValidation,
-            chain_index: Some(idx),
-            chain_header: Some(hdr.to_owned()),
-            span_1based: None,
-            code: "NON_IUPAC_CHARACTERS_STRIPPED".to_owned(),
-            message: format!(
-                "Ignored {invalid_chars} non-canonical character(s) in chain '{hdr}'."
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                idx,
+                hdr,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::InputValidation,
+                None,
+                "NON_IUPAC_CHARACTERS_STRIPPED",
+                format!("Ignored {invalid_chars} non-canonical character(s) in chain '{hdr}'."),
+            )
+            .with_remediation(
+                "Remove digits, ambiguous symbols ('X', 'B', 'Z'), or formatting artifacts.",
             ),
-            remediation: Some(
-                "Remove digits, ambiguous symbols ('X', 'B', 'Z'), or formatting artifacts."
-                    .to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
     }
     if residues.is_empty() {
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Error,
-            category: ConstructDiagnosticCategory::InputValidation,
-            chain_index: Some(idx),
-            chain_header: Some(hdr.to_owned()),
-            span_1based: None,
-            code: "EMPTY_SEQUENCE".to_owned(),
-            message: format!(
-                "Chain {} contains zero canonical amino acid residues.",
-                idx + 1
-            ),
-            remediation: Some("Provide at least one valid amino acid residue.".to_owned()),
-            action_kind: None,
-            action_payload: None,
-        });
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                idx,
+                hdr,
+                ConstructDiagnosticSeverity::Error,
+                ConstructDiagnosticCategory::InputValidation,
+                None,
+                "EMPTY_SEQUENCE",
+                format!(
+                    "Chain {} contains zero canonical amino acid residues.",
+                    idx + 1
+                ),
+            )
+            .with_remediation("Provide at least one valid amino acid residue."),
+        );
         return None;
     }
     if residues.len() >= 20 && acgtu_count * 100 >= residues.len() * 85 {
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Error,
-            category: ConstructDiagnosticCategory::InputValidation,
-            chain_index: Some(idx),
-            chain_header: Some(hdr.to_owned()),
-            span_1based: Some([1, u16::try_from(residues.len()).unwrap_or(u16::MAX)]),
-            code: "NUCLEOTIDE_LIKE_SEQUENCE".to_owned(),
-            message: format!(
-                "Chain '{hdr}' is >= 85% A/C/G/T ({acgtu_count}/{} residues) and appears to be an untranslated DNA/RNA sequence.",
-                residues.len()
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain_header(
+                idx,
+                hdr,
+                ConstructDiagnosticSeverity::Error,
+                ConstructDiagnosticCategory::InputValidation,
+                Some([1, u16::try_from(residues.len()).unwrap_or(u16::MAX)]),
+                "NUCLEOTIDE_LIKE_SEQUENCE",
+                format!(
+                    "Chain '{hdr}' is >= 85% A/C/G/T ({acgtu_count}/{} residues) and appears to be an untranslated DNA/RNA sequence.",
+                    residues.len()
+                ),
+            )
+            .with_remediation(
+                "Translate the nucleotide coding sequence (CDS) into protein amino acids before auditing.",
             ),
-            remediation: Some(
-                "Translate the nucleotide coding sequence (CDS) into protein amino acids before auditing."
-                    .to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
     }
     Some(residues)
 }
@@ -332,38 +317,44 @@ pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReport
             .cmp(&a.severity)
             .then_with(|| a.chain_index.cmp(&b.chain_index))
             .then_with(|| (a.category as u8).cmp(&(b.category as u8)))
+            .then_with(|| a.construct_state.cmp(&b.construct_state))
     });
     report.error_count = report
         .diagnostics
         .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Error)
+        .filter(|d| d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Error)
         .count();
     report.warning_count = report
         .diagnostics
         .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Warning)
+        .filter(|d| {
+            d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Warning
+        })
         .count();
     report.info_count = report
         .diagnostics
         .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Info)
+        .filter(|d| d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Info)
         .count();
     report.skipped_count = report
         .diagnostics
         .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Skipped)
+        .filter(|d| {
+            d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Skipped
+        })
         .count();
     report.pass_count = report
         .diagnostics
         .iter()
-        .filter(|d| d.severity == ConstructDiagnosticSeverity::Pass)
+        .filter(|d| d.is_active_in_raw_rollup() && d.severity == ConstructDiagnosticSeverity::Pass)
         .count();
     for chain in &mut report.chains {
         let c_err = report
             .diagnostics
             .iter()
             .filter(|d| {
-                d.chain_index == Some(chain.chain_index)
+                d.is_active_in_raw_rollup()
+                    && d.chain_index == Some(chain.chain_index)
                     && d.severity == ConstructDiagnosticSeverity::Error
             })
             .count();
@@ -371,7 +362,8 @@ pub(super) fn recompute_report_counts_and_sort(report: &mut ConstructAuditReport
             .diagnostics
             .iter()
             .filter(|d| {
-                d.chain_index == Some(chain.chain_index)
+                d.is_active_in_raw_rollup()
+                    && d.chain_index == Some(chain.chain_index)
                     && d.severity == ConstructDiagnosticSeverity::Warning
             })
             .count();

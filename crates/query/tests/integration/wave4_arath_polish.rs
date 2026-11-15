@@ -18,7 +18,7 @@ use pvault_query::reader::{
     CladeConservationProfile, ClusterSelector, ColumnConservationStats, ConstructViolationEvalSpec,
     FoldabilityTier, VaultReader, ViolationSeverityTier, evaluate_construct_domain_violations,
 };
-use pvault_query::service::{ConstructAuditQuery, VaultService};
+use pvault_query::service::{ConstructAuditQuery, ConstructDiagnosticState, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
@@ -788,10 +788,18 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
         ch.soluble_core_crop
     );
     assert!(
-        !rep.diagnostics
-            .iter()
-            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
-        "TERMINAL_BOUNDARY_CAP_PASS must be suppressed when crop_applied == true"
+        !rep.diagnostics.iter().any(|d| {
+            d.code == "TERMINAL_BOUNDARY_CAP_PASS"
+                && d.construct_state != Some(ConstructDiagnosticState::CroppedOnly)
+        }),
+        "TERMINAL_BOUNDARY_CAP_PASS must be suppressed on MatureRaw when crop_applied == true"
+    );
+    assert!(
+        rep.diagnostics.iter().any(|d| {
+            d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED"
+                && d.construct_state == Some(ConstructDiagnosticState::RawOnly)
+        }),
+        "TERMINAL_BOUNDARY_CAP_SKIPPED must be emitted as RawOnly when crop_applied == true"
     );
     let idr_diag = rep
         .diagnostics

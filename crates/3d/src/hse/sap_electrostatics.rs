@@ -24,6 +24,7 @@ pub(super) struct SapAndElectrostaticsOutcome {
     pub(super) dipole_per_100aa: f32,
     pub(super) high_viscosity_dipole_risk: bool,
     pub(super) isoelectric_point_3d: Option<f32>,
+    pub(super) cropped_isoelectric_point_3d: Option<f32>,
     pub(super) protected_interface_residues_count: u16,
 }
 
@@ -41,49 +42,6 @@ const fn formal_charge_ph74(res: Residue) -> f32 {
         Residue::H => 0.10,
         Residue::D | Residue::E => -1.0,
         _ => 0.0,
-    }
-}
-
-#[inline]
-fn is_quality_track_structured(
-    quality_track: PerResidue3dQuality<'_>,
-    exp_z_scores: Option<&[f32]>,
-    idx: usize,
-) -> bool {
-    match quality_track {
-        PerResidue3dQuality::Unannotated => true,
-        PerResidue3dQuality::PredictedPlddt(ps) => {
-            ps.get(idx).copied().is_none_or(|p| p > 100 || p >= 50)
-        }
-        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
-            let q = qs.get(idx).copied().unwrap_or(0);
-            if q == 0 {
-                true
-            } else {
-                let b_ang = f32::from(q) * 0.5;
-                let z = exp_z_scores
-                    .and_then(|zs| zs.get(idx).copied())
-                    .unwrap_or(0.0);
-                !(z > 3.5 && b_ang >= 80.0)
-            }
-        }
-    }
-}
-
-#[inline]
-fn is_quality_track_sap_globular(
-    quality_track: PerResidue3dQuality<'_>,
-    exp_z_scores: Option<&[f32]>,
-    idx: usize,
-) -> bool {
-    match quality_track {
-        PerResidue3dQuality::Unannotated => true,
-        PerResidue3dQuality::PredictedPlddt(ps) => {
-            ps.get(idx).copied().is_none_or(|p| p > 100 || p >= 70)
-        }
-        PerResidue3dQuality::ExperimentalHalfBFactor(_) => {
-            is_quality_track_structured(quality_track, exp_z_scores, idx)
-        }
     }
 }
 
@@ -155,11 +113,15 @@ fn init_per_residue_sap_state(
         let is_metal_cys = has_metal_cys && cys_states[i] == Some(CysRedoxState::MetalCoordinated);
         let is_dipole_excluded = is_topo_excluded || is_mask_set(input.dipole_exclude_mask, i);
         structured_flags[i] = !is_dipole_excluded
-            && is_quality_track_structured(input.quality_track, exp_z_scores.as_deref(), i);
+            && input
+                .quality_track
+                .is_structured_at(exp_z_scores.as_deref(), i);
         let sap_globular = !is_dipole_excluded
             && !is_interface
             && frames[i].up.saturating_add(frames[i].down) >= 10
-            && is_quality_track_sap_globular(input.quality_track, exp_z_scores.as_deref(), i);
+            && input
+                .quality_track
+                .is_globular_structured_at(exp_z_scores.as_deref(), i);
         sap_globular_flags[i] = sap_globular;
         if sap_globular {
             if frames[i].up <= SURFACE_LIABILITY_HSE_UP_MAX {
@@ -210,6 +172,7 @@ pub(super) fn compute_sap_and_electrostatics(
             dipole_per_100aa: 0.0,
             high_viscosity_dipole_risk: false,
             isoelectric_point_3d: None,
+            cropped_isoelectric_point_3d: None,
             protected_interface_residues_count,
         };
     };
@@ -246,6 +209,15 @@ pub(super) fn compute_sap_and_electrostatics(
     });
     let isoelectric_point_3d = compute_propka_lite_3d_pi(
         input,
+        input.propka_domain,
+        &frames[..len],
+        &st.structured_flags,
+        &st.salt_bridges,
+        cys_states,
+    );
+    let cropped_isoelectric_point_3d = compute_propka_lite_3d_pi(
+        input,
+        input.cropped_propka_domain,
         &frames[..len],
         &st.structured_flags,
         &st.salt_bridges,
@@ -261,6 +233,7 @@ pub(super) fn compute_sap_and_electrostatics(
         dipole_per_100aa: dipole_outcome.dipole_per_100aa,
         high_viscosity_dipole_risk: dipole_outcome.high_viscosity_dipole_risk,
         isoelectric_point_3d,
+        cropped_isoelectric_point_3d,
         protected_interface_residues_count,
     }
 }

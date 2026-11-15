@@ -9,6 +9,7 @@ use pvault_core::types::Residue;
 
 pub(super) fn compute_propka_lite_3d_pi(
     input: &HseSapInput<'_>,
+    domain: PropkaDomainSpec<'_>,
     frames: &[ResidueHseFrame],
     structured_flags: &[bool],
     salt_bridges: &[u8],
@@ -16,7 +17,7 @@ pub(super) fn compute_propka_lite_3d_pi(
 ) -> Option<f32> {
     let seq = input.residues?;
     let len = frames.len().min(seq.len());
-    let (atom_in_mature_mask, unmodeled_mature_residues) = match input.propka_domain {
+    let (atom_in_mature_mask, unmodeled_mature_residues) = match domain {
         PropkaDomainSpec::InsufficientCoverage => return None,
         PropkaDomainSpec::FullAtomChain => (None, &[][..]),
         PropkaDomainSpec::MatureConstructSlice {

@@ -384,6 +384,20 @@ impl ProtectedCoreAnchor {
     pub const fn disulfide_bridge(res_i: u16, res_j: u16, seq_len: u16) -> Self {
         Self::expanded(CoreAnchorKind::DisulfideBridge, res_i, res_j, 2, seq_len)
     }
+
+    /// Returns the un-padded 1-based start residue of the underlying structural anchor core.
+    #[inline]
+    #[must_use]
+    pub const fn core_start_pos(self) -> u16 {
+        self.core_start_pos
+    }
+
+    /// Returns the un-padded 1-based inclusive end residue of the underlying structural anchor core.
+    #[inline]
+    #[must_use]
+    pub const fn core_end_pos(self) -> u16 {
+        self.core_end_pos
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -286,6 +286,49 @@ impl<'a> PerResidue3dQuality<'a> {
             Self::PredictedPlddt(quality_q)
         }
     }
+
+    /// Returns `true` when residue `idx` is explicitly annotated as low-confidence/disordered
+    /// (`PredictedPlddt < 50`) or mobile crystal loop (`z > 3.5 && B >= 80.0 Å²`).
+    #[inline]
+    #[must_use]
+    pub fn is_mobile_or_disordered_at(self, exp_z_scores: Option<&[f32]>, idx: usize) -> bool {
+        match self {
+            Self::Unannotated => false,
+            Self::PredictedPlddt(ps) => ps.get(idx).copied().is_some_and(|p| p < 50),
+            Self::ExperimentalHalfBFactor(qs) => {
+                let q = qs.get(idx).copied().unwrap_or(0);
+                if q == 0 {
+                    false
+                } else {
+                    let b_ang = f32::from(q) * 0.5;
+                    let z = exp_z_scores
+                        .and_then(|zs| zs.get(idx).copied())
+                        .unwrap_or(0.0);
+                    z > 3.5 && b_ang >= 80.0
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when residue `idx` is structured (`PredictedPlddt >= 50`, non-mobile
+    /// `ExperimentalHalfBFactor`, or `Unannotated`).
+    #[inline]
+    #[must_use]
+    pub fn is_structured_at(self, exp_z_scores: Option<&[f32]>, idx: usize) -> bool {
+        !self.is_mobile_or_disordered_at(exp_z_scores, idx)
+    }
+
+    /// Returns `true` when residue `idx` meets globular backbone confidence (`PredictedPlddt >= 70`,
+    /// non-mobile `ExperimentalHalfBFactor`, or `Unannotated`).
+    #[inline]
+    #[must_use]
+    pub fn is_globular_structured_at(self, exp_z_scores: Option<&[f32]>, idx: usize) -> bool {
+        match self {
+            Self::Unannotated => true,
+            Self::PredictedPlddt(ps) => ps.get(idx).copied().is_none_or(|p| p >= 70),
+            Self::ExperimentalHalfBFactor(_) => self.is_structured_at(exp_z_scores, idx),
+        }
+    }
 }
 
 /// Computes Carugo & Argos (1997) within-chain normalized $B'$-factor $z$-scores
@@ -358,6 +401,7 @@ pub struct HseSapInput<'a> {
     pub motif_metal_ligand_mask: Option<&'a [bool]>,
     pub motif_binuclear_ligand_mask: Option<&'a [bool]>,
     pub propka_domain: PropkaDomainSpec<'a>,
+    pub cropped_propka_domain: PropkaDomainSpec<'a>,
     pub polymer_gap_runs: &'a [PolymerGapRun],
 }
 
@@ -376,6 +420,7 @@ impl<'a> HseSapInput<'a> {
             motif_metal_ligand_mask: None,
             motif_binuclear_ligand_mask: None,
             propka_domain: PropkaDomainSpec::FullAtomChain,
+            cropped_propka_domain: PropkaDomainSpec::InsufficientCoverage,
             polymer_gap_runs: &[],
         }
     }
@@ -625,6 +670,8 @@ pub struct SpatialConservationSummaryDto {
     pub high_viscosity_dipole_risk: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isoelectric_point_3d: Option<f32>,
+    #[serde(skip)]
+    pub cropped_isoelectric_point_3d: Option<f32>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub protected_interface_residues_count: u16,
 }
@@ -660,6 +707,7 @@ impl SpatialConservationSummaryDto {
             dipole_per_100aa: 0.0,
             high_viscosity_dipole_risk: false,
             isoelectric_point_3d: None,
+            cropped_isoelectric_point_3d: None,
             protected_interface_residues_count: 0,
         }
     }

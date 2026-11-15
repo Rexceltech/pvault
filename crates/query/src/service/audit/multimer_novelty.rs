@@ -6,7 +6,8 @@ use super::super::colabfold::{
     hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
 };
 use super::dto::{
-    ChainViabilityDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus, SharedPdbAssemblyDto,
+    ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState,
+    ConstructNoveltyStatus, SharedPdbAssemblyDto,
 };
 use crate::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
 use pvault_core::biophysics::{
@@ -35,18 +36,17 @@ fn emit_monomer_pairing_skipped(
     diagnostics: &mut Vec<ConstructDiagnosticItemDto>,
 ) -> ComplexPairingEvaluation {
     if let Some(first) = chains.first() {
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Skipped,
-            category: ConstructDiagnosticCategory::MultimerCoEvolution,
-            chain_index: Some(first.chain_index),
-            chain_header: Some(first.header.clone()),
-            span_1based: None,
-            code: "MULTIMER_PAIRING_SKIPPED".to_owned(),
-            message: "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        });
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_chain(
+                first,
+                ConstructDiagnosticSeverity::Skipped,
+                ConstructDiagnosticCategory::MultimerCoEvolution,
+                None,
+                "MULTIMER_PAIRING_SKIPPED",
+                "Single-chain monomer construct; inter-chain taxonomic species pairing, operon proximity, and compartment co-localization checks skipped.".to_owned(),
+            )
+            .with_state(ConstructDiagnosticState::Both),
+        );
     }
     ComplexPairingEvaluation {
         compartment_conflict: false,
@@ -67,20 +67,17 @@ fn emit_multimer_pairing_and_compartment_outcome(
     let operon_pair_count = summary.operon_pair_count;
     if has_multimer_compartment_conflict(chains) {
         let msg = "Compartment mismatch across chains (intracellular cytoplasm/nucleus vs. secreted/extracellular); verify biological co-localization.".to_owned();
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Error,
-            category: ConstructDiagnosticCategory::MultimerCoEvolution,
-            chain_index: None,
-            chain_header: None,
-            span_1based: None,
-            code: "MULTIMER_COMPARTMENT_CONFLICT".to_owned(),
-            message: msg.clone(),
-            remediation: Some(
-                "Verify that all chains co-localize in the same subcellular compartment or crop extracellular chains to interacting cytosolic domains.".to_owned(),
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Error,
+                ConstructDiagnosticCategory::MultimerCoEvolution,
+                "MULTIMER_COMPARTMENT_CONFLICT",
+                msg.clone(),
+            )
+            .with_remediation(
+                "Verify that all chains co-localize in the same subcellular compartment or crop extracellular chains to interacting cytosolic domains.",
             ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
         return ComplexPairingEvaluation {
             compartment_conflict: true,
             compartment_summary: msg,
@@ -108,20 +105,17 @@ fn emit_multimer_pairing_and_compartment_outcome(
         } else {
             ConstructDiagnosticSeverity::Warning
         };
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity,
-            category: ConstructDiagnosticCategory::MultimerCoEvolution,
-            chain_index: None,
-            chain_header: None,
-            span_1based: None,
-            code: "MULTIMER_ZERO_PAIRED_SPECIES".to_owned(),
-            message: msg.clone(),
-            remediation: Some(
-                "Verify that chains form a biological complex in a shared taxon or audit against a wider taxonomic vault (e.g., UniRef30).".to_owned(),
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_complex(
+                severity,
+                ConstructDiagnosticCategory::MultimerCoEvolution,
+                "MULTIMER_ZERO_PAIRED_SPECIES",
+                msg.clone(),
+            )
+            .with_remediation(
+                "Verify that chains form a biological complex in a shared taxon or audit against a wider taxonomic vault (e.g., UniRef30).",
             ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
         return ComplexPairingEvaluation {
             compartment_conflict: false,
             compartment_summary: msg,
@@ -132,18 +126,12 @@ fn emit_multimer_pairing_and_compartment_outcome(
     let msg = format!(
         "{paired_species_count} species-paired ortholog rows ({operon_pair_count} operon-proximal pairs, rank delta <= 10)."
     );
-    diagnostics.push(ConstructDiagnosticItemDto {
-        severity: ConstructDiagnosticSeverity::Pass,
-        category: ConstructDiagnosticCategory::MultimerCoEvolution,
-        chain_index: None,
-        chain_header: None,
-        span_1based: None,
-        code: "MULTIMER_SPECIES_PAIRING".to_owned(),
-        message: msg.clone(),
-        remediation: None,
-        action_kind: None,
-        action_payload: None,
-    });
+    diagnostics.push(ConstructDiagnosticItemDto::for_complex(
+        ConstructDiagnosticSeverity::Pass,
+        ConstructDiagnosticCategory::MultimerCoEvolution,
+        "MULTIMER_SPECIES_PAIRING",
+        msg.clone(),
+    ));
     ComplexPairingEvaluation {
         compartment_conflict: false,
         compartment_summary: msg,
@@ -244,38 +232,29 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         if all_cofactors.is_empty() {
-            diagnostics.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Pass,
-                category: ConstructDiagnosticCategory::ChemicalLiability,
-                chain_index: None,
-                chain_header: None,
-                span_1based: None,
-                code: "APO_NO_COFACTOR_PASS".to_owned(),
-                message: "0 prosthetic metal or organic cofactor motifs detected across construct chain(s) (apo-compatible).".to_owned(),
-                remediation: None,
-                action_kind: None,
-                action_payload: None,
-            });
+            diagnostics.push(ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Pass,
+                ConstructDiagnosticCategory::ChemicalLiability,
+                "APO_NO_COFACTOR_PASS",
+                "0 prosthetic metal or organic cofactor motifs detected across construct chain(s) (apo-compatible).".to_owned(),
+            ));
             return all_cofactors;
         }
         if all_cofactors.iter().any(|cf| is_o2_labile_fes_hint(cf)) {
-            diagnostics.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::ChemicalLiability,
-                chain_index: None,
-                chain_header: None,
-                span_1based: None,
-                code: "FE_S_CLUSTER_O2_LABILE_WARN".to_owned(),
-                message: format!(
-                    "O2-labile iron-sulfur / Radical SAM cofactor motif(s) detected: {}.",
-                    all_cofactors.join(", ")
+            diagnostics.push(
+                ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Warning,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    "FE_S_CLUSTER_O2_LABILE_WARN",
+                    format!(
+                        "O2-labile iron-sulfur / Radical SAM cofactor motif(s) detected: {}.",
+                        all_cofactors.join(", ")
+                    ),
+                )
+                .with_remediation(
+                    "Supplement expression media with Fe2+/S2- (ferric ammonium citrate + L-cysteine), co-express isc/suf Fe-S assembly operons, and purify under reducing/anaerobic conditions (never use oxidizing SHuffle/Origami strains).",
                 ),
-                remediation: Some(
-                    "Supplement expression media with Fe2+/S2- (ferric ammonium citrate + L-cysteine), co-express isc/suf Fe-S assembly operons, and purify under reducing/anaerobic conditions (never use oxidizing SHuffle/Origami strains).".to_owned(),
-                ),
-                action_kind: None,
-                action_payload: None,
-            });
+            );
             return all_cofactors;
         }
         let message = if has_verified_3d_cofactor {
@@ -289,20 +268,17 @@ impl<S: VaultStorage> VaultService<S> {
                 all_cofactors.join(", ")
             )
         };
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Info,
-            category: ConstructDiagnosticCategory::ChemicalLiability,
-            chain_index: None,
-            chain_header: None,
-            span_1based: None,
-            code: "COFACTOR_SUPPLEMENTATION_HINT".to_owned(),
-            message,
-            remediation: Some(
-                "Supplement expression media and lysis/purification buffers with required metal ions or prosthetic cofactors (omit EDTA for metalloproteins).".to_owned(),
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::ChemicalLiability,
+                "COFACTOR_SUPPLEMENTATION_HINT",
+                message,
+            )
+            .with_remediation(
+                "Supplement expression media and lysis/purification buffers with required metal ions or prosthetic cofactors (omit EDTA for metalloproteins).",
             ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
         all_cofactors
     }
 
@@ -325,7 +301,18 @@ impl<S: VaultStorage> VaultService<S> {
             })
             .collect();
         let (message, remediation) = match evaluate_complex_colysis_ph_window(&subunits) {
-            ComplexPhWindowEvaluation::AllSafeAtPh74 => return,
+            ComplexPhWindowEvaluation::AllSafeAtPh74 => {
+                diagnostics.push(ConstructDiagnosticItemDto::for_complex(
+                    ConstructDiagnosticSeverity::Pass,
+                    ConstructDiagnosticCategory::BufferAndIsoelectric,
+                    "COMPLEX_BUFFER_PH_PASS",
+                    format!(
+                        "All {} complex subunits remain outside the pH 7.40 isoelectric precipitation zone (|7.40 - pI| > 0.50 and |Z| >= 1.50; compatible with HEPES pH 7.4 co-lysis).",
+                        chains.len()
+                    ),
+                ));
+                return;
+            }
             ComplexPhWindowEvaluation::JointSafeWindow {
                 ph_min,
                 ph_max,
@@ -358,36 +345,15 @@ impl<S: VaultStorage> VaultService<S> {
                     .to_owned(),
             ),
         };
-        for d in diagnostics.iter_mut() {
-            if matches!(
-                d.code.as_str(),
-                "ISOELECTRIC_CRASH_PH74" | "ISOELECTRIC_3D_SHIFT_CRASH"
-            ) && d.severity == ConstructDiagnosticSeverity::Warning
-            {
-                d.severity = ConstructDiagnosticSeverity::Info;
-                let prev = d.remediation.take().unwrap_or_default();
-                d.remediation = Some(if prev.is_empty() {
-                    "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT)."
-                        .to_owned()
-                } else {
-                    format!(
-                        "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT). Monomer note: {prev}"
-                    )
-                });
-            }
-        }
-        diagnostics.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::BufferAndIsoelectric,
-            chain_index: None,
-            chain_header: None,
-            span_1based: None,
-            code: "COMPLEX_BUFFER_PH_CONFLICT".to_owned(),
-            message,
-            remediation: Some(remediation),
-            action_kind: None,
-            action_payload: None,
-        });
+        diagnostics.push(
+            ConstructDiagnosticItemDto::for_complex(
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                "COMPLEX_BUFFER_PH_CONFLICT",
+                message,
+            )
+            .with_remediation(remediation),
+        );
     }
 
     pub(super) fn evaluate_stage5_pdb_novelty(

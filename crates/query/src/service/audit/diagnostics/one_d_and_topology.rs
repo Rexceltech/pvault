@@ -1,7 +1,9 @@
 //! 1D Biophysical, Cleavage/Termini, Linker, Topology, & Buffer/Chemical Diagnostic Builders
 //! (`pvault_query::service::audit::diagnostics::one_d_and_topology`).
 
-use super::super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, DiagnosticActionKind};
+use super::super::dto::{
+    ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState, DiagnosticActionKind,
+};
 use super::make_chain_pass_diagnostic;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
@@ -26,14 +28,13 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
         } else {
             String::new()
         };
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Pass,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some([cp.mature_start_1based, cp.mature_end_1based]),
-            code: "CLEAVABLE_TAG_DETECTED".to_owned(),
-            message: format!(
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            Some([cp.mature_start_1based, cp.mature_end_1based]),
+            "CLEAVABLE_TAG_DETECTED",
+            format!(
                 "Detected {} (expressed {} aa, {:.1} kDa, pI {:.2} -> mature {}..={} [{} aa], {:.1} kDa, pI {:.2}, A280 = {} M^-1 cm^-1{core_note}).",
                 parts.join(" + "),
                 cp.expressed_len,
@@ -46,19 +47,15 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
                 cp.mature_pi,
                 cp.mature_a280_molar,
             ),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        });
+        ));
     } else if !cp.detected_tags.is_empty() {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Pass,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some([cp.target_core_start_1based, cp.target_core_end_1based]),
-            code: "RETAINED_AFFINITY_TAG_DETECTED".to_owned(),
-            message: format!(
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            Some([cp.target_core_start_1based, cp.target_core_end_1based]),
+            "RETAINED_AFFINITY_TAG_DETECTED",
+            format!(
                 "Detected {} with no enzymatic cleavage site; tag remains covalently retained on mature polypeptide (1..={} [{} aa], {:.1} kDa, pI {:.2}, A280 = {} M^-1 cm^-1; tag-free target core {}..={}).",
                 cp.detected_tags.join(" + "),
                 cp.expressed_len,
@@ -69,30 +66,25 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
                 cp.target_core_start_1based,
                 cp.target_core_end_1based,
             ),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        });
+        ));
     }
     if cp.nt_pyroglutamate_risk {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some([cp.mature_start_1based, cp.mature_start_1based]),
-            code: "NEO_NTERM_PYROGLUTAMATE".to_owned(),
-            message: format!(
-                "Post-cleavage neo-N-terminus is '{}' (residue {}); spontaneous cyclization to pyroglutamate causes -17/-18 Da mass and charge heterogeneity.",
-                cp.neo_n_terminus, cp.mature_start_1based
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::CleavageAndTermini,
+                Some([cp.mature_start_1based, cp.mature_start_1based]),
+                "NEO_NTERM_PYROGLUTAMATE",
+                format!(
+                    "Post-cleavage neo-N-terminus is '{}' (residue {}); spontaneous cyclization to pyroglutamate causes -17/-18 Da mass and charge heterogeneity.",
+                    cp.neo_n_terminus, cp.mature_start_1based
+                ),
+            )
+            .with_remediation(
+                "Insert a Gly-Ser spacer after the protease site or mutate the neo-N-terminal Gln/Glu.",
             ),
-            remediation: Some(
-                "Insert a Gly-Ser spacer after the protease site or mutate the neo-N-terminal Gln/Glu."
-                    .to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
     }
     append_endogenous_protease_liability_diagnostics(chain, out);
 }
@@ -115,6 +107,7 @@ fn append_endogenous_protease_liability_diagnostics(
         .filter(|m| {
             m.starts_with("@furin_dibasic")
                 || m.starts_with("@dibasic_kr")
+                || m.starts_with("@dibasic_proteolysis")
                 || m.starts_with("@sea_autoproteolysis")
         })
         .collect();
@@ -129,24 +122,22 @@ fn append_endogenous_protease_liability_diagnostics(
         .map(|s| s.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    out.push(ConstructDiagnosticItemDto {
-        severity: ConstructDiagnosticSeverity::Warning,
-        category: ConstructDiagnosticCategory::CleavageAndTermini,
-        chain_index: Some(chain.chain_index),
-        chain_header: Some(chain.header.clone()),
-        span_1based: first_span,
-        code: "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE".to_owned(),
-        message: format!(
-            "{} internal protease/autoproteolytic processing motif(s) detected: {summary}.",
-            protease_hits.len()
+    out.push(
+        ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            first_span,
+            "ENDOGENOUS_PROTEASE_CLEAVAGE_SITE",
+            format!(
+                "{} internal protease/autoproteolytic processing motif(s) detected: {summary}.",
+                protease_hits.len()
+            ),
+        )
+        .with_remediation(
+            "Verify whether internal proprotein cleavage (e.g., Furin R-X-[KR]-R or SEA-domain Gly|Ser autoproteolysis) is desired or mutate the cleavage motif for single-chain integrity.",
         ),
-        remediation: Some(
-            "Verify whether internal proprotein cleavage (e.g., Furin R-X-[KR]-R or SEA-domain Gly|Ser autoproteolysis) is desired or mutate the cleavage motif for single-chain integrity."
-                .to_owned(),
-        ),
-        action_kind: None,
-        action_payload: None,
-    });
+    );
 }
 
 pub(super) fn append_chain_linker_diagnostics(
@@ -154,44 +145,38 @@ pub(super) fn append_chain_linker_diagnostics(
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     if chain.inter_domain_linkers.is_empty() {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Skipped,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: None,
-            code: "INTER_DOMAIN_LINKER_SKIPPED".to_owned(),
-            message: "Single-domain construct with no synthetic fusion linker motif or multi-domain boundary gap; inter-domain linker strain and protease audit skipped.".to_owned(),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        });
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            None,
+            "INTER_DOMAIN_LINKER_SKIPPED",
+            "Single-domain construct with no synthetic fusion linker motif or multi-domain boundary gap; inter-domain linker strain and protease audit skipped.".to_owned(),
+        ));
         return;
     }
     for lnk in &chain.inter_domain_linkers {
         if lnk.is_geometrically_strained {
-            out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::CleavageAndTermini,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: Some([lnk.start_1based, lnk.end_1based]),
-                code: "INTER_DOMAIN_LINKER_LIABILITY".to_owned(),
-                message: format!(
-                    "Inter-domain linker '{}' ({}..={}, class: {}) is shorter than 3D anchor distance ({:.1} Å); geometric strain risk.",
-                    lnk.sequence,
-                    lnk.start_1based,
-                    lnk.end_1based,
-                    lnk.linker_class,
-                    lnk.end_to_end_distance_a.unwrap_or(0.0)
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Warning,
+                    ConstructDiagnosticCategory::CleavageAndTermini,
+                    Some([lnk.start_1based, lnk.end_1based]),
+                    "INTER_DOMAIN_LINKER_LIABILITY",
+                    format!(
+                        "Inter-domain linker '{}' ({}..={}, class: {}) is shorter than 3D anchor distance ({:.1} Å); geometric strain risk.",
+                        lnk.sequence,
+                        lnk.start_1based,
+                        lnk.end_1based,
+                        lnk.linker_class,
+                        lnk.end_to_end_distance_a.unwrap_or(0.0)
+                    ),
+                )
+                .with_remediation(
+                    "Extend flexible (G4S)n spacer length so contour length exceeds 3D anchor distance.",
                 ),
-                remediation: Some(
-                    "Extend flexible (G4S)n spacer length so contour length exceeds 3D anchor distance."
-                        .to_owned(),
-                ),
-                action_kind: None,
-                action_payload: None,
-            });
+            );
         } else if let Some(ref prot) = lnk.protease_liability {
             let is_natural = lnk.linker_class == "natural_interdomain";
             let (sev, rem) = if is_natural {
@@ -205,24 +190,20 @@ pub(super) fn append_chain_linker_diagnostics(
                     "Replace dibasic/protease-sensitive synthetic linker motif with a neutral (GGGGS)n or (EAAAK)n spacer.",
                 )
             };
-            out.push(ConstructDiagnosticItemDto {
-                severity: sev,
-                category: ConstructDiagnosticCategory::CleavageAndTermini,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: Some([lnk.start_1based, lnk.end_1based]),
-                code: "INTER_DOMAIN_LINKER_LIABILITY".to_owned(),
-                message: format!(
-                    "Inter-domain linker '{}' ({}..={}, class: {}) carries protease motif ({prot}).",
-                    lnk.sequence,
-                    lnk.start_1based,
-                    lnk.end_1based,
-                    lnk.linker_class,
-                ),
-                remediation: Some(rem.to_owned()),
-                action_kind: None,
-                action_payload: None,
-            });
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    sev,
+                    ConstructDiagnosticCategory::CleavageAndTermini,
+                    Some([lnk.start_1based, lnk.end_1based]),
+                    "INTER_DOMAIN_LINKER_LIABILITY",
+                    format!(
+                        "Inter-domain linker '{}' ({}..={}, class: {}) carries protease motif ({prot}).",
+                        lnk.sequence, lnk.start_1based, lnk.end_1based, lnk.linker_class,
+                    ),
+                )
+                .with_remediation(rem),
+            );
         } else {
             out.push(make_chain_pass_diagnostic(
                 chain,
@@ -244,6 +225,7 @@ pub(super) fn append_chain_linker_diagnostics(
 pub(super) fn append_chain_nterm_and_cap_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    is_cropped_slice: bool,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cp = &chain.cleavage_profile;
@@ -254,27 +236,56 @@ pub(super) fn append_chain_nterm_and_cap_diagnostics(
         && cp.mature_n_degron.first_residue != 'M'
         && cp.mature_n_degron.first_residue != '-';
     if missing_met {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Info,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some([1, 1]),
-            code: "MISSING_INITIATOR_MET".to_owned(),
-            message: format!(
-                "Un-tagged cytosolic insert begins with '{}' rather than initiator Met1 (common for cropped domain inserts prior to vector subcloning).",
-                cp.mature_n_degron.first_residue
+        let start_1b = cp.mature_start_1based.max(1);
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::CleavageAndTermini,
+                Some([start_1b, start_1b]),
+                "MISSING_INITIATOR_MET",
+                format!(
+                    "Un-tagged cytosolic insert begins with '{}' rather than initiator Met1 (common for cropped domain inserts prior to vector subcloning).",
+                    cp.mature_n_degron.first_residue
+                ),
+            )
+            .with_remediation(
+                "Prepend initiator Met1 (or subclone behind an N-terminal His6-TEV / His6-SUMO vector tag) before direct cytosolic translation.",
             ),
-            remediation: Some(
-                "Prepend initiator Met1 (or subclone behind an N-terminal His6-TEV / His6-SUMO vector tag) before direct cytosolic translation."
-                    .to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
     }
     append_chain_n_degron_diagnostic(chain, intent, missing_met, out);
     append_chain_boundary_cap_diagnostic(chain, out);
+    if !is_cropped_slice
+        && let Some(first) = chain.soluble_core_crop.removed_functional_motifs.first()
+    {
+        let summary = chain
+            .soluble_core_crop
+            .removed_functional_motifs
+            .iter()
+            .map(|m| format!("{} [{}..={}]", m.name, m.span_1based[0], m.span_1based[1]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::CleavageAndTermini,
+                Some(first.span_1based),
+                "CROP_EXCISES_FUNCTIONAL_MOTIF",
+                format!(
+                    "Cropping to soluble core ({}..={}) excises {} terminal functional signaling motif(s): {summary}.",
+                    chain.soluble_core_crop.recommended_start_pos,
+                    chain.soluble_core_crop.recommended_end_pos,
+                    chain.soluble_core_crop.removed_functional_motifs.len(),
+                ),
+            )
+            .with_remediation(
+                "Retain the native terminal signaling motif (or co-express modifying enzymes such as NMT for N-myristoylation) if lipid/organelle targeting is required.",
+            )
+            .with_state(ConstructDiagnosticState::CroppedOnly),
+        );
+    }
 }
 
 fn append_chain_n_degron_diagnostic(
@@ -334,37 +345,32 @@ fn append_chain_n_degron_diagnostic(
                 ),
             )
         };
-        out.push(ConstructDiagnosticItemDto {
-            severity: sev,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some(nterm_span),
-            code: "N_DEGRON_HALF_LIFE_RISK".to_owned(),
-            message: msg,
-            remediation: Some(nd.recommendation.clone()),
-            action_kind: None,
-            action_payload: None,
-        });
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                sev,
+                ConstructDiagnosticCategory::CleavageAndTermini,
+                Some(nterm_span),
+                "N_DEGRON_HALF_LIFE_RISK",
+                msg,
+            )
+            .with_remediation(nd.recommendation.clone()),
+        );
     } else if !missing_met && !cp.nt_pyroglutamate_risk {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Pass,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some(nterm_span),
-            code: "N_TERM_HALF_LIFE_PASS".to_owned(),
-            message: format!(
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            Some(nterm_span),
+            "N_TERM_HALF_LIFE_PASS",
+            format!(
                 "Stabilizing N-terminus ('{}{}'): E. coli t1/2 {}, Eukaryotic t1/2 {} (no pyroglutamate cyclization risk).",
                 nd.first_residue,
                 nd.penultimate_residue,
                 nd.ecoli_direct.estimated_half_life,
                 nd.eukaryotic_direct.estimated_half_life,
             ),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        });
+        ));
     }
 }
 
@@ -374,7 +380,23 @@ fn append_chain_boundary_cap_diagnostic(
 ) {
     let cp = &chain.cleavage_profile;
     let cap = &chain.boundary_cap_audit;
-    if cap.has_cap_defect() {
+    if chain.soluble_core_crop.crop_applied {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            Some([
+                chain.soluble_core_crop.recommended_start_pos,
+                chain.soluble_core_crop.recommended_end_pos,
+            ]),
+            "TERMINAL_BOUNDARY_CAP_SKIPPED",
+            format!(
+                "Full-length terminal boundary cap check superseded by recommended soluble core crop ({}..={}).",
+                chain.soluble_core_crop.recommended_start_pos,
+                chain.soluble_core_crop.recommended_end_pos
+            ),
+        ));
+    } else if cap.has_cap_defect() {
         let offending_span =
             cap.offending_span_1based(cp.target_core_start_1based, cp.target_core_end_1based);
         let actionable =
@@ -388,57 +410,36 @@ fn append_chain_boundary_cap_diagnostic(
             "Append a short polar loop cap (e.g., Gly-Ser) or fusion tag to shield exposed hydrophobic terminal residues."
                 .to_owned()
         };
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: offending_span,
-            code: "TERMINAL_BOUNDARY_CAP".to_owned(),
-            message: cap.boundary_note.clone().unwrap_or_else(|| {
+        let mut item = ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Warning,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            offending_span,
+            "TERMINAL_BOUNDARY_CAP",
+            cap.boundary_note.clone().unwrap_or_else(|| {
                 "Terminal boundary cuts inside structured/hydrophobic segment.".to_owned()
             }),
-            remediation: Some(remediation),
-            action_kind: actionable.then(|| DiagnosticActionKind::CropCore.into()),
-            action_payload: actionable
-                .then(|| format!("{}:{}", cap.snapped_start_1based, cap.snapped_end_1based)),
-        });
-    } else if !chain.soluble_core_crop.crop_applied {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Pass,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some([cap.snapped_start_1based, cap.snapped_end_1based]),
-            code: "TERMINAL_BOUNDARY_CAP_PASS".to_owned(),
-            message: format!(
+        )
+        .with_remediation(remediation);
+        if actionable {
+            item = item.with_action(
+                DiagnosticActionKind::CropCore,
+                format!("{}:{}", cap.snapped_start_1based, cap.snapped_end_1based),
+            );
+        }
+        out.push(item);
+    } else {
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Pass,
+            ConstructDiagnosticCategory::CleavageAndTermini,
+            Some([cap.snapped_start_1based, cap.snapped_end_1based]),
+            "TERMINAL_BOUNDARY_CAP_PASS",
+            format!(
                 "N/C-terminal boundaries ({}..={}) are cleanly loop-capped without hydrophobic overhang.",
                 cap.snapped_start_1based, cap.snapped_end_1based
             ),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        });
-    } else {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Skipped,
-            category: ConstructDiagnosticCategory::CleavageAndTermini,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some([
-                chain.soluble_core_crop.recommended_start_pos,
-                chain.soluble_core_crop.recommended_end_pos,
-            ]),
-            code: "TERMINAL_BOUNDARY_CAP_SKIPPED".to_owned(),
-            message: format!(
-                "Full-length terminal boundary cap check superseded by recommended soluble core crop ({}..={}).",
-                chain.soluble_core_crop.recommended_start_pos,
-                chain.soluble_core_crop.recommended_end_pos
-            ),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        });
+        ));
     }
 }
 
@@ -485,21 +486,20 @@ pub(super) fn append_chain_signal_and_tm_diagnostics(
                     "Retain the inter-chain oligomerization interface domain if native multimer assembly is required.",
                 )
             };
-            out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::TopologyAndIntent,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: Some([first_removed_1based, last_removed_1based]),
-                code: "CROP_DISRUPTS_OLIGOMER_INTERFACE".to_owned(),
-                message: format!(
-                    "Recommended 1D soluble core crop ({}..={}) removes {removed_interface} protected {interface_desc}.",
-                    crop.recommended_start_pos, crop.recommended_end_pos
-                ),
-                remediation: Some(rem_desc.to_owned()),
-                action_kind: None,
-                action_payload: None,
-            });
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Warning,
+                    ConstructDiagnosticCategory::TopologyAndIntent,
+                    Some([first_removed_1based, last_removed_1based]),
+                    "CROP_DISRUPTS_OLIGOMER_INTERFACE",
+                    format!(
+                        "Recommended soluble core crop ({}..={}) removes {removed_interface} protected {interface_desc}.",
+                        crop.recommended_start_pos, crop.recommended_end_pos
+                    ),
+                )
+                .with_remediation(rem_desc),
+            );
         }
     }
 }
@@ -548,53 +548,55 @@ fn append_chain_signal_diagnostics(
                         "Cleavable N-terminal signal peptide (1..{sp_end_u16}) retained under Cytosolic intent; uncleaved hydrophobic leader drives inclusion-body aggregation."
                     )
                 };
-                out.push(ConstructDiagnosticItemDto {
-                    severity: ConstructDiagnosticSeverity::Warning,
-                    category: ConstructDiagnosticCategory::TopologyAndIntent,
-                    chain_index: Some(chain.chain_index),
-                    chain_header: Some(chain.header.clone()),
-                    span_1based: Some([sp_start, sp_end_u16]),
-                    code: "SIGNAL_PEPTIDE_IN_CYTOSOLIC".to_owned(),
-                    message: msg,
-                    remediation: Some(remediation),
-                    action_kind: Some(DiagnosticActionKind::StripSignal.into()),
-                    action_payload: Some(format!("{next_start}:{end_pos}")),
-                });
+                out.push(
+                    ConstructDiagnosticItemDto::for_chain(
+                        chain,
+                        ConstructDiagnosticSeverity::Warning,
+                        ConstructDiagnosticCategory::TopologyAndIntent,
+                        Some([sp_start, sp_end_u16]),
+                        "SIGNAL_PEPTIDE_IN_CYTOSOLIC",
+                        msg,
+                    )
+                    .with_remediation(remediation)
+                    .with_action(
+                        DiagnosticActionKind::StripSignal,
+                        format!("{next_start}:{end_pos}"),
+                    ),
+                );
             }
             ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane => {
                 if sp_start > 1 {
-                    out.push(ConstructDiagnosticItemDto {
-                        severity: ConstructDiagnosticSeverity::Warning,
-                        category: ConstructDiagnosticCategory::TopologyAndIntent,
-                        chain_index: Some(chain.chain_index),
-                        chain_header: Some(chain.header.clone()),
-                        span_1based: Some([1, sp_end_u16]),
-                        code: "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE".to_owned(),
-                        message: format!(
-                            "N-terminal tag cassette (1..{}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I.",
-                            sp_start.saturating_sub(1)
-                        ),
-                        remediation: Some(format!(
+                    out.push(
+                        ConstructDiagnosticItemDto::for_chain(
+                            chain,
+                            ConstructDiagnosticSeverity::Warning,
+                            ConstructDiagnosticCategory::TopologyAndIntent,
+                            Some([1, sp_end_u16]),
+                            "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE",
+                            format!(
+                                "N-terminal tag cassette (1..{}) precedes secretory signal peptide ({sp_start}..{sp_end_u16}); hydrophilic tags upstream of an ER/periplasmic leader impair SRP/Sec61 translocation or are cleaved off by Signal Peptidase I.",
+                                sp_start.saturating_sub(1)
+                            ),
+                        )
+                        .with_remediation(format!(
                             "Place the secretory signal peptide at residue 1 ahead of the affinity tag (SP-Tag-Target) or strip 1..={sp_end_u16} ({next_start}..={end_pos}) and supply an exogenous vector leader."
-                        )),
-                        action_kind: Some(DiagnosticActionKind::StripSignal.into()),
-                        action_payload: Some(format!("{next_start}:{end_pos}")),
-                    });
+                        ))
+                        .with_action(
+                            DiagnosticActionKind::StripSignal,
+                            format!("{next_start}:{end_pos}"),
+                        ),
+                    );
                 } else {
-                    out.push(ConstructDiagnosticItemDto {
-                        severity: ConstructDiagnosticSeverity::Pass,
-                        category: ConstructDiagnosticCategory::TopologyAndIntent,
-                        chain_index: Some(chain.chain_index),
-                        chain_header: Some(chain.header.clone()),
-                        span_1based: Some([1, sp_end_u16]),
-                        code: "SIGNAL_PEPTIDE_DETECTED".to_owned(),
-                        message: format!(
+                    out.push(ConstructDiagnosticItemDto::for_chain(
+                        chain,
+                        ConstructDiagnosticSeverity::Pass,
+                        ConstructDiagnosticCategory::TopologyAndIntent,
+                        Some([1, sp_end_u16]),
+                        "SIGNAL_PEPTIDE_DETECTED",
+                        format!(
                             "Cleavable N-terminal secretory signal peptide verified (1..{sp_end_u16}); mature polypeptide begins at residue {next_start}."
                         ),
-                        remediation: None,
-                        action_kind: None,
-                        action_payload: None,
-                    });
+                    ));
                 }
             }
         }
@@ -627,20 +629,23 @@ fn append_chain_tm_diagnostics(
                 "Switch compartment intent to Membrane (detergent/nanodisc) or swap to a soluble backup ortholog."
                     .to_owned()
             };
-            out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Error,
-                category: cat,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: offending_tm_span,
-                code: "TM_IN_CYTOSOLIC".to_owned(),
-                message: format!(
-                    "{tm} transmembrane helix/helices detected (19-aa Kyte-Doolittle >= 1.60) under Cytosolic expression intent."
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Error,
+                    cat,
+                    offending_tm_span,
+                    "TM_IN_CYTOSOLIC",
+                    format!(
+                        "{tm} transmembrane helix/helices detected (19-aa Kyte-Doolittle >= 1.60) under Cytosolic expression intent."
+                    ),
+                )
+                .with_remediation(rem)
+                .with_opt_action(
+                    can_crop_tm.then(|| DiagnosticActionKind::CropCore.into()),
+                    crop_payload,
                 ),
-                remediation: Some(rem),
-                action_kind: can_crop_tm.then(|| DiagnosticActionKind::CropCore.into()),
-                action_payload: crop_payload,
-            });
+            );
         }
         (ConstructCompartmentIntent::Secreted, tm) if tm >= 1 => {
             let rem = if can_crop_tm {
@@ -652,20 +657,23 @@ fn append_chain_tm_diagnostics(
                 "Switch compartment intent to Membrane or truncate transmembrane anchor(s) to a soluble ectodomain."
                     .to_owned()
             };
-            out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
-                category: cat,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: offending_tm_span,
-                code: "TM_ANCHOR_IN_SECRETED".to_owned(),
-                message: format!(
-                    "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Warning,
+                    cat,
+                    offending_tm_span,
+                    "TM_ANCHOR_IN_SECRETED",
+                    format!(
+                        "{tm} mature-chain transmembrane anchor(s) detected under Secreted intent; construct will remain membrane-tethered."
+                    ),
+                )
+                .with_remediation(rem)
+                .with_opt_action(
+                    can_crop_tm.then(|| DiagnosticActionKind::CropCore.into()),
+                    crop_payload,
                 ),
-                remediation: Some(rem),
-                action_kind: can_crop_tm.then(|| DiagnosticActionKind::CropCore.into()),
-                action_payload: crop_payload,
-            });
+            );
         }
         (ConstructCompartmentIntent::Membrane, tm) if tm >= 1 => out.push(make_chain_pass_diagnostic(
             chain,
@@ -689,18 +697,18 @@ fn append_zero_tm_intent_diagnostics(
 ) {
     let cat = ConstructDiagnosticCategory::TopologyAndIntent;
     match intent {
-        ConstructCompartmentIntent::Membrane => out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: cat,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: None,
-            code: "NO_TM_IN_MEMBRANE_INTENT".to_owned(),
-            message: "0 transmembrane helices detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
-            remediation: Some("Switch compartment intent to Cytosolic or Secreted.".to_owned()),
-            action_kind: Some(DiagnosticActionKind::SwitchIntent.into()),
-            action_payload: Some("cytosolic".to_owned()),
-        }),
+        ConstructCompartmentIntent::Membrane => out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Warning,
+                cat,
+                None,
+                "NO_TM_IN_MEMBRANE_INTENT",
+                "0 transmembrane helices detected under Membrane intent; sequence has a soluble globular hydropathy profile.".to_owned(),
+            )
+            .with_remediation("Switch compartment intent to Cytosolic or Secreted.")
+            .with_action(DiagnosticActionKind::SwitchIntent, "cytosolic"),
+        ),
         ConstructCompartmentIntent::Cytosolic if !chain.has_signal_peptide => out.push(
             make_chain_pass_diagnostic(
                 chain,
@@ -750,91 +758,110 @@ fn classify_idr_locus(crop: &SolubleCoreCropDto, idr_span: Option<[u16; 2]>) -> 
     IdrLocusKind::ExcisedTerminal
 }
 
+fn format_long_idr_remediation_and_action(
+    crop: &pvault_core::SolubleCoreCropDto,
+    idr_span: Option<[u16; 2]>,
+) -> (String, Option<String>, Option<String>) {
+    match classify_idr_locus(crop, idr_span) {
+        IdrLocusKind::ExcisedTerminal => (
+            format!(
+                "Crop disordered terminal tail(s) to structured core ({}..={}).",
+                crop.recommended_start_pos, crop.recommended_end_pos
+            ),
+            Some(DiagnosticActionKind::CropCore.into()),
+            Some(format!(
+                "{}:{}",
+                crop.recommended_start_pos, crop.recommended_end_pos
+            )),
+        ),
+        IdrLocusKind::RetainedInternalWithinCrop => {
+            let span_lbl = idr_span.map_or_else(
+                || "internal linker".to_owned(),
+                |[s, e]| format!("aa {s}..={e}"),
+            );
+            (
+                format!(
+                    "Internal low-complexity/disordered linker ({span_lbl}) sits inside soluble core ({}..={}) and is not removed by terminal cropping; consider internal loop deletion (Δloop -> GGS) or isolated sub-domain constructs.",
+                    crop.recommended_start_pos, crop.recommended_end_pos
+                ),
+                None,
+                None,
+            )
+        }
+        IdrLocusKind::RetainedFullLength => {
+            let span_lbl = idr_span.map_or_else(
+                || "internal segment".to_owned(),
+                |[s, e]| format!("aa {s}..={e}"),
+            );
+            (
+                format!(
+                    "Internal low-complexity/disordered region ({span_lbl}) sits between N/C-terminal segments and is not removed by terminal cropping; consider internal loop deletion (Δloop -> GGS) or isolated sub-domain constructs."
+                ),
+                None,
+                None,
+            )
+        }
+    }
+}
+
 pub(super) fn append_chain_disorder_and_gravy_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    crop_abstention_reason: Option<&str>,
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let crop = &chain.soluble_core_crop;
+    if let Some(reason) = crop_abstention_reason {
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Skipped,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                crop.longest_idr_span_1based(),
+                "SOLUBLE_CORE_CROP_SKIPPED",
+                reason.to_owned(),
+            )
+            .with_state(ConstructDiagnosticState::Both),
+        );
+    }
     if chain.longest_idr >= 50 {
         let idr_span = crop.longest_idr_span_1based();
-        let locus = classify_idr_locus(crop, idr_span);
-        let (remediation, action_kind, action_payload) = match locus {
-            IdrLocusKind::ExcisedTerminal => (
+        let (remediation, action_kind, action_payload) =
+            format_long_idr_remediation_and_action(crop, idr_span);
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Warning,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                idr_span,
+                "LONG_DISORDERED_SEGMENT",
                 format!(
-                    "Crop disordered terminal tail(s) to structured core ({}..={}).",
-                    crop.recommended_start_pos, crop.recommended_end_pos
+                    "Long low-complexity/disordered region detected (longest IDR = {} aa >= 50 aa); elevated proteolysis and crystallization risk.",
+                    chain.longest_idr
                 ),
-                Some(DiagnosticActionKind::CropCore.into()),
-                Some(format!(
-                    "{}:{}",
-                    crop.recommended_start_pos, crop.recommended_end_pos
-                )),
-            ),
-            IdrLocusKind::RetainedInternalWithinCrop => {
-                let span_lbl = idr_span.map_or_else(
-                    || "internal linker".to_owned(),
-                    |[s, e]| format!("aa {s}..={e}"),
-                );
-                (
-                    format!(
-                        "Internal low-complexity/disordered linker ({span_lbl}) sits inside soluble core ({}..={}) and is not removed by terminal cropping; consider internal loop deletion (Δloop -> GGS) or isolated sub-domain constructs.",
-                        crop.recommended_start_pos, crop.recommended_end_pos
-                    ),
-                    None,
-                    None,
-                )
-            }
-            IdrLocusKind::RetainedFullLength => {
-                let span_lbl = idr_span.map_or_else(
-                    || "internal segment".to_owned(),
-                    |[s, e]| format!("aa {s}..={e}"),
-                );
-                (
-                    format!(
-                        "Internal low-complexity/disordered region ({span_lbl}) sits between N/C-terminal segments and is not removed by terminal cropping; consider internal loop deletion (Δloop -> GGS) or isolated sub-domain constructs."
-                    ),
-                    None,
-                    None,
-                )
-            }
-        };
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::TopologyAndIntent,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: idr_span,
-            code: "LONG_DISORDERED_SEGMENT".to_owned(),
-            message: format!(
-                "Long low-complexity/disordered region detected (longest IDR = {} aa >= 50 aa); elevated proteolysis and crystallization risk.",
-                chain.longest_idr
-            ),
-            remediation: Some(remediation),
-            action_kind,
-            action_payload,
-        });
+            )
+            .with_remediation(remediation)
+            .with_opt_action(action_kind, action_payload),
+        );
     }
 
     if chain.gravy >= 0.10 && intent != ConstructCompartmentIntent::Membrane {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Info,
-            category: ConstructDiagnosticCategory::TopologyAndIntent,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: None,
-            code: "POSITIVE_GRAVY_HYDROPHOBIC".to_owned(),
-            message: format!(
-                "Elevated sequence GRAVY ({:+.2} >= +0.10) indicates moderately hydrophobic composition.",
-                chain.gravy
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::TopologyAndIntent,
+                None,
+                "POSITIVE_GRAVY_HYDROPHOBIC",
+                format!(
+                    "Elevated sequence GRAVY ({:+.2} >= +0.10) indicates moderately hydrophobic composition.",
+                    chain.gravy
+                ),
+            )
+            .with_remediation(
+                "Consider a solubility fusion tag (His6-SUMO / His6-MBP) if inclusion bodies occur.",
             ),
-            remediation: Some(
-                "Consider a solubility fusion tag (His6-SUMO / His6-MBP) if inclusion bodies occur."
-                    .to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
     } else if chain.longest_idr < 50 {
         out.push(make_chain_pass_diagnostic(
             chain,
@@ -889,6 +916,24 @@ fn format_buffer_escape_remediation(
     }
 }
 
+fn resolve_isoelectric_crash_severity_and_remediation(
+    buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+    folded_3d: bool,
+    is_multimer: bool,
+) -> (ConstructDiagnosticSeverity, String) {
+    let esc = format_buffer_escape_remediation(buf, folded_3d);
+    if is_multimer {
+        (
+            ConstructDiagnosticSeverity::Info,
+            format!(
+                "Superseded by complex co-lysis pH directive (see COMPLEX_BUFFER_PH_CONFLICT). Monomer note: {esc}"
+            ),
+        )
+    } else {
+        (ConstructDiagnosticSeverity::Warning, esc)
+    }
+}
+
 fn format_ph74_crash_reason(pi: f32, z_ph74: Option<f32>, label_3d: bool) -> &'static str {
     let near_pi = (7.40_f64 - f64::from(pi)).abs() <= 0.50;
     let low_z = z_ph74.is_some_and(|z| f64::from(z).abs() < 1.50);
@@ -916,47 +961,49 @@ fn format_ph74_crash_reason(pi: f32, z_ph74: Option<f32>, label_3d: bool) -> &'s
 pub(super) fn append_chain_buffer_and_chemical_diagnostics(
     chain: &ChainViabilityDto,
     intent: ConstructCompartmentIntent,
+    is_multimer: bool,
     nglyc_spans: &[[u16; 2]],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let buf = &chain.buffer_audit;
     if buf.crashes_1d_at_ph74() {
         let reason = format_ph74_crash_reason(buf.active_pi, Some(buf.net_charge_ph74), false);
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::BufferAndIsoelectric,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: None,
-            code: "ISOELECTRIC_CRASH_PH74".to_owned(),
-            message: format!(
-                "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}, net charge Z(pH 7.40) = {:+.2} ({reason}).",
-                buf.active_pi, buf.net_charge_ph74
-            ),
-            remediation: Some(format_buffer_escape_remediation(buf, false)),
-            action_kind: None,
-            action_payload: None,
-        });
+        let (sev, rem) =
+            resolve_isoelectric_crash_severity_and_remediation(buf, false, is_multimer);
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                sev,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                None,
+                "ISOELECTRIC_CRASH_PH74",
+                format!(
+                    "Isoelectric precipitation zone at pH 7.40: active pI = {:.2}, net charge Z(pH 7.40) = {:+.2} ({reason}).",
+                    buf.active_pi, buf.net_charge_ph74
+                ),
+            )
+            .with_remediation(rem),
+        );
     } else if let Some((pi_3d, z_eff_opt)) = buf.crashes_3d_at_ph74() {
         let z_eff_detail = z_eff_opt
             .map(|z| format!(", effective folded Z_3D(pH 7.4) = {z:+.2}"))
             .unwrap_or_default();
         let reason = format_ph74_crash_reason(pi_3d, z_eff_opt, true);
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Warning,
-            category: ConstructDiagnosticCategory::BufferAndIsoelectric,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: None,
-            code: "ISOELECTRIC_3D_SHIFT_CRASH".to_owned(),
-            message: format!(
-                "PROPKA-lite 3D burial desolvation / salt-bridge network shifts folded pI_3D to {pi_3d:.2} (1D pI = {:.2}{z_eff_detail}), entering the pH 7.40 precipitation zone ({reason}).",
-                buf.active_pi
-            ),
-            remediation: Some(format_buffer_escape_remediation(buf, true)),
-            action_kind: None,
-            action_payload: None,
-        });
+        let (sev, rem) = resolve_isoelectric_crash_severity_and_remediation(buf, true, is_multimer);
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                sev,
+                ConstructDiagnosticCategory::BufferAndIsoelectric,
+                None,
+                "ISOELECTRIC_3D_SHIFT_CRASH",
+                format!(
+                    "PROPKA-lite 3D burial desolvation / salt-bridge network shifts folded pI_3D to {pi_3d:.2} (1D pI = {:.2}{z_eff_detail}), entering the pH 7.40 precipitation zone ({reason}).",
+                    buf.active_pi
+                ),
+            )
+            .with_remediation(rem),
+        );
     } else {
         let pi3d_note = buf
             .isoelectric_point_3d
@@ -1016,24 +1063,22 @@ fn append_chain_chemical_degradation_diagnostics(
         } else {
             ("COIL_CHEMICAL_DEGRADATION", first.pos_1based)
         };
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Info,
-            category: ConstructDiagnosticCategory::ChemicalLiability,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: Some([target_pos, target_pos.saturating_add(1)]),
-            code: code.to_owned(),
-            message: format!(
-                "{total_sites} coil/surface-exposed chemical degradation site(s) detected: {}{more_suffix}.",
-                preview.join(", ")
+        out.push(
+            ConstructDiagnosticItemDto::for_chain(
+                chain,
+                ConstructDiagnosticSeverity::Info,
+                ConstructDiagnosticCategory::ChemicalLiability,
+                Some([target_pos, target_pos.saturating_add(1)]),
+                code,
+                format!(
+                    "{total_sites} coil/surface-exposed chemical degradation site(s) detected: {}{more_suffix}.",
+                    preview.join(", ")
+                ),
+            )
+            .with_remediation(
+                "Formulate storage buffers at pH 6.0-6.8 (4 C / -80 C) or substitute Asn->Gln / Asp->Glu only if long-term 37 C shelf stability is required.",
             ),
-            remediation: Some(
-                "Formulate storage buffers at pH 6.0-6.8 (4 C / -80 C) or substitute Asn->Gln / Asp->Glu only if long-term 37 C shelf stability is required."
-                    .to_owned(),
-            ),
-            action_kind: None,
-            action_payload: None,
-        });
+        );
     } else {
         out.push(make_chain_pass_diagnostic(
             chain,
@@ -1054,26 +1099,24 @@ fn append_secreted_nglyc_diagnostics(
 ) {
     if intent == ConstructCompartmentIntent::Secreted {
         if let Some(&first_span) = nglyc_spans.first() {
-            out.push(ConstructDiagnosticItemDto {
-                severity: ConstructDiagnosticSeverity::Warning,
-                category: ConstructDiagnosticCategory::ChemicalLiability,
-                chain_index: Some(chain.chain_index),
-                chain_header: Some(chain.header.clone()),
-                span_1based: Some(first_span),
-                code: "SECRETED_N_GLYCOSYLATION".to_owned(),
-                message: format!(
-                    "{} N-linked glycosylation sequon(s) (N-{{P}}-[ST]-{{P}}) active under Secreted expression intent (first at {}..={}).",
-                    nglyc_spans.len(),
-                    first_span[0],
-                    first_span[1]
+            out.push(
+                ConstructDiagnosticItemDto::for_chain(
+                    chain,
+                    ConstructDiagnosticSeverity::Warning,
+                    ConstructDiagnosticCategory::ChemicalLiability,
+                    Some(first_span),
+                    "SECRETED_N_GLYCOSYLATION",
+                    format!(
+                        "{} N-linked glycosylation sequon(s) (N-{{P}}-[ST]-{{P}}) active under Secreted expression intent (first at {}..={}).",
+                        nglyc_spans.len(),
+                        first_span[0],
+                        first_span[1]
+                    ),
+                )
+                .with_remediation(
+                    "Treat with EndoH/PNGaseF or mutate Asn->Gln if glycan heterogeneity impedes crystallization.",
                 ),
-                remediation: Some(
-                    "Treat with EndoH/PNGaseF or mutate Asn->Gln if glycan heterogeneity impedes crystallization."
-                        .to_owned(),
-                ),
-                action_kind: None,
-                action_payload: None,
-            });
+            );
         } else {
             out.push(make_chain_pass_diagnostic(
                 chain,
@@ -1084,21 +1127,17 @@ fn append_secreted_nglyc_diagnostics(
             ));
         }
     } else {
-        out.push(ConstructDiagnosticItemDto {
-            severity: ConstructDiagnosticSeverity::Skipped,
-            category: ConstructDiagnosticCategory::ChemicalLiability,
-            chain_index: Some(chain.chain_index),
-            chain_header: Some(chain.header.clone()),
-            span_1based: None,
-            code: "SECRETED_NGLYC_SKIPPED".to_owned(),
-            message: format!(
+        out.push(ConstructDiagnosticItemDto::for_chain(
+            chain,
+            ConstructDiagnosticSeverity::Skipped,
+            ConstructDiagnosticCategory::ChemicalLiability,
+            None,
+            "SECRETED_NGLYC_SKIPPED",
+            format!(
                 "Expression intent is '{}' (not Secreted); eukaryotic ER/Golgi N-linked glycosylation sequon check skipped ({} N-X-[S/T] motif(s) inactive).",
                 intent.as_str(),
                 nglyc_spans.len()
             ),
-            remediation: None,
-            action_kind: None,
-            action_payload: None,
-        });
+        ));
     }
 }
