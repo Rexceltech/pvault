@@ -122,6 +122,20 @@ pub fn build_multi_cluster_dsl_test_vault(
     dir: &Path,
     name: &str,
 ) -> anyhow::Result<Arc<VaultReader<LocalMmapStorage>>> {
+    build_multi_cluster_dsl_test_vault_with_clusters(dir, name, 6)
+}
+
+/// Builds a multi-cluster `.pvault` fixture on disk with `num_clusters` clusters.
+///
+/// For `num_clusters <= 6`, generates `3..=7` members per cluster (preserving the compact
+/// 30-sequence default fixture). For larger counts (`> 6`), alternates 3-member clusters and
+/// singletons (`1.4` seqs/cluster avg) while streaming Stockholm batches of 1,000 clusters so
+/// `66,000+`-cluster / `90,000+`-sequence scale fixtures build quickly with minimal RAM overhead.
+pub fn build_multi_cluster_dsl_test_vault_with_clusters(
+    dir: &Path,
+    name: &str,
+    num_clusters: usize,
+) -> anyhow::Result<Arc<VaultReader<LocalMmapStorage>>> {
     let motifs: &[(&str, u32, &str)] = &[
         ("HYDRO_LONG", 9606, "IVLFMVWAILLVVMFWAIILLVVMFWAIILLVVMF"),
         ("HYDRO_SHORT", 9606, "IVLFMVWAILV"),
@@ -135,41 +149,52 @@ pub fn build_multi_cluster_dsl_test_vault(
         ("CHARGED_MIX", 3702, "KKKDDDEEEERRRHHHKKKDDDEEE"),
     ];
 
-    let mut stockholm = String::new();
-    for c_idx in 0..6usize {
-        let member_count = 3 + (c_idx % 5); // 3..=7 members per cluster (30 total)
-        let base_len = motifs[(c_idx * 2) % motifs.len()].2.len();
-        let _ = writeln!(stockholm, "# STOCKHOLM 1.0");
-        let _ = writeln!(stockholm, "#=GF ID PropFam_{c_idx:02}");
-        let _ = writeln!(stockholm, "#=GF AC PF{:05}.1", 100 + c_idx);
-        let mut seq_lines = Vec::with_capacity(member_count);
-        for m_idx in 0..member_count {
-            let (tag, tax_id, raw_seq) = motifs[(c_idx * 3 + m_idx) % motifs.len()];
-            // Pad or slice slightly while keeping exact alignment width equal to centroid.
-            let mut row = String::with_capacity(base_len);
-            for (pos, ch) in raw_seq.chars().cycle().take(base_len).enumerate() {
-                if m_idx > 0 && pos == (m_idx % base_len) {
-                    row.push('-');
-                } else {
-                    row.push(ch);
-                }
-            }
-            let seq_name = format!("P{c_idx:02}M{m_idx:02}_{tag}/1-{base_len}");
-            let _ = writeln!(
-                stockholm,
-                "#=GS {seq_name} DE Test {tag} cluster {c_idx} OX={tax_id} TaxID={tax_id}"
-            );
-            seq_lines.push(format!("{seq_name} {row}"));
-        }
-        for line in seq_lines {
-            let _ = writeln!(stockholm, "{line}");
-        }
-        let _ = writeln!(stockholm, "//");
-    }
-
     let vault_path = dir.join(format!("{name}.pvault"));
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |c| writer.add_cluster(c))?;
+    let mut stockholm = String::with_capacity(64 * 1024);
+
+    for batch_start in (0..num_clusters).step_by(1_000) {
+        stockholm.clear();
+        let batch_end = (batch_start + 1_000).min(num_clusters);
+        for c_idx in batch_start..batch_end {
+            let member_count = if num_clusters <= 6 {
+                3 + (c_idx % 5)
+            } else if c_idx % 5 == 0 {
+                3
+            } else {
+                1
+            };
+            let base_len = motifs[(c_idx * 2) % motifs.len()].2.len();
+            let _ = writeln!(stockholm, "# STOCKHOLM 1.0");
+            let _ = writeln!(stockholm, "#=GF ID PropFam_{c_idx:05}");
+            let _ = writeln!(stockholm, "#=GF AC PF{:05}.1", 100 + (c_idx % 90_000));
+            let mut seq_lines = Vec::with_capacity(member_count);
+            for m_idx in 0..member_count {
+                let (tag, tax_id, raw_seq) = motifs[(c_idx * 3 + m_idx) % motifs.len()];
+                // Pad or slice slightly while keeping exact alignment width equal to centroid.
+                let mut row = String::with_capacity(base_len);
+                for (pos, ch) in raw_seq.chars().cycle().take(base_len).enumerate() {
+                    if m_idx > 0 && pos == (m_idx % base_len) {
+                        row.push('-');
+                    } else {
+                        row.push(ch);
+                    }
+                }
+                let seq_name = format!("P{c_idx:05}M{m_idx:02}_{tag}/1-{base_len}");
+                let _ = writeln!(
+                    stockholm,
+                    "#=GS {seq_name} DE Test {tag} cluster {c_idx} OX={tax_id} TaxID={tax_id}"
+                );
+                seq_lines.push(format!("{seq_name} {row}"));
+            }
+            for line in seq_lines {
+                let _ = writeln!(stockholm, "{line}");
+            }
+            let _ = writeln!(stockholm, "//");
+        }
+        parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |c| writer.add_cluster(c))?;
+    }
+
     writer.finish(&vault_path)?;
     Ok(Arc::new(VaultReader::open(LocalMmapStorage::open(
         &vault_path,

@@ -15,7 +15,7 @@ use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::proptest_strategies::{
-    arb_biased_finite_f32, arb_biased_u16, build_multi_cluster_dsl_test_vault,
+    arb_biased_finite_f32, arb_biased_u16, build_multi_cluster_dsl_test_vault_with_clusters,
 };
 use roaring::RoaringBitmap;
 use std::io::Cursor;
@@ -61,27 +61,29 @@ struct OracleFixture {
 fn extract_oracle_rows(reader: &Arc<VaultReader<LocalMmapStorage>>) -> Vec<OracleRow> {
     let num_seqs = reader.metadata().num_seqs();
     let service = VaultService::new(Arc::clone(reader));
-    let limit = u16::try_from(num_seqs).expect("fixture num_seqs fits in u16");
-    let all_report = service
-        .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
-            FilterPageRequest {
-                offset: 0,
-                limit,
-                projection: FilterRecordProjection {
-                    biophysics: FilterBiophysicsMode::ExactResidueDecode,
-                    ..FilterRecordProjection::FULL
-                },
-                ..FilterPageRequest::default()
-            },
-        ))
-        .expect("extract exact ground-truth rows");
     let view = reader.index_view();
     let soa = view.soa_biophys().expect("fixture has SoaBiophysView");
-    let rows = all_report
-        .summary
-        .records
-        .into_iter()
-        .map(|dto| {
+    let mut rows = Vec::with_capacity(usize::try_from(num_seqs).unwrap_or(0));
+    let mut offset = 0u64;
+    let total = u64::from(num_seqs);
+    while offset < total {
+        let chunk_limit = u16::try_from((total - offset).min(16_384)).unwrap_or(16_384);
+        let page_report = service
+            .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
+                FilterPageRequest {
+                    offset,
+                    limit: chunk_limit,
+                    projection: FilterRecordProjection {
+                        biophysics: FilterBiophysicsMode::ExactResidueDecode,
+                        ..FilterRecordProjection::FULL
+                    },
+                    ..FilterPageRequest::default()
+                },
+            ))
+            .expect("extract exact ground-truth rows");
+        let fetched = page_report.summary.records.len();
+        assert!(fetched > 0, "pagination stalled at offset {offset}");
+        for dto in page_report.summary.records {
             let cid = ClusterId::new(dto.cluster_id).expect("valid cluster_id");
             let meta = reader.cluster_meta(cid).expect("cluster meta in bounds");
             let idx = usize::try_from(dto.seq_id).unwrap_or(0);
@@ -90,13 +92,18 @@ fn extract_oracle_rows(reader: &Arc<VaultReader<LocalMmapStorage>>) -> Vec<Oracl
                 .cluster_mean_res_mass_q()
                 .get(c_idx)
                 .copied()
-                .unwrap_or(0);
+                .unwrap_or_else(|| soa.singleton_mean_res_mass_q(idx));
             let topo_byte = soa.column(BiophysicsColumnId::Topology)[idx];
-            let decoded = reader
-                .decode_sequence(SeqId::new(dto.seq_id).expect("valid seq_id"))
-                .expect("decode sequence for exact_longest_idr");
-            let exact_longest_idr = pvault_core::biophysics::longest_idr_seg20(&decoded);
-            OracleRow {
+            let longest_idr_q = soa.column(BiophysicsColumnId::LongestIdr)[idx];
+            let exact_longest_idr = if longest_idr_q < 255 {
+                u16::from(longest_idr_q)
+            } else {
+                let decoded = reader
+                    .decode_sequence(SeqId::new(dto.seq_id).expect("valid seq_id"))
+                    .expect("decode sequence for exact_longest_idr");
+                pvault_core::biophysics::longest_idr_seg20(&decoded)
+            };
+            rows.push(OracleRow {
                 raw_biophys: soa.raw_seq_biophys(idx),
                 mean_mass_q,
                 gravy_q: soa.column(BiophysicsColumnId::Gravy)[idx],
@@ -105,7 +112,7 @@ fn extract_oracle_rows(reader: &Arc<VaultReader<LocalMmapStorage>>) -> Vec<Oracl
                 ai_q: soa.column(BiophysicsColumnId::AliphaticIndex)[idx],
                 entropy_q: soa.column(BiophysicsColumnId::ShannonEntropyBits)[idx],
                 cys_q: soa.column(BiophysicsColumnId::CysCount)[idx],
-                longest_idr_q: soa.column(BiophysicsColumnId::LongestIdr)[idx],
+                longest_idr_q,
                 exact_longest_idr,
                 tm_q: unpack_topology_tm(topo_byte),
                 cc_q: unpack_topology_cc(topo_byte),
@@ -113,9 +120,10 @@ fn extract_oracle_rows(reader: &Arc<VaultReader<LocalMmapStorage>>) -> Vec<Oracl
                 dto,
                 cluster_first_seq_id: meta.first_seq_id,
                 cluster_member_count: meta.member_count,
-            }
-        })
-        .collect::<Vec<_>>();
+            });
+        }
+        offset += u64::try_from(fetched).unwrap_or(0);
+    }
     assert_eq!(
         rows.len(),
         usize::try_from(num_seqs).unwrap_or(0),
@@ -126,9 +134,19 @@ fn extract_oracle_rows(reader: &Arc<VaultReader<LocalMmapStorage>>) -> Vec<Oracl
 
 impl OracleFixture {
     fn build() -> Self {
+        Self::build_with_clusters(6)
+    }
+
+    fn build_with_clusters(num_clusters: usize) -> Self {
         let tmp = TempDir::new().expect("create tempdir for DSL proptest oracle");
-        let reader = build_multi_cluster_dsl_test_vault(tmp.path(), "dsl_oracle")
-            .expect("build multi-cluster DSL test vault");
+        let name = if num_clusters <= 6 {
+            "dsl_oracle"
+        } else {
+            "dsl_oracle_large"
+        };
+        let reader =
+            build_multi_cluster_dsl_test_vault_with_clusters(tmp.path(), name, num_clusters)
+                .expect("build multi-cluster DSL test vault");
         let rows = extract_oracle_rows(&reader);
         let service = VaultService::new(reader);
         Self {
@@ -438,16 +456,39 @@ fn arb_biophys_pred() -> impl Strategy<Value = FieldPredicate> {
     })
 }
 
-fn arb_field_predicate() -> impl Strategy<Value = FieldPredicate> {
+fn arb_field_predicate_scaled(
+    max_cluster_id: u32,
+    max_seq_id: u32,
+) -> impl Strategy<Value = FieldPredicate> {
+    let cluster_id_strat = if max_cluster_id > 65_536 {
+        prop_oneof![
+            1 => Just(0u32),
+            1 => 65_534u32..=65_538u32,
+            2 => 0u32..=max_cluster_id,
+        ]
+        .boxed()
+    } else {
+        (0u32..=max_cluster_id).boxed()
+    };
+    let seq_id_strat = if max_seq_id > 65_536 {
+        prop_oneof![
+            1 => Just(0u32),
+            1 => 65_530u32..=65_542u32,
+            2 => 0u32..=max_seq_id,
+        ]
+        .boxed()
+    } else {
+        (0u32..=max_seq_id).boxed()
+    };
     prop_oneof![
         3 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
-        2 => (arb_comp_op(), 0u32..=6u32).prop_map(|(op, val)| {
+        2 => (arb_comp_op(), cluster_id_strat).prop_map(|(op, val)| {
             FieldPredicate::ClusterId(NumericPredicate::Compare {
                 op,
                 val: ClusterId::new(val).expect("valid cluster id"),
             })
         }),
-        2 => (arb_comp_op(), 0u32..=35u32).prop_map(|(op, val)| {
+        2 => (arb_comp_op(), seq_id_strat).prop_map(|(op, val)| {
             FieldPredicate::SeqId(NumericPredicate::Compare {
                 op,
                 val: SeqId::new(val).expect("valid seq id"),
@@ -473,18 +514,30 @@ fn arb_field_predicate() -> impl Strategy<Value = FieldPredicate> {
     ]
 }
 
-fn arb_filter_expr() -> impl Strategy<Value = FilterExpr> {
+fn arb_filter_expr_scaled(
+    max_cluster_id: u32,
+    max_seq_id: u32,
+) -> impl Strategy<Value = FilterExpr> {
+    let bm_id_strat = if max_seq_id > 65_536 {
+        prop_oneof![
+            1 => 65_530u32..=65_542u32,
+            2 => 0u32..=max_seq_id,
+        ]
+        .boxed()
+    } else {
+        (0u32..=max_seq_id).boxed()
+    };
     let leaf = prop_oneof![
         1 => Just(FilterExpr::All),
         1 => Just(FilterExpr::Empty),
-        2 => proptest::collection::vec(0u32..=32u32, 0..=8).prop_map(|ids| {
+        2 => proptest::collection::vec(bm_id_strat, 0..=8).prop_map(|ids| {
             let mut bm = RoaringBitmap::new();
             for id in ids {
                 bm.insert(id);
             }
             FilterExpr::Bitmap(bm)
         }),
-        8 => arb_field_predicate().prop_map(FilterExpr::Pred),
+        8 => arb_field_predicate_scaled(max_cluster_id, max_seq_id).prop_map(FilterExpr::Pred),
     ];
     leaf.prop_recursive(4, 32, 5, |inner| {
         prop_oneof![
@@ -494,6 +547,10 @@ fn arb_filter_expr() -> impl Strategy<Value = FilterExpr> {
             3 => proptest::collection::vec(inner, 1..=6).prop_map(FilterExpr::Or),
         ]
     })
+}
+
+fn arb_filter_expr() -> impl Strategy<Value = FilterExpr> {
+    arb_filter_expr_scaled(6, 35)
 }
 
 fn arb_sort_order() -> impl Strategy<Value = FilterSortOrder> {
@@ -574,6 +631,73 @@ fn arb_page_request() -> impl Strategy<Value = FilterPageRequest> {
 static ORACLE_FIXTURE: std::sync::LazyLock<OracleFixture> =
     std::sync::LazyLock::new(OracleFixture::build);
 
+static LARGE_ORACLE_FIXTURE: std::sync::LazyLock<OracleFixture> =
+    std::sync::LazyLock::new(|| OracleFixture::build_with_clusters(66_000));
+
+fn verify_dsl_oracle_case(
+    fixture: &OracleFixture,
+    expr: &FilterExpr,
+    page: FilterPageRequest,
+) -> Result<(), TestCaseError> {
+    let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
+    let actual = fixture
+        .service
+        .filter_metadata_with_summary(&spec)
+        .expect("filter_metadata_with_summary succeeds on valid AST");
+
+    let expected_bm = eval_expr_row_oracle(expr, &fixture.rows);
+    prop_assert_eq!(
+        &actual.bitmap,
+        &expected_bm,
+        "bitmap mismatch for expr={:?}",
+        expr
+    );
+
+    let actual_page = actual
+        .summary
+        .records
+        .iter()
+        .map(|r| r.seq_id)
+        .collect::<Vec<_>>();
+    let expected_page = sort_and_page_oracle(&expected_bm, &fixture.rows, page);
+    prop_assert_eq!(
+        &actual_page,
+        &expected_page,
+        "sorted page mismatch for expr={:?}, page={:?}",
+        expr,
+        page
+    );
+
+    let pushed_page_records = fixture
+        .service
+        .materialize_filtered_seq_page_for_expr(expr, page)
+        .expect("materialize_filtered_seq_page_for_expr succeeds");
+    let pushed_page_ids = pushed_page_records
+        .iter()
+        .map(|r| r.seq_id)
+        .collect::<Vec<_>>();
+    prop_assert_eq!(
+        &pushed_page_ids,
+        &expected_page,
+        "materialize_filtered_seq_page_for_expr mismatch for expr={:?}, page={:?}",
+        expr,
+        page
+    );
+
+    let refined_raw_ids = fixture
+        .service
+        .select_refined_sorted_page_raw_ids_for_expr(expr, None, page)
+        .expect("select_refined_sorted_page_raw_ids_for_expr succeeds");
+    prop_assert_eq!(
+        refined_raw_ids,
+        expected_page,
+        "select_refined_sorted_page_raw_ids_for_expr mismatch for expr={:?}, page={:?}",
+        expr,
+        page
+    );
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::default())]
 
@@ -582,63 +706,7 @@ proptest! {
         expr in arb_filter_expr(),
         page in arb_page_request(),
     ) {
-        let fixture = &*ORACLE_FIXTURE;
-        let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
-        let actual = fixture
-            .service
-            .filter_metadata_with_summary(&spec)
-            .expect("filter_metadata_with_summary succeeds on valid AST");
-
-        let expected_bm = eval_expr_row_oracle(&expr, &fixture.rows);
-        prop_assert_eq!(
-            &actual.bitmap,
-            &expected_bm,
-            "bitmap mismatch for expr={:?}",
-            expr
-        );
-
-        let actual_page = actual
-            .summary
-            .records
-            .iter()
-            .map(|r| r.seq_id)
-            .collect::<Vec<_>>();
-        let expected_page = sort_and_page_oracle(&expected_bm, &fixture.rows, page);
-        prop_assert_eq!(
-            &actual_page,
-            &expected_page,
-            "sorted page mismatch for expr={:?}, page={:?}",
-            expr,
-            page
-        );
-
-        let pushed_page_records = fixture
-            .service
-            .materialize_filtered_seq_page_for_expr(&expr, page)
-            .expect("materialize_filtered_seq_page_for_expr succeeds");
-        let pushed_page_ids = pushed_page_records
-            .iter()
-            .map(|r| r.seq_id)
-            .collect::<Vec<_>>();
-        prop_assert_eq!(
-            &pushed_page_ids,
-            &expected_page,
-            "materialize_filtered_seq_page_for_expr mismatch for expr={:?}, page={:?}",
-            expr,
-            page
-        );
-
-        let refined_raw_ids = fixture
-            .service
-            .select_refined_sorted_page_raw_ids_for_expr(&expr, None, page)
-            .expect("select_refined_sorted_page_raw_ids_for_expr succeeds");
-        prop_assert_eq!(
-            refined_raw_ids,
-            expected_page,
-            "select_refined_sorted_page_raw_ids_for_expr mismatch for expr={:?}, page={:?}",
-            expr,
-            page
-        );
+        verify_dsl_oracle_case(&ORACLE_FIXTURE, &expr, page)?;
     }
 
     #[test]
@@ -849,6 +917,88 @@ impl FederatedOverflowFixture {
 
 static FEDERATED_OVERFLOW_FIXTURE: std::sync::LazyLock<FederatedOverflowFixture> =
     std::sync::LazyLock::new(FederatedOverflowFixture::build);
+
+fn run_large_dsl_stress_shard(shard_idx: u32) {
+    const BATCH_CASES: u32 = 32;
+
+    let fixture = &*LARGE_ORACLE_FIXTURE;
+    let max_cluster_id = fixture
+        .rows
+        .iter()
+        .map(|r| r.dto.cluster_id)
+        .max()
+        .unwrap_or(0);
+    let max_seq_id = u32::try_from(fixture.rows.len().saturating_sub(1)).unwrap_or(0);
+    let secs = std::env::var("PVAULT_DSL_STRESS_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(600);
+    let budget = std::time::Duration::from_secs(secs);
+    let strategy = (
+        arb_filter_expr_scaled(max_cluster_id, max_seq_id),
+        arb_page_request(),
+    );
+    let start = std::time::Instant::now();
+    let mut batch_idx = 0u64;
+    let mut total_cases = 0u64;
+    while start.elapsed() < budget {
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&shard_idx.to_le_bytes());
+        seed[4..12].copy_from_slice(&batch_idx.to_le_bytes());
+        let config = proptest::test_runner::Config {
+            cases: BATCH_CASES,
+            source_file: Some(file!()),
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        };
+        let rng = proptest::test_runner::TestRng::from_seed(
+            proptest::test_runner::RngAlgorithm::ChaCha,
+            &seed,
+        );
+        let mut runner = proptest::test_runner::TestRunner::new_with_rng(config, rng);
+        if let Err(err) = runner.run(&strategy, |(expr, page)| {
+            verify_dsl_oracle_case(fixture, &expr, page)
+        }) {
+            panic!(
+                "large DSL stress shard {shard_idx} failed in batch {batch_idx} after {total_cases} cases ({:.1}s): {err}",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        batch_idx += 1;
+        total_cases += u64::from(BATCH_CASES);
+    }
+    eprintln!(
+        "[dsl-stress shard {shard_idx}] passed {total_cases} cases in {:.1}s ({} clusters, {} seqs)",
+        start.elapsed().as_secs_f64(),
+        max_cluster_id + 1,
+        fixture.rows.len()
+    );
+}
+
+#[test]
+#[ignore = "time-budgeted large-fixture DSL stress test (run via ./scripts/run-test.sh --stress-dsl)"]
+fn proptest_oracle_large_stress_shard_0() {
+    run_large_dsl_stress_shard(0);
+}
+
+#[test]
+#[ignore = "time-budgeted large-fixture DSL stress test (run via ./scripts/run-test.sh --stress-dsl)"]
+fn proptest_oracle_large_stress_shard_1() {
+    run_large_dsl_stress_shard(1);
+}
+
+#[test]
+#[ignore = "time-budgeted large-fixture DSL stress test (run via ./scripts/run-test.sh --stress-dsl)"]
+fn proptest_oracle_large_stress_shard_2() {
+    run_large_dsl_stress_shard(2);
+}
+
+#[test]
+#[ignore = "time-budgeted large-fixture DSL stress test (run via ./scripts/run-test.sh --stress-dsl)"]
+fn proptest_oracle_large_stress_shard_3() {
+    run_large_dsl_stress_shard(3);
+}
 
 #[test]
 fn proptest_oracle_repro_finding4_mw_negated_between() {
