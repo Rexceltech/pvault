@@ -1475,14 +1475,12 @@ fn resolve_merged_chain_termini(
         || prepared.secondary_accession.as_deref() != pre.pre_sifts_sec
         || prepared.description != pre.pre_sifts_desc;
     let ref_matches = ref_table.is_some_and(|rt| {
-        prepared
-            .secondary_accession
-            .as_deref()
-            .and_then(|s| rt.lookup_member(s, &prepared.description))
-            .is_some()
-            || rt
-                .lookup_member(&prepared.accession, &prepared.description)
-                .is_some()
+        rt.lookup_p3d_chain(
+            &prepared.accession,
+            prepared.secondary_accession.as_deref(),
+            &prepared.description,
+        )
+        .is_some()
     });
     if let Some(prev) = pre.orig_termini
         && !sifts_changed

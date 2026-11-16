@@ -451,6 +451,28 @@ impl UniProtReferenceTable {
         None
     }
 
+    /// Resolves the [`UniProtRefRecord`] for a `.p3d` structural chain, probing
+    /// `secondary_accession` then `accession` via [`Self::lookup_member`] with an automatic
+    /// fallback to AFDB-stripped tokens (`AF-`, `-model_v*`, and `-F<N>` multi-window suffixes).
+    #[must_use]
+    pub fn lookup_p3d_chain(
+        &self,
+        accession: &str,
+        secondary_accession: Option<&str>,
+        description: &str,
+    ) -> Option<&UniProtRefRecord> {
+        secondary_accession
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|sec| {
+                self.lookup_member(sec, description)
+                    .or_else(|| self.lookup_by_token(strip_afdb_accession_decorations(sec)))
+            })
+            .or_else(|| {
+                self.lookup_member(accession, description)
+                    .or_else(|| self.lookup_by_token(strip_afdb_accession_decorations(accession)))
+            })
+    }
+
     /// Rewrites a bare `Swiss-Prot` entry name (`"TPS11_ARATH"`, `"TPS11_ARATH/1-300"`) or Pfam
     /// `<ACC>_<SPECIES>` header (`"P46531_HUMAN/19-56"`) into canonical
     /// `"sp|<PRIMARY_ACC>|<ENTRY_NAME>[/<START>-<END>]"` (`INV-SPROT-CANONICAL-PIPE-ACC-2`).
@@ -869,19 +891,11 @@ pub fn resolve_p3d_chain_termini(
         return SequenceTermini::NONE;
     }
     let ref_record = ref_table.and_then(|t| {
-        input
-            .secondary_accession
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|sec| {
-                t.lookup_member(sec, input.description)
-                    .or_else(|| t.lookup_by_token(strip_afdb_accession_decorations(sec)))
-            })
-            .or_else(|| {
-                t.lookup_member(input.accession, input.description)
-                    .or_else(|| {
-                        t.lookup_by_token(strip_afdb_accession_decorations(input.accession))
-                    })
-            })
+        t.lookup_p3d_chain(
+            input.accession,
+            input.secondary_accession,
+            input.description,
+        )
     });
     if ref_record.is_some_and(|r| r.is_fragment) {
         return SequenceTermini::NONE;

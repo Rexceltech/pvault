@@ -1401,6 +1401,130 @@ PE   1: Evidence at protein level;\n\
     );
 
     assert_multimember_pvault30_fails_closed(tmp.path());
+    assert_pvault31_afdb_decorated_merge_updates_termini_and_digests(tmp.path());
+}
+
+fn build_pvault31_afdb_decorated_shard(tmp_dir: &std::path::Path) -> std::path::PathBuf {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+    use pvault_core::types::{CanonicalSpan0, StructureSource};
+    use pvault_storage::metadata::set_global_uniprot_reference;
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+
+    set_global_uniprot_reference(None);
+    let residues = vec![Residue::A; 30];
+    let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); 30];
+    let atoms = synthesize_ideal_backbone(&residues, &angles);
+    let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
+    let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).unwrap();
+
+    let shard_path = tmp_dir.join("v31_afdb_decorated.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(tmp_dir);
+    for (accession, span) in [
+        (
+            "AF-Q9FRAG-F1-model_v4",
+            CanonicalSpan0::from_raw(0, 30).unwrap(),
+        ),
+        ("Q8WZ42-F2", CanonicalSpan0::from_raw(20, 30).unwrap()),
+    ] {
+        writer
+            .add_chain(P3dChainInput {
+                accession: accession.to_owned(),
+                secondary_accession: None,
+                description: "Predicted structure".to_owned(),
+                tax_id: TaxId::new(9606),
+                span,
+                resolution: None,
+                source: StructureSource::AfdbSwissProt,
+                col0_quality_q: 90,
+                col1_worst_quality_q: 80,
+                residues: residues.clone(),
+                states_3di: states_3di.clone(),
+                state0_frame: frame.clone(),
+                variants: Vec::new(),
+                bound_cofactors: Vec::new(),
+                cofactor_contact_positions: Vec::new(),
+            })
+            .unwrap();
+    }
+    writer.finish(&shard_path).unwrap();
+    shard_path
+}
+
+fn assert_pvault31_afdb_decorated_merge_updates_termini_and_digests(tmp_dir: &std::path::Path) {
+    use pvault_core::types::{P3dChainId, SequenceTermini};
+    use pvault_ingest::p3d_ingest::{P3dIngestOptions, merge_p3d_vaults};
+    use pvault_storage::format::p3d_p1d_companion_path;
+    use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
+    use pvault_storage::p3d::StructureVaultReader;
+    use std::sync::Arc;
+
+    let shard_path = build_pvault31_afdb_decorated_shard(tmp_dir);
+    let r_before = StructureVaultReader::open_path(&shard_path).unwrap();
+    let p1d_before =
+        VaultReader::open(LocalMmapStorage::open(&p3d_p1d_companion_path(&shard_path)).unwrap())
+            .unwrap();
+    let c0_before = r_before.load_chain(P3dChainId::new(0).unwrap()).unwrap();
+    let c1_before = r_before.load_chain(P3dChainId::new(1).unwrap()).unwrap();
+    assert_eq!(c0_before.accession, "AF-Q9FRAG-F1-model_v4");
+    assert_eq!(c0_before.termini, SequenceTermini::BOTH_INTACT);
+    assert_eq!(c1_before.accession, "Q8WZ42-F2");
+    assert_eq!(c1_before.termini, SequenceTermini::NONE);
+
+    let dat_bytes = b"\
+ID   FRAG_HUMAN              Reviewed;          30 AA.\n\
+AC   Q9FRAG;\n\
+DE   RecName: Full=Truncated test entry;\n\
+DE   Flags: Fragment;\n\
+OX   NCBI_TaxID=9606;\n\
+PE   1: Evidence at protein level;\n\
+//\n\
+ID   TITIN_HUMAN             Reviewed;          50 AA.\n\
+AC   Q8WZ42;\n\
+DE   RecName: Full=Multi-window C-terminal tile test;\n\
+OX   NCBI_TaxID=9606;\n\
+PE   1: Evidence at protein level;\n\
+//\n";
+    let mut ref_inner = UniProtReferenceTable::new();
+    ref_inner.parse_sprot_dat_reader(&dat_bytes[..]).unwrap();
+    set_global_uniprot_reference(Some(Arc::new(ref_inner)));
+    let merged_path = tmp_dir.join("v31_afdb_decorated_merged.p3d");
+    let merge_res = merge_p3d_vaults(
+        std::slice::from_ref(&shard_path),
+        &merged_path,
+        &P3dIngestOptions::default(),
+    );
+    set_global_uniprot_reference(None);
+    merge_res.unwrap();
+
+    let r_after = StructureVaultReader::open_path(&merged_path).unwrap();
+    let p1d_after =
+        VaultReader::open(LocalMmapStorage::open(&p3d_p1d_companion_path(&merged_path)).unwrap())
+            .unwrap();
+    let c0_after = r_after.load_chain(P3dChainId::new(0).unwrap()).unwrap();
+    let c1_after = r_after.load_chain(P3dChainId::new(1).unwrap()).unwrap();
+    assert_eq!(c0_after.accession, "AF-Q9FRAG-F1-model_v4");
+    assert_eq!(c0_after.termini, SequenceTermini::NONE);
+    assert_eq!(c1_after.accession, "Q8WZ42-F2");
+    assert_eq!(c1_after.termini, SequenceTermini::INTACT_C);
+    assert_eq!(
+        p1d_after.seq_termini_at(SeqId::new(0).unwrap()),
+        SequenceTermini::NONE
+    );
+    assert_eq!(
+        p1d_after.seq_termini_at(SeqId::new(1).unwrap()),
+        SequenceTermini::INTACT_C
+    );
+    assert_ne!(
+        r_before.provenance().biological_content_digest,
+        r_after.provenance().biological_content_digest,
+        ".p3d biological_content_digest must update on AFDB-decorated PVAULT31 merge-3d"
+    );
+    assert_ne!(
+        p1d_before.provenance().biological_content_digest,
+        p1d_after.provenance().biological_content_digest,
+        ".p3d.p1d biological_content_digest must update on AFDB-decorated PVAULT31 merge-3d"
+    );
 }
 
 fn assert_multimember_pvault30_fails_closed(tmp_dir: &std::path::Path) {
