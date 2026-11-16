@@ -1280,6 +1280,140 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
                 black_box(rep.summary.matched_seq_count)
             });
         });
+
+        {
+            let mut g = c.benchmark_group("uniref30_fix1_or_topk_materialize_page50");
+            MeasurementTier::LargeCorpus.configure_group(&mut g, None);
+            g.bench_function("page50", |b| {
+                common::ensure_rayon_pool();
+                let targets = pvault_query::service::ResolvedVaultTargets::single(
+                    "uniref30_2601",
+                    common::uniref30_service_plain().clone(),
+                );
+                let page = FilterPageRequest::new_interactive(0, Some(50))
+                    .with_sort(pvault_query::dsl::FilterSortOrder::GravyDesc);
+                let spec = MetadataFilterSpec::parse_where(Some(
+                    "(gravy >= 2.0 AND cys = 0) OR (gravy <= 0.5 AND len >= 50)",
+                ))
+                .expect("parse u30 fix1")
+                .with_page(page);
+                let _ = targets
+                    .materialize_filtered_seq_page(&spec, page)
+                    .expect("warm u30 fix1");
+                b.iter(|| {
+                    let recs = targets
+                        .materialize_filtered_seq_page(black_box(&spec), page)
+                        .expect("eval u30 fix1");
+                    black_box(recs.len())
+                });
+            });
+            g.finish();
+        }
+
+        c.bench_function("uniref30_fix2a_skewed_tier0_conjunction", |b| {
+            common::ensure_rayon_pool();
+            let svc = common::uniref30_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "tax_id = 9606 AND gene = 'NONEXISTENT_GENE_XYZ' AND len >= 100",
+            ))
+            .expect("parse u30 fix2a")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = svc.filter_metadata(&spec).expect("warm u30 fix2a");
+            b.iter(|| {
+                let bm = svc
+                    .filter_metadata(black_box(&spec))
+                    .expect("eval u30 fix2a");
+                black_box(bm.len())
+            });
+        });
+
+        if common::uniref30_reader().metadata().taxonomy().is_some() {
+            let mut g = c.benchmark_group("uniref30_fix2b_clade_chordata_and_homo");
+            MeasurementTier::LargeCorpus.configure_group(&mut g, None);
+            g.bench_function("eval", |b| {
+                common::ensure_rayon_pool();
+                let svc = common::uniref30_service_plain();
+                let spec = MetadataFilterSpec::parse_where(Some(
+                    "clade = 'Chordata' AND clade = 'Homo' AND len >= 100",
+                ))
+                .expect("parse u30 fix2b")
+                .with_page(FilterPageRequest::summary_only());
+                let _ = svc.filter_metadata(&spec).expect("warm u30 fix2b");
+                b.iter(|| {
+                    let bm = svc
+                        .filter_metadata(black_box(&spec))
+                        .expect("eval u30 fix2b");
+                    black_box(bm.len())
+                });
+            });
+            g.finish();
+        }
+
+        {
+            let mut g = c.benchmark_group("uniref30_fix3a_mixed_selectivity_or_union");
+            MeasurementTier::LargeCorpus.configure_group(&mut g, None);
+            g.bench_function("eval", |b| {
+                common::ensure_rayon_pool();
+                let svc = common::uniref30_service_plain();
+                let spec = MetadataFilterSpec::parse_where(Some(
+                    "(gravy >= 2.5 AND cys = 0) OR (gravy >= -0.5 AND len >= 50)",
+                ))
+                .expect("parse u30 fix3a")
+                .with_page(FilterPageRequest::summary_only());
+                let _ = svc.filter_metadata(&spec).expect("warm u30 fix3a");
+                b.iter(|| {
+                    let bm = svc
+                        .filter_metadata(black_box(&spec))
+                        .expect("eval u30 fix3a");
+                    black_box(bm.len())
+                });
+            });
+            g.finish();
+        }
+
+        {
+            let mut g = c.benchmark_group("uniref30_fix3b_broad_1d_plus_cold_desc_or");
+            MeasurementTier::LargeCorpus.configure_group(&mut g, None);
+            g.bench_function("eval", |b| {
+                common::ensure_rayon_pool();
+                let svc = common::uniref30_service_plain();
+                let spec = MetadataFilterSpec::parse_where(Some(
+                    "(gravy >= 1.5 AND description ~= 'kinase') OR (gravy >= -0.5 AND len >= 50)",
+                ))
+                .expect("parse u30 fix3b")
+                .with_page(FilterPageRequest::summary_only());
+                let _ = svc.filter_metadata(&spec).expect("warm u30 fix3b");
+                b.iter(|| {
+                    let bm = svc
+                        .filter_metadata(black_box(&spec))
+                        .expect("eval u30 fix3b");
+                    black_box(bm.len())
+                });
+            });
+            g.finish();
+        }
+
+        if common::swissprot_p3d_path().exists() {
+            let mut g = c.benchmark_group("uniref30_fix4_broad_1d_sharp_cofactor_3d");
+            MeasurementTier::LargeCorpus.configure_group(&mut g, None);
+            g.bench_function("eval", |b| {
+                common::ensure_rayon_pool();
+                let svc = common::uniref30_service_with_3d();
+                let spec = MetadataFilterSpec::parse_where(Some(
+                    "len >= 80 AND gravy < 0.5 AND cofactor = 'ZN' AND plddt >= 85",
+                ))
+                .expect("parse u30 fix4")
+                .with_page(FilterPageRequest::summary_only());
+                let _ = svc.filter_metadata(&spec).expect("warm u30 fix4");
+                b.iter(|| {
+                    let bm = svc
+                        .filter_metadata(black_box(&spec))
+                        .expect("eval u30 fix4");
+                    black_box(bm.len())
+                });
+            });
+            g.finish();
+        }
     }
 }
 

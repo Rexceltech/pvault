@@ -1149,4 +1149,48 @@ mod tests {
             other => panic!("expected Merge3d --refresh-p3djoin, got {other:?}"),
         }
     }
+
+    #[test]
+    fn test_cli_filter_metric_sort_all_window_guard_and_seq_id_desc_stream() -> anyhow::Result<()> {
+        use pvault_core::types::TopologyMode;
+        use pvault_ingest::stockholm::parse_stockholm_stream;
+        use pvault_storage::writer::VaultWriter;
+        use std::io::Cursor;
+
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("cli_filter_guard.pvault");
+        let sto = concat!(
+            "# STOCKHOLM 1.0\n#=GF ID CliFam\n#=GF AC PF97001.1\n",
+            "C_SEQ0/1-12 ACDEFGHIKLMN\n",
+            "C_SEQ1/1-12 ACDEFGHIKLMF\n",
+            "//\n"
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&vault_path)?;
+
+        // 1. `--sort gravy_desc --all` must fail fast with MAX_SORT_WINDOW error
+        let metric_all_args = FilterArgs {
+            vault: vec![vault_path.clone()],
+            where_clause: Some("len >= 10".to_owned()),
+            sort: Some("gravy_desc".to_owned()),
+            offset: 0,
+            limit: 50,
+            all: true,
+            explain: false,
+            format: CliOutputFormat::Fasta,
+        };
+        let err = cmd_filter(&metric_all_args, None)
+            .expect_err("metric sort with --all must fail MAX_SORT_WINDOW check");
+        assert!(err.to_string().contains("MAX_SORT_WINDOW"));
+
+        // 2. `--sort seq_id_desc --all` succeeds (unbounded ordinal reverse streaming)
+        let ordinal_all_args = FilterArgs {
+            sort: Some("seq_id_desc".to_owned()),
+            ..metric_all_args
+        };
+        cmd_filter(&ordinal_all_args, None)?;
+
+        Ok(())
+    }
 }

@@ -1520,3 +1520,271 @@ fn test_explain_tiny_probe_and_or_topk_exactness() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_tier0_index_advisor_cardinalities_and_cold_explain() -> anyhow::Result<()> {
+    // 1. All-reviewed vault with gene annotations: verify exact-0 short-circuiting & 0-based FamilyId(0)
+    let sto_rev = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamZero\n",
+        "#=GF AC PF93000.1\n",
+        "#=GS sp|P00001|G1_HUMAN/1-20 DE SubName: Full=Alpha GN=TP53 PE=1 SV=1 TaxID=9606\n",
+        "#=GS sp|P00002|G2_HUMAN/1-20 DE SubName: Full=Alpha GN=TP53 PE=1 SV=1 TaxID=9606\n",
+        "#=GS sp|P00003|G3_HUMAN/1-20 DE SubName: Full=Alpha GN=BRCA1 PE=1 SV=1 TaxID=9606\n",
+        "sp|P00001|G1_HUMAN/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "sp|P00002|G2_HUMAN/1-20 ACDEFGHIKLMNPQRSTVWF\n",
+        "sp|P00003|G3_HUMAN/1-20 ACDEFGHIKLMNPQRSTVWL\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID FamOne\n",
+        "#=GF AC PF93001.1\n",
+        "#=GS sp|P00004|G4_MOUSE/1-20 DE SubName: Full=Beta GN=EGFR PE=2 SV=1 TaxID=10090\n",
+        "sp|P00004|G4_MOUSE/1-20 VVVVVVVVVVLLLLLLLLLL\n",
+        "//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let rev_path = tmp.path().join("advisor_rev.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_rev.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&rev_path)?;
+    let rev_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&rev_path)?)?);
+    let rev_svc = VaultService::new(Arc::clone(&rev_reader));
+
+    // 0-based FamilyId(0) -> ClusterId(0) has exact member_count == 3; FamilyId(2) is out-of-bounds -> 0
+    let fam0_plan = rev_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some("family_id = 0 AND len >= 10"))?,
+        None,
+        None,
+    );
+    let fam0_t0 = &fam0_plan.fused_and.as_ref().unwrap().passes.pass0_tier0;
+    assert_eq!(fam0_t0[0].cardinality_hint, 3);
+
+    let oob_plan = rev_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some("reviewed = true AND family_id = 2 AND len >= 10"))?,
+        None,
+        None,
+    );
+    let oob_t0 = &oob_plan.fused_and.as_ref().unwrap().passes.pass0_tier0;
+    assert_eq!(
+        oob_t0[0].cardinality_hint, 0,
+        "out-of-bounds family_id = num_clusters must sort first with cardinality_hint == 0"
+    );
+    assert!(oob_t0[0].expr.contains("family_id"));
+
+    // All 4 sequences are `sp|` reviewed -> `reviewed = false` has exact cardinality_hint == 0 and sorts before `tax_id = 9606`
+    let unrev_plan = rev_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some("tax_id = 9606 AND reviewed = false AND len >= 10"))?,
+        None,
+        None,
+    );
+    let unrev_t0 = &unrev_plan.fused_and.as_ref().unwrap().passes.pass0_tier0;
+    assert_eq!(unrev_t0[0].cardinality_hint, 0);
+    assert!(unrev_t0[0].expr.contains("reviewed = false"));
+    assert_eq!(
+        rev_svc
+            .filter_metadata(&MetadataFilterSpec::parse_where(Some(
+                "tax_id = 9606 AND reviewed = false AND len >= 10"
+            ))?)?
+            .len(),
+        0
+    );
+
+    // 2. IdentityClusterCentroid vault (`#=GF ID` equal to centroid accession -> Section 4 family_names is empty):
+    // `family = '...'` must return a positive heuristic (> 0) without scanning acc_bucket_arena.
+    let sto_ident = "# STOCKHOLM 1.0\n#=GF ID CENT_A/1-20\nCENT_A/1-20 ACDEFGHIKLMNPQRSTVWY\nMEM_A/1-20 ACDEFGHIKLMNPQRSTVWF\n//\n";
+    let ident_path = tmp.path().join("advisor_ident.pvault");
+    let mut w_ident = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_ident.as_bytes()), |c| {
+        w_ident.add_cluster(c)
+    })?;
+    w_ident.finish(&ident_path)?;
+    let ident_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&ident_path)?)?);
+    assert_eq!(
+        ident_reader.metadata().family_mapping_mode(),
+        pvault_storage::metadata::FamilyMappingMode::IdentityClusterCentroid
+    );
+    let ident_svc = VaultService::new(ident_reader);
+    let ident_plan = ident_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some("family = 'CENT_A/1-20' AND len >= 10"))?,
+        None,
+        None,
+    );
+    let ident_t0 = &ident_plan.fused_and.as_ref().unwrap().passes.pass0_tier0;
+    assert!(
+        ident_t0[0].cardinality_hint >= 1,
+        "IdentityClusterCentroid family predicate must report positive heuristic cardinality"
+    );
+
+    Ok(())
+}
+
+fn build_large_p3d_schedule_fixture(
+    dir: &std::path::Path,
+) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+    use pvault_core::types::{CanonicalSpan0, CofactorCode, StructureSource};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+
+    let vault_path = dir.join("p3d_sched.pvault");
+    let p3d_path = dir.join("p3d_sched.p3d");
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID SchedFam\n#=GF AC PF94001.1\n");
+    for i in 0..40u32 {
+        use std::fmt::Write as _;
+        let seq = if i < 2 {
+            "IIIIIIIIIIVVVVVVVVVV"
+        } else {
+            "ACDEFGHIKLMNPQRSTVWY"
+        };
+        let _ = writeln!(sto, "P{i:05}/1-20 {seq}");
+    }
+    sto.push_str("//\n");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let pvault_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    let seq0_res = pvault_reader.decode_sequence(SeqId::new(0).unwrap())?;
+    let ens0 = build_test_ensemble(&seq0_res, 0.0)?;
+    let mut states_3di = extract_3di_sequence(&ens0.state0.reconstruct_full(&seq0_res)?);
+    states_3di[0] = pvault_core::types::State3Di::S2;
+    states_3di[1] = pvault_core::types::State3Di::S3;
+    states_3di[2] = pvault_core::types::State3Di::S4;
+    let span20 = CanonicalSpan0::from_raw(0, 20).unwrap();
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    for i in 0..300u32 {
+        let acc = if i < 40 {
+            format!("P{i:05}")
+        } else {
+            format!("Q{i:05}")
+        };
+        let cofs = if i == 0 {
+            vec![CofactorCode::from_ascii_trimmed("ZN").unwrap()]
+        } else {
+            Vec::new()
+        };
+        let cof_pos = if i == 0 { vec![0, 2] } else { Vec::new() };
+        p3d_writer.add_chain(P3dChainInput {
+            accession: acc,
+            secondary_accession: None,
+            description: "Chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: seq0_res.clone(),
+            span: span20,
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 90,
+            col1_worst_quality_q: 85,
+            states_3di: states_3di.clone(),
+            state0_frame: ens0.state0.clone(),
+            variants: Vec::new(),
+            bound_cofactors: cofs,
+            cofactor_contact_positions: cof_pos,
+        })?;
+    }
+    p3d_writer.finish(&p3d_path)?;
+
+    let p3d_reader = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    Ok(VaultService::new(pvault_reader).with_structure_vault(p3d_reader))
+}
+
+#[test]
+fn test_or_broadest_first_and_p3d_bidirectional_schedule() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cold_svc = build_large_p3d_schedule_fixture(tmp.path())?;
+
+    // 1. Cold EXPLAIN must NOT trigger .p3djoin build (`INV-EXPLAIN-ZERO-SCAN`)
+    assert!(cold_svc.prebuilt_p3d_join_bitmaps().is_none());
+    let _cold_explain = cold_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some("cofactor = 'ZN' AND len >= 10"))?,
+        None,
+        None,
+    );
+    assert!(
+        cold_svc.prebuilt_p3d_join_bitmaps().is_none(),
+        "explain_filter_metadata must never trigger a cold .p3djoin build"
+    );
+
+    // Warm .p3djoin via a normal query and verify Fix 3 & Fix 4 schedules
+    let zn_bm =
+        cold_svc.evaluate_filter_expr(&FilterExpr::parse("cofactor = 'ZN' AND len >= 10")?)?;
+    assert_eq!(zn_bm.len(), 1);
+    let zn_sid = SeqId::new(zn_bm.min().unwrap()).unwrap();
+    assert_eq!(
+        cold_svc.reader().metadata().get_accession(zn_sid)?,
+        "P00000/1-20"
+    );
+    assert!(cold_svc.prebuilt_p3d_join_bitmaps().is_some());
+
+    // 2. Fix 4: Sharp .p3d (`cofactor = 'ZN'`: 1/300 chains) + broad 1D -> `HoistBeforePass12`
+    let sharp_3d_plan = cold_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some("cofactor = 'ZN' AND len >= 10 AND gravy >= -4.0"))?,
+        None,
+        None,
+    );
+    let sharp_fused = sharp_3d_plan.fused_and.as_ref().unwrap();
+    assert_eq!(
+        sharp_fused.p3d_schedule,
+        crate::dsl::ExplainP3dSchedule::HoistBeforePass12
+    );
+    assert!(sharp_fused.est_p3d_survival_permille.is_some());
+    assert_eq!(sharp_fused.est_p3d_survivor_chains, Some(1));
+
+    // 3. Fix 4: Selective Tier-0 point-probe (`seq_id = 0`) + broad .p3d (`plddt >= 50`) -> `SeedAccInPass0ThenDefer`
+    let probe_plan = cold_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some("seq_id = 0 AND len >= 10 AND plddt >= 50"))?,
+        None,
+        None,
+    );
+    assert_eq!(
+        probe_plan.fused_and.as_ref().unwrap().p3d_schedule,
+        crate::dsl::ExplainP3dSchedule::SeedAccInPass0ThenDefer
+    );
+
+    // 4. Fix 4: Cold 3Di motif (`motif_3di = 'C-D-E'`) + 1D filter -> `SeedAccInPass0ThenDefer`
+    let cold_3di_plan = cold_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some("len >= 10 AND motif_3di = 'C-D-E'"))?,
+        None,
+        None,
+    );
+    assert_eq!(
+        cold_3di_plan.fused_and.as_ref().unwrap().p3d_schedule,
+        crate::dsl::ExplainP3dSchedule::SeedAccInPass0ThenDefer
+    );
+
+    // 5. Fix 3: Cold-tail same-tier `OR` orders broader hot branch (`gravy >= -4.0`) ahead of
+    //    narrow cold description branch (`gravy >= 3.0 AND description ~= 'Chain'`) for complement pruning,
+    //    while pure hot planar `OR` orders narrower branch first to keep `union_bm` L2/L3-resident.
+    let cold_or_plan = cold_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some(
+            "(gravy >= 3.0 AND description ~= 'Chain') OR (gravy >= -4.0 AND len >= 10)",
+        ))?,
+        None,
+        None,
+    );
+    assert_eq!(cold_or_plan.or_branches.len(), 2);
+    assert!(
+        cold_or_plan.or_branches[0].est_survival_permille
+            >= cold_or_plan.or_branches[1].est_survival_permille,
+        "ComplementBroadestFirst must order higher-survival branch ahead of cold description branch: {:?}",
+        cold_or_plan.or_branches
+    );
+
+    let hot_or_plan = cold_svc.explain_filter_metadata(
+        &MetadataFilterSpec::parse_where(Some(
+            "(gravy >= 3.0 AND cys = 0) OR (gravy >= -4.0 AND len >= 10)",
+        ))?,
+        None,
+        None,
+    );
+    assert_eq!(hot_or_plan.or_branches.len(), 2);
+    assert!(
+        hot_or_plan.or_branches[0].est_survival_permille
+            <= hot_or_plan.or_branches[1].est_survival_permille,
+        "Pure hot planar OR must order smaller L2/L3-resident bitmap branch first: {:?}",
+        hot_or_plan.or_branches
+    );
+
+    Ok(())
+}

@@ -1423,6 +1423,128 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                 black_box(rep.summary.matched_seq_count)
             });
         });
+
+        // Fix 1: Disjunctive sorted page materialization via OR Top-K pushdown (`INV-OR-TOPK-SURFACE-PARITY`)
+        c.bench_function("pfam_seed_fix1_or_topk_materialize_page50", |b| {
+            common::ensure_rayon_pool();
+            let targets = pvault_query::service::ResolvedVaultTargets::single(
+                "pfam_a_seed",
+                common::pfam_seed_service_plain().clone(),
+            );
+            let page = FilterPageRequest::new_interactive(0, Some(50))
+                .with_sort(pvault_query::dsl::FilterSortOrder::GravyDesc);
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "(gravy >= 2.0 AND cys = 0) OR (gravy <= 0.5 AND len >= 50)",
+            ))
+            .expect("parse fix1 or topk")
+            .with_page(page);
+            let _ = targets
+                .materialize_filtered_seq_page(&spec, page)
+                .expect("warm fix1");
+            b.iter(|| {
+                let recs = targets
+                    .materialize_filtered_seq_page(black_box(&spec), page)
+                    .expect("eval fix1");
+                black_box(recs.len())
+            });
+        });
+
+        // Fix 2a: Multi-Tier-0 skewed positive conjunction ordered by O(1) directory cardinality (`INV-TIER0-DIR-CARDINALITY-O1`)
+        c.bench_function("pfam_seed_fix2_skewed_tier0_conjunction", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "tax_id = 9606 AND gene = 'NONEXISTENT_GENE_XYZ' AND len >= 100",
+            ))
+            .expect("parse fix2a")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc.filter_metadata(&spec).expect("warm fix2a");
+            b.iter(|| {
+                let bm = seed_svc
+                    .filter_metadata(black_box(&spec))
+                    .expect("eval fix2a");
+                black_box(bm.len())
+            });
+        });
+
+        if common::pfam_seed_reader().metadata().taxonomy().is_some() {
+            // Fix 2b: Same-cost-band clade conjunction ordering narrow clade ahead of broad superkingdom
+            c.bench_function("pfam_seed_fix2_clade_eukaryota_and_homo", |b| {
+                common::ensure_rayon_pool();
+                let seed_svc = common::pfam_seed_service_plain();
+                let spec = MetadataFilterSpec::parse_where(Some(
+                    "clade = 'Eukaryota' AND clade = 'Homo' AND len >= 100",
+                ))
+                .expect("parse fix2b")
+                .with_page(FilterPageRequest::summary_only());
+                let _ = seed_svc.filter_metadata(&spec).expect("warm fix2b");
+                b.iter(|| {
+                    let bm = seed_svc
+                        .filter_metadata(black_box(&spec))
+                        .expect("eval fix2b");
+                    black_box(bm.len())
+                });
+            });
+        }
+
+        // Fix 3a: Mixed-selectivity same-tier OR union ordered broadest-first (`INV-OR-BROADEST-FIRST-COMPLEMENT`)
+        c.bench_function("pfam_seed_fix3_mixed_selectivity_or_union", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "(gravy >= 2.5 AND cys = 0) OR (gravy >= -0.5 AND len >= 50)",
+            ))
+            .expect("parse fix3a")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc.filter_metadata(&spec).expect("warm fix3a");
+            b.iter(|| {
+                let bm = seed_svc
+                    .filter_metadata(black_box(&spec))
+                    .expect("eval fix3a");
+                black_box(bm.len())
+            });
+        });
+
+        // Fix 3b: Same-tier OR with cold LZ4 description scan pruned by broadest-first 1D complement
+        c.bench_function("pfam_seed_fix3_broad_1d_plus_cold_desc_or", |b| {
+            common::ensure_rayon_pool();
+            let seed_svc = common::pfam_seed_service_plain();
+            let spec = MetadataFilterSpec::parse_where(Some(
+                "(gravy >= 1.5 AND description ~= 'kinase') OR (gravy >= -1.0 AND len >= 50)",
+            ))
+            .expect("parse fix3b")
+            .with_page(FilterPageRequest::summary_only());
+            let _ = seed_svc.filter_metadata(&spec).expect("warm fix3b");
+            b.iter(|| {
+                let bm = seed_svc
+                    .filter_metadata(black_box(&spec))
+                    .expect("eval fix3b");
+                black_box(bm.len())
+            });
+        });
+
+        if common::swissprot_p3d_path().exists() {
+            // Fix 4: Broad-1D + sharp-3D cofactor conjunction hoisted before Pass 1/2 (`INV-P3D-BIDIRECTIONAL-CROSSOVER`)
+            c.bench_function(
+                "p3d_swissprot_fix4_broad_1d_sharp_cofactor_pfam_seed",
+                |b| {
+                    common::ensure_rayon_pool();
+                    let seed_svc = common::pfam_seed_service_with_3d();
+                    let spec = MetadataFilterSpec::parse_where(Some(
+                        "len >= 80 AND gravy < 0.5 AND cofactor = 'ZN' AND plddt >= 85",
+                    ))
+                    .expect("parse fix4")
+                    .with_page(FilterPageRequest::summary_only());
+                    let _ = seed_svc.filter_metadata(&spec).expect("warm fix4");
+                    b.iter(|| {
+                        let bm = seed_svc
+                            .filter_metadata(black_box(&spec))
+                            .expect("eval fix4");
+                        black_box(bm.len())
+                    });
+                },
+            );
+        }
     }
 }
 

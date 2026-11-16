@@ -971,6 +971,83 @@ fn verify_federated_group_mcp_routing<S: pvault_storage::backend::VaultStorage>(
     )?;
     assert_eq!(insp_human["vault"].as_str(), Some("pfam_a"));
     assert_eq!(insp_human["member_count"].as_u64(), Some(8));
+
+    verify_mcp_explain_plans(server)
+}
+
+fn verify_mcp_explain_plans<S: pvault_storage::backend::VaultStorage>(
+    server: &mut McpServer<S>,
+) -> anyhow::Result<()> {
+    // Federated standalone motif with `explain: true` must return QueryExplainPlanDto (< 4,096 B) without scanning motifs
+    let fed_motif_explain = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "curated",
+            "where": "motif = 'A-C-D'",
+            "explain": true,
+            "sort": "gravy_desc",
+            "offset": 0,
+            "limit": 10
+        }),
+    )?;
+    assert!(fed_motif_explain.get("top_level_strategy").is_some());
+    assert!(serde_json::to_string(&fed_motif_explain)?.len() <= 4_096);
+
+    // Single-vault OR Top-K eligibility reflects effective inline/export pagination window
+    let or_ok = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "pfam_a",
+            "where": "(gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10)",
+            "explain": true,
+            "sort": "gravy_desc",
+            "offset": 0,
+            "limit": 10
+        }),
+    )?;
+    assert_eq!(
+        or_ok["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
+        Some(true)
+    );
+    assert!(
+        or_ok["or_branches"][0]["est_survival_permille"]
+            .as_u64()
+            .is_some()
+    );
+
+    let or_overflow_inline = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "pfam_a",
+            "where": "(gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10)",
+            "explain": true,
+            "sort": "gravy_desc",
+            "offset": 49_995,
+            "limit": 10
+        }),
+    )?;
+    assert_eq!(
+        or_overflow_inline["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
+        Some(false)
+    );
+
+    let or_overflow_export = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({
+            "vault": "pfam_a",
+            "where": "(gravy >= 1.0 AND cys = 0) OR (gravy <= -0.5 AND len >= 10)",
+            "explain": true,
+            "sort": "gravy_desc",
+            "output_path": "/tmp/explain_only_unused.fasta",
+            "offset": 46_000,
+            "limit": 5_000
+        }),
+    )?;
+    assert_eq!(
+        or_overflow_export["sort_plan"]["or_top_k_pushdown_eligible"].as_bool(),
+        Some(false)
+    );
+
     Ok(())
 }
 

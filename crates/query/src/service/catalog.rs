@@ -377,8 +377,7 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
         if self.omit_single_vault_tag() {
             let svc = &self.targets[0].1;
-            let bm = svc.filter_metadata(spec)?;
-            return svc.materialize_filter_page(&bm, page);
+            return svc.materialize_filtered_seq_page_for_expr(&spec.expr, page);
         }
         federated_materialize_filtered_seq_page(&self.targets, spec, page)
     }

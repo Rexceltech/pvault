@@ -313,8 +313,7 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + 
     if services.len() == 1 {
         let (vname, svc) = &services[0];
         let vname_str = vname.as_ref();
-        let bm = svc.filter_metadata(spec)?;
-        let mut records = svc.materialize_filter_page_with_expr(&bm, page, Some(&spec.expr))?;
+        let mut records = svc.materialize_filtered_seq_page_for_expr(&spec.expr, page)?;
         for rec in &mut records {
             rec.vault = Some(vname_str.to_owned());
         }
@@ -324,6 +323,29 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + 
         anyhow::bail!(
             "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target"
         );
+    }
+    if page.limit == 0 {
+        return Ok(Vec::new());
+    }
+    let sort_chain = page.effective_sort_chain();
+    let is_ordinal = sort_chain.len() == 1
+        && matches!(
+            page.sort,
+            FilterSortOrder::SeqIdAsc | FilterSortOrder::SeqIdDesc
+        );
+    if !is_ordinal {
+        let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
+            services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
+        let merged = select_federated_metric_ranked_entries_for_expr(
+            &svc_refs, &spec.expr, page, page.sort,
+        )?;
+        return Ok(materialize_metric_seq_page_from_merged(
+            &svc_refs,
+            &merged,
+            page,
+            usize::from(page.limit),
+            page.sort,
+        ));
     }
 
     let per_vault_bm: Vec<(&str, &VaultService<S>, RoaringBitmap)> = services
@@ -339,37 +361,17 @@ pub fn federated_materialize_filtered_seq_page<S: VaultStorage, N: AsRef<str> + 
     materialize_federated_seq_page_from_bitmaps(&refs, page, Some(&spec.expr))
 }
 
-/// Evaluates `spec.expr` across `services` and encodes `[page.offset .. page.offset + page.limit)`
-/// matching sequences into a FASTA byte buffer.
-pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
-    services: &[(N, VaultService<S>)],
-    spec: &MetadataFilterSpec,
-    page: FilterPageRequest,
-) -> anyhow::Result<Vec<u8>> {
-    if services.is_empty() || page.limit == 0 {
-        return Ok(Vec::new());
-    }
-    if services.len() > 1 && spec.expr.has_vault_local_ordinals() {
-        anyhow::bail!(
-            "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target"
-        );
-    }
-    let per_vault_bm: Vec<(&str, &VaultService<S>, RoaringBitmap)> = services
-        .par_iter()
-        .map(|(vname, svc)| {
-            let bm = svc.filter_metadata(spec)?;
-            Ok((vname.as_ref(), svc, bm))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let refs: Vec<(&str, &VaultService<S>, &RoaringBitmap)> =
-        per_vault_bm.iter().map(|(v, s, bm)| (*v, *s, bm)).collect();
-
-    let selections = select_federated_vault_raw_ids(&refs, page, Some(&spec.expr))?;
+fn encode_fasta_selections<S: VaultStorage>(
+    svc_refs: &[FederatedVaultServiceRef<'_, S>],
+    selections: Vec<(usize, Vec<u32>)>,
+) -> Vec<u8> {
     let mut fasta_out = Vec::with_capacity(selections.len().min(512) * 256 + 128);
     let mut seq_scratch: Vec<Residue> = Vec::with_capacity(512);
 
     for (svc_idx, raw_ids) in selections {
-        let (_, svc, _) = &per_vault_bm[svc_idx];
+        let Some((_, svc)) = svc_refs.get(svc_idx) else {
+            continue;
+        };
         let reader = svc.reader();
         let meta = reader.metadata();
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
@@ -399,7 +401,65 @@ pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
             fasta_out.push(b'\n');
         }
     }
-    Ok(fasta_out)
+    fasta_out
+}
+
+/// Evaluates `spec.expr` across `services` and encodes `[page.offset .. page.offset + page.limit)`
+/// matching sequences into a FASTA byte buffer.
+pub fn federated_export_filtered_fasta<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
+    spec: &MetadataFilterSpec,
+    page: FilterPageRequest,
+) -> anyhow::Result<Vec<u8>> {
+    if services.is_empty() || page.limit == 0 {
+        return Ok(Vec::new());
+    }
+    if services.len() == 1 {
+        let (vname, svc) = &services[0];
+        let raw_ids = svc.select_refined_sorted_page_raw_ids_for_expr(
+            &spec.expr,
+            svc.universe_mask.as_deref(),
+            page,
+        )?;
+        let svc_refs = [(vname.as_ref(), svc)];
+        let selections = if raw_ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0, raw_ids)]
+        };
+        return Ok(encode_fasta_selections(&svc_refs, selections));
+    }
+    if spec.expr.has_vault_local_ordinals() {
+        anyhow::bail!(
+            "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target"
+        );
+    }
+
+    let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
+        services.iter().map(|(v, s)| (v.as_ref(), s)).collect();
+    let sort_chain = page.effective_sort_chain();
+    let is_ordinal = sort_chain.len() == 1
+        && matches!(
+            page.sort,
+            FilterSortOrder::SeqIdAsc | FilterSortOrder::SeqIdDesc
+        );
+    if !is_ordinal {
+        let selections =
+            select_federated_metric_vault_raw_ids(&svc_refs, &spec.expr, page, page.sort)?;
+        return Ok(encode_fasta_selections(&svc_refs, selections));
+    }
+
+    let per_vault_bm: Vec<(&str, &VaultService<S>, RoaringBitmap)> = services
+        .par_iter()
+        .map(|(vname, svc)| {
+            let bm = svc.filter_metadata(spec)?;
+            Ok((vname.as_ref(), svc, bm))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let refs: Vec<(&str, &VaultService<S>, &RoaringBitmap)> =
+        per_vault_bm.iter().map(|(v, s, bm)| (*v, *s, bm)).collect();
+    let selections = select_federated_vault_raw_ids(&refs, page, Some(&spec.expr))?;
+    Ok(encode_fasta_selections(&svc_refs, selections))
 }
 
 fn aggregate_federated_filter_summaries<S: VaultStorage>(
@@ -468,6 +528,7 @@ fn finalize_top_taxon_counts(
 }
 
 type VaultBitmapRef<'a, S> = (&'a str, &'a VaultService<S>, &'a RoaringBitmap);
+type FederatedVaultServiceRef<'a, S> = (&'a str, &'a VaultService<S>);
 
 fn materialize_federated_seq_page<S: VaultStorage>(
     per_vault: &[(&str, &VaultService<S>, MetadataFilterReport)],
@@ -549,12 +610,10 @@ where
     Ok(out)
 }
 
-fn select_federated_metric_ranked_entries<S: VaultStorage>(
-    per_vault: &[VaultBitmapRef<'_, S>],
+fn validate_federated_metric_local_page(
     page: FilterPageRequest,
     sort: FilterSortOrder,
-    expr: Option<&FilterExpr>,
-) -> anyhow::Result<Vec<(usize, RankedSeqId)>> {
+) -> anyhow::Result<FilterPageRequest> {
     let window = page.offset.saturating_add(u64::from(page.limit));
     if window > MAX_SORT_WINDOW {
         anyhow::bail!(
@@ -567,8 +626,29 @@ fn select_federated_metric_ranked_entries<S: VaultStorage>(
         );
     }
     let local_k = u16::try_from(window.min(u64::from(u16::MAX))).unwrap_or(u16::MAX);
-    let local_page =
-        FilterPageRequest::new(0, local_k, sort).with_sort_chain(page.effective_sort_chain());
+    Ok(FilterPageRequest::new(0, local_k, sort).with_sort_chain(page.effective_sort_chain()))
+}
+
+fn merge_federated_ranked_batches(
+    batches: Vec<Vec<(usize, RankedSeqId)>>,
+) -> Vec<(usize, RankedSeqId)> {
+    let mut merged: Vec<(usize, RankedSeqId)> = batches.into_iter().flatten().collect();
+    merged.sort_unstable_by(|(rank_a, a), (rank_b, b)| {
+        a.primary_rank
+            .cmp(&b.primary_rank)
+            .then_with(|| rank_a.cmp(rank_b))
+            .then_with(|| a.raw_seq_id.cmp(&b.raw_seq_id))
+    });
+    merged
+}
+
+fn select_federated_metric_ranked_entries<S: VaultStorage>(
+    per_vault: &[VaultBitmapRef<'_, S>],
+    page: FilterPageRequest,
+    sort: FilterSortOrder,
+    expr: Option<&FilterExpr>,
+) -> anyhow::Result<Vec<(usize, RankedSeqId)>> {
+    let local_page = validate_federated_metric_local_page(page, sort)?;
     let batches: Vec<Vec<(usize, RankedSeqId)>> = per_vault
         .par_iter()
         .enumerate()
@@ -580,32 +660,46 @@ fn select_federated_metric_ranked_entries<S: VaultStorage>(
             Ok(ranked.into_iter().map(|r| (v_rank, r)).collect())
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(merge_federated_ranked_batches(batches))
+}
 
-    let mut merged: Vec<(usize, RankedSeqId)> = batches.into_iter().flatten().collect();
-    merged.sort_unstable_by(|(rank_a, a), (rank_b, b)| {
-        a.primary_rank
-            .cmp(&b.primary_rank)
-            .then_with(|| rank_a.cmp(rank_b))
-            .then_with(|| a.raw_seq_id.cmp(&b.raw_seq_id))
-    });
-    Ok(merged)
+fn select_federated_metric_ranked_entries_for_expr<S: VaultStorage>(
+    svc_refs: &[FederatedVaultServiceRef<'_, S>],
+    expr: &FilterExpr,
+    page: FilterPageRequest,
+    sort: FilterSortOrder,
+) -> anyhow::Result<Vec<(usize, RankedSeqId)>> {
+    let local_page = validate_federated_metric_local_page(page, sort)?;
+    let batches: Vec<Vec<(usize, RankedSeqId)>> = svc_refs
+        .par_iter()
+        .enumerate()
+        .map(|(v_rank, (_, svc))| {
+            let ranked = svc.select_sorted_page_ranked_ids_for_expr(
+                expr,
+                svc.universe_mask.as_deref(),
+                local_page,
+            )?;
+            Ok(ranked.into_iter().map(|r| (v_rank, r)).collect())
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(merge_federated_ranked_batches(batches))
 }
 
 fn materialize_federated_band_records<S: VaultStorage>(
-    per_vault: &[VaultBitmapRef<'_, S>],
+    svc_refs: &[FederatedVaultServiceRef<'_, S>],
     band: &[(usize, RankedSeqId)],
     page: FilterPageRequest,
 ) -> Vec<(usize, FilteredSeqRecordDto)> {
-    let mut per_vault_ids: Vec<Vec<u32>> = vec![Vec::new(); per_vault.len()];
+    let mut per_vault_ids: Vec<Vec<u32>> = vec![Vec::new(); svc_refs.len()];
     for &(v_rank, ranked) in band {
         if let Some(list) = per_vault_ids.get_mut(v_rank) {
             list.push(ranked.raw_seq_id);
         }
     }
-    let mut per_vault_iters: Vec<std::vec::IntoIter<FilteredSeqRecordDto>> = per_vault
+    let mut per_vault_iters: Vec<std::vec::IntoIter<FilteredSeqRecordDto>> = svc_refs
         .par_iter()
         .zip(per_vault_ids.par_iter())
-        .map(|((vname, svc, _), raw_ids)| {
+        .map(|((vname, svc), raw_ids)| {
             if raw_ids.is_empty() {
                 return Vec::new().into_iter();
             }
@@ -628,29 +722,28 @@ fn materialize_federated_band_records<S: VaultStorage>(
     out
 }
 
-fn materialize_metric_seq_page<S: VaultStorage>(
-    per_vault: &[VaultBitmapRef<'_, S>],
+fn materialize_metric_seq_page_from_merged<S: VaultStorage>(
+    svc_refs: &[FederatedVaultServiceRef<'_, S>],
+    merged: &[(usize, RankedSeqId)],
     page: FilterPageRequest,
     take_limit: usize,
     sort: FilterSortOrder,
-    expr: Option<&FilterExpr>,
-) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
-    let merged = select_federated_metric_ranked_entries(per_vault, page, sort, expr)?;
+) -> Vec<FilteredSeqRecordDto> {
     let start = usize::try_from(page.offset)
         .unwrap_or(usize::MAX)
         .min(merged.len());
     let end = start.saturating_add(take_limit).min(merged.len());
     if start >= end {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
     let sort_chain = page.effective_sort_chain();
-    if sort_chain.len() == 1 && !sort.requires_materialized_refinement() {
+    if sort_chain.len() == 1 && !sort.requires_post_selection_refinement() {
         let winners = &merged[start..end];
-        return Ok(materialize_federated_band_records(per_vault, winners, page)
+        return materialize_federated_band_records(svc_refs, winners, page)
             .into_iter()
             .map(|(_, r)| r)
-            .collect());
+            .collect();
     }
 
     let min_rank = merged[start].1.primary_rank;
@@ -675,21 +768,95 @@ fn materialize_metric_seq_page<S: VaultStorage>(
         }
     }
     let mut band_records =
-        materialize_federated_band_records(per_vault, &merged[band_start..band_end], page);
+        materialize_federated_band_records(svc_refs, &merged[band_start..band_end], page);
     band_records.sort_by(|(rank_a, a), (rank_b, b)| {
         sort_chain
-            .compare_records(a, b)
+            .compare_fields_only(a, b)
             .then_with(|| rank_a.cmp(rank_b))
             .then_with(|| a.seq_id.cmp(&b.seq_id))
     });
     let rel_start = start.saturating_sub(band_start).min(band_records.len());
     let rel_take = end.saturating_sub(start);
-    Ok(band_records
+    band_records
         .into_iter()
         .skip(rel_start)
         .take(rel_take)
         .map(|(_, r)| r)
-        .collect())
+        .collect()
+}
+
+fn materialize_metric_seq_page<S: VaultStorage>(
+    per_vault: &[VaultBitmapRef<'_, S>],
+    page: FilterPageRequest,
+    take_limit: usize,
+    sort: FilterSortOrder,
+    expr: Option<&FilterExpr>,
+) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+    let merged = select_federated_metric_ranked_entries(per_vault, page, sort, expr)?;
+    let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
+        per_vault.iter().map(|(v, s, _)| (*v, *s)).collect();
+    Ok(materialize_metric_seq_page_from_merged(
+        &svc_refs, &merged, page, take_limit, sort,
+    ))
+}
+
+fn group_ranked_slice_by_vault(slice: &[(usize, RankedSeqId)]) -> Vec<(usize, Vec<u32>)> {
+    let mut out: Vec<(usize, Vec<u32>)> = Vec::new();
+    for &(v_rank, ranked) in slice {
+        if let Some((last_idx, last_vec)) = out.last_mut()
+            && *last_idx == v_rank
+        {
+            last_vec.push(ranked.raw_seq_id);
+        } else {
+            out.push((v_rank, vec![ranked.raw_seq_id]));
+        }
+    }
+    out
+}
+
+fn group_records_by_vault<S: VaultStorage>(
+    svc_refs: &[FederatedVaultServiceRef<'_, S>],
+    records: Vec<FilteredSeqRecordDto>,
+) -> Vec<(usize, Vec<u32>)> {
+    let mut out: Vec<(usize, Vec<u32>)> = Vec::new();
+    for rec in records {
+        if let Some((idx, _)) = svc_refs
+            .iter()
+            .enumerate()
+            .find(|(_, (vname, _))| Some(*vname) == rec.vault.as_deref())
+        {
+            if let Some((last_idx, last_vec)) = out.last_mut()
+                && *last_idx == idx
+            {
+                last_vec.push(rec.seq_id);
+            } else {
+                out.push((idx, vec![rec.seq_id]));
+            }
+        }
+    }
+    out
+}
+
+fn select_federated_metric_vault_raw_ids<S: VaultStorage>(
+    svc_refs: &[FederatedVaultServiceRef<'_, S>],
+    expr: &FilterExpr,
+    page: FilterPageRequest,
+    sort: FilterSortOrder,
+) -> anyhow::Result<Vec<(usize, Vec<u32>)>> {
+    let take_limit = usize::from(page.limit);
+    let sort_chain = page.effective_sort_chain();
+    let merged = select_federated_metric_ranked_entries_for_expr(svc_refs, expr, page, sort)?;
+    if sort_chain.len() == 1 && !sort.requires_post_selection_refinement() {
+        let start = usize::try_from(page.offset)
+            .unwrap_or(usize::MAX)
+            .min(merged.len());
+        let end = start.saturating_add(take_limit).min(merged.len());
+        return Ok(group_ranked_slice_by_vault(&merged[start..end]));
+    }
+    let hot_page = page.with_projection(crate::dsl::FilterRecordProjection::HOT_INDEX_ONLY);
+    let records =
+        materialize_metric_seq_page_from_merged(svc_refs, &merged, hot_page, take_limit, sort);
+    Ok(group_records_by_vault(svc_refs, records))
 }
 
 fn select_federated_vault_raw_ids<S: VaultStorage>(
@@ -715,43 +882,19 @@ fn select_federated_vault_raw_ids<S: VaultStorage>(
             take_limit,
             FilterSortOrder::SeqIdDesc,
         ),
-        sort if sort_chain.len() == 1 && !sort.requires_materialized_refinement() => {
+        sort if sort_chain.len() == 1 && !sort.requires_post_selection_refinement() => {
             let merged = select_federated_metric_ranked_entries(per_vault, page, sort, expr)?;
             let start = usize::try_from(page.offset)
                 .unwrap_or(usize::MAX)
                 .min(merged.len());
             let end = start.saturating_add(take_limit).min(merged.len());
-            let mut out: Vec<(usize, Vec<u32>)> = Vec::new();
-            for &(v_rank, ranked) in &merged[start..end] {
-                if let Some((last_idx, last_vec)) = out.last_mut()
-                    && *last_idx == v_rank
-                {
-                    last_vec.push(ranked.raw_seq_id);
-                } else {
-                    out.push((v_rank, vec![ranked.raw_seq_id]));
-                }
-            }
-            Ok(out)
+            Ok(group_ranked_slice_by_vault(&merged[start..end]))
         }
         _ => {
             let records = materialize_federated_seq_page_from_bitmaps(per_vault, page, expr)?;
-            let mut out: Vec<(usize, Vec<u32>)> = Vec::new();
-            for rec in records {
-                if let Some((idx, _)) = per_vault
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (vname, _, _))| Some(*vname) == rec.vault.as_deref())
-                {
-                    if let Some((last_idx, last_vec)) = out.last_mut()
-                        && *last_idx == idx
-                    {
-                        last_vec.push(rec.seq_id);
-                    } else {
-                        out.push((idx, vec![rec.seq_id]));
-                    }
-                }
-            }
-            Ok(out)
+            let svc_refs: Vec<FederatedVaultServiceRef<'_, S>> =
+                per_vault.iter().map(|(v, s, _)| (*v, *s)).collect();
+            Ok(group_records_by_vault(&svc_refs, records))
         }
     }
 }

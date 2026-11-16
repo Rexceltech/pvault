@@ -1,9 +1,9 @@
 //! Vectorized 3D `SoA` column predicates and `ChainPassBitset` evaluation (`pvault_query::dsl::eval::p3d_bridge::bitset`).
 
-use pvault_core::column_stats::P3dColumnStats;
+use pvault_core::column_stats::{CardinalityEstimate, P3dColumnStats};
 use pvault_core::types::{
-    CofactorCode, CompiledStructure3dPredicate, LicenseKind, P3dChainId, P3dQualityModality,
-    SoaStructure3dView, Structure3dColumnId, StructureSource,
+    CofactorCode, CofactorSubArenaView, CompiledStructure3dPredicate, LicenseKind, P3dChainId,
+    P3dQualityModality, SoaStructure3dView, Structure3dColumnId, StructureSource,
 };
 use pvault_storage::p3d::P3dPinnedIndexView;
 use rayon::prelude::*;
@@ -26,11 +26,26 @@ pub(super) struct ChainEvalCache {
     pub(super) hinge_rmsd: CachedMetric<f32>,
 }
 
+/// Empirical chain-space survival summary for a `.p3d` predicate conjunction (`INV-P3D-BIDIRECTIONAL-CROSSOVER`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::dsl) struct P3dSurvivalEstimate {
+    /// Hot `SoaStructure3dView` + `PV3DCOF1` cofactor survival in permille (`0..=1000`).
+    pub(in crate::dsl) est_hot_survival_permille: u16,
+    /// Overall `.p3d` survival in permille (`0..=1000`), incorporating conservative `500‰` per cold predicate.
+    pub(in crate::dsl) est_total_survival_permille: u16,
+    /// Estimated surviving `.p3d` chains (`num_chains * est_total_survival_permille / 1000`).
+    pub(in crate::dsl) est_survivor_chains: u64,
+    /// `true` iff a positive `PV3DCOF1` cofactor posting list can short-circuit `ChainPassBitset`.
+    pub(in crate::dsl) has_positive_cofactor_index: bool,
+    /// `true` iff `cold_ss_preds` (`Structure3diMotif`, `HingeResidues`, `HingeRmsd`) is non-empty.
+    pub(in crate::dsl) has_cold_chain_preds: bool,
+}
+
 /// Partition of `.p3d` predicates into hot-mmap `SoaStructure3dArena` predicates (`StructureSource`,
 /// `Plddt`, `MinPlddt`, `Conformations`, `Resolution`, `HelixPct`, `SheetPct`, `CoilPct`, plus Priority-0
 /// `conf_count < 2` checks for `HingeResidues` / `HingeRmsd`) and cold/arena per-chain predicates
 /// (`Structure3diMotif`, `HingeResidues`, `HingeRmsd`).
-pub(super) struct P3dPredicateSplit<'a> {
+pub(in crate::dsl) struct P3dPredicateSplit<'a> {
     pub(super) all_preds: &'a [&'a FieldPredicate],
     pub(super) compiled_hot: Vec<CompiledStructure3dPredicate>,
     pub(super) cofactor_preds: Vec<(&'a [CofactorCode], bool, PredicatePolarity)>,
@@ -206,7 +221,7 @@ fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredic
 impl<'a> P3dPredicateSplit<'a> {
     /// Partitions `all_preds` into hot `SoA`, cofactor, and cold predicates, ordering hot predicates by
     /// ascending empirical chain survival from `stats` when available (`INV-HIST-PRED-ORDER-2`).
-    pub(super) fn from_slice(
+    pub(in crate::dsl) fn from_slice(
         all_preds: &'a [&'a FieldPredicate],
         stats: Option<&P3dColumnStats>,
     ) -> Self {
@@ -257,6 +272,185 @@ impl<'a> P3dPredicateSplit<'a> {
         }
     }
 
+    fn estimate_cofactor_clause_permille(
+        cofactors: &[CofactorCode],
+        wildcard_any: bool,
+        polarity: PredicatePolarity,
+        cofactor_view: Option<CofactorSubArenaView<'_>>,
+        num_chains: u64,
+    ) -> u16 {
+        let Some(view) = cofactor_view.filter(CofactorSubArenaView::is_present) else {
+            return match polarity {
+                PredicatePolarity::Positive => {
+                    if wildcard_any {
+                        150
+                    } else if cofactors.is_empty() {
+                        0
+                    } else {
+                        50
+                    }
+                }
+                PredicatePolarity::Negated => {
+                    if wildcard_any {
+                        850
+                    } else {
+                        950
+                    }
+                }
+            };
+        };
+        if num_chains == 0 {
+            return 500;
+        }
+        let pos_est = if wildcard_any {
+            CardinalityEstimate::exact(view.num_contact_chains().min(num_chains))
+        } else if cofactors.is_empty() {
+            CardinalityEstimate::exact(0)
+        } else if cofactors.len() == 1 {
+            match view.cofactor_chain_cardinality(cofactors[0]) {
+                Some(cnt) => CardinalityEstimate::exact(cnt.min(num_chains)),
+                None => CardinalityEstimate::heuristic((num_chains / 20).max(1)),
+            }
+        } else {
+            let mut sum = 0u64;
+            for &code in cofactors {
+                sum = sum.saturating_add(view.cofactor_chain_cardinality(code).unwrap_or(0));
+            }
+            if sum == 0 {
+                CardinalityEstimate::exact(0)
+            } else {
+                CardinalityEstimate::heuristic(sum.min(num_chains))
+            }
+        };
+        let eff = match polarity {
+            PredicatePolarity::Positive => pos_est,
+            PredicatePolarity::Negated => pos_est.complement(num_chains),
+        };
+        eff.to_survival_permille(num_chains)
+    }
+
+    /// Estimates empirical chain survival (`P3dSurvivalEstimate`) across hot `SoA`, `PV3DCOF1`
+    /// cofactor postings, and cold 3Di/hinge predicates (`INV-P3D-BIDIRECTIONAL-CROSSOVER`).
+    #[must_use]
+    pub(in crate::dsl) fn estimate_survival(
+        &self,
+        stats: Option<&P3dColumnStats>,
+        cofactor_view: Option<CofactorSubArenaView<'_>>,
+        num_chains: u64,
+    ) -> P3dSurvivalEstimate {
+        let has_cold_chain_preds = !self.cold_ss_preds.is_empty();
+        let has_positive_cofactor_index = cofactor_view.is_some_and(|ca| ca.is_present())
+            && self
+                .cofactor_preds
+                .iter()
+                .any(|&(_, _, pol)| pol == PredicatePolarity::Positive);
+
+        let mut hot_pm: u64 = 1000;
+        for cp in &self.compiled_hot {
+            let pm = u64::from(cp.est_survival_permille(stats));
+            if pm == 0 {
+                return P3dSurvivalEstimate {
+                    est_hot_survival_permille: 0,
+                    est_total_survival_permille: 0,
+                    est_survivor_chains: 0,
+                    has_positive_cofactor_index,
+                    has_cold_chain_preds,
+                };
+            }
+            hot_pm = ((hot_pm * pm) / 1000).max(1);
+        }
+        for &(cofs, wildcard_any, pol) in &self.cofactor_preds {
+            let pm = u64::from(Self::estimate_cofactor_clause_permille(
+                cofs,
+                wildcard_any,
+                pol,
+                cofactor_view,
+                num_chains,
+            ));
+            if pm == 0 {
+                return P3dSurvivalEstimate {
+                    est_hot_survival_permille: 0,
+                    est_total_survival_permille: 0,
+                    est_survivor_chains: 0,
+                    has_positive_cofactor_index,
+                    has_cold_chain_preds,
+                };
+            }
+            hot_pm = ((hot_pm * pm) / 1000).max(1);
+        }
+
+        let mut total_pm = hot_pm;
+        for _ in &self.cold_ss_preds {
+            total_pm = (total_pm / 2).max(1);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "hot_pm and total_pm are bounded within 1..=1000"
+        )]
+        let (est_hot_survival_permille, est_total_survival_permille) =
+            (hot_pm as u16, total_pm as u16);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "est_total_survival_permille <= 1000 guarantees quotient <= num_chains"
+        )]
+        let est_survivor_chains = if num_chains == 0 || est_total_survival_permille == 0 {
+            0
+        } else {
+            (((u128::from(num_chains) * u128::from(est_total_survival_permille)) / 1000) as u64)
+                .max(1)
+        };
+
+        P3dSurvivalEstimate {
+            est_hot_survival_permille,
+            est_total_survival_permille,
+            est_survivor_chains,
+            has_positive_cofactor_index,
+            has_cold_chain_preds,
+        }
+    }
+
+    /// Computes estimated `64B` cache-line touches (`C_ondemand`) for galloping + random `.p3d`
+    /// chain probes across `k` 3D-bearing candidate sequences.
+    #[inline]
+    #[must_use]
+    pub(in crate::dsl) fn ondemand_probe_cache_lines(
+        join_idx: &crate::service::P3dJoinIndex,
+        k: u64,
+        is_all_acc_matches: bool,
+    ) -> u64 {
+        const RANDOM_VS_SEQ_WEIGHT: u64 = 8;
+        if k == 0 {
+            return 0;
+        }
+        let m = u64::try_from(join_idx.seq_to_chain.len()).unwrap_or(u64::MAX);
+        let a = join_idx.acc_matches.len().max(1);
+        let gallop_steps = if is_all_acc_matches || k >= a {
+            0
+        } else {
+            u64::from((m / k.max(1) + 2).ilog2()) + 1
+        };
+        k.saturating_mul(gallop_steps)
+            .saturating_add(k.saturating_mul(RANDOM_VS_SEQ_WEIGHT * m) / a)
+    }
+
+    /// Returns `true` iff `est_seq_candidates` (`k`) reaches or exceeds the linear `ChainPassBitset`
+    /// cache-line crossover (`C_ondemand(k) >= num_chains.div_ceil(2)`).
+    #[inline]
+    #[must_use]
+    pub(in crate::dsl) fn would_pre_evaluate_for_seq_count(
+        &self,
+        num_chains: u64,
+        join_idx: &crate::service::P3dJoinIndex,
+        est_seq_candidates: u64,
+    ) -> bool {
+        if self.all_preds.is_empty() || num_chains == 0 || est_seq_candidates == 0 {
+            return false;
+        }
+        let is_all = est_seq_candidates >= join_idx.acc_matches.len();
+        let c_ondemand = Self::ondemand_probe_cache_lines(join_idx, est_seq_candidates, is_all);
+        c_ondemand >= num_chains.div_ceil(2)
+    }
+
     /// Algorithmic cache-line cost comparison deciding whether a linear sequential pre-evaluation pass
     /// over `0..num_chains` (`C_linear`) beats on-demand galloping + random chain probes (`C_ondemand`).
     #[inline]
@@ -266,7 +460,6 @@ impl<'a> P3dPredicateSplit<'a> {
         join_idx: &crate::service::P3dJoinIndex,
         scope: &P3dCandidateScope<'_>,
     ) -> bool {
-        const RANDOM_VS_SEQ_WEIGHT: u64 = 8;
         if self.all_preds.is_empty() || num_chains == 0 {
             return false;
         }
@@ -274,17 +467,8 @@ impl<'a> P3dPredicateSplit<'a> {
         if k == 0 {
             return false;
         }
-        let m = u64::try_from(join_idx.seq_to_chain.len()).unwrap_or(u64::MAX);
-        let a = join_idx.acc_matches.len().max(1);
-        let gallop_steps = match scope {
-            P3dCandidateScope::AllAccMatches => 0,
-            P3dCandidateScope::ConstrainedWith3d(_) => u64::from((m / k.max(1) + 2).ilog2()) + 1,
-        };
-        let c_ondemand = k
-            .saturating_mul(gallop_steps)
-            .saturating_add(k.saturating_mul(RANDOM_VS_SEQ_WEIGHT * m) / a);
-        let c_linear = num_chains.div_ceil(2);
-        c_ondemand >= c_linear
+        let is_all = matches!(scope, P3dCandidateScope::AllAccMatches);
+        Self::ondemand_probe_cache_lines(join_idx, k, is_all) >= num_chains.div_ceil(2)
     }
 
     #[inline]

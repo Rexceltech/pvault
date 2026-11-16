@@ -201,8 +201,12 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) p3d_join_cache: Arc<OnceLock<P3dJoinIndex>>,
     /// Lazily populated intersection of `universe_mask & p3d_join_cache.acc_matches` when `universe_mask` is active.
     pub(crate) p3d_universe_acc_cache: Arc<OnceLock<RoaringBitmap>>,
+    /// Lazily populated $O(1)$ cardinality of `p3d_acc_matches_for_universe` (eliminates Roaring container walks).
+    pub(crate) p3d_universe_acc_count_cache: Arc<OnceLock<u64>>,
     /// Optional sequence universe restriction bitmap (used by virtual tier aliases such as `pfam_a_seed`).
     pub(crate) universe_mask: Option<Arc<RoaringBitmap>>,
+    /// Cached `universe_mask.len()` computed once at `with_pfam_tier` (`0` Roaring container walks per query).
+    pub(crate) universe_mask_len: Option<u64>,
     /// Controls whether `.p3djoin` misses build in-memory (`AllowBuildAndSave`) or require a prebuilt sidecar (`PrebuiltSidecarOnly`).
     pub(crate) p3d_join_policy: P3dJoinLoadPolicy,
 }
@@ -215,7 +219,9 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             env_vaults: self.env_vaults.clone(),
             p3d_join_cache: Arc::clone(&self.p3d_join_cache),
             p3d_universe_acc_cache: Arc::clone(&self.p3d_universe_acc_cache),
+            p3d_universe_acc_count_cache: Arc::clone(&self.p3d_universe_acc_count_cache),
             universe_mask: self.universe_mask.as_ref().map(Arc::clone),
+            universe_mask_len: self.universe_mask_len,
             p3d_join_policy: self.p3d_join_policy,
         }
     }
@@ -231,7 +237,9 @@ impl<S: VaultStorage> VaultService<S> {
             env_vaults: Vec::new(),
             p3d_join_cache: Arc::new(OnceLock::new()),
             p3d_universe_acc_cache: Arc::new(OnceLock::new()),
+            p3d_universe_acc_count_cache: Arc::new(OnceLock::new()),
             universe_mask: None,
+            universe_mask_len: None,
             p3d_join_policy: P3dJoinLoadPolicy::AllowBuildAndSave,
         }
     }
@@ -245,8 +253,10 @@ impl<S: VaultStorage> VaultService<S> {
                 tier.as_str()
             )
         })?;
+        self.universe_mask_len = Some(bm.len());
         self.universe_mask = Some(bm);
         self.p3d_universe_acc_cache = Arc::new(OnceLock::new());
+        self.p3d_universe_acc_count_cache = Arc::new(OnceLock::new());
         Ok(self)
     }
 
@@ -288,6 +298,7 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Self {
         self.structure_vault = Some(structure_vault);
         self.p3d_universe_acc_cache = Arc::new(OnceLock::new());
+        self.p3d_universe_acc_count_cache = Arc::new(OnceLock::new());
         self
     }
 
@@ -330,6 +341,7 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn with_shared_join_cache(mut self, cache: Arc<OnceLock<P3dJoinIndex>>) -> Self {
         self.p3d_join_cache = cache;
         self.p3d_universe_acc_cache = Arc::new(OnceLock::new());
+        self.p3d_universe_acc_count_cache = Arc::new(OnceLock::new());
         self
     }
 

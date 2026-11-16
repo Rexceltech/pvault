@@ -331,6 +331,24 @@ impl FilterSortOrder {
         )
     }
 
+    /// Returns `true` if this sort order requires post-selection tie refinement after Phase-1
+    /// quantized Pod selection (either exact `f32` biophysical decode or overflow sentinel
+    /// refinement for `LongestIdr >= 255`, `TmHelices >= 15`, and `CoiledCoils >= 7`).
+    #[inline]
+    #[must_use]
+    pub const fn requires_post_selection_refinement(self) -> bool {
+        self.requires_materialized_refinement()
+            || matches!(
+                self,
+                Self::LongestIdrAsc
+                    | Self::LongestIdrDesc
+                    | Self::TmHelicesAsc
+                    | Self::TmHelicesDesc
+                    | Self::CoiledCoilsAsc
+                    | Self::CoiledCoilsDesc
+            )
+    }
+
     /// Compares two materialized [`FilteredSeqRecordDto`] records on this single sort key alone
     /// (without applying the final `(vault, seq_id)` tie-breaker).
     #[inline]
@@ -537,11 +555,22 @@ impl FilterSortChain {
             .any(FilterSortOrder::requires_materialized_refinement)
     }
 
-    /// Compares two materialized [`FilteredSeqRecordDto`] records across all keys in this chain,
-    /// breaking final ties deterministically by `(vault, seq_id)`.
+    /// Returns `true` if any key in the chain requires post-selection tie refinement
+    /// (exact `f32` biophysical decode or overflow sentinel refinement).
     #[inline]
     #[must_use]
-    pub fn compare_records(
+    pub fn requires_post_selection_refinement(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .copied()
+            .any(FilterSortOrder::requires_post_selection_refinement)
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records across the active metric keys
+    /// in this chain alone, without applying the final `(vault, seq_id)` tie-breaker.
+    #[inline]
+    #[must_use]
+    pub fn compare_fields_only(
         &self,
         a: &FilteredSeqRecordDto,
         b: &FilteredSeqRecordDto,
@@ -552,7 +581,21 @@ impl FilterSortChain {
                 return ord;
             }
         }
-        a.vault.cmp(&b.vault).then_with(|| a.seq_id.cmp(&b.seq_id))
+        core::cmp::Ordering::Equal
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records across all keys in this chain,
+    /// breaking final ties deterministically by `(vault, seq_id)`.
+    #[inline]
+    #[must_use]
+    pub fn compare_records(
+        &self,
+        a: &FilteredSeqRecordDto,
+        b: &FilteredSeqRecordDto,
+    ) -> core::cmp::Ordering {
+        self.compare_fields_only(a, b)
+            .then_with(|| a.vault.cmp(&b.vault))
+            .then_with(|| a.seq_id.cmp(&b.seq_id))
     }
 
     /// Formats the sort chain as its canonical comma-separated wire string (`"gravy_asc,len_asc"`).

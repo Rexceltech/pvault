@@ -78,6 +78,16 @@ pvault filter \
   --offset 0 \
   --limit 50 \
   --format json
+
+# Inspect the zero-scan physical query plan (Tier-0 cardinality_hint, .p3d schedule &
+# est_p3d_survival_permille, OR est_survival_permille, and or_top_k_pushdown_eligible)
+pvault filter \
+  --vault pfam_seed.pvault \
+  --p3d structures.p3d \
+  --where "(gravy >= 1.5 AND cys = 0) OR (cofactor = 'ZN' AND plddt >= 85)" \
+  --sort gravy_desc \
+  --limit 25 \
+  --explain
 ```
 
 ---

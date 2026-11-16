@@ -10,7 +10,7 @@
 //! - `INV-FILTER-PAGINATION`: Materializes `[offset .. offset + limit)` via `RoaringBitmap::select(rank)`.
 
 pub(crate) mod fused;
-mod p3d_bridge;
+pub(crate) mod p3d_bridge;
 mod predicates;
 pub(crate) mod sort;
 
@@ -222,7 +222,114 @@ struct PageMaterializationMode {
     need_exact_biophysics: bool,
 }
 
+/// Cohesive read-only selectivity estimation context shared across `eval_or_children`,
+/// `select_sorted_page_*_for_or`, and `build_explain_plan` (`INV-EXPLAIN-SINGLE-SOURCE`).
+#[derive(Copy, Clone)]
+pub(crate) struct SelectivityContext<'a> {
+    pub(crate) vault_stats: &'a pvault_core::column_stats::VaultColumnStats,
+    pub(crate) priors: pvault_core::column_stats::VaultShapePriors,
+    pub(crate) p3d_stats: Option<&'a pvault_core::column_stats::P3dColumnStats>,
+    pub(crate) p3d_cofactor_view: Option<pvault_core::types::CofactorSubArenaView<'a>>,
+    pub(crate) p3d_num_chains: u64,
+    pub(crate) tier0_advisor: Option<fused::plan::Tier0IndexAdvisor<'a>>,
+}
+
+/// Branch ordering polarity for `FilterExpr::Or` evaluation (`INV-OR-BROADEST-FIRST-COMPLEMENT`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OrBranchEvalOrder {
+    /// Full-bitmap `OR` union (`eval_or_children` and `ExplainOrBranchDto`): execute broadest
+    /// cheap branches first (`Reverse(est_survival_permille)`) to cross the `25%` complement-pruning
+    /// gate earliest.
+    ComplementBroadestFirst = 0,
+    /// Top-$K$ biophysical ratchet (`select_sorted_page_*_for_or`): break equal `min_possible_bucket`
+    /// ties by cheaper/narrower branches first (`est_survival_permille ASC`).
+    TopKMinBucketTieBreak = 1,
+}
+
+#[inline]
+pub(crate) fn vault_shape_priors(
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+) -> pvault_core::column_stats::VaultShapePriors {
+    let hdr = view.header();
+    pvault_core::column_stats::VaultShapePriors {
+        num_seqs: hdr.num_seqs,
+        num_clusters: hdr.num_clusters,
+        multi_member_seq_end: hdr.multi_member_seq_end,
+    }
+}
+
+pub(crate) fn expr_benefits_from_early_or_complement(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::Pred(p) => matches!(
+            p,
+            FieldPredicate::PrositeMotif { .. }
+                | FieldPredicate::TerminalBiophysics(_)
+                | FieldPredicate::Description(_)
+                | FieldPredicate::DescriptionFused(_)
+                | FieldPredicate::StructureSource { .. }
+                | FieldPredicate::StructureLicense { .. }
+                | FieldPredicate::StructureCofactor { .. }
+                | FieldPredicate::Structure3diMotif { .. }
+                | FieldPredicate::Structure3d { .. }
+                | FieldPredicate::StructureConstellation { .. }
+                | FieldPredicate::LongestIdr(_)
+                | FieldPredicate::TmHelices(_)
+                | FieldPredicate::CoiledCoils(_)
+                | FieldPredicate::HasSignalPeptide(_)
+        ),
+        FilterExpr::ClustersOf(_) => true,
+        FilterExpr::Not(inner) => expr_benefits_from_early_or_complement(inner),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            children.iter().any(expr_benefits_from_early_or_complement)
+        }
+        FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
+            false
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn or_eval_order_for_branches(branches: &[FilterExpr]) -> OrBranchEvalOrder {
+    if branches.iter().any(expr_benefits_from_early_or_complement) {
+        OrBranchEvalOrder::ComplementBroadestFirst
+    } else {
+        OrBranchEvalOrder::TopKMinBucketTieBreak
+    }
+}
+
 impl<S: VaultStorage> VaultService<S> {
+    #[inline]
+    pub(crate) fn effective_universe_seqs(&self, parent_num_seqs: u64) -> u64 {
+        self.universe_mask_len.unwrap_or(parent_num_seqs)
+    }
+
+    #[inline]
+    pub(crate) fn tier0_advisor_with_join<'a>(
+        &'a self,
+        view: &'a pvault_storage::format::PinnedIndexView<'a>,
+        join_opt: Option<&crate::service::P3dJoinIndex>,
+    ) -> fused::plan::Tier0IndexAdvisor<'a> {
+        use pvault_core::column_stats::CardinalityEstimate;
+
+        let priors = vault_shape_priors(view);
+        let universe_seqs = self.effective_universe_seqs(priors.num_seqs);
+        let p3d_acc_matches = if self.structure_vault().is_none() {
+            Some(CardinalityEstimate::exact(0))
+        } else if self.is_coindexed_p3d() {
+            Some(CardinalityEstimate::exact(universe_seqs))
+        } else {
+            join_opt.map(|j| CardinalityEstimate::exact(self.p3d_universe_acc_count(j)))
+        };
+        fused::plan::Tier0IndexAdvisor {
+            index_view: view,
+            meta_idx: self.reader().metadata(),
+            priors,
+            universe_seqs,
+            p3d_acc_matches,
+        }
+    }
+
     #[inline]
     pub(super) fn full_universe_bitmap(&self) -> RoaringBitmap {
         if let Some(ref mask) = self.universe_mask {
@@ -515,18 +622,56 @@ impl<S: VaultStorage> VaultService<S> {
         if children.len() == 1 {
             return self.eval_expr_with_candidates(&children[0], candidates);
         }
-        let stats = self.reader().column_stats();
+        let reader = self.reader();
+        let view = reader.index_view();
+        let priors = vault_shape_priors(&view);
+        let universe_seqs = self.effective_universe_seqs(priors.num_seqs);
+        let advisor = self.tier0_advisor_with_join(&view, self.prebuilt_p3d_join_bitmaps());
+        let p3d_opt = self.structure_vault();
+        let p3d_view_opt = p3d_opt.map(|p3d| p3d.index_view());
+        let p3d_soa_opt = p3d_view_opt
+            .as_ref()
+            .map(pvault_storage::p3d::P3dPinnedIndexView::soa_3d);
+        let ctx = SelectivityContext {
+            vault_stats: reader.column_stats(),
+            priors,
+            p3d_stats: p3d_opt.map(|p3d| p3d.column_stats()),
+            p3d_cofactor_view: p3d_soa_opt
+                .as_ref()
+                .map(pvault_core::types::SoaStructure3dView::cofactor_sub_arena),
+            p3d_num_chains: p3d_view_opt.as_ref().map_or(0, |pv| pv.header().num_chains),
+            tier0_advisor: Some(advisor),
+        };
+        let eval_order = or_eval_order_for_branches(children);
         let mut sorted: Vec<&FilterExpr> = children.iter().collect();
-        sorted.sort_by_key(|c| or_branch_sort_key(c, stats));
+        sorted.sort_by_cached_key(|c| or_branch_sort_key_with_ctx(c, &ctx, eval_order));
+        let is_sub_candidates = match (candidates, self.universe_mask.as_deref()) {
+            (None, _) => false,
+            (Some(c), Some(u)) => !core::ptr::eq(c, u),
+            (Some(_), None) => true,
+        };
         let mut union_bm = RoaringBitmap::new();
         let mut remaining: Option<RoaringBitmap> = None;
 
         for (idx, child) in sorted.iter().enumerate() {
-            let tier = child.max_cost_tier();
-            if tier > super::ast::EvalCostTier::Tier0IndexBitmap
-                && remaining.is_none()
+            let routes_to_fused = matches!(
+                child,
+                FilterExpr::And(_)
+                    | FilterExpr::Pred(_)
+                        if !matches!(
+                            child,
+                            FilterExpr::Pred(p)
+                                if p.eval_route() == super::ast::PredEvalRoute::Tier0Direct
+                        )
+            );
+            if remaining.is_none()
                 && !union_bm.is_empty()
-                && (candidates.is_some() || union_bm.len() >= (u64::from(num_seqs) / 4).max(1))
+                && (is_sub_candidates
+                    && (child.max_cost_tier() > super::ast::EvalCostTier::Tier0IndexBitmap
+                        || expr_benefits_from_early_or_complement(child))
+                    || (!routes_to_fused
+                        && expr_benefits_from_early_or_complement(child)
+                        && union_bm.len() >= (universe_seqs / 4).max(1)))
             {
                 remaining = Some(match candidates {
                     Some(c) => c - &union_bm,
@@ -537,7 +682,8 @@ impl<S: VaultStorage> VaultService<S> {
             if branch_cands.is_some_and(RoaringBitmap::is_empty) {
                 break;
             }
-            let branch = self.eval_expr_with_candidates(child, branch_cands)?;
+            let or_exclude = (remaining.is_none() && !union_bm.is_empty()).then_some(&union_bm);
+            let branch = self.eval_or_single_branch(child, branch_cands, or_exclude)?;
             if !branch.is_empty() {
                 if idx + 1 < sorted.len()
                     && let Some(rem) = &mut remaining
@@ -553,6 +699,37 @@ impl<S: VaultStorage> VaultService<S> {
         }
         Self::clamp_bitmap_to_vault(&mut union_bm, num_seqs);
         Ok(union_bm)
+    }
+
+    #[inline]
+    fn eval_or_single_branch(
+        &self,
+        child: &FilterExpr,
+        branch_cands: Option<&RoaringBitmap>,
+        or_exclude: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        if let Some(ex) = or_exclude {
+            match child {
+                FilterExpr::And(grandchildren) => {
+                    return self.eval_fused_and_with_or_exclude(
+                        grandchildren,
+                        branch_cands,
+                        Some(ex),
+                    );
+                }
+                FilterExpr::Pred(p)
+                    if p.eval_route() == super::ast::PredEvalRoute::FusedPipeline =>
+                {
+                    return self.eval_fused_and_with_or_exclude(
+                        std::slice::from_ref(child),
+                        branch_cands,
+                        Some(ex),
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.eval_expr_with_candidates(child, branch_cands)
     }
 
     /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`.
@@ -595,17 +772,89 @@ impl<S: VaultStorage> VaultService<S> {
         self.select_sorted_page_raw_ids_with_expr(&bm, page, Some(&opt))
     }
 
-    fn select_sorted_page_raw_ids_for_or(
+    /// Evaluates `expr` and selects `[offset .. offset + limit)` `(primary_rank, raw_seq_id)` pairs
+    /// (`RankedSeqId`), pushing Top-$K$ across `OR` branches across all 22 `SoaBiophysView` sort
+    /// variants without materializing a full `OR` union bitmap (`INV-OR-TOPK-SURFACE-PARITY`).
+    pub fn select_sorted_page_ranked_ids_for_expr(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        let opt = optimize_filter_expr(expr).expr;
+        if page.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let window = page.offset.saturating_add(u64::from(page.limit));
+        if let FilterExpr::Or(branches) = &opt
+            && page.effective_sort_chain().len() <= 1
+            && window <= MAX_SORT_WINDOW
+            && let Some((col_id, dir)) = sort::biophys_column_for_sort(page.sort)
+        {
+            return self
+                .select_sorted_page_ranked_ids_for_or(branches, candidates, page, col_id, dir);
+        }
+        let bm = self.eval_expr_with_candidates(&opt, candidates)?;
+        self.select_sorted_page_ranked_ids(&bm, page, Some(&opt))
+    }
+
+    /// Evaluates `expr`, selects `[offset .. offset + limit)` sorted `raw_ids`, and refines
+    /// single-key post-selection ties (`f32` biophysical metrics + overflow sentinels) using
+    /// `HOT_INDEX_ONLY` projection (`INV-OR-TOPK-SURFACE-PARITY`).
+    pub fn select_refined_sorted_page_raw_ids_for_expr(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<u32>> {
+        let raw_ids = self.select_sorted_page_raw_ids_for_expr(expr, candidates, page)?;
+        let sort_chain = page.effective_sort_chain();
+        if sort_chain.len() == 1
+            && sort_chain.requires_post_selection_refinement()
+            && raw_ids.len() > 1
+        {
+            let refined = self.materialize_filter_page_for_raw_ids(
+                &raw_ids,
+                page.with_projection(super::ast::FilterRecordProjection::HOT_INDEX_ONLY),
+            );
+            return Ok(refined.into_iter().map(|r| r.seq_id).collect());
+        }
+        Ok(raw_ids)
+    }
+
+    /// Evaluates `expr` and materializes `[offset .. offset + limit)` [`FilteredSeqRecordDto`]
+    /// records, activating `OR` Top-$K$ pushdown, `SortDomainBounds`, and post-selection tie
+    /// refinement (`INV-OR-TOPK-SURFACE-PARITY`).
+    pub fn materialize_filtered_seq_page_for_expr(
+        &self,
+        expr: &FilterExpr,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        if page.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let sort_chain = page.effective_sort_chain();
+        if sort_chain.len() > 1 && sort_chain.requires_post_selection_refinement() {
+            let opt = optimize_filter_expr(expr).expr;
+            let bm = self.eval_expr_with_candidates(&opt, self.universe_mask.as_deref())?;
+            return self.materialize_filter_page_with_expr(&bm, page, Some(&opt));
+        }
+        let raw_ids =
+            self.select_sorted_page_raw_ids_for_expr(expr, self.universe_mask.as_deref(), page)?;
+        Ok(self.materialize_filter_page_for_raw_ids(&raw_ids, page))
+    }
+
+    fn collect_or_topk_biophys_selector(
         &self,
         branches: &[FilterExpr],
         candidates: Option<&RoaringBitmap>,
-        page: FilterPageRequest,
+        k: usize,
         col_id: BiophysicsColumnId,
         dir: sort::SortDirection,
-    ) -> anyhow::Result<Vec<u32>> {
+    ) -> anyhow::Result<Option<pvault_core::sort::TopKU64Selector>> {
         struct OrTopKBranch<'a> {
             min_bucket: u8,
-            sort_key: (super::ast::EvalCostTier, bool, u16),
+            sort_key: (super::ast::EvalCostTier, bool, i32),
             bounds: sort::SortDomainBounds,
             expr: &'a FilterExpr,
         }
@@ -613,34 +862,55 @@ impl<S: VaultStorage> VaultService<S> {
         let reader = self.reader();
         let view = reader.index_view();
         let Some(soa) = view.soa_biophys() else {
-            let mut union_bm = RoaringBitmap::new();
-            let num_seqs = reader.metadata().num_seqs();
-            for b in branches {
-                let bm = self.eval_expr_with_candidates(b, candidates)?;
-                union_bm |= bm;
-            }
-            Self::clamp_bitmap_to_vault(&mut union_bm, num_seqs);
-            return self.select_sorted_page_raw_ids_with_expr(&union_bm, page, None);
+            return Ok(None);
         };
-
-        let k = usize::try_from(page.offset.saturating_add(u64::from(page.limit))).unwrap_or(0);
         if k == 0 {
-            return Ok(Vec::new());
+            return Ok(Some(pvault_core::sort::TopKU64Selector::with_capacity(0)));
         }
-        let stats = reader.column_stats();
+
         let mut ordered: Vec<OrTopKBranch<'_>> = branches
             .iter()
             .map(|b| {
                 let bounds = sort::SortDomainBounds::for_expr(Some(b), col_id);
                 OrTopKBranch {
                     min_bucket: bounds.min_possible_bucket(dir),
-                    sort_key: or_branch_sort_key(b, stats),
+                    sort_key: (b.max_cost_tier(), b.contains_prosite_motif(), 0),
                     bounds,
                     expr: b,
                 }
             })
             .collect();
         ordered.sort_by_key(|b| (b.min_bucket, b.sort_key));
+        if ordered
+            .windows(2)
+            .any(|w| (w[0].min_bucket, w[0].sort_key) == (w[1].min_bucket, w[1].sort_key))
+        {
+            let priors = vault_shape_priors(&view);
+            let advisor = self.tier0_advisor_with_join(&view, self.prebuilt_p3d_join_bitmaps());
+            let p3d_opt = self.structure_vault();
+            let p3d_view_opt = p3d_opt.map(|p3d| p3d.index_view());
+            let p3d_soa_opt = p3d_view_opt
+                .as_ref()
+                .map(pvault_storage::p3d::P3dPinnedIndexView::soa_3d);
+            let ctx = SelectivityContext {
+                vault_stats: reader.column_stats(),
+                priors,
+                p3d_stats: p3d_opt.map(|p3d| p3d.column_stats()),
+                p3d_cofactor_view: p3d_soa_opt
+                    .as_ref()
+                    .map(pvault_core::types::SoaStructure3dView::cofactor_sub_arena),
+                p3d_num_chains: p3d_view_opt.as_ref().map_or(0, |pv| pv.header().num_chains),
+                tier0_advisor: Some(advisor),
+            };
+            for item in &mut ordered {
+                item.sort_key = or_branch_sort_key_with_ctx(
+                    item.expr,
+                    &ctx,
+                    OrBranchEvalOrder::TopKMinBucketTieBreak,
+                );
+            }
+            ordered.sort_by_key(|b| (b.min_bucket, b.sort_key));
+        }
 
         let num_seqs = reader.metadata().num_seqs();
         let mut selector = pvault_core::sort::TopKU64Selector::with_capacity(k);
@@ -669,10 +939,68 @@ impl<S: VaultStorage> VaultService<S> {
                 &mut selector,
             );
         }
+        Ok(Some(selector))
+    }
 
+    fn eval_or_union_fallback(
+        &self,
+        branches: &[FilterExpr],
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        let mut union_bm = RoaringBitmap::new();
+        let num_seqs = self.reader().metadata().num_seqs();
+        for b in branches {
+            let bm = self.eval_expr_with_candidates(b, candidates)?;
+            union_bm |= bm;
+        }
+        Self::clamp_bitmap_to_vault(&mut union_bm, num_seqs);
+        Ok(union_bm)
+    }
+
+    fn select_sorted_page_raw_ids_for_or(
+        &self,
+        branches: &[FilterExpr],
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+        col_id: BiophysicsColumnId,
+        dir: sort::SortDirection,
+    ) -> anyhow::Result<Vec<u32>> {
+        let k = usize::try_from(page.offset.saturating_add(u64::from(page.limit))).unwrap_or(0);
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(selector) =
+            self.collect_or_topk_biophys_selector(branches, candidates, k, col_id, dir)?
+        else {
+            let union_bm = self.eval_or_union_fallback(branches, candidates)?;
+            return self.select_sorted_page_raw_ids_with_expr(&union_bm, page, None);
+        };
         let offset_usize = usize::try_from(page.offset).unwrap_or(0);
         let take_count = usize::from(page.limit);
         Ok(selector.into_page(offset_usize, take_count))
+    }
+
+    fn select_sorted_page_ranked_ids_for_or(
+        &self,
+        branches: &[FilterExpr],
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+        col_id: BiophysicsColumnId,
+        dir: sort::SortDirection,
+    ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        let k = usize::try_from(page.offset.saturating_add(u64::from(page.limit))).unwrap_or(0);
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(selector) =
+            self.collect_or_topk_biophys_selector(branches, candidates, k, col_id, dir)?
+        else {
+            let union_bm = self.eval_or_union_fallback(branches, candidates)?;
+            return self.select_sorted_page_ranked_ids(&union_bm, page, None);
+        };
+        let offset_usize = usize::try_from(page.offset).unwrap_or(0);
+        let take_count = usize::from(page.limit);
+        Ok(selector.into_ranked_page(offset_usize, take_count))
     }
 
     /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`,
@@ -893,7 +1221,7 @@ impl<S: VaultStorage> VaultService<S> {
             self.select_multi_key_band_raw_ids(bitmap, page, take_count, filter_expr)?;
         if !page
             .effective_sort_chain()
-            .requires_materialized_refinement()
+            .requires_post_selection_refinement()
             || band_ids.is_empty()
         {
             return Ok(band_ids);
@@ -1035,7 +1363,7 @@ impl<S: VaultStorage> VaultService<S> {
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
         let sort_chain = page.effective_sort_chain();
-        if sort_chain.len() > 1 && sort_chain.requires_materialized_refinement() {
+        if sort_chain.len() > 1 && sort_chain.requires_post_selection_refinement() {
             let total = bitmap.len();
             if page.limit == 0 || page.offset >= total {
                 return Ok(Vec::new());
@@ -1092,19 +1420,7 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             self.materialize_filter_page_chunk(selected_raw_ids, mode)
         };
-        if (sort_chain.len() > 1
-            || sort_chain.requires_materialized_refinement()
-            || sort_chain.as_slice().iter().any(|s| {
-                matches!(
-                    s,
-                    FilterSortOrder::LongestIdrAsc
-                        | FilterSortOrder::LongestIdrDesc
-                        | FilterSortOrder::TmHelicesAsc
-                        | FilterSortOrder::TmHelicesDesc
-                        | FilterSortOrder::CoiledCoilsAsc
-                        | FilterSortOrder::CoiledCoilsDesc
-                )
-            }))
+        if (sort_chain.len() > 1 || sort_chain.requires_post_selection_refinement())
             && records.len() > 1
         {
             records.sort_by(|a, b| sort_chain.compare_records(a, b));
@@ -1540,52 +1856,270 @@ fn with_tls_page_seq_scratch<R>(f: impl FnOnce(&mut Vec<Residue>) -> R) -> R {
     f(guard.get_mut())
 }
 
-pub(crate) fn or_branch_sort_key(
+#[inline]
+#[must_use]
+pub(crate) fn or_branch_sort_key_with_ctx(
     expr: &FilterExpr,
-    stats: &pvault_core::column_stats::VaultColumnStats,
-) -> (super::ast::EvalCostTier, bool, u16) {
+    ctx: &SelectivityContext<'_>,
+    order: OrBranchEvalOrder,
+) -> (super::ast::EvalCostTier, bool, i32) {
+    let pm = est_branch_selectivity_permille_with_ctx(expr, ctx);
+    let ordered_pm = match order {
+        OrBranchEvalOrder::ComplementBroadestFirst => -i32::from(pm),
+        OrBranchEvalOrder::TopKMinBucketTieBreak => i32::from(pm),
+    };
     (
         expr.max_cost_tier(),
         expr.contains_prosite_motif(),
-        est_branch_selectivity_permille(expr, stats),
+        ordered_pm,
     )
 }
 
-fn est_branch_selectivity_permille(
+fn est_leaf_predicate_permille(
     expr: &FilterExpr,
-    stats: &pvault_core::column_stats::VaultColumnStats,
+    pred: &FieldPredicate,
+    ctx: &SelectivityContext<'_>,
 ) -> u16 {
-    match expr {
-        FilterExpr::Empty => 0,
-        FilterExpr::All => 1000,
-        FilterExpr::Pred(pred) => match pred {
+    if pred.eval_route() == super::ast::PredEvalRoute::Tier0Direct {
+        if let Some(adv) = ctx.tier0_advisor {
+            return adv
+                .estimate_tier0_cardinality(expr)
+                .to_survival_permille(adv.universe_seqs);
+        }
+        return match pred {
             FieldPredicate::SeqId(NumericPredicate::Compare { op: CompOp::Eq, .. })
             | FieldPredicate::Accession(super::ast::StringMatchPredicate::Exact { .. }) => 1,
             FieldPredicate::ClusterId(NumericPredicate::Compare { op: CompOp::Eq, .. })
             | FieldPredicate::FamilyId(NumericPredicate::Compare { op: CompOp::Eq, .. })
             | FieldPredicate::TaxId(NumericPredicate::Compare { op: CompOp::Eq, .. }) => 10,
-            FieldPredicate::SeqLen(np) => {
-                if let super::ast::DiscreteBounds::Interval { min, max } =
-                    np.exact_discrete_bounds(0, u16::MAX)
-                    && let Some(iv) = SeqLenInterval::try_new(min, max)
-                {
-                    return stats.estimate_seq_len_survival_permille(iv);
-                }
-                500
-            }
-            FieldPredicate::Biophysics1d { metric, pred } => pred
-                .compile_biophys_predicate(*metric)
-                .est_survival_permille(Some(stats)),
             _ => 500,
-        },
-        FilterExpr::And(children) => {
-            let mut min_pm = 1000u16;
-            for c in children {
-                min_pm = min_pm.min(est_branch_selectivity_permille(c, stats));
-            }
-            min_pm
+        };
+    }
+
+    match pred {
+        FieldPredicate::SeqLen(np) | FieldPredicate::CentroidLen(np) => ctx
+            .vault_stats
+            .estimate_seq_len_pred_survival_permille(|lo, hi| {
+                fused::plan::numeric_pred_matches_u16_interval(np, lo, hi)
+            }),
+        FieldPredicate::ClusterSize(np) => ctx
+            .vault_stats
+            .estimate_cluster_size_survival_permille(ctx.priors, |lo, hi| {
+                fused::plan::numeric_pred_matches_u32_interval(np, lo, hi)
+            }),
+        FieldPredicate::PctId(np) => ctx
+            .vault_stats
+            .estimate_pct_id_survival_permille(ctx.priors, |p| {
+                pvault_core::types::Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
+            }),
+        FieldPredicate::Cov(np) => ctx
+            .vault_stats
+            .estimate_cov_survival_permille(ctx.priors, |p| {
+                pvault_core::types::Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
+            }),
+        FieldPredicate::IsCentroid(want) => {
+            pvault_core::column_stats::VaultColumnStats::estimate_is_centroid_survival_permille(
+                ctx.priors, *want,
+            )
         }
+        FieldPredicate::Biophysics1d { metric, pred: np } => np
+            .compile_biophys_predicate(*metric)
+            .est_survival_permille(Some(ctx.vault_stats)),
+        FieldPredicate::TmHelices(_)
+        | FieldPredicate::CoiledCoils(_)
+        | FieldPredicate::HasSignalPeptide(_)
+        | FieldPredicate::LongestIdr(_) => {
+            let plan = fused::plan::FusedAndPlan::from_flat_conjuncts_with_context(
+                vec![expr],
+                Some(ctx.vault_stats),
+                ctx.tier0_advisor,
+            );
+            plan.est_fused_1d_survival_permille_with_priors(ctx.vault_stats, ctx.priors)
+                .unwrap_or(500)
+        }
+        FieldPredicate::StructureSource { .. }
+        | FieldPredicate::StructureLicense { .. }
+        | FieldPredicate::StructureCofactor { .. }
+        | FieldPredicate::Structure3diMotif { .. }
+        | FieldPredicate::Structure3d { .. } => {
+            let refs = [pred];
+            let split = p3d_bridge::P3dPredicateSplit::from_slice(&refs, ctx.p3d_stats);
+            let p3d_est =
+                split.estimate_survival(ctx.p3d_stats, ctx.p3d_cofactor_view, ctx.p3d_num_chains);
+            if p3d_est.est_total_survival_permille == 0 {
+                return 0;
+            }
+            if let Some(adv) = ctx.tier0_advisor
+                && let Some(acc_est) = adv.p3d_acc_matches
+                && adv.universe_seqs > 0
+            {
+                let acc_pm = u64::from(acc_est.to_survival_permille(adv.universe_seqs));
+                if acc_pm == 0 {
+                    return 0;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "acc_pm and est_total_survival_permille <= 1000"
+                )]
+                let seq_pm = ((acc_pm * u64::from(p3d_est.est_total_survival_permille)) / 1000)
+                    .max(1) as u16;
+                return seq_pm;
+            }
+            p3d_est.est_total_survival_permille
+        }
+        FieldPredicate::PrositeMotif { .. }
+        | FieldPredicate::TerminalBiophysics(_)
+        | FieldPredicate::StructureConstellation { .. } => 250,
         _ => 500,
+    }
+}
+
+fn est_and_branch_selectivity_permille(
+    children: &[FilterExpr],
+    ctx: &SelectivityContext<'_>,
+) -> u16 {
+    let mut flat = Vec::with_capacity(children.len());
+    fused::plan::collect_and_conjuncts(children, &mut flat);
+    if flat.is_empty() {
+        return 1000;
+    }
+    let plan = fused::plan::FusedAndPlan::from_flat_conjuncts_with_context(
+        flat,
+        Some(ctx.vault_stats),
+        ctx.tier0_advisor,
+    );
+    if plan.is_contradictory() {
+        return 0;
+    }
+    let mut pm: u64 = 1000;
+    for e in &plan.tier0_exprs {
+        let c_pm = u64::from(est_branch_selectivity_permille_with_ctx(e, ctx));
+        if c_pm == 0 {
+            return 0;
+        }
+        pm = ((pm * c_pm) / 1000).max(1);
+    }
+    if let Some(pm_1d) =
+        plan.est_fused_1d_survival_permille_with_priors(ctx.vault_stats, ctx.priors)
+    {
+        if pm_1d == 0 {
+            return 0;
+        }
+        pm = ((pm * u64::from(pm_1d)) / 1000).max(1);
+    }
+    if !plan.p3d_preds.is_empty() {
+        let split = p3d_bridge::P3dPredicateSplit::from_slice(&plan.p3d_preds, ctx.p3d_stats);
+        let p3d_est =
+            split.estimate_survival(ctx.p3d_stats, ctx.p3d_cofactor_view, ctx.p3d_num_chains);
+        if p3d_est.est_total_survival_permille == 0 {
+            return 0;
+        }
+        let p3d_seq_pm = if let Some(adv) = ctx.tier0_advisor
+            && let Some(acc_est) = adv.p3d_acc_matches
+            && adv.universe_seqs > 0
+        {
+            let acc_pm = u64::from(acc_est.to_survival_permille(adv.universe_seqs));
+            if acc_pm == 0 {
+                return 0;
+            }
+            ((acc_pm * u64::from(p3d_est.est_total_survival_permille)) / 1000).max(1)
+        } else {
+            u64::from(p3d_est.est_total_survival_permille)
+        };
+        pm = ((pm * p3d_seq_pm) / 1000).max(1);
+    }
+    for e in plan
+        .deferred_post_1d_exprs
+        .iter()
+        .chain(plan.deferred_cold_desc_exprs.iter())
+        .chain(plan.tier1_other_exprs.iter())
+        .chain(plan.tier2_other_exprs.iter())
+        .chain(plan.tier3b_other_exprs.iter())
+        .chain(plan.tier3a_other_exprs.iter())
+    {
+        let c_pm = u64::from(est_branch_selectivity_permille_with_ctx(e, ctx));
+        if c_pm == 0 {
+            return 0;
+        }
+        pm = ((pm * c_pm) / 1000).max(1);
+    }
+    let extra_3a = plan.exact_motif_preds.len()
+        + plan.terminal_biophys_preds.len()
+        + plan.constellation_preds.len();
+    for _ in 0..extra_3a {
+        pm = (pm / 2).max(1);
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "pm is bounded within 1..=1000"
+    )]
+    let out = pm as u16;
+    out
+}
+
+#[must_use]
+pub(crate) fn est_branch_selectivity_permille_with_ctx(
+    expr: &FilterExpr,
+    ctx: &SelectivityContext<'_>,
+) -> u16 {
+    match expr {
+        FilterExpr::Empty => 0,
+        FilterExpr::All => 1000,
+        FilterExpr::Bitmap(_) => ctx.tier0_advisor.map_or(500, |adv| {
+            adv.estimate_tier0_cardinality(expr)
+                .to_survival_permille(adv.universe_seqs)
+        }),
+        FilterExpr::Handle(_) => 250,
+        FilterExpr::Pred(pred) => est_leaf_predicate_permille(expr, pred, ctx),
+        FilterExpr::Not(inner) => {
+            let inner_pm = est_branch_selectivity_permille_with_ctx(inner, ctx);
+            if matches!(inner.as_ref(), FilterExpr::All) {
+                0
+            } else {
+                1000u16.saturating_sub(inner_pm).max(1)
+            }
+        }
+        FilterExpr::ClustersOf(inner) => {
+            let inner_pm = est_branch_selectivity_permille_with_ctx(inner, ctx);
+            if inner_pm == 0 {
+                return 0;
+            }
+            let mult = if ctx.priors.num_seqs == 0 {
+                4
+            } else {
+                ctx.priors
+                    .num_seqs
+                    .div_ceil(ctx.priors.num_clusters.max(1))
+                    .max(1)
+            };
+            u16::try_from(u64::from(inner_pm).saturating_mul(mult).clamp(1, 1000)).unwrap_or(1000)
+        }
+        FilterExpr::Or(children) => {
+            if children.is_empty() {
+                return 0;
+            }
+            let mut fail_prob = 1.0_f64;
+            let mut any_non_zero = false;
+            for c in children {
+                let pm = est_branch_selectivity_permille_with_ctx(c, ctx);
+                if pm > 0 {
+                    any_non_zero = true;
+                }
+                fail_prob *= 1.0 - (f64::from(pm) / 1000.0);
+            }
+            if !any_non_zero {
+                return 0;
+            }
+            let scaled = ((1.0 - fail_prob) * 1000.0).round().clamp(1.0, 1000.0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "scaled is clamped to [1.0, 1000.0]"
+            )]
+            let out = scaled as u16;
+            out
+        }
+        FilterExpr::And(children) => est_and_branch_selectivity_permille(children, ctx),
     }
 }
 

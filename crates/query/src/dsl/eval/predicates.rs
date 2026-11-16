@@ -208,6 +208,21 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     #[inline]
+    fn apply_polarity_bitmap_ref(
+        &self,
+        candidates: Option<&RoaringBitmap>,
+        pos_bm: &RoaringBitmap,
+        polarity: PredicatePolarity,
+    ) -> RoaringBitmap {
+        match (candidates, polarity) {
+            (Some(c), PredicatePolarity::Positive) => c & pos_bm,
+            (None, PredicatePolarity::Positive) => pos_bm.clone(),
+            (Some(c), PredicatePolarity::Negated) => c - pos_bm,
+            (None, PredicatePolarity::Negated) => self.full_universe_bitmap() - pos_bm,
+        }
+    }
+
+    #[inline]
     fn eval_pfam_tier_predicate(
         &self,
         tiers: &[PfamTier],
@@ -623,10 +638,30 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
         let meta = self.reader().metadata();
+        if let [sel] = selectors {
+            if let Some(c) = candidates
+                && let Some(filtered) = meta.try_filter_candidates_by_clade(
+                    c,
+                    sel,
+                    matches!(polarity, PredicatePolarity::Negated),
+                )?
+            {
+                return Ok(filtered);
+            }
+            let bm = meta.eval_clade_bitmap(sel)?;
+            if candidates.is_none() && matches!(polarity, PredicatePolarity::Positive) {
+                return Ok(std::sync::Arc::unwrap_or_clone(bm));
+            }
+            return Ok(self.apply_polarity_bitmap_ref(candidates, bm.as_ref(), polarity));
+        }
         let mut pos_bm = RoaringBitmap::new();
         for sel in selectors {
             let bm = meta.eval_clade_bitmap(sel)?;
-            pos_bm |= bm.as_ref();
+            if pos_bm.is_empty() {
+                pos_bm.clone_from(bm.as_ref());
+            } else {
+                pos_bm |= bm.as_ref();
+            }
         }
         Ok(self.apply_polarity_bitmap(candidates, pos_bm, polarity))
     }

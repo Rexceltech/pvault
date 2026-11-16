@@ -13,15 +13,20 @@ use pvault_storage::backend::VaultStorage;
 use serde::{Deserialize, Serialize};
 
 use super::ast::{
-    CompOp, FieldPredicate, FilterExpr, FilterSortChain, FilterSortOrder, NumericPredicate,
-    PredicatePolarity, StringMatchPredicate,
+    CompOp, FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW,
+    NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
 use super::eval::fused::P3dPassSchedule;
 use super::eval::fused::plan::{
-    CentroidRoleFilter, ClusterBoundsStatus, FusedAndPlan, Tier0SubCost, collect_and_conjuncts,
-    is_complement_tier0_expr,
+    CentroidRoleFilter, ClusterBoundsStatus, FusedAndPlan, Tier0IndexAdvisor, Tier0SubCost,
+    collect_and_conjuncts, estimate_tier0_expr_cardinality, is_complement_tier0_expr,
 };
+use super::eval::p3d_bridge::P3dPredicateSplit;
 use super::eval::sort::{SortDomainBounds, biophys_column_for_sort};
+use super::eval::{
+    SelectivityContext, est_branch_selectivity_permille_with_ctx, or_branch_sort_key_with_ctx,
+    or_eval_order_for_branches,
+};
 use super::optimizer::optimize_filter_expr;
 use crate::service::{MetadataFilterSpec, SMALL_P3D_VAULT_CHAIN_CAP, VaultService};
 
@@ -124,6 +129,7 @@ pub struct ExplainTier0ExprDto {
     pub expr: String,
     pub sub_cost: ExplainTier0SubCost,
     pub is_complement: bool,
+    pub cardinality_hint: u64,
 }
 
 /// Pass-by-pass breakdown for a `FusedAndPlan`.
@@ -166,6 +172,10 @@ pub struct ExplainFusedAndDto {
     pub est_1d_survival_permille: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub est_1d_survivor_seqs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_p3d_survival_permille: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_p3d_survivor_chains: Option<u64>,
     pub passes: ExplainPassesDto,
 }
 
@@ -175,6 +185,7 @@ pub struct ExplainOrBranchDto {
     pub expr: String,
     pub max_cost_tier: String,
     pub contains_prosite_motif: bool,
+    pub est_survival_permille: u16,
 }
 
 /// Explain summary for the `ORDER BY` / Top-$K$ sort plan.
@@ -182,6 +193,7 @@ pub struct ExplainOrBranchDto {
 pub struct ExplainSortPlanDto {
     pub sort_chain: String,
     pub uses_stratified_hist256: bool,
+    pub or_top_k_pushdown_eligible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tightened_sort_bounds: Option<String>,
 }
@@ -240,7 +252,7 @@ pub fn build_explain_plan<S: VaultStorage>(
     let optimized_where = format_filter_expr(&opt_plan.expr);
     let inferred_len_bounds = opt_plan.inferred_len_bounds.map(|iv| [iv.min(), iv.max()]);
 
-    let sort_plan = build_sort_plan(spec.page.sort_chain, &opt_plan.expr);
+    let sort_plan = build_sort_plan(spec.page, &opt_plan.expr);
 
     if opt_plan.short_circuited_empty || matches!(opt_plan.expr, FilterExpr::Empty) {
         return QueryExplainPlanDto {
@@ -306,7 +318,7 @@ fn classify_top_level_plan<S: VaultStorage>(
     }
     if svc.universe_mask.is_none()
         && p3d_num_chains > u64::try_from(SMALL_P3D_VAULT_CHAIN_CAP).unwrap_or(256)
-        && svc.p3d_join_bitmaps().is_some()
+        && svc.prebuilt_p3d_join_bitmaps().is_some()
         && is_has_3d_ensemble_or_clusters(expr)
     {
         return (
@@ -344,15 +356,35 @@ fn classify_top_level_plan<S: VaultStorage>(
             )
         }
         FilterExpr::Or(branches) => {
-            let stats = svc.reader().column_stats();
+            let reader = svc.reader();
+            let view = reader.index_view();
+            let priors = super::eval::vault_shape_priors(&view);
+            let advisor = svc.tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
+            let p3d_opt = svc.structure_vault();
+            let p3d_view_opt = p3d_opt.map(|p3d| p3d.index_view());
+            let p3d_soa_opt = p3d_view_opt
+                .as_ref()
+                .map(pvault_storage::p3d::P3dPinnedIndexView::soa_3d);
+            let ctx = SelectivityContext {
+                vault_stats: reader.column_stats(),
+                priors,
+                p3d_stats: p3d_opt.map(|p3d| p3d.column_stats()),
+                p3d_cofactor_view: p3d_soa_opt
+                    .as_ref()
+                    .map(pvault_core::types::SoaStructure3dView::cofactor_sub_arena),
+                p3d_num_chains,
+                tier0_advisor: Some(advisor),
+            };
+            let eval_order = or_eval_order_for_branches(branches);
             let mut sorted: Vec<&FilterExpr> = branches.iter().collect();
-            sorted.sort_by_key(|c| super::eval::or_branch_sort_key(c, stats));
+            sorted.sort_by_cached_key(|c| or_branch_sort_key_with_ctx(c, &ctx, eval_order));
             let branch_dtos = sorted
                 .into_iter()
                 .map(|b| ExplainOrBranchDto {
                     expr: format_filter_expr(b),
                     max_cost_tier: format!("{:?}", b.max_cost_tier()),
                     contains_prosite_motif: b.contains_prosite_motif(),
+                    est_survival_permille: est_branch_selectivity_permille_with_ctx(b, &ctx),
                 })
                 .collect();
             (ExplainTopLevelStrategy::OrDisjunction, None, branch_dtos)
@@ -386,10 +418,15 @@ fn build_fused_and_explain<S: VaultStorage>(
     flat: Vec<&FilterExpr>,
     num_seqs: u64,
 ) -> ExplainFusedAndDto {
-    let stats = svc.reader().column_stats();
-    let plan = FusedAndPlan::from_flat_conjuncts_with_stats(flat, Some(stats));
+    let reader = svc.reader();
+    let stats = reader.column_stats();
+    let view = reader.index_view();
+    let priors = super::eval::vault_shape_priors(&view);
+    let universe_seqs = svc.effective_universe_seqs(num_seqs);
+    let advisor = svc.tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
+    let plan = FusedAndPlan::from_flat_conjuncts_with_context(flat, Some(stats), Some(advisor));
     let (p3d_sched, has_large_p3d) =
-        svc.choose_p3d_pass_schedule(&plan, svc.universe_mask.as_deref());
+        svc.choose_p3d_pass_schedule_for_explain(&plan, svc.universe_mask.as_deref());
     let p3d_schedule = if plan.p3d_preds.is_empty() {
         ExplainP3dSchedule::None
     } else {
@@ -420,10 +457,35 @@ fn build_fused_and_explain<S: VaultStorage>(
         ExplainPass12Mode::Standard
     };
 
-    let est_1d_survival_permille = plan.est_fused_1d_survival_permille(stats);
-    let est_1d_survivor_seqs =
-        est_1d_survival_permille.map(|pm| num_seqs.saturating_mul(u64::from(pm)) / 1000);
-    let passes = populate_fused_passes(&plan, stats);
+    let est_1d_survival_permille = plan.est_fused_1d_survival_permille_with_priors(stats, priors);
+    let est_1d_survivor_seqs = est_1d_survival_permille.map(|pm| {
+        if universe_seqs == 0 || pm == 0 {
+            0
+        } else {
+            (universe_seqs.saturating_mul(u64::from(pm)) / 1000).max(1)
+        }
+    });
+    let (est_p3d_survival_permille, est_p3d_survivor_chains) = if plan.p3d_preds.is_empty() {
+        (None, None)
+    } else {
+        let p3d_opt = svc.structure_vault();
+        let p3d_view_opt = p3d_opt.map(|p3d| p3d.index_view());
+        let p3d_num_chains = p3d_view_opt.as_ref().map_or(0, |pv| pv.header().num_chains);
+        let p3d_soa_opt = p3d_view_opt
+            .as_ref()
+            .map(pvault_storage::p3d::P3dPinnedIndexView::soa_3d);
+        let p3d_stats = p3d_opt.map(|p3d| p3d.column_stats());
+        let cofactor_view = p3d_soa_opt
+            .as_ref()
+            .map(pvault_core::types::SoaStructure3dView::cofactor_sub_arena);
+        let split = P3dPredicateSplit::from_slice(&plan.p3d_preds, p3d_stats);
+        let p3d_est = split.estimate_survival(p3d_stats, cofactor_view, p3d_num_chains);
+        (
+            Some(p3d_est.est_total_survival_permille),
+            Some(p3d_est.est_survivor_chains),
+        )
+    };
+    let passes = populate_fused_passes(&plan, stats, Some(advisor));
 
     ExplainFusedAndDto {
         is_contradictory: plan.is_contradictory(),
@@ -433,6 +495,8 @@ fn build_fused_and_explain<S: VaultStorage>(
         pass12_mode,
         est_1d_survival_permille,
         est_1d_survivor_seqs,
+        est_p3d_survival_permille,
+        est_p3d_survivor_chains,
         passes,
     }
 }
@@ -440,6 +504,7 @@ fn build_fused_and_explain<S: VaultStorage>(
 fn populate_fused_passes(
     plan: &FusedAndPlan<'_>,
     stats: &pvault_core::column_stats::VaultColumnStats,
+    advisor: Option<Tier0IndexAdvisor<'_>>,
 ) -> ExplainPassesDto {
     let mut passes = ExplainPassesDto {
         pass0_tier0: plan
@@ -449,6 +514,7 @@ fn populate_fused_passes(
                 expr: format_filter_expr(e),
                 sub_cost: ExplainTier0SubCost::from(Tier0SubCost::of_expr(e)),
                 is_complement: is_complement_tier0_expr(e),
+                cardinality_hint: estimate_tier0_expr_cardinality(e, advisor).count,
             })
             .collect(),
         pass2_3a_biophys_1d: plan
@@ -529,10 +595,8 @@ fn populate_fused_passes(
     passes
 }
 
-fn build_sort_plan(
-    sort_chain: FilterSortChain,
-    opt_expr: &FilterExpr,
-) -> Option<ExplainSortPlanDto> {
+fn build_sort_plan(page: FilterPageRequest, opt_expr: &FilterExpr) -> Option<ExplainSortPlanDto> {
+    let sort_chain = page.effective_sort_chain();
     let primary = sort_chain.primary();
     if primary == FilterSortOrder::SeqIdAsc && sort_chain.len() <= 1 {
         return None;
@@ -542,9 +606,16 @@ fn build_sort_plan(
         let bounds = SortDomainBounds::for_expr(Some(opt_expr), col_id);
         format!("raw_u8[{}..={}]", bounds.min_raw_u8, bounds.max_raw_u8)
     });
+    let window = page.offset.saturating_add(u64::from(page.limit));
+    let or_top_k_pushdown_eligible = matches!(opt_expr, FilterExpr::Or(_))
+        && sort_chain.len() <= 1
+        && col_opt.is_some()
+        && page.limit > 0
+        && window <= MAX_SORT_WINDOW;
     Some(ExplainSortPlanDto {
         sort_chain: sort_chain.format_wire(),
         uses_stratified_hist256: col_opt.is_some(),
+        or_top_k_pushdown_eligible,
         tightened_sort_bounds,
     })
 }

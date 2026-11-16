@@ -21,6 +21,13 @@ use roaring::RoaringBitmap;
 use std::collections::HashMap;
 
 impl<S: VaultStorage> VaultService<S> {
+    /// Returns the optional universe restriction bitmap (`with_pfam_tier`) applied to this service.
+    #[inline]
+    #[must_use]
+    pub fn universe_mask(&self) -> Option<&RoaringBitmap> {
+        self.universe_mask.as_deref()
+    }
+
     /// Returns `true` when the attached `.p3d` structure sidecar is co-indexed (`1:1 SeqId == P3dChainId`)
     /// with this service's primary `VaultReader` (`INV-P3-UNIFIED-PK`).
     #[inline]
@@ -49,6 +56,47 @@ impl<S: VaultStorage> VaultService<S> {
     #[inline]
     pub(crate) fn warm_p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
         self.p3d_join_cache.get()
+    }
+
+    /// Resolves a prebuilt `<vault>.p3djoin` sidecar in $O(1)$ `mmap` time without ever running
+    /// a full-vault `build_p3d_join_index` scan or writing to disk (`INV-EXPLAIN-ZERO-SCAN`).
+    #[inline]
+    pub(crate) fn prebuilt_p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
+        if let Some(idx) = self.p3d_join_cache.get() {
+            return Some(idx);
+        }
+        if !self.requires_p3d_join_sidecar() {
+            return None;
+        }
+        let p3d = self.structure_vault.as_ref()?;
+        let chain_lengths = Self::small_p3d_chain_lengths(p3d);
+        let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
+        let sidecar_path = self
+            .reader
+            .storage()
+            .local_index_path()
+            .map(p3djoin_companion_path)?;
+        let cached = try_load_p3djoin_sidecar(&sidecar_path, &stamp, &chain_lengths)?;
+        let _ = self.p3d_join_cache.set(cached);
+        self.p3d_join_cache.get()
+    }
+
+    /// Computes the exact universe-scoped 3D sequence match count in zero heap allocations
+    /// (`<= 976` already-resident Roaring containers), guaranteeing identical `acc_len` across
+    /// `EXPLAIN` and execution even when `p3d_universe_acc_cache` is cold after `with_pfam_tier`
+    /// (`INV-EXPLAIN-SINGLE-SOURCE`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn p3d_universe_acc_count(&self, join_idx: &P3dJoinIndex) -> u64 {
+        *self.p3d_universe_acc_count_cache.get_or_init(|| {
+            let Some(ref umask) = self.universe_mask else {
+                return join_idx.acc_matches.len();
+            };
+            if let Some(cached) = self.p3d_universe_acc_cache.get() {
+                return cached.len();
+            }
+            umask.intersection_len(&join_idx.acc_matches)
+        })
     }
 
     #[inline]

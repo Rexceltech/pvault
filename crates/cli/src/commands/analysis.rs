@@ -5,7 +5,7 @@ use crate::{AsrArgs, CliLookupFormat, CliOutputFormat, FilterArgs, LookupArgs, M
 use pvault_core::types::{
     CanonicalSpan0, CentroidCol, Percentage, PercentageRange, QueryCol, Residue, SeqId, Span0,
 };
-use pvault_query::dsl::{FilterPageRequest, FilterSortChain};
+use pvault_query::dsl::{FilterPageRequest, FilterSortChain, FilterSortOrder};
 use pvault_query::reader::{
     AsrSubstitutionModel, ClusterFacetFilter, ColumnConstraint, LookupQuery, MsaExportQuery,
     MsaProjectionMode, MsaSubsamplingMode, TreeAlgorithm, TreeLeafLimit, TreeNodeId,
@@ -190,29 +190,49 @@ fn parse_cli_sort_chain(raw_sort: Option<&str>) -> anyhow::Result<Option<FilterS
     Ok(Some(chain))
 }
 
+fn build_cli_filter_pages(
+    args: &FilterArgs,
+    sort_chain: Option<pvault_query::dsl::FilterSortChain>,
+) -> (FilterPageRequest, FilterPageRequest, FilterPageRequest) {
+    let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
+    let mut interactive_page = FilterPageRequest::new_interactive(args.offset, Some(page_limit));
+    if let Some(chain) = sort_chain {
+        interactive_page = interactive_page.with_sort_chain(chain);
+    }
+    let export_limit = if args.all || args.limit > u32::from(u16::MAX) {
+        u16::MAX
+    } else {
+        page_limit
+    };
+    let mut export_page = FilterPageRequest::new(args.offset, export_limit, interactive_page.sort);
+    if let Some(chain) = sort_chain {
+        export_page = export_page.with_sort_chain(chain);
+    }
+    let explain_page = if matches!(args.format, CliOutputFormat::Json) && !args.all {
+        interactive_page
+    } else {
+        export_page
+    };
+    (interactive_page, export_page, explain_page)
+}
+
 fn cmd_filter_federated(
     args: &FilterArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let group = open_vault_group(&args.vault, explicit_p3d)?;
     let sort_chain = parse_cli_sort_chain(args.sort.as_deref())?;
-    let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
-    let mut page = FilterPageRequest::new_interactive(args.offset, Some(page_limit));
-    if let Some(chain) = sort_chain {
-        page = page.with_sort_chain(chain);
-    }
-    let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
+    let (interactive_page, export_page, explain_page) = build_cli_filter_pages(args, sort_chain);
     if args.explain {
-        let plan = group.explain_filter_metadata(&spec, args.where_clause.as_deref())?;
+        let explain_spec =
+            MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(explain_page);
+        let plan = group.explain_filter_metadata(&explain_spec, args.where_clause.as_deref())?;
         let mut out = std::io::stdout().lock();
         writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
         return Ok(());
     }
-    let export_limit = if args.all { u16::MAX } else { page_limit };
-    let mut export_page = FilterPageRequest::new(args.offset, export_limit, spec.page.sort);
-    if let Some(chain) = sort_chain {
-        export_page = export_page.with_sort_chain(chain);
-    }
+    let spec =
+        MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(interactive_page);
     let mut out = std::io::stdout().lock();
 
     match args.format {
@@ -245,6 +265,95 @@ fn cmd_filter_federated(
     Ok(())
 }
 
+fn emit_cli_tsv_for_raw_ids<S: pvault_storage::backend::VaultStorage>(
+    out: &mut impl std::io::Write,
+    service: &pvault_query::service::VaultService<S>,
+    raw_ids: impl Iterator<Item = u32>,
+) -> anyhow::Result<()> {
+    let meta = service.reader().metadata();
+    for raw_id in raw_ids {
+        if let Some(sid) = SeqId::new(raw_id)
+            && let Ok((acc, desc)) = meta.get_header(sid)
+        {
+            writeln!(out, "{raw_id}\t{acc}\t{desc}")?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_cli_fasta_for_raw_ids<S: pvault_storage::backend::VaultStorage>(
+    out: &mut impl std::io::Write,
+    service: &pvault_query::service::VaultService<S>,
+    raw_ids: impl Iterator<Item = u32>,
+) -> anyhow::Result<()> {
+    let reader = service.reader();
+    let meta = reader.metadata();
+    let mut cluster_cache = None;
+    let mut seq_scratch = Vec::new();
+    for raw_id in raw_ids {
+        if let Some(sid) = SeqId::new(raw_id)
+            && let Ok((acc, desc)) = meta.get_header(sid)
+            && reader
+                .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut seq_scratch)
+                .is_ok()
+        {
+            let seq_str: String = seq_scratch
+                .iter()
+                .map(|r| char::from(r.to_ascii_upper()))
+                .collect();
+            writeln!(out, ">{acc} {desc}\n{seq_str}")?;
+        }
+    }
+    Ok(())
+}
+
+fn emit_cli_single_vault_non_json<S: pvault_storage::backend::VaultStorage>(
+    args: &FilterArgs,
+    service: &pvault_query::service::VaultService<S>,
+    spec: &MetadataFilterSpec,
+    export_page: FilterPageRequest,
+    is_ordinal_sort: bool,
+    out: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    let effective_chain = export_page.effective_sort_chain();
+    let start_rank = usize::try_from(args.offset).unwrap_or(usize::MAX);
+    let max_take = if args.all {
+        usize::MAX
+    } else {
+        args.limit as usize
+    };
+    let is_tsv = matches!(args.format, CliOutputFormat::Tsv | CliOutputFormat::BlastM8);
+    if is_ordinal_sort {
+        let bitmap = service.filter_metadata(spec)?;
+        if effective_chain.primary() == FilterSortOrder::SeqIdDesc {
+            let iter = bitmap.iter().rev().skip(start_rank).take(max_take);
+            if is_tsv {
+                emit_cli_tsv_for_raw_ids(out, service, iter)?;
+            } else {
+                emit_cli_fasta_for_raw_ids(out, service, iter)?;
+            }
+        } else {
+            let iter = bitmap.iter().skip(start_rank).take(max_take);
+            if is_tsv {
+                emit_cli_tsv_for_raw_ids(out, service, iter)?;
+            } else {
+                emit_cli_fasta_for_raw_ids(out, service, iter)?;
+            }
+        }
+        return Ok(());
+    }
+    let raw_ids = service.select_refined_sorted_page_raw_ids_for_expr(
+        &spec.expr,
+        service.universe_mask(),
+        export_page,
+    )?;
+    if is_tsv {
+        emit_cli_tsv_for_raw_ids(out, service, raw_ids.into_iter())
+    } else {
+        emit_cli_fasta_for_raw_ids(out, service, raw_ids.into_iter())
+    }
+}
+
 pub(crate) fn cmd_filter(
     args: &FilterArgs,
     explicit_p3d: Option<&std::path::Path>,
@@ -257,51 +366,62 @@ pub(crate) fn cmd_filter(
     };
     let service = open_vault_service(first_vault, explicit_p3d)?;
     let sort_chain = parse_cli_sort_chain(args.sort.as_deref())?;
-    let page_limit = u16::try_from(args.limit).unwrap_or(u16::MAX);
-    let mut page = if matches!(args.format, CliOutputFormat::Json) && !args.all {
-        FilterPageRequest::new_interactive(args.offset, Some(page_limit))
-    } else {
-        FilterPageRequest::summary_only()
-    };
-    if let Some(chain) = sort_chain {
-        page = page.with_sort_chain(chain);
-    }
+    let (interactive_page, export_page, explain_page) = build_cli_filter_pages(args, sort_chain);
 
-    let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
     if args.explain {
+        let explain_spec =
+            MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(explain_page);
         let label = first_vault.file_stem().and_then(|s| s.to_str());
-        let plan = service.explain_filter_metadata(&spec, label, args.where_clause.as_deref());
+        let plan =
+            service.explain_filter_metadata(&explain_spec, label, args.where_clause.as_deref());
         let mut out = std::io::stdout().lock();
         writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
         return Ok(());
     }
 
-    let mut out = std::io::stdout().lock();
-
-    let start_rank = usize::try_from(args.offset).unwrap_or(usize::MAX);
-    let max_take = if args.all {
-        usize::MAX
+    let page = if matches!(args.format, CliOutputFormat::Json) && !args.all {
+        interactive_page
     } else {
-        args.limit as usize
+        let mut summary_page = FilterPageRequest::summary_only();
+        if let Some(chain) = sort_chain {
+            summary_page = summary_page.with_sort_chain(chain);
+        }
+        summary_page
     };
+    let spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?.with_page(page);
+    let effective_chain = export_page.effective_sort_chain();
+    let is_ordinal_sort = effective_chain.len() == 1
+        && matches!(
+            effective_chain.primary(),
+            FilterSortOrder::SeqIdAsc | FilterSortOrder::SeqIdDesc
+        );
 
+    let mut out = std::io::stdout().lock();
     match args.format {
         CliOutputFormat::Json => {
             let mut report = service.filter_metadata_with_summary(&spec)?;
             if args.all {
-                let mut all_records = Vec::new();
-                let mut cur_off = args.offset;
-                while cur_off < report.bitmap.len() {
-                    let chunk = service.materialize_filter_page(
-                        &report.bitmap,
-                        FilterPageRequest::new_interactive(cur_off, Some(500)),
-                    )?;
-                    if chunk.is_empty() {
-                        break;
+                let all_records = if is_ordinal_sort {
+                    let mut all_recs = Vec::new();
+                    let mut cur_off = args.offset;
+                    while cur_off < report.bitmap.len() {
+                        let step_page = FilterPageRequest::new_interactive(cur_off, Some(500))
+                            .with_sort(effective_chain.primary());
+                        let chunk = service.materialize_filter_page(&report.bitmap, step_page)?;
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        cur_off = cur_off.saturating_add(chunk.len() as u64);
+                        all_recs.extend(chunk);
                     }
-                    cur_off = cur_off.saturating_add(chunk.len() as u64);
-                    all_records.extend(chunk);
-                }
+                    all_recs
+                } else {
+                    service.materialize_filter_page_with_expr(
+                        &report.bitmap,
+                        export_page,
+                        Some(&spec.expr),
+                    )?
+                };
                 report.summary.offset = args.offset;
                 report.summary.limit = u16::try_from(all_records.len()).unwrap_or(u16::MAX);
                 report.summary.has_more = false;
@@ -309,39 +429,18 @@ pub(crate) fn cmd_filter(
             }
             writeln!(out, "{}", serde_json::to_string_pretty(&report.summary)?)?;
         }
-        CliOutputFormat::Tsv | CliOutputFormat::BlastM8 => {
-            let bitmap = service.filter_metadata(&spec)?;
-            for raw_id in bitmap.iter().skip(start_rank).take(max_take) {
-                if let Some(sid) = SeqId::new(raw_id)
-                    && let Ok((acc, desc)) = service.reader().metadata().get_header(sid)
-                {
-                    writeln!(out, "{raw_id}\t{acc}\t{desc}")?;
-                }
-            }
-        }
-        CliOutputFormat::Fasta | CliOutputFormat::A3m => {
-            let bitmap = service.filter_metadata(&spec)?;
-            let mut cluster_cache = None;
-            let mut seq_scratch = Vec::new();
-            for raw_id in bitmap.iter().skip(start_rank).take(max_take) {
-                if let Some(sid) = SeqId::new(raw_id)
-                    && let Ok((acc, desc)) = service.reader().metadata().get_header(sid)
-                    && service
-                        .reader()
-                        .decode_sequence_with_cluster_cache(
-                            sid,
-                            &mut cluster_cache,
-                            &mut seq_scratch,
-                        )
-                        .is_ok()
-                {
-                    let seq_str: String = seq_scratch
-                        .iter()
-                        .map(|r| char::from(r.to_ascii_upper()))
-                        .collect();
-                    writeln!(out, ">{acc} {desc}\n{seq_str}")?;
-                }
-            }
+        CliOutputFormat::Tsv
+        | CliOutputFormat::BlastM8
+        | CliOutputFormat::Fasta
+        | CliOutputFormat::A3m => {
+            emit_cli_single_vault_non_json(
+                args,
+                &service,
+                &spec,
+                export_page,
+                is_ordinal_sort,
+                &mut out,
+            )?;
         }
     }
     Ok(())

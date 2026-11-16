@@ -2658,7 +2658,7 @@ pub(super) fn select_multi_key_candidate_band(
     if slice.offset >= end {
         return (Vec::new(), 0);
     }
-    if !chain.requires_materialized_refinement() {
+    if !chain.requires_post_selection_refinement() {
         return (
             sorted[slice.offset..end].iter().map(|c| c.raw_id).collect(),
             0,
@@ -2693,7 +2693,7 @@ pub(super) fn select_multi_key_sorted_ranked_page(
     if slice.offset >= end {
         return Vec::new();
     }
-    let band_end = if chain.requires_materialized_refinement() {
+    let band_end = if chain.requires_post_selection_refinement() {
         let max_ranks = sorted[end - 1].ranks;
         sorted.partition_point(|c| c.ranks <= max_ranks)
     } else {

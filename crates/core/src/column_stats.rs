@@ -323,6 +323,28 @@ pub const fn dequantize_seq_len_bin(bin: u8) -> f32 {
     }
 }
 
+/// Inclusive sequence-length interval `[min_len, max_len]` (`0..=65535`) covered by quantized
+/// sequence-length bin `bin` (`0..=255`).
+#[inline]
+#[must_use]
+pub const fn seq_len_bin_bounds(bin: u8) -> (u16, u16) {
+    if bin < 128 {
+        let v = bin as u16;
+        (v, v)
+    } else if bin < 192 {
+        let lo = 128 + ((bin - 128) as u16) * 4;
+        (lo, lo + 3)
+    } else if bin < 224 {
+        let lo = 384 + ((bin - 192) as u16) * 16;
+        (lo, lo + 15)
+    } else if bin < 255 {
+        let lo = 896 + ((bin - 224) as u16) * 128;
+        (lo, lo + 127)
+    } else {
+        (896 + 31 * 128, u16::MAX)
+    }
+}
+
 /// Maps a molecular weight in deca-Daltons (`mw_deca_da` in `0..=65535`, `10 Da` units) onto `0..=255`
 /// (`2,560 Da` per bin).
 #[inline]
@@ -365,6 +387,263 @@ pub const fn quantize_cluster_size_bin(member_count: u32) -> u8 {
     )]
     let out = (192 + clamped) as u8;
     out
+}
+
+/// Inclusive cluster-member count interval `[min_members, max_members]` covered by quantized
+/// cluster-size bin `bin` (`0..=255`).
+#[inline]
+#[must_use]
+pub const fn cluster_size_bin_bounds(bin: u8) -> (u32, u32) {
+    if bin < 64 {
+        let v = bin as u32;
+        (v, v)
+    } else if bin < 128 {
+        let lo = 64 + ((bin - 64) as u32) * 4;
+        (lo, lo + 3)
+    } else if bin < 192 {
+        let lo = 320 + ((bin - 128) as u32) * 32;
+        (lo, lo + 31)
+    } else if bin < 255 {
+        let lo = 2368 + ((bin - 192) as u32) * 256;
+        (lo, lo + 255)
+    } else {
+        (2368 + 63 * 256, u32::MAX)
+    }
+}
+
+/// Representative midpoint cluster size $\hat{m}(b)$ (`u64`) for quantized cluster-size bin `bin`
+/// (`0..=255`), used to convert cluster-space histogram counts into sequence-space survival mass.
+#[inline]
+#[must_use]
+pub const fn dequantize_cluster_size_bin_midpoint(bin: u8) -> u64 {
+    if bin < 64 {
+        bin as u64
+    } else if bin < 128 {
+        64 + ((bin - 64) as u64) * 4 + 2
+    } else if bin < 192 {
+        320 + ((bin - 128) as u64) * 32 + 16
+    } else if bin < 255 {
+        2368 + ((bin - 192) as u64) * 256 + 128
+    } else {
+        2368 + 63 * 256 + 256
+    }
+}
+
+/// Extracts the serialized Roaring descriptive header byte slice (`4 bytes` per 16-bit container)
+/// without allocating or touching container payload pages.
+#[inline]
+#[must_use]
+pub fn roaring_serialized_descriptive_header(bytes: &[u8]) -> Option<&[u8]> {
+    const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
+    const SERIAL_COOKIE: u32 = 12347;
+
+    let cookie_bytes = bytes.get(0..4)?;
+    let cookie = u32::from_le_bytes([
+        cookie_bytes[0],
+        cookie_bytes[1],
+        cookie_bytes[2],
+        cookie_bytes[3],
+    ]);
+
+    let (num_containers, desc_hdr_start) = if cookie == SERIAL_COOKIE_NO_RUNCONTAINER {
+        let count_bytes = bytes.get(4..8)?;
+        let count = usize::try_from(u32::from_le_bytes([
+            count_bytes[0],
+            count_bytes[1],
+            count_bytes[2],
+            count_bytes[3],
+        ]))
+        .ok()?;
+        (count, 8usize)
+    } else if (cookie & 0xFFFF) == SERIAL_COOKIE {
+        let count = ((cookie >> 16) as usize).checked_add(1)?;
+        let run_bitset_bytes = count.checked_add(7)? / 8;
+        (count, 4usize.checked_add(run_bitset_bytes)?)
+    } else {
+        return None;
+    };
+
+    let desc_hdr_bytes = num_containers.checked_mul(4)?;
+    let desc_hdr_end = desc_hdr_start.checked_add(desc_hdr_bytes)?;
+    bytes.get(desc_hdr_start..desc_hdr_end)
+}
+
+/// Computes the exact cardinality (`u64`) of a standard serialized `RoaringBitmap` byte slice
+/// in $O(\text{containers})$ time with **zero heap allocations** by summing the 16-bit container
+/// descriptive header (`INV-ROARING-HEADER-CARDINALITY`).
+#[inline]
+#[must_use]
+pub fn roaring_serialized_cardinality_header_only(bytes: &[u8]) -> Option<u64> {
+    let desc_hdr = roaring_serialized_descriptive_header(bytes)?;
+    let mut total_card = 0u64;
+    for chunk in desc_hdr.as_chunks::<4>().0 {
+        let card_minus_1 = u16::from_le_bytes([chunk[2], chunk[3]]);
+        total_card += u64::from(card_minus_1) + 1;
+    }
+    Some(total_card)
+}
+
+/// Total, monotonic, panic-free Roaring cardinality estimator from serialized `byte_len` alone
+/// (`INV-TIER0-DIR-CARDINALITY-O1`).
+///
+/// Used exclusively on `MADV_RANDOM` bitmap arenas where dereferencing payload pages during
+/// planning or `EXPLAIN` is forbidden:
+/// - `byte_len == 0` or `universe_len == 0`: `0`
+/// - `byte_len < 8,192` (`Array` container regime, `2 B/elem` + `8 B` header):
+///   `((byte_len.saturating_sub(8)) / 2).max(1).min(universe_len)`
+/// - `byte_len >= 8,192` (`Bitset` container regime, `8,192 B` per `4,097..=65,536` elements):
+///   `((byte_len / 8,192) * 16,384 + (byte_len % 8,192) / 2).max(4,097).min(universe_len)`
+#[inline]
+#[must_use]
+pub const fn estimate_roaring_cardinality_from_byte_len(byte_len: u64, universe_len: u64) -> u64 {
+    if byte_len == 0 || universe_len == 0 {
+        return 0;
+    }
+    let raw = if byte_len < 8_192 {
+        let elems = byte_len.saturating_sub(8) / 2;
+        if elems == 0 { 1 } else { elems }
+    } else {
+        let full_bitsets = byte_len / 8_192;
+        let rem_elems = (byte_len % 8_192) / 2;
+        let est = full_bitsets
+            .saturating_mul(16_384)
+            .saturating_add(rem_elems);
+        if est < 4_097 { 4_097 } else { est }
+    };
+    if raw > universe_len {
+        universe_len
+    } else {
+        raw
+    }
+}
+
+/// Exact or directory-estimated sequence/chain cardinality (`INV-TIER0-DIR-CARDINALITY-O1`).
+///
+/// Tracks `is_exact` so complement/negated predicates (`!=`, `NOT IN`, `reviewed = false`)
+/// subtract from `universe` down to `0` **only** when `is_exact == true`, while clamping
+/// heuristic complements to `1..=universe` when `universe > 0`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardinalityEstimate {
+    pub count: u64,
+    pub is_exact: bool,
+}
+
+impl CardinalityEstimate {
+    #[inline]
+    #[must_use]
+    pub const fn exact(count: u64) -> Self {
+        Self {
+            count,
+            is_exact: true,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn heuristic(count: u64) -> Self {
+        Self {
+            count,
+            is_exact: false,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_exact_zero(self) -> bool {
+        self.is_exact && self.count == 0
+    }
+
+    /// Computes the sequence/chain cardinality estimate for the set complement `universe \ self`.
+    #[inline]
+    #[must_use]
+    pub const fn complement(self, universe: u64) -> Self {
+        if universe == 0 {
+            return Self::exact(0);
+        }
+        let clamped = if self.count > universe {
+            universe
+        } else {
+            self.count
+        };
+        let rem = universe - clamped;
+        if self.is_exact {
+            Self::exact(rem)
+        } else {
+            Self::heuristic(if rem == 0 { 1 } else { rem })
+        }
+    }
+
+    /// Scales a parent-vault cardinality estimate onto a virtual tier sub-universe (`universe < parent_universe`).
+    #[inline]
+    #[must_use]
+    pub const fn scale_to_universe(self, universe: u64, parent_universe: u64) -> Self {
+        if universe == 0 || self.count == 0 {
+            return Self {
+                count: 0,
+                is_exact: self.is_exact,
+            };
+        }
+        if parent_universe == 0 || universe >= parent_universe {
+            let capped = if self.count > universe {
+                universe
+            } else {
+                self.count
+            };
+            return Self {
+                count: capped,
+                is_exact: self.is_exact,
+            };
+        }
+        let capped_count = if self.count < parent_universe {
+            self.count
+        } else {
+            parent_universe
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "capped_count <= parent_universe guarantees scaled <= universe <= u64::MAX"
+        )]
+        let scaled =
+            (((capped_count as u128) * (universe as u128)) / (parent_universe as u128)) as u64;
+        Self::heuristic(if scaled == 0 { 1 } else { scaled })
+    }
+
+    /// Converts this cardinality estimate into a survival fraction in permille (`0..=1000`) over `universe`.
+    #[inline]
+    #[must_use]
+    pub const fn to_survival_permille(self, universe: u64) -> u16 {
+        if universe == 0 {
+            return if self.is_exact && self.count == 0 {
+                0
+            } else {
+                500
+            };
+        }
+        if self.count == 0 {
+            return if self.is_exact { 0 } else { 1 };
+        }
+        let capped = if self.count > universe {
+            universe
+        } else {
+            self.count
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "capped <= universe guarantees (capped * 1000) / universe is in 0..=1000"
+        )]
+        let pm = (((capped as u128) * 1000) / (universe as u128)) as u16;
+        if pm == 0 { 1 } else { pm }
+    }
+}
+
+/// Exact Section 0 `RawHeader` sequence and cluster population priors (`0 ns` L1-resident) used
+/// to weight conditional `VaultColumnStats` sub-population CDFs (`cluster_size_cdf`, `pct_id_cdf`,
+/// `cov_cdf`) via the Law of Total Probability (`INV-OR-BROADEST-FIRST-COMPLEMENT`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VaultShapePriors {
+    pub num_seqs: u64,
+    pub num_clusters: u64,
+    pub multi_member_seq_end: u64,
 }
 
 /// Maps `.p3d` crystallographic/cryo-EM resolution in hundredths of Å (`0` = non-experimental,
@@ -516,6 +795,216 @@ impl VaultColumnStats {
         self.seq_len_cdf
             .range_survival_permille(lo_bin, hi_bin)
             .unwrap_or(500)
+    }
+
+    /// Estimates the sequence-level survival fraction in permille (`0..=1000`) for an arbitrary
+    /// `seq_len` / `centroid_len` predicate tested via bin interval overlap `matches_interval(lo, hi)`.
+    #[inline]
+    #[must_use]
+    pub fn estimate_seq_len_pred_survival_permille(
+        &self,
+        mut matches_interval: impl FnMut(u16, u16) -> bool,
+    ) -> u16 {
+        let mut lut = [0u64; 4];
+        for bin in 0u8..=255 {
+            let (lo, hi) = seq_len_bin_bounds(bin);
+            if matches_interval(lo, hi) {
+                lut[usize::from(bin >> 6)] |= 1u64 << (bin & 63);
+            }
+        }
+        if (lut[0] | lut[1] | lut[2] | lut[3]) == 0 {
+            return 0;
+        }
+        self.seq_len_cdf.lut_survival_permille(&lut).unwrap_or(500)
+    }
+
+    /// Estimates exact sequence-space survival permille (`0..=1000`) for `is_centroid = want_centroid`
+    /// using `priors` (`0` iff matching sequence count is `0`, else clamped to `1..=1000`).
+    #[inline]
+    #[must_use]
+    pub const fn estimate_is_centroid_survival_permille(
+        priors: VaultShapePriors,
+        want_centroid: bool,
+    ) -> u16 {
+        if priors.num_seqs == 0 {
+            return 500;
+        }
+        let centroids = if priors.num_clusters < priors.num_seqs {
+            priors.num_clusters
+        } else {
+            priors.num_seqs
+        };
+        let matching = if want_centroid {
+            centroids
+        } else {
+            priors.num_seqs - centroids
+        };
+        if matching == 0 {
+            return 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "matching <= priors.num_seqs guarantees (matching * 1000) / num_seqs is in 0..=1000"
+        )]
+        let pm = (((matching as u128) * 1000) / (priors.num_seqs as u128)) as u16;
+        if pm == 0 { 1 } else { pm }
+    }
+
+    fn estimate_member_similarity_survival_permille(
+        cdf: &ColumnCdf256,
+        priors: VaultShapePriors,
+        mut matches_pct: impl FnMut(u8) -> bool,
+    ) -> u16 {
+        let mut lut = [0u64; 4];
+        let mut matches_100 = false;
+        for pct in 0u8..=100 {
+            if matches_pct(pct) {
+                lut[usize::from(pct >> 6)] |= 1u64 << (pct & 63);
+                if pct == 100 {
+                    matches_100 = true;
+                }
+            }
+        }
+        if (lut[0] | lut[1]) == 0 {
+            return 0;
+        }
+        if priors.num_seqs == 0 {
+            return cdf.lut_survival_permille(&lut).unwrap_or(500);
+        }
+        let centroids = priors.num_clusters.min(priors.num_seqs);
+        let deltas = priors.num_seqs - centroids;
+        let delta_pm = if deltas == 0 {
+            0u64
+        } else {
+            u64::from(cdf.lut_survival_permille(&lut).unwrap_or(500))
+        };
+        let centroid_term = if matches_100 {
+            u128::from(centroids) * 1000
+        } else {
+            0
+        };
+        let num_x1000 = centroid_term + u128::from(deltas) * u128::from(delta_pm);
+        if num_x1000 == 0 {
+            return 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "num_x1000 <= num_seqs * 1000 guarantees quotient is in 0..=1000"
+        )]
+        let pm = (num_x1000 / u128::from(priors.num_seqs)) as u16;
+        pm.max(1)
+    }
+
+    /// Estimates sequence-space survival permille (`0..=1000`) for `pct_id` predicates via the
+    /// Law of Total Probability over centroids (`pct_id == 100`) and non-centroid delta members.
+    #[inline]
+    #[must_use]
+    pub fn estimate_pct_id_survival_permille(
+        &self,
+        priors: VaultShapePriors,
+        matches_pct: impl FnMut(u8) -> bool,
+    ) -> u16 {
+        Self::estimate_member_similarity_survival_permille(&self.pct_id_cdf, priors, matches_pct)
+    }
+
+    /// Estimates sequence-space survival permille (`0..=1000`) for `cov` predicates via the
+    /// Law of Total Probability over centroids (`cov == 100`) and non-centroid delta members.
+    #[inline]
+    #[must_use]
+    pub fn estimate_cov_survival_permille(
+        &self,
+        priors: VaultShapePriors,
+        matches_pct: impl FnMut(u8) -> bool,
+    ) -> u16 {
+        Self::estimate_member_similarity_survival_permille(&self.cov_cdf, priors, matches_pct)
+    }
+
+    /// Estimates sequence-space survival permille (`0..=1000`) for `cluster_size` predicates via
+    /// the Law of Total Probability over Range-B singletons (`member_count == 1`) and size-weighted
+    /// multi-member `cluster_size_cdf` bins `2..=255` (`INV-OR-BROADEST-FIRST-COMPLEMENT`).
+    #[must_use]
+    pub fn estimate_cluster_size_survival_permille(
+        &self,
+        priors: VaultShapePriors,
+        mut matches_interval: impl FnMut(u32, u32) -> bool,
+    ) -> u16 {
+        let matches_0 = matches_interval(0, 0);
+        let matches_1 = matches_interval(1, 1);
+        let mut any_multi_bin_matches = false;
+        let mut total_multi_weight: u128 = 0;
+        let mut matched_multi_weight: u128 = 0;
+
+        for bin in 2u8..=255 {
+            let (lo, hi) = cluster_size_bin_bounds(bin);
+            let m = matches_interval(lo, hi);
+            any_multi_bin_matches |= m;
+            let cnt = u128::from(self.cluster_size_cdf.range_count(bin, bin));
+            if cnt != 0 {
+                let w = cnt * u128::from(dequantize_cluster_size_bin_midpoint(bin));
+                total_multi_weight += w;
+                if m {
+                    matched_multi_weight += w;
+                }
+            }
+        }
+        if !matches_0 && !matches_1 && !any_multi_bin_matches {
+            return 0;
+        }
+        if priors.num_seqs == 0 {
+            if !any_multi_bin_matches {
+                return if matches_1 { 500 } else { 0 };
+            }
+            if total_multi_weight == 0 {
+                return 500;
+            }
+            if matched_multi_weight == 0 {
+                return 1;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "matched_multi_weight <= total_multi_weight guarantees quotient in 0..=1000"
+            )]
+            let pm = ((matched_multi_weight * 1000) / total_multi_weight) as u16;
+            return pm.max(1);
+        }
+
+        let multi_seqs = priors.multi_member_seq_end.min(priors.num_seqs);
+        let single_seqs = priors.num_seqs - multi_seqs;
+        let num_multi_clusters = priors.num_clusters.saturating_sub(single_seqs);
+        let sample_cnt = self.cluster_size_cdf.sample_count();
+        let is_exact_unscaled =
+            sample_cnt > 0 && sample_cnt < u16::MAX && u64::from(sample_cnt) == num_multi_clusters;
+
+        let p_multi_pm: u64 = if multi_seqs == 0 || !any_multi_bin_matches {
+            0
+        } else if total_multi_weight == 0 {
+            if is_exact_unscaled { 0 } else { 500 }
+        } else if matched_multi_weight == 0 {
+            u64::from(!is_exact_unscaled)
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "matched_multi_weight <= total_multi_weight guarantees quotient in 0..=1000"
+            )]
+            let pm = ((matched_multi_weight * 1000) / total_multi_weight) as u64;
+            pm.clamp(1, 1000)
+        };
+
+        let single_term = if matches_1 {
+            u128::from(single_seqs) * 1000
+        } else {
+            0
+        };
+        let num_x1000 = single_term + u128::from(multi_seqs) * u128::from(p_multi_pm);
+        if num_x1000 == 0 {
+            return 0;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "num_x1000 <= num_seqs * 1000 guarantees quotient is in 0..=1000"
+        )]
+        let pm = (num_x1000 / u128::from(priors.num_seqs)) as u16;
+        pm.max(1)
     }
 
     /// Exports compact 16-bin distribution summaries for Web Workbench filter sliders
@@ -792,5 +1281,91 @@ mod tests {
         assert_eq!(total_rows, HIST_MAX_SAMPLES);
         assert_eq!(large.first().expect("first").start, 0);
         assert_eq!(large.last().expect("last").end, 1_000_000);
+    }
+
+    #[test]
+    fn test_roaring_container_estimator_and_shape_priors() {
+        // Panic-free on num_seqs == 0 and num_seqs < 4,097 even when byte_len >= 8,192.
+        assert_eq!(estimate_roaring_cardinality_from_byte_len(0, 100), 0);
+        assert_eq!(estimate_roaring_cardinality_from_byte_len(10_000, 0), 0);
+        assert_eq!(
+            estimate_roaring_cardinality_from_byte_len(8_200, 4_096),
+            4_096
+        );
+        assert_eq!(estimate_roaring_cardinality_from_byte_len(10, 1_000), 1);
+        assert_eq!(estimate_roaring_cardinality_from_byte_len(108, 1_000), 50);
+        assert!(estimate_roaring_cardinality_from_byte_len(8_192, 100_000) >= 4_097);
+
+        // Singleton-only vault (num_seqs == num_clusters, multi_member_seq_end == 0).
+        let singleton_priors = VaultShapePriors {
+            num_seqs: 1_000,
+            num_clusters: 1_000,
+            multi_member_seq_end: 0,
+        };
+        let empty_stats = VaultColumnStats::EMPTY;
+        assert_eq!(
+            VaultColumnStats::estimate_is_centroid_survival_permille(singleton_priors, true),
+            1000
+        );
+        assert_eq!(
+            VaultColumnStats::estimate_is_centroid_survival_permille(singleton_priors, false),
+            0
+        );
+        assert_eq!(
+            empty_stats.estimate_pct_id_survival_permille(singleton_priors, |p| p < 90),
+            0
+        );
+        assert_eq!(
+            empty_stats.estimate_pct_id_survival_permille(singleton_priors, |p| p >= 95),
+            1000
+        );
+        assert_eq!(
+            empty_stats.estimate_cluster_size_survival_permille(singleton_priors, |lo, _| lo >= 10),
+            0
+        );
+        assert_eq!(
+            empty_stats.estimate_cluster_size_survival_permille(singleton_priors, |lo, hi| lo <= 1
+                && hi >= 1),
+            1000
+        );
+
+        // Sub-permille non-empty population (pfam_a shape: 24,459 centroids out of 61.3M seqs) -> 1 permille, never 0.
+        let pfam_priors = VaultShapePriors {
+            num_seqs: 61_297_620,
+            num_clusters: 24_459,
+            multi_member_seq_end: 61_297_000,
+        };
+        assert_eq!(
+            VaultColumnStats::estimate_is_centroid_survival_permille(pfam_priors, true),
+            1
+        );
+        // Empty stats with multi_member_seq_end > 0 safely falls back to ~500 permille without 0/0 division.
+        let empty_multi_pm =
+            empty_stats.estimate_cluster_size_survival_permille(pfam_priors, |_, hi| hi >= 10);
+        assert!(
+            (499..=500).contains(&empty_multi_pm),
+            "expected ~500 permille fallback, got {empty_multi_pm}"
+        );
+
+        // Downscaled u16::MAX cluster_size_cdf (uniref30 shape) preserves >= 1 permille floor on sparse bins,
+        // and multi-integer bin 64 (64..=67) matches point predicate cluster_size = 65.
+        let mut hist = [0u64; 256];
+        hist[2] = 20_000_000;
+        hist[64] = 100_000;
+        let mut downscaled_stats = VaultColumnStats::EMPTY;
+        downscaled_stats.cluster_size_cdf = ColumnCdf256::from_u64_histogram(&hist);
+        assert_eq!(downscaled_stats.cluster_size_cdf.sample_count(), u16::MAX);
+        assert_eq!(
+            downscaled_stats
+                .estimate_cluster_size_survival_permille(pfam_priors, |lo, hi| lo <= 5_000
+                    && 5_000 <= hi),
+            1
+        );
+        assert!(
+            downscaled_stats
+                .estimate_cluster_size_survival_permille(pfam_priors, |lo, hi| lo <= 65
+                    && 65 <= hi)
+                >= 1
+        );
     }
 }

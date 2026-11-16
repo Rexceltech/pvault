@@ -96,7 +96,7 @@ impl BitmapCacheKey {
 
 #[derive(Debug, Default)]
 struct BitmapCacheSet {
-    entries: [Option<(BitmapCacheKey, Arc<RoaringBitmap>)>; 4],
+    entries: [Option<(BitmapCacheKey, u64, Arc<RoaringBitmap>)>; 4],
     hand: u8,
 }
 
@@ -111,7 +111,7 @@ impl BitmapCacheSet {
     #[inline]
     fn get(&self, key: BitmapCacheKey) -> Option<Arc<RoaringBitmap>> {
         for slot in &self.entries {
-            if let Some((k, bm)) = slot
+            if let Some((k, _, bm)) = slot
                 && *k == key
             {
                 return Some(Arc::clone(bm));
@@ -121,23 +121,36 @@ impl BitmapCacheSet {
     }
 
     #[inline]
-    fn insert(&mut self, key: BitmapCacheKey, bm: Arc<RoaringBitmap>) {
-        for slot in &mut self.entries {
-            if let Some((k, existing)) = slot
+    fn get_len(&self, key: BitmapCacheKey) -> Option<u64> {
+        for slot in &self.entries {
+            if let Some((k, len, _)) = slot
                 && *k == key
             {
+                return Some(*len);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, key: BitmapCacheKey, len: u64, bm: Arc<RoaringBitmap>) {
+        for slot in &mut self.entries {
+            if let Some((k, existing_len, existing)) = slot
+                && *k == key
+            {
+                *existing_len = len;
                 *existing = bm;
                 return;
             }
         }
         for slot in &mut self.entries {
             if slot.is_none() {
-                *slot = Some((key, bm));
+                *slot = Some((key, len, bm));
                 return;
             }
         }
         let idx = (self.hand & 3) as usize;
-        self.entries[idx] = Some((key, bm));
+        self.entries[idx] = Some((key, len, bm));
         self.hand = self.hand.wrapping_add(1) & 3;
     }
 }
@@ -174,8 +187,14 @@ impl BoundedBitmapCache {
     }
 
     #[inline]
+    pub(super) fn get_len(&self, key: BitmapCacheKey) -> Option<u64> {
+        self.sets[key.shard_index()].lock().get_len(key)
+    }
+
+    #[inline]
     pub(super) fn insert(&self, key: BitmapCacheKey, bm: Arc<RoaringBitmap>) {
-        self.sets[key.shard_index()].lock().insert(key, bm);
+        let len = bm.len();
+        self.sets[key.shard_index()].lock().insert(key, len, bm);
     }
 }
 
@@ -210,57 +229,10 @@ impl RoaringKeyRange {
     }
 }
 
-#[inline]
-#[must_use]
-fn roaring_serialized_descriptive_header(bytes: &[u8]) -> Option<&[u8]> {
-    const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
-    const SERIAL_COOKIE: u32 = 12347;
-
-    let cookie_bytes = bytes.get(0..4)?;
-    let cookie = u32::from_le_bytes([
-        cookie_bytes[0],
-        cookie_bytes[1],
-        cookie_bytes[2],
-        cookie_bytes[3],
-    ]);
-
-    let (num_containers, desc_hdr_start) = if cookie == SERIAL_COOKIE_NO_RUNCONTAINER {
-        let count_bytes = bytes.get(4..8)?;
-        let count = usize::try_from(u32::from_le_bytes([
-            count_bytes[0],
-            count_bytes[1],
-            count_bytes[2],
-            count_bytes[3],
-        ]))
-        .ok()?;
-        (count, 8usize)
-    } else if (cookie & 0xFFFF) == SERIAL_COOKIE {
-        let count = ((cookie >> 16) as usize).checked_add(1)?;
-        let run_bitset_bytes = count.checked_add(7)? / 8;
-        (count, 4usize.checked_add(run_bitset_bytes)?)
-    } else {
-        return None;
-    };
-
-    let desc_hdr_bytes = num_containers.checked_mul(4)?;
-    let desc_hdr_end = desc_hdr_start.checked_add(desc_hdr_bytes)?;
-    bytes.get(desc_hdr_start..desc_hdr_end)
-}
-
-/// Computes the exact cardinality (`u64`) of a standard serialized `RoaringBitmap` byte slice
-/// in $O(\text{containers})$ time with **zero heap allocations** by summing the 16-bit container
-/// descriptive header (`INV-ROARING-HEADER-CARDINALITY`).
-#[inline]
-#[must_use]
-pub(in crate::metadata) fn roaring_serialized_cardinality_header_only(bytes: &[u8]) -> Option<u64> {
-    let desc_hdr = roaring_serialized_descriptive_header(bytes)?;
-    let mut total_card = 0u64;
-    for chunk in desc_hdr.as_chunks::<4>().0 {
-        let card_minus_1 = u16::from_le_bytes([chunk[2], chunk[3]]);
-        total_card += u64::from(card_minus_1) + 1;
-    }
-    Some(total_card)
-}
+pub(in crate::metadata) use pvault_core::column_stats::{
+    CardinalityEstimate, estimate_roaring_cardinality_from_byte_len,
+    roaring_serialized_cardinality_header_only, roaring_serialized_descriptive_header,
+};
 
 #[inline]
 #[must_use]
@@ -611,13 +583,18 @@ pub(super) type SuperkingdomBitmapList = Arc<[(TaxId, Arc<RoaringBitmap>)]>;
 pub struct MetadataIndex {
     pub(super) data: MetadataIndexData,
     length_bitmaps: [OnceLock<RoaringBitmap>; LengthBucket::COUNT],
+    length_cardinalities: [OnceLock<u64>; LengthBucket::COUNT],
     pe_bitmaps: [OnceLock<RoaringBitmap>; ProteinExistence::COUNT],
+    pe_cardinalities: [OnceLock<u64>; ProteinExistence::COUNT],
     reviewed_bitmap: OnceLock<RoaringBitmap>,
+    reviewed_cardinality: OnceLock<u64>,
     location_bitmaps: [OnceLock<RoaringBitmap>; SubcellularLocation::COUNT],
+    location_cardinalities: [OnceLock<u64>; SubcellularLocation::COUNT],
     tax_desc_cardinality_order: OnceLock<Arc<[(u32, u32)]>>,
     top_tax_bitmaps: OnceLock<Arc<[OnceLock<RoaringBitmap>]>>,
     pub(super) superkingdom_rank_lut: OnceLock<Arc<SuperkingdomRankLut>>,
     pub(super) superkingdom_bitmaps: OnceLock<SuperkingdomBitmapList>,
+    superkingdom_cardinalities: OnceLock<Arc<[(TaxId, u64)]>>,
     hot_bitmaps: BoundedBitmapCache,
 }
 
@@ -626,13 +603,18 @@ impl Default for MetadataIndex {
         Self {
             data: MetadataIndexData::default(),
             length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            length_cardinalities: core::array::from_fn(|_| OnceLock::new()),
             pe_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            pe_cardinalities: core::array::from_fn(|_| OnceLock::new()),
             reviewed_bitmap: OnceLock::new(),
+            reviewed_cardinality: OnceLock::new(),
             location_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            location_cardinalities: core::array::from_fn(|_| OnceLock::new()),
             tax_desc_cardinality_order: OnceLock::new(),
             top_tax_bitmaps: OnceLock::new(),
             superkingdom_rank_lut: OnceLock::new(),
             superkingdom_bitmaps: OnceLock::new(),
+            superkingdom_cardinalities: OnceLock::new(),
             hot_bitmaps: BoundedBitmapCache::new(),
         }
     }
@@ -656,9 +638,17 @@ impl Clone for MetadataIndex {
         if let Some(sk) = self.superkingdom_bitmaps.get() {
             let _ = superkingdom_bitmaps.set(Arc::clone(sk));
         }
+        let superkingdom_cardinalities = OnceLock::new();
+        if let Some(sk_cards) = self.superkingdom_cardinalities.get() {
+            let _ = superkingdom_cardinalities.set(Arc::clone(sk_cards));
+        }
         let reviewed_bitmap = OnceLock::new();
         if let Some(bm) = self.reviewed_bitmap.get() {
             let _ = reviewed_bitmap.set(bm.clone());
+        }
+        let reviewed_cardinality = OnceLock::new();
+        if let Some(&c) = self.reviewed_cardinality.get() {
+            let _ = reviewed_cardinality.set(c);
         }
         Self {
             data: self.data.clone(),
@@ -669,6 +659,13 @@ impl Clone for MetadataIndex {
                 }
                 lock
             }),
+            length_cardinalities: core::array::from_fn(|i| {
+                let lock = OnceLock::new();
+                if let Some(&c) = self.length_cardinalities[i].get() {
+                    let _ = lock.set(c);
+                }
+                lock
+            }),
             pe_bitmaps: core::array::from_fn(|i| {
                 let lock = OnceLock::new();
                 if let Some(bm) = self.pe_bitmaps[i].get() {
@@ -676,7 +673,15 @@ impl Clone for MetadataIndex {
                 }
                 lock
             }),
+            pe_cardinalities: core::array::from_fn(|i| {
+                let lock = OnceLock::new();
+                if let Some(&c) = self.pe_cardinalities[i].get() {
+                    let _ = lock.set(c);
+                }
+                lock
+            }),
             reviewed_bitmap,
+            reviewed_cardinality,
             location_bitmaps: core::array::from_fn(|i| {
                 let lock = OnceLock::new();
                 if let Some(bm) = self.location_bitmaps[i].get() {
@@ -684,10 +689,18 @@ impl Clone for MetadataIndex {
                 }
                 lock
             }),
+            location_cardinalities: core::array::from_fn(|i| {
+                let lock = OnceLock::new();
+                if let Some(&c) = self.location_cardinalities[i].get() {
+                    let _ = lock.set(c);
+                }
+                lock
+            }),
             tax_desc_cardinality_order,
             top_tax_bitmaps,
             superkingdom_rank_lut,
             superkingdom_bitmaps,
+            superkingdom_cardinalities,
             hot_bitmaps: BoundedBitmapCache::new(),
         }
     }
@@ -715,13 +728,18 @@ impl MetadataIndex {
         Ok(Self {
             data,
             length_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            length_cardinalities: core::array::from_fn(|_| OnceLock::new()),
             pe_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            pe_cardinalities: core::array::from_fn(|_| OnceLock::new()),
             reviewed_bitmap: OnceLock::new(),
+            reviewed_cardinality: OnceLock::new(),
             location_bitmaps: core::array::from_fn(|_| OnceLock::new()),
+            location_cardinalities: core::array::from_fn(|_| OnceLock::new()),
             tax_desc_cardinality_order: OnceLock::new(),
             top_tax_bitmaps: OnceLock::new(),
             superkingdom_rank_lut: OnceLock::new(),
             superkingdom_bitmaps: OnceLock::new(),
+            superkingdom_cardinalities: OnceLock::new(),
             hot_bitmaps: BoundedBitmapCache::new(),
         })
     }
@@ -1021,6 +1039,7 @@ impl MetadataIndex {
         self.data.taxonomy = Some(pvtax);
         self.superkingdom_rank_lut = OnceLock::new();
         self.superkingdom_bitmaps = OnceLock::new();
+        self.superkingdom_cardinalities = OnceLock::new();
     }
 
     /// Builder-style attachment for a companion [`crate::taxonomy::TaxPvtaxView`] side-table (`RM-89`).
@@ -1030,6 +1049,7 @@ impl MetadataIndex {
         self.data.taxonomy = Some(pvtax);
         self.superkingdom_rank_lut = OnceLock::new();
         self.superkingdom_bitmaps = OnceLock::new();
+        self.superkingdom_cardinalities = OnceLock::new();
         self
     }
 
@@ -1939,6 +1959,91 @@ impl MetadataIndex {
         Ok(arc)
     }
 
+    /// Filters a candidate `RoaringBitmap` against a single [`crate::taxonomy::CladeSelector`] without
+    /// cloning multi-megabyte cached clade bitmaps or triggering a full-vault clade union when `candidates`
+    /// is already selective (`<= 65,536` sequences) and `seq_tax` + `DFS` rank ordering are available.
+    ///
+    /// # Errors
+    /// Returns an actionable error if no companion `tax.pvtax` side-table is attached to this vault.
+    pub fn try_filter_candidates_by_clade(
+        &self,
+        candidates: &RoaringBitmap,
+        selector: &crate::taxonomy::CladeSelector,
+        invert: bool,
+    ) -> anyhow::Result<Option<RoaringBitmap>> {
+        const SMALL_CANDIDATE_CLADE_PROBE_CAP: u64 = 65_536;
+
+        let Some(pvtax) = self.data.taxonomy.as_ref() else {
+            anyhow::bail!(
+                "Cannot evaluate clade filter {selector:?}: no companion tax.pvtax taxonomy side-table is loaded for this vault. Run `pvault ingest-taxonomy` to build data/tax.pvtax."
+            );
+        };
+        if candidates.is_empty() {
+            return Ok(Some(RoaringBitmap::new()));
+        }
+        let Some((clade_tax_id, euler, _)) = pvtax.resolve_clade(selector) else {
+            return Ok(Some(if invert {
+                candidates.clone()
+            } else {
+                RoaringBitmap::new()
+            }));
+        };
+        if let Some(sks) = self.superkingdom_bitmaps.get()
+            && let Some((_, sk_bm)) = sks.iter().find(|(id, _)| *id == clade_tax_id)
+        {
+            return Ok(Some(if invert {
+                candidates - sk_bm.as_ref()
+            } else {
+                candidates & sk_bm.as_ref()
+            }));
+        }
+        if let Some(cached) = self
+            .hot_bitmaps
+            .get(BitmapCacheKey::for_clade(clade_tax_id))
+        {
+            return Ok(Some(if invert {
+                candidates - cached.as_ref()
+            } else {
+                candidates & cached.as_ref()
+            }));
+        }
+        if self.has_dfs_rank_ordered_tax()
+            && self.has_seq_tax_sidecar()
+            && candidates.len() <= SMALL_CANDIDATE_CLADE_PROBE_CAP
+            && let Some(rank_range) = self.tax_dir_rank_range(euler.start.get(), euler.end.get())
+        {
+            return Ok(Some(self.filter_candidates_by_tax_rank_range(
+                candidates, rank_range, invert,
+            )));
+        }
+        Ok(None)
+    }
+
+    fn filter_candidates_by_tax_rank_range(
+        &self,
+        candidates: &RoaringBitmap,
+        rank_range: Range<usize>,
+        invert: bool,
+    ) -> RoaringBitmap {
+        if rank_range.is_empty() {
+            return if invert {
+                candidates.clone()
+            } else {
+                RoaringBitmap::new()
+            };
+        }
+        let mut run_bm = crate::metadata::builder::MonotonicRunBitmap::new();
+        for seq_raw in candidates {
+            let in_clade = self
+                .seq_tax_rank_idx(seq_raw)
+                .is_some_and(|rank_idx| rank_range.contains(&rank_idx));
+            if in_clade != invert {
+                run_bm.push_monotonic(seq_raw);
+            }
+        }
+        run_bm.into_bitmap()
+    }
+
     fn build_clade_eval_plan(
         &self,
         pvtax: &crate::taxonomy::TaxPvtaxView,
@@ -2540,6 +2645,254 @@ impl MetadataIndex {
                 .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
         })
+    }
+
+    #[inline]
+    fn attr_span_exact_cardinality(&self, span: Range<usize>) -> u64 {
+        let Some(slice) = self.data.raw_bytes.get(span) else {
+            return 0;
+        };
+        if slice.is_empty() {
+            return 0;
+        }
+        roaring_serialized_cardinality(slice).unwrap_or(0)
+    }
+
+    /// Returns the exact sequence cardinality of `reviewed = true` (`attr_spans.reviewed`, resident
+    /// in `willneed_dir_spans`) in $O(1)$ after first memoized Roaring descriptive-header read
+    /// (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-ROARING-HEADER-CARDINALITY`).
+    #[inline]
+    #[must_use]
+    pub fn reviewed_cardinality(&self) -> u64 {
+        *self.reviewed_cardinality.get_or_init(|| {
+            self.reviewed_bitmap.get().map_or_else(
+                || self.attr_span_exact_cardinality(self.data.attr_spans.reviewed.clone()),
+                RoaringBitmap::len,
+            )
+        })
+    }
+
+    /// Returns the exact sequence cardinality of [`ProteinExistence`] `pe` (`attr_spans.pe`,
+    /// resident in `willneed_dir_spans`) without decoding container payloads.
+    #[inline]
+    #[must_use]
+    pub fn pe_cardinality(&self, pe: ProteinExistence) -> u64 {
+        let idx = pe.as_usize();
+        *self.pe_cardinalities[idx].get_or_init(|| {
+            self.pe_bitmaps[idx].get().map_or_else(
+                || self.attr_span_exact_cardinality(self.data.attr_spans.pe[idx].clone()),
+                RoaringBitmap::len,
+            )
+        })
+    }
+
+    /// Returns the exact sequence cardinality of [`SubcellularLocation`] `loc` (`attr_spans.location`,
+    /// resident in `willneed_dir_spans`) without decoding container payloads.
+    #[inline]
+    #[must_use]
+    pub fn location_cardinality(&self, loc: SubcellularLocation) -> u64 {
+        let idx = loc.as_usize();
+        *self.location_cardinalities[idx].get_or_init(|| {
+            self.location_bitmaps[idx].get().map_or_else(
+                || self.attr_span_exact_cardinality(self.data.attr_spans.location[idx].clone()),
+                RoaringBitmap::len,
+            )
+        })
+    }
+
+    /// Returns the exact sequence cardinality of [`LengthBucket`] `bucket` (`attr_spans.length`,
+    /// resident in `willneed_dir_spans`) without decoding container payloads.
+    #[inline]
+    #[must_use]
+    pub fn length_bucket_cardinality(&self, bucket: LengthBucket) -> u64 {
+        let idx = bucket.as_usize();
+        *self.length_cardinalities[idx].get_or_init(|| {
+            self.length_bitmaps[idx].get().map_or_else(
+                || self.attr_span_exact_cardinality(self.data.attr_spans.length[idx].clone()),
+                RoaringBitmap::len,
+            )
+        })
+    }
+
+    #[inline]
+    fn resident_superkingdom_cardinality(&self, tax_id: TaxId) -> Option<u64> {
+        let sks = self.superkingdom_bitmaps.get()?;
+        let cards = self.superkingdom_cardinalities.get_or_init(|| {
+            sks.iter()
+                .map(|(id, bm)| (*id, bm.len()))
+                .collect::<Vec<_>>()
+                .into()
+        });
+        cards
+            .iter()
+            .find_map(|(id, len)| (*id == tax_id).then_some(*len))
+    }
+
+    /// Estimates the sequence cardinality for `tax_id` in $O(\log K)$ time using already-resident
+    /// caches (`BoundedBitmapCache`, `superkingdom_bitmaps.get()`) or `tax_dir` `byte_len` without
+    /// faulting `MADV_RANDOM` `bitmap_arena_span` pages (`INV-TIER0-DIR-CARDINALITY-O1`).
+    #[must_use]
+    pub fn tax_cardinality_estimate(&self, tax_id: TaxId) -> CardinalityEstimate {
+        if let Some(cached_len) = self.hot_bitmaps.get_len(BitmapCacheKey::for_tax(tax_id)) {
+            return CardinalityEstimate::exact(cached_len);
+        }
+        if let Some(sk_len) = self.resident_superkingdom_cardinality(tax_id) {
+            return CardinalityEstimate::exact(sk_len);
+        }
+        let Some((entry, _)) = self.find_tax_dir_entry(tax_id) else {
+            return CardinalityEstimate::exact(0);
+        };
+        if entry.byte_len == 0 {
+            return CardinalityEstimate::exact(0);
+        }
+        CardinalityEstimate::heuristic(estimate_roaring_cardinality_from_byte_len(
+            u64::from(entry.byte_len),
+            u64::from(self.num_seqs()),
+        ))
+    }
+
+    /// Estimates the sequence cardinality for `family_id` under `FamilyMappingMode::GeneralDisjointBitmaps`
+    /// using `BoundedBitmapCache` or `family_dir` `byte_len` without faulting `MADV_RANDOM` pages.
+    #[must_use]
+    pub fn family_bitmap_cardinality_estimate(&self, family_id: FamilyId) -> CardinalityEstimate {
+        if let Some(cached_len) = self
+            .hot_bitmaps
+            .get_len(BitmapCacheKey::for_family(family_id))
+        {
+            return CardinalityEstimate::exact(cached_len);
+        }
+        let Some((entry, _)) =
+            self.binary_search_bitmap_dir_with_rank(&self.data.family.family_dir, family_id.get())
+        else {
+            return CardinalityEstimate::exact(0);
+        };
+        if entry.byte_len == 0 {
+            return CardinalityEstimate::exact(0);
+        }
+        CardinalityEstimate::heuristic(estimate_roaring_cardinality_from_byte_len(
+            u64::from(entry.byte_len),
+            u64::from(self.num_seqs()),
+        ))
+    }
+
+    fn csr_dict_cardinality_estimate(
+        &self,
+        arena: &CsrBitmapArenaSpans,
+        canonical_key: &[u8],
+    ) -> CardinalityEstimate {
+        let raw_all = &self.data.raw_bytes[..];
+        let count = arena.names.len();
+        let (mut left, mut right) = (0usize, count);
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let Some(cand) = arena.names.get(raw_all, mid) else {
+                return CardinalityEstimate::exact(0);
+            };
+            match cand.as_bytes().cmp(canonical_key) {
+                std::cmp::Ordering::Less => left = mid + 1,
+                std::cmp::Ordering::Greater => right = mid,
+                std::cmp::Ordering::Equal => {
+                    let Some(start) = arena.bitmap_offsets.get_pod(raw_all, mid) else {
+                        return CardinalityEstimate::exact(0);
+                    };
+                    let Some(end) = arena.bitmap_offsets.get_pod(raw_all, mid + 1) else {
+                        return CardinalityEstimate::exact(0);
+                    };
+                    if end <= start {
+                        return CardinalityEstimate::exact(0);
+                    }
+                    return CardinalityEstimate::heuristic(
+                        estimate_roaring_cardinality_from_byte_len(
+                            end - start,
+                            u64::from(self.num_seqs()),
+                        ),
+                    );
+                }
+            }
+        }
+        CardinalityEstimate::exact(0)
+    }
+
+    /// Estimates the sequence cardinality for an exact EC number (e.g. `"2.4.1.15"`) in $O(\log E)$
+    /// directory-only time without faulting `ec.bitmap_arena_span` (`INV-TIER0-DIR-CARDINALITY-O1`).
+    #[must_use]
+    pub fn ec_cardinality_estimate(&self, ec_str: &str) -> CardinalityEstimate {
+        let Some(query) = EcNumber::from_ascii_token(ec_str.trim()) else {
+            return CardinalityEstimate::exact(0);
+        };
+        self.csr_dict_cardinality_estimate(&self.data.ec, query.as_str().as_bytes())
+    }
+
+    /// Estimates the sequence cardinality for an exact gene symbol (case-insensitive) in $O(\log G)$
+    /// directory-only time without faulting `gene.bitmap_arena_span` (`INV-TIER0-DIR-CARDINALITY-O1`).
+    #[must_use]
+    pub fn gene_cardinality_estimate(&self, symbol: &str) -> CardinalityEstimate {
+        let Some(query) = GeneSymbol::from_ascii_token(symbol.trim()) else {
+            return CardinalityEstimate::exact(0);
+        };
+        self.csr_dict_cardinality_estimate(&self.data.gene, query.as_str().as_bytes())
+    }
+
+    /// Estimates the sequence cardinality for a taxonomic clade selector in $O(\log T)$ bounded
+    /// directory time (`<= 32` stratified `tax_dir` samples) without triggering `superkingdom_bitmaps`
+    /// lazy scans or `MADV_RANDOM` arena faults (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-EXPLAIN-ZERO-SCAN`).
+    ///
+    /// Returns `None` when no `tax.pvtax` companion is attached or `tax_dir` is not DFS-rank ordered.
+    #[must_use]
+    pub fn clade_cardinality_estimate(
+        &self,
+        selector: &crate::taxonomy::CladeSelector,
+    ) -> Option<CardinalityEstimate> {
+        const MAX_STRATIFIED_CLADE_SAMPLES: usize = 32;
+
+        let pvtax = self.data.taxonomy.as_ref()?;
+        let Some((clade_tax_id, euler, _)) = pvtax.resolve_clade(selector) else {
+            return Some(CardinalityEstimate::exact(0));
+        };
+        if let Some(sk_len) = self.resident_superkingdom_cardinality(clade_tax_id) {
+            return Some(CardinalityEstimate::exact(sk_len));
+        }
+        if let Some(cached_len) = self
+            .hot_bitmaps
+            .get_len(BitmapCacheKey::for_clade(clade_tax_id))
+        {
+            return Some(CardinalityEstimate::exact(cached_len));
+        }
+        let rank_range = self.tax_dir_rank_range(euler.start.get(), euler.end.get())?;
+        let match_count = rank_range.len();
+        if match_count == 0 {
+            return Some(CardinalityEstimate::exact(0));
+        }
+        let num_seqs = u64::from(self.num_seqs());
+        if num_seqs == 0 {
+            return Some(CardinalityEstimate::exact(0));
+        }
+        let samples = match_count.min(MAX_STRATIFIED_CLADE_SAMPLES);
+        let mut sampled_seqs = 0u64;
+        for i in 0..samples {
+            let rank_idx = if samples == match_count {
+                rank_range.start + i
+            } else {
+                rank_range.start + (i * (match_count - 1)) / (samples - 1)
+            };
+            if let Some(entry) = self.tax_dir_entry(rank_idx)
+                && entry.byte_len > 0
+            {
+                sampled_seqs = sampled_seqs.saturating_add(
+                    estimate_roaring_cardinality_from_byte_len(u64::from(entry.byte_len), num_seqs),
+                );
+            }
+        }
+        if sampled_seqs == 0 && samples == match_count {
+            return Some(CardinalityEstimate::exact(0));
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "extrapolated count is clamped to num_seqs <= u32::MAX <= u64::MAX"
+        )]
+        let extrapolated = ((u128::from(sampled_seqs) * (match_count as u128)) / (samples as u128))
+            .min(u128::from(num_seqs)) as u64;
+        Some(CardinalityEstimate::heuristic(extrapolated.max(1)))
     }
 
     /// Returns the total number of distinct indexed EC numbers in `ec_names`.

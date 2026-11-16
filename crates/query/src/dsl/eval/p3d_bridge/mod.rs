@@ -3,6 +3,8 @@
 mod bitset;
 mod join_eval;
 
+pub(in crate::dsl) use bitset::P3dPredicateSplit;
+
 use std::borrow::Cow;
 
 use bytes::Bytes;

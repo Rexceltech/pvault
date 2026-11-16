@@ -202,14 +202,67 @@ impl<S: VaultStorage> McpServer<S> {
         }
     }
 
+    fn explain_page_for_mcp_params(
+        params: &FilterMetadataParams,
+        has_export: bool,
+        sort_chain: FilterSortChain,
+    ) -> FilterPageRequest {
+        if has_export {
+            let max_exp = u16::try_from(MAX_MCP_EXPORT_ROWS).unwrap_or(5_000);
+            let exp_limit = params.limit.map_or(max_exp, |l| l.min(max_exp));
+            return FilterPageRequest::new(params.offset, exp_limit, sort_chain.primary())
+                .with_sort_chain(sort_chain);
+        }
+        match params.limit {
+            Some(0) => FilterPageRequest::new(params.offset, 0, sort_chain.primary())
+                .with_sort_chain(sort_chain),
+            limit_opt => {
+                let page_limit = limit_opt.map_or(8, |l| l.min(16));
+                FilterPageRequest::new_interactive(params.offset, Some(page_limit))
+                    .with_sort_chain(sort_chain)
+            }
+        }
+    }
+
+    fn explain_filter_metadata_federated(
+        target_label: &str,
+        targets: &[(String, VaultService<S>)],
+        expr: FilterExpr,
+        params: &FilterMetadataParams,
+        has_export: bool,
+        sort_chain: FilterSortChain,
+    ) -> anyhow::Result<Value> {
+        let explain_spec = MetadataFilterSpec::new(expr).with_page(
+            Self::explain_page_for_mcp_params(params, has_export, sort_chain),
+        );
+        let plan = federated_explain_filter_metadata(
+            targets,
+            Some(target_label),
+            &explain_spec,
+            params.where_clause.as_deref(),
+        )?;
+        Ok(compact_explain_plan_to_budget(&plan, 3_600))
+    }
+
     fn filter_metadata_federated(
         target_label: &str,
         targets: &[(String, VaultService<S>)],
         params: &FilterMetadataParams,
+        has_export: bool,
         sort_chain: FilterSortChain,
     ) -> anyhow::Result<Value> {
         let sort_order = sort_chain.primary();
         let expr = FilterExpr::parse_opt(params.where_clause.as_deref())?;
+        if params.explain {
+            return Self::explain_filter_metadata_federated(
+                target_label,
+                targets,
+                expr,
+                params,
+                has_export,
+                sort_chain,
+            );
+        }
         if let Some((motif_raw, rest_expr)) = extract_standalone_prosite_query(&expr) {
             let top_limit = NonZeroU32::new(u32::from(params.limit.unwrap_or(10).clamp(1, 32)))
                 .unwrap_or(NonZeroU32::MIN);
@@ -254,15 +307,6 @@ impl<S: VaultStorage> McpServer<S> {
             .with_histograms(histogram_policy)
             .with_projection(mask.to_record_projection_chain(sort_chain));
         let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
-        if params.explain {
-            let plan = federated_explain_filter_metadata(
-                targets,
-                Some(target_label),
-                &spec,
-                params.where_clause.as_deref(),
-            )?;
-            return Ok(compact_explain_plan_to_budget(&plan, 3_600));
-        }
         let summary = federated_filter_metadata_with_summary(targets, &spec)?;
 
         let mut motif_patterns = Vec::new();
@@ -424,6 +468,7 @@ impl<S: VaultStorage> McpServer<S> {
                 &resolved.target_label,
                 &resolved.targets,
                 &params,
+                export_spec.is_some(),
                 sort_chain,
             );
         }
@@ -440,8 +485,11 @@ impl<S: VaultStorage> McpServer<S> {
             concrete_vault_opt,
         )?;
         if params.explain {
-            let page = FilterPageRequest::default().with_sort_chain(sort_chain);
-            let explain_spec = spec.with_page(page);
+            let explain_spec = spec.with_page(Self::explain_page_for_mcp_params(
+                &params,
+                export_spec.is_some(),
+                sort_chain,
+            ));
             let plan = svc.explain_filter_metadata(
                 &explain_spec,
                 concrete_vault_opt,

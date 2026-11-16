@@ -6,12 +6,19 @@ use std::sync::Arc;
 
 use proptest::prelude::*;
 use pvault_core::biophysics::{BiophysicsMetric, member_mw_deca_da};
-use pvault_core::types::{BiophysicsColumnId, ClusterId, Percentage, RawSeqBiophys, SeqId, TaxId};
+use pvault_core::types::{
+    BiophysicsColumnId, ClusterId, Percentage, RawSeqBiophys, SeqId, TaxId, TopologyMode,
+    unpack_topology_cc, unpack_topology_tm,
+};
+use pvault_ingest::stockholm::parse_stockholm_stream;
 use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::reader::VaultReader;
+use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::proptest_strategies::{
     arb_biased_finite_f32, arb_biased_u16, build_multi_cluster_dsl_test_vault,
 };
 use roaring::RoaringBitmap;
+use std::io::Cursor;
 use tempfile::TempDir;
 
 use super::ast::{
@@ -19,7 +26,10 @@ use super::ast::{
     FilterRecordProjection, FilterSortOrder, FilteredSeqRecordDto, NumericPredicate,
     PredicatePolarity,
 };
-use crate::service::{MetadataFilterSpec, VaultService};
+use crate::service::{
+    MetadataFilterSpec, VaultService, federated_export_filtered_fasta,
+    federated_filter_metadata_with_summary, federated_materialize_filtered_seq_page,
+};
 
 /// Ground-truth row record extracted once from the test vault for brute-force oracle checks.
 #[derive(Clone, Debug)]
@@ -35,6 +45,10 @@ struct OracleRow {
     ai_q: u8,
     entropy_q: u8,
     cys_q: u8,
+    longest_idr_q: u8,
+    exact_longest_idr: u16,
+    tm_q: u8,
+    cc_q: u8,
     mw_deca_da: u16,
 }
 
@@ -44,64 +58,79 @@ struct OracleFixture {
     rows: Vec<OracleRow>,
 }
 
+fn extract_oracle_rows(reader: &Arc<VaultReader<LocalMmapStorage>>) -> Vec<OracleRow> {
+    let num_seqs = reader.metadata().num_seqs();
+    let service = VaultService::new(Arc::clone(reader));
+    let limit = u16::try_from(num_seqs).expect("fixture num_seqs fits in u16");
+    let all_report = service
+        .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
+            FilterPageRequest {
+                offset: 0,
+                limit,
+                projection: FilterRecordProjection {
+                    biophysics: FilterBiophysicsMode::ExactResidueDecode,
+                    ..FilterRecordProjection::FULL
+                },
+                ..FilterPageRequest::default()
+            },
+        ))
+        .expect("extract exact ground-truth rows");
+    let view = reader.index_view();
+    let soa = view.soa_biophys().expect("fixture has SoaBiophysView");
+    let rows = all_report
+        .summary
+        .records
+        .into_iter()
+        .map(|dto| {
+            let cid = ClusterId::new(dto.cluster_id).expect("valid cluster_id");
+            let meta = reader.cluster_meta(cid).expect("cluster meta in bounds");
+            let idx = usize::try_from(dto.seq_id).unwrap_or(0);
+            let c_idx = usize::try_from(dto.cluster_id).unwrap_or(0);
+            let mean_mass_q = soa
+                .cluster_mean_res_mass_q()
+                .get(c_idx)
+                .copied()
+                .unwrap_or(0);
+            let topo_byte = soa.column(BiophysicsColumnId::Topology)[idx];
+            let decoded = reader
+                .decode_sequence(SeqId::new(dto.seq_id).expect("valid seq_id"))
+                .expect("decode sequence for exact_longest_idr");
+            let exact_longest_idr = pvault_core::biophysics::longest_idr_seg20(&decoded);
+            OracleRow {
+                raw_biophys: soa.raw_seq_biophys(idx),
+                mean_mass_q,
+                gravy_q: soa.column(BiophysicsColumnId::Gravy)[idx],
+                pi_q: soa.column(BiophysicsColumnId::IsoelectricPoint)[idx],
+                charge_q: soa.column(BiophysicsColumnId::NetChargePh74)[idx],
+                ai_q: soa.column(BiophysicsColumnId::AliphaticIndex)[idx],
+                entropy_q: soa.column(BiophysicsColumnId::ShannonEntropyBits)[idx],
+                cys_q: soa.column(BiophysicsColumnId::CysCount)[idx],
+                longest_idr_q: soa.column(BiophysicsColumnId::LongestIdr)[idx],
+                exact_longest_idr,
+                tm_q: unpack_topology_tm(topo_byte),
+                cc_q: unpack_topology_cc(topo_byte),
+                mw_deca_da: member_mw_deca_da(dto.seq_len, mean_mass_q),
+                dto,
+                cluster_first_seq_id: meta.first_seq_id,
+                cluster_member_count: meta.member_count,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.len(),
+        usize::try_from(num_seqs).unwrap_or(0),
+        "oracle extracted every sequence in fixture"
+    );
+    rows
+}
+
 impl OracleFixture {
     fn build() -> Self {
         let tmp = TempDir::new().expect("create tempdir for DSL proptest oracle");
         let reader = build_multi_cluster_dsl_test_vault(tmp.path(), "dsl_oracle")
             .expect("build multi-cluster DSL test vault");
-        let num_seqs = reader.metadata().num_seqs();
-        let service = VaultService::new(Arc::clone(&reader));
-        let limit = u16::try_from(num_seqs).expect("fixture num_seqs fits in u16");
-        let all_report = service
-            .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
-                FilterPageRequest {
-                    offset: 0,
-                    limit,
-                    projection: FilterRecordProjection {
-                        biophysics: FilterBiophysicsMode::ExactResidueDecode,
-                        ..FilterRecordProjection::FULL
-                    },
-                    ..FilterPageRequest::default()
-                },
-            ))
-            .expect("extract exact ground-truth rows");
-        let view = reader.index_view();
-        let soa = view.soa_biophys().expect("fixture has SoaBiophysView");
-        let rows = all_report
-            .summary
-            .records
-            .into_iter()
-            .map(|dto| {
-                let cid = ClusterId::new(dto.cluster_id).expect("valid cluster_id");
-                let meta = reader.cluster_meta(cid).expect("cluster meta in bounds");
-                let idx = usize::try_from(dto.seq_id).unwrap_or(0);
-                let c_idx = usize::try_from(dto.cluster_id).unwrap_or(0);
-                let mean_mass_q = soa
-                    .cluster_mean_res_mass_q()
-                    .get(c_idx)
-                    .copied()
-                    .unwrap_or(0);
-                OracleRow {
-                    raw_biophys: soa.raw_seq_biophys(idx),
-                    mean_mass_q,
-                    gravy_q: soa.column(BiophysicsColumnId::Gravy)[idx],
-                    pi_q: soa.column(BiophysicsColumnId::IsoelectricPoint)[idx],
-                    charge_q: soa.column(BiophysicsColumnId::NetChargePh74)[idx],
-                    ai_q: soa.column(BiophysicsColumnId::AliphaticIndex)[idx],
-                    entropy_q: soa.column(BiophysicsColumnId::ShannonEntropyBits)[idx],
-                    cys_q: soa.column(BiophysicsColumnId::CysCount)[idx],
-                    mw_deca_da: member_mw_deca_da(dto.seq_len, mean_mass_q),
-                    dto,
-                    cluster_first_seq_id: meta.first_seq_id,
-                    cluster_member_count: meta.member_count,
-                }
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            rows.len(),
-            usize::try_from(num_seqs).unwrap_or(0),
-            "oracle extracted every sequence in fixture"
-        );
+        let rows = extract_oracle_rows(&reader);
+        let service = VaultService::new(reader);
         Self {
             _tmp: tmp,
             service,
@@ -126,6 +155,9 @@ fn eval_field_predicate_row(pred: &FieldPredicate, row: &OracleRow) -> bool {
         FieldPredicate::PctId(p) => p.matches_ord(Percentage::clamped(d.pct_id_to_centroid)),
         FieldPredicate::Cov(p) => p.matches_ord(Percentage::clamped(d.cov_to_centroid)),
         FieldPredicate::IsCentroid(want) => d.is_centroid == *want,
+        FieldPredicate::LongestIdr(p) => p.matches_ord(row.exact_longest_idr),
+        FieldPredicate::TmHelices(p) => p.matches_ord(d.biophysics.tm_helices),
+        FieldPredicate::CoiledCoils(p) => p.matches_ord(d.biophysics.coiled_coils),
         FieldPredicate::Biophysics1d { metric, pred } => pred
             .compile_biophys_predicate(*metric)
             .evaluate_member(&row.raw_biophys, d.seq_len, row.mean_mass_q),
@@ -225,6 +257,12 @@ fn cmp_rows_quantized(a: &OracleRow, b: &OracleRow, sort: FilterSortOrder) -> Or
         FilterSortOrder::SeqEntropyDesc => b.entropy_q.cmp(&a.entropy_q),
         FilterSortOrder::CysCountAsc => a.cys_q.cmp(&b.cys_q),
         FilterSortOrder::CysCountDesc => b.cys_q.cmp(&a.cys_q),
+        FilterSortOrder::LongestIdrAsc => a.longest_idr_q.cmp(&b.longest_idr_q),
+        FilterSortOrder::LongestIdrDesc => b.longest_idr_q.cmp(&a.longest_idr_q),
+        FilterSortOrder::TmHelicesAsc => a.tm_q.cmp(&b.tm_q),
+        FilterSortOrder::TmHelicesDesc => b.tm_q.cmp(&a.tm_q),
+        FilterSortOrder::CoiledCoilsAsc => a.cc_q.cmp(&b.cc_q),
+        FilterSortOrder::CoiledCoilsDesc => b.cc_q.cmp(&a.cc_q),
         FilterSortOrder::MwAsc => a.mw_deca_da.cmp(&b.mw_deca_da),
         FilterSortOrder::MwDesc => b.mw_deca_da.cmp(&a.mw_deca_da),
         other => unreachable!("unsupported sort order in Wave 1 oracle: {other:?}"),
@@ -259,6 +297,12 @@ fn cmp_rows_exact(a: &OracleRow, b: &OracleRow, sort: FilterSortOrder) -> Orderi
         FilterSortOrder::SeqEntropyDesc => bb.seq_entropy.total_cmp(&ab.seq_entropy),
         FilterSortOrder::CysCountAsc => ab.cys_count.cmp(&bb.cys_count),
         FilterSortOrder::CysCountDesc => bb.cys_count.cmp(&ab.cys_count),
+        FilterSortOrder::LongestIdrAsc => ab.longest_idr.cmp(&bb.longest_idr),
+        FilterSortOrder::LongestIdrDesc => bb.longest_idr.cmp(&ab.longest_idr),
+        FilterSortOrder::TmHelicesAsc => ab.tm_helices.cmp(&bb.tm_helices),
+        FilterSortOrder::TmHelicesDesc => bb.tm_helices.cmp(&ab.tm_helices),
+        FilterSortOrder::CoiledCoilsAsc => ab.coiled_coils.cmp(&bb.coiled_coils),
+        FilterSortOrder::CoiledCoilsDesc => bb.coiled_coils.cmp(&ab.coiled_coils),
         FilterSortOrder::MwAsc => ab.mw_da.total_cmp(&bb.mw_da),
         FilterSortOrder::MwDesc => bb.mw_da.total_cmp(&ab.mw_da),
         other => unreachable!("unsupported sort order in Wave 1 oracle: {other:?}"),
@@ -475,9 +519,42 @@ fn arb_sort_order() -> impl Strategy<Value = FilterSortOrder> {
         FilterSortOrder::SeqEntropyDesc,
         FilterSortOrder::CysCountAsc,
         FilterSortOrder::CysCountDesc,
+        FilterSortOrder::LongestIdrAsc,
+        FilterSortOrder::LongestIdrDesc,
+        FilterSortOrder::TmHelicesAsc,
+        FilterSortOrder::TmHelicesDesc,
+        FilterSortOrder::CoiledCoilsAsc,
+        FilterSortOrder::CoiledCoilsDesc,
         FilterSortOrder::MwAsc,
         FilterSortOrder::MwDesc,
     ])
+}
+
+fn arb_federated_filter_expr() -> impl Strategy<Value = FilterExpr> {
+    let pred = prop_oneof![
+        3 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
+        2 => (arb_comp_op(), 1u32..=6u32)
+            .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::Compare { op, val })),
+        3 => arb_u16_pred(15, 420).prop_map(FieldPredicate::SeqLen),
+        1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
+        1 => (arb_comp_op(), 0u8..=20u8)
+            .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::Compare { op, val })),
+        1 => (arb_comp_op(), 0u16..=340u16)
+            .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::Compare { op, val })),
+        4 => arb_biophys_pred(),
+    ];
+    let leaf = prop_oneof![
+        1 => Just(FilterExpr::All),
+        1 => Just(FilterExpr::Empty),
+        8 => pred.prop_map(FilterExpr::Pred),
+    ];
+    leaf.prop_recursive(3, 20, 4, |inner| {
+        prop_oneof![
+            1 => inner.clone().prop_map(|e| FilterExpr::Not(Box::new(e))),
+            3 => proptest::collection::vec(inner.clone(), 1..=4).prop_map(FilterExpr::And),
+            4 => proptest::collection::vec(inner, 2..=5).prop_map(FilterExpr::Or),
+        ]
+    })
 }
 
 fn arb_page_request() -> impl Strategy<Value = FilterPageRequest> {
@@ -528,14 +605,250 @@ proptest! {
             .collect::<Vec<_>>();
         let expected_page = sort_and_page_oracle(&expected_bm, &fixture.rows, page);
         prop_assert_eq!(
-            actual_page,
-            expected_page,
+            &actual_page,
+            &expected_page,
             "sorted page mismatch for expr={:?}, page={:?}",
+            expr,
+            page
+        );
+
+        let pushed_page_records = fixture
+            .service
+            .materialize_filtered_seq_page_for_expr(&expr, page)
+            .expect("materialize_filtered_seq_page_for_expr succeeds");
+        let pushed_page_ids = pushed_page_records
+            .iter()
+            .map(|r| r.seq_id)
+            .collect::<Vec<_>>();
+        prop_assert_eq!(
+            &pushed_page_ids,
+            &expected_page,
+            "materialize_filtered_seq_page_for_expr mismatch for expr={:?}, page={:?}",
+            expr,
+            page
+        );
+
+        let refined_raw_ids = fixture
+            .service
+            .select_refined_sorted_page_raw_ids_for_expr(&expr, None, page)
+            .expect("select_refined_sorted_page_raw_ids_for_expr succeeds");
+        prop_assert_eq!(
+            refined_raw_ids,
+            expected_page,
+            "select_refined_sorted_page_raw_ids_for_expr mismatch for expr={:?}, page={:?}",
+            expr,
+            page
+        );
+    }
+
+    #[test]
+    fn proptest_oracle_federated_and_sentinel_overflow_parity(
+        expr in arb_federated_filter_expr(),
+        page in arb_page_request(),
+    ) {
+        let fx = &*FEDERATED_OVERFLOW_FIXTURE;
+        let spec = MetadataFilterSpec::new(expr.clone()).with_page(page);
+
+        // 1. Single-vault sentinel-overflow oracle parity on `vault_z` (contains IDR >= 255, TM >= 15, CC >= 7)
+        let expected_z_bm = eval_expr_row_oracle(&expr, &fx.rows_z);
+        let expected_z_page = sort_and_page_oracle(&expected_z_bm, &fx.rows_z, page);
+        let actual_z_mat = fx
+            .svc_z
+            .materialize_filtered_seq_page_for_expr(&expr, page)
+            .expect("single-vault overflow materialize_filtered_seq_page_for_expr");
+        let actual_z_mat_ids: Vec<u32> = actual_z_mat.iter().map(|r| r.seq_id).collect();
+        prop_assert_eq!(
+            &actual_z_mat_ids,
+            &expected_z_page,
+            "overflow single-vault materialize mismatch for expr={:?}, page={:?}",
+            expr,
+            page
+        );
+        let actual_z_raw = fx
+            .svc_z
+            .select_refined_sorted_page_raw_ids_for_expr(&expr, None, page)
+            .expect("single-vault overflow select_refined_sorted_page_raw_ids_for_expr");
+        prop_assert_eq!(
+            actual_z_raw,
+            expected_z_page,
+            "overflow single-vault refined raw_ids mismatch for expr={:?}, page={:?}",
+            expr,
+            page
+        );
+
+        // 2. Multi-vault federated parity across non-lexicographic roster `[("vault_z", svc_z), ("vault_a", svc_a)]`
+        let roster = [
+            ("vault_z", fx.svc_z.clone()),
+            ("vault_a", fx.svc_a.clone()),
+        ];
+        let summary_baseline = federated_filter_metadata_with_summary(&roster, &spec)
+            .expect("federated_filter_metadata_with_summary");
+        let pushed_records = federated_materialize_filtered_seq_page(&roster, &spec, page)
+            .expect("federated_materialize_filtered_seq_page");
+        let fasta_bytes = federated_export_filtered_fasta(&roster, &spec, page)
+            .expect("federated_export_filtered_fasta");
+
+        let expected_fed_pairs: Vec<(Option<&str>, u32)> = summary_baseline
+            .records
+            .iter()
+            .map(|r| (r.vault.as_deref(), r.seq_id))
+            .collect();
+        let actual_fed_pairs: Vec<(Option<&str>, u32)> = pushed_records
+            .iter()
+            .map(|r| (r.vault.as_deref(), r.seq_id))
+            .collect();
+        prop_assert_eq!(
+            actual_fed_pairs,
+            expected_fed_pairs,
+            "federated materialize vs summary mismatch for expr={:?}, page={:?}",
+            expr,
+            page
+        );
+
+        let expected_accs: Vec<&str> = summary_baseline
+            .records
+            .iter()
+            .map(|r| r.accession.as_str())
+            .collect();
+        let fasta_str = std::str::from_utf8(&fasta_bytes).expect("valid utf8 fasta");
+        let actual_fasta_accs: Vec<&str> = fasta_str
+            .lines()
+            .filter_map(|line| line.strip_prefix('>'))
+            .map(|hdr| hdr.split_whitespace().next().unwrap_or(""))
+            .collect();
+        prop_assert_eq!(
+            actual_fasta_accs,
+            expected_accs,
+            "federated FASTA export vs summary mismatch for expr={:?}, page={:?}",
             expr,
             page
         );
     }
 }
+
+struct FederatedOverflowFixture {
+    _tmp: TempDir,
+    svc_z: VaultService<LocalMmapStorage>,
+    svc_a: VaultService<LocalMmapStorage>,
+    rows_z: Vec<OracleRow>,
+}
+
+impl FederatedOverflowFixture {
+    fn build_stockholm_corpora() -> (String, String) {
+        use std::fmt::Write as _;
+
+        // IDR overflow (> 255): Seq 0 has 312 disordered residues, Seq 1 has 272 disordered residues.
+        // Both saturate `longest_idr_q = 255` in Section 6; TM helices (>= 15) and coiled-coils (>= 7) saturate nibbles.
+        let idr_310 = "GSPDEQSN".repeat(39);
+        let idr_270 = format!(
+            "{}WWWWFFFFYYYYIIIIVVVVLLLLMMMMWWWWFFFFYYYY",
+            "GSPDEQSN".repeat(34)
+        );
+        let tm_unit = "LLLLIIIIVVVVLLLLIIIIKKKKD";
+        let tm_17 = tm_unit.repeat(17);
+        let tm_16 = format!("{}GGGGSSSSGGGGSSSSGGGGSSSSG", tm_unit.repeat(16));
+        let cc_unit = "LEEKLEKLEEKLEKLEEKLEKLEEKLEKPPPPGGGG";
+        let cc_8 = cc_unit.repeat(9);
+        let cc_7 = format!("{}PPPPGGGGPPPPGGGGPPPPGGGGPPPPGGGGPPPP", cc_unit.repeat(8));
+
+        let mut sto_z = String::new();
+        for (id, ac, hdrs, seqs) in [
+            (
+                "OverflowIdr",
+                "PF95001.1",
+                "#=GS VZ_IDR_312 DE IDR 312 TaxID=9606\n#=GS VZ_IDR_272 DE IDR 272 TaxID=10090",
+                format!("VZ_IDR_312 {idr_310}\nVZ_IDR_272 {idr_270}"),
+            ),
+            (
+                "OverflowTm",
+                "PF95002.1",
+                "#=GS VZ_TM_17 DE TM 17 TaxID=9606\n#=GS VZ_TM_16 DE TM 16 TaxID=7955",
+                format!("VZ_TM_17 {tm_17}\nVZ_TM_16 {tm_16}"),
+            ),
+            (
+                "OverflowCc",
+                "PF95003.1",
+                "#=GS VZ_CC_8 DE CC 8 TaxID=562\n#=GS VZ_CC_7 DE CC 7 TaxID=3702",
+                format!("VZ_CC_8 {cc_8}\nVZ_CC_7 {cc_7}"),
+            ),
+            (
+                "TieBucketZ",
+                "PF95004.1",
+                "#=GS VZ_TIE_1 DE Tie 1 TaxID=9606",
+                "VZ_TIE_1 AAAAAAAAAAAGGGGGGGGGGGT".to_owned(),
+            ),
+            (
+                "TieBucketZ2",
+                "PF95005.1",
+                "#=GS VZ_TIE_2 DE Tie 2 TaxID=10090",
+                "VZ_TIE_2 AAAAAAAAAAGGGGGGGGGY".to_owned(),
+            ),
+        ] {
+            let _ = writeln!(
+                sto_z,
+                "# STOCKHOLM 1.0\n#=GF ID {id}\n#=GF AC {ac}\n{hdrs}\n{seqs}\n//"
+            );
+        }
+
+        let idr_290 = "GSPDEQSN".repeat(37);
+        let sto_a = format!(
+            concat!(
+                "# STOCKHOLM 1.0\n#=GF ID TieBucketA\n#=GF AC PF96001.1\n",
+                "#=GS VA_TIE_1 DE Tie A1 TaxID=9606\nVA_TIE_1 AAAAAAAAAAAGGGGGGGGGGY\n//\n",
+                "# STOCKHOLM 1.0\n#=GF ID OverflowIdrA\n#=GF AC PF96002.1\n",
+                "#=GS VA_IDR_296 DE IDR 296 TaxID=562\nVA_IDR_296 {idr_290}\n//\n",
+                "# STOCKHOLM 1.0\n#=GF ID HydroShortA\n#=GF AC PF96003.1\n",
+                "#=GS VA_HYDRO_1 DE Hydro TaxID=9606\n#=GS VA_ACID_2 DE Acid TaxID=3702\n",
+                "VA_HYDRO_1 IVLFMVWAILVAAAAIVLFM\nVA_ACID_2 DEDEDEDEAAAAEDEDEDED\n//\n"
+            ),
+            idr_290 = idr_290
+        );
+        (sto_z, sto_a)
+    }
+
+    fn build() -> Self {
+        let tmp = TempDir::new().expect("tempdir for federated overflow fixture");
+        let (sto_z, sto_a) = Self::build_stockholm_corpora();
+
+        let path_z = tmp.path().join("vault_z.pvault");
+        let mut wz = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto_z.as_bytes()), |c| wz.add_cluster(c))
+            .expect("ingest sto_z");
+        wz.finish(&path_z).expect("finish vault_z");
+
+        let path_a = tmp.path().join("vault_a.pvault");
+        let mut wa = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto_a.as_bytes()), |c| wa.add_cluster(c))
+            .expect("ingest sto_a");
+        wa.finish(&path_a).expect("finish vault_a");
+
+        let rz = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&path_z).expect("mmap z")).expect("open z"),
+        );
+        let ra = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&path_a).expect("mmap a")).expect("open a"),
+        );
+        let rows_z = extract_oracle_rows(&rz);
+        assert!(
+            rows_z.iter().filter(|r| r.longest_idr_q == 255).count() >= 2,
+            "expected >= 2 sequences saturating longest_idr_q == 255"
+        );
+        assert!(
+            rows_z.iter().filter(|r| r.tm_q == 15).count() >= 2,
+            "expected >= 2 sequences saturating tm_q == 15"
+        );
+
+        Self {
+            _tmp: tmp,
+            svc_z: VaultService::new(rz),
+            svc_a: VaultService::new(ra),
+            rows_z,
+        }
+    }
+}
+
+static FEDERATED_OVERFLOW_FIXTURE: std::sync::LazyLock<FederatedOverflowFixture> =
+    std::sync::LazyLock::new(FederatedOverflowFixture::build);
 
 #[test]
 fn proptest_oracle_repro_finding4_mw_negated_between() {

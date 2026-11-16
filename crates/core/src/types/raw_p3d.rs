@@ -1636,6 +1636,55 @@ impl<'a> CofactorSubArenaView<'a> {
         }
         Some(view)
     }
+
+    /// Returns `true` iff a `PV3DCOF1` cofactor contact sub-arena is present in Section 4.
+    #[inline]
+    #[must_use]
+    pub const fn is_present(&self) -> bool {
+        self.present
+    }
+
+    /// Returns the exact count of chains in `.p3d` with at least one bound cofactor (`<= 4.5 Å`).
+    #[inline]
+    #[must_use]
+    pub const fn num_contact_chains(&self) -> u64 {
+        self.contact_chain_ids.len() as u64
+    }
+
+    /// Looks up the serialized `RoaringBitmap` byte slice of `P3dChainId`s binding `cofactor` in $O(\log K)$ time.
+    #[inline]
+    #[must_use]
+    pub fn cofactor_bitmap_bytes(&self, cofactor: CofactorCode) -> Option<&'a [u8]> {
+        let idx = self.cofactor_codes.binary_search(&cofactor).ok()?;
+        let start = self.cofactor_bitmap_offsets[idx] as usize;
+        let end = self.cofactor_bitmap_offsets[idx + 1] as usize;
+        self.cofactor_bitmap_arena.get(start..end)
+    }
+
+    /// Returns the exact zero-allocation chain cardinality (`Some(count)`) for `cofactor` when
+    /// `self.is_present()` (`Some(0)` if `cofactor` is absent from the sub-arena dictionary,
+    /// `None` if no `PV3DCOF1` sub-arena is present).
+    #[inline]
+    #[must_use]
+    pub fn cofactor_chain_cardinality(&self, cofactor: CofactorCode) -> Option<u64> {
+        if !self.present {
+            return None;
+        }
+        let Some(bytes) = self.cofactor_bitmap_bytes(cofactor) else {
+            return Some(0);
+        };
+        if bytes.is_empty() {
+            return Some(0);
+        }
+        crate::column_stats::roaring_serialized_cardinality_header_only(bytes).or_else(|| {
+            Some(
+                crate::column_stats::estimate_roaring_cardinality_from_byte_len(
+                    bytes.len() as u64,
+                    u64::MAX,
+                ),
+            )
+        })
+    }
 }
 
 /// Zero-copy view over the Section 4 Polymer Gap Sub-Arena (`PV3DGAP1`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
@@ -2003,6 +2052,13 @@ impl<'a> SoaStructure3dView<'a> {
         self.cofactors.present
     }
 
+    /// Returns the zero-copy [`CofactorSubArenaView`] for Section 4 (`PV3DCOF1`).
+    #[inline]
+    #[must_use]
+    pub const fn cofactor_sub_arena(&self) -> CofactorSubArenaView<'a> {
+        self.cofactors
+    }
+
     /// Returns the sorted `P3dChainId` (`u32`) list of all chains that have at least one bound cofactor.
     #[inline]
     #[must_use]
@@ -2021,14 +2077,7 @@ impl<'a> SoaStructure3dView<'a> {
     #[inline]
     #[must_use]
     pub fn cofactor_bitmap_bytes(&self, cofactor: CofactorCode) -> Option<&'a [u8]> {
-        let idx = self
-            .cofactors
-            .cofactor_codes
-            .binary_search(&cofactor)
-            .ok()?;
-        let start = self.cofactors.cofactor_bitmap_offsets[idx] as usize;
-        let end = self.cofactors.cofactor_bitmap_offsets[idx + 1] as usize;
-        self.cofactors.cofactor_bitmap_arena.get(start..end)
+        self.cofactors.cofactor_bitmap_bytes(cofactor)
     }
 
     /// Returns the sorted [`CofactorCode`]s bound within `<= 4.5 Å` of `chain_idx`.

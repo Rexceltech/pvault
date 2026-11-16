@@ -5,9 +5,13 @@ use pvault_core::biophysics::{
     BiophysicsMetric, CompiledBiophysPredicate, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind,
     TerminusKind, TopologyComponentMask, member_cys_pct_q, quantize_u8_sign_preserving,
 };
-use pvault_core::column_stats::VaultColumnStats;
-use pvault_core::types::{ClusterId, Percentage, RawClusterMeta, RawSeqEntry, SeqLenInterval};
+use pvault_core::column_stats::{CardinalityEstimate, VaultColumnStats, VaultShapePriors};
+use pvault_core::types::{
+    ClusterId, FamilyId, Percentage, ProteinExistence, RawClusterMeta, RawSeqEntry, SeqId,
+    SeqLenInterval, TaxId,
+};
 use pvault_storage::format::PinnedIndexView;
+use pvault_storage::metadata::{FamilyMappingMode, MetadataIndex};
 
 use crate::dsl::ast::{
     CompOp, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate,
@@ -63,6 +67,7 @@ impl Tier0SubCost {
         match pred {
             FieldPredicate::Reviewed(_)
             | FieldPredicate::Pe(_)
+            | FieldPredicate::Location { .. }
             | FieldPredicate::Tier { .. }
             | FieldPredicate::Has3d(_)
             | FieldPredicate::SeqId(
@@ -111,6 +116,14 @@ impl Tier0SubCost {
             | FieldPredicate::FamilyName(StringMatchPredicate::Exact {
                 polarity: PredicatePolarity::Positive,
                 ..
+            })
+            | FieldPredicate::Ec(StringMatchPredicate::Exact {
+                polarity: PredicatePolarity::Positive,
+                ..
+            })
+            | FieldPredicate::Gene(StringMatchPredicate::Exact {
+                polarity: PredicatePolarity::Positive,
+                ..
             }) => Self::SingleKeyDictLookup,
             FieldPredicate::FamilyName(StringMatchPredicate::Contains { .. })
             | FieldPredicate::Gene(StringMatchPredicate::Contains { .. })
@@ -124,6 +137,54 @@ impl Tier0SubCost {
             _ => Self::BoundedRangeUnion,
         }
     }
+}
+
+/// Coarse cost band for Pass-0 Tier-0 predicate ordering (`INV-TIER0-DIR-CARDINALITY-O1`).
+///
+/// Unifies `PrecomputedBitmapOrId` and `SingleKeyDictLookup` into `IndexedLookup` so sharp
+/// dictionary lookups (`ec`, `gene`, `family`, `tax_id`, `location`) sort ahead of broad
+/// `reviewed` / `pe` bitmaps by `cardinality_hint`, while `ExactZero` short-circuits Pass 0 first.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Tier0CostBand {
+    ExactZero = 0,
+    IndexedLookup = 1,
+    BoundedRangeUnion = 2,
+    DictionaryLinearScan = 3,
+    AccessionArenaScan = 4,
+    HeaderPageColdScan = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<Tier0CostBand>>() == 1);
+
+impl Tier0CostBand {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_sub_cost(sub_cost: Tier0SubCost, is_exact_zero: bool) -> Self {
+        if is_exact_zero {
+            return Self::ExactZero;
+        }
+        match sub_cost {
+            Tier0SubCost::PrecomputedBitmapOrId | Tier0SubCost::SingleKeyDictLookup => {
+                Self::IndexedLookup
+            }
+            Tier0SubCost::BoundedRangeUnion => Self::BoundedRangeUnion,
+            Tier0SubCost::DictionaryLinearScan => Self::DictionaryLinearScan,
+            Tier0SubCost::AccessionArenaScan => Self::AccessionArenaScan,
+            Tier0SubCost::HeaderPageColdScan => Self::HeaderPageColdScan,
+        }
+    }
+}
+
+/// Read-only zero-arena-fault directory advisor for Tier-0 sequence cardinality estimation
+/// (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-EXPLAIN-ZERO-SCAN`).
+#[derive(Copy, Clone)]
+pub(crate) struct Tier0IndexAdvisor<'a> {
+    pub(crate) index_view: &'a PinnedIndexView<'a>,
+    pub(crate) meta_idx: &'a MetadataIndex,
+    pub(crate) priors: VaultShapePriors,
+    pub(crate) universe_seqs: u64,
+    pub(crate) p3d_acc_matches: Option<CardinalityEstimate>,
 }
 
 /// Cluster member role constraint inside a [`FusedAndPlan`] (`Option<CentroidRoleFilter>` is 1 byte).
@@ -334,14 +395,15 @@ pub(crate) fn is_complement_tier0_expr(expr: &FilterExpr) -> bool {
 impl<'a> FusedAndPlan<'a> {
     #[cfg(test)]
     pub(super) fn from_flat_conjuncts(flat: Vec<&'a FilterExpr>) -> Self {
-        Self::from_flat_conjuncts_with_stats(flat, None)
+        Self::from_flat_conjuncts_with_context(flat, None, None)
     }
 
-    /// Partitions `flat` into the 5-pass plan, ordering compiled biophysical predicates by
-    /// empirical survival from `stats` when available (`INV-HIST-PRED-ORDER-2`).
-    pub(crate) fn from_flat_conjuncts_with_stats(
+    /// Partitions `flat` into the 5-pass plan using both `VaultColumnStats` and `Tier0IndexAdvisor`
+    /// (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-HIST-PRED-ORDER-2`).
+    pub(crate) fn from_flat_conjuncts_with_context(
         flat: Vec<&'a FilterExpr>,
         stats: Option<&VaultColumnStats>,
+        tier0_advisor: Option<Tier0IndexAdvisor<'_>>,
     ) -> Self {
         let mut plan = Self {
             tier0_exprs: Vec::new(),
@@ -402,25 +464,23 @@ impl<'a> FusedAndPlan<'a> {
         }
 
         plan.finalize_cluster_and_len_bounds();
-        plan.finalize_biophys_and_tier0_order(stats);
+        plan.finalize_biophys_and_tier0_order(stats, tier0_advisor);
         plan
     }
 
-    fn finalize_biophys_and_tier0_order(&mut self, stats: Option<&VaultColumnStats>) {
-        self.tier0_exprs.sort_by_key(|e| {
-            (
-                is_complement_tier0_expr(e),
-                Tier0SubCost::of_expr(e),
-                tier0_cardinality_hint(e),
-            )
-        });
-        self.deferred_cold_desc_exprs.sort_by_key(|e| {
-            (
-                is_complement_tier0_expr(e),
-                Tier0SubCost::of_expr(e),
-                tier0_cardinality_hint(e),
-            )
-        });
+    fn finalize_biophys_and_tier0_order(
+        &mut self,
+        stats: Option<&VaultColumnStats>,
+        tier0_advisor: Option<Tier0IndexAdvisor<'_>>,
+    ) {
+        if self.tier0_exprs.len() > 1 {
+            self.tier0_exprs
+                .sort_by_cached_key(|e| tier0_sort_key(e, tier0_advisor));
+        }
+        if self.deferred_cold_desc_exprs.len() > 1 {
+            self.deferred_cold_desc_exprs
+                .sort_by_cached_key(|e| tier0_sort_key(e, tier0_advisor));
+        }
         self.exact_biophys_preds
             .sort_by_key(|(m, _)| m.eval_priority());
         self.terminal_biophys_preds
@@ -860,6 +920,61 @@ impl<'a> FusedAndPlan<'a> {
             || !self.tier2_other_exprs.is_empty()
     }
 
+    /// Returns `true` iff this conjunction has intermediate 1D work (`Pass 1`, `Pass 2`,
+    /// fused `SoaBiophysView`, or `deferred_post_1d_exprs`) executing between Pass 0 and Pass 3B `.p3d`.
+    #[inline]
+    pub(crate) const fn has_pre_p3d_1d_work(&self) -> bool {
+        self.has_pass1_or_pass2()
+            || !self.compiled_exact_biophys.is_empty()
+            || !self.deferred_post_1d_exprs.is_empty()
+    }
+
+    /// Returns `true` iff `run_fused_pass3_remaining` will execute any post-Pass-2 operators
+    /// (`deferred_post_1d_exprs`, deferred `.p3d`, `deferred_cold_desc_exprs`, or Pass 3A exact/constellation scans).
+    #[inline]
+    pub(crate) const fn has_pass3_remaining_work(
+        &self,
+        hoisted_p3d: bool,
+        fuse_exact_biophys: bool,
+    ) -> bool {
+        !self.deferred_post_1d_exprs.is_empty()
+            || (!hoisted_p3d && !self.p3d_preds.is_empty())
+            || !self.tier3b_other_exprs.is_empty()
+            || !self.deferred_cold_desc_exprs.is_empty()
+            || (!fuse_exact_biophys && !self.compiled_exact_biophys.is_empty())
+            || !self.exact_motif_preds.is_empty()
+            || !self.terminal_biophys_preds.is_empty()
+            || !self.tm_helices_preds.is_empty()
+            || !self.coiled_coils_preds.is_empty()
+            || !self.longest_idr_preds.is_empty()
+            || !self.tier3a_other_exprs.is_empty()
+            || !self.constellation_preds.is_empty()
+    }
+
+    /// Estimates `64B` cache-line touches (`c_1d(n)`) for pre-`.p3d` 1D passes scanning `cand_seqs`
+    /// out of `parent_num_seqs` (`INV-P3D-BIDIRECTIONAL-CROSSOVER`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn active_1d_cache_lines(&self, cand_seqs: u64, parent_num_seqs: u64) -> u64 {
+        if cand_seqs == 0 || !self.has_pre_p3d_1d_work() {
+            return 0;
+        }
+        let pass1 = u64::from(self.has_cluster_pass1() || !self.tier1_other_exprs.is_empty());
+        let pass2 = u64::from(self.has_seq_dir_pass2() || !self.tier2_other_exprs.is_empty());
+        let soa = u64::try_from(self.compiled_exact_biophys.len().min(4)).unwrap_or(4);
+        let post = u64::try_from(self.deferred_post_1d_exprs.len().min(4)).unwrap_or(4);
+        let active_arrays = (pass1 + pass2 + soa + post).max(1);
+        let bytes_per_seq = pass1
+            + pass2 * 4
+            + u64::try_from(self.compiled_exact_biophys.len().min(8)).unwrap_or(8)
+            + post * 2;
+        let full_scan_cap = parent_num_seqs
+            .max(cand_seqs)
+            .saturating_mul(bytes_per_seq.max(1))
+            .div_ceil(64);
+        cand_seqs.saturating_mul(active_arrays).min(full_scan_cap)
+    }
+
     #[inline]
     pub(crate) const fn can_fuse_cluster_and_seq_dir(&self) -> bool {
         self.tier1_other_exprs.is_empty()
@@ -896,21 +1011,91 @@ impl<'a> FusedAndPlan<'a> {
             )
     }
 
-    /// Estimates the fraction (permille, `0..=1000`) of sequences surviving the fused `SoaBiophysView`
-    /// biophysical conjunction and fused `seq_len` bounds using correlated-column exponential backoff
-    /// damping (`INV-HIST-CORRELATED-DAMPING`). Returns `None` when the plan has no fused 1D scan predicates.
-    ///
-    /// Used strictly for execution scheduling; never for result approximation.
+    /// Estimates the fraction (permille, `0..=1000`) of sequences surviving the fused 1D passes
+    /// (`Pass 1 ClusterDir` + `Pass 2 SeqDir` + `SoaBiophysView`) using `VaultShapePriors` and
+    /// correlated-column exponential backoff damping (`INV-HIST-CORRELATED-DAMPING`).
+    /// Returns `None` when the plan has no fused 1D scan predicates.
     #[must_use]
     pub(crate) fn est_fused_1d_survival_permille(&self, stats: &VaultColumnStats) -> Option<u16> {
+        self.est_fused_1d_survival_permille_with_priors(stats, VaultShapePriors::default())
+    }
+
+    /// Estimates the fraction (permille, `0..=1000`) of sequences surviving Pass-1, Pass-2, and
+    /// fused `SoaBiophysView` 1D predicates weighted by Section-0 `priors`.
+    #[must_use]
+    pub(crate) fn est_fused_1d_survival_permille_with_priors(
+        &self,
+        stats: &VaultColumnStats,
+        priors: VaultShapePriors,
+    ) -> Option<u16> {
+        if self.is_contradictory() {
+            return Some(0);
+        }
         let len_bounds = self.fused_soa_seq_len_bounds();
-        if self.compiled_exact_biophys.is_empty() && len_bounds.is_none() {
+        let has_any_1d = !self.compiled_exact_biophys.is_empty()
+            || len_bounds.is_some()
+            || self.role_filter.is_some()
+            || !self.cluster_size_preds.is_empty()
+            || !self.centroid_len_preds.is_empty()
+            || !self.seq_len_preds.is_empty()
+            || !self.pct_id_preds.is_empty()
+            || !self.cov_preds.is_empty();
+        if !has_any_1d {
             return None;
         }
+
         let mut groups: [Vec<u16>; CorrelationGroup::COUNT] = Default::default();
         if let Some(iv) = len_bounds {
             groups[CorrelationGroup::LengthMass as usize]
                 .push(stats.estimate_seq_len_survival_permille(iv));
+        } else {
+            for np in &self.seq_len_preds {
+                groups[CorrelationGroup::LengthMass as usize].push(
+                    stats.estimate_seq_len_pred_survival_permille(|lo, hi| {
+                        numeric_pred_matches_u16_interval(np, lo, hi)
+                    }),
+                );
+            }
+        }
+        for np in &self.centroid_len_preds {
+            groups[CorrelationGroup::LengthMass as usize].push(
+                stats.estimate_seq_len_pred_survival_permille(|lo, hi| {
+                    numeric_pred_matches_u16_interval(np, lo, hi)
+                }),
+            );
+        }
+        if let Some(role) = self.role_filter {
+            let role_pm = match role {
+                CentroidRoleFilter::CentroidOnly => {
+                    VaultColumnStats::estimate_is_centroid_survival_permille(priors, true)
+                }
+                CentroidRoleFilter::DeltaMemberOnly => {
+                    VaultColumnStats::estimate_is_centroid_survival_permille(priors, false)
+                }
+                CentroidRoleFilter::Contradictory => 0,
+            };
+            groups[CorrelationGroup::ClusterStructure as usize].push(role_pm);
+        }
+        for np in &self.cluster_size_preds {
+            groups[CorrelationGroup::ClusterStructure as usize].push(
+                stats.estimate_cluster_size_survival_permille(priors, |lo, hi| {
+                    numeric_pred_matches_u32_interval(np, lo, hi)
+                }),
+            );
+        }
+        for np in &self.pct_id_preds {
+            groups[CorrelationGroup::ClusterStructure as usize].push(
+                stats.estimate_pct_id_survival_permille(priors, |p| {
+                    Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
+                }),
+            );
+        }
+        for np in &self.cov_preds {
+            groups[CorrelationGroup::ClusterStructure as usize].push(
+                stats.estimate_cov_survival_permille(priors, |p| {
+                    Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
+                }),
+            );
         }
         for cp in &self.compiled_exact_biophys {
             let g = CorrelationGroup::of_metric(cp.metric()) as usize;
@@ -935,11 +1120,11 @@ impl<'a> FusedAndPlan<'a> {
             }
             overall_survival *= group_survival;
         }
-        let scaled = (overall_survival * 1000.0).round().clamp(0.0, 1000.0);
+        let scaled = (overall_survival * 1000.0).round().clamp(1.0, 1000.0);
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "scaled is rounded and clamped to finite [0.0, 1000.0] before u16 cast"
+            reason = "scaled is rounded and clamped to finite [1.0, 1000.0] before u16 cast"
         )]
         Some(scaled as u16)
     }
@@ -1351,12 +1536,13 @@ enum CorrelationGroup {
     DisorderProline = 3,
     AromaticExtinction = 4,
     Sulfur = 5,
+    ClusterStructure = 6,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<CorrelationGroup>>() == 1);
 
 impl CorrelationGroup {
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
 
     const fn of_metric(metric: BiophysicsMetric) -> Self {
         match metric {
@@ -1380,7 +1566,644 @@ impl CorrelationGroup {
     }
 }
 
-fn tier0_cardinality_hint(expr: &FilterExpr) -> u64 {
+pub(crate) fn numeric_pred_matches_u16_interval(
+    np: &NumericPredicate<u16>,
+    lo: u16,
+    hi: u16,
+) -> bool {
+    if lo > hi {
+        return false;
+    }
+    match np {
+        NumericPredicate::Compare { op, val } => match op {
+            CompOp::Eq => *val >= lo && *val <= hi,
+            CompOp::Ne => lo < hi || lo != *val,
+            CompOp::Lt => lo < *val,
+            CompOp::Le => lo <= *val,
+            CompOp::Gt => hi > *val,
+            CompOp::Ge => hi >= *val,
+        },
+        NumericPredicate::Between {
+            min,
+            max,
+            polarity: PredicatePolarity::Positive,
+        } => *min <= *max && lo <= *max && hi >= *min,
+        NumericPredicate::Between {
+            min,
+            max,
+            polarity: PredicatePolarity::Negated,
+        } => *min > *max || lo < *min || hi > *max,
+        NumericPredicate::InSet {
+            values,
+            polarity: PredicatePolarity::Positive,
+        } => values.iter().any(|&v| v >= lo && v <= hi),
+        NumericPredicate::InSet {
+            values,
+            polarity: PredicatePolarity::Negated,
+        } => {
+            let span = u32::from(hi) - u32::from(lo) + 1;
+            if span > u32::try_from(values.len()).unwrap_or(u32::MAX) {
+                return true;
+            }
+            (lo..=hi).any(|v| !values.contains(&v))
+        }
+    }
+}
+
+pub(crate) fn numeric_pred_matches_u32_interval(
+    np: &NumericPredicate<u32>,
+    lo: u32,
+    hi: u32,
+) -> bool {
+    if lo > hi {
+        return false;
+    }
+    match np {
+        NumericPredicate::Compare { op, val } => match op {
+            CompOp::Eq => *val >= lo && *val <= hi,
+            CompOp::Ne => lo < hi || lo != *val,
+            CompOp::Lt => lo < *val,
+            CompOp::Le => lo <= *val,
+            CompOp::Gt => hi > *val,
+            CompOp::Ge => hi >= *val,
+        },
+        NumericPredicate::Between {
+            min,
+            max,
+            polarity: PredicatePolarity::Positive,
+        } => *min <= *max && lo <= *max && hi >= *min,
+        NumericPredicate::Between {
+            min,
+            max,
+            polarity: PredicatePolarity::Negated,
+        } => *min > *max || lo < *min || hi > *max,
+        NumericPredicate::InSet {
+            values,
+            polarity: PredicatePolarity::Positive,
+        } => values.iter().any(|&v| v >= lo && v <= hi),
+        NumericPredicate::InSet {
+            values,
+            polarity: PredicatePolarity::Negated,
+        } => {
+            let span = u64::from(hi) - u64::from(lo) + 1;
+            if span > u64::try_from(values.len()).unwrap_or(u64::MAX) {
+                return true;
+            }
+            (lo..=hi).any(|v| !values.contains(&v))
+        }
+    }
+}
+
+impl Tier0IndexAdvisor<'_> {
+    #[inline]
+    fn mean_cluster_size(&self) -> u64 {
+        if self.priors.num_seqs == 0 {
+            return 1;
+        }
+        self.priors
+            .num_seqs
+            .div_ceil(self.priors.num_clusters.max(1))
+            .max(1)
+    }
+
+    #[inline]
+    fn scale_parent_est(&self, est: CardinalityEstimate) -> CardinalityEstimate {
+        est.scale_to_universe(self.universe_seqs, self.priors.num_seqs)
+    }
+
+    #[inline]
+    fn exact_cluster_member_count(&self, raw_cid: u32) -> u64 {
+        ClusterId::new(raw_cid)
+            .and_then(|cid| self.index_view.cluster_meta(cid))
+            .map_or(0, |m| u64::from(m.member_count))
+    }
+
+    fn estimate_seq_id_np(&self, np: &NumericPredicate<SeqId>) -> CardinalityEstimate {
+        let n = self.priors.num_seqs;
+        if n == 0 {
+            return CardinalityEstimate::exact(0);
+        }
+        let max_valid = n - 1;
+        let raw = match np {
+            NumericPredicate::Compare { op, val } => {
+                let v = u64::from(val.get());
+                match op {
+                    CompOp::Eq => CardinalityEstimate::exact(u64::from(v <= max_valid)),
+                    CompOp::Ne => {
+                        CardinalityEstimate::exact(n.saturating_sub(u64::from(v <= max_valid)))
+                    }
+                    CompOp::Lt => CardinalityEstimate::exact(v.min(n)),
+                    CompOp::Le => CardinalityEstimate::exact(v.saturating_add(1).min(n)),
+                    CompOp::Gt => CardinalityEstimate::exact(max_valid.saturating_sub(v)),
+                    CompOp::Ge => CardinalityEstimate::exact(n.saturating_sub(v)),
+                }
+            }
+            NumericPredicate::Between { min, max, polarity } => {
+                let pos = if min > max || u64::from(min.get()) > max_valid {
+                    0
+                } else {
+                    u64::from(max.get()).min(max_valid) - u64::from(min.get()) + 1
+                };
+                let est = CardinalityEstimate::exact(pos);
+                match polarity {
+                    PredicatePolarity::Positive => est,
+                    PredicatePolarity::Negated => est.complement(n),
+                }
+            }
+            NumericPredicate::InSet { values, polarity } => {
+                let mut uniq: Vec<u32> = values
+                    .iter()
+                    .map(|s| s.get())
+                    .filter(|&v| u64::from(v) <= max_valid)
+                    .collect();
+                uniq.sort_unstable();
+                uniq.dedup();
+                let est = CardinalityEstimate::exact(uniq.len() as u64);
+                match polarity {
+                    PredicatePolarity::Positive => est,
+                    PredicatePolarity::Negated => est.complement(n),
+                }
+            }
+        };
+        self.scale_parent_est(raw)
+    }
+
+    fn estimate_cluster_id_np(&self, np: &NumericPredicate<ClusterId>) -> CardinalityEstimate {
+        let n = self.priors.num_seqs;
+        let raw = match np {
+            NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val,
+            } => CardinalityEstimate::exact(self.exact_cluster_member_count(val.get())),
+            NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val,
+            } => {
+                CardinalityEstimate::exact(self.exact_cluster_member_count(val.get())).complement(n)
+            }
+            NumericPredicate::InSet { values, polarity } => {
+                let mut uniq: Vec<u32> = values.iter().map(|c| c.get()).collect();
+                uniq.sort_unstable();
+                uniq.dedup();
+                let sum: u64 = uniq
+                    .into_iter()
+                    .map(|cid| self.exact_cluster_member_count(cid))
+                    .sum();
+                let est = CardinalityEstimate::exact(sum.min(n));
+                match polarity {
+                    PredicatePolarity::Positive => est,
+                    PredicatePolarity::Negated => est.complement(n),
+                }
+            }
+            NumericPredicate::Between { min, max, polarity } => {
+                let (lo, hi) = (min.get(), max.get());
+                let est = if lo > hi || u64::from(lo) >= self.priors.num_clusters {
+                    CardinalityEstimate::exact(0)
+                } else if hi.saturating_sub(lo) <= 64 {
+                    let sum: u64 = (lo..=hi)
+                        .map(|cid| self.exact_cluster_member_count(cid))
+                        .sum();
+                    CardinalityEstimate::exact(sum.min(n))
+                } else {
+                    let clamped_hi = u64::from(hi).min(self.priors.num_clusters.saturating_sub(1));
+                    let cnt = clamped_hi.saturating_sub(u64::from(lo)).saturating_add(1);
+                    CardinalityEstimate::heuristic(
+                        cnt.saturating_mul(self.mean_cluster_size()).min(n),
+                    )
+                };
+                match polarity {
+                    PredicatePolarity::Positive => est,
+                    PredicatePolarity::Negated => est.complement(n),
+                }
+            }
+            NumericPredicate::Compare { .. } => {
+                CardinalityEstimate::heuristic((n / 2).max(u64::from(n > 0)))
+            }
+        };
+        self.scale_parent_est(raw)
+    }
+
+    fn single_family_id_cardinality(&self, raw_fid: u32) -> CardinalityEstimate {
+        match self.meta_idx.family_mapping_mode() {
+            FamilyMappingMode::ExplicitFamilyNames | FamilyMappingMode::IdentityClusterCentroid => {
+                CardinalityEstimate::exact(self.exact_cluster_member_count(raw_fid))
+            }
+            FamilyMappingMode::GeneralDisjointBitmaps => {
+                let Some(fid) = FamilyId::new(raw_fid) else {
+                    return CardinalityEstimate::exact(0);
+                };
+                self.meta_idx.family_bitmap_cardinality_estimate(fid)
+            }
+        }
+    }
+
+    fn estimate_family_id_np(&self, np: &NumericPredicate<u32>) -> CardinalityEstimate {
+        let n = self.priors.num_seqs;
+        let raw = match np {
+            NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val,
+            } => self.single_family_id_cardinality(*val),
+            NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val,
+            } => self.single_family_id_cardinality(*val).complement(n),
+            NumericPredicate::InSet { values, polarity } => {
+                let mut uniq = values.clone();
+                uniq.sort_unstable();
+                uniq.dedup();
+                let mut sum = 0u64;
+                let mut all_exact = true;
+                for fid in uniq {
+                    let est = self.single_family_id_cardinality(fid);
+                    sum = sum.saturating_add(est.count);
+                    all_exact &= est.is_exact;
+                }
+                let pos = if all_exact {
+                    CardinalityEstimate::exact(sum.min(n))
+                } else {
+                    CardinalityEstimate::heuristic(sum.min(n))
+                };
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+            _ => CardinalityEstimate::heuristic((n / 2).max(u64::from(n > 0))),
+        };
+        self.scale_parent_est(raw)
+    }
+
+    fn estimate_family_name_sp(&self, sp: &StringMatchPredicate) -> CardinalityEstimate {
+        let n = self.priors.num_seqs;
+        if self.meta_idx.family_mapping_mode() == FamilyMappingMode::IdentityClusterCentroid {
+            let (count_keys, polarity) = match sp {
+                StringMatchPredicate::Exact { polarity, .. } => (1u64, *polarity),
+                StringMatchPredicate::InSet { values, polarity } => {
+                    if values.is_empty() {
+                        return match polarity {
+                            PredicatePolarity::Positive => CardinalityEstimate::exact(0),
+                            PredicatePolarity::Negated => {
+                                CardinalityEstimate::exact(self.universe_seqs)
+                            }
+                        };
+                    }
+                    (values.len() as u64, *polarity)
+                }
+                StringMatchPredicate::Prefix { polarity, .. }
+                | StringMatchPredicate::Contains { polarity, .. } => (16u64, *polarity),
+            };
+            let pos = CardinalityEstimate::heuristic(
+                count_keys
+                    .saturating_mul(self.mean_cluster_size())
+                    .max(1)
+                    .min(n.max(1)),
+            );
+            let eff = match polarity {
+                PredicatePolarity::Positive => pos,
+                PredicatePolarity::Negated => pos.complement(n),
+            };
+            return self.scale_parent_est(eff);
+        }
+
+        let resolve_name = |name: &str| -> CardinalityEstimate {
+            let fids = self.meta_idx.resolve_all_family_names(name);
+            if fids.is_empty() {
+                return CardinalityEstimate::exact(0);
+            }
+            let mut sum = 0u64;
+            let mut all_exact = true;
+            for fid in fids {
+                let est = self.single_family_id_cardinality(fid.get());
+                sum = sum.saturating_add(est.count);
+                all_exact &= est.is_exact;
+            }
+            if all_exact {
+                CardinalityEstimate::exact(sum.min(n))
+            } else {
+                CardinalityEstimate::heuristic(sum.min(n))
+            }
+        };
+
+        let raw = match sp {
+            StringMatchPredicate::Exact { pattern, polarity } => {
+                let pos = resolve_name(pattern);
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+            StringMatchPredicate::InSet { values, polarity } => {
+                let mut sum = 0u64;
+                let mut all_zero_exact = true;
+                for v in values {
+                    let est = resolve_name(v);
+                    sum = sum.saturating_add(est.count);
+                    all_zero_exact &= est.is_exact_zero();
+                }
+                let pos = if all_zero_exact {
+                    CardinalityEstimate::exact(0)
+                } else {
+                    CardinalityEstimate::heuristic(sum.max(1).min(n))
+                };
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+            StringMatchPredicate::Prefix { polarity, .. }
+            | StringMatchPredicate::Contains { polarity, .. } => {
+                let pos = CardinalityEstimate::heuristic(
+                    self.mean_cluster_size().saturating_mul(16).min(n.max(1)),
+                );
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+        };
+        self.scale_parent_est(raw)
+    }
+
+    fn estimate_tax_id_np(&self, np: &NumericPredicate<TaxId>) -> CardinalityEstimate {
+        let n = self.priors.num_seqs;
+        let raw = match np {
+            NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val,
+            } => self.meta_idx.tax_cardinality_estimate(*val),
+            NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val,
+            } => self.meta_idx.tax_cardinality_estimate(*val).complement(n),
+            NumericPredicate::InSet { values, polarity } => {
+                let mut uniq = values.clone();
+                uniq.sort_unstable();
+                uniq.dedup();
+                let mut sum = 0u64;
+                let mut all_exact = true;
+                for tid in uniq {
+                    let est = self.meta_idx.tax_cardinality_estimate(tid);
+                    sum = sum.saturating_add(est.count);
+                    all_exact &= est.is_exact;
+                }
+                let pos = if all_exact {
+                    CardinalityEstimate::exact(sum.min(n))
+                } else {
+                    CardinalityEstimate::heuristic(sum.min(n))
+                };
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+            _ => CardinalityEstimate::heuristic((n / 4).max(u64::from(n > 0))),
+        };
+        self.scale_parent_est(raw)
+    }
+
+    fn estimate_dict_string_sp(
+        &self,
+        sp: &StringMatchPredicate,
+        lookup: impl Fn(&str) -> CardinalityEstimate,
+        prefix_fallback: u64,
+    ) -> CardinalityEstimate {
+        let n = self.priors.num_seqs;
+        let raw = match sp {
+            StringMatchPredicate::Exact { pattern, polarity } => {
+                let pos = lookup(pattern);
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+            StringMatchPredicate::InSet { values, polarity } => {
+                let mut sum = 0u64;
+                let mut all_zero_exact = true;
+                for v in values {
+                    let est = lookup(v);
+                    sum = sum.saturating_add(est.count);
+                    all_zero_exact &= est.is_exact_zero();
+                }
+                let pos = if all_zero_exact {
+                    CardinalityEstimate::exact(0)
+                } else {
+                    CardinalityEstimate::heuristic(sum.max(1).min(n))
+                };
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+            StringMatchPredicate::Prefix { polarity, .. }
+            | StringMatchPredicate::Contains { polarity, .. } => {
+                let pos = CardinalityEstimate::heuristic(prefix_fallback.min(n.max(1)));
+                match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                }
+            }
+        };
+        self.scale_parent_est(raw)
+    }
+
+    fn estimate_clade_selectors(
+        &self,
+        selectors: &[pvault_storage::taxonomy::CladeSelector],
+        polarity: PredicatePolarity,
+    ) -> CardinalityEstimate {
+        let n = self.priors.num_seqs;
+        if selectors.is_empty() {
+            return match polarity {
+                PredicatePolarity::Positive => CardinalityEstimate::exact(0),
+                PredicatePolarity::Negated => CardinalityEstimate::exact(self.universe_seqs),
+            };
+        }
+        let mut sum = 0u64;
+        let mut all_exact_zero = true;
+        let mut single_exact = selectors.len() == 1;
+        let mut any_resolved = false;
+        for sel in selectors {
+            if let Some(est) = self.meta_idx.clade_cardinality_estimate(sel) {
+                any_resolved = true;
+                sum = sum.saturating_add(est.count);
+                all_exact_zero &= est.is_exact_zero();
+                single_exact &= est.is_exact;
+            } else {
+                all_exact_zero = false;
+                single_exact = false;
+            }
+        }
+        if !any_resolved {
+            return CardinalityEstimate::heuristic(
+                (self.universe_seqs / 4).max(u64::from(self.universe_seqs > 0)),
+            );
+        }
+        let pos = if all_exact_zero {
+            CardinalityEstimate::exact(0)
+        } else if single_exact {
+            CardinalityEstimate::exact(sum.min(n))
+        } else {
+            CardinalityEstimate::heuristic(sum.max(1).min(n))
+        };
+        let eff = match polarity {
+            PredicatePolarity::Positive => pos,
+            PredicatePolarity::Negated => pos.complement(n),
+        };
+        self.scale_parent_est(eff)
+    }
+
+    fn estimate_tier0_field_pred(
+        &self,
+        expr: &FilterExpr,
+        pred: &FieldPredicate,
+    ) -> CardinalityEstimate {
+        let n = self.priors.num_seqs;
+        match pred {
+            FieldPredicate::SeqId(np) => self.estimate_seq_id_np(np),
+            FieldPredicate::ClusterId(np) => self.estimate_cluster_id_np(np),
+            FieldPredicate::FamilyId(np) => self.estimate_family_id_np(np),
+            FieldPredicate::FamilyName(sp) => self.estimate_family_name_sp(sp),
+            FieldPredicate::TaxId(np) => self.estimate_tax_id_np(np),
+            FieldPredicate::Reviewed(want) => {
+                let pos = CardinalityEstimate::exact(self.meta_idx.reviewed_cardinality());
+                self.scale_parent_est(if *want { pos } else { pos.complement(n) })
+            }
+            FieldPredicate::Pe(np) => {
+                let sum: u64 = (0u8..=5)
+                    .filter(|&lvl| np.matches_ord(lvl))
+                    .filter_map(ProteinExistence::from_u8)
+                    .map(|pe| self.meta_idx.pe_cardinality(pe))
+                    .sum();
+                self.scale_parent_est(CardinalityEstimate::exact(sum.min(n)))
+            }
+            FieldPredicate::Location {
+                locations,
+                polarity,
+            } => {
+                let mut uniq = locations.clone();
+                uniq.sort_unstable_by_key(|l| l.as_usize());
+                uniq.dedup();
+                let sum: u64 = uniq
+                    .iter()
+                    .map(|&loc| self.meta_idx.location_cardinality(loc))
+                    .sum();
+                let pos = if uniq.len() <= 1 || sum == 0 {
+                    CardinalityEstimate::exact(sum.min(n))
+                } else {
+                    CardinalityEstimate::heuristic(sum.min(n))
+                };
+                let eff = match polarity {
+                    PredicatePolarity::Positive => pos,
+                    PredicatePolarity::Negated => pos.complement(n),
+                };
+                self.scale_parent_est(eff)
+            }
+            FieldPredicate::Ec(sp) => self.estimate_dict_string_sp(
+                sp,
+                |s| self.meta_idx.ec_cardinality_estimate(s),
+                1_024,
+            ),
+            FieldPredicate::Gene(sp) => self.estimate_dict_string_sp(
+                sp,
+                |s| self.meta_idx.gene_cardinality_estimate(s),
+                512,
+            ),
+            FieldPredicate::Clade {
+                selectors,
+                polarity,
+            } => self.estimate_clade_selectors(selectors, *polarity),
+            FieldPredicate::Has3d(conf) => match self.p3d_acc_matches {
+                Some(acc_est) => match conf {
+                    ConformationFilter::With3dEnsemble => acc_est,
+                    ConformationFilter::Without3dEnsemble => acc_est.complement(self.universe_seqs),
+                },
+                None => CardinalityEstimate::heuristic(
+                    (self.universe_seqs / 4).max(u64::from(self.universe_seqs > 0)),
+                ),
+            },
+            FieldPredicate::Accession(StringMatchPredicate::Exact {
+                polarity: PredicatePolarity::Positive,
+                ..
+            }) => CardinalityEstimate::heuristic(1.min(self.universe_seqs)),
+            FieldPredicate::Accession(StringMatchPredicate::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            }) => {
+                if values.is_empty() {
+                    CardinalityEstimate::exact(0)
+                } else {
+                    CardinalityEstimate::heuristic((values.len() as u64).min(self.universe_seqs))
+                }
+            }
+            _ => CardinalityEstimate::heuristic(
+                static_tier0_cardinality_fallback(expr).min(self.universe_seqs.max(1)),
+            ),
+        }
+    }
+
+    /// Estimates sequence cardinality for a Tier-0 `FilterExpr` without faulting `MADV_RANDOM`
+    /// bitmap arena pages (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-EXPLAIN-ZERO-SCAN`).
+    #[must_use]
+    pub(crate) fn estimate_tier0_cardinality(&self, expr: &FilterExpr) -> CardinalityEstimate {
+        match expr {
+            FilterExpr::Empty => CardinalityEstimate::exact(0),
+            FilterExpr::All => CardinalityEstimate::exact(self.universe_seqs),
+            FilterExpr::Bitmap(bm) => self.scale_parent_est(CardinalityEstimate::exact(bm.len())),
+            FilterExpr::Not(inner) => self
+                .estimate_tier0_cardinality(inner)
+                .complement(self.universe_seqs),
+            FilterExpr::ClustersOf(inner) => {
+                let seed = self.estimate_tier0_cardinality(inner);
+                if seed.is_exact_zero() {
+                    CardinalityEstimate::exact(0)
+                } else {
+                    CardinalityEstimate::heuristic(
+                        seed.count
+                            .saturating_mul(self.mean_cluster_size())
+                            .max(1)
+                            .min(self.universe_seqs),
+                    )
+                }
+            }
+            FilterExpr::Pred(pred) => self.estimate_tier0_field_pred(expr, pred),
+            _ => CardinalityEstimate::heuristic(
+                static_tier0_cardinality_fallback(expr).min(self.universe_seqs.max(1)),
+            ),
+        }
+    }
+}
+
+#[must_use]
+pub(crate) fn estimate_tier0_expr_cardinality(
+    expr: &FilterExpr,
+    advisor: Option<Tier0IndexAdvisor<'_>>,
+) -> CardinalityEstimate {
+    if let Some(adv) = advisor {
+        return adv.estimate_tier0_cardinality(expr);
+    }
+    CardinalityEstimate::heuristic(static_tier0_cardinality_fallback(expr))
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn tier0_sort_key(
+    expr: &FilterExpr,
+    advisor: Option<Tier0IndexAdvisor<'_>>,
+) -> (bool, bool, Tier0CostBand, u64, Tier0SubCost) {
+    let est = estimate_tier0_expr_cardinality(expr, advisor);
+    let sub_cost = Tier0SubCost::of_expr(expr);
+    let band = Tier0CostBand::from_sub_cost(sub_cost, est.is_exact_zero());
+    (
+        !est.is_exact_zero(),
+        is_complement_tier0_expr(expr),
+        band,
+        est.count,
+        sub_cost,
+    )
+}
+
+fn static_tier0_cardinality_fallback(expr: &FilterExpr) -> u64 {
     let FilterExpr::Pred(pred) = expr else {
         return u64::MAX / 2;
     };
