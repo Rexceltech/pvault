@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-/// Execution cost tiers of the 39-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`, `Option<WhereDslTier>` is 1 byte).
+/// Execution cost tiers of the 66-field `WHERE` DSL (`INV-DSL-CANONICAL-FIELDS-1`, `Option<WhereDslTier>` is 1 byte).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WhereDslTier {
@@ -107,7 +107,7 @@ pub fn list_resources_payload() -> Value {
                 "uri": "pvault://schema/where-dsl",
                 "name": "4-Tier WHERE DSL Field, Unit & Operator Reference",
                 "mimeType": "application/json",
-                "description": "Complete 64-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
+                "description": "Complete 66-field SQL-style WHERE DSL reference across Tiers 0..3B (canonical field names, numeric scales, operators, and @h_xxxx / @preset: / @motif composition). Read 'pvault://schema/where-dsl/<tier>' for per-tier details."
             },
             {
                 "uri": "pvault://schema/prosite-and-3di",
@@ -429,7 +429,7 @@ fn read_motif_lookup_resource(lookup_q: &str) -> Value {
 
 fn read_where_dsl_overview() -> Value {
     json!({
-        "total_fields": 64,
+        "total_fields": 66,
         "boolean_combinators": ["AND", "OR", "NOT", "!", "( ... )", "clusters_of(<expr>)"],
         "operators": {
             "numeric": ["=", "!=", "<", "<=", ">", ">=", "IN a..b", "BETWEEN a AND b"],
@@ -460,7 +460,7 @@ fn read_where_dsl_overview() -> Value {
             "tier3a": {
                 "uri": "pvault://schema/where-dsl/tier3a",
                 "cost": "SIMD SoA biophysics, terminal windows & 1D PROSITE",
-                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "pro_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280", "fcr", "max_hydro_19", "tm_helices", "has_signal_peptide", "coiled_coils", "longest_idr", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)"]
+                "fields": ["pi", "charge", "gravy", "cys", "cys_pct", "aromatic_pct", "pro_pct", "trp_tyr", "seq_entropy", "mw", "aliphatic_index", "pro", "a280", "fcr", "max_hydro_19", "tm_helices", "has_signal_peptide", "coiled_coils", "longest_idr", "motif", "n_term_gravy(W)", "c_term_gravy(W)", "n_term_charge(W)", "c_term_charge(W)", "has_intact_n_term", "has_intact_c_term"]
             },
             "tier3b": {
                 "uri": "pvault://schema/where-dsl/tier3b",
@@ -534,6 +534,7 @@ fn read_where_dsl_tier(tier_str: &str) -> anyhow::Result<Value> {
                 { "name": "aromatic_pct / aliphatic_index", "scale": "0..100 / 0..200", "desc": "Aromatic % and Ikai thermostability index", "example": "aliphatic_index >= 85.0" },
                 { "name": "seq_entropy / fcr / pro / pro_pct / mw", "scale": "bits / 0..1 / u32 / 0..100 / Da", "desc": "Shannon complexity (>=3.2 non-LCR), fraction charged, Pro count/%, Da mass", "example": "seq_entropy >= 3.2 AND fcr <= 0.35 AND pro_pct <= 8.0" },
                 { "name": "n_term_gravy(W) / c_term_gravy(W) / n_term_charge(W) / c_term_charge(W)", "scale": "W in 8..=64 (default 20)", "desc": "Terminal window GRAVY or charge", "example": "n_term_gravy(20) >= 1.4 AND c_term_gravy(16) < 0.0" },
+                { "name": "has_intact_n_term / has_intact_c_term", "scale": "bool", "desc": "Intact biological N- or C-terminus", "example": "has_intact_n_term = true AND has_intact_c_term = true" },
                 { "name": "motif", "scale": "PROSITE or @<motif>", "desc": "1D sequence pattern or named catalog handle", "example": "motif = '@walker_a' AND motif != '@n_glycosylation'" }
             ]
         }),

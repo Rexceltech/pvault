@@ -2,7 +2,10 @@
 
 use super::format::{P3D_MAGIC, P3dPinnedIndexView, RawP3dFooter};
 use crate::backend::{AccessPatternHint, MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage};
-use crate::format::{IntegrityPolicy, p3d_pack_companion_path, validate_pvpack_envelope};
+use crate::format::{
+    BiophysSchemaPolicy, IntegrityPolicy, p3d_pack_companion_path,
+    validate_pvpack_envelope_with_policy,
+};
 use bytes::Bytes;
 use memmap2::Mmap;
 use pvault_core::types::{ByteExtent, P3dSectionKind};
@@ -23,8 +26,22 @@ pub struct LocalP3dMmapStorage {
     reason = "64-bit .p3d section offsets map directly into 64-bit virtual address space"
 )]
 impl LocalP3dMmapStorage {
-    /// Opens and validates a `.p3d` Structural Vault file via `mmap`.
+    /// Opens and validates a `.p3d` Structural Vault file via `mmap` under strict `PVPACK11` rules.
     pub fn open(file_path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_policy(file_path, BiophysSchemaPolicy::Strict)
+    }
+
+    /// Opens a `.p3d` Structural Vault file for zero-redecode `merge-3d` schema migration,
+    /// allowing legacy `PVPACK10` envelopes on `<stem>.p3d.pack` while keeping all CRC32C,
+    /// cardinality, and biological digest checks intact (`INV-MERGE3D-SINGLETON-MIGRATION-1`).
+    pub fn open_for_merge(file_path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_policy(file_path, BiophysSchemaPolicy::IgnoreMismatchForMerge)
+    }
+
+    fn open_with_policy(
+        file_path: &Path,
+        biophys_policy: BiophysSchemaPolicy,
+    ) -> anyhow::Result<Self> {
         let file = File::open(file_path)?;
         #[expect(unsafe_code, reason = "Mmap::map over immutable .p3d snapshot")]
         // SAFETY: `.p3d` files are immutable analytical snapshots written atomically via rename.
@@ -83,13 +100,14 @@ impl LocalP3dMmapStorage {
             .provenance_view()
             .and_then(|v| v.biological_content_digest)
             .map(pvault_core::types::BiologicalContentDigest::to_bytes);
-        validate_pvpack_envelope(
+        validate_pvpack_envelope_with_policy(
             &pack_mmap,
             footer.header_crc32c,
             expected_payload_crc,
             footer.num_chains,
             footer.num_conformations,
             expected_bio_digest,
+            biophys_policy,
         )?;
         MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
 

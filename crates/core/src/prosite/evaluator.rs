@@ -48,6 +48,12 @@ impl PrositeBranch {
 
     #[inline]
     #[must_use]
+    pub const fn anchors(&self) -> TerminalAnchorSpec {
+        self.anchors
+    }
+
+    #[inline]
+    #[must_use]
     pub fn strict_syncmer_anchors(&self) -> &[SyncmerBucketId] {
         &self.strict_syncmer_anchors
     }
@@ -1407,6 +1413,37 @@ impl PrositePattern {
         self.anchors
     }
 
+    /// Returns `true` iff every alternation branch in this pattern is N-terminally anchored (`<` / `^`).
+    #[inline]
+    #[must_use]
+    pub fn is_n_anchored(&self) -> bool {
+        !self.branches.is_empty() && self.branches.iter().all(|b| b.anchors.is_n_anchored())
+    }
+
+    /// Returns `true` iff every alternation branch in this pattern is C-terminally anchored (`>` / `$`).
+    #[inline]
+    #[must_use]
+    pub fn is_c_anchored(&self) -> bool {
+        !self.branches.is_empty() && self.branches.iter().all(|b| b.anchors.is_c_anchored())
+    }
+
+    /// Returns `(requires_intact_n, requires_intact_c)` across all alternation branches (`INV-TERMINUS-PREDICATE-GUARD-1`).
+    ///
+    /// A component is `true` iff **every** branch of this pattern requires that biological terminus to match,
+    /// allowing `Section 6` terminus bit-planes to prune non-intact sequences with zero false negatives.
+    #[inline]
+    #[must_use]
+    pub fn required_termini_for_any_branch(&self) -> (bool, bool) {
+        (self.is_n_anchored(), self.is_c_anchored())
+    }
+
+    /// Returns `true` iff **any** alternation branch carries an N- or C-terminal anchor (`<`/`^` or `>`/`$`).
+    #[inline]
+    #[must_use]
+    pub const fn has_any_terminal_anchor(&self) -> bool {
+        self.anchors.is_anchored()
+    }
+
     #[inline]
     #[must_use]
     pub fn branches(&self) -> &[PrositeBranch] {
@@ -1502,13 +1539,34 @@ impl PrositePattern {
     #[inline]
     #[must_use]
     pub fn find_first(&self, seq: &[Residue]) -> Option<usize> {
+        self.find_first_with_termini(seq, crate::types::SequenceTermini::BOTH_INTACT)
+    }
+
+    /// Terminus-aware `find_first` (`INV-TERMINUS-QUERY-PRE-POLARITY-3`): skips any anchored branch
+    /// whose required biological terminus is not intact in `termini`.
+    #[inline]
+    #[must_use]
+    pub fn find_first_with_termini(
+        &self,
+        seq: &[Residue],
+        termini: crate::types::SequenceTermini,
+    ) -> Option<usize> {
         if seq.len() < self.min_len {
             return None;
         }
         if self.branches.len() == 1 {
-            return self.branches[0].find_first(seq);
+            let b = &self.branches[0];
+            return b
+                .anchors
+                .is_satisfied_by(termini)
+                .then(|| b.find_first(seq))
+                .flatten();
         }
-        self.branches.iter().filter_map(|b| b.find_first(seq)).min()
+        self.branches
+            .iter()
+            .filter(|b| b.anchors.is_satisfied_by(termini))
+            .filter_map(|b| b.find_first(seq))
+            .min()
     }
 
     /// Returns the first 0-based half-open match interval `Some((start_0based, end_exclusive))`
@@ -1531,15 +1589,28 @@ impl PrositePattern {
     }
 
     /// Scans an unpacked `&[Residue]` slice and returns all 1-based inclusive [`MotifSpan`]
-    /// intervals matching the compiled PROSITE or ELM pattern.
+    /// intervals matching the compiled PROSITE or ELM pattern assuming `SequenceTermini::BOTH_INTACT`.
+    #[inline]
     #[must_use]
     pub fn find_all_spans(&self, seq: &[Residue]) -> Vec<MotifSpan> {
+        self.find_all_spans_with_termini(seq, crate::types::SequenceTermini::BOTH_INTACT)
+    }
+
+    /// Terminus-aware `find_all_spans` (`INV-TERMINUS-QUERY-PRE-POLARITY-3`).
+    #[must_use]
+    pub fn find_all_spans_with_termini(
+        &self,
+        seq: &[Residue],
+        termini: crate::types::SequenceTermini,
+    ) -> Vec<MotifSpan> {
         let mut spans = Vec::new();
         if seq.len() < self.min_len {
             return spans;
         }
         for branch in &self.branches {
-            branch.append_spans(seq, &mut spans);
+            if branch.anchors.is_satisfied_by(termini) {
+                branch.append_spans(seq, &mut spans);
+            }
         }
         if spans.len() > 1 {
             // For overlapping variable-length matches sharing the same `start_pos`, keep the longest (`max end_pos`).
@@ -1573,26 +1644,51 @@ impl PrositePattern {
         spans
     }
 
-    /// Returns `true` if `seq` matches the compiled PROSITE or ELM motif.
+    /// Returns `true` if `seq` matches the compiled PROSITE or ELM motif assuming `SequenceTermini::BOTH_INTACT`.
     #[inline]
     #[must_use]
     pub fn is_match(&self, seq: &[Residue]) -> bool {
+        self.is_match_with_termini(seq, crate::types::SequenceTermini::BOTH_INTACT)
+    }
+
+    /// Terminus-aware `is_match` (`INV-TERMINUS-QUERY-PRE-POLARITY-3`): an anchored branch matches
+    /// only when its required biological terminus is intact in `termini`.
+    #[inline]
+    #[must_use]
+    pub fn is_match_with_termini(
+        &self,
+        seq: &[Residue],
+        termini: crate::types::SequenceTermini,
+    ) -> bool {
         if seq.len() < self.min_len {
             return false;
         }
-        self.branches.iter().any(|b| b.find_first(seq).is_some())
+        self.branches
+            .iter()
+            .any(|b| b.anchors.is_satisfied_by(termini) && b.find_first(seq).is_some())
     }
 
-    /// Scans a 5-bit packed centroid buffer directly without allocating a `Vec<Residue>`.
+    /// Scans a 5-bit packed centroid buffer directly assuming `SequenceTermini::BOTH_INTACT`.
     #[inline]
     #[must_use]
     pub fn is_match_packed(&self, packed: &[u8], len: u16) -> bool {
         self.is_match_packed_subwindow(packed, 0, len)
     }
 
+    /// Terminus-aware 5-bit packed scan (`INV-TERMINUS-QUERY-PRE-POLARITY-3`).
+    #[inline]
+    #[must_use]
+    pub fn is_match_packed_with_termini(
+        &self,
+        packed: &[u8],
+        len: u16,
+        termini: crate::types::SequenceTermini,
+    ) -> bool {
+        self.is_match_packed_subwindow_with_termini(packed, 0, len, termini)
+    }
+
     /// Scans a 0-based sub-window `[start_0based .. start_0based + slice_len)` inside a 5-bit
-    /// packed residue buffer directly via 5-byte (`8`-residue) block alignment without unpacking
-    /// the slice into a heap or scratch `Vec<Residue>`.
+    /// packed residue buffer directly assuming `SequenceTermini::BOTH_INTACT` for the sub-window.
     #[inline]
     #[must_use]
     pub fn is_match_packed_subwindow(
@@ -1600,6 +1696,24 @@ impl PrositePattern {
         packed: &[u8],
         start_0based: u16,
         slice_len: u16,
+    ) -> bool {
+        self.is_match_packed_subwindow_with_termini(
+            packed,
+            start_0based,
+            slice_len,
+            crate::types::SequenceTermini::BOTH_INTACT,
+        )
+    }
+
+    /// Terminus-aware 5-bit packed sub-window scan (`INV-TERMINUS-QUERY-PRE-POLARITY-3`).
+    #[inline]
+    #[must_use]
+    pub fn is_match_packed_subwindow_with_termini(
+        &self,
+        packed: &[u8],
+        start_0based: u16,
+        slice_len: u16,
+        termini: crate::types::SequenceTermini,
     ) -> bool {
         let len_usize = usize::from(slice_len);
         if len_usize < self.min_len {
@@ -1617,9 +1731,10 @@ impl PrositePattern {
         let rem = start_usize & 7;
         let aligned_packed = &packed[byte_start..];
         let aligned_end = rem + len_usize;
-        self.branches
-            .iter()
-            .any(|b| b.is_match_packed_subwindow(aligned_packed, rem, aligned_end))
+        self.branches.iter().any(|b| {
+            b.anchors.is_satisfied_by(termini)
+                && b.is_match_packed_subwindow(aligned_packed, rem, aligned_end)
+        })
     }
 
     /// Returns `true` if unpacked `states` matches the compiled 3Di structural motif anywhere.

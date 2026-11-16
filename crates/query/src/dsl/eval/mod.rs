@@ -1468,9 +1468,7 @@ impl<S: VaultStorage> VaultService<S> {
         let reader = self.reader();
         let view = reader.index_view();
         let meta = reader.metadata();
-        let soa_opt = (!mode.need_exact_biophysics)
-            .then(|| view.soa_biophys())
-            .flatten();
+        let soa_opt = view.soa_biophys();
         let p3d_bridge = mode
             .need_exact_biophysics
             .then(|| {
@@ -1509,7 +1507,8 @@ impl<S: VaultStorage> VaultService<S> {
                     Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
                     None => (None, None),
                 };
-                let biophysics = if let Some(ref soa) = soa_opt
+                let biophysics = if !mode.need_exact_biophysics
+                    && let Some(ref soa) = soa_opt
                     && let Some(dto) = BiophysicsSummaryDto::from_soa_quantized_with_clusters(
                         soa,
                         raw_id as usize,
@@ -1531,6 +1530,11 @@ impl<S: VaultStorage> VaultService<S> {
                         seq_scratch,
                     )
                 };
+                let termini = soa_opt
+                    .as_ref()
+                    .map_or(pvault_core::types::SequenceTermini::NONE, |soa| {
+                        soa.seq_termini(raw_id as usize)
+                    });
                 let has_3d = self.has_3d_for_seq(seq_id);
                 let cluster_size = view.cluster_meta(cluster_id).map_or(1, |m| m.member_count);
 
@@ -1549,6 +1553,7 @@ impl<S: VaultStorage> VaultService<S> {
                     pct_id_to_centroid: entry.pct_id_to_centroid,
                     cov_to_centroid: entry.cov_to_centroid,
                     has_3d,
+                    termini: super::ast::TerminiFlagsDto::from(termini),
                     biophysics,
                 });
             }
@@ -1593,7 +1598,10 @@ impl<S: VaultStorage> VaultService<S> {
                 .decode_sequence_with_cluster_cache(seq_id, seq_cluster_cache, seq_scratch)
                 .is_ok()
         {
-            BiophysicsSummaryDto::from_residues(seq_scratch)
+            BiophysicsSummaryDto::from_residues_with_termini(
+                seq_scratch,
+                self.reader().seq_termini_at(seq_id),
+            )
         } else {
             BiophysicsSummaryDto::default()
         }
@@ -1922,6 +1930,12 @@ fn est_leaf_predicate_permille(
                 ctx.priors, *want,
             )
         }
+        FieldPredicate::HasIntactNTerm(want) => ctx
+            .vault_stats
+            .estimate_intact_n_term_survival_permille(*want),
+        FieldPredicate::HasIntactCTerm(want) => ctx
+            .vault_stats
+            .estimate_intact_c_term_survival_permille(*want),
         FieldPredicate::Biophysics1d { metric, pred: np } => np
             .compile_biophys_predicate(*metric)
             .est_survival_permille(Some(ctx.vault_stats)),

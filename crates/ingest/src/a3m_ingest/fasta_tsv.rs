@@ -4,7 +4,7 @@ use super::{
     BorrowedHeaderView, ClusterProfileAccumulator, accumulate_col_counts_from_delta_adaptive,
     parse_fasta_header_view, trim_ascii_slice,
 };
-use crate::stockholm::{IngestCluster, IngestMember};
+use crate::stockholm::IngestCluster;
 use pvault_core::search::{AlignerScratch, align_query_to_centroid_with_threshold};
 use pvault_core::types::{Residue, TaxId};
 use rayon::prelude::*;
@@ -358,17 +358,17 @@ fn build_cluster_from_csr_slice(
             &mut acc.col_counts,
         );
 
-        acc.members.push(IngestMember {
-            accession: m_hdr.accession.to_string(),
-            description: m_hdr.description.to_string(),
-            tax_id: m_hdr.tax_id,
-            seq_len: m_seq_len,
-            pct_id_to_centroid: aln.pct_id,
-            cov_to_centroid: aln.cov_query,
-            delta_from_centroid: Some(aln.query_to_centroid),
-            pre_meta: None,
-            pre_biophys: None,
-        });
+        acc.push_encoded_member(
+            m_hdr.accession.to_string(),
+            m_hdr.description.to_string(),
+            m_hdr.tax_id,
+            pvault_core::delta::EncodedMemberDelta {
+                delta: aln.query_to_centroid,
+                seq_len: m_seq_len,
+                pct_id: aln.pct_id,
+                cov: aln.cov_query,
+            },
+        );
     }
 
     Ok(acc.into_cluster(fam_name.clone(), fam_name))

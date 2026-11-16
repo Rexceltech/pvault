@@ -221,6 +221,7 @@ impl<S: VaultStorage> VaultService<S> {
                 cluster_bounds: plan.cluster_bounds,
                 seq_len_bounds,
                 member_bounds: plan.member_bounds,
+                termini: plan.termini_filter,
                 flags,
             };
             reader.filter_by_cluster_zone_and_seq_predicate_opt(
@@ -411,8 +412,9 @@ impl<S: VaultStorage> VaultService<S> {
         cands: &RoaringBitmap,
         fuse_exact_biophys: bool,
     ) -> crate::reader::ClusterFilterOutcome {
-        let soa = fuse_exact_biophys.then(|| view.soa_biophys()).flatten();
-        if fuse_exact_biophys && soa.is_none() {
+        let needs_soa = fuse_exact_biophys || plan.termini_filter.is_active();
+        let soa = needs_soa.then(|| view.soa_biophys()).flatten();
+        if needs_soa && soa.is_none() {
             return crate::reader::ClusterFilterOutcome::default();
         }
         let multi_end = view.header().multi_member_seq_end;
@@ -441,15 +443,20 @@ impl<S: VaultStorage> VaultService<S> {
             if !plan.matches_seq_dir_pass2(entry) {
                 continue;
             }
-            if let Some(soa_view) = &soa
-                && !soa_view.evaluate_member_for_cluster(
-                    &plan.compiled_exact_biophys,
-                    raw_id as usize,
-                    entry.seq_len,
-                    usize::try_from(cid.get()).unwrap_or(usize::MAX),
-                )
-            {
-                continue;
+            if let Some(soa_view) = &soa {
+                if !plan.termini_filter.matches_soa(soa_view, raw_id as usize) {
+                    continue;
+                }
+                if fuse_exact_biophys
+                    && !soa_view.evaluate_member_for_cluster(
+                        &plan.compiled_exact_biophys,
+                        raw_id as usize,
+                        entry.seq_len,
+                        usize::try_from(cid.get()).unwrap_or(usize::MAX),
+                    )
+                {
+                    continue;
+                }
             }
             out.bitmap.insert(raw_id);
             if last_cid != Some(cid.get()) {

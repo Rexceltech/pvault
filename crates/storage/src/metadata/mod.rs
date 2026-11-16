@@ -36,8 +36,10 @@ pub use merge::{
 pub use page_builder::{PreDecomposedHeaderInput, PreDecomposedMemberMeta};
 use pvault_core::types::TaxId;
 pub use uniprot_ref::{
-    UniProtRefRecord, UniProtReferenceTable, enrich_borrowed_header, enrich_member_header_in_place,
-    global_uniprot_reference, set_global_uniprot_reference,
+    P3dChainTerminiInput, UniProtRefRecord, UniProtReferenceTable, enrich_borrowed_header,
+    enrich_member_header_in_place, global_uniprot_reference, has_fragment_flag_in_description,
+    is_afdb_multi_window_tile, resolve_p3d_chain_termini, resolve_sequence_termini,
+    set_global_uniprot_reference,
 };
 
 use std::fs::File;

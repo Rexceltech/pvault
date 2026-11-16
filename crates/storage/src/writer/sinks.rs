@@ -1,6 +1,9 @@
 //! Bounded-Memory & Spooled Section Sinks for `.pvault` Container Construction (`pvault_storage::writer::sinks`).
 
-use crate::format::{CACHE_LINE_ALIGN, ENT_CHECKPOINT_STRIDE, align_up};
+use crate::format::{
+    CACHE_LINE_ALIGN, ENT_CHECKPOINT_STRIDE, LargeDeltaEscapeEntry, RawLargeDeltaEscapeHeader,
+    align_up,
+};
 use crate::metadata::{
     CsrStringSpool, FamilyMappingMode, HeaderPageCodec, StreamingMetadataBuilder,
 };
@@ -13,15 +16,19 @@ use pvault_core::column_stats::{
 };
 use pvault_core::types::{
     BIOPHYS_SOA_COLUMN_COUNT, BIOPHYS_ZONE_U8_COLUMN_COUNT, CANONICAL_SEQ_CHECKPOINT_STRIDE,
-    ClusterBiophysZone, ClusterDeltaOffset, DELTA_CHECKPOINT_STRIDE, PVSOA_BIOPHYS_MAGIC,
-    RawBiophysColumnDesc, RawClusterDecodeMeta, RawClusterMeta, RawSeqBiophys, RawSeqEntry,
-    RawSoaBiophysHeader, RawVaultColumnStats, SEQ_CHECKPOINT_STRIDE,
+    ClusterBiophysZone, ClusterDeltaOffset, DELTA_CHECKPOINT_STRIDE,
+    LARGE_MEMBER_DELTA_ESCAPE_SENTINEL, PVSOA_BIOPHYS_MAGIC, RawBiophysColumnDesc,
+    RawClusterDecodeMeta, RawClusterMeta, RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader,
+    RawVaultColumnStats, SEQ_CHECKPOINT_STRIDE, SequenceTermini,
     aligned_cluster_centroid_lens_byte_len, aligned_cluster_decode_meta_byte_len,
     aligned_cluster_delta_checkpoints_byte_len, aligned_cluster_seq_offsets_byte_len,
+    aligned_cluster_termini_zones_byte_len, aligned_large_delta_escape_table_byte_len,
     aligned_member_delta_lens_byte_len, aligned_member_u8_col_byte_len,
-    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, aligned_soa_column_byte_len,
-    aligned_zone_mw_byte_len, expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
-    expected_soa_biophys_index_byte_len, soa_biophys_zones_offset,
+    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, aligned_soa_bitplane_byte_len,
+    aligned_soa_column_byte_len, aligned_zone_mw_byte_len, expected_cluster_dir_byte_len,
+    expected_seq_dir_v2_byte_len_with_escapes, expected_soa_biophys_index_byte_len,
+    member_termini_zone_bits, soa_biophys_zones_offset, soa_cluster_termini_zones_offset,
+    soa_intact_c_term_bits_offset, soa_intact_n_term_bits_offset,
 };
 use std::io::Write;
 use std::path::Path;
@@ -528,6 +535,7 @@ pub(super) struct SeqDirSink {
     seq_count: usize,
     non_centroid_count: usize,
     checkpoints: Vec<ClusterDeltaOffset>,
+    escape_entries: Vec<LargeDeltaEscapeEntry>,
     backing: SeqDirBacking,
 }
 
@@ -537,6 +545,7 @@ impl SeqDirSink {
             seq_count: 0,
             non_centroid_count: 0,
             checkpoints: Vec::new(),
+            escape_entries: Vec::new(),
             backing: SeqDirBacking::InMemory {
                 seq_lens: Vec::new(),
                 member_delta_lens: Vec::new(),
@@ -547,19 +556,12 @@ impl SeqDirSink {
         }
     }
 
-    pub(super) fn append_cluster_entries(
-        &mut self,
-        cluster_entries: &[RawSeqEntry],
-        local_delta_offsets: &[ClusterDeltaOffset],
-        spool_dir: Option<&Path>,
-    ) -> std::io::Result<()> {
-        debug_assert_eq!(cluster_entries.len(), local_delta_offsets.len());
-        if cluster_entries.is_empty() {
-            return Ok(());
-        }
+    #[inline]
+    pub(super) fn escape_count(&self) -> usize {
+        self.escape_entries.len()
+    }
 
-        self.seq_count += cluster_entries.len();
-
+    fn spill_to_spool_if_needed(&mut self, spool_dir: Option<&Path>) -> std::io::Result<()> {
         if let SeqDirBacking::InMemory {
             seq_lens,
             member_delta_lens,
@@ -596,8 +598,25 @@ impl SeqDirSink {
                 flushed: false,
             }));
         }
+        Ok(())
+    }
 
-        // First record seq_len for every member (including centroids and singletons).
+    pub(super) fn append_cluster_entries(
+        &mut self,
+        cluster_entries: &[RawSeqEntry],
+        exact_delta_lens: &[u32],
+        local_delta_offsets: &[ClusterDeltaOffset],
+        spool_dir: Option<&Path>,
+    ) -> std::io::Result<()> {
+        debug_assert_eq!(cluster_entries.len(), exact_delta_lens.len());
+        debug_assert_eq!(cluster_entries.len(), local_delta_offsets.len());
+        if cluster_entries.is_empty() {
+            return Ok(());
+        }
+
+        self.seq_count += cluster_entries.len();
+        self.spill_to_spool_if_needed(spool_dir)?;
+
         match &mut self.backing {
             SeqDirBacking::InMemory { seq_lens, .. } => {
                 seq_lens.extend(cluster_entries.iter().map(|e| e.seq_len));
@@ -612,17 +631,28 @@ impl SeqDirSink {
             }
         }
 
-        // Only non-centroid members (`cluster_entries[1..]`) emit planar delta arrays and checkpoints.
         if cluster_entries.len() > 1 {
-            for (entry, &offset) in cluster_entries[1..]
-                .iter()
-                .zip(local_delta_offsets[1..].iter())
-            {
-                if self
-                    .non_centroid_count
-                    .is_multiple_of(SEQ_CHECKPOINT_STRIDE)
-                {
+            for (entry, (&exact_len, &offset)) in cluster_entries[1..].iter().zip(
+                exact_delta_lens[1..]
+                    .iter()
+                    .zip(local_delta_offsets[1..].iter()),
+            ) {
+                let nc_idx = self.non_centroid_count;
+                if nc_idx.is_multiple_of(SEQ_CHECKPOINT_STRIDE) {
                     self.checkpoints.push(offset);
+                }
+                if exact_len >= u32::from(LARGE_MEMBER_DELTA_ESCAPE_SENTINEL) {
+                    debug_assert_eq!(entry.local_delta_len, LARGE_MEMBER_DELTA_ESCAPE_SENTINEL);
+                    let nc_u32 = u32::try_from(nc_idx).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "Section 2 non_centroid_idx exceeds u32::MAX",
+                        )
+                    })?;
+                    self.escape_entries.push(LargeDeltaEscapeEntry {
+                        non_centroid_idx: nc_u32,
+                        exact_byte_len: exact_len,
+                    });
                 }
                 self.non_centroid_count += 1;
                 match &mut self.backing {
@@ -654,6 +684,48 @@ impl SeqDirSink {
         Ok(())
     }
 
+    fn extend_escape_table_serialized(escape_entries: &[LargeDeltaEscapeEntry], out: &mut Vec<u8>) {
+        if escape_entries.is_empty() {
+            return;
+        }
+        let hdr = RawLargeDeltaEscapeHeader {
+            count: u32::try_from(escape_entries.len()).unwrap_or(u32::MAX),
+            reserved: [0; 60],
+        };
+        let entry_bytes: &[u8] = bytemuck::cast_slice(escape_entries);
+        let pad = aligned_large_delta_escape_table_byte_len(escape_entries.len())
+            - 64
+            - entry_bytes.len();
+        out.extend_from_slice(bytemuck::bytes_of(&hdr));
+        out.extend_from_slice(entry_bytes);
+        if pad > 0 {
+            out.resize(out.len() + pad, 0);
+        }
+    }
+
+    fn write_escape_table_to_spool<W: Write>(
+        escape_entries: &[LargeDeltaEscapeEntry],
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        if escape_entries.is_empty() {
+            return Ok(());
+        }
+        let hdr = RawLargeDeltaEscapeHeader {
+            count: u32::try_from(escape_entries.len()).unwrap_or(u32::MAX),
+            reserved: [0; 60],
+        };
+        let entry_bytes: &[u8] = bytemuck::cast_slice(escape_entries);
+        let pad = aligned_large_delta_escape_table_byte_len(escape_entries.len())
+            - 64
+            - entry_bytes.len();
+        writer.write_all(bytemuck::bytes_of(&hdr))?;
+        writer.write_all(entry_bytes)?;
+        if pad > 0 {
+            write_zero_padding(writer, pad)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finalize_section(&mut self) -> std::io::Result<()> {
         let cp_bytes: &[u8] = bytemuck::cast_slice(&self.checkpoints);
         let aligned_cp_len = aligned_seq_checkpoints_byte_len(self.non_centroid_count);
@@ -669,7 +741,13 @@ impl SeqDirSink {
 
         let aligned_u8_col_len = aligned_member_u8_col_byte_len(self.non_centroid_count);
         let pad_u8_col = aligned_u8_col_len - self.non_centroid_count;
-        let expected = expected_seq_dir_v2_byte_len(self.seq_count, self.non_centroid_count);
+        let base_expected =
+            expected_seq_dir_v2_byte_len_with_escapes(self.seq_count, self.non_centroid_count, 0);
+        let expected = expected_seq_dir_v2_byte_len_with_escapes(
+            self.seq_count,
+            self.non_centroid_count,
+            self.escape_entries.len(),
+        );
 
         match &mut self.backing {
             SeqDirBacking::InMemory {
@@ -698,7 +776,8 @@ impl SeqDirSink {
                             0,
                         );
                         serialized.extend_from_slice(cp_bytes);
-                        serialized.resize(expected, 0);
+                        serialized.resize(base_expected, 0);
+                        Self::extend_escape_table_serialized(&self.escape_entries, serialized);
                     }
                 }
                 Ok(())
@@ -736,6 +815,10 @@ impl SeqDirSink {
                         if pad_cp > 0 {
                             write_zero_padding(spooled.lens.writer_mut(), pad_cp)?;
                         }
+                        Self::write_escape_table_to_spool(
+                            &self.escape_entries,
+                            spooled.lens.writer_mut(),
+                        )?;
                     }
                     spooled.flushed = true;
                 }
@@ -875,6 +958,9 @@ struct VaultColumnStatsAccumulator {
     cluster_size: [u64; 256],
     pct_id: [u64; 256],
     cov: [u64; 256],
+    intact_n_count: u64,
+    intact_c_count: u64,
+    seq_total: u64,
 }
 
 impl VaultColumnStatsAccumulator {
@@ -888,7 +974,21 @@ impl VaultColumnStatsAccumulator {
             cluster_size: [0u64; 256],
             pct_id: [0u64; 256],
             cov: [0u64; 256],
+            intact_n_count: 0,
+            intact_c_count: 0,
+            seq_total: 0,
         })
+    }
+
+    #[inline]
+    fn record_termini(&mut self, termini: SequenceTermini) {
+        self.seq_total += 1;
+        if termini.has_intact_n_term() {
+            self.intact_n_count += 1;
+        }
+        if termini.has_intact_c_term() {
+            self.intact_c_count += 1;
+        }
     }
 
     #[inline]
@@ -926,7 +1026,11 @@ impl VaultColumnStatsAccumulator {
     }
 
     fn build_raw_stats(&self) -> RawVaultColumnStats {
-        let mut stats = VaultColumnStats::EMPTY;
+        let mut stats = VaultColumnStats::EMPTY.with_termini_counts(
+            self.seq_total,
+            self.intact_n_count,
+            self.intact_c_count,
+        );
         for col_idx in 0..BIOPHYS_SOA_COLUMN_COUNT {
             stats.biophys_cdf[col_idx] = ColumnCdf256::from_u64_histogram(&self.biophys[col_idx]);
         }
@@ -943,11 +1047,64 @@ impl VaultColumnStatsAccumulator {
     }
 }
 
+struct TerminiPlanesSlice<'a> {
+    seq_count: usize,
+    multi_cluster_count: usize,
+    intact_n_words: &'a [u64],
+    intact_c_words: &'a [u64],
+    cluster_termini_zones: &'a [u8],
+}
+
+impl TerminiPlanesSlice<'_> {
+    fn extend_serialized(&self, out: &mut Vec<u8>) {
+        if self.seq_count == 0 {
+            return;
+        }
+        let aligned_bp = aligned_soa_bitplane_byte_len(self.seq_count);
+        let n_bytes: &[u8] = bytemuck::cast_slice(self.intact_n_words);
+        let c_bytes: &[u8] = bytemuck::cast_slice(self.intact_c_words);
+        out.extend_from_slice(n_bytes);
+        out.resize(out.len() + (aligned_bp - n_bytes.len()), 0);
+        out.extend_from_slice(c_bytes);
+        out.resize(out.len() + (aligned_bp - c_bytes.len()), 0);
+        if self.multi_cluster_count > 0 {
+            let aligned_cz = aligned_cluster_termini_zones_byte_len(self.multi_cluster_count);
+            out.extend_from_slice(self.cluster_termini_zones);
+            out.resize(
+                out.len() + (aligned_cz - self.cluster_termini_zones.len()),
+                0,
+            );
+        }
+    }
+
+    fn write_to_spool<W: Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        if self.seq_count == 0 {
+            return Ok(());
+        }
+        let aligned_bp = aligned_soa_bitplane_byte_len(self.seq_count);
+        let n_bytes: &[u8] = bytemuck::cast_slice(self.intact_n_words);
+        let c_bytes: &[u8] = bytemuck::cast_slice(self.intact_c_words);
+        writer.write_all(n_bytes)?;
+        write_zero_padding(writer, aligned_bp - n_bytes.len())?;
+        writer.write_all(c_bytes)?;
+        write_zero_padding(writer, aligned_bp - c_bytes.len())?;
+        if self.multi_cluster_count > 0 {
+            let aligned_cz = aligned_cluster_termini_zones_byte_len(self.multi_cluster_count);
+            writer.write_all(self.cluster_termini_zones)?;
+            write_zero_padding(writer, aligned_cz - self.cluster_termini_zones.len())?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct BiophysIndexSink {
     seq_count: usize,
     multi_member_seq_end: usize,
     multi_cluster_count: usize,
     zones: PlanarZonesAccumulator,
+    intact_n_words: Vec<u64>,
+    intact_c_words: Vec<u64>,
+    cluster_termini_zones: Vec<u8>,
     stats_acc: Box<VaultColumnStatsAccumulator>,
     backing: BiophysIndexBacking,
 }
@@ -959,6 +1116,9 @@ impl BiophysIndexSink {
             multi_member_seq_end: 0,
             multi_cluster_count: 0,
             zones: PlanarZonesAccumulator::new(),
+            intact_n_words: Vec::new(),
+            intact_c_words: Vec::new(),
+            cluster_termini_zones: Vec::new(),
             stats_acc: VaultColumnStatsAccumulator::new_boxed(),
             backing: BiophysIndexBacking::InMemory {
                 columns: Box::new(core::array::from_fn(|_| Vec::new())),
@@ -967,51 +1127,7 @@ impl BiophysIndexSink {
         }
     }
 
-    pub(super) fn append_cluster_biophys_entries(
-        &mut self,
-        member_biophys: &[RawSeqBiophys],
-        member_entries: &[RawSeqEntry],
-        mean_res_mass_q: u8,
-        zone: Option<ClusterBiophysZone>,
-        spool_dir: Option<&Path>,
-    ) -> std::io::Result<()> {
-        debug_assert_eq!(member_biophys.len(), member_entries.len());
-        self.append_cluster_biophys_with_meta(
-            member_biophys,
-            member_entries
-                .iter()
-                .map(|e| (e.seq_len, e.pct_id_to_centroid, e.cov_to_centroid)),
-            mean_res_mass_q,
-            zone,
-            spool_dir,
-        )
-    }
-
-    fn append_cluster_biophys_with_meta<I>(
-        &mut self,
-        member_biophys: &[RawSeqBiophys],
-        member_meta: I,
-        mean_res_mass_q: u8,
-        zone: Option<ClusterBiophysZone>,
-        spool_dir: Option<&Path>,
-    ) -> std::io::Result<()>
-    where
-        I: ExactSizeIterator<Item = (u16, u8, u8)>,
-    {
-        debug_assert_eq!(member_biophys.len(), member_meta.len());
-        if member_biophys.is_empty() {
-            return Ok(());
-        }
-        let is_multi = zone.is_some();
-        self.seq_count += member_biophys.len();
-        if let Some(ref z) = zone {
-            self.multi_cluster_count += 1;
-            self.multi_member_seq_end += member_biophys.len();
-            self.zones.push(z);
-            self.stats_acc
-                .record_multi_cluster_zone(member_biophys.len(), z);
-        }
-
+    fn spill_to_spool_if_needed(&mut self, spool_dir: Option<&Path>) -> std::io::Result<()> {
         if let BiophysIndexBacking::InMemory { columns, .. } = &self.backing
             && let Some(dir) = spool_dir
         {
@@ -1033,18 +1149,77 @@ impl BiophysIndexSink {
                 flushed: false,
             }));
         }
+        Ok(())
+    }
+
+    #[inline]
+    fn record_cluster_termini(
+        &mut self,
+        base_seq_idx: usize,
+        member_termini: &[SequenceTermini],
+        is_multi: bool,
+    ) {
+        let end_word = (base_seq_idx + member_termini.len()).div_ceil(64);
+        if end_word > self.intact_n_words.len() {
+            self.intact_n_words.resize(end_word, 0);
+            self.intact_c_words.resize(end_word, 0);
+        }
+        let mut tz = 0u8;
+        for (m_idx, &termini) in member_termini.iter().enumerate() {
+            let seq_idx = base_seq_idx + m_idx;
+            let word_idx = seq_idx >> 6;
+            let bit = 1u64 << (seq_idx & 63);
+            if termini.has_intact_n_term() {
+                self.intact_n_words[word_idx] |= bit;
+            }
+            if termini.has_intact_c_term() {
+                self.intact_c_words[word_idx] |= bit;
+            }
+            self.stats_acc.record_termini(termini);
+            tz |= member_termini_zone_bits(termini);
+        }
+        if is_multi {
+            self.cluster_termini_zones.push(tz);
+        }
+    }
+
+    pub(super) fn append_cluster_biophys_entries(
+        &mut self,
+        member_biophys: &[RawSeqBiophys],
+        member_entries: &[RawSeqEntry],
+        member_termini: &[SequenceTermini],
+        mean_res_mass_q: u8,
+        zone: Option<ClusterBiophysZone>,
+        spool_dir: Option<&Path>,
+    ) -> std::io::Result<()> {
+        debug_assert_eq!(member_biophys.len(), member_entries.len());
+        debug_assert_eq!(member_biophys.len(), member_termini.len());
+        if member_biophys.is_empty() {
+            return Ok(());
+        }
+        let is_multi = zone.is_some();
+        let base_seq_idx = self.seq_count;
+        self.record_cluster_termini(base_seq_idx, member_termini, is_multi);
+        self.seq_count += member_biophys.len();
+        if let Some(ref z) = zone {
+            self.multi_cluster_count += 1;
+            self.multi_member_seq_end += member_biophys.len();
+            self.zones.push(z);
+            self.stats_acc
+                .record_multi_cluster_zone(member_biophys.len(), z);
+        }
+        self.spill_to_spool_if_needed(spool_dir)?;
 
         match &mut self.backing {
             BiophysIndexBacking::InMemory { columns, .. } => {
-                for (m_idx, (b, (seq_len, pct_id, cov))) in
-                    member_biophys.iter().zip(member_meta).enumerate()
-                {
-                    let vals = SoaBiophysView::extract_column_values(b, seq_len, mean_res_mass_q);
+                for (m_idx, (b, e)) in member_biophys.iter().zip(member_entries).enumerate() {
+                    let vals = SoaBiophysView::extract_column_values(b, e.seq_len, mean_res_mass_q);
                     self.stats_acc.record_seq_values(
-                        seq_len,
+                        e.seq_len,
                         mean_res_mass_q,
                         &vals,
-                        (is_multi && m_idx > 0).then_some((pct_id, cov)),
+                        (is_multi && m_idx > 0)
+                            .then_some((e.pct_id_to_centroid, e.cov_to_centroid)),
                     );
                     for (col_idx, &val) in vals[..BIOPHYS_ZONE_U8_COLUMN_COUNT].iter().enumerate() {
                         columns[col_idx].push(val);
@@ -1058,16 +1233,15 @@ impl BiophysIndexSink {
             }
             BiophysIndexBacking::Spooled(spooled) => {
                 if let Some(spools) = &mut spooled.col_spools {
-                    for (m_idx, (b, (seq_len, pct_id, cov))) in
-                        member_biophys.iter().zip(member_meta).enumerate()
-                    {
+                    for (m_idx, (b, e)) in member_biophys.iter().zip(member_entries).enumerate() {
                         let vals =
-                            SoaBiophysView::extract_column_values(b, seq_len, mean_res_mass_q);
+                            SoaBiophysView::extract_column_values(b, e.seq_len, mean_res_mass_q);
                         self.stats_acc.record_seq_values(
-                            seq_len,
+                            e.seq_len,
                             mean_res_mass_q,
                             &vals,
-                            (is_multi && m_idx > 0).then_some((pct_id, cov)),
+                            (is_multi && m_idx > 0)
+                                .then_some((e.pct_id_to_centroid, e.cov_to_centroid)),
                         );
                         for (col_idx, &val) in
                             vals[..BIOPHYS_ZONE_U8_COLUMN_COUNT].iter().enumerate()
@@ -1099,7 +1273,7 @@ impl BiophysIndexSink {
             };
             #[expect(
                 clippy::cast_possible_truncation,
-                reason = "idx is 0..14 and col_len fits in u32"
+                reason = "idx is 0..16 and col_len fits in u32"
             )]
             {
                 desc.column_id = idx as u8;
@@ -1111,13 +1285,31 @@ impl BiophysIndexSink {
         }
         let zones_offset =
             soa_biophys_zones_offset(self.seq_count, self.multi_member_seq_end) as u64;
+        let intact_n_term_bits_offset = soa_intact_n_term_bits_offset(
+            self.seq_count,
+            self.multi_cluster_count,
+            self.multi_member_seq_end,
+        ) as u64;
+        let intact_c_term_bits_offset = soa_intact_c_term_bits_offset(
+            self.seq_count,
+            self.multi_cluster_count,
+            self.multi_member_seq_end,
+        ) as u64;
+        let cluster_termini_zones_offset = soa_cluster_termini_zones_offset(
+            self.seq_count,
+            self.multi_cluster_count,
+            self.multi_member_seq_end,
+        ) as u64;
         RawSoaBiophysHeader {
             magic: PVSOA_BIOPHYS_MAGIC,
             num_seqs: self.seq_count as u64,
             num_multi_clusters: self.multi_cluster_count as u64,
             zones_offset,
             columns,
-            reserved: [0; 32],
+            intact_n_term_bits_offset,
+            intact_c_term_bits_offset,
+            cluster_termini_zones_offset,
+            reserved: [0; 8],
         }
     }
 
@@ -1134,6 +1326,13 @@ impl BiophysIndexSink {
         let col13_pad = aligned_col13.saturating_sub(num_singletons);
         let soa_hdr = self.build_soa_header();
         let raw_stats = self.stats_acc.build_raw_stats();
+        let termini_planes = TerminiPlanesSlice {
+            seq_count: self.seq_count,
+            multi_cluster_count: self.multi_cluster_count,
+            intact_n_words: &self.intact_n_words,
+            intact_c_words: &self.intact_c_words,
+            cluster_termini_zones: &self.cluster_termini_zones,
+        };
 
         match &mut self.backing {
             BiophysIndexBacking::InMemory {
@@ -1158,6 +1357,7 @@ impl BiophysIndexSink {
                         }
                         self.zones
                             .extend_serialized(self.multi_cluster_count, serialized);
+                        termini_planes.extend_serialized(serialized);
                         serialized.extend_from_slice(bytemuck::bytes_of(&raw_stats));
                     }
                 }
@@ -1188,6 +1388,7 @@ impl BiophysIndexSink {
                             self.multi_cluster_count,
                             spooled.final_spool.writer_mut(),
                         )?;
+                        termini_planes.write_to_spool(spooled.final_spool.writer_mut())?;
                         spooled
                             .final_spool
                             .writer_mut()

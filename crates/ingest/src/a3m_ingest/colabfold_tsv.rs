@@ -5,7 +5,8 @@ use super::{
     ParsedFastaHeader, PendingRawA3mBlock, accumulate_col_counts_from_delta_adaptive,
     build_cluster_from_a3m_bytes, count_fasta_headers, parse_fasta_header, trim_ascii_slice,
 };
-use crate::stockholm::{IngestCluster, IngestMember};
+use crate::stockholm::IngestCluster;
+use pvault_core::delta::EncodedMemberDelta;
 use pvault_core::search::{AlignerScratch, align_query_to_centroid_with_threshold};
 use pvault_core::types::Residue;
 use rayon::prelude::*;
@@ -49,17 +50,17 @@ fn build_cluster_from_unaligned_tsv(
             &aln.query_to_centroid,
             &mut acc.col_counts,
         );
-        acc.members.push(IngestMember {
-            accession: m_hdr.accession,
-            description: m_hdr.description,
-            tax_id: m_hdr.tax_id,
-            seq_len: m_seq_len,
-            pct_id_to_centroid: aln.pct_id,
-            cov_to_centroid: aln.cov_query,
-            delta_from_centroid: Some(aln.query_to_centroid),
-            pre_meta: None,
-            pre_biophys: None,
-        });
+        acc.push_encoded_member(
+            m_hdr.accession,
+            m_hdr.description,
+            m_hdr.tax_id,
+            EncodedMemberDelta {
+                delta: aln.query_to_centroid,
+                seq_len: m_seq_len,
+                pct_id: aln.pct_id,
+                cov: aln.cov_query,
+            },
+        );
     }
 
     let fam = if raw.family_name.is_empty() {

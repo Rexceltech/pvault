@@ -79,6 +79,9 @@ fn write_lookup_records(
                     },
                     ToOwned::to_owned,
                 );
+                let span_str = rec
+                    .aligned_span
+                    .map_or_else(|| "-".to_string(), |s| format!("{}-{}", s.start, s.end));
                 let desc_suffix = if rec.description.is_empty() {
                     String::new()
                 } else {
@@ -86,7 +89,7 @@ fn write_lookup_records(
                 };
                 if let Err(e) = writeln!(
                     out,
-                    ">{} seq_id={} cluster_id={} family={} tax={} pct_id={}% cov={}%{}\n{}",
+                    ">{} seq_id={} cluster_id={} family={} tax={} pct_id={}% cov={}% intact_n_term={} intact_c_term={} aligned_span={}{}\n{}",
                     rec.accession,
                     rec.seq_id,
                     rec.cluster_id,
@@ -94,6 +97,9 @@ fn write_lookup_records(
                     tax_str,
                     rec.pct_id_to_centroid,
                     rec.cov_to_centroid,
+                    rec.has_intact_n_term(),
+                    rec.has_intact_c_term(),
+                    span_str,
                     desc_suffix,
                     rec.sequence
                 ) {
@@ -106,13 +112,19 @@ fn write_lookup_records(
         }
         CliLookupFormat::Tsv => {
             for rec in records {
+                let span_str = rec
+                    .aligned_span
+                    .map_or_else(|| "-".to_string(), |s| format!("{}-{}", s.start, s.end));
                 writeln!(
                     out,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     rec.seq_id,
                     rec.cluster_id,
                     rec.accession,
                     rec.seq_len,
+                    rec.has_intact_n_term(),
+                    rec.has_intact_c_term(),
+                    span_str,
                     rec.tax_id.unwrap_or(0),
                     rec.family_name.as_deref().unwrap_or("-"),
                     rec.description
@@ -252,8 +264,12 @@ fn cmd_filter_federated(
             for rec in records {
                 writeln!(
                     out,
-                    "{}\t{}\t{}",
-                    rec.seq_id, rec.accession, rec.description
+                    "{}\t{}\t{}\t{}\t{}",
+                    rec.seq_id,
+                    rec.accession,
+                    rec.has_intact_n_term(),
+                    rec.has_intact_c_term(),
+                    rec.description
                 )?;
             }
         }
@@ -270,12 +286,19 @@ fn emit_cli_tsv_for_raw_ids<S: pvault_storage::backend::VaultStorage>(
     service: &pvault_query::service::VaultService<S>,
     raw_ids: impl Iterator<Item = u32>,
 ) -> anyhow::Result<()> {
-    let meta = service.reader().metadata();
+    let reader = service.reader();
+    let meta = reader.metadata();
     for raw_id in raw_ids {
         if let Some(sid) = SeqId::new(raw_id)
             && let Ok((acc, desc)) = meta.get_header(sid)
         {
-            writeln!(out, "{raw_id}\t{acc}\t{desc}")?;
+            let t = reader.seq_termini_at(sid);
+            writeln!(
+                out,
+                "{raw_id}\t{acc}\t{}\t{}\t{desc}",
+                t.has_intact_n_term(),
+                t.has_intact_c_term()
+            )?;
         }
     }
     Ok(())

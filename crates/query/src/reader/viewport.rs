@@ -208,6 +208,7 @@ pub struct ViewportMsaRow {
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
     pub seq_len: u16,
+    pub aligned_span: crate::service::AlignedSpanDto,
     pub a3m_slice: Vec<u8>,
 }
 
@@ -430,7 +431,13 @@ impl<S: VaultStorage> VaultViewportExt<S> for VaultReader<S> {
                     pct_id_to_centroid: entry.pct_id_to_centroid,
                 };
                 let mut raw_a3m = Vec::with_capacity(c_len + 16);
-                decode_record_to_a3m_sliced_with_lut_into(&ctx, rec, cols, &mut raw_a3m)?;
+                decode_record_to_a3m_sliced_with_lut_into(
+                    &ctx,
+                    rec,
+                    entry.seq_len,
+                    cols,
+                    &mut raw_a3m,
+                )?;
                 raw_a3m.retain(|b| !b.is_ascii_lowercase());
                 if raw_a3m.len() < c_len {
                     raw_a3m.resize(c_len, b'-');
@@ -539,12 +546,15 @@ fn decode_viewport_rows<S: VaultStorage>(
                 .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
 
             let mut a3m_slice = Vec::with_capacity(col_slice_range.len() + 8);
-            match role {
+            let aligned_span = match role {
                 ClusterMemberRole::Centroid => {
                     pvault_core::simd::extend_residues_ascii_upper(
                         &mut a3m_slice,
                         &profile.residues[col_slice_range.clone()],
                     );
+                    crate::service::AlignedSpanDto::from(
+                        pvault_core::types::AlignedCoreSpan::full_length(entry.seq_len),
+                    )
                 }
                 ClusterMemberRole::DeltaRecord { .. } => {
                     let rec = role
@@ -557,9 +567,16 @@ fn decode_viewport_rows<S: VaultStorage>(
                         col_entropy_bins: &profile.entropy_bins,
                         pct_id_to_centroid: entry.pct_id_to_centroid,
                     };
-                    decode_record_to_a3m_sliced_with_lut_into(&ctx, rec, cols, &mut a3m_slice)?;
+                    let (core_span, _) = decode_record_to_a3m_sliced_with_lut_into(
+                        &ctx,
+                        rec,
+                        entry.seq_len,
+                        cols,
+                        &mut a3m_slice,
+                    )?;
+                    crate::service::AlignedSpanDto::from(core_span)
                 }
-            }
+            };
 
             let accession = meta_index
                 .get_accession(seq_id)
@@ -574,6 +591,7 @@ fn decode_viewport_rows<S: VaultStorage>(
                     .unwrap_or(Percentage::FULL),
                 cov_to_centroid: Percentage::new(entry.cov_to_centroid).unwrap_or(Percentage::FULL),
                 seq_len: entry.seq_len,
+                aligned_span,
                 a3m_slice,
             })
         })

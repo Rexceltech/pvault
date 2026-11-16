@@ -178,11 +178,42 @@ fn apply_pdb_metadata_line(
             }
             chain_entry.ref_align.merge_earliest(align);
         }
+    } else if line.starts_with("SEQRES") {
+        apply_pdb_seqres_line(line, meta);
     } else if let Some(rest) = line.strip_prefix("MODEL ")
         && let Some(tok) = rest.split_ascii_whitespace().next()
         && let Ok(m) = tok.parse::<u16>()
     {
         *current_model_num = m.max(1);
+    }
+}
+
+#[inline]
+fn apply_pdb_seqres_line(line: &str, meta: &mut ExtractedStructureMeta) {
+    let bytes = line.as_bytes();
+    if bytes.len() < 17 {
+        return;
+    }
+    let Some(num_res) = parse_i32_fast_bytes(&bytes[13..17]) else {
+        return;
+    };
+    let Ok(n) = u32::try_from(num_res) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let chain_str = if bytes[11] <= b' ' {
+        "A"
+    } else {
+        std::str::from_utf8(&bytes[11..12]).unwrap_or("A")
+    };
+    let ce = meta.upsert_chain_mut(chain_str);
+    if ce.full_chain_len == 0 {
+        ce.full_chain_len = n;
+    }
+    if meta.full_chain_len == 0 {
+        meta.full_chain_len = n;
     }
 }
 

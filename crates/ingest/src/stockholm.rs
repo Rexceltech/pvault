@@ -525,12 +525,11 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
         .remove(&centroid_name)
         .unwrap_or_default()
         .into_description_and_tax(&centroid_name);
-    members.push(IngestMember::centroid(
-        centroid_name,
-        c_desc,
-        c_tax,
-        u16::try_from(centroid_len)?,
-    ));
+    let c_termini = resolve_stockholm_termini(&centroid_name, &c_desc);
+    members.push(
+        IngestMember::centroid(centroid_name, c_desc, c_tax, u16::try_from(centroid_len)?)
+            .with_termini(c_termini),
+    );
 
     for pos in 1..num_seqs {
         let orig_idx = if pos == medoid_idx { 0 } else { pos };
@@ -546,16 +545,20 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
             .remove(&name)
             .unwrap_or_default()
             .into_description_and_tax(&name);
+        let m_termini = resolve_stockholm_termini(&name, &desc);
 
-        members.push(IngestMember::aligned_member(
-            name,
-            desc,
-            tax,
-            encoded.seq_len,
-            encoded.pct_id,
-            encoded.cov,
-            encoded.delta,
-        ));
+        members.push(
+            IngestMember::aligned_member(
+                name,
+                desc,
+                tax,
+                encoded.seq_len,
+                encoded.pct_id,
+                encoded.cov,
+                encoded.delta,
+            )
+            .with_termini(m_termini),
+        );
     }
 
     drop(col_arena);
@@ -578,6 +581,19 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
         col_entropy_bins,
         members,
     })
+}
+
+#[inline]
+fn resolve_stockholm_termini(
+    accession: &str,
+    description: &str,
+) -> pvault_core::types::SequenceTermini {
+    pvault_storage::metadata::resolve_sequence_termini(
+        pvault_core::types::VaultEntityKind::DomainSlice,
+        accession,
+        description,
+        pvault_storage::metadata::global_uniprot_reference().as_deref(),
+    )
 }
 
 /// Infers [`PfamTier`] from a Stockholm filename (e.g. `Pfam-A.seed.gz`, `Pfam-A.rp15.gz`, `Pfam-A.rp35.gz`).
@@ -768,13 +784,17 @@ impl MultiTierClusterState {
             .remove(&centroid_name)
             .unwrap_or_default()
             .into_description_and_tax(&centroid_name);
+        let c_termini = resolve_stockholm_termini(&centroid_name, &c_desc);
         acc_to_idx.insert(centroid_name.clone(), 0);
-        members.push(IngestMember::centroid(
-            centroid_name.clone(),
-            c_desc,
-            c_tax,
-            u16::try_from(centroid_len)?,
-        ));
+        members.push(
+            IngestMember::centroid(
+                centroid_name.clone(),
+                c_desc,
+                c_tax,
+                u16::try_from(centroid_len)?,
+            )
+            .with_termini(c_termini),
+        );
         member_tiers.push(primary_bit);
 
         for pos in 1..num_primary {
@@ -794,17 +814,21 @@ impl MultiTierClusterState {
                 .remove(&name)
                 .unwrap_or_default()
                 .into_description_and_tax(&name);
+            let m_termini = resolve_stockholm_termini(&name, &desc);
             let idx = members.len();
             acc_to_idx.insert(name.clone(), idx);
-            members.push(IngestMember::aligned_member(
-                name,
-                desc,
-                tax,
-                encoded.seq_len,
-                encoded.pct_id,
-                encoded.cov,
-                encoded.delta,
-            ));
+            members.push(
+                IngestMember::aligned_member(
+                    name,
+                    desc,
+                    tax,
+                    encoded.seq_len,
+                    encoded.pct_id,
+                    encoded.cov,
+                    encoded.delta,
+                )
+                .with_termini(m_termini),
+            );
             member_tiers.push(primary_bit);
         }
 
@@ -861,17 +885,21 @@ impl MultiTierClusterState {
                 .remove(&name)
                 .unwrap_or_default()
                 .into_description_and_tax(&name);
+            let m_termini = resolve_stockholm_termini(&name, &desc);
             let idx = self.members.len();
             self.acc_to_idx.insert(name.clone(), idx);
-            self.members.push(IngestMember::aligned_member(
-                name,
-                desc,
-                tax,
-                encoded.seq_len,
-                encoded.pct_id,
-                encoded.cov,
-                encoded.delta,
-            ));
+            self.members.push(
+                IngestMember::aligned_member(
+                    name,
+                    desc,
+                    tax,
+                    encoded.seq_len,
+                    encoded.pct_id,
+                    encoded.cov,
+                    encoded.delta,
+                )
+                .with_termini(m_termini),
+            );
             self.member_tiers.push(tier_bit);
         }
         Ok(())

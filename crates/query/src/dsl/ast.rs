@@ -644,7 +644,7 @@ pub enum EvalCostTier {
 
 const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
 
-/// Closed 61-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
+/// Closed 66-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
 /// via niche optimization, `INV-DSL-CANONICAL-FIELDS-1`).
 ///
 /// Every filterable field in the `WHERE` Mini-DSL has exactly one canonical `snake_case` identifier
@@ -680,7 +680,7 @@ pub enum CanonicalFilterField {
     PctId = 20,
     Cov = 21,
     IsCentroid = 22,
-    // Tier 3A: 1D Biophysics & PROSITE Motifs (23 fields)
+    // Tier 3A: 1D Biophysics, Terminus Integrity & PROSITE Motifs (26 fields)
     Pi = 23,
     Charge = 24,
     Gravy = 25,
@@ -700,6 +700,8 @@ pub enum CanonicalFilterField {
     HasSignalPeptide = 59,
     CoiledCoils = 60,
     LongestIdr = 61,
+    HasIntactNTerm = 65,
+    HasIntactCTerm = 66,
     Motif = 37,
     NTermGravy = 38,
     CTermGravy = 39,
@@ -727,8 +729,8 @@ pub enum CanonicalFilterField {
 const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
 
 impl CanonicalFilterField {
-    /// Complete ordered list of all 64 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
-    pub const ALL: &'static [Self; 64] = &[
+    /// Complete ordered list of all 66 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 66] = &[
         Self::TaxId,
         Self::Clade,
         Self::Species,
@@ -772,6 +774,8 @@ impl CanonicalFilterField {
         Self::HasSignalPeptide,
         Self::CoiledCoils,
         Self::LongestIdr,
+        Self::HasIntactNTerm,
+        Self::HasIntactCTerm,
         Self::Motif,
         Self::NTermGravy,
         Self::CTermGravy,
@@ -843,6 +847,8 @@ impl CanonicalFilterField {
             Self::HasSignalPeptide => "has_signal_peptide",
             Self::CoiledCoils => "coiled_coils",
             Self::LongestIdr => "longest_idr",
+            Self::HasIntactNTerm => "has_intact_n_term",
+            Self::HasIntactCTerm => "has_intact_c_term",
             Self::Motif => "motif",
             Self::NTermGravy => "n_term_gravy",
             Self::CTermGravy => "c_term_gravy",
@@ -912,6 +918,8 @@ impl CanonicalFilterField {
             | Self::HasSignalPeptide
             | Self::CoiledCoils
             | Self::LongestIdr
+            | Self::HasIntactNTerm
+            | Self::HasIntactCTerm
             | Self::Motif
             | Self::NTermGravy
             | Self::CTermGravy
@@ -985,6 +993,8 @@ impl CanonicalFilterField {
             "has_signal_peptide" => Some(Self::HasSignalPeptide),
             "coiled_coils" => Some(Self::CoiledCoils),
             "longest_idr" => Some(Self::LongestIdr),
+            "has_intact_n_term" => Some(Self::HasIntactNTerm),
+            "has_intact_c_term" => Some(Self::HasIntactCTerm),
             "motif" => Some(Self::Motif),
             "n_term_gravy" => Some(Self::NTermGravy),
             "c_term_gravy" => Some(Self::CTermGravy),
@@ -2236,9 +2246,49 @@ impl TerminalWindowPredicate {
         );
         self.matches_metrics(m)
     }
+
+    /// Evaluates this predicate directly on a 5-bit packed sequence slice gated by biological
+    /// [`pvault_core::types::SequenceTermini`] intactness (`INV-TERMINUS-PREDICATE-GUARD-1`).
+    ///
+    /// When `!termini.has_terminus(self.terminus)`, raw `self` evaluates to `false` prior to any
+    /// outer `NOT (...)` boolean negation (`A OR NOT A == U`).
+    #[inline]
+    #[must_use]
+    pub fn matches_packed_with_termini(
+        &self,
+        packed_seq: &[u8],
+        seq_len: usize,
+        termini: pvault_core::types::SequenceTermini,
+    ) -> bool {
+        self.terminus.is_intact_in(termini) && self.matches_packed(packed_seq, seq_len)
+    }
+
+    /// Evaluates this predicate directly on a 5-bit packed `.p3d` residue slice gated by the
+    /// `.pvault` sequence's [`pvault_core::types::SequenceTermini`] (`INV-TERMINUS-PREDICATE-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub fn matches_p3d_residue_slice_with_termini(
+        &self,
+        slice: pvault_storage::p3d::P3dResidueSlice<'_>,
+        termini: pvault_core::types::SequenceTermini,
+    ) -> bool {
+        self.terminus.is_intact_in(termini) && self.matches_p3d_residue_slice(slice)
+    }
+
+    /// Evaluates this predicate on an unpacked `&[pvault_core::types::Residue]` sequence slice gated
+    /// by biological [`pvault_core::types::SequenceTermini`] intactness (`INV-TERMINUS-PREDICATE-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub fn matches_residues_with_termini(
+        &self,
+        seq: &[pvault_core::types::Residue],
+        termini: pvault_core::types::SequenceTermini,
+    ) -> bool {
+        self.terminus.is_intact_in(termini) && self.matches_residues(seq)
+    }
 }
 
-/// Closed sum type of all 34 filterable fields across Cost Tiers 0–3B.
+/// Closed sum type of all filterable fields across Cost Tiers 0–3B.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldPredicate {
     // --- Tier 0: Index & Bitmap Operations ---
@@ -2310,7 +2360,7 @@ pub enum FieldPredicate {
         polarity: PredicatePolarity,
     },
 
-    // --- Tier 3A: 1D Biophysical Properties & PROSITE Sequence Motifs ---
+    // --- Tier 3A: 1D Biophysical Properties, Terminus Integrity & PROSITE Sequence Motifs ---
     Biophysics1d {
         metric: BiophysicsMetric,
         pred: NumericPredicate<f32>,
@@ -2319,6 +2369,8 @@ pub enum FieldPredicate {
     HasSignalPeptide(bool),
     CoiledCoils(NumericPredicate<u8>),
     LongestIdr(NumericPredicate<u16>),
+    HasIntactNTerm(bool),
+    HasIntactCTerm(bool),
     TerminalBiophysics(TerminalWindowPredicate),
     PrositeMotif {
         pattern: Box<PrositePattern>,
@@ -2368,6 +2420,8 @@ impl FieldPredicate {
             | Self::HasSignalPeptide(_)
             | Self::CoiledCoils(_)
             | Self::LongestIdr(_)
+            | Self::HasIntactNTerm(_)
+            | Self::HasIntactCTerm(_)
             | Self::TerminalBiophysics(_)
             | Self::PrositeMotif { .. } => EvalCostTier::Tier3ABiophysics1D,
         }
@@ -2464,6 +2518,8 @@ impl FieldPredicate {
             Self::HasSignalPeptide(want) => Some(Self::HasSignalPeptide(!want)),
             Self::CoiledCoils(np) => Some(Self::CoiledCoils(np.invert_ord())),
             Self::LongestIdr(np) => Some(Self::LongestIdr(np.invert_ord())),
+            Self::HasIntactNTerm(want) => Some(Self::HasIntactNTerm(!want)),
+            Self::HasIntactCTerm(want) => Some(Self::HasIntactCTerm(!want)),
             _ => None,
         }
     }
@@ -2844,6 +2900,36 @@ impl FilterPageRequest {
     }
 }
 
+/// Serializable pair of biological N- and C-terminus intactness flags (`INV-SURFACE-KEY-PARITY-1`).
+///
+/// Flattened (`#[serde(flatten)]`) onto [`FilteredSeqRecordDto`] and `SequenceLookupRecordDto`
+/// so wire JSON emits top-level `"has_intact_n_term"` and `"has_intact_c_term"` booleans while
+/// modeling terminus intactness as a cohesive 2-bit domain carrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminiFlagsDto {
+    #[serde(default)]
+    pub has_intact_n_term: bool,
+    #[serde(default)]
+    pub has_intact_c_term: bool,
+}
+
+impl From<pvault_core::types::SequenceTermini> for TerminiFlagsDto {
+    #[inline]
+    fn from(termini: pvault_core::types::SequenceTermini) -> Self {
+        Self {
+            has_intact_n_term: termini.has_intact_n_term(),
+            has_intact_c_term: termini.has_intact_c_term(),
+        }
+    }
+}
+
+impl From<TerminiFlagsDto> for pvault_core::types::SequenceTermini {
+    #[inline]
+    fn from(dto: TerminiFlagsDto) -> Self {
+        Self::from_flags(dto.has_intact_n_term, dto.has_intact_c_term)
+    }
+}
+
 /// Paginated sequence record materialized via `RoaringBitmap::select(rank)` with 1D biophysical metrics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FilteredSeqRecordDto {
@@ -2863,7 +2949,23 @@ pub struct FilteredSeqRecordDto {
     pub pct_id_to_centroid: u8,
     pub cov_to_centroid: u8,
     pub has_3d: bool,
+    #[serde(default, flatten)]
+    pub termini: TerminiFlagsDto,
     pub biophysics: BiophysicsSummaryDto,
+}
+
+impl FilteredSeqRecordDto {
+    #[inline]
+    #[must_use]
+    pub const fn has_intact_n_term(&self) -> bool {
+        self.termini.has_intact_n_term
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_intact_c_term(&self) -> bool {
+        self.termini.has_intact_c_term
+    }
 }
 
 /// Closed 6-variant sort order for cluster-grouped `WHERE` filter results

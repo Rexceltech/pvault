@@ -188,10 +188,11 @@ impl StructureVaultReader<LocalP3dMmapStorage> {
     }
 
     /// Opens an input `.p3d` + `.p3d.p1d` vault exclusively for zero-redecode `merge-3d` upgrades,
-    /// tolerating a stale `Section 6 (SoaBiophysIndex)` layout on the input `.p1d` while keeping
-    /// all `.p3d` and `.p1d` header, footer, `.pvpack` envelope, and Sections 1–5 checks strict.
+    /// tolerating a stale `Section 6 (SoaBiophysIndex)` layout and legacy `PVAULT30` / `PVPACK10`
+    /// envelopes across the singleton `.p3d` 4-file quartet while keeping all header, footer,
+    /// CRC32C, and Sections 1–5 checks strict (`INV-MERGE3D-SINGLETON-MIGRATION-1`).
     pub fn open_path_for_merge(path: &Path) -> anyhow::Result<Self> {
-        let storage = LocalP3dMmapStorage::open(path)?;
+        let storage = LocalP3dMmapStorage::open_for_merge(path)?;
         Self::open_for_merge(storage)
     }
 }
@@ -322,6 +323,21 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         } else {
             super::format::P3dSourceFilter::AllSources
         }
+    }
+
+    /// Returns the `O(1)` biological [`SequenceTermini`] for `chain_id` from `companion_p1d`
+    /// `Section 6`, or `None` when `companion_p1d` was opened under `IgnoreMismatchForMerge`
+    /// against a legacy `PVAULT30` / `PVSOA20` index (`INV-TERMINUS-PROVENANCE-1`).
+    #[inline]
+    #[must_use]
+    pub fn chain_termini(
+        &self,
+        chain_id: P3dChainId,
+    ) -> Option<pvault_core::types::SequenceTermini> {
+        self.companion_p1d
+            .index_view()
+            .soa_biophys()
+            .map(|s| s.seq_termini(chain_id.get() as usize))
     }
 
     /// Explicitly verifies all `.p3d` and companion `.p3d.p1d` section CRC32C checksums.
@@ -1464,6 +1480,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 .saturating_add(ensemble.state0.polymer_span_len()),
         )
         .unwrap_or(u16::MAX);
+        let termini = self.companion_p1d.index_view().soa_biophys().map_or_else(
+            || {
+                crate::metadata::resolve_p3d_chain_termini(
+                    crate::metadata::P3dChainTerminiInput {
+                        span,
+                        gap_runs: &ensemble.state0.gap_runs,
+                        full_chain_len: 0,
+                        source,
+                        accession: &accession,
+                        secondary_accession: secondary_accession.as_deref(),
+                        description: &description,
+                    },
+                    crate::metadata::global_uniprot_reference().as_deref(),
+                )
+            },
+            |s| s.seq_termini(c_idx),
+        );
 
         Ok(ResolvedP3dChain {
             chain_id,
@@ -1474,6 +1507,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             seq_hash,
             span,
             full_chain_len,
+            termini,
             mean_plddt,
             mean_b_factor,
             col0_quality_q,

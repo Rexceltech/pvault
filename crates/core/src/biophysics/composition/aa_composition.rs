@@ -137,6 +137,19 @@ impl AaComposition {
         Some(Self::from_bins(&bins))
     }
 
+    /// Increments counts from a validated 32-bin 5-bit code histogram (`bins[26..32] == 0`),
+    /// saturating at `u16::MAX`.
+    #[inline]
+    pub(crate) fn add_code_histogram_u32(&mut self, bins: &[u32; 32]) {
+        for (slot, &add) in self.counts.iter_mut().zip(bins[..20].iter()) {
+            let clamped = u16::try_from(add).unwrap_or(u16::MAX);
+            *slot = slot.saturating_add(clamped);
+        }
+        let non_canon_add = bins[20] + bins[21] + bins[22] + bins[23] + bins[24] + bins[25];
+        let clamped_nc = u16::try_from(non_canon_add).unwrap_or(u16::MAX);
+        self.non_canonical = self.non_canonical.saturating_add(clamped_nc);
+    }
+
     /// Increments the count for `r`.
     #[inline]
     pub fn add_residue(&mut self, r: Residue) {

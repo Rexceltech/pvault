@@ -536,6 +536,7 @@ pub fn ingest_from_source_into_writer(
 ) -> anyhow::Result<usize> {
     match source {
         IngestSource::ColabFoldTsv { path } => {
+            writer.set_entity_kind(pvault_core::types::VaultEntityKind::FullLengthProtein);
             if let Some(quartet) = quartet_types::resolve_colabfold_tsv_quartet(path) {
                 return parse_colabfold_tsv_quartet_into_writer(&quartet, writer);
             }
@@ -546,6 +547,7 @@ pub fn ingest_from_source_into_writer(
             rp15_path,
             rp35_path,
         } => {
+            writer.set_entity_kind(pvault_core::types::VaultEntityKind::DomainSlice);
             let seed_reader = open_buffered_stream(seed_path)?;
             let rp15_reader = rp15_path.as_deref().map(open_buffered_stream).transpose()?;
             let rp35_reader = rp35_path.as_deref().map(open_buffered_stream).transpose()?;
@@ -557,6 +559,7 @@ pub fn ingest_from_source_into_writer(
             )
         }
         IngestSource::StockholmFile { path } => {
+            writer.set_entity_kind(pvault_core::types::VaultEntityKind::DomainSlice);
             let tier_mask = detect_pfam_tier_from_path(path).map_or(0, |t| t as u8);
             let reader = open_buffered_stream(path)?;
             parse_stockholm_stream(reader, |cluster| {
@@ -564,7 +567,10 @@ pub fn ingest_from_source_into_writer(
                 writer.add_cluster_with_tiers(cluster, &tiers)
             })
         }
-        _ => ingest_from_source(source, |cluster| writer.add_cluster(cluster)),
+        _ => {
+            writer.set_entity_kind(pvault_core::types::VaultEntityKind::FullLengthProtein);
+            ingest_from_source(source, |cluster| writer.add_cluster(cluster))
+        }
     }
 }
 
@@ -920,6 +926,19 @@ pub(crate) struct ClusterProfileAccumulator {
     pub(crate) members: Vec<IngestMember>,
 }
 
+#[inline]
+pub(crate) fn resolve_full_length_termini(
+    accession: &str,
+    description: &str,
+) -> pvault_core::types::SequenceTermini {
+    pvault_storage::metadata::resolve_sequence_termini(
+        pvault_core::types::VaultEntityKind::FullLengthProtein,
+        accession,
+        description,
+        pvault_storage::metadata::global_uniprot_reference().as_deref(),
+    )
+}
+
 impl ClusterProfileAccumulator {
     pub(crate) fn new(
         centroid: Vec<Residue>,
@@ -932,17 +951,10 @@ impl ClusterProfileAccumulator {
         let centroid_len_u16 = u16::try_from(centroid_len)?;
         let col_counts = AdaptiveColumnCounts::new(&centroid, member_cap);
         let mut members = Vec::with_capacity(member_cap.max(1));
-        members.push(IngestMember {
-            accession: c_acc,
-            description: c_desc,
-            tax_id: c_tax,
-            seq_len: centroid_len_u16,
-            pct_id_to_centroid: 100,
-            cov_to_centroid: 100,
-            delta_from_centroid: None,
-            pre_meta: None,
-            pre_biophys: None,
-        });
+        let c_termini = resolve_full_length_termini(&c_acc, &c_desc);
+        members.push(
+            IngestMember::centroid(c_acc, c_desc, c_tax, centroid_len_u16).with_termini(c_termini),
+        );
         Ok(Self {
             centroid,
             col_counts,
@@ -957,17 +969,19 @@ impl ClusterProfileAccumulator {
         tax_id: Option<TaxId>,
         encoded: EncodedMemberDelta,
     ) {
-        self.members.push(IngestMember {
-            accession,
-            description,
-            tax_id,
-            seq_len: encoded.seq_len,
-            pct_id_to_centroid: encoded.pct_id,
-            cov_to_centroid: encoded.cov,
-            delta_from_centroid: Some(encoded.delta),
-            pre_meta: None,
-            pre_biophys: None,
-        });
+        let m_termini = resolve_full_length_termini(&accession, &description);
+        self.members.push(
+            IngestMember::aligned_member(
+                accession,
+                description,
+                tax_id,
+                encoded.seq_len,
+                encoded.pct_id,
+                encoded.cov,
+                encoded.delta,
+            )
+            .with_termini(m_termini),
+        );
     }
 
     pub(crate) fn into_cluster(

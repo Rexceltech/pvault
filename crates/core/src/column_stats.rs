@@ -683,12 +683,15 @@ pub struct ColumnDistributionSummaryDto {
     pub bins_16_permille: [u16; 16],
 }
 
-/// Persisted exact or startup-sampled column selectivity histograms (`CDF`) for a 1D `.pvault` sequence vault
-/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-ZONE-LOW-SELECTIVITY-BYPASS`, `INV-EXACT-INGEST-COLUMN-STATS`).
+/// Persisted exact or startup-sampled column selectivity histograms (`CDF`) and exact terminus
+/// intactness summary counts for a 1D `.pvault` sequence vault
+/// (`INV-HIST-BLOCK64-STRATIFIED-SAMPLE-1`, `INV-ZONE-LOW-SELECTIVITY-BYPASS`,
+/// `INV-EXACT-INGEST-COLUMN-STATS`, `INV-TERMINUS-SIMD64-1`).
 ///
 /// Tracks all 16 `SoaBiophysView` sequence columns, the 15 planar multi-member cluster zone
-/// min/max columns (`zone_min_cdf` / `zone_max_cdf`), plus `seq_len`, `mw_deca`, `cluster_size`,
-/// `pct_id`, and `cov` (`51 * 514 = 26,214 bytes`).
+/// min/max columns (`zone_min_cdf` / `zone_max_cdf`), `seq_len`, `mw_deca`, `cluster_size`,
+/// `pct_id`, and `cov` (`51 * 514 = 26,214 bytes`), plus exact ingest-computed terminus
+/// intactness permilles and `u64` counts (`22 bytes`, total `26,236 bytes`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VaultColumnStats {
@@ -700,14 +703,61 @@ pub struct VaultColumnStats {
     pub cluster_size_cdf: ColumnCdf256,
     pub pct_id_cdf: ColumnCdf256,
     pub cov_cdf: ColumnCdf256,
+    /// Fraction of sequences with `has_intact_n_term == true` in permille (`0..=1000`).
+    pub intact_n_term_permille: u16,
+    /// Fraction of sequences with `has_intact_c_term == true` in permille (`0..=1000`).
+    pub intact_c_term_permille: u16,
+    /// Little-endian `u16` words of the exact `u64` count of sequences with `has_intact_n_term == true`.
+    pub intact_n_term_count_words: [u16; 4],
+    /// Little-endian `u16` words of the exact `u64` count of sequences with `has_intact_c_term == true`.
+    pub intact_c_term_count_words: [u16; 4],
+    /// `1` when exact terminus intactness stats were populated at ingest, `0` when unpopulated (`EMPTY`).
+    pub termini_stats_populated: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<VaultColumnStats>() == 26_214);
+const _: () = assert!(core::mem::size_of::<VaultColumnStats>() == 26_236);
 const _: () = assert!(core::mem::align_of::<VaultColumnStats>() == 2);
 
 impl Default for VaultColumnStats {
     fn default() -> Self {
         Self::EMPTY
+    }
+}
+
+#[inline]
+const fn u64_to_u16_le_words(val: u64) -> [u16; 4] {
+    [
+        (val & 0xFFFF) as u16,
+        ((val >> 16) & 0xFFFF) as u16,
+        ((val >> 32) & 0xFFFF) as u16,
+        ((val >> 48) & 0xFFFF) as u16,
+    ]
+}
+
+#[inline]
+const fn u64_from_u16_le_words(w: [u16; 4]) -> u64 {
+    (w[0] as u64) | ((w[1] as u64) << 16) | ((w[2] as u64) << 32) | ((w[3] as u64) << 48)
+}
+
+#[inline]
+const fn ratio_permille_u64(count: u64, total: u64) -> u16 {
+    if total == 0 || count == 0 {
+        return 0;
+    }
+    if count >= total {
+        return 1000;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "0 < count < total guarantees ((count as u128) * 1000) / (total as u128) is in 0..=1000"
+    )]
+    let raw = (((count as u128) * 1000) / (total as u128)) as u16;
+    if raw == 0 {
+        1
+    } else if raw >= 1000 {
+        999
+    } else {
+        raw
     }
 }
 
@@ -727,6 +777,112 @@ impl VaultColumnStats {
             cluster_size_cdf: ColumnCdf256::EMPTY,
             pct_id_cdf: ColumnCdf256::EMPTY,
             cov_cdf: ColumnCdf256::EMPTY,
+            intact_n_term_permille: 0,
+            intact_c_term_permille: 0,
+            intact_n_term_count_words: [0; 4],
+            intact_c_term_count_words: [0; 4],
+            termini_stats_populated: 0,
+        }
+    }
+
+    /// Populates exact whole-vault terminus intactness counts and permille selectivities (`INV-TERMINUS-SIMD64-1`).
+    #[inline]
+    #[must_use]
+    pub const fn with_termini_counts(
+        mut self,
+        total_seqs: u64,
+        intact_n_count: u64,
+        intact_c_count: u64,
+    ) -> Self {
+        self.intact_n_term_permille = ratio_permille_u64(intact_n_count, total_seqs);
+        self.intact_c_term_permille = ratio_permille_u64(intact_c_count, total_seqs);
+        self.intact_n_term_count_words = u64_to_u16_le_words(intact_n_count);
+        self.intact_c_term_count_words = u64_to_u16_le_words(intact_c_count);
+        self.termini_stats_populated = 1;
+        self
+    }
+
+    /// Returns the exact count of sequences with `has_intact_n_term == true`, if populated.
+    #[inline]
+    #[must_use]
+    pub const fn intact_n_term_count(&self) -> Option<u64> {
+        if self.termini_stats_populated != 0 {
+            Some(u64_from_u16_le_words(self.intact_n_term_count_words))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the exact count of sequences with `has_intact_c_term == true`, if populated.
+    #[inline]
+    #[must_use]
+    pub const fn intact_c_term_count(&self) -> Option<u64> {
+        if self.termini_stats_populated != 0 {
+            Some(u64_from_u16_le_words(self.intact_c_term_count_words))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff exact terminus stats are populated and every sequence (`total_seqs`) has `has_intact_n_term == true`.
+    #[inline]
+    #[must_use]
+    pub const fn is_all_n_term_intact(&self, total_seqs: u64) -> bool {
+        match self.intact_n_term_count() {
+            Some(cnt) => cnt == total_seqs,
+            None => false,
+        }
+    }
+
+    /// Returns `true` iff exact terminus stats are populated and zero sequences have `has_intact_n_term == true`.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero_n_term_intact(&self) -> bool {
+        matches!(self.intact_n_term_count(), Some(0))
+    }
+
+    /// Returns `true` iff exact terminus stats are populated and every sequence (`total_seqs`) has `has_intact_c_term == true`.
+    #[inline]
+    #[must_use]
+    pub const fn is_all_c_term_intact(&self, total_seqs: u64) -> bool {
+        match self.intact_c_term_count() {
+            Some(cnt) => cnt == total_seqs,
+            None => false,
+        }
+    }
+
+    /// Returns `true` iff exact terminus stats are populated and zero sequences have `has_intact_c_term == true`.
+    #[inline]
+    #[must_use]
+    pub const fn is_zero_c_term_intact(&self) -> bool {
+        matches!(self.intact_c_term_count(), Some(0))
+    }
+
+    /// Estimates the sequence-level survival fraction in permille (`0..=1000`) for `has_intact_n_term == expected`.
+    #[inline]
+    #[must_use]
+    pub const fn estimate_intact_n_term_survival_permille(&self, expected: bool) -> u16 {
+        if self.termini_stats_populated == 0 {
+            return 500;
+        }
+        if expected {
+            self.intact_n_term_permille
+        } else {
+            1000u16.saturating_sub(self.intact_n_term_permille)
+        }
+    }
+
+    /// Estimates the sequence-level survival fraction in permille (`0..=1000`) for `has_intact_c_term == expected`.
+    #[inline]
+    #[must_use]
+    pub const fn estimate_intact_c_term_survival_permille(&self, expected: bool) -> u16 {
+        if self.termini_stats_populated == 0 {
+            return 500;
+        }
+        if expected {
+            self.intact_c_term_permille
+        } else {
+            1000u16.saturating_sub(self.intact_c_term_permille)
         }
     }
 

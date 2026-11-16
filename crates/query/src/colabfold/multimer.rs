@@ -1141,12 +1141,20 @@ fn project_candidate_tuple_row<S: VaultStorage>(
             q_to_c,
             block_bytes,
         };
-        ctx.reader
-            .project_member_to_query_a3m_into(&tctx, cand.seq_id, None, &mut concat_a3m)?;
+        let (_, row_span) = ctx.reader.project_member_to_query_a3m_into(
+            &tctx,
+            cand.seq_id,
+            None,
+            &mut concat_a3m,
+        )?;
         member_seq_ids.push(cand.seq_id);
-        let part_hdr = ctx
-            .reader
-            .format_member_a3m_header(cand.seq_id, ctx.header_format);
+        let seq_len = ctx.view.seq_entry(cand.seq_id).map_or(0, |e| e.seq_len);
+        let part_hdr = ctx.reader.format_member_a3m_header_with_span(
+            cand.seq_id,
+            seq_len,
+            row_span,
+            ctx.header_format,
+        );
         let token = part_hdr.split_whitespace().next().unwrap_or(&part_hdr);
         header_parts.push(token.to_owned());
     }

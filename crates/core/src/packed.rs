@@ -247,6 +247,92 @@ pub fn unpack_residues_5bit_into(packed: &[u8], len: usize, out: &mut Vec<Residu
     unpack_5bit_symbols_into(packed, len, out)
 }
 
+/// Appends `len` residues unpacked from `packed` onto the end of `out` without clearing existing
+/// elements (`INV-PVPACK-OVERHANG-1`). Rolls back `out` to its original length and returns `false`
+/// if `packed` is shorter than `packed_5bit_byte_len(len)` or contains an invalid 5-bit code (`26..=31`).
+pub fn append_unpacked_residues_5bit_into(
+    packed: &[u8],
+    len: usize,
+    out: &mut Vec<Residue>,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let needed = packed_5bit_byte_len(len);
+    if packed.len() < needed {
+        return false;
+    }
+    let orig_len = out.len();
+    let full_groups = len / 8;
+    let full_syms = full_groups * 8;
+    let full_bytes = full_groups * 5;
+    out.reserve(len);
+    out.resize(orig_len + full_syms, Residue::A);
+
+    let (src_chunks, _) = packed[..full_bytes].as_chunks::<5>();
+    let (dst_chunks, _) = out[orig_len..orig_len + full_syms].as_chunks_mut::<8>();
+    for (b, dst) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+        let Some(block) = decode_8_residues_swar(w) else {
+            out.truncate(orig_len);
+            return false;
+        };
+        *dst = block;
+    }
+    let rem = len % 8;
+    if rem > 0 && !unpack_5bit_symbols_tail(&packed[full_bytes..needed], rem, out) {
+        out.truncate(orig_len);
+        return false;
+    }
+    true
+}
+
+/// Validates and accumulates `len` 5-bit packed residues from `packed` into an [`crate::biophysics::AaComposition`]
+/// (`0` heap allocations, `INV-PVPACK-OVERHANG-1`). Returns `false` if `packed` is shorter than
+/// `packed_5bit_byte_len(len)` or contains any invalid 5-bit residue code (`26..=31`).
+pub fn accumulate_packed_5bit_into_aa_composition(
+    packed: &[u8],
+    len: usize,
+    comp: &mut crate::biophysics::AaComposition,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let needed = packed_5bit_byte_len(len);
+    if packed.len() < needed {
+        return false;
+    }
+    let mut bins = [0u32; 32];
+    let full_groups = len / 8;
+    let full_bytes = full_groups * 5;
+    for b in packed[..full_bytes].as_chunks::<5>().0 {
+        let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+        bins[(w & 0x1F) as usize] += 1;
+        bins[((w >> 5) & 0x1F) as usize] += 1;
+        bins[((w >> 10) & 0x1F) as usize] += 1;
+        bins[((w >> 15) & 0x1F) as usize] += 1;
+        bins[((w >> 20) & 0x1F) as usize] += 1;
+        bins[((w >> 25) & 0x1F) as usize] += 1;
+        bins[((w >> 30) & 0x1F) as usize] += 1;
+        bins[((w >> 35) & 0x1F) as usize] += 1;
+    }
+    let rem = len % 8;
+    if rem > 0 {
+        let mut tail_buf = [0u8; 8];
+        let tail_slice = &packed[full_bytes..needed];
+        tail_buf[..tail_slice.len()].copy_from_slice(tail_slice);
+        let w = u64::from_le_bytes(tail_buf);
+        for i in 0..rem {
+            bins[((w >> (i * 5)) & 0x1F) as usize] += 1;
+        }
+    }
+    if (bins[26] | bins[27] | bins[28] | bins[29] | bins[30] | bins[31]) != 0 {
+        return false;
+    }
+    comp.add_code_histogram_u32(&bins);
+    true
+}
+
 /// Unpacks `len` residues from a 5-bit packed byte slice into `Vec<Residue>`.
 #[must_use]
 pub fn unpack_residues_5bit(packed: &[u8], len: usize) -> Option<Vec<Residue>> {

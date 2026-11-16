@@ -982,7 +982,7 @@ impl MaterializeMsaParams {
 fn schema_vault_overview() -> Value {
     json!({
         "name": "pvault_vault_overview",
-        "description": "Inspect vault counts, default_vault, registered_vaults, and vault_groups.",
+        "description": "Inspect vault entity_kind, counts, default_vault, registered_vaults, and vault_groups.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -996,7 +996,7 @@ fn schema_vault_overview() -> Value {
 fn schema_lookup_accession() -> Value {
     json!({
         "name": "pvault_lookup_accession",
-        "description": "Lookup records by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
+        "description": "Lookup records (full sequence, termini intactness, aligned_span) by accession, stem, prefix, seq_id, seq_hash, or domain_architecture.",
         "inputSchema": {
             "type": "object",
             "required": ["query"],

@@ -23,3 +23,6 @@ mod wave4_arath_polish;
 
 #[path = "integration/wave5_public_corpus.rs"]
 mod wave5_public_corpus;
+
+#[path = "integration/full_length_termini_oracle.rs"]
+mod full_length_termini_oracle;

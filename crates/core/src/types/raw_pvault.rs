@@ -133,8 +133,136 @@ pub struct RawSectionDescriptor {
 
 const _: () = assert!(core::mem::size_of::<RawSectionDescriptor>() == 24);
 
-/// 8-byte ASCII magic signature for `.pvault` (`PVAULT30`, `INV-FORMAT-VER-3`).
-pub const PVAULT_MAGIC: [u8; 8] = *b"PVAULT30";
+/// 8-byte ASCII magic signature for `.pvault` (`PVAULT31`, `INV-FORMAT-VER-31`).
+pub const PVAULT_MAGIC: [u8; 8] = *b"PVAULT31";
+
+/// Legacy 8-byte `.pvault` magic (`PVAULT30`), accepted **exclusively** by fail-closed
+/// `BiophysSchemaPolicy::IgnoreMismatchForMerge` singleton `.p3d.p1d` migration (`INV-MERGE3D-SINGLETON-MIGRATION-1`).
+pub const PVAULT30_LEGACY_MAGIC: [u8; 8] = *b"PVAULT30";
+
+/// Closed 1-byte domain discriminator (`#[repr(u8)]`) stored in `Section 0` `RawHeader.entity_kind`
+/// declaring whether each `SeqId` represents a full-length protein chain or an excised domain slice (`INV-ENTITY-KIND-1`).
+#[repr(u8)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultEntityKind {
+    /// Full-length gene-product or cluster sequence (`sprot`, `uniref30`, `colabfold_envdb`, FASTA).
+    #[default]
+    FullLengthProtein = 0,
+    /// Domain-cropped sequence slice (`pfam_a` Stockholm, `.p3d.p1d` structural chains).
+    DomainSlice = 1,
+}
+
+impl VaultEntityKind {
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::FullLengthProtein),
+            1 => Some(Self::DomainSlice),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullLengthProtein => "full_length_protein",
+            Self::DomainSlice => "domain_slice",
+        }
+    }
+}
+
+/// Cohesive 2-bit packed value type encoding biological N- and C-terminus intactness
+/// (`bit 0 = intact_n_term`, `bit 1 = intact_c_term`, `INV-TERMINUS-PROVENANCE-1`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SequenceTermini(u8);
+
+impl SequenceTermini {
+    /// Neither biological terminus is known intact (`0b00`, e.g. `(Fragment)` or internal slice).
+    pub const NONE: Self = Self(0b00);
+    /// Biological N-terminus (`pos 1`) is intact; C-terminus is truncated or unknown (`0b01`).
+    pub const INTACT_N: Self = Self(0b01);
+    /// Biological C-terminus is intact; N-terminus is truncated (`0b10`).
+    pub const INTACT_C: Self = Self(0b10);
+    /// Both biological N- and C-termini are intact (`0b11`).
+    pub const BOTH_INTACT: Self = Self(0b11);
+
+    /// Constructs [`SequenceTermini`] from `(has_intact_n_term, has_intact_c_term)`.
+    #[inline]
+    #[must_use]
+    pub const fn from_flags(has_intact_n_term: bool, has_intact_c_term: bool) -> Self {
+        let mut bits = 0u8;
+        if has_intact_n_term {
+            bits |= 0b01;
+        }
+        if has_intact_c_term {
+            bits |= 0b10;
+        }
+        Self(bits)
+    }
+
+    /// Constructs [`SequenceTermini`] from raw 2-bit representation (`0b00..=0b11`),
+    /// returning `None` if bits `2..=7 != 0`.
+    #[inline]
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits <= 0b11 { Some(Self(bits)) } else { None }
+    }
+
+    /// Raw 2-bit mask (`0b00..=0b11`).
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// `true` iff residue `0` (`1`-based pos `1`) is the native biological N-terminus.
+    #[inline]
+    #[must_use]
+    pub const fn has_intact_n_term(self) -> bool {
+        (self.0 & 0b01) != 0
+    }
+
+    /// `true` iff the final residue is the native biological C-terminus.
+    #[inline]
+    #[must_use]
+    pub const fn has_intact_c_term(self) -> bool {
+        (self.0 & 0b10) != 0
+    }
+
+    /// `true` iff both biological N- and C-termini are intact (`0b11`).
+    #[inline]
+    #[must_use]
+    pub const fn is_both_intact(self) -> bool {
+        self.0 == 0b11
+    }
+
+    /// Narrows terminus intactness when slicing `0..orig_len` down to `start_0based..end_0based_excl`.
+    #[inline]
+    #[must_use]
+    pub const fn slice_subrange(
+        self,
+        start_0based: usize,
+        end_0based_excl: usize,
+        orig_len: usize,
+    ) -> Self {
+        Self::from_flags(
+            start_0based == 0 && self.has_intact_n_term(),
+            end_0based_excl == orig_len && self.has_intact_c_term(),
+        )
+    }
+}
 
 /// Stride (`64` multi-member clusters) for `delta_checkpoints: [u64; num_multi_clusters.div_ceil(64)]`
 /// inside Section 1 (`ClusterDir`, `INV-CLUSTER-DIR-HOT-CSR`).
@@ -319,20 +447,25 @@ impl ClusterDeltaOffset {
     }
 }
 
+/// Escape sentinel (`0xFFFF`) in `Section 2` `member_delta_lens` and `RawSeqEntry.local_delta_len`
+/// indicating that the exact `u32` byte length (`>= 65,535 B`) is stored in the trailing sparse
+/// escape table (`INV-SEQ-DIR-LARGE-RECORD-ESCAPE`).
+pub const LARGE_MEMBER_DELTA_ESCAPE_SENTINEL: u16 = u16::MAX;
+
 /// Closed Algebraic Data Type representing a sequence's storage role inside its owning cluster.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ClusterMemberRole {
     /// The cluster medoid/centroid (`seq_id.get() == cluster.first_seq_id`), whose sequence is stored in Section 3.
     Centroid,
-    /// A non-centroid member whose rANS delta record occupies `offset..offset + byte_len` within the cluster's Section 5 delta block.
+    /// A non-centroid member whose `PVPACK11` framed delta record occupies `offset..offset + byte_len` within the cluster's Section 7 delta block.
     DeltaRecord {
         offset: ClusterDeltaOffset,
-        byte_len: u16,
+        byte_len: u32,
     },
 }
 
 impl ClusterMemberRole {
-    /// Slices this member's rANS record from the cluster's `block_bytes` (`None` if `Centroid` or out of bounds).
+    /// Slices this member's framed delta record from the cluster's `block_bytes` (`None` if `Centroid` or out of bounds).
     #[inline]
     #[must_use]
     pub fn slice_from_block(self, block_bytes: &[u8]) -> Option<&[u8]> {
@@ -340,7 +473,8 @@ impl ClusterMemberRole {
             Self::Centroid => None,
             Self::DeltaRecord { offset, byte_len } => {
                 let start = offset.as_usize();
-                let end = start.checked_add(usize::from(byte_len))?;
+                let len = usize::try_from(byte_len).ok()?;
+                let end = start.checked_add(len)?;
                 block_bytes.get(start..end)
             }
         }
@@ -380,9 +514,9 @@ pub const fn aligned_seq_checkpoints_byte_len(num_non_centroids: usize) -> usize
     (bytes + 63) & !63
 }
 
-/// Computes the exact byte length of Section 2 (`PVAULT30` `INV-SEQ-DIR-PLANAR-MEMBERS`:
+/// Computes the exact byte length of Section 2 (`PVAULT31` `INV-SEQ-DIR-PLANAR-MEMBERS`:
 /// `pad64([u16; num_seqs])` + `pad64([u16; M])` + `pad64([u8; M])` + `pad64([u8; M])` +
-/// `pad64([ClusterDeltaOffset; M.div_ceil(16)])`).
+/// `pad64([ClusterDeltaOffset; M.div_ceil(16)])`), excluding any trailing large-record escape table.
 #[inline]
 #[must_use]
 pub const fn expected_seq_dir_v2_byte_len(num_seqs: usize, num_non_centroids: usize) -> usize {
@@ -393,6 +527,35 @@ pub const fn expected_seq_dir_v2_byte_len(num_seqs: usize, num_non_centroids: us
             + aligned_member_delta_lens_byte_len(num_non_centroids)
             + (2 * aligned_member_u8_col_byte_len(num_non_centroids))
             + aligned_seq_checkpoints_byte_len(num_non_centroids)
+    }
+}
+
+/// Computes the 64-byte-aligned trailing escape table byte length in Section 2
+/// (`0 B` when `escape_count == 0`, else `64 B` header + `pad64(escape_count * 8)`, `INV-SEQ-DIR-LARGE-RECORD-ESCAPE`).
+#[inline]
+#[must_use]
+pub const fn aligned_large_delta_escape_table_byte_len(escape_count: usize) -> usize {
+    if escape_count == 0 {
+        0
+    } else {
+        let entries_bytes = escape_count * 8;
+        64 + ((entries_bytes + 63) & !63)
+    }
+}
+
+/// Computes the exact byte length of Section 2 including `escape_count` (`>= 65,535 B`) records.
+#[inline]
+#[must_use]
+pub const fn expected_seq_dir_v2_byte_len_with_escapes(
+    num_seqs: usize,
+    num_non_centroids: usize,
+    escape_count: usize,
+) -> usize {
+    if num_seqs == 0 {
+        0
+    } else {
+        expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids)
+            + aligned_large_delta_escape_table_byte_len(escape_count)
     }
 }
 
@@ -783,14 +946,46 @@ impl BiophysColumnMask {
     }
 }
 
-/// 8-byte magic identifier for the Phase 2 `SoA` Biophysics Directory (`"PVSOA20\0"`).
-pub const PVSOA_BIOPHYS_MAGIC: [u8; 8] = *b"PVSOA20\0";
+/// 8-byte magic identifier for the `PVAULT31` `SoA` Biophysics & Terminus Directory (`"PVSOA21\0"`).
+pub const PVSOA_BIOPHYS_MAGIC: [u8; 8] = *b"PVSOA21\0";
+
+/// Legacy 8-byte magic identifier for `PVAULT30` `SoA` Biophysics Directory (`"PVSOA20\0"`),
+/// retained strictly for fail-closed singleton `.p3d.p1d` inspection under `IgnoreMismatchForMerge`.
+pub const PVSOA20_LEGACY_MAGIC: [u8; 8] = *b"PVSOA20\0";
 
 /// 8-byte magic identifier for the Phase 2 Domain/Tier Sidecar (`"PVDOM20\0"`).
 pub const PVDOM_SIDECAR_MAGIC: [u8; 8] = *b"PVDOM20\0";
 
-/// Number of `1 B/seq` planar columns in `SoaBiophysView` (`14`).
+/// Number of `1 B/seq` planar columns in `SoaBiophysView` (`16`).
 pub const BIOPHYS_SOA_COLUMN_COUNT: usize = BiophysicsColumnId::COUNT;
+
+/// Cluster termini zone bit (`bit 0`): at least one member in the cluster has `has_intact_n_term == true`.
+pub const CLUSTER_TERMINI_ZONE_ANY_N_TRUE: u8 = 1 << 0;
+/// Cluster termini zone bit (`bit 1`): at least one member in the cluster has `has_intact_n_term == false`.
+pub const CLUSTER_TERMINI_ZONE_ANY_N_FALSE: u8 = 1 << 1;
+/// Cluster termini zone bit (`bit 2`): at least one member in the cluster has `has_intact_c_term == true`.
+pub const CLUSTER_TERMINI_ZONE_ANY_C_TRUE: u8 = 1 << 2;
+/// Cluster termini zone bit (`bit 3`): at least one member in the cluster has `has_intact_c_term == false`.
+pub const CLUSTER_TERMINI_ZONE_ANY_C_FALSE: u8 = 1 << 3;
+/// Valid 4-bit mask (`0x0F`) for entries in `cluster_termini_zones`.
+pub const CLUSTER_TERMINI_ZONE_VALID_MASK: u8 = 0x0F;
+
+/// Converts a single member's [`SequenceTermini`] into its 4-bit `cluster_termini_zones` contribution.
+#[inline]
+#[must_use]
+pub const fn member_termini_zone_bits(termini: SequenceTermini) -> u8 {
+    let n_bit = if termini.has_intact_n_term() {
+        CLUSTER_TERMINI_ZONE_ANY_N_TRUE
+    } else {
+        CLUSTER_TERMINI_ZONE_ANY_N_FALSE
+    };
+    let c_bit = if termini.has_intact_c_term() {
+        CLUSTER_TERMINI_ZONE_ANY_C_TRUE
+    } else {
+        CLUSTER_TERMINI_ZONE_ANY_C_FALSE
+    };
+    n_bit | c_bit
+}
 
 /// 16-byte descriptor for a single `1 B/seq` column inside `SoaBiophysArena` (`INV-P2-SOA-SIMD`).
 #[repr(C, align(8))]
@@ -811,7 +1006,7 @@ pub struct RawBiophysColumnDesc {
 const _: () = assert!(core::mem::size_of::<RawBiophysColumnDesc>() == 16);
 const _: () = assert!(core::mem::align_of::<RawBiophysColumnDesc>() == 8);
 
-/// 320-byte (`5 CPU cache lines`) header at the start of `SectionKind::BiophysIndex` in `PVAULT20`.
+/// 320-byte (`5 CPU cache lines`) header at the start of `SectionKind::BiophysIndex` in `PVAULT31` (`PVSOA21`).
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSoaBiophysHeader {
@@ -820,7 +1015,13 @@ pub struct RawSoaBiophysHeader {
     pub num_multi_clusters: u64,
     pub zones_offset: u64,
     pub columns: [RawBiophysColumnDesc; BiophysicsColumnId::COUNT],
-    pub reserved: [u8; 32],
+    /// 64-byte-aligned byte offset to `intact_n_term_bits: [u64; ceil(num_seqs / 64)]`.
+    pub intact_n_term_bits_offset: u64,
+    /// 64-byte-aligned byte offset to `intact_c_term_bits: [u64; ceil(num_seqs / 64)]`.
+    pub intact_c_term_bits_offset: u64,
+    /// 64-byte-aligned byte offset to `cluster_termini_zones: [u8; align64(num_multi_clusters)]`.
+    pub cluster_termini_zones_offset: u64,
+    pub reserved: [u8; 8],
 }
 
 const _: () = assert!(core::mem::size_of::<RawSoaBiophysHeader>() == 320);
@@ -961,6 +1162,67 @@ pub const fn soa_biophys_zones_byte_len(num_multi_clusters: usize) -> usize {
     }
 }
 
+/// Computes the 64-byte aligned byte length of a `[u64; ceil(num_seqs / 64)]` terminus intactness
+/// bit-plane (`0` when `num_seqs == 0`, `INV-TERMINUS-SIMD64-1`).
+#[inline]
+#[must_use]
+pub const fn aligned_soa_bitplane_byte_len(num_seqs: usize) -> usize {
+    if num_seqs == 0 {
+        0
+    } else {
+        let num_words = num_seqs.div_ceil(64);
+        aligned_soa_column_byte_len(num_words * core::mem::size_of::<u64>())
+    }
+}
+
+/// Computes the 64-byte aligned byte length of `cluster_termini_zones: [u8; align64(num_multi_clusters)]`
+/// (`0` when `num_multi_clusters == 0`, `INV-TERMINUS-SIMD64-1`).
+#[inline]
+#[must_use]
+pub const fn aligned_cluster_termini_zones_byte_len(num_multi_clusters: usize) -> usize {
+    if num_multi_clusters == 0 {
+        0
+    } else {
+        aligned_soa_column_byte_len(num_multi_clusters)
+    }
+}
+
+/// Computes the 64-byte aligned byte offset where `intact_n_term_bits` begins inside `SectionKind::BiophysIndex`.
+#[inline]
+#[must_use]
+pub const fn soa_intact_n_term_bits_offset(
+    num_seqs: usize,
+    num_multi_clusters: usize,
+    multi_member_seq_end: usize,
+) -> usize {
+    soa_biophys_zones_offset(num_seqs, multi_member_seq_end)
+        + soa_biophys_zones_byte_len(num_multi_clusters)
+}
+
+/// Computes the 64-byte aligned byte offset where `intact_c_term_bits` begins inside `SectionKind::BiophysIndex`.
+#[inline]
+#[must_use]
+pub const fn soa_intact_c_term_bits_offset(
+    num_seqs: usize,
+    num_multi_clusters: usize,
+    multi_member_seq_end: usize,
+) -> usize {
+    soa_intact_n_term_bits_offset(num_seqs, num_multi_clusters, multi_member_seq_end)
+        + aligned_soa_bitplane_byte_len(num_seqs)
+}
+
+/// Computes the 64-byte aligned byte offset where `cluster_termini_zones` begins inside `SectionKind::BiophysIndex`.
+#[inline]
+#[must_use]
+pub const fn soa_cluster_termini_zones_offset(
+    num_seqs: usize,
+    num_multi_clusters: usize,
+    multi_member_seq_end: usize,
+) -> usize {
+    soa_intact_c_term_bits_offset(num_seqs, num_multi_clusters, multi_member_seq_end)
+        + aligned_soa_bitplane_byte_len(num_seqs)
+}
+
 /// 64-byte cache-line-aligned on-disk wrapper around [`crate::column_stats::VaultColumnStats`]
 /// (`26,240 B = 410 * 64 B`, `INV-EXACT-INGEST-COLUMN-STATS`), persisted at the tail of
 /// `SectionKind::BiophysIndex` so `VaultReader::open` and `VaultReader::column_stats` execute a
@@ -969,7 +1231,7 @@ pub const fn soa_biophys_zones_byte_len(num_multi_clusters: usize) -> usize {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawVaultColumnStats {
     pub stats: crate::column_stats::VaultColumnStats,
-    pub reserved: [u8; 26],
+    pub reserved: [u8; 4],
 }
 
 const _: () = assert!(core::mem::size_of::<RawVaultColumnStats>() == 26_240);
@@ -985,7 +1247,7 @@ impl Default for RawVaultColumnStats {
 impl RawVaultColumnStats {
     pub const EMPTY: Self = Self {
         stats: crate::column_stats::VaultColumnStats::EMPTY,
-        reserved: [0; 26],
+        reserved: [0; 4],
     };
 
     #[inline]
@@ -993,13 +1255,13 @@ impl RawVaultColumnStats {
     pub const fn from_stats(stats: crate::column_stats::VaultColumnStats) -> Self {
         Self {
             stats,
-            reserved: [0; 26],
+            reserved: [0; 4],
         }
     }
 }
 
 /// Computes the 64-byte aligned byte offset where [`RawVaultColumnStats`] begins inside
-/// `SectionKind::BiophysIndex` (immediately after planar multi-member cluster zones).
+/// `SectionKind::BiophysIndex` (immediately after `cluster_termini_zones`).
 #[inline]
 #[must_use]
 pub const fn soa_biophys_column_stats_offset(
@@ -1007,12 +1269,13 @@ pub const fn soa_biophys_column_stats_offset(
     num_multi_clusters: usize,
     multi_member_seq_end: usize,
 ) -> usize {
-    soa_biophys_zones_offset(num_seqs, multi_member_seq_end)
-        + soa_biophys_zones_byte_len(num_multi_clusters)
+    soa_cluster_termini_zones_offset(num_seqs, num_multi_clusters, multi_member_seq_end)
+        + aligned_cluster_termini_zones_byte_len(num_multi_clusters)
 }
 
-/// Computes the exact byte length of `SectionKind::BiophysIndex` (`PVAULT30`:
-/// `INV-ZONE-PLANAR-SOA`, `INV-SOA-COL13-SINGLETON`, & `INV-EXACT-INGEST-COLUMN-STATS`).
+/// Computes the exact byte length of `SectionKind::BiophysIndex` (`PVAULT31` / `PVSOA21`:
+/// `INV-ZONE-PLANAR-SOA`, `INV-SOA-COL13-SINGLETON`, `INV-TERMINUS-SIMD64-1`, &
+/// `INV-EXACT-INGEST-COLUMN-STATS`).
 #[inline]
 #[must_use]
 pub const fn expected_soa_biophys_index_byte_len(

@@ -227,16 +227,19 @@ fn test_wire_binary_roundtrip_viewport_tile_and_deleted_junctions() {
         ],
         member_rows: vec![WireViewportRow {
             seq_id: SeqId::new(10).unwrap(),
-            accession: "P12345.1/1-4".to_owned(),
+            accession: "P12345.1".to_owned(),
             tax_id: TaxId::new(9606),
             pct_id_to_centroid: Percentage::new(92).unwrap(),
             cov_to_centroid: Percentage::FULL,
-            seq_len: 4,
+            seq_len: 120,
+            align_start_1based: 15,
+            align_end_1based: 18,
             a3m_slice: b"MWVL".to_vec(),
         }],
     };
 
     let tile_bytes = encode_viewport_tile_binary(&tile);
+    assert_eq!(&tile_bytes[..4], b"PVM2");
     let tile_decoded = decode_viewport_tile_binary(&tile_bytes).unwrap();
     assert_eq!(tile_decoded, tile);
 }

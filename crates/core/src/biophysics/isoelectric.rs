@@ -603,10 +603,29 @@ pub fn cluster_pro_pct_q_bounds(
 }
 
 impl RawSeqBiophys {
-    /// Computes the 14-byte [`RawSeqBiophys`] record from an unpacked `residues` slice in a
-    /// linear pass (`INV-BIOPHYS-METRIC-14`, `INV-TOPOLOGY-2B-SENTINEL-1`).
+    /// Returns `true` iff bit 7 (`has_signal_peptide`) of `topology_q` is set.
+    #[inline]
+    #[must_use]
+    pub const fn has_signal_peptide(self) -> bool {
+        crate::types::unpack_topology_sp(self.topology_q)
+    }
+
+    /// Computes the 14-byte [`RawSeqBiophys`] record from an unpacked `residues` slice assuming
+    /// intact biological termini (`SequenceTermini::BOTH_INTACT`).
+    #[inline]
     #[must_use]
     pub fn from_residues(residues: &[Residue]) -> Self {
+        Self::from_residues_with_termini(residues, crate::types::SequenceTermini::BOTH_INTACT)
+    }
+
+    /// Computes the 14-byte [`RawSeqBiophys`] record from an unpacked `residues` slice under
+    /// explicit [`crate::types::SequenceTermini`] provenance (`INV-TERMINUS-BIOPHYS-GATING-2`):
+    /// runs von Heijne `signal_peptide_cleavage_pos` excision **iff** `termini.has_intact_n_term()`.
+    #[must_use]
+    pub fn from_residues_with_termini(
+        residues: &[Residue],
+        termini: crate::types::SequenceTermini,
+    ) -> Self {
         let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
         let total_len = canon_len + u32::from(comp.non_canonical);
         let cys = u8::try_from(comp.cys_count()).unwrap_or(255);
@@ -614,7 +633,11 @@ impl RawSeqBiophys {
         let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
         let (gravy, entropy_bits, a280) =
             comp.gravy_entropy_and_a280_with_totals(canon_len, total_len);
-        let sp_end = super::signal_peptide_cleavage_pos(residues).unwrap_or(0);
+        let sp_end = if termini.has_intact_n_term() {
+            super::signal_peptide_cleavage_pos(residues).unwrap_or(0)
+        } else {
+            0
+        };
         let mature = &residues[usize::from(sp_end)..];
         let tm_helices = if max_hydro_19 >= 1.60 {
             super::count_tm_helices_19_from_slice(mature)

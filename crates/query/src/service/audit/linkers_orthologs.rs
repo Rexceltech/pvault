@@ -473,7 +473,10 @@ impl<S: VaultStorage> VaultService<S> {
         top_hit: &TransitiveClusterHit,
         query_residues: &[Residue],
     ) -> Vec<OrthologBackupDto> {
-        if top_hit.cov_query < 80 || query_residues.is_empty() {
+        if top_hit.cov_query < 80
+            || query_residues.is_empty()
+            || self.reader.entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
+        {
             return Vec::new();
         }
         let view = self.reader.index_view();
@@ -496,6 +499,9 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
             };
+            if !self.reader.seq_termini_at(sid).is_both_intact() {
+                continue;
+            }
             let Some(entry) = view.seq_entry(sid) else {
                 continue;
             };
@@ -526,7 +532,10 @@ impl<S: VaultStorage> VaultService<S> {
             if actual_len * 100 < q_len * 85 || actual_len * 100 > q_len * 115 {
                 continue;
             }
-            let bio = BiophysicsSummaryDto::from_residues(&seq_scratch);
+            let bio = BiophysicsSummaryDto::from_residues_with_termini(
+                &seq_scratch,
+                pvault_core::types::SequenceTermini::BOTH_INTACT,
+            );
             if is_non_improving_backup_ortholog(&q_bio, &bio) {
                 continue;
             }

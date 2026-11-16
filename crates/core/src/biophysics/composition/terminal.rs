@@ -48,6 +48,18 @@ pub enum TerminusKind {
 const _: () = assert!(core::mem::size_of::<TerminusKind>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<TerminusKind>>() == 1);
 
+impl TerminusKind {
+    /// Returns `true` iff this terminus (`N` or `C`) is marked intact in `termini` (`INV-TERMINUS-PROVENANCE-1`).
+    #[inline]
+    #[must_use]
+    pub const fn is_intact_in(self, termini: crate::types::SequenceTermini) -> bool {
+        match self {
+            Self::NTerm => termini.has_intact_n_term(),
+            Self::CTerm => termini.has_intact_c_term(),
+        }
+    }
+}
+
 /// Closed 2-variant ADT selecting the biophysical metric evaluated over a terminal sub-window
 /// (`INV-SWAR-TERMINAL-BIOPHYS-1`).
 #[repr(u8)]

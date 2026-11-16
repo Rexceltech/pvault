@@ -267,8 +267,17 @@ fn verify_materialization_and_lookup_turns(
     let sliced_contents = std::fs::read_to_string(&sliced_a3m)?;
     let lines: Vec<&str> = sliced_contents.lines().collect();
     assert_eq!(lines.len(), 16);
-    assert!(lines[0].starts_with(">SEQ_1_0/1-40"));
+    assert!(
+        lines[0].starts_with(">SEQ_1_0/1-10"),
+        "expected rebased 1-based column-sliced span header, got {}",
+        lines[0]
+    );
     assert_eq!(lines[1], "ACDEFGHIKL");
+    for [hdr_line, seq_line] in lines.as_chunks::<2>().0 {
+        let non_gap = seq_line.bytes().filter(|&b| b != b'-' && b != b'.').count();
+        assert_eq!(non_gap, 10);
+        assert!(hdr_line.contains("/1-10"), "unexpected header {hdr_line}");
+    }
     Ok(())
 }
 

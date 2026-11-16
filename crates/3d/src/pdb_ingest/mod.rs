@@ -890,6 +890,33 @@ pub struct ParsedStructureChain {
     pub bound_cofactors: Vec<CofactorCode>,
     /// Sorted, deduplicated 0-based `MODEL 1` residue indices within `<= 4.5 Å` of any bound cofactor.
     pub cofactor_contact_positions: Vec<u16>,
+    /// Canonical full polymer residue count from `_entity_poly.pdbx_seq_one_letter_code_can` / `SEQRES` (`0` when absent).
+    pub full_chain_len: u32,
+}
+
+/// Counts canonical polymer residues in an `mmCIF` `_entity_poly.pdbx_seq_one_letter_code[_can]` value,
+/// ignoring whitespace and treating each parenthesized non-standard monomer `(MSE)` as 1 residue.
+#[must_use]
+pub(super) fn count_mmcif_entity_poly_residues(seq_str: &str) -> u32 {
+    let trimmed = seq_str.trim();
+    if trimmed.is_empty() || trimmed == "?" || trimmed == "." {
+        return 0;
+    }
+    let mut count = 0u32;
+    let mut in_paren = false;
+    for b in trimmed.bytes() {
+        if in_paren {
+            if b == b')' {
+                in_paren = false;
+            }
+        } else if b == b'(' {
+            in_paren = true;
+            count = count.saturating_add(1);
+        } else if b.is_ascii_alphabetic() {
+            count = count.saturating_add(1);
+        }
+    }
+    count
 }
 
 /// Fast single-comparison (`b <= b' '`) ASCII leading/trailing whitespace trimmer (`INV-MMCIF-ASCII-WS-3`).
@@ -1164,6 +1191,7 @@ pub(super) struct PerEntityExtractedMeta {
     pub(super) tax_id: Option<TaxId>,
     pub(super) organism_scientific: String,
     pub(super) gene_name: String,
+    pub(super) full_chain_len: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1237,6 +1265,7 @@ pub(super) struct PerChainExtractedMeta {
     pub(super) db_accession: String,
     pub(super) db_code: String,
     pub(super) ref_align: ChainRefAlignment,
+    pub(super) full_chain_len: u32,
 }
 
 #[derive(Default)]
@@ -1253,6 +1282,7 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) resolution: Option<ExperimentalResolution>,
     pub(super) global_plddt: Option<f32>,
     pub(super) ref_align: ChainRefAlignment,
+    pub(super) full_chain_len: u32,
     pub(super) entities: Vec<PerEntityExtractedMeta>,
     pub(super) struct_refs: Vec<StructRefExtractedMeta>,
     pub(super) chains: Vec<PerChainExtractedMeta>,
@@ -1492,6 +1522,11 @@ impl ExtractedStructureMeta {
             .to_owned();
         let tax_id = entity_entry.and_then(|e| e.tax_id).or(self.tax_id);
         let ref_align = self.resolve_chain_ref_align(chain_label);
+        let full_chain_len = chain_entry
+            .map(|c| c.full_chain_len)
+            .filter(|&n| n > 0)
+            .or_else(|| entity_entry.map(|e| e.full_chain_len).filter(|&n| n > 0))
+            .unwrap_or(self.full_chain_len);
 
         Some(Self {
             entry_id: self.entry_id.clone(),
@@ -1506,6 +1541,7 @@ impl ExtractedStructureMeta {
             resolution: self.resolution,
             global_plddt: self.global_plddt,
             ref_align,
+            full_chain_len,
             entities: Vec::new(),
             struct_refs: Vec::new(),
             chains: Vec::new(),
@@ -2060,6 +2096,7 @@ pub(super) fn group_builders_into_chains(
             models: entry.models,
             bound_cofactors: entry.bound_cofactors,
             cofactor_contact_positions: entry.cofactor_contact_positions,
+            full_chain_len: chain_meta.full_chain_len,
         });
     }
     out
@@ -2896,5 +2933,37 @@ ATOM 15 O O . SER A . 12 ? 17.380 16.300 10.000 33.00 1
         assert!((m.raw_b_factors[1] - 28.0).abs() < 1e-3);
         assert!((m.atoms[2].ca[0] - 17.590).abs() < 1e-3);
         assert!((m.raw_b_factors[2] - 33.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_full_chain_len_mmcif_multiline_semicolon_and_pdb_seqres() {
+        let three_res_atoms = "ATOM 1 N N . MET A 1 1 ? 10.000 10.000 10.000 20.00 1\nATOM 2 C CA . MET A 1 1 ? 11.458 10.000 10.000 20.00 1\nATOM 3 C C . MET A 1 1 ? 12.009 11.420 10.000 20.00 1\nATOM 4 O O . MET A 1 1 ? 11.251 12.390 10.000 20.00 1\nATOM 5 N N . ALA A 2 2 ? 13.330 11.540 10.000 20.00 1\nATOM 6 C CA . ALA A 2 2 ? 13.980 12.840 10.000 20.00 1\nATOM 7 C C . ALA A 2 2 ? 15.490 12.710 10.000 20.00 1\nATOM 8 O O . ALA A 2 2 ? 16.050 11.620 10.000 20.00 1\nATOM 9 N N . SER A 3 3 ? 16.140 13.870 10.000 20.00 1\nATOM 10 C CA . SER A 3 3 ? 17.590 13.910 10.000 20.00 1\nATOM 11 C C . SER A 3 3 ? 18.140 15.330 10.000 20.00 1\nATOM 12 O O . SER A 3 3 ? 17.380 16.300 10.000 20.00 1\n";
+        // 1. Single-entity mmCIF with > 320 aa multi-line `;...;` _entity_poly.pdbx_seq_one_letter_code_can
+        let poly_seq_340 = format!(
+            "{}\n{}\n{}",
+            "A".repeat(120),
+            "C".repeat(120),
+            "D".repeat(100)
+        );
+        let cif_single = format!(
+            "data_1BIG\n_entry.id 1BIG\n_entity_poly.pdbx_seq_one_letter_code_can\n;{poly_seq_340}\n;\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.auth_asym_id\n_atom_site.label_seq_id\n_atom_site.auth_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.pdbx_PDB_model_num\n{three_res_atoms}"
+        );
+        let parsed_single = parse_mmcif_bytes(cif_single.as_bytes(), Some("1big.cif")).unwrap();
+        assert_eq!(parsed_single.len(), 1);
+        assert_eq!(parsed_single[0].full_chain_len, 340);
+
+        // 2. Multi-entity loop_ _entity_poly with (MSE) monomer and > 300 aa semicolon field
+        let loop_seq_310 = format!("(MSE){}\n{}", "G".repeat(160), "K".repeat(149));
+        let cif_loop = format!(
+            "data_2ENT\n_entry.id 2ENT\nloop_\n_entity_poly.entity_id\n_entity_poly.pdbx_strand_id\n_entity_poly.pdbx_seq_one_letter_code\n1 A\n;{loop_seq_310}\n;\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.auth_asym_id\n_atom_site.label_seq_id\n_atom_site.auth_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.pdbx_PDB_model_num\n{three_res_atoms}"
+        );
+        let parsed_loop = parse_mmcif_bytes(cif_loop.as_bytes(), Some("2ent.cif")).unwrap();
+        assert_eq!(parsed_loop[0].full_chain_len, 310);
+
+        // 3. Legacy PDB SEQRES numRes parsing
+        let pdb_seqres = b"HEADER    TEST                                    01-JAN-25   1SQR\nSEQRES   1 A  185  MET ALA VAL LEU GLY SER THR LYS ARG ASP GLU ASN GLN\nATOM      1  N   MET A  10      10.000  10.000  10.000  1.00 20.00           N\nATOM      2  CA  MET A  10      11.458  10.000  10.000  1.00 20.00           C\nATOM      3  C   MET A  10      12.009  11.420  10.000  1.00 20.00           C\nATOM      4  O   MET A  10      11.251  12.390  10.000  1.00 20.00           O\nATOM      5  N   ALA A  11      13.330  11.540  10.000  1.00 20.00           N\nATOM      6  CA  ALA A  11      13.980  12.840  10.000  1.00 20.00           C\nATOM      7  C   ALA A  11      15.490  12.710  10.000  1.00 20.00           C\nATOM      8  O   ALA A  11      16.050  11.620  10.000  1.00 20.00           O\nATOM      9  N   SER A  12      16.140  13.870  10.000  1.00 20.00           N\nATOM     10  CA  SER A  12      17.590  13.910  10.000  1.00 20.00           C\nATOM     11  C   SER A  12      18.140  15.330  10.000  1.00 20.00           C\nATOM     12  O   SER A  12      17.380  16.300  10.000  1.00 20.00           O\nEND\n";
+        let parsed_pdb = parse_pdb_bytes(pdb_seqres, Some("1sqr.pdb")).unwrap();
+        assert_eq!(parsed_pdb.len(), 1);
+        assert_eq!(parsed_pdb[0].full_chain_len, 185);
     }
 }

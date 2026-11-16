@@ -594,12 +594,16 @@ impl<S: VaultStorage> VaultService<S> {
         fuse_exact_biophys: bool,
         precomputed_cluster_count: &mut Option<u64>,
     ) -> anyhow::Result<bool> {
-        let rem_compiled_biophys: &[CompiledBiophysPredicate] = if fuse_exact_biophys {
-            &[]
+        let (rem_compiled_biophys, rem_termini_filter): (
+            &[CompiledBiophysPredicate],
+            crate::reader::TerminiScanFilter,
+        ) = if fuse_exact_biophys {
+            (&[], crate::reader::TerminiScanFilter::FULL)
         } else {
-            &plan.compiled_exact_biophys
+            (&plan.compiled_exact_biophys, plan.termini_filter)
         };
         if !rem_compiled_biophys.is_empty()
+            || rem_termini_filter.is_active()
             || !plan.exact_motif_preds.is_empty()
             || !plan.terminal_biophys_preds.is_empty()
             || !plan.tm_helices_preds.is_empty()
@@ -625,6 +629,7 @@ impl<S: VaultStorage> VaultService<S> {
                 cand,
                 ExactMemberPass3ASpec {
                     compiled_biophys: rem_compiled_biophys,
+                    termini_filter: rem_termini_filter,
                     motif_preds: &plan.exact_motif_preds,
                     terminal_preds: &plan.terminal_biophys_preds,
                     tm_helices_preds: &plan.tm_helices_preds,

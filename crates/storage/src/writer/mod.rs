@@ -17,9 +17,9 @@ use self::sinks::{
     AssembledClusterSections, BiophysIndexSink, CentroidArenaSink, ClusterDirSink, SeqDirSink,
 };
 use crate::format::{
-    HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter, RawHeader,
-    build_dom_sidecar_bytes_with_proteins, compute_header_crc32c, dom_sidecar_companion_path,
-    pvpack_companion_path,
+    HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS, HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter,
+    RawHeader, build_dom_sidecar_bytes_with_proteins, compute_header_crc32c,
+    dom_sidecar_companion_path, pvpack_companion_path,
 };
 use crate::metadata::{
     CsrStringSpool, HeaderPageCodec, MetadataSectionOutput, PreDecomposedMemberMeta,
@@ -33,8 +33,8 @@ use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, DatasetProvenance, DualBatchTrigger,
     EntropyBin, PROVENANCE_BLOCK_OFFSET, RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys,
-    Residue, SectionKind, SequenceDelta, ShardId, TaxId, TopologyMode,
-    expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
+    Residue, SectionKind, SequenceDelta, SequenceTermini, ShardId, TaxId, TopologyMode,
+    VaultEntityKind, expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len_with_escapes,
     expected_soa_biophys_index_byte_len,
 };
 use std::collections::HashMap;
@@ -51,6 +51,12 @@ pub struct IngestMember {
     pub seq_len: u16,
     pub pct_id_to_centroid: u8,
     pub cov_to_centroid: u8,
+    /// Biological N- and C-terminus intactness flags (`SequenceTermini::BOTH_INTACT` by default).
+    pub termini: SequenceTermini,
+    /// Unaligned N-terminal overhang residues preceding the centroid-aligned core (`empty` for centroids/0-overhangs).
+    pub n_prefix: Vec<Residue>,
+    /// Unaligned C-terminal overhang residues following the centroid-aligned core (`empty` for centroids/0-overhangs).
+    pub c_suffix: Vec<Residue>,
     /// `None` for the Centroid (`member_idx == 0`), `Some(SequenceDelta)` for members `1..member_count`.
     pub delta_from_centroid: Option<SequenceDelta>,
     /// Optional pre-decomposed header metadata (e.g. from Pass 2 unified spool).
@@ -76,6 +82,9 @@ impl IngestMember {
             seq_len,
             pct_id_to_centroid: 100,
             cov_to_centroid: 100,
+            termini: SequenceTermini::BOTH_INTACT,
+            n_prefix: Vec::new(),
+            c_suffix: Vec::new(),
             delta_from_centroid: None,
             pre_meta: None,
             pre_biophys: None,
@@ -101,10 +110,30 @@ impl IngestMember {
             seq_len,
             pct_id_to_centroid,
             cov_to_centroid,
+            termini: SequenceTermini::BOTH_INTACT,
+            n_prefix: Vec::new(),
+            c_suffix: Vec::new(),
             delta_from_centroid: Some(delta),
             pre_meta: None,
             pre_biophys: None,
         }
+    }
+
+    /// Sets the biological [`SequenceTermini`] intactness flags for this member.
+    #[inline]
+    #[must_use]
+    pub const fn with_termini(mut self, termini: SequenceTermini) -> Self {
+        self.termini = termini;
+        self
+    }
+
+    /// Attaches unaligned N- and C-terminal overhang residue slices (`PVPACK11`).
+    #[inline]
+    #[must_use]
+    pub fn with_overhangs(mut self, n_prefix: Vec<Residue>, c_suffix: Vec<Residue>) -> Self {
+        self.n_prefix = n_prefix;
+        self.c_suffix = c_suffix;
+        self
     }
 }
 
@@ -136,6 +165,8 @@ impl IngestCluster {
                 64u64
                     + (m.accession.len() as u64)
                     + (m.description.len() as u64)
+                    + (m.n_prefix.len() as u64)
+                    + (m.c_suffix.len() as u64)
                     + (ops_len as u64) * 8
             })
             .sum();
@@ -173,6 +204,8 @@ struct MonolithicSectionDescriptor {
 struct PinnedIndexSections<'a> {
     tables: &'a FrozenStaticCdfTables,
     prov_block: &'a RawProvenanceBlock,
+    entity_kind: VaultEntityKind,
+    flags: u64,
     dataset_uuid: [u8; 16],
     num_seqs: u64,
     num_clusters: u64,
@@ -192,6 +225,7 @@ struct PinnedIndexSections<'a> {
 struct FinalizeWriteContext<'a> {
     tables: &'a FrozenStaticCdfTables,
     prov_block: &'a RawProvenanceBlock,
+    entity_kind: VaultEntityKind,
     dataset_uuid: [u8; 16],
     num_seqs: usize,
     metadata_section: &'a MetadataSectionOutput,
@@ -199,6 +233,7 @@ struct FinalizeWriteContext<'a> {
 
 /// Builder / writer for 7-section `.pvault` v2.0 archives (`core.p1d` + `.pvpack` + optional `.pdom`).
 pub struct VaultWriter {
+    entity_kind: VaultEntityKind,
     header_codec: HeaderPageCodec,
     spool_dir: Option<PathBuf>,
     cluster_dir_spool_threshold: usize,
@@ -227,6 +262,7 @@ impl VaultWriter {
         let encode_batch = cfg.writer_encode_trigger();
         let encode_batch_max_seqs = cfg.writer_encode_batch_max_seqs.get().get();
         Self {
+            entity_kind: VaultEntityKind::FullLengthProtein,
             header_codec: HeaderPageCodec::Lz4,
             spool_dir: None,
             cluster_dir_spool_threshold: CLUSTER_DIR_SPOOL_THRESHOLD,
@@ -259,6 +295,24 @@ impl VaultWriter {
             ingested_seqs: 0,
             ingested_residues: 0,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn entity_kind(&self) -> VaultEntityKind {
+        self.entity_kind
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn with_entity_kind(mut self, entity_kind: VaultEntityKind) -> Self {
+        self.entity_kind = entity_kind;
+        self
+    }
+
+    #[inline]
+    pub const fn set_entity_kind(&mut self, entity_kind: VaultEntityKind) {
+        self.entity_kind = entity_kind;
     }
 
     #[must_use]
@@ -711,6 +765,7 @@ impl VaultWriter {
         let ctx = FinalizeWriteContext {
             tables,
             prov_block: &prov_block,
+            entity_kind: self.entity_kind,
             dataset_uuid,
             num_seqs: state.current_seq_id as usize,
             metadata_section: &metadata_section,
@@ -739,22 +794,27 @@ impl VaultWriter {
         trainer.build()
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "multi_member_seq_end and num_non_centroids fit in usize on 64-bit host (<= u32::MAX)"
+    )]
     fn compute_pinned_index_len(
-        num_multi_clusters: usize,
+        assembled: &AssembledClusterSections,
         num_seqs: usize,
-        num_non_centroids: usize,
-        multi_member_seq_end: usize,
-        centroid_len: u64,
         metadata_len: usize,
-        syncmer_len: u64,
     ) -> u64 {
+        let num_multi_clusters = assembled.raw_clusters.len();
+        let multi_member_seq_end = assembled.multi_member_seq_end as usize;
+        let num_non_centroids = multi_member_seq_end - num_multi_clusters;
+        let escape_count = assembled.seq_dir.escape_count();
         let mut len = HEADER_PAGE_BYTES as u64;
         for sec_bytes in [
             expected_cluster_dir_byte_len(num_multi_clusters) as u64,
-            expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids) as u64,
-            centroid_len,
+            expected_seq_dir_v2_byte_len_with_escapes(num_seqs, num_non_centroids, escape_count)
+                as u64,
+            assembled.centroid_arena.byte_len(),
             metadata_len as u64,
-            syncmer_len,
+            assembled.syncmer_index.byte_len(),
             expected_soa_biophys_index_byte_len(num_seqs, num_multi_clusters, multi_member_seq_end)
                 as u64,
         ] {
@@ -812,8 +872,9 @@ impl VaultWriter {
         let mut header = RawHeader {
             magic: PVAULT_MAGIC,
             topology_mode: TopologyMode::Monolithic.raw_code(),
-            pad: [0; 7],
-            flags: 0,
+            entity_kind: sections.entity_kind.as_u8(),
+            pad: [0; 6],
+            flags: sections.flags,
             dataset_uuid: sections.dataset_uuid,
             num_seqs: sections.num_seqs,
             num_clusters: sections.num_clusters,
@@ -916,10 +977,6 @@ impl VaultWriter {
         Ok(())
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "num_non_centroids fits in usize on 64-bit host (multi_member_seq_end <= u32::MAX)"
-    )]
     fn write_monolithic(
         target_path: &Path,
         ctx: &FinalizeWriteContext<'_>,
@@ -928,17 +985,17 @@ impl VaultWriter {
         let num_multi_clusters = assembled.raw_clusters.len();
         let num_clusters = assembled.total_clusters;
         let multi_member_seq_end = assembled.multi_member_seq_end;
-        let num_non_centroids = (multi_member_seq_end - (num_multi_clusters as u64)) as usize;
         let raw_aa_bytes = assembled.centroid_arena.raw_aa_byte_len();
+        let flags = if assembled.seq_dir.escape_count() > 0 {
+            HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS
+        } else {
+            0
+        };
 
         let index_total_bytes = Self::compute_pinned_index_len(
-            num_multi_clusters,
+            assembled,
             ctx.num_seqs,
-            num_non_centroids,
-            multi_member_seq_end as usize,
-            assembled.centroid_arena.byte_len(),
             ctx.metadata_section.byte_len(),
-            assembled.syncmer_index.byte_len(),
         );
         let (cold_payload_bytes, cold_payload_crc) = assembled.delta_arena.flush_payload_stats()?;
 
@@ -967,6 +1024,8 @@ impl VaultWriter {
                     &PinnedIndexSections {
                         tables: ctx.tables,
                         prov_block: ctx.prov_block,
+                        entity_kind: ctx.entity_kind,
+                        flags,
                         dataset_uuid: ctx.dataset_uuid,
                         num_seqs: ctx.num_seqs as u64,
                         num_clusters,

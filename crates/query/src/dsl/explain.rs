@@ -501,6 +501,40 @@ fn build_fused_and_explain<S: VaultStorage>(
     }
 }
 
+fn collect_explain_biophys_1d_preds(
+    plan: &FusedAndPlan<'_>,
+    stats: &pvault_core::column_stats::VaultColumnStats,
+) -> Vec<ExplainBiophysPredDto> {
+    let mut out: Vec<ExplainBiophysPredDto> = plan
+        .compiled_exact_biophys
+        .iter()
+        .map(|cp| ExplainBiophysPredDto {
+            metric: format!("{:?}", cp.metric()),
+            est_survival_permille: cp.est_survival_permille(Some(stats)),
+            active_quantized_bins: cp.active_quantized_bins(),
+            needs_seq_len: cp.needs_seq_len(),
+        })
+        .collect();
+    let (req_n, req_c) = plan.termini_filter.as_reqs();
+    if let Some(want_n) = req_n {
+        out.push(ExplainBiophysPredDto {
+            metric: "HasIntactNTerm".to_owned(),
+            est_survival_permille: stats.estimate_intact_n_term_survival_permille(want_n),
+            active_quantized_bins: 1,
+            needs_seq_len: false,
+        });
+    }
+    if let Some(want_c) = req_c {
+        out.push(ExplainBiophysPredDto {
+            metric: "HasIntactCTerm".to_owned(),
+            est_survival_permille: stats.estimate_intact_c_term_survival_permille(want_c),
+            active_quantized_bins: 1,
+            needs_seq_len: false,
+        });
+    }
+    out
+}
+
 fn populate_fused_passes(
     plan: &FusedAndPlan<'_>,
     stats: &pvault_core::column_stats::VaultColumnStats,
@@ -517,16 +551,7 @@ fn populate_fused_passes(
                 cardinality_hint: estimate_tier0_expr_cardinality(e, advisor).count,
             })
             .collect(),
-        pass2_3a_biophys_1d: plan
-            .compiled_exact_biophys
-            .iter()
-            .map(|cp| ExplainBiophysPredDto {
-                metric: format!("{:?}", cp.metric()),
-                est_survival_permille: cp.est_survival_permille(Some(stats)),
-                active_quantized_bins: cp.active_quantized_bins(),
-                needs_seq_len: cp.needs_seq_len(),
-            })
-            .collect(),
+        pass2_3a_biophys_1d: collect_explain_biophys_1d_preds(plan, stats),
         pass3b_p3d: plan
             .p3d_preds
             .iter()
@@ -810,6 +835,8 @@ fn format_field_pred(pred: &FieldPredicate) -> String {
         FieldPredicate::HasSignalPeptide(b) => format!("has_signal_peptide = {b}"),
         FieldPredicate::CoiledCoils(np) => format_numeric_pred("coiled_coils", np),
         FieldPredicate::LongestIdr(np) => format_numeric_pred("longest_idr", np),
+        FieldPredicate::HasIntactNTerm(b) => format!("has_intact_n_term = {b}"),
+        FieldPredicate::HasIntactCTerm(b) => format!("has_intact_c_term = {b}"),
         FieldPredicate::TerminalBiophysics(tp) => format!("{:?}({})", tp.metric, tp.window_len),
         FieldPredicate::PrositeMotif { raw, polarity, .. } => {
             let op = if matches!(polarity, PredicatePolarity::Negated) {

@@ -132,9 +132,10 @@ fn compute_record_motif_spans<S: VaultStorage>(
     let Ok(residues): Result<Vec<Residue>, _> = reader.decode_sequence(sid) else {
         return Vec::new();
     };
+    let termini = reader.seq_termini_at(sid);
     let mut spans = Vec::new();
     for pat in patterns {
-        for s in pat.find_all_spans(&residues) {
+        for s in pat.find_all_spans_with_termini(&residues, termini) {
             spans.push(MotifSpanDto {
                 start_pos: s.start_pos.get(),
                 end_pos: s.end_pos.get(),
@@ -231,11 +232,19 @@ pub(super) fn format_filter_record_inline<S: VaultStorage>(
     motif_patterns: &[&PrositePattern],
 ) -> Value {
     let spans = compute_record_motif_spans(reader, rec.seq_id, motif_patterns);
-    let mut map = serde_json::Map::with_capacity(12);
+    let mut map = serde_json::Map::with_capacity(14);
     map.insert("seq_id".to_owned(), json!(rec.seq_id));
     map.insert("accession".to_owned(), json!(&rec.accession));
     map.insert("cluster_id".to_owned(), json!(rec.cluster_id));
     map.insert("seq_len".to_owned(), json!(rec.seq_len));
+    map.insert(
+        "has_intact_n_term".to_owned(),
+        json!(rec.has_intact_n_term()),
+    );
+    map.insert(
+        "has_intact_c_term".to_owned(),
+        json!(rec.has_intact_c_term()),
+    );
     if let Some(tid) = rec.tax_id {
         map.insert("tax_id".to_owned(), json!(tid));
     }
@@ -336,14 +345,14 @@ pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
+                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
             )?;
             for rec in records {
                 let seq = decode_seq_string(reader, rec.seq_id);
                 let b = &rec.biophysics;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
                     rec.seq_id,
                     rec.cluster_id,
                     rec.is_centroid,
@@ -353,6 +362,8 @@ pub(super) fn serialize_wide_filtered_records<S: VaultStorage>(
                     rec.family_id.map_or_else(String::new, |v| v.to_string()),
                     rec.family_name.as_deref().unwrap_or(""),
                     rec.seq_len,
+                    rec.has_intact_n_term(),
+                    rec.has_intact_c_term(),
                     rec.pct_id_to_centroid,
                     rec.cov_to_centroid,
                     rec.has_3d,
@@ -388,6 +399,7 @@ pub(super) fn compact_vault_overview_for_mcp(
 ) -> anyhow::Result<Value> {
     if !mask.has_sections() && !mask.has_provenance() {
         return Ok(json!({
+            "entity_kind": dto.entity_kind,
             "total_clusters": dto.total_clusters,
             "total_sequences": dto.total_sequences,
             "total_conformations": dto.total_conformations,
@@ -754,6 +766,15 @@ pub(super) fn format_lookup_record_inline(
         map.insert("family_name".to_owned(), json!(fam));
     }
     map.insert("seq_len".to_owned(), json!(rec.seq_len));
+    map.insert(
+        "has_intact_n_term".to_owned(),
+        json!(rec.termini.has_intact_n_term),
+    );
+    map.insert(
+        "has_intact_c_term".to_owned(),
+        json!(rec.termini.has_intact_c_term),
+    );
+    map.insert("aligned_span".to_owned(), json!(rec.aligned_span));
     map.insert("has_3d".to_owned(), json!(rec.has_3d));
     map.insert("sequence".to_owned(), json!(seq));
     if mask.has_cluster_delta() {
@@ -818,13 +839,16 @@ pub(super) fn serialize_wide_lookup_records(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
+                "seq_id\tcluster_id\tis_centroid\taccession\tdescription\ttax_id\tfamily_id\tfamily_name\tseq_len\thas_intact_n_term\thas_intact_c_term\taligned_span\tpct_id_to_centroid\tcov_to_centroid\thas_3d\tpi\tgravy\tnet_charge_ph74\tseq_entropy\taliphatic_index\tcys_count\tcys_pct\tpro_count\ttrp_tyr_count\taromatic_pct\tfcr\ta280\tmax_hydro_19\ttm_helices\thas_signal_peptide\tcoiled_coils\tlongest_idr\tmw_da\tsequence"
             )?;
             for rec in records {
                 let b = &rec.biophysics;
+                let span_str = rec
+                    .aligned_span
+                    .map_or_else(String::new, |s| format!("{}-{}", s.start, s.end));
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
                     rec.seq_id,
                     rec.cluster_id,
                     rec.is_centroid,
@@ -834,6 +858,9 @@ pub(super) fn serialize_wide_lookup_records(
                     rec.family_id.map_or_else(String::new, |v| v.to_string()),
                     rec.family_name.as_deref().unwrap_or(""),
                     rec.seq_len,
+                    rec.has_intact_n_term(),
+                    rec.has_intact_c_term(),
+                    span_str,
                     rec.pct_id_to_centroid,
                     rec.cov_to_centroid,
                     rec.has_3d,

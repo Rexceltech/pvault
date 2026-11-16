@@ -10,7 +10,7 @@ pub use column_stats::{build_p3d_column_stats, build_vault_column_stats};
 pub use scan_kernels::{
     CLUSTER_SUPERBLOCK_STEP, ClusterFilterOutcome, ClusterMetaBounds, ClusterPass1ScanConfig,
     ClusterSuperblockSummary, MemberSimilarityBounds, SingletonScanPolicy, SoaBiophysScanConfig,
-    SoaScanFlags, merge_disjoint_roaring_pair,
+    SoaScanFlags, TerminiScanFilter, TerminusBound, merge_disjoint_roaring_pair,
 };
 pub use sequence_decode::{
     AlignedA3mRow, CentroidProfile, ResolvedMemberDecodeTarget, TransitiveQueryContext,
@@ -27,7 +27,8 @@ use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::types::{
     ClusterBiophysZone, ClusterId, DatasetProvenance, FamilyId, LengthBucket, PfamTier,
-    ProvenanceView, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SeqId, TaxId,
+    ProvenanceView, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SeqId, SequenceTermini, TaxId,
+    VaultEntityKind,
 };
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
@@ -368,10 +369,60 @@ impl<S: VaultStorage> VaultReader<S> {
         self.index_view().cluster_meta(cluster_id)
     }
 
+    /// Returns the validated [`VaultEntityKind`] (`FullLengthProtein` vs `DomainSlice`) from Section 0 `RawHeader` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn entity_kind(&self) -> VaultEntityKind {
+        self.index_view().entity_kind()
+    }
+
     /// Returns the zero-copy planar `SoaBiophysView` from Section 6 (`BiophysIndex`).
     #[inline]
     pub fn soa_biophys(&self) -> Option<SoaBiophysView<'_>> {
         self.index_view().soa_biophys()
+    }
+
+    /// Returns the [`SequenceTermini`] (`has_intact_n_term`, `has_intact_c_term`) for `seq_id` from
+    /// Section 6 `PVSOA21` bit-planes in $O(1)$ (`SequenceTermini::NONE` if out of bounds or `soa` absent).
+    #[inline]
+    #[must_use]
+    pub fn seq_termini_at(&self, seq_id: SeqId) -> SequenceTermini {
+        self.soa_biophys().map_or(SequenceTermini::NONE, |soa| {
+            soa.seq_termini(seq_id.get() as usize)
+        })
+    }
+
+    /// Returns `true` in $O(1)$ iff `seq_id` has `has_intact_n_term == true` in Section 6 `PVSOA21`.
+    #[inline]
+    #[must_use]
+    pub fn has_intact_n_term_at(&self, seq_id: SeqId) -> bool {
+        self.seq_termini_at(seq_id).has_intact_n_term()
+    }
+
+    /// Returns `true` in $O(1)$ iff `seq_id` has `has_intact_c_term == true` in Section 6 `PVSOA21`.
+    #[inline]
+    #[must_use]
+    pub fn has_intact_c_term_at(&self, seq_id: SeqId) -> bool {
+        self.seq_termini_at(seq_id).has_intact_c_term()
+    }
+
+    /// Counts `(intact_n_term_count, intact_c_term_count)` across all members of `cluster_id` in $O(1 + \lceil M / 64 \rceil)$
+    /// via `u64::count_ones` over Section 6 `PVSOA21` bit-planes (`0` cold `.pvpack` I/O).
+    #[inline]
+    #[must_use]
+    pub fn count_intact_termini_in_cluster(&self, cluster_id: ClusterId) -> (u32, u32) {
+        let Some(meta) = self.cluster_meta(cluster_id) else {
+            return (0, 0);
+        };
+        let Some(soa) = self.soa_biophys() else {
+            return (0, 0);
+        };
+        let range = meta.seq_id_range();
+        let usize_range = (range.start as usize)..(range.end as usize);
+        (
+            soa.count_intact_n_in_range(usize_range.clone()),
+            soa.count_intact_c_in_range(usize_range),
+        )
     }
 
     /// Reconstructs `RawSeqBiophys` for `seq_id` from the planar `SoaBiophysView` in $O(1)$.

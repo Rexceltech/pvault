@@ -508,11 +508,21 @@ fn test_rm79_motif_biophysics_and_swar_oracle_parity() -> anyhow::Result<()> {
         "# STOCKHOLM 1.0\n",
         "#=GF ID Rm79Fam3\n",
         "#=GF AC PF09903.1\n",
-        "P90005/1-12 MAAAAAAAAKRR\n",
+        "P90005 MAAAAAAAAKRR\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID Rm79Fam4\n",
+        "#=GF AC PF09904.1\n",
+        "P90006_SLICE/2-13 MAAAAAAAAKRR\n",
         "//\n",
     );
     let mut rm79_writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(rm79_sto.as_bytes()), |c| {
+    parse_stockholm_stream(Cursor::new(rm79_sto.as_bytes()), |mut c| {
+        for m in &mut c.members {
+            if !m.accession.contains('/') {
+                m.termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
+            }
+        }
         rm79_writer.add_cluster(c)
     })?;
     let tmp = tempfile::tempdir()?;
@@ -520,13 +530,7 @@ fn test_rm79_motif_biophysics_and_swar_oracle_parity() -> anyhow::Result<()> {
     rm79_writer.finish(&rm79_path)?;
     let rm79_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&rm79_path)?)?);
     let rm79_service = VaultService::new(Arc::clone(&rm79_reader));
-    let raw_seqs: [&[u8]; 5] = [
-        b"MIVLDAAKRRWWWWYYYYACDEFG",
-        b"MIVLEAARKKWWWWYYYYACDEFG",
-        b"LIVFWAVILLIVFWAVILLI",
-        b"WWWWWAVILWWWWWAVILWW",
-        b"MAAAAAAAAKRR",
-    ];
+    let num_seqs = rm79_reader.metadata().num_seqs();
 
     for motif_raw in [
         "[LIVM]-x(2)-[DE]-x(3)-[RK]",
@@ -537,11 +541,12 @@ fn test_rm79_motif_biophysics_and_swar_oracle_parity() -> anyhow::Result<()> {
     ] {
         let pat = PrositePattern::compile(motif_raw)?;
         let mut oracle_bm = roaring::RoaringBitmap::new();
-        for (idx, seq) in raw_seqs.iter().enumerate() {
-            let residues: Vec<Residue> =
-                seq.iter().filter_map(|&b| Residue::from_ascii(b)).collect();
-            if pat.is_match(&residues) {
-                oracle_bm.insert(u32::try_from(idx).unwrap());
+        for raw_id in 0..num_seqs {
+            let sid = pvault_core::types::SeqId::new(raw_id).unwrap();
+            let residues = rm79_reader.decode_sequence(sid)?;
+            let termini = rm79_reader.seq_termini_at(sid);
+            if pat.is_match_with_termini(&residues, termini) {
+                oracle_bm.insert(raw_id);
             }
         }
         let dsl_str = format!("motif = '{motif_raw}'");
@@ -1096,11 +1101,15 @@ fn test_rm81_pdom_protein_csr_and_domain_arch_dsl() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_rm80_test_corpus() -> anyhow::Result<(
-    tempfile::TempDir,
-    VaultService<LocalMmapStorage>,
-    Vec<Vec<Residue>>,
-)> {
+struct Rm80TestCorpus {
+    _tmp: tempfile::TempDir,
+    service: VaultService<LocalMmapStorage>,
+    decoded_seqs: Vec<(Vec<Residue>, pvault_core::types::SequenceTermini)>,
+}
+
+fn build_rm80_test_corpus() -> anyhow::Result<Rm80TestCorpus> {
+    use pvault_core::types::SequenceTermini;
+
     let mut sto = synthetic_skewed_stockholm(80);
     // Append short-chain clusters (L = 16 <= W = 24) to exercise the L <= W opposite-terminus
     // piecewise bound in `push_terminal_window_soa_bounds` (`INV-TERMINAL-SOA-SOUNDNESS`):
@@ -1123,19 +1132,39 @@ fn build_rm80_test_corpus() -> anyhow::Result<(
     let tmp = tempfile::tempdir()?;
     let vault_path = tmp.path().join("rm80_terminal.pvault");
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    let mut c_idx = 0usize;
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
+        for (m_idx, m) in c.members.iter_mut().enumerate() {
+            m.termini = if m.accession.starts_with("SPOS") || m.accession.starts_with("SNEG") {
+                SequenceTermini::BOTH_INTACT
+            } else {
+                match (c_idx + m_idx) % 8 {
+                    5 => SequenceTermini::INTACT_N,
+                    6 => SequenceTermini::INTACT_C,
+                    7 => SequenceTermini::NONE,
+                    _ => SequenceTermini::BOTH_INTACT,
+                }
+            };
+        }
+        c_idx += 1;
+        writer.add_cluster(c)
+    })?;
     writer.finish(&vault_path)?;
 
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
     let num_seqs = reader.metadata().num_seqs();
     let service = VaultService::new(Arc::clone(&reader));
 
-    let mut decoded_seqs: Vec<Vec<Residue>> = Vec::with_capacity(num_seqs as usize);
+    let mut decoded_seqs = Vec::with_capacity(num_seqs as usize);
     for raw_id in 0..num_seqs {
         let sid = pvault_core::types::SeqId::new(raw_id).unwrap();
-        decoded_seqs.push(reader.decode_sequence(sid)?);
+        decoded_seqs.push((reader.decode_sequence(sid)?, reader.seq_termini_at(sid)));
     }
-    Ok((tmp, service, decoded_seqs))
+    Ok(Rm80TestCorpus {
+        _tmp: tmp,
+        service,
+        decoded_seqs,
+    })
 }
 
 #[test]
@@ -1145,7 +1174,11 @@ fn test_rm80_terminal_biophysics_predicates_and_soa_prefilter_parity() -> anyhow
         TerminalMetricKind, TerminusKind, eval_terminal_biophysics_residues,
     };
 
-    let (_tmp, service, decoded_seqs) = build_rm80_test_corpus()?;
+    let Rm80TestCorpus {
+        _tmp,
+        service,
+        decoded_seqs,
+    } = build_rm80_test_corpus()?;
     let inf = f32::INFINITY;
     let ninf = f32::NEG_INFINITY;
     let nt = TerminusKind::NTerm;
@@ -1215,7 +1248,10 @@ fn test_rm80_terminal_biophysics_predicates_and_soa_prefilter_parity() -> anyhow
 
     for (q, terminus, metric, win_len, min_v, max_v, max_len_opt) in queries {
         let mut oracle = roaring::RoaringBitmap::new();
-        for (idx, seq) in decoded_seqs.iter().enumerate() {
+        for (idx, (seq, termini)) in decoded_seqs.iter().enumerate() {
+            if !terminus.is_intact_in(*termini) {
+                continue;
+            }
             if let Some(max_l) = max_len_opt
                 && seq.len() > usize::from(max_l)
             {

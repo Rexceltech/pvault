@@ -9,7 +9,10 @@ use crate::format::{
     CACHE_LINE_ALIGN, HEADER_PAGE_BYTES, PAGE_ALIGN, RawHeader, align_up,
     compute_sidecar_header_crc32c, p3d_p1d_companion_path, p3d_pack_companion_path,
 };
-use crate::metadata::HeaderPageCodec;
+use crate::metadata::{
+    HeaderPageCodec, P3dChainTerminiInput, UniProtReferenceTable, global_uniprot_reference,
+    resolve_p3d_chain_termini,
+};
 use crate::spool::{
     BufTempFile, ColdPackSink, SectionPayload, StagingTargetGuard, preallocate_file, staging_path,
     sync_parent_dir, write_zero_padding,
@@ -31,10 +34,11 @@ use pvault_core::types::{
     PROVENANCE_BLOCK_OFFSET, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SIDECAR_MAGIC,
     PV3D_SOA_MAGIC, PolymerGapRun, RawCofactorSubArenaHeader, RawConformationEntry,
     RawP3dChainEntry, RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawProvenanceBlock,
-    RawSectionDescriptor, RawSoaStructure3dHeader, Residue, STATE3DI_CHECKPOINT_STRIDE,
-    SectionKind, SeqHash64, ShardId, SidecarHeader, SidecarKind, State3Di, Structure3dColumnId,
-    StructureSource, TaxId, TopologyMode, aligned_p3d_u8_col_byte_len,
-    aligned_p3d_u16_col_byte_len, expected_soa_structure3d_byte_len,
+    RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader, Residue,
+    STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, SequenceTermini, ShardId, SidecarHeader,
+    SidecarKind, State3Di, Structure3dColumnId, StructureSource, TaxId, TopologyMode,
+    VaultEntityKind, aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
+    expected_soa_structure3d_byte_len,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -175,6 +179,8 @@ pub struct P3dChainCommon {
     pub tax_id: Option<TaxId>,
     pub seq_hash: SeqHash64,
     pub span: CanonicalSpan0,
+    pub full_chain_len: u32,
+    pub termini: SequenceTermini,
     pub resolution: Option<ExperimentalResolution>,
     pub source: StructureSource,
     pub license: LicenseKind,
@@ -188,6 +194,25 @@ pub struct P3dChainCommon {
     pub bound_cofactors: Vec<CofactorCode>,
     pub cofactor_contact_positions: Vec<u16>,
     pub gap_runs: Vec<PolymerGapRun>,
+}
+
+impl P3dChainCommon {
+    /// Recomputes `self.termini` from `(span, gap_runs, full_chain_len, source, accession, secondary_accession, description)`
+    /// against `ref_table` (`INV-TERMINUS-PROVENANCE-1`).
+    pub fn resolve_termini_with_ref(&mut self, ref_table: Option<&UniProtReferenceTable>) {
+        self.termini = resolve_p3d_chain_termini(
+            P3dChainTerminiInput {
+                span: self.span,
+                gap_runs: &self.gap_runs,
+                full_chain_len: self.full_chain_len,
+                source: self.source,
+                accession: &self.accession,
+                secondary_accession: self.secondary_accession.as_deref(),
+                description: &self.description,
+            },
+            ref_table,
+        );
+    }
 }
 
 /// Mutually exclusive state-0 conformation payload representation on [`PreparedP3dChain`].
@@ -230,6 +255,24 @@ pub struct PreparedP3dChain {
     pub common: P3dChainCommon,
     pub state0: PreparedState0Payload,
     pub num_conformations: u64,
+}
+
+impl PreparedP3dChain {
+    /// Sets `full_chain_len` on this prepared chain (`0` when canonical polymer length is unknown).
+    #[inline]
+    #[must_use]
+    pub const fn with_full_chain_len(mut self, full_chain_len: u32) -> Self {
+        self.common.full_chain_len = full_chain_len;
+        self
+    }
+
+    /// Overrides the resolved [`SequenceTermini`] on this prepared chain.
+    #[inline]
+    #[must_use]
+    pub const fn with_termini(mut self, termini: SequenceTermini) -> Self {
+        self.common.termini = termini;
+        self
+    }
 }
 
 impl core::ops::Deref for PreparedP3dChain {
@@ -594,11 +637,12 @@ impl StructureVaultWriter {
     pub fn compute_biological_content_digest(&self) -> Option<BiologicalContentDigest> {
         let mut acc = BiologicalContentAccumulator::new();
         for chain in &self.chains {
-            acc.record_sequence(
+            acc.record_sequence_with_termini(
                 chain.seq_hash,
                 chain.tax_id,
                 &chain.accession,
                 chain.span.len_u16(),
+                chain.termini,
             );
         }
         acc.finalize()
@@ -705,6 +749,18 @@ impl StructureVaultWriter {
 
         let num_conformations = 1 + (chain.variants.len() as u64);
         let gap_runs = chain.state0_frame.gap_runs.clone();
+        let termini = resolve_p3d_chain_termini(
+            P3dChainTerminiInput {
+                span: chain.span,
+                gap_runs: &gap_runs,
+                full_chain_len: 0,
+                source: chain.source,
+                accession: &chain.accession,
+                secondary_accession: chain.secondary_accession.as_deref(),
+                description: &chain.description,
+            },
+            global_uniprot_reference().as_deref(),
+        );
         let state0 = if chain.variants.is_empty() {
             PreparedState0Payload::RawBytes(chain.state0_frame.to_bytes())
         } else {
@@ -722,6 +778,8 @@ impl StructureVaultWriter {
                 tax_id: chain.tax_id,
                 seq_hash,
                 span: chain.span,
+                full_chain_len: 0,
+                termini,
                 resolution: chain.resolution,
                 source: chain.source,
                 license,
@@ -739,6 +797,15 @@ impl StructureVaultWriter {
             state0,
             num_conformations,
         })
+    }
+
+    /// Re-resolves `termini` across all currently staged chains against `ref_table`
+    /// (`INV-TERMINUS-PROVENANCE-1`), used when `--uniprot-ref` or SIFTS enrichment is applied
+    /// prior to [`Self::compute_biological_content_digest`].
+    pub fn resolve_staged_chain_termini(&mut self, ref_table: Option<&UniProtReferenceTable>) {
+        for chain in &mut self.chains {
+            chain.common.resolve_termini_with_ref(ref_table);
+        }
     }
 
     pub fn add_prepared_chain(&mut self, prepared: PreparedP3dChain) -> anyhow::Result<()> {
@@ -789,6 +856,18 @@ impl StructureVaultWriter {
         license: LicenseKind,
     ) -> anyhow::Result<()> {
         let prepared = Self::prepare_chain_input_with_license(chain, Some(license))?;
+        self.add_prepared_chain(prepared)
+    }
+
+    pub fn add_chain_with_termini(
+        &mut self,
+        chain: P3dChainInput,
+        full_chain_len: u32,
+        termini: SequenceTermini,
+    ) -> anyhow::Result<()> {
+        let prepared = Self::prepare_chain_input(chain)?
+            .with_full_chain_len(full_chain_len)
+            .with_termini(termini);
         self.add_prepared_chain(prepared)
     }
 
@@ -1176,6 +1255,7 @@ impl StructureVaultWriter {
         let guard_pvpack = StagingTargetGuard::new_file(tmp_pvpack.clone());
 
         let mut p1d_writer = VaultWriter::new(TopologyMode::Monolithic)
+            .with_entity_kind(VaultEntityKind::DomainSlice)
             .with_header_codec(self.header_codec)
             .with_per_seq_explicit_family_names(true)
             .with_dedup_identical_singleton_syncmers(true);
@@ -1194,18 +1274,16 @@ impl StructureVaultWriter {
                     residues.len()
                 );
             }
+            let bio = RawSeqBiophys::from_residues_with_termini(&residues, chain.termini);
             let family_accession = chain.secondary_accession.clone().unwrap_or_default();
-            let member = IngestMember {
-                accession: chain.accession.clone(),
-                description: chain.description.clone(),
-                tax_id: chain.tax_id,
+            let mut member = IngestMember::centroid(
+                chain.accession.clone(),
+                chain.description.clone(),
+                chain.tax_id,
                 seq_len,
-                pct_id_to_centroid: 100,
-                cov_to_centroid: 100,
-                delta_from_centroid: None,
-                pre_meta: None,
-                pre_biophys: None,
-            };
+            )
+            .with_termini(chain.termini);
+            member.pre_biophys = Some(bio);
             p1d_writer.add_cluster(IngestCluster {
                 family_accession,
                 family_id_name: String::new(),
@@ -1635,28 +1713,13 @@ mod tests {
             centroid: residues.clone(),
             col_entropy_bins: Vec::new(),
             members: vec![
-                IngestMember {
-                    accession: "SEQ_1".to_owned(),
-                    description: "first".to_owned(),
-                    tax_id: TaxId::new(9606),
-                    seq_len: 5,
-                    pct_id_to_centroid: 100,
-                    cov_to_centroid: 100,
-                    delta_from_centroid: None,
-                    pre_meta: None,
-                    pre_biophys: None,
-                },
-                IngestMember {
-                    accession: "SEQ_2".to_owned(),
-                    description: "second".to_owned(),
-                    tax_id: TaxId::new(9606),
-                    seq_len: 5,
-                    pct_id_to_centroid: 100,
-                    cov_to_centroid: 100,
-                    delta_from_centroid: None,
-                    pre_meta: None,
-                    pre_biophys: None,
-                },
+                IngestMember::centroid("SEQ_1".to_owned(), "first".to_owned(), TaxId::new(9606), 5),
+                IngestMember::centroid(
+                    "SEQ_2".to_owned(),
+                    "second".to_owned(),
+                    TaxId::new(9606),
+                    5,
+                ),
             ],
         });
         assert!(

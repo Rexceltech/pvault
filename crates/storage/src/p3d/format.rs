@@ -19,8 +19,8 @@ use pvault_core::types::{
     CanonicalSpan0, CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind,
     ModelAtomPos1, P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC,
     PolymerGapRun, ProvenanceView, RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor,
-    Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SidecarHeader, SidecarKind, SoaStructure3dView,
-    State3Di, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
+    Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SequenceTermini, SidecarHeader, SidecarKind,
+    SoaStructure3dView, State3Di, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
     dequantize_experimental_bfactor_half, expected_legacy_soa_structure3d_byte_len,
     expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
     translate_canonical_1based_exact, translate_canonical_1based_modeled_subspan,
@@ -366,6 +366,8 @@ pub struct ResolvedP3dChain {
     pub seq_hash: SeqHash64,
     pub span: CanonicalSpan0,
     pub full_chain_len: u16,
+    /// Biological N/C-terminus intactness resolved from `companion_p1d` (`INV-TERMINUS-PROVENANCE-1`).
+    pub termini: SequenceTermini,
     /// Annotated predicted chain `mean_plddt` (`0..=100`); `None` for experimental and coordinate-only (`255`) chains.
     pub mean_plddt: Option<u8>,
     /// Annotated experimental chain `mean_b_factor` ($\text{\AA}^2$); `None` for predicted and Solution NMR (`0`) chains.
@@ -415,6 +417,9 @@ impl ResolvedP3dChain {
         let Some(new_span) = CanonicalSpan0::from_raw(start_pos, len_u16) else {
             return false;
         };
+        self.termini = self
+            .termini
+            .slice_subrange(range.start, range.end, full_len);
         self.span = new_span;
         self.residues = sliced_residues;
         if self.states_3di.len() >= range.end {

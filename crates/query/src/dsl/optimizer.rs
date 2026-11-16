@@ -662,6 +662,9 @@ struct AndConjunctionState {
     tm_helices_mask: u128,
     coiled_coils_mask: u128,
     has_signal_peptide_val: Option<bool>,
+    intact_n_term_val: Option<bool>,
+    intact_c_term_val: Option<bool>,
+    implied_termini: pvault_core::types::SequenceTermini,
     longest_idr_iv: DiscreteInterval<u16>,
     max_mw_inferred_len: Option<SeqLenInterval>,
     max_motif_min_len: u16,
@@ -705,6 +708,9 @@ impl AndConjunctionState {
             tm_helices_mask: ALL_TM_HELICES_MASK,
             coiled_coils_mask: ALL_COILED_COILS_MASK,
             has_signal_peptide_val: None,
+            intact_n_term_val: None,
+            intact_c_term_val: None,
+            implied_termini: pvault_core::types::SequenceTermini::NONE,
             longest_idr_iv: DiscreteInterval::full(0u16, u16::MAX),
             max_mw_inferred_len: None,
             max_motif_min_len: 0,
@@ -840,6 +846,8 @@ impl AndConjunctionState {
             | FieldPredicate::HasSignalPeptide(_)
             | FieldPredicate::CoiledCoils(_)
             | FieldPredicate::LongestIdr(_)
+            | FieldPredicate::HasIntactNTerm(_)
+            | FieldPredicate::HasIntactCTerm(_)
             | FieldPredicate::TerminalBiophysics(_) => {
                 return self.absorb_topology_or_terminal_pred(pred, rewrites);
             }
@@ -919,6 +927,38 @@ impl AndConjunctionState {
                 self.has_signal_peptide_val = Some(*want);
                 if *want {
                     self.max_motif_min_len = self.max_motif_min_len.max(35);
+                    self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
+                        true,
+                        self.implied_termini.has_intact_c_term(),
+                    );
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::HasIntactNTerm(want) => {
+                if let Some(prev) = self.intact_n_term_val {
+                    bump_rewrite(rewrites);
+                    return prev == *want;
+                }
+                self.intact_n_term_val = Some(*want);
+                if *want {
+                    self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
+                        true,
+                        self.implied_termini.has_intact_c_term(),
+                    );
+                }
+                self.kept_exprs.push(FilterExpr::Pred(pred));
+            }
+            FieldPredicate::HasIntactCTerm(want) => {
+                if let Some(prev) = self.intact_c_term_val {
+                    bump_rewrite(rewrites);
+                    return prev == *want;
+                }
+                self.intact_c_term_val = Some(*want);
+                if *want {
+                    self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
+                        self.implied_termini.has_intact_n_term(),
+                        true,
+                    );
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
@@ -931,52 +971,86 @@ impl AndConjunctionState {
                 self.push_unique_pred(pred, rewrites);
             }
             FieldPredicate::LongestIdr(np) => {
-                tighten_interval(&mut self.longest_idr_iv, np);
-                if self.longest_idr_iv.is_contradictory() {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                let mut matches_all = self.longest_idr_iv.lo == 0
-                    && self.longest_idr_iv.hi == u16::MAX
-                    && self.longest_idr_iv.not_eq.is_empty()
-                    && self.longest_idr_iv.not_between.is_empty();
-                if matches!(
-                    np,
-                    NumericPredicate::InSet {
-                        polarity: PredicatePolarity::Positive,
-                        ..
-                    }
-                ) {
-                    matches_all = false;
-                }
-                if matches_all {
-                    bump_rewrite(rewrites);
-                    return true;
-                }
-                if self.longest_idr_iv.lo >= 1 {
-                    let req_len = self.longest_idr_iv.lo.max(20);
-                    self.max_motif_min_len = self.max_motif_min_len.max(req_len);
-                }
-                self.push_unique_pred(pred, rewrites);
+                let np = np.clone();
+                return self.absorb_longest_idr_pred(pred, &np, rewrites);
             }
             FieldPredicate::TerminalBiophysics(tp) => {
-                let (dom_min, dom_max) = match tp.metric {
-                    TerminalMetricKind::Gravy => (-4.5, 4.5),
-                    TerminalMetricKind::NetChargePh74 => (
-                        -(f32::from(tp.window_len) + 1.001),
-                        f32::from(tp.window_len) + 0.801,
-                    ),
-                };
-                if check_f32_domain_bounds(&tp.bounds, dom_min, dom_max)
-                    == DomainVerdict::AlwaysFalse
-                {
-                    bump_rewrite(rewrites);
-                    return false;
-                }
-                self.push_unique_pred(pred, rewrites);
+                let tp = tp.clone();
+                return self.absorb_terminal_biophys_pred(pred, &tp, rewrites);
             }
             _ => unreachable!("absorb_topology_or_terminal_pred called on non-topology predicate"),
         }
+        true
+    }
+
+    fn absorb_longest_idr_pred(
+        &mut self,
+        pred: FieldPredicate,
+        np: &NumericPredicate<u16>,
+        rewrites: &mut u16,
+    ) -> bool {
+        tighten_interval(&mut self.longest_idr_iv, np);
+        if self.longest_idr_iv.is_contradictory() {
+            bump_rewrite(rewrites);
+            return false;
+        }
+        let mut matches_all = self.longest_idr_iv.lo == 0
+            && self.longest_idr_iv.hi == u16::MAX
+            && self.longest_idr_iv.not_eq.is_empty()
+            && self.longest_idr_iv.not_between.is_empty();
+        if matches!(
+            np,
+            NumericPredicate::InSet {
+                polarity: PredicatePolarity::Positive,
+                ..
+            }
+        ) {
+            matches_all = false;
+        }
+        if matches_all {
+            bump_rewrite(rewrites);
+            return true;
+        }
+        if self.longest_idr_iv.lo >= 1 {
+            let req_len = self.longest_idr_iv.lo.max(20);
+            self.max_motif_min_len = self.max_motif_min_len.max(req_len);
+        }
+        self.push_unique_pred(pred, rewrites);
+        true
+    }
+
+    fn absorb_terminal_biophys_pred(
+        &mut self,
+        pred: FieldPredicate,
+        tp: &super::ast::TerminalWindowPredicate,
+        rewrites: &mut u16,
+    ) -> bool {
+        let (dom_min, dom_max) = match tp.metric {
+            TerminalMetricKind::Gravy => (-4.5, 4.5),
+            TerminalMetricKind::NetChargePh74 => (
+                -(f32::from(tp.window_len) + 1.001),
+                f32::from(tp.window_len) + 0.801,
+            ),
+        };
+        if check_f32_domain_bounds(&tp.bounds, dom_min, dom_max) == DomainVerdict::AlwaysFalse {
+            bump_rewrite(rewrites);
+            return false;
+        }
+        match tp.terminus {
+            pvault_core::biophysics::TerminusKind::NTerm => {
+                self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
+                    true,
+                    self.implied_termini.has_intact_c_term(),
+                );
+            }
+            pvault_core::biophysics::TerminusKind::CTerm => {
+                self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
+                    self.implied_termini.has_intact_n_term(),
+                    true,
+                );
+            }
+        }
+        self.push_unique_pred(pred, rewrites);
         true
     }
 
@@ -1042,6 +1116,13 @@ impl AndConjunctionState {
                 if let Some(m_max) = bounds.max_len {
                     self.min_motif_max_len =
                         Some(self.min_motif_max_len.map_or(m_max, |cur| cur.min(m_max)));
+                }
+                let (req_n, req_c) = pattern.required_termini_for_any_branch();
+                if req_n || req_c {
+                    self.implied_termini = pvault_core::types::SequenceTermini::from_flags(
+                        self.implied_termini.has_intact_n_term() || req_n,
+                        self.implied_termini.has_intact_c_term() || req_c,
+                    );
                 }
                 self.kept_exprs.push(FilterExpr::Pred(pred));
             }
@@ -1265,6 +1346,12 @@ impl AndConjunctionState {
             bump_rewrite(rewrites);
             return CrossTierPropagationOutcome::Contradiction;
         }
+        if (self.implied_termini.has_intact_n_term() && self.intact_n_term_val == Some(false))
+            || (self.implied_termini.has_intact_c_term() && self.intact_c_term_val == Some(false))
+        {
+            bump_rewrite(rewrites);
+            return CrossTierPropagationOutcome::Contradiction;
+        }
         if self.has_terminal_biophys_contradiction() {
             bump_rewrite(rewrites);
             return CrossTierPropagationOutcome::Contradiction;
@@ -1319,7 +1406,9 @@ impl AndConjunctionState {
             self.min_hydro_19_q = self.min_hydro_19_q.max(40);
         } else if self.tm_helices_mask == 1
             && self.seq_len_iv.lo >= 19
-            && (self.has_signal_peptide_val == Some(false) || self.seq_len_iv.hi < 35)
+            && (self.has_signal_peptide_val == Some(false)
+                || self.intact_n_term_val == Some(false)
+                || self.seq_len_iv.hi < 35)
         {
             self.max_hydro_19_q = self.max_hydro_19_q.min(39);
         }
@@ -1328,6 +1417,17 @@ impl AndConjunctionState {
             return CrossTierPropagationOutcome::Contradiction;
         }
 
+        if !self.prune_impossible_kept_motif_exprs(rewrites) {
+            return CrossTierPropagationOutcome::Contradiction;
+        }
+
+        CrossTierPropagationOutcome::Satisfiable {
+            seq_len: SyntheticLenAction::from_bool(inject_seq_len_bound),
+            centroid_len: SyntheticLenAction::from_bool(inject_centroid_len_bound),
+        }
+    }
+
+    fn prune_impossible_kept_motif_exprs(&mut self, rewrites: &mut u16) -> bool {
         let max_wy_u8 = u8::try_from(self.max_trp_tyr_count.min(255)).unwrap_or(255);
         let mut filtered_kept = Vec::with_capacity(self.kept_exprs.len());
         for item in self.kept_exprs.drain(..) {
@@ -1354,9 +1454,7 @@ impl AndConjunctionState {
                 if impossible_by_counts || impossible_by_len {
                     bump_rewrite(rewrites);
                     match polarity {
-                        PredicatePolarity::Positive => {
-                            return CrossTierPropagationOutcome::Contradiction;
-                        }
+                        PredicatePolarity::Positive => return false,
                         PredicatePolarity::Negated => continue,
                     }
                 }
@@ -1364,11 +1462,7 @@ impl AndConjunctionState {
             filtered_kept.push(item);
         }
         self.kept_exprs = filtered_kept;
-
-        CrossTierPropagationOutcome::Satisfiable {
-            seq_len: SyntheticLenAction::from_bool(inject_seq_len_bound),
-            centroid_len: SyntheticLenAction::from_bool(inject_centroid_len_bound),
-        }
+        true
     }
 
     fn propagate_centroid_equivalence(

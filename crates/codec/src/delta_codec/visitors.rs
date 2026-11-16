@@ -1,15 +1,65 @@
 //! Monomorphized [`DeltaOpVisitor`] implementations for the 6 sequence delta decode projections.
 
-use super::{DeltaDecodeContext, DeltaOpVisitor, drive_rans_delta_visitor, resolve_decode_luts};
+use super::{
+    DeltaDecodeContext, DeltaOpVisitor, MemberFrameView, drive_rans_delta_visitor,
+    resolve_decode_luts,
+};
 use crate::tables::FrozenStaticCdfTables;
 use core::num::NonZeroU16;
 use core::ops::ControlFlow;
 use pvault_core::biophysics::AaComposition;
 use pvault_core::blosum::{decode_sub_rank, decode_sub_rank_ascii_upper};
-use pvault_core::types::{
-    CentroidColSpan0, DeltaOp, EntropyBin, InsertJunction, QueryCol, QueryColSpan0, Residue,
-    SequenceDelta, SubRank,
+use pvault_core::packed::{
+    accumulate_packed_5bit_into_aa_composition, append_unpacked_residues_5bit_into,
 };
+use pvault_core::types::{
+    AlignedCoreSpan, CentroidColSpan0, DeltaOp, EmittedRowSpan, EntropyBin, InsertJunction,
+    QueryCol, QueryColSpan0, Residue, SequenceDelta, SubRank,
+};
+
+#[inline]
+fn compute_emitted_row_span(
+    n_prefix_len: u16,
+    pre_window_residues: usize,
+    emitted_residues: usize,
+) -> EmittedRowSpan {
+    if emitted_residues == 0 {
+        return EmittedRowSpan::EMPTY;
+    }
+    let start = usize::from(n_prefix_len)
+        .saturating_add(pre_window_residues)
+        .saturating_add(1);
+    EmittedRowSpan {
+        member_start_1based: u16::try_from(start).unwrap_or(u16::MAX),
+        emitted_non_gap_len: u16::try_from(emitted_residues).unwrap_or(u16::MAX),
+    }
+}
+
+#[inline]
+fn resolve_frame_aligned_span(
+    frame: &MemberFrameView<'_>,
+    observed_core_len: Option<usize>,
+) -> AlignedCoreSpan {
+    if frame.aligned_span.end_1based > 0 || frame.aligned_span.start_1based == 0 {
+        return frame.aligned_span;
+    }
+    if let Some(core_len) = observed_core_len {
+        if core_len == 0 {
+            AlignedCoreSpan {
+                start_1based: 0,
+                end_1based: 0,
+            }
+        } else {
+            let core_u16 = u16::try_from(core_len).unwrap_or(u16::MAX);
+            AlignedCoreSpan {
+                start_1based: frame.n_prefix_len.saturating_add(1),
+                end_1based: frame.n_prefix_len.saturating_add(core_u16),
+            }
+        }
+    } else {
+        frame.aligned_span
+    }
+}
 
 // ============================================================================
 // Visitor 1: SequenceDelta AST Decoder (`VecDeltaVisitor`)
@@ -129,18 +179,19 @@ pub fn decode_delta_record(
     decode_delta_record_with_lut(&ctx, record)
 }
 
-/// Decodes a `SequenceDelta` from a headerless rANS record using precomputed $O(1)$ 12-bit LUTs.
+/// Decodes a `SequenceDelta` from a `PVPACK11` member frame using precomputed $O(1)$ 12-bit LUTs.
 pub fn decode_delta_record_with_lut(
     ctx: &DeltaDecodeContext<'_>,
     record: &[u8],
 ) -> anyhow::Result<SequenceDelta> {
+    let frame = MemberFrameView::parse_unbounded(record)?;
     let mut visitor = VecDeltaVisitor {
         start_pos: 0,
         ops: Vec::new(),
         cur_ranks: Vec::new(),
         cur_ins: Vec::new(),
     };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)?;
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
     Ok(SequenceDelta {
         start_pos: visitor.start_pos,
         ops: visitor.ops,
@@ -163,7 +214,6 @@ impl DeltaOpVisitor for SequenceVisitor<'_> {
         op_count: usize,
         _c_len: usize,
     ) -> anyhow::Result<ControlFlow<()>> {
-        self.out.clear();
         if op_count == 0 {
             Ok(ControlFlow::Break(()))
         } else {
@@ -203,8 +253,35 @@ impl DeltaOpVisitor for SequenceVisitor<'_> {
     }
 }
 
-/// Zero-intermediate-allocation streaming sequence decoder: decodes a member sequence `S_i`
-/// directly from its rANS bitstream `record` into `out` without allocating `Vec<DeltaOp>`.
+#[inline]
+fn decode_frame_to_sequence_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    frame: MemberFrameView<'_>,
+    out: &mut Vec<Residue>,
+) -> anyhow::Result<()> {
+    out.clear();
+    if !append_unpacked_residues_5bit_into(
+        frame.n_prefix_5bit,
+        usize::from(frame.n_prefix_len),
+        out,
+    ) {
+        anyhow::bail!("Invalid 5-bit residue in PVPACK11 n_prefix_5bit");
+    }
+    let mut visitor = SequenceVisitor { out };
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
+    if !append_unpacked_residues_5bit_into(
+        frame.c_suffix_5bit,
+        usize::from(frame.c_suffix_len),
+        out,
+    ) {
+        out.clear();
+        anyhow::bail!("Invalid 5-bit residue in PVPACK11 c_suffix_5bit");
+    }
+    Ok(())
+}
+
+/// Zero-intermediate-allocation streaming sequence decoder: decodes a full-length member sequence
+/// `[n_prefix | aligned_core | c_suffix]` from its `PVPACK11` frame into `out`.
 pub fn decode_record_to_sequence_into(
     tables: &FrozenStaticCdfTables,
     centroid: &[Residue],
@@ -230,9 +307,28 @@ pub fn decode_record_to_sequence_with_lut_into(
     record: &[u8],
     out: &mut Vec<Residue>,
 ) -> anyhow::Result<()> {
-    out.clear();
-    let mut visitor = SequenceVisitor { out };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)
+    let frame = MemberFrameView::parse_unbounded(record)?;
+    decode_frame_to_sequence_with_lut_into(ctx, frame, out)
+}
+
+/// Decodes a full-length member sequence into `out`, validating `out.len() == expected_seq_len`
+/// and returning its $O(1)$ [`AlignedCoreSpan`] in a single forward pass.
+pub fn decode_record_to_sequence_and_span_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    expected_seq_len: u16,
+    out: &mut Vec<Residue>,
+) -> anyhow::Result<AlignedCoreSpan> {
+    let frame = MemberFrameView::parse(record, expected_seq_len)?;
+    decode_frame_to_sequence_with_lut_into(ctx, frame, out)?;
+    if out.len() != usize::from(expected_seq_len) {
+        anyhow::bail!(
+            "Decoded member length {} != expected_seq_len {}",
+            out.len(),
+            expected_seq_len
+        );
+    }
+    Ok(frame.aligned_span)
 }
 
 /// Outcome of a single-pass centroid-span-aware member sequence decode (`B4`).
@@ -240,10 +336,10 @@ pub fn decode_record_to_sequence_with_lut_into(
 pub enum MemberMotifDecodeOutcome {
     /// The centroid match interval `[c_start, c_end_exclusive)` was preserved verbatim across
     /// `OP_MATCH` operations (zero interior insertions, substitutions, or deletions), allowing
-    /// the rANS decode loop to terminate early without materializing the remainder of `out`.
+    /// the rANS decode loop to terminate early without materializing `c_suffix_5bit` or trailing ops.
     PreservedCentroidMatch,
     /// The centroid match interval was mutated (or not covered), so `out` has been populated
-    /// with the complete unaligned member sequence in a single forward pass.
+    /// with the complete full-length member sequence `[n_prefix | core | c_suffix]` in one pass.
     DecodedFullSequence,
 }
 
@@ -263,7 +359,6 @@ impl DeltaOpVisitor for SpanPreservingSequenceVisitor<'_> {
         op_count: usize,
         _c_len: usize,
     ) -> anyhow::Result<ControlFlow<()>> {
-        self.out.clear();
         if start_pos > self.c_start || self.c_start >= self.c_end_exclusive {
             self.span_intact = false;
         }
@@ -342,28 +437,48 @@ impl DeltaOpVisitor for SpanPreservingSequenceVisitor<'_> {
 /// match interval `centroid_match_span_0based = (c_start, c_end_exclusive)` is preserved verbatim:
 /// - If `[c_start, c_end_exclusive)` is covered purely by `OP_MATCH` operations with zero interior
 ///   insertions (`c_pos in (c_start, c_end_exclusive)`), substitutions, or deletions, returns
-///   [`MemberMotifDecodeOutcome::PreservedCentroidMatch`] immediately once `c_pos + run_len >= c_end_exclusive`.
-/// - Otherwise continues populating `out` seamlessly in the same forward pass and returns
-///   [`MemberMotifDecodeOutcome::DecodedFullSequence`].
+///   [`MemberMotifDecodeOutcome::PreservedCentroidMatch`] immediately once `c_pos + run_len >= c_end_exclusive`
+///   without unpacking `c_suffix_5bit`.
+/// - Otherwise continues populating `out` (`[n_prefix | core | c_suffix]`) seamlessly in the same
+///   forward pass and returns [`MemberMotifDecodeOutcome::DecodedFullSequence`].
 pub fn decode_record_to_sequence_or_preserve_span_with_lut_into(
     ctx: &DeltaDecodeContext<'_>,
     record: &[u8],
     centroid_match_span_0based: (usize, usize),
     out: &mut Vec<Residue>,
 ) -> anyhow::Result<MemberMotifDecodeOutcome> {
+    let frame = MemberFrameView::parse_unbounded(record)?;
     out.clear();
-    let (c_start, c_end_exclusive) = centroid_match_span_0based;
-    let mut visitor = SpanPreservingSequenceVisitor {
+    if !append_unpacked_residues_5bit_into(
+        frame.n_prefix_5bit,
+        usize::from(frame.n_prefix_len),
         out,
-        c_start,
-        c_end_exclusive,
-        span_intact: c_start < c_end_exclusive,
-        preserved_early_exit: false,
+    ) {
+        anyhow::bail!("Invalid 5-bit residue in PVPACK11 n_prefix_5bit");
+    }
+    let (c_start, c_end_exclusive) = centroid_match_span_0based;
+    let preserved = {
+        let mut visitor = SpanPreservingSequenceVisitor {
+            out,
+            c_start,
+            c_end_exclusive,
+            span_intact: c_start < c_end_exclusive,
+            preserved_early_exit: false,
+        };
+        drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
+        visitor.preserved_early_exit
     };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)?;
-    if visitor.preserved_early_exit {
+    if preserved {
         Ok(MemberMotifDecodeOutcome::PreservedCentroidMatch)
     } else {
+        if !append_unpacked_residues_5bit_into(
+            frame.c_suffix_5bit,
+            usize::from(frame.c_suffix_len),
+            out,
+        ) {
+            out.clear();
+            anyhow::bail!("Invalid 5-bit residue in PVPACK11 c_suffix_5bit");
+        }
         Ok(MemberMotifDecodeOutcome::DecodedFullSequence)
     }
 }
@@ -373,6 +488,7 @@ pub fn decode_record_to_sequence_or_preserve_span_with_lut_into(
 // ============================================================================
 
 struct A3mVisitor<'a> {
+    emitted_residues: usize,
     out: &'a mut Vec<u8>,
 }
 
@@ -408,18 +524,21 @@ impl DeltaOpVisitor for A3mVisitor<'_> {
             .get(c_pos..c_pos + run_len)
             .ok_or_else(|| anyhow::anyhow!("Match out of bounds"))?;
         pvault_core::simd::extend_residues_ascii_upper(self.out, slice);
+        self.emitted_residues += run_len;
         Ok(())
     }
 
     #[inline]
     fn on_sub_step(&mut self, _col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
         self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
+        self.emitted_residues += 1;
         Ok(())
     }
 
     #[inline]
     fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
         self.out.push(ins_aa.to_ascii_lower());
+        self.emitted_residues += 1;
         Ok(())
     }
 
@@ -439,16 +558,34 @@ impl DeltaOpVisitor for A3mVisitor<'_> {
     }
 }
 
-/// Zero-intermediate-allocation streaming `.a3m` transcoder: decodes a member `.a3m` row
-/// directly from its rANS bitstream `record` into `out` without allocating `Vec<DeltaOp>`.
+/// Decodes a pre-parsed [`MemberFrameView`] into a core-aligned `.a3m` row, returning
+/// `(AlignedCoreSpan, EmittedRowSpan)` in the same single pass with `0` extra reads.
+pub fn decode_frame_to_a3m_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    frame: MemberFrameView<'_>,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
+    let mut visitor = A3mVisitor {
+        emitted_residues: 0,
+        out,
+    };
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
+    let aligned_span = resolve_frame_aligned_span(&frame, Some(visitor.emitted_residues));
+    let row_span = compute_emitted_row_span(frame.n_prefix_len, 0, visitor.emitted_residues);
+    Ok((aligned_span, row_span))
+}
+
+/// Zero-intermediate-allocation streaming `.a3m` transcoder: decodes a core-aligned member `.a3m`
+/// row directly from its `PVPACK11` frame `record` into `out` and returns `(AlignedCoreSpan, EmittedRowSpan)`.
 pub fn decode_record_to_a3m_into(
     tables: &FrozenStaticCdfTables,
     centroid: &[Residue],
     col_entropy_bins: &[EntropyBin],
     pct_id_to_centroid: u8,
     record: &[u8],
+    expected_seq_len: u16,
     out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
     let luts = resolve_decode_luts(tables);
     let ctx = DeltaDecodeContext::new(
         tables,
@@ -457,17 +594,32 @@ pub fn decode_record_to_a3m_into(
         col_entropy_bins,
         pct_id_to_centroid,
     );
-    decode_record_to_a3m_with_lut_into(&ctx, record, out)
+    decode_record_to_a3m_with_lut_into(&ctx, record, expected_seq_len, out)
 }
 
 /// Zero-intermediate-allocation streaming `.a3m` transcoder using precomputed $O(1)$ 12-bit LUTs.
 pub fn decode_record_to_a3m_with_lut_into(
     ctx: &DeltaDecodeContext<'_>,
     record: &[u8],
+    expected_seq_len: u16,
     out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
-    let mut visitor = A3mVisitor { out };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
+    let frame = MemberFrameView::parse(record, expected_seq_len)?;
+    let (aligned_span, row_span) = decode_frame_to_a3m_with_lut_into(ctx, frame, out)?;
+    let total = u32::from(frame.n_prefix_len)
+        + u32::from(row_span.emitted_non_gap_len)
+        + u32::from(frame.c_suffix_len);
+    if total != u32::from(expected_seq_len) {
+        anyhow::bail!(
+            "Decoded A3M member length ({} + {} + {} = {}) != expected_seq_len {}",
+            frame.n_prefix_len,
+            row_span.emitted_non_gap_len,
+            frame.c_suffix_len,
+            total,
+            expected_seq_len
+        );
+    }
+    Ok((aligned_span, row_span))
 }
 
 // ============================================================================
@@ -565,11 +717,12 @@ pub fn accumulate_record_column_counts_with_lut(
     centroid_match_diff: &mut [i32],
     sub_counts: &mut [[u32; Residue::COUNT]],
 ) -> anyhow::Result<()> {
+    let frame = MemberFrameView::parse_unbounded(record)?;
     let mut visitor = ColumnCountVisitor {
         centroid_match_diff,
         sub_counts,
     };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)
 }
 
 // ============================================================================
@@ -578,6 +731,11 @@ pub fn accumulate_record_column_counts_with_lut(
 
 struct SlicedA3mVisitor<'a> {
     win: core::ops::Range<usize>,
+    start_pos: usize,
+    final_c_pos: usize,
+    pre_window_dels: usize,
+    pre_window_ins: usize,
+    emitted_gaps: usize,
     out: &'a mut Vec<u8>,
 }
 
@@ -592,10 +750,11 @@ impl DeltaOpVisitor for SlicedA3mVisitor<'_> {
         if start_pos > c_len {
             anyhow::bail!("start_pos exceeds centroid len");
         }
+        self.start_pos = start_pos;
         if start_pos > self.win.start {
-            let gap_end = start_pos.min(self.win.end);
-            self.out
-                .resize(self.out.len() + (gap_end - self.win.start), b'-');
+            let gaps = start_pos.min(self.win.end) - self.win.start;
+            self.emitted_gaps += gaps;
+            self.out.resize(self.out.len() + gaps, b'-');
         }
         if op_count == 0 || start_pos > self.win.end {
             Ok(ControlFlow::Break(()))
@@ -634,8 +793,16 @@ impl DeltaOpVisitor for SlicedA3mVisitor<'_> {
 
     #[inline]
     fn on_sub_step(&mut self, col: usize, ref_aa: Residue, rank: SubRank) -> anyhow::Result<()> {
-        if self.win.contains(&col) {
+        if col >= self.win.start && col < self.win.end {
             self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn on_ins_start(&mut self, c_pos: usize, run_len: usize) -> anyhow::Result<()> {
+        if !((c_pos == 0 && self.win.start == 0) || c_pos > self.win.start) {
+            self.pre_window_ins += run_len;
         }
         Ok(())
     }
@@ -652,23 +819,69 @@ impl DeltaOpVisitor for SlicedA3mVisitor<'_> {
     #[inline]
     fn on_del(&mut self, c_pos: usize, run_len: usize, _c_len: usize) -> anyhow::Result<()> {
         let end = c_pos + run_len;
+        let pre_end = end.min(self.win.start);
+        if c_pos < pre_end {
+            self.pre_window_dels += pre_end - c_pos;
+        }
         let ov_start = c_pos.max(self.win.start);
         let ov_end = end.min(self.win.end);
         if ov_start < ov_end {
-            self.out.resize(self.out.len() + (ov_end - ov_start), b'-');
+            let gaps = ov_end - ov_start;
+            self.emitted_gaps += gaps;
+            self.out.resize(self.out.len() + gaps, b'-');
         }
         Ok(())
     }
 
     #[inline]
     fn on_finish(&mut self, final_c_pos: usize, _c_len: usize) -> anyhow::Result<()> {
+        self.final_c_pos = final_c_pos;
         if final_c_pos < self.win.end {
             let gap_start = final_c_pos.max(self.win.start);
-            self.out
-                .resize(self.out.len() + (self.win.end - gap_start), b'-');
+            let gaps = self.win.end - gap_start;
+            self.emitted_gaps += gaps;
+            self.out.resize(self.out.len() + gaps, b'-');
         }
         Ok(())
     }
+}
+
+/// Column-sliced streaming `.a3m` decoder on a pre-parsed [`MemberFrameView`].
+pub fn decode_frame_to_a3m_sliced_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    frame: MemberFrameView<'_>,
+    window: CentroidColSpan0,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
+    let c_len = ctx.centroid.len();
+    let win = window.clamp_to_len(c_len);
+    if win.start == 0 && win.end >= c_len {
+        return decode_frame_to_a3m_with_lut_into(ctx, frame, out);
+    }
+    if win.is_empty() {
+        return Ok((frame.aligned_span, EmittedRowSpan::EMPTY));
+    }
+    let win_start = win.start;
+    let out_start_len = out.len();
+    let mut visitor = SlicedA3mVisitor {
+        win,
+        start_pos: 0,
+        final_c_pos: 0,
+        pre_window_dels: 0,
+        pre_window_ins: 0,
+        emitted_gaps: 0,
+        out,
+    };
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
+    let emitted_residues = (visitor.out.len() - out_start_len) - visitor.emitted_gaps;
+    let pre_window_cols = visitor
+        .final_c_pos
+        .min(win_start)
+        .saturating_sub(visitor.start_pos);
+    let pre_window_residues = (pre_window_cols - visitor.pre_window_dels) + visitor.pre_window_ins;
+    let row_span =
+        compute_emitted_row_span(frame.n_prefix_len, pre_window_residues, emitted_residues);
+    Ok((frame.aligned_span, row_span))
 }
 
 /// Column-sliced streaming `.a3m` decoder (`window: CentroidColSpan0` on `[0..centroid.len())`).
@@ -677,10 +890,10 @@ pub fn decode_record_to_a3m_sliced_into(
     centroid: &[Residue],
     col_entropy_bins: &[EntropyBin],
     pct_id_to_centroid: u8,
-    record: &[u8],
+    frame: MemberFrameView<'_>,
     window: CentroidColSpan0,
     out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
     let luts = resolve_decode_luts(tables);
     let ctx = DeltaDecodeContext::new(
         tables,
@@ -689,29 +902,19 @@ pub fn decode_record_to_a3m_sliced_into(
         col_entropy_bins,
         pct_id_to_centroid,
     );
-    decode_record_to_a3m_sliced_with_lut_into(&ctx, record, window, out)
+    decode_frame_to_a3m_sliced_with_lut_into(&ctx, frame, window, out)
 }
 
 /// Column-sliced streaming `.a3m` decoder using precomputed $O(1)$ 12-bit LUTs.
 pub fn decode_record_to_a3m_sliced_with_lut_into(
     ctx: &DeltaDecodeContext<'_>,
     record: &[u8],
+    expected_seq_len: u16,
     window: CentroidColSpan0,
     out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
-    let c_len = ctx.centroid.len();
-    let win = window.clamp_to_len(c_len);
-    if win.start == 0 && win.end >= c_len {
-        return decode_record_to_a3m_with_lut_into(ctx, record, out);
-    }
-    if record.len() < 4 {
-        anyhow::bail!("Delta record too short (< 4 bytes)");
-    }
-    if win.is_empty() {
-        return Ok(());
-    }
-    let mut visitor = SlicedA3mVisitor { win, out };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
+    let frame = MemberFrameView::parse(record, expected_seq_len)?;
+    decode_frame_to_a3m_sliced_with_lut_into(ctx, frame, window, out)
 }
 
 // ============================================================================
@@ -820,6 +1023,7 @@ pub fn decode_record_to_centroid_columns_prefix_with_lut_into(
     out_cols: &mut [u8],
     max_col_inclusive: usize,
 ) -> anyhow::Result<()> {
+    let frame = MemberFrameView::parse_unbounded(record)?;
     let c_len = ctx.centroid.len();
     let horizon = if c_len == 0 {
         0
@@ -836,7 +1040,7 @@ pub fn decode_record_to_centroid_columns_prefix_with_lut_into(
         out_cols: &mut out_cols[..horizon],
         horizon,
     };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)
 }
 
 /// Zero-allocation streaming centroid-column projection decoder.
@@ -938,9 +1142,8 @@ impl DeltaOpVisitor for AaCompositionVisitor<'_> {
     }
 }
 
-/// Reconstructs a member's 1D [`AaComposition`] in a single forward rANS pass without allocating
-/// a sequence buffer, starting from the precomputed `centroid_comp` and applying only deletions,
-/// substitutions, and insertions ($O(\Delta)$ instead of $O(L)$).
+/// Reconstructs a full-length member's 1D [`AaComposition`] in a single forward pass without
+/// allocating a sequence buffer, accumulating 5-bit N/C overhangs alongside differential core ops.
 pub fn decode_record_to_aa_composition(
     tables: &FrozenStaticCdfTables,
     centroid: &[Residue],
@@ -960,17 +1163,33 @@ pub fn decode_record_to_aa_composition(
     decode_record_to_aa_composition_with_lut(&ctx, centroid_comp, record)
 }
 
-/// Reconstructs a member's 1D [`AaComposition`] using precomputed $O(1)$ 12-bit rANS LUTs.
+/// Reconstructs a full-length member's 1D [`AaComposition`] using precomputed $O(1)$ 12-bit rANS LUTs.
 pub fn decode_record_to_aa_composition_with_lut(
     ctx: &DeltaDecodeContext<'_>,
     centroid_comp: AaComposition,
     record: &[u8],
 ) -> anyhow::Result<AaComposition> {
+    let frame = MemberFrameView::parse_unbounded(record)?;
+    let mut comp = centroid_comp;
+    if !accumulate_packed_5bit_into_aa_composition(
+        frame.n_prefix_5bit,
+        usize::from(frame.n_prefix_len),
+        &mut comp,
+    ) {
+        anyhow::bail!("Invalid 5-bit residue in PVPACK11 n_prefix_5bit");
+    }
+    if !accumulate_packed_5bit_into_aa_composition(
+        frame.c_suffix_5bit,
+        usize::from(frame.c_suffix_len),
+        &mut comp,
+    ) {
+        anyhow::bail!("Invalid 5-bit residue in PVPACK11 c_suffix_5bit");
+    }
     let mut visitor = AaCompositionVisitor {
         centroid: ctx.centroid,
-        comp: centroid_comp,
+        comp,
     };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)?;
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
     Ok(visitor.comp)
 }
 
@@ -994,6 +1213,8 @@ struct TransitiveA3mDecodeVisitor<'a> {
     qc_ops: &'a [DeltaOp],
     qc_op_idx: usize,
     qc_sub_idx: usize,
+    pre_window_residues: usize,
+    emitted_residues: usize,
     out: &'a mut Vec<u8>,
 }
 
@@ -1165,6 +1386,10 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
                     let s = rem.min(qc_rem);
                     let old_q = self.q_pos;
                     self.advance_query_pos(s)?;
+                    let pre_end = (old_q + s).min(self.win_start);
+                    if old_q < pre_end {
+                        self.pre_window_residues += pre_end - old_q;
+                    }
                     let qs = old_q.max(self.win_start);
                     let qe = (old_q + s).min(self.win_end);
                     if qs < qe {
@@ -1172,6 +1397,7 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
                             self.out,
                             &centroid[c_pos + (qs - old_q)..c_pos + (qe - old_q)],
                         );
+                        self.emitted_residues += qe - qs;
                     }
                     s
                 }
@@ -1182,6 +1408,9 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
                             self.out,
                             &centroid[c_pos..c_pos + s],
                         );
+                        self.emitted_residues += s;
+                    } else if self.q_pos <= self.win_start {
+                        self.pre_window_residues += s;
                     }
                     s
                 }
@@ -1201,8 +1430,11 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
             QcRunKind::MatchOrSub { rem } => {
                 let old_q = self.q_pos;
                 self.advance_query_pos(1)?;
-                if old_q >= self.win_start && old_q < self.win_end {
+                if old_q < self.win_start {
+                    self.pre_window_residues += 1;
+                } else if old_q < self.win_end {
                     self.out.push(decode_sub_rank_ascii_upper(ref_aa, rank));
+                    self.emitted_residues += 1;
                 }
                 if rem > 1 {
                     self.qc_sub_idx += 1;
@@ -1215,6 +1447,9 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
                 if self.should_emit_insertion() {
                     self.out
                         .push(decode_sub_rank(ref_aa, rank).to_ascii_lower());
+                    self.emitted_residues += 1;
+                } else if self.q_pos <= self.win_start {
+                    self.pre_window_residues += 1;
                 }
                 if rem > 1 {
                     self.qc_sub_idx += 1;
@@ -1231,6 +1466,9 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
     fn on_ins_step(&mut self, _c_pos: usize, ins_aa: Residue) -> anyhow::Result<()> {
         if self.should_emit_insertion() {
             self.out.push(ins_aa.to_ascii_lower());
+            self.emitted_residues += 1;
+        } else if self.q_pos <= self.win_start {
+            self.pre_window_residues += 1;
         }
         Ok(())
     }
@@ -1259,14 +1497,14 @@ impl DeltaOpVisitor for TransitiveA3mDecodeVisitor<'_> {
     }
 }
 
-/// Single-pass zero-intermediate-allocation transitive `.a3m` projector using precomputed $O(1)$ 12-bit rANS LUTs.
-pub fn decode_record_to_transitive_query_a3m_with_lut_into(
+/// Single-pass transitive `.a3m` projector on a pre-parsed [`MemberFrameView`].
+pub fn decode_frame_to_transitive_query_a3m_with_lut_into(
     ctx: &DeltaDecodeContext<'_>,
-    record: &[u8],
+    frame: MemberFrameView<'_>,
     query_len: usize,
     q_to_c: &SequenceDelta,
     out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
     let q_start = usize::from(q_to_c.start_pos).min(query_len);
     let mut visitor = TransitiveA3mDecodeVisitor {
         query_len,
@@ -1278,21 +1516,42 @@ pub fn decode_record_to_transitive_query_a3m_with_lut_into(
         qc_ops: &q_to_c.ops,
         qc_op_idx: 0,
         qc_sub_idx: 0,
+        pre_window_residues: 0,
+        emitted_residues: 0,
         out,
     };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
+    let aligned_span = resolve_frame_aligned_span(&frame, Some(visitor.emitted_residues));
+    let row_span = compute_emitted_row_span(
+        frame.n_prefix_len,
+        visitor.pre_window_residues,
+        visitor.emitted_residues,
+    );
+    Ok((aligned_span, row_span))
 }
 
-/// Single-pass zero-intermediate-allocation viewport-sliced transitive `.a3m` projector using
-/// precomputed $O(1)$ 12-bit rANS LUTs.
-pub fn decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+/// Single-pass zero-intermediate-allocation transitive `.a3m` projector using precomputed $O(1)$ 12-bit rANS LUTs.
+pub fn decode_record_to_transitive_query_a3m_with_lut_into(
     ctx: &DeltaDecodeContext<'_>,
     record: &[u8],
+    expected_seq_len: u16,
+    query_len: usize,
+    q_to_c: &SequenceDelta,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
+    let frame = MemberFrameView::parse(record, expected_seq_len)?;
+    decode_frame_to_transitive_query_a3m_with_lut_into(ctx, frame, query_len, q_to_c, out)
+}
+
+/// Single-pass viewport-sliced transitive `.a3m` projector on a pre-parsed [`MemberFrameView`].
+pub fn decode_frame_to_transitive_query_a3m_sliced_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    frame: MemberFrameView<'_>,
     query_len: usize,
     q_to_c: &SequenceDelta,
     window: QueryColSpan0,
     out: &mut Vec<u8>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
     let q_start = usize::from(q_to_c.start_pos).min(query_len);
     let win = window.clamp_to_len(query_len);
     let win_start = win.start;
@@ -1307,9 +1566,34 @@ pub fn decode_record_to_transitive_query_a3m_sliced_with_lut_into(
         qc_ops: &q_to_c.ops,
         qc_op_idx: 0,
         qc_sub_idx: 0,
+        pre_window_residues: 0,
+        emitted_residues: 0,
         out,
     };
-    drive_rans_delta_visitor(ctx, record, &mut visitor)
+    drive_rans_delta_visitor(ctx, frame.core_delta, &mut visitor)?;
+    let row_span = compute_emitted_row_span(
+        frame.n_prefix_len,
+        visitor.pre_window_residues,
+        visitor.emitted_residues,
+    );
+    Ok((frame.aligned_span, row_span))
+}
+
+/// Single-pass zero-intermediate-allocation viewport-sliced transitive `.a3m` projector using
+/// precomputed $O(1)$ 12-bit rANS LUTs.
+pub fn decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+    ctx: &DeltaDecodeContext<'_>,
+    record: &[u8],
+    expected_seq_len: u16,
+    query_len: usize,
+    q_to_c: &SequenceDelta,
+    window: QueryColSpan0,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
+    let frame = MemberFrameView::parse(record, expected_seq_len)?;
+    decode_frame_to_transitive_query_a3m_sliced_with_lut_into(
+        ctx, frame, query_len, q_to_c, window, out,
+    )
 }
 
 #[cfg(test)]
@@ -1434,13 +1718,35 @@ mod tests {
         };
         let record = encode_delta_record(tables, &centroid, &bins, 75, &delta);
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 75);
+        let seq_len = 10u16; // 6 subs + 2 inserts + 2 subs
 
         let mut full_a3m = Vec::new();
-        decode_record_to_a3m_with_lut_into(&ctx, &record, &mut full_a3m)?;
+        let (full_core_span, full_row_span) =
+            decode_record_to_a3m_with_lut_into(&ctx, &record, seq_len, &mut full_a3m)?;
+        assert_eq!(
+            full_core_span,
+            AlignedCoreSpan {
+                start_1based: 1,
+                end_1based: 10
+            }
+        );
+        assert_eq!(
+            full_row_span,
+            EmittedRowSpan {
+                member_start_1based: 1,
+                emitted_non_gap_len: 10
+            }
+        );
         let mut sliced_full = Vec::new();
         let full_win = CentroidColSpan0::from_raw(0, u16::try_from(centroid.len())?)
             .ok_or_else(|| anyhow::anyhow!("non-zero centroid len"))?;
-        decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, full_win, &mut sliced_full)?;
+        decode_record_to_a3m_sliced_with_lut_into(
+            &ctx,
+            &record,
+            seq_len,
+            full_win,
+            &mut sliced_full,
+        )?;
         assert_eq!(sliced_full, full_a3m);
 
         // Verify every sub-window inside and straddling the 6-residue substitution run (cols 1..7)
@@ -1448,7 +1754,10 @@ mod tests {
             let mut out = Vec::new();
             let win = CentroidColSpan0::from_raw(0, u16::try_from(end)?)
                 .ok_or_else(|| anyhow::anyhow!("non-zero window end"))?;
-            decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, win, &mut out)?;
+            let (_, row_span) =
+                decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, seq_len, win, &mut out)?;
+            let non_gap = out.iter().filter(|&&b| b != b'-').count();
+            assert_eq!(usize::from(row_span.emitted_non_gap_len), non_gap);
             let upper_or_gap_count = out
                 .iter()
                 .filter(|&&b| b == b'-' || b.is_ascii_uppercase())
@@ -1460,6 +1769,58 @@ mod tests {
             } else if end < 7 {
                 // Straddling inside the OP_SUB run (cols 1..7) stops before the Insert at c_pos == 7
                 assert!(!out.iter().any(u8::is_ascii_lowercase));
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_transitive_member_case(
+        ctx: &DeltaDecodeContext<'_>,
+        query: &[Residue],
+        centroid: &[Residue],
+        q_to_c: &SequenceDelta,
+        c_to_m: &SequenceDelta,
+    ) -> anyhow::Result<()> {
+        let record = encode_delta_record(ctx.tables, centroid, ctx.col_entropy_bins, 80, c_to_m);
+        let mut seq_buf = Vec::new();
+        decode_record_to_sequence_with_lut_into(ctx, &record, &mut seq_buf)?;
+        let seq_len = u16::try_from(seq_buf.len())?;
+        let decoded_c_to_m = decode_delta_record_with_lut(ctx, &record)?;
+        let composed = pvault_core::delta::compose_delta(query, centroid, q_to_c, &decoded_c_to_m)?;
+        let mut expected = Vec::new();
+        pvault_core::delta::transcode_to_a3m_into(query, &composed, &mut expected)?;
+
+        let mut actual = Vec::new();
+        decode_record_to_transitive_query_a3m_with_lut_into(
+            ctx,
+            &record,
+            seq_len,
+            query.len(),
+            q_to_c,
+            &mut actual,
+        )?;
+        assert_eq!(actual, expected);
+
+        for start in 0..query.len() {
+            for len in 1..=(query.len() - start) {
+                let Some(win) = QueryColSpan0::from_raw(u16::try_from(start)?, u16::try_from(len)?)
+                else {
+                    continue;
+                };
+                let mut sliced_actual = Vec::new();
+                let (_, row_span) = decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+                    ctx,
+                    &record,
+                    seq_len,
+                    query.len(),
+                    q_to_c,
+                    win,
+                    &mut sliced_actual,
+                )?;
+                let sliced_expected = slice_ref_window(&expected, start, start + len);
+                assert_eq!(sliced_actual, sliced_expected);
+                let non_gap = sliced_actual.iter().filter(|&&b| b != b'-').count();
+                assert_eq!(usize::from(row_span.emitted_non_gap_len), non_gap);
             }
         }
         Ok(())
@@ -1532,43 +1893,7 @@ mod tests {
 
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 80);
         for c_to_m in &member_deltas {
-            let record = encode_delta_record(tables, &centroid, &bins, 80, c_to_m);
-            let decoded_c_to_m = decode_delta_record_with_lut(&ctx, &record)?;
-            let composed =
-                pvault_core::delta::compose_delta(&query, &centroid, &q_to_c, &decoded_c_to_m)?;
-            let mut expected = Vec::new();
-            pvault_core::delta::transcode_to_a3m_into(&query, &composed, &mut expected)?;
-
-            let mut actual = Vec::new();
-            decode_record_to_transitive_query_a3m_with_lut_into(
-                &ctx,
-                &record,
-                query.len(),
-                &q_to_c,
-                &mut actual,
-            )?;
-            assert_eq!(actual, expected);
-
-            for start in 0..query.len() {
-                for len in 1..=(query.len() - start) {
-                    let Some(win) =
-                        QueryColSpan0::from_raw(u16::try_from(start)?, u16::try_from(len)?)
-                    else {
-                        continue;
-                    };
-                    let mut sliced_actual = Vec::new();
-                    decode_record_to_transitive_query_a3m_sliced_with_lut_into(
-                        &ctx,
-                        &record,
-                        query.len(),
-                        &q_to_c,
-                        win,
-                        &mut sliced_actual,
-                    )?;
-                    let sliced_expected = slice_ref_window(&expected, start, start + len);
-                    assert_eq!(sliced_actual, sliced_expected);
-                }
-            }
+            assert_transitive_member_case(&ctx, &query, &centroid, &q_to_c, c_to_m)?;
         }
         Ok(())
     }
@@ -1642,6 +1967,9 @@ mod tests {
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 80);
         for c_to_m in &member_deltas {
             let record = encode_delta_record(tables, &centroid, &bins, 80, c_to_m);
+            let mut seq_buf = Vec::new();
+            decode_record_to_sequence_with_lut_into(&ctx, &record, &mut seq_buf)?;
+            let seq_len = u16::try_from(seq_buf.len())?;
             let decoded_c_to_m = decode_delta_record_with_lut(&ctx, &record)?;
             let composed =
                 pvault_core::delta::compose_delta(&query, &centroid, &q_to_c, &decoded_c_to_m)?;
@@ -1652,6 +1980,7 @@ mod tests {
             decode_record_to_transitive_query_a3m_with_lut_into(
                 &ctx,
                 &record,
+                seq_len,
                 query.len(),
                 &q_to_c,
                 &mut actual,
@@ -1666,6 +1995,7 @@ mod tests {
                     decode_record_to_transitive_query_a3m_sliced_with_lut_into(
                         &ctx,
                         &record,
+                        seq_len,
                         query.len(),
                         &q_to_c,
                         win,
@@ -1767,6 +2097,120 @@ mod tests {
         )?;
         assert_eq!(outcome_sub, MemberMotifDecodeOutcome::DecodedFullSequence);
         assert_eq!(out, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn pvpack11_overhang_frame_and_adversarial_validation() -> anyhow::Result<()> {
+        use crate::delta_codec::encode_member_frame;
+        use Residue::{A, C, D, E, F, G, H, I, K, L, M, W, Y};
+
+        let nz = |v: u16| NonZeroU16::new(v).ok_or_else(|| anyhow::anyhow!("nz"));
+        let tables = FrozenStaticCdfTables::default_biological_ref();
+        let luts = FrozenStaticCdfTables::default_decode_luts();
+        let centroid = [A, C, D, E, F, G, H, I];
+        let centroid_comp = AaComposition::from_residues(&centroid);
+        let bins = [EntropyBin::Low; 8];
+        let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 85);
+
+        let n_prefix: Vec<Residue> = (0..300usize).map(|k| Residue::ALL[k % 20]).collect();
+        let c_suffix: Vec<Residue> = (0..260usize).map(|k| Residue::ALL[(k * 3) % 20]).collect();
+        let delta = SequenceDelta {
+            start_pos: 1,
+            ops: vec![
+                DeltaOp::Match { len: nz(4)? },
+                DeltaOp::Insert {
+                    residues: vec![W, Y],
+                },
+                DeltaOp::Substitute {
+                    ranks: vec![SubRank::R0],
+                },
+            ],
+        };
+        let frame_bytes =
+            encode_member_frame(tables, &centroid, &bins, 85, &n_prefix, &c_suffix, &delta)?;
+        // Core produces 4 + 2 + 1 = 7 residues; total = 300 + 7 + 260 = 567.
+        let expected_seq_len = 567u16;
+
+        let mut seq_out = Vec::new();
+        let span = decode_record_to_sequence_and_span_with_lut_into(
+            &ctx,
+            &frame_bytes,
+            expected_seq_len,
+            &mut seq_out,
+        )?;
+        assert_eq!(
+            span,
+            AlignedCoreSpan {
+                start_1based: 301,
+                end_1based: 307
+            }
+        );
+        assert_eq!(seq_out.len(), usize::from(expected_seq_len));
+        assert_eq!(&seq_out[..300], n_prefix.as_slice());
+        assert_eq!(&seq_out[307..], c_suffix.as_slice());
+        assert_eq!(
+            &seq_out[300..307],
+            &[C, D, E, F, W, Y, decode_sub_rank(G, SubRank::R0)]
+        );
+
+        // AaCompositionVisitor exact parity with full-sequence AaComposition::from_residues.
+        let comp = decode_record_to_aa_composition_with_lut(&ctx, centroid_comp, &frame_bytes)?;
+        assert_eq!(comp, AaComposition::from_residues(&seq_out));
+
+        // Full A3M emits only core (7 non-gap residues starting at 301).
+        let mut a3m_out = Vec::new();
+        let (a3m_core_span, a3m_row_span) =
+            decode_record_to_a3m_with_lut_into(&ctx, &frame_bytes, expected_seq_len, &mut a3m_out)?;
+        assert_eq!(a3m_core_span, span);
+        assert_eq!(
+            a3m_row_span,
+            EmittedRowSpan {
+                member_start_1based: 301,
+                emitted_non_gap_len: 7
+            }
+        );
+
+        // SpanPreservingSequenceVisitor skips c_suffix_5bit unpack on PreservedCentroidMatch!
+        let mut corrupted_suffix = frame_bytes.clone();
+        // header is 1 (tag) + 2 (n_len=300) + 2 (c_len=260) = 5 bytes, n_prefix_5bit = 188 bytes.
+        // Corrupt the first byte of c_suffix_5bit at offset 5 + 188 = 193 with 0xFF (code 31 >= 26).
+        corrupted_suffix[193] = 0xFF;
+        let mut motif_buf = Vec::new();
+        let preserved = decode_record_to_sequence_or_preserve_span_with_lut_into(
+            &ctx,
+            &corrupted_suffix,
+            (1, 5),
+            &mut motif_buf,
+        )?;
+        assert_eq!(preserved, MemberMotifDecodeOutcome::PreservedCentroidMatch);
+        // When span is NOT preserved (e.g. (4, 6) overlaps Insert + Sub), c_suffix_5bit IS unpacked and rejected!
+        assert!(
+            decode_record_to_sequence_or_preserve_span_with_lut_into(
+                &ctx,
+                &corrupted_suffix,
+                (4, 6),
+                &mut motif_buf,
+            )
+            .is_err()
+        );
+        // With valid frame_bytes, mutated span produces full [n_prefix | core | c_suffix] (M/K/L etc.).
+        let mutated_valid = decode_record_to_sequence_or_preserve_span_with_lut_into(
+            &ctx,
+            &frame_bytes,
+            (4, 6),
+            &mut motif_buf,
+        )?;
+        assert_eq!(mutated_valid, MemberMotifDecodeOutcome::DecodedFullSequence);
+        assert_eq!(motif_buf, seq_out);
+
+        // Corrupt frame rejections: reserved tag bits, width code 3, overhang sum > expected_seq_len.
+        assert!(MemberFrameView::parse_unbounded(&[]).is_err());
+        assert!(MemberFrameView::parse_unbounded(&[0x10, 0, 0, 0, 0]).is_err());
+        assert!(MemberFrameView::parse_unbounded(&[0x03, 0, 0, 0, 0]).is_err());
+        assert!(MemberFrameView::parse_unbounded(&[0x0C, 0, 0, 0, 0]).is_err());
+        assert!(MemberFrameView::parse(&frame_bytes, 559).is_err());
+        let _ = (K, L, M);
         Ok(())
     }
 }

@@ -3,7 +3,7 @@
 //! Strictly compiled for `[dev-dependencies]` test harnesses.
 
 use proptest::prelude::*;
-use pvault_core::types::{Residue, TopologyMode};
+use pvault_core::types::{Residue, SequenceTermini, TopologyMode, VaultEntityKind};
 use pvault_ingest::stockholm::parse_stockholm_stream;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
@@ -115,6 +115,16 @@ pub fn arb_biased_finite_f32(min: f32, max: f32) -> impl Strategy<Value = f32> {
     ]
 }
 
+/// Generates all 4 [`SequenceTermini`] states uniformly (`NONE`, `INTACT_N`, `INTACT_C`, `BOTH_INTACT`).
+pub fn arb_sequence_termini() -> impl Strategy<Value = SequenceTermini> {
+    prop_oneof![
+        Just(SequenceTermini::NONE),
+        Just(SequenceTermini::INTACT_N),
+        Just(SequenceTermini::INTACT_C),
+        Just(SequenceTermini::BOTH_INTACT),
+    ]
+}
+
 /// Builds a rich multi-cluster `.pvault` fixture on disk (`Monolithic` topology) with varied
 /// clusters, member counts, taxonomy IDs, sequence lengths, cysteine counts, and biophysical
 /// compositions (hydrophobic, hydrophilic, acidic, basic, aromatic, and Cys-rich sequences).
@@ -150,8 +160,16 @@ pub fn build_multi_cluster_dsl_test_vault_with_clusters(
     ];
 
     let vault_path = dir.join(format!("{name}.pvault"));
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let mut writer =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
     let mut stockholm = String::with_capacity(64 * 1024);
+    let termini_states = [
+        SequenceTermini::BOTH_INTACT,
+        SequenceTermini::INTACT_N,
+        SequenceTermini::INTACT_C,
+        SequenceTermini::NONE,
+    ];
+    let mut cluster_ord = 0usize;
 
     for batch_start in (0..num_clusters).step_by(1_000) {
         stockholm.clear();
@@ -192,9 +210,16 @@ pub fn build_multi_cluster_dsl_test_vault_with_clusters(
             }
             let _ = writeln!(stockholm, "//");
         }
-        parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |c| writer.add_cluster(c))?;
+        parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |mut c| {
+            let cur_c = cluster_ord;
+            cluster_ord += 1;
+            for (m_idx, member) in c.members.iter_mut().enumerate() {
+                member.termini = termini_states[(cur_c * 3 + m_idx) % termini_states.len()];
+                member.pre_biophys = None;
+            }
+            writer.add_cluster(c)
+        })?;
     }
-
     writer.finish(&vault_path)?;
     Ok(Arc::new(VaultReader::open(LocalMmapStorage::open(
         &vault_path,

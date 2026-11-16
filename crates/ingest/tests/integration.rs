@@ -62,7 +62,7 @@ fn decode_cluster_a3m_rows<S: VaultStorage>(
                 pct_id_to_centroid: entry.pct_id_to_centroid,
             };
             let mut a3m_ascii = Vec::with_capacity(profile.residues.len() + 8);
-            decode_record_to_a3m_with_lut_into(&ctx, rec, &mut a3m_ascii).unwrap();
+            decode_record_to_a3m_with_lut_into(&ctx, rec, entry.seq_len, &mut a3m_ascii).unwrap();
             a3m_ascii
         })
         .collect()
@@ -1197,4 +1197,224 @@ fn test_rm123_p3d_v3_gapped_structure_sifts_merge_and_domain_slice_roundtrip() {
         (gap_jump - 18.0).abs() < 0.05,
         "18 A missing-density gap must be preserved across merge_p3d_vaults, got {gap_jump:.3} A"
     );
+}
+
+fn write_p3d_migration_fixture_shards(
+    pdb_dir: &std::path::Path,
+    afdb_dir: &std::path::Path,
+    tmp_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    use pvault_3d::nerf::synthesize_ideal_backbone;
+
+    let seq = [Residue::A; 30];
+    let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); 30];
+    let atoms = synthesize_ideal_backbone(&seq, &angles);
+
+    let mut pdb1 = String::from(
+        "HEADER    KINASE SUBCHAIN                         01-JAN-26   1SUB\n\
+         REMARK   2 RESOLUTION.    1.90 ANGSTROMS.\n",
+    );
+    let mut serial1 = 0u32;
+    for (idx, atom) in atoms.iter().enumerate() {
+        format_pdb_residue_atoms(
+            &mut pdb1,
+            &mut serial1,
+            &PdbResidueAtomRow {
+                chain_id: 'A',
+                res_seq: 17 + i32::try_from(idx).unwrap(),
+                alt_loc: ' ',
+                res_3: "ALA",
+                atom,
+                cys_sg: None,
+            },
+        );
+    }
+    pdb1.push_str("END\n");
+    fs::write(pdb_dir.join("pdb1sub.ent"), &pdb1).unwrap();
+
+    let mut pdb2 =
+        String::from("HEADER    ALPHAFOLD FULL CHAIN                    01-JAN-26   AF31\n");
+    let mut serial2 = 0u32;
+    for (idx, atom) in atoms.iter().enumerate() {
+        format_pdb_residue_atoms(
+            &mut pdb2,
+            &mut serial2,
+            &PdbResidueAtomRow {
+                chain_id: 'A',
+                res_seq: 1 + i32::try_from(idx).unwrap(),
+                alt_loc: ' ',
+                res_3: "ALA",
+                atom,
+                cys_sg: None,
+            },
+        );
+    }
+    pdb2.push_str("END\n");
+    fs::write(afdb_dir.join("AF-P31677-F1-model_v4.pdb"), &pdb2).unwrap();
+
+    let sifts_path = tmp_dir.join("sifts_mig.tsv");
+    fs::write(
+        &sifts_path,
+        "# SIFTS 9-column mapping\n\
+         PDB\tCHAIN\tSP_PRIMARY\tRES_BEG\tRES_END\tPDB_BEG\tPDB_END\tSP_BEG\tSP_END\n\
+         1sub\tA\tP00533\t1\t30\t17\t46\t17\t46\n",
+    )
+    .unwrap();
+    sifts_path
+}
+
+fn build_legacy_pvault30_p3d_quartet(tmp_dir: &std::path::Path) -> std::path::PathBuf {
+    use pvault_core::types::StructureSource;
+    use pvault_ingest::p3d_ingest::{P3dIngestOptions, ingest_3d_path, merge_p3d_vaults};
+    use pvault_storage::format::simulate_legacy_pvault30_p3d_quartet;
+
+    let pdb_dir = tmp_dir.join("pdb_src");
+    let afdb_dir = tmp_dir.join("afdb_src");
+    fs::create_dir_all(&pdb_dir).unwrap();
+    fs::create_dir_all(&afdb_dir).unwrap();
+    let sifts_path = write_p3d_migration_fixture_shards(&pdb_dir, &afdb_dir, tmp_dir);
+
+    let shard_pdb = tmp_dir.join("shard_pdb.p3d");
+    let shard_afdb = tmp_dir.join("shard_afdb.p3d");
+    let legacy_p3d = tmp_dir.join("legacy_quartet.p3d");
+    ingest_3d_path(
+        &pdb_dir,
+        &shard_pdb,
+        &P3dIngestOptions {
+            source_override: Some(StructureSource::WwPdb),
+            sifts_uniprot_tsv: Some(sifts_path),
+            ..P3dIngestOptions::default()
+        },
+    )
+    .unwrap();
+    ingest_3d_path(
+        &afdb_dir,
+        &shard_afdb,
+        &P3dIngestOptions {
+            source_override: Some(StructureSource::AfdbSwissProt),
+            ..P3dIngestOptions::default()
+        },
+    )
+    .unwrap();
+    merge_p3d_vaults(
+        &[shard_pdb, shard_afdb],
+        &legacy_p3d,
+        &P3dIngestOptions::default(),
+    )
+    .unwrap();
+
+    simulate_legacy_pvault30_p3d_quartet(&legacy_p3d).unwrap();
+    legacy_p3d
+}
+
+#[test]
+fn test_p3d_quartet_pvault30_merge_migration_digest_and_multimember_fail_closed() {
+    use pvault_core::types::SequenceTermini;
+    use pvault_ingest::p3d_ingest::{P3dIngestOptions, merge_p3d_vaults};
+    use pvault_storage::format::p3d_p1d_companion_path;
+    use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
+    use pvault_storage::p3d::StructureVaultReader;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy_p3d = build_legacy_pvault30_p3d_quartet(tmp.path());
+
+    // Strict reader MUST reject legacy quartet.
+    assert!(StructureVaultReader::open_path(&legacy_p3d).is_err());
+
+    // Zero-redecode merge-3d without UniProtRef migrates cleanly to PVAULT31 + PVPACK11 + PVSOA21.
+    set_global_uniprot_reference(None);
+    let mig_no_ref = tmp.path().join("migrated_no_ref.p3d");
+    merge_p3d_vaults(
+        std::slice::from_ref(&legacy_p3d),
+        &mig_no_ref,
+        &P3dIngestOptions::default(),
+    )
+    .unwrap();
+    let r_no_ref = StructureVaultReader::open_path(&mig_no_ref).unwrap();
+    let sub_no_ref = r_no_ref
+        .resolve_and_load_chain_by_selector("P00533")
+        .unwrap();
+    let afdb_no_ref = r_no_ref
+        .resolve_and_load_chain_by_selector("P31677")
+        .unwrap();
+    assert_eq!(sub_no_ref.span.start_1based(), 17);
+    assert_eq!(sub_no_ref.termini, SequenceTermini::NONE);
+    assert_eq!(afdb_no_ref.span.start_1based(), 1);
+    assert_eq!(afdb_no_ref.termini, SequenceTermini::BOTH_INTACT);
+    let p1d_no_ref =
+        VaultReader::open(LocalMmapStorage::open(&p3d_p1d_companion_path(&mig_no_ref)).unwrap())
+            .unwrap();
+
+    // Now run merge-3d with UniProtReferenceTable (P00533 len=46 intact C-term; P31677 Fragment).
+    let dat_bytes = b"\
+ID   EGFR_HUMAN              Reviewed;          46 AA.\n\
+AC   P00533;\n\
+DE   RecName: Full=Epidermal growth factor receptor;\n\
+OX   NCBI_TaxID=9606;\n\
+PE   1: Evidence at protein level;\n\
+//\n\
+ID   OTSA_ECOLI              Reviewed;          30 AA.\n\
+AC   P31677;\n\
+DE   RecName: Full=Trehalose-6-phosphate synthase;\n\
+DE   Flags: Fragment;\n\
+OX   NCBI_TaxID=83333;\n\
+PE   1: Evidence at protein level;\n\
+//\n";
+    let mut ref_table_inner = UniProtReferenceTable::new();
+    ref_table_inner
+        .parse_sprot_dat_reader(&dat_bytes[..])
+        .unwrap();
+    let ref_table = Arc::new(ref_table_inner);
+    set_global_uniprot_reference(Some(ref_table));
+    let mig_with_ref = tmp.path().join("migrated_with_ref.p3d");
+    let merge_res = merge_p3d_vaults(
+        std::slice::from_ref(&legacy_p3d),
+        &mig_with_ref,
+        &P3dIngestOptions::default(),
+    );
+    set_global_uniprot_reference(None);
+    merge_res.unwrap();
+
+    let r_with_ref = StructureVaultReader::open_path(&mig_with_ref).unwrap();
+    let sub_with_ref = r_with_ref
+        .resolve_and_load_chain_by_selector("P00533")
+        .unwrap();
+    let afdb_with_ref = r_with_ref
+        .resolve_and_load_chain_by_selector("P31677")
+        .unwrap();
+    assert_eq!(sub_with_ref.termini, SequenceTermini::INTACT_C);
+    assert_eq!(afdb_with_ref.termini, SequenceTermini::NONE);
+
+    let p1d_with_ref =
+        VaultReader::open(LocalMmapStorage::open(&p3d_p1d_companion_path(&mig_with_ref)).unwrap())
+            .unwrap();
+    assert_ne!(
+        r_no_ref.provenance().biological_content_digest,
+        r_with_ref.provenance().biological_content_digest,
+        ".p3d biological_content_digest must reflect --uniprot-ref SequenceTermini resolution"
+    );
+    assert_ne!(
+        p1d_no_ref.provenance().biological_content_digest,
+        p1d_with_ref.provenance().biological_content_digest,
+        ".p3d.p1d biological_content_digest must reflect --uniprot-ref SequenceTermini resolution"
+    );
+
+    assert_multimember_pvault30_fails_closed(tmp.path());
+}
+
+fn assert_multimember_pvault30_fails_closed(tmp_dir: &std::path::Path) {
+    use pvault_storage::format::simulate_legacy_pvault30_vault;
+
+    let (stockholm_str, _) = generate_stockholm_corpus(1, 3, 24);
+    let multi_pvault = tmp_dir.join("multi_legacy.pvault");
+    let mut seq_writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(stockholm_str.as_bytes()), |c| {
+        seq_writer.add_cluster(c)
+    })
+    .unwrap();
+    seq_writer.finish(&multi_pvault).unwrap();
+    simulate_legacy_pvault30_vault(&multi_pvault).unwrap();
+    assert!(LocalMmapStorage::open(&multi_pvault).is_err());
+    assert!(LocalMmapStorage::open_for_merge(&multi_pvault).is_err());
 }

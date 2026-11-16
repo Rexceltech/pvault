@@ -13,7 +13,6 @@
 use crate::format::{
     BiophysSchemaPolicy, CACHE_LINE_ALIGN, IntegrityPolicy, PVAULT_MAGIC, PinnedIndexView,
     RawFooter, RawHeader, dom_sidecar_companion_path, pvpack_companion_path,
-    validate_pvpack_envelope,
 };
 use crate::metadata::MetadataIndex;
 use bytes::Bytes;
@@ -846,7 +845,10 @@ impl LocalMmapStorage {
         let footer_start = mmap.len() - 64;
         let footer: RawFooter = *bytemuck::try_from_bytes(&mmap[footer_start..])
             .map_err(|e| anyhow::anyhow!("Invalid tail footer: {e}"))?;
-        if footer.magic != PVAULT_MAGIC {
+        let allow_legacy = matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge);
+        let valid_footer_magic = footer.magic == PVAULT_MAGIC
+            || (allow_legacy && footer.magic == pvault_core::types::PVAULT30_LEGACY_MAGIC);
+        if !valid_footer_magic {
             anyhow::bail!("Monolithic tail footer magic mismatch");
         }
         let expected_footer_crc = crc32c::crc32c(&mmap[footer_start..footer_start + 44]);
@@ -867,6 +869,9 @@ impl LocalMmapStorage {
             IntegrityPolicy::HeaderOnlyFastOpen,
             biophys_policy,
         )?;
+        if view.header().magic != footer.magic {
+            anyhow::bail!("Monolithic header/footer magic mismatch");
+        }
         Self::apply_index_section_madvise(&arc_mmap, &view);
 
         let pack_path = pvpack_companion_path(file_path);
@@ -888,13 +893,14 @@ impl LocalMmapStorage {
             .provenance_view()
             .and_then(|v| v.biological_content_digest)
             .map(pvault_core::types::BiologicalContentDigest::to_bytes);
-        validate_pvpack_envelope(
+        crate::format::validate_pvpack_envelope_with_policy(
             &pack_mmap,
             footer.header_crc32c,
             expected_payload_crc,
             footer.num_seqs,
             footer.num_clusters,
             expected_bio_digest,
+            biophys_policy,
         )?;
         MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
 

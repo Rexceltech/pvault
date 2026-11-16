@@ -218,8 +218,15 @@ fn build_arath_6chain_reader(dir: &Path) -> Arc<VaultReader<LocalMmapStorage>> {
     );
 
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse sto");
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
+        for m in &mut c.members {
+            if !m.accession.contains("FRAG_") {
+                m.termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
+            }
+        }
+        writer.add_cluster(c)
+    })
+    .expect("parse sto");
     writer.finish(&vault_path).expect("finish vault");
     Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("r"))
 }
@@ -355,8 +362,15 @@ fn wave3_broad_lca_rejection_and_partial_subcomplex_diagnostic() {
         kinb2 = KINB2_SEQ,
     );
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse sto");
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
+        for m in &mut c.members {
+            if !m.accession.contains("FRAG_") {
+                m.termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
+            }
+        }
+        writer.add_cluster(c)
+    })
+    .expect("parse sto");
     writer.finish(&vault_path).expect("finish");
 
     let reader =
@@ -435,8 +449,15 @@ fn build_kinb_envelope_service(dir: &Path) -> VaultService<LocalMmapStorage> {
         extra_low = extra_124.to_ascii_lowercase(),
     );
     let mut writer = VaultWriter::new(TopologyMode::Monolithic);
-    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
-        .expect("parse sto");
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
+        for m in &mut c.members {
+            if !m.accession.contains("FRAG_") {
+                m.termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
+            }
+        }
+        writer.add_cluster(c)
+    })
+    .expect("parse sto");
     writer.finish(&vault_path).expect("finish");
 
     let kinb2_res = parse_aa(KINB2_SEQ);

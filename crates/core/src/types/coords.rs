@@ -1249,6 +1249,96 @@ fn build_via_gotoh_alignment<Src, Dst>(
     }
 }
 
+/// 1-based inclusive `[start_1based..=end_1based]` span of a member sequence's centroid-aligned core
+/// (`INV-PVPACK-OVERHANG-1`).
+///
+/// Computed in $O(1)$ from `MemberFrameView` (`start_1based = n_prefix_len + 1`,
+/// `end_1based = seq_len - c_suffix_len`) or `1..=seq_len` for centroids, singletons, and `.p3d` chains.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AlignedCoreSpan {
+    pub start_1based: u16,
+    pub end_1based: u16,
+}
+
+impl AlignedCoreSpan {
+    /// Constructs a validated 1-based inclusive [`AlignedCoreSpan`] (`1 <= start_1based <= end_1based`).
+    #[inline]
+    #[must_use]
+    pub const fn new(start_1based: u16, end_1based: u16) -> Option<Self> {
+        if start_1based >= 1 && start_1based <= end_1based {
+            Some(Self {
+                start_1based,
+                end_1based,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Constructs the full-length `[1..=seq_len]` span for a centroid, singleton, or uncropped sequence.
+    #[inline]
+    #[must_use]
+    pub const fn full_length(seq_len: u16) -> Self {
+        Self {
+            start_1based: if seq_len == 0 { 0 } else { 1 },
+            end_1based: seq_len,
+        }
+    }
+
+    /// Returns the number of residues inside this aligned core span.
+    #[inline]
+    #[must_use]
+    pub const fn core_len(self) -> u16 {
+        if self.start_1based == 0 || self.end_1based < self.start_1based {
+            0
+        } else {
+            self.end_1based - self.start_1based + 1
+        }
+    }
+}
+
+/// Exact 1-based member residue span `(member_start_1based, emitted_non_gap_len)` emitted during
+/// a single `.a3m` projection pass (`INV-A3M-SPAN-BIJECTION-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EmittedRowSpan {
+    /// 1-based member coordinate of the first emitted non-gap residue (`1` when `emitted_non_gap_len == 0`
+    /// or when projection starts at the biological N-terminus).
+    pub member_start_1based: u16,
+    /// Exact count of non-gap uppercase/lowercase amino-acid residues emitted into the `.a3m` row.
+    pub emitted_non_gap_len: u16,
+}
+
+impl EmittedRowSpan {
+    /// Empty `.a3m` row projection (`0` emitted non-gap residues, e.g. all-gap column window).
+    pub const EMPTY: Self = Self {
+        member_start_1based: 1,
+        emitted_non_gap_len: 0,
+    };
+
+    /// Full-sequence `[1..=seq_len]` `.a3m` row projection (e.g. centroid or direct-PSSM rescue).
+    #[inline]
+    #[must_use]
+    pub const fn full_length(seq_len: u16) -> Self {
+        Self {
+            member_start_1based: 1,
+            emitted_non_gap_len: seq_len,
+        }
+    }
+
+    /// Returns the inclusive 1-based end coordinate (`member_start_1based + emitted_non_gap_len - 1`)
+    /// when `emitted_non_gap_len > 0`.
+    #[inline]
+    #[must_use]
+    pub const fn member_end_1based_inclusive(self) -> Option<u16> {
+        if self.emitted_non_gap_len == 0 || self.member_start_1based == 0 {
+            None
+        } else {
+            self.member_start_1based
+                .checked_add(self.emitted_non_gap_len - 1)
+        }
+    }
+}
+
 // Compile-time hardware niche assertions (`INV-COORD-NICHE-2B`).
 const _: () = {
     assert!(core::mem::size_of::<CanonicalPos0>() == 2);

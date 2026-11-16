@@ -299,6 +299,7 @@ proptest! {
             &ent_bins,
             pct_id,
             &record,
+            u16::try_from(expected_seq.len()).unwrap(),
             &mut streamed_a3m,
         ).unwrap();
         prop_assert_eq!(&streamed_a3m, &expected_a3m);
@@ -394,7 +395,8 @@ fn test_70k_insert_roundtrip() {
 
     for delta in [&split_delta, &unsplit_delta] {
         let rec = try_encode_delta_record(&tables, &centroid_4, &ent_4, 100, delta).unwrap();
-        assert_eq!(u16::from_le_bytes([rec[2], rec[3]]), 4);
+        let frame = pvault_codec::delta_codec::MemberFrameView::parse_unbounded(&rec).unwrap();
+        assert_eq!(frame.core_delta.op_count(), 4);
 
         let mut seq_out = Vec::new();
         decode_record_to_sequence_into(&tables, &centroid_4, &ent_4, 100, &rec, &mut seq_out)
@@ -405,7 +407,16 @@ fn test_70k_insert_roundtrip() {
         assert_eq!(&seq_out[70_002..], &[Residue::L, Residue::A]);
 
         let mut a3m_out = Vec::new();
-        decode_record_to_a3m_into(&tables, &centroid_4, &ent_4, 100, &rec, &mut a3m_out).unwrap();
+        let luts = pvault_codec::delta_codec::resolve_decode_luts(&tables);
+        let ctx = pvault_codec::delta_codec::DeltaDecodeContext::new(
+            &tables,
+            &luts,
+            &centroid_4,
+            &ent_4,
+            100,
+        );
+        pvault_codec::delta_codec::decode_frame_to_a3m_with_lut_into(&ctx, frame, &mut a3m_out)
+            .unwrap();
         assert_eq!(strip_a3m_row(&a3m_out).unwrap(), seq_out);
 
         let mut sliced_out = Vec::new();
@@ -414,7 +425,7 @@ fn test_70k_insert_roundtrip() {
             &centroid_4,
             &ent_4,
             100,
-            &rec,
+            frame,
             Span0::from_raw(1, 2).unwrap(),
             &mut sliced_out,
         )
@@ -452,7 +463,8 @@ fn test_70k_substitute_and_op_count_overflow_guard() {
     };
     let rec_sub =
         try_encode_delta_record(&tables, &centroid_70k, &ent_70k, 50, &unsplit_sub).unwrap();
-    assert_eq!(u16::from_le_bytes([rec_sub[2], rec_sub[3]]), 2);
+    let sub_frame = pvault_codec::delta_codec::MemberFrameView::parse_unbounded(&rec_sub).unwrap();
+    assert_eq!(sub_frame.core_delta.op_count(), 2);
 
     let mut sub_seq_out = Vec::new();
     decode_record_to_sequence_into(

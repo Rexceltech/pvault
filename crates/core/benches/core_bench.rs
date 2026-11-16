@@ -26,8 +26,7 @@ use pvault_core::simd::{
 use pvault_core::types::{
     BIOPHYS_ZONE_U8_COLUMN_COUNT, BiophysicsColumnId, EntropyBin, PVSOA_BIOPHYS_MAGIC,
     RawBiophysColumnDesc, RawSeqBiophys, RawSoaBiophysHeader, Residue, SequenceDelta, State3Di,
-    ZoneMatch, aligned_member_u8_col_byte_len, aligned_zone_mw_byte_len,
-    soa_biophys_zones_byte_len, soa_biophys_zones_offset,
+    ZoneMatch, aligned_member_u8_col_byte_len, aligned_zone_mw_byte_len, soa_biophys_zones_offset,
 };
 use std::hint::black_box;
 use std::sync::OnceLock;
@@ -496,17 +495,23 @@ fn bench_biophysics(c: &mut Criterion) {
     group.finish();
 }
 
-fn register_zone_benches(
-    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
-) {
-    const NUM_CLUSTERS: usize = 1024;
-    const NUM_SEQS: usize = 4096;
+fn build_synthetic_zone_soa_buf(
+    num_seqs: usize,
+    num_clusters: usize,
+) -> (Vec<RawSoaBiophysHeader>, usize) {
     let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
-    let col_stride = aligned_member_u8_col_byte_len(NUM_SEQS);
-    let zones_offset = soa_biophys_zones_offset(NUM_SEQS, NUM_SEQS);
-    let total_len = zones_offset + soa_biophys_zones_byte_len(NUM_CLUSTERS);
-    let mut aligned = vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(hdr_len)];
-    let _: &[RawSoaBiophysHeader] = &aligned;
+    let col_stride = aligned_member_u8_col_byte_len(num_seqs);
+    let zones_offset = soa_biophys_zones_offset(num_seqs, num_seqs);
+    let n_bits_offset =
+        pvault_core::types::soa_intact_n_term_bits_offset(num_seqs, num_clusters, num_seqs);
+    let c_bits_offset =
+        pvault_core::types::soa_intact_c_term_bits_offset(num_seqs, num_clusters, num_seqs);
+    let cz_offset =
+        pvault_core::types::soa_cluster_termini_zones_offset(num_seqs, num_clusters, num_seqs);
+    let total_len =
+        cz_offset + pvault_core::types::aligned_cluster_termini_zones_byte_len(num_clusters);
+    let mut aligned: Vec<RawSoaBiophysHeader> =
+        vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(hdr_len)];
     let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned)[..total_len];
     let mut columns = [RawBiophysColumnDesc::default(); BiophysicsColumnId::COUNT];
     for (i, desc) in columns.iter_mut().enumerate() {
@@ -516,26 +521,29 @@ fn register_zone_benches(
             desc.byte_len = 0;
         } else {
             desc.offset = (hdr_len + i * col_stride) as u64;
-            desc.byte_len = NUM_SEQS as u32;
+            desc.byte_len = num_seqs as u32;
         }
     }
     let hdr = RawSoaBiophysHeader {
         magic: PVSOA_BIOPHYS_MAGIC,
-        num_seqs: NUM_SEQS as u64,
-        num_multi_clusters: NUM_CLUSTERS as u64,
+        num_seqs: num_seqs as u64,
+        num_multi_clusters: num_clusters as u64,
         zones_offset: zones_offset as u64,
         columns,
-        reserved: [0; 32],
+        intact_n_term_bits_offset: n_bits_offset as u64,
+        intact_c_term_bits_offset: c_bits_offset as u64,
+        cluster_termini_zones_offset: cz_offset as u64,
+        reserved: [0; 8],
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 
-    let c_stride = aligned_member_u8_col_byte_len(NUM_CLUSTERS);
-    let mw_stride = aligned_zone_mw_byte_len(NUM_CLUSTERS);
+    let c_stride = aligned_member_u8_col_byte_len(num_clusters);
+    let mw_stride = aligned_zone_mw_byte_len(num_clusters);
     let max_cols_off = zones_offset + BIOPHYS_ZONE_U8_COLUMN_COUNT * c_stride;
     let min_mw_off = max_cols_off + BIOPHYS_ZONE_U8_COLUMN_COUNT * c_stride;
     let max_mw_off = min_mw_off + mw_stride;
     let mass_off = max_mw_off + mw_stride;
-    for c in 0..NUM_CLUSTERS {
+    for c in 0..num_clusters {
         let base_pi = ((c * 17) % 180) as u8;
         buf[zones_offset + c] = base_pi;
         buf[max_cols_off + c] = base_pi.saturating_add(30);
@@ -548,6 +556,16 @@ fn register_zone_benches(
         buf[max_mw_off + c * 2..max_mw_off + c * 2 + 2].copy_from_slice(&hi_mw.to_le_bytes());
         buf[mass_off + c] = 110;
     }
+    (aligned, total_len)
+}
+
+fn register_zone_benches(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+) {
+    const NUM_CLUSTERS: usize = 1024;
+    const NUM_SEQS: usize = 4096;
+    let (aligned, total_len) = build_synthetic_zone_soa_buf(NUM_SEQS, NUM_CLUSTERS);
+    let buf: &[u8] = &bytemuck::cast_slice(&aligned)[..total_len];
 
     let preds = [
         CompiledBiophysPredicate::from_predicate(BiophysicsMetric::IsoelectricPoint, |pi| {

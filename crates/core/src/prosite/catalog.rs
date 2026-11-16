@@ -680,13 +680,32 @@ static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> = LazyLock::
 });
 
 /// Scans an unpacked amino acid sequence (`residues`) and optional Foldseek `State3Di` structural
-/// sequence (`states_3di`) against the entire pre-compiled `1,396`-entry motif catalog in `< 150 µs`
-/// using $O(L)$ [`AaComposition`] lower-bound pre-screening (`INV-MOTIF-SCAN-LAZYLOCK`).
+/// sequence (`states_3di`) against the entire pre-compiled `1,396`-entry motif catalog assuming
+/// `SequenceTermini::BOTH_INTACT`.
+#[inline]
 #[must_use]
 pub fn scan_sequence_motifs(
     residues: &[Residue],
     states_3di: Option<&[State3Di]>,
     include_frequent: bool,
+) -> Vec<MatchedCatalogMotifDto> {
+    scan_sequence_motifs_with_termini(
+        residues,
+        states_3di,
+        include_frequent,
+        crate::types::SequenceTermini::BOTH_INTACT,
+    )
+}
+
+/// Terminus-aware catalog motif scanner (`INV-TERMINUS-QUERY-PRE-POLARITY-3`): suppresses N/C-terminal
+/// anchored catalog motifs (`<...`, `...>`, `^...`, `...$`) when the corresponding terminus is not
+/// intact in `termini`.
+#[must_use]
+pub fn scan_sequence_motifs_with_termini(
+    residues: &[Residue],
+    states_3di: Option<&[State3Di]>,
+    include_frequent: bool,
+    termini: crate::types::SequenceTermini,
 ) -> Vec<MatchedCatalogMotifDto> {
     if residues.is_empty() && states_3di.is_none_or(<[State3Di]>::is_empty) {
         return Vec::new();
@@ -713,7 +732,7 @@ pub fn scan_sequence_motifs(
             {
                 continue;
             }
-            item.compiled.find_all_spans(residues)
+            item.compiled.find_all_spans_with_termini(residues, termini)
         };
         if raw_spans.is_empty() {
             continue;

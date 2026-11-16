@@ -12,8 +12,8 @@ use pvault_core::types::{
 /// 4-byte magic tag for binary Clade Conservation Profile frames (`"PVCP"`).
 pub const WIRE_MAGIC_PROFILE: [u8; 4] = *b"PVCP";
 
-/// 4-byte magic tag for binary Viewport MSA Tile frames (`"PVMT"`).
-pub const WIRE_MAGIC_TILE: [u8; 4] = *b"PVMT";
+/// 4-byte magic tag for binary Viewport MSA Tile frames (`"PVM2"`).
+pub const WIRE_MAGIC_TILE: [u8; 4] = *b"PVM2";
 
 /// Fixed 16-byte header for a binary `CladeConservationProfile` wire frame.
 #[repr(C)]
@@ -79,7 +79,7 @@ pub struct BinaryViolationRecord {
 
 const _: () = assert!(core::mem::size_of::<BinaryViolationRecord>() == 16);
 
-/// Fixed 16-byte header preceding each member row's `(accession_bytes, a3m_bytes)` in a binary tile frame.
+/// Fixed 20-byte header preceding each member row's `(accession_bytes, a3m_bytes)` in a `PVM2` tile frame.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BinaryRowHeader {
@@ -91,9 +91,11 @@ pub struct BinaryRowHeader {
     pub a3m_len: u16,
     pub pct_id_to_centroid: u8,
     pub cov_to_centroid: u8,
+    pub align_start_1based: u16,
+    pub align_end_1based: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<BinaryRowHeader>() == 16);
+const _: () = assert!(core::mem::size_of::<BinaryRowHeader>() == 20);
 
 /// Pure-Rust representation of a column's conservation statistics shared between backend and WASM.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +136,8 @@ pub struct WireViewportRow {
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
     pub seq_len: u16,
+    pub align_start_1based: u16,
+    pub align_end_1based: u16,
     pub a3m_slice: Vec<u8>,
 }
 
@@ -299,6 +303,8 @@ pub fn encode_viewport_tile_binary(tile: &WireViewportTile) -> Vec<u8> {
             a3m_len: u16::try_from(row.a3m_slice.len()).unwrap_or(u16::MAX),
             pct_id_to_centroid: row.pct_id_to_centroid.get(),
             cov_to_centroid: row.cov_to_centroid.get(),
+            align_start_1based: row.align_start_1based,
+            align_end_1based: row.align_end_1based,
         };
         out.extend_from_slice(bytemuck::bytes_of(&row_hdr));
         out.extend_from_slice(acc_bytes);
@@ -428,6 +434,8 @@ fn decode_binary_member_rows(
             pct_id_to_centroid,
             cov_to_centroid,
             seq_len: hdr.seq_len,
+            align_start_1based: hdr.align_start_1based,
+            align_end_1based: hdr.align_end_1based,
             a3m_slice: a3m_slice.to_vec(),
         });
     }

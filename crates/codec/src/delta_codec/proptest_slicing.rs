@@ -182,24 +182,37 @@ proptest! {
     #[test]
     fn proptest_delta_a3m_sequence_and_sliced_concat_parity(
         (centroid, bins, pct_id, delta) in centroid_and_delta_strategy(),
+        n_prefix in prop::collection::vec(residue_strategy(), 0..=18),
+        c_suffix in prop::collection::vec(residue_strategy(), 0..=18),
         split_frac in 0.0_f64..=1.0_f64,
     ) {
         let tables = FrozenStaticCdfTables::default_biological_ref();
         let luts = FrozenStaticCdfTables::default_decode_luts();
-        let record = encode_delta_record(tables, &centroid, &bins, pct_id, &delta);
+        let record = encode_member_frame(
+            tables, &centroid, &bins, pct_id, &n_prefix, &c_suffix, &delta
+        ).expect("encode_member_frame");
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, pct_id);
 
-        // 1. SequenceVisitor vs A3mVisitor: strip_lowercase_and_gaps(a3m) == decoded_seq
+        // 1. SequenceVisitor vs A3mVisitor + exact overhang & EmittedRowSpan bijection
         let mut seq_out = Vec::new();
         decode_record_to_sequence_with_lut_into(&ctx, &record, &mut seq_out)
             .expect("sequence decode");
-        let seq_ascii: Vec<u8> = seq_out.iter().map(|r| r.to_ascii_upper()).collect();
-        let mut a3m_out = Vec::new();
-        decode_record_to_a3m_with_lut_into(&ctx, &record, &mut a3m_out)
-            .expect("a3m decode");
-        prop_assert_eq!(strip_gaps_and_uppercase(&a3m_out), seq_ascii);
+        let seq_len = u16::try_from(seq_out.len()).expect("u16 seq_len");
+        prop_assert_eq!(&seq_out[..n_prefix.len()], n_prefix.as_slice());
+        prop_assert_eq!(&seq_out[seq_out.len() - c_suffix.len()..], c_suffix.as_slice());
 
-        // 2. SlicedA3mVisitor contiguous window concatenation == full A3mVisitor
+        let core_ascii: Vec<u8> = seq_out[n_prefix.len()..seq_out.len() - c_suffix.len()]
+            .iter()
+            .map(|r| r.to_ascii_upper())
+            .collect();
+        let mut a3m_out = Vec::new();
+        let (_aligned_span, full_row_span) =
+            decode_record_to_a3m_with_lut_into(&ctx, &record, seq_len, &mut a3m_out)
+                .expect("a3m decode");
+        prop_assert_eq!(strip_gaps_and_uppercase(&a3m_out), core_ascii.as_slice());
+        prop_assert_eq!(usize::from(full_row_span.emitted_non_gap_len), core_ascii.len());
+
+        // 2. SlicedA3mVisitor contiguous window concatenation == full A3mVisitor + EmittedRowSpan bijection
         let c_len = centroid.len();
         #[expect(
             clippy::cast_possible_truncation,
@@ -212,16 +225,35 @@ proptest! {
 
         let mut left = Vec::new();
         if let Some(win_l) = CentroidColSpan0::from_raw(0, u16::try_from(split).expect("u16")) {
-            decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, win_l, &mut left)
-                .expect("left slice decode");
+            let (_, span_l) =
+                decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, seq_len, win_l, &mut left)
+                    .expect("left slice decode");
+            let stripped_l = strip_gaps_and_uppercase(&left);
+            prop_assert_eq!(usize::from(span_l.emitted_non_gap_len), stripped_l.len());
+            if span_l.emitted_non_gap_len > 0 {
+                let s = usize::from(span_l.member_start_1based) - 1;
+                let e = s + usize::from(span_l.emitted_non_gap_len);
+                let sub_ascii: Vec<u8> = seq_out[s..e].iter().map(|r| r.to_ascii_upper()).collect();
+                prop_assert_eq!(stripped_l, sub_ascii);
+            }
         }
         let mut right = Vec::new();
         if let Some(win_r) = CentroidColSpan0::from_raw(
             u16::try_from(split).expect("u16"),
             u16::try_from(c_len - split).expect("u16"),
         ) {
-            decode_record_to_a3m_sliced_with_lut_into(&ctx, &record, win_r, &mut right)
-                .expect("right slice decode");
+            let (_, span_r) = decode_record_to_a3m_sliced_with_lut_into(
+                &ctx, &record, seq_len, win_r, &mut right
+            )
+            .expect("right slice decode");
+            let stripped_r = strip_gaps_and_uppercase(&right);
+            prop_assert_eq!(usize::from(span_r.emitted_non_gap_len), stripped_r.len());
+            if span_r.emitted_non_gap_len > 0 {
+                let s = usize::from(span_r.member_start_1based) - 1;
+                let e = s + usize::from(span_r.emitted_non_gap_len);
+                let sub_ascii: Vec<u8> = seq_out[s..e].iter().map(|r| r.to_ascii_upper()).collect();
+                prop_assert_eq!(stripped_r, sub_ascii);
+            }
         }
         let mut concat = left;
         concat.extend_from_slice(&right);
@@ -273,31 +305,40 @@ proptest! {
                 qc_for_centroid_len(c_len),
             )
         }),
+        n_prefix in prop::collection::vec(residue_strategy(), 0..=16),
+        c_suffix in prop::collection::vec(residue_strategy(), 0..=16),
         q_split_frac in 0.0_f64..=1.0_f64,
     ) {
         let tables = FrozenStaticCdfTables::default_biological_ref();
         let luts = FrozenStaticCdfTables::default_decode_luts();
-        let record = encode_delta_record(tables, &centroid, &bins, pct_id, &delta);
+        let record = encode_member_frame(
+            tables, &centroid, &bins, pct_id, &n_prefix, &c_suffix, &delta
+        ).expect("encode_member_frame");
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, pct_id);
 
         let mut seq_out = Vec::new();
         decode_record_to_sequence_with_lut_into(&ctx, &record, &mut seq_out)
             .expect("seq decode");
+        let seq_len = u16::try_from(seq_out.len()).expect("u16 seq_len");
 
         let query_len = eval_qc_query_len(&q_to_c);
         let mut full_trans = Vec::new();
         decode_record_to_transitive_query_a3m_with_lut_into(
             &ctx,
             &record,
+            seq_len,
             query_len,
             &q_to_c,
             &mut full_trans,
         )
         .expect("full transitive a3m");
 
-        // Stripping gaps and uppercasing lowercase insertions from transitive A3M preserves ungapped sequence.
-        let seq_ascii: Vec<u8> = seq_out.iter().map(|r| r.to_ascii_upper()).collect();
-        prop_assert_eq!(strip_gaps_and_uppercase(&full_trans), seq_ascii);
+        // Stripping gaps and uppercasing lowercase insertions from transitive A3M preserves core sequence.
+        let core_ascii: Vec<u8> = seq_out[n_prefix.len()..seq_out.len() - c_suffix.len()]
+            .iter()
+            .map(|r| r.to_ascii_upper())
+            .collect();
+        prop_assert_eq!(strip_gaps_and_uppercase(&full_trans), core_ascii);
 
         if query_len > 0 {
             #[expect(
@@ -311,30 +352,50 @@ proptest! {
 
             let mut left = Vec::new();
             if let Some(win_l) = QueryColSpan0::from_raw(0, u16::try_from(split).expect("u16")) {
-                decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+                let (_, span_l) = decode_record_to_transitive_query_a3m_sliced_with_lut_into(
                     &ctx,
                     &record,
+                    seq_len,
                     query_len,
                     &q_to_c,
                     win_l,
                     &mut left,
                 )
                 .expect("left transitive slice");
+                let stripped_l = strip_gaps_and_uppercase(&left);
+                prop_assert_eq!(usize::from(span_l.emitted_non_gap_len), stripped_l.len());
+                if span_l.emitted_non_gap_len > 0 {
+                    let s = usize::from(span_l.member_start_1based) - 1;
+                    let e = s + usize::from(span_l.emitted_non_gap_len);
+                    let sub_ascii: Vec<u8> =
+                        seq_out[s..e].iter().map(|r| r.to_ascii_upper()).collect();
+                    prop_assert_eq!(stripped_l, sub_ascii);
+                }
             }
             let mut right = Vec::new();
             if let Some(win_r) = QueryColSpan0::from_raw(
                 u16::try_from(split).expect("u16"),
                 u16::try_from(query_len - split).expect("u16"),
             ) {
-                decode_record_to_transitive_query_a3m_sliced_with_lut_into(
+                let (_, span_r) = decode_record_to_transitive_query_a3m_sliced_with_lut_into(
                     &ctx,
                     &record,
+                    seq_len,
                     query_len,
                     &q_to_c,
                     win_r,
                     &mut right,
                 )
                 .expect("right transitive slice");
+                let stripped_r = strip_gaps_and_uppercase(&right);
+                prop_assert_eq!(usize::from(span_r.emitted_non_gap_len), stripped_r.len());
+                if span_r.emitted_non_gap_len > 0 {
+                    let s = usize::from(span_r.member_start_1based) - 1;
+                    let e = s + usize::from(span_r.emitted_non_gap_len);
+                    let sub_ascii: Vec<u8> =
+                        seq_out[s..e].iter().map(|r| r.to_ascii_upper()).collect();
+                    prop_assert_eq!(stripped_r, sub_ascii);
+                }
             }
             let mut concat = left;
             concat.extend_from_slice(&right);

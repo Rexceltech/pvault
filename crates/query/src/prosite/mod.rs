@@ -24,6 +24,14 @@ pub trait PrositeQueryExt {
     /// Evaluates this compiled [`PrositePattern`] directly over a 5-bit packed `.p3d` residue slice
     /// without unpacking into a `Vec<Residue>`.
     fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool;
+
+    /// Evaluates this compiled [`PrositePattern`] directly over a 5-bit packed `.p3d` residue slice
+    /// gated by the `.pvault` sequence's [`pvault_core::types::SequenceTermini`] (`INV-TERMINUS-PREDICATE-GUARD-1`).
+    fn matches_p3d_residue_slice_with_termini(
+        &self,
+        slice: pvault_storage::p3d::P3dResidueSlice<'_>,
+        termini: pvault_core::types::SequenceTermini,
+    ) -> bool;
 }
 
 impl PrositeQueryExt for PrositePattern {
@@ -68,9 +76,21 @@ impl PrositeQueryExt for PrositePattern {
 
     #[inline]
     fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool {
+        self.matches_p3d_residue_slice_with_termini(
+            slice,
+            pvault_core::types::SequenceTermini::BOTH_INTACT,
+        )
+    }
+
+    #[inline]
+    fn matches_p3d_residue_slice_with_termini(
+        &self,
+        slice: pvault_storage::p3d::P3dResidueSlice<'_>,
+        termini: pvault_core::types::SequenceTermini,
+    ) -> bool {
         match slice {
             pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
-                self.is_match_packed(packed_5bit, len)
+                self.is_match_packed_with_termini(packed_5bit, len, termini)
             }
             pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
                 packed_5bit,
@@ -82,7 +102,12 @@ impl PrositeQueryExt for PrositePattern {
                 if slice_len == 0 || end_0based > u32::from(chain_len) {
                     return false;
                 }
-                self.is_match_packed_subwindow(packed_5bit, start_0based, slice_len)
+                self.is_match_packed_subwindow_with_termini(
+                    packed_5bit,
+                    start_0based,
+                    slice_len,
+                    termini,
+                )
             }
         }
     }

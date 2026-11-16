@@ -69,12 +69,12 @@ pvault lookup --vault pfam_seed.pvault --seq-exact "MKTIIALSYIFCLVFA..."
 ## 3. SQL-Style 4-Tier Metadata, Biophysics & 3D Filtering (`filter`)
 
 ```bash
-# Filter by NCBI Taxonomy, species mnemonic, domain architecture, length,
-# sequence biophysics (pI, GRAVY, charge), and companion .p3d quality
+# Filter by NCBI Taxonomy, species mnemonic, biological terminus intactness,
+# length, sequence biophysics (pI, GRAVY, charge), and companion .p3d quality
 pvault filter \
   --vault pfam_seed.pvault \
   --p3d structures.p3d \
-  --where "tax_id = 9606 AND species ~= 'HUMAN' AND len IN 100..500 AND gravy < 0.0 AND plddt >= 80" \
+  --where "tax_id = 9606 AND species ~= 'HUMAN' AND has_intact_n_term = true AND len IN 100..500 AND gravy < 0.0 AND plddt >= 80" \
   --offset 0 \
   --limit 50 \
   --format json

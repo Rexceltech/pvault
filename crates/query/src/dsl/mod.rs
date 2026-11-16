@@ -20,7 +20,7 @@ pub use ast::{
     MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
     MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS, MAX_SORT_WINDOW, MAX_WHERE_LEN,
     NumericPredicate, PredEvalRoute, PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate,
-    Structure3dMetric, TerminalWindowPredicate,
+    Structure3dMetric, TerminalWindowPredicate, TerminiFlagsDto,
 };
 pub use eval::ClusterCountSource;
 pub use explain::{

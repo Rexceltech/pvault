@@ -300,6 +300,8 @@ impl<'a> Parser<'a> {
             F::HasSignalPeptide => self.parse_bool(raw, FieldPredicate::HasSignalPeptide),
             F::CoiledCoils => self.parse_num(raw, parse_u8, FieldPredicate::CoiledCoils),
             F::LongestIdr => self.parse_num(raw, parse_u16, FieldPredicate::LongestIdr),
+            F::HasIntactNTerm => self.parse_bool(raw, FieldPredicate::HasIntactNTerm),
+            F::HasIntactCTerm => self.parse_bool(raw, FieldPredicate::HasIntactCTerm),
             F::Motif => self.parse_motif_predicate(raw, false),
             F::NTermGravy => self.parse_term(raw, Tk::NTerm, Tmk::Gravy),
             F::CTermGravy => self.parse_term(raw, Tk::CTerm, Tmk::Gravy),

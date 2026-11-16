@@ -6,13 +6,15 @@
 
 use crate::prosite::{MotifSpan, PrositePattern, query_prosite_candidate_clusters};
 use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_with_lut_into};
+use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::types::{
-    BiophysicsColumnId, ClusterId, ClusterMemberRole, LengthBucket, PercentageRange, SeqId, TaxId,
+    BiophysicsColumnId, ClusterId, ClusterMemberRole, LengthBucket, PercentageRange, SeqId,
+    SequenceTermini, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::MonotonicRunBitmap;
-use pvault_storage::reader::VaultReader;
+use pvault_storage::reader::{TerminiScanFilter, VaultReader};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
@@ -204,6 +206,8 @@ impl<'a> CentroidSoaPrefilter<'a> {
 #[derive(Copy, Clone)]
 pub(super) struct CentroidMotifScanner<'a> {
     view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    soa: Option<SoaBiophysView<'a>>,
+    bypass_termini_check: bool,
     arena: &'a [u8],
     pattern: &'a PrositePattern,
     candidate_seqs: Option<&'a RoaringBitmap>,
@@ -217,9 +221,14 @@ impl<'a> CentroidMotifScanner<'a> {
         pattern: &'a PrositePattern,
         candidate_seqs: Option<&'a RoaringBitmap>,
         mode: CentroidScanOutputMode,
+        bypass_termini_check: bool,
     ) -> Self {
         Self {
             view,
+            soa: (!bypass_termini_check)
+                .then(|| view.soa_biophys())
+                .flatten(),
+            bypass_termini_check,
             arena: view.centroid_aa_arena(),
             pattern,
             candidate_seqs,
@@ -237,7 +246,15 @@ impl<'a> CentroidMotifScanner<'a> {
         let Some(slice) = self.arena.get(off..off + aa_bytes) else {
             return false;
         };
-        self.pattern.is_match_packed(slice, len)
+        if self.bypass_termini_check {
+            self.pattern.is_match_packed(slice, len)
+        } else {
+            let termini = self.soa.as_ref().map_or(SequenceTermini::NONE, |s| {
+                s.seq_termini(first_seq_id as usize)
+            });
+            self.pattern
+                .is_match_packed_with_termini(slice, len, termini)
+        }
     }
 
     pub(super) fn scan_syncmer_shortlist(&self, shortlist: &[usize]) -> RoaringBitmap {
@@ -428,40 +445,72 @@ pub(super) fn scan_centroids_prosite_with_mode<S: VaultStorage>(
 ) -> RoaringBitmap {
     let view = reader.index_view();
     let total_clusters = view.num_clusters();
-    if total_clusters == 0 {
+    let total_seqs = view.header().num_seqs;
+    if total_clusters == 0 || total_seqs == 0 {
         return RoaringBitmap::new();
     }
-    let scanner = CentroidMotifScanner::new(&view, pattern, candidate_seqs, mode);
+    let col_stats = reader.column_stats();
+    let (req_n, req_c) = pattern.required_termini_for_any_branch();
+    if (req_n && col_stats.is_zero_n_term_intact()) || (req_c && col_stats.is_zero_c_term_intact())
+    {
+        return RoaringBitmap::new();
+    }
+    let any_branch_n = pattern
+        .branches()
+        .iter()
+        .any(|b| b.anchors().is_n_anchored());
+    let any_branch_c = pattern
+        .branches()
+        .iter()
+        .any(|b| b.anchors().is_c_anchored());
+    let bypass_termini_check = (!any_branch_n || col_stats.is_all_n_term_intact(total_seqs))
+        && (!any_branch_c || col_stats.is_all_c_term_intact(total_seqs));
+    let scanner =
+        CentroidMotifScanner::new(&view, pattern, candidate_seqs, mode, bypass_termini_check);
 
-    if let Some(syncmer_view) = view.syncmer_index()
+    let mut out = if let Some(syncmer_view) = view.syncmer_index()
         && let Some(shortlist) =
             query_prosite_candidate_clusters(syncmer_view, pattern, &view, candidate_seqs)
     {
-        return scanner.scan_syncmer_shortlist(&shortlist);
-    }
-
-    let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
-    let chunk_len = total_clusters.div_ceil(target_chunks).max(256);
-    let mut out = {
-        let _seq_guard = reader.scoped_sequential_centroids();
-        let num_chunks = total_clusters.div_ceil(chunk_len);
-        (0..num_chunks)
-            .into_par_iter()
-            .map(|chunk_idx| {
-                let start_c = chunk_idx * chunk_len;
-                let end_c = (start_c + chunk_len).min(total_clusters);
-                scanner.scan_chunk(start_c, end_c)
-            })
-            .reduce(
-                RoaringBitmap::new,
-                pvault_storage::reader::merge_disjoint_roaring_pair,
-            )
+        scanner.scan_syncmer_shortlist(&shortlist)
+    } else {
+        let target_chunks = (rayon::current_num_threads() * 4).clamp(8, 64);
+        let chunk_len = total_clusters.div_ceil(target_chunks).max(256);
+        let mut scanned = {
+            let _seq_guard = reader.scoped_sequential_centroids();
+            let num_chunks = total_clusters.div_ceil(chunk_len);
+            (0..num_chunks)
+                .into_par_iter()
+                .map(|chunk_idx| {
+                    let start_c = chunk_idx * chunk_len;
+                    let end_c = (start_c + chunk_len).min(total_clusters);
+                    scanner.scan_chunk(start_c, end_c)
+                })
+                .reduce(
+                    RoaringBitmap::new,
+                    pvault_storage::reader::merge_disjoint_roaring_pair,
+                )
+        };
+        if mode.expands_cluster_members()
+            && let Some(filter_bm) = candidate_seqs
+        {
+            scanned &= filter_bm;
+        }
+        scanned
     };
 
-    if mode.expands_cluster_members()
-        && let Some(filter_bm) = candidate_seqs
-    {
-        out &= filter_bm;
+    if mode.expands_cluster_members() && !out.is_empty() && (req_n || req_c) {
+        let mut tf = TerminiScanFilter::FULL;
+        if req_n {
+            tf = tf.require_n_intact(true);
+        }
+        if req_c {
+            tf = tf.require_c_intact(true);
+        }
+        let simplified = tf.simplify_with_vault_stats(col_stats, total_seqs);
+        if simplified.is_active() {
+            out = reader.scan_termini_bitmap(Some(&out), simplified);
+        }
     }
     out
 }
@@ -503,7 +552,9 @@ pub(super) fn scan_cluster_members_prosite<S: VaultStorage>(
         .cluster_meta(cluster_id)
         .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
     let profile = reader.unpack_centroid_profile(cluster_id)?;
-    let centroid_spans = pattern.find_all_spans(&profile.residues);
+    let centroid_termini = SeqId::new(meta.first_seq_id)
+        .map_or(SequenceTermini::NONE, |sid| reader.seq_termini_at(sid));
+    let centroid_spans = pattern.find_all_spans_with_termini(&profile.residues, centroid_termini);
 
     let mut block_bytes: Option<bytes::Bytes> = None;
     let mut hits = Vec::new();
@@ -555,7 +606,8 @@ pub(super) fn scan_cluster_members_prosite<S: VaultStorage>(
                 if decode_record_to_sequence_with_lut_into(&ctx, rec, &mut seq_buf).is_err() {
                     continue;
                 }
-                let spans = pattern.find_all_spans(&seq_buf);
+                let spans =
+                    pattern.find_all_spans_with_termini(&seq_buf, reader.seq_termini_at(seq_id));
                 if !spans.is_empty() {
                     hits.push(PrositeMemberHit {
                         seq_id,

@@ -4,8 +4,9 @@
 use super::{
     BackboneAtomSlot, ChainModelBuilder, ChainRefAlignment, ChiAtomSlot, ExtractedStructureMeta,
     HetatmHeavyAtom, ParsedStructureChain, ResidueAccumulatorKey, ResidueAtomHeader, SeqIdOrigin,
-    group_builders_into_chains, is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes,
-    is_uniprot_db_name, normalize_alt_loc_byte, parse_f32_fast_bytes, parse_i32_fast_bytes,
+    count_mmcif_entity_poly_residues, group_builders_into_chains,
+    is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes, is_uniprot_db_name,
+    normalize_alt_loc_byte, parse_f32_fast_bytes, parse_i32_fast_bytes,
     parse_three_letter_residue_bytes, parse_u16_fast_bytes, resolve_or_create_builder_idx,
     trim_ascii_fast,
 };
@@ -756,6 +757,18 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
                 .ok()
                 .and_then(ExperimentalResolution::from_angstroms);
         }
+        "_entity_poly.pdbx_seq_one_letter_code_can" => {
+            let n = count_mmcif_entity_poly_residues(val);
+            if n > 0 {
+                meta.full_chain_len = n;
+            }
+        }
+        "_entity_poly.pdbx_seq_one_letter_code" if meta.full_chain_len == 0 => {
+            let n = count_mmcif_entity_poly_residues(val);
+            if n > 0 {
+                meta.full_chain_len = n;
+            }
+        }
         _ => {}
     }
 }
@@ -857,11 +870,16 @@ impl MmcifMetaLoopTable {
                     MmcifMetadataTableKind::EntitySrcGen,
                     "_entity_src_gen.pdbx_gene_src_scientific_name",
                 )
+                | (
+                    MmcifMetadataTableKind::EntityPoly,
+                    "_entity_poly.pdbx_seq_one_letter_code_can",
+                )
                 | (MmcifMetadataTableKind::StructRef, "_struct_ref.db_name")
                 | (MmcifMetadataTableKind::StructRefSeq, "_struct_ref_seq.pdbx_db_accession") => {
                     table.col_c = Some(idx);
                 }
                 (MmcifMetadataTableKind::EntitySrcGen, "_entity_src_gen.pdbx_gene_src_gene")
+                | (MmcifMetadataTableKind::EntityPoly, "_entity_poly.pdbx_seq_one_letter_code")
                 | (MmcifMetadataTableKind::StructRef, "_struct_ref.db_code") => {
                     table.col_d = Some(idx);
                 }
@@ -924,10 +942,21 @@ impl MmcifMetaLoopTable {
     }
 
     fn apply_entity_poly_row(self, row: &[String], meta: &mut ExtractedStructureMeta) {
-        if let Some(eid) = Self::cell(self.col_a, row)
-            && let Some(strands_raw) = Self::cell(self.col_b, row)
-        {
-            let ent = meta.upsert_entity_mut(eid);
+        let Some(eid) = Self::cell(self.col_a, row) else {
+            return;
+        };
+        let strands_opt = Self::cell(self.col_b, row);
+        let seq_len = Self::cell(self.col_c, row)
+            .map(count_mmcif_entity_poly_residues)
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                Self::cell(self.col_d, row)
+                    .map(count_mmcif_entity_poly_residues)
+                    .filter(|&n| n > 0)
+            })
+            .unwrap_or(0);
+        let ent = meta.upsert_entity_mut(eid);
+        if let Some(strands_raw) = strands_opt {
             for strand in strands_raw
                 .split(',')
                 .map(str::trim)
@@ -941,6 +970,12 @@ impl MmcifMetaLoopTable {
                     ent.strand_ids.push(strand.to_owned());
                 }
             }
+        }
+        if seq_len > 0 && ent.full_chain_len == 0 {
+            ent.full_chain_len = seq_len;
+        }
+        if seq_len > 0 && meta.full_chain_len == 0 {
+            meta.full_chain_len = seq_len;
         }
     }
 
@@ -1108,7 +1143,7 @@ impl MmcifMetaRowAccumulator {
                     }
                 }
                 self.flush_complete_rows(table, meta);
-            } else if self.semicolon_buf.len() < 256
+            } else if self.semicolon_buf.len() < 131_072
                 && let Ok(s) = std::str::from_utf8(trimmed_bytes)
                 && !s.is_empty()
             {
@@ -1262,19 +1297,77 @@ const fn next_line_swar(bytes: &[u8]) -> (&[u8], &[u8]) {
     (bytes, &[])
 }
 
+#[derive(Default)]
+struct OutsideSemicolonKv {
+    pending_key: String,
+    in_semicolon: bool,
+    buf: String,
+}
+
+impl OutsideSemicolonKv {
+    fn clear(&mut self) {
+        self.pending_key.clear();
+        self.in_semicolon = false;
+        self.buf.clear();
+    }
+
+    fn try_consume_line(
+        &mut self,
+        raw_line: &[u8],
+        trimmed_bytes: &[u8],
+        meta: &mut ExtractedStructureMeta,
+    ) -> bool {
+        let starts_at_col0_semicolon = raw_line.first() == Some(&b';');
+        if self.in_semicolon {
+            if starts_at_col0_semicolon {
+                self.in_semicolon = false;
+                if let Some(val) = clean_mmcif_val(&self.buf) {
+                    apply_mmcif_metadata_kv(&self.pending_key, val, meta);
+                }
+                self.clear();
+            } else if self.buf.len() < 131_072
+                && let Ok(s) = std::str::from_utf8(trimmed_bytes)
+                && !s.is_empty()
+            {
+                if !self.buf.is_empty() {
+                    self.buf.push(' ');
+                }
+                self.buf.push_str(s);
+            }
+            return true;
+        }
+        if !self.pending_key.is_empty() && starts_at_col0_semicolon {
+            self.in_semicolon = true;
+            self.buf.clear();
+            let after_semi = trim_ascii_fast(&raw_line[1..]);
+            if let Ok(s) = std::str::from_utf8(after_semi)
+                && !s.is_empty()
+            {
+                self.buf.push_str(s);
+            }
+            return true;
+        }
+        false
+    }
+}
+
 #[inline]
 fn apply_outside_loop_line<'a>(
     bytes: &'a [u8],
     b0: u8,
     kv_tokens: &mut Vec<&'a str>,
+    outside_semi: &mut OutsideSemicolonKv,
     meta: &mut ExtractedStructureMeta,
 ) -> anyhow::Result<()> {
+    outside_semi.clear();
     if b0 == b'_' {
         let line = std::str::from_utf8(bytes)
             .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in mmCIF stream: {e}"))?;
         tokenize_mmcif_line(line, kv_tokens);
         if kv_tokens.len() >= 2 {
             apply_mmcif_metadata_kv(kv_tokens[0], kv_tokens[1], meta);
+        } else if kv_tokens.len() == 1 {
+            kv_tokens[0].clone_into(&mut outside_semi.pending_key);
         }
     } else if bytes.starts_with(b"data_") && meta.entry_id.is_empty() {
         let line = std::str::from_utf8(bytes)
@@ -1299,6 +1392,7 @@ pub fn parse_mmcif_bytes(
     let mut cursor = ActiveMmcifResidueCursor::default();
     let mut current_loop_headers: Vec<&str> = Vec::with_capacity(32);
     let mut meta_accum = MmcifMetaRowAccumulator::default();
+    let mut outside_semi = OutsideSemicolonKv::default();
     let mut loop_state = MmcifLoopState::Outside;
 
     let mut rem = raw_bytes;
@@ -1317,11 +1411,18 @@ pub fn parse_mmcif_bytes(
             continue;
         }
 
+        if matches!(loop_state, MmcifLoopState::Outside)
+            && outside_semi.try_consume_line(raw_line, bytes, &mut meta)
+        {
+            continue;
+        }
+
         if b0 == b'#' || b0 == b';' {
             if b0 == b'#' {
                 loop_state = MmcifLoopState::Outside;
                 current_loop_headers.clear();
                 meta_accum.clear();
+                outside_semi.clear();
                 cursor.valid = false;
             }
             continue;
@@ -1331,6 +1432,7 @@ pub fn parse_mmcif_bytes(
             loop_state = MmcifLoopState::HeaderStart;
             current_loop_headers.clear();
             meta_accum.clear();
+            outside_semi.clear();
             cursor.valid = false;
             continue;
         }
@@ -1377,7 +1479,7 @@ pub fn parse_mmcif_bytes(
             | MmcifLoopState::NonAtomHeaders => {}
         }
 
-        apply_outside_loop_line(bytes, b0, &mut kv_tokens, &mut meta)?;
+        apply_outside_loop_line(bytes, b0, &mut kv_tokens, &mut outside_semi, &mut meta)?;
     }
 
     if builders.is_empty() {

@@ -2468,6 +2468,7 @@ pub fn parse_colabfold_tsv_quartet_into_writer_with_limits(
     limits: QuartetCorpusLimits,
     writer: &mut VaultWriter,
 ) -> anyhow::Result<usize> {
+    writer.set_entity_kind(pvault_core::types::VaultEntityKind::FullLengthProtein);
     parse_colabfold_tsv_quartet_into_sink_with_limits(quartet, spool_dir, limits, writer)
 }
 

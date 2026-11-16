@@ -1632,9 +1632,9 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
     seq_id: SeqId,
     metrics: &mut ProjectedRowMetrics,
     a3m_ascii: &mut Vec<u8>,
-) {
+) -> bool {
     let Some(pssm) = dctx.query_pssm else {
-        return;
+        return false;
     };
     with_tls_aligner_scratch(|scratch| {
         if reader
@@ -1642,11 +1642,11 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
             .is_err()
             || scratch.target_aa.is_empty()
         {
-            return;
+            return false;
         }
         let max_possible_qcov = (scratch.target_aa.len() * 100) / tctx.query.len().max(1);
         if max_possible_qcov <= usize::from(metrics.qcov).saturating_add(5) {
-            return;
+            return false;
         }
         let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
             tctx.query,
@@ -1661,10 +1661,10 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
             Some(dctx.query_comp_bias),
             scratch,
         ) else {
-            return;
+            return false;
         };
         let Ok(direct_a3m) = transcode_to_a3m(tctx.query, &aln.query_to_centroid) else {
-            return;
+            return false;
         };
         let direct_m =
             compute_projected_a3m_metrics(dctx.query_ascii, &direct_a3m, domain_span_0based);
@@ -1686,7 +1686,51 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
             *metrics = direct_m;
             *a3m_ascii = direct_a3m;
         }
-    });
+        improves
+    })
+}
+
+fn select_refined_centroid_alignment(
+    dctx: &ClusterDecodeContext<'_>,
+    plan: &PreparedClusterPlan<'_>,
+    profile: &crate::reader::CentroidProfile,
+) -> Option<SequenceDelta> {
+    if plan.hit_pct_id >= 50 || plan.meta.member_count <= 1 || dctx.query_pssm.is_none() {
+        return None;
+    }
+    let cand = align_centroid_for_projection(dctx, profile);
+    let keep = if let Some((ds0, de0)) = plan.domain_span_0based
+        && usize::from(de0.saturating_sub(ds0)) * 2 <= dctx.q_res.len()
+    {
+        delta_query_span_1based(&cand).is_some_and(|ref_span| {
+            spans_1based_overlap(ref_span, (ds0.saturating_add(1), de0.max(1)), 10)
+        })
+    } else {
+        true
+    };
+    keep.then_some(cand)
+}
+
+#[inline]
+fn should_attempt_pssm_rescue(
+    seq_dir: &pvault_storage::format::SeqDirView<'_>,
+    cluster_id: ClusterId,
+    first_seq_id: u32,
+    seq_id: SeqId,
+    hit_pct_id: u8,
+    domain_span: Option<(u16, u16)>,
+    m: &ProjectedRowMetrics,
+) -> bool {
+    let is_well_covered_subdomain = domain_span.is_some() && m.domain_cov >= 80;
+    if !is_well_covered_subdomain && m.qcov < 50 {
+        true
+    } else if hit_pct_id < 35 && m.qcov < 60 && !is_well_covered_subdomain {
+        seq_dir
+            .member_delta_attrs(seq_id, cluster_id, first_seq_id)
+            .is_none_or(|(_, pct_id_to_c, _)| pct_id_to_c < 65)
+    } else {
+        false
+    }
 }
 
 fn decode_projected_cluster_members<S: VaultStorage>(
@@ -1699,22 +1743,7 @@ fn decode_projected_cluster_members<S: VaultStorage>(
     let hit_pct_id = plan.hit_pct_id;
     let selected_raw_ids = plan.selected_raw_ids.as_slice();
     let profile = reader.unpack_centroid_profile(cluster_id)?;
-    let refined_q_to_c: Option<SequenceDelta> =
-        if hit_pct_id < 50 && meta.member_count > 1 && dctx.query_pssm.is_some() {
-            let cand = align_centroid_for_projection(dctx, &profile);
-            let keep = if let Some((ds0, de0)) = plan.domain_span_0based
-                && usize::from(de0.saturating_sub(ds0)) * 2 <= dctx.q_res.len()
-            {
-                delta_query_span_1based(&cand).is_some_and(|ref_span| {
-                    spans_1based_overlap(ref_span, (ds0.saturating_add(1), de0.max(1)), 10)
-                })
-            } else {
-                true
-            };
-            keep.then_some(cand)
-        } else {
-            None
-        };
+    let refined_q_to_c = select_refined_centroid_alignment(dctx, plan, &profile);
     let q_to_c_ref = refined_q_to_c.as_ref().unwrap_or(plan.hit_q_to_c);
 
     let block_bytes = if selected_raw_ids.len() == 1 && selected_raw_ids[0] == meta.first_seq_id {
@@ -1747,33 +1776,44 @@ fn decode_projected_cluster_members<S: VaultStorage>(
         .map(|&raw_id| {
             let seq_id =
                 SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+            let seq_len = seq_dir
+                .seq_lens()
+                .get(raw_id as usize)
+                .copied()
+                .unwrap_or(0);
             let mut a3m_ascii = Vec::with_capacity(dctx.q_res.len() + 16);
-            reader.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut a3m_ascii)?;
+            let (_, mut row_span) =
+                reader.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut a3m_ascii)?;
             let mut m = compute_projected_a3m_metrics(dctx.query_ascii, &a3m_ascii, domain_span);
-            if raw_id != meta.first_seq_id && dctx.query_pssm.is_some() {
-                let is_well_covered_subdomain = domain_span.is_some() && m.domain_cov >= 80;
-                let needs_rescue = if !is_well_covered_subdomain && m.qcov < 50 {
-                    true
-                } else if hit_pct_id < 35 && m.qcov < 60 && !is_well_covered_subdomain {
-                    seq_dir
-                        .member_delta_attrs(seq_id, cluster_id, meta.first_seq_id)
-                        .is_none_or(|(_, pct_id_to_c, _)| pct_id_to_c < 65)
-                } else {
-                    false
-                };
-                if needs_rescue {
-                    rescue_member_with_direct_pssm(
-                        reader,
-                        &tctx,
-                        dctx,
-                        domain_span,
-                        seq_id,
-                        &mut m,
-                        &mut a3m_ascii,
-                    );
-                }
+            if raw_id != meta.first_seq_id
+                && dctx.query_pssm.is_some()
+                && should_attempt_pssm_rescue(
+                    &seq_dir,
+                    cluster_id,
+                    meta.first_seq_id,
+                    seq_id,
+                    hit_pct_id,
+                    domain_span,
+                    &m,
+                )
+                && rescue_member_with_direct_pssm(
+                    reader,
+                    &tctx,
+                    dctx,
+                    domain_span,
+                    seq_id,
+                    &mut m,
+                    &mut a3m_ascii,
+                )
+            {
+                row_span = pvault_core::types::EmittedRowSpan::full_length(seq_len);
             }
-            let header = reader.format_member_a3m_header(seq_id, dctx.header_format);
+            let header = reader.format_member_a3m_header_with_span(
+                seq_id,
+                seq_len,
+                row_span,
+                dctx.header_format,
+            );
             Ok(ScoredProjectedRow {
                 row: ExportedA3mRow {
                     seq_id: Some(seq_id),

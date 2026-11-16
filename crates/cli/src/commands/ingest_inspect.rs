@@ -862,8 +862,9 @@ fn inspect_vault_overview(
         return Ok(());
     }
     println!(
-        "Vault: {}\n  TopologyMode: {}\n  Clusters:     {}\n  Sequences:    {}\n  Residues:     {}\n  Superblock-LCP Fences: superblocks={}, buckets={}",
+        "Vault: {}\n  EntityKind:   {}\n  TopologyMode: {}\n  Clusters:     {}\n  Sequences:    {}\n  Residues:     {}\n  Superblock-LCP Fences: superblocks={}, buckets={}",
         args.vault.display(),
+        overview.entity_kind.as_str(),
         overview.topology_mode,
         overview.total_clusters,
         overview.total_sequences,

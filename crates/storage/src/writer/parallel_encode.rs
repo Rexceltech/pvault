@@ -2,14 +2,17 @@
 
 use super::{IngestCluster, IngestMember};
 use crate::metadata::PreDecomposedMemberMeta;
-use pvault_codec::delta_codec::{DeltaEncodeScratch, try_encode_delta_record_with_scratch};
+use pvault_codec::delta_codec::{
+    DeltaEncodeContext, DeltaEncodeScratch, try_encode_member_frame_with_scratch,
+};
 use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::delta::decode_sequence_into;
 use pvault_core::packed::{pack_entropy_2bit, pack_residues_5bit};
 use pvault_core::search::{SyncmerBucketId, extract_open_syncmers_residues};
 use pvault_core::types::{
-    BiologicalContentAccumulator, ClusterBiophysZone, ClusterDeltaOffset, ProteinExistence,
-    RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
+    BiologicalContentAccumulator, ClusterBiophysZone, ClusterDeltaOffset, IndexedBioEntry,
+    LARGE_MEMBER_DELTA_ESCAPE_SENTINEL, ProteinExistence, RawSeqBiophys, RawSeqEntry, Residue,
+    SeqHash64, SequenceTermini, TaxId,
 };
 use rayon::prelude::*;
 use std::hash::{Hash, Hasher};
@@ -46,8 +49,10 @@ pub struct EncodedCluster {
     pub syncmer_buckets: Vec<SyncmerBucketId>,
     pub cluster_delta_buf: Vec<u8>,
     pub seq_entries: Vec<RawSeqEntry>,
+    pub member_exact_delta_lens: Vec<u32>,
     pub local_delta_offsets: Vec<ClusterDeltaOffset>,
     pub member_biophys: Vec<RawSeqBiophys>,
+    pub member_termini: Vec<SequenceTermini>,
     pub cluster_biophys_zone: ClusterBiophysZone,
     pub header_arena: String,
     pub member_meta: Vec<EncodedMemberMetaRecord>,
@@ -314,16 +319,25 @@ fn append_member_header_and_digest(
     header_arena.push_str(desc_str);
 
     if m_idx == 0 {
-        cluster_bio_digest.record_sequence(centroid_hash, resolved_tax_id, acc_str, member.seq_len);
+        cluster_bio_digest.record_sequence_with_termini(
+            centroid_hash,
+            resolved_tax_id,
+            acc_str,
+            member.seq_len,
+            member.termini,
+        );
     } else {
-        cluster_bio_digest.record_indexed_entry(
+        let entry = IndexedBioEntry::new(
             centroid_hash,
             resolved_tax_id,
             acc_str,
             member.seq_len,
             member.pct_id_to_centroid,
             member.cov_to_centroid,
-        );
+            member.termini,
+        )
+        .with_unpacked_overhangs(&member.n_prefix, &member.c_suffix);
+        cluster_bio_digest.record_indexed_bio_entry(entry);
     }
 
     Ok(EncodedMemberMetaRecord {
@@ -344,33 +358,66 @@ fn encode_non_centroid_member_delta_and_biophys(
     rans_scratch: &mut DeltaEncodeScratch,
     member_seq_scratch: &mut Vec<Residue>,
     cluster_delta_buf: &mut Vec<u8>,
-) -> anyhow::Result<(ClusterDeltaOffset, u16, RawSeqBiophys)> {
+) -> anyhow::Result<(ClusterDeltaOffset, u32, RawSeqBiophys)> {
     let delta = member
         .delta_from_centroid
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Non-centroid member missing SequenceDelta"))?;
     let rec_start = cluster_delta_buf.len();
-    try_encode_delta_record_with_scratch(
-        tables,
-        &cluster.centroid,
-        &cluster.col_entropy_bins,
-        member.pct_id_to_centroid,
+    let rec_start_u32 = u32::try_from(rec_start).map_err(|_| {
+        anyhow::anyhow!("Cluster delta record start offset {rec_start} exceeds u32::MAX")
+    })?;
+    try_encode_member_frame_with_scratch(
+        &DeltaEncodeContext {
+            tables,
+            centroid: &cluster.centroid,
+            col_entropy_bins: &cluster.col_entropy_bins,
+            pct_id_to_centroid: member.pct_id_to_centroid,
+        },
+        &member.n_prefix,
+        &member.c_suffix,
         delta,
         rans_scratch,
         cluster_delta_buf,
     )?;
-    let rec_len = cluster_delta_buf.len() - rec_start;
+    let _ = u32::try_from(cluster_delta_buf.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "Cluster delta_block_len ({} bytes) exceeds u32::MAX",
+            cluster_delta_buf.len()
+        )
+    })?;
+    let exact_len = u32::try_from(cluster_delta_buf.len() - rec_start)?;
     let bio = if let Some(pre_bio) = member.pre_biophys {
         pre_bio
     } else {
         decode_sequence_into(&cluster.centroid, delta, member_seq_scratch)?;
-        RawSeqBiophys::from_residues(member_seq_scratch)
+        if !member.n_prefix.is_empty() {
+            member_seq_scratch.splice(0..0, member.n_prefix.iter().copied());
+        }
+        if !member.c_suffix.is_empty() {
+            member_seq_scratch.extend_from_slice(&member.c_suffix);
+        }
+        RawSeqBiophys::from_residues_with_termini(member_seq_scratch, member.termini)
     };
-    Ok((
-        ClusterDeltaOffset(u32::try_from(rec_start)?),
-        u16::try_from(rec_len)?,
-        bio,
-    ))
+    Ok((ClusterDeltaOffset(rec_start_u32), exact_len, bio))
+}
+
+#[inline]
+fn inherit_centroid_meta_defaults(
+    m_idx: usize,
+    member_meta: &[EncodedMemberMetaRecord],
+    meta_rec: &mut EncodedMemberMetaRecord,
+) {
+    if m_idx > 0
+        && let Some(cent) = member_meta.first()
+    {
+        if meta_rec.pre.gene_symbol.is_none() {
+            meta_rec.pre.gene_symbol = cent.pre.gene_symbol;
+        }
+        if meta_rec.pre.pe == ProteinExistence::Unknown {
+            meta_rec.pre.pe = cent.pre.pe;
+        }
+    }
 }
 
 fn encode_single_cluster(
@@ -386,7 +433,6 @@ fn encode_single_cluster(
     } else {
         pack_entropy_2bit(&cluster.col_entropy_bins)
     };
-
     let mut syncmer_buckets = Vec::with_capacity(cluster.centroid.len() / 2);
     extract_open_syncmers_residues(&cluster.centroid, &mut syncmer_buckets);
 
@@ -397,18 +443,18 @@ fn encode_single_cluster(
     };
     let centroid_hash = SeqHash64::compute(&cluster.centroid);
     let mut cluster_bio_digest = BiologicalContentAccumulator::new();
-
-    let mut cluster_delta_buf = Vec::with_capacity(cluster.members.len().saturating_sub(1) * 8);
-    let mut seq_entries = Vec::with_capacity(cluster.members.len());
-    let mut local_delta_offsets = Vec::with_capacity(cluster.members.len());
-    let mut member_biophys = Vec::with_capacity(cluster.members.len());
-    let mut header_arena =
-        String::with_capacity(cluster.family_accession.len() + cluster.members.len() * 48);
+    let member_cap = cluster.members.len();
+    let mut cluster_delta_buf = Vec::with_capacity(member_cap.saturating_sub(1) * 8);
+    let mut seq_entries = Vec::with_capacity(member_cap);
+    let mut member_exact_delta_lens = Vec::with_capacity(member_cap);
+    let mut local_delta_offsets = Vec::with_capacity(member_cap);
+    let mut member_biophys = Vec::with_capacity(member_cap);
+    let mut member_termini = Vec::with_capacity(member_cap);
+    let mut header_arena = String::with_capacity(cluster.family_accession.len() + member_cap * 48);
     let (family_acc_str, family_acc_len) =
         clamp_str_to_u16_char_boundary(&cluster.family_accession);
     header_arena.push_str(family_acc_str);
-
-    let mut member_meta: Vec<EncodedMemberMetaRecord> = Vec::with_capacity(cluster.members.len());
+    let mut member_meta: Vec<EncodedMemberMetaRecord> = Vec::with_capacity(member_cap);
     let mut cluster_residues = 0u64;
 
     for (m_idx, member) in cluster.members.iter().enumerate() {
@@ -421,26 +467,14 @@ fn encode_single_cluster(
             &mut header_arena,
             &mut cluster_bio_digest,
         )?;
-        if m_idx > 0
-            && let Some(cent) = member_meta.first()
-        {
-            if meta_rec.pre.gene_symbol.is_none() {
-                meta_rec.pre.gene_symbol = cent.pre.gene_symbol;
-            }
-            if meta_rec.pre.pe == ProteinExistence::Unknown {
-                meta_rec.pre.pe = cent.pre.pe;
-            }
-        }
+        inherit_centroid_meta_defaults(m_idx, &member_meta, &mut meta_rec);
         member_meta.push(meta_rec);
 
-        let (local_delta_offset, local_delta_len, bio_rec) = if m_idx == 0 {
-            (
-                ClusterDeltaOffset::ZERO,
-                0u16,
-                member
-                    .pre_biophys
-                    .unwrap_or_else(|| RawSeqBiophys::from_residues(&cluster.centroid)),
-            )
+        let (local_delta_offset, exact_delta_len, bio_rec) = if m_idx == 0 {
+            let bio = member.pre_biophys.unwrap_or_else(|| {
+                RawSeqBiophys::from_residues_with_termini(&cluster.centroid, member.termini)
+            });
+            (ClusterDeltaOffset::ZERO, 0u32, bio)
         } else {
             encode_non_centroid_member_delta_and_biophys(
                 cluster,
@@ -451,20 +485,22 @@ fn encode_single_cluster(
                 &mut cluster_delta_buf,
             )?
         };
-
+        let local_delta_len =
+            u16::try_from(exact_delta_len).unwrap_or(LARGE_MEMBER_DELTA_ESCAPE_SENTINEL);
         seq_entries.push(RawSeqEntry {
             local_delta_len,
             seq_len: member.seq_len,
             pct_id_to_centroid: member.pct_id_to_centroid,
             cov_to_centroid: member.cov_to_centroid,
         });
+        member_exact_delta_lens.push(exact_delta_len);
         local_delta_offsets.push(local_delta_offset);
         member_biophys.push(bio_rec);
+        member_termini.push(member.termini);
     }
 
     let cluster_biophys_zone =
         ClusterBiophysZone::from_members(&cluster.centroid, &member_biophys, &seq_entries);
-
     Ok(EncodedCluster {
         centroid_len,
         family_acc_len,
@@ -473,8 +509,10 @@ fn encode_single_cluster(
         syncmer_buckets,
         cluster_delta_buf,
         seq_entries,
+        member_exact_delta_lens,
         local_delta_offsets,
         member_biophys,
+        member_termini,
         cluster_biophys_zone,
         header_arena,
         member_meta,

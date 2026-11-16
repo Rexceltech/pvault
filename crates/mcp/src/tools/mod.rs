@@ -848,6 +848,7 @@ mod tests {
             })
             .collect();
         let dto = VaultOverviewDto {
+            entity_kind: pvault_core::types::VaultEntityKind::FullLengthProtein,
             topology_mode: 0,
             flags: 0,
             total_clusters: 127_203,
@@ -883,11 +884,16 @@ mod tests {
                 summaries
             },
         };
+        let default_compact =
+            super::compact_vault_overview_for_mcp(dto.clone(), OverviewProjectionMask::default())
+                .expect("default compact overview");
+        assert_eq!(default_compact["entity_kind"], "full_length_protein");
         let mask = OverviewProjectionMask::from_slice(&[
             OverviewIncludeField::Sections,
             OverviewIncludeField::Provenance,
         ]);
         let compacted = super::compact_vault_overview_for_mcp(dto, mask).expect("compact overview");
+        assert_eq!(compacted["entity_kind"], "full_length_protein");
         assert!(
             compacted.get("column_distributions").is_none(),
             "UI-only column_distributions must never be emitted over MCP (INV-5.1)"

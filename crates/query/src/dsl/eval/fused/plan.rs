@@ -17,7 +17,7 @@ use crate::dsl::ast::{
     CompOp, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate,
     PredicatePolarity, StringMatchPredicate, TerminalWindowPredicate,
 };
-use crate::reader::{ClusterMetaBounds, MemberSimilarityBounds};
+use crate::reader::{ClusterMetaBounds, MemberSimilarityBounds, TerminiScanFilter};
 use crate::service::ConformationFilter;
 
 /// Sub-cost ordering for Tier-0 index/bitmap predicates (`PERF-3`, `Option<Tier0SubCost>` is 1 byte).
@@ -272,6 +272,7 @@ pub(crate) struct FusedAndPlan<'a> {
 
     pub(crate) exact_biophys_preds: Vec<(BiophysicsMetric, &'a NumericPredicate<f32>)>,
     pub(crate) compiled_exact_biophys: Vec<CompiledBiophysPredicate>,
+    pub(crate) termini_filter: TerminiScanFilter,
     pub(crate) terminal_biophys_preds: Vec<&'a TerminalWindowPredicate>,
     pub(crate) tm_helices_preds: Vec<&'a NumericPredicate<u8>>,
     pub(crate) coiled_coils_preds: Vec<&'a NumericPredicate<u8>>,
@@ -399,7 +400,7 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     /// Partitions `flat` into the 5-pass plan using both `VaultColumnStats` and `Tier0IndexAdvisor`
-    /// (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-HIST-PRED-ORDER-2`).
+    /// (`INV-TIER0-DIR-CARDINALITY-O1`, `INV-HIST-PRED-ORDER-2`, `INV-TERMINUS-PREDICATE-GUARD-1`).
     pub(crate) fn from_flat_conjuncts_with_context(
         flat: Vec<&'a FilterExpr>,
         stats: Option<&VaultColumnStats>,
@@ -429,6 +430,7 @@ impl<'a> FusedAndPlan<'a> {
             tier3b_other_exprs: Vec::new(),
             exact_biophys_preds: Vec::new(),
             compiled_exact_biophys: Vec::new(),
+            termini_filter: TerminiScanFilter::FULL,
             terminal_biophys_preds: Vec::new(),
             tm_helices_preds: Vec::new(),
             coiled_coils_preds: Vec::new(),
@@ -463,7 +465,8 @@ impl<'a> FusedAndPlan<'a> {
             }
         }
 
-        plan.finalize_cluster_and_len_bounds();
+        let total_seqs = tier0_advisor.map(|adv| adv.priors.num_seqs);
+        plan.finalize_cluster_and_len_bounds(stats, total_seqs);
         plan.finalize_biophys_and_tier0_order(stats, tier0_advisor);
         plan
     }
@@ -532,7 +535,8 @@ impl<'a> FusedAndPlan<'a> {
             && !self.has_3d_with_ensemble
             && (self.has_cluster_pass1()
                 || self.has_seq_dir_pass2()
-                || !self.compiled_exact_biophys.is_empty())
+                || !self.compiled_exact_biophys.is_empty()
+                || self.termini_filter.is_active())
         {
             let mut moved = core::mem::take(&mut self.tier0_exprs);
             moved.append(&mut self.deferred_post_1d_exprs);
@@ -541,10 +545,24 @@ impl<'a> FusedAndPlan<'a> {
         self.p3d_preds.sort_by_key(|p| p.p3d_eval_priority());
     }
 
-    fn finalize_cluster_and_len_bounds(&mut self) {
+    fn finalize_cluster_and_len_bounds(
+        &mut self,
+        stats: Option<&VaultColumnStats>,
+        total_seqs: Option<u64>,
+    ) {
         let mut bounds = ClusterMetaBounds::FULL;
         let mut has_residual = !self.conserved_pct_preds.is_empty();
-        let mut contradictory = false;
+        let mut contradictory = self.termini_filter.is_empty();
+        if !contradictory
+            && let (Some(st), Some(n)) = (stats, total_seqs)
+            && n > 0
+        {
+            if self.termini_filter.is_impossible_for_vault(st, n) {
+                contradictory = true;
+            } else {
+                self.termini_filter = self.termini_filter.simplify_with_vault_stats(st, n);
+            }
+        }
 
         for np in &self.cluster_size_preds {
             match np.exact_discrete_bounds(0, u32::MAX) {
@@ -669,12 +687,13 @@ impl<'a> FusedAndPlan<'a> {
                 self.push_tm_helices_predicate(np);
             }
             FieldPredicate::HasSignalPeptide(want) => {
-                self.topology_mask
-                    .get_or_insert(TopologyComponentMask::ALL)
-                    .sp_mask2 &= if *want { 0b10 } else { 0b01 };
-                if *want && let Some(iv) = SeqLenInterval::try_new(35, u16::MAX) {
-                    self.hoisted_len_bounds.push(iv);
-                }
+                self.push_has_signal_peptide_predicate(*want);
+            }
+            FieldPredicate::HasIntactNTerm(want) => {
+                self.termini_filter = self.termini_filter.require_n_intact(*want);
+            }
+            FieldPredicate::HasIntactCTerm(want) => {
+                self.termini_filter = self.termini_filter.require_c_intact(*want);
             }
             FieldPredicate::CoiledCoils(np) => {
                 self.push_coiled_coils_predicate(np);
@@ -683,21 +702,20 @@ impl<'a> FusedAndPlan<'a> {
                 self.push_longest_idr_predicate(np);
             }
             FieldPredicate::TerminalBiophysics(tp) => {
+                match tp.terminus {
+                    TerminusKind::NTerm => {
+                        self.termini_filter = self.termini_filter.require_n_intact(true);
+                    }
+                    TerminusKind::CTerm => {
+                        self.termini_filter = self.termini_filter.require_c_intact(true);
+                    }
+                }
                 self.terminal_biophys_preds.push(tp);
             }
             FieldPredicate::PrositeMotif {
                 pattern, polarity, ..
             } => {
-                if matches!(polarity, PredicatePolarity::Positive) {
-                    let cb = pattern.composition_bounds();
-                    let max_l = cb.max_len.unwrap_or(u16::MAX);
-                    if (cb.min_len > 1 || cb.max_len.is_some())
-                        && let Some(iv) = SeqLenInterval::try_new(cb.min_len, max_l)
-                    {
-                        self.hoisted_len_bounds.push(iv);
-                    }
-                }
-                self.exact_motif_preds.push((pattern, *polarity));
+                self.push_prosite_motif_predicate(pattern, *polarity);
             }
             FieldPredicate::Has3d(ConformationFilter::With3dEnsemble) => {
                 self.has_3d_with_ensemble = true;
@@ -713,6 +731,42 @@ impl<'a> FusedAndPlan<'a> {
             }
             _ => self.tier0_exprs.push(expr),
         }
+    }
+
+    fn push_has_signal_peptide_predicate(&mut self, want: bool) {
+        self.topology_mask
+            .get_or_insert(TopologyComponentMask::ALL)
+            .sp_mask2 &= if want { 0b10 } else { 0b01 };
+        if want {
+            self.termini_filter = self.termini_filter.require_n_intact(true);
+            if let Some(iv) = SeqLenInterval::try_new(35, u16::MAX) {
+                self.hoisted_len_bounds.push(iv);
+            }
+        }
+    }
+
+    fn push_prosite_motif_predicate(
+        &mut self,
+        pattern: &'a PrositePattern,
+        polarity: PredicatePolarity,
+    ) {
+        if matches!(polarity, PredicatePolarity::Positive) {
+            let (req_n, req_c) = pattern.required_termini_for_any_branch();
+            if req_n {
+                self.termini_filter = self.termini_filter.require_n_intact(true);
+            }
+            if req_c {
+                self.termini_filter = self.termini_filter.require_c_intact(true);
+            }
+            let cb = pattern.composition_bounds();
+            let max_l = cb.max_len.unwrap_or(u16::MAX);
+            if (cb.min_len > 1 || cb.max_len.is_some())
+                && let Some(iv) = SeqLenInterval::try_new(cb.min_len, max_l)
+            {
+                self.hoisted_len_bounds.push(iv);
+            }
+        }
+        self.exact_motif_preds.push((pattern, polarity));
     }
 
     fn push_tm_helices_predicate(&mut self, np: &'a NumericPredicate<u8>) {
@@ -835,6 +889,7 @@ impl<'a> FusedAndPlan<'a> {
             && self.constellation_preds.is_empty()
             && self.tier3b_other_exprs.is_empty()
             && self.exact_biophys_preds.is_empty()
+            && !self.termini_filter.is_active()
             && self.topology_mask.is_none()
             && self.longest_idr_mask.is_none()
             && self.terminal_biophys_preds.is_empty()
@@ -886,6 +941,7 @@ impl<'a> FusedAndPlan<'a> {
             && self.coiled_coils_preds.is_empty()
             && self.longest_idr_preds.is_empty()
             && self.exact_biophys_preds.is_empty()
+            && !self.termini_filter.is_active()
             && self.topology_mask.is_none()
             && self.longest_idr_mask.is_none()
             && !self.has_cluster_pass1()
@@ -921,11 +977,12 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     /// Returns `true` iff this conjunction has intermediate 1D work (`Pass 1`, `Pass 2`,
-    /// fused `SoaBiophysView`, or `deferred_post_1d_exprs`) executing between Pass 0 and Pass 3B `.p3d`.
+    /// fused `SoaBiophysView` / terminus bit-planes, or `deferred_post_1d_exprs`) executing between Pass 0 and Pass 3B `.p3d`.
     #[inline]
     pub(crate) const fn has_pre_p3d_1d_work(&self) -> bool {
         self.has_pass1_or_pass2()
             || !self.compiled_exact_biophys.is_empty()
+            || self.termini_filter.is_active()
             || !self.deferred_post_1d_exprs.is_empty()
     }
 
@@ -941,7 +998,8 @@ impl<'a> FusedAndPlan<'a> {
             || (!hoisted_p3d && !self.p3d_preds.is_empty())
             || !self.tier3b_other_exprs.is_empty()
             || !self.deferred_cold_desc_exprs.is_empty()
-            || (!fuse_exact_biophys && !self.compiled_exact_biophys.is_empty())
+            || (!fuse_exact_biophys
+                && (!self.compiled_exact_biophys.is_empty() || self.termini_filter.is_active()))
             || !self.exact_motif_preds.is_empty()
             || !self.terminal_biophys_preds.is_empty()
             || !self.tm_helices_preds.is_empty()
@@ -961,11 +1019,13 @@ impl<'a> FusedAndPlan<'a> {
         }
         let pass1 = u64::from(self.has_cluster_pass1() || !self.tier1_other_exprs.is_empty());
         let pass2 = u64::from(self.has_seq_dir_pass2() || !self.tier2_other_exprs.is_empty());
+        let termini = u64::from(self.termini_filter.is_active());
         let soa = u64::try_from(self.compiled_exact_biophys.len().min(4)).unwrap_or(4);
         let post = u64::try_from(self.deferred_post_1d_exprs.len().min(4)).unwrap_or(4);
-        let active_arrays = (pass1 + pass2 + soa + post).max(1);
+        let active_arrays = (pass1 + pass2 + termini + soa + post).max(1);
         let bytes_per_seq = pass1
             + pass2 * 4
+            + termini
             + u64::try_from(self.compiled_exact_biophys.len().min(8)).unwrap_or(8)
             + post * 2;
         let full_scan_cap = parent_num_seqs
@@ -987,7 +1047,7 @@ impl<'a> FusedAndPlan<'a> {
         &self,
         has_large_p3d: bool,
     ) -> bool {
-        !self.compiled_exact_biophys.is_empty()
+        (!self.compiled_exact_biophys.is_empty() || self.termini_filter.is_active())
             && self.tier1_other_exprs.is_empty()
             && self.tier2_other_exprs.is_empty()
             && self.tier3b_other_exprs.is_empty()
@@ -1004,7 +1064,8 @@ impl<'a> FusedAndPlan<'a> {
 
     #[inline]
     pub(crate) const fn is_contradictory(&self) -> bool {
-        matches!(self.role_filter, Some(CentroidRoleFilter::Contradictory))
+        self.termini_filter.is_empty()
+            || matches!(self.role_filter, Some(CentroidRoleFilter::Contradictory))
             || matches!(
                 self.cluster_bounds_status,
                 ClusterBoundsStatus::Contradictory
@@ -1012,9 +1073,11 @@ impl<'a> FusedAndPlan<'a> {
     }
 
     /// Estimates the fraction (permille, `0..=1000`) of sequences surviving the fused 1D passes
-    /// (`Pass 1 ClusterDir` + `Pass 2 SeqDir` + `SoaBiophysView`) using `VaultShapePriors` and
-    /// correlated-column exponential backoff damping (`INV-HIST-CORRELATED-DAMPING`).
+    /// (`Pass 1 ClusterDir` + `Pass 2 SeqDir` + `SoaBiophysView` + terminus bit-planes) using
+    /// `VaultShapePriors` and correlated-column exponential backoff damping (`INV-HIST-CORRELATED-DAMPING`).
     /// Returns `None` when the plan has no fused 1D scan predicates.
+    ///
+    /// Used strictly for execution scheduling; never for result approximation.
     #[must_use]
     pub(crate) fn est_fused_1d_survival_permille(&self, stats: &VaultColumnStats) -> Option<u16> {
         self.est_fused_1d_survival_permille_with_priors(stats, VaultShapePriors::default())
@@ -1034,6 +1097,7 @@ impl<'a> FusedAndPlan<'a> {
         let len_bounds = self.fused_soa_seq_len_bounds();
         let has_any_1d = !self.compiled_exact_biophys.is_empty()
             || len_bounds.is_some()
+            || self.termini_filter.is_active()
             || self.role_filter.is_some()
             || !self.cluster_size_preds.is_empty()
             || !self.centroid_len_preds.is_empty()
@@ -1064,6 +1128,34 @@ impl<'a> FusedAndPlan<'a> {
                 }),
             );
         }
+        self.push_cluster_structure_survival_groups(
+            stats,
+            priors,
+            &mut groups[CorrelationGroup::ClusterStructure as usize],
+        );
+        for cp in &self.compiled_exact_biophys {
+            let g = CorrelationGroup::of_metric(cp.metric()) as usize;
+            groups[g].push(cp.est_survival_permille(Some(stats)));
+        }
+        let (req_n, req_c) = self.termini_filter.as_reqs();
+        if let Some(want_n) = req_n {
+            groups[CorrelationGroup::Termini as usize]
+                .push(stats.estimate_intact_n_term_survival_permille(want_n));
+        }
+        if let Some(want_c) = req_c {
+            groups[CorrelationGroup::Termini as usize]
+                .push(stats.estimate_intact_c_term_survival_permille(want_c));
+        }
+
+        Some(combine_damped_correlation_groups(&mut groups))
+    }
+
+    fn push_cluster_structure_survival_groups(
+        &self,
+        stats: &VaultColumnStats,
+        priors: VaultShapePriors,
+        out: &mut Vec<u16>,
+    ) {
         if let Some(role) = self.role_filter {
             let role_pm = match role {
                 CentroidRoleFilter::CentroidOnly => {
@@ -1074,59 +1166,25 @@ impl<'a> FusedAndPlan<'a> {
                 }
                 CentroidRoleFilter::Contradictory => 0,
             };
-            groups[CorrelationGroup::ClusterStructure as usize].push(role_pm);
+            out.push(role_pm);
         }
         for np in &self.cluster_size_preds {
-            groups[CorrelationGroup::ClusterStructure as usize].push(
+            out.push(
                 stats.estimate_cluster_size_survival_permille(priors, |lo, hi| {
                     numeric_pred_matches_u32_interval(np, lo, hi)
                 }),
             );
         }
         for np in &self.pct_id_preds {
-            groups[CorrelationGroup::ClusterStructure as usize].push(
-                stats.estimate_pct_id_survival_permille(priors, |p| {
-                    Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
-                }),
-            );
+            out.push(stats.estimate_pct_id_survival_permille(priors, |p| {
+                Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
+            }));
         }
         for np in &self.cov_preds {
-            groups[CorrelationGroup::ClusterStructure as usize].push(
-                stats.estimate_cov_survival_permille(priors, |p| {
-                    Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
-                }),
-            );
+            out.push(stats.estimate_cov_survival_permille(priors, |p| {
+                Percentage::new(p).is_some_and(|pct| np.matches_ord(pct))
+            }));
         }
-        for cp in &self.compiled_exact_biophys {
-            let g = CorrelationGroup::of_metric(cp.metric()) as usize;
-            groups[g].push(cp.est_survival_permille(Some(stats)));
-        }
-
-        let mut overall_survival = 1.0_f64;
-        for group in &mut groups {
-            if group.is_empty() {
-                continue;
-            }
-            group.sort_unstable();
-            if group[0] == 0 {
-                return Some(0);
-            }
-            let mut group_survival = 1.0_f64;
-            let mut weight = 1.0_f64;
-            for &pm in group.iter() {
-                let s = f64::from(pm) / 1000.0;
-                group_survival *= s.powf(weight);
-                weight *= 0.5;
-            }
-            overall_survival *= group_survival;
-        }
-        let scaled = (overall_survival * 1000.0).round().clamp(1.0, 1000.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "scaled is rounded and clamped to finite [1.0, 1000.0] before u16 cast"
-        )]
-        Some(scaled as u16)
     }
 
     #[inline]
@@ -1240,7 +1298,7 @@ impl<'a> FusedAndPlan<'a> {
     }
 }
 
-pub(super) fn compile_biophys_and_motif_bounds_with_len(
+pub(crate) fn compile_biophys_and_motif_bounds_with_len(
     biophys_preds: &[(BiophysicsMetric, &NumericPredicate<f32>)],
     motif_preds: &[(&PrositePattern, PredicatePolarity)],
     terminal_preds: &[&TerminalWindowPredicate],
@@ -1527,6 +1585,35 @@ fn longest_idr_sentinel_status(np: &NumericPredicate<u16>) -> (bool, bool) {
     }
 }
 
+fn combine_damped_correlation_groups(groups: &mut [Vec<u16>; CorrelationGroup::COUNT]) -> u16 {
+    let mut overall_survival = 1.0_f64;
+    for group in groups {
+        if group.is_empty() {
+            continue;
+        }
+        group.sort_unstable();
+        if group[0] == 0 {
+            return 0;
+        }
+        let mut group_survival = 1.0_f64;
+        let mut weight = 1.0_f64;
+        for &pm in group.iter() {
+            let s = f64::from(pm) / 1000.0;
+            group_survival *= s.powf(weight);
+            weight *= 0.5;
+        }
+        overall_survival *= group_survival;
+    }
+    let scaled = (overall_survival * 1000.0).round().clamp(1.0, 1000.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "scaled is rounded and clamped to finite [1.0, 1000.0] before u16 cast"
+    )]
+    let out = scaled as u16;
+    out
+}
+
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CorrelationGroup {
@@ -1537,12 +1624,13 @@ enum CorrelationGroup {
     AromaticExtinction = 4,
     Sulfur = 5,
     ClusterStructure = 6,
+    Termini = 7,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<CorrelationGroup>>() == 1);
 
 impl CorrelationGroup {
-    const COUNT: usize = 7;
+    const COUNT: usize = 8;
 
     const fn of_metric(metric: BiophysicsMetric) -> Self {
         match metric {

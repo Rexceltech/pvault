@@ -3,7 +3,7 @@
 use super::VaultReader;
 use crate::backend::VaultStorage;
 use pvault_codec::delta_codec::{
-    DeltaDecodeContext, MemberMotifDecodeOutcome,
+    DeltaDecodeContext, MemberMotifDecodeOutcome, decode_record_to_sequence_and_span_with_lut_into,
     decode_record_to_sequence_or_preserve_span_with_lut_into,
     decode_record_to_sequence_with_lut_into,
     decode_record_to_transitive_query_a3m_sliced_with_lut_into,
@@ -12,8 +12,9 @@ use pvault_codec::delta_codec::{
 use pvault_core::delta::{transcode_to_a3m, transcode_to_a3m_into};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::types::{
-    ByteExtent, ClusterId, ClusterMemberRole, EntropyBin, InsertJunction, QueryCol, QueryColSpan0,
-    RawClusterMeta, RawSeqEntry, Residue, SeqId, SequenceDelta,
+    AlignedCoreSpan, ByteExtent, ClusterId, ClusterMemberRole, EmittedRowSpan, EntropyBin,
+    InsertJunction, QueryCol, QueryColSpan0, RawClusterMeta, RawSeqEntry, Residue, SeqId,
+    SequenceDelta,
 };
 
 /// Unpacked 1D centroid profile from Section 3 (`CentroidArena`).
@@ -121,12 +122,23 @@ impl<S: VaultStorage> VaultReader<S> {
         Some(ByteExtent::new(
             shard,
             cluster_meta.delta_block_offset + offset.as_u64(),
-            u32::from(byte_len),
+            byte_len,
         ))
     }
 
     /// Decodes a single sequence `SeqId` using the 3-stage `Plan -> Fetch -> Decode` pipeline.
     pub fn decode_sequence(&self, seq_id: SeqId) -> anyhow::Result<Vec<Residue>> {
+        self.decode_sequence_and_aligned_span(seq_id)
+            .map(|(residues, _)| residues)
+    }
+
+    /// Decodes a single sequence `SeqId` together with its $O(1)$ [`AlignedCoreSpan`]
+    /// (`1..=seq_len` on centroids/singletons, `n_prefix_len + 1 ..= seq_len - c_suffix_len`
+    /// on non-centroid `PVPACK11` frames) in a single forward pass with `0` extra `.pvpack` reads.
+    pub fn decode_sequence_and_aligned_span(
+        &self,
+        seq_id: SeqId,
+    ) -> anyhow::Result<(Vec<Residue>, AlignedCoreSpan)> {
         let view = self.index_view();
         let cluster_id = view
             .cluster_id_for_seq(seq_id)
@@ -140,7 +152,10 @@ impl<S: VaultStorage> VaultReader<S> {
         let profile = self.unpack_centroid_profile(cluster_id)?;
 
         let ClusterMemberRole::DeltaRecord { offset, byte_len } = role else {
-            return Ok(profile.residues);
+            return Ok((
+                profile.residues,
+                AlignedCoreSpan::full_length(entry.seq_len),
+            ));
         };
 
         let shard = cluster_meta
@@ -149,7 +164,7 @@ impl<S: VaultStorage> VaultReader<S> {
         let extent = ByteExtent::new(
             shard,
             cluster_meta.delta_block_offset + offset.as_u64(),
-            u32::from(byte_len),
+            byte_len,
         );
 
         let ctx = DeltaDecodeContext {
@@ -160,13 +175,23 @@ impl<S: VaultStorage> VaultReader<S> {
             pct_id_to_centroid: entry.pct_id_to_centroid,
         };
         let mut out = Vec::with_capacity(entry.seq_len as usize);
-        if let Some(record_slice) = self.storage.borrow_extent(extent)? {
-            decode_record_to_sequence_with_lut_into(&ctx, record_slice, &mut out)?;
+        let span = if let Some(record_slice) = self.storage.borrow_extent(extent)? {
+            decode_record_to_sequence_and_span_with_lut_into(
+                &ctx,
+                record_slice,
+                entry.seq_len,
+                &mut out,
+            )?
         } else {
             let record_bytes = self.storage.fetch_extent(extent)?;
-            decode_record_to_sequence_with_lut_into(&ctx, &record_bytes, &mut out)?;
-        }
-        Ok(out)
+            decode_record_to_sequence_and_span_with_lut_into(
+                &ctx,
+                &record_bytes,
+                entry.seq_len,
+                &mut out,
+            )?
+        };
+        Ok((out, span))
     }
 
     #[inline]
@@ -245,7 +270,7 @@ impl<S: VaultStorage> VaultReader<S> {
                 let record_extent = ByteExtent::new(
                     shard,
                     cluster_meta.delta_block_offset + offset.as_u64(),
-                    u32::from(byte_len),
+                    byte_len,
                 );
                 if let Some(record_slice) = self.storage.borrow_extent(record_extent)? {
                     Self::decode_record_slice_with_optional_span(
@@ -360,28 +385,48 @@ impl<S: VaultStorage> VaultReader<S> {
     /// Resolves `seq_id` inside `tctx.meta`, streams `Delta(C_k -> S_i)` from `tctx.block_bytes`
     /// (or reuses `tctx.q_to_c` when `seq_id` is the centroid), and fuses
     /// `Delta(Q -> C_k) o Delta(C_k -> S_i)` directly into `.a3m` ASCII bytes (optionally sliced to
-    /// `cols`) in a single pass with zero intermediate `SequenceDelta` or `Vec<u8>` allocations.
+    /// `cols`) in a single pass with zero intermediate `SequenceDelta` or `Vec<u8>` allocations,
+    /// returning `(AlignedCoreSpan, EmittedRowSpan)` with `0` extra `.pvpack` reads (`INV-A3M-SPAN-BIJECTION-1`).
     pub fn project_member_to_query_a3m_into(
         &self,
         tctx: &TransitiveQueryContext<'_>,
         seq_id: SeqId,
         cols: Option<QueryColSpan0>,
         out: &mut Vec<u8>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(AlignedCoreSpan, EmittedRowSpan)> {
         let view = self.index_view();
         let (entry, role) = view
             .resolve_cluster_member(tctx.cluster_id, tctx.meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
-        let Some(rec) = role.slice_from_block(tctx.block_bytes) else {
-            return match cols {
-                None => transcode_to_a3m_into(tctx.query, tctx.q_to_c, out),
+        if matches!(role, ClusterMemberRole::Centroid) {
+            let aligned_span = AlignedCoreSpan::full_length(entry.seq_len);
+            let row_span = match cols {
+                None => {
+                    let prev_len = out.len();
+                    transcode_to_a3m_into(tctx.query, tctx.q_to_c, out)?;
+                    let emitted = out[prev_len..]
+                        .iter()
+                        .filter(|&&b| b != b'-' && b != b'.')
+                        .count();
+                    if emitted == 0 {
+                        EmittedRowSpan::EMPTY
+                    } else {
+                        EmittedRowSpan {
+                            member_start_1based: 1,
+                            emitted_non_gap_len: u16::try_from(emitted).unwrap_or(u16::MAX),
+                        }
+                    }
+                }
                 Some(win) => {
                     let full = transcode_to_a3m(tctx.query, tctx.q_to_c)?;
-                    slice_a3m_window_into(&full, win, out);
-                    Ok(())
+                    slice_a3m_window_into(&full, win, out)
                 }
             };
-        };
+            return Ok((aligned_span, row_span));
+        }
+        let rec = role
+            .slice_from_block(tctx.block_bytes)
+            .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
         let ctx = DeltaDecodeContext::new(
             &self.header().global_rans_cdfs,
             &self.decode_luts,
@@ -393,6 +438,7 @@ impl<S: VaultStorage> VaultReader<S> {
             Some(win) => decode_record_to_transitive_query_a3m_sliced_with_lut_into(
                 &ctx,
                 rec,
+                entry.seq_len,
                 tctx.query.len(),
                 tctx.q_to_c,
                 win,
@@ -401,6 +447,7 @@ impl<S: VaultStorage> VaultReader<S> {
             None => decode_record_to_transitive_query_a3m_with_lut_into(
                 &ctx,
                 rec,
+                entry.seq_len,
                 tctx.query.len(),
                 tctx.q_to_c,
                 out,
@@ -421,10 +468,13 @@ impl<S: VaultStorage> VaultReader<S> {
             .resolve_cluster_member(tctx.cluster_id, tctx.meta, seq_id)
             .ok_or_else(|| anyhow::anyhow!("SeqId {} out of bounds", seq_id.get()))?;
         out.clear();
-        let Some(rec) = role.slice_from_block(tctx.block_bytes) else {
+        if matches!(role, ClusterMemberRole::Centroid) {
             out.extend_from_slice(&tctx.profile.residues);
             return Ok(());
-        };
+        }
+        let rec = role
+            .slice_from_block(tctx.block_bytes)
+            .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
         let ctx = DeltaDecodeContext::new(
             &self.header().global_rans_cdfs,
             &self.decode_luts,
@@ -433,33 +483,59 @@ impl<S: VaultStorage> VaultReader<S> {
             entry.pct_id_to_centroid,
         );
         out.reserve(entry.seq_len as usize);
-        decode_record_to_sequence_with_lut_into(&ctx, rec, out)?;
+        let _ = decode_record_to_sequence_and_span_with_lut_into(&ctx, rec, entry.seq_len, out)?;
         Ok(())
     }
 }
 
-fn slice_a3m_window_into(a3m_ascii: &[u8], cols: QueryColSpan0, out: &mut Vec<u8>) {
+fn slice_a3m_window_into(
+    a3m_ascii: &[u8],
+    cols: QueryColSpan0,
+    out: &mut Vec<u8>,
+) -> EmittedRowSpan {
     let start = cols.start().as_usize();
     let end = usize::from(cols.end_exclusive());
     if start >= end {
-        return;
+        return EmittedRowSpan::EMPTY;
     }
     let mut ref_col = 0usize;
+    let mut pre_window_residues = 0usize;
+    let mut emitted_residues = 0usize;
     for &b in a3m_ascii {
+        let is_res = b != b'-' && b != b'.';
         if b.is_ascii_lowercase() {
             if InsertJunction::<QueryCol>::from_emitted_match_cols(ref_col)
                 .is_some_and(|j| j.in_half_open_window(start, end))
             {
                 out.push(b);
+                if is_res {
+                    emitted_residues += 1;
+                }
+            } else if ref_col <= start && is_res {
+                pre_window_residues += 1;
             }
         } else {
             if ref_col >= start && ref_col < end {
                 out.push(b);
+                if is_res {
+                    emitted_residues += 1;
+                }
+            } else if ref_col < start && is_res {
+                pre_window_residues += 1;
             }
             ref_col += 1;
             if ref_col > end {
                 break;
             }
+        }
+    }
+    if emitted_residues == 0 {
+        EmittedRowSpan::EMPTY
+    } else {
+        EmittedRowSpan {
+            member_start_1based: u16::try_from(pre_window_residues.saturating_add(1))
+                .unwrap_or(u16::MAX),
+            emitted_non_gap_len: u16::try_from(emitted_residues).unwrap_or(u16::MAX),
         }
     }
 }
@@ -475,16 +551,37 @@ mod tests {
         let full = b"gmkACdeF";
         let mut out = Vec::new();
 
-        slice_a3m_window_into(full, span(0, 3)?, &mut out);
+        let s0 = slice_a3m_window_into(full, span(0, 3)?, &mut out);
         assert_eq!(out, b"gmkACdeF");
+        assert_eq!(
+            s0,
+            EmittedRowSpan {
+                member_start_1based: 1,
+                emitted_non_gap_len: 8,
+            }
+        );
 
         out.clear();
-        slice_a3m_window_into(full, span(0, 2)?, &mut out);
+        let s1 = slice_a3m_window_into(full, span(0, 2)?, &mut out);
         assert_eq!(out, b"gmkACde");
+        assert_eq!(
+            s1,
+            EmittedRowSpan {
+                member_start_1based: 1,
+                emitted_non_gap_len: 7,
+            }
+        );
 
         out.clear();
-        slice_a3m_window_into(full, span(1, 2)?, &mut out);
+        let s2 = slice_a3m_window_into(full, span(1, 2)?, &mut out);
         assert_eq!(out, b"CdeF");
+        assert_eq!(
+            s2,
+            EmittedRowSpan {
+                member_start_1based: 5,
+                emitted_non_gap_len: 4,
+            }
+        );
         Ok(())
     }
 }

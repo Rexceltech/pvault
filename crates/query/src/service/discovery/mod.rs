@@ -157,8 +157,11 @@ impl<S: VaultStorage> VaultService<S> {
         cid: pvault_core::types::P3dChainId,
     ) -> Option<SequenceLookupRecordDto> {
         let resolved = p3d.load_chain(cid).ok()?;
-        let biophysics =
-            pvault_core::biophysics::BiophysicsSummaryDto::from_residues(&resolved.residues);
+        let termini = resolved.termini;
+        let biophysics = pvault_core::biophysics::BiophysicsSummaryDto::from_residues_with_termini(
+            &resolved.residues,
+            termini,
+        );
         let sequence: String = resolved
             .residues
             .iter()
@@ -168,11 +171,17 @@ impl<S: VaultStorage> VaultService<S> {
         let taxon_label = resolved
             .tax_id
             .map(|tid| p3d.metadata().taxon_display_label(tid));
-        let matched_motifs = crate::prosite::scan_sequence_motifs(
+        let matched_motifs = crate::prosite::scan_sequence_motifs_with_termini(
             &resolved.residues,
             Some(&resolved.states_3di),
             true,
+            termini,
         );
+        let seq_len = resolved.span.len_u16();
+        let aligned_span = (seq_len > 0).then_some(crate::service::AlignedSpanDto {
+            start: 1,
+            end: seq_len,
+        });
         Some(SequenceLookupRecordDto {
             vault: None,
             seq_id: cid.get(),
@@ -186,7 +195,9 @@ impl<S: VaultStorage> VaultService<S> {
             family_name: resolved.secondary_accession,
             pct_id_to_centroid: 100,
             cov_to_centroid: 100,
-            seq_len: resolved.span.len_u16(),
+            seq_len,
+            termini: crate::dsl::TerminiFlagsDto::from(termini),
+            aligned_span,
             conf_count: u16::try_from(resolved.state_roles.len()).unwrap_or(1),
             has_3d: true,
             sequence,
@@ -239,7 +250,7 @@ impl<S: VaultStorage> VaultService<S> {
         self.search_prosite_with_mode(pattern, filter, sample_limit, PrositeScanMode::default())
     }
 
-    /// Executes a bit-parallel PROSITE motif scan with explicit [`PrositeScanMode`] (`CentroidFast` or `MemberVerified`).
+    /// Executes a bit-parallel PROSITE motif scan with explicit [`PrositeScanMode`] (`CentroidFast` or `DeepClusterMembers`).
     pub fn search_prosite_with_mode(
         &self,
         pattern: &str,
@@ -247,26 +258,73 @@ impl<S: VaultStorage> VaultService<S> {
         sample_limit: NonZeroU32,
         mode: PrositeScanMode,
     ) -> anyhow::Result<SearchResultWithBitmap<PrositeSearchDto>> {
+        let _budget_scope = pvault_storage::config::QueryBudgetScope::enter();
         let compiled = PrositePattern::compile(pattern)?;
         let candidate_bm = self.resolve_candidate_bitmap(filter)?;
-        let hits_bm = self
-            .reader
-            .scan_centroids_prosite(&compiled, candidate_bm.as_ref());
+        let hits_bm = match mode {
+            PrositeScanMode::CentroidFast => self
+                .reader
+                .scan_centroids_prosite(&compiled, candidate_bm.as_ref()),
+            PrositeScanMode::DeepClusterMembers => {
+                let motif_preds = [(&compiled, crate::dsl::PredicatePolarity::Positive)];
+                let compiled_biophys =
+                    crate::dsl::eval::fused::plan::compile_biophys_and_motif_bounds_with_len(
+                        &[],
+                        &motif_preds,
+                        &[],
+                        None,
+                        Some(self.reader.column_stats()),
+                    );
+                let mut precomputed_cluster_count = None;
+                self.eval_exact_member_biophysics_and_motifs(
+                    candidate_bm.as_ref(),
+                    crate::dsl::eval::fused::motif_eval::ExactMemberPass3ASpec {
+                        compiled_biophys: &compiled_biophys,
+                        termini_filter: crate::reader::TerminiScanFilter::FULL,
+                        motif_preds: &motif_preds,
+                        terminal_preds: &[],
+                        tm_helices_preds: &[],
+                        coiled_coils_preds: &[],
+                        longest_idr_preds: &[],
+                        scope: crate::dsl::eval::fused::motif_eval::ExactMotifScanScope::default(),
+                    },
+                    &mut precomputed_cluster_count,
+                )?
+            }
+        };
 
+        let sample_hits =
+            self.materialize_prosite_sample_hits(&compiled, &hits_bm, filter, sample_limit, mode)?;
+        let dto = PrositeSearchDto {
+            pattern: pattern.to_owned(),
+            matched_seq_count: hits_bm.len(),
+            sample_hits,
+        };
+        Ok(SearchResultWithBitmap {
+            dto,
+            matched_bitmap: hits_bm,
+        })
+    }
+
+    fn materialize_prosite_sample_hits(
+        &self,
+        compiled: &PrositePattern,
+        hits_bm: &RoaringBitmap,
+        filter: &MetadataFilterSpec,
+        sample_limit: NonZeroU32,
+        mode: PrositeScanMode,
+    ) -> anyhow::Result<Vec<PrositeSampleHitDto>> {
         let view = self.reader.index_view();
+        let soa_opt = view.soa_biophys();
         let meta_index = self.reader.metadata();
         let cap = (sample_limit.get() as usize).min(256);
         let hits_len_usize = usize::try_from(hits_bm.len()).unwrap_or(usize::MAX);
         let mut sample_hits = Vec::with_capacity(cap.min(hits_len_usize));
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
         let mut seq_scratch: Vec<Residue> = Vec::new();
-        let scan_window_limit: u16 = if mode == PrositeScanMode::DeepClusterMembers {
-            u16::try_from(cap.saturating_mul(8).min(2048)).unwrap_or(2048)
-        } else {
-            u16::try_from(cap).unwrap_or(256)
-        };
+        let scan_window_limit = u16::try_from(cap).unwrap_or(256);
         let ordered_raw_ids = self.select_sorted_page_raw_ids(
-            &hits_bm,
+            hits_bm,
             FilterPageRequest::new(0, scan_window_limit, filter.page.sort),
         )?;
 
@@ -277,17 +335,19 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
+            let termini = soa_opt
+                .as_ref()
+                .map_or(pvault_core::types::SequenceTermini::NONE, |soa| {
+                    soa.seq_termini(raw_id as usize)
+                });
             let mut motif_spans = Vec::new();
-            let mut verified_member_hit = false;
+            let mut verified_member_hit = mode == PrositeScanMode::DeepClusterMembers;
             if self
                 .reader
                 .decode_sequence_with_cluster_cache(seq_id, &mut cluster_cache, &mut seq_scratch)
                 .is_ok()
             {
-                let spans = compiled.find_all_spans(&seq_scratch);
-                if spans.is_empty() && mode == PrositeScanMode::DeepClusterMembers {
-                    continue;
-                }
+                let spans = compiled.find_all_spans_with_termini(&seq_scratch, termini);
                 verified_member_hit = !spans.is_empty();
                 motif_spans = spans
                     .into_iter()
@@ -320,16 +380,7 @@ impl<S: VaultStorage> VaultService<S> {
                 verified_member_hit,
             });
         }
-
-        let dto = PrositeSearchDto {
-            pattern: pattern.to_owned(),
-            matched_seq_count: hits_bm.len(),
-            sample_hits,
-        };
-        Ok(SearchResultWithBitmap {
-            dto,
-            matched_bitmap: hits_bm,
-        })
+        Ok(sample_hits)
     }
 
     /// Executes a bit-parallel PROSITE motif scan across all (or metadata-filtered) cluster centroids.
@@ -908,6 +959,54 @@ impl<S: VaultStorage> VaultService<S> {
             .filter_cluster_by_column_constraints(cluster_id, candidates, constraints)
     }
 
+    fn lookup_pvault_records_via_p3d_aliases(
+        &self,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        query: LookupQuery<'_>,
+        records: &mut Vec<crate::reader::SequenceLookupRecord>,
+    ) {
+        let (candidate_chain_ids, limit) = Self::resolve_p3d_lookup_candidates(p3d, query);
+        let mut alias_stems = Vec::new();
+        for cid in &candidate_chain_ids {
+            if let Some(sec) = p3d.secondary_accession(*cid)
+                && !alias_stems.iter().any(|s: &String| s == sec)
+            {
+                alias_stems.push(sec.to_owned());
+            }
+            if let Some(sid) = SeqId::new(cid.get())
+                && let Ok(prim) = p3d.metadata().get_accession(sid)
+                && !prim.is_empty()
+                && !alias_stems.iter().any(|s: &String| s == &prim)
+            {
+                alias_stems.push(prim);
+            }
+        }
+
+        for stem in &alias_stems {
+            if let Ok(found) = self
+                .reader
+                .lookup_sequences(LookupQuery::AccessionStem { stem, limit })
+            {
+                for rec in found {
+                    if self
+                        .universe_mask
+                        .as_ref()
+                        .is_some_and(|m| !m.contains(rec.seq_id.get()))
+                    {
+                        continue;
+                    }
+                    if !records.iter().any(|r| r.seq_id == rec.seq_id) {
+                        records.push(rec);
+                    }
+                }
+            }
+            if records.len() >= limit.get() as usize {
+                records.truncate(limit.get() as usize);
+                break;
+            }
+        }
+    }
+
     pub(super) fn lookup_pvault_only(
         &self,
         query: LookupQuery<'_>,
@@ -917,61 +1016,48 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(ref mask) = self.universe_mask {
             records.retain(|r| mask.contains(r.seq_id.get()));
         }
-
         if records.is_empty()
             && let Some(ref p3d) = self.structure_vault
         {
-            let (candidate_chain_ids, limit) = Self::resolve_p3d_lookup_candidates(p3d, query);
-            let mut alias_stems = Vec::new();
-            for cid in &candidate_chain_ids {
-                if let Some(sec) = p3d.secondary_accession(*cid)
-                    && !alias_stems.iter().any(|s: &String| s == sec)
-                {
-                    alias_stems.push(sec.to_owned());
-                }
-                if let Some(sid) = SeqId::new(cid.get())
-                    && let Ok(prim) = p3d.metadata().get_accession(sid)
-                    && !prim.is_empty()
-                    && !alias_stems.iter().any(|s: &String| s == &prim)
-                {
-                    alias_stems.push(prim);
-                }
-            }
-
-            for stem in &alias_stems {
-                if let Ok(found) = self
-                    .reader
-                    .lookup_sequences(LookupQuery::AccessionStem { stem, limit })
-                {
-                    for rec in found {
-                        if self
-                            .universe_mask
-                            .as_ref()
-                            .is_some_and(|m| !m.contains(rec.seq_id.get()))
-                        {
-                            continue;
-                        }
-                        if !records.iter().any(|r| r.seq_id == rec.seq_id) {
-                            records.push(rec);
-                        }
-                    }
-                }
-                if records.len() >= limit.get() as usize {
-                    records.truncate(limit.get() as usize);
-                    break;
-                }
-            }
+            self.lookup_pvault_records_via_p3d_aliases(p3d, query, &mut records);
         }
 
+        let view = self.reader.index_view();
+        let soa_opt = view.soa_biophys();
         let meta_index = self.reader.metadata();
         let owned_vault = vault_name.map(str::to_owned);
         Ok(records
             .into_iter()
             .map(|r| {
-                let biophysics =
-                    pvault_core::biophysics::BiophysicsSummaryDto::from_residues(&r.residues);
+                let termini = soa_opt
+                    .as_ref()
+                    .map_or(pvault_core::types::SequenceTermini::NONE, |soa| {
+                        soa.seq_termini(r.seq_id.get() as usize)
+                    });
+                let biophysics = if r.residues.is_empty()
+                    && r.seq_len > 0
+                    && let Some(ref soa) = soa_opt
+                    && let Some(dto) = pvault_core::biophysics::BiophysicsSummaryDto::from_soa_quantized_with_clusters(
+                        soa,
+                        r.seq_id.get() as usize,
+                        r.seq_len,
+                        view.clusters().seq_offsets(),
+                    )
+                {
+                    dto
+                } else {
+                    pvault_core::biophysics::BiophysicsSummaryDto::from_residues_with_termini(
+                        &r.residues,
+                        termini,
+                    )
+                };
                 let sequence = r.residues_ascii();
-                let matched_motifs = crate::prosite::scan_sequence_motifs(&r.residues, None, true);
+                let matched_motifs = crate::prosite::scan_sequence_motifs_with_termini(
+                    &r.residues,
+                    None,
+                    true,
+                    termini,
+                );
                 let taxon_label = r.tax_id.map(|tid| meta_index.taxon_display_label(tid));
                 let has_3d = self.has_3d_for_seq(r.seq_id);
                 SequenceLookupRecordDto {
@@ -988,6 +1074,8 @@ impl<S: VaultStorage> VaultService<S> {
                     pct_id_to_centroid: r.pct_id_to_centroid.get(),
                     cov_to_centroid: r.cov_to_centroid.get(),
                     seq_len: r.seq_len,
+                    termini: crate::dsl::TerminiFlagsDto::from(termini),
+                    aligned_span: r.aligned_span.map(crate::service::AlignedSpanDto::from),
                     conf_count: u16::from(has_3d),
                     has_3d,
                     sequence,

@@ -1,7 +1,7 @@
 //! Niche-Optimized 256-Bit Cryptographic & Biological Digests (`pvault_core::types::provenance::digest`).
 
 use crate::sha256::{format_hex_32, parse_hex_32};
-use crate::types::{SeqHash64, TaxId};
+use crate::types::{Residue, SeqHash64, SequenceTermini, TaxId};
 use core::fmt;
 use core::num::NonZeroU64;
 use serde::{Deserialize, Serialize};
@@ -243,11 +243,126 @@ const fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     splitmix64(h)
 }
 
+#[inline]
+const fn fnv1a_residues(residues: &[Residue]) -> u64 {
+    if residues.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (residues.len() as u64);
+    let mut i = 0usize;
+    while i < residues.len() {
+        h ^= residues[i].as_u8() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    splitmix64(h)
+}
+
+#[inline]
+const fn fnv1a_packed_overhang(packed: &[u8], residue_len: u16) -> u64 {
+    if residue_len == 0 {
+        return 0;
+    }
+    // Hash unpacked residue codes deterministically so `fnv1a_residues` and `fnv1a_packed_overhang`
+    // produce bit-identical hashes across unpacked (`VaultWriter`) and 5-bit staged (`cigar_batch`) paths!
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (residue_len as u64);
+    let mut i = 0usize;
+    let n = residue_len as usize;
+    while i < n {
+        let bit_offset = i * 5;
+        let byte_idx = bit_offset >> 3;
+        let bit_shift = bit_offset & 7;
+        let mut val = if byte_idx < packed.len() {
+            packed[byte_idx] >> bit_shift
+        } else {
+            0
+        };
+        if bit_shift > 3 && byte_idx + 1 < packed.len() {
+            val |= packed[byte_idx + 1] << (8 - bit_shift);
+        }
+        h ^= (val & 0x1F) as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    splitmix64(h)
+}
+
+/// Cohesive indexed-member biological digest input incorporating `SequenceTermini` and optional
+/// unaligned overhang residue hashes (`0` when empty).
+#[derive(Copy, Clone, Debug)]
+pub struct IndexedBioEntry<'a> {
+    pub centroid_hash: SeqHash64,
+    pub tax_id: Option<TaxId>,
+    pub accession: &'a str,
+    pub seq_len: u16,
+    pub pct_id: u8,
+    pub cov: u8,
+    pub termini: SequenceTermini,
+    pub n_prefix_hash: u64,
+    pub c_suffix_hash: u64,
+}
+
+impl<'a> IndexedBioEntry<'a> {
+    /// Constructs a base [`IndexedBioEntry`] with zeroed overhang hashes.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        centroid_hash: SeqHash64,
+        tax_id: Option<TaxId>,
+        accession: &'a str,
+        seq_len: u16,
+        pct_id: u8,
+        cov: u8,
+        termini: SequenceTermini,
+    ) -> Self {
+        Self {
+            centroid_hash,
+            tax_id,
+            accession,
+            seq_len,
+            pct_id,
+            cov,
+            termini,
+            n_prefix_hash: 0,
+            c_suffix_hash: 0,
+        }
+    }
+
+    /// Attaches deterministic overhang hashes computed from unpacked `n_prefix` and `c_suffix` slices.
+    #[inline]
+    #[must_use]
+    pub const fn with_unpacked_overhangs(
+        mut self,
+        n_prefix: &[Residue],
+        c_suffix: &[Residue],
+    ) -> Self {
+        self.n_prefix_hash = fnv1a_residues(n_prefix);
+        self.c_suffix_hash = fnv1a_residues(c_suffix);
+        self
+    }
+
+    /// Attaches bit-identical overhang hashes computed directly from 5-bit packed `n_prefix_5bit`
+    /// and `c_suffix_5bit` slices.
+    #[inline]
+    #[must_use]
+    pub const fn with_packed_overhangs(
+        mut self,
+        n_prefix_5bit: &[u8],
+        n_prefix_len: u16,
+        c_suffix_5bit: &[u8],
+        c_suffix_len: u16,
+    ) -> Self {
+        self.n_prefix_hash = fnv1a_packed_overhang(n_prefix_5bit, n_prefix_len);
+        self.c_suffix_hash = fnv1a_packed_overhang(c_suffix_5bit, c_suffix_len);
+        self
+    }
+}
+
 /// Order-independent commutative 256-bit accumulator for `BiologicalContentDigest`.
 ///
-/// Combines per-record `(SeqHash64, TaxId, Accession, seq_len)` tuples via 4 orthogonal
-/// `SplitMix64` bijective streams reduced with wrapping 64-bit addition so Rayon worker
-/// scheduling order never alters the resulting digest.
+/// Combines per-record `(SeqHash64, TaxId, Accession, seq_len, SequenceTermini, Overhangs)` tuples
+/// via 4 orthogonal `SplitMix64` bijective streams reduced with wrapping 64-bit addition so Rayon
+/// worker scheduling order never alters the resulting digest.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct BiologicalContentAccumulator {
     lanes: [u64; 4],
@@ -264,7 +379,7 @@ impl BiologicalContentAccumulator {
         }
     }
 
-    /// Incorporates a biological sequence/chain record into the commutative accumulator.
+    /// Incorporates a biological sequence/chain record (defaulting to `SequenceTermini::BOTH_INTACT`) into the commutative accumulator.
     #[inline]
     pub const fn record_sequence(
         &mut self,
@@ -273,22 +388,49 @@ impl BiologicalContentAccumulator {
         accession: &str,
         seq_len: u16,
     ) {
+        self.record_sequence_with_termini(
+            seq_hash,
+            tax_id,
+            accession,
+            seq_len,
+            SequenceTermini::BOTH_INTACT,
+        );
+    }
+
+    /// Incorporates a biological sequence/chain record and its [`SequenceTermini`] into the commutative accumulator.
+    #[inline]
+    pub const fn record_sequence_with_termini(
+        &mut self,
+        seq_hash: SeqHash64,
+        tax_id: Option<TaxId>,
+        accession: &str,
+        seq_len: u16,
+        termini: SequenceTermini,
+    ) {
         let h_seq = seq_hash.get();
         let h_acc = fnv1a_bytes(accession.as_bytes());
         let tax_raw = match tax_id {
             Some(t) => t.get() as u64,
             None => 0,
         };
+        let term_mix = splitmix64(0x7465_726d_696e_6900 ^ (termini.bits() as u64));
         let meta = (tax_raw << 16) | (seq_len as u64);
-        let l0 = splitmix64(h_seq ^ h_acc.rotate_left(17) ^ meta);
-        let l1 =
-            splitmix64(h_acc ^ h_seq.rotate_left(31) ^ meta.wrapping_mul(0x517c_c1b7_2722_0a95));
-        let l2 = splitmix64(meta ^ h_seq.wrapping_add(h_acc) ^ 0xd6e8_feb8_6659_fd93);
+        let l0 = splitmix64(h_seq ^ h_acc.rotate_left(17) ^ meta ^ term_mix);
+        let l1 = splitmix64(
+            h_acc
+                ^ h_seq.rotate_left(31)
+                ^ meta.wrapping_mul(0x517c_c1b7_2722_0a95)
+                ^ term_mix.rotate_left(23),
+        );
+        let l2 = splitmix64(
+            meta ^ h_seq.wrapping_add(h_acc) ^ 0xd6e8_feb8_6659_fd93 ^ term_mix.rotate_left(41),
+        );
         let l3 = splitmix64(
             h_seq
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 .wrapping_add(h_acc)
-                ^ tax_raw,
+                ^ tax_raw
+                ^ term_mix.rotate_left(11),
         );
         self.lanes[0] = self.lanes[0].wrapping_add(l0);
         self.lanes[1] = self.lanes[1].wrapping_add(l1);
@@ -297,8 +439,7 @@ impl BiologicalContentAccumulator {
         self.record_count = self.record_count.wrapping_add(1);
     }
 
-    /// Incorporates a fast summary record when stamping an existing vault from its pinned index
-    /// without decoding every member delta (`(centroid_hash, member_seq_len, pct_id, cov, tax_id, accession)`).
+    /// Incorporates a summary record (`SequenceTermini::BOTH_INTACT`, empty overhangs) into the accumulator.
     #[inline]
     pub const fn record_indexed_entry(
         &mut self,
@@ -309,10 +450,32 @@ impl BiologicalContentAccumulator {
         pct_id: u8,
         cov: u8,
     ) {
-        let synthetic_seed = centroid_hash.get()
-            ^ ((pct_id as u64) << 40)
-            ^ ((cov as u64) << 48)
-            ^ ((seq_len as u64) << 24);
+        self.record_indexed_bio_entry(IndexedBioEntry {
+            centroid_hash,
+            tax_id,
+            accession,
+            seq_len,
+            pct_id,
+            cov,
+            termini: SequenceTermini::BOTH_INTACT,
+            n_prefix_hash: 0,
+            c_suffix_hash: 0,
+        });
+    }
+
+    /// Incorporates an [`IndexedBioEntry`] (including `SequenceTermini` and `n_prefix` / `c_suffix` hashes)
+    /// into the commutative accumulator.
+    #[inline]
+    pub const fn record_indexed_bio_entry(&mut self, entry: IndexedBioEntry<'_>) {
+        let overhang_mix = entry
+            .n_prefix_hash
+            .rotate_left(13)
+            .wrapping_add(entry.c_suffix_hash.rotate_left(37));
+        let synthetic_seed = entry.centroid_hash.get()
+            ^ ((entry.pct_id as u64) << 40)
+            ^ ((entry.cov as u64) << 48)
+            ^ ((entry.seq_len as u64) << 24)
+            ^ overhang_mix;
         let folded = if synthetic_seed == 0 {
             1
         } else {
@@ -321,7 +484,13 @@ impl BiologicalContentAccumulator {
         let Some(hash) = SeqHash64::from_raw(folded) else {
             return;
         };
-        self.record_sequence(hash, tax_id, accession, seq_len);
+        self.record_sequence_with_termini(
+            hash,
+            entry.tax_id,
+            entry.accession,
+            entry.seq_len,
+            entry.termini,
+        );
     }
 
     /// Commutatively merges another worker's accumulator into `self`.

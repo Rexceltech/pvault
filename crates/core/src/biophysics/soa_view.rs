@@ -6,12 +6,19 @@ use super::{
     eval_u8_range_mask64_exact, eval_u16_range_mask64, i8_to_u8_biased, member_cys_pct_q,
     member_mw_deca_da, member_pro_pct_q,
 };
-use crate::types::ClusterBiophysZone;
+use crate::types::{
+    CLUSTER_TERMINI_ZONE_ANY_C_FALSE, CLUSTER_TERMINI_ZONE_ANY_C_TRUE,
+    CLUSTER_TERMINI_ZONE_ANY_N_FALSE, CLUSTER_TERMINI_ZONE_ANY_N_TRUE,
+    CLUSTER_TERMINI_ZONE_VALID_MASK, ClusterBiophysZone, SequenceTermini,
+    aligned_cluster_termini_zones_byte_len, aligned_soa_bitplane_byte_len,
+    soa_biophys_zones_offset, soa_cluster_termini_zones_offset, soa_intact_c_term_bits_offset,
+    soa_intact_n_term_bits_offset, unpack_topology_sp,
+};
 
-/// Zero-copy Structure-of-Arrays (`SoA`) view over the 13 full-vault `1 B/seq` biophysical columns,
-/// Range B singleton-restricted Column 13 (`MeanResidueMass`, `INV-SOA-COL13-SINGLETON`), and
-/// planar 64-byte-aligned multi-member cluster zone maps in `SectionKind::BiophysIndex`
-/// (`INV-ZONE-PLANAR-SOA`, `INV-ZONE-SIMD64-EVAL`).
+/// Zero-copy Structure-of-Arrays (`SoA`) view over the 15 full-vault `1 B/seq` biophysical columns,
+/// Range B singleton-restricted Column 15 (`MeanResidueMass`, `INV-SOA-COL13-SINGLETON`),
+/// planar 64-byte-aligned multi-member cluster zone maps, and `PVSOA21` 64-bit terminus intactness
+/// bit-planes (`intact_n_term_bits`, `intact_c_term_bits`, `cluster_termini_zones`, `INV-TERMINUS-SIMD64-1`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaBiophysView<'a> {
     pub(super) header: &'a RawSoaBiophysHeader,
@@ -24,38 +31,43 @@ pub struct SoaBiophysView<'a> {
     pub(super) zone_min_mw: &'a [u16],
     pub(super) zone_max_mw: &'a [u16],
     pub(super) cluster_mean_res_mass_q: &'a [u8],
+    pub(super) intact_n_term_words: &'a [u64],
+    pub(super) intact_c_term_words: &'a [u64],
+    pub(super) cluster_termini_zones: &'a [u8],
     pub(super) column_stats: Option<&'a crate::column_stats::VaultColumnStats>,
 }
 
+type ParsedPlanarZones<'a> = (
+    [&'a [u8]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT],
+    [&'a [u8]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT],
+    &'a [u16],
+    &'a [u16],
+    &'a [u8],
+    usize,
+);
+
+type ParsedTerminiPlanes<'a> = (&'a [u64], &'a [u64], &'a [u8], usize);
+
 impl<'a> SoaBiophysView<'a> {
-    /// Parses and validates a zero-copy [`SoaBiophysView`] from `section_bytes`.
-    #[must_use]
-    pub fn from_bytes(
+    #[inline]
+    fn parse_columns(
         section_bytes: &'a [u8],
+        hdr: &RawSoaBiophysHeader,
+        hdr_size: usize,
         expected_num_seqs: usize,
         expected_num_multi_clusters: usize,
-    ) -> Option<Self> {
-        let hdr_size = core::mem::size_of::<RawSoaBiophysHeader>();
-        if section_bytes.len() < hdr_size {
-            return None;
-        }
-        let hdr: &RawSoaBiophysHeader =
-            bytemuck::try_from_bytes(&section_bytes[..hdr_size]).ok()?;
-        if hdr.magic != PVSOA_BIOPHYS_MAGIC {
-            return None;
-        }
-        if usize::try_from(hdr.num_seqs).ok()? != expected_num_seqs
-            || usize::try_from(hdr.num_multi_clusters).ok()? != expected_num_multi_clusters
-        {
-            return None;
-        }
-
+    ) -> Option<([&'a [u8]; BiophysicsColumnId::COUNT], usize, usize)> {
         let mut cols = [&[][..]; BiophysicsColumnId::COUNT];
         let mut multi_member_seq_end = 0usize;
+        let mut prev_aligned_end = hdr_size;
         for (i, desc) in hdr.columns.iter().enumerate() {
             let start = usize::try_from(desc.offset).ok()?;
             let len = usize::try_from(desc.byte_len).ok()?;
-            if usize::from(desc.column_id) != i {
+            if usize::from(desc.column_id) != i
+                || desc.reserved != 0
+                || !start.is_multiple_of(crate::types::BIOPHYS_ZONES_ALIGN)
+                || start < prev_aligned_end
+            {
                 return None;
             }
             if i == BiophysicsColumnId::MeanResidueMass.as_usize() {
@@ -76,51 +88,284 @@ impl<'a> SoaBiophysView<'a> {
             }
             let end = start.checked_add(len)?;
             cols[i] = section_bytes.get(start..end)?;
+            prev_aligned_end = start.checked_add(crate::types::aligned_soa_column_byte_len(len))?;
         }
+        Some((cols, multi_member_seq_end, prev_aligned_end))
+    }
 
-        let zones_start = usize::try_from(hdr.zones_offset).ok()?;
+    #[inline]
+    fn parse_planar_zones(
+        section_bytes: &'a [u8],
+        zones_start: usize,
+        expected_num_multi_clusters: usize,
+    ) -> Option<ParsedPlanarZones<'a>> {
         let mut zone_min_cols = [&[][..]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT];
         let mut zone_max_cols = [&[][..]; crate::types::BIOPHYS_ZONE_U8_COLUMN_COUNT];
-        let (zone_min_mw, zone_max_mw, cluster_mean_res_mass_q, zones_end) =
-            if expected_num_multi_clusters == 0 {
-                if zones_start > section_bytes.len() {
+        if expected_num_multi_clusters == 0 {
+            if zones_start > section_bytes.len() {
+                return None;
+            }
+            return Some((
+                zone_min_cols,
+                zone_max_cols,
+                &[][..],
+                &[][..],
+                &[][..],
+                zones_start,
+            ));
+        }
+        let c_stride = crate::types::aligned_member_u8_col_byte_len(expected_num_multi_clusters);
+        let mw_stride = crate::types::aligned_zone_mw_byte_len(expected_num_multi_clusters);
+        let mw_raw_len = expected_num_multi_clusters.checked_mul(core::mem::size_of::<u16>())?;
+        let mut cur = zones_start;
+        for slot in &mut zone_min_cols {
+            let end = cur.checked_add(c_stride)?;
+            *slot = section_bytes.get(cur..end)?;
+            cur = end;
+        }
+        for slot in &mut zone_max_cols {
+            let end = cur.checked_add(c_stride)?;
+            *slot = section_bytes.get(cur..end)?;
+            cur = end;
+        }
+        let min_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
+        let min_mw: &[u16] = bytemuck::try_cast_slice(min_mw_bytes).ok()?;
+        cur = cur.checked_add(mw_stride)?;
+        let max_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
+        let max_mw: &[u16] = bytemuck::try_cast_slice(max_mw_bytes).ok()?;
+        cur = cur.checked_add(mw_stride)?;
+        let mass_end = cur.checked_add(c_stride)?;
+        let mass_padded = section_bytes.get(cur..mass_end)?;
+        Some((
+            zone_min_cols,
+            zone_max_cols,
+            min_mw,
+            max_mw,
+            &mass_padded[..expected_num_multi_clusters],
+            mass_end,
+        ))
+    }
+
+    #[inline]
+    fn parse_termini_planes_and_zones(
+        section_bytes: &'a [u8],
+        hdr: &RawSoaBiophysHeader,
+        zones_end: usize,
+        counts: (usize, usize, usize),
+        verify_padding: bool,
+    ) -> Option<ParsedTerminiPlanes<'a>> {
+        let (expected_num_seqs, expected_num_multi_clusters, multi_member_seq_end) = counts;
+        let n_bits_off = usize::try_from(hdr.intact_n_term_bits_offset).ok()?;
+        let c_bits_off = usize::try_from(hdr.intact_c_term_bits_offset).ok()?;
+        let cz_off = usize::try_from(hdr.cluster_termini_zones_offset).ok()?;
+        if n_bits_off
+            != soa_intact_n_term_bits_offset(
+                expected_num_seqs,
+                expected_num_multi_clusters,
+                multi_member_seq_end,
+            )
+            || n_bits_off != zones_end
+            || c_bits_off
+                != soa_intact_c_term_bits_offset(
+                    expected_num_seqs,
+                    expected_num_multi_clusters,
+                    multi_member_seq_end,
+                )
+            || cz_off
+                != soa_cluster_termini_zones_offset(
+                    expected_num_seqs,
+                    expected_num_multi_clusters,
+                    multi_member_seq_end,
+                )
+        {
+            return None;
+        }
+        let intact_n_term_words = Self::parse_bitplane_words(
+            section_bytes,
+            n_bits_off,
+            expected_num_seqs,
+            verify_padding,
+        )?;
+        let intact_c_term_words = Self::parse_bitplane_words(
+            section_bytes,
+            c_bits_off,
+            expected_num_seqs,
+            verify_padding,
+        )?;
+        let (cluster_termini_zones, termini_zones_end) = Self::parse_cluster_termini_zones(
+            section_bytes,
+            cz_off,
+            expected_num_multi_clusters,
+            verify_padding,
+        )?;
+        Some((
+            intact_n_term_words,
+            intact_c_term_words,
+            cluster_termini_zones,
+            termini_zones_end,
+        ))
+    }
+
+    #[inline]
+    fn parse_bitplane_words(
+        section_bytes: &'a [u8],
+        offset: usize,
+        expected_num_seqs: usize,
+        verify_padding: bool,
+    ) -> Option<&'a [u64]> {
+        if !offset.is_multiple_of(crate::types::BIOPHYS_ZONES_ALIGN) {
+            return None;
+        }
+        let padded_len = aligned_soa_bitplane_byte_len(expected_num_seqs);
+        if expected_num_seqs == 0 {
+            return (offset <= section_bytes.len()).then_some(&[][..]);
+        }
+        let num_words = expected_num_seqs.div_ceil(64);
+        let raw_byte_len = num_words.checked_mul(core::mem::size_of::<u64>())?;
+        let padded_slice = section_bytes.get(offset..offset.checked_add(padded_len)?)?;
+        if verify_padding && padded_slice[raw_byte_len..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let words: &'a [u64] = bytemuck::try_cast_slice(&padded_slice[..raw_byte_len]).ok()?;
+        if verify_padding {
+            let rem_bits = expected_num_seqs & 63;
+            if rem_bits != 0 {
+                let last_word = *words.last()?;
+                if (last_word >> rem_bits) != 0 {
                     return None;
                 }
-                (&[][..], &[][..], &[][..], zones_start)
-            } else {
-                let c_stride =
-                    crate::types::aligned_member_u8_col_byte_len(expected_num_multi_clusters);
-                let mw_stride = crate::types::aligned_zone_mw_byte_len(expected_num_multi_clusters);
-                let mw_raw_len =
-                    expected_num_multi_clusters.checked_mul(core::mem::size_of::<u16>())?;
-                let mut cur = zones_start;
-                for slot in &mut zone_min_cols {
-                    let end = cur.checked_add(c_stride)?;
-                    *slot = section_bytes.get(cur..end)?;
-                    cur = end;
-                }
-                for slot in &mut zone_max_cols {
-                    let end = cur.checked_add(c_stride)?;
-                    *slot = section_bytes.get(cur..end)?;
-                    cur = end;
-                }
-                let min_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
-                let min_mw: &[u16] = bytemuck::try_cast_slice(min_mw_bytes).ok()?;
-                cur = cur.checked_add(mw_stride)?;
-                let max_mw_bytes = section_bytes.get(cur..cur.checked_add(mw_raw_len)?)?;
-                let max_mw: &[u16] = bytemuck::try_cast_slice(max_mw_bytes).ok()?;
-                cur = cur.checked_add(mw_stride)?;
-                let mass_end = cur.checked_add(c_stride)?;
-                let mass_padded = section_bytes.get(cur..mass_end)?;
-                (
-                    min_mw,
-                    max_mw,
-                    &mass_padded[..expected_num_multi_clusters],
-                    mass_end,
-                )
-            };
+            }
+        }
+        Some(words)
+    }
 
-        let column_stats = Self::parse_trailing_column_stats(section_bytes, zones_end);
+    #[inline]
+    fn parse_cluster_termini_zones(
+        section_bytes: &'a [u8],
+        offset: usize,
+        expected_num_multi_clusters: usize,
+        verify_padding: bool,
+    ) -> Option<(&'a [u8], usize)> {
+        if !offset.is_multiple_of(crate::types::BIOPHYS_ZONES_ALIGN) {
+            return None;
+        }
+        let padded_len = aligned_cluster_termini_zones_byte_len(expected_num_multi_clusters);
+        let end = offset.checked_add(padded_len)?;
+        let padded_slice = section_bytes.get(offset..end)?;
+        let active = &padded_slice[..expected_num_multi_clusters];
+        if verify_padding
+            && padded_slice[expected_num_multi_clusters..]
+                .iter()
+                .any(|&b| b != 0)
+        {
+            return None;
+        }
+        Some((active, end))
+    }
+
+    /// Parses and validates a zero-copy [`SoaBiophysView`] from `section_bytes` in $O(1)$ time.
+    #[must_use]
+    pub fn from_bytes(
+        section_bytes: &'a [u8],
+        expected_num_seqs: usize,
+        expected_num_multi_clusters: usize,
+    ) -> Option<Self> {
+        Self::parse_inner(
+            section_bytes,
+            expected_num_seqs,
+            expected_num_multi_clusters,
+            true,
+        )
+    }
+
+    /// Constructs a zero-copy [`SoaBiophysView`] over pre-validated `section_bytes` in $O(1)$ time
+    /// without touching cold tail pages (`INV-INGEST-OVER-STARTUP`).
+    #[inline]
+    #[must_use]
+    pub fn from_validated_bytes(
+        section_bytes: &'a [u8],
+        expected_num_seqs: usize,
+        expected_num_multi_clusters: usize,
+    ) -> Option<Self> {
+        Self::parse_inner(
+            section_bytes,
+            expected_num_seqs,
+            expected_num_multi_clusters,
+            false,
+        )
+    }
+
+    #[inline]
+    fn parse_inner(
+        section_bytes: &'a [u8],
+        expected_num_seqs: usize,
+        expected_num_multi_clusters: usize,
+        verify_padding: bool,
+    ) -> Option<Self> {
+        let hdr_size = core::mem::size_of::<RawSoaBiophysHeader>();
+        if section_bytes.len() < hdr_size {
+            return None;
+        }
+        let hdr: &RawSoaBiophysHeader =
+            bytemuck::try_from_bytes(&section_bytes[..hdr_size]).ok()?;
+        if hdr.magic != PVSOA_BIOPHYS_MAGIC || hdr.reserved != [0; 8] {
+            return None;
+        }
+        if usize::try_from(hdr.num_seqs).ok()? != expected_num_seqs
+            || usize::try_from(hdr.num_multi_clusters).ok()? != expected_num_multi_clusters
+        {
+            return None;
+        }
+
+        let (cols, multi_member_seq_end, prev_aligned_end) = Self::parse_columns(
+            section_bytes,
+            hdr,
+            hdr_size,
+            expected_num_seqs,
+            expected_num_multi_clusters,
+        )?;
+
+        let zones_start = usize::try_from(hdr.zones_offset).ok()?;
+        if zones_start != soa_biophys_zones_offset(expected_num_seqs, multi_member_seq_end)
+            || zones_start < prev_aligned_end
+        {
+            return None;
+        }
+        let (
+            zone_min_cols,
+            zone_max_cols,
+            zone_min_mw,
+            zone_max_mw,
+            cluster_mean_res_mass_q,
+            zones_end,
+        ) = Self::parse_planar_zones(section_bytes, zones_start, expected_num_multi_clusters)?;
+
+        let (intact_n_term_words, intact_c_term_words, cluster_termini_zones, termini_zones_end) =
+            Self::parse_termini_planes_and_zones(
+                section_bytes,
+                hdr,
+                zones_end,
+                (
+                    expected_num_seqs,
+                    expected_num_multi_clusters,
+                    multi_member_seq_end,
+                ),
+                verify_padding,
+            )?;
+
+        let column_stats = if section_bytes.len() == termini_zones_end {
+            None
+        } else {
+            let stats_size = core::mem::size_of::<crate::types::RawVaultColumnStats>();
+            if section_bytes.len() != termini_zones_end.checked_add(stats_size)? {
+                return None;
+            }
+            Some(Self::parse_trailing_column_stats(
+                section_bytes,
+                termini_zones_end,
+                verify_padding,
+            )?)
+        };
 
         Some(Self {
             header: hdr,
@@ -133,6 +378,9 @@ impl<'a> SoaBiophysView<'a> {
             zone_min_mw,
             zone_max_mw,
             cluster_mean_res_mass_q,
+            intact_n_term_words,
+            intact_c_term_words,
+            cluster_termini_zones,
             column_stats,
         })
     }
@@ -140,13 +388,17 @@ impl<'a> SoaBiophysView<'a> {
     #[inline]
     pub(super) fn parse_trailing_column_stats(
         section_bytes: &'a [u8],
-        zones_end: usize,
+        stats_start: usize,
+        verify_padding: bool,
     ) -> Option<&'a crate::column_stats::VaultColumnStats> {
         let stats_size = core::mem::size_of::<crate::types::RawVaultColumnStats>();
-        let stats_end = zones_end.checked_add(stats_size)?;
-        let stats_bytes = section_bytes.get(zones_end..stats_end)?;
+        let stats_end = stats_start.checked_add(stats_size)?;
+        let stats_bytes = section_bytes.get(stats_start..stats_end)?;
         let raw_stats: &'a crate::types::RawVaultColumnStats =
             bytemuck::try_from_bytes(stats_bytes).ok()?;
+        if verify_padding && raw_stats.reserved != [0; 4] {
+            return None;
+        }
         Some(&raw_stats.stats)
     }
 
@@ -269,6 +521,286 @@ impl<'a> SoaBiophysView<'a> {
     #[must_use]
     pub const fn cluster_mean_res_mass_q(&self) -> &'a [u8] {
         self.cluster_mean_res_mass_q
+    }
+
+    /// Returns the 64-bit word slice backing `intact_n_term_bits` (`[u64; ceil(num_seqs / 64)]`).
+    #[inline]
+    #[must_use]
+    pub const fn intact_n_term_words(&self) -> &'a [u64] {
+        self.intact_n_term_words
+    }
+
+    /// Returns the 64-bit word slice backing `intact_c_term_bits` (`[u64; ceil(num_seqs / 64)]`).
+    #[inline]
+    #[must_use]
+    pub const fn intact_c_term_words(&self) -> &'a [u64] {
+        self.intact_c_term_words
+    }
+
+    /// Returns 64-sequence word `chunk_idx` (`seq_idx = chunk_idx * 64 .. (chunk_idx + 1) * 64`)
+    /// from `intact_n_term_bits` (`0` if out of bounds).
+    #[inline]
+    #[must_use]
+    pub fn intact_n_term_word64(&self, chunk_idx: usize) -> u64 {
+        self.intact_n_term_words
+            .get(chunk_idx)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns 64-sequence word `chunk_idx` (`seq_idx = chunk_idx * 64 .. (chunk_idx + 1) * 64`)
+    /// from `intact_c_term_bits` (`0` if out of bounds).
+    #[inline]
+    #[must_use]
+    pub fn intact_c_term_word64(&self, chunk_idx: usize) -> u64 {
+        self.intact_c_term_words
+            .get(chunk_idx)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` in $O(1)$ iff `seq_idx < num_seqs` has an intact biological N-terminus.
+    #[inline]
+    #[must_use]
+    pub fn has_intact_n_term(&self, seq_idx: usize) -> bool {
+        if seq_idx >= self.num_seqs {
+            return false;
+        }
+        ((self.intact_n_term_words[seq_idx >> 6] >> (seq_idx & 63)) & 1) != 0
+    }
+
+    /// Returns `true` in $O(1)$ iff `seq_idx < num_seqs` has an intact biological C-terminus.
+    #[inline]
+    #[must_use]
+    pub fn has_intact_c_term(&self, seq_idx: usize) -> bool {
+        if seq_idx >= self.num_seqs {
+            return false;
+        }
+        ((self.intact_c_term_words[seq_idx >> 6] >> (seq_idx & 63)) & 1) != 0
+    }
+
+    /// Returns the [`SequenceTermini`] flags for `seq_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn seq_termini(&self, seq_idx: usize) -> SequenceTermini {
+        SequenceTermini::from_flags(
+            self.has_intact_n_term(seq_idx),
+            self.has_intact_c_term(seq_idx),
+        )
+    }
+
+    /// Returns `true` in $O(1)$ iff `seq_idx < num_seqs` has `has_signal_peptide` (`bit 7`) set in `Topology`.
+    #[inline]
+    #[must_use]
+    pub fn has_signal_peptide(&self, seq_idx: usize) -> bool {
+        self.columns[BiophysicsColumnId::Topology.as_usize()]
+            .get(seq_idx)
+            .copied()
+            .is_some_and(unpack_topology_sp)
+    }
+
+    #[inline]
+    fn extract_bitplane_word64(words: &[u64], base_seq_idx: usize) -> u64 {
+        let word_idx = base_seq_idx >> 6;
+        let bit_off = base_seq_idx & 63;
+        let lo = words.get(word_idx).copied().unwrap_or(0);
+        if bit_off == 0 {
+            lo
+        } else {
+            let hi = words.get(word_idx + 1).copied().unwrap_or(0);
+            (lo >> bit_off) | (hi << (64 - bit_off))
+        }
+    }
+
+    /// Computes a 64-sequence bitmask starting at `base_seq_idx` (`count <= 64`) satisfying optional
+    /// `req_intact_n` and `req_intact_c` constraints in $O(1)$ bitwise word operations (`INV-TERMINUS-SIMD64-1`).
+    #[inline]
+    #[must_use]
+    pub fn termini_mask64_at(
+        &self,
+        base_seq_idx: usize,
+        count: usize,
+        req_intact_n: Option<bool>,
+        req_intact_c: Option<bool>,
+    ) -> u64 {
+        let max_avail = self.num_seqs.saturating_sub(base_seq_idx);
+        let n = count.min(max_avail).min(64);
+        if n == 0 {
+            return 0;
+        }
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let mut mask = valid_mask;
+        if let Some(want_n) = req_intact_n {
+            let w_n = Self::extract_bitplane_word64(self.intact_n_term_words, base_seq_idx);
+            mask &= if want_n { w_n } else { !w_n };
+        }
+        if let Some(want_c) = req_intact_c {
+            let w_c = Self::extract_bitplane_word64(self.intact_c_term_words, base_seq_idx);
+            mask &= if want_c { w_c } else { !w_c };
+        }
+        mask
+    }
+
+    #[inline]
+    fn count_set_bits_in_range(
+        words: &[u64],
+        num_seqs: usize,
+        seq_range: core::ops::Range<usize>,
+    ) -> u32 {
+        let start = seq_range.start.min(num_seqs);
+        let end = seq_range.end.min(num_seqs);
+        if start >= end {
+            return 0;
+        }
+        let start_w = start >> 6;
+        let last_idx = end - 1;
+        let end_w = last_idx >> 6;
+        let start_mask = !0u64 << (start & 63);
+        let end_rem = (last_idx & 63) + 1;
+        let end_mask = if end_rem == 64 {
+            u64::MAX
+        } else {
+            (1u64 << end_rem) - 1
+        };
+        if start_w == end_w {
+            return (words[start_w] & start_mask & end_mask).count_ones();
+        }
+        let mut total = (words[start_w] & start_mask).count_ones();
+        for &w in &words[(start_w + 1)..end_w] {
+            total += w.count_ones();
+        }
+        total + (words[end_w] & end_mask).count_ones()
+    }
+
+    /// Counts sequences with `has_intact_n_term == true` in `seq_range` via masked `u64::count_ones()`.
+    #[inline]
+    #[must_use]
+    pub fn count_intact_n_in_range(&self, seq_range: core::ops::Range<usize>) -> u32 {
+        Self::count_set_bits_in_range(self.intact_n_term_words, self.num_seqs, seq_range)
+    }
+
+    /// Counts sequences with `has_intact_c_term == true` in `seq_range` via masked `u64::count_ones()`.
+    #[inline]
+    #[must_use]
+    pub fn count_intact_c_in_range(&self, seq_range: core::ops::Range<usize>) -> u32 {
+        Self::count_set_bits_in_range(self.intact_c_term_words, self.num_seqs, seq_range)
+    }
+
+    /// Returns the planar `cluster_termini_zones: [u8; num_multi_clusters]` slice.
+    #[inline]
+    #[must_use]
+    pub const fn cluster_termini_zones(&self) -> &'a [u8] {
+        self.cluster_termini_zones
+    }
+
+    /// Returns the 4-bit `cluster_termini_zones` byte for multi-member cluster `c_idx` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn cluster_termini_zone(&self, c_idx: usize) -> Option<u8> {
+        self.cluster_termini_zones.get(c_idx).copied()
+    }
+
+    /// Classifies multi-member cluster `c_idx` against optional `req_intact_n` / `req_intact_c`
+    /// constraints in $O(1)$ (`ZoneMatch::AllMatch`, `ZoneMatch::NoneMatch`, `ZoneMatch::SomeMayMatch`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_cluster_termini_zone(
+        &self,
+        c_idx: usize,
+        req_intact_n: Option<bool>,
+        req_intact_c: Option<bool>,
+    ) -> ZoneMatch {
+        let Some(&z) = self.cluster_termini_zones.get(c_idx) else {
+            return ZoneMatch::NoneMatch;
+        };
+        if (z & !CLUSTER_TERMINI_ZONE_VALID_MASK) != 0 {
+            return ZoneMatch::SomeMayMatch;
+        }
+        let mut all_match = true;
+        if let Some(want_n) = req_intact_n {
+            let (must_have, forbid_for_all) = if want_n {
+                (
+                    CLUSTER_TERMINI_ZONE_ANY_N_TRUE,
+                    CLUSTER_TERMINI_ZONE_ANY_N_FALSE,
+                )
+            } else {
+                (
+                    CLUSTER_TERMINI_ZONE_ANY_N_FALSE,
+                    CLUSTER_TERMINI_ZONE_ANY_N_TRUE,
+                )
+            };
+            if (z & must_have) == 0 {
+                return ZoneMatch::NoneMatch;
+            }
+            if (z & forbid_for_all) != 0 {
+                all_match = false;
+            }
+        }
+        if let Some(want_c) = req_intact_c {
+            let (must_have, forbid_for_all) = if want_c {
+                (
+                    CLUSTER_TERMINI_ZONE_ANY_C_TRUE,
+                    CLUSTER_TERMINI_ZONE_ANY_C_FALSE,
+                )
+            } else {
+                (
+                    CLUSTER_TERMINI_ZONE_ANY_C_FALSE,
+                    CLUSTER_TERMINI_ZONE_ANY_C_TRUE,
+                )
+            };
+            if (z & must_have) == 0 {
+                return ZoneMatch::NoneMatch;
+            }
+            if (z & forbid_for_all) != 0 {
+                all_match = false;
+            }
+        }
+        if all_match {
+            ZoneMatch::AllMatch
+        } else {
+            ZoneMatch::SomeMayMatch
+        }
+    }
+
+    /// Evaluates `(req_intact_n, req_intact_c)` across up to 64 multi-member clusters starting at
+    /// `base_cluster`, returning `(alive_mask, all_match_mask)` restricted to `active_cluster_mask`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_termini_zone_chunk64(
+        &self,
+        base_cluster: usize,
+        count: usize,
+        active_cluster_mask: u64,
+        req_intact_n: Option<bool>,
+        req_intact_c: Option<bool>,
+    ) -> (u64, u64) {
+        let max_avail = self.num_multi_clusters.saturating_sub(base_cluster);
+        let n = count.min(max_avail).min(64);
+        if n == 0 {
+            return (0, 0);
+        }
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let active = valid_mask & active_cluster_mask;
+        if active == 0 || (req_intact_n.is_none() && req_intact_c.is_none()) {
+            return (active, active);
+        }
+        let mut alive = 0u64;
+        let mut all_m = 0u64;
+        let mut rem = active;
+        while rem != 0 {
+            let bit = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            match self.evaluate_cluster_termini_zone(base_cluster + bit, req_intact_n, req_intact_c)
+            {
+                ZoneMatch::NoneMatch => {}
+                ZoneMatch::SomeMayMatch => alive |= 1u64 << bit,
+                ZoneMatch::AllMatch => {
+                    alive |= 1u64 << bit;
+                    all_m |= 1u64 << bit;
+                }
+            }
+        }
+        (alive, all_m)
     }
 
     /// Reconstructs the [`ClusterBiophysZone`] for multi-member cluster `c_idx` in $O(1)$.
@@ -582,6 +1114,42 @@ impl<'a> SoaBiophysView<'a> {
         (alive_mask, all_match_mask & alive_mask)
     }
 
+    /// Evaluates `(req_intact_n, req_intact_c)` terminus zone flags followed by `preds` across up
+    /// to 64 contiguous multi-member clusters starting at `base_cluster` (`INV-TERMINUS-SIMD64-1`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_zone_chunk64_with_termini(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        base_cluster: usize,
+        count: usize,
+        active_cluster_mask: u64,
+        active_zone_pred_mask: u64,
+        termini_reqs: (Option<bool>, Option<bool>),
+    ) -> (u64, u64) {
+        let (term_alive, term_all) = self.evaluate_termini_zone_chunk64(
+            base_cluster,
+            count,
+            active_cluster_mask,
+            termini_reqs.0,
+            termini_reqs.1,
+        );
+        if term_alive == 0 {
+            return (0, 0);
+        }
+        if preds.is_empty() {
+            return (term_alive, term_all & term_alive);
+        }
+        let (pred_alive, pred_all) = self.evaluate_zone_chunk64(
+            preds,
+            base_cluster,
+            count,
+            term_alive,
+            active_zone_pred_mask,
+        );
+        (pred_alive, pred_all & term_all & pred_alive)
+    }
+
     #[inline]
     pub(super) fn evaluate_single_pred_zone_chunk64(
         &self,
@@ -722,6 +1290,37 @@ impl<'a> SoaBiophysView<'a> {
                 n: count.min(64),
                 cluster_seq_offsets: &[],
                 fixed_cluster_mass_q: Some(cluster_mass_q),
+                req_intact_n: None,
+                req_intact_c: None,
+            },
+            u64::MAX,
+        )
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s and optional terminus intactness
+    /// constraints across up to 64 contiguous sequences inside a single cluster with `cluster_mass_q`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64_in_cluster_with_termini(
+        &self,
+        preds: &[CompiledBiophysPredicate],
+        seq_lens: &[u16],
+        base_seq_idx: usize,
+        count: usize,
+        cluster_mass_q: u8,
+        termini_reqs: (Option<bool>, Option<bool>),
+    ) -> u64 {
+        Self::evaluate_chunk64_masked_with_context(
+            preds,
+            SoaChunk64EvalCtx {
+                soa: self,
+                seq_lens,
+                base_seq_idx,
+                n: count.min(64),
+                cluster_seq_offsets: &[],
+                fixed_cluster_mass_q: Some(cluster_mass_q),
+                req_intact_n: termini_reqs.0,
+                req_intact_c: termini_reqs.1,
             },
             u64::MAX,
         )
@@ -749,6 +1348,8 @@ impl<'a> SoaBiophysView<'a> {
                 n: count.min(64),
                 cluster_seq_offsets: &[],
                 fixed_cluster_mass_q: None,
+                req_intact_n: None,
+                req_intact_c: None,
             },
             active_mask,
         )
@@ -777,9 +1378,23 @@ impl<'a> SoaBiophysView<'a> {
                 n: count.min(64),
                 cluster_seq_offsets,
                 fixed_cluster_mass_q: None,
+                req_intact_n: None,
+                req_intact_c: None,
             },
             active_mask,
         )
+    }
+
+    /// Evaluates a conjunction of [`CompiledBiophysPredicate`]s using a caller-built
+    /// [`SoaChunk64EvalCtx`] (including optional cluster offsets and `PVSOA21` terminus constraints).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64_with_ctx(
+        preds: &[CompiledBiophysPredicate],
+        ctx: SoaChunk64EvalCtx<'_>,
+        active_mask: u64,
+    ) -> u64 {
+        Self::evaluate_chunk64_masked_with_context(preds, ctx, active_mask)
     }
 
     #[inline]
@@ -799,6 +1414,17 @@ impl<'a> SoaBiophysView<'a> {
         let mut mask = valid_mask & active_mask;
         if mask == 0 {
             return 0;
+        }
+        if ctx.req_intact_n.is_some() || ctx.req_intact_c.is_some() {
+            mask &= ctx.soa.termini_mask64_at(
+                ctx.base_seq_idx,
+                ctx.n,
+                ctx.req_intact_n,
+                ctx.req_intact_c,
+            );
+            if mask == 0 {
+                return 0;
+            }
         }
         for cp in preds {
             mask &= cp.evaluate_soa_chunk64_with_active_mask(ctx, mask);

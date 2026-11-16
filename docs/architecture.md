@@ -1,23 +1,23 @@
 # Container Architecture & Binary Formats
 
-`pvault` uses two orthogonal, zero-copy `mmap` primary container formats (`.pvault` v30 and `.p3d` v3) plus optional pre-linked companion sidecars (`dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`), all 64-byte cache-line aligned (`bytemuck::Pod` / `Zeroable`) and protected by per-section and per-block `CRC32C` checksums and a container SHA-256 Merkle root.
+`pvault` uses two orthogonal, zero-copy `mmap` primary container formats (`.pvault` v31 and `.p3d` v3) plus optional pre-linked companion sidecars (`dom.pdom`, `tax.pvtax`, `<vault>.p3djoin`), all 64-byte cache-line aligned (`bytemuck::Pod` / `Zeroable`) and protected by per-section and per-block `CRC32C` checksums and a container SHA-256 Merkle root.
 
 ---
 
-## 1. Sequence Vault Container (`.pvault` v30 `PVAULT30` & `.pvpack`)
+## 1. Sequence Vault Container (`.pvault` v31 `PVAULT31` & `.pvpack` `PVPACK11`)
 
 A `.pvault` file is a 64-byte-aligned binary container divided into 8 canonical sections (with cold rANS delta payloads and compressed prose header pages optionally split into a companion `.pvpack` file):
 
 | Section | Name | Contents |
 | :--- | :--- | :--- |
-| **Section 0** | `HeaderPage` (`32 KiB`) | Magic (`PVAULT30`), topology mode, 8 section descriptors (`64 B`-aligned offsets + `CRC32C`), frozen static 12-bit rANS CDF tables, container SHA-256 Merkle root, and embedded 1,024-byte `RawProvenanceBlock`. |
+| **Section 0** | `HeaderPage` (`32 KiB`) | Magic (`PVAULT31`), `entity_kind` (`full_length_protein` = `0` vs. `domain_slice` = `1`), topology mode, 8 section descriptors (`64 B`-aligned offsets + `CRC32C`), frozen static 12-bit rANS CDF tables, container SHA-256 Merkle root, and embedded 1,024-byte `RawProvenanceBlock`. |
 | **Section 1** | `ClusterDirectory` | De-interleaved hot/cold cluster directory (`INV-PVAULT30-DEINTERLEAVED-DIRS`): hot `4 B` CSR `cluster_seq_offsets: [u32; num_clusters + 1]` + hot `2 B` `centroid_lens: [u16; num_clusters]`, followed by cold `24 B` `RawClusterDecodeMeta` records (offsets into Section 3 `CentroidArena` and Section 7 `DeltaArena`). Clusters are partitioned into **Range A** (`0..num_multi_clusters`, multi-member clusters) followed by **Range B** (`num_multi_clusters..num_clusters`, singleton clusters). |
-| **Section 2** | `SequenceDirectory` | De-interleaved planar member arrays: hot `2 B` `seq_lens: [u16; num_seqs]`, plus Range-A multi-member `member_delta_lens: [u16; M]`, `member_pct_id: [u8; M]`, `member_cov: [u8; M]`, and 32-member checkpointed delta offsets for $O(1)$ random member access (`M = multi_member_seq_end`). |
+| **Section 2** | `SequenceDirectory` | De-interleaved planar member arrays: hot `2 B` `seq_lens: [u16; num_seqs]` (full-length stored residue counts), plus Range-A multi-member `member_delta_lens: [u16; M]` (with `0xFFFF` sparse `u32` escape table for member frames $\ge 65,535\text{ B}$), `member_pct_id: [u8; M]`, `member_cov: [u8; M]`, and 32-member checkpointed `u32` delta offsets for $O(1)$ random member access (`M = multi_member_seq_end`). |
 | **Section 3** | `CentroidArena` | De-interleaved hot arenas: 5-bit packed centroid amino acid sequences (`8` residues per `5` bytes), 2-bit column entropy bins, and optional 5-bit `State3Di-v2` structural states. |
 | **Section 4** | `MetadataArena` | 2-level Superblock-LCP 64-bit `AsciiFenceKey64` + binary `PageSlot` front-coded accession B-tree (`1.88 µs` lookup), `RoaringBitmap` / `MonotonicRunBitmap` taxonomy, length, family, gene, `PE`, and `reviewed` facet indexes, hot organism name CSR, and `LZ4`/`Zstd`-compressed 128-sequence cold header pages (`HeaderPage`, stored in `.pvpack` when split). |
 | **Section 5** | `SyncmerIndex` | Sharded (`65,536` clusters/shard, `u16` local IDs) inverted CSR index of context-free Open Syncmers (`k = 7, s = 2, t = 2` over 8-state `MurphyGroup` + exact 5-mers) with compact `1/2/3`-word run headers (`RM-97`). |
-| **Section 6** | `BiophysIndex` | Planar Structure-of-Arrays (`SoaBiophysView`, `PVSOA_BIOPHYS_MAGIC`) storing 13 full-vault `1 B/seq` quantized biophysical columns (`pi`, `gravy`, `charge`, `seq_entropy`, `aliphatic_index`, `cys`, `pro`, `trp_tyr`, `aromatic_pct`, `fcr`, `a280`, `max_hydro_19`, `cys_pct`), Range-B singleton-restricted Column 13 (`mean_res_mass_q`), planar 64-byte-aligned multi-member cluster zone maps (`zone_min_cols`, `zone_max_cols`, `zone_min_mw`, `zone_max_mw`, `cluster_mean_res_mass_q` for `C = num_multi_clusters`), and exact ingest-time 256-bin `VaultColumnStats` (`ColumnCdf256`) selectivity histograms. |
-| **Section 7** | `DeltaArena` | Contiguous 32-bit rANS-encoded `SequenceDelta` bitstreams conditioned on BLOSUM62 substitution ranks and 2-bit column entropy bins (stored in `.pvpack` when split). |
+| **Section 6** | `BiophysIndex` | Planar Structure-of-Arrays (`SoaBiophysView`, `PVSOA21`) storing 13 full-vault `1 B/seq` quantized mature-chain biophysical columns (`pi`, `gravy`, `charge`, `seq_entropy`, `aliphatic_index`, `cys`, `pro`, `trp_tyr`, `aromatic_pct`, `fcr`, `a280`, `max_hydro_19`, `cys_pct`), Range-B singleton-restricted Column 13 (`mean_res_mass_q`), 64-bit per-sequence terminus intactness bit-planes (`intact_n_term_bits`, `intact_c_term_bits`), planar 64-byte-aligned multi-member cluster zone maps (`zone_min_cols`, `zone_max_cols`, `zone_min_mw`, `zone_max_mw`, `cluster_mean_res_mass_q`, `cluster_termini_zones` for `C = num_multi_clusters`), and exact ingest-time 256-bin `VaultColumnStats` (`ColumnCdf256` + exact intact-terminus permille/counts) selectivity histograms. |
+| **Section 7** | `DeltaArena` | Contiguous `PVPACK11` `MemberFrameView` envelopes (`[5-bit n_prefix \| rANS CoreDeltaBytes \| 5-bit c_suffix]`) reconstructing lossless full-length member sequences (`[n_prefix \| aligned_core \| c_suffix]`) and 1-based `AlignedCoreSpan` / `EmittedRowSpan` coordinates in a single pass (stored in `.pvpack` when split; streamed to viewport clients via `PVM2` 20-byte `BinaryRowHeader` tiles). |
 
 ---
 
@@ -41,7 +41,7 @@ A `.p3d` v3 file stores 3D macromolecular coordinates, `State3Di-v2` structural 
 
 | Sidecar | Magic / Version | Purpose & Layout |
 | :--- | :--- | :--- |
-| **`<name>.p3d.p1d`** | `PVAULT30` | Co-indexed 1D sequence vault (`P3dChainId(i) == SeqId(i) == ClusterId(i)`) generated by `pvault merge-3d`, providing full `Section 5 SyncmerIndex` and `Section 6 BiophysIndex` over standalone `.p3d` structure corpora. |
+| **`<name>.p3d.p1d`** | `PVAULT31` | Co-indexed 1D sequence vault (`P3dChainId(i) == SeqId(i) == ClusterId(i)`) generated by `pvault merge-3d`, providing full `Section 5 SyncmerIndex` and `Section 6 BiophysIndex` (including per-chain `SequenceTermini` intactness bit-planes) over standalone `.p3d` structure corpora. |
 | **`<name>.dom.pdom`** | `PVDOM001` | Pfam domain envelope sidecar storing `seed` / `rp15` / `rp35` tier bitmaps, `seq_to_family` mappings, and N-to-C domain architecture boundaries (`env_start`, `env_end`). |
 | **`tax.pvtax`** | `PVTAX001` | 64-byte-aligned Euler-tour NCBI taxonomy hierarchy sidecar (`3.03M` nodes, `DfsRank` entry/exit intervals `[lo_dfs_rank, hi_dfs_rank]` for $O(1)$ clade subtree containment, scientific/common name dictionaries, and `TaxId -> DfsRank` lookup table). |
 | **`<vault>.p3djoin`** | `PVJ3D002` | Persistent bidirectional cross-vault join sidecar between a `.pvault` sequence vault and its companion `.p3d` structure vault (`acc_matches` & `clusters_with_3d` bitmaps, sorted `16 B` `P3dJoinEntry` slice mappings, and $O(1)$ `chain_to_seq_id: [u32; p3d_num_chains]` reverse array), validated at open time via 64-byte `P3dJoinParentStamp` SHA-256 Merkle root comparison. |

@@ -783,18 +783,20 @@ impl ColdPackSink {
     }
 
     /// Appends `bytes` at the next `align`-byte boundary inside the cold pack sink, returning
-    /// `(pack_offset, byte_len)`.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "Individual cluster delta or compressed header page block fits in u32"
-    )]
+    /// `(pack_offset, byte_len)` after verifying `bytes.len() <= u32::MAX`.
     pub fn append_aligned(
         &mut self,
         bytes: &[u8],
         align: usize,
         spool_dir: Option<&Path>,
     ) -> anyhow::Result<(u64, u32)> {
-        let cur = self.current_offset() as usize;
+        let byte_len_u32 = u32::try_from(bytes.len()).map_err(|_| {
+            anyhow::anyhow!(
+                "ColdPackSink block length ({} bytes) exceeds u32::MAX",
+                bytes.len()
+            )
+        })?;
+        let cur = usize::try_from(self.current_offset())?;
         let aligned = align_up(cur, align);
         let pad = aligned - cur;
         let next_end = aligned
@@ -819,7 +821,7 @@ impl ColdPackSink {
             }
         }
 
-        Ok((aligned as u64, bytes.len() as u32))
+        Ok((aligned as u64, byte_len_u32))
     }
 
     /// Streams `expected_len` contiguous bytes from `reader` into the cold pack sink (`INV-PVPACK-PLANAR-SOA`),

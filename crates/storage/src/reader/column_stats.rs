@@ -110,6 +110,9 @@ fn sample_soa_biophys_columns(
     stats.biophys_cdf[BiophysicsColumnId::MeanResidueMass.as_usize()] =
         ColumnCdf256::from_histogram(&mass_hist);
     stats.mw_deca_cdf = ColumnCdf256::from_histogram(&mw_hist);
+    let intact_n = u64::from(soa.count_intact_n_in_range(0..num_seqs));
+    let intact_c = u64::from(soa.count_intact_c_in_range(0..num_seqs));
+    *stats = stats.with_termini_counts(num_seqs as u64, intact_n, intact_c);
 }
 
 fn sample_cluster_sizes(clusters: ClusterDirView<'_>, stats: &mut VaultColumnStats) {

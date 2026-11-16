@@ -465,7 +465,11 @@ fn test_soa_biophys_evaluate_chunk64_masked_parity() {
     let num_seqs = 64usize;
     let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
     let col_stride = 64usize;
-    let total_len = hdr_len + BiophysicsColumnId::COUNT * col_stride;
+    let zones_off = hdr_len + BiophysicsColumnId::COUNT * col_stride;
+    let n_bits_off = crate::types::soa_intact_n_term_bits_offset(num_seqs, 0, 0);
+    let c_bits_off = crate::types::soa_intact_c_term_bits_offset(num_seqs, 0, 0);
+    let cz_off = crate::types::soa_cluster_termini_zones_offset(num_seqs, 0, 0);
+    let total_len = cz_off + crate::types::aligned_cluster_termini_zones_byte_len(0);
     let mut aligned = vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(hdr_len)];
     let _: &[RawSoaBiophysHeader] = &aligned;
     let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned)[..total_len];
@@ -479,9 +483,12 @@ fn test_soa_biophys_evaluate_chunk64_masked_parity() {
         magic: PVSOA_BIOPHYS_MAGIC,
         num_seqs: num_seqs as u64,
         num_multi_clusters: 0,
-        zones_offset: total_len as u64,
+        zones_offset: zones_off as u64,
         columns,
-        reserved: [0; 32],
+        intact_n_term_bits_offset: n_bits_off as u64,
+        intact_c_term_bits_offset: c_bits_off as u64,
+        cluster_termini_zones_offset: cz_off as u64,
+        reserved: [0; 8],
     };
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
 
@@ -1559,4 +1566,152 @@ fn test_wave6_phd_c2h2_ferredoxin_and_flz13_knuckle_merging() {
     assert_eq!(c20_hits[0].c_knuckle_candidates, vec![20, 23, 26]);
     assert_eq!(c20_hits[0].n_knuckle_ligands, vec![1, 4]);
     assert_eq!(c20_hits[0].c_knuckle_ligands, vec![20, 23]);
+}
+
+#[test]
+fn test_termini_gated_topology_egfr_and_internal_slice_parity() {
+    use crate::packed::pack_residues_5bit;
+    use crate::types::SequenceTermini;
+
+    // EGFR (P00533) N-terminal 1-24 secretory signal peptide + soluble ectodomain + single internal TM helix:
+    let egfr_like = parse_seq(
+        "MRPSGTAGAALLALLAALCPASRALEEKKVCQGTSNKLTQLGTFEDHFLSLQRMFNNCEVVLGNLEITYVQRNYDLSFLKTIQEVAGYVLIALNTVERIPLSIATGMVGALLLLLVVALGIGLFMRRRHIVRKRTLRRLLQERELVEPLTPSGEAPNQ",
+    );
+    let packed_egfr = pack_residues_5bit(&egfr_like);
+
+    let full_intact =
+        eval_construct_topology_residues_with_termini(&egfr_like, SequenceTermini::BOTH_INTACT);
+    assert!(full_intact.has_signal_peptide);
+    assert_eq!(full_intact.signal_peptide_end, 24);
+    assert_eq!(full_intact.tm_helices, 1);
+
+    // OtsA-like internal PDB slice (e.g. 17-453 where start > 1 => !has_intact_n_term()) whose
+    // leading residues would otherwise trigger von Heijne SP excision:
+    let internal_crop_topo =
+        eval_construct_topology_residues_with_termini(&egfr_like, SequenceTermini::INTACT_C);
+    assert!(!internal_crop_topo.has_signal_peptide);
+    assert_eq!(internal_crop_topo.signal_peptide_end, 0);
+
+    for termini in [
+        SequenceTermini::NONE,
+        SequenceTermini::INTACT_N,
+        SequenceTermini::INTACT_C,
+        SequenceTermini::BOTH_INTACT,
+    ] {
+        let u_topo = eval_construct_topology_residues_with_termini(&egfr_like, termini);
+        let p_topo =
+            eval_construct_topology_packed_with_termini(&packed_egfr, egfr_like.len(), termini);
+        assert_eq!(u_topo, p_topo);
+        assert_eq!(
+            count_tm_helices_19_with_termini(&egfr_like, termini),
+            count_tm_helices_19_packed_with_termini(&packed_egfr, egfr_like.len(), termini)
+        );
+        assert_eq!(
+            longest_idr_seg20_with_termini(&egfr_like, termini),
+            longest_idr_seg20_packed_with_termini(&packed_egfr, egfr_like.len(), termini)
+        );
+        let raw_bio = RawSeqBiophys::from_residues_with_termini(&egfr_like, termini);
+        assert_eq!(raw_bio.has_signal_peptide(), termini.has_intact_n_term());
+    }
+}
+
+#[test]
+fn test_pvsoa21_bitplanes_padding_rejection_and_termini_zones() {
+    use crate::types::{
+        RawBiophysColumnDesc, SequenceTermini, aligned_cluster_termini_zones_byte_len,
+        aligned_soa_column_byte_len, member_termini_zone_bits, soa_biophys_zones_offset,
+        soa_cluster_termini_zones_offset, soa_intact_c_term_bits_offset,
+        soa_intact_n_term_bits_offset,
+    };
+
+    let num_seqs = 70usize; // crosses 64-bit boundary with 6 tail bits -> 58 zeroed padding bits
+    let num_clusters = 3usize;
+    let multi_end = 50usize;
+    let hdr_len = core::mem::size_of::<RawSoaBiophysHeader>();
+    let col_stride = aligned_soa_column_byte_len(num_seqs);
+    let zones_off = soa_biophys_zones_offset(num_seqs, multi_end);
+    let n_bits_off = soa_intact_n_term_bits_offset(num_seqs, num_clusters, multi_end);
+    let c_bits_off = soa_intact_c_term_bits_offset(num_seqs, num_clusters, multi_end);
+    let cz_off = soa_cluster_termini_zones_offset(num_seqs, num_clusters, multi_end);
+    let total_len = cz_off + aligned_cluster_termini_zones_byte_len(num_clusters);
+
+    let mut aligned = vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(hdr_len)];
+    let _: &[RawSoaBiophysHeader] = &aligned;
+    let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned)[..total_len];
+
+    let mut columns = [RawBiophysColumnDesc::default(); BiophysicsColumnId::COUNT];
+    for (i, desc) in columns.iter_mut().enumerate() {
+        desc.column_id = u8::try_from(i).expect("fits");
+        if i == BiophysicsColumnId::MeanResidueMass.as_usize() {
+            desc.offset = (hdr_len + 15 * col_stride) as u64;
+            desc.byte_len = u32::try_from(num_seqs - multi_end).expect("fits");
+        } else {
+            desc.offset = (hdr_len + i * col_stride) as u64;
+            desc.byte_len = u32::try_from(num_seqs).expect("fits");
+        }
+    }
+    let hdr = RawSoaBiophysHeader {
+        magic: PVSOA_BIOPHYS_MAGIC,
+        num_seqs: num_seqs as u64,
+        num_multi_clusters: num_clusters as u64,
+        zones_offset: zones_off as u64,
+        columns,
+        intact_n_term_bits_offset: n_bits_off as u64,
+        intact_c_term_bits_offset: c_bits_off as u64,
+        cluster_termini_zones_offset: cz_off as u64,
+        reserved: [0; 8],
+    };
+    buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+
+    // Set intact N on even seq_ids, intact C on multiples of 3:
+    for s in 0..num_seqs {
+        let w_off = (s >> 6) * 8;
+        let bit = 1u64 << (s & 63);
+        if s % 2 == 0 {
+            let slot = &mut buf[n_bits_off + w_off..n_bits_off + w_off + 8];
+            let cur = u64::from_le_bytes(slot.try_into().expect("8B"));
+            slot.copy_from_slice(&(cur | bit).to_le_bytes());
+        }
+        if s % 3 == 0 {
+            let slot = &mut buf[c_bits_off + w_off..c_bits_off + w_off + 8];
+            let cur = u64::from_le_bytes(slot.try_into().expect("8B"));
+            slot.copy_from_slice(&(cur | bit).to_le_bytes());
+        }
+    }
+    // Cluster 0: all BOTH_INTACT; Cluster 1: all NONE; Cluster 2: mixed (BOTH_INTACT | NONE)
+    buf[cz_off] = member_termini_zone_bits(SequenceTermini::BOTH_INTACT);
+    buf[cz_off + 1] = member_termini_zone_bits(SequenceTermini::NONE);
+    buf[cz_off + 2] = member_termini_zone_bits(SequenceTermini::BOTH_INTACT)
+        | member_termini_zone_bits(SequenceTermini::NONE);
+
+    let soa = SoaBiophysView::from_bytes(buf, num_seqs, num_clusters).expect("valid PVSOA21");
+    assert_eq!(soa.count_intact_n_in_range(0..num_seqs), 35);
+    assert_eq!(soa.count_intact_c_in_range(0..num_seqs), 24);
+    assert_eq!(soa.count_intact_n_in_range(60..70), 5);
+    // Unaligned cross-word termini_mask64_at check at base_seq_idx = 50:
+    let mask_at_50 = soa.termini_mask64_at(50, 20, Some(true), Some(true));
+    for rel in 0..20usize {
+        let abs = 50 + rel;
+        assert_eq!(((mask_at_50 >> rel) & 1) != 0, abs % 6 == 0);
+    }
+    assert_eq!(
+        soa.evaluate_cluster_termini_zone(0, Some(true), Some(true)),
+        ZoneMatch::AllMatch
+    );
+    assert_eq!(
+        soa.evaluate_cluster_termini_zone(1, Some(true), None),
+        ZoneMatch::NoneMatch
+    );
+    assert_eq!(
+        soa.evaluate_cluster_termini_zone(2, Some(true), None),
+        ZoneMatch::SomeMayMatch
+    );
+
+    // Corrupting a padding bit past num_seqs = 70 (bit 6 of word 1 = seq 70) MUST fail validation:
+    let mut bad_tail = buf.to_vec();
+    bad_tail[n_bits_off + 8] |= 1 << 6;
+    let mut bad_aligned = aligned.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_aligned)[..total_len].copy_from_slice(&bad_tail);
+    let bad_bytes = &bytemuck::cast_slice(&bad_aligned)[..total_len];
+    assert!(SoaBiophysView::from_bytes(bad_bytes, num_seqs, num_clusters).is_none());
 }

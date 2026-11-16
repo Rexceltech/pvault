@@ -291,8 +291,13 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                             col_entropy_bins: &fx.profile.entropy_bins,
                             pct_id_to_centroid: entry.pct_id_to_centroid,
                         };
-                        decode_record_to_a3m_with_lut_into(&ctx, rec, &mut a3m_scratch)
-                            .expect("decode a3m");
+                        decode_record_to_a3m_with_lut_into(
+                            &ctx,
+                            rec,
+                            entry.seq_len,
+                            &mut a3m_scratch,
+                        )
+                        .expect("decode a3m");
                     } else {
                         pvault_core::simd::extend_residues_ascii_upper(
                             &mut a3m_scratch,
@@ -341,6 +346,7 @@ fn bench_pfam_single_thread(c: &mut Criterion) {
                             decode_record_to_a3m_sliced_with_lut_into(
                                 &ctx,
                                 rec,
+                                entry.seq_len,
                                 fx.slice_win,
                                 &mut a3m_scratch,
                             )

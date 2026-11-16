@@ -20,8 +20,8 @@ use crate::metadata::accession::{
 use flate2::read::MultiGzDecoder;
 use pvault_core::sha256::Sha256Hasher;
 use pvault_core::types::{
-    EcNumber, GeneSymbol, OwnedInputArtifact, ProteinExistence, Sha256Digest,
-    SubcellularLocationSet, TaxId,
+    CanonicalSpan0, EcNumber, GeneSymbol, OwnedInputArtifact, PolymerGapRun, ProteinExistence,
+    SequenceTermini, Sha256Digest, StructureSource, SubcellularLocationSet, TaxId, VaultEntityKind,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -101,7 +101,7 @@ impl EntryKey16 {
     }
 }
 
-/// Compact fixed-size (`76` bytes) curated `Swiss-Prot` reference record.
+/// Compact fixed-size curated `Swiss-Prot` reference record (`INV-TERMINUS-PROVENANCE-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct UniProtRefRecord {
     pub primary_acc: EntryKey16,
@@ -111,6 +111,8 @@ pub struct UniProtRefRecord {
     pub tax_id: Option<TaxId>,
     pub locations: SubcellularLocationSet,
     pub pe: ProteinExistence,
+    pub seq_len_aa: u32,
+    pub is_fragment: bool,
 }
 
 struct HashingReader<R> {
@@ -553,6 +555,8 @@ struct SprotEntryBuilder {
     tax_id: Option<TaxId>,
     locations: SubcellularLocationSet,
     pe: ProteinExistence,
+    seq_len_aa: u32,
+    is_fragment: bool,
     in_subcellular_location: bool,
 }
 
@@ -572,6 +576,8 @@ impl SprotEntryBuilder {
         self.tax_id = None;
         self.locations = SubcellularLocationSet::EMPTY;
         self.pe = ProteinExistence::Unknown;
+        self.seq_len_aa = 0;
+        self.is_fragment = false;
         self.in_subcellular_location = false;
     }
 
@@ -589,6 +595,9 @@ impl SprotEntryBuilder {
                 {
                     let clean = first_tok.trim_end_matches(';');
                     self.entry_name = EntryKey16::from_ascii_str(clean);
+                }
+                if self.seq_len_aa == 0 {
+                    self.seq_len_aa = parse_id_line_seq_len_aa(body);
                 }
             }
             b"AC   " => {
@@ -611,6 +620,9 @@ impl SprotEntryBuilder {
                 self.in_subcellular_location = false;
                 if self.ec.is_none() {
                     self.ec = EcNumber::extract_from_description(body);
+                }
+                if !self.is_fragment && de_line_has_fragment_flag(body) {
+                    self.is_fragment = true;
                 }
             }
             b"GN   " => {
@@ -689,6 +701,8 @@ impl SprotEntryBuilder {
                 tax_id,
                 locations: self.locations,
                 pe: self.pe,
+                seq_len_aa: self.seq_len_aa,
+                is_fragment: self.is_fragment,
             };
             table.records.push(rec);
             table.by_acc.insert(primary_acc, idx);
@@ -699,6 +713,205 @@ impl SprotEntryBuilder {
         }
         self.reset();
     }
+}
+
+#[inline]
+fn parse_id_line_seq_len_aa(body: &str) -> u32 {
+    let mut prev = "";
+    for tok in body.split_ascii_whitespace() {
+        if (tok.eq_ignore_ascii_case("AA.")
+            || tok.eq_ignore_ascii_case("AA")
+            || tok.eq_ignore_ascii_case("AA;"))
+            && let Ok(n) = prev.parse::<u32>()
+        {
+            return n;
+        }
+        prev = tok;
+    }
+    0
+}
+
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Returns `true` when a FASTA / `UniProt` / `UniRef` / Stockholm description carries an explicit
+/// `(Fragment)` or `(Fragments)` completeness marker (`INV-TERMINUS-PROVENANCE-1`).
+#[inline]
+#[must_use]
+pub fn has_fragment_flag_in_description(description: &str) -> bool {
+    let bytes = description.as_bytes();
+    contains_ascii_case_insensitive(bytes, b"(fragment)")
+        || contains_ascii_case_insensitive(bytes, b"(fragments)")
+}
+
+#[inline]
+fn de_line_has_fragment_flag(body: &str) -> bool {
+    let trimmed = body.trim_start();
+    if let Some(flags_rest) = trimmed.strip_prefix("Flags:") {
+        return flags_rest.split(';').any(|tok| {
+            let head = tok.split_ascii_whitespace().next().unwrap_or("");
+            head.eq_ignore_ascii_case("Fragment") || head.eq_ignore_ascii_case("Fragments")
+        });
+    }
+    has_fragment_flag_in_description(trimmed)
+}
+
+/// Resolves biological [`SequenceTermini`] for a `.pvault` entry according to its
+/// [`VaultEntityKind`], accession coordinate suffix (`/start-end`), prose description
+/// (`(Fragment)` / `(Fragments)`), and optional [`UniProtReferenceTable`] (`INV-TERMINUS-PROVENANCE-1`).
+#[must_use]
+pub fn resolve_sequence_termini(
+    entity_kind: VaultEntityKind,
+    accession: &str,
+    description: &str,
+    ref_table: Option<&UniProtReferenceTable>,
+) -> SequenceTermini {
+    if has_fragment_flag_in_description(description) {
+        return SequenceTermini::NONE;
+    }
+    let ref_record = ref_table.and_then(|t| t.lookup_member(accession, description));
+    if ref_record.is_some_and(|r| r.is_fragment) {
+        return SequenceTermini::NONE;
+    }
+    let (_, range_opt) = strip_canonical_accession_range_bytes(accession.trim().as_bytes());
+    match (entity_kind, range_opt) {
+        (_, Some(range)) => {
+            let intact_n = range.start == 1;
+            let intact_c = ref_record.is_some_and(|r| {
+                !r.is_fragment && r.seq_len_aa > 0 && u32::from(range.end()) == r.seq_len_aa
+            });
+            SequenceTermini::from_flags(intact_n, intact_c)
+        }
+        (VaultEntityKind::DomainSlice, None) => SequenceTermini::NONE,
+        (VaultEntityKind::FullLengthProtein, None) => SequenceTermini::BOTH_INTACT,
+    }
+}
+
+/// Returns `true` when `accession` identifies an `AlphaFold` multi-window tile at window `>= 2`
+/// (e.g. `P0A6F5-F2`, `AF-P0A6F5-F2`, or `AF-P0A6F5-F12-model_v4`).
+#[must_use]
+pub fn is_afdb_multi_window_tile(accession: &str) -> bool {
+    let trimmed = accession.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'-' && matches!(bytes[i + 1], b'F' | b'f') {
+            let d_start = i + 2;
+            let mut d_end = d_start;
+            while d_end < bytes.len() && bytes[d_end].is_ascii_digit() {
+                d_end += 1;
+            }
+            if d_end > d_start
+                && (d_end == bytes.len() || bytes[d_end] == b'-')
+                && let Ok(frag_num) = trimmed[d_start..d_end].parse::<u32>()
+                && frag_num >= 2
+            {
+                return true;
+            }
+            i = d_end;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+#[inline]
+fn strip_afdb_accession_decorations(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("AF-").or_else(|| s.strip_prefix("af-")) {
+        s = rest;
+    }
+    if let Some((before_model, _)) = s.split_once("-model_") {
+        s = before_model;
+    }
+    if let Some(dash) = s.rfind('-') {
+        let tail = &s[dash + 1..];
+        if let Some(digits) = tail.strip_prefix('F').or_else(|| tail.strip_prefix('f'))
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return &s[..dash];
+        }
+    }
+    s
+}
+
+/// Cohesive input descriptor for resolving `.p3d` / `.p3d.p1d` chain [`SequenceTermini`]
+/// (`INV-TERMINUS-PROVENANCE-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct P3dChainTerminiInput<'a> {
+    pub span: CanonicalSpan0,
+    pub gap_runs: &'a [PolymerGapRun],
+    pub full_chain_len: u32,
+    pub source: StructureSource,
+    pub accession: &'a str,
+    pub secondary_accession: Option<&'a str>,
+    pub description: &'a str,
+}
+
+/// Resolves biological [`SequenceTermini`] for a 3D structural chain in `.p3d` / `.p3d.p1d`
+/// from its canonical span, internal unmodeled gap runs, entity polymer length, structure source,
+/// prose description, and optional [`UniProtReferenceTable`] (`INV-TERMINUS-PROVENANCE-1`).
+#[must_use]
+pub fn resolve_p3d_chain_termini(
+    input: P3dChainTerminiInput<'_>,
+    ref_table: Option<&UniProtReferenceTable>,
+) -> SequenceTermini {
+    if has_fragment_flag_in_description(input.description) {
+        return SequenceTermini::NONE;
+    }
+    let ref_record = ref_table.and_then(|t| {
+        input
+            .secondary_accession
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|sec| {
+                t.lookup_member(sec, input.description)
+                    .or_else(|| t.lookup_by_token(strip_afdb_accession_decorations(sec)))
+            })
+            .or_else(|| {
+                t.lookup_member(input.accession, input.description)
+                    .or_else(|| {
+                        t.lookup_by_token(strip_afdb_accession_decorations(input.accession))
+                    })
+            })
+    });
+    if ref_record.is_some_and(|r| r.is_fragment) {
+        return SequenceTermini::NONE;
+    }
+
+    let is_f2_plus = is_afdb_multi_window_tile(input.accession);
+    let start_0based = input.span.start().get();
+    let intact_n = start_0based == 0 && !is_f2_plus;
+
+    let internal_missing: u32 = input
+        .gap_runs
+        .iter()
+        .map(|g| u32::from(g.missing_residues))
+        .sum();
+    let polymer_span_len = u32::from(input.span.len_u16()).saturating_add(internal_missing);
+    let canonical_end_1based = u32::from(start_0based).saturating_add(polymer_span_len);
+
+    let intact_c = if let Some(r) = ref_record {
+        !r.is_fragment && r.seq_len_aa > 0 && canonical_end_1based == r.seq_len_aa
+    } else if input.full_chain_len > 0 {
+        canonical_end_1based == input.full_chain_len && !is_f2_plus
+    } else {
+        matches!(
+            input.source,
+            StructureSource::AfdbSwissProt | StructureSource::AfdbProteome
+        ) && start_0based == 0
+            && !is_f2_plus
+    };
+
+    SequenceTermini::from_flags(intact_n, intact_c)
 }
 
 fn extract_gn_field_token(body: &str, key: &str) -> Option<GeneSymbol> {
@@ -792,8 +1005,170 @@ PE   1: Evidence at protein level;
             notch1.gene_symbol.as_ref().map(GeneSymbol::as_str),
             Some("NOTCH1")
         );
+        assert_eq!(notch1.seq_len_aa, 2555);
+        assert!(!notch1.is_fragment);
         assert!(notch1.locations.contains(SubcellularLocation::CellMembrane));
         assert!(notch1.locations.contains(SubcellularLocation::Nucleus));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sequence_termini_resolution_rules() -> anyhow::Result<()> {
+        let sprot_dat = "\
+ID   EGFR_HUMAN              Reviewed;        1210 AA.
+AC   P00533;
+DE   RecName: Full=Epidermal growth factor receptor;
+OX   NCBI_TaxID=9606;
+PE   1: Evidence at protein level;
+//
+ID   FRAG_ECOLI              Reviewed;         180 AA.
+AC   P99999;
+DE   RecName: Full=Truncated test protein;
+DE   Flags: Precursor; Fragment;
+OX   NCBI_TaxID=83333;
+PE   4: Predicted;
+//
+";
+        let mut table = UniProtReferenceTable::new();
+        table.parse_sprot_dat_reader(sprot_dat.as_bytes())?;
+
+        assert_eq!(
+            resolve_sequence_termini(
+                VaultEntityKind::DomainSlice,
+                "P00533_HUMAN/1-620",
+                "Receptor domain",
+                Some(&table),
+            ),
+            SequenceTermini::INTACT_N
+        );
+        assert_eq!(
+            resolve_sequence_termini(
+                VaultEntityKind::DomainSlice,
+                "P00533_HUMAN/672-1210",
+                "Kinase + C-tail",
+                Some(&table),
+            ),
+            SequenceTermini::INTACT_C
+        );
+        assert_eq!(
+            resolve_sequence_termini(
+                VaultEntityKind::DomainSlice,
+                "P00533_HUMAN/1-1210",
+                "Full span",
+                Some(&table),
+            ),
+            SequenceTermini::BOTH_INTACT
+        );
+        assert_eq!(
+            resolve_sequence_termini(
+                VaultEntityKind::DomainSlice,
+                "P99999_ECOLI/1-180",
+                "Truncated test protein",
+                Some(&table),
+            ),
+            SequenceTermini::NONE
+        );
+        assert_eq!(
+            resolve_sequence_termini(
+                VaultEntityKind::FullLengthProtein,
+                "sp|P00533|EGFR_HUMAN",
+                "Epidermal growth factor receptor",
+                Some(&table),
+            ),
+            SequenceTermini::BOTH_INTACT
+        );
+        assert_eq!(
+            resolve_sequence_termini(
+                VaultEntityKind::FullLengthProtein,
+                "tr|A0A000|A0A000_HUMAN",
+                "Putative kinase (Fragment) OS=Homo sapiens",
+                Some(&table),
+            ),
+            SequenceTermini::NONE
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_p3d_chain_termini_resolution_rules() -> anyhow::Result<()> {
+        let sprot_dat = "\
+ID   EGFR_HUMAN              Reviewed;        1210 AA.
+AC   P00533;
+DE   RecName: Full=Epidermal growth factor receptor;
+OX   NCBI_TaxID=9606;
+PE   1: Evidence at protein level;
+//
+";
+        let mut table = UniProtReferenceTable::new();
+        table.parse_sprot_dat_reader(sprot_dat.as_bytes())?;
+
+        let pdb_sub = CanonicalSpan0::from_raw(671, 327).expect("valid span");
+        assert_eq!(
+            resolve_p3d_chain_termini(
+                P3dChainTerminiInput {
+                    span: pdb_sub,
+                    gap_runs: &[],
+                    full_chain_len: 327,
+                    source: StructureSource::WwPdb,
+                    accession: "1M17_A",
+                    secondary_accession: Some("P00533"),
+                    description: "EGFR kinase domain",
+                },
+                Some(&table),
+            ),
+            SequenceTermini::NONE
+        );
+
+        let af_f1 = CanonicalSpan0::from_raw(0, 1210).expect("valid span");
+        assert_eq!(
+            resolve_p3d_chain_termini(
+                P3dChainTerminiInput {
+                    span: af_f1,
+                    gap_runs: &[],
+                    full_chain_len: 1210,
+                    source: StructureSource::AfdbSwissProt,
+                    accession: "P00533",
+                    secondary_accession: Some("EGFR_HUMAN"),
+                    description: "EGFR",
+                },
+                Some(&table),
+            ),
+            SequenceTermini::BOTH_INTACT
+        );
+
+        let af_f2 = CanonicalSpan0::from_raw(200, 1400).expect("valid span");
+        assert_eq!(
+            resolve_p3d_chain_termini(
+                P3dChainTerminiInput {
+                    span: af_f2,
+                    gap_runs: &[],
+                    full_chain_len: 0,
+                    source: StructureSource::AfdbSwissProt,
+                    accession: "Q8WZ42-F2",
+                    secondary_accession: None,
+                    description: "Titin window 2",
+                },
+                None,
+            ),
+            SequenceTermini::NONE
+        );
+
+        let unref_pdb = CanonicalSpan0::from_raw(0, 150).expect("valid span");
+        assert_eq!(
+            resolve_p3d_chain_termini(
+                P3dChainTerminiInput {
+                    span: unref_pdb,
+                    gap_runs: &[],
+                    full_chain_len: 0,
+                    source: StructureSource::WwPdb,
+                    accession: "9XYZ_A",
+                    secondary_accession: None,
+                    description: "Synthetic crystal structure",
+                },
+                None,
+            ),
+            SequenceTermini::INTACT_N
+        );
         Ok(())
     }
 }

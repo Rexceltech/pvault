@@ -1,6 +1,6 @@
 # Ingestion & Dataset Setup Guide
 
-`pvault` supports streaming ingestion from standard MSA, clustering, taxonomy, and 3D macromolecular structure formats into zero-copy `.pvault` (`PVAULT30`), `.p3d` (v2), and `tax.pvtax` containers.
+`pvault` supports streaming ingestion from standard MSA, clustering, taxonomy, and 3D macromolecular structure formats into zero-copy `.pvault` (`PVAULT31`), `.p3d` (v3), and `tax.pvtax` containers. Full-length sequence presets (`sprot`, `uniref30`, `envdb`, `fasta-tsv`) tag `entity_kind = full_length_protein` and preserve unaligned N/C member overhangs (`[n_prefix | aligned_core | c_suffix]`) in `PVPACK11` while recording per-sequence biological terminus intactness (`has_intact_n_term`, `has_intact_c_term`) in `Section 6`; domain-family presets (`pfam-a` Stockholm) tag `entity_kind = domain_slice` and resolve boundary terminus intactness against `uniprot_sprot.dat[.gz]` (`ID ... NNN AA.` & `Flags: Fragment;`).
 
 ---
 

@@ -14,11 +14,15 @@ mod visitors;
 pub use visitors::{
     CENTROID_GAP_BYTE, MemberMotifDecodeOutcome, accumulate_record_column_counts,
     accumulate_record_column_counts_with_lut, decode_delta_record, decode_delta_record_with_lut,
-    decode_record_to_a3m_into, decode_record_to_a3m_sliced_into,
-    decode_record_to_a3m_sliced_with_lut_into, decode_record_to_a3m_with_lut_into,
-    decode_record_to_aa_composition, decode_record_to_aa_composition_with_lut,
+    decode_frame_to_a3m_sliced_with_lut_into, decode_frame_to_a3m_with_lut_into,
+    decode_frame_to_transitive_query_a3m_sliced_with_lut_into,
+    decode_frame_to_transitive_query_a3m_with_lut_into, decode_record_to_a3m_into,
+    decode_record_to_a3m_sliced_into, decode_record_to_a3m_sliced_with_lut_into,
+    decode_record_to_a3m_with_lut_into, decode_record_to_aa_composition,
+    decode_record_to_aa_composition_with_lut,
     decode_record_to_centroid_columns_prefix_with_lut_into,
-    decode_record_to_centroid_columns_with_lut_into, decode_record_to_sequence_into,
+    decode_record_to_centroid_columns_with_lut_into,
+    decode_record_to_sequence_and_span_with_lut_into, decode_record_to_sequence_into,
     decode_record_to_sequence_or_preserve_span_with_lut_into,
     decode_record_to_sequence_with_lut_into,
     decode_record_to_transitive_query_a3m_sliced_with_lut_into,
@@ -31,8 +35,280 @@ use crate::tables::{
 };
 use core::ops::ControlFlow;
 use pvault_core::delta::{CompactDeltaOp, CompactDeltaOpKind, DeltaOpArena};
-use pvault_core::types::{DeltaOp, EntropyBin, RawSeqEntry, Residue, SequenceDelta, SubRank};
+use pvault_core::packed::{pack_residues_5bit_into, packed_5bit_byte_len};
+use pvault_core::types::{
+    AlignedCoreSpan, DeltaOp, EntropyBin, RawSeqEntry, Residue, SequenceDelta, SubRank,
+};
 use std::borrow::Cow;
+
+/// Validated core rANS sequence delta payload (`>= 4` bytes) unwrapped from a `PVPACK11`
+/// [`MemberFrameView`].
+///
+/// The private inner slice guarantees at compile time that every [`drive_rans_delta_visitor`]
+/// entrypoint has unwrapped the `1..=5` byte overhang frame header first.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CoreDeltaBytes<'a>(&'a [u8]);
+
+impl<'a> CoreDeltaBytes<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn start_pos(&self) -> u16 {
+        u16::from_le_bytes([self.0[0], self.0[1]])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn op_count(&self) -> u16 {
+        u16::from_le_bytes([self.0[2], self.0[3]])
+    }
+}
+
+/// Pre-packed 5-bit N- and C-terminal unaligned overhangs for zero-copy `PVPACK11` frame emission.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackedOverhangSlices<'a> {
+    pub n_prefix_len: u16,
+    pub n_prefix_5bit: &'a [u8],
+    pub c_suffix_len: u16,
+    pub c_suffix_5bit: &'a [u8],
+}
+
+impl PackedOverhangSlices<'_> {
+    pub const EMPTY: Self = Self {
+        n_prefix_len: 0,
+        n_prefix_5bit: &[],
+        c_suffix_len: 0,
+        c_suffix_5bit: &[],
+    };
+}
+
+/// Zero-copy parsed view over a `PVPACK11` member frame:
+/// `[tag: u8][n_prefix_len LE (0|1|2 B)][c_suffix_len LE (0|1|2 B)][n_prefix_5bit][c_suffix_5bit][core_delta]`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct MemberFrameView<'a> {
+    pub n_prefix_len: u16,
+    pub c_suffix_len: u16,
+    pub aligned_span: AlignedCoreSpan,
+    pub n_prefix_5bit: &'a [u8],
+    pub c_suffix_5bit: &'a [u8],
+    pub core_delta: CoreDeltaBytes<'a>,
+}
+
+impl<'a> MemberFrameView<'a> {
+    #[inline]
+    fn read_overhang_len(bytes: &[u8], cursor: &mut usize, width_code: u8) -> anyhow::Result<u16> {
+        match width_code {
+            0 => Ok(0),
+            1 => {
+                let b = *bytes
+                    .get(*cursor)
+                    .ok_or_else(|| anyhow::anyhow!("Truncated 1-byte overhang length in frame"))?;
+                *cursor += 1;
+                Ok(u16::from(b))
+            }
+            2 => {
+                let slice = bytes
+                    .get(*cursor..*cursor + 2)
+                    .ok_or_else(|| anyhow::anyhow!("Truncated 2-byte overhang length in frame"))?;
+                *cursor += 2;
+                Ok(u16::from_le_bytes([slice[0], slice[1]]))
+            }
+            _ => anyhow::bail!("Invalid overhang width code {width_code} in PVPACK11 frame tag"),
+        }
+    }
+
+    /// Parses the `PVPACK11` frame header and slices `(n_prefix_5bit, c_suffix_5bit, core_delta)`
+    /// without requiring an `expected_seq_len` bound (used by core-only projections).
+    #[inline]
+    pub fn parse_unbounded(bytes: &'a [u8]) -> anyhow::Result<Self> {
+        let &tag = bytes
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("Empty PVPACK11 member frame"))?;
+        if (tag & 0xF0) != 0 {
+            anyhow::bail!("Non-zero reserved bits in PVPACK11 frame tag 0x{tag:02X}");
+        }
+        let mut cursor = 1usize;
+        let n_prefix_len = Self::read_overhang_len(bytes, &mut cursor, tag & 0x03)?;
+        let c_suffix_len = Self::read_overhang_len(bytes, &mut cursor, (tag >> 2) & 0x03)?;
+        let n_bytes = packed_5bit_byte_len(usize::from(n_prefix_len));
+        let c_bytes = packed_5bit_byte_len(usize::from(c_suffix_len));
+
+        let n_end = cursor
+            .checked_add(n_bytes)
+            .ok_or_else(|| anyhow::anyhow!("n_prefix_5bit offset overflow"))?;
+        let c_end = n_end
+            .checked_add(c_bytes)
+            .ok_or_else(|| anyhow::anyhow!("c_suffix_5bit offset overflow"))?;
+        let n_prefix_5bit = bytes
+            .get(cursor..n_end)
+            .ok_or_else(|| anyhow::anyhow!("Truncated n_prefix_5bit payload in PVPACK11 frame"))?;
+        let c_suffix_5bit = bytes
+            .get(n_end..c_end)
+            .ok_or_else(|| anyhow::anyhow!("Truncated c_suffix_5bit payload in PVPACK11 frame"))?;
+        let core_slice = bytes
+            .get(c_end..)
+            .ok_or_else(|| anyhow::anyhow!("Missing core delta payload in PVPACK11 frame"))?;
+        if core_slice.len() < 4 {
+            anyhow::bail!(
+                "Core delta payload too short (< 4 bytes, got {})",
+                core_slice.len()
+            );
+        }
+        Ok(Self {
+            n_prefix_len,
+            c_suffix_len,
+            aligned_span: AlignedCoreSpan {
+                start_1based: n_prefix_len.saturating_add(1),
+                end_1based: 0,
+            },
+            n_prefix_5bit,
+            c_suffix_5bit,
+            core_delta: CoreDeltaBytes(core_slice),
+        })
+    }
+
+    /// Parses a `PVPACK11` member frame against its expected full-length residue count
+    /// `expected_seq_len`, validating `n_prefix_len + c_suffix_len <= expected_seq_len` and
+    /// computing `aligned_span` in $O(1)$.
+    #[inline]
+    pub fn parse(bytes: &'a [u8], expected_seq_len: u16) -> anyhow::Result<Self> {
+        let mut frame = Self::parse_unbounded(bytes)?;
+        let overhang_sum = u32::from(frame.n_prefix_len) + u32::from(frame.c_suffix_len);
+        if overhang_sum > u32::from(expected_seq_len) {
+            anyhow::bail!(
+                "Overhang lengths ({} + {} = {}) exceed expected_seq_len {}",
+                frame.n_prefix_len,
+                frame.c_suffix_len,
+                overhang_sum,
+                expected_seq_len
+            );
+        }
+        let core_len = expected_seq_len - frame.n_prefix_len - frame.c_suffix_len;
+        frame.aligned_span = if core_len == 0 {
+            AlignedCoreSpan {
+                start_1based: 0,
+                end_1based: 0,
+            }
+        } else {
+            AlignedCoreSpan {
+                start_1based: frame.n_prefix_len + 1,
+                end_1based: expected_seq_len - frame.c_suffix_len,
+            }
+        };
+        Ok(frame)
+    }
+}
+
+#[inline]
+const fn overhang_width_code(len: u16) -> u8 {
+    if len == 0 {
+        0
+    } else if len <= 0x00FF {
+        1
+    } else {
+        2
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "len <= 0x00FF branch fits losslessly in u8"
+)]
+fn write_overhang_header(n_prefix_len: u16, c_suffix_len: u16, out: &mut Vec<u8>) {
+    let n_code = overhang_width_code(n_prefix_len);
+    let c_code = overhang_width_code(c_suffix_len);
+    out.push(n_code | (c_code << 2));
+    match n_code {
+        1 => out.push(n_prefix_len as u8),
+        2 => out.extend_from_slice(&n_prefix_len.to_le_bytes()),
+        _ => {}
+    }
+    match c_code {
+        1 => out.push(c_suffix_len as u8),
+        2 => out.extend_from_slice(&c_suffix_len.to_le_bytes()),
+        _ => {}
+    }
+}
+
+/// Writes the `1..=5 B` `PVPACK11` overhang header and pre-packed 5-bit overhang slices into `out`.
+#[inline]
+pub fn try_write_packed_member_frame_prefix(
+    overhangs: PackedOverhangSlices<'_>,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let expected_n = packed_5bit_byte_len(usize::from(overhangs.n_prefix_len));
+    let expected_c = packed_5bit_byte_len(usize::from(overhangs.c_suffix_len));
+    if overhangs.n_prefix_5bit.len() != expected_n {
+        anyhow::bail!(
+            "n_prefix_5bit byte length {} != expected {} for {} residues",
+            overhangs.n_prefix_5bit.len(),
+            expected_n,
+            overhangs.n_prefix_len
+        );
+    }
+    if overhangs.c_suffix_5bit.len() != expected_c {
+        anyhow::bail!(
+            "c_suffix_5bit byte length {} != expected {} for {} residues",
+            overhangs.c_suffix_5bit.len(),
+            expected_c,
+            overhangs.c_suffix_len
+        );
+    }
+    write_overhang_header(overhangs.n_prefix_len, overhangs.c_suffix_len, out);
+    if !overhangs.n_prefix_5bit.is_empty() {
+        out.extend_from_slice(overhangs.n_prefix_5bit);
+    }
+    if !overhangs.c_suffix_5bit.is_empty() {
+        out.extend_from_slice(overhangs.c_suffix_5bit);
+    }
+    Ok(())
+}
+
+/// Writes the `1..=5 B` `PVPACK11` overhang header and packs `n_prefix` and `c_suffix` directly
+/// into `out` without intermediate heap allocations.
+#[inline]
+pub fn try_write_unpacked_member_frame_prefix(
+    n_prefix: &[Residue],
+    c_suffix: &[Residue],
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let n_len = u16::try_from(n_prefix.len())
+        .map_err(|_| anyhow::anyhow!("n_prefix length {} exceeds u16::MAX", n_prefix.len()))?;
+    let c_len = u16::try_from(c_suffix.len())
+        .map_err(|_| anyhow::anyhow!("c_suffix length {} exceeds u16::MAX", c_suffix.len()))?;
+    write_overhang_header(n_len, c_len, out);
+    let n_bytes = packed_5bit_byte_len(n_prefix.len());
+    if n_bytes > 0 {
+        let base = out.len();
+        out.resize(base + n_bytes, 0);
+        pack_residues_5bit_into(n_prefix, &mut out[base..base + n_bytes]);
+    }
+    let c_bytes = packed_5bit_byte_len(c_suffix.len());
+    if c_bytes > 0 {
+        let base = out.len();
+        out.resize(base + c_bytes, 0);
+        pack_residues_5bit_into(c_suffix, &mut out[base..base + c_bytes]);
+    }
+    Ok(())
+}
 
 /// Resolves the 12-bit rANS decode slot lookup tables for `tables`, borrowing the process-wide
 /// static singleton when `tables` matches [`FrozenStaticCdfTables::default_biological_ref`].
@@ -176,7 +452,7 @@ pub trait DeltaOpVisitor {
     }
 }
 
-/// Drives any [`DeltaOpVisitor`] over a headerless rANS delta record in a single monomorphized forward pass (`0 -> L-1`).
+/// Drives any [`DeltaOpVisitor`] over an unwrapped [`CoreDeltaBytes`] payload in a single monomorphized forward pass (`0 -> L-1`).
 #[expect(
     clippy::inline_always,
     reason = "monomorphize hot rANS visitor state machine into each specialized decoder"
@@ -184,9 +460,10 @@ pub trait DeltaOpVisitor {
 #[inline(always)]
 pub fn drive_rans_delta_visitor<V: DeltaOpVisitor>(
     ctx: &DeltaDecodeContext<'_>,
-    record: &[u8],
+    core_delta: CoreDeltaBytes<'_>,
     visitor: &mut V,
 ) -> anyhow::Result<()> {
+    let record = core_delta.as_bytes();
     if record.len() < 4 {
         anyhow::bail!("Delta record too short (< 4 bytes)");
     }
@@ -614,9 +891,7 @@ fn encode_populated_metas_into(
     }
 }
 
-/// Fallible encoder for a slice of `DeltaOp`s starting at `start_pos`, returning `Err` if the
-/// chunk-expanded operation count exceeds `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
-pub fn try_encode_delta_ops_with_scratch(
+fn try_encode_core_delta_ops_with_scratch(
     ctx: &DeltaEncodeContext<'_>,
     start_pos: u16,
     ops: &[DeltaOp],
@@ -644,9 +919,7 @@ pub fn try_encode_delta_ops_with_scratch(
     Ok(())
 }
 
-/// Encodes a slice of `DeltaOp`s starting at `start_pos` into `out` using reusable `scratch` buffers
-/// (`0` heap allocations once `scratch` is warmed up).
-pub fn encode_delta_ops_with_scratch(
+fn encode_core_delta_ops_with_scratch(
     ctx: &DeltaEncodeContext<'_>,
     start_pos: u16,
     ops: &[DeltaOp],
@@ -679,10 +952,95 @@ pub fn encode_delta_ops_with_scratch(
     encode_populated_metas_into(ctx, ops, scratch, out);
 }
 
-/// Fallible counterpart to [`encode_compact_delta_ops_with_scratch`], returning `Err` if
-/// `ops.len() > 65,535` (`INV-DELTA-RUN-CHUNK-65535`).
-pub fn try_encode_compact_delta_ops_with_scratch(
+/// Fallible encoder for a 0-overhang `PVPACK11` member frame starting at `start_pos`, returning
+/// `Err` if the chunk-expanded operation count exceeds `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
+pub fn try_encode_delta_ops_with_scratch(
     ctx: &DeltaEncodeContext<'_>,
+    start_pos: u16,
+    ops: &[DeltaOp],
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let base_len = out.len();
+    out.push(0x00);
+    if let Err(err) = try_encode_core_delta_ops_with_scratch(ctx, start_pos, ops, scratch, out) {
+        out.truncate(base_len);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Encodes a 0-overhang `PVPACK11` member frame starting at `start_pos` into `out` using reusable
+/// `scratch` buffers (`0` heap allocations once `scratch` is warmed up).
+pub fn encode_delta_ops_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    start_pos: u16,
+    ops: &[DeltaOp],
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) {
+    out.push(0x00);
+    encode_core_delta_ops_with_scratch(ctx, start_pos, ops, scratch, out);
+}
+
+/// Fallible encoder for a full `PVPACK11` member frame with unpacked N- and C-terminal overhangs.
+pub fn try_encode_member_frame_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    n_prefix: &[Residue],
+    c_suffix: &[Residue],
+    delta: &SequenceDelta,
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    let base_len = out.len();
+    if let Err(err) =
+        try_write_unpacked_member_frame_prefix(n_prefix, c_suffix, out).and_then(|()| {
+            try_encode_core_delta_ops_with_scratch(ctx, delta.start_pos, &delta.ops, scratch, out)
+        })
+    {
+        out.truncate(base_len);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Convenience allocator-backed encoder for a full `PVPACK11` member frame with unpacked overhangs.
+pub fn encode_member_frame(
+    tables: &FrozenStaticCdfTables,
+    centroid: &[Residue],
+    col_entropy_bins: &[EntropyBin],
+    pct_id_to_centroid: u8,
+    n_prefix: &[Residue],
+    c_suffix: &[Residue],
+    delta: &SequenceDelta,
+) -> anyhow::Result<Vec<u8>> {
+    let mut scratch = DeltaEncodeScratch::with_capacity(delta.ops.len());
+    let mut out = Vec::with_capacity(
+        16 + packed_5bit_byte_len(n_prefix.len())
+            + packed_5bit_byte_len(c_suffix.len())
+            + delta.ops.len() * 2,
+    );
+    try_encode_member_frame_with_scratch(
+        &DeltaEncodeContext {
+            tables,
+            centroid,
+            col_entropy_bins,
+            pct_id_to_centroid,
+        },
+        n_prefix,
+        c_suffix,
+        delta,
+        &mut scratch,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Fallible encoder for a full `PVPACK11` member frame from pre-packed 5-bit overhangs and
+/// `CompactDeltaOp` slices (`INV-INGEST-W2-COMPACT-DELTA-1`).
+pub fn try_encode_packed_compact_member_frame_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    overhangs: PackedOverhangSlices<'_>,
     start_pos: u16,
     ops: &[CompactDeltaOp],
     arena: &DeltaOpArena,
@@ -695,13 +1053,47 @@ pub fn try_encode_compact_delta_ops_with_scratch(
             ops.len()
         );
     }
-    encode_compact_delta_ops_with_scratch(ctx, start_pos, ops, arena, scratch, out);
+    try_write_packed_member_frame_prefix(overhangs, out)?;
+    encode_core_compact_delta_ops_with_scratch(ctx, start_pos, ops, arena, scratch, out);
     Ok(())
 }
 
-/// Encodes a slice of `CompactDeltaOp`s backed by `arena` into `out` using reusable `scratch` buffers
-/// with zero `OpMeta` pre-pass and zero 4-way enum jump tables (`INV-INGEST-W2-COMPACT-DELTA-1`).
+/// Fallible counterpart to [`encode_compact_delta_ops_with_scratch`], returning `Err` if
+/// `ops.len() > 65,535` (`INV-DELTA-RUN-CHUNK-65535`).
+pub fn try_encode_compact_delta_ops_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    start_pos: u16,
+    ops: &[CompactDeltaOp],
+    arena: &DeltaOpArena,
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    try_encode_packed_compact_member_frame_with_scratch(
+        ctx,
+        PackedOverhangSlices::EMPTY,
+        start_pos,
+        ops,
+        arena,
+        scratch,
+        out,
+    )
+}
+
+/// Encodes a 0-overhang `PVPACK11` member frame of `CompactDeltaOp`s backed by `arena` into `out`
+/// using reusable `scratch` buffers with zero `OpMeta` pre-pass (`INV-INGEST-W2-COMPACT-DELTA-1`).
 pub fn encode_compact_delta_ops_with_scratch(
+    ctx: &DeltaEncodeContext<'_>,
+    start_pos: u16,
+    ops: &[CompactDeltaOp],
+    arena: &DeltaOpArena,
+    scratch: &mut DeltaEncodeScratch,
+    out: &mut Vec<u8>,
+) {
+    out.push(0x00);
+    encode_core_compact_delta_ops_with_scratch(ctx, start_pos, ops, arena, scratch, out);
+}
+
+fn encode_core_compact_delta_ops_with_scratch(
     ctx: &DeltaEncodeContext<'_>,
     start_pos: u16,
     ops: &[CompactDeltaOp],

@@ -22,22 +22,22 @@ use super::{
 use crate::stockholm::{IngestCluster, IngestMember};
 use core::num::NonZeroU16;
 use pvault_codec::delta_codec::{
-    DeltaEncodeContext, DeltaEncodeScratch, try_encode_compact_delta_ops_with_scratch,
+    DeltaEncodeContext, DeltaEncodeScratch, PackedOverhangSlices,
+    try_encode_packed_compact_member_frame_with_scratch,
 };
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::delta::{DeltaOpArena, decode_cigar_to_compact_delta_into, decode_cigar_to_delta};
 use pvault_core::packed::{
     compute_column_entropy_bins_into, compute_column_entropy_bins_u16_into, pack_entropy_2bit,
-    pack_residues_5bit,
+    pack_residues_5bit, pack_residues_5bit_into, packed_5bit_byte_len,
 };
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
     BiologicalContentAccumulator, ClusterBiophysZone, ClusterDeltaOffset, EntropyBin,
-    ProteinExistence, RawSeqBiophys, RawSeqEntry, Residue, SeqHash64, TaxId,
+    IndexedBioEntry, LARGE_MEMBER_DELTA_ESCAPE_SENTINEL, ProteinExistence, RawSeqBiophys,
+    RawSeqEntry, Residue, SeqHash64, SequenceTermini, TaxId, VaultEntityKind,
 };
 use pvault_storage::metadata::PreDecomposedMemberMeta;
-use pvault_storage::metadata::accession::{AccessionRange, strip_canonical_accession_range_bytes};
-use pvault_storage::metadata::page_builder::PreDecomposedDescMeta;
 use pvault_storage::writer::{
     EncodedCluster, EncodedMemberMetaRecord, clamp_str_to_u16_char_boundary, hash_family_accession,
 };
@@ -401,21 +401,11 @@ struct QuartetColumnCountScratch {
     u32_counts: Vec<[u32; Residue::COUNT]>,
 }
 
-/// Reusable per-worker scratch buffers for header resolution and `/{s1}-{e1}` subsequence range composition.
+/// Reusable per-worker scratch buffers for header resolution.
+#[derive(Default)]
 struct HeaderResolveScratch {
     header_bytes: Vec<u8>,
     fallback_acc: String,
-    ranged_acc: String,
-}
-
-impl Default for HeaderResolveScratch {
-    fn default() -> Self {
-        Self {
-            header_bytes: Vec::new(),
-            fallback_acc: String::new(),
-            ranged_acc: String::with_capacity(64),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -426,157 +416,26 @@ struct QuartetWorkerScratch {
     col_counts: QuartetColumnCountScratch,
 }
 
-/// Outcome of mapping a 0-based inclusive `MMseqs2` member window `(t_start, t_end)` onto
-/// `1-based` inclusive [`AccessionRange`] provenance (`RM-123` `[HIGH-9]`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum SubsliceRangeComposition {
-    /// Full-length homolog (`t_start == 0 && t_end + 1 == full_seq_len`); accession is unchanged.
-    FullLengthUnchanged,
-    /// Strict proper subsequence (`t_start > 0 || t_end + 1 < full_seq_len`) mapped to 1-based `range`.
-    ComposedProperSlice {
-        leading_ws_and_base_len: usize,
-        range: AccessionRange,
-    },
-    /// Contradictory pre-ranged header where `orig_s + t_end` overflows `u16::MAX`, or empty stem.
-    OverflowSkip,
+#[inline]
+fn resolve_quartet_termini(accession: &str, description: &str) -> SequenceTermini {
+    pvault_storage::metadata::resolve_sequence_termini(
+        VaultEntityKind::FullLengthProtein,
+        accession,
+        description,
+        pvault_storage::metadata::global_uniprot_reference().as_deref(),
+    )
 }
 
 #[inline]
-fn classify_subslice_range(
-    accession: &str,
-    t_start: u16,
-    t_end: u16,
-    full_seq_len: usize,
-) -> SubsliceRangeComposition {
-    if t_start == 0 && usize::from(t_end) + 1 == full_seq_len {
-        return SubsliceRangeComposition::FullLengthUnchanged;
+fn select_full_chain_biophys(
+    full_seq: &[Residue],
+    termini: SequenceTermini,
+    spool_both_intact_biophys: Option<RawSeqBiophys>,
+) -> RawSeqBiophys {
+    match spool_both_intact_biophys {
+        Some(pre) if termini.has_intact_n_term() => pre,
+        _ => RawSeqBiophys::from_residues_with_termini(full_seq, termini),
     }
-    let leading_ws_len = accession.len() - accession.trim_start().len();
-    let trimmed = accession.trim();
-    let (base_bytes, existing_range) = strip_canonical_accession_range_bytes(trimmed.as_bytes());
-    if base_bytes.is_empty() {
-        return SubsliceRangeComposition::OverflowSkip;
-    }
-    let (new_s1, new_e1) = if let Some(orig) = existing_range {
-        let (Some(s1), Some(e1)) = (
-            orig.start.checked_add(t_start),
-            orig.start.checked_add(t_end),
-        ) else {
-            return SubsliceRangeComposition::OverflowSkip;
-        };
-        (s1, e1)
-    } else {
-        // Caller verified `usize::from(t_end) < full_seq_len <= MAX_QUARTET_SEQ_LEN (65_535)`,
-        // so `t_start <= t_end <= 65_534` and `t_start + 1 ..= t_end + 1` fits strictly in `1..=65_535`.
-        (t_start + 1, t_end + 1)
-    };
-    SubsliceRangeComposition::ComposedProperSlice {
-        leading_ws_and_base_len: leading_ws_len + base_bytes.len(),
-        range: AccessionRange {
-            start: new_s1,
-            span: new_e1 - new_s1,
-        },
-    }
-}
-
-#[inline]
-fn write_u16_decimal_ascii(val: u16, out: &mut [u8]) -> usize {
-    if val == 0 {
-        out[0] = b'0';
-        return 1;
-    }
-    let mut digits = [0u8; 5];
-    let mut idx = digits.len();
-    let mut n = val;
-    while n > 0 {
-        idx -= 1;
-        digits[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    let len = digits.len() - idx;
-    out[..len].copy_from_slice(&digits[idx..]);
-    len
-}
-
-#[inline]
-fn format_accession_range_suffix(range: AccessionRange, buf: &mut [u8; 16]) -> &str {
-    buf[0] = b'/';
-    let mut pos = 1 + write_u16_decimal_ascii(range.start, &mut buf[1..]);
-    buf[pos] = b'-';
-    pos += 1;
-    pos += write_u16_decimal_ascii(range.end(), &mut buf[pos..]);
-    core::str::from_utf8(&buf[..pos]).unwrap_or("")
-}
-
-#[inline]
-fn clamp_str_to_max_char_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-#[inline]
-fn apply_subslice_range_to_header_view<'hr>(
-    view: &mut BorrowedHeaderView<'hr>,
-    t_start: u16,
-    t_end: u16,
-    full_seq_len: usize,
-    ranged_acc: &'hr mut String,
-) -> bool {
-    let (leading_ws_and_base_len, new_range) =
-        match classify_subslice_range(view.accession, t_start, t_end, full_seq_len) {
-            SubsliceRangeComposition::FullLengthUnchanged => return true,
-            SubsliceRangeComposition::OverflowSkip => return false,
-            SubsliceRangeComposition::ComposedProperSlice {
-                leading_ws_and_base_len,
-                range,
-            } => (leading_ws_and_base_len, range),
-        };
-
-    let mut suffix_buf = [0u8; 16];
-    let suffix = format_accession_range_suffix(new_range, &mut suffix_buf);
-    let prefix_and_base = &view.accession[..leading_ws_and_base_len];
-    let max_base_bytes = usize::from(u16::MAX).saturating_sub(suffix.len());
-    let clamped_base = clamp_str_to_max_char_boundary(prefix_and_base, max_base_bytes);
-    let base_was_clamped = clamped_base.len() < prefix_and_base.len();
-
-    ranged_acc.clear();
-    ranged_acc.reserve(clamped_base.len() + suffix.len());
-    ranged_acc.push_str(clamped_base);
-    ranged_acc.push_str(suffix);
-    let new_acc = ranged_acc.as_str();
-    view.accession = new_acc;
-
-    if let Some(mut pre) = view.pre_meta {
-        if base_was_clamped {
-            let (recomputed, resolved_tax) = PreDecomposedMemberMeta::from_member_with_resolved_tax(
-                new_acc,
-                view.description,
-                view.tax_id,
-            );
-            view.tax_id = resolved_tax;
-            view.pre_meta = Some(recomputed);
-        } else {
-            pre.range = Some(new_range);
-            if let PreDecomposedDescMeta::Parsed {
-                tax_span,
-                rep_match: Some(_),
-            } = pre.desc
-            {
-                pre.desc = PreDecomposedDescMeta::Parsed {
-                    tax_span,
-                    rep_match: None,
-                };
-            }
-            view.pre_meta = Some(pre);
-        }
-    }
-    true
 }
 
 pub(crate) enum BatchRecordSource<'a> {
@@ -600,14 +459,18 @@ pub(crate) enum BatchRecordSource<'a> {
 struct ResolvedCentroidRecord<'s, 'hr> {
     seq: &'s [Residue],
     view: BorrowedHeaderView<'hr>,
-    precomputed_biophys: Option<RawSeqBiophys>,
+    termini: SequenceTermini,
+    biophys: RawSeqBiophys,
 }
 
-struct ResolvedMemberSliceRecord<'s, 'hr, 'c> {
-    seq_slice: &'s [Residue],
+struct ResolvedMemberRecord<'s, 'hr, 'c> {
+    full_seq: &'s [Residue],
+    t_start: u16,
+    t_end: u16,
     cigar_bytes: &'c [u8],
     view: BorrowedHeaderView<'hr>,
-    precomputed_biophys: Option<RawSeqBiophys>,
+    termini: SequenceTermini,
+    biophys: RawSeqBiophys,
 }
 
 impl BatchRecordSource<'_> {
@@ -851,10 +714,14 @@ impl BatchRecordSource<'_> {
                 &mut hdr.header_bytes,
                 &mut hdr.fallback_acc,
             )?;
+            let seq = seq_out.as_slice();
+            let termini = resolve_quartet_termini(view.accession, view.description);
+            let biophys = select_full_chain_biophys(seq, termini, Some(decoded.full_biophys));
             return Ok(Some(ResolvedCentroidRecord {
-                seq: seq_out.as_slice(),
+                seq,
                 view,
-                precomputed_biophys: Some(decoded.full_biophys),
+                termini,
+                biophys,
             }));
         }
         Ok(self
@@ -864,11 +731,55 @@ impl BatchRecordSource<'_> {
                 &mut hdr.header_bytes,
                 &mut hdr.fallback_acc,
             )?
-            .map(|(seq, view)| ResolvedCentroidRecord {
-                seq,
-                view,
-                precomputed_biophys: None,
+            .map(|(seq, view)| {
+                let termini = resolve_quartet_termini(view.accession, view.description);
+                let biophys = RawSeqBiophys::from_residues_with_termini(seq, termini);
+                ResolvedCentroidRecord {
+                    seq,
+                    view,
+                    termini,
+                    biophys,
+                }
             }))
+    }
+
+    #[inline]
+    fn resolve_member_core_borrowed<'src, 'seq, 'c>(
+        &'src self,
+        cid: MemberSeqId,
+        row: &CompactCigarRow,
+        cigar_arena: &'c [u8],
+        seq_out: &'seq mut Vec<Residue>,
+    ) -> anyhow::Result<Option<(&'seq [Residue], &'c [u8])>>
+    where
+        'src: 'seq,
+    {
+        if row.mid == cid {
+            return Ok(None);
+        }
+        let c_off = row.cigar_offset as usize;
+        let c_end = c_off + usize::from(row.cigar_len.get());
+        let cigar_bytes = &cigar_arena[c_off..c_end];
+        let t_s = usize::from(row.t_start);
+        let t_e = usize::from(row.t_end);
+        if let Self::BucketArena { arena, .. } = self {
+            let Some(raw) = arena.get_raw_record(row.mid) else {
+                return Ok(None);
+            };
+            let Some((window_slice, _)) =
+                decode_unified_spool_record_window(raw, t_s, t_e, seq_out)?
+            else {
+                return Ok(None);
+            };
+            return Ok(Some((window_slice, cigar_bytes)));
+        }
+        let Some(m_seq) = self.resolve_seq_borrowed(row.mid, seq_out)? else {
+            return Ok(None);
+        };
+        if t_e >= m_seq.len() || t_s > t_e {
+            return Ok(None);
+        }
+        Ok(Some((&m_seq[t_s..=t_e], cigar_bytes)))
     }
 
     #[inline]
@@ -879,7 +790,7 @@ impl BatchRecordSource<'_> {
         cigar_arena: &'c [u8],
         seq_out: &'seq mut Vec<Residue>,
         hdr: &'hr mut HeaderResolveScratch,
-    ) -> anyhow::Result<Option<ResolvedMemberSliceRecord<'seq, 'hr, 'c>>>
+    ) -> anyhow::Result<Option<ResolvedMemberRecord<'seq, 'hr, 'c>>>
     where
         'src: 'seq + 'hr,
     {
@@ -899,38 +810,38 @@ impl BatchRecordSource<'_> {
             let Some(raw) = arena.get_raw_record(row.mid) else {
                 return Ok(None);
             };
-            let Some((window_slice, decoded)) =
-                decode_unified_spool_record_window(raw, t_s, t_e, seq_out)?
-            else {
+            if raw.len() < 18 {
                 return Ok(None);
-            };
-            let full_seq_len = usize::from(decoded.seq_len);
-            let mut view = Self::resolve_bucket_header_view(
+            }
+            let raw_seq_len = usize::from(u16::from_le_bytes([raw[16], raw[17]]));
+            if t_e >= raw_seq_len || t_s > t_e {
+                return Ok(None);
+            }
+            let decoded = decode_unified_spool_record_full(raw, seq_out)?;
+            let full_seq = seq_out.as_slice();
+            if t_e >= full_seq.len() {
+                return Ok(None);
+            }
+            let view = Self::resolve_bucket_header_view(
                 decoded.orig_mid,
                 decoded.header,
                 orphan_headers,
                 &mut hdr.header_bytes,
                 &mut hdr.fallback_acc,
             )?;
-            if !apply_subslice_range_to_header_view(
-                &mut view,
-                row.t_start,
-                row.t_end,
-                full_seq_len,
-                &mut hdr.ranged_acc,
-            ) {
-                return Ok(None);
-            }
-            let precomputed_biophys =
-                (t_s == 0 && t_e + 1 == full_seq_len).then_some(decoded.full_biophys);
-            return Ok(Some(ResolvedMemberSliceRecord {
-                seq_slice: window_slice,
+            let termini = resolve_quartet_termini(view.accession, view.description);
+            let biophys = select_full_chain_biophys(full_seq, termini, Some(decoded.full_biophys));
+            return Ok(Some(ResolvedMemberRecord {
+                full_seq,
+                t_start: row.t_start,
+                t_end: row.t_end,
                 cigar_bytes,
                 view,
-                precomputed_biophys,
+                termini,
+                biophys,
             }));
         }
-        let Some((m_seq, mut m_view)) = self.resolve_seq_and_header_borrowed(
+        let Some((m_seq, m_view)) = self.resolve_seq_and_header_borrowed(
             row.mid,
             seq_out,
             &mut hdr.header_bytes,
@@ -939,24 +850,19 @@ impl BatchRecordSource<'_> {
         else {
             return Ok(None);
         };
-        let full_seq_len = m_seq.len();
-        if t_e >= full_seq_len || t_s > t_e {
+        if t_e >= m_seq.len() || t_s > t_e {
             return Ok(None);
         }
-        if !apply_subslice_range_to_header_view(
-            &mut m_view,
-            row.t_start,
-            row.t_end,
-            full_seq_len,
-            &mut hdr.ranged_acc,
-        ) {
-            return Ok(None);
-        }
-        Ok(Some(ResolvedMemberSliceRecord {
-            seq_slice: &m_seq[t_s..=t_e],
+        let termini = resolve_quartet_termini(m_view.accession, m_view.description);
+        let biophys = RawSeqBiophys::from_residues_with_termini(m_seq, termini);
+        Ok(Some(ResolvedMemberRecord {
+            full_seq: m_seq,
+            t_start: row.t_start,
+            t_end: row.t_end,
             cigar_bytes,
             view: m_view,
-            precomputed_biophys: None,
+            termini,
+            biophys,
         }))
     }
 
@@ -1324,11 +1230,8 @@ fn build_cluster_from_cigar_slice(
     let c_desc = c_resolved.view.description.to_owned();
     let c_tax = c_resolved.view.tax_id;
     let c_pre_meta = c_resolved.view.pre_meta;
-    let c_pre_biophys = Some(
-        c_resolved
-            .precomputed_biophys
-            .unwrap_or_else(|| RawSeqBiophys::from_residues(c_resolved.seq)),
-    );
+    let c_termini = c_resolved.termini;
+    let c_biophys = c_resolved.biophys;
     let centroid = c_resolved.seq.to_vec();
     let centroid_len = centroid.len();
     let centroid_len_u16 = u16::try_from(centroid_len)?;
@@ -1339,17 +1242,11 @@ fn build_cluster_from_cigar_slice(
         scratch.col_counts.reset(&centroid, width);
     }
     let mut members = Vec::with_capacity(rows.len() + 1);
-    members.push(IngestMember {
-        accession: c_acc,
-        description: c_desc,
-        tax_id: c_tax,
-        seq_len: centroid_len_u16,
-        pct_id_to_centroid: 100,
-        cov_to_centroid: 100,
-        delta_from_centroid: None,
-        pre_meta: c_pre_meta,
-        pre_biophys: c_pre_biophys,
-    });
+    let mut centroid_member =
+        IngestMember::centroid(c_acc, c_desc, c_tax, centroid_len_u16).with_termini(c_termini);
+    centroid_member.pre_meta = c_pre_meta;
+    centroid_member.pre_biophys = Some(c_biophys);
+    members.push(centroid_member);
 
     for row in rows {
         if row.mid == cid {
@@ -1365,29 +1262,34 @@ fn build_cluster_from_cigar_slice(
         else {
             continue;
         };
+        let t_s = usize::from(resolved.t_start);
+        let t_e = usize::from(resolved.t_end);
+        let window_slice = &resolved.full_seq[t_s..=t_e];
         let encoded = scratch.col_counts.decode_cigar_member(
             &centroid,
-            resolved.seq_slice,
+            window_slice,
             row.q_start,
             resolved.cigar_bytes,
             width,
         )?;
-        let m_pre_biophys = Some(
-            resolved
-                .precomputed_biophys
-                .unwrap_or_else(|| RawSeqBiophys::from_residues(resolved.seq_slice)),
-        );
-        members.push(IngestMember {
-            accession: resolved.view.accession.to_owned(),
-            description: resolved.view.description.to_owned(),
-            tax_id: resolved.view.tax_id,
-            seq_len: encoded.seq_len,
-            pct_id_to_centroid: encoded.pct_id,
-            cov_to_centroid: encoded.cov,
-            delta_from_centroid: Some(encoded.delta),
-            pre_meta: resolved.view.pre_meta,
-            pre_biophys: m_pre_biophys,
-        });
+        let full_seq_len = u16::try_from(resolved.full_seq.len())?;
+        let core_end_excl = t_s + usize::from(encoded.seq_len);
+        let n_prefix = resolved.full_seq[..t_s].to_vec();
+        let c_suffix = resolved.full_seq[core_end_excl..].to_vec();
+        let mut member = IngestMember::aligned_member(
+            resolved.view.accession.to_owned(),
+            resolved.view.description.to_owned(),
+            resolved.view.tax_id,
+            full_seq_len,
+            encoded.pct_id,
+            encoded.cov,
+            encoded.delta,
+        )
+        .with_termini(resolved.termini)
+        .with_overhangs(n_prefix, c_suffix);
+        member.pre_meta = resolved.view.pre_meta;
+        member.pre_biophys = Some(resolved.biophys);
+        members.push(member);
     }
 
     let col_entropy_bins = if members.len() <= 1 {
@@ -1451,9 +1353,28 @@ struct StagedMemberDelta {
     ops_start: u32,
     ops_end: u32,
     start_pos: u16,
-    seq_len: u16,
+    full_seq_len: u16,
+    n_prefix_len: u16,
+    c_suffix_len: u16,
+    n_packed_off: usize,
+    c_packed_off: usize,
     pct_id: u8,
     cov: u8,
+}
+
+#[derive(Copy, Clone)]
+struct MemberOverhangSlices<'a> {
+    n_prefix: &'a [Residue],
+    c_suffix: &'a [Residue],
+    full_seq_len: u16,
+}
+
+#[derive(Copy, Clone)]
+struct StagedPackedOverhangs {
+    n_prefix_len: u16,
+    n_packed_off: usize,
+    c_suffix_len: u16,
+    c_packed_off: usize,
 }
 
 #[derive(Default)]
@@ -1462,6 +1383,7 @@ struct ClusterDeltaAccumulator {
     col_counts: Vec<[u32; Residue::COUNT]>,
     col_entropy_bins: Vec<EntropyBin>,
     delta_arena: DeltaOpArena,
+    overhang_packed_arena: Vec<u8>,
     member_deltas: Vec<StagedMemberDelta>,
     rans_scratch: DeltaEncodeScratch,
 }
@@ -1469,7 +1391,19 @@ struct ClusterDeltaAccumulator {
 struct EncodedDeltaStreams {
     cluster_delta_buf: Vec<u8>,
     seq_entries: Vec<RawSeqEntry>,
+    member_exact_delta_lens: Vec<u32>,
     local_delta_offsets: Vec<ClusterDeltaOffset>,
+}
+
+#[inline]
+fn append_packed_overhang(arena: &mut Vec<u8>, residues: &[Residue]) -> usize {
+    let start = arena.len();
+    let byte_len = packed_5bit_byte_len(residues.len());
+    if byte_len > 0 {
+        arena.resize(start + byte_len, 0u8);
+        pack_residues_5bit_into(residues, &mut arena[start..start + byte_len]);
+    }
+    start
 }
 
 impl ClusterDeltaAccumulator {
@@ -1494,17 +1428,19 @@ impl ClusterDeltaAccumulator {
             }
         }
         self.delta_arena.clear();
+        self.overhang_packed_arena.clear();
         self.member_deltas.clear();
     }
 
     #[inline]
     fn clear_deltas(&mut self) {
         self.delta_arena.clear();
+        self.overhang_packed_arena.clear();
         self.member_deltas.clear();
     }
 
     #[inline]
-    fn decode_and_stage_member(
+    fn decode_cigar_stats(
         &mut self,
         c_seq: &[Residue],
         mem_slice: &[Residue],
@@ -1512,7 +1448,7 @@ impl ClusterDeltaAccumulator {
         cigar_bytes: &[u8],
         width: ColumnCountWidth,
     ) -> anyhow::Result<pvault_core::delta::DecodedCompactCigarStats> {
-        let stats = match width {
+        match width {
             ColumnCountWidth::U16 => decode_cigar_to_compact_delta_into(
                 c_seq,
                 mem_slice,
@@ -1520,7 +1456,7 @@ impl ClusterDeltaAccumulator {
                 cigar_bytes,
                 self.col_counts_u16.as_mut_slice(),
                 &mut self.delta_arena,
-            )?,
+            ),
             ColumnCountWidth::U32 => decode_cigar_to_compact_delta_into(
                 c_seq,
                 mem_slice,
@@ -1528,17 +1464,50 @@ impl ClusterDeltaAccumulator {
                 cigar_bytes,
                 self.col_counts.as_mut_slice(),
                 &mut self.delta_arena,
-            )?,
-        };
+            ),
+        }
+    }
+
+    #[inline]
+    fn stage_member_with_overhangs(
+        &mut self,
+        stats: &pvault_core::delta::DecodedCompactCigarStats,
+        overhangs: MemberOverhangSlices<'_>,
+    ) -> anyhow::Result<StagedPackedOverhangs> {
+        let n_prefix_len = u16::try_from(overhangs.n_prefix.len())?;
+        let c_suffix_len = u16::try_from(overhangs.c_suffix.len())?;
+        let n_packed_off =
+            append_packed_overhang(&mut self.overhang_packed_arena, overhangs.n_prefix);
+        let c_packed_off =
+            append_packed_overhang(&mut self.overhang_packed_arena, overhangs.c_suffix);
         self.member_deltas.push(StagedMemberDelta {
             ops_start: stats.ops_start,
             ops_end: stats.ops_end,
             start_pos: stats.start_pos,
-            seq_len: stats.seq_len,
+            full_seq_len: overhangs.full_seq_len,
+            n_prefix_len,
+            c_suffix_len,
+            n_packed_off,
+            c_packed_off,
             pct_id: stats.pct_id,
             cov: stats.cov,
         });
-        Ok(stats)
+        Ok(StagedPackedOverhangs {
+            n_prefix_len,
+            n_packed_off,
+            c_suffix_len,
+            c_packed_off,
+        })
+    }
+
+    #[inline]
+    fn packed_overhang_slices(&self, staged: StagedPackedOverhangs) -> (&[u8], &[u8]) {
+        let n_bytes = packed_5bit_byte_len(usize::from(staged.n_prefix_len));
+        let c_bytes = packed_5bit_byte_len(usize::from(staged.c_suffix_len));
+        (
+            &self.overhang_packed_arena[staged.n_packed_off..staged.n_packed_off + n_bytes],
+            &self.overhang_packed_arena[staged.c_packed_off..staged.c_packed_off + c_bytes],
+        )
     }
 
     #[inline]
@@ -1564,8 +1533,9 @@ impl ClusterDeltaAccumulator {
         total_members: usize,
         tables: &FrozenStaticCdfTables,
     ) -> anyhow::Result<EncodedDeltaStreams> {
-        let mut cluster_delta_buf = Vec::with_capacity(self.member_deltas.len() * 8);
+        let mut cluster_delta_buf = Vec::with_capacity(self.member_deltas.len() * 12);
         let mut seq_entries = Vec::with_capacity(total_members);
+        let mut member_exact_delta_lens = Vec::with_capacity(total_members);
         let mut local_delta_offsets = Vec::with_capacity(total_members);
 
         seq_entries.push(RawSeqEntry {
@@ -1574,37 +1544,62 @@ impl ClusterDeltaAccumulator {
             pct_id_to_centroid: 100,
             cov_to_centroid: 100,
         });
+        member_exact_delta_lens.push(0);
         local_delta_offsets.push(ClusterDeltaOffset::ZERO);
 
         for md in &self.member_deltas {
             let rec_start = cluster_delta_buf.len();
+            let rec_start_u32 = u32::try_from(rec_start).map_err(|_| {
+                anyhow::anyhow!("Cluster delta record start offset {rec_start} exceeds u32::MAX")
+            })?;
+            let n_bytes = packed_5bit_byte_len(usize::from(md.n_prefix_len));
+            let c_bytes = packed_5bit_byte_len(usize::from(md.c_suffix_len));
+            let overhangs = PackedOverhangSlices {
+                n_prefix_len: md.n_prefix_len,
+                n_prefix_5bit: &self.overhang_packed_arena
+                    [md.n_packed_off..md.n_packed_off + n_bytes],
+                c_suffix_len: md.c_suffix_len,
+                c_suffix_5bit: &self.overhang_packed_arena
+                    [md.c_packed_off..md.c_packed_off + c_bytes],
+            };
             let ops_slice = &self.delta_arena.ops[md.ops_start as usize..md.ops_end as usize];
-            try_encode_compact_delta_ops_with_scratch(
+            try_encode_packed_compact_member_frame_with_scratch(
                 &DeltaEncodeContext {
                     tables,
                     centroid: centroid_seq,
                     col_entropy_bins: &self.col_entropy_bins,
                     pct_id_to_centroid: md.pct_id,
                 },
+                overhangs,
                 md.start_pos,
                 ops_slice,
                 &self.delta_arena,
                 &mut self.rans_scratch,
                 &mut cluster_delta_buf,
             )?;
-            let rec_len = cluster_delta_buf.len() - rec_start;
+            let _ = u32::try_from(cluster_delta_buf.len()).map_err(|_| {
+                anyhow::anyhow!(
+                    "Cluster delta_block_len ({} bytes) exceeds u32::MAX",
+                    cluster_delta_buf.len()
+                )
+            })?;
+            let exact_len = u32::try_from(cluster_delta_buf.len() - rec_start)?;
+            let local_delta_len =
+                u16::try_from(exact_len).unwrap_or(LARGE_MEMBER_DELTA_ESCAPE_SENTINEL);
             seq_entries.push(RawSeqEntry {
-                local_delta_len: u16::try_from(rec_len)?,
-                seq_len: md.seq_len,
+                local_delta_len,
+                seq_len: md.full_seq_len,
                 pct_id_to_centroid: md.pct_id,
                 cov_to_centroid: md.cov,
             });
-            local_delta_offsets.push(ClusterDeltaOffset(u32::try_from(rec_start)?));
+            member_exact_delta_lens.push(exact_len);
+            local_delta_offsets.push(ClusterDeltaOffset(rec_start_u32));
         }
 
         Ok(EncodedDeltaStreams {
             cluster_delta_buf,
             seq_entries,
+            member_exact_delta_lens,
             local_delta_offsets,
         })
     }
@@ -1669,22 +1664,26 @@ fn calibrate_single_cigar_cluster(
         if row.mid == cid {
             continue;
         }
-        let Some(resolved) = source.resolve_member_slice_and_biophys_borrowed(
+        let Some((core_slice, cigar_bytes)) = source.resolve_member_core_borrowed(
             cid,
             row,
             &batch.cigar_arena,
             &mut scratch.member_seq,
-            &mut scratch.hdr,
         )?
         else {
             continue;
         };
-        scratch.acc.decode_and_stage_member(
-            c_seq,
-            resolved.seq_slice,
-            row.q_start,
-            resolved.cigar_bytes,
-            width,
+        let stats =
+            scratch
+                .acc
+                .decode_cigar_stats(c_seq, core_slice, row.q_start, cigar_bytes, width)?;
+        scratch.acc.stage_member_with_overhangs(
+            &stats,
+            MemberOverhangSlices {
+                n_prefix: &[],
+                c_suffix: &[],
+                full_seq_len: stats.seq_len,
+            },
         )?;
     }
 
@@ -1714,8 +1713,23 @@ struct StagedClusterMetadata {
     header_arena: String,
     member_meta: Vec<EncodedMemberMetaRecord>,
     member_biophys: Vec<RawSeqBiophys>,
+    member_termini: Vec<SequenceTermini>,
     cluster_bio_digest: BiologicalContentAccumulator,
     cluster_residues: u64,
+}
+
+#[derive(Copy, Clone)]
+struct MemberMetadataInput<'a> {
+    view: &'a BorrowedHeaderView<'a>,
+    termini: SequenceTermini,
+    biophys: RawSeqBiophys,
+    full_seq_len: u16,
+    pct_id: u8,
+    cov: u8,
+    n_prefix_len: u16,
+    n_prefix_5bit: &'a [u8],
+    c_suffix_len: u16,
+    c_suffix_5bit: &'a [u8],
 }
 
 impl StagedClusterMetadata {
@@ -1723,7 +1737,8 @@ impl StagedClusterMetadata {
         centroid_seq: &[Residue],
         centroid_len: u16,
         c_view: &BorrowedHeaderView<'_>,
-        precomputed_biophys: Option<RawSeqBiophys>,
+        c_termini: SequenceTermini,
+        c_biophys: RawSeqBiophys,
         cap_members: usize,
     ) -> Self {
         let mut c_tax = c_view.tax_id;
@@ -1753,10 +1768,10 @@ impl StagedClusterMetadata {
         let mut header_arena = String::with_capacity(cap_members * 48);
         let mut member_meta = Vec::with_capacity(cap_members);
         let mut member_biophys = Vec::with_capacity(cap_members);
+        let mut member_termini = Vec::with_capacity(cap_members);
 
-        member_biophys.push(
-            precomputed_biophys.unwrap_or_else(|| RawSeqBiophys::from_residues(centroid_seq)),
-        );
+        member_biophys.push(c_biophys);
+        member_termini.push(c_termini);
 
         let (c_acc_str, family_acc_len) = clamp_str_to_u16_char_boundary(c_acc_ref);
         let (c_desc_str, c_desc_len) = clamp_str_to_u16_char_boundary(c_desc_ref);
@@ -1770,7 +1785,13 @@ impl StagedClusterMetadata {
             seq_len: centroid_len,
             pre: centroid_pre,
         });
-        cluster_bio_digest.record_sequence(centroid_hash, c_tax, c_acc_ref, centroid_len);
+        cluster_bio_digest.record_sequence_with_termini(
+            centroid_hash,
+            c_tax,
+            c_acc_str,
+            centroid_len,
+            c_termini,
+        );
 
         Self {
             family_acc_len,
@@ -1780,22 +1801,18 @@ impl StagedClusterMetadata {
             header_arena,
             member_meta,
             member_biophys,
+            member_termini,
             cluster_bio_digest,
             cluster_residues: u64::from(centroid_len),
         }
     }
 
-    fn record_member(
-        &mut self,
-        mem_slice: &[Residue],
-        m_view: &BorrowedHeaderView<'_>,
-        precomputed_biophys: Option<RawSeqBiophys>,
-        stats: &pvault_core::delta::DecodedCompactCigarStats,
-    ) -> anyhow::Result<()> {
-        self.member_biophys
-            .push(precomputed_biophys.unwrap_or_else(|| RawSeqBiophys::from_residues(mem_slice)));
-        self.cluster_residues += u64::from(stats.seq_len);
+    fn record_member(&mut self, input: MemberMetadataInput<'_>) -> anyhow::Result<()> {
+        self.member_biophys.push(input.biophys);
+        self.member_termini.push(input.termini);
+        self.cluster_residues += u64::from(input.full_seq_len);
 
+        let m_view = input.view;
         let mut m_tax = m_view.tax_id;
         let m_desc_ref = m_view.description;
         let (m_acc_cow, mut m_pre) = if let Some(pre) = m_view.pre_meta {
@@ -1834,19 +1851,73 @@ impl StagedClusterMetadata {
             acc_len: m_acc_len,
             desc_len: m_desc_len,
             tax_id: m_tax,
-            seq_len: stats.seq_len,
+            seq_len: input.full_seq_len,
             pre: m_pre,
         });
-        self.cluster_bio_digest.record_indexed_entry(
+        let bio_entry = IndexedBioEntry::new(
             self.centroid_hash,
             m_tax,
-            m_acc_ref,
-            stats.seq_len,
-            stats.pct_id,
-            stats.cov,
+            m_acc_str,
+            input.full_seq_len,
+            input.pct_id,
+            input.cov,
+            input.termini,
+        )
+        .with_packed_overhangs(
+            input.n_prefix_5bit,
+            input.n_prefix_len,
+            input.c_suffix_5bit,
+            input.c_suffix_len,
         );
+        self.cluster_bio_digest.record_indexed_bio_entry(bio_entry);
         Ok(())
     }
+}
+
+fn finalize_encoded_cluster(
+    centroid_seq: &[Residue],
+    centroid_len: u16,
+    width: ColumnCountWidth,
+    tables: &FrozenStaticCdfTables,
+    acc: &mut ClusterDeltaAccumulator,
+    meta: StagedClusterMetadata,
+) -> anyhow::Result<EncodedCluster> {
+    let centroid_len_usize = usize::from(centroid_len);
+    let packed_centroid_aa = pack_residues_5bit(centroid_seq);
+    let packed_centroid_ent = if acc.member_deltas.is_empty() {
+        Vec::new()
+    } else {
+        acc.compute_entropy_bins(centroid_len_usize, width);
+        pack_entropy_2bit(&acc.col_entropy_bins)
+    };
+
+    let mut syncmer_buckets = Vec::with_capacity(centroid_len_usize / 2);
+    extract_open_syncmers_residues(centroid_seq, &mut syncmer_buckets);
+
+    let streams =
+        acc.encode_staged_deltas(centroid_seq, centroid_len, meta.member_meta.len(), tables)?;
+    let cluster_biophys_zone =
+        ClusterBiophysZone::from_members(centroid_seq, &meta.member_biophys, &streams.seq_entries);
+
+    Ok(EncodedCluster {
+        centroid_len,
+        family_acc_len: meta.family_acc_len,
+        packed_centroid_aa,
+        packed_centroid_ent,
+        syncmer_buckets,
+        cluster_delta_buf: streams.cluster_delta_buf,
+        seq_entries: streams.seq_entries,
+        member_exact_delta_lens: streams.member_exact_delta_lens,
+        local_delta_offsets: streams.local_delta_offsets,
+        member_biophys: meta.member_biophys,
+        member_termini: meta.member_termini,
+        cluster_biophys_zone,
+        header_arena: meta.header_arena,
+        member_meta: meta.member_meta,
+        cluster_residues: meta.cluster_residues,
+        family_hash: meta.family_hash,
+        cluster_bio_digest: meta.cluster_bio_digest,
+    })
 }
 
 fn encode_cluster_from_cigar_slice_directly(
@@ -1868,12 +1939,12 @@ fn encode_cluster_from_cigar_slice_directly(
     };
     let centroid_seq = c_resolved.seq;
     let centroid_len = u16::try_from(centroid_seq.len())?;
-    let centroid_len_usize = usize::from(centroid_len);
     let mut meta = StagedClusterMetadata::from_centroid(
         centroid_seq,
         centroid_len,
         &c_resolved.view,
-        c_resolved.precomputed_biophys,
+        c_resolved.termini,
+        c_resolved.biophys,
         rows.len() + 1,
     );
 
@@ -1898,58 +1969,50 @@ fn encode_cluster_from_cigar_slice_directly(
         else {
             continue;
         };
-        let stats = scratch.acc.decode_and_stage_member(
+        let t_s = usize::from(m_resolved.t_start);
+        let t_e = usize::from(m_resolved.t_end);
+        let window_slice = &m_resolved.full_seq[t_s..=t_e];
+        let stats = scratch.acc.decode_cigar_stats(
             centroid_seq,
-            m_resolved.seq_slice,
+            window_slice,
             row.q_start,
             m_resolved.cigar_bytes,
             width,
         )?;
-        meta.record_member(
-            m_resolved.seq_slice,
-            &m_resolved.view,
-            m_resolved.precomputed_biophys,
+        let full_seq_len = u16::try_from(m_resolved.full_seq.len())?;
+        let core_end_excl = t_s + usize::from(stats.seq_len);
+        let staged_overhangs = scratch.acc.stage_member_with_overhangs(
             &stats,
+            MemberOverhangSlices {
+                n_prefix: &m_resolved.full_seq[..t_s],
+                c_suffix: &m_resolved.full_seq[core_end_excl..],
+                full_seq_len,
+            },
         )?;
+        let (n_prefix_5bit, c_suffix_5bit) = scratch.acc.packed_overhang_slices(staged_overhangs);
+        meta.record_member(MemberMetadataInput {
+            view: &m_resolved.view,
+            termini: m_resolved.termini,
+            biophys: m_resolved.biophys,
+            full_seq_len,
+            pct_id: stats.pct_id,
+            cov: stats.cov,
+            n_prefix_len: staged_overhangs.n_prefix_len,
+            n_prefix_5bit,
+            c_suffix_len: staged_overhangs.c_suffix_len,
+            c_suffix_5bit,
+        })?;
     }
 
-    let packed_centroid_aa = pack_residues_5bit(centroid_seq);
-    let packed_centroid_ent = if scratch.acc.member_deltas.is_empty() {
-        Vec::new()
-    } else {
-        scratch.acc.compute_entropy_bins(centroid_len_usize, width);
-        pack_entropy_2bit(&scratch.acc.col_entropy_bins)
-    };
-
-    let mut syncmer_buckets = Vec::with_capacity(centroid_len_usize / 2);
-    extract_open_syncmers_residues(centroid_seq, &mut syncmer_buckets);
-
-    let streams = scratch.acc.encode_staged_deltas(
+    finalize_encoded_cluster(
         centroid_seq,
         centroid_len,
-        meta.member_meta.len(),
+        width,
         tables,
-    )?;
-    let cluster_biophys_zone =
-        ClusterBiophysZone::from_members(centroid_seq, &meta.member_biophys, &streams.seq_entries);
-
-    Ok(Some(EncodedCluster {
-        centroid_len,
-        family_acc_len: meta.family_acc_len,
-        packed_centroid_aa,
-        packed_centroid_ent,
-        syncmer_buckets,
-        cluster_delta_buf: streams.cluster_delta_buf,
-        seq_entries: streams.seq_entries,
-        local_delta_offsets: streams.local_delta_offsets,
-        member_biophys: meta.member_biophys,
-        cluster_biophys_zone,
-        header_arena: meta.header_arena,
-        member_meta: meta.member_meta,
-        cluster_residues: meta.cluster_residues,
-        family_hash: meta.family_hash,
-        cluster_bio_digest: meta.cluster_bio_digest,
-    }))
+        &mut scratch.acc,
+        meta,
+    )
+    .map(Some)
 }
 
 /// Fused single-pass parallel quartet batch encoder:
@@ -2437,13 +2500,16 @@ mod tests {
             encoded[1].packed_centroid_ent,
             pack_entropy_2bit(&multi_built.col_entropy_bins)
         );
-        let expected_delta_rec = pvault_codec::delta_codec::encode_delta_record(
+        let expected_delta_rec = pvault_codec::delta_codec::encode_member_frame(
             &tables,
             &multi_built.centroid,
             &multi_built.col_entropy_bins,
             multi_built.members[1].pct_id_to_centroid,
+            &multi_built.members[1].n_prefix,
+            &multi_built.members[1].c_suffix,
             multi_built.members[1].delta_from_centroid.as_ref().unwrap(),
-        );
+        )
+        .unwrap();
         assert_eq!(encoded[1].cluster_delta_buf, expected_delta_rec);
 
         // Verify direct calibration parity against CorpusTrainer::observe_delta

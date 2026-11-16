@@ -4,17 +4,18 @@
 use crate::reader::search::VaultSearchExt;
 use core::ops::ControlFlow;
 use pvault_codec::delta_codec::{
-    DeltaDecodeContext, DeltaOpVisitor, decode_record_to_sequence_with_lut_into,
-    drive_rans_delta_visitor,
+    DeltaDecodeContext, DeltaOpVisitor, MemberFrameView,
+    decode_record_to_sequence_and_span_with_lut_into, drive_rans_delta_visitor,
 };
 use pvault_core::biophysics::{SoaBiophysView, member_cys_pct_q, member_mw_deca_da};
 use pvault_core::blosum::decode_sub_rank;
 use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len};
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
+    AlignedCoreSpan, CLUSTER_TERMINI_ZONE_ANY_N_FALSE, CLUSTER_TERMINI_ZONE_ANY_N_TRUE,
     CanonicalSpan0, CentroidCol0, CentroidCol1, ClusterBiophysZone, ClusterId, ClusterMemberRole,
     FamilyId, Percentage, RawSeqBiophys, RawSyncmerShardMeta, Residue, SYNCMER_SHARD_CLUSTERS,
-    SeqId, SubRank, TaxId,
+    SeqId, SequenceTermini, SubRank, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::format::PinnedIndexView;
@@ -250,6 +251,7 @@ pub struct SequenceLookupRecord {
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
     pub seq_len: u16,
+    pub aligned_span: Option<AlignedCoreSpan>,
     pub residues: Vec<Residue>,
 }
 
@@ -558,11 +560,11 @@ impl ClusterColumnConstraintEvaluator<'_> {
                 let Some(rec) = role.slice_from_block(self.block_bytes) else {
                     return false;
                 };
-                if rec.len() < 4 {
+                let Ok(frame) = MemberFrameView::parse_unbounded(rec) else {
                     return false;
-                }
-                let start_pos = usize::from(u16::from_le_bytes([rec[0], rec[1]]));
-                let op_count = usize::from(u16::from_le_bytes([rec[2], rec[3]]));
+                };
+                let start_pos = usize::from(frame.core_delta.start_pos());
+                let op_count = usize::from(frame.core_delta.op_count());
                 if self.compiled.rejects_header(start_pos, op_count) {
                     return false;
                 }
@@ -582,7 +584,9 @@ impl ClusterColumnConstraintEvaluator<'_> {
                     col_residues: &mut self.col_residues,
                     col_ins_len: &mut self.col_ins_len,
                 };
-                if drive_rans_delta_visitor(&ctx, rec, &mut visitor).is_err() || visitor.failed {
+                if drive_rans_delta_visitor(&ctx, frame.core_delta, &mut visitor).is_err()
+                    || visitor.failed
+                {
                     return false;
                 }
                 self.compiled.rules[visitor.next_rule_idx..]
@@ -818,41 +822,52 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
     }
 }
 
-/// Precomputed 16-byte biophysical equality signature for exact-residue lookup pruning
-/// (`INV-LOOKUP-EXACT-SYNCMER-BIOPHYS-1`).
+/// Precomputed 32-byte dual-terminus biophysical equality signature for exact-residue lookup pruning
+/// (`INV-LOOKUP-EXACT-SYNCMER-BIOPHYS-1` & `INV-BIOPHYS-FULL-CHAIN-1`).
 ///
-/// Any cluster or member whose quantized 14-byte [`RawSeqBiophys`] or `cys_pct_q` differs from
-/// this signature cannot have `decoded == residues` and is skipped without touching `DeltaArena`.
+/// Because an unannotated query sequence string may correspond either to a full-length protein
+/// (`has_intact_n_term == true`, where a von Heijne signal peptide is cleaved before `tm_helices` /
+/// `longest_idr`) or an internal domain slice (`has_intact_n_term == false`, where no SP cleavage
+/// occurs), `ExactBiophysSignature` stores both `raw_intact` and `raw_uncleaved`, selecting the
+/// exact variant in $O(1)$ via `Section 6` `intact_n_term_bits` and `cluster_termini_zones`.
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExactBiophysSignature {
-    pub raw: RawSeqBiophys, // 14 B
-    pub target_len: u16,    // 2 B -> 16 B total
+    pub raw_intact: RawSeqBiophys,    // 14 B
+    pub raw_uncleaved: RawSeqBiophys, // 14 B
+    pub target_len: u16,              // 2 B
+    pub cys_pct_q: u8,                // 1 B
+    pub _pad: u8,                     // 1 B -> 32 B total
 }
 
-const _: () = assert!(core::mem::size_of::<ExactBiophysSignature>() == 16);
+const _: () = assert!(core::mem::size_of::<ExactBiophysSignature>() == 32);
 const _: () = assert!(core::mem::align_of::<ExactBiophysSignature>() == 16);
 
 impl ExactBiophysSignature {
     #[inline]
     #[must_use]
     pub(crate) fn from_residues(residues: &[Residue], target_len: u16) -> Self {
-        let raw = RawSeqBiophys::from_residues(residues);
-        Self { raw, target_len }
+        let raw_intact =
+            RawSeqBiophys::from_residues_with_termini(residues, SequenceTermini::BOTH_INTACT);
+        let raw_uncleaved = if raw_intact.has_signal_peptide() {
+            RawSeqBiophys::from_residues_with_termini(residues, SequenceTermini::NONE)
+        } else {
+            raw_intact
+        };
+        let cys_pct_q = member_cys_pct_q(raw_intact.cys, target_len);
+        Self {
+            raw_intact,
+            raw_uncleaved,
+            target_len,
+            cys_pct_q,
+            _pad: 0,
+        }
     }
 
     #[inline]
-    #[must_use]
-    pub(crate) fn cys_pct_q(&self) -> u8 {
-        member_cys_pct_q(self.raw.cys, self.target_len)
-    }
-
-    /// Returns `true` iff every quantized metric in `self` falls inside `zone`'s `[min, max]` envelope.
-    #[inline]
-    #[must_use]
-    pub(crate) fn zone_contains(&self, zone: &ClusterBiophysZone) -> bool {
+    fn zone_contains_raw(&self, raw: &RawSeqBiophys, zone: &ClusterBiophysZone) -> bool {
         let mw_deca = member_mw_deca_da(self.target_len, zone.mean_res_mass_q);
-        let raw_cols = ClusterBiophysZone::extract_u8_cols(&self.raw, self.cys_pct_q());
+        let raw_cols = ClusterBiophysZone::extract_u8_cols(raw, self.cys_pct_q);
         raw_cols
             .into_iter()
             .enumerate()
@@ -860,13 +875,43 @@ impl ExactBiophysSignature {
             && (zone.min_mw_deca_da..=zone.max_mw_deca_da).contains(&mw_deca)
     }
 
-    /// Returns `true` iff member `seq_idx` in `soa` has identical quantized biophysical metrics.
+    /// Returns `true` iff every quantized metric in the terminus-eligible variant(s) of `self`
+    /// falls inside `zone`'s `[min, max]` envelope (`0` false negatives).
+    #[inline]
+    #[must_use]
+    pub(crate) fn zone_contains(
+        &self,
+        zone: &ClusterBiophysZone,
+        termini_zone: Option<u8>,
+    ) -> bool {
+        if let Some(tz) = termini_zone {
+            let any_n_true = (tz & CLUSTER_TERMINI_ZONE_ANY_N_TRUE) != 0;
+            let any_n_false = (tz & CLUSTER_TERMINI_ZONE_ANY_N_FALSE) != 0;
+            match (any_n_true, any_n_false) {
+                (true, false) => return self.zone_contains_raw(&self.raw_intact, zone),
+                (false, true) => return self.zone_contains_raw(&self.raw_uncleaved, zone),
+                _ => {}
+            }
+        }
+        self.zone_contains_raw(&self.raw_intact, zone)
+            || (self.raw_uncleaved != self.raw_intact
+                && self.zone_contains_raw(&self.raw_uncleaved, zone))
+    }
+
+    /// Returns `true` iff member `seq_idx` in `soa` has identical quantized biophysical metrics
+    /// for its stored `has_intact_n_term` bit.
     #[inline]
     #[must_use]
     pub(crate) fn matches_soa_member(&self, soa: &SoaBiophysView<'_>, seq_idx: usize) -> bool {
-        seq_idx < soa.num_seqs()
-            && soa.cys_pct_q(seq_idx) == self.cys_pct_q()
-            && soa.raw_seq_biophys(seq_idx) == self.raw
+        if seq_idx >= soa.num_seqs() || soa.cys_pct_q(seq_idx) != self.cys_pct_q {
+            return false;
+        }
+        let expected = if soa.has_intact_n_term(seq_idx) {
+            &self.raw_intact
+        } else {
+            &self.raw_uncleaved
+        };
+        soa.raw_seq_biophys(seq_idx) == *expected
     }
 }
 
@@ -1113,8 +1158,11 @@ fn lookup_by_exact_residues<S: VaultStorage>(
         let soa = view.soa_biophys();
         let cand_clusters = reader.search_homologous_clusters(residues, 50, None);
         for hit in cand_clusters {
+            let termini_zone = soa
+                .as_ref()
+                .and_then(|s| s.cluster_termini_zone(hit.cluster_id.get() as usize));
             if let Some(zone) = view.cluster_biophys_zone(hit.cluster_id)
-                && !sig.zone_contains(&zone)
+                && !sig.zone_contains(&zone, termini_zone)
             {
                 continue;
             }
@@ -1194,35 +1242,57 @@ fn decode_lookup_record<S: VaultStorage>(
                     let extent = meta
                         .delta_extent()
                         .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-                    reader.storage().fetch_extent(extent)?
+                    match reader.storage().fetch_extent(extent) {
+                        Ok(b) => b,
+                        Err(_) if reader.storage().external_page_pack_bytes().is_none() => {
+                            bytes::Bytes::new()
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             };
             vac.insert((profile, initial_block))
         }
     };
 
-    let residues = match role {
-        ClusterMemberRole::Centroid => profile.residues.clone(),
+    let (residues, aligned_span) = match role {
+        ClusterMemberRole::Centroid => (
+            profile.residues.clone(),
+            (entry.seq_len > 0).then_some(AlignedCoreSpan::full_length(entry.seq_len)),
+        ),
         ClusterMemberRole::DeltaRecord { .. } => {
             if block_bytes.is_empty() {
                 let extent = meta
                     .delta_extent()
                     .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-                *block_bytes = reader.storage().fetch_extent(extent)?;
+                match reader.storage().fetch_extent(extent) {
+                    Ok(b) => *block_bytes = b,
+                    Err(_) if reader.storage().external_page_pack_bytes().is_none() => {}
+                    Err(e) => return Err(e),
+                }
             }
-            let rec = role
-                .slice_from_block(block_bytes)
-                .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
-            let ctx = DeltaDecodeContext {
-                tables: &view.header().global_rans_cdfs,
-                luts: reader.decode_luts(),
-                centroid: &profile.residues,
-                col_entropy_bins: &profile.entropy_bins,
-                pct_id_to_centroid: entry.pct_id_to_centroid,
-            };
-            let mut seq = Vec::with_capacity(entry.seq_len as usize);
-            decode_record_to_sequence_with_lut_into(&ctx, rec, &mut seq)?;
-            seq
+            if block_bytes.is_empty() {
+                (Vec::new(), None)
+            } else {
+                let rec = role
+                    .slice_from_block(block_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+                let ctx = DeltaDecodeContext {
+                    tables: &view.header().global_rans_cdfs,
+                    luts: reader.decode_luts(),
+                    centroid: &profile.residues,
+                    col_entropy_bins: &profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                let mut seq = Vec::with_capacity(entry.seq_len as usize);
+                let span = decode_record_to_sequence_and_span_with_lut_into(
+                    &ctx,
+                    rec,
+                    entry.seq_len,
+                    &mut seq,
+                )?;
+                (seq, Some(span))
+            }
         }
     };
 
@@ -1248,6 +1318,7 @@ fn decode_lookup_record<S: VaultStorage>(
         pct_id_to_centroid: Percentage::new(entry.pct_id_to_centroid).unwrap_or(Percentage::FULL),
         cov_to_centroid: Percentage::new(entry.cov_to_centroid).unwrap_or(Percentage::FULL),
         seq_len: entry.seq_len,
+        aligned_span,
         residues,
     })
 }
@@ -1509,7 +1580,9 @@ mod tests {
                         col_residues: &mut vis_res,
                         col_ins_len: &mut vis_ins,
                     };
-                    drive_rans_delta_visitor(&ctx, &rec, &mut vis).expect("rans decode");
+                    let frame = MemberFrameView::parse_unbounded(&rec).expect("member frame");
+                    drive_rans_delta_visitor(&ctx, frame.core_delta, &mut vis)
+                        .expect("rans decode");
                     !vis.failed
                         && active.rules[vis.next_rule_idx..]
                             .iter()

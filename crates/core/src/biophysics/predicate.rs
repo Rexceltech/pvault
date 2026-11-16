@@ -174,14 +174,71 @@ pub struct CompiledBiophysPredicate {
     pub(super) repr: CompiledBiophysRepr,
 }
 
-#[derive(Copy, Clone)]
-pub(super) struct SoaChunk64EvalCtx<'a> {
+/// Cohesive 64-sequence SIMD evaluation context over [`SoaBiophysView`], including optional
+/// Range A cluster `mean_res_mass_q` resolution and `PVSOA21` `intact_n_term` / `intact_c_term`
+/// bit-plane constraints (`INV-TERMINUS-SIMD64-1`).
+#[derive(Copy, Clone, Debug)]
+pub struct SoaChunk64EvalCtx<'a> {
     pub(super) soa: &'a SoaBiophysView<'a>,
     pub(super) seq_lens: &'a [u16],
     pub(super) base_seq_idx: usize,
     pub(super) n: usize,
     pub(super) cluster_seq_offsets: &'a [u32],
     pub(super) fixed_cluster_mass_q: Option<u8>,
+    pub(super) req_intact_n: Option<bool>,
+    pub(super) req_intact_c: Option<bool>,
+}
+
+impl<'a> SoaChunk64EvalCtx<'a> {
+    /// Constructs a 64-sequence evaluation context starting at `base_seq_idx` for up to `count` sequences.
+    #[inline]
+    #[must_use]
+    pub fn new(
+        soa: &'a SoaBiophysView<'a>,
+        seq_lens: &'a [u16],
+        base_seq_idx: usize,
+        count: usize,
+    ) -> Self {
+        Self {
+            soa,
+            seq_lens,
+            base_seq_idx,
+            n: count.min(64),
+            cluster_seq_offsets: &[],
+            fixed_cluster_mass_q: None,
+            req_intact_n: None,
+            req_intact_c: None,
+        }
+    }
+
+    /// Attaches Range A `cluster_seq_offsets` for exact cluster `mean_res_mass_q` resolution.
+    #[inline]
+    #[must_use]
+    pub const fn with_clusters(mut self, cluster_seq_offsets: &'a [u32]) -> Self {
+        self.cluster_seq_offsets = cluster_seq_offsets;
+        self
+    }
+
+    /// Fixes a single cluster's `mean_res_mass_q` for intra-cluster evaluation.
+    #[inline]
+    #[must_use]
+    pub const fn with_fixed_cluster_mass_q(mut self, mass_q: u8) -> Self {
+        self.fixed_cluster_mass_q = Some(mass_q);
+        self
+    }
+
+    /// Attaches optional `(req_intact_n, req_intact_c)` terminus bit-plane constraints.
+    #[inline]
+    #[must_use]
+    pub const fn with_termini(
+        mut self,
+        req_intact_n: Option<bool>,
+        req_intact_c: Option<bool>,
+    ) -> Self {
+        self.req_intact_n = req_intact_n;
+        self.req_intact_c = req_intact_c;
+        self
+    }
 }
 
 impl CompiledBiophysPredicate {
@@ -1298,6 +1355,8 @@ impl CompiledBiophysPredicate {
                 n,
                 cluster_seq_offsets: &[],
                 fixed_cluster_mass_q: None,
+                req_intact_n: None,
+                req_intact_c: None,
             },
             valid_mask,
         )

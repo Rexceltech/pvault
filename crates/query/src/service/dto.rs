@@ -1,6 +1,8 @@
 //! Canonical DTOs and Domain Filter Specifications (`pvault_query::service::dto`).
 
-use crate::dsl::{FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto};
+pub use crate::dsl::{
+    FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto, TerminiFlagsDto,
+};
 use crate::reader::ClusterSelector;
 pub use pvault_3d::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
@@ -16,13 +18,33 @@ pub use pvault_core::biophysics::{
     IsoelectricBufferAuditDto, MapExcisionOutcome, NDegronAuditDto, NDegronPathway,
     NDegronStabilityTier, TerminalBoundaryCapAuditDto, evaluate_n_degron_audit,
 };
-use pvault_core::types::{DatasetProvenance, LengthBucket, SeqId, StructureSourceSummaryDto};
+use pvault_core::types::{
+    AlignedCoreSpan, DatasetProvenance, LengthBucket, SeqId, StructureSourceSummaryDto,
+    VaultEntityKind,
+};
 pub use pvault_storage::p3d::{
     ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
     ResidueContactQuery, StoredEnsemble3D,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
+
+/// 1-based inclusive aligned residue coordinate span (`[start..=end]`) within a full-length sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AlignedSpanDto {
+    pub start: u16,
+    pub end: u16,
+}
+
+impl From<AlignedCoreSpan> for AlignedSpanDto {
+    #[inline]
+    fn from(span: AlignedCoreSpan) -> Self {
+        Self {
+            start: span.start_1based,
+            end: span.end_1based,
+        }
+    }
+}
 
 /// Hard upper bound on residue contact pairs evaluated per `measure_3d_geometry` call.
 pub const MAX_CONTACT_PAIRS: usize = 64;
@@ -216,6 +238,8 @@ pub struct VaultSectionDto {
 /// Vault-wide binary layout and compression summary returned by `VaultService::vault_overview`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VaultOverviewDto {
+    #[serde(default)]
+    pub entity_kind: VaultEntityKind,
     pub topology_mode: u8,
     pub flags: u64,
     pub total_clusters: u64,
@@ -260,12 +284,18 @@ pub struct ConservedColumnDto {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClusterInspectionDto {
     pub cluster_id: u32,
+    #[serde(default)]
+    pub entity_kind: VaultEntityKind,
     pub family_id: Option<u32>,
     pub family_name: Option<String>,
     pub centroid_seq_id: u32,
     pub centroid_accession: String,
     pub centroid_description: String,
     pub member_count: u32,
+    #[serde(default)]
+    pub intact_n_term_count: u32,
+    #[serde(default)]
+    pub intact_c_term_count: u32,
     pub centroid_len: u16,
     pub mean_pct_id: u64,
     pub distinct_tax_count: usize,
@@ -396,6 +426,10 @@ pub struct SequenceLookupRecordDto {
     pub pct_id_to_centroid: u8,
     pub cov_to_centroid: u8,
     pub seq_len: u16,
+    #[serde(default, flatten)]
+    pub termini: TerminiFlagsDto,
+    #[serde(default)]
+    pub aligned_span: Option<AlignedSpanDto>,
     pub conf_count: u16,
     #[serde(default)]
     pub has_3d: bool,
@@ -404,6 +438,20 @@ pub struct SequenceLookupRecordDto {
     pub biophysics: BiophysicsSummaryDto,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched_motifs: Vec<crate::prosite::MatchedCatalogMotifDto>,
+}
+
+impl SequenceLookupRecordDto {
+    #[inline]
+    #[must_use]
+    pub const fn has_intact_n_term(&self) -> bool {
+        self.termini.has_intact_n_term
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_intact_c_term(&self) -> bool {
+        self.termini.has_intact_c_term
+    }
 }
 
 pub use pvault_core::prosite::MotifSpanDto;

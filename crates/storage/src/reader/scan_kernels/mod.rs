@@ -10,8 +10,10 @@ use crate::backend::VaultStorage;
 use crate::format::{ClusterDirView, PinnedIndexView};
 use crate::metadata::MonotonicRunBitmap;
 use pvault_core::biophysics::{
-    CompiledBiophysPredicate, SoaBiophysView, eval_u16_range_mask64, eval_u16_range_mask64_exact,
+    CompiledBiophysPredicate, SoaBiophysView, SoaChunk64EvalCtx, eval_u16_range_mask64,
+    eval_u16_range_mask64_exact,
 };
+use pvault_core::column_stats::VaultColumnStats;
 use pvault_core::simd::eval_u32_adj_diff_range_mask64;
 use pvault_core::types::{
     ClusterId, RawClusterMeta, RawSeqEntry, SeqId, SeqLenInterval, ZoneMatch,
@@ -384,6 +386,170 @@ impl MemberSimilarityBounds {
     }
 }
 
+/// Closed lattice value for a single terminus intactness requirement (`Any -> {Intact, NonIntact} -> Empty`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TerminusBound {
+    #[default]
+    Any = 0,
+    Intact = 1,
+    NonIntact = 2,
+    Empty = 3,
+}
+
+impl TerminusBound {
+    #[inline]
+    #[must_use]
+    pub const fn from_bool(want_intact: bool) -> Self {
+        if want_intact {
+            Self::Intact
+        } else {
+            Self::NonIntact
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Any, x) | (x, Self::Any) => x,
+            (Self::Intact, Self::Intact) => Self::Intact,
+            (Self::NonIntact, Self::NonIntact) => Self::NonIntact,
+            _ => Self::Empty,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_req_opt(self) -> Option<bool> {
+        match self {
+            Self::Intact => Some(true),
+            Self::NonIntact => Some(false),
+            Self::Any | Self::Empty => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn matches(self, is_intact: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Intact => is_intact,
+            Self::NonIntact => !is_intact,
+            Self::Empty => false,
+        }
+    }
+}
+
+/// Pre-fused lattice bounds on `PVSOA21` `Section 6` terminus intactness bit-planes
+/// (`intact_n_term_bits`, `intact_c_term_bits`, `cluster_termini_zones`, `INV-TERMINUS-SIMD64-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminiScanFilter {
+    pub n_term: TerminusBound,
+    pub c_term: TerminusBound,
+}
+
+impl TerminiScanFilter {
+    pub const FULL: Self = Self {
+        n_term: TerminusBound::Any,
+        c_term: TerminusBound::Any,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        matches!(self.n_term, TerminusBound::Empty) || matches!(self.c_term, TerminusBound::Empty)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self.n_term, TerminusBound::Any) || !matches!(self.c_term, TerminusBound::Any)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            n_term: self.n_term.intersect(other.n_term),
+            c_term: self.c_term.intersect(other.c_term),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn require_n_intact(mut self, intact: bool) -> Self {
+        self.n_term = self.n_term.intersect(TerminusBound::from_bool(intact));
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn require_c_intact(mut self, intact: bool) -> Self {
+        self.c_term = self.c_term.intersect(TerminusBound::from_bool(intact));
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_reqs(self) -> (Option<bool>, Option<bool>) {
+        (self.n_term.as_req_opt(), self.c_term.as_req_opt())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn matches_soa(self, soa: &SoaBiophysView<'_>, seq_idx: usize) -> bool {
+        !self.is_empty()
+            && (!matches!(
+                self.n_term,
+                TerminusBound::Intact | TerminusBound::NonIntact
+            ) || self.n_term.matches(soa.has_intact_n_term(seq_idx)))
+            && (!matches!(
+                self.c_term,
+                TerminusBound::Intact | TerminusBound::NonIntact
+            ) || self.c_term.matches(soa.has_intact_c_term(seq_idx)))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_impossible_for_vault(self, stats: &VaultColumnStats, total_seqs: u64) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if matches!(self.n_term, TerminusBound::Intact) && stats.is_zero_n_term_intact() {
+            return true;
+        }
+        if matches!(self.n_term, TerminusBound::NonIntact) && stats.is_all_n_term_intact(total_seqs)
+        {
+            return true;
+        }
+        if matches!(self.c_term, TerminusBound::Intact) && stats.is_zero_c_term_intact() {
+            return true;
+        }
+        matches!(self.c_term, TerminusBound::NonIntact) && stats.is_all_c_term_intact(total_seqs)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn simplify_with_vault_stats(
+        mut self,
+        stats: &VaultColumnStats,
+        total_seqs: u64,
+    ) -> Self {
+        if (matches!(self.n_term, TerminusBound::Intact) && stats.is_all_n_term_intact(total_seqs))
+            || (matches!(self.n_term, TerminusBound::NonIntact) && stats.is_zero_n_term_intact())
+        {
+            self.n_term = TerminusBound::Any;
+        }
+        if (matches!(self.c_term, TerminusBound::Intact) && stats.is_all_c_term_intact(total_seqs))
+            || (matches!(self.c_term, TerminusBound::NonIntact) && stats.is_zero_c_term_intact())
+        {
+            self.c_term = TerminusBound::Any;
+        }
+        self
+    }
+}
+
 /// Configuration for two-level [`SoaBiophysView`] + cluster zone-map + `SeqDir` scans (`INV-P2-SOA-SIMD`).
 #[derive(Copy, Clone, Debug)]
 pub struct SoaBiophysScanConfig<'a> {
@@ -395,6 +561,8 @@ pub struct SoaBiophysScanConfig<'a> {
     pub seq_len_bounds: Option<SeqLenInterval>,
     /// Pre-fused inclusive planar `SeqDir` member similarity bounds (`member_pct_id`, `member_cov`, `exclude_centroids`).
     pub member_bounds: MemberSimilarityBounds,
+    /// Pre-fused `PVSOA21` `Section 6` terminus intactness bounds (`has_intact_n_term`, `has_intact_c_term`).
+    pub termini: TerminiScanFilter,
     /// Packed planner flags (`SoaScanFlags`, 1 byte).
     pub flags: SoaScanFlags,
 }
@@ -1076,7 +1244,10 @@ impl<S: VaultStorage> VaultReader<S> {
         FC: Fn(ClusterId, &RawClusterMeta) -> bool + Sync,
         FS: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
     {
-        if cfg.cluster_bounds.is_empty() || base.is_some_and(RoaringBitmap::is_empty) {
+        if cfg.cluster_bounds.is_empty()
+            || cfg.termini.is_empty()
+            || base.is_some_and(RoaringBitmap::is_empty)
+        {
             return ClusterFilterOutcome::default();
         }
         let view = self.index_view();
@@ -1088,10 +1259,16 @@ impl<S: VaultStorage> VaultReader<S> {
             return ClusterFilterOutcome::default();
         }
         let num_seqs = seq_lens.len() as u64;
+        let col_stats = self.column_stats();
+        if cfg.termini.is_impossible_for_vault(col_stats, num_seqs) {
+            return ClusterFilterOutcome::default();
+        }
+        let mut cfg = cfg;
+        cfg.termini = cfg.termini.simplify_with_vault_stats(col_stats, num_seqs);
         let multi_end = view.header().multi_member_seq_end;
         let active_zone_pred_mask = CompiledBiophysPredicate::active_zone_predicate_mask(
             cfg.compiled_biophys,
-            Some(self.column_stats()),
+            Some(col_stats),
         );
         let ctx = ClusterZoneScanCtx {
             view: &view,
@@ -1237,6 +1414,54 @@ impl<S: VaultStorage> VaultReader<S> {
         F: Fn(SeqId, &RawSeqEntry) -> bool + Sync,
     {
         self.filter_by_cluster_and_seq_predicate_opt(base, |_, _| true, pred)
+    }
+
+    /// Scans Section 6 `PVSOA21` terminus intactness bit-planes + cluster zone maps in $O(N/64)$ time,
+    /// applying $O(1)$ `VaultColumnStats` empty/all-intact short-circuits (`INV-TERMINUS-SIMD64-1`).
+    #[must_use]
+    pub fn scan_termini_bitmap(
+        &self,
+        base: Option<&RoaringBitmap>,
+        filter: TerminiScanFilter,
+    ) -> RoaringBitmap {
+        if filter.is_empty() || base.is_some_and(RoaringBitmap::is_empty) {
+            return RoaringBitmap::new();
+        }
+        let view = self.index_view();
+        let total_seqs = view.header().num_seqs;
+        if total_seqs == 0 {
+            return RoaringBitmap::new();
+        }
+        let stats = self.column_stats();
+        if filter.is_impossible_for_vault(stats, total_seqs) {
+            return RoaringBitmap::new();
+        }
+        let simplified = filter.simplify_with_vault_stats(stats, total_seqs);
+        if !simplified.is_active() {
+            return base.cloned().unwrap_or_else(|| {
+                let mut all = RoaringBitmap::new();
+                let n = u32::try_from(total_seqs).unwrap_or(u32::MAX);
+                crate::metadata::insert_range_non_run(&mut all, 0, n);
+                all
+            });
+        }
+        if view.soa_biophys().is_none() {
+            return RoaringBitmap::new();
+        }
+        self.filter_by_cluster_zone_and_seq_predicate_opt(
+            base,
+            SoaBiophysScanConfig {
+                compiled_biophys: &[],
+                cluster_bounds: ClusterMetaBounds::FULL,
+                seq_len_bounds: None,
+                member_bounds: MemberSimilarityBounds::FULL,
+                termini: simplified,
+                flags: SoaScanFlags::INCLUDE_SINGLETONS,
+            },
+            |_, _| true,
+            |_, _| true,
+        )
+        .bitmap
     }
 }
 
@@ -1834,6 +2059,8 @@ impl RoaringRunAccumulator {
     ) {
         let preds = cfg.compiled_biophys;
         let len_bounds = cfg.seq_len_bounds;
+        let reqs = cfg.termini.as_reqs();
+        let has_termini = cfg.termini.is_active();
         let biophys_first = len_bounds.is_some_and(|iv| iv.max().saturating_sub(iv.min()) > 32)
             && !preds.is_empty()
             && !preds.iter().any(CompiledBiophysPredicate::needs_seq_len);
@@ -1842,7 +2069,17 @@ impl RoaringRunAccumulator {
             let max_to_align = (64 - (cur & 63)) & 63;
             let step_limit = if max_to_align == 0 { 64 } else { max_to_align };
             let n = (span_end - cur).min(step_limit);
-            let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            let valid_mask = if has_termini {
+                soa.termini_mask64_at(cur, n, reqs.0, reqs.1)
+            } else if n == 64 {
+                u64::MAX
+            } else {
+                (1u64 << n) - 1
+            };
+            if valid_mask == 0 {
+                cur += n;
+                continue;
+            }
             if biophys_first {
                 let bio_mask = soa.evaluate_chunk64_masked(preds, seq_lens, cur, n, valid_mask);
                 if bio_mask != 0
@@ -1869,7 +2106,7 @@ impl RoaringRunAccumulator {
                     if let Some(chunk) = seq_lens.get(cur..).and_then(|s| s.first_chunk::<64>()) {
                         eval_u16_range_mask64_exact(chunk, lo, hi) & valid_mask
                     } else {
-                        eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi)
+                        eval_u16_range_mask64(&seq_lens[cur..cur + n], lo, hi) & valid_mask
                     }
                 } else {
                     valid_mask
@@ -1917,6 +2154,39 @@ struct ClusterZoneScanCtx<'a> {
     active_zone_pred_mask: u64,
 }
 
+impl ClusterZoneScanCtx<'_> {
+    #[inline]
+    fn evaluate_zone_at(self, abs_c: usize) -> ZoneMatch {
+        let reqs = self.cfg.termini.as_reqs();
+        let term_zm = if self.cfg.termini.is_active() {
+            self.soa
+                .evaluate_cluster_termini_zone(abs_c, reqs.0, reqs.1)
+        } else {
+            ZoneMatch::AllMatch
+        };
+        if term_zm == ZoneMatch::NoneMatch {
+            return ZoneMatch::NoneMatch;
+        }
+        let bio_zm = self.soa.evaluate_zone_at(self.cfg.compiled_biophys, abs_c);
+        match (term_zm, bio_zm) {
+            (_, ZoneMatch::NoneMatch) | (ZoneMatch::NoneMatch, _) => ZoneMatch::NoneMatch,
+            (ZoneMatch::AllMatch, ZoneMatch::AllMatch) => ZoneMatch::AllMatch,
+            _ => ZoneMatch::SomeMayMatch,
+        }
+    }
+
+    #[inline]
+    fn matches_member_with_mass(self, abs_idx: usize, seq_len: u16, cluster_mass_q: u8) -> bool {
+        self.cfg.termini.matches_soa(self.soa, abs_idx)
+            && self.soa.evaluate_member_with_mass(
+                self.cfg.compiled_biophys,
+                abs_idx,
+                seq_len,
+                cluster_mass_q,
+            )
+    }
+}
+
 /// Cluster slice and stride parameters for candidate-restricted galloping scans.
 #[derive(Copy, Clone)]
 struct ClusterOnlyGallopSlice<'a> {
@@ -1947,12 +2217,23 @@ where
     let seq_lens = ctx.seq_lens;
     let soa = ctx.soa;
     let cfg = ctx.cfg;
+    let reqs = cfg.termini.as_reqs();
+    let has_termini = cfg.termini.is_active();
     let mut acc = RoaringRunAccumulator::new();
     if cfg.singleton_needs_pred() {
         let mut cur = shard_start;
         while cur < shard_end {
             let n = (shard_end - cur).min(64);
-            let mut mask = soa.evaluate_chunk64(cfg.compiled_biophys, seq_lens, cur, n);
+            let active_mask = if has_termini {
+                soa.termini_mask64_at(cur, n, reqs.0, reqs.1)
+            } else {
+                u64::MAX
+            };
+            let mut mask = if active_mask == 0 {
+                0
+            } else {
+                soa.evaluate_chunk64_masked(cfg.compiled_biophys, seq_lens, cur, n, active_mask)
+            };
             if mask != 0
                 && let Some(iv) = cfg.seq_len_bounds
             {
@@ -2062,7 +2343,9 @@ where
                 }
             }
         }
-        if soa.evaluate_member(cfg.compiled_biophys, abs_idx, seq_len) {
+        if cfg.termini.matches_soa(soa, abs_idx)
+            && soa.evaluate_member(cfg.compiled_biophys, abs_idx, seq_len)
+        {
             local_runs.push_monotonic(raw_seq_id);
         }
     }
@@ -2354,7 +2637,8 @@ fn scan_centroid_block_no_residual_pred(
 ) {
     let seq_offsets = block.seq_offsets();
     let noop_cluster_pred = |_: ClusterId, _: &RawClusterMeta| true;
-    if biophys_eval.is_empty() {
+    let has_termini = ctx.cfg.termini.is_active();
+    if biophys_eval.is_empty() && !has_termini {
         let mut rel_base = 0usize;
         while rel_base < block.len() {
             let n = (block.len() - rel_base).min(64);
@@ -2378,6 +2662,7 @@ fn scan_centroid_block_no_residual_pred(
         return;
     }
     let centroid_lens = block.centroid_lens();
+    let reqs = ctx.cfg.termini.as_reqs();
     let mut rel_base = 0usize;
     while rel_base < block.len() {
         let n = (block.len() - rel_base).min(64);
@@ -2391,15 +2676,16 @@ fn scan_centroid_block_no_residual_pred(
             &noop_cluster_pred,
         );
         if active_mask != 0 {
-            let (alive_mask, all_match_mask) = if ctx.active_zone_pred_mask == 0 {
+            let (alive_mask, all_match_mask) = if ctx.active_zone_pred_mask == 0 && !has_termini {
                 (active_mask, 0)
             } else {
-                ctx.soa.evaluate_zone_chunk64(
+                ctx.soa.evaluate_zone_chunk64_with_termini(
                     ctx.cfg.compiled_biophys,
                     block_base_c + rel_base,
                     n,
                     active_mask,
                     ctx.active_zone_pred_mask,
+                    reqs,
                 )
             };
             let mut rem = alive_mask;
@@ -2409,11 +2695,12 @@ fn scan_centroid_block_no_residual_pred(
                 let rel_idx = rel_base + bit;
                 let raw_id = seq_offsets[rel_idx];
                 if (all_match_mask & (1u64 << bit)) != 0
-                    || biophys_eval.matches_cluster_centroid(
-                        block_base_c + rel_idx,
-                        raw_id as usize,
-                        centroid_lens[rel_idx],
-                    )
+                    || (ctx.cfg.termini.matches_soa(ctx.soa, raw_id as usize)
+                        && biophys_eval.matches_cluster_centroid(
+                            block_base_c + rel_idx,
+                            raw_id as usize,
+                            centroid_lens[rel_idx],
+                        ))
                 {
                     acc.push_id(raw_id);
                     *matched_cluster_count += 1;
@@ -2497,12 +2784,13 @@ where
                     continue;
                 }
             }
-            if !has_biophys
-                || biophys_eval.matches_cluster_centroid(
-                    block_base_c + rel_idx,
-                    raw_id as usize,
-                    hot_meta.centroid_len,
-                )
+            if cfg.termini.matches_soa(ctx.soa, raw_id as usize)
+                && (!has_biophys
+                    || biophys_eval.matches_cluster_centroid(
+                        block_base_c + rel_idx,
+                        raw_id as usize,
+                        hot_meta.centroid_len,
+                    ))
             {
                 acc.push_id(raw_id);
                 matched_cluster_count += 1;
@@ -2562,12 +2850,13 @@ where
         let mut mask = if zone_all_match {
             if n == 64 { u64::MAX } else { (1u64 << n) - 1 }
         } else {
-            ctx.soa.evaluate_chunk64_in_cluster(
+            ctx.soa.evaluate_chunk64_in_cluster_with_termini(
                 ctx.cfg.compiled_biophys,
                 ctx.seq_lens,
                 cur,
                 n,
                 cluster_mass_q,
+                ctx.cfg.termini.as_reqs(),
             )
         };
         if mask != 0
@@ -2750,14 +3039,14 @@ impl<'a> ZoneCoalesceState<'a> {
                 valid_mask
             };
             let some_len_active = some_raw_active & len_mask;
+            let reqs = cfg.termini.as_reqs();
             let some_matched = if some_len_active != 0 {
-                soa.evaluate_chunk64_masked_with_clusters(
+                SoaBiophysView::evaluate_chunk64_with_ctx(
                     cfg.compiled_biophys,
-                    seq_lens,
-                    base,
-                    n,
+                    SoaChunk64EvalCtx::new(soa, seq_lens, base, n)
+                        .with_clusters(self.cluster_seq_offsets)
+                        .with_termini(reqs.0, reqs.1),
                     some_len_active,
-                    self.cluster_seq_offsets,
                 )
             } else {
                 0
@@ -3133,6 +3422,45 @@ fn consume_zone_chunk64_fast_runs(
 }
 
 #[inline]
+fn consume_zone_chunk64_residual_members<FS>(
+    c_block: ClusterDirView<'_>,
+    block_base_c: usize,
+    rel_base: usize,
+    zone_masks: (u64, u64),
+    ctx: ClusterZoneScanCtx<'_>,
+    seq_pred: &FS,
+    state: &mut ZoneCoalesceState<'_>,
+) where
+    FS: Fn(SeqId, &RawSeqEntry) -> bool,
+{
+    let (mut rem, all_match_mask) = zone_masks;
+    while rem != 0 {
+        let bit = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let rel_idx = rel_base + bit;
+        let cmeta = c_block.hot_meta_at(rel_idx);
+        let is_all_match = (all_match_mask & (1u64 << bit)) != 0;
+        let _ = state.flush_all(ctx.soa, ctx.seq_lens, ctx.cfg);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "ClusterDir count is bounded by u32::MAX"
+        )]
+        if let Some(cluster_id) = ClusterId::new((block_base_c + rel_idx) as u32)
+            && scan_cluster_zone_member_chunks64(
+                cluster_id,
+                &cmeta,
+                is_all_match,
+                ctx,
+                seq_pred,
+                &mut state.acc,
+            )
+        {
+            state.matched_clusters += 1;
+        }
+    }
+}
+
+#[inline]
 fn filter_cluster_zone_and_seq_slice_full<FC, FS>(
     cluster_slice: ClusterDirView<'_>,
     superblocks: &[ClusterSuperblockSummary],
@@ -3158,7 +3486,11 @@ where
     }
     let has_seq_pred = cfg.has_seq_pred();
     let has_member_bounds = cfg.member_bounds.is_active();
-    if cfg.compiled_biophys.is_empty() && !has_seq_pred && !has_member_bounds {
+    if cfg.compiled_biophys.is_empty()
+        && !cfg.termini.is_active()
+        && !has_seq_pred
+        && !has_member_bounds
+    {
         return filter_cluster_seq_len_only_slice_full(
             cluster_slice,
             superblocks,
@@ -3171,6 +3503,7 @@ where
     let mut state = ZoneCoalesceState::new(ctx.view.clusters().seq_offsets());
     let bounds = cfg.cluster_bounds;
     let has_cluster_pred = cfg.has_cluster_pred();
+    let reqs = cfg.termini.as_reqs();
 
     let mut eval_block = |c_block: ClusterDirView<'_>, block_base_c: usize| {
         let mut rel_base = 0usize;
@@ -3187,12 +3520,13 @@ where
             );
 
             if active_cluster_mask != 0 {
-                let (alive_mask, all_match_mask) = ctx.soa.evaluate_zone_chunk64(
+                let (alive_mask, all_match_mask) = ctx.soa.evaluate_zone_chunk64_with_termini(
                     cfg.compiled_biophys,
                     block_base_c + rel_base,
                     n,
                     active_cluster_mask,
                     ctx.active_zone_pred_mask,
+                    reqs,
                 );
                 if !has_seq_pred && !has_member_bounds {
                     consume_zone_chunk64_fast_runs(
@@ -3204,31 +3538,15 @@ where
                         &mut state,
                     );
                 } else {
-                    let mut rem = alive_mask;
-                    while rem != 0 {
-                        let bit = rem.trailing_zeros() as usize;
-                        rem &= rem - 1;
-                        let rel_idx = rel_base + bit;
-                        let cmeta = c_block.hot_meta_at(rel_idx);
-                        let is_all_match = (all_match_mask & (1u64 << bit)) != 0;
-                        let _ = state.flush_all(ctx.soa, ctx.seq_lens, cfg);
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "ClusterDir count is bounded by u32::MAX"
-                        )]
-                        if let Some(cluster_id) = ClusterId::new((block_base_c + rel_idx) as u32)
-                            && scan_cluster_zone_member_chunks64(
-                                cluster_id,
-                                &cmeta,
-                                is_all_match,
-                                ctx,
-                                seq_pred,
-                                &mut state.acc,
-                            )
-                        {
-                            state.matched_clusters += 1;
-                        }
-                    }
+                    consume_zone_chunk64_residual_members(
+                        c_block,
+                        block_base_c,
+                        rel_base,
+                        (alive_mask, all_match_mask),
+                        ctx,
+                        seq_pred,
+                        &mut state,
+                    );
                 }
             }
             rel_base += n;
@@ -3305,12 +3623,13 @@ impl GallopChunk64Cache {
             self.seen_hits = self.seen_hits.saturating_add(1);
             if self.seen_hits >= GALLOP_CHUNK64_MIN_HITS {
                 let n = ctx.seq_lens.len().saturating_sub(block_base).min(64);
-                let mask = ctx.soa.evaluate_chunk64_in_cluster(
+                let mask = ctx.soa.evaluate_chunk64_in_cluster_with_termini(
                     cfg.compiled_biophys,
                     ctx.seq_lens,
                     block_base,
                     n,
                     cluster_mass_q,
+                    cfg.termini.as_reqs(),
                 );
                 self.cached_block_base = block_base;
                 self.cached_mass_q = cluster_mass_q;
@@ -3321,8 +3640,7 @@ impl GallopChunk64Cache {
             self.seen_block_base = block_base;
             self.seen_hits = 1;
         }
-        ctx.soa
-            .evaluate_member_with_mass(cfg.compiled_biophys, abs_idx, seq_len, cluster_mass_q)
+        ctx.matches_member_with_mass(abs_idx, seq_len, cluster_mass_q)
     }
 }
 
@@ -3361,12 +3679,7 @@ where
             if cfg.matches_seq_len(cmeta.centroid_len)
                 && pass_seq
                 && (params.zone_all_match
-                    || ctx.soa.evaluate_member_with_mass(
-                        cfg.compiled_biophys,
-                        abs_idx,
-                        cmeta.centroid_len,
-                        cluster_mass_q,
-                    ))
+                    || ctx.matches_member_with_mass(abs_idx, cmeta.centroid_len, cluster_mass_q))
             {
                 state.acc.push_id(params.first_cand);
                 matched = true;
@@ -3400,12 +3713,7 @@ where
                         .chunk_cache
                         .matches_biophys(ctx, abs_idx, seq_len, cluster_mass_q)
                 } else {
-                    ctx.soa.evaluate_member_with_mass(
-                        cfg.compiled_biophys,
-                        abs_idx,
-                        seq_len,
-                        cluster_mass_q,
-                    )
+                    ctx.matches_member_with_mass(abs_idx, seq_len, cluster_mass_q)
                 })
         {
             let pass_seq = if has_seq_pred {
@@ -3516,12 +3824,12 @@ where
         let zmatch = if cfg.has_cluster_pred() {
             let full_meta = slice.cluster_slice.get(rel_c).unwrap_or(cmeta);
             if cluster_pred(cluster_id, &full_meta) {
-                ctx.soa.evaluate_zone_at(cfg.compiled_biophys, abs_c)
+                ctx.evaluate_zone_at(abs_c)
             } else {
                 ZoneMatch::NoneMatch
             }
         } else {
-            ctx.soa.evaluate_zone_at(cfg.compiled_biophys, abs_c)
+            ctx.evaluate_zone_at(abs_c)
         };
 
         match zmatch {

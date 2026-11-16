@@ -4,7 +4,7 @@
 pub mod proptest_strategies;
 
 use pvault_core::blosum::decode_sub_rank;
-use pvault_core::types::{Residue, SubRank, TopologyMode};
+use pvault_core::types::{Residue, SubRank, TopologyMode, VaultEntityKind};
 pub use pvault_ingest::stockholm::{IngestCluster, IngestMember, parse_stockholm_stream};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
@@ -157,7 +157,8 @@ pub fn create_small_test_vault(
         "A0A003.1/1-12 MKVLWALLVTGA\n",
         "//\n"
     );
-    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let mut writer =
+        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
     parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |c| writer.add_cluster(c))?;
 
     let vault_path = temp_dir.join("test_web.pvault");

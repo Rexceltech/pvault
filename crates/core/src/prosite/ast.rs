@@ -67,6 +67,33 @@ impl TerminalAnchorSpec {
         !matches!(self, Self::Unanchored)
     }
 
+    /// Returns `true` iff this anchor constraint requires an intact biological N-terminus (`<` / `^`).
+    #[inline]
+    #[must_use]
+    pub const fn is_n_anchored(self) -> bool {
+        matches!(self, Self::NTerminal | Self::BothTermini)
+    }
+
+    /// Returns `true` iff this anchor constraint requires an intact biological C-terminus (`>` / `$`).
+    #[inline]
+    #[must_use]
+    pub const fn is_c_anchored(self) -> bool {
+        matches!(self, Self::CTerminal | Self::BothTermini)
+    }
+
+    /// Returns `true` iff `termini` satisfies the biological terminus intactness required by `self`
+    /// (`INV-TERMINUS-QUERY-PRE-POLARITY-3`).
+    #[inline]
+    #[must_use]
+    pub const fn is_satisfied_by(self, termini: crate::types::SequenceTermini) -> bool {
+        match self {
+            Self::Unanchored => true,
+            Self::NTerminal => termini.has_intact_n_term(),
+            Self::CTerminal => termini.has_intact_c_term(),
+            Self::BothTermini => termini.is_both_intact(),
+        }
+    }
+
     #[inline]
     #[must_use]
     pub(super) const fn merge(self, other: Self) -> Self {

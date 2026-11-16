@@ -8,7 +8,6 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_codec::delta_codec::{
     DeltaDecodeContext, accumulate_record_column_counts_with_lut, decode_delta_record_with_lut,
-    decode_record_to_a3m_sliced_with_lut_into, decode_record_to_a3m_with_lut_into,
     decode_record_to_aa_composition_with_lut,
     decode_record_to_centroid_columns_prefix_with_lut_into,
     decode_record_to_sequence_with_lut_into, encode_delta_record,
@@ -289,8 +288,11 @@ fn bench_cluster_visitors_1024_members(c: &mut Criterion) {
                     &fix.ent_bins,
                     pct_id,
                 );
-                decode_record_to_a3m_with_lut_into(&ctx, black_box(rec), &mut out)
-                    .expect("decode_record_to_a3m_with_lut_into");
+                let frame =
+                    pvault_codec::delta_codec::MemberFrameView::parse_unbounded(black_box(rec))
+                        .expect("parse_unbounded");
+                pvault_codec::delta_codec::decode_frame_to_a3m_with_lut_into(&ctx, frame, &mut out)
+                    .expect("decode_frame_to_a3m_with_lut_into");
                 total_bytes += out.len();
             }
             black_box(total_bytes)
@@ -342,8 +344,13 @@ fn bench_cluster_visitors_1024_members(c: &mut Criterion) {
                     &fix.ent_bins,
                     pct_id,
                 );
-                decode_record_to_a3m_sliced_with_lut_into(&ctx, black_box(rec), win, &mut out)
-                    .expect("decode_record_to_a3m_sliced_with_lut_into");
+                let frame =
+                    pvault_codec::delta_codec::MemberFrameView::parse_unbounded(black_box(rec))
+                        .expect("parse_unbounded");
+                pvault_codec::delta_codec::decode_frame_to_a3m_sliced_with_lut_into(
+                    &ctx, frame, win, &mut out,
+                )
+                .expect("decode_frame_to_a3m_sliced_with_lut_into");
                 total_bytes += out.len();
             }
             black_box(total_bytes)

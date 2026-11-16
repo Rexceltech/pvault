@@ -431,6 +431,7 @@ impl<S: VaultStorage> VaultService<S> {
             .map_or_else(Vec::new, |p3d| p3d.source_breakdown().to_vec());
 
         VaultOverviewDto {
+            entity_kind: view.entity_kind(),
             topology_mode: header.topology_mode,
             flags: header.flags,
             total_clusters: header.num_clusters,
@@ -498,15 +499,33 @@ impl<S: VaultStorage> VaultService<S> {
 
         let (spatial_conservation, bound_cofactors, cofactor_contact_positions) =
             self.compute_cluster_spatial_and_cofactors(cluster_id, &profile);
+        let (intact_n_term_count, intact_c_term_count) = match candidate_seqs {
+            None => self.reader.count_intact_termini_in_cluster(cluster_id),
+            Some(bm) => {
+                let mut n_cnt = 0u32;
+                let mut c_cnt = 0u32;
+                for raw_sid in bm.range(meta.seq_id_range()) {
+                    if let Some(sid) = SeqId::new(raw_sid) {
+                        let t = self.reader.seq_termini_at(sid);
+                        n_cnt += u32::from(t.has_intact_n_term());
+                        c_cnt += u32::from(t.has_intact_c_term());
+                    }
+                }
+                (n_cnt, c_cnt)
+            }
+        };
 
         Ok(ClusterInspectionDto {
             cluster_id: cluster_id.get(),
+            entity_kind: self.reader.entity_kind(),
             family_id,
             family_name,
             centroid_seq_id,
             centroid_accession,
             centroid_description,
             member_count: taxon_summary.evaluated_member_count,
+            intact_n_term_count,
+            intact_c_term_count,
             centroid_len: meta.centroid_len,
             mean_pct_id: taxon_summary.mean_pct_id,
             distinct_tax_count: taxon_summary.distinct_tax_count,

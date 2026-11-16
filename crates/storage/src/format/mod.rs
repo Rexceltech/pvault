@@ -12,18 +12,49 @@ use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
     CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterBiophysZone, ClusterDeltaOffset, ClusterId,
-    ClusterMemberRole, DELTA_CHECKPOINT_STRIDE, PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET,
+    ClusterMemberRole, DELTA_CHECKPOINT_STRIDE, LARGE_MEMBER_DELTA_ESCAPE_SENTINEL,
+    PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET, PVAULT30_LEGACY_MAGIC, PVSOA20_LEGACY_MAGIC,
     ProvenanceView, RawClusterDecodeMeta, RawClusterMeta, RawProvenanceBlock, RawSectionDescriptor,
-    RawSeqBiophys, RawSeqEntry, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId, SidecarHeader,
-    SidecarKind, aligned_cluster_centroid_lens_byte_len, aligned_cluster_decode_meta_byte_len,
-    aligned_cluster_seq_offsets_byte_len, aligned_member_delta_lens_byte_len,
-    aligned_member_u8_col_byte_len, aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len,
-    expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
+    RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId,
+    SidecarHeader, SidecarKind, VaultEntityKind, aligned_cluster_centroid_lens_byte_len,
+    aligned_cluster_decode_meta_byte_len, aligned_cluster_seq_offsets_byte_len,
+    aligned_member_delta_lens_byte_len, aligned_member_u8_col_byte_len,
+    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, expected_cluster_dir_byte_len,
+    expected_seq_dir_v2_byte_len, expected_seq_dir_v2_byte_len_with_escapes,
     expected_soa_biophys_index_byte_len,
 };
 pub use pvault_core::types::{PVAULT_MAGIC, RawVaultColumnStats};
 
-pub const PVPACK_MAGIC: [u8; 8] = *b"PVPACK10";
+pub const PVPACK_MAGIC: [u8; 8] = *b"PVPACK11";
+/// Legacy `PVPACK10` companion envelope magic accepted exclusively under
+/// [`BiophysSchemaPolicy::IgnoreMismatchForMerge`] during `merge-3d` `.p3d` quartet migration.
+pub const PVPACK10_LEGACY_MAGIC: [u8; 8] = *b"PVPACK10";
+
+/// `RawHeader.flags` bit (`1 << 0`) indicating Section 2 (`SeqDir`) carries a trailing
+/// 64-byte-aligned sparse `u32` escape table for `>= 65,535 B` member frames (`INV-SEQ-DIR-LARGE-RECORD-ESCAPE`).
+pub const HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS: u64 = 1 << 0;
+
+/// 64-byte header preceding the sparse `u32` large-delta escape entries at the tail of Section 2
+/// when [`HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS`] is set (`INV-SEQ-DIR-LARGE-RECORD-ESCAPE`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawLargeDeltaEscapeHeader {
+    pub count: u32,
+    pub reserved: [u8; 60],
+}
+
+const _: () = assert!(core::mem::size_of::<RawLargeDeltaEscapeHeader>() == 64);
+
+/// Sorted sparse `(non_centroid_idx, exact_byte_len)` entry resolving `0xFFFF` sentinels in
+/// `member_delta_lens` (`INV-SEQ-DIR-LARGE-RECORD-ESCAPE`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LargeDeltaEscapeEntry {
+    pub non_centroid_idx: u32,
+    pub exact_byte_len: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<LargeDeltaEscapeEntry>() == 8);
 pub const PAGE_ALIGN: usize = 4096;
 pub const CACHE_LINE_ALIGN: usize = 64;
 pub const HEADER_PAGE_BYTES: usize = 32 * 1024; // 32 KB Section 0
@@ -68,7 +99,8 @@ const _: () = assert!(core::mem::size_of::<BiophysSchemaPolicy>() == 1);
 pub struct RawHeader {
     pub magic: [u8; 8],
     pub topology_mode: u8,
-    pub pad: [u8; 7],
+    pub entity_kind: u8,
+    pub pad: [u8; 6],
     pub flags: u64,
     pub dataset_uuid: [u8; 16],
     pub num_seqs: u64,
@@ -177,7 +209,7 @@ pub fn compute_pvpack_footer_crc32c(ftr: &RawPvpackFooter) -> u32 {
 
 /// Validates a companion cold payload file (`*.pvpack` or `*.p3d.pack`) in $O(1)$ time against
 /// the parent hot index's `header_crc32c`, `payload_crc32c`, cardinalities, and optional
-/// `biological_digest`.
+/// `biological_digest` under strict `PVPACK11` rules.
 pub fn validate_pvpack_envelope(
     pack_bytes: &[u8],
     expected_header_crc32c: u32,
@@ -185,6 +217,29 @@ pub fn validate_pvpack_envelope(
     expected_seqs: u64,
     expected_clusters: u64,
     expected_bio_digest: Option<[u8; 32]>,
+) -> anyhow::Result<u64> {
+    validate_pvpack_envelope_with_policy(
+        pack_bytes,
+        expected_header_crc32c,
+        expected_payload_crc32c,
+        expected_seqs,
+        expected_clusters,
+        expected_bio_digest,
+        BiophysSchemaPolicy::Strict,
+    )
+}
+
+/// Validates a companion cold payload file (`*.pvpack` or `*.p3d.pack`), allowing `PVPACK10`
+/// envelopes exclusively when `biophys_policy == BiophysSchemaPolicy::IgnoreMismatchForMerge`
+/// (`INV-MERGE3D-SINGLETON-MIGRATION-1`).
+pub fn validate_pvpack_envelope_with_policy(
+    pack_bytes: &[u8],
+    expected_header_crc32c: u32,
+    expected_payload_crc32c: u32,
+    expected_seqs: u64,
+    expected_clusters: u64,
+    expected_bio_digest: Option<[u8; 32]>,
+    biophys_policy: BiophysSchemaPolicy,
 ) -> anyhow::Result<u64> {
     let min_bytes =
         core::mem::size_of::<RawPvpackHeader>() + core::mem::size_of::<RawPvpackFooter>();
@@ -195,7 +250,10 @@ pub fn validate_pvpack_envelope(
         );
     }
     let hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(&pack_bytes[..64]);
-    if hdr.magic != PVPACK_MAGIC {
+    let allow_legacy = matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge);
+    let valid_hdr_magic =
+        hdr.magic == PVPACK_MAGIC || (allow_legacy && hdr.magic == PVPACK10_LEGACY_MAGIC);
+    if !valid_hdr_magic {
         anyhow::bail!("Invalid companion pack header magic: {:?}", hdr.magic);
     }
     let actual_hdr_crc = compute_pvpack_header_crc32c(&hdr);
@@ -207,7 +265,7 @@ pub fn validate_pvpack_envelope(
     }
     let ftr_start = pack_bytes.len() - 64;
     let ftr: RawPvpackFooter = bytemuck::pod_read_unaligned(&pack_bytes[ftr_start..]);
-    if ftr.magic != PVPACK_MAGIC {
+    if ftr.magic != hdr.magic {
         anyhow::bail!("Invalid companion pack footer magic: {:?}", ftr.magic);
     }
     let actual_ftr_crc = compute_pvpack_footer_crc32c(&ftr);
@@ -630,7 +688,7 @@ impl<'a> ClusterDirView<'a> {
 
 /// Zero-copy planar domain view over Section 2 (`SeqDir`, `INV-SEQ-DIR-PLANAR-MEMBERS`):
 /// `pad64([u16; num_seqs])` + `pad64([u16; M])` + `pad64([u8; M])` + `pad64([u8; M])` +
-/// `pad64([ClusterDeltaOffset; ceil(M / 16)])`.
+/// `pad64([ClusterDeltaOffset; ceil(M / 16)])` (+ optional sparse `LargeDeltaEscapeEntry` table).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SeqDirView<'a> {
     seq_lens: &'a [u16],
@@ -638,10 +696,11 @@ pub struct SeqDirView<'a> {
     member_pct_id: &'a [u8],
     member_cov: &'a [u8],
     checkpoints: &'a [ClusterDeltaOffset],
+    escape_entries: &'a [LargeDeltaEscapeEntry],
 }
 
 impl<'a> SeqDirView<'a> {
-    /// Constructs a [`SeqDirView`] from pre-validated planar slices.
+    /// Constructs a [`SeqDirView`] from pre-validated planar slices (with no escape entries).
     #[inline]
     #[must_use]
     pub const fn new(
@@ -657,6 +716,28 @@ impl<'a> SeqDirView<'a> {
             member_pct_id,
             member_cov,
             checkpoints,
+            escape_entries: &[],
+        }
+    }
+
+    /// Constructs a [`SeqDirView`] including sparse large-delta escape entries.
+    #[inline]
+    #[must_use]
+    pub const fn with_escapes(
+        seq_lens: &'a [u16],
+        member_delta_lens: &'a [u16],
+        member_pct_id: &'a [u8],
+        member_cov: &'a [u8],
+        checkpoints: &'a [ClusterDeltaOffset],
+        escape_entries: &'a [LargeDeltaEscapeEntry],
+    ) -> Self {
+        Self {
+            seq_lens,
+            member_delta_lens,
+            member_pct_id,
+            member_cov,
+            checkpoints,
+            escape_entries,
         }
     }
 
@@ -692,13 +773,35 @@ impl<'a> SeqDirView<'a> {
 
     #[inline]
     #[must_use]
+    pub const fn escape_entries(self) -> &'a [LargeDeltaEscapeEntry] {
+        self.escape_entries
+    }
+
+    #[inline]
+    #[must_use]
     pub fn seq_len(self, seq_id: SeqId) -> Option<u16> {
         self.seq_lens.get(seq_id.get() as usize).copied()
     }
 
-    /// Resolves `(local_delta_len, pct_id_to_centroid, cov_to_centroid)` for a non-centroid member
-    /// `seq_id` belonging to `cluster_id` (`first_seq_id < seq_id < multi_member_seq_end`) in $O(1)$
-    /// via `nc_idx = seq_id - cluster_id - 1`.
+    /// Resolves the exact `u32` byte length for non-centroid `nc_idx` given its `u16` slot `raw_dlen`,
+    /// binary-searching `escape_entries` only when `raw_dlen == 0xFFFF` (`INV-SEQ-DIR-LARGE-RECORD-ESCAPE`).
+    #[inline]
+    #[must_use]
+    pub fn resolve_member_exact_delta_len(self, nc_idx: usize, raw_dlen: u16) -> Option<u32> {
+        if raw_dlen != LARGE_MEMBER_DELTA_ESCAPE_SENTINEL {
+            return Some(u32::from(raw_dlen));
+        }
+        let nc_u32 = u32::try_from(nc_idx).ok()?;
+        let pos = self
+            .escape_entries
+            .binary_search_by_key(&nc_u32, |e| e.non_centroid_idx)
+            .ok()?;
+        Some(self.escape_entries[pos].exact_byte_len)
+    }
+
+    /// Resolves `(exact_delta_len, pct_id_to_centroid, cov_to_centroid)` for a non-centroid member
+    /// `seq_id` belonging to `cluster_id` (`first_seq_id < seq_id < multi_member_seq_end`) via
+    /// `nc_idx = seq_id - cluster_id - 1`.
     #[inline]
     #[must_use]
     pub fn member_delta_attrs(
@@ -706,20 +809,22 @@ impl<'a> SeqDirView<'a> {
         seq_id: SeqId,
         cluster_id: ClusterId,
         first_seq_id: u32,
-    ) -> Option<(u16, u8, u8)> {
+    ) -> Option<(u32, u8, u8)> {
         let raw_id = seq_id.get();
         if raw_id <= first_seq_id {
             return None;
         }
         let nc_idx = raw_id.checked_sub(cluster_id.get().checked_add(1)?)? as usize;
-        let &delta_len = self.member_delta_lens.get(nc_idx)?;
+        let &raw_delta_len = self.member_delta_lens.get(nc_idx)?;
+        let exact_delta_len = self.resolve_member_exact_delta_len(nc_idx, raw_delta_len)?;
         let &pct_id = self.member_pct_id.get(nc_idx)?;
         let &cov = self.member_cov.get(nc_idx)?;
-        Some((delta_len, pct_id, cov))
+        Some((exact_delta_len, pct_id, cov))
     }
 
     /// Resolves the intra-cluster byte offset for `seq_id` (belonging to multi-member `cluster_id`
-    /// starting at `first_seq_id`) in **at most 15 contiguous `u16` additions (`< 3 ns`)**.
+    /// starting at `first_seq_id`) in **at most 15 contiguous `u16` additions (`< 3 ns`)** when
+    /// `escape_entries` is empty, and exact `u32` escape-aware arithmetic otherwise.
     #[inline]
     #[must_use]
     pub fn delta_offset(
@@ -751,8 +856,21 @@ impl<'a> SeqDirView<'a> {
             (0u32, first_nc_idx)
         };
 
-        for &dlen in &self.member_delta_lens[scan_start..nc_idx] {
-            offset = offset.saturating_add(u32::from(dlen));
+        if self.escape_entries.is_empty() {
+            for &dlen in &self.member_delta_lens[scan_start..nc_idx] {
+                if dlen == LARGE_MEMBER_DELTA_ESCAPE_SENTINEL {
+                    return None;
+                }
+                offset = offset.checked_add(u32::from(dlen))?;
+            }
+        } else {
+            for (step, &dlen) in self.member_delta_lens[scan_start..nc_idx]
+                .iter()
+                .enumerate()
+            {
+                let exact = self.resolve_member_exact_delta_len(scan_start + step, dlen)?;
+                offset = offset.checked_add(exact)?;
+            }
         }
         Some(ClusterDeltaOffset(offset))
     }
@@ -968,6 +1086,133 @@ pub fn simulate_stale_p3d_p1d_section6(p3d_path: &std::path::Path) -> anyhow::Re
     Ok(())
 }
 
+#[doc(hidden)]
+fn rewrite_pack_to_pvpack10(
+    pack_path: &std::path::Path,
+    new_header_crc32c: Option<u32>,
+) -> anyhow::Result<()> {
+    let mut pack_bytes = std::fs::read(pack_path)?;
+    let hdr_slice = pack_bytes
+        .get(..64)
+        .ok_or_else(|| anyhow::anyhow!(".pvpack smaller than RawPvpackHeader"))?;
+    let mut pack_hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(hdr_slice);
+    pack_hdr.magic = PVPACK10_LEGACY_MAGIC;
+    if let Some(hcrc) = new_header_crc32c {
+        pack_hdr.header_crc32c = hcrc;
+    }
+    pack_hdr.pack_header_crc32c = compute_pvpack_header_crc32c(&pack_hdr);
+    pack_bytes[..64].copy_from_slice(bytemuck::bytes_of(&pack_hdr));
+
+    let ftr_start = pack_bytes
+        .len()
+        .checked_sub(64)
+        .ok_or_else(|| anyhow::anyhow!(".pvpack smaller than RawPvpackFooter"))?;
+    let mut pack_ftr: RawPvpackFooter = bytemuck::pod_read_unaligned(
+        pack_bytes
+            .get(ftr_start..)
+            .ok_or_else(|| anyhow::anyhow!(".pvpack footer out of bounds"))?,
+    );
+    pack_ftr.magic = PVPACK10_LEGACY_MAGIC;
+    if let Some(hcrc) = new_header_crc32c {
+        pack_ftr.header_crc32c = hcrc;
+    }
+    pack_ftr.footer_crc32c = compute_pvpack_footer_crc32c(&pack_ftr);
+    pack_bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&pack_ftr));
+    std::fs::write(pack_path, &pack_bytes)?;
+    Ok(())
+}
+
+/// Test-support helper that downgrades a `SplitPvpack` `.pvault` / `.p1d` (+ `.pvpack`) pair in-place
+/// to genuine legacy `PVAULT30` + `PVPACK10` + `PVSOA20` with self-consistent CRC32C envelopes,
+/// returning the updated Section 0 `header_crc32c`.
+#[doc(hidden)]
+pub fn simulate_legacy_pvault30_vault(pvault_path: &std::path::Path) -> anyhow::Result<u32> {
+    let mut bytes = std::fs::read(pvault_path)?;
+    let hdr_len = core::mem::size_of::<RawHeader>();
+    let hdr_slice = bytes
+        .get(..hdr_len)
+        .ok_or_else(|| anyhow::anyhow!(".pvault smaller than RawHeader"))?;
+    let mut header: RawHeader = bytemuck::pod_read_unaligned(hdr_slice);
+    let sec6 = *header.descriptor(SectionKind::BiophysIndex);
+    let sec6_off = usize::try_from(sec6.offset)?;
+    let soa_hdr_end = sec6_off
+        .checked_add(320)
+        .ok_or_else(|| anyhow::anyhow!("Section 6 header overflow"))?;
+    let soa_slice = bytes
+        .get(sec6_off..soa_hdr_end)
+        .ok_or_else(|| anyhow::anyhow!("Section 6 header out of bounds"))?;
+    let mut soa_hdr: RawSoaBiophysHeader = bytemuck::pod_read_unaligned(soa_slice);
+    let legacy_sec6_len = usize::try_from(soa_hdr.intact_n_term_bits_offset)?;
+    anyhow::ensure!(legacy_sec6_len >= 320, "invalid legacy Section 6 length");
+
+    soa_hdr.magic = PVSOA20_LEGACY_MAGIC;
+    soa_hdr.intact_n_term_bits_offset = 0;
+    soa_hdr.intact_c_term_bits_offset = 0;
+    soa_hdr.cluster_termini_zones_offset = 0;
+    bytes[sec6_off..soa_hdr_end].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
+    let new_sec6_end = sec6_off
+        .checked_add(legacy_sec6_len)
+        .ok_or_else(|| anyhow::anyhow!("legacy Section 6 end overflow"))?;
+    bytes.truncate(new_sec6_end);
+
+    let sec6_crc = crc32c::crc32c(
+        bytes
+            .get(sec6_off..)
+            .ok_or_else(|| anyhow::anyhow!("legacy Section 6 slice out of bounds"))?,
+    );
+    header.magic = PVAULT30_LEGACY_MAGIC;
+    header.entity_kind = 0;
+    header.descriptor_mut(SectionKind::BiophysIndex).byte_len = u64::try_from(legacy_sec6_len)?;
+    header.descriptor_mut(SectionKind::BiophysIndex).crc32c = sec6_crc;
+    let new_hdr_crc = compute_header_crc32c(&header);
+    header.descriptor_mut(SectionKind::Header).crc32c = new_hdr_crc;
+    bytes[..hdr_len].copy_from_slice(bytemuck::bytes_of(&header));
+
+    let mut footer = RawFooter {
+        magic: PVAULT30_LEGACY_MAGIC,
+        index_total_bytes: u64::try_from(bytes.len())?,
+        num_seqs: header.num_seqs,
+        num_clusters: header.num_clusters,
+        total_residues: header.total_residues,
+        header_crc32c: new_hdr_crc,
+        footer_crc32c: 0,
+        reserved: [0u8; 16],
+    };
+    footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..44]);
+    bytes.extend_from_slice(bytemuck::bytes_of(&footer));
+    std::fs::write(pvault_path, &bytes)?;
+
+    let pack_path = pvpack_companion_path(pvault_path);
+    if pack_path.exists() {
+        rewrite_pack_to_pvpack10(&pack_path, Some(new_hdr_crc))?;
+    }
+    Ok(new_hdr_crc)
+}
+
+/// Test-support helper that downgrades all 4 files of a `.p3d` quartet (`<stem>.p3d`, `<stem>.p3d.pack`,
+/// `<stem>.p3d.p1d`, `<stem>.p3d.p1d.pvpack`) in-place to genuine legacy `PVAULT30` + `PVPACK10` + `PVSOA20`
+/// with valid CRC32C envelopes for `merge-3d` zero-redecode migration regression tests.
+#[doc(hidden)]
+pub fn simulate_legacy_pvault30_p3d_quartet(p3d_path: &std::path::Path) -> anyhow::Result<()> {
+    let p1d_path = p3d_p1d_companion_path(p3d_path);
+    let new_p1d_hdr_crc = simulate_legacy_pvault30_vault(&p1d_path)?;
+
+    let mut p3d_bytes = std::fs::read(p3d_path)?;
+    let sidecar_slice = p3d_bytes
+        .get(..64)
+        .ok_or_else(|| anyhow::anyhow!(".p3d smaller than SidecarHeader"))?;
+    let mut sidecar: SidecarHeader = bytemuck::pod_read_unaligned(sidecar_slice);
+    sidecar.parent_p1d_crc32c = new_p1d_hdr_crc;
+    let new_sidecar_crc = compute_sidecar_header_crc32c(&sidecar);
+    sidecar.header_crc32c = new_sidecar_crc;
+    p3d_bytes[..64].copy_from_slice(bytemuck::bytes_of(&sidecar));
+    std::fs::write(p3d_path, &p3d_bytes)?;
+
+    let p3d_pack = p3d_pack_companion_path(p3d_path);
+    rewrite_pack_to_pvpack10(&p3d_pack, None)?;
+    Ok(())
+}
+
 /// Exponential galloping search over a monotonic `u32` `seq_offsets` slice (`len = K + 1`)
 /// returning the largest cluster index `rel < K` such that `seq_offsets[rel] <= raw_id`
 /// (`INV-SORT-CLUSTER-GALLOP-11`, `INV-CLUSTER-DIR-HOT-CSR`).
@@ -1018,6 +1263,7 @@ pub struct SequentialClusterMemberCursor<'a> {
     cluster_cov: &'a [u8],
     cluster_id: ClusterId,
     first_seq_id: u32,
+    first_nc_idx: usize,
     expected_next_raw_id: u32,
     running_delta_offset: u32,
 }
@@ -1037,6 +1283,9 @@ impl SequentialClusterMemberCursor<'_> {
         }
         let d_idx = rel_idx - 1;
         let &delta_len = self.cluster_delta_lens.get(d_idx)?;
+        let exact_len = self
+            .seq_dir
+            .resolve_member_exact_delta_len(self.first_nc_idx + d_idx, delta_len)?;
         let &pct_id = self.cluster_pct_id.get(d_idx)?;
         let offset = if raw_id == self.expected_next_raw_id {
             ClusterDeltaOffset(self.running_delta_offset)
@@ -1046,12 +1295,12 @@ impl SequentialClusterMemberCursor<'_> {
                 .delta_offset(seq_id, self.cluster_id, self.first_seq_id)?
         };
         self.expected_next_raw_id = raw_id.saturating_add(1);
-        self.running_delta_offset = offset.as_u32().saturating_add(u32::from(delta_len));
+        self.running_delta_offset = offset.as_u32().saturating_add(exact_len);
         Some((
             pct_id,
             ClusterMemberRole::DeltaRecord {
                 offset,
-                byte_len: delta_len,
+                byte_len: exact_len,
             },
         ))
     }
@@ -1076,6 +1325,9 @@ impl SequentialClusterMemberCursor<'_> {
         }
         let d_idx = rel_idx - 1;
         let &delta_len = self.cluster_delta_lens.get(d_idx)?;
+        let exact_len = self
+            .seq_dir
+            .resolve_member_exact_delta_len(self.first_nc_idx + d_idx, delta_len)?;
         let &pct_id = self.cluster_pct_id.get(d_idx)?;
         let &cov = self.cluster_cov.get(d_idx)?;
         let offset = if raw_id == self.expected_next_raw_id {
@@ -1085,7 +1337,7 @@ impl SequentialClusterMemberCursor<'_> {
                 .delta_offset(seq_id, self.cluster_id, self.first_seq_id)?
         };
         self.expected_next_raw_id = raw_id.saturating_add(1);
-        self.running_delta_offset = offset.as_u32().saturating_add(u32::from(delta_len));
+        self.running_delta_offset = offset.as_u32().saturating_add(exact_len);
         Some((
             RawSeqEntry {
                 seq_len,
@@ -1095,7 +1347,7 @@ impl SequentialClusterMemberCursor<'_> {
             },
             ClusterMemberRole::DeltaRecord {
                 offset,
-                byte_len: delta_len,
+                byte_len: exact_len,
             },
         ))
     }
@@ -1132,7 +1384,22 @@ impl<'a> PinnedIndexView<'a> {
             .map_err(|e| anyhow::anyhow!("Unaligned or invalid RawHeader: {e}"))?;
 
         if header.magic != PVAULT_MAGIC {
-            anyhow::bail!("Invalid .pvault magic: {:?}", header.magic);
+            if header.magic == PVAULT30_LEGACY_MAGIC
+                && matches!(biophys_policy, BiophysSchemaPolicy::IgnoreMismatchForMerge)
+            {
+                if header.num_multi_clusters != 0 || header.multi_member_seq_end != 0 {
+                    anyhow::bail!(
+                        "Legacy PVAULT30 migration is restricted to singleton .p3d.p1d companions (got num_multi_clusters={}, multi_member_seq_end={})",
+                        header.num_multi_clusters,
+                        header.multi_member_seq_end
+                    );
+                }
+            } else {
+                anyhow::bail!("Invalid .pvault magic: {:?}", header.magic);
+            }
+        }
+        if VaultEntityKind::from_u8(header.entity_kind).is_none() {
+            anyhow::bail!("Invalid RawHeader.entity_kind: {}", header.entity_kind);
         }
 
         // Always verify Section 0 Header CRC32C (< 2 us for 18 KB header)
@@ -1232,7 +1499,9 @@ impl<'a> PinnedIndexView<'a> {
         let seq_bytes = slice_fast(SectionKind::SeqDir);
         let num_seqs = header.num_seqs as usize;
         let num_non_centroids = (header.multi_member_seq_end - header.num_multi_clusters) as usize;
-        let seq_dir = Self::build_validated_seq_dir(seq_bytes, num_seqs, num_non_centroids);
+        let has_large_deltas = (header.flags & HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS) != 0;
+        let seq_dir =
+            Self::build_validated_seq_dir(seq_bytes, num_seqs, num_non_centroids, has_large_deltas);
 
         let metadata_arena = slice_fast(SectionKind::MetadataArena);
         let syncmer_arena = slice_fast(SectionKind::SyncmerIndex);
@@ -1248,7 +1517,7 @@ impl<'a> PinnedIndexView<'a> {
                 BiophysIndexView { soa: None }
             } else {
                 BiophysIndexView {
-                    soa: SoaBiophysView::from_bytes(biophys_bytes, num_seqs, num_multi),
+                    soa: SoaBiophysView::from_validated_bytes(biophys_bytes, num_seqs, num_multi),
                 }
             };
 
@@ -1293,10 +1562,12 @@ impl<'a> PinnedIndexView<'a> {
         seq_bytes: &'a [u8],
         num_seqs: usize,
         num_non_centroids: usize,
+        has_large_deltas: bool,
     ) -> SeqDirView<'a> {
         if seq_bytes.is_empty() {
             return SeqDirView::default();
         }
+        let base_bytes = expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids);
         let lens_byte_len = num_seqs * core::mem::size_of::<u16>();
         let dlens_start = aligned_seq_lens_byte_len(num_seqs);
         let dlens_byte_len = num_non_centroids * core::mem::size_of::<u16>();
@@ -1311,6 +1582,22 @@ impl<'a> PinnedIndexView<'a> {
         let pct_bytes = &seq_bytes[pct_start..pct_start + num_non_centroids];
         let cov_bytes = &seq_bytes[cov_start..cov_start + num_non_centroids];
         let cp_bytes = &seq_bytes[cp_start..cp_start + cp_byte_len];
+        let escape_entries: &'a [LargeDeltaEscapeEntry] = if has_large_deltas
+            && seq_bytes.len() >= base_bytes + 64
+        {
+            let hdr: &'a RawLargeDeltaEscapeHeader =
+                bytemuck::from_bytes(&seq_bytes[base_bytes..base_bytes + 64]);
+            let entries_start = base_bytes + 64;
+            let entries_byte_len =
+                (hdr.count as usize) * core::mem::size_of::<LargeDeltaEscapeEntry>();
+            if entries_byte_len == 0 {
+                &[]
+            } else {
+                bytemuck::cast_slice(&seq_bytes[entries_start..entries_start + entries_byte_len])
+            }
+        } else {
+            &[]
+        };
         SeqDirView {
             seq_lens: if lens_bytes.is_empty() {
                 &[]
@@ -1329,6 +1616,7 @@ impl<'a> PinnedIndexView<'a> {
             } else {
                 bytemuck::cast_slice(cp_bytes)
             },
+            escape_entries,
         }
     }
 
@@ -1416,6 +1704,115 @@ impl<'a> PinnedIndexView<'a> {
         ))
     }
 
+    fn parse_seq_dir_escape_table(
+        bytes: &'a [u8],
+        base_bytes: usize,
+        num_seqs: usize,
+        num_non_centroids: usize,
+        member_delta_lens: &[u16],
+        has_escape_flag: bool,
+        verify_full_bijection: bool,
+    ) -> anyhow::Result<&'a [LargeDeltaEscapeEntry]> {
+        if !has_escape_flag {
+            if bytes.len() != base_bytes {
+                anyhow::bail!(
+                    "Section 2 (Sequence Directory) byte length {} != expected {} for {num_seqs} sequences and {num_non_centroids} non-centroids",
+                    bytes.len(),
+                    base_bytes
+                );
+            }
+            if verify_full_bijection
+                && member_delta_lens.contains(&LARGE_MEMBER_DELTA_ESCAPE_SENTINEL)
+            {
+                anyhow::bail!(
+                    "Section 2 contains 0xFFFF large-delta sentinel without HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS"
+                );
+            }
+            return Ok(&[]);
+        }
+
+        let hdr_end = base_bytes
+            .checked_add(core::mem::size_of::<RawLargeDeltaEscapeHeader>())
+            .ok_or_else(|| anyhow::anyhow!("Section 2 escape header offset overflow"))?;
+        let hdr_slice = bytes.get(base_bytes..hdr_end).ok_or_else(|| {
+            anyhow::anyhow!("Section 2 truncated before RawLargeDeltaEscapeHeader")
+        })?;
+        let esc_hdr: &'a RawLargeDeltaEscapeHeader = bytemuck::try_from_bytes(hdr_slice)
+            .map_err(|e| anyhow::anyhow!("Section 2 RawLargeDeltaEscapeHeader cast error: {e}"))?;
+        if esc_hdr.count == 0 {
+            anyhow::bail!(
+                "Section 2 sets HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS with escape count == 0"
+            );
+        }
+        if esc_hdr.reserved != [0u8; 60] {
+            anyhow::bail!("Section 2 RawLargeDeltaEscapeHeader has non-zero reserved bytes");
+        }
+        let escape_count = esc_hdr.count as usize;
+        let expected_total =
+            expected_seq_dir_v2_byte_len_with_escapes(num_seqs, num_non_centroids, escape_count);
+        if bytes.len() != expected_total {
+            anyhow::bail!(
+                "Section 2 (Sequence Directory) byte length {} != expected {} for {escape_count} escape entries",
+                bytes.len(),
+                expected_total
+            );
+        }
+        let entries_byte_len = escape_count
+            .checked_mul(core::mem::size_of::<LargeDeltaEscapeEntry>())
+            .ok_or_else(|| anyhow::anyhow!("Section 2 escape entries byte_len overflow"))?;
+        let entries_end = hdr_end
+            .checked_add(entries_byte_len)
+            .ok_or_else(|| anyhow::anyhow!("Section 2 escape entries end overflow"))?;
+        let entries: &'a [LargeDeltaEscapeEntry] =
+            bytemuck::try_cast_slice(&bytes[hdr_end..entries_end])
+                .map_err(|e| anyhow::anyhow!("Section 2 escape_entries slice cast error: {e}"))?;
+        if bytes[entries_end..].iter().any(|&b| b != 0) {
+            anyhow::bail!("Section 2 escape_entries trailing padding must be zeroed");
+        }
+        let mut prev_idx: Option<u32> = None;
+        for entry in entries {
+            if let Some(prev) = prev_idx
+                && entry.non_centroid_idx <= prev
+            {
+                anyhow::bail!(
+                    "Section 2 escape_entries not strictly ascending ({prev} >= {})",
+                    entry.non_centroid_idx
+                );
+            }
+            prev_idx = Some(entry.non_centroid_idx);
+            let nc_idx = entry.non_centroid_idx as usize;
+            if nc_idx >= num_non_centroids {
+                anyhow::bail!(
+                    "Section 2 escape non_centroid_idx {nc_idx} >= num_non_centroids {num_non_centroids}"
+                );
+            }
+            if entry.exact_byte_len < u32::from(LARGE_MEMBER_DELTA_ESCAPE_SENTINEL) {
+                anyhow::bail!(
+                    "Section 2 escape exact_byte_len {} < 65535",
+                    entry.exact_byte_len
+                );
+            }
+            if member_delta_lens[nc_idx] != LARGE_MEMBER_DELTA_ESCAPE_SENTINEL {
+                anyhow::bail!(
+                    "Section 2 escape entry at {nc_idx} missing 0xFFFF sentinel in member_delta_lens (got {})",
+                    member_delta_lens[nc_idx]
+                );
+            }
+        }
+        if verify_full_bijection {
+            let sentinel_count = member_delta_lens
+                .iter()
+                .filter(|&&d| d == LARGE_MEMBER_DELTA_ESCAPE_SENTINEL)
+                .count();
+            if sentinel_count != escape_count {
+                anyhow::bail!(
+                    "Section 2 0xFFFF sentinel count {sentinel_count} != escape_count {escape_count}"
+                );
+            }
+        }
+        Ok(entries)
+    }
+
     fn parse_seq_dir_section(
         raw: &'a [u8],
         header: &RawHeader,
@@ -1424,15 +1821,19 @@ impl<'a> PinnedIndexView<'a> {
         let bytes = Self::slice_section(raw, header, SectionKind::SeqDir, policy)?;
         let num_seqs = header.num_seqs as usize;
         let num_non_centroids = (header.multi_member_seq_end - header.num_multi_clusters) as usize;
-        let expected_bytes = expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids);
-        if bytes.len() != expected_bytes {
+        let base_bytes = expected_seq_dir_v2_byte_len(num_seqs, num_non_centroids);
+        let has_escape_flag = (header.flags & HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS) != 0;
+        if bytes.len() < base_bytes {
             anyhow::bail!(
-                "Section 2 (Sequence Directory) byte length {} != expected {} for {num_seqs} sequences and {num_non_centroids} non-centroids",
+                "Section 2 (Sequence Directory) byte length {} < minimum {} for {num_seqs} sequences and {num_non_centroids} non-centroids",
                 bytes.len(),
-                expected_bytes
+                base_bytes
             );
         }
         if bytes.is_empty() {
+            if has_escape_flag {
+                anyhow::bail!("Empty Section 2 cannot set HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS");
+            }
             return Ok(SeqDirView::default());
         }
         let lens_byte_len = num_seqs * core::mem::size_of::<u16>();
@@ -1469,12 +1870,23 @@ impl<'a> PinnedIndexView<'a> {
             bytemuck::try_cast_slice(cp_bytes)
                 .map_err(|e| anyhow::anyhow!("SeqDir checkpoints slice cast error: {e}"))?
         };
+        let verify_full_bijection = policy.should_verify_all() || num_non_centroids <= 65_536;
+        let escape_entries = Self::parse_seq_dir_escape_table(
+            bytes,
+            base_bytes,
+            num_seqs,
+            num_non_centroids,
+            member_delta_lens,
+            has_escape_flag,
+            verify_full_bijection,
+        )?;
         Ok(SeqDirView {
             seq_lens,
             member_delta_lens,
             member_pct_id: pct_bytes,
             member_cov: cov_bytes,
             checkpoints,
+            escape_entries,
         })
     }
 
@@ -1537,6 +1949,16 @@ impl<'a> PinnedIndexView<'a> {
     #[must_use]
     pub const fn header(&self) -> &'a RawHeader {
         self.header
+    }
+
+    /// Biological entity granularity (`FullLengthProtein` vs `DomainSlice`) stored in Section 0 `RawHeader`.
+    #[inline]
+    #[must_use]
+    pub const fn entity_kind(&self) -> VaultEntityKind {
+        match VaultEntityKind::from_u8(self.header.entity_kind) {
+            Some(kind) => kind,
+            None => VaultEntityKind::FullLengthProtein,
+        }
     }
 
     /// Zero-copy planar view of multi-member cluster records (`0..num_multi_clusters`) in Section 1 (`ClusterDir`).
@@ -1616,12 +2038,13 @@ impl<'a> PinnedIndexView<'a> {
                 cov_to_centroid: 100,
             })
         } else {
-            let (local_delta_len, pct_id_to_centroid, cov_to_centroid) = self
+            let (exact_delta_len, pct_id_to_centroid, cov_to_centroid) = self
                 .seq_dir
                 .member_delta_attrs(seq_id, cluster_id, first_seq_id)?;
             Some(RawSeqEntry {
                 seq_len,
-                local_delta_len,
+                local_delta_len: u16::try_from(exact_delta_len)
+                    .unwrap_or(LARGE_MEMBER_DELTA_ESCAPE_SENTINEL),
                 pct_id_to_centroid,
                 cov_to_centroid,
             })
@@ -1762,13 +2185,23 @@ impl<'a> PinnedIndexView<'a> {
                 ClusterMemberRole::Centroid,
             ));
         }
-        let entry = self.seq_entry_in_cluster(cluster_id, cluster_meta.first_seq_id, seq_id)?;
+        let seq_len = self.seq_dir.seq_len(seq_id)?;
+        let (exact_delta_len, pct_id_to_centroid, cov_to_centroid) = self
+            .seq_dir
+            .member_delta_attrs(seq_id, cluster_id, cluster_meta.first_seq_id)?;
         let offset = self
             .seq_dir
             .delta_offset(seq_id, cluster_id, cluster_meta.first_seq_id)?;
+        let entry = RawSeqEntry {
+            seq_len,
+            local_delta_len: u16::try_from(exact_delta_len)
+                .unwrap_or(LARGE_MEMBER_DELTA_ESCAPE_SENTINEL),
+            pct_id_to_centroid,
+            cov_to_centroid,
+        };
         let role = ClusterMemberRole::DeltaRecord {
             offset,
-            byte_len: entry.local_delta_len,
+            byte_len: exact_delta_len,
         };
         Some((entry, role))
     }
@@ -1789,23 +2222,25 @@ impl<'a> PinnedIndexView<'a> {
         let end_idx = (range_end as usize).min(lens.len());
         let cluster_seq_lens = &lens[start_idx..end_idx];
 
-        let (cluster_delta_lens, cluster_pct_id, cluster_cov) = if cluster_meta.member_count > 1
-            && u64::from(first_seq_id) < self.header.multi_member_seq_end
-            && let Some(first_nc) = first_seq_id.checked_sub(cluster_id.get())
-        {
-            let dlens = self.seq_dir.member_delta_lens;
-            let nc_start = (first_nc as usize).min(dlens.len());
-            let nc_end = nc_start
-                .saturating_add((cluster_meta.member_count - 1) as usize)
-                .min(dlens.len());
-            (
-                &dlens[nc_start..nc_end],
-                &self.seq_dir.member_pct_id[nc_start..nc_end],
-                &self.seq_dir.member_cov[nc_start..nc_end],
-            )
-        } else {
-            (&[][..], &[][..], &[][..])
-        };
+        let (first_nc_idx, cluster_delta_lens, cluster_pct_id, cluster_cov) =
+            if cluster_meta.member_count > 1
+                && u64::from(first_seq_id) < self.header.multi_member_seq_end
+                && let Some(first_nc) = first_seq_id.checked_sub(cluster_id.get())
+            {
+                let dlens = self.seq_dir.member_delta_lens;
+                let nc_start = (first_nc as usize).min(dlens.len());
+                let nc_end = nc_start
+                    .saturating_add((cluster_meta.member_count - 1) as usize)
+                    .min(dlens.len());
+                (
+                    nc_start,
+                    &dlens[nc_start..nc_end],
+                    &self.seq_dir.member_pct_id[nc_start..nc_end],
+                    &self.seq_dir.member_cov[nc_start..nc_end],
+                )
+            } else {
+                (0usize, &[][..], &[][..], &[][..])
+            };
 
         SequentialClusterMemberCursor {
             seq_dir: self.seq_dir,
@@ -1815,6 +2250,7 @@ impl<'a> PinnedIndexView<'a> {
             cluster_cov,
             cluster_id,
             first_seq_id,
+            first_nc_idx,
             expected_next_raw_id: first_seq_id.saturating_add(1),
             running_delta_offset: 0,
         }

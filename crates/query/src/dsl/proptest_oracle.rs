@@ -98,10 +98,14 @@ fn extract_oracle_rows(reader: &Arc<VaultReader<LocalMmapStorage>>) -> Vec<Oracl
             let exact_longest_idr = if longest_idr_q < 255 {
                 u16::from(longest_idr_q)
             } else {
+                let sid = SeqId::new(dto.seq_id).expect("valid seq_id");
                 let decoded = reader
-                    .decode_sequence(SeqId::new(dto.seq_id).expect("valid seq_id"))
+                    .decode_sequence(sid)
                     .expect("decode sequence for exact_longest_idr");
-                pvault_core::biophysics::longest_idr_seg20(&decoded)
+                pvault_core::biophysics::longest_idr_seg20_with_termini(
+                    &decoded,
+                    reader.seq_termini_at(sid),
+                )
             };
             rows.push(OracleRow {
                 raw_biophys: soa.raw_seq_biophys(idx),
@@ -173,6 +177,8 @@ fn eval_field_predicate_row(pred: &FieldPredicate, row: &OracleRow) -> bool {
         FieldPredicate::PctId(p) => p.matches_ord(Percentage::clamped(d.pct_id_to_centroid)),
         FieldPredicate::Cov(p) => p.matches_ord(Percentage::clamped(d.cov_to_centroid)),
         FieldPredicate::IsCentroid(want) => d.is_centroid == *want,
+        FieldPredicate::HasIntactNTerm(want) => d.has_intact_n_term() == *want,
+        FieldPredicate::HasIntactCTerm(want) => d.has_intact_c_term() == *want,
         FieldPredicate::LongestIdr(p) => p.matches_ord(row.exact_longest_idr),
         FieldPredicate::TmHelices(p) => p.matches_ord(d.biophysics.tm_helices),
         FieldPredicate::CoiledCoils(p) => p.matches_ord(d.biophysics.coiled_coils),
@@ -498,6 +504,8 @@ fn arb_field_predicate_scaled(
             .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::Compare { op, val })),
         3 => arb_u16_pred(10, 45).prop_map(FieldPredicate::SeqLen),
         1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
+        1 => any::<bool>().prop_map(FieldPredicate::HasIntactNTerm),
+        1 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
         1 => (arb_comp_op(), 0u8..=100u8).prop_map(|(op, val)| {
             FieldPredicate::PctId(NumericPredicate::Compare {
                 op,
@@ -594,6 +602,8 @@ fn arb_federated_filter_expr() -> impl Strategy<Value = FilterExpr> {
             .prop_map(|(op, val)| FieldPredicate::ClusterSize(NumericPredicate::Compare { op, val })),
         3 => arb_u16_pred(15, 420).prop_map(FieldPredicate::SeqLen),
         1 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
+        1 => any::<bool>().prop_map(FieldPredicate::HasIntactNTerm),
+        1 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
         1 => (arb_comp_op(), 0u8..=20u8)
             .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::Compare { op, val })),
         1 => (arb_comp_op(), 0u16..=340u16)
@@ -1023,4 +1033,819 @@ fn proptest_oracle_repro_finding4_mw_negated_between() {
         .expect("query succeeds");
     let expected = eval_expr_row_oracle(&expr, &fixture.rows);
     assert_eq!(actual.bitmap, expected);
+}
+
+// ============================================================================
+// Stage A2 Deep Termini, Topology, Anchored Motif & .p3d Fast-Path Oracle
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct TerminiOracleRow {
+    seq_id: u32,
+    cluster_id: u32,
+    cluster_first_seq_id: u32,
+    cluster_member_count: u32,
+    is_centroid: bool,
+    tax_id: Option<u32>,
+    seq_len: u16,
+    pct_id: u8,
+    cov: u8,
+    has_3d: bool,
+    termini: pvault_core::types::SequenceTermini,
+    residues: Vec<pvault_core::types::Residue>,
+    raw_biophys: RawSeqBiophys,
+    mean_mass_q: u8,
+    exact_biophys: pvault_core::biophysics::BiophysicsSummaryDto,
+}
+
+struct TerminiOracleFixture {
+    _tmp: TempDir,
+    entity_kind: pvault_core::types::VaultEntityKind,
+    service: VaultService<LocalMmapStorage>,
+    rows: Vec<TerminiOracleRow>,
+    universe_bm: RoaringBitmap,
+    has_3d_bm: RoaringBitmap,
+    centroid_bm: RoaringBitmap,
+}
+
+fn parse_aa(s: &str) -> Vec<pvault_core::types::Residue> {
+    s.bytes()
+        .filter_map(pvault_core::types::Residue::from_ascii)
+        .collect()
+}
+
+fn add_synthetic_p3d_chain(
+    writer: &mut pvault_storage::p3d::StructureVaultWriter,
+    accession: &str,
+    secondary: Option<&str>,
+    description: &str,
+    residues: &[pvault_core::types::Residue],
+    span_start_0based: u16,
+    source: pvault_core::types::StructureSource,
+) -> anyhow::Result<()> {
+    let angles: Vec<(f32, f32, f32)> = (0..residues.len())
+        .map(|i| {
+            (
+                -60.0 * std::f32::consts::PI / 180.0 + (i as f32) * 0.001,
+                -45.0 * std::f32::consts::PI / 180.0,
+                std::f32::consts::PI,
+            )
+        })
+        .collect();
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(residues, &angles);
+    let frame0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(residues, &atoms, None)?;
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&frame0.reconstruct_full(residues)?);
+    let span = pvault_core::types::CanonicalSpan0::from_raw(
+        span_start_0based,
+        u16::try_from(residues.len())?,
+    )
+    .ok_or_else(|| anyhow::anyhow!("invalid CanonicalSpan0"))?;
+    writer.add_chain(pvault_storage::p3d::P3dChainInput {
+        accession: accession.to_owned(),
+        secondary_accession: secondary.map(str::to_owned),
+        description: description.to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: residues.to_vec(),
+        span,
+        resolution: pvault_core::types::ExperimentalResolution::from_hundredths(180),
+        source,
+        col0_quality_q: if source.is_experimental() { 36 } else { 92 },
+        col1_worst_quality_q: if source.is_experimental() { 44 } else { 84 },
+        states_3di,
+        state0_frame: frame0,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+}
+
+fn build_ingest_cluster(
+    family_ac: &str,
+    centroid_spec: (&str, u32, pvault_core::types::SequenceTermini, &str),
+    members_spec: &[(
+        &str,
+        u32,
+        pvault_core::types::SequenceTermini,
+        &str,
+        &str,
+        &str,
+    )],
+) -> pvault_storage::writer::IngestCluster {
+    use std::fmt::Write as _;
+    let c_len = centroid_spec.3.len();
+    let mut a3m = String::new();
+    let _ = writeln!(
+        a3m,
+        ">{} TaxID={}\n{}",
+        centroid_spec.0, centroid_spec.1, centroid_spec.3
+    );
+    for &(acc, tax, _term, n_pre_str, core_str, c_suf_str) in members_spec {
+        let mut padded_core = String::with_capacity(c_len);
+        for idx in 0..c_len {
+            let ch = core_str
+                .as_bytes()
+                .get(idx)
+                .map_or('-', |&b| char::from(b.to_ascii_uppercase()));
+            padded_core.push(ch);
+        }
+        let _ = writeln!(
+            a3m,
+            ">{acc} TaxID={tax}\n{}{padded_core}{}",
+            n_pre_str.to_ascii_lowercase(),
+            c_suf_str.to_ascii_lowercase()
+        );
+    }
+    let mut cl = pvault_ingest::a3m_ingest::build_cluster_from_a3m_bytes(a3m.as_bytes(), family_ac)
+        .expect("parse synthetic a3m")
+        .expect("non-empty synthetic cluster");
+    cl.members[0].termini = centroid_spec.2;
+    for (idx, &(_acc, _tax, term, _, _, _)) in members_spec.iter().enumerate() {
+        cl.members[1 + idx].termini = term;
+    }
+    cl
+}
+
+fn build_termini_oracle_pvault(
+    dir: &std::path::Path,
+    entity_kind: pvault_core::types::VaultEntityKind,
+) -> Arc<pvault_storage::reader::VaultReader<LocalMmapStorage>> {
+    use pvault_core::types::{SequenceTermini, TopologyMode};
+    let pv_path = dir.join("termini_oracle.pvault");
+    let sp_mature_c = "MKTIIALSYIFCLVFADYKDDDDKGGGGACDEFGHIKLMNPQRSTVWKDEL";
+    let tm_idr_c = "MAGSGGGGGGGGGGGGGGGGGGGGSSSSIVLFVMAILLVVMFWAIILLVVMFKDEL";
+    let cc_c = "MKTGLEEEKKKLEEEKKKLEEEKKKLEEEKKKACDEFGHIKDEL";
+    let short_c = "MKTACDEFGHIKLMNPQRSKDEL";
+    let is_slice = entity_kind == pvault_core::types::VaultEntityKind::DomainSlice;
+    let c0_term = if is_slice {
+        SequenceTermini::NONE
+    } else {
+        SequenceTermini::BOTH_INTACT
+    };
+    let clusters = vec![
+        build_ingest_cluster(
+            "PF90001.1",
+            (
+                if is_slice { "P80001/17-67" } else { "P80001" },
+                9606,
+                c0_term,
+                sp_mature_c,
+            ),
+            &[
+                (
+                    if is_slice { "P80002/1-51" } else { "P80002" },
+                    9606,
+                    SequenceTermini::INTACT_N,
+                    "",
+                    sp_mature_c,
+                    "",
+                ),
+                (
+                    if is_slice { "P80003/10-67" } else { "P80003" },
+                    10090,
+                    SequenceTermini::BOTH_INTACT,
+                    "MKTGGS",
+                    &sp_mature_c[3..],
+                    "GAAKDEL",
+                ),
+                (
+                    "P80004/15-65",
+                    562,
+                    SequenceTermini::NONE,
+                    "MKT",
+                    &sp_mature_c[3..],
+                    "KDEL",
+                ),
+            ],
+        ),
+        build_ingest_cluster(
+            "PF90002.1",
+            ("P80010/1-56", 9606, SequenceTermini::INTACT_C, tm_idr_c),
+            &[
+                (
+                    "P80011",
+                    7955,
+                    SequenceTermini::BOTH_INTACT,
+                    "",
+                    tm_idr_c,
+                    "",
+                ),
+                ("P80012/5-60", 3702, SequenceTermini::NONE, "", tm_idr_c, ""),
+            ],
+        ),
+        build_ingest_cluster(
+            "PF90003.1",
+            ("P80020", 9606, SequenceTermini::BOTH_INTACT, cc_c),
+            &[],
+        ),
+        build_ingest_cluster(
+            "PF90004.1",
+            ("P80030/8-30", 562, SequenceTermini::NONE, short_c),
+            &[],
+        ),
+    ];
+
+    let mut writer = pvault_storage::writer::VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(entity_kind);
+    for cl in clusters {
+        writer.add_cluster(cl).expect("add cluster");
+    }
+    writer.finish(&pv_path).expect("finish pvault");
+    Arc::new(
+        pvault_storage::reader::VaultReader::open(
+            LocalMmapStorage::open(&pv_path).expect("open storage"),
+        )
+        .expect("open reader"),
+    )
+}
+
+fn build_termini_oracle_p3d(
+    dir: &std::path::Path,
+    is_slice: bool,
+    reader: &pvault_storage::reader::VaultReader<LocalMmapStorage>,
+) -> Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>> {
+    use pvault_core::types::StructureSource;
+    let p3d_path = dir.join("termini_oracle.p3d");
+    let sp_mature_c = "MKTIIALSYIFCLVFADYKDDDDKGGGGACDEFGHIKLMNPQRSTVWKDEL";
+    let short_c = "MKTACDEFGHIKLMNPQRSKDEL";
+
+    let mut p3d_writer = pvault_storage::p3d::StructureVaultWriter::new();
+    let p80001_chain = if is_slice {
+        format!("AAAAAAAAAAAAAAAA{sp_mature_c}GGGGGGGG")
+    } else {
+        sp_mature_c.to_owned()
+    };
+    add_synthetic_p3d_chain(
+        &mut p3d_writer,
+        "AF-P80001-F1",
+        Some("P80001"),
+        "P80001 chain",
+        &parse_aa(&p80001_chain),
+        0,
+        StructureSource::AfdbSwissProt,
+    )
+    .expect("add p80001 p3d");
+    let p80003_res = reader
+        .decode_sequence(SeqId::new(2).expect("sid 2"))
+        .expect("decode p80003");
+    let p80003_pre = if is_slice {
+        let mut v = parse_aa("AAAAAAAAA");
+        v.extend_from_slice(&p80003_res);
+        v
+    } else {
+        p80003_res
+    };
+    add_synthetic_p3d_chain(
+        &mut p3d_writer,
+        "AF-P80003-F1",
+        Some("P80003"),
+        "Member P80003",
+        &p80003_pre,
+        0,
+        StructureSource::AfdbSwissProt,
+    )
+    .expect("add p80003 p3d");
+    let p80011_res = reader
+        .decode_sequence(SeqId::new(5).expect("sid 5"))
+        .expect("decode p80011");
+    add_synthetic_p3d_chain(
+        &mut p3d_writer,
+        "AF-P80011-F1",
+        Some("P80011"),
+        "Member P80011",
+        &p80011_res,
+        0,
+        StructureSource::AfdbSwissProt,
+    )
+    .expect("add p80011 p3d");
+    let p80030_pre = format!("GGGGGGG{short_c}GGGG");
+    add_synthetic_p3d_chain(
+        &mut p3d_writer,
+        "9TST_A",
+        Some("P80030"),
+        "Crystal sub-chain (Fragment)",
+        &parse_aa(&p80030_pre),
+        0,
+        StructureSource::AfdbSwissProt,
+    )
+    .expect("add p80030 p3d");
+    p3d_writer.finish(&p3d_path).expect("finish p3d");
+    Arc::new(
+        pvault_storage::p3d::StructureVaultReader::open(
+            pvault_storage::p3d::LocalP3dMmapStorage::open(&p3d_path).expect("open p3d mmap"),
+        )
+        .expect("open p3d reader"),
+    )
+}
+
+impl TerminiOracleFixture {
+    fn build(entity_kind: pvault_core::types::VaultEntityKind) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let is_slice = entity_kind == pvault_core::types::VaultEntityKind::DomainSlice;
+        let reader = build_termini_oracle_pvault(tmp.path(), entity_kind);
+        let p3d_reader = build_termini_oracle_p3d(tmp.path(), is_slice, &reader);
+        let service = VaultService::new(Arc::clone(&reader)).with_structure_vault(p3d_reader);
+        service
+            .rebuild_and_save_p3d_join_sidecar()
+            .expect("save p3djoin");
+
+        let num_seqs = u16::try_from(reader.metadata().num_seqs()).expect("num_seqs u16");
+        let all_report = service
+            .filter_metadata_with_summary(&MetadataFilterSpec::new(FilterExpr::All).with_page(
+                FilterPageRequest {
+                    offset: 0,
+                    limit: num_seqs,
+                    projection: FilterRecordProjection {
+                        biophysics: FilterBiophysicsMode::ExactResidueDecode,
+                        ..FilterRecordProjection::FULL
+                    },
+                    ..FilterPageRequest::default()
+                },
+            ))
+            .expect("extract exact rows");
+
+        let view = reader.index_view();
+        let soa = view.soa_biophys().expect("SoaBiophysView");
+        let mut universe_bm = RoaringBitmap::new();
+        let mut has_3d_bm = RoaringBitmap::new();
+        let mut centroid_bm = RoaringBitmap::new();
+        let mut rows = Vec::with_capacity(usize::from(num_seqs));
+
+        for dto in all_report.summary.records {
+            let sid = SeqId::new(dto.seq_id).expect("valid sid");
+            let cid = ClusterId::new(dto.cluster_id).expect("valid cid");
+            let meta = reader.cluster_meta(cid).expect("cluster meta");
+            let residues = reader.decode_sequence(sid).expect("decode residues");
+            let termini = reader.seq_termini_at(sid);
+            assert_eq!(dto.has_intact_n_term(), termini.has_intact_n_term());
+            assert_eq!(dto.has_intact_c_term(), termini.has_intact_c_term());
+            let exact_biophys =
+                pvault_core::biophysics::BiophysicsSummaryDto::from_residues_with_termini(
+                    &residues, termini,
+                );
+            // INV-BIOPHYS-FULL-CHAIN-1: ExactResidueDecode page biophysics must match independent oracle 1:1
+            assert_eq!(
+                dto.biophysics, exact_biophys,
+                "ExactResidueDecode biophysics mismatch at seq_id={} (entity_kind={:?})",
+                dto.seq_id, entity_kind
+            );
+            let idx = dto.seq_id as usize;
+            let mean_mass_q = soa
+                .cluster_mean_res_mass_q()
+                .get(dto.cluster_id as usize)
+                .copied()
+                .unwrap_or(0);
+            universe_bm.insert(dto.seq_id);
+            if dto.has_3d {
+                has_3d_bm.insert(dto.seq_id);
+            }
+            if dto.is_centroid {
+                centroid_bm.insert(dto.seq_id);
+            }
+            rows.push(TerminiOracleRow {
+                seq_id: dto.seq_id,
+                cluster_id: dto.cluster_id,
+                cluster_first_seq_id: meta.first_seq_id,
+                cluster_member_count: meta.member_count,
+                is_centroid: dto.is_centroid,
+                tax_id: dto.tax_id,
+                seq_len: dto.seq_len,
+                pct_id: dto.pct_id_to_centroid,
+                cov: dto.cov_to_centroid,
+                has_3d: dto.has_3d,
+                termini,
+                residues,
+                raw_biophys: soa.raw_seq_biophys(idx),
+                mean_mass_q,
+                exact_biophys,
+            });
+        }
+
+        Self {
+            _tmp: tmp,
+            entity_kind,
+            service,
+            rows,
+            universe_bm,
+            has_3d_bm,
+            centroid_bm,
+        }
+    }
+}
+
+fn eval_termini_pred_row(pred: &FieldPredicate, row: &TerminiOracleRow) -> bool {
+    match pred {
+        FieldPredicate::TaxId(p) => row
+            .tax_id
+            .and_then(TaxId::new)
+            .is_some_and(|t| p.matches_ord(t)),
+        FieldPredicate::ClusterId(p) => {
+            ClusterId::new(row.cluster_id).is_some_and(|c| p.matches_ord(c))
+        }
+        FieldPredicate::SeqId(p) => SeqId::new(row.seq_id).is_some_and(|s| p.matches_ord(s)),
+        FieldPredicate::SeqLen(p) => p.matches_ord(row.seq_len),
+        FieldPredicate::PctId(p) => p.matches_ord(Percentage::clamped(row.pct_id)),
+        FieldPredicate::Cov(p) => p.matches_ord(Percentage::clamped(row.cov)),
+        FieldPredicate::IsCentroid(want) => row.is_centroid == *want,
+        FieldPredicate::Has3d(cf) => cf.matches(row.has_3d),
+        FieldPredicate::HasIntactNTerm(want) => row.termini.has_intact_n_term() == *want,
+        FieldPredicate::HasIntactCTerm(want) => row.termini.has_intact_c_term() == *want,
+        FieldPredicate::HasSignalPeptide(want) => row.exact_biophys.has_signal_peptide == *want,
+        FieldPredicate::TmHelices(np) => np.matches_ord(row.exact_biophys.tm_helices),
+        FieldPredicate::CoiledCoils(np) => np.matches_ord(row.exact_biophys.coiled_coils),
+        FieldPredicate::LongestIdr(np) => np.matches_ord(u16::from(row.exact_biophys.longest_idr)),
+        FieldPredicate::Biophysics1d { metric, pred } => pred
+            .compile_biophys_predicate(*metric)
+            .evaluate_member(&row.raw_biophys, row.seq_len, row.mean_mass_q),
+        FieldPredicate::TerminalBiophysics(tp) => {
+            tp.matches_residues_with_termini(&row.residues, row.termini)
+        }
+        FieldPredicate::PrositeMotif {
+            pattern, polarity, ..
+        } => {
+            let raw = pattern.is_match_with_termini(&row.residues, row.termini);
+            match polarity {
+                PredicatePolarity::Positive => raw,
+                PredicatePolarity::Negated => !raw,
+            }
+        }
+        other => unreachable!("unsupported predicate in termini oracle: {other:?}"),
+    }
+}
+
+fn eval_termini_expr_oracle(expr: &FilterExpr, rows: &[TerminiOracleRow]) -> RoaringBitmap {
+    let mut out = RoaringBitmap::new();
+    match expr {
+        FilterExpr::All => {
+            for r in rows {
+                out.insert(r.seq_id);
+            }
+        }
+        FilterExpr::Empty => {}
+        FilterExpr::Pred(p) => {
+            for r in rows {
+                if eval_termini_pred_row(p, r) {
+                    out.insert(r.seq_id);
+                }
+            }
+        }
+        FilterExpr::Not(inner) => {
+            let inner_bm = eval_termini_expr_oracle(inner, rows);
+            for r in rows {
+                if !inner_bm.contains(r.seq_id) {
+                    out.insert(r.seq_id);
+                }
+            }
+        }
+        FilterExpr::ClustersOf(inner) => {
+            let inner_bm = eval_termini_expr_oracle(inner, rows);
+            for r in rows {
+                if inner_bm.contains(r.seq_id) {
+                    let end = r
+                        .cluster_first_seq_id
+                        .saturating_add(r.cluster_member_count);
+                    out.insert_range(r.cluster_first_seq_id..end);
+                }
+            }
+        }
+        FilterExpr::And(children) => {
+            let child_bms: Vec<_> = children
+                .iter()
+                .map(|c| eval_termini_expr_oracle(c, rows))
+                .collect();
+            for r in rows {
+                if child_bms.iter().all(|bm| bm.contains(r.seq_id)) {
+                    out.insert(r.seq_id);
+                }
+            }
+        }
+        FilterExpr::Or(children) => {
+            let child_bms: Vec<_> = children
+                .iter()
+                .map(|c| eval_termini_expr_oracle(c, rows))
+                .collect();
+            for r in rows {
+                if child_bms.iter().any(|bm| bm.contains(r.seq_id)) {
+                    out.insert(r.seq_id);
+                }
+            }
+        }
+        other => unreachable!("unsupported expr node in termini oracle: {other:?}"),
+    }
+    out
+}
+
+fn arb_termini_motif_pred() -> impl Strategy<Value = FieldPredicate> {
+    let pat_pool = proptest::sample::select(&[
+        "<M-K-T",
+        "^M-K-T",
+        "<M-A-G",
+        "K-D-E-L>",
+        "K-D-E-L$",
+        "<M-K-T-x(10,55)-K-D-E-L>",
+        "G-G-S",
+        "D-Y-K-D",
+        "L-E-E-E-K",
+        "I-V-L-F",
+    ]);
+    (pat_pool, arb_polarity()).prop_map(|(raw, polarity)| FieldPredicate::PrositeMotif {
+        raw: raw.to_owned(),
+        pattern: Box::new(crate::prosite::PrositePattern::compile(raw).expect("valid motif")),
+        polarity,
+    })
+}
+
+fn arb_terminal_window_pred() -> impl Strategy<Value = FieldPredicate> {
+    let term_strat = prop_oneof![
+        Just(pvault_core::biophysics::TerminusKind::NTerm),
+        Just(pvault_core::biophysics::TerminusKind::CTerm),
+    ];
+    let metric_strat = prop_oneof![
+        Just((
+            pvault_core::biophysics::TerminalMetricKind::Gravy,
+            -3.5_f32,
+            3.5_f32
+        )),
+        Just((
+            pvault_core::biophysics::TerminalMetricKind::NetChargePh74,
+            -8.0_f32,
+            8.0_f32,
+        )),
+    ];
+    let win_strat = proptest::sample::select(&[8u8, 12, 16, 20, 24]);
+    (term_strat, metric_strat, win_strat, arb_range_comp_op()).prop_flat_map(
+        |(terminus, (metric, lo, hi), window_len, op)| {
+            arb_biased_finite_f32(lo, hi).prop_map(move |val| {
+                FieldPredicate::TerminalBiophysics(super::ast::TerminalWindowPredicate {
+                    terminus,
+                    metric,
+                    window_len,
+                    bounds: NumericPredicate::Compare { op, val },
+                })
+            })
+        },
+    )
+}
+
+fn arb_termini_field_pred() -> impl Strategy<Value = FieldPredicate> {
+    prop_oneof![
+        3 => any::<bool>().prop_map(FieldPredicate::HasIntactNTerm),
+        3 => any::<bool>().prop_map(FieldPredicate::HasIntactCTerm),
+        2 => any::<bool>().prop_map(FieldPredicate::HasSignalPeptide),
+        2 => (arb_comp_op(), 0u8..=3u8)
+            .prop_map(|(op, val)| FieldPredicate::TmHelices(NumericPredicate::Compare { op, val })),
+        2 => (arb_comp_op(), 0u8..=2u8).prop_map(|(op, val)| {
+            FieldPredicate::CoiledCoils(NumericPredicate::Compare { op, val })
+        }),
+        2 => (arb_comp_op(), proptest::sample::select(&[0u16, 15, 20, 24, 35]))
+            .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::Compare { op, val })),
+        4 => arb_termini_motif_pred(),
+        3 => arb_terminal_window_pred(),
+        2 => any::<bool>().prop_map(|b| FieldPredicate::Has3d(crate::service::ConformationFilter::from_bool(b))),
+        2 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
+        2 => arb_u16_pred(20, 65).prop_map(FieldPredicate::SeqLen),
+        1 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
+    ]
+}
+
+fn arb_termini_filter_expr() -> impl Strategy<Value = FilterExpr> {
+    let leaf = arb_termini_field_pred().prop_map(FilterExpr::Pred);
+    leaf.prop_recursive(3, 18, 4, |inner| {
+        prop_oneof![
+            2 => inner.clone().prop_map(|e| FilterExpr::Not(Box::new(e))),
+            1 => inner.clone().prop_map(|e| FilterExpr::ClustersOf(Box::new(e))),
+            3 => proptest::collection::vec(inner.clone(), 1..=4).prop_map(FilterExpr::And),
+            3 => proptest::collection::vec(inner, 1..=4).prop_map(FilterExpr::Or),
+        ]
+    })
+}
+
+fn format_num_pred_dsl_with<T, F: Fn(&T) -> String>(
+    field: &str,
+    np: &NumericPredicate<T>,
+    fmt_val: F,
+) -> String {
+    match np {
+        NumericPredicate::Compare { op, val } => {
+            let op_s = match op {
+                CompOp::Eq => "=",
+                CompOp::Ne => "!=",
+                CompOp::Lt => "<",
+                CompOp::Le => "<=",
+                CompOp::Gt => ">",
+                CompOp::Ge => ">=",
+            };
+            format!("{field} {op_s} {}", fmt_val(val))
+        }
+        NumericPredicate::Between { min, max, polarity } => {
+            let prefix = if matches!(polarity, PredicatePolarity::Negated) {
+                "NOT "
+            } else {
+                ""
+            };
+            format!(
+                "{field} {prefix}BETWEEN {} AND {}",
+                fmt_val(min),
+                fmt_val(max)
+            )
+        }
+        NumericPredicate::InSet { values, polarity } => {
+            let prefix = if matches!(polarity, PredicatePolarity::Negated) {
+                "NOT "
+            } else {
+                ""
+            };
+            let list = values.iter().map(fmt_val).collect::<Vec<_>>().join(", ");
+            format!("{field} {prefix}IN ({list})")
+        }
+    }
+}
+
+fn format_num_pred_dsl<T: core::fmt::Display>(field: &str, np: &NumericPredicate<T>) -> String {
+    format_num_pred_dsl_with(field, np, ToString::to_string)
+}
+
+fn format_termini_field_pred_dsl(pred: &FieldPredicate) -> String {
+    match pred {
+        FieldPredicate::HasIntactNTerm(b) => format!("has_intact_n_term = {b}"),
+        FieldPredicate::HasIntactCTerm(b) => format!("has_intact_c_term = {b}"),
+        FieldPredicate::HasSignalPeptide(b) => format!("has_signal_peptide = {b}"),
+        FieldPredicate::TmHelices(np) => format_num_pred_dsl("tm_helices", np),
+        FieldPredicate::CoiledCoils(np) => format_num_pred_dsl("coiled_coils", np),
+        FieldPredicate::LongestIdr(np) => format_num_pred_dsl("longest_idr", np),
+        FieldPredicate::PrositeMotif { raw, polarity, .. } => {
+            let op = if matches!(polarity, PredicatePolarity::Negated) {
+                "!="
+            } else {
+                "="
+            };
+            format!("motif {op} '{raw}'")
+        }
+        FieldPredicate::TerminalBiophysics(tp) => {
+            let name = match (tp.terminus, tp.metric) {
+                (
+                    pvault_core::biophysics::TerminusKind::NTerm,
+                    pvault_core::biophysics::TerminalMetricKind::Gravy,
+                ) => "n_term_gravy",
+                (
+                    pvault_core::biophysics::TerminusKind::CTerm,
+                    pvault_core::biophysics::TerminalMetricKind::Gravy,
+                ) => "c_term_gravy",
+                (
+                    pvault_core::biophysics::TerminusKind::NTerm,
+                    pvault_core::biophysics::TerminalMetricKind::NetChargePh74,
+                ) => "n_term_charge",
+                (
+                    pvault_core::biophysics::TerminusKind::CTerm,
+                    pvault_core::biophysics::TerminalMetricKind::NetChargePh74,
+                ) => "c_term_charge",
+            };
+            format_num_pred_dsl(&format!("{name}({})", tp.window_len), &tp.bounds)
+        }
+        FieldPredicate::Has3d(cf) => {
+            let want = matches!(cf, crate::service::ConformationFilter::With3dEnsemble);
+            format!("has_3d = {want}")
+        }
+        FieldPredicate::IsCentroid(b) => format!("is_centroid = {b}"),
+        FieldPredicate::SeqLen(np) => format_num_pred_dsl("len", np),
+        FieldPredicate::TaxId(np) => {
+            format_num_pred_dsl_with("tax_id", np, |t| t.get().to_string())
+        }
+        other => unreachable!("unsupported predicate in termini DSL formatter: {other:?}"),
+    }
+}
+
+fn format_termini_expr_dsl(expr: &FilterExpr) -> String {
+    match expr {
+        FilterExpr::Pred(p) => format_termini_field_pred_dsl(p),
+        FilterExpr::Not(inner) => format!("NOT ({})", format_termini_expr_dsl(inner)),
+        FilterExpr::ClustersOf(inner) => {
+            format!("clusters_of({})", format_termini_expr_dsl(inner))
+        }
+        FilterExpr::And(children) => children
+            .iter()
+            .map(|c| format!("({})", format_termini_expr_dsl(c)))
+            .collect::<Vec<_>>()
+            .join(" AND "),
+        FilterExpr::Or(children) => children
+            .iter()
+            .map(|c| format!("({})", format_termini_expr_dsl(c)))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+        other => unreachable!("unsupported expr node in termini DSL formatter: {other:?}"),
+    }
+}
+
+static TERMINI_ORACLE_FIXTURES: std::sync::LazyLock<[TerminiOracleFixture; 2]> =
+    std::sync::LazyLock::new(|| {
+        [
+            TerminiOracleFixture::build(pvault_core::types::VaultEntityKind::FullLengthProtein),
+            TerminiOracleFixture::build(pvault_core::types::VaultEntityKind::DomainSlice),
+        ]
+    });
+
+proptest! {
+    #![proptest_config(ProptestConfig::default())]
+
+    #[test]
+    fn proptest_oracle_termini_boolean_algebra_and_p3d_monotonicity(
+        fx_idx in 0usize..2usize,
+        expr in arb_termini_filter_expr(),
+    ) {
+        let fx = &TERMINI_ORACLE_FIXTURES[fx_idx];
+        let expected = eval_termini_expr_oracle(&expr, &fx.rows);
+
+        let actual = fx
+            .service
+            .filter_metadata(&MetadataFilterSpec::new(expr.clone()))
+            .expect("filter_metadata succeeds");
+        prop_assert_eq!(
+            &actual,
+            &expected,
+            "oracle mismatch on entity_kind={:?} for expr={:?}",
+            fx.entity_kind,
+            expr
+        );
+
+        // 1. De Morgan / Excluded Middle: A OR NOT A == U and A AND NOT A == empty
+        let neg_expr = FilterExpr::Not(Box::new(expr.clone()));
+        let neg_actual = fx
+            .service
+            .filter_metadata(&MetadataFilterSpec::new(neg_expr.clone()))
+            .expect("negated filter succeeds");
+        prop_assert_eq!(
+            &(&actual & &neg_actual),
+            &RoaringBitmap::new(),
+            "A AND NOT A must be empty for expr={:?}",
+            expr
+        );
+        let union_expr = FilterExpr::Or(vec![expr.clone(), neg_expr]);
+        let union_actual = fx
+            .service
+            .filter_metadata(&MetadataFilterSpec::new(union_expr))
+            .expect("union filter succeeds");
+        prop_assert_eq!(
+            &union_actual,
+            &fx.universe_bm,
+            "A OR NOT A must equal full universe on entity_kind={:?} for expr={:?}",
+            fx.entity_kind,
+            expr
+        );
+
+        // 2. Subset Monotonicity across .p3d fast paths: WHERE (expr) AND has_3d = true <= WHERE (expr)
+        let p3d_conj = FilterExpr::And(vec![
+            expr.clone(),
+            FilterExpr::Pred(FieldPredicate::Has3d(
+                crate::service::ConformationFilter::With3dEnsemble,
+            )),
+        ]);
+        let p3d_actual = fx
+            .service
+            .filter_metadata(&MetadataFilterSpec::new(p3d_conj))
+            .expect("has_3d conjunction succeeds");
+        let expected_p3d = &expected & &fx.has_3d_bm;
+        prop_assert!(p3d_actual.is_subset(&actual));
+        prop_assert_eq!(
+            &p3d_actual,
+            &expected_p3d,
+            "has_3d monotonicity mismatch on entity_kind={:?} for expr={:?}",
+            fx.entity_kind,
+            expr
+        );
+
+        // 3. Subset Monotonicity across Stage-1 centroid fast paths: WHERE (expr) AND is_centroid = true <= WHERE (expr)
+        let cent_conj = FilterExpr::And(vec![
+            expr.clone(),
+            FilterExpr::Pred(FieldPredicate::IsCentroid(true)),
+        ]);
+        let cent_actual = fx
+            .service
+            .filter_metadata(&MetadataFilterSpec::new(cent_conj))
+            .expect("is_centroid conjunction succeeds");
+        let expected_cent = &expected & &fx.centroid_bm;
+        prop_assert!(cent_actual.is_subset(&actual));
+        prop_assert_eq!(
+            &cent_actual,
+            &expected_cent,
+            "is_centroid monotonicity mismatch on entity_kind={:?} for expr={:?}",
+            fx.entity_kind,
+            expr
+        );
+
+        // 4. Canonical WHERE formatter -> parser round-trip parity & EXPLAIN non-panic
+        let _explain = fx
+            .service
+            .explain_filter_metadata(&MetadataFilterSpec::new(expr.clone()), None, None);
+        let formatted = format_termini_expr_dsl(&expr);
+        let reparsed = FilterExpr::parse(&formatted).expect("formatted WHERE must reparse");
+        let reparsed_bm = fx
+            .service
+            .filter_metadata(&MetadataFilterSpec::new(reparsed))
+            .expect("reparsed WHERE must evaluate");
+        prop_assert_eq!(
+            &reparsed_bm,
+            &expected,
+            "format -> parse roundtrip mismatch for formatted='{}'",
+            formatted
+        );
+    }
 }

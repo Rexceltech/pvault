@@ -13,8 +13,8 @@ use pvault_core::search::{
     align_query_to_centroid_with_seq_options, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
-    CentroidColSpan0, ClusterId, ClusterMemberRole, Percentage, QueryColSpan0, RawClusterMeta,
-    Residue, SeqId,
+    CentroidColSpan0, ClusterId, ClusterMemberRole, EmittedRowSpan, Percentage, QueryColSpan0,
+    RawClusterMeta, Residue, SeqId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -205,6 +205,50 @@ fn format_ordinal_seq_header(raw_id: u32, centroid_len: Option<u16>) -> String {
     out
 }
 
+#[inline]
+fn parse_trailing_1based_span(acc: &str) -> Option<(&str, u32, u32)> {
+    let slash_idx = acc.rfind('/')?;
+    let stem = &acc[..slash_idx];
+    if stem.is_empty() {
+        return None;
+    }
+    let span_str = &acc[slash_idx + 1..];
+    let (s_str, e_str) = span_str.split_once('-')?;
+    if s_str.is_empty()
+        || e_str.is_empty()
+        || !s_str.bytes().all(|b| b.is_ascii_digit())
+        || !e_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let s0 = s_str.parse::<u32>().ok()?;
+    let e0 = e_str.parse::<u32>().ok()?;
+    (s0 >= 1 && s0 <= e0).then_some((stem, s0, e0))
+}
+
+#[inline]
+#[must_use]
+pub fn format_accession_with_emitted_span(
+    acc: &str,
+    seq_len: u16,
+    row_span: EmittedRowSpan,
+) -> String {
+    if row_span.emitted_non_gap_len == 0
+        || (row_span.member_start_1based == 1 && row_span.emitted_non_gap_len == seq_len)
+    {
+        return acc.to_owned();
+    }
+    let s_rel = u32::from(row_span.member_start_1based.max(1));
+    let e_rel = s_rel + u32::from(row_span.emitted_non_gap_len) - 1;
+    if let Some((stem, s0, _)) = parse_trailing_1based_span(acc) {
+        let rebased_s = s0.saturating_add(s_rel - 1);
+        let rebased_e = s0.saturating_add(e_rel - 1);
+        format!("{stem}/{rebased_s}-{rebased_e}")
+    } else {
+        format!("{acc}/{s_rel}-{e_rel}")
+    }
+}
+
 pub trait VaultExportExt<S: VaultStorage> {
     fn export_cluster_a3m(&self, query: &MsaExportQuery<'_>)
     -> anyhow::Result<Vec<ExportedA3mRow>>;
@@ -216,6 +260,14 @@ pub trait VaultExportExt<S: VaultStorage> {
     ) -> anyhow::Result<Vec<ExportedA3mRow>>;
 
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String;
+
+    fn format_member_a3m_header_with_span(
+        &self,
+        seq_id: SeqId,
+        seq_len: u16,
+        row_span: EmittedRowSpan,
+        header_format: MsaHeaderFormat,
+    ) -> String;
 }
 
 impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
@@ -335,20 +387,45 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
     }
 
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String {
+        let seq_len = self.seq_entry(seq_id).map_or(0, |e| e.seq_len);
+        let default_span = match header_format {
+            MsaHeaderFormat::OrdinalSeqIdWithSpan { centroid_len } => {
+                EmittedRowSpan::full_length(centroid_len)
+            }
+            _ => EmittedRowSpan::full_length(seq_len),
+        };
+        self.format_member_a3m_header_with_span(seq_id, seq_len, default_span, header_format)
+    }
+
+    fn format_member_a3m_header_with_span(
+        &self,
+        seq_id: SeqId,
+        seq_len: u16,
+        row_span: EmittedRowSpan,
+        header_format: MsaHeaderFormat,
+    ) -> String {
         match header_format {
             MsaHeaderFormat::OrdinalSeqId => format_ordinal_seq_header(seq_id.get(), None),
-            MsaHeaderFormat::OrdinalSeqIdWithSpan { centroid_len } => {
-                format_ordinal_seq_header(seq_id.get(), Some(centroid_len))
+            MsaHeaderFormat::OrdinalSeqIdWithSpan { .. } => {
+                let emitted_opt =
+                    (row_span.emitted_non_gap_len > 0).then_some(row_span.emitted_non_gap_len);
+                format_ordinal_seq_header(seq_id.get(), emitted_opt)
             }
             MsaHeaderFormat::Accession => match self.metadata().get_header(seq_id) {
-                Ok((acc, desc)) if !desc.is_empty() => format!("{acc} {desc}"),
-                Ok((acc, _)) => acc,
+                Ok((acc, desc)) => {
+                    let acc_tok = format_accession_with_emitted_span(&acc, seq_len, row_span);
+                    if desc.is_empty() {
+                        acc_tok
+                    } else {
+                        format!("{acc_tok} {desc}")
+                    }
+                }
                 Err(_) => format_ordinal_seq_header(seq_id.get(), None),
             },
-            MsaHeaderFormat::AccessionOnly => self
-                .metadata()
-                .get_accession(seq_id)
-                .unwrap_or_else(|_| format_ordinal_seq_header(seq_id.get(), None)),
+            MsaHeaderFormat::AccessionOnly => match self.metadata().get_accession(seq_id) {
+                Ok(acc) => format_accession_with_emitted_span(&acc, seq_len, row_span),
+                Err(_) => format_ordinal_seq_header(seq_id.get(), None),
+            },
         }
     }
 }
@@ -434,19 +511,31 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
                 .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
 
             let mut a3m_ascii = Vec::with_capacity(ctx.profile.residues.len() + 8);
-            match (role, cols) {
+            let row_span = match (role, cols) {
                 (ClusterMemberRole::Centroid, Some(win)) => {
                     let rng = win.clamp_to_len(ctx.profile.residues.len());
+                    let span = if rng.is_empty() {
+                        EmittedRowSpan::EMPTY
+                    } else {
+                        EmittedRowSpan {
+                            member_start_1based: u16::try_from(rng.start)
+                                .unwrap_or(0)
+                                .saturating_add(1),
+                            emitted_non_gap_len: u16::try_from(rng.len()).unwrap_or(0),
+                        }
+                    };
                     pvault_core::simd::extend_residues_ascii_upper(
                         &mut a3m_ascii,
                         &ctx.profile.residues[rng],
                     );
+                    span
                 }
                 (ClusterMemberRole::Centroid, None) => {
                     pvault_core::simd::extend_residues_ascii_upper(
                         &mut a3m_ascii,
                         &ctx.profile.residues,
                     );
+                    EmittedRowSpan::full_length(entry.seq_len)
                 }
                 (ClusterMemberRole::DeltaRecord { .. }, Some(win)) => {
                     let rec = role
@@ -459,7 +548,14 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
                         col_entropy_bins: &ctx.profile.entropy_bins,
                         pct_id_to_centroid: entry.pct_id_to_centroid,
                     };
-                    decode_record_to_a3m_sliced_with_lut_into(&dctx, rec, win, &mut a3m_ascii)?;
+                    let (_, span) = decode_record_to_a3m_sliced_with_lut_into(
+                        &dctx,
+                        rec,
+                        entry.seq_len,
+                        win,
+                        &mut a3m_ascii,
+                    )?;
+                    span
                 }
                 (ClusterMemberRole::DeltaRecord { .. }, None) => {
                     let rec = role
@@ -472,11 +568,22 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
                         col_entropy_bins: &ctx.profile.entropy_bins,
                         pct_id_to_centroid: entry.pct_id_to_centroid,
                     };
-                    decode_record_to_a3m_with_lut_into(&dctx, rec, &mut a3m_ascii)?;
+                    let (_, span) = decode_record_to_a3m_with_lut_into(
+                        &dctx,
+                        rec,
+                        entry.seq_len,
+                        &mut a3m_ascii,
+                    )?;
+                    span
                 }
-            }
+            };
 
-            let header = reader.format_member_a3m_header(seq_id, header_format);
+            let header = reader.format_member_a3m_header_with_span(
+                seq_id,
+                entry.seq_len,
+                row_span,
+                header_format,
+            );
             Ok(ExportedA3mRow {
                 seq_id: Some(seq_id),
                 header,
@@ -540,9 +647,12 @@ fn export_query_projected_rows<S: VaultStorage>(
         .map(|&raw_id| {
             let seq_id =
                 SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+            let seq_len = reader.seq_entry(seq_id).map_or(0, |e| e.seq_len);
             let mut a3m_ascii = Vec::with_capacity(cap_hint);
-            reader.project_member_to_query_a3m_into(&tctx, seq_id, cols, &mut a3m_ascii)?;
-            let header = reader.format_member_a3m_header(seq_id, header_format);
+            let (_, row_span) =
+                reader.project_member_to_query_a3m_into(&tctx, seq_id, cols, &mut a3m_ascii)?;
+            let header =
+                reader.format_member_a3m_header_with_span(seq_id, seq_len, row_span, header_format);
             Ok(ExportedA3mRow {
                 seq_id: Some(seq_id),
                 header,

@@ -40,7 +40,7 @@ pub use pvault_storage::reader::{
     AlignedA3mRow, CentroidProfile, ClusterFilterOutcome, ClusterMetaBounds,
     ClusterPass1ScanConfig, ClusterSelector, MemberSimilarityBounds, RangeAClusterScanStrategy,
     ResolvedMemberDecodeTarget, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
-    TransitiveQueryContext, VaultReader,
+    TerminiScanFilter, TerminusBound, TransitiveQueryContext, VaultReader,
 };
 pub use search::{
     HomologSearchParams, PackedClusterVote, SeedCentroidEntry, Stage0ClusterCandidate,

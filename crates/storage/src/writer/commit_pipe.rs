@@ -7,7 +7,8 @@ use crate::metadata::page_builder::ResolvedPageSlotInput;
 use crate::spool::BufTempFile;
 use pvault_core::search::SyncmerBucketId;
 use pvault_core::types::{
-    ClusterDeltaOffset, FamilyId, RawClusterMeta, RawSeqBiophys, RawSeqEntry, ShardId, TaxId,
+    ClusterDeltaOffset, FamilyId, RawClusterMeta, RawSeqBiophys, RawSeqEntry, SequenceTermini,
+    ShardId, TaxId,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -37,6 +38,7 @@ struct DeferredSingletonRecord {
     centroid_len: u16,
     tier_mask: u8,
     mean_res_mass_q: u8,
+    termini: SequenceTermini,
     tax_id: Option<TaxId>,
     family_hash: u64,
     biophys: RawSeqBiophys,
@@ -58,6 +60,11 @@ impl SingletonSpool {
 
     fn serialize_record(encoded: &EncodedCluster, tier_mask: u8, out: &mut Vec<u8>) {
         let m = &encoded.member_meta[0];
+        let termini = encoded
+            .member_termini
+            .first()
+            .copied()
+            .unwrap_or(SequenceTermini::BOTH_INTACT);
         let (acc, desc) = encoded.member_acc_desc(m);
         let family_acc = encoded.family_accession();
         let tax_raw = m.tax_id.map_or(u32::MAX, TaxId::get);
@@ -79,6 +86,7 @@ impl SingletonSpool {
         out.extend_from_slice(&fam_len.to_le_bytes());
         out.extend_from_slice(&acc_len.to_le_bytes());
         out.extend_from_slice(&desc_len.to_le_bytes());
+        out.push(termini.bits());
         out.extend_from_slice(&pre_wire);
         out.extend_from_slice(&encoded.packed_centroid_aa[..aa_len as usize]);
         for &b in &encoded.syncmer_buckets[..sync_count as usize] {
@@ -90,7 +98,7 @@ impl SingletonSpool {
     }
 
     fn read_record<R: Read>(reader: &mut R) -> std::io::Result<DeferredSingletonRecord> {
-        let mut hdr = [0u8; 44 + PreDecomposedMemberMeta::WIRE_BYTES];
+        let mut hdr = [0u8; 45 + PreDecomposedMemberMeta::WIRE_BYTES];
         reader.read_exact(&mut hdr)?;
         let centroid_len = u16::from_le_bytes([hdr[0], hdr[1]]);
         let tier_mask = hdr[2];
@@ -106,8 +114,9 @@ impl SingletonSpool {
         let fam_len = u16::from_le_bytes([hdr[38], hdr[39]]) as usize;
         let acc_len = u16::from_le_bytes([hdr[40], hdr[41]]) as usize;
         let desc_len = u16::from_le_bytes([hdr[42], hdr[43]]) as usize;
+        let termini = SequenceTermini::from_bits(hdr[44]).unwrap_or(SequenceTermini::BOTH_INTACT);
         let mut pre_wire = [0u8; PreDecomposedMemberMeta::WIRE_BYTES];
-        pre_wire.copy_from_slice(&hdr[44..44 + PreDecomposedMemberMeta::WIRE_BYTES]);
+        pre_wire.copy_from_slice(&hdr[45..45 + PreDecomposedMemberMeta::WIRE_BYTES]);
 
         let mut packed_centroid_aa = vec![0u8; aa_len];
         reader.read_exact(&mut packed_centroid_aa)?;
@@ -132,6 +141,7 @@ impl SingletonSpool {
             centroid_len,
             tier_mask,
             mean_res_mass_q,
+            termini,
             tax_id,
             family_hash,
             biophys,
@@ -294,6 +304,7 @@ impl CommitSinkState {
         };
         self.assembled.seq_dir.append_cluster_entries(
             &[single_entry],
+            &[0u32],
             &[ClusterDeltaOffset::ZERO],
             spool_dir,
         )?;
@@ -328,6 +339,7 @@ impl CommitSinkState {
             .append_cluster_biophys_entries(
                 &encoded.member_biophys[..1],
                 &[single_entry],
+                &encoded.member_termini[..1],
                 encoded.cluster_biophys_zone.mean_res_mass_q,
                 None,
                 spool_dir,
@@ -404,6 +416,7 @@ impl CommitSinkState {
 
         self.assembled.seq_dir.append_cluster_entries(
             &encoded.seq_entries,
+            &encoded.member_exact_delta_lens,
             &encoded.local_delta_offsets,
             spool_dir,
         )?;
@@ -420,6 +433,7 @@ impl CommitSinkState {
             .append_cluster_biophys_entries(
                 &encoded.member_biophys,
                 &encoded.seq_entries,
+                &encoded.member_termini,
                 encoded.cluster_biophys_zone.mean_res_mass_q,
                 Some(encoded.cluster_biophys_zone),
                 spool_dir,
@@ -569,6 +583,7 @@ impl CommitSinkState {
         };
         self.assembled.seq_dir.append_cluster_entries(
             &[single_entry],
+            &[0u32],
             &[ClusterDeltaOffset::ZERO],
             spool_dir,
         )?;
@@ -585,6 +600,7 @@ impl CommitSinkState {
             .append_cluster_biophys_entries(
                 &[rec.biophys],
                 &[single_entry],
+                &[rec.termini],
                 rec.mean_res_mass_q,
                 None,
                 spool_dir,
@@ -773,34 +789,22 @@ mod tests {
                 family_id_name: "FAM_NONE".to_string(),
                 centroid: centroid.clone(),
                 col_entropy_bins: bins.clone(),
-                members: vec![IngestMember {
-                    accession: "MGYP0001".to_string(),
-                    description: String::new(),
-                    tax_id: None,
-                    seq_len: 5,
-                    pct_id_to_centroid: 100,
-                    cov_to_centroid: 100,
-                    delta_from_centroid: None,
-                    pre_meta: None,
-                    pre_biophys: None,
-                }],
+                members: vec![
+                    IngestMember::centroid("MGYP0001".to_string(), String::new(), None, 5)
+                        .with_termini(SequenceTermini::INTACT_N),
+                ],
             },
             IngestCluster {
                 family_accession: "FAM_HUMAN".to_string(),
                 family_id_name: "FAM_HUMAN".to_string(),
                 centroid,
                 col_entropy_bins: bins,
-                members: vec![IngestMember {
-                    accession: "P04637_HUMAN".to_string(),
-                    description: "TP53".to_string(),
-                    tax_id: TaxId::new(9606),
-                    seq_len: 5,
-                    pct_id_to_centroid: 100,
-                    cov_to_centroid: 100,
-                    delta_from_centroid: None,
-                    pre_meta: None,
-                    pre_biophys: None,
-                }],
+                members: vec![IngestMember::centroid(
+                    "P04637_HUMAN".to_string(),
+                    "TP53".to_string(),
+                    TaxId::new(9606),
+                    5,
+                )],
             },
         ];
         let tables = VaultWriter::calibrate_tables(&clusters);
@@ -814,8 +818,10 @@ mod tests {
         let rec1 = SingletonSpool::read_record(&mut cursor)?;
         assert_eq!(rec0.acc, "MGYP0001");
         assert_eq!(rec0.tax_id, None);
+        assert_eq!(rec0.termini, SequenceTermini::INTACT_N);
         assert_eq!(rec1.acc, "P04637_HUMAN");
         assert_eq!(rec1.tax_id, TaxId::new(9606));
+        assert_eq!(rec1.termini, SequenceTermini::BOTH_INTACT);
         Ok(())
     }
 }

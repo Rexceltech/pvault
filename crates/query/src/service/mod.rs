@@ -48,7 +48,7 @@ pub use discovery::{
     federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
 };
 pub use dto::{
-    ChemicalDegradationSiteDto, CleavageMatureProfileDto, ClusterInspectionDto,
+    AlignedSpanDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto, ClusterInspectionDto,
     ConformationComparisonDto, ConformationFilter, ConservedColumnDto, ConstellationBatchReportDto,
     ConstellationChainHitDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, ConstructRescueReportDto,
@@ -60,7 +60,8 @@ pub use dto::{
     NDegronStabilityTier, PrositeSampleHitDto, PrositeSearchDto, ProssRescueMutationDto,
     ResidueContactMeasurementDto, ResidueContactQuery, ResidueEvolutionaryPrior,
     SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto, StoredEnsemble3D, TaxonCountDto,
-    TerminalBoundaryCapAuditDto, VaultOverviewDto, VaultSectionDto, evaluate_n_degron_audit,
+    TerminalBoundaryCapAuditDto, TerminiFlagsDto, VaultOverviewDto, VaultSectionDto,
+    evaluate_n_degron_audit,
 };
 pub use pvault_3d::{
     HseSapInput, PropkaDomainSpec, compute_spatial_conservation_hse_and_sap,
