@@ -808,10 +808,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             out.extend(tier1);
         }
 
-        // Modality tier 2: tile key "<AC>-F<N>" when N >= 2
-        if af.fragment_num >= 2
-            && let Some(tile_key) = af.format_tile_key(&mut buf)
-        {
+        // Modality tier 2: bare tile key "<AC>-F<N>" primary accession
+        if let Some(tile_key) = af.format_bare_afdb_key(&mut buf) {
             let mut tier2 = Vec::new();
             self.metadata()
                 .for_each_exact_accession_seq_id(tile_key, |sid| {
@@ -1019,10 +1017,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .filter(|s| !s.is_empty())
     }
 
-    fn collect_sorted_candidates_for_accession_query(
+    fn collect_initial_accession_probe_candidates(
         &self,
         pa: &AccessionDomainQuery<'_>,
-    ) -> (Vec<P3dChainId>, Vec<P3dChainId>) {
+    ) -> Vec<P3dChainId> {
         let mut candidates = Vec::new();
         for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
             for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
@@ -1057,7 +1055,17 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 },
             );
         }
+        candidates
+    }
+
+    fn collect_sorted_candidates_for_accession_query(
+        &self,
+        pa: &AccessionDomainQuery<'_>,
+        fallback_canon_len: Option<u16>,
+    ) -> (Vec<P3dChainId>, Vec<P3dChainId>) {
+        let mut candidates = self.collect_initial_accession_probe_candidates(pa);
         let view = self.index_view();
+        let soa = view.soa_3d();
         let tiles =
             self.resolve_canonical_non_exp_tiles_for_query(&view, pa.raw_query, &candidates);
         if let Some(&first_tile) = tiles.first()
@@ -1073,10 +1081,39 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 }
             }
         }
+        let has_non_exp_candidate = candidates.iter().any(|&cid| {
+            !soa.source(cid.get() as usize)
+                .is_some_and(StructureSource::is_experimental)
+        });
+        if pa.domain_range_1based.is_some() || !has_non_exp_candidate {
+            for &tile_cid in &tiles {
+                if !candidates.contains(&tile_cid) {
+                    candidates.push(tile_cid);
+                }
+            }
+        }
+        let chains = view.chains();
         let target_dom_len = pa
             .domain_range_1based
             .map(|(s1, e1)| e1.get().saturating_sub(s1.get()).saturating_add(1));
-        self.sort_p3d_candidates_by_priority(&mut candidates, target_dom_len);
+        let canonical_tile_len = tiles
+            .iter()
+            .filter_map(|&cid| {
+                chains
+                    .get(cid.get() as usize)
+                    .map(|e| e.span_start.saturating_add(e.span_len))
+            })
+            .max();
+        let effective_target_len = target_dom_len
+            .or(canonical_tile_len)
+            .or(fallback_canon_len)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .filter_map(|&cid| chains.get(cid.get() as usize).map(|e| e.span_len))
+                    .max()
+            });
+        candidates.sort_by_key(|&cid| view.chain_priority_key(cid, effective_target_len));
         (candidates, tiles)
     }
 
@@ -1107,7 +1144,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                     });
                 }
                 let pa = AccessionDomainQuery::parse(trimmed);
-                let (candidates, tiles) = self.collect_sorted_candidates_for_accession_query(&pa);
+                let (candidates, tiles) =
+                    self.collect_sorted_candidates_for_accession_query(&pa, None);
                 let view = self.index_view();
                 let soa = view.soa_3d();
                 let packed_table = self.packed_residue_table();
@@ -1198,7 +1236,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         }
 
         let pa = AccessionDomainQuery::parse(trimmed);
-        let (candidates, tiles) = self.collect_sorted_candidates_for_accession_query(&pa);
+        let fallback_canon_len = fallback_canon_ref.and_then(|s| u16::try_from(s.len()).ok());
+        let (candidates, tiles) =
+            self.collect_sorted_candidates_for_accession_query(&pa, fallback_canon_len);
         let view = self.index_view();
         let soa = view.soa_3d();
         let packed_table = self.packed_residue_table();

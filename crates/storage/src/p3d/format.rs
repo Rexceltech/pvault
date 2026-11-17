@@ -428,10 +428,12 @@ impl<'a> AfdbModelSelector<'a> {
             }
             None => (trimmed, None),
         };
-        if stem.len() < 6 || !stem.as_bytes()[..3].eq_ignore_ascii_case(b"AF-") {
-            return None;
-        }
-        let after_af = &stem[3..];
+        let (has_af_prefix, after_af) =
+            if stem.len() >= 6 && stem.as_bytes()[..3].eq_ignore_ascii_case(b"AF-") {
+                (true, &stem[3..])
+            } else {
+                (false, stem)
+            };
         let without_model = match after_af.rsplit_once('-') {
             Some((lhs, rhs))
                 if rhs.len() > 7
@@ -443,7 +445,11 @@ impl<'a> AfdbModelSelector<'a> {
             _ => after_af,
         };
         let (ac, frag_part) = without_model.rsplit_once('-')?;
-        if ac.is_empty() || ac.len() > 24 || !ac.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if has_af_prefix {
+            if ac.is_empty() || ac.len() > 24 || !ac.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return None;
+            }
+        } else if !crate::pdom::is_canonical_uniprot_accession(ac) {
             return None;
         }
         if frag_part.len() < 2
@@ -482,12 +488,9 @@ impl<'a> AfdbModelSelector<'a> {
         core::str::from_utf8(&buf[..needed_prefix + digits_len]).ok()
     }
 
-    /// Formats uppercase `"<AC>-F<N>"` into a caller-supplied 32-byte stack buffer when `N >= 2`.
+    /// Formats uppercase `"<AC>-F<N>"` into a caller-supplied 32-byte stack buffer for any `N >= 1`.
     #[inline]
-    pub fn format_tile_key(self, buf: &mut [u8; 32]) -> Option<&str> {
-        if self.fragment_num < 2 {
-            return None;
-        }
+    pub fn format_bare_afdb_key(self, buf: &mut [u8; 32]) -> Option<&str> {
         let needed_prefix = self.ac.len().checked_add(2)?;
         if needed_prefix >= buf.len() {
             return None;
@@ -499,6 +502,15 @@ impl<'a> AfdbModelSelector<'a> {
         buf[self.ac.len() + 1] = b'F';
         let digits_len = write_u16_decimal_stack(&mut buf[needed_prefix..], self.fragment_num)?;
         core::str::from_utf8(&buf[..needed_prefix + digits_len]).ok()
+    }
+
+    /// Formats uppercase `"<AC>-F<N>"` into a caller-supplied 32-byte stack buffer when `N >= 2`.
+    #[inline]
+    pub fn format_tile_key(self, buf: &mut [u8; 32]) -> Option<&str> {
+        if self.fragment_num < 2 {
+            return None;
+        }
+        self.format_bare_afdb_key(buf)
     }
 
     /// Formats uppercase `"<AC>"` into a caller-supplied 32-byte stack buffer when `N == 1`.
@@ -2678,6 +2690,21 @@ mod tests {
         );
         assert_eq!(f2_ranged.format_tile_key(&mut buf), Some("Q15746-F2"));
         assert_eq!(f2_ranged.format_canonical_ac(&mut buf), None);
+
+        // Bare `<AC>-F<N>[-model_v<M>][/s1-e1]` parses iff `<AC>` is a canonical UniProt accession
+        let bare_f2 = AfdbModelSelector::parse("Q15746-F2/1500-1560").expect("parse bare tile F2");
+        assert_eq!(bare_f2.ac, "Q15746");
+        assert_eq!(bare_f2.fragment_num, 2);
+        assert_eq!(
+            bare_f2.domain_range_1based.map(|(s, e)| (s.get(), e.get())),
+            Some((1500, 1560))
+        );
+        for non_tile in ["P04637-2", "143B_HUMAN", "2J0H_A", "ACDEFGHIKLMNPQRSTVWY"] {
+            assert!(
+                AfdbModelSelector::parse(non_tile).is_none(),
+                "{non_tile} must not parse as AfdbModelSelector"
+            );
+        }
 
         // File extensions must never parse as AfdbModelSelector and must trigger file-path guard
         for path_like in [

@@ -387,6 +387,53 @@ fn test_wave_a2_chimera_gate_multitile_afdb_selector_and_3di_ordinal_isolation()
     assert_eq!(af_f2_slice.span.start_1based(), 1500);
 
     verify_3di_routing_and_ordinal_isolation(&fx);
+    verify_multitile_tail_and_bare_tile_selectors(&fx);
+}
+
+fn verify_multitile_tail_and_bare_tile_selectors(fx: &ChimeraFixturePaths) {
+    // Ranged C-terminal query past 2J0H_A (1451..=1600) and F1 (1..=1400) MUST resolve Q15746-F2
+    for tail_ranged in [
+        fx.p3d
+            .resolve_and_load_chain_by_selector("Q15746/1601-1620")
+            .unwrap(),
+        fx.sprot_svc
+            .resolve_and_load_p3d_chain_canonical("Q15746/1601-1620", false)
+            .unwrap(),
+    ] {
+        assert_eq!(tail_ranged.accession, "Q15746-F2");
+        assert_eq!(tail_ranged.residues.len(), 20);
+        assert_eq!(tail_ranged.span.start_1based(), 1601);
+    }
+
+    // Bare `<AC>-F<N>` and `<AC>-F<N>/s1-e1` MUST resolve strictly to Q15746-F2 (never F1 or 2J0H_A)
+    for bare_unranged in [
+        fx.p3d
+            .resolve_and_load_chain_by_selector("Q15746-F2")
+            .unwrap(),
+        fx.sprot_svc
+            .resolve_and_load_p3d_chain_canonical("Q15746-F2", false)
+            .unwrap(),
+    ] {
+        assert_eq!(bare_unranged.accession, "Q15746-F2");
+        assert_eq!(bare_unranged.residues.len(), 1200);
+    }
+    for bare_ranged in [
+        fx.p3d
+            .resolve_and_load_chain_by_selector("Q15746-F2/1500-1560")
+            .unwrap(),
+        fx.sprot_svc
+            .resolve_and_load_p3d_chain_canonical("Q15746-F2/1500-1560", false)
+            .unwrap(),
+    ] {
+        assert_eq!(bare_ranged.accession, "Q15746-F2");
+        assert_eq!(bare_ranged.residues.len(), 61);
+        assert_eq!(bare_ranged.span.start_1based(), 1500);
+    }
+    let geom_f2 = fx
+        .sprot_svc
+        .measure_3d_by_accession("Q15746-F2/1500-1560", Vec::new())
+        .unwrap();
+    assert_eq!(geom_f2.accession, "Q15746-F2");
 }
 
 fn verify_3di_routing_and_ordinal_isolation(fx: &ChimeraFixturePaths) {
@@ -845,4 +892,102 @@ fn test_wave_a2_discover_sibling_domain_vaults_ignores_tmp_and_hidden_dotfiles()
     let discovered = pvault_storage::discover_sibling_domain_vaults(&sprot_path, &sprot_reader);
     assert_eq!(discovered.len(), 1);
     assert!(discovered[0].domain_sidecar().is_some());
+}
+
+#[test]
+fn test_wave_a2_af_f1_backed_chimera_fallback_and_exp_only_canon_len_tier() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let p53_393 = deterministic_protein(1010, 393);
+    let mut chimera_800 = deterministic_protein(2020, 790);
+    chimera_800.extend_from_slice(&p53_393[..10]);
+
+    // 1. `.p3d` holds `"AF-P04637-F1"` + chimeric `"6T58_A"` -> `"P04637"` MUST reject `6T58_A` and resolve `AF-P04637-F1`
+    let af_p3d_path = dir.join("af_f1_chimera.p3d");
+    let mut af_w = StructureVaultWriter::new().with_spool_dir(dir);
+    af_w.add_chain(build_test_p3d_chain(
+        "6T58_A",
+        Some("P04637"),
+        &chimera_800,
+        0,
+        StructureSource::WwPdb,
+        Some(120),
+    ))
+    .unwrap();
+    af_w.add_chain(build_test_p3d_chain(
+        "AF-P04637-F1",
+        Some("P53_HUMAN"),
+        &p53_393,
+        0,
+        StructureSource::AfdbSwissProt,
+        None,
+    ))
+    .unwrap();
+    af_w.finish(&af_p3d_path).unwrap();
+    let af_p3d = StructureVaultReader::open_path(&af_p3d_path).unwrap();
+    assert_eq!(
+        af_p3d
+            .resolve_and_load_chain_by_selector("P04637")
+            .unwrap()
+            .accession,
+        "AF-P04637-F1"
+    );
+
+    // 2. Experimental-only `.p3d` (`380 aa` full-length @ 2.20 Å vs `280 aa` domain @ 1.50 Å + `800 aa` chimera @ 1.20 Å):
+    //    `fallback_canon_ref` (`393 aa` in FullLengthProtein `.pvault`) keeps `380 aa` in FullOrNearFull ahead of `280 aa`!
+    let sprot_path = dir.join("sprot_exp_only.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_spool_dir(dir);
+    sw.add_cluster(build_single_member_cluster(
+        "P53_FULL",
+        "sp|P04637|P53_HUMAN",
+        "Cellular tumor antigen p53",
+        &p53_393,
+        9606,
+    ))
+    .unwrap();
+    sw.finish(&sprot_path).unwrap();
+
+    let exp_p3d_path = dir.join("exp_only.p3d");
+    let mut ew = StructureVaultWriter::new().with_spool_dir(dir);
+    ew.add_chain(build_test_p3d_chain(
+        "6T58_A",
+        Some("P04637"),
+        &chimera_800,
+        0,
+        StructureSource::WwPdb,
+        Some(120),
+    ))
+    .unwrap();
+    ew.add_chain(build_test_p3d_chain(
+        "2OCJ_A",
+        Some("P04637"),
+        &p53_393[50..330],
+        50,
+        StructureSource::WwPdb,
+        Some(150),
+    ))
+    .unwrap();
+    ew.add_chain(build_test_p3d_chain(
+        "8F2H_A",
+        Some("P04637"),
+        &p53_393[0..380],
+        0,
+        StructureSource::WwPdb,
+        Some(220),
+    ))
+    .unwrap();
+    ew.finish(&exp_p3d_path).unwrap();
+
+    let sprot_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path).unwrap()).unwrap());
+    let exp_p3d = Arc::new(StructureVaultReader::open_path(&exp_p3d_path).unwrap());
+    let sprot_svc = VaultService::new(sprot_reader).with_structure_vault(exp_p3d);
+
+    let resolved = sprot_svc
+        .resolve_and_load_p3d_chain_canonical("P04637", false)
+        .unwrap();
+    assert_eq!(resolved.accession, "8F2H_A");
+    assert_eq!(resolved.residues.len(), 380);
 }
