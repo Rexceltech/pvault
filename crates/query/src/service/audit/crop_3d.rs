@@ -39,7 +39,7 @@ const MIN_MSA_ISLAND_OCCUPANCY: f32 = 0.70;
 const MAX_MSA_ISLAND_ENTROPY_BITS: f32 = 1.20;
 
 pub(super) struct FourLayerCropInput<'a> {
-    pub(super) residues: &'a [Residue],
+    pub(super) construct_slice: PolypeptideSlice<'a>,
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) base_crop: SolubleCoreCropDto,
     pub(super) spine: &'a PrecomputedChainSpine,
@@ -55,36 +55,46 @@ struct BioTargetWindow {
     has_1d_terminal_idr: bool,
 }
 
+fn subtract_spine_3d_structured_idrs(
+    input: &FourLayerCropInput<'_>,
+    crop: &mut SolubleCoreCropDto,
+) {
+    let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() else {
+        return;
+    };
+    let residues = input.construct_slice.residues();
+    let fallback_proj;
+    let proj = if let Some(ref p) = input.spine.core.projection {
+        p
+    } else {
+        fallback_proj = AtomConstructProjection::build(p3d_ctx, residues);
+        &fallback_proj
+    };
+    subtract_3d_modeled_structured_from_idr_spans(
+        crop,
+        residues.len(),
+        p3d_ctx,
+        proj,
+        &input.spine.core.anchors,
+        Some(&input.spine.interchain_3d_mask),
+    );
+}
+
 pub(super) fn resolve_4layer_3d_soluble_core_crop(
     input: &FourLayerCropInput<'_>,
 ) -> (SolubleCoreCropDto, Option<&'static str>) {
     let mut crop = input.base_crop.clone();
-    let full_poly = PolypeptideSlice::full_length(input.residues);
-    if let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() {
-        let fallback_proj;
-        let proj = if let Some(ref p) = input.spine.core.projection {
-            p
-        } else {
-            fallback_proj = AtomConstructProjection::build(p3d_ctx, input.residues);
-            &fallback_proj
-        };
-        subtract_3d_modeled_structured_from_idr_spans(
-            &mut crop,
-            input.residues.len(),
-            p3d_ctx,
-            proj,
-            &input.spine.core.anchors,
-            Some(&input.spine.interchain_3d_mask),
-        );
-    }
+    let full_poly = input.construct_slice;
+    let residues = full_poly.residues();
+    subtract_spine_3d_structured_idrs(input, &mut crop);
     crop.populate_removed_functional_motifs(full_poly);
     if input.intent == ConstructCompartmentIntent::Membrane
         || crop.contains_transmembrane_helix()
-        || input.residues.len() < 45
+        || residues.len() < 45
     {
         return (crop, None);
     }
-    let Some(win) = resolve_bio_target_window(input.residues, input.intent, &crop) else {
+    let Some(win) = resolve_bio_target_window(full_poly, input.intent, &crop) else {
         return (crop, None);
     };
     let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() else {
@@ -105,7 +115,7 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     let proj = if let Some(ref p) = input.spine.core.projection {
         p
     } else {
-        fallback_proj = AtomConstructProjection::build(p3d_ctx, input.residues);
+        fallback_proj = AtomConstructProjection::build(p3d_ctx, residues);
         &fallback_proj
     };
     let exp_z = match quality {
@@ -139,7 +149,7 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     }
 
     let n_trim = select_nterm_3d_crop_pos(
-        input.residues,
+        residues,
         proj,
         quality,
         exp_z.as_deref(),
@@ -147,7 +157,7 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         first_anchor0,
     );
     let c_trim = select_cterm_3d_crop_pos(
-        input.residues,
+        residues,
         proj,
         quality,
         exp_z.as_deref(),
@@ -162,7 +172,7 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
         return (crop, reason);
     }
 
-    apply_validated_3d_trims(input.residues, &mut crop, &win, n_trim, c_trim);
+    apply_validated_3d_trims(full_poly, &mut crop, &win, n_trim, c_trim);
     (crop, None)
 }
 
@@ -171,13 +181,13 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     reason = "Construct sequence length is validated <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
 )]
 fn resolve_bio_target_window(
-    residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     crop: &SolubleCoreCropDto,
 ) -> Option<BioTargetWindow> {
+    let residues = construct_slice.residues();
     let seq_len_u16 = residues.len() as u16;
-    let cleavage =
-        evaluate_cleavage_and_mature_profile(PolypeptideSlice::full_length(residues), intent);
+    let cleavage = evaluate_cleavage_and_mature_profile(construct_slice, intent);
     let bio_s = if crop.recommended_start_pos <= 1 && cleavage.target_core_start_1based > 1 {
         cleavage.target_core_start_1based
     } else {
@@ -233,7 +243,7 @@ fn build_4layer_anchor_mask(
     (quality, exp_z): (PerResidue3dQuality<'_>, Option<&[f32]>),
     win: &BioTargetWindow,
 ) -> Vec<bool> {
-    let seq_len = input.residues.len();
+    let seq_len = input.construct_slice.len();
     let mut is_anchored = vec![false; seq_len];
     let atoms0 = &p3d_ctx.atoms0;
     let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
@@ -575,12 +585,13 @@ fn score_cterm_cut_candidate(residues: &[Residue], cand_1b: u16, nominal_1b: u16
     reason = "Construct sequence length <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
 )]
 fn apply_validated_3d_trims(
-    residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     crop: &mut SolubleCoreCropDto,
     win: &BioTargetWindow,
     n_trim: Option<u16>,
     c_trim: Option<u16>,
 ) {
+    let residues = construct_slice.residues();
     let seq_len_u16 = residues.len() as u16;
     let new_start = n_trim.unwrap_or(crop.recommended_start_pos);
     let new_end = c_trim.unwrap_or(crop.recommended_end_pos);
@@ -624,7 +635,7 @@ fn apply_validated_3d_trims(
             ));
         }
     }
-    crop.populate_removed_functional_motifs(PolypeptideSlice::full_length(residues));
+    crop.populate_removed_functional_motifs(construct_slice);
 }
 
 /// Subtracts purely 3D-modeled structured positions from 1D `SEG-20` `LowComplexityIdr` spans

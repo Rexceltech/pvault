@@ -1460,19 +1460,17 @@ static COMPILED_LIABILITY_MOTIFS: LazyLock<Vec<CompiledLiabilityMotif>> = LazyLo
     out
 });
 
-/// Scans `residues` against all closed [`CuratedLiabilityMotifId`] patterns without 4-mer frequency suppression.
-///
-/// Evaluated over the physical expressed construct polypeptide (`PolypeptideSlice::full_length`), since
-/// physical end-group liabilities (`NTermPyroGln`, `CTermLysClipping`) occur at the expressed construct's
-/// physical $\alpha\text{-NH}_3^+$ / $\alpha\text{-COO}^-$ ends.
+/// Scans `slice` against all closed [`CuratedLiabilityMotifId`] patterns without 4-mer frequency
+/// suppression (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`), gating N/C-anchored physical end-group
+/// liabilities (`NTermPyroGln`, `CTermLysClipping`) on `slice.termini()`.
 #[must_use]
 pub fn scan_curated_construct_liability_motifs(
-    residues: &[Residue],
+    slice: crate::types::PolypeptideSlice<'_>,
 ) -> Vec<CuratedLiabilityMotifHit> {
+    let residues = slice.residues();
     if residues.is_empty() {
         return Vec::new();
     }
-    let slice = crate::types::PolypeptideSlice::full_length(residues);
     let comp = AaComposition::from_residues(residues);
     let mut hits = Vec::new();
     for item in COMPILED_LIABILITY_MOTIFS.iter() {

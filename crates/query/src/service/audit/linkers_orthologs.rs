@@ -476,8 +476,9 @@ impl<S: VaultStorage> VaultService<S> {
     pub(super) fn collect_cluster_backup_orthologs(
         &self,
         top_hit: &TransitiveClusterHit,
-        query_residues: &[Residue],
+        query_slice: pvault_core::types::PolypeptideSlice<'_>,
     ) -> Vec<OrthologBackupDto> {
+        let query_residues = query_slice.residues();
         if top_hit.cov_query < 80
             || query_residues.is_empty()
             || self.reader.entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
@@ -490,9 +491,7 @@ impl<S: VaultStorage> VaultService<S> {
         if range.is_empty() {
             return Vec::new();
         }
-        let q_bio = BiophysicsSummaryDto::from_polypeptide(
-            pvault_core::types::PolypeptideSlice::full_length(query_residues),
-        );
+        let q_bio = BiophysicsSummaryDto::from_polypeptide(query_slice);
         let q_len = u32::try_from(query_residues.len()).unwrap_or(u32::MAX);
         let first_raw_sid = range.start;
         let mut cluster_cache = None;
@@ -506,7 +505,8 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
             };
-            if !self.reader.seq_termini_at(sid).is_both_intact() {
+            let member_termini = self.reader.seq_termini_at(sid);
+            if !member_termini.is_both_intact() {
                 continue;
             }
             let Some(entry) = view.seq_entry(sid) else {
@@ -540,7 +540,7 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             let bio = BiophysicsSummaryDto::from_polypeptide(
-                pvault_core::types::PolypeptideSlice::full_length(&seq_scratch),
+                pvault_core::types::PolypeptideSlice::with_termini(&seq_scratch, member_termini),
             );
             if is_non_improving_backup_ortholog(&q_bio, &bio) {
                 continue;

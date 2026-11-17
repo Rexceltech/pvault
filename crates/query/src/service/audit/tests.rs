@@ -105,7 +105,7 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         neff: 1.0,
         homolog_count: 0,
         has_signal_peptide: bio.has_signal_peptide,
-        signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(residues),
+        signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(poly),
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         longest_idr: bio.longest_idr,
@@ -129,7 +129,7 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
             residues, None,
         ),
         boundary_cap_audit: evaluate_terminal_boundary_caps(
-            residues,
+            poly,
             1,
             u16::try_from(residues.len()).unwrap_or(1),
         ),
@@ -359,7 +359,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
     let partitioned = partition_chain_motifs(
         &raw_motifs,
         &ContextualMotifContext {
-            residues: &sheet_seq,
+            construct_slice: slice,
             intent: ConstructCompartmentIntent::Secreted,
             has_signal_peptide: false,
             sp_cleavage_pos: None,
@@ -396,7 +396,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
     let dag1_motifs = partition_chain_motifs(
         &crate::prosite::scan_sequence_motifs(poly, None, false),
         &ContextualMotifContext {
-            residues: dag1,
+            construct_slice: poly,
             intent: ConstructCompartmentIntent::Cytosolic,
             has_signal_peptide: bio.has_signal_peptide,
             sp_cleavage_pos: soluble_core_crop.signal_peptide_cleavage_pos,
@@ -423,7 +423,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
         neff: 64.0,
         homolog_count: 120,
         has_signal_peptide: bio.has_signal_peptide,
-        signal_peptide_cleavage_pos: signal_peptide_cleavage_pos(dag1),
+        signal_peptide_cleavage_pos: soluble_core_crop.signal_peptide_cleavage_pos,
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         longest_idr: bio.longest_idr,
@@ -448,7 +448,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
         },
         cropped_buffer_audit: None,
         chemical_liabilities: Vec::new(),
-        boundary_cap_audit: evaluate_terminal_boundary_caps(dag1, 1, 895),
+        boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 895),
         soluble_core_crop,
         inter_domain_linkers: Vec::new(),
         recommended_variants: Vec::new(),
@@ -695,7 +695,7 @@ fn wave2_dag1_human_3d_compartment_isolation_and_mucin_dipole() {
 
     let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d_ctx),
-        &dag1,
+        pvault_core::types::PolypeptideSlice::full_length(&dag1),
         ConstructCompartmentIntent::Cytosolic,
         &iface_mask,
     );
@@ -841,7 +841,7 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
     let full_p3d = build_synthetic_precomputed_3d(&dag1_with_cys, spaced_atoms.clone(), None);
     let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&full_p3d),
-        &cropped_689,
+        pvault_core::types::PolypeptideSlice::cropped(&cropped_689),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     );
@@ -876,7 +876,7 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
     let partial_p3d = build_synthetic_precomputed_3d(&partial_seq, partial_atoms, partial_span);
     let partial_surf = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&partial_p3d),
-        &dag1_with_cys,
+        pvault_core::types::PolypeptideSlice::full_length(&dag1_with_cys),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     )
@@ -914,7 +914,7 @@ fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
     let p3d_his = build_synthetic_precomputed_3d(&his_tev, make_spaced(his_tev.len()), None);
     let pi3d_his = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d_his),
-        &his_tev,
+        pvault_core::types::PolypeptideSlice::full_length(&his_tev),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     )
@@ -939,7 +939,7 @@ fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
     ] {
         let pi3d = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
             Some(&p3d_sp),
-            &sp_seq,
+            pvault_core::types::PolypeptideSlice::full_length(&sp_seq),
             intent,
             &[],
         )
@@ -960,7 +960,7 @@ fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
     let p3d_90 = build_synthetic_precomputed_3d(&modeled_36, make_spaced(36), span_36);
     let pi3d_90 = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d_90),
-        &full_40,
+        pvault_core::types::PolypeptideSlice::full_length(&full_40),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     )
@@ -1103,7 +1103,7 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
     let fx = build_partial_domain_rescue_fixture();
     let surf_full = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&fx.partial_p3d),
-        &fx.dag1,
+        pvault_core::types::PolypeptideSlice::full_length(&fx.dag1),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     );
@@ -1162,7 +1162,7 @@ fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
     let cropped_689 = fx.dag1[29..718].to_vec();
     let surf_crop = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&fx.partial_p3d),
-        &cropped_689,
+        pvault_core::types::PolypeptideSlice::cropped(&cropped_689),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     );
@@ -1278,7 +1278,7 @@ fn wave3_metal_serde_crop_recount_and_c2h2_pross_serp_protection() {
     let p3d = build_synthetic_precomputed_3d(&seq, atoms, None);
     let surf_full = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d),
-        &seq,
+        pvault_core::types::PolypeptideSlice::full_length(&seq),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     );
@@ -1568,6 +1568,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
     let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header: "TPS11_LIKE",
         raw_residues: &seq,
+        raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
         soluble_core_crop: &crop,
         surface_audit: Some(&surf),
         construct_rescue: None,
@@ -1622,9 +1623,10 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
     }
     fx.partial_p3d.resolved_3d.ensemble.state0.quality_q = quality_q;
 
+    let dag1_slice = pvault_core::types::PolypeptideSlice::full_length(&fx.dag1);
     let surf_cached = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&fx.partial_p3d),
-        &fx.dag1,
+        dag1_slice,
         ConstructCompartmentIntent::Cytosolic,
         &[],
     );
@@ -1645,7 +1647,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
     assert!(!orphan_audit.serp_patches.is_empty());
 
     let via_cached = VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
-        &fx.dag1,
+        dag1_slice,
         &fx.full_clade,
         &fx.full_hoisted,
         &RescueEval3dContext {
@@ -1661,7 +1663,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
         (8, 8),
     );
     let via_uncached = VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
-        &fx.dag1,
+        dag1_slice,
         &fx.full_clade,
         &fx.full_hoisted,
         &RescueEval3dContext {
@@ -2179,7 +2181,9 @@ fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
         })
         .collect();
     let p3d = build_synthetic_precomputed_3d(&seq, atoms, None);
-    let spine_core = super::surface_and_rescue::PrecomputedChainSpineCore::build(&seq, Some(&p3d));
+    let seq_slice = pvault_core::types::PolypeptideSlice::full_length(&seq);
+    let spine_core =
+        super::surface_and_rescue::PrecomputedChainSpineCore::build(seq_slice, Some(&p3d));
     assert!(
         spine_core.tm_refuted && !spine_core.soluble_core_crop.has_any_transmembrane_span(),
         "Globular 3D core burial must refute single internal 1D TM span inside spine_core: {:?}",
@@ -2188,7 +2192,7 @@ fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
     let surf_ctx =
         VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine(
             Some(&p3d),
-            &seq,
+            seq_slice,
             ConstructCompartmentIntent::Cytosolic,
             &spine_core,
             &[],
@@ -2237,7 +2241,7 @@ fn test_wave6_flz13_apo_3d_tetrahedral_valence_4_and_rieske_disulfide() {
     let flz_p3d = build_synthetic_precomputed_3d(&flz13, flz_atoms, None);
     let surf_ctx = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&flz_p3d),
-        &flz13,
+        pvault_core::types::PolypeptideSlice::full_length(&flz13),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     );
@@ -2273,7 +2277,7 @@ fn test_wave6_flz13_apo_3d_tetrahedral_valence_4_and_rieske_disulfide() {
     let r_p3d = build_synthetic_precomputed_3d(&rieske, r_atoms, None);
     let r_surf = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&r_p3d),
-        &rieske,
+        pvault_core::types::PolypeptideSlice::full_length(&rieske),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     )
@@ -2476,14 +2480,21 @@ fn wave5_cropped_construct_hx3h_masks_excised_third_ligand_and_finds_retained() 
     }
     let p3d = build_synthetic_precomputed_3d(&tpl_seq, atoms, None);
 
-    let full_spine =
-        super::surface_and_rescue::PrecomputedChainSpineCore::build(&tpl_seq, Some(&p3d));
+    let full_spine = super::surface_and_rescue::PrecomputedChainSpineCore::build(
+        pvault_core::types::PolypeptideSlice::full_length(&tpl_seq),
+        Some(&p3d),
+    );
     assert_eq!(full_spine.verified_3d_hx3h_spans, vec![[4, 8]]);
 
     // C-terminal crop (1..=16) excises both E22 and E30: broken 2-His dyad must NOT verify
     let cropped = &tpl_seq[..16];
-    let cropped_spine =
-        super::surface_and_rescue::PrecomputedChainSpineCore::build(cropped, Some(&p3d));
+    let cropped_spine = super::surface_and_rescue::PrecomputedChainSpineCore::build(
+        pvault_core::types::PolypeptideSlice::with_termini(
+            cropped,
+            pvault_core::types::SequenceTermini::INTACT_N,
+        ),
+        Some(&p3d),
+    );
     assert!(
         cropped_spine.verified_3d_hx3h_spans.is_empty(),
         "Excised 3rd ligands must not corroborate cropped 2-His dyad"
@@ -2492,8 +2503,10 @@ fn wave5_cropped_construct_hx3h_masks_excised_third_ligand_and_finds_retained() 
     // Internal deletion excising D21..K23 (indices 20..23) drops closer E22 while retaining E30
     let mut del_loop = tpl_seq[..20].to_vec();
     del_loop.extend_from_slice(&tpl_seq[23..]);
-    let del_spine =
-        super::surface_and_rescue::PrecomputedChainSpineCore::build(&del_loop, Some(&p3d));
+    let del_spine = super::surface_and_rescue::PrecomputedChainSpineCore::build(
+        pvault_core::types::PolypeptideSlice::full_length(&del_loop),
+        Some(&p3d),
+    );
     assert_eq!(
         del_spine.verified_3d_hx3h_spans,
         vec![[4, 8]],
@@ -2510,7 +2523,10 @@ fn wave5_distant_curated_metal_clusters_preserve_intervening_internal_idr_linker
     for &b in n_dom.iter().chain(linker.iter()).chain(c_dom.iter()) {
         seq.push(Residue::from_ascii(b).expect("aa"));
     }
-    let spine = super::surface_and_rescue::PrecomputedChainSpineCore::build(&seq, None);
+    let spine = super::surface_and_rescue::PrecomputedChainSpineCore::build(
+        pvault_core::types::PolypeptideSlice::full_length(&seq),
+        None,
+    );
     assert!(
         spine.soluble_core_crop.max_idr_span_len_q() >= 50,
         "Baseline 60-aa GS linker must register as LowComplexityIdr"
@@ -2704,7 +2720,7 @@ fn wave0_critical1_c42s_and_equal_length_crop_tag_projection_witness() {
     );
     let surf_c42s = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&wt_p3d),
-        &c42s_seq,
+        pvault_core::types::PolypeptideSlice::full_length(&c42s_seq),
         ConstructCompartmentIntent::Cytosolic,
         &[],
     );
@@ -2753,7 +2769,7 @@ fn wave0_critical1_c42s_and_equal_length_crop_tag_projection_witness() {
     assert_eq!(proj_crop_tag.atom_to_construct[79], Some(59));
 
     let rebased_motifs = scan_sequence_motifs_with_projected_3di(
-        &construct_80_seq,
+        pvault_core::types::PolypeptideSlice::cropped(&construct_80_seq),
         Some(&p3d_80),
         Some(&proj_crop_tag),
     );
@@ -4232,5 +4248,137 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
             .diagnostics
             .iter()
             .any(|d| d.code == "LONG_DISORDERED_SEGMENT")
+    );
+}
+
+fn build_domain_slice_centroid_test_vault(
+    sp_mimic_dom: &str,
+    anchored_motif_dom: &str,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>,
+) {
+    use pvault_core::types::TopologyMode;
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID SpMimicDom\n",
+            "#=GF AC PF90001.1\n",
+            "P00533.2/201-250 {sp_mimic_dom}\n",
+            "//\n",
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID AnchoredMotifDom\n",
+            "#=GF AC PF90002.1\n",
+            "P00534.1/101-150 {anchored_motif_dom}\n",
+            "//\n",
+        ),
+        sp_mimic_dom = sp_mimic_dom,
+        anchored_motif_dom = anchored_motif_dom,
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pv_path = tmp.path().join("pfam_dom_slice.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("parse sto");
+    vw.finish(&pv_path).expect("finish pvault");
+    let reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("open"));
+    (tmp, reader)
+}
+
+#[test]
+fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchored_motifs() {
+    use crate::service::{Cluster3dConstructEvalRequest, ConstructAuditQuery};
+    use pvault_core::types::SequenceTermini;
+    use std::sync::Arc;
+
+    let sp_mimic_dom = "MKKLLLLLLLLLLLLSSAQADDDDDKKKKKEEEEERRRRRQQQQQNNNNN";
+    let anchored_motif_dom = "QGAEDDDDDKKKKKEEEEERRRRRQQQQQNNNNNACDEFGHIKLMNPSTK";
+    let (_tmp, reader) = build_domain_slice_centroid_test_vault(sp_mimic_dom, anchored_motif_dom);
+
+    assert_eq!(
+        reader.cluster_centroid_termini(ClusterId::ZERO),
+        SequenceTermini::NONE
+    );
+    assert_eq!(
+        reader.cluster_centroid_termini(ClusterId::new(1).unwrap()),
+        SequenceTermini::NONE
+    );
+
+    let svc = VaultService::new(Arc::clone(&reader));
+
+    let mut q_dom0 = ConstructAuditQuery::new("");
+    q_dom0.cluster_selector = Some(crate::reader::ClusterSelector::ById(ClusterId::ZERO));
+    q_dom0.intent = ConstructCompartmentIntent::Cytosolic;
+    let rep_dom0 = svc.audit_construct(&q_dom0).expect("audit domain 0");
+    let c0 = &rep_dom0.chains[0];
+    assert!(!c0.has_signal_peptide);
+    assert_eq!(c0.signal_peptide_cleavage_pos, None);
+    assert_eq!(c0.soluble_core_crop.signal_peptide_cleavage_pos, None);
+    assert!(
+        !rep_dom0.diagnostics.iter().any(|d| {
+            d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC"
+                || d.message.contains("uncleaved hydrophobic signal peptide")
+        }),
+        "DomainSlice centroid must not fire false N-terminal signal-peptide alerts: {:?}",
+        rep_dom0.diagnostics
+    );
+
+    let sp_res: Vec<Residue> = sp_mimic_dom
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let cluster_eval = svc.evaluate_cluster_3d_surface_and_rescue(&Cluster3dConstructEvalRequest {
+        cluster_id: ClusterId::ZERO,
+        construct_residues: &sp_res,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        rescue_spec: None,
+    });
+    assert_eq!(
+        cluster_eval.soluble_core_crop.signal_peptide_cleavage_pos,
+        None
+    );
+
+    let rep_raw0 = svc
+        .audit_construct(&ConstructAuditQuery::new(sp_mimic_dom))
+        .expect("audit raw FASTA");
+    assert!(rep_raw0.chains[0].has_signal_peptide);
+    assert_eq!(rep_raw0.chains[0].signal_peptide_cleavage_pos, Some(20));
+
+    let mut q_dom1 = ConstructAuditQuery::new("");
+    q_dom1.cluster_selector = Some(crate::reader::ClusterSelector::ById(
+        ClusterId::new(1).unwrap(),
+    ));
+    q_dom1.intent = ConstructCompartmentIntent::Secreted;
+    let rep_dom1 = svc.audit_construct(&q_dom1).expect("audit domain 1");
+    assert!(
+        !rep_dom1.chains[0]
+            .liability_motifs
+            .iter()
+            .any(|m| m.starts_with("@n_term_pyro_gln") || m.starts_with("@c_term_lys_clipping")),
+        "DomainSlice centroid must not match N/C-anchored motifs: {:?}",
+        rep_dom1.chains[0].liability_motifs
+    );
+
+    let mut q_raw1 = ConstructAuditQuery::new(anchored_motif_dom);
+    q_raw1.intent = ConstructCompartmentIntent::Secreted;
+    let rep_raw1 = svc.audit_construct(&q_raw1).expect("audit raw 1");
+    assert!(
+        rep_raw1.chains[0]
+            .liability_motifs
+            .iter()
+            .any(|m| m.starts_with("@n_term_pyro_gln"))
+    );
+    assert!(
+        rep_raw1.chains[0]
+            .liability_motifs
+            .iter()
+            .any(|m| m.starts_with("@c_term_lys_clipping"))
     );
 }

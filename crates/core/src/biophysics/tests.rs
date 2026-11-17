@@ -2,14 +2,14 @@ use super::*;
 use crate::prosite::{
     extract_curated_structural_metal_clusters, mark_catalytic_and_cofactor_conserved_residues,
 };
-use crate::types::ClusterBiophysZone;
+use crate::types::{ClusterBiophysZone, PolypeptideSlice};
 
 fn parse_seq(s: &str) -> Vec<Residue> {
     s.bytes().filter_map(Residue::from_ascii).collect()
 }
 
-fn full(seq: &[Residue]) -> crate::types::PolypeptideSlice<'_> {
-    crate::types::PolypeptideSlice::full_length(seq)
+fn full(seq: &[Residue]) -> PolypeptideSlice<'_> {
+    PolypeptideSlice::full_length(seq)
 }
 
 #[test]
@@ -766,10 +766,14 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     let sp_soluble = parse_seq("MKKLLLLLLLLLLLLSSAXADDDDDKKKKKEEEEERRRRRQQQQQNNNNN");
     assert!(sp_soluble.len() >= 35);
     let sp_packed = pack_residues_5bit(&sp_soluble);
-    let cleav_res = signal_peptide_cleavage_pos(&sp_soluble);
+    let cleav_res = signal_peptide_cleavage_pos(full(&sp_soluble));
     let cleav_pck = signal_peptide_cleavage_pos_packed(&sp_packed, sp_soluble.len());
     assert_eq!(cleav_res, Some(20));
     assert_eq!(cleav_res, cleav_pck);
+    assert_eq!(
+        signal_peptide_cleavage_pos(PolypeptideSlice::cropped(&sp_soluble)),
+        None
+    );
     assert_eq!(count_tm_helices_19(full(&sp_soluble)), 0);
     assert_eq!(
         count_tm_helices_19_packed_with_termini(
@@ -795,16 +799,16 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     // 1b. von Heijne [-3, -1] weight matrix peak selection & P1' != Pro inhibition:
     let sp_competing = parse_seq("MKKLLLLLLLLLLLSTPAQADDDDDKKKKKEEEEERRRRRQQQQQ");
     let sp_competing_packed = pack_residues_5bit(&sp_competing);
-    assert_eq!(signal_peptide_cleavage_pos(&sp_competing), Some(20));
+    assert_eq!(signal_peptide_cleavage_pos(full(&sp_competing)), Some(20));
     assert_eq!(
         signal_peptide_cleavage_pos_packed(&sp_competing_packed, sp_competing.len()),
         Some(20)
     );
     let sp_pro_blocked = parse_seq("MKKLLLLLLLLLLLLFFAXAPPPPPDDDDDKKKKKEEEEERRRRR");
-    assert_eq!(signal_peptide_cleavage_pos(&sp_pro_blocked), None);
+    assert_eq!(signal_peptide_cleavage_pos(full(&sp_pro_blocked)), None);
     let sp_long_euk = parse_seq("MRRAAAVVVAAAGGGLLLLLLLLLLLLSSPAQADDDDDKKKKKEEEEERRRRR");
     let sp_long_packed = pack_residues_5bit(&sp_long_euk);
-    assert_eq!(signal_peptide_cleavage_pos(&sp_long_euk), Some(33));
+    assert_eq!(signal_peptide_cleavage_pos(full(&sp_long_euk)), Some(33));
     assert_eq!(
         signal_peptide_cleavage_pos_packed(&sp_long_packed, sp_long_euk.len()),
         Some(33)
@@ -812,7 +816,7 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
 
     // 2. N-terminal TM anchor (22-aa hydrophobic stretch followed by charged residues without AXA cleavage):
     let n_anchor = parse_seq("MKKIIIIIIIIIIIIIIIIIIIVVVDDDDDKKKKKEEEEERRRRR");
-    assert_eq!(signal_peptide_cleavage_pos(&n_anchor), None);
+    assert_eq!(signal_peptide_cleavage_pos(full(&n_anchor)), None);
     assert_eq!(count_tm_helices_19(full(&n_anchor)), 1);
 
     // 3. Canonical GCN4-like leucine-zipper heptad repeat (4 heptads = 28 aa of LKELEKL):
@@ -1500,15 +1504,14 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
     // 4. Native Met1 boundary guard on FLZ13 against an N-extended cluster centroid (`LLLL` upstream of `MIL...`):
     let mut n_ext_ref = parse_seq("MKLLLLLL");
     n_ext_ref.extend_from_slice(&flz13[..186]);
-    let flz13_cleavage = evaluate_cleavage_and_mature_profile(
-        crate::types::PolypeptideSlice::with_termini(
-            &flz13[..186],
-            crate::types::SequenceTermini::INTACT_N,
-        ),
-        ConstructCompartmentIntent::Cytosolic,
-    );
-    let flz13_cap = evaluate_target_core_boundary_caps_with_reference(
+    let flz13_slice = crate::types::PolypeptideSlice::with_termini(
         &flz13[..186],
+        crate::types::SequenceTermini::INTACT_N,
+    );
+    let flz13_cleavage =
+        evaluate_cleavage_and_mature_profile(flz13_slice, ConstructCompartmentIntent::Cytosolic);
+    let flz13_cap = evaluate_target_core_boundary_caps_with_reference(
+        flz13_slice,
         &flz13_cleavage,
         Some(&n_ext_ref),
     );

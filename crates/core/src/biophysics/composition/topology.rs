@@ -254,11 +254,21 @@ fn signal_peptide_cleavage_from_codes35(codes: &[u8; SP_SCAN_WINDOW]) -> Option<
     best_cleave
 }
 
-/// Detects a cleavable N-terminal secretory signal peptide within `aa 1..35` (`residues.len() >= 35`),
-/// returning the 1-based cleavage end offset (`10..=34`, i.e., 0-based start of the mature chain) as `Option<u16>`.
+/// Detects a cleavable N-terminal secretory signal peptide within `aa 1..35` (`slice.len() >= 35`)
+/// when `slice.termini().has_intact_n_term()` (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`), returning the
+/// 1-based cleavage end offset (`10..=34`, i.e., 0-based start of the mature chain) as `Option<u16>`.
 #[inline]
 #[must_use]
-pub fn signal_peptide_cleavage_pos(residues: &[Residue]) -> Option<u16> {
+pub fn signal_peptide_cleavage_pos(slice: crate::types::PolypeptideSlice<'_>) -> Option<u16> {
+    if !slice.termini().has_intact_n_term() {
+        return None;
+    }
+    signal_peptide_cleavage_pos_raw(slice.residues())
+}
+
+#[inline]
+#[must_use]
+pub(in crate::biophysics) fn signal_peptide_cleavage_pos_raw(residues: &[Residue]) -> Option<u16> {
     if residues.len() < MIN_SIGNAL_PEPTIDE_SEQ_LEN {
         return None;
     }
@@ -374,11 +384,7 @@ impl TmRingState {
 #[must_use]
 pub fn count_tm_helices_19(slice: crate::types::PolypeptideSlice<'_>) -> u8 {
     let residues = slice.residues();
-    let start = if slice.termini().has_intact_n_term() {
-        usize::from(signal_peptide_cleavage_pos(residues).unwrap_or(0))
-    } else {
-        0
-    };
+    let start = usize::from(signal_peptide_cleavage_pos(slice).unwrap_or(0));
     count_tm_helices_19_from_slice(&residues[start..])
 }
 
@@ -735,11 +741,7 @@ impl SegIdrRingState {
 #[must_use]
 pub fn longest_idr_seg20(slice: crate::types::PolypeptideSlice<'_>) -> u16 {
     let residues = slice.residues();
-    let start = if slice.termini().has_intact_n_term() {
-        usize::from(signal_peptide_cleavage_pos(residues).unwrap_or(0))
-    } else {
-        0
-    };
+    let start = usize::from(signal_peptide_cleavage_pos(slice).unwrap_or(0));
     longest_idr_seg20_from_slice(&residues[start..])
 }
 
@@ -810,11 +812,7 @@ pub fn eval_construct_topology_residues(
     if residues.len() < KYTE_DOOLITTLE_TM_WINDOW {
         return ConstructTopologyMetrics::default();
     }
-    let sp_end = if slice.termini().has_intact_n_term() {
-        signal_peptide_cleavage_pos(residues).unwrap_or(0)
-    } else {
-        0
-    };
+    let sp_end = signal_peptide_cleavage_pos(slice).unwrap_or(0);
     let mature = &residues[usize::from(sp_end)..];
     let tm_helices = count_tm_helices_19_from_slice(mature);
     let coiled_coils = count_coiled_coils_28(residues);

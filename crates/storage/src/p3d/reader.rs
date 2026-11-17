@@ -724,6 +724,16 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 }
 
+/// Cohesive query descriptor for [`StructureVaultReader::search_chains_filtered_with_mask`].
+#[derive(Copy, Clone, Debug)]
+pub struct P3dChainMetadataSearchSpec<'a> {
+    pub query: &'a str,
+    pub min_plddt: Option<u8>,
+    pub max_b_factor: Option<f32>,
+    pub candidate_chains: Option<&'a roaring::RoaringBitmap>,
+    pub limit: usize,
+}
+
 #[derive(Copy, Clone, Default)]
 struct ChainSearchQualityFilter {
     min_plddt: Option<u8>,
@@ -779,6 +789,11 @@ where
 }
 
 impl ChainSearchQualityFilter {
+    #[inline]
+    fn is_unfiltered(self) -> bool {
+        self.min_plddt.is_none_or(|p| p == 0) && self.max_b_factor.is_none()
+    }
+
     #[inline]
     fn decode_and_match(
         self,
@@ -941,21 +956,56 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         max_b_factor: Option<f32>,
         limit: usize,
     ) -> Vec<P3dChainSearchHitDto> {
-        let filter = ChainSearchQualityFilter {
+        self.search_chains_filtered_with_mask(&P3dChainMetadataSearchSpec {
+            query,
             min_plddt,
             max_b_factor,
+            candidate_chains: None,
+            limit,
+        })
+        .1
+    }
+
+    /// Searches chains in the `.p3d` vault with optional pre-evaluated `candidate_chains`
+    /// `RoaringBitmap` pushdown (`O(|bm|)` without `MAX_P3D_SEARCH_SCAN` or `limit` pre-truncation),
+    /// returning `(matched_count, capped_hits)` where `capped_hits.len() <= limit.clamp(1, 100)`.
+    #[must_use]
+    pub fn search_chains_filtered_with_mask(
+        &self,
+        spec: &P3dChainMetadataSearchSpec<'_>,
+    ) -> (usize, Vec<P3dChainSearchHitDto>) {
+        let filter = ChainSearchQualityFilter {
+            min_plddt: spec.min_plddt,
+            max_b_factor: spec.max_b_factor,
         };
-        let cap = limit.clamp(1, 100);
-        let q_trim = query.trim();
-        let q_upper = q_trim.to_ascii_uppercase();
+        let cap = spec.limit.clamp(1, 100);
+        let q_trim = spec.query.trim();
+        if let Some(bm) = spec.candidate_chains {
+            return self.search_masked_candidate_chains(bm, q_trim, filter, cap);
+        }
+
         let view = self.index_view();
         let chains = view.chains();
-        let soa = view.soa_3d();
+        if q_trim.is_empty() && filter.is_unfiltered() {
+            let mut out = Vec::with_capacity(cap.min(chains.len()));
+            for idx in 0..chains.len() {
+                if out.len() >= cap {
+                    break;
+                }
+                if let Some(cid) = u32::try_from(idx).ok().and_then(P3dChainId::new)
+                    && let Some(hit) = self.build_chain_search_hit(cid, filter)
+                {
+                    out.push(hit);
+                }
+            }
+            return (chains.len(), out);
+        }
+
+        let q_upper = q_trim.to_ascii_uppercase();
         let mut out = Vec::with_capacity(cap.min(chains.len()));
         let mut seen = std::collections::HashSet::with_capacity(cap);
-
         if !q_trim.is_empty() {
-            self.collect_indexed_search_hits(
+            let indexed_matched = self.collect_indexed_search_hits(
                 ChainSearchIndexedQuery {
                     q_trim,
                     q_upper: &q_upper,
@@ -965,51 +1015,129 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 &mut seen,
                 &mut out,
             );
-            if !out.is_empty() {
-                return out;
+            if indexed_matched > 0 {
+                return (indexed_matched, out);
             }
         }
 
+        let bare_acc = if q_trim.is_empty() {
+            ""
+        } else {
+            AccessionDomainQuery::parse(q_trim).bare_accession
+        };
+        let soa = view.soa_3d();
         let scan_end = chains.len().min(MAX_P3D_SEARCH_SCAN);
-        for (idx, _entry) in chains.iter().enumerate().take(scan_end) {
-            if out.len() >= cap {
-                break;
-            }
+        let mut matched_count = out.len();
+        for idx in 0..scan_end {
             let Some(cid) = u32::try_from(idx).ok().and_then(P3dChainId::new) else {
                 continue;
             };
-            if seen.contains(&cid) {
+            if seen.contains(&cid) || filter.decode_and_match(&soa, idx).is_none() {
                 continue;
             }
+            let cached_header = match self.match_chain_text_query(cid, q_trim, bare_acc) {
+                ChainTextQueryOutcome::Rejected => continue,
+                ChainTextQueryOutcome::MatchedUnloaded => None,
+                ChainTextQueryOutcome::MatchedHeader(acc, desc) => Some((acc, desc)),
+            };
+            if out.len() < cap {
+                if let Some(hit) =
+                    self.build_chain_search_hit_with_header(cid, filter, cached_header)
+                {
+                    seen.insert(cid);
+                    out.push(hit);
+                    matched_count += 1;
+                }
+            } else {
+                matched_count += 1;
+            }
+        }
+        (matched_count, out)
+    }
+
+    fn search_masked_candidate_chains(
+        &self,
+        bm: &roaring::RoaringBitmap,
+        q_trim: &str,
+        filter: ChainSearchQualityFilter,
+        cap: usize,
+    ) -> (usize, Vec<P3dChainSearchHitDto>) {
+        if bm.is_empty() {
+            return (0, Vec::new());
+        }
+        let view = self.index_view();
+        let chains_len = view.chains().len();
+        let soa = view.soa_3d();
+        let bare_acc = if q_trim.is_empty() {
+            ""
+        } else {
+            AccessionDomainQuery::parse(q_trim).bare_accession
+        };
+        let init_cap = usize::try_from(bm.len()).unwrap_or(cap).min(cap);
+        let mut out = Vec::with_capacity(init_cap);
+        let mut matched_count = 0usize;
+        for raw_cid in bm {
+            let idx = raw_cid as usize;
+            if idx >= chains_len {
+                continue;
+            }
+            let Some(cid) = P3dChainId::new(raw_cid) else {
+                continue;
+            };
             if filter.decode_and_match(&soa, idx).is_none() {
                 continue;
             }
-            let mut cached_header: Option<(String, String)> = None;
-            if !q_trim.is_empty() {
-                let sec_match = self
-                    .secondary_accession(cid)
-                    .is_some_and(|s| contains_ascii_case_insensitive(s, q_trim));
-                let Some(sid) = SeqId::new(cid.get()) else {
-                    continue;
-                };
-                if !sec_match {
-                    let Ok((acc, desc)) = self.metadata().get_header(sid) else {
-                        continue;
-                    };
-                    if !contains_ascii_case_insensitive(&acc, q_trim)
-                        && !contains_ascii_case_insensitive(&desc, q_trim)
-                    {
-                        continue;
-                    }
-                    cached_header = Some((acc, desc));
+            let cached_header = match self.match_chain_text_query(cid, q_trim, bare_acc) {
+                ChainTextQueryOutcome::Rejected => continue,
+                ChainTextQueryOutcome::MatchedUnloaded => None,
+                ChainTextQueryOutcome::MatchedHeader(acc, desc) => Some((acc, desc)),
+            };
+            if out.len() < cap {
+                if let Some(hit) =
+                    self.build_chain_search_hit_with_header(cid, filter, cached_header)
+                {
+                    out.push(hit);
+                    matched_count += 1;
                 }
-            }
-            if let Some(hit) = self.build_chain_search_hit_with_header(cid, filter, cached_header) {
-                seen.insert(cid);
-                out.push(hit);
+            } else {
+                matched_count += 1;
             }
         }
-        out
+        (matched_count, out)
+    }
+
+    fn match_chain_text_query(
+        &self,
+        cid: P3dChainId,
+        q_trim: &str,
+        bare_acc: &str,
+    ) -> ChainTextQueryOutcome {
+        if q_trim.is_empty() {
+            return ChainTextQueryOutcome::MatchedUnloaded;
+        }
+        let sec_match = self.secondary_accession(cid).is_some_and(|s| {
+            contains_ascii_case_insensitive(s, q_trim)
+                || (!bare_acc.is_empty() && contains_ascii_case_insensitive(s, bare_acc))
+        });
+        let Some(sid) = SeqId::new(cid.get()) else {
+            return ChainTextQueryOutcome::Rejected;
+        };
+        if sec_match {
+            return ChainTextQueryOutcome::MatchedUnloaded;
+        }
+        let Ok((acc, desc)) = self.metadata().get_header(sid) else {
+            return ChainTextQueryOutcome::Rejected;
+        };
+        let matches = contains_ascii_case_insensitive(&acc, q_trim)
+            || contains_ascii_case_insensitive(&desc, q_trim)
+            || (!bare_acc.is_empty()
+                && (contains_ascii_case_insensitive(&acc, bare_acc)
+                    || contains_ascii_case_insensitive(&desc, bare_acc)));
+        if matches {
+            ChainTextQueryOutcome::MatchedHeader(acc, desc)
+        } else {
+            ChainTextQueryOutcome::Rejected
+        }
     }
 
     /// Resolves a [`CrossTableJoinKey`] to all matching `P3dChainId` ordinals in $O(\log N_{\text{chains}})$ time
@@ -1173,7 +1301,11 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         q: ChainSearchIndexedQuery<'_>,
         seen: &mut std::collections::HashSet<P3dChainId>,
         out: &mut Vec<P3dChainSearchHitDto>,
-    ) {
+    ) -> usize {
+        let view = self.index_view();
+        let chains_len = view.chains().len();
+        let soa = view.soa_3d();
+        let mut matched_count = 0usize;
         let pa = AccessionDomainQuery::parse(q.q_trim);
         let mut join_cids = Vec::new();
         for_each_unique_nonempty_probe(
@@ -1193,41 +1325,46 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         );
         self.sort_p3d_candidates_by_priority(&mut join_cids, None);
         for cid in join_cids {
-            if let Some(hit) = self.build_chain_search_hit(cid, q.filter) {
-                out.push(hit);
-                if out.len() >= q.cap {
-                    return;
+            let idx = cid.get() as usize;
+            if idx >= chains_len || q.filter.decode_and_match(&soa, idx).is_none() {
+                continue;
+            }
+            if out.len() < q.cap {
+                if let Some(hit) = self.build_chain_search_hit(cid, q.filter) {
+                    out.push(hit);
+                    matched_count += 1;
                 }
+            } else {
+                matched_count += 1;
             }
         }
-        let has_quality_gate =
-            q.filter.min_plddt.is_some_and(|p| p > 0) || q.filter.max_b_factor.is_some();
-        let prefix_cap = if has_quality_gate {
-            u32::try_from(MAX_P3D_SEARCH_SCAN).unwrap_or(16_384)
-        } else {
-            u32::try_from(q.cap).unwrap_or(25)
-        };
+        let prefix_cap = u32::try_from(MAX_P3D_SEARCH_SCAN).unwrap_or(16_384);
         let Some(lim) = NonZeroU32::new(prefix_cap) else {
-            return;
+            return matched_count;
         };
         self.metadata()
             .for_each_accession_prefix_seq_id(q.q_upper, lim, |sid| {
-                if out.len() < q.cap
+                let idx = sid.get() as usize;
+                if idx < chains_len
                     && let Some(cid) = P3dChainId::new(sid.get())
                     && seen.insert(cid)
-                    && let Some(hit) = self.build_chain_search_hit(cid, q.filter)
+                    && q.filter.decode_and_match(&soa, idx).is_some()
                 {
-                    out.push(hit);
+                    if out.len() < q.cap {
+                        if let Some(hit) = self.build_chain_search_hit(cid, q.filter) {
+                            out.push(hit);
+                            matched_count += 1;
+                        }
+                    } else {
+                        matched_count += 1;
+                    }
                 }
             });
-        if out.len() >= q.cap {
-            return;
-        }
-        if !q.q_upper.contains('|') && q.q_upper.len() <= 56 && out.len() < q.cap {
+        if !q.q_upper.contains('|') && q.q_upper.len() <= 56 {
             let pipe = self.pipe_presence();
             let mut prefix_buf = [0u8; 64];
             for (enabled, tag) in [(pipe.has_sp_pipe, b"sp"), (pipe.has_tr_pipe, b"tr")] {
-                if !enabled || out.len() >= q.cap {
+                if !enabled {
                     continue;
                 }
                 let Some(pipe_prefix) =
@@ -1237,16 +1374,25 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 };
                 self.metadata()
                     .for_each_accession_prefix_seq_id(pipe_prefix, lim, |sid| {
-                        if out.len() < q.cap
+                        let idx = sid.get() as usize;
+                        if idx < chains_len
                             && let Some(cid) = P3dChainId::new(sid.get())
                             && seen.insert(cid)
-                            && let Some(hit) = self.build_chain_search_hit(cid, q.filter)
+                            && q.filter.decode_and_match(&soa, idx).is_some()
                         {
-                            out.push(hit);
+                            if out.len() < q.cap {
+                                if let Some(hit) = self.build_chain_search_hit(cid, q.filter) {
+                                    out.push(hit);
+                                    matched_count += 1;
+                                }
+                            } else {
+                                matched_count += 1;
+                            }
                         }
                     });
             }
         }
+        matched_count
     }
 
     /// Resolves all `.p3d` `P3dChainId`s matching a `.pvault` accession (exact accession,
@@ -1601,6 +1747,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 }
 
+enum ChainTextQueryOutcome {
+    Rejected,
+    MatchedUnloaded,
+    MatchedHeader(String, String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1664,8 +1816,7 @@ mod tests {
         assert_eq!(breakdown[0].chain_count, 1);
     }
 
-    #[test]
-    fn test_search_chains_filtered_scans_past_100_predicted_and_prefix_gate() {
+    fn build_mixed_modality_123_reader() -> (tempfile::TempDir, StructureVaultReader) {
         let dir = tempfile::tempdir().expect("tempdir");
         let p3d_path = dir.path().join("mixed_modality_123.p3d");
         let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
@@ -1732,8 +1883,13 @@ mod tests {
                 .expect("add_chain");
         }
         writer.finish(&p3d_path).expect("finish");
-
         let reader = StructureVaultReader::open_path(&p3d_path).expect("open_path");
+        (dir, reader)
+    }
+
+    #[test]
+    fn test_search_chains_filtered_scans_past_100_predicted_and_prefix_gate() {
+        let (_dir, reader) = build_mixed_modality_123_reader();
         // Empty-query scan must look past the 120 leading predicted chains to find chain_id == 122
         let hits_empty = reader.search_chains_filtered("", None, Some(25.0), 10);
         assert_eq!(hits_empty.len(), 1);
@@ -1747,6 +1903,39 @@ mod tests {
         assert_eq!(hits_prefix.len(), 1);
         assert_eq!(hits_prefix[0].accession, "SHARED_EXP_1");
         assert_eq!(hits_prefix[0].chain_id, 122);
+    }
+
+    #[test]
+    fn test_search_chains_filtered_with_mask_scans_past_100_and_reports_exact_count() {
+        let (_dir, reader) = build_mixed_modality_123_reader();
+        let mut bm = roaring::RoaringBitmap::new();
+        bm.insert(108);
+        bm.insert(121);
+        bm.insert(122);
+        let (matched_all, hits_capped) =
+            reader.search_chains_filtered_with_mask(&P3dChainMetadataSearchSpec {
+                query: "",
+                min_plddt: None,
+                max_b_factor: None,
+                candidate_chains: Some(&bm),
+                limit: 2,
+            });
+        assert_eq!(matched_all, 3);
+        assert_eq!(hits_capped.len(), 2);
+        assert_eq!(hits_capped[0].chain_id, 108);
+        assert_eq!(hits_capped[1].chain_id, 121);
+
+        let (matched_exp, hits_exp) =
+            reader.search_chains_filtered_with_mask(&P3dChainMetadataSearchSpec {
+                query: "",
+                min_plddt: None,
+                max_b_factor: Some(25.0),
+                candidate_chains: Some(&bm),
+                limit: 10,
+            });
+        assert_eq!(matched_exp, 1);
+        assert_eq!(hits_exp.len(), 1);
+        assert_eq!(hits_exp[0].chain_id, 122);
     }
 
     fn make_ideal_test_chain(

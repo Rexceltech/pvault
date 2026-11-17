@@ -217,74 +217,60 @@ fn parse_pdom_locus_csr<'a>(
         "locus_seq_ids",
     )?;
 
-    if policy.should_verify_all() || len <= 65_536 {
-        validate_locus_csr_invariants(
-            len,
-            num_proteins,
-            num_loci,
-            seq_to_protein_id,
-            seq_to_locus_id,
-            protein_locus_offsets,
-            loci,
-            locus_seq_offsets,
-            locus_seq_ids,
-        )?;
-    }
-    Ok(ParsedPdomLocusCsr {
+    let csr = ParsedPdomLocusCsr {
         seq_to_protein_id,
         seq_to_locus_id,
         protein_locus_offsets,
         loci,
         locus_seq_offsets,
         locus_seq_ids,
-    })
+    };
+    if policy.should_verify_all() || len <= 65_536 {
+        csr.validate_invariants(len, num_proteins, num_loci)?;
+    }
+    Ok(csr)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal relational verifier takes the 6 validated CSR slices + 3 scalar counts directly without extra wrapper allocation"
-)]
-fn validate_locus_csr_invariants(
-    len: usize,
-    num_proteins: usize,
-    num_loci: usize,
-    seq_to_protein_id: &[u32],
-    seq_to_locus_id: &[DomainLocusId],
-    protein_locus_offsets: &[u32],
-    loci: &[RawCanonicalDomainLocus],
-    locus_seq_offsets: &[u32],
-    locus_seq_ids: &[u32],
-) -> anyhow::Result<()> {
-    if !protein_locus_offsets.windows(2).all(|w| w[0] <= w[1]) {
-        anyhow::bail!("Domain sidecar protein_locus_offsets is not monotonic");
+impl ParsedPdomLocusCsr<'_> {
+    fn validate_invariants(
+        &self,
+        len: usize,
+        num_proteins: usize,
+        num_loci: usize,
+    ) -> anyhow::Result<()> {
+        if !self.protein_locus_offsets.windows(2).all(|w| w[0] <= w[1]) {
+            anyhow::bail!("Domain sidecar protein_locus_offsets is not monotonic");
+        }
+        if !self.locus_seq_offsets.windows(2).all(|w| w[0] <= w[1]) {
+            anyhow::bail!("Domain sidecar locus_seq_offsets is not monotonic");
+        }
+        if !self
+            .seq_to_protein_id
+            .iter()
+            .all(|&pid| pid == u32::MAX || (pid as usize) < num_proteins)
+        {
+            anyhow::bail!("Domain sidecar seq_to_protein_id contains out-of-range protein_id");
+        }
+        if !self
+            .seq_to_locus_id
+            .iter()
+            .all(|&lid| lid.is_unmapped() || lid.as_usize() < num_loci)
+        {
+            anyhow::bail!("Domain sidecar seq_to_locus_id contains out-of-range DomainLocusId");
+        }
+        if !self.loci.iter().all(|loc| {
+            (loc.rep_seq_id as usize) < len
+                && ((loc.canonical_start_1based == 0 && loc.canonical_end_1based == 0)
+                    || (loc.canonical_start_1based >= 1
+                        && loc.canonical_start_1based <= loc.canonical_end_1based))
+        }) {
+            anyhow::bail!("Domain sidecar loci contains invalid rep_seq_id or canonical span");
+        }
+        if !self.locus_seq_ids.iter().all(|&sid| (sid as usize) < len) {
+            anyhow::bail!("Domain sidecar locus_seq_ids contains out-of-range SeqId");
+        }
+        Ok(())
     }
-    if !locus_seq_offsets.windows(2).all(|w| w[0] <= w[1]) {
-        anyhow::bail!("Domain sidecar locus_seq_offsets is not monotonic");
-    }
-    if !seq_to_protein_id
-        .iter()
-        .all(|&pid| pid == u32::MAX || (pid as usize) < num_proteins)
-    {
-        anyhow::bail!("Domain sidecar seq_to_protein_id contains out-of-range protein_id");
-    }
-    if !seq_to_locus_id
-        .iter()
-        .all(|&lid| lid.is_unmapped() || lid.as_usize() < num_loci)
-    {
-        anyhow::bail!("Domain sidecar seq_to_locus_id contains out-of-range DomainLocusId");
-    }
-    if !loci.iter().all(|loc| {
-        (loc.rep_seq_id as usize) < len
-            && ((loc.canonical_start_1based == 0 && loc.canonical_end_1based == 0)
-                || (loc.canonical_start_1based >= 1
-                    && loc.canonical_start_1based <= loc.canonical_end_1based))
-    }) {
-        anyhow::bail!("Domain sidecar loci contains invalid rep_seq_id or canonical span");
-    }
-    if !locus_seq_ids.iter().all(|&sid| (sid as usize) < len) {
-        anyhow::bail!("Domain sidecar locus_seq_ids contains out-of-range SeqId");
-    }
-    Ok(())
 }
 
 /// Zero-copy view over a `PVDOM21` `.pdom` domain/tier sidecar (`SidecarHeader` +

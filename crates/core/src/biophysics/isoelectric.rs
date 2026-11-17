@@ -616,7 +616,6 @@ impl RawSeqBiophys {
     #[must_use]
     pub fn from_polypeptide(slice: crate::types::PolypeptideSlice<'_>) -> Self {
         let residues = slice.residues();
-        let termini = slice.termini();
         let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
         let total_len = canon_len + u32::from(comp.non_canonical);
         let cys = u8::try_from(comp.cys_count()).unwrap_or(255);
@@ -624,11 +623,7 @@ impl RawSeqBiophys {
         let trp_tyr = u8::try_from(comp.trp_tyr_count()).unwrap_or(255);
         let (gravy, entropy_bits, a280) =
             comp.gravy_entropy_and_a280_with_totals(canon_len, total_len);
-        let sp_end = if termini.has_intact_n_term() {
-            super::signal_peptide_cleavage_pos(residues).unwrap_or(0)
-        } else {
-            0
-        };
+        let sp_end = super::signal_peptide_cleavage_pos(slice).unwrap_or(0);
         let mature = &residues[usize::from(sp_end)..];
         let tm_helices = if max_hydro_19 >= 1.60 {
             super::count_tm_helices_19_from_slice(mature)

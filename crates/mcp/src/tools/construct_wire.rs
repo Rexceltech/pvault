@@ -707,7 +707,7 @@ mod tests {
             buffer_audit: evaluate_isoelectric_buffer_audit(&seq),
             cropped_buffer_audit: Some(evaluate_isoelectric_buffer_audit(&seq[15..])),
             chemical_liabilities: Vec::new(),
-            boundary_cap_audit: evaluate_terminal_boundary_caps(&seq, 1, 60),
+            boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 60),
             soluble_core_crop: crop,
             inter_domain_linkers: Vec::new(),
             recommended_variants: Vec::new(),

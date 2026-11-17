@@ -128,9 +128,13 @@ fn test_packed_vs_residues_equivalence_across_tail_remainders() {
 
         let sub_slice = PolypeptideSlice::full_length(sub);
         assert_eq!(
-            signal_peptide_cleavage_pos(sub),
+            signal_peptide_cleavage_pos(sub_slice),
             signal_peptide_cleavage_pos_packed(&packed, sub.len()),
             "signal_peptide_cleavage_pos mismatch at len={len}"
+        );
+        assert_eq!(
+            signal_peptide_cleavage_pos(PolypeptideSlice::cropped(sub)),
+            None
         );
         assert_eq!(
             count_tm_helices_19(sub_slice),

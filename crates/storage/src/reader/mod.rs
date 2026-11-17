@@ -428,6 +428,17 @@ impl<S: VaultStorage> VaultReader<S> {
         self.seq_termini_at(seq_id).has_intact_c_term()
     }
 
+    /// Returns the [`SequenceTermini`] of the centroid (`first_seq_id`) of `cluster_id` in $O(1)$.
+    #[inline]
+    #[must_use]
+    pub fn cluster_centroid_termini(&self, cluster_id: ClusterId) -> SequenceTermini {
+        self.index_view()
+            .cluster_seq_id_range(cluster_id)
+            .next()
+            .and_then(SeqId::new)
+            .map_or(SequenceTermini::NONE, |sid| self.seq_termini_at(sid))
+    }
+
     /// Counts `(intact_n_term_count, intact_c_term_count)` across all members of `cluster_id` in $O(1 + \lceil M / 64 \rceil)$
     /// via `u64::count_ones` over Section 6 `PVSOA21` bit-planes (`0` cold `.pvpack` I/O).
     #[inline]

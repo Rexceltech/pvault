@@ -22,8 +22,8 @@ pub use self::format::{
 };
 pub use self::geometry::{GeometryReportEvalInput, evaluate_3d_geometry_report_rebased};
 pub use self::reader::{
-    P3dPackedResidueTable, P3dResidueSlice, StructureVaultReader, evaluate_3d_geometry_report,
-    evaluate_3d_geometry_report_with_entropy,
+    P3dChainMetadataSearchSpec, P3dPackedResidueTable, P3dResidueSlice, StructureVaultReader,
+    evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
 pub use self::writer::{
     P3dChainCommon, PreEncodedConformationFrame, PreparedP3dChain, PreparedState0Payload,

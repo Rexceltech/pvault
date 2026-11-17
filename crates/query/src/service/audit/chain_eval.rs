@@ -38,10 +38,12 @@ use pvault_core::biophysics::{
     TerminalBoundaryCapAuditDto, TopologySpanDto, TopologySpanKind,
     evaluate_cleavage_and_mature_profile, evaluate_isoelectric_buffer_audit,
     evaluate_target_core_boundary_caps_with_reference,
-    scan_coil_gated_chemical_liabilities_with_3d, signal_peptide_cleavage_pos,
+    scan_coil_gated_chemical_liabilities_with_3d,
 };
 use pvault_core::epistasis::MutationalEffectClass;
-use pvault_core::types::{CentroidCol0, ClusterId, ConstructDefect, Residue, SeqId};
+use pvault_core::types::{
+    CentroidCol0, ClusterId, ConstructDefect, PolypeptideSlice, Residue, SeqId,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 
@@ -116,7 +118,7 @@ struct ChainViabilityBuildParts<'a> {
 const MAX_AUDITED_DOMAIN_HITS: usize = 8;
 
 pub(super) struct ContextualMotifContext<'a> {
-    pub(super) residues: &'a [Residue],
+    pub(super) construct_slice: PolypeptideSlice<'a>,
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) has_signal_peptide: bool,
     pub(super) sp_cleavage_pos: Option<u16>,
@@ -389,7 +391,7 @@ fn finalize_multidomain_evo_extras(
 }
 
 pub(super) fn scan_sequence_motifs_with_projected_3di(
-    residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     pre_resolved_3d: Option<&PrecomputedCluster3d>,
     proj: Option<&AtomConstructProjection>,
 ) -> Vec<crate::prosite::MatchedCatalogMotifDto> {
@@ -399,11 +401,7 @@ pub(super) fn scan_sequence_motifs_with_projected_3di(
             .as_deref()
             .filter(|s| s.len() == p3d.atoms0.len())
     });
-    let mut hits = crate::prosite::scan_sequence_motifs(
-        pvault_core::types::PolypeptideSlice::full_length(residues),
-        states_3di_slice,
-        false,
-    );
+    let mut hits = crate::prosite::scan_sequence_motifs(construct_slice, states_3di_slice, false);
     if let Some(p) = proj
         && !p.is_identity
         && states_3di_slice.is_some()
@@ -481,9 +479,10 @@ impl<S: VaultStorage> VaultService<S> {
             });
             let pre_resolved_3d =
                 self.resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid);
-            let core = PrecomputedChainSpineCore::build(&chain.residues, pre_resolved_3d.as_ref());
+            let chain_slice = chain.as_polypeptide_slice();
+            let core = PrecomputedChainSpineCore::build(chain_slice, pre_resolved_3d.as_ref());
             let matched_motifs = scan_sequence_motifs_with_projected_3di(
-                &chain.residues,
+                chain_slice,
                 pre_resolved_3d.as_ref(),
                 core.projection.as_ref(),
             );
@@ -524,10 +523,9 @@ impl<S: VaultStorage> VaultService<S> {
         Option<HoistedEpistasisTuple>,
     ) {
         let chain = input.chain;
+        let chain_slice = chain.as_polypeptide_slice();
         let query = input.query;
-        let mut bio = BiophysicsSummaryDto::from_polypeptide(
-            pvault_core::types::PolypeptideSlice::full_length(&chain.residues),
-        );
+        let mut bio = BiophysicsSummaryDto::from_polypeptide(chain_slice);
         let (domain_cover, annotations, raw_cofactor_hints) =
             self.resolve_chain_cover_and_annotations(input);
         let target_cid = input
@@ -536,7 +534,7 @@ impl<S: VaultStorage> VaultService<S> {
         let top_hit = input.cluster_hits.first();
         let spine = input.spine;
         let (base_crop, _tm_refuted) =
-            self.resolve_initial_crop_and_tm_refutation(&chain.residues, top_hit, spine, &mut bio);
+            self.resolve_initial_crop_and_tm_refutation(chain_slice, top_hit, spine, &mut bio);
         let EvaluatedChainEvoCrop3d {
             evo_3d,
             hoisted_tuple,
@@ -562,7 +560,7 @@ impl<S: VaultStorage> VaultService<S> {
             .map(|(_, _, h)| h.centroid_residues.as_slice());
         let (cleavage_profile, buffer_audit, boundary_cap_audit, cropped_buffer_audit) =
             evaluate_chain_mature_and_cropped_buffers(
-                &chain.residues,
+                chain_slice,
                 query.intent,
                 &evo_3d,
                 &soluble_core_crop,
@@ -584,7 +582,7 @@ impl<S: VaultStorage> VaultService<S> {
         let chemical_liabilities =
             scan_target_core_chemical_liabilities(&chain.residues, &evo_3d, target_core_bounds);
         let backup_orthologs = top_hit.map_or_else(Vec::new, |h| {
-            self.collect_cluster_backup_orthologs(h, &chain.residues)
+            self.collect_cluster_backup_orthologs(h, chain_slice)
         });
         let inter_domain_linkers = self.evaluate_chain_inter_domain_linkers(
             chain,
@@ -687,10 +685,11 @@ impl<S: VaultStorage> VaultService<S> {
                     raw_contacts,
                 )
             };
+        let chain_slice = chain.as_polypeptide_slice();
         let (soluble_core_crop, crop_abstention_reason) =
             super::crop_3d::resolve_4layer_3d_soluble_core_crop(
                 &super::crop_3d::FourLayerCropInput {
-                    residues: &chain.residues,
+                    construct_slice: chain_slice,
                     intent: query.intent,
                     base_crop,
                     spine,
@@ -700,7 +699,7 @@ impl<S: VaultStorage> VaultService<S> {
             );
         let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
             pre_resolved_3d,
-            &chain.residues,
+            chain_slice,
             query.intent,
             &spine.core,
             &soluble_core_crop,
@@ -710,7 +709,7 @@ impl<S: VaultStorage> VaultService<S> {
             &mut evo_3d,
             surf_ctx,
             hoisted_tuple.as_ref().map(|(_, _, h)| h),
-            &chain.residues,
+            chain_slice,
             query,
             spine,
         );
@@ -1140,7 +1139,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn resolve_initial_crop_and_tm_refutation(
         &self,
-        residues: &[Residue],
+        construct_slice: PolypeptideSlice<'_>,
         top_hit: Option<&TransitiveClusterHit>,
         spine: &PrecomputedChainSpine,
         bio: &mut BiophysicsSummaryDto,
@@ -1162,10 +1161,14 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(tm_span) = single_non_signal_tm_span(&crop)
             && !bio.has_signal_peptide
             && bio.max_hydro_19 < 2.20
-            && self.is_single_internal_tm_refuted_by_homologs(residues, tm_span, top_hit)
+            && self.is_single_internal_tm_refuted_by_homologs(
+                construct_slice.residues(),
+                tm_span,
+                top_hit,
+            )
         {
             crop = pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
-                pvault_core::types::PolypeptideSlice::full_length(residues),
+                construct_slice,
                 &spine.core.anchors,
             );
             bio.tm_helices = 0;
@@ -1335,10 +1338,7 @@ fn assemble_and_finalize_chain_viability(
         neff: parts.neff,
         homolog_count: parts.homolog_count,
         has_signal_peptide: bio.has_signal_peptide,
-        signal_peptide_cleavage_pos: parts
-            .soluble_core_crop
-            .signal_peptide_cleavage_pos
-            .or_else(|| signal_peptide_cleavage_pos(&chain.residues)),
+        signal_peptide_cleavage_pos: parts.soluble_core_crop.signal_peptide_cleavage_pos,
         tm_helices: bio.tm_helices,
         coiled_coils: bio.coiled_coils,
         longest_idr: bio.longest_idr,
@@ -1369,7 +1369,7 @@ fn assemble_and_finalize_chain_viability(
     };
     let diags = attach_variants_and_finalize_diagnostics(
         &mut dto,
-        &chain.residues,
+        chain.as_polypeptide_slice(),
         input.query,
         &ChainEvoFinalizeMeta {
             is_multimer: input.is_multimer,
@@ -1398,9 +1398,10 @@ pub(super) fn scan_and_partition_chain_motifs(
     topology_spans: &[TopologySpanDto],
     pre_resolved_3d: Option<&PrecomputedCluster3d>,
 ) -> PartitionedChainMotifs {
-    let spine_core = PrecomputedChainSpineCore::build(residues, pre_resolved_3d);
+    let full_slice = PolypeptideSlice::full_length(residues);
+    let spine_core = PrecomputedChainSpineCore::build(full_slice, pre_resolved_3d);
     let matched_motifs = scan_sequence_motifs_with_projected_3di(
-        residues,
+        full_slice,
         pre_resolved_3d,
         spine_core.projection.as_ref(),
     );
@@ -1408,16 +1409,10 @@ pub(super) fn scan_and_partition_chain_motifs(
     let states_3di_slice = pre_resolved_3d
         .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
         .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
-    let cp = evaluate_cleavage_and_mature_profile(
-        pvault_core::types::PolypeptideSlice::full_length(residues),
-        intent,
-    );
-    let sp_cleavage_pos = spine_core
-        .soluble_core_crop
-        .signal_peptide_cleavage_pos
-        .or_else(|| signal_peptide_cleavage_pos(residues));
+    let cp = evaluate_cleavage_and_mature_profile(full_slice, intent);
+    let sp_cleavage_pos = spine_core.soluble_core_crop.signal_peptide_cleavage_pos;
     let ctx = ContextualMotifContext {
-        residues,
+        construct_slice: full_slice,
         intent,
         has_signal_peptide,
         sp_cleavage_pos,
@@ -1448,7 +1443,7 @@ pub(super) fn scan_and_partition_chain_motifs(
 
 struct SpineMotifPartitionSpec<'a> {
     spine: &'a PrecomputedChainSpine,
-    residues: &'a [Residue],
+    construct_slice: PolypeptideSlice<'a>,
     intent: ConstructCompartmentIntent,
     has_signal_peptide: bool,
     sp_cleavage_pos: Option<u16>,
@@ -1465,7 +1460,7 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
         .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
     let ctx = ContextualMotifContext {
-        residues: spec.residues,
+        construct_slice: spec.construct_slice,
         intent: spec.intent,
         has_signal_peptide: spec.has_signal_peptide,
         sp_cleavage_pos: spec.sp_cleavage_pos,
@@ -1509,12 +1504,10 @@ fn partition_and_merge_chain_motifs(
         cleavage_profile.mature_start_1based,
         cleavage_profile.mature_end_1based,
     ];
-    let sp_cleavage_pos = soluble_core_crop
-        .signal_peptide_cleavage_pos
-        .or_else(|| signal_peptide_cleavage_pos(&input.chain.residues));
+    let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
     let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
         spine: input.spine,
-        residues: &input.chain.residues,
+        construct_slice: input.chain.as_polypeptide_slice(),
         intent: input.query.intent,
         has_signal_peptide: bio.has_signal_peptide,
         sp_cleavage_pos,
@@ -1588,9 +1581,8 @@ fn scan_unconditional_nglyc_spans(
     sp_cleavage_pos: Option<u16>,
     mature_bounds_1based: [u16; 2],
 ) -> Vec<[u16; 2]> {
-    let effective_sp = sp_cleavage_pos.or_else(|| signal_peptide_cleavage_pos(residues));
     let (mature_s0, mature_e0) =
-        resolve_mature_post_sp_slice_bounds(residues.len(), effective_sp, mature_bounds_1based);
+        resolve_mature_post_sp_slice_bounds(residues.len(), sp_cleavage_pos, mature_bounds_1based);
     let mut spans = Vec::new();
     for (rel_i, w) in residues[mature_s0..mature_e0].windows(4).enumerate() {
         if w[0] == Residue::N
@@ -1640,7 +1632,7 @@ fn append_curated_liability_motifs(
     let [core_s, core_e] = ctx.target_core_bounds;
     let filter_core = core_e > 0 && core_s <= core_e;
 
-    for hit in pvault_core::prosite::scan_curated_construct_liability_motifs(ctx.residues) {
+    for hit in pvault_core::prosite::scan_curated_construct_liability_motifs(ctx.construct_slice) {
         if purely_cytosolic && hit.motif_id.is_secretory_compartment_only() {
             continue;
         }
@@ -1682,8 +1674,9 @@ pub(super) fn partition_chain_motifs(
     let _ = ctx.states_3di;
     let mut liability_motifs = Vec::new();
     let mut cofactor_hints = Vec::new();
+    let residues = ctx.construct_slice.residues();
     let nglyc_spans = scan_unconditional_nglyc_spans(
-        ctx.residues,
+        residues,
         ctx.topology_spans,
         ctx.sp_cleavage_pos,
         ctx.mature_bounds_1based,
@@ -1701,7 +1694,7 @@ pub(super) fn partition_chain_motifs(
     }
 
     let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =
-        pvault_core::prosite::extract_curated_structural_metal_clusters(ctx.residues)
+        pvault_core::prosite::extract_curated_structural_metal_clusters(residues)
             .into_iter()
             .filter(|span| {
                 !is_span_refuted_in_3d(
@@ -1813,7 +1806,8 @@ fn append_sea_autoproteolysis_if_eligible(
     if !sea_compartment_eligible {
         return;
     }
-    for (i, w) in ctx.residues.windows(5).enumerate() {
+    let residues = ctx.construct_slice.residues();
+    for (i, w) in residues.windows(5).enumerate() {
         let is_canonical_sea = w[0] == Residue::G
             && w[1] == Residue::S
             && matches!(w[2], Residue::I | Residue::V | Residue::L)
@@ -1835,7 +1829,7 @@ fn append_sea_autoproteolysis_if_eligible(
             let atom_idx_opt = if let Some(proj) = ctx.projection {
                 proj.construct_to_atom.get(i + 1).copied().flatten()
             } else {
-                (atoms.len() == ctx.residues.len()).then_some(i + 1)
+                (atoms.len() == residues.len()).then_some(i + 1)
             };
             atom_idx_opt.is_some_and(|atom_idx| {
                 pvault_3d::is_residue_in_alpha_helix_3d_with_gaps(atoms, atom_idx, ctx.gap_runs)
@@ -1861,11 +1855,11 @@ pub(super) fn evaluate_mature_buffer_and_boundary_caps(
     TerminalBoundaryCapAuditDto,
     SolubleCoreCropDto,
 ) {
-    let soluble_core_crop =
-        compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(residues));
+    let full_slice = PolypeptideSlice::full_length(residues);
+    let soluble_core_crop = compute_soluble_core_crop(full_slice);
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
         evaluate_mature_buffer_and_boundary_caps_with_crop(
-            residues,
+            full_slice,
             intent,
             pi_3d,
             &soluble_core_crop,
@@ -1880,7 +1874,7 @@ pub(super) fn evaluate_mature_buffer_and_boundary_caps(
 }
 
 fn evaluate_mature_buffer_and_boundary_caps_with_crop(
-    residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     pi_3d: Option<f32>,
     _soluble_core_crop: &SolubleCoreCropDto,
@@ -1890,13 +1884,10 @@ fn evaluate_mature_buffer_and_boundary_caps_with_crop(
     IsoelectricBufferAuditDto,
     TerminalBoundaryCapAuditDto,
 ) {
-    let (cleavage_profile, buffer_audit) = evaluate_slice_post_cleavage_buffer_audit(
-        pvault_core::types::PolypeptideSlice::full_length(residues),
-        intent,
-        pi_3d,
-    );
+    let (cleavage_profile, buffer_audit) =
+        evaluate_slice_post_cleavage_buffer_audit(construct_slice, intent, pi_3d);
     let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference(
-        residues,
+        construct_slice,
         &cleavage_profile,
         reference_residues,
     );
@@ -1929,7 +1920,7 @@ fn evaluate_slice_post_cleavage_buffer_audit(
 }
 
 fn evaluate_chain_mature_and_cropped_buffers(
-    residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     evo_3d: &ChainEvolutionaryAnd3dExtras,
     soluble_core_crop: &SolubleCoreCropDto,
@@ -1942,7 +1933,7 @@ fn evaluate_chain_mature_and_cropped_buffers(
 ) {
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
         evaluate_mature_buffer_and_boundary_caps_with_crop(
-            residues,
+            construct_slice,
             intent,
             evo_3d
                 .surface_audit
@@ -1952,7 +1943,7 @@ fn evaluate_chain_mature_and_cropped_buffers(
             centroid_residues,
         );
     let cropped_buffer_audit = evaluate_cropped_core_buffer_audit(
-        residues,
+        construct_slice,
         intent,
         soluble_core_crop,
         evo_3d.cropped_pi_3d,
@@ -1966,7 +1957,7 @@ fn evaluate_chain_mature_and_cropped_buffers(
 }
 
 fn evaluate_cropped_core_buffer_audit(
-    residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     soluble_core_crop: &SolubleCoreCropDto,
     cropped_pi_3d: Option<f32>,
@@ -1974,13 +1965,14 @@ fn evaluate_cropped_core_buffer_audit(
     if !soluble_core_crop.crop_applied {
         return None;
     }
+    let residues = construct_slice.residues();
     let s0 =
         usize::from(soluble_core_crop.recommended_start_pos.saturating_sub(1)).min(residues.len());
     let e0 = usize::from(soluble_core_crop.recommended_end_pos)
         .min(residues.len())
         .max(s0);
     let (_, buf) = evaluate_slice_post_cleavage_buffer_audit(
-        pvault_core::types::PolypeptideSlice::full_length(residues).subslice(s0..e0)?,
+        construct_slice.subslice(s0..e0)?,
         intent,
         cropped_pi_3d,
     );
@@ -1991,16 +1983,17 @@ fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     evo_3d: &mut ChainEvolutionaryAnd3dExtras,
     surf_ctx: Chain3dSurfaceAndContacts,
     hoisted_opt: Option<&HoistedClusterEpistasisTable>,
-    residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
     spine: &PrecomputedChainSpine,
 ) {
+    let residues = construct_slice.residues();
     let pre_resolved_3d = spine.pre_resolved_3d.as_ref();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
     evo_3d.construct_rescue = query.include_rescue.then(|| {
         if let (Some(clade_profile), Some(hoisted)) = (evo_3d.clade_profile.as_ref(), hoisted_opt) {
             VaultService::<S>::evaluate_construct_rescue_report_with_3d(
-                residues,
+                construct_slice,
                 clade_profile,
                 hoisted,
                 &RescueEval3dContext {
@@ -2038,16 +2031,18 @@ fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
 
 fn attach_variants_and_finalize_diagnostics(
     chain_dto: &mut ChainViabilityDto,
-    raw_residues: &[Residue],
+    raw_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     (nglyc_spans, spine): (&[[u16; 2]], &PrecomputedChainSpine),
 ) -> Vec<ConstructDiagnosticItemDto> {
+    let raw_residues = raw_slice.residues();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
     chain_dto.recommended_variants =
         synthesize_variant_panel_with_context(&VariantSynthesisContext {
             header: &chain_dto.header,
             raw_residues,
+            raw_termini: raw_slice.termini(),
             soluble_core_crop: &chain_dto.soluble_core_crop,
             surface_audit: chain_dto.surface_audit.as_ref(),
             construct_rescue: chain_dto.construct_rescue.as_ref(),
@@ -2066,7 +2061,7 @@ fn attach_variants_and_finalize_diagnostics(
         quaternary_interface_mask,
     );
     let cropped_diags_opt =
-        build_cropped_core_chain_diagnostics(chain_dto, raw_residues, query, evo_meta, nglyc_spans);
+        build_cropped_core_chain_diagnostics(chain_dto, raw_slice, query, evo_meta, nglyc_spans);
     let chain_diags = reconcile_two_slice_chain_diagnostics(raw_diags, cropped_diags_opt);
 
     let c_err = chain_diags
@@ -2158,11 +2153,12 @@ fn build_mature_raw_chain_diagnostics(
 )]
 fn build_cropped_core_chain_diagnostics(
     chain_dto: &ChainViabilityDto,
-    raw_residues: &[Residue],
+    raw_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
     nglyc_spans: &[[u16; 2]],
 ) -> Option<Vec<ConstructDiagnosticItemDto>> {
+    let raw_residues = raw_slice.residues();
     let crop = &chain_dto.soluble_core_crop;
     let cropped_buf = chain_dto.cropped_buffer_audit?;
     if !crop.crop_applied {
@@ -2177,14 +2173,13 @@ fn build_cropped_core_chain_diagnostics(
     if crop_e0 <= crop_s0 {
         return None;
     }
-    let cropped_poly = pvault_core::types::PolypeptideSlice::full_length(raw_residues)
-        .subslice(crop_s0..crop_e0)?;
+    let cropped_poly = raw_slice.subslice(crop_s0..crop_e0)?;
     let cropped_slice = cropped_poly.residues();
     let crop_offset = crop_s0 as u16;
     let cropped_bio = BiophysicsSummaryDto::from_polypeptide(cropped_poly);
     let mut cropped_cp = evaluate_cleavage_and_mature_profile(cropped_poly, query.intent);
     let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference(
-        cropped_slice,
+        cropped_poly,
         &cropped_cp,
         evo_meta.centroid_residues,
     );

@@ -93,9 +93,10 @@ pub(crate) struct PrecomputedChainSpineCore {
 
 impl PrecomputedChainSpineCore {
     pub(crate) fn build(
-        construct_residues: &[Residue],
+        construct_slice: PolypeptideSlice<'_>,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
     ) -> Self {
+        let construct_residues = construct_slice.residues();
         let seq_len_u16 = u16::try_from(construct_residues.len()).unwrap_or(u16::MAX);
         let metal_spans =
             pvault_core::prosite::extract_curated_structural_metal_clusters(construct_residues);
@@ -104,10 +105,8 @@ impl PrecomputedChainSpineCore {
                 .iter()
                 .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
                 .collect();
-            let soluble_core_crop = compute_soluble_core_crop_with_anchors(
-                PolypeptideSlice::full_length(construct_residues),
-                &anchors,
-            );
+            let soluble_core_crop =
+                compute_soluble_core_crop_with_anchors(construct_slice, &anchors);
             return Self {
                 projection: None,
                 owned_atom_seq: None,
@@ -167,12 +166,8 @@ impl PrecomputedChainSpineCore {
             &mut anchors,
         );
 
-        let (mut soluble_core_crop, tm_refuted) = build_spine_crop_with_3d_tm_guard(
-            construct_residues,
-            &anchors,
-            (atoms0, gap_runs),
-            &proj,
-        );
+        let (mut soluble_core_crop, tm_refuted) =
+            build_spine_crop_with_3d_tm_guard(construct_slice, &anchors, (atoms0, gap_runs), &proj);
         super::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
             &mut soluble_core_crop,
             construct_residues.len(),
@@ -283,7 +278,7 @@ pub(super) fn is_single_internal_tm_buried_in_globular_3d(
 }
 
 fn build_spine_crop_with_3d_tm_guard(
-    construct_residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     anchors: &[ProtectedCoreAnchor],
     atoms_and_gaps: (
         &[pvault_3d::nerf::BackboneResidueAtoms],
@@ -291,8 +286,8 @@ fn build_spine_crop_with_3d_tm_guard(
     ),
     proj: &AtomConstructProjection,
 ) -> (SolubleCoreCropDto, bool) {
-    let full_poly = PolypeptideSlice::full_length(construct_residues);
-    let crop = compute_soluble_core_crop_with_anchors(full_poly, anchors);
+    let construct_residues = construct_slice.residues();
+    let crop = compute_soluble_core_crop_with_anchors(construct_slice, anchors);
     if let Some(tm_span) = single_non_signal_tm_span(&crop)
         && pvault_core::biophysics::max_hydropathy_window_19(construct_residues) < 2.20
         && is_single_internal_tm_buried_in_globular_3d(
@@ -303,7 +298,10 @@ fn build_spine_crop_with_3d_tm_guard(
         )
     {
         return (
-            pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(full_poly, anchors),
+            pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
+                construct_slice,
+                anchors,
+            ),
             true,
         );
     }
@@ -852,6 +850,23 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
+    fn resolve_cluster_construct_slice<'a>(
+        &self,
+        cluster_id: ClusterId,
+        construct_residues: &'a [Residue],
+    ) -> PolypeptideSlice<'a> {
+        let is_centroid = self
+            .reader
+            .unpack_centroid_profile(cluster_id)
+            .is_ok_and(|cp| cp.residues == construct_residues);
+        let termini = if is_centroid {
+            self.reader.cluster_centroid_termini(cluster_id)
+        } else {
+            pvault_core::types::SequenceTermini::BOTH_INTACT
+        };
+        PolypeptideSlice::with_termini(construct_residues, termini)
+    }
+
     /// Executes a unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue evaluation
     /// for a cluster-scoped construct (`INV-AUDIT-PARITY-3`), eliminating duplicate `NeRF` + HSE/SAP passes.
     #[must_use]
@@ -859,19 +874,21 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         req: &Cluster3dConstructEvalRequest<'_>,
     ) -> PreparedCluster3dConstructAudit {
+        let construct_slice =
+            self.resolve_cluster_construct_slice(req.cluster_id, req.construct_residues);
         let Some(p3d_ctx) =
             self.resolve_chain_precomputed_3d("", req.construct_residues, Some(req.cluster_id))
         else {
-            return build_no_3d_cluster_construct_audit(req);
+            return build_no_3d_cluster_construct_audit(req, construct_slice);
         };
-        let spine_core = PrecomputedChainSpineCore::build(req.construct_residues, Some(&p3d_ctx));
+        let spine_core = PrecomputedChainSpineCore::build(construct_slice, Some(&p3d_ctx));
         let soluble_core_crop = spine_core.soluble_core_crop.clone();
         let mut cc_mask = vec![false; req.construct_residues.len()];
         soluble_core_crop
             .mark_canonical_coiled_coil_heptad_mask(req.construct_residues, &mut cc_mask);
         let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
             Some(&p3d_ctx),
-            req.construct_residues,
+            construct_slice,
             req.intent,
             &spine_core,
             &soluble_core_crop,
@@ -883,7 +900,7 @@ impl<S: VaultStorage> VaultService<S> {
             req.rescue_spec
                 .map(|(clade_profile, hoisted, max_mutations, max_patches)| {
                     Self::evaluate_construct_rescue_report_with_3d(
-                        req.construct_residues,
+                        construct_slice,
                         clade_profile,
                         hoisted,
                         &RescueEval3dContext {
@@ -938,12 +955,13 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(crate) fn evaluate_construct_rescue_report_with_3d(
-        construct_residues: &[Residue],
+        construct_slice: PolypeptideSlice<'_>,
         clade_profile: &CladeConservationProfile,
         hoisted: &HoistedClusterEpistasisTable,
         ctx_3d: &RescueEval3dContext<'_>,
         caps: (usize, usize),
     ) -> ConstructRescueReportDto {
+        let construct_residues = construct_slice.residues();
         let (max_mutations, max_patches) = caps;
         let n_degron_audit = evaluate_n_degron_audit(construct_residues);
         let Some(p3d_ctx) = ctx_3d.precomputed_3d else {
@@ -977,7 +995,7 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 fallback_surf = Self::compute_chain_3d_surface_and_contacts(
                     Some(p3d_ctx),
-                    construct_residues,
+                    construct_slice,
                     ctx_3d.intent,
                     ctx_3d.quaternary_interface_mask.unwrap_or(&[]),
                 );
@@ -1027,17 +1045,17 @@ impl<S: VaultStorage> VaultService<S> {
 
     pub(crate) fn compute_chain_3d_surface_and_contacts(
         precomputed_3d: Option<&PrecomputedCluster3d>,
-        construct_residues: &[Residue],
+        construct_slice: PolypeptideSlice<'_>,
         intent: ConstructCompartmentIntent,
         quaternary_interface_mask: &[bool],
     ) -> Chain3dSurfaceAndContacts {
         let Some(p3d_ctx) = precomputed_3d else {
             return Chain3dSurfaceAndContacts::default();
         };
-        let spine_core = PrecomputedChainSpineCore::build(construct_residues, Some(p3d_ctx));
+        let spine_core = PrecomputedChainSpineCore::build(construct_slice, Some(p3d_ctx));
         Self::compute_chain_3d_surface_and_contacts_with_spine(
             Some(p3d_ctx),
-            construct_residues,
+            construct_slice,
             intent,
             &spine_core,
             quaternary_interface_mask,
@@ -1046,14 +1064,14 @@ impl<S: VaultStorage> VaultService<S> {
 
     pub(crate) fn compute_chain_3d_surface_and_contacts_with_spine(
         precomputed_3d: Option<&PrecomputedCluster3d>,
-        construct_residues: &[Residue],
+        construct_slice: PolypeptideSlice<'_>,
         intent: ConstructCompartmentIntent,
         spine_core: &PrecomputedChainSpineCore,
         quaternary_interface_mask: &[bool],
     ) -> Chain3dSurfaceAndContacts {
         Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
             precomputed_3d,
-            construct_residues,
+            construct_slice,
             intent,
             spine_core,
             &spine_core.soluble_core_crop,
@@ -1063,7 +1081,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     pub(crate) fn compute_chain_3d_surface_and_contacts_with_spine_and_crop(
         precomputed_3d: Option<&PrecomputedCluster3d>,
-        construct_residues: &[Residue],
+        construct_slice: PolypeptideSlice<'_>,
         intent: ConstructCompartmentIntent,
         spine_core: &PrecomputedChainSpineCore,
         active_crop: &SolubleCoreCropDto,
@@ -1072,6 +1090,7 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(p3d_ctx) = precomputed_3d else {
             return Chain3dSurfaceAndContacts::default();
         };
+        let construct_residues = construct_slice.residues();
         let atoms0 = &p3d_ctx.atoms0;
         let proj = spine_core
             .projection
@@ -1091,7 +1110,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let (mature_cov_ok, atom_in_mature_mask, unmodeled_mature_residues) =
             build_propka_slice_mature_domain_buffers(
-                PolypeptideSlice::full_length(construct_residues),
+                construct_slice,
                 0,
                 intent,
                 atoms0.len(),
@@ -1107,7 +1126,7 @@ impl<S: VaultStorage> VaultService<S> {
         };
         let (cropped_cov_ok, atom_in_cropped_mask, unmodeled_cropped_residues) =
             build_cropped_propka_domain_buffers(
-                construct_residues,
+                construct_slice,
                 active_crop,
                 intent,
                 atoms0.len(),
@@ -1145,7 +1164,7 @@ impl<S: VaultStorage> VaultService<S> {
             });
         let (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count) =
             collect_raw_tail_free_cysteines(
-                construct_residues,
+                construct_slice,
                 intent,
                 active_crop,
                 quaternary_interface_mask,
@@ -1238,12 +1257,13 @@ fn assemble_chain_3d_surface_and_contacts(
 }
 
 fn build_cropped_propka_domain_buffers(
-    construct_residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     active_crop: &SolubleCoreCropDto,
     intent: ConstructCompartmentIntent,
     atoms_len: usize,
     proj: &AtomConstructProjection,
 ) -> (bool, Vec<bool>, Vec<Residue>) {
+    let construct_residues = construct_slice.residues();
     if !active_crop.crop_applied || construct_residues.is_empty() || atoms_len == 0 {
         return (false, Vec::new(), Vec::new());
     }
@@ -1255,7 +1275,7 @@ fn build_cropped_propka_domain_buffers(
     if e0 <= s0 {
         return (false, Vec::new(), Vec::new());
     }
-    let Some(sub_poly) = PolypeptideSlice::full_length(construct_residues).subslice(s0..e0) else {
+    let Some(sub_poly) = construct_slice.subslice(s0..e0) else {
         return (false, Vec::new(), Vec::new());
     };
     build_propka_slice_mature_domain_buffers(sub_poly, s0, intent, atoms_len, proj)
@@ -1321,13 +1341,14 @@ fn build_propka_slice_mature_domain_buffers(
     reason = "Construct sequence length <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
 )]
 fn collect_raw_tail_free_cysteines(
-    construct_residues: &[Residue],
+    construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     active_crop: &SolubleCoreCropDto,
     quaternary_interface_mask: &[bool],
     proj: &AtomConstructProjection,
     per_res: &[pvault_3d::ResidueSpatialHotspot],
 ) -> (Vec<pvault_3d::ExposedFreeCysDto>, u16) {
+    let construct_residues = construct_slice.residues();
     if !active_crop.crop_applied
         || intent == ConstructCompartmentIntent::Membrane
         || active_crop.has_any_transmembrane_span()
@@ -1335,10 +1356,7 @@ fn collect_raw_tail_free_cysteines(
     {
         return (Vec::new(), 0);
     }
-    let cleavage = evaluate_cleavage_and_mature_profile(
-        PolypeptideSlice::full_length(construct_residues),
-        intent,
-    );
+    let cleavage = evaluate_cleavage_and_mature_profile(construct_slice, intent);
     let core_s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1))
         .min(construct_residues.len());
     let core_e0 = usize::from(cleavage.target_core_end_1based)
@@ -1506,9 +1524,10 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
 
 fn build_no_3d_cluster_construct_audit(
     req: &Cluster3dConstructEvalRequest<'_>,
+    construct_slice: PolypeptideSlice<'_>,
 ) -> PreparedCluster3dConstructAudit {
     let soluble_core_crop =
-        PrecomputedChainSpineCore::build(req.construct_residues, None).soluble_core_crop;
+        PrecomputedChainSpineCore::build(construct_slice, None).soluble_core_crop;
     let construct_rescue = req.rescue_spec.map(|_| ConstructRescueReportDto {
         n_degron_audit: evaluate_n_degron_audit(req.construct_residues),
         pross_rescue_mutations: Vec::new(),

@@ -758,10 +758,8 @@ pub fn evaluate_cleavage_and_mature_profile(
 
     let slice = &residues[..seq_len];
     let outer_sp = polypeptide
-        .termini()
-        .has_intact_n_term()
-        .then(|| signal_peptide_cleavage_pos(slice))
-        .flatten();
+        .subslice(0..seq_len)
+        .and_then(signal_peptide_cleavage_pos);
     let cassette = scan_terminal_engineering_cassettes(slice, outer_sp);
     let mut detected_tags = cassette.detected_tags;
 
@@ -1773,10 +1771,11 @@ fn snap_terminal_cap_indices(
     reason = "Sequence indices are bounded by u16::MAX"
 )]
 pub fn evaluate_terminal_boundary_caps(
-    residues: &[Residue],
+    polypeptide: crate::types::PolypeptideSlice<'_>,
     start_1based: u16,
     end_1based: u16,
 ) -> TerminalBoundaryCapAuditDto {
+    let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
     if seq_len < 12 || start_1based == 0 || end_1based == 0 || start_1based > end_1based {
         return TerminalBoundaryCapAuditDto {
@@ -1788,12 +1787,19 @@ pub fn evaluate_terminal_boundary_caps(
     let s_idx = usize::from(start_1based.saturating_sub(1)).min(seq_len - 1);
     let e_idx = usize::from(end_1based.saturating_sub(1)).min(seq_len - 1);
     let uncleaved_sp_end = (s_idx == 0)
-        .then(|| signal_peptide_cleavage_pos(residues).map(usize::from))
+        .then(|| {
+            polypeptide
+                .subslice(0..seq_len)
+                .and_then(signal_peptide_cleavage_pos)
+                .map(usize::from)
+        })
         .flatten()
         .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx);
 
-    let is_uncropped_full_length_met =
-        s_idx == 0 && e_idx + 1 == seq_len && residues[0] == Residue::M;
+    let is_uncropped_full_length_met = s_idx == 0
+        && e_idx + 1 == seq_len
+        && polypeptide.termini().is_both_intact()
+        && residues[0] == Residue::M;
     let n_hydro_overhang = uncleaved_sp_end.is_some()
         || (s_idx + 2 < seq_len
             && residues[s_idx] != Residue::M
@@ -1873,16 +1879,17 @@ pub fn evaluate_terminal_boundary_caps(
     reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
 )]
 pub fn evaluate_target_core_boundary_caps(
-    residues: &[Residue],
+    polypeptide: crate::types::PolypeptideSlice<'_>,
     cleavage: &CleavageMatureProfileDto,
 ) -> TerminalBoundaryCapAuditDto {
+    let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
     if seq_len == 0 {
         return TerminalBoundaryCapAuditDto::default();
     }
     let full_end_1based = seq_len as u16;
     if cleavage.detected_tags.is_empty() && cleavage.protease_site.is_none() {
-        return evaluate_terminal_boundary_caps(residues, 1, full_end_1based);
+        return evaluate_terminal_boundary_caps(polypeptide, 1, full_end_1based);
     }
 
     let core_s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1)).min(seq_len);
@@ -1891,11 +1898,19 @@ pub fn evaluate_target_core_boundary_caps(
         .max(core_s0);
     let core_slice = &residues[core_s0..core_e0];
     if core_slice.len() < MIN_MATURE_CORE_LEN {
-        return evaluate_terminal_boundary_caps(residues, 1, full_end_1based);
+        return evaluate_terminal_boundary_caps(polypeptide, 1, full_end_1based);
     }
 
     let core_len_u16 = core_slice.len() as u16;
-    let mut cap = evaluate_terminal_boundary_caps(core_slice, 1, core_len_u16);
+    let core_termini = crate::types::SequenceTermini::from_flags(
+        polypeptide.termini().has_intact_n_term(),
+        core_e0 == seq_len && polypeptide.termini().has_intact_c_term(),
+    );
+    let mut cap = evaluate_terminal_boundary_caps(
+        crate::types::PolypeptideSlice::with_termini(core_slice, core_termini),
+        1,
+        core_len_u16,
+    );
     let n_def = matches!(
         cap.defect_locus,
         TerminalCapDefectLocus::NTerminus | TerminalCapDefectLocus::BothTermini
@@ -1932,52 +1947,12 @@ pub fn evaluate_target_core_boundary_caps(
     cap
 }
 
-/// Evaluates N/C-terminal boundary caps with optional homologous biological reference context
-/// (`reference_residues`, e.g., cluster centroid or canonical parent, `[MEDIUM-1]`).
-///
-/// - **Tag-Invariance Preserved**: Synthetic terminal tags/scars (`LEHHHHHH`, `ENLYFQG`) appended to
-///   an uncropped biological core do **not** advance `reference_residues` beyond its true biological
-///   terminus (`ref_idx == 0` or `ref_idx + 1 == ref_seq.len()`), so synthetic cloning scars never
-///   trigger false-positive secondary-structure cut warnings.
-/// - **Biological Mid-Element Truncation Detected**: When `target_core` genuinely truncates `reference_residues`
-///   (`ref_n0 > 0` or `ref_c0 + 1 < ref_seq.len()`) inside a 4-residue structured helix/sheet run,
-///   `cuts_structured_element` fires and snaps the affected terminus back into an adjacent loop residue.
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
-)]
-pub fn evaluate_target_core_boundary_caps_with_reference(
-    residues: &[Residue],
-    cleavage: &CleavageMatureProfileDto,
-    reference_residues: Option<&[Residue]>,
-) -> TerminalBoundaryCapAuditDto {
-    let mut cap = evaluate_target_core_boundary_caps(residues, cleavage);
-    let seq_len = residues.len().min(usize::from(u16::MAX));
-    let Some(ref_seq) = reference_residues.filter(|r| r.len() >= MIN_MATURE_CORE_LEN) else {
-        return cap;
-    };
-    if seq_len < MIN_MATURE_CORE_LEN {
-        return cap;
-    }
-
-    let has_tags = !cleavage.detected_tags.is_empty() || cleavage.protease_site.is_some();
-    let (core_s0, core_e0) = if has_tags {
-        let s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1)).min(seq_len);
-        let e0 = usize::from(cleavage.target_core_end_1based)
-            .min(seq_len)
-            .max(s0);
-        (s0, e0)
-    } else {
-        (0, seq_len)
-    };
-    let core_slice = &residues[core_s0..core_e0];
-    if core_slice.len() < MIN_MATURE_CORE_LEN {
-        return cap;
-    }
-
+fn detect_reference_structured_truncation(
+    core_slice: &[Residue],
+    ref_seq: &[Residue],
+    is_native_met1_initiator: bool,
+) -> (bool, bool) {
     let proj = FrameProjection::<Construct, Canonical>::build(core_slice, ref_seq);
-    let is_native_met1_initiator = core_s0 == 0 && residues.first() == Some(&Residue::M);
     let n_cuts_ref = !is_native_met1_initiator
         && proj
             .project_raw_0based(0)
@@ -2002,6 +1977,60 @@ pub fn evaluate_target_core_boundary_caps_with_reference(
                 && is_structured_helix_or_sheet_former(core_slice[last_c])
                 && is_structured_helix_or_sheet_former(ref_seq[ref_c0 + 1])
         });
+    (n_cuts_ref, c_cuts_ref)
+}
+
+/// Evaluates N/C-terminal boundary caps with optional homologous biological reference context
+/// (`reference_residues`, e.g., cluster centroid or canonical parent, `[MEDIUM-1]`).
+///
+/// - **Tag-Invariance Preserved**: Synthetic terminal tags/scars (`LEHHHHHH`, `ENLYFQG`) appended to
+///   an uncropped biological core do **not** advance `reference_residues` beyond its true biological
+///   terminus (`ref_idx == 0` or `ref_idx + 1 == ref_seq.len()`), so synthetic cloning scars never
+///   trigger false-positive secondary-structure cut warnings.
+/// - **Biological Mid-Element Truncation Detected**: When `target_core` genuinely truncates `reference_residues`
+///   (`ref_n0 > 0` or `ref_c0 + 1 < ref_seq.len()`) inside a 4-residue structured helix/sheet run,
+///   `cuts_structured_element` fires and snaps the affected terminus back into an adjacent loop residue.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
+)]
+pub fn evaluate_target_core_boundary_caps_with_reference(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    cleavage: &CleavageMatureProfileDto,
+    reference_residues: Option<&[Residue]>,
+) -> TerminalBoundaryCapAuditDto {
+    let mut cap = evaluate_target_core_boundary_caps(polypeptide, cleavage);
+    let residues = polypeptide.residues();
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    let Some(ref_seq) = reference_residues.filter(|r| r.len() >= MIN_MATURE_CORE_LEN) else {
+        return cap;
+    };
+    if seq_len < MIN_MATURE_CORE_LEN {
+        return cap;
+    }
+
+    let has_tags = !cleavage.detected_tags.is_empty() || cleavage.protease_site.is_some();
+    let (core_s0, core_e0) = if has_tags {
+        let s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(cleavage.target_core_end_1based)
+            .min(seq_len)
+            .max(s0);
+        (s0, e0)
+    } else {
+        (0, seq_len)
+    };
+    let core_slice = &residues[core_s0..core_e0];
+    if core_slice.len() < MIN_MATURE_CORE_LEN {
+        return cap;
+    }
+
+    let is_native_met1_initiator = core_s0 == 0
+        && polypeptide.termini().has_intact_n_term()
+        && residues.first() == Some(&Residue::M);
+    let (n_cuts_ref, c_cuts_ref) =
+        detect_reference_structured_truncation(core_slice, ref_seq, is_native_met1_initiator);
+    let last_c = core_slice.len() - 1;
 
     if !n_cuts_ref && !c_cuts_ref {
         return cap;
@@ -2166,7 +2195,8 @@ mod tests {
     #[test]
     fn test_terminal_boundary_cap_hydrophobic_overhang() {
         let seq = parse_seq("LLGSAKRDEQSTNGHIKLMNPQVV");
-        let audit = evaluate_terminal_boundary_caps(&seq, 1, u16::try_from(seq.len()).unwrap());
+        let audit =
+            evaluate_terminal_boundary_caps(full(&seq), 1, u16::try_from(seq.len()).unwrap());
         assert!(audit.hydrophobic_overhang);
         assert!(audit.has_cap_defect());
         assert!(audit.snapped_start_1based > 1);
@@ -2224,7 +2254,7 @@ mod tests {
         );
 
         // Terminal boundary cap audit flags uncleaved SP (1..29) and C-terminal PPPYVPP proline overhang
-        let cap = evaluate_terminal_boundary_caps(&dag1, 1, 895);
+        let cap = evaluate_terminal_boundary_caps(full(&dag1), 1, 895);
         assert!(cap.hydrophobic_overhang);
         assert!(cap.cuts_structured_element);
         assert_eq!(cap.snapped_start_1based, 30);
@@ -2323,7 +2353,7 @@ mod tests {
     fn test_wave2_boundary_cap_retarget_unsnappable_and_membrane_sp_cleavage() {
         let seq = parse_seq("LLGSAKRDEQSTNGHIKLMNPQVV");
         let seq_len_u16 = u16::try_from(seq.len()).unwrap();
-        let mut cap = evaluate_terminal_boundary_caps(&seq, 1, seq_len_u16);
+        let mut cap = evaluate_terminal_boundary_caps(full(&seq), 1, seq_len_u16);
         assert!(cap.has_cap_defect());
         cap.retarget_snap_bounds(4, 18);
         assert_eq!(cap.snapped_start_1based, 4);
@@ -2340,7 +2370,7 @@ mod tests {
         // Unsnappable terminal overhang (all-proline/hydrophobic 14-aa peptide where no clean interior snap exists)
         let unsnappable = parse_seq("LLLLLLLLLLLLLL");
         let unsnap_len = u16::try_from(unsnappable.len()).unwrap();
-        let unsnap_cap = evaluate_terminal_boundary_caps(&unsnappable, 1, unsnap_len);
+        let unsnap_cap = evaluate_terminal_boundary_caps(full(&unsnappable), 1, unsnap_len);
         assert!(unsnap_cap.has_cap_defect());
         assert!(!unsnap_cap.has_actionable_snap(1, unsnap_len));
         let off = unsnap_cap
@@ -2395,12 +2425,12 @@ mod tests {
         // whereas an internal C-terminal crop (1..=N-1 ending in -LV) flags hydrophobic overhang.
         let wt_full = parse_seq("MGSAKRDEQSTNGHIKLMNPQRLVV");
         let wt_len = u16::try_from(wt_full.len()).unwrap();
-        let wt_cap = evaluate_terminal_boundary_caps(&wt_full, 1, wt_len);
+        let wt_cap = evaluate_terminal_boundary_caps(full(&wt_full), 1, wt_len);
         assert!(
             !wt_cap.has_cap_defect(),
             "native Met1 full-length C-terminus must not false-warn"
         );
-        let cropped_cap = evaluate_terminal_boundary_caps(&wt_full, 1, wt_len - 1);
+        let cropped_cap = evaluate_terminal_boundary_caps(full(&wt_full), 1, wt_len - 1);
         assert!(
             cropped_cap.has_cap_defect(),
             "cropped hydrophobic C-terminus must warn"
@@ -2850,8 +2880,8 @@ mod tests {
             ConstructCompartmentIntent::Cytosolic,
         );
         assert_eq!(
-            evaluate_target_core_boundary_caps(&clean_dom, &prof_clean).defect_locus,
-            evaluate_target_core_boundary_caps(&c_his_dom, &prof_chis).defect_locus
+            evaluate_target_core_boundary_caps(full(&clean_dom), &prof_clean).defect_locus,
+            evaluate_target_core_boundary_caps(full(&c_his_dom), &prof_chis).defect_locus
         );
 
         // Unpartitionable multi-pass TM + SP + tag (no >= 40 aa soluble domain) must reset to 1..=seq_len with crop_applied == false
@@ -2895,7 +2925,7 @@ mod tests {
             ConstructCompartmentIntent::Cytosolic,
         );
         let cap_wt_chis = evaluate_target_core_boundary_caps_with_reference(
-            &wt_c_his,
+            full(&wt_c_his),
             &prof_wt_chis,
             Some(&ref_wt),
         );
@@ -2913,7 +2943,7 @@ mod tests {
             ConstructCompartmentIntent::Cytosolic,
         );
         let cap_trunc = evaluate_target_core_boundary_caps_with_reference(
-            &trunc_c_his,
+            full(&trunc_c_his),
             &prof_trunc,
             Some(&ref_wt),
         );

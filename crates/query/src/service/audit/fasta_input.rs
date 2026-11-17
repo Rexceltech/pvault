@@ -89,6 +89,7 @@ pub fn parse_audit_chains_tolerant(raw_q: &str) -> TolerantParsedChains {
             header: record.header,
             raw_header: record.raw_header,
             residues,
+            termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
         });
     }
 

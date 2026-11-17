@@ -28,6 +28,7 @@ pub(super) fn synthesize_chain_variant_panel(
 pub struct VariantSynthesisContext<'a> {
     pub header: &'a str,
     pub raw_residues: &'a [Residue],
+    pub raw_termini: pvault_core::types::SequenceTermini,
     pub soluble_core_crop: &'a SolubleCoreCropDto,
     pub surface_audit: Option<&'a ChainSurfaceAuditDto>,
     pub construct_rescue: Option<&'a ConstructRescueReportDto>,
@@ -101,6 +102,7 @@ pub fn synthesize_variant_panel_from_components(
     synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header,
         raw_residues,
+        raw_termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
         soluble_core_crop,
         surface_audit,
         construct_rescue,
@@ -122,7 +124,8 @@ pub fn synthesize_variant_panel_with_context(
     if raw_residues.is_empty() {
         return Vec::new();
     }
-    let full_poly = pvault_core::types::PolypeptideSlice::full_length(raw_residues);
+    let full_poly =
+        pvault_core::types::PolypeptideSlice::with_termini(raw_residues, ctx.raw_termini);
     let wt_gravy = BiophysicsSummaryDto::from_polypeptide(full_poly).gravy;
     let full_end = u16::try_from(raw_residues.len()).unwrap_or(u16::MAX).max(1);
     let full_span = [1u16, full_end];
@@ -142,6 +145,7 @@ pub fn synthesize_variant_panel_with_context(
             &ProssSerpVariantCtx {
                 header: ctx.header,
                 raw_residues,
+                raw_termini: ctx.raw_termini,
                 wt_gravy,
                 soluble_core_crop: ctx.soluble_core_crop,
                 surface_audit: ctx.surface_audit,
@@ -179,7 +183,8 @@ fn append_cropped_core_variant(
         return;
     }
     let Some(variant_slice) =
-        pvault_core::types::PolypeptideSlice::full_length(raw_residues).subslice(start0..end0)
+        pvault_core::types::PolypeptideSlice::with_termini(raw_residues, ctx.raw_termini)
+            .subslice(start0..end0)
     else {
         return;
     };
@@ -259,13 +264,17 @@ fn append_cys_scrubbed_variant(
         mutations_applied: mut_labels,
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_exposed,
-        variant_slice: pvault_core::types::PolypeptideSlice::full_length(&mutated),
+        variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
+            &mutated,
+            ctx.raw_termini,
+        ),
     }));
 }
 
 struct ProssSerpVariantCtx<'a> {
     header: &'a str,
     raw_residues: &'a [Residue],
+    raw_termini: pvault_core::types::SequenceTermini,
     wt_gravy: f32,
     soluble_core_crop: &'a SolubleCoreCropDto,
     surface_audit: Option<&'a ChainSurfaceAuditDto>,
@@ -331,14 +340,17 @@ fn append_pross_variants(
                 ctx.full_span,
                 &cons_seq,
             ),
-            variant_slice: pvault_core::types::PolypeptideSlice::full_length(&cons_seq),
+            variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
+                &cons_seq,
+                ctx.raw_termini,
+            ),
         }));
     }
 
     if pross_mutations.len() >= 4 {
         let agg_slice = &pross_mutations[..pross_mutations.len().min(8)];
         let mut span = ctx.full_span;
-        let mut agg_termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
+        let mut agg_termini = ctx.raw_termini;
         let crop = ctx.soluble_core_crop;
         if crop.crop_applied {
             let s0 = usize::from(crop.recommended_start_pos.saturating_sub(1))
@@ -348,9 +360,12 @@ fn append_pross_variants(
                 .max(s0);
             if e0 > s0 && crop.recommended_start_pos >= 1 {
                 span = [crop.recommended_start_pos, crop.recommended_end_pos];
-                agg_termini = pvault_core::types::PolypeptideSlice::full_length(ctx.raw_residues)
-                    .subslice(s0..e0)
-                    .map_or(agg_termini, |s| s.termini());
+                agg_termini = pvault_core::types::PolypeptideSlice::with_termini(
+                    ctx.raw_residues,
+                    ctx.raw_termini,
+                )
+                .subslice(s0..e0)
+                .map_or(agg_termini, |s| s.termini());
             }
         }
         let (agg_seq, agg_muts, agg_dsap) =
@@ -419,7 +434,10 @@ fn append_serp_variant(
             } else {
                 ctx.wt_exposed_cys
             },
-            variant_slice: pvault_core::types::PolypeptideSlice::full_length(&serp_seq),
+            variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
+                &serp_seq,
+                ctx.raw_termini,
+            ),
         }));
     }
 }

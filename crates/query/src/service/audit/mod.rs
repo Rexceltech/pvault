@@ -227,11 +227,13 @@ impl<S: VaultStorage> VaultService<S> {
             if !profile.residues.is_empty() {
                 parsed.diagnostics.clear();
                 let centroid_hdr = format!("cluster_{}_centroid", cid.get());
+                let termini = self.reader.cluster_centroid_termini(cid);
                 parsed.chains.push(ParsedFastaChain {
                     chain_id: 0,
                     header: centroid_hdr.clone(),
                     raw_header: centroid_hdr,
                     residues: profile.residues,
+                    termini,
                 });
                 return Ok(None);
             }

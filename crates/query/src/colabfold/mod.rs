@@ -349,6 +349,16 @@ pub struct ParsedFastaChain {
     pub header: String,
     pub raw_header: String,
     pub residues: Vec<Residue>,
+    pub termini: pvault_core::types::SequenceTermini,
+}
+
+impl ParsedFastaChain {
+    /// Borrows this chain as a terminus-aware [`pvault_core::types::PolypeptideSlice`].
+    #[inline]
+    #[must_use]
+    pub fn as_polypeptide_slice(&self) -> pvault_core::types::PolypeptideSlice<'_> {
+        pvault_core::types::PolypeptideSlice::with_termini(&self.residues, self.termini)
+    }
 }
 
 /// Declarative specification for multimer taxonomic/operon pairing.
@@ -623,6 +633,7 @@ fn push_parsed_chain(
         header: clean_header,
         raw_header: full_header,
         residues,
+        termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
     });
     Ok(())
 }

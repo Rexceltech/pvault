@@ -1216,7 +1216,7 @@ fn attach_cli_hoisted_suite(
         if let Some(ref res) = base_res {
             let poly = pvault_core::types::PolypeptideSlice::full_length(res);
             let biophys = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly);
-            let sp_cleavage_pos = pvault_core::biophysics::signal_peptide_cleavage_pos(res);
+            let sp_cleavage_pos = pvault_core::biophysics::signal_peptide_cleavage_pos(poly);
             let soluble_core_crop = pvault_core::biophysics::compute_soluble_core_crop(poly);
             obj.insert(
                 "construct_topology".to_owned(),

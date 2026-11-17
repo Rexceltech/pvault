@@ -7,7 +7,7 @@ use super::super::developability::{
     ConstructCompartmentIntent, MIN_MATURE_CORE_LEN, mark_coiled_coil_heptad_core_mask,
 };
 use super::aa_composition::AaComposition;
-use super::topology::signal_peptide_cleavage_pos;
+use super::topology::{signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_raw};
 use super::topology_spans::{
     CoiledCoilOligomerState, MatureChainIdrScanCtx, ResidueSpan1Based, TopologySpanDto,
     TopologySpanKind, append_coiled_coil_topology_spans, append_idr_propensity_topology_spans,
@@ -831,7 +831,7 @@ fn resolve_cassette_signal_peptide(
     }
     if has_intact_n_term
         && core_s0 > 0
-        && let Some(sp_rel) = signal_peptide_cleavage_pos(core_slice)
+        && let Some(sp_rel) = signal_peptide_cleavage_pos_raw(core_slice)
         && let Ok(sp_full_u16) = u16::try_from(core_s0 + usize::from(sp_rel))
     {
         return (
@@ -1122,11 +1122,7 @@ fn compute_soluble_core_crop_impl(
     let comp = AaComposition::from_residues(residues);
     let pi = comp.isoelectric_point();
     let isoelectric_risk = IsoelectricRiskTier::from_pi(pi);
-    let sp_cleave = slice
-        .termini()
-        .has_intact_n_term()
-        .then(|| signal_peptide_cleavage_pos(residues))
-        .flatten();
+    let sp_cleave = signal_peptide_cleavage_pos(slice);
     let cassette = scan_terminal_engineering_cassettes(residues, sp_cleave);
     let core_s0 = cassette.n_synthetic_end.min(seq_len_usize);
     let core_e0 = cassette.c_synthetic_start.min(seq_len_usize).max(core_s0);
