@@ -14,7 +14,7 @@
 
 mod multimer;
 
-use crate::reader::export::{VaultExportExt, subsample_exported_a3m_rows};
+use crate::reader::export::ExportedA3mSlab;
 pub use crate::reader::export::{
     compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
     select_coverage_aware_range_ids, select_strided_range_ids, select_strided_slice_ids,
@@ -261,8 +261,8 @@ pub struct SynthesizedMsaBundle {
     pub query_header: String,
     /// Uppercase ASCII residues of the query (`[0..|Q|)`).
     pub query_ascii: Vec<u8>,
-    /// Deduplicated projected homolog rows across all matched clusters.
-    pub member_rows: Vec<ExportedA3mRow>,
+    /// Deduplicated projected homolog rows across all matched clusters stored in a contiguous slab.
+    pub member_slab: ExportedA3mSlab,
     /// Matched cluster provenance ordered by descending alignment score.
     pub matched_clusters: Vec<TransitiveClusterHit>,
     /// Total candidate sequences across matched clusters prior to row caps.
@@ -274,7 +274,7 @@ impl SynthesizedMsaBundle {
     #[must_use]
     pub fn to_a3m_bytes(&self) -> Vec<u8> {
         let approx_row_len = self.query_ascii.len() + 32;
-        let mut out = Vec::with_capacity((1 + self.member_rows.len()) * approx_row_len + 32);
+        let mut out = Vec::with_capacity((1 + self.member_slab.len()) * approx_row_len + 32);
         out.extend_from_slice(self.cardinality_header.as_bytes());
         out.push(b'\n');
         out.push(b'>');
@@ -283,13 +283,7 @@ impl SynthesizedMsaBundle {
         out.extend_from_slice(&self.query_ascii);
         out.push(b'\n');
 
-        for row in &self.member_rows {
-            out.push(b'>');
-            out.extend_from_slice(row.header.as_bytes());
-            out.push(b'\n');
-            out.extend_from_slice(&row.a3m_ascii);
-            out.push(b'\n');
-        }
+        self.member_slab.write_a3m_bytes_into(None, &mut out);
         out
     }
 
@@ -373,14 +367,143 @@ pub struct PairedMsaQuery<'a> {
     pub pass_mode: HomologSearchPassMode,
 }
 
-/// Single species-paired ortholog row across all $M$ query chains.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairedOrthologRow {
+/// Span metadata for a single species-paired ortholog row across all $M$ query chains inside [`PairedMsaSlab`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PairedOrthologRowSpan {
     pub tax_id: TaxId,
-    pub member_seq_ids: Box<[SeqId]>,
     pub mean_pct_id: Percentage,
-    pub header: String,
-    pub concatenated_a3m_ascii: Vec<u8>,
+    pub header_start: u32,
+    pub header_len: u16,
+    pub seq_start: u32,
+    pub seq_len: u32,
+}
+
+/// Contiguous slab storing species-paired multimer ortholog rows without per-row heap allocations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairedMsaSlab {
+    pub num_chains: u16,
+    pub rows: Vec<PairedOrthologRowSpan>,
+    pub member_seq_ids: Vec<SeqId>,
+    pub buf: Vec<u8>,
+}
+
+impl PairedMsaSlab {
+    #[inline]
+    #[must_use]
+    pub fn with_num_chains(num_chains: u16) -> Self {
+        Self {
+            num_chains,
+            rows: Vec::new(),
+            member_seq_ids: Vec::new(),
+            buf: Vec::new(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn row_header(&self, idx: usize) -> &str {
+        let Some(span) = self.rows.get(idx) else {
+            return "";
+        };
+        let start = span.header_start as usize;
+        let end = start + usize::from(span.header_len);
+        std::str::from_utf8(&self.buf[start..end]).unwrap_or("")
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn row_seq(&self, idx: usize) -> &[u8] {
+        let Some(span) = self.rows.get(idx) else {
+            return &[];
+        };
+        let start = span.seq_start as usize;
+        let end = start + (span.seq_len as usize);
+        &self.buf[start..end]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn row_member_seq_ids(&self, idx: usize) -> &[SeqId] {
+        let stride = usize::from(self.num_chains);
+        if stride == 0 || idx >= self.rows.len() {
+            return &[];
+        }
+        let start = idx * stride;
+        let end = start + stride;
+        self.member_seq_ids.get(start..end).unwrap_or(&[])
+    }
+
+    pub(crate) fn push_checked_span(
+        &mut self,
+        tax_id: TaxId,
+        mean_pct_id: Percentage,
+        header_start: usize,
+        header_len: usize,
+        seq_start: usize,
+        seq_len: usize,
+    ) -> anyhow::Result<()> {
+        let header_start = u32::try_from(header_start)
+            .map_err(|_| anyhow::anyhow!("PairedMsaSlab header_start exceeds u32::MAX"))?;
+        let header_len = u16::try_from(header_len).map_err(|_| {
+            anyhow::anyhow!("PairedMsaSlab header_len {header_len} exceeds u16::MAX")
+        })?;
+        let seq_start = u32::try_from(seq_start)
+            .map_err(|_| anyhow::anyhow!("PairedMsaSlab seq_start exceeds u32::MAX"))?;
+        let seq_len = u32::try_from(seq_len)
+            .map_err(|_| anyhow::anyhow!("PairedMsaSlab seq_len {seq_len} exceeds u32::MAX"))?;
+        self.rows.push(PairedOrthologRowSpan {
+            tax_id,
+            mean_pct_id,
+            header_start,
+            header_len,
+            seq_start,
+            seq_len,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn extend_from_slab(&mut self, other: &Self) -> anyhow::Result<()> {
+        if other.is_empty() {
+            return Ok(());
+        }
+        if self.num_chains == 0 {
+            self.num_chains = other.num_chains;
+        }
+        let base = u32::try_from(self.buf.len())
+            .map_err(|_| anyhow::anyhow!("PairedMsaSlab buf exceeds u32::MAX"))?;
+        self.buf.extend_from_slice(&other.buf);
+        self.member_seq_ids.extend_from_slice(&other.member_seq_ids);
+        self.rows.reserve(other.rows.len());
+        for &span in &other.rows {
+            let header_start = base
+                .checked_add(span.header_start)
+                .ok_or_else(|| anyhow::anyhow!("PairedMsaSlab header_start overflow"))?;
+            let seq_start = base
+                .checked_add(span.seq_start)
+                .ok_or_else(|| anyhow::anyhow!("PairedMsaSlab seq_start overflow"))?;
+            self.rows.push(PairedOrthologRowSpan {
+                tax_id: span.tax_id,
+                mean_pct_id: span.mean_pct_id,
+                header_start,
+                header_len: span.header_len,
+                seq_start,
+                seq_len: span.seq_len,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Cohesive output bundle from [`VaultReader::synthesize_paired_msa`].
@@ -390,15 +513,15 @@ pub struct SynthesizedPairedMsa {
     pub cardinality_header: String,
     /// Per-chain padded query header rows (`(>101, AA...---)`, `(>102, ---...BB)`).
     pub chain_query_rows: Vec<(String, Vec<u8>)>,
-    /// Species/operon-paired ortholog rows ordered by descending `mean_pct_id`.
-    pub rows: Vec<PairedOrthologRow>,
+    /// Species/operon-paired ortholog rows ordered by descending `mean_pct_id` in a contiguous slab.
+    pub slab: PairedMsaSlab,
 }
 
 impl SynthesizedPairedMsa {
     /// Serializes the paired multimer alignment into `ColabFold` `pair.a3m` format.
     #[must_use]
     pub fn to_a3m_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity((self.chain_query_rows.len() + self.rows.len()) * 128);
+        let mut out = Vec::with_capacity((self.chain_query_rows.len() + self.slab.len()) * 128);
         out.extend_from_slice(self.cardinality_header.as_bytes());
         out.push(b'\n');
         for (hdr, seq) in &self.chain_query_rows {
@@ -408,11 +531,11 @@ impl SynthesizedPairedMsa {
             out.extend_from_slice(seq);
             out.push(b'\n');
         }
-        for row in &self.rows {
+        for idx in 0..self.slab.len() {
             out.push(b'>');
-            out.extend_from_slice(row.header.as_bytes());
+            out.extend_from_slice(self.slab.row_header(idx).as_bytes());
             out.push(b'\n');
-            out.extend_from_slice(&row.concatenated_a3m_ascii);
+            out.extend_from_slice(self.slab.row_seq(idx));
             out.push(b'\n');
         }
         out
@@ -713,7 +836,7 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
                 cardinality_header,
                 query_header,
                 query_ascii,
-                member_rows: Vec::new(),
+                member_slab: ExportedA3mSlab::default(),
                 matched_clusters,
                 total_candidate_seqs: 0,
             });
@@ -739,23 +862,28 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
             query_comp_bias: &query_comp_bias,
             header_format: query.header_format,
         };
-        let (scored_rows, total_candidate_seqs) = select_and_decode_stratified_members(
-            self,
-            &dctx,
-            &matched_clusters,
-            &query.filter,
-            decode_budget,
-            max_per_cluster,
-        )?;
-        let mut member_rows =
-            filter_and_stratify_scored_projected_rows(query_ascii.len(), scored_rows, max_total);
-        member_rows = subsample_exported_a3m_rows(member_rows, query.subsampling);
+        let (scored_spans, cluster_bufs, total_candidate_seqs) =
+            select_and_decode_stratified_members(
+                self,
+                &dctx,
+                &matched_clusters,
+                &query.filter,
+                decode_budget,
+                max_per_cluster,
+            )?;
+        let mut member_slab = filter_and_stratify_scored_projected_slab(
+            query_ascii.len(),
+            scored_spans,
+            &cluster_bufs,
+            max_total,
+        );
+        member_slab = crate::reader::subsample_exported_a3m_slab(member_slab, query.subsampling);
 
         Ok(SynthesizedMsaBundle {
             cardinality_header,
             query_header,
             query_ascii,
-            member_rows,
+            member_slab,
             matched_clusters,
             total_candidate_seqs,
         })
@@ -856,8 +984,10 @@ struct PreparedClusterPlan<'a> {
     selected_raw_ids: Vec<u32>,
 }
 
-struct ScoredProjectedRow {
-    row: ExportedA3mRow,
+#[derive(Copy, Clone, Debug)]
+struct ScoredProjectedRowSpan {
+    cluster_idx: u32,
+    span: crate::reader::ExportedA3mRowSpan,
     qcov: u8,
     qid: u8,
     domain_cov: u8,
@@ -865,6 +995,30 @@ struct ScoredProjectedRow {
     non_gap_cols: u16,
     first_q_col: u16,
     last_q_col: u16,
+}
+
+impl ScoredProjectedRowSpan {
+    #[inline]
+    fn header<'a>(&self, bufs: &'a [Vec<u8>]) -> &'a str {
+        let buf = &bufs[self.cluster_idx as usize];
+        let start = self.span.header_start as usize;
+        let end = start + usize::from(self.span.header_len);
+        std::str::from_utf8(&buf[start..end]).unwrap_or("")
+    }
+
+    #[inline]
+    fn seq<'a>(&self, bufs: &'a [Vec<u8>]) -> &'a [u8] {
+        let buf = &bufs[self.cluster_idx as usize];
+        let start = self.span.seq_start as usize;
+        let end = start + (self.span.seq_len as usize);
+        &buf[start..end]
+    }
+}
+
+#[derive(Default)]
+struct ProjectedClusterSlab {
+    rows: Vec<ScoredProjectedRowSpan>,
+    buf: Vec<u8>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1038,7 +1192,7 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
     filter: &ClusterFacetFilter<'_>,
     max_total: usize,
     max_per_cluster: usize,
-) -> anyhow::Result<(Vec<ScoredProjectedRow>, u32)> {
+) -> anyhow::Result<(Vec<ScoredProjectedRowSpan>, Vec<Vec<u8>>, u32)> {
     let (prepared, num_groups, total_candidate_seqs) = prepare_cluster_candidates(
         reader,
         dctx.q_res.len(),
@@ -1095,21 +1249,39 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
         });
     }
 
-    let decoded_per_cluster: Vec<Vec<ScoredProjectedRow>> = plans
+    let decoded_per_cluster: Vec<Vec<ProjectedClusterSlab>> = plans
         .par_iter()
         .map(|plan| decode_projected_cluster_members(reader, dctx, plan))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
+    let mut bufs: Vec<Vec<u8>> = Vec::new();
     let mut cluster_iters: Vec<_> = decoded_per_cluster
         .into_iter()
-        .map(IntoIterator::into_iter)
-        .collect();
-    let mut member_rows = Vec::with_capacity(total_selected);
+        .map(|cluster_chunks| {
+            let mut cluster_spans = Vec::new();
+            for mut chunk in cluster_chunks {
+                if chunk.rows.is_empty() {
+                    continue;
+                }
+                let buf_idx = u32::try_from(bufs.len()).map_err(|_| {
+                    anyhow::anyhow!("Projected cluster slab buffer count exceeds u32::MAX")
+                })?;
+                bufs.push(std::mem::take(&mut chunk.buf));
+                for mut row in chunk.rows {
+                    row.cluster_idx = buf_idx;
+                    cluster_spans.push(row);
+                }
+            }
+            Ok(cluster_spans.into_iter())
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut member_spans = Vec::with_capacity(total_selected);
     loop {
         let mut progressed = false;
         for iter in &mut cluster_iters {
             if let Some(row) = iter.next() {
-                member_rows.push(row);
+                member_spans.push(row);
                 progressed = true;
             }
         }
@@ -1119,17 +1291,17 @@ fn select_and_decode_stratified_members<S: VaultStorage>(
     }
 
     if plans.len() > 1 {
-        dedup_identical_seq_projections(&mut member_rows);
+        dedup_identical_seq_projections(&mut member_spans, &bufs);
     }
 
-    Ok((member_rows, total_candidate_seqs))
+    Ok((member_spans, bufs, total_candidate_seqs))
 }
 
-fn dedup_identical_seq_projections(rows: &mut Vec<ScoredProjectedRow>) {
+fn dedup_identical_seq_projections(rows: &mut Vec<ScoredProjectedRowSpan>, bufs: &[Vec<u8>]) {
     let mut seen_once = RoaringBitmap::new();
     let mut multi_seq = RoaringBitmap::new();
     for r in rows.iter() {
-        if let Some(sid) = r.row.seq_id
+        if let Some(sid) = r.span.seq_id
             && !seen_once.insert(sid.get())
         {
             multi_seq.insert(sid.get());
@@ -1144,7 +1316,7 @@ fn dedup_identical_seq_projections(rows: &mut Vec<ScoredProjectedRow>) {
             usize::try_from(multi_seq.len()).unwrap_or(rows.len()),
         );
     for (idx, r) in rows.iter().enumerate() {
-        if let Some(sid) = r.row.seq_id
+        if let Some(sid) = r.span.seq_id
             && multi_seq.contains(sid.get())
         {
             groups.entry(sid.get()).or_default().push(idx);
@@ -1162,7 +1334,7 @@ fn dedup_identical_seq_projections(rows: &mut Vec<ScoredProjectedRow>) {
                 if drop_mask[idx_b] {
                     continue;
                 }
-                if rows[idx_a].row.a3m_ascii == rows[idx_b].row.a3m_ascii {
+                if rows[idx_a].seq(bufs) == rows[idx_b].seq(bufs) {
                     let key_a = (rows[idx_a].domain_cov, rows[idx_a].qcov);
                     let key_b = (rows[idx_b].domain_cov, rows[idx_b].qcov);
                     if key_b > key_a {
@@ -1195,12 +1367,23 @@ pub fn filter_and_stratify_projected_rows(
     if rows.is_empty() || max_total == 0 || query_ascii.is_empty() {
         return Vec::new();
     }
-    let scored_rows: Vec<ScoredProjectedRow> = rows
-        .into_iter()
-        .map(|row| {
-            let m = compute_projected_a3m_metrics(query_ascii, &row.a3m_ascii, None);
-            ScoredProjectedRow {
-                row,
+    let mut chunk = crate::reader::A3mChunkSlab {
+        rows: Vec::with_capacity(rows.len()),
+        buf: Vec::new(),
+    };
+    let mut scored_spans = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let m = compute_projected_a3m_metrics(query_ascii, &row.a3m_ascii, None);
+        if chunk
+            .push_row_slices(row.seq_id, row.header.as_bytes(), &row.a3m_ascii)
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(&span) = chunk.rows.last() {
+            scored_spans.push(ScoredProjectedRowSpan {
+                cluster_idx: 0,
+                span,
                 qcov: m.qcov,
                 qid: m.qid,
                 domain_cov: 0,
@@ -1208,15 +1391,30 @@ pub fn filter_and_stratify_projected_rows(
                 non_gap_cols: m.non_gap_cols,
                 first_q_col: m.first_q_col,
                 last_q_col: m.last_q_col,
-            }
-        })
-        .collect();
-    filter_and_stratify_scored_projected_rows(query_ascii.len(), scored_rows, max_total)
+            });
+        }
+    }
+    let bufs = [chunk.buf];
+    let ordered_indices = select_stratified_and_front_loaded_indices(
+        query_ascii.len(),
+        &mut scored_spans,
+        &bufs,
+        max_total,
+    );
+    let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(ordered_indices.len());
+    for idx in ordered_indices {
+        if let Some(row) = opt_rows.get_mut(idx).and_then(Option::take) {
+            out.push(row);
+        }
+    }
+    out
 }
 
 fn infer_plan_free_secondary_domains(
     query_len: usize,
-    scored_rows: &mut [ScoredProjectedRow],
+    scored_rows: &mut [ScoredProjectedRowSpan],
+    bufs: &[Vec<u8>],
     min_cov_floor: u8,
 ) {
     let has_sub_domain_cand = scored_rows.iter().any(|r| {
@@ -1236,7 +1434,7 @@ fn infer_plan_free_secondary_domains(
         }
         count_global_pass += 1;
         let mut col = 0usize;
-        for &b in &r.row.a3m_ascii {
+        for &b in r.seq(bufs) {
             if b.is_ascii_lowercase() {
                 continue;
             }
@@ -1304,7 +1502,7 @@ fn infer_plan_free_secondary_domains(
 }
 
 fn select_stratified_with_domain_floors(
-    scored_rows: &[ScoredProjectedRow],
+    scored_rows: &[ScoredProjectedRowSpan],
     buckets: &[Vec<usize>; 10],
     bucket_caps: &[usize; 10],
     max_total: usize,
@@ -1378,12 +1576,12 @@ fn select_stratified_with_domain_floors(
     selected_indices
 }
 
-#[must_use]
-fn filter_and_stratify_scored_projected_rows(
+fn select_stratified_and_front_loaded_indices(
     query_len: usize,
-    mut scored_rows: Vec<ScoredProjectedRow>,
+    scored_rows: &mut [ScoredProjectedRowSpan],
+    bufs: &[Vec<u8>],
     max_total: usize,
-) -> Vec<ExportedA3mRow> {
+) -> Vec<usize> {
     if scored_rows.is_empty() || max_total == 0 || query_len == 0 {
         return Vec::new();
     }
@@ -1398,7 +1596,7 @@ fn filter_and_stratify_scored_projected_rows(
         20
     };
 
-    infer_plan_free_secondary_domains(query_len, &mut scored_rows, min_cov_floor);
+    infer_plan_free_secondary_domains(query_len, scored_rows, bufs, min_cov_floor);
 
     let mut buckets: [Vec<usize>; 10] = core::array::from_fn(|_| Vec::new());
     let mut fallback_indices: Vec<usize> = Vec::new();
@@ -1428,20 +1626,64 @@ fn filter_and_stratify_scored_projected_rows(
         }
     } else {
         selected_indices =
-            select_stratified_with_domain_floors(&scored_rows, &buckets, &bucket_caps, max_total);
+            select_stratified_with_domain_floors(scored_rows, &buckets, &bucket_caps, max_total);
     }
 
-    let rows: Vec<ExportedA3mRow> = scored_rows.into_iter().map(|s| s.row).collect();
     selected_indices.sort_unstable();
-    let ordered_indices = front_load_diverse_projected_indices(query_len, &rows, selected_indices);
-    let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(ordered_indices.len());
+    front_load_diverse_projected_indices(
+        query_len,
+        |idx| scored_rows.get(idx).map_or(&[][..], |r| r.seq(bufs)),
+        selected_indices,
+    )
+}
+
+#[must_use]
+fn filter_and_stratify_scored_projected_slab(
+    query_len: usize,
+    mut scored_rows: Vec<ScoredProjectedRowSpan>,
+    bufs: &[Vec<u8>],
+    max_total: usize,
+) -> ExportedA3mSlab {
+    let ordered_indices =
+        select_stratified_and_front_loaded_indices(query_len, &mut scored_rows, bufs, max_total);
+    if ordered_indices.is_empty() {
+        return ExportedA3mSlab::default();
+    }
+    let total_bytes: usize = ordered_indices
+        .iter()
+        .filter_map(|&idx| scored_rows.get(idx))
+        .map(|r| usize::from(r.span.header_len) + (r.span.seq_len as usize))
+        .sum();
+    let mut chunks = Vec::new();
+    let mut cur = crate::reader::A3mChunkSlab {
+        rows: Vec::with_capacity(ordered_indices.len()),
+        buf: Vec::with_capacity(total_bytes.min((u32::MAX as usize) / 2)),
+    };
+    let mut total_rows = 0usize;
     for idx in ordered_indices {
-        if let Some(row) = opt_rows.get_mut(idx).and_then(Option::take) {
-            out.push(row);
+        let Some(row) = scored_rows.get(idx) else {
+            continue;
+        };
+        let hdr = row.header(bufs).as_bytes();
+        let seq = row.seq(bufs);
+        if !cur.rows.is_empty()
+            && cur
+                .buf
+                .len()
+                .saturating_add(hdr.len())
+                .saturating_add(seq.len())
+                > (u32::MAX as usize) / 2
+        {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        if cur.push_row_slices(row.span.seq_id, hdr, seq).is_ok() {
+            total_rows += 1;
         }
     }
-    out
+    if !cur.rows.is_empty() {
+        chunks.push(cur);
+    }
+    ExportedA3mSlab { chunks, total_rows }
 }
 
 /// Maximum number of `< 80%` mutually non-redundant Tier-1 lineages tracked during
@@ -1463,11 +1705,14 @@ enum DiversityFrontLoadTier {
 ///    Moderately diverse clade variants placed immediately after Tier 1.
 /// 3. **Tier 3 (`>= 90%` shared-column identity to a prior Tier-1 rep)**:
 ///    Near-duplicate isolates moved to the tail of the `.a3m`.
-fn front_load_diverse_projected_indices(
+fn front_load_diverse_projected_indices<'a, F>(
     query_len: usize,
-    rows: &[ExportedA3mRow],
+    seq_at: F,
     selected_indices: Vec<usize>,
-) -> Vec<usize> {
+) -> Vec<usize>
+where
+    F: Fn(usize) -> &'a [u8],
+{
     if selected_indices.len() <= 1 || query_len == 0 {
         return selected_indices;
     }
@@ -1478,18 +1723,16 @@ fn front_load_diverse_projected_indices(
     for &row_idx in &selected_indices {
         let mut written = 0usize;
         let mut non_gap = 0u16;
-        if let Some(row) = rows.get(row_idx) {
-            for &b in &row.a3m_ascii {
-                if !b.is_ascii_lowercase() {
-                    let up = b.to_ascii_uppercase();
-                    if up != b'-' {
-                        non_gap = non_gap.saturating_add(1);
-                    }
-                    ref_slab.push(up);
-                    written += 1;
-                    if written == query_len {
-                        break;
-                    }
+        for &b in seq_at(row_idx) {
+            if !b.is_ascii_lowercase() {
+                let up = b.to_ascii_uppercase();
+                if up != b'-' {
+                    non_gap = non_gap.saturating_add(1);
+                }
+                ref_slab.push(up);
+                written += 1;
+                if written == query_len {
+                    break;
                 }
             }
         }
@@ -1635,28 +1878,33 @@ fn delta_query_span_1based(delta: &SequenceDelta) -> Option<(u16, u16)> {
     })
 }
 
+struct PssmRescueTarget<'a> {
+    domain_span_0based: Option<(u16, u16)>,
+    seq_id: SeqId,
+    metrics: &'a mut ProjectedRowMetrics,
+    seq_buf: &'a mut Vec<u8>,
+    seq_start: usize,
+}
+
 fn rescue_member_with_direct_pssm<S: VaultStorage>(
     reader: &VaultReader<S>,
     tctx: &TransitiveQueryContext<'_>,
     dctx: &ClusterDecodeContext<'_>,
-    domain_span_0based: Option<(u16, u16)>,
-    seq_id: SeqId,
-    metrics: &mut ProjectedRowMetrics,
-    a3m_ascii: &mut Vec<u8>,
+    target: &mut PssmRescueTarget<'_>,
 ) -> bool {
     let Some(pssm) = dctx.query_pssm else {
         return false;
     };
     with_tls_aligner_scratch(|scratch| {
         if reader
-            .decode_cluster_member_residues_into(tctx, seq_id, &mut scratch.target_aa)
+            .decode_cluster_member_residues_into(tctx, target.seq_id, &mut scratch.target_aa)
             .is_err()
             || scratch.target_aa.is_empty()
         {
             return false;
         }
         let max_possible_qcov = (scratch.target_aa.len() * 100) / tctx.query.len().max(1);
-        if max_possible_qcov <= usize::from(metrics.qcov).saturating_add(5) {
+        if max_possible_qcov <= usize::from(target.metrics.qcov).saturating_add(5) {
             return false;
         }
         let Some(aln) = align_pssm_to_scratch_target_with_score_floor(
@@ -1678,24 +1926,25 @@ fn rescue_member_with_direct_pssm<S: VaultStorage>(
             return false;
         };
         let direct_m =
-            compute_projected_a3m_metrics(dctx.query_ascii, &direct_a3m, domain_span_0based);
-        let improves = if let Some((ds0, de0)) = domain_span_0based {
+            compute_projected_a3m_metrics(dctx.query_ascii, &direct_a3m, target.domain_span_0based);
+        let improves = if let Some((ds0, de0)) = target.domain_span_0based {
             let dom_len = usize::from(de0.saturating_sub(ds0));
             if dom_len * 2 <= tctx.query.len() {
                 (direct_m.qcov >= 50
-                    && direct_m.qcov > metrics.qcov
-                    && direct_m.domain_cov >= metrics.domain_cov.max(25))
-                    || direct_m.domain_cov > metrics.domain_cov
+                    && direct_m.qcov > target.metrics.qcov
+                    && direct_m.domain_cov >= target.metrics.domain_cov.max(25))
+                    || direct_m.domain_cov > target.metrics.domain_cov
             } else {
-                direct_m.qcov >= 50 && direct_m.qcov > metrics.qcov
-                    || direct_m.domain_cov > metrics.domain_cov
+                direct_m.qcov >= 50 && direct_m.qcov > target.metrics.qcov
+                    || direct_m.domain_cov > target.metrics.domain_cov
             }
         } else {
-            direct_m.qcov > metrics.qcov
+            direct_m.qcov > target.metrics.qcov
         };
         if improves {
-            *metrics = direct_m;
-            *a3m_ascii = direct_a3m;
+            *target.metrics = direct_m;
+            target.seq_buf.truncate(target.seq_start);
+            target.seq_buf.extend_from_slice(&direct_a3m);
         }
         improves
     })
@@ -1744,14 +1993,109 @@ fn should_attempt_pssm_rescue(
     }
 }
 
+struct MemberSlabDecodeEnv<'a, S: VaultStorage> {
+    reader: &'a VaultReader<S>,
+    tctx: &'a TransitiveQueryContext<'a>,
+    dctx: &'a ClusterDecodeContext<'a>,
+    seq_dir: &'a pvault_storage::format::SeqDirView<'a>,
+    first_seq_id: u32,
+    hit_pct_id: u8,
+    domain_span: Option<(u16, u16)>,
+    domain_group: Option<u16>,
+}
+
+fn decode_single_projected_member_into_slab<S: VaultStorage>(
+    env: &MemberSlabDecodeEnv<'_, S>,
+    raw_id: u32,
+    slab: &mut ProjectedClusterSlab,
+) -> anyhow::Result<()> {
+    let seq_id = SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+    let seq_len = env
+        .seq_dir
+        .seq_lens()
+        .get(raw_id as usize)
+        .copied()
+        .unwrap_or(0);
+    let seq_start = slab.buf.len();
+    let (_, mut row_span) =
+        env.reader
+            .project_member_to_query_a3m_into(env.tctx, seq_id, None, &mut slab.buf)?;
+    let mut m = compute_projected_a3m_metrics(
+        env.dctx.query_ascii,
+        &slab.buf[seq_start..],
+        env.domain_span,
+    );
+    if raw_id != env.first_seq_id
+        && env.dctx.query_pssm.is_some()
+        && should_attempt_pssm_rescue(
+            env.seq_dir,
+            env.tctx.cluster_id,
+            env.first_seq_id,
+            seq_id,
+            env.hit_pct_id,
+            env.domain_span,
+            &m,
+        )
+        && rescue_member_with_direct_pssm(
+            env.reader,
+            env.tctx,
+            env.dctx,
+            &mut PssmRescueTarget {
+                domain_span_0based: env.domain_span,
+                seq_id,
+                metrics: &mut m,
+                seq_buf: &mut slab.buf,
+                seq_start,
+            },
+        )
+    {
+        row_span = pvault_core::types::EmittedRowSpan::full_length(seq_len);
+    }
+    let seq_len_written = slab.buf.len() - seq_start;
+    let header_start = slab.buf.len();
+    crate::reader::export::write_member_a3m_header_with_span_into(
+        env.reader,
+        seq_id,
+        seq_len,
+        row_span,
+        env.dctx.header_format,
+        &mut slab.buf,
+    );
+    let header_len = slab.buf.len() - header_start;
+    let span = crate::reader::ExportedA3mRowSpan {
+        seq_id: Some(seq_id),
+        header_start: u32::try_from(header_start)
+            .map_err(|_| anyhow::anyhow!("Projected cluster slab header_start exceeds u32::MAX"))?,
+        header_len: u16::try_from(header_len).map_err(|_| {
+            anyhow::anyhow!("Projected A3M header length {header_len} exceeds u16::MAX")
+        })?,
+        seq_start: u32::try_from(seq_start)
+            .map_err(|_| anyhow::anyhow!("Projected cluster slab seq_start exceeds u32::MAX"))?,
+        seq_len: u32::try_from(seq_len_written).map_err(|_| {
+            anyhow::anyhow!("Projected A3M seq_len {seq_len_written} exceeds u32::MAX")
+        })?,
+    };
+    slab.rows.push(ScoredProjectedRowSpan {
+        cluster_idx: 0,
+        span,
+        qcov: m.qcov,
+        qid: m.qid,
+        domain_cov: m.domain_cov,
+        domain_group: env.domain_group,
+        non_gap_cols: m.non_gap_cols,
+        first_q_col: m.first_q_col,
+        last_q_col: m.last_q_col,
+    });
+    Ok(())
+}
+
 fn decode_projected_cluster_members<S: VaultStorage>(
     reader: &VaultReader<S>,
     dctx: &ClusterDecodeContext<'_>,
     plan: &PreparedClusterPlan<'_>,
-) -> anyhow::Result<Vec<ScoredProjectedRow>> {
+) -> anyhow::Result<Vec<ProjectedClusterSlab>> {
     let cluster_id = plan.cluster_id;
     let meta = &plan.meta;
-    let hit_pct_id = plan.hit_pct_id;
     let selected_raw_ids = plan.selected_raw_ids.as_slice();
     let profile = reader.unpack_centroid_profile(cluster_id)?;
     let refined_q_to_c = select_refined_centroid_alignment(dctx, plan, &profile);
@@ -1776,69 +2120,32 @@ fn decode_projected_cluster_members<S: VaultStorage>(
 
     let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
-        .rayon_grain_for_centroid_len(profile.residues.len());
+        .rayon_grain_for_centroid_len(profile.residues.len())
+        .max(1);
     let seq_dir = reader.index_view().seq_dir();
-    let domain_span = plan.domain_span_0based;
-    let domain_group = Some(plan.domain_group);
+    let env = MemberSlabDecodeEnv {
+        reader,
+        tctx: &tctx,
+        dctx,
+        seq_dir: &seq_dir,
+        first_seq_id: meta.first_seq_id,
+        hit_pct_id: plan.hit_pct_id,
+        domain_span: plan.domain_span_0based,
+        domain_group: Some(plan.domain_group),
+    };
+    let cap_hint = dctx.q_res.len() + 32;
 
     selected_raw_ids
-        .par_iter()
-        .with_min_len(min_grain)
-        .map(|&raw_id| {
-            let seq_id =
-                SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-            let seq_len = seq_dir
-                .seq_lens()
-                .get(raw_id as usize)
-                .copied()
-                .unwrap_or(0);
-            let mut a3m_ascii = Vec::with_capacity(dctx.q_res.len() + 16);
-            let (_, mut row_span) =
-                reader.project_member_to_query_a3m_into(&tctx, seq_id, None, &mut a3m_ascii)?;
-            let mut m = compute_projected_a3m_metrics(dctx.query_ascii, &a3m_ascii, domain_span);
-            if raw_id != meta.first_seq_id
-                && dctx.query_pssm.is_some()
-                && should_attempt_pssm_rescue(
-                    &seq_dir,
-                    cluster_id,
-                    meta.first_seq_id,
-                    seq_id,
-                    hit_pct_id,
-                    domain_span,
-                    &m,
-                )
-                && rescue_member_with_direct_pssm(
-                    reader,
-                    &tctx,
-                    dctx,
-                    domain_span,
-                    seq_id,
-                    &mut m,
-                    &mut a3m_ascii,
-                )
-            {
-                row_span = pvault_core::types::EmittedRowSpan::full_length(seq_len);
+        .par_chunks(min_grain)
+        .map(|chunk_ids| {
+            let mut slab = ProjectedClusterSlab {
+                rows: Vec::with_capacity(chunk_ids.len()),
+                buf: Vec::with_capacity(chunk_ids.len() * cap_hint),
+            };
+            for &raw_id in chunk_ids {
+                decode_single_projected_member_into_slab(&env, raw_id, &mut slab)?;
             }
-            let header = reader.format_member_a3m_header_with_span(
-                seq_id,
-                seq_len,
-                row_span,
-                dctx.header_format,
-            );
-            Ok(ScoredProjectedRow {
-                row: ExportedA3mRow {
-                    seq_id: Some(seq_id),
-                    header,
-                    a3m_ascii,
-                },
-                qcov: m.qcov,
-                qid: m.qid,
-                domain_cov: m.domain_cov,
-                domain_group,
-                non_gap_cols: m.non_gap_cols,
-                first_q_col: m.first_q_col,
-                last_q_col: m.last_q_col,
-            })
+            Ok(slab)
         })
         .collect()
 }
@@ -2189,13 +2496,13 @@ mod tests {
         let bundle = reader.synthesize_query_msa(&MultiClusterMsaQuery::new("101", &q_res))?;
         assert_eq!(bundle.matched_clusters.len(), 2);
         let has_dom_a = bundle
-            .member_rows
-            .iter()
-            .any(|r| r.header.contains("DOMA_"));
+            .member_slab
+            .iter_rows()
+            .any(|(_, hdr, _)| hdr.contains("DOMA_"));
         let has_dom_b = bundle
-            .member_rows
-            .iter()
-            .any(|r| r.header.contains("DOMB_"));
+            .member_slab
+            .iter_rows()
+            .any(|(_, hdr, _)| hdr.contains("DOMB_"));
         assert!(
             has_dom_a && has_dom_b,
             "Synthesized MSA must retain both DomA and DomB rows"
@@ -2210,13 +2517,15 @@ mod tests {
         let full_a3m = b"ACDEFGHIKLMNPQRSTVWY".to_vec();
         let rep1_a3m = b"ACDEFGHIKL----------".to_vec();
         let rep2_a3m = b"----------MNPQRSTVWY".to_vec();
-        let mk_row =
-            |a3m_ascii: Vec<u8>, qcov: u8, domain_cov: u8, g: u16| super::ScoredProjectedRow {
-                row: super::ExportedA3mRow {
-                    seq_id: Some(sid),
-                    header: ">m7".to_owned(),
-                    a3m_ascii,
-                },
+        let mut chunk = crate::reader::A3mChunkSlab::default();
+        let mut mk_row = |a3m_ascii: &[u8], qcov: u8, domain_cov: u8, g: u16| {
+            chunk
+                .push_row_slices(Some(sid), b">m7", a3m_ascii)
+                .expect("push_row_slices");
+            let span = *chunk.rows.last().expect("pushed");
+            super::ScoredProjectedRowSpan {
+                cluster_idx: 0,
+                span,
                 qcov,
                 qid: 90,
                 domain_cov,
@@ -2224,18 +2533,20 @@ mod tests {
                 non_gap_cols: 10,
                 first_q_col: 0,
                 last_q_col: 19,
-            };
+            }
+        };
 
         let mut rows = vec![
-            mk_row(full_a3m.clone(), 100, 80, 0),
-            mk_row(full_a3m, 100, 95, 1),
-            mk_row(rep1_a3m.clone(), 50, 100, 0),
-            mk_row(rep2_a3m.clone(), 50, 100, 1),
+            mk_row(&full_a3m, 100, 80, 0),
+            mk_row(&full_a3m, 100, 95, 1),
+            mk_row(&rep1_a3m, 50, 100, 0),
+            mk_row(&rep2_a3m, 50, 100, 1),
         ];
-        super::dedup_identical_seq_projections(&mut rows);
+        let bufs = [chunk.buf];
+        super::dedup_identical_seq_projections(&mut rows, &bufs);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].domain_cov, 95);
-        assert_eq!(rows[1].row.a3m_ascii, rep1_a3m);
-        assert_eq!(rows[2].row.a3m_ascii, rep2_a3m);
+        assert_eq!(rows[1].seq(&bufs), rep1_a3m.as_slice());
+        assert_eq!(rows[2].seq(&bufs), rep2_a3m.as_slice());
     }
 }

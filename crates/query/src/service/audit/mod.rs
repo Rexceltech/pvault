@@ -62,7 +62,6 @@ use pvault_core::biophysics::ConstructPreFlightStatus;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ClusterId, Residue};
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use roaring::RoaringBitmap;
 
 #[derive(Copy, Clone)]
@@ -70,7 +69,7 @@ pub(super) struct AuditCoreInput<'a> {
     pub(super) parsed_chains: &'a [ParsedFastaChain],
     pub(super) primary_clusters: &'a ChainClusterHitCsr,
     pub(super) primary_bundles: &'a [SynthesizedMsaBundle],
-    pub(super) per_chain_hits: &'a [Vec<P3dStructuralSearchHitDto>],
+    pub(super) per_chain_hits: &'a super::colabfold::ChainStructuralHitCsr,
     pub(super) paired_msa: Option<&'a SynthesizedPairedMsa>,
     pub(super) precomputed_paired_counts: Option<MultimerPairingSummary>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
@@ -254,19 +253,20 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         chains: &[ParsedFastaChain],
         primary_clusters: &ChainClusterHitCsr,
-    ) -> Vec<Vec<P3dStructuralSearchHitDto>> {
+    ) -> super::colabfold::ChainStructuralHitCsr {
         let Some(ref p3d) = self.structure_vault else {
-            return Vec::new();
+            return super::colabfold::ChainStructuralHitCsr::default();
         };
         let is_multimer = chains.len() >= 2;
-        let mut per_chain_hits = Vec::with_capacity(chains.len());
+        let mut per_chain_hits =
+            super::colabfold::ChainStructuralHitCsr::with_chain_capacity(chains.len());
         for (idx, chain) in chains.iter().enumerate() {
             let q_id = chain
                 .header
                 .split_ascii_whitespace()
                 .next()
                 .unwrap_or("query");
-            per_chain_hits.push(self.resolve_audit_p3d_novelty_hits(
+            per_chain_hits.push_chain_hits(self.resolve_audit_p3d_novelty_hits(
                 p3d,
                 q_id,
                 &chain.residues,

@@ -45,7 +45,6 @@ use pvault_core::types::{
     CentroidCol0, ClusterId, ConstructDefect, PolypeptideSlice, Residue, SeqId,
 };
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::P3dStructuralSearchHitDto;
 
 const MIN_PARENT_FITNESS_IDENTITY_PCT: f32 = 90.0;
 
@@ -465,7 +464,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         parsed_chains: &[ParsedFastaChain],
         primary_clusters: &ChainClusterHitCsr,
-        per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
+        per_chain_hits: &crate::service::colabfold::ChainStructuralHitCsr,
         explicit_cid: Option<ClusterId>,
     ) -> Vec<PrecomputedChainSpine> {
         let mut spines = Vec::with_capacity(parsed_chains.len());
@@ -1053,18 +1052,18 @@ impl<S: VaultStorage> VaultService<S> {
     fn mark_shared_template_interchain_3d_interfaces(
         &self,
         parsed_chains: &[ParsedFastaChain],
-        per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
+        per_chain_hits: &crate::service::colabfold::ChainStructuralHitCsr,
         spines: &mut [PrecomputedChainSpine],
     ) {
-        if parsed_chains.len() < 2 || per_chain_hits.len() < 2 {
+        if parsed_chains.len() < 2 || per_chain_hits.num_chains() < 2 {
             return;
         }
         let mut by_stem: std::collections::BTreeMap<
             String,
             Vec<(usize, String, pvault_core::types::P3dChainId)>,
         > = std::collections::BTreeMap::new();
-        for (c_idx, hits) in per_chain_hits.iter().enumerate().take(parsed_chains.len()) {
-            for hit in hits.iter().take(6) {
+        for c_idx in 0..parsed_chains.len().min(per_chain_hits.num_chains()) {
+            for hit in per_chain_hits.hits_for_chain(c_idx).iter().take(6) {
                 let (stem, pdb_chain) =
                     split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
                 if stem.len() != 4 {

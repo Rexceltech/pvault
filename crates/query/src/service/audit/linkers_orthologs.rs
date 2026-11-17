@@ -575,7 +575,7 @@ impl<S: VaultStorage> VaultService<S> {
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> (usize, f32) {
         if let Some(b) = bundle_opt {
-            let count = b.member_rows.len();
+            let count = b.member_slab.len();
             if b.matched_clusters.is_empty() {
                 return (count, 1.0);
             }

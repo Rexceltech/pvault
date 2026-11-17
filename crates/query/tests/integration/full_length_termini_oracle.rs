@@ -948,13 +948,13 @@ fn verify_colabfold_rescue_and_multimer_bijection(
     msa_q.min_centroid_pct_id = Percentage::ZERO;
     msa_q.header_format = MsaHeaderFormat::AccessionOnly;
     let bundle = reader.synthesize_query_msa(&msa_q).unwrap();
-    assert!(!bundle.member_rows.is_empty());
+    assert!(!bundle.member_slab.is_empty());
     let mut saw_rescued = false;
-    for r in &bundle.member_rows {
-        let sid = r.seq_id.unwrap();
+    for (span, hdr, seq) in bundle.member_slab.iter_rows() {
+        let sid = span.seq_id.unwrap();
         let seq_len = reader.seq_entry(sid).unwrap().seq_len;
-        assert_a3m_row_span_bijection(&r.header, &r.a3m_ascii, Some(seq_len));
-        if r.header == "sp|P60003|CHA_RESCUE" {
+        assert_a3m_row_span_bijection(hdr, seq, Some(seq_len));
+        if hdr == "sp|P60003|CHA_RESCUE" {
             saw_rescued = true;
         }
     }
@@ -988,18 +988,20 @@ fn verify_colabfold_rescue_and_multimer_bijection(
             pass_mode: HomologSearchPassMode::TwoPassForced,
         })
         .unwrap();
-    assert!(paired.rows.len() >= 2);
-    let mouse_row = paired
+    assert!(paired.slab.len() >= 2);
+    let mouse_idx = paired
+        .slab
         .rows
         .iter()
-        .find(|r| r.tax_id == TaxId::new(10090).unwrap())
+        .position(|r| r.tax_id == TaxId::new(10090).unwrap())
         .expect("paired mouse row");
     assert_eq!(
-        mouse_row.header,
+        paired.slab.row_header(mouse_idx),
         "sp|P60001|CHA_MOUSE/9-38\tsp|P61001|CHB_MOUSE/5-34\tTaxID=10090"
     );
-    let non_gap_total = mouse_row
-        .concatenated_a3m_ascii
+    let non_gap_total = paired
+        .slab
+        .row_seq(mouse_idx)
         .iter()
         .filter(|&&b| b != b'-' && b != b'.')
         .count();

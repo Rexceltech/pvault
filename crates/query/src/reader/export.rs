@@ -175,21 +175,94 @@ pub struct ExportedA3mRowSpan {
 }
 
 /// Contiguous per-Rayon-chunk `.a3m` slab holding all headers and sequences in one `Vec<u8>`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct A3mChunkSlab {
     pub rows: Vec<ExportedA3mRowSpan>,
     pub buf: Vec<u8>,
 }
 
+impl A3mChunkSlab {
+    #[inline]
+    #[must_use]
+    pub fn row_header(&self, span: &ExportedA3mRowSpan) -> &str {
+        let start = span.header_start as usize;
+        let end = start + usize::from(span.header_len);
+        std::str::from_utf8(&self.buf[start..end]).unwrap_or("")
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn row_seq(&self, span: &ExportedA3mRowSpan) -> &[u8] {
+        let start = span.seq_start as usize;
+        let end = start + (span.seq_len as usize);
+        &self.buf[start..end]
+    }
+
+    #[inline]
+    pub(crate) fn push_checked_span(
+        &mut self,
+        seq_id: Option<SeqId>,
+        header_start: usize,
+        header_len: usize,
+        seq_start: usize,
+        seq_len: usize,
+    ) -> anyhow::Result<()> {
+        let header_start = u32::try_from(header_start)
+            .map_err(|_| anyhow::anyhow!("A3M chunk slab header_start exceeds u32::MAX"))?;
+        let header_len = u16::try_from(header_len)
+            .map_err(|_| anyhow::anyhow!("A3M header length {header_len} exceeds u16::MAX"))?;
+        let seq_start = u32::try_from(seq_start)
+            .map_err(|_| anyhow::anyhow!("A3M chunk slab seq_start exceeds u32::MAX"))?;
+        let seq_len = u32::try_from(seq_len)
+            .map_err(|_| anyhow::anyhow!("A3M sequence length {seq_len} exceeds u32::MAX"))?;
+        self.rows.push(ExportedA3mRowSpan {
+            seq_id,
+            header_start,
+            header_len,
+            seq_start,
+            seq_len,
+        });
+        Ok(())
+    }
+
+    #[inline]
+    pub fn push_row_slices(
+        &mut self,
+        seq_id: Option<SeqId>,
+        header: &[u8],
+        seq: &[u8],
+    ) -> anyhow::Result<()> {
+        let header_start = self.buf.len();
+        self.buf.extend_from_slice(header);
+        let seq_start = self.buf.len();
+        self.buf.extend_from_slice(seq);
+        self.push_checked_span(seq_id, header_start, header.len(), seq_start, seq.len())
+    }
+}
+
 /// Chunked zero-per-row-allocation `.a3m` export result produced by
 /// [`VaultExportExt::export_cluster_a3m_slab`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportedA3mSlab {
     pub chunks: Vec<A3mChunkSlab>,
     pub total_rows: usize,
 }
 
 impl ExportedA3mSlab {
+    #[inline]
+    #[must_use]
+    pub fn from_single_chunk(chunk: A3mChunkSlab) -> Self {
+        let total_rows = chunk.rows.len();
+        if total_rows == 0 {
+            Self::default()
+        } else {
+            Self {
+                chunks: vec![chunk],
+                total_rows,
+            }
+        }
+    }
+
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -200,6 +273,44 @@ impl ExportedA3mSlab {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.total_rows == 0
+    }
+
+    #[inline]
+    pub fn iter_rows(&self) -> impl Iterator<Item = (&ExportedA3mRowSpan, &str, &[u8])> {
+        self.chunks.iter().flat_map(|chunk| {
+            chunk
+                .rows
+                .iter()
+                .map(|span| (span, chunk.row_header(span), chunk.row_seq(span)))
+        })
+    }
+
+    #[inline]
+    pub fn extend_from_slab(&mut self, mut other: Self) {
+        self.total_rows = self.total_rows.saturating_add(other.total_rows);
+        self.chunks.append(&mut other.chunks);
+    }
+
+    pub fn truncate_rows(&mut self, max_rows: usize) {
+        if self.total_rows <= max_rows {
+            return;
+        }
+        let mut remaining = max_rows;
+        let mut keep_chunks = 0usize;
+        for chunk in &mut self.chunks {
+            if remaining == 0 {
+                break;
+            }
+            if chunk.rows.len() > remaining {
+                chunk.rows.truncate(remaining);
+                remaining = 0;
+            } else {
+                remaining -= chunk.rows.len();
+            }
+            keep_chunks += 1;
+        }
+        self.chunks.truncate(keep_chunks);
+        self.total_rows = max_rows;
     }
 
     /// Serializes all rows in `self` in standard `>{header}\n{seq}\n` `.a3m` format into `out`.
@@ -475,7 +586,9 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
                 export_centroid_anchored_rows(self, &ctx, cols, query.header_format)?
             }
             MsaProjectionMode::QueryProjected { query: q_res, cols } => {
-                export_query_projected_rows(self, &ctx, q_res, cols, query.header_format)?
+                let slab =
+                    export_query_projected_slab(self, &ctx, q_res, cols, query.header_format)?;
+                rows_from_exported_slab(&slab)
             }
         };
 
@@ -494,13 +607,6 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         query: &MsaExportQuery<'_>,
         subsampling: MsaSubsamplingMode,
     ) -> anyhow::Result<ExportedA3mSlab> {
-        if !matches!(subsampling, MsaSubsamplingMode::TopIdentity)
-            || !matches!(query.mode, MsaProjectionMode::CentroidAnchored { .. })
-        {
-            let rows = self.export_cluster_a3m_subsampled(query, subsampling)?;
-            return Ok(slab_from_exported_rows(rows));
-        }
-
         let view = self.index_view();
         let meta = view
             .cluster_meta(query.cluster_id)
@@ -527,11 +633,15 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
             block_bytes: &block_bytes,
             candidate_raw_ids: &candidate_raw_ids,
         };
-        let cols = match query.mode {
-            MsaProjectionMode::CentroidAnchored { cols } => cols,
-            MsaProjectionMode::QueryProjected { .. } => None,
+        let slab = match query.mode {
+            MsaProjectionMode::CentroidAnchored { cols } => {
+                export_centroid_anchored_slab(self, &ctx, cols, query.header_format)?
+            }
+            MsaProjectionMode::QueryProjected { query: q_res, cols } => {
+                export_query_projected_slab(self, &ctx, q_res, cols, query.header_format)?
+            }
         };
-        export_centroid_anchored_slab(self, &ctx, cols, query.header_format)
+        Ok(subsample_exported_a3m_slab(slab, subsampling))
     }
 
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String {
@@ -741,7 +851,7 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
         .collect()
 }
 
-fn write_member_a3m_header_with_span_into<S: VaultStorage>(
+pub(crate) fn write_member_a3m_header_with_span_into<S: VaultStorage>(
     reader: &VaultReader<S>,
     seq_id: SeqId,
     seq_len: u16,
@@ -778,41 +888,16 @@ fn write_member_a3m_header_with_span_into<S: VaultStorage>(
     }
 }
 
-fn slab_from_exported_rows(rows: Vec<ExportedA3mRow>) -> ExportedA3mSlab {
-    let total_rows = rows.len();
-    let total_bytes: usize = rows
-        .iter()
-        .map(|r| r.header.len() + r.a3m_ascii.len())
-        .sum();
-    let mut chunk = A3mChunkSlab {
-        rows: Vec::with_capacity(total_rows),
-        buf: Vec::with_capacity(total_bytes),
-    };
-    for row in rows {
-        let h_start = u32::try_from(chunk.buf.len()).unwrap_or(u32::MAX);
-        let h_len = u16::try_from(row.header.len()).unwrap_or(u16::MAX);
-        chunk
-            .buf
-            .extend_from_slice(&row.header.as_bytes()[..usize::from(h_len)]);
-        let s_start = u32::try_from(chunk.buf.len()).unwrap_or(u32::MAX);
-        let s_len = u32::try_from(row.a3m_ascii.len()).unwrap_or(u32::MAX);
-        chunk.buf.extend_from_slice(&row.a3m_ascii);
-        chunk.rows.push(ExportedA3mRowSpan {
-            seq_id: row.seq_id,
-            header_start: h_start,
-            header_len: h_len,
-            seq_start: s_start,
-            seq_len: s_len,
+fn rows_from_exported_slab(slab: &ExportedA3mSlab) -> Vec<ExportedA3mRow> {
+    let mut rows = Vec::with_capacity(slab.len());
+    for (span, header, seq) in slab.iter_rows() {
+        rows.push(ExportedA3mRow {
+            seq_id: span.seq_id,
+            header: header.to_owned(),
+            a3m_ascii: seq.to_vec(),
         });
     }
-    ExportedA3mSlab {
-        chunks: if total_rows == 0 {
-            Vec::new()
-        } else {
-            vec![chunk]
-        },
-        total_rows,
-    }
+    rows
 }
 
 struct SlabDecodeEnv<'a, S: VaultStorage> {
@@ -909,14 +994,7 @@ fn append_centroid_anchored_row_to_slab<S: VaultStorage>(
     );
     let header_len = slab.buf.len() - header_start;
 
-    slab.rows.push(ExportedA3mRowSpan {
-        seq_id: Some(seq_id),
-        header_start: u32::try_from(header_start).unwrap_or(u32::MAX),
-        header_len: u16::try_from(header_len).unwrap_or(u16::MAX),
-        seq_start: u32::try_from(seq_start).unwrap_or(u32::MAX),
-        seq_len: u32::try_from(seq_len).unwrap_or(u32::MAX),
-    });
-    Ok(())
+    slab.push_checked_span(Some(seq_id), header_start, header_len, seq_start, seq_len)
 }
 
 fn export_centroid_anchored_slab<S: VaultStorage>(
@@ -962,13 +1040,13 @@ fn export_centroid_anchored_slab<S: VaultStorage>(
     Ok(ExportedA3mSlab { chunks, total_rows })
 }
 
-fn export_query_projected_rows<S: VaultStorage>(
+fn export_query_projected_slab<S: VaultStorage>(
     reader: &VaultReader<S>,
     ctx: &ClusterBlockContext<'_>,
     query: &[Residue],
     cols: Option<QueryColSpan0>,
     header_format: MsaHeaderFormat,
-) -> anyhow::Result<Vec<ExportedA3mRow>> {
+) -> anyhow::Result<ExportedA3mSlab> {
     let q_to_c = with_tls_aligner_scratch(|scratch| {
         align_query_to_centroid_with_seq_options(
             query,
@@ -996,9 +1074,16 @@ fn export_query_projected_rows<S: VaultStorage>(
         query_row_ascii = slice_a3m_by_ref_window(&query_row_ascii, win);
     }
 
+    let mut query_chunk = A3mChunkSlab {
+        rows: Vec::with_capacity(1),
+        buf: Vec::with_capacity(5 + query_row_ascii.len()),
+    };
+    query_chunk.push_row_slices(None, b"query", &query_row_ascii)?;
+
     let min_grain = pvault_storage::config::PvaultResourceConfig::global()
         .query
-        .rayon_grain_for_centroid_len(ctx.profile.residues.len());
+        .rayon_grain_for_centroid_len(ctx.profile.residues.len())
+        .max(1);
     let tctx = TransitiveQueryContext {
         cluster_id: ctx.cluster_id,
         meta: ctx.meta,
@@ -1007,37 +1092,56 @@ fn export_query_projected_rows<S: VaultStorage>(
         q_to_c,
         block_bytes: ctx.block_bytes,
     };
-    let cap_hint = cols.map_or(query.len(), QueryColSpan0::len) + 8;
+    let cap_hint = cols.map_or(query.len(), QueryColSpan0::len) + 32;
 
-    let member_rows: anyhow::Result<Vec<ExportedA3mRow>> = ctx
+    let member_chunks = ctx
         .candidate_raw_ids
-        .par_iter()
-        .with_min_len(min_grain)
-        .map(|&raw_id| {
-            let seq_id =
-                SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
-            let seq_len = reader.seq_entry(seq_id).map_or(0, |e| e.seq_len);
-            let mut a3m_ascii = Vec::with_capacity(cap_hint);
-            let (_, row_span) =
-                reader.project_member_to_query_a3m_into(&tctx, seq_id, cols, &mut a3m_ascii)?;
-            let header =
-                reader.format_member_a3m_header_with_span(seq_id, seq_len, row_span, header_format);
-            Ok(ExportedA3mRow {
-                seq_id: Some(seq_id),
-                header,
-                a3m_ascii,
-            })
+        .par_chunks(min_grain)
+        .map(|chunk_ids| {
+            let mut slab = A3mChunkSlab {
+                rows: Vec::with_capacity(chunk_ids.len()),
+                buf: Vec::with_capacity(chunk_ids.len() * cap_hint),
+            };
+            for &raw_id in chunk_ids {
+                let seq_id =
+                    SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+                let seq_len = reader.seq_entry(seq_id).map_or(0, |e| e.seq_len);
+                let seq_start = slab.buf.len();
+                let (_, row_span) =
+                    reader.project_member_to_query_a3m_into(&tctx, seq_id, cols, &mut slab.buf)?;
+                let seq_len_written = slab.buf.len() - seq_start;
+                let header_start = slab.buf.len();
+                write_member_a3m_header_with_span_into(
+                    reader,
+                    seq_id,
+                    seq_len,
+                    row_span,
+                    header_format,
+                    &mut slab.buf,
+                );
+                let header_len = slab.buf.len() - header_start;
+                slab.push_checked_span(
+                    Some(seq_id),
+                    header_start,
+                    header_len,
+                    seq_start,
+                    seq_len_written,
+                )?;
+            }
+            Ok(slab)
         })
-        .collect();
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let mut out = Vec::with_capacity(1 + ctx.candidate_raw_ids.len());
-    out.push(ExportedA3mRow {
-        seq_id: None,
-        header: "query".to_string(),
-        a3m_ascii: query_row_ascii,
-    });
-    out.extend(member_rows?);
-    Ok(out)
+    let mut chunks = Vec::with_capacity(1 + member_chunks.len());
+    chunks.push(query_chunk);
+    let mut total_rows = 1usize;
+    for c in member_chunks {
+        total_rows += c.rows.len();
+        if !c.rows.is_empty() {
+            chunks.push(c);
+        }
+    }
+    Ok(ExportedA3mSlab { chunks, total_rows })
 }
 
 /// Slices an `.a3m` ASCII alignment row to the reference match/gap coordinate window `cols` (`[start..end)`),
@@ -1067,6 +1171,76 @@ fn slice_a3m_by_ref_window(a3m_ascii: &[u8], cols: QueryColSpan0) -> Vec<u8> {
     out
 }
 
+fn hhfilter_select_indices<'a, I>(
+    num_rows: usize,
+    seq_iter: I,
+    max_seq_identity: u8,
+    max_depth: usize,
+) -> Vec<usize>
+where
+    I: Iterator<Item = &'a [u8]>,
+{
+    let mut seq_iter = seq_iter.peekable();
+    let Some(&first_seq) = seq_iter.peek() else {
+        return Vec::new();
+    };
+    let ref_cols_len = first_seq.iter().filter(|b| !b.is_ascii_lowercase()).count();
+    let mut match_cols_flat: Vec<u8> = Vec::with_capacity(num_rows.saturating_mul(ref_cols_len));
+    for seq in seq_iter {
+        let start_len = match_cols_flat.len();
+        match_cols_flat.extend(
+            seq.iter()
+                .copied()
+                .filter(|b| !b.is_ascii_lowercase())
+                .take(ref_cols_len),
+        );
+        let written = match_cols_flat.len().saturating_sub(start_len);
+        if written < ref_cols_len {
+            match_cols_flat.resize(start_len + ref_cols_len, b'-');
+        }
+    }
+
+    let mut accepted_indices: Vec<usize> = Vec::with_capacity(max_depth);
+    let mut rejected_indices: Vec<(u8, usize)> = Vec::new();
+    accepted_indices.push(0);
+
+    for idx in 1..num_rows {
+        if accepted_indices.len() >= max_depth {
+            break;
+        }
+        let cand_cols = &match_cols_flat[idx * ref_cols_len..(idx + 1) * ref_cols_len];
+        let mut max_sim = 0u8;
+        let mut too_similar = false;
+        for &acc_idx in &accepted_indices {
+            let acc_cols = &match_cols_flat[acc_idx * ref_cols_len..(acc_idx + 1) * ref_cols_len];
+            let sim = pvault_core::simd::a3m_match_identity_pct(cand_cols, acc_cols);
+            if sim > max_sim {
+                max_sim = sim;
+            }
+            if sim > max_seq_identity {
+                too_similar = true;
+                break;
+            }
+        }
+        if too_similar {
+            rejected_indices.push((max_sim, idx));
+        } else {
+            accepted_indices.push(idx);
+        }
+    }
+
+    if accepted_indices.len() < max_depth && !rejected_indices.is_empty() {
+        rejected_indices.sort_unstable_by_key(|&(sim, idx)| (sim, idx));
+        for (_, idx) in rejected_indices {
+            if accepted_indices.len() >= max_depth {
+                break;
+            }
+            accepted_indices.push(idx);
+        }
+    }
+    accepted_indices
+}
+
 /// Applies deterministic `hhfilter`-style maximum-diversity subsampling (`MaxDiversityHhfilter`)
 /// over exported `.a3m` rows.
 #[must_use]
@@ -1088,68 +1262,12 @@ pub fn subsample_exported_a3m_rows(
         return r;
     }
 
-    let max_id = max_seq_identity.get();
-    // Extract uppercase/gap reference columns into a flat 1D slab (`rows.len() * ref_cols_len`)
-    // for zero-jagged-allocation O(L) pairwise identity checks.
-    let ref_cols_len = rows[0]
-        .a3m_ascii
-        .iter()
-        .filter(|b| !b.is_ascii_lowercase())
-        .count();
-    let mut match_cols_flat: Vec<u8> = Vec::with_capacity(rows.len().saturating_mul(ref_cols_len));
-    for r in &rows {
-        let start_len = match_cols_flat.len();
-        match_cols_flat.extend(
-            r.a3m_ascii
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_lowercase())
-                .take(ref_cols_len),
-        );
-        let written = match_cols_flat.len().saturating_sub(start_len);
-        if written < ref_cols_len {
-            match_cols_flat.resize(start_len + ref_cols_len, b'-');
-        }
-    }
-
-    let mut accepted_indices: Vec<usize> = Vec::with_capacity(max_depth);
-    let mut rejected_indices: Vec<(u8, usize)> = Vec::new();
-    accepted_indices.push(0);
-
-    for idx in 1..rows.len() {
-        if accepted_indices.len() >= max_depth {
-            break;
-        }
-        let cand_cols = &match_cols_flat[idx * ref_cols_len..(idx + 1) * ref_cols_len];
-        let mut max_sim = 0u8;
-        let mut too_similar = false;
-        for &acc_idx in &accepted_indices {
-            let acc_cols = &match_cols_flat[acc_idx * ref_cols_len..(acc_idx + 1) * ref_cols_len];
-            let sim = pvault_core::simd::a3m_match_identity_pct(cand_cols, acc_cols);
-            if sim > max_sim {
-                max_sim = sim;
-            }
-            if sim > max_id {
-                too_similar = true;
-                break;
-            }
-        }
-        if too_similar {
-            rejected_indices.push((max_sim, idx));
-        } else {
-            accepted_indices.push(idx);
-        }
-    }
-
-    if accepted_indices.len() < max_depth && !rejected_indices.is_empty() {
-        rejected_indices.sort_unstable_by_key(|&(sim, idx)| (sim, idx));
-        for (_, idx) in rejected_indices {
-            if accepted_indices.len() >= max_depth {
-                break;
-            }
-            accepted_indices.push(idx);
-        }
-    }
+    let accepted_indices = hhfilter_select_indices(
+        rows.len(),
+        rows.iter().map(|r| r.a3m_ascii.as_slice()),
+        max_seq_identity.get(),
+        max_depth,
+    );
 
     let mut selected = Vec::with_capacity(accepted_indices.len());
     let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
@@ -1159,6 +1277,73 @@ pub fn subsample_exported_a3m_rows(
         }
     }
     selected
+}
+
+/// Applies deterministic `hhfilter`-style maximum-diversity subsampling (`MaxDiversityHhfilter`)
+/// directly over an [`ExportedA3mSlab`] without per-row heap allocations.
+#[must_use]
+pub fn subsample_exported_a3m_slab(
+    slab: ExportedA3mSlab,
+    subsampling: MsaSubsamplingMode,
+) -> ExportedA3mSlab {
+    let MsaSubsamplingMode::MaxDiversityHhfilter {
+        max_seq_identity,
+        target_depth,
+    } = subsampling
+    else {
+        return slab;
+    };
+    let max_depth = usize::from(target_depth.get()).max(1);
+    if slab.len() <= 1 || slab.len() <= max_depth && max_seq_identity.get() >= 100 {
+        let mut s = slab;
+        s.truncate_rows(max_depth);
+        return s;
+    }
+
+    let accepted_indices = hhfilter_select_indices(
+        slab.len(),
+        slab.iter_rows().map(|(_, _, seq)| seq),
+        max_seq_identity.get(),
+        max_depth,
+    );
+
+    let mut flat_refs: Vec<(&ExportedA3mRowSpan, &str, &[u8])> = Vec::with_capacity(slab.len());
+    flat_refs.extend(slab.iter_rows());
+
+    let mut out_chunks = Vec::new();
+    let mut cur = A3mChunkSlab {
+        rows: Vec::with_capacity(accepted_indices.len()),
+        buf: Vec::new(),
+    };
+    let mut total_rows = 0usize;
+    for idx in accepted_indices {
+        let Some(&(span, hdr, seq)) = flat_refs.get(idx) else {
+            continue;
+        };
+        if !cur.rows.is_empty()
+            && cur
+                .buf
+                .len()
+                .saturating_add(hdr.len())
+                .saturating_add(seq.len())
+                > (u32::MAX as usize) / 2
+        {
+            out_chunks.push(std::mem::take(&mut cur));
+        }
+        if cur
+            .push_row_slices(span.seq_id, hdr.as_bytes(), seq)
+            .is_ok()
+        {
+            total_rows += 1;
+        }
+    }
+    if !cur.rows.is_empty() {
+        out_chunks.push(cur);
+    }
+    ExportedA3mSlab {
+        chunks: out_chunks,
+        total_rows,
+    }
 }
 
 /// Serializes exported `.a3m` rows into a contiguous byte buffer with an optional provenance header comment line.

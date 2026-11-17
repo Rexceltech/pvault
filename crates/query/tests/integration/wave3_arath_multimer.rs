@@ -312,7 +312,7 @@ fn wave3_arath_6chain_multimer_lca_pairing_parity_and_permutation_invariance() {
             pass_mode: HomologSearchPassMode::TwoPassAdaptive,
         })
         .expect("synthesize_paired_msa");
-    assert_eq!(paired_msa.rows.len(), rep_std.paired_species_count);
+    assert_eq!(paired_msa.slab.len(), rep_std.paired_species_count);
     let query_hdrs: Vec<&str> = paired_msa
         .chain_query_rows
         .iter()

@@ -12,7 +12,6 @@ use crate::colabfold::{
     ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle, SynthesizedPairedMsa,
     TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz, parse_colabfold_fasta,
 };
-use crate::reader::export::subsample_exported_a3m_rows;
 use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit, VaultSearchExt};
 use crate::reader::{MsaHeaderFormat, MsaSubsamplingMode, StructureVaultSearchExt};
 use bytes::Bytes;
@@ -52,13 +51,74 @@ struct PrimaryChainArtifacts {
     pdb70_m8: Vec<u8>,
     template_cifs: Vec<(String, Vec<u8>)>,
     primary_bundles: Vec<SynthesizedMsaBundle>,
-    per_chain_hits: Vec<Vec<P3dStructuralSearchHitDto>>,
+    per_chain_hits: ChainStructuralHitCsr,
 }
 
 struct ChainTemplateArtifacts {
     pdb70_m8: Vec<u8>,
     template_cifs: Vec<(String, Vec<u8>)>,
-    per_chain_hits: Vec<Vec<P3dStructuralSearchHitDto>>,
+    per_chain_hits: ChainStructuralHitCsr,
+}
+
+/// Flat 1D CSR slab storing per-chain [`P3dStructuralSearchHitDto`] slices without jagged `Vec<Vec<T>>` heap indirection.
+#[derive(Default)]
+pub(super) struct ChainStructuralHitCsr {
+    offsets: Vec<u32>,
+    entries: Vec<P3dStructuralSearchHitDto>,
+}
+
+impl ChainStructuralHitCsr {
+    pub(super) fn with_chain_capacity(num_chains: usize) -> Self {
+        let mut offsets = Vec::with_capacity(num_chains + 1);
+        offsets.push(0);
+        Self {
+            offsets,
+            entries: Vec::with_capacity(num_chains * 32),
+        }
+    }
+
+    pub(super) fn push_chain_hits(
+        &mut self,
+        hits: impl IntoIterator<Item = P3dStructuralSearchHitDto>,
+    ) {
+        self.entries.extend(hits);
+        let end = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        self.offsets.push(end);
+    }
+
+    #[inline]
+    pub(super) fn num_chains(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    pub(super) fn hits_for_chain(&self, chain_idx: usize) -> &[P3dStructuralSearchHitDto] {
+        let Some(&start) = self.offsets.get(chain_idx) else {
+            return &[];
+        };
+        let Some(&end) = self.offsets.get(chain_idx + 1) else {
+            return &[];
+        };
+        self.entries
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(super) fn hits_for_chain_mut(
+        &mut self,
+        chain_idx: usize,
+    ) -> &mut [P3dStructuralSearchHitDto] {
+        let Some(&start) = self.offsets.get(chain_idx) else {
+            return &mut [];
+        };
+        let Some(&end) = self.offsets.get(chain_idx + 1) else {
+            return &mut [];
+        };
+        self.entries
+            .get_mut(start as usize..end as usize)
+            .unwrap_or(&mut [])
+    }
 }
 
 /// Flat 1D CSR slab storing per-chain [`TransitiveClusterHit`] slices without jagged `Vec<Vec<T>>` heap indirection.
@@ -536,7 +596,7 @@ impl<S: VaultStorage> VaultService<S> {
             return ChainTemplateArtifacts {
                 pdb70_m8,
                 template_cifs,
-                per_chain_hits: Vec::new(),
+                per_chain_hits: ChainStructuralHitCsr::default(),
             };
         }
 
@@ -549,12 +609,11 @@ impl<S: VaultStorage> VaultService<S> {
             return ChainTemplateArtifacts {
                 pdb70_m8,
                 template_cifs,
-                per_chain_hits: Vec::new(),
+                per_chain_hits: ChainStructuralHitCsr::default(),
             };
         };
 
-        let mut per_chain_hits: Vec<Vec<P3dStructuralSearchHitDto>> =
-            Vec::with_capacity(parsed_chains.len());
+        let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(parsed_chains.len());
         for (idx, chain) in parsed_chains.iter().enumerate() {
             let q_id = chain
                 .header
@@ -566,7 +625,7 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 None
             };
-            per_chain_hits.push(self.resolve_p3d_template_hits(
+            per_chain_hits.push_chain_hits(self.resolve_p3d_template_hits(
                 p3d,
                 q_id,
                 &chain.residues,
@@ -579,7 +638,8 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         let mut bundle_state = ColabFoldTemplateBundleState::default();
-        for (idx, (chain, hits)) in parsed_chains.iter().zip(per_chain_hits.iter()).enumerate() {
+        for (idx, chain) in parsed_chains.iter().enumerate() {
+            let hits = per_chain_hits.hits_for_chain(idx);
             let q_id = chain
                 .header
                 .split_ascii_whitespace()
@@ -646,26 +706,32 @@ impl<S: VaultStorage> VaultService<S> {
                 let part = env_reader.synthesize_query_msa(&q_spec)?;
                 match &mut merged_bundle {
                     None => {
-                        for row in &part.member_rows {
-                            seen_headers.insert(row.header.clone());
+                        for (_, hdr, _) in part.member_slab.iter_rows() {
+                            seen_headers.insert(hdr.to_owned());
                         }
                         merged_bundle = Some(part);
                     }
                     Some(acc) => {
-                        for row in part.member_rows {
-                            if acc.member_rows.len() >= max_env_rows {
+                        let mut extra_chunk = crate::reader::A3mChunkSlab::default();
+                        for (span, hdr, seq) in part.member_slab.iter_rows() {
+                            if acc.member_slab.len() + extra_chunk.rows.len() >= max_env_rows {
                                 break;
                             }
-                            if seen_headers.insert(row.header.clone()) {
-                                acc.member_rows.push(row);
+                            if seen_headers.insert(hdr.to_owned()) {
+                                let _ =
+                                    extra_chunk.push_row_slices(span.seq_id, hdr.as_bytes(), seq);
                             }
                         }
+                        acc.member_slab.extend_from_slab(
+                            crate::reader::ExportedA3mSlab::from_single_chunk(extra_chunk),
+                        );
                     }
                 }
             }
             if let Some(mut bundle) = merged_bundle {
-                bundle.member_rows.truncate(max_env_rows);
-                bundle.member_rows = subsample_exported_a3m_rows(bundle.member_rows, subsampling);
+                bundle.member_slab.truncate_rows(max_env_rows);
+                bundle.member_slab =
+                    crate::reader::subsample_exported_a3m_slab(bundle.member_slab, subsampling);
                 let chain_a3m = bundle.to_a3m_bytes();
                 if !env_a3m.is_empty() {
                     env_a3m.push(b'\0');
@@ -727,7 +793,7 @@ impl<S: VaultStorage> VaultService<S> {
         parsed_chains: &[ParsedFastaChain],
         primary_clusters: &ChainClusterHitCsr,
         primary_bundles: &[SynthesizedMsaBundle],
-        per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
+        per_chain_hits: &ChainStructuralHitCsr,
         paired_msa: Option<&SynthesizedPairedMsa>,
     ) -> ComplexViabilityReportDto {
         let default_q = ConstructAuditQuery::new("");
@@ -874,27 +940,26 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
             let mut ungapped_member: Vec<Residue> = Vec::with_capacity(query_residues.len());
-            for row in bundle
-                .member_rows
-                .iter()
+            for (_, hdr, seq) in bundle
+                .member_slab
+                .iter_rows()
                 .take(MAX_DIRECT_MEMBER_TEMPLATE_PROBES)
             {
                 if buf.primary.len() >= max_direct_candidates {
                     break;
                 }
-                let row_min_len = if row.header.contains('/') {
+                let row_min_len = if hdr.contains('/') {
                     query_len_u16
                 } else {
                     min_template_len
                 };
-                let matched_by_acc =
-                    p3d.resolve_matching_chain_ids_for_accession(&row.header, row_min_len);
+                let matched_by_acc = p3d.resolve_matching_chain_ids_for_accession(hdr, row_min_len);
                 if !matched_by_acc.is_empty() {
                     buf.extend(matched_by_acc);
                     continue;
                 }
                 ungapped_member.clear();
-                for &b in &row.a3m_ascii {
+                for &b in seq {
                     if b.is_ascii_alphabetic()
                         && let Some(r) = Residue::from_ascii(b.to_ascii_uppercase())
                     {
@@ -1629,14 +1694,13 @@ fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32 {
 /// Identifies 4-character experimental PDB stems (`template_id.len() == 4`) that appear across `>= 2` query chains
 /// in a multimer request and boosts their composite ranking score (`1.35x`) so shared quaternary complexes float
 /// to the top of each participating chain's template list (`INV-CF-QUATERNARY-EXP-5`).
-pub(super) fn boost_shared_quaternary_template_hits(
-    per_chain_hits: &mut [Vec<P3dStructuralSearchHitDto>],
-) {
+pub(super) fn boost_shared_quaternary_template_hits(per_chain_hits: &mut ChainStructuralHitCsr) {
+    let num_chains = per_chain_hits.num_chains();
     let mut stem_chain_mask: std::collections::HashMap<String, (u64, HashSet<String>)> =
         std::collections::HashMap::new();
-    for (chain_idx, hits) in per_chain_hits.iter().enumerate() {
+    for chain_idx in 0..num_chains {
         let bit = 1u64 << (chain_idx.min(63));
-        for hit in hits {
+        for hit in per_chain_hits.hits_for_chain(chain_idx) {
             let (stem, pdb_chain) =
                 split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
             if stem.len() == 4 {
@@ -1658,26 +1722,30 @@ pub(super) fn boost_shared_quaternary_template_hits(
         return;
     }
 
-    for hits in per_chain_hits {
-        hits.sort_by(|a, b| {
-            let stem_a = normalize_colabfold_template_id(hit_raw_accession_source(a), a.chain_id);
-            let stem_b = normalize_colabfold_template_id(hit_raw_accession_source(b), b.chain_id);
-            let mult_a = if shared_stems.contains(&stem_a) {
-                1.35
-            } else {
-                1.0
-            };
-            let mult_b = if shared_stems.contains(&stem_b) {
-                1.35
-            } else {
-                1.0
-            };
-            let sa = template_hit_composite_score(a) * mult_a;
-            let sb = template_hit_composite_score(b) * mult_b;
-            sb.total_cmp(&sa)
-                .then_with(|| b.alignment_score.cmp(&a.alignment_score))
-                .then_with(|| a.chain_id.cmp(&b.chain_id))
-        });
+    for chain_idx in 0..num_chains {
+        per_chain_hits
+            .hits_for_chain_mut(chain_idx)
+            .sort_by(|a, b| {
+                let stem_a =
+                    normalize_colabfold_template_id(hit_raw_accession_source(a), a.chain_id);
+                let stem_b =
+                    normalize_colabfold_template_id(hit_raw_accession_source(b), b.chain_id);
+                let mult_a = if shared_stems.contains(&stem_a) {
+                    1.35
+                } else {
+                    1.0
+                };
+                let mult_b = if shared_stems.contains(&stem_b) {
+                    1.35
+                } else {
+                    1.0
+                };
+                let sa = template_hit_composite_score(a) * mult_a;
+                let sb = template_hit_composite_score(b) * mult_b;
+                sb.total_cmp(&sa)
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+                    .then_with(|| a.chain_id.cmp(&b.chain_id))
+            });
     }
 }
 
@@ -1902,20 +1970,19 @@ mod tests {
             fold_similarity_class: "SameFold".to_owned(),
         };
 
-        let mut per_chain = vec![
-            vec![
-                make_hit(1, "9ZZZ_A", 200.0), // monomeric hit with slightly higher raw bit_score
-                make_hit(2, "1GLA_A", 180.0), // shared complex chain A
-            ],
-            vec![
-                make_hit(3, "8YYY_A", 200.0), // monomeric hit with slightly higher raw bit_score
-                make_hit(4, "1GLA_B", 180.0), // shared complex chain B
-            ],
-        ];
+        let mut per_chain = ChainStructuralHitCsr::with_chain_capacity(2);
+        per_chain.push_chain_hits(vec![
+            make_hit(1, "9ZZZ_A", 200.0), // monomeric hit with slightly higher raw bit_score
+            make_hit(2, "1GLA_A", 180.0), // shared complex chain A
+        ]);
+        per_chain.push_chain_hits(vec![
+            make_hit(3, "8YYY_A", 200.0), // monomeric hit with slightly higher raw bit_score
+            make_hit(4, "1GLA_B", 180.0), // shared complex chain B
+        ]);
 
         boost_shared_quaternary_template_hits(&mut per_chain);
-        assert_eq!(per_chain[0][0].accession, "1GLA_A");
-        assert_eq!(per_chain[1][0].accession, "1GLA_B");
+        assert_eq!(per_chain.hits_for_chain(0)[0].accession, "1GLA_A");
+        assert_eq!(per_chain.hits_for_chain(1)[0].accession, "1GLA_B");
     }
 
     #[test]

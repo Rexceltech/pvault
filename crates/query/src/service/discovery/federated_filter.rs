@@ -289,9 +289,7 @@ pub fn federated_filter_clusters_with_summary<S: VaultStorage, N: AsRef<str> + S
             usize::from(cluster_page.limit.min(MAX_FILTER_PAGE_LIMIT)),
         )
     } else {
-        let batches: Vec<Vec<(usize, FilteredClusterRecordDto)>> =
-            per_vault_evals.into_iter().map(|e| e.top_k_batch).collect();
-        merge_federated_ranked_cluster_batches(batches, cluster_page)
+        merge_federated_ranked_cluster_evals(per_vault_evals, cluster_page)
     };
     let next_end = cluster_page
         .offset
@@ -629,10 +627,9 @@ fn validate_federated_metric_local_page(
     Ok(FilterPageRequest::new(0, local_k, sort).with_sort_chain(page.effective_sort_chain()))
 }
 
-fn merge_federated_ranked_batches(
-    batches: Vec<Vec<(usize, RankedSeqId)>>,
+fn sort_federated_ranked_entries(
+    mut merged: Vec<(usize, RankedSeqId)>,
 ) -> Vec<(usize, RankedSeqId)> {
-    let mut merged: Vec<(usize, RankedSeqId)> = batches.into_iter().flatten().collect();
     merged.sort_unstable_by(|(rank_a, a), (rank_b, b)| {
         a.primary_rank
             .cmp(&b.primary_rank)
@@ -649,18 +646,21 @@ fn select_federated_metric_ranked_entries<S: VaultStorage>(
     expr: Option<&FilterExpr>,
 ) -> anyhow::Result<Vec<(usize, RankedSeqId)>> {
     let local_page = validate_federated_metric_local_page(page, sort)?;
-    let batches: Vec<Vec<(usize, RankedSeqId)>> = per_vault
+    let merged = per_vault
         .par_iter()
         .enumerate()
-        .map(|(v_rank, (_, svc, bm))| {
+        .map(|(v_rank, (_, svc, bm))| -> anyhow::Result<Vec<_>> {
             if bm.is_empty() {
                 return Ok(Vec::new());
             }
             let ranked = svc.select_sorted_page_ranked_ids(bm, local_page, expr)?;
             Ok(ranked.into_iter().map(|r| (v_rank, r)).collect())
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(merge_federated_ranked_batches(batches))
+        .try_reduce(Vec::new, |mut acc, mut rhs| {
+            acc.append(&mut rhs);
+            Ok(acc)
+        })?;
+    Ok(sort_federated_ranked_entries(merged))
 }
 
 fn select_federated_metric_ranked_entries_for_expr<S: VaultStorage>(
@@ -670,10 +670,10 @@ fn select_federated_metric_ranked_entries_for_expr<S: VaultStorage>(
     sort: FilterSortOrder,
 ) -> anyhow::Result<Vec<(usize, RankedSeqId)>> {
     let local_page = validate_federated_metric_local_page(page, sort)?;
-    let batches: Vec<Vec<(usize, RankedSeqId)>> = svc_refs
+    let merged = svc_refs
         .par_iter()
         .enumerate()
-        .map(|(v_rank, (_, svc))| {
+        .map(|(v_rank, (_, svc))| -> anyhow::Result<Vec<_>> {
             let ranked = svc.select_sorted_page_ranked_ids_for_expr(
                 expr,
                 svc.universe_mask.as_deref(),
@@ -681,8 +681,50 @@ fn select_federated_metric_ranked_entries_for_expr<S: VaultStorage>(
             )?;
             Ok(ranked.into_iter().map(|r| (v_rank, r)).collect())
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(merge_federated_ranked_batches(batches))
+        .try_reduce(Vec::new, |mut acc, mut rhs| {
+            acc.append(&mut rhs);
+            Ok(acc)
+        })?;
+    Ok(sort_federated_ranked_entries(merged))
+}
+
+struct VaultBandIdsCsr {
+    offsets: Vec<usize>,
+    ids: Vec<u32>,
+}
+
+impl VaultBandIdsCsr {
+    fn from_band(num_vaults: usize, band: &[(usize, RankedSeqId)]) -> Self {
+        let mut counts = vec![0usize; num_vaults];
+        for &(v_rank, _) in band {
+            if let Some(c) = counts.get_mut(v_rank) {
+                *c += 1;
+            }
+        }
+        let mut offsets = Vec::with_capacity(num_vaults + 1);
+        let mut running = 0usize;
+        for &c in &counts {
+            offsets.push(running);
+            running += c;
+        }
+        offsets.push(running);
+        let mut write_pos = offsets[..num_vaults].to_vec();
+        let mut ids = vec![0u32; running];
+        for &(v_rank, ranked) in band {
+            if let Some(pos) = write_pos.get_mut(v_rank) {
+                ids[*pos] = ranked.raw_seq_id;
+                *pos += 1;
+            }
+        }
+        Self { offsets, ids }
+    }
+
+    #[inline]
+    fn slice(&self, vault_idx: usize) -> &[u32] {
+        let start = self.offsets[vault_idx];
+        let end = self.offsets[vault_idx + 1];
+        &self.ids[start..end]
+    }
 }
 
 fn materialize_federated_band_records<S: VaultStorage>(
@@ -690,16 +732,12 @@ fn materialize_federated_band_records<S: VaultStorage>(
     band: &[(usize, RankedSeqId)],
     page: FilterPageRequest,
 ) -> Vec<(usize, FilteredSeqRecordDto)> {
-    let mut per_vault_ids: Vec<Vec<u32>> = vec![Vec::new(); svc_refs.len()];
-    for &(v_rank, ranked) in band {
-        if let Some(list) = per_vault_ids.get_mut(v_rank) {
-            list.push(ranked.raw_seq_id);
-        }
-    }
+    let csr = VaultBandIdsCsr::from_band(svc_refs.len(), band);
     let mut per_vault_iters: Vec<std::vec::IntoIter<FilteredSeqRecordDto>> = svc_refs
         .par_iter()
-        .zip(per_vault_ids.par_iter())
-        .map(|((vname, svc), raw_ids)| {
+        .enumerate()
+        .map(|(v_idx, (vname, svc))| {
+            let raw_ids = csr.slice(v_idx);
             if raw_ids.is_empty() {
                 return Vec::new().into_iter();
             }
@@ -971,13 +1009,16 @@ fn materialize_ordinal_cluster_page<S: VaultStorage>(
     out
 }
 
-fn merge_federated_ranked_cluster_batches(
-    batches: Vec<Vec<(usize, FilteredClusterRecordDto)>>,
+fn merge_federated_ranked_cluster_evals<S: VaultStorage>(
+    per_vault_evals: Vec<PerVaultClusterEval<'_, S>>,
     page: FederatedClusterFilterPageRequest,
 ) -> Vec<FilteredClusterRecordDto> {
+    let total_rows: usize = per_vault_evals.iter().map(|e| e.top_k_batch.len()).sum();
+    let mut merged = Vec::with_capacity(total_rows);
+    for e in per_vault_evals {
+        merged.extend(e.top_k_batch);
+    }
     let clamped_limit = usize::from(page.limit.min(MAX_FILTER_PAGE_LIMIT));
-    let mut merged: Vec<(usize, FilteredClusterRecordDto)> =
-        batches.into_iter().flatten().collect();
     merged.sort_by(|(rank_a, a), (rank_b, b)| {
         let primary = match page.sort {
             FilterClusterSortOrder::ClusterIdAsc => a.cluster_id.cmp(&b.cluster_id),

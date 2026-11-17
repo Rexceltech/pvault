@@ -31,6 +31,7 @@ pub use export::{
     compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
     format_exported_a3m_bytes, format_exported_a3m_slab_bytes, select_coverage_aware_range_ids,
     select_strided_range_ids, select_strided_slice_ids, subsample_exported_a3m_rows,
+    subsample_exported_a3m_slab,
 };
 pub use lookup::{
     ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,

@@ -280,12 +280,11 @@ impl<S: VaultStorage> VaultService<S> {
             return (0, 0);
         };
         let meta = self.reader.metadata();
-        let operon_cnt = p
-            .rows
-            .iter()
-            .filter(|row| {
-                row.member_seq_ids.len() >= 2
-                    && row.member_seq_ids.windows(2).all(|w| {
+        let operon_cnt = (0..p.slab.len())
+            .filter(|&row_idx| {
+                let ids = p.slab.row_member_seq_ids(row_idx);
+                ids.len() >= 2
+                    && ids.windows(2).all(|w| {
                         let acc_a = meta.get_accession(w[0]).ok();
                         let acc_b = meta.get_accession(w[1]).ok();
                         let ra = crate::colabfold::resolve_operon_numeric_id(
@@ -302,7 +301,7 @@ impl<S: VaultStorage> VaultService<S> {
                     })
             })
             .count();
-        (p.rows.len(), operon_cnt)
+        (p.slab.len(), operon_cnt)
     }
 
     pub(super) fn collect_complex_cofactors(
@@ -445,14 +444,12 @@ impl<S: VaultStorage> VaultService<S> {
 
     pub(super) fn evaluate_stage5_pdb_novelty(
         parsed_chains: &[ParsedFastaChain],
-        per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
+        per_chain_hits: &crate::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     ) -> PdbNoveltyEvaluation {
-        let num_chains = parsed_chains.len().max(per_chain_hits.len());
+        let num_chains = parsed_chains.len().max(per_chain_hits.num_chains());
         if num_chains <= 1 {
-            return Self::evaluate_monomer_pdb_novelty(
-                per_chain_hits.first().map_or(&[], Vec::as_slice),
-            );
+            return Self::evaluate_monomer_pdb_novelty(per_chain_hits.hits_for_chain(0));
         }
         let (shared, paralog_competition_diagnostics) =
             collect_bipartite_shared_pdb_assemblies(parsed_chains, per_chain_hits, p3d_opt);
@@ -798,17 +795,17 @@ fn upsert_best_hit(slot: &mut Option<HitAlignmentSummary>, cand: HitAlignmentSum
 
 fn collect_bipartite_shared_pdb_assemblies(
     parsed_chains: &[ParsedFastaChain],
-    per_chain_hits: &[Vec<P3dStructuralSearchHitDto>],
+    per_chain_hits: &crate::service::colabfold::ChainStructuralHitCsr,
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
 ) -> (Vec<SharedPdbAssemblyDto>, Vec<ConstructDiagnosticItemDto>) {
-    let num_chains = parsed_chains.len().max(per_chain_hits.len());
+    let num_chains = parsed_chains.len().max(per_chain_hits.num_chains());
     let (classes, chain_to_class) = build_query_equivalence_classes(parsed_chains, num_chains);
     let mut by_stem: BTreeMap<String, BTreeMap<PolymerEntityKey, StemPolymerEntity>> =
         BTreeMap::new();
 
-    for (chain_idx, hits) in per_chain_hits.iter().enumerate() {
+    for chain_idx in 0..per_chain_hits.num_chains() {
         let u = chain_to_class.get(chain_idx).copied().unwrap_or(0);
-        for hit in hits {
+        for hit in per_chain_hits.hits_for_chain(chain_idx) {
             let (stem, pdb_chain) =
                 split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
             if stem.len() != 4 {

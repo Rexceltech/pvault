@@ -288,6 +288,18 @@ fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
     }
 }
 
+fn eval_single_hit_novelty(
+    hit: P3dStructuralSearchHitDto,
+) -> crate::service::audit::multimer_novelty::PdbNoveltyEvaluation {
+    let mut csr = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(1);
+    csr.push_chain_hits(vec![hit]);
+    VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+        &[],
+        &csr,
+        None,
+    )
+}
+
 #[test]
 fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
     // 1. PDB novelty coverage gate: 9C3C_A at 93% identity but 44% query coverage must NOT report AlreadySolved
@@ -320,12 +332,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
         lddt: Some(0.91),
         fold_similarity_class: "same_fold".to_owned(),
     };
-    let novelty_partial =
-        VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
-            &[],
-            &[vec![hit_partial.clone()]],
-            None,
-        );
+    let novelty_partial = eval_single_hit_novelty(hit_partial.clone());
     assert_eq!(
         novelty_partial.novelty_status,
         ConstructNoveltyStatus::HomologComplexKnown
@@ -335,12 +342,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
 
     let mut hit_full = hit_partial;
     hit_full.cov_query = 88;
-    let novelty_full =
-        VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
-            &[],
-            &[vec![hit_full]],
-            None,
-        );
+    let novelty_full = eval_single_hit_novelty(hit_full);
     assert_eq!(
         novelty_full.novelty_status,
         ConstructNoveltyStatus::AlreadySolved
@@ -2003,9 +2005,12 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         ">chain_A\nMDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n>chain_B\nMHHHHHHKRDEDKRDEDKRDEDKRDEDHHHHHH\n",
     );
     // Both distinct paralogs hit ONLY monomer chain 3ZF8_A -> must NOT masquerade as a co-complex!
+    let mut csr_mono = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
+    csr_mono.push_chain_hits(vec![mk_hit("3ZF8_A", 0)]);
+    csr_mono.push_chain_hits(vec![mk_hit("3ZF8_A", 0)]);
     let nov_mono = VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
         &parsed_ab.chains,
-        &[vec![mk_hit("3ZF8_A", 0)], vec![mk_hit("3ZF8_A", 0)]],
+        &csr_mono,
         None,
     );
     assert!(
@@ -2021,9 +2026,12 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         "Distinct paralogs competing for single 3ZF8_A copy must emit PARALOGOUS_SUBUNIT_COMPETITION"
     );
     // Distinct chains 3PDI_A + 3PDI_B -> genuine bipartite co-complex!
+    let mut csr_hetero = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
+    csr_hetero.push_chain_hits(vec![mk_hit("3PDI_A", 0)]);
+    csr_hetero.push_chain_hits(vec![mk_hit("3PDI_B", 1)]);
     let nov_hetero = VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
         &parsed_ab.chains,
-        &[vec![mk_hit("3PDI_A", 0)], vec![mk_hit("3PDI_B", 1)]],
+        &csr_hetero,
         None,
     );
     assert_eq!(nov_hetero.shared_pdb_assemblies.len(), 1);

@@ -633,11 +633,14 @@ impl MetadataIndex {
             )?;
             return Ok(RoaringBitmap::from_sorted_iter(ids).unwrap_or_default());
         }
-        let chunk_vecs: Vec<Vec<u32>> = surviving_pages
+        let flat_ids: Vec<u32> = surviving_pages
             .par_chunks(64)
             .map(|chunk| self.scan_header_page_slice(chunk, required_bloom, base_candidates, terms))
-            .collect::<anyhow::Result<Vec<Vec<u32>>>>()?;
-        Ok(RoaringBitmap::from_sorted_iter(chunk_vecs.into_iter().flatten()).unwrap_or_default())
+            .try_reduce(Vec::new, |mut acc, rhs| {
+                acc.extend_from_slice(&rhs);
+                Ok(acc)
+            })?;
+        Ok(RoaringBitmap::from_sorted_iter(flat_ids).unwrap_or_default())
     }
 
     fn collect_surviving_header_pages(
