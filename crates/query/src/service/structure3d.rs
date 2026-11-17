@@ -505,24 +505,41 @@ impl<S: VaultStorage> VaultService<S> {
         allow_ranged_on_unranged_query: bool,
     ) -> Option<SeqId> {
         let parsed = AccessionDomainQuery::parse(trimmed);
-        let query_has_range = parsed.domain_range_1based.is_some();
+        let req_range = parsed.domain_range_1based;
+        let stem_cap = if req_range.is_some() {
+            NonZeroU32::new(64).unwrap_or(NonZeroU32::MIN)
+        } else {
+            NonZeroU32::MIN
+        };
         let meta = self.reader.metadata();
         let umask = self.universe_mask();
 
         let mut cands: Vec<(SeqId, String)> = if let Some(sid) = meta.lookup_accession(trimmed) {
             vec![(sid, trimmed.to_owned())]
         } else {
-            meta.lookup_accession_stem_fast(trimmed, NonZeroU32::MIN)
+            meta.lookup_accession_stem_fast(trimmed, stem_cap)
         };
-        if let Some(m) = umask {
-            cands.retain(|(sid, _)| m.contains(sid.get()));
-        }
+        cands.retain(|(sid, acc)| {
+            umask.is_none_or(|m| m.contains(sid.get()))
+                && self.candidate_matches_domain_bounds(
+                    *sid,
+                    acc,
+                    req_range,
+                    allow_ranged_on_unranged_query,
+                )
+        });
 
         let bridged_stems = if cands.is_empty() {
             let bridged = self.collect_fast_bridged_protein_stems(trimmed);
             for alt in &bridged {
-                for (sid, acc) in meta.lookup_accession_stem_fast(alt, NonZeroU32::MIN) {
+                for (sid, acc) in meta.lookup_accession_stem_fast(alt, stem_cap) {
                     if umask.is_none_or(|m| m.contains(sid.get()))
+                        && self.candidate_matches_domain_bounds(
+                            sid,
+                            &acc,
+                            req_range,
+                            allow_ranged_on_unranged_query,
+                        )
                         && !cands.iter().any(|(existing, _)| *existing == sid)
                     {
                         cands.push((sid, acc));
@@ -535,20 +552,47 @@ impl<S: VaultStorage> VaultService<S> {
         };
 
         if cands.is_empty() {
-            self.collect_fast_pdom_csr_seq_candidates(trimmed, &bridged_stems, &mut cands);
-        }
-        if !query_has_range && !allow_ranged_on_unranged_query {
-            cands.retain(|(_, acc)| {
-                AccessionDomainQuery::parse(acc)
-                    .domain_range_1based
-                    .is_none()
-            });
+            self.collect_fast_pdom_csr_seq_candidates(
+                trimmed,
+                &bridged_stems,
+                allow_ranged_on_unranged_query,
+                &mut cands,
+            );
         }
         cands
             .iter()
             .find(|(sid, _)| self.has_3d_for_seq(*sid))
             .or_else(|| cands.first())
             .map(|(sid, _)| *sid)
+    }
+
+    fn candidate_matches_domain_bounds(
+        &self,
+        sid: SeqId,
+        acc: &str,
+        req_range: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
+        allow_fuzzy_or_ranged: bool,
+    ) -> bool {
+        let cand_bounds = self
+            .reader
+            .domain_sidecar()
+            .and_then(|d| d.domain_bounds_for_seq(sid))
+            .or_else(|| AccessionDomainQuery::parse(acc).domain_range_1based);
+        match req_range {
+            Some((q_s1, q_e1)) => {
+                let Some((c_s1, c_e1)) = cand_bounds else {
+                    return false;
+                };
+                if !allow_fuzzy_or_ranged {
+                    return (c_s1, c_e1) == (q_s1, q_e1);
+                }
+                spans_have_reciprocal_half_overlap(
+                    (c_s1.get(), c_e1.get()),
+                    (q_s1.get(), q_e1.get()),
+                )
+            }
+            None => allow_fuzzy_or_ranged || cand_bounds.is_none(),
+        }
     }
 
     fn collect_fast_bridged_protein_stems(&self, raw_probe: &str) -> Vec<String> {
@@ -603,12 +647,17 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         raw_probe: &str,
         bridged_stems: &[String],
+        allow_fuzzy_or_ranged: bool,
         out: &mut Vec<(SeqId, String)>,
     ) {
         let Some(dom) = self.reader.domain_sidecar() else {
             return;
         };
         if !dom.has_protein_csr() {
+            return;
+        }
+        let parsed = AccessionDomainQuery::parse(raw_probe);
+        if parsed.domain_range_1based.is_none() && !allow_fuzzy_or_ranged {
             return;
         }
         let stem = pvault_storage::pdom::extract_uniprot_protein_stem(raw_probe);
@@ -633,11 +682,9 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(pid) = dom.protein_id_for_seq(seed) else {
             return;
         };
-        let requested_span = AccessionDomainQuery::parse(raw_probe)
-            .domain_range_1based
-            .and_then(|(s, e)| {
-                pvault_core::types::CanonicalSpan1::from_raw_1based(s.get(), e.get())
-            });
+        let requested_span = parsed.domain_range_1based.and_then(|(s, e)| {
+            pvault_core::types::CanonicalSpan1::from_raw_1based(s.get(), e.get())
+        });
         let umask = self.universe_mask();
         let all_loci = dom.loci();
         for locus_idx in dom.protein_locus_range(pid) {
@@ -649,20 +696,28 @@ impl<S: VaultStorage> VaultService<S> {
             else {
                 continue;
             };
-            if let Some(req_sp) = requested_span
-                && locus_span.is_none_or(|ls| {
-                    let s = ls.start_1based().max(req_sp.start_1based());
-                    let e = ls.end_1based().min(req_sp.end_1based());
-                    e < s
-                        || (u32::from(e - s) + 1) * 2
-                            < u32::from(ls.len_u16().min(req_sp.len_u16()))
-                })
-            {
-                continue;
+            if let Some(req_sp) = requested_span {
+                let Some(ls) = locus_span else {
+                    continue;
+                };
+                let matches = if allow_fuzzy_or_ranged {
+                    spans_have_reciprocal_half_overlap(
+                        (ls.start_1based(), ls.end_1based()),
+                        (req_sp.start_1based(), req_sp.end_1based()),
+                    )
+                } else {
+                    (ls.start_1based(), ls.end_1based())
+                        == (req_sp.start_1based(), req_sp.end_1based())
+                };
+                if !matches {
+                    continue;
+                }
             }
             if let Ok(acc) = self.reader.metadata().get_accession(sid) {
                 out.push((sid, acc));
-                return;
+                if out.len() >= 8 {
+                    return;
+                }
             }
         }
     }
@@ -1439,6 +1494,12 @@ fn execute_explicit_chain_3di_query<S: VaultStorage>(
                     filter_ctx,
                 );
             }
+            if p3d.has_non_experimental_afdb_chain_for_ac(af.ac) {
+                anyhow::bail!(
+                    "AlphaFold selector '{trimmed}' did not match any modeled fragment or canonical span for '{}' in .p3d",
+                    af.ac
+                );
+            }
             for &svc in ordered_resolution_services {
                 if let Some(seq_id) = svc.lookup_first_masked_pvault_seq(af.ac, false) {
                     let full_res = svc.reader.decode_sequence(seq_id)?;
@@ -1457,25 +1518,66 @@ fn execute_explicit_chain_3di_query<S: VaultStorage>(
     }
 }
 
+#[inline]
+fn spans_have_reciprocal_half_overlap(cand_1b: (u16, u16), req_1b: (u16, u16)) -> bool {
+    let s = cand_1b.0.max(req_1b.0);
+    let e = cand_1b.1.min(req_1b.1);
+    if e < s {
+        return false;
+    }
+    let cand_len = cand_1b.1.saturating_sub(cand_1b.0).saturating_add(1);
+    let req_len = req_1b.1.saturating_sub(req_1b.0).saturating_add(1);
+    (u32::from(e - s) + 1) * 2 >= u32::from(cand_len.max(req_len))
+}
+
 fn slice_1d_residues_for_afdb_range<'a>(
     full_res: &'a [Residue],
     af: AfdbModelSelector<'_>,
     trimmed: &str,
 ) -> anyhow::Result<&'a [Residue]> {
+    const AFDB_FRAGMENT_WINDOW_AA: usize = 1400;
+    const AFDB_FRAGMENT_STRIDE_AA: usize = 200;
+
+    if full_res.is_empty() {
+        anyhow::bail!("Empty sequence for AlphaFold selector '{trimmed}'");
+    }
+    let (frag_start_0, frag_end_0) = if af.fragment_num == 1 {
+        (0usize, full_res.len().min(AFDB_FRAGMENT_WINDOW_AA))
+    } else {
+        let prev_end = AFDB_FRAGMENT_STRIDE_AA
+            .saturating_mul(usize::from(af.fragment_num - 2))
+            .saturating_add(AFDB_FRAGMENT_WINDOW_AA);
+        if full_res.len() <= AFDB_FRAGMENT_WINDOW_AA || prev_end >= full_res.len() {
+            anyhow::bail!(
+                "AlphaFold fragment F{} in '{trimmed}' does not exist for sequence length {}",
+                af.fragment_num,
+                full_res.len()
+            );
+        }
+        let start_0 = AFDB_FRAGMENT_STRIDE_AA.saturating_mul(usize::from(af.fragment_num - 1));
+        (
+            start_0,
+            full_res
+                .len()
+                .min(start_0.saturating_add(AFDB_FRAGMENT_WINDOW_AA)),
+        )
+    };
     let Some((s1, e1)) = af.domain_range_1based else {
-        return Ok(full_res);
+        return Ok(&full_res[frag_start_0..frag_end_0]);
     };
     let s0 = usize::from(s1.get() - 1);
     let e0 = usize::from(e1.get());
-    full_res.get(s0..e0).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Domain range {}-{} on '{}' exceeds sequence length {}",
+    if s0 < frag_start_0 || e0 > frag_end_0 {
+        anyhow::bail!(
+            "Domain range {}-{} on '{trimmed}' lies outside AlphaFold fragment F{} bounds ({}..={})",
             s1.get(),
             e1.get(),
-            trimmed,
-            full_res.len()
-        )
-    })
+            af.fragment_num,
+            frag_start_0 + 1,
+            frag_end_0
+        );
+    }
+    Ok(&full_res[s0..e0])
 }
 
 fn execute_accession_or_fallback_3di_query<S: VaultStorage>(
@@ -1570,8 +1672,68 @@ fn execute_accession_or_fallback_3di_query<S: VaultStorage>(
             );
         }
     }
+    if let Some(res) = try_tier3c_ranged_full_length_1d_slice(
+        p3d,
+        ordered_resolution_services,
+        trimmed,
+        params,
+        filter_ctx,
+    )? {
+        return Ok(res);
+    }
 
     execute_raw_sequence_or_fasta_3di_query(p3d, trimmed, params, filter_ctx)
+}
+
+fn try_tier3c_ranged_full_length_1d_slice<S: VaultStorage>(
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    ordered_resolution_services: &[&VaultService<S>],
+    trimmed: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
+) -> anyhow::Result<Option<Vec<P3dStructuralSearchHitDto>>> {
+    let parsed = AccessionDomainQuery::parse(trimmed);
+    let Some((s1, e1)) = parsed.domain_range_1based else {
+        return Ok(None);
+    };
+    if parsed.stem_without_range.is_empty() {
+        return Ok(None);
+    }
+    if p3d
+        .resolve_primary_chain_id_for_selector(parsed.stem_without_range)
+        .is_some()
+    {
+        anyhow::bail!(
+            "Domain range {}-{} on '{trimmed}' lies outside the modeled canonical span in .p3d",
+            s1.get(),
+            e1.get()
+        );
+    }
+    let s0 = usize::from(s1.get() - 1);
+    let e0 = usize::from(e1.get());
+    for &svc in ordered_resolution_services {
+        if svc.reader.entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein {
+            continue;
+        }
+        if let Some(seq_id) = svc.lookup_first_masked_pvault_seq(parsed.stem_without_range, false) {
+            let full_res = svc.reader.decode_sequence(seq_id)?;
+            let slice = full_res.get(s0..e0).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Domain range {}-{} on '{trimmed}' exceeds sequence length {}",
+                    s1.get(),
+                    e1.get(),
+                    full_res.len()
+                )
+            })?;
+            let hits = p3d.search_3di_homologs_with_params(
+                P3dStructuralQueryInput::BySequenceOnly { residues: slice },
+                params,
+                filter_ctx,
+            )?;
+            return Ok(Some(hits));
+        }
+    }
+    Ok(None)
 }
 
 fn execute_raw_sequence_or_fasta_3di_query(

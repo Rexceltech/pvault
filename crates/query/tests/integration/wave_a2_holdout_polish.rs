@@ -388,6 +388,65 @@ fn test_wave_a2_chimera_gate_multitile_afdb_selector_and_3di_ordinal_isolation()
 
     verify_3di_routing_and_ordinal_isolation(&fx);
     verify_multitile_tail_and_bare_tile_selectors(&fx);
+    verify_ranged_1d_and_afdb_fragment_fail_closed(&fx);
+}
+
+fn verify_ranged_1d_and_afdb_fragment_fail_closed(fx: &ChimeraFixturePaths) {
+    let params_3di =
+        Structural3DiSearchParams::from_min_3di_and_limit(0, NonZeroU32::new(10).unwrap());
+    let all_filter = MetadataFilterSpec::default();
+
+    let geom_slice = fx
+        .sprot_svc
+        .measure_3d_by_accession("P04637/15-45", Vec::new())
+        .unwrap();
+    assert_eq!(geom_slice.seq_len, 31);
+    assert_eq!(geom_slice.accession, "1TUP_A");
+
+    let pdb_slice = fx
+        .sprot_svc
+        .export_pdb_by_accession("P04637/15-45", 0)
+        .unwrap();
+    let ca_count = pdb_slice
+        .lines()
+        .filter(|l| l.starts_with("ATOM  ") && &l[12..16] == " CA ")
+        .count();
+    assert_eq!(ca_count, 31);
+
+    let hits_slice = fx
+        .sprot_svc
+        .search_3di_with_params("P04637/15-45", &params_3di, &all_filter)
+        .unwrap();
+    assert!(!hits_slice.is_empty());
+
+    assert!(
+        fx.sprot_svc
+            .measure_3d_by_accession("P04637/9000-9500", Vec::new())
+            .is_err()
+    );
+    assert!(
+        fx.sprot_svc
+            .export_pdb_by_accession("P04637/9000-9500", 0)
+            .is_err()
+    );
+    assert!(
+        fx.sprot_svc
+            .search_3di_with_params("P04637/9000-9500", &params_3di, &all_filter)
+            .is_err()
+    );
+
+    for bad_af in [
+        "AF-P04637-F2-model_v4",
+        "P04637-F2",
+        "AF-Q15746-F1-model_v6/1500-1560",
+    ] {
+        assert!(
+            fx.sprot_svc
+                .search_3di_with_params(bad_af, &params_3di, &all_filter)
+                .is_err(),
+            "{bad_af} must fail closed rather than silently falling back to full-length 1D"
+        );
+    }
 }
 
 fn verify_multitile_tail_and_bare_tile_selectors(fx: &ChimeraFixturePaths) {
@@ -761,6 +820,11 @@ fn test_wave_a2_cross_vault_pdom_multitile_projection_and_3producer_holo_metal_p
         let rep = svc
             .audit_construct(&build_audit_query(&src_fasta, "sprot"))
             .unwrap();
+        let doms = &rep.chains[0].domains;
+        assert_eq!(doms.len(), 2);
+        assert_eq!((doms[0].start_1based, doms[0].end_1based), (10, 49));
+        assert_eq!((doms[1].start_1based, doms[1].end_1based), (65, 110));
+        assert!(!doms[0].label.starts_with("Domain "));
         let lnks = &rep.chains[0].inter_domain_linkers;
         assert_eq!(lnks.len(), 1);
         assert_eq!(lnks[0].start_1based, 50);
@@ -777,6 +841,45 @@ fn test_wave_a2_cross_vault_pdom_multitile_projection_and_3producer_holo_metal_p
     assert_eq!(mylk_lnks[0].end_1based, 85);
 
     assert_3producer_holo_zn_parity(&sprot_from_a, &zn_seq);
+    assert_multidomain_ranged_selection(&sprot_from_a, &base_pfam);
+}
+
+fn assert_multidomain_ranged_selection(
+    sprot_svc: &VaultService<LocalMmapStorage>,
+    pfam_svc: &VaultService<LocalMmapStorage>,
+) {
+    // 1. Multi-domain `DomainSlice` (`MYLK_HUMAN/100-159`, `1460-1519`, `1535-1604`):
+    //    `Q15746/1535-1604` bridges `Q15746 -> MYLK_HUMAN` with `stem_cap = 64` and selects the 3rd brick (70 aa), NOT 60-aa brick #1!
+    let geom_pkinase = pfam_svc
+        .measure_3d_by_accession("Q15746/1535-1604", Vec::new())
+        .unwrap();
+    assert_eq!(geom_pkinase.seq_len, 70);
+
+    let params_3di =
+        Structural3DiSearchParams::from_min_3di_and_limit(0, NonZeroU32::new(10).unwrap());
+    let all_filter = MetadataFilterSpec::default();
+    let hits_pkinase = pfam_svc
+        .search_3di_with_params("Q15746/1535-1604", &params_3di, &all_filter)
+        .unwrap();
+    assert!(!hits_pkinase.is_empty());
+
+    // 2. Fuzzy boundary-shifted `SRC_HUMAN/66-110` skips `SRC_HUMAN/10-49` and matches `SRC_HUMAN/65-110` via Tier 3c reciprocal overlap
+    let hits_fuzzy_sh2 = pfam_svc
+        .search_3di_with_params("SRC_HUMAN/66-110", &params_3di, &all_filter)
+        .unwrap();
+    assert!(!hits_fuzzy_sh2.is_empty());
+
+    // 3. `P12931` has NO `.p3d` chain -> Tier 3c slices `P12931/65-110` (`BySequenceOnly`) from 120-aa `FullLengthProtein` `sprot`,
+    //    while `P12931/65-200` (`> 120 aa`) fails closed!
+    let hits_p12931_sh2 = sprot_svc
+        .search_3di_with_params("P12931/65-110", &params_3di, &all_filter)
+        .unwrap();
+    assert!(!hits_p12931_sh2.is_empty());
+    assert!(
+        sprot_svc
+            .search_3di_with_params("P12931/65-200", &params_3di, &all_filter)
+            .is_err()
+    );
 }
 
 fn assert_3producer_holo_zn_parity(sprot_svc: &VaultService<LocalMmapStorage>, zn_seq: &[Residue]) {

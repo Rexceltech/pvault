@@ -781,6 +781,22 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         found
     }
 
+    /// Returns `true` iff `.p3d` contains at least one non-experimental (`!source.is_experimental()`)
+    /// `AlphaFold` or canonical reference chain for `ac` (`<AC>`, `<AC>-F<N>`, or `AF-<AC>-F<N>`,
+    /// zero `.p3d.pack` I/O; `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
+    #[must_use]
+    pub fn has_non_experimental_afdb_chain_for_ac(&self, ac: &str) -> bool {
+        let trimmed = ac.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let view = self.index_view();
+        let base_ac = extract_canonical_tile_base_ac(trimmed);
+        let mut tiles = Vec::new();
+        self.collect_non_exp_tiles_for_base_ac(&view, base_ac, &mut tiles);
+        !tiles.is_empty()
+    }
+
     fn collect_afdb_model_candidates(&self, af: AfdbModelSelector<'_>) -> Vec<P3dChainId> {
         let view = self.index_view();
         let soa = view.soa_3d();
