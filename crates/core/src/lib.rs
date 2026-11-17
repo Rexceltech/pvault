@@ -8,6 +8,7 @@ pub mod delta;
 pub mod epistasis;
 pub mod packed;
 pub mod prosite;
+pub mod roaring_view;
 pub mod search;
 pub mod sha256;
 pub mod simd;

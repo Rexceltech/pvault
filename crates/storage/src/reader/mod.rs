@@ -276,6 +276,28 @@ impl<S: VaultStorage> VaultReader<S> {
         ))
     }
 
+    /// Filters `candidates` against `tiers` using zero-copy [`pvault_core::roaring_view::RoaringView`]
+    /// without deserializing or warming `dom_tier_bitmaps`.
+    #[inline]
+    #[must_use]
+    pub fn filter_pfam_tiers_by_view(
+        &self,
+        tiers: &[PfamTier],
+        candidates: &RoaringBitmap,
+        negate: bool,
+    ) -> Option<RoaringBitmap> {
+        let dom = self.domain_sidecar()?;
+        let views: Vec<_> = tiers
+            .iter()
+            .filter_map(|&t| dom.tier_bitmap_view(t))
+            .collect();
+        Some(if negate {
+            crate::metadata::index::filter_bitmap_excluding_all_views(candidates, &views)
+        } else {
+            crate::metadata::index::filter_bitmap_by_any_view(candidates, &views)
+        })
+    }
+
     #[inline]
     pub const fn storage(&self) -> &S {
         &self.storage

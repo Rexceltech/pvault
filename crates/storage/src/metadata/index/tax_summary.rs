@@ -6,6 +6,7 @@
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::Arc;
 
+use pvault_core::roaring_view::RoaringView;
 use pvault_core::types::TaxId;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -16,6 +17,61 @@ const MAX_TLS_TAX_COUNTS_CAP: usize = 1_048_576;
 const MAX_SUPERKINGDOM_SLOTS: usize = 8;
 const SMALL_BITMAP_SORT_THRESHOLD: u64 = 16_384;
 const PARALLEL_SIDECAR_THRESHOLD: u64 = 65_536;
+
+struct SerializedMembers {
+    bytes: Vec<u8>,
+}
+
+impl SerializedMembers {
+    #[inline]
+    fn from_bitmap(members: &RoaringBitmap, members_len: u64) -> Option<Self> {
+        if members_len <= 64 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(members.serialized_size());
+        members.serialize_into(&mut bytes).ok()?;
+        Some(Self { bytes })
+    }
+
+    #[inline]
+    fn as_view(&self) -> Option<RoaringView<'_>> {
+        RoaringView::parse(&self.bytes)
+    }
+}
+
+#[derive(Copy, Clone)]
+struct MembersProbe<'a> {
+    members: &'a RoaringBitmap,
+    view: Option<RoaringView<'a>>,
+    key_range: Option<RoaringKeyRange>,
+}
+
+impl<'a> MembersProbe<'a> {
+    #[inline]
+    fn new(
+        members: &'a RoaringBitmap,
+        serialized: Option<&'a SerializedMembers>,
+        key_range: Option<RoaringKeyRange>,
+    ) -> Self {
+        Self {
+            members,
+            view: serialized.and_then(SerializedMembers::as_view),
+            key_range,
+        }
+    }
+
+    #[inline]
+    fn intersect_len_view(&self, tax_view: &RoaringView<'_>) -> u64 {
+        if let Some(ref view) = self.view {
+            tax_view.intersection_len(view)
+        } else {
+            self.members
+                .iter()
+                .filter(|&id| tax_view.contains(id))
+                .count() as u64
+        }
+    }
+}
 
 #[inline]
 const fn min_branch_and_bound_members_for_span(
@@ -578,22 +634,24 @@ impl MetadataIndex {
         &self,
         desc_pos: usize,
         rank_idx: usize,
-        members: &RoaringBitmap,
-        key_range: Option<RoaringKeyRange>,
+        probe: MembersProbe<'_>,
     ) -> u32 {
-        if key_range.is_some_and(|kr| !self.tax_bitmap_has_key_range_by_rank(rank_idx, kr)) {
+        if probe
+            .key_range
+            .is_some_and(|kr| !self.tax_bitmap_has_key_range_by_rank(rank_idx, kr))
+        {
             return 0;
         }
         if desc_pos < Self::CACHED_TOP_TAX_BITMAPS {
             let Some(bm) = self.top_tax_bitmap_at_desc_pos(desc_pos, rank_idx) else {
                 return 0;
             };
-            u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX)
+            u32::try_from(bm.intersection_len(probe.members)).unwrap_or(u32::MAX)
         } else {
-            let Some(bm) = self.bitmap_for_tax_rank(rank_idx) else {
+            let Some(tax_view) = self.tax_bitmap_view_by_rank(rank_idx) else {
                 return 0;
             };
-            u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX)
+            u32::try_from(probe.intersect_len_view(&tax_view)).unwrap_or(u32::MAX)
         }
     }
 
@@ -612,13 +670,13 @@ impl MetadataIndex {
             return Some(Vec::new());
         }
         let key_range = RoaringKeyRange::from_bitmap(members);
+        let serialized = SerializedMembers::from_bitmap(members, members_len);
+        let probe = MembersProbe::new(members, serialized.as_ref(), key_range);
 
         if members_len >= PARALLEL_SIDECAR_THRESHOLD && desc_ranks.len() > limit {
             return self.try_top_k_tax_counts_parallel_batch(
                 desc_ranks,
-                members,
-                members_len,
-                key_range,
+                probe,
                 limit,
                 allow_fallback,
             );
@@ -640,7 +698,7 @@ impl MetadataIndex {
                 }
             }
 
-            let cnt = self.probe_tax_desc_entry(desc_pos, rank_idx, members, key_range);
+            let cnt = self.probe_tax_desc_entry(desc_pos, rank_idx, probe);
             if let Some(candidate) = TaxRankCount::try_new(rank_u32, cnt)
                 && (top_k.len() < limit
                     || candidate.cmp_desc_count_then_rank(top_k[limit - 1]).is_lt())
@@ -656,9 +714,7 @@ impl MetadataIndex {
     fn try_top_k_tax_counts_parallel_batch(
         &self,
         desc_ranks: &[(u32, u32)],
-        members: &RoaringBitmap,
-        _members_len: u64,
-        key_range: Option<RoaringKeyRange>,
+        probe: MembersProbe<'_>,
         limit: usize,
         allow_fallback: bool,
     ) -> Option<Vec<TaxRankCount>> {
@@ -679,8 +735,7 @@ impl MetadataIndex {
                 .into_par_iter()
                 .filter_map(|desc_pos| {
                     let (_, rank_u32) = desc_ranks[desc_pos];
-                    let cnt =
-                        self.probe_tax_desc_entry(desc_pos, rank_u32 as usize, members, key_range);
+                    let cnt = self.probe_tax_desc_entry(desc_pos, rank_u32 as usize, probe);
                     TaxRankCount::try_new(rank_u32, cnt)
                 })
                 .collect();
@@ -742,8 +797,7 @@ impl MetadataIndex {
                     {
                         return None;
                     }
-                    let cnt =
-                        self.probe_tax_desc_entry(desc_pos, rank_u32 as usize, members, key_range);
+                    let cnt = self.probe_tax_desc_entry(desc_pos, rank_u32 as usize, probe);
                     if cnt > kth_count || (cnt == kth_count && rank_u32 < kth.rank_idx) {
                         TaxRankCount::try_new(rank_u32, cnt)
                     } else {
@@ -868,15 +922,17 @@ impl MetadataIndex {
         tax_dir_count: usize,
     ) -> Vec<TaxRankCount> {
         let key_range = RoaringKeyRange::from_bitmap(members);
+        let serialized = SerializedMembers::from_bitmap(members, members.len());
+        let probe = MembersProbe::new(members, serialized.as_ref(), key_range);
         let mut acc = Vec::with_capacity(tax_dir_count);
         for rank_idx in 0..tax_dir_count {
             if key_range.is_some_and(|kr| !self.tax_bitmap_has_key_range_by_rank(rank_idx, kr)) {
                 continue;
             }
-            if let Some(bm) = self.bitmap_for_tax_rank(rank_idx)
+            if let Some(tax_view) = self.tax_bitmap_view_by_rank(rank_idx)
                 && let Ok(rank_u32) = u32::try_from(rank_idx)
             {
-                let cnt = u32::try_from(bm.intersection_len(members)).unwrap_or(u32::MAX);
+                let cnt = u32::try_from(probe.intersect_len_view(&tax_view)).unwrap_or(u32::MAX);
                 if let Some(rc) = TaxRankCount::try_new(rank_u32, cnt) {
                     acc.push(rc);
                 }

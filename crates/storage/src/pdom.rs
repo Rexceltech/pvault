@@ -305,14 +305,30 @@ impl<'a> DomainSidecarView<'a> {
     /// Deserializes the precomputed `RoaringBitmap` of all `SeqId`s matching `tier` (`INV-P2-PFAM-TIERS`, `INV-METADATA-UNCHECKED-ROARING`, `INV-ROARING-INMEM-NONRUN-1`).
     #[must_use]
     pub fn tier_bitmap(&self, tier: PfamTier) -> roaring::RoaringBitmap {
-        let bytes = match tier {
-            PfamTier::Seed => self.seed_bitmap_bytes,
-            PfamTier::Rp15 => self.rp15_bitmap_bytes,
-            PfamTier::Rp35 => self.rp35_bitmap_bytes,
-        };
+        let bytes = self.tier_bitmap_bytes(tier);
         let mut bm = roaring::RoaringBitmap::deserialize_unchecked_from(bytes).unwrap_or_default();
         bm.remove_run_compression();
         bm
+    }
+
+    /// Borrows a zero-copy [`pvault_core::roaring_view::RoaringView`] over the precomputed `tier`
+    /// bitmap without allocating or deserializing onto the heap.
+    #[inline]
+    #[must_use]
+    pub fn tier_bitmap_view(
+        &self,
+        tier: PfamTier,
+    ) -> Option<pvault_core::roaring_view::RoaringView<'_>> {
+        pvault_core::roaring_view::RoaringView::parse(self.tier_bitmap_bytes(tier))
+    }
+
+    #[inline]
+    const fn tier_bitmap_bytes(&self, tier: PfamTier) -> &[u8] {
+        match tier {
+            PfamTier::Seed => self.seed_bitmap_bytes,
+            PfamTier::Rp15 => self.rp15_bitmap_bytes,
+            PfamTier::Rp35 => self.rp35_bitmap_bytes,
+        }
     }
 
     /// Returns the non-bitmap random-access byte spans (`domain_bounds..seed_bitmap_offset` and, when

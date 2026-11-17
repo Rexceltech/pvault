@@ -2,6 +2,10 @@
 
 use core::num::NonZeroU32;
 use pvault_core::types::{ClusterId, FamilyId, PfamTier, ProteinExistence, SeqId, TaxId};
+use pvault_storage::metadata::index::{
+    ROARING_VIEW_PROBE_MAX_CANDIDATES, filter_bitmap_by_any_view, filter_bitmap_by_view,
+    filter_bitmap_excluding_all_views, filter_bitmap_excluding_view,
+};
 use pvault_storage::metadata::{
     DescriptionScanTerm, FamilyMappingMode, MonotonicRunBitmap, RoaringKeyRange,
 };
@@ -229,6 +233,16 @@ impl<S: VaultStorage> VaultService<S> {
         polarity: PredicatePolarity,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
+        if let Some(c) = candidates
+            && c.len() <= ROARING_VIEW_PROBE_MAX_CANDIDATES
+            && let Some(filtered) = self.reader().filter_pfam_tiers_by_view(
+                tiers,
+                c,
+                matches!(polarity, PredicatePolarity::Negated),
+            )
+        {
+            return filtered;
+        }
         let mut pos_bm = RoaringBitmap::new();
         for &t in tiers {
             if let Some(bm) = self.reader().pfam_tier_bitmap(t) {
@@ -672,7 +686,18 @@ impl<S: VaultStorage> VaultService<S> {
         want_reviewed: bool,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
-        let rev_bm = self.reader().metadata().bitmap_for_reviewed();
+        let meta = self.reader().metadata();
+        if let Some(c) = candidates
+            && c.len() <= ROARING_VIEW_PROBE_MAX_CANDIDATES
+        {
+            return match (meta.reviewed_bitmap_view(), want_reviewed) {
+                (Some(view), true) => filter_bitmap_by_view(c, &view),
+                (Some(view), false) => filter_bitmap_excluding_view(c, &view),
+                (None, true) => RoaringBitmap::new(),
+                (None, false) => c.clone(),
+            };
+        }
+        let rev_bm = meta.bitmap_for_reviewed();
         match (candidates, want_reviewed) {
             (Some(c), true) => c & rev_bm,
             (None, true) => rev_bm.clone(),
@@ -703,6 +728,16 @@ impl<S: VaultStorage> VaultService<S> {
             },
             other => other.clone(),
         };
+        if let Some(c) = candidates
+            && c.len() <= ROARING_VIEW_PROBE_MAX_CANDIDATES
+        {
+            let views: Vec<_> = ProteinExistence::ALL
+                .into_iter()
+                .filter(|pe| positive_np.matches_ord(pe.as_u8()))
+                .filter_map(|pe| meta.pe_bitmap_view(pe))
+                .collect();
+            return filter_bitmap_by_any_view(c, &views);
+        }
         let pos_bm = ProteinExistence::ALL
             .into_iter()
             .filter(|pe| positive_np.matches_ord(pe.as_u8()))
@@ -784,6 +819,18 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         let meta = self.reader().metadata();
+        if let Some(c) = candidates
+            && c.len() <= ROARING_VIEW_PROBE_MAX_CANDIDATES
+        {
+            let views: Vec<_> = locations
+                .iter()
+                .filter_map(|&loc| meta.location_bitmap_view(loc))
+                .collect();
+            return match polarity {
+                PredicatePolarity::Positive => filter_bitmap_by_any_view(c, &views),
+                PredicatePolarity::Negated => filter_bitmap_excluding_all_views(c, &views),
+            };
+        }
         let mut pos_bm = RoaringBitmap::new();
         for &loc in locations {
             pos_bm |= meta.bitmap_for_location(loc);
@@ -894,12 +941,64 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     #[inline]
+    fn eval_tax_id_candidates_with_view(
+        meta: &pvault_storage::metadata::index::MetadataIndex,
+        np: &NumericPredicate<TaxId>,
+        candidates: &RoaringBitmap,
+    ) -> Option<RoaringBitmap> {
+        match np {
+            NumericPredicate::Compare {
+                op: CompOp::Eq,
+                val,
+            } => Some(
+                meta.tax_bitmap_view(*val)
+                    .map_or_else(RoaringBitmap::new, |v| {
+                        filter_bitmap_by_view(candidates, &v)
+                    }),
+            ),
+            NumericPredicate::Compare {
+                op: CompOp::Ne,
+                val,
+            } => Some(meta.tax_bitmap_view(*val).map_or_else(
+                || candidates.clone(),
+                |v| filter_bitmap_excluding_view(candidates, &v),
+            )),
+            NumericPredicate::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            } => {
+                let views: Vec<_> = values
+                    .iter()
+                    .filter_map(|&tid| meta.tax_bitmap_view(tid))
+                    .collect();
+                Some(filter_bitmap_by_any_view(candidates, &views))
+            }
+            NumericPredicate::InSet {
+                values,
+                polarity: PredicatePolarity::Negated,
+            } => {
+                let views: Vec<_> = values
+                    .iter()
+                    .filter_map(|&tid| meta.tax_bitmap_view(tid))
+                    .collect();
+                Some(filter_bitmap_excluding_all_views(candidates, &views))
+            }
+            _ => None,
+        }
+    }
+
     fn eval_tax_id_predicate(
         &self,
         np: &NumericPredicate<TaxId>,
         candidates: Option<&RoaringBitmap>,
     ) -> RoaringBitmap {
         let meta = self.reader().metadata();
+        if let Some(c) = candidates
+            && c.len() <= ROARING_VIEW_PROBE_MAX_CANDIDATES
+            && let Some(filtered) = Self::eval_tax_id_candidates_with_view(meta, np, c)
+        {
+            return filtered;
+        }
         let tax_bm = match np {
             NumericPredicate::Compare {
                 op: CompOp::Eq,
@@ -1038,6 +1137,13 @@ impl<S: VaultStorage> VaultService<S> {
                     let mut bm = RoaringBitmap::new();
                     pvault_storage::metadata::insert_range_non_run(&mut bm, r.start, r.end);
                     return bm;
+                }
+                if let Some(c) = candidates
+                    && c.len() <= ROARING_VIEW_PROBE_MAX_CANDIDATES
+                {
+                    return FamilyId::new(*val)
+                        .and_then(|fid| meta.family_bitmap_view(fid))
+                        .map_or_else(RoaringBitmap::new, |v| filter_bitmap_by_view(c, &v));
                 }
                 let Some(bm) =
                     FamilyId::new(*val).and_then(|fid| reader.bitmap_for_family_arc(fid))

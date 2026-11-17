@@ -706,6 +706,79 @@ impl Clone for MetadataIndex {
     }
 }
 
+/// Maximum candidate bitmap cardinality for zero-deserialization `RoaringView::contains` probing.
+pub const ROARING_VIEW_PROBE_MAX_CANDIDATES: u64 = 4_096;
+
+/// Filters sorted `candidates` against a zero-copy `RoaringView` without heap-deserializing it.
+#[inline]
+#[must_use]
+pub fn filter_bitmap_by_view(
+    candidates: &RoaringBitmap,
+    view: &pvault_core::roaring_view::RoaringView<'_>,
+) -> RoaringBitmap {
+    if candidates.is_empty() || view.is_empty() {
+        return RoaringBitmap::new();
+    }
+    RoaringBitmap::from_sorted_iter(candidates.iter().filter(|&id| view.contains(id)))
+        .unwrap_or_default()
+}
+
+/// Filters sorted `candidates`, retaining only IDs absent from `view` without deserializing it.
+#[inline]
+#[must_use]
+pub fn filter_bitmap_excluding_view(
+    candidates: &RoaringBitmap,
+    view: &pvault_core::roaring_view::RoaringView<'_>,
+) -> RoaringBitmap {
+    if candidates.is_empty() {
+        return RoaringBitmap::new();
+    }
+    if view.is_empty() {
+        return candidates.clone();
+    }
+    RoaringBitmap::from_sorted_iter(candidates.iter().filter(|&id| !view.contains(id)))
+        .unwrap_or_default()
+}
+
+/// Filters sorted `candidates`, retaining IDs present in any of `views` without deserializing them.
+#[inline]
+#[must_use]
+pub fn filter_bitmap_by_any_view(
+    candidates: &RoaringBitmap,
+    views: &[pvault_core::roaring_view::RoaringView<'_>],
+) -> RoaringBitmap {
+    if candidates.is_empty() || views.is_empty() {
+        return RoaringBitmap::new();
+    }
+    RoaringBitmap::from_sorted_iter(
+        candidates
+            .iter()
+            .filter(|&id| views.iter().any(|v| v.contains(id))),
+    )
+    .unwrap_or_default()
+}
+
+/// Filters sorted `candidates`, retaining IDs absent from all `views` without deserializing them.
+#[inline]
+#[must_use]
+pub fn filter_bitmap_excluding_all_views(
+    candidates: &RoaringBitmap,
+    views: &[pvault_core::roaring_view::RoaringView<'_>],
+) -> RoaringBitmap {
+    if candidates.is_empty() {
+        return RoaringBitmap::new();
+    }
+    if views.is_empty() {
+        return candidates.clone();
+    }
+    RoaringBitmap::from_sorted_iter(
+        candidates
+            .iter()
+            .filter(|&id| !views.iter().any(|v| v.contains(id))),
+    )
+    .unwrap_or_default()
+}
+
 impl MetadataIndex {
     pub const SEQS_PER_HEADER_PAGE: usize = 128;
     pub(in crate::metadata) const CACHED_TOP_TAX_BITMAPS: usize = 4_096;
@@ -2351,6 +2424,19 @@ impl MetadataIndex {
         self.deserialize_entry_bitmap(entry)
     }
 
+    /// Borrows a zero-copy [`pvault_core::roaring_view::RoaringView`] for sorted `tax_dir` rank
+    /// `rank_idx` directly from the `mmap`'d bitmap arena with **zero heap allocation**.
+    #[inline]
+    #[must_use]
+    pub fn tax_bitmap_view_by_rank(
+        &self,
+        rank_idx: usize,
+    ) -> Option<pvault_core::roaring_view::RoaringView<'_>> {
+        let entry = self.tax_dir_entry(rank_idx)?;
+        let slice = self.bitmap_slice_for_entry(entry)?;
+        pvault_core::roaring_view::RoaringView::parse(slice)
+    }
+
     /// Computes the exact sequence count (`u64`) for sorted `tax_dir` rank `rank_idx` directly from the
     /// serialized Roaring container header in $O(\text{containers})$ time with **zero heap allocation**
     /// (`INV-ROARING-HEADER-CARDINALITY`).
@@ -2645,6 +2731,88 @@ impl MetadataIndex {
                 .and_then(Self::deserialize_non_run_bitmap)
                 .unwrap_or_default()
         })
+    }
+
+    /// Borrows a zero-copy [`pvault_core::roaring_view::RoaringView`] for `tax_id`.
+    #[inline]
+    #[must_use]
+    pub fn tax_bitmap_view(
+        &self,
+        tax_id: TaxId,
+    ) -> Option<pvault_core::roaring_view::RoaringView<'_>> {
+        let (entry, _) = self.find_tax_dir_entry(tax_id)?;
+        let slice = self.bitmap_slice_for_entry(entry)?;
+        pvault_core::roaring_view::RoaringView::parse(slice)
+    }
+
+    /// Borrows a zero-copy [`pvault_core::roaring_view::RoaringView`] for `family_id`.
+    #[inline]
+    #[must_use]
+    pub fn family_bitmap_view(
+        &self,
+        family_id: FamilyId,
+    ) -> Option<pvault_core::roaring_view::RoaringView<'_>> {
+        let (entry, _) =
+            self.binary_search_bitmap_dir_with_rank(&self.data.family.family_dir, family_id.get())?;
+        let slice = self.bitmap_slice_for_entry(entry)?;
+        pvault_core::roaring_view::RoaringView::parse(slice)
+    }
+
+    /// Borrows a zero-copy [`pvault_core::roaring_view::RoaringView`] for `reviewed = true`.
+    #[inline]
+    #[must_use]
+    pub fn reviewed_bitmap_view(&self) -> Option<pvault_core::roaring_view::RoaringView<'_>> {
+        let slice = self
+            .data
+            .raw_bytes
+            .get(self.data.attr_spans.reviewed.clone())
+            .filter(|s| !s.is_empty())?;
+        pvault_core::roaring_view::RoaringView::parse(slice)
+    }
+
+    /// Borrows a zero-copy [`pvault_core::roaring_view::RoaringView`] for `pe`.
+    #[inline]
+    #[must_use]
+    pub fn pe_bitmap_view(
+        &self,
+        pe: ProteinExistence,
+    ) -> Option<pvault_core::roaring_view::RoaringView<'_>> {
+        let slice = self
+            .data
+            .raw_bytes
+            .get(self.data.attr_spans.pe[pe.as_usize()].clone())
+            .filter(|s| !s.is_empty())?;
+        pvault_core::roaring_view::RoaringView::parse(slice)
+    }
+
+    /// Borrows a zero-copy [`pvault_core::roaring_view::RoaringView`] for `loc`.
+    #[inline]
+    #[must_use]
+    pub fn location_bitmap_view(
+        &self,
+        loc: SubcellularLocation,
+    ) -> Option<pvault_core::roaring_view::RoaringView<'_>> {
+        let slice = self
+            .data
+            .raw_bytes
+            .get(self.data.attr_spans.location[loc.as_usize()].clone())
+            .filter(|s| !s.is_empty())?;
+        pvault_core::roaring_view::RoaringView::parse(slice)
+    }
+
+    /// Borrows a zero-copy [`pvault_core::roaring_view::RoaringView`] for `bucket`.
+    #[inline]
+    #[must_use]
+    pub fn length_bucket_bitmap_view(
+        &self,
+        bucket: LengthBucket,
+    ) -> Option<pvault_core::roaring_view::RoaringView<'_>> {
+        let slice = self
+            .data
+            .raw_bytes
+            .get(self.data.attr_spans.length[bucket.as_usize()].clone())
+            .filter(|s| !s.is_empty())?;
+        pvault_core::roaring_view::RoaringView::parse(slice)
     }
 
     #[inline]
@@ -3222,6 +3390,83 @@ mod tests {
         }
         assert_eq!(roaring_serialized_cardinality_header_only(&[]), None);
         assert_eq!(roaring_serialized_cardinality_header_only(&[0, 1, 2]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_roaring_view_parity_all_containers_and_runs() -> anyhow::Result<()> {
+        use pvault_core::roaring_view::RoaringView;
+
+        let mut cases: Vec<RoaringBitmap> = Vec::new();
+        cases.push(RoaringBitmap::new());
+
+        // Single array container (< 4 containers)
+        let mut small_arr = RoaringBitmap::new();
+        small_arr.extend([3, 17, 1024, 65_535]);
+        cases.push(small_arr);
+
+        // Dense bitset container (> 4096 elems)
+        let mut bitset = RoaringBitmap::new();
+        for i in 0..5000u32 {
+            bitset.insert(i * 2);
+        }
+        cases.push(bitset);
+
+        // Run-compressed < 4 containers (NO_OFFSET_THRESHOLD path)
+        let mut run_small = RoaringBitmap::new();
+        run_small.insert_range(100..60_000);
+        run_small.insert_range(70_000..70_500);
+        run_small.optimize();
+        cases.push(run_small);
+
+        // Mixed Array + Bitset + Run across >= 4 containers
+        let mut mixed = RoaringBitmap::new();
+        mixed.insert_range(10..50_000);
+        for i in 0..4500u32 {
+            mixed.insert(65_536 + i * 3);
+        }
+        for c in 2..12u32 {
+            mixed.insert(c * 65_536 + c * 17);
+        }
+        mixed.optimize();
+        cases.push(mixed);
+
+        // Non-run version of mixed
+        let mut mixed_nonrun = cases.last().expect("mixed").clone();
+        mixed_nonrun.remove_run_compression();
+        cases.push(mixed_nonrun);
+
+        let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(cases.len());
+        for bm in &cases {
+            let mut buf = Vec::new();
+            bm.serialize_into(&mut buf)?;
+            bufs.push(buf);
+        }
+
+        for (i, (bm_a, buf_a)) in cases.iter().zip(bufs.iter()).enumerate() {
+            let view_a = RoaringView::parse(buf_a).expect("parse view_a");
+            assert_eq!(view_a.len(), bm_a.len(), "len mismatch on case {i}");
+            assert_eq!(view_a.is_empty(), bm_a.is_empty());
+
+            for probe in [
+                0u32, 3, 17, 100, 1024, 59_999, 65_535, 65_536, 70_250, 500_000,
+            ] {
+                assert_eq!(
+                    view_a.contains(probe),
+                    bm_a.contains(probe),
+                    "contains({probe}) mismatch on case {i}"
+                );
+            }
+
+            for (j, (bm_b, buf_b)) in cases.iter().zip(bufs.iter()).enumerate() {
+                let view_b = RoaringView::parse(buf_b).expect("parse view_b");
+                assert_eq!(
+                    view_a.intersection_len(&view_b),
+                    bm_a.intersection_len(bm_b),
+                    "intersection_len mismatch for ({i}, {j})"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -1160,6 +1160,93 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
             });
         }
 
+        {
+            use pvault_core::roaring_view::RoaringView;
+            use roaring::RoaringBitmap;
+
+            let mut dense_a = RoaringBitmap::new();
+            let mut dense_b = RoaringBitmap::new();
+            for chunk in 0..20u32 {
+                let base = chunk * 65_536;
+                for i in 0..10_000u32 {
+                    dense_a.insert(base + i * 2);
+                    dense_b.insert(base + i * 3);
+                }
+            }
+            let mut dense_a_bytes = Vec::new();
+            let mut dense_b_bytes = Vec::new();
+            dense_a
+                .serialize_into(&mut dense_a_bytes)
+                .expect("serialize dense_a");
+            dense_b
+                .serialize_into(&mut dense_b_bytes)
+                .expect("serialize dense_b");
+
+            let mut small_arr = RoaringBitmap::new();
+            for c in 0..4u32 {
+                for k in 0..8u32 {
+                    small_arr.insert((c * 50) * 65_536 + k * 97);
+                }
+            }
+            let mut large_bm = RoaringBitmap::new();
+            for c in 0..200u32 {
+                let base = c * 65_536;
+                for i in 0..8_000u32 {
+                    large_bm.insert(base + i * 5);
+                }
+            }
+            let mut small_arr_bytes = Vec::new();
+            let mut large_bm_bytes = Vec::new();
+            small_arr
+                .serialize_into(&mut small_arr_bytes)
+                .expect("serialize small_arr");
+            large_bm
+                .serialize_into(&mut large_bm_bytes)
+                .expect("serialize large_bm");
+
+            let mut rv_group = c.benchmark_group("roaring_view_vs_deserialize_intersect");
+            rv_group.bench_function("dense_bitset/roaring_deserialize_intersect", |b| {
+                b.iter(|| {
+                    let a = RoaringBitmap::deserialize_unchecked_from(black_box(
+                        dense_a_bytes.as_slice(),
+                    ))
+                    .expect("decode a");
+                    black_box(a.intersection_len(black_box(&dense_b)))
+                });
+            });
+            rv_group.bench_function("dense_bitset/roaring_view_intersect", |b| {
+                b.iter(|| {
+                    let va =
+                        RoaringView::parse(black_box(dense_a_bytes.as_slice())).expect("parse va");
+                    let vb =
+                        RoaringView::parse(black_box(dense_b_bytes.as_slice())).expect("parse vb");
+                    black_box(va.intersection_len(&vb))
+                });
+            });
+            rv_group.bench_function(
+                "skewed_array_vs_bitset/roaring_deserialize_intersect",
+                |b| {
+                    b.iter(|| {
+                        let large = RoaringBitmap::deserialize_unchecked_from(black_box(
+                            large_bm_bytes.as_slice(),
+                        ))
+                        .expect("decode large");
+                        black_box(large.intersection_len(black_box(&small_arr)))
+                    });
+                },
+            );
+            rv_group.bench_function("skewed_array_vs_bitset/roaring_view_intersect", |b| {
+                b.iter(|| {
+                    let v_large = RoaringView::parse(black_box(large_bm_bytes.as_slice()))
+                        .expect("parse large");
+                    let v_small = RoaringView::parse(black_box(small_arr_bytes.as_slice()))
+                        .expect("parse small");
+                    black_box(v_large.intersection_len(&v_small))
+                });
+            });
+            rv_group.finish();
+        }
+
         if common::swissprot_p3d_path().exists() {
             c.bench_function("pfam_clusters_of_where_has_3d", |b| {
                 common::ensure_rayon_pool();
