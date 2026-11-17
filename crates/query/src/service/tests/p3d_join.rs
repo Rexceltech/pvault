@@ -1937,6 +1937,22 @@ fn test_rpab4_rs21_non_homologous_rejection_at_all_vault_sizes_and_pass3a_isolat
         assert!(!plan.short_circuited_empty);
         assert!(plan.p3d_num_chains >= 3);
 
+        let hoist_where = "cofactor = 'MG' AND len >= 10 AND gravy >= -4.0";
+        let spec_hoist = MetadataFilterSpec::parse_where(Some(hoist_where))?;
+        let plan_hoist = svc.explain_filter_metadata(&spec_hoist, None, Some(hoist_where));
+        assert_eq!(
+            plan_hoist.fused_and.as_ref().map(|f| f.p3d_schedule),
+            Some(crate::dsl::ExplainP3dSchedule::HoistBeforePass12),
+        );
+
+        let defer_where = "seq_id = 2 AND len >= 10 AND helix_pct >= 0";
+        let spec_defer = MetadataFilterSpec::parse_where(Some(defer_where))?;
+        let plan_defer = svc.explain_filter_metadata(&spec_defer, None, Some(defer_where));
+        assert_eq!(
+            plan_defer.fused_and.as_ref().map(|f| f.p3d_schedule),
+            Some(crate::dsl::ExplainP3dSchedule::SeedAccInPass0ThenDefer),
+        );
+
         let e2 = svc
             .resolve_p3d_chain_for_seq(SeqId::new(2).unwrap())
             .expect("CAH2 joined");

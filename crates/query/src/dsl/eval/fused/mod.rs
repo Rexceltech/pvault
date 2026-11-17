@@ -18,12 +18,11 @@ use super::p3d_bridge::{P3dBaseGuarantee, P3dPredicateSplit};
 /// Execution schedule for cross-vault `.p3d` predicates within `eval_fused_and` (`INV-P3D-1D-PREFILTER-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum P3dPassSchedule {
-    /// Either no `.p3d` predicates exist or the attached `.p3d` vault is small (`<= 256` chains).
+    /// Either no `.p3d` predicates exist or a `.p3djoin`-exempt vault (`ColabFoldEnvDb`) defers `.p3d` after 1D pruning.
     StandardPass3B,
-    /// Large `.p3d` vault with no 1D Pass 1 / Pass 2 / `SoaBiophysView` predicates: evaluate `.p3d`
-    /// immediately after Pass 0.
+    /// Attached `.p3d` vault where hoisting `.p3d` immediately after Pass 0 minimizes cache-line work (or no 1D Pass 1/2 work exists).
     HoistBeforePass12,
-    /// Large `.p3d` vault with cached `.p3djoin` and 1D Pass 1 / Pass 2 / `SoaBiophysView` predicates:
+    /// Attached `.p3d` vault with cached `.p3djoin` and 1D Pass 1 / Pass 2 / `SoaBiophysView` predicates:
     /// seed `running` with `p3d_acc_matches_for_universe` in Pass 0, prune via 1D Pass 1/Pass 2 +
     /// `SoaBiophysView` first, and evaluate `.p3d` predicates on the narrowed survivors before Pass 3A.
     SeedAccInPass0ThenDefer,
@@ -342,6 +341,20 @@ fn should_defer_hot_p3d_by_cache_lines(cmp: &HotP3dCostComparison<'_>) -> bool {
     c_1d_defer.saturating_add(c_ondemand_defer) < c_p3d_hoist.saturating_add(c_1d_hoist)
 }
 
+#[inline]
+fn scale_permille_nonzero(base: u64, permille: u64) -> u64 {
+    if permille == 0 || base == 0 {
+        0
+    } else {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "permille <= 1000 guarantees quotient <= base"
+        )]
+        let scaled = ((u128::from(base) * u128::from(permille)) / 1000) as u64;
+        scaled.max(1)
+    }
+}
+
 impl<S: VaultStorage> VaultService<S> {
     fn choose_p3d_pass_schedule_with_join(
         &self,
@@ -354,11 +367,14 @@ impl<S: VaultStorage> VaultService<S> {
         };
         let p3d_view = p3d.index_view();
         let p3d_num_chains = p3d_view.header().num_chains;
-        if plan.p3d_preds.is_empty() || p3d_num_chains <= 256 {
+        if plan.p3d_preds.is_empty() || p3d_num_chains == 0 {
             return (P3dPassSchedule::StandardPass3B, false);
         }
         if self.is_coindexed_p3d() || !plan.has_pre_p3d_1d_work() {
             return (P3dPassSchedule::HoistBeforePass12, true);
+        }
+        if !self.requires_p3d_join_sidecar() {
+            return (P3dPassSchedule::StandardPass3B, false);
         }
         let Some(join_idx) = join_opt else {
             return (P3dPassSchedule::HoistBeforePass12, true);
@@ -384,24 +400,8 @@ impl<S: VaultStorage> VaultService<S> {
                 .unwrap_or(1000),
         );
         let est_hot_p3d_pm = u64::from(p3d_est.est_hot_survival_permille);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "est_1d_pm <= 1000 guarantees quotient <= est_pass0_3d_seqs"
-        )]
-        let est_post_1d_3d_seqs = if est_1d_pm == 0 || est_pass0_3d_seqs == 0 {
-            0
-        } else {
-            (((u128::from(est_pass0_3d_seqs) * u128::from(est_1d_pm)) / 1000) as u64).max(1)
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "est_hot_p3d_pm <= 1000 guarantees quotient <= est_pass0_3d_seqs"
-        )]
-        let est_hoisted_1d_seqs = if est_hot_p3d_pm == 0 || est_pass0_3d_seqs == 0 {
-            0
-        } else {
-            (((u128::from(est_pass0_3d_seqs) * u128::from(est_hot_p3d_pm)) / 1000) as u64).max(1)
-        };
+        let est_post_1d_3d_seqs = scale_permille_nonzero(est_pass0_3d_seqs, est_1d_pm);
+        let est_hoisted_1d_seqs = scale_permille_nonzero(est_pass0_3d_seqs, est_hot_p3d_pm);
 
         let defer = if p3d_est.has_cold_chain_preds {
             #[expect(
@@ -530,7 +530,7 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(false);
         }
 
-        // Pass 3B (Remaining): deferred large-vault `p3d_preds` (after 1D pruning), small vaults <= 256 chains,
+        // Pass 3B (Remaining): deferred `p3d_preds` (after 1D pruning), `.p3djoin`-exempt vaults,
         // & `tier3b_other_exprs` (`has_3d = false`, `NOT (<p3d_pred>)`, Tier-3B `OR`s).
         if !matches!(p3d_schedule, P3dPassSchedule::HoistBeforePass12) && !plan.p3d_preds.is_empty()
         {
@@ -617,9 +617,10 @@ impl<S: VaultStorage> VaultService<S> {
             }
             let known_p3d_subset = (plan.has_3d_with_ensemble || !plan.p3d_preds.is_empty())
                 && !self.is_coindexed_p3d()
+                && self.requires_p3d_join_sidecar()
                 && self
                     .structure_vault()
-                    .is_some_and(|p3d| p3d.index_view().header().num_chains > 256)
+                    .is_some_and(|p3d| p3d.index_view().header().num_chains > 0)
                 && self.p3d_join_bitmaps().is_some();
             let scope = ExactMotifScanScope {
                 only_centroids: plan.only_centroids(),
