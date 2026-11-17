@@ -467,6 +467,7 @@ impl<S: VaultStorage> VaultService<S> {
                 && !is_unanchored_unique_seed
                 && let Some(sid) =
                     lookup_header_accession_seq_id(self.reader.metadata(), &chain.header)
+                && self.is_header_sid_homologous_to_construct(sid, &chain.residues, None)
             {
                 header_cid = self.reader.index_view().cluster_id_for_seq(sid);
             }

@@ -1172,18 +1172,53 @@ fn test_wave_a2_afdb_selector_resolves_pipe_prefixed_primary_accession_across_su
     assert!(hits.iter().any(|h| h.accession == "sp|P04637|P53_HUMAN"));
 }
 
-fn build_src_vs_fgr_audit_fixture(
-    dir: &Path,
-) -> (
-    VaultService<LocalMmapStorage>,
-    Arc<VaultReader<LocalMmapStorage>>,
-    Vec<Residue>,
-) {
+#[test]
+fn test_wave_a2_pipe_prefixed_multitile_afdb_stitching_and_f2_selector() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mylk_1914 = deterministic_protein(7719, 1914);
+
+    let p3d_path = dir.join("multitile_pipe.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    pw.add_chain(build_test_p3d_chain(
+        "sp|Q15746|MYLK_HUMAN",
+        Some("MYLK_HUMAN"),
+        &mylk_1914[0..1400],
+        0,
+        StructureSource::AfdbSwissProt,
+        None,
+    ))
+    .unwrap();
+    pw.add_chain(build_test_p3d_chain(
+        "sp|Q15746-F2|MYLK_HUMAN",
+        Some("MYLK_HUMAN"),
+        &mylk_1914[514..1914],
+        514,
+        StructureSource::AfdbSwissProt,
+        None,
+    ))
+    .unwrap();
+    pw.finish(&p3d_path).unwrap();
+
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap());
+    let stitched = p3d
+        .stitch_canonical_reference_residues("Q15746")
+        .expect("pipe-prefixed F1 + F2 tiles must stitch cleanly");
+    assert_eq!(stitched.len(), 1914);
+    assert_eq!(stitched, mylk_1914);
+
+    let f2_chain = p3d
+        .resolve_and_load_chain_by_selector("AF-Q15746-F2-model_v4")
+        .unwrap();
+    assert_eq!(f2_chain.accession, "sp|Q15746-F2|MYLK_HUMAN");
+    assert_eq!(f2_chain.residues.len(), 1400);
+    assert_eq!(f2_chain.span.start_1based(), 515);
+}
+
+fn synthesize_src_family_cluster() -> (IngestCluster, Vec<Residue>) {
     use pvault_core::blosum::decode_sub_rank;
     use pvault_core::types::SubRank;
 
-    // SRC42_DROME (165 aa, Cluster 1 centroid) -> SRC_HUMAN (165 aa, 75% identity across 0..165):
-    // 41 blocks of (Match 3 + Substitute 1) + Match 1 = 165 aa (124/165 = 75% identity).
     let src_drome = deterministic_protein(8801, 165);
     let mut src_human = Vec::with_capacity(165);
     let mut ops = Vec::new();
@@ -1193,8 +1228,7 @@ fn build_src_vs_fgr_audit_fixture(
         ops.push(DeltaOp::Match {
             len: NonZeroU16::new(3).unwrap(),
         });
-        let sub_aa = decode_sub_rank(src_drome[base + 3], SubRank::R0);
-        src_human.push(sub_aa);
+        src_human.push(decode_sub_rank(src_drome[base + 3], SubRank::R0));
         ops.push(DeltaOp::Substitute {
             ranks: vec![SubRank::R0],
         });
@@ -1203,27 +1237,7 @@ fn build_src_vs_fgr_audit_fixture(
     ops.push(DeltaOp::Match {
         len: NonZeroU16::new(1).unwrap(),
     });
-    assert_eq!(src_human.len(), 165);
-
-    // FGR_FSVGR (170 aa): 1..=10 viral N-tail (9 aa shorter than SRC_HUMAN's 1..=19!), 11..=110 exact SRC_HUMAN[19..119],
-    // 111..=170 viral C-tail -> higher local SW score than 75%-id SRC42_DROME AND len 170 >= max_canon_end (109)!
-    let mut fgr_viral = deterministic_protein(8802, 10);
-    fgr_viral.extend_from_slice(&src_human[19..119]);
-    fgr_viral.extend_from_slice(&deterministic_protein(8803, 60));
-
-    let sprot_path = dir.join("sprot_src.pvault");
-    let mut sw = VaultWriter::new(TopologyMode::Monolithic)
-        .with_entity_kind(VaultEntityKind::FullLengthProtein)
-        .with_spool_dir(dir);
-    sw.add_cluster(build_single_member_cluster(
-        "FGR_VIRAL",
-        "sp|P00544|FGR_FSVGR",
-        "Tyrosine-protein kinase transforming protein Fgr",
-        &fgr_viral,
-        11676,
-    ))
-    .unwrap();
-    sw.add_cluster(IngestCluster {
+    let cluster = IngestCluster {
         family_accession: "SRC_FAMILY".to_owned(),
         family_id_name: "SRC_FAMILY".to_owned(),
         centroid: src_drome,
@@ -1245,13 +1259,51 @@ fn build_src_vs_fgr_audit_fixture(
                 SequenceDelta { start_pos: 0, ops },
             ),
         ],
-    })
+    };
+    (cluster, src_human)
+}
+
+fn build_src_vs_fgr_audit_fixture(
+    dir: &Path,
+) -> (
+    VaultService<LocalMmapStorage>,
+    Arc<VaultReader<LocalMmapStorage>>,
+    Vec<Residue>,
+) {
+    let (src_cluster, src_human) = synthesize_src_family_cluster();
+    let mut fgr_viral = deterministic_protein(8802, 10);
+    fgr_viral.extend_from_slice(&src_human[19..119]);
+    fgr_viral.extend_from_slice(&deterministic_protein(8803, 60));
+
+    let sprot_path = dir.join("sprot_src.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_spool_dir(dir);
+    sw.add_cluster(build_single_member_cluster(
+        "FGR_VIRAL",
+        "sp|P00544|FGR_FSVGR",
+        "Tyrosine-protein kinase transforming protein Fgr",
+        &fgr_viral,
+        11676,
+    ))
     .unwrap();
+    sw.add_cluster(src_cluster).unwrap();
     sw.add_cluster(build_single_member_cluster(
         "PKINASE_TYR",
         "sp|P00519|ABL1_HUMAN",
         "Kinase catalytic module",
         &src_human[119..165],
+        9606,
+    ))
+    .unwrap();
+    let p53_decoy: Vec<Residue> = (0..165)
+        .map(|k| [Residue::W, Residue::C, Residue::H, Residue::M][k % 4])
+        .collect();
+    sw.add_cluster(build_single_member_cluster(
+        "P53_DECOY",
+        "sp|P04637|P53_HUMAN",
+        "Cellular tumor antigen p53",
+        &p53_decoy,
         9606,
     ))
     .unwrap();
@@ -1264,6 +1316,12 @@ fn build_src_vs_fgr_audit_fixture(
     for (fam_id, acc, slice) in [
         ("SH3_1", "SRC_HUMAN/20-59", &src_human[19..59]),
         ("SH2", "SRC_HUMAN/70-109", &src_human[69..109]),
+        ("SH3_1", "SRC42_DROME/20-59", &src_human[19..59]),
+        ("SH2", "SRC42_DROME/70-109", &src_human[69..109]),
+        ("SH3_1", "FGR_FSVGR/11-50", &fgr_viral[10..50]),
+        ("SH2", "FGR_FSVGR/61-100", &fgr_viral[60..100]),
+        ("P53_TAD", "P53_HUMAN/15-54", &p53_decoy[14..54]),
+        ("P53", "P53_HUMAN/75-124", &p53_decoy[74..124]),
     ] {
         pw.add_cluster_with_tiers(
             build_single_member_cluster(fam_id, acc, fam_id, slice, 9606),
@@ -1360,5 +1418,79 @@ fn test_wave_a2_seeded_unique_member_promotes_own_cluster_and_exact_parent_domai
             crop_rep.chains[0].domains[1].end_1based
         ),
         (56, 95)
+    );
+}
+
+#[test]
+fn test_wave_a2_chimeric_fusion_and_mislabeled_header_domain_projection_guards() {
+    use pvault_core::blosum::BLOSUM62_SCORES;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (sprot_svc, _sprot_reader, src_human) = build_src_vs_fgr_audit_fixture(tmp.path());
+
+    // (a) Chimeric fusion construct: SRC_HUMAN[0..69] (N-tail + SH3_1 20..=59 + linker) fused to a
+    //     non-homologous 96-aa GFP-like tail -> projects ONLY domain 1 (SH3_1) with 0 phantom linkers!
+    let mut fusion_seq = src_human[0..69].to_vec();
+    for &orig in &src_human[69..165] {
+        let anti = [Residue::W, Residue::P, Residue::D, Residue::G]
+            .into_iter()
+            .find(|&cand| cand != orig && BLOSUM62_SCORES[orig.as_usize()][cand.as_usize()] < 0)
+            .unwrap_or(Residue::W);
+        fusion_seq.push(anti);
+    }
+    let fusion_fasta = format!(
+        ">sp|P12931|SRC_HUMAN_SH3_FUSION\n{}",
+        residues_to_string(&fusion_seq)
+    );
+    let fusion_rep = sprot_svc
+        .audit_construct(&build_audit_query(&fusion_fasta, "sprot"))
+        .unwrap();
+    assert_eq!(
+        fusion_rep.chains[0].domains.len(),
+        1,
+        "chimeric fusion tail must not inherit excised SH2 domain: {:?}",
+        fusion_rep.chains[0].domains
+    );
+    assert_eq!(
+        (
+            fusion_rep.chains[0].domains[0].start_1based,
+            fusion_rep.chains[0].domains[0].end_1based
+        ),
+        (20, 59)
+    );
+    assert!(
+        fusion_rep.chains[0].inter_domain_linkers.is_empty(),
+        "single surviving SH3 domain in chimeric fusion must emit 0 phantom linkers"
+    );
+
+    // (b) Stale/mislabeled exact FASTA header `>sp|P04637|P53_HUMAN` on SRC_HUMAN residues (where P04637
+    //     is in sprot_src.pvault AND P53_HUMAN has 2 .pdom domains in pfam_src.pdom!) -> rejects P04637
+    //     and resolves homologous [20, 59] + [70, 109] domains and [60, 69] linker!
+    let mislabeled_fasta = format!(">sp|P04637|P53_HUMAN\n{}", residues_to_string(&src_human));
+    let mis_rep = sprot_svc
+        .audit_construct(&build_audit_query(&mislabeled_fasta, "sprot"))
+        .unwrap();
+    assert_eq!(mis_rep.chains[0].domains.len(), 2);
+    assert_eq!(
+        (
+            mis_rep.chains[0].domains[0].start_1based,
+            mis_rep.chains[0].domains[0].end_1based
+        ),
+        (20, 59)
+    );
+    assert_eq!(
+        (
+            mis_rep.chains[0].domains[1].start_1based,
+            mis_rep.chains[0].domains[1].end_1based
+        ),
+        (70, 109)
+    );
+    assert_eq!(mis_rep.chains[0].inter_domain_linkers.len(), 1);
+    assert_eq!(
+        (
+            mis_rep.chains[0].inter_domain_linkers[0].start_1based,
+            mis_rep.chains[0].inter_domain_linkers[0].end_1based
+        ),
+        (60, 69)
     );
 }

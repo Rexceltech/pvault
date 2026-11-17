@@ -574,14 +574,17 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             ac_buf[base_ac.len()] = b'-';
             ac_buf[base_ac.len() + 1] = b'F';
             if let Ok(tile_prefix) = core::str::from_utf8(&ac_buf[..base_ac.len() + 2]) {
-                self.metadata()
-                    .for_each_accession_prefix_seq_id(tile_prefix, cap, |sid| {
-                        if let Ok(acc) = self.metadata().get_accession(sid)
-                            && is_matching_non_af_tile_accession(&acc, base_ac)
-                        {
-                            push_non_exp(sid.get());
-                        }
-                    });
+                self.scan_non_af_tile_prefix(tile_prefix, base_ac, cap, &mut push_non_exp);
+                let pipe = self.pipe_presence();
+                let mut pipe_buf = [0u8; 64];
+                for (enabled, tag) in [(pipe.has_sp_pipe, b"sp"), (pipe.has_tr_pipe, b"tr")] {
+                    if enabled
+                        && let Some(pipe_prefix) =
+                            format_pipe_prefix_stack(&mut pipe_buf, *tag, tile_prefix, false)
+                    {
+                        self.scan_non_af_tile_prefix(pipe_prefix, base_ac, cap, &mut push_non_exp);
+                    }
+                }
             }
         }
 
@@ -615,6 +618,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 .map_or(u16::MAX, |e| e.span_start);
             (start, cid.get())
         });
+    }
+
+    fn scan_non_af_tile_prefix(
+        &self,
+        prefix: &str,
+        base_ac: &str,
+        cap: NonZeroU32,
+        mut on_hit: impl FnMut(u32),
+    ) {
+        self.metadata()
+            .for_each_accession_prefix_seq_id(prefix, cap, |sid| {
+                if let Ok(acc) = self.metadata().get_accession(sid)
+                    && is_matching_non_af_tile_accession(&acc, base_ac)
+                {
+                    on_hit(sid.get());
+                }
+            });
     }
 
     fn resolve_canonical_non_exp_tiles_for_query(
@@ -1427,7 +1447,15 @@ fn extract_canonical_tile_base_ac(raw_acc: &str) -> &str {
 
 #[inline]
 fn is_matching_non_af_tile_accession(acc: &str, base_ac: &str) -> bool {
-    let without_model = match acc.rsplit_once('-') {
+    let trimmed = acc.trim();
+    let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
+    let parsed_bare = AccessionDomainQuery::parse(before_slash).bare_accession;
+    let core = if parsed_bare.is_empty() {
+        before_slash
+    } else {
+        parsed_bare
+    };
+    let without_model = match core.rsplit_once('-') {
         Some((lhs, rhs))
             if rhs.len() > 7
                 && rhs.as_bytes()[..7].eq_ignore_ascii_case(b"model_v")
@@ -1435,7 +1463,7 @@ fn is_matching_non_af_tile_accession(acc: &str, base_ac: &str) -> bool {
         {
             lhs
         }
-        _ => acc,
+        _ => core,
     };
     let Some((lhs, rhs)) = without_model.rsplit_once('-') else {
         return false;
