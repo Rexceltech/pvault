@@ -7,8 +7,8 @@ use super::dto::{
 };
 pub(super) use super::p3d_join_builder::P3dSortedProbeSweepConfig;
 use super::p3d_join_cache::P3dJoinEntry;
+use crate::reader::StructureVaultSearchExt;
 use crate::reader::conservation::VaultConservationExt;
-use crate::reader::{StructureVaultSearchExt, VaultLookupExt};
 use core::num::NonZeroU32;
 use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
 use pvault_core::types::{
@@ -504,33 +504,167 @@ impl<S: VaultStorage> VaultService<S> {
         trimmed: &str,
         allow_ranged_on_unranged_query: bool,
     ) -> Option<SeqId> {
-        let query_has_range = AccessionDomainQuery::parse(trimmed)
-            .domain_range_1based
-            .is_some();
-        let mut recs = self
-            .reader
-            .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))
-            .ok()?;
-        if let Some(umask) = self.universe_mask() {
-            recs.retain(|r| umask.contains(r.seq_id.get()));
+        let parsed = AccessionDomainQuery::parse(trimmed);
+        let query_has_range = parsed.domain_range_1based.is_some();
+        let meta = self.reader.metadata();
+        let umask = self.universe_mask();
+
+        let mut cands: Vec<(SeqId, String)> = if let Some(sid) = meta.lookup_accession(trimmed) {
+            vec![(sid, trimmed.to_owned())]
+        } else {
+            meta.lookup_accession_stem_fast(trimmed, NonZeroU32::MIN)
+        };
+        if let Some(m) = umask {
+            cands.retain(|(sid, _)| m.contains(sid.get()));
         }
-        if recs.is_empty() {
-            self.lookup_pvault_records_via_pdom_csr(
-                crate::reader::LookupQuery::ExactAccession(trimmed),
-                &mut recs,
-            );
+
+        let bridged_stems = if cands.is_empty() {
+            let bridged = self.collect_fast_bridged_protein_stems(trimmed);
+            for alt in &bridged {
+                for (sid, acc) in meta.lookup_accession_stem_fast(alt, NonZeroU32::MIN) {
+                    if umask.is_none_or(|m| m.contains(sid.get()))
+                        && !cands.iter().any(|(existing, _)| *existing == sid)
+                    {
+                        cands.push((sid, acc));
+                    }
+                }
+            }
+            bridged
+        } else {
+            Vec::new()
+        };
+
+        if cands.is_empty() {
+            self.collect_fast_pdom_csr_seq_candidates(trimmed, &bridged_stems, &mut cands);
         }
         if !query_has_range && !allow_ranged_on_unranged_query {
-            recs.retain(|r| {
-                AccessionDomainQuery::parse(&r.accession)
+            cands.retain(|(_, acc)| {
+                AccessionDomainQuery::parse(acc)
                     .domain_range_1based
                     .is_none()
             });
         }
-        recs.iter()
-            .find(|r| self.has_3d_for_seq(r.seq_id))
-            .or_else(|| recs.first())
-            .map(|r| r.seq_id)
+        cands
+            .iter()
+            .find(|(sid, _)| self.has_3d_for_seq(*sid))
+            .or_else(|| cands.first())
+            .map(|(sid, _)| *sid)
+    }
+
+    fn collect_fast_bridged_protein_stems(&self, raw_probe: &str) -> Vec<String> {
+        let base = pvault_storage::pdom::extract_uniprot_protein_stem(raw_probe);
+        if base.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut push_alt = |cand: &str| {
+            let s = pvault_storage::pdom::extract_uniprot_protein_stem(cand);
+            if !s.is_empty()
+                && !s.eq_ignore_ascii_case(base)
+                && !out.iter().any(|ex| ex.eq_ignore_ascii_case(s))
+            {
+                out.push(s.to_owned());
+            }
+        };
+        if let Some(rt) = pvault_storage::metadata::global_uniprot_reference()
+            && let Some(rec) = rt.lookup_member(base, "")
+        {
+            push_alt(rec.primary_acc.as_str());
+            push_alt(rec.entry_name.as_str());
+        }
+        if let Some(ref p3d) = self.structure_vault {
+            let p3d_view = p3d.index_view();
+            let soa = p3d_view.soa_3d();
+            for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(base)) {
+                if soa
+                    .source(cid.get() as usize)
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
+                {
+                    continue;
+                }
+                if let Some(sec) = p3d.secondary_accession(cid) {
+                    push_alt(sec);
+                }
+                if let Some(sid) = SeqId::new(cid.get())
+                    && let Ok(prim) = p3d.metadata().get_accession(sid)
+                {
+                    let stripped = prim
+                        .rsplit_once("-F")
+                        .filter(|(_, f)| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+                        .map_or(prim.as_str(), |(p, _)| p);
+                    push_alt(stripped);
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_fast_pdom_csr_seq_candidates(
+        &self,
+        raw_probe: &str,
+        bridged_stems: &[String],
+        out: &mut Vec<(SeqId, String)>,
+    ) {
+        let Some(dom) = self.reader.domain_sidecar() else {
+            return;
+        };
+        if !dom.has_protein_csr() {
+            return;
+        }
+        let stem = pvault_storage::pdom::extract_uniprot_protein_stem(raw_probe);
+        if stem.is_empty() {
+            return;
+        }
+        let seed_sid = crate::reader::lookup::resolve_unmasked_protein_seed_seq_id_fast(
+            self.reader.as_ref(),
+            stem,
+        )
+        .or_else(|| {
+            bridged_stems.iter().find_map(|alt| {
+                crate::reader::lookup::resolve_unmasked_protein_seed_seq_id_fast(
+                    self.reader.as_ref(),
+                    alt,
+                )
+            })
+        });
+        let Some(seed) = seed_sid else {
+            return;
+        };
+        let Some(pid) = dom.protein_id_for_seq(seed) else {
+            return;
+        };
+        let requested_span = AccessionDomainQuery::parse(raw_probe)
+            .domain_range_1based
+            .and_then(|(s, e)| {
+                pvault_core::types::CanonicalSpan1::from_raw_1based(s.get(), e.get())
+            });
+        let umask = self.universe_mask();
+        let all_loci = dom.loci();
+        for locus_idx in dom.protein_locus_range(pid) {
+            let Some(locus) = all_loci.get(locus_idx) else {
+                continue;
+            };
+            let Some((sid, locus_span)) =
+                dom.resolve_active_locus_for_mask(locus_idx, locus, umask)
+            else {
+                continue;
+            };
+            if let Some(req_sp) = requested_span
+                && locus_span.is_none_or(|ls| {
+                    let s = ls.start_1based().max(req_sp.start_1based());
+                    let e = ls.end_1based().min(req_sp.end_1based());
+                    e < s
+                        || (u32::from(e - s) + 1) * 2
+                            < u32::from(ls.len_u16().min(req_sp.len_u16()))
+                })
+            {
+                continue;
+            }
+            if let Ok(acc) = self.reader.metadata().get_accession(sid) {
+                out.push((sid, acc));
+                return;
+            }
+        }
     }
 
     #[inline]
@@ -704,8 +838,10 @@ impl<S: VaultStorage> VaultService<S> {
             if !stem.is_empty()
                 && let Some(limit) = NonZeroU32::new(64)
             {
-                for (cand_sid, cand_acc) in
-                    self.reader.metadata().lookup_accession_stem(stem, limit)
+                for (cand_sid, cand_acc) in self
+                    .reader
+                    .metadata()
+                    .lookup_accession_stem_fast(stem, limit)
                 {
                     if AccessionDomainQuery::parse(&cand_acc)
                         .stem_without_range

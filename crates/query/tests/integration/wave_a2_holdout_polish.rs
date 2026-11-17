@@ -769,3 +769,80 @@ fn assert_3producer_holo_zn_parity(sprot_svc: &VaultService<LocalMmapStorage>, z
         3
     );
 }
+
+fn build_single_member_cluster(
+    family: &str,
+    acc: &str,
+    desc: &str,
+    seq: &[Residue],
+    tax_id: u32,
+) -> IngestCluster {
+    IngestCluster {
+        family_accession: family.to_owned(),
+        family_id_name: family.to_owned(),
+        centroid: seq.to_vec(),
+        col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+        members: vec![IngestMember::centroid(
+            acc.to_owned(),
+            desc.to_owned(),
+            TaxId::new(tax_id),
+            u16::try_from(seq.len()).unwrap(),
+        )],
+    }
+}
+
+#[test]
+fn test_wave_a2_discover_sibling_domain_vaults_ignores_tmp_and_hidden_dotfiles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let seq = deterministic_protein(909, 40);
+
+    let sprot_path = dir.join("sprot.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_spool_dir(dir);
+    sw.add_cluster(build_single_member_cluster(
+        "FamSprot",
+        "sp|P12931|SRC_HUMAN",
+        "Tyrosine-protein kinase Src",
+        &seq,
+        9606,
+    ))
+    .unwrap();
+    sw.finish(&sprot_path).unwrap();
+    let sprot_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path).unwrap()).unwrap());
+
+    // Stage a real, valid `.tmp_pfam_a.pvault` + `.tmp_pfam_a.pdom` (atomic PVC swap staging prefix)
+    let tmp_pfam_path = dir.join(".tmp_pfam_a.pvault");
+    let mut tw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::DomainSlice)
+        .with_spool_dir(dir);
+    tw.add_cluster_with_tiers(
+        build_single_member_cluster("PF00018.1", "SRC_HUMAN/1-20", "SH3", &seq[0..20], 9606),
+        &[1u8],
+    )
+    .unwrap();
+    tw.finish(&tmp_pfam_path).unwrap();
+    assert!(dir.join(".tmp_pfam_a.pdom").is_file());
+
+    // 1. Only `.tmp_pfam_a.{pvault,pdom}` present -> MUST be ignored (`INV-PVAULT-DEPLOY-3`)
+    let none_discovered =
+        pvault_storage::discover_sibling_domain_vaults(&sprot_path, &sprot_reader);
+    assert!(
+        none_discovered.is_empty(),
+        "atomic-swap .tmp_pfam_a dotfile must never be mmap'd or attached"
+    );
+
+    // 2. Add canonical `pfam_a.{pvault,pvpack,pdom}` alongside `.tmp_pfam_a.*` -> MUST attach ONLY `pfam_a` (len == 1)
+    let pfam_path = dir.join("pfam_a.pvault");
+    std::fs::copy(&tmp_pfam_path, &pfam_path).unwrap();
+    std::fs::copy(dir.join(".tmp_pfam_a.pdom"), dir.join("pfam_a.pdom")).unwrap();
+    if dir.join(".tmp_pfam_a.pvpack").is_file() {
+        std::fs::copy(dir.join(".tmp_pfam_a.pvpack"), dir.join("pfam_a.pvpack")).unwrap();
+    }
+
+    let discovered = pvault_storage::discover_sibling_domain_vaults(&sprot_path, &sprot_reader);
+    assert_eq!(discovered.len(), 1);
+    assert!(discovered[0].domain_sidecar().is_some());
+}

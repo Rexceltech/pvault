@@ -10,7 +10,7 @@ pub mod pdom;
 pub use metadata::MonotonicRunBitmap;
 pub mod p3d;
 pub mod reader;
-pub use reader::RangeAClusterScanStrategy;
+pub use reader::{RangeAClusterScanStrategy, discover_sibling_domain_vaults};
 pub mod runtime;
 pub use runtime::RayonPoolMode;
 pub mod spool;

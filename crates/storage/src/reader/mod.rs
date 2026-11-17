@@ -676,3 +676,102 @@ impl<S: VaultStorage> VaultReader<S> {
         })
     }
 }
+
+/// Discovers sibling `.pvault` containers in `vault_path`'s parent directory that carry an
+/// attached `.pdom` domain sidecar (`INV-AUDIT-CROSS-VAULT-PDOM-6`, `INV-PVAULT-DEPLOY-3`).
+///
+/// Returns an empty `Vec` if `primary_reader` already carries its own `.pdom` sidecar, skips
+/// `vault_path` itself (by canonical path identity), and strictly ignores hidden/staging dotfiles
+/// (`name.starts_with('.')`, such as `.tmp_pfam_a.pvault` staged during atomic PVC swaps).
+#[must_use]
+pub fn discover_sibling_domain_vaults(
+    vault_path: &std::path::Path,
+    primary_reader: &Arc<VaultReader<crate::backend::LocalMmapStorage>>,
+) -> Vec<Arc<VaultReader<crate::backend::LocalMmapStorage>>> {
+    if primary_reader.domain_sidecar().is_some() {
+        return Vec::new();
+    }
+    let parent_dir = vault_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let canonical_self = std::fs::canonicalize(vault_path).ok();
+    let candidate_paths = collect_sibling_domain_candidate_paths(parent_dir);
+    let mut out = Vec::new();
+    for cand in candidate_paths {
+        if let (Some(self_canon), Ok(cand_canon)) = (&canonical_self, std::fs::canonicalize(&cand))
+            && self_canon == &cand_canon
+        {
+            continue;
+        }
+        if let Ok(reader) =
+            crate::backend::LocalMmapStorage::open(&cand).and_then(VaultReader::open)
+            && reader.domain_sidecar().is_some()
+        {
+            out.push(Arc::new(reader));
+        }
+    }
+    out
+}
+
+fn collect_sibling_domain_candidate_paths(parent_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut candidate_paths = Vec::new();
+    let pfam_path = parent_dir.join("pfam_a.pvault");
+    if pfam_path.is_file() && crate::format::dom_sidecar_companion_path(&pfam_path).is_file() {
+        candidate_paths.push(pfam_path);
+    }
+    if let Ok(entries) = std::fs::read_dir(parent_dir) {
+        let mut sibling_paths: Vec<std::path::PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| is_non_hidden_domain_pvault_file(p))
+            .collect();
+        sibling_paths.sort();
+        for p in sibling_paths {
+            if !candidate_paths.contains(&p) {
+                candidate_paths.push(p);
+            }
+        }
+    }
+    candidate_paths
+}
+
+fn is_non_hidden_domain_pvault_file(p: &std::path::Path) -> bool {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| !name.starts_with('.'))
+        && p.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pvault"))
+        && p.is_file()
+        && crate::format::dom_sidecar_companion_path(p).is_file()
+}
+
+#[cfg(test)]
+mod sibling_domain_discovery_tests {
+    use super::collect_sibling_domain_candidate_paths;
+
+    #[test]
+    fn collect_sibling_domain_candidate_paths_ignores_tmp_and_hidden_dotfiles() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+
+        // Staged atomic-swap dotfiles (.tmp_pfam_a.pvault + .tmp_pfam_a.pdom) must NEVER be selected
+        std::fs::write(dir.join(".tmp_pfam_a.pvault"), b"staging").expect("write .tmp pvault");
+        std::fs::write(dir.join(".tmp_pfam_a.pdom"), b"staging").expect("write .tmp pdom");
+        std::fs::write(dir.join(".hidden_dom.pvault"), b"hidden").expect("write hidden pvault");
+        std::fs::write(dir.join(".hidden_dom.pdom"), b"hidden").expect("write hidden pdom");
+
+        // Non-hidden companion with .pdom is selected cleanly in deterministic order
+        std::fs::write(dir.join("pfam_a.pvault"), b"stub").expect("write pfam pvault");
+        std::fs::write(dir.join("pfam_a.pdom"), b"stub").expect("write pfam pdom");
+        std::fs::write(dir.join("custom_dom.pvault"), b"stub").expect("write custom pvault");
+        std::fs::write(dir.join("custom_dom.pdom"), b"stub").expect("write custom pdom");
+
+        let found = collect_sibling_domain_candidate_paths(dir);
+        assert_eq!(
+            found,
+            vec![dir.join("pfam_a.pvault"), dir.join("custom_dom.pvault")]
+        );
+    }
+}

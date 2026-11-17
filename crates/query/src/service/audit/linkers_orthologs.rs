@@ -14,7 +14,7 @@ use crate::colabfold::{
 };
 use crate::reader::VaultConservationExt;
 use crate::reader::VaultReader;
-use crate::reader::lookup::resolve_unmasked_protein_seed_seq_id;
+use crate::reader::lookup::resolve_unmasked_protein_seed_seq_id_fast;
 use crate::reader::search::TransitiveClusterHit;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, InterDomainLinkerAuditDto, audit_inter_domain_linkers_with_optional_ca,
@@ -207,7 +207,7 @@ fn resolve_domain_records_in_reader<S: VaultStorage>(
     let dom = reader.domain_sidecar();
     let mut single_csr: Option<Vec<ResolvedDomainRecord>> = None;
     if dom.is_some_and(|d| d.has_protein_csr())
-        && let Some(seed_sid) = resolve_unmasked_protein_seed_seq_id(reader, stem)
+        && let Some(seed_sid) = resolve_unmasked_protein_seed_seq_id_fast(reader, stem)
     {
         let seeded = resolve_domain_records_for_seq_id_in_reader(reader, source, umask, seed_sid);
         if seeded.len() >= 2 {
@@ -681,13 +681,6 @@ impl<S: VaultStorage> VaultService<S> {
         let seed_snapshot = stems.clone();
         let ref_table = global_uniprot_reference();
         for seed in &seed_snapshot {
-            for (_, full_acc) in self
-                .reader
-                .metadata()
-                .lookup_accession_stem(seed, NonZeroU32::MIN)
-            {
-                push_expanded_query_stems(&mut stems, &full_acc);
-            }
             if let Some(ref rt) = ref_table
                 && let Some(rec) = rt.lookup_member(seed, "")
             {
@@ -713,6 +706,16 @@ impl<S: VaultStorage> VaultService<S> {
                         push_expanded_query_stems(&mut stems, &prim);
                     }
                 }
+            }
+        }
+        let bridged_snapshot = stems.clone();
+        for seed in &bridged_snapshot {
+            for (_, full_acc) in self
+                .reader
+                .metadata()
+                .lookup_accession_stem_fast(seed, NonZeroU32::MIN)
+            {
+                push_expanded_query_stems(&mut stems, &full_acc);
             }
         }
         stems
@@ -762,7 +765,8 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Option<Vec<Residue>> {
         let dom = self.reader.domain_sidecar();
         for stem in candidate_stems {
-            let Some(sid) = resolve_unmasked_protein_seed_seq_id(self.reader.as_ref(), stem) else {
+            let Some(sid) = resolve_unmasked_protein_seed_seq_id_fast(self.reader.as_ref(), stem)
+            else {
                 continue;
             };
             if Some(sid) == skip_sid {

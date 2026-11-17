@@ -15,7 +15,7 @@ use pvault_core::types::{DatasetProvenance, OwnedLicensePolicy, ProvenancePreset
 use pvault_query::service::{VaultGroup, VaultProvenancePolicy, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
-use pvault_storage::reader::VaultReader;
+use pvault_storage::reader::{VaultReader, discover_sibling_domain_vaults};
 use std::sync::Arc;
 
 pub(super) fn read_proc_status_rss_and_hwm_mib() -> (f64, f64) {
@@ -67,64 +67,6 @@ pub(crate) fn open_companion_p3d(
     };
     let storage = LocalP3dMmapStorage::open(&p3d_path)?;
     Ok(Some(Arc::new(StructureVaultReader::open(storage)?)))
-}
-
-pub(crate) fn discover_sibling_domain_vaults(
-    vault_path: &std::path::Path,
-    primary_reader: &Arc<VaultReader<LocalMmapStorage>>,
-) -> Vec<Arc<VaultReader<LocalMmapStorage>>> {
-    if primary_reader.domain_sidecar().is_some() {
-        return Vec::new();
-    }
-    let parent_dir = vault_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let canonical_self = std::fs::canonicalize(vault_path).ok();
-    let mut candidate_paths = Vec::new();
-    let pfam_path = parent_dir.join("pfam_a.pvault");
-    if pfam_path.is_file()
-        && pvault_storage::format::dom_sidecar_companion_path(&pfam_path).is_file()
-    {
-        candidate_paths.push(pfam_path);
-    }
-    if let Ok(entries) = std::fs::read_dir(parent_dir) {
-        let mut sibling_paths: Vec<std::path::PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pvault"))
-                    && p.is_file()
-                    && pvault_storage::format::dom_sidecar_companion_path(p).is_file()
-            })
-            .collect();
-        sibling_paths.sort();
-        for p in sibling_paths {
-            if !candidate_paths.contains(&p) {
-                candidate_paths.push(p);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for cand in candidate_paths {
-        if let (Some(self_canon), Ok(cand_canon)) = (&canonical_self, std::fs::canonicalize(&cand))
-            && self_canon == &cand_canon
-        {
-            continue;
-        }
-        let Ok(storage) = LocalMmapStorage::open(&cand) else {
-            continue;
-        };
-        let Ok(reader) = VaultReader::open(storage) else {
-            continue;
-        };
-        if reader.domain_sidecar().is_some() {
-            out.push(Arc::new(reader));
-        }
-    }
-    out
 }
 
 pub(crate) fn open_vault_service(

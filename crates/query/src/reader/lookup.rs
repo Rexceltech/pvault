@@ -1325,16 +1325,35 @@ pub(crate) fn resolve_unmasked_protein_seed_seq_id<S: VaultStorage>(
     reader: &VaultReader<S>,
     base_stem: &str,
 ) -> Option<SeqId> {
+    resolve_unmasked_protein_seed_seq_id_inner(reader, base_stem, true)
+}
+
+/// Resolves an unmasked seed `SeqId` for `base_stem` in $O(\log N)$ time without triggering
+/// full-vault `scan_accession_contains` bucket scans on multi-million-sequence vaults.
+pub(crate) fn resolve_unmasked_protein_seed_seq_id_fast<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    base_stem: &str,
+) -> Option<SeqId> {
+    resolve_unmasked_protein_seed_seq_id_inner(reader, base_stem, false)
+}
+
+fn resolve_unmasked_protein_seed_seq_id_inner<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    base_stem: &str,
+    allow_unbounded_pipe_scan: bool,
+) -> Option<SeqId> {
     let meta = reader.metadata();
     let probe_stem = |probe: &str| -> Option<SeqId> {
         if probe.is_empty() {
             return None;
         }
         meta.lookup_accession(probe).or_else(|| {
-            meta.lookup_accession_stem(probe, NonZeroU32::MIN)
-                .into_iter()
-                .next()
-                .map(|(sid, _)| sid)
+            let hits = if allow_unbounded_pipe_scan {
+                meta.lookup_accession_stem(probe, NonZeroU32::MIN)
+            } else {
+                meta.lookup_accession_stem_fast(probe, NonZeroU32::MIN)
+            };
+            hits.into_iter().next().map(|(sid, _)| sid)
         })
     };
 

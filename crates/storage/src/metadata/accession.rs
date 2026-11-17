@@ -1103,6 +1103,28 @@ impl crate::metadata::MetadataIndex {
         query_stem: &str,
         limit: std::num::NonZeroU32,
     ) -> Vec<(pvault_core::types::SeqId, String)> {
+        self.lookup_accession_stem_inner(query_stem, limit, true)
+    }
+
+    /// Resolves `query_stem` in $O(\log N)$ time using strictly B-tree prefix scans
+    /// (`scan_accession_prefix` across raw, `UniRef{100,90,50}_`, `sp|`, and `tr|` keys),
+    /// permitting a bounded `<= 64`-bucket pipe-entry scan only on tiny (`<= 4,096`-sequence)
+    /// vaults and never scanning large multi-million-sequence arenas.
+    #[must_use]
+    pub fn lookup_accession_stem_fast(
+        &self,
+        query_stem: &str,
+        limit: std::num::NonZeroU32,
+    ) -> Vec<(pvault_core::types::SeqId, String)> {
+        self.lookup_accession_stem_inner(query_stem, limit, false)
+    }
+
+    fn lookup_accession_stem_inner(
+        &self,
+        query_stem: &str,
+        limit: std::num::NonZeroU32,
+        allow_unbounded_pipe_scan: bool,
+    ) -> Vec<(pvault_core::types::SeqId, String)> {
         let base = extract_uniprot_protein_stem(query_stem);
         if base.is_empty() {
             return Vec::new();
@@ -1112,16 +1134,6 @@ impl crate::metadata::MetadataIndex {
             .unwrap_or(limit);
         let bare = strip_uniref_prefix(base);
         let mut filtered = Vec::new();
-
-        let has_delimited_prefix = |s: &str, p: &str| -> bool {
-            s.strip_prefix(p).is_some_and(|rest| {
-                rest.is_empty()
-                    || rest.starts_with('.')
-                    || rest.starts_with('/')
-                    || rest.starts_with('_')
-                    || rest.starts_with('|')
-            })
-        };
 
         let mut collect_prefix = |prefix: &str| {
             if filtered.len() >= max_hits || prefix.is_empty() {
@@ -1133,8 +1145,8 @@ impl crate::metadata::MetadataIndex {
                 let cand_bare = strip_uniref_prefix(cand_stem);
                 if (cand_stem.eq_ignore_ascii_case(base)
                     || cand_bare.eq_ignore_ascii_case(bare)
-                    || has_delimited_prefix(&acc, prefix)
-                    || has_delimited_prefix(cand_bare, bare))
+                    || has_delimited_stem_prefix(&acc, prefix)
+                    || has_delimited_stem_prefix(cand_bare, bare))
                     && !filtered.iter().any(|(sid, _)| *sid == seq_id)
                 {
                     filtered.push((seq_id, acc));
@@ -1166,34 +1178,64 @@ impl crate::metadata::MetadataIndex {
             }
         }
         if filtered.len() < max_hits && bare.len() >= 3 {
-            let pipe = self.uniprot_pipe_prefix_presence();
-            if pipe.has_sp_pipe || pipe.has_tr_pipe {
-                let needle = format!("|{bare}");
-                let bm = self.scan_accession_contains(&needle);
-                for raw_id in bm {
-                    if let Some(seq_id) = pvault_core::types::SeqId::new(raw_id)
-                        && !filtered.iter().any(|(sid, _)| *sid == seq_id)
-                        && let Ok(acc) = self.get_accession(seq_id)
-                    {
-                        let entry_part = acc
-                            .strip_prefix("sp|")
-                            .or_else(|| acc.strip_prefix("tr|"))
-                            .and_then(|s| s.split_once('|').map(|(_, entry)| entry))
-                            .unwrap_or(acc.as_str());
-                        let entry_stem = extract_uniprot_protein_stem(entry_part);
-                        if entry_stem.eq_ignore_ascii_case(bare)
-                            || has_delimited_prefix(entry_stem, bare)
-                        {
-                            filtered.push((seq_id, acc));
-                            if filtered.len() >= max_hits {
-                                break;
-                            }
-                        }
+            self.append_pipe_entry_stem_fallback(
+                bare,
+                max_hits,
+                allow_unbounded_pipe_scan,
+                &mut filtered,
+            );
+        }
+        filtered
+    }
+
+    fn append_pipe_entry_stem_fallback(
+        &self,
+        bare: &str,
+        max_hits: usize,
+        allow_unbounded_pipe_scan: bool,
+        filtered: &mut Vec<(pvault_core::types::SeqId, String)>,
+    ) {
+        const TINY_VAULT_MAX_BUCKETS: usize = 64;
+        let pipe = self.uniprot_pipe_prefix_presence();
+        if !pipe.has_sp_pipe && !pipe.has_tr_pipe {
+            return;
+        }
+        let needle = format!("|{bare}");
+        let bm = if allow_unbounded_pipe_scan {
+            self.scan_accession_contains(&needle)
+        } else if self.bucket_count() <= TINY_VAULT_MAX_BUCKETS {
+            let Ok(bounded) = self.try_scan_accession_contains_with_candidates_and_max_buckets(
+                &needle,
+                None,
+                TINY_VAULT_MAX_BUCKETS,
+            ) else {
+                return;
+            };
+            bounded
+        } else {
+            return;
+        };
+        for raw_id in bm {
+            if let Some(seq_id) = pvault_core::types::SeqId::new(raw_id)
+                && !filtered.iter().any(|(sid, _)| *sid == seq_id)
+                && let Ok(acc) = self.get_accession(seq_id)
+            {
+                let entry_part = acc
+                    .strip_prefix("sp|")
+                    .or_else(|| acc.strip_prefix("tr|"))
+                    .and_then(|s| s.split_once('|').map(|(_, entry)| entry))
+                    .unwrap_or(acc.as_str());
+                let entry_stem = extract_uniprot_protein_stem(entry_part);
+                if entry_stem.eq_ignore_ascii_case(bare)
+                    || has_delimited_stem_prefix(entry_stem, bare)
+                {
+                    filtered.push((seq_id, acc));
+                    if filtered.len() >= max_hits {
+                        break;
                     }
                 }
             }
         }
-        filtered
     }
 
     /// Computes the lexicographical accession rank (`0..num_seqs`) for `seq_id` in $O(1)$
@@ -1203,6 +1245,17 @@ impl crate::metadata::MetadataIndex {
         let (bucket_idx, slot_in_bucket) = self.seq_to_acc_slot_entry(seq_id.get() as usize)?;
         u32::try_from(bucket_idx * crate::metadata::ACC_BUCKET_SIZE + slot_in_bucket).ok()
     }
+}
+
+#[inline]
+fn has_delimited_stem_prefix(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix).is_some_and(|rest| {
+        rest.is_empty()
+            || rest.starts_with('.')
+            || rest.starts_with('/')
+            || rest.starts_with('_')
+            || rest.starts_with('|')
+    })
 }
 
 /// Strips an optional `UniRef100_`, `UniRef90_`, `UniRef50_`, or `sp|<acc>|` / `tr|<acc>|` prefix from an accession stem.
