@@ -164,6 +164,89 @@ impl ExportedA3mRow {
     }
 }
 
+/// Zero-allocation row descriptor pointing into an [`A3mChunkSlab::buf`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExportedA3mRowSpan {
+    pub seq_id: Option<SeqId>,
+    pub header_start: u32,
+    pub header_len: u16,
+    pub seq_start: u32,
+    pub seq_len: u32,
+}
+
+/// Contiguous per-Rayon-chunk `.a3m` slab holding all headers and sequences in one `Vec<u8>`.
+#[derive(Clone, Debug, Default)]
+pub struct A3mChunkSlab {
+    pub rows: Vec<ExportedA3mRowSpan>,
+    pub buf: Vec<u8>,
+}
+
+/// Chunked zero-per-row-allocation `.a3m` export result produced by
+/// [`VaultExportExt::export_cluster_a3m_slab`].
+#[derive(Clone, Debug, Default)]
+pub struct ExportedA3mSlab {
+    pub chunks: Vec<A3mChunkSlab>,
+    pub total_rows: usize,
+}
+
+impl ExportedA3mSlab {
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.total_rows
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.total_rows == 0
+    }
+
+    /// Serializes all rows in `self` in standard `>{header}\n{seq}\n` `.a3m` format into `out`.
+    pub fn write_a3m_bytes_into(&self, prov_comment: Option<&str>, out: &mut Vec<u8>) {
+        let approx_bytes: usize = self
+            .chunks
+            .iter()
+            .map(|c| c.buf.len() + c.rows.len() * 3)
+            .sum();
+        out.reserve(approx_bytes + prov_comment.map_or(0, |c| c.len() + 4));
+        if let Some(comment) = prov_comment {
+            let trimmed = comment.trim_end_matches(['\r', '\n']);
+            if !trimmed.is_empty() {
+                if !trimmed.starts_with('#') {
+                    out.extend_from_slice(b"# ");
+                }
+                out.extend_from_slice(trimmed.as_bytes());
+                out.push(b'\n');
+            }
+        }
+        for chunk in &self.chunks {
+            for span in &chunk.rows {
+                let h_start = span.header_start as usize;
+                let h_end = h_start + usize::from(span.header_len);
+                let s_start = span.seq_start as usize;
+                let s_end = s_start + (span.seq_len as usize);
+                out.push(b'>');
+                out.extend_from_slice(&chunk.buf[h_start..h_end]);
+                out.push(b'\n');
+                out.extend_from_slice(&chunk.buf[s_start..s_end]);
+                out.push(b'\n');
+            }
+        }
+    }
+}
+
+/// Serializes an [`ExportedA3mSlab`] into a contiguous `.a3m` byte buffer with optional `#` header.
+#[must_use]
+pub fn format_exported_a3m_slab_bytes(
+    slab: &ExportedA3mSlab,
+    prov_comment: Option<&str>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    slab.write_a3m_bytes_into(prov_comment, &mut out);
+    out
+}
+
 /// Bundled cluster block context eliminating `#[allow(clippy::too_many_arguments)]` in `.a3m` export.
 pub struct ClusterBlockContext<'a> {
     pub cluster_id: ClusterId,
@@ -190,7 +273,7 @@ fn write_u32_ascii_digits(mut val: u32, buf: &mut [u8], mut pos: usize) -> usize
 }
 
 #[inline]
-fn format_ordinal_seq_header(raw_id: u32, centroid_len: Option<u16>) -> String {
+fn write_ordinal_seq_header_into(raw_id: u32, centroid_len: Option<u16>, out: &mut Vec<u8>) {
     let mut buf = [0u8; 32];
     buf[0..4].copy_from_slice(b"seq_");
     let mut pos = write_u32_ascii_digits(raw_id, &mut buf, 4);
@@ -198,11 +281,13 @@ fn format_ordinal_seq_header(raw_id: u32, centroid_len: Option<u16>) -> String {
         buf[pos..pos + 3].copy_from_slice(b"/1-");
         pos = write_u32_ascii_digits(u32::from(clen), &mut buf, pos + 3);
     }
-    let mut out = String::with_capacity(pos);
-    if let Ok(s) = simdutf8::basic::from_utf8(&buf[..pos]) {
-        out.push_str(s);
-    }
-    out
+    out.extend_from_slice(&buf[..pos]);
+}
+
+fn format_ordinal_seq_header(raw_id: u32, centroid_len: Option<u16>) -> String {
+    let mut out = Vec::with_capacity(24);
+    write_ordinal_seq_header_into(raw_id, centroid_len, &mut out);
+    String::from_utf8(out).unwrap_or_default()
 }
 
 #[inline]
@@ -258,6 +343,17 @@ pub trait VaultExportExt<S: VaultStorage> {
         query: &MsaExportQuery<'_>,
         subsampling: MsaSubsamplingMode,
     ) -> anyhow::Result<Vec<ExportedA3mRow>>;
+
+    fn export_cluster_a3m_slab(
+        &self,
+        query: &MsaExportQuery<'_>,
+    ) -> anyhow::Result<ExportedA3mSlab>;
+
+    fn export_cluster_a3m_subsampled_slab(
+        &self,
+        query: &MsaExportQuery<'_>,
+        subsampling: MsaSubsamplingMode,
+    ) -> anyhow::Result<ExportedA3mSlab>;
 
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String;
 
@@ -384,6 +480,58 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         };
 
         Ok(subsample_exported_a3m_rows(rows, subsampling))
+    }
+
+    fn export_cluster_a3m_slab(
+        &self,
+        query: &MsaExportQuery<'_>,
+    ) -> anyhow::Result<ExportedA3mSlab> {
+        self.export_cluster_a3m_subsampled_slab(query, MsaSubsamplingMode::TopIdentity)
+    }
+
+    fn export_cluster_a3m_subsampled_slab(
+        &self,
+        query: &MsaExportQuery<'_>,
+        subsampling: MsaSubsamplingMode,
+    ) -> anyhow::Result<ExportedA3mSlab> {
+        if !matches!(subsampling, MsaSubsamplingMode::TopIdentity)
+            || !matches!(query.mode, MsaProjectionMode::CentroidAnchored { .. })
+        {
+            let rows = self.export_cluster_a3m_subsampled(query, subsampling)?;
+            return Ok(slab_from_exported_rows(rows));
+        }
+
+        let view = self.index_view();
+        let meta = view
+            .cluster_meta(query.cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", query.cluster_id.get()))?;
+        let profile = self.unpack_centroid_profile(query.cluster_id)?;
+        let candidate_raw_ids =
+            select_filtered_member_ids(self, query.cluster_id, &meta, query, subsampling)?;
+        if candidate_raw_ids.is_empty() {
+            return Ok(ExportedA3mSlab::default());
+        }
+        let block_bytes =
+            if candidate_raw_ids.len() == 1 && candidate_raw_ids[0] == meta.first_seq_id {
+                bytes::Bytes::new()
+            } else {
+                let extent = meta
+                    .delta_extent()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+                self.storage().fetch_extent(extent)?
+            };
+        let ctx = ClusterBlockContext {
+            cluster_id: query.cluster_id,
+            meta: &meta,
+            profile: &profile,
+            block_bytes: &block_bytes,
+            candidate_raw_ids: &candidate_raw_ids,
+        };
+        let cols = match query.mode {
+            MsaProjectionMode::CentroidAnchored { cols } => cols,
+            MsaProjectionMode::QueryProjected { .. } => None,
+        };
+        export_centroid_anchored_slab(self, &ctx, cols, query.header_format)
     }
 
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String {
@@ -591,6 +739,227 @@ fn export_centroid_anchored_rows<S: VaultStorage>(
             })
         })
         .collect()
+}
+
+fn write_member_a3m_header_with_span_into<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    seq_id: SeqId,
+    seq_len: u16,
+    row_span: EmittedRowSpan,
+    header_format: MsaHeaderFormat,
+    out: &mut Vec<u8>,
+) {
+    use std::io::Write;
+    match header_format {
+        MsaHeaderFormat::OrdinalSeqId => write_ordinal_seq_header_into(seq_id.get(), None, out),
+        MsaHeaderFormat::OrdinalSeqIdWithSpan { .. } => {
+            let emitted_opt =
+                (row_span.emitted_non_gap_len > 0).then_some(row_span.emitted_non_gap_len);
+            write_ordinal_seq_header_into(seq_id.get(), emitted_opt, out);
+        }
+        MsaHeaderFormat::Accession => match reader.metadata().get_header(seq_id) {
+            Ok((acc, desc)) => {
+                let acc_tok = format_accession_with_emitted_span(&acc, seq_len, row_span);
+                out.extend_from_slice(acc_tok.as_bytes());
+                if !desc.is_empty() {
+                    out.push(b' ');
+                    out.extend_from_slice(desc.as_bytes());
+                }
+            }
+            Err(_) => write_ordinal_seq_header_into(seq_id.get(), None, out),
+        },
+        MsaHeaderFormat::AccessionOnly => match reader.metadata().get_accession(seq_id) {
+            Ok(acc) => {
+                let acc_tok = format_accession_with_emitted_span(&acc, seq_len, row_span);
+                let _ = out.write_all(acc_tok.as_bytes());
+            }
+            Err(_) => write_ordinal_seq_header_into(seq_id.get(), None, out),
+        },
+    }
+}
+
+fn slab_from_exported_rows(rows: Vec<ExportedA3mRow>) -> ExportedA3mSlab {
+    let total_rows = rows.len();
+    let total_bytes: usize = rows
+        .iter()
+        .map(|r| r.header.len() + r.a3m_ascii.len())
+        .sum();
+    let mut chunk = A3mChunkSlab {
+        rows: Vec::with_capacity(total_rows),
+        buf: Vec::with_capacity(total_bytes),
+    };
+    for row in rows {
+        let h_start = u32::try_from(chunk.buf.len()).unwrap_or(u32::MAX);
+        let h_len = u16::try_from(row.header.len()).unwrap_or(u16::MAX);
+        chunk
+            .buf
+            .extend_from_slice(&row.header.as_bytes()[..usize::from(h_len)]);
+        let s_start = u32::try_from(chunk.buf.len()).unwrap_or(u32::MAX);
+        let s_len = u32::try_from(row.a3m_ascii.len()).unwrap_or(u32::MAX);
+        chunk.buf.extend_from_slice(&row.a3m_ascii);
+        chunk.rows.push(ExportedA3mRowSpan {
+            seq_id: row.seq_id,
+            header_start: h_start,
+            header_len: h_len,
+            seq_start: s_start,
+            seq_len: s_len,
+        });
+    }
+    ExportedA3mSlab {
+        chunks: if total_rows == 0 {
+            Vec::new()
+        } else {
+            vec![chunk]
+        },
+        total_rows,
+    }
+}
+
+struct SlabDecodeEnv<'a, S: VaultStorage> {
+    reader: &'a VaultReader<S>,
+    view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    tables: &'a pvault_codec::tables::FrozenStaticCdfTables,
+    luts: &'a pvault_codec::tables::StaticDecodeLutTables,
+    ctx: &'a ClusterBlockContext<'a>,
+    cols: Option<CentroidColSpan0>,
+    header_format: MsaHeaderFormat,
+}
+
+fn append_centroid_anchored_row_to_slab<S: VaultStorage>(
+    env: &SlabDecodeEnv<'_, S>,
+    raw_id: u32,
+    slab: &mut A3mChunkSlab,
+) -> anyhow::Result<()> {
+    let seq_id = SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+    let (entry, role) = env
+        .view
+        .resolve_cluster_member(env.ctx.cluster_id, env.ctx.meta, seq_id)
+        .ok_or_else(|| anyhow::anyhow!("SeqId {raw_id} out of bounds"))?;
+
+    let seq_start = slab.buf.len();
+    let row_span = match (role, env.cols) {
+        (ClusterMemberRole::Centroid, Some(win)) => {
+            let rng = win.clamp_to_len(env.ctx.profile.residues.len());
+            let span = if rng.is_empty() {
+                EmittedRowSpan::EMPTY
+            } else {
+                EmittedRowSpan {
+                    member_start_1based: u16::try_from(rng.start).unwrap_or(0).saturating_add(1),
+                    emitted_non_gap_len: u16::try_from(rng.len()).unwrap_or(0),
+                }
+            };
+            pvault_core::simd::extend_residues_ascii_upper(
+                &mut slab.buf,
+                &env.ctx.profile.residues[rng],
+            );
+            span
+        }
+        (ClusterMemberRole::Centroid, None) => {
+            pvault_core::simd::extend_residues_ascii_upper(
+                &mut slab.buf,
+                &env.ctx.profile.residues,
+            );
+            EmittedRowSpan::full_length(entry.seq_len)
+        }
+        (ClusterMemberRole::DeltaRecord { .. }, Some(win)) => {
+            let rec = role
+                .slice_from_block(env.ctx.block_bytes)
+                .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+            let dctx = DeltaDecodeContext {
+                tables: env.tables,
+                luts: env.luts,
+                centroid: &env.ctx.profile.residues,
+                col_entropy_bins: &env.ctx.profile.entropy_bins,
+                pct_id_to_centroid: entry.pct_id_to_centroid,
+            };
+            let (_, span) = decode_record_to_a3m_sliced_with_lut_into(
+                &dctx,
+                rec,
+                entry.seq_len,
+                win,
+                &mut slab.buf,
+            )?;
+            span
+        }
+        (ClusterMemberRole::DeltaRecord { .. }, None) => {
+            let rec = role
+                .slice_from_block(env.ctx.block_bytes)
+                .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+            let dctx = DeltaDecodeContext {
+                tables: env.tables,
+                luts: env.luts,
+                centroid: &env.ctx.profile.residues,
+                col_entropy_bins: &env.ctx.profile.entropy_bins,
+                pct_id_to_centroid: entry.pct_id_to_centroid,
+            };
+            let (_, span) =
+                decode_record_to_a3m_with_lut_into(&dctx, rec, entry.seq_len, &mut slab.buf)?;
+            span
+        }
+    };
+    let seq_len = slab.buf.len() - seq_start;
+    let header_start = slab.buf.len();
+    write_member_a3m_header_with_span_into(
+        env.reader,
+        seq_id,
+        entry.seq_len,
+        row_span,
+        env.header_format,
+        &mut slab.buf,
+    );
+    let header_len = slab.buf.len() - header_start;
+
+    slab.rows.push(ExportedA3mRowSpan {
+        seq_id: Some(seq_id),
+        header_start: u32::try_from(header_start).unwrap_or(u32::MAX),
+        header_len: u16::try_from(header_len).unwrap_or(u16::MAX),
+        seq_start: u32::try_from(seq_start).unwrap_or(u32::MAX),
+        seq_len: u32::try_from(seq_len).unwrap_or(u32::MAX),
+    });
+    Ok(())
+}
+
+fn export_centroid_anchored_slab<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    ctx: &ClusterBlockContext<'_>,
+    cols: Option<CentroidColSpan0>,
+    header_format: MsaHeaderFormat,
+) -> anyhow::Result<ExportedA3mSlab> {
+    let view = reader.index_view();
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
+        .query
+        .rayon_grain_for_centroid_len(ctx.profile.residues.len())
+        .max(32);
+    let env = SlabDecodeEnv {
+        reader,
+        view: &view,
+        tables,
+        luts,
+        ctx,
+        cols,
+        header_format,
+    };
+
+    let chunks: Vec<A3mChunkSlab> = ctx
+        .candidate_raw_ids
+        .par_chunks(min_grain)
+        .map(|chunk_ids| {
+            let est_row_bytes = ctx.profile.residues.len() + 24;
+            let mut slab = A3mChunkSlab {
+                rows: Vec::with_capacity(chunk_ids.len()),
+                buf: Vec::with_capacity(chunk_ids.len() * est_row_bytes),
+            };
+            for &raw_id in chunk_ids {
+                append_centroid_anchored_row_to_slab(&env, raw_id, &mut slab)?;
+            }
+            Ok(slab)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let total_rows = chunks.iter().map(|c| c.rows.len()).sum();
+    Ok(ExportedA3mSlab { chunks, total_rows })
 }
 
 fn export_query_projected_rows<S: VaultStorage>(

@@ -522,6 +522,21 @@ fn bench_uniref30_multi_thread(c: &mut Criterion) {
         });
     });
 
+    c.bench_function("uniref30_cluster_6000_msa_a3m_slab", |b| {
+        common::ensure_rayon_pool();
+        let reader = common::uniref30_reader();
+        let q = MsaExportQuery {
+            cluster_id: sample_clusters().m6000,
+            ..Default::default()
+        };
+        b.iter(|| {
+            let slab = reader
+                .export_cluster_a3m_slab(black_box(&q))
+                .expect("export_cluster_a3m_slab 6000");
+            black_box(slab.len())
+        });
+    });
+
     c.bench_function("uniref30_compute_cluster_phylogeny_nj", |b| {
         common::ensure_rayon_pool();
         let reader = common::uniref30_reader();

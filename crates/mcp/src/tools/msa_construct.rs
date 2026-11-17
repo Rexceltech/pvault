@@ -313,8 +313,8 @@ impl<S: VaultStorage> McpServer<S> {
             header_format,
         };
 
-        let rows = reader.export_cluster_a3m_subsampled(&export_query, ctx.subsampling)?;
-        let buf = pvault_query::reader::format_exported_a3m_bytes(&rows, None);
+        let slab = reader.export_cluster_a3m_subsampled_slab(&export_query, ctx.subsampling)?;
+        let buf = pvault_query::reader::format_exported_a3m_slab_bytes(&slab, None);
 
         let (out_path, download_url) =
             self.write_or_sink_artifact(ctx.params.output_path.as_deref(), buf)?;
@@ -323,7 +323,7 @@ impl<S: VaultStorage> McpServer<S> {
             "output_path": out_path,
             "download_url": download_url,
             "cluster_id": cluster_id.get(),
-            "sequences_written": rows.len(),
+            "sequences_written": slab.len(),
             "centroid_columns": meta.centroid_len,
             "elapsed_ms": ctx.start.elapsed().as_secs_f64() * 1000.0,
         }))

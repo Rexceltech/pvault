@@ -26,9 +26,10 @@ pub use epistasis::{
     parse_labeled_construct_sequence,
 };
 pub use export::{
-    ClusterBlockContext, ExportedA3mRow, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,
-    MsaSubsamplingMode, VaultExportExt, compute_projected_a3m_cov_and_qid,
-    compute_stratified_cluster_quotas, format_exported_a3m_bytes, select_coverage_aware_range_ids,
+    A3mChunkSlab, ClusterBlockContext, ExportedA3mRow, ExportedA3mRowSpan, ExportedA3mSlab,
+    MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
+    compute_projected_a3m_cov_and_qid, compute_stratified_cluster_quotas,
+    format_exported_a3m_bytes, format_exported_a3m_slab_bytes, select_coverage_aware_range_ids,
     select_strided_range_ids, select_strided_slice_ids, subsample_exported_a3m_rows,
 };
 pub use lookup::{

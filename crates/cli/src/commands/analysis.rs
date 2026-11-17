@@ -608,18 +608,18 @@ pub(crate) fn cmd_msa(
         header_format: args.headers.into(),
     };
 
-    let rows = reader.export_cluster_a3m_subsampled(&export_query, subsampling)?;
+    let slab = reader.export_cluster_a3m_subsampled_slab(&export_query, subsampling)?;
 
     let out_file = File::create(&args.output)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
-    writer.write_all(&pvault_query::reader::format_exported_a3m_bytes(
-        &rows, None,
+    writer.write_all(&pvault_query::reader::format_exported_a3m_slab_bytes(
+        &slab, None,
     ))?;
     writer.flush()?;
 
     println!(
         "Wrote {} aligned sequences (cluster_id={}) to {}",
-        rows.len(),
+        slab.len(),
         cluster_id.get(),
         args.output.display()
     );
