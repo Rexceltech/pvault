@@ -797,6 +797,37 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         !tiles.is_empty()
     }
 
+    fn collect_non_exp_exact_and_pipe_cids(
+        &self,
+        soa: &SoaStructure3dView<'_>,
+        key: &str,
+        include_pipe_prefixes: bool,
+        exclude: &[P3dChainId],
+    ) -> Vec<P3dChainId> {
+        let mut tier = Vec::new();
+        let mut push_non_exp = |raw_id: u32| {
+            if !soa
+                .source(raw_id as usize)
+                .is_some_and(StructureSource::is_experimental)
+                && let Some(cid) = P3dChainId::new(raw_id)
+                && !exclude.contains(&cid)
+                && !tier.contains(&cid)
+            {
+                tier.push(cid);
+            }
+        };
+        self.metadata()
+            .for_each_exact_accession_seq_id(key, |sid| push_non_exp(sid.get()));
+        if include_pipe_prefixes {
+            let mut pipe_cids = Vec::new();
+            self.append_pipe_prefixed_accession_matches(key, &mut pipe_cids);
+            for cid in pipe_cids {
+                push_non_exp(cid.get());
+            }
+        }
+        tier
+    }
+
     fn collect_afdb_model_candidates(&self, af: AfdbModelSelector<'_>) -> Vec<P3dChainId> {
         let view = self.index_view();
         let soa = view.soa_3d();
@@ -808,58 +839,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
 
         // Modality tier 1: literal "AF-<AC>-F<N>" primary accession
         if let Some(lit_key) = af.format_literal_afdb_key(&mut buf) {
-            let mut tier1 = Vec::new();
-            self.metadata()
-                .for_each_exact_accession_seq_id(lit_key, |sid| {
-                    if !soa
-                        .source(sid.get() as usize)
-                        .is_some_and(StructureSource::is_experimental)
-                        && let Some(cid) = P3dChainId::new(sid.get())
-                        && !tier1.contains(&cid)
-                    {
-                        tier1.push(cid);
-                    }
-                });
+            let mut tier1 = self.collect_non_exp_exact_and_pipe_cids(&soa, lit_key, false, &out);
             tier1.sort_by_key(|&cid| view.chain_priority_key(cid, target_dom_len));
             out.extend(tier1);
         }
 
-        // Modality tier 2: bare tile key "<AC>-F<N>" primary accession
+        // Modality tier 2: bare or pipe-prefixed tile key "<AC>-F<N>" / "sp|<AC>-F<N>|*" primary accession
         if let Some(tile_key) = af.format_bare_afdb_key(&mut buf) {
-            let mut tier2 = Vec::new();
-            self.metadata()
-                .for_each_exact_accession_seq_id(tile_key, |sid| {
-                    if !soa
-                        .source(sid.get() as usize)
-                        .is_some_and(StructureSource::is_experimental)
-                        && let Some(cid) = P3dChainId::new(sid.get())
-                        && !out.contains(&cid)
-                        && !tier2.contains(&cid)
-                    {
-                        tier2.push(cid);
-                    }
-                });
+            let mut tier2 = self.collect_non_exp_exact_and_pipe_cids(&soa, tile_key, true, &out);
             tier2.sort_by_key(|&cid| view.chain_priority_key(cid, target_dom_len));
             out.extend(tier2);
         }
 
-        // Modality tier 3: canonical "<AC>" when N == 1, strictly non-experimental primary accession
+        // Modality tier 3: canonical "<AC>" or "sp|<AC>|*" / "tr|<AC>|*" when N == 1, strictly non-experimental
         if af.fragment_num == 1
             && let Some(canon_ac) = af.format_canonical_ac(&mut buf)
         {
-            let mut tier3 = Vec::new();
-            self.metadata()
-                .for_each_exact_accession_seq_id(canon_ac, |sid| {
-                    if !soa
-                        .source(sid.get() as usize)
-                        .is_some_and(StructureSource::is_experimental)
-                        && let Some(cid) = P3dChainId::new(sid.get())
-                        && !out.contains(&cid)
-                        && !tier3.contains(&cid)
-                    {
-                        tier3.push(cid);
-                    }
-                });
+            let mut tier3 = self.collect_non_exp_exact_and_pipe_cids(&soa, canon_ac, true, &out);
             tier3.sort_by_key(|&cid| view.chain_priority_key(cid, target_dom_len));
             out.extend(tier3);
         }
@@ -1412,7 +1408,13 @@ fn extract_canonical_tile_base_ac(raw_acc: &str) -> &str {
     }
     let trimmed = raw_acc.trim();
     let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
-    if let Some((lhs, rhs)) = before_slash.rsplit_once('-')
+    let parsed_bare = AccessionDomainQuery::parse(before_slash).bare_accession;
+    let core = if parsed_bare.is_empty() {
+        before_slash
+    } else {
+        parsed_bare
+    };
+    if let Some((lhs, rhs)) = core.rsplit_once('-')
         && !lhs.is_empty()
         && rhs.len() >= 2
         && matches!(rhs.as_bytes()[0], b'F' | b'f')
@@ -1420,7 +1422,7 @@ fn extract_canonical_tile_base_ac(raw_acc: &str) -> &str {
     {
         return lhs;
     }
-    AccessionDomainQuery::parse(before_slash).bare_accession
+    core
 }
 
 #[inline]

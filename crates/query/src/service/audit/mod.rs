@@ -477,20 +477,16 @@ impl<S: VaultStorage> VaultService<S> {
                 pass_mode,
                 candidate_seqs,
             );
-            if matched.is_empty()
-                && is_unanchored_unique_seed
-                && let Some(sid) = seeded_unique_member_sid
-                && let Some(fallback_cid) = self.reader.index_view().cluster_id_for_seq(sid)
-            {
-                matched = self.reader.search_audit_homologous_clusters(
-                    &chain.residues,
-                    Some(fallback_cid),
-                    pass_mode,
-                    candidate_seqs,
-                );
-            }
-            if !is_monomer && let Some(h_cid) = header_cid {
-                if let Some(pos) = matched.iter().position(|h| h.cluster_id == h_cid) {
+            let promote_primary_cid = if is_unanchored_unique_seed {
+                seeded_unique_member_sid
+                    .and_then(|sid| self.reader.index_view().cluster_id_for_seq(sid))
+            } else if !is_monomer {
+                header_cid
+            } else {
+                None
+            };
+            if let Some(p_cid) = promote_primary_cid {
+                if let Some(pos) = matched.iter().position(|h| h.cluster_id == p_cid) {
                     if pos > 0 {
                         let exact_hit = matched.remove(pos);
                         matched.insert(0, exact_hit);
@@ -499,7 +495,7 @@ impl<S: VaultStorage> VaultService<S> {
                     .reader
                     .search_audit_homologous_clusters(
                         &chain.residues,
-                        Some(h_cid),
+                        Some(p_cid),
                         pass_mode,
                         candidate_seqs,
                     )

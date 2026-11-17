@@ -1094,3 +1094,271 @@ fn test_wave_a2_af_f1_backed_chimera_fallback_and_exp_only_canon_len_tier() {
     assert_eq!(resolved.accession, "8F2H_A");
     assert_eq!(resolved.residues.len(), 380);
 }
+
+#[test]
+fn test_wave_a2_afdb_selector_resolves_pipe_prefixed_primary_accession_across_surfaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let p53_393 = deterministic_protein(7701, 393);
+
+    let sprot_path = dir.join("sprot_pipe.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_spool_dir(dir);
+    sw.add_cluster(build_single_member_cluster(
+        "P53_FULL",
+        "sp|P04637|P53_HUMAN",
+        "Cellular tumor antigen p53",
+        &p53_393,
+        9606,
+    ))
+    .unwrap();
+    sw.finish(&sprot_path).unwrap();
+
+    // Production structures.p3d stores AfdbSwissProt with pipe-prefixed primary_accession "sp|P04637|P53_HUMAN"
+    // alongside experimental crystal "1TUP_A" (94..=292).
+    let p3d_path = dir.join("structures_pipe.p3d");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(dir);
+    pw.add_chain(build_test_p3d_chain(
+        "1TUP_A",
+        Some("P04637"),
+        &p53_393[93..292],
+        93,
+        StructureSource::WwPdb,
+        Some(220),
+    ))
+    .unwrap();
+    pw.add_chain(build_test_p3d_chain(
+        "sp|P04637|P53_HUMAN",
+        Some("P53_HUMAN"),
+        &p53_393,
+        0,
+        StructureSource::AfdbSwissProt,
+        None,
+    ))
+    .unwrap();
+    pw.finish(&p3d_path).unwrap();
+
+    let sprot_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path).unwrap()).unwrap());
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap());
+    let sprot_svc = VaultService::new(sprot_reader).with_structure_vault(p3d);
+
+    let geom = sprot_svc
+        .measure_3d_by_accession("AF-P04637-F1-model_v4", Vec::new())
+        .unwrap();
+    assert_eq!(geom.accession, "sp|P04637|P53_HUMAN");
+    assert_eq!(geom.seq_len, 393);
+
+    let pdb_txt = sprot_svc
+        .export_pdb_by_accession("AF-P04637-F1-model_v4", 0)
+        .unwrap();
+    assert!(pdb_txt.contains("ATOM"));
+
+    let ranged_geom = sprot_svc
+        .measure_3d_by_accession("AF-P04637-F1-model_v4/1-50", Vec::new())
+        .unwrap();
+    assert_eq!(ranged_geom.seq_len, 50);
+
+    let params_3di =
+        Structural3DiSearchParams::from_min_3di_and_limit(0, NonZeroU32::new(10).unwrap());
+    let hits = sprot_svc
+        .search_3di_with_params(
+            "AF-P04637-F1-model_v4",
+            &params_3di,
+            &MetadataFilterSpec::default(),
+        )
+        .unwrap();
+    assert!(hits.iter().any(|h| h.accession == "sp|P04637|P53_HUMAN"));
+}
+
+fn build_src_vs_fgr_audit_fixture(
+    dir: &Path,
+) -> (
+    VaultService<LocalMmapStorage>,
+    Arc<VaultReader<LocalMmapStorage>>,
+    Vec<Residue>,
+) {
+    use pvault_core::blosum::decode_sub_rank;
+    use pvault_core::types::SubRank;
+
+    // SRC42_DROME (165 aa, Cluster 1 centroid) -> SRC_HUMAN (165 aa, 75% identity across 0..165):
+    // 41 blocks of (Match 3 + Substitute 1) + Match 1 = 165 aa (124/165 = 75% identity).
+    let src_drome = deterministic_protein(8801, 165);
+    let mut src_human = Vec::with_capacity(165);
+    let mut ops = Vec::new();
+    for blk in 0..41usize {
+        let base = blk * 4;
+        src_human.extend_from_slice(&src_drome[base..base + 3]);
+        ops.push(DeltaOp::Match {
+            len: NonZeroU16::new(3).unwrap(),
+        });
+        let sub_aa = decode_sub_rank(src_drome[base + 3], SubRank::R0);
+        src_human.push(sub_aa);
+        ops.push(DeltaOp::Substitute {
+            ranks: vec![SubRank::R0],
+        });
+    }
+    src_human.push(src_drome[164]);
+    ops.push(DeltaOp::Match {
+        len: NonZeroU16::new(1).unwrap(),
+    });
+    assert_eq!(src_human.len(), 165);
+
+    // FGR_FSVGR (170 aa): 1..=10 viral N-tail (9 aa shorter than SRC_HUMAN's 1..=19!), 11..=110 exact SRC_HUMAN[19..119],
+    // 111..=170 viral C-tail -> higher local SW score than 75%-id SRC42_DROME AND len 170 >= max_canon_end (109)!
+    let mut fgr_viral = deterministic_protein(8802, 10);
+    fgr_viral.extend_from_slice(&src_human[19..119]);
+    fgr_viral.extend_from_slice(&deterministic_protein(8803, 60));
+
+    let sprot_path = dir.join("sprot_src.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_spool_dir(dir);
+    sw.add_cluster(build_single_member_cluster(
+        "FGR_VIRAL",
+        "sp|P00544|FGR_FSVGR",
+        "Tyrosine-protein kinase transforming protein Fgr",
+        &fgr_viral,
+        11676,
+    ))
+    .unwrap();
+    sw.add_cluster(IngestCluster {
+        family_accession: "SRC_FAMILY".to_owned(),
+        family_id_name: "SRC_FAMILY".to_owned(),
+        centroid: src_drome,
+        col_entropy_bins: vec![EntropyBin::Conserved; 165],
+        members: vec![
+            IngestMember::centroid(
+                "sp|Q9V9J3|SRC42_DROME".to_owned(),
+                "Tyrosine-protein kinase Src42A".to_owned(),
+                TaxId::new(7227),
+                165,
+            ),
+            IngestMember::aligned_member(
+                "sp|P12931|SRC_HUMAN".to_owned(),
+                "Proto-oncogene tyrosine-protein kinase Src".to_owned(),
+                TaxId::new(9606),
+                165,
+                75,
+                100,
+                SequenceDelta { start_pos: 0, ops },
+            ),
+        ],
+    })
+    .unwrap();
+    sw.add_cluster(build_single_member_cluster(
+        "PKINASE_TYR",
+        "sp|P00519|ABL1_HUMAN",
+        "Kinase catalytic module",
+        &src_human[119..165],
+        9606,
+    ))
+    .unwrap();
+    sw.finish(&sprot_path).unwrap();
+
+    let pfam_path = dir.join("pfam_src.pvault");
+    let mut pw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::DomainSlice)
+        .with_spool_dir(dir);
+    for (fam_id, acc, slice) in [
+        ("SH3_1", "SRC_HUMAN/20-59", &src_human[19..59]),
+        ("SH2", "SRC_HUMAN/70-109", &src_human[69..109]),
+    ] {
+        pw.add_cluster_with_tiers(
+            build_single_member_cluster(fam_id, acc, fam_id, slice, 9606),
+            &[1u8],
+        )
+        .unwrap();
+    }
+    pw.finish(&pfam_path).unwrap();
+
+    let sprot_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path).unwrap()).unwrap());
+    let pfam_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path).unwrap()).unwrap());
+    let sprot_svc =
+        VaultService::new(Arc::clone(&sprot_reader)).with_domain_vaults(vec![pfam_reader]);
+    (sprot_svc, sprot_reader, src_human)
+}
+
+#[test]
+fn test_wave_a2_seeded_unique_member_promotes_own_cluster_and_exact_parent_domain_projection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sprot_svc, sprot_reader, src_human) = build_src_vs_fgr_audit_fixture(tmp.path());
+
+    let src_sid = sprot_reader
+        .metadata()
+        .lookup_accession("sp|P12931|SRC_HUMAN")
+        .unwrap();
+    let expected_src_cid = sprot_reader
+        .index_view()
+        .cluster_id_for_seq(src_sid)
+        .unwrap();
+    let mut cand_bm = roaring::RoaringBitmap::new();
+    cand_bm.insert(src_sid.get());
+
+    // 1. Singleton WHERE seeding (`accession = 'sp|P12931|SRC_HUMAN'`): promotes SRC_HUMAN's cluster to matched[0],
+    //    preserves `< 90%` centroid-identity construct_fitness abstention, AND projects exact [20, 59] + [70, 109] domains!
+    let mut seeded_q = build_audit_query("", "sprot");
+    seeded_q.candidate_seqs = Some(&cand_bm);
+    let rep = sprot_svc.audit_construct(&seeded_q).unwrap();
+    assert_eq!(
+        rep.chains[0].matched_accession.as_deref(),
+        Some("sp|P12931|SRC_HUMAN")
+    );
+    assert_eq!(rep.chains[0].cluster_id, Some(expected_src_cid.get()));
+    assert!(
+        rep.chains[0].construct_fitness.is_none(),
+        "75% centroid identity on unanchored unique member seed must still abstain from construct_fitness"
+    );
+    assert_eq!(rep.chains[0].domains.len(), 2);
+    assert_eq!(
+        (
+            rep.chains[0].domains[0].start_1based,
+            rep.chains[0].domains[0].end_1based
+        ),
+        (20, 59)
+    );
+    assert_eq!(
+        (
+            rep.chains[0].domains[1].start_1based,
+            rep.chains[0].domains[1].end_1based
+        ),
+        (70, 109)
+    );
+    assert_eq!(rep.chains[0].inter_domain_linkers.len(), 1);
+    assert_eq!(
+        (
+            rep.chains[0].inter_domain_linkers[0].start_1based,
+            rep.chains[0].inter_domain_linkers[0].end_1based
+        ),
+        (60, 69)
+    );
+
+    // 2. Cropped construct FASTA with `>sp|P12931|SRC_HUMAN_crop` header (`residues 15..119`, 105 aa) where
+    //    `FGR_FSVGR` (`110 aa >= 109`) competes in Tier 1: `resolve_preferred_exact_chain_sid` prefers
+    //    exact `sp|P12931|SRC_HUMAN` (`165 aa`), yielding `[6, 45]` and `[56, 95]` with zero 9-aa shift!
+    let cropped_fasta = format!(
+        ">sp|P12931|SRC_HUMAN_crop\n{}",
+        residues_to_string(&src_human[14..119])
+    );
+    let crop_rep = sprot_svc
+        .audit_construct(&build_audit_query(&cropped_fasta, "sprot"))
+        .unwrap();
+    assert_eq!(crop_rep.chains[0].domains.len(), 2);
+    assert_eq!(
+        (
+            crop_rep.chains[0].domains[0].start_1based,
+            crop_rep.chains[0].domains[0].end_1based
+        ),
+        (6, 45)
+    );
+    assert_eq!(
+        (
+            crop_rep.chains[0].domains[1].start_1based,
+            crop_rep.chains[0].domains[1].end_1based
+        ),
+        (56, 95)
+    );
+}

@@ -1999,6 +1999,25 @@ fn test_wave_a2_parallel_beta_sheet_free_thiols_disulfide_guard() {
         ..HseSapInput::new(&sheet_atoms)
     });
     assert_eq!(true_ss_sum.disulfide_pairs.len(), 1);
+
+    // Grazing perpendicular beta-sandwich free thiols in long-range 4.50 < d_Cb <= 5.30 A NeRF band
+    // (1TUP_A Cys124-Cys141: d_Ca = 5.77 A, d_Cb = 4.59 A, proj_i = +1.16 A, proj_j = -0.02 A < 0.12 A inward minimum)
+    // MUST be rejected!
+    sheet_atoms[2].ca = [0.0, 0.0, 0.0];
+    sheet_atoms[2].cb = [1.16, 0.0, 1.00];
+    sheet_atoms[13].ca = [5.77, 0.0, 0.0];
+    sheet_atoms[13].cb = [5.75, 0.0, 1.00];
+    let d_cb_grazing = pvault_3d::nerf::dist(sheet_atoms[2].cb, sheet_atoms[13].cb);
+    assert!((d_cb_grazing - 4.59).abs() < 0.02);
+    let (_, grazing_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&sheet_seq),
+        ..HseSapInput::new(&sheet_atoms)
+    });
+    assert!(
+        grazing_sum.disulfide_pairs.is_empty(),
+        "Grazing perpendicular beta-sandwich free thiols (1TUP_A Cys124-Cys141, d_Cb = {d_cb_grazing:.2} A, proj_j = -0.02 A) must not pair as disulfide: {:?}",
+        grazing_sum.disulfide_pairs
+    );
 }
 
 #[test]

@@ -706,7 +706,9 @@ fn evaluate_disulfide_pair_candidate(
     let ca_dist = ca_sq.sqrt();
     let cb_vec_i = sub(atoms[i].cb, atoms[i].ca);
     let cb_vec_j = sub(atoms[j].cb, atoms[j].ca);
-    let convergent = dot(d_ca, cb_vec_i) > 0.0 && dot(d_ca, cb_vec_j) < 0.0;
+    let proj_i = dot(d_ca, cb_vec_i);
+    let proj_j = dot(d_ca, cb_vec_j);
+    let convergent = proj_i > 0.0 && proj_j < 0.0;
     let non_divergent = cb_dist <= ca_dist + 0.01 || (cb_dist < ca_dist + 0.30 && convergent);
     if !non_divergent {
         return None;
@@ -720,7 +722,11 @@ fn evaluate_disulfide_pair_candidate(
     if cb_dist <= DISULFIDE_CB_CUTOFF_A {
         return convergent.then_some((cb_dist, ca_dist));
     }
-    (cb_dist <= DISULFIDE_CB_NERF_MAX_A && cb_dist < ca_dist + 0.30 && convergent)
+    let min_nerf_inward = 0.12 * ca_dist;
+    (cb_dist <= DISULFIDE_CB_NERF_MAX_A
+        && cb_dist <= ca_dist
+        && proj_i >= min_nerf_inward
+        && proj_j <= -min_nerf_inward)
         .then_some((cb_dist, ca_dist))
 }
 

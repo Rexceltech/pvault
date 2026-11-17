@@ -14,7 +14,7 @@ use super::dto::{
     ConstructDefectKind, ConstructDiagnosticItemDto, ConstructDomainSpanDto,
     ConstructTemplateMutationDto, OrthologBackupDto,
 };
-use super::linkers_orthologs::ChainVaultAnnotations;
+use super::linkers_orthologs::{ChainVaultAnnotations, DomainEvalChainContext};
 use super::projection::AtomConstructProjection;
 use super::surface_and_rescue::{
     Chain3dSurfaceAndContacts, PrecomputedChainSpineCore, RescueEval3dContext,
@@ -587,8 +587,7 @@ impl<S: VaultStorage> VaultService<S> {
         });
         let domains_and_linkers = self.evaluate_chain_domains_and_linkers(
             chain,
-            annotations.matched_seq_id,
-            annotations.matched_accession.as_deref(),
+            DomainEvalChainContext::from_audit(input, &annotations),
             spine,
             target_core_bounds,
         );
