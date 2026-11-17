@@ -57,6 +57,106 @@ fn has_structure_file_extension(s: &str) -> bool {
     false
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawChainWindowInput<'a> {
+    pub chain_id: P3dChainId,
+    pub full_len: u16,
+    pub raw_span_start: u16,
+    pub is_experimental: bool,
+    pub chain_gap_runs: &'a [pvault_core::types::PolymerGapRun],
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CanonicalChainWindow {
+    pub atom_start_0based: u16,
+    pub atom_len: u16,
+    pub canonical_origin_0based: u16,
+}
+
+impl CanonicalChainWindow {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn atom_range(self) -> core::ops::Range<usize> {
+        let s = self.atom_start_0based as usize;
+        s..(s + self.atom_len as usize)
+    }
+}
+
+struct DomainChainEnvelopeAcc {
+    min_c_start: usize,
+    max_c_end: usize,
+    min_expected_canon0: usize,
+    anchor_expected_canon0: usize,
+    anchor_poly_start: usize,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AccessionServiceRankKey {
+    unjoined_fallback: bool,
+    kind_mismatch: bool,
+    match_tier: u8,
+}
+
+type SharedP3dReader = std::sync::Arc<
+    pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+>;
+
+/// Orders multi-vault `(name, VaultService)` targets for accession-based 3D geometry and PDB export
+/// so `FullLengthProtein` vaults precede `DomainSlice` vaults whenever `acc` carries no explicit
+/// `/s1-e1` domain range, while prioritizing vaults with an active 1D or `.p3djoin` match ahead of
+/// unjoined raw `.p3d` fallbacks.
+#[must_use]
+pub fn order_services_for_accession<'a, S: VaultStorage>(
+    targets: &'a [(String, VaultService<S>)],
+    acc: &str,
+) -> Vec<&'a VaultService<S>> {
+    if targets.len() <= 1 {
+        return targets.iter().map(|(_, s)| s).collect();
+    }
+    let trimmed = acc.trim();
+    let prefer_full_length = AccessionDomainQuery::parse(trimmed)
+        .domain_range_1based
+        .is_none();
+    let mut cached_p3d_cid: Option<(&SharedP3dReader, Option<P3dChainId>)> = None;
+    let mut keyed = Vec::with_capacity(targets.len());
+    for (_, svc) in targets {
+        let is_full =
+            svc.reader().entity_kind() == pvault_core::types::VaultEntityKind::FullLengthProtein;
+        let tier = if svc.has_primary_1d_accession_match(trimmed) {
+            0u8
+        } else {
+            let cid_opt = svc.structure_vault().and_then(|p3d| {
+                if let Some((prev_p3d, prev_cid)) = cached_p3d_cid
+                    && std::sync::Arc::ptr_eq(prev_p3d, p3d)
+                {
+                    return prev_cid;
+                }
+                let resolved_cid = p3d.resolve_primary_chain_id_for_selector(trimmed);
+                cached_p3d_cid = Some((p3d, resolved_cid));
+                resolved_cid
+            });
+            if cid_opt.is_some_and(|cid| {
+                svc.p3d_join_bitmaps()
+                    .is_some_and(|j| j.primary_entry_for_chain(cid).is_some())
+            }) {
+                1u8
+            } else {
+                2u8
+            }
+        };
+        keyed.push((
+            AccessionServiceRankKey {
+                unjoined_fallback: tier == 2,
+                kind_mismatch: is_full != prefer_full_length,
+                match_tier: tier,
+            },
+            svc,
+        ));
+    }
+    keyed.sort_by_key(|&(k, _)| k);
+    keyed.into_iter().map(|(_, svc)| svc).collect()
+}
+
 impl<S: VaultStorage> VaultService<S> {
     #[inline]
     fn into_resolved_sequence_ensemble_3d(
@@ -450,59 +550,214 @@ impl<S: VaultStorage> VaultService<S> {
             .map(|r| r.seq_id)
     }
 
+    #[inline]
+    pub(crate) fn has_primary_1d_accession_match(&self, trimmed: &str) -> bool {
+        if let Some(seq_id) = self.reader.metadata().lookup_accession(trimmed)
+            && self
+                .universe_mask()
+                .is_none_or(|u| u.contains(seq_id.get()))
+        {
+            return true;
+        }
+        let prefer_pvault_stem = self.reader.entity_kind()
+            == pvault_core::types::VaultEntityKind::FullLengthProtein
+            || AccessionDomainQuery::parse(trimmed)
+                .domain_range_1based
+                .is_some();
+        prefer_pvault_stem
+            && self
+                .lookup_first_masked_pvault_seq(trimmed, false)
+                .is_some()
+    }
+
+    pub(crate) fn resolve_canonical_p3d_chain_window(
+        &self,
+        join_idx: &super::P3dJoinIndex,
+        input: RawChainWindowInput<'_>,
+    ) -> Option<CanonicalChainWindow> {
+        let e = join_idx.primary_entry_for_chain(input.chain_id)?;
+        let full_len = usize::from(input.full_len);
+        let s0 = usize::from(e.chain_start_0based);
+        let e0 = s0.saturating_add(usize::from(e.chain_atom_len));
+        if e.chain_atom_len == 0 || e0 > full_len {
+            return None;
+        }
+        let primary_sid = SeqId::new(e.pvault_seq_id)?;
+        let explicit_dom = self.explicit_canonical_domain_for_seq(primary_sid);
+        let is_domain_join = explicit_dom.is_some()
+            || self.reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice;
+        if is_domain_join {
+            return self.resolve_domain_slice_canonical_window(
+                join_idx,
+                input,
+                primary_sid,
+                (e, explicit_dom),
+            );
+        }
+        let canonical_origin_0based = if input.is_experimental || e.seq_start_0based > 0 {
+            e.seq_start_0based
+        } else if s0 == 0 && e.chain_atom_len == input.full_len {
+            input.raw_span_start
+        } else {
+            e.seq_start_0based
+        };
+        pvault_core::types::CanonicalSpan0::from_raw(canonical_origin_0based, e.chain_atom_len)?;
+        Some(CanonicalChainWindow {
+            atom_start_0based: e.chain_start_0based,
+            atom_len: e.chain_atom_len,
+            canonical_origin_0based,
+        })
+    }
+
+    fn resolve_domain_slice_canonical_window(
+        &self,
+        join_idx: &super::P3dJoinIndex,
+        input: RawChainWindowInput<'_>,
+        primary_sid: SeqId,
+        (e, explicit_dom): (
+            P3dJoinEntry,
+            Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
+        ),
+    ) -> Option<CanonicalChainWindow> {
+        let dom_s0 = explicit_dom.map_or(0usize, |(s1, _)| usize::from(s1.get() - 1));
+        let expected_canon0 = dom_s0.saturating_add(usize::from(e.seq_start_0based));
+        let poly_c_start = pvault_core::types::polymer_offset_0based_slice(
+            input.chain_gap_runs,
+            usize::from(e.chain_start_0based),
+        );
+        let stored_canon0 = usize::from(input.raw_span_start).saturating_add(poly_c_start);
+        if stored_canon0 == expected_canon0 {
+            return Some(CanonicalChainWindow {
+                atom_start_0based: 0,
+                atom_len: input.full_len,
+                canonical_origin_0based: input.raw_span_start,
+            });
+        }
+        let mut env = DomainChainEnvelopeAcc {
+            min_c_start: usize::from(e.chain_start_0based),
+            max_c_end: usize::from(e.chain_start_0based)
+                .saturating_add(usize::from(e.chain_atom_len)),
+            min_expected_canon0: expected_canon0,
+            anchor_expected_canon0: expected_canon0,
+            anchor_poly_start: poly_c_start,
+        };
+        self.expand_sibling_domain_chain_envelope(join_idx, input, primary_sid, &mut env);
+        let atom_start_0based = u16::try_from(env.min_c_start).ok()?;
+        let atom_len = u16::try_from(env.max_c_end.checked_sub(env.min_c_start)?).ok()?;
+        let canonical_origin_0based = u16::try_from(env.min_expected_canon0).ok()?;
+        pvault_core::types::CanonicalSpan0::from_raw(canonical_origin_0based, atom_len)?;
+        Some(CanonicalChainWindow {
+            atom_start_0based,
+            atom_len,
+            canonical_origin_0based,
+        })
+    }
+
+    fn expand_sibling_domain_chain_envelope(
+        &self,
+        join_idx: &super::P3dJoinIndex,
+        input: RawChainWindowInput<'_>,
+        primary_sid: SeqId,
+        env: &mut DomainChainEnvelopeAcc,
+    ) {
+        let mut visit = |sib_sid: SeqId| {
+            if sib_sid == primary_sid
+                || self
+                    .universe_mask()
+                    .is_some_and(|u| !u.contains(sib_sid.get()))
+            {
+                return;
+            }
+            let Some(sib_e) = join_idx.entry_for_seq_and_chain(sib_sid, input.chain_id) else {
+                return;
+            };
+            let sib_s0 = usize::from(sib_e.chain_start_0based);
+            let sib_e0 = sib_s0.saturating_add(usize::from(sib_e.chain_atom_len));
+            if sib_e.chain_atom_len == 0 || sib_e0 > usize::from(input.full_len) {
+                return;
+            }
+            let sib_dom_s0 = self
+                .explicit_canonical_domain_for_seq(sib_sid)
+                .map_or(0usize, |(s1, _)| usize::from(s1.get() - 1));
+            let sib_expected = sib_dom_s0.saturating_add(usize::from(sib_e.seq_start_0based));
+            let sib_poly =
+                pvault_core::types::polymer_offset_0based_slice(input.chain_gap_runs, sib_s0);
+            if sib_expected.checked_add(env.anchor_poly_start)
+                != env.anchor_expected_canon0.checked_add(sib_poly)
+            {
+                return;
+            }
+            if sib_s0 < env.min_c_start {
+                env.min_c_start = sib_s0;
+                env.min_expected_canon0 = sib_expected;
+            }
+            if sib_e0 > env.max_c_end {
+                env.max_c_end = sib_e0;
+            }
+        };
+
+        if let Some(dom) = self.reader.domain_sidecar()
+            && let Some(pid) = dom.protein_id_for_seq(primary_sid)
+        {
+            let locus_range = dom.protein_locus_range(pid);
+            for (locus_idx, locus) in locus_range.zip(dom.protein_loci(pid)) {
+                if let Some(rep_sid) = SeqId::new(locus.rep_seq_id) {
+                    visit(rep_sid);
+                }
+                if let Ok(lid_u32) = u32::try_from(locus_idx)
+                    && let Some(lid) = pvault_core::types::DomainLocusId::new(lid_u32)
+                {
+                    for &raw_sid in dom.locus_seq_ids(lid) {
+                        if let Some(sib_sid) = SeqId::new(raw_sid) {
+                            visit(sib_sid);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if let Ok(primary_acc) = self.reader.metadata().get_accession(primary_sid) {
+            let stem = AccessionDomainQuery::parse(&primary_acc).stem_without_range;
+            if !stem.is_empty()
+                && let Some(limit) = NonZeroU32::new(64)
+            {
+                for (cand_sid, cand_acc) in
+                    self.reader.metadata().lookup_accession_stem(stem, limit)
+                {
+                    if AccessionDomainQuery::parse(&cand_acc)
+                        .stem_without_range
+                        .eq_ignore_ascii_case(stem)
+                    {
+                        visit(cand_sid);
+                    }
+                }
+            }
+        }
+    }
+
     fn canonicalize_loaded_p3d_chain(
         &self,
         join_idx: &super::P3dJoinIndex,
         mut resolved: pvault_storage::p3d::ResolvedP3dChain,
     ) -> pvault_storage::p3d::ResolvedP3dChain {
-        let Some(e) = join_idx.primary_entry_for_chain(resolved.chain_id) else {
+        let Some(win) = self.resolve_canonical_p3d_chain_window(
+            join_idx,
+            RawChainWindowInput {
+                chain_id: resolved.chain_id,
+                full_len: resolved.span.len_u16(),
+                raw_span_start: resolved.span.start().get(),
+                is_experimental: resolved.source.is_experimental(),
+                chain_gap_runs: &resolved.ensemble.state0.gap_runs,
+            },
+        ) else {
             return resolved;
         };
         let full_len = resolved.span.len();
-        let explicit_dom =
-            SeqId::new(e.pvault_seq_id).and_then(|sid| self.explicit_canonical_domain_for_seq(sid));
-        let is_domain_join = explicit_dom.is_some()
-            || self.reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice;
-        if is_domain_join {
-            let dom_s0 = explicit_dom.map_or(0, |(s1, _)| s1.get() - 1);
-            let expected_canon0 =
-                usize::from(dom_s0).saturating_add(usize::from(e.seq_start_0based));
-            let poly_c_start = pvault_core::types::polymer_offset_0based_slice(
-                &resolved.ensemble.state0.gap_runs,
-                usize::from(e.chain_start_0based),
-            );
-            let stored_canon0 =
-                usize::from(resolved.span.start().get()).saturating_add(poly_c_start);
-            if resolved.source.is_experimental() && stored_canon0 > expected_canon0 {
-                let excess = stored_canon0 - expected_canon0;
-                let c_start = usize::from(e.chain_start_0based);
-                if let Some(trim_atom0) = (0..=c_start.min(full_len)).find(|&k| {
-                    pvault_core::types::polymer_offset_0based_slice(
-                        &resolved.ensemble.state0.gap_runs,
-                        k,
-                    ) >= excess
-                }) && trim_atom0 < full_len
-                    && resolved.slice_to_range(trim_atom0..full_len)
-                {
-                    let _ = resolved.set_canonical_origin_0based(0);
-                }
-            } else if expected_canon0 > stored_canon0
-                && let Ok(new_origin) = u16::try_from(
-                    usize::from(resolved.span.start().get()) + (expected_canon0 - stored_canon0),
-                )
-            {
-                let _ = resolved.set_canonical_origin_0based(new_origin);
-            }
-        } else {
-            let s0 = usize::from(e.chain_start_0based);
-            let e0 = s0.saturating_add(usize::from(e.chain_atom_len));
-            if e.chain_atom_len > 0
-                && e0 <= full_len
-                && ((s0..e0) == (0..full_len) || resolved.slice_to_range(s0..e0))
-                && (resolved.source.is_experimental() || e.seq_start_0based > 0)
-            {
-                let _ = resolved.set_canonical_origin_0based(e.seq_start_0based);
-            }
+        let range = win.atom_range();
+        if (range == (0..full_len) || resolved.slice_to_range(range))
+            && resolved.span.start().get() != win.canonical_origin_0based
+        {
+            let _ = resolved.set_canonical_origin_0based(win.canonical_origin_0based);
         }
         resolved
     }

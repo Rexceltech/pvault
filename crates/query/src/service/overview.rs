@@ -97,8 +97,10 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
+    /// Returns the cached or prebuilt [`P3dJoinIndex`] for this service's companion `.p3d` vault.
     #[inline]
-    pub(crate) fn p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
+    #[must_use]
+    pub fn p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
         if let Some(idx) = self.p3d_join_cache.get() {
             return Some(idx);
         }

@@ -14,7 +14,7 @@ use crate::service::{ConformationFilter, VaultService};
 use pvault_core::types::{P3dChainId, PolymerGapRun, Residue, SeqId, VaultEntityKind};
 use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
 use pvault_storage::metadata::MonotonicRunBitmap;
-use pvault_storage::p3d::{AccessionDomainQuery, LocalP3dMmapStorage, StructureVaultReader};
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::taxonomy::{CladeSelector, TaxPvtaxView};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -588,50 +588,27 @@ fn eval_clade_dual_source<S: VaultStorage>(
 
 fn resolve_canonical_window_for_chain<S: VaultStorage>(
     ctx: &P3dChainEvalCtx<'_, S>,
-    cid: P3dChainId,
-    span_len: u16,
-    raw_span_start: u16,
-) -> (u16, u16, u16) {
-    for &svc in &ctx.relational_services {
-        let Some(join_idx) = svc.p3d_join_bitmaps() else {
-            continue;
-        };
-        let Some(entry) = join_idx.primary_entry_for_chain(cid) else {
-            continue;
-        };
-        let Some(sid) = SeqId::new(entry.pvault_seq_id) else {
-            continue;
-        };
-        let explicit_dom = svc
-            .reader()
-            .metadata()
-            .get_accession(sid)
-            .ok()
-            .and_then(|acc| AccessionDomainQuery::parse(&acc).domain_range_1based);
-        let is_domain_slice =
-            explicit_dom.is_some() || svc.reader().entity_kind() == VaultEntityKind::DomainSlice;
-        if is_domain_slice {
-            let dom_s0 = explicit_dom.map_or(0, |(s1, _)| s1.get() - 1);
-            let expected_s0 = dom_s0.saturating_add(entry.seq_start_0based);
-            if entry.chain_start_0based > expected_s0 {
-                let n_tag = entry.chain_start_0based - expected_s0;
-                if n_tag < span_len {
-                    return (n_tag, span_len - n_tag, raw_span_start);
-                }
+    input: super::structure3d::RawChainWindowInput<'_>,
+) -> super::structure3d::CanonicalChainWindow {
+    for want_full in [true, false] {
+        for &svc in &ctx.relational_services {
+            let is_full = svc.reader().entity_kind() == VaultEntityKind::FullLengthProtein;
+            if is_full != want_full {
+                continue;
             }
-        } else if entry.chain_atom_len > 0
-            && usize::from(entry.chain_start_0based)
-                .saturating_add(usize::from(entry.chain_atom_len))
-                <= usize::from(span_len)
-        {
-            return (
-                entry.chain_start_0based,
-                entry.chain_atom_len,
-                entry.seq_start_0based,
-            );
+            let Some(join_idx) = svc.p3d_join_bitmaps() else {
+                continue;
+            };
+            if let Some(win) = svc.resolve_canonical_p3d_chain_window(join_idx, input) {
+                return win;
+            }
         }
     }
-    (0, span_len, raw_span_start)
+    super::structure3d::CanonicalChainWindow {
+        atom_start_0based: 0,
+        atom_len: input.full_len,
+        canonical_origin_0based: input.raw_span_start,
+    }
 }
 
 fn chain_matches_constellation<S: VaultStorage>(
@@ -649,16 +626,33 @@ fn chain_matches_constellation<S: VaultStorage>(
     if chain_entry.span_len == 0 {
         return Ok(polarity.apply(false));
     }
-    let (start_0based, eff_len, span_start_0based) =
-        resolve_canonical_window_for_chain(ctx, cid, chain_entry.span_len, chain_entry.span_start);
+    let soa_3d = view.soa_3d();
+    let c_idx = cid.get() as usize;
+    let chain_gaps = soa_3d.chain_gap_runs(c_idx);
+    let is_experimental = soa_3d
+        .source(c_idx)
+        .is_some_and(pvault_core::types::StructureSource::is_experimental);
+    let win = resolve_canonical_window_for_chain(
+        ctx,
+        super::structure3d::RawChainWindowInput {
+            chain_id: cid,
+            full_len: chain_entry.span_len,
+            raw_span_start: chain_entry.span_start,
+            is_experimental,
+            chain_gap_runs: chain_gaps,
+        },
+    );
+    let (start_0based, eff_len, span_start_0based) = (
+        win.atom_start_0based,
+        win.atom_len,
+        win.canonical_origin_0based,
+    );
     if !ctx
         .p3d
         .unpack_chain_residues_window(cid, start_0based, eff_len, scratch_res)?
     {
         return Ok(false);
     }
-    let soa_3d = view.soa_3d();
-    let chain_gaps = soa_3d.chain_gap_runs(cid.get() as usize);
     let eff_gaps: &[PolymerGapRun] =
         if chain_gaps.is_empty() || (start_0based == 0 && eff_len == chain_entry.span_len) {
             chain_gaps

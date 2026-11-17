@@ -637,6 +637,66 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .filter(|s| !s.is_empty())
     }
 
+    fn collect_sorted_candidates_for_accession_query(
+        &self,
+        pa: &AccessionDomainQuery<'_>,
+    ) -> Vec<P3dChainId> {
+        let mut candidates = Vec::new();
+        for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
+            for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                if !candidates.contains(&cid) {
+                    candidates.push(cid);
+                }
+            }
+        });
+        if candidates.is_empty()
+            && pa
+                .stem_without_range
+                .bytes()
+                .any(|b| b.is_ascii_lowercase())
+        {
+            let upper = pa.stem_without_range.to_ascii_uppercase();
+            for cid in self.resolve_join(CrossTableJoinKey::ByAccession(&upper)) {
+                if !candidates.contains(&cid) {
+                    candidates.push(cid);
+                }
+            }
+        }
+        if candidates.is_empty() && !pa.stem_without_range.is_empty() {
+            self.metadata().for_each_accession_prefix_seq_id(
+                pa.stem_without_range,
+                NonZeroU32::MIN,
+                |sid| {
+                    if let Some(cid) = P3dChainId::new(sid.get())
+                        && !candidates.contains(&cid)
+                    {
+                        candidates.push(cid);
+                    }
+                },
+            );
+        }
+        let target_dom_len = pa
+            .domain_range_1based
+            .map(|(s1, e1)| e1.get().saturating_sub(s1.get()).saturating_add(1));
+        self.sort_p3d_candidates_by_priority(&mut candidates, target_dom_len);
+        candidates
+    }
+
+    /// Resolves the highest-priority [`P3dChainId`] for a selector (`"chain_0"`, `"6S9Z_A"`,
+    /// `"1M17_A/21-50"`, `"P00533"`) in $O(\log N)$ metadata time with zero `.p3d.pack` I/O.
+    #[must_use]
+    pub fn resolve_primary_chain_id_for_selector(&self, selector: &str) -> Option<P3dChainId> {
+        match P3dChainSelector::parse(selector)? {
+            P3dChainSelector::ByChainId(cid) => self.index_view().chain_entry(cid).map(|_| cid),
+            P3dChainSelector::ByAccession(trimmed) => {
+                let pa = AccessionDomainQuery::parse(trimmed);
+                self.collect_sorted_candidates_for_accession_query(&pa)
+                    .into_iter()
+                    .next()
+            }
+        }
+    }
+
     /// Resolves and loads a `.p3d` chain from a strongly-typed [`P3dChainSelector`].
     pub fn resolve_and_load_chain_by_p3d_selector(
         &self,
@@ -651,32 +711,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             }
             P3dChainSelector::ByAccession(trimmed) => {
                 let pa = AccessionDomainQuery::parse(trimmed);
-                let mut candidates = Vec::new();
-                for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
-                    for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                        if !candidates.contains(&cid) {
-                            candidates.push(cid);
-                        }
-                    }
-                });
-                if candidates.is_empty() && !pa.stem_without_range.is_empty() {
-                    self.metadata().for_each_accession_prefix_seq_id(
-                        pa.stem_without_range,
-                        NonZeroU32::MIN,
-                        |sid| {
-                            if let Some(cid) = P3dChainId::new(sid.get())
-                                && !candidates.contains(&cid)
-                            {
-                                candidates.push(cid);
-                            }
-                        },
-                    );
-                }
-
-                let target_dom_len = pa
-                    .domain_range_1based
-                    .map(|(s1, e1)| e1.get().saturating_sub(s1.get()).saturating_add(1));
-                self.sort_p3d_candidates_by_priority(&mut candidates, target_dom_len);
+                let candidates = self.collect_sorted_candidates_for_accession_query(&pa);
                 let view = self.index_view();
 
                 for cid in candidates {

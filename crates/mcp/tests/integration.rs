@@ -2142,3 +2142,131 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
     assert!(ambig_err.to_string().contains("explicit role indices"));
     Ok(())
 }
+
+fn build_mcp_multi_vault_measure_server(
+    tmp: &tempfile::TempDir,
+) -> anyhow::Result<McpServer<LocalMmapStorage>> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence_with_gaps;
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, PfamTier, PolymerGapRun, Residue, StructureSource,
+        TaxId, TopologyMode,
+    };
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+
+    let egfr_seq = "MRPSGTAGAALLALLAALCPKETEFKKIKVLGSGAFGTVYKGLWIPEGEKVKIPVAIKEL";
+    let tagged_1m17_str = format!("GSHMA{}{}", &egfr_seq[20..30], &egfr_seq[34..50]);
+    let res_1m17: Vec<Residue> = tagged_1m17_str
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res_1m17.len()];
+    let atoms = synthesize_ideal_backbone(&res_1m17, &ang);
+    let gaps = [PolymerGapRun::new(15, 4)];
+    let frame = AnchoredTorsionFrame::from_cartesian_with_gaps(&res_1m17, &atoms, None, &gaps)?;
+
+    let p3d_path = tmp.path().join("structures.p3d");
+    let mut pw = StructureVaultWriter::new();
+    pw.add_chain(P3dChainInput {
+        accession: "1M17_A".to_owned(),
+        secondary_accession: Some("P00533".to_owned()),
+        description: "Tagged EGFR kinase crystal".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: res_1m17.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(res_1m17.len())?).unwrap(),
+        resolution: ExperimentalResolution::from_hundredths(260),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 44,
+        col1_worst_quality_q: 56,
+        states_3di: extract_3di_sequence_with_gaps(&atoms, &gaps),
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(&p3d_path)?;
+    let p3d = std::sync::Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    let pfam_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Pkinase_Tyr\n#=GF AC PF07714.1\nP00533/21-46 {}\n//\n",
+        &egfr_seq[20..46]
+    );
+    let pfam_path = tmp.path().join("pfam_a.pvault");
+    let mut fw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| {
+        let tiers = vec![PfamTier::Seed as u8; c.members.len()];
+        fw.add_cluster_with_tiers(c, &tiers)
+    })?;
+    fw.finish(&pfam_path)?;
+
+    let pad60 = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let sprot_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID EgfrFull\n#=GF AC PF90001.1\nsp|P00533|EGFR_HUMAN {egfr_seq}\n//\n# STOCKHOLM 1.0\n#=GF ID Pad60\n#=GF AC PF90002.1\nsp|Q99999|PAD_HUMAN {pad60}\n//\n"
+    );
+    let sprot_path = tmp.path().join("sprot2503.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sprot_sto.as_bytes()), |c| sw.add_cluster(c))?;
+    sw.finish(&sprot_path)?;
+
+    let pfam_reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+    let sprot_reader =
+        std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path)?)?);
+    Ok(McpServer::with_shared(std::sync::Arc::clone(&pfam_reader))
+        .with_default_vault_name("pfam_a")
+        .with_structure_vault(std::sync::Arc::clone(&p3d))
+        .with_named_vault(
+            "pfam_a",
+            pvault_query::service::VaultService::new(pfam_reader)
+                .with_structure_vault(std::sync::Arc::clone(&p3d)),
+        )
+        .with_named_vault(
+            "sprot2503",
+            pvault_query::service::VaultService::new(sprot_reader).with_structure_vault(p3d),
+        ))
+}
+
+#[test]
+fn test_mcp_measure_3d_geometry_multi_vault_full_length_first_and_domain_slice_tag_stripping()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut server = build_mcp_multi_vault_measure_server(&tmp)?;
+    let pdb_out = tmp.path().join("p00533_all.pdb");
+    let res_all = server.call_tool(
+        "pvault_measure_3d_geometry",
+        &json!({
+            "vault": "all",
+            "accession": "P00533",
+            "residue_pairs": [[21, 49]],
+            "output_pdb_path": pdb_out.to_str().unwrap()
+        }),
+    )?;
+    assert_eq!(res_all["accession"], "sp|P00533|EGFR_HUMAN");
+    assert_eq!(res_all["canonical_span"]["start"], 21);
+    assert_eq!(res_all["canonical_span"]["end"], 50);
+    assert_eq!(res_all["pair_distances"][0]["r1"], 21);
+    assert_eq!(res_all["pair_distances"][0]["r2"], 49);
+    assert!(res_all["spatial_conservation"].is_object());
+    let pdb_contents = std::fs::read_to_string(&pdb_out)?;
+    assert!(
+        pdb_contents.contains("LYS A  21") && pdb_contents.contains("GLU A  49"),
+        "exported PDB via vault=all must use FullLengthProtein 21..=50 span, got:\n{pdb_contents}"
+    );
+
+    let oob_pfam = server
+        .call_tool(
+            "pvault_measure_3d_geometry",
+            &json!({
+                "vault": "pfam_a",
+                "accession": "1M17_A",
+                "residue_pairs": [[16, 25]]
+            }),
+        )
+        .expect_err("1M17_A residue 16 on pfam_a must fail with OutOfCanonicalSpan");
+    assert!(oob_pfam.to_string().contains("canonical span"));
+    Ok(())
+}

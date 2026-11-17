@@ -179,34 +179,12 @@ impl<S: VaultStorage> McpServer<S> {
                 (svc, dto)
             }
             pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
-                let mut found = None;
-                let mut last_err = None;
-                for (_, cand_svc) in &resolved.targets {
-                    match cand_svc.measure_3d_by_accession_with_constellation(
-                        acc,
-                        contact_pairs.clone(),
-                        parsed_constellation.clone(),
-                    ) {
-                        Ok(d) => {
-                            found = Some((cand_svc.clone(), d));
-                            break;
-                        }
-                        Err(e) => {
-                            if e.downcast_ref::<pvault_storage::p3d::GeometryCoordError>()
-                                .is_some()
-                            {
-                                return Err(e);
-                            }
-                            last_err = Some(e);
-                        }
-                    }
-                }
-                if let Some(pair) = found {
-                    pair
-                } else {
-                    return Err(last_err
-                        .unwrap_or_else(|| anyhow::anyhow!("3D structure not found for '{acc}'")));
-                }
+                measure_3d_geometry_by_accession(
+                    &resolved.targets,
+                    acc,
+                    &contact_pairs,
+                    parsed_constellation.as_ref(),
+                )?
             }
         };
         if let Some(ref mut sc) = dto.spatial_conservation {
@@ -228,7 +206,7 @@ impl<S: VaultStorage> McpServer<S> {
                     svc.export_sequence_pdb(seq_id, params.state_idx)?
                 }
                 pvault_query::service::Measure3dTarget::ByAccession(ref acc) => {
-                    svc.export_pdb_by_accession(acc, params.state_idx)?
+                    export_sequence_pdb_by_accession(&resolved.targets, acc, params.state_idx)?
                 }
             };
             let pdb_len = pdb_text.len();
@@ -278,6 +256,58 @@ impl<S: VaultStorage> McpServer<S> {
             "hits": res.dto.hits,
         }))
     }
+}
+
+fn measure_3d_geometry_by_accession<S: VaultStorage>(
+    targets: &[(String, pvault_query::service::VaultService<S>)],
+    acc: &str,
+    contact_pairs: &[ResidueContactQuery],
+    parsed_constellation: Option<&pvault_query::service::ConstellationSpec>,
+) -> anyhow::Result<(
+    pvault_query::service::VaultService<S>,
+    pvault_query::service::Geometry3dReportDto,
+)> {
+    let mut last_err = None;
+    for cand_svc in pvault_query::service::order_services_for_accession(targets, acc) {
+        match cand_svc.measure_3d_by_accession_with_constellation(
+            acc,
+            contact_pairs.to_vec(),
+            parsed_constellation.cloned(),
+        ) {
+            Ok(dto) => return Ok((cand_svc.clone(), dto)),
+            Err(e) => {
+                if e.downcast_ref::<pvault_storage::p3d::GeometryCoordError>()
+                    .is_some()
+                {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("3D structure not found for '{acc}'")))
+}
+
+fn export_sequence_pdb_by_accession<S: VaultStorage>(
+    targets: &[(String, pvault_query::service::VaultService<S>)],
+    acc: &str,
+    state_idx: u16,
+) -> anyhow::Result<String> {
+    let mut last_err = None;
+    for cand_svc in pvault_query::service::order_services_for_accession(targets, acc) {
+        match cand_svc.export_pdb_by_accession(acc, state_idx) {
+            Ok(pdb) => return Ok(pdb),
+            Err(e) => {
+                if e.downcast_ref::<pvault_storage::p3d::GeometryCoordError>()
+                    .is_some()
+                {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("3D structure not found for '{acc}'")))
 }
 
 fn parse_mcp_residue_contact_pairs(

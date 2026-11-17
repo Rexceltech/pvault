@@ -2108,3 +2108,221 @@ fn test_6s9z_reverse_tag_stripping_and_1m17_polymer_gap_geometry_coord_error() -
     }
     Ok(())
 }
+
+type DomainTagConstFixture = (
+    Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>,
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+);
+
+fn build_domain_tag_const_p3d(
+    p3d_path: &std::path::Path,
+    egfr_no_his: &str,
+    src_multi: &str,
+) -> anyhow::Result<Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::{extract_3di_sequence, extract_3di_sequence_with_gaps};
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, PolymerGapRun, StructureSource,
+    };
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use std::f32::consts::PI;
+
+    let m17_str = format!("GSHMA{}{}", &egfr_no_his[20..30], &egfr_no_his[34..50]);
+    let gap_m17 = [PolymerGapRun::new(15, 4)];
+    let src_tagged_str = format!("GSHMA{}LEHHHHHH", &src_multi[20..80]);
+    let cleaved_met1_str = format!("GSPEF{}", &egfr_no_his[1..58]);
+
+    let mut pw = StructureVaultWriter::new();
+    for (acc, sec, s, start0, src, gaps) in [
+        (
+            "1M17_A",
+            Some("P00533"),
+            m17_str.as_str(),
+            0u16,
+            StructureSource::WwPdb,
+            &gap_m17[..],
+        ),
+        (
+            "2SRC_A",
+            Some("P12931"),
+            src_tagged_str.as_str(),
+            0u16,
+            StructureSource::WwPdb,
+            &[][..],
+        ),
+        (
+            "AF-P00533-F1",
+            Some("P00533"),
+            egfr_no_his,
+            0u16,
+            StructureSource::AfdbSwissProt,
+            &[][..],
+        ),
+        (
+            "1TUP_A",
+            Some("P04637"),
+            &egfr_no_his[19..51],
+            19u16,
+            StructureSource::WwPdb,
+            &[][..],
+        ),
+        (
+            "6S9Z_A",
+            Some("P00918"),
+            cleaved_met1_str.as_str(),
+            0u16,
+            StructureSource::WwPdb,
+            &[][..],
+        ),
+    ] {
+        let res: Vec<Residue> = s.bytes().filter_map(Residue::from_ascii).collect();
+        let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &ang);
+        let frame = AnchoredTorsionFrame::from_cartesian_with_gaps(&res, &atoms, None, gaps)?;
+        let s3di = if gaps.is_empty() {
+            extract_3di_sequence(&atoms)
+        } else {
+            extract_3di_sequence_with_gaps(&atoms, gaps)
+        };
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: sec.map(str::to_owned),
+            description: format!("Chain {acc}"),
+            tax_id: TaxId::new(9606),
+            residues: res.clone(),
+            span: CanonicalSpan0::from_raw(start0, u16::try_from(res.len())?).unwrap(),
+            resolution: src
+                .is_experimental()
+                .then(|| ExperimentalResolution::from_hundredths(200))
+                .flatten(),
+            source: src,
+            col0_quality_q: if src.is_experimental() { 36 } else { 92 },
+            col1_worst_quality_q: if src.is_experimental() { 48 } else { 86 },
+            states_3di: s3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open_path(p3d_path)?))
+}
+
+fn build_domain_tag_const_fixture(
+    tmp: &tempfile::TempDir,
+) -> anyhow::Result<DomainTagConstFixture> {
+    use pvault_core::types::PfamTier;
+
+    let egfr_no_his = "MRPSGTAGAALLALLAALCPKETEFKKIKVLGSGAFGTVYKGLWIPEGEKVKIPVAIKEL";
+    assert_eq!(egfr_no_his.len(), 60);
+    assert!(!egfr_no_his[20..50].contains('H'));
+    let src_multi = concat!(
+        "MGSNKSKPKDASQRRRSLEP",
+        "AENVHGAGGGAFPASQTPSK",
+        "PASADGHRGPSAAFAPAAAE",
+        "PKLFGGFNSSDTVTSPQRAG",
+        "PLAGGVTTFV"
+    );
+    let p3d = build_domain_tag_const_p3d(
+        &tmp.path().join("dom_tag_const.p3d"),
+        egfr_no_his,
+        src_multi,
+    )?;
+
+    let pfam_sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID Pkinase_Tyr\n#=GF AC PF07714.1\n",
+            "P00533/21-46 {egfr_dom}\nP04637/21-46 {egfr_dom}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID SH3_1\n#=GF AC PF00018.1\nP12931/21-45 {src_d1}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID SH2\n#=GF AC PF00017.1\nP12931/56-80 {src_d2}\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID CleavedMet1\n#=GF AC PF00194.1\nP00918/4-55 {cah_dom}\n//\n",
+        ),
+        egfr_dom = &egfr_no_his[20..46],
+        src_d1 = &src_multi[20..45],
+        src_d2 = &src_multi[55..80],
+        cah_dom = &egfr_no_his[3..55],
+    );
+    let pfam_path = tmp.path().join("pfam_a.pvault");
+    let mut fw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| {
+        let tiers = vec![PfamTier::Seed as u8; c.members.len()];
+        fw.add_cluster_with_tiers(c, &tiers)
+    })?;
+    fw.finish(&pfam_path)?;
+    let pfam_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+    assert!(pfam_reader.domain_sidecar().is_some());
+
+    let sprot_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID EgfrFull\n#=GF AC PF90001.1\nsp|P00533|EGFR_HUMAN {egfr_no_his}\n//\n"
+    );
+    let sprot_path = tmp.path().join("sprot.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sprot_sto.as_bytes()), |c| sw.add_cluster(c))?;
+    sw.finish(&sprot_path)?;
+    let sprot_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path)?)?);
+
+    let pfam_svc = VaultService::new(pfam_reader).with_structure_vault(Arc::clone(&p3d));
+    let sprot_svc = VaultService::new(sprot_reader).with_structure_vault(Arc::clone(&p3d));
+    Ok((p3d, pfam_svc, sprot_svc))
+}
+
+#[test]
+fn test_domain_slice_tag_stripping_multi_domain_envelope_and_constellation_parity()
+-> anyhow::Result<()> {
+    use crate::service::eval_p3d_chain_filter_expr;
+    use pvault_storage::p3d::GeometryCoordError;
+
+    let tmp = tempfile::tempdir()?;
+    let (p3d, pfam_svc, sprot_svc) = build_domain_tag_const_fixture(&tmp)?;
+
+    let pairs_16_25 = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("16:25")?;
+    let err_16 = pfam_svc
+        .measure_3d_by_accession_with_constellation("1M17_A", pairs_16_25, None)
+        .expect_err("synthetic GSHMA residue 16 must fail with OutOfCanonicalSpan on pfam_a");
+    assert_eq!(
+        err_16.downcast_ref::<GeometryCoordError>(),
+        Some(&GeometryCoordError::OutOfCanonicalSpan {
+            requested_1based: 16,
+            span_start_1based: 21,
+            span_end_1based: 46,
+        })
+    );
+
+    let resolved_src = pfam_svc.resolve_and_load_p3d_chain_canonical("2SRC_A", false)?;
+    assert_eq!(resolved_src.residues.len(), 60);
+    assert_eq!(resolved_src.span.start_1based(), 21);
+    assert_eq!(resolved_src.span.end_1based(), 80);
+
+    let resolved_af = pfam_svc.resolve_and_load_p3d_chain_canonical("AF-P00533-F1", false)?;
+    assert_eq!(resolved_af.residues.len(), 60);
+    assert_eq!(resolved_af.span.start_1based(), 1);
+    let resolved_tup = pfam_svc.resolve_and_load_p3d_chain_canonical("1TUP_A", false)?;
+    assert_eq!(resolved_tup.residues.len(), 32);
+    assert_eq!(resolved_tup.span.start_1based(), 20);
+    let resolved_cleaved = pfam_svc.resolve_and_load_p3d_chain_canonical("6S9Z_A", false)?;
+    assert_eq!(resolved_cleaved.residues.len(), 52);
+    assert_eq!(resolved_cleaved.span.start_1based(), 4);
+    assert_eq!(resolved_cleaved.span.end_1based(), 55);
+
+    let pos_expr = FilterExpr::parse("triad = '21K-22E:1.0..45.0'")?;
+    assert!(
+        eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc], &pos_expr)?.contains(0),
+        "1M17_A (chain 0) must match canonical 21K-22E under pfam_a"
+    );
+    for expr_str in ["triad = 'H-K:1.0..45.0'", "triad = '18H-22E:1.0..45.0'"] {
+        let expr = FilterExpr::parse(expr_str)?;
+        let bm_pfam_only = eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc], &expr)?;
+        assert!(
+            !bm_pfam_only.contains(0),
+            "1M17_A (chain 0) must NOT match synthetic GSHMA His under pfam_a alone for `{expr_str}`"
+        );
+        let bm_pfam_then_sprot = eval_p3d_chain_filter_expr(&p3d, &[&pfam_svc, &sprot_svc], &expr)?;
+        assert!(
+            !bm_pfam_then_sprot.contains(0),
+            "1M17_A (chain 0) must NOT match synthetic GSHMA His under [pfam_a, sprot] for `{expr_str}`"
+        );
+    }
+    Ok(())
+}

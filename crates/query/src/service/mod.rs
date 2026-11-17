@@ -84,6 +84,7 @@ pub use p3d_join_cache::{
     P3dJoinSidecarRefreshStats, p3djoin_companion_path, save_p3djoin_sidecar,
     try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
+pub use structure3d::order_services_for_accession;
 
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -117,12 +118,15 @@ impl P3dJoinIndex {
         self.chain_to_seq_id.seq_id_for_chain(chain_id)
     }
 
-    /// Resolves `chain_id` to its primary [`P3dJoinEntry`] in $O(\log K)$ (`~20 ns`) via `chain_to_seq_id` + binary search.
+    /// Looks up the certified [`P3dJoinEntry`] for `(seq_id, chain_id)` in $O(\log K)$ (`~20 ns`) with zero heap allocation.
     #[inline]
     #[must_use]
-    pub fn primary_entry_for_chain(&self, chain_id: P3dChainId) -> Option<P3dJoinEntry> {
-        let sid = self.seq_id_for_chain(chain_id)?;
-        let raw_id = sid.get();
+    pub fn entry_for_seq_and_chain(
+        &self,
+        seq_id: SeqId,
+        chain_id: P3dChainId,
+    ) -> Option<P3dJoinEntry> {
+        let raw_id = seq_id.get();
         let mut idx = self.seq_to_chain.partition_point_seq_id(raw_id);
         while let Some(entry) = self.seq_to_chain.entry_at(idx) {
             if entry.pvault_seq_id != raw_id {
@@ -134,6 +138,14 @@ impl P3dJoinIndex {
             idx += 1;
         }
         None
+    }
+
+    /// Resolves `chain_id` to its primary [`P3dJoinEntry`] in $O(\log K)$ (`~20 ns`) via `chain_to_seq_id` + binary search.
+    #[inline]
+    #[must_use]
+    pub fn primary_entry_for_chain(&self, chain_id: P3dChainId) -> Option<P3dJoinEntry> {
+        let sid = self.seq_id_for_chain(chain_id)?;
+        self.entry_for_seq_and_chain(sid, chain_id)
     }
 
     /// Projects a `.pvault` `SeqId` `RoaringBitmap` (intersected with `universe_mask` if present)
