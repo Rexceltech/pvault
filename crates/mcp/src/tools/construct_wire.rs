@@ -226,6 +226,8 @@ pub(super) struct McpChainViabilityWire {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) putative_nglyc_positions: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) recommended_variants: Vec<SynthesizedConstructVariantDto>,
@@ -278,6 +280,7 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             soluble_core_crop: Some(c.soluble_core_crop),
             domains: c.domains,
             template_mutations: c.template_mutations,
+            putative_nglyc_positions: c.putative_nglyc_positions,
             inter_domain_linkers: c.inter_domain_linkers,
             recommended_variants: c.recommended_variants,
             violations: c.violations,
@@ -476,6 +479,8 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
         ch.domains.truncate(if is_single_chain { 4 } else { 2 });
         ch.template_mutations
             .truncate(if is_single_chain { 4 } else { 2 });
+        ch.putative_nglyc_positions
+            .truncate(if is_single_chain { 8 } else { 4 });
         ch.chemical_liabilities
             .truncate(if is_single_chain { 4 } else { 2 });
         ch.liability_motifs
@@ -549,6 +554,7 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
         ch.inter_domain_linkers.truncate(2);
         ch.domains.truncate(2);
         ch.template_mutations.truncate(2);
+        ch.putative_nglyc_positions.truncate(4);
         ch.chemical_liabilities.clear();
         ch.liability_motifs.clear();
         ch.compartment_hints.truncate(1);
@@ -606,6 +612,7 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
         ch.inter_domain_linkers.clear();
         ch.domains.clear();
         ch.template_mutations.clear();
+        ch.putative_nglyc_positions.clear();
         ch.compartment_hints.clear();
         ch.cofactor_hints.clear();
         if let Some(ref mut crop) = ch.soluble_core_crop {
@@ -725,6 +732,7 @@ mod tests {
             soluble_core_crop: crop,
             domains: Vec::new(),
             template_mutations: Vec::new(),
+            putative_nglyc_positions: Vec::new(),
             inter_domain_linkers: Vec::new(),
             recommended_variants: Vec::new(),
             violations: Vec::new(),

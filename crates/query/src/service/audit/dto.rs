@@ -374,6 +374,8 @@ pub struct ChainViabilityDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub template_mutations: Vec<ConstructTemplateMutationDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub putative_nglyc_positions: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommended_variants: Vec<SynthesizedConstructVariantDto>,

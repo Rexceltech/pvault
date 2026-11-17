@@ -1364,6 +1364,7 @@ fn assemble_and_finalize_chain_viability(
         soluble_core_crop: parts.soluble_core_crop,
         domains: parts.domains,
         template_mutations: parts.template_mutations,
+        putative_nglyc_positions: nglyc_spans.iter().map(|&[s, _]| s).collect(),
         inter_domain_linkers: parts.inter_domain_linkers,
         recommended_variants: Vec::new(),
         violations: evo_3d.violations,
@@ -2363,6 +2364,8 @@ fn build_cropped_chain_viability_view(
         .retain(|dom| dom.start_1based >= cs && dom.end_1based <= ce);
     view.template_mutations
         .retain(|m| m.pos_1based >= cs && m.pos_1based <= ce);
+    view.putative_nglyc_positions
+        .retain(|&p| p >= cs && p <= ce);
     view.inter_domain_linkers
         .retain(|lnk| lnk.start_1based >= cs && lnk.end_1based <= ce);
     view.violations
