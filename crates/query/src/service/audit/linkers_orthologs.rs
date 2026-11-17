@@ -5,7 +5,9 @@ use super::super::VaultService;
 use super::super::colabfold::extract_bracket_tag;
 use super::chain_eval::PrecomputedChainSpine;
 use super::domak_3d::segment_construct_domains_domak_3d;
-use super::dto::OrthologBackupDto;
+use super::dto::{
+    ConstructDomainSource, ConstructDomainSpanDto, ConstructTemplateMutationDto, OrthologBackupDto,
+};
 use crate::colabfold::{
     MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle,
     extract_canonical_query_accession,
@@ -147,15 +149,74 @@ fn project_canonical_domains_with_parent(
     out
 }
 
+pub(super) struct ChainDomainsAndLinkers {
+    pub(super) domains: Vec<ConstructDomainSpanDto>,
+    pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
+    pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
+}
+
+pub(super) fn normalize_non_overlapping_domain_spans(
+    raw_spans: Vec<[u16; 2]>,
+    seq_len: usize,
+) -> Vec<[u16; 2]> {
+    let max_pos = u16::try_from(seq_len).unwrap_or(u16::MAX);
+    if max_pos == 0 {
+        return Vec::new();
+    }
+    let mut clamped: Vec<[u16; 2]> = raw_spans
+        .into_iter()
+        .filter_map(|[s, e]| {
+            let cs = s.max(1).min(max_pos);
+            let ce = e.min(max_pos);
+            (cs <= ce).then_some([cs, ce])
+        })
+        .collect();
+    clamped.sort_unstable();
+    let mut out: Vec<[u16; 2]> = Vec::with_capacity(clamped.len());
+    for span in clamped {
+        if let Some(prev) = out.last()
+            && span[0] <= prev[1]
+        {
+            continue;
+        }
+        out.push(span);
+    }
+    out
+}
+
+fn build_domain_span_dtos(
+    spans: &[[u16; 2]],
+    source: Option<ConstructDomainSource>,
+) -> Vec<ConstructDomainSpanDto> {
+    let Some(src) = source else {
+        return Vec::new();
+    };
+    spans
+        .iter()
+        .enumerate()
+        .map(
+            |(idx, &[start_1based, end_1based])| ConstructDomainSpanDto {
+                start_1based,
+                end_1based,
+                source: src,
+                label: format!("Domain {}", idx + 1),
+            },
+        )
+        .collect()
+}
+
+const MIN_TEMPLATE_IDENTITY_PCT: usize = 90;
+const MAX_TEMPLATE_SUBSTITUTIONS: usize = 8;
+
 impl<S: VaultStorage> VaultService<S> {
-    pub(super) fn evaluate_chain_inter_domain_linkers(
+    pub(super) fn evaluate_chain_domains_and_linkers(
         &self,
         chain: &ParsedFastaChain,
         matched_seq_id: Option<u32>,
         matched_accession: Option<&str>,
         spine: &PrecomputedChainSpine,
         target_core_bounds: [u16; 2],
-    ) -> Vec<InterDomainLinkerAuditDto> {
+    ) -> ChainDomainsAndLinkers {
         let mut records = matched_seq_id
             .and_then(SeqId::new)
             .map(|sid| self.resolve_domain_records_for_seq_id(sid))
@@ -180,24 +241,36 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
 
-        let mut projected_spans = if records.len() >= 2 {
-            self.project_domain_records_onto_construct(
+        let mut domain_source = None;
+        let mut raw_spans = if records.len() >= 2 {
+            let spans = self.project_domain_records_onto_construct(
                 &records,
                 &chain.residues,
                 matched_seq_id,
                 spine,
-            )
+            );
+            if spans.len() >= 2 {
+                domain_source = Some(ConstructDomainSource::PfamPdom);
+            }
+            spans
         } else {
             Vec::new()
         };
-        if projected_spans.len() < 2
+        if raw_spans.len() < 2
             && let (Some(p3d), Some(proj)) = (
                 spine.pre_resolved_3d.as_ref(),
                 spine.core.projection.as_ref(),
             )
         {
-            projected_spans = segment_construct_domains_domak_3d(p3d, proj, chain.residues.len());
+            raw_spans = segment_construct_domains_domak_3d(p3d, proj, chain.residues.len());
+            if raw_spans.len() >= 2 {
+                domain_source = Some(ConstructDomainSource::Domak3d);
+            }
         }
+
+        let projected_spans =
+            normalize_non_overlapping_domain_spans(raw_spans, chain.residues.len());
+        let domains = build_domain_span_dtos(&projected_spans, domain_source);
 
         let ca_coords: Option<Vec<Option<[f32; 3]>>> = spine
             .pre_resolved_3d
@@ -229,7 +302,91 @@ impl<S: VaultStorage> VaultService<S> {
         if core_e > 0 && core_s <= core_e {
             linkers.retain(|lnk| lnk.start_1based >= core_s && lnk.end_1based <= core_e);
         }
-        linkers
+        let template_mutations =
+            self.evaluate_chain_template_mutations(&chain.residues, matched_seq_id);
+        ChainDomainsAndLinkers {
+            domains,
+            template_mutations,
+            inter_domain_linkers: linkers,
+        }
+    }
+
+    /// Computes exact point substitutions relative to `matched_seq_id` under `INV-SCHEMATIC-3`:
+    /// identity >= 90%, <= 8 substitutions, and zero internal indels in the aligned core.
+    pub(super) fn evaluate_chain_template_mutations(
+        &self,
+        construct_residues: &[Residue],
+        matched_seq_id: Option<u32>,
+    ) -> Vec<ConstructTemplateMutationDto> {
+        let Some(sid) = matched_seq_id.and_then(SeqId::new) else {
+            return Vec::new();
+        };
+        if construct_residues.is_empty() || construct_residues.len() > usize::from(u16::MAX) {
+            return Vec::new();
+        }
+        let mut cluster_cache = None;
+        let mut ref_seq = Vec::new();
+        if self
+            .reader
+            .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut ref_seq)
+            .is_err()
+            || ref_seq.is_empty()
+        {
+            return Vec::new();
+        }
+        let proj = FrameProjection::<Member, Construct>::build(&ref_seq, construct_residues);
+        let Some((first_q, first_r)) = (0..construct_residues.len()).find_map(|q| {
+            proj.project_back_raw_0based(q)
+                .map(|r| (q, usize::from(r.get())))
+        }) else {
+            return Vec::new();
+        };
+        let Some((last_q, last_r)) = (0..construct_residues.len()).rev().find_map(|q| {
+            proj.project_back_raw_0based(q)
+                .map(|r| (q, usize::from(r.get())))
+        }) else {
+            return Vec::new();
+        };
+        let aligned_len = last_q.saturating_sub(first_q).saturating_add(1);
+        if aligned_len == 0 || last_r.saturating_sub(first_r).saturating_add(1) != aligned_len {
+            return Vec::new();
+        }
+
+        let mut matches = 0usize;
+        let mut mutations = Vec::new();
+        for (offset, q_idx) in (first_q..=last_q).enumerate() {
+            let expected_r = first_r + offset;
+            let Some(mapped_r) = proj.project_back_raw_0based(q_idx) else {
+                return Vec::new();
+            };
+            if usize::from(mapped_r.get()) != expected_r {
+                return Vec::new();
+            }
+            let r_res = ref_seq[expected_r];
+            let q_res = construct_residues[q_idx];
+            if r_res == q_res {
+                matches += 1;
+            } else {
+                let ref_ch = char::from(r_res.to_ascii_upper());
+                let alt_ch = char::from(q_res.to_ascii_upper());
+                let Some(pos_1based) = u16::try_from(q_idx + 1).ok() else {
+                    return Vec::new();
+                };
+                mutations.push(ConstructTemplateMutationDto {
+                    pos_1based,
+                    ref_residue: ref_ch,
+                    alt_residue: alt_ch,
+                    hgvs_short: format!("{ref_ch}{pos_1based}{alt_ch}"),
+                });
+                if mutations.len() > MAX_TEMPLATE_SUBSTITUTIONS {
+                    return Vec::new();
+                }
+            }
+        }
+        if matches.saturating_mul(100) < aligned_len.saturating_mul(MIN_TEMPLATE_IDENTITY_PCT) {
+            return Vec::new();
+        }
+        mutations
     }
 
     fn project_domain_records_onto_construct(

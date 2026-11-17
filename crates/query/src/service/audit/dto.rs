@@ -305,6 +305,36 @@ pub struct ConstructColumnViolationDto {
     pub severity_tier: ViolationSeverityTier,
 }
 
+/// Provenance source for a resolved construct domain span (`INV-SCHEMATIC-2`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstructDomainSource {
+    PfamPdom = 1,
+    Domak3d = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<ConstructDomainSource>() == 1);
+
+/// Conservative, provenance-badged 1-based domain span in the expressed construct frame.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstructDomainSpanDto {
+    pub start_1based: u16,
+    pub end_1based: u16,
+    pub source: ConstructDomainSource,
+    pub label: String,
+}
+
+/// Exact point substitution relative to a high-identity (`>= 90%`, `<= 8` substitutions,
+/// ungapped core) matched vault reference (`INV-SCHEMATIC-3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstructTemplateMutationDto {
+    pub pos_1based: u16,
+    pub ref_residue: char,
+    pub alt_residue: char,
+    pub hgvs_short: String,
+}
+
 /// Per-chain biophysics, wet-lab developability, topology, 3D surface, evolutionary fitness, and ortholog-rescue assessment.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChainViabilityDto {
@@ -339,6 +369,10 @@ pub struct ChainViabilityDto {
     pub chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
     pub boundary_cap_audit: TerminalBoundaryCapAuditDto,
     pub soluble_core_crop: SolubleCoreCropDto,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<ConstructDomainSpanDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_mutations: Vec<ConstructTemplateMutationDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

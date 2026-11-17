@@ -28,7 +28,8 @@ mod tests;
 pub use dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery,
     ConstructAuditReportDto, ConstructColumnViolationDto, ConstructDefectKind,
-    ConstructDiagnosticItemDto, ConstructDiagnosticState, ConstructNoveltyStatus,
+    ConstructDiagnosticItemDto, ConstructDiagnosticState, ConstructDomainSource,
+    ConstructDomainSpanDto, ConstructNoveltyStatus, ConstructTemplateMutationDto,
     DEFAULT_MAX_ACTIVE_COLS, DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto,
     SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
 };

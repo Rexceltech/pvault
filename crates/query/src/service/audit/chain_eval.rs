@@ -11,7 +11,8 @@ use super::diagnostics::{
 };
 use super::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructColumnViolationDto,
-    ConstructDefectKind, ConstructDiagnosticItemDto, OrthologBackupDto,
+    ConstructDefectKind, ConstructDiagnosticItemDto, ConstructDomainSpanDto,
+    ConstructTemplateMutationDto, OrthologBackupDto,
 };
 use super::linkers_orthologs::ChainVaultAnnotations;
 use super::projection::AtomConstructProjection;
@@ -108,6 +109,8 @@ struct ChainViabilityBuildParts<'a> {
     crop_abstention_reason: Option<&'static str>,
     centroid_residues: Option<&'a [Residue]>,
     chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
+    domains: Vec<ConstructDomainSpanDto>,
+    template_mutations: Vec<ConstructTemplateMutationDto>,
     inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     evo_3d: ChainEvolutionaryAnd3dExtras,
     epistasis_gating_mode: Option<EpistasisGatingMode>,
@@ -583,7 +586,7 @@ impl<S: VaultStorage> VaultService<S> {
         let backup_orthologs = top_hit.map_or_else(Vec::new, |h| {
             self.collect_cluster_backup_orthologs(h, chain_slice)
         });
-        let inter_domain_linkers = self.evaluate_chain_inter_domain_linkers(
+        let domains_and_linkers = self.evaluate_chain_domains_and_linkers(
             chain,
             annotations.matched_seq_id,
             annotations.matched_accession.as_deref(),
@@ -612,7 +615,9 @@ impl<S: VaultStorage> VaultService<S> {
                 crop_abstention_reason,
                 centroid_residues,
                 chemical_liabilities,
-                inter_domain_linkers,
+                domains: domains_and_linkers.domains,
+                template_mutations: domains_and_linkers.template_mutations,
+                inter_domain_linkers: domains_and_linkers.inter_domain_linkers,
                 evo_3d,
                 epistasis_gating_mode,
                 epistasis,
@@ -1357,6 +1362,8 @@ fn assemble_and_finalize_chain_viability(
         chemical_liabilities: parts.chemical_liabilities,
         boundary_cap_audit: parts.boundary_cap_audit,
         soluble_core_crop: parts.soluble_core_crop,
+        domains: parts.domains,
+        template_mutations: parts.template_mutations,
         inter_domain_linkers: parts.inter_domain_linkers,
         recommended_variants: Vec::new(),
         violations: evo_3d.violations,
@@ -2352,6 +2359,10 @@ fn build_cropped_chain_viability_view(
     view.chemical_liabilities = cropped_chem;
     view.boundary_cap_audit = cropped_cap;
     view.soluble_core_crop = cropped_crop_dto;
+    view.domains
+        .retain(|dom| dom.start_1based >= cs && dom.end_1based <= ce);
+    view.template_mutations
+        .retain(|m| m.pos_1based >= cs && m.pos_1based <= ce);
     view.inter_domain_linkers
         .retain(|lnk| lnk.start_1based >= cs && lnk.end_1based <= ce);
     view.violations

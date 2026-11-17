@@ -13,8 +13,9 @@ use pvault_query::reader::{
 };
 use pvault_query::service::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditReportDto, ConstructColumnViolationDto,
-    ConstructDiagnosticItemDto, ConstructNoveltyStatus, ConstructRescueReportDto,
-    OrthologBackupDto, SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
+    ConstructDiagnosticItemDto, ConstructDomainSpanDto, ConstructNoveltyStatus,
+    ConstructRescueReportDto, ConstructTemplateMutationDto, OrthologBackupDto,
+    SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -221,6 +222,10 @@ pub(super) struct McpChainViabilityWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) soluble_core_crop: Option<SolubleCoreCropDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) domains: Vec<ConstructDomainSpanDto>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) recommended_variants: Vec<SynthesizedConstructVariantDto>,
@@ -271,6 +276,8 @@ impl From<ChainViabilityDto> for McpChainViabilityWire {
             chemical_liabilities: c.chemical_liabilities,
             boundary_cap_audit: Some(c.boundary_cap_audit),
             soluble_core_crop: Some(c.soluble_core_crop),
+            domains: c.domains,
+            template_mutations: c.template_mutations,
             inter_domain_linkers: c.inter_domain_linkers,
             recommended_variants: c.recommended_variants,
             violations: c.violations,
@@ -466,6 +473,9 @@ fn apply_stage1_construct_compaction(report: &mut McpAuditReportWire) {
         ch.violations.truncate(if is_single_chain { 4 } else { 2 });
         ch.inter_domain_linkers
             .truncate(if is_single_chain { 2 } else { 1 });
+        ch.domains.truncate(if is_single_chain { 4 } else { 2 });
+        ch.template_mutations
+            .truncate(if is_single_chain { 4 } else { 2 });
         ch.chemical_liabilities
             .truncate(if is_single_chain { 4 } else { 2 });
         ch.liability_motifs
@@ -537,6 +547,8 @@ fn apply_stage2_construct_compaction(resp: &mut McpEvaluateConstructResponse) {
         ch.backup_orthologs.clear();
         ch.violations.truncate(3);
         ch.inter_domain_linkers.truncate(2);
+        ch.domains.truncate(2);
+        ch.template_mutations.truncate(2);
         ch.chemical_liabilities.clear();
         ch.liability_motifs.clear();
         ch.compartment_hints.truncate(1);
@@ -592,6 +604,8 @@ fn apply_stage3_construct_compaction(report: &mut McpAuditReportWire) {
         ch.recommended_variants.clear();
         ch.violations.clear();
         ch.inter_domain_linkers.clear();
+        ch.domains.clear();
+        ch.template_mutations.clear();
         ch.compartment_hints.clear();
         ch.cofactor_hints.clear();
         if let Some(ref mut crop) = ch.soluble_core_crop {
@@ -709,6 +723,8 @@ mod tests {
             chemical_liabilities: Vec::new(),
             boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 60),
             soluble_core_crop: crop,
+            domains: Vec::new(),
+            template_mutations: Vec::new(),
             inter_domain_linkers: Vec::new(),
             recommended_variants: Vec::new(),
             violations: Vec::new(),

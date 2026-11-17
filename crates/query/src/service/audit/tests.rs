@@ -134,6 +134,8 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
             u16::try_from(residues.len()).unwrap_or(1),
         ),
         soluble_core_crop: compute_soluble_core_crop(poly),
+        domains: Vec::new(),
+        template_mutations: Vec::new(),
         inter_domain_linkers: Vec::new(),
         recommended_variants: Vec::new(),
         violations: Vec::new(),
@@ -452,45 +454,51 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
         chemical_liabilities: Vec::new(),
         boundary_cap_audit: evaluate_terminal_boundary_caps(poly, 1, 895),
         soluble_core_crop,
+        domains: Vec::new(),
+        template_mutations: Vec::new(),
         inter_domain_linkers: Vec::new(),
         recommended_variants: Vec::new(),
         violations: Vec::new(),
         construct_fitness: None,
-        surface_audit: Some(ChainSurfaceAuditDto {
-            max_sap_8a: 0.92,
-            surface_aggregation_patches: Vec::new(),
-            disulfide_pairs: vec![
-                pvault_3d::DisulfideCysPairDto {
-                    res_i_1based: 182,
-                    res_j_1based: 264,
-                    cb_distance_a: 5.19,
-                    ca_distance_a: 5.58,
-                },
-                pvault_3d::DisulfideCysPairDto {
-                    res_i_1based: 669,
-                    res_j_1based: 713,
-                    cb_distance_a: 5.18,
-                    ca_distance_a: 5.61,
-                },
-            ],
-            exposed_free_cysteines: Vec::new(),
-            buried_free_cysteines_count: 1,
-            metal_coordinated_cysteines_count: 0,
-            metal_coordinated_residues: Vec::new(),
-            electrostatic_patches: Vec::new(),
-            dipole_moment_debye: 280.0,
-            dipole_per_100aa: 56.0,
-            high_viscosity_dipole_risk: false,
-            isoelectric_point_3d: Some(7.61),
-            protected_interface_residues_count: 52,
-            ..ChainSurfaceAuditDto::default()
-        }),
+        surface_audit: Some(build_test_dag1_surface_audit()),
         construct_rescue: None,
         epistasis_gating_mode: None,
         epistasis: None,
     };
     dto.recommended_variants = synthesize_chain_variant_panel(dag1, &dto);
     dto
+}
+
+fn build_test_dag1_surface_audit() -> ChainSurfaceAuditDto {
+    ChainSurfaceAuditDto {
+        max_sap_8a: 0.92,
+        surface_aggregation_patches: Vec::new(),
+        disulfide_pairs: vec![
+            pvault_3d::DisulfideCysPairDto {
+                res_i_1based: 182,
+                res_j_1based: 264,
+                cb_distance_a: 5.19,
+                ca_distance_a: 5.58,
+            },
+            pvault_3d::DisulfideCysPairDto {
+                res_i_1based: 669,
+                res_j_1based: 713,
+                cb_distance_a: 5.18,
+                ca_distance_a: 5.61,
+            },
+        ],
+        exposed_free_cysteines: Vec::new(),
+        buried_free_cysteines_count: 1,
+        metal_coordinated_cysteines_count: 0,
+        metal_coordinated_residues: Vec::new(),
+        electrostatic_patches: Vec::new(),
+        dipole_moment_debye: 280.0,
+        dipole_per_100aa: 56.0,
+        high_viscosity_dipole_risk: false,
+        isoelectric_point_3d: Some(7.61),
+        protected_interface_residues_count: 52,
+        ..ChainSurfaceAuditDto::default()
+    }
 }
 
 #[test]
@@ -2824,6 +2832,19 @@ fn wave0_critical5_pdom_tagged_two_domain_linker_and_cropped_fail_closed() {
     assert_eq!(lnk.start_1based, 54);
     assert_eq!(lnk.end_1based, 62);
     assert_eq!(lnk.sequence.len(), 9);
+    assert_eq!(rep_tagged.chains[0].domains.len(), 2);
+    assert_eq!(rep_tagged.chains[0].domains[0].start_1based, 29);
+    assert_eq!(rep_tagged.chains[0].domains[0].end_1based, 53);
+    assert_eq!(
+        rep_tagged.chains[0].domains[0].source,
+        ConstructDomainSource::PfamPdom
+    );
+    assert_eq!(rep_tagged.chains[0].domains[1].start_1based, 63);
+    assert_eq!(rep_tagged.chains[0].domains[1].end_1based, 87);
+    assert_eq!(
+        rep_tagged.chains[0].domains[1].source,
+        ConstructDomainSource::PfamPdom
+    );
 
     // Cropping construct to only Domain 1 (`leader_28 + dom1`) fails closed -> 0 linkers!
     let single_dom_fasta = format!(">P77777_HUMAN dom1_only\n{leader_28}{dom1}");
@@ -4389,4 +4410,74 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
             .iter()
             .any(|m| m.starts_with("@c_term_lys_clipping"))
     );
+}
+
+#[test]
+fn schematic_template_mutations_and_domain_bounds_gate() {
+    let wt = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAP"; // 35 aa
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID TestFam\n#=GF AC PF99001.1\nP99999_HUMAN/1-35 {wt}\n//\n"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("schematic_muts.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("stockholm ingest");
+    writer.finish(&vault_path).expect("finish vault");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let svc = VaultService::new(reader);
+
+    // 1. Two localized substitutions (>= 90% identity, <= 8 mutations) -> exact callouts
+    let mut mut_bytes = wt.as_bytes().to_vec();
+    let orig1 = char::from(mut_bytes[4]);
+    let orig2 = char::from(mut_bytes[12]);
+    let alt1 = if orig1 == 'A' { 'G' } else { 'A' };
+    let alt2 = if orig2 == 'A' { 'G' } else { 'A' };
+    mut_bytes[4] = alt1 as u8;
+    mut_bytes[12] = alt2 as u8;
+    let mut_seq = String::from_utf8(mut_bytes).expect("valid ascii");
+    let fasta = format!(">P99999_HUMAN mut\n{mut_seq}");
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("audit mut construct");
+    let muts = &rep.chains[0].template_mutations;
+    assert_eq!(
+        muts.len(),
+        2,
+        "matched_seq_id={:?}",
+        rep.chains[0].matched_seq_id
+    );
+    assert_eq!(muts[0].pos_1based, 5);
+    assert_eq!(muts[0].ref_residue, orig1);
+    assert_eq!(muts[0].alt_residue, alt1);
+    assert_eq!(muts[0].hgvs_short, format!("{orig1}5{alt1}"));
+    assert_eq!(muts[1].pos_1based, 13);
+    assert_eq!(muts[1].hgvs_short, format!("{orig2}13{alt2}"));
+
+    let sid1 = rep.chains[0].matched_seq_id;
+
+    // 2. > 8 substitutions -> abstains cleanly (empty Vec)
+    let mut many_bytes = wt.as_bytes().to_vec();
+    for b in many_bytes.iter_mut().take(9) {
+        *b = if *b == b'A' { b'G' } else { b'A' };
+    }
+    let many_res: Vec<Residue> = many_bytes
+        .iter()
+        .copied()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    assert!(
+        svc.evaluate_chain_template_mutations(&many_res, sid1)
+            .is_empty(),
+        "More than 8 substitutions must abstain cleanly"
+    );
+
+    // 3. Domain normalization clamps, sorts, and drops overlapping spans
+    let norm = super::linkers_orthologs::normalize_non_overlapping_domain_spans(
+        vec![[25, 40], [0, 20], [15, 30], [50, 999]],
+        60,
+    );
+    assert_eq!(norm, vec![[1, 20], [25, 40], [50, 60]]);
 }
