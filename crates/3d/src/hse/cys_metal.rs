@@ -8,6 +8,7 @@ use super::dto::{
     MAX_REPORTED_CYS_AUDIT_ENTRIES, SURFACE_LIABILITY_HSE_UP_MAX,
 };
 use super::exposure::{ResidueHseFrame, compute_outward_sidechain_unit_vector};
+use super::holo_metal::apply_motif_metal_ligand_mask;
 use super::{is_mask_set, saturating_1based_u16};
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, cross, dist_sq, dot, sub};
 use crate::state3di::resolve_residue_cb;
@@ -103,7 +104,7 @@ fn passes_metal_backbone_prefilter(a: &MetalLigandNode, b: &MetalLigandNode) -> 
 }
 
 #[inline]
-fn effective_cys_metal_sep(
+pub(super) fn effective_cys_metal_sep(
     atoms: &[BackboneResidueAtoms],
     gap_runs: &[PolymerGapRun],
     lo: usize,
@@ -131,8 +132,7 @@ fn is_non_local_covalent_disulfide(
     a.is_cys
         && b.is_cys
         && effective_cys_metal_sep(atoms, gap_runs, lo, hi) >= 7
-        && dist_sq(a.ca, b.ca) <= DISULFIDE_CA_CUTOFF_A * DISULFIDE_CA_CUTOFF_A
-        && dist_sq(a.cb, b.cb) <= DISULFIDE_CB_CUTOFF_A * DISULFIDE_CB_CUTOFF_A
+        && evaluate_disulfide_pair_candidate(atoms, gap_runs, lo, hi).is_some()
 }
 
 fn trilaterate_three_spheres(
@@ -674,9 +674,17 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
 fn evaluate_disulfide_pair_candidate(
     atoms: &[BackboneResidueAtoms],
     gap_runs: &[PolymerGapRun],
-    i: usize,
-    j: usize,
+    raw_i: usize,
+    raw_j: usize,
 ) -> Option<(f32, f32)> {
+    if raw_i == raw_j {
+        return None;
+    }
+    let (i, j) = if raw_i <= raw_j {
+        (raw_i, raw_j)
+    } else {
+        (raw_j, raw_i)
+    };
     let sep = effective_cys_metal_sep(atoms, gap_runs, i, j);
     if sep < 2 {
         return None;
@@ -688,71 +696,32 @@ fn evaluate_disulfide_pair_candidate(
     }
     let d_cb = sub(atoms[j].cb, atoms[i].cb);
     let cb_sq = dot(d_cb, d_cb);
-    if sep <= 3 {
-        if cb_sq <= DISULFIDE_CB_SHORT_SEP_MAX_A * DISULFIDE_CB_SHORT_SEP_MAX_A {
-            return Some((cb_sq.sqrt(), ca_sq.sqrt()));
-        }
+    if cb_sq > DISULFIDE_CB_NERF_MAX_A * DISULFIDE_CB_NERF_MAX_A {
         return None;
     }
-    if cb_sq <= DISULFIDE_CB_CUTOFF_A * DISULFIDE_CB_CUTOFF_A {
-        return Some((cb_sq.sqrt(), ca_sq.sqrt()));
+    if sep <= 3 && cb_sq > DISULFIDE_CB_SHORT_SEP_MAX_A * DISULFIDE_CB_SHORT_SEP_MAX_A {
+        return None;
     }
-    if cb_sq <= DISULFIDE_CB_NERF_MAX_A * DISULFIDE_CB_NERF_MAX_A {
-        let cb_dist = cb_sq.sqrt();
-        let ca_dist = ca_sq.sqrt();
-        let cb_vec_i = sub(atoms[i].cb, atoms[i].ca);
-        let cb_vec_j = sub(atoms[j].cb, atoms[j].ca);
-        if cb_dist < ca_dist + 0.30 && dot(d_ca, cb_vec_i) > 0.0 && dot(d_ca, cb_vec_j) < 0.0 {
-            return Some((cb_dist, ca_dist));
-        }
+    let cb_dist = cb_sq.sqrt();
+    let ca_dist = ca_sq.sqrt();
+    let cb_vec_i = sub(atoms[i].cb, atoms[i].ca);
+    let cb_vec_j = sub(atoms[j].cb, atoms[j].ca);
+    let convergent = dot(d_ca, cb_vec_i) > 0.0 && dot(d_ca, cb_vec_j) < 0.0;
+    let non_divergent = cb_dist <= ca_dist + 0.01 || (cb_dist < ca_dist + 0.30 && convergent);
+    if !non_divergent {
+        return None;
     }
-    None
-}
-
-fn apply_motif_metal_ligand_mask(
-    input: &HseSapInput<'_>,
-    seq: &[Residue],
-    per_residue_state: &mut [Option<CysRedoxState>],
-    metal_cys_count: &mut u16,
-    metal_coordinated_atoms: &mut Vec<usize>,
-) {
-    let Some(mask) = input.motif_metal_ligand_mask else {
-        return;
-    };
-    let len = per_residue_state.len().min(seq.len());
-    metal_coordinated_atoms.sort_unstable();
-    metal_coordinated_atoms.dedup();
-    for i in 0..len.min(mask.len()) {
-        if !mask[i]
-            || is_mask_set(input.topology_exclude_mask, i)
-            || !matches!(seq[i], Residue::C | Residue::H)
-        {
-            continue;
-        }
-        if !is_mask_set(input.motif_binuclear_ligand_mask, i)
-            && !metal_coordinated_atoms.contains(&i)
-        {
-            let cb_i = resolve_residue_cb(&input.atoms[i]);
-            let saturated = metal_coordinated_atoms
-                .iter()
-                .filter(|&&d| {
-                    d < len && d != i && dist_sq(resolve_residue_cb(&input.atoms[d]), cb_i) <= 64.0
-                })
-                .count()
-                >= 4;
-            if saturated {
-                continue;
-            }
-        }
-        if !metal_coordinated_atoms.contains(&i) {
-            metal_coordinated_atoms.push(i);
-        }
-        if seq[i] == Residue::C && per_residue_state[i].is_none() {
-            per_residue_state[i] = Some(CysRedoxState::MetalCoordinated);
-            *metal_cys_count = metal_cys_count.saturating_add(1);
-        }
+    if sep <= 3 {
+        return (cb_dist <= DISULFIDE_CB_SHORT_SEP_MAX_A).then_some((cb_dist, ca_dist));
     }
-    metal_coordinated_atoms.sort_unstable();
+    if cb_dist <= 4.05 {
+        return Some((cb_dist, ca_dist));
+    }
+    if cb_dist <= DISULFIDE_CB_CUTOFF_A {
+        return convergent.then_some((cb_dist, ca_dist));
+    }
+    (cb_dist <= DISULFIDE_CB_NERF_MAX_A && cb_dist < ca_dist + 0.30 && convergent)
+        .then_some((cb_dist, ca_dist))
 }
 
 fn pair_remaining_disulfide_cysteines(

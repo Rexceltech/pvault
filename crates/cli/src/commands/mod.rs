@@ -69,6 +69,64 @@ pub(crate) fn open_companion_p3d(
     Ok(Some(Arc::new(StructureVaultReader::open(storage)?)))
 }
 
+pub(crate) fn discover_sibling_domain_vaults(
+    vault_path: &std::path::Path,
+    primary_reader: &Arc<VaultReader<LocalMmapStorage>>,
+) -> Vec<Arc<VaultReader<LocalMmapStorage>>> {
+    if primary_reader.domain_sidecar().is_some() {
+        return Vec::new();
+    }
+    let parent_dir = vault_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let canonical_self = std::fs::canonicalize(vault_path).ok();
+    let mut candidate_paths = Vec::new();
+    let pfam_path = parent_dir.join("pfam_a.pvault");
+    if pfam_path.is_file()
+        && pvault_storage::format::dom_sidecar_companion_path(&pfam_path).is_file()
+    {
+        candidate_paths.push(pfam_path);
+    }
+    if let Ok(entries) = std::fs::read_dir(parent_dir) {
+        let mut sibling_paths: Vec<std::path::PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pvault"))
+                    && p.is_file()
+                    && pvault_storage::format::dom_sidecar_companion_path(p).is_file()
+            })
+            .collect();
+        sibling_paths.sort();
+        for p in sibling_paths {
+            if !candidate_paths.contains(&p) {
+                candidate_paths.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for cand in candidate_paths {
+        if let (Some(self_canon), Ok(cand_canon)) = (&canonical_self, std::fs::canonicalize(&cand))
+            && self_canon == &cand_canon
+        {
+            continue;
+        }
+        let Ok(storage) = LocalMmapStorage::open(&cand) else {
+            continue;
+        };
+        let Ok(reader) = VaultReader::open(storage) else {
+            continue;
+        };
+        if reader.domain_sidecar().is_some() {
+            out.push(Arc::new(reader));
+        }
+    }
+    out
+}
+
 pub(crate) fn open_vault_service(
     vault_path: &std::path::Path,
     explicit_p3d: Option<&std::path::Path>,
@@ -82,10 +140,12 @@ pub(crate) fn open_vault_service(
         if parent_path.exists() {
             let storage = LocalMmapStorage::open(&parent_path)?;
             let reader = Arc::new(VaultReader::open(storage)?);
-            let mut service = VaultService::new(reader).with_pfam_tier(tier)?;
+            let mut service = VaultService::new(Arc::clone(&reader)).with_pfam_tier(tier)?;
             if let Some(p3d) = open_companion_p3d(&parent_path, explicit_p3d)? {
                 service = service.with_structure_vault(p3d);
             }
+            let domain_vaults = discover_sibling_domain_vaults(&parent_path, &reader);
+            service = service.with_domain_vaults(domain_vaults);
             return Ok(service);
         }
     }
@@ -97,14 +157,19 @@ pub(crate) fn open_vault_service(
         let p3d_storage = LocalP3dMmapStorage::open(vault_path)?;
         let p3d_reader = Arc::new(StructureVaultReader::open(p3d_storage)?);
         let p1d_reader = Arc::clone(p3d_reader.companion_p1d());
-        return Ok(VaultService::new(p1d_reader).with_structure_vault(p3d_reader));
+        let domain_vaults = discover_sibling_domain_vaults(vault_path, &p1d_reader);
+        return Ok(VaultService::new(p1d_reader)
+            .with_structure_vault(p3d_reader)
+            .with_domain_vaults(domain_vaults));
     }
     let storage = LocalMmapStorage::open(vault_path)?;
     let reader = Arc::new(VaultReader::open(storage)?);
-    let mut service = VaultService::new(reader);
+    let mut service = VaultService::new(Arc::clone(&reader));
     if let Some(p3d) = open_companion_p3d(vault_path, explicit_p3d)? {
         service = service.with_structure_vault(p3d);
     }
+    let domain_vaults = discover_sibling_domain_vaults(vault_path, &reader);
+    service = service.with_domain_vaults(domain_vaults);
     Ok(service)
 }
 
@@ -116,6 +181,7 @@ pub(crate) fn open_vault_services(
         anyhow::bail!("At least one --vault path is required");
     }
     let mut services = Vec::with_capacity(vault_paths.len());
+    let mut shared_domain_vaults: Vec<Arc<VaultReader<LocalMmapStorage>>> = Vec::new();
     for p in vault_paths {
         let name = p
             .file_name()
@@ -123,7 +189,33 @@ pub(crate) fn open_vault_services(
             .unwrap_or("vault.pvault")
             .to_owned();
         let svc = open_vault_service(p, explicit_p3d)?;
+        if svc.reader().domain_sidecar().is_some()
+            && !shared_domain_vaults
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, svc.reader()))
+        {
+            shared_domain_vaults.push(Arc::clone(svc.reader()));
+        }
+        for dv in svc.domain_vaults() {
+            if !shared_domain_vaults
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, dv))
+            {
+                shared_domain_vaults.push(Arc::clone(dv));
+            }
+        }
         services.push((name, svc));
+    }
+    if !shared_domain_vaults.is_empty() {
+        services = services
+            .into_iter()
+            .map(|(name, svc)| {
+                (
+                    name,
+                    svc.with_domain_vaults(shared_domain_vaults.iter().cloned()),
+                )
+            })
+            .collect();
     }
     Ok(services)
 }

@@ -13,8 +13,8 @@ use super::{
     federated_explain_filter_metadata, federated_export_filtered_fasta,
     federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
     federated_lookup, federated_materialize_filtered_seq_page,
-    federated_resolve_domain_architecture, federated_search_3di_by_query_str,
-    federated_search_3di_with_params, federated_search_homologs, federated_search_prosite,
+    federated_resolve_domain_architecture, federated_search_3di_with_resolution_siblings,
+    federated_search_homologs, federated_search_prosite,
 };
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -108,6 +108,7 @@ pub struct ResolvedVaultTargets<S: VaultStorage> {
     pub target_label: String,
     pub targets: Vec<(String, VaultService<S>)>,
     pub provenance_policy: VaultProvenancePolicy,
+    pub(crate) query_resolution_siblings: Vec<VaultService<S>>,
 }
 
 /// Canonical alias for a resolved single-vault or multi-vault group target.
@@ -119,6 +120,7 @@ impl<S: VaultStorage> Clone for ResolvedVaultTargets<S> {
             target_label: self.target_label.clone(),
             targets: self.targets.clone(),
             provenance_policy: self.provenance_policy,
+            query_resolution_siblings: self.query_resolution_siblings.clone(),
         }
     }
 }
@@ -131,6 +133,7 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
             target_label: target_label.into(),
             targets,
             provenance_policy: VaultProvenancePolicy::AlwaysTagVaultName,
+            query_resolution_siblings: Vec::new(),
         }
     }
 
@@ -142,6 +145,7 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
             target_label: name.clone(),
             targets: vec![(name, service)],
             provenance_policy: VaultProvenancePolicy::AlwaysTagVaultName,
+            query_resolution_siblings: Vec::new(),
         }
     }
 
@@ -150,6 +154,16 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
     #[must_use]
     pub const fn with_provenance_policy(mut self, policy: VaultProvenancePolicy) -> Self {
         self.provenance_policy = policy;
+        self
+    }
+
+    /// Attaches catalog/registry sibling [`VaultService`] handles used exclusively for `3Di`
+    /// query accession resolution without altering `self.targets` (`filter_services`,
+    /// `INV-3DI-QUERY-CERTIFIED-FIRST-1`).
+    #[inline]
+    #[must_use]
+    pub fn with_query_resolution_siblings(mut self, siblings: Vec<VaultService<S>>) -> Self {
+        self.query_resolution_siblings = siblings;
         self
     }
 
@@ -292,7 +306,9 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         min_pct_id_3di: u8,
         limit: NonZeroU32,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        federated_search_3di_by_query_str(&self.targets, query, min_pct_id_3di, limit)
+        let params =
+            crate::reader::Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
+        self.search_3di_with_params(query, &params, &MetadataFilterSpec::default())
     }
 
     /// Executes a 3Di structural homology search with full [`crate::reader::Structural3DiSearchParams`]
@@ -303,7 +319,13 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         params: &crate::reader::Structural3DiSearchParams,
         filter: &MetadataFilterSpec,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        federated_search_3di_with_params(&self.targets, query, params, filter)
+        federated_search_3di_with_resolution_siblings(
+            &self.targets,
+            &self.query_resolution_siblings,
+            query,
+            params,
+            filter,
+        )
     }
 
     /// Evaluates a 4-tier [`MetadataFilterSpec`] across all member vaults in this group and returns the merged summary and sequence page.
@@ -686,18 +708,60 @@ pub struct VaultCatalog<S: VaultStorage> {
     default_service: VaultService<S>,
     named_vaults: HashMap<String, VaultService<S>>,
     vault_groups: HashMap<String, Vec<String>>,
+    domain_vaults: Vec<Arc<VaultReader<S>>>,
 }
 
 impl<S: VaultStorage> VaultCatalog<S> {
     /// Creates a new [`VaultCatalog`] anchored on `default_service`.
     #[must_use]
     pub fn new(default_vault_name: impl Into<String>, default_service: VaultService<S>) -> Self {
+        let mut domain_vaults = Vec::new();
+        if default_service.reader().domain_sidecar().is_some() {
+            domain_vaults.push(Arc::clone(default_service.reader()));
+        }
+        for dom in default_service.domain_vaults() {
+            if dom.domain_sidecar().is_some()
+                && !domain_vaults.iter().any(|ex| Arc::ptr_eq(ex, dom))
+            {
+                domain_vaults.push(Arc::clone(dom));
+            }
+        }
         Self {
             default_vault_name: default_vault_name.into(),
             default_service,
             named_vaults: HashMap::new(),
             vault_groups: HashMap::new(),
+            domain_vaults,
         }
+    }
+
+    /// Registers a `.pdom`-equipped companion `VaultReader` across `default_service` and all
+    /// registered `named_vaults` without inserting it into `named_vaults` (`INV-AUDIT-CROSS-VAULT-PDOM-6`).
+    pub fn register_domain_vault(&mut self, dom_reader: Arc<VaultReader<S>>) {
+        if dom_reader.domain_sidecar().is_none() {
+            return;
+        }
+        self.default_service = self
+            .default_service
+            .clone()
+            .with_domain_vault(Arc::clone(&dom_reader));
+        for svc in self.named_vaults.values_mut() {
+            *svc = svc.clone().with_domain_vault(Arc::clone(&dom_reader));
+        }
+        if !self
+            .domain_vaults
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &dom_reader))
+        {
+            self.domain_vaults.push(dom_reader);
+        }
+    }
+
+    /// Returns the `.pdom`-equipped companion `VaultReader`s tracked by this catalog.
+    #[inline]
+    #[must_use]
+    pub fn domain_vaults(&self) -> &[Arc<VaultReader<S>>] {
+        &self.domain_vaults
     }
 
     /// Sets the default vault name.
@@ -706,16 +770,28 @@ impl<S: VaultStorage> VaultCatalog<S> {
         self.default_vault_name = name.into();
     }
 
-    /// Updates the default [`VaultService`].
-    #[inline]
+    /// Updates the default [`VaultService`], cross-attaching companion `domain_vaults` order-independently.
     pub fn set_default_service(&mut self, service: VaultService<S>) {
-        self.default_service = service;
+        if service.reader().domain_sidecar().is_some() {
+            self.register_domain_vault(Arc::clone(service.reader()));
+        }
+        for dom in service.domain_vaults() {
+            self.register_domain_vault(Arc::clone(dom));
+        }
+        self.default_service = service.with_domain_vaults(self.domain_vaults.clone());
     }
 
-    /// Registers an additional named [`VaultService`].
-    #[inline]
+    /// Registers an additional named [`VaultService`], cross-attaching companion `domain_vaults`
+    /// order-independently across all previously and newly registered services (`INV-AUDIT-CROSS-VAULT-PDOM-6`).
     pub fn insert_named_vault(&mut self, name: impl Into<String>, service: VaultService<S>) {
-        self.named_vaults.insert(name.into(), service);
+        if service.reader().domain_sidecar().is_some() {
+            self.register_domain_vault(Arc::clone(service.reader()));
+        }
+        for dom in service.domain_vaults() {
+            self.register_domain_vault(Arc::clone(dom));
+        }
+        let enriched = service.with_domain_vaults(self.domain_vaults.clone());
+        self.named_vaults.insert(name.into(), enriched);
     }
 
     /// Registers a named vault group (`group_name -> Vec<member_vault_name>`).
@@ -820,6 +896,19 @@ impl<S: VaultStorage> VaultCatalog<S> {
         None
     }
 
+    /// Returns all distinct catalog [`VaultService`] handles (`default_service` + sorted named vaults)
+    /// for `3Di` query accession resolution (`INV-3DI-QUERY-CERTIFIED-FIRST-1`).
+    #[must_use]
+    pub fn all_query_resolution_services(&self) -> Vec<VaultService<S>> {
+        let mut out = vec![self.default_service.clone()];
+        for (_, svc) in self.sorted_named_vault_candidates() {
+            if !out.iter().any(|ex| Arc::ptr_eq(ex.reader(), svc.reader())) {
+                out.push(svc);
+            }
+        }
+        out
+    }
+
     /// Resolves `vault_name` (`None`, `"default"`, concrete vault, virtual Pfam tier alias,
     /// configured group name, `"all"` / `"*"`, or `"v1,v2"`) into [`ResolvedVaultTargets`].
     pub fn resolve_targets(
@@ -833,17 +922,19 @@ impl<S: VaultStorage> VaultCatalog<S> {
             VaultTargetQuery::PfamTierAlias { raw_alias, .. } => raw_alias,
             VaultTargetQuery::CommaSeparated(raw) | VaultTargetQuery::Named(raw) => raw,
         };
+        let siblings = self.all_query_resolution_services();
 
         if effective == "default" && !self.named_vaults.contains_key("default") {
-            return Ok(ResolvedVaultTargets::single(
-                "default",
-                self.default_service.clone(),
-            ));
+            return Ok(
+                ResolvedVaultTargets::single("default", self.default_service.clone())
+                    .with_query_resolution_siblings(siblings),
+            );
         }
 
         // 1. Concrete single vault or Pfam tier alias match
         if let Some((canonical, svc)) = self.resolve_single_named_vault(effective) {
-            return Ok(ResolvedVaultTargets::single(canonical, svc));
+            return Ok(ResolvedVaultTargets::single(canonical, svc)
+                .with_query_resolution_siblings(siblings));
         }
 
         // 2. Configured group name match
@@ -855,7 +946,8 @@ impl<S: VaultStorage> VaultCatalog<S> {
                 }
             }
             if !out.is_empty() {
-                return Ok(ResolvedVaultTargets::new(effective.to_owned(), out));
+                return Ok(ResolvedVaultTargets::new(effective.to_owned(), out)
+                    .with_query_resolution_siblings(siblings));
             }
         }
 
@@ -864,7 +956,8 @@ impl<S: VaultStorage> VaultCatalog<S> {
             && !self.named_vaults.is_empty()
         {
             let out = self.sorted_named_vault_candidates();
-            return Ok(ResolvedVaultTargets::new("all".to_owned(), out));
+            return Ok(ResolvedVaultTargets::new("all".to_owned(), out)
+                .with_query_resolution_siblings(siblings));
         }
 
         // 4. Comma-separated ad-hoc list `"v1,v2"`
@@ -885,7 +978,8 @@ impl<S: VaultStorage> VaultCatalog<S> {
                 }
             }
             if !out.is_empty() {
-                return Ok(ResolvedVaultTargets::new(effective.to_owned(), out));
+                return Ok(ResolvedVaultTargets::new(effective.to_owned(), out)
+                    .with_query_resolution_siblings(siblings));
             }
         }
 

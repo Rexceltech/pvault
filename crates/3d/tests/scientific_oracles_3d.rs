@@ -1943,3 +1943,171 @@ fn test_wave6_binuclear_mask_and_propka_conservation() {
         pi_sum.isoelectric_point_3d
     );
 }
+
+#[test]
+fn test_wave_a2_parallel_beta_sheet_free_thiols_disulfide_guard() {
+    let sheet_len = 20usize;
+    let mut sheet_seq = vec![Residue::A; sheet_len];
+    sheet_seq[2] = Residue::C;
+    sheet_seq[13] = Residue::C;
+    let mut sheet_atoms: Vec<BackboneResidueAtoms> = (0..sheet_len)
+        .map(|k| {
+            let x = (k as f32) * 3.80;
+            BackboneResidueAtoms {
+                n: [x - 1.2, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.2, 0.0, 0.0],
+                o: [x + 1.2, 1.2, 0.0],
+                cb: [x, 1.53, 0.0],
+            }
+        })
+        .collect();
+    // Place strand 2 (residue 13) across a beta-sheet from residue 2: d_Ca = 4.35 A, sidechains parallel/slightly diverging (d_Cb = 4.42 A)
+    sheet_atoms[2].ca = [0.0, 0.0, 0.0];
+    sheet_atoms[2].cb = [-0.04, 0.0, 1.53];
+    sheet_atoms[13].ca = [4.35, 0.0, 0.0];
+    sheet_atoms[13].cb = [4.38, 0.0, 1.53];
+    let (_, sheet_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&sheet_seq),
+        ..HseSapInput::new(&sheet_atoms)
+    });
+    assert!(
+        sheet_sum.disulfide_pairs.is_empty(),
+        "Parallel/diverging beta-sheet free thiols (P04637/1TUP_A Cys124-Cys135 geometry) must not pair as disulfide: {:?}",
+        sheet_sum.disulfide_pairs
+    );
+
+    // Same 4.35 A d_Ca with parallel (both +x tilted, non-convergent) sidechains having d_Cb = 4.25 A (4.05 < d_Cb <= 4.50 band, sep >= 4) must also reject!
+    sheet_atoms[2].cb = [0.20, 0.0, 1.52];
+    sheet_atoms[13].cb = [4.45, 0.0, 1.52];
+    let (_, nonconv_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&sheet_seq),
+        ..HseSapInput::new(&sheet_atoms)
+    });
+    assert!(
+        nonconv_sum.disulfide_pairs.is_empty(),
+        "4.05 < d_Cb <= 4.50 A with non-convergent sidechains at sep >= 4 must not pair as disulfide"
+    );
+
+    // True convergent covalent disulfide (d_Ca = 5.40 A, d_Cb = 3.85 A, mutually convergent) MUST still pair!
+    sheet_atoms[2].ca = [0.0, 0.0, 0.0];
+    sheet_atoms[2].cb = [0.78, 0.0, 1.32];
+    sheet_atoms[13].ca = [5.40, 0.0, 0.0];
+    sheet_atoms[13].cb = [4.63, 0.0, 1.32];
+    let (_, true_ss_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&sheet_seq),
+        ..HseSapInput::new(&sheet_atoms)
+    });
+    assert_eq!(true_ss_sum.disulfide_pairs.len(), 1);
+}
+
+#[test]
+fn test_wave_a2_holo_metal_chelation_mixed_shell_and_mutant_oracles() {
+    use pvault_3d::hse::{
+        HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks,
+        partition_metal_positions_into_knuckle_spans,
+    };
+    use pvault_core::types::CofactorCode;
+
+    assert_eq!(
+        partition_metal_positions_into_knuckle_spans(&[176, 179, 238, 242]),
+        vec![[176, 179], [238, 242]]
+    );
+
+    let holo_len = 80usize;
+    let mut holo_seq = vec![Residue::A; holo_len];
+    holo_seq[9] = Residue::C;
+    holo_seq[12] = Residue::H;
+    holo_seq[69] = Residue::C;
+    holo_seq[73] = Residue::C;
+    holo_seq[39] = Residue::C;
+    holo_seq[40] = Residue::E;
+
+    let mut holo_atoms: Vec<BackboneResidueAtoms> = (0..holo_len)
+        .map(|k| {
+            let x = (k as f32) * 5.0;
+            BackboneResidueAtoms {
+                n: [x - 1.2, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.2, 0.0, 0.0],
+                o: [x + 1.2, 1.2, 0.0],
+                cb: [x, 1.53, 0.0],
+            }
+        })
+        .collect();
+    holo_atoms[9].ca = [-3.2, 0.0, 0.0];
+    holo_atoms[9].cb = [-1.8, 0.3, 0.2];
+    holo_atoms[12].ca = [3.2, 0.0, 0.0];
+    holo_atoms[12].cb = [1.8, -0.3, 0.2];
+    holo_atoms[69].ca = [0.0, -3.2, 0.0];
+    holo_atoms[69].cb = [0.2, -1.8, -0.3];
+    holo_atoms[73].ca = [0.0, 3.2, 0.0];
+    holo_atoms[73].cb = [-0.2, 1.8, -0.3];
+    holo_atoms[39].ca = [200.0, 0.0, 0.0];
+    holo_atoms[39].cb = [199.5, 1.4, 0.0];
+    holo_atoms[40].ca = [203.8, 0.0, 0.0];
+    holo_atoms[40].cb = [204.3, -1.4, 0.0];
+
+    let zn = CofactorCode::from_ascii_trimmed("ZN").unwrap();
+    let atp = CofactorCode::from_ascii_trimmed("ATP").unwrap();
+    let hg = CofactorCode::from_ascii_trimmed("HG").unwrap();
+    let hem = CofactorCode::from_ascii_trimmed("HEM").unwrap();
+
+    let mixed_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &holo_atoms,
+        template_residues: &holo_seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn, atp],
+        raw_cofactor_contacts_0based: &[9, 12, 39, 40, 69, 73],
+    });
+    assert_eq!(mixed_masks.verified_atom_indices, vec![9, 12, 69, 73]);
+    let (_, holo_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&holo_seq),
+        motif_metal_ligand_mask: mixed_masks.metal_mask_slice(),
+        motif_binuclear_ligand_mask: mixed_masks.binuclear_mask_slice(),
+        ..HseSapInput::new(&holo_atoms)
+    });
+    assert_eq!(holo_sum.metal_coordinated_cysteines_count, 3);
+    assert!(holo_sum.disulfide_pairs.is_empty());
+
+    let hg_soak = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &holo_atoms,
+        template_residues: &holo_seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[hg],
+        raw_cofactor_contacts_0based: &[9],
+    });
+    assert!(hg_soak.verified_atom_indices.is_empty());
+
+    let pure_hem = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &holo_atoms,
+        template_residues: &holo_seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[hem],
+        raw_cofactor_contacts_0based: &[12],
+    });
+    assert_eq!(pure_hem.verified_atom_indices, vec![12]);
+
+    let mut mutant_seq = holo_seq.clone();
+    mutant_seq[69] = Residue::S;
+    mutant_seq[73] = Residue::S;
+    let mutant_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &holo_atoms,
+        template_residues: &holo_seq,
+        construct_atom_residues: Some(&mutant_seq),
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn],
+        raw_cofactor_contacts_0based: &[9, 12, 69, 73],
+    });
+    assert!(
+        mutant_masks.verified_atom_indices.is_empty(),
+        "Ablated C70S/C74S half-site (k_intact=2 < 3) must fail closed"
+    );
+}

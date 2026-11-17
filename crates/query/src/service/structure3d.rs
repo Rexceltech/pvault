@@ -18,44 +18,18 @@ use pvault_core::types::{
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
-    AccessionDomainQuery, ChainHomologyMatchInput, ChainLookupQuery, CrossTableJoinKey,
-    EnsembleResolutionSource, GeometryCoordError, GeometryReportEvalInput, P3dCanonicalSpan,
+    AccessionDomainQuery, AfdbModelSelector, ChainHomologyMatchInput, ChainLookupQuery,
+    CrossTableJoinKey, EnsembleResolutionSource, GeometryCoordError, GeometryReportEvalInput,
     P3dChainSelector, P3dStructuralQueryInput, P3dStructuralSearchHitDto,
     ResolvedSequenceEnsemble3D, certify_homologous_chain_window,
-    evaluate_3d_geometry_report_rebased,
+    evaluate_3d_geometry_report_rebased, has_structure_file_extension,
+    slice_chain_by_canonical_range,
 };
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-
-#[inline]
-fn has_structure_file_extension(s: &str) -> bool {
-    let p = std::path::Path::new(s);
-    let Some(ext) = p.extension().and_then(std::ffi::OsStr::to_str) else {
-        return false;
-    };
-    if ext.eq_ignore_ascii_case("pdb")
-        || ext.eq_ignore_ascii_case("cif")
-        || ext.eq_ignore_ascii_case("mmcif")
-        || ext.eq_ignore_ascii_case("ent")
-    {
-        return true;
-    }
-    if ext.eq_ignore_ascii_case("gz")
-        && let Some(stem_ext) = p
-            .file_stem()
-            .and_then(|st| std::path::Path::new(st).extension())
-            .and_then(std::ffi::OsStr::to_str)
-    {
-        return stem_ext.eq_ignore_ascii_case("pdb")
-            || stem_ext.eq_ignore_ascii_case("cif")
-            || stem_ext.eq_ignore_ascii_case("mmcif")
-            || stem_ext.eq_ignore_ascii_case("ent");
-    }
-    false
-}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RawChainWindowInput<'a> {
@@ -101,17 +75,17 @@ type SharedP3dReader = std::sync::Arc<
     pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
 >;
 
-/// Orders multi-vault `(name, VaultService)` targets for accession-based 3D geometry and PDB export
-/// so `FullLengthProtein` vaults precede `DomainSlice` vaults whenever `acc` carries no explicit
+/// Orders borrowed `&VaultService` handles for accession-based 3D/3Di resolution so
+/// `FullLengthProtein` vaults precede `DomainSlice` vaults whenever `acc` carries no explicit
 /// `/s1-e1` domain range, while prioritizing vaults with an active 1D or `.p3djoin` match ahead of
-/// unjoined raw `.p3d` fallbacks.
+/// unjoined raw `.p3d` fallbacks (`INV-3DI-QUERY-CERTIFIED-FIRST-1`).
 #[must_use]
-pub fn order_services_for_accession<'a, S: VaultStorage>(
-    targets: &'a [(String, VaultService<S>)],
+pub fn order_service_refs_for_accession<'a, S: VaultStorage>(
+    targets: &[&'a VaultService<S>],
     acc: &str,
 ) -> Vec<&'a VaultService<S>> {
     if targets.len() <= 1 {
-        return targets.iter().map(|(_, s)| s).collect();
+        return targets.to_vec();
     }
     let trimmed = acc.trim();
     let prefer_full_length = AccessionDomainQuery::parse(trimmed)
@@ -119,7 +93,7 @@ pub fn order_services_for_accession<'a, S: VaultStorage>(
         .is_none();
     let mut cached_p3d_cid: Option<(&SharedP3dReader, Option<P3dChainId>)> = None;
     let mut keyed = Vec::with_capacity(targets.len());
-    for (_, svc) in targets {
+    for &svc in targets {
         let is_full =
             svc.reader().entity_kind() == pvault_core::types::VaultEntityKind::FullLengthProtein;
         let tier = if svc.has_primary_1d_accession_match(trimmed) {
@@ -155,6 +129,19 @@ pub fn order_services_for_accession<'a, S: VaultStorage>(
     }
     keyed.sort_by_key(|&(k, _)| k);
     keyed.into_iter().map(|(_, svc)| svc).collect()
+}
+
+/// Orders multi-vault `(name, VaultService)` targets for accession-based 3D geometry and PDB export
+/// so `FullLengthProtein` vaults precede `DomainSlice` vaults whenever `acc` carries no explicit
+/// `/s1-e1` domain range, while prioritizing vaults with an active 1D or `.p3djoin` match ahead of
+/// unjoined raw `.p3d` fallbacks.
+#[must_use]
+pub fn order_services_for_accession<'a, S: VaultStorage>(
+    targets: &'a [(String, VaultService<S>)],
+    acc: &str,
+) -> Vec<&'a VaultService<S>> {
+    let refs: Vec<&'a VaultService<S>> = targets.iter().map(|(_, s)| s).collect();
+    order_service_refs_for_accession(&refs, acc)
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -437,13 +424,9 @@ impl<S: VaultStorage> VaultService<S> {
             precomputed_3di: resolved_3d.states_3di.as_deref(),
             contact_pairs: &query.contact_pairs,
             col_entropies: col_entropies.as_deref(),
+            bound_cofactors: &resolved_3d.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
         })?;
-        report.bound_cofactors = resolved_3d
-            .bound_cofactors
-            .iter()
-            .map(|c| c.as_str().to_owned())
-            .collect();
         if let Some(ref spec) = query.constellation
             && spec.matches_stage1_residues_with_gaps(
                 active_residues,
@@ -516,7 +499,7 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
-    fn lookup_first_masked_pvault_seq(
+    pub(crate) fn lookup_first_masked_pvault_seq(
         &self,
         trimmed: &str,
         allow_ranged_on_unranged_query: bool,
@@ -763,8 +746,9 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Resolves and loads a `.p3d` chain against this service's attached `.p3d` vault, applying
-    /// reverse `.p3djoin` v8 expression-tag stripping and canonical origin rebasing (`"6S9Z_A"`, `"1M17_A"`)
-    /// whenever `!force_full_chain` (`INV-GEOM-COORD-PROJECTION-1`).
+    /// reverse `.p3djoin` v8 expression-tag stripping, `AfdbModelSelector` modality probing,
+    /// lazy SIFTS homology gating, and canonical origin rebasing (`"6S9Z_A"`, `"1M17_A"`)
+    /// whenever `!force_full_chain` (`INV-GEOM-COORD-PROJECTION-1`, `INV-3DI-QUERY-CERTIFIED-FIRST-1`).
     pub fn resolve_and_load_p3d_chain_canonical(
         &self,
         selector: &str,
@@ -778,71 +762,55 @@ impl<S: VaultStorage> VaultService<S> {
         if force_full_chain {
             return p3d.resolve_and_load_chain_by_p3d_selector(parsed);
         }
-        let Some(join_idx) = self.p3d_join_bitmaps() else {
-            return p3d.resolve_and_load_chain_by_p3d_selector(parsed);
-        };
+        let join_idx = self.p3d_join_bitmaps();
         match parsed {
             P3dChainSelector::ByChainId(cid) => {
                 let raw =
                     p3d.resolve_and_load_chain_by_p3d_selector(P3dChainSelector::ByChainId(cid))?;
-                Ok(self.canonicalize_loaded_p3d_chain(join_idx, raw))
+                Ok(match join_idx {
+                    Some(j) => self.canonicalize_loaded_p3d_chain(j, raw),
+                    None => raw,
+                })
             }
             P3dChainSelector::ByAccession(trimmed) => {
-                let pa = AccessionDomainQuery::parse(trimmed);
-                let Some((s1, e1)) = pa.domain_range_1based else {
-                    let raw = p3d.resolve_and_load_chain_by_p3d_selector(
-                        P3dChainSelector::ByAccession(trimmed),
-                    )?;
-                    return Ok(self.canonicalize_loaded_p3d_chain(join_idx, raw));
-                };
-                let mut candidates = Vec::new();
-                for probe in pa.join_probes() {
-                    if probe.is_empty() {
-                        continue;
-                    }
-                    for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                        if !candidates.contains(&cid) {
-                            candidates.push(cid);
+                let fallback_1d = self.resolve_full_length_1d_fallback_for_p3d(trimmed);
+                p3d.try_resolve_accession_candidates_with(
+                    trimmed,
+                    fallback_1d.as_deref(),
+                    |chain, sifts_rebased, dom_range| {
+                        let mut canon = if !sifts_rebased && let Some(j) = join_idx {
+                            self.canonicalize_loaded_p3d_chain(j, chain)
+                        } else {
+                            chain
+                        };
+                        if let Some((s1, e1)) = dom_range {
+                            slice_chain_by_canonical_range(&mut canon, s1, e1).then_some(canon)
+                        } else {
+                            Some(canon)
                         }
-                    }
-                }
-                if candidates.is_empty() && !pa.stem_without_range.is_empty() {
-                    p3d.metadata().for_each_accession_prefix_seq_id(
-                        pa.stem_without_range,
-                        NonZeroU32::MIN,
-                        |sid| {
-                            if let Some(cid) = P3dChainId::new(sid.get())
-                                && !candidates.contains(&cid)
-                            {
-                                candidates.push(cid);
-                            }
-                        },
-                    );
-                }
-                let target_dom_len = Some(e1.get().saturating_sub(s1.get()).saturating_add(1));
-                let view = p3d.index_view();
-                candidates.sort_by_key(|&cid| view.chain_priority_key(cid, target_dom_len));
-                for cid in candidates {
-                    let Ok(raw) = p3d.load_chain(cid) else {
-                        continue;
-                    };
-                    let mut canon = self.canonicalize_loaded_p3d_chain(join_idx, raw);
-                    let full_len = canon.span.len();
-                    let span = P3dCanonicalSpan::from(canon.span);
-                    let gap_runs = canon.ensemble.state0.gap_runs.as_slice();
-                    if let Some(local_range) = span
-                        .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
-                        .or_else(|| {
-                            span.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
-                        })
-                        && (local_range == (0..full_len) || canon.slice_to_range(local_range))
-                    {
-                        return Ok(canon);
-                    }
-                }
-                anyhow::bail!("No .p3d chain found matching selector '{trimmed}'")
+                    },
+                )
             }
         }
+    }
+
+    fn resolve_full_length_1d_fallback_for_p3d(&self, trimmed: &str) -> Option<Vec<Residue>> {
+        if self.reader.entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
+            || AfdbModelSelector::parse(trimmed).is_some()
+        {
+            return None;
+        }
+        let pa = AccessionDomainQuery::parse(trimmed);
+        for probe in [pa.stem_without_range, pa.bare_accession, pa.raw_query] {
+            if !probe.is_empty()
+                && let Some(sid) = self.lookup_first_masked_pvault_seq(probe, false)
+                && let Ok(seq) = self.reader.decode_sequence(sid)
+                && !seq.is_empty()
+            {
+                return Some(seq);
+            }
+        }
+        None
     }
 
     fn measure_canonical_p3d_chain_geometry(
@@ -862,13 +830,9 @@ impl<S: VaultStorage> VaultService<S> {
             precomputed_3di: Some(&resolved.states_3di),
             contact_pairs,
             col_entropies: None,
+            bound_cofactors: &resolved.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
         })?;
-        report.bound_cofactors = resolved
-            .bound_cofactors
-            .iter()
-            .map(|c| c.as_str().to_owned())
-            .collect();
         if let Some(spec) = constellation
             && spec.matches_stage1_residues_with_gaps(
                 &resolved.residues,
@@ -923,6 +887,18 @@ impl<S: VaultStorage> VaultService<S> {
             query.constellation = constellation;
             return self.measure_3d_geometry(&query);
         }
+        if AfdbModelSelector::parse(trimmed).is_some() {
+            if self.structure_vault.is_some() {
+                return self.measure_canonical_p3d_chain_geometry(
+                    trimmed,
+                    &contact_pairs,
+                    constellation.as_ref(),
+                );
+            }
+            anyhow::bail!(
+                "No .p3d structure vault attached to resolve AlphaFold selector '{trimmed}'"
+            );
+        }
         let prefer_pvault_stem = self.reader.entity_kind()
             == pvault_core::types::VaultEntityKind::FullLengthProtein
             || AccessionDomainQuery::parse(trimmed)
@@ -968,6 +944,15 @@ impl<S: VaultStorage> VaultService<S> {
         {
             return self.export_sequence_pdb(seq_id, state_idx);
         }
+        if AfdbModelSelector::parse(trimmed).is_some() {
+            let p3d = self.structure_vault.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No .p3d structure vault attached to resolve AlphaFold selector '{trimmed}'"
+                )
+            })?;
+            let resolved = self.resolve_and_load_p3d_chain_canonical(trimmed, false)?;
+            return format_loaded_p3d_chain_pdb(p3d, &resolved, state_idx);
+        }
         let prefer_pvault_stem = self.reader.entity_kind()
             == pvault_core::types::VaultEntityKind::FullLengthProtein
             || AccessionDomainQuery::parse(trimmed)
@@ -981,22 +966,7 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(ref p3d) = self.structure_vault
             && let Ok(resolved) = self.resolve_and_load_p3d_chain_canonical(trimmed, false)
         {
-            let frame = resolved.ensemble.materialize_frame(state_idx)?;
-            let container_prov = p3d.provenance();
-            let chain_prov = DatasetProvenance::from_structure_source(
-                resolved.source,
-                resolved.license,
-                Some(&container_prov),
-            );
-            return format_pdb_with_provenance(&PdbExportSpec {
-                accession: &resolved.accession,
-                description: &resolved.description,
-                residues: &resolved.residues,
-                frame: &frame,
-                span_start_1based: resolved.span.start_1based(),
-                temp_factors: resolved.export_temp_factors(&frame),
-                provenance: Some(&chain_prov),
-            });
+            return format_loaded_p3d_chain_pdb(p3d, &resolved, state_idx);
         }
         if let Some(seq_id) = self.lookup_first_masked_pvault_seq(trimmed, true) {
             return self.export_sequence_pdb(seq_id, state_idx);
@@ -1068,60 +1038,190 @@ impl<S: VaultStorage> VaultService<S> {
         params: &crate::reader::Structural3DiSearchParams,
         filter: &super::MetadataFilterSpec,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        self.search_3di_with_sibling_services(&[self], query, params, filter)
-    }
-
-    pub(crate) fn search_3di_with_sibling_services(
-        &self,
-        sibling_services: &[&Self],
-        query: &str,
-        params: &crate::reader::Structural3DiSearchParams,
-        filter: &super::MetadataFilterSpec,
-    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        params.validate()?;
         let p3d = self.structure_vault.as_ref().ok_or_else(|| {
             anyhow::anyhow!("No orthogonal .p3d structure vault is attached to this VaultService")
         })?;
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        execute_3di_search_with_services(
+            p3d,
+            Structural3DiQueryServices {
+                filter_services: &[self],
+                query_resolution_services: &[self],
+            },
+            query,
+            params,
+            filter,
+        )
+    }
+}
+
+fn format_loaded_p3d_chain_pdb<S: VaultStorage>(
+    p3d: &pvault_storage::p3d::StructureVaultReader<S>,
+    resolved: &pvault_storage::p3d::ResolvedP3dChain,
+    state_idx: u16,
+) -> anyhow::Result<String> {
+    let frame = resolved.ensemble.materialize_frame(state_idx)?;
+    let container_prov = p3d.provenance();
+    let chain_prov = DatasetProvenance::from_structure_source(
+        resolved.source,
+        resolved.license,
+        Some(&container_prov),
+    );
+    format_pdb_with_provenance(&PdbExportSpec {
+        accession: &resolved.accession,
+        description: &resolved.description,
+        residues: &resolved.residues,
+        frame: &frame,
+        span_start_1based: resolved.span.start_1based(),
+        temp_factors: resolved.export_temp_factors(&frame),
+        provenance: Some(&chain_prov),
+    })
+}
+
+/// Strictly separated `filter_services` vs. `query_resolution_services` slices for
+/// [`execute_3di_search_with_services`] (`INV-3DI-QUERY-CERTIFIED-FIRST-1`).
+pub struct Structural3DiQueryServices<'a, S: VaultStorage> {
+    /// Target vault service(s) explicitly requested by the caller; ONLY these services evaluate
+    /// vault-local relational predicates (`seq_id`, `cluster_id`, `family_id`, `tier`, `@handle`).
+    pub filter_services: &'a [&'a VaultService<S>],
+    /// All registered sibling services sharing the same `Arc<StructureVaultReader>`, used solely
+    /// for query accession/selector resolution and `dedup_by_protein` canonical stem lookup.
+    pub query_resolution_services: &'a [&'a VaultService<S>],
+}
+
+impl<S: VaultStorage> Copy for Structural3DiQueryServices<'_, S> {}
+
+impl<S: VaultStorage> Clone for Structural3DiQueryServices<'_, S> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[derive(Copy, Clone)]
+enum ExplicitChain3DiKind<'a> {
+    ChainId(P3dChainId),
+    AfdbModel(AfdbModelSelector<'a>),
+    ExperimentalPdbChain(&'a str),
+}
+
+#[derive(Copy, Clone)]
+enum Query3DiClassification<'a> {
+    InlineStructureText(&'a str),
+    ExplicitP3dChainSelector(ExplicitChain3DiKind<'a>),
+    ProteinOrDomainAccession(&'a str),
+    RawSequenceOrFasta(&'a str),
+}
+
+fn classify_3di_query_string<'a, S: VaultStorage>(
+    p3d: &pvault_storage::p3d::StructureVaultReader<S>,
+    trimmed: &'a str,
+) -> Query3DiClassification<'a> {
+    if pvault_3d::pdb_ingest::looks_like_inline_structure_text(trimmed) {
+        return Query3DiClassification::InlineStructureText(trimmed);
+    }
+    if trimmed.starts_with('>') || trimmed.contains('\n') {
+        return Query3DiClassification::RawSequenceOrFasta(trimmed);
+    }
+    if trimmed.contains('\\') || has_structure_file_extension(trimmed) {
+        return Query3DiClassification::RawSequenceOrFasta(trimmed);
+    }
+    if let Some(P3dChainSelector::ByChainId(cid)) = P3dChainSelector::parse(trimmed) {
+        return Query3DiClassification::ExplicitP3dChainSelector(ExplicitChain3DiKind::ChainId(
+            cid,
+        ));
+    }
+    if let Some(af) = AfdbModelSelector::parse(trimmed) {
+        return Query3DiClassification::ExplicitP3dChainSelector(ExplicitChain3DiKind::AfdbModel(
+            af,
+        ));
+    }
+    if trimmed.len() <= 128 {
+        let before_slash = match trimmed.rsplit_once('/') {
+            Some((prefix, range_str))
+                if !prefix.contains('/')
+                    && range_str.split_once('-').is_some_and(|(s, e)| {
+                        s.parse::<u16>().is_ok_and(|v| v > 0)
+                            && e.parse::<u16>().is_ok_and(|v| v > 0)
+                    }) =>
+            {
+                prefix
+            }
+            _ => trimmed,
+        };
+        if !before_slash.contains('/') && p3d.has_experimental_primary_accession(before_slash) {
+            return Query3DiClassification::ExplicitP3dChainSelector(
+                ExplicitChain3DiKind::ExperimentalPdbChain(trimmed),
+            );
+        }
+        return Query3DiClassification::ProteinOrDomainAccession(trimmed);
+    }
+    Query3DiClassification::RawSequenceOrFasta(trimmed)
+}
+
+/// Canonical single-source `3Di` structural homology query router shared across `VaultService`,
+/// `VaultGroup` / federated search, CLI, MCP, `/api/v1/search?mode=3di`, and
+/// `/api/v1/p3d/search?mode=3di` (`INV-3DI-QUERY-CERTIFIED-FIRST-1`,
+/// `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
+pub fn execute_3di_search_with_services<S: VaultStorage>(
+    p3d: &std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    >,
+    services: Structural3DiQueryServices<'_, S>,
+    query: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter: &super::MetadataFilterSpec,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    params.validate()?;
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let candidate_chains_opt = if filter.expr.is_all() {
+        None
+    } else {
+        let bm = super::p3d_chain_filter::eval_p3d_chain_filter_expr(
+            p3d,
+            services.filter_services,
+            &filter.expr,
+        )?;
+        if bm.is_empty() {
             return Ok(Vec::new());
         }
-        let candidate_chains_opt = if filter.expr.is_all() {
-            None
-        } else {
-            let bm = super::p3d_chain_filter::eval_p3d_chain_filter_expr(
-                p3d,
-                sibling_services,
-                &filter.expr,
-            )?;
-            if bm.is_empty() {
-                return Ok(Vec::new());
-            }
-            Some(bm)
-        };
-        let stem_resolver = |cid: P3dChainId| -> Option<String> {
-            super::p3d_chain_filter::resolve_joined_accession_for_chain(sibling_services, cid)
-        };
-        let filter_ctx = crate::reader::P3dSearchFilterCtx {
-            source_filter: pvault_storage::p3d::P3dSourceFilter::AllSources,
-            candidate_chains: candidate_chains_opt.as_ref(),
-            p3djoin_stem_resolver: params.dedup_by_protein.then_some(&stem_resolver),
-        };
-        Self::execute_3di_query_with_ctx(p3d, sibling_services, trimmed, params, filter_ctx)
-    }
+        Some(bm)
+    };
+    let ordered_resolution_services =
+        order_service_refs_for_accession(services.query_resolution_services, trimmed);
+    let stem_resolver = |cid: P3dChainId| -> Option<String> {
+        super::p3d_chain_filter::resolve_joined_accession_for_chain(
+            &ordered_resolution_services,
+            cid,
+        )
+    };
+    let filter_ctx = crate::reader::P3dSearchFilterCtx {
+        source_filter: pvault_storage::p3d::P3dSourceFilter::AllSources,
+        candidate_chains: candidate_chains_opt.as_ref(),
+        p3djoin_stem_resolver: params.dedup_by_protein.then_some(&stem_resolver),
+    };
+    dispatch_classified_3di_query(
+        p3d,
+        &ordered_resolution_services,
+        trimmed,
+        params,
+        filter_ctx,
+    )
+}
 
-    fn execute_3di_query_with_ctx(
-        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
-        sibling_services: &[&Self],
-        trimmed: &str,
-        params: &crate::reader::Structural3DiSearchParams,
-        filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
-    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
-        // 0. On-the-fly inline .pdb / .cif coordinate text encoding (RM-45, INV-INLINE-3DI-QUERY-ENCODE).
-        // Pure in-memory parser: never opens filesystem paths on the server.
-        if pvault_3d::pdb_ingest::looks_like_inline_structure_text(trimmed) {
-            let inline = pvault_3d::pdb_ingest::encode_inline_structure_query(trimmed)?;
-            return p3d.search_3di_homologs_with_params(
+fn dispatch_classified_3di_query<S: VaultStorage>(
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    ordered_resolution_services: &[&VaultService<S>],
+    trimmed: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    match classify_3di_query_string(p3d, trimmed) {
+        Query3DiClassification::InlineStructureText(inline_text) => {
+            let inline = pvault_3d::pdb_ingest::encode_inline_structure_query(inline_text)?;
+            p3d.search_3di_homologs_with_params(
                 P3dStructuralQueryInput::BySequenceAnd3Di {
                     residues: &inline.residues,
                     states_3di: &inline.states_3di,
@@ -1129,110 +1229,278 @@ impl<S: VaultStorage> VaultService<S> {
                 },
                 params,
                 filter_ctx,
-            );
+            )
         }
-
-        // 1. Try direct .p3d chain selector (e.g., "P0A6F5", "DAG1_HUMAN/493-596", "chain_0")
-        if let Some(sel) = P3dChainSelector::parse(trimmed)
-            && p3d.resolve_and_load_chain_by_p3d_selector(sel).is_ok()
-        {
-            return p3d.search_3di_homologs_with_params(
-                P3dStructuralQueryInput::ByChainSelector(sel),
+        Query3DiClassification::ExplicitP3dChainSelector(kind) => execute_explicit_chain_3di_query(
+            p3d,
+            ordered_resolution_services,
+            trimmed,
+            kind,
+            params,
+            filter_ctx,
+        ),
+        Query3DiClassification::ProteinOrDomainAccession(acc_query) => {
+            execute_accession_or_fallback_3di_query(
+                p3d,
+                ordered_resolution_services,
+                acc_query,
                 params,
                 filter_ctx,
-            );
+            )
         }
+        Query3DiClassification::RawSequenceOrFasta(raw_seq) => {
+            execute_raw_sequence_or_fasta_3di_query(p3d, raw_seq, params, filter_ctx)
+        }
+    }
+}
 
-        // 2. Try .pvault sequence accession across self and any sibling services sharing this `.p3d`
-        for &svc in sibling_services {
-            if let Some(seq_id) = svc.lookup_first_masked_pvault_seq_any_range(trimmed) {
-                let residues = svc.reader.decode_sequence(seq_id)?;
-                if let Ok(resolved_3d) = svc.resolve_sequence_ensemble_3d(seq_id, &residues)
-                    && let Some(states_3di) = resolved_3d.states_3di
-                {
-                    let active_residues = if resolved_3d.chain_residues.len() == states_3di.len() {
-                        &resolved_3d.chain_residues
-                    } else {
-                        &residues
-                    };
+fn execute_explicit_chain_3di_query<S: VaultStorage>(
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    ordered_resolution_services: &[&VaultService<S>],
+    trimmed: &str,
+    kind: ExplicitChain3DiKind<'_>,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    match kind {
+        ExplicitChain3DiKind::ChainId(cid) => {
+            let resolved =
+                p3d.resolve_and_load_chain_by_p3d_selector(P3dChainSelector::ByChainId(cid))?;
+            p3d.search_3di_homologs_with_params(
+                P3dStructuralQueryInput::BySequenceAnd3Di {
+                    residues: &resolved.residues,
+                    states_3di: &resolved.states_3di,
+                    query_frame: Some(&resolved.ensemble.state0),
+                },
+                params,
+                filter_ctx,
+            )
+        }
+        ExplicitChain3DiKind::ExperimentalPdbChain(raw_sel) => {
+            let resolved =
+                p3d.resolve_and_load_chain_by_p3d_selector(P3dChainSelector::ByAccession(raw_sel))?;
+            p3d.search_3di_homologs_with_params(
+                P3dStructuralQueryInput::BySequenceAnd3Di {
+                    residues: &resolved.residues,
+                    states_3di: &resolved.states_3di,
+                    query_frame: Some(&resolved.ensemble.state0),
+                },
+                params,
+                filter_ctx,
+            )
+        }
+        ExplicitChain3DiKind::AfdbModel(af) => {
+            if let Ok(resolved) =
+                p3d.resolve_and_load_chain_by_p3d_selector(P3dChainSelector::ByAccession(trimmed))
+            {
+                return p3d.search_3di_homologs_with_params(
+                    P3dStructuralQueryInput::BySequenceAnd3Di {
+                        residues: &resolved.residues,
+                        states_3di: &resolved.states_3di,
+                        query_frame: Some(&resolved.ensemble.state0),
+                    },
+                    params,
+                    filter_ctx,
+                );
+            }
+            for &svc in ordered_resolution_services {
+                if let Some(seq_id) = svc.lookup_first_masked_pvault_seq(af.ac, false) {
+                    let full_res = svc.reader.decode_sequence(seq_id)?;
+                    let slice = slice_1d_residues_for_afdb_range(&full_res, af, trimmed)?;
                     return p3d.search_3di_homologs_with_params(
-                        P3dStructuralQueryInput::BySequenceAnd3Di {
-                            residues: active_residues,
-                            states_3di: &states_3di,
-                            query_frame: Some(&resolved_3d.ensemble.state0),
-                        },
+                        P3dStructuralQueryInput::BySequenceOnly { residues: slice },
                         params,
                         filter_ctx,
                     );
                 }
+            }
+            anyhow::bail!(
+                "AlphaFold selector '{trimmed}' did not match any .p3d chain or .pvault sequence"
+            )
+        }
+    }
+}
+
+fn slice_1d_residues_for_afdb_range<'a>(
+    full_res: &'a [Residue],
+    af: AfdbModelSelector<'_>,
+    trimmed: &str,
+) -> anyhow::Result<&'a [Residue]> {
+    let Some((s1, e1)) = af.domain_range_1based else {
+        return Ok(full_res);
+    };
+    let s0 = usize::from(s1.get() - 1);
+    let e0 = usize::from(e1.get());
+    full_res.get(s0..e0).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Domain range {}-{} on '{}' exceeds sequence length {}",
+            s1.get(),
+            e1.get(),
+            trimmed,
+            full_res.len()
+        )
+    })
+}
+
+fn execute_accession_or_fallback_3di_query<S: VaultStorage>(
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    ordered_resolution_services: &[&VaultService<S>],
+    trimmed: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    // Tier 3a: Certified non-ranged/matched `.pvault` + `P3DJOIN2` v8 ensemble
+    let mut cached_1d_hit: Option<(&VaultService<S>, SeqId)> = None;
+    for &svc in ordered_resolution_services {
+        if let Some(seq_id) = svc.lookup_first_masked_pvault_seq(trimmed, false) {
+            if cached_1d_hit.is_none() {
+                cached_1d_hit = Some((svc, seq_id));
+            }
+            let residues = svc.reader.decode_sequence(seq_id)?;
+            if let Ok(resolved_3d) = svc.resolve_sequence_ensemble_3d(seq_id, &residues)
+                && let Some(states_3di) = resolved_3d.states_3di
+            {
+                let active_residues = if resolved_3d.chain_residues.len() == states_3di.len() {
+                    &resolved_3d.chain_residues
+                } else {
+                    &residues
+                };
                 return p3d.search_3di_homologs_with_params(
-                    P3dStructuralQueryInput::BySequenceOnly {
-                        residues: &residues,
+                    P3dStructuralQueryInput::BySequenceAnd3Di {
+                        residues: active_residues,
+                        states_3di: &states_3di,
+                        query_frame: Some(&resolved_3d.ensemble.state0),
                     },
                     params,
                     filter_ctx,
                 );
             }
         }
+    }
 
-        // Guard against unfound file paths or domain selectors falling through to 1D residue letters
-        if !trimmed.starts_with('>')
-            && !trimmed.contains('\n')
-            && (trimmed.contains('/')
-                || trimmed.contains('\\')
-                || has_structure_file_extension(trimmed))
-        {
-            anyhow::bail!(
-                "Query '{trimmed}' did not match any .p3d chain or .pvault accession (server-side file path loading is disabled; pass inline PDB/mmCIF coordinates or read the file on the client)"
-            );
-        }
+    // Tier 3b: Homology-gated `.p3d` accession resolution
+    if let Some(sel) = P3dChainSelector::parse(trimmed)
+        && let Ok(resolved) = p3d.resolve_and_load_chain_by_p3d_selector(sel)
+    {
+        return p3d.search_3di_homologs_with_params(
+            P3dStructuralQueryInput::BySequenceAnd3Di {
+                residues: &resolved.residues,
+                states_3di: &resolved.states_3di,
+                query_frame: Some(&resolved.ensemble.state0),
+            },
+            params,
+            filter_ctx,
+        );
+    }
 
-        // 3. Parse as raw 1D amino acid sequence string (stripping any FASTA header lines)
-        let seq_body = if trimmed.starts_with('>') {
-            trimmed
-                .lines()
-                .filter(|l| !l.trim_start().starts_with('>'))
-                .collect::<Vec<_>>()
-                .join("")
-        } else {
-            trimmed.to_owned()
-        };
-        let residues: Vec<Residue> = seq_body.bytes().filter_map(Residue::from_ascii).collect();
-        if residues.is_empty() {
-            anyhow::bail!(
-                "Query '{trimmed}' did not match any .p3d chain or .pvault accession and contained no valid amino acid residues"
-            );
-        }
-        p3d.search_3di_homologs_with_params(
+    // Tier 3c: `.pvault` fallback (`allow_ranged_on_unranged_query = true` or `BySequenceOnly`)
+    if let Some((svc, seq_id)) = cached_1d_hit {
+        let residues = svc.reader.decode_sequence(seq_id)?;
+        return p3d.search_3di_homologs_with_params(
             P3dStructuralQueryInput::BySequenceOnly {
                 residues: &residues,
             },
             params,
             filter_ctx,
-        )
+        );
     }
-
-    fn lookup_first_masked_pvault_seq_any_range(&self, trimmed: &str) -> Option<SeqId> {
-        if let Some(sid) = self.reader.metadata().lookup_accession(trimmed)
-            && self
-                .universe_mask
-                .as_deref()
-                .is_none_or(|u| u.contains(sid.get()))
-        {
-            return Some(sid);
+    for &svc in ordered_resolution_services {
+        if let Some(seq_id) = svc.lookup_first_masked_pvault_seq(trimmed, true) {
+            let residues = svc.reader.decode_sequence(seq_id)?;
+            if let Ok(resolved_3d) = svc.resolve_sequence_ensemble_3d(seq_id, &residues)
+                && let Some(states_3di) = resolved_3d.states_3di
+            {
+                let active_residues = if resolved_3d.chain_residues.len() == states_3di.len() {
+                    &resolved_3d.chain_residues
+                } else {
+                    &residues
+                };
+                return p3d.search_3di_homologs_with_params(
+                    P3dStructuralQueryInput::BySequenceAnd3Di {
+                        residues: active_residues,
+                        states_3di: &states_3di,
+                        query_frame: Some(&resolved_3d.ensemble.state0),
+                    },
+                    params,
+                    filter_ctx,
+                );
+            }
+            return p3d.search_3di_homologs_with_params(
+                P3dStructuralQueryInput::BySequenceOnly {
+                    residues: &residues,
+                },
+                params,
+                filter_ctx,
+            );
         }
-        self.reader
-            .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))
-            .ok()?
-            .into_iter()
-            .find(|r| {
-                self.universe_mask
-                    .as_deref()
-                    .is_none_or(|u| u.contains(r.seq_id.get()))
-            })
-            .map(|r| r.seq_id)
     }
 
+    execute_raw_sequence_or_fasta_3di_query(p3d, trimmed, params, filter_ctx)
+}
+
+fn execute_raw_sequence_or_fasta_3di_query(
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    trimmed: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    if !trimmed.starts_with('>')
+        && !trimmed.contains('\n')
+        && (trimmed.contains('/')
+            || trimmed.contains('\\')
+            || has_structure_file_extension(trimmed))
+    {
+        anyhow::bail!(
+            "Query '{trimmed}' did not match any .p3d chain or .pvault accession (server-side file path loading is disabled; pass inline PDB/mmCIF coordinates or read the file on the client)"
+        );
+    }
+
+    if !trimmed.starts_with('>') {
+        if let Some(bad_byte) = trimmed
+            .bytes()
+            .find(|&b| !b.is_ascii_whitespace() && Residue::from_ascii(b).is_none())
+        {
+            anyhow::bail!(
+                "Query '{trimmed}' did not match any .p3d chain or .pvault accession and contains invalid headerless sequence character '{}'",
+                char::from(bad_byte)
+            );
+        }
+        let residues: Vec<Residue> = trimmed.bytes().filter_map(Residue::from_ascii).collect();
+        if residues.is_empty() {
+            anyhow::bail!(
+                "Query '{trimmed}' did not match any .p3d chain or .pvault accession and contained no valid amino acid residues"
+            );
+        }
+        return p3d.search_3di_homologs_with_params(
+            P3dStructuralQueryInput::BySequenceOnly {
+                residues: &residues,
+            },
+            params,
+            filter_ctx,
+        );
+    }
+
+    let mut residues = Vec::new();
+    for line in trimmed.lines() {
+        if !line.trim_start().starts_with('>') {
+            residues.extend(line.bytes().filter_map(Residue::from_ascii));
+        }
+    }
+    if residues.is_empty() {
+        anyhow::bail!(
+            "Query '{trimmed}' did not match any .p3d chain or .pvault accession and contained no valid amino acid residues"
+        );
+    }
+    p3d.search_3di_homologs_with_params(
+        P3dStructuralQueryInput::BySequenceOnly {
+            residues: &residues,
+        },
+        params,
+        filter_ctx,
+    )
+}
+
+impl<S: VaultStorage> VaultService<S> {
     /// Evaluates one or more Tier 3B 3D [`pvault_3d::ConstellationSpec`] predicates (`RM-46`,
     /// `INV-P3D-CONSTELLATION-TRIAD`, `INV-SCOPED-3D-CONSTELLATION`) over `candidates`:
     /// - Enforces `candidates.len() <= MAX_3D_CONSTELLATION_CANDIDATES` (`4,096`).

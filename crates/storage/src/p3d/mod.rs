@@ -9,21 +9,22 @@ pub mod writer;
 
 pub use self::backend::LocalP3dMmapStorage;
 pub use self::format::{
-    AccessionDomainQuery, CertifiedChainJoinWindow, ChainCoverageTier, ChainHomologyMatchInput,
-    ChainLookupQuery, ChainPriorityRankKey, ConformationComparisonDto, CrossTableJoinKey,
-    EnsembleResolutionSource, Geometry3dReportDto, GeometryCoordError, MAX_EXPRESSION_TAG_TRIM_AA,
-    MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3D_MAGIC, P3dCanonicalSpan,
-    P3dChainInput, P3dChainSearchHitDto, P3dChainSelector, P3dJoinFlags, P3dPinnedIndexView,
-    P3dSourceFilter, P3dStructuralQueryInput, P3dStructuralSearchHitDto, P3dVariantInput,
-    RawP3dFooter, RawP3dHeader, ResidueContactMeasurementDto, ResidueContactQuery,
+    AccessionDomainQuery, AfdbModelSelector, CertifiedChainJoinWindow, ChainCoverageTier,
+    ChainHomologyMatchInput, ChainLookupQuery, ChainPriorityRankKey, ConformationComparisonDto,
+    CrossTableJoinKey, EnsembleResolutionSource, Geometry3dReportDto, GeometryCoordError,
+    MAX_EXPRESSION_TAG_TRIM_AA, MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3D_MAGIC,
+    P3dCanonicalSpan, P3dChainInput, P3dChainSearchHitDto, P3dChainSelector, P3dJoinFlags,
+    P3dPinnedIndexView, P3dSourceFilter, P3dStructuralQueryInput, P3dStructuralSearchHitDto,
+    P3dVariantInput, RawP3dFooter, RawP3dHeader, ResidueContactMeasurementDto, ResidueContactQuery,
     ResolvedP3dChain, ResolvedSequenceEnsemble3D, StoredEnsemble3D,
     certify_homologous_chain_window, compute_p3d_header_crc32c, find_best_p3d_in_dir,
-    resolve_companion_p3d_path,
+    has_structure_file_extension, resolve_companion_p3d_path,
 };
 pub use self::geometry::{GeometryReportEvalInput, evaluate_3d_geometry_report_rebased};
 pub use self::reader::{
     P3dChainMetadataSearchSpec, P3dPackedResidueTable, P3dResidueSlice, StructureVaultReader,
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
+    slice_chain_by_canonical_range,
 };
 pub use self::writer::{
     P3dChainCommon, PreEncodedConformationFrame, PreparedP3dChain, PreparedState0Payload,

@@ -2270,3 +2270,159 @@ fn test_mcp_measure_3d_geometry_multi_vault_full_length_first_and_domain_slice_t
     assert!(oob_pfam.to_string().contains("canonical span"));
     Ok(())
 }
+
+fn build_wave_a2_mcp_seed_server(
+    dir: &std::path::Path,
+) -> anyhow::Result<McpServer<LocalMmapStorage>> {
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID KinFam\n",
+        "#=GF AC PF00069.1\n",
+        "#=GS MEM0/1-40 DE TaxID=562 Cytosolic rep [SUBCELL=Cytoplasm]\n",
+        "MEM0/1-40 ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
+        "#=GS MEM1/1-40 DE TaxID=9606 Human kinase (EC 2.7.11.1) [SUBCELL=Mitochondrion] [COFACTOR=Mg2+]\n",
+        "MEM1/1-40 ACAEFGAIKLANPQASTVAYACAEFGAIKLANPQASTVAY\n",
+        "#=GS MEM2/1-40 DE TaxID=10090 Mouse homolog\n",
+        "MEM2/1-40 ACDEFGHIKLMNPQRSTVWYLLLLLLLLLLMNPQRSTVWY\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID OtherFam\n",
+        "#=GF AC PF00001.1\n",
+        "#=GS OTHER0/1-40 DE TaxID=7227 Fly protein\n",
+        "OTHER0/1-40 STNQSTNQSTNQSTNQSTNQSTNQSTNQSTNQSTNQSTNQ\n",
+        "//\n",
+    );
+    let primary_path = dir.join("primary.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic).with_spool_dir(dir);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+    w.finish(&primary_path)?;
+
+    let dom_sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID DomA\n",
+        "#=GF AC PF00018.1\n",
+        "#=GS SRC_HUMAN/1-20 DE SH3\n",
+        "SRC_HUMAN/1-20 ACDEFGHIKLMNPQRSTVWY\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID DomB\n",
+        "#=GF AC PF00017.1\n",
+        "#=GS SRC_HUMAN/28-47 DE SH2\n",
+        "SRC_HUMAN/28-47 MNPQRSTVWYACDEFGHIKL\n",
+        "//\n",
+    );
+    let dom_path = dir.join("pfam_companion.pvault");
+    let mut dw = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(pvault_core::types::VaultEntityKind::DomainSlice)
+        .with_spool_dir(dir);
+    parse_stockholm_stream(Cursor::new(dom_sto.as_bytes()), |c| {
+        dw.add_cluster_with_tiers(c, &[1u8])
+    })?;
+    dw.finish(&dom_path)?;
+
+    let primary_reader =
+        std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&primary_path)?)?);
+    let dom_reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&dom_path)?)?);
+    assert!(dom_reader.domain_sidecar().is_some());
+
+    Ok(McpServer::with_shared(primary_reader).with_domain_vault(dom_reader))
+}
+
+#[test]
+fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isolation()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut server = build_wave_a2_mcp_seed_server(tmp.path())?;
+    assert!(
+        !server
+            .registered_vault_names()
+            .iter()
+            .any(|n| n.contains("pfam_companion")),
+        "with_domain_vault must never pollute single-vault named_vaults catalog"
+    );
+    assert_eq!(server.service().domain_vaults().len(), 1);
+
+    // Mint singleton handle `@h_xxxx` matching ONLY `MEM1` (`tax_id = 9606`, cardinality == 1)
+    let filter_out = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "where": "tax_id = 9606" }),
+    )?;
+    assert_eq!(filter_out["matched_seq_count"], 1);
+    let handle_id = filter_out["handle_id"].as_str().unwrap().to_owned();
+
+    // Evaluate construct from singleton `@h_xxxx` WITHOUT `construct_seq` or `cluster_id`!
+    let eval_args = json!({
+        "where": format!("@{handle_id}"),
+        "scan_mutagenesis_span": [1, 10],
+        "include_epistasis": true
+    });
+    let eval_raw = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(99),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": eval_args.clone()
+        }),
+    })?;
+    assert!(eval_raw.len() < MAX_MCP_RESPONSE_BYTES);
+    let sc = server.call_tool("pvault_evaluate_construct", &eval_args)?;
+    let chain0 = &sc["chains"][0];
+
+    // 1. Exact member annotations (`MEM1/1-40`, `SeqId == 1`, `Mitochondrion`, `EC 2.7.11.1`, `Mg2+`)
+    assert_eq!(chain0["matched_seq_id"], 1);
+    assert_eq!(chain0["matched_accession"], "MEM1/1-40");
+    let compartments = chain0["compartment_hints"].as_array().unwrap();
+    assert!(
+        compartments
+            .iter()
+            .any(|v| v.as_str() == Some("Mitochondrion")),
+        "expected Mitochondrion compartment hint from MEM1, got {compartments:?}"
+    );
+    let cofactors = chain0["cofactor_hints"].as_array().unwrap();
+    assert!(cofactors.iter().any(|v| v.as_str() == Some("EC 2.7.11.1")));
+    assert!(cofactors.iter().any(|v| v.as_str() == Some("Mg2+")));
+
+    // 2. Unanchored parity (`< 90%` centroid identity abstains `construct_fitness` & keeps `apc_background_corrected` gating)
+    assert!(
+        chain0["construct_fitness"].is_null(),
+        "divergent (<90% id) unanchored singleton seed must abstain construct_fitness: {chain0}"
+    );
+    assert_eq!(chain0["epistasis_gating_mode"], "apc_background_corrected");
+    assert!(
+        sc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "fitness_abstained_divergent_parent"
+                || d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("abstained"))),
+        "expected fitness abstention diagnostic in {:?}",
+        sc["diagnostics"]
+    );
+
+    // 3. Full active clade homolog background (`homolog_count == 3`, `neff > 1.0`, NOT N=1 degeneracy!)
+    assert_eq!(chain0["homolog_count"], 3);
+    assert!(
+        chain0["neff"].as_f64().unwrap() > 1.0,
+        "singleton handle seed must preserve full clade Neff > 1.0, got {}",
+        chain0["neff"]
+    );
+
+    // 4. `dms_window` evaluated in `construct` coordinate frame!
+    assert_eq!(sc["dms_window"]["coordinate_frame"], "construct");
+
+    // 5. Explicit mismatched `cluster_id = 1` + `@h_xxxx` (member in cluster 0) MUST fail closed!
+    let mismatch_err = server
+        .call_tool(
+            "pvault_evaluate_construct",
+            &json!({
+                "cluster_id": 1,
+                "where": format!("@{handle_id}")
+            }),
+        )
+        .expect_err("mismatched cluster_id + singleton handle must fail closed");
+    assert!(mismatch_err.to_string().contains("belongs to cluster"));
+    Ok(())
+}

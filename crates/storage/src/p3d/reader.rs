@@ -4,10 +4,10 @@ pub use super::geometry::{evaluate_3d_geometry_report, evaluate_3d_geometry_repo
 
 use super::backend::LocalP3dMmapStorage;
 use super::format::{
-    AccessionDomainQuery, ChainHomologyMatchInput, ChainLookupQuery, ChainPriorityRankKey,
-    CrossTableJoinKey, MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3dCanonicalSpan,
-    P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
-    certify_homologous_chain_window,
+    AccessionDomainQuery, AfdbModelSelector, ChainHomologyMatchInput, ChainLookupQuery,
+    ChainPriorityRankKey, CrossTableJoinKey, MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES,
+    P3dCanonicalSpan, P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain,
+    StoredEnsemble3D, certify_homologous_chain_window,
 };
 use crate::backend::{LocalMmapStorage, VaultStorage};
 use crate::format::{
@@ -469,8 +469,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     }
 
     /// Ranks candidate `P3dChainId`s in $O(1)$ zero-copy time per candidate using [`P3dPinnedIndexView::chain_priority_key`]
-    /// (`INV-P3D-COVERAGE-TIER-PRIORITY`, `INV-P3D-VALIDATED-VIEW-O1`). When `target_seq_len` is `None`, derives the reference protein
-    /// length as the maximum `span_len` across `candidates`.
+    /// (`INV-P3D-COVERAGE-TIER-PRIORITY`, `INV-P3D-VALIDATED-VIEW-O1`, `INV-3DI-QUERY-CERTIFIED-FIRST-1`).
+    ///
+    /// When `target_seq_len` is `None`, derives `effective_target_len` in $O(M)$ metadata time from
+    /// canonical `!source.is_experimental()` reference chains (`max(span_start + span_len)` across
+    /// `<AC>` + `<AC>-F2..FN` sibling tiles), falling back to `max(span_len)` across `candidates`
+    /// only when no non-experimental canonical reference chain exists.
     fn sort_p3d_candidates_by_priority(
         &self,
         candidates: &mut [P3dChainId],
@@ -480,14 +484,392 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             return;
         }
         let view = self.index_view();
-        let effective_target_len = target_seq_len.or_else(|| {
-            let chains = view.chains();
-            candidates
-                .iter()
-                .filter_map(|&cid| chains.get(cid.get() as usize).map(|e| e.span_len))
-                .max()
-        });
+        let effective_target_len = target_seq_len
+            .or_else(|| self.derive_canonical_non_exp_target_len(&view, candidates))
+            .or_else(|| {
+                let chains = view.chains();
+                candidates
+                    .iter()
+                    .filter_map(|&cid| chains.get(cid.get() as usize).map(|e| e.span_len))
+                    .max()
+            });
         candidates.sort_by_key(|&cid| view.chain_priority_key(cid, effective_target_len));
+    }
+
+    fn derive_canonical_non_exp_target_len(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        candidates: &[P3dChainId],
+    ) -> Option<u16> {
+        let chains = view.chains();
+        let soa = view.soa_3d();
+        let mut tiles = Vec::new();
+        for &cid in candidates {
+            let c_idx = cid.get() as usize;
+            if soa
+                .source(c_idx)
+                .is_some_and(StructureSource::is_experimental)
+            {
+                continue;
+            }
+            if !tiles.contains(&cid) {
+                tiles.push(cid);
+            }
+            if let Some(sid) = SeqId::new(cid.get())
+                && let Ok(prim) = self.metadata().get_accession(sid)
+            {
+                let base_ac = extract_canonical_tile_base_ac(&prim);
+                if !base_ac.is_empty() {
+                    self.collect_non_exp_tiles_for_base_ac(view, base_ac, &mut tiles);
+                }
+            }
+        }
+        tiles
+            .into_iter()
+            .filter_map(|cid| {
+                chains
+                    .get(cid.get() as usize)
+                    .map(|e| e.span_start.saturating_add(e.span_len))
+            })
+            .max()
+    }
+
+    fn collect_non_exp_tiles_for_base_ac(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        base_ac: &str,
+        out: &mut Vec<P3dChainId>,
+    ) {
+        if base_ac.is_empty() || base_ac.len() > 24 || !base_ac.is_ascii() {
+            return;
+        }
+        let soa = view.soa_3d();
+        let mut push_non_exp = |raw_id: u32| {
+            if !soa
+                .source(raw_id as usize)
+                .is_some_and(StructureSource::is_experimental)
+                && let Some(cid) = P3dChainId::new(raw_id)
+                && !out.contains(&cid)
+            {
+                out.push(cid);
+            }
+        };
+
+        let mut ac_buf = [0u8; 32];
+        for (dst, src) in ac_buf[..base_ac.len()].iter_mut().zip(base_ac.bytes()) {
+            *dst = src.to_ascii_uppercase();
+        }
+        if let Ok(ac_up) = core::str::from_utf8(&ac_buf[..base_ac.len()]) {
+            self.metadata()
+                .for_each_exact_accession_seq_id(ac_up, |sid| push_non_exp(sid.get()));
+            let mut pipe_hits = Vec::new();
+            self.append_pipe_prefixed_accession_matches(ac_up, &mut pipe_hits);
+            for cid in pipe_hits {
+                push_non_exp(cid.get());
+            }
+        }
+
+        let cap = NonZeroU32::new(64).unwrap_or(NonZeroU32::MIN);
+        if base_ac.len() + 2 <= ac_buf.len() {
+            ac_buf[base_ac.len()] = b'-';
+            ac_buf[base_ac.len() + 1] = b'F';
+            if let Ok(tile_prefix) = core::str::from_utf8(&ac_buf[..base_ac.len() + 2]) {
+                self.metadata()
+                    .for_each_accession_prefix_seq_id(tile_prefix, cap, |sid| {
+                        if let Ok(acc) = self.metadata().get_accession(sid)
+                            && is_matching_non_af_tile_accession(&acc, base_ac)
+                        {
+                            push_non_exp(sid.get());
+                        }
+                    });
+            }
+        }
+
+        let mut af_buf = [0u8; 32];
+        if 3 + base_ac.len() + 2 <= af_buf.len() {
+            af_buf[0] = b'A';
+            af_buf[1] = b'F';
+            af_buf[2] = b'-';
+            for (dst, src) in af_buf[3..3 + base_ac.len()].iter_mut().zip(base_ac.bytes()) {
+                *dst = src.to_ascii_uppercase();
+            }
+            af_buf[3 + base_ac.len()] = b'-';
+            af_buf[4 + base_ac.len()] = b'F';
+            if let Ok(af_prefix) = core::str::from_utf8(&af_buf[..5 + base_ac.len()]) {
+                self.metadata()
+                    .for_each_accession_prefix_seq_id(af_prefix, cap, |sid| {
+                        if let Ok(acc) = self.metadata().get_accession(sid)
+                            && AfdbModelSelector::parse(&acc)
+                                .is_some_and(|af| af.ac.eq_ignore_ascii_case(base_ac))
+                        {
+                            push_non_exp(sid.get());
+                        }
+                    });
+            }
+        }
+
+        let chains = view.chains();
+        out.sort_by_key(|&cid| {
+            let start = chains
+                .get(cid.get() as usize)
+                .map_or(u16::MAX, |e| e.span_start);
+            (start, cid.get())
+        });
+    }
+
+    fn resolve_canonical_non_exp_tiles_for_query(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        query_or_ac: &str,
+        raw_candidates: &[P3dChainId],
+    ) -> Vec<P3dChainId> {
+        let soa = view.soa_3d();
+        let mut tiles = Vec::new();
+        for &cid in raw_candidates {
+            if soa
+                .source(cid.get() as usize)
+                .is_some_and(StructureSource::is_experimental)
+            {
+                continue;
+            }
+            if !tiles.contains(&cid) {
+                tiles.push(cid);
+            }
+            if let Some(sid) = SeqId::new(cid.get())
+                && let Ok(prim) = self.metadata().get_accession(sid)
+            {
+                let base_ac = extract_canonical_tile_base_ac(&prim);
+                self.collect_non_exp_tiles_for_base_ac(view, base_ac, &mut tiles);
+            }
+        }
+        if tiles.is_empty() {
+            let base = extract_canonical_tile_base_ac(query_or_ac);
+            self.collect_non_exp_tiles_for_base_ac(view, base, &mut tiles);
+        }
+        tiles
+    }
+
+    fn stitch_canonical_tiles(&self, tile_cids: &[P3dChainId]) -> Option<Vec<Residue>> {
+        if tile_cids.is_empty() {
+            return None;
+        }
+        let view = self.index_view();
+        let chains = view.chains();
+        let packed_table = self.packed_residue_table();
+        let mut sorted_tiles = tile_cids.to_vec();
+        sorted_tiles.sort_by_key(|&cid| {
+            let start = chains
+                .get(cid.get() as usize)
+                .map_or(u16::MAX, |e| e.span_start);
+            (start, cid.get())
+        });
+        sorted_tiles.dedup();
+
+        let first_entry = chains.get(sorted_tiles[0].get() as usize)?;
+        if first_entry.span_start != 0 || first_entry.span_len == 0 {
+            return None;
+        }
+        let total_cap = sorted_tiles
+            .iter()
+            .filter_map(|&cid| {
+                chains
+                    .get(cid.get() as usize)
+                    .map(|e| usize::from(e.span_start) + usize::from(e.span_len))
+            })
+            .max()?;
+        let mut stitched = Vec::with_capacity(total_cap);
+        let mut tile_scratch = Vec::new();
+
+        for cid in sorted_tiles {
+            let entry = chains.get(cid.get() as usize)?;
+            if entry.span_len == 0 {
+                continue;
+            }
+            let unpacked = packed_table
+                .as_ref()
+                .and_then(|tbl| {
+                    let (packed, len) = tbl.chain_residues_packed(cid).ok()?;
+                    unpack_residues_5bit_into(packed, len as usize, &mut tile_scratch).then_some(())
+                })
+                .is_some();
+            if !unpacked {
+                tile_scratch = self.unpack_chain_residues(cid).ok()?;
+            }
+            if tile_scratch.len() != usize::from(entry.span_len) {
+                return None;
+            }
+            let tile_start = usize::from(entry.span_start);
+            if tile_start > stitched.len() {
+                return None;
+            }
+            let overlap = stitched.len() - tile_start;
+            let cmp_len = overlap.min(tile_scratch.len());
+            if stitched[tile_start..tile_start + cmp_len] != tile_scratch[..cmp_len] {
+                return None;
+            }
+            if tile_scratch.len() > overlap {
+                stitched.extend_from_slice(&tile_scratch[overlap..]);
+            }
+        }
+        (!stitched.is_empty()).then_some(stitched)
+    }
+
+    /// Stitches the full-length (`origin = 0`) canonical `<AC> + <AC>-F2..FN` 5-bit reference
+    /// amino-acid sequence for `query_or_ac` from [`P3dPackedResidueTable`] with zero `.p3d.pack`
+    /// I/O (`INV-3DI-QUERY-CERTIFIED-FIRST-1`, `INV-AUDIT-CROSS-VAULT-PDOM-6`).
+    #[must_use]
+    pub fn stitch_canonical_reference_residues(&self, query_or_ac: &str) -> Option<Vec<Residue>> {
+        let trimmed = query_or_ac.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let view = self.index_view();
+        let pa = AccessionDomainQuery::parse(trimmed);
+        let mut raw_cands = Vec::new();
+        for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
+            for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                if !raw_cands.contains(&cid) {
+                    raw_cands.push(cid);
+                }
+            }
+        });
+        let tiles = self.resolve_canonical_non_exp_tiles_for_query(&view, trimmed, &raw_cands);
+        self.stitch_canonical_tiles(&tiles)
+    }
+
+    /// Returns `true` iff `.p3d` contains an experimental (`source.is_experimental()`) chain whose
+    /// **primary accession** equals `stem_without_range` (case-insensitive, zero heap allocation;
+    /// `INV-3DI-QUERY-CERTIFIED-FIRST-1`).
+    #[must_use]
+    pub fn has_experimental_primary_accession(&self, stem_without_range: &str) -> bool {
+        let trimmed = stem_without_range.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 || !trimmed.is_ascii() {
+            return false;
+        }
+        let view = self.index_view();
+        let soa = view.soa_3d();
+        let mut found = false;
+        self.metadata()
+            .for_each_exact_accession_seq_id(trimmed, |sid| {
+                if soa
+                    .source(sid.get() as usize)
+                    .is_some_and(StructureSource::is_experimental)
+                {
+                    found = true;
+                }
+            });
+        if found {
+            return true;
+        }
+        if trimmed.bytes().any(|b| b.is_ascii_lowercase()) {
+            let mut up_buf = [0u8; 64];
+            for (dst, src) in up_buf[..trimmed.len()].iter_mut().zip(trimmed.bytes()) {
+                *dst = src.to_ascii_uppercase();
+            }
+            if let Ok(up_str) = core::str::from_utf8(&up_buf[..trimmed.len()]) {
+                self.metadata()
+                    .for_each_exact_accession_seq_id(up_str, |sid| {
+                        if soa
+                            .source(sid.get() as usize)
+                            .is_some_and(StructureSource::is_experimental)
+                        {
+                            found = true;
+                        }
+                    });
+            }
+        }
+        found
+    }
+
+    fn collect_afdb_model_candidates(&self, af: AfdbModelSelector<'_>) -> Vec<P3dChainId> {
+        let view = self.index_view();
+        let soa = view.soa_3d();
+        let target_dom_len = af
+            .domain_range_1based
+            .map(|(s1, e1)| e1.get().saturating_sub(s1.get()).saturating_add(1));
+        let mut out = Vec::new();
+        let mut buf = [0u8; 32];
+
+        // Modality tier 1: literal "AF-<AC>-F<N>" primary accession
+        if let Some(lit_key) = af.format_literal_afdb_key(&mut buf) {
+            let mut tier1 = Vec::new();
+            self.metadata()
+                .for_each_exact_accession_seq_id(lit_key, |sid| {
+                    if !soa
+                        .source(sid.get() as usize)
+                        .is_some_and(StructureSource::is_experimental)
+                        && let Some(cid) = P3dChainId::new(sid.get())
+                        && !tier1.contains(&cid)
+                    {
+                        tier1.push(cid);
+                    }
+                });
+            tier1.sort_by_key(|&cid| view.chain_priority_key(cid, target_dom_len));
+            out.extend(tier1);
+        }
+
+        // Modality tier 2: tile key "<AC>-F<N>" when N >= 2
+        if af.fragment_num >= 2
+            && let Some(tile_key) = af.format_tile_key(&mut buf)
+        {
+            let mut tier2 = Vec::new();
+            self.metadata()
+                .for_each_exact_accession_seq_id(tile_key, |sid| {
+                    if !soa
+                        .source(sid.get() as usize)
+                        .is_some_and(StructureSource::is_experimental)
+                        && let Some(cid) = P3dChainId::new(sid.get())
+                        && !out.contains(&cid)
+                        && !tier2.contains(&cid)
+                    {
+                        tier2.push(cid);
+                    }
+                });
+            tier2.sort_by_key(|&cid| view.chain_priority_key(cid, target_dom_len));
+            out.extend(tier2);
+        }
+
+        // Modality tier 3: canonical "<AC>" when N == 1, strictly non-experimental primary accession
+        if af.fragment_num == 1
+            && let Some(canon_ac) = af.format_canonical_ac(&mut buf)
+        {
+            let mut tier3 = Vec::new();
+            self.metadata()
+                .for_each_exact_accession_seq_id(canon_ac, |sid| {
+                    if !soa
+                        .source(sid.get() as usize)
+                        .is_some_and(StructureSource::is_experimental)
+                        && let Some(cid) = P3dChainId::new(sid.get())
+                        && !out.contains(&cid)
+                        && !tier3.contains(&cid)
+                    {
+                        tier3.push(cid);
+                    }
+                });
+            tier3.sort_by_key(|&cid| view.chain_priority_key(cid, target_dom_len));
+            out.extend(tier3);
+        }
+
+        out
+    }
+
+    fn is_direct_primary_accession_match(
+        &self,
+        cid: P3dChainId,
+        pa: &AccessionDomainQuery<'_>,
+    ) -> bool {
+        let Some(sid) = SeqId::new(cid.get()) else {
+            return false;
+        };
+        let Ok(prim_acc) = self.metadata().get_accession(sid) else {
+            return false;
+        };
+        let prim_pa = AccessionDomainQuery::parse(&prim_acc);
+        pa.stem_without_range.eq_ignore_ascii_case(&prim_acc)
+            || pa
+                .stem_without_range
+                .eq_ignore_ascii_case(prim_pa.stem_without_range)
+            || (!pa.bare_accession.is_empty() && pa.bare_accession.eq_ignore_ascii_case(&prim_acc))
     }
 
     #[inline]
@@ -640,7 +1022,7 @@ impl<S: VaultStorage> StructureVaultReader<S> {
     fn collect_sorted_candidates_for_accession_query(
         &self,
         pa: &AccessionDomainQuery<'_>,
-    ) -> Vec<P3dChainId> {
+    ) -> (Vec<P3dChainId>, Vec<P3dChainId>) {
         let mut candidates = Vec::new();
         for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
             for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
@@ -675,26 +1057,197 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 },
             );
         }
+        let view = self.index_view();
+        let tiles =
+            self.resolve_canonical_non_exp_tiles_for_query(&view, pa.raw_query, &candidates);
+        if let Some(&first_tile) = tiles.first()
+            && let Some(sid) = SeqId::new(first_tile.get())
+            && let Ok(prim) = self.metadata().get_accession(sid)
+        {
+            let base_ac = extract_canonical_tile_base_ac(&prim);
+            if crate::pdom::is_canonical_uniprot_accession(base_ac) {
+                for cid in self.resolve_join(CrossTableJoinKey::ByAccession(base_ac)) {
+                    if !candidates.contains(&cid) {
+                        candidates.push(cid);
+                    }
+                }
+            }
+        }
         let target_dom_len = pa
             .domain_range_1based
             .map(|(s1, e1)| e1.get().saturating_sub(s1.get()).saturating_add(1));
         self.sort_p3d_candidates_by_priority(&mut candidates, target_dom_len);
-        candidates
+        (candidates, tiles)
     }
 
-    /// Resolves the highest-priority [`P3dChainId`] for a selector (`"chain_0"`, `"6S9Z_A"`,
-    /// `"1M17_A/21-50"`, `"P00533"`) in $O(\log N)$ metadata time with zero `.p3d.pack` I/O.
+    /// Resolves the highest-priority homology-certified [`P3dChainId`] for a selector (`"chain_0"`,
+    /// `"6S9Z_A"`, `"AF-P04637-F1-model_v4"`, `"1M17_A/21-50"`, `"P00533"`) with zero `.p3d.pack` I/O
+    /// (`INV-3DI-QUERY-CERTIFIED-FIRST-1`, `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
     #[must_use]
     pub fn resolve_primary_chain_id_for_selector(&self, selector: &str) -> Option<P3dChainId> {
         match P3dChainSelector::parse(selector)? {
             P3dChainSelector::ByChainId(cid) => self.index_view().chain_entry(cid).map(|_| cid),
             P3dChainSelector::ByAccession(trimmed) => {
+                if let Some(af) = AfdbModelSelector::parse(trimmed) {
+                    let candidates = self.collect_afdb_model_candidates(af);
+                    let Some((s1, e1)) = af.domain_range_1based else {
+                        return candidates.into_iter().next();
+                    };
+                    let view = self.index_view();
+                    return candidates.into_iter().find(|&cid| {
+                        view.chain_entry(cid).is_some_and(|entry| {
+                            raw_span_covers_1based_range(
+                                entry.span_start,
+                                entry.span_len,
+                                view.soa_3d().chain_gap_runs(cid.get() as usize),
+                                s1,
+                                e1,
+                            )
+                        })
+                    });
+                }
                 let pa = AccessionDomainQuery::parse(trimmed);
-                self.collect_sorted_candidates_for_accession_query(&pa)
-                    .into_iter()
-                    .next()
+                let (candidates, tiles) = self.collect_sorted_candidates_for_accession_query(&pa);
+                let view = self.index_view();
+                let soa = view.soa_3d();
+                let packed_table = self.packed_residue_table();
+                let mut lazy_canon_ref: Option<Option<Vec<Residue>>> = None;
+                let mut chain_res_scratch = Vec::new();
+
+                for cid in candidates {
+                    let Some(entry) = view.chain_entry(cid) else {
+                        continue;
+                    };
+                    let c_idx = cid.get() as usize;
+                    let is_exp = soa
+                        .source(c_idx)
+                        .is_some_and(StructureSource::is_experimental);
+                    let mut eff_start = entry.span_start;
+                    let mut eff_len = entry.span_len;
+                    let raw_gaps = soa.chain_gap_runs(c_idx);
+                    let mut sliced_gaps = Vec::new();
+                    let mut eff_gaps = raw_gaps;
+
+                    if is_exp && !self.is_direct_primary_accession_match(cid, &pa) {
+                        let canon_opt = lazy_canon_ref
+                            .get_or_insert_with(|| self.stitch_canonical_tiles(&tiles));
+                        if let Some(target_seq) = canon_opt.as_deref() {
+                            let Ok(Some(win)) = self.certify_candidate_chain_window(
+                                cid,
+                                &view,
+                                packed_table.as_ref(),
+                                (target_seq, None),
+                                &mut chain_res_scratch,
+                            ) else {
+                                continue;
+                            };
+                            eff_start = win.seq_start_0based;
+                            eff_len = win.chain_atom_len;
+                            if (win.chain_start_0based, win.chain_atom_len) != (0, entry.span_len) {
+                                slice_gap_runs_into(
+                                    raw_gaps,
+                                    win.chain_start_0based,
+                                    win.chain_atom_len,
+                                    &mut sliced_gaps,
+                                );
+                                eff_gaps = &sliced_gaps;
+                            }
+                        }
+                    }
+
+                    if let Some((s1, e1)) = pa.domain_range_1based
+                        && !raw_span_covers_1based_range(eff_start, eff_len, eff_gaps, s1, e1)
+                    {
+                        continue;
+                    }
+                    return Some(cid);
+                }
+                None
             }
         }
+    }
+
+    /// Walks priority-ordered `.p3d` accession candidates with `AfdbModelSelector` modality probing
+    /// and lazy SIFTS homology certification + `CertifiedChainJoinWindow` tag-trimming/rebasing,
+    /// returning the first candidate accepted by `accept(chain, sifts_rebased, domain_range_1based)`
+    /// (`INV-3DI-QUERY-CERTIFIED-FIRST-1`, `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
+    pub fn try_resolve_accession_candidates_with<F>(
+        &self,
+        trimmed: &str,
+        fallback_canon_ref: Option<&[Residue]>,
+        mut accept: F,
+    ) -> anyhow::Result<ResolvedP3dChain>
+    where
+        F: FnMut(
+            ResolvedP3dChain,
+            bool,
+            Option<(NonZeroU16, NonZeroU16)>,
+        ) -> Option<ResolvedP3dChain>,
+    {
+        if let Some(af) = AfdbModelSelector::parse(trimmed) {
+            let candidates = self.collect_afdb_model_candidates(af);
+            for cid in candidates {
+                let Ok(raw) = self.load_chain(cid) else {
+                    continue;
+                };
+                if let Some(accepted) = accept(raw, false, af.domain_range_1based) {
+                    return Ok(accepted);
+                }
+            }
+            anyhow::bail!("No .p3d AlphaFold chain found matching selector '{trimmed}'");
+        }
+
+        let pa = AccessionDomainQuery::parse(trimmed);
+        let (candidates, tiles) = self.collect_sorted_candidates_for_accession_query(&pa);
+        let view = self.index_view();
+        let soa = view.soa_3d();
+        let packed_table = self.packed_residue_table();
+        let mut lazy_stitched_ref: Option<Option<Vec<Residue>>> = None;
+        let mut chain_res_scratch = Vec::new();
+
+        for cid in candidates {
+            let c_idx = cid.get() as usize;
+            let is_exp = soa
+                .source(c_idx)
+                .is_some_and(StructureSource::is_experimental);
+            let is_sifts_secondary = is_exp && !self.is_direct_primary_accession_match(cid, &pa);
+
+            if is_sifts_secondary {
+                let stitched_opt =
+                    lazy_stitched_ref.get_or_insert_with(|| self.stitch_canonical_tiles(&tiles));
+                if let Some(target_seq) = stitched_opt.as_deref().or(fallback_canon_ref) {
+                    let Some(win) = self.certify_candidate_chain_window(
+                        cid,
+                        &view,
+                        packed_table.as_ref(),
+                        (target_seq, None),
+                        &mut chain_res_scratch,
+                    )?
+                    else {
+                        continue;
+                    };
+                    let Ok(raw) = self.load_chain(cid) else {
+                        continue;
+                    };
+                    let Some(rebased) = Self::apply_certified_window_to_chain(raw, win, 0) else {
+                        continue;
+                    };
+                    if let Some(accepted) = accept(rebased, true, pa.domain_range_1based) {
+                        return Ok(accepted);
+                    }
+                    continue;
+                }
+            }
+
+            let Ok(raw) = self.load_chain(cid) else {
+                continue;
+            };
+            if let Some(accepted) = accept(raw, false, pa.domain_range_1based) {
+                return Ok(accepted);
+            }
+        }
+
+        anyhow::bail!("No .p3d chain found matching selector '{trimmed}'")
     }
 
     /// Resolves and loads a `.p3d` chain from a strongly-typed [`P3dChainSelector`].
@@ -709,46 +1262,23 @@ impl<S: VaultStorage> StructureVaultReader<S> {
                 }
                 anyhow::bail!("No .p3d chain found for chain_id {}", cid.get());
             }
-            P3dChainSelector::ByAccession(trimmed) => {
-                let pa = AccessionDomainQuery::parse(trimmed);
-                let candidates = self.collect_sorted_candidates_for_accession_query(&pa);
-                let view = self.index_view();
-
-                for cid in candidates {
-                    if let Some((s1, e1)) = pa.domain_range_1based {
-                        let Some(entry) = view.chain_entry(cid) else {
-                            continue;
-                        };
-                        let gap_runs = view.soa_3d().chain_gap_runs(cid.get() as usize);
-                        let Some(local_range) = P3dCanonicalSpan::from_raw(
-                            entry.span_start,
-                            entry.span_len,
-                        )
-                        .and_then(|cs| {
-                            cs.translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
-                                .or_else(|| {
-                                    cs.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
-                                })
-                        }) else {
-                            continue;
-                        };
-                        let mut resolved = self.load_chain(cid)?;
-                        let full_len = resolved.span.len();
-                        if local_range == (0..full_len) || resolved.slice_to_range(local_range) {
-                            return Ok(resolved);
-                        }
+            P3dChainSelector::ByAccession(trimmed) => self.try_resolve_accession_candidates_with(
+                trimmed,
+                None,
+                |mut chain, _sifts_rebased, dom_range| {
+                    if let Some((s1, e1)) = dom_range {
+                        slice_chain_by_canonical_range(&mut chain, s1, e1).then_some(chain)
                     } else {
-                        return self.load_chain(cid);
+                        Some(chain)
                     }
-                }
-
-                anyhow::bail!("No .p3d chain found matching selector '{trimmed}'")
-            }
+                },
+            ),
         }
     }
 
     /// Resolves and loads a `.p3d` chain by numeric `P3dChainId` (`"0"`, `"chain_0"`), primary/secondary
-    /// accession (`"Q14118"`, `"DAG1_HUMAN"`), or Pfam domain slice (`"DAG1_HUMAN/493-596"`, `"Q14118/493-596"`).
+    /// accession (`"Q14118"`, `"DAG1_HUMAN"`), `AlphaFold` model ID (`"AF-P04637-F1-model_v4"`),
+    /// or Pfam domain slice (`"DAG1_HUMAN/493-596"`, `"Q14118/493-596"`).
     pub fn resolve_and_load_chain_by_selector(
         &self,
         selector: &str,
@@ -757,6 +1287,105 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("Invalid or empty .p3d chain selector '{selector}'"))?;
         self.resolve_and_load_chain_by_p3d_selector(parsed)
     }
+}
+
+/// Slices `chain` to the 1-based inclusive canonical span `s1..=e1` using `chain.span` and
+/// `chain.ensemble.state0.gap_runs`, returning `true` on success.
+#[inline]
+pub fn slice_chain_by_canonical_range(
+    chain: &mut ResolvedP3dChain,
+    s1: NonZeroU16,
+    e1: NonZeroU16,
+) -> bool {
+    let full_len = chain.span.len();
+    let span = P3dCanonicalSpan::from(chain.span);
+    let gap_runs = chain.ensemble.state0.gap_runs.as_slice();
+    let Some(local_range) = span
+        .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+        .or_else(|| span.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1))
+    else {
+        return false;
+    };
+    local_range == (0..full_len) || chain.slice_to_range(local_range)
+}
+
+#[inline]
+fn raw_span_covers_1based_range(
+    span_start: u16,
+    span_len: u16,
+    gap_runs: &[pvault_core::types::PolymerGapRun],
+    s1: NonZeroU16,
+    e1: NonZeroU16,
+) -> bool {
+    P3dCanonicalSpan::from_raw(span_start, span_len).is_some_and(|cs| {
+        cs.translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+            .is_some()
+            || cs
+                .translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
+                .is_some()
+    })
+}
+
+fn slice_gap_runs_into(
+    raw_gaps: &[pvault_core::types::PolymerGapRun],
+    start_0based: u16,
+    atom_len: u16,
+    out: &mut Vec<pvault_core::types::PolymerGapRun>,
+) {
+    out.clear();
+    let s0 = usize::from(start_0based);
+    let e0 = s0.saturating_add(usize::from(atom_len));
+    for g in raw_gaps {
+        let a = usize::from(g.atom_idx);
+        if a > s0
+            && a < e0
+            && let Ok(rel) = u16::try_from(a - s0)
+        {
+            out.push(pvault_core::types::PolymerGapRun {
+                atom_idx: rel,
+                missing_residues: g.missing_residues,
+            });
+        }
+    }
+}
+
+#[inline]
+fn extract_canonical_tile_base_ac(raw_acc: &str) -> &str {
+    if let Some(af) = AfdbModelSelector::parse(raw_acc) {
+        return af.ac;
+    }
+    let trimmed = raw_acc.trim();
+    let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
+    if let Some((lhs, rhs)) = before_slash.rsplit_once('-')
+        && !lhs.is_empty()
+        && rhs.len() >= 2
+        && matches!(rhs.as_bytes()[0], b'F' | b'f')
+        && rhs.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+    {
+        return lhs;
+    }
+    AccessionDomainQuery::parse(before_slash).bare_accession
+}
+
+#[inline]
+fn is_matching_non_af_tile_accession(acc: &str, base_ac: &str) -> bool {
+    let without_model = match acc.rsplit_once('-') {
+        Some((lhs, rhs))
+            if rhs.len() > 7
+                && rhs.as_bytes()[..7].eq_ignore_ascii_case(b"model_v")
+                && rhs.as_bytes()[7..].iter().all(u8::is_ascii_digit) =>
+        {
+            lhs
+        }
+        _ => acc,
+    };
+    let Some((lhs, rhs)) = without_model.rsplit_once('-') else {
+        return false;
+    };
+    lhs.eq_ignore_ascii_case(base_ac)
+        && rhs.len() >= 2
+        && matches!(rhs.as_bytes()[0], b'F' | b'f')
+        && rhs.as_bytes()[1..].iter().all(u8::is_ascii_digit)
 }
 
 /// Cohesive query descriptor for [`StructureVaultReader::search_chains_filtered_with_mask`].

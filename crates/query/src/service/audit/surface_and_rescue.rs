@@ -157,6 +157,17 @@ impl PrecomputedChainSpineCore {
                 anchors: &mut anchors,
             },
         );
+        corroborate_3d_holo_cofactor_metal_masks(
+            p3d_ctx,
+            seq_for_audit,
+            &proj,
+            seq_len_u16,
+            &mut HoloCofactorCorroborationOut {
+                motif_metal_ligand_mask: &mut motif_metal_ligand_mask,
+                motif_binuclear_ligand_mask: &mut motif_binuclear_ligand_mask,
+                anchors: &mut anchors,
+            },
+        );
         append_3d_holo_metal_and_disulfide_anchors(
             (atoms0, gap_runs),
             seq_for_audit,
@@ -743,6 +754,59 @@ fn min_cross_knuckle_cb_dist_sq(
         }
     }
     min_sq
+}
+
+struct HoloCofactorCorroborationOut<'a> {
+    motif_metal_ligand_mask: &'a mut [bool],
+    motif_binuclear_ligand_mask: &'a mut [bool],
+    anchors: &'a mut Vec<ProtectedCoreAnchor>,
+}
+
+fn corroborate_3d_holo_cofactor_metal_masks(
+    p3d_ctx: &PrecomputedCluster3d,
+    seq_for_audit: &[Residue],
+    proj: &AtomConstructProjection,
+    seq_len_u16: u16,
+    out: &mut HoloCofactorCorroborationOut<'_>,
+) {
+    let atoms0 = &p3d_ctx.atoms0;
+    let active_template = p3d_ctx.active_3d_residues();
+    let template_slice = &active_template[..atoms0.len().min(active_template.len())];
+    let unmapped_mask = unmapped_atom_exclude_mask(proj, atoms0.len(), usize::from(seq_len_u16));
+    let holo_masks =
+        pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
+            atoms: atoms0,
+            template_residues: template_slice,
+            construct_atom_residues: Some(seq_for_audit),
+            unmapped_atom_exclude_mask: unmapped_mask.as_deref(),
+            polymer_gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
+            bound_cofactors: &p3d_ctx.resolved_3d.bound_cofactors,
+            raw_cofactor_contacts_0based: &p3d_ctx.resolved_3d.cofactor_contact_positions,
+        });
+    if holo_masks.verified_atom_indices.is_empty() {
+        return;
+    }
+    let mut mapped_construct_pos_1based =
+        Vec::with_capacity(holo_masks.verified_atom_indices.len());
+    for &a_idx in &holo_masks.verified_atom_indices {
+        if let Some(slot) = out.motif_metal_ligand_mask.get_mut(a_idx) {
+            *slot = true;
+        }
+        if let Some(bslot) = out.motif_binuclear_ligand_mask.get_mut(a_idx) {
+            *bslot = true;
+        }
+        if let Some(q_idx) = proj.atom_to_construct.get(a_idx).copied().flatten()
+            && let Ok(pos_1b) = u16::try_from(q_idx.saturating_add(1))
+        {
+            mapped_construct_pos_1based.push(pos_1b);
+        }
+    }
+    for [s_1b, e_1b] in
+        pvault_3d::partition_metal_positions_into_knuckle_spans(&mapped_construct_pos_1based)
+    {
+        out.anchors
+            .push(ProtectedCoreAnchor::metal_cluster(s_1b, e_1b, seq_len_u16));
+    }
 }
 
 fn append_3d_holo_metal_and_disulfide_anchors(

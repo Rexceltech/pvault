@@ -53,6 +53,7 @@ pub struct McpServer<S: VaultStorage> {
     pub reader: Arc<VaultReader<S>>,
     pub(crate) p3d_reader: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     pub(crate) p3d_join_cache: Arc<std::sync::OnceLock<pvault_query::service::P3dJoinIndex>>,
+    pub(crate) domain_vaults: Vec<Arc<VaultReader<S>>>,
     pub(crate) catalog: pvault_query::service::VaultCatalog<S>,
     pub(crate) artifact_sink: Option<ArtifactUrlSink>,
     pub(crate) handles: ResultSetStore,
@@ -69,13 +70,23 @@ impl<S: VaultStorage> McpServer<S> {
     #[must_use]
     pub fn with_shared(reader: Arc<VaultReader<S>>) -> Self {
         let p3d_join_cache = Arc::new(std::sync::OnceLock::new());
+        let mut domain_vaults = Vec::new();
+        if reader.domain_sidecar().is_some() {
+            domain_vaults.push(Arc::clone(&reader));
+        }
         let default_svc = VaultService::new(Arc::clone(&reader))
-            .with_shared_join_cache(Arc::clone(&p3d_join_cache));
+            .with_shared_join_cache(Arc::clone(&p3d_join_cache))
+            .with_domain_vaults(domain_vaults.iter().cloned());
+        let mut catalog = pvault_query::service::VaultCatalog::new("default", default_svc);
+        for dv in &domain_vaults {
+            catalog.register_domain_vault(Arc::clone(dv));
+        }
         Self {
             reader,
             p3d_reader: None,
             p3d_join_cache,
-            catalog: pvault_query::service::VaultCatalog::new("default", default_svc),
+            domain_vaults,
+            catalog,
             artifact_sink: None,
             handles: ResultSetStore::new(),
         }
@@ -105,9 +116,55 @@ impl<S: VaultStorage> McpServer<S> {
         self
     }
 
+    /// Registers a `.pdom`-equipped companion domain vault for cross-vault linker auditing without
+    /// adding it to `named_vaults` (`INV-AUDIT-CROSS-VAULT-PDOM-6`).
+    #[must_use]
+    pub fn with_domain_vault(mut self, domain_vault: Arc<VaultReader<S>>) -> Self {
+        if domain_vault.domain_sidecar().is_some()
+            && !self
+                .domain_vaults
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &domain_vault))
+        {
+            self.domain_vaults.push(Arc::clone(&domain_vault));
+            self.catalog.register_domain_vault(domain_vault);
+        }
+        self
+    }
+
+    /// Registers multiple `.pdom`-equipped companion domain vaults without adding them to
+    /// `named_vaults` (`INV-AUDIT-CROSS-VAULT-PDOM-6`).
+    #[must_use]
+    pub fn with_domain_vaults(
+        mut self,
+        domain_vaults: impl IntoIterator<Item = Arc<VaultReader<S>>>,
+    ) -> Self {
+        for dv in domain_vaults {
+            self = self.with_domain_vault(dv);
+        }
+        self
+    }
+
     /// Registers an additional named vault (multi-vault routing).
     #[must_use]
     pub fn with_named_vault(mut self, name: impl Into<String>, svc: VaultService<S>) -> Self {
+        if svc.reader().domain_sidecar().is_some()
+            && !self
+                .domain_vaults
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, svc.reader()))
+        {
+            self.domain_vaults.push(Arc::clone(svc.reader()));
+        }
+        for dv in svc.domain_vaults() {
+            if !self
+                .domain_vaults
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, dv))
+            {
+                self.domain_vaults.push(Arc::clone(dv));
+            }
+        }
         self.catalog.insert_named_vault(name, svc);
         self
     }
@@ -170,7 +227,8 @@ impl<S: VaultStorage> McpServer<S> {
     #[must_use]
     pub fn service(&self) -> VaultService<S> {
         let mut svc = VaultService::new(Arc::clone(&self.reader))
-            .with_shared_join_cache(Arc::clone(&self.p3d_join_cache));
+            .with_shared_join_cache(Arc::clone(&self.p3d_join_cache))
+            .with_domain_vaults(self.domain_vaults.iter().cloned());
         if let Some(ref p3d) = self.p3d_reader {
             svc = svc.with_structure_vault(Arc::clone(p3d));
         }

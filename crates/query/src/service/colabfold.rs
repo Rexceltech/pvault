@@ -806,6 +806,7 @@ impl<S: VaultStorage> VaultService<S> {
             precomputed_paired_counts: None,
             query: &default_q,
             explicit_cid: None,
+            seeded_unique_member_sid: None,
         })
         .unwrap_or_default()
     }

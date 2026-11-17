@@ -608,7 +608,8 @@ pub(crate) fn cmd_serve_mcp(
         })
         .map(str::to_owned);
     let service = open_vault_service(&args.vault, explicit_p3d)?;
-    let mut server = McpServer::with_shared(Arc::clone(service.reader()));
+    let mut server = McpServer::with_shared(Arc::clone(service.reader()))
+        .with_domain_vaults(service.domain_vaults().iter().cloned());
     if let Some(alias) = default_vault_alias {
         server = server.with_default_vault_name(alias);
     }

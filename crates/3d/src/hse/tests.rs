@@ -615,11 +615,12 @@ fn test_propka_domain_spec_insufficient_coverage_and_zero_perturbation_identity(
 #[test]
 fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 1. Verify production submodule line budgets (strictly <= 900 lines each)
-    let prod_files: [(&str, &str); 9] = [
+    let prod_files: [(&str, &str); 10] = [
         ("mod.rs", include_str!("mod.rs")),
         ("contacts.rs", include_str!("contacts.rs")),
         ("dto.rs", include_str!("dto.rs")),
         ("exposure.rs", include_str!("exposure.rs")),
+        ("holo_metal.rs", include_str!("holo_metal.rs")),
         (
             "sap_electrostatics.rs",
             include_str!("sap_electrostatics.rs"),

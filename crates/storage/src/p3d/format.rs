@@ -341,6 +341,179 @@ impl<'a> P3dChainSelector<'a> {
     }
 }
 
+/// Returns `true` if `s` ends with a PDB/mmCIF coordinate file extension (`.pdb`, `.cif`,
+/// `.mmcif`, `.ent`, or `.gz` wrapping one of them, case-insensitive).
+#[must_use]
+pub fn has_structure_file_extension(s: &str) -> bool {
+    let p = std::path::Path::new(s);
+    let Some(ext) = p.extension().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("pdb")
+        || ext.eq_ignore_ascii_case("cif")
+        || ext.eq_ignore_ascii_case("mmcif")
+        || ext.eq_ignore_ascii_case("ent")
+    {
+        return true;
+    }
+    ext.eq_ignore_ascii_case("gz")
+        && p.file_stem()
+            .and_then(|st| std::path::Path::new(st).extension())
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|se| {
+                se.eq_ignore_ascii_case("pdb")
+                    || se.eq_ignore_ascii_case("cif")
+                    || se.eq_ignore_ascii_case("mmcif")
+                    || se.eq_ignore_ascii_case("ent")
+            })
+}
+
+fn write_u16_decimal_stack(buf: &mut [u8], mut n: u16) -> Option<usize> {
+    let mut tmp = [0u8; 5];
+    let mut len = 0usize;
+    if n == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while n > 0 {
+            tmp[len] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+            n /= 10;
+            len += 1;
+        }
+    }
+    if len > buf.len() {
+        return None;
+    }
+    for i in 0..len {
+        buf[i] = tmp[len - 1 - i];
+    }
+    Some(len)
+}
+
+/// Zero-allocation stack-only decomposition of an `AlphaFold` DB model selector
+/// (`AF-<AC>-F<digits>[-model_v<digits>][/s1-e1]`, `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AfdbModelSelector<'a> {
+    pub ac: &'a str,
+    pub fragment_num: u16,
+    pub domain_range_1based: Option<(NonZeroU16, NonZeroU16)>,
+}
+
+impl<'a> AfdbModelSelector<'a> {
+    /// Parses `AF-<AC>-F<digits>[-model_v<digits>][/s1-e1]` in $O(|\text{raw}|)$ without regexes
+    /// or heap allocation, leaving coordinate file paths (`.pdb`, `.cif`, `.mmcif`, `.ent`, `\\`,
+    /// multi-slash paths) untouched (`None`).
+    #[must_use]
+    pub fn parse(raw: &'a str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.len() < 6
+            || trimmed.len() > 128
+            || trimmed.contains('\\')
+            || has_structure_file_extension(trimmed)
+        {
+            return None;
+        }
+        let (stem, domain_range_1based) = match trimmed.rsplit_once('/') {
+            Some((prefix, range_str)) => {
+                if prefix.contains('/') {
+                    return None;
+                }
+                let (s_str, e_str) = range_str.split_once('-')?;
+                let s = s_str.parse::<u16>().ok().and_then(NonZeroU16::new)?;
+                let e = e_str.parse::<u16>().ok().and_then(NonZeroU16::new)?;
+                if s > e {
+                    return None;
+                }
+                (prefix, Some((s, e)))
+            }
+            None => (trimmed, None),
+        };
+        if stem.len() < 6 || !stem.as_bytes()[..3].eq_ignore_ascii_case(b"AF-") {
+            return None;
+        }
+        let after_af = &stem[3..];
+        let without_model = match after_af.rsplit_once('-') {
+            Some((lhs, rhs))
+                if rhs.len() > 7
+                    && rhs.as_bytes()[..7].eq_ignore_ascii_case(b"model_v")
+                    && rhs.as_bytes()[7..].iter().all(u8::is_ascii_digit) =>
+            {
+                lhs
+            }
+            _ => after_af,
+        };
+        let (ac, frag_part) = without_model.rsplit_once('-')?;
+        if ac.is_empty() || ac.len() > 24 || !ac.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        if frag_part.len() < 2
+            || !matches!(frag_part.as_bytes()[0], b'F' | b'f')
+            || !frag_part.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let fragment_num = frag_part[1..].parse::<u16>().ok()?;
+        if fragment_num == 0 {
+            return None;
+        }
+        Some(Self {
+            ac,
+            fragment_num,
+            domain_range_1based,
+        })
+    }
+
+    /// Formats uppercase `"AF-<AC>-F<N>"` into a caller-supplied 32-byte stack buffer.
+    #[inline]
+    pub fn format_literal_afdb_key(self, buf: &mut [u8; 32]) -> Option<&str> {
+        let needed_prefix = 3usize.checked_add(self.ac.len())?.checked_add(2)?;
+        if needed_prefix >= buf.len() {
+            return None;
+        }
+        buf[0] = b'A';
+        buf[1] = b'F';
+        buf[2] = b'-';
+        for (dst, src) in buf[3..3 + self.ac.len()].iter_mut().zip(self.ac.bytes()) {
+            *dst = src.to_ascii_uppercase();
+        }
+        buf[3 + self.ac.len()] = b'-';
+        buf[4 + self.ac.len()] = b'F';
+        let digits_len = write_u16_decimal_stack(&mut buf[needed_prefix..], self.fragment_num)?;
+        core::str::from_utf8(&buf[..needed_prefix + digits_len]).ok()
+    }
+
+    /// Formats uppercase `"<AC>-F<N>"` into a caller-supplied 32-byte stack buffer when `N >= 2`.
+    #[inline]
+    pub fn format_tile_key(self, buf: &mut [u8; 32]) -> Option<&str> {
+        if self.fragment_num < 2 {
+            return None;
+        }
+        let needed_prefix = self.ac.len().checked_add(2)?;
+        if needed_prefix >= buf.len() {
+            return None;
+        }
+        for (dst, src) in buf[..self.ac.len()].iter_mut().zip(self.ac.bytes()) {
+            *dst = src.to_ascii_uppercase();
+        }
+        buf[self.ac.len()] = b'-';
+        buf[self.ac.len() + 1] = b'F';
+        let digits_len = write_u16_decimal_stack(&mut buf[needed_prefix..], self.fragment_num)?;
+        core::str::from_utf8(&buf[..needed_prefix + digits_len]).ok()
+    }
+
+    /// Formats uppercase `"<AC>"` into a caller-supplied 32-byte stack buffer when `N == 1`.
+    #[inline]
+    pub fn format_canonical_ac(self, buf: &mut [u8; 32]) -> Option<&str> {
+        if self.fragment_num != 1 || self.ac.len() > buf.len() {
+            return None;
+        }
+        for (dst, src) in buf[..self.ac.len()].iter_mut().zip(self.ac.bytes()) {
+            *dst = src.to_ascii_uppercase();
+        }
+        core::str::from_utf8(&buf[..self.ac.len()]).ok()
+    }
+}
+
 /// Closed sum type identifying where `VaultService` resolved a 3D conformational ensemble (`INV-AUTHENTIC-3D-ONLY`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EnsembleResolutionSource {
@@ -2472,5 +2645,51 @@ mod tests {
             Some(canonical)
         );
         Ok(())
+    }
+
+    #[test]
+    fn afdb_model_selector_zero_copy_16byte_and_file_guard() {
+        use super::{AfdbModelSelector, P3dChainSelector, has_structure_file_extension};
+
+        assert_eq!(core::mem::size_of::<P3dChainSelector<'_>>(), 16);
+
+        let f1 = AfdbModelSelector::parse("AF-P04637-F1-model_v4").expect("parse AF v4 F1");
+        assert_eq!(f1.ac, "P04637");
+        assert_eq!(f1.fragment_num, 1);
+        assert_eq!(f1.domain_range_1based, None);
+        let mut buf = [0u8; 32];
+        assert_eq!(f1.format_literal_afdb_key(&mut buf), Some("AF-P04637-F1"));
+        assert_eq!(f1.format_tile_key(&mut buf), None);
+        assert_eq!(f1.format_canonical_ac(&mut buf), Some("P04637"));
+
+        let f2_ranged =
+            AfdbModelSelector::parse("AF-Q15746-F2-model_v6/1500-1720").expect("parse AF v6 F2");
+        assert_eq!(f2_ranged.ac, "Q15746");
+        assert_eq!(f2_ranged.fragment_num, 2);
+        assert_eq!(
+            f2_ranged
+                .domain_range_1based
+                .map(|(s, e)| (s.get(), e.get())),
+            Some((1500, 1720))
+        );
+        assert_eq!(
+            f2_ranged.format_literal_afdb_key(&mut buf),
+            Some("AF-Q15746-F2")
+        );
+        assert_eq!(f2_ranged.format_tile_key(&mut buf), Some("Q15746-F2"));
+        assert_eq!(f2_ranged.format_canonical_ac(&mut buf), None);
+
+        // File extensions must never parse as AfdbModelSelector and must trigger file-path guard
+        for path_like in [
+            "AF-P04637-F1-model_v4.pdb",
+            "AF-P04637-F1-model_v4.cif",
+            "AF-P04637-F1-model_v4.mmcif.gz",
+        ] {
+            assert!(has_structure_file_extension(path_like));
+            assert!(AfdbModelSelector::parse(path_like).is_none());
+        }
+        assert!(AfdbModelSelector::parse("AF-P04637-F0-model_v4").is_none());
+        assert!(AfdbModelSelector::parse("AF-NOT_UNIPROT-F1").is_none());
+        assert!(AfdbModelSelector::parse("AF-P04637-F1-model_v").is_none());
     }
 }

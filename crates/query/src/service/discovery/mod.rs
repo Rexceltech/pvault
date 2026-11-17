@@ -6,7 +6,8 @@ mod federated_filter;
 
 pub use federated::{
     CrossVaultDedupSet, federated_lookup, federated_resolve_domain_architecture,
-    federated_search_3di_by_query_str, federated_search_3di_with_params, federated_search_homologs,
+    federated_search_3di_by_query_str, federated_search_3di_with_params,
+    federated_search_3di_with_resolution_siblings, federated_search_homologs,
     federated_search_prosite,
 };
 pub use federated_filter::{
@@ -709,12 +710,9 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    pub(crate) fn load_p3d_chain_as_precomputed(
-        &self,
-        p3d_cid: pvault_core::types::P3dChainId,
+    fn loaded_chain_into_precomputed(
+        chain: pvault_storage::p3d::ResolvedP3dChain,
     ) -> Option<PrecomputedCluster3d> {
-        let p3d = self.structure_vault.as_ref()?;
-        let chain = p3d.load_chain(p3d_cid).ok()?;
         let atoms0 = chain
             .ensemble
             .state0
@@ -722,7 +720,7 @@ impl<S: VaultStorage> VaultService<S> {
             .ok()?;
         let resolved_3d = pvault_storage::p3d::ResolvedSequenceEnsemble3D {
             source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
-                chain_id: p3d_cid,
+                chain_id: chain.chain_id,
             },
             structure_source: Some(chain.source),
             license: Some(chain.license),
@@ -748,44 +746,16 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
-    pub(crate) fn resolve_chain_precomputed_3d(
+    pub(crate) fn load_p3d_chain_as_precomputed(
         &self,
-        header: &str,
-        residues: &[Residue],
-        target_cid: Option<ClusterId>,
+        p3d_cid: pvault_core::types::P3dChainId,
     ) -> Option<PrecomputedCluster3d> {
-        if let Some(ref p3d) = self.structure_vault {
-            let mut candidate_cids =
-                p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(residues)));
-            if candidate_cids.is_empty()
-                && let Some(tok) = header.split_whitespace().next()
-                && !tok.is_empty()
-            {
-                let pa = AccessionDomainQuery::parse(tok);
-                for probe in [pa.raw_query, pa.stem_without_range, pa.bare_accession] {
-                    if !probe.is_empty() {
-                        for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
-                            if !candidate_cids.contains(&cid) {
-                                candidate_cids.push(cid);
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(&p3d_cid) = candidate_cids.first()
-                && let Some(loaded) = self.load_p3d_chain_as_precomputed(p3d_cid)
-            {
-                return Some(loaded);
-            }
-        }
-        target_cid.and_then(|cid| self.resolve_precomputed_cluster_3d(cid))
+        let p3d = self.structure_vault.as_ref()?;
+        let chain = p3d.load_chain(p3d_cid).ok()?;
+        Self::loaded_chain_into_precomputed(chain)
     }
 
-    pub(crate) fn resolve_precomputed_cluster_3d(
-        &self,
-        cluster_id: ClusterId,
-    ) -> Option<PrecomputedCluster3d> {
-        let sid = self.first_3d_seq_in_cluster(cluster_id)?;
+    fn resolve_precomputed_seq_3d(&self, sid: SeqId) -> Option<PrecomputedCluster3d> {
         let rep_residues = self.reader.decode_sequence(sid).ok()?;
         let resolved_3d = self.resolve_sequence_ensemble_3d(sid, &rep_residues).ok()?;
         let active_seq: &[Residue] =
@@ -804,6 +774,49 @@ impl<S: VaultStorage> VaultService<S> {
             resolved_3d,
             atoms0,
         })
+    }
+
+    pub(crate) fn resolve_chain_precomputed_3d(
+        &self,
+        header: &str,
+        residues: &[Residue],
+        target_cid: Option<ClusterId>,
+    ) -> Option<PrecomputedCluster3d> {
+        if let Some(ref p3d) = self.structure_vault {
+            let mut hash_cids =
+                p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(residues)));
+            if !hash_cids.is_empty() {
+                let target_len = u16::try_from(residues.len()).ok();
+                hash_cids.sort_by_key(|&cid| p3d.chain_priority_key(cid, target_len));
+                if let Some(loaded) = self.load_p3d_chain_as_precomputed(hash_cids[0]) {
+                    return Some(loaded);
+                }
+            }
+            if let Some(tok) = header.split_whitespace().next()
+                && !tok.is_empty()
+            {
+                if pvault_storage::p3d::AfdbModelSelector::parse(tok).is_none()
+                    && let Some(sid) = self.lookup_first_masked_pvault_seq(tok, false)
+                    && let Some(loaded) = self.resolve_precomputed_seq_3d(sid)
+                {
+                    return Some(loaded);
+                }
+                if let Ok(chain) = self.resolve_and_load_p3d_chain_canonical(tok, false)
+                    && let Some(loaded) = Self::loaded_chain_into_precomputed(chain)
+                {
+                    return Some(loaded);
+                }
+            }
+        }
+        target_cid.and_then(|cid| self.resolve_precomputed_cluster_3d(cid))
+    }
+
+    pub(crate) fn resolve_precomputed_cluster_3d(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Option<PrecomputedCluster3d> {
+        let sid = self.first_3d_seq_in_cluster(cluster_id)?;
+        self.resolve_precomputed_seq_3d(sid)
     }
 
     fn extract_cluster_centroid_ca_coords(

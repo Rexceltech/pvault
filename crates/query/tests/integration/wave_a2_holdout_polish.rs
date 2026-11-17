@@ -1,0 +1,771 @@
+//! Wave A.2 Out-of-Sample Scientific Fidelity & Query Resolution Hardening Integration Oracles:
+//! 1. `INV-3DI-QUERY-CERTIFIED-FIRST-1` & `INV-3DI-QUERY-NO-SILENT-ID-FALLBACK-2`:
+//!    - Chimeric `6T58_A` SIFTS secondary-accession rejection on `P04637` / `P53_HUMAN` across
+//!      `.p3d`, `FullLengthProtein`, `DomainSlice`, ranged `/s1-e1`, and `3Di` search;
+//!    - Chimera-immune `effective_target_len` from canonical `<AC> + <AC>-F2..FN` chains;
+//!    - `> 1,400 aa` multi-tile AFDB (`Q15746 + Q15746-F2` `1,620 aa`) C-terminal crystal (`2J0H_A`) preservation;
+//!    - `AfdbModelSelector` (`AF-P04637-F1-model_v4`, `AF-Q15746-F2-model_v6/1500-1560`) modality-exact resolution;
+//!    - Digit-leading Swiss-Prot `<ENTRY>_<SPECIES>` (`143B_HUMAN`) PDB-key disambiguation;
+//!    - Headerless identifier-shaped `3Di` fail-fast lexical guard;
+//!    - Strict `filter_services` vs. `query_resolution_services` ordinal isolation.
+//! 2. `INV-AUDIT-CROSS-VAULT-PDOM-6` & `INV-3D-HOLO-COFACTOR-METAL-MASK-5`:
+//!    - Order-independent, mask-isolated cross-vault `sprot` + `pfam_a.pdom` inter-domain linker resolution
+//!      with `<AC> <-> <ENTRY>_<SPECIES>` bridging (`P12931` <-> `SRC_HUMAN`);
+//!    - `> 1,400 aa` tandem-repeat cropped construct (`Q15746` / `MYLK_HUMAN` C-terminal crop) parent-first
+//!      canonical domain projection via `stitch_canonical_reference_residues` without paralog hijacking;
+//!    - 3-producer holo `ZN` metal-ligand masking parity across `measure_3d_geometry`, `audit_construct`,
+//!      and `inspect_cluster`.
+
+use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
+use pvault_3d::state3di::extract_3di_sequence;
+use pvault_core::biophysics::ConstructCompartmentIntent;
+use pvault_core::search::HomologSearchPassMode;
+use pvault_core::types::{
+    CanonicalSpan0, ClusterId, CofactorCode, DeltaOp, EntropyBin, ExperimentalResolution, Residue,
+    SeqId, SequenceDelta, SequenceTermini, StructureSource, TaxId, TopologyMode, VaultEntityKind,
+};
+use pvault_query::colabfold::ParalogPairingStrategy;
+use pvault_query::reader::{ClusterSelector, Structural3DiSearchParams, VaultReader};
+use pvault_query::service::audit::ConstructAuditQuery;
+use pvault_query::service::{
+    Geometry3dQuery, MetadataFilterSpec, Structural3DiQueryServices, VaultCatalog, VaultService,
+    execute_3di_search_with_services,
+};
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+use std::num::{NonZeroU16, NonZeroU32};
+use std::path::Path;
+use std::sync::Arc;
+
+fn deterministic_protein(seed: u64, len: usize) -> Vec<Residue> {
+    let alphabet = [
+        Residue::A,
+        Residue::D,
+        Residue::E,
+        Residue::F,
+        Residue::G,
+        Residue::H,
+        Residue::I,
+        Residue::K,
+        Residue::L,
+        Residue::M,
+        Residue::N,
+        Residue::P,
+        Residue::Q,
+        Residue::R,
+        Residue::S,
+        Residue::T,
+        Residue::V,
+        Residue::W,
+        Residue::Y,
+    ];
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let idx = usize::try_from(state % (alphabet.len() as u64)).unwrap();
+            alphabet[idx]
+        })
+        .collect()
+}
+
+fn residues_to_string(seq: &[Residue]) -> String {
+    seq.iter().map(|r| char::from(r.to_ascii_upper())).collect()
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Synthetic test residue index <= 2000 fits exactly in f32"
+)]
+fn build_test_p3d_chain(
+    acc: &str,
+    sec: Option<&str>,
+    seq: &[Residue],
+    start0: u16,
+    src: StructureSource,
+    res_hundredths: Option<u16>,
+) -> P3dChainInput {
+    let angles: Vec<(f32, f32, f32)> = (0..seq.len())
+        .map(|i| {
+            let phase = (i as f32) * 0.27;
+            (
+                -1.08 + 0.12 * phase.sin(),
+                -0.78 + 0.12 * phase.cos(),
+                core::f32::consts::PI,
+            )
+        })
+        .collect();
+    let atoms = synthesize_ideal_backbone(seq, &angles);
+    build_test_p3d_chain_from_atoms(acc, sec, seq, &atoms, start0, src, res_hundredths)
+}
+
+fn build_test_p3d_chain_from_atoms(
+    acc: &str,
+    sec: Option<&str>,
+    seq: &[Residue],
+    atoms: &[BackboneResidueAtoms],
+    start0: u16,
+    src: StructureSource,
+    res_hundredths: Option<u16>,
+) -> P3dChainInput {
+    let states_3di = extract_3di_sequence(atoms);
+    let mut state0_frame = AnchoredTorsionFrame::from_cartesian(seq, atoms, None).unwrap();
+    let q_val = if src.is_experimental() { 35u8 } else { 92u8 };
+    state0_frame.quality_q = vec![q_val; seq.len()];
+    let modeled_len = u16::try_from(seq.len()).unwrap();
+    P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: sec.map(str::to_owned),
+        description: format!("Chain {acc}"),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(start0, modeled_len).unwrap(),
+        resolution: res_hundredths.and_then(ExperimentalResolution::from_hundredths),
+        source: src,
+        col0_quality_q: q_val,
+        col1_worst_quality_q: q_val,
+        residues: seq.to_vec(),
+        states_3di,
+        state0_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    }
+}
+
+struct ChimeraFixturePaths {
+    sprot_svc: VaultService<LocalMmapStorage>,
+    pfam_svc: VaultService<LocalMmapStorage>,
+    p3d: Arc<StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>>,
+}
+
+fn write_chimera_pvaults(
+    dir: &Path,
+    p53_seq: &[Residue],
+    anxa2_chimera: &[Residue],
+    ywhab_seq: &[Residue],
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let sprot_path = dir.join("sprot.pvault");
+    let mut sprot_w = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_spool_dir(dir);
+    sprot_w
+        .add_cluster(IngestCluster {
+            family_accession: "P53_CLUST".to_owned(),
+            family_id_name: "P53_tetramer".to_owned(),
+            centroid: p53_seq.to_vec(),
+            col_entropy_bins: vec![EntropyBin::Conserved; p53_seq.len()],
+            members: vec![
+                IngestMember::centroid(
+                    "sp|P04637|P53_HUMAN".to_owned(),
+                    "Cellular tumor antigen p53 OX=9606".to_owned(),
+                    TaxId::new(9606),
+                    60,
+                )
+                .with_termini(SequenceTermini::BOTH_INTACT),
+            ],
+        })
+        .unwrap();
+    sprot_w
+        .add_cluster(IngestCluster {
+            family_accession: "1433_CLUST".to_owned(),
+            family_id_name: "14-3-3".to_owned(),
+            centroid: ywhab_seq.to_vec(),
+            col_entropy_bins: vec![EntropyBin::Conserved; ywhab_seq.len()],
+            members: vec![
+                IngestMember::centroid(
+                    "sp|P31946|143B_HUMAN".to_owned(),
+                    "14-3-3 protein beta/alpha OX=9606".to_owned(),
+                    TaxId::new(9606),
+                    50,
+                )
+                .with_termini(SequenceTermini::BOTH_INTACT),
+            ],
+        })
+        .unwrap();
+    sprot_w.finish(&sprot_path).unwrap();
+
+    let pfam_path = dir.join("pfam_a.pvault");
+    let mut pfam_w = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::DomainSlice)
+        .with_spool_dir(dir);
+    pfam_w
+        .add_cluster_with_tiers(
+            IngestCluster {
+                family_accession: "PF00191.25".to_owned(),
+                family_id_name: "Annexin".to_owned(),
+                centroid: anxa2_chimera[0..55].to_vec(),
+                col_entropy_bins: vec![EntropyBin::Conserved; 55],
+                members: vec![IngestMember::centroid(
+                    "ANXA2_HUMAN/1-55".to_owned(),
+                    "Annexin repeat OX=9606".to_owned(),
+                    TaxId::new(9606),
+                    55,
+                )],
+            },
+            &[1u8],
+        )
+        .unwrap();
+    pfam_w
+        .add_cluster_with_tiers(
+            IngestCluster {
+                family_accession: "PF00870.23".to_owned(),
+                family_id_name: "P53".to_owned(),
+                centroid: p53_seq[9..58].to_vec(),
+                col_entropy_bins: vec![EntropyBin::Conserved; 49],
+                members: vec![IngestMember::centroid(
+                    "P53_HUMAN/10-58".to_owned(),
+                    "P53 DNA-binding domain OX=9606".to_owned(),
+                    TaxId::new(9606),
+                    49,
+                )],
+            },
+            &[1u8],
+        )
+        .unwrap();
+    pfam_w.finish(&pfam_path).unwrap();
+    (sprot_path, pfam_path)
+}
+
+fn stage_chimera_and_multitile_fixture(dir: &Path) -> ChimeraFixturePaths {
+    let p53_seq = deterministic_protein(101, 60);
+    let mut anxa2_chimera = deterministic_protein(202, 72);
+    anxa2_chimera.extend_from_slice(&p53_seq[..8]);
+    let mut tup_tagged = vec![Residue::G, Residue::S, Residue::H, Residue::M];
+    tup_tagged.extend_from_slice(&p53_seq[9..58]);
+    let ywhab_seq = deterministic_protein(303, 50);
+    let mylk_full = deterministic_protein(404, 1620);
+
+    let (sprot_path, pfam_path) = write_chimera_pvaults(dir, &p53_seq, &anxa2_chimera, &ywhab_seq);
+
+    let p3d_path = dir.join("structures.p3d");
+    let mut p3d_w = StructureVaultWriter::new().with_spool_dir(dir);
+    for chain in [
+        build_test_p3d_chain(
+            "6T58_A",
+            Some("P04637"),
+            &anxa2_chimera,
+            0,
+            StructureSource::WwPdb,
+            Some(140),
+        ),
+        build_test_p3d_chain(
+            "1TUP_A",
+            Some("P04637"),
+            &tup_tagged,
+            9,
+            StructureSource::WwPdb,
+            Some(220),
+        ),
+        build_test_p3d_chain(
+            "P04637",
+            Some("P53_HUMAN"),
+            &p53_seq,
+            0,
+            StructureSource::AfdbSwissProt,
+            None,
+        ),
+        build_test_p3d_chain(
+            "P31946",
+            Some("143B_HUMAN"),
+            &ywhab_seq,
+            0,
+            StructureSource::AfdbSwissProt,
+            None,
+        ),
+        build_test_p3d_chain(
+            "Q15746",
+            Some("MYLK_HUMAN"),
+            &mylk_full[0..1400],
+            0,
+            StructureSource::AfdbSwissProt,
+            None,
+        ),
+        build_test_p3d_chain(
+            "Q15746-F2",
+            Some("MYLK_HUMAN"),
+            &mylk_full[420..1620],
+            420,
+            StructureSource::AfdbSwissProt,
+            None,
+        ),
+        build_test_p3d_chain(
+            "2J0H_A",
+            Some("Q15746"),
+            &mylk_full[1450..1600],
+            1450,
+            StructureSource::WwPdb,
+            Some(190),
+        ),
+    ] {
+        p3d_w.add_chain(chain).unwrap();
+    }
+    p3d_w.finish(&p3d_path).unwrap();
+
+    let p3d = Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap());
+    let sprot_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path).unwrap()).unwrap());
+    let pfam_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path).unwrap()).unwrap());
+
+    let sprot_svc =
+        VaultService::new(Arc::clone(&sprot_reader)).with_structure_vault(Arc::clone(&p3d));
+    let pfam_svc =
+        VaultService::new(Arc::clone(&pfam_reader)).with_structure_vault(Arc::clone(&p3d));
+    sprot_svc.rebuild_and_save_p3d_join_sidecar().unwrap();
+    pfam_svc.rebuild_and_save_p3d_join_sidecar().unwrap();
+
+    ChimeraFixturePaths {
+        sprot_svc,
+        pfam_svc,
+        p3d,
+    }
+}
+
+#[test]
+fn test_wave_a2_chimera_gate_multitile_afdb_selector_and_3di_ordinal_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = stage_chimera_and_multitile_fixture(tmp.path());
+
+    for q in ["P04637", "P53_HUMAN", "sp|P04637|P53_HUMAN"] {
+        let loaded = fx.p3d.resolve_and_load_chain_by_selector(q).unwrap();
+        assert_eq!(loaded.accession, "1TUP_A", "query={q} must reject 6T58_A");
+        assert_eq!(loaded.residues.len(), 49);
+        assert_eq!(loaded.span.start_1based(), 10);
+        assert_eq!(loaded.span.end_1based(), 58);
+    }
+    assert_eq!(
+        fx.p3d
+            .resolve_and_load_chain_by_selector("6T58_A")
+            .unwrap()
+            .accession,
+        "6T58_A"
+    );
+
+    let ranged_p3d = fx
+        .p3d
+        .resolve_and_load_chain_by_selector("P04637/15-45")
+        .unwrap();
+    assert_eq!(ranged_p3d.accession, "1TUP_A");
+    assert_eq!(ranged_p3d.residues.len(), 31);
+    assert_eq!(ranged_p3d.span.start_1based(), 15);
+
+    let ranged_svc = fx
+        .pfam_svc
+        .resolve_and_load_p3d_chain_canonical("P04637/15-45", false)
+        .unwrap();
+    assert_eq!(ranged_svc.accession, "1TUP_A");
+    assert_eq!(ranged_svc.residues.len(), 31);
+
+    let stitched = fx
+        .p3d
+        .stitch_canonical_reference_residues("MYLK_HUMAN")
+        .unwrap();
+    assert_eq!(stitched.len(), 1620);
+    let mylk_c_xtal = fx
+        .p3d
+        .resolve_and_load_chain_by_selector("Q15746/1460-1580")
+        .unwrap();
+    assert_eq!(mylk_c_xtal.accession, "2J0H_A");
+    assert_eq!(mylk_c_xtal.residues.len(), 121);
+
+    let af_f1 = fx
+        .sprot_svc
+        .resolve_and_load_p3d_chain_canonical("AF-P04637-F1-model_v4", false)
+        .unwrap();
+    assert_eq!(af_f1.accession, "P04637");
+    assert_eq!(af_f1.source, StructureSource::AfdbSwissProt);
+
+    let af_f2_slice = fx
+        .sprot_svc
+        .resolve_and_load_p3d_chain_canonical("AF-Q15746-F2-model_v6/1500-1560", false)
+        .unwrap();
+    assert_eq!(af_f2_slice.accession, "Q15746-F2");
+    assert_eq!(af_f2_slice.residues.len(), 61);
+    assert_eq!(af_f2_slice.span.start_1based(), 1500);
+
+    verify_3di_routing_and_ordinal_isolation(&fx);
+}
+
+fn verify_3di_routing_and_ordinal_isolation(fx: &ChimeraFixturePaths) {
+    let params_3di =
+        Structural3DiSearchParams::from_min_3di_and_limit(0, NonZeroU32::new(10).unwrap());
+    let all_filter = MetadataFilterSpec::default();
+    let hits_143b = fx
+        .sprot_svc
+        .search_3di_with_params("143B_HUMAN", &params_3di, &all_filter)
+        .unwrap();
+    assert_eq!(hits_143b[0].accession, "P31946");
+
+    let hits_p53 = fx
+        .sprot_svc
+        .search_3di_with_params("sp|P04637|P53_HUMAN", &params_3di, &all_filter)
+        .unwrap();
+    assert!(matches!(
+        hits_p53[0].accession.as_str(),
+        "P04637" | "1TUP_A"
+    ));
+
+    let cid1_filter = MetadataFilterSpec::parse_where(Some("cluster_id = 1")).unwrap();
+    let isolated_hits = execute_3di_search_with_services(
+        &fx.p3d,
+        Structural3DiQueryServices {
+            filter_services: &[&fx.pfam_svc],
+            query_resolution_services: &[&fx.sprot_svc, &fx.pfam_svc],
+        },
+        "sp|P04637|P53_HUMAN",
+        &params_3di,
+        &cid1_filter,
+    )
+    .unwrap();
+    assert!(!isolated_hits.is_empty());
+    assert!(isolated_hits.iter().all(|h| h.accession != "P31946"));
+
+    for bad_id in [
+        "AF-Q00000-F1-model_v4",
+        "sp|Q00000|FAKE_HUMAN",
+        "NP_999999.1",
+        "MISSING_MNEMONIC",
+    ] {
+        let err = fx
+            .sprot_svc
+            .search_3di_with_params(bad_id, &params_3di, &all_filter)
+            .expect_err("unresolved identifier must fail fast");
+        assert!(err.to_string().contains("did not match"));
+    }
+}
+
+fn build_audit_query<'a>(fasta_or_seq: &'a str, vault_name: &'a str) -> ConstructAuditQuery<'a> {
+    ConstructAuditQuery {
+        fasta_or_seq,
+        vault_name: Some(vault_name),
+        cluster_selector: None,
+        candidate_seqs: None,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        pairing_strategy: ParalogPairingStrategy::BestIdentity,
+        pass_mode: HomologSearchPassMode::SinglePassFast,
+        max_active_cols: 32,
+        top_k: 5,
+        dms_top_k: None,
+        include_epistasis: false,
+        include_rescue: false,
+        batch_construct_seqs: None,
+        dms_span_1idx: None,
+    }
+}
+
+fn write_pfam_pdom_fixture(
+    dir: &Path,
+    src_seq: &[Residue],
+    mylk_seq: &[Residue],
+    ig_repeat: &[Residue],
+) -> std::path::PathBuf {
+    let pfam_path = dir.join("pfam_a.pvault");
+    let mut pfam_w = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::DomainSlice)
+        .with_spool_dir(dir);
+    for (fam_ac, fam_id, acc, slice) in [
+        ("PF00018.30", "SH3_1", "SRC_HUMAN/10-49", &src_seq[9..49]),
+        ("PF00017.26", "SH2", "SRC_HUMAN/65-110", &src_seq[64..110]),
+        (
+            "PF00069.29",
+            "Pkinase",
+            "MYLK_HUMAN/1535-1604",
+            &mylk_seq[1534..1604],
+        ),
+    ] {
+        let len_u16 = u16::try_from(slice.len()).unwrap();
+        pfam_w
+            .add_cluster_with_tiers(
+                IngestCluster {
+                    family_accession: fam_ac.to_owned(),
+                    family_id_name: fam_id.to_owned(),
+                    centroid: slice.to_vec(),
+                    col_entropy_bins: vec![EntropyBin::Conserved; slice.len()],
+                    members: vec![IngestMember::centroid(
+                        acc.to_owned(),
+                        fam_id.to_owned(),
+                        TaxId::new(9606),
+                        len_u16,
+                    )],
+                },
+                &[1u8],
+            )
+            .unwrap();
+    }
+    pfam_w
+        .add_cluster_with_tiers(
+            IngestCluster {
+                family_accession: "PF07679.20".to_owned(),
+                family_id_name: "I-set".to_owned(),
+                centroid: ig_repeat.to_vec(),
+                col_entropy_bins: vec![EntropyBin::Conserved; 60],
+                members: vec![
+                    IngestMember::centroid(
+                        "MYLK_HUMAN/100-159".to_owned(),
+                        "N-term Ig repeat".to_owned(),
+                        TaxId::new(9606),
+                        60,
+                    ),
+                    IngestMember::aligned_member(
+                        "MYLK_HUMAN/1460-1519".to_owned(),
+                        "C-term Ig repeat".to_owned(),
+                        TaxId::new(9606),
+                        60,
+                        100,
+                        100,
+                        SequenceDelta {
+                            start_pos: 0,
+                            ops: vec![DeltaOp::Match {
+                                len: NonZeroU16::new(60).unwrap(),
+                            }],
+                        },
+                    ),
+                ],
+            },
+            &[1u8, 1u8],
+        )
+        .unwrap();
+    pfam_w.finish(&pfam_path).unwrap();
+    pfam_path
+}
+
+fn stage_cross_vault_pdom_and_holo_zn_vaults(
+    dir: &Path,
+    src_seq: &[Residue],
+    mylk_seq: &[Residue],
+    ig_repeat: &[Residue],
+    zn_seq: &[Residue],
+) -> (
+    VaultService<LocalMmapStorage>,
+    VaultService<LocalMmapStorage>,
+) {
+    let sprot_path = dir.join("sprot.pvault");
+    let mut sprot_w = VaultWriter::new(TopologyMode::Monolithic)
+        .with_entity_kind(VaultEntityKind::FullLengthProtein)
+        .with_spool_dir(dir);
+    sprot_w
+        .add_cluster(IngestCluster {
+            family_accession: "SRC_CLUST".to_owned(),
+            family_id_name: "Src_kinase".to_owned(),
+            centroid: src_seq.to_vec(),
+            col_entropy_bins: vec![EntropyBin::Conserved; src_seq.len()],
+            members: vec![IngestMember::centroid(
+                "sp|P12931|SRC_HUMAN".to_owned(),
+                "Proto-oncogene tyrosine-protein kinase Src OX=9606".to_owned(),
+                TaxId::new(9606),
+                120,
+            )],
+        })
+        .unwrap();
+    sprot_w
+        .add_cluster(IngestCluster {
+            family_accession: "ZN_CLUST".to_owned(),
+            family_id_name: "Zn_core".to_owned(),
+            centroid: zn_seq.to_vec(),
+            col_entropy_bins: vec![EntropyBin::Conserved; zn_seq.len()],
+            members: vec![IngestMember::centroid(
+                "sp|P04637|P53_HUMAN".to_owned(),
+                "Zn core protein OX=9606".to_owned(),
+                TaxId::new(9606),
+                70,
+            )],
+        })
+        .unwrap();
+    sprot_w.finish(&sprot_path).unwrap();
+
+    let pfam_path = write_pfam_pdom_fixture(dir, src_seq, mylk_seq, ig_repeat);
+
+    let p3d = write_mylk_and_zn_p3d(dir, mylk_seq, zn_seq);
+    let sprot_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path).unwrap()).unwrap());
+    let pfam_reader =
+        Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path).unwrap()).unwrap());
+    assert!(sprot_reader.domain_sidecar().is_none());
+    assert!(pfam_reader.domain_sidecar().is_some());
+
+    let base_sprot =
+        VaultService::new(Arc::clone(&sprot_reader)).with_structure_vault(Arc::clone(&p3d));
+    let base_pfam =
+        VaultService::new(Arc::clone(&pfam_reader)).with_structure_vault(Arc::clone(&p3d));
+    base_sprot.rebuild_and_save_p3d_join_sidecar().unwrap();
+    base_pfam.rebuild_and_save_p3d_join_sidecar().unwrap();
+    (base_sprot, base_pfam)
+}
+
+fn write_mylk_and_zn_p3d(
+    dir: &Path,
+    mylk_seq: &[Residue],
+    zn_seq: &[Residue],
+) -> Arc<StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>> {
+    let p3d_path = dir.join("structures.p3d");
+    let mut p3d_w = StructureVaultWriter::new().with_spool_dir(dir);
+    p3d_w
+        .add_chain(build_test_p3d_chain(
+            "Q15746",
+            Some("MYLK_HUMAN"),
+            &mylk_seq[0..1400],
+            0,
+            StructureSource::AfdbSwissProt,
+            None,
+        ))
+        .unwrap();
+    p3d_w
+        .add_chain(build_test_p3d_chain(
+            "Q15746-F2",
+            Some("MYLK_HUMAN"),
+            &mylk_seq[420..1620],
+            420,
+            StructureSource::AfdbSwissProt,
+            None,
+        ))
+        .unwrap();
+
+    let angles: Vec<(f32, f32, f32)> = vec![(-1.10, -0.75, core::f32::consts::PI); zn_seq.len()];
+    let mut zn_atoms = synthesize_ideal_backbone(zn_seq, &angles);
+    zn_atoms[11].ca = [-3.0, 0.0, 0.0];
+    zn_atoms[11].cb = [-1.9, 0.2, 0.1];
+    zn_atoms[14].ca = [3.0, 0.0, 0.0];
+    zn_atoms[14].cb = [1.9, -0.2, 0.1];
+    zn_atoms[51].ca = [0.0, -3.0, 0.0];
+    zn_atoms[51].cb = [0.1, -1.9, -0.2];
+    zn_atoms[55].ca = [0.0, 3.0, 0.0];
+    zn_atoms[55].cb = [-0.1, 1.9, -0.2];
+    let mut zn_chain = build_test_p3d_chain_from_atoms(
+        "1TUP_A",
+        Some("P04637"),
+        zn_seq,
+        &zn_atoms,
+        0,
+        StructureSource::WwPdb,
+        Some(200),
+    );
+    zn_chain.bound_cofactors = vec![CofactorCode::from_ascii_trimmed("ZN").unwrap()];
+    zn_chain.cofactor_contact_positions = vec![11, 14, 51, 55];
+    p3d_w.add_chain(zn_chain).unwrap();
+    p3d_w.finish(&p3d_path).unwrap();
+    Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap())
+}
+
+#[test]
+fn test_wave_a2_cross_vault_pdom_multitile_projection_and_3producer_holo_metal_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut src_seq = deterministic_protein(505, 120);
+    for r in &mut src_seq[49..64] {
+        *r = Residue::G;
+    }
+    src_seq[55] = Residue::K;
+    src_seq[56] = Residue::R;
+
+    let mut mylk_seq = deterministic_protein(606, 1620);
+    let ig_repeat = deterministic_protein(707, 60);
+    mylk_seq[99..159].copy_from_slice(&ig_repeat);
+    mylk_seq[1459..1519].copy_from_slice(&ig_repeat);
+    for r in &mut mylk_seq[1519..1534] {
+        *r = Residue::S;
+    }
+    mylk_seq[1525] = Residue::R;
+    mylk_seq[1526] = Residue::R;
+
+    let mut zn_seq = deterministic_protein(808, 70);
+    for r in &mut zn_seq {
+        if *r == Residue::C {
+            *r = Residue::A;
+        }
+    }
+    zn_seq[11] = Residue::C;
+    zn_seq[14] = Residue::H;
+    zn_seq[51] = Residue::C;
+    zn_seq[55] = Residue::C;
+
+    let (base_sprot, base_pfam) = stage_cross_vault_pdom_and_holo_zn_vaults(
+        tmp.path(),
+        &src_seq,
+        &mylk_seq,
+        &ig_repeat,
+        &zn_seq,
+    );
+
+    let mut cat_a = VaultCatalog::new("sprot", base_sprot.clone());
+    cat_a.insert_named_vault("sprot", base_sprot.clone());
+    cat_a.insert_named_vault("pfam_a", base_pfam.clone());
+    let (_, default_from_a) = cat_a
+        .resolve_targets(None)
+        .unwrap()
+        .targets
+        .into_iter()
+        .next()
+        .unwrap();
+    let (_, sprot_from_a) = cat_a.resolve_single_named_vault("sprot").unwrap();
+
+    let mut cat_b = VaultCatalog::new("pfam_a", base_pfam.clone());
+    cat_b.insert_named_vault("pfam_a", base_pfam.clone());
+    cat_b.insert_named_vault("sprot", base_sprot);
+    let (_, sprot_from_b) = cat_b.resolve_single_named_vault("sprot").unwrap();
+
+    assert_eq!(default_from_a.domain_vaults().len(), 1);
+    assert_eq!(sprot_from_a.domain_vaults().len(), 1);
+    assert!(sprot_from_a.env_vaults().is_empty());
+
+    let src_fasta = format!(">P12931\n{}", residues_to_string(&src_seq));
+    for svc in [&sprot_from_a, &sprot_from_b] {
+        let rep = svc
+            .audit_construct(&build_audit_query(&src_fasta, "sprot"))
+            .unwrap();
+        let lnks = &rep.chains[0].inter_domain_linkers;
+        assert_eq!(lnks.len(), 1);
+        assert_eq!(lnks[0].start_1based, 50);
+        assert_eq!(lnks[0].end_1based, 64);
+    }
+
+    let mylk_crop_fasta = format!(">Q15746\n{}", residues_to_string(&mylk_seq[1449..1610]));
+    let mylk_rep = base_pfam
+        .audit_construct(&build_audit_query(&mylk_crop_fasta, "pfam_a"))
+        .unwrap();
+    let mylk_lnks = &mylk_rep.chains[0].inter_domain_linkers;
+    assert_eq!(mylk_lnks.len(), 1);
+    assert_eq!(mylk_lnks[0].start_1based, 71);
+    assert_eq!(mylk_lnks[0].end_1based, 85);
+
+    assert_3producer_holo_zn_parity(&sprot_from_a, &zn_seq);
+}
+
+fn assert_3producer_holo_zn_parity(sprot_svc: &VaultService<LocalMmapStorage>, zn_seq: &[Residue]) {
+    let geom = sprot_svc
+        .measure_3d_geometry(&Geometry3dQuery::new(SeqId::new(1).unwrap(), Vec::new()))
+        .unwrap();
+    assert_eq!(
+        geom.spatial_conservation
+            .as_ref()
+            .unwrap()
+            .metal_coordinated_cysteines_count,
+        3
+    );
+
+    let zn_fasta = format!(">sp|P04637|P53_HUMAN\n{}", residues_to_string(zn_seq));
+    let zn_audit = sprot_svc
+        .audit_construct(&build_audit_query(&zn_fasta, "sprot"))
+        .unwrap();
+    assert_eq!(
+        zn_audit.chains[0]
+            .surface_audit
+            .as_ref()
+            .unwrap()
+            .metal_coordinated_cysteines_count,
+        3
+    );
+
+    let inspected = sprot_svc
+        .inspect_cluster(ClusterSelector::ById(ClusterId::new(1).unwrap()), 10)
+        .unwrap();
+    assert_eq!(
+        inspected
+            .spatial_conservation
+            .as_ref()
+            .unwrap()
+            .metal_coordinated_cysteines_count,
+        3
+    );
+}

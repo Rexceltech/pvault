@@ -26,3 +26,6 @@ mod wave5_public_corpus;
 
 #[path = "integration/full_length_termini_oracle.rs"]
 mod full_length_termini_oracle;
+
+#[path = "integration/wave_a2_holdout_polish.rs"]
+mod wave_a2_holdout_polish;

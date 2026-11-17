@@ -16,7 +16,7 @@ use pvault_3d::nerf::{
 };
 use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::types::{
-    ByteExtent, CanonicalSpan1, P3dChainId, PolymerGapRun, Residue, State3Di,
+    ByteExtent, CanonicalSpan1, CofactorCode, P3dChainId, PolymerGapRun, Residue, State3Di,
     canonicalize_polymer_gap_runs, polymer_offset_0based_slice,
 };
 
@@ -52,6 +52,7 @@ pub struct GeometryReportEvalInput<'a> {
     pub precomputed_3di: Option<&'a [State3Di]>,
     pub contact_pairs: &'a [ResidueContactQuery],
     pub col_entropies: Option<&'a [f32]>,
+    pub bound_cofactors: &'a [CofactorCode],
     pub raw_cofactor_contacts_0based: &'a [u16],
 }
 
@@ -198,8 +199,36 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         precomputed_3di,
         contact_pairs,
         col_entropies,
+        bound_cofactors: &[],
         raw_cofactor_contacts_0based: &[],
     })
+}
+
+fn evaluate_variant_conformation_comparison(
+    ensemble: &StoredEnsemble3D,
+    seq_residues: &[Residue],
+    full_atoms0_state: &mut FullChainAtomsState,
+) -> anyhow::Result<Option<ConformationComparisonDto>> {
+    if ensemble.variant_deltas.is_empty() {
+        return Ok(None);
+    }
+    let full_atoms0 = full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
+    let frame1 = ensemble.variant_deltas[0].apply(&ensemble.state0)?;
+    let full_atoms1 = frame1.reconstruct_full(seq_residues)?;
+    let rmsd = compute_backbone_rmsd(full_atoms0, &full_atoms1);
+    let lddt = compute_ca_lddt(full_atoms0, &full_atoms1, LddtInclusionRadius::default());
+    let kabsch = compute_kabsch_tm_score(full_atoms0, &full_atoms1);
+    let active_hinge_residues = ensemble.variant_deltas[0].folded_backbone_deltas.len();
+    Ok(Some(ConformationComparisonDto {
+        compared_states: [0, 1],
+        active_hinge_residues,
+        backbone_rmsd_angstroms: (rmsd * 1000.0).round() / 1000.0,
+        superposed_rmsd_angstroms: (kabsch.superposed_rmsd * 1000.0).round() / 1000.0,
+        tm_score: (kabsch.tm_score * 1000.0).round() / 1000.0,
+        fold_similarity_class: kabsch.fold_class,
+        global_lddt: (lddt.global_lddt * 1000.0).round() / 1000.0,
+        min_residue_lddt: (lddt.min_residue_lddt * 1000.0).round() / 1000.0,
+    }))
 }
 
 /// Evaluates 3D geometry in the homogeneous canonical 1-based coordinate frame rooted at
@@ -242,37 +271,30 @@ pub fn evaluate_3d_geometry_report_rebased(
         .map(|s| char::from(b'A' + (*s as u8).min(20)))
         .collect();
 
-    let conformation_comparison = if input.ensemble.variant_deltas.is_empty() {
-        None
-    } else {
-        let full_atoms0 =
-            full_atoms0_state.get_or_reconstruct(&input.ensemble.state0, input.seq_residues)?;
-        let frame1 = input.ensemble.variant_deltas[0].apply(&input.ensemble.state0)?;
-        let full_atoms1 = frame1.reconstruct_full(input.seq_residues)?;
-        let rmsd = compute_backbone_rmsd(full_atoms0, &full_atoms1);
-        let lddt = compute_ca_lddt(full_atoms0, &full_atoms1, LddtInclusionRadius::default());
-        let kabsch = compute_kabsch_tm_score(full_atoms0, &full_atoms1);
-        let active_hinge_residues = input.ensemble.variant_deltas[0]
-            .folded_backbone_deltas
-            .len();
-        Some(ConformationComparisonDto {
-            compared_states: [0, 1],
-            active_hinge_residues,
-            backbone_rmsd_angstroms: (rmsd * 1000.0).round() / 1000.0,
-            superposed_rmsd_angstroms: (kabsch.superposed_rmsd * 1000.0).round() / 1000.0,
-            tm_score: (kabsch.tm_score * 1000.0).round() / 1000.0,
-            fold_similarity_class: kabsch.fold_class,
-            global_lddt: (lddt.global_lddt * 1000.0).round() / 1000.0,
-            min_residue_lddt: (lddt.min_residue_lddt * 1000.0).round() / 1000.0,
-        })
-    };
+    let conformation_comparison = evaluate_variant_conformation_comparison(
+        input.ensemble,
+        input.seq_residues,
+        &mut full_atoms0_state,
+    )?;
 
     let full_atoms0 =
         full_atoms0_state.get_or_reconstruct(&input.ensemble.state0, input.seq_residues)?;
+    let holo_masks =
+        pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
+            atoms: full_atoms0,
+            template_residues: input.seq_residues,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: canon_gap_runs.as_ref(),
+            bound_cofactors: input.bound_cofactors,
+            raw_cofactor_contacts_0based: input.raw_cofactor_contacts_0based,
+        });
     let (_, spatial_summary) =
         pvault_3d::compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
             residues: Some(input.seq_residues),
             col_entropies: input.col_entropies,
+            motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
+            motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
             polymer_gap_runs: canon_gap_runs.as_ref(),
             coord_mode: HseCoordinateMode::PolymerRebased {
                 origin_0based: input.origin_0based,
@@ -288,6 +310,11 @@ pub fn evaluate_3d_geometry_report_rebased(
             canonical_pos_1based_at(input.origin_0based, canon_gap_runs.as_ref(), usize::from(r))
         })
         .collect();
+    let bound_cofactors = input
+        .bound_cofactors
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
 
     Ok(Geometry3dReportDto {
         seq_id: input.seq_id,
@@ -299,7 +326,7 @@ pub fn evaluate_3d_geometry_report_rebased(
         state3di_prefix_32,
         conformation_comparison,
         spatial_conservation: Some(spatial_summary),
-        bound_cofactors: Vec::new(),
+        bound_cofactors,
         cofactor_contact_positions,
         constellation_matches: Vec::new(),
         polymer_gap_runs: canon_gap_runs.into_owned(),
@@ -352,13 +379,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             precomputed_3di: Some(&resolved.states_3di),
             contact_pairs,
             col_entropies: None,
+            bound_cofactors: &resolved.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
         })?;
-        report.bound_cofactors = resolved
-            .bound_cofactors
-            .iter()
-            .map(|c| c.as_str().to_owned())
-            .collect();
         if let Some(spec) = constellation
             && spec.matches_stage1_residues_with_gaps(
                 &resolved.residues,
@@ -598,6 +621,7 @@ mod tests {
             precomputed_3di: None,
             contact_pairs: &[gap_pair],
             col_entropies: None,
+            bound_cofactors: &[],
             raw_cofactor_contacts_0based: &[0, 6],
         })
         .expect_err("gap residue must return UnmodeledPolymerGap");
@@ -620,6 +644,7 @@ mod tests {
             precomputed_3di: None,
             contact_pairs: &[valid_pair],
             col_entropies: None,
+            bound_cofactors: &[],
             raw_cofactor_contacts_0based: &[0, 6],
         })?;
         assert_eq!(report.seq_len, 12);

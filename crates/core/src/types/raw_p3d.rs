@@ -585,6 +585,107 @@ impl CofactorCode {
         let len = self.0.iter().position(|&b| b == 0).unwrap_or(8);
         core::str::from_utf8(&self.0[..len]).unwrap_or("")
     }
+
+    /// Returns `true` if this component code is a heme/porphyrin/siroheme tetrapyrrole macrocycle
+    /// capable of axial (`k == 1`) or bis-axial (`k >= 2`) `{Cys, His}` ligation (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+    #[inline]
+    #[must_use]
+    pub fn is_porphyrin_heme(&self) -> bool {
+        matches!(
+            self.as_str(),
+            "HEM" | "HEC" | "HEA" | "HEB" | "HEO" | "HDD" | "DHE" | "SRM"
+        )
+    }
+
+    /// Returns `true` if this component code is a non-porphyrin transition/divalent metal ion or
+    /// polynuclear metallocluster (`Zn2+`, `Fe-S`, `FeMo-co`, `Cu`, `Ni`, `Mn`, `Mg`, `Co`, `Hg`, etc.,
+    /// `INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+    #[inline]
+    #[must_use]
+    pub fn is_non_porphyrin_metal_or_cluster(&self) -> bool {
+        matches!(
+            self.as_str(),
+            "ZN" | "FE"
+                | "FE2"
+                | "CU"
+                | "CU1"
+                | "CU3"
+                | "MN"
+                | "MN3"
+                | "MG"
+                | "CA"
+                | "CO"
+                | "CO3"
+                | "NI"
+                | "NI3"
+                | "MO"
+                | "W"
+                | "V"
+                | "CD"
+                | "HG"
+                | "PB"
+                | "PT"
+                | "AU"
+                | "AG"
+                | "RU"
+                | "OS"
+                | "IR"
+                | "RH"
+                | "PD"
+                | "CR"
+                | "GA"
+                | "IN"
+                | "SN"
+                | "SB"
+                | "BI"
+                | "LA"
+                | "CE"
+                | "EU"
+                | "GD"
+                | "TB"
+                | "YB"
+                | "LU"
+                | "SR"
+                | "BA"
+                | "AL"
+                | "SF4"
+                | "FES"
+                | "F3S"
+                | "FS2"
+                | "FS3"
+                | "FS4"
+                | "F4S"
+                | "CLF"
+                | "CFM"
+                | "CFN"
+                | "ICS"
+                | "HC0"
+                | "HC1"
+                | "PCD"
+                | "MGD"
+                | "MOS"
+                | "MO1"
+                | "MO2"
+                | "MO3"
+                | "CUA"
+                | "CUO"
+                | "C2O"
+                | "NFU"
+                | "NFE"
+                | "FEC"
+                | "OEC"
+                | "OEX"
+        )
+    }
+
+    /// Returns `true` if this component code is a coordinating metal ion, metallocluster, or
+    /// metalloporphyrin rather than a non-coordinating organic substrate/nucleotide/sugar cofactor
+    /// (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+    #[inline]
+    #[must_use]
+    pub fn is_coordinating_metal_or_cluster(&self) -> bool {
+        self.is_porphyrin_heme() || self.is_non_porphyrin_metal_or_cluster()
+    }
 }
 
 impl core::fmt::Debug for CofactorCode {

@@ -49,7 +49,8 @@ pub use discovery::{
     federated_export_filtered_fasta, federated_filter_clusters_with_summary,
     federated_filter_metadata_with_summary, federated_lookup,
     federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
-    federated_search_3di_by_query_str, federated_search_3di_with_params, federated_search_homologs,
+    federated_search_3di_by_query_str, federated_search_3di_with_params,
+    federated_search_3di_with_resolution_siblings, federated_search_homologs,
     federated_search_prosite,
 };
 pub use dto::{
@@ -85,7 +86,10 @@ pub use p3d_join_cache::{
     P3dJoinSidecarRefreshStats, p3djoin_companion_path, save_p3djoin_sidecar,
     try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
-pub use structure3d::order_services_for_accession;
+pub use structure3d::{
+    Structural3DiQueryServices, execute_3di_search_with_services, order_service_refs_for_accession,
+    order_services_for_accession,
+};
 
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -335,6 +339,8 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) structure_vault: Option<Arc<StructureVaultReader<LocalP3dMmapStorage>>>,
     /// Optional auxiliary environmental `.pvault` readers (`colabfold_envdb_202108.pvault`) for parallel `ColabFold` synthesis.
     pub(crate) env_vaults: Vec<Arc<VaultReader<S>>>,
+    /// Optional companion `.pdom`-equipped `.pvault` readers (`pfam_a.pvault`) for cross-vault domain architecture & linker resolution (`INV-AUDIT-CROSS-VAULT-PDOM-6`).
+    pub(crate) domain_vaults: Vec<Arc<VaultReader<S>>>,
     /// Lazily populated [`P3dJoinIndex`] for `.p3d <-> .pvault` cross-vault joins.
     pub(crate) p3d_join_cache: Arc<OnceLock<P3dJoinIndex>>,
     /// Lazily populated intersection of `universe_mask & p3d_join_cache.acc_matches` when `universe_mask` is active.
@@ -355,6 +361,7 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             reader: Arc::clone(&self.reader),
             structure_vault: self.structure_vault.as_ref().map(Arc::clone),
             env_vaults: self.env_vaults.clone(),
+            domain_vaults: self.domain_vaults.clone(),
             p3d_join_cache: Arc::clone(&self.p3d_join_cache),
             p3d_universe_acc_cache: Arc::clone(&self.p3d_universe_acc_cache),
             p3d_universe_acc_count_cache: Arc::clone(&self.p3d_universe_acc_count_cache),
@@ -373,6 +380,7 @@ impl<S: VaultStorage> VaultService<S> {
             reader,
             structure_vault: None,
             env_vaults: Vec::new(),
+            domain_vaults: Vec::new(),
             p3d_join_cache: Arc::new(OnceLock::new()),
             p3d_universe_acc_cache: Arc::new(OnceLock::new()),
             p3d_universe_acc_count_cache: Arc::new(OnceLock::new()),
@@ -472,6 +480,40 @@ impl<S: VaultStorage> VaultService<S> {
     #[must_use]
     pub fn env_vaults(&self) -> &[Arc<VaultReader<S>>] {
         &self.env_vaults
+    }
+
+    /// Attaches a companion `.pdom`-equipped `.pvault` reader for cross-vault inter-domain linker
+    /// resolution (`INV-AUDIT-CROSS-VAULT-PDOM-6`), strictly isolated from `env_vaults` and `universe_mask`.
+    #[must_use]
+    pub fn with_domain_vault(mut self, dom_reader: Arc<VaultReader<S>>) -> Self {
+        if !Arc::ptr_eq(&self.reader, &dom_reader)
+            && dom_reader.domain_sidecar().is_some()
+            && !self
+                .domain_vaults
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &dom_reader))
+        {
+            self.domain_vaults.push(dom_reader);
+        }
+        self
+    }
+
+    /// Attaches zero or more companion `.pdom`-equipped `.pvault` readers (`INV-AUDIT-CROSS-VAULT-PDOM-6`).
+    #[must_use]
+    pub fn with_domain_vaults(
+        mut self,
+        dom_readers: impl IntoIterator<Item = Arc<VaultReader<S>>>,
+    ) -> Self {
+        for r in dom_readers {
+            self = self.with_domain_vault(r);
+        }
+        self
+    }
+
+    /// Returns the attached companion `.pdom`-equipped `.pvault` readers.
+    #[must_use]
+    pub fn domain_vaults(&self) -> &[Arc<VaultReader<S>>] {
+        &self.domain_vaults
     }
 
     /// Attaches a shared [`P3dJoinIndex`] cache (`OnceLock`) across requests.

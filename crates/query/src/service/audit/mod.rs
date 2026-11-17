@@ -61,7 +61,7 @@ use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort}
 use multimer_novelty::MultimerPairingContext;
 use pvault_core::biophysics::ConstructPreFlightStatus;
 use pvault_core::search::HomologSearchPassMode;
-use pvault_core::types::{ClusterId, Residue};
+use pvault_core::types::{ClusterId, Residue, SeqId};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 
@@ -75,6 +75,14 @@ pub(super) struct AuditCoreInput<'a> {
     pub(super) precomputed_paired_counts: Option<MultimerPairingSummary>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
     pub(super) explicit_cid: Option<ClusterId>,
+    pub(super) seeded_unique_member_sid: Option<SeqId>,
+}
+
+#[derive(Copy, Clone)]
+struct EmptyChainSeedSpec<'a> {
+    query: &'a ConstructAuditQuery<'a>,
+    raw_is_empty: bool,
+    first_batch_seed: Option<&'a [Residue]>,
 }
 
 fn validate_batch_and_dms_request(
@@ -131,12 +139,16 @@ impl<S: VaultStorage> VaultService<S> {
             Some(sel) => Some(self.reader.resolve_cluster(sel)?),
             None => None,
         };
+        let mut seeded_unique_member_sid: Option<SeqId> = None;
 
         if let Some(mut empty_report) = self.seed_or_bail_on_empty_chains(
-            query,
-            raw_is_empty,
-            first_batch_seed.as_deref(),
+            EmptyChainSeedSpec {
+                query,
+                raw_is_empty,
+                first_batch_seed: first_batch_seed.as_deref(),
+            },
             &mut explicit_cid,
+            &mut seeded_unique_member_sid,
             &mut parsed,
         )? {
             empty_report.vault = query.vault_name.map(str::to_owned);
@@ -151,17 +163,23 @@ impl<S: VaultStorage> VaultService<S> {
             );
         }
 
+        let mut effective_query = query.clone();
+        if seeded_unique_member_sid.is_some() {
+            effective_query.candidate_seqs = self.universe_mask();
+        }
+
         let primary_clusters = self.search_audit_chain_clusters(
             &parsed.chains,
             explicit_cid,
-            query.pass_mode,
-            query.candidate_seqs,
+            seeded_unique_member_sid,
+            effective_query.pass_mode,
+            effective_query.candidate_seqs,
         )?;
         let per_chain_hits = self.collect_audit_p3d_novelty_hits(&parsed.chains, &primary_clusters);
         let paired_counts = self.compute_audit_multimer_paired_counts(
             &parsed.chains,
             &primary_clusters,
-            query.pairing_strategy,
+            effective_query.pairing_strategy,
         );
 
         let mut report = self.build_construct_audit_report_core(AuditCoreInput {
@@ -171,8 +189,9 @@ impl<S: VaultStorage> VaultService<S> {
             per_chain_hits: &per_chain_hits,
             paired_msa: None,
             precomputed_paired_counts: paired_counts,
-            query,
+            query: &effective_query,
             explicit_cid,
+            seeded_unique_member_sid,
         })?;
         if !parsed.diagnostics.is_empty() {
             report.diagnostics.extend(parsed.diagnostics);
@@ -183,17 +202,17 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn seed_or_bail_on_empty_chains(
         &self,
-        query: &ConstructAuditQuery<'_>,
-        raw_is_empty: bool,
-        first_batch_seed: Option<&[Residue]>,
+        spec: EmptyChainSeedSpec<'_>,
         explicit_cid: &mut Option<ClusterId>,
+        seeded_unique_member_sid: &mut Option<SeqId>,
         parsed: &mut TolerantParsedChains,
     ) -> anyhow::Result<Option<ConstructAuditReportDto>> {
+        let query = spec.query;
         if !parsed.chains.is_empty() {
             return Ok(None);
         }
         let has_suite_req = query.batch_construct_seqs.is_some() || query.dms_span_1idx.is_some();
-        if !raw_is_empty {
+        if !spec.raw_is_empty {
             if has_suite_req {
                 anyhow::bail!(
                     "construct_seq/fasta_query must contain at least one canonical amino acid"
@@ -206,7 +225,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         if explicit_cid.is_none()
-            && let Some(seed_res) = first_batch_seed
+            && let Some(seed_res) = spec.first_batch_seed
         {
             let hits = self.reader.search_audit_homologous_clusters(
                 seed_res,
@@ -220,6 +239,19 @@ impl<S: VaultStorage> VaultService<S> {
                 );
             };
             *explicit_cid = Some(top.cluster_id);
+        }
+
+        if spec.first_batch_seed.is_none()
+            && let Some(cand_bm) = query.candidate_seqs
+            && let Some(done) = self.try_seed_from_candidate_bitmap(
+                cand_bm,
+                explicit_cid,
+                seeded_unique_member_sid,
+                parsed,
+            )?
+            && done
+        {
+            return Ok(None);
         }
 
         if let Some(cid) = *explicit_cid {
@@ -248,6 +280,102 @@ impl<S: VaultStorage> VaultService<S> {
             query.intent,
             std::mem::take(&mut parsed.diagnostics),
         )))
+    }
+
+    fn try_seed_from_candidate_bitmap(
+        &self,
+        cand_bm: &RoaringBitmap,
+        explicit_cid: &mut Option<ClusterId>,
+        seeded_unique_member_sid: &mut Option<SeqId>,
+        parsed: &mut TolerantParsedChains,
+    ) -> anyhow::Result<Option<bool>> {
+        if cand_bm.is_empty() {
+            anyhow::bail!("candidate_seqs / WHERE filter matched 0 sequences");
+        }
+        if cand_bm.len() == 1 {
+            let raw_sid = cand_bm
+                .min()
+                .ok_or_else(|| anyhow::anyhow!("Empty singleton candidate bitmap"))?;
+            let sid =
+                SeqId::new(raw_sid).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_sid}"))?;
+            if self.reader.seq_entry(sid).is_none()
+                || self.universe_mask().is_some_and(|u| !u.contains(raw_sid))
+            {
+                anyhow::bail!("Unique candidate sequence (seq_id={raw_sid}) is out of bounds");
+            }
+            let member_cid = self.reader.index_view().cluster_id_for_seq(sid);
+            if let Some(exp_cid) = *explicit_cid
+                && member_cid != Some(exp_cid)
+            {
+                anyhow::bail!(
+                    "Unique candidate sequence (seq_id={raw_sid}) belongs to cluster {:?}, which does not match requested cluster_id {}",
+                    member_cid.map(ClusterId::get),
+                    exp_cid.get()
+                );
+            }
+            let residues = self.reader.decode_sequence(sid)?;
+            if residues.is_empty() {
+                anyhow::bail!("Unique candidate sequence (seq_id={raw_sid}) has empty sequence");
+            }
+            let (acc, desc) = self
+                .reader
+                .metadata()
+                .get_header(sid)
+                .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
+            let raw_header = if desc.is_empty() {
+                acc.clone()
+            } else {
+                format!("{acc} {desc}")
+            };
+            let termini = self.reader.seq_termini_at(sid);
+            parsed.diagnostics.clear();
+            parsed.chains.push(ParsedFastaChain {
+                chain_id: 0,
+                header: acc,
+                raw_header,
+                residues,
+                termini,
+            });
+            *seeded_unique_member_sid = Some(sid);
+            return Ok(Some(true));
+        }
+
+        if let Some(exp_cid) = *explicit_cid {
+            let meta = self
+                .reader
+                .cluster_meta(exp_cid)
+                .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", exp_cid.get()))?;
+            if cand_bm.range_cardinality(meta.seq_id_range()) == 0 {
+                anyhow::bail!(
+                    "candidate_seqs / WHERE filter matched 0 sequences inside cluster_id {}",
+                    exp_cid.get()
+                );
+            }
+            return Ok(Some(false));
+        }
+
+        let mut inferred_cid: Option<ClusterId> = None;
+        let view = self.reader.index_view();
+        for raw_sid in cand_bm {
+            let sid =
+                SeqId::new(raw_sid).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_sid}"))?;
+            let cid = view
+                .cluster_id_for_seq(sid)
+                .ok_or_else(|| anyhow::anyhow!("SeqId {raw_sid} out of bounds"))?;
+            match inferred_cid {
+                None => inferred_cid = Some(cid),
+                Some(prev) if prev == cid => {}
+                Some(prev) => {
+                    anyhow::bail!(
+                        "Multi-sequence WHERE filter spans multiple clusters ({} and {}); narrow to a single cluster or single sequence, or provide construct_seq",
+                        prev.get(),
+                        cid.get()
+                    );
+                }
+            }
+        }
+        *explicit_cid = inferred_cid;
+        Ok(Some(false))
     }
 
     fn collect_audit_p3d_novelty_hits(
@@ -314,6 +442,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         parsed_chains: &[ParsedFastaChain],
         explicit_cid: Option<ClusterId>,
+        seeded_unique_member_sid: Option<SeqId>,
         pass_mode: HomologSearchPassMode,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> anyhow::Result<ChainClusterHitCsr> {
@@ -329,8 +458,13 @@ impl<S: VaultStorage> VaultService<S> {
                     chain.residues.len()
                 );
             }
+            let is_unanchored_unique_seed = idx == 0
+                && is_monomer
+                && explicit_cid.is_none()
+                && seeded_unique_member_sid.is_some();
             let mut header_cid = (idx == 0 && is_monomer).then_some(explicit_cid).flatten();
             if header_cid.is_none()
+                && !is_unanchored_unique_seed
                 && let Some(sid) =
                     lookup_header_accession_seq_id(self.reader.metadata(), &chain.header)
             {
@@ -343,6 +477,18 @@ impl<S: VaultStorage> VaultService<S> {
                 pass_mode,
                 candidate_seqs,
             );
+            if matched.is_empty()
+                && is_unanchored_unique_seed
+                && let Some(sid) = seeded_unique_member_sid
+                && let Some(fallback_cid) = self.reader.index_view().cluster_id_for_seq(sid)
+            {
+                matched = self.reader.search_audit_homologous_clusters(
+                    &chain.residues,
+                    Some(fallback_cid),
+                    pass_mode,
+                    candidate_seqs,
+                );
+            }
             if !is_monomer && let Some(h_cid) = header_cid {
                 if let Some(pos) = matched.iter().position(|h| h.cluster_id == h_cid) {
                     if pos > 0 {
@@ -425,9 +571,10 @@ impl<S: VaultStorage> VaultService<S> {
             &mut diagnostics,
         );
 
-        let explicit_primary_residues = (!input.query.fasta_or_seq.trim().is_empty())
-            .then(|| input.parsed_chains.first().map(|c| c.residues.as_slice()))
-            .flatten();
+        let explicit_primary_residues = (!input.query.fasta_or_seq.trim().is_empty()
+            || input.seeded_unique_member_sid.is_some())
+        .then(|| input.parsed_chains.first().map(|c| c.residues.as_slice()))
+        .flatten();
         let (batch_leaderboard, dms_window) = Self::evaluate_optional_batch_and_dms(
             explicit_primary_residues,
             primary_hoisted.as_ref(),
@@ -475,6 +622,9 @@ impl<S: VaultStorage> VaultService<S> {
             .zip(chain_spines.iter())
         {
             let forced_cid = (idx == 0).then_some(input.explicit_cid).flatten();
+            let seeded_sid = (idx == 0)
+                .then_some(input.seeded_unique_member_sid)
+                .flatten();
             let chain_input = SingleChainAuditInput {
                 idx,
                 is_multimer,
@@ -483,6 +633,7 @@ impl<S: VaultStorage> VaultService<S> {
                 bundle_opt: input.primary_bundles.get(idx),
                 query: input.query,
                 forced_cid,
+                seeded_unique_member_sid: seeded_sid,
                 spine,
             };
             let (chain_dto, chain_diags, hoisted_opt) =

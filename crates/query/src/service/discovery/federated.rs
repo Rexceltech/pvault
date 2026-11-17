@@ -609,8 +609,9 @@ fn partition_dto_domain_leaders_first(hits: &mut [HomologClusterHitDto]) {
 }
 
 struct P3dServiceGroup<'a, S: VaultStorage> {
-    primary: &'a VaultService<S>,
-    siblings: Vec<&'a VaultService<S>>,
+    p3d: &'a Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    filter_services: Vec<&'a VaultService<S>>,
+    resolution_services: Vec<&'a VaultService<S>>,
 }
 
 /// Federated 3Di structural homology search across multiple `.pvault` services, deduplicating
@@ -634,14 +635,24 @@ pub fn federated_search_3di_with_params<S: VaultStorage, N: AsRef<str> + Sync>(
     params: &crate::reader::Structural3DiSearchParams,
     filter: &MetadataFilterSpec,
 ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    federated_search_3di_with_resolution_siblings(services, &[], query, params, filter)
+}
+
+/// Federated 3Di structural homology search strictly separating vault-local `filter_services`
+/// (`services`) from catalog-wide `resolution_siblings` sharing the same `Arc<StructureVaultReader>`
+/// (`INV-3DI-QUERY-CERTIFIED-FIRST-1`).
+pub fn federated_search_3di_with_resolution_siblings<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
+    resolution_siblings: &[VaultService<S>],
+    query: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter: &MetadataFilterSpec,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
     params.validate()?;
     if services.is_empty() {
         return Ok(Vec::new());
     }
-    if services.len() == 1 {
-        return services[0].1.search_3di_with_params(query, params, filter);
-    }
-    if filter.expr.has_vault_local_ordinals() {
+    if services.len() > 1 && filter.expr.has_vault_local_ordinals() {
         anyhow::bail!(
             "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target (use symbolic `family` or `accession` for federated search)"
         );
@@ -652,17 +663,36 @@ pub fn federated_search_3di_with_params<S: VaultStorage, N: AsRef<str> + Sync>(
         let Some(p3d) = svc.structure_vault() else {
             continue;
         };
-        if let Some(existing) = groups.iter_mut().find(|g| {
-            g.primary
-                .structure_vault()
-                .is_some_and(|ex_p3d| Arc::ptr_eq(ex_p3d, p3d))
-        }) {
-            existing.siblings.push(svc);
+        if let Some(existing) = groups.iter_mut().find(|g| Arc::ptr_eq(g.p3d, p3d)) {
+            existing.filter_services.push(svc);
+            if !existing
+                .resolution_services
+                .iter()
+                .any(|ex| Arc::ptr_eq(ex.reader(), svc.reader()))
+            {
+                existing.resolution_services.push(svc);
+            }
         } else {
             groups.push(P3dServiceGroup {
-                primary: svc,
-                siblings: vec![svc],
+                p3d,
+                filter_services: vec![svc],
+                resolution_services: vec![svc],
             });
+        }
+    }
+    for sib in resolution_siblings {
+        let Some(sib_p3d) = sib.structure_vault() else {
+            continue;
+        };
+        for grp in &mut groups {
+            if Arc::ptr_eq(grp.p3d, sib_p3d)
+                && !grp
+                    .resolution_services
+                    .iter()
+                    .any(|ex| Arc::ptr_eq(ex.reader(), sib.reader()))
+            {
+                grp.resolution_services.push(sib);
+            }
         }
     }
 
@@ -670,8 +700,12 @@ pub fn federated_search_3di_with_params<S: VaultStorage, N: AsRef<str> + Sync>(
         anyhow::bail!("No orthogonal .p3d structure vault is attached to any target VaultService");
     }
     if groups.len() == 1 {
-        return groups[0].primary.search_3di_with_sibling_services(
-            &groups[0].siblings,
+        return crate::service::execute_3di_search_with_services(
+            groups[0].p3d,
+            crate::service::Structural3DiQueryServices {
+                filter_services: &groups[0].filter_services,
+                query_resolution_services: &groups[0].resolution_services,
+            },
             query,
             params,
             filter,
@@ -685,8 +719,16 @@ pub fn federated_search_3di_with_params<S: VaultStorage, N: AsRef<str> + Sync>(
     let results: Vec<anyhow::Result<Vec<P3dStructuralSearchHitDto>>> = groups
         .par_iter()
         .map(|g| {
-            g.primary
-                .search_3di_with_sibling_services(&g.siblings, query, params, filter)
+            crate::service::execute_3di_search_with_services(
+                g.p3d,
+                crate::service::Structural3DiQueryServices {
+                    filter_services: &g.filter_services,
+                    query_resolution_services: &g.resolution_services,
+                },
+                query,
+                params,
+                filter,
+            )
         })
         .collect();
 

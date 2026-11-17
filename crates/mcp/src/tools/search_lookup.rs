@@ -19,9 +19,10 @@ use pvault_query::reader::{
 };
 use pvault_query::service::{
     FederatedDedupMode, HomologSortOrder, MetadataFilterSpec, P3dStructuralSearchHitDto,
-    VaultService, collect_primary_and_domain_seq_ids_for_chain, federated_lookup,
-    federated_resolve_domain_architecture, federated_search_3di_with_params,
-    federated_search_homologs,
+    ResolvedVaultTargets, Structural3DiQueryServices, VaultService,
+    collect_primary_and_domain_seq_ids_for_chain, execute_3di_search_with_services,
+    federated_lookup, federated_resolve_domain_architecture, federated_search_homologs,
+    order_service_refs_for_accession,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -203,8 +204,9 @@ fn run_mcp_search_homolog<S: VaultStorage>(
     })
 }
 
-fn run_mcp_search_3di<S: VaultStorage>(
+fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
     svc: &VaultService<S>,
+    all_resolution_siblings: &[VaultService<S>],
     params: &SearchHomologsParams,
     filter: &MetadataFilterSpec,
     top_limit: NonZeroU32,
@@ -212,7 +214,33 @@ fn run_mcp_search_3di<S: VaultStorage>(
 ) -> anyhow::Result<SearchExecutionOutcome> {
     let sort_order = resolve_3di_sort(params.sort.as_deref())?;
     let params_3di = build_3di_search_params(params, top_limit)?;
-    let mut surviving = svc.search_3di_with_params(&params.query, &params_3di, filter)?;
+    let p3d = svc
+        .structure_vault()
+        .ok_or_else(|| anyhow::anyhow!("No companion .p3d structure vault attached"))?;
+    let mut raw_resolution_refs: Vec<&VaultService<S>> = vec![svc];
+    for sib in all_resolution_siblings {
+        if sib
+            .structure_vault()
+            .is_some_and(|sp| std::sync::Arc::ptr_eq(sp, p3d))
+            && !raw_resolution_refs
+                .iter()
+                .any(|existing| std::sync::Arc::ptr_eq(existing.reader(), sib.reader()))
+        {
+            raw_resolution_refs.push(sib);
+        }
+    }
+    let ordered_resolution_refs =
+        order_service_refs_for_accession(&raw_resolution_refs, &params.query);
+    let mut surviving = execute_3di_search_with_services(
+        p3d,
+        Structural3DiQueryServices {
+            filter_services: std::slice::from_ref(&svc),
+            query_resolution_services: &ordered_resolution_refs,
+        },
+        &params.query,
+        &params_3di,
+        filter,
+    )?;
     sort_order.sort_hits(&mut surviving);
     surviving.truncate(top_limit.get() as usize);
     let bm = materialize_3di_matched_seqs(svc, &surviving, filter);
@@ -280,7 +308,7 @@ fn run_federated_search_homolog<S: VaultStorage>(
 }
 
 fn run_federated_search_3di<S: VaultStorage>(
-    targets: &[(String, VaultService<S>)],
+    resolved: &ResolvedVaultTargets<S>,
     params: &SearchHomologsParams,
     filter: &MetadataFilterSpec,
     top_limit: NonZeroU32,
@@ -288,15 +316,15 @@ fn run_federated_search_3di<S: VaultStorage>(
 ) -> anyhow::Result<SearchExecutionOutcome> {
     let sort_order = resolve_3di_sort(params.sort.as_deref())?;
     let params_3di = build_3di_search_params(params, top_limit)?;
-    let mut hits_dto =
-        federated_search_3di_with_params(targets, &params.query, &params_3di, filter)?;
+    let mut hits_dto = resolved.search_3di_with_params(&params.query, &params_3di, filter)?;
     sort_order.sort_hits(&mut hits_dto);
     hits_dto.truncate(top_limit.get() as usize);
     let items: Vec<Ranked3DiHit> = hits_dto
         .into_iter()
         .map(|dto| {
             let sequence = if need_sequences {
-                targets
+                resolved
+                    .targets
                     .iter()
                     .find_map(|(_, svc)| decode_3di_hit_sequence(svc, &dto))
             } else {
@@ -378,8 +406,7 @@ impl<S: VaultStorage> McpServer<S> {
         let resolved = self.resolve_vault_targets(params.vault.as_deref())?;
         if resolved.targets.len() > 1 {
             return self.search_homologs_federated(
-                &resolved.target_label,
-                &resolved.targets,
+                &resolved,
                 &params,
                 top_limit,
                 mask,
@@ -405,7 +432,15 @@ impl<S: VaultStorage> McpServer<S> {
                 run_mcp_search_homolog(&svc, &params, &filter, top_limit, need_sequences)?
             }
             SearchMode::Structural3Di => {
-                run_mcp_search_3di(&svc, &params, &filter, top_limit, need_sequences)?
+                let all_siblings = self.catalog.all_query_resolution_services();
+                run_mcp_search_3di_with_siblings(
+                    &svc,
+                    &all_siblings,
+                    &params,
+                    &filter,
+                    top_limit,
+                    need_sequences,
+                )?
             }
         };
 
@@ -427,8 +462,7 @@ impl<S: VaultStorage> McpServer<S> {
 
     fn search_homologs_federated(
         &self,
-        target_label: &str,
-        targets: &[(String, VaultService<S>)],
+        resolved: &ResolvedVaultTargets<S>,
         params: &SearchHomologsParams,
         top_limit: NonZeroU32,
         mask: SearchProjectionMask,
@@ -438,14 +472,25 @@ impl<S: VaultStorage> McpServer<S> {
         let need_sequences = mask.has_sequence() || export_spec.is_some();
 
         let outcome = match params.mode {
-            SearchMode::HomologAlign => {
-                run_federated_search_homolog(targets, params, &filter, top_limit, need_sequences)?
-            }
+            SearchMode::HomologAlign => run_federated_search_homolog(
+                &resolved.targets,
+                params,
+                &filter,
+                top_limit,
+                need_sequences,
+            )?,
             SearchMode::Structural3Di => {
-                run_federated_search_3di(targets, params, &filter, top_limit, need_sequences)?
+                run_federated_search_3di(resolved, params, &filter, top_limit, need_sequences)?
             }
         };
-        self.finalize_search_response(None, target_label, params.mode, outcome, mask, export_spec)
+        self.finalize_search_response(
+            None,
+            &resolved.target_label,
+            params.mode,
+            outcome,
+            mask,
+            export_spec,
+        )
     }
 
     /// Tool 1: `pvault_lookup_accession`

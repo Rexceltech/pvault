@@ -470,10 +470,7 @@ impl<S: VaultStorage> McpServer<S> {
                 Some(vault_name.as_str()),
             )?;
             let explicit_cid = if spec.chain_count < 2 && seq_hint.is_none() {
-                let bm_ref = where_bm
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("WHERE filter matched no sequences"))?;
-                Some(infer_unique_cluster_from_bitmap(svc.reader(), bm_ref)?)
+                infer_where_explicit_cid(svc.reader(), where_bm.as_ref())?
             } else {
                 None
             };
@@ -531,6 +528,28 @@ fn extract_clean_first_batch_seq(batch: Option<&[String]>) -> anyhow::Result<Opt
         .map(|r| char::from(r.to_ascii_upper()))
         .collect();
     Ok(Some(s))
+}
+
+fn infer_where_explicit_cid<S: VaultStorage>(
+    reader: &pvault_storage::reader::VaultReader<S>,
+    where_bm: Option<&RoaringBitmap>,
+) -> anyhow::Result<Option<ClusterId>> {
+    let bm_ref = where_bm.ok_or_else(|| anyhow::anyhow!("WHERE filter matched no sequences"))?;
+    if bm_ref.is_empty() {
+        anyhow::bail!("WHERE filter matched no sequences");
+    }
+    if bm_ref.len() == 1 {
+        let raw_sid = bm_ref.min().unwrap_or(0);
+        if SeqId::new(raw_sid)
+            .and_then(|sid| reader.index_view().seq_entry(sid))
+            .is_none()
+        {
+            anyhow::bail!("WHERE filter matched out-of-range SeqId {raw_sid}");
+        }
+        Ok(None)
+    } else {
+        Ok(Some(infer_unique_cluster_from_bitmap(reader, bm_ref)?))
+    }
 }
 
 fn infer_unique_cluster_from_bitmap<S: VaultStorage>(

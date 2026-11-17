@@ -10,9 +10,11 @@ use super::dto::{
 };
 use crate::colabfold::{
     MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle,
-    extract_canonical_query_accession,
+    extract_canonical_query_accession, lookup_header_accession_seq_id,
 };
 use crate::reader::VaultConservationExt;
+use crate::reader::VaultReader;
+use crate::reader::lookup::resolve_unmasked_protein_seed_seq_id;
 use crate::reader::search::TransitiveClusterHit;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, InterDomainLinkerAuditDto, audit_inter_domain_linkers_with_optional_ca,
@@ -23,7 +25,11 @@ use pvault_core::types::{
     MemberPos0, Residue, SeqId, SubcellularLocation,
 };
 use pvault_storage::backend::VaultStorage;
+use pvault_storage::metadata::global_uniprot_reference;
+use pvault_storage::p3d::{AccessionDomainQuery, AfdbModelSelector, CrossTableJoinKey};
+use pvault_storage::pdom::{extract_uniprot_protein_stem, is_canonical_uniprot_accession};
 use roaring::RoaringBitmap;
+use std::num::NonZeroU32;
 
 pub(super) struct ChainVaultAnnotations {
     pub(super) matched_accession: Option<String>,
@@ -61,16 +67,244 @@ pub(super) fn extract_chain_header_annotations(
     ec.map(|e| e.top_level_class())
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DomainRecordSource {
+    PrimaryVault,
+    DomainVault(usize),
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ResolvedDomainRecord {
     canon_span_1based: [u16; 2],
+    source: DomainRecordSource,
     seq_id: Option<SeqId>,
     family_name: Option<String>,
 }
 
+#[derive(Clone)]
 pub(super) struct LabeledDomainSpan {
     pub(super) span: [u16; 2],
     pub(super) family_name: Option<String>,
+}
+
+fn resolve_family_name_in_reader<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    family_id: u32,
+    seq_id: SeqId,
+) -> Option<String> {
+    if let Some(fid) = FamilyId::new(family_id)
+        && let Some(name) = reader.metadata().family_name(fid)
+        && !name.is_empty()
+    {
+        return Some(name.to_owned());
+    }
+    reader
+        .index_view()
+        .cluster_id_for_seq(seq_id)
+        .and_then(|cid| reader.family_for_cluster(cid))
+        .map(|(_, name)| name.into_owned())
+        .filter(|n| !n.is_empty())
+}
+
+fn push_unique_stem(out: &mut Vec<String>, cand: &str) {
+    let trimmed = cand.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return;
+    }
+    if !out.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+fn strip_afdb_tile_suffix(s: &str) -> Option<&str> {
+    let (prefix, frag) = s.rsplit_once("-F")?;
+    if frag.is_empty() || !frag.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    is_canonical_uniprot_accession(prefix).then_some(prefix)
+}
+
+fn push_expanded_query_stems(out: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(af) = AfdbModelSelector::parse(trimmed) {
+        push_unique_stem(out, af.ac);
+    }
+    let pa = AccessionDomainQuery::parse(trimmed);
+    if is_canonical_uniprot_accession(pa.bare_accession) {
+        push_unique_stem(out, pa.bare_accession);
+    }
+    if let Some(base_ac) = strip_afdb_tile_suffix(pa.stem_without_range) {
+        push_unique_stem(out, base_ac);
+    }
+    push_unique_stem(out, pa.stem_without_range);
+    let stem = extract_uniprot_protein_stem(trimmed);
+    if let Some(base_ac) = strip_afdb_tile_suffix(stem) {
+        push_unique_stem(out, base_ac);
+    }
+    push_unique_stem(out, stem);
+    let before_slash = trimmed.split('/').next().unwrap_or(trimmed);
+    push_unique_stem(out, before_slash);
+}
+
+fn matches_protein_stem_entry(acc: &str, stem: &str) -> bool {
+    let acc_pa = AccessionDomainQuery::parse(acc);
+    let acc_stem = extract_uniprot_protein_stem(acc);
+    acc_stem.eq_ignore_ascii_case(stem)
+        || acc_pa.stem_without_range.eq_ignore_ascii_case(stem)
+        || (is_canonical_uniprot_accession(stem)
+            && acc_pa.bare_accession.eq_ignore_ascii_case(stem))
+}
+
+fn resolve_domain_records_for_seq_id_in_reader<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    source: DomainRecordSource,
+    umask: Option<&RoaringBitmap>,
+    seq_id: SeqId,
+) -> Vec<ResolvedDomainRecord> {
+    let Some(dom) = reader.domain_sidecar() else {
+        return Vec::new();
+    };
+    if !dom.has_protein_csr() {
+        return Vec::new();
+    }
+    let Some(pid) = dom.protein_id_for_seq(seq_id) else {
+        return Vec::new();
+    };
+    let locus_range = dom.protein_locus_range(pid);
+    if locus_range.is_empty() {
+        return Vec::new();
+    }
+    let all_loci = dom.loci();
+    locus_range
+        .filter_map(|locus_idx| {
+            let locus = all_loci.get(locus_idx)?;
+            let (sid, Some(cspan)) = dom.resolve_active_locus_for_mask(locus_idx, locus, umask)?
+            else {
+                return None;
+            };
+            Some(ResolvedDomainRecord {
+                canon_span_1based: [cspan.start_1based(), cspan.end_1based()],
+                source,
+                seq_id: Some(sid),
+                family_name: resolve_family_name_in_reader(reader, locus.family_id, sid),
+            })
+        })
+        .collect()
+}
+
+fn resolve_domain_records_in_reader<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    source: DomainRecordSource,
+    umask: Option<&RoaringBitmap>,
+    stem: &str,
+) -> Vec<ResolvedDomainRecord> {
+    if stem.is_empty() {
+        return Vec::new();
+    }
+    let dom = reader.domain_sidecar();
+    let mut single_csr: Option<Vec<ResolvedDomainRecord>> = None;
+    if dom.is_some_and(|d| d.has_protein_csr())
+        && let Some(seed_sid) = resolve_unmasked_protein_seed_seq_id(reader, stem)
+    {
+        let seeded = resolve_domain_records_for_seq_id_in_reader(reader, source, umask, seed_sid);
+        if seeded.len() >= 2 {
+            return seeded;
+        }
+        if seeded.len() == 1 {
+            single_csr = Some(seeded);
+        }
+    }
+    let limit = NonZeroU32::new(256).unwrap_or(NonZeroU32::MIN);
+    let hits = reader.metadata().scan_accession_prefix(stem, limit);
+    if hits.is_empty() {
+        return single_csr.unwrap_or_default();
+    }
+    if dom.is_some_and(|d| d.has_protein_csr()) {
+        for (seq_id, acc) in &hits {
+            if matches_protein_stem_entry(acc, stem) {
+                let csr_spans =
+                    resolve_domain_records_for_seq_id_in_reader(reader, source, umask, *seq_id);
+                if csr_spans.len() >= 2 {
+                    return csr_spans;
+                }
+                if csr_spans.len() == 1 && single_csr.is_none() {
+                    single_csr = Some(csr_spans);
+                }
+            }
+        }
+    }
+    if let Some(single) = single_csr {
+        return single;
+    }
+    let mut spans = Vec::with_capacity(hits.len());
+    for (seq_id, acc) in hits {
+        if umask.is_some_and(|m| !m.contains(seq_id.get()))
+            || !matches_protein_stem_entry(&acc, stem)
+        {
+            continue;
+        }
+        if let Some((s, e)) = dom.and_then(|d| d.domain_bounds_for_seq(seq_id)) {
+            spans.push(ResolvedDomainRecord {
+                canon_span_1based: [s.get(), e.get()],
+                source,
+                seq_id: Some(seq_id),
+                family_name: resolve_family_name_in_reader(reader, 0, seq_id),
+            });
+        } else if let Some(sp) = pvault_storage::metadata::index::parse_accession_residue_span(&acc)
+        {
+            spans.push(ResolvedDomainRecord {
+                canon_span_1based: [sp.start_1based(), sp.end_1based()],
+                source,
+                seq_id: Some(seq_id),
+                family_name: resolve_family_name_in_reader(reader, 0, seq_id),
+            });
+        }
+    }
+    spans.sort_unstable_by_key(|r| r.canon_span_1based);
+    spans.dedup_by_key(|r| r.canon_span_1based);
+    spans
+}
+
+fn populate_member_vault_annotations(
+    meta: &pvault_storage::metadata::MetadataIndex,
+    sid: SeqId,
+    matched_accession: &mut Option<String>,
+    compartment_hints: &mut Vec<String>,
+    cofactor_hints: &mut Vec<String>,
+) {
+    let Ok((acc, desc)) = meta.get_header(sid) else {
+        return;
+    };
+    *matched_accession = Some(acc);
+    if compartment_hints.is_empty() {
+        for loc in SubcellularLocation::ALL {
+            if meta.bitmap_for_location(loc).contains(sid.get()) {
+                compartment_hints.push(loc.as_str().to_owned());
+            }
+        }
+        if compartment_hints.is_empty()
+            && let Some(sub) = extract_bracket_tag(&desc, "SUBCELL=")
+        {
+            compartment_hints.push(sub);
+        }
+    }
+    if let Some(ec) = EcNumber::extract_from_description(&desc)
+        .map(|e| e.as_str().to_owned())
+        .or_else(|| extract_bracket_tag(&desc, "EC="))
+    {
+        let ec_tag = format!("EC {ec}");
+        if !cofactor_hints.contains(&ec_tag) {
+            cofactor_hints.push(ec_tag);
+        }
+    }
+    if let Some(cf) = extract_bracket_tag(&desc, "COFACTOR=")
+        && !cofactor_hints.contains(&cf)
+    {
+        cofactor_hints.push(cf);
+    }
 }
 
 fn project_member_domain_onto_construct_tail(
@@ -237,29 +471,23 @@ impl<S: VaultStorage> VaultService<S> {
         spine: &PrecomputedChainSpine,
         target_core_bounds: [u16; 2],
     ) -> ChainDomainsAndLinkers {
+        let candidate_stems =
+            self.collect_domain_lookup_stems(chain, matched_seq_id, matched_accession, spine);
         let mut records = matched_seq_id
             .and_then(SeqId::new)
-            .map(|sid| self.resolve_domain_records_for_seq_id(sid))
+            .map(|sid| {
+                resolve_domain_records_for_seq_id_in_reader(
+                    self.reader.as_ref(),
+                    DomainRecordSource::PrimaryVault,
+                    self.universe_mask(),
+                    sid,
+                )
+            })
             .unwrap_or_default();
         if records.len() < 2 {
-            let header_stem = extract_canonical_query_accession(&chain.header);
-            for cand in [
-                matched_accession,
-                header_stem,
-                chain.header.split_whitespace().next(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if !cand.is_empty() {
-                    let found = self.resolve_domain_records_by_stem_fast(cand);
-                    if found.len() >= 2 || (records.is_empty() && !found.is_empty()) {
-                        records = found;
-                        if records.len() >= 2 {
-                            break;
-                        }
-                    }
-                }
+            let resolved = self.resolve_domain_records_across_vaults(&candidate_stems);
+            if resolved.len() >= 2 || (records.is_empty() && !resolved.is_empty()) {
+                records = resolved;
             }
         }
 
@@ -270,6 +498,7 @@ impl<S: VaultStorage> VaultService<S> {
                 &records,
                 &chain.residues,
                 matched_seq_id,
+                &candidate_stems,
                 spine,
             )
         };
@@ -417,27 +646,291 @@ impl<S: VaultStorage> VaultService<S> {
         mutations
     }
 
+    fn collect_domain_lookup_stems(
+        &self,
+        chain: &ParsedFastaChain,
+        matched_seq_id: Option<u32>,
+        matched_accession: Option<&str>,
+        spine: &PrecomputedChainSpine,
+    ) -> Vec<String> {
+        let mut stems = Vec::with_capacity(8);
+        let matched_hdr_acc = matched_seq_id
+            .and_then(SeqId::new)
+            .and_then(|sid| self.reader.metadata().get_accession(sid).ok());
+        let non_exp_3d = spine.pre_resolved_3d.as_ref().filter(|p| {
+            !p.resolved_3d
+                .structure_source
+                .is_some_and(pvault_core::types::StructureSource::is_experimental)
+        });
+        let p3d_prim_acc = non_exp_3d.and_then(|p| p.resolved_3d.primary_accession.as_deref());
+        let p3d_sec_acc = non_exp_3d.and_then(|p| p.resolved_3d.secondary_accession.as_deref());
+        for raw in [
+            matched_accession,
+            matched_hdr_acc.as_deref(),
+            extract_canonical_query_accession(&chain.header),
+            chain.header.split_whitespace().next(),
+            p3d_prim_acc,
+            p3d_sec_acc,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push_expanded_query_stems(&mut stems, raw);
+        }
+
+        let seed_snapshot = stems.clone();
+        let ref_table = global_uniprot_reference();
+        for seed in &seed_snapshot {
+            for (_, full_acc) in self
+                .reader
+                .metadata()
+                .lookup_accession_stem(seed, NonZeroU32::MIN)
+            {
+                push_expanded_query_stems(&mut stems, &full_acc);
+            }
+            if let Some(ref rt) = ref_table
+                && let Some(rec) = rt.lookup_member(seed, "")
+            {
+                push_expanded_query_stems(&mut stems, rec.primary_acc.as_str());
+                push_expanded_query_stems(&mut stems, rec.entry_name.as_str());
+            }
+            if let Some(ref p3d) = self.structure_vault {
+                let p3d_view = p3d.index_view();
+                let soa = p3d_view.soa_3d();
+                for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(seed)) {
+                    if soa
+                        .source(cid.get() as usize)
+                        .is_some_and(pvault_core::types::StructureSource::is_experimental)
+                    {
+                        continue;
+                    }
+                    if let Some(sec) = p3d.secondary_accession(cid) {
+                        push_expanded_query_stems(&mut stems, sec);
+                    }
+                    if let Some(sid) = SeqId::new(cid.get())
+                        && let Ok(prim) = p3d.metadata().get_accession(sid)
+                    {
+                        push_expanded_query_stems(&mut stems, &prim);
+                    }
+                }
+            }
+        }
+        stems
+    }
+
+    fn resolve_domain_records_across_vaults(&self, stems: &[String]) -> Vec<ResolvedDomainRecord> {
+        let primary_mask = self.universe_mask();
+        let mut single_fallback: Option<Vec<ResolvedDomainRecord>> = None;
+        for stem in stems {
+            let found = resolve_domain_records_in_reader(
+                self.reader.as_ref(),
+                DomainRecordSource::PrimaryVault,
+                primary_mask,
+                stem,
+            );
+            if found.len() >= 2 {
+                return found;
+            }
+            if !found.is_empty() && single_fallback.is_none() {
+                single_fallback = Some(found);
+            }
+        }
+        for (idx, dv) in self.domain_vaults.iter().enumerate() {
+            for stem in stems {
+                let found = resolve_domain_records_in_reader(
+                    dv.as_ref(),
+                    DomainRecordSource::DomainVault(idx),
+                    None,
+                    stem,
+                );
+                if found.len() >= 2 {
+                    return found;
+                }
+                if !found.is_empty() && single_fallback.is_none() {
+                    single_fallback = Some(found);
+                }
+            }
+        }
+        single_fallback.unwrap_or_default()
+    }
+
+    fn resolve_canonical_parent_in_primary_vault(
+        &self,
+        candidate_stems: &[String],
+        max_canon_end: usize,
+        skip_sid: Option<SeqId>,
+    ) -> Option<Vec<Residue>> {
+        let dom = self.reader.domain_sidecar();
+        for stem in candidate_stems {
+            let Some(sid) = resolve_unmasked_protein_seed_seq_id(self.reader.as_ref(), stem) else {
+                continue;
+            };
+            if Some(sid) == skip_sid {
+                continue;
+            }
+            if dom.and_then(|d| d.domain_bounds_for_seq(sid)).is_some() {
+                continue;
+            }
+            if let Ok(acc) = self.reader.metadata().get_accession(sid)
+                && pvault_storage::metadata::index::parse_accession_residue_span(&acc).is_some()
+            {
+                continue;
+            }
+            if let Ok(seq) = self.reader.decode_sequence(sid)
+                && seq.len() >= max_canon_end
+            {
+                return Some(seq);
+            }
+        }
+        None
+    }
+
     fn project_domain_records_onto_construct(
         &self,
         records: &[ResolvedDomainRecord],
         construct_residues: &[Residue],
         matched_seq_id: Option<u32>,
+        candidate_stems: &[String],
         spine: &PrecomputedChainSpine,
     ) -> Vec<LabeledDomainSpan> {
         let mut ordered = records.to_vec();
         ordered.sort_unstable_by_key(|r| r.canon_span_1based);
         ordered.dedup_by_key(|r| r.canon_span_1based);
 
+        let max_canon_end = ordered
+            .iter()
+            .map(|r| usize::from(r.canon_span_1based[1]))
+            .max()
+            .unwrap_or(0);
+        let matched_sid = matched_seq_id.and_then(SeqId::new);
+        let parent_spans = if max_canon_end > 0 {
+            self.try_project_parent_domain_tiers(
+                &ordered,
+                construct_residues,
+                matched_sid,
+                candidate_stems,
+                spine,
+                max_canon_end,
+            )
+        } else {
+            Vec::new()
+        };
+        if parent_spans.len() >= 2 {
+            return parent_spans;
+        }
+
+        // Fallback Tier 5: reader-scoped per-brick decoding onto construct tail
+        let member_spans = self.project_member_bricks_onto_construct(&ordered, construct_residues);
+        if member_spans.len() >= 2 || parent_spans.is_empty() {
+            member_spans
+        } else {
+            parent_spans
+        }
+    }
+
+    fn try_project_parent_domain_tiers(
+        &self,
+        ordered: &[ResolvedDomainRecord],
+        construct_residues: &[Residue],
+        matched_sid: Option<SeqId>,
+        candidate_stems: &[String],
+        spine: &PrecomputedChainSpine,
+        max_canon_end: usize,
+    ) -> Vec<LabeledDomainSpan> {
+        let mut single_best: Option<Vec<LabeledDomainSpan>> = None;
+        let mut record_or_done = |spans: Vec<LabeledDomainSpan>| -> Option<Vec<LabeledDomainSpan>> {
+            if spans.len() >= 2 {
+                return Some(spans);
+            }
+            if !spans.is_empty() && single_best.is_none() {
+                single_best = Some(spans);
+            }
+            None
+        };
+
+        // Tier 1: matched_seq_id in primary vault when full-length (len >= max_canon_end)
+        if let Some(sid) = matched_sid
+            && self
+                .reader
+                .domain_sidecar()
+                .and_then(|d| d.domain_bounds_for_seq(sid))
+                .is_none()
+            && let Ok(parent_seq) = self.reader.decode_sequence(sid)
+            && parent_seq.len() >= max_canon_end
+            && let Some(done) = record_or_done(project_canonical_domains_with_parent(
+                &parent_seq,
+                construct_residues,
+                ordered,
+            ))
+        {
+            return done;
+        }
+        // Tier 2: exact canonical-accession lookup in primary vault
+        if let Some(parent_seq) = self.resolve_canonical_parent_in_primary_vault(
+            candidate_stems,
+            max_canon_end,
+            matched_sid,
+        ) && let Some(done) = record_or_done(project_canonical_domains_with_parent(
+            &parent_seq,
+            construct_residues,
+            ordered,
+        )) {
+            return done;
+        }
+        // Tier 3: pre-resolved 3D template with canonical origin == 0
+        if let Some(p3d) = spine.pre_resolved_3d.as_ref()
+            && p3d.resolved_3d.span.is_none_or(|s| s.start().get() == 0)
+            && p3d.active_3d_residues().len() >= max_canon_end
+            && let Some(done) = record_or_done(project_canonical_domains_with_parent(
+                p3d.active_3d_residues(),
+                construct_residues,
+                ordered,
+            ))
+        {
+            return done;
+        }
+        // Tier 4: multi-tile <AC> + <AC>-F2..FN stitched reference from P3dPackedResidueTable
+        if let Some(ref p3d) = self.structure_vault {
+            for stem in candidate_stems {
+                if let Some(stitched) = p3d.stitch_canonical_reference_residues(stem)
+                    && stitched.len() >= max_canon_end
+                    && let Some(done) = record_or_done(project_canonical_domains_with_parent(
+                        &stitched,
+                        construct_residues,
+                        ordered,
+                    ))
+                {
+                    return done;
+                }
+            }
+        }
+        single_best.unwrap_or_default()
+    }
+
+    fn project_member_bricks_onto_construct(
+        &self,
+        ordered: &[ResolvedDomainRecord],
+        construct_residues: &[Residue],
+    ) -> Vec<LabeledDomainSpan> {
         let mut member_spans: Vec<LabeledDomainSpan> = Vec::with_capacity(ordered.len());
         let mut search_offset = 0usize;
-        for rec in &ordered {
+        for rec in ordered {
             if search_offset >= construct_residues.len() {
                 break;
             }
             let Some(sid) = rec.seq_id else {
                 continue;
             };
-            let Ok(member_seq) = self.reader.decode_sequence(sid) else {
+            let target_reader: &VaultReader<S> = match rec.source {
+                DomainRecordSource::PrimaryVault => self.reader.as_ref(),
+                DomainRecordSource::DomainVault(idx) => {
+                    let Some(dv) = self.domain_vaults.get(idx) else {
+                        continue;
+                    };
+                    dv.as_ref()
+                }
+            };
+            let Ok(member_seq) = target_reader.decode_sequence(sid) else {
                 continue;
             };
             if let Some([s1, e1]) = project_member_domain_onto_construct_tail(
@@ -452,170 +945,7 @@ impl<S: VaultStorage> VaultService<S> {
                 search_offset = usize::from(e1);
             }
         }
-        if member_spans.len() >= 2 || (ordered.len() == 1 && !member_spans.is_empty()) {
-            return member_spans;
-        }
-
-        let max_canon_end = ordered
-            .iter()
-            .map(|r| usize::from(r.canon_span_1based[1]))
-            .max()
-            .unwrap_or(0);
-        if max_canon_end == 0 {
-            return member_spans;
-        }
-        if let Some(sid) = matched_seq_id.and_then(SeqId::new)
-            && let Ok(parent_seq) = self.reader.decode_sequence(sid)
-            && parent_seq.len() >= max_canon_end
-        {
-            let spans =
-                project_canonical_domains_with_parent(&parent_seq, construct_residues, &ordered);
-            if spans.len() >= 2 || (member_spans.is_empty() && !spans.is_empty()) {
-                return spans;
-            }
-        }
-        if let Some(p3d) = spine.pre_resolved_3d.as_ref()
-            && p3d.resolved_3d.span.is_none_or(|s| s.start().get() == 0)
-            && p3d.active_3d_residues().len() >= max_canon_end
-        {
-            let spans = project_canonical_domains_with_parent(
-                p3d.active_3d_residues(),
-                construct_residues,
-                &ordered,
-            );
-            if spans.len() >= 2 || (member_spans.is_empty() && !spans.is_empty()) {
-                return spans;
-            }
-        }
         member_spans
-    }
-
-    fn resolve_family_name_for_domain(&self, family_id: u32, seq_id: SeqId) -> Option<String> {
-        if let Some(fid) = FamilyId::new(family_id)
-            && let Some(name) = self.reader.metadata().family_name(fid)
-            && !name.is_empty()
-        {
-            return Some(name.to_owned());
-        }
-        self.reader
-            .index_view()
-            .cluster_id_for_seq(seq_id)
-            .and_then(|cid| self.reader.family_for_cluster(cid))
-            .map(|(_, name)| name.into_owned())
-            .filter(|n| !n.is_empty())
-    }
-
-    fn resolve_domain_records_for_seq_id(&self, seq_id: SeqId) -> Vec<ResolvedDomainRecord> {
-        let Some(dom) = self.reader.domain_sidecar() else {
-            return Vec::new();
-        };
-        if !dom.has_protein_csr() {
-            return Vec::new();
-        }
-        let Some(pid) = dom.protein_id_for_seq(seq_id) else {
-            return Vec::new();
-        };
-        let locus_range = dom.protein_locus_range(pid);
-        if locus_range.is_empty() {
-            return Vec::new();
-        }
-        let all_loci = dom.loci();
-        let umask = self.universe_mask();
-        locus_range
-            .filter_map(|locus_idx| {
-                let locus = all_loci.get(locus_idx)?;
-                let (sid, Some(cspan)) =
-                    dom.resolve_active_locus_for_mask(locus_idx, locus, umask)?
-                else {
-                    return None;
-                };
-                Some(ResolvedDomainRecord {
-                    canon_span_1based: [cspan.start_1based(), cspan.end_1based()],
-                    seq_id: Some(sid),
-                    family_name: self.resolve_family_name_for_domain(locus.family_id, sid),
-                })
-            })
-            .collect()
-    }
-
-    fn resolve_domain_records_by_stem_fast(&self, uniprot_stem: &str) -> Vec<ResolvedDomainRecord> {
-        let stem = pvault_storage::pdom::extract_uniprot_protein_stem(uniprot_stem);
-        if stem.is_empty() {
-            return Vec::new();
-        }
-        let spans = self.scan_domain_records_by_exact_stem_prefix(stem);
-        if spans.len() >= 2 {
-            return spans;
-        }
-        if let Some(ref p3d) = self.structure_vault {
-            for cid in p3d.resolve_join(pvault_storage::p3d::CrossTableJoinKey::ByAccession(stem)) {
-                if let Some(sec) = p3d.secondary_accession(cid) {
-                    let bridged = self.scan_domain_records_by_exact_stem_prefix(
-                        pvault_storage::pdom::extract_uniprot_protein_stem(sec),
-                    );
-                    if bridged.len() >= 2 || (spans.is_empty() && !bridged.is_empty()) {
-                        return bridged;
-                    }
-                }
-            }
-        }
-        spans
-    }
-
-    fn scan_domain_records_by_exact_stem_prefix(&self, stem: &str) -> Vec<ResolvedDomainRecord> {
-        if stem.is_empty() {
-            return Vec::new();
-        }
-        let limit = std::num::NonZeroU32::new(16).unwrap_or(std::num::NonZeroU32::MIN);
-        let hits = self.reader.metadata().scan_accession_prefix(stem, limit);
-        if hits.is_empty() {
-            return Vec::new();
-        }
-        let dom = self.reader.domain_sidecar();
-        let mut single_csr: Option<Vec<ResolvedDomainRecord>> = None;
-        if dom.is_some_and(|d| d.has_protein_csr()) {
-            for (seq_id, acc) in &hits {
-                if pvault_storage::pdom::extract_uniprot_protein_stem(acc)
-                    .eq_ignore_ascii_case(stem)
-                {
-                    let csr_spans = self.resolve_domain_records_for_seq_id(*seq_id);
-                    if csr_spans.len() >= 2 {
-                        return csr_spans;
-                    }
-                    if csr_spans.len() == 1 && single_csr.is_none() {
-                        single_csr = Some(csr_spans);
-                    }
-                }
-            }
-        }
-        if let Some(single) = single_csr {
-            return single;
-        }
-        let mut spans = Vec::with_capacity(hits.len());
-        for (seq_id, acc) in hits {
-            if !pvault_storage::pdom::extract_uniprot_protein_stem(&acc).eq_ignore_ascii_case(stem)
-            {
-                continue;
-            }
-            if let Some((s, e)) = dom.and_then(|d| d.domain_bounds_for_seq(seq_id)) {
-                spans.push(ResolvedDomainRecord {
-                    canon_span_1based: [s.get(), e.get()],
-                    seq_id: Some(seq_id),
-                    family_name: self.resolve_family_name_for_domain(0, seq_id),
-                });
-            } else if let Some(sp) =
-                pvault_storage::metadata::index::parse_accession_residue_span(&acc)
-            {
-                spans.push(ResolvedDomainRecord {
-                    canon_span_1based: [sp.start_1based(), sp.end_1based()],
-                    seq_id: Some(seq_id),
-                    family_name: self.resolve_family_name_for_domain(0, seq_id),
-                });
-            }
-        }
-        spans.sort_unstable_by_key(|r| r.canon_span_1based);
-        spans.dedup_by_key(|r| r.canon_span_1based);
-        spans
     }
 
     pub(super) fn resolve_chain_vault_annotations(
@@ -623,6 +953,7 @@ impl<S: VaultStorage> VaultService<S> {
         chain: &ParsedFastaChain,
         top_hit: Option<&TransitiveClusterHit>,
         forced_cid: Option<ClusterId>,
+        seeded_unique_member_sid: Option<SeqId>,
         cofactor_hints: &mut Vec<String>,
     ) -> ChainVaultAnnotations {
         let meta = self.reader.metadata();
@@ -634,48 +965,45 @@ impl<S: VaultStorage> VaultService<S> {
         extract_chain_header_annotations(chain, &mut compartment_hints, cofactor_hints);
 
         if let Some(hit) = top_hit {
-            let sid = hit.centroid_seq_id;
-            matched_seq_id = Some(sid.get());
+            let index_view = self.reader.index_view();
+            let member_sid = seeded_unique_member_sid
+                .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
+                .or_else(|| {
+                    lookup_header_accession_seq_id(meta, &chain.header)
+                        .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
+                })
+                .unwrap_or(hit.centroid_seq_id);
+            matched_seq_id = Some(member_sid.get());
             cluster_id = Some(hit.cluster_id.get());
             family_name = self
                 .reader
                 .family_for_cluster(hit.cluster_id)
                 .map(|(_, name)| name.into_owned());
-            if let Ok((acc, desc)) = meta.get_header(sid) {
-                matched_accession = Some(acc);
-                if compartment_hints.is_empty() {
-                    for loc in SubcellularLocation::ALL {
-                        if meta.bitmap_for_location(loc).contains(sid.get()) {
-                            compartment_hints.push(loc.as_str().to_owned());
-                        }
-                    }
-                    if compartment_hints.is_empty()
-                        && let Some(sub) = extract_bracket_tag(&desc, "SUBCELL=")
-                    {
-                        compartment_hints.push(sub);
-                    }
-                }
-                if let Some(ec) = EcNumber::extract_from_description(&desc)
-                    .map(|e| e.as_str().to_owned())
-                    .or_else(|| extract_bracket_tag(&desc, "EC="))
-                {
-                    let ec_tag = format!("EC {ec}");
-                    if !cofactor_hints.contains(&ec_tag) {
-                        cofactor_hints.push(ec_tag);
-                    }
-                }
-                if let Some(cf) = extract_bracket_tag(&desc, "COFACTOR=")
-                    && !cofactor_hints.contains(&cf)
-                {
-                    cofactor_hints.push(cf);
-                }
+            populate_member_vault_annotations(
+                meta,
+                member_sid,
+                &mut matched_accession,
+                &mut compartment_hints,
+                cofactor_hints,
+            );
+        } else {
+            if let Some(cid) = forced_cid {
+                cluster_id = Some(cid.get());
+                family_name = self
+                    .reader
+                    .family_for_cluster(cid)
+                    .map(|(_, name)| name.into_owned());
             }
-        } else if let Some(cid) = forced_cid {
-            cluster_id = Some(cid.get());
-            family_name = self
-                .reader
-                .family_for_cluster(cid)
-                .map(|(_, name)| name.into_owned());
+            if let Some(sid) = seeded_unique_member_sid {
+                matched_seq_id = Some(sid.get());
+                populate_member_vault_annotations(
+                    meta,
+                    sid,
+                    &mut matched_accession,
+                    &mut compartment_hints,
+                    cofactor_hints,
+                );
+            }
         }
         ChainVaultAnnotations {
             matched_accession,

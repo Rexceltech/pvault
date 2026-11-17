@@ -83,6 +83,7 @@ pub(super) struct SingleChainAuditInput<'a> {
     pub(super) bundle_opt: Option<&'a SynthesizedMsaBundle>,
     pub(super) query: &'a ConstructAuditQuery<'a>,
     pub(super) forced_cid: Option<ClusterId>,
+    pub(super) seeded_unique_member_sid: Option<SeqId>,
     pub(super) spine: &'a PrecomputedChainSpine,
 }
 
@@ -543,10 +544,8 @@ impl<S: VaultStorage> VaultService<S> {
             soluble_core_crop,
             crop_abstention_reason,
         } = self.evaluate_chain_evolutionary_crop_and_3d(
-            chain,
+            input,
             &domain_cover,
-            query,
-            spine,
             target_cid,
             base_crop,
         );
@@ -645,12 +644,14 @@ impl<S: VaultStorage> VaultService<S> {
             input.chain,
             input.cluster_hits.first(),
             input.forced_cid,
+            input.seeded_unique_member_sid,
             &mut raw_cofactor_hints,
         );
         for &sec_hit in domain_cover.iter().skip(1) {
             let _ = self.resolve_chain_vault_annotations(
                 input.chain,
                 Some(sec_hit),
+                None,
                 None,
                 &mut raw_cofactor_hints,
             );
@@ -660,13 +661,15 @@ impl<S: VaultStorage> VaultService<S> {
 
     fn evaluate_chain_evolutionary_crop_and_3d(
         &self,
-        chain: &ParsedFastaChain,
+        input: &SingleChainAuditInput<'_>,
         domain_cover: &[&TransitiveClusterHit],
-        query: &ConstructAuditQuery<'_>,
-        spine: &PrecomputedChainSpine,
         target_cid: Option<ClusterId>,
         base_crop: SolubleCoreCropDto,
     ) -> EvaluatedChainEvoCrop3d {
+        let chain = input.chain;
+        let query = input.query;
+        let spine = input.spine;
+        let is_seeded_unique_member = input.seeded_unique_member_sid.is_some();
         let pre_resolved_3d = spine.pre_resolved_3d.as_ref();
         let raw_contacts = pre_resolved_3d.map_or(&[][..], |p| {
             p.resolved_3d.cofactor_contact_positions.as_slice()
@@ -677,6 +680,7 @@ impl<S: VaultStorage> VaultService<S> {
                     chain,
                     domain_cover,
                     query,
+                    is_seeded_unique_member,
                     pre_resolved_3d,
                     raw_contacts,
                 )
@@ -685,6 +689,7 @@ impl<S: VaultStorage> VaultService<S> {
                     chain,
                     target_cid,
                     query,
+                    is_seeded_unique_member,
                     pre_resolved_3d,
                     raw_contacts,
                 )
@@ -730,6 +735,7 @@ impl<S: VaultStorage> VaultService<S> {
         chain: &ParsedFastaChain,
         domain_cover: &[&TransitiveClusterHit],
         query: &ConstructAuditQuery<'_>,
+        is_seeded_unique_member: bool,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         contact_positions: &[u16],
     ) -> (
@@ -742,7 +748,7 @@ impl<S: VaultStorage> VaultService<S> {
     ) {
         let has_explicit_reference_parent = query.cluster_selector.is_some()
             || query.batch_construct_seqs.is_some()
-            || query.dms_span_1idx.is_some();
+            || (query.dms_span_1idx.is_some() && !is_seeded_unique_member);
         let windows = compute_domain_cover_windows(domain_cover, chain.residues.len());
         let mut table_cache: Vec<(
             ClusterId,
@@ -867,6 +873,7 @@ impl<S: VaultStorage> VaultService<S> {
         chain: &ParsedFastaChain,
         target_cid: Option<ClusterId>,
         query: &ConstructAuditQuery<'_>,
+        is_seeded_unique_member: bool,
         pre_resolved_3d: Option<&PrecomputedCluster3d>,
         contact_positions: &[u16],
     ) -> (
@@ -898,7 +905,7 @@ impl<S: VaultStorage> VaultService<S> {
                 .is_exact_cluster_member(cid, &hoisted.centroid_residues, &chain.residues);
         let has_explicit_reference_parent = query.cluster_selector.is_some()
             || query.batch_construct_seqs.is_some()
-            || query.dms_span_1idx.is_some();
+            || (query.dms_span_1idx.is_some() && !is_seeded_unique_member);
         let projected_contacts: Vec<CentroidCol0> = pre_resolved_3d.map_or_else(Vec::new, |p3d| {
             project_model_atom_contacts_to_centroid_cols(
                 p3d.active_3d_residues(),

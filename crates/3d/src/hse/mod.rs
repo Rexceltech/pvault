@@ -13,6 +13,7 @@ mod contacts;
 mod cys_metal;
 mod dto;
 mod exposure;
+mod holo_metal;
 mod propka_pi;
 mod rescue;
 mod sap_electrostatics;
@@ -45,6 +46,10 @@ pub use self::exposure::{
     is_alpha_helical_i_i4_segment, is_alpha_helical_i_i4_segment_with_gaps,
     is_helical_or_sheet_core, is_helical_or_sheet_core_with_gaps, is_residue_in_alpha_helix_3d,
     is_residue_in_alpha_helix_3d_with_gaps,
+};
+pub use self::holo_metal::{
+    HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
+    build_holo_cofactor_metal_masks, partition_metal_positions_into_knuckle_spans,
 };
 pub use self::rescue::{
     detect_serp_crystallization_patches, detect_serp_crystallization_patches_with_gaps,
