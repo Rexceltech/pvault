@@ -167,7 +167,10 @@ pub(crate) fn swissprot_p3d_path() -> PathBuf {
 }
 
 pub(crate) fn pfam_a_vault_path() -> PathBuf {
-    workspace_data_dir().join("pfam_a.pvault")
+    std::env::var("PVAULT_BENCH_PFAM_PATH").map_or_else(
+        |_| workspace_data_dir().join("pfam_a.pvault"),
+        PathBuf::from,
+    )
 }
 
 pub(crate) fn pfam_seed_vault_path() -> PathBuf {

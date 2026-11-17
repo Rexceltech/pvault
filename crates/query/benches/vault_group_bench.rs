@@ -64,7 +64,9 @@ fn vg_fixture() -> &'static VaultGroupBenchFixture {
         let u30_seq_residues = u30
             .decode_sequence(query_seq_id)
             .expect("decode representative query sequence");
-        let _ = pvault_core::biophysics::BiophysicsSummaryDto::from_residues(&u30_seq_residues);
+        let _ = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(
+            pvault_core::types::PolypeptideSlice::full_length(&u30_seq_residues),
+        );
         let query_seq_ascii: String = u30_seq_residues
             .iter()
             .map(|r| char::from(r.to_ascii_upper()))

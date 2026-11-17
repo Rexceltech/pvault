@@ -557,16 +557,20 @@ pub struct SearchHomologsParams {
     pub mode: SearchMode,
     #[serde(rename = "where", default)]
     pub where_clause: Option<String>,
-    #[serde(
-        default = "default_min_pct_id",
-        alias = "min_identity_pct",
-        alias = "min_id"
-    )]
-    pub min_pct_id: u8,
+    #[serde(default, alias = "min_identity_pct", alias = "min_id")]
+    pub min_pct_id: Option<u8>,
+    #[serde(default, alias = "min_3di_id")]
+    pub min_pct_id_3di: Option<u8>,
     #[serde(default)]
     pub min_cov: u8,
     #[serde(default)]
     pub max_e_value: Option<f64>,
+    #[serde(default)]
+    pub min_plddt: Option<u8>,
+    #[serde(default)]
+    pub max_b_factor: Option<f32>,
+    #[serde(default)]
+    pub dedup_by_protein: bool,
     #[serde(default)]
     pub comp_bias: Option<String>,
     #[serde(default)]
@@ -595,10 +599,6 @@ impl SearchHomologsParams {
     pub fn export_spec(&self) -> anyhow::Result<Option<McpExportSpec>> {
         McpExportSpec::parse_opt(self.output_path.as_deref())
     }
-}
-
-const fn default_min_pct_id() -> u8 {
-    20
 }
 
 /// Cohesive domain specification for optional phylogenetic subclade slicing inside `pvault_inspect_cluster`.
@@ -1057,9 +1057,13 @@ fn schema_search_homologs() -> Value {
                     "description": "Search mode."
                 },
                 "where": { "type": "string", "description": "WHERE filter or @h_xxxx handle." },
-                "min_pct_id": { "type": "integer", "description": "Min % identity 0..=100." },
+                "min_pct_id": { "type": "integer", "description": "Min 1D % identity 0..=100 (default 20 in 1D, 0 in 3Di)." },
+                "min_pct_id_3di": { "type": "integer", "description": "Min 3Di % identity 0..=100." },
                 "min_cov": { "type": "integer", "description": "Min % coverage 0..=100." },
                 "max_e_value": { "type": "number", "description": "Max E-value cutoff." },
+                "min_plddt": { "type": "integer", "description": "Min predicted pLDDT 0..=100 (3Di)." },
+                "max_b_factor": { "type": "number", "description": "Max experimental B-factor 0.5..=127.5 (3Di)." },
+                "dedup_by_protein": { "type": "boolean", "description": "Collapse chains per protein stem (3Di)." },
                 "comp_bias": {
                     "type": "string",
                     "enum": ["local_sliding_window", "none"],

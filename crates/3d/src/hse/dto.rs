@@ -386,8 +386,38 @@ pub fn compute_experimental_bfactor_z_scores(half_bfactors: &[u8], len: usize) -
     z_scores
 }
 
+/// Coordinate-frame projection mode for 1-based residue positions emitted inside
+/// [`SpatialConservationSummaryDto`] (`INV-GEOM-COORD-PROJECTION-1`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum HseCoordinateMode {
+    /// Dense `1..=atoms.len()` `ModelAtomPos1` (`atom_idx0 + 1`), used by `evaluate_construct`
+    /// so downstream construct-to-atom projections never double-step internal polymer gaps.
+    #[default]
+    DenseModelAtom1Based,
+    /// Canonical polymer-rebased 1-based coordinate `origin_0based + polymer_offset_0based(gap_runs, atom_idx0) + 1`,
+    /// used by `Geometry3dReportDto` so all 6 spatial conservation residue lists align with `canonical_span`.
+    PolymerRebased { origin_0based: u16 },
+}
+
+impl HseCoordinateMode {
+    /// Maps a `0-based` `ModelAtomIdx0` (`0..atoms.len()`) into the active 1-based output frame.
+    #[inline]
+    #[must_use]
+    pub fn atom_to_pos_1based(self, canon_gap_runs: &[PolymerGapRun], atom_idx0: usize) -> u16 {
+        match self {
+            Self::DenseModelAtom1Based => super::saturating_1based_u16(atom_idx0),
+            Self::PolymerRebased { origin_0based } => {
+                let poly_off =
+                    pvault_core::types::polymer_offset_0based_slice(canon_gap_runs, atom_idx0);
+                let poly_u16 = u16::try_from(poly_off).unwrap_or(u16::MAX);
+                origin_0based.saturating_add(poly_u16).saturating_add(1)
+            }
+        }
+    }
+}
+
 /// Cohesive borrowed input descriptor for [`super::compute_spatial_conservation_hse_sap_with_input`] (`RM-116`,
-/// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`, `INV-P3D-PER-RESIDUE-CONFIDENCE`).
+/// `INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`, `INV-P3D-PER-RESIDUE-CONFIDENCE`, `INV-GEOM-COORD-PROJECTION-1`).
 ///
 /// Every slice is strictly indexed in 3D atom coordinate space (`0..atoms.len()`).
 #[derive(Copy, Clone, Debug)]
@@ -404,6 +434,7 @@ pub struct HseSapInput<'a> {
     pub propka_domain: PropkaDomainSpec<'a>,
     pub cropped_propka_domain: PropkaDomainSpec<'a>,
     pub polymer_gap_runs: &'a [PolymerGapRun],
+    pub coord_mode: HseCoordinateMode,
 }
 
 impl<'a> HseSapInput<'a> {
@@ -423,7 +454,15 @@ impl<'a> HseSapInput<'a> {
             propka_domain: PropkaDomainSpec::FullAtomChain,
             cropped_propka_domain: PropkaDomainSpec::InsufficientCoverage,
             polymer_gap_runs: &[],
+            coord_mode: HseCoordinateMode::DenseModelAtom1Based,
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn atom_pos_1based(&self, atom_idx0: usize) -> u16 {
+        self.coord_mode
+            .atom_to_pos_1based(self.polymer_gap_runs, atom_idx0)
     }
 }
 

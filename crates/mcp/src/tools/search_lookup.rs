@@ -14,11 +14,14 @@ use pvault_core::search::{
     CompositionBiasMode, EValueThreshold, HomologSearchPassMode, ScoringMode,
 };
 use pvault_core::types::{P3dChainId, Residue, SeqId};
-use pvault_query::reader::{HomologSearchParams as QueryHomologSearchParams, LookupQuery};
+use pvault_query::reader::{
+    HomologSearchParams as QueryHomologSearchParams, LookupQuery, Structural3DiSearchParams,
+};
 use pvault_query::service::{
     FederatedDedupMode, HomologSortOrder, MetadataFilterSpec, P3dStructuralSearchHitDto,
-    VaultService, federated_lookup, federated_resolve_domain_architecture,
-    federated_search_3di_by_query_str, federated_search_homologs,
+    VaultService, collect_primary_and_domain_seq_ids_for_chain, federated_lookup,
+    federated_resolve_domain_architecture, federated_search_3di_with_params,
+    federated_search_homologs,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -56,7 +59,7 @@ fn resolve_3di_sort(raw: Option<&str>) -> anyhow::Result<Structural3DiSortOrder>
 }
 
 fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSearchParams<'static> {
-    let min_pct_id = params.min_pct_id.min(100);
+    let min_pct_id = params.min_pct_id.unwrap_or(20).min(100);
     let min_cov = params.min_cov.min(100);
     let max_e_value = params.max_e_value.and_then(EValueThreshold::new);
     let comp_bias = match params.comp_bias.as_deref() {
@@ -84,6 +87,24 @@ fn build_homolog_search_params(params: &SearchHomologsParams) -> QueryHomologSea
     }
 }
 
+fn build_3di_search_params(
+    params: &SearchHomologsParams,
+    limit: NonZeroU32,
+) -> anyhow::Result<Structural3DiSearchParams> {
+    let spec = Structural3DiSearchParams {
+        min_pct_id: params.min_pct_id.unwrap_or(0),
+        min_pct_id_3di: params.min_pct_id_3di.unwrap_or(0),
+        min_cov: params.min_cov,
+        max_e_value: params.max_e_value,
+        min_plddt: params.min_plddt,
+        max_b_factor: params.max_b_factor,
+        dedup_by_protein: params.dedup_by_protein,
+        limit,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
 fn decode_3di_hit_sequence<S: VaultStorage>(
     svc: &VaultService<S>,
     h: &P3dStructuralSearchHitDto,
@@ -105,30 +126,49 @@ fn decode_3di_hit_sequence<S: VaultStorage>(
         .and_then(|recs| recs.into_iter().next().map(|r| r.sequence))
 }
 
-fn collect_3di_hit_pvault_seq_ids<S: VaultStorage>(
+fn materialize_3di_matched_seqs<S: VaultStorage>(
     svc: &VaultService<S>,
-    hit: &P3dStructuralSearchHitDto,
-    scope_bm: Option<&RoaringBitmap>,
-) -> Vec<u32> {
-    let mut seq_ids = Vec::new();
-    if let Some(cid) = P3dChainId::new(hit.chain_id)
-        && let Some(sid) = svc.seq_id_for_p3d_chain(cid)
-        && scope_bm.is_none_or(|scope| scope.contains(sid.get()))
-    {
-        seq_ids.push(sid.get());
-        return seq_ids;
+    hits: &[P3dStructuralSearchHitDto],
+    filter: &MetadataFilterSpec,
+) -> RoaringBitmap {
+    if hits.is_empty() {
+        return RoaringBitmap::new();
     }
-    if let Ok(records) = svc.lookup(LookupQuery::ExactAccession(&hit.accession)) {
-        for rec in &records {
-            if is_pvault_lookup_record(svc.reader(), rec)
-                && scope_bm.is_none_or(|scope| scope.contains(rec.seq_id))
-                && !seq_ids.contains(&rec.seq_id)
-            {
-                seq_ids.push(rec.seq_id);
+    let scope_opt = (!filter.expr.is_all())
+        .then(|| svc.resolve_candidate_bitmap(filter).ok().flatten())
+        .flatten();
+    let mut out = RoaringBitmap::new();
+    if let Some(p3d) = svc.structure_vault() {
+        for h in hits {
+            if let Some(cid) = P3dChainId::new(h.chain_id) {
+                let mut hit_bm = RoaringBitmap::new();
+                collect_primary_and_domain_seq_ids_for_chain(
+                    svc,
+                    p3d,
+                    cid,
+                    scope_opt.as_ref(),
+                    &mut hit_bm,
+                );
+                if hit_bm.is_empty() && scope_opt.is_some() {
+                    collect_primary_and_domain_seq_ids_for_chain(svc, p3d, cid, None, &mut hit_bm);
+                }
+                out |= hit_bm;
             }
         }
     }
-    seq_ids
+    if !out.is_empty() {
+        return out;
+    }
+    for hit in hits {
+        if let Ok(records) = svc.lookup(LookupQuery::ExactAccession(&hit.accession)) {
+            for rec in &records {
+                if is_pvault_lookup_record(svc.reader(), rec) {
+                    out.insert(rec.seq_id);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn run_mcp_search_homolog<S: VaultStorage>(
@@ -171,27 +211,11 @@ fn run_mcp_search_3di<S: VaultStorage>(
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
     let sort_order = resolve_3di_sort(params.sort.as_deref())?;
-    let scope_bm = svc.resolve_candidate_bitmap(filter)?;
-    let fetch_limit = if scope_bm.is_some() {
-        NonZeroU32::new(64).unwrap_or(top_limit)
-    } else {
-        top_limit
-    };
-    let hits_dto = svc.search_3di_by_query_str(&params.query, 0, fetch_limit)?;
-    let mut bm = RoaringBitmap::new();
-    let mut surviving = Vec::with_capacity(hits_dto.len());
-    for hit in hits_dto {
-        let matched_ids = collect_3di_hit_pvault_seq_ids(svc, &hit, scope_bm.as_ref());
-        if scope_bm.is_some() && matched_ids.is_empty() {
-            continue;
-        }
-        for sid in matched_ids {
-            bm.insert(sid);
-        }
-        surviving.push(hit);
-    }
+    let params_3di = build_3di_search_params(params, top_limit)?;
+    let mut surviving = svc.search_3di_with_params(&params.query, &params_3di, filter)?;
     sort_order.sort_hits(&mut surviving);
     surviving.truncate(top_limit.get() as usize);
+    let bm = materialize_3di_matched_seqs(svc, &surviving, filter);
     let items: Vec<Ranked3DiHit> = surviving
         .into_iter()
         .map(|dto| {
@@ -203,11 +227,7 @@ fn run_mcp_search_3di<S: VaultStorage>(
             Ranked3DiHit { dto, sequence }
         })
         .collect();
-    let matched_seq_count = if scope_bm.is_some() {
-        bm.len()
-    } else {
-        bm.len().max(items.len() as u64)
-    };
+    let matched_seq_count = bm.len().max(items.len() as u64);
     Ok(SearchExecutionOutcome {
         matched_seqs: bm,
         matched_seq_count,
@@ -266,30 +286,10 @@ fn run_federated_search_3di<S: VaultStorage>(
     top_limit: NonZeroU32,
     need_sequences: bool,
 ) -> anyhow::Result<SearchExecutionOutcome> {
-    if filter.expr.has_vault_local_ordinals() {
-        anyhow::bail!(
-            "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target (use symbolic `family` or `accession` for federated search)"
-        );
-    }
     let sort_order = resolve_3di_sort(params.sort.as_deref())?;
-    let has_where = !filter.expr.is_all();
-    let fetch_limit = if has_where {
-        NonZeroU32::new(64).unwrap_or(top_limit)
-    } else {
-        top_limit
-    };
-    let mut hits_dto = federated_search_3di_by_query_str(targets, &params.query, 0, fetch_limit)?;
-    if has_where {
-        let mut scopes = Vec::with_capacity(targets.len());
-        for (_, svc) in targets {
-            scopes.push((svc, svc.resolve_candidate_bitmap(filter)?));
-        }
-        hits_dto.retain(|hit| {
-            scopes.iter().any(|(svc, scope_opt)| {
-                !collect_3di_hit_pvault_seq_ids(svc, hit, scope_opt.as_ref()).is_empty()
-            })
-        });
-    }
+    let params_3di = build_3di_search_params(params, top_limit)?;
+    let mut hits_dto =
+        federated_search_3di_with_params(targets, &params.query, &params_3di, filter)?;
     sort_order.sort_hits(&mut hits_dto);
     hits_dto.truncate(top_limit.get() as usize);
     let items: Vec<Ranked3DiHit> = hits_dto
@@ -473,6 +473,38 @@ impl<S: VaultStorage> McpServer<S> {
         self.lookup_accession_single_vault(&params, capped_limit, mask, export_spec.as_ref())
     }
 
+    fn lookup_domain_architecture_federated(
+        target_label: &str,
+        targets: &[(String, VaultService<S>)],
+        query: &str,
+    ) -> anyhow::Result<Value> {
+        let mut arch = federated_resolve_domain_architecture(
+            targets,
+            query,
+            FederatedDedupMode::DeduplicateByAccessionAndLength,
+        )?;
+        let domain_count = arch.bricks.len();
+        let truncated = domain_count > 32;
+        if truncated {
+            arch.bricks.truncate(32);
+        }
+        let mut out = json!({
+            "handle_id": Value::Null,
+            "vault": target_label,
+            "mode": "domain_architecture",
+            "uniprot_stem": arch.uniprot_stem,
+            "organism": arch.organism,
+            "tax_id": arch.tax_id,
+            "domain_count": domain_count,
+            "returned_count": arch.bricks.len(),
+            "domains": arch.bricks,
+        });
+        if truncated {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
+    }
+
     fn lookup_accession_federated(
         &self,
         target_label: &str,
@@ -483,24 +515,11 @@ impl<S: VaultStorage> McpServer<S> {
         export_spec: Option<&McpExportSpec>,
     ) -> anyhow::Result<Value> {
         if matches!(params.mode, McpLookupMode::DomainArchitecture) {
-            let mut arch = federated_resolve_domain_architecture(
+            return Self::lookup_domain_architecture_federated(
+                target_label,
                 targets,
                 &params.query,
-                FederatedDedupMode::DeduplicateByAccessionAndLength,
-            )?;
-            let domain_count = arch.bricks.len();
-            arch.bricks.truncate(12);
-            return Ok(json!({
-                "handle_id": Value::Null,
-                "vault": target_label,
-                "mode": "domain_architecture",
-                "uniprot_stem": arch.uniprot_stem,
-                "organism": arch.organism,
-                "tax_id": arch.tax_id,
-                "domain_count": domain_count,
-                "returned_count": arch.bricks.len(),
-                "domains": arch.bricks,
-            }));
+            );
         }
 
         let residues_buf: Vec<Residue>;
@@ -588,25 +607,35 @@ impl<S: VaultStorage> McpServer<S> {
         &mut self,
         params: &LookupAccessionParams,
     ) -> anyhow::Result<Value> {
+        const MAX_INLINE_DOMAIN_BRICKS: usize = 48;
         let (concrete_vname, svc) = self.resolve_domain_capable_vault(params.vault.as_deref())?;
         let concrete_vault_opt = Some(concrete_vname.as_str());
-        let arch = svc.resolve_domain_architecture(&params.query)?;
+        let mut arch = svc.resolve_domain_architecture(&params.query)?;
+        let domain_count = arch.bricks.len();
         let mut bm = RoaringBitmap::new();
         for b in &arch.bricks {
             bm.insert(b.seq_id.get());
         }
+        let truncated = domain_count > MAX_INLINE_DOMAIN_BRICKS;
+        if truncated {
+            arch.bricks.truncate(MAX_INLINE_DOMAIN_BRICKS);
+        }
         let handle = self.store_handle_for_vault(svc.reader(), concrete_vault_opt, bm);
-        Ok(json!({
+        let mut out = json!({
             "handle_id": handle.handle_id,
             "vault": handle.vault_name,
             "mode": "domain_architecture",
             "uniprot_stem": arch.uniprot_stem,
             "organism": arch.organism,
             "tax_id": arch.tax_id,
-            "domain_count": arch.bricks.len(),
+            "domain_count": domain_count,
             "returned_count": arch.bricks.len(),
             "domains": arch.bricks,
-        }))
+        });
+        if truncated {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn lookup_accession_single_vault(

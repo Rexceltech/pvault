@@ -3,8 +3,8 @@
 
 use super::{
     ClusterInspectionDto, ConservedColumnDto, P3D_JOIN_VERSION, P3dJoinIndex, P3dJoinLoadPolicy,
-    P3dJoinParentStamp, P3dJoinSidecarRefreshStats, SMALL_P3D_VAULT_CHAIN_CAP, TaxonCountDto,
-    VaultOverviewDto, VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
+    P3dJoinParentStamp, P3dJoinSidecarRefreshStats, TaxonCountDto, VaultOverviewDto,
+    VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
     try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
 use crate::reader::{
@@ -13,10 +13,9 @@ use crate::reader::{
 };
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, FrameProjection, ModelAtom, ModelAtomIdx0,
-    ProvenancePreset, SectionKind, SeqHash64, SeqId, TaxId,
+    ProvenancePreset, SectionKind, SeqId, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::CrossTableJoinKey;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
 
@@ -69,14 +68,13 @@ impl<S: VaultStorage> VaultService<S> {
             return None;
         }
         let p3d = self.structure_vault.as_ref()?;
-        let chain_lengths = Self::small_p3d_chain_lengths(p3d);
         let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
         let sidecar_path = self
             .reader
             .storage()
             .local_index_path()
             .map(p3djoin_companion_path)?;
-        let cached = try_load_p3djoin_sidecar(&sidecar_path, &stamp, &chain_lengths)?;
+        let cached = try_load_p3djoin_sidecar(&sidecar_path, &stamp)?;
         let _ = self.p3d_join_cache.set(cached);
         self.p3d_join_cache.get()
     }
@@ -107,17 +105,6 @@ impl<S: VaultStorage> VaultService<S> {
         self.init_p3d_join_bitmaps_slow()
     }
 
-    fn small_p3d_chain_lengths(
-        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
-    ) -> RoaringBitmap {
-        let chains = p3d.index_view().chains();
-        let mut chain_lengths = RoaringBitmap::new();
-        if chains.len() <= SMALL_P3D_VAULT_CHAIN_CAP {
-            chain_lengths.extend(chains.iter().map(|c| u32::from(c.span_len)));
-        }
-        chain_lengths
-    }
-
     #[cold]
     fn init_p3d_join_bitmaps_slow(&self) -> Option<&P3dJoinIndex> {
         if !self.requires_p3d_join_sidecar() {
@@ -125,19 +112,17 @@ impl<S: VaultStorage> VaultService<S> {
         }
         let p3d = self.structure_vault.as_ref()?;
         if self.p3d_join_policy == P3dJoinLoadPolicy::PrebuiltSidecarOnly {
-            let chain_lengths = Self::small_p3d_chain_lengths(p3d);
             let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
             let sidecar_path = self
                 .reader
                 .storage()
                 .local_index_path()
                 .map(p3djoin_companion_path)?;
-            let cached = try_load_p3djoin_sidecar(&sidecar_path, &stamp, &chain_lengths)?;
+            let cached = try_load_p3djoin_sidecar(&sidecar_path, &stamp)?;
             let _ = self.p3d_join_cache.set(cached);
             return self.p3d_join_cache.get();
         }
         Some(self.p3d_join_cache.get_or_init(|| {
-            let chain_lengths = Self::small_p3d_chain_lengths(p3d);
             let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
             let sidecar_path = self
                 .reader
@@ -145,12 +130,12 @@ impl<S: VaultStorage> VaultService<S> {
                 .local_index_path()
                 .map(p3djoin_companion_path);
             if let Some(ref sp) = sidecar_path
-                && let Some(cached) = try_load_p3djoin_sidecar(sp, &stamp, &chain_lengths)
+                && let Some(cached) = try_load_p3djoin_sidecar(sp, &stamp)
             {
                 return cached;
             }
 
-            let built = self.build_p3d_join_index(p3d, chain_lengths);
+            let built = self.build_p3d_join_index(p3d);
             if let Some(ref sp) = sidecar_path {
                 try_save_p3djoin_sidecar(sp, &stamp, &built);
             }
@@ -158,7 +143,7 @@ impl<S: VaultStorage> VaultService<S> {
         }))
     }
 
-    /// Synchronously validates and `mmap`-loads a prebuilt `<vault>.p3djoin` (`P3D_JOIN_VERSION == 7`)
+    /// Synchronously validates and `mmap`-loads a prebuilt `<vault>.p3djoin` (`P3D_JOIN_VERSION == 8`)
     /// sidecar without ever rebuilding at runtime (`INV-P3DJOIN-SERVER-FAILFAST-3`).
     /// No-op (`Ok(())`) when `!self.requires_p3d_join_sidecar()`.
     pub fn load_prebuilt_p3d_join_sidecar(&self) -> anyhow::Result<()> {
@@ -184,9 +169,8 @@ impl<S: VaultStorage> VaultService<S> {
                 || "<structures.p3d>".to_owned(),
                 |p| p.with_extension("").display().to_string(),
             );
-        let chain_lengths = Self::small_p3d_chain_lengths(p3d);
         let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
-        let Some(cached) = try_load_p3djoin_sidecar(&sidecar_path, &stamp, &chain_lengths) else {
+        let Some(cached) = try_load_p3djoin_sidecar(&sidecar_path, &stamp) else {
             let reason = if sidecar_path.exists() {
                 format!(
                     "stale, corrupt, or schema/parent-stamp mismatched (expected P3D_JOIN_VERSION={P3D_JOIN_VERSION})"
@@ -208,8 +192,9 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(())
     }
 
-    /// Offline helper that builds a fresh `P3dJoinIndex` (`P3D_JOIN_VERSION == 7`), writes `<vault>.p3djoin`
-    /// atomically via `.tmp.<pid>.<nonce>` + `rename`, verifies `mmap` reload, and returns telemetry stats.
+    /// Offline helper that builds a fresh `P3dJoinIndex` (`P3D_JOIN_VERSION == 8`), writes `<vault>.p3djoin`
+    /// atomically via `.tmp.<pid>.<nonce>` + `File::sync_all()` + `rename` + `sync_parent_dir`,
+    /// verifies `mmap` reload, and returns telemetry stats.
     /// Returns `Ok(None)` when `!self.requires_p3d_join_sidecar()` (`ColabFoldEnvDb` or co-indexed `.p3d.p1d`).
     pub fn rebuild_and_save_p3d_join_sidecar(
         &self,
@@ -224,17 +209,15 @@ impl<S: VaultStorage> VaultService<S> {
             anyhow::anyhow!("Cannot write .p3djoin sidecar without a local .pvault path")
         })?;
         let sidecar_path = p3djoin_companion_path(vault_path);
-        let chain_lengths = Self::small_p3d_chain_lengths(p3d);
         let stamp = P3dJoinParentStamp::from_readers(&self.reader, p3d);
-        let built = self.build_p3d_join_index(p3d, chain_lengths.clone());
+        let built = self.build_p3d_join_index(p3d);
         let bytes_written = save_p3djoin_sidecar(&sidecar_path, &stamp, &built)?;
-        let loaded =
-            try_load_p3djoin_sidecar(&sidecar_path, &stamp, &chain_lengths).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Newly written .p3djoin sidecar '{}' failed immediate validation",
-                    sidecar_path.display()
-                )
-            })?;
+        let loaded = try_load_p3djoin_sidecar(&sidecar_path, &stamp).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Newly written .p3djoin sidecar '{}' failed immediate validation",
+                sidecar_path.display()
+            )
+        })?;
         let stats = P3dJoinSidecarRefreshStats {
             sidecar_path: sidecar_path.display().to_string(),
             pvault_num_seqs: stamp.pvault_num_seqs,
@@ -276,76 +259,78 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    /// Fast boolean check testing whether `seq_id` has a `.p3d`-linked 3D conformation.
-    /// Uses `O(1)` identity check when co-indexed (`SeqId == P3dChainId`), `O(1)` bitmap lookup when
-    /// `p3d_join_cache` is already initialized, or `O(log N)` binary search otherwise.
+    /// Fast boolean check testing whether `seq_id` has a homology-certified `.p3d`-linked 3D conformation
+    /// (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
+    ///
+    /// Guarantees `lookup(sid).has_3d == (sid ∈ eval(WHERE has_3d = true))` across all vault sizes
+    /// with zero unverified accession/length fallbacks.
     #[must_use]
     pub fn has_3d_for_seq(&self, seq_id: SeqId) -> bool {
-        let Some(entry) = self.reader.seq_entry(seq_id) else {
+        if self.reader.seq_entry(seq_id).is_none() {
             return false;
-        };
+        }
+        if self
+            .universe_mask()
+            .is_some_and(|umask| !umask.contains(seq_id.get()))
+        {
+            return false;
+        }
         let Some(ref p3d) = self.structure_vault else {
             return false;
         };
         if self.is_coindexed_p3d() {
             return u64::from(seq_id.get()) < p3d.index_view().header().num_chains;
         }
-        if let Some(join_idx) = self.p3d_join_cache.get()
-            && join_idx.acc_matches.contains(seq_id.get())
-        {
-            return true;
+        if self.requires_p3d_join_sidecar() {
+            let Some(join_idx) = self.p3d_join_bitmaps() else {
+                return false;
+            };
+            return self
+                .p3d_acc_matches_for_universe(join_idx)
+                .contains(seq_id.get());
         }
-        if let Ok(acc) = self.reader.metadata().get_accession(seq_id)
-            && !p3d
-                .resolve_matching_chain_ids_for_accession(&acc, entry.seq_len)
-                .is_empty()
-        {
-            return true;
-        }
-        if p3d.index_view().chains().len() <= 256
-            && let Ok(residues) = self.reader.decode_sequence(seq_id)
-            && p3d.contains_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(&residues)))
-        {
-            return true;
-        }
-        false
+        let mut run_entries = Vec::new();
+        let mut scratch_seq = Vec::new();
+        let mut scratch_chain = Vec::new();
+        self.certify_exempt_p3d_entries_for_seq(
+            p3d,
+            seq_id,
+            &mut run_entries,
+            &mut scratch_seq,
+            &mut scratch_chain,
+        );
+        !run_entries.is_empty()
     }
 
     /// Returns the first `SeqId` inside `cluster_id` (preferring the centroid `first_seq_id`) that has
-    /// a linked `.p3d` 3D conformation.
+    /// a certified linked `.p3d` 3D conformation (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
     #[must_use]
     pub fn first_3d_seq_in_cluster(&self, cluster_id: ClusterId) -> Option<SeqId> {
         let meta = self.reader.cluster_meta(cluster_id)?;
-        if let Some(join_idx) = self.p3d_join_cache.get() {
-            if !join_idx.clusters_with_3d.contains(cluster_id.get())
-                && self
-                    .structure_vault
-                    .as_ref()
-                    .is_some_and(|p3d| p3d.index_view().chains().len() > SMALL_P3D_VAULT_CHAIN_CAP)
-            {
-                return None;
-            }
-            let centroid_sid = SeqId::new(meta.first_seq_id)?;
-            if join_idx.acc_matches.contains(centroid_sid.get()) {
-                return Some(centroid_sid);
-            }
-            let range = meta.seq_id_range();
-            if join_idx.acc_matches.range_cardinality(range.clone()) > 0 {
-                for raw_id in range {
-                    if join_idx.acc_matches.contains(raw_id)
-                        && let Some(sid) = SeqId::new(raw_id)
-                    {
-                        return Some(sid);
-                    }
+        let p3d = self.structure_vault.as_ref()?;
+        if self.is_coindexed_p3d() {
+            let num_chains = p3d.index_view().header().num_chains;
+            for raw_id in meta.seq_id_range() {
+                if u64::from(raw_id) < num_chains
+                    && self.universe_mask().is_none_or(|u| u.contains(raw_id))
+                {
+                    return SeqId::new(raw_id);
                 }
             }
-            if self
-                .structure_vault
-                .as_ref()
-                .is_some_and(|p3d| p3d.index_view().chains().len() > SMALL_P3D_VAULT_CHAIN_CAP)
-            {
+            return None;
+        }
+        if self.requires_p3d_join_sidecar() {
+            let join_idx = self.p3d_join_bitmaps()?;
+            if !join_idx.clusters_with_3d.contains(cluster_id.get()) {
                 return None;
             }
+            let acc_bm = self.p3d_acc_matches_for_universe(join_idx);
+            let centroid_sid = SeqId::new(meta.first_seq_id)?;
+            if acc_bm.contains(centroid_sid.get()) {
+                return Some(centroid_sid);
+            }
+            let first_raw = acc_bm.range(meta.seq_id_range()).next()?;
+            return SeqId::new(first_raw);
         }
         let centroid_sid = SeqId::new(meta.first_seq_id)?;
         if self.has_3d_for_seq(centroid_sid) {
@@ -361,18 +346,27 @@ impl<S: VaultStorage> VaultService<S> {
         None
     }
 
-    /// Fast boolean check testing whether `cluster_id` contains $\ge 1$ member with a linked 3D conformation.
+    /// Fast boolean check testing whether `cluster_id` contains $\ge 1$ member with a certified 3D conformation.
     #[inline]
     #[must_use]
     pub fn cluster_has_3d(&self, cluster_id: ClusterId) -> bool {
-        if let Some(join_idx) = self.p3d_join_bitmaps() {
-            let in_any_tier = join_idx.clusters_with_3d.contains(cluster_id.get());
-            if self.universe_mask.is_none() {
-                return in_any_tier;
-            }
-            if !in_any_tier && join_idx.chain_lengths.is_empty() {
+        if self.requires_p3d_join_sidecar() {
+            let Some(join_idx) = self.p3d_join_bitmaps() else {
+                return false;
+            };
+            if !join_idx.clusters_with_3d.contains(cluster_id.get()) {
                 return false;
             }
+            if self.universe_mask.is_none() {
+                return true;
+            }
+            let Some(meta) = self.reader.cluster_meta(cluster_id) else {
+                return false;
+            };
+            return self
+                .p3d_acc_matches_for_universe(join_idx)
+                .range_cardinality(meta.seq_id_range())
+                > 0;
         }
         self.first_3d_seq_in_cluster(cluster_id).is_some()
     }
@@ -674,11 +668,10 @@ impl<S: VaultStorage> VaultService<S> {
             .ok()
             .map(|atoms0| {
                 let active_slice = &active_residues[..atoms0.len().min(active_residues.len())];
-                let col_entropies: Option<Vec<f32>> = centroid_prof.as_ref().map(|cp| {
-                    let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
-                        active_slice,
-                        &cp.residues,
-                    );
+                let proj_opt = centroid_prof.as_ref().map(|cp| {
+                    FrameProjection::<ModelAtom, CentroidCol>::build(active_slice, &cp.residues)
+                });
+                let col_entropies: Option<Vec<f32>> = proj_opt.as_ref().map(|proj| {
                     (0..atoms0.len())
                         .map(|a_idx| {
                             ModelAtomIdx0::try_from_usize(a_idx)
@@ -691,7 +684,7 @@ impl<S: VaultStorage> VaultService<S> {
                 let is_exp = resolved_3d
                     .structure_source
                     .is_some_and(pvault_core::types::StructureSource::is_experimental);
-                let (_, s) = pvault_3d::compute_spatial_conservation_hse_sap_with_input(
+                let (_, mut s) = pvault_3d::compute_spatial_conservation_hse_sap_with_input(
                     &pvault_3d::HseSapInput {
                         residues: Some(active_slice),
                         col_entropies: col_entropies.as_deref(),
@@ -703,6 +696,9 @@ impl<S: VaultStorage> VaultService<S> {
                         ..pvault_3d::HseSapInput::new(&atoms0)
                     },
                 );
+                if let Some(ref proj) = proj_opt {
+                    project_spatial_summary_to_centroid_cols(&mut s, proj);
+                }
                 s
             });
         (
@@ -715,6 +711,79 @@ impl<S: VaultStorage> VaultService<S> {
             projected_contacts,
         )
     }
+}
+
+fn project_spatial_summary_to_centroid_cols(
+    summary: &mut pvault_3d::SpatialConservationSummaryDto,
+    proj: &FrameProjection<ModelAtom, CentroidCol>,
+) {
+    let map_1based = |pos1: u16| -> Option<CentroidCol0> {
+        let a0 = ModelAtomIdx0::new(pos1.checked_sub(1)?)?;
+        proj.project_0based(a0)
+    };
+    summary.top_surface_hotspots = summary
+        .top_surface_hotspots
+        .iter()
+        .filter_map(|&h| {
+            let c0 = ModelAtomIdx0::new(h.residue_idx).and_then(|a0| proj.project_0based(a0))?;
+            Some(pvault_3d::HotspotResidueDto {
+                residue_idx: c0.get(),
+                residue_num: c0.to_1based().get(),
+                ..h
+            })
+        })
+        .collect();
+    summary.surface_aggregation_patches = summary
+        .surface_aggregation_patches
+        .iter()
+        .filter_map(|&p| {
+            let c0 = map_1based(p.residue_1based)?;
+            Some(pvault_3d::SurfaceAggregationPatchDto {
+                residue_1based: c0.to_1based().get(),
+                ..p
+            })
+        })
+        .collect();
+    summary.disulfide_pairs = summary
+        .disulfide_pairs
+        .iter()
+        .filter_map(|&d| {
+            let ci = map_1based(d.res_i_1based)?;
+            let cj = map_1based(d.res_j_1based)?;
+            Some(pvault_3d::DisulfideCysPairDto {
+                res_i_1based: ci.to_1based().get(),
+                res_j_1based: cj.to_1based().get(),
+                ..d
+            })
+        })
+        .collect();
+    summary.exposed_free_cysteines = summary
+        .exposed_free_cysteines
+        .iter()
+        .filter_map(|&c| {
+            let c0 = map_1based(c.residue_1based)?;
+            Some(pvault_3d::ExposedFreeCysDto {
+                residue_1based: c0.to_1based().get(),
+                ..c
+            })
+        })
+        .collect();
+    summary.metal_coordinated_residues = summary
+        .metal_coordinated_residues
+        .iter()
+        .filter_map(|&r1| map_1based(r1).map(|c0| c0.to_1based().get()))
+        .collect();
+    summary.electrostatic_patches = summary
+        .electrostatic_patches
+        .iter()
+        .filter_map(|&e| {
+            let c0 = map_1based(e.residue_1based)?;
+            Some(pvault_3d::ElectrostaticPatchDto {
+                residue_1based: c0.to_1based().get(),
+                ..e
+            })
+        })
+        .collect();
 }
 
 struct ClusterTaxonSummary {

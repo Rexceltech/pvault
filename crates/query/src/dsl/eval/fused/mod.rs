@@ -217,8 +217,8 @@ impl<S: VaultStorage> VaultService<S> {
         let p3d_num_chains = self
             .structure_vault()
             .map_or(0, |p3d| p3d.index_view().header().num_chains);
-        let has_large_p3d = !plan.p3d_preds.is_empty() && p3d_num_chains > 256;
-        if !has_large_p3d {
+        let has_p3d = !plan.p3d_preds.is_empty() && p3d_num_chains > 0;
+        if !has_p3d {
             return (P3dPassSchedule::StandardPass3B, false);
         }
         if self.is_coindexed_p3d() || !plan.has_pre_p3d_1d_work() {
@@ -236,8 +236,8 @@ impl<S: VaultStorage> VaultService<S> {
         let p3d_num_chains = self
             .structure_vault()
             .map_or(0, |p3d| p3d.index_view().header().num_chains);
-        let has_large_p3d = !plan.p3d_preds.is_empty() && p3d_num_chains > 256;
-        if !has_large_p3d {
+        let has_p3d = !plan.p3d_preds.is_empty() && p3d_num_chains > 0;
+        if !has_p3d {
             return (P3dPassSchedule::StandardPass3B, false);
         }
         if self.is_coindexed_p3d() || !plan.has_pre_p3d_1d_work() {

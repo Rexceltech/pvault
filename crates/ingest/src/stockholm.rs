@@ -17,22 +17,86 @@ use std::path::Path;
 const PARALLEL_BLOCK_BATCH: usize = 256;
 const PARALLEL_SEQ_BATCH: usize = 16_384;
 
-/// Named Stockholm `#=GS` sequence annotation (description & optional NCBI `TaxId`).
+/// Named Stockholm `#=GS` sequence annotation (description, optional NCBI `TaxId`, & optional primary `UniProt` `AC`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StockholmGsAnnotation {
     description: String,
     tax_id: Option<TaxId>,
+    uniprot_ac: Option<String>,
 }
 
 impl StockholmGsAnnotation {
     #[inline]
-    fn into_description_and_tax(self, name: &str) -> (String, Option<TaxId>) {
+    fn into_resolved_header(self, raw_name: &str) -> (String, String, Option<TaxId>) {
+        let enriched_acc = format_stockholm_member_accession(raw_name, self.uniprot_ac.as_deref());
         let tax = self
             .tax_id
             .filter(|t| t.get() > 0)
             .or_else(|| extract_tax_id(&self.description))
-            .or_else(|| extract_uniprot_mnemonic_tax_id(name));
-        (self.description, tax)
+            .or_else(|| extract_uniprot_mnemonic_tax_id(raw_name))
+            .or_else(|| extract_uniprot_mnemonic_tax_id(&enriched_acc));
+        (enriched_acc, self.description, tax)
+    }
+}
+
+#[inline]
+fn parse_gs_uniprot_ac(rest: &str) -> Option<&str> {
+    let first_tok = rest.split([';', ' ', '\t']).find(|s| !s.is_empty())?;
+    let stem = first_tok.split('.').next().unwrap_or(first_tok).trim();
+    pvault_storage::pdom::is_canonical_uniprot_accession(stem).then_some(stem)
+}
+
+#[inline]
+fn format_stockholm_member_accession(raw_name: &str, gs_ac: Option<&str>) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("sp|")
+        || trimmed.starts_with("tr|")
+        || trimmed.starts_with("UniRef")
+        || trimmed.contains('|')
+    {
+        return raw_name.to_owned();
+    }
+    let (base_bytes, _) =
+        pvault_storage::metadata::accession::strip_canonical_accession_range_bytes(
+            trimmed.as_bytes(),
+        );
+    let base = &trimmed[..base_bytes.len()];
+    let range_suffix = &trimmed[base_bytes.len()..];
+
+    if let Some(rt) = pvault_storage::metadata::global_uniprot_reference() {
+        if let std::borrow::Cow::Owned(sprot) = rt.normalize_sprot_accession(trimmed) {
+            return sprot;
+        }
+        if let Some(ac) = gs_ac
+            && let Some(rec) = rt.lookup_by_token(ac)
+        {
+            let primary = rec.primary_acc.as_str();
+            let entry = rec.entry_name.as_str();
+            if !primary.is_empty() && !entry.is_empty() {
+                return format!("sp|{primary}|{entry}{range_suffix}");
+            }
+        }
+    }
+
+    if let Some(ac) = gs_ac {
+        let base_no_ver = base.split('.').next().unwrap_or(base);
+        if !base_no_ver.is_empty() && !base_no_ver.eq_ignore_ascii_case(ac) {
+            return format!("tr|{ac}|{base_no_ver}{range_suffix}");
+        }
+    }
+    raw_name.to_owned()
+}
+
+#[inline]
+fn canonical_domain_instance_key(acc: &str) -> String {
+    let (_, range) =
+        pvault_storage::metadata::accession::strip_canonical_accession_range_bytes(acc.as_bytes());
+    let ref_table = pvault_storage::metadata::global_uniprot_reference();
+    let stem = pvault_storage::pdom::resolve_canonical_protein_stem(acc, ref_table.as_deref());
+    match range {
+        Some(r) => format!("{stem}/{}-{}", r.start, r.end()),
+        None => stem.to_owned(),
     }
 }
 
@@ -74,14 +138,15 @@ fn parse_gs_annotation_line(
     gs: &str,
     gs_descriptions: &mut HashMap<String, StockholmGsAnnotation>,
 ) {
-    let mut parts = gs.split_whitespace();
+    let gs_trimmed = gs.trim_start();
+    let mut parts = gs_trimmed.split_whitespace();
     if let (Some(seq_name), Some(feat)) = (parts.next(), parts.next()) {
-        let rest = gs
-            .find(feat)
-            .map_or("", |idx| gs[idx + feat.len()..].trim());
+        let after_name = gs_trimmed[seq_name.len()..].trim_start();
+        let rest = after_name.get(feat.len()..).unwrap_or("").trim();
         let is_de_os = feat == "DE" || feat == "OS";
+        let parsed_ac = (feat == "AC").then(|| parse_gs_uniprot_ac(rest)).flatten();
         let tax = extract_tax_id(rest);
-        if !is_de_os && tax.is_none() {
+        if !is_de_os && tax.is_none() && parsed_ac.is_none() {
             return;
         }
         let entry = gs_descriptions.entry(seq_name.to_string()).or_default();
@@ -93,6 +158,9 @@ fn parse_gs_annotation_line(
         }
         if let Some(t) = tax {
             entry.tax_id = Some(t);
+        }
+        if let Some(ac) = parsed_ac {
+            entry.uniprot_ac = Some(ac.to_owned());
         }
     }
 }
@@ -520,14 +588,14 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
 
     let mut members = Vec::with_capacity(num_seqs);
 
-    let centroid_name = std::mem::take(&mut seq_order[medoid_idx]);
-    let (c_desc, c_tax) = gs_descriptions
-        .remove(&centroid_name)
+    let centroid_raw_name = std::mem::take(&mut seq_order[medoid_idx]);
+    let (centroid_acc, c_desc, c_tax) = gs_descriptions
+        .remove(&centroid_raw_name)
         .unwrap_or_default()
-        .into_description_and_tax(&centroid_name);
-    let c_termini = resolve_stockholm_termini(&centroid_name, &c_desc);
+        .into_resolved_header(&centroid_raw_name);
+    let c_termini = resolve_stockholm_termini(&centroid_acc, &c_desc);
     members.push(
-        IngestMember::centroid(centroid_name, c_desc, c_tax, u16::try_from(centroid_len)?)
+        IngestMember::centroid(centroid_acc, c_desc, c_tax, u16::try_from(centroid_len)?)
             .with_termini(c_termini),
     );
 
@@ -540,16 +608,16 @@ fn build_cluster_from_stockholm_block(block: RawStockholmBlock) -> anyhow::Resul
 
         let encoded =
             encode_stockholm_member_delta(c_cols, &centroid, m_cols, m_res, &mut col_counts)?;
-        let name = std::mem::take(&mut seq_order[orig_idx]);
-        let (desc, tax) = gs_descriptions
-            .remove(&name)
+        let raw_name = std::mem::take(&mut seq_order[orig_idx]);
+        let (acc, desc, tax) = gs_descriptions
+            .remove(&raw_name)
             .unwrap_or_default()
-            .into_description_and_tax(&name);
-        let m_termini = resolve_stockholm_termini(&name, &desc);
+            .into_resolved_header(&raw_name);
+        let m_termini = resolve_stockholm_termini(&acc, &desc);
 
         members.push(
             IngestMember::aligned_member(
-                name,
+                acc,
                 desc,
                 tax,
                 encoded.seq_len,
@@ -693,14 +761,29 @@ fn block_estimated_bytes(b: &RawStockholmBlock) -> u64 {
 }
 
 fn map_centroid_columns_to_block(
-    centroid_name: &str,
+    centroid_raw_name: &str,
+    centroid_canon_key: &str,
     centroid_len: usize,
     block: &RawStockholmBlock,
 ) -> Vec<u16> {
     if centroid_len == 0 {
         return Vec::new();
     }
-    if let Some(idx) = block.seq_order.iter().position(|n| n == centroid_name) {
+    if let Some(idx) = block.seq_order.iter().position(|n| n == centroid_raw_name) {
+        let s = block.row_offsets[idx] as usize;
+        let e = block.row_offsets[idx + 1] as usize;
+        if e - s == centroid_len {
+            return block.col_arena[s..e].to_vec();
+        }
+    }
+    if let Some(idx) = block.seq_order.iter().position(|n| {
+        let gs_ac = block
+            .gs_descriptions
+            .get(n)
+            .and_then(|g| g.uniprot_ac.as_deref());
+        let enriched = format_stockholm_member_accession(n, gs_ac);
+        canonical_domain_instance_key(&enriched) == centroid_canon_key
+    }) {
         let s = block.row_offsets[idx] as usize;
         let e = block.row_offsets[idx + 1] as usize;
         if e - s == centroid_len {
@@ -732,7 +815,8 @@ fn map_centroid_columns_to_block(
 struct MultiTierClusterState {
     family_ac: String,
     family_id: String,
-    centroid_name: String,
+    centroid_raw_name: String,
+    centroid_canon_key: String,
     centroid: Vec<Residue>,
     col_counts: Vec<[u32; Residue::COUNT]>,
     members: Vec<IngestMember>,
@@ -741,6 +825,71 @@ struct MultiTierClusterState {
 }
 
 impl MultiTierClusterState {
+    #[inline]
+    fn register_member_keys(
+        acc_to_idx: &mut HashMap<String, usize>,
+        raw_name: &str,
+        enriched_acc: &str,
+        canon_key: String,
+        idx: usize,
+    ) {
+        acc_to_idx.entry(raw_name.to_owned()).or_insert(idx);
+        if enriched_acc != raw_name {
+            acc_to_idx.entry(enriched_acc.to_owned()).or_insert(idx);
+        }
+        acc_to_idx.entry(canon_key).or_insert(idx);
+    }
+
+    fn push_or_merge_aligned_member(
+        &mut self,
+        tier_bit: u8,
+        c_cols: &[u16],
+        raw_name: &str,
+        gs: StockholmGsAnnotation,
+        m_cols_res: (&[u16], &[Residue]),
+    ) -> anyhow::Result<()> {
+        if let Some(&existing_idx) = self.acc_to_idx.get(raw_name) {
+            self.member_tiers[existing_idx] |= tier_bit;
+            return Ok(());
+        }
+        let (m_cols, m_res) = m_cols_res;
+        let (acc, desc, tax) = gs.into_resolved_header(raw_name);
+        let canon_key = canonical_domain_instance_key(&acc);
+        if let Some(&existing_idx) = self
+            .acc_to_idx
+            .get(&acc)
+            .or_else(|| self.acc_to_idx.get(&canon_key))
+            .filter(|&&idx| usize::from(self.members[idx].seq_len) == m_res.len())
+        {
+            self.member_tiers[existing_idx] |= tier_bit;
+            return Ok(());
+        }
+        let encoded = encode_stockholm_member_delta(
+            c_cols,
+            &self.centroid,
+            m_cols,
+            m_res,
+            &mut self.col_counts,
+        )?;
+        let m_termini = resolve_stockholm_termini(&acc, &desc);
+        let idx = self.members.len();
+        Self::register_member_keys(&mut self.acc_to_idx, raw_name, &acc, canon_key, idx);
+        self.members.push(
+            IngestMember::aligned_member(
+                acc,
+                desc,
+                tax,
+                encoded.seq_len,
+                encoded.pct_id,
+                encoded.cov,
+                encoded.delta,
+            )
+            .with_termini(m_termini),
+        );
+        self.member_tiers.push(tier_bit);
+        Ok(())
+    }
+
     fn from_primary_block(
         primary_bit: u8,
         primary_block: RawStockholmBlock,
@@ -777,71 +926,54 @@ impl MultiTierClusterState {
 
         let mut members = Vec::with_capacity(num_primary);
         let mut member_tiers = Vec::with_capacity(num_primary);
-        let mut acc_to_idx: HashMap<String, usize> = HashMap::with_capacity(num_primary * 2);
+        let mut acc_to_idx: HashMap<String, usize> = HashMap::with_capacity(num_primary * 3);
 
-        let centroid_name = std::mem::take(&mut seq_order[medoid_idx]);
-        let (c_desc, c_tax) = gs_descriptions
-            .remove(&centroid_name)
+        let centroid_raw_name = std::mem::take(&mut seq_order[medoid_idx]);
+        let (centroid_acc, c_desc, c_tax) = gs_descriptions
+            .remove(&centroid_raw_name)
             .unwrap_or_default()
-            .into_description_and_tax(&centroid_name);
-        let c_termini = resolve_stockholm_termini(&centroid_name, &c_desc);
-        acc_to_idx.insert(centroid_name.clone(), 0);
+            .into_resolved_header(&centroid_raw_name);
+        let centroid_canon_key = canonical_domain_instance_key(&centroid_acc);
+        let c_termini = resolve_stockholm_termini(&centroid_acc, &c_desc);
+        Self::register_member_keys(
+            &mut acc_to_idx,
+            &centroid_raw_name,
+            &centroid_acc,
+            centroid_canon_key.clone(),
+            0,
+        );
         members.push(
-            IngestMember::centroid(
-                centroid_name.clone(),
-                c_desc,
-                c_tax,
-                u16::try_from(centroid_len)?,
-            )
-            .with_termini(c_termini),
+            IngestMember::centroid(centroid_acc, c_desc, c_tax, u16::try_from(centroid_len)?)
+                .with_termini(c_termini),
         );
         member_tiers.push(primary_bit);
 
-        for pos in 1..num_primary {
-            let orig_idx = if pos == medoid_idx { 0 } else { pos };
-            let name = std::mem::take(&mut seq_order[orig_idx]);
-            if let Some(&existing_idx) = acc_to_idx.get(&name) {
-                member_tiers[existing_idx] |= primary_bit;
-                continue;
-            }
-            let m_start = row_offsets[orig_idx] as usize;
-            let m_end = row_offsets[orig_idx + 1] as usize;
-            let m_cols = &col_arena[m_start..m_end];
-            let m_res = &res_arena[m_start..m_end];
-            let encoded =
-                encode_stockholm_member_delta(&c_cols, &centroid, m_cols, m_res, &mut col_counts)?;
-            let (desc, tax) = gs_descriptions
-                .remove(&name)
-                .unwrap_or_default()
-                .into_description_and_tax(&name);
-            let m_termini = resolve_stockholm_termini(&name, &desc);
-            let idx = members.len();
-            acc_to_idx.insert(name.clone(), idx);
-            members.push(
-                IngestMember::aligned_member(
-                    name,
-                    desc,
-                    tax,
-                    encoded.seq_len,
-                    encoded.pct_id,
-                    encoded.cov,
-                    encoded.delta,
-                )
-                .with_termini(m_termini),
-            );
-            member_tiers.push(primary_bit);
-        }
-
-        Ok(Self {
+        let mut state = Self {
             family_ac,
             family_id,
-            centroid_name,
+            centroid_raw_name,
+            centroid_canon_key,
             centroid,
             col_counts,
             members,
             member_tiers,
             acc_to_idx,
-        })
+        };
+        for pos in 1..num_primary {
+            let orig_idx = if pos == medoid_idx { 0 } else { pos };
+            let raw_name = std::mem::take(&mut seq_order[orig_idx]);
+            let m_start = row_offsets[orig_idx] as usize;
+            let m_end = row_offsets[orig_idx + 1] as usize;
+            let gs = gs_descriptions.remove(&raw_name).unwrap_or_default();
+            state.push_or_merge_aligned_member(
+                primary_bit,
+                &c_cols,
+                &raw_name,
+                gs,
+                (&col_arena[m_start..m_end], &res_arena[m_start..m_end]),
+            )?;
+        }
+        Ok(state)
     }
 
     fn merge_secondary_block(
@@ -861,46 +993,30 @@ impl MultiTierClusterState {
             }
             return Ok(());
         }
-        let mapped_c_cols =
-            map_centroid_columns_to_block(&self.centroid_name, self.centroid.len(), &sec_block);
+        let mapped_c_cols = map_centroid_columns_to_block(
+            &self.centroid_raw_name,
+            &self.centroid_canon_key,
+            self.centroid.len(),
+            &sec_block,
+        );
         for orig_idx in 0..sec_block.seq_order.len() {
-            let name = std::mem::take(&mut sec_block.seq_order[orig_idx]);
-            if let Some(&existing_idx) = self.acc_to_idx.get(&name) {
-                self.member_tiers[existing_idx] |= tier_bit;
-                continue;
-            }
+            let raw_name = std::mem::take(&mut sec_block.seq_order[orig_idx]);
             let m_start = sec_block.row_offsets[orig_idx] as usize;
             let m_end = sec_block.row_offsets[orig_idx + 1] as usize;
-            let m_cols = &sec_block.col_arena[m_start..m_end];
-            let m_res = &sec_block.res_arena[m_start..m_end];
-            let encoded = encode_stockholm_member_delta(
-                &mapped_c_cols,
-                &self.centroid,
-                m_cols,
-                m_res,
-                &mut self.col_counts,
-            )?;
-            let (desc, tax) = sec_block
+            let gs = sec_block
                 .gs_descriptions
-                .remove(&name)
-                .unwrap_or_default()
-                .into_description_and_tax(&name);
-            let m_termini = resolve_stockholm_termini(&name, &desc);
-            let idx = self.members.len();
-            self.acc_to_idx.insert(name.clone(), idx);
-            self.members.push(
-                IngestMember::aligned_member(
-                    name,
-                    desc,
-                    tax,
-                    encoded.seq_len,
-                    encoded.pct_id,
-                    encoded.cov,
-                    encoded.delta,
-                )
-                .with_termini(m_termini),
-            );
-            self.member_tiers.push(tier_bit);
+                .remove(&raw_name)
+                .unwrap_or_default();
+            self.push_or_merge_aligned_member(
+                tier_bit,
+                &mapped_c_cols,
+                &raw_name,
+                gs,
+                (
+                    &sec_block.col_arena[m_start..m_end],
+                    &sec_block.res_arena[m_start..m_end],
+                ),
+            )?;
         }
         Ok(())
     }
@@ -1055,9 +1171,11 @@ fn serialize_raw_block(block: &RawStockholmBlock, out: &mut Vec<u8>) -> anyhow::
         if let Some(gs) = block.gs_descriptions.get(seq_name) {
             put_str(out, &gs.description)?;
             put_u32(out, gs.tax_id.map_or(u32::MAX, TaxId::get));
+            put_str(out, gs.uniprot_ac.as_deref().unwrap_or(""))?;
         } else {
             put_u32(out, 0);
             put_u32(out, u32::MAX);
+            put_u32(out, 0);
         }
     }
     put_u32(out, u32::try_from(block.row_offsets.len())?);
@@ -1108,13 +1226,16 @@ fn deserialize_raw_block(bytes: &[u8]) -> anyhow::Result<RawStockholmBlock> {
         let seq_name = take_str(&mut pos)?;
         let description = take_str(&mut pos)?;
         let raw_tax = take_u32(&mut pos)?;
+        let uniprot_ac_raw = take_str(&mut pos)?;
         let tax_id = (raw_tax > 0).then(|| TaxId::new(raw_tax)).flatten();
-        if !description.is_empty() || tax_id.is_some() {
+        let uniprot_ac = (!uniprot_ac_raw.is_empty()).then_some(uniprot_ac_raw);
+        if !description.is_empty() || tax_id.is_some() || uniprot_ac.is_some() {
             gs_descriptions.insert(
                 seq_name.clone(),
                 StockholmGsAnnotation {
                     description,
                     tax_id,
+                    uniprot_ac,
                 },
             );
         }
@@ -1365,6 +1486,59 @@ A0A3P6HNI8.1/186-212 ACDEFGHIKLMNPQRSTVWY
         assert_eq!(by_acc.get("OPRM_HUMAN/70-322"), Some(&TaxId::new(9606)));
         assert_eq!(by_acc.get("Q9BXC0_HUMAN/42-298"), Some(&TaxId::new(9606)));
         assert_eq!(by_acc.get("A0A3P6HNI8.1/186-212"), Some(&None));
+        Ok(())
+    }
+
+    #[test]
+    fn test_stockholm_gs_ac_enriches_trembl_and_unifies_cross_tier_protein_stems()
+    -> anyhow::Result<()> {
+        let seed_sto = "\
+# STOCKHOLM 1.0
+#=GF ID Recep_L_domain
+#=GF AC PF01030.25
+#=GS EGFR_HUMAN/57-76 AC P00533.4
+#=GS A0A023GPK8_9BACT/12-31 AC A0A023GPK8.1
+EGFR_HUMAN/57-76       ACDEFGHIKLMNPQRSTVWY
+A0A023GPK8_9BACT/12-31 ACDEFGHIKLMNPQRSTVWY
+//
+";
+        let rp15_sto = "\
+# STOCKHOLM 1.0
+#=GF ID Recep_L_domain
+#=GF AC PF01030.25
+P00533.4/57-76     ACDEFGHIKLMNPQRSTVWY
+A0A023GPK8.1/12-32 ACDEFGHIKLMNPQRSTVWY
+//
+";
+        let mut clusters = Vec::new();
+        parse_pfam_multi_tier_stockholm(
+            Cursor::new(seed_sto.as_bytes()),
+            Some(Cursor::new(rp15_sto.as_bytes())),
+            None::<Cursor<&[u8]>>,
+            |cluster, tiers| {
+                clusters.push((cluster, tiers));
+                Ok(())
+            },
+        )?;
+        assert_eq!(clusters.len(), 1);
+        let (cluster, tiers) = &clusters[0];
+        // EGFR_HUMAN/57-76 (Seed) + P00533.4/57-76 (Rp15) share identical canonical key `P00533/57-76` -> merged!
+        // A0A023GPK8_9BACT/12-31 (Seed) vs A0A023GPK8.1/12-32 (Rp15) differ in 1-aa end -> 2 rows sharing stem `A0A023GPK8`!
+        assert_eq!(cluster.members.len(), 3);
+        assert_eq!(tiers[0], (PfamTier::Seed as u8) | (PfamTier::Rp15 as u8));
+        assert!(
+            cluster.members[0]
+                .accession
+                .contains("P00533|EGFR_HUMAN/57-76")
+        );
+        assert_eq!(
+            cluster.members[1].accession,
+            "tr|A0A023GPK8|A0A023GPK8_9BACT/12-31"
+        );
+        assert_eq!(
+            pvault_storage::pdom::extract_uniprot_protein_stem(&cluster.members[1].accession),
+            pvault_storage::pdom::extract_uniprot_protein_stem(&cluster.members[2].accession),
+        );
         Ok(())
     }
 }

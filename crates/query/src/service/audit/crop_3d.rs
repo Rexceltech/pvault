@@ -21,10 +21,10 @@ use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_long_range_ca_contact_mask,
 };
 use pvault_core::biophysics::{
-    AaComposition, ConstructCompartmentIntent, IsoelectricRiskTier, SolubleCoreCropDto,
-    TopologySpanDto, TopologySpanKind, evaluate_cleavage_and_mature_profile,
+    AaComposition, ConstructCompartmentIntent, IsoelectricRiskTier, ProtectedCoreAnchor,
+    SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, evaluate_cleavage_and_mature_profile,
 };
-use pvault_core::types::{CentroidCol0, Residue};
+use pvault_core::types::{CentroidCol0, PolypeptideSlice, Residue};
 
 const MIN_TRIM_PER_TERMINUS_AA: u16 = 15;
 const MIN_FOLDED_CORE_AA: usize = 30;
@@ -59,7 +59,25 @@ pub(super) fn resolve_4layer_3d_soluble_core_crop(
     input: &FourLayerCropInput<'_>,
 ) -> (SolubleCoreCropDto, Option<&'static str>) {
     let mut crop = input.base_crop.clone();
-    crop.populate_removed_functional_motifs(input.residues);
+    let full_poly = PolypeptideSlice::full_length(input.residues);
+    if let Some(p3d_ctx) = input.spine.pre_resolved_3d.as_ref() {
+        let fallback_proj;
+        let proj = if let Some(ref p) = input.spine.core.projection {
+            p
+        } else {
+            fallback_proj = AtomConstructProjection::build(p3d_ctx, input.residues);
+            &fallback_proj
+        };
+        subtract_3d_modeled_structured_from_idr_spans(
+            &mut crop,
+            input.residues.len(),
+            p3d_ctx,
+            proj,
+            &input.spine.core.anchors,
+            Some(&input.spine.interchain_3d_mask),
+        );
+    }
+    crop.populate_removed_functional_motifs(full_poly);
     if input.intent == ConstructCompartmentIntent::Membrane
         || crop.contains_transmembrane_helix()
         || input.residues.len() < 45
@@ -158,7 +176,8 @@ fn resolve_bio_target_window(
     crop: &SolubleCoreCropDto,
 ) -> Option<BioTargetWindow> {
     let seq_len_u16 = residues.len() as u16;
-    let cleavage = evaluate_cleavage_and_mature_profile(residues, intent);
+    let cleavage =
+        evaluate_cleavage_and_mature_profile(PolypeptideSlice::full_length(residues), intent);
     let bio_s = if crop.recommended_start_pos <= 1 && cleavage.target_core_start_1based > 1 {
         cleavage.target_core_start_1based
     } else {
@@ -605,5 +624,141 @@ fn apply_validated_3d_trims(
             ));
         }
     }
-    crop.populate_removed_functional_motifs(residues);
+    crop.populate_removed_functional_motifs(PolypeptideSlice::full_length(residues));
+}
+
+/// Subtracts purely 3D-modeled structured positions from 1D `SEG-20` `LowComplexityIdr` spans
+/// (`INV-SCI-IDR-3D-REFUTE-1` & `INV-AUDIT-PARITY-3`).
+///
+/// Marks `is_3d_structured[q] = true` strictly where `proj.construct_to_atom[q].is_some()` AND `q`
+/// belongs to a `>= 4`-residue globular structured run (when per-residue pLDDT / $B'$-factor quality
+/// is annotated), a long-range $C_\alpha$ tertiary contact ($d_{C_\alpha} < 8.0\text{ \AA}$,
+/// $|i - j| \ge 12$), or a 3D-corroborated metal/disulfide/cofactor/interchain atom contact —
+/// **excluding** 1D MSA conserved islands and unmodeled 1D coiled-coils so `pLDDT < 50` disordered
+/// `SLiMs` remain reported as `LowComplexityIdr`. Retains only contiguous unrefuted sub-spans `>= 20 aa`.
+pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
+    crop: &mut SolubleCoreCropDto,
+    seq_len: usize,
+    p3d_ctx: &crate::service::discovery::PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    corroborated_3d_anchors: &[ProtectedCoreAnchor],
+    interchain_3d_mask: Option<&[bool]>,
+) {
+    if seq_len == 0
+        || !crop
+            .topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::LowComplexityIdr)
+    {
+        return;
+    }
+    let atoms0 = &p3d_ctx.atoms0;
+    if atoms0.is_empty() {
+        return;
+    }
+    let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
+    let quality = p3d_ctx.quality_track();
+    let mut is_3d_structured = vec![false; seq_len];
+
+    if !matches!(quality, PerResidue3dQuality::Unannotated) {
+        let exp_z = match quality {
+            PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+                Some(compute_experimental_bfactor_z_scores(qs, atoms0.len()))
+            }
+            PerResidue3dQuality::Unannotated | PerResidue3dQuality::PredictedPlddt(_) => None,
+        };
+        mark_globular_structured_atom_runs(
+            atoms0.len(),
+            quality,
+            exp_z.as_deref(),
+            proj,
+            &mut is_3d_structured,
+        );
+    }
+
+    let lr_atom_mask = compute_long_range_ca_contact_mask(atoms0, gap_runs, quality, 12, 8.0);
+    proj.project_atom_mask_to_construct(&lr_atom_mask, &mut is_3d_structured);
+
+    for anchor in corroborated_3d_anchors {
+        let s0 = usize::from(anchor.core_start_pos().saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(anchor.core_end_pos()).min(seq_len);
+        for (q_idx, slot) in is_3d_structured.iter_mut().enumerate().take(e0).skip(s0) {
+            if proj
+                .construct_to_atom
+                .get(q_idx)
+                .copied()
+                .flatten()
+                .is_some()
+            {
+                *slot = true;
+            }
+        }
+    }
+    for &raw_atom_pos in &p3d_ctx.resolved_3d.cofactor_contact_positions {
+        let a_idx = usize::from(raw_atom_pos);
+        if let Some(Some(q_idx)) = proj.atom_to_construct.get(a_idx) {
+            let lo = q_idx.saturating_sub(2);
+            let hi = (q_idx + 3).min(seq_len);
+            for (k, slot) in is_3d_structured.iter_mut().enumerate().take(hi).skip(lo) {
+                if proj.construct_to_atom.get(k).copied().flatten().is_some() {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    if let Some(ic_mask) = interchain_3d_mask {
+        for (q_idx, &in_ic) in ic_mask.iter().enumerate().take(seq_len) {
+            if in_ic
+                && proj
+                    .construct_to_atom
+                    .get(q_idx)
+                    .copied()
+                    .flatten()
+                    .is_some()
+            {
+                is_3d_structured[q_idx] = true;
+            }
+        }
+    }
+
+    if !is_3d_structured.iter().any(|&b| b) {
+        return;
+    }
+    retain_unrefuted_idr_subspans(&mut crop.topology_spans, &is_3d_structured, seq_len);
+}
+
+fn retain_unrefuted_idr_subspans(
+    spans: &mut Vec<TopologySpanDto>,
+    is_3d_structured: &[bool],
+    seq_len: usize,
+) {
+    let mut updated = Vec::with_capacity(spans.len());
+    for span in spans.iter() {
+        if span.kind != TopologySpanKind::LowComplexityIdr {
+            updated.push(*span);
+            continue;
+        }
+        let s0 = usize::from(span.start_pos.saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(span.end_pos).min(seq_len);
+        let mut run_s0 = s0;
+        while run_s0 < e0 {
+            if is_3d_structured[run_s0] {
+                run_s0 += 1;
+                continue;
+            }
+            let mut run_e0 = run_s0 + 1;
+            while run_e0 < e0 && !is_3d_structured[run_e0] {
+                run_e0 += 1;
+            }
+            if run_e0 - run_s0 >= 20 {
+                updated.push(TopologySpanDto {
+                    start_pos: u16::try_from(run_s0 + 1).unwrap_or(u16::MAX),
+                    end_pos: u16::try_from(run_e0).unwrap_or(u16::MAX),
+                    ..*span
+                });
+            }
+            run_s0 = run_e0;
+        }
+    }
+    *spans = updated;
 }

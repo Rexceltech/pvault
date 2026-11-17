@@ -602,26 +602,34 @@ pub(crate) const MAX_STARTUP_WILLNEED_BYTES: usize = 512 * 1024 * 1024;
 impl LocalMmapStorage {
     /// Opens a Monolithic `.pvault` (or directory containing `core.p1d`) and its companion `.pvpack` using `mmap`.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        Self::open_with_biophys_policy(path, BiophysSchemaPolicy::Strict)
+        Self::open_with_biophys_policy(path, BiophysSchemaPolicy::Strict, true)
+    }
+
+    /// Opens a Monolithic `.pvault` and its companion `.pvpack` using `mmap` without attaching
+    /// any companion `.pdom` sidecar (used by `upgrade_pdom_sidecar_atomic` when upgrading a
+    /// legacy `PVDOM20` sidecar to `PVDOM21`).
+    pub fn open_without_dom_sidecar(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_biophys_policy(path, BiophysSchemaPolicy::Strict, false)
     }
 
     /// Opens an input `.p3d.p1d` (or `.pvault`) for zero-redecode `merge-3d` schema migration,
     /// tolerating a stale `Section 6 (SoaBiophysIndex)` layout while keeping all header, footer,
     /// `.pvpack` envelope, and Sections 1–5 validations strict.
     pub fn open_for_merge(path: &Path) -> anyhow::Result<Self> {
-        Self::open_with_biophys_policy(path, BiophysSchemaPolicy::IgnoreMismatchForMerge)
+        Self::open_with_biophys_policy(path, BiophysSchemaPolicy::IgnoreMismatchForMerge, true)
     }
 
     fn open_with_biophys_policy(
         path: &Path,
         biophys_policy: BiophysSchemaPolicy,
+        attach_dom_sidecar: bool,
     ) -> anyhow::Result<Self> {
         let resolved = if path.is_dir() && path.join("core.p1d").is_file() {
             path.join("core.p1d")
         } else {
             path.to_path_buf()
         };
-        Self::open_monolithic(&resolved, biophys_policy)
+        Self::open_monolithic(&resolved, biophys_policy, attach_dom_sidecar)
     }
 
     /// Applies sub-section-aware `MADV_HUGEPAGE`, page-safe interior `MADV_RANDOM`, and budget-bounded
@@ -830,6 +838,7 @@ impl LocalMmapStorage {
     fn open_monolithic(
         file_path: &Path,
         biophys_policy: BiophysSchemaPolicy,
+        attach_dom_sidecar: bool,
     ) -> anyhow::Result<Self> {
         let file = File::open(file_path)?;
         #[expect(
@@ -905,7 +914,7 @@ impl LocalMmapStorage {
         MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
 
         let dom_path = dom_sidecar_companion_path(file_path);
-        let dom_sidecar_mmap = if dom_path.is_file() {
+        let dom_sidecar_mmap = if attach_dom_sidecar && dom_path.is_file() {
             let dom_file = File::open(&dom_path)?;
             #[expect(
                 unsafe_code,

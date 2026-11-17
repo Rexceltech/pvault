@@ -160,6 +160,104 @@ const DUMMY_CONSTRAINT: DistanceConstraintSpec = DistanceConstraintSpec {
     max_dist_sq: 0.0,
 };
 
+#[derive(Default)]
+struct MultiClauseRoleTracker<'a> {
+    clauses_touching_aa: [u8; 20],
+    saw_unnumbered: [bool; 20],
+    saw_role_numbered: [bool; 20],
+    saw_unnumbered_homotypic: [bool; 20],
+    seen_edges: [((u8, u8), &'a str); MAX_CONSTELLATION_CONSTRAINTS],
+}
+
+impl<'a> MultiClauseRoleTracker<'a> {
+    fn record_clause_tokens(
+        &mut self,
+        raw_a: ConstellationNodeSpec,
+        raw_b: ConstellationNodeSpec,
+        pair_part: &str,
+        clause: &str,
+    ) -> anyhow::Result<ConstellationNodeSpec> {
+        let aa_a = raw_a.residue as usize;
+        let aa_b = raw_b.residue as usize;
+        if aa_a < 20 {
+            self.clauses_touching_aa[aa_a] = self.clauses_touching_aa[aa_a].saturating_add(1);
+        }
+        if aa_b < 20 && aa_b != aa_a {
+            self.clauses_touching_aa[aa_b] = self.clauses_touching_aa[aa_b].saturating_add(1);
+        }
+        for ep in [raw_a, raw_b] {
+            let idx = ep.residue as usize;
+            if idx < 20 {
+                if ep.pos_1based.is_none() && ep.role_index == 0 {
+                    self.saw_unnumbered[idx] = true;
+                }
+                if ep.role_index > 0 {
+                    self.saw_role_numbered[idx] = true;
+                }
+            }
+        }
+
+        let mut resolved_b = raw_b;
+        if raw_a == raw_b {
+            if raw_a.pos_1based.is_some() {
+                anyhow::bail!(
+                    "Self-distance constraint '{pair_part}' in '{clause}' references the same anchored position twice"
+                );
+            }
+            if raw_a.role_index > 0 {
+                let ch = raw_a.residue.to_char();
+                anyhow::bail!(
+                    "Self-distance constraint '{pair_part}' in '{clause}' references the same role-numbered node twice (use distinct role indices, e.g. '{ch}1-{ch}2')"
+                );
+            }
+            if aa_a < 20 {
+                self.saw_unnumbered_homotypic[aa_a] = true;
+            }
+            resolved_b.role_index = 1;
+        }
+        Ok(resolved_b)
+    }
+
+    fn record_edge(&mut self, edge_idx: usize, idx_a: u8, idx_b: u8, pair_part: &'a str) {
+        self.seen_edges[edge_idx] = ((idx_a.min(idx_b), idx_a.max(idx_b)), pair_part);
+    }
+
+    fn validate_global_unambiguity(
+        &self,
+        num_constraints: usize,
+        full_spec: &str,
+    ) -> anyhow::Result<()> {
+        for aa_idx in 0..20 {
+            let ch = Residue::ALL[aa_idx].to_char();
+            if num_constraints >= 2
+                && self.saw_unnumbered_homotypic[aa_idx]
+                && self.clauses_touching_aa[aa_idx] >= 2
+            {
+                anyhow::bail!(
+                    "Ambiguous unnumbered homotypic '{ch}-{ch}' in multi-clause 3D constellation '{full_spec}': disambiguate with explicit role indices (e.g. '{ch}1-{ch}2:5.0..7.5, {ch}1-{ch}3:5.0..8.5' or '{ch}1-{ch}2:..., {ch}3-{ch}4:...')"
+                );
+            }
+            if self.saw_unnumbered[aa_idx] && self.saw_role_numbered[aa_idx] {
+                anyhow::bail!(
+                    "Mixed unnumbered '{ch}' and role-numbered '{ch}1'/'{ch}2' across clauses in 3D constellation '{full_spec}': number every unanchored '{ch}' role explicitly (e.g. '{ch}1', '{ch}2')"
+                );
+            }
+        }
+        for edge_idx in 0..num_constraints {
+            let (undirected, pair_part) = self.seen_edges[edge_idx];
+            if self.seen_edges[..edge_idx]
+                .iter()
+                .any(|&(prev, _)| prev == undirected)
+            {
+                anyhow::bail!(
+                    "Duplicate constraint edge '{pair_part}' in 3D constellation '{full_spec}': each residue pair may only be constrained once"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 impl ConstellationSpec {
     /// Parses a comma-separated 3D constellation specification string, such as:
     /// - Unanchored catalytic triad: `"S-H:2.5..5.5, H-D:2.5..5.0"`
@@ -178,6 +276,7 @@ impl ConstellationSpec {
         let mut num_constraints = 0usize;
         let mut nodes_buf = [DUMMY_NODE; MAX_CONSTELLATION_NODES];
         let mut num_nodes = 0usize;
+        let mut role_tracker = MultiClauseRoleTracker::default();
 
         for part in trimmed.split(',') {
             let item = part.trim();
@@ -203,24 +302,20 @@ impl ConstellationSpec {
             })?;
 
             let node_spec_a = parse_endpoint_token(raw_a.trim())?;
-            let mut node_spec_b = parse_endpoint_token(raw_b.trim())?;
-
-            // If both endpoints on the same edge are identical unanchored/same-role tokens (e.g. `C-C`),
-            // assign distinct role indices so they match two distinct residues in the chain.
-            if node_spec_a == node_spec_b {
-                if node_spec_a.pos_1based.is_some() {
-                    anyhow::bail!(
-                        "Self-distance constraint '{pair_part}' in '{item}' references the same anchored position twice"
-                    );
-                }
-                node_spec_b.role_index = node_spec_a.role_index.saturating_add(1);
-            }
+            let raw_spec_b = parse_endpoint_token(raw_b.trim())?;
+            let node_spec_b = role_tracker.record_clause_tokens(
+                node_spec_a,
+                raw_spec_b,
+                pair_part.trim(),
+                item,
+            )?;
 
             let (dist_part, atom_anchor) = parse_distance_and_anchor(dist_and_anchor_part.trim())?;
             let (min_dist, max_dist) = parse_distance_bounds(dist_part, item)?;
 
             let idx_a = intern_node(&mut nodes_buf, &mut num_nodes, node_spec_a);
             let idx_b = intern_node(&mut nodes_buf, &mut num_nodes, node_spec_b);
+            role_tracker.record_edge(num_constraints, idx_a, idx_b, pair_part.trim());
 
             constraints_buf[num_constraints] = DistanceConstraintSpec {
                 res_a: node_spec_a.residue,
@@ -237,6 +332,7 @@ impl ConstellationSpec {
             };
             num_constraints += 1;
         }
+        role_tracker.validate_global_unambiguity(num_constraints, trimmed)?;
 
         let mut required_aa_counts = [0u8; 20];
         let mut total_required_aa = 0u8;
@@ -1224,5 +1320,54 @@ mod tests {
         let underflow_spec = ConstellationSpec::parse("10S-84H:2.0..9.0@CB").unwrap();
         assert!(!underflow_spec.matches_stage1_residues(sub_seq, 33));
         assert!(!underflow_spec.matches_stage2_atoms(sub_seq, &sub_atoms, 33));
+    }
+
+    #[test]
+    fn test_constellation_role_unambiguity_self_edges_and_duplicate_edges() {
+        // 1. Anchored & role-numbered self-edges rejected immediately
+        assert!(ConstellationSpec::parse("94H-94H:2.5..5.5").is_err());
+        let self_role_err = ConstellationSpec::parse("H1-H1:2.5..5.5")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            self_role_err.contains("H1-H2"),
+            "expected actionable self-edge role hint, got: {self_role_err}"
+        );
+
+        // 2. Single-clause unnumbered homotypic shorthand remains valid (`C#0 - C#1`)
+        let cys_pair = ConstellationSpec::parse("C-C:3.0..6.5").unwrap();
+        assert_eq!(cys_pair.nodes().len(), 2);
+        assert_eq!(cys_pair.constraints().len(), 1);
+
+        // 3. Multi-clause unnumbered homotypic clauses sharing an AA with another clause are rejected
+        for ambiguous in [
+            "H-H:2.5..5.5, H-H:2.5..5.5",
+            "C-C:3.0..6.5, C-H:2.5..5.5",
+            "C-H:2.5..5.5, C-C:3.0..6.5",
+        ] {
+            let err = ConstellationSpec::parse(ambiguous).unwrap_err().to_string();
+            assert!(
+                err.contains("explicit role indices"),
+                "expected role-index hint for '{ambiguous}', got: {err}"
+            );
+        }
+
+        // 4. Mixing unnumbered R and role-numbered R1/R2 for the same AA is rejected
+        assert!(ConstellationSpec::parse("C-H:2.5..5.5, C1-D:2.5..5.0").is_err());
+        assert!(ConstellationSpec::parse("H1-D:2.5..5.0, S-H:2.5..5.5").is_err());
+
+        // 5. Duplicate undirected edges across clauses are rejected
+        assert!(ConstellationSpec::parse("H1-H2:2.5..5.5, H2-H1:3.0..6.0").is_err());
+        assert!(ConstellationSpec::parse("S-H:2.5..5.5, H-S:2.5..5.0").is_err());
+
+        // 6. Unnumbered heterotypic shared-node triads & explicit role-numbered motifs succeed
+        let triad = ConstellationSpec::parse("S-H:2.5..5.5, H-D:2.5..5.0").unwrap();
+        assert_eq!(triad.nodes().len(), 3);
+        assert_eq!(triad.constraints().len(), 2);
+
+        let zn_site =
+            ConstellationSpec::parse("H1-H2:5.0..7.5, H1-H3:5.0..8.5, H2-E:2.5..5.5").unwrap();
+        assert_eq!(zn_site.nodes().len(), 4);
+        assert_eq!(zn_site.constraints().len(), 3);
     }
 }

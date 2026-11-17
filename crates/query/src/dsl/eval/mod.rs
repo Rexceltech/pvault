@@ -331,7 +331,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     #[inline]
-    pub(super) fn full_universe_bitmap(&self) -> RoaringBitmap {
+    pub(crate) fn full_universe_bitmap(&self) -> RoaringBitmap {
         if let Some(ref mask) = self.universe_mask {
             return (**mask).clone();
         }
@@ -383,9 +383,10 @@ impl<S: VaultStorage> VaultService<S> {
         }
         if candidates.is_none()
             && self.universe_mask.is_none()
-            && self.structure_vault.as_ref().is_some_and(|p3d| {
-                p3d.index_view().chains().len() > crate::service::SMALL_P3D_VAULT_CHAIN_CAP
-            })
+            && self
+                .structure_vault
+                .as_ref()
+                .is_some_and(|p3d| p3d.index_view().header().num_chains > 0)
         {
             if matches!(
                 expr,
@@ -578,7 +579,6 @@ impl<S: VaultStorage> VaultService<S> {
                 ))
             )
             && let Some(join_idx) = self.p3d_join_bitmaps()
-            && join_idx.chain_lengths.is_empty()
         {
             let view = self.reader().index_view();
             let mut expanded = RoaringBitmap::new();
@@ -1537,6 +1537,8 @@ impl<S: VaultStorage> VaultService<S> {
                     });
                 let has_3d = self.has_3d_for_seq(seq_id);
                 let cluster_size = view.cluster_meta(cluster_id).map_or(1, |m| m.member_count);
+                let canonical_span =
+                    crate::reader::lookup::resolve_seq_canonical_span1(reader, seq_id, &accession);
 
                 records.push(FilteredSeqRecordDto {
                     vault: None,
@@ -1550,6 +1552,7 @@ impl<S: VaultStorage> VaultService<S> {
                     family_id,
                     family_name,
                     seq_len: entry.seq_len,
+                    canonical_span,
                     pct_id_to_centroid: entry.pct_id_to_centroid,
                     cov_to_centroid: entry.cov_to_centroid,
                     has_3d,
@@ -1585,7 +1588,7 @@ impl<S: VaultStorage> VaultService<S> {
                     p3d_table.resolve_residue_slice(
                         je.chain_id,
                         je.chain_start_0based,
-                        je.slice_len,
+                        je.chain_atom_len,
                     )
                 })
                 .is_some_and(|slice| slice.unpack_into(seq_scratch));
@@ -1598,9 +1601,11 @@ impl<S: VaultStorage> VaultService<S> {
                 .decode_sequence_with_cluster_cache(seq_id, seq_cluster_cache, seq_scratch)
                 .is_ok()
         {
-            BiophysicsSummaryDto::from_residues_with_termini(
-                seq_scratch,
-                self.reader().seq_termini_at(seq_id),
+            BiophysicsSummaryDto::from_polypeptide(
+                pvault_core::types::PolypeptideSlice::with_termini(
+                    seq_scratch,
+                    self.reader().seq_termini_at(seq_id),
+                ),
             )
         } else {
             BiophysicsSummaryDto::default()

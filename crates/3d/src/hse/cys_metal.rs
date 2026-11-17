@@ -413,7 +413,7 @@ struct MetalCliqueCommitState<'a> {
     nodes: &'a [MetalLigandNode],
     assigned: &'a mut [bool],
     per_residue_state: &'a mut [Option<CysRedoxState>],
-    coordinated_1based: &'a mut Vec<u16>,
+    coordinated_atom_indices: &'a mut Vec<usize>,
     clique_spans_1based: &'a mut Vec<[u16; 2]>,
     metal_cys_count: &'a mut u16,
 }
@@ -433,7 +433,7 @@ fn commit_disjoint_metal_cliques<const K: usize>(
                 let pos_1based = saturating_1based_u16(idx);
                 min_pos = min_pos.min(pos_1based);
                 max_pos = max_pos.max(pos_1based);
-                state.coordinated_1based.push(pos_1based);
+                state.coordinated_atom_indices.push(idx);
                 if state.nodes[u].is_cys {
                     state.per_residue_state[idx] = Some(CysRedoxState::MetalCoordinated);
                     *state.metal_cys_count = state.metal_cys_count.saturating_add(1);
@@ -482,7 +482,7 @@ fn detect_metal_coordination_cliques(
     ctx: &MetalCliqueDetectCtx<'_>,
     per_residue_state: &mut [Option<CysRedoxState>],
     clique_spans_1based: &mut Vec<[u16; 2]>,
-) -> (u16, Vec<u16>) {
+) -> (u16, Vec<usize>) {
     let nodes = collect_metal_ligand_nodes(ctx);
     let m = nodes.len();
     if m < 3 {
@@ -506,7 +506,7 @@ fn detect_metal_coordination_cliques(
     }
 
     let mut assigned = vec![false; m];
-    let mut coordinated_1based = Vec::new();
+    let mut coordinated_atom_indices = Vec::new();
     let mut metal_cys_count = 0u16;
 
     // Pass 1: disjoint 4-ligand cliques (`|K| = 4`) prioritized over 3-ligand cliques
@@ -537,7 +537,7 @@ fn detect_metal_coordination_cliques(
         nodes: &nodes,
         assigned: &mut assigned,
         per_residue_state,
-        coordinated_1based: &mut coordinated_1based,
+        coordinated_atom_indices: &mut coordinated_atom_indices,
         clique_spans_1based,
         metal_cys_count: &mut metal_cys_count,
     };
@@ -570,9 +570,9 @@ fn detect_metal_coordination_cliques(
     }
     commit_disjoint_metal_cliques(cliques3, &mut commit_state);
 
-    coordinated_1based.sort_unstable();
-    coordinated_1based.dedup();
-    (metal_cys_count, coordinated_1based)
+    coordinated_atom_indices.sort_unstable();
+    coordinated_atom_indices.dedup();
+    (metal_cys_count, coordinated_atom_indices)
 }
 
 /// Fast $O(|C + H|)$ Stage-2 helper extracting 1-based `(holo_metal_spans, disulfide_bridge_spans)`
@@ -662,6 +662,7 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
         &cys_positions,
         &mut per_residue_state,
         usize::MAX,
+        super::dto::HseCoordinateMode::DenseModelAtom1Based,
     )
     .into_iter()
     .map(|p| [p.res_i_1based, p.res_j_1based])
@@ -713,14 +714,14 @@ fn apply_motif_metal_ligand_mask(
     seq: &[Residue],
     per_residue_state: &mut [Option<CysRedoxState>],
     metal_cys_count: &mut u16,
-    metal_coordinated_residues: &mut Vec<u16>,
+    metal_coordinated_atoms: &mut Vec<usize>,
 ) {
     let Some(mask) = input.motif_metal_ligand_mask else {
         return;
     };
     let len = per_residue_state.len().min(seq.len());
-    metal_coordinated_residues.sort_unstable();
-    metal_coordinated_residues.dedup();
+    metal_coordinated_atoms.sort_unstable();
+    metal_coordinated_atoms.dedup();
     for i in 0..len.min(mask.len()) {
         if !mask[i]
             || is_mask_set(input.topology_exclude_mask, i)
@@ -728,15 +729,13 @@ fn apply_motif_metal_ligand_mask(
         {
             continue;
         }
-        let pos_1b = saturating_1based_u16(i);
         if !is_mask_set(input.motif_binuclear_ligand_mask, i)
-            && !metal_coordinated_residues.contains(&pos_1b)
+            && !metal_coordinated_atoms.contains(&i)
         {
             let cb_i = resolve_residue_cb(&input.atoms[i]);
-            let saturated = metal_coordinated_residues
+            let saturated = metal_coordinated_atoms
                 .iter()
-                .filter(|&&d1b| {
-                    let d = usize::from(d1b.saturating_sub(1));
+                .filter(|&&d| {
                     d < len && d != i && dist_sq(resolve_residue_cb(&input.atoms[d]), cb_i) <= 64.0
                 })
                 .count()
@@ -745,15 +744,15 @@ fn apply_motif_metal_ligand_mask(
                 continue;
             }
         }
-        if !metal_coordinated_residues.contains(&pos_1b) {
-            metal_coordinated_residues.push(pos_1b);
+        if !metal_coordinated_atoms.contains(&i) {
+            metal_coordinated_atoms.push(i);
         }
         if seq[i] == Residue::C && per_residue_state[i].is_none() {
             per_residue_state[i] = Some(CysRedoxState::MetalCoordinated);
             *metal_cys_count = metal_cys_count.saturating_add(1);
         }
     }
-    metal_coordinated_residues.sort_unstable();
+    metal_coordinated_atoms.sort_unstable();
 }
 
 fn pair_remaining_disulfide_cysteines(
@@ -762,6 +761,7 @@ fn pair_remaining_disulfide_cysteines(
     cys_positions: &[usize],
     per_residue_state: &mut [Option<CysRedoxState>],
     max_reported: usize,
+    coord_mode: super::dto::HseCoordinateMode,
 ) -> Vec<DisulfideCysPairDto> {
     let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &i) in cys_positions.iter().enumerate() {
@@ -791,8 +791,8 @@ fn pair_remaining_disulfide_cysteines(
             per_residue_state[j] = Some(CysRedoxState::DisulfideBridged);
             if disulfide_pairs.len() < max_reported {
                 disulfide_pairs.push(DisulfideCysPairDto {
-                    res_i_1based: saturating_1based_u16(i),
-                    res_j_1based: saturating_1based_u16(j),
+                    res_i_1based: coord_mode.atom_to_pos_1based(gap_runs, i),
+                    res_j_1based: coord_mode.atom_to_pos_1based(gap_runs, j),
                     cb_distance_a: (cb_dist * 100.0).round() / 100.0,
                     ca_distance_a: (ca_dist * 100.0).round() / 100.0,
                 });
@@ -815,38 +815,37 @@ pub(super) fn audit_3d_cysteines(
     let cys_positions: Vec<usize> = (0..len)
         .filter(|&i| seq[i] == Residue::C && !is_mask_set(input.topology_exclude_mask, i))
         .collect();
-    if cys_positions.is_empty() {
-        let mut out = CysAuditOutcome::empty_with_states(per_residue_state);
-        apply_motif_metal_ligand_mask(
-            input,
-            seq,
-            &mut out.per_residue_state,
-            &mut out.metal_coordinated_cysteines_count,
-            &mut out.metal_coordinated_residues,
-        );
-        return out;
-    }
-
-    let mut unused_clique_spans = Vec::new();
-    let (mut metal_coordinated_cysteines_count, mut metal_coordinated_residues) =
-        detect_metal_coordination_cliques(
-            &MetalCliqueDetectCtx {
+    let (mut metal_coordinated_cysteines_count, mut metal_coordinated_atoms) =
+        if cys_positions.is_empty() {
+            (0, Vec::new())
+        } else {
+            let ctx = MetalCliqueDetectCtx {
                 atoms: input.atoms,
                 frames: Some(frames),
                 seq,
                 topology_exclude_mask: input.topology_exclude_mask,
                 gap_runs: input.polymer_gap_runs,
-            },
-            &mut per_residue_state,
-            &mut unused_clique_spans,
-        );
+            };
+            detect_metal_coordination_cliques(&ctx, &mut per_residue_state, &mut Vec::new())
+        };
     apply_motif_metal_ligand_mask(
         input,
         seq,
         &mut per_residue_state,
         &mut metal_coordinated_cysteines_count,
-        &mut metal_coordinated_residues,
+        &mut metal_coordinated_atoms,
     );
+    let metal_coordinated_residues = metal_coordinated_atoms
+        .into_iter()
+        .map(|idx| input.atom_pos_1based(idx))
+        .collect();
+    if cys_positions.is_empty() {
+        return CysAuditOutcome {
+            metal_coordinated_cysteines_count,
+            metal_coordinated_residues,
+            ..CysAuditOutcome::empty_with_states(per_residue_state)
+        };
+    }
 
     let disulfide_pairs = pair_remaining_disulfide_cysteines(
         input.atoms,
@@ -854,24 +853,22 @@ pub(super) fn audit_3d_cysteines(
         &cys_positions,
         &mut per_residue_state,
         MAX_REPORTED_CYS_AUDIT_ENTRIES,
+        input.coord_mode,
     );
-
     let mut exposed_free_cysteines = Vec::new();
-    let mut exposed_free_cysteines_total_count = 0u16;
-    let mut buried_free_cysteines_count = 0u16;
+    let (mut exposed_free_cysteines_total_count, mut buried_free_cysteines_count) = (0u16, 0u16);
     for &i in &cys_positions {
         if per_residue_state[i].is_some() {
             continue;
         }
-        let is_masked = is_mask_set(input.quaternary_interface_mask, i);
         let up = frames[i].up;
-        if !is_masked && up <= SURFACE_LIABILITY_HSE_UP_MAX {
+        if !is_mask_set(input.quaternary_interface_mask, i) && up <= SURFACE_LIABILITY_HSE_UP_MAX {
             per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
             exposed_free_cysteines_total_count =
                 exposed_free_cysteines_total_count.saturating_add(1);
             if exposed_free_cysteines.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES {
                 exposed_free_cysteines.push(ExposedFreeCysDto {
-                    residue_1based: saturating_1based_u16(i),
+                    residue_1based: input.atom_pos_1based(i),
                     hse_up: up,
                     coord_8a: frames[i].c8,
                 });

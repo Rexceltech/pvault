@@ -74,13 +74,16 @@ impl SolubleCoreCropDto {
     /// Populates [`Self::removed_functional_motifs`] from high-specificity terminal signaling motifs
     /// excised outside `recommended_start_pos..=recommended_end_pos` whenever `crop_applied == true`,
     /// excluding hits embedded inside cleaved hydrophobic `SignalPeptide` or `TransmembraneHelix` spans.
-    pub fn populate_removed_functional_motifs(&mut self, residues: &[Residue]) {
+    pub fn populate_removed_functional_motifs(
+        &mut self,
+        slice: crate::types::PolypeptideSlice<'_>,
+    ) {
         if !self.crop_applied {
             self.removed_functional_motifs.clear();
             return;
         }
         self.removed_functional_motifs = crate::prosite::scan_excised_terminal_functional_motifs(
-            residues,
+            slice,
             self.recommended_start_pos,
             self.recommended_end_pos,
         )
@@ -814,6 +817,7 @@ fn resolve_cassette_signal_peptide(
     core_s0: usize,
     core_start_1based: u16,
     outer_sp: Option<u16>,
+    has_intact_n_term: bool,
 ) -> (Option<u16>, Option<ResidueSpan1Based>, usize) {
     if let Some(sp_outer) = outer_sp {
         let mature_rel = usize::from(sp_outer)
@@ -825,7 +829,8 @@ fn resolve_cassette_signal_peptide(
             mature_rel,
         );
     }
-    if core_s0 > 0
+    if has_intact_n_term
+        && core_s0 > 0
         && let Some(sp_rel) = signal_peptide_cleavage_pos(core_slice)
         && let Ok(sp_full_u16) = u16::try_from(core_s0 + usize::from(sp_rel))
     {
@@ -846,14 +851,20 @@ fn evaluate_cassette_core_topology(
     core_slice: &[Residue],
     core_s0: usize,
     outer_sp: Option<u16>,
+    has_intact_n_term: bool,
     explicit_anchors: &[ProtectedCoreAnchor],
     tm_policy: TmSpanPolicy,
 ) -> CassetteTopologyEvaluation {
     let core_offset_u16 = core_s0 as u16;
     let core_len_u16 = core_slice.len() as u16;
     let core_bounds = ResidueSpan1Based::new(core_offset_u16 + 1, core_offset_u16 + core_len_u16);
-    let (sp_cleave, sp_span, mature_start_rel) =
-        resolve_cassette_signal_peptide(core_slice, core_s0, core_bounds.start_pos, outer_sp);
+    let (sp_cleave, sp_span, mature_start_rel) = resolve_cassette_signal_peptide(
+        core_slice,
+        core_s0,
+        core_bounds.start_pos,
+        outer_sp,
+        has_intact_n_term,
+    );
     let sp_end = sp_cleave.unwrap_or(0);
 
     let mut spans: Vec<TopologySpanDto> = Vec::new();
@@ -919,7 +930,7 @@ fn evaluate_cassette_core_topology(
 }
 
 struct CassetteCropParams<'a> {
-    residues: &'a [Residue],
+    slice: crate::types::PolypeptideSlice<'a>,
     core_s0: usize,
     core_e0: usize,
     outer_sp: Option<u16>,
@@ -973,8 +984,9 @@ impl CassetteCropParams<'_> {
     reason = "residues.len(), core_s0, and core_e0 are bounded by u16::MAX"
 )]
 fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleCoreCropDto {
-    let seq_len = params.residues.len() as u16;
-    let core_slice = &params.residues[params.core_s0..params.core_e0];
+    let residues = params.slice.residues();
+    let seq_len = residues.len() as u16;
+    let core_slice = &residues[params.core_s0..params.core_e0];
     let core_offset_u16 = params.core_s0 as u16;
     let core_len_u16 = core_slice.len() as u16;
     let core_bounds = ResidueSpan1Based::new(core_offset_u16 + 1, core_offset_u16 + core_len_u16);
@@ -982,6 +994,7 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
         core_slice,
         params.core_s0,
         params.outer_sp,
+        params.slice.termini().has_intact_n_term(),
         params.explicit_anchors,
         params.tm_policy,
     );
@@ -1049,30 +1062,31 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
         rationale,
         removed_functional_motifs: Vec::new(),
     };
-    dto.populate_removed_functional_motifs(params.residues);
+    dto.populate_removed_functional_motifs(params.slice);
     dto
 }
 
 /// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
 /// topology span intervals, and pH 7.4 isoelectric dead-zone risk with explicit structural core anchors
-/// (`INV-WAVE4-CORE-ANCHOR-UNION-1`).
+/// (`INV-WAVE4-CORE-ANCHOR-UNION-1`, `INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 #[must_use]
 pub fn compute_soluble_core_crop_with_anchors(
-    residues: &[Residue],
+    slice: crate::types::PolypeptideSlice<'_>,
     explicit_anchors: &[ProtectedCoreAnchor],
 ) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_impl(residues, explicit_anchors, TmSpanPolicy::IncludePredictedTm)
+    compute_soluble_core_crop_impl(slice, explicit_anchors, TmSpanPolicy::IncludePredictedTm)
 }
 
 /// Re-evaluates the canonical soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
 /// coiled-coil protection, `explicit_anchors` protection, and `MIN_FOLDED_CORE_LEN` bounds after a
-/// candidate 1D transmembrane span has been structurally refuted (`INV-WAVE5-TM-CHARGED-GUARD-1`).
+/// candidate 1D transmembrane span has been structurally refuted (`INV-WAVE5-TM-CHARGED-GUARD-1`,
+/// `INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 #[must_use]
 pub fn compute_soluble_core_crop_ignoring_tm(
-    residues: &[Residue],
+    slice: crate::types::PolypeptideSlice<'_>,
     explicit_anchors: &[ProtectedCoreAnchor],
 ) -> SolubleCoreCropDto {
-    compute_soluble_core_crop_impl(residues, explicit_anchors, TmSpanPolicy::SuppressRefutedTm)
+    compute_soluble_core_crop_impl(slice, explicit_anchors, TmSpanPolicy::SuppressRefutedTm)
 }
 
 #[expect(
@@ -1080,12 +1094,15 @@ pub fn compute_soluble_core_crop_ignoring_tm(
     reason = "residues.len() is explicitly clamped to usize::from(u16::MAX)"
 )]
 fn compute_soluble_core_crop_impl(
-    residues: &[Residue],
+    input_slice: crate::types::PolypeptideSlice<'_>,
     explicit_anchors: &[ProtectedCoreAnchor],
     tm_policy: TmSpanPolicy,
 ) -> SolubleCoreCropDto {
-    let seq_len_usize = residues.len().min(usize::from(u16::MAX));
-    let residues = &residues[..seq_len_usize];
+    let seq_len_usize = input_slice.len().min(usize::from(u16::MAX));
+    let slice = input_slice
+        .subslice(0..seq_len_usize)
+        .unwrap_or_else(|| crate::types::PolypeptideSlice::cropped(&[]));
+    let residues = slice.residues();
     let seq_len = seq_len_usize as u16;
     if seq_len == 0 {
         return SolubleCoreCropDto {
@@ -1105,13 +1122,17 @@ fn compute_soluble_core_crop_impl(
     let comp = AaComposition::from_residues(residues);
     let pi = comp.isoelectric_point();
     let isoelectric_risk = IsoelectricRiskTier::from_pi(pi);
-    let sp_cleave = signal_peptide_cleavage_pos(residues);
+    let sp_cleave = slice
+        .termini()
+        .has_intact_n_term()
+        .then(|| signal_peptide_cleavage_pos(residues))
+        .flatten();
     let cassette = scan_terminal_engineering_cassettes(residues, sp_cleave);
     let core_s0 = cassette.n_synthetic_end.min(seq_len_usize);
     let core_e0 = cassette.c_synthetic_start.min(seq_len_usize).max(core_s0);
     if (core_s0 > 0 || core_e0 < seq_len_usize) && (core_e0 - core_s0) >= MIN_MATURE_CORE_LEN {
         return compute_cassette_aware_core_crop(&CassetteCropParams {
-            residues,
+            slice,
             core_s0,
             core_e0,
             outer_sp: sp_cleave,
@@ -1182,12 +1203,13 @@ fn compute_soluble_core_crop_impl(
         rationale,
         removed_functional_motifs: Vec::new(),
     };
-    dto.populate_removed_functional_motifs(residues);
+    dto.populate_removed_functional_motifs(slice);
     dto
 }
 
 /// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
-/// topology span intervals, and pH 7.4 isoelectric dead-zone risk for an unpacked `residues` slice.
+/// topology span intervals, and pH 7.4 isoelectric dead-zone risk for a [`crate::types::PolypeptideSlice`]
+/// (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 ///
 /// Automatically extracts 1D curated multi-knuckle structural metal-chelation core anchors via
 /// [`crate::prosite::extract_curated_structural_metal_clusters`] (`INV-WAVE4-CORE-ANCHOR-UNION-1`),
@@ -1195,19 +1217,19 @@ fn compute_soluble_core_crop_impl(
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "residues.len() is explicitly clamped to usize::from(u16::MAX)"
+    reason = "slice.len() is explicitly clamped to usize::from(u16::MAX)"
 )]
-pub fn compute_soluble_core_crop(residues: &[Residue]) -> SolubleCoreCropDto {
-    let seq_len = residues.len().min(usize::from(u16::MAX)) as u16;
+pub fn compute_soluble_core_crop(slice: crate::types::PolypeptideSlice<'_>) -> SolubleCoreCropDto {
+    let seq_len = slice.len().min(usize::from(u16::MAX)) as u16;
     if seq_len == 0 {
-        return compute_soluble_core_crop_with_anchors(residues, &[]);
+        return compute_soluble_core_crop_with_anchors(slice, &[]);
     }
     let anchors: Vec<ProtectedCoreAnchor> =
-        crate::prosite::extract_curated_structural_metal_clusters(residues)
+        crate::prosite::extract_curated_structural_metal_clusters(slice.residues())
             .into_iter()
             .map(|span| ProtectedCoreAnchor::metal_cluster(span.start_pos, span.end_pos, seq_len))
             .collect();
-    compute_soluble_core_crop_with_anchors(residues, &anchors)
+    compute_soluble_core_crop_with_anchors(slice, &anchors)
 }
 
 #[cfg(test)]
@@ -1222,13 +1244,13 @@ mod tests {
         let core_s0 = 250usize;
         let core_slice = &full[core_s0..];
         let (sp_cleave, sp_span, mature_rel) =
-            resolve_cassette_signal_peptide(core_slice, core_s0, 251, None);
+            resolve_cassette_signal_peptide(core_slice, core_s0, 251, None, true);
         assert_eq!(sp_cleave, Some(266));
         assert_eq!(sp_span, Some(ResidueSpan1Based::new(251, 266)));
         assert_eq!(mature_rel, 16);
 
         let crop = compute_cassette_aware_core_crop(&CassetteCropParams {
-            residues: &full,
+            slice: crate::types::PolypeptideSlice::full_length(&full),
             core_s0,
             core_e0: full.len(),
             outer_sp: None,

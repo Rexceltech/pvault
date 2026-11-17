@@ -16,13 +16,14 @@ use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::packed::packed_5bit_byte_len;
 pub use pvault_core::types::RawP3dColumnStats;
 use pvault_core::types::{
-    CanonicalSpan0, CofactorCode, ConformationStateRole, ExperimentalResolution, LicenseKind,
-    ModelAtomPos1, P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC,
-    PolymerGapRun, ProvenanceView, RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor,
-    Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SequenceTermini, SidecarHeader, SidecarKind,
-    SoaStructure3dView, State3Di, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
+    CanonicalSpan0, CanonicalSpan1, CofactorCode, ConformationStateRole, ExperimentalResolution,
+    LicenseKind, ModelAtomPos1, P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
+    PV3D_SIDECAR_MAGIC, PolymerGapRun, ProvenanceView, RawConformationEntry, RawP3dChainEntry,
+    RawSectionDescriptor, Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SequenceTermini,
+    SidecarHeader, SidecarKind, SoaStructure3dView, State3Di, StructureSource, TaxId,
+    UNANNOTATED_PLDDT_SENTINEL, canonicalize_polymer_gap_runs,
     dequantize_experimental_bfactor_half, expected_legacy_soa_structure3d_byte_len,
-    expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
+    expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len, polymer_offset_0based_slice,
     translate_canonical_1based_exact, translate_canonical_1based_modeled_subspan,
 };
 use serde::{Deserialize, Serialize};
@@ -106,12 +107,75 @@ pub struct ConformationComparisonDto {
     pub min_residue_lddt: f32,
 }
 
+/// Typed coordinate-projection and selector validation error for 3D geometry evaluation
+/// (`INV-GEOM-COORD-PROJECTION-1`).
+///
+/// Propagates without masking through `VaultService` and short-circuits multi-vault `ByAccession`
+/// loops on MCP and REST (`HTTP 400 BadRequest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeometryCoordError {
+    /// Requested 1-based canonical residue position falls outside `[span_start_1based..=span_end_1based]`.
+    OutOfCanonicalSpan {
+        requested_1based: u16,
+        span_start_1based: u16,
+        span_end_1based: u16,
+    },
+    /// Requested 1-based canonical residue position lies inside an unmodeled missing-density
+    /// `PolymerGapRun` `[gap_start_1based..=gap_end_1based]`.
+    UnmodeledPolymerGap {
+        requested_1based: u16,
+        gap_start_1based: u16,
+        gap_end_1based: u16,
+    },
+    /// Requested 1-based residue pair contains an invalid `0` coordinate.
+    InvalidPairBounds { r1_1based: u16, r2_1based: u16 },
+    /// Invalid or empty `.p3d` chain selector syntax.
+    InvalidSelectorSyntax(String),
+}
+
+impl core::fmt::Display for GeometryCoordError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OutOfCanonicalSpan {
+                requested_1based,
+                span_start_1based,
+                span_end_1based,
+            } => write!(
+                f,
+                "1-based canonical residue {requested_1based} is outside modeled canonical span {span_start_1based}..={span_end_1based}"
+            ),
+            Self::UnmodeledPolymerGap {
+                requested_1based,
+                gap_start_1based,
+                gap_end_1based,
+            } => write!(
+                f,
+                "1-based canonical residue {requested_1based} lies inside unmodeled polymer gap {gap_start_1based}..={gap_end_1based}"
+            ),
+            Self::InvalidPairBounds {
+                r1_1based,
+                r2_1based,
+            } => write!(
+                f,
+                "Invalid 1-based residue pair ({r1_1based}, {r2_1based}): positions must be >= 1"
+            ),
+            Self::InvalidSelectorSyntax(sel) => {
+                write!(f, "Invalid or empty .p3d chain selector '{sel}'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GeometryCoordError {}
+
 /// Complete 3D geometry & conformational flexibility report returned by `VaultService::measure_3d_geometry`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Geometry3dReportDto {
     pub seq_id: u32,
     pub accession: String,
     pub seq_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_span: Option<CanonicalSpan1>,
     pub anchor_stride: usize,
     pub pair_distances: Vec<ResidueContactMeasurementDto>,
     pub state3di_prefix_32: String,
@@ -120,7 +184,8 @@ pub struct Geometry3dReportDto {
     pub spatial_conservation: Option<SpatialConservationSummaryDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_cofactors: Vec<String>,
-    /// `0-based` `ModelAtomIdx0` residue positions (`0..seq_len`) on the resolved 3D chain within `<= 4.5 Å` of any bound cofactor.
+    /// `1-based` canonical residue positions (`origin_0based + polymer_offset_0based(canon_gap_runs, atom_idx0) + 1`)
+    /// on the resolved 3D chain within `<= 4.5 Å` of any bound cofactor (`INV-GEOM-COORD-PROJECTION-1`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cofactor_contact_positions: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -475,6 +540,17 @@ impl ResolvedP3dChain {
         true
     }
 
+    /// Rebases `self.span` onto `origin_0based` (preserving `self.span.len()`) so expression-tag-trimmed
+    /// chains report tag-free canonical coordinates (`INV-GEOM-COORD-PROJECTION-1`).
+    #[inline]
+    pub fn set_canonical_origin_0based(&mut self, origin_0based: u16) -> bool {
+        let Some(new_span) = CanonicalSpan0::from_raw(origin_0based, self.span.len_u16()) else {
+            return false;
+        };
+        self.span = new_span;
+        true
+    }
+
     /// Returns the authentic per-residue `pLDDT` array (`0..=100`) strictly for predicted chains
     /// with persisted `State 0` `quality_q` (`None` for experimental and unannotated chains).
     #[must_use]
@@ -783,6 +859,417 @@ pub struct ChainLookupQuery<'a> {
     pub seq_hash: SeqHash64,
     pub accession: Option<&'a str>,
     pub target_residues: &'a [Residue],
+}
+
+/// Maximum N- or C-terminal cloning/expression tag length (`64 aa`, covering His6, TEV, Thrombin,
+/// Strep-II, Flag, Myc, and short leader fusions) trimmed when certifying `.pvault <-> .p3d`
+/// chain homology (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
+pub const MAX_EXPRESSION_TAG_TRIM_AA: usize = 64;
+
+/// Compact 16-bit provenance bitmask describing a certified `.pvault <-> .p3d` join window
+/// (`P3DJOIN2` v8, `INV-P3DJOIN-BIJECTIVE-WINDOW-8`, `INV-P1-EQUIV`).
+///
+/// - Bit `0` (`EXACT_1D_EQUIV`): `seq_start_0based == 0`, `chain_atom_len == target_seq.len()`,
+///   zero internal gaps, and 100% modeled residue identity (mutually exclusive with bits `1..=3`).
+/// - Bit `1` (`HAS_INTERNAL_GAPS`): window contains at least one internal `PolymerGapRun`.
+/// - Bit `2` (`NEAR_EXACT_MUTANT`): modeled residue identity `< 100%` (`>= 95%` experimental mutant).
+/// - Bit `3` (`PARTIAL_SEQ_SUBSPAN`): `seq_start_0based > 0` or modeled polymer span `< target_seq.len()`.
+/// - Bits `4..=15`: reserved (`0`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct P3dJoinFlags(pub u16);
+
+impl P3dJoinFlags {
+    pub const NONE: Self = Self(0);
+    pub const EXACT_1D_EQUIV: Self = Self(1 << 0);
+    pub const HAS_INTERNAL_GAPS: Self = Self(1 << 1);
+    pub const NEAR_EXACT_MUTANT: Self = Self(1 << 2);
+    pub const PARTIAL_SEQ_SUBSPAN: Self = Self(1 << 3);
+    pub const VALID_MASK: u16 = 0x000F;
+
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_checked(raw: u16, seq_start_0based: u16) -> Option<Self> {
+        if (raw & !Self::VALID_MASK) != 0 {
+            return None;
+        }
+        let is_exact = (raw & Self::EXACT_1D_EQUIV.0) != 0;
+        let has_non_exact_bits = (raw & (Self::VALID_MASK & !Self::EXACT_1D_EQUIV.0)) != 0;
+        if is_exact && (has_non_exact_bits || seq_start_0based != 0) {
+            return None;
+        }
+        Some(Self(raw))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_exact_1d_equiv(self) -> bool {
+        (self.0 & Self::EXACT_1D_EQUIV.0) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_internal_gaps(self) -> bool {
+        (self.0 & Self::HAS_INTERNAL_GAPS.0) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_near_exact_mutant(self) -> bool {
+        (self.0 & Self::NEAR_EXACT_MUTANT.0) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_partial_seq_subspan(self) -> bool {
+        (self.0 & Self::PARTIAL_SEQ_SUBSPAN.0) != 0
+    }
+}
+
+/// Certified homologous window mapping a `.pvault` 1D sequence (`target_seq`) onto a `.p3d` 3D chain
+/// (`chain_residues`) after stripping N/C expression tags and stepping across internal `PolymerGapRun`s
+/// (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`, `INV-P1-EQUIV`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CertifiedChainJoinWindow {
+    /// 0-based start offset within `target_seq` (`0..target_seq.len()`).
+    pub seq_start_0based: u16,
+    /// 0-based start atom index within `chain_residues` (`0..chain_residues.len()`).
+    pub chain_start_0based: u16,
+    /// Number of modeled chain atoms in the certified window (`> 0`).
+    pub chain_atom_len: u16,
+    /// Validated `P3dJoinFlags` bitmask describing 1D equivalence, internal gaps, mutants, and subspan coverage.
+    pub flags: P3dJoinFlags,
+}
+
+impl CertifiedChainJoinWindow {
+    /// Computes the tag-free canonical `0-based` origin on the parent protein (`explicit_domain_start_0based + seq_start_0based`).
+    #[inline]
+    #[must_use]
+    pub const fn canonical_origin_0based(self, explicit_domain_start_0based: u16) -> u16 {
+        explicit_domain_start_0based.saturating_add(self.seq_start_0based)
+    }
+}
+
+/// Cohesive domain input for [`certify_homologous_chain_window`].
+#[derive(Copy, Clone, Debug)]
+pub struct ChainHomologyMatchInput<'a> {
+    pub target_seq: &'a [Residue],
+    pub explicit_domain_1based: Option<(NonZeroU16, NonZeroU16)>,
+    pub chain_residues: &'a [Residue],
+    pub chain_span_start_0based: u16,
+    pub chain_gap_runs: &'a [PolymerGapRun],
+    pub is_experimental: bool,
+}
+
+fn collect_candidate_homology_diagonals(
+    input: &ChainHomologyMatchInput<'_>,
+    poly_offsets: &[i64],
+    out_diags: &mut Vec<i64>,
+) {
+    let target_len = input.target_seq.len();
+    let full_len = input.chain_residues.len();
+    out_diags.clear();
+    let mut push_diag = |d: i64| {
+        if !out_diags.contains(&d) {
+            out_diags.push(d);
+        }
+    };
+
+    push_diag(0);
+    for &off in poly_offsets
+        .iter()
+        .take(MAX_EXPRESSION_TAG_TRIM_AA.min(full_len.saturating_sub(1)) + 1)
+        .skip(1)
+    {
+        push_diag(-off);
+    }
+    if let Some((s1, e1)) = input.explicit_domain_1based
+        && let Some(cs) = P3dCanonicalSpan::from_raw(
+            input.chain_span_start_0based,
+            u16::try_from(full_len).unwrap_or(u16::MAX),
+        )
+    {
+        if let Some(r) = cs.translate_1based_inclusive_with_gaps(input.chain_gap_runs, s1, e1)
+            && r.start < full_len
+        {
+            push_diag(-poly_offsets[r.start]);
+        }
+        if let Some(r) = cs.translate_1based_modeled_subspan_with_gaps(input.chain_gap_runs, s1, e1)
+            && r.start < full_len
+        {
+            let first_poly = i64::from(input.chain_span_start_0based) + poly_offsets[r.start];
+            let dom_s0 = i64::from(s1.get() - 1);
+            push_diag((first_poly - dom_s0).max(0) - poly_offsets[r.start]);
+        }
+    }
+
+    let seed_k = full_len.min(target_len).min(6);
+    if seed_k == 0 {
+        return;
+    }
+    let stride = if seed_k >= 6 { 6 } else { 1 };
+    let mut k = 0usize;
+    while k + seed_k <= full_len {
+        let gap_free = (poly_offsets[k + seed_k - 1] - poly_offsets[k])
+            == i64::try_from(seed_k - 1).unwrap_or(0);
+        if gap_free {
+            let needle = &input.chain_residues[k..k + seed_k];
+            for (t, win) in input.target_seq.windows(seed_k).enumerate() {
+                if win == needle {
+                    let d = i64::try_from(t).unwrap_or(0) - poly_offsets[k];
+                    push_diag(d);
+                }
+            }
+        }
+        k += stride;
+    }
+}
+
+fn resolve_diagonal_atom_bounds(
+    input: &ChainHomologyMatchInput<'_>,
+    poly_offsets: &[i64],
+    diag: i64,
+    min_atoms: usize,
+) -> Option<(usize, usize)> {
+    let full_len = input.chain_residues.len();
+    let target_len_i64 = i64::try_from(input.target_seq.len()).ok()?;
+    let k_min = (0..full_len).find(|&k| diag + poly_offsets[k] >= 0)?;
+    let k_max = (k_min..full_len)
+        .rfind(|&k| diag + poly_offsets[k] < target_len_i64)
+        .map(|k| k + 1)?;
+    let untrimmed_len = k_max.saturating_sub(k_min);
+    if untrimmed_len < min_atoms {
+        return None;
+    }
+
+    // If `[k_min..k_max)` is an untagged canonical-origin alignment (`k_min == 0 && diag == 0`,
+    // covering full-length `target_seq` and zero-tag-shift `ACC/s1-e1` domains such as `M1W` in
+    // `UBC_HUMAN/1-76`) that already satisfies the identity threshold, preserve terminal mutations.
+    let zero_tag_origin = input
+        .explicit_domain_1based
+        .is_none_or(|(s1, _)| input.chain_span_start_0based == s1.get() - 1);
+    if k_min == 0 && diag == 0 && untrimmed_len == input.target_seq.len() && zero_tag_origin {
+        let mut raw_matches = 0usize;
+        for (off, &aa) in input.chain_residues[k_min..k_max].iter().enumerate() {
+            let t = usize::try_from(diag + poly_offsets[k_min + off]).ok()?;
+            if aa == input.target_seq[t] {
+                raw_matches += 1;
+            }
+        }
+        let raw_passes = if input.is_experimental {
+            raw_matches * 20 >= untrimmed_len * 19
+        } else {
+            raw_matches == untrimmed_len
+        };
+        if raw_passes {
+            return Some((k_min, k_max));
+        }
+    }
+    let mut c_start = k_min;
+    while c_start < k_max && c_start < MAX_EXPRESSION_TAG_TRIM_AA {
+        let t = usize::try_from(diag + poly_offsets[c_start]).ok()?;
+        if input.chain_residues[c_start] == input.target_seq[t] {
+            break;
+        }
+        c_start += 1;
+    }
+    let mut c_end = k_max;
+    while c_end > c_start && full_len.saturating_sub(c_end) < MAX_EXPRESSION_TAG_TRIM_AA {
+        let t = usize::try_from(diag + poly_offsets[c_end - 1]).ok()?;
+        if input.chain_residues[c_end - 1] == input.target_seq[t] {
+            break;
+        }
+        c_end -= 1;
+    }
+    (c_end.saturating_sub(c_start) >= min_atoms).then_some((c_start, c_end))
+}
+
+fn evaluate_homology_diagonal(
+    input: &ChainHomologyMatchInput<'_>,
+    poly_offsets: &[i64],
+    canon_gaps: &[PolymerGapRun],
+    diag: i64,
+) -> Option<(CertifiedChainJoinWindow, usize, i64)> {
+    let target_len = input.target_seq.len();
+    let full_len = input.chain_residues.len();
+    let target_len_i64 = i64::try_from(target_len).ok()?;
+    let min_atoms = target_len.min(full_len).min(20);
+    let (c_start, c_end) = resolve_diagonal_atom_bounds(input, poly_offsets, diag, min_atoms)?;
+    let atom_len = c_end - c_start;
+
+    let seq_start_i64 = diag + poly_offsets[c_start];
+    let seq_last_i64 = diag + poly_offsets[c_end - 1];
+    if seq_start_i64 < 0 || seq_last_i64 >= target_len_i64 {
+        return None;
+    }
+    let seq_start = usize::try_from(seq_start_i64).ok()?;
+    let poly_end = usize::try_from(seq_last_i64 + 1).ok()?;
+
+    if input.explicit_domain_1based.is_some() {
+        if !(seq_start == 0 && poly_end == target_len) {
+            return None;
+        }
+    } else {
+        let is_chain_in_seq = c_start <= MAX_EXPRESSION_TAG_TRIM_AA
+            && full_len.saturating_sub(c_end) <= MAX_EXPRESSION_TAG_TRIM_AA;
+        if !(is_chain_in_seq || (seq_start == 0 && poly_end == target_len)) {
+            return None;
+        }
+    }
+
+    let mut matches = 0usize;
+    for (k, &chain_aa) in input.chain_residues[c_start..c_end].iter().enumerate() {
+        let t = usize::try_from(diag + poly_offsets[c_start + k]).ok()?;
+        if chain_aa == input.target_seq[t] {
+            matches += 1;
+        }
+    }
+    let passes_identity = if input.is_experimental {
+        matches * 20 >= atom_len * 19
+    } else {
+        matches == atom_len
+    };
+    if !passes_identity {
+        return None;
+    }
+
+    let coord_drift = if let Some((s1, _)) = input.explicit_domain_1based {
+        let expected_canon0 = i64::from(s1.get() - 1) + seq_start_i64;
+        let stored_canon0 = i64::from(input.chain_span_start_0based) + poly_offsets[c_start];
+        let diff = stored_canon0 - expected_canon0;
+        let max_tag_shift = i64::try_from(c_start.min(MAX_EXPRESSION_TAG_TRIM_AA)).unwrap_or(0);
+        let valid_shift = (0 <= diff && diff <= max_tag_shift)
+            || (input.chain_span_start_0based == 0 && c_start <= MAX_EXPRESSION_TAG_TRIM_AA);
+        if !valid_shift {
+            return None;
+        }
+        diff.abs()
+    } else {
+        let stored_canon0 = i64::from(input.chain_span_start_0based) + poly_offsets[c_start];
+        (stored_canon0 - seq_start_i64).abs()
+    };
+
+    let has_internal_gaps = canon_gaps
+        .iter()
+        .any(|g| usize::from(g.atom_idx) > c_start && usize::from(g.atom_idx) < c_end);
+    let is_near_exact_mutant = matches < atom_len;
+    let is_partial_seq_subspan = seq_start > 0 || poly_end < target_len || atom_len < target_len;
+    let raw_flags = if !has_internal_gaps
+        && !is_near_exact_mutant
+        && !is_partial_seq_subspan
+        && seq_start == 0
+        && atom_len == target_len
+    {
+        P3dJoinFlags::EXACT_1D_EQUIV.0
+    } else {
+        let mut bits = 0u16;
+        if has_internal_gaps {
+            bits |= P3dJoinFlags::HAS_INTERNAL_GAPS.0;
+        }
+        if is_near_exact_mutant {
+            bits |= P3dJoinFlags::NEAR_EXACT_MUTANT.0;
+        }
+        if is_partial_seq_subspan {
+            bits |= P3dJoinFlags::PARTIAL_SEQ_SUBSPAN.0;
+        }
+        bits
+    };
+
+    let win = CertifiedChainJoinWindow {
+        seq_start_0based: u16::try_from(seq_start).ok()?,
+        chain_start_0based: u16::try_from(c_start).ok()?,
+        chain_atom_len: u16::try_from(atom_len).ok()?,
+        flags: P3dJoinFlags(raw_flags),
+    };
+    Some((win, matches, coord_drift))
+}
+
+/// Certifies a gap-stepped, N/C-expression-tag-trimmed (`0..=64 aa`) homologous alignment window
+/// between `input.target_seq` and `input.chain_residues` (`100%` identity for predicted chains,
+/// `>= 95%` identity for experimental chains over `>= min(20, min(target_len, chain_len))` modeled
+/// residues), returning `None` on non-homologous secondary-accession collisions (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
+#[must_use]
+pub fn certify_homologous_chain_window(
+    input: ChainHomologyMatchInput<'_>,
+) -> Option<CertifiedChainJoinWindow> {
+    let target_len = input.target_seq.len();
+    let full_len = input.chain_residues.len();
+    if target_len == 0 || full_len == 0 {
+        return None;
+    }
+    let canon_gaps = canonicalize_polymer_gap_runs(input.chain_gap_runs, full_len);
+    let poly_offsets: Vec<i64> = (0..full_len)
+        .map(|k| {
+            i64::try_from(polymer_offset_0based_slice(canon_gaps.as_ref(), k)).unwrap_or(i64::MAX)
+        })
+        .collect();
+
+    // Fast path: untagged full-length exact 1D match with zero gaps (`span_start == 0` AFDB/SProt common case).
+    if input.explicit_domain_1based.is_none()
+        && full_len == target_len
+        && canon_gaps.is_empty()
+        && input.chain_residues == input.target_seq
+    {
+        return Some(CertifiedChainJoinWindow {
+            seq_start_0based: 0,
+            chain_start_0based: 0,
+            chain_atom_len: u16::try_from(full_len).ok()?,
+            flags: P3dJoinFlags::EXACT_1D_EQUIV,
+        });
+    }
+
+    let mut diags = Vec::with_capacity(32);
+    collect_candidate_homology_diagonals(&input, &poly_offsets, &mut diags);
+
+    let mut best: Option<(CertifiedChainJoinWindow, usize, i64)> = None;
+    for diag in diags {
+        if let Some(cand) =
+            evaluate_homology_diagonal(&input, &poly_offsets, canon_gaps.as_ref(), diag)
+        {
+            let replace = match best {
+                None => true,
+                Some((prev_w, prev_m, prev_d)) => {
+                    let cand_full = !cand.0.flags.is_partial_seq_subspan();
+                    let prev_full = !prev_w.flags.is_partial_seq_subspan();
+                    if input.explicit_domain_1based.is_some() {
+                        (
+                            cand_full,
+                            core::cmp::Reverse(cand.2),
+                            cand.1,
+                            core::cmp::Reverse(cand.0.chain_start_0based),
+                        ) > (
+                            prev_full,
+                            core::cmp::Reverse(prev_d),
+                            prev_m,
+                            core::cmp::Reverse(prev_w.chain_start_0based),
+                        )
+                    } else {
+                        (
+                            cand_full,
+                            cand.1,
+                            core::cmp::Reverse(cand.2),
+                            core::cmp::Reverse(cand.0.chain_start_0based),
+                        ) > (
+                            prev_full,
+                            prev_m,
+                            core::cmp::Reverse(prev_d),
+                            core::cmp::Reverse(prev_w.chain_start_0based),
+                        )
+                    }
+                }
+            };
+            if replace {
+                best = Some(cand);
+            }
+        }
+    }
+    best.map(|(w, _, _)| w)
 }
 
 /// Zero-allocation borrowed decomposition of a `.pvault` sequence accession (e.g. `"UniRef100_P0A6F5"`,

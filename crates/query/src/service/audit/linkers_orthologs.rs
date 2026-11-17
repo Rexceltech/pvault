@@ -312,17 +312,22 @@ impl<S: VaultStorage> VaultService<S> {
         let Some(pid) = dom.protein_id_for_seq(seq_id) else {
             return Vec::new();
         };
-        let dom_sids = dom.protein_domains(pid);
-        if dom_sids.len() < 2 {
+        let locus_range = dom.protein_locus_range(pid);
+        if locus_range.len() < 2 {
             return Vec::new();
         }
-        dom_sids
-            .iter()
-            .filter_map(|&raw_sid| {
-                let sid = SeqId::new(raw_sid)?;
-                let (s, e) = dom.domain_bounds_for_seq(sid)?;
+        let all_loci = dom.loci();
+        let umask = self.universe_mask();
+        locus_range
+            .filter_map(|locus_idx| {
+                let locus = all_loci.get(locus_idx)?;
+                let (sid, Some(cspan)) =
+                    dom.resolve_active_locus_for_mask(locus_idx, locus, umask)?
+                else {
+                    return None;
+                };
                 Some(ResolvedDomainRecord {
-                    canon_span_1based: [s.get(), e.get()],
+                    canon_span_1based: [cspan.start_1based(), cspan.end_1based()],
                     seq_id: Some(sid),
                 })
             })
@@ -485,7 +490,9 @@ impl<S: VaultStorage> VaultService<S> {
         if range.is_empty() {
             return Vec::new();
         }
-        let q_bio = BiophysicsSummaryDto::from_residues(query_residues);
+        let q_bio = BiophysicsSummaryDto::from_polypeptide(
+            pvault_core::types::PolypeptideSlice::full_length(query_residues),
+        );
         let q_len = u32::try_from(query_residues.len()).unwrap_or(u32::MAX);
         let first_raw_sid = range.start;
         let mut cluster_cache = None;
@@ -532,9 +539,8 @@ impl<S: VaultStorage> VaultService<S> {
             if actual_len * 100 < q_len * 85 || actual_len * 100 > q_len * 115 {
                 continue;
             }
-            let bio = BiophysicsSummaryDto::from_residues_with_termini(
-                &seq_scratch,
-                pvault_core::types::SequenceTermini::BOTH_INTACT,
+            let bio = BiophysicsSummaryDto::from_polypeptide(
+                pvault_core::types::PolypeptideSlice::full_length(&seq_scratch),
             );
             if is_non_improving_backup_ortholog(&q_bio, &bio) {
                 continue;

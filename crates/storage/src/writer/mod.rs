@@ -960,8 +960,6 @@ impl VaultWriter {
             return Ok(());
         }
         let pdom_path = dom_sidecar_companion_path(target_path);
-        let pdom_tmp = staging_path(&pdom_path);
-        let pdom_guard = StagingTargetGuard::new_file(pdom_tmp.clone());
         let pdom_bytes = build_dom_sidecar_bytes_with_proteins(
             written_header,
             &assembled.domain_bounds,
@@ -970,11 +968,7 @@ impl VaultWriter {
             &assembled.seq_to_protein_id,
             assembled.num_proteins,
         );
-        fs::write(&pdom_tmp, &pdom_bytes)?;
-        fs::rename(&pdom_tmp, &pdom_path)?;
-        crate::spool::sync_parent_dir(&pdom_path);
-        pdom_guard.disarm();
-        Ok(())
+        crate::pdom::write_pdom_sidecar_atomic(&pdom_path, &pdom_bytes)
     }
 
     fn write_monolithic(

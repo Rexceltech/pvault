@@ -1,18 +1,19 @@
 //! Persistent Self-Validating `.p3djoin` Sidecar Cache (`pvault_query::service::p3d_join_cache`).
 //!
 //! Architecture & Invariants:
-//! - Stores `P3dJoinEntry` (`12 bytes` aligned to `4 bytes`) records sorted by `(pvault_seq_id, chain_id)`
-//!   with deduplicated `(pvault_seq_id, chain_id)` pairs to preserve multi-chain runs for existential
-//!   3D predicate evaluation (`INV-P1-ORDER`).
-//! - Decouples 3D join admission (`slice_len == 0` for unanchored subfragments) from 1D fast-path
-//!   eligibility (`slice_len > 0` for full-length and Pfam `ACC/start-end` domain matches, `INV-P1-EQUIV`).
-//! - Persists to `<vault>.p3djoin` via `<vault>.p3djoin.tmp.<pid>.<atomic_nonce>` + atomic `rename`,
-//!   validating parent `.pvault` and `.p3d` header/metadata CRC32C checksums (`INV-P1-SIDECAR-BIND`).
+//! - Stores `P3dJoinEntry` (`16 bytes` aligned to `16 bytes`, `4` per `64 B` cache line) records sorted
+//!   by `(pvault_seq_id, chain_id)` with deduplicated `(pvault_seq_id, chain_id)` pairs (`INV-P1-ORDER`,
+//!   `INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
+//! - Separates certified 3D homology windows (`chain_atom_len > 0` for all entries) from strict 1D
+//!   fast-path equivalence (`flags.is_exact_1d_equiv()`, `INV-P1-EQUIV`).
+//! - Persists crash-safely via `<vault>.p3djoin.tmp.<pid>.<nonce>` + `BufWriter::flush()` +
+//!   `File::sync_all()` + `std::fs::rename` + `sync_parent_dir` (`INV-PVAULT-DEPLOY-3`, `INV-P1-SIDECAR-BIND`).
 
 use crate::reader::VaultReader;
 use memmap2::Mmap;
 use pvault_core::types::{P3dChainId, P3dSectionKind, SectionKind, SeqId};
 use pvault_storage::backend::VaultStorage;
+pub use pvault_storage::p3d::{CertifiedChainJoinWindow, P3dJoinFlags};
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use roaring::RoaringBitmap;
 use std::fs::File;
@@ -25,8 +26,8 @@ use std::sync::{Arc, OnceLock};
 /// Magic bytes for the persistent bidirectional `.p3djoin` sidecar header (`"P3DJOIN2"`, `INV-P3DJOIN-BIDIRECTIONAL`).
 pub const P3D_JOIN_MAGIC: [u8; 8] = *b"P3DJOIN2";
 
-/// Format version for bidirectional `.p3djoin` sidecars (`7`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`, `INV-P3D-SUBCHAIN-SPAN-START-1` & `INV-P1-EQUIV-PARTIAL-CHAIN-2`).
-pub const P3D_JOIN_VERSION: u32 = 7;
+/// Format version for bidirectional 16-byte `.p3djoin` sidecars (`8`, `INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
+pub const P3D_JOIN_VERSION: u32 = 8;
 
 /// Controls how [`super::VaultService`] initializes its `.p3djoin` cross-vault join index (`INV-P3DJOIN-SERVER-FAILFAST-3`).
 #[repr(u8)]
@@ -55,94 +56,138 @@ pub struct P3dJoinSidecarRefreshStats {
 
 static TEMP_FILE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-/// 12-byte span-aware cross-vault join entry mapping a `.pvault` sequence (`pvault_seq_id`)
-/// to a `.p3d` chain (`chain_id`) and its optional anchored 1D coordinate window
-/// (`[chain_start_0based .. chain_start_0based + slice_len)`).
-///
-/// When `slice_len == 0`, the join is an `UnanchoredSubfragment` (eligible for `has_3d` / `plddt`
-/// metadata predicates, while 1D motif evaluation falls back to `.pvpack` delta decoding).
-#[repr(C)]
+/// 16-byte cache-line-aligned (`4` per `64 B`) certified cross-vault join entry mapping a `.pvault`
+/// sequence (`pvault_seq_id`) to a `.p3d` chain (`chain_id`) and its verified homologous coordinate
+/// window (`seq_start_0based`, `[chain_start_0based .. chain_start_0based + chain_atom_len)`, `flags`,
+/// `INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
+#[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct P3dJoinEntry {
     pub pvault_seq_id: u32,
     pub chain_id: P3dChainId,
+    pub seq_start_0based: u16,
     pub chain_start_0based: u16,
-    pub slice_len: u16,
+    pub chain_atom_len: u16,
+    pub flags: P3dJoinFlags,
 }
 
-const _: () = assert!(core::mem::size_of::<P3dJoinEntry>() == 12);
-const _: () = assert!(core::mem::align_of::<P3dJoinEntry>() == 4);
+const _: () = assert!(core::mem::size_of::<P3dJoinEntry>() == 16);
+const _: () = assert!(core::mem::align_of::<P3dJoinEntry>() == 16);
 
 impl P3dJoinEntry {
-    /// Creates an anchored `P3dJoinEntry` with validated 0-based start offset and non-zero slice length.
+    /// Creates an exact 1D-equivalent `P3dJoinEntry` (`seq_start_0based = 0`, `EXACT_1D_EQUIV`, `INV-P1-EQUIV`).
+    #[inline]
+    #[must_use]
+    pub const fn exact_1d_equiv(
+        pvault_seq_id: u32,
+        chain_id: P3dChainId,
+        chain_start_0based: u16,
+        chain_atom_len: u16,
+    ) -> Self {
+        Self {
+            pvault_seq_id,
+            chain_id,
+            seq_start_0based: 0,
+            chain_start_0based,
+            chain_atom_len,
+            flags: P3dJoinFlags::EXACT_1D_EQUIV,
+        }
+    }
+
+    /// Constructs a `P3dJoinEntry` from a [`CertifiedChainJoinWindow`].
+    #[inline]
+    #[must_use]
+    pub const fn from_certified(
+        pvault_seq_id: u32,
+        chain_id: P3dChainId,
+        win: CertifiedChainJoinWindow,
+    ) -> Self {
+        Self {
+            pvault_seq_id,
+            chain_id,
+            seq_start_0based: win.seq_start_0based,
+            chain_start_0based: win.chain_start_0based,
+            chain_atom_len: win.chain_atom_len,
+            flags: win.flags,
+        }
+    }
+
+    /// Alias for [`Self::exact_1d_equiv`] used by exact full/domain constructors.
     #[inline]
     #[must_use]
     pub const fn anchored(
         pvault_seq_id: u32,
         chain_id: P3dChainId,
         chain_start_0based: u16,
-        slice_len: u16,
+        chain_atom_len: u16,
     ) -> Self {
-        Self {
-            pvault_seq_id,
-            chain_id,
-            chain_start_0based,
-            slice_len,
-        }
+        Self::exact_1d_equiv(pvault_seq_id, chain_id, chain_start_0based, chain_atom_len)
     }
 
-    /// Creates an unanchored `P3dJoinEntry` (`slice_len = 0`) for a subfragment without explicit domain coordinates.
+    /// Returns `true` iff this entry is certified `100%` 1D-equivalent (`EXACT_1D_EQUIV`, `seq_start_0based == 0`,
+    /// zero gaps, zero point mutations, `chain_atom_len == seq_len`, `INV-P1-EQUIV`).
     #[inline]
     #[must_use]
-    pub const fn unanchored(pvault_seq_id: u32, chain_id: P3dChainId) -> Self {
-        Self {
-            pvault_seq_id,
-            chain_id,
-            chain_start_0based: 0,
-            slice_len: 0,
-        }
+    pub const fn is_exact_1d_equiv(&self) -> bool {
+        self.flags.is_exact_1d_equiv()
     }
 
-    /// Returns `true` if this entry carries an anchored 1D coordinate window (`slice_len > 0`).
+    /// Computes the tag-free canonical `0-based` origin on the parent protein (`explicit_domain_start_0based + seq_start_0based`).
     #[inline]
     #[must_use]
-    pub const fn is_anchored(&self) -> bool {
-        self.slice_len > 0
+    pub const fn canonical_origin_0based(&self, explicit_domain_start_0based: u16) -> u16 {
+        explicit_domain_start_0based.saturating_add(self.seq_start_0based)
     }
 
     #[inline]
     #[must_use]
-    pub const fn to_le_bytes(self) -> [u8; 12] {
+    pub const fn to_le_bytes(self) -> [u8; 16] {
         let s = self.pvault_seq_id.to_le_bytes();
         let c = self.chain_id.get().to_le_bytes();
-        let st = self.chain_start_0based.to_le_bytes();
-        let ln = self.slice_len.to_le_bytes();
+        let sq = self.seq_start_0based.to_le_bytes();
+        let cs = self.chain_start_0based.to_le_bytes();
+        let ln = self.chain_atom_len.to_le_bytes();
+        let fl = self.flags.raw().to_le_bytes();
         [
-            s[0], s[1], s[2], s[3], c[0], c[1], c[2], c[3], st[0], st[1], ln[0], ln[1],
+            s[0], s[1], s[2], s[3], c[0], c[1], c[2], c[3], sq[0], sq[1], cs[0], cs[1], ln[0],
+            ln[1], fl[0], fl[1],
         ]
     }
 
     #[inline]
     #[must_use]
-    pub const fn seq_id_from_le_chunk(b: [u8; 12]) -> u32 {
+    pub const fn seq_id_from_le_chunk(b: [u8; 16]) -> u32 {
         u32::from_le_bytes([b[0], b[1], b[2], b[3]])
     }
 
     #[inline]
     #[must_use]
-    pub const fn from_le_bytes(b: [u8; 12]) -> Option<Self> {
+    pub const fn from_le_bytes(b: [u8; 16]) -> Option<Self> {
         let pvault_seq_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let raw_cid = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
         let Some(chain_id) = P3dChainId::new(raw_cid) else {
             return None;
         };
-        let chain_start_0based = u16::from_le_bytes([b[8], b[9]]);
-        let slice_len = u16::from_le_bytes([b[10], b[11]]);
+        let seq_start_0based = u16::from_le_bytes([b[8], b[9]]);
+        let chain_start_0based = u16::from_le_bytes([b[10], b[11]]);
+        let chain_atom_len = u16::from_le_bytes([b[12], b[13]]);
+        if chain_atom_len == 0
+            || (chain_start_0based as u32) + (chain_atom_len as u32) > (u16::MAX as u32) + 1
+            || (seq_start_0based as u32) + (chain_atom_len as u32) > (u16::MAX as u32) + 1
+        {
+            return None;
+        }
+        let raw_flags = u16::from_le_bytes([b[14], b[15]]);
+        let Some(flags) = P3dJoinFlags::from_raw_checked(raw_flags, seq_start_0based) else {
+            return None;
+        };
         Some(Self {
             pvault_seq_id,
             chain_id,
+            seq_start_0based,
             chain_start_0based,
-            slice_len,
+            chain_atom_len,
+            flags,
         })
     }
 }
@@ -152,8 +197,8 @@ impl P3dJoinEntry {
 pub enum P3dJoinEntriesView<'a> {
     /// Eagerly decoded `P3dJoinEntry` slice (in-memory build or small sidecar).
     Decoded(&'a [P3dJoinEntry]),
-    /// Zero-copy 12-byte little-endian records directly inside the `.p3djoin` `Mmap`.
-    RawChunks(&'a [[u8; 12]]),
+    /// Zero-copy 16-byte little-endian records directly inside the `.p3djoin` `Mmap` at offset `64`.
+    RawChunks(&'a [[u8; 16]]),
 }
 
 /// Zero-copy / lazily-materialized sorted `P3dJoinEntry` table (`INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
@@ -226,8 +271,8 @@ impl P3dJoinEntries {
                 if let Some(b) = decoded.get() {
                     return P3dJoinEntriesView::Decoded(b);
                 }
-                let end = 64 + entries_count * 12;
-                let chunks = mmap[64..end].as_chunks::<12>().0;
+                let end = 64 + entries_count * 16;
+                let chunks = mmap[64..end].as_chunks::<16>().0;
                 P3dJoinEntriesView::RawChunks(chunks)
             }
         }
@@ -287,11 +332,11 @@ impl P3dJoinEntries {
         gallop_find_slice_by(rem, raw_id, |e| e.pvault_seq_id)
     }
 
-    /// Advances within a non-empty raw 12-byte little-endian `.p3djoin` chunk sub-slice via $O(1)$
+    /// Advances within a non-empty raw 16-byte little-endian `.p3djoin` chunk sub-slice via $O(1)$
     /// amortized exponential gallop + binary search to the relative offset of the first entry with `pvault_seq_id >= raw_id`.
     #[inline]
     #[must_use]
-    pub fn gallop_find_raw_chunks(rem: &[[u8; 12]], raw_id: u32) -> usize {
+    pub fn gallop_find_raw_chunks(rem: &[[u8; 16]], raw_id: u32) -> usize {
         gallop_find_slice_by(rem, raw_id, |&ch| P3dJoinEntry::seq_id_from_le_chunk(ch))
     }
 
@@ -304,8 +349,8 @@ impl P3dJoinEntries {
                 entries_count,
                 decoded,
             } => decoded.get_or_init(|| {
-                let end = 64 + entries_count * 12;
-                let chunks = mmap[64..end].as_chunks::<12>().0;
+                let end = 64 + entries_count * 16;
+                let chunks = mmap[64..end].as_chunks::<16>().0;
                 chunks
                     .iter()
                     .copied()
@@ -537,7 +582,8 @@ pub const MAX_FULL_VALIDATE_P3DJOIN_ENTRIES: usize = 1_024;
 fn entry_within_parent_bounds(entry: P3dJoinEntry, stamp: &P3dJoinParentStamp) -> bool {
     u64::from(entry.pvault_seq_id) < stamp.pvault_num_seqs
         && u64::from(entry.chain_id.get()) < stamp.p3d_num_chains
-        && (entry.is_anchored() || entry.chain_start_0based == 0)
+        && entry.chain_atom_len > 0
+        && P3dJoinFlags::from_raw_checked(entry.flags.raw(), entry.seq_start_0based).is_some()
 }
 
 enum ValidatedP3dJoinEntries {
@@ -550,7 +596,7 @@ fn validate_p3djoin_entries(
     expected_entries_crc32c: u32,
     stamp: &P3dJoinParentStamp,
 ) -> Option<ValidatedP3dJoinEntries> {
-    let (chunks, rem) = entries_bytes.as_chunks::<12>();
+    let (chunks, rem) = entries_bytes.as_chunks::<16>();
     if !rem.is_empty() {
         return None;
     }
@@ -641,7 +687,6 @@ fn serialize_dual_p3djoin_bitmaps(
 pub fn try_load_p3djoin_sidecar(
     sidecar_path: &Path,
     stamp: &P3dJoinParentStamp,
-    chain_lengths: &RoaringBitmap,
 ) -> Option<super::P3dJoinIndex> {
     let file = File::open(sidecar_path).ok()?;
     let file_len = file.metadata().ok()?.len();
@@ -678,7 +723,7 @@ pub fn try_load_p3djoin_sidecar(
 
     let entries_count = usize::try_from(hdr.entries_count).ok()?;
     let p3d_num_chains = usize::try_from(hdr.p3d_num_chains).ok()?;
-    let entries_end = 64usize.checked_add(entries_count.checked_mul(12)?)?;
+    let entries_end = 64usize.checked_add(entries_count.checked_mul(16)?)?;
     let chain_to_seq_offset = align_up_64(entries_end)?;
     let chain_to_seq_byte_len = p3d_num_chains.checked_mul(4)?;
     let bitmaps_offset = chain_to_seq_offset.checked_add(chain_to_seq_byte_len)?;
@@ -712,15 +757,15 @@ pub fn try_load_p3djoin_sidecar(
     Some(super::P3dJoinIndex {
         acc_matches,
         clusters_with_3d,
-        chain_lengths: chain_lengths.clone(),
         seq_to_chain,
         chain_to_seq_id,
         has_multi_chain_seqs,
     })
 }
 
-/// Atomically persists a [`super::P3dJoinIndex`] to `<vault>.p3djoin` via `<vault>.p3djoin.tmp.<pid>.<nonce>`
-/// and returns the written sidecar size in bytes (`INV-PVAULT-DEPLOY-3`, `INV-P3DJOIN-SERVER-FAILFAST-3`).
+/// Atomically persists a [`super::P3dJoinIndex`] to `<vault>.p3djoin` via `<vault>.p3djoin.tmp.<pid>.<nonce>`,
+/// `BufWriter::flush()`, `File::sync_all()`, `std::fs::rename`, and `sync_parent_dir`
+/// (`INV-PVAULT-DEPLOY-3`, `INV-P3DJOIN-SERVER-FAILFAST-3`).
 pub fn save_p3djoin_sidecar(
     sidecar_path: &Path,
     stamp: &P3dJoinParentStamp,
@@ -745,7 +790,7 @@ pub fn save_p3djoin_sidecar(
             serialize_dual_p3djoin_bitmaps(&join_idx.acc_matches, &join_idx.clusters_with_3d)?;
         let bitmap_crc32c = crc32c::crc32c(&bitmap_bytes);
 
-        let mut entries_bytes = Vec::with_capacity(join_idx.seq_to_chain.len().saturating_mul(12));
+        let mut entries_bytes = Vec::with_capacity(join_idx.seq_to_chain.len().saturating_mul(16));
         match join_idx.seq_to_chain.view() {
             P3dJoinEntriesView::Decoded(entries) => {
                 for entry in entries {
@@ -792,9 +837,15 @@ pub fn save_p3djoin_sidecar(
         writer.write_all(chain_to_seq_bytes)?;
         writer.write_all(&bitmap_bytes)?;
         writer.flush()?;
+        let flushed_file = writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        flushed_file.sync_all()?;
+        drop(flushed_file);
         let total_bytes =
             (chain_to_seq_offset + chain_to_seq_bytes.len() + bitmap_bytes.len()) as u64;
         std::fs::rename(&tmp_path, sidecar_path)?;
+        pvault_storage::spool::sync_parent_dir(sidecar_path);
         Ok(total_bytes)
     })();
 
@@ -863,15 +914,13 @@ mod tests {
         let idx_1to1 = super::super::P3dJoinIndex {
             acc_matches: acc_matches.clone(),
             clusters_with_3d: clusters_with_3d.clone(),
-            chain_lengths: RoaringBitmap::new(),
             seq_to_chain: P3dJoinEntries::from_boxed(seq_to_chain.clone().into_boxed_slice()),
             chain_to_seq_id: P3dChainToSeqMap::from_boxed(chain_to_seq.clone().into_boxed_slice()),
             has_multi_chain_seqs: false,
         };
         try_save_p3djoin_sidecar(&sidecar, &stamp, &idx_1to1);
 
-        let loaded_1to1 =
-            try_load_p3djoin_sidecar(&sidecar, &stamp, &RoaringBitmap::new()).expect("load 1:1");
+        let loaded_1to1 = try_load_p3djoin_sidecar(&sidecar, &stamp).expect("load 1:1");
         assert!(!loaded_1to1.has_multi_chain_seqs);
         assert_eq!(loaded_1to1.clusters_with_3d, clusters_with_3d);
         assert_eq!(loaded_1to1.seq_to_chain.len(), seq_to_chain.len());
@@ -920,15 +969,13 @@ mod tests {
         let idx_multi = super::super::P3dJoinIndex {
             acc_matches,
             clusters_with_3d,
-            chain_lengths: RoaringBitmap::new(),
             seq_to_chain: P3dJoinEntries::from_boxed(seq_to_chain.into_boxed_slice()),
             chain_to_seq_id: P3dChainToSeqMap::from_boxed(chain_to_seq.into_boxed_slice()),
             has_multi_chain_seqs: true,
         };
         try_save_p3djoin_sidecar(&sidecar, &stamp, &idx_multi);
 
-        let loaded_multi =
-            try_load_p3djoin_sidecar(&sidecar, &stamp, &RoaringBitmap::new()).expect("load 1:N");
+        let loaded_multi = try_load_p3djoin_sidecar(&sidecar, &stamp).expect("load 1:N");
         assert!(loaded_multi.has_multi_chain_seqs);
         assert_eq!(
             loaded_multi
@@ -957,19 +1004,29 @@ mod tests {
         entries[num_entries as usize - 1] =
             P3dJoinEntry::anchored(0, P3dChainId::new(0).expect("valid"), 0, 100);
 
-        let mut raw = Vec::with_capacity(entries.len() * 12);
+        let mut raw = Vec::with_capacity(entries.len() * 16);
         for e in &entries {
             raw.extend_from_slice(&e.to_le_bytes());
         }
         let crc = crc32c::crc32c(&raw);
         assert!(validate_p3djoin_entries(&raw, crc, &stamp).is_none());
 
-        // Rejects unanchored entry (`slice_len == 0`) with dirty non-zero `chain_start_0based`
-        let dirty_small = P3dJoinEntry::anchored(0, P3dChainId::new(0).expect("valid"), 17, 0);
-        let small_raw = dirty_small.to_le_bytes();
+        // Rejects zero-length `chain_atom_len == 0`
+        let zero_len = P3dJoinEntry::anchored(0, P3dChainId::new(0).expect("valid"), 17, 0);
+        let small_raw = zero_len.to_le_bytes();
         assert!(
             validate_p3djoin_entries(&small_raw, crc32c::crc32c(&small_raw), &dummy_stamp(10, 10))
                 .is_none()
         );
+
+        // Rejects `EXACT_1D_EQUIV` combined with non-zero `seq_start_0based` or reserved flag bits
+        let mut bad_exact =
+            P3dJoinEntry::anchored(0, P3dChainId::new(0).expect("valid"), 0, 50).to_le_bytes();
+        bad_exact[8] = 3; // seq_start_0based = 3 with EXACT_1D_EQUIV!
+        assert!(P3dJoinEntry::from_le_bytes(bad_exact).is_none());
+        let mut bad_reserved =
+            P3dJoinEntry::anchored(0, P3dChainId::new(0).expect("valid"), 0, 50).to_le_bytes();
+        bad_reserved[14] = 0x80; // reserved bit 7
+        assert!(P3dJoinEntry::from_le_bytes(bad_reserved).is_none());
     }
 }

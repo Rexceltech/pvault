@@ -434,10 +434,10 @@ fn test_otsa_p31677_and_egfr_p00533_biophysics_lookup_and_p3d_join_oracle() {
     // DomainSlice P31677.1/17-453 starts with MKKLVVLLAVLLVLAFSGSAQA, which would falsely trigger
     // von Heijne SP cleavage if evaluated with INTACT_N — verify Termini::NONE suppresses SP cleavage!
     assert!(
-        BiophysicsSummaryDto::from_residues_with_termini(
+        BiophysicsSummaryDto::from_polypeptide(pvault_core::types::PolypeptideSlice::with_termini(
             &aa_vec(&otsa[16..453]),
             SequenceTermini::BOTH_INTACT,
-        )
+        ))
         .has_signal_peptide,
         "sanity check: un-gated 17-453 slice starts with synthetic SP mimic"
     );

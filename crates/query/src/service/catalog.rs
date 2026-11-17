@@ -14,7 +14,7 @@ use super::{
     federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
     federated_lookup, federated_materialize_filtered_seq_page,
     federated_resolve_domain_architecture, federated_search_3di_by_query_str,
-    federated_search_homologs, federated_search_prosite,
+    federated_search_3di_with_params, federated_search_homologs, federated_search_prosite,
 };
 use crate::reader::VaultReader;
 use core::num::NonZeroU32;
@@ -293,6 +293,17 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         limit: NonZeroU32,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
         federated_search_3di_by_query_str(&self.targets, query, min_pct_id_3di, limit)
+    }
+
+    /// Executes a 3Di structural homology search with full [`crate::reader::Structural3DiSearchParams`]
+    /// and chain-space [`MetadataFilterSpec`] pushdown across all unique `.p3d` vaults in this group.
+    pub fn search_3di_with_params(
+        &self,
+        query: &str,
+        params: &crate::reader::Structural3DiSearchParams,
+        filter: &MetadataFilterSpec,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        federated_search_3di_with_params(&self.targets, query, params, filter)
     }
 
     /// Evaluates a 4-tier [`MetadataFilterSpec`] across all member vaults in this group and returns the merged summary and sequence page.
@@ -1180,7 +1191,9 @@ mod tests {
         let raw_seq =
             "MKKLLLLLLLLLLLSTPAQAACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYGSGSGSGSGSGSGSGSGSGSGSGS";
         let residues: Vec<Residue> = raw_seq.bytes().filter_map(Residue::from_ascii).collect();
-        let crop = pvault_core::biophysics::compute_soluble_core_crop(&residues);
+        let crop = pvault_core::biophysics::compute_soluble_core_crop(
+            pvault_core::types::PolypeptideSlice::full_length(&residues),
+        );
         assert!(crop.crop_applied);
         assert_eq!(crop.signal_peptide_cleavage_pos, Some(20));
         assert_eq!(crop.recommended_start_pos, 21);

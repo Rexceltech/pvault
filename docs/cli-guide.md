@@ -1,6 +1,6 @@
 # CLI Reference & Walkthrough
 
-The `pvault` binary provides **16 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `export-pdb`, `inspect`, `audit`, `lookup`, `filter`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, and `train-3di`) for building, inspecting, searching, slicing, and serving `.pvault` and `.p3d` containers.
+The `pvault` binary provides **17 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `filter`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, and `train-3di`) for building, inspecting, searching, slicing, and serving `.pvault` and `.p3d` containers.
 
 ---
 
@@ -114,13 +114,16 @@ pvault search \
   --where "tax_id = 9606" \
   --json
 
-# Foldseek-style State3Di-v2 structural homology search against a .p3d vault
-# (supports --min-plddt for predicted folds and --max-b-factor for crystallographic models)
+# Foldseek-style State3Di-v2 structural homology search against a .p3d or .pvault
+# (supports 66-field --where, --min-pct-id [default 0], --min-pct-id-3di [default 0],
+# --min-cov, --max-e-value, --min-plddt, --max-b-factor, and --dedup-by-protein)
 pvault search \
   --vault structures.p3d \
   --chain-3d "AF-P00533-F1" \
-  --min-id 30 \
+  --where "source != 'custom'" \
+  --min-pct-id-3di 30 \
   --max-b-factor 30.0 \
+  --dedup-by-protein \
   --json
 ```
 

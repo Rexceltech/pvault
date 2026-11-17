@@ -2005,7 +2005,20 @@ impl MetadataIndex {
         &self,
         selector: &crate::taxonomy::CladeSelector,
     ) -> anyhow::Result<Arc<RoaringBitmap>> {
-        let Some(pvtax) = self.data.taxonomy.as_ref() else {
+        self.eval_clade_bitmap_with_fallback(selector, None)
+    }
+
+    /// Evaluates a taxonomic clade selector using either this index's attached `tax.pvtax` or an
+    /// explicit `fallback_pvtax` (e.g. propagated from a parent `.pvault` to `.p3d.p1d`).
+    ///
+    /// # Errors
+    /// Returns an actionable error if neither this index nor `fallback_pvtax` provides `tax.pvtax`.
+    pub fn eval_clade_bitmap_with_fallback(
+        &self,
+        selector: &crate::taxonomy::CladeSelector,
+        fallback_pvtax: Option<&crate::taxonomy::TaxPvtaxView>,
+    ) -> anyhow::Result<Arc<RoaringBitmap>> {
+        let Some(pvtax) = self.data.taxonomy.as_deref().or(fallback_pvtax) else {
             anyhow::bail!(
                 "Cannot evaluate clade filter {selector:?}: no companion tax.pvtax taxonomy side-table is loaded for this vault. Run `pvault ingest-taxonomy` to build data/tax.pvtax."
             );

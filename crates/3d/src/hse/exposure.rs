@@ -350,6 +350,7 @@ fn resolve_residue_entropies(map_buf: &EntropyMappingBuffer, i: usize) -> (f32, 
 #[derive(Copy, Clone)]
 struct ResidueHotspotMetrics {
     residue_idx: u16,
+    residue_num: u16,
     hse_up: u8,
     coord_8a: u8,
     shannon_entropy_bits: f32,
@@ -369,7 +370,7 @@ fn record_hotspot_quadrant_and_candidate(
             if is_mapped {
                 surface_hotspot_candidates.push(HotspotResidueDto {
                     residue_idx: metrics.residue_idx,
-                    residue_num: metrics.residue_idx.saturating_add(1),
+                    residue_num: metrics.residue_num,
                     hse_up: metrics.hse_up,
                     coord_8a: metrics.coord_8a,
                     shannon_entropy_bits: (metrics.shannon_entropy_bits * 1000.0).round() / 1000.0,
@@ -435,6 +436,7 @@ fn build_spatial_summary_and_hotspots(
 
     for (i, frame) in frames.iter().enumerate() {
         let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
+        let residue_pos_1based = input.atom_pos_1based(i);
         let (up, down, c8) = (frame.up, frame.down, frame.c8);
         let (h_8a, h_1d, is_mapped) = resolve_residue_entropies(map_buf, i);
         let quadrant = HotspotQuadrant::classify_pooled(h_8a, h_1d, c8, up);
@@ -443,6 +445,7 @@ fn build_spatial_summary_and_hotspots(
             is_mapped,
             ResidueHotspotMetrics {
                 residue_idx,
+                residue_num: residue_pos_1based,
                 hse_up: up,
                 coord_8a: c8,
                 shannon_entropy_bits: h_1d,
@@ -468,7 +471,7 @@ fn build_spatial_summary_and_hotspots(
                 .filter(|&r| pvault_core::is_sap_hydrophobic_patch_center(r))
         {
             sap_patch_candidates.push(SurfaceAggregationPatchDto {
-                residue_1based: residue_idx.saturating_add(1),
+                residue_1based: residue_pos_1based,
                 residue: aa.to_char(),
                 sap_8a: sap_val,
                 hse_up: up,

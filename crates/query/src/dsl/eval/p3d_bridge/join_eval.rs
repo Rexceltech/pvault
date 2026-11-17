@@ -1,16 +1,13 @@
 //! Cached `.p3djoin` and on-the-fly `.p3d` sequence projection evaluators (`pvault_query::dsl::eval::p3d_bridge::join_eval`).
 
-use bytes::Bytes;
-use pvault_core::types::{ClusterId, P3dChainId, Residue, SeqHash64, SeqId};
+use pvault_core::types::{P3dChainId, Residue, SeqId};
 use pvault_storage::metadata::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::dsl::ast::FieldPredicate;
-use crate::reader::CentroidProfile;
 use crate::service::{P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, VaultService};
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::CrossTableJoinKey;
 
 use super::bitset::{ChainPassBitset, ColdChainMemo, P3dPredicateSplit};
 use super::{P3dBaseGuarantee, P3dCandidateScope};
@@ -103,7 +100,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    pub(in crate::dsl::eval) fn eval_fused_p3d_predicates(
+    pub(crate) fn eval_fused_p3d_predicates(
         &self,
         candidates: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
@@ -150,18 +147,16 @@ impl<S: VaultStorage> VaultService<S> {
         if self.is_coindexed_p3d() {
             return Self::eval_coindexed_p3d_predicates(p3d, candidates, p3d_preds);
         }
-        let num_chains = p3d.index_view().header().num_chains;
-        let cached_p3d = self.p3d_join_bitmaps();
-
-        if num_chains > 256
-            && let Some(join_idx) = cached_p3d
-        {
+        if self.requires_p3d_join_sidecar() {
+            let Some(join_idx) = self.p3d_join_bitmaps() else {
+                return RoaringBitmap::new();
+            };
             return self.eval_fused_p3d_predicates_cached_join(
                 p3d, join_idx, candidates, p3d_preds, guarantee,
             );
         }
 
-        self.eval_small_vault_p3d_fallback(p3d, cached_p3d, candidates, p3d_preds)
+        self.eval_exempt_vault_p3d_fallback(p3d, candidates, p3d_preds)
     }
 
     fn eval_coindexed_p3d_predicates(
@@ -194,10 +189,9 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn eval_small_vault_p3d_fallback(
+    fn eval_exempt_vault_p3d_fallback(
         &self,
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
-        cached_p3d: Option<&crate::service::P3dJoinIndex>,
         candidates: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
     ) -> RoaringBitmap {
@@ -212,42 +206,28 @@ impl<S: VaultStorage> VaultService<S> {
         let p3d_view = p3d.index_view();
         let soa = p3d_view.soa_3d();
         let split = P3dPredicateSplit::from_slice(p3d_preds, Some(p3d.column_stats()));
-        let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
-        let mut seq_scratch: Vec<Residue> = Vec::new();
+        let mut run_entries = Vec::new();
+        let mut scratch_seq: Vec<Residue> = Vec::new();
+        let mut scratch_chain: Vec<Residue> = Vec::new();
         let mut refined = MonotonicRunBitmap::new();
 
         for raw_id in base {
             let Some(seq_id) = SeqId::new(raw_id) else {
                 continue;
             };
-            let Some(entry) = self.reader().seq_entry(seq_id) else {
-                continue;
-            };
-            let mut chain_ids = Vec::new();
-            if let Ok(acc) = self.reader().metadata().get_accession(seq_id) {
-                chain_ids = p3d.resolve_matching_chain_ids_for_accession(&acc, entry.seq_len);
-            }
-            if chain_ids.is_empty()
-                && cached_p3d.is_some_and(|j| j.chain_lengths.contains(u32::from(entry.seq_len)))
-                && self
-                    .reader()
-                    .decode_sequence_with_cluster_cache(
-                        seq_id,
-                        &mut cluster_cache,
-                        &mut seq_scratch,
-                    )
-                    .is_ok()
-            {
-                chain_ids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                    &seq_scratch,
-                )));
-            }
-            if chain_ids.is_empty() {
+            self.certify_exempt_p3d_entries_for_seq(
+                p3d,
+                seq_id,
+                &mut run_entries,
+                &mut scratch_seq,
+                &mut scratch_chain,
+            );
+            if run_entries.is_empty() {
                 continue;
             }
-            let matched = chain_ids
+            let matched = run_entries
                 .iter()
-                .any(|&cid| split.matches_single_chain(p3d, &p3d_view, &soa, cid));
+                .any(|e| split.matches_single_chain(p3d, &p3d_view, &soa, e.chain_id));
             if matched {
                 refined.push_monotonic(raw_id);
             }
@@ -290,7 +270,7 @@ fn project_decoded_entries_pre_evaluated(
 }
 
 fn project_raw_chunks_entries_pre_evaluated(
-    chunks: &[[u8; 12]],
+    chunks: &[[u8; 16]],
     bs: &ChainPassBitset,
 ) -> RoaringBitmap {
     if chunks.len() >= PARALLEL_JOIN_PROJECTION_MIN_ENTRIES {
@@ -366,7 +346,7 @@ fn partition_seq_to_chain_by_roaring_container(
     slices
 }
 
-fn partition_raw_chunks_by_roaring_container(chunks: &[[u8; 12]]) -> Vec<&[[u8; 12]]> {
+fn partition_raw_chunks_by_roaring_container(chunks: &[[u8; 16]]) -> Vec<&[[u8; 16]]> {
     let target_shards = (rayon::current_num_threads() * 2).clamp(4, 32);
     let step = chunks.len().div_ceil(target_shards).max(8_192);
     let mut slices = Vec::with_capacity(target_shards);
@@ -477,7 +457,7 @@ fn project_seq_to_chain_slice_pre_evaluated(
 
 fn project_raw_chunks_slice_pre_evaluated(
     bs: &ChainPassBitset,
-    slice: &[[u8; 12]],
+    slice: &[[u8; 16]],
 ) -> RoaringBitmap {
     let mut out = MonotonicRunBitmap::new();
     let mut last_matched: Option<u32> = None;
@@ -506,22 +486,12 @@ mod tests {
             let Some(cid0) = P3dChainId::new(seq_id) else {
                 continue;
             };
-            entries.push(P3dJoinEntry {
-                pvault_seq_id: seq_id,
-                chain_id: cid0,
-                chain_start_0based: 0,
-                slice_len: 100,
-            });
+            entries.push(P3dJoinEntry::exact_1d_equiv(seq_id, cid0, 0, 100));
             // Add multi-chain runs around container boundaries (65535, 65536, 131071, 131072)
             if matches!(seq_id, 65_535 | 65_536 | 131_071 | 131_072)
                 && let Some(cid1) = P3dChainId::new(seq_id + 1)
             {
-                entries.push(P3dJoinEntry {
-                    pvault_seq_id: seq_id,
-                    chain_id: cid1,
-                    chain_start_0based: 0,
-                    slice_len: 100,
-                });
+                entries.push(P3dJoinEntry::exact_1d_equiv(seq_id, cid1, 0, 100));
             }
         }
 
@@ -578,14 +548,9 @@ mod tests {
             .enumerate()
         {
             let cid = P3dChainId::new(u32::try_from(i).unwrap()).unwrap();
-            entries.push(P3dJoinEntry {
-                pvault_seq_id: seq_id,
-                chain_id: cid,
-                chain_start_0based: 0,
-                slice_len: 50,
-            });
+            entries.push(P3dJoinEntry::exact_1d_equiv(seq_id, cid, 0, 50));
         }
-        let raw_chunks: Vec<[u8; 12]> = entries.iter().map(|e| e.to_le_bytes()).collect();
+        let raw_chunks: Vec<[u8; 16]> = entries.iter().map(|e| e.to_le_bytes()).collect();
         for start in 0..entries.len() {
             let rem_e = &entries[start..];
             let rem_r = &raw_chunks[start..];

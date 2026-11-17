@@ -12,15 +12,15 @@ use crate::biophysics::composition::{
     compute_hydropathy_window_19_profile, compute_soluble_core_crop,
     compute_soluble_core_crop_ignoring_tm, compute_soluble_core_crop_with_anchors,
     count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
-    count_tm_helices_19_packed, eval_construct_topology_packed, eval_construct_topology_residues,
-    eval_terminal_biophysics_packed, eval_terminal_biophysics_residues,
-    eval_terminal_biophysics_subwindow, hydropathy_window_19_at, inferred_len_bounds_for_mw,
-    instability_index_packed_5bit, instability_index_residues, longest_idr_seg20,
-    longest_idr_seg20_packed, longest_idr_seg20_residues, max_hydropathy_window_19,
+    count_tm_helices_19_packed_with_termini, eval_construct_topology_packed_with_termini,
+    eval_construct_topology_residues, eval_terminal_biophysics_packed,
+    eval_terminal_biophysics_residues, eval_terminal_biophysics_subwindow, hydropathy_window_19_at,
+    inferred_len_bounds_for_mw, instability_index_packed_5bit, instability_index_residues,
+    longest_idr_seg20, longest_idr_seg20_packed_with_termini, max_hydropathy_window_19,
     residue_charge_ph74, signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_packed,
 };
 use crate::packed::pack_residues_5bit;
-use crate::types::Residue;
+use crate::types::{PolypeptideSlice, Residue, SequenceTermini};
 
 fn parse_seq(ascii: &str) -> Vec<Residue> {
     ascii.bytes().filter_map(Residue::from_ascii).collect()
@@ -126,14 +126,19 @@ fn test_packed_vs_residues_equivalence_across_tail_remainders() {
             "instability_index mismatch at len={len}: {ii_res} vs {ii_pck}"
         );
 
+        let sub_slice = PolypeptideSlice::full_length(sub);
         assert_eq!(
             signal_peptide_cleavage_pos(sub),
             signal_peptide_cleavage_pos_packed(&packed, sub.len()),
             "signal_peptide_cleavage_pos mismatch at len={len}"
         );
         assert_eq!(
-            count_tm_helices_19(sub),
-            count_tm_helices_19_packed(&packed, sub.len()),
+            count_tm_helices_19(sub_slice),
+            count_tm_helices_19_packed_with_termini(
+                &packed,
+                sub.len(),
+                SequenceTermini::BOTH_INTACT
+            ),
             "count_tm_helices_19 mismatch at len={len}"
         );
         assert_eq!(
@@ -142,14 +147,17 @@ fn test_packed_vs_residues_equivalence_across_tail_remainders() {
             "count_coiled_coils_28 mismatch at len={len}"
         );
         assert_eq!(
-            longest_idr_seg20(sub),
-            longest_idr_seg20_packed(&packed, sub.len()),
+            longest_idr_seg20(sub_slice),
+            longest_idr_seg20_packed_with_termini(&packed, sub.len(), SequenceTermini::BOTH_INTACT),
             "longest_idr_seg20 mismatch at len={len}"
         );
-        assert_eq!(longest_idr_seg20(sub), longest_idr_seg20_residues(sub));
         assert_eq!(
-            eval_construct_topology_residues(sub),
-            eval_construct_topology_packed(&packed, sub.len()),
+            eval_construct_topology_residues(sub_slice),
+            eval_construct_topology_packed_with_termini(
+                &packed,
+                sub.len(),
+                SequenceTermini::BOTH_INTACT
+            ),
             "eval_construct_topology mismatch at len={len}"
         );
 
@@ -212,7 +220,7 @@ fn test_subwindow_unaligned_bit_shifts_and_truncated_inputs() {
     );
     assert_eq!(instability_index_packed_5bit(&packed[..2], 20), 0.0);
     assert_eq!(
-        eval_construct_topology_packed(&packed[..2], 40),
+        eval_construct_topology_packed_with_termini(&packed[..2], 40, SequenceTermini::BOTH_INTACT),
         ConstructTopologyMetrics::default()
     );
 }
@@ -229,7 +237,7 @@ fn test_mw_bounds_hydropathy_profile_and_empty_soluble_crop() {
     assert_eq!(hydropathy_window_19_at(&[], 0), 0.0);
     assert!(compute_hydropathy_window_19_profile(&[]).is_empty());
 
-    let empty_crop: SolubleCoreCropDto = compute_soluble_core_crop(&[]);
+    let empty_crop: SolubleCoreCropDto = compute_soluble_core_crop(PolypeptideSlice::cropped(&[]));
     assert_eq!(empty_crop.recommended_start_pos, 0);
     assert_eq!(empty_crop.recommended_end_pos, 0);
     assert!(!empty_crop.crop_applied);
@@ -240,7 +248,10 @@ fn test_mw_bounds_hydropathy_profile_and_empty_soluble_crop() {
     assert_eq!(inv_anchor.start_pos, 14);
     assert_eq!(inv_anchor.end_pos, 40);
     let seq40 = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
-    let anchored = compute_soluble_core_crop_with_anchors(&seq40, &[inv_anchor]);
+    let anchored = compute_soluble_core_crop_with_anchors(
+        PolypeptideSlice::full_length(&seq40),
+        &[inv_anchor],
+    );
     let spans: &[TopologySpanDto] = &anchored.topology_spans;
     assert!(spans.is_empty());
 }
@@ -256,17 +267,18 @@ fn test_soluble_crop_ignoring_refuted_tm_preserves_cterm_metal_anchor_and_trims_
         "GSGSGSGSGSGSGSGSGSGSGSGSGSGSGS"
     );
     let seq = parse_seq(raw);
+    let seq_slice = PolypeptideSlice::full_length(&seq);
     let seq_len = u16::try_from(seq.len()).expect("fits u16");
     let cys_anchor = ProtectedCoreAnchor::metal_cluster(105, 118, seq_len);
 
-    let with_tm = compute_soluble_core_crop_with_anchors(&seq, &[cys_anchor]);
+    let with_tm = compute_soluble_core_crop_with_anchors(seq_slice, &[cys_anchor]);
     assert!(with_tm.has_any_transmembrane_span());
     assert!(
         with_tm.recommended_end_pos <= 60,
         "Unrefuted internal TM partitions before aa 61: {with_tm:?}"
     );
 
-    let ignoring_tm = compute_soluble_core_crop_ignoring_tm(&seq, &[cys_anchor]);
+    let ignoring_tm = compute_soluble_core_crop_ignoring_tm(seq_slice, &[cys_anchor]);
     assert!(
         !ignoring_tm.has_any_transmembrane_span(),
         "Refuted TM mode must suppress TransmembraneHelix spans"

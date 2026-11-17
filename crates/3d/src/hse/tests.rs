@@ -1130,3 +1130,122 @@ fn test_wave6_variable_spacer_tetrahedral_zn_cage_retains_bystander_thiol() {
         "Bystander Cys26 must remain ExposedFreeThiol while Cys20 is MetalCoordinated"
     );
 }
+
+fn build_hse_coord_mode_fixture() -> (Vec<Residue>, Vec<BackboneResidueAtoms>, Vec<bool>) {
+    let mut seq = vec![Residue::I; 32];
+    seq[1] = Residue::C;
+    seq[6] = Residue::C;
+    seq[13] = Residue::C;
+    seq[18..=24].fill(Residue::E);
+    seq[28] = Residue::H;
+    seq[29] = Residue::H;
+
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); seq.len()];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    for j in 16..32 {
+        let r = atoms[j - 16];
+        atoms[j] = BackboneResidueAtoms {
+            n: [r.n[0], r.n[1] + 6.5, r.n[2]],
+            ca: [r.ca[0], r.ca[1] + 6.5, r.ca[2]],
+            c: [r.c[0], r.c[1] + 6.5, r.c[2]],
+            o: [r.o[0], r.o[1] + 6.5, r.o[2]],
+            cb: [r.cb[0], r.cb[1] + 6.5, r.cb[2]],
+        };
+    }
+    atoms[6].cb = [atoms[1].cb[0] + 3.6, atoms[1].cb[1], atoms[1].cb[2]];
+    atoms[6].ca = [atoms[1].ca[0] + 5.2, atoms[1].ca[1], atoms[1].ca[2]];
+
+    let mut metal_mask = vec![false; 32];
+    metal_mask[28] = true;
+    metal_mask[29] = true;
+    (seq, atoms, metal_mask)
+}
+
+#[test]
+fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keeps_0based_idx() {
+    use super::dto::HseCoordinateMode;
+    use crate::nerf::PolymerGapRun;
+
+    let (seq, atoms, metal_mask) = build_hse_coord_mode_fixture();
+
+    let mut entropies = vec![0.20f32; 32];
+    entropies[5] = 1.65;
+    entropies[19] = 1.65;
+    let gaps = [PolymerGapRun::new(10, 10)];
+    let origin = 40u16;
+    let map_expected = |dense_1b: u16| -> u16 {
+        let idx0 = dense_1b - 1;
+        let gap_add = if idx0 >= 10 { 10 } else { 0 };
+        origin + idx0 + gap_add + 1
+    };
+
+    let (_, dense_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        col_entropies: Some(&entropies),
+        polymer_gap_runs: &gaps,
+        motif_metal_ligand_mask: Some(&metal_mask),
+        coord_mode: HseCoordinateMode::DenseModelAtom1Based,
+        ..HseSapInput::new(&atoms)
+    });
+    let (_, reb_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        col_entropies: Some(&entropies),
+        polymer_gap_runs: &gaps,
+        motif_metal_ligand_mask: Some(&metal_mask),
+        coord_mode: HseCoordinateMode::PolymerRebased {
+            origin_0based: origin,
+        },
+        ..HseSapInput::new(&atoms)
+    });
+
+    assert!(!dense_sum.top_surface_hotspots.is_empty());
+    assert!(!dense_sum.surface_aggregation_patches.is_empty());
+    assert!(!dense_sum.disulfide_pairs.is_empty());
+    assert!(!dense_sum.exposed_free_cysteines.is_empty());
+    assert!(!dense_sum.metal_coordinated_residues.is_empty());
+    assert!(!dense_sum.electrostatic_patches.is_empty());
+
+    for (d, r) in dense_sum
+        .top_surface_hotspots
+        .iter()
+        .zip(&reb_sum.top_surface_hotspots)
+    {
+        assert_eq!(d.residue_idx, r.residue_idx);
+        assert_eq!(r.residue_num, map_expected(d.residue_num));
+    }
+    for (d, r) in dense_sum
+        .surface_aggregation_patches
+        .iter()
+        .zip(&reb_sum.surface_aggregation_patches)
+    {
+        assert_eq!(r.residue_1based, map_expected(d.residue_1based));
+    }
+    for (d, r) in dense_sum
+        .disulfide_pairs
+        .iter()
+        .zip(&reb_sum.disulfide_pairs)
+    {
+        assert_eq!(r.res_i_1based, map_expected(d.res_i_1based));
+        assert_eq!(r.res_j_1based, map_expected(d.res_j_1based));
+    }
+    for (d, r) in dense_sum
+        .exposed_free_cysteines
+        .iter()
+        .zip(&reb_sum.exposed_free_cysteines)
+    {
+        assert_eq!(r.residue_1based, map_expected(d.residue_1based));
+    }
+    let expected_metals: Vec<u16> = dense_sum
+        .metal_coordinated_residues
+        .iter()
+        .map(|&m| map_expected(m))
+        .collect();
+    assert_eq!(reb_sum.metal_coordinated_residues, expected_metals);
+    for (d, r) in dense_sum
+        .electrostatic_patches
+        .iter()
+        .zip(&reb_sum.electrostatic_patches)
+    {
+        assert_eq!(r.residue_1based, map_expected(d.residue_1based));
+    }
+}

@@ -35,11 +35,13 @@ pub use self::catalog::{
     StructuralMetalMotifSpan, extract_curated_structural_metal_clusters,
     is_high_frequency_catalog_motif, mark_catalytic_and_cofactor_conserved_residues,
     resolve_named_motif, scan_curated_construct_liability_motifs,
-    scan_excised_terminal_functional_motifs, scan_sequence_motifs,
-    scan_sequence_motifs_with_termini, search_motif_catalog, suggest_named_motifs,
+    scan_excised_terminal_functional_motifs, scan_sequence_motifs, search_motif_catalog,
+    suggest_named_motifs,
 };
 pub use self::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
 pub use self::evaluator::*;
+/// Canonical alias for a compiled PROSITE / ELM / 3Di motif automaton (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
+pub type CompiledPrositePattern = PrositePattern;
 use self::parser::{
     branch_terminal_lower_bounds, compute_branch_composition_bounds, detect_motif_dialect,
     expand_motif_alternations, parse_3di_class, parse_sequence_branch_tokens,

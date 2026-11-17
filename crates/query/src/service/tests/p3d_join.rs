@@ -931,7 +931,7 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
         .expect("anchored join entry");
     assert_eq!(entry10.chain_id, P3dChainId::new(10).unwrap());
     assert_eq!(entry10.chain_start_0based, 4);
-    assert_eq!(entry10.slice_len, 20);
+    assert_eq!(entry10.chain_atom_len, 20);
     let p10_res = pv_reader.decode_sequence(p10_sid)?;
     let ens10 = service.resolve_sequence_ensemble_3d(p10_sid, &p10_res)?;
     assert_eq!(ens10.full_chain_len, Some(30));
@@ -942,9 +942,9 @@ fn test_rm102_rm104_bidirectional_p3djoin_and_fast_ensemble_resolution() -> anyh
     let entry_u1 = service
         .resolve_p3d_chain_for_seq(u1_sid)
         .expect("anchored subfragment join entry");
-    assert!(entry_u1.is_anchored());
+    assert!(entry_u1.is_exact_1d_equiv());
     assert_eq!(entry_u1.chain_start_0based, 4);
-    assert_eq!(entry_u1.slice_len, 20);
+    assert_eq!(entry_u1.chain_atom_len, 20);
     let u1_res = pv_reader.decode_sequence(u1_sid)?;
     let ens_u1 = service.resolve_sequence_ensemble_3d(u1_sid, &u1_res)?;
     assert_eq!(ens_u1.full_chain_len, Some(30));
@@ -1012,11 +1012,27 @@ fn test_rm45_inline_pdb_cif_3di_query_and_rm46_constellation_triad_filter() -> a
         );
     }
 
-    // 3. RM-46: Measure exact Cβ-Cβ distances in seq 0 ("CDEFGHIKLMNPQRSTVWYA") to construct a known triad
-    // In "CDEFGHIKLMNPQRSTVWYA": pos 1 is C (span pos 5 in full 30-aa chain), pos 2 is D (span pos 6), pos 5 is G (span pos 9), pos 6 is H (span pos 10).
+    // 3. RM-46: Measure exact Cβ-Cβ distances in seq 0 ("CDEFGHIKLMNPQRSTVWYA", canonical 5..=24) to construct a known triad
+    // Slice-relative 1:2 is rejected with typed OutOfCanonicalSpan; canonical 5:6,6:10 succeeds!
+    let slice_rel_err = service
+        .measure_3d_geometry(&Geometry3dQuery::new(
+            seq0,
+            VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:2")?,
+        ))
+        .expect_err("slice-relative 1:2 on 5..=24 must return OutOfCanonicalSpan");
+    assert_eq!(
+        slice_rel_err.downcast_ref::<pvault_storage::p3d::GeometryCoordError>(),
+        Some(
+            &pvault_storage::p3d::GeometryCoordError::OutOfCanonicalSpan {
+                requested_1based: 1,
+                span_start_1based: 5,
+                span_end_1based: 24,
+            }
+        )
+    );
     let geo0 = service.measure_3d_geometry(&Geometry3dQuery::new(
         seq0,
-        VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:2,2:6")?,
+        VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("5:6,6:10")?,
     ))?;
     let d_cd = geo0.pair_distances[0].cb_cb_angstroms;
     let d_dh = geo0.pair_distances[1].cb_cb_angstroms;
@@ -1462,21 +1478,23 @@ fn test_partial_chain_p3djoin_v6_mutated_domain_confinement_and_constellation_fr
     let e1 = svc_cryst
         .resolve_p3d_chain_for_seq(SeqId::new(1).unwrap())
         .expect("seq 1 joined");
-    assert!(e1.is_anchored());
-    assert_eq!((e1.chain_start_0based, e1.slice_len), (100, 100));
+    assert!(e1.is_exact_1d_equiv());
+    assert_eq!((e1.chain_start_0based, e1.chain_atom_len), (100, 100));
     let ens1 = svc_cryst.resolve_sequence_ensemble_3d(
         SeqId::new(1).unwrap(),
         &pv_reader.decode_sequence(SeqId::new(1).unwrap())?,
     )?;
     assert_eq!(ens1.span.expect("span").start().get(), 199);
 
-    // 3. seq 0 (P12345/120-219) carries crystal mutation Y->W: Stage 2 resets strictly to unanchored (0, 0),
-    //    preserving 1D motif Y match (`INV-P1-EQUIV`), confining constellation away from sibling 230S-231H-232D,
-    //    and slicing 120..=219 (`span.start == 119`) cleanly!
+    // 3. seq 0 (P12345/120-219) carries crystal mutation Y->W: Stage 2 certifies local window (20, 100)
+    //    with NEAR_EXACT_MUTANT (`!is_exact_1d_equiv()`), preserving 1D motif Y match (`INV-P1-EQUIV`),
+    //    confining constellation away from sibling 230S-231H-232D, and slicing 120..=219 (`span.start == 119`) cleanly!
     let e0 = svc_cryst
         .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
         .expect("seq 0 joined");
-    assert_eq!((e0.chain_start_0based, e0.slice_len), (0, 0));
+    assert!(!e0.is_exact_1d_equiv());
+    assert!(e0.flags.is_near_exact_mutant());
+    assert_eq!((e0.chain_start_0based, e0.chain_atom_len), (20, 100));
     let motif_y = svc_cryst.evaluate_filter_expr(&FilterExpr::parse("motif = 'Y'")?)?;
     assert!(
         motif_y.contains(0),
@@ -1504,8 +1522,8 @@ fn test_partial_chain_p3djoin_v6_mutated_domain_confinement_and_constellation_fr
     assert_eq!(ens0_cryst.span.expect("span").start().get(), 119);
     assert_eq!(ens0_cryst.chain_residues.len(), 100);
 
-    // 4. With both mutated crystal (unanchored) and wild-type AFDB (anchored at 119, len 100),
-    //    anchored wild-type AFDB entry wins sequence-exact priority (`!entry.is_anchored()` rank key)
+    // 4. With both mutated crystal (NEAR_EXACT_MUTANT) and wild-type AFDB (EXACT_1D_EQUIV at 119, len 100),
+    //    EXACT_1D_EQUIV wild-type AFDB entry wins sequence-exact priority (`!entry.is_exact_1d_equiv()` rank key)
     let _ = std::fs::remove_file(crate::service::p3djoin_companion_path(
         &tmp.path().join("wave2_pfam.pvault"),
     ));
@@ -1513,7 +1531,11 @@ fn test_partial_chain_p3djoin_v6_mutated_domain_confinement_and_constellation_fr
     let e0_both = svc_both
         .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
         .expect("joined both");
-    assert_eq!((e0_both.chain_start_0based, e0_both.slice_len), (119, 100));
+    assert!(e0_both.is_exact_1d_equiv());
+    assert_eq!(
+        (e0_both.chain_start_0based, e0_both.chain_atom_len),
+        (119, 100)
+    );
     Ok(())
 }
 
@@ -1584,7 +1606,8 @@ fn test_uniref100_mutated_experimental_and_tandem_repeat_no_hijack() -> anyhow::
     let def_e = def_svc
         .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
         .expect("joined");
-    assert_eq!((def_e.chain_start_0based, def_e.slice_len), (0, 0));
+    assert!(!def_e.is_exact_1d_equiv() && def_e.flags.is_near_exact_mutant());
+    assert_eq!((def_e.chain_start_0based, def_e.chain_atom_len), (0, 100));
     assert!(
         def_svc
             .evaluate_filter_expr(&FilterExpr::parse("motif = 'W'")?)?
@@ -1607,11 +1630,13 @@ fn test_uniref100_mutated_experimental_and_tandem_repeat_no_hijack() -> anyhow::
     let e_imm = imm_svc
         .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
         .expect("joined");
-    assert_eq!((e_imm.chain_start_0based, e_imm.slice_len), (0, 0));
+    assert!(!e_imm.is_exact_1d_equiv() && e_imm.flags.is_near_exact_mutant());
+    assert_eq!((e_imm.chain_start_0based, e_imm.chain_atom_len), (0, 100));
     let e_ubc = imm_svc
         .resolve_p3d_chain_for_seq(SeqId::new(1).unwrap())
         .expect("ubc joined");
-    assert_eq!((e_ubc.chain_start_0based, e_ubc.slice_len), (0, 0));
+    assert!(!e_ubc.is_exact_1d_equiv() && e_ubc.flags.is_near_exact_mutant());
+    assert_eq!((e_ubc.chain_start_0based, e_ubc.chain_atom_len), (0, 76));
     let ens_ubc = imm_svc.resolve_sequence_ensemble_3d(SeqId::new(1).unwrap(), &unit76)?;
     assert_eq!(
         ens_ubc.span.expect("span").start().get(),
@@ -1793,11 +1818,293 @@ fn test_uniref100_ranged_homolog_slices_join_and_anchor_without_prefix_leak() ->
     let e0 = svc
         .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
         .expect("seq 0 anchored");
-    assert_eq!((e0.chain_start_0based, e0.slice_len), (20, 60));
+    assert_eq!((e0.chain_start_0based, e0.chain_atom_len), (20, 60));
 
     let e2 = svc
         .resolve_p3d_chain_for_seq(SeqId::new(2).unwrap())
         .expect("seq 2 anchored");
-    assert_eq!((e2.chain_start_0based, e2.slice_len), (10, 61));
+    assert_eq!((e2.chain_start_0based, e2.chain_atom_len), (10, 61));
+    Ok(())
+}
+
+fn build_rpab4_guard_p3d(
+    p3d_path: &std::path::Path,
+    decoy_sub: &str,
+    cah2_mut: &str,
+    pad_chains: u32,
+) -> anyhow::Result<Arc<pvault_storage::p3d::StructureVaultReader<LocalP3dMmapStorage>>> {
+    use pvault_core::types::{
+        CanonicalSpan0, CofactorCode, ExperimentalResolution, StructureSource,
+    };
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+
+    let mut pw = StructureVaultWriter::new();
+    for (acc, sec, seq_s) in [
+        ("6F3H_Z", Some("P53803"), decoy_sub),
+        ("8GLP_S", Some("P63220"), decoy_sub),
+        ("9MUT_A", Some("P00918"), cah2_mut),
+    ] {
+        let res: Vec<Residue> = seq_s.bytes().filter_map(Residue::from_ascii).collect();
+        let ens = build_test_ensemble(&res, 0.15)?;
+        let s3di = extract_3di_sequence(&ens.state0.reconstruct_full(&res)?);
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: sec.map(str::to_owned),
+            description: format!("Chain {acc}"),
+            tax_id: TaxId::new(9606),
+            residues: res,
+            span: CanonicalSpan0::from_raw(0, 60).unwrap(),
+            resolution: ExperimentalResolution::from_hundredths(210),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 35,
+            col1_worst_quality_q: 45,
+            states_3di: s3di,
+            state0_frame: ens.state0,
+            variants: Vec::new(),
+            bound_cofactors: vec![CofactorCode::from_ascii_trimmed("ZN").unwrap()],
+            cofactor_contact_positions: vec![2, 3],
+        })?;
+    }
+    for k in 0..pad_chains {
+        push_wave2_test_chain(
+            &mut pw,
+            Wave2TestChainSpec {
+                acc: &format!("A0A99{k:05}"),
+                sec: None,
+                span_start: 0,
+                residues: decoy_sub.bytes().filter_map(Residue::from_ascii).collect(),
+                source: StructureSource::AfdbProteome,
+                res_hundredths: None,
+                quality_q: 88,
+            },
+        )?;
+    }
+    pw.finish(p3d_path)?;
+    Ok(Arc::new(StructureVaultReader::open_path(p3d_path)?))
+}
+
+#[test]
+fn test_rpab4_rs21_non_homologous_rejection_at_all_vault_sizes_and_pass3a_isolation()
+-> anyhow::Result<()> {
+    use crate::reader::LookupQuery;
+    use crate::service::MetadataFilterSpec;
+
+    let cah2_wt = "MSHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRIL";
+    let rpab4_wt = "MDDEEETYRLWKIRKTIMQLCHDRGYLVTQDELDQTLEEFKAQFGDKPSEGRPRRTDLTV";
+    let rs21_wt = "MQNDAGEFVDLYVPRKCSASNRIIGAKDHASIQMNVAEVDKVTGRFNGQFKTYAICGAIR";
+    let decoy_sub = "MHHHHHHHHWWWWWWWWCCCCCCCCGGGGGGGGTTTTTTTTAAAAAAAAVVVVVVVVLLL";
+    let mut cah2_mut_bytes = cah2_wt.as_bytes().to_vec();
+    cah2_mut_bytes[2] = b'A';
+    let cah2_mut = String::from_utf8(cah2_mut_bytes)?;
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID RPAB4_Fam\n#=GF AC PF03874.1\nsp|P53803|RPAB4_HUMAN {rpab4_wt}\n//\n# STOCKHOLM 1.0\n#=GF ID RS21_Fam\n#=GF AC PF01249.1\nsp|P63220|RS21_HUMAN {rs21_wt}\n//\n# STOCKHOLM 1.0\n#=GF ID CAH2_Fam\n#=GF AC PF00194.1\nsp|P00918|CAH2_HUMAN {cah2_wt}\n//\n",
+    );
+    let tmp = tempfile::tempdir()?;
+    let pv_path = tmp.path().join("sprot_guard.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut c| {
+        for m in &mut c.members {
+            m.termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
+        }
+        vw.add_cluster(c)
+    })?;
+    vw.finish(&pv_path)?;
+    let pv_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+
+    for &pad_chains in &[0u32, 260u32] {
+        let p3d_path = tmp.path().join(format!("guard_{pad_chains}.p3d"));
+        let p3d_reader = build_rpab4_guard_p3d(&p3d_path, decoy_sub, &cah2_mut, pad_chains)?;
+        let svc = VaultService::new(Arc::clone(&pv_reader)).with_structure_vault(p3d_reader);
+
+        let has3d_bm = svc.evaluate_filter_expr(&FilterExpr::parse("has_3d = true")?)?;
+        assert_eq!(has3d_bm.iter().collect::<Vec<_>>(), vec![2]);
+        for (sid_raw, expected_3d) in [(0u32, false), (1, false), (2, true)] {
+            let rec = &svc.lookup(LookupQuery::BySeqId(SeqId::new(sid_raw).unwrap()))?[0];
+            assert_eq!(rec.has_3d, expected_3d);
+            let cid = pvault_core::types::ClusterId::new(sid_raw).unwrap();
+            assert_eq!(svc.cluster_has_3d(cid), expected_3d);
+            let insp = svc.inspect_cluster(crate::reader::ClusterSelector::ById(cid), 5)?;
+            assert_eq!(insp.spatial_conservation.is_some(), expected_3d);
+        }
+        let zn_bm = svc.evaluate_filter_expr(&FilterExpr::parse("cofactor = 'ZN'")?)?;
+        assert_eq!(zn_bm.iter().collect::<Vec<_>>(), vec![2]);
+        let hh_bm = svc.evaluate_filter_expr(&FilterExpr::parse("triad = 'H-H:2.0..15.0'")?)?;
+        assert_eq!(hh_bm.iter().collect::<Vec<_>>(), vec![2]);
+
+        let spec_explain = MetadataFilterSpec::parse_where(Some("has_3d = true"))?;
+        let plan = svc.explain_filter_metadata(&spec_explain, None, Some("has_3d = true"));
+        assert!(!plan.short_circuited_empty);
+        assert!(plan.p3d_num_chains >= 3);
+
+        let e2 = svc
+            .resolve_p3d_chain_for_seq(SeqId::new(2).unwrap())
+            .expect("CAH2 joined");
+        assert!(!e2.is_exact_1d_equiv());
+        let motif_bm =
+            svc.evaluate_filter_expr(&FilterExpr::parse("has_3d = true AND motif = '<M-S-H-H'")?)?;
+        assert_eq!(motif_bm.iter().collect::<Vec<_>>(), vec![2]);
+    }
+    Ok(())
+}
+
+fn build_tag_gap_fixture(
+    tmp: &tempfile::TempDir,
+) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_core::types::{
+        CanonicalSpan0, CofactorCode, ExperimentalResolution, PolymerGapRun, StructureSource,
+    };
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultReader, StructureVaultWriter};
+    use std::f32::consts::PI;
+
+    let cah2_wt = "MSHHWGYGKHNGPEHWHKDFPIAKGERQSPVDIDTHTAKYDPSLKPLSVSYDQATSLRIL";
+    let pdb_6s9z_seq = format!("GSPEF{}", &cah2_wt[1..]);
+    let egfr_wt = concat!(
+        "MRPSGTAGAALLALLAALCP",
+        "ASRALEEKKVCQGTSNKLTQ",
+        "LGTFEDHFLSLQRMFNNCEV",
+        "VLGNLEITYVQRNYDLSFLK",
+        "TIQEVAGYVLIALNTVERIP",
+        "LENLQIIRGNMYYENSYALA"
+    );
+    let pdb_1m17_seq = format!("GSHMA{}{}", &egfr_wt[40..54], &egfr_wt[59..85]);
+
+    let p3d_path = tmp.path().join("tagged_gapped.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let res_6s9z: Vec<Residue> = pdb_6s9z_seq
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let ang_6s9z = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res_6s9z.len()];
+    let atoms_6s9z = synthesize_ideal_backbone(&res_6s9z, &ang_6s9z);
+    let frame_6s9z = AnchoredTorsionFrame::from_cartesian(&res_6s9z, &atoms_6s9z, None)?;
+    pw.add_chain(P3dChainInput {
+        accession: "6S9Z_A".to_owned(),
+        secondary_accession: Some("P00918".to_owned()),
+        description: "Tagged CAH2 crystal".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: res_6s9z.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(res_6s9z.len())?).unwrap(),
+        resolution: ExperimentalResolution::from_hundredths(150),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 28,
+        col1_worst_quality_q: 36,
+        states_3di: extract_3di_sequence(&atoms_6s9z),
+        state0_frame: frame_6s9z,
+        variants: Vec::new(),
+        bound_cofactors: vec![CofactorCode::from_ascii_trimmed("ZN").unwrap()],
+        cofactor_contact_positions: vec![6, 7],
+    })?;
+
+    let res_1m17: Vec<Residue> = pdb_1m17_seq
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let ang_1m17 = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res_1m17.len()];
+    let atoms_1m17 = synthesize_ideal_backbone(&res_1m17, &ang_1m17);
+    let gaps_1m17 = [PolymerGapRun {
+        atom_idx: 19,
+        missing_residues: 5,
+    }];
+    let frame_1m17 =
+        AnchoredTorsionFrame::from_cartesian_with_gaps(&res_1m17, &atoms_1m17, None, &gaps_1m17)?;
+    pw.add_chain(P3dChainInput {
+        accession: "1M17_A".to_owned(),
+        secondary_accession: Some("P00533".to_owned()),
+        description: "Tagged + gapped EGFR crystal".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: res_1m17.clone(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(res_1m17.len())?).unwrap(),
+        resolution: ExperimentalResolution::from_hundredths(260),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 44,
+        col1_worst_quality_q: 60,
+        states_3di: extract_3di_sequence(&atoms_1m17),
+        state0_frame: frame_1m17,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    pw.finish(&p3d_path)?;
+    let p3d_reader = Arc::new(StructureVaultReader::open_path(&p3d_path)?);
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID CAH2\n#=GF AC PF00194.1\nsp|P00918|CAH2_HUMAN {cah2_wt}\n//\n# STOCKHOLM 1.0\n#=GF ID EGFR\n#=GF AC PF07714.1\nsp|P00533|EGFR_HUMAN {egfr_wt}\n//\n",
+    );
+    let pv_path = tmp.path().join("sprot_tag_gap.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c))?;
+    vw.finish(&pv_path)?;
+    let pv_reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path)?)?);
+    Ok(VaultService::new(pv_reader).with_structure_vault(p3d_reader))
+}
+
+#[test]
+fn test_6s9z_reverse_tag_stripping_and_1m17_polymer_gap_geometry_coord_error() -> anyhow::Result<()>
+{
+    use pvault_storage::p3d::GeometryCoordError;
+
+    let tmp = tempfile::tempdir()?;
+    let svc = build_tag_gap_fixture(&tmp)?;
+
+    let pairs_3_4 = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("3:4")?;
+    for selector in ["P00918", "6S9Z_A"] {
+        let rep =
+            svc.measure_3d_by_accession_with_constellation(selector, pairs_3_4.clone(), None)?;
+        let cspan = rep.canonical_span.expect("canonical_span");
+        assert_eq!((cspan.start_1based(), cspan.end_1based()), (2, 60));
+        assert_eq!(rep.seq_len, 59);
+        assert_eq!(rep.cofactor_contact_positions, vec![3, 4]);
+        assert_eq!(rep.pair_distances[0].r1, 3);
+        assert_eq!(rep.pair_distances[0].r2, 4);
+    }
+    let pdb_6s9z = svc.export_pdb_by_accession("6S9Z_A", 0)?;
+    let first_atom_line = pdb_6s9z
+        .lines()
+        .find(|l| l.starts_with("ATOM  "))
+        .expect("ATOM line");
+    assert_eq!(first_atom_line[22..26].trim(), "2");
+    assert_eq!(&first_atom_line[17..20], "SER");
+
+    let pairs_across_gap = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("54:60")?;
+    let pairs_in_gap = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("56:60")?;
+    let pairs_out = VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("10:45")?;
+    for selector in ["P00533", "1M17_A"] {
+        let ok_rep = svc.measure_3d_by_accession_with_constellation(
+            selector,
+            pairs_across_gap.clone(),
+            None,
+        )?;
+        let cspan = ok_rep.canonical_span.expect("canonical_span");
+        assert_eq!((cspan.start_1based(), cspan.end_1based()), (41, 85));
+        assert_eq!(ok_rep.seq_len, 40);
+        assert_eq!(ok_rep.pair_distances[0].r1, 54);
+        assert_eq!(ok_rep.pair_distances[0].r2, 60);
+
+        let gap_err = svc
+            .measure_3d_by_accession_with_constellation(selector, pairs_in_gap.clone(), None)
+            .expect_err("gapped residue 56 must fail with UnmodeledPolymerGap");
+        assert_eq!(
+            gap_err.downcast_ref::<GeometryCoordError>(),
+            Some(&GeometryCoordError::UnmodeledPolymerGap {
+                requested_1based: 56,
+                gap_start_1based: 55,
+                gap_end_1based: 59,
+            })
+        );
+
+        let out_err = svc
+            .measure_3d_by_accession_with_constellation(selector, pairs_out.clone(), None)
+            .expect_err("out-of-span residue 10 must fail with OutOfCanonicalSpan");
+        assert_eq!(
+            out_err.downcast_ref::<GeometryCoordError>(),
+            Some(&GeometryCoordError::OutOfCanonicalSpan {
+                requested_1based: 10,
+                span_start_1based: 41,
+                span_end_1based: 85,
+            })
+        );
+    }
     Ok(())
 }

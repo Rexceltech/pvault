@@ -6,7 +6,8 @@ mod federated_filter;
 
 pub use federated::{
     CrossVaultDedupSet, federated_lookup, federated_resolve_domain_architecture,
-    federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
+    federated_search_3di_by_query_str, federated_search_3di_with_params, federated_search_homologs,
+    federated_search_prosite,
 };
 pub use federated_filter::{
     FederatedClusterFilterPageRequest, federated_explain_filter_metadata,
@@ -158,10 +159,8 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Option<SequenceLookupRecordDto> {
         let resolved = p3d.load_chain(cid).ok()?;
         let termini = resolved.termini;
-        let biophysics = pvault_core::biophysics::BiophysicsSummaryDto::from_residues_with_termini(
-            &resolved.residues,
-            termini,
-        );
+        let poly = pvault_core::types::PolypeptideSlice::with_termini(&resolved.residues, termini);
+        let biophysics = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly);
         let sequence: String = resolved
             .residues
             .iter()
@@ -171,17 +170,15 @@ impl<S: VaultStorage> VaultService<S> {
         let taxon_label = resolved
             .tax_id
             .map(|tid| p3d.metadata().taxon_display_label(tid));
-        let matched_motifs = crate::prosite::scan_sequence_motifs_with_termini(
-            &resolved.residues,
-            Some(&resolved.states_3di),
-            true,
-            termini,
-        );
+        let matched_motifs =
+            crate::prosite::scan_sequence_motifs(poly, Some(&resolved.states_3di), true);
         let seq_len = resolved.span.len_u16();
         let aligned_span = (seq_len > 0).then_some(crate::service::AlignedSpanDto {
             start: 1,
             end: seq_len,
         });
+        let canonical_span =
+            (seq_len > 0).then(|| pvault_core::types::CanonicalSpan1::from(resolved.span));
         Some(SequenceLookupRecordDto {
             vault: None,
             seq_id: cid.get(),
@@ -198,6 +195,7 @@ impl<S: VaultStorage> VaultService<S> {
             seq_len,
             termini: crate::dsl::TerminiFlagsDto::from(termini),
             aligned_span,
+            canonical_span,
             conf_count: u16::try_from(resolved.state_roles.len()).unwrap_or(1),
             has_3d: true,
             sequence,
@@ -347,7 +345,9 @@ impl<S: VaultStorage> VaultService<S> {
                 .decode_sequence_with_cluster_cache(seq_id, &mut cluster_cache, &mut seq_scratch)
                 .is_ok()
             {
-                let spans = compiled.find_all_spans_with_termini(&seq_scratch, termini);
+                let spans = compiled.find_all_spans(
+                    pvault_core::types::PolypeptideSlice::with_termini(&seq_scratch, termini),
+                );
                 verified_member_hit = !spans.is_empty();
                 motif_spans = spans
                     .into_iter()
@@ -897,12 +897,15 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Resolves N-to-C 1D multi-domain architecture for a `UniProt` stem or accession,
-    /// bridging primary accession $\leftrightarrow$ secondary mnemonic aliases across the companion `.p3d`.
+    /// bridging primary accession $\leftrightarrow$ secondary mnemonic aliases across `.pdom` CSR and companion `.p3d`.
     pub fn resolve_domain_architecture(
         &self,
         uniprot_stem: &str,
     ) -> anyhow::Result<ProteinDomainArchitecture> {
-        let arch = self.reader.resolve_domain_architecture(uniprot_stem)?;
+        let umask = self.universe_mask();
+        let arch = self
+            .reader
+            .resolve_domain_architecture_masked(uniprot_stem, umask)?;
         if !arch.bricks.is_empty() {
             return Ok(arch);
         }
@@ -914,7 +917,7 @@ impl<S: VaultStorage> VaultService<S> {
                 }
                 for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
                     if let Some(sec) = p3d.secondary_accession(cid) {
-                        let bridged = self.reader.resolve_domain_architecture(sec)?;
+                        let bridged = self.reader.resolve_domain_architecture_masked(sec, umask)?;
                         if !bridged.bricks.is_empty() {
                             return Ok(bridged);
                         }
@@ -922,7 +925,9 @@ impl<S: VaultStorage> VaultService<S> {
                     if let Some(sid) = SeqId::new(cid.get())
                         && let Ok(prim) = p3d.metadata().get_accession(sid)
                     {
-                        let bridged = self.reader.resolve_domain_architecture(&prim)?;
+                        let bridged = self
+                            .reader
+                            .resolve_domain_architecture_masked(&prim, umask)?;
                         if !bridged.bricks.is_empty() {
                             return Ok(bridged);
                         }
@@ -1007,6 +1012,79 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    pub(super) fn lookup_pvault_records_via_pdom_csr(
+        &self,
+        query: LookupQuery<'_>,
+        records: &mut Vec<crate::reader::SequenceLookupRecord>,
+    ) {
+        let (raw_probe, limit) = match query {
+            LookupQuery::ExactAccession(acc) => (acc, NonZeroU32::MIN),
+            LookupQuery::AccessionPrefix { prefix, limit } => (prefix, limit),
+            LookupQuery::AccessionStem { stem, limit } => (stem, limit),
+            LookupQuery::BySeqId(_) | LookupQuery::BySequenceHash { .. } => return,
+        };
+        let Some(dom) = self.reader.domain_sidecar() else {
+            return;
+        };
+        if !dom.has_protein_csr() {
+            return;
+        }
+        let stem = pvault_storage::pdom::extract_uniprot_protein_stem(raw_probe);
+        if stem.is_empty() {
+            return;
+        }
+        let Some(seed_sid) =
+            crate::reader::lookup::resolve_unmasked_protein_seed_seq_id(self.reader.as_ref(), stem)
+        else {
+            return;
+        };
+        let Some(pid) = dom.protein_id_for_seq(seed_sid) else {
+            return;
+        };
+        let requested_span = AccessionDomainQuery::parse(raw_probe)
+            .domain_range_1based
+            .and_then(|(s, e)| {
+                pvault_core::types::CanonicalSpan1::from_raw_1based(s.get(), e.get())
+            });
+        let umask = self.universe_mask();
+        let all_loci = dom.loci();
+        for locus_idx in dom.protein_locus_range(pid) {
+            let Some(locus) = all_loci.get(locus_idx) else {
+                continue;
+            };
+            let Some((sid, locus_span)) =
+                dom.resolve_active_locus_for_mask(locus_idx, locus, umask)
+            else {
+                continue;
+            };
+            if let Some(req_sp) = requested_span
+                && locus_span.is_none_or(|ls| {
+                    let s = ls.start_1based().max(req_sp.start_1based());
+                    let e = ls.end_1based().min(req_sp.end_1based());
+                    if e < s {
+                        return true;
+                    }
+                    let ov = u32::from(e - s) + 1;
+                    let min_len = u32::from(ls.len_u16().min(req_sp.len_u16()));
+                    ov * 2 < min_len
+                })
+            {
+                continue;
+            }
+            if let Ok(found) = self.reader.lookup_sequences(LookupQuery::BySeqId(sid)) {
+                for rec in found {
+                    if !records.iter().any(|r| r.seq_id == rec.seq_id) {
+                        records.push(rec);
+                    }
+                }
+            }
+            if records.len() >= limit.get() as usize {
+                records.truncate(limit.get() as usize);
+                break;
+            }
+        }
+    }
+
     pub(super) fn lookup_pvault_only(
         &self,
         query: LookupQuery<'_>,
@@ -1015,6 +1093,9 @@ impl<S: VaultStorage> VaultService<S> {
         let mut records = self.reader.lookup_sequences(query)?;
         if let Some(ref mask) = self.universe_mask {
             records.retain(|r| mask.contains(r.seq_id.get()));
+        }
+        if records.is_empty() {
+            self.lookup_pvault_records_via_pdom_csr(query, &mut records);
         }
         if records.is_empty()
             && let Some(ref p3d) = self.structure_vault
@@ -1034,6 +1115,8 @@ impl<S: VaultStorage> VaultService<S> {
                     .map_or(pvault_core::types::SequenceTermini::NONE, |soa| {
                         soa.seq_termini(r.seq_id.get() as usize)
                     });
+                let poly =
+                    pvault_core::types::PolypeptideSlice::with_termini(&r.residues, termini);
                 let biophysics = if r.residues.is_empty()
                     && r.seq_len > 0
                     && let Some(ref soa) = soa_opt
@@ -1046,18 +1129,10 @@ impl<S: VaultStorage> VaultService<S> {
                 {
                     dto
                 } else {
-                    pvault_core::biophysics::BiophysicsSummaryDto::from_residues_with_termini(
-                        &r.residues,
-                        termini,
-                    )
+                    pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly)
                 };
                 let sequence = r.residues_ascii();
-                let matched_motifs = crate::prosite::scan_sequence_motifs_with_termini(
-                    &r.residues,
-                    None,
-                    true,
-                    termini,
-                );
+                let matched_motifs = crate::prosite::scan_sequence_motifs(poly, None, true);
                 let taxon_label = r.tax_id.map(|tid| meta_index.taxon_display_label(tid));
                 let has_3d = self.has_3d_for_seq(r.seq_id);
                 SequenceLookupRecordDto {
@@ -1076,6 +1151,7 @@ impl<S: VaultStorage> VaultService<S> {
                     seq_len: r.seq_len,
                     termini: crate::dsl::TerminiFlagsDto::from(termini),
                     aligned_span: r.aligned_span.map(crate::service::AlignedSpanDto::from),
+                    canonical_span: r.canonical_span,
                     conf_count: u16::from(has_3d),
                     has_3d,
                     sequence,

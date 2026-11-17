@@ -276,14 +276,16 @@ pub fn federated_resolve_domain_architecture<S: VaultStorage, N: AsRef<str> + Sy
     }
 
     bricks.sort_unstable_by(|a, b| {
+        let ua = a.residue_span.is_none();
+        let ub = b.residue_span.is_none();
         let (sa, ea) = a
             .residue_span
             .map_or((0, a.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
         let (sb, eb) = b
             .residue_span
             .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
-        (sa, ea)
-            .cmp(&(sb, eb))
+        (ua, sa, ea)
+            .cmp(&(ub, sb, eb))
             .then_with(|| a.vault.cmp(&b.vault))
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
             .then_with(|| a.seq_id.cmp(&b.seq_id))
@@ -606,6 +608,11 @@ fn partition_dto_domain_leaders_first(hits: &mut [HomologClusterHitDto]) {
     }
 }
 
+struct P3dServiceGroup<'a, S: VaultStorage> {
+    primary: &'a VaultService<S>,
+    siblings: Vec<&'a VaultService<S>>,
+}
+
 /// Federated 3Di structural homology search across multiple `.pvault` services, deduplicating
 /// shared `.p3d` structure readers via `Arc::ptr_eq` (`INV-P3D-DEDUP`) so each `.p3d` is scanned at most once.
 pub fn federated_search_3di_by_query_str<S: VaultStorage, N: AsRef<str> + Sync>(
@@ -614,74 +621,91 @@ pub fn federated_search_3di_by_query_str<S: VaultStorage, N: AsRef<str> + Sync>(
     min_pct_id_3di: u8,
     limit: NonZeroU32,
 ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    let params =
+        crate::reader::Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
+    federated_search_3di_with_params(services, query, &params, &MetadataFilterSpec::default())
+}
+
+/// Federated 3Di structural homology search with full [`crate::reader::Structural3DiSearchParams`]
+/// and chain-space [`MetadataFilterSpec`] pushdown (`INV-3DI-CHAIN-FILTER-PARITY-1`).
+pub fn federated_search_3di_with_params<S: VaultStorage, N: AsRef<str> + Sync>(
+    services: &[(N, VaultService<S>)],
+    query: &str,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter: &MetadataFilterSpec,
+) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+    params.validate()?;
     if services.is_empty() {
         return Ok(Vec::new());
     }
     if services.len() == 1 {
-        return services[0]
-            .1
-            .search_3di_by_query_str(query, min_pct_id_3di, limit);
+        return services[0].1.search_3di_with_params(query, params, filter);
+    }
+    if filter.expr.has_vault_local_ordinals() {
+        anyhow::bail!(
+            "Vault-local `family_id`, `cluster_id`, `seq_id`, or `@handle` filter requires a single concrete `.pvault` target (use symbolic `family` or `accession` for federated search)"
+        );
     }
 
-    let mut unique_services: Vec<&VaultService<S>> = Vec::new();
+    let mut groups: Vec<P3dServiceGroup<'_, S>> = Vec::new();
     for (_, svc) in services {
         let Some(p3d) = svc.structure_vault() else {
             continue;
         };
-        if !unique_services.iter().any(|existing| {
-            existing
+        if let Some(existing) = groups.iter_mut().find(|g| {
+            g.primary
                 .structure_vault()
                 .is_some_and(|ex_p3d| Arc::ptr_eq(ex_p3d, p3d))
         }) {
-            unique_services.push(svc);
+            existing.siblings.push(svc);
+        } else {
+            groups.push(P3dServiceGroup {
+                primary: svc,
+                siblings: vec![svc],
+            });
         }
     }
 
-    if unique_services.is_empty() {
+    if groups.is_empty() {
         anyhow::bail!("No orthogonal .p3d structure vault is attached to any target VaultService");
     }
-    if unique_services.len() == 1 {
-        return unique_services[0].search_3di_by_query_str(query, min_pct_id_3di, limit);
+    if groups.len() == 1 {
+        return groups[0].primary.search_3di_with_sibling_services(
+            &groups[0].siblings,
+            query,
+            params,
+            filter,
+        );
     }
 
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let preencoded_inline = pvault_3d::pdb_ingest::looks_like_inline_structure_text(trimmed)
-        .then(|| pvault_3d::pdb_ingest::encode_inline_structure_query(trimmed))
-        .transpose()?;
+    let results: Vec<anyhow::Result<Vec<P3dStructuralSearchHitDto>>> = groups
+        .par_iter()
+        .map(|g| {
+            g.primary
+                .search_3di_with_sibling_services(&g.siblings, query, params, filter)
+        })
+        .collect();
 
-    let batches: Vec<Vec<P3dStructuralSearchHitDto>> = if let Some(ref inline) = preencoded_inline {
-        unique_services
-            .par_iter()
-            .map(|svc| {
-                svc.search_3di_homologs(
-                    pvault_storage::p3d::P3dStructuralQueryInput::BySequenceAnd3Di {
-                        residues: &inline.residues,
-                        states_3di: &inline.states_3di,
-                        query_frame: Some(&inline.frame),
-                    },
-                    min_pct_id_3di,
-                    limit,
-                )
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?
-    } else {
-        let results: Vec<anyhow::Result<Vec<P3dStructuralSearchHitDto>>> = unique_services
-            .par_iter()
-            .map(|svc| svc.search_3di_by_query_str(query, min_pct_id_3di, limit))
-            .collect();
-        if results.iter().all(Result::is_err) {
-            if let Some(Err(first_err)) = results.into_iter().next() {
-                return Err(first_err);
-            }
-            Vec::new()
-        } else {
-            results.into_iter().filter_map(Result::ok).collect()
+    let batches: Vec<Vec<P3dStructuralSearchHitDto>> = if results.iter().all(Result::is_err) {
+        if let Some(Err(first_err)) = results.into_iter().next() {
+            return Err(first_err);
         }
+        Vec::new()
+    } else {
+        results.into_iter().filter_map(Result::ok).collect()
     };
 
+    Ok(merge_and_dedup_federated_3di_hits(batches, params))
+}
+
+fn merge_and_dedup_federated_3di_hits(
+    batches: Vec<Vec<P3dStructuralSearchHitDto>>,
+    params: &crate::reader::Structural3DiSearchParams,
+) -> Vec<P3dStructuralSearchHitDto> {
     let mut merged: Vec<P3dStructuralSearchHitDto> = batches.into_iter().flatten().collect();
     merged.sort_unstable_by(|a, b| {
         b.tm_score
@@ -690,16 +714,43 @@ pub fn federated_search_3di_by_query_str<S: VaultStorage, N: AsRef<str> + Sync>(
             .then_with(|| b.alignment_score.cmp(&a.alignment_score))
             .then_with(|| a.chain_id.cmp(&b.chain_id))
     });
-    let cap = limit.get() as usize;
+    let cap = params.limit.get() as usize;
     let mut deduped = Vec::with_capacity(merged.len().min(cap));
-    let mut seen = CrossVaultDedupSet::with_capacity(merged.len().min(cap));
-    for hit in merged {
-        if deduped.len() >= cap {
-            break;
+    if params.dedup_by_protein {
+        let uniprot_ref = pvault_storage::metadata::global_uniprot_reference();
+        let mut seen_proteins: HashSet<String> = HashSet::with_capacity(merged.len().min(cap));
+        for hit in merged {
+            if deduped.len() >= cap {
+                break;
+            }
+            let seq_hash = {
+                use core::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                hit.accession.hash(&mut h);
+                hit.span_len.hash(&mut h);
+                h.finish()
+            };
+            let pkey = crate::reader::resolve_canonical_3di_protein_key_from_parts(
+                &hit.accession,
+                hit.secondary_accession.as_deref(),
+                None,
+                seq_hash,
+                uniprot_ref.as_deref(),
+            );
+            if seen_proteins.insert(pkey) {
+                deduped.push(hit);
+            }
         }
-        if seen.insert(&hit.accession, hit.span_len) {
-            deduped.push(hit);
+    } else {
+        let mut seen = CrossVaultDedupSet::with_capacity(merged.len().min(cap));
+        for hit in merged {
+            if deduped.len() >= cap {
+                break;
+            }
+            if seen.insert(&hit.accession, hit.span_len) {
+                deduped.push(hit);
+            }
         }
     }
-    Ok(deduped)
+    deduped
 }

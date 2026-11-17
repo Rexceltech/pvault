@@ -122,7 +122,8 @@ pub fn synthesize_variant_panel_with_context(
     if raw_residues.is_empty() {
         return Vec::new();
     }
-    let wt_gravy = BiophysicsSummaryDto::from_residues(raw_residues).gravy;
+    let full_poly = pvault_core::types::PolypeptideSlice::full_length(raw_residues);
+    let wt_gravy = BiophysicsSummaryDto::from_polypeptide(full_poly).gravy;
     let full_end = u16::try_from(raw_residues.len()).unwrap_or(u16::MAX).max(1);
     let full_span = [1u16, full_end];
     let wt_exposed_cys = ctx
@@ -177,7 +178,11 @@ fn append_cropped_core_variant(
     if end0 <= start0 {
         return;
     }
-    let cropped = &raw_residues[start0..end0];
+    let Some(variant_slice) =
+        pvault_core::types::PolypeptideSlice::full_length(raw_residues).subslice(start0..end0)
+    else {
+        return;
+    };
     let rem_cys = ctx.surface_audit.map_or(0usize, |s| {
         s.exposed_free_cysteines
             .iter()
@@ -203,7 +208,7 @@ fn append_cropped_core_variant(
         mutations_applied: Vec::new(),
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_cys,
-        variant_residues: cropped,
+        variant_slice,
     }));
 }
 
@@ -254,7 +259,7 @@ fn append_cys_scrubbed_variant(
         mutations_applied: mut_labels,
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_exposed,
-        variant_residues: &mutated,
+        variant_slice: pvault_core::types::PolypeptideSlice::full_length(&mutated),
     }));
 }
 
@@ -326,13 +331,14 @@ fn append_pross_variants(
                 ctx.full_span,
                 &cons_seq,
             ),
-            variant_residues: &cons_seq,
+            variant_slice: pvault_core::types::PolypeptideSlice::full_length(&cons_seq),
         }));
     }
 
     if pross_mutations.len() >= 4 {
         let agg_slice = &pross_mutations[..pross_mutations.len().min(8)];
         let mut span = ctx.full_span;
+        let mut agg_termini = pvault_core::types::SequenceTermini::BOTH_INTACT;
         let crop = ctx.soluble_core_crop;
         if crop.crop_applied {
             let s0 = usize::from(crop.recommended_start_pos.saturating_sub(1))
@@ -342,6 +348,9 @@ fn append_pross_variants(
                 .max(s0);
             if e0 > s0 && crop.recommended_start_pos >= 1 {
                 span = [crop.recommended_start_pos, crop.recommended_end_pos];
+                agg_termini = pvault_core::types::PolypeptideSlice::full_length(ctx.raw_residues)
+                    .subslice(s0..e0)
+                    .map_or(agg_termini, |s| s.termini());
             }
         }
         let (agg_seq, agg_muts, agg_dsap) =
@@ -360,7 +369,10 @@ fn append_pross_variants(
                 mutations_applied: agg_muts,
                 predicted_delta_sap_8a: agg_dsap,
                 remaining_exposed_free_cys: rem_cys,
-                variant_residues: &agg_seq,
+                variant_slice: pvault_core::types::PolypeptideSlice::with_termini(
+                    &agg_seq,
+                    agg_termini,
+                ),
             }));
         }
     }
@@ -407,7 +419,7 @@ fn append_serp_variant(
             } else {
                 ctx.wt_exposed_cys
             },
-            variant_residues: &serp_seq,
+            variant_slice: pvault_core::types::PolypeptideSlice::full_length(&serp_seq),
         }));
     }
 }
@@ -463,13 +475,14 @@ struct VariantEntrySpec<'a> {
     mutations_applied: Vec<String>,
     predicted_delta_sap_8a: f32,
     remaining_exposed_free_cys: usize,
-    variant_residues: &'a [Residue],
+    variant_slice: pvault_core::types::PolypeptideSlice<'a>,
 }
 
 fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedConstructVariantDto {
-    let bio = BiophysicsSummaryDto::from_residues(spec.variant_residues);
+    let bio = BiophysicsSummaryDto::from_polypeptide(spec.variant_slice);
     let sequence: String = spec
-        .variant_residues
+        .variant_slice
+        .residues()
         .iter()
         .map(|r| char::from(r.to_ascii_upper()))
         .collect();

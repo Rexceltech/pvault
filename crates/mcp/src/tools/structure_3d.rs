@@ -191,7 +191,14 @@ impl<S: VaultStorage> McpServer<S> {
                             found = Some((cand_svc.clone(), d));
                             break;
                         }
-                        Err(e) => last_err = Some(e),
+                        Err(e) => {
+                            if e.downcast_ref::<pvault_storage::p3d::GeometryCoordError>()
+                                .is_some()
+                            {
+                                return Err(e);
+                            }
+                            last_err = Some(e);
+                        }
                     }
                 }
                 if let Some(pair) = found {

@@ -135,7 +135,9 @@ fn compute_record_motif_spans<S: VaultStorage>(
     let termini = reader.seq_termini_at(sid);
     let mut spans = Vec::new();
     for pat in patterns {
-        for s in pat.find_all_spans_with_termini(&residues, termini) {
+        for s in pat.find_all_spans(pvault_core::types::PolypeptideSlice::with_termini(
+            &residues, termini,
+        )) {
             spans.push(MotifSpanDto {
                 start_pos: s.start_pos.get(),
                 end_pos: s.end_pos.get(),
@@ -237,6 +239,9 @@ pub(super) fn format_filter_record_inline<S: VaultStorage>(
     map.insert("accession".to_owned(), json!(&rec.accession));
     map.insert("cluster_id".to_owned(), json!(rec.cluster_id));
     map.insert("seq_len".to_owned(), json!(rec.seq_len));
+    if let Some(span) = rec.canonical_span {
+        map.insert("canonical_span".to_owned(), json!(span));
+    }
     map.insert(
         "has_intact_n_term".to_owned(),
         json!(rec.has_intact_n_term()),
@@ -766,6 +771,9 @@ pub(super) fn format_lookup_record_inline(
         map.insert("family_name".to_owned(), json!(fam));
     }
     map.insert("seq_len".to_owned(), json!(rec.seq_len));
+    if let Some(span) = rec.canonical_span {
+        map.insert("canonical_span".to_owned(), json!(span));
+    }
     map.insert(
         "has_intact_n_term".to_owned(),
         json!(rec.termini.has_intact_n_term),

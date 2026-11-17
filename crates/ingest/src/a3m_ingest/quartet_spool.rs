@@ -2683,7 +2683,9 @@ mod tests {
         );
         assert_eq!(
             decoded_full.full_biophys,
-            pvault_core::types::RawSeqBiophys::from_residues(expected_seq)
+            pvault_core::types::RawSeqBiophys::from_polypeptide(
+                pvault_core::types::PolypeptideSlice::full_length(expected_seq)
+            )
         );
     }
 

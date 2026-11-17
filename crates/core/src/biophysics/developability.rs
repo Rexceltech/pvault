@@ -743,9 +743,10 @@ fn format_combined_protease_site(
     reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
 )]
 pub fn evaluate_cleavage_and_mature_profile(
-    residues: &[Residue],
+    polypeptide: crate::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
 ) -> CleavageMatureProfileDto {
+    let residues = polypeptide.residues();
     let seq_len = residues.len().min(usize::from(u16::MAX));
     if seq_len == 0 {
         return CleavageMatureProfileDto {
@@ -756,7 +757,11 @@ pub fn evaluate_cleavage_and_mature_profile(
     }
 
     let slice = &residues[..seq_len];
-    let outer_sp = signal_peptide_cleavage_pos(slice);
+    let outer_sp = polypeptide
+        .termini()
+        .has_intact_n_term()
+        .then(|| signal_peptide_cleavage_pos(slice))
+        .flatten();
     let cassette = scan_terminal_engineering_cassettes(slice, outer_sp);
     let mut detected_tags = cassette.detected_tags;
 
@@ -2057,9 +2062,14 @@ pub fn evaluate_target_core_boundary_caps_with_reference(
 mod tests {
     use super::super::compute_soluble_core_crop;
     use super::*;
+    use crate::types::PolypeptideSlice;
 
     fn parse_seq(s: &str) -> Vec<Residue> {
         s.bytes().filter_map(Residue::from_ascii).collect()
+    }
+
+    fn full(seq: &[Residue]) -> PolypeptideSlice<'_> {
+        PolypeptideSlice::full_length(seq)
     }
 
     #[test]
@@ -2067,7 +2077,7 @@ mod tests {
         // Kapust et al. (2002): ENLYFQ|Q cleaves efficiently and exposes neo-N-terminal Gln (pyroglutamate risk)
         let seq = parse_seq("MHHHHHHSSGENLYFQQACDEFGHIKLMNPQRSTVWY");
         let prof =
-            evaluate_cleavage_and_mature_profile(&seq, ConstructCompartmentIntent::Cytosolic);
+            evaluate_cleavage_and_mature_profile(full(&seq), ConstructCompartmentIntent::Cytosolic);
         assert!(prof.detected_tags.iter().any(|t| t.contains("His-tag")));
         assert_eq!(prof.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
         assert_eq!(prof.cleavage_pos_1based, Some(16));
@@ -2078,8 +2088,10 @@ mod tests {
 
         // ENLYFQ|P (P1' = Pro) is sterically blocked and must NOT cleave
         let seq_pro = parse_seq("MHHHHHHSSGENLYFQPACDEFGHIKLMNPQRSTVWY");
-        let prof_pro =
-            evaluate_cleavage_and_mature_profile(&seq_pro, ConstructCompartmentIntent::Cytosolic);
+        let prof_pro = evaluate_cleavage_and_mature_profile(
+            full(&seq_pro),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         assert!(prof_pro.detected_tags.iter().any(|t| t.contains("His-tag")));
         assert_eq!(prof_pro.protease_site, None);
         assert_eq!(prof_pro.cleavage_pos_1based, None);
@@ -2088,8 +2100,10 @@ mod tests {
 
         // Canonical TEV P1' = Gly: M-HHHHHH-SSG-ENLYFQ|G-QACDEFGIKLMNPQRSTVWY
         let seq_tev = parse_seq("MHHHHHHSSGENLYFQGQACDEFGIKLMNPQRSTVWY");
-        let prof_tev =
-            evaluate_cleavage_and_mature_profile(&seq_tev, ConstructCompartmentIntent::Cytosolic);
+        let prof_tev = evaluate_cleavage_and_mature_profile(
+            full(&seq_tev),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         assert_eq!(prof_tev.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
         assert_eq!(prof_tev.neo_n_terminus, 'G');
         assert_eq!(prof_tev.mature_start_1based, 17);
@@ -2182,11 +2196,11 @@ mod tests {
         assert_eq!(dag1.len(), 895);
 
         // Column 15 .pvault SoA RawSeqBiophys longest_idr (SEG20) remains unchanged at 23 aa
-        let raw_soa = crate::types::RawSeqBiophys::from_residues(&dag1);
+        let raw_soa = crate::types::RawSeqBiophys::from_polypeptide(full(&dag1));
         assert_eq!(raw_soa.longest_idr, 23);
 
         // SolubleCoreCropDto partitions around the internal TM helix (747..777) while abstaining on 1D IDR trimming (`30..=746`)
-        let crop = compute_soluble_core_crop(&dag1);
+        let crop = compute_soluble_core_crop(full(&dag1));
         assert_eq!(crop.signal_peptide_cleavage_pos, Some(29));
         assert_eq!(crop.recommended_start_pos, 30);
         assert_eq!(crop.recommended_end_pos, 746);
@@ -2257,10 +2271,10 @@ mod tests {
             "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
         );
         let dag1 = parse_seq(DAG1_HUMAN);
-        let bio = crate::biophysics::BiophysicsSummaryDto::from_residues(&dag1);
+        let bio = crate::biophysics::BiophysicsSummaryDto::from_polypeptide(full(&dag1));
         assert_eq!(bio.coiled_coils, 0);
 
-        let crop = compute_soluble_core_crop(&dag1);
+        let crop = compute_soluble_core_crop(full(&dag1));
         let mut dag1_cc_mask = vec![false; dag1.len()];
         crop.mark_canonical_coiled_coil_heptad_mask(&dag1, &mut dag1_cc_mask);
         assert!(
@@ -2296,7 +2310,7 @@ mod tests {
 
         // Canonical GCN4 leucine zipper coiled-coil positive preservation (>= 28 aa)
         let gcn4 = parse_seq("MKQLEDKVEELLSKNYHLENEVARLKKLVGERMKQLEDKVEELLSKNYHLENEVARLKKLVGER");
-        let mut gcn4_crop = compute_soluble_core_crop(&gcn4);
+        let mut gcn4_crop = compute_soluble_core_crop(full(&gcn4));
         let mut gcn4_mask = vec![false; gcn4.len()];
         gcn4_crop.mark_canonical_coiled_coil_heptad_mask(&gcn4, &mut gcn4_mask);
         assert!(gcn4_mask.iter().filter(|&&b| b).count() >= 8);
@@ -2338,17 +2352,29 @@ mod tests {
         let sp_protein = parse_seq(
             "MRMSVGLSLLLPLSGRTFLLLLSVVMAQSHWPSEPSEAVRDWENQLEASMHSVLSDLHEAVPTVVGIPDGTAVVGRSFR",
         );
-        let sec_prof =
-            evaluate_cleavage_and_mature_profile(&sp_protein, ConstructCompartmentIntent::Secreted);
-        let mem_prof =
-            evaluate_cleavage_and_mature_profile(&sp_protein, ConstructCompartmentIntent::Membrane);
+        let sec_prof = evaluate_cleavage_and_mature_profile(
+            full(&sp_protein),
+            ConstructCompartmentIntent::Secreted,
+        );
+        let mem_prof = evaluate_cleavage_and_mature_profile(
+            full(&sp_protein),
+            ConstructCompartmentIntent::Membrane,
+        );
         let cyt_prof = evaluate_cleavage_and_mature_profile(
-            &sp_protein,
+            full(&sp_protein),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert_eq!(sec_prof.mature_start_1based, 30);
         assert_eq!(mem_prof.mature_start_1based, 30);
         assert_eq!(cyt_prof.mature_start_1based, 1);
+
+        // Cropped fragment lacking intact N-terminus must NOT run signal peptide cleavage!
+        let cropped_sec_prof = evaluate_cleavage_and_mature_profile(
+            PolypeptideSlice::cropped(&sp_protein),
+            ConstructCompartmentIntent::Secreted,
+        );
+        assert_eq!(cropped_sec_prof.mature_start_1based, 1);
+        assert_eq!(cropped_sec_prof.cleavage_pos_1based, None);
     }
 
     #[test]
@@ -2382,7 +2408,7 @@ mod tests {
 
         // Buried Rossmann/lumenal beta-strands with >= 2 interior charged residues must not fire TM
         let nife_strand = parse_seq("MKGAAIFVYATCVPAMIGDDIVAVKQR");
-        let nife_crop = compute_soluble_core_crop(&nife_strand);
+        let nife_crop = compute_soluble_core_crop(full(&nife_strand));
         assert!(
             !nife_crop
                 .topology_spans
@@ -2391,7 +2417,7 @@ mod tests {
             "NifE buried DD Rossmann beta-strand must not fire TM"
         );
         let cis3_strand = parse_seq("MQSALPSIILKIDFFKYLILLVHGGVYK");
-        let cis3_crop = compute_soluble_core_crop(&cis3_strand);
+        let cis3_crop = compute_soluble_core_crop(full(&cis3_strand));
         assert!(
             !cis3_crop
                 .topology_spans
@@ -2401,7 +2427,7 @@ mod tests {
         );
         // Genuine Type-II Golgi TM anchor retains TM span
         let mnn9_tm = parse_seq("MSLSLVNPWVNIFLPVLAIFLIYIIFFQRDQSLLK");
-        let mnn9_crop = compute_soluble_core_crop(&mnn9_tm);
+        let mnn9_crop = compute_soluble_core_crop(full(&mnn9_tm));
         assert!(
             mnn9_crop
                 .topology_spans
@@ -2435,7 +2461,7 @@ mod tests {
                 .any(|c| c.motif_id == "nifq_mofes" && c.start_pos == 184 && c.end_pos == 216),
             "NifQ PF08892 [Mo-3Fe-4S] cluster (184..=216) must be extracted: {nifq_clusters:?}"
         );
-        let nifq_crop = compute_soluble_core_crop(&nifq_seq);
+        let nifq_crop = compute_soluble_core_crop(full(&nifq_seq));
         assert!(
             nifq_crop.recommended_end_pos >= 216,
             "Soluble core crop must preserve NifQ C216 ligand (got {}..={})",
@@ -2601,8 +2627,10 @@ mod tests {
         let domain = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAK";
         // Retained C-terminal Strep-tag II (Trp adds +5500 M^-1 cm^-1 to physical mature A280)
         let strep_c = parse_seq(&format!("{domain}SAWSHPQFEK"));
-        let prof_strep =
-            evaluate_cleavage_and_mature_profile(&strep_c, ConstructCompartmentIntent::Cytosolic);
+        let prof_strep = evaluate_cleavage_and_mature_profile(
+            full(&strep_c),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         assert_eq!(prof_strep.detected_tags, vec!["C-term Strep-tag II"]);
         assert_eq!(prof_strep.protease_site, None);
         assert_eq!(prof_strep.cleavage_pos_1based, None);
@@ -2618,15 +2646,19 @@ mod tests {
 
         // Twin-Strep, 3xFLAG (not Enterokinase), AviTag, SpyTag003, and extreme C-tag (EPEA vs EPEAG)
         let twin = parse_seq(&format!("MSAWSHPQFEKGGGSGGGSGGSAWSHPQFEKGGS{domain}"));
-        let prof_twin =
-            evaluate_cleavage_and_mature_profile(&twin, ConstructCompartmentIntent::Cytosolic);
+        let prof_twin = evaluate_cleavage_and_mature_profile(
+            full(&twin),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         assert_eq!(prof_twin.detected_tags, vec!["N-term Twin-Strep"]);
         assert_eq!(prof_twin.protease_site, None);
         assert_eq!(prof_twin.target_core_start_1based, 35);
 
         let flag3x = parse_seq(&format!("MDYKDHDGDYKDHDIDYKDDDDK{domain}"));
-        let prof_f3 =
-            evaluate_cleavage_and_mature_profile(&flag3x, ConstructCompartmentIntent::Cytosolic);
+        let prof_f3 = evaluate_cleavage_and_mature_profile(
+            full(&flag3x),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         assert_eq!(prof_f3.detected_tags, vec!["N-term 3xFLAG"]);
         assert_eq!(prof_f3.protease_site, None);
         assert_eq!(prof_f3.mature_start_1based, 1);
@@ -2636,7 +2668,7 @@ mod tests {
             "MGLNDIFEAQKIEWHEGGS{domain}GGSRGVPHIVMVDAYKRYKGGSEPEA"
         ));
         let prof_multi = evaluate_cleavage_and_mature_profile(
-            &avi_spy_ctag,
+            full(&avi_spy_ctag),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert_eq!(
@@ -2646,7 +2678,7 @@ mod tests {
 
         let blocked_ctag = parse_seq(&format!("{domain}EPEAG"));
         let prof_blocked = evaluate_cleavage_and_mature_profile(
-            &blocked_ctag,
+            full(&blocked_ctag),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert!(prof_blocked.detected_tags.is_empty());
@@ -2657,8 +2689,10 @@ mod tests {
         let domain = "GSHWPKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
         // Target - GGS - ENLYFQ|G - HHHHHH: mature retains -GGSENLYFQ scar, target_core strips full C-cassette
         let c_tev = parse_seq(&format!("{domain}GGSENLYFQGHHHHHH"));
-        let prof_ctev =
-            evaluate_cleavage_and_mature_profile(&c_tev, ConstructCompartmentIntent::Cytosolic);
+        let prof_ctev = evaluate_cleavage_and_mature_profile(
+            full(&c_tev),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         assert_eq!(prof_ctev.detected_tags, vec!["C-term His-tag"]);
         assert_eq!(
             prof_ctev.protease_site.as_deref(),
@@ -2675,7 +2709,7 @@ mod tests {
         // Sortase A LPET|G cleaves, whereas diproline LPPTG is sterically blocked
         let sortase_ok = parse_seq(&format!("{domain}GGSLPETGGHHHHHH"));
         let prof_srt = evaluate_cleavage_and_mature_profile(
-            &sortase_ok,
+            full(&sortase_ok),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert_eq!(
@@ -2687,22 +2721,24 @@ mod tests {
 
         let sortase_pro = parse_seq(&format!("{domain}GGSLPPTGGHHHHHH"));
         let prof_srt_pro = evaluate_cleavage_and_mature_profile(
-            &sortase_pro,
+            full(&sortase_pro),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert_eq!(prof_srt_pro.protease_site, None);
 
         // WELQut, Factor Xa, Enterokinase with N-tag vs internal globular negative control; G/S-initial domain invariance
         let welq = parse_seq(&format!("MHHHHHHSSGWELQ{domain}"));
-        let prof_welq =
-            evaluate_cleavage_and_mature_profile(&welq, ConstructCompartmentIntent::Cytosolic);
+        let prof_welq = evaluate_cleavage_and_mature_profile(
+            full(&welq),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         assert_eq!(prof_welq.protease_site.as_deref(), Some("WELQut (WELQ↓X)"));
         assert_eq!(prof_welq.neo_n_terminus, 'G');
         assert_eq!(prof_welq.target_core_start_1based, 15);
 
         let ek = parse_seq(&format!("MHHHHHHSSGDDDDK{domain}"));
         let prof_ek =
-            evaluate_cleavage_and_mature_profile(&ek, ConstructCompartmentIntent::Cytosolic);
+            evaluate_cleavage_and_mature_profile(full(&ek), ConstructCompartmentIntent::Cytosolic);
         assert_eq!(
             prof_ek.protease_site.as_deref(),
             Some("Enterokinase (DDDDK↓X)")
@@ -2712,7 +2748,7 @@ mod tests {
         // Polylinker MHHHHHHSSGVDLGTENLYFQS followed by G/S-initial domain GSHWPK... must keep GSHWPK in target_core
         let polylinker_gs = parse_seq(&format!("MHHHHHHSSGVDLGTENLYFQS{domain}"));
         let prof_poly = evaluate_cleavage_and_mature_profile(
-            &polylinker_gs,
+            full(&polylinker_gs),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert_eq!(prof_poly.mature_start_1based, 22);
@@ -2721,7 +2757,7 @@ mod tests {
         // N-terminal 6-mer Thrombin (LVPR↓GS) after T7-tag leader or un-tagged MK leader
         let t7_thrombin = parse_seq(&format!("MASMTGGQQMGRGSLVPRGS{domain}"));
         let prof_t7_thr = evaluate_cleavage_and_mature_profile(
-            &t7_thrombin,
+            full(&t7_thrombin),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert_eq!(
@@ -2733,7 +2769,7 @@ mod tests {
 
         let mk_thrombin = parse_seq(&format!("MKLVPRGS{domain}"));
         let prof_mk_thr = evaluate_cleavage_and_mature_profile(
-            &mk_thrombin,
+            full(&mk_thrombin),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert_eq!(
@@ -2747,7 +2783,7 @@ mod tests {
         let untagged_internal =
             parse_seq("MKTAYIAKQRQISFVKSHFSRQLEWELQIEGRLPETGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALP");
         let prof_internal = evaluate_cleavage_and_mature_profile(
-            &untagged_internal,
+            full(&untagged_internal),
             ConstructCompartmentIntent::Cytosolic,
         );
         assert!(prof_internal.detected_tags.is_empty());
@@ -2762,7 +2798,7 @@ mod tests {
         let leader52 = "MHHHHHHSSSAWSHPQFEKGGGSGGGSGGSAWSHPQFEKGGGGSENLYFQS";
         assert_eq!(leader52.len(), 51);
         let tagged_zn = parse_seq(&format!("{leader52}G{zn_domain}"));
-        let crop = compute_soluble_core_crop(&tagged_zn);
+        let crop = compute_soluble_core_crop(full(&tagged_zn));
         assert!(
             !crop.crop_applied,
             "Clean folded core behind 52-aa His-TwinStrep-GGGGS-TEV leader must not be cropped: {crop:?}"
@@ -2774,11 +2810,13 @@ mod tests {
         let post_sp = parse_seq(&format!(
             "MKTIIALSYIFCLVFADYKDHDGDYKDHDIDYKDDDDKGGGSLEVLFQGP{zn_domain}"
         ));
-        let crop_post_sp = compute_soluble_core_crop(&post_sp);
+        let crop_post_sp = compute_soluble_core_crop(full(&post_sp));
         assert_eq!(crop_post_sp.signal_peptide_cleavage_pos, Some(16));
         assert_eq!(crop_post_sp.recommended_start_pos, 17);
-        let prof_sec =
-            evaluate_cleavage_and_mature_profile(&post_sp, ConstructCompartmentIntent::Secreted);
+        let prof_sec = evaluate_cleavage_and_mature_profile(
+            full(&post_sp),
+            ConstructCompartmentIntent::Secreted,
+        );
         assert_eq!(
             prof_sec.protease_site.as_deref(),
             Some("HRV-3C (LEVLFQ↓GP)")
@@ -2790,7 +2828,7 @@ mod tests {
 
         // Masked signal peptide behind cytosolic His6-TEV leader (1..=17) -> SP span at [18, 33]
         let masked_sp = parse_seq(&format!("MHHHHHHSSGENLYFQGMKTIIALSYIFCLVFADDE{zn_domain}"));
-        let crop_masked = compute_soluble_core_crop(&masked_sp);
+        let crop_masked = compute_soluble_core_crop(full(&masked_sp));
         assert_eq!(crop_masked.signal_peptide_cleavage_pos, Some(33));
         assert_eq!(crop_masked.recommended_start_pos, 34);
         assert!(crop_masked.topology_spans.iter().any(|s| {
@@ -2803,10 +2841,14 @@ mod tests {
         let clean_dom = parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK");
         let c_his_dom =
             parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKLEHHHHHH");
-        let prof_clean =
-            evaluate_cleavage_and_mature_profile(&clean_dom, ConstructCompartmentIntent::Cytosolic);
-        let prof_chis =
-            evaluate_cleavage_and_mature_profile(&c_his_dom, ConstructCompartmentIntent::Cytosolic);
+        let prof_clean = evaluate_cleavage_and_mature_profile(
+            full(&clean_dom),
+            ConstructCompartmentIntent::Cytosolic,
+        );
+        let prof_chis = evaluate_cleavage_and_mature_profile(
+            full(&c_his_dom),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         assert_eq!(
             evaluate_target_core_boundary_caps(&clean_dom, &prof_clean).defect_locus,
             evaluate_target_core_boundary_caps(&c_his_dom, &prof_chis).defect_locus
@@ -2816,7 +2858,7 @@ mod tests {
         let multipass_tm_body =
             "KDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDK";
         let sp_tm_chis = parse_seq(&format!("MKTIIALSYIFCLVFA{multipass_tm_body}LEHHHHHH"));
-        let crop_sp_tm_chis = compute_soluble_core_crop(&sp_tm_chis);
+        let crop_sp_tm_chis = compute_soluble_core_crop(full(&sp_tm_chis));
         assert!(
             !crop_sp_tm_chis.crop_applied,
             "Unpartitionable SP + MultiPassTM + C-His6 must not falsely report crop_applied: {crop_sp_tm_chis:?}"
@@ -2828,7 +2870,7 @@ mod tests {
         );
 
         let sp_nhis_tm = parse_seq(&format!("MKTIIALSYIFCLVFAHHHHHHSSG{multipass_tm_body}"));
-        let crop_sp_nhis_tm = compute_soluble_core_crop(&sp_nhis_tm);
+        let crop_sp_nhis_tm = compute_soluble_core_crop(full(&sp_nhis_tm));
         assert!(
             !crop_sp_nhis_tm.crop_applied,
             "Unpartitionable SP + N-His6 + MultiPassTM must not falsely report crop_applied: {crop_sp_nhis_tm:?}"
@@ -2848,8 +2890,10 @@ mod tests {
         let wt_c_his = parse_seq(
             "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALALVISRGKLEHHHHHH",
         );
-        let prof_wt_chis =
-            evaluate_cleavage_and_mature_profile(&wt_c_his, ConstructCompartmentIntent::Cytosolic);
+        let prof_wt_chis = evaluate_cleavage_and_mature_profile(
+            full(&wt_c_his),
+            ConstructCompartmentIntent::Cytosolic,
+        );
         let cap_wt_chis = evaluate_target_core_boundary_caps_with_reference(
             &wt_c_his,
             &prof_wt_chis,
@@ -2865,7 +2909,7 @@ mod tests {
         let trunc_c_his =
             parse_seq("MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALALEHHHHHH");
         let prof_trunc = evaluate_cleavage_and_mature_profile(
-            &trunc_c_his,
+            full(&trunc_c_his),
             ConstructCompartmentIntent::Cytosolic,
         );
         let cap_trunc = evaluate_target_core_boundary_caps_with_reference(

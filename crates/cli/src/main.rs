@@ -6,7 +6,7 @@ mod commands_search;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
     cmd_asr, cmd_audit, cmd_export_pdb, cmd_filter, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_train_3di,
+    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_refresh_pdom, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -163,6 +163,7 @@ pub(crate) enum CliSearchMode<'a> {
     },
     Structural3Di {
         query: &'a str,
+        min_pct_id: Percentage,
         min_pct_id_3di: Percentage,
     },
 }
@@ -182,21 +183,29 @@ pub(crate) struct CliSearchTarget {
 }
 
 impl CliSearchTarget {
-    pub(crate) fn resolve(&self, min_id: u8) -> anyhow::Result<CliSearchMode<'_>> {
+    pub(crate) fn resolve(
+        &self,
+        min_id: Option<u8>,
+        min_pct_id_3di: u8,
+    ) -> anyhow::Result<CliSearchMode<'_>> {
         if let Some(ref pattern) = self.pattern {
             Ok(CliSearchMode::PrositeMotif(pattern))
         } else if let Some(ref query_seq) = self.seq {
-            let min_pct_id = Percentage::new(min_id)
+            let min_pct_id = Percentage::new(min_id.unwrap_or(25))
                 .ok_or_else(|| anyhow::anyhow!("--min-id must be in 0..=100"))?;
             Ok(CliSearchMode::HomologQuery {
                 query_seq,
                 min_pct_id,
             })
         } else if let Some(ref query_3di) = self.chain_3d {
-            let min_pct_id_3di = Percentage::new(min_id)
-                .ok_or_else(|| anyhow::anyhow!("--min-id must be in 0..=100"))?;
+            let min_pct_id = Percentage::new(min_id.unwrap_or(0))
+                .ok_or_else(|| anyhow::anyhow!("--min-id / --min-pct-id must be in 0..=100"))?;
+            let min_pct_id_3di = Percentage::new(min_pct_id_3di).ok_or_else(|| {
+                anyhow::anyhow!("--min-pct-id-3di / --min-3di-id must be in 0..=100")
+            })?;
             Ok(CliSearchMode::Structural3Di {
                 query: query_3di,
+                min_pct_id,
                 min_pct_id_3di,
             })
         } else {
@@ -311,7 +320,7 @@ pub(crate) struct ReferenceJoinCliOpts {
     #[arg(long)]
     pub(crate) speclist: Option<PathBuf>,
     /// Optional override path to `UniProt` `uniprot_sprot.dat[.gz]` (auto-discovered in `<output_dir>/.reference/uniprot_sprot.dat.gz` when omitted)
-    #[arg(long)]
+    #[arg(long, visible_alias = "uniprot-sprot-dat")]
     pub(crate) uniprot_dat: Option<PathBuf>,
     /// Disable automatic `UniProt` reference table (`speclist.txt` + `uniprot_sprot.dat.gz`) joint enrichment
     #[arg(long)]
@@ -697,14 +706,17 @@ pub(crate) struct SearchArgs {
     pub(crate) vault: Vec<PathBuf>,
     #[command(flatten)]
     pub(crate) target: CliSearchTarget,
-    /// Minimum % identity to query for `--seq` homolog alignment (`0..=100`)
-    #[arg(long, default_value_t = 25)]
-    pub(crate) min_id: u8,
-    /// Minimum % query coverage for `--seq` homolog alignment (`0..=100`)
+    /// Minimum 1D % identity to query (`0..=100`; defaults to `25` for `--seq` and `0` for `--chain-3d`)
+    #[arg(long, visible_alias = "min-pct-id")]
+    pub(crate) min_id: Option<u8>,
+    /// Minimum `State3Di` structural alphabet % identity (`0..=100`, default `0`) for `--chain-3d`
+    #[arg(long, visible_alias = "min-3di-id", default_value_t = 0)]
+    pub(crate) min_pct_id_3di: u8,
+    /// Minimum % query coverage (`0..=100`)
     #[arg(long, default_value_t = 0)]
     pub(crate) min_cov: u8,
     /// Maximum Karlin-Altschul E-value cutoff
-    #[arg(long)]
+    #[arg(long, visible_alias = "max-e-value")]
     pub(crate) max_eval: Option<f64>,
     #[command(flatten)]
     pub(crate) scoring: SearchScoringArgs,
@@ -720,6 +732,9 @@ pub(crate) struct SearchArgs {
     /// Maximum experimental mean crystallographic/cryo-EM `B`-factor cutoff in `Å²` (`0.5..=127.5`, experimental chains only) for `--chain-3d`
     #[arg(long)]
     pub(crate) max_b_factor: Option<f32>,
+    /// Collapse redundant `--chain-3d` hits sharing the same canonical protein stem across PDB + AFDB
+    #[arg(long)]
+    pub(crate) dedup_by_protein: bool,
     /// Maximum sample sequences or homologous clusters returned (`1..=256`)
     #[arg(short, long, default_value = "25")]
     pub(crate) limit: NonZeroU32,
@@ -856,10 +871,40 @@ pub(crate) struct IngestTaxonomyArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct RefreshPdomArgs {
+    /// Path to the `.pvault` file (`--vault <path>`)
+    #[arg(short, long, conflicts_with = "positional_vault")]
+    pub(crate) vault: Option<PathBuf>,
+    /// Positional path to the `.pvault` file
+    #[arg(value_name = "VAULT", required_unless_present = "vault")]
+    pub(crate) positional_vault: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) reference: ReferenceJoinCliOpts,
+    /// Optional output `.pdom` file path (defaults to `<vault_stem>.pdom` in-place atomic upgrade)
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
+    /// Emit structured JSON summary
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+impl RefreshPdomArgs {
+    pub(crate) fn vault_path(&self) -> anyhow::Result<&std::path::Path> {
+        self.vault
+            .as_deref()
+            .or(self.positional_vault.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("Specify a .pvault path via <VAULT> or --vault"))
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Ingest Stockholm (`.sto`/`.gz`), `.a3m` / `.a3m.tar.gz`, `MMseqs2` `ffindex`/`ffdata`, `FASTA + --clusters-tsv`, or `ColabFold` `.tsv` into a `.pvault` database
     Ingest(IngestArgs),
+    /// Atomically upgrade or rebuild a companion `<vault>.pdom` (`PVDOM21`) normalized domain-locus CSR sidecar without re-ingesting `.pvault`/`.pvpack`
+    #[command(name = "refresh-pdom", visible_alias = "refresh_pdom")]
+    RefreshPdom(RefreshPdomArgs),
     /// Ingest NCBI Taxonomy (`nodes.dmp` + `names.dmp` or `MMseqs2` binary `*_taxonomy`) into a zero-copy `tax.pvtax` side-table
     #[command(name = "ingest-taxonomy", visible_alias = "ingest_taxonomy")]
     IngestTaxonomy(IngestTaxonomyArgs),
@@ -925,6 +970,7 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Ingest(ref args) => cmd_ingest(args, explicit_p3d, compute_threads),
+        Commands::RefreshPdom(ref args) => cmd_refresh_pdom(args),
         Commands::IngestTaxonomy(ref args) => cmd_ingest_taxonomy(args),
         Commands::Ingest3d(ref args) => cmd_ingest_3d(args, compute_threads),
         Commands::Merge3d(ref args) => cmd_merge_3d(args, compute_threads),
@@ -1113,7 +1159,7 @@ mod tests {
                 "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
             );
         }
-        assert_eq!(count, 16, "Expected 16 canonical pvault CLI subcommands");
+        assert_eq!(count, 17, "Expected 17 canonical pvault CLI subcommands");
 
         for flag in ["--include-rescue", "--rescue"] {
             let parsed = Cli::try_parse_from([
@@ -1191,6 +1237,83 @@ mod tests {
         };
         cmd_filter(&ordinal_all_args, None)?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_refresh_pdom_and_search_3di_mode_aware_flags() -> anyhow::Result<()> {
+        let pdom_cli = Cli::try_parse_from([
+            "pvault",
+            "refresh-pdom",
+            "data/pfam_a.pvault",
+            "--output",
+            "/tmp/pfam_a.dom.pdom",
+            "--no-reference-join",
+            "--json",
+        ])?;
+        match pdom_cli.command {
+            Commands::RefreshPdom(args) => {
+                assert_eq!(args.vault_path()?, PathBuf::from("data/pfam_a.pvault"));
+                assert_eq!(args.output, Some(PathBuf::from("/tmp/pfam_a.dom.pdom")));
+                assert!(args.reference.no_reference_join);
+                assert!(args.json);
+            }
+            other => panic!("expected RefreshPdom, got {other:?}"),
+        }
+
+        // `--chain-3d` defaults `min_pct_id` to 0 while `--seq` defaults `min_pct_id` to 25!
+        let search_3di_default = Cli::try_parse_from([
+            "pvault",
+            "search",
+            "--vault",
+            "structures.p3d",
+            "--chain-3d",
+            "AF-P00533-F1",
+            "--min-pct-id-3di",
+            "35",
+            "--max-e-value",
+            "1e-3",
+            "--dedup-by-protein",
+        ])?;
+        match search_3di_default.command {
+            Commands::Search(args) => {
+                assert_eq!(args.min_id, None);
+                assert_eq!(args.min_pct_id_3di, 35);
+                assert!(args.dedup_by_protein);
+                match args.target.resolve(args.min_id, args.min_pct_id_3di)? {
+                    CliSearchMode::Structural3Di {
+                        min_pct_id,
+                        min_pct_id_3di,
+                        ..
+                    } => {
+                        assert_eq!(min_pct_id.get(), 0);
+                        assert_eq!(min_pct_id_3di.get(), 35);
+                    }
+                    other => panic!("expected Structural3Di, got {other:?}"),
+                }
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
+
+        let search_seq_default = Cli::try_parse_from([
+            "pvault",
+            "search",
+            "--vault",
+            "test.pvault",
+            "--seq",
+            "ACDEFGHIKLMNPQRSTVWY",
+        ])?;
+        match search_seq_default.command {
+            Commands::Search(args) => {
+                match args.target.resolve(args.min_id, args.min_pct_id_3di)? {
+                    CliSearchMode::HomologQuery { min_pct_id, .. } => {
+                        assert_eq!(min_pct_id.get(), 25);
+                    }
+                    other => panic!("expected HomologQuery, got {other:?}"),
+                }
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
         Ok(())
     }
 }

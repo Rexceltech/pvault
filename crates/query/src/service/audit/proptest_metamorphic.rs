@@ -193,7 +193,9 @@ proptest! {
         prop_assert!(m_start >= 1 && m_end >= m_start && m_end <= construct.len());
         let mature_slice = &construct.split('\n').nth(1).expect("seq line")[m_start - 1..m_end];
         let mature_res: Vec<Residue> = mature_slice.bytes().filter_map(Residue::from_ascii).collect();
-        let direct_bio = BiophysicsSummaryDto::from_residues(&mature_res);
+        let direct_bio = BiophysicsSummaryDto::from_polypeptide(
+            pvault_core::types::PolypeptideSlice::full_length(&mature_res),
+        );
 
         prop_assert_eq!(usize::from(cp.mature_len), mature_res.len());
         prop_assert!((cp.mature_mw_da - direct_bio.mw_da).abs() < 1e-2);

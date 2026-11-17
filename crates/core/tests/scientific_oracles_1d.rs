@@ -6,7 +6,7 @@ use pvault_core::biophysics::{
     AaComposition, ConstructCompartmentIntent, TopologySpanKind, compute_soluble_core_crop,
     count_coiled_coils_28, count_tm_helices_19, evaluate_cleavage_and_mature_profile,
     evaluate_isoelectric_buffer_audit, instability_index_residues, longest_idr_seg20,
-    longest_idr_seg20_packed,
+    longest_idr_seg20_packed_with_termini,
 };
 use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::packed::pack_residues_5bit;
@@ -17,7 +17,7 @@ use pvault_core::search::{
     compute_karlin_altschul_stats_with_num_seqs, compute_local_composition_bias,
     rescale_score_to_blosum62_half_bits,
 };
-use pvault_core::types::{EntropyBin, Residue, State3Di};
+use pvault_core::types::{EntropyBin, PolypeptideSlice, Residue, SequenceTermini, State3Di};
 
 fn parse_seq(ascii: &[u8]) -> Vec<Residue> {
     ascii
@@ -63,10 +63,14 @@ fn expasy_protparam_golden_reference_oracles() {
     assert!(bpti_comp.uv280_extinction() > bpti_comp.abs_280_1g_per_l_reduced());
 
     // Verify compartment-aware extinction coefficient (`1D-06`)
-    let dev_sec =
-        evaluate_cleavage_and_mature_profile(&bpti_res, ConstructCompartmentIntent::Secreted);
-    let dev_cyt =
-        evaluate_cleavage_and_mature_profile(&bpti_res, ConstructCompartmentIntent::Cytosolic);
+    let dev_sec = evaluate_cleavage_and_mature_profile(
+        PolypeptideSlice::cropped(&bpti_res),
+        ConstructCompartmentIntent::Secreted,
+    );
+    let dev_cyt = evaluate_cleavage_and_mature_profile(
+        PolypeptideSlice::cropped(&bpti_res),
+        ConstructCompartmentIntent::Cytosolic,
+    );
     assert_eq!(dev_sec.mature_a280_molar, 6335);
     assert_eq!(dev_cyt.mature_a280_molar, 5960);
 
@@ -121,31 +125,37 @@ fn continuous_tm_and_coiled_coil_span_merging_parity() {
     tm_seq.extend(std::iter::repeat_n(Residue::I, 24));
     tm_seq.extend(std::iter::repeat_n(Residue::D, 10));
 
-    let tm_crop = compute_soluble_core_crop(&tm_seq);
+    let tm_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&tm_seq));
     let tm_span_count = tm_crop
         .topology_spans
         .iter()
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .count();
     assert_eq!(tm_span_count, 1);
-    assert_eq!(count_tm_helices_19(&tm_seq), 1);
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&tm_seq)),
+        1
+    );
 
     // 42-residue hydrophobic segment (> 38 aa helical hairpin split -> 2 TM spans)
     let mut hairpin_seq = vec![Residue::G; 6];
     hairpin_seq.extend(std::iter::repeat_n(Residue::L, 42));
     hairpin_seq.extend(std::iter::repeat_n(Residue::G, 6));
-    let hairpin_crop = compute_soluble_core_crop(&hairpin_seq);
+    let hairpin_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&hairpin_seq));
     let hairpin_tm_count = hairpin_crop
         .topology_spans
         .iter()
         .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .count();
     assert_eq!(hairpin_tm_count, 2);
-    assert_eq!(count_tm_helices_19(&hairpin_seq), 2);
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&hairpin_seq)),
+        2
+    );
 
     // 35-residue canonical GCN4-like coiled-coil heptad repeat (should merge into 1 rod)
     let cc_seq = parse_seq(b"GGGGLEEKVKTLKAENAGLSTLAAQVAQLKQKVAQLKGGGG");
-    let cc_crop = compute_soluble_core_crop(&cc_seq);
+    let cc_crop = compute_soluble_core_crop(PolypeptideSlice::full_length(&cc_seq));
     let cc_span_count = cc_crop
         .topology_spans
         .iter()
@@ -179,11 +189,18 @@ fn seg20_unknown_x_mask_and_mature_signal_peptide_exclusion() {
     let packed_buf = pack_residues_5bit(&x_mask_seq);
 
     assert_eq!(
-        longest_idr_seg20(&x_mask_seq),
+        longest_idr_seg20(PolypeptideSlice::full_length(&x_mask_seq)),
         0,
         "unknown XXXX masks must not be clamped to Tyrosine and flagged as IDR"
     );
-    assert_eq!(longest_idr_seg20_packed(&packed_buf, x_mask_seq.len()), 0);
+    assert_eq!(
+        longest_idr_seg20_packed_with_termini(
+            &packed_buf,
+            x_mask_seq.len(),
+            SequenceTermini::BOTH_INTACT
+        ),
+        0
+    );
 
     // N-terminal signal peptide (n-region + hydrophobic h-region + AXA cleavage at ~22)
     // followed by a folded globular mature domain: hydrophobic h-region inside SP must
@@ -192,9 +209,16 @@ fn seg20_unknown_x_mask_and_mature_signal_peptide_exclusion() {
         b"MKLLLLLLLLLLLLLLLLLLASAQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQ",
     );
     let sp_packed = pack_residues_5bit(&sp_plus_globular);
-    assert_eq!(longest_idr_seg20(&sp_plus_globular), 0);
     assert_eq!(
-        longest_idr_seg20_packed(&sp_packed, sp_plus_globular.len()),
+        longest_idr_seg20(PolypeptideSlice::full_length(&sp_plus_globular)),
+        0
+    );
+    assert_eq!(
+        longest_idr_seg20_packed_with_termini(
+            &sp_packed,
+            sp_plus_globular.len(),
+            SequenceTermini::BOTH_INTACT
+        ),
         0
     );
 }
@@ -339,23 +363,23 @@ fn blosum62_xle_and_prosite_negation_and_longest_anchor_oracles() {
     // 1D-16: Negated PROSITE class {P} and [^P] must NOT match unknown 'X',
     // and {I} must also exclude 'J' (Xle = Ile/Leu)
     let not_p = PrositePattern::compile("{P}").unwrap();
-    assert!(not_p.is_match(&[Residue::A]));
-    assert!(!not_p.is_match(&[Residue::P]));
+    assert!(not_p.is_match(PolypeptideSlice::cropped(&[Residue::A])));
+    assert!(!not_p.is_match(PolypeptideSlice::cropped(&[Residue::P])));
     assert!(
-        !not_p.is_match(&[Residue::X]),
+        !not_p.is_match(PolypeptideSlice::cropped(&[Residue::X])),
         "negated class {{P}} must not match unknown Residue::X"
     );
 
     let not_i = PrositePattern::compile("{I}").unwrap();
-    assert!(!not_i.is_match(&[Residue::I]));
+    assert!(!not_i.is_match(PolypeptideSlice::cropped(&[Residue::I])));
     assert!(
-        !not_i.is_match(&[Residue::J]),
+        !not_i.is_match(PolypeptideSlice::cropped(&[Residue::J])),
         "negated class {{I}} must also exclude ambiguous Residue::J (Ile/Leu)"
     );
     let match_j = PrositePattern::compile("[J]").unwrap();
-    assert!(match_j.is_match(&[Residue::I]));
-    assert!(match_j.is_match(&[Residue::L]));
-    assert!(match_j.is_match(&[Residue::J]));
+    assert!(match_j.is_match(PolypeptideSlice::cropped(&[Residue::I])));
+    assert!(match_j.is_match(PolypeptideSlice::cropped(&[Residue::L])));
+    assert!(match_j.is_match(PolypeptideSlice::cropped(&[Residue::J])));
 
     let not_a_3di = PrositePattern::compile_3di("{A}").unwrap();
     assert!(!not_a_3di.is_match_3di(&[State3Di::Unknown]));
@@ -364,13 +388,19 @@ fn blosum62_xle_and_prosite_negation_and_longest_anchor_oracles() {
     // and alternations starting at the same position must be deduplicated to longest span.
     let n_anchored = PrositePattern::compile("<A-x(1,3)-A").unwrap();
     let seq = parse_seq(b"AAAA");
-    let spans = n_anchored.find_all_spans(&seq);
+    let spans = n_anchored.find_all_spans(PolypeptideSlice::full_length(&seq));
     assert_eq!(spans.len(), 1);
     assert_eq!((spans[0].start_pos.get(), spans[0].end_pos.get()), (1, 4));
+    assert!(
+        n_anchored
+            .find_all_spans(PolypeptideSlice::cropped(&seq))
+            .is_empty(),
+        "N-anchored motif must not match when PolypeptideSlice is cropped"
+    );
 
     let alt_motif = PrositePattern::compile("(A-C|A-C-D)").unwrap();
     let alt_seq = parse_seq(b"ACDE");
-    let alt_spans = alt_motif.find_all_spans(&alt_seq);
+    let alt_spans = alt_motif.find_all_spans(PolypeptideSlice::cropped(&alt_seq));
     assert_eq!(alt_spans.len(), 1);
     assert_eq!(
         (alt_spans[0].start_pos.get(), alt_spans[0].end_pos.get()),

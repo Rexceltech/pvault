@@ -820,9 +820,11 @@ impl MemberMotifChunkScratch {
             )?;
             return Ok(match outcome {
                 pvault_codec::delta_codec::MemberMotifDecodeOutcome::PreservedCentroidMatch => true,
-                pvault_codec::delta_codec::MemberMotifDecodeOutcome::DecodedFullSequence => {
-                    pat.is_match_with_termini(&self.seq_scratch, termini)
-                }
+                pvault_codec::delta_codec::MemberMotifDecodeOutcome::DecodedFullSequence => pat
+                    .is_match(pvault_core::types::PolypeptideSlice::with_termini(
+                        &self.seq_scratch,
+                        termini,
+                    )),
             });
         }
         reader.decode_resolved_member_with_cluster_cache(
@@ -830,13 +832,11 @@ impl MemberMotifChunkScratch {
             &mut self.seq_cluster_cache,
             &mut self.seq_scratch,
         )?;
+        let poly = pvault_core::types::PolypeptideSlice::with_termini(&self.seq_scratch, termini);
         let tm_ok = if ctx.tm_helices_preds.is_empty() {
             true
         } else {
-            let tm = pvault_core::biophysics::count_tm_helices_19_with_termini(
-                &self.seq_scratch,
-                termini,
-            );
+            let tm = pvault_core::biophysics::count_tm_helices_19(poly);
             ctx.tm_helices_preds.iter().all(|np| np.matches_ord(tm))
         };
         let cc_ok = if ctx.coiled_coils_preds.is_empty() {
@@ -848,8 +848,7 @@ impl MemberMotifChunkScratch {
         let idr_ok = if ctx.longest_idr_preds.is_empty() {
             true
         } else {
-            let idr =
-                pvault_core::biophysics::longest_idr_seg20_with_termini(&self.seq_scratch, termini);
+            let idr = pvault_core::biophysics::longest_idr_seg20(poly);
             ctx.longest_idr_preds.iter().all(|np| np.matches_ord(idr))
         };
         Ok(tm_ok
@@ -862,7 +861,7 @@ impl MemberMotifChunkScratch {
             && ctx
                 .motif_preds
                 .iter()
-                .all(|(pat, pol)| pol.apply(pat.is_match_with_termini(&self.seq_scratch, termini))))
+                .all(|(pat, pol)| pol.apply(pat.is_match(poly))))
     }
 }
 
@@ -938,13 +937,15 @@ fn try_eval_p3d_motif_fast_path(
         return None;
     }
     let join_entry = join_idx.lookup_anchored_seq_entry_from(seq_id, cursor_join_idx)?;
-    if join_entry.slice_len < ctx.min_positive_len || join_entry.slice_len > ctx.max_positive_len {
+    if join_entry.chain_atom_len < ctx.min_positive_len
+        || join_entry.chain_atom_len > ctx.max_positive_len
+    {
         return Some(false);
     }
     let slice = p3d_table.resolve_residue_slice(
         join_entry.chain_id,
         join_entry.chain_start_0based,
-        join_entry.slice_len,
+        join_entry.chain_atom_len,
     )?;
     let termini = ctx.seq_termini(seq_id);
     if !ctx.tm_helices_preds.is_empty()

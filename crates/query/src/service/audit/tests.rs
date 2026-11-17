@@ -92,7 +92,8 @@ fn preflight_status_rolls_up_error_warning_pass() {
 }
 
 fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityDto {
-    let bio = BiophysicsSummaryDto::from_residues(residues);
+    let poly = pvault_core::types::PolypeptideSlice::full_length(residues);
+    let bio = BiophysicsSummaryDto::from_polypeptide(poly);
     let mut chain_dto = ChainViabilityDto {
         chain_id: 1,
         header: "test_chain".to_owned(),
@@ -119,7 +120,7 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
         cofactor_hints: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: evaluate_cleavage_and_mature_profile(
-            residues,
+            poly,
             ConstructCompartmentIntent::Cytosolic,
         ),
         buffer_audit: evaluate_isoelectric_buffer_audit(residues),
@@ -132,7 +133,7 @@ fn build_skipped_diagnostics_test_chain(residues: &[Residue]) -> ChainViabilityD
             1,
             u16::try_from(residues.len()).unwrap_or(1),
         ),
-        soluble_core_crop: compute_soluble_core_crop(residues),
+        soluble_core_crop: compute_soluble_core_crop(poly),
         inter_domain_linkers: Vec::new(),
         recommended_variants: Vec::new(),
         violations: Vec::new(),
@@ -350,16 +351,11 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
         .bytes()
         .filter_map(Residue::from_ascii)
         .collect();
-    let sheet_angles = vec![
-        (
-            -120.0 * std::f32::consts::PI / 180.0,
-            120.0 * std::f32::consts::PI / 180.0,
-            std::f32::consts::PI
-        );
-        sheet_seq.len()
-    ];
+    let rad = std::f32::consts::PI / 180.0;
+    let sheet_angles = vec![(-120.0 * rad, 120.0 * rad, std::f32::consts::PI); sheet_seq.len()];
     let sheet_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&sheet_seq, &sheet_angles);
-    let raw_motifs = crate::prosite::scan_sequence_motifs(&sheet_seq, None, false);
+    let slice = pvault_core::types::PolypeptideSlice::full_length(&sheet_seq);
+    let raw_motifs = crate::prosite::scan_sequence_motifs(slice, None, false);
     let partitioned = partition_chain_motifs(
         &raw_motifs,
         &ContextualMotifContext {
@@ -393,11 +389,12 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
 }
 
 fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
-    let mut bio = BiophysicsSummaryDto::from_residues(dag1);
-    let soluble_core_crop = compute_soluble_core_crop(dag1);
+    let poly = pvault_core::types::PolypeptideSlice::full_length(dag1);
+    let mut bio = BiophysicsSummaryDto::from_polypeptide(poly);
+    let soluble_core_crop = compute_soluble_core_crop(poly);
     bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
     let dag1_motifs = partition_chain_motifs(
-        &crate::prosite::scan_sequence_motifs(dag1, None, false),
+        &crate::prosite::scan_sequence_motifs(poly, None, false),
         &ContextualMotifContext {
             residues: dag1,
             intent: ConstructCompartmentIntent::Cytosolic,
@@ -441,7 +438,7 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
         cofactor_hints: Vec::new(),
         backup_orthologs: Vec::new(),
         cleavage_profile: evaluate_cleavage_and_mature_profile(
-            dag1,
+            poly,
             ConstructCompartmentIntent::Cytosolic,
         ),
         buffer_audit: {
@@ -687,10 +684,13 @@ fn synthesize_dag1_two_domain_bundle_atoms(
 fn wave2_dag1_human_3d_compartment_isolation_and_mucin_dipole() {
     let dag1 = dag1_human_residues();
     let atoms0 = synthesize_dag1_two_domain_bundle_atoms(&dag1);
-    let p3d_ctx = build_synthetic_precomputed_3d(&dag1, atoms0, None);
+    let mut p3d_ctx = build_synthetic_precomputed_3d(&dag1, atoms0, None);
+    p3d_ctx.resolved_3d.ensemble.state0.quality_q[313..485].fill(35);
+    p3d_ctx.resolved_3d.ensemble.state0.quality_q[718..].fill(35);
 
     let mut iface_mask = vec![false; dag1.len()];
-    compute_soluble_core_crop(&dag1).mark_canonical_coiled_coil_heptad_mask(&dag1, &mut iface_mask);
+    compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(&dag1))
+        .mark_canonical_coiled_coil_heptad_mask(&dag1, &mut iface_mask);
     assert!(!iface_mask.iter().any(|&b| b));
 
     let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
@@ -853,7 +853,8 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         "Full-length atom pos 39 must project to construct pos 10: {:?}",
         surf.exposed_free_cysteines
     );
-    let crop_dto = compute_soluble_core_crop(&cropped_689);
+    let crop_dto =
+        compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::cropped(&cropped_689));
     let variants = synthesize_variant_panel_from_components(
         "DAG1_30_718",
         &cropped_689,
@@ -1013,8 +1014,9 @@ fn wave2_oligomer_interface_wording_and_offending_span_cases() {
             .filter_map(Residue::from_ascii)
             .collect();
     dag1.splice(820..884, gcn4_tail);
-    dto_3d_contact.coiled_coils = BiophysicsSummaryDto::from_residues(&dag1).coiled_coils;
-    dto_3d_contact.soluble_core_crop = compute_soluble_core_crop(&dag1);
+    let dag1_poly = pvault_core::types::PolypeptideSlice::full_length(&dag1);
+    dto_3d_contact.coiled_coils = BiophysicsSummaryDto::from_polypeptide(dag1_poly).coiled_coils;
+    dto_3d_contact.soluble_core_crop = compute_soluble_core_crop(dag1_poly);
     dto_3d_contact.soluble_core_crop.recommended_start_pos = 30;
     dto_3d_contact.soluble_core_crop.recommended_end_pos = 718;
     dto_3d_contact.soluble_core_crop.crop_applied = true;
@@ -1334,7 +1336,8 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
         "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
     ));
 
-    let kin10_crop = compute_soluble_core_crop(&kin10);
+    let kin10_crop =
+        compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(&kin10));
     for intent in [
         ConstructCompartmentIntent::Cytosolic,
         ConstructCompartmentIntent::Secreted,
@@ -1357,7 +1360,8 @@ fn wave3_contextual_motifs_sea_ploop_nglyc_and_deamidation_warn_code() {
         assert_eq!(m.nglyc_spans.len(), 2);
     }
 
-    let flz1_crop = compute_soluble_core_crop(&flz1);
+    let flz1_crop =
+        compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(&flz1));
     let flz1_m = scan_and_partition_chain_motifs(
         &flz1,
         ConstructCompartmentIntent::Cytosolic,
@@ -1560,7 +1564,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         exposed_free_cysteines: exposed,
         ..ChainSurfaceAuditDto::default()
     };
-    let crop = compute_soluble_core_crop(&seq);
+    let crop = compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(&seq));
     let panel = synthesize_variant_panel_with_context(&VariantSynthesisContext {
         header: "TPS11_LIKE",
         raw_residues: &seq,
@@ -2150,7 +2154,8 @@ fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
     .filter_map(Residue::from_ascii)
     .collect();
     assert_eq!(seq.len(), 96);
-    let raw_crop = compute_soluble_core_crop(&seq);
+    let raw_crop =
+        compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(&seq));
     assert!(
         raw_crop.has_any_transmembrane_span() && raw_crop.crop_applied,
         "Raw 1D crop must trigger false-positive internal TM crop before 3D burial refutation: {raw_crop:?}"
@@ -2893,7 +2898,9 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
     assert_eq!(raw_residues[4], Residue::C); // 1-based 5 (in excised N-tail)
     assert_eq!(raw_residues[20], Residue::L); // 1-based 21 (core)
     assert_eq!(raw_residues[24], Residue::C); // 1-based 25 (core)
-    let mut crop = compute_soluble_core_crop(&raw_residues);
+    let mut crop = compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(
+        &raw_residues,
+    ));
     crop.crop_applied = true;
     crop.recommended_start_pos = 11;
     crop.recommended_end_pos = 40;
@@ -4058,4 +4065,172 @@ fn wave6_uniprot_header_lookup_sv_glued_suffix_ox_species_credit_and_uniref_pros
         "UniRef30 vault remediation must never tell user to switch to UniRef30, got: {rem}"
     );
     assert!(rem.contains("uniref30_2601.pvault"));
+}
+
+fn build_idr_refutation_pvault(
+    tmp: &tempfile::TempDir,
+    tm_ecto: &str,
+) -> std::sync::Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>
+{
+    use pvault_core::types::TopologyMode;
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Cah2Rigid\n#=GF AC PF00194.1\nsp|P00918|CAH2_HUMAN {tm_ecto}\n//\n",
+    );
+    let pv_path = tmp.path().join("idr_refute.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| vw.add_cluster(c)).expect("parse");
+    vw.finish(&pv_path).expect("finish pvault");
+    Arc::new(VaultReader::open(LocalMmapStorage::open(&pv_path).expect("mmap")).expect("reader"))
+}
+
+fn build_single_cah2_p3d(
+    p3d_path: &std::path::Path,
+    residues: &[Residue],
+    atoms: &[pvault_3d::nerf::BackboneResidueAtoms],
+    frame: pvault_3d::nerf::AnchoredTorsionFrame,
+    col0_q: u8,
+    col1_q: u8,
+) -> std::sync::Arc<
+    pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+> {
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::sync::Arc;
+
+    let mut pw = StructureVaultWriter::new();
+    pw.add_chain(P3dChainInput {
+        accession: "AF-P00918-F1".to_owned(),
+        secondary_accession: Some("CAH2_HUMAN".to_owned()),
+        description: "CAH2 model".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: residues.to_vec(),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).unwrap()).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: col0_q,
+        col1_worst_quality_q: col1_q,
+        states_3di: extract_3di_sequence(atoms),
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .expect("add chain");
+    pw.finish(p3d_path).expect("finish p3d");
+    Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(p3d_path).expect("mmap"))
+            .expect("open p3d"),
+    )
+}
+
+#[test]
+fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_slim_control() {
+    use crate::service::{Cluster3dConstructEvalRequest, ConstructAuditQuery};
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use std::f32::consts::PI;
+    use std::sync::Arc;
+
+    let tm_ecto = concat!(
+        "MVILLLLLLLLLLLLLLLLLV",
+        "GGGGSSSSAAGGSSSSGGGGSSSSAAGGSSSSGGGGSSSSAAGGSSSSGGGGSSSSAAGGSSSS",
+        "ACDEFGHIKLMNPQRSTVWY"
+    );
+    let residues: Vec<Residue> = tm_ecto.bytes().filter_map(Residue::from_ascii).collect();
+    let bio_1d = BiophysicsSummaryDto::from_polypeptide(
+        pvault_core::types::PolypeptideSlice::full_length(&residues),
+    );
+    assert!(bio_1d.longest_idr >= 50);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let pv_reader = build_idr_refutation_pvault(&tmp, tm_ecto);
+
+    let helix_angles = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); residues.len()];
+    let rigid_atoms = synthesize_ideal_backbone(&residues, &helix_angles);
+    let mut rigid_frame =
+        AnchoredTorsionFrame::from_cartesian(&residues, &rigid_atoms, None).expect("frame");
+    rigid_frame.quality_q = vec![97u8; residues.len()];
+    let p3d_rigid = build_single_cah2_p3d(
+        &tmp.path().join("rigid.p3d"),
+        &residues,
+        &rigid_atoms,
+        rigid_frame,
+        97,
+        95,
+    );
+    let svc_rigid = VaultService::new(Arc::clone(&pv_reader)).with_structure_vault(p3d_rigid);
+
+    for intent in [
+        ConstructCompartmentIntent::Cytosolic,
+        ConstructCompartmentIntent::Membrane,
+    ] {
+        let mut q = ConstructAuditQuery::new(tm_ecto);
+        q.cluster_selector = Some(crate::reader::ClusterSelector::ById(
+            ClusterId::new(0).unwrap(),
+        ));
+        q.intent = intent;
+        let rep = svc_rigid.audit_construct(&q).expect("rigid audit");
+        assert_eq!(rep.chains[0].longest_idr, 0);
+        assert!(
+            !rep.diagnostics
+                .iter()
+                .any(|d| d.code == "LONG_DISORDERED_SEGMENT")
+        );
+        let cluster_eval =
+            svc_rigid.evaluate_cluster_3d_surface_and_rescue(&Cluster3dConstructEvalRequest {
+                cluster_id: ClusterId::new(0).unwrap(),
+                construct_residues: &residues,
+                intent,
+                rescue_spec: None,
+            });
+        assert!(
+            !cluster_eval
+                .soluble_core_crop
+                .topology_spans
+                .iter()
+                .any(|s| s.kind == pvault_core::TopologySpanKind::LowComplexityIdr)
+        );
+    }
+
+    let mut dis_angles = helix_angles;
+    for slot in &mut dis_angles[21..85] {
+        *slot = (-120.0 * PI / 180.0, 140.0 * PI / 180.0, PI);
+    }
+    let dis_atoms = synthesize_ideal_backbone(&residues, &dis_angles);
+    let mut dis_q = vec![92u8; residues.len()];
+    dis_q[21..85].fill(38);
+    let mut dis_frame =
+        AnchoredTorsionFrame::from_cartesian(&residues, &dis_atoms, None).expect("dis frame");
+    dis_frame.quality_q = dis_q;
+    let p3d_dis = build_single_cah2_p3d(
+        &tmp.path().join("disordered.p3d"),
+        &residues,
+        &dis_atoms,
+        dis_frame,
+        60,
+        38,
+    );
+    let svc_dis = VaultService::new(pv_reader).with_structure_vault(p3d_dis);
+    let mut q_dis = ConstructAuditQuery::new(tm_ecto);
+    q_dis.cluster_selector = Some(crate::reader::ClusterSelector::ById(
+        ClusterId::new(0).unwrap(),
+    ));
+    q_dis.intent = ConstructCompartmentIntent::Membrane;
+    let rep_dis = svc_dis.audit_construct(&q_dis).expect("disordered audit");
+    assert!(rep_dis.chains[0].longest_idr >= 45);
+    assert!(
+        rep_dis
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "LONG_DISORDERED_SEGMENT")
+    );
 }

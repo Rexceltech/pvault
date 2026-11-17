@@ -70,12 +70,22 @@ pvault merge-3d \
   --json
 ```
 
-To regenerate companion `<vault>.p3djoin` v6 cross-vault join sidecars against an existing `structures.p3d` archive without re-merging `.p3d` payloads (automatically skipping `colabfold-envdb` metagenomic vaults and co-indexed `.p3d.p1d` companions):
+To regenerate companion `<vault>.p3djoin` v8 cross-vault join sidecars against an existing `structures.p3d` archive without re-merging `.p3d` payloads (automatically skipping `colabfold-envdb` metagenomic vaults and co-indexed `.p3d.p1d` companions):
 
 ```bash
 pvault merge-3d \
   --output structures.p3d \
   --refresh-p3djoin \
+  --json
+```
+
+### Zero-Copy Domain Sidecar Upgrade (`pvault refresh-pdom`)
+Upgrade or rebuild a companion `<vault>.pdom` (`PVDOM21` normalized `DomainLocusId` CSR) directly from `Section 4` of an existing `.pvault` without re-ingesting `.pvault` or `.pvpack` payloads:
+
+```bash
+pvault refresh-pdom pfam_a.pvault \
+  --uniprot-sprot-dat .reference/uniprot_sprot.dat.gz \
+  --speclist .reference/speclist.txt \
   --json
 ```
 

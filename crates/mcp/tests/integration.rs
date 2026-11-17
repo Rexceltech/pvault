@@ -1793,3 +1793,352 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+fn build_pvdom21_mcp_pfam_vault(tmp: &tempfile::TempDir) -> anyhow::Result<std::path::PathBuf> {
+    use pvault_core::types::{PfamTier, TopologyMode};
+    use std::fmt::Write as _;
+
+    let mut seed_sto = String::new();
+    let mut rp15_sto = String::new();
+    let mut rp35_sto = String::new();
+    let dom_seq = "ACDEFGHIKLMNPQRSTVWY";
+    for locus_idx in 0..6u16 {
+        let s1 = locus_idx * 25 + 1;
+        let e1 = s1 + 19;
+        let _ = writeln!(
+            seed_sto,
+            "# STOCKHOLM 1.0\n#=GF ID EgfrDom{locus_idx}\n#=GF AC PF80{locus_idx:03}.1\n#=GS EGFR_HUMAN/{s1}-{e1} AC P00533.2\nEGFR_HUMAN/{s1}-{e1} {dom_seq}\n//"
+        );
+        let (s_rp, e_rp) = (s1 + 1, e1 + 1);
+        let _ = writeln!(
+            rp15_sto,
+            "# STOCKHOLM 1.0\n#=GF ID EgfrDom{locus_idx}\n#=GF AC PF80{locus_idx:03}.1\nP00533_HUMAN/{s_rp}-{e_rp} {dom_seq}\n//"
+        );
+        let _ = writeln!(
+            rp35_sto,
+            "# STOCKHOLM 1.0\n#=GF ID EgfrDom{locus_idx}\n#=GF AC PF80{locus_idx:03}.1\nP00533_HUMAN/{s1}-{e1} {dom_seq}\n//"
+        );
+    }
+    for d in 0..140u16 {
+        let s1 = d * 22 + 1;
+        let e1 = s1 + 19;
+        let _ = writeln!(
+            seed_sto,
+            "# STOCKHOLM 1.0\n#=GF ID TitinIg{d:03}\n#=GF AC PF81{d:03}.1\nTITIN_HUMAN/{s1}-{e1} {dom_seq}\n//"
+        );
+    }
+
+    let pfam_path = tmp.path().join("pfam_a.pvault");
+    let mut vw = VaultWriter::new(TopologyMode::Monolithic);
+    for (sto, tier) in [
+        (&seed_sto, PfamTier::Seed),
+        (&rp15_sto, PfamTier::Rp15),
+        (&rp35_sto, PfamTier::Rp35),
+    ] {
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| {
+            let tiers = vec![tier as u8; c.members.len()];
+            vw.add_cluster_with_tiers(c, &tiers)
+        })?;
+    }
+    vw.finish(&pfam_path)?;
+    Ok(pfam_path)
+}
+
+#[test]
+fn test_mcp_pvdom21_titin_140_domain_csr_pivot_cross_tier_mnemonic_and_canonical_span()
+-> anyhow::Result<()> {
+    use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
+    use pvault_storage::pdom::upgrade_pdom_sidecar_atomic;
+
+    let dat_bytes = concat!(
+        "ID   EGFR_HUMAN              Reviewed;        1210 AA.\n",
+        "AC   P00533;\n",
+        "OS   Homo sapiens (Human).\n",
+        "OX   NCBI_TaxID=9606;\n",
+        "//\n",
+    );
+    let mut ref_tbl = UniProtReferenceTable::new();
+    ref_tbl.parse_sprot_dat_reader(Cursor::new(dat_bytes.as_bytes()))?;
+    let ref_tbl = std::sync::Arc::new(ref_tbl);
+    set_global_uniprot_reference(Some(std::sync::Arc::clone(&ref_tbl)));
+
+    let tmp = tempfile::tempdir()?;
+    let pfam_path = build_pvdom21_mcp_pfam_vault(&tmp)?;
+    let upgraded_pdom = tmp.path().join("upgraded.pdom");
+    let up_stats = upgrade_pdom_sidecar_atomic(&pfam_path, Some(&ref_tbl), Some(&upgraded_pdom))?;
+    assert_eq!(up_stats.num_loci, 146);
+
+    let reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+    let mut server = McpServer::with_shared(std::sync::Arc::clone(&reader))
+        .with_default_vault_name("pfam_a")
+        .with_named_vault("pfam_a", pvault_query::service::VaultService::new(reader));
+
+    for vault_name in ["pfam_a", "pfam_a_seed", "pfam_a_rp15", "pfam_a_rp35"] {
+        for query_tok in ["EGFR_HUMAN", "P00533"] {
+            let res = server.call_tool(
+                "pvault_lookup_accession",
+                &json!({
+                    "vault": vault_name,
+                    "mode": "domain_architecture",
+                    "query": query_tok
+                }),
+            )?;
+            assert_eq!(res["domain_count"].as_u64(), Some(6));
+            let dom0 = &res["domains"][0];
+            let r_start = dom0["residue_span"]["start"].as_u64().expect("r_start");
+            let c_start = dom0["canonical_span"]["start"].as_u64().expect("c_start");
+            assert_eq!(c_start, r_start + 1);
+        }
+    }
+
+    let raw_titin = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(601),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_lookup_accession",
+            "arguments": {
+                "vault": "pfam_a",
+                "mode": "domain_architecture",
+                "query": "TITIN_HUMAN"
+            }
+        }),
+    })?;
+    assert!(raw_titin.len() < MAX_MCP_RESPONSE_BYTES);
+    let titin_json: Value = serde_json::from_str(&raw_titin)?;
+    let titin_text = titin_json["result"]["content"][0]["text"].as_str().unwrap();
+    let titin_val: Value = serde_json::from_str(titin_text)?;
+    assert_eq!(titin_val["domain_count"].as_u64(), Some(140));
+    assert_eq!(titin_val["returned_count"].as_u64(), Some(48));
+    assert_eq!(titin_val["truncated"].as_bool(), Some(true));
+    let handle_id = titin_val["handle_id"].as_str().expect("handle_id");
+    let filtered = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "vault": "pfam_a", "where": format!("@{handle_id}") }),
+    )?;
+    assert_eq!(filtered["matched_seq_count"].as_u64(), Some(140));
+
+    set_global_uniprot_reference(None);
+    Ok(())
+}
+
+fn build_mcp_3di_p3d(
+    p3d_path: &std::path::Path,
+    egfr_seq: &str,
+) -> anyhow::Result<
+    std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    >,
+> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, PolymerGapRun, Residue, StructureSource, TaxId,
+    };
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+
+    let remote_fold_seq = "VVVVVVVVVVLLLLLLLLLLIIIIIIIIIIAAAAAAAAAASSSSSSSSSSTTTTTTTTTT";
+    let orphan_pdb_b_seq = "KKKKKKKKKKRRRRRRRRRRDDDDDDDDDDEEEEEEEEEEGGGGGGGGGGNNNNNNNNNN";
+    let gapped_1m17_seq = format!("{}{}", &egfr_seq[0..20], &egfr_seq[25..60]);
+    let gap5 = Some(PolymerGapRun {
+        atom_idx: 20,
+        missing_residues: 5,
+    });
+    let mut pw = StructureVaultWriter::new();
+    for (acc, sec, seq_s, src, gap) in [
+        (
+            "AF-P00533-F1",
+            Some("EGFR_HUMAN"),
+            egfr_seq,
+            StructureSource::AfdbSwissProt,
+            None,
+        ),
+        (
+            "1M17_A",
+            Some("P00533"),
+            gapped_1m17_seq.as_str(),
+            StructureSource::WwPdb,
+            gap5,
+        ),
+        (
+            "2GS2_A",
+            Some("P00533"),
+            egfr_seq,
+            StructureSource::WwPdb,
+            None,
+        ),
+        (
+            "7REM_A",
+            None,
+            remote_fold_seq,
+            StructureSource::WwPdb,
+            None,
+        ),
+        (
+            "8ORP_A",
+            None,
+            orphan_pdb_b_seq,
+            StructureSource::WwPdb,
+            None,
+        ),
+    ] {
+        let res: Vec<Residue> = seq_s.bytes().filter_map(Residue::from_ascii).collect();
+        let ang = vec![(-58.0 * PI / 180.0, -47.0 * PI / 180.0, PI); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &ang);
+        let gaps: Vec<PolymerGapRun> = gap.into_iter().collect();
+        let frame = AnchoredTorsionFrame::from_cartesian_with_gaps(&res, &atoms, None, &gaps)?;
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: sec.map(str::to_owned),
+            description: format!("Chain {acc}"),
+            tax_id: TaxId::new(9606),
+            residues: res,
+            span: CanonicalSpan0::from_raw(0, u16::try_from(seq_s.len())?).unwrap(),
+            resolution: src
+                .is_experimental()
+                .then(|| ExperimentalResolution::from_hundredths(180))
+                .flatten(),
+            source: src,
+            col0_quality_q: if src.is_experimental() { 34 } else { 94 },
+            col1_worst_quality_q: if src.is_experimental() { 44 } else { 88 },
+            states_3di: extract_3di_sequence(&atoms),
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(p3d_path)?;
+    Ok(std::sync::Arc::new(StructureVaultReader::open(
+        LocalP3dMmapStorage::open(p3d_path)?,
+    )?))
+}
+
+fn build_mcp_3di_server_fixture(
+    tmp: &tempfile::TempDir,
+) -> anyhow::Result<McpServer<LocalMmapStorage>> {
+    use pvault_core::types::{PfamTier, TopologyMode};
+
+    let egfr_seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let p3d = build_mcp_3di_p3d(&tmp.path().join("structures.p3d"), egfr_seq)?;
+
+    let sprot_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID EgfrFull\n#=GF AC PF90001.1\nsp|P00533|EGFR_HUMAN {egfr_seq}\n//\n"
+    );
+    let sprot_path = tmp.path().join("sprot2503.pvault");
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sprot_sto.as_bytes()), |c| sw.add_cluster(c))?;
+    sw.finish(&sprot_path)?;
+
+    let pfam_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Pkinase\n#=GF AC PF00069.1\nP00533_HUMAN/1-30 {d1}\n//\n# STOCKHOLM 1.0\n#=GF ID Pkinase_Tyr\n#=GF AC PF07714.1\nP00533_HUMAN/31-60 {d2}\n//\n",
+        d1 = &egfr_seq[0..30],
+        d2 = &egfr_seq[30..60],
+    );
+    let pfam_path = tmp.path().join("pfam_a.pvault");
+    let mut fw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(pfam_sto.as_bytes()), |c| {
+        let tiers = vec![PfamTier::Seed as u8; c.members.len()];
+        fw.add_cluster_with_tiers(c, &tiers)
+    })?;
+    fw.finish(&pfam_path)?;
+
+    let sprot_reader =
+        std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&sprot_path)?)?);
+    let pfam_reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&pfam_path)?)?);
+    Ok(McpServer::with_shared(std::sync::Arc::clone(&sprot_reader))
+        .with_default_vault_name("sprot2503")
+        .with_structure_vault(std::sync::Arc::clone(&p3d))
+        .with_named_vault(
+            "sprot2503",
+            pvault_query::service::VaultService::new(sprot_reader)
+                .with_structure_vault(std::sync::Arc::clone(&p3d)),
+        )
+        .with_named_vault(
+            "pfam_a",
+            pvault_query::service::VaultService::new(pfam_reader).with_structure_vault(p3d),
+        ))
+}
+
+#[test]
+fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geometry_error_short_circuit()
+-> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut server = build_mcp_3di_server_fixture(&tmp)?;
+
+    let res_unfiltered = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "vault": "pfam_a",
+            "mode": "structural_3di",
+            "query": "AF-P00533-F1",
+            "limit": 10
+        }),
+    )?;
+    let hits_unfiltered = res_unfiltered["top_hits"].as_array().expect("top_hits");
+    assert_eq!(hits_unfiltered.len(), 5);
+    assert!(hits_unfiltered.iter().any(|h| h["accession"] == "7REM_A"));
+    let pfam_handle = res_unfiltered["handle_id"].as_str().expect("handle_id");
+    let pfam_handle_check = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "vault": "pfam_a", "where": format!("@{pfam_handle}") }),
+    )?;
+    assert_eq!(pfam_handle_check["matched_seq_count"].as_u64(), Some(2));
+
+    let res_min25 = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "vault": "pfam_a",
+            "mode": "structural_3di",
+            "query": "AF-P00533-F1",
+            "min_pct_id": 25,
+            "limit": 10
+        }),
+    )?;
+    assert_eq!(res_min25["top_hits"].as_array().unwrap().len(), 3);
+
+    let res_dedup = server.call_tool(
+        "pvault_search_homologs",
+        &json!({
+            "vault": "sprot2503,pfam_a",
+            "mode": "structural_3di",
+            "query": "AF-P00533-F1",
+            "dedup_by_protein": true,
+            "limit": 10
+        }),
+    )?;
+    let dedup_hits = res_dedup["top_hits"].as_array().unwrap();
+    assert_eq!(dedup_hits.len(), 3);
+    assert!(dedup_hits.iter().any(|h| h["accession"] == "7REM_A"));
+    assert!(dedup_hits.iter().any(|h| h["accession"] == "8ORP_A"));
+
+    let gap_err = server
+        .call_tool(
+            "pvault_measure_3d_geometry",
+            &json!({
+                "accession": "1M17_A",
+                "residue_pairs": [[22, 30]]
+            }),
+        )
+        .expect_err("gapped residue 22 on 1M17_A must short-circuit with UnmodeledPolymerGap");
+    assert!(
+        gap_err
+            .to_string()
+            .contains("unmodeled polymer gap 21..=25")
+    );
+
+    let ambig_err = server
+        .call_tool(
+            "pvault_measure_3d_geometry",
+            &json!({
+                "accession": "AF-P00533-F1",
+                "constellation": "H-H:2.5..6.0, H-H:3.0..7.0"
+            }),
+        )
+        .expect_err("ambiguous unnumbered H-H multi-clause constellation must fail");
+    assert!(ambig_err.to_string().contains("explicit role indices"));
+    Ok(())
+}

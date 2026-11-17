@@ -554,7 +554,9 @@ pub(super) fn scan_cluster_members_prosite<S: VaultStorage>(
     let profile = reader.unpack_centroid_profile(cluster_id)?;
     let centroid_termini = SeqId::new(meta.first_seq_id)
         .map_or(SequenceTermini::NONE, |sid| reader.seq_termini_at(sid));
-    let centroid_spans = pattern.find_all_spans_with_termini(&profile.residues, centroid_termini);
+    let centroid_spans = pattern.find_all_spans(
+        pvault_core::types::PolypeptideSlice::with_termini(&profile.residues, centroid_termini),
+    );
 
     let mut block_bytes: Option<bytes::Bytes> = None;
     let mut hits = Vec::new();
@@ -607,7 +609,10 @@ pub(super) fn scan_cluster_members_prosite<S: VaultStorage>(
                     continue;
                 }
                 let spans =
-                    pattern.find_all_spans_with_termini(&seq_buf, reader.seq_termini_at(seq_id));
+                    pattern.find_all_spans(pvault_core::types::PolypeptideSlice::with_termini(
+                        &seq_buf,
+                        reader.seq_termini_at(seq_id),
+                    ));
                 if !spans.is_empty() {
                     hits.push(PrositeMemberHit {
                         seq_id,

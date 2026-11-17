@@ -12,7 +12,7 @@ use pvault_core::biophysics::{
     ConstructCompartmentIntent, ProtectedCoreAnchor, SolubleCoreCropDto,
     compute_soluble_core_crop_with_anchors, evaluate_cleavage_and_mature_profile,
 };
-use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, Residue};
+use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, PolypeptideSlice, Residue};
 use pvault_storage::backend::VaultStorage;
 
 /// Request descriptor for [`VaultService::evaluate_construct_rescue_report_for_intent`].
@@ -104,8 +104,10 @@ impl PrecomputedChainSpineCore {
                 .iter()
                 .map(|s| ProtectedCoreAnchor::metal_cluster(s.start_pos, s.end_pos, seq_len_u16))
                 .collect();
-            let soluble_core_crop =
-                compute_soluble_core_crop_with_anchors(construct_residues, &anchors);
+            let soluble_core_crop = compute_soluble_core_crop_with_anchors(
+                PolypeptideSlice::full_length(construct_residues),
+                &anchors,
+            );
             return Self {
                 projection: None,
                 owned_atom_seq: None,
@@ -122,19 +124,8 @@ impl PrecomputedChainSpineCore {
         let atoms0 = &p3d_ctx.atoms0;
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
         let proj = AtomConstructProjection::build(p3d_ctx, construct_residues);
-        let owned_atom_seq = (!proj.is_identity).then(|| {
-            let active_full = p3d_ctx.active_3d_residues();
-            let mut overlaid = active_full[..atoms0.len().min(active_full.len())].to_vec();
-            for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
-                if let Some(q_idx) = opt_q
-                    && let (Some(dst), Some(&src)) =
-                        (overlaid.get_mut(a_idx), construct_residues.get(q_idx))
-                {
-                    *dst = src;
-                }
-            }
-            overlaid
-        });
+        let owned_atom_seq = (!proj.is_identity)
+            .then(|| build_overlaid_atom_residues(p3d_ctx, &proj, construct_residues));
         let seq_for_audit = owned_atom_seq.as_deref().unwrap_or(construct_residues);
 
         let mut motif_metal_ligand_mask = vec![false; atoms0.len()];
@@ -176,11 +167,19 @@ impl PrecomputedChainSpineCore {
             &mut anchors,
         );
 
-        let (soluble_core_crop, tm_refuted) = build_spine_crop_with_3d_tm_guard(
+        let (mut soluble_core_crop, tm_refuted) = build_spine_crop_with_3d_tm_guard(
             construct_residues,
             &anchors,
             (atoms0, gap_runs),
             &proj,
+        );
+        super::crop_3d::subtract_3d_modeled_structured_from_idr_spans(
+            &mut soluble_core_crop,
+            construct_residues.len(),
+            p3d_ctx,
+            &proj,
+            &anchors,
+            None,
         );
         Self {
             projection: Some(proj),
@@ -194,6 +193,24 @@ impl PrecomputedChainSpineCore {
             tm_refuted,
         }
     }
+}
+
+fn build_overlaid_atom_residues(
+    p3d_ctx: &PrecomputedCluster3d,
+    proj: &AtomConstructProjection,
+    construct_residues: &[Residue],
+) -> Vec<Residue> {
+    let active_full = p3d_ctx.active_3d_residues();
+    let mut overlaid = active_full[..p3d_ctx.atoms0.len().min(active_full.len())].to_vec();
+    for (a_idx, &opt_q) in proj.atom_to_construct.iter().enumerate() {
+        if let Some(q_idx) = opt_q
+            && let (Some(dst), Some(&src)) =
+                (overlaid.get_mut(a_idx), construct_residues.get(q_idx))
+        {
+            *dst = src;
+        }
+    }
+    overlaid
 }
 
 pub(super) fn single_non_signal_tm_span(crop: &SolubleCoreCropDto) -> Option<[u16; 2]> {
@@ -274,7 +291,8 @@ fn build_spine_crop_with_3d_tm_guard(
     ),
     proj: &AtomConstructProjection,
 ) -> (SolubleCoreCropDto, bool) {
-    let crop = compute_soluble_core_crop_with_anchors(construct_residues, anchors);
+    let full_poly = PolypeptideSlice::full_length(construct_residues);
+    let crop = compute_soluble_core_crop_with_anchors(full_poly, anchors);
     if let Some(tm_span) = single_non_signal_tm_span(&crop)
         && pvault_core::biophysics::max_hydropathy_window_19(construct_residues) < 2.20
         && is_single_internal_tm_buried_in_globular_3d(
@@ -285,10 +303,7 @@ fn build_spine_crop_with_3d_tm_guard(
         )
     {
         return (
-            pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
-                construct_residues,
-                anchors,
-            ),
+            pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(full_poly, anchors),
             true,
         );
     }
@@ -1076,7 +1091,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let (mature_cov_ok, atom_in_mature_mask, unmodeled_mature_residues) =
             build_propka_slice_mature_domain_buffers(
-                construct_residues,
+                PolypeptideSlice::full_length(construct_residues),
                 0,
                 intent,
                 atoms0.len(),
@@ -1126,6 +1141,7 @@ impl<S: VaultStorage> VaultService<S> {
                 propka_domain,
                 cropped_propka_domain,
                 polymer_gap_runs: gap_runs,
+                coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
             });
         let (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count) =
             collect_raw_tail_free_cysteines(
@@ -1239,26 +1255,24 @@ fn build_cropped_propka_domain_buffers(
     if e0 <= s0 {
         return (false, Vec::new(), Vec::new());
     }
-    build_propka_slice_mature_domain_buffers(
-        &construct_residues[s0..e0],
-        s0,
-        intent,
-        atoms_len,
-        proj,
-    )
+    let Some(sub_poly) = PolypeptideSlice::full_length(construct_residues).subslice(s0..e0) else {
+        return (false, Vec::new(), Vec::new());
+    };
+    build_propka_slice_mature_domain_buffers(sub_poly, s0, intent, atoms_len, proj)
 }
 
 fn build_propka_slice_mature_domain_buffers(
-    slice_residues: &[Residue],
+    slice_poly: PolypeptideSlice<'_>,
     slice_offset0: usize,
     intent: ConstructCompartmentIntent,
     atoms_len: usize,
     proj: &AtomConstructProjection,
 ) -> (bool, Vec<bool>, Vec<Residue>) {
+    let slice_residues = slice_poly.residues();
     if slice_residues.is_empty() || atoms_len == 0 {
         return (false, Vec::new(), Vec::new());
     }
-    let cleavage = evaluate_cleavage_and_mature_profile(slice_residues, intent);
+    let cleavage = evaluate_cleavage_and_mature_profile(slice_poly, intent);
     let m_start =
         usize::from(cleavage.mature_start_1based.saturating_sub(1)).min(slice_residues.len());
     let m_end = usize::from(cleavage.mature_end_1based)
@@ -1321,7 +1335,10 @@ fn collect_raw_tail_free_cysteines(
     {
         return (Vec::new(), 0);
     }
-    let cleavage = evaluate_cleavage_and_mature_profile(construct_residues, intent);
+    let cleavage = evaluate_cleavage_and_mature_profile(
+        PolypeptideSlice::full_length(construct_residues),
+        intent,
+    );
     let core_s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1))
         .min(construct_residues.len());
     let core_e0 = usize::from(cleavage.target_core_end_1based)

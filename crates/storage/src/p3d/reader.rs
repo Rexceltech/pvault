@@ -4,9 +4,10 @@ pub use super::geometry::{evaluate_3d_geometry_report, evaluate_3d_geometry_repo
 
 use super::backend::LocalP3dMmapStorage;
 use super::format::{
-    AccessionDomainQuery, ChainLookupQuery, ChainPriorityRankKey, CrossTableJoinKey,
-    MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3dCanonicalSpan, P3dChainSearchHitDto,
-    P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
+    AccessionDomainQuery, ChainHomologyMatchInput, ChainLookupQuery, ChainPriorityRankKey,
+    CrossTableJoinKey, MAX_LINKED_P3D_CHAINS, P3D_FLAG_HAS_PACKED_RESIDUES, P3dCanonicalSpan,
+    P3dChainSearchHitDto, P3dChainSelector, P3dPinnedIndexView, ResolvedP3dChain, StoredEnsemble3D,
+    certify_homologous_chain_window,
 };
 use crate::backend::{LocalMmapStorage, VaultStorage};
 use crate::format::{
@@ -489,8 +490,69 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         candidates.sort_by_key(|&cid| view.chain_priority_key(cid, effective_target_len));
     }
 
+    #[inline]
+    fn apply_certified_window_to_chain(
+        mut resolved: ResolvedP3dChain,
+        win: super::format::CertifiedChainJoinWindow,
+        dom_start0: u16,
+    ) -> Option<ResolvedP3dChain> {
+        let full_len = resolved.span.len();
+        let c_start = usize::from(win.chain_start_0based);
+        let c_end = c_start + usize::from(win.chain_atom_len);
+        if (c_start..c_end) != (0..full_len) && !resolved.slice_to_range(c_start..c_end) {
+            return None;
+        }
+        if (dom_start0 > 0 || resolved.source.is_experimental() || win.seq_start_0based > 0)
+            && !resolved.set_canonical_origin_0based(win.canonical_origin_0based(dom_start0))
+        {
+            return None;
+        }
+        Some(resolved)
+    }
+
+    fn certify_candidate_chain_window(
+        &self,
+        chain_id: P3dChainId,
+        view: &P3dPinnedIndexView<'_>,
+        packed_table: Option<&P3dPackedResidueTable<'_>>,
+        query: (&[Residue], Option<(NonZeroU16, NonZeroU16)>),
+        chain_res_scratch: &mut Vec<Residue>,
+    ) -> anyhow::Result<Option<super::format::CertifiedChainJoinWindow>> {
+        let Some(entry) = view.chain_entry(chain_id) else {
+            return Ok(None);
+        };
+        let (target_seq, explicit_domain) = query;
+        let soa = view.soa_3d();
+        let c_idx = chain_id.get() as usize;
+        if let Some(tbl) = packed_table
+            && let Ok((packed_5bit, chain_len)) = tbl.chain_residues_packed(chain_id)
+            && unpack_residues_5bit_into(packed_5bit, chain_len as usize, chain_res_scratch)
+        {
+            return Ok(certify_homologous_chain_window(ChainHomologyMatchInput {
+                target_seq,
+                explicit_domain_1based: explicit_domain,
+                chain_residues: chain_res_scratch,
+                chain_span_start_0based: entry.span_start,
+                chain_gap_runs: soa.chain_gap_runs(c_idx),
+                is_experimental: soa
+                    .source(c_idx)
+                    .is_some_and(StructureSource::is_experimental),
+            }));
+        }
+        let resolved = self.load_chain(chain_id)?;
+        Ok(certify_homologous_chain_window(ChainHomologyMatchInput {
+            target_seq,
+            explicit_domain_1based: explicit_domain,
+            chain_residues: &resolved.residues,
+            chain_span_start_0based: entry.span_start,
+            chain_gap_runs: &resolved.ensemble.state0.gap_runs,
+            is_experimental: resolved.source.is_experimental(),
+        }))
+    }
+
     /// Resolves a [`ChainLookupQuery`] (`seq_hash`, optional `.pvault` `accession`, and `target_residues`)
-    /// to its matching full-length or domain-sliced [`ResolvedP3dChain`].
+    /// to its homology-certified, expression-tag-trimmed, canonical-origin-rebased [`ResolvedP3dChain`]
+    /// (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`, `INV-GEOM-COORD-PROJECTION-1`).
     pub fn resolve_and_load_matching_chain(
         &self,
         query: ChainLookupQuery<'_>,
@@ -501,77 +563,66 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         }
 
         let mut candidates = self.resolve_join(CrossTableJoinKey::BySeqHash(query.seq_hash));
+        let mut acc_cids = Vec::new();
         let parsed_acc = query.accession.map(AccessionDomainQuery::parse);
 
         if let Some(ref pa) = parsed_acc {
             for_each_unique_nonempty_probe(&pa.join_probes(), |probe| {
                 for cid in self.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                    if !acc_cids.contains(&cid) {
+                        acc_cids.push(cid);
+                    }
                     if !candidates.contains(&cid) {
                         candidates.push(cid);
                     }
                 }
             });
         }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
 
         self.sort_p3d_candidates_by_priority(&mut candidates, u16::try_from(seq_len).ok());
         let view = self.index_view();
         let explicit_domain = parsed_acc.and_then(|pa| pa.domain_range_1based);
+        let dom_start0 = explicit_domain.map_or(0, |(s1, _)| s1.get() - 1);
+        let packed_table = self.packed_residue_table();
+        let mut chain_res_scratch = Vec::new();
+        let mut fallback_partial: Option<(P3dChainId, super::format::CertifiedChainJoinWindow)> =
+            None;
 
         for chain_id in candidates {
-            if let Some((s1, e1)) = explicit_domain {
-                let Some(entry) = view.chain_entry(chain_id) else {
-                    continue;
-                };
-                let gap_runs = view.soa_3d().chain_gap_runs(chain_id.get() as usize);
-                let Some(cs) = P3dCanonicalSpan::from_raw(entry.span_start, entry.span_len) else {
-                    continue;
-                };
-                let Some(local_range) = cs
-                    .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
-                    .filter(|r| r.len() == seq_len)
-                    .or_else(|| {
-                        cs.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
-                            .filter(|r| !r.is_empty() && r.len() <= seq_len)
-                    })
-                else {
-                    continue;
-                };
-                let mut resolved = self.load_chain(chain_id)?;
-                let full_len = resolved.span.len();
-                if local_range == (0..full_len) || resolved.slice_to_range(local_range) {
-                    return Ok(Some(resolved));
+            let is_hash_only = query.accession.is_some() && !acc_cids.contains(&chain_id);
+            let Some(win) = self.certify_candidate_chain_window(
+                chain_id,
+                &view,
+                packed_table.as_ref(),
+                (query.target_residues, explicit_domain),
+                &mut chain_res_scratch,
+            )?
+            else {
+                continue;
+            };
+            if is_hash_only && win.flags.is_partial_seq_subspan() {
+                continue;
+            }
+            if !win.flags.is_partial_seq_subspan() {
+                let resolved = self.load_chain(chain_id)?;
+                if let Some(out) = Self::apply_certified_window_to_chain(resolved, win, dom_start0)
+                {
+                    return Ok(Some(out));
                 }
                 continue;
             }
-
-            let mut resolved = self.load_chain(chain_id)?;
-            let full_len = resolved.span.len();
-            if full_len == seq_len {
-                return Ok(Some(resolved));
+            if fallback_partial.is_none() {
+                fallback_partial = Some((chain_id, win));
             }
-            if seq_len < full_len {
-                let gap_runs = &resolved.ensemble.state0.gap_runs;
-                let matched_range =
-                    resolved
-                        .residues
-                        .windows(seq_len)
-                        .enumerate()
-                        .find_map(|(start, w)| {
-                            (w == query.target_residues
-                                && !gap_runs.iter().any(|g| {
-                                    let idx = usize::from(g.atom_idx);
-                                    idx > start && idx < start + seq_len
-                                }))
-                            .then_some(start..start + seq_len)
-                        });
-                if let Some(range) = matched_range
-                    && resolved.slice_to_range(range)
-                {
-                    return Ok(Some(resolved));
-                }
-            } else if full_len > 0 {
-                return Ok(Some(resolved));
-            }
+        }
+        if let Some((chain_id, win)) = fallback_partial {
+            let resolved = self.load_chain(chain_id)?;
+            return Ok(Self::apply_certified_window_to_chain(
+                resolved, win, dom_start0,
+            ));
         }
         Ok(None)
     }
@@ -1866,5 +1917,104 @@ mod tests {
             .expect("repeat 1 resolved");
         assert_eq!(repeat_resolved.span.start().get(), 0);
         assert_eq!(repeat_resolved.residues[0], Residue::W);
+    }
+
+    #[test]
+    fn test_resolve_and_load_matching_chain_strips_expression_tags_and_rejects_collisions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p3d_path = dir.path().join("tag_and_collision.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+
+        let tag_gspef: Vec<Residue> = b"GSPEF"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let cah2_wt: Vec<Residue> = (0..60usize)
+            .map(|i| Residue::ALL[(i * 7 + 2) % 20])
+            .collect();
+        let mut chain_6s9z = tag_gspef.clone();
+        chain_6s9z.extend_from_slice(&cah2_wt);
+        writer
+            .add_chain(make_ideal_test_chain(
+                "6S9Z_A",
+                Some("P00918"),
+                0,
+                chain_6s9z,
+                1.3,
+            ))
+            .expect("add 6S9Z_A");
+
+        let egfr_wt: Vec<Residue> = (0..120usize)
+            .map(|i| Residue::ALL[(i * 11 + (i / 17) * 3 + 3) % 20])
+            .collect();
+        let mut chain_1m17 = b"GSHMA"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect::<Vec<_>>();
+        chain_1m17.extend_from_slice(&egfr_wt[40..90]);
+        writer
+            .add_chain(make_ideal_test_chain(
+                "1M17_A",
+                Some("P00533"),
+                35,
+                chain_1m17,
+                1.6,
+            ))
+            .expect("add 1M17_A");
+
+        let rpb1_unrelated: Vec<Residue> = (0..90usize)
+            .map(|i| Residue::ALL[(i * 3 + 9) % 20])
+            .collect();
+        writer
+            .add_chain(make_ideal_test_chain(
+                "7OBR_A",
+                Some("O15514"),
+                0,
+                rpb1_unrelated,
+                2.8,
+            ))
+            .expect("add 7OBR_A");
+        writer.finish(&p3d_path).expect("finish");
+
+        let reader = StructureVaultReader::open_path(&p3d_path).expect("open_path");
+
+        // 1. `6S9Z_A` (`GSPEF` + `CAH2[1..=60]`) -> strips 5-aa tag and keeps canonical `origin_0based == 0`!
+        let cah2_res = reader
+            .resolve_and_load_matching_chain(ChainLookupQuery {
+                seq_hash: pvault_core::types::SeqHash64::compute(&cah2_wt),
+                accession: Some("sp|P00918|CAH2_HUMAN"),
+                target_residues: &cah2_wt,
+            })
+            .expect("lookup P00918")
+            .expect("6S9Z_A certified");
+        assert_eq!(cah2_res.span.start().get(), 0);
+        assert_eq!(cah2_res.span.len_u16(), 60);
+        assert_eq!(cah2_res.residues, cah2_wt);
+
+        // 2. `1M17_A` (`GSHMA` + `EGFR[41..=90]`) -> strips 5-aa tag and rebases `origin_0based == 40`!
+        let egfr_res = reader
+            .resolve_and_load_matching_chain(ChainLookupQuery {
+                seq_hash: pvault_core::types::SeqHash64::compute(&egfr_wt),
+                accession: Some("sp|P00533|EGFR_HUMAN"),
+                target_residues: &egfr_wt,
+            })
+            .expect("lookup P00533")
+            .expect("1M17_A certified");
+        assert_eq!(egfr_res.span.start().get(), 40);
+        assert_eq!(egfr_res.span.len_u16(), 50);
+        assert_eq!(egfr_res.residues, &egfr_wt[40..90]);
+
+        // 3. `RPAB4_HUMAN` (`O15514`) colliding on multi-subunit cryo-EM `7OBR_A` (`full_len > target_len` or `< target_len`) -> rejected (`None`)!
+        let rpab4_wt: Vec<Residue> = (0..45usize)
+            .map(|i| Residue::ALL[(i * 13 + 1) % 20])
+            .collect();
+        let collided = reader
+            .resolve_and_load_matching_chain(ChainLookupQuery {
+                seq_hash: pvault_core::types::SeqHash64::compute(&rpab4_wt),
+                accession: Some("sp|O15514|RPAB4_HUMAN"),
+                target_residues: &rpab4_wt,
+            })
+            .expect("lookup O15514");
+        assert!(collided.is_none());
     }
 }

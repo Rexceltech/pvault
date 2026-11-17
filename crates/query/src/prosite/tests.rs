@@ -1,10 +1,14 @@
 use super::*;
 
 use pvault_core::packed::{pack_3di_5bit, pack_residues_5bit};
-use pvault_core::types::{Residue, State3Di};
+use pvault_core::types::{PolypeptideSlice, Residue, State3Di};
 
 fn parse_seq(s: &str) -> Vec<Residue> {
     s.bytes().filter_map(Residue::from_ascii).collect()
+}
+
+fn full(s: &[Residue]) -> PolypeptideSlice<'_> {
+    PolypeptideSlice::full_length(s)
 }
 
 #[test]
@@ -70,7 +74,7 @@ fn test_wide_variable_gap_carry_propagation_and_swar_anchor_skip() {
             let packed = pack_residues_5bit(&residues);
             let expected = (2..=6).contains(&gap1) && (3..=5).contains(&gap2);
             assert_eq!(
-                pat.is_match(&residues),
+                pat.is_match(full(&residues)),
                 expected,
                 "is_match failed for gap1={gap1}, gap2={gap2}"
             );
@@ -80,7 +84,7 @@ fn test_wide_variable_gap_carry_propagation_and_swar_anchor_skip() {
                 "is_match_packed failed for gap1={gap1}, gap2={gap2}"
             );
             assert_eq!(
-                pat.find_first(&residues).is_some(),
+                pat.find_first(full(&residues)).is_some(),
                 expected,
                 "find_first failed for gap1={gap1}, gap2={gap2}"
             );
@@ -111,13 +115,16 @@ fn test_elm_regex_and_prosite_dialect_equivalence() {
             let seq = parse_seq(seq_s);
             let packed = pack_residues_5bit(&seq);
             let len = u16::try_from(seq.len()).unwrap();
-            assert_eq!(p_pat.is_match(&seq), e_pat.is_match(&seq));
+            assert_eq!(p_pat.is_match(full(&seq)), e_pat.is_match(full(&seq)));
             assert_eq!(
                 p_pat.is_match_packed(&packed, len),
                 e_pat.is_match_packed(&packed, len)
             );
-            assert_eq!(p_pat.find_first(&seq), e_pat.find_first(&seq));
-            assert_eq!(p_pat.find_all_spans(&seq), e_pat.find_all_spans(&seq));
+            assert_eq!(p_pat.find_first(full(&seq)), e_pat.find_first(full(&seq)));
+            assert_eq!(
+                p_pat.find_all_spans(full(&seq)),
+                e_pat.find_all_spans(full(&seq))
+            );
         }
     }
 }
@@ -133,13 +140,13 @@ fn test_elm_zero_min_quantifiers_and_alternation() {
     ] {
         let seq = parse_seq(s);
         let packed = pack_residues_5bit(&seq);
-        assert_eq!(n_pat.is_match(&seq), expected, "seq={s}");
+        assert_eq!(n_pat.is_match(full(&seq)), expected, "seq={s}");
         assert_eq!(
             n_pat.is_match_packed(&packed, u16::try_from(seq.len()).unwrap()),
             expected,
             "packed seq={s}"
         );
-        assert_eq!(n_pat.find_first(&seq), exp_end, "find_first seq={s}");
+        assert_eq!(n_pat.find_first(full(&seq)), exp_end, "find_first seq={s}");
     }
 
     let alt_pat = PrositePattern::compile("([RK].[ST]P|[DE].[ST]P)").expect("compile alternation");
@@ -150,7 +157,7 @@ fn test_elm_zero_min_quantifiers_and_alternation() {
     ] {
         let seq = parse_seq(s);
         let packed = pack_residues_5bit(&seq);
-        assert_eq!(alt_pat.is_match(&seq), expected);
+        assert_eq!(alt_pat.is_match(full(&seq)), expected);
         assert_eq!(
             alt_pat.is_match_packed(&packed, u16::try_from(seq.len()).unwrap()),
             expected
@@ -169,15 +176,15 @@ fn test_non_canonical_residue_exclusion_and_swar12_single_anchor() {
     let pat_no_x = PrositePattern::compile("C-{X}-H").expect("compile C-{X}-H");
     let seq_x = parse_seq("AACXHAA");
     let packed_x = pack_residues_5bit(&seq_x);
-    assert!(!pat_no_x.is_match(&seq_x));
+    assert!(!pat_no_x.is_match(full(&seq_x)));
     assert!(!pat_no_x.is_match_packed(&packed_x, u16::try_from(seq_x.len()).unwrap()));
-    assert!(pat_no_x.find_all_spans(&seq_x).is_empty());
+    assert!(pat_no_x.find_all_spans(full(&seq_x)).is_empty());
 
     let seq_ok = parse_seq("AACAHAA");
     let packed_ok = pack_residues_5bit(&seq_ok);
-    assert!(pat_no_x.is_match(&seq_ok));
+    assert!(pat_no_x.is_match(full(&seq_ok)));
     assert!(pat_no_x.is_match_packed(&packed_ok, u16::try_from(seq_ok.len()).unwrap()));
-    assert_eq!(pat_no_x.find_all_spans(&seq_ok).len(), 1);
+    assert_eq!(pat_no_x.find_all_spans(full(&seq_ok)).len(), 1);
 
     // Verify 12-lane SWAR single-anchor (`delta == 0`, e.g. `C-x(2,4)-C`, `[RK]-x(2,3)-[DE]-x(2,3)-Y`)
     // and `delta <= 4` dual-anchor (`N-{P}-[ST]-{P}`) across all alignment offsets `0..64`
@@ -198,7 +205,7 @@ fn test_non_canonical_residue_exclusion_and_swar12_single_anchor() {
                 let len = u16::try_from(seq.len()).unwrap();
                 assert_eq!(
                     pat.is_match_packed(&packed, len),
-                    pat.is_match(&seq),
+                    pat.is_match(full(&seq)),
                     "mismatch for {pat_str} at pre={pre}, suf={suf}"
                 );
             }
@@ -251,7 +258,7 @@ fn test_rm79_packed_char_class_swar_window_and_extended_bounds() {
                     let len = u16::try_from(seq_r.len()).unwrap();
                     assert_eq!(
                         pat.is_match_packed(&pk, len),
-                        pat.is_match(&seq_r),
+                        pat.is_match(full(&seq_r)),
                         "mismatch for {pat_str} at pre={pre}, suf={suf}, hit={hit}"
                     );
                 }
@@ -301,7 +308,7 @@ fn test_is_match_packed_subwindow_parity_across_all_alignments() {
                 let len_u16 = u16::try_from(end - start).unwrap();
                 assert_eq!(
                     pat.is_match_packed_subwindow(&packed, start_u16, len_u16),
-                    pat.is_match(sub_slice),
+                    pat.is_match(full(sub_slice)),
                     "subwindow mismatch for {pat_str} at [{start}..{end})"
                 );
             }
@@ -315,7 +322,7 @@ fn test_motif_span_niche_and_packed_equivalence_across_lengths() {
 
     let pat = PrositePattern::compile("C-x(2,4)-C").unwrap();
     let seq = parse_seq("AACGGCAACAGGGCA");
-    let spans = pat.find_all_spans(&seq);
+    let spans = pat.find_all_spans(full(&seq));
     assert_eq!(spans.len(), 3);
     assert_eq!((spans[0].start_pos.get(), spans[0].end_pos.get()), (3, 6));
     assert_eq!((spans[1].start_pos.get(), spans[1].end_pos.get()), (6, 9));
@@ -338,11 +345,11 @@ fn test_motif_span_niche_and_packed_equivalence_across_lengths() {
             let c_len_u16 = u16::try_from(centroid.len()).unwrap();
             assert_eq!(
                 fixed_pat.is_match_packed(&packed_c, c_len_u16),
-                fixed_pat.is_match(&centroid)
+                fixed_pat.is_match(full(&centroid))
             );
             assert_eq!(
                 var_pat.is_match_packed(&packed_c, c_len_u16),
-                var_pat.is_match(&centroid)
+                var_pat.is_match(full(&centroid))
             );
         }
     }
@@ -356,7 +363,7 @@ fn test_shift_or_four_consecutive_optional_tokens() {
         let packed = pack_residues_5bit(&seq);
         let len_u16 = u16::try_from(seq.len()).unwrap();
         assert!(
-            pat.is_match(&seq),
+            pat.is_match(full(&seq)),
             "Expected A-x(0,1)-x(0,1)-x(0,1)-x(0,1)-B to match {matching}"
         );
         assert!(
@@ -364,18 +371,18 @@ fn test_shift_or_four_consecutive_optional_tokens() {
             "Expected packed Shift-Or to match {matching}"
         );
         assert!(
-            pat.find_first(&seq).is_some(),
+            pat.find_first(full(&seq)).is_some(),
             "Expected find_first to locate match in {matching}"
         );
         assert!(
-            !pat.find_all_spans(&seq).is_empty(),
+            !pat.find_all_spans(full(&seq)).is_empty(),
             "Expected find_all_spans to locate match in {matching}"
         );
     }
 
     let too_far = parse_seq("ACDEFGB");
     let packed_far = pack_residues_5bit(&too_far);
-    assert!(!pat.is_match(&too_far));
+    assert!(!pat.is_match(full(&too_far)));
     assert!(!pat.is_match_packed(&packed_far, u16::try_from(too_far.len()).unwrap()));
 }
 
@@ -479,17 +486,17 @@ fn test_terminal_packed_gates_and_teddy_selectivity_gate() {
         let len = u16::try_from(seq.len()).unwrap();
         assert_eq!(
             nterm.is_match_packed(&packed, len),
-            nterm.is_match(&seq),
+            nterm.is_match(full(&seq)),
             "nterm mismatch on {seq_str}"
         );
         assert_eq!(
             cterm.is_match_packed(&packed, len),
-            cterm.is_match(&seq),
+            cterm.is_match(full(&seq)),
             "cterm mismatch on {seq_str}"
         );
         assert_eq!(
             cterm_opt.is_match_packed(&packed, len),
-            cterm_opt.is_match(&seq),
+            cterm_opt.is_match(full(&seq)),
             "cterm_opt mismatch on {seq_str}"
         );
     }
@@ -511,12 +518,12 @@ fn test_terminal_packed_gates_and_teddy_selectivity_gate() {
         let len = u16::try_from(seq.len()).unwrap();
         assert_eq!(
             tm.is_match_packed(&packed, len),
-            tm.is_match(&seq),
+            tm.is_match(full(&seq)),
             "tm packed mismatch on {seq_str}"
         );
         assert_eq!(
-            !tm.find_all_spans(&seq).is_empty(),
-            tm.is_match(&seq),
+            !tm.find_all_spans(full(&seq)).is_empty(),
+            tm.is_match(full(&seq)),
             "tm spans mismatch on {seq_str}"
         );
     }

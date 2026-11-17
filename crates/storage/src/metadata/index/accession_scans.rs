@@ -169,6 +169,66 @@ impl MetadataIndex {
             .filter(|b| !b.is_empty())
     }
 
+    /// Streams every `(SeqId, accession)` stored in Section 4 (`MetadataArena`) in bucket order
+    /// using reused scratch buffers with zero cold `.pvpack` I/O and zero per-sequence allocations.
+    pub fn for_each_seq_accession<F>(&self, mut visit: F) -> anyhow::Result<()>
+    where
+        F: FnMut(SeqId, &str),
+    {
+        use crate::metadata::ACC_BUCKET_SIZE;
+        use crate::metadata::accession::{
+            decode_raw_accession_slot, format_decoded_accession_slot,
+        };
+
+        let raw_all = &self.data.raw_bytes[..];
+        let sp_lookup = |idx: usize| self.data.acc.species_dict.get(raw_all, idx);
+        let use_u24 = self.use_u24_seq_id();
+        let mut stem_buf = Vec::with_capacity(64);
+        let mut tail_buf = Vec::with_capacity(4096);
+        let mut acc_buf = String::with_capacity(64);
+
+        for b_idx in 0..self.bucket_count() {
+            let Some(raw_bucket) = self.raw_bucket_slice(b_idx) else {
+                continue;
+            };
+            stem_buf.clear();
+            let mut cur0 = 0usize;
+            let Some(slot0) =
+                decode_raw_accession_slot(raw_bucket, &mut cur0, use_u24, &mut stem_buf)
+            else {
+                anyhow::bail!("Corrupt front-coded accession slot 0 in bucket {b_idx}");
+            };
+            if let Some(sid) = SeqId::new(slot0.seq_id_raw) {
+                format_decoded_accession_slot(&stem_buf, slot0, sp_lookup, &mut acc_buf);
+                visit(sid, &acc_buf);
+            }
+            if cur0 >= raw_bucket.len() {
+                continue;
+            }
+            self.data.header.page_codec.decompress_into(
+                &raw_bucket[cur0..],
+                16 * 1024,
+                &mut tail_buf,
+            )?;
+            let (mut cur_tail, mut slot_idx) = (0usize, 1usize);
+            while cur_tail < tail_buf.len() && slot_idx < ACC_BUCKET_SIZE {
+                let Some(slot) =
+                    decode_raw_accession_slot(&tail_buf, &mut cur_tail, use_u24, &mut stem_buf)
+                else {
+                    anyhow::bail!(
+                        "Corrupt front-coded accession slot {slot_idx} in bucket {b_idx}"
+                    );
+                };
+                if let Some(sid) = SeqId::new(slot.seq_id_raw) {
+                    format_decoded_accession_slot(&stem_buf, slot, sp_lookup, &mut acc_buf);
+                    visit(sid, &acc_buf);
+                }
+                slot_idx += 1;
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     fn bucket_slot0_acc_cmp(&self, bucket_idx: usize, needle: &[u8]) -> Option<std::cmp::Ordering> {
         let target = simdutf8::basic::from_utf8(needle).ok()?;

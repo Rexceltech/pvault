@@ -102,9 +102,11 @@ fn extract_oracle_rows(reader: &Arc<VaultReader<LocalMmapStorage>>) -> Vec<Oracl
                 let decoded = reader
                     .decode_sequence(sid)
                     .expect("decode sequence for exact_longest_idr");
-                pvault_core::biophysics::longest_idr_seg20_with_termini(
-                    &decoded,
-                    reader.seq_termini_at(sid),
+                pvault_core::biophysics::longest_idr_seg20(
+                    pvault_core::types::PolypeptideSlice::with_termini(
+                        &decoded,
+                        reader.seq_termini_at(sid),
+                    ),
                 )
             };
             rows.push(OracleRow {
@@ -1378,10 +1380,9 @@ impl TerminiOracleFixture {
             let termini = reader.seq_termini_at(sid);
             assert_eq!(dto.has_intact_n_term(), termini.has_intact_n_term());
             assert_eq!(dto.has_intact_c_term(), termini.has_intact_c_term());
-            let exact_biophys =
-                pvault_core::biophysics::BiophysicsSummaryDto::from_residues_with_termini(
-                    &residues, termini,
-                );
+            let exact_biophys = pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(
+                pvault_core::types::PolypeptideSlice::with_termini(&residues, termini),
+            );
             // INV-BIOPHYS-FULL-CHAIN-1: ExactResidueDecode page biophysics must match independent oracle 1:1
             assert_eq!(
                 dto.biophysics, exact_biophys,
@@ -1462,7 +1463,10 @@ fn eval_termini_pred_row(pred: &FieldPredicate, row: &TerminiOracleRow) -> bool 
         FieldPredicate::PrositeMotif {
             pattern, polarity, ..
         } => {
-            let raw = pattern.is_match_with_termini(&row.residues, row.termini);
+            let raw = pattern.is_match(pvault_core::types::PolypeptideSlice::with_termini(
+                &row.residues,
+                row.termini,
+            ));
             match polarity {
                 PredicatePolarity::Positive => raw,
                 PredicatePolarity::Negated => !raw,

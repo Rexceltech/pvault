@@ -1,7 +1,9 @@
 //! Single-Predicate Tier-0 Domain Evaluators (`pvault_query::dsl::eval::predicates`).
 
 use core::num::NonZeroU32;
-use pvault_core::types::{ClusterId, FamilyId, PfamTier, ProteinExistence, SeqId, TaxId};
+use pvault_core::types::{
+    ClusterId, DomainLocusId, FamilyId, PfamTier, ProteinExistence, SeqId, TaxId,
+};
 use pvault_storage::metadata::index::{
     ROARING_VIEW_PROBE_MAX_CANDIDATES, filter_bitmap_by_any_view, filter_bitmap_by_view,
     filter_bitmap_excluding_all_views, filter_bitmap_excluding_view,
@@ -37,7 +39,8 @@ struct CompiledArchStep {
 #[derive(Copy, Clone)]
 struct ProteinDomainSliceEntry {
     raw_sid: u32,
-    fam_id: u32,
+    locus_id: Option<DomainLocusId>,
+    fam_id: Option<FamilyId>,
     env_start: u16,
     env_end: u16,
 }
@@ -53,6 +56,7 @@ fn parse_accession_domain_bounds(acc: &str) -> Option<[u16; 2]> {
 struct ArchAlignmentCtx<'a> {
     domains: &'a [ProteinDomainSliceEntry],
     steps: &'a [CompiledArchStep],
+    dom_opt: Option<&'a pvault_storage::format::DomainSidecarView<'a>>,
     stride: usize,
     memo: &'a mut [Option<bool>],
     matched_mask: &'a mut [bool],
@@ -88,8 +92,18 @@ impl ArchAlignmentCtx<'_> {
                     family_ids,
                     seq_bitmap,
                 } => {
-                    (dom_entry.fam_id > 0 && family_ids.contains(&dom_entry.fam_id))
+                    dom_entry
+                        .fam_id
+                        .is_some_and(|f| family_ids.contains(&f.get()))
                         || seq_bitmap.contains(dom_entry.raw_sid)
+                        || dom_entry
+                            .locus_id
+                            .zip(self.dom_opt)
+                            .is_some_and(|(lid, dom)| {
+                                dom.locus_seq_ids(lid)
+                                    .iter()
+                                    .any(|&sid| seq_bitmap.contains(sid))
+                            })
                 }
             };
             if !target_matches {
@@ -127,6 +141,8 @@ fn collect_matched_protein_domains(
     domains: &[ProteinDomainSliceEntry],
     steps: &[CompiledArchStep],
     min_total_domains: usize,
+    dom_opt: Option<&pvault_storage::format::DomainSidecarView<'_>>,
+    umask: Option<&RoaringBitmap>,
     out_seq_ids: &mut Vec<u32>,
 ) {
     if domains.len() < min_total_domains {
@@ -139,6 +155,7 @@ fn collect_matched_protein_domains(
     let mut ctx = ArchAlignmentCtx {
         domains,
         steps,
+        dom_opt,
         stride,
         memo: &mut memo,
         matched_mask: &mut matched_mask,
@@ -147,7 +164,16 @@ fn collect_matched_protein_domains(
         let _ = ctx.match_from(0, start_idx, false);
     }
     for (entry, &kept) in domains.iter().zip(&matched_mask) {
-        if kept {
+        if !kept {
+            continue;
+        }
+        if let (Some(lid), Some(dom)) = (entry.locus_id, dom_opt) {
+            for &raw_sid in dom.locus_seq_ids(lid) {
+                if umask.is_none_or(|u| u.contains(raw_sid)) {
+                    out_seq_ids.push(raw_sid);
+                }
+            }
+        } else {
             out_seq_ids.push(entry.raw_sid);
         }
     }
@@ -320,7 +346,6 @@ impl<S: VaultStorage> VaultService<S> {
                 let fid_opt = dom
                     .and_then(|d| d.family_id_for_seq(sid))
                     .map(pvault_core::types::FamilyId::get)
-                    .filter(|&f| f > 0)
                     .or_else(|| {
                         let cid = view.cluster_id_for_seq(sid)?;
                         reader.family_for_cluster(cid).map(|(f, _)| f.get())
@@ -457,33 +482,34 @@ impl<S: VaultStorage> VaultService<S> {
         let mut matched_seq_ids = Vec::new();
         let mut dom_scratch = Vec::with_capacity(8);
         let umask = self.universe_mask.as_deref();
+        let all_loci = dom.loci();
         for pid in candidate_pids {
-            let dom_sids = dom.protein_domains(pid);
-            if dom_sids.len() < min_total_domains {
+            let locus_range = dom.protein_locus_range(pid);
+            if locus_range.len() < min_total_domains {
                 continue;
             }
             dom_scratch.clear();
-            for &raw_sid in dom_sids {
-                if umask.is_some_and(|u| !u.contains(raw_sid)) {
-                    continue;
-                }
-                let Some(sid) = SeqId::new(raw_sid) else {
+            for locus_idx in locus_range {
+                let Some(locus) = all_loci.get(locus_idx) else {
                     continue;
                 };
-                let fam_id = dom
-                    .family_id_for_seq(sid)
-                    .map(pvault_core::types::FamilyId::get)
-                    .filter(|&f| f > 0)
+                let Some((sid, span_opt)) =
+                    dom.resolve_active_locus_for_mask(locus_idx, locus, umask)
+                else {
+                    continue;
+                };
+                let fam_id = FamilyId::new(locus.family_id)
+                    .or_else(|| dom.family_id_for_seq(sid))
                     .or_else(|| {
                         let cid = view.cluster_id_for_seq(sid)?;
-                        reader.family_for_cluster(cid).map(|(f, _)| f.get())
-                    })
-                    .unwrap_or(0);
-                let [env_start, env_end] = dom
-                    .domain_bounds_for_seq(sid)
-                    .map_or([1, u16::MAX], |(s, e)| [s.get(), e.get()]);
+                        reader.family_for_cluster(cid).map(|(f, _)| f)
+                    });
+                let [env_start, env_end] =
+                    span_opt.map_or([1, u16::MAX], |s| [s.start_1based(), s.end_1based()]);
+                let locus_id = u32::try_from(locus_idx).ok().and_then(DomainLocusId::new);
                 dom_scratch.push(ProteinDomainSliceEntry {
-                    raw_sid,
+                    raw_sid: sid.get(),
+                    locus_id,
                     fam_id,
                     env_start,
                     env_end,
@@ -493,6 +519,8 @@ impl<S: VaultStorage> VaultService<S> {
                 &dom_scratch,
                 compiled_steps,
                 min_total_domains,
+                Some(dom),
+                umask,
                 &mut matched_seq_ids,
             );
         }
@@ -588,6 +616,8 @@ impl<S: VaultStorage> VaultService<S> {
                 &domains,
                 compiled_steps,
                 min_total_domains,
+                None,
+                self.universe_mask.as_deref(),
                 &mut matched_seq_ids,
             );
         }
@@ -619,15 +649,10 @@ impl<S: VaultStorage> VaultService<S> {
             if has_seed_filter && !by_protein.contains_key(stem_ref) {
                 continue;
             }
-            let fam_id = dom_opt
-                .and_then(|d| d.family_id_for_seq(sid))
-                .map(pvault_core::types::FamilyId::get)
-                .filter(|&f| f > 0)
-                .or_else(|| {
-                    let cid = view.cluster_id_for_seq(sid)?;
-                    reader.family_for_cluster(cid).map(|(f, _)| f.get())
-                })
-                .unwrap_or(0);
+            let fam_id = dom_opt.and_then(|d| d.family_id_for_seq(sid)).or_else(|| {
+                let cid = view.cluster_id_for_seq(sid)?;
+                reader.family_for_cluster(cid).map(|(f, _)| f)
+            });
             let [env_start, env_end] = dom_opt
                 .and_then(|d| d.domain_bounds_for_seq(sid))
                 .map(|(s, e)| [s.get(), e.get()])
@@ -638,6 +663,7 @@ impl<S: VaultStorage> VaultService<S> {
                 .or_default()
                 .push(ProteinDomainSliceEntry {
                     raw_sid,
+                    locus_id: None,
                     fam_id,
                     env_start,
                     env_end,

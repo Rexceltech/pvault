@@ -397,7 +397,10 @@ fn encode_non_centroid_member_delta_and_biophys(
         if !member.c_suffix.is_empty() {
             member_seq_scratch.extend_from_slice(&member.c_suffix);
         }
-        RawSeqBiophys::from_residues_with_termini(member_seq_scratch, member.termini)
+        RawSeqBiophys::from_polypeptide(pvault_core::types::PolypeptideSlice::with_termini(
+            member_seq_scratch,
+            member.termini,
+        ))
     };
     Ok((ClusterDeltaOffset(rec_start_u32), exact_len, bio))
 }
@@ -472,7 +475,10 @@ fn encode_single_cluster(
 
         let (local_delta_offset, exact_delta_len, bio_rec) = if m_idx == 0 {
             let bio = member.pre_biophys.unwrap_or_else(|| {
-                RawSeqBiophys::from_residues_with_termini(&cluster.centroid, member.termini)
+                RawSeqBiophys::from_polypeptide(pvault_core::types::PolypeptideSlice::with_termini(
+                    &cluster.centroid,
+                    member.termini,
+                ))
             });
             (ClusterDeltaOffset::ZERO, 0u32, bio)
         } else {

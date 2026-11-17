@@ -368,20 +368,13 @@ impl TmRingState {
 
 /// Counts continuous merged 19-residue transmembrane helix segments (Kyte-Doolittle mean
 /// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$, splitting helical hairpins $> 38\text{ aa}$)
-/// across the mature chain of `residues` assuming intact termini (`SequenceTermini::BOTH_INTACT`)
-/// in $O(L)$ with zero heap allocations.
+/// across the mature chain of `slice` (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`), excising a cleavable
+/// N-terminal signal peptide (`0..sp_end`) **iff** `slice.termini().has_intact_n_term()`.
 #[inline]
 #[must_use]
-pub fn count_tm_helices_19(residues: &[Residue]) -> u8 {
-    count_tm_helices_19_with_termini(residues, SequenceTermini::BOTH_INTACT)
-}
-
-/// Terminus-aware transmembrane helix counter (`INV-TERMINUS-BIOPHYS-GATING-2`):
-/// excises a cleavable N-terminal signal peptide (`0..sp_end`) **iff** `termini.has_intact_n_term()`.
-#[inline]
-#[must_use]
-pub fn count_tm_helices_19_with_termini(residues: &[Residue], termini: SequenceTermini) -> u8 {
-    let start = if termini.has_intact_n_term() {
+pub fn count_tm_helices_19(slice: crate::types::PolypeptideSlice<'_>) -> u8 {
+    let residues = slice.residues();
+    let start = if slice.termini().has_intact_n_term() {
         usize::from(signal_peptide_cleavage_pos(residues).unwrap_or(0))
     } else {
         0
@@ -400,15 +393,6 @@ pub(in crate::biophysics) fn count_tm_helices_19_from_slice(mature: &[Residue]) 
         state.step(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
     }
     state.count
-}
-
-/// Counts greedy non-overlapping 19-residue transmembrane helix segments (Kyte-Doolittle mean
-/// hydropathy $\ge 1.60$, i.e. 19-residue tenths sum $\ge 304$) across the mature chain of a
-/// 5-bit packed `.pvpack` residue slice assuming `SequenceTermini::BOTH_INTACT`.
-#[inline]
-#[must_use]
-pub fn count_tm_helices_19_packed(packed_seq: &[u8], seq_len: usize) -> u8 {
-    count_tm_helices_19_packed_with_termini(packed_seq, seq_len, SequenceTermini::BOTH_INTACT)
 }
 
 /// Terminus-aware 5-bit packed transmembrane helix counter (`INV-TERMINUS-BIOPHYS-GATING-2`):
@@ -745,33 +729,18 @@ impl SegIdrRingState {
 
 /// Computes the exact residue length (`0..=65535`) of the longest contiguous Wootton-Federhen `SEG`
 /// 20-residue low-complexity / intrinsically disordered region ($H_{20} \le 2.20\text{ bits}$)
-/// across the mature chain of `residues` assuming `SequenceTermini::BOTH_INTACT`
-/// in $O(L)$ with zero heap allocations and zero floating-point ops (`INV-TOPOLOGY-INTEGER-LUT-KERNELS-4`).
+/// across the mature chain of `slice` (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`), excising a cleavable
+/// N-terminal signal peptide (`0..sp_end`) **iff** `slice.termini().has_intact_n_term()`.
 #[inline]
 #[must_use]
-pub fn longest_idr_seg20(residues: &[Residue]) -> u16 {
-    longest_idr_seg20_with_termini(residues, SequenceTermini::BOTH_INTACT)
-}
-
-/// Terminus-aware `SEG` 20-residue longest IDR evaluator (`INV-TERMINUS-BIOPHYS-GATING-2`):
-/// excises a cleavable N-terminal signal peptide (`0..sp_end`) **iff** `termini.has_intact_n_term()`.
-#[inline]
-#[must_use]
-pub fn longest_idr_seg20_with_termini(residues: &[Residue], termini: SequenceTermini) -> u16 {
-    let start = if termini.has_intact_n_term() {
+pub fn longest_idr_seg20(slice: crate::types::PolypeptideSlice<'_>) -> u16 {
+    let residues = slice.residues();
+    let start = if slice.termini().has_intact_n_term() {
         usize::from(signal_peptide_cleavage_pos(residues).unwrap_or(0))
     } else {
         0
     };
     longest_idr_seg20_from_slice(&residues[start..])
-}
-
-/// Alias for [`longest_idr_seg20`] evaluating the longest mature-chain Wootton-Federhen `SEG`
-/// 20-residue low-complexity / intrinsically disordered region across `residues`.
-#[inline]
-#[must_use]
-pub fn longest_idr_seg20_residues(residues: &[Residue]) -> u16 {
-    longest_idr_seg20(residues)
 }
 
 #[inline]
@@ -785,15 +754,6 @@ pub(in crate::biophysics) fn longest_idr_seg20_from_slice(mature: &[Residue]) ->
         state.step(r.as_u8());
     }
     state.max_idr_len
-}
-
-/// Computes the exact residue length (`0..=65535`) of the longest contiguous Wootton-Federhen `SEG`
-/// 20-residue low-complexity / intrinsically disordered region ($H_{20} \le 2.20\text{ bits}$)
-/// across the mature chain of a 5-bit packed `.pvpack` sequence slice assuming `SequenceTermini::BOTH_INTACT`.
-#[inline]
-#[must_use]
-pub fn longest_idr_seg20_packed(packed_seq: &[u8], seq_len: usize) -> u16 {
-    longest_idr_seg20_packed_with_termini(packed_seq, seq_len, SequenceTermini::BOTH_INTACT)
 }
 
 /// Terminus-aware 5-bit packed `SEG20` longest IDR evaluator (`INV-TERMINUS-BIOPHYS-GATING-2`):
@@ -839,25 +799,18 @@ pub fn longest_idr_seg20_packed_with_sp_hint(
 
 /// Evaluates all four construct-topology sequence properties (`has_signal_peptide`,
 /// `signal_peptide_end`, mature-chain `tm_helices`, `coiled_coils`, and `longest_idr`)
-/// across `residues` assuming `SequenceTermini::BOTH_INTACT`.
+/// across `slice` (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`), detecting and excising an N-terminal
+/// signal peptide **iff** `slice.termini().has_intact_n_term()`.
 #[inline]
 #[must_use]
-pub fn eval_construct_topology_residues(residues: &[Residue]) -> ConstructTopologyMetrics {
-    eval_construct_topology_residues_with_termini(residues, SequenceTermini::BOTH_INTACT)
-}
-
-/// Terminus-aware construct-topology evaluator (`INV-TERMINUS-BIOPHYS-GATING-2`):
-/// detects and excises an N-terminal signal peptide **iff** `termini.has_intact_n_term()`.
-#[inline]
-#[must_use]
-pub fn eval_construct_topology_residues_with_termini(
-    residues: &[Residue],
-    termini: SequenceTermini,
+pub fn eval_construct_topology_residues(
+    slice: crate::types::PolypeptideSlice<'_>,
 ) -> ConstructTopologyMetrics {
+    let residues = slice.residues();
     if residues.len() < KYTE_DOOLITTLE_TM_WINDOW {
         return ConstructTopologyMetrics::default();
     }
-    let sp_end = if termini.has_intact_n_term() {
+    let sp_end = if slice.termini().has_intact_n_term() {
         signal_peptide_cleavage_pos(residues).unwrap_or(0)
     } else {
         0
@@ -873,18 +826,6 @@ pub fn eval_construct_topology_residues_with_termini(
         coiled_coils,
         longest_idr,
     }
-}
-
-/// Evaluates all four construct-topology sequence properties (`has_signal_peptide`,
-/// `signal_peptide_end`, mature-chain `tm_helices`, `coiled_coils`, and `longest_idr`)
-/// directly from a 5-bit packed `.pvpack` sequence slice assuming `SequenceTermini::BOTH_INTACT`.
-#[inline]
-#[must_use]
-pub fn eval_construct_topology_packed(
-    packed_seq: &[u8],
-    seq_len: usize,
-) -> ConstructTopologyMetrics {
-    eval_construct_topology_packed_with_termini(packed_seq, seq_len, SequenceTermini::BOTH_INTACT)
 }
 
 /// Terminus-aware 5-bit packed construct-topology evaluator (`INV-TERMINUS-BIOPHYS-GATING-2`).

@@ -28,19 +28,19 @@ pub use biophysics::{
     SolubleCoreCropDto, TerminalBiophysMetrics, TerminalMetricKind, TerminusKind,
     TopologyComponentMask, TopologySpanDto, TopologySpanKind, black_mould_hydrophobicity,
     compute_hydropathy_window_19_profile, compute_soluble_core_crop,
-    compute_soluble_core_crop_with_anchors, count_coiled_coils_28, count_coiled_coils_28_packed,
-    count_tm_helices_19, count_tm_helices_19_packed, count_tm_helices_19_packed_with_sp_hint,
-    count_tm_helices_19_packed_with_termini, count_tm_helices_19_with_termini,
-    eval_construct_topology_packed, eval_construct_topology_packed_with_termini,
-    eval_construct_topology_residues, eval_construct_topology_residues_with_termini,
+    compute_soluble_core_crop_ignoring_tm, compute_soluble_core_crop_with_anchors,
+    count_coiled_coils_28, count_coiled_coils_28_packed, count_tm_helices_19,
+    count_tm_helices_19_packed_with_sp_hint, count_tm_helices_19_packed_with_termini,
+    eval_construct_topology_packed_with_termini, eval_construct_topology_residues,
     eval_terminal_biophysics_packed, eval_terminal_biophysics_residues,
     eval_terminal_biophysics_subwindow, hydropathy_window_19_at, inferred_len_bounds_for_mw,
     instability_index_packed_5bit, instability_index_residues, is_sap_hydrophobic_patch_center,
-    longest_idr_seg20, longest_idr_seg20_packed, longest_idr_seg20_packed_with_sp_hint,
-    longest_idr_seg20_packed_with_termini, longest_idr_seg20_with_termini,
-    max_hydropathy_window_19, member_cys_pct_q, member_mw_deca_da, quantize_centroid_mean_res_mass,
-    residue_charge_ph74, signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_packed,
+    longest_idr_seg20, longest_idr_seg20_packed_with_sp_hint,
+    longest_idr_seg20_packed_with_termini, max_hydropathy_window_19, member_cys_pct_q,
+    member_mw_deca_da, quantize_centroid_mean_res_mass, residue_charge_ph74,
+    signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_packed,
 };
+pub use types::{CanonicalSpan1, DomainLocusId, PolypeptideSlice, RawCanonicalDomainLocus};
 
 pub use search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, DpPathStats, EValueThreshold,

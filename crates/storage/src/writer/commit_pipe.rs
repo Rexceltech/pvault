@@ -210,7 +210,9 @@ pub(super) struct CommitSinkState {
 impl CommitSinkState {
     #[inline]
     fn resolve_protein_id(&mut self, acc: &str) -> u32 {
-        let stem = crate::format::extract_uniprot_protein_stem(acc).as_bytes();
+        let ref_table = crate::metadata::global_uniprot_reference();
+        let stem =
+            crate::pdom::resolve_canonical_protein_stem(acc, ref_table.as_deref()).as_bytes();
         if let Some(&pid) = self.protein_stem_map.get(stem) {
             return pid;
         }
@@ -360,7 +362,7 @@ impl CommitSinkState {
                 .push(extract_domain_bounds(acc, pre.range, centroid_len));
             self.assembled
                 .dom_family_ids
-                .push(fam_id.map_or(0, FamilyId::get));
+                .push(fam_id.map_or(u32::MAX, FamilyId::get));
             self.assembled.seq_to_protein_id.push(pid);
         }
 
@@ -460,7 +462,7 @@ impl CommitSinkState {
                     .push(extract_domain_bounds(acc, pre.range, m.seq_len));
                 self.assembled
                     .dom_family_ids
-                    .push(fam_id.map_or(0, FamilyId::get));
+                    .push(fam_id.map_or(u32::MAX, FamilyId::get));
                 self.assembled.seq_to_protein_id.push(pid);
             }
             let slot_input = self
@@ -623,7 +625,7 @@ impl CommitSinkState {
             ));
             self.assembled
                 .dom_family_ids
-                .push(fam_id.map_or(0, FamilyId::get));
+                .push(fam_id.map_or(u32::MAX, FamilyId::get));
             self.assembled.seq_to_protein_id.push(pid);
         }
 

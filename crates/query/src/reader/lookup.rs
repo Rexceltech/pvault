@@ -13,13 +13,15 @@ use pvault_core::packed::{pack_residues_5bit, packed_5bit_byte_len};
 use pvault_core::search::extract_open_syncmers_residues;
 use pvault_core::types::{
     AlignedCoreSpan, CLUSTER_TERMINI_ZONE_ANY_N_FALSE, CLUSTER_TERMINI_ZONE_ANY_N_TRUE,
-    CanonicalSpan0, CentroidCol0, CentroidCol1, ClusterBiophysZone, ClusterId, ClusterMemberRole,
-    FamilyId, Percentage, RawSeqBiophys, RawSyncmerShardMeta, Residue, SYNCMER_SHARD_CLUSTERS,
-    SeqId, SequenceTermini, SubRank, TaxId,
+    CanonicalSpan0, CanonicalSpan1, CentroidCol0, CentroidCol1, ClusterBiophysZone, ClusterId,
+    ClusterMemberRole, FamilyId, Percentage, PolypeptideSlice, RawSeqBiophys, RawSyncmerShardMeta,
+    Residue, SYNCMER_SHARD_CLUSTERS, SeqId, SubRank, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::format::PinnedIndexView;
-use pvault_storage::metadata::index::{extract_uniprot_protein_stem, parse_accession_residue_span};
+use pvault_storage::metadata::global_uniprot_reference;
+use pvault_storage::metadata::index::parse_accession_residue_span;
+use pvault_storage::pdom::extract_uniprot_protein_stem;
 use pvault_storage::reader::{CentroidProfile, VaultReader};
 use pvault_storage::syncmer_index::SyncmerIndexView;
 use roaring::RoaringBitmap;
@@ -206,6 +208,8 @@ pub struct DomainBrick {
     pub family_name: String,
     pub accession: String,
     pub residue_span: Option<CanonicalSpan0>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_span: Option<CanonicalSpan1>,
     pub seq_len: u16,
 }
 
@@ -252,6 +256,7 @@ pub struct SequenceLookupRecord {
     pub cov_to_centroid: Percentage,
     pub seq_len: u16,
     pub aligned_span: Option<AlignedCoreSpan>,
+    pub canonical_span: Option<CanonicalSpan1>,
     pub residues: Vec<Residue>,
 }
 
@@ -612,6 +617,12 @@ pub trait VaultLookupExt<S: VaultStorage> {
         uniprot_stem: &str,
     ) -> anyhow::Result<ProteinDomainArchitecture>;
 
+    fn resolve_domain_architecture_masked(
+        &self,
+        uniprot_stem: &str,
+        universe_mask: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<ProteinDomainArchitecture>;
+
     fn lookup_sequences(&self, query: LookupQuery<'_>)
     -> anyhow::Result<Vec<SequenceLookupRecord>>;
 }
@@ -695,73 +706,47 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
         &self,
         uniprot_stem: &str,
     ) -> anyhow::Result<ProteinDomainArchitecture> {
+        self.resolve_domain_architecture_masked(uniprot_stem, None)
+    }
+
+    /// Stitches all domain bricks sharing a `UniProt` accession stem or unified `.pdom` `ProteinId`,
+    /// pivoting via unmasked Section 4 seed lookup into `.pdom` `PVDOM21` CSR (`INV-PDOM-LOCUS-COALESCE-1`).
+    fn resolve_domain_architecture_masked(
+        &self,
+        uniprot_stem: &str,
+        universe_mask: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<ProteinDomainArchitecture> {
         let base_stem = extract_uniprot_protein_stem(uniprot_stem).to_owned();
-        let limit = NonZeroU32::new(128).unwrap_or(NonZeroU32::MIN);
-        let hits = self.metadata().lookup_accession_stem(&base_stem, limit);
-        let view = self.index_view();
-
-        let dom = self.domain_sidecar();
-        let mut bricks = Vec::with_capacity(hits.len());
-        let mut first_tax: Option<TaxId> = None;
-
-        for (seq_id, accession) in hits {
-            let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
-                continue;
-            };
-            let Some(entry) = self.seq_entry(seq_id) else {
-                continue;
-            };
-            if first_tax.is_none() {
-                first_tax = self.metadata().seq_tax_id(seq_id);
-            }
-            let (family_id, family_name) = if let Some(fid) =
-                dom.and_then(|d| d.family_id_for_seq(seq_id))
-                && let Some(fname) = self.metadata().family_name(fid)
-            {
-                (fid, fname.to_string())
-            } else {
-                match self.family_for_cluster(cluster_id) {
-                    Some((fid, fname)) => (fid, fname.into_owned()),
-                    None => (
-                        FamilyId::new(cluster_id.get().saturating_add(1)).unwrap_or(FamilyId::MIN),
-                        format!("Cluster {}", cluster_id.get()),
-                    ),
-                }
-            };
-            let residue_span = dom
-                .and_then(|d| d.domain_bounds_for_seq(seq_id))
-                .and_then(|(s, e)| {
-                    let s0 = s.get().checked_sub(1)?;
-                    CanonicalSpan0::from_raw(s0, e.get().checked_sub(s0)?)
-                })
-                .or_else(|| parse_accession_residue_span(&accession))
-                .or_else(|| CanonicalSpan0::from_raw(0, entry.seq_len.max(1)));
-            bricks.push(DomainBrick {
-                vault: None,
-                seq_id,
-                cluster_id,
-                family_id,
-                family_name,
-                accession,
-                residue_span,
-                seq_len: entry.seq_len,
+        if base_stem.is_empty() {
+            return Ok(ProteinDomainArchitecture {
+                uniprot_stem: base_stem,
+                organism: None,
+                tax_id: None,
+                bricks: Vec::new(),
             });
         }
 
-        bricks.sort_unstable_by_key(|b| {
-            let (s, e) = b
-                .residue_span
-                .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
-            (s, e, b.seq_id.get())
-        });
+        let dom = self.domain_sidecar();
+        if let Some(ref d) = dom
+            && d.has_protein_csr()
+            && let Some(seed_sid) = resolve_unmasked_protein_seed_seq_id(self, &base_stem)
+            && let Some(pid) = d.protein_id_for_seq(seed_sid)
+        {
+            return Ok(build_csr_domain_architecture(
+                self,
+                d,
+                base_stem,
+                pid,
+                universe_mask,
+            ));
+        }
 
-        let organism = first_tax.map(|tid| self.metadata().taxon_display_label(tid));
-        Ok(ProteinDomainArchitecture {
-            uniprot_stem: base_stem,
-            organism,
-            tax_id: first_tax,
-            bricks,
-        })
+        Ok(build_fallback_stem_domain_architecture(
+            self,
+            dom.as_ref(),
+            base_stem,
+            universe_mask,
+        ))
     }
 
     /// Executes a sub-millisecond [`LookupQuery`] (`ExactAccession`, `AccessionPrefix`, `AccessionStem`,
@@ -847,10 +832,9 @@ impl ExactBiophysSignature {
     #[inline]
     #[must_use]
     pub(crate) fn from_residues(residues: &[Residue], target_len: u16) -> Self {
-        let raw_intact =
-            RawSeqBiophys::from_residues_with_termini(residues, SequenceTermini::BOTH_INTACT);
+        let raw_intact = RawSeqBiophys::from_polypeptide(PolypeptideSlice::full_length(residues));
         let raw_uncleaved = if raw_intact.has_signal_peptide() {
-            RawSeqBiophys::from_residues_with_termini(residues, SequenceTermini::NONE)
+            RawSeqBiophys::from_polypeptide(PolypeptideSlice::cropped(residues))
         } else {
             raw_intact
         };
@@ -1306,6 +1290,7 @@ fn decode_lookup_record<S: VaultStorage>(
         None => (None, None),
     };
 
+    let canonical_span = resolve_seq_canonical_span1(reader, seq_id, &accession);
     Ok(SequenceLookupRecord {
         seq_id,
         cluster_id,
@@ -1319,8 +1304,218 @@ fn decode_lookup_record<S: VaultStorage>(
         cov_to_centroid: Percentage::new(entry.cov_to_centroid).unwrap_or(Percentage::FULL),
         seq_len: entry.seq_len,
         aligned_span,
+        canonical_span,
         residues,
     })
+}
+
+#[inline]
+pub(crate) fn resolve_seq_canonical_span1<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    seq_id: SeqId,
+    accession: &str,
+) -> Option<CanonicalSpan1> {
+    reader
+        .domain_sidecar()
+        .and_then(|d| d.domain_span1_for_seq(seq_id))
+        .or_else(|| parse_accession_residue_span(accession).map(CanonicalSpan1::from))
+}
+
+pub(crate) fn resolve_unmasked_protein_seed_seq_id<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    base_stem: &str,
+) -> Option<SeqId> {
+    let meta = reader.metadata();
+    let probe_stem = |probe: &str| -> Option<SeqId> {
+        if probe.is_empty() {
+            return None;
+        }
+        meta.lookup_accession(probe).or_else(|| {
+            meta.lookup_accession_stem(probe, NonZeroU32::MIN)
+                .into_iter()
+                .next()
+                .map(|(sid, _)| sid)
+        })
+    };
+
+    if let Some(sid) = probe_stem(base_stem) {
+        return Some(sid);
+    }
+    if let Some(ref_table) = global_uniprot_reference()
+        && let Some(rec) = ref_table.lookup_member(base_stem, "")
+    {
+        let primary = rec.primary_acc.as_str();
+        let entry = rec.entry_name.as_str();
+        if let Some(sid) = probe_stem(primary).or_else(|| probe_stem(entry)) {
+            return Some(sid);
+        }
+        if let Some((_, sp)) = entry.rsplit_once('_') {
+            let acc_sp = format!("{primary}_{sp}");
+            if let Some(sid) = probe_stem(&acc_sp) {
+                return Some(sid);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_brick_family<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    dom: Option<&pvault_storage::format::DomainSidecarView<'_>>,
+    seq_id: SeqId,
+    cluster_id: ClusterId,
+    locus_fam_id: Option<FamilyId>,
+) -> (FamilyId, String) {
+    if let Some(fid) = locus_fam_id.or_else(|| dom.and_then(|d| d.family_id_for_seq(seq_id)))
+        && let Some(fname) = reader.metadata().family_name(fid)
+    {
+        return (fid, fname.to_string());
+    }
+    match reader.family_for_cluster(cluster_id) {
+        Some((fid, fname)) => (fid, fname.into_owned()),
+        None => (
+            FamilyId::new(cluster_id.get()).unwrap_or(FamilyId::MIN),
+            format!("Cluster {}", cluster_id.get()),
+        ),
+    }
+}
+
+fn build_csr_domain_architecture<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    dom: &pvault_storage::format::DomainSidecarView<'_>,
+    base_stem: String,
+    pid: u32,
+    universe_mask: Option<&RoaringBitmap>,
+) -> ProteinDomainArchitecture {
+    let view = reader.index_view();
+    let locus_range = dom.protein_locus_range(pid);
+    let all_loci = dom.loci();
+    let mut bricks = Vec::with_capacity(locus_range.len());
+    let mut first_tax: Option<TaxId> = None;
+
+    for locus_idx in locus_range {
+        let Some(locus) = all_loci.get(locus_idx) else {
+            continue;
+        };
+        let Some((seq_id, locus_span1)) =
+            dom.resolve_active_locus_for_mask(locus_idx, locus, universe_mask)
+        else {
+            continue;
+        };
+        let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
+            continue;
+        };
+        let Some(entry) = reader.seq_entry(seq_id) else {
+            continue;
+        };
+        if first_tax.is_none() {
+            first_tax = reader.metadata().seq_tax_id(seq_id);
+        }
+        let accession = reader
+            .metadata()
+            .get_accession(seq_id)
+            .unwrap_or_else(|_| format!("seq_{}", seq_id.get()));
+        let canonical_span = locus_span1
+            .or_else(|| parse_accession_residue_span(&accession).map(CanonicalSpan1::from));
+        let residue_span = canonical_span.and_then(CanonicalSpan1::try_to_span0);
+        let (family_id, family_name) = resolve_brick_family(
+            reader,
+            Some(dom),
+            seq_id,
+            cluster_id,
+            FamilyId::new(locus.family_id),
+        );
+        bricks.push(DomainBrick {
+            vault: None,
+            seq_id,
+            cluster_id,
+            family_id,
+            family_name,
+            accession,
+            residue_span,
+            canonical_span,
+            seq_len: entry.seq_len,
+        });
+    }
+
+    sort_domain_bricks_n_to_c(&mut bricks);
+    let organism = first_tax.map(|tid| reader.metadata().taxon_display_label(tid));
+    ProteinDomainArchitecture {
+        uniprot_stem: base_stem,
+        organism,
+        tax_id: first_tax,
+        bricks,
+    }
+}
+
+fn build_fallback_stem_domain_architecture<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    dom: Option<&pvault_storage::format::DomainSidecarView<'_>>,
+    base_stem: String,
+    universe_mask: Option<&RoaringBitmap>,
+) -> ProteinDomainArchitecture {
+    let hits = reader
+        .metadata()
+        .lookup_accession_stem(&base_stem, NonZeroU32::MAX);
+    let view = reader.index_view();
+    let mut bricks = Vec::with_capacity(hits.len());
+    let mut first_tax: Option<TaxId> = None;
+
+    for (seq_id, accession) in hits {
+        if universe_mask.is_some_and(|m| !m.contains(seq_id.get())) {
+            continue;
+        }
+        let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
+            continue;
+        };
+        let Some(entry) = reader.seq_entry(seq_id) else {
+            continue;
+        };
+        if first_tax.is_none() {
+            first_tax = reader.metadata().seq_tax_id(seq_id);
+        }
+        let has_pdom_row = dom.is_some();
+        let canonical_span = dom
+            .and_then(|d| d.domain_span1_for_seq(seq_id))
+            .or_else(|| parse_accession_residue_span(&accession).map(CanonicalSpan1::from))
+            .or_else(|| {
+                (!has_pdom_row && entry.seq_len > 0)
+                    .then(|| CanonicalSpan1::from_raw_1based(1, entry.seq_len))
+                    .flatten()
+            });
+        let residue_span = canonical_span.and_then(CanonicalSpan1::try_to_span0);
+        let (family_id, family_name) = resolve_brick_family(reader, dom, seq_id, cluster_id, None);
+        bricks.push(DomainBrick {
+            vault: None,
+            seq_id,
+            cluster_id,
+            family_id,
+            family_name,
+            accession,
+            residue_span,
+            canonical_span,
+            seq_len: entry.seq_len,
+        });
+    }
+
+    sort_domain_bricks_n_to_c(&mut bricks);
+    let organism = first_tax.map(|tid| reader.metadata().taxon_display_label(tid));
+    ProteinDomainArchitecture {
+        uniprot_stem: base_stem,
+        organism,
+        tax_id: first_tax,
+        bricks,
+    }
+}
+
+fn sort_domain_bricks_n_to_c(bricks: &mut [DomainBrick]) {
+    bricks.sort_unstable_by_key(|b| {
+        let is_unranged = b.residue_span.is_none();
+        let (s, e) = b
+            .residue_span
+            .map_or((0, b.seq_len), |sp| (sp.start().get(), sp.end_exclusive()));
+        (is_unranged, s, e, b.family_id.get(), b.seq_id.get())
+    });
 }
 
 pub use pvault_core::delta::project_delta_columns;

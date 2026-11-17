@@ -11,7 +11,9 @@ use pvault_core::search::{
 use pvault_core::types::Percentage;
 use pvault_mcp::McpServer;
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
-use pvault_query::reader::{HomologSearchParams, MsaSubsamplingMode, PrositeScanMode};
+use pvault_query::reader::{
+    HomologSearchParams, MsaSubsamplingMode, PrositeScanMode, Structural3DiSearchParams,
+};
 use pvault_query::service::{
     ColabFoldSynthesisOptions, FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec, VaultGroup,
     VaultService,
@@ -19,7 +21,6 @@ use pvault_query::service::{
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
 use std::io::Write;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 impl SearchArgs {
@@ -136,45 +137,25 @@ fn load_cli_3di_query_or_inline(raw_query: &str) -> anyhow::Result<std::borrow::
 
 fn run_search_3di(
     args: &SearchArgs,
-    explicit_p3d: Option<&std::path::Path>,
+    group: &VaultGroup<LocalMmapStorage>,
+    filter: &MetadataFilterSpec,
     query: &str,
-    min_pct_id_3di: Percentage,
+    min_ids: (Percentage, Percentage),
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
-    if let Some(p) = args.min_plddt
-        && p > 100
-    {
-        anyhow::bail!("--min-plddt must be in 0..=100, got {p}");
-    }
-    if let Some(max_b) = args.max_b_factor
-        && (!max_b.is_finite() || !(0.5..=127.5).contains(&max_b))
-    {
-        anyhow::bail!("--max-b-factor must be in 0.5..=127.5, got {max_b}");
-    }
-    let resolved_query = load_cli_3di_query_or_inline(query)?;
-    let group = open_vault_group(&args.vault, explicit_p3d)?;
-    let fetch_limit = if args.min_plddt.is_some_and(|p| p > 0) || args.max_b_factor.is_some() {
-        NonZeroU32::new(args.limit.get().saturating_mul(4).clamp(1, 256)).unwrap_or(args.limit)
-    } else {
-        args.limit
+    let params_3di = Structural3DiSearchParams {
+        min_pct_id: min_ids.0.get(),
+        min_pct_id_3di: min_ids.1.get(),
+        min_cov: args.min_cov,
+        max_e_value: args.max_eval,
+        min_plddt: args.min_plddt,
+        max_b_factor: args.max_b_factor,
+        dedup_by_protein: args.dedup_by_protein,
+        limit: args.limit,
     };
-    let mut hits =
-        group.search_3di_by_query_str(&resolved_query, min_pct_id_3di.get(), fetch_limit)?;
-    if let Some(min_p) = args.min_plddt
-        && min_p > 0
-    {
-        hits.retain(|h| {
-            !pvault_core::types::StructureSource::is_experimental_label(&h.source)
-                && h.mean_plddt.is_some_and(|p| p >= min_p)
-        });
-    }
-    if let Some(max_b) = args.max_b_factor {
-        hits.retain(|h| {
-            pvault_core::types::StructureSource::is_experimental_label(&h.source)
-                && h.mean_b_factor.is_some_and(|b| b <= max_b)
-        });
-    }
-    hits.truncate(args.limit.get() as usize);
+    params_3di.validate()?;
+    let resolved_query = load_cli_3di_query_or_inline(query)?;
+    let hits = group.search_3di_with_params(&resolved_query, &params_3di, filter)?;
 
     write_3di_search_results(args, &hits, out)
 }
@@ -385,20 +366,23 @@ pub(crate) fn cmd_search(
 ) -> anyhow::Result<()> {
     let mut out = std::io::stdout().lock();
 
-    let resolved_mode = args.target.resolve(args.min_id)?;
-    if let CliSearchMode::Structural3Di {
-        query,
-        min_pct_id_3di,
-    } = resolved_mode
-    {
-        return run_search_3di(args, explicit_p3d, query, min_pct_id_3di, &mut out);
-    }
-
+    let resolved_mode = args.target.resolve(args.min_id, args.min_pct_id_3di)?;
     let group = open_vault_group(&args.vault, explicit_p3d)?;
     let filter = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
 
     match resolved_mode {
-        CliSearchMode::Structural3Di { .. } => unreachable!(),
+        CliSearchMode::Structural3Di {
+            query,
+            min_pct_id,
+            min_pct_id_3di,
+        } => run_search_3di(
+            args,
+            &group,
+            &filter,
+            query,
+            (min_pct_id, min_pct_id_3di),
+            &mut out,
+        ),
         CliSearchMode::PrositeMotif(pattern) => {
             run_search_motif(args, &group, &filter, pattern, &mut out)
         }
@@ -680,7 +664,8 @@ mod tests {
                 seq: Some("ACDEFGHIKLMNPQRSTVWY".to_owned()),
                 chain_3d: None,
             },
-            min_id: 25,
+            min_id: Some(25),
+            min_pct_id_3di: 0,
             min_cov: 0,
             max_eval: None,
             scoring: SearchScoringArgs {
@@ -692,6 +677,7 @@ mod tests {
             where_clause: None,
             min_plddt: None,
             max_b_factor: None,
+            dedup_by_protein: false,
             limit: NonZeroU32::new(25).expect("nonzero"),
             format: Some(CliOutputFormat::BlastM8),
             json: false,

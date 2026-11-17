@@ -70,6 +70,7 @@ pub(super) struct PrecomputedChainSpine {
     pub(super) pre_resolved_3d: Option<PrecomputedCluster3d>,
     pub(super) core: PrecomputedChainSpineCore,
     pub(super) quaternary_interface_mask: Vec<bool>,
+    pub(super) interchain_3d_mask: Vec<bool>,
 }
 
 pub(super) struct SingleChainAuditInput<'a> {
@@ -398,7 +399,11 @@ pub(super) fn scan_sequence_motifs_with_projected_3di(
             .as_deref()
             .filter(|s| s.len() == p3d.atoms0.len())
     });
-    let mut hits = crate::prosite::scan_sequence_motifs(residues, states_3di_slice, false);
+    let mut hits = crate::prosite::scan_sequence_motifs(
+        pvault_core::types::PolypeptideSlice::full_length(residues),
+        states_3di_slice,
+        false,
+    );
     if let Some(p) = proj
         && !p.is_identity
         && states_3di_slice.is_some()
@@ -482,17 +487,13 @@ impl<S: VaultStorage> VaultService<S> {
                 pre_resolved_3d.as_ref(),
                 core.projection.as_ref(),
             );
-            let mut quaternary_interface_mask = vec![false; chain.residues.len()];
-            core.soluble_core_crop
-                .mark_canonical_coiled_coil_heptad_mask(
-                    &chain.residues,
-                    &mut quaternary_interface_mask,
-                );
+            let quaternary_interface_mask = vec![false; chain.residues.len()];
             spines.push(PrecomputedChainSpine {
                 matched_motifs,
                 pre_resolved_3d,
                 core,
                 quaternary_interface_mask,
+                interchain_3d_mask: Vec::new(),
             });
         }
         mark_pairwise_interchain_3d_interfaces(&mut spines);
@@ -501,6 +502,16 @@ impl<S: VaultStorage> VaultService<S> {
             per_chain_hits,
             &mut spines,
         );
+        for (sp, chain) in spines.iter_mut().zip(parsed_chains) {
+            sp.interchain_3d_mask
+                .clone_from(&sp.quaternary_interface_mask);
+            sp.core
+                .soluble_core_crop
+                .mark_canonical_coiled_coil_heptad_mask(
+                    &chain.residues,
+                    &mut sp.quaternary_interface_mask,
+                );
+        }
         spines
     }
 
@@ -514,7 +525,9 @@ impl<S: VaultStorage> VaultService<S> {
     ) {
         let chain = input.chain;
         let query = input.query;
-        let mut bio = BiophysicsSummaryDto::from_residues(&chain.residues);
+        let mut bio = BiophysicsSummaryDto::from_polypeptide(
+            pvault_core::types::PolypeptideSlice::full_length(&chain.residues),
+        );
         let (domain_cover, annotations, raw_cofactor_hints) =
             self.resolve_chain_cover_and_annotations(input);
         let target_cid = input
@@ -580,13 +593,10 @@ impl<S: VaultStorage> VaultService<S> {
             spine,
             target_core_bounds,
         );
-        let (epistasis_gating_mode, epistasis) = match hoisted_tuple.as_ref() {
-            Some((gating, ep_rep, _)) => (
-                Some(*gating),
-                query.include_epistasis.then(|| ep_rep.clone()),
-            ),
-            None => (None, None),
-        };
+        let (epistasis_gating_mode, epistasis) =
+            hoisted_tuple.as_ref().map_or((None, None), |(g, r, _)| {
+                (Some(*g), query.include_epistasis.then(|| r.clone()))
+            });
         let (chain_dto, chain_diags) = assemble_and_finalize_chain_viability(
             ChainViabilityBuildParts {
                 input,
@@ -1155,7 +1165,7 @@ impl<S: VaultStorage> VaultService<S> {
             && self.is_single_internal_tm_refuted_by_homologs(residues, tm_span, top_hit)
         {
             crop = pvault_core::biophysics::compute_soluble_core_crop_ignoring_tm(
-                residues,
+                pvault_core::types::PolypeptideSlice::full_length(residues),
                 &spine.core.anchors,
             );
             bio.tm_helices = 0;
@@ -1198,7 +1208,13 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             decoded += 1;
-            if BiophysicsSummaryDto::from_residues(&scratch).tm_helices == 0 {
+            let termini = self.reader.seq_termini_at(sid);
+            if BiophysicsSummaryDto::from_polypeptide(
+                pvault_core::types::PolypeptideSlice::with_termini(&scratch, termini),
+            )
+            .tm_helices
+                == 0
+            {
                 zero_tm += 1;
             }
             if decoded >= 8 {
@@ -1392,7 +1408,10 @@ pub(super) fn scan_and_partition_chain_motifs(
     let states_3di_slice = pre_resolved_3d
         .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
         .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
-    let cp = evaluate_cleavage_and_mature_profile(residues, intent);
+    let cp = evaluate_cleavage_and_mature_profile(
+        pvault_core::types::PolypeptideSlice::full_length(residues),
+        intent,
+    );
     let sp_cleavage_pos = spine_core
         .soluble_core_crop
         .signal_peptide_cleavage_pos
@@ -1842,7 +1861,8 @@ pub(super) fn evaluate_mature_buffer_and_boundary_caps(
     TerminalBoundaryCapAuditDto,
     SolubleCoreCropDto,
 ) {
-    let soluble_core_crop = compute_soluble_core_crop(residues);
+    let soluble_core_crop =
+        compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(residues));
     let (cleavage_profile, buffer_audit, boundary_cap_audit) =
         evaluate_mature_buffer_and_boundary_caps_with_crop(
             residues,
@@ -1870,8 +1890,11 @@ fn evaluate_mature_buffer_and_boundary_caps_with_crop(
     IsoelectricBufferAuditDto,
     TerminalBoundaryCapAuditDto,
 ) {
-    let (cleavage_profile, buffer_audit) =
-        evaluate_slice_post_cleavage_buffer_audit(residues, intent, pi_3d);
+    let (cleavage_profile, buffer_audit) = evaluate_slice_post_cleavage_buffer_audit(
+        pvault_core::types::PolypeptideSlice::full_length(residues),
+        intent,
+        pi_3d,
+    );
     let boundary_cap_audit = evaluate_target_core_boundary_caps_with_reference(
         residues,
         &cleavage_profile,
@@ -1881,11 +1904,12 @@ fn evaluate_mature_buffer_and_boundary_caps_with_crop(
 }
 
 fn evaluate_slice_post_cleavage_buffer_audit(
-    slice_residues: &[Residue],
+    slice_poly: pvault_core::types::PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
     pi_3d: Option<f32>,
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
-    let cleavage_profile = evaluate_cleavage_and_mature_profile(slice_residues, intent);
+    let slice_residues = slice_poly.residues();
+    let cleavage_profile = evaluate_cleavage_and_mature_profile(slice_poly, intent);
     let mature_slice = if cleavage_profile.mature_len == 0 {
         &[][..]
     } else {
@@ -1955,8 +1979,11 @@ fn evaluate_cropped_core_buffer_audit(
     let e0 = usize::from(soluble_core_crop.recommended_end_pos)
         .min(residues.len())
         .max(s0);
-    let (_, buf) =
-        evaluate_slice_post_cleavage_buffer_audit(&residues[s0..e0], intent, cropped_pi_3d);
+    let (_, buf) = evaluate_slice_post_cleavage_buffer_audit(
+        pvault_core::types::PolypeptideSlice::full_length(residues).subslice(s0..e0)?,
+        intent,
+        cropped_pi_3d,
+    );
     Some(buf)
 }
 
@@ -2150,10 +2177,12 @@ fn build_cropped_core_chain_diagnostics(
     if crop_e0 <= crop_s0 {
         return None;
     }
-    let cropped_slice = &raw_residues[crop_s0..crop_e0];
+    let cropped_poly = pvault_core::types::PolypeptideSlice::full_length(raw_residues)
+        .subslice(crop_s0..crop_e0)?;
+    let cropped_slice = cropped_poly.residues();
     let crop_offset = crop_s0 as u16;
-    let cropped_bio = BiophysicsSummaryDto::from_residues(cropped_slice);
-    let mut cropped_cp = evaluate_cleavage_and_mature_profile(cropped_slice, query.intent);
+    let cropped_bio = BiophysicsSummaryDto::from_polypeptide(cropped_poly);
+    let mut cropped_cp = evaluate_cleavage_and_mature_profile(cropped_poly, query.intent);
     let mut cropped_cap = evaluate_target_core_boundary_caps_with_reference(
         cropped_slice,
         &cropped_cp,

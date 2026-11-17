@@ -433,8 +433,10 @@ fn select_full_chain_biophys(
     spool_both_intact_biophys: Option<RawSeqBiophys>,
 ) -> RawSeqBiophys {
     match spool_both_intact_biophys {
-        Some(pre) if termini.has_intact_n_term() => pre,
-        _ => RawSeqBiophys::from_residues_with_termini(full_seq, termini),
+        Some(pre) if termini == SequenceTermini::BOTH_INTACT => pre,
+        _ => RawSeqBiophys::from_polypeptide(pvault_core::types::PolypeptideSlice::with_termini(
+            full_seq, termini,
+        )),
     }
 }
 
@@ -733,7 +735,9 @@ impl BatchRecordSource<'_> {
             )?
             .map(|(seq, view)| {
                 let termini = resolve_quartet_termini(view.accession, view.description);
-                let biophys = RawSeqBiophys::from_residues_with_termini(seq, termini);
+                let biophys = RawSeqBiophys::from_polypeptide(
+                    pvault_core::types::PolypeptideSlice::with_termini(seq, termini),
+                );
                 ResolvedCentroidRecord {
                     seq,
                     view,
@@ -854,7 +858,9 @@ impl BatchRecordSource<'_> {
             return Ok(None);
         }
         let termini = resolve_quartet_termini(m_view.accession, m_view.description);
-        let biophys = RawSeqBiophys::from_residues_with_termini(m_seq, termini);
+        let biophys = RawSeqBiophys::from_polypeptide(
+            pvault_core::types::PolypeptideSlice::with_termini(m_seq, termini),
+        );
         Ok(Some(ResolvedMemberRecord {
             full_seq: m_seq,
             t_start: row.t_start,

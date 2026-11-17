@@ -47,7 +47,10 @@ pub use search::{
     HomologSearchParams, PackedClusterVote, SeedCentroidEntry, Stage0ClusterCandidate,
     TransitiveClusterHit, VaultSearchExt,
 };
-pub use search_3di::StructureVaultSearchExt;
+pub use search_3di::{
+    P3dSearchFilterCtx, Structural3DiSearchParams, StructureVaultSearchExt,
+    resolve_canonical_3di_protein_key_from_parts,
+};
 pub use tree::{
     AncestralAmbiguity, AncestralColumnCall, AncestralNodeReconstruction, AsrSubstitutionModel,
     ColumnOccupancyThreshold, DEFAULT_TREE_LEAVES, EvolutionaryDistanceMetric,

@@ -8,6 +8,10 @@ fn parse_seq(s: &str) -> Vec<Residue> {
     s.bytes().filter_map(Residue::from_ascii).collect()
 }
 
+fn full(seq: &[Residue]) -> crate::types::PolypeptideSlice<'_> {
+    crate::types::PolypeptideSlice::full_length(seq)
+}
+
 #[test]
 fn test_biophysics_basic_peptides() {
     // Poly-Lysine (strongly basic, hydrophilic)
@@ -175,7 +179,8 @@ fn test_raw_seq_biophys_zone_map_and_14_metrics() {
     let s1 = parse_seq("ACDEFGHIKLMNPQRSTVWY"); // 20 aa, 1 P, 1 C, 1 W, 1 Y, 4 charged (D,E,K,R) -> FCR=0.20
     let s3 = parse_seq("IIIIIIIIIIIIIIIIIIIVVVVV"); // 24 aa, 19-window all I -> max_hydro_19 = 4.5, 0 C, 0 P, 0 W/Y
 
-    let dto1 = BiophysicsSummaryDto::from_residues(&s1);
+    let dto1 =
+        BiophysicsSummaryDto::from_polypeptide(crate::types::PolypeptideSlice::full_length(&s1));
     assert_eq!(dto1.pro_count, 1);
     assert!((dto1.fcr - 0.20).abs() < 1e-3);
     assert!(dto1.a280 > 2.5);
@@ -185,7 +190,8 @@ fn test_raw_seq_biophys_zone_map_and_14_metrics() {
     let dto1_via_comp = comp1.to_summary_dto_with_max_hydro_19(max_hydropathy_window_19(&s1));
     assert_eq!(dto1, dto1_via_comp);
 
-    let dto3 = BiophysicsSummaryDto::from_residues(&s3);
+    let dto3 =
+        BiophysicsSummaryDto::from_polypeptide(crate::types::PolypeptideSlice::full_length(&s3));
     assert_eq!(dto3.pro_count, 0);
     assert!((dto3.fcr - 0.0).abs() < 1e-5);
     assert!((dto3.a280 - 0.0).abs() < 1e-5);
@@ -238,9 +244,9 @@ fn test_compiled_biophys_zone_and_member_consistency() {
     let s2 = parse_seq("DEKRDEKRPPWWYYACFGHI");
     let s3 = parse_seq("IIIIIIIIIIIIIIIIIIIVVVVV");
 
-    let b1 = RawSeqBiophys::from_residues(&s1);
-    let b2 = RawSeqBiophys::from_residues(&s2);
-    let b3 = RawSeqBiophys::from_residues(&s3);
+    let b1 = RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&s1));
+    let b2 = RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&s2));
+    let b3 = RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&s3));
     let entries = [
         RawSeqEntry {
             local_delta_len: 0,
@@ -348,9 +354,12 @@ fn test_canonical_and_non_canonical_sliding_window_parity() {
         (max_hydropathy_window_19(&canonical) - max_hydropathy_window_19(&with_x_late)).abs()
             < 1e-6
     );
-    let b_canon = RawSeqBiophys::from_residues(&canonical);
-    let b_early = RawSeqBiophys::from_residues(&with_x_early);
-    let b_late = RawSeqBiophys::from_residues(&with_x_late);
+    let b_canon =
+        RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&canonical));
+    let b_early =
+        RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&with_x_early));
+    let b_late =
+        RawSeqBiophys::from_polypeptide(crate::types::PolypeptideSlice::full_length(&with_x_late));
     assert_eq!(b_canon.max_hydro_19_q, b_early.max_hydro_19_q);
     assert_eq!(b_canon.max_hydro_19_q, b_late.max_hydro_19_q);
     assert_eq!(b_canon.pi_q, b_early.pi_q);
@@ -664,54 +673,96 @@ fn test_guruprasad_1990_dipeptide_instability_anagram_sensitivity_and_18x_1i_hyd
 #[test]
 fn test_count_tm_helices_19_residues_and_packed_parity() {
     use crate::packed::pack_residues_5bit;
+    use crate::types::{PolypeptideSlice, SequenceTermini};
 
     // 1. Short peptide (< 19 aa) even if pure Isoleucine -> 0 TM helices
     let short_tm = parse_seq("IIIIIIIIIIIIIIIIII");
     assert_eq!(short_tm.len(), 18);
-    assert_eq!(count_tm_helices_19(&short_tm), 0);
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&short_tm)),
+        0
+    );
     let short_packed = pack_residues_5bit(&short_tm);
-    assert_eq!(count_tm_helices_19_packed(&short_packed, short_tm.len()), 0);
-    let raw_short = RawSeqBiophys::from_residues(&short_tm);
+    assert_eq!(
+        count_tm_helices_19_packed_with_termini(
+            &short_packed,
+            short_tm.len(),
+            SequenceTermini::BOTH_INTACT
+        ),
+        0
+    );
+    let raw_short = RawSeqBiophys::from_polypeptide(PolypeptideSlice::full_length(&short_tm));
     let dto_short_q = BiophysicsSummaryDto::from_raw_seq_biophys_quantized(raw_short, 113, 0, 18);
     assert_eq!(dto_short_q.tm_helices, 0);
 
     // 2. Soluble cytosolic sequence -> 0 TM helices
     let soluble = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
-    assert_eq!(count_tm_helices_19(&soluble), 0);
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&soluble)),
+        0
+    );
     let sol_packed = pack_residues_5bit(&soluble);
-    assert_eq!(count_tm_helices_19_packed(&sol_packed, soluble.len()), 0);
-    assert_eq!(BiophysicsSummaryDto::from_residues(&soluble).tm_helices, 0);
+    assert_eq!(
+        count_tm_helices_19_packed_with_termini(
+            &sol_packed,
+            soluble.len(),
+            SequenceTermini::BOTH_INTACT
+        ),
+        0
+    );
+    assert_eq!(
+        BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::full_length(&soluble)).tm_helices,
+        0
+    );
 
     // 3. Single-pass 24-residue hydrophobic stretch (overlapping 19-windows in one TM segment) -> 1 TM helix
     let single_tm = parse_seq("DDDDDIIIIIIIIIIIIIIIIIIIVVVVVKKKKK");
-    assert_eq!(count_tm_helices_19(&single_tm), 1);
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&single_tm)),
+        1
+    );
     let single_packed = pack_residues_5bit(&single_tm);
     assert_eq!(
-        count_tm_helices_19_packed(&single_packed, single_tm.len()),
+        count_tm_helices_19_packed_with_termini(
+            &single_packed,
+            single_tm.len(),
+            SequenceTermini::BOTH_INTACT
+        ),
         1
     );
     assert_eq!(
-        BiophysicsSummaryDto::from_residues(&single_tm).tm_helices,
+        BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::full_length(&single_tm))
+            .tm_helices,
         1
     );
 
     // 4. Multi-pass (3 TM segments separated by hydrophilic loops) -> 3 TM helices
     let multi_tm =
         parse_seq("DDDDKIIIIIIIIIIIIIIIIIIIDDDDDKLLLLLLLLLLLLLLLLLLLDDDDDKVVVVVVVVVVVVVVVVVVVDDDD");
-    assert_eq!(count_tm_helices_19(&multi_tm), 3);
+    assert_eq!(
+        count_tm_helices_19(PolypeptideSlice::full_length(&multi_tm)),
+        3
+    );
     let multi_packed = pack_residues_5bit(&multi_tm);
-    assert_eq!(count_tm_helices_19_packed(&multi_packed, multi_tm.len()), 3);
-    let multi_dto = BiophysicsSummaryDto::from_residues(&multi_tm);
+    assert_eq!(
+        count_tm_helices_19_packed_with_termini(
+            &multi_packed,
+            multi_tm.len(),
+            SequenceTermini::BOTH_INTACT
+        ),
+        3
+    );
+    let multi_dto =
+        BiophysicsSummaryDto::from_polypeptide(PolypeptideSlice::full_length(&multi_tm));
     assert_eq!(multi_dto.tm_helices, 3);
 }
 
 #[test]
 fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     use crate::packed::pack_residues_5bit;
+    use crate::types::SequenceTermini;
 
     // 1. Signal peptide followed by soluble mature chain:
-    // N-region: MKK, H-region: LLLLLLLLLLLL (12 aa), C-region with AXA cleavage motif at pos 18..20,
-    // followed by 30 soluble residues -> has_signal_peptide = true, signal_peptide_end = 20, mature tm_helices = 0!
     let sp_soluble = parse_seq("MKKLLLLLLLLLLLLSSAXADDDDDKKKKKEEEEERRRRRQQQQQNNNNN");
     assert!(sp_soluble.len() >= 35);
     let sp_packed = pack_residues_5bit(&sp_soluble);
@@ -719,20 +770,29 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     let cleav_pck = signal_peptide_cleavage_pos_packed(&sp_packed, sp_soluble.len());
     assert_eq!(cleav_res, Some(20));
     assert_eq!(cleav_res, cleav_pck);
-    assert_eq!(count_tm_helices_19(&sp_soluble), 0);
-    assert_eq!(count_tm_helices_19_packed(&sp_packed, sp_soluble.len()), 0);
-    let topo_sp = eval_construct_topology_residues(&sp_soluble);
+    assert_eq!(count_tm_helices_19(full(&sp_soluble)), 0);
+    assert_eq!(
+        count_tm_helices_19_packed_with_termini(
+            &sp_packed,
+            sp_soluble.len(),
+            SequenceTermini::BOTH_INTACT
+        ),
+        0
+    );
+    let topo_sp = eval_construct_topology_residues(full(&sp_soluble));
     assert!(topo_sp.has_signal_peptide);
     assert_eq!(topo_sp.signal_peptide_end, 20);
     assert_eq!(topo_sp.tm_helices, 0);
     assert_eq!(
         topo_sp,
-        eval_construct_topology_packed(&sp_packed, sp_soluble.len())
+        eval_construct_topology_packed_with_termini(
+            &sp_packed,
+            sp_soluble.len(),
+            SequenceTermini::BOTH_INTACT
+        )
     );
 
     // 1b. von Heijne [-3, -1] weight matrix peak selection & P1' != Pro inhibition:
-    // Sequence has a weak L-S-T motif ending at 18 followed by a canonical P-A-Q-A motif ending at 22;
-    // the scorer must pick the higher-scoring A-x-A site (22) rather than stopping at the first boolean hit (18).
     let sp_competing = parse_seq("MKKLLLLLLLLLLLSTPAQADDDDDKKKKKEEEEERRRRRQQQQQ");
     let sp_competing_packed = pack_residues_5bit(&sp_competing);
     assert_eq!(signal_peptide_cleavage_pos(&sp_competing), Some(20));
@@ -740,10 +800,8 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
         signal_peptide_cleavage_pos_packed(&sp_competing_packed, sp_competing.len()),
         Some(20)
     );
-    // When P1' (+1 after AXA) is Proline and no upstream motif exists, cleavage is catalytically blocked:
     let sp_pro_blocked = parse_seq("MKKLLLLLLLLLLLLFFAXAPPPPPDDDDDKKKKKEEEEERRRRR");
     assert_eq!(signal_peptide_cleavage_pos(&sp_pro_blocked), None);
-    // Longer eukaryotic 32-aa signal peptide (cleavage at pos 32 in 30..=34 window):
     let sp_long_euk = parse_seq("MRRAAAVVVAAAGGGLLLLLLLLLLLLSSPAQADDDDDKKKKKEEEEERRRRR");
     let sp_long_packed = pack_residues_5bit(&sp_long_euk);
     assert_eq!(signal_peptide_cleavage_pos(&sp_long_euk), Some(33));
@@ -755,7 +813,7 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     // 2. N-terminal TM anchor (22-aa hydrophobic stretch followed by charged residues without AXA cleavage):
     let n_anchor = parse_seq("MKKIIIIIIIIIIIIIIIIIIIVVVDDDDDKKKKKEEEEERRRRR");
     assert_eq!(signal_peptide_cleavage_pos(&n_anchor), None);
-    assert_eq!(count_tm_helices_19(&n_anchor), 1);
+    assert_eq!(count_tm_helices_19(full(&n_anchor)), 1);
 
     // 3. Canonical GCN4-like leucine-zipper heptad repeat (4 heptads = 28 aa of LKELEKL):
     let cc_seq = parse_seq("AAALKELEKLLKELEKLLKELEKLLKELEKLLKELEKLAAA");
@@ -767,11 +825,15 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     let idr_seq =
         parse_seq("ACDEFGHIKLMNPQRSTVWYGSGSGSGSGSGSGSGSGSGSGSGSGSGSGSACDEFGHIKLMNPQRSTVWY");
     let idr_packed = pack_residues_5bit(&idr_seq);
-    let idr_len = longest_idr_seg20(&idr_seq);
+    let idr_len = longest_idr_seg20(full(&idr_seq));
     assert!(idr_len >= 30, "expected longest_idr >= 30, got {idr_len}");
     assert_eq!(
         idr_len,
-        longest_idr_seg20_packed(&idr_packed, idr_seq.len())
+        longest_idr_seg20_packed_with_termini(
+            &idr_packed,
+            idr_seq.len(),
+            SequenceTermini::BOTH_INTACT
+        )
     );
 
     // 5. Component-wise TopologyComponentMask zone pruning soundness:
@@ -849,7 +911,8 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
     // 4. Harbury (1993) oligomer state classification (ParallelDimer vs Trimer vs Tetramer):
     // ParallelDimer: I at a, L at d ((IEKLKKE)_4)
     let dimer_seq = parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKE");
-    let dimer_crop = compute_soluble_core_crop(&dimer_seq);
+    let dimer_crop =
+        compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&dimer_seq));
     let dimer_cc = dimer_crop
         .topology_spans
         .iter()
@@ -863,7 +926,8 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
 
     // Trimer: I at both a and d ((IEKIKKE)_4)
     let trimer_seq = parse_seq("IEKIKKEIEKIKKEIEKIKKEIEKIKKE");
-    let trimer_crop = compute_soluble_core_crop(&trimer_seq);
+    let trimer_crop =
+        compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&trimer_seq));
     let trimer_cc = trimer_crop
         .topology_spans
         .iter()
@@ -876,7 +940,8 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
 
     // Tetramer: L at a, I at d ((LEKIKKE)_4)
     let tetramer_seq = parse_seq("LEKIKKELEKIKKELEKIKKELEKIKKE");
-    let tetramer_crop = compute_soluble_core_crop(&tetramer_seq);
+    let tetramer_crop =
+        compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&tetramer_seq));
     let tetramer_cc = tetramer_crop
         .topology_spans
         .iter()
@@ -892,7 +957,8 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
     // 4 heptads of IEKLKKE + 4-residue stutter insert (IEKL) + 6 heptads of IEKLKKE
     let stutter_seq =
         parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE");
-    let stutter_crop = compute_soluble_core_crop(&stutter_seq);
+    let stutter_crop =
+        compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&stutter_seq));
     let stutter_cc = stutter_crop
         .topology_spans
         .iter()
@@ -914,7 +980,7 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
     let gs_cc_glob = parse_seq(
         "PGPGPGPGPGPGPGPGPGPGPGIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQR",
     );
-    let crop = compute_soluble_core_crop(&gs_cc_glob);
+    let crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&gs_cc_glob));
     assert_eq!(crop.recommended_start_pos, 1);
     assert_eq!(
         crop.recommended_end_pos,
@@ -938,14 +1004,14 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
          LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD\
          TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA",
     );
-    let flz1_crop = compute_soluble_core_crop(&flz1);
+    let flz1_crop = compute_soluble_core_crop(full(&flz1));
     assert!(
         flz1_crop.max_idr_span_len() >= 45,
         "expected FLZ1 polar/sticker IDR >= 45 aa, got {} ({:?})",
         flz1_crop.max_idr_span_len(),
         flz1_crop.topology_spans
     );
-    let flz1_motifs = scan_sequence_motifs(&flz1, None, false);
+    let flz1_motifs = scan_sequence_motifs(full(&flz1), None, false);
     assert!(
         flz1_motifs.iter().any(|m| m.id == "gata_zinc_finger"),
         "expected C4 ZnF motif match on FLZ1, got {flz1_motifs:?}"
@@ -957,14 +1023,14 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
          NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC\
          RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF",
     );
-    let flz13_crop = compute_soluble_core_crop(&flz13);
+    let flz13_crop = compute_soluble_core_crop(full(&flz13));
     assert!(
         flz13_crop.max_idr_span_len() >= 45,
         "expected FLZ13 polar/sticker IDR >= 45 aa, got {} ({:?})",
         flz13_crop.max_idr_span_len(),
         flz13_crop.topology_spans
     );
-    let flz13_motifs = scan_sequence_motifs(&flz13, None, false);
+    let flz13_motifs = scan_sequence_motifs(full(&flz13), None, false);
     assert!(
         flz13_motifs.iter().any(|m| m.id == "gata_zinc_finger"),
         "expected C4 ZnF motif match on FLZ13, got {flz13_motifs:?}"
@@ -973,7 +1039,7 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
     // 2. GCN4 low-entropy heptad coiled-coil & human alpha-tropomyosin (TPM1_HUMAN, 284 aa):
     // total interval subtraction against CoiledCoil + Eisenberg 1984 amphipathic helix veto => longest_idr == 0
     let gcn4 = parse_seq("IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE");
-    let gcn4_crop = compute_soluble_core_crop(&gcn4);
+    let gcn4_crop = compute_soluble_core_crop(full(&gcn4));
     assert_eq!(
         gcn4_crop.max_idr_span_len(),
         0,
@@ -988,7 +1054,7 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
          ERAELSEGKCAELEEEIKTVTNNLKSLEAQAEKYSQKEDRYEEEIKVLSDKLKEAETRAE\
          FAERSVTKLEKSIDDLEDELYAQKLKYKAISEELDHALNDMTSI",
     );
-    let tpm1_crop = compute_soluble_core_crop(&tpm1);
+    let tpm1_crop = compute_soluble_core_crop(full(&tpm1));
     assert_eq!(
         tpm1_crop.max_idr_span_len(),
         0,
@@ -998,14 +1064,14 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
 
     // 3. Poly-Ile transmembrane helix: longest_idr == 0
     let poly_tm = parse_seq("MKIIIIIIIIIIIIIIIIIIIIIIKRSTVWY");
-    let poly_tm_crop = compute_soluble_core_crop(&poly_tm);
+    let poly_tm_crop = compute_soluble_core_crop(full(&poly_tm));
     assert_eq!(poly_tm_crop.max_idr_span_len(), 0);
 
     // 4. Straddling exclusion split: 36-aa polar IDR + 35-aa coiled-coil + 36-aa polar IDR
     let straddle = parse_seq(
         "NNSNNHGNPQNGVVSSSRFSYGRLNSQSYYPPGPGGIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEPPGPGGNNSNNHGNPQNGVVSSSRFSYGRLNSQSYY",
     );
-    let straddle_crop = compute_soluble_core_crop(&straddle);
+    let straddle_crop = compute_soluble_core_crop(full(&straddle));
     let idrs: Vec<(u16, u16)> = straddle_crop
         .topology_spans
         .iter()
@@ -1046,7 +1112,8 @@ fn test_wave3_polar_sticker_rs_ry_idr_retained_while_amphipathic_helix_vetoed() 
     // Eukaryotic RS/RY splicing-factor / phase-separation sticker IDR with period-2 charge/aromatic alternation:
     // must NOT be vetoed by period-2 alternation (longest_idr >= 25).
     let rs_ry_idr = parse_seq("RYSKRTHNRYSKRTHNRYSKRTHNRYSKRT");
-    let rs_ry_crop = compute_soluble_core_crop(&rs_ry_idr);
+    let rs_ry_crop =
+        compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&rs_ry_idr));
     assert!(
         rs_ry_crop.max_idr_span_len() >= 25,
         "expected RS/RY polar-sticker IDR >= 25 aa, got {} ({:?})",
@@ -1057,7 +1124,9 @@ fn test_wave3_polar_sticker_rs_ry_idr_retained_while_amphipathic_helix_vetoed() 
     // Single unbroken 25-aa amphipathic alpha-helix (mu_H,100 >= 0.30, {P, G} == 0) and
     // West & Hecht (1995) binary-patterned amphipathic beta-strand (`KLKLTLKL`): both vetoed to 0.
     let amphipathic_helix = parse_seq("DNQRATNLHSNVQRATNHIDRLHQN");
-    let helix_crop = compute_soluble_core_crop(&amphipathic_helix);
+    let helix_crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(
+        &amphipathic_helix,
+    ));
     assert_eq!(
         helix_crop.max_idr_span_len(),
         0,
@@ -1065,7 +1134,9 @@ fn test_wave3_polar_sticker_rs_ry_idr_retained_while_amphipathic_helix_vetoed() 
         helix_crop.topology_spans
     );
     let amphipathic_strand = parse_seq("PSDTFYDHEDTTTDKLKLTLKLREQ");
-    let strand_crop = compute_soluble_core_crop(&amphipathic_strand);
+    let strand_crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(
+        &amphipathic_strand,
+    ));
     assert_eq!(
         strand_crop.max_idr_span_len(),
         0,
@@ -1100,7 +1171,7 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
         }),
         "expected FLZ1 [101, 104] + [124, 128], got {flz1_clusters:?}"
     );
-    let flz1_crop = compute_soluble_core_crop(&flz1);
+    let flz1_crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&flz1));
     assert_eq!(
         (
             flz1_crop.recommended_start_pos,
@@ -1130,7 +1201,7 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
     let all_ligs: Vec<u16> = flz13_znf.all_ligands().collect();
     assert_eq!(all_ligs.len(), 4);
     assert!(!all_ligs.contains(&155) && !all_ligs.contains(&87) && !all_ligs.contains(&194));
-    let flz13_crop = compute_soluble_core_crop(&flz13);
+    let flz13_crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&flz13));
     assert_eq!(
         (
             flz13_crop.recommended_start_pos,
@@ -1152,14 +1223,6 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
 fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
     use crate::prosite::{mark_catalytic_and_cofactor_conserved_residues, scan_sequence_motifs};
 
-    let parse_seq = |s: &str| -> Vec<Residue> {
-        s.bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .filter_map(Residue::from_ascii)
-            .collect()
-    };
-
-    // 1. KINB2_ARATH (289 aa -> 1D abstains `1..=289`) & DAG1_HUMAN (895 aa -> 1D cleaves SP/TM to `30..=746`):
     let kinb2 = parse_seq(
         "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP\
          LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS\
@@ -1167,7 +1230,7 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
          QDYVPEDIQSISGFEPPQSPENSYSNLLLGAEDYSKEPPVVPPHLQMTLLNLPAANPDIP\
          SPLPRPQHVILNHLYMQKGKSGPSVVALGSTHRFLAKYVTVVLYKSLQR",
     );
-    let mut kinb2_crop = compute_soluble_core_crop(&kinb2);
+    let mut kinb2_crop = compute_soluble_core_crop(full(&kinb2));
     assert_eq!(
         (
             kinb2_crop.recommended_start_pos,
@@ -1176,10 +1239,9 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
         ),
         (1, 289, false)
     );
-    // When 3D crops KINB2 to 67..=289, removed_functional_motifs captures N-myristoylation Gly2 (`[1, 7]`).
     kinb2_crop.recommended_start_pos = 67;
     kinb2_crop.crop_applied = true;
-    kinb2_crop.populate_removed_functional_motifs(&kinb2);
+    kinb2_crop.populate_removed_functional_motifs(full(&kinb2));
     assert!(
         kinb2_crop
             .removed_functional_motifs
@@ -1187,6 +1249,13 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
             .any(|m| m.motif_id == "myristoylation_n_gly" && m.span_1based == [1, 7]),
         "expected KINB2 Gly2 N-myristoylation motif [1, 7] in removed_functional_motifs, got {:?}",
         kinb2_crop.removed_functional_motifs
+    );
+    kinb2_crop.populate_removed_functional_motifs(crate::types::PolypeptideSlice::cropped(&kinb2));
+    assert!(
+        !kinb2_crop
+            .removed_functional_motifs
+            .iter()
+            .any(|m| m.motif_id == "myristoylation_n_gly")
     );
 
     let dag1 = parse_seq(concat!(
@@ -1207,7 +1276,7 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
         "PLNQDTMGEYTPLRDEDPNAPPYQPPPPFTAPMEGKGSRPKNMTPYRSPPPYVPP"
     ));
     let dag1_anchors = [ProtectedCoreAnchor::disulfide_bridge(669, 713, 895)];
-    let dag1_crop = compute_soluble_core_crop_with_anchors(&dag1, &dag1_anchors);
+    let dag1_crop = compute_soluble_core_crop_with_anchors(full(&dag1), &dag1_anchors);
     assert_eq!(
         (
             dag1_crop.recommended_start_pos,
@@ -1229,7 +1298,11 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
          KIGHYNMKCRWVPNSSADGMLSNSMHDNNYFGDESSIIENEAAVKSPNVVKFEIQLYKTR\
          DDKYLLDLQRVQGPQFLFLDLCAAFLAQLRVL",
     );
-    let kin10_motifs = scan_sequence_motifs(&kin10, None, false);
+    let kin10_motifs = scan_sequence_motifs(
+        crate::types::PolypeptideSlice::full_length(&kin10),
+        None,
+        false,
+    );
     assert!(
         kin10_motifs.iter().any(|m| m.id == "kinase_dfg"),
         "expected generalized @kinase_dfg to match KIN10_ARATH KIADFGL, got {kin10_motifs:?}"
@@ -1314,7 +1387,8 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
         "CNNQQNNQQDDQQNNQQNNCNNQQNNQQDDQQNNQQ",
         "AVRDWENQLEASMHSVLSDLHEAVPTVVGIPDGTAVVGRSFRVTIPTDLIASSGDIIKVS"
     ));
-    let unanchored_sp_crop = compute_soluble_core_crop(&juxta_sp_seq);
+    let unanchored_sp_crop =
+        compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&juxta_sp_seq));
     assert_eq!(unanchored_sp_crop.signal_peptide_cleavage_pos, Some(27));
     assert_eq!(
         unanchored_sp_crop.recommended_start_pos, 28,
@@ -1327,7 +1401,7 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
     );
     let sp_len_u16 = u16::try_from(juxta_sp_seq.len()).unwrap();
     let juxta_sp_crop = compute_soluble_core_crop_with_anchors(
-        &juxta_sp_seq,
+        crate::types::PolypeptideSlice::full_length(&juxta_sp_seq),
         &[ProtectedCoreAnchor::metal_cluster(30, 49, sp_len_u16)],
     );
     assert_eq!(juxta_sp_crop.signal_peptide_cleavage_pos, Some(27));
@@ -1345,7 +1419,7 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
     ));
     let c_tm_len = u16::try_from(c_tm_tail_seq.len()).unwrap();
     let c_tm_crop = compute_soluble_core_crop_with_anchors(
-        &c_tm_tail_seq,
+        crate::types::PolypeptideSlice::full_length(&c_tm_tail_seq),
         &[ProtectedCoreAnchor::disulfide_bridge(104, 109, c_tm_len)],
     );
     let tm_start = c_tm_crop
@@ -1426,8 +1500,13 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
     // 4. Native Met1 boundary guard on FLZ13 against an N-extended cluster centroid (`LLLL` upstream of `MIL...`):
     let mut n_ext_ref = parse_seq("MKLLLLLL");
     n_ext_ref.extend_from_slice(&flz13[..186]);
-    let flz13_cleavage =
-        evaluate_cleavage_and_mature_profile(&flz13[..186], ConstructCompartmentIntent::Cytosolic);
+    let flz13_cleavage = evaluate_cleavage_and_mature_profile(
+        crate::types::PolypeptideSlice::with_termini(
+            &flz13[..186],
+            crate::types::SequenceTermini::INTACT_N,
+        ),
+        ConstructCompartmentIntent::Cytosolic,
+    );
     let flz13_cap = evaluate_target_core_boundary_caps_with_reference(
         &flz13[..186],
         &flz13_cleavage,
@@ -1571,7 +1650,7 @@ fn test_wave6_phd_c2h2_ferredoxin_and_flz13_knuckle_merging() {
 #[test]
 fn test_termini_gated_topology_egfr_and_internal_slice_parity() {
     use crate::packed::pack_residues_5bit;
-    use crate::types::SequenceTermini;
+    use crate::types::{PolypeptideSlice, SequenceTermini};
 
     // EGFR (P00533) N-terminal 1-24 secretory signal peptide + soluble ectodomain + single internal TM helix:
     let egfr_like = parse_seq(
@@ -1579,16 +1658,17 @@ fn test_termini_gated_topology_egfr_and_internal_slice_parity() {
     );
     let packed_egfr = pack_residues_5bit(&egfr_like);
 
-    let full_intact =
-        eval_construct_topology_residues_with_termini(&egfr_like, SequenceTermini::BOTH_INTACT);
+    let full_intact = eval_construct_topology_residues(PolypeptideSlice::full_length(&egfr_like));
     assert!(full_intact.has_signal_peptide);
     assert_eq!(full_intact.signal_peptide_end, 24);
     assert_eq!(full_intact.tm_helices, 1);
 
     // OtsA-like internal PDB slice (e.g. 17-453 where start > 1 => !has_intact_n_term()) whose
     // leading residues would otherwise trigger von Heijne SP excision:
-    let internal_crop_topo =
-        eval_construct_topology_residues_with_termini(&egfr_like, SequenceTermini::INTACT_C);
+    let internal_crop_topo = eval_construct_topology_residues(PolypeptideSlice::with_termini(
+        &egfr_like,
+        SequenceTermini::INTACT_C,
+    ));
     assert!(!internal_crop_topo.has_signal_peptide);
     assert_eq!(internal_crop_topo.signal_peptide_end, 0);
 
@@ -1598,19 +1678,20 @@ fn test_termini_gated_topology_egfr_and_internal_slice_parity() {
         SequenceTermini::INTACT_C,
         SequenceTermini::BOTH_INTACT,
     ] {
-        let u_topo = eval_construct_topology_residues_with_termini(&egfr_like, termini);
+        let slice = PolypeptideSlice::with_termini(&egfr_like, termini);
+        let u_topo = eval_construct_topology_residues(slice);
         let p_topo =
             eval_construct_topology_packed_with_termini(&packed_egfr, egfr_like.len(), termini);
         assert_eq!(u_topo, p_topo);
         assert_eq!(
-            count_tm_helices_19_with_termini(&egfr_like, termini),
+            count_tm_helices_19(slice),
             count_tm_helices_19_packed_with_termini(&packed_egfr, egfr_like.len(), termini)
         );
         assert_eq!(
-            longest_idr_seg20_with_termini(&egfr_like, termini),
+            longest_idr_seg20(slice),
             longest_idr_seg20_packed_with_termini(&packed_egfr, egfr_like.len(), termini)
         );
-        let raw_bio = RawSeqBiophys::from_residues_with_termini(&egfr_like, termini);
+        let raw_bio = RawSeqBiophys::from_polypeptide(slice);
         assert_eq!(raw_bio.has_signal_peptide(), termini.has_intact_n_term());
     }
 }

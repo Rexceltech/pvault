@@ -679,34 +679,17 @@ static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> = LazyLock::
     list
 });
 
-/// Scans an unpacked amino acid sequence (`residues`) and optional Foldseek `State3Di` structural
-/// sequence (`states_3di`) against the entire pre-compiled `1,396`-entry motif catalog assuming
-/// `SequenceTermini::BOTH_INTACT`.
-#[inline]
+/// Scans a [`crate::types::PolypeptideSlice`] and optional Foldseek `State3Di` structural sequence
+/// (`states_3di`) against the entire pre-compiled `1,396`-entry motif catalog (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`,
+/// `INV-TERMINUS-QUERY-PRE-POLARITY-3`), suppressing N/C-terminal anchored catalog motifs (`<...`, `...>`,
+/// `^...`, `...$`) when the corresponding biological terminus is not intact in `slice.termini()`.
 #[must_use]
 pub fn scan_sequence_motifs(
-    residues: &[Residue],
+    slice: crate::types::PolypeptideSlice<'_>,
     states_3di: Option<&[State3Di]>,
     include_frequent: bool,
 ) -> Vec<MatchedCatalogMotifDto> {
-    scan_sequence_motifs_with_termini(
-        residues,
-        states_3di,
-        include_frequent,
-        crate::types::SequenceTermini::BOTH_INTACT,
-    )
-}
-
-/// Terminus-aware catalog motif scanner (`INV-TERMINUS-QUERY-PRE-POLARITY-3`): suppresses N/C-terminal
-/// anchored catalog motifs (`<...`, `...>`, `^...`, `...$`) when the corresponding terminus is not
-/// intact in `termini`.
-#[must_use]
-pub fn scan_sequence_motifs_with_termini(
-    residues: &[Residue],
-    states_3di: Option<&[State3Di]>,
-    include_frequent: bool,
-    termini: crate::types::SequenceTermini,
-) -> Vec<MatchedCatalogMotifDto> {
+    let residues = slice.residues();
     if residues.is_empty() && states_3di.is_none_or(<[State3Di]>::is_empty) {
         return Vec::new();
     }
@@ -732,7 +715,7 @@ pub fn scan_sequence_motifs_with_termini(
             {
                 continue;
             }
-            item.compiled.find_all_spans_with_termini(residues, termini)
+            item.compiled.find_all_spans(slice)
         };
         if raw_spans.is_empty() {
             continue;
@@ -1478,6 +1461,10 @@ static COMPILED_LIABILITY_MOTIFS: LazyLock<Vec<CompiledLiabilityMotif>> = LazyLo
 });
 
 /// Scans `residues` against all closed [`CuratedLiabilityMotifId`] patterns without 4-mer frequency suppression.
+///
+/// Evaluated over the physical expressed construct polypeptide (`PolypeptideSlice::full_length`), since
+/// physical end-group liabilities (`NTermPyroGln`, `CTermLysClipping`) occur at the expressed construct's
+/// physical $\alpha\text{-NH}_3^+$ / $\alpha\text{-COO}^-$ ends.
 #[must_use]
 pub fn scan_curated_construct_liability_motifs(
     residues: &[Residue],
@@ -1485,6 +1472,7 @@ pub fn scan_curated_construct_liability_motifs(
     if residues.is_empty() {
         return Vec::new();
     }
+    let slice = crate::types::PolypeptideSlice::full_length(residues);
     let comp = AaComposition::from_residues(residues);
     let mut hits = Vec::new();
     for item in COMPILED_LIABILITY_MOTIFS.iter() {
@@ -1493,7 +1481,7 @@ pub fn scan_curated_construct_liability_motifs(
         {
             continue;
         }
-        let raw_spans = item.compiled.find_all_spans(residues);
+        let raw_spans = item.compiled.find_all_spans(slice);
         if raw_spans.is_empty() {
             continue;
         }
@@ -1618,14 +1606,16 @@ static COMPILED_FUNCTIONAL_MOTIFS: LazyLock<Vec<CompiledFunctionalMotif>> = Lazy
     out
 });
 
-/// Scans `residues` for high-specificity terminal functional signaling motifs overlapping the N- or
-/// C-terminal overhangs excised when cropping to `[crop_start_1based..=crop_end_1based]`.
+/// Scans `slice` for high-specificity terminal functional signaling motifs overlapping the N- or
+/// C-terminal overhangs excised when cropping to `[crop_start_1based..=crop_end_1based]`
+/// (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 #[must_use]
 pub fn scan_excised_terminal_functional_motifs(
-    residues: &[Residue],
+    slice: crate::types::PolypeptideSlice<'_>,
     crop_start_1based: u16,
     crop_end_1based: u16,
 ) -> Vec<ExcisedFunctionalMotifHit> {
+    let residues = slice.residues();
     let Ok(len_u16) = u16::try_from(residues.len()) else {
         return Vec::new();
     };
@@ -1644,7 +1634,7 @@ pub fn scan_excised_terminal_functional_motifs(
         {
             continue;
         }
-        for span in item.compiled.find_all_spans(residues) {
+        for span in item.compiled.find_all_spans(slice) {
             let s = span.start_pos.get();
             let e = span.end_pos.get();
             let excised_n = crop_start_1based > 1 && s < crop_start_1based;

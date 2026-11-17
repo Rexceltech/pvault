@@ -1274,7 +1274,9 @@ impl StructureVaultWriter {
                     residues.len()
                 );
             }
-            let bio = RawSeqBiophys::from_residues_with_termini(&residues, chain.termini);
+            let bio = RawSeqBiophys::from_polypeptide(
+                pvault_core::types::PolypeptideSlice::with_termini(&residues, chain.termini),
+            );
             let family_accession = chain.secondary_accession.clone().unwrap_or_default();
             let mut member = IngestMember::centroid(
                 chain.accession.clone(),

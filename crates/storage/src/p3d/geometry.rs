@@ -2,20 +2,23 @@
 //! (`pvault_storage::p3d::geometry`).
 
 use super::format::{
-    ConformationComparisonDto, Geometry3dReportDto, P3dChainSelector, P3dPinnedIndexView,
-    ResidueContactMeasurementDto, ResidueContactQuery, StoredEnsemble3D,
+    ConformationComparisonDto, Geometry3dReportDto, GeometryCoordError, P3dChainSelector,
+    P3dPinnedIndexView, ResidueContactMeasurementDto, ResidueContactQuery, StoredEnsemble3D,
 };
 use super::reader::StructureVaultReader;
 use crate::backend::VaultStorage;
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::export::{PdbExportSpec, format_pdb_with_provenance};
-use pvault_3d::hse::HseSapInput;
+use pvault_3d::hse::{HseCoordinateMode, HseSapInput};
 use pvault_3d::nerf::{
     ANCHOR_STRIDE, AnchoredTorsionFrame, BackboneResidueAtoms, LddtInclusionRadius,
     compute_backbone_rmsd, compute_ca_lddt, compute_kabsch_tm_score, dist_sq,
 };
 use pvault_3d::state3di::extract_3di_sequence_with_gaps;
-use pvault_core::types::{ByteExtent, P3dChainId, Residue, State3Di};
+use pvault_core::types::{
+    ByteExtent, CanonicalSpan1, P3dChainId, PolymerGapRun, Residue, State3Di,
+    canonicalize_polymer_gap_runs, polymer_offset_0based_slice,
+};
 
 enum FullChainAtomsState {
     NotMaterialized,
@@ -39,8 +42,71 @@ impl FullChainAtomsState {
     }
 }
 
+/// Cohesive parameter struct for canonical-frame 3D geometry evaluation (`INV-GEOM-COORD-PROJECTION-1`).
+pub struct GeometryReportEvalInput<'a> {
+    pub seq_id: u32,
+    pub accession: String,
+    pub origin_0based: u16,
+    pub seq_residues: &'a [Residue],
+    pub ensemble: &'a StoredEnsemble3D,
+    pub precomputed_3di: Option<&'a [State3Di]>,
+    pub contact_pairs: &'a [ResidueContactQuery],
+    pub col_entropies: Option<&'a [f32]>,
+    pub raw_cofactor_contacts_0based: &'a [u16],
+}
+
+#[inline]
+fn canonical_pos_1based_at(origin_0based: u16, canon_gap_runs: &[PolymerGapRun], r: usize) -> u16 {
+    let rel_u16 = u16::try_from(polymer_offset_0based_slice(canon_gap_runs, r)).unwrap_or(u16::MAX);
+    origin_0based.saturating_add(rel_u16).saturating_add(1)
+}
+
+fn invert_canonical_1based_to_atom_idx0(
+    origin_0based: u16,
+    canon_gap_runs: &[PolymerGapRun],
+    seq_len: usize,
+    requested_1based: u16,
+) -> Result<usize, GeometryCoordError> {
+    if seq_len == 0 {
+        return Err(GeometryCoordError::OutOfCanonicalSpan {
+            requested_1based,
+            span_start_1based: 0,
+            span_end_1based: 0,
+        });
+    }
+    let span_start_1based = canonical_pos_1based_at(origin_0based, canon_gap_runs, 0);
+    let span_end_1based = canonical_pos_1based_at(origin_0based, canon_gap_runs, seq_len - 1);
+    if requested_1based < span_start_1based || requested_1based > span_end_1based {
+        return Err(GeometryCoordError::OutOfCanonicalSpan {
+            requested_1based,
+            span_start_1based,
+            span_end_1based,
+        });
+    }
+    let mut lo = 0usize;
+    let mut hi = seq_len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if canonical_pos_1based_at(origin_0based, canon_gap_runs, mid) < requested_1based {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let pos_at_lo = canonical_pos_1based_at(origin_0based, canon_gap_runs, lo);
+    if pos_at_lo == requested_1based {
+        return Ok(lo);
+    }
+    let prev_pos = canonical_pos_1based_at(origin_0based, canon_gap_runs, lo.saturating_sub(1));
+    Err(GeometryCoordError::UnmodeledPolymerGap {
+        requested_1based,
+        gap_start_1based: prev_pos.saturating_add(1),
+        gap_end_1based: pos_at_lo.saturating_sub(1),
+    })
+}
+
 /// Canonical helper evaluating local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$),
-/// structural `3Di` state prefixes, and conformational hinge RMSD/TM-score/lDDT.
+/// structural `3Di` state prefixes, and conformational hinge RMSD/TM-score/lDDT (`origin_0based = 0`).
 pub fn evaluate_3d_geometry_report(
     seq_id: u32,
     accession: String,
@@ -61,27 +127,32 @@ pub fn evaluate_3d_geometry_report(
 }
 
 fn measure_requested_contact_pairs(
+    origin_0based: u16,
+    canon_gap_runs: &[PolymerGapRun],
     seq_residues: &[Residue],
-    state0: &pvault_3d::nerf::AnchoredTorsionFrame,
+    state0: &AnchoredTorsionFrame,
     contact_pairs: &[ResidueContactQuery],
 ) -> anyhow::Result<Vec<ResidueContactMeasurementDto>> {
     let seq_len = seq_residues.len();
+    let mut resolved_indices = Vec::with_capacity(contact_pairs.len());
     for pair in contact_pairs {
-        let r1_0 = pair.r1.to_0based().as_usize();
-        let r2_0 = pair.r2.to_0based().as_usize();
-        if r1_0 >= seq_len || r2_0 >= seq_len {
-            anyhow::bail!(
-                "1-based residue pair ({}, {}) out of bounds for sequence len {seq_len} (valid range: 1..={seq_len})",
-                pair.r1.get(),
-                pair.r2.get()
-            );
-        }
+        let r1_0 = invert_canonical_1based_to_atom_idx0(
+            origin_0based,
+            canon_gap_runs,
+            seq_len,
+            pair.r1.get(),
+        )?;
+        let r2_0 = invert_canonical_1based_to_atom_idx0(
+            origin_0based,
+            canon_gap_runs,
+            seq_len,
+            pair.r2.get(),
+        )?;
+        resolved_indices.push((pair, r1_0, r2_0));
     }
 
-    let mut pair_distances = Vec::with_capacity(contact_pairs.len());
-    for pair in contact_pairs {
-        let r1_0 = pair.r1.to_0based().as_usize();
-        let r2_0 = pair.r2.to_0based().as_usize();
+    let mut pair_distances = Vec::with_capacity(resolved_indices.len());
+    for (pair, r1_0, r2_0) in resolved_indices {
         let seg1 = state0.reconstruct_segment(seq_residues, r1_0..r1_0 + 1)?;
         let seg2 = state0.reconstruct_segment(seq_residues, r2_0..r2_0 + 1)?;
         let a1 = &seg1[0];
@@ -108,7 +179,7 @@ fn measure_requested_contact_pairs(
 }
 
 /// Evaluates 3D residue pair distances, `3Di` state prefixes, conformational comparison, and
-/// $8.0\text{ \AA}$ contact-pooled conservation / `HSE × H` hotspot summary (`RM-44`).
+/// $8.0\text{ \AA}$ contact-pooled conservation / `HSE × H` hotspot summary (`origin_0based = 0`).
 pub fn evaluate_3d_geometry_report_with_entropy(
     seq_id: u32,
     accession: String,
@@ -118,19 +189,49 @@ pub fn evaluate_3d_geometry_report_with_entropy(
     contact_pairs: &[ResidueContactQuery],
     col_entropies: Option<&[f32]>,
 ) -> anyhow::Result<Geometry3dReportDto> {
-    let seq_len = seq_residues.len();
-    let pair_distances =
-        measure_requested_contact_pairs(seq_residues, &ensemble.state0, contact_pairs)?;
+    evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+        seq_id,
+        accession,
+        origin_0based: 0,
+        seq_residues,
+        ensemble,
+        precomputed_3di,
+        contact_pairs,
+        col_entropies,
+        raw_cofactor_contacts_0based: &[],
+    })
+}
 
-    let canon_gap_runs =
-        pvault_core::types::canonicalize_polymer_gap_runs(&ensemble.state0.gap_runs, seq_len);
+/// Evaluates 3D geometry in the homogeneous canonical 1-based coordinate frame rooted at
+/// `input.origin_0based` (`INV-GEOM-COORD-PROJECTION-1`).
+pub fn evaluate_3d_geometry_report_rebased(
+    input: GeometryReportEvalInput<'_>,
+) -> anyhow::Result<Geometry3dReportDto> {
+    let seq_len = input.seq_residues.len();
+    let canon_gap_runs = canonicalize_polymer_gap_runs(&input.ensemble.state0.gap_runs, seq_len);
+    let pair_distances = measure_requested_contact_pairs(
+        input.origin_0based,
+        canon_gap_runs.as_ref(),
+        input.seq_residues,
+        &input.ensemble.state0,
+        input.contact_pairs,
+    )?;
+    let canonical_span = (seq_len > 0)
+        .then(|| {
+            CanonicalSpan1::from_raw_1based(
+                canonical_pos_1based_at(input.origin_0based, canon_gap_runs.as_ref(), 0),
+                canonical_pos_1based_at(input.origin_0based, canon_gap_runs.as_ref(), seq_len - 1),
+            )
+        })
+        .flatten();
+
     let mut full_atoms0_state = FullChainAtomsState::NotMaterialized;
     let computed_3di;
-    let states_3di: &[State3Di] = match precomputed_3di {
+    let states_3di: &[State3Di] = match input.precomputed_3di {
         Some(s) if s.len() == seq_len => s,
         _ => {
             let full_atoms0 =
-                full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
+                full_atoms0_state.get_or_reconstruct(&input.ensemble.state0, input.seq_residues)?;
             computed_3di = extract_3di_sequence_with_gaps(full_atoms0, canon_gap_runs.as_ref());
             &computed_3di
         }
@@ -141,16 +242,19 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         .map(|s| char::from(b'A' + (*s as u8).min(20)))
         .collect();
 
-    let conformation_comparison = if ensemble.variant_deltas.is_empty() {
+    let conformation_comparison = if input.ensemble.variant_deltas.is_empty() {
         None
     } else {
-        let full_atoms0 = full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
-        let frame1 = ensemble.variant_deltas[0].apply(&ensemble.state0)?;
-        let full_atoms1 = frame1.reconstruct_full(seq_residues)?;
+        let full_atoms0 =
+            full_atoms0_state.get_or_reconstruct(&input.ensemble.state0, input.seq_residues)?;
+        let frame1 = input.ensemble.variant_deltas[0].apply(&input.ensemble.state0)?;
+        let full_atoms1 = frame1.reconstruct_full(input.seq_residues)?;
         let rmsd = compute_backbone_rmsd(full_atoms0, &full_atoms1);
         let lddt = compute_ca_lddt(full_atoms0, &full_atoms1, LddtInclusionRadius::default());
         let kabsch = compute_kabsch_tm_score(full_atoms0, &full_atoms1);
-        let active_hinge_residues = ensemble.variant_deltas[0].folded_backbone_deltas.len();
+        let active_hinge_residues = input.ensemble.variant_deltas[0]
+            .folded_backbone_deltas
+            .len();
         Some(ConformationComparisonDto {
             compared_states: [0, 1],
             active_hinge_residues,
@@ -163,26 +267,40 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         })
     };
 
-    let full_atoms0 = full_atoms0_state.get_or_reconstruct(&ensemble.state0, seq_residues)?;
+    let full_atoms0 =
+        full_atoms0_state.get_or_reconstruct(&input.ensemble.state0, input.seq_residues)?;
     let (_, spatial_summary) =
         pvault_3d::compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
-            residues: Some(seq_residues),
-            col_entropies,
+            residues: Some(input.seq_residues),
+            col_entropies: input.col_entropies,
             polymer_gap_runs: canon_gap_runs.as_ref(),
+            coord_mode: HseCoordinateMode::PolymerRebased {
+                origin_0based: input.origin_0based,
+            },
             ..HseSapInput::new(full_atoms0)
         });
+    let cofactor_contact_positions: Vec<u16> = input
+        .raw_cofactor_contacts_0based
+        .iter()
+        .copied()
+        .filter(|&r| usize::from(r) < seq_len)
+        .map(|r| {
+            canonical_pos_1based_at(input.origin_0based, canon_gap_runs.as_ref(), usize::from(r))
+        })
+        .collect();
 
     Ok(Geometry3dReportDto {
-        seq_id,
-        accession,
+        seq_id: input.seq_id,
+        accession: input.accession,
         seq_len,
+        canonical_span,
         anchor_stride: ANCHOR_STRIDE,
         pair_distances,
         state3di_prefix_32,
         conformation_comparison,
         spatial_conservation: Some(spatial_summary),
         bound_cofactors: Vec::new(),
-        cofactor_contact_positions: Vec::new(),
+        cofactor_contact_positions,
         constellation_matches: Vec::new(),
         polymer_gap_runs: canon_gap_runs.into_owned(),
     })
@@ -191,7 +309,7 @@ pub fn evaluate_3d_geometry_report_with_entropy(
 impl<S: VaultStorage> StructureVaultReader<S> {
     /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
     /// state prefixes, conformational hinge RMSD, and an optional 3D [`pvault_3d::ConstellationSpec`]
-    /// directly on a `.p3d` chain or domain slice.
+    /// directly on a `.p3d` chain or domain slice (`INV-GEOM-COORD-PROJECTION-1`).
     pub fn measure_chain_geometry_with_constellation(
         &self,
         selector: &str,
@@ -199,32 +317,12 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         constellation: Option<&pvault_3d::ConstellationSpec>,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let parsed = P3dChainSelector::parse(selector)
-            .ok_or_else(|| anyhow::anyhow!("Invalid or empty .p3d chain selector '{selector}'"))?;
-        let mut report = self.measure_chain_geometry_by_selector(parsed, contact_pairs)?;
-        if let Some(spec) = constellation {
-            let resolved = self.resolve_and_load_chain_by_p3d_selector(parsed)?;
-            let span_start_0based = resolved.span.start().get();
-            let gap_runs = &resolved.ensemble.state0.gap_runs;
-            if spec.matches_stage1_residues_with_gaps(
-                &resolved.residues,
-                span_start_0based,
-                gap_runs,
-            ) {
-                let atoms = resolved
-                    .ensemble
-                    .state0
-                    .reconstruct_full(&resolved.residues)?;
-                report.constellation_matches = spec
-                    .evaluate_stage2_match_with_gaps(
-                        &resolved.residues,
-                        &atoms,
-                        span_start_0based,
-                        gap_runs,
-                    )
-                    .unwrap_or_default();
-            }
-        }
-        Ok(report)
+            .ok_or_else(|| GeometryCoordError::InvalidSelectorSyntax(selector.to_owned()))?;
+        self.measure_chain_geometry_by_selector_with_constellation(
+            parsed,
+            contact_pairs,
+            constellation,
+        )
     }
 
     /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
@@ -234,21 +332,53 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         selector: P3dChainSelector<'_>,
         contact_pairs: &[ResidueContactQuery],
     ) -> anyhow::Result<Geometry3dReportDto> {
+        self.measure_chain_geometry_by_selector_with_constellation(selector, contact_pairs, None)
+    }
+
+    fn measure_chain_geometry_by_selector_with_constellation(
+        &self,
+        selector: P3dChainSelector<'_>,
+        contact_pairs: &[ResidueContactQuery],
+        constellation: Option<&pvault_3d::ConstellationSpec>,
+    ) -> anyhow::Result<Geometry3dReportDto> {
         let resolved = self.resolve_and_load_chain_by_p3d_selector(selector)?;
-        let mut report = evaluate_3d_geometry_report(
-            resolved.chain_id.get(),
-            resolved.accession,
-            &resolved.residues,
-            &resolved.ensemble,
-            Some(&resolved.states_3di),
+        let origin_0based = resolved.span.start().get();
+        let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+            seq_id: resolved.chain_id.get(),
+            accession: resolved.accession,
+            origin_0based,
+            seq_residues: &resolved.residues,
+            ensemble: &resolved.ensemble,
+            precomputed_3di: Some(&resolved.states_3di),
             contact_pairs,
-        )?;
+            col_entropies: None,
+            raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
+        })?;
         report.bound_cofactors = resolved
             .bound_cofactors
             .iter()
             .map(|c| c.as_str().to_owned())
             .collect();
-        report.cofactor_contact_positions = resolved.cofactor_contact_positions;
+        if let Some(spec) = constellation
+            && spec.matches_stage1_residues_with_gaps(
+                &resolved.residues,
+                origin_0based,
+                &report.polymer_gap_runs,
+            )
+        {
+            let atoms = resolved
+                .ensemble
+                .state0
+                .reconstruct_full(&resolved.residues)?;
+            report.constellation_matches = spec
+                .evaluate_stage2_match_with_gaps(
+                    &resolved.residues,
+                    &atoms,
+                    origin_0based,
+                    &report.polymer_gap_runs,
+                )
+                .unwrap_or_default();
+        }
         Ok(report)
     }
 
@@ -430,10 +560,76 @@ mod tests {
 
         let p_oob = ResidueContactQuery::from_1based(1, 7)
             .ok_or_else(|| anyhow::anyhow!("expected non-zero 1-based pair"))?;
-        assert!(
+        let oob_err =
             evaluate_3d_geometry_report(1, "TEST_1".to_owned(), &seq, &ensemble, None, &[p_oob])
-                .is_err()
+                .expect_err("oob must fail");
+        assert_eq!(
+            oob_err.downcast_ref::<GeometryCoordError>(),
+            Some(&GeometryCoordError::OutOfCanonicalSpan {
+                requested_1based: 7,
+                span_start_1based: 1,
+                span_end_1based: 6,
+            })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_rebased_geometry_report_gap_inversion_and_homogeneous_canonical_coords()
+    -> anyhow::Result<()> {
+        let seq = vec![Residue::C; 12];
+        let atoms = synthesize_ideal_backbone(&seq, &[(-1.0, -0.8, core::f32::consts::PI); 12]);
+        let mut state0 = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None)?;
+        // Origin 694 (1-based 695), 12 modeled atoms with a 6-residue missing loop at atom_idx = 6
+        // -> modeled 1-based positions: 695..=700 (atoms 0..6) and 707..=712 (atoms 6..12), gap 701..=706!
+        state0.gap_runs = vec![PolymerGapRun::new(6, 6)];
+        let ensemble = StoredEnsemble3D {
+            state0,
+            variant_deltas: Vec::new(),
+        };
+
+        let gap_pair = ResidueContactQuery::from_1based(695, 703).expect("valid pair");
+        let gap_err = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+            seq_id: 42,
+            accession: "1M17_A".to_owned(),
+            origin_0based: 694,
+            seq_residues: &seq,
+            ensemble: &ensemble,
+            precomputed_3di: None,
+            contact_pairs: &[gap_pair],
+            col_entropies: None,
+            raw_cofactor_contacts_0based: &[0, 6],
+        })
+        .expect_err("gap residue must return UnmodeledPolymerGap");
+        assert_eq!(
+            gap_err.downcast_ref::<GeometryCoordError>(),
+            Some(&GeometryCoordError::UnmodeledPolymerGap {
+                requested_1based: 703,
+                gap_start_1based: 701,
+                gap_end_1based: 706,
+            })
+        );
+
+        let valid_pair = ResidueContactQuery::from_1based(695, 707).expect("valid pair");
+        let report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+            seq_id: 42,
+            accession: "1M17_A".to_owned(),
+            origin_0based: 694,
+            seq_residues: &seq,
+            ensemble: &ensemble,
+            precomputed_3di: None,
+            contact_pairs: &[valid_pair],
+            col_entropies: None,
+            raw_cofactor_contacts_0based: &[0, 6],
+        })?;
+        assert_eq!(report.seq_len, 12);
+        assert_eq!(
+            report.canonical_span,
+            CanonicalSpan1::from_raw_1based(695, 712)
+        );
+        assert_eq!(report.pair_distances[0].r1, 695);
+        assert_eq!(report.pair_distances[0].r2, 707);
+        assert_eq!(report.cofactor_contact_positions, vec![695, 707]);
         Ok(())
     }
 }

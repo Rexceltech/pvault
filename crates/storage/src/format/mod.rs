@@ -443,7 +443,9 @@ pub fn validate_sidecar_header<'a>(
 }
 
 pub use crate::pdom::{
-    DomainSidecarView, build_dom_sidecar_bytes_with_proteins, extract_uniprot_protein_stem,
+    DomainSidecarView, PdomUpgradeStats, build_dom_sidecar_bytes_with_proteins,
+    extract_uniprot_protein_stem, is_canonical_uniprot_accession, resolve_canonical_protein_stem,
+    upgrade_pdom_sidecar_atomic, write_pdom_sidecar_atomic,
 };
 
 /// Rounds `val` up to the next multiple of `align` (`align` must be a power of two).

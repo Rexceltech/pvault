@@ -28,7 +28,7 @@ use super::eval::{
     or_eval_order_for_branches,
 };
 use super::optimizer::optimize_filter_expr;
-use crate::service::{MetadataFilterSpec, SMALL_P3D_VAULT_CHAIN_CAP, VaultService};
+use crate::service::{MetadataFilterSpec, VaultService};
 
 /// Closed top-level execution strategy selected for a `WHERE` expression (`Option<T>` is 1 byte).
 #[repr(u8)]
@@ -317,7 +317,7 @@ fn classify_top_level_plan<S: VaultStorage>(
         return (ExplainTopLevelStrategy::AllUniverse, None, Vec::new());
     }
     if svc.universe_mask.is_none()
-        && p3d_num_chains > u64::try_from(SMALL_P3D_VAULT_CHAIN_CAP).unwrap_or(256)
+        && p3d_num_chains > 0
         && svc.prebuilt_p3d_join_bitmaps().is_some()
         && is_has_3d_ensemble_or_clusters(expr)
     {

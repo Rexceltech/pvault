@@ -1154,6 +1154,17 @@ impl crate::metadata::MetadataIndex {
         } else {
             collect_prefix(bare);
         }
+        let canon_ac = crate::pdom::extract_uniprot_protein_stem(query_stem);
+        if !canon_ac.is_empty()
+            && canon_ac != bare
+            && crate::pdom::is_canonical_uniprot_accession(canon_ac)
+        {
+            collect_prefix(canon_ac);
+            for uniref_prefix in ["UniRef100_", "UniRef90_", "UniRef50_", "sp|", "tr|"] {
+                let prefixed = format!("{uniref_prefix}{canon_ac}");
+                collect_prefix(&prefixed);
+            }
+        }
         if filtered.len() < max_hits && bare.len() >= 3 {
             let pipe = self.uniprot_pipe_prefix_presence();
             if pipe.has_sp_pipe || pipe.has_tr_pipe {

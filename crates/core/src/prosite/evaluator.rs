@@ -1535,22 +1535,14 @@ impl PrositePattern {
         out
     }
 
-    /// Scans an unpacked `&[Residue]` slice, returning the 0-based ending position of the first match.
+    /// Scans a [`crate::types::PolypeptideSlice`] and returns the 0-based ending position of the
+    /// first match, skipping any anchored branch whose required biological terminus is not intact
+    /// (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-TERMINUS-QUERY-PRE-POLARITY-3`).
     #[inline]
     #[must_use]
-    pub fn find_first(&self, seq: &[Residue]) -> Option<usize> {
-        self.find_first_with_termini(seq, crate::types::SequenceTermini::BOTH_INTACT)
-    }
-
-    /// Terminus-aware `find_first` (`INV-TERMINUS-QUERY-PRE-POLARITY-3`): skips any anchored branch
-    /// whose required biological terminus is not intact in `termini`.
-    #[inline]
-    #[must_use]
-    pub fn find_first_with_termini(
-        &self,
-        seq: &[Residue],
-        termini: crate::types::SequenceTermini,
-    ) -> Option<usize> {
+    pub fn find_first(&self, slice: crate::types::PolypeptideSlice<'_>) -> Option<usize> {
+        let seq = slice.residues();
+        let termini = slice.termini();
         if seq.len() < self.min_len {
             return None;
         }
@@ -1588,21 +1580,13 @@ impl PrositePattern {
         None
     }
 
-    /// Scans an unpacked `&[Residue]` slice and returns all 1-based inclusive [`MotifSpan`]
-    /// intervals matching the compiled PROSITE or ELM pattern assuming `SequenceTermini::BOTH_INTACT`.
-    #[inline]
+    /// Scans a [`crate::types::PolypeptideSlice`] and returns all 1-based inclusive [`MotifSpan`]
+    /// intervals matching the compiled PROSITE or ELM pattern (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`,
+    /// `INV-TERMINUS-QUERY-PRE-POLARITY-3`).
     #[must_use]
-    pub fn find_all_spans(&self, seq: &[Residue]) -> Vec<MotifSpan> {
-        self.find_all_spans_with_termini(seq, crate::types::SequenceTermini::BOTH_INTACT)
-    }
-
-    /// Terminus-aware `find_all_spans` (`INV-TERMINUS-QUERY-PRE-POLARITY-3`).
-    #[must_use]
-    pub fn find_all_spans_with_termini(
-        &self,
-        seq: &[Residue],
-        termini: crate::types::SequenceTermini,
-    ) -> Vec<MotifSpan> {
+    pub fn find_all_spans(&self, slice: crate::types::PolypeptideSlice<'_>) -> Vec<MotifSpan> {
+        let seq = slice.residues();
+        let termini = slice.termini();
         let mut spans = Vec::new();
         if seq.len() < self.min_len {
             return spans;
@@ -1644,22 +1628,13 @@ impl PrositePattern {
         spans
     }
 
-    /// Returns `true` if `seq` matches the compiled PROSITE or ELM motif assuming `SequenceTermini::BOTH_INTACT`.
+    /// Returns `true` if `slice` matches the compiled PROSITE or ELM motif under its biological
+    /// terminus provenance (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-TERMINUS-QUERY-PRE-POLARITY-3`).
     #[inline]
     #[must_use]
-    pub fn is_match(&self, seq: &[Residue]) -> bool {
-        self.is_match_with_termini(seq, crate::types::SequenceTermini::BOTH_INTACT)
-    }
-
-    /// Terminus-aware `is_match` (`INV-TERMINUS-QUERY-PRE-POLARITY-3`): an anchored branch matches
-    /// only when its required biological terminus is intact in `termini`.
-    #[inline]
-    #[must_use]
-    pub fn is_match_with_termini(
-        &self,
-        seq: &[Residue],
-        termini: crate::types::SequenceTermini,
-    ) -> bool {
+    pub fn is_match(&self, slice: crate::types::PolypeptideSlice<'_>) -> bool {
+        let seq = slice.residues();
+        let termini = slice.termini();
         if seq.len() < self.min_len {
             return false;
         }

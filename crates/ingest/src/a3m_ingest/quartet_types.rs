@@ -1404,7 +1404,9 @@ pub(crate) fn encode_unified_spool_payload(
     let final_acc_bytes = norm_acc_cow.as_bytes();
     let acc_len = u16::try_from(final_acc_bytes.len()).unwrap_or(u16::MAX);
 
-    let full_biophys = RawSeqBiophys::from_residues(residues);
+    let full_biophys = RawSeqBiophys::from_polypeptide(
+        pvault_core::types::PolypeptideSlice::full_length(residues),
+    );
     pack_residues_5bit(residues, packed_seq_scratch);
 
     let total_byte_len = UNIFIED_SPOOL_RECORD_PREFIX_BYTES

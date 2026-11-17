@@ -434,24 +434,14 @@ pub struct BiophysicsSummaryDto {
 }
 
 impl BiophysicsSummaryDto {
-    /// Computes all 19 1D biophysical and construct topology metrics from an unpacked `residues`
-    /// slice assuming intact biological termini (`SequenceTermini::BOTH_INTACT`).
-    #[inline]
+    /// Computes all 19 1D biophysical and construct topology metrics from a [`crate::types::PolypeptideSlice`]
+    /// carrying explicit biological terminus provenance (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
     #[must_use]
-    pub fn from_residues(residues: &[Residue]) -> Self {
-        Self::from_residues_with_termini(residues, crate::types::SequenceTermini::BOTH_INTACT)
-    }
-
-    /// Computes all 19 1D biophysical and construct topology metrics from an unpacked `residues`
-    /// slice under explicit [`crate::types::SequenceTermini`] provenance (`INV-TERMINUS-BIOPHYS-GATING-2`).
-    #[must_use]
-    pub fn from_residues_with_termini(
-        residues: &[Residue],
-        termini: crate::types::SequenceTermini,
-    ) -> Self {
+    pub fn from_polypeptide(slice: crate::types::PolypeptideSlice<'_>) -> Self {
+        let residues = slice.residues();
         let comp = AaComposition::from_residues(residues);
         let max_h19 = max_hydropathy_window_19(residues);
-        let topo = eval_construct_topology_residues_with_termini(residues, termini);
+        let topo = eval_construct_topology_residues(slice);
         comp.to_summary_dto_with_topology(max_h19, topo)
     }
 

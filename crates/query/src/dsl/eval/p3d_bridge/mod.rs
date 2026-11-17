@@ -7,15 +7,12 @@ pub(in crate::dsl) use bitset::P3dPredicateSplit;
 
 use std::borrow::Cow;
 
-use bytes::Bytes;
-use pvault_core::types::{ClusterId, Residue, SeqHash64, SeqId};
+use pvault_core::types::{Residue, SeqId};
 use pvault_storage::metadata::MonotonicRunBitmap;
 use roaring::RoaringBitmap;
 
-use crate::reader::CentroidProfile;
 use crate::service::{ConformationFilter, VaultService};
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::CrossTableJoinKey;
 
 /// Pre-condition guarantee on `base` passed to [`P3dCandidateScope::resolve`] (`INV-P3D-KNOWN-ACC-SUBSET-12`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -123,10 +120,15 @@ impl<S: VaultStorage> VaultService<S> {
                 ConformationFilter::Without3dEnsemble => RoaringBitmap::new(),
             };
         }
-        let is_large_proteome_p3d = p3d.index_view().chains().len() > 256;
-        let cached_p3d = self.p3d_join_bitmaps();
-
-        if is_large_proteome_p3d && let Some(join_idx) = cached_p3d {
+        if self.requires_p3d_join_sidecar() {
+            let Some(join_idx) = self.p3d_join_bitmaps() else {
+                return match conf_filter {
+                    ConformationFilter::With3dEnsemble => RoaringBitmap::new(),
+                    ConformationFilter::Without3dEnsemble => candidates
+                        .cloned()
+                        .unwrap_or_else(|| self.full_universe_bitmap()),
+                };
+            };
             let is_universe_cands = match (candidates, self.universe_mask.as_deref()) {
                 (None, _) => true,
                 (Some(c), Some(u)) => core::ptr::eq(c, u),
@@ -152,38 +154,21 @@ impl<S: VaultStorage> VaultService<S> {
             &owned_universe
         };
 
-        let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
-        let mut seq_scratch: Vec<Residue> = Vec::new();
+        let mut run_entries = Vec::new();
+        let mut scratch_seq: Vec<Residue> = Vec::new();
+        let mut scratch_chain: Vec<Residue> = Vec::new();
         let mut refined = MonotonicRunBitmap::new();
 
         for raw_id in base {
-            if let Some(seq_id) = SeqId::new(raw_id)
-                && let Some(entry) = self.reader().seq_entry(seq_id)
-            {
-                let direct_3d = cached_p3d.is_some_and(|j| j.acc_matches.contains(raw_id))
-                    || self
-                        .reader()
-                        .metadata()
-                        .get_accession(seq_id)
-                        .is_ok_and(|acc| {
-                            !p3d.resolve_matching_chain_ids_for_accession(&acc, entry.seq_len)
-                                .is_empty()
-                        });
-                let actual_3d = direct_3d
-                    || (cached_p3d
-                        .is_some_and(|j| j.chain_lengths.contains(u32::from(entry.seq_len)))
-                        && self
-                            .reader()
-                            .decode_sequence_with_cluster_cache(
-                                seq_id,
-                                &mut cluster_cache,
-                                &mut seq_scratch,
-                            )
-                            .is_ok()
-                        && p3d.contains_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                            &seq_scratch,
-                        ))));
-                if conf_filter.matches(actual_3d) {
+            if let Some(seq_id) = SeqId::new(raw_id) {
+                self.certify_exempt_p3d_entries_for_seq(
+                    p3d,
+                    seq_id,
+                    &mut run_entries,
+                    &mut scratch_seq,
+                    &mut scratch_chain,
+                );
+                if conf_filter.matches(!run_entries.is_empty()) {
                     refined.push_monotonic(raw_id);
                 }
             }

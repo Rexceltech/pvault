@@ -610,22 +610,13 @@ impl RawSeqBiophys {
         crate::types::unpack_topology_sp(self.topology_q)
     }
 
-    /// Computes the 14-byte [`RawSeqBiophys`] record from an unpacked `residues` slice assuming
-    /// intact biological termini (`SequenceTermini::BOTH_INTACT`).
-    #[inline]
+    /// Computes the 14-byte [`RawSeqBiophys`] record from a [`crate::types::PolypeptideSlice`]
+    /// carrying explicit [`crate::types::SequenceTermini`] provenance (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`):
+    /// runs von Heijne `signal_peptide_cleavage_pos` excision **iff** `slice.termini().has_intact_n_term()`.
     #[must_use]
-    pub fn from_residues(residues: &[Residue]) -> Self {
-        Self::from_residues_with_termini(residues, crate::types::SequenceTermini::BOTH_INTACT)
-    }
-
-    /// Computes the 14-byte [`RawSeqBiophys`] record from an unpacked `residues` slice under
-    /// explicit [`crate::types::SequenceTermini`] provenance (`INV-TERMINUS-BIOPHYS-GATING-2`):
-    /// runs von Heijne `signal_peptide_cleavage_pos` excision **iff** `termini.has_intact_n_term()`.
-    #[must_use]
-    pub fn from_residues_with_termini(
-        residues: &[Residue],
-        termini: crate::types::SequenceTermini,
-    ) -> Self {
+    pub fn from_polypeptide(slice: crate::types::PolypeptideSlice<'_>) -> Self {
+        let residues = slice.residues();
+        let termini = slice.termini();
         let (comp, canon_len, max_hydro_19) = scan_composition_and_hydro_w19(residues);
         let total_len = canon_len + u32::from(comp.non_canonical);
         let cys = u8::try_from(comp.cys_count()).unwrap_or(255);

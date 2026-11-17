@@ -8,37 +8,40 @@ use super::VaultService;
 use super::p3d_join_cache::P3dJoinEntry;
 use core::num::{NonZeroU16, NonZeroU32};
 use pvault_core::types::{
-    P3dChainId, PolymerGapRun, RawP3dChainEntry, Residue, SeqId, SoaStructure3dView,
+    P3dChainId, PolymerGapRun, RawP3dChainEntry, Residue, SeqHash64, SeqId, SoaStructure3dView,
     StructureSource,
 };
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::P3dCanonicalSpan;
+use pvault_storage::p3d::{
+    AccessionDomainQuery, ChainHomologyMatchInput, CrossTableJoinKey, P3dCanonicalSpan,
+    certify_homologous_chain_window,
+};
 use rayon::prelude::*;
 
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Stage1AnchorState {
-    /// Full-origin non-experimental chain (`chain.span_start == 0 && !is_experimental`):
-    /// directly anchored at `cand_local_s0` with zero `.pvpack` decode.
-    VerifiedAnchored = 0,
-    /// Explicit canonical `ACC/s1-e1` domain range requiring Stage 2 residue verification
-    /// strictly at `cand_local_s0 .. cand_local_s0 + expected_len` (no `.windows` fallback).
-    NeedsResidueVerifyExplicitDomain = 1,
-    /// Un-ranged sequence requiring Stage 2 verification (`0..expected_len` or `.windows`).
-    NeedsResidueVerifyUnranged = 2,
-    /// Partial construct (`span_len < entry.seq_len`) on an un-ranged `.pvault` sequence.
-    UnanchoredSubfragment = 3,
+    /// Full-origin non-experimental gap-free chain (`chain.span_start == 0 && !is_experimental && gap_runs.is_empty()`):
+    /// directly certified as `EXACT_1D_EQUIV` at `cand_local_s0` with zero `.pvpack` decode.
+    VerifiedExact1dEquiv,
+    /// Candidate requiring Stage 2 `certify_homologous_chain_window` homology verification
+    /// (with optional explicit canonical `ACC/s1-e1` domain bounds).
+    NeedsStage2Verify {
+        explicit_domain: Option<(NonZeroU16, NonZeroU16)>,
+    },
 }
-
-const _: () = assert!(core::mem::size_of::<Option<Stage1AnchorState>>() == 1);
 
 impl Stage1AnchorState {
     #[inline]
     const fn needs_stage2(self) -> bool {
-        matches!(
-            self,
-            Self::NeedsResidueVerifyExplicitDomain | Self::NeedsResidueVerifyUnranged
-        )
+        matches!(self, Self::NeedsStage2Verify { .. })
+    }
+
+    #[inline]
+    const fn explicit_domain(self) -> Option<(NonZeroU16, NonZeroU16)> {
+        match self {
+            Self::VerifiedExact1dEquiv => None,
+            Self::NeedsStage2Verify { explicit_domain } => explicit_domain,
+        }
     }
 }
 
@@ -53,19 +56,28 @@ pub(super) struct Stage1JoinCandidate {
 
 impl Stage1JoinCandidate {
     #[inline]
-    const fn into_direct_entry(self) -> P3dJoinEntry {
+    pub(super) const fn state_sort_rank(self) -> u8 {
         match self.state {
-            Stage1AnchorState::VerifiedAnchored => P3dJoinEntry::anchored(
+            Stage1AnchorState::VerifiedExact1dEquiv => 0,
+            Stage1AnchorState::NeedsStage2Verify {
+                explicit_domain: Some(_),
+            } => 1,
+            Stage1AnchorState::NeedsStage2Verify {
+                explicit_domain: None,
+            } => 2,
+        }
+    }
+
+    #[inline]
+    const fn into_direct_entry(self) -> Option<P3dJoinEntry> {
+        match self.state {
+            Stage1AnchorState::VerifiedExact1dEquiv => Some(P3dJoinEntry::exact_1d_equiv(
                 self.pvault_seq_id,
                 self.chain_id,
                 self.cand_local_s0,
                 self.expected_len,
-            ),
-            Stage1AnchorState::NeedsResidueVerifyExplicitDomain
-            | Stage1AnchorState::NeedsResidueVerifyUnranged
-            | Stage1AnchorState::UnanchoredSubfragment => {
-                P3dJoinEntry::unanchored(self.pvault_seq_id, self.chain_id)
-            }
+            )),
+            Stage1AnchorState::NeedsStage2Verify { .. } => None,
         }
     }
 }
@@ -103,69 +115,47 @@ impl<S: VaultStorage> VaultService<S> {
                 return;
             }
             if let Some((s1, e1)) = pa.domain_range_1based {
-                if let Some(local_range) =
-                    chain_span.translate_1based_inclusive_with_gaps(probe.gap_runs, s1, e1)
+                if !needs_verify
+                    && let Some(local_range) =
+                        chain_span.translate_1based_inclusive_with_gaps(probe.gap_runs, s1, e1)
+                    && local_range.len() == usize::from(entry.seq_len)
+                    && let Ok(cand_local_s0) = u16::try_from(local_range.start)
                 {
-                    if local_range.len() != usize::from(entry.seq_len) {
-                        return;
-                    }
-                    let Ok(cand_local_s0) = u16::try_from(local_range.start) else {
-                        return;
-                    };
                     out.push(Stage1JoinCandidate {
                         pvault_seq_id: pvault_seq_id.get(),
                         chain_id: probe.chain_id,
                         cand_local_s0,
                         expected_len: entry.seq_len,
-                        state: if needs_verify {
-                            Stage1AnchorState::NeedsResidueVerifyExplicitDomain
-                        } else {
-                            Stage1AnchorState::VerifiedAnchored
-                        },
+                        state: Stage1AnchorState::VerifiedExact1dEquiv,
                     });
-                } else if has_gaps
-                    && let Some(sub_range) = chain_span.translate_1based_modeled_subspan_with_gaps(
-                        probe.gap_runs,
-                        s1,
-                        e1,
-                    )
-                    && !sub_range.is_empty()
-                {
-                    out.push(Stage1JoinCandidate {
-                        pvault_seq_id: pvault_seq_id.get(),
-                        chain_id: probe.chain_id,
-                        cand_local_s0: 0,
-                        expected_len: 0,
-                        state: Stage1AnchorState::UnanchoredSubfragment,
-                    });
+                    return;
                 }
-            } else if entry.seq_len == probe.span_len {
                 out.push(Stage1JoinCandidate {
                     pvault_seq_id: pvault_seq_id.get(),
                     chain_id: probe.chain_id,
                     cand_local_s0: 0,
                     expected_len: entry.seq_len,
-                    state: if needs_verify {
-                        Stage1AnchorState::NeedsResidueVerifyUnranged
-                    } else {
-                        Stage1AnchorState::VerifiedAnchored
+                    state: Stage1AnchorState::NeedsStage2Verify {
+                        explicit_domain: Some((s1, e1)),
                     },
                 });
-            } else if entry.seq_len < probe.span_len {
+            } else if !needs_verify && entry.seq_len == probe.span_len {
                 out.push(Stage1JoinCandidate {
                     pvault_seq_id: pvault_seq_id.get(),
                     chain_id: probe.chain_id,
                     cand_local_s0: 0,
                     expected_len: entry.seq_len,
-                    state: Stage1AnchorState::NeedsResidueVerifyUnranged,
+                    state: Stage1AnchorState::VerifiedExact1dEquiv,
                 });
             } else {
                 out.push(Stage1JoinCandidate {
                     pvault_seq_id: pvault_seq_id.get(),
                     chain_id: probe.chain_id,
                     cand_local_s0: 0,
-                    expected_len: 0,
-                    state: Stage1AnchorState::UnanchoredSubfragment,
+                    expected_len: entry.seq_len,
+                    state: Stage1AnchorState::NeedsStage2Verify {
+                        explicit_domain: None,
+                    },
                 });
             }
         });
@@ -200,6 +190,79 @@ impl<S: VaultStorage> VaultService<S> {
             .collect()
     }
 
+    fn push_primary_p3d_acc_record(
+        cfg: P3dSortedProbeSweepConfig<'_>,
+        p3d_seq_id: SeqId,
+        acc: &str,
+        bucket_records: &mut P3dBucketAccArena,
+        saw_pipe_primary: &mut bool,
+    ) {
+        let idx = p3d_seq_id.get() as usize;
+        let (Some(chain_id), Some(chain_entry)) = (
+            (idx < cfg.chains.len())
+                .then(|| P3dChainId::new(p3d_seq_id.get()))
+                .flatten(),
+            cfg.chains.get(idx),
+        ) else {
+            return;
+        };
+        let Some(span_len) = NonZeroU16::new(chain_entry.span_len) else {
+            return;
+        };
+        let is_experimental = cfg
+            .soa_3d
+            .source(idx)
+            .is_some_and(StructureSource::is_experimental)
+            || !cfg.soa_3d.chain_gap_runs(idx).is_empty();
+        if acc.starts_with("sp|") || acc.starts_with("tr|") {
+            *saw_pipe_primary = true;
+            let pa = pvault_storage::p3d::AccessionDomainQuery::parse(acc);
+            bucket_records.push(
+                chain_id,
+                chain_entry.span_start,
+                span_len,
+                is_experimental,
+                pa.bare_accession,
+            );
+            if cfg.probe_bare_stems
+                && pa.stem_without_range != pa.bare_accession
+                && cfg
+                    .p3d_meta
+                    .family_name_by_index(idx)
+                    .is_none_or(str::is_empty)
+            {
+                bucket_records.push(
+                    chain_id,
+                    chain_entry.span_start,
+                    span_len,
+                    is_experimental,
+                    pa.stem_without_range,
+                );
+            }
+        } else {
+            bucket_records.push(
+                chain_id,
+                chain_entry.span_start,
+                span_len,
+                is_experimental,
+                acc,
+            );
+            if let Some(rest) = acc.strip_prefix("AF-").or_else(|| acc.strip_prefix("af-")) {
+                let af_ac = rest.split('-').next().unwrap_or("");
+                if !af_ac.is_empty() && af_ac != acc {
+                    *saw_pipe_primary = true;
+                    bucket_records.push(
+                        chain_id,
+                        chain_entry.span_start,
+                        span_len,
+                        is_experimental,
+                        af_ac,
+                    );
+                }
+            }
+        }
+    }
+
     fn build_p3d_bucket_acc_arena(cfg: P3dSortedProbeSweepConfig<'_>) -> P3dBucketAccArena {
         let p3d_buckets = cfg.p3d_meta.bucket_count();
         let mut bucket_records = P3dBucketAccArena {
@@ -210,57 +273,13 @@ impl<S: VaultStorage> VaultService<S> {
         for b_idx in 0..p3d_buckets {
             cfg.p3d_meta
                 .for_each_accession_in_bucket(b_idx, |p3d_seq_id, acc| {
-                    let idx = p3d_seq_id.get() as usize;
-                    let (Some(chain_id), Some(chain_entry)) = (
-                        (idx < cfg.chains.len())
-                            .then(|| P3dChainId::new(p3d_seq_id.get()))
-                            .flatten(),
-                        cfg.chains.get(idx),
-                    ) else {
-                        return;
-                    };
-                    let Some(span_len) = NonZeroU16::new(chain_entry.span_len) else {
-                        return;
-                    };
-                    let is_experimental = cfg
-                        .soa_3d
-                        .source(idx)
-                        .is_some_and(StructureSource::is_experimental)
-                        || !cfg.soa_3d.chain_gap_runs(idx).is_empty();
-                    if acc.starts_with("sp|") || acc.starts_with("tr|") {
-                        saw_pipe_primary = true;
-                        let pa = pvault_storage::p3d::AccessionDomainQuery::parse(acc);
-                        bucket_records.push(
-                            chain_id,
-                            chain_entry.span_start,
-                            span_len,
-                            is_experimental,
-                            pa.bare_accession,
-                        );
-                        if cfg.probe_bare_stems
-                            && pa.stem_without_range != pa.bare_accession
-                            && cfg
-                                .p3d_meta
-                                .family_name_by_index(idx)
-                                .is_none_or(str::is_empty)
-                        {
-                            bucket_records.push(
-                                chain_id,
-                                chain_entry.span_start,
-                                span_len,
-                                is_experimental,
-                                pa.stem_without_range,
-                            );
-                        }
-                    } else {
-                        bucket_records.push(
-                            chain_id,
-                            chain_entry.span_start,
-                            span_len,
-                            is_experimental,
-                            acc,
-                        );
-                    }
+                    Self::push_primary_p3d_acc_record(
+                        cfg,
+                        p3d_seq_id,
+                        acc,
+                        &mut bucket_records,
+                        &mut saw_pipe_primary,
+                    );
                 });
         }
         let primary_only_len = bucket_records.spans.len();
@@ -552,7 +571,7 @@ impl<S: VaultStorage> VaultService<S> {
             return candidates
                 .iter()
                 .copied()
-                .map(Stage1JoinCandidate::into_direct_entry)
+                .filter_map(Stage1JoinCandidate::into_direct_entry)
                 .collect();
         }
         let _seq_guard = (candidates.len() > 16_384)
@@ -574,6 +593,90 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    pub(super) fn append_small_vault_certified_seq_hash_joins(
+        &self,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        chains: &[RawP3dChainEntry],
+        matched_pairs: &mut Vec<P3dJoinEntry>,
+    ) {
+        let Some(table) = p3d.packed_residue_table() else {
+            return;
+        };
+        let soa_3d = p3d.index_view().soa_3d();
+        let num_seqs = self.reader.metadata().num_seqs();
+        let mut scratch = Stage2DecodeScratch::default();
+        let mut added = false;
+
+        let mut already_joined = roaring::RoaringBitmap::new();
+        for e in matched_pairs.iter() {
+            already_joined.insert(e.pvault_seq_id);
+        }
+
+        for raw_sid in 0..num_seqs {
+            if already_joined.contains(raw_sid) {
+                continue;
+            }
+            let Some(sid) = SeqId::new(raw_sid) else {
+                continue;
+            };
+            let Some(se) = self.reader.seq_entry(sid) else {
+                continue;
+            };
+            if se.seq_len == 0 || !scratch.ensure_decoded(&self.reader, sid, se.seq_len) {
+                continue;
+            }
+            let hash = SeqHash64::compute(&scratch.seq_residues);
+            let hash_cids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(hash));
+            if hash_cids.is_empty() {
+                continue;
+            }
+            let explicit_domain = self
+                .reader
+                .metadata()
+                .get_accession(sid)
+                .ok()
+                .and_then(|acc| AccessionDomainQuery::parse(&acc).domain_range_1based);
+            for cid in hash_cids {
+                if matched_pairs
+                    .iter()
+                    .any(|e| e.pvault_seq_id == raw_sid && e.chain_id == cid)
+                {
+                    continue;
+                }
+                let c_idx = cid.get() as usize;
+                let Some(chain) = chains.get(c_idx) else {
+                    continue;
+                };
+                let Some(slice) = table.resolve_residue_slice(cid, 0, chain.span_len) else {
+                    continue;
+                };
+                if !slice.unpack_into(&mut scratch.chain_residues) {
+                    continue;
+                }
+                let gap_runs = soa_3d.chain_gap_runs(c_idx);
+                let is_experimental = soa_3d
+                    .source(c_idx)
+                    .is_some_and(StructureSource::is_experimental);
+                if let Some(certified) = certify_homologous_chain_window(ChainHomologyMatchInput {
+                    target_seq: &scratch.seq_residues,
+                    explicit_domain_1based: explicit_domain,
+                    chain_residues: &scratch.chain_residues,
+                    chain_span_start_0based: chain.span_start,
+                    chain_gap_runs: gap_runs,
+                    is_experimental,
+                }) {
+                    matched_pairs.push(P3dJoinEntry::from_certified(raw_sid, cid, certified));
+                    added = true;
+                }
+            }
+        }
+        if added {
+            matched_pairs.sort_unstable_by_key(|e| (e.pvault_seq_id, e.chain_id.get()));
+            matched_pairs
+                .dedup_by(|a, b| a.pvault_seq_id == b.pvault_seq_id && a.chain_id == b.chain_id);
+        }
+    }
+
     fn anchor_p3d_join_chunk(
         &self,
         chunk: &[Stage1JoinCandidate],
@@ -583,8 +686,8 @@ impl<S: VaultStorage> VaultService<S> {
         let mut scratch = Stage2DecodeScratch::default();
 
         for &cand in chunk {
-            if !cand.state.needs_stage2() {
-                out.push(cand.into_direct_entry());
+            if let Some(direct) = cand.into_direct_entry() {
+                out.push(direct);
                 continue;
             }
             if let Some(entry) = self.resolve_stage2_join_candidate(cand, ctx, &mut scratch) {
@@ -607,89 +710,32 @@ impl<S: VaultStorage> VaultService<S> {
         if pv_entry.seq_len == 0 || chain.span_len == 0 {
             return None;
         }
-        if pv_entry.seq_len > chain.span_len {
-            return Some(P3dJoinEntry::unanchored(cand.pvault_seq_id, cand.chain_id));
+        let table = ctx.p3d_table?;
+        if !scratch.ensure_decoded(&self.reader, seq_id, pv_entry.seq_len) {
+            return None;
+        }
+        let slice = table.resolve_residue_slice(cand.chain_id, 0, chain.span_len)?;
+        if !slice.unpack_into(&mut scratch.chain_residues) {
+            return None;
         }
         let gap_runs = ctx.soa_3d.chain_gap_runs(c_idx);
-        let has_any_chain_breaks = !gap_runs.is_empty();
-        let needs_verify = chain.span_start > 0
-            || has_any_chain_breaks
-            || ctx
-                .soa_3d
-                .source(c_idx)
-                .is_some_and(StructureSource::is_experimental);
-        if cand.state == Stage1AnchorState::NeedsResidueVerifyUnranged
-            && !needs_verify
-            && pv_entry.seq_len == chain.span_len
-        {
-            return Some(P3dJoinEntry::anchored(
-                cand.pvault_seq_id,
-                cand.chain_id,
-                0,
-                pv_entry.seq_len,
-            ));
-        }
-
-        let Some(table) = ctx.p3d_table else {
-            return Some(P3dJoinEntry::unanchored(cand.pvault_seq_id, cand.chain_id));
-        };
-        if !scratch.ensure_decoded(&self.reader, seq_id, pv_entry.seq_len) {
-            return Some(P3dJoinEntry::unanchored(cand.pvault_seq_id, cand.chain_id));
-        }
-
-        if cand.state == Stage1AnchorState::NeedsResidueVerifyExplicitDomain {
-            if pv_entry.seq_len == cand.expected_len
-                && let Some(slice) =
-                    table.resolve_residue_slice(cand.chain_id, cand.cand_local_s0, pv_entry.seq_len)
-                && slice.unpack_into(&mut scratch.chain_residues)
-                && scratch.chain_residues == scratch.seq_residues
-            {
-                return Some(P3dJoinEntry::anchored(
-                    cand.pvault_seq_id,
-                    cand.chain_id,
-                    cand.cand_local_s0,
-                    pv_entry.seq_len,
-                ));
-            }
-            return Some(P3dJoinEntry::unanchored(cand.pvault_seq_id, cand.chain_id));
-        }
-
-        if let Some(slice) = table.resolve_residue_slice(cand.chain_id, 0, chain.span_len)
-            && slice.unpack_into(&mut scratch.chain_residues)
-            && scratch.chain_residues.len() >= scratch.seq_residues.len()
-        {
-            if pv_entry.seq_len == chain.span_len {
-                if !has_any_chain_breaks && scratch.chain_residues == scratch.seq_residues {
-                    return Some(P3dJoinEntry::anchored(
-                        cand.pvault_seq_id,
-                        cand.chain_id,
-                        0,
-                        pv_entry.seq_len,
-                    ));
-                }
-            } else if let Some(pos) = scratch
-                .chain_residues
-                .windows(scratch.seq_residues.len())
-                .enumerate()
-                .find_map(|(pos, w)| {
-                    (w == scratch.seq_residues.as_slice()
-                        && !gap_runs.iter().any(|g| {
-                            (pos + 1..pos + scratch.seq_residues.len())
-                                .contains(&usize::from(g.atom_idx))
-                        }))
-                    .then_some(pos)
-                })
-                && let Ok(start_0based) = u16::try_from(pos)
-            {
-                return Some(P3dJoinEntry::anchored(
-                    cand.pvault_seq_id,
-                    cand.chain_id,
-                    start_0based,
-                    pv_entry.seq_len,
-                ));
-            }
-        }
-        Some(P3dJoinEntry::unanchored(cand.pvault_seq_id, cand.chain_id))
+        let is_experimental = ctx
+            .soa_3d
+            .source(c_idx)
+            .is_some_and(StructureSource::is_experimental);
+        let certified = certify_homologous_chain_window(ChainHomologyMatchInput {
+            target_seq: &scratch.seq_residues,
+            explicit_domain_1based: cand.state.explicit_domain(),
+            chain_residues: &scratch.chain_residues,
+            chain_span_start_0based: chain.span_start,
+            chain_gap_runs: gap_runs,
+            is_experimental,
+        })?;
+        Some(P3dJoinEntry::from_certified(
+            cand.pvault_seq_id,
+            cand.chain_id,
+            certified,
+        ))
     }
 }
 

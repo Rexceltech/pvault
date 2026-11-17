@@ -619,7 +619,7 @@ pub enum SidecarKind {
     MsaTopology = 1,
     /// `msa.pack`: Coalesced rANS member delta streams (`PVMSAPK2`).
     MsaDeltaPack = 2,
-    /// `dom.pdom`: Domain boundaries, Pfam family IDs, and tier bitmaps (`PVDOM20\0`).
+    /// `dom.pdom`: Domain boundaries, Pfam family IDs, normalized loci, and tier bitmaps (`PVDOM21\0`).
     DomainTable = 3,
     /// `desc.pdesc`: Prose-only block-Zstd descriptions (`PVDESC20`).
     ProseDescriptions = 4,
@@ -656,7 +656,7 @@ impl SidecarKind {
         match self {
             Self::MsaTopology => *b"PVMSA20\0",
             Self::MsaDeltaPack => *b"PVMSAPK2",
-            Self::DomainTable => *b"PVDOM20\0",
+            Self::DomainTable => *b"PVDOM21\0",
             Self::ProseDescriptions => *b"PVDESC20",
             Self::P3dJoinTable => *b"PVP3DJN1",
             Self::Structure3d => *b"PV3DSID2",
@@ -953,8 +953,12 @@ pub const PVSOA_BIOPHYS_MAGIC: [u8; 8] = *b"PVSOA21\0";
 /// retained strictly for fail-closed singleton `.p3d.p1d` inspection under `IgnoreMismatchForMerge`.
 pub const PVSOA20_LEGACY_MAGIC: [u8; 8] = *b"PVSOA20\0";
 
-/// 8-byte magic identifier for the Phase 2 Domain/Tier Sidecar (`"PVDOM20\0"`).
-pub const PVDOM_SIDECAR_MAGIC: [u8; 8] = *b"PVDOM20\0";
+/// 8-byte magic identifier for the Normalized Locus Domain/Tier Sidecar (`"PVDOM21\0"`, `INV-PDOM-LOCUS-COALESCE-1`).
+pub const PVDOM_SIDECAR_MAGIC: [u8; 8] = *b"PVDOM21\0";
+
+/// Legacy 8-byte magic identifier (`"PVDOM20\0"`), accepted solely as input by the zero-reingest
+/// `upgrade_pdom_sidecar_atomic` (`pvault refresh-pdom`) upgrader.
+pub const PVDOM20_LEGACY_MAGIC: [u8; 8] = *b"PVDOM20\0";
 
 /// Number of `1 B/seq` planar columns in `SoaBiophysView` (`16`).
 pub const BIOPHYS_SOA_COLUMN_COUNT: usize = BiophysicsColumnId::COUNT;
@@ -1083,11 +1087,89 @@ impl PfamTier {
 }
 
 /// Flag bit in [`RawDomSidecarDirectory::flags`] indicating that 64-byte-aligned trailing
-/// protein-to-domain CSR arrays (`seq_to_protein_id`, `protein_dom_offsets`, `protein_dom_seq_ids`)
-/// are present (`INV-PDOM-PROTEIN-CSR`, `RM-81`).
+/// normalized protein-to-locus-to-sequence CSR arrays are present (`INV-PDOM-LOCUS-COALESCE-1`).
 pub const PDOM_FLAG_PROTEIN_CSR: u32 = 1 << 0;
 
-/// 128-byte (`2 CPU cache lines`) internal directory header inside `dom.pdom` immediately following [`SidecarHeader`].
+/// Strongly-typed 0-based canonical domain locus ordinal inside `.pdom` (`PVDOM21`,
+/// `INV-PDOM-LOCUS-COALESCE-1`), decoupling deduplicated biological domain instances on a parent
+/// protein from `1..=3` multi-tier alignment rows (`Seed`, `Rp15`, `Rp35`).
+#[repr(transparent)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, bytemuck::Pod, bytemuck::Zeroable,
+)]
+pub struct DomainLocusId(pub u32);
+
+impl DomainLocusId {
+    /// Disk sentinel (`u32::MAX`) for sequences without a mapped protein/domain locus.
+    pub const UNMAPPED: Self = Self(u32::MAX);
+
+    /// Wraps a raw `u32` locus index, returning `None` if `raw == u32::MAX` (`UNMAPPED`).
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: u32) -> Option<Self> {
+        if raw == u32::MAX {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    /// Raw `u32` locus ordinal (`0..num_loci`, or `u32::MAX` if `UNMAPPED`).
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` iff this locus identifier equals [`Self::UNMAPPED`].
+    #[inline]
+    #[must_use]
+    pub const fn is_unmapped(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    /// Zero-cost `usize` index conversion.
+    #[inline]
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// 16-byte (`4` records per `64 B` cache line) precomputed canonical domain locus record inside
+/// `.pdom` (`PVDOM21`, `INV-PDOM-LOCUS-COALESCE-1`, `INV-INGEST-OVER-STARTUP`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RawCanonicalDomainLocus {
+    /// Pfam `FamilyId` (`0` when unmapped).
+    pub family_id: u32,
+    /// Highest-priority representative `SeqId` (`Seed` > `Rp15` > `Rp35` > longest span > lowest `(s, e, seq_id)`).
+    pub rep_seq_id: u32,
+    /// 1-based inclusive start on the parent canonical polypeptide (`0` iff un-ranged `[0, 0]`).
+    pub canonical_start_1based: u16,
+    /// 1-based inclusive end on the parent canonical polypeptide (`0` iff un-ranged `[0, 0]`).
+    pub canonical_end_1based: u16,
+    /// Bitwise OR of `tier_mask` across all coalesced member rows in this locus.
+    pub combined_tier_mask: u8,
+    /// Reserved zero padding (`[0; 3]`).
+    pub reserved: [u8; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<RawCanonicalDomainLocus>() == 16);
+const _: () = assert!(core::mem::align_of::<RawCanonicalDomainLocus>() == 4);
+
+impl RawCanonicalDomainLocus {
+    /// Returns the validated 1-based [`crate::types::Span1<crate::types::Canonical>`] (`[start..=end]`),
+    /// or `None` for un-ranged `[0, 0]` singleton loci.
+    #[inline]
+    #[must_use]
+    pub const fn canonical_span(&self) -> Option<crate::types::CanonicalSpan1> {
+        crate::types::Span1::from_raw_1based(self.canonical_start_1based, self.canonical_end_1based)
+    }
+}
+
+/// 128-byte (`2 CPU cache lines`) internal directory header inside `dom.pdom` (`PVDOM21`)
+/// immediately following [`SidecarHeader`].
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawDomSidecarDirectory {
@@ -1103,10 +1185,14 @@ pub struct RawDomSidecarDirectory {
     pub rp15_bitmap_len: u32,
     pub rp35_bitmap_len: u32,
     pub num_proteins: u32,
+    pub num_loci: u32,
+    pub reserved_u32: u32,
     pub seq_to_protein_id_offset: u64,
-    pub protein_dom_offsets_offset: u64,
-    pub protein_dom_seq_ids_offset: u64,
-    pub reserved: [u32; 8],
+    pub seq_to_locus_id_offset: u64,
+    pub protein_locus_offsets_offset: u64,
+    pub loci_offset: u64,
+    pub locus_seq_offsets_offset: u64,
+    pub locus_seq_ids_offset: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<RawDomSidecarDirectory>() == 128);

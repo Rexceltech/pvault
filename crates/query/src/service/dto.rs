@@ -430,6 +430,8 @@ pub struct SequenceLookupRecordDto {
     pub termini: TerminiFlagsDto,
     #[serde(default)]
     pub aligned_span: Option<AlignedSpanDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_span: Option<pvault_core::types::CanonicalSpan1>,
     pub conf_count: u16,
     #[serde(default)]
     pub has_3d: bool,

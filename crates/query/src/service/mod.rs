@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod dto;
 pub mod filter;
 pub mod overview;
+pub mod p3d_chain_filter;
 pub mod p3d_join_builder;
 pub mod p3d_join_cache;
 pub mod structure3d;
@@ -25,7 +26,9 @@ pub use crate::dsl::{
     PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric,
 };
 pub use crate::prosite::MatchedCatalogMotifDto;
-pub use crate::reader::{PrositeScanMode, ViolationSeverityTier};
+pub use crate::reader::{
+    P3dSearchFilterCtx, PrositeScanMode, Structural3DiSearchParams, ViolationSeverityTier,
+};
 pub use audit::{
     ChainSurfaceAuditDto, ChainViabilityDto, Cluster3dConstructEvalRequest, ClusterRescueEvalSpec,
     ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
@@ -45,7 +48,8 @@ pub use discovery::{
     federated_export_filtered_fasta, federated_filter_clusters_with_summary,
     federated_filter_metadata_with_summary, federated_lookup,
     federated_materialize_filtered_seq_page, federated_resolve_domain_architecture,
-    federated_search_3di_by_query_str, federated_search_homologs, federated_search_prosite,
+    federated_search_3di_by_query_str, federated_search_3di_with_params, federated_search_homologs,
+    federated_search_prosite,
 };
 pub use dto::{
     AlignedSpanDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto, ClusterInspectionDto,
@@ -69,11 +73,16 @@ pub use pvault_3d::{
 };
 pub use pvault_storage::p3d::{P3dStructuralQueryInput, P3dStructuralSearchHitDto};
 
+pub use p3d_chain_filter::{
+    collect_primary_and_domain_seq_ids_for_chain, collect_service_seq_ids_for_chains,
+    eval_p3d_chain_filter_expr, project_service_seq_bitmap_to_chains,
+    resolve_joined_accession_for_chain,
+};
 pub use p3d_join_cache::{
-    P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dChainToSeqMap, P3dJoinEntries, P3dJoinEntriesView,
-    P3dJoinEntry, P3dJoinLoadPolicy, P3dJoinParentStamp, P3dJoinSidecarRefreshStats,
-    p3djoin_companion_path, save_p3djoin_sidecar, try_load_p3djoin_sidecar,
-    try_save_p3djoin_sidecar,
+    CertifiedChainJoinWindow, P3D_JOIN_MAGIC, P3D_JOIN_VERSION, P3dChainToSeqMap, P3dJoinEntries,
+    P3dJoinEntriesView, P3dJoinEntry, P3dJoinFlags, P3dJoinLoadPolicy, P3dJoinParentStamp,
+    P3dJoinSidecarRefreshStats, p3djoin_companion_path, save_p3djoin_sidecar,
+    try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
 
 use crate::reader::VaultReader;
@@ -84,20 +93,14 @@ use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use roaring::RoaringBitmap;
 use std::sync::{Arc, OnceLock};
 
-/// Maximum `.p3d` chain count for which `P3dJoinIndex::chain_lengths` and the small-vault
-/// sequence-hash fallback are active (`INV-P3D-JOIN-CHAIN-LENGTHS-SMALL-ONLY`).
-pub(crate) const SMALL_P3D_VAULT_CHAIN_CAP: usize = 256;
-
 /// Precomputed cross-vault join index between a `.pvault` sequence vault and its companion `.p3d` structure vault.
 pub struct P3dJoinIndex {
-    /// Bitmap of `.pvault` `SeqId`s that have a matching `.p3d` structure chain.
+    /// Bitmap of `.pvault` `SeqId`s that have a certified homologous `.p3d` structure chain.
     pub acc_matches: RoaringBitmap,
-    /// Precomputed bitmap of `.pvault` `ClusterId`s that contain $\ge 1$ member with a matching `.p3d` chain (`INV-P3DJOIN-BIDIRECTIONAL`).
+    /// Precomputed bitmap of `.pvault` `ClusterId`s that contain $\ge 1$ member with a certified `.p3d` chain (`INV-P3DJOIN-BIDIRECTIONAL`).
     pub clusters_with_3d: RoaringBitmap,
-    /// Bitmap of `.p3d` chain lengths (`span_len`) present in the companion `.p3d` vault.
-    pub chain_lengths: RoaringBitmap,
-    /// Sorted `P3dJoinEntry` records (`(pvault_seq_id, chain_id)`) enabling $O(1)$ / L1-gallop `.p3d`
-    /// chain and 1D coordinate window resolution without decompressing Cold Header Pages or `.pvpack` deltas.
+    /// Sorted 16-byte `P3dJoinEntry` records (`(pvault_seq_id, chain_id)`) enabling $O(1)$ / L1-gallop `.p3d`
+    /// chain and certified 1D coordinate window resolution (`INV-P3DJOIN-BIJECTIVE-WINDOW-8`).
     pub seq_to_chain: P3dJoinEntries,
     /// Reverse mapping `chain_to_seq_id: [u32; p3d_num_chains]` (`u32::MAX` if unmapped) for `~2 ns` $O(1)$
     /// `P3dChainId -> SeqId` resolution (`INV-P3DJOIN-BIDIRECTIONAL`).
@@ -112,6 +115,127 @@ impl P3dJoinIndex {
     #[must_use]
     pub fn seq_id_for_chain(&self, chain_id: P3dChainId) -> Option<SeqId> {
         self.chain_to_seq_id.seq_id_for_chain(chain_id)
+    }
+
+    /// Resolves `chain_id` to its primary [`P3dJoinEntry`] in $O(\log K)$ (`~20 ns`) via `chain_to_seq_id` + binary search.
+    #[inline]
+    #[must_use]
+    pub fn primary_entry_for_chain(&self, chain_id: P3dChainId) -> Option<P3dJoinEntry> {
+        let sid = self.seq_id_for_chain(chain_id)?;
+        let raw_id = sid.get();
+        let mut idx = self.seq_to_chain.partition_point_seq_id(raw_id);
+        while let Some(entry) = self.seq_to_chain.entry_at(idx) {
+            if entry.pvault_seq_id != raw_id {
+                break;
+            }
+            if entry.chain_id == chain_id {
+                return Some(entry);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Projects a `.pvault` `SeqId` `RoaringBitmap` (intersected with `universe_mask` if present)
+    /// across all many-to-many runs in `seq_to_chain` into a `RoaringBitmap` of `P3dChainId`s.
+    #[must_use]
+    pub fn project_seq_bitmap_to_chains(
+        &self,
+        seq_bm: &RoaringBitmap,
+        universe_mask: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        let mut out = RoaringBitmap::new();
+        if seq_bm.is_empty() || self.acc_matches.is_empty() || self.seq_to_chain.is_empty() {
+            return out;
+        }
+        let mut active = seq_bm & &self.acc_matches;
+        if let Some(umask) = universe_mask {
+            active &= umask;
+        }
+        if active.is_empty() {
+            return out;
+        }
+        let mut cursor = 0usize;
+        match self.seq_to_chain.view() {
+            P3dJoinEntriesView::Decoded(entries) => {
+                for raw_id in active {
+                    let rem = &entries[cursor..];
+                    if rem.is_empty() {
+                        break;
+                    }
+                    cursor += P3dJoinEntries::gallop_find_decoded_slice(rem, raw_id);
+                    while cursor < entries.len() && entries[cursor].pvault_seq_id == raw_id {
+                        out.insert(entries[cursor].chain_id.get());
+                        cursor += 1;
+                    }
+                }
+            }
+            P3dJoinEntriesView::RawChunks(chunks) => {
+                for raw_id in active {
+                    let rem = &chunks[cursor..];
+                    if rem.is_empty() {
+                        break;
+                    }
+                    cursor += P3dJoinEntries::gallop_find_raw_chunks(rem, raw_id);
+                    while cursor < chunks.len()
+                        && P3dJoinEntry::seq_id_from_le_chunk(chunks[cursor]) == raw_id
+                    {
+                        if let Some(entry) = P3dJoinEntry::from_le_bytes(chunks[cursor]) {
+                            out.insert(entry.chain_id.get());
+                        }
+                        cursor += 1;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Maps a `RoaringBitmap` of `.p3d` `P3dChainId`s back to **all** joined `.pvault` `SeqId`s
+    /// (including `1:N` multi-domain `pfam_a` sibling rows on a single full-length chain!) surviving
+    /// `universe_mask` and optional `scope_bm`.
+    #[must_use]
+    pub fn collect_seq_ids_for_chains(
+        &self,
+        chain_bm: &RoaringBitmap,
+        scope_bm: Option<&RoaringBitmap>,
+        universe_mask: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        if chain_bm.is_empty() || self.seq_to_chain.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let mut out = pvault_storage::metadata::MonotonicRunBitmap::new();
+        let mut last_pushed: Option<u32> = None;
+        match self.seq_to_chain.view() {
+            P3dJoinEntriesView::Decoded(entries) => {
+                for entry in entries {
+                    let raw_id = entry.pvault_seq_id;
+                    if last_pushed != Some(raw_id)
+                        && chain_bm.contains(entry.chain_id.get())
+                        && universe_mask.is_none_or(|u| u.contains(raw_id))
+                        && scope_bm.is_none_or(|s| s.contains(raw_id))
+                    {
+                        last_pushed = Some(raw_id);
+                        out.push_monotonic(raw_id);
+                    }
+                }
+            }
+            P3dJoinEntriesView::RawChunks(chunks) => {
+                for &chunk in chunks {
+                    let raw_id = P3dJoinEntry::seq_id_from_le_chunk(chunk);
+                    if last_pushed != Some(raw_id)
+                        && universe_mask.is_none_or(|u| u.contains(raw_id))
+                        && scope_bm.is_none_or(|s| s.contains(raw_id))
+                        && let Some(entry) = P3dJoinEntry::from_le_bytes(chunk)
+                        && chain_bm.contains(entry.chain_id.get())
+                    {
+                        last_pushed = Some(raw_id);
+                        out.push_monotonic(raw_id);
+                    }
+                }
+            }
+        }
+        out.into_bitmap()
     }
 
     /// Collects all [`P3dJoinEntry`] records in the contiguous run for `seq_id` via $O(\log K)$
@@ -144,8 +268,8 @@ impl P3dJoinIndex {
     }
 
     /// Advances `cursor` monotonically (`$O(1)$` amortized exponential gallop + binary search)
-    /// to the contiguous run for `seq_id` and returns the first anchored [`P3dJoinEntry`] (`slice_len > 0`),
-    /// or `None` if `seq_id` is absent or only has unanchored subfragment matches (`INV-P1-ORDER`, `INV-P1-EQUIV`).
+    /// to the contiguous run for `seq_id` and returns the first strict `EXACT_1D_EQUIV` [`P3dJoinEntry`],
+    /// or `None` if `seq_id` is absent or only has gapped/mutant/partial matches (`INV-P1-ORDER`, `INV-P1-EQUIV`).
     #[inline]
     pub fn lookup_anchored_seq_entry_from(
         &self,
@@ -162,7 +286,7 @@ impl P3dJoinIndex {
                 let mut scan = *cursor;
                 while scan < entries.len() && entries[scan].pvault_seq_id == raw_id {
                     let entry = entries[scan];
-                    if entry.is_anchored() {
+                    if entry.is_exact_1d_equiv() {
                         return Some(entry);
                     }
                     scan += 1;
@@ -179,7 +303,7 @@ impl P3dJoinIndex {
                     && P3dJoinEntry::seq_id_from_le_chunk(chunks[scan]) == raw_id
                 {
                     if let Some(entry) = P3dJoinEntry::from_le_bytes(chunks[scan])
-                        && entry.is_anchored()
+                        && entry.is_exact_1d_equiv()
                     {
                         return Some(entry);
                     }
@@ -398,7 +522,6 @@ impl<S: VaultStorage> VaultService<S> {
     pub(crate) fn build_p3d_join_index(
         &self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-        chain_lengths: RoaringBitmap,
     ) -> P3dJoinIndex {
         const DOMAIN_SCAN_LIMIT: NonZeroU32 = NonZeroU32::new(512).unwrap();
 
@@ -442,12 +565,15 @@ impl<S: VaultStorage> VaultService<S> {
             (
                 c.pvault_seq_id,
                 c.chain_id.get(),
-                c.state,
+                c.state_sort_rank(),
                 std::cmp::Reverse(c.expected_len),
             )
         });
         candidates.dedup_by(|a, b| a.pvault_seq_id == b.pvault_seq_id && a.chain_id == b.chain_id);
-        let matched_pairs = self.anchor_p3d_join_entries(p3d, chains, &candidates);
+        let mut matched_pairs = self.anchor_p3d_join_entries(p3d, chains, &candidates);
+        if pvault_meta.num_seqs() <= 256 && chains.len() <= 256 {
+            self.append_small_vault_certified_seq_hash_joins(p3d, chains, &mut matched_pairs);
+        }
         let acc_matches = Self::build_sorted_acc_matches_bitmap(&matched_pairs);
         let clusters_with_3d = self.build_clusters_with_3d_bitmap(&matched_pairs);
         let chain_to_seq_id = Self::build_chain_to_seq_map(chains.len(), &matched_pairs);
@@ -455,7 +581,6 @@ impl<S: VaultStorage> VaultService<S> {
         P3dJoinIndex {
             acc_matches,
             clusters_with_3d,
-            chain_lengths,
             seq_to_chain: P3dJoinEntries::from_boxed(matched_pairs.into_boxed_slice()),
             chain_to_seq_id,
             has_multi_chain_seqs,
@@ -494,7 +619,7 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> P3dChainToSeqMap {
         let mut map = vec![u32::MAX; num_chains].into_boxed_slice();
         for e in matched_pairs {
-            if e.is_anchored()
+            if e.is_exact_1d_equiv()
                 && let Some(slot) = map.get_mut(e.chain_id.get() as usize)
                 && *slot == u32::MAX
             {
@@ -502,7 +627,7 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         for e in matched_pairs {
-            if !e.is_anchored()
+            if !e.is_exact_1d_equiv()
                 && let Some(slot) = map.get_mut(e.chain_id.get() as usize)
                 && *slot == u32::MAX
             {

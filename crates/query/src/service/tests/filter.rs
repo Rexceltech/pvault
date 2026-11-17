@@ -545,7 +545,9 @@ fn test_rm79_motif_biophysics_and_swar_oracle_parity() -> anyhow::Result<()> {
             let sid = pvault_core::types::SeqId::new(raw_id).unwrap();
             let residues = rm79_reader.decode_sequence(sid)?;
             let termini = rm79_reader.seq_termini_at(sid);
-            if pat.is_match_with_termini(&residues, termini) {
+            if pat.is_match(pvault_core::types::PolypeptideSlice::with_termini(
+                &residues, termini,
+            )) {
                 oracle_bm.insert(raw_id);
             }
         }
@@ -1022,9 +1024,12 @@ fn test_rm81_pdom_protein_csr_and_domain_arch_dsl() -> anyhow::Result<()> {
         .unwrap();
     let src_pid = dom.protein_id_for_seq(src_sh2_sid).unwrap();
     assert_eq!(
-        dom.protein_domains(src_pid),
-        &[src_sh3_sid.get(), src_sh2_sid.get(), src_pk_sid.get()],
-        "Expected N-to-C env_start sorting in protein_dom_seq_ids"
+        dom.protein_loci(src_pid)
+            .iter()
+            .map(|l| l.rep_seq_id)
+            .collect::<Vec<_>>(),
+        vec![src_sh3_sid.get(), src_sh2_sid.get(), src_pk_sid.get()],
+        "Expected N-to-C env_start sorting in protein_loci"
     );
 
     let abl_sh2_sid = reader

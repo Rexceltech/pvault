@@ -17,12 +17,14 @@
 use crate::blosum::BLOSUM62_SCORES;
 use crate::search::align_dp::align_query_to_centroid;
 use crate::types::alphabet::Residue;
+use crate::types::raw_pvault::SequenceTermini;
 use crate::types::windows::DeltaOp;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::num::NonZeroU16;
+use core::ops::Range;
 use nonmax::NonMaxU16;
 use serde::{Deserialize, Serialize};
 
@@ -324,6 +326,98 @@ pub type CentroidColSpan0 = Span0<CentroidCol>;
 pub type MemberSpan0 = Span0<Member>;
 pub type QueryColSpan0 = Span0<QueryCol>;
 
+/// Canonical domain-specific `1-based` closed span aliases (`[start, end]`, `4 B`).
+pub type CanonicalSpan1 = Span1<Canonical>;
+pub type ConstructSpan1 = Span1<Construct>;
+pub type ModelAtomSpan1 = Span1<ModelAtom>;
+pub type CentroidColSpan1 = Span1<CentroidCol>;
+pub type MemberSpan1 = Span1<Member>;
+pub type QueryColSpan1 = Span1<QueryCol>;
+
+/// Zero-allocation polypeptide sequence slice paired with explicit biological N/C-terminus
+/// intactness provenance (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
+///
+/// Required by every 1D scorer whose biological output depends on whether residue `0` or
+/// `len - 1` is the native translated chain terminus (e.g. von Heijne signal-peptide gating,
+/// construct topology / mature IDR, soluble core cropping, and terminal-anchored PROSITE motifs).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PolypeptideSlice<'a> {
+    residues: &'a [Residue],
+    termini: SequenceTermini,
+}
+
+impl<'a> PolypeptideSlice<'a> {
+    /// Wraps a full-length native polypeptide (`SequenceTermini::BOTH_INTACT`).
+    #[inline]
+    #[must_use]
+    pub const fn full_length(residues: &'a [Residue]) -> Self {
+        Self {
+            residues,
+            termini: SequenceTermini::BOTH_INTACT,
+        }
+    }
+
+    /// Wraps an excised domain, fragment, or synthetic sub-slice (`SequenceTermini::NONE`).
+    #[inline]
+    #[must_use]
+    pub const fn cropped(residues: &'a [Residue]) -> Self {
+        Self {
+            residues,
+            termini: SequenceTermini::NONE,
+        }
+    }
+
+    /// Wraps `residues` with explicit [`SequenceTermini`] provenance flags.
+    #[inline]
+    #[must_use]
+    pub const fn with_termini(residues: &'a [Residue], termini: SequenceTermini) -> Self {
+        Self { residues, termini }
+    }
+
+    /// Underlying canonical residue slice.
+    #[inline]
+    #[must_use]
+    pub const fn residues(&self) -> &'a [Residue] {
+        self.residues
+    }
+
+    /// Biological N/C-terminus intactness bitmask.
+    #[inline]
+    #[must_use]
+    pub const fn termini(&self) -> SequenceTermini {
+        self.termini
+    }
+
+    /// Number of residues in this polypeptide slice.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.residues.len()
+    }
+
+    /// Returns `true` iff `residues` is empty.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.residues.is_empty()
+    }
+
+    /// Sub-slices `self` to `range`, preserving `intact_n_term` iff `range.start == 0` and
+    /// `intact_c_term` iff `range.end == self.residues.len()`.
+    #[inline]
+    #[must_use]
+    pub fn subslice(&self, range: Range<usize>) -> Option<Self> {
+        let orig_len = self.residues.len();
+        let sub = self.residues.get(range.clone())?;
+        Some(Self {
+            residues: sub,
+            termini: self
+                .termini
+                .slice_subrange(range.start, range.end, orig_len),
+        })
+    }
+}
+
 /// Validated non-empty half-open `0-based` interval `[start, start + len)` in coordinate space `S`
 /// (`size_of::<Option<Span0<S>>>() == 4`).
 pub struct Span0<S> {
@@ -561,6 +655,23 @@ impl<S> PartialEq for Span1<S> {
 
 impl<S> Eq for Span1<S> {}
 
+impl<S> PartialOrd for Span1<S> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<S> Ord for Span1<S> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        match self.start.cmp(&other.start) {
+            Ordering::Equal => self.end.cmp(&other.end),
+            ord => ord,
+        }
+    }
+}
+
 impl<S> Hash for Span1<S> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -575,6 +686,43 @@ impl<S> fmt::Debug for Span1<S> {
             .field("start", &self.start.get())
             .field("end", &self.end.get())
             .finish()
+    }
+}
+
+impl<S> Serialize for Span1<S> {
+    fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        use serde::ser::SerializeStruct as _;
+        let mut st = serializer.serialize_struct("Span1", 2)?;
+        st.serialize_field("start", &self.start.get())?;
+        st.serialize_field("end", &self.end.get())?;
+        st.end()
+    }
+}
+
+impl<'de, S> Deserialize<'de> for Span1<S> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawSpan1 {
+            start: u16,
+            end: u16,
+        }
+        let raw = RawSpan1::deserialize(deserializer)?;
+        Self::from_raw_1based(raw.start, raw.end)
+            .ok_or_else(|| serde::de::Error::custom("Span1 requires 1 <= start <= end <= 65535"))
+    }
+}
+
+impl<S> From<Span0<S>> for Span1<S> {
+    #[inline]
+    fn from(span0: Span0<S>) -> Self {
+        span0.to_span1()
+    }
+}
+
+impl<S> From<Span1<S>> for Span0<S> {
+    #[inline]
+    fn from(span1: Span1<S>) -> Self {
+        span1.to_span0()
     }
 }
 
@@ -600,18 +748,32 @@ impl<S> Span1<S> {
         }
     }
 
-    /// Inclusive `1-based` start coordinate.
+    /// Inclusive `1-based` start coordinate (`Pos1<S>`).
     #[inline]
     #[must_use]
     pub const fn start(self) -> Pos1<S> {
         self.start
     }
 
-    /// Inclusive `1-based` end coordinate.
+    /// Inclusive `1-based` end coordinate (`Pos1<S>`).
     #[inline]
     #[must_use]
     pub const fn end(self) -> Pos1<S> {
         self.end
+    }
+
+    /// Raw `u16` inclusive `1-based` start coordinate (`1..=65,535`).
+    #[inline]
+    #[must_use]
+    pub const fn start_1based(&self) -> u16 {
+        self.start.get()
+    }
+
+    /// Raw `u16` inclusive `1-based` end coordinate (`1..=65,535`).
+    #[inline]
+    #[must_use]
+    pub const fn end_1based(&self) -> u16 {
+        self.end.get()
     }
 
     /// Exact inclusive residue count `end - start + 1` (`1..=65,535`).
@@ -625,6 +787,27 @@ impl<S> Span1<S> {
             Some(nz) => nz,
             None => unreachable!(),
         }
+    }
+
+    /// Raw `u16` residue count `end - start + 1` (`1..=65,535`).
+    #[inline]
+    #[must_use]
+    pub const fn len_u16(&self) -> u16 {
+        self.len_nonzero().get()
+    }
+
+    /// Residue count as `usize` (`1..=65,535`).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len_nonzero().get() as usize
+    }
+
+    /// Always returns `false` because [`Span1`] is non-empty by construction (`len >= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
     }
 
     /// Returns `true` iff `pos` lies inside `[start, end]`.
@@ -642,6 +825,13 @@ impl<S> Span1<S> {
             start: self.start.to_0based(),
             len: self.len_nonzero(),
         }
+    }
+
+    /// Total conversion to half-open `0-based` [`Span0<S>`] (always `Some` since `1 <= start <= end <= 65,535`).
+    #[inline]
+    #[must_use]
+    pub const fn try_to_span0(self) -> Option<Span0<S>> {
+        Some(self.to_span0())
     }
 }
 
@@ -1410,8 +1600,50 @@ mod tests {
 
         let sp1 = Span1::<Construct>::from_raw_1based(1, u16::MAX).expect("max span1");
         assert_eq!(sp1.len_nonzero().get(), u16::MAX);
+        assert_eq!(sp1.start_1based(), 1);
+        assert_eq!(sp1.end_1based(), u16::MAX);
+        assert_eq!(sp1.len_u16(), u16::MAX);
+        assert_eq!(sp1.len(), usize::from(u16::MAX));
+        assert!(!sp1.is_empty());
         assert_eq!(sp1.to_span0().to_span1(), sp1);
+        assert_eq!(sp1.try_to_span0().map(Span0::to_span1), Some(sp1));
         assert!(Span1::<Construct>::from_raw_1based(10, 9).is_none());
+
+        let c_span1 = CanonicalSpan1::from_raw_1based(21, 100).expect("valid canonical span1");
+        let c_json = serde_json::to_string(&c_span1).expect("serialize span1");
+        assert_eq!(c_json, r#"{"start":21,"end":100}"#);
+        let c_rt: CanonicalSpan1 = serde_json::from_str(&c_json).expect("deserialize span1");
+        assert_eq!(c_rt, c_span1);
+        assert!(serde_json::from_str::<CanonicalSpan1>(r#"{"start":0,"end":10}"#).is_err());
+        assert!(serde_json::from_str::<CanonicalSpan1>(r#"{"start":12,"end":10}"#).is_err());
+
+        let poly_res = parse_seq("ACDEFGHIKLMNPQRSTVWY");
+        let full_poly = PolypeptideSlice::full_length(&poly_res);
+        assert_eq!(full_poly.termini(), SequenceTermini::BOTH_INTACT);
+        assert_eq!(full_poly.len(), 20);
+        assert!(!full_poly.is_empty());
+        assert_eq!(
+            full_poly.subslice(0..20).map(|s| s.termini()),
+            Some(SequenceTermini::BOTH_INTACT)
+        );
+        assert_eq!(
+            full_poly.subslice(0..10).map(|s| s.termini()),
+            Some(SequenceTermini::INTACT_N)
+        );
+        assert_eq!(
+            full_poly.subslice(10..20).map(|s| s.termini()),
+            Some(SequenceTermini::INTACT_C)
+        );
+        assert_eq!(
+            full_poly.subslice(5..15).map(|s| s.termini()),
+            Some(SequenceTermini::NONE)
+        );
+        assert!(full_poly.subslice(15..25).is_none());
+        let cropped_poly = PolypeptideSlice::cropped(&poly_res);
+        assert_eq!(
+            cropped_poly.subslice(0..20).map(|s| s.termini()),
+            Some(SequenceTermini::NONE)
+        );
 
         let full_65535 = CanonicalSpan0::from_raw(0, u16::MAX).expect("0..65535 valid");
         assert_eq!(full_65535.end_exclusive(), u16::MAX);

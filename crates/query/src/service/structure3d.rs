@@ -18,9 +18,11 @@ use pvault_core::types::{
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
-    AccessionDomainQuery, ChainLookupQuery, CrossTableJoinKey, EnsembleResolutionSource,
-    P3dCanonicalSpan, P3dChainSelector, P3dStructuralQueryInput, P3dStructuralSearchHitDto,
-    ResolvedSequenceEnsemble3D,
+    AccessionDomainQuery, ChainHomologyMatchInput, ChainLookupQuery, CrossTableJoinKey,
+    EnsembleResolutionSource, GeometryCoordError, GeometryReportEvalInput, P3dCanonicalSpan,
+    P3dChainSelector, P3dStructuralQueryInput, P3dStructuralSearchHitDto,
+    ResolvedSequenceEnsemble3D, certify_homologous_chain_window,
+    evaluate_3d_geometry_report_rebased,
 };
 pub use pvault_storage::p3d::{
     evaluate_3d_geometry_report, evaluate_3d_geometry_report_with_entropy,
@@ -118,7 +120,7 @@ impl<S: VaultStorage> VaultService<S> {
             let p3d_view = p3d.index_view();
             let mut best = first;
             let mut best_key = (
-                u8::from(!first.is_anchored()),
+                u8::from(!first.is_exact_1d_equiv()),
                 p3d_view.chain_priority_key(first.chain_id, target_len),
             );
             let mut idx = start + 1;
@@ -127,7 +129,7 @@ impl<S: VaultStorage> VaultService<S> {
                     break;
                 }
                 let key = (
-                    u8::from(!cand.is_anchored()),
+                    u8::from(!cand.is_exact_1d_equiv()),
                     p3d_view.chain_priority_key(cand.chain_id, target_len),
                 );
                 if key < best_key {
@@ -141,6 +143,9 @@ impl<S: VaultStorage> VaultService<S> {
         if self.is_coindexed_p3d() {
             let cid = P3dChainId::new(seq_id.get())?;
             let entry = p3d.index_view().chain_entry(cid)?;
+            if entry.span_len == 0 {
+                return None;
+            }
             return Some(P3dJoinEntry::anchored(seq_id.get(), cid, 0, entry.span_len));
         }
         None
@@ -158,72 +163,27 @@ impl<S: VaultStorage> VaultService<S> {
     fn try_slice_join_entry_chain(
         entry: P3dJoinEntry,
         mut resolved: pvault_storage::p3d::ResolvedP3dChain,
-        seq_residues: &[Residue],
         explicit_domain: Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
     ) -> Option<ResolvedSequenceEnsemble3D> {
         let full_len = resolved.span.len();
-        if entry.is_anchored() {
-            let s0 = usize::from(entry.chain_start_0based);
-            let e0 = s0.saturating_add(usize::from(entry.slice_len));
-            if s0 == 0 && e0 == full_len {
-                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
-            }
-            if e0 <= full_len && resolved.slice_to_range(s0..e0) {
-                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
-            }
+        let s0 = usize::from(entry.chain_start_0based);
+        let e0 = s0.saturating_add(usize::from(entry.chain_atom_len));
+        if entry.chain_atom_len == 0 || e0 > full_len {
             return None;
         }
-        if let Some((s1, e1)) = explicit_domain {
-            let span = P3dCanonicalSpan::from(resolved.span);
-            let gap_runs = resolved.ensemble.state0.gap_runs.as_slice();
-            let local_range =
-                if let Some(exact) = span.translate_1based_inclusive_with_gaps(gap_runs, s1, e1) {
-                    if exact.len() != seq_residues.len() {
-                        return None;
-                    }
-                    exact
-                } else {
-                    let sub = span.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)?;
-                    if sub.is_empty() || sub.len() > seq_residues.len() {
-                        return None;
-                    }
-                    sub
-                };
-            if local_range.start == 0 && local_range.end == full_len {
-                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
-            }
-            if resolved.slice_to_range(local_range) {
-                return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
-            }
+        if (s0..e0) != (0..full_len) && !resolved.slice_to_range(s0..e0) {
             return None;
         }
-        let seq_len = seq_residues.len();
-        if seq_len == full_len {
-            return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
-        }
-        if seq_len > 0
-            && seq_len < full_len
-            && let Some(start) =
-                resolved
-                    .residues
-                    .windows(seq_len)
-                    .enumerate()
-                    .find_map(|(start, w)| {
-                        (w == seq_residues
-                            && !resolved.ensemble.state0.gap_runs.iter().any(|g| {
-                                let idx = usize::from(g.atom_idx);
-                                idx > start && idx < start + seq_len
-                            }))
-                        .then_some(start)
-                    })
-            && resolved.slice_to_range(start..start + seq_len)
+        if let Some((s1, _)) = explicit_domain {
+            if !resolved.set_canonical_origin_0based(entry.canonical_origin_0based(s1.get() - 1)) {
+                return None;
+            }
+        } else if (resolved.source.is_experimental() || entry.seq_start_0based > 0)
+            && !resolved.set_canonical_origin_0based(entry.seq_start_0based)
         {
-            return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
+            return None;
         }
-        if full_len > 0 && full_len < seq_len {
-            return Some(Self::into_resolved_sequence_ensemble_3d(resolved));
-        }
-        None
+        Some(Self::into_resolved_sequence_ensemble_3d(resolved))
     }
 
     /// Resolves the 3D conformational ensemble and precomputed `3Di` state sequence for `seq_id`
@@ -233,47 +193,66 @@ impl<S: VaultStorage> VaultService<S> {
         seq_id: SeqId,
         seq_residues: &[Residue],
     ) -> anyhow::Result<ResolvedSequenceEnsemble3D> {
+        self.resolve_sequence_ensemble_3d_for_contacts(seq_id, seq_residues, &[])
+    }
+
+    fn resolve_sequence_ensemble_3d_for_contacts(
+        &self,
+        seq_id: SeqId,
+        seq_residues: &[Residue],
+        contact_pairs: &[ResidueContactQuery],
+    ) -> anyhow::Result<ResolvedSequenceEnsemble3D> {
         let p3d = self.structure_vault.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
                 "No orthogonal .p3d structure vault is attached to resolve 3D structure for seq_id {}",
                 seq_id.get()
             )
         })?;
-        if let Some(join_idx) = self.p3d_join_bitmaps() {
-            let mut run_entries = Vec::new();
-            join_idx.collect_entries_for_seq(seq_id, &mut run_entries);
-            if !run_entries.is_empty() {
-                let target_len = u16::try_from(seq_residues.len()).ok();
-                if run_entries.len() > 1 {
-                    let p3d_view = p3d.index_view();
-                    run_entries.sort_by_key(|&e| {
-                        (
-                            u8::from(!e.is_anchored()),
-                            p3d_view.chain_priority_key(e.chain_id, target_len),
-                        )
-                    });
-                }
-                let mut explicit_domain: Option<
-                    Option<(core::num::NonZeroU16, core::num::NonZeroU16)>,
-                > = None;
-                for entry in run_entries {
-                    let Ok(resolved) = p3d.load_chain(entry.chain_id) else {
-                        continue;
-                    };
-                    let dom = if entry.is_anchored() {
-                        None
-                    } else {
-                        *explicit_domain
-                            .get_or_insert_with(|| self.explicit_canonical_domain_for_seq(seq_id))
-                    };
-                    if let Some(ens) =
-                        Self::try_slice_join_entry_chain(entry, resolved, seq_residues, dom)
-                    {
-                        return Ok(ens);
+        if self.requires_p3d_join_sidecar() {
+            if let Some(join_idx) = self.p3d_join_bitmaps() {
+                let mut run_entries = Vec::new();
+                join_idx.collect_entries_for_seq(seq_id, &mut run_entries);
+                if !run_entries.is_empty() {
+                    let explicit_domain = self.explicit_canonical_domain_for_seq(seq_id);
+                    let explicit_dom_s0 = explicit_domain.map_or(0, |(s1, _)| s1.get() - 1);
+                    let target_len = u16::try_from(seq_residues.len()).ok();
+                    if run_entries.len() > 1 {
+                        let p3d_view = p3d.index_view();
+                        let soa_3d = p3d_view.soa_3d();
+                        run_entries.sort_by_key(|&e| {
+                            let covers_pairs = join_entry_covers_contact_pairs(
+                                e,
+                                explicit_dom_s0,
+                                soa_3d.chain_gap_runs(e.chain_id.get() as usize),
+                                contact_pairs,
+                            );
+                            (
+                                u8::from(!covers_pairs),
+                                u8::from(!e.is_exact_1d_equiv()),
+                                p3d_view.chain_priority_key(e.chain_id, target_len),
+                            )
+                        });
+                    }
+                    for entry in run_entries {
+                        let Ok(resolved) = p3d.load_chain(entry.chain_id) else {
+                            continue;
+                        };
+                        if let Some(ens) =
+                            Self::try_slice_join_entry_chain(entry, resolved, explicit_domain)
+                        {
+                            return Ok(ens);
+                        }
                     }
                 }
             }
-        } else if self.is_coindexed_p3d()
+            let acc = self.reader.metadata().get_accession(seq_id).ok();
+            anyhow::bail!(
+                "No 3D structure found in .p3d vault for sequence '{}' (seq_id {})",
+                acc.as_deref().unwrap_or("<unknown>"),
+                seq_id.get()
+            );
+        }
+        if self.is_coindexed_p3d()
             && let Some(chain_id) = P3dChainId::new(seq_id.get())
             && let Ok(resolved) = p3d.load_chain(chain_id)
         {
@@ -297,13 +276,18 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Evaluates local anchored `NeRF` 3D residue pair distances ($C_\alpha$ / $C_\beta$), structural `3Di`
-    /// state prefixes, conformational hinge RMSD, and 3D spatial conservation pooling (`RM-44`).
+    /// state prefixes, conformational hinge RMSD, and 3D spatial conservation pooling (`RM-44`,
+    /// `INV-GEOM-COORD-PROJECTION-1`).
     pub fn measure_3d_geometry(
         &self,
         query: &Geometry3dQuery,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let seq_residues = self.reader.decode_sequence(query.seq_id)?;
-        let resolved_3d = self.resolve_sequence_ensemble_3d(query.seq_id, &seq_residues)?;
+        let resolved_3d = self.resolve_sequence_ensemble_3d_for_contacts(
+            query.seq_id,
+            &seq_residues,
+            &query.contact_pairs,
+        )?;
         let accession = self
             .reader
             .metadata()
@@ -343,37 +327,38 @@ impl<S: VaultStorage> VaultService<S> {
                 Some(projected)
             });
 
-        let mut report = evaluate_3d_geometry_report_with_entropy(
-            query.seq_id.get(),
+        let origin_0based = resolved_3d.span.map_or(0, |s| s.start().get());
+        let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+            seq_id: query.seq_id.get(),
             accession,
-            active_residues,
-            &resolved_3d.ensemble,
-            resolved_3d.states_3di.as_deref(),
-            &query.contact_pairs,
-            col_entropies.as_deref(),
-        )?;
+            origin_0based,
+            seq_residues: active_residues,
+            ensemble: &resolved_3d.ensemble,
+            precomputed_3di: resolved_3d.states_3di.as_deref(),
+            contact_pairs: &query.contact_pairs,
+            col_entropies: col_entropies.as_deref(),
+            raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
+        })?;
         report.bound_cofactors = resolved_3d
             .bound_cofactors
             .iter()
             .map(|c| c.as_str().to_owned())
             .collect();
-        report.cofactor_contact_positions = resolved_3d.cofactor_contact_positions;
-        if let Some(ref spec) = query.constellation {
-            let span_start_0based = resolved_3d.span.map_or(0, |s| s.start().get());
-            if spec.matches_stage1_residues_with_gaps(
+        if let Some(ref spec) = query.constellation
+            && spec.matches_stage1_residues_with_gaps(
                 active_residues,
-                span_start_0based,
-                &resolved_3d.ensemble.state0.gap_runs,
-            ) {
-                report.constellation_matches = spec
-                    .evaluate_stage2_frame(
-                        active_residues,
-                        &resolved_3d.ensemble.state0,
-                        0,
-                        span_start_0based,
-                    )?
-                    .unwrap_or_default();
-            }
+                origin_0based,
+                &report.polymer_gap_runs,
+            )
+        {
+            report.constellation_matches = spec
+                .evaluate_stage2_frame(
+                    active_residues,
+                    &resolved_3d.ensemble.state0,
+                    0,
+                    origin_0based,
+                )?
+                .unwrap_or_default();
         }
         Ok(report)
     }
@@ -431,6 +416,227 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
+    fn lookup_first_masked_pvault_seq(
+        &self,
+        trimmed: &str,
+        allow_ranged_on_unranged_query: bool,
+    ) -> Option<SeqId> {
+        let query_has_range = AccessionDomainQuery::parse(trimmed)
+            .domain_range_1based
+            .is_some();
+        let mut recs = self
+            .reader
+            .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))
+            .ok()?;
+        if let Some(umask) = self.universe_mask() {
+            recs.retain(|r| umask.contains(r.seq_id.get()));
+        }
+        if recs.is_empty() {
+            self.lookup_pvault_records_via_pdom_csr(
+                crate::reader::LookupQuery::ExactAccession(trimmed),
+                &mut recs,
+            );
+        }
+        if !query_has_range && !allow_ranged_on_unranged_query {
+            recs.retain(|r| {
+                AccessionDomainQuery::parse(&r.accession)
+                    .domain_range_1based
+                    .is_none()
+            });
+        }
+        recs.iter()
+            .find(|r| self.has_3d_for_seq(r.seq_id))
+            .or_else(|| recs.first())
+            .map(|r| r.seq_id)
+    }
+
+    fn canonicalize_loaded_p3d_chain(
+        &self,
+        join_idx: &super::P3dJoinIndex,
+        mut resolved: pvault_storage::p3d::ResolvedP3dChain,
+    ) -> pvault_storage::p3d::ResolvedP3dChain {
+        let Some(e) = join_idx.primary_entry_for_chain(resolved.chain_id) else {
+            return resolved;
+        };
+        let full_len = resolved.span.len();
+        let explicit_dom =
+            SeqId::new(e.pvault_seq_id).and_then(|sid| self.explicit_canonical_domain_for_seq(sid));
+        let is_domain_join = explicit_dom.is_some()
+            || self.reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice;
+        if is_domain_join {
+            let dom_s0 = explicit_dom.map_or(0, |(s1, _)| s1.get() - 1);
+            let expected_canon0 =
+                usize::from(dom_s0).saturating_add(usize::from(e.seq_start_0based));
+            let poly_c_start = pvault_core::types::polymer_offset_0based_slice(
+                &resolved.ensemble.state0.gap_runs,
+                usize::from(e.chain_start_0based),
+            );
+            let stored_canon0 =
+                usize::from(resolved.span.start().get()).saturating_add(poly_c_start);
+            if resolved.source.is_experimental() && stored_canon0 > expected_canon0 {
+                let excess = stored_canon0 - expected_canon0;
+                let c_start = usize::from(e.chain_start_0based);
+                if let Some(trim_atom0) = (0..=c_start.min(full_len)).find(|&k| {
+                    pvault_core::types::polymer_offset_0based_slice(
+                        &resolved.ensemble.state0.gap_runs,
+                        k,
+                    ) >= excess
+                }) && trim_atom0 < full_len
+                    && resolved.slice_to_range(trim_atom0..full_len)
+                {
+                    let _ = resolved.set_canonical_origin_0based(0);
+                }
+            } else if expected_canon0 > stored_canon0
+                && let Ok(new_origin) = u16::try_from(
+                    usize::from(resolved.span.start().get()) + (expected_canon0 - stored_canon0),
+                )
+            {
+                let _ = resolved.set_canonical_origin_0based(new_origin);
+            }
+        } else {
+            let s0 = usize::from(e.chain_start_0based);
+            let e0 = s0.saturating_add(usize::from(e.chain_atom_len));
+            if e.chain_atom_len > 0
+                && e0 <= full_len
+                && ((s0..e0) == (0..full_len) || resolved.slice_to_range(s0..e0))
+                && (resolved.source.is_experimental() || e.seq_start_0based > 0)
+            {
+                let _ = resolved.set_canonical_origin_0based(e.seq_start_0based);
+            }
+        }
+        resolved
+    }
+
+    /// Resolves and loads a `.p3d` chain against this service's attached `.p3d` vault, applying
+    /// reverse `.p3djoin` v8 expression-tag stripping and canonical origin rebasing (`"6S9Z_A"`, `"1M17_A"`)
+    /// whenever `!force_full_chain` (`INV-GEOM-COORD-PROJECTION-1`).
+    pub fn resolve_and_load_p3d_chain_canonical(
+        &self,
+        selector: &str,
+        force_full_chain: bool,
+    ) -> anyhow::Result<pvault_storage::p3d::ResolvedP3dChain> {
+        let p3d = self.structure_vault.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("No orthogonal .p3d structure vault is attached to this VaultService")
+        })?;
+        let parsed = P3dChainSelector::parse(selector)
+            .ok_or_else(|| GeometryCoordError::InvalidSelectorSyntax(selector.to_owned()))?;
+        if force_full_chain {
+            return p3d.resolve_and_load_chain_by_p3d_selector(parsed);
+        }
+        let Some(join_idx) = self.p3d_join_bitmaps() else {
+            return p3d.resolve_and_load_chain_by_p3d_selector(parsed);
+        };
+        match parsed {
+            P3dChainSelector::ByChainId(cid) => {
+                let raw =
+                    p3d.resolve_and_load_chain_by_p3d_selector(P3dChainSelector::ByChainId(cid))?;
+                Ok(self.canonicalize_loaded_p3d_chain(join_idx, raw))
+            }
+            P3dChainSelector::ByAccession(trimmed) => {
+                let pa = AccessionDomainQuery::parse(trimmed);
+                let Some((s1, e1)) = pa.domain_range_1based else {
+                    let raw = p3d.resolve_and_load_chain_by_p3d_selector(
+                        P3dChainSelector::ByAccession(trimmed),
+                    )?;
+                    return Ok(self.canonicalize_loaded_p3d_chain(join_idx, raw));
+                };
+                let mut candidates = Vec::new();
+                for probe in pa.join_probes() {
+                    if probe.is_empty() {
+                        continue;
+                    }
+                    for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(probe)) {
+                        if !candidates.contains(&cid) {
+                            candidates.push(cid);
+                        }
+                    }
+                }
+                if candidates.is_empty() && !pa.stem_without_range.is_empty() {
+                    p3d.metadata().for_each_accession_prefix_seq_id(
+                        pa.stem_without_range,
+                        NonZeroU32::MIN,
+                        |sid| {
+                            if let Some(cid) = P3dChainId::new(sid.get())
+                                && !candidates.contains(&cid)
+                            {
+                                candidates.push(cid);
+                            }
+                        },
+                    );
+                }
+                let target_dom_len = Some(e1.get().saturating_sub(s1.get()).saturating_add(1));
+                let view = p3d.index_view();
+                candidates.sort_by_key(|&cid| view.chain_priority_key(cid, target_dom_len));
+                for cid in candidates {
+                    let Ok(raw) = p3d.load_chain(cid) else {
+                        continue;
+                    };
+                    let mut canon = self.canonicalize_loaded_p3d_chain(join_idx, raw);
+                    let full_len = canon.span.len();
+                    let span = P3dCanonicalSpan::from(canon.span);
+                    let gap_runs = canon.ensemble.state0.gap_runs.as_slice();
+                    if let Some(local_range) = span
+                        .translate_1based_inclusive_with_gaps(gap_runs, s1, e1)
+                        .or_else(|| {
+                            span.translate_1based_modeled_subspan_with_gaps(gap_runs, s1, e1)
+                        })
+                        && (local_range == (0..full_len) || canon.slice_to_range(local_range))
+                    {
+                        return Ok(canon);
+                    }
+                }
+                anyhow::bail!("No .p3d chain found matching selector '{trimmed}'")
+            }
+        }
+    }
+
+    fn measure_canonical_p3d_chain_geometry(
+        &self,
+        selector: &str,
+        contact_pairs: &[ResidueContactQuery],
+        constellation: Option<&pvault_3d::ConstellationSpec>,
+    ) -> anyhow::Result<Geometry3dReportDto> {
+        let resolved = self.resolve_and_load_p3d_chain_canonical(selector, false)?;
+        let origin_0based = resolved.span.start().get();
+        let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
+            seq_id: resolved.chain_id.get(),
+            accession: resolved.accession,
+            origin_0based,
+            seq_residues: &resolved.residues,
+            ensemble: &resolved.ensemble,
+            precomputed_3di: Some(&resolved.states_3di),
+            contact_pairs,
+            col_entropies: None,
+            raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
+        })?;
+        report.bound_cofactors = resolved
+            .bound_cofactors
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect();
+        if let Some(spec) = constellation
+            && spec.matches_stage1_residues_with_gaps(
+                &resolved.residues,
+                origin_0based,
+                &report.polymer_gap_runs,
+            )
+        {
+            let atoms = resolved
+                .ensemble
+                .state0
+                .reconstruct_full(&resolved.residues)?;
+            report.constellation_matches = spec
+                .evaluate_stage2_match_with_gaps(
+                    &resolved.residues,
+                    &atoms,
+                    origin_0based,
+                    &report.polymer_gap_runs,
+                )
+                .unwrap_or_default();
+        }
+        Ok(report)
+    }
+
     /// Evaluates 3D geometry by accession or domain slice (`"Q14118"`, `"DAG1_HUMAN/493-596"`),
     /// resolving against `.pvault` first or directly against the attached `.p3d` vault.
     pub fn measure_3d_by_accession(
@@ -441,7 +647,8 @@ impl<S: VaultStorage> VaultService<S> {
         self.measure_3d_by_accession_with_constellation(accession, contact_pairs, None)
     }
 
-    /// Evaluates 3D geometry and an optional [`pvault_3d::ConstellationSpec`] by accession or domain slice.
+    /// Evaluates 3D geometry and an optional [`pvault_3d::ConstellationSpec`] by accession or domain slice
+    /// (`INV-GEOM-COORD-PROJECTION-1`).
     pub fn measure_3d_by_accession_with_constellation(
         &self,
         accession: &str,
@@ -449,54 +656,95 @@ impl<S: VaultStorage> VaultService<S> {
         constellation: Option<pvault_3d::ConstellationSpec>,
     ) -> anyhow::Result<Geometry3dReportDto> {
         let trimmed = accession.trim();
-        // If there is an exact `.pvault` accession match (e.g. `DAG1_HUMAN/493-596`), use `measure_3d_geometry`.
-        if let Some(seq_id) = self.reader.metadata().lookup_accession(trimmed) {
+        if trimmed.is_empty() {
+            return Err(GeometryCoordError::InvalidSelectorSyntax(accession.to_owned()).into());
+        }
+        if let Some(seq_id) = self.reader.metadata().lookup_accession(trimmed)
+            && self
+                .universe_mask()
+                .is_none_or(|u| u.contains(seq_id.get()))
+        {
             let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
             query.constellation = constellation;
             return self.measure_3d_geometry(&query);
         }
-        // Otherwise, if a `.p3d` vault is attached and has this chain/slice (e.g. full-length `Q14118` or `DAG1_HUMAN`), evaluate on `.p3d`.
-        if let Some(ref p3d) = self.structure_vault
-            && let Ok(report) = p3d.measure_chain_geometry_with_constellation(
+        let prefer_pvault_stem = self.reader.entity_kind()
+            == pvault_core::types::VaultEntityKind::FullLengthProtein
+            || AccessionDomainQuery::parse(trimmed)
+                .domain_range_1based
+                .is_some();
+        if prefer_pvault_stem
+            && let Some(seq_id) = self.lookup_first_masked_pvault_seq(trimmed, false)
+        {
+            let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
+            query.constellation = constellation;
+            return self.measure_3d_geometry(&query);
+        }
+        if self.structure_vault.is_some() {
+            match self.measure_canonical_p3d_chain_geometry(
                 trimmed,
                 &contact_pairs,
                 constellation.as_ref(),
-            )
-        {
-            return Ok(report);
+            ) {
+                Ok(report) => return Ok(report),
+                Err(e) if e.downcast_ref::<GeometryCoordError>().is_some() => return Err(e),
+                Err(_) => {}
+            }
         }
-        // Fallback to `.pvault` stem lookup
-        let recs = self
-            .reader
-            .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))?;
-        if let Some(first) = recs.first() {
-            let mut query = Geometry3dQuery::new(first.seq_id, contact_pairs);
+        if let Some(seq_id) = self.lookup_first_masked_pvault_seq(trimmed, true) {
+            let mut query = Geometry3dQuery::new(seq_id, contact_pairs);
             query.constellation = constellation;
             return self.measure_3d_geometry(&query);
         }
         anyhow::bail!("No sequence or .p3d chain found matching accession '{trimmed}'")
     }
 
-    /// Exports an explicit atomistic `PDB` string by accession or domain slice.
+    /// Exports an explicit atomistic `PDB` string by accession or domain slice (`INV-GEOM-COORD-PROJECTION-1`).
     pub fn export_pdb_by_accession(
         &self,
         accession: &str,
         state_idx: u16,
     ) -> anyhow::Result<String> {
         let trimmed = accession.trim();
-        if let Some(seq_id) = self.reader.metadata().lookup_accession(trimmed) {
+        if let Some(seq_id) = self.reader.metadata().lookup_accession(trimmed)
+            && self
+                .universe_mask()
+                .is_none_or(|u| u.contains(seq_id.get()))
+        {
+            return self.export_sequence_pdb(seq_id, state_idx);
+        }
+        let prefer_pvault_stem = self.reader.entity_kind()
+            == pvault_core::types::VaultEntityKind::FullLengthProtein
+            || AccessionDomainQuery::parse(trimmed)
+                .domain_range_1based
+                .is_some();
+        if prefer_pvault_stem
+            && let Some(seq_id) = self.lookup_first_masked_pvault_seq(trimmed, false)
+        {
             return self.export_sequence_pdb(seq_id, state_idx);
         }
         if let Some(ref p3d) = self.structure_vault
-            && let Ok(pdb) = p3d.export_chain_pdb(trimmed, state_idx)
+            && let Ok(resolved) = self.resolve_and_load_p3d_chain_canonical(trimmed, false)
         {
-            return Ok(pdb);
+            let frame = resolved.ensemble.materialize_frame(state_idx)?;
+            let container_prov = p3d.provenance();
+            let chain_prov = DatasetProvenance::from_structure_source(
+                resolved.source,
+                resolved.license,
+                Some(&container_prov),
+            );
+            return format_pdb_with_provenance(&PdbExportSpec {
+                accession: &resolved.accession,
+                description: &resolved.description,
+                residues: &resolved.residues,
+                frame: &frame,
+                span_start_1based: resolved.span.start_1based(),
+                temp_factors: resolved.export_temp_factors(&frame),
+                provenance: Some(&chain_prov),
+            });
         }
-        let recs = self
-            .reader
-            .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))?;
-        if let Some(first) = recs.first() {
-            return self.export_sequence_pdb(first.seq_id, state_idx);
+        if let Some(seq_id) = self.lookup_first_masked_pvault_seq(trimmed, true) {
+            return self.export_sequence_pdb(seq_id, state_idx);
         }
         anyhow::bail!("No sequence or .p3d chain found matching accession '{trimmed}'")
     }
@@ -552,6 +800,30 @@ impl<S: VaultStorage> VaultService<S> {
         min_pct_id_3di: u8,
         limit: NonZeroU32,
     ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        let params =
+            crate::reader::Structural3DiSearchParams::from_min_3di_and_limit(min_pct_id_3di, limit);
+        self.search_3di_with_params(query, &params, &super::MetadataFilterSpec::default())
+    }
+
+    /// Executes structural `State3Di` homology search with full [`crate::reader::Structural3DiSearchParams`]
+    /// and a 66-field chain-space [`super::MetadataFilterSpec`] (`INV-3DI-CHAIN-FILTER-PARITY-1`).
+    pub fn search_3di_with_params(
+        &self,
+        query: &str,
+        params: &crate::reader::Structural3DiSearchParams,
+        filter: &super::MetadataFilterSpec,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        self.search_3di_with_sibling_services(&[self], query, params, filter)
+    }
+
+    pub(crate) fn search_3di_with_sibling_services(
+        &self,
+        sibling_services: &[&Self],
+        query: &str,
+        params: &crate::reader::Structural3DiSearchParams,
+        filter: &super::MetadataFilterSpec,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
+        params.validate()?;
         let p3d = self.structure_vault.as_ref().ok_or_else(|| {
             anyhow::anyhow!("No orthogonal .p3d structure vault is attached to this VaultService")
         })?;
@@ -559,19 +831,49 @@ impl<S: VaultStorage> VaultService<S> {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        let candidate_chains_opt = if filter.expr.is_all() {
+            None
+        } else {
+            let bm = super::p3d_chain_filter::eval_p3d_chain_filter_expr(
+                p3d,
+                sibling_services,
+                &filter.expr,
+            )?;
+            if bm.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(bm)
+        };
+        let stem_resolver = |cid: P3dChainId| -> Option<String> {
+            super::p3d_chain_filter::resolve_joined_accession_for_chain(sibling_services, cid)
+        };
+        let filter_ctx = crate::reader::P3dSearchFilterCtx {
+            source_filter: pvault_storage::p3d::P3dSourceFilter::AllSources,
+            candidate_chains: candidate_chains_opt.as_ref(),
+            p3djoin_stem_resolver: params.dedup_by_protein.then_some(&stem_resolver),
+        };
+        Self::execute_3di_query_with_ctx(p3d, sibling_services, trimmed, params, filter_ctx)
+    }
 
+    fn execute_3di_query_with_ctx(
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        sibling_services: &[&Self],
+        trimmed: &str,
+        params: &crate::reader::Structural3DiSearchParams,
+        filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
+    ) -> anyhow::Result<Vec<P3dStructuralSearchHitDto>> {
         // 0. On-the-fly inline .pdb / .cif coordinate text encoding (RM-45, INV-INLINE-3DI-QUERY-ENCODE).
         // Pure in-memory parser: never opens filesystem paths on the server.
         if pvault_3d::pdb_ingest::looks_like_inline_structure_text(trimmed) {
             let inline = pvault_3d::pdb_ingest::encode_inline_structure_query(trimmed)?;
-            return p3d.search_3di_homologs(
+            return p3d.search_3di_homologs_with_params(
                 P3dStructuralQueryInput::BySequenceAnd3Di {
                     residues: &inline.residues,
                     states_3di: &inline.states_3di,
                     query_frame: Some(&inline.frame),
                 },
-                min_pct_id_3di,
-                limit,
+                params,
+                filter_ctx,
             );
         }
 
@@ -579,51 +881,43 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(sel) = P3dChainSelector::parse(trimmed)
             && p3d.resolve_and_load_chain_by_p3d_selector(sel).is_ok()
         {
-            return p3d.search_3di_homologs(
+            return p3d.search_3di_homologs_with_params(
                 P3dStructuralQueryInput::ByChainSelector(sel),
-                min_pct_id_3di,
-                limit,
+                params,
+                filter_ctx,
             );
         }
 
-        // 2. Try .pvault sequence accession (e.g., "CH60_ECOLI/19-524")
-        if let Some(seq_id) = self
-            .reader
-            .metadata()
-            .lookup_accession(trimmed)
-            .or_else(|| {
-                self.reader
-                    .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))
-                    .ok()
-                    .and_then(|v| v.first().map(|r| r.seq_id))
-            })
-        {
-            let residues = self.reader.decode_sequence(seq_id)?;
-            if let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(seq_id, &residues)
-                && let Some(states_3di) = resolved_3d.states_3di
-            {
-                let active_residues = if resolved_3d.chain_residues.len() == states_3di.len() {
-                    &resolved_3d.chain_residues
-                } else {
-                    &residues
-                };
-                return p3d.search_3di_homologs(
-                    P3dStructuralQueryInput::BySequenceAnd3Di {
-                        residues: active_residues,
-                        states_3di: &states_3di,
-                        query_frame: Some(&resolved_3d.ensemble.state0),
+        // 2. Try .pvault sequence accession across self and any sibling services sharing this `.p3d`
+        for &svc in sibling_services {
+            if let Some(seq_id) = svc.lookup_first_masked_pvault_seq_any_range(trimmed) {
+                let residues = svc.reader.decode_sequence(seq_id)?;
+                if let Ok(resolved_3d) = svc.resolve_sequence_ensemble_3d(seq_id, &residues)
+                    && let Some(states_3di) = resolved_3d.states_3di
+                {
+                    let active_residues = if resolved_3d.chain_residues.len() == states_3di.len() {
+                        &resolved_3d.chain_residues
+                    } else {
+                        &residues
+                    };
+                    return p3d.search_3di_homologs_with_params(
+                        P3dStructuralQueryInput::BySequenceAnd3Di {
+                            residues: active_residues,
+                            states_3di: &states_3di,
+                            query_frame: Some(&resolved_3d.ensemble.state0),
+                        },
+                        params,
+                        filter_ctx,
+                    );
+                }
+                return p3d.search_3di_homologs_with_params(
+                    P3dStructuralQueryInput::BySequenceOnly {
+                        residues: &residues,
                     },
-                    min_pct_id_3di,
-                    limit,
+                    params,
+                    filter_ctx,
                 );
             }
-            return p3d.search_3di_homologs(
-                P3dStructuralQueryInput::BySequenceOnly {
-                    residues: &residues,
-                },
-                min_pct_id_3di,
-                limit,
-            );
         }
 
         // Guard against unfound file paths or domain selectors falling through to 1D residue letters
@@ -654,13 +948,34 @@ impl<S: VaultStorage> VaultService<S> {
                 "Query '{trimmed}' did not match any .p3d chain or .pvault accession and contained no valid amino acid residues"
             );
         }
-        p3d.search_3di_homologs(
+        p3d.search_3di_homologs_with_params(
             P3dStructuralQueryInput::BySequenceOnly {
                 residues: &residues,
             },
-            min_pct_id_3di,
-            limit,
+            params,
+            filter_ctx,
         )
+    }
+
+    fn lookup_first_masked_pvault_seq_any_range(&self, trimmed: &str) -> Option<SeqId> {
+        if let Some(sid) = self.reader.metadata().lookup_accession(trimmed)
+            && self
+                .universe_mask
+                .as_deref()
+                .is_none_or(|u| u.contains(sid.get()))
+        {
+            return Some(sid);
+        }
+        self.reader
+            .lookup_sequences(crate::reader::LookupQuery::ExactAccession(trimmed))
+            .ok()?
+            .into_iter()
+            .find(|r| {
+                self.universe_mask
+                    .as_deref()
+                    .is_none_or(|u| u.contains(r.seq_id.get()))
+            })
+            .map(|r| r.seq_id)
     }
 
     /// Evaluates one or more Tier 3B 3D [`pvault_3d::ConstellationSpec`] predicates (`RM-46`,
@@ -895,6 +1210,98 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
+    pub(crate) fn certify_exempt_p3d_entries_for_seq(
+        &self,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        seq_id: SeqId,
+        run_entries: &mut Vec<P3dJoinEntry>,
+        scratch_seq: &mut Vec<Residue>,
+        scratch_chain: &mut Vec<Residue>,
+    ) {
+        run_entries.clear();
+        let Some(seq_entry) = self.reader.seq_entry(seq_id) else {
+            return;
+        };
+        let Ok(decoded) = self.reader.decode_sequence(seq_id) else {
+            return;
+        };
+        *scratch_seq = decoded;
+        if scratch_seq.is_empty() {
+            return;
+        }
+        let acc = self.reader.metadata().get_accession(seq_id).ok();
+        let explicit_domain = acc
+            .as_deref()
+            .and_then(|a| AccessionDomainQuery::parse(a).domain_range_1based);
+        let mut candidates = Vec::new();
+        let mut acc_cids = Vec::new();
+        if let Some(ref a) = acc {
+            for cid in p3d.resolve_matching_chain_ids_for_accession(a, seq_entry.seq_len) {
+                if !acc_cids.contains(&cid) {
+                    acc_cids.push(cid);
+                }
+                if !candidates.contains(&cid) {
+                    candidates.push(cid);
+                }
+            }
+        }
+        for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+            scratch_seq,
+        ))) {
+            if !candidates.contains(&cid) {
+                candidates.push(cid);
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let view = p3d.index_view();
+        let soa = view.soa_3d();
+        let packed_table = p3d.packed_residue_table();
+        for cid in candidates {
+            let Some(chain_entry) = view.chain_entry(cid) else {
+                continue;
+            };
+            let is_hash_only = acc.is_some() && !acc_cids.contains(&cid);
+            let c_idx = cid.get() as usize;
+            let unpacked = packed_table
+                .as_ref()
+                .and_then(|tbl| {
+                    tbl.resolve_residue_slice(cid, 0, chain_entry.span_len)
+                        .map(|sl| sl.unpack_into(scratch_chain))
+                })
+                .unwrap_or(false);
+            let win_opt = if unpacked {
+                certify_homologous_chain_window(ChainHomologyMatchInput {
+                    target_seq: scratch_seq,
+                    explicit_domain_1based: explicit_domain,
+                    chain_residues: scratch_chain,
+                    chain_span_start_0based: chain_entry.span_start,
+                    chain_gap_runs: soa.chain_gap_runs(c_idx),
+                    is_experimental: soa
+                        .source(c_idx)
+                        .is_some_and(StructureSource::is_experimental),
+                })
+            } else if let Ok(loaded) = p3d.load_chain(cid) {
+                certify_homologous_chain_window(ChainHomologyMatchInput {
+                    target_seq: scratch_seq,
+                    explicit_domain_1based: explicit_domain,
+                    chain_residues: &loaded.residues,
+                    chain_span_start_0based: chain_entry.span_start,
+                    chain_gap_runs: &loaded.ensemble.state0.gap_runs,
+                    is_experimental: loaded.source.is_experimental(),
+                })
+            } else {
+                None
+            };
+            if let Some(win) = win_opt
+                && !(is_hash_only && win.flags.is_partial_seq_subspan())
+            {
+                run_entries.push(P3dJoinEntry::from_certified(seq_id.get(), cid, win));
+            }
+        }
+    }
+
     fn collect_candidate_p3d_entries_for_seq(
         &self,
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
@@ -903,37 +1310,48 @@ impl<S: VaultStorage> VaultService<S> {
         scratch_res: &mut Vec<Residue>,
     ) {
         run_entries.clear();
-        if let Some(join_idx) = self.p3d_join_bitmaps() {
-            join_idx.collect_entries_for_seq(seq_id, run_entries);
-            if !run_entries.is_empty() {
-                return;
+        if self.requires_p3d_join_sidecar() {
+            if let Some(join_idx) = self.p3d_join_bitmaps() {
+                join_idx.collect_entries_for_seq(seq_id, run_entries);
             }
+            return;
         }
         if self.is_coindexed_p3d()
             && let Some(cid) = P3dChainId::new(seq_id.get())
             && let Some(entry) = p3d.index_view().chain_entry(cid)
+            && entry.span_len > 0
         {
-            run_entries.push(P3dJoinEntry::anchored(seq_id.get(), cid, 0, entry.span_len));
+            let explicit_dom = self.explicit_canonical_domain_for_seq(seq_id);
+            let seq_start = if explicit_dom.is_some() {
+                0
+            } else {
+                entry.span_start
+            };
+            let flags = if seq_start == 0 {
+                super::P3dJoinFlags::EXACT_1D_EQUIV
+            } else {
+                super::P3dJoinFlags::PARTIAL_SEQ_SUBSPAN
+            };
+            run_entries.push(P3dJoinEntry::from_certified(
+                seq_id.get(),
+                cid,
+                super::CertifiedChainJoinWindow {
+                    seq_start_0based: seq_start,
+                    chain_start_0based: 0,
+                    chain_atom_len: entry.span_len,
+                    flags,
+                },
+            ));
             return;
         }
-        let Some(seq_entry) = self.reader.seq_entry(seq_id) else {
-            return;
-        };
-        if let Ok(acc) = self.reader.metadata().get_accession(seq_id) {
-            for cid in p3d.resolve_matching_chain_ids_for_accession(&acc, seq_entry.seq_len) {
-                run_entries.push(P3dJoinEntry::unanchored(seq_id.get(), cid));
-            }
-        }
-        if run_entries.is_empty()
-            && let Ok(res) = self.reader.decode_sequence(seq_id)
-        {
-            *scratch_res = res;
-            for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-                scratch_res,
-            ))) {
-                run_entries.push(P3dJoinEntry::unanchored(seq_id.get(), cid));
-            }
-        }
+        let mut scratch_chain = Vec::new();
+        self.certify_exempt_p3d_entries_for_seq(
+            p3d,
+            seq_id,
+            run_entries,
+            scratch_res,
+            &mut scratch_chain,
+        );
     }
 
     fn unpack_join_entry_residues(
@@ -941,60 +1359,22 @@ impl<S: VaultStorage> VaultService<S> {
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         seq_id: SeqId,
         entry: P3dJoinEntry,
-        chain_entry: &pvault_core::types::RawP3dChainEntry,
         scratch_res: &mut Vec<Residue>,
     ) -> anyhow::Result<Option<(u16, u16)>> {
-        let (start_0based, eff_len) = if entry.is_anchored() {
-            (entry.chain_start_0based, entry.slice_len)
-        } else if let Some((s1, e1)) = self.explicit_canonical_domain_for_seq(seq_id) {
-            let Some(chain_span) =
-                P3dCanonicalSpan::from_raw(chain_entry.span_start, chain_entry.span_len)
-            else {
-                return Ok(None);
-            };
-            let chain_gaps = p3d
-                .index_view()
-                .soa_3d()
-                .chain_gap_runs(entry.chain_id.get() as usize);
-            let Some(se) = self.reader.seq_entry(seq_id) else {
-                return Ok(None);
-            };
-            let local_range = if let Some(exact) =
-                chain_span.translate_1based_inclusive_with_gaps(chain_gaps, s1, e1)
-            {
-                if usize::from(se.seq_len) != exact.len() {
-                    return Ok(None);
-                }
-                exact
-            } else if let Some(sub) =
-                chain_span.translate_1based_modeled_subspan_with_gaps(chain_gaps, s1, e1)
-                && !sub.is_empty()
-                && sub.len() <= usize::from(se.seq_len)
-            {
-                sub
-            } else {
-                return Ok(None);
-            };
-            let (Ok(s0), Ok(len_u16)) = (
-                u16::try_from(local_range.start),
-                u16::try_from(local_range.len()),
-            ) else {
-                return Ok(None);
-            };
-            (s0, len_u16)
-        } else {
-            (0, chain_entry.span_len)
-        };
+        let start_0based = entry.chain_start_0based;
+        let eff_len = entry.chain_atom_len;
         if eff_len == 0 {
             return Ok(None);
         }
         if p3d.unpack_chain_residues_window(entry.chain_id, start_0based, eff_len, scratch_res)? {
             return Ok(Some((start_0based, eff_len)));
         }
-        let decoded = self.reader.decode_sequence(seq_id)?;
-        if decoded.len() == usize::from(eff_len) {
-            *scratch_res = decoded;
-            return Ok(Some((start_0based, eff_len)));
+        if entry.is_exact_1d_equiv() {
+            let decoded = self.reader.decode_sequence(seq_id)?;
+            if decoded.len() == usize::from(eff_len) {
+                *scratch_res = decoded;
+                return Ok(Some((start_0based, eff_len)));
+            }
         }
         Ok(None)
     }
@@ -1011,6 +1391,9 @@ impl<S: VaultStorage> VaultService<S> {
         if run_entries.is_empty() {
             return Ok(false);
         }
+        let explicit_dom_s0 = self
+            .explicit_canonical_domain_for_seq(seq_id)
+            .map_or(0, |(s1, _)| s1.get() - 1);
         let view = p3d.index_view();
         let soa_3d = view.soa_3d();
         let mut slice_gaps = Vec::new();
@@ -1019,12 +1402,14 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
             let Some((start_0based, eff_len)) =
-                self.unpack_join_entry_residues(p3d, seq_id, entry, chain_entry, scratch_res)?
+                self.unpack_join_entry_residues(p3d, seq_id, entry, scratch_res)?
             else {
                 continue;
             };
             let chain_gaps = soa_3d.chain_gap_runs(entry.chain_id.get() as usize);
             let (span_start_0based, eff_gaps) = resolve_join_entry_span_and_slice_gaps(
+                entry,
+                explicit_dom_s0,
                 chain_entry,
                 chain_gaps,
                 start_0based,
@@ -1105,6 +1490,9 @@ impl<S: VaultStorage> VaultService<S> {
         if run_entries.is_empty() {
             return Ok((false, false));
         }
+        let explicit_dom_s0 = self
+            .explicit_canonical_domain_for_seq(seq_id)
+            .map_or(0, |(s1, _)| s1.get() - 1);
         let view = p3d.index_view();
         let soa_3d = view.soa_3d();
         let mut slice_gaps = Vec::new();
@@ -1114,12 +1502,14 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
             let Some((start_0based, eff_len)) =
-                self.unpack_join_entry_residues(p3d, seq_id, entry, chain_entry, scratch_res)?
+                self.unpack_join_entry_residues(p3d, seq_id, entry, scratch_res)?
             else {
                 continue;
             };
             let chain_gaps = soa_3d.chain_gap_runs(entry.chain_id.get() as usize);
             let (span_start_0based, eff_gaps) = resolve_join_entry_span_and_slice_gaps(
+                entry,
+                explicit_dom_s0,
                 chain_entry,
                 chain_gaps,
                 start_0based,
@@ -1150,6 +1540,9 @@ impl<S: VaultStorage> VaultService<S> {
         scratch_res: &mut Vec<Residue>,
     ) -> anyhow::Result<Option<ConstellationChainHitDto>> {
         self.collect_candidate_p3d_entries_for_seq(p3d, seq_id, run_entries, scratch_res);
+        let explicit_dom_s0 = self
+            .explicit_canonical_domain_for_seq(seq_id)
+            .map_or(0, |(s1, _)| s1.get() - 1);
         let view = p3d.index_view();
         let soa_3d = view.soa_3d();
         let mut slice_gaps = Vec::new();
@@ -1158,12 +1551,14 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
             let Some((start_0based, eff_len)) =
-                self.unpack_join_entry_residues(p3d, seq_id, entry, chain_entry, scratch_res)?
+                self.unpack_join_entry_residues(p3d, seq_id, entry, scratch_res)?
             else {
                 continue;
             };
             let chain_gaps = soa_3d.chain_gap_runs(entry.chain_id.get() as usize);
             let (span_start_0based, eff_gaps) = resolve_join_entry_span_and_slice_gaps(
+                entry,
+                explicit_dom_s0,
                 chain_entry,
                 chain_gaps,
                 start_0based,
@@ -1203,22 +1598,76 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+fn join_entry_covers_contact_pairs(
+    entry: P3dJoinEntry,
+    explicit_dom_s0: u16,
+    chain_gaps: &[pvault_core::types::PolymerGapRun],
+    contact_pairs: &[ResidueContactQuery],
+) -> bool {
+    if contact_pairs.is_empty() {
+        return true;
+    }
+    let atom_len = usize::from(entry.chain_atom_len);
+    if atom_len == 0 {
+        return false;
+    }
+    let origin_0based = entry.canonical_origin_0based(explicit_dom_s0);
+    let s0 = usize::from(entry.chain_start_0based);
+    let e0 = s0.saturating_add(atom_len);
+    let mut slice_gaps = Vec::new();
+    for g in chain_gaps {
+        let a = usize::from(g.atom_idx);
+        if a > s0
+            && a < e0
+            && let Ok(rel) = u16::try_from(a - s0)
+        {
+            slice_gaps.push(pvault_core::types::PolymerGapRun {
+                atom_idx: rel,
+                missing_residues: g.missing_residues,
+            });
+        }
+    }
+    let pos_at = |r: usize| -> u16 {
+        let rel = u16::try_from(pvault_core::types::polymer_offset_0based_slice(
+            &slice_gaps,
+            r,
+        ))
+        .unwrap_or(u16::MAX);
+        origin_0based.saturating_add(rel).saturating_add(1)
+    };
+    let is_modeled = |req1: u16| -> bool {
+        let mut lo = 0usize;
+        let mut hi = atom_len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pos_at(mid) < req1 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo < atom_len && pos_at(lo) == req1
+    };
+    contact_pairs
+        .iter()
+        .all(|p| is_modeled(p.r1.get()) && is_modeled(p.r2.get()))
+}
+
 #[inline]
 fn resolve_join_entry_span_and_slice_gaps<'a>(
+    entry: P3dJoinEntry,
+    explicit_dom_s0: u16,
     chain_entry: &pvault_core::types::RawP3dChainEntry,
     chain_gaps: &'a [pvault_core::types::PolymerGapRun],
     start_0based: u16,
     eff_len: u16,
     owned_slice_gaps: &'a mut Vec<pvault_core::types::PolymerGapRun>,
 ) -> (u16, &'a [pvault_core::types::PolymerGapRun]) {
+    let span_start_0based = entry.canonical_origin_0based(explicit_dom_s0);
     if chain_gaps.is_empty() {
-        return (chain_entry.span_start.saturating_add(start_0based), &[]);
+        return (span_start_0based, &[]);
     }
     let s0 = usize::from(start_0based);
-    let poly_off = pvault_core::types::polymer_offset_0based_slice(chain_gaps, s0);
-    let span_start_0based =
-        u16::try_from(usize::from(chain_entry.span_start).saturating_add(poly_off))
-            .unwrap_or(u16::MAX);
     if s0 == 0 && eff_len == chain_entry.span_len {
         return (span_start_0based, chain_gaps);
     }
@@ -1591,13 +2040,13 @@ mod tests {
         let p3d_reader = Arc::new(StructureVaultReader::open_path(&p3d_path).unwrap());
         let svc = VaultService::new(v_reader).with_structure_vault(p3d_reader);
 
-        // SeqId(0) (`GAP1_HUMAN/95-120`) must be anchored at `s0 = 56, slice_len = 26`!
+        // SeqId(0) (`GAP1_HUMAN/95-120`) must be certified exact 1D-equiv at `s0 = 56, chain_atom_len = 26`!
         let j0 = svc
             .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
             .unwrap();
-        assert!(j0.is_anchored());
+        assert!(j0.is_exact_1d_equiv());
         assert_eq!(j0.chain_start_0based, 56);
-        assert_eq!(j0.slice_len, 26);
+        assert_eq!(j0.chain_atom_len, 26);
         let ens0 = svc
             .resolve_sequence_ensemble_3d(SeqId::new(0).unwrap(), &dom_post_26)
             .unwrap();
@@ -1611,12 +2060,14 @@ mod tests {
             "contiguous post-gap domain slice must have empty polymer_gap_runs"
         );
 
-        // SeqId(1) (`GAP1_HUMAN/25-120`) straddles the 14-aa missing loop: must be admitted as
-        // unanchored (`slice_len == 0`) and resolve the 82 modeled residues cleanly!
+        // SeqId(1) (`GAP1_HUMAN/25-120`) straddles the 14-aa missing loop: must be admitted with
+        // `HAS_INTERNAL_GAPS` (`!is_exact_1d_equiv()`, `chain_atom_len == 82`) and resolve the 82 modeled residues cleanly!
         let j1 = svc
             .resolve_p3d_chain_for_seq(SeqId::new(1).unwrap())
             .unwrap();
-        assert!(!j1.is_anchored());
+        assert!(!j1.is_exact_1d_equiv());
+        assert!(j1.flags.has_internal_gaps());
+        assert_eq!(j1.chain_atom_len, 82);
         let ens1 = svc
             .resolve_sequence_ensemble_3d(SeqId::new(1).unwrap(), &dom_straddle_96)
             .unwrap();
@@ -1632,7 +2083,7 @@ mod tests {
         );
 
         // SeqId(2) (`GAP1_HUMAN`, 12-aa unranged substring matching `modeled_82[50..62]` across
-        // `atom_idx = 56`) must NOT be anchored or sliced across the internal missing-density loop!
+        // `atom_idx = 56`) must NOT be joined or sliced across the internal missing-density loop!
         let cross_gap_12: Vec<Residue> = b"KLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY"[..12]
             .iter()
             .enumerate()
@@ -1646,14 +2097,15 @@ mod tests {
                 Residue::from_ascii(alphabet[(idx * 7 + (idx / 20) * 3) % 20]).unwrap()
             })
             .collect();
-        let j2 = svc
-            .resolve_p3d_chain_for_seq(SeqId::new(2).unwrap())
-            .unwrap();
-        assert!(!j2.is_anchored());
+        assert!(
+            svc.resolve_p3d_chain_for_seq(SeqId::new(2).unwrap())
+                .is_none(),
+            "cross-gap 12-aa non-homologous fragment must be rejected by .p3djoin v8"
+        );
         assert!(
             svc.resolve_sequence_ensemble_3d(SeqId::new(2).unwrap(), &cross_gap_12)
                 .is_err(),
-            "unranged .windows(seq_len) must reject substrings straddling a PolymerGapRun"
+            "cross-gap 12-aa fragment must not resolve any 3D ensemble"
         );
     }
 
@@ -1747,8 +2199,8 @@ mod tests {
             .resolve_p3d_chain_for_seq(SeqId::new(0).unwrap())
             .unwrap();
         assert!(
-            !j0.is_anchored(),
-            "nicked chain with physical break must not be marked contiguous anchored"
+            !j0.is_exact_1d_equiv() && j0.flags.has_internal_gaps(),
+            "nicked chain with physical break must carry HAS_INTERNAL_GAPS and not EXACT_1D_EQUIV"
         );
         let ens = svc
             .resolve_sequence_ensemble_3d(SeqId::new(0).unwrap(), &seq20)

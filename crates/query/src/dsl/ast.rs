@@ -2946,6 +2946,8 @@ pub struct FilteredSeqRecordDto {
     pub family_id: Option<u32>,
     pub family_name: Option<String>,
     pub seq_len: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_span: Option<pvault_core::types::CanonicalSpan1>,
     pub pct_id_to_centroid: u8,
     pub cov_to_centroid: u8,
     pub has_3d: bool,

@@ -129,7 +129,9 @@ fn core_fixtures() -> &'static CoreBenchFixtures {
                 let seq: Vec<Residue> = (0..128)
                     .map(|_| canonical[(next_u32() as usize) % 20])
                     .collect();
-                RawSeqBiophys::from_residues(&seq)
+                RawSeqBiophys::from_polypeptide(pvault_core::types::PolypeptideSlice::full_length(
+                    &seq,
+                ))
             })
             .collect();
 

@@ -664,7 +664,8 @@ mod tests {
             .bytes()
             .filter_map(Residue::from_ascii)
             .collect();
-        let mut crop = compute_soluble_core_crop(&seq);
+        let poly = pvault_core::types::PolypeptideSlice::full_length(&seq);
+        let mut crop = compute_soluble_core_crop(poly);
         crop.crop_applied = true;
         crop.recommended_start_pos = 16;
         crop.recommended_end_pos = 60;
@@ -700,7 +701,7 @@ mod tests {
             cofactor_hints: Vec::new(),
             backup_orthologs: Vec::new(),
             cleavage_profile: evaluate_cleavage_and_mature_profile(
-                &seq,
+                poly,
                 ConstructCompartmentIntent::Cytosolic,
             ),
             buffer_audit: evaluate_isoelectric_buffer_audit(&seq),

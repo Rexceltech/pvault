@@ -4,13 +4,13 @@
 
 use super::dto::{
     CysRedoxState, ELECTROSTATIC_PATCH_PHI_THRESHOLD, ElectrostaticPatchDto,
-    ElectrostaticPatchPolarity, HseSapInput, MAX_REPORTED_HOTSPOTS, PerResidue3dQuality,
-    SURFACE_LIABILITY_HSE_UP_MAX, compute_experimental_bfactor_z_scores,
+    ElectrostaticPatchPolarity, HseCoordinateMode, HseSapInput, MAX_REPORTED_HOTSPOTS,
+    PerResidue3dQuality, SURFACE_LIABILITY_HSE_UP_MAX, compute_experimental_bfactor_z_scores,
 };
 use super::exposure::ResidueHseFrame;
+use super::is_mask_set;
 use super::propka_pi::compute_propka_lite_3d_pi;
-use super::{is_mask_set, saturating_1based_u16};
-use crate::nerf::{BackboneResidueAtoms, dot, sub};
+use crate::nerf::{BackboneResidueAtoms, PolymerGapRun, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, resolve_residue_cb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
 use pvault_core::types::Residue;
@@ -206,6 +206,8 @@ pub(super) fn compute_sap_and_electrostatics(
         structured_flags: &st.structured_flags,
         quaternary_interface_mask: input.quaternary_interface_mask,
         topology_exclude_mask: input.topology_exclude_mask,
+        polymer_gap_runs: input.polymer_gap_runs,
+        coord_mode: input.coord_mode,
     });
     let isoelectric_point_3d = compute_propka_lite_3d_pi(
         input,
@@ -247,6 +249,8 @@ struct ElectrostaticPatchDipoleInput<'a> {
     structured_flags: &'a [bool],
     quaternary_interface_mask: Option<&'a [bool]>,
     topology_exclude_mask: Option<&'a [bool]>,
+    polymer_gap_runs: &'a [PolymerGapRun],
+    coord_mode: HseCoordinateMode,
 }
 
 struct ElectrostaticDipoleOutcome {
@@ -624,7 +628,9 @@ fn partition_structured_dipole_segments(
             tagged_patches.push((
                 seg_id,
                 ElectrostaticPatchDto {
-                    residue_1based: saturating_1based_u16(i),
+                    residue_1based: input
+                        .coord_mode
+                        .atom_to_pos_1based(input.polymer_gap_runs, i),
                     residue: input.seq[i].to_char(),
                     potential_phi: phi_val,
                     polarity,
