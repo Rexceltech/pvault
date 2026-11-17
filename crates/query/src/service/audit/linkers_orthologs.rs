@@ -19,8 +19,8 @@ use pvault_core::biophysics::{
 };
 use pvault_core::blosum::BLOSUM62_SCORES;
 use pvault_core::types::{
-    Canonical, CanonicalPos1, ClusterId, Construct, EcNumber, FrameProjection, Member, MemberPos0,
-    Residue, SeqId, SubcellularLocation,
+    Canonical, CanonicalPos1, ClusterId, Construct, EcNumber, FamilyId, FrameProjection, Member,
+    MemberPos0, Residue, SeqId, SubcellularLocation,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -61,10 +61,16 @@ pub(super) fn extract_chain_header_annotations(
     ec.map(|e| e.top_level_class())
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ResolvedDomainRecord {
     canon_span_1based: [u16; 2],
     seq_id: Option<SeqId>,
+    family_name: Option<String>,
+}
+
+pub(super) struct LabeledDomainSpan {
+    pub(super) span: [u16; 2],
+    pub(super) family_name: Option<String>,
 }
 
 fn project_member_domain_onto_construct_tail(
@@ -112,9 +118,9 @@ fn project_canonical_domains_with_parent(
     parent_seq: &[Residue],
     construct_residues: &[Residue],
     records: &[ResolvedDomainRecord],
-) -> Vec<[u16; 2]> {
+) -> Vec<LabeledDomainSpan> {
     let proj = FrameProjection::<Canonical, Construct>::build(parent_seq, construct_residues);
-    let mut out: Vec<[u16; 2]> = Vec::with_capacity(records.len());
+    let mut out: Vec<LabeledDomainSpan> = Vec::with_capacity(records.len());
     let mut prev_end_1b = 0u16;
     for rec in records {
         let [cs, ce] = rec.canon_span_1based;
@@ -142,7 +148,10 @@ fn project_canonical_domains_with_parent(
             && qs <= qe
             && qs > prev_end_1b
         {
-            out.push([qs, qe]);
+            out.push(LabeledDomainSpan {
+                span: [qs, qe],
+                family_name: rec.family_name.clone(),
+            });
             prev_end_1b = qe;
         }
     }
@@ -155,37 +164,40 @@ pub(super) struct ChainDomainsAndLinkers {
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
 }
 
-pub(super) fn normalize_non_overlapping_domain_spans(
-    raw_spans: Vec<[u16; 2]>,
+pub(super) fn normalize_non_overlapping_labeled_domains(
+    raw_spans: Vec<LabeledDomainSpan>,
     seq_len: usize,
-) -> Vec<[u16; 2]> {
+) -> Vec<LabeledDomainSpan> {
     let max_pos = u16::try_from(seq_len).unwrap_or(u16::MAX);
     if max_pos == 0 {
         return Vec::new();
     }
-    let mut clamped: Vec<[u16; 2]> = raw_spans
+    let mut clamped: Vec<LabeledDomainSpan> = raw_spans
         .into_iter()
-        .filter_map(|[s, e]| {
-            let cs = s.max(1).min(max_pos);
-            let ce = e.min(max_pos);
-            (cs <= ce).then_some([cs, ce])
+        .filter_map(|item| {
+            let cs = item.span[0].max(1).min(max_pos);
+            let ce = item.span[1].min(max_pos);
+            (cs <= ce).then_some(LabeledDomainSpan {
+                span: [cs, ce],
+                family_name: item.family_name,
+            })
         })
         .collect();
-    clamped.sort_unstable();
-    let mut out: Vec<[u16; 2]> = Vec::with_capacity(clamped.len());
-    for span in clamped {
+    clamped.sort_unstable_by_key(|d| d.span);
+    let mut out: Vec<LabeledDomainSpan> = Vec::with_capacity(clamped.len());
+    for item in clamped {
         if let Some(prev) = out.last()
-            && span[0] <= prev[1]
+            && item.span[0] <= prev.span[1]
         {
             continue;
         }
-        out.push(span);
+        out.push(item);
     }
     out
 }
 
 fn build_domain_span_dtos(
-    spans: &[[u16; 2]],
+    spans: &[LabeledDomainSpan],
     source: Option<ConstructDomainSource>,
 ) -> Vec<ConstructDomainSpanDto> {
     let Some(src) = source else {
@@ -194,14 +206,22 @@ fn build_domain_span_dtos(
     spans
         .iter()
         .enumerate()
-        .map(
-            |(idx, &[start_1based, end_1based])| ConstructDomainSpanDto {
-                start_1based,
-                end_1based,
+        .map(|(idx, item)| {
+            let label = match src {
+                ConstructDomainSource::PfamPdom => item
+                    .family_name
+                    .as_deref()
+                    .filter(|n| !n.is_empty())
+                    .map_or_else(|| format!("Domain {}", idx + 1), str::to_owned),
+                ConstructDomainSource::Domak3d => format!("Domain {}", idx + 1),
+            };
+            ConstructDomainSpanDto {
+                start_1based: item.span[0],
+                end_1based: item.span[1],
                 source: src,
-                label: format!("Domain {}", idx + 1),
-            },
-        )
+                label,
+            }
+        })
         .collect()
 }
 
@@ -233,44 +253,52 @@ impl<S: VaultStorage> VaultService<S> {
             {
                 if !cand.is_empty() {
                     let found = self.resolve_domain_records_by_stem_fast(cand);
-                    if found.len() >= 2 {
+                    if found.len() >= 2 || (records.is_empty() && !found.is_empty()) {
                         records = found;
-                        break;
+                        if records.len() >= 2 {
+                            break;
+                        }
                     }
                 }
             }
         }
 
-        let mut domain_source = None;
-        let mut raw_spans = if records.len() >= 2 {
-            let spans = self.project_domain_records_onto_construct(
+        let pdom_spans = if records.is_empty() {
+            Vec::new()
+        } else {
+            self.project_domain_records_onto_construct(
                 &records,
                 &chain.residues,
                 matched_seq_id,
                 spine,
-            );
-            if spans.len() >= 2 {
-                domain_source = Some(ConstructDomainSource::PfamPdom);
-            }
-            spans
-        } else {
-            Vec::new()
+            )
         };
-        if raw_spans.len() < 2
+        let mut domain_source = (!pdom_spans.is_empty()).then_some(ConstructDomainSource::PfamPdom);
+        let mut raw_labeled = pdom_spans;
+
+        if raw_labeled.len() < 2
             && let (Some(p3d), Some(proj)) = (
                 spine.pre_resolved_3d.as_ref(),
                 spine.core.projection.as_ref(),
             )
         {
-            raw_spans = segment_construct_domains_domak_3d(p3d, proj, chain.residues.len());
-            if raw_spans.len() >= 2 {
+            let domak_spans = segment_construct_domains_domak_3d(p3d, proj, chain.residues.len());
+            if domak_spans.len() >= 2 {
                 domain_source = Some(ConstructDomainSource::Domak3d);
+                raw_labeled = domak_spans
+                    .into_iter()
+                    .map(|span| LabeledDomainSpan {
+                        span,
+                        family_name: None,
+                    })
+                    .collect();
             }
         }
 
-        let projected_spans =
-            normalize_non_overlapping_domain_spans(raw_spans, chain.residues.len());
-        let domains = build_domain_span_dtos(&projected_spans, domain_source);
+        let normalized =
+            normalize_non_overlapping_labeled_domains(raw_labeled, chain.residues.len());
+        let domains = build_domain_span_dtos(&normalized, domain_source);
+        let projected_spans: Vec<[u16; 2]> = normalized.iter().map(|d| d.span).collect();
 
         let ca_coords: Option<Vec<Option<[f32; 3]>>> = spine
             .pre_resolved_3d
@@ -395,12 +423,12 @@ impl<S: VaultStorage> VaultService<S> {
         construct_residues: &[Residue],
         matched_seq_id: Option<u32>,
         spine: &PrecomputedChainSpine,
-    ) -> Vec<[u16; 2]> {
+    ) -> Vec<LabeledDomainSpan> {
         let mut ordered = records.to_vec();
         ordered.sort_unstable_by_key(|r| r.canon_span_1based);
         ordered.dedup_by_key(|r| r.canon_span_1based);
 
-        let mut member_spans: Vec<[u16; 2]> = Vec::with_capacity(ordered.len());
+        let mut member_spans: Vec<LabeledDomainSpan> = Vec::with_capacity(ordered.len());
         let mut search_offset = 0usize;
         for rec in &ordered {
             if search_offset >= construct_residues.len() {
@@ -417,11 +445,14 @@ impl<S: VaultStorage> VaultService<S> {
                 &construct_residues[search_offset..],
                 search_offset,
             ) {
-                member_spans.push([s1, e1]);
+                member_spans.push(LabeledDomainSpan {
+                    span: [s1, e1],
+                    family_name: rec.family_name.clone(),
+                });
                 search_offset = usize::from(e1);
             }
         }
-        if member_spans.len() >= 2 {
+        if member_spans.len() >= 2 || (ordered.len() == 1 && !member_spans.is_empty()) {
             return member_spans;
         }
 
@@ -431,7 +462,7 @@ impl<S: VaultStorage> VaultService<S> {
             .max()
             .unwrap_or(0);
         if max_canon_end == 0 {
-            return Vec::new();
+            return member_spans;
         }
         if let Some(sid) = matched_seq_id.and_then(SeqId::new)
             && let Ok(parent_seq) = self.reader.decode_sequence(sid)
@@ -439,7 +470,7 @@ impl<S: VaultStorage> VaultService<S> {
         {
             let spans =
                 project_canonical_domains_with_parent(&parent_seq, construct_residues, &ordered);
-            if spans.len() >= 2 {
+            if spans.len() >= 2 || (member_spans.is_empty() && !spans.is_empty()) {
                 return spans;
             }
         }
@@ -452,11 +483,26 @@ impl<S: VaultStorage> VaultService<S> {
                 construct_residues,
                 &ordered,
             );
-            if spans.len() >= 2 {
+            if spans.len() >= 2 || (member_spans.is_empty() && !spans.is_empty()) {
                 return spans;
             }
         }
-        Vec::new()
+        member_spans
+    }
+
+    fn resolve_family_name_for_domain(&self, family_id: u32, seq_id: SeqId) -> Option<String> {
+        if let Some(fid) = FamilyId::new(family_id)
+            && let Some(name) = self.reader.metadata().family_name(fid)
+            && !name.is_empty()
+        {
+            return Some(name.to_owned());
+        }
+        self.reader
+            .index_view()
+            .cluster_id_for_seq(seq_id)
+            .and_then(|cid| self.reader.family_for_cluster(cid))
+            .map(|(_, name)| name.into_owned())
+            .filter(|n| !n.is_empty())
     }
 
     fn resolve_domain_records_for_seq_id(&self, seq_id: SeqId) -> Vec<ResolvedDomainRecord> {
@@ -470,7 +516,7 @@ impl<S: VaultStorage> VaultService<S> {
             return Vec::new();
         };
         let locus_range = dom.protein_locus_range(pid);
-        if locus_range.len() < 2 {
+        if locus_range.is_empty() {
             return Vec::new();
         }
         let all_loci = dom.loci();
@@ -486,6 +532,7 @@ impl<S: VaultStorage> VaultService<S> {
                 Some(ResolvedDomainRecord {
                     canon_span_1based: [cspan.start_1based(), cspan.end_1based()],
                     seq_id: Some(sid),
+                    family_name: self.resolve_family_name_for_domain(locus.family_id, sid),
                 })
             })
             .collect()
@@ -506,7 +553,7 @@ impl<S: VaultStorage> VaultService<S> {
                     let bridged = self.scan_domain_records_by_exact_stem_prefix(
                         pvault_storage::pdom::extract_uniprot_protein_stem(sec),
                     );
-                    if bridged.len() >= 2 {
+                    if bridged.len() >= 2 || (spans.is_empty() && !bridged.is_empty()) {
                         return bridged;
                     }
                 }
@@ -525,6 +572,7 @@ impl<S: VaultStorage> VaultService<S> {
             return Vec::new();
         }
         let dom = self.reader.domain_sidecar();
+        let mut single_csr: Option<Vec<ResolvedDomainRecord>> = None;
         if dom.is_some_and(|d| d.has_protein_csr()) {
             for (seq_id, acc) in &hits {
                 if pvault_storage::pdom::extract_uniprot_protein_stem(acc)
@@ -534,8 +582,14 @@ impl<S: VaultStorage> VaultService<S> {
                     if csr_spans.len() >= 2 {
                         return csr_spans;
                     }
+                    if csr_spans.len() == 1 && single_csr.is_none() {
+                        single_csr = Some(csr_spans);
+                    }
                 }
             }
+        }
+        if let Some(single) = single_csr {
+            return single;
         }
         let mut spans = Vec::with_capacity(hits.len());
         for (seq_id, acc) in hits {
@@ -547,6 +601,7 @@ impl<S: VaultStorage> VaultService<S> {
                 spans.push(ResolvedDomainRecord {
                     canon_span_1based: [s.get(), e.get()],
                     seq_id: Some(seq_id),
+                    family_name: self.resolve_family_name_for_domain(0, seq_id),
                 });
             } else if let Some(sp) =
                 pvault_storage::metadata::index::parse_accession_residue_span(&acc)
@@ -554,6 +609,7 @@ impl<S: VaultStorage> VaultService<S> {
                 spans.push(ResolvedDomainRecord {
                     canon_span_1based: [sp.start_1based(), sp.end_1based()],
                     seq_id: Some(seq_id),
+                    family_name: self.resolve_family_name_for_domain(0, seq_id),
                 });
             }
         }

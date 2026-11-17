@@ -2835,18 +2835,20 @@ fn wave0_critical5_pdom_tagged_two_domain_linker_and_cropped_fail_closed() {
     assert_eq!(rep_tagged.chains[0].domains.len(), 2);
     assert_eq!(rep_tagged.chains[0].domains[0].start_1based, 29);
     assert_eq!(rep_tagged.chains[0].domains[0].end_1based, 53);
+    assert_eq!(rep_tagged.chains[0].domains[0].label, "PF91001");
     assert_eq!(
         rep_tagged.chains[0].domains[0].source,
         ConstructDomainSource::PfamPdom
     );
     assert_eq!(rep_tagged.chains[0].domains[1].start_1based, 63);
     assert_eq!(rep_tagged.chains[0].domains[1].end_1based, 87);
+    assert_eq!(rep_tagged.chains[0].domains[1].label, "PF91002");
     assert_eq!(
         rep_tagged.chains[0].domains[1].source,
         ConstructDomainSource::PfamPdom
     );
 
-    // Cropping construct to only Domain 1 (`leader_28 + dom1`) fails closed -> 0 linkers!
+    // Cropping construct to only Domain 1 (`leader_28 + dom1`) fails closed -> 0 linkers, 1 Pfam domain!
     let single_dom_fasta = format!(">P77777_HUMAN dom1_only\n{leader_28}{dom1}");
     let rep_single = svc
         .audit_construct(&ConstructAuditQuery::new(&single_dom_fasta))
@@ -2855,6 +2857,14 @@ fn wave0_critical5_pdom_tagged_two_domain_linker_and_cropped_fail_closed() {
         rep_single.chains[0].inter_domain_linkers.is_empty(),
         "Single-domain cropped construct must fail closed with empty inter_domain_linkers: {:?}",
         rep_single.chains[0].inter_domain_linkers
+    );
+    assert_eq!(rep_single.chains[0].domains.len(), 1);
+    assert_eq!(rep_single.chains[0].domains[0].start_1based, 29);
+    assert_eq!(rep_single.chains[0].domains[0].end_1based, 53);
+    assert_eq!(rep_single.chains[0].domains[0].label, "PF91001");
+    assert_eq!(
+        rep_single.chains[0].domains[0].source,
+        ConstructDomainSource::PfamPdom
     );
 }
 
@@ -4475,9 +4485,16 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
     );
 
     // 3. Domain normalization clamps, sorts, and drops overlapping spans
-    let norm = super::linkers_orthologs::normalize_non_overlapping_domain_spans(
-        vec![[25, 40], [0, 20], [15, 30], [50, 999]],
+    let norm = super::linkers_orthologs::normalize_non_overlapping_labeled_domains(
+        vec![[25, 40], [0, 20], [15, 30], [50, 999]]
+            .into_iter()
+            .map(|span| super::linkers_orthologs::LabeledDomainSpan {
+                span,
+                family_name: None,
+            })
+            .collect(),
         60,
     );
-    assert_eq!(norm, vec![[1, 20], [25, 40], [50, 60]]);
+    let spans: Vec<[u16; 2]> = norm.into_iter().map(|d| d.span).collect();
+    assert_eq!(spans, vec![[1, 20], [25, 40], [50, 60]]);
 }
