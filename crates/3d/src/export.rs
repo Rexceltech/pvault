@@ -2,7 +2,10 @@
 //! Template `.cif` (`mmCIF`) Exporters (`pvault_3d::export`).
 
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq};
-use crate::sidechain::{PlacedHeavyAtom, reconstruct_residue_heavy_atoms};
+use crate::sidechain::{
+    PlacedHeavyAtom, ca_placed_heavy_atom, reconstruct_residue_heavy_atoms,
+    reconstruct_residue_heavy_backbone,
+};
 use pvault_core::types::{DatasetProvenance, Residue, dequantize_experimental_bfactor_half};
 use std::fmt::Write as _;
 
@@ -744,36 +747,38 @@ fn collect_export_residues(
         let Some((label_seq_id, active_res)) = *active_slot else {
             continue;
         };
-        let native_res = spec.native_residues[idx0];
         let b_factor = resolve_export_bfactor(spec, idx0);
         let col_u16 = u16::try_from(idx0).unwrap_or(u16::MAX);
-        let chis_opt = if active_res == native_res {
-            valid_chi.and_then(|frame| {
-                let q_slice = frame.chi_angles(idx0);
-                if q_slice.is_empty() {
-                    None
-                } else {
-                    let cnt = q_slice.len().min(4);
-                    for (dst, q) in chi_buf.iter_mut().zip(q_slice.iter().take(cnt)) {
-                        *dst = q.to_radians();
-                    }
-                    Some(&chi_buf[..cnt])
-                }
-            })
-        } else {
-            None
-        };
-
         let bb = &spec.backbone_atoms[idx0];
-        let reconstructed = reconstruct_residue_heavy_atoms(active_res, col_u16, bb, chis_opt);
-        let full_slice = reconstructed.atom_slice();
         let scoped_atoms: Vec<PlacedHeavyAtom> = match spec.atom_scope {
-            ExportAtomScope::CaTrace => full_slice.get(1..2).unwrap_or(&[]).to_vec(),
+            ExportAtomScope::CaTrace => vec![ca_placed_heavy_atom(col_u16, bb.ca)],
             ExportAtomScope::HeavyBackbone => {
-                let cap = if active_res == Residue::G { 4 } else { 5 };
-                full_slice[..full_slice.len().min(cap)].to_vec()
+                reconstruct_residue_heavy_backbone(active_res, col_u16, bb)
+                    .atom_slice()
+                    .to_vec()
             }
-            ExportAtomScope::AllAtom => full_slice.to_vec(),
+            ExportAtomScope::AllAtom => {
+                let native_res = spec.native_residues[idx0];
+                let chis_opt = if active_res == native_res {
+                    valid_chi.and_then(|frame| {
+                        let q_slice = frame.chi_angles(idx0);
+                        if q_slice.is_empty() {
+                            None
+                        } else {
+                            let cnt = q_slice.len().min(4);
+                            for (dst, q) in chi_buf.iter_mut().zip(q_slice.iter().take(cnt)) {
+                                *dst = q.to_radians();
+                            }
+                            Some(&chi_buf[..cnt])
+                        }
+                    })
+                } else {
+                    None
+                };
+                reconstruct_residue_heavy_atoms(active_res, col_u16, bb, chis_opt)
+                    .atom_slice()
+                    .to_vec()
+            }
         };
 
         let poly_off = i32::try_from(valid_chi.map_or(idx0, |f| f.polymer_offset_0based(idx0)))
@@ -1515,7 +1520,10 @@ mod tests {
     };
     use crate::nerf::{AnchoredTorsionFrame, ChiMask, QuantizedAngle, synthesize_ideal_backbone};
     use crate::pdb_ingest::parse_pdb_bytes;
-    use crate::sidechain::dunbrack_modal_chis;
+    use crate::sidechain::{
+        ca_placed_heavy_atom, dunbrack_modal_chis, reconstruct_residue_heavy_atoms,
+        reconstruct_residue_heavy_backbone,
+    };
     use pvault_core::types::Residue;
 
     fn sample_frame(seq: &[Residue]) -> AnchoredTorsionFrame {
@@ -2189,5 +2197,204 @@ mod tests {
         });
         assert_eq!(empty_threaded.emitted_residue_count, 0);
         assert_eq!(empty_threaded.emitted_atom_count, 0);
+    }
+
+    fn export_spec_for_parity<'a>(
+        format: ExportFormat,
+        atom_scope: ExportAtomScope,
+        sequence_mode: ExportSequenceMode,
+        native_residues: &'a [Residue],
+        backbone_atoms: &'a [crate::nerf::BackboneResidueAtoms],
+        chi_frame: Option<&'a AnchoredTorsionFrame>,
+        target_aligned_ascii: Option<&'a [u8]>,
+    ) -> StructureExportSpec<'a> {
+        StructureExportSpec {
+            format,
+            atom_scope,
+            b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+            sequence_mode,
+            start_1based: 1,
+            end_1based: native_residues.len(),
+            include_provenance: false,
+            accession: "FASTPATH_TEST",
+            title: "Fastpath parity",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 5,
+            native_residues,
+            backbone_atoms,
+            chi_frame,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: None,
+            global_lddt: None,
+            target_aligned_ascii,
+            target_label: Some("T1"),
+            provenance: None,
+        }
+    }
+
+    #[test]
+    fn catrace_and_heavy_backbone_atoms_match_full_reconstruction_bit_identically() {
+        let native = [
+            Residue::G,
+            Residue::P,
+            Residue::W,
+            Residue::A,
+            Residue::B,
+            Residue::Z,
+            Residue::J,
+            Residue::O,
+            Residue::X,
+            Residue::K,
+        ];
+        let frame = sample_frame(&native);
+        let mut atoms = frame.reconstruct_full(&native).expect("backbone");
+        // Collapse native Gly(0) CB onto CA so threading a non-Gly exercises resolve_non_gly_cb.
+        atoms[0].cb = atoms[0].ca;
+
+        let mut chi_buf = [0.0_f32; 4];
+        for (idx0, &active_res) in native.iter().enumerate() {
+            let col_u16 = u16::try_from(idx0).expect("u16");
+            let q_slice = frame.chi_angles(idx0);
+            let cnt = q_slice.len().min(4);
+            for (dst, q) in chi_buf.iter_mut().zip(q_slice.iter().take(cnt)) {
+                *dst = q.to_radians();
+            }
+            let chis_opt = (cnt > 0).then_some(&chi_buf[..cnt]);
+            let full = reconstruct_residue_heavy_atoms(active_res, col_u16, &atoms[idx0], chis_opt);
+            let full_slice = full.atom_slice();
+
+            let ca_fast = ca_placed_heavy_atom(col_u16, atoms[idx0].ca);
+            assert_eq!(ca_fast, full_slice[1], "CaTrace mismatch at {idx0}");
+
+            let hb_fast = reconstruct_residue_heavy_backbone(active_res, col_u16, &atoms[idx0]);
+            let expected_cap = if active_res == Residue::G { 4 } else { 5 };
+            assert_eq!(
+                hb_fast.atom_slice(),
+                &full_slice[..full_slice.len().min(expected_cap)],
+                "HeavyBackbone mismatch at {idx0} ({active_res:?})"
+            );
+        }
+    }
+
+    fn export_atom_tail(fmt: ExportFormat, line: &str) -> &str {
+        match fmt {
+            ExportFormat::Pdb => &line[12..],
+            ExportFormat::Mmcif => line
+                .split_once(' ')
+                .and_then(|(_, rest)| rest.split_once(' '))
+                .map_or(line, |(_, tail)| tail),
+        }
+    }
+
+    fn export_is_ca_line(fmt: ExportFormat, line: &str) -> bool {
+        match fmt {
+            ExportFormat::Pdb => &line[12..16] == " CA ",
+            ExportFormat::Mmcif => line.split_whitespace().nth(3) == Some("CA"),
+        }
+    }
+
+    fn export_is_hb_line(fmt: ExportFormat, line: &str) -> bool {
+        match fmt {
+            ExportFormat::Pdb => {
+                matches!(&line[12..16], " N  " | " CA " | " C  " | " O  " | " CB ")
+            }
+            ExportFormat::Mmcif => line
+                .split_whitespace()
+                .nth(3)
+                .is_some_and(|a| matches!(a, "N" | "CA" | "C" | "O" | "CB")),
+        }
+    }
+
+    #[test]
+    fn gapped_pdb_and_mmcif_exports_match_across_scopes_and_threading() {
+        let native = [
+            Residue::G,
+            Residue::P,
+            Residue::W,
+            Residue::A,
+            Residue::B,
+            Residue::Z,
+            Residue::J,
+            Residue::O,
+            Residue::X,
+            Residue::K,
+        ];
+        let mut frame = sample_frame(&native);
+        // Inject an internal polymer gap so polymer_offset_0based(idx0) != idx0 is verified on all scopes.
+        frame.gap_runs.push(pvault_core::types::PolymerGapRun {
+            atom_idx: 3,
+            missing_residues: 9,
+        });
+        let mut atoms = frame.reconstruct_full(&native).expect("backbone");
+        atoms[0].cb = atoms[0].ca;
+        let target = b"WPGA-ZXOKR";
+
+        for fmt in [ExportFormat::Pdb, ExportFormat::Mmcif] {
+            for seq_mode in [
+                ExportSequenceMode::Native,
+                ExportSequenceMode::ThreadedConstruct,
+            ] {
+                let ca_out = format_structure_export(&export_spec_for_parity(
+                    fmt,
+                    ExportAtomScope::CaTrace,
+                    seq_mode,
+                    &native,
+                    &atoms,
+                    Some(&frame),
+                    Some(target),
+                ));
+                let hb_out = format_structure_export(&export_spec_for_parity(
+                    fmt,
+                    ExportAtomScope::HeavyBackbone,
+                    seq_mode,
+                    &native,
+                    &atoms,
+                    Some(&frame),
+                    Some(target),
+                ));
+                let all_out = format_structure_export(&export_spec_for_parity(
+                    fmt,
+                    ExportAtomScope::AllAtom,
+                    seq_mode,
+                    &native,
+                    &atoms,
+                    Some(&frame),
+                    Some(target),
+                ));
+
+                assert_eq!(ca_out.emitted_residue_count, all_out.emitted_residue_count);
+                assert_eq!(hb_out.emitted_residue_count, all_out.emitted_residue_count);
+
+                let ca_tails: Vec<&str> = ca_out
+                    .content
+                    .lines()
+                    .filter(|l| l.starts_with("ATOM") && export_is_ca_line(fmt, l))
+                    .map(|l| export_atom_tail(fmt, l))
+                    .collect();
+                let all_ca_tails: Vec<&str> = all_out
+                    .content
+                    .lines()
+                    .filter(|l| l.starts_with("ATOM") && export_is_ca_line(fmt, l))
+                    .map(|l| export_atom_tail(fmt, l))
+                    .collect();
+                assert_eq!(ca_tails, all_ca_tails);
+
+                let hb_tails: Vec<&str> = hb_out
+                    .content
+                    .lines()
+                    .filter(|l| l.starts_with("ATOM"))
+                    .map(|l| export_atom_tail(fmt, l))
+                    .collect();
+                let all_hb_tails: Vec<&str> = all_out
+                    .content
+                    .lines()
+                    .filter(|l| l.starts_with("ATOM") && export_is_hb_line(fmt, l))
+                    .map(|l| export_atom_tail(fmt, l))
+                    .collect();
+                assert_eq!(hb_tails, all_hb_tails);
+            }
+        }
     }
 }

@@ -7,7 +7,10 @@
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pvault_3d::constellation::ConstellationSpec;
-use pvault_3d::export::{ExportTempFactorTrack, PdbExportSpec, format_pdb_with_provenance};
+use pvault_3d::export::{
+    ExportAtomScope, ExportBFactorMode, ExportFormat, ExportSequenceMode, ExportTempFactorTrack,
+    PdbExportSpec, StructureExportSpec, format_pdb_with_provenance, format_structure_export,
+};
 use pvault_3d::hse::{
     PerResidue3dQuality, ResidueEvolutionaryPrior, compute_spatial_conservation_hse_and_sap,
     detect_serp_crystallization_patches, propose_pross_surface_rescue,
@@ -21,7 +24,7 @@ use pvault_3d::pdb_ingest::encode_inline_structure_query;
 use pvault_3d::picking::{SpatialContactRadius, find_spatial_contacts_angstroms};
 use pvault_3d::ribbon::{
     RibbonColorMode, RibbonMeshSpec, StructureRepMode, build_cartoon_ribbon_mesh_with_target,
-    build_ribbon_mesh, recolor_ribbon_mesh_with_target_in_place,
+    build_ribbon_mesh, recolor_ribbon_mesh_with_target_in_place, resolve_residue_color_with_mode,
 };
 use pvault_3d::sidechain::reconstruct_chain_heavy_atoms;
 use pvault_3d::state3di::extract_3di_sequence;
@@ -349,6 +352,89 @@ fn bench_p3d(c: &mut Criterion) {
                 PerResidue3dQuality::Unannotated,
             );
             black_box((pross.len(), serp.len()))
+        });
+    });
+
+    group.bench_function("export_pdb_catrace_393aa", |b| {
+        let fx = fixture_393aa();
+        let spec = StructureExportSpec {
+            format: ExportFormat::Pdb,
+            atom_scope: ExportAtomScope::CaTrace,
+            b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+            sequence_mode: ExportSequenceMode::Native,
+            start_1based: 1,
+            end_1based: fx.seq.len(),
+            include_provenance: false,
+            accession: "BENCH_393AA",
+            title: "CaTrace export benchmark",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 1,
+            native_residues: &fx.seq,
+            backbone_atoms: &fx.atoms,
+            chi_frame: Some(&fx.frame),
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: None,
+            global_lddt: None,
+            target_aligned_ascii: None,
+            target_label: None,
+            provenance: None,
+        };
+        b.iter(|| {
+            let out = format_structure_export(black_box(&spec));
+            black_box(out.content.len())
+        });
+    });
+
+    group.bench_function("export_pdb_heavy_backbone_393aa", |b| {
+        let fx = fixture_393aa();
+        let spec = StructureExportSpec {
+            format: ExportFormat::Pdb,
+            atom_scope: ExportAtomScope::HeavyBackbone,
+            b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+            sequence_mode: ExportSequenceMode::Native,
+            start_1based: 1,
+            end_1based: fx.seq.len(),
+            include_provenance: false,
+            accession: "BENCH_393AA",
+            title: "HeavyBackbone export benchmark",
+            chain_id: "A",
+            coordinate_source: "p3d",
+            domain_start_1based: 1,
+            native_residues: &fx.seq,
+            backbone_atoms: &fx.atoms,
+            chi_frame: Some(&fx.frame),
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            shannon_entropies: None,
+            per_residue_lddt: None,
+            global_lddt: None,
+            target_aligned_ascii: None,
+            target_label: None,
+            provenance: None,
+        };
+        b.iter(|| {
+            let out = format_structure_export(black_box(&spec));
+            black_box(out.content.len())
+        });
+    });
+
+    group.bench_function("resolve_residue_color_loop_393aa", |b| {
+        let fx = fixture_393aa();
+        b.iter(|| {
+            let mut sum = 0.0_f32;
+            for r in 0..fx.seq.len() {
+                let c = resolve_residue_color_with_mode(
+                    black_box(r),
+                    black_box(fx.seq.len()),
+                    black_box(fx.ss[r]),
+                    black_box(RibbonColorMode::SecondaryStructure),
+                    None,
+                    false,
+                );
+                sum += c[0];
+            }
+            black_box(sum)
         });
     });
 

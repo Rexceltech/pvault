@@ -14,8 +14,9 @@ use pvault_core::packed::{
     count_conserved_entropy_2bit, pack_entropy_2bit, pack_residues_5bit, pack_residues_5bit_into,
     packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into,
 };
+use pvault_core::prosite::PrositePattern;
 use pvault_core::search::{
-    AlignerScratch, CompositionBiasMode, QueryKmerScorer, ScoringMode,
+    AlignerScratch, CompositionBiasMode, QueryKmerScorer, QueryPssmProfile, ScoringMode,
     align_joint_1d_3di_into_scratch, align_query_to_centroid, align_query_to_centroid_with_options,
     align_query_to_centroid_with_threshold, score_joint_1d_3di_into_scratch,
 };
@@ -277,6 +278,31 @@ fn bench_search_and_alignment(c: &mut Criterion) {
     });
 
     bench_sw_dp_and_delta(&mut group);
+
+    group.bench_function("pssm_profile_construct_and_slice_384aa", |b| {
+        let fix = core_fixtures();
+        b.iter(|| {
+            let pssm = QueryPssmProfile::from_query_blosum62_prior(black_box(&fix.homolog_query));
+            let sub = pssm.slice_subwindow(black_box(&fix.homolog_query[..192]), 0, 192);
+            black_box(sub.len())
+        });
+    });
+
+    group.bench_function("prosite_packed_subwindow_unaligned_1024_seqs", |b| {
+        let fix = core_fixtures();
+        let pat = PrositePattern::compile("[ASTG]-x(4)-[LIVM]-x(4)-[DEKR]")
+            .expect("valid prosite pattern");
+        b.iter(|| {
+            let mut hits = 0usize;
+            for (packed, len) in &fix.packed_corpus {
+                let slice_len = len.saturating_sub(3);
+                if pat.is_match_packed_subwindow(black_box(packed), 3, slice_len) {
+                    hits += 1;
+                }
+            }
+            black_box(hits)
+        });
+    });
 
     group.finish();
 }

@@ -141,6 +141,12 @@ impl PrecomputedChain3dColoring {
 }
 
 #[derive(Copy, Clone)]
+pub(super) enum SecondaryStructureSource<'a> {
+    Slice(&'a [SecondaryStructure]),
+    Uniform(SecondaryStructure),
+}
+
+#[derive(Copy, Clone)]
 pub(super) struct RibbonStyleContext<'a> {
     pub(super) seq_len: usize,
     pub(super) mode: RibbonColorMode,
@@ -148,7 +154,7 @@ pub(super) struct RibbonStyleContext<'a> {
     pub(super) spatial_pooling_3d: bool,
     pub(super) centroid_seq: &'a [Residue],
     pub(super) active_seq: &'a [Residue],
-    pub(super) ss_per_res: &'a [SecondaryStructure],
+    pub(super) ss_source: SecondaryStructureSource<'a>,
     pub(super) col_stats: Option<&'a [WireColumnStat]>,
     pub(super) mapped_col_mask: Option<&'a [bool]>,
     pub(super) dms_scores: Option<&'a [f32]>,
@@ -182,7 +188,7 @@ impl<'a> RibbonStyleContext<'a> {
             spatial_pooling_3d: spec.spatial_pooling_3d,
             centroid_seq: spec.seq,
             active_seq,
-            ss_per_res: ss_slice,
+            ss_source: SecondaryStructureSource::Slice(ss_slice),
             col_stats: spec.col_stats,
             mapped_col_mask: spec.mapped_col_mask,
             dms_scores: spec.dms_scores,
@@ -232,6 +238,16 @@ impl<'a> RibbonStyleContext<'a> {
     }
 
     #[inline]
+    pub(super) fn secondary_structure_at(&self, r: usize) -> SecondaryStructure {
+        match self.ss_source {
+            SecondaryStructureSource::Slice(slice) => {
+                slice.get(r).copied().unwrap_or(SecondaryStructure::Loop)
+            }
+            SecondaryStructureSource::Uniform(ss) => ss,
+        }
+    }
+
+    #[inline]
     pub(super) fn sap_ao_bm_basis(&self, r: usize) -> f32 {
         if self.spatial_pooling_3d
             && let Some(sp) = self.spatial_report
@@ -258,11 +274,7 @@ pub(super) struct ResolvedResidueStyle {
 impl ResolvedResidueStyle {
     #[inline]
     pub(super) fn resolve(r: usize, ctx: &RibbonStyleContext<'_>) -> Self {
-        let ss = ctx
-            .ss_per_res
-            .get(r)
-            .copied()
-            .unwrap_or(SecondaryStructure::Loop);
+        let ss = ctx.secondary_structure_at(r);
         let model_atom_idx = u16::try_from(r).unwrap_or(u16::MAX);
         let is_violated = ctx.is_atom_violated(model_atom_idx);
         let target_class = ctx.classify_target_at(r);
@@ -469,11 +481,7 @@ fn resolve_base_residue_rgba(
     let mapped = ctx.is_col_mapped(r);
     let active_res = ctx.active_residue_at(r);
     let kd = residue_kd(active_res);
-    let ss = ctx
-        .ss_per_res
-        .get(r)
-        .copied()
-        .unwrap_or(SecondaryStructure::Loop);
+    let ss = ctx.secondary_structure_at(r);
 
     match ctx.mode {
         RibbonColorMode::ConservationEntropy => resolve_conservation_rgba(r, mapped, ctx),
@@ -702,7 +710,6 @@ pub fn resolve_residue_color_with_target(
     }
     let active_res = resolve_active_residue(&[], None, col_stats, r);
     let single_res = [active_res];
-    let ss_vec = vec![ss; r + 1];
     let ctx = RibbonStyleContext {
         seq_len: seq_len.max(1),
         mode,
@@ -710,7 +717,7 @@ pub fn resolve_residue_color_with_target(
         spatial_pooling_3d: false,
         centroid_seq: &[],
         active_seq: if r == 0 { &single_res } else { &[] },
-        ss_per_res: &ss_vec,
+        ss_source: SecondaryStructureSource::Uniform(ss),
         col_stats,
         mapped_col_mask: None,
         dms_scores: None,
@@ -1186,4 +1193,124 @@ pub(super) fn rainbow_n_to_c_rgba(r: usize, seq_len: usize) -> [f32; 4] {
 #[inline]
 pub(super) const fn has_surface_flag(flags: u8) -> bool {
     (flags & VERTEX_FLAG_SURFACE) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ResidueTargetFlags, RibbonColorMode, RibbonStyleContext, SecondaryStructureSource,
+        StructureRepMode, resolve_base_residue_rgba, resolve_residue_color_with_target,
+    };
+    use pvault_core::types::{CentroidCol0, LogoResidueCount, Residue, SecondaryStructure};
+    use pvault_core::wire::WireColumnStat;
+
+    fn sample_stat(
+        col: u16,
+        shannon_entropy_bits: f32,
+        occupancy: f32,
+        res: Residue,
+    ) -> WireColumnStat {
+        WireColumnStat {
+            col_idx: CentroidCol0::new(col).unwrap_or(CentroidCol0::ZERO),
+            dominant_residue: res,
+            occupancy,
+            shannon_entropy_bits,
+            info_content_bits: 4.321_928 - shannon_entropy_bits,
+            top_residues: [LogoResidueCount {
+                residue: res,
+                count: 10,
+            }; 4],
+        }
+    }
+
+    #[test]
+    fn resolve_residue_color_uniform_ss_matches_slice_context_across_all_modes() {
+        let stats = [
+            sample_stat(0, 0.4, 0.95, Residue::W),
+            sample_stat(1, 1.5, 0.70, Residue::D),
+            sample_stat(2, 3.1, 0.50, Residue::K),
+        ];
+        let modes = [
+            RibbonColorMode::ConservationEntropy,
+            RibbonColorMode::SecondaryStructure,
+            RibbonColorMode::RainbowNToC,
+            RibbonColorMode::TargetSequenceMatch,
+            RibbonColorMode::AiConfidencePlddt,
+            RibbonColorMode::StructuralState3Di,
+            RibbonColorMode::HydrophobicityKd,
+            RibbonColorMode::ShapelyAminoAcid,
+            RibbonColorMode::HydropathyWindow19,
+            RibbonColorMode::ElectrostaticChargePh74,
+            RibbonColorMode::SurfaceAggregationPropensity,
+            RibbonColorMode::MutationalSensitivityDms,
+            RibbonColorMode::LocalSuperpositionLddt,
+            RibbonColorMode::ContactEntropy8A,
+            RibbonColorMode::HotspotQuadrantHse,
+        ];
+        let ss_variants = [
+            SecondaryStructure::Helix,
+            SecondaryStructure::Sheet,
+            SecondaryStructure::Turn,
+            SecondaryStructure::Loop,
+        ];
+        let flag_variants = [
+            ResidueTargetFlags::default(),
+            ResidueTargetFlags::from_violated(true),
+            ResidueTargetFlags::from_parts(false, super::super::TargetColumnClass::Gap),
+            ResidueTargetFlags::from_parts(false, super::super::TargetColumnClass::Substitution),
+        ];
+
+        for &mode in &modes {
+            for &ss in &ss_variants {
+                for &flags in &flag_variants {
+                    for &r in &[0usize, 1, 2, 250, 2000] {
+                        let actual = resolve_residue_color_with_target(
+                            r,
+                            2001,
+                            ss,
+                            mode,
+                            Some(&stats),
+                            flags,
+                        );
+                        if flags.is_violated() {
+                            assert_eq!(actual, [1.0, 0.22, 0.18, 1.0]);
+                            continue;
+                        }
+                        let active_res = super::resolve_active_residue(&[], None, Some(&stats), r);
+                        let single_res = [active_res];
+                        let ss_slice = vec![ss; r + 1];
+                        let slice_ctx = RibbonStyleContext {
+                            seq_len: 2001,
+                            mode,
+                            rep_mode: StructureRepMode::Cartoon,
+                            spatial_pooling_3d: false,
+                            centroid_seq: &[],
+                            active_seq: if r == 0 { &single_res } else { &[] },
+                            ss_source: SecondaryStructureSource::Slice(&ss_slice),
+                            col_stats: Some(&stats),
+                            mapped_col_mask: None,
+                            dms_scores: None,
+                            violated_atoms: &[],
+                            valid_target: None,
+                            states_3di: None,
+                            spatial_report: None,
+                            plddt_per_res: None,
+                            b_factor_per_res: None,
+                            lddt_per_res: None,
+                        };
+                        let mut expected = resolve_base_residue_rgba(r, 0, flags, &slice_ctx);
+                        if flags.is_target_gap() && mode != RibbonColorMode::TargetSequenceMatch {
+                            expected = [
+                                expected[0].mul_add(0.42, 0.32 * 0.58),
+                                expected[1].mul_add(0.42, 0.38 * 0.58),
+                                expected[2].mul_add(0.42, 0.48 * 0.58),
+                                1.0,
+                            ];
+                        }
+                        assert_eq!(actual, expected, "color mismatch for {mode:?} {ss:?} r={r}");
+                    }
+                }
+            }
+        }
+    }
 }
