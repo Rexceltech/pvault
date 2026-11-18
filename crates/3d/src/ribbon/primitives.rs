@@ -15,9 +15,9 @@ use crate::sidechain::{
     AtomElement, PlacedHeavyAtom, ReconstructedChainAtoms, VertexHeteroatomTag,
 };
 use crate::surface::{SurfaceResidueStyle, append_gaussian_molecular_surface};
-use crate::wire::WireColumnStat;
 use core::f32::consts::PI;
 use pvault_core::types::{Residue, SecondaryStructure};
+use pvault_core::wire::WireColumnStat;
 
 pub(super) const RING_SIDES: usize = 6;
 /// Maximum squared $C_\alpha - C_\alpha$ distance (`25.0 Å²` = `5.0 Å`) treated as a contiguous

@@ -14,6 +14,7 @@ pub mod sha256;
 pub mod simd;
 pub mod sort;
 pub mod types;
+pub mod wire;
 
 pub use biophysics::{
     AaComposition, BLACK_MOULD_SHIFTED_HYDROPHOBICITY, BiophysicsMetric, BiophysicsSummaryDto,

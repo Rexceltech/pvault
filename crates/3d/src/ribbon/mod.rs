@@ -35,8 +35,8 @@ use crate::nerf::{
     DIHEDRAL_N_C_CA_CB, DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry, nerf_place_atom_with_sincos,
 };
 use crate::sidechain::{VertexHeteroatomTag, reconstruct_chain_heavy_atoms_with_native};
-use crate::wire::WireColumnStat;
 use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure, State3Di};
+use pvault_core::wire::WireColumnStat;
 use serde::{Deserialize, Serialize};
 
 /// 44-byte interleaved GPU vertex shared across `Cartoon`, `Stick`, `Sphere`, and `Surface`

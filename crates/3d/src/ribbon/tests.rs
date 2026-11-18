@@ -2,6 +2,7 @@ use super::*;
 use crate::nerf::AnchoredTorsionFrame;
 use crate::surface::SURFACE_SHELL_ALPHA;
 use pvault_core::types::CentroidCol0;
+use pvault_core::wire::WireColumnStat;
 
 fn make_helix_ca_trace(n: usize) -> Vec<[f32; 3]> {
     (0..n)

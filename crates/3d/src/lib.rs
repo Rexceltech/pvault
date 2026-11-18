@@ -19,7 +19,6 @@ pub mod sidechain;
 pub mod state3di;
 pub mod state3di_weights;
 pub mod surface;
-pub mod wire;
 
 pub use crate::constellation::{
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
@@ -65,8 +64,8 @@ pub use crate::projection::{
 };
 use crate::ribbon::{RibbonMesh, build_cartoon_ribbon_mesh};
 pub use crate::state3di::{extract_3di_descriptors_with_gaps, extract_3di_sequence_with_gaps};
-use crate::wire::WireColumnStat;
 use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure};
+use pvault_core::wire::WireColumnStat;
 
 /// Computes the 3D Euclidean $C_\alpha - C_\alpha$ distance (in Angstroms) between residue `r1`
 /// and residue `r2` using **local anchored segment reconstruction** without decoding

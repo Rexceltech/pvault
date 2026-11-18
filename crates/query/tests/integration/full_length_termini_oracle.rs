@@ -16,16 +16,16 @@
 
 use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
-use pvault_3d::wire::{
-    WIRE_MAGIC_TILE, WireConstructViolation, WireViewportRow, WireViewportTile,
-    decode_viewport_tile_binary, encode_viewport_tile_binary,
-};
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
     CanonicalSpan0, CentroidColSpan0, ClusterId, ExperimentalResolution, MemberSpan1, Percentage,
     QueryColSpan0, Residue, RowWindow, SequenceTermini, StructureSource, TaxId, TopologyMode,
     VaultEntityKind,
+};
+use pvault_core::wire::{
+    WIRE_MAGIC_TILE, WireConstructViolation, WireViewportRow, WireViewportTile,
+    decode_viewport_tile_binary, encode_viewport_tile_binary,
 };
 use pvault_ingest::a3m_ingest::build_cluster_from_a3m_bytes;
 use pvault_query::colabfold::{

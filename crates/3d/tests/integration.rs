@@ -19,11 +19,6 @@ use pvault_3d::nerf::{
 };
 use pvault_3d::picking::{SpatialContactRadius, pick_residue_ray};
 use pvault_3d::state3di::extract_3di_sequence;
-use pvault_3d::wire::{
-    WireColumnStat, WireConservationProfile, WireConstructViolation, WireViewportRow,
-    WireViewportTile, decode_conservation_profile_binary, decode_viewport_tile_binary,
-    encode_conservation_profile_binary, encode_viewport_tile_binary,
-};
 use pvault_3d::{
     HotspotQuadrant, SpatialConservationTier, compute_spatial_conservation_and_hse,
     measure_local_ca_distance, synthesize_hinged_variant,
@@ -32,6 +27,11 @@ use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::types::{
     CentroidCol0, CentroidColSpan0, ClusterId, ConstructDefect, LogoResidueCount, ModelAtomIdx0,
     Percentage, QueryCol0, Residue, RowWindow, SeqId, State3Di, TaxId,
+};
+use pvault_core::wire::{
+    WireColumnStat, WireConservationProfile, WireConstructViolation, WireViewportRow,
+    WireViewportTile, decode_conservation_profile_binary, decode_viewport_tile_binary,
+    encode_conservation_profile_binary, encode_viewport_tile_binary,
 };
 use std::f32::consts::PI;
 
@@ -298,10 +298,10 @@ fn test_3d_ribbon_picking_and_torsion_morph_bond_invariance() {
 
 #[test]
 fn test_lddt_and_kabsch_tm_score_invariance() {
-    use pvault_3d::nerf::{
-        BackboneResidueAtoms, FoldSimilarityClass, LddtInclusionRadius, compute_ca_lddt,
-        compute_kabsch_tm_score,
+    use pvault_3d::metrics::{
+        FoldSimilarityClass, LddtInclusionRadius, compute_ca_lddt, compute_kabsch_tm_score,
     };
+    use pvault_3d::nerf::BackboneResidueAtoms;
     let len = 90usize;
     let seq: Vec<Residue> = (0..len).map(|i| Residue::ALL[i % 20]).collect();
     let angles: Vec<(f32, f32, f32)> = (0..len)

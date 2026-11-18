@@ -13,12 +13,12 @@ use crate::hse::{
 use crate::sidechain::{VertexHeteroatomTag, decode_ao_byte};
 use crate::state3di::extract_3di_sequence;
 use crate::surface::SURFACE_SHELL_ALPHA;
-use crate::wire::WireColumnStat;
 use pvault_core::biophysics::{
     BLACK_MOULD_SHIFTED_HYDROPHOBICITY, KYTE_DOOLITTLE_HYDROPATHY, hydropathy_window_19_at,
     residue_charge_ph74,
 };
 use pvault_core::types::{ModelAtomIdx0, Residue, SecondaryStructure, State3Di};
+use pvault_core::wire::WireColumnStat;
 
 /// Neutral unannotated slate-gray RGBA (`#94a3b8`) emitted when 3D coordinate quality or
 /// aligned MSA profile data is absent.

@@ -6,7 +6,8 @@ use super::{
     MAX_ALIGNED_CA_DIST_SQ, MAX_TRAINING_PAIRS, MIN_DOMAIN_PAIR_TM_SCORE,
 };
 use flate2::read::GzDecoder;
-use pvault_3d::nerf::{BackboneResidueAtoms, compute_kabsch_tm_score_normalized, dist_sq};
+use pvault_3d::metrics::compute_kabsch_tm_score_normalized;
+use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
 use pvault_3d::state3di::extract_3di_descriptors_with_gaps;
 use pvault_3d::state3di_weights::{DEFAULT_3DI_VQVAE_WEIGHTS, NUM_3DI_FEATURES};
 use pvault_core::types::{

@@ -4,7 +4,7 @@
 //! directly into WebGL2 / WASM typed arrays (`Float32Array`, `Uint8Array`, `Uint32Array`) with zero
 //! JSON parsing overhead on the hot path.
 
-use pvault_core::types::{
+use crate::types::{
     CentroidCol0, CentroidColSpan0, ClusterId, ConstructDefect, LogoResidueCount, MemberSpan1,
     Percentage, QueryCol0, Residue, RowWindow, SeqId, TaxId,
 };

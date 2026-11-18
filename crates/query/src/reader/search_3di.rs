@@ -2,10 +2,11 @@
 //! (`pvault_query::reader::search_3di`).
 
 use core::num::NonZeroU32;
-use pvault_3d::nerf::{
-    AnchoredTorsionFrame, BackboneResidueAtoms, FoldSimilarityClass, LddtInclusionRadius,
-    compute_ca_lddt_normalized, compute_kabsch_tm_score_normalized,
+use pvault_3d::metrics::{
+    FoldSimilarityClass, LddtInclusionRadius, compute_ca_lddt_normalized,
+    compute_kabsch_tm_score_normalized,
 };
+use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_5bit_into, unpack_residues_5bit_into};
 use pvault_core::search::{
     AlignerScratch, Joint3DiAlignment, JointDpScore, PrefilterScore, Query3DiScorer,

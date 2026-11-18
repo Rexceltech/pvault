@@ -2074,8 +2074,6 @@ pub fn quantize_rama_basin(phi: f32, psi: f32) -> u8 {
     (bx << 4) | by
 }
 
-pub use crate::metrics::*;
-
 #[cfg(test)]
 #[expect(
     clippy::cast_precision_loss,
