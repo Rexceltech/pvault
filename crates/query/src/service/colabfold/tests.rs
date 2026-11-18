@@ -1,0 +1,789 @@
+use super::super::VaultService;
+use super::templates::{
+    ColabFoldTemplateBundleState, PendingMmcifChainSlice, ProjectedQuery3DiSeed,
+    UniqueSeqCandidateBuffer, coalesce_pending_cif_slices, template_hit_composite_score,
+};
+use super::*;
+use crate::colabfold::{ColabFoldSearchMode, ColabFoldTemplateMode};
+use crate::reader::StructureVaultSearchExt;
+use pvault_3d::nerf::AnchoredTorsionFrame;
+use pvault_core::types::{P3dChainId, RawP3dChainEntry, Residue, StructureSource};
+use pvault_storage::p3d::{
+    LocalP3dMmapStorage, P3dSourceFilter, P3dStructuralSearchHitDto, StructureVaultReader,
+};
+use std::collections::HashSet;
+use std::num::NonZeroU32;
+
+#[test]
+fn unique_seq_candidate_buffer_prioritizes_distinct_sequence_hashes() {
+    let chains = [
+        RawP3dChainEntry {
+            seq_hash64: 0xAA11,
+            first_conf_id: 0,
+            span_start: 0,
+            span_len: 100,
+        },
+        RawP3dChainEntry {
+            seq_hash64: 0xAA11,
+            first_conf_id: 1,
+            span_start: 0,
+            span_len: 100,
+        },
+        RawP3dChainEntry {
+            seq_hash64: 0xBB22,
+            first_conf_id: 2,
+            span_start: 0,
+            span_len: 100,
+        },
+        RawP3dChainEntry {
+            seq_hash64: 0xCC33,
+            first_conf_id: 3,
+            span_start: 0,
+            span_len: 95,
+        },
+    ];
+
+    let mut buf = UniqueSeqCandidateBuffer::new(&chains, None, P3dSourceFilter::AllSources, 4);
+    for raw_cid in [0u32, 1, 2, 3] {
+        buf.push(P3dChainId::new(raw_cid).unwrap());
+    }
+    // When capped at 3: chains 0 (0xAA11), 2 (0xBB22), and 3 (0xCC33) are chosen ahead of duplicate chain 1
+    let top3: Vec<u32> = buf.finalize(3).into_iter().map(P3dChainId::get).collect();
+    assert_eq!(top3, vec![0, 2, 3]);
+
+    // When capped at 4: duplicate chain 1 backfills the 4th slot after all distinct sequences
+    let mut buf4 = UniqueSeqCandidateBuffer::new(&chains, None, P3dSourceFilter::AllSources, 4);
+    for raw_cid in [0u32, 1, 2, 3] {
+        buf4.push(P3dChainId::new(raw_cid).unwrap());
+    }
+    let top4: Vec<u32> = buf4.finalize(4).into_iter().map(P3dChainId::get).collect();
+    assert_eq!(top4, vec![0, 2, 3, 1]);
+}
+
+#[test]
+fn p3d_source_filter_accepts_only_experimental_when_configured() {
+    use pvault_core::types::StructureSource;
+    assert!(StructureSource::WwPdb.is_experimental());
+    assert!(StructureSource::Scope40.is_experimental());
+    assert!(!StructureSource::AfdbSwissProt.is_experimental());
+    assert!(!StructureSource::AfdbProteome.is_experimental());
+    assert!(!StructureSource::EsmFold.is_experimental());
+    assert!(!StructureSource::Custom.is_experimental());
+
+    assert!(P3dSourceFilter::ExperimentalOnly.accepts(Some(StructureSource::WwPdb)));
+    assert!(P3dSourceFilter::ExperimentalOnly.accepts(Some(StructureSource::Scope40)));
+    assert!(!P3dSourceFilter::ExperimentalOnly.accepts(Some(StructureSource::AfdbSwissProt)));
+    assert!(P3dSourceFilter::AllSources.accepts(Some(StructureSource::AfdbSwissProt)));
+}
+
+#[test]
+fn normalize_colabfold_template_id_strips_pdb_chain_suffix() {
+    assert_eq!(normalize_colabfold_template_id("1APS_A", 7), "1aps");
+    assert_eq!(normalize_colabfold_template_id("2LZM:B", 7), "2lzm");
+    assert_eq!(normalize_colabfold_template_id("P0A6F5", 7), "p0a6f5");
+    assert_eq!(normalize_colabfold_template_id("___", 42), "p3d42");
+}
+
+#[test]
+fn split_colabfold_template_and_chain_extracts_pdb_chain_suffix() {
+    assert_eq!(
+        split_colabfold_template_and_chain("1GLA_B", 7),
+        ("1gla".to_owned(), "B".to_owned())
+    );
+    assert_eq!(
+        split_colabfold_template_and_chain("2LZM:c", 7),
+        ("2lzm".to_owned(), "C".to_owned())
+    );
+    assert_eq!(
+        split_colabfold_template_and_chain("P0A6F5", 7),
+        ("p0a6f5".to_owned(), "A".to_owned())
+    );
+    assert_eq!(
+        split_colabfold_template_and_chain("AF-P0A6F5-F1", 7),
+        ("afp0a6f5f1".to_owned(), "A".to_owned())
+    );
+}
+
+#[test]
+fn boost_shared_quaternary_template_hits_promotes_shared_pdb_complex() {
+    let make_hit = |chain_id: u32, acc: &str, bit_score: f32| P3dStructuralSearchHitDto {
+        chain_id,
+        accession: acc.to_owned(),
+        secondary_accession: None,
+        description: String::new(),
+        tax_id: None,
+        span_len: 50,
+        mean_plddt: None,
+        mean_b_factor: Some(18.0),
+        resolution_angstroms: Some(1.9),
+        source: "WwPdb".to_owned(),
+        license: "CC0".to_owned(),
+        alignment_score: 100,
+        bit_score,
+        e_value: 1e-20,
+        pct_id_1d: 80,
+        pct_id_3di: 80,
+        cov_query: 95,
+        cov_target: 95,
+        query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 50).expect("span"),
+        target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, 50).expect("span"),
+        aln_len: 50,
+        matches_1d: 40,
+        mismatches_1d: 10,
+        gap_opens: 0,
+        cigar: "50M".to_owned(),
+        tm_score: 0.85,
+        superposed_rmsd_angstroms: Some(1.0),
+        lddt: Some(0.9),
+        fold_similarity_class: "SameFold".to_owned(),
+    };
+
+    let mut per_chain = ChainStructuralHitCsr::with_chain_capacity(2);
+    per_chain.push_chain_hits(vec![
+        make_hit(1, "9ZZZ_A", 200.0), // monomeric hit with slightly higher raw bit_score
+        make_hit(2, "1GLA_A", 180.0), // shared complex chain A
+    ]);
+    per_chain.push_chain_hits(vec![
+        make_hit(3, "8YYY_A", 200.0), // monomeric hit with slightly higher raw bit_score
+        make_hit(4, "1GLA_B", 180.0), // shared complex chain B
+    ]);
+
+    boost_shared_quaternary_template_hits(&mut per_chain);
+    assert_eq!(per_chain.hits_for_chain(0)[0].accession, "1GLA_A");
+    assert_eq!(per_chain.hits_for_chain(1)[0].accession, "1GLA_B");
+}
+
+#[test]
+fn template_hit_composite_score_rewards_modality_specific_quality() {
+    let base_exp = P3dStructuralSearchHitDto {
+        chain_id: 1,
+        accession: "1GLA_A".to_owned(),
+        secondary_accession: None,
+        description: String::new(),
+        tax_id: None,
+        span_len: 100,
+        mean_plddt: None,
+        mean_b_factor: Some(22.0),
+        resolution_angstroms: Some(1.8),
+        source: "pdb100".to_owned(),
+        license: "CC0-1.0".to_owned(),
+        alignment_score: 200,
+        bit_score: 180.0,
+        e_value: 1e-30,
+        pct_id_1d: 85,
+        pct_id_3di: 85,
+        cov_query: 90,
+        cov_target: 90,
+        query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 100).expect("span"),
+        target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, 100).expect("span"),
+        aln_len: 100,
+        matches_1d: 85,
+        mismatches_1d: 15,
+        gap_opens: 0,
+        cigar: "100M".to_owned(),
+        tm_score: 0.90,
+        superposed_rmsd_angstroms: Some(1.1),
+        lddt: Some(0.92),
+        fold_similarity_class: "same_fold".to_owned(),
+    };
+    let mut low_res_exp = base_exp.clone();
+    low_res_exp.resolution_angstroms = Some(3.4);
+    assert!(template_hit_composite_score(&base_exp) > template_hit_composite_score(&low_res_exp));
+
+    let mut pred_high = low_res_exp.clone();
+    pred_high.source = "afdb_swissprot".to_owned();
+    pred_high.resolution_angstroms = None;
+    pred_high.mean_b_factor = None;
+    pred_high.mean_plddt = Some(88);
+    let mut pred_low = pred_high.clone();
+    pred_low.mean_plddt = Some(55);
+    assert!(template_hit_composite_score(&pred_high) > template_hit_composite_score(&pred_low));
+}
+
+#[test]
+fn coalesce_pending_cif_slices_merges_distinct_chains_into_single_cif() {
+    let residues = vec![Residue::A; 6];
+    let angles = vec![(-1.0f32, -0.7f32, std::f32::consts::PI); 6];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+    let mut frame =
+        AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("valid frame");
+    frame.quality_q = vec![36, 40, 44, 48, 52, 56];
+
+    let slices = vec![
+        PendingMmcifChainSlice {
+            template_id: "1gla".to_owned(),
+            pdb_chain_id: "A".to_owned(),
+            chain_id: P3dChainId::new(0).expect("valid"),
+            accession: "1GLA_A".to_owned(),
+            description: "IIA-Glc".to_owned(),
+            residues: residues.clone(),
+            frame: frame.clone(),
+            span_start_1based: 1,
+            is_experimental: true,
+            mean_plddt: None,
+            mean_b_factor: Some(23.0),
+            active_ranges: std::iter::once(0..6).collect(),
+        },
+        PendingMmcifChainSlice {
+            template_id: "1gla".to_owned(),
+            pdb_chain_id: "B".to_owned(),
+            chain_id: P3dChainId::new(1).expect("valid"),
+            accession: "1GLA_B".to_owned(),
+            description: "HPr".to_owned(),
+            residues,
+            frame,
+            span_start_1based: 1,
+            is_experimental: true,
+            mean_plddt: None,
+            mean_b_factor: Some(23.0),
+            active_ranges: std::iter::once(0..6).collect(),
+        },
+    ];
+
+    let cifs = coalesce_pending_cif_slices(&slices);
+    assert_eq!(cifs.len(), 1);
+    assert_eq!(cifs[0].0, "1gla.cif");
+    let cif_text = String::from_utf8_lossy(&cifs[0].1);
+    assert!(cif_text.contains(" A 1 1 ? "));
+    assert!(cif_text.contains(" B 2 1 ? "));
+}
+
+fn build_colabfold_test_p3d(dir: &std::path::Path) -> StructureVaultReader<LocalP3dMmapStorage> {
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, TaxId};
+    use pvault_storage::p3d::format::P3dChainInput;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    let make_chain = |acc: &str, len: usize, span_start: u16| -> P3dChainInput {
+        let residues: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+            .iter()
+            .cycle()
+            .take(len)
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let angles = vec![(-1.05f32, -0.78f32, std::f32::consts::PI); len];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+        P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: format!("Template {acc}"),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(span_start, u16::try_from(len).expect("u16"))
+                .expect("span"),
+            resolution: pvault_core::types::ExperimentalResolution::from_hundredths(180),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 40,
+            col1_worst_quality_q: 44,
+            residues,
+            states_3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    };
+
+    let p3d_path = dir.join("cf_templates.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir);
+    // cid 0: 1ABC_A (200 aa, canonical span_start = 19 -> auth_seq_id starts at 20)
+    writer.add_chain(make_chain("1ABC_A", 200, 19)).expect("c0");
+    // cid 1: conflicting duplicate subject 1ABC:A (different chain_id, 150 aa)
+    writer.add_chain(make_chain("1ABC:A", 150, 0)).expect("c1");
+    // cid 2..=6: 1ABC_B + 4 other distinct templates to fill per-chain CIF quota
+    writer.add_chain(make_chain("1ABC_B", 120, 0)).expect("c_b");
+    for stem in ["2DEF_A", "3GHI_A", "4JKL_A", "5MNO_A"] {
+        writer.add_chain(make_chain(stem, 80, 0)).expect("other");
+    }
+    writer.finish(&p3d_path).expect("finish p3d");
+    StructureVaultReader::open_path(&p3d_path).expect("open p3d")
+}
+
+fn make_cf_test_hit(
+    chain_id: u32,
+    acc: &str,
+    q_start: u16,
+    q_end: u16,
+    t_start: u16,
+    t_end: u16,
+) -> P3dStructuralSearchHitDto {
+    let len = t_end.saturating_sub(t_start).saturating_add(1);
+    P3dStructuralSearchHitDto {
+        chain_id,
+        accession: acc.to_owned(),
+        secondary_accession: None,
+        description: String::new(),
+        tax_id: None,
+        span_len: 200,
+        mean_plddt: None,
+        mean_b_factor: Some(20.0),
+        resolution_angstroms: Some(1.8),
+        source: "WwPdb".to_owned(),
+        license: "CC0".to_owned(),
+        alignment_score: 200,
+        bit_score: 180.0,
+        e_value: 1e-30,
+        pct_id_1d: 85,
+        pct_id_3di: 85,
+        cov_query: 60,
+        cov_target: 60,
+        query_span: pvault_core::types::ConstructSpan1::from_raw_1based(q_start, q_end)
+            .expect("query span"),
+        target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(t_start, t_end)
+            .expect("target span"),
+        aln_len: u32::from(len),
+        matches_1d: (len * 85) / 100,
+        mismatches_1d: len.saturating_sub((len * 85) / 100),
+        gap_opens: 0,
+        cigar: format!("{len}M"),
+        tm_score: 0.85,
+        superposed_rmsd_angstroms: Some(1.0),
+        lddt: Some(0.9),
+        fold_similarity_class: "SameFold".to_owned(),
+    }
+}
+
+#[test]
+fn emit_p3d_templates_aligns_m8_and_cif_full_polymer_and_subject_bijection() {
+    type VaultSvc = VaultService<pvault_storage::backend::LocalMmapStorage>;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d = build_colabfold_test_p3d(dir.path());
+    let cid_of = |acc: &str| p3d.metadata().lookup_accession(acc).expect("cid").get();
+    let cid_primary = cid_of("1ABC_A");
+    let cid_conflict = cid_of("1ABC:A");
+    // Hits on query:
+    // 1. 1ABC_A (cid_primary, 200 aa, span_start=19) partial slice 50..=120
+    // 2. 1ABC:A (cid_conflict) conflicting chain_id on same subject -> MUST be skipped in both .m8 and .cif!
+    // 3. 2DEF_A, 3GHI_A, 4JKL_A (fill remaining 3 CIF slots -> 4 distinct templates admitted)
+    // 4. 5MNO_A (5th distinct template -> .m8 only, no .cif)
+    // 5. 1ABC_A (cid_primary) short 2-aa hit 10..=11 AND tail hit 150..=175 AFTER quota reached -> MUST still union into 1abc.cif!
+    let hits = vec![
+        make_cf_test_hit(cid_primary, "1ABC_A", 50, 120, 50, 120),
+        make_cf_test_hit(cid_conflict, "1ABC:A", 1, 70, 1, 70),
+        make_cf_test_hit(cid_of("2DEF_A"), "2DEF_A", 1, 60, 1, 60),
+        make_cf_test_hit(cid_of("3GHI_A"), "3GHI_A", 1, 60, 1, 60),
+        make_cf_test_hit(cid_of("4JKL_A"), "4JKL_A", 1, 60, 1, 60),
+        make_cf_test_hit(cid_of("5MNO_A"), "5MNO_A", 1, 60, 1, 60),
+        make_cf_test_hit(cid_primary, "1ABC_A", 10, 11, 10, 11),
+        make_cf_test_hit(cid_primary, "1ABC_A", 150, 175, 150, 175),
+    ];
+
+    let mut m8_only = Vec::new();
+    let mut st_only = ColabFoldTemplateBundleState::default();
+    assert!(VaultSvc::emit_p3d_templates_for_chain(
+        &p3d,
+        "101",
+        &hits,
+        ColabFoldTemplateMode::M8Only,
+        &mut m8_only,
+        &mut st_only,
+    ));
+
+    let mut m8_cif = Vec::new();
+    let mut st_cif = ColabFoldTemplateBundleState::default();
+    assert!(VaultSvc::emit_p3d_templates_for_chain(
+        &p3d,
+        "101",
+        &hits,
+        ColabFoldTemplateMode::M8AndCif,
+        &mut m8_cif,
+        &mut st_cif,
+    ));
+    assert_eq!(
+        m8_only, m8_cif,
+        "pdb70.m8 must match identically across modes"
+    );
+
+    let m8_lines: Vec<&str> = std::str::from_utf8(&m8_cif)
+        .expect("utf8")
+        .lines()
+        .collect();
+    // 7 valid hits emitted (conflicting cid=1 on 1abc_A skipped!)
+    assert_eq!(m8_lines.len(), 7);
+    assert!(!m8_lines.iter().any(|l| l.contains("\t1\t70\t1\t70\t")));
+
+    let cifs = coalesce_pending_cif_slices(&st_cif.pending_cif_slices);
+    let cif_names: Vec<&str> = cifs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        cif_names,
+        vec!["1abc.cif", "2def.cif", "3ghi.cif", "4jkl.cif"]
+    );
+
+    let cif_1abc = std::str::from_utf8(&cifs[0].1).expect("utf8");
+    assert!(
+        cif_1abc.contains("1 200 TYR\n"),
+        "full 1..=200 _entity_poly_seq required"
+    );
+    // Check 2-residue segment 10..=11 (auth 29..=30), main segment 50..=120 (auth 69..=139), tail 150..=175 (auth 169..=194)
+    assert!(cif_1abc.contains(" A 1 10 ? ") && cif_1abc.contains(" 29 LEU A CA 1\n"));
+    assert!(cif_1abc.contains(" A 1 11 ? ") && cif_1abc.contains(" 30 MET A CA 1\n"));
+    assert!(!cif_1abc.contains(" A 1 12 ? "));
+    assert!(cif_1abc.contains(" A 1 50 ? ") && cif_1abc.contains(" 69 LEU A CA 1\n"));
+    assert!(cif_1abc.contains(" A 1 120 ? ") && cif_1abc.contains(" 139 TYR A CA 1\n"));
+    assert!(cif_1abc.contains(" A 1 150 ? ") && cif_1abc.contains(" 169 LEU A CA 1\n"));
+    assert!(cif_1abc.contains(" A 1 175 ? ") && cif_1abc.contains(" 194 ARG A CA 1\n"));
+}
+
+#[test]
+fn emit_p3d_templates_multimer_replays_deferred_rank5_hits_order_independently() {
+    type VaultSvc = VaultService<pvault_storage::backend::LocalMmapStorage>;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d = build_colabfold_test_p3d(dir.path());
+    let cid_of = |acc: &str| p3d.metadata().lookup_accession(acc).expect("cid").get();
+    let cid_1abc_a = cid_of("1ABC_A");
+    let cid_1abc_b = cid_of("1ABC_B");
+
+    // Query chain 101 fills all 4 CIF slots first, then emits Rank-5 & Rank-6 .m8 rows on 1ABC_A & 1ABC_B.
+    let chain101_hits = vec![
+        make_cf_test_hit(cid_of("2DEF_A"), "2DEF_A", 1, 60, 1, 60),
+        make_cf_test_hit(cid_of("3GHI_A"), "3GHI_A", 1, 60, 1, 60),
+        make_cf_test_hit(cid_of("4JKL_A"), "4JKL_A", 1, 60, 1, 60),
+        make_cf_test_hit(cid_of("5MNO_A"), "5MNO_A", 1, 60, 1, 60),
+        make_cf_test_hit(cid_1abc_a, "1ABC_A", 50, 120, 50, 120),
+        make_cf_test_hit(cid_1abc_b, "1ABC_B", 80, 110, 80, 110),
+    ];
+    // Query chain 102 admits 1abc at Rank 1 via 1ABC_B (1..=40) and 1ABC_A (10..=25).
+    let chain102_hits = vec![
+        make_cf_test_hit(cid_1abc_b, "1ABC_B", 1, 40, 1, 40),
+        make_cf_test_hit(cid_1abc_a, "1ABC_A", 10, 25, 10, 25),
+    ];
+
+    // Order A: Chain 101 (deferred Rank-5/6 on 1abc) -> Chain 102 (admits 1abc at Rank 1)
+    let mut m8_ab = Vec::new();
+    let mut st_ab = ColabFoldTemplateBundleState::default();
+    assert!(VaultSvc::emit_p3d_templates_for_chain(
+        &p3d,
+        "101",
+        &chain101_hits,
+        ColabFoldTemplateMode::M8AndCif,
+        &mut m8_ab,
+        &mut st_ab,
+    ));
+    assert!(VaultSvc::emit_p3d_templates_for_chain(
+        &p3d,
+        "102",
+        &chain102_hits,
+        ColabFoldTemplateMode::M8AndCif,
+        &mut m8_ab,
+        &mut st_ab,
+    ));
+    let cifs_ab = coalesce_pending_cif_slices(&st_ab.pending_cif_slices);
+    let cif_1abc_ab = &cifs_ab
+        .iter()
+        .find(|(n, _)| n == "1abc.cif")
+        .expect("1abc.cif present")
+        .1;
+
+    // Order B: Chain 102 (admits 1abc first) -> Chain 101 (hits 1abc after 4 other templates)
+    let mut m8_ba = Vec::new();
+    let mut st_ba = ColabFoldTemplateBundleState::default();
+    assert!(VaultSvc::emit_p3d_templates_for_chain(
+        &p3d,
+        "102",
+        &chain102_hits,
+        ColabFoldTemplateMode::M8AndCif,
+        &mut m8_ba,
+        &mut st_ba,
+    ));
+    assert!(VaultSvc::emit_p3d_templates_for_chain(
+        &p3d,
+        "101",
+        &chain101_hits,
+        ColabFoldTemplateMode::M8AndCif,
+        &mut m8_ba,
+        &mut st_ba,
+    ));
+    let cifs_ba = coalesce_pending_cif_slices(&st_ba.pending_cif_slices);
+    let cif_1abc_ba = &cifs_ba
+        .iter()
+        .find(|(n, _)| n == "1abc.cif")
+        .expect("1abc.cif present")
+        .1;
+
+    assert_eq!(
+        cif_1abc_ab, cif_1abc_ba,
+        "1abc.cif must be byte-identical independent of query chain evaluation order"
+    );
+    let text = std::str::from_utf8(cif_1abc_ab).expect("utf8");
+    // Verify Chain 101's deferred Rank-5/6 segments (1ABC_A 50..=120 auth 69..=139, 1ABC_B 80..=110) AND Chain 102's segments are all present!
+    assert!(text.contains(" A 1 10 ? ") && text.contains(" 29 LEU A CA 1\n"));
+    assert!(text.contains(" A 1 50 ? ") && text.contains(" 69 LEU A CA 1\n"));
+    assert!(text.contains(" A 1 120 ? ") && text.contains(" 139 TYR A CA 1\n"));
+    assert!(text.contains(" B 2 1 ? ") && text.contains(" 1 ALA B CA 1\n"));
+    assert!(text.contains(" B 2 80 ? ") && text.contains(" 80 TYR B CA 1\n"));
+}
+
+fn build_1aps_test_chain_input(
+    acc: &str,
+    res: Vec<Residue>,
+    phi_psi: (f32, f32),
+    src: StructureSource,
+) -> pvault_storage::p3d::format::P3dChainInput {
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, TaxId};
+
+    let len = res.len();
+    let angles = vec![(phi_psi.0, phi_psi.1, std::f32::consts::PI); len];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&res, &angles);
+    let states_3di = extract_3di_sequence(&atoms);
+    let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).expect("frame");
+    pvault_storage::p3d::format::P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: None,
+        description: acc.to_owned(),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(len).expect("u16")).expect("span"),
+        resolution: pvault_core::types::ExperimentalResolution::from_hundredths(170),
+        source: src,
+        col0_quality_q: 35,
+        col1_worst_quality_q: 40,
+        residues: res,
+        states_3di,
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    }
+}
+
+#[test]
+fn projected_query_3di_seed_1aps_rejects_equal_length_decoy_and_emits_exact_m8() {
+    use pvault_core::types::State3Di;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_97 = "SYEIKNVADGYADIKGVNTFDVVWGKVRGPAYFKLQPGDTVTVEADKIGPEAYQKLIKDGKVTFEVKPGSKFTIEAKDGPAAYKKLVKDGKVTFEVK";
+    let q_98: Vec<Residue> = format!("M{core_97}")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let decoy_98 = vec![Residue::W; 98];
+    let mut crystal_97: Vec<Residue> = core_97.bytes().filter_map(Residue::from_ascii).collect();
+    for idx in [10, 20, 30] {
+        crystal_97[idx] = Residue::H;
+    }
+
+    let p3d_path = dir.path().join("seed_1aps.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    writer
+        .add_chain(build_1aps_test_chain_input(
+            "DECOY_98",
+            decoy_98,
+            (-1.1, -0.7),
+            StructureSource::WwPdb,
+        ))
+        .expect("decoy");
+    writer
+        .add_chain(build_1aps_test_chain_input(
+            "1APS_A",
+            crystal_97,
+            (-2.1, 2.3),
+            StructureSource::WwPdb,
+        ))
+        .expect("1aps");
+    writer.finish(&p3d_path).expect("finish");
+    let p3d = StructureVaultReader::open_path(&p3d_path).expect("open");
+
+    let cid_decoy = p3d.resolve_matching_chain_ids_for_accession("DECOY_98", 1)[0];
+    let cid_1aps = p3d.resolve_matching_chain_ids_for_accession("1APS_A", 1)[0];
+    assert!(ProjectedQuery3DiSeed::select_best(&p3d, &q_98, [cid_decoy]).is_none());
+
+    let seed_ab = ProjectedQuery3DiSeed::select_best(&p3d, &q_98, [cid_decoy, cid_1aps])
+        .expect("1aps selected");
+    let seed_ba = ProjectedQuery3DiSeed::select_best(&p3d, &q_98, [cid_1aps, cid_decoy])
+        .expect("1aps selected");
+    assert_eq!(seed_ab, seed_ba);
+    assert_eq!(seed_ab.as_slice().len(), 98);
+    assert_eq!(seed_ab.as_slice()[0], State3Di::Unknown);
+
+    let hits = p3d.evaluate_direct_template_candidates_with_3di(
+        &q_98,
+        Some(seed_ab.as_slice()),
+        &[cid_1aps],
+    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        (
+            hits[0].query_span.start_1based(),
+            hits[0].query_span.end_1based(),
+            hits[0].target_span.start_1based(),
+            hits[0].target_span.end_1based(),
+            hits[0].aln_len,
+            hits[0].matches_1d,
+            hits[0].mismatches_1d,
+            hits[0].gap_opens,
+            hits[0].cigar.as_str(),
+        ),
+        (2, 98, 1, 97, 97, 94, 3, 0, "97M")
+    );
+
+    let mut m8_buf = Vec::new();
+    let mut st = ColabFoldTemplateBundleState::default();
+    assert!(
+        VaultService::<pvault_storage::backend::LocalMmapStorage>::emit_p3d_templates_for_chain(
+            &p3d,
+            "101",
+            &hits,
+            ColabFoldTemplateMode::M8Only,
+            &mut m8_buf,
+            &mut st,
+        )
+    );
+    let cols: Vec<&str> = std::str::from_utf8(&m8_buf)
+        .expect("utf8")
+        .trim()
+        .split('\t')
+        .collect();
+    assert_eq!(
+        [
+            cols[0], cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8],
+            cols[9], cols[12]
+        ],
+        [
+            "101", "1aps_A", "0.969", "97", "3", "0", "2", "98", "1", "97", "97M"
+        ]
+    );
+}
+
+fn parse_test_ustar_gz(tar_gz: &[u8]) -> Vec<(String, Vec<u8>)> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let mut dec = GzDecoder::new(tar_gz);
+    let mut raw = Vec::new();
+    dec.read_to_end(&mut raw).expect("gunzip");
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos + 512 <= raw.len() {
+        let hdr = &raw[pos..pos + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = std::str::from_utf8(&hdr[..name_end]).unwrap().to_owned();
+        let size_str = std::str::from_utf8(&hdr[124..135]).unwrap().trim();
+        let size = usize::from_str_radix(size_str, 8).unwrap_or(0);
+        let data_start = pos + 512;
+        let data = raw[data_start..data_start + size].to_vec();
+        entries.push((name, data));
+        pos = data_start + size.div_ceil(512) * 512;
+    }
+    entries
+}
+
+fn build_overhanging_multimer_test_service(
+    dir: &std::path::Path,
+) -> anyhow::Result<VaultService<pvault_storage::backend::LocalMmapStorage>> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let vault_path = dir.join("cf_sim.pvault");
+    let p3d = build_colabfold_test_p3d(dir);
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GF AC PF30001.1\n",
+        "#=GS P10001/1-36 OS Homo sapiens (OX=9606)\n",
+        "#=GS P20001/1-36 OS Escherichia coli (OX=562)\n",
+        "P00001/1-36 GGGACDEFGHIKLMNPQRSTVWYACDEFGHIKLDDD\n",
+        "P10001/1-36 GGGACDEFGHIKLMNPQRSTVWYACDEFGHIKVDDD\n",
+        "P20001/1-36 GGGACDEFGHIKLMNPQRSTVWYACDEFGHIKADDD\n//\n",
+        "# STOCKHOLM 1.0\n#=GF ID FamB\n#=GF AC PF30002.1\n",
+        "#=GS P10002/1-36 OS Homo sapiens (OX=9606)\n",
+        "#=GS P20002/1-36 OS Escherichia coli (OX=562)\n",
+        "Q00001/1-36 SSSMNPQRSTVWYACDEFGHIKLMNPQRSTVWYEEE\n",
+        "P10002/1-36 SSSMNPQRSTVWYACDEFGHIKLMNPQRSTVWMEEE\n",
+        "P20002/1-36 SSSMNPQRSTVWYACDEFGHIKLMNPQRSTVWNEEE\n//\n",
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    Ok(VaultService::new(reader).with_structure_vault(Arc::new(p3d)))
+}
+
+fn assert_a3m_has_no_lowercase_overhangs(a3m_bytes: &[u8]) {
+    assert!(!a3m_bytes.contains(&0));
+    let text = std::str::from_utf8(a3m_bytes).expect("utf8");
+    for line in text.lines() {
+        if !line.starts_with('>') && !line.starts_with('#') {
+            assert!(
+                !line.bytes().any(|b| b.is_ascii_lowercase()),
+                "Unaligned flanking overhangs must be clipped: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn colabfold_tarball_batch_py_simulation_paired_only_and_zero_nul_in_standalone_bundles()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let svc = build_overhanging_multimer_test_service(dir.path())?;
+    let cap = NonZeroU32::new(100).unwrap();
+
+    assert!(
+        svc.synthesize_colabfold(
+            ">101\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n",
+            ColabFoldSearchMode::PairedOnly,
+            cap,
+            ParalogPairingStrategy::BestIdentity,
+        )
+        .is_err()
+    );
+
+    let colliding_q =
+        ">102\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n>chainB\nMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n";
+    let pair_only = svc.synthesize_colabfold(
+        colliding_q,
+        ColabFoldSearchMode::PairedOnly,
+        cap,
+        ParalogPairingStrategy::BestIdentity,
+    )?;
+    assert!(pair_only.uniref_a3m.is_empty() && pair_only.pdb70_m8.is_empty());
+    assert!(pair_only.template_cifs.is_empty());
+    assert_a3m_has_no_lowercase_overhangs(pair_only.pair_a3m.as_ref().expect("pair_a3m"));
+    let pair_tar_files: Vec<String> = parse_test_ustar_gz(&pair_only.tarball_gz)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(pair_tar_files, vec!["pair.a3m", "pair.sh"]);
+
+    let full_bundle = svc.synthesize_colabfold(
+        colliding_q,
+        ColabFoldSearchMode::UnpairedAndPaired,
+        cap,
+        ParalogPairingStrategy::BestIdentity,
+    )?;
+    assert_a3m_has_no_lowercase_overhangs(&full_bundle.uniref_a3m);
+    assert_a3m_has_no_lowercase_overhangs(full_bundle.pair_a3m.as_ref().expect("pair_a3m"));
+
+    let tar_map: std::collections::HashMap<String, Vec<u8>> =
+        parse_test_ustar_gz(&full_bundle.tarball_gz)
+            .into_iter()
+            .collect();
+    for key in ["uniref.a3m", "pair.a3m"] {
+        let raw = tar_map.get(key).expect("present");
+        assert_eq!(raw.last(), Some(&0u8));
+        let sections: Vec<&[u8]> = raw[..raw.len() - 1].split(|&b| b == 0).collect();
+        assert_eq!(sections.len(), 2);
+        assert!(
+            std::str::from_utf8(sections[0])?.starts_with(">101\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n")
+        );
+        assert!(
+            std::str::from_utf8(sections[1])?.starts_with(">102\nMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n")
+        );
+    }
+    let m8_qids: HashSet<&str> = std::str::from_utf8(tar_map.get("pdb70.m8").expect("m8"))?
+        .lines()
+        .filter_map(|l| l.split('\t').next())
+        .collect();
+    assert!(m8_qids.is_subset(&HashSet::from(["101", "102"])));
+    Ok(())
+}

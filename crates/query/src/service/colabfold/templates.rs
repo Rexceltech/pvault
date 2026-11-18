@@ -1,0 +1,1302 @@
+//! Structural Template Resolution, Quaternary Complex Boosting & `.cif` Emission (`pvault_query::service::colabfold::templates`).
+
+use super::super::VaultService;
+use super::{
+    ChainStructuralHitCsr, ChainTemplateArtifacts, MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN,
+    MAX_COLABFOLD_M8_HITS_PER_CHAIN, MAX_DIRECT_MEMBER_TEMPLATE_PROBES,
+};
+use crate::colabfold::{ColabFoldTemplateMode, ParsedFastaChain, SynthesizedMsaBundle};
+use crate::reader::StructureVaultSearchExt;
+use crate::reader::search::TransitiveClusterHit;
+use core::fmt::Write as _;
+use pvault_3d::export::{
+    ExportTempFactorTrack, MmcifChainSliceSpec, format_multichain_mmcif_template,
+};
+use pvault_3d::nerf::AnchoredTorsionFrame;
+use pvault_core::types::{
+    P3dChainId, Residue, SeqHash64, SoaStructure3dView, StructureSource,
+    decode_modality_scalar_quality,
+};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{
+    CrossTableJoinKey, LocalP3dMmapStorage, P3dSourceFilter, P3dStructuralQueryInput,
+    P3dStructuralSearchHitDto, StructureVaultReader,
+};
+use std::collections::HashSet;
+use std::num::NonZeroU32;
+
+/// Homology-gated (`>= 50%` 1D identity, `>= 70%` query coverage) `3Di` structural seed projected
+/// from `ModelAtom` into `Construct` coordinates via [`pvault_core::types::FrameProjection`] (`INV-3DI-SEED-PROJECTION-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectedQuery3DiSeed(Vec<pvault_core::types::State3Di>);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProjectedSeedRankKey {
+    matches_1d: usize,
+    aligned_pairs: usize,
+    is_experimental: bool,
+    inv_chain_id: core::cmp::Reverse<u32>,
+}
+
+fn count_residue_multiset(seq: &[Residue]) -> [u32; 32] {
+    let mut counts = [0u32; 32];
+    for &r in seq {
+        if let Some(slot) = counts.get_mut(r.as_usize()) {
+            *slot += 1;
+        }
+    }
+    counts
+}
+
+fn residue_multiset_upper_matches(seq: &[Residue], query_counts: &[u32; 32]) -> usize {
+    let mut rem = *query_counts;
+    let mut upper = 0usize;
+    for &r in seq {
+        if let Some(slot) = rem.get_mut(r.as_usize())
+            && *slot > 0
+        {
+            *slot -= 1;
+            upper += 1;
+        }
+    }
+    upper
+}
+
+impl ProjectedQuery3DiSeed {
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &[pvault_core::types::State3Di] {
+        &self.0
+    }
+
+    pub(crate) fn select_best(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        query_residues: &[Residue],
+        candidate_cids: impl IntoIterator<Item = P3dChainId>,
+    ) -> Option<Self> {
+        let q_len = query_residues.len();
+        if q_len == 0 {
+            return None;
+        }
+        let min_aligned = (q_len * 70).div_ceil(100);
+        let query_counts = count_residue_multiset(query_residues);
+        let p3d_view = p3d.index_view();
+        let chains = p3d_view.chains();
+        let soa = p3d_view.soa_3d();
+        let mut seen = HashSet::new();
+        let mut best: Option<(ProjectedSeedRankKey, Vec<pvault_core::types::State3Di>)> = None;
+
+        for cid in candidate_cids {
+            if !seen.insert(cid) {
+                continue;
+            }
+            let c_idx = cid.get() as usize;
+            let Some(entry) = chains.get(c_idx) else {
+                continue;
+            };
+            let span_len = entry.span_len as usize;
+            if span_len < min_aligned {
+                continue;
+            }
+            let is_experimental = soa
+                .source(c_idx)
+                .is_some_and(StructureSource::is_experimental);
+            let max_pairs = span_len.min(q_len);
+            let max_key = ProjectedSeedRankKey {
+                matches_1d: max_pairs,
+                aligned_pairs: max_pairs,
+                is_experimental,
+                inv_chain_id: core::cmp::Reverse(cid.get()),
+            };
+            if best.as_ref().is_some_and(|(bk, _)| *bk >= max_key) {
+                continue;
+            }
+            let Ok(seed_aa) = p3d.unpack_chain_residues(cid) else {
+                continue;
+            };
+            if seed_aa.len() < min_aligned {
+                continue;
+            }
+            let upper_matches = residue_multiset_upper_matches(&seed_aa, &query_counts);
+            let comp_key = ProjectedSeedRankKey {
+                matches_1d: upper_matches,
+                aligned_pairs: seed_aa.len().min(q_len),
+                is_experimental,
+                inv_chain_id: core::cmp::Reverse(cid.get()),
+            };
+            if upper_matches * 100 < min_aligned * 50
+                || best.as_ref().is_some_and(|(bk, _)| *bk >= comp_key)
+            {
+                continue;
+            }
+            if let Some(cand) =
+                Self::evaluate_seed_candidate(p3d, cid, is_experimental, &seed_aa, query_residues)
+                && best.as_ref().is_none_or(|(bk, _)| cand.0 > *bk)
+            {
+                best = Some(cand);
+            }
+        }
+        best.map(|(_, v)| Self(v))
+    }
+
+    fn evaluate_seed_candidate(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        cid: P3dChainId,
+        is_experimental: bool,
+        seed_aa: &[Residue],
+        query_residues: &[Residue],
+    ) -> Option<(ProjectedSeedRankKey, Vec<pvault_core::types::State3Di>)> {
+        let proj = pvault_core::types::FrameProjection::<
+            pvault_core::types::ModelAtom,
+            pvault_core::types::Construct,
+        >::build(seed_aa, query_residues);
+        let aligned_pairs = proj.aligned_pair_count();
+        if aligned_pairs == 0 || (aligned_pairs * 100) / query_residues.len() < 70 {
+            return None;
+        }
+        let mut matches_1d = 0usize;
+        for (q_idx, &q_aa) in query_residues.iter().enumerate() {
+            if let Some(atom_pos) = proj.project_back_raw_0based(q_idx)
+                && seed_aa[atom_pos.as_usize()] == q_aa
+            {
+                matches_1d += 1;
+            }
+        }
+        if (matches_1d * 100) / aligned_pairs < 50 {
+            return None;
+        }
+        let seed_3di = p3d.unpack_chain_3di(cid).ok()?;
+        if seed_3di.len() != seed_aa.len() {
+            return None;
+        }
+        let projected: Vec<pvault_core::types::State3Di> = (0..query_residues.len())
+            .map(|q_idx| {
+                proj.project_back_raw_0based(q_idx)
+                    .map_or(pvault_core::types::State3Di::Unknown, |ap| {
+                        seed_3di[ap.as_usize()]
+                    })
+            })
+            .collect();
+        Some((
+            ProjectedSeedRankKey {
+                matches_1d,
+                aligned_pairs,
+                is_experimental,
+                inv_chain_id: core::cmp::Reverse(cid.get()),
+            },
+            projected,
+        ))
+    }
+}
+
+/// Domain seed for fallback `search_3di_homologs` template resolution.
+enum ColabFoldTemplateSearchSeed {
+    /// Homology-gated, frame-projected `State3Di` profile guaranteed `len() == query_residues.len()`.
+    StructuralProfile(ProjectedQuery3DiSeed),
+    /// No homologous `.p3d` chain passed the `>= 50%` 1D identity / `>= 70%` coverage gate; fallback uses `BySequenceOnly`.
+    SequenceOnly,
+}
+
+impl ColabFoldTemplateSearchSeed {
+    #[inline]
+    fn as_query_input<'a>(&'a self, residues: &'a [Residue]) -> P3dStructuralQueryInput<'a> {
+        match self {
+            Self::StructuralProfile(states_3di) => P3dStructuralQueryInput::BySequenceAnd3Di {
+                residues,
+                states_3di: states_3di.as_slice(),
+                query_frame: None,
+            },
+            Self::SequenceOnly => P3dStructuralQueryInput::BySequenceOnly { residues },
+        }
+    }
+}
+
+#[inline]
+fn passes_template_hit_gate(h: &P3dStructuralSearchHitDto) -> bool {
+    h.cov_query >= 20 && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0)
+}
+
+#[inline]
+fn resolve_with_experimental_fallback(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    mut run: impl FnMut(P3dSourceFilter) -> Vec<P3dStructuralSearchHitDto>,
+) -> Vec<P3dStructuralSearchHitDto> {
+    let source_filter = p3d.default_template_source_filter();
+    let hits = run(source_filter);
+    if hits.is_empty()
+        && source_filter == P3dSourceFilter::ExperimentalOnly
+        && p3d.index_view().chains().len() < 1024
+    {
+        return run(P3dSourceFilter::AllSources);
+    }
+    hits
+}
+
+pub(super) struct UniqueSeqCandidateBuffer<'a> {
+    chains: &'a [pvault_core::types::RawP3dChainEntry],
+    chain_soa: Option<&'a SoaStructure3dView<'a>>,
+    source_filter: P3dSourceFilter,
+    primary: Vec<P3dChainId>,
+    seen_seq_keys: Vec<(u64, u16)>,
+    overflow: Vec<P3dChainId>,
+}
+
+impl<'a> UniqueSeqCandidateBuffer<'a> {
+    pub(super) fn new(
+        chains: &'a [pvault_core::types::RawP3dChainEntry],
+        chain_soa: Option<&'a SoaStructure3dView<'a>>,
+        source_filter: P3dSourceFilter,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            chains,
+            chain_soa,
+            source_filter,
+            primary: Vec::with_capacity(capacity),
+            seen_seq_keys: Vec::with_capacity(capacity),
+            overflow: Vec::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, cid: P3dChainId) {
+        let c_idx = cid.get() as usize;
+        if let Some(soa) = self.chain_soa
+            && !self.source_filter.accepts(soa.source(c_idx))
+        {
+            return;
+        }
+        if self.primary.contains(&cid) || self.overflow.contains(&cid) {
+            return;
+        }
+        if let Some(entry) = self.chains.get(c_idx) {
+            let key = (entry.seq_hash64, entry.span_len);
+            if self.seen_seq_keys.contains(&key) {
+                self.overflow.push(cid);
+                return;
+            }
+            self.seen_seq_keys.push(key);
+        }
+        self.primary.push(cid);
+    }
+
+    fn extend(&mut self, cids: impl IntoIterator<Item = P3dChainId>) {
+        for cid in cids {
+            self.push(cid);
+        }
+    }
+
+    pub(super) fn finalize(mut self, max_candidates: usize) -> Vec<P3dChainId> {
+        for cid in self.overflow {
+            if self.primary.len() >= max_candidates {
+                break;
+            }
+            self.primary.push(cid);
+        }
+        self.primary.truncate(max_candidates);
+        self.primary
+    }
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    pub(super) fn synthesize_templates_for_chains(
+        &self,
+        parsed_chains: &[ParsedFastaChain],
+        disjoint_q_ids: &[u32],
+        primary_bundles: &[SynthesizedMsaBundle],
+        want_unpaired: bool,
+        template_mode: ColabFoldTemplateMode,
+    ) -> ChainTemplateArtifacts {
+        let mut pdb70_m8 = Vec::new();
+        let mut template_cifs: Vec<(String, Vec<u8>)> = Vec::new();
+        if template_mode == ColabFoldTemplateMode::Disabled {
+            return ChainTemplateArtifacts {
+                pdb70_m8,
+                template_cifs,
+                per_chain_hits: ChainStructuralHitCsr::default(),
+            };
+        }
+
+        let Some(ref p3d) = self.structure_vault else {
+            if want_unpaired {
+                for (idx, bundle) in primary_bundles.iter().enumerate() {
+                    let q_id = disjoint_q_ids
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(|| 101u32.saturating_add(u32::try_from(idx).unwrap_or(0)));
+                    pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes_for_query_id(q_id));
+                }
+            }
+            return ChainTemplateArtifacts {
+                pdb70_m8,
+                template_cifs,
+                per_chain_hits: ChainStructuralHitCsr::default(),
+            };
+        };
+
+        let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(parsed_chains.len());
+        for (idx, chain) in parsed_chains.iter().enumerate() {
+            let acc_hint = chain
+                .header
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("query");
+            let msa_bundle = if want_unpaired {
+                primary_bundles.get(idx)
+            } else {
+                None
+            };
+            per_chain_hits.push_chain_hits(self.resolve_p3d_template_hits(
+                p3d,
+                acc_hint,
+                &chain.residues,
+                msa_bundle,
+            ));
+        }
+
+        if parsed_chains.len() >= 2 {
+            boost_shared_quaternary_template_hits(&mut per_chain_hits);
+        }
+
+        let mut bundle_state = ColabFoldTemplateBundleState::default();
+        for idx in 0..parsed_chains.len() {
+            let hits = per_chain_hits.hits_for_chain(idx);
+            let q_id = disjoint_q_ids
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| 101u32.saturating_add(u32::try_from(idx).unwrap_or(0)));
+            let q_id_str = q_id.to_string();
+            let emitted = Self::emit_p3d_templates_for_chain(
+                p3d,
+                &q_id_str,
+                hits,
+                template_mode,
+                &mut pdb70_m8,
+                &mut bundle_state,
+            );
+            if !emitted
+                && want_unpaired
+                && let Some(bundle) = primary_bundles.get(idx)
+            {
+                pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes_for_query_id(q_id));
+            }
+        }
+
+        if template_mode == ColabFoldTemplateMode::M8AndCif
+            && !bundle_state.pending_cif_slices.is_empty()
+        {
+            template_cifs = coalesce_pending_cif_slices(&bundle_state.pending_cif_slices);
+        }
+        ChainTemplateArtifacts {
+            pdb70_m8,
+            template_cifs,
+            per_chain_hits,
+        }
+    }
+
+    /// Emits up to `MAX_COLABFOLD_M8_HITS_PER_CHAIN` 13-column `pdb70.m8` rows and up to `MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN`
+    /// distinct `<template_id>.cif` templates for a single query chain (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`).
+    pub(super) fn emit_p3d_templates_for_chain(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        hits: &[P3dStructuralSearchHitDto],
+        template_mode: ColabFoldTemplateMode,
+        pdb70_m8: &mut Vec<u8>,
+        bundle_state: &mut ColabFoldTemplateBundleState,
+    ) -> bool {
+        if hits.is_empty() {
+            return false;
+        }
+        let mut query_state = QueryChainTemplateEmitState {
+            template_mode,
+            query_chain_cif_templates: HashSet::with_capacity(
+                MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN,
+            ),
+            m8_text: String::new(),
+            bundle: bundle_state,
+        };
+        let mut emitted_any = false;
+        for hit in hits {
+            if Self::emit_p3d_template_hit(p3d, q_id, hit, &mut query_state) {
+                emitted_any = true;
+            }
+        }
+        if emitted_any {
+            pdb70_m8.extend_from_slice(query_state.m8_text.as_bytes());
+        }
+        emitted_any
+    }
+
+    fn collect_direct_p3d_template_candidates(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        msa_bundle: Option<&SynthesizedMsaBundle>,
+        source_filter: P3dSourceFilter,
+        max_direct_candidates: usize,
+    ) -> Vec<P3dChainId> {
+        let p3d_view = p3d.index_view();
+        let soa = p3d_view.soa_3d();
+        let mut buf = UniqueSeqCandidateBuffer::new(
+            p3d_view.chains(),
+            Some(&soa),
+            source_filter,
+            max_direct_candidates,
+        );
+        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
+        let min_template_len = (query_len_u16 / 5).max(1);
+
+        buf.extend(
+            p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                query_residues,
+            ))),
+        );
+        let q_min_len = if q_id.contains('/') {
+            query_len_u16
+        } else {
+            min_template_len
+        };
+        buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len));
+        buf.extend(p3d.query_1d_syncmer_candidates(
+            query_residues,
+            source_filter,
+            max_direct_candidates,
+        ));
+
+        if let Some(bundle) = msa_bundle {
+            let view = self.reader.index_view();
+            for c_hit in &bundle.matched_clusters {
+                if buf.primary.len() >= max_direct_candidates {
+                    break;
+                }
+                if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
+                    let c_len = if c_acc.contains('/') {
+                        view.cluster_centroid_len(c_hit.cluster_id)
+                            .unwrap_or(query_len_u16)
+                    } else {
+                        min_template_len
+                    };
+                    buf.extend(p3d.resolve_matching_chain_ids_for_accession(&c_acc, c_len));
+                }
+            }
+            let mut ungapped_member: Vec<Residue> = Vec::with_capacity(query_residues.len());
+            for (_, hdr, seq) in bundle
+                .member_slab
+                .iter_rows()
+                .take(MAX_DIRECT_MEMBER_TEMPLATE_PROBES)
+            {
+                if buf.primary.len() >= max_direct_candidates {
+                    break;
+                }
+                let row_min_len = if hdr.contains('/') {
+                    query_len_u16
+                } else {
+                    min_template_len
+                };
+                let matched_by_acc = p3d.resolve_matching_chain_ids_for_accession(hdr, row_min_len);
+                if !matched_by_acc.is_empty() {
+                    buf.extend(matched_by_acc);
+                    continue;
+                }
+                ungapped_member.clear();
+                for &b in seq {
+                    if b.is_ascii_alphabetic()
+                        && let Some(r) = Residue::from_ascii(b.to_ascii_uppercase())
+                    {
+                        ungapped_member.push(r);
+                    }
+                }
+                if !ungapped_member.is_empty() {
+                    buf.extend(
+                        p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                            &ungapped_member,
+                        ))),
+                    );
+                }
+            }
+        }
+        buf.finalize(max_direct_candidates)
+    }
+
+    fn dedup_template_hits_by_sequence(
+        chains: &[pvault_core::types::RawP3dChainEntry],
+        candidates: Vec<P3dStructuralSearchHitDto>,
+        max_templates: usize,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        let mut primary: Vec<P3dStructuralSearchHitDto> = Vec::with_capacity(max_templates);
+        let mut seen_seq_keys: Vec<(u64, u16)> = Vec::with_capacity(max_templates);
+        let mut seen_template_ids: Vec<String> = Vec::with_capacity(max_templates);
+        let mut overflow: Vec<P3dStructuralSearchHitDto> = Vec::new();
+
+        for hit in candidates {
+            if primary.iter().any(|h| h.chain_id == hit.chain_id)
+                || overflow.iter().any(|h| h.chain_id == hit.chain_id)
+            {
+                continue;
+            }
+            let raw_id_src = if hit.accession.is_empty() {
+                hit.secondary_accession.as_deref().unwrap_or("")
+            } else {
+                hit.accession.as_str()
+            };
+            let template_id = normalize_colabfold_template_id(raw_id_src, hit.chain_id);
+            if seen_template_ids.contains(&template_id) {
+                continue;
+            }
+            if let Some(entry) = chains.get(hit.chain_id as usize) {
+                let key = (entry.seq_hash64, entry.span_len);
+                if seen_seq_keys.contains(&key) {
+                    overflow.push(hit);
+                    continue;
+                }
+                seen_seq_keys.push(key);
+            }
+            seen_template_ids.push(template_id);
+            primary.push(hit);
+            if primary.len() >= max_templates {
+                return primary;
+            }
+        }
+        for hit in overflow {
+            if primary.len() >= max_templates {
+                break;
+            }
+            primary.push(hit);
+        }
+        primary
+    }
+
+    fn rank_and_filter_template_candidates(
+        mut candidates: Vec<P3dStructuralSearchHitDto>,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        if candidates.len() <= 1 {
+            return candidates;
+        }
+        let has_good_cov = candidates.iter().any(|h| h.cov_query >= 30);
+        if has_good_cov {
+            let count_ge_30 = candidates.iter().filter(|h| h.cov_query >= 30).count();
+            if count_ge_30 >= 2 {
+                candidates.retain(|h| h.cov_query >= 30);
+            }
+        }
+        candidates.sort_by(|a, b| {
+            let sa = template_hit_composite_score(a);
+            let sb = template_hit_composite_score(b);
+            sb.total_cmp(&sa)
+                .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+                .then_with(|| a.chain_id.cmp(&b.chain_id))
+        });
+        candidates
+    }
+
+    fn resolve_query_3di_seed(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        msa_bundle: Option<&SynthesizedMsaBundle>,
+        direct_cids: &[P3dChainId],
+    ) -> ColabFoldTemplateSearchSeed {
+        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
+        let min_seed_len = ((query_len_u16.saturating_mul(7)) / 10).max(1);
+        let mut candidate_cids: Vec<P3dChainId> = Vec::with_capacity(direct_cids.len() + 32);
+        candidate_cids.extend_from_slice(direct_cids);
+        candidate_cids.extend(
+            p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                query_residues,
+            ))),
+        );
+        candidate_cids.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, min_seed_len));
+        if let Some(bundle) = msa_bundle {
+            for c_hit in bundle.matched_clusters.iter().take(16) {
+                if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
+                    candidate_cids
+                        .extend(p3d.resolve_matching_chain_ids_for_accession(&c_acc, min_seed_len));
+                }
+            }
+        }
+        match ProjectedQuery3DiSeed::select_best(p3d, query_residues, candidate_cids) {
+            Some(seed) => ColabFoldTemplateSearchSeed::StructuralProfile(seed),
+            None => ColabFoldTemplateSearchSeed::SequenceOnly,
+        }
+    }
+
+    pub(super) fn resolve_p3d_template_hits(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        msa_bundle: Option<&SynthesizedMsaBundle>,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        resolve_with_experimental_fallback(p3d, |sf| {
+            self.resolve_p3d_template_hits_with_filter(p3d, q_id, query_residues, msa_bundle, sf)
+        })
+    }
+
+    fn resolve_p3d_template_hits_with_filter(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        msa_bundle: Option<&SynthesizedMsaBundle>,
+        source_filter: P3dSourceFilter,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        let max_templates = MAX_COLABFOLD_M8_HITS_PER_CHAIN as usize;
+        let direct_cids = self.collect_direct_p3d_template_candidates(
+            p3d,
+            q_id,
+            query_residues,
+            msa_bundle,
+            source_filter,
+            max_templates,
+        );
+        let search_seed =
+            self.resolve_query_3di_seed(p3d, q_id, query_residues, msa_bundle, &direct_cids);
+        let seed_3di_slice = match search_seed {
+            ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
+                Some(states_3di.as_slice())
+            }
+            ColabFoldTemplateSearchSeed::SequenceOnly => None,
+        };
+        let mut candidates = p3d.evaluate_direct_template_candidates_with_3di(
+            query_residues,
+            seed_3di_slice,
+            &direct_cids,
+        );
+
+        if candidates.len() < max_templates {
+            let limit = NonZeroU32::new(MAX_COLABFOLD_M8_HITS_PER_CHAIN.saturating_mul(2))
+                .unwrap_or(NonZeroU32::MIN);
+            if let Ok(extra_hits) = p3d.search_3di_homologs_with_filter(
+                search_seed.as_query_input(query_residues),
+                0,
+                limit,
+                source_filter,
+            ) {
+                candidates.extend(extra_hits);
+            }
+        }
+        candidates.retain(passes_template_hit_gate);
+        let ranked = Self::rank_and_filter_template_candidates(candidates);
+        let view = p3d.index_view();
+        Self::dedup_template_hits_by_sequence(view.chains(), ranked, max_templates)
+    }
+
+    pub fn resolve_audit_p3d_novelty_hits(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        matched_clusters: &[TransitiveClusterHit],
+        is_multimer: bool,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        resolve_with_experimental_fallback(p3d, |sf| {
+            self.resolve_audit_p3d_novelty_hits_with_filter(
+                p3d,
+                q_id,
+                query_residues,
+                matched_clusters,
+                is_multimer,
+                sf,
+            )
+        })
+    }
+
+    fn resolve_audit_p3d_novelty_hits_with_filter(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        matched_clusters: &[TransitiveClusterHit],
+        is_multimer: bool,
+        source_filter: P3dSourceFilter,
+    ) -> Vec<P3dStructuralSearchHitDto> {
+        let max_templates: usize = if is_multimer { 16 } else { 8 };
+        let direct_cids = self.collect_audit_direct_p3d_candidates(
+            p3d,
+            q_id,
+            query_residues,
+            matched_clusters,
+            source_filter,
+            max_templates,
+        );
+        let want_fallback_scan =
+            is_multimer || p3d.companion_p1d().index_view().syncmer_index().is_none();
+        if direct_cids.is_empty() && !want_fallback_scan {
+            return Vec::new();
+        }
+        let mut candidates =
+            p3d.evaluate_direct_template_candidates_with_3di(query_residues, None, &direct_cids);
+        candidates.retain(passes_template_hit_gate);
+        if candidates.is_empty() && want_fallback_scan {
+            let mut search_seed =
+                self.resolve_query_3di_seed(p3d, q_id, query_residues, None, &direct_cids);
+            if matches!(search_seed, ColabFoldTemplateSearchSeed::SequenceOnly) {
+                search_seed = self.resolve_audit_3di_seed_from_clusters(
+                    p3d,
+                    query_residues,
+                    matched_clusters,
+                );
+            }
+            if let ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) = search_seed
+                && !direct_cids.is_empty()
+            {
+                candidates = p3d.evaluate_direct_template_candidates_with_3di(
+                    query_residues,
+                    Some(states_3di.as_slice()),
+                    &direct_cids,
+                );
+                candidates.retain(passes_template_hit_gate);
+            }
+            if candidates.is_empty() {
+                let limit = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
+                if let Ok(mut extra_hits) = p3d.search_3di_homologs_with_filter(
+                    search_seed.as_query_input(query_residues),
+                    0,
+                    limit,
+                    source_filter,
+                ) {
+                    extra_hits.retain(passes_template_hit_gate);
+                    candidates.extend(extra_hits);
+                }
+            }
+        }
+        let ranked = Self::rank_and_filter_template_candidates(candidates);
+        let view = p3d.index_view();
+        Self::dedup_template_hits_by_sequence(view.chains(), ranked, max_templates)
+    }
+
+    fn resolve_audit_3di_seed_from_clusters(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        query_residues: &[Residue],
+        matched_clusters: &[TransitiveClusterHit],
+    ) -> ColabFoldTemplateSearchSeed {
+        let view = self.reader.index_view();
+        let mut candidate_cids: Vec<P3dChainId> = Vec::with_capacity(8);
+        for c_hit in matched_clusters.iter().take(4) {
+            if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id) {
+                candidate_cids.push(p3d_entry.chain_id);
+                if candidate_cids.len() >= 8 {
+                    break;
+                }
+            }
+            for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(4) {
+                if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
+                    && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
+                {
+                    candidate_cids.push(p3d_entry.chain_id);
+                    if candidate_cids.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+            if candidate_cids.len() >= 8 {
+                break;
+            }
+        }
+        match ProjectedQuery3DiSeed::select_best(p3d, query_residues, candidate_cids) {
+            Some(seed) => ColabFoldTemplateSearchSeed::StructuralProfile(seed),
+            None => ColabFoldTemplateSearchSeed::SequenceOnly,
+        }
+    }
+
+    fn collect_audit_direct_p3d_candidates(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        query_residues: &[Residue],
+        matched_clusters: &[TransitiveClusterHit],
+        source_filter: P3dSourceFilter,
+        max_direct_candidates: usize,
+    ) -> Vec<P3dChainId> {
+        let p3d_view = p3d.index_view();
+        let soa = p3d_view.soa_3d();
+        let mut buf = UniqueSeqCandidateBuffer::new(
+            p3d_view.chains(),
+            Some(&soa),
+            source_filter,
+            max_direct_candidates,
+        );
+        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
+        let min_template_len = (query_len_u16 / 5).max(1);
+        buf.extend(
+            p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                query_residues,
+            ))),
+        );
+        let q_min_len = if q_id.contains('/') {
+            query_len_u16
+        } else {
+            min_template_len
+        };
+        buf.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, q_min_len));
+        buf.extend(p3d.query_1d_syncmer_candidates(
+            query_residues,
+            source_filter,
+            max_direct_candidates,
+        ));
+        let view = self.reader.index_view();
+        for (idx, c_hit) in matched_clusters.iter().take(8).enumerate() {
+            if buf.primary.len() >= max_direct_candidates {
+                break;
+            }
+            if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id) {
+                buf.extend(core::iter::once(p3d_entry.chain_id));
+            }
+            if idx < 4 {
+                for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(32) {
+                    if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
+                        && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
+                    {
+                        buf.extend(core::iter::once(p3d_entry.chain_id));
+                    }
+                }
+            }
+            if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
+                let c_len = if c_acc.contains('/') {
+                    view.cluster_centroid_len(c_hit.cluster_id)
+                        .unwrap_or(query_len_u16)
+                } else {
+                    min_template_len
+                };
+                buf.extend(p3d.resolve_matching_chain_ids_for_accession(&c_acc, c_len));
+            }
+        }
+        buf.finalize(max_direct_candidates)
+    }
+
+    fn emit_p3d_template_hit(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        q_id: &str,
+        hit: &P3dStructuralSearchHitDto,
+        state: &mut QueryChainTemplateEmitState<'_>,
+    ) -> bool {
+        let Some(cid) = P3dChainId::new(hit.chain_id) else {
+            return false;
+        };
+        let Some(&chain_entry) = p3d.index_view().chains().get(hit.chain_id as usize) else {
+            return false;
+        };
+        if chain_entry.span_len == 0 {
+            return false;
+        }
+        let raw_id_src = hit_raw_accession_source(hit);
+        let (template_id, pdb_chain_id) =
+            split_colabfold_template_and_chain(raw_id_src, hit.chain_id);
+
+        if let Some(&bound_cid) = state
+            .bundle
+            .bound_subjects
+            .get(&(template_id.clone(), pdb_chain_id.clone()))
+            && bound_cid != cid
+        {
+            return false;
+        }
+
+        let t_start = hit
+            .target_span
+            .start_1based()
+            .clamp(1, chain_entry.span_len);
+        let t_end = hit
+            .target_span
+            .end_1based()
+            .clamp(t_start, chain_entry.span_len);
+
+        let want_cif = state.template_mode == ColabFoldTemplateMode::M8AndCif
+            && (state.bundle.admitted_cif_templates.contains(&template_id)
+                || state.query_chain_cif_templates.len() < MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN);
+        if want_cif {
+            if !state.bundle.record_cif_hit(
+                p3d,
+                CifHitRecordSpec {
+                    cid,
+                    span_start_0based: chain_entry.span_start,
+                    template_id: &template_id,
+                    pdb_chain_id: &pdb_chain_id,
+                    accession: &hit.accession,
+                    description: &hit.description,
+                    active_start: usize::from(t_start - 1),
+                    active_end: usize::from(t_end),
+                },
+            ) {
+                return false;
+            }
+            state.query_chain_cif_templates.insert(template_id.clone());
+        } else if state.template_mode == ColabFoldTemplateMode::M8AndCif {
+            state.bundle.deferred_cif_hits.push(DeferredCifHit {
+                cid,
+                span_start_0based: chain_entry.span_start,
+                template_id: template_id.clone(),
+                pdb_chain_id: pdb_chain_id.clone(),
+                accession: hit.accession.clone(),
+                description: hit.description.clone(),
+                active_start: usize::from(t_start - 1),
+                active_end: usize::from(t_end),
+            });
+        }
+        state
+            .bundle
+            .bound_subjects
+            .entry((template_id.clone(), pdb_chain_id.clone()))
+            .or_insert(cid);
+
+        if hit.aln_len == 0 || hit.cigar.is_empty() {
+            return false;
+        }
+        let aln_len = hit.aln_len;
+        let fident = f64::from(hit.matches_1d) / f64::from(aln_len);
+        let mismatches = hit.mismatches_1d;
+        let gap_opens = hit.gap_opens;
+        let q_start = hit.query_span.start_1based();
+        let q_end = hit.query_span.end_1based();
+
+        let _ = writeln!(
+            state.m8_text,
+            "{q_id}\t{template_id}_{pdb_chain_id}\t{fident:.3}\t{aln_len}\t{mismatches}\t{gap_opens}\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{:.1}\t{}",
+            hit.e_value, hit.bit_score, hit.cigar
+        );
+        true
+    }
+}
+
+struct QueryChainTemplateEmitState<'a> {
+    template_mode: ColabFoldTemplateMode,
+    query_chain_cif_templates: HashSet<String>,
+    m8_text: String,
+    bundle: &'a mut ColabFoldTemplateBundleState,
+}
+
+#[derive(Copy, Clone)]
+struct CifHitRecordSpec<'a> {
+    cid: P3dChainId,
+    span_start_0based: u16,
+    template_id: &'a str,
+    pdb_chain_id: &'a str,
+    accession: &'a str,
+    description: &'a str,
+    active_start: usize,
+    active_end: usize,
+}
+
+struct DeferredCifHit {
+    cid: P3dChainId,
+    span_start_0based: u16,
+    template_id: String,
+    pdb_chain_id: String,
+    accession: String,
+    description: String,
+    active_start: usize,
+    active_end: usize,
+}
+
+#[derive(Default)]
+pub(super) struct ColabFoldTemplateBundleState {
+    bound_subjects: std::collections::HashMap<(String, String), P3dChainId>,
+    admitted_cif_templates: HashSet<String>,
+    pub(super) pending_cif_slices: Vec<PendingMmcifChainSlice>,
+    deferred_cif_hits: Vec<DeferredCifHit>,
+}
+
+impl ColabFoldTemplateBundleState {
+    fn record_cif_hit(
+        &mut self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        spec: CifHitRecordSpec<'_>,
+    ) -> bool {
+        if let Some(existing) = self
+            .pending_cif_slices
+            .iter_mut()
+            .find(|s| s.template_id == spec.template_id && s.pdb_chain_id == spec.pdb_chain_id)
+        {
+            if existing.chain_id != spec.cid {
+                return false;
+            }
+            let clamped_end = spec.active_end.min(existing.residues.len());
+            let clamped_start = spec.active_start.min(clamped_end);
+            if clamped_start < clamped_end {
+                existing.active_ranges.push(clamped_start..clamped_end);
+            }
+            return true;
+        }
+
+        let Ok((full_frame, mean_quality_q, src)) = p3d.load_state0_frame(spec.cid) else {
+            return false;
+        };
+        let full_len = full_frame.len();
+        if full_len == 0 {
+            return false;
+        }
+        let full_res = p3d
+            .unpack_chain_residues(spec.cid)
+            .ok()
+            .filter(|v| v.len() == full_len)
+            .unwrap_or_else(|| vec![Residue::A; full_len]);
+        let clamped_end = spec.active_end.min(full_len);
+        let clamped_start = spec.active_start.min(clamped_end);
+        if clamped_start >= clamped_end {
+            return false;
+        }
+        let (mean_plddt, mean_b_factor) = decode_modality_scalar_quality(src, mean_quality_q);
+        let newly_admitted = self
+            .admitted_cif_templates
+            .insert(spec.template_id.to_owned());
+        let mut active_ranges = Vec::with_capacity(2);
+        active_ranges.push(clamped_start..clamped_end);
+        self.pending_cif_slices.push(PendingMmcifChainSlice {
+            template_id: spec.template_id.to_owned(),
+            pdb_chain_id: spec.pdb_chain_id.to_owned(),
+            chain_id: spec.cid,
+            accession: spec.accession.to_owned(),
+            description: spec.description.to_owned(),
+            residues: full_res,
+            frame: full_frame,
+            span_start_1based: spec.span_start_0based.saturating_add(1),
+            is_experimental: src.is_experimental(),
+            mean_plddt,
+            mean_b_factor,
+            active_ranges,
+        });
+        if newly_admitted {
+            self.replay_deferred_for_template(p3d, spec.template_id);
+        }
+        true
+    }
+
+    fn replay_deferred_for_template(
+        &mut self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        template_id: &str,
+    ) {
+        let mut remaining = Vec::with_capacity(self.deferred_cif_hits.len());
+        let mut matching = Vec::new();
+        for item in core::mem::take(&mut self.deferred_cif_hits) {
+            if item.template_id == template_id {
+                matching.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.deferred_cif_hits = remaining;
+        for d in matching {
+            let _ = self.record_cif_hit(
+                p3d,
+                CifHitRecordSpec {
+                    cid: d.cid,
+                    span_start_0based: d.span_start_0based,
+                    template_id: &d.template_id,
+                    pdb_chain_id: &d.pdb_chain_id,
+                    accession: &d.accession,
+                    description: &d.description,
+                    active_start: d.active_start,
+                    active_end: d.active_end,
+                },
+            );
+        }
+    }
+}
+
+pub(super) struct PendingMmcifChainSlice {
+    pub(super) template_id: String,
+    pub(super) pdb_chain_id: String,
+    pub(super) chain_id: P3dChainId,
+    pub(super) accession: String,
+    pub(super) description: String,
+    pub(super) residues: Vec<Residue>,
+    pub(super) frame: AnchoredTorsionFrame,
+    pub(super) span_start_1based: u16,
+    pub(super) is_experimental: bool,
+    pub(super) mean_plddt: Option<u8>,
+    pub(super) mean_b_factor: Option<f32>,
+    pub(super) active_ranges: Vec<core::ops::Range<usize>>,
+}
+
+#[must_use]
+pub fn extract_bracket_tag(text: &str, key_eq: &str) -> Option<String> {
+    let bracket_key = format!("[{key_eq}");
+    let start = text.find(&bracket_key)? + bracket_key.len();
+    let rest = &text[start..];
+    let end = rest.find(']')?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
+#[must_use]
+pub fn hit_raw_accession_source(hit: &P3dStructuralSearchHitDto) -> &str {
+    if hit.accession.is_empty() {
+        hit.secondary_accession.as_deref().unwrap_or("")
+    } else {
+        hit.accession.as_str()
+    }
+}
+
+pub(super) fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32 {
+    let cov_factor = (f32::from(h.cov_query.max(20)) / 100.0).clamp(0.2, 1.0);
+    let is_exp = StructureSource::is_experimental_label(&h.source);
+    let quality_bonus = if (!is_exp && h.mean_plddt.is_some_and(|p| p >= 70))
+        || (is_exp
+            && (h.resolution_angstroms.is_some_and(|r| r <= 2.5)
+                || (h.resolution_angstroms.is_none()
+                    && h.mean_b_factor.is_some_and(|b| b <= 40.0))))
+    {
+        1.05
+    } else {
+        1.0
+    };
+    let bit_term = (h.bit_score.max(0.0) / 250.0).min(1.5);
+    (h.tm_score.max(0.05) * 2.0 + bit_term) * cov_factor * quality_bonus
+}
+
+/// Identifies 4-character experimental PDB stems (`template_id.len() == 4`) that appear across `>= 2` query chains
+/// in a multimer request and boosts their composite ranking score (`1.35x`) so shared quaternary complexes float
+/// to the top of each participating chain's template list (`INV-CF-QUATERNARY-EXP-5`).
+pub fn boost_shared_quaternary_template_hits(per_chain_hits: &mut ChainStructuralHitCsr) {
+    let num_chains = per_chain_hits.num_chains();
+    let mut stem_chain_mask: std::collections::HashMap<String, (u64, HashSet<String>)> =
+        std::collections::HashMap::new();
+    for chain_idx in 0..num_chains {
+        let bit = 1u64 << (chain_idx.min(63));
+        for hit in per_chain_hits.hits_for_chain(chain_idx) {
+            let (stem, pdb_chain) =
+                split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
+            if stem.len() == 4 {
+                let entry = stem_chain_mask
+                    .entry(stem)
+                    .or_insert_with(|| (0, HashSet::new()));
+                entry.0 |= bit;
+                entry.1.insert(pdb_chain);
+            }
+        }
+    }
+    let shared_stems: HashSet<String> = stem_chain_mask
+        .into_iter()
+        .filter_map(|(stem, (mask, chains))| {
+            (mask.count_ones() >= 2 && chains.len() >= 2).then_some(stem)
+        })
+        .collect();
+    if shared_stems.is_empty() {
+        return;
+    }
+
+    for chain_idx in 0..num_chains {
+        per_chain_hits
+            .hits_for_chain_mut(chain_idx)
+            .sort_by(|a, b| {
+                let stem_a =
+                    normalize_colabfold_template_id(hit_raw_accession_source(a), a.chain_id);
+                let stem_b =
+                    normalize_colabfold_template_id(hit_raw_accession_source(b), b.chain_id);
+                let mult_a = if shared_stems.contains(&stem_a) {
+                    1.35
+                } else {
+                    1.0
+                };
+                let mult_b = if shared_stems.contains(&stem_b) {
+                    1.35
+                } else {
+                    1.0
+                };
+                let sa = template_hit_composite_score(a) * mult_a;
+                let sb = template_hit_composite_score(b) * mult_b;
+                sb.total_cmp(&sa)
+                    .then_with(|| b.alignment_score.cmp(&a.alignment_score))
+                    .then_with(|| a.chain_id.cmp(&b.chain_id))
+            });
+    }
+}
+
+/// Coalesces `.cif` chain entries sharing a `template_id` across query chains into a single
+/// multi-chain `<template_id>.cif` via [`format_multichain_mmcif_template`] (`INV-CF-QUATERNARY-EXP-5`, `INV-CF-CIF-FULL-POLYMER-SEQ-1`).
+pub(super) fn coalesce_pending_cif_slices(
+    slices: &[PendingMmcifChainSlice],
+) -> Vec<(String, Vec<u8>)> {
+    let mut ordered_template_ids: Vec<&str> = Vec::new();
+    for s in slices {
+        if !ordered_template_ids.contains(&s.template_id.as_str()) {
+            ordered_template_ids.push(s.template_id.as_str());
+        }
+    }
+
+    let mut out = Vec::with_capacity(ordered_template_ids.len());
+    for tid in ordered_template_ids {
+        let mut chain_specs: Vec<MmcifChainSliceSpec<'_>> = Vec::new();
+        for s in slices.iter().filter(|s| s.template_id == tid) {
+            if chain_specs.iter().any(|c| c.chain_id == s.pdb_chain_id) {
+                continue;
+            }
+            chain_specs.push(MmcifChainSliceSpec {
+                chain_id: &s.pdb_chain_id,
+                accession: &s.accession,
+                description: &s.description,
+                residues: &s.residues,
+                frame: &s.frame,
+                span_start_1based: s.span_start_1based,
+                temp_factors: ExportTempFactorTrack::from_frame_and_scalars(
+                    &s.frame,
+                    s.is_experimental,
+                    s.mean_plddt,
+                    s.mean_b_factor,
+                ),
+                active_ranges: &s.active_ranges,
+            });
+        }
+        if chain_specs.is_empty() {
+            continue;
+        }
+        chain_specs.sort_by(|a, b| a.chain_id.cmp(b.chain_id));
+        if let Ok(cif_str) = format_multichain_mmcif_template(tid, &chain_specs) {
+            out.push((format!("{tid}.cif"), cif_str.into_bytes()));
+        }
+    }
+    out
+}
+
+/// Normalizes a `.p3d` chain accession (e.g. `"1APS_A"`, `"2LZM:A"`, or `"P0A6F5"`) into a lowercase
+/// `ColabFold`-compatible template stem (`"1aps"`, `"2lzm"`, `"p0a6f5"`) by stripping `<pdb>_<chain>` / `<pdb>:<chain>`
+/// suffixes prior to alphanumeric filtering (`INV-CF-M8-FORMAT-4`).
+#[must_use]
+pub fn normalize_colabfold_template_id(raw_id_src: &str, fallback_chain_id: u32) -> String {
+    let base_stem = raw_id_src.split(['_', ':']).next().unwrap_or(raw_id_src);
+    let template_id: String = base_stem
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if template_id.is_empty() {
+        format!("p3d{fallback_chain_id}")
+    } else {
+        template_id
+    }
+}
+
+/// Splits a `.p3d` chain accession (e.g. `"1GLA_B"`, `"2LZM:C"`, or `"P0A6F5"`) into its lowercase
+/// `ColabFold` `<template_id>` stem (`"1gla"`, `"2lzm"`, `"p0a6f5"`) and uppercase `<pdb_chain_id>` (`"B"`, `"C"`, `"A"`),
+/// defaulting to `"A"` when no `<pdb>_<chain>` suffix is present (`INV-CF-QUATERNARY-EXP-5`).
+#[must_use]
+pub fn split_colabfold_template_and_chain(
+    raw_id_src: &str,
+    fallback_chain_id: u32,
+) -> (String, String) {
+    let template_id = normalize_colabfold_template_id(raw_id_src, fallback_chain_id);
+    let is_afdb = raw_id_src
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("AF-"));
+    let pdb_chain_id = if !is_afdb && let Some((_, suffix)) = raw_id_src.split_once(['_', ':']) {
+        let cleaned: String = suffix
+            .chars()
+            .take_while(|c| !matches!(c, '_' | ':' | ' ' | '\t' | '|'))
+            .filter(char::is_ascii_alphanumeric)
+            .take(4)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if cleaned.is_empty() {
+            "A".to_owned()
+        } else {
+            cleaned
+        }
+    } else {
+        "A".to_owned()
+    };
+    (template_id, pdb_chain_id)
+}
