@@ -1135,27 +1135,35 @@ impl PrositeBranch {
     }
 
     #[inline]
-    pub(super) fn is_match_packed_tail_scalar(
+    pub(super) fn scan_packed_scalar_range(
         &self,
         packed: &[u8],
-        mut idx: usize,
-        len_usize: usize,
-        mut state: u64,
-    ) -> bool {
+        idx: &mut usize,
+        limit: usize,
+        state: &mut u64,
+    ) -> PackedScalarScanOutcome {
         let accept = self.fwd.accept_bit;
-        while idx < len_usize {
+        let mut s = *state;
+        let mut cur = *idx;
+        while cur < limit {
             let Some(res) =
-                MemberPos0::try_from_usize(idx).and_then(|p| unpack_residue_at(packed, p))
+                MemberPos0::try_from_usize(cur).and_then(|p| unpack_residue_at(packed, p))
             else {
-                return false;
+                *idx = cur;
+                *state = s;
+                return PackedScalarScanOutcome::InvalidPacked;
             };
-            state = self.fwd.step(state, res);
-            if (state & accept) == 0 {
-                return true;
+            s = self.fwd.step(s, res);
+            cur += 1;
+            if (s & accept) == 0 {
+                *idx = cur;
+                *state = s;
+                return PackedScalarScanOutcome::Matched;
             }
-            idx += 1;
         }
-        false
+        *idx = cur;
+        *state = s;
+        PackedScalarScanOutcome::Exhausted
     }
 
     #[inline]
@@ -1168,23 +1176,19 @@ impl PrositeBranch {
         let mut state = !0u64;
         let accept = self.fwd.accept_bit;
         let mut idx = start_off;
-        let mut byte_idx = 0usize;
+        let mut byte_idx = (start_off >> 3) * 5;
 
-        if start_off > 0 {
-            let first_aligned = 8.min(len_usize);
-            if self.is_match_packed_tail_scalar(packed, idx, first_aligned, state) {
-                return true;
+        if (start_off & 7) != 0 {
+            let first_aligned = ((start_off & !7) + 8).min(len_usize);
+            match self.scan_packed_scalar_range(packed, &mut idx, first_aligned, &mut state) {
+                PackedScalarScanOutcome::Matched => return true,
+                PackedScalarScanOutcome::InvalidPacked => return false,
+                PackedScalarScanOutcome::Exhausted => {}
             }
-            while idx < first_aligned {
-                let Some(res) =
-                    MemberPos0::try_from_usize(idx).and_then(|p| unpack_residue_at(packed, p))
-                else {
-                    return false;
-                };
-                state = self.fwd.step(state, res);
-                idx += 1;
+            if idx == len_usize {
+                return false;
             }
-            byte_idx = 5;
+            byte_idx = (idx >> 3) * 5;
         }
 
         if self.fwd.opt_mask_0 == 0 && self.fwd.start_entry_mask == 1 {
@@ -1240,8 +1244,18 @@ impl PrositeBranch {
                 }
             }
         }
-        self.is_match_packed_tail_scalar(packed, idx, len_usize, state)
+        matches!(
+            self.scan_packed_scalar_range(packed, &mut idx, len_usize, &mut state),
+            PackedScalarScanOutcome::Matched
+        )
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum PackedScalarScanOutcome {
+    Matched,
+    Exhausted,
+    InvalidPacked,
 }
 
 /// Compiled bit-parallel Shift-Or (Baeza-Yates) and SIMD Teddy pattern matcher supporting both
@@ -2284,4 +2298,67 @@ pub(super) fn select_teddy_anchor_pair(
         trail_max_suffix: max_s,
         exact_pair_only: exact_single_only,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PrositePattern;
+    use crate::packed::pack_residues_5bit;
+    use crate::types::Residue;
+
+    #[test]
+    fn swar_single_pass_head_matches_scalar_oracle_across_offsets_and_boundaries() {
+        let seq_bytes = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVV";
+        let seq: Vec<Residue> = seq_bytes
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("valid aa"))
+            .collect();
+        let packed = pack_residues_5bit(&seq);
+
+        // Include patterns that exercise unanchored SWAR (no Teddy anchor) as well as optional/variable gaps,
+        // specifically testing matches starting inside 0..8 and ending inside the first SWAR word >= 8.
+        let patterns = [
+            "[ASTG]-x(4)-[LIVM]-x(4)-[DEKR]",
+            "[MK]-x(0,2)-[TA]-x(1,2)-Y-I-A-K",
+            "[VLIA]-[VLIA]-[ST]-[DE]",
+            "Q-x(1,3)-P-I-L-S",
+        ];
+
+        for pat_str in patterns {
+            let pat = PrositePattern::compile(pat_str).expect("compile");
+            for start in 0..16usize {
+                for len in 1..=(seq.len() - start).min(28) {
+                    let oracle = pat.is_match(crate::types::PolypeptideSlice::full_length(
+                        &seq[start..start + len],
+                    ));
+                    let swar_sub = pat.is_match_packed_subwindow(
+                        &packed,
+                        u16::try_from(start).expect("u16"),
+                        u16::try_from(len).expect("u16"),
+                    );
+                    assert_eq!(
+                        swar_sub, oracle,
+                        "mismatch for pattern {pat_str} at start={start}, len={len}"
+                    );
+                    for b in &pat.branches {
+                        if b.teddy_anchor.is_none()
+                            && matches!(b.anchors, super::TerminalAnchorSpec::Unanchored)
+                            && len >= b.fwd.min_len
+                        {
+                            let block_start = start & !7;
+                            let byte_start = (block_start >> 3) * 5;
+                            let rem = start & 7;
+                            let direct_swar =
+                                b.is_match_packed_swar(&packed[byte_start..], rem, rem + len);
+                            assert_eq!(
+                                direct_swar,
+                                b.find_first(&seq[start..start + len]).is_some(),
+                                "direct SWAR mismatch for pattern {pat_str} start={start} len={len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

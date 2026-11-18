@@ -20,7 +20,7 @@ use crate::simd::{
     score_striped_pssm_i16_simd, score_uniform_i16_matrix_simd,
 };
 use crate::types::{DeltaOp, EntropyBin, Residue, SequenceDelta};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// Precomputed $20 \times 20$ BLOSUM62 conditional target probability table
 /// `q(a | b) = p_a * 2^(S_BLOSUM62(a, b) / 2) / sum_{a'} p_{a'} * 2^(S_BLOSUM62(a', b) / 2)`
@@ -293,19 +293,31 @@ impl ProjectedSeedMsa {
 }
 
 /// Contiguous position-specific scoring matrix (PSSM) profile (`L_query * 20` signed `i8` log-odds bytes),
-/// per-column indel penalties, and precomputed 16-bit column-outer Farrar striped SIMD profiles
+/// per-column indel penalties, and lazily initialized 16-bit column-outer Farrar striped SIMD profiles
 /// synthesized from the query and Pass-1 aligned centroid sequences (`INV-SIMD-DP-I16`, `INV-WAVE6-STRIPED-PSSM-DP-3`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct QueryPssmProfile {
     rows: Vec<[i8; Residue::COUNT]>,
     col_gaps: Vec<QueryColGapPenalty>,
     local_comp_bias: Vec<i8>,
     score_scale_q10: u16,
-    striped_unbiased: Option<StripedPssmProfileI16>,
-    striped_local_bias: Option<StripedPssmProfileI16>,
+    striped_unbiased: OnceLock<Option<StripedPssmProfileI16>>,
+    striped_local_bias: OnceLock<Option<StripedPssmProfileI16>>,
     simd_rows_unbiased: Vec<PrecomputedSimdRowI16>,
     simd_rows_local_bias: Vec<PrecomputedSimdRowI16>,
 }
+
+impl PartialEq for QueryPssmProfile {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+            && self.col_gaps == other.col_gaps
+            && self.local_comp_bias == other.local_comp_bias
+            && self.score_scale_q10 == other.score_scale_q10
+    }
+}
+
+impl Eq for QueryPssmProfile {}
 
 #[expect(
     clippy::cast_precision_loss,
@@ -390,7 +402,6 @@ impl QueryPssmProfile {
         compute_local_composition_bias(query, &mut local_comp_bias);
         let score_scale_q10 = compute_pssm_score_scale_q10(query, &rows);
 
-        let mut gap_pairs = Vec::with_capacity(q_len);
         let mut simd_rows_unbiased = Vec::with_capacity(q_len);
         let mut simd_rows_local_bias = Vec::with_capacity(q_len);
         for (q_idx, scores_q) in rows.iter().enumerate() {
@@ -400,7 +411,6 @@ impl QueryPssmProfile {
                 .unwrap_or(QueryColGapPenalty::DEFAULT);
             let gap_open = i16::from(col_gap.gap_open);
             let gap_ext = i16::from(col_gap.gap_ext);
-            gap_pairs.push((gap_open, gap_ext));
             let local_bias = local_comp_bias.get(q_idx).copied().unwrap_or(0);
             if let Some(r_unbiased) =
                 PrecomputedSimdRowI16::try_from_row(scores_q, 0, gap_open, gap_ext)
@@ -413,20 +423,27 @@ impl QueryPssmProfile {
                 simd_rows_local_bias.push(r_biased);
             }
         }
-        let striped_unbiased = StripedPssmProfileI16::try_new(&rows, &[], &gap_pairs);
-        let striped_local_bias =
-            StripedPssmProfileI16::try_new(&rows, &local_comp_bias, &gap_pairs);
 
         Self {
             rows,
             col_gaps,
             local_comp_bias,
             score_scale_q10,
-            striped_unbiased,
-            striped_local_bias,
+            striped_unbiased: OnceLock::new(),
+            striped_local_bias: OnceLock::new(),
             simd_rows_unbiased,
             simd_rows_local_bias,
         }
+    }
+
+    fn build_striped_profile(&self, comp_bias: &[i8]) -> Option<StripedPssmProfileI16> {
+        let gap_pairs: Vec<(i16, i16)> = (0..self.rows.len())
+            .map(|q_idx| {
+                let col_gap = self.col_gap_penalty(q_idx);
+                (i16::from(col_gap.gap_open), i16::from(col_gap.gap_ext))
+            })
+            .collect();
+        StripedPssmProfileI16::try_new(&self.rows, comp_bias, &gap_pairs)
     }
 
     /// Extracts a contiguous `[start..end)` query-column sub-window of this PSSM profile
@@ -585,20 +602,24 @@ impl QueryPssmProfile {
         total_score.max(0)
     }
 
-    /// Returns the precomputed unbiased column-outer vertical Farrar striped 16-bit SIMD profile
+    /// Returns the lazily initialized unbiased column-outer vertical Farrar striped 16-bit SIMD profile
     /// (`INV-WAVE6-STRIPED-PSSM-DP-3`).
     #[inline]
     #[must_use]
-    pub const fn striped_unbiased(&self) -> Option<&StripedPssmProfileI16> {
-        self.striped_unbiased.as_ref()
+    pub fn striped_unbiased(&self) -> Option<&StripedPssmProfileI16> {
+        self.striped_unbiased
+            .get_or_init(|| self.build_striped_profile(&[]))
+            .as_ref()
     }
 
-    /// Returns the precomputed `LocalSlidingWindow20`-biased column-outer vertical Farrar striped
+    /// Returns the lazily initialized `LocalSlidingWindow20`-biased column-outer vertical Farrar striped
     /// 16-bit SIMD profile (`INV-WAVE6-STRIPED-PSSM-DP-3`).
     #[inline]
     #[must_use]
-    pub const fn striped_local_bias(&self) -> Option<&StripedPssmProfileI16> {
-        self.striped_local_bias.as_ref()
+    pub fn striped_local_bias(&self) -> Option<&StripedPssmProfileI16> {
+        self.striped_local_bias
+            .get_or_init(|| self.build_striped_profile(&self.local_comp_bias))
+            .as_ref()
     }
 
     /// Returns the precomputed unbiased 16-bit SIMD row descriptors (`INV-SIMD-DP-I16`).
@@ -1318,5 +1339,142 @@ mod tests {
         )
         .expect("alignment should succeed");
         assert_eq!(pass1_score, aln.score);
+    }
+
+    #[test]
+    fn lazy_striped_pssm_remains_uninitialized_on_simd_rows_fast_path() {
+        let query = [
+            Residue::M,
+            Residue::K,
+            Residue::V,
+            Residue::L,
+            Residue::G,
+            Residue::P,
+            Residue::I,
+            Residue::F,
+            Residue::A,
+            Residue::W,
+            Residue::Y,
+            Residue::D,
+        ];
+        let target = [
+            Residue::M,
+            Residue::K,
+            Residue::I,
+            Residue::L,
+            Residue::G,
+            Residue::I,
+            Residue::F,
+            Residue::A,
+            Residue::W,
+            Residue::Y,
+            Residue::E,
+        ];
+
+        let pssm = QueryPssmProfile::from_query_blosum62_prior(&query);
+        let sub = pssm.slice_subwindow(&query[..8], 0, 8);
+        assert!(pssm.striped_unbiased.get().is_none());
+        assert!(pssm.striped_local_bias.get().is_none());
+        assert!(sub.striped_unbiased.get().is_none());
+        assert!(sub.striped_local_bias.get().is_none());
+
+        let mut scratch = AlignerScratch::new();
+        let pass1_unbiased =
+            score_pass1_pssm_with_options(&query, &pssm, &target, Some(&[]), None, &mut scratch);
+        let pass1_biased = score_pass1_pssm_with_options(
+            &query,
+            &pssm,
+            &target,
+            Some(pssm.local_comp_bias()),
+            None,
+            &mut scratch,
+        );
+        // Fast path via simd_rows_* must never initialize OnceLock striped caches.
+        assert!(pssm.striped_unbiased.get().is_none());
+        assert!(pssm.striped_local_bias.get().is_none());
+
+        let aln_unbiased = align_pssm_to_centroid_with_score_floor(
+            &query,
+            &pssm,
+            &target,
+            PssmAlignmentOptions {
+                min_pct_id: 0,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+            },
+            i32::MIN,
+            None,
+            &mut scratch,
+        )
+        .expect("unbiased alignment");
+        assert_eq!(pass1_unbiased, aln_unbiased.score);
+
+        let aln_biased = align_pssm_to_centroid_with_score_floor(
+            &query,
+            &pssm,
+            &target,
+            PssmAlignmentOptions {
+                min_pct_id: 0,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+            },
+            i32::MIN,
+            None,
+            &mut scratch,
+        )
+        .expect("biased alignment");
+        assert_eq!(pass1_biased, aln_biased.score);
+    }
+
+    #[test]
+    fn lazy_striped_pssm_fallback_initializes_on_i8_overflow_and_preserves_eq() {
+        // Force i8 overflow in PrecomputedSimdRowI16::try_from_row so simd_rows_local_bias is incomplete
+        // and Pass-1 falls back to lazy striped_local_bias() with per-column gap penalties.
+        let extreme_query = [Residue::A; 8];
+        let mut extreme_rows = vec![[12i8; Residue::COUNT]; extreme_query.len()];
+        extreme_rows[0] = [-127i8; Residue::COUNT];
+        let extreme_gaps: Vec<QueryColGapPenalty> = (0..extreme_query.len())
+            .map(|i| QueryColGapPenalty {
+                gap_open: if i % 2 == 0 { -13 } else { -8 },
+                gap_ext: if i % 3 == 0 { -2 } else { -1 },
+            })
+            .collect();
+        let extreme_pssm =
+            QueryPssmProfile::from_rows_and_gaps(&extreme_query, extreme_rows, extreme_gaps);
+        assert!(extreme_pssm.simd_rows_local_bias().len() < extreme_query.len());
+        assert!(extreme_pssm.striped_local_bias.get().is_none());
+
+        let mut scratch = AlignerScratch::new();
+        let extreme_clone = extreme_pssm.clone();
+        let fallback_pass1 = score_pass1_pssm_with_options(
+            &extreme_query,
+            &extreme_pssm,
+            &extreme_query,
+            Some(extreme_pssm.local_comp_bias()),
+            None,
+            &mut scratch,
+        );
+        assert!(extreme_pssm.striped_local_bias.get().is_some());
+        assert!(extreme_pssm.striped_unbiased.get().is_none());
+        assert_eq!(extreme_pssm, extreme_clone);
+
+        let fallback_aln = align_pssm_to_centroid_with_score_floor(
+            &extreme_query,
+            &extreme_pssm,
+            &extreme_query,
+            PssmAlignmentOptions {
+                min_pct_id: 0,
+                comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+            },
+            i32::MIN,
+            None,
+            &mut scratch,
+        )
+        .expect("fallback alignment");
+        assert_eq!(fallback_pass1, fallback_aln.score);
     }
 }

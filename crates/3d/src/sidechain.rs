@@ -344,21 +344,28 @@ fn side_atom(
     }
 }
 
-/// Reconstructs all canonical heavy atoms and intra-residue covalent bonds for a single residue.
-///
-/// If `res != Residue::G` and `bb.cb` is collapsed onto `bb.ca` (e.g., when threading a non-Gly
-/// construct mutation onto a native Glycine backbone slot), `CB` is automatically placed at its
-/// canonical `(2S)` L-amino acid position (`+122.5 deg`, or `+114.0 deg` for Proline).
+#[inline]
 #[must_use]
-pub fn reconstruct_residue_heavy_atoms(
-    res_raw: Residue,
+pub(crate) const fn ca_placed_heavy_atom(col_idx: u16, pos: [f32; 3]) -> PlacedHeavyAtom {
+    PlacedHeavyAtom {
+        pos,
+        pdb_label: " CA ",
+        cif_name: "CA",
+        element: AtomElement::Carbon,
+        hetero_tag: VertexHeteroatomTag::NoneOrCarbon,
+        vdw_radius: AtomElement::Carbon.vdw_radius(),
+        col_idx,
+        is_main_chain: true,
+        ao_byte: 255,
+    }
+}
+
+#[inline]
+fn push_backbone_heavy_atoms(
+    out: &mut ResidueAllAtoms,
     col_idx: u16,
     bb: &BackboneResidueAtoms,
-    chis_opt: Option<&[f32]>,
-) -> ResidueAllAtoms {
-    let res = canonicalize_sidechain_residue(res_raw);
-    let mut out = ResidueAllAtoms::new();
-
+) -> (u8, u8) {
     let n_idx = out.push_atom(PlacedHeavyAtom {
         pos: bb.n,
         pdb_label: " N  ",
@@ -370,17 +377,7 @@ pub fn reconstruct_residue_heavy_atoms(
         is_main_chain: true,
         ao_byte: 255,
     });
-    let ca_idx = out.push_atom(PlacedHeavyAtom {
-        pos: bb.ca,
-        pdb_label: " CA ",
-        cif_name: "CA",
-        element: AtomElement::Carbon,
-        hetero_tag: VertexHeteroatomTag::NoneOrCarbon,
-        vdw_radius: AtomElement::Carbon.vdw_radius(),
-        col_idx,
-        is_main_chain: true,
-        ao_byte: 255,
-    });
+    let ca_idx = out.push_atom(ca_placed_heavy_atom(col_idx, bb.ca));
     let c_idx = out.push_atom(PlacedHeavyAtom {
         pos: bb.c,
         pdb_label: " C  ",
@@ -406,11 +403,20 @@ pub fn reconstruct_residue_heavy_atoms(
     out.push_bond(n_idx, ca_idx, true);
     out.push_bond(ca_idx, c_idx, true);
     out.push_bond(c_idx, o_idx, true);
+    (n_idx, ca_idx)
+}
 
+#[inline]
+fn push_non_gly_cb(
+    out: &mut ResidueAllAtoms,
+    res: Residue,
+    col_idx: u16,
+    ca_idx: u8,
+    bb: &BackboneResidueAtoms,
+) -> Option<(u8, [f32; 3])> {
     if res == Residue::G {
-        return out;
+        return None;
     }
-
     let cb_pos = resolve_non_gly_cb(res, bb);
     let cb_idx = out.push_atom(side_atom(
         cb_pos,
@@ -420,6 +426,42 @@ pub fn reconstruct_residue_heavy_atoms(
         col_idx,
     ));
     out.push_bond(ca_idx, cb_idx, false);
+    Some((cb_idx, cb_pos))
+}
+
+/// Reconstructs heavy mainchain (`N, CA, C, O`) plus $C_\beta$ (`CB` for non-Glycine) without
+/// reading sidechain $\chi$ rotamers or evaluating sidechain trigonometry.
+#[must_use]
+pub(crate) fn reconstruct_residue_heavy_backbone(
+    res_raw: Residue,
+    col_idx: u16,
+    bb: &BackboneResidueAtoms,
+) -> ResidueAllAtoms {
+    let res = canonicalize_sidechain_residue(res_raw);
+    let mut out = ResidueAllAtoms::new();
+    let (_n_idx, ca_idx) = push_backbone_heavy_atoms(&mut out, col_idx, bb);
+    let _ = push_non_gly_cb(&mut out, res, col_idx, ca_idx, bb);
+    out
+}
+
+/// Reconstructs all canonical heavy atoms and intra-residue covalent bonds for a single residue.
+///
+/// If `res != Residue::G` and `bb.cb` is collapsed onto `bb.ca` (e.g., when threading a non-Gly
+/// construct mutation onto a native Glycine backbone slot), `CB` is automatically placed at its
+/// canonical `(2S)` L-amino acid position (`+122.5 deg`, or `+114.0 deg` for Proline).
+#[must_use]
+pub fn reconstruct_residue_heavy_atoms(
+    res_raw: Residue,
+    col_idx: u16,
+    bb: &BackboneResidueAtoms,
+    chis_opt: Option<&[f32]>,
+) -> ResidueAllAtoms {
+    let res = canonicalize_sidechain_residue(res_raw);
+    let mut out = ResidueAllAtoms::new();
+    let (n_idx, ca_idx) = push_backbone_heavy_atoms(&mut out, col_idx, bb);
+    let Some((cb_idx, cb_pos)) = push_non_gly_cb(&mut out, res, col_idx, ca_idx, bb) else {
+        return out;
+    };
     if res == Residue::A {
         return out;
     }
