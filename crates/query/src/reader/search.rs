@@ -75,7 +75,7 @@ pub(crate) fn spans_1based_overlap(a: (u16, u16), b: (u16, u16), max_slack_aa: u
 
 #[inline]
 #[must_use]
-pub(crate) fn spans1_overlap<S>(a: Span1<S>, b: Span1<S>, max_slack_aa: usize) -> bool {
+pub fn spans1_overlap<S>(a: Span1<S>, b: Span1<S>, max_slack_aa: usize) -> bool {
     spans_1based_overlap(
         (a.start_1based(), a.end_1based()),
         (b.start_1based(), b.end_1based()),

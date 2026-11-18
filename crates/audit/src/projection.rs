@@ -1,14 +1,14 @@
 //! Construct-to-3D Atom Projection & Evolutionary / `State3Di-v2` Prior Blending
 //! (`pvault_query::service::audit::projection`).
 
-use super::super::ResidueEvolutionaryPrior;
-use super::super::discovery::PrecomputedCluster3d;
 use super::dto::ChainSurfaceAuditDto;
-use crate::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_core::types::{
     CentroidCol, CentroidCol0, Construct, ConstructPos0, FrameProjection, ModelAtom, ModelAtomIdx0,
     Residue,
 };
+use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
+use pvault_query::service::ResidueEvolutionaryPrior;
+use pvault_query::service::discovery::PrecomputedCluster3d;
 
 #[derive(Clone)]
 pub(crate) struct AtomConstructProjection {
@@ -445,7 +445,7 @@ pub(super) const STATE3DI_SURFACE_AA_PRIOR_PCT: [[u8; 20]; 20] = [
     reason = "Frequencies are clamped to [0.0, 100.0] before rounding to u8"
 )]
 fn blend_column_aa_priors(
-    col_stat: &crate::reader::ColumnConservationStats,
+    col_stat: &pvault_query::reader::ColumnConservationStats,
     wt_residue: Residue,
     s3di_idx: Option<usize>,
     use_3di_blend: bool,
@@ -551,7 +551,7 @@ fn is_atom_topology_excluded(
 
 fn is_atom_site_protected(
     input: &AtomEvolutionaryPriorInput<'_>,
-    col_stat: &crate::reader::ColumnConservationStats,
+    col_stat: &pvault_query::reader::ColumnConservationStats,
     atom_idx: usize,
     q_idx: usize,
     construct_pos: pvault_core::types::ConstructPos1,

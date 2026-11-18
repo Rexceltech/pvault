@@ -1,20 +1,19 @@
 //! Multimer Taxonomic/Operon Pairing, Compartment Co-Localization, & Stage-5 PDB Novelty
 //! (`pvault_query::service::audit::multimer_novelty`).
 
-use super::super::VaultService;
-use super::super::colabfold::{
-    hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
-};
 use super::dto::{
     ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState,
     ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto,
 };
-use crate::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
 use pvault_core::biophysics::{
     ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, evaluate_complex_colysis_ph_window,
 };
 use pvault_core::types::{P3dChainId, Residue, SeqHash64, SeqId};
+use pvault_query::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
+use pvault_query::service::colabfold::{
+    hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     CrossTableJoinKey, LocalP3dMmapStorage, P3dStructuralSearchHitDto, StructureVaultReader,
@@ -219,8 +218,8 @@ fn has_multimer_compartment_conflict(chains: &[ChainViabilityDto]) -> bool {
     has_intracellular && has_extracellular
 }
 
-impl<S: VaultStorage> VaultService<S> {
-    pub(super) fn is_uniref_or_metagenomic_vault(&self, query_vault_name: Option<&str>) -> bool {
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    pub(super) fn is_uniref_or_metagenomic_vault(self, query_vault_name: Option<&str>) -> bool {
         if let Some(v) = query_vault_name {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -231,7 +230,7 @@ impl<S: VaultStorage> VaultService<S> {
                     || lower.contains("bfd");
             }
         }
-        let meta = self.reader.metadata();
+        let meta = self.reader().metadata();
         for raw_sid in 1..=8_u32 {
             if let Some(sid) = SeqId::new(raw_sid)
                 && let Ok(acc) = meta.get_accession(sid)
@@ -244,7 +243,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(super) fn evaluate_complex_pairing_and_compartments(
-        &self,
+        self,
         chains: &[ChainViabilityDto],
         paired_msa: Option<&SynthesizedPairedMsa>,
         precomputed_paired_counts: Option<MultimerPairingSummary>,
@@ -273,13 +272,13 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn count_paired_and_operon_rows(
-        &self,
+        self,
         paired_msa: Option<&SynthesizedPairedMsa>,
     ) -> (usize, usize) {
         let Some(p) = paired_msa else {
             return (0, 0);
         };
-        let meta = self.reader.metadata();
+        let meta = self.reader().metadata();
         let operon_cnt = (0..p.slab.len())
             .filter(|&row_idx| {
                 let ids = p.slab.row_member_seq_ids(row_idx);
@@ -287,11 +286,11 @@ impl<S: VaultStorage> VaultService<S> {
                     && ids.windows(2).all(|w| {
                         let acc_a = meta.get_accession(w[0]).ok();
                         let acc_b = meta.get_accession(w[1]).ok();
-                        let ra = crate::colabfold::resolve_operon_numeric_id(
+                        let ra = pvault_query::colabfold::resolve_operon_numeric_id(
                             meta.accession_rank(w[0]),
                             acc_a.as_deref().unwrap_or(""),
                         );
-                        let rb = crate::colabfold::resolve_operon_numeric_id(
+                        let rb = pvault_query::colabfold::resolve_operon_numeric_id(
                             meta.accession_rank(w[1]),
                             acc_b.as_deref().unwrap_or(""),
                         );
@@ -442,7 +441,7 @@ impl<S: VaultStorage> VaultService<S> {
 
     pub(super) fn evaluate_stage5_pdb_novelty(
         parsed_chains: &[ParsedFastaChain],
-        per_chain_hits: &crate::service::colabfold::ChainStructuralHitCsr,
+        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
     ) -> PdbNoveltyEvaluation {
         let num_chains = parsed_chains.len().max(per_chain_hits.num_chains());
@@ -586,7 +585,7 @@ impl<S: VaultStorage> VaultService<S> {
 }
 
 #[inline]
-pub(in crate::service::audit) fn is_o2_labile_fes_hint(raw: &str) -> bool {
+pub(crate) fn is_o2_labile_fes_hint(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     lower.contains("radical sam")
         || lower.contains("4fe-4s")
@@ -805,7 +804,7 @@ fn upsert_best_hit(slot: &mut Option<HitAlignmentSummary>, cand: HitAlignmentSum
 
 fn collect_bipartite_shared_pdb_assemblies(
     parsed_chains: &[ParsedFastaChain],
-    per_chain_hits: &crate::service::colabfold::ChainStructuralHitCsr,
+    per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
     p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
 ) -> (Vec<SharedPdbAssemblyDto>, Vec<ConstructDiagnosticItemDto>) {
     let num_chains = parsed_chains.len().max(per_chain_hits.num_chains());

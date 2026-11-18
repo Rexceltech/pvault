@@ -16,7 +16,6 @@
 
 use super::chain_eval::PrecomputedChainSpine;
 use super::projection::AtomConstructProjection;
-use crate::reader::CladeConservationProfile;
 use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, compute_long_range_ca_contact_mask,
 };
@@ -25,6 +24,7 @@ use pvault_core::biophysics::{
     SolubleCoreCropDto, TopologySpanDto, TopologySpanKind, evaluate_cleavage_and_mature_profile,
 };
 use pvault_core::types::{CentroidCol0, PolypeptideSlice, Residue};
+use pvault_query::reader::CladeConservationProfile;
 
 const MIN_TRIM_PER_TERMINUS_AA: u16 = 15;
 const MIN_FOLDED_CORE_AA: usize = 30;
@@ -243,7 +243,7 @@ fn build_4layer_anchor_mask(
     input: &FourLayerCropInput<'_>,
     crop: &SolubleCoreCropDto,
     (p3d_ctx, proj): (
-        &crate::service::discovery::PrecomputedCluster3d,
+        &pvault_query::service::discovery::PrecomputedCluster3d,
         &AtomConstructProjection,
     ),
     (quality, exp_z): (PerResidue3dQuality<'_>, Option<&[f32]>),
@@ -296,7 +296,7 @@ fn mark_globular_structured_atom_runs(
 fn mark_cofactor_topology_and_interface_anchors(
     input: &FourLayerCropInput<'_>,
     crop: &SolubleCoreCropDto,
-    p3d_ctx: &crate::service::discovery::PrecomputedCluster3d,
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     is_anchored: &mut [bool],
 ) {
@@ -666,7 +666,7 @@ fn apply_validated_3d_trims(
 pub(super) fn subtract_3d_modeled_structured_from_idr_spans(
     crop: &mut SolubleCoreCropDto,
     seq_len: usize,
-    p3d_ctx: &crate::service::discovery::PrecomputedCluster3d,
+    p3d_ctx: &pvault_query::service::discovery::PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     corroborated_3d_anchors: &[ProtectedCoreAnchor],
     interchain_3d_mask: Option<&[bool]>,

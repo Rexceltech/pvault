@@ -27,12 +27,10 @@ use pvault_query::reader::tree::{
     TreeNodeId, TreeNodeKind,
 };
 use pvault_query::reader::{VaultConservationExt, VaultEpistasisExt, VaultReader};
-use pvault_query::service::{ConstructAuditQuery, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
 use std::io::Cursor;
-use std::sync::Arc;
 
 fn format_canonical_newick(node_id: TreeNodeId, nodes: &[TreeNode]) -> String {
     let node = &nodes[node_id.as_usize()];
@@ -149,19 +147,6 @@ fn test_epi1_aud1_epi4_clone_cluster_neff_and_internal_deletion_penalty() {
         "internal deletion of conserved core residues must incur negative fitness penalty, got indep={} total={}",
         del_fit.delta_e_indep,
         del_fit.delta_e_total
-    );
-
-    // EPI-1 & AUD-1: ConstructAuditReport on the identical clone cluster must report low Neff (< 2.0),
-    // NOT the old fabricated `1.0 + 1.0 + 200 * 0.35 = 72.0`
-    let service = VaultService::new(Arc::new(reader));
-    let fasta = format!(">test_chain\n{wt_seq_str}\n");
-    let query = ConstructAuditQuery::new(&fasta);
-    let report = service.audit_construct(&query).unwrap();
-    assert_eq!(report.chains.len(), 1);
-    assert!(
-        report.chains[0].neff < 2.0,
-        "ConstructAuditReport chain neff on 200 identical clones must be < 2.0, got {}",
-        report.chains[0].neff
     );
 }
 

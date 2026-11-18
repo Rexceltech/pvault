@@ -1,6 +1,7 @@
 //! Wave 3 Integration & Scientific Oracle Suite (`ARATH` 6-Chain Multimer, Domain Envelopes,
 //! Ortholog Length/Coverage Bounds, & Live `longest_idr` Subtraction).
 
+use pvault_audit::*;
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -11,7 +12,7 @@ use pvault_query::colabfold::{
     ChainQuery, PairedMsaQuery, ParalogPairingStrategy, VaultColabFoldExt,
 };
 use pvault_query::reader::{MsaHeaderFormat, VaultReader};
-use pvault_query::service::{ConstructAuditQuery, VaultService};
+use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,

@@ -583,7 +583,7 @@ pub(crate) struct AuditArgs {
     #[arg(long)]
     pub(crate) dms_window: Option<String>,
     /// Maximum information-content-sorted active alignment columns for APC epistasis (`2..=64`, default `48`)
-    #[arg(long, default_value_t = pvault_query::service::DEFAULT_MAX_ACTIVE_COLS)]
+    #[arg(long, default_value_t = pvault_audit::DEFAULT_MAX_ACTIVE_COLS)]
     pub(crate) max_active_cols: usize,
     /// Top-K coupled pairs or DMS mutants to report (`1..=64`, default `16`)
     #[arg(long, default_value_t = 16)]

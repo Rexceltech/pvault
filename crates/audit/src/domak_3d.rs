@@ -6,7 +6,6 @@
 //! $C_\alpha$ contact prefix sums over `PerResidue3dQuality::is_globular_structured_at` atoms
 //! mapped via [`AtomConstructProjection`].
 
-use super::super::discovery::PrecomputedCluster3d;
 use super::projection::AtomConstructProjection;
 use pvault_3d::nerf::{BackboneResidueAtoms, dist_sq};
 use pvault_3d::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
@@ -14,6 +13,7 @@ use pvault_3d::{
     PerResidue3dQuality, compute_experimental_bfactor_z_scores, is_helical_or_sheet_core_with_gaps,
 };
 use pvault_core::types::{ConstructPos1, canonicalize_polymer_gap_runs};
+use pvault_query::service::discovery::PrecomputedCluster3d;
 
 const MIN_DOMAK_MAPPED_ATOMS: usize = 220;
 const MIN_DOMAK_GLOBULE_ATOMS: usize = 80;

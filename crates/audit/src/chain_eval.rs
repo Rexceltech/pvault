@@ -1,11 +1,6 @@
 //! Single-Chain Biophysical, Motif, Evolutionary, & 3D Audit Evaluation
 //! (`pvault_query::service::audit::chain_eval`).
 
-use super::super::colabfold::{
-    ChainClusterHitCsr, hit_raw_accession_source, split_colabfold_template_and_chain,
-};
-use super::super::discovery::PrecomputedCluster3d;
-use super::super::{ConstructRescueReportDto, VaultService};
 use super::diagnostics::{
     ChainDiagnosticsInput, build_single_chain_diagnostics, reconcile_two_slice_chain_diagnostics,
 };
@@ -21,15 +16,6 @@ use super::surface_and_rescue::{
     evaluate_standalone_3d_rescue_without_cluster, single_non_signal_tm_span,
 };
 use super::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
-use crate::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
-use crate::reader::search::{TransitiveClusterHit, spans1_overlap};
-use crate::reader::{
-    CladeConservationProfile, ColumnEpistasisReport, ConstructBatchRankEntry,
-    ConstructFitnessSummary, ConstructViolationEvalSpec, EpistasisGatingMode,
-    HoistedClusterEpistasisTable, HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS,
-    VaultViewportExt, WindowedDmsReport, evaluate_construct_domain_violations,
-    project_model_atom_contacts_to_centroid_cols,
-};
 #[cfg(test)]
 use pvault_core::biophysics::compute_soluble_core_crop;
 use pvault_core::biophysics::{
@@ -46,6 +32,20 @@ use pvault_core::types::{
     CentroidCol0, ClusterId, ConstructDefect, ConstructPos1, ConstructSpan1, PolypeptideSlice,
     Residue, SeqId,
 };
+use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
+use pvault_query::reader::search::{TransitiveClusterHit, spans1_overlap};
+use pvault_query::reader::{
+    CladeConservationProfile, ColumnEpistasisReport, ConstructBatchRankEntry,
+    ConstructFitnessSummary, ConstructViolationEvalSpec, EpistasisGatingMode,
+    HoistedClusterEpistasisTable, HoistedConstructSuiteRequest, MAX_DMS_WINDOW_COLS,
+    VaultViewportExt, WindowedDmsReport, evaluate_construct_domain_violations,
+    project_model_atom_contacts_to_centroid_cols,
+};
+use pvault_query::service::ConstructRescueReportDto;
+use pvault_query::service::colabfold::{
+    ChainClusterHitCsr, hit_raw_accession_source, split_colabfold_template_and_chain,
+};
+use pvault_query::service::discovery::PrecomputedCluster3d;
 use pvault_storage::backend::VaultStorage;
 
 const MIN_PARENT_FITNESS_IDENTITY_PCT: f32 = 90.0;
@@ -69,7 +69,7 @@ struct ChainEvolutionaryAnd3dExtras {
 }
 
 pub(super) struct PrecomputedChainSpine {
-    pub(super) matched_motifs: Vec<crate::prosite::MatchedCatalogMotifDto>,
+    pub(super) matched_motifs: Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
     pub(super) pre_resolved_3d: Option<PrecomputedCluster3d>,
     pub(super) core: PrecomputedChainSpineCore,
     pub(super) quaternary_interface_mask: Vec<bool>,
@@ -424,14 +424,15 @@ pub(super) fn scan_sequence_motifs_with_projected_3di(
     construct_slice: PolypeptideSlice<'_>,
     pre_resolved_3d: Option<&PrecomputedCluster3d>,
     proj: Option<&AtomConstructProjection>,
-) -> Vec<crate::prosite::MatchedCatalogMotifDto> {
+) -> Vec<pvault_query::prosite::MatchedCatalogMotifDto> {
     let states_3di_slice = pre_resolved_3d.and_then(|p3d| {
         p3d.resolved_3d
             .states_3di
             .as_deref()
             .filter(|s| s.len() == p3d.atoms0.len())
     });
-    let mut hits = crate::prosite::scan_sequence_motifs(construct_slice, states_3di_slice, false);
+    let mut hits =
+        pvault_query::prosite::scan_sequence_motifs(construct_slice, states_3di_slice, false);
     if let Some(p) = proj
         && !p.is_identity
         && states_3di_slice.is_some()
@@ -496,12 +497,12 @@ struct EvaluatedChainEvoCrop3d {
     crop_abstention_reason: Option<&'static str>,
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn precompute_chain_spines(
-        &self,
+        self,
         parsed_chains: &[ParsedFastaChain],
         primary_clusters: &ChainClusterHitCsr,
-        per_chain_hits: &crate::service::colabfold::ChainStructuralHitCsr,
+        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         explicit_cid: Option<ClusterId>,
     ) -> Vec<PrecomputedChainSpine> {
         let mut spines = Vec::with_capacity(parsed_chains.len());
@@ -551,7 +552,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(super) fn evaluate_single_chain_audit(
-        &self,
+        self,
         input: &SingleChainAuditInput<'_>,
     ) -> (
         ChainViabilityDto,
@@ -656,7 +657,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn resolve_chain_cover_and_annotations<'a>(
-        &self,
+        self,
         input: &SingleChainAuditInput<'a>,
     ) -> (
         Vec<&'a TransitiveClusterHit>,
@@ -689,7 +690,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn evaluate_chain_evolutionary_crop_and_3d(
-        &self,
+        self,
         input: &SingleChainAuditInput<'_>,
         domain_cover: &[&TransitiveClusterHit],
         target_cid: Option<ClusterId>,
@@ -760,7 +761,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn resolve_multidomain_clade_and_epistasis(
-        &self,
+        self,
         chain: &ParsedFastaChain,
         domain_cover: &[&TransitiveClusterHit],
         query: &ConstructAuditQuery<'_>,
@@ -806,7 +807,7 @@ impl<S: VaultStorage> VaultService<S> {
             acc_fitness.push(hoisted.evaluate_construct_residues(win_slice));
             any_evaluated = true;
 
-            let is_exact_member = self.reader.is_exact_cluster_member(
+            let is_exact_member = self.reader().is_exact_cluster_member(
                 hit.cluster_id,
                 &hoisted.centroid_residues,
                 win_slice,
@@ -868,7 +869,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn ensure_domain_table_cached(
-        &self,
+        self,
         table_cache: &mut Vec<(
             ClusterId,
             CladeConservationProfile,
@@ -898,7 +899,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn resolve_chain_clade_and_epistasis(
-        &self,
+        self,
         chain: &ParsedFastaChain,
         target_cid: Option<ClusterId>,
         query: &ConstructAuditQuery<'_>,
@@ -930,7 +931,7 @@ impl<S: VaultStorage> VaultService<S> {
             return (ChainEvolutionaryAnd3dExtras::default(), None);
         };
         let is_exact_vault_member =
-            self.reader
+            self.reader()
                 .is_exact_cluster_member(cid, &hoisted.centroid_residues, &chain.residues);
         let has_explicit_reference_parent = query.cluster_selector.is_some()
             || query.batch_construct_seqs.is_some()
@@ -1094,9 +1095,9 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn mark_shared_template_interchain_3d_interfaces(
-        &self,
+        self,
         parsed_chains: &[ParsedFastaChain],
-        per_chain_hits: &crate::service::colabfold::ChainStructuralHitCsr,
+        per_chain_hits: &pvault_query::service::colabfold::ChainStructuralHitCsr,
         spines: &mut [PrecomputedChainSpine],
     ) {
         if parsed_chains.len() < 2 || per_chain_hits.num_chains() < 2 {
@@ -1139,7 +1140,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn apply_shared_template_stem_interfaces(
-        &self,
+        self,
         parsed_chains: &[ParsedFastaChain],
         entries: &[(usize, String, pvault_core::types::P3dChainId)],
         spines: &mut [PrecomputedChainSpine],
@@ -1181,7 +1182,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn resolve_initial_crop_and_tm_refutation(
-        &self,
+        self,
         construct_slice: PolypeptideSlice<'_>,
         top_hit: Option<&TransitiveClusterHit>,
         spine: &PrecomputedChainSpine,
@@ -1221,7 +1222,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn is_single_internal_tm_refuted_by_homologs(
-        &self,
+        self,
         residues: &[Residue],
         tm_span_1based: [u16; 2],
         top_hit: Option<&TransitiveClusterHit>,
@@ -1234,7 +1235,7 @@ impl<S: VaultStorage> VaultService<S> {
             return false;
         };
         let range = self
-            .reader
+            .reader()
             .index_view()
             .cluster_seq_id_range(hit.cluster_id);
         let mut cluster_cache = None;
@@ -1246,7 +1247,7 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
             if self
-                .reader
+                .reader()
                 .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut scratch)
                 .is_err()
                 || scratch == residues
@@ -1254,7 +1255,7 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             decoded += 1;
-            let termini = self.reader.seq_termini_at(sid);
+            let termini = self.reader().seq_termini_at(sid);
             if BiophysicsSummaryDto::from_polypeptide(
                 pvault_core::types::PolypeptideSlice::with_termini(&scratch, termini),
             )
@@ -1588,7 +1589,7 @@ fn is_multi_knuckle_structural_metal_motif_id(id: &str) -> bool {
 }
 
 #[inline]
-fn is_nucleotide_ploop_motif(m: &crate::prosite::MatchedCatalogMotifDto) -> bool {
+fn is_nucleotide_ploop_motif(m: &pvault_query::prosite::MatchedCatalogMotifDto) -> bool {
     let id = m.id.as_str();
     let handle = m.handle.as_str();
     id.contains("walker_a")
@@ -1716,7 +1717,7 @@ fn append_curated_liability_motifs(
 }
 
 pub(super) fn partition_chain_motifs(
-    matched_motifs: &[crate::prosite::MatchedCatalogMotifDto],
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
     ctx: &ContextualMotifContext<'_>,
 ) -> PartitionedChainMotifs {
     let _ = ctx.states_3di;
@@ -1772,7 +1773,7 @@ pub(super) fn partition_chain_motifs(
 }
 
 fn collect_matched_catalog_motif(
-    m: &crate::prosite::MatchedCatalogMotifDto,
+    m: &pvault_query::prosite::MatchedCatalogMotifDto,
     ctx: &ContextualMotifContext<'_>,
     ploop_spans: &mut Vec<[u16; 2]>,
     liability_motifs: &mut Vec<StructuredLiabilityMotif>,
@@ -1785,8 +1786,8 @@ fn collect_matched_catalog_motif(
     }
     if matches!(
         m.category,
-        crate::prosite::MotifCategory::ConstructLiability
-            | crate::prosite::MotifCategory::ProteaseCleavage
+        pvault_query::prosite::MotifCategory::ConstructLiability
+            | pvault_query::prosite::MotifCategory::ProteaseCleavage
     ) {
         if ctx.intent == ConstructCompartmentIntent::Cytosolic
             && !ctx.has_signal_peptide
@@ -1816,7 +1817,10 @@ fn collect_matched_catalog_motif(
             &m.name,
             first_core_span,
         ));
-    } else if matches!(m.category, crate::prosite::MotifCategory::CofactorMetal) {
+    } else if matches!(
+        m.category,
+        pvault_query::prosite::MotifCategory::CofactorMetal
+    ) {
         if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
             if !m.spans.iter().any(|sp| {
                 ctx.verified_3d_hx3h_spans
@@ -2047,7 +2051,7 @@ fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
     evo_3d.construct_rescue = query.include_rescue.then(|| {
         if let (Some(clade_profile), Some(hoisted)) = (evo_3d.clade_profile.as_ref(), hoisted_opt) {
-            VaultService::<S>::evaluate_construct_rescue_report_with_3d(
+            crate::AuditSvc::<S>::evaluate_construct_rescue_report_with_3d(
                 construct_slice,
                 clade_profile,
                 hoisted,

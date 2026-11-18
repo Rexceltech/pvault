@@ -1,21 +1,11 @@
 //! Vault Header Annotation, `.pdom` Inter-Domain Linker, Clade $N_{\text{eff}}$, & Soluble Backup Ortholog Resolution
 //! (`pvault_query::service::audit::linkers_orthologs`).
 
-use super::super::VaultService;
-use super::super::colabfold::extract_bracket_tag;
 use super::chain_eval::PrecomputedChainSpine;
 use super::domak_3d::segment_construct_domains_domak_3d;
 use super::dto::{
     ConstructDomainSource, ConstructDomainSpanDto, ConstructTemplateMutationDto, OrthologBackupDto,
 };
-use crate::colabfold::{
-    MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle,
-    extract_canonical_query_accession, lookup_header_accession_seq_id,
-};
-use crate::reader::VaultConservationExt;
-use crate::reader::VaultReader;
-use crate::reader::lookup::resolve_unmasked_protein_seed_seq_id_fast;
-use crate::reader::search::TransitiveClusterHit;
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, InterDomainLinkerAuditDto, audit_inter_domain_linkers_with_optional_ca,
 };
@@ -24,6 +14,15 @@ use pvault_core::types::{
     Canonical, CanonicalPos1, ClusterId, Construct, EcNumber, FamilyId, FrameProjection, Member,
     MemberPos0, Residue, SeqId, SubcellularLocation,
 };
+use pvault_query::colabfold::{
+    MAX_COLABFOLD_MSA_ROWS, ParsedFastaChain, SynthesizedMsaBundle,
+    extract_canonical_query_accession, lookup_header_accession_seq_id,
+};
+use pvault_query::reader::VaultConservationExt;
+use pvault_query::reader::VaultReader;
+use pvault_query::reader::lookup::resolve_unmasked_protein_seed_seq_id_fast;
+use pvault_query::reader::search::TransitiveClusterHit;
+use pvault_query::service::colabfold::extract_bracket_tag;
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::global_uniprot_reference;
 use pvault_storage::p3d::{AccessionDomainQuery, AfdbModelSelector, CrossTableJoinKey};
@@ -169,7 +168,7 @@ fn matches_protein_stem_entry(acc: &str, stem: &str) -> bool {
 fn map_pdom_loci_to_domain_records<S: VaultStorage>(
     reader: &VaultReader<S>,
     source: DomainRecordSource,
-    loci: Vec<crate::reader::lookup::PdomResolvedLocus>,
+    loci: Vec<pvault_query::reader::lookup::PdomResolvedLocus>,
 ) -> Vec<ResolvedDomainRecord> {
     loci.into_iter()
         .filter_map(|locus| {
@@ -190,7 +189,8 @@ fn resolve_domain_records_for_seq_id_in_reader<S: VaultStorage>(
     umask: Option<&RoaringBitmap>,
     seq_id: SeqId,
 ) -> Vec<ResolvedDomainRecord> {
-    let Some(loci) = crate::reader::lookup::collect_pdom_csr_loci_for_seq_id(reader, seq_id, umask)
+    let Some(loci) =
+        pvault_query::reader::lookup::collect_pdom_csr_loci_for_seq_id(reader, seq_id, umask)
     else {
         return Vec::new();
     };
@@ -208,12 +208,12 @@ fn resolve_domain_records_in_reader<S: VaultStorage>(
     }
     let dom = reader.domain_sidecar();
     let mut single_csr: Option<Vec<ResolvedDomainRecord>> = None;
-    if let Some(loci) = crate::reader::lookup::collect_pdom_csr_loci_for_stem(
+    if let Some(loci) = pvault_query::reader::lookup::collect_pdom_csr_loci_for_stem(
         reader,
         stem,
         &[],
         umask,
-        crate::reader::lookup::PdomSeedLookupMode::FastPrefixOnly,
+        pvault_query::reader::lookup::PdomSeedLookupMode::FastPrefixOnly,
     ) {
         let seeded = map_pdom_loci_to_domain_records(reader, source, loci);
         if seeded.len() >= 2 {
@@ -540,9 +540,9 @@ struct DomainProjectionSpec<'a> {
     spine: &'a PrecomputedChainSpine,
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(super) fn is_header_sid_homologous_to_construct(
-        &self,
+        self,
         sid: SeqId,
         construct_residues: &[Residue],
         matched_sid: Option<SeqId>,
@@ -553,7 +553,7 @@ impl<S: VaultStorage> VaultService<S> {
         if construct_residues.is_empty() {
             return false;
         }
-        let Ok(cand_seq) = self.reader.decode_sequence(sid) else {
+        let Ok(cand_seq) = self.reader().decode_sequence(sid) else {
             return false;
         };
         if cand_seq.is_empty() {
@@ -581,7 +581,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn resolve_preferred_exact_chain_sid(
-        &self,
+        self,
         chain: &ParsedFastaChain,
         seeded_unique_member_sid: Option<SeqId>,
         matched_sid: Option<SeqId>,
@@ -595,19 +595,19 @@ impl<S: VaultStorage> VaultService<S> {
             in_mask(sid)
                 && self.is_header_sid_homologous_to_construct(sid, &chain.residues, matched_sid)
         };
-        lookup_header_accession_seq_id(self.reader.metadata(), &chain.header)
+        lookup_header_accession_seq_id(self.reader().metadata(), &chain.header)
             .filter(|&sid| verify(sid))
             .or_else(|| {
                 extract_canonical_query_accession(&chain.header)
                     .and_then(|ac| {
-                        resolve_unmasked_protein_seed_seq_id_fast(self.reader.as_ref(), ac)
+                        resolve_unmasked_protein_seed_seq_id_fast(self.reader().as_ref(), ac)
                     })
                     .filter(|&sid| verify(sid))
             })
     }
 
     pub(super) fn evaluate_chain_domains_and_linkers(
-        &self,
+        self,
         chain: &ParsedFastaChain,
         ctx: DomainEvalChainContext<'_>,
         spine: &PrecomputedChainSpine,
@@ -703,7 +703,7 @@ impl<S: VaultStorage> VaultService<S> {
     /// Computes exact point substitutions relative to `matched_seq_id` under `INV-SCHEMATIC-3`:
     /// identity >= 90%, <= 8 substitutions, and zero internal indels in the aligned core.
     pub(super) fn evaluate_chain_template_mutations(
-        &self,
+        self,
         construct_residues: &[Residue],
         matched_seq_id: Option<u32>,
     ) -> Vec<ConstructTemplateMutationDto> {
@@ -716,7 +716,7 @@ impl<S: VaultStorage> VaultService<S> {
         let mut cluster_cache = None;
         let mut ref_seq = Vec::new();
         if self
-            .reader
+            .reader()
             .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut ref_seq)
             .is_err()
             || ref_seq.is_empty()
@@ -780,7 +780,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn collect_domain_lookup_stems(
-        &self,
+        self,
         chain: &ParsedFastaChain,
         ctx: DomainEvalChainContext<'_>,
         preferred_exact_sid: Option<SeqId>,
@@ -788,11 +788,11 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Vec<String> {
         let mut stems = Vec::with_capacity(8);
         let preferred_hdr_acc =
-            preferred_exact_sid.and_then(|sid| self.reader.metadata().get_accession(sid).ok());
+            preferred_exact_sid.and_then(|sid| self.reader().metadata().get_accession(sid).ok());
         let matched_hdr_acc = ctx
             .matched_seq_id
             .and_then(SeqId::new)
-            .and_then(|sid| self.reader.metadata().get_accession(sid).ok());
+            .and_then(|sid| self.reader().metadata().get_accession(sid).ok());
         let non_exp_3d = spine.pre_resolved_3d.as_ref().filter(|p| {
             !p.resolved_3d
                 .structure_source
@@ -831,7 +831,7 @@ impl<S: VaultStorage> VaultService<S> {
         stems
     }
 
-    fn expand_stem_bridges_into(&self, stems: &mut Vec<String>, start_idx: usize) {
+    fn expand_stem_bridges_into(self, stems: &mut Vec<String>, start_idx: usize) {
         let seed_snapshot: Vec<String> = stems[start_idx..].to_vec();
         let ref_table = global_uniprot_reference();
         for seed in &seed_snapshot {
@@ -841,7 +841,7 @@ impl<S: VaultStorage> VaultService<S> {
                 push_expanded_query_stems(stems, rec.primary_acc.as_str());
                 push_expanded_query_stems(stems, rec.entry_name.as_str());
             }
-            if let Some(ref p3d) = self.structure_vault {
+            if let Some(p3d) = self.structure_vault() {
                 let p3d_view = p3d.index_view();
                 let soa = p3d_view.soa_3d();
                 for cid in p3d.resolve_join(CrossTableJoinKey::ByAccession(seed)) {
@@ -865,7 +865,7 @@ impl<S: VaultStorage> VaultService<S> {
         let bridged_snapshot: Vec<String> = stems[start_idx..].to_vec();
         for seed in &bridged_snapshot {
             for (_, full_acc) in self
-                .reader
+                .reader()
                 .metadata()
                 .lookup_accession_stem_fast(seed, NonZeroU32::MIN)
             {
@@ -875,7 +875,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn resolve_and_project_pdom_domains(
-        &self,
+        self,
         construct_residues: &[Residue],
         primary_sids: (Option<SeqId>, Option<SeqId>),
         candidate_stems: &[String],
@@ -923,7 +923,7 @@ impl<S: VaultStorage> VaultService<S> {
         .flatten()
         {
             let found = resolve_domain_records_for_seq_id_in_reader(
-                self.reader.as_ref(),
+                self.reader().as_ref(),
                 DomainRecordSource::PrimaryVault,
                 primary_mask,
                 sid,
@@ -934,7 +934,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
         for stem in candidate_stems {
             let found = resolve_domain_records_in_reader(
-                self.reader.as_ref(),
+                self.reader().as_ref(),
                 DomainRecordSource::PrimaryVault,
                 primary_mask,
                 stem,
@@ -943,7 +943,7 @@ impl<S: VaultStorage> VaultService<S> {
                 return done;
             }
         }
-        for (idx, dv) in self.domain_vaults.iter().enumerate() {
+        for (idx, dv) in self.domain_vaults().iter().enumerate() {
             for stem in candidate_stems {
                 let found = resolve_domain_records_in_reader(
                     dv.as_ref(),
@@ -960,7 +960,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn parent_matches_domain_records(
-        &self,
+        self,
         parent_seq: &[Residue],
         ordered: &[ResolvedDomainRecord],
     ) -> bool {
@@ -975,9 +975,9 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             let target_reader: &VaultReader<S> = match rec.source {
-                DomainRecordSource::PrimaryVault => self.reader.as_ref(),
+                DomainRecordSource::PrimaryVault => self.reader().as_ref(),
                 DomainRecordSource::DomainVault(idx) => {
-                    let Some(dv) = self.domain_vaults.get(idx) else {
+                    let Some(dv) = self.domain_vaults().get(idx) else {
                         continue;
                     };
                     dv.as_ref()
@@ -996,31 +996,31 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn decode_full_length_parent_in_primary_vault(
-        &self,
+        self,
         sid: SeqId,
         max_canon_end: usize,
     ) -> Option<Vec<Residue>> {
         if self
-            .reader
+            .reader()
             .domain_sidecar()
             .and_then(|d| d.domain_bounds_for_seq(sid))
             .is_some()
         {
             return None;
         }
-        if let Ok(acc) = self.reader.metadata().get_accession(sid)
+        if let Ok(acc) = self.reader().metadata().get_accession(sid)
             && pvault_storage::metadata::index::parse_accession_residue_span(&acc).is_some()
         {
             return None;
         }
-        self.reader
+        self.reader()
             .decode_sequence(sid)
             .ok()
             .filter(|seq| seq.len() >= max_canon_end)
     }
 
     fn resolve_canonical_parent_in_primary_vault(
-        &self,
+        self,
         active_stem: Option<&str>,
         candidate_stems: &[String],
         max_canon_end: usize,
@@ -1031,7 +1031,7 @@ impl<S: VaultStorage> VaultService<S> {
             .into_iter()
             .chain(candidate_stems.iter().map(String::as_str))
         {
-            let Some(sid) = resolve_unmasked_protein_seed_seq_id_fast(self.reader.as_ref(), stem)
+            let Some(sid) = resolve_unmasked_protein_seed_seq_id_fast(self.reader().as_ref(), stem)
             else {
                 continue;
             };
@@ -1048,7 +1048,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn project_domain_records_onto_construct(
-        &self,
+        self,
         records: &[ResolvedDomainRecord],
         spec: DomainProjectionSpec<'_>,
     ) -> Vec<LabeledDomainSpan> {
@@ -1081,7 +1081,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn try_project_parent_domain_tiers(
-        &self,
+        self,
         ordered: &[ResolvedDomainRecord],
         spec: DomainProjectionSpec<'_>,
         max_canon_end: usize,
@@ -1146,7 +1146,7 @@ impl<S: VaultStorage> VaultService<S> {
             return done;
         }
         // Tier 4: multi-tile <AC> + <AC>-F2..FN stitched reference from P3dPackedResidueTable
-        if let Some(ref p3d) = self.structure_vault {
+        if let Some(p3d) = self.structure_vault() {
             for stem in spec
                 .active_stem
                 .into_iter()
@@ -1169,7 +1169,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn project_member_bricks_onto_construct(
-        &self,
+        self,
         ordered: &[ResolvedDomainRecord],
         construct_residues: &[Residue],
     ) -> Vec<LabeledDomainSpan> {
@@ -1183,9 +1183,9 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             };
             let target_reader: &VaultReader<S> = match rec.source {
-                DomainRecordSource::PrimaryVault => self.reader.as_ref(),
+                DomainRecordSource::PrimaryVault => self.reader().as_ref(),
                 DomainRecordSource::DomainVault(idx) => {
-                    let Some(dv) = self.domain_vaults.get(idx) else {
+                    let Some(dv) = self.domain_vaults().get(idx) else {
                         continue;
                     };
                     dv.as_ref()
@@ -1210,14 +1210,14 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(super) fn resolve_chain_vault_annotations(
-        &self,
+        self,
         chain: &ParsedFastaChain,
         top_hit: Option<&TransitiveClusterHit>,
         forced_cid: Option<ClusterId>,
         seeded_unique_member_sid: Option<SeqId>,
         cofactor_hints: &mut Vec<String>,
     ) -> ChainVaultAnnotations {
-        let meta = self.reader.metadata();
+        let meta = self.reader().metadata();
         let mut matched_accession = None;
         let mut matched_seq_id = None;
         let mut cluster_id = None;
@@ -1226,7 +1226,7 @@ impl<S: VaultStorage> VaultService<S> {
         extract_chain_header_annotations(chain, &mut compartment_hints, cofactor_hints);
 
         if let Some(hit) = top_hit {
-            let index_view = self.reader.index_view();
+            let index_view = self.reader().index_view();
             let member_sid = seeded_unique_member_sid
                 .filter(|&sid| index_view.cluster_id_for_seq(sid) == Some(hit.cluster_id))
                 .or_else(|| {
@@ -1237,7 +1237,7 @@ impl<S: VaultStorage> VaultService<S> {
             matched_seq_id = Some(member_sid.get());
             cluster_id = Some(hit.cluster_id.get());
             family_name = self
-                .reader
+                .reader()
                 .family_for_cluster(hit.cluster_id)
                 .map(|(_, name)| name.into_owned());
             populate_member_vault_annotations(
@@ -1251,7 +1251,7 @@ impl<S: VaultStorage> VaultService<S> {
             if let Some(cid) = forced_cid {
                 cluster_id = Some(cid.get());
                 family_name = self
-                    .reader
+                    .reader()
                     .family_for_cluster(cid)
                     .map(|(_, name)| name.into_owned());
             }
@@ -1276,19 +1276,19 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(super) fn collect_cluster_backup_orthologs(
-        &self,
+        self,
         top_hit: &TransitiveClusterHit,
         query_slice: pvault_core::types::PolypeptideSlice<'_>,
     ) -> Vec<OrthologBackupDto> {
         let query_residues = query_slice.residues();
         if top_hit.cov_query < 80
             || query_residues.is_empty()
-            || self.reader.entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
+            || self.reader().entity_kind() != pvault_core::types::VaultEntityKind::FullLengthProtein
         {
             return Vec::new();
         }
-        let view = self.reader.index_view();
-        let meta = self.reader.metadata();
+        let view = self.reader().index_view();
+        let meta = self.reader().metadata();
         let range = view.cluster_seq_id_range(top_hit.cluster_id);
         if range.is_empty() {
             return Vec::new();
@@ -1307,7 +1307,7 @@ impl<S: VaultStorage> VaultService<S> {
             let Some(sid) = SeqId::new(raw_sid) else {
                 continue;
             };
-            let member_termini = self.reader.seq_termini_at(sid);
+            let member_termini = self.reader().seq_termini_at(sid);
             if !member_termini.is_both_intact() {
                 continue;
             }
@@ -1327,7 +1327,7 @@ impl<S: VaultStorage> VaultService<S> {
                 continue;
             }
             if self
-                .reader
+                .reader()
                 .decode_sequence_with_cluster_cache(sid, &mut cluster_cache, &mut seq_scratch)
                 .is_err()
             {
@@ -1369,7 +1369,7 @@ impl<S: VaultStorage> VaultService<S> {
         reason = "MSA cluster and row counts are bounded by 16_384, well within f32 exact mantissa"
     )]
     pub(super) fn compute_chain_homolog_count_and_neff(
-        &self,
+        self,
         cluster_hits: &[TransitiveClusterHit],
         bundle_opt: Option<&SynthesizedMsaBundle>,
         primary_cid: Option<ClusterId>,
@@ -1392,7 +1392,7 @@ impl<S: VaultStorage> VaultService<S> {
                 {
                     n
                 } else {
-                    self.reader
+                    self.reader()
                         .compute_filtered_column_profile(hit.cluster_id, candidate_seqs)
                         .map_or(1.0, |c| c.neff)
                 };
@@ -1404,12 +1404,12 @@ impl<S: VaultStorage> VaultService<S> {
         if cluster_hits.is_empty() {
             if let Some(cid) = primary_cid {
                 let count = self
-                    .reader
+                    .reader()
                     .cluster_meta(cid)
                     .map_or(1, |m| m.member_count as usize);
                 let neff = primary_clade_neff
                     .or_else(|| {
-                        self.reader
+                        self.reader()
                             .compute_filtered_column_profile(cid, candidate_seqs)
                             .ok()
                             .map(|c| c.neff)
@@ -1438,7 +1438,7 @@ impl<S: VaultStorage> VaultService<S> {
             {
                 n
             } else {
-                self.reader
+                self.reader()
                     .compute_filtered_column_profile(hit.cluster_id, candidate_seqs)
                     .map_or(1.0, |c| c.neff)
             };

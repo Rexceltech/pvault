@@ -1,11 +1,6 @@
 //! `ColabFold` Archive Synthesis (`pvault_query::service::colabfold`).
 
 use super::VaultService;
-use super::audit::AuditCoreInput;
-pub use super::audit::{
-    ChainViabilityDto, ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
-    ConstructDiagnosticItemDto, OrthologBackupDto, SharedPdbAssemblyDto,
-};
 use crate::colabfold::{
     ChainQuery, ColabFoldA3mWireFormat, ColabFoldEnvMode, ColabFoldSearchMode,
     ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
@@ -84,14 +79,15 @@ struct ChainTemplateArtifacts {
 }
 
 /// Flat 1D CSR slab storing per-chain [`P3dStructuralSearchHitDto`] slices without jagged `Vec<Vec<T>>` heap indirection.
-#[derive(Default)]
-pub(super) struct ChainStructuralHitCsr {
+#[derive(Clone, Debug, Default)]
+pub struct ChainStructuralHitCsr {
     offsets: Vec<u32>,
     entries: Vec<P3dStructuralSearchHitDto>,
 }
 
 impl ChainStructuralHitCsr {
-    pub(super) fn with_chain_capacity(num_chains: usize) -> Self {
+    #[must_use]
+    pub fn with_chain_capacity(num_chains: usize) -> Self {
         let mut offsets = Vec::with_capacity(num_chains + 1);
         offsets.push(0);
         Self {
@@ -100,22 +96,21 @@ impl ChainStructuralHitCsr {
         }
     }
 
-    pub(super) fn push_chain_hits(
-        &mut self,
-        hits: impl IntoIterator<Item = P3dStructuralSearchHitDto>,
-    ) {
+    pub fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = P3dStructuralSearchHitDto>) {
         self.entries.extend(hits);
         let end = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
         self.offsets.push(end);
     }
 
     #[inline]
-    pub(super) fn num_chains(&self) -> usize {
+    #[must_use]
+    pub fn num_chains(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 
     #[inline]
-    pub(super) fn hits_for_chain(&self, chain_idx: usize) -> &[P3dStructuralSearchHitDto] {
+    #[must_use]
+    pub fn hits_for_chain(&self, chain_idx: usize) -> &[P3dStructuralSearchHitDto] {
         let Some(&start) = self.offsets.get(chain_idx) else {
             return &[];
         };
@@ -128,10 +123,7 @@ impl ChainStructuralHitCsr {
     }
 
     #[inline]
-    pub(super) fn hits_for_chain_mut(
-        &mut self,
-        chain_idx: usize,
-    ) -> &mut [P3dStructuralSearchHitDto] {
+    pub fn hits_for_chain_mut(&mut self, chain_idx: usize) -> &mut [P3dStructuralSearchHitDto] {
         let Some(&start) = self.offsets.get(chain_idx) else {
             return &mut [];
         };
@@ -145,14 +137,15 @@ impl ChainStructuralHitCsr {
 }
 
 /// Flat 1D CSR slab storing per-chain [`TransitiveClusterHit`] slices without jagged `Vec<Vec<T>>` heap indirection.
-#[derive(Default)]
-pub(super) struct ChainClusterHitCsr {
+#[derive(Clone, Debug, Default)]
+pub struct ChainClusterHitCsr {
     offsets: Vec<u32>,
     entries: Vec<TransitiveClusterHit>,
 }
 
 impl ChainClusterHitCsr {
-    pub(super) fn with_chain_capacity(num_chains: usize) -> Self {
+    #[must_use]
+    pub fn with_chain_capacity(num_chains: usize) -> Self {
         let mut offsets = Vec::with_capacity(num_chains + 1);
         offsets.push(0);
         Self {
@@ -165,17 +158,19 @@ impl ChainClusterHitCsr {
         clippy::cast_possible_truncation,
         reason = "total cluster hits across <= 8 chains * 2048 clusters <= 16384 fits in u32"
     )]
-    pub(super) fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = TransitiveClusterHit>) {
+    pub fn push_chain_hits(&mut self, hits: impl IntoIterator<Item = TransitiveClusterHit>) {
         self.entries.extend(hits);
         self.offsets.push(self.entries.len() as u32);
     }
 
     #[inline]
-    pub(super) fn num_chains(&self) -> usize {
+    #[must_use]
+    pub fn num_chains(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
 
-    pub(super) fn hits_for_chain(&self, chain_idx: usize) -> &[TransitiveClusterHit] {
+    #[must_use]
+    pub fn hits_for_chain(&self, chain_idx: usize) -> &[TransitiveClusterHit] {
         let Some(&start) = self.offsets.get(chain_idx) else {
             return &[];
         };
@@ -410,7 +405,17 @@ pub struct ColabFoldArchiveBundle {
     pub pdb70_m8: Vec<u8>,
     pub template_cifs: Vec<(String, Vec<u8>)>,
     pub tarball_gz: Bytes,
-    pub viability: ComplexViabilityReportDto,
+}
+
+/// Intermediate multi-chain homology and template synthesis context emitted alongside
+/// [`ColabFoldArchiveBundle`] for downstream construct viability auditing (`pvault-audit`).
+#[derive(Clone, Debug)]
+pub struct ColabFoldAuditContext {
+    pub parsed_chains: Vec<ParsedFastaChain>,
+    pub primary_clusters: ChainClusterHitCsr,
+    pub primary_bundles: Vec<SynthesizedMsaBundle>,
+    pub per_chain_hits: ChainStructuralHitCsr,
+    pub paired_msa: Option<SynthesizedPairedMsa>,
 }
 
 /// Cohesive domain options for `VaultService::synthesize_colabfold_with_options`.
@@ -542,8 +547,19 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn synthesize_colabfold_with_options(
         &self,
         fasta_q: &str,
-        mut opts: ColabFoldSynthesisOptions,
+        opts: ColabFoldSynthesisOptions,
     ) -> anyhow::Result<ColabFoldArchiveBundle> {
+        self.synthesize_colabfold_with_audit_context(fasta_q, opts)
+            .map(|(bundle, _)| bundle)
+    }
+
+    /// Synthesizes a `ColabFold` archive bundle together with the intermediate
+    /// [`ColabFoldAuditContext`] required for downstream construct viability auditing.
+    pub fn synthesize_colabfold_with_audit_context(
+        &self,
+        fasta_q: &str,
+        mut opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<(ColabFoldArchiveBundle, ColabFoldAuditContext)> {
         let parsed_chains = parse_colabfold_fasta(fasta_q)?;
         let num_chains = parsed_chains.len();
         if opts.mode == ColabFoldSearchMode::PairedOnly {
@@ -595,14 +611,6 @@ impl<S: VaultStorage> VaultService<S> {
             capped_max_seqs,
         })?;
 
-        let viability = self.build_complex_viability_report(
-            &parsed_chains,
-            &primary_clusters,
-            &primary.primary_bundles,
-            &primary.per_chain_hits,
-            paired_artifacts.as_ref().map(|p| &p.paired_msa),
-        );
-
         let tarball_gz = Self::package_colabfold_tarball(
             opts.mode,
             &primary.tar_uniref_a3m,
@@ -614,17 +622,28 @@ impl<S: VaultStorage> VaultService<S> {
 
         self.demote_all_cold_payload_pages();
 
-        Ok(ColabFoldArchiveBundle {
+        let (pair_a3m, paired_msa) = match paired_artifacts {
+            Some(p) => (Some(p.standalone_pair_a3m), Some(p.paired_msa)),
+            None => (None, None),
+        };
+        let bundle = ColabFoldArchiveBundle {
             mode: opts.mode,
             num_chains,
             uniref_a3m: primary.standalone_uniref_a3m,
             env_a3m: env_artifacts.map(|e| e.standalone_env_a3m),
-            pair_a3m: paired_artifacts.map(|p| p.standalone_pair_a3m),
+            pair_a3m,
             pdb70_m8: primary.pdb70_m8,
             template_cifs: primary.template_cifs,
             tarball_gz,
-            viability,
-        })
+        };
+        let audit_ctx = ColabFoldAuditContext {
+            parsed_chains,
+            primary_clusters,
+            primary_bundles: primary.primary_bundles,
+            per_chain_hits: primary.per_chain_hits,
+            paired_msa,
+        };
+        Ok((bundle, audit_ctx))
     }
 
     fn synthesize_primary_and_env_artifacts(
@@ -1033,29 +1052,6 @@ impl<S: VaultStorage> VaultService<S> {
         }))
     }
 
-    fn build_complex_viability_report(
-        &self,
-        parsed_chains: &[ParsedFastaChain],
-        primary_clusters: &ChainClusterHitCsr,
-        primary_bundles: &[SynthesizedMsaBundle],
-        per_chain_hits: &ChainStructuralHitCsr,
-        paired_msa: Option<&SynthesizedPairedMsa>,
-    ) -> ComplexViabilityReportDto {
-        let default_q = ConstructAuditQuery::new("");
-        self.build_construct_audit_report_core(AuditCoreInput {
-            parsed_chains,
-            primary_clusters,
-            primary_bundles,
-            per_chain_hits,
-            paired_msa,
-            precomputed_paired_counts: None,
-            query: &default_q,
-            explicit_cid: None,
-            seeded_unique_member_sid: None,
-        })
-        .unwrap_or_default()
-    }
-
     fn package_colabfold_tarball(
         mode: ColabFoldSearchMode,
         uniref_a3m: &[u8],
@@ -1434,7 +1430,7 @@ impl<S: VaultStorage> VaultService<S> {
         Self::dedup_template_hits_by_sequence(view.chains(), ranked, max_templates)
     }
 
-    pub(super) fn resolve_audit_p3d_novelty_hits(
+    pub fn resolve_audit_p3d_novelty_hits(
         &self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
         q_id: &str,
@@ -1895,7 +1891,8 @@ struct PendingMmcifChainSlice {
     active_ranges: Vec<core::ops::Range<usize>>,
 }
 
-pub(super) fn extract_bracket_tag(text: &str, key_eq: &str) -> Option<String> {
+#[must_use]
+pub fn extract_bracket_tag(text: &str, key_eq: &str) -> Option<String> {
     let bracket_key = format!("[{key_eq}");
     let start = text.find(&bracket_key)? + bracket_key.len();
     let rest = &text[start..];
@@ -1904,7 +1901,8 @@ pub(super) fn extract_bracket_tag(text: &str, key_eq: &str) -> Option<String> {
     (!val.is_empty()).then(|| val.to_owned())
 }
 
-pub(super) fn hit_raw_accession_source(hit: &P3dStructuralSearchHitDto) -> &str {
+#[must_use]
+pub fn hit_raw_accession_source(hit: &P3dStructuralSearchHitDto) -> &str {
     if hit.accession.is_empty() {
         hit.secondary_accession.as_deref().unwrap_or("")
     } else {
@@ -1932,7 +1930,7 @@ fn template_hit_composite_score(h: &P3dStructuralSearchHitDto) -> f32 {
 /// Identifies 4-character experimental PDB stems (`template_id.len() == 4`) that appear across `>= 2` query chains
 /// in a multimer request and boosts their composite ranking score (`1.35x`) so shared quaternary complexes float
 /// to the top of each participating chain's template list (`INV-CF-QUATERNARY-EXP-5`).
-pub(super) fn boost_shared_quaternary_template_hits(per_chain_hits: &mut ChainStructuralHitCsr) {
+pub fn boost_shared_quaternary_template_hits(per_chain_hits: &mut ChainStructuralHitCsr) {
     let num_chains = per_chain_hits.num_chains();
     let mut stem_chain_mask: std::collections::HashMap<String, (u64, HashSet<String>)> =
         std::collections::HashMap::new();

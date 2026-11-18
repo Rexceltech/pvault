@@ -40,15 +40,16 @@ use pvault_storage::p3d::{AccessionDomainQuery, CrossTableJoinKey};
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
 
-pub(crate) struct PrecomputedCluster3d {
-    pub(crate) rep_residues: Vec<Residue>,
-    pub(crate) resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D,
-    pub(crate) atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+pub struct PrecomputedCluster3d {
+    pub rep_residues: Vec<Residue>,
+    pub resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D,
+    pub atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
 }
 
 impl PrecomputedCluster3d {
     #[inline]
-    pub(crate) fn active_3d_residues(&self) -> &[Residue] {
+    #[must_use]
+    pub fn active_3d_residues(&self) -> &[Residue] {
         if self.resolved_3d.chain_residues.len() == self.resolved_3d.ensemble.state0.len() {
             &self.resolved_3d.chain_residues
         } else {
@@ -58,7 +59,7 @@ impl PrecomputedCluster3d {
 
     #[inline]
     #[must_use]
-    pub(crate) fn quality_track(&self) -> pvault_3d::PerResidue3dQuality<'_> {
+    pub fn quality_track(&self) -> pvault_3d::PerResidue3dQuality<'_> {
         let is_exp = self
             .resolved_3d
             .structure_source
@@ -70,7 +71,7 @@ impl PrecomputedCluster3d {
     }
 
     #[must_use]
-    pub(crate) fn pdb_entry_and_chain_id(&self) -> Option<(String, String)> {
+    pub fn pdb_entry_and_chain_id(&self) -> Option<(String, String)> {
         self.resolved_3d
             .primary_accession
             .as_deref()
@@ -652,7 +653,7 @@ impl<S: VaultStorage> VaultService<S> {
         Ok((clade, hoisted, precomputed_3d))
     }
 
-    pub(crate) fn build_hoisted_epistasis_table_with_clade_and_given_3d(
+    pub fn build_hoisted_epistasis_table_with_clade_and_given_3d(
         &self,
         cluster_id: ClusterId,
         filtered_seqs: Option<&RoaringBitmap>,
@@ -689,7 +690,7 @@ impl<S: VaultStorage> VaultService<S> {
         Ok((clade, hoisted))
     }
 
-    pub(crate) fn apply_3d_contact_gating_or_fallback(
+    pub fn apply_3d_contact_gating_or_fallback(
         hoisted: &mut crate::reader::HoistedClusterEpistasisTable,
         ca_coords: &[Option<[f32; 3]>],
     ) {
@@ -748,7 +749,8 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
-    pub(crate) fn load_p3d_chain_as_precomputed(
+    #[must_use]
+    pub fn load_p3d_chain_as_precomputed(
         &self,
         p3d_cid: pvault_core::types::P3dChainId,
     ) -> Option<PrecomputedCluster3d> {
@@ -778,7 +780,8 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
-    pub(crate) fn resolve_chain_precomputed_3d(
+    #[must_use]
+    pub fn resolve_chain_precomputed_3d(
         &self,
         header: &str,
         residues: &[Residue],
@@ -813,7 +816,8 @@ impl<S: VaultStorage> VaultService<S> {
         target_cid.and_then(|cid| self.resolve_precomputed_cluster_3d(cid))
     }
 
-    pub(crate) fn resolve_precomputed_cluster_3d(
+    #[must_use]
+    pub fn resolve_precomputed_cluster_3d(
         &self,
         cluster_id: ClusterId,
     ) -> Option<PrecomputedCluster3d> {

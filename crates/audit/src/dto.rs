@@ -1,12 +1,6 @@
 //! Canonical Construct Audit DTOs, Closed String-Backed Enums, and Query Specification
 //! (`pvault_query::service::audit::dto`).
 
-use super::super::ConstructRescueReportDto;
-use crate::colabfold::ParalogPairingStrategy;
-use crate::reader::{
-    ClusterSelector, ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary,
-    EpistasisGatingMode, ViolationSeverityTier, WindowedDmsReport,
-};
 use pvault_core::biophysics::{
     ChemicalDegradationSiteDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
     ConstructDiagnosticCategory, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
@@ -15,6 +9,12 @@ use pvault_core::biophysics::{
 };
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{CentroidCol0, CentroidCol1, ConstructPos1, ConstructSpan1};
+use pvault_query::colabfold::ParalogPairingStrategy;
+use pvault_query::reader::{
+    ClusterSelector, ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary,
+    EpistasisGatingMode, ViolationSeverityTier, WindowedDmsReport,
+};
+use pvault_query::service::ConstructRescueReportDto;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
@@ -601,10 +601,10 @@ pub struct ConstructAuditReportDto {
     pub dms_window: Option<WindowedDmsReport>,
 }
 
-/// Alias preserving type-name ergonomics inside [`super::super::ColabFoldArchiveBundle`].
+/// Alias preserving type-name ergonomics inside [`pvault_query::service::ColabFoldArchiveBundle`].
 pub type ComplexViabilityReportDto = ConstructAuditReportDto;
 
-/// Cohesive domain query specification for [`super::super::VaultService::audit_construct`].
+/// Cohesive domain query specification for [`pvault_query::service::VaultService::audit_construct`].
 #[derive(Clone, Debug)]
 pub struct ConstructAuditQuery<'a> {
     pub fasta_or_seq: &'a str,

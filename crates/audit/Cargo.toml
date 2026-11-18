@@ -1,0 +1,37 @@
+[package]
+name = "pvault-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "audit_bench"
+harness = false
+
+[dependencies]
+pvault-core.workspace = true
+pvault-3d.workspace = true
+pvault-storage.workspace = true
+pvault-query.workspace = true
+anyhow.workspace = true
+rayon.workspace = true
+roaring.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+pvault-codec = { workspace = true, features = ["test-helpers"] }
+pvault-ingest.workspace = true
+pvault-storage = { workspace = true, features = ["test-helpers"] }
+pvault-test-utils.workspace = true
+tempfile.workspace = true

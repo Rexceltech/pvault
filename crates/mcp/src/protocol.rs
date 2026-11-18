@@ -745,7 +745,7 @@ impl EvaluateConstructParams {
             (None, Some(b)) => b,
             (None, None) => return Ok(""),
         };
-        let parsed = pvault_query::service::parse_audit_chains_tolerant(raw);
+        let parsed = pvault_audit::parse_audit_chains_tolerant(raw);
         if parsed.chains.is_empty() {
             anyhow::bail!(
                 "construct_seq / fasta_query must contain at least one canonical amino acid"
@@ -764,7 +764,7 @@ impl EvaluateConstructParams {
                 );
                 Ok(cols)
             }
-            None => Ok(pvault_query::service::DEFAULT_MAX_ACTIVE_COLS),
+            None => Ok(pvault_audit::DEFAULT_MAX_ACTIVE_COLS),
         }
     }
 

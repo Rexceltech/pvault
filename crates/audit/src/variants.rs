@@ -1,13 +1,13 @@
 //! `RM-116` Synthesized Construct Variant Panel Compiler
 //! (`pvault_query::service::audit::variants`).
 
-use super::super::ConstructRescueReportDto;
 #[cfg(test)]
 use super::dto::ChainViabilityDto;
 use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto};
-use crate::reader::CladeConservationProfile;
 use pvault_core::biophysics::{BiophysicsSummaryDto, SolubleCoreCropDto};
 use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue};
+use pvault_query::reader::CladeConservationProfile;
+use pvault_query::service::ConstructRescueReportDto;
 
 #[cfg(test)]
 pub(super) fn synthesize_chain_variant_panel(

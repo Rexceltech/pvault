@@ -1,12 +1,13 @@
 //! Wave 5 Public Model-Organism Construct Audit Golden Corpus (`E. coli OtsA` Homodimer &
 //! `Neorhizobium galegae` `nifABDENQ` Nitrogenase Metalloenzyme Operon).
 
-use pvault_core::biophysics::ConstructCompartmentIntent;
+use pvault_audit::{ConstructAuditQuery, VaultAuditExt};
+use pvault_core::biophysics::{
+    ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
+};
 use pvault_core::types::TopologyMode;
 use pvault_query::reader::VaultReader;
-use pvault_query::service::{
-    ConstructAuditQuery, ConstructDiagnosticSeverity, ConstructPreFlightStatus, VaultService,
-};
+use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use pvault_storage::writer::VaultWriter;

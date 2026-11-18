@@ -456,6 +456,20 @@ impl<S: VaultStorage> ResolvedVaultTargets<S> {
         svc.synthesize_colabfold_with_options(fasta_q, opts)
     }
 
+    /// Synthesizes a `ColabFold` archive bundle together with the intermediate
+    /// [`super::colabfold::ColabFoldAuditContext`] across this group.
+    pub fn synthesize_colabfold_with_audit_context(
+        &self,
+        fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<(
+        ColabFoldArchiveBundle,
+        super::colabfold::ColabFoldAuditContext,
+    )> {
+        let (_, svc) = self.primary_service_with_env()?;
+        svc.synthesize_colabfold_with_audit_context(fasta_q, opts)
+    }
+
     /// Resolves a single concrete `(vault_name, VaultService<S>, ClusterId)` for `evaluate_construct`
     /// (`INV-GROUP-CLUSTER-DISAMBIGUATE-1`).
     ///

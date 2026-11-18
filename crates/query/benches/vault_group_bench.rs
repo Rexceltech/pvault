@@ -851,40 +851,6 @@ fn bench_vault_group_search_and_colabfold(c: &mut Criterion) {
         });
     });
     cf_grp.finish();
-
-    let mut audit_grp = c.benchmark_group("vg_construct_audit");
-    MeasurementTier::LargeCorpus.configure_group(&mut audit_grp, None);
-    audit_grp.bench_function("u30_with_3d", |b| {
-        let svc = if common::swissprot_p3d_path().exists() {
-            common::uniref30_service_with_3d()
-        } else {
-            common::uniref30_service_plain()
-        };
-        let mut mutated_bytes = fx.query_seq_ascii.clone().into_bytes();
-        if mutated_bytes.len() > 25 {
-            mutated_bytes[12] = if mutated_bytes[12] == b'W' {
-                b'A'
-            } else {
-                b'W'
-            };
-            mutated_bytes[24] = if mutated_bytes[24] == b'C' {
-                b'S'
-            } else {
-                b'C'
-            };
-        }
-        let mutated_seq = String::from_utf8(mutated_bytes).expect("utf8");
-        let mutated_fasta = format!(">audit_u30_construct\n{mutated_seq}\n");
-        let q = pvault_query::service::ConstructAuditQuery::new(&mutated_fasta);
-        let _ = svc.audit_construct(&q).expect("warm u30 audit_construct");
-        b.iter(|| {
-            let rep = svc
-                .audit_construct(black_box(&q))
-                .expect("u30 audit_construct");
-            black_box((rep.chains.len(), rep.diagnostics.len()))
-        });
-    });
-    audit_grp.finish();
 }
 
 /// Lazily-initialized benchmark vault group accessor (`u30_only`, `envdb_only`, or the combined group).

@@ -22,6 +22,7 @@ bench = false
 pvault-core.workspace = true
 pvault-storage.workspace = true
 pvault-query.workspace = true
+pvault-audit.workspace = true
 roaring.workspace = true
 anyhow.workspace = true
 serde.workspace = true

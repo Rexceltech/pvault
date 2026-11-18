@@ -1,5 +1,5 @@
 //! Unified Pre-Flight Construct Audit & Wet-Lab Developability Engine
-//! (`pvault_query::service::audit`).
+//! (`pvault_audit`).
 //!
 //! Consolidates 1D biophysical profiling, pre-/post-cleavage mature tag stripping, N-degron
 //! half-life stability, pH 7.4 isoelectric buffer crash detection, coil/3D-gated chemical
@@ -44,17 +44,6 @@ pub use variants::{
     synthesize_variant_panel_with_context,
 };
 
-use super::VaultService;
-use super::colabfold::{ChainClusterHitCsr, boost_shared_quaternary_template_hits};
-use crate::colabfold::{
-    MultimerChainTaxInput, MultimerPairingSummary, ParsedFastaChain, SynthesizedMsaBundle,
-    SynthesizedPairedMsa, count_paired_species_and_operons_from_hits,
-    lookup_header_accession_seq_id,
-};
-use crate::reader::{
-    HoistedClusterEpistasisTable, MAX_CONSTRUCT_BATCH_SIZE, MAX_DMS_WINDOW_COLS, VaultSearchExt,
-    parse_labeled_construct_sequence,
-};
 use chain_eval::SingleChainAuditInput;
 use diagnostics::append_novelty_diagnostics;
 use fasta_input::{finalize_empty_audit_report, recompute_report_counts_and_sort};
@@ -62,20 +51,269 @@ use multimer_novelty::MultimerPairingContext;
 use pvault_core::biophysics::ConstructPreFlightStatus;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ClusterId, Residue, SeqId};
+use pvault_query::colabfold::{
+    ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, MultimerChainTaxInput,
+    MultimerPairingSummary, ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle,
+    SynthesizedPairedMsa, count_paired_species_and_operons_from_hits,
+    lookup_header_accession_seq_id,
+};
+use pvault_query::reader::{
+    CladeConservationProfile, HoistedClusterEpistasisTable, MAX_CONSTRUCT_BATCH_SIZE,
+    MAX_DMS_WINDOW_COLS, MsaSubsamplingMode, VaultSearchExt, parse_labeled_construct_sequence,
+};
+use pvault_query::service::colabfold::{
+    ChainClusterHitCsr, ChainStructuralHitCsr, ColabFoldArchiveBundle, ColabFoldAuditContext,
+    ColabFoldSynthesisOptions, boost_shared_quaternary_template_hits,
+};
+use pvault_query::service::{ConstructRescueReportDto, VaultGroup, VaultService};
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 
+/// Combined `ColabFold` MSA/template archive bundle and pre-flight complex viability audit.
+#[derive(Clone, Debug)]
+pub struct AuditedColabFoldBundle {
+    pub bundle: ColabFoldArchiveBundle,
+    pub viability: ComplexViabilityReportDto,
+}
+
+/// Extension trait exposing `audit_construct`, 3D surface/rescue evaluation, and viability-audited
+/// `ColabFold` synthesis on [`VaultService`].
+pub trait VaultAuditExt<S: VaultStorage> {
+    /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
+    /// synthesizing `.a3m` member strings, environmental MSA expansions, `.cif` coordinates, or `.tar.gz` archives.
+    fn audit_construct(
+        &self,
+        query: &ConstructAuditQuery<'_>,
+    ) -> anyhow::Result<ConstructAuditReportDto>;
+
+    /// Evaluates the unified wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN
+    /// surface solubilization, `E18` `SERp` crystallization patch advisor, and `E19` multi-branch
+    /// N-Degron & `MAP` half-life audit).
+    fn evaluate_construct_rescue_report(
+        &self,
+        cluster_id: ClusterId,
+        construct_residues: &[Residue],
+        clade_profile: &CladeConservationProfile,
+        hoisted: &HoistedClusterEpistasisTable,
+        max_mutations: usize,
+        max_patches: usize,
+    ) -> ConstructRescueReportDto;
+
+    /// Evaluates 3D PROSS/SERp rescue for `spec` with explicit compartment isolation.
+    fn evaluate_construct_rescue_report_for_intent(
+        &self,
+        spec: &ClusterRescueEvalSpec<'_>,
+    ) -> ConstructRescueReportDto;
+
+    /// Executes a unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue evaluation
+    /// for a cluster-scoped construct (`INV-AUDIT-PARITY-3`).
+    fn evaluate_cluster_3d_surface_and_rescue(
+        &self,
+        req: &Cluster3dConstructEvalRequest<'_>,
+    ) -> PreparedCluster3dConstructAudit;
+
+    /// Computes a [`ComplexViabilityReportDto`] from a [`ColabFoldAuditContext`].
+    fn build_complex_viability_report(
+        &self,
+        audit_ctx: &ColabFoldAuditContext,
+    ) -> ComplexViabilityReportDto;
+
+    /// Synthesizes a `ColabFold` archive bundle alongside its [`ComplexViabilityReportDto`].
+    fn synthesize_colabfold_with_viability(
+        &self,
+        fasta_q: &str,
+        mode: ColabFoldSearchMode,
+        max_seqs: core::num::NonZeroU32,
+        pairing_strategy: ParalogPairingStrategy,
+    ) -> anyhow::Result<AuditedColabFoldBundle>;
+
+    /// Synthesizes a `ColabFold` archive bundle with explicit [`MsaSubsamplingMode`] alongside
+    /// its [`ComplexViabilityReportDto`].
+    fn synthesize_colabfold_with_viability_subsampling(
+        &self,
+        fasta_q: &str,
+        mode: ColabFoldSearchMode,
+        max_seqs: core::num::NonZeroU32,
+        pairing_strategy: ParalogPairingStrategy,
+        subsampling: MsaSubsamplingMode,
+    ) -> anyhow::Result<AuditedColabFoldBundle>;
+
+    /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldSynthesisOptions`]
+    /// alongside its [`ComplexViabilityReportDto`].
+    fn synthesize_colabfold_with_viability_options(
+        &self,
+        fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<AuditedColabFoldBundle>;
+}
+
+/// Extension trait exposing viability-audited `ColabFold` synthesis on [`VaultGroup`].
+pub trait VaultGroupAuditExt<S: VaultStorage> {
+    /// Synthesizes a `ColabFold` archive bundle with explicit [`ColabFoldSynthesisOptions`] across
+    /// this vault group alongside its [`ComplexViabilityReportDto`].
+    fn synthesize_colabfold_with_viability_options(
+        &self,
+        fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<AuditedColabFoldBundle>;
+}
+
+impl<S: VaultStorage> VaultAuditExt<S> for VaultService<S> {
+    fn audit_construct(
+        &self,
+        query: &ConstructAuditQuery<'_>,
+    ) -> anyhow::Result<ConstructAuditReportDto> {
+        AuditSvc(self).audit_construct(query)
+    }
+
+    fn evaluate_construct_rescue_report(
+        &self,
+        cluster_id: ClusterId,
+        construct_residues: &[Residue],
+        clade_profile: &CladeConservationProfile,
+        hoisted: &HoistedClusterEpistasisTable,
+        max_mutations: usize,
+        max_patches: usize,
+    ) -> ConstructRescueReportDto {
+        AuditSvc(self).evaluate_construct_rescue_report(
+            cluster_id,
+            construct_residues,
+            clade_profile,
+            hoisted,
+            max_mutations,
+            max_patches,
+        )
+    }
+
+    fn evaluate_construct_rescue_report_for_intent(
+        &self,
+        spec: &ClusterRescueEvalSpec<'_>,
+    ) -> ConstructRescueReportDto {
+        AuditSvc(self).evaluate_construct_rescue_report_for_intent(spec)
+    }
+
+    fn evaluate_cluster_3d_surface_and_rescue(
+        &self,
+        req: &Cluster3dConstructEvalRequest<'_>,
+    ) -> PreparedCluster3dConstructAudit {
+        AuditSvc(self).evaluate_cluster_3d_surface_and_rescue(req)
+    }
+
+    fn build_complex_viability_report(
+        &self,
+        audit_ctx: &ColabFoldAuditContext,
+    ) -> ComplexViabilityReportDto {
+        let default_q = ConstructAuditQuery::new("");
+        AuditSvc(self)
+            .build_construct_audit_report_core(AuditCoreInput {
+                parsed_chains: &audit_ctx.parsed_chains,
+                primary_clusters: &audit_ctx.primary_clusters,
+                primary_bundles: &audit_ctx.primary_bundles,
+                per_chain_hits: &audit_ctx.per_chain_hits,
+                paired_msa: audit_ctx.paired_msa.as_ref(),
+                precomputed_paired_counts: None,
+                query: &default_q,
+                explicit_cid: None,
+                seeded_unique_member_sid: None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn synthesize_colabfold_with_viability(
+        &self,
+        fasta_q: &str,
+        mode: ColabFoldSearchMode,
+        max_seqs: core::num::NonZeroU32,
+        pairing_strategy: ParalogPairingStrategy,
+    ) -> anyhow::Result<AuditedColabFoldBundle> {
+        self.synthesize_colabfold_with_viability_subsampling(
+            fasta_q,
+            mode,
+            max_seqs,
+            pairing_strategy,
+            MsaSubsamplingMode::default(),
+        )
+    }
+
+    fn synthesize_colabfold_with_viability_subsampling(
+        &self,
+        fasta_q: &str,
+        mode: ColabFoldSearchMode,
+        max_seqs: core::num::NonZeroU32,
+        pairing_strategy: ParalogPairingStrategy,
+        subsampling: MsaSubsamplingMode,
+    ) -> anyhow::Result<AuditedColabFoldBundle> {
+        let env_mode = if self.env_vaults().is_empty() || mode == ColabFoldSearchMode::PairedOnly {
+            ColabFoldEnvMode::PrimaryOnly
+        } else {
+            ColabFoldEnvMode::IncludeEnvDb
+        };
+        self.synthesize_colabfold_with_viability_options(
+            fasta_q,
+            ColabFoldSynthesisOptions {
+                mode,
+                env_mode,
+                template_mode: ColabFoldTemplateMode::M8AndCif,
+                max_seqs,
+                pairing_strategy,
+                subsampling,
+                pass_mode: HomologSearchPassMode::TwoPassForced,
+            },
+        )
+    }
+
+    fn synthesize_colabfold_with_viability_options(
+        &self,
+        fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<AuditedColabFoldBundle> {
+        let (bundle, audit_ctx) = self.synthesize_colabfold_with_audit_context(fasta_q, opts)?;
+        let viability = self.build_complex_viability_report(&audit_ctx);
+        Ok(AuditedColabFoldBundle { bundle, viability })
+    }
+}
+
+impl<S: VaultStorage> VaultGroupAuditExt<S> for VaultGroup<S> {
+    fn synthesize_colabfold_with_viability_options(
+        &self,
+        fasta_q: &str,
+        opts: ColabFoldSynthesisOptions,
+    ) -> anyhow::Result<AuditedColabFoldBundle> {
+        let (_, svc) = self.primary_service_with_env()?;
+        svc.synthesize_colabfold_with_viability_options(fasta_q, opts)
+    }
+}
+
+pub(crate) struct AuditSvc<'a, S: VaultStorage>(pub(crate) &'a VaultService<S>);
+
+impl<S: VaultStorage> Copy for AuditSvc<'_, S> {}
+impl<S: VaultStorage> Clone for AuditSvc<'_, S> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<S: VaultStorage> core::ops::Deref for AuditSvc<'_, S> {
+    type Target = VaultService<S>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
 #[derive(Copy, Clone)]
-pub(super) struct AuditCoreInput<'a> {
-    pub(super) parsed_chains: &'a [ParsedFastaChain],
-    pub(super) primary_clusters: &'a ChainClusterHitCsr,
-    pub(super) primary_bundles: &'a [SynthesizedMsaBundle],
-    pub(super) per_chain_hits: &'a super::colabfold::ChainStructuralHitCsr,
-    pub(super) paired_msa: Option<&'a SynthesizedPairedMsa>,
-    pub(super) precomputed_paired_counts: Option<MultimerPairingSummary>,
-    pub(super) query: &'a ConstructAuditQuery<'a>,
-    pub(super) explicit_cid: Option<ClusterId>,
-    pub(super) seeded_unique_member_sid: Option<SeqId>,
+pub(crate) struct AuditCoreInput<'a> {
+    pub(crate) parsed_chains: &'a [ParsedFastaChain],
+    pub(crate) primary_clusters: &'a ChainClusterHitCsr,
+    pub(crate) primary_bundles: &'a [SynthesizedMsaBundle],
+    pub(crate) per_chain_hits: &'a ChainStructuralHitCsr,
+    pub(crate) paired_msa: Option<&'a SynthesizedPairedMsa>,
+    pub(crate) precomputed_paired_counts: Option<MultimerPairingSummary>,
+    pub(crate) query: &'a ConstructAuditQuery<'a>,
+    pub(crate) explicit_cid: Option<ClusterId>,
+    pub(crate) seeded_unique_member_sid: Option<SeqId>,
 }
 
 #[derive(Copy, Clone)]
@@ -117,18 +355,18 @@ fn validate_batch_and_dms_request(
     Ok(first_batch_seed)
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Executes the unified fast pre-flight Construct Audit (`INV-AUDIT-NO-A3M-1`) without
     /// synthesizing `.a3m` member strings, environmental MSA expansions, `.cif` coordinates, or `.tar.gz` archives.
-    pub fn audit_construct(
-        &self,
+    pub(crate) fn audit_construct(
+        self,
         query: &ConstructAuditQuery<'_>,
     ) -> anyhow::Result<ConstructAuditReportDto> {
         let first_batch_seed = validate_batch_and_dms_request(query)?;
         let raw_is_empty = query.fasta_or_seq.trim().is_empty();
         let mut parsed = parse_audit_chains_tolerant(query.fasta_or_seq);
         let mut explicit_cid = match query.cluster_selector {
-            Some(sel) => Some(self.reader.resolve_cluster(sel)?),
+            Some(sel) => Some(self.reader().resolve_cluster(sel)?),
             None => None,
         };
         let mut seeded_unique_member_sid: Option<SeqId> = None;
@@ -193,7 +431,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn seed_or_bail_on_empty_chains(
-        &self,
+        self,
         spec: EmptyChainSeedSpec<'_>,
         explicit_cid: &mut Option<ClusterId>,
         seeded_unique_member_sid: &mut Option<SeqId>,
@@ -219,7 +457,7 @@ impl<S: VaultStorage> VaultService<S> {
         if explicit_cid.is_none()
             && let Some(seed_res) = spec.first_batch_seed
         {
-            let hits = self.reader.search_audit_homologous_clusters(
+            let hits = self.reader().search_audit_homologous_clusters(
                 seed_res,
                 None,
                 query.pass_mode,
@@ -247,11 +485,11 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         if let Some(cid) = *explicit_cid {
-            let profile = self.reader.unpack_centroid_profile(cid)?;
+            let profile = self.reader().unpack_centroid_profile(cid)?;
             if !profile.residues.is_empty() {
                 parsed.diagnostics.clear();
                 let centroid_hdr = format!("cluster_{}_centroid", cid.get());
-                let termini = self.reader.cluster_centroid_termini(cid);
+                let termini = self.reader().cluster_centroid_termini(cid);
                 parsed.chains.push(ParsedFastaChain {
                     chain_id: 0,
                     header: centroid_hdr.clone(),
@@ -275,7 +513,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn try_seed_from_candidate_bitmap(
-        &self,
+        self,
         cand_bm: &RoaringBitmap,
         explicit_cid: &mut Option<ClusterId>,
         seeded_unique_member_sid: &mut Option<SeqId>,
@@ -290,12 +528,12 @@ impl<S: VaultStorage> VaultService<S> {
                 .ok_or_else(|| anyhow::anyhow!("Empty singleton candidate bitmap"))?;
             let sid =
                 SeqId::new(raw_sid).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_sid}"))?;
-            if self.reader.seq_entry(sid).is_none()
+            if self.reader().seq_entry(sid).is_none()
                 || self.universe_mask().is_some_and(|u| !u.contains(raw_sid))
             {
                 anyhow::bail!("Unique candidate sequence (seq_id={raw_sid}) is out of bounds");
             }
-            let member_cid = self.reader.index_view().cluster_id_for_seq(sid);
+            let member_cid = self.reader().index_view().cluster_id_for_seq(sid);
             if let Some(exp_cid) = *explicit_cid
                 && member_cid != Some(exp_cid)
             {
@@ -305,12 +543,12 @@ impl<S: VaultStorage> VaultService<S> {
                     exp_cid.get()
                 );
             }
-            let residues = self.reader.decode_sequence(sid)?;
+            let residues = self.reader().decode_sequence(sid)?;
             if residues.is_empty() {
                 anyhow::bail!("Unique candidate sequence (seq_id={raw_sid}) has empty sequence");
             }
             let (acc, desc) = self
-                .reader
+                .reader()
                 .metadata()
                 .get_header(sid)
                 .unwrap_or_else(|_| (format!("seq_{raw_sid}"), String::new()));
@@ -319,7 +557,7 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 format!("{acc} {desc}")
             };
-            let termini = self.reader.seq_termini_at(sid);
+            let termini = self.reader().seq_termini_at(sid);
             parsed.diagnostics.clear();
             parsed.chains.push(ParsedFastaChain {
                 chain_id: 0,
@@ -334,7 +572,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         if let Some(exp_cid) = *explicit_cid {
             let meta = self
-                .reader
+                .reader()
                 .cluster_meta(exp_cid)
                 .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", exp_cid.get()))?;
             if cand_bm.range_cardinality(meta.seq_id_range()) == 0 {
@@ -347,7 +585,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         let mut inferred_cid: Option<ClusterId> = None;
-        let view = self.reader.index_view();
+        let view = self.reader().index_view();
         for raw_sid in cand_bm {
             let sid =
                 SeqId::new(raw_sid).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_sid}"))?;
@@ -371,16 +609,15 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn collect_audit_p3d_novelty_hits(
-        &self,
+        self,
         chains: &[ParsedFastaChain],
         primary_clusters: &ChainClusterHitCsr,
-    ) -> super::colabfold::ChainStructuralHitCsr {
-        let Some(ref p3d) = self.structure_vault else {
-            return super::colabfold::ChainStructuralHitCsr::default();
+    ) -> ChainStructuralHitCsr {
+        let Some(p3d) = self.structure_vault() else {
+            return ChainStructuralHitCsr::default();
         };
         let is_multimer = chains.len() >= 2;
-        let mut per_chain_hits =
-            super::colabfold::ChainStructuralHitCsr::with_chain_capacity(chains.len());
+        let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(chains.len());
         for (idx, chain) in chains.iter().enumerate() {
             let q_id = chain
                 .header
@@ -402,10 +639,10 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn compute_audit_multimer_paired_counts(
-        &self,
+        self,
         chains: &[ParsedFastaChain],
         primary_clusters: &ChainClusterHitCsr,
-        pairing_strategy: crate::colabfold::ParalogPairingStrategy,
+        pairing_strategy: pvault_query::colabfold::ParalogPairingStrategy,
     ) -> Option<MultimerPairingSummary> {
         if chains.len() < 2 {
             return None;
@@ -424,14 +661,14 @@ impl<S: VaultStorage> VaultService<S> {
             })
             .collect();
         Some(count_paired_species_and_operons_from_hits(
-            &self.reader,
+            self.reader(),
             &tax_inputs,
             pairing_strategy,
         ))
     }
 
     fn search_audit_chain_clusters(
-        &self,
+        self,
         parsed_chains: &[ParsedFastaChain],
         explicit_cid: Option<ClusterId>,
         seeded_unique_member_sid: Option<SeqId>,
@@ -458,13 +695,13 @@ impl<S: VaultStorage> VaultService<S> {
             if header_cid.is_none()
                 && !is_unanchored_unique_seed
                 && let Some(sid) =
-                    lookup_header_accession_seq_id(self.reader.metadata(), &chain.header)
+                    lookup_header_accession_seq_id(self.reader().metadata(), &chain.header)
                 && self.is_header_sid_homologous_to_construct(sid, &chain.residues, None)
             {
-                header_cid = self.reader.index_view().cluster_id_for_seq(sid);
+                header_cid = self.reader().index_view().cluster_id_for_seq(sid);
             }
             let search_forced_cid = if is_monomer { header_cid } else { None };
-            let mut matched = self.reader.search_audit_homologous_clusters(
+            let mut matched = self.reader().search_audit_homologous_clusters(
                 &chain.residues,
                 search_forced_cid,
                 pass_mode,
@@ -472,7 +709,7 @@ impl<S: VaultStorage> VaultService<S> {
             );
             let promote_primary_cid = if is_unanchored_unique_seed {
                 seeded_unique_member_sid
-                    .and_then(|sid| self.reader.index_view().cluster_id_for_seq(sid))
+                    .and_then(|sid| self.reader().index_view().cluster_id_for_seq(sid))
             } else if !is_monomer {
                 header_cid
             } else {
@@ -485,7 +722,7 @@ impl<S: VaultStorage> VaultService<S> {
                         matched.insert(0, exact_hit);
                     }
                 } else if let Some(exact_hit) = self
-                    .reader
+                    .reader()
                     .search_audit_homologous_clusters(
                         &chain.residues,
                         Some(p_cid),
@@ -504,8 +741,8 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(clusters)
     }
 
-    pub(super) fn build_construct_audit_report_core(
-        &self,
+    pub(crate) fn build_construct_audit_report_core(
+        self,
         input: AuditCoreInput<'_>,
     ) -> anyhow::Result<ConstructAuditReportDto> {
         let mut diagnostics = Vec::new();
@@ -534,7 +771,7 @@ impl<S: VaultStorage> VaultService<S> {
         let novelty_eval = Self::evaluate_stage5_pdb_novelty(
             input.parsed_chains,
             input.per_chain_hits,
-            self.structure_vault.as_deref(),
+            self.structure_vault().map(std::sync::Arc::as_ref),
         );
         let has_paralog_competition = !novelty_eval.paralog_competition_diagnostics.is_empty();
         let pairing_ctx = MultimerPairingContext {
@@ -596,7 +833,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn evaluate_all_audit_chains(
-        &self,
+        self,
         input: &AuditCoreInput<'_>,
         chain_spines: &[chain_eval::PrecomputedChainSpine],
         chains: &mut Vec<ChainViabilityDto>,

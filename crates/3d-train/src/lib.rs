@@ -1,6 +1,6 @@
 //! Pure-Rust `State3Di-v2` 18-Feature Chiral 4D VQ-VAE Trainer, Cross-Vault 3D Correspondence
 //! Refiner, Empirical $21 \times 21$ Log-Odds Substitution Matrix Compiler, and `SCOPe40`
-//! Sensitivity Benchmark (`pvault_storage::p3d::train_3di`).
+//! Sensitivity Benchmark (`pvault_3d_train`).
 //!
 //! Architecture & Invariants:
 //! - `INV-3DI-TRAIN-MEM-6`: Training samples candidate domain pairs from lightweight join metadata
@@ -144,18 +144,18 @@ pub struct Train3diReport {
 
 /// Fast deterministic `SplitMix64` PRNG (`8 bytes`, zero external dependencies).
 #[derive(Copy, Clone, Debug)]
-pub(super) struct SplitMix64 {
+pub(crate) struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
     #[inline]
-    pub(super) const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
     #[inline]
-    pub(super) fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -164,7 +164,7 @@ impl SplitMix64 {
     }
 
     #[inline]
-    pub(super) fn next_usize(&mut self, bound: usize) -> usize {
+    pub(crate) fn next_usize(&mut self, bound: usize) -> usize {
         if bound <= 1 {
             0
         } else {
@@ -178,7 +178,7 @@ impl SplitMix64 {
     }
 
     #[inline]
-    pub(super) fn next_f32_signed(&mut self) -> f32 {
+    pub(crate) fn next_f32_signed(&mut self) -> f32 {
         #[expect(
             clippy::cast_precision_loss,
             reason = "24-bit integer mantissa maps cleanly to f32 in [-1.0, 1.0]"
@@ -506,12 +506,12 @@ mod tests {
 
     #[test]
     fn test_join_p3d_with_pfam_vaults_translates_partial_chain_span_start() {
-        use crate::stockholm::parse_stockholm_stream;
         use pvault_3d::nerf::AnchoredTorsionFrame;
         use pvault_3d::state3di::extract_3di_sequence;
         use pvault_core::types::{
             CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId, TopologyMode,
         };
+        use pvault_ingest::stockholm::parse_stockholm_stream;
         use pvault_storage::p3d::format::P3dChainInput;
         use pvault_storage::p3d::writer::StructureVaultWriter;
         use pvault_storage::writer::VaultWriter;

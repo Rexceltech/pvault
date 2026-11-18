@@ -1323,21 +1323,22 @@ pub(crate) fn resolve_seq_canonical_span1<S: VaultStorage>(
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PdomResolvedLocus {
+pub struct PdomResolvedLocus {
     pub seq_id: SeqId,
     pub canon_span_1based: Option<CanonicalSpan1>,
     pub family_id: u32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PdomSeedLookupMode {
+pub enum PdomSeedLookupMode {
     AllowPipeScan,
     FastPrefixOnly,
 }
 
 /// Resolves all active `.pdom` `PVDOM21` CSR loci sharing the protein containing `seed_seq_id`,
 /// returning `None` when the vault has no protein CSR or `seed_seq_id` is unmapped.
-pub(crate) fn collect_pdom_csr_loci_for_seq_id<S: VaultStorage>(
+#[must_use]
+pub fn collect_pdom_csr_loci_for_seq_id<S: VaultStorage>(
     reader: &VaultReader<S>,
     seed_seq_id: SeqId,
     universe_mask: Option<&RoaringBitmap>,
@@ -1370,7 +1371,8 @@ pub(crate) fn collect_pdom_csr_loci_for_seq_id<S: VaultStorage>(
 
 /// Resolves all active `.pdom` `PVDOM21` CSR loci for a `UniProt` accession/stem probe (with optional
 /// alternate bridged stems), returning `None` when no `.pdom` protein CSR seed resolves.
-pub(crate) fn collect_pdom_csr_loci_for_stem<S: VaultStorage>(
+#[must_use]
+pub fn collect_pdom_csr_loci_for_stem<S: VaultStorage>(
     reader: &VaultReader<S>,
     raw_probe: &str,
     alt_stems: &[String],
@@ -1397,7 +1399,8 @@ pub(crate) fn collect_pdom_csr_loci_for_stem<S: VaultStorage>(
 
 /// Resolves an unmasked seed `SeqId` for `base_stem` in $O(\log N)$ time without triggering
 /// full-vault `scan_accession_contains` bucket scans on multi-million-sequence vaults.
-pub(crate) fn resolve_unmasked_protein_seed_seq_id_fast<S: VaultStorage>(
+#[must_use]
+pub fn resolve_unmasked_protein_seed_seq_id_fast<S: VaultStorage>(
     reader: &VaultReader<S>,
     base_stem: &str,
 ) -> Option<SeqId> {

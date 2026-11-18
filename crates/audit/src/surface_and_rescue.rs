@@ -1,18 +1,18 @@
 //! Unified 3D `HSE`/`SAP`/`PROPKA-lite` Surface Audit & `PROSS`/`SERp` Construct Rescue Engine
 //! (`pvault_query::service::audit::surface_and_rescue`).
 
-use super::super::discovery::PrecomputedCluster3d;
-use super::super::{ConstructRescueReportDto, VaultService, evaluate_n_degron_audit};
 use super::dto::ChainSurfaceAuditDto;
 use super::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };
-use crate::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ProtectedCoreAnchor, SolubleCoreCropDto,
     compute_soluble_core_crop_with_anchors, evaluate_cleavage_and_mature_profile,
 };
 use pvault_core::types::{CentroidCol0, ClusterId, CofactorCode, PolypeptideSlice, Residue};
+use pvault_query::reader::{CladeConservationProfile, HoistedClusterEpistasisTable};
+use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_query::service::{ConstructRescueReportDto, evaluate_n_degron_audit};
 use pvault_storage::backend::VaultStorage;
 
 /// Request descriptor for [`VaultService::evaluate_construct_rescue_report_for_intent`].
@@ -891,13 +891,13 @@ fn append_3d_holo_metal_and_disulfide_anchors(
     }
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     /// Evaluates the unified wet-lab construct rescue & expression advisor report (`E16` PROSS/SolubleMPNN
     /// surface solubilization, `E18` `SERp` crystallization patch advisor, and `E19` multi-branch
     /// N-Degron & `MAP` half-life audit).
     #[must_use]
-    pub fn evaluate_construct_rescue_report(
-        &self,
+    pub(crate) fn evaluate_construct_rescue_report(
+        self,
         cluster_id: ClusterId,
         construct_residues: &[Residue],
         clade_profile: &CladeConservationProfile,
@@ -919,8 +919,8 @@ impl<S: VaultStorage> VaultService<S> {
     /// Evaluates 3D PROSS/SERp rescue for `spec` with explicit [`ConstructCompartmentIntent`]
     /// compartment isolation (`INV-3D-COMPARTMENT-AND-DOMAIN-DIPOLE-1`).
     #[must_use]
-    pub fn evaluate_construct_rescue_report_for_intent(
-        &self,
+    pub(crate) fn evaluate_construct_rescue_report_for_intent(
+        self,
         spec: &ClusterRescueEvalSpec<'_>,
     ) -> ConstructRescueReportDto {
         self.evaluate_cluster_3d_surface_and_rescue(&Cluster3dConstructEvalRequest {
@@ -945,17 +945,17 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
-    fn resolve_cluster_construct_slice<'a>(
-        &self,
+    fn resolve_cluster_construct_slice(
+        self,
         cluster_id: ClusterId,
-        construct_residues: &'a [Residue],
-    ) -> PolypeptideSlice<'a> {
+        construct_residues: &[Residue],
+    ) -> PolypeptideSlice<'_> {
         let is_centroid = self
-            .reader
+            .reader()
             .unpack_centroid_profile(cluster_id)
             .is_ok_and(|cp| cp.residues == construct_residues);
         let termini = if is_centroid {
-            self.reader.cluster_centroid_termini(cluster_id)
+            self.reader().cluster_centroid_termini(cluster_id)
         } else {
             pvault_core::types::SequenceTermini::BOTH_INTACT
         };
@@ -965,8 +965,8 @@ impl<S: VaultStorage> VaultService<S> {
     /// Executes a unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue evaluation
     /// for a cluster-scoped construct (`INV-AUDIT-PARITY-3`), eliminating duplicate `NeRF` + HSE/SAP passes.
     #[must_use]
-    pub fn evaluate_cluster_3d_surface_and_rescue(
-        &self,
+    pub(crate) fn evaluate_cluster_3d_surface_and_rescue(
+        self,
         req: &Cluster3dConstructEvalRequest<'_>,
     ) -> PreparedCluster3dConstructAudit {
         let construct_slice =
@@ -1024,19 +1024,19 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn project_cluster_atom_contacts(
-        &self,
+        self,
         req: &Cluster3dConstructEvalRequest<'_>,
         p3d_ctx: &PrecomputedCluster3d,
         raw_contacts: &[u16],
     ) -> Vec<pvault_core::types::CentroidCol0> {
         if let Some((_, hoisted, _, _)) = req.rescue_spec {
-            crate::reader::project_model_atom_contacts_to_centroid_cols(
+            pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
                 p3d_ctx.active_3d_residues(),
                 &hoisted.centroid_residues,
                 raw_contacts,
             )
-        } else if let Ok(cp) = self.reader.unpack_centroid_profile(req.cluster_id) {
-            crate::reader::project_model_atom_contacts_to_centroid_cols(
+        } else if let Ok(cp) = self.reader().unpack_centroid_profile(req.cluster_id) {
+            pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
                 p3d_ctx.active_3d_residues(),
                 &cp.residues,
                 raw_contacts,
@@ -1530,17 +1530,17 @@ fn collect_raw_tail_free_cysteines(
 pub(super) fn build_single_sequence_clade_and_hoisted(
     residues: &[Residue],
 ) -> (
-    crate::reader::CladeConservationProfile,
+    pvault_query::reader::CladeConservationProfile,
     pvault_core::epistasis::HoistedClusterEpistasisTable,
 ) {
     let cid = ClusterId::new(1).unwrap_or(ClusterId::ZERO);
-    let single_clade = crate::reader::CladeConservationProfile {
+    let single_clade = pvault_query::reader::CladeConservationProfile {
         cluster_id: cid,
         matched_seq_count: 1,
         total_cluster_seqs: 1,
         neff: 1.0,
         neff_per_sqrt_len: 1.0,
-        foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
+        foldability_tier: pvault_query::reader::FoldabilityTier::InsufficientShallow,
         centroid_residues: residues.to_vec(),
         columns: residues
             .iter()
@@ -1549,7 +1549,7 @@ pub(super) fn build_single_sequence_clade_and_hoisted(
                 let col_idx = CentroidCol0::try_from_usize(idx)?;
                 let mut counts = [0u32; Residue::COUNT];
                 counts[r.as_usize()] = 1;
-                Some(crate::reader::ColumnConservationStats::from_counts(
+                Some(pvault_query::reader::ColumnConservationStats::from_counts(
                     col_idx, &counts, 1, r,
                 ))
             })

@@ -3,7 +3,6 @@
 //! Consolidates read/query orchestration across REST (`/api/v1/*`, `/ticket/*`), MCP, and CLI
 //! behind strongly-typed, niche-optimized domain structs and closed sum types.
 
-pub mod audit;
 pub mod catalog;
 pub mod colabfold;
 pub mod discovery;
@@ -28,21 +27,10 @@ pub use crate::prosite::MatchedCatalogMotifDto;
 pub use crate::reader::{
     P3dSearchFilterCtx, PrositeScanMode, Structural3DiSearchParams, ViolationSeverityTier,
 };
-pub use audit::{
-    ChainSurfaceAuditDto, ChainViabilityDto, Cluster3dConstructEvalRequest, ClusterRescueEvalSpec,
-    ComplexViabilityReportDto, ConstructAuditQuery, ConstructAuditReportDto,
-    ConstructColumnViolationDto, ConstructDefectKind, ConstructDiagnosticItemDto,
-    ConstructDiagnosticState, ConstructDomainSource, ConstructDomainSpanDto,
-    ConstructNoveltyStatus, ConstructTemplateMutationDto, DEFAULT_MAX_ACTIVE_COLS,
-    DiagnosticActionKind, OrthologBackupDto, PdbSubunitMappingDto, PreparedCluster3dConstructAudit,
-    SharedPdbAssemblyDto, SynthesizedConstructVariantDto, TolerantParsedChains,
-    VariantSynthesisContext, parse_audit_chains_tolerant, synthesize_variant_panel_from_components,
-    synthesize_variant_panel_with_context,
-};
 pub use catalog::{
     ResolvedVaultTargets, VaultCatalog, VaultGroup, VaultProvenancePolicy, VaultTargetQuery,
 };
-pub use colabfold::{ColabFoldArchiveBundle, ColabFoldSynthesisOptions};
+pub use colabfold::{ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions};
 pub use discovery::{
     CrossVaultDedupSet, FederatedClusterFilterPageRequest, federated_explain_filter_metadata,
     federated_export_filtered_fasta, federated_filter_clusters_with_summary,

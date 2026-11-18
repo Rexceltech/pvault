@@ -4,9 +4,11 @@ members = [
     "crates/core",
     "crates/codec",
     "crates/3d",
+    "crates/3d-train",
     "crates/storage",
     "crates/ingest",
     "crates/query",
+    "crates/audit",
     "crates/mcp",
     "crates/cli",
     "crates/test-utils",
@@ -27,9 +29,11 @@ publish = false
 pvault-core = { path = "crates/core" }
 pvault-codec = { path = "crates/codec" }
 pvault-3d = { path = "crates/3d" }
+pvault-3d-train = { path = "crates/3d-train" }
 pvault-storage = { path = "crates/storage" }
 pvault-ingest = { path = "crates/ingest" }
 pvault-query = { path = "crates/query" }
+pvault-audit = { path = "crates/audit" }
 pvault-mcp = { path = "crates/mcp" }
 pvault-test-utils = { path = "crates/test-utils" }
 

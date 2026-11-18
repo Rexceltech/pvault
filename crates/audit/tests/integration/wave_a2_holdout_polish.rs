@@ -18,6 +18,8 @@
 
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
+use pvault_audit::ConstructAuditQuery;
+use pvault_audit::*;
 use pvault_core::biophysics::ConstructCompartmentIntent;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
@@ -26,7 +28,6 @@ use pvault_core::types::{
 };
 use pvault_query::colabfold::ParalogPairingStrategy;
 use pvault_query::reader::{ClusterSelector, Structural3DiSearchParams, VaultReader};
-use pvault_query::service::audit::ConstructAuditQuery;
 use pvault_query::service::{
     Geometry3dQuery, MetadataFilterSpec, Structural3DiQueryServices, VaultCatalog, VaultService,
     execute_3di_search_with_services,

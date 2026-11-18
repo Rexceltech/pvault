@@ -6,6 +6,9 @@ use crate::McpServer;
 use crate::protocol::{
     EvaluateConstructParams, MaterializeMsaParams, McpHeaderFormat, MsaSynthesisRequest,
 };
+use pvault_audit::{
+    ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt, parse_audit_chains_tolerant,
+};
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
     CentroidColSpan0, ClusterId, Percentage, PercentageRange, QueryColSpan0, Residue, SeqId,
@@ -19,9 +22,7 @@ use pvault_query::reader::{
     MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
     parse_labeled_construct_sequence,
 };
-use pvault_query::service::{
-    ConstructAuditQuery, ConstructAuditReportDto, VaultService, parse_audit_chains_tolerant,
-};
+use pvault_query::service::VaultService;
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
 use serde_json::{Value, json};

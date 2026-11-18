@@ -7,6 +7,7 @@
 
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, synthesize_ideal_backbone};
 use pvault_3d::state3di::extract_3di_sequence;
+use pvault_audit::{ConstructAuditQuery, ConstructDiagnosticState, VaultAuditExt};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
 };
@@ -18,7 +19,7 @@ use pvault_query::reader::{
     CladeConservationProfile, ClusterSelector, ColumnConservationStats, ConstructViolationEvalSpec,
     FoldabilityTier, VaultReader, ViolationSeverityTier, evaluate_construct_domain_violations,
 };
-use pvault_query::service::{ConstructAuditQuery, ConstructDiagnosticState, VaultService};
+use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::{
     LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
@@ -319,7 +320,7 @@ fn build_wave4_arath_6chain_service(dir: &Path) -> VaultService<LocalMmapStorage
     VaultService::new(reader).with_structure_vault(p3d_reader)
 }
 
-fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_query::service::ConstructAuditReportDto) {
+fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_audit::ConstructAuditReportDto) {
     let flz1 = &rep.chains[4];
     // In this uniform high-pLDDT (`quality_q = 100`) synthetic fixture, 1D IDR tail auto-cropping abstains (`1..=177`).
     assert_eq!(

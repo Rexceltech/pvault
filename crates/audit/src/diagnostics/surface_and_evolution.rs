@@ -1,18 +1,18 @@
 //! 3D Surface/Cysteine/Electrostatic, Evolutionary Conservation, & PDB Novelty Diagnostic Builders
 //! (`pvault_query::service::audit::diagnostics::surface_and_evolution`).
 
-use super::super::super::ConstructRescueReportDto;
-use super::super::dto::{
+use super::make_chain_pass_diagnostic;
+use crate::dto::{
     ChainSurfaceAuditDto, ChainViabilityDto, ConstructColumnViolationDto, ConstructDefectKind,
     ConstructDiagnosticItemDto, ConstructNoveltyStatus, DiagnosticActionKind, SharedPdbAssemblyDto,
 };
-use super::super::multimer_novelty::is_o2_labile_fes_hint;
-use super::make_chain_pass_diagnostic;
-use crate::reader::ViolationSeverityTier;
+use crate::multimer_novelty::is_o2_labile_fes_hint;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
 };
 use pvault_core::types::{ConstructPos1, ConstructSpan1};
+use pvault_query::reader::ViolationSeverityTier;
+use pvault_query::service::ConstructRescueReportDto;
 
 pub(super) fn append_chain_surface_and_cys_diagnostics(
     chain: &ChainViabilityDto,
@@ -580,7 +580,7 @@ fn append_backup_ortholog_diagnostic(
     }
 }
 
-pub(in crate::service::audit) fn append_novelty_diagnostics(
+pub(crate) fn append_novelty_diagnostics(
     novelty_status: ConstructNoveltyStatus,
     novelty_note: &str,
     shared_pdb_assemblies: &[SharedPdbAssemblyDto],

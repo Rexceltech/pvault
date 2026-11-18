@@ -197,19 +197,19 @@ pub fn resolve_operon_numeric_id(accession_rank: Option<u32>, accession: &str) -
 /// Shared per-chain input descriptor consumed identically by pre-flight `audit_construct`
 /// and `ColabFold` `synthesize_paired_msa` (`INV-WAVE3-MULTIMER-LCA-EULER-6`).
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct MultimerChainTaxInput<'a> {
-    pub(crate) header: &'a str,
-    pub(crate) query_len: u16,
-    pub(crate) hits: &'a [TransitiveClusterHit],
+pub struct MultimerChainTaxInput<'a> {
+    pub header: &'a str,
+    pub query_len: u16,
+    pub hits: &'a [TransitiveClusterHit],
 }
 
 /// Summary of species-paired ortholog rows, operon-proximal tuples, and partial-subcomplex coverage.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct MultimerPairingSummary {
-    pub(crate) paired_species_count: usize,
-    pub(crate) operon_pair_count: usize,
-    pub(crate) max_subset_chains_paired: u8,
-    pub(crate) total_chains: u8,
+pub struct MultimerPairingSummary {
+    pub paired_species_count: usize,
+    pub operon_pair_count: usize,
+    pub max_subset_chains_paired: u8,
+    pub total_chains: u8,
 }
 
 /// Deduplicated sub-order (`Family..=SpeciesSubgroup`) LCA candidate sorted by `tax_id`.
@@ -954,7 +954,7 @@ fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate]) -> bool {
 /// Computes [`MultimerPairingSummary`] directly from pre-searched per-chain
 /// [`MultimerChainTaxInput`] slices in Section 4 (`MetadataIndex`) without touching Section 5
 /// rANS blocks or allocating `.a3m` strings (`INV-AUDIT-FAST-PREFLIGHT-1`, `INV-WAVE3-MULTIMER-LCA-EULER-6`).
-pub(crate) fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
+pub fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
     reader: &VaultReader<S>,
     per_chain_inputs: &[MultimerChainTaxInput<'_>],
     strategy: ParalogPairingStrategy,

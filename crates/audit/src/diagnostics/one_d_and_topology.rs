@@ -1,11 +1,11 @@
 //! 1D Biophysical, Cleavage/Termini, Linker, Topology, & Buffer/Chemical Diagnostic Builders
 //! (`pvault_query::service::audit::diagnostics::one_d_and_topology`).
 
-use super::super::chain_eval::StructuredLiabilityMotif;
-use super::super::dto::{
+use super::make_chain_pass_diagnostic;
+use crate::chain_eval::StructuredLiabilityMotif;
+use crate::dto::{
     ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState, DiagnosticActionKind,
 };
-use super::make_chain_pass_diagnostic;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     SolubleCoreCropDto, TopologySpanKind,

@@ -18,9 +18,11 @@ bench = false
 [dependencies]
 pvault-core.workspace = true
 pvault-3d.workspace = true
+pvault-3d-train.workspace = true
 pvault-storage.workspace = true
 pvault-ingest.workspace = true
 pvault-query.workspace = true
+pvault-audit.workspace = true
 pvault-mcp.workspace = true
 anyhow.workspace = true
 clap.workspace = true

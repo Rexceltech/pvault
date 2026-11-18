@@ -1,12 +1,12 @@
 //! Tolerant Multi-Chain FASTA & Raw-Sequence Parser (`pvault_query::service::audit::fasta_input`).
 
 use super::dto::{ConstructAuditReportDto, ConstructDiagnosticItemDto, ConstructNoveltyStatus};
-use crate::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
     ConstructPreFlightStatus,
 };
 use pvault_core::types::Residue;
+use pvault_query::colabfold::{ParsedFastaChain, sanitize_glued_sv_suffix};
 
 /// Maximum number of polypeptide chains supported in a single Construct Audit request (`16`).
 pub const MAX_AUDIT_CHAINS: usize = 16;

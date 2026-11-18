@@ -10,13 +10,17 @@ use crate::{
     ExportPdbArgs, Ingest3dArgs, IngestArgs, IngestTaxonomyArgs, InspectArgs, InspectScope,
     Merge3dArgs, ReferenceJoinCliOpts, RefreshPdomArgs, Train3diArgs,
 };
+use pvault_3d_train::{Train3diConfig, run_train_3di_pipeline};
+use pvault_audit::{
+    ChainViabilityDto, ConstructAuditQuery, ConstructAuditReportDto, VaultAuditExt,
+};
 use pvault_core::types::{
     ClusterId, DatasetProvenance, P3dSectionKind, ProvenancePreset, Residue, SeqId,
     StructureSourceSummaryDto, TopologyMode,
 };
 use pvault_ingest::a3m_ingest::ingest_from_source_into_writer_with_lineage;
+use pvault_ingest::ingest_3d_paths;
 use pvault_ingest::p3d_ingest::{P3dIngestErrorPolicy, P3dIngestOptions, merge_p3d_vaults};
-use pvault_ingest::{Train3diConfig, ingest_3d_paths, run_train_3di_pipeline};
 use pvault_query::reader::ClusterSelector;
 use pvault_query::service::VaultService;
 use pvault_storage::backend::LocalMmapStorage;
@@ -1033,11 +1037,7 @@ pub(crate) fn cmd_audit(
 fn build_cli_audit_report_and_json(
     args: &crate::AuditArgs,
     explicit_p3d: Option<&std::path::Path>,
-) -> anyhow::Result<(
-    Option<u32>,
-    pvault_query::service::ConstructAuditReportDto,
-    serde_json::Value,
-)> {
+) -> anyhow::Result<(Option<u32>, ConstructAuditReportDto, serde_json::Value)> {
     use pvault_query::reader::{
         MAX_DMS_WINDOW_COLS, parse_batch_fasta_constructs, parse_dms_window_spec,
     };
@@ -1073,7 +1073,7 @@ fn build_cli_audit_report_and_json(
     let dms_top_k = (args.output.is_some() && dms_span.is_some())
         .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
-    let audit_report = service.audit_construct(&pvault_query::service::ConstructAuditQuery {
+    let audit_report = service.audit_construct(&ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
         vault_name: Some(vault_label.as_str()),
         cluster_selector: explicit_cid.map(ClusterSelector::ById),
@@ -1141,7 +1141,7 @@ fn resolve_cli_audit_explicit_cluster<S: pvault_storage::backend::VaultStorage>(
 
 fn infer_cli_audit_cluster_id(
     explicit_cid: Option<ClusterId>,
-    audit_report: &pvault_query::service::ConstructAuditReportDto,
+    audit_report: &ConstructAuditReportDto,
 ) -> Option<u32> {
     if let Some(cid) = explicit_cid {
         return Some(cid.get());
@@ -1240,7 +1240,7 @@ fn attach_cli_hoisted_suite(
 fn print_audit_construct_text(
     args: &crate::AuditArgs,
     resolved_cid: Option<u32>,
-    report: &pvault_query::service::ConstructAuditReportDto,
+    report: &ConstructAuditReportDto,
 ) {
     print!(
         "{}",
@@ -1270,9 +1270,9 @@ fn map_outcome_label(outcome: pvault_query::service::MapExcisionOutcome) -> &'st
 fn format_audit_construct_text(
     args: &crate::AuditArgs,
     resolved_cid: Option<u32>,
-    report: &pvault_query::service::ConstructAuditReportDto,
+    report: &ConstructAuditReportDto,
 ) -> String {
-    use pvault_query::service::ConstructDiagnosticState;
+    use pvault_audit::ConstructDiagnosticState;
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(1536);
@@ -1364,7 +1364,7 @@ fn format_audit_construct_text(
 fn append_batch_and_dms_audit_text(
     out: &mut String,
     top_k: usize,
-    report: &pvault_query::service::ConstructAuditReportDto,
+    report: &ConstructAuditReportDto,
 ) {
     use std::fmt::Write as _;
 
@@ -1394,11 +1394,7 @@ fn append_batch_and_dms_audit_text(
     }
 }
 
-fn append_audit_chain_text(
-    out: &mut String,
-    ch: &pvault_query::service::ChainViabilityDto,
-    multi_chain: bool,
-) {
+fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain: bool) {
     use std::fmt::Write as _;
 
     if multi_chain {

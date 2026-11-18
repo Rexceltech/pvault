@@ -1095,6 +1095,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "pvault-3d-train"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "pvault-3d",
+ "pvault-core",
+ "pvault-ingest",
+ "pvault-storage",
+ "rayon",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "pvault-audit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "criterion",
+ "proptest",
+ "pvault-3d",
+ "pvault-codec",
+ "pvault-core",
+ "pvault-ingest",
+ "pvault-query",
+ "pvault-storage",
+ "pvault-test-utils",
+ "rayon",
+ "roaring",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
 name = "pvault-cli"
 version = "0.1.0"
 dependencies = [
@@ -1102,6 +1137,8 @@ dependencies = [
  "clap",
  "flate2",
  "pvault-3d",
+ "pvault-3d-train",
+ "pvault-audit",
  "pvault-core",
  "pvault-ingest",
  "pvault-mcp",
@@ -1170,6 +1207,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "pvault-3d",
+ "pvault-audit",
  "pvault-core",
  "pvault-query",
  "pvault-storage",

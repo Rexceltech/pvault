@@ -6,6 +6,7 @@
     reason = "Integration test assertions"
 )]
 
+use pvault_audit::{ChainSurfaceAuditDto, VaultAuditExt};
 use pvault_core::types::TopologyMode;
 use pvault_mcp::{
     JsonRpcRequest, MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES, McpDispatchOutcome, McpServer,
@@ -1197,11 +1198,11 @@ fn test_mcp_jsonrpc_resources_templates_and_schema_reads() -> anyhow::Result<()>
 
 #[test]
 fn test_wave3_surface_audit_dto_serde_wire_omission() -> anyhow::Result<()> {
-    let zero_dto = pvault_query::service::ChainSurfaceAuditDto::default();
+    let zero_dto = ChainSurfaceAuditDto::default();
     let zero_json = serde_json::to_value(&zero_dto)?;
     assert!(zero_json.get("metal_coordinated_cysteines_count").is_none());
     assert!(zero_json.get("metal_coordinated_residues").is_none());
-    let nonzero_dto = pvault_query::service::ChainSurfaceAuditDto {
+    let nonzero_dto = ChainSurfaceAuditDto {
         metal_coordinated_cysteines_count: 4,
         metal_coordinated_residues: [3u16, 6, 26, 30]
             .into_iter()
@@ -1596,7 +1597,7 @@ fn unwrap_rpc_tool_payload(rpc_str: &str) -> anyhow::Result<Value> {
 
 #[test]
 fn test_service_vs_mcp_evaluate_construct_pdom_linker_parity() -> anyhow::Result<()> {
-    use pvault_query::service::ConstructAuditQuery;
+    use pvault_audit::ConstructAuditQuery;
 
     let dom1 = "ACDEFGHIKLMNPQRSTVWY";
     let linker = "GGGGSGGGGSG";

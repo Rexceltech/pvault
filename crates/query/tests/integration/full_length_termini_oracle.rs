@@ -39,9 +39,7 @@ use pvault_query::reader::{
     ClusterSelector, LookupQuery, MsaExportQuery, MsaHeaderFormat, MsaProjectionMode,
     PrositeScanMode, VaultExportExt, VaultViewportExt, ViewportQuery,
 };
-use pvault_query::service::{
-    ConstructAuditQuery, ConstructCompartmentIntent, MetadataFilterSpec, VaultService,
-};
+use pvault_query::service::{MetadataFilterSpec, VaultService};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::metadata::{UniProtReferenceTable, resolve_sequence_termini};
 use pvault_storage::p3d::{
@@ -615,27 +613,18 @@ fn build_overhang_test_cluster() -> IngestCluster {
 }
 
 #[test]
-fn test_deep_cluster_members_overhang_motif_recall_and_backup_ortholog_integrity() {
+fn test_deep_cluster_members_overhang_motif_recall() {
     let tmp = tempfile::tempdir().unwrap();
     let cl = build_overhang_test_cluster();
 
     let full_path = tmp.path().join("overhang_full.pvault");
     let mut w_full = VaultWriter::new(TopologyMode::Monolithic)
         .with_entity_kind(VaultEntityKind::FullLengthProtein);
-    w_full.add_cluster(cl.clone()).unwrap();
+    w_full.add_cluster(cl).unwrap();
     w_full.finish(&full_path).unwrap();
-
-    let slice_path = tmp.path().join("overhang_slice.pvault");
-    let mut w_slice =
-        VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
-    w_slice.add_cluster(cl).unwrap();
-    w_slice.finish(&slice_path).unwrap();
 
     let full_svc = VaultService::new(Arc::new(
         VaultReader::open(LocalMmapStorage::open(&full_path).unwrap()).unwrap(),
-    ));
-    let slice_svc = VaultService::new(Arc::new(
-        VaultReader::open(LocalMmapStorage::open(&slice_path).unwrap()).unwrap(),
     ));
 
     // CentroidFast sees 0 hits because centroid P70000_CENT lacks MGGS and KDEL
@@ -690,63 +679,6 @@ fn test_deep_cluster_members_overhang_motif_recall_and_backup_ortholog_integrity
         deep_unanchored.matched_bitmap,
         RoaringBitmap::from_iter([1u32, 2u32])
     );
-
-    verify_backup_ortholog_integrity(&full_svc, &slice_svc);
-}
-
-fn verify_backup_ortholog_integrity(
-    full_svc: &VaultService<LocalMmapStorage>,
-    slice_svc: &VaultService<LocalMmapStorage>,
-) {
-    let cys_query = "CCDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVCC";
-    let audit_slice = slice_svc
-        .audit_construct(&ConstructAuditQuery {
-            fasta_or_seq: cys_query,
-            vault_name: Some("slice"),
-            cluster_selector: Some(ClusterSelector::ById(ClusterId::ZERO)),
-            candidate_seqs: None,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            pairing_strategy: ParalogPairingStrategy::BestIdentity,
-            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
-            max_active_cols: 16,
-            top_k: 8,
-            dms_top_k: None,
-            include_epistasis: false,
-            include_rescue: false,
-            batch_construct_seqs: None,
-            dms_span: None,
-        })
-        .unwrap();
-    assert!(
-        audit_slice.chains[0].backup_orthologs.is_empty(),
-        "DomainSlice vaults must never emit truncated slices as expressible backup_orthologs"
-    );
-
-    let audit_full = full_svc
-        .audit_construct(&ConstructAuditQuery {
-            fasta_or_seq: cys_query,
-            vault_name: Some("full"),
-            cluster_selector: Some(ClusterSelector::ById(ClusterId::ZERO)),
-            candidate_seqs: None,
-            intent: ConstructCompartmentIntent::Cytosolic,
-            pairing_strategy: ParalogPairingStrategy::BestIdentity,
-            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
-            max_active_cols: 16,
-            top_k: 8,
-            dms_top_k: None,
-            include_epistasis: false,
-            include_rescue: false,
-            batch_construct_seqs: None,
-            dms_span: None,
-        })
-        .unwrap();
-    assert!(!audit_full.chains[0].backup_orthologs.is_empty());
-    for orth in &audit_full.chains[0].backup_orthologs {
-        assert_ne!(
-            orth.accession, "P70002_FRAG",
-            "non-intact fragment must never be suggested as a backup ortholog"
-        );
-    }
 }
 
 #[test]

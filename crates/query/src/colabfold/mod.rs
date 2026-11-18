@@ -45,12 +45,10 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU16, NonZeroU32};
 
-pub(crate) use multimer::{
-    MultimerChainTaxInput, MultimerPairingSummary, count_paired_species_and_operons_from_hits,
-    synthesize_paired_msa_with_precomputed,
-};
+pub(crate) use multimer::synthesize_paired_msa_with_precomputed;
 pub use multimer::{
-    TarArchiveEntry, build_colabfold_tar_gz, extract_accession_numeric_id,
+    MultimerChainTaxInput, MultimerPairingSummary, TarArchiveEntry, build_colabfold_tar_gz,
+    count_paired_species_and_operons_from_hits, extract_accession_numeric_id,
     resolve_operon_numeric_id,
 };
 
@@ -804,7 +802,7 @@ pub fn parse_colabfold_fasta(raw_q: &str) -> anyhow::Result<Vec<ParsedFastaChain
 /// `SV=1_cytosolic component` -> `SV=1 cytosolic component`) while leaving the primary
 /// FASTA identifier token completely untouched.
 #[must_use]
-pub(crate) fn sanitize_glued_sv_suffix(raw_hdr: &str) -> String {
+pub fn sanitize_glued_sv_suffix(raw_hdr: &str) -> String {
     let trimmed = raw_hdr.trim();
     let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
         return trimmed.to_owned();
@@ -843,7 +841,7 @@ pub(crate) fn sanitize_glued_sv_suffix(raw_hdr: &str) -> String {
 /// -> `Q8GRN0`, `Q9ZV48/1-862` -> `Q9ZV48`, `P04637.2` -> `P04637`).
 #[inline]
 #[must_use]
-pub(crate) fn extract_canonical_query_accession(header: &str) -> Option<&str> {
+pub fn extract_canonical_query_accession(header: &str) -> Option<&str> {
     let tok = header
         .trim()
         .trim_start_matches('>')
@@ -868,7 +866,7 @@ pub(crate) fn extract_canonical_query_accession(header: &str) -> Option<&str> {
 /// the raw identifier token first, then the canonical decomposed accession (`sp|ACC|ENTRY` -> `ACC`),
 /// and finally `UniRef100_{ACC}` / `UniRef90_{ACC}` representative keys.
 #[must_use]
-pub(crate) fn lookup_header_accession_seq_id(
+pub fn lookup_header_accession_seq_id(
     meta: &pvault_storage::metadata::MetadataIndex,
     header: &str,
 ) -> Option<SeqId> {

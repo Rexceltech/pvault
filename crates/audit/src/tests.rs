@@ -15,7 +15,6 @@ use super::surface_and_rescue::{
 };
 use super::variants::synthesize_chain_variant_panel;
 use super::*;
-use crate::reader::{ClusterSelector, VaultReader};
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, compute_soluble_core_crop,
@@ -27,6 +26,7 @@ use pvault_core::types::{
     CanonicalSpan0, CentroidCol0, CentroidColSpan1, ClusterId, ConstructPos1, ConstructSpan1,
     ModelAtomSpan1, Pos1, Residue, TopologyMode,
 };
+use pvault_query::reader::{ClusterSelector, VaultReader};
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use pvault_storage::writer::VaultWriter;
@@ -254,7 +254,7 @@ fn fasta_header_preserves_short_id_and_extracts_subcell_cofactor_ec_annotations(
     assert!(cofactors.contains(&"EC 3.2.1.17".to_owned()));
 
     let colabfold_chains =
-        crate::colabfold::parse_colabfold_fasta(fasta).expect("parse colabfold fasta");
+        pvault_query::colabfold::parse_colabfold_fasta(fasta).expect("parse colabfold fasta");
     assert_eq!(colabfold_chains.len(), 1);
     assert_eq!(colabfold_chains[0].header, "chain_A");
     assert_eq!(
@@ -324,10 +324,10 @@ fn construct_audit_domain_adts_preserve_snake_case_wire_representation() {
 
 fn eval_single_hit_novelty(
     hit: P3dStructuralSearchHitDto,
-) -> crate::service::audit::multimer_novelty::PdbNoveltyEvaluation {
-    let mut csr = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(1);
+) -> crate::multimer_novelty::PdbNoveltyEvaluation {
+    let mut csr = pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(1);
     csr.push_chain_hits(vec![hit]);
-    VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+    crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::evaluate_stage5_pdb_novelty(
         &[],
         &csr,
         None,
@@ -393,7 +393,7 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
     let sheet_angles = vec![(-120.0 * rad, 120.0 * rad, std::f32::consts::PI); sheet_seq.len()];
     let sheet_atoms = pvault_3d::nerf::synthesize_ideal_backbone(&sheet_seq, &sheet_angles);
     let slice = pvault_core::types::PolypeptideSlice::full_length(&sheet_seq);
-    let raw_motifs = crate::prosite::scan_sequence_motifs(slice, None, false);
+    let raw_motifs = pvault_query::prosite::scan_sequence_motifs(slice, None, false);
     let partitioned = partition_chain_motifs(
         &raw_motifs,
         &ContextualMotifContext {
@@ -443,7 +443,7 @@ fn build_test_dag1_chain_dto_with_motifs(
     let soluble_core_crop = compute_soluble_core_crop(poly);
     bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
     let dag1_motifs = partition_chain_motifs(
-        &crate::prosite::scan_sequence_motifs(poly, None, false),
+        &pvault_query::prosite::scan_sequence_motifs(poly, None, false),
         &ContextualMotifContext {
             construct_slice: poly,
             intent: ConstructCompartmentIntent::Cytosolic,
@@ -633,13 +633,13 @@ fn build_synthetic_precomputed_3d(
     chain_residues: &[Residue],
     atoms0: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
     span: Option<CanonicalSpan0>,
-) -> crate::service::discovery::PrecomputedCluster3d {
+) -> pvault_query::service::discovery::PrecomputedCluster3d {
     let mut frame0 =
         pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(chain_residues, &atoms0, None)
             .expect("valid cartesian frame");
     frame0.quality_q = vec![88u8; chain_residues.len()];
     let states_3di = Some(pvault_3d::state3di::extract_3di_sequence(&atoms0));
-    crate::service::discovery::PrecomputedCluster3d {
+    pvault_query::service::discovery::PrecomputedCluster3d {
         rep_residues: chain_residues.to_vec(),
         resolved_3d: pvault_storage::p3d::ResolvedSequenceEnsemble3D {
             source: pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault {
@@ -765,7 +765,7 @@ fn wave2_dag1_human_3d_compartment_isolation_and_mucin_dipole() {
         .mark_canonical_coiled_coil_heptad_mask(&dag1, &mut iface_mask);
     assert!(!iface_mask.iter().any(|&b| b));
 
-    let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_ctx = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d_ctx),
         pvault_core::types::PolypeptideSlice::full_length(&dag1),
         ConstructCompartmentIntent::Cytosolic,
@@ -888,17 +888,17 @@ fn wave2_dag1_human_unified_snap_and_offending_diagnostic_spans() {
 fn make_unconserved_cys_clade(
     seq: &[Residue],
 ) -> (
-    crate::reader::CladeConservationProfile,
+    pvault_query::reader::CladeConservationProfile,
     Vec<Option<CentroidCol0>>,
 ) {
-    let columns: Vec<crate::reader::ColumnConservationStats> = seq
+    let columns: Vec<pvault_query::reader::ColumnConservationStats> = seq
         .iter()
         .enumerate()
         .map(|(idx, &r)| {
             let mut counts = [1u32; Residue::COUNT];
             counts[Residue::C.as_usize()] = 1;
             let total: u32 = counts.iter().sum();
-            crate::reader::ColumnConservationStats::from_counts(
+            pvault_query::reader::ColumnConservationStats::from_counts(
                 CentroidCol0::try_from_usize(idx).expect("col"),
                 &counts,
                 total,
@@ -906,13 +906,13 @@ fn make_unconserved_cys_clade(
             )
         })
         .collect();
-    let clade = crate::reader::CladeConservationProfile {
+    let clade = pvault_query::reader::CladeConservationProfile {
         cluster_id: ClusterId::ZERO,
         matched_seq_count: 20,
         total_cluster_seqs: 20,
         neff: 18.0,
         neff_per_sqrt_len: 3.0,
-        foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+        foldability_tier: pvault_query::reader::FoldabilityTier::ModerateConfidence,
         centroid_residues: seq.to_vec(),
         columns,
     };
@@ -948,7 +948,7 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
         })
         .collect();
     let full_p3d = build_synthetic_precomputed_3d(&dag1_with_cys, spaced_atoms.clone(), None);
-    let surf_ctx = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_ctx = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&full_p3d),
         pvault_core::types::PolypeptideSlice::cropped(&cropped_689),
         ConstructCompartmentIntent::Cytosolic,
@@ -1002,7 +1002,7 @@ fn wave2_bidirectional_projection_partial_template_and_cys_scrubbed() {
     let partial_atoms = spaced_atoms[29..422].to_vec();
     let partial_span = CanonicalSpan0::from_raw(29, 393);
     let partial_p3d = build_synthetic_precomputed_3d(&partial_seq, partial_atoms, partial_span);
-    let partial_surf = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let partial_surf = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&partial_p3d),
         pvault_core::types::PolypeptideSlice::full_length(&dag1_with_cys),
         ConstructCompartmentIntent::Cytosolic,
@@ -1040,7 +1040,7 @@ fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
         .filter_map(Residue::from_ascii)
         .collect();
     let p3d_his = build_synthetic_precomputed_3d(&his_tev, make_spaced(his_tev.len()), None);
-    let pi3d_his = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let pi3d_his = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d_his),
         pvault_core::types::PolypeptideSlice::full_length(&his_tev),
         ConstructCompartmentIntent::Cytosolic,
@@ -1065,7 +1065,7 @@ fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
         ConstructCompartmentIntent::Secreted,
         ConstructCompartmentIntent::Membrane,
     ] {
-        let pi3d = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        let pi3d = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
             Some(&p3d_sp),
             pvault_core::types::PolypeptideSlice::full_length(&sp_seq),
             intent,
@@ -1086,7 +1086,7 @@ fn wave2_zero_perturbation_pi_3d_matches_1d_across_intents_and_partial_90pct() {
     let modeled_36 = full_40[..36].to_vec();
     let span_36 = CanonicalSpan0::from_raw(0, 36);
     let p3d_90 = build_synthetic_precomputed_3d(&modeled_36, make_spaced(36), span_36);
-    let pi3d_90 = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let pi3d_90 = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d_90),
         pvault_core::types::PolypeptideSlice::full_length(&full_40),
         ConstructCompartmentIntent::Cytosolic,
@@ -1173,8 +1173,8 @@ fn wave2_oligomer_interface_wording_and_offending_span_cases() {
 struct PartialDomainRescueFixture {
     dag1: Vec<Residue>,
     partial_seq: Vec<Residue>,
-    partial_p3d: crate::service::discovery::PrecomputedCluster3d,
-    full_clade: crate::reader::CladeConservationProfile,
+    partial_p3d: pvault_query::service::discovery::PrecomputedCluster3d,
+    full_clade: pvault_query::reader::CladeConservationProfile,
     full_hoisted: pvault_core::epistasis::HoistedClusterEpistasisTable,
 }
 
@@ -1192,13 +1192,13 @@ fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
     partial_p3d.rep_residues.clone_from(&dag1);
     let (_, full_hoisted) = build_single_sequence_clade_and_hoisted(&dag1);
     let cid = ClusterId::new(1).expect("valid cid");
-    let full_clade = crate::reader::CladeConservationProfile {
+    let full_clade = pvault_query::reader::CladeConservationProfile {
         cluster_id: cid,
         matched_seq_count: 20,
         total_cluster_seqs: 20,
         neff: 15.0,
         neff_per_sqrt_len: 1.5,
-        foldability_tier: crate::reader::FoldabilityTier::InsufficientShallow,
+        foldability_tier: pvault_query::reader::FoldabilityTier::InsufficientShallow,
         centroid_residues: dag1.clone(),
         columns: dag1
             .iter()
@@ -1207,7 +1207,7 @@ fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
                 let mut counts = [0u32; Residue::COUNT];
                 counts[r.as_usize()] = 8;
                 counts[Residue::E.as_usize()] += 12;
-                crate::reader::ColumnConservationStats::from_counts(
+                pvault_query::reader::ColumnConservationStats::from_counts(
                     CentroidCol0::try_from_usize(idx).expect("col"),
                     &counts,
                     20,
@@ -1228,7 +1228,7 @@ fn build_partial_domain_rescue_fixture() -> PartialDomainRescueFixture {
 #[test]
 fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
     let fx = build_partial_domain_rescue_fixture();
-    let surf_full = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_full = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&fx.partial_p3d),
         pvault_core::types::PolypeptideSlice::full_length(&fx.dag1),
         ConstructCompartmentIntent::Cytosolic,
@@ -1295,7 +1295,7 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
 fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
     let fx = build_partial_domain_rescue_fixture();
     let cropped_689 = fx.dag1[29..718].to_vec();
-    let surf_crop = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_crop = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&fx.partial_p3d),
         pvault_core::types::PolypeptideSlice::cropped(&cropped_689),
         ConstructCompartmentIntent::Cytosolic,
@@ -1415,7 +1415,7 @@ fn wave3_metal_serde_crop_recount_and_c2h2_pross_serp_protection() {
     atoms[25] = make_wave3_metal_atom(zn, dirs[3], 5.55, 0.55);
 
     let p3d = build_synthetic_precomputed_3d(&seq, atoms, None);
-    let surf_full = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_full = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d),
         pvault_core::types::PolypeptideSlice::full_length(&seq),
         ConstructCompartmentIntent::Cytosolic,
@@ -1671,7 +1671,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
         seq[usize::from(p - 1)] = Residue::C;
     }
     let cid = ClusterId::new(1).expect("cid");
-    let columns: Vec<crate::reader::ColumnConservationStats> = seq
+    let columns: Vec<pvault_query::reader::ColumnConservationStats> = seq
         .iter()
         .enumerate()
         .map(|(idx, &r)| {
@@ -1684,7 +1684,7 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
                 counts[Residue::C.as_usize()] = 1; // Cys freq = 1/20 = 0.05 < 0.50
             }
             let total: u32 = counts.iter().sum();
-            crate::reader::ColumnConservationStats::from_counts(
+            pvault_query::reader::ColumnConservationStats::from_counts(
                 CentroidCol0::try_from_usize(idx).expect("col"),
                 &counts,
                 total,
@@ -1692,13 +1692,13 @@ fn wave3_cys_scrubbed_enforces_conservation_hse6_interface_and_cap4() {
             )
         })
         .collect();
-    let clade = crate::reader::CladeConservationProfile {
+    let clade = pvault_query::reader::CladeConservationProfile {
         cluster_id: cid,
         matched_seq_count: 20,
         total_cluster_seqs: 20,
         neff: 18.0,
         neff_per_sqrt_len: 3.0,
-        foldability_tier: crate::reader::FoldabilityTier::ModerateConfidence,
+        foldability_tier: pvault_query::reader::FoldabilityTier::ModerateConfidence,
         centroid_residues: seq.clone(),
         columns,
     };
@@ -1787,7 +1787,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
     fx.partial_p3d.resolved_3d.ensemble.state0.quality_q = quality_q;
 
     let dag1_slice = pvault_core::types::PolypeptideSlice::full_length(&fx.dag1);
-    let surf_cached = VaultService::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_cached = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&fx.partial_p3d),
         dag1_slice,
         ConstructCompartmentIntent::Cytosolic,
@@ -1810,7 +1810,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
     );
     assert!(!orphan_audit.serp_patches.is_empty());
 
-    let via_cached = VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
+    let via_cached = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
         dag1_slice,
         &fx.full_clade,
         &fx.full_hoisted,
@@ -1826,7 +1826,7 @@ fn rm120_experimental_crystal_serp_mobility_parity_between_audit_and_overview() 
         },
         (8, 8),
     );
-    let via_uncached = VaultService::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
+    let via_uncached = crate::AuditSvc::<pvault_storage::backend::LocalMmapStorage>::evaluate_construct_rescue_report_with_3d(
         dag1_slice,
         &fx.full_clade,
         &fx.full_hoisted,
@@ -2170,10 +2170,11 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         ">chain_A\nMDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD\n>chain_B\nMHHHHHHKRDEDKRDEDKRDEDKRDEDHHHHHH\n",
     );
     // Both distinct paralogs hit ONLY monomer chain 3ZF8_A -> must NOT masquerade as a co-complex!
-    let mut csr_mono = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
+    let mut csr_mono =
+        pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
     csr_mono.push_chain_hits(vec![mk_hit("3ZF8_A", 0)]);
     csr_mono.push_chain_hits(vec![mk_hit("3ZF8_A", 0)]);
-    let nov_mono = VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+    let nov_mono = crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
         &parsed_ab.chains,
         &csr_mono,
         None,
@@ -2191,10 +2192,11 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         "Distinct paralogs competing for single 3ZF8_A copy must emit PARALOGOUS_SUBUNIT_COMPETITION"
     );
     // Distinct chains 3PDI_A + 3PDI_B -> genuine bipartite co-complex!
-    let mut csr_hetero = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
+    let mut csr_hetero =
+        pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
     csr_hetero.push_chain_hits(vec![mk_hit("3PDI_A", 0)]);
     csr_hetero.push_chain_hits(vec![mk_hit("3PDI_B", 1)]);
-    let nov_hetero = VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+    let nov_hetero = crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
         &parsed_ab.chains,
         &csr_hetero,
         None,
@@ -2363,7 +2365,7 @@ fn wave5_globular_tm_refutation_preserves_full_3d_surface() {
         spine_core.soluble_core_crop
     );
     let surf_ctx =
-        VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine(
+        crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine(
             Some(&p3d),
             seq_slice,
             ConstructCompartmentIntent::Cytosolic,
@@ -2412,7 +2414,7 @@ fn test_wave6_flz13_apo_3d_tetrahedral_valence_4_and_rieske_disulfide() {
     flz_atoms[177] = place_atom_with_cb([4.0, 2.31, 6.53]);
 
     let flz_p3d = build_synthetic_precomputed_3d(&flz13, flz_atoms, None);
-    let surf_ctx = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_ctx = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&flz_p3d),
         pvault_core::types::PolypeptideSlice::full_length(&flz13),
         ConstructCompartmentIntent::Cytosolic,
@@ -2455,7 +2457,7 @@ fn test_wave6_flz13_apo_3d_tetrahedral_valence_4_and_rieske_disulfide() {
     r_atoms[9] = place_atom_with_cb([12.0, 0.0, 0.0]); // Cys10 disulfide
     r_atoms[25] = place_atom_with_cb([12.0, 3.9, 0.0]); // Cys26 disulfide (d_CB = 3.9 Å, |26-10| = 16 >= 5)
     let r_p3d = build_synthetic_precomputed_3d(&rieske, r_atoms, None);
-    let r_surf = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let r_surf = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&r_p3d),
         pvault_core::types::PolypeptideSlice::full_length(&rieske),
         ConstructCompartmentIntent::Cytosolic,
@@ -2472,7 +2474,7 @@ fn test_wave6_flz13_apo_3d_tetrahedral_valence_4_and_rieske_disulfide() {
 fn test_wave6_construct_fitness_abstains_below_90pct_centroid_identity() {
     let (_tmp, svc, _) = build_polymorphic_audit_test_service();
     let centroid = svc
-        .reader
+        .reader()
         .unpack_centroid_profile(ClusterId::ZERO)
         .expect("centroid")
         .residues;
@@ -2602,7 +2604,7 @@ fn wave5_monomer_and_multimer_3d_effective_charge_ph74_crash_parity() {
         crop_abstention_reason: None,
         is_cropped_slice: false,
     }));
-    VaultService::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
+    crate::AuditSvc::<LocalMmapStorage>::evaluate_complex_colysis_ph_diagnostics(
         &parsed.chains,
         &rep.chains,
         &mut multi_diags,
@@ -2910,7 +2912,7 @@ fn wave0_critical1_c42s_and_equal_length_crop_tag_projection_witness() {
         !proj_c42s.is_identity,
         "C42S substitution must never claim exact sequence identity"
     );
-    let surf_c42s = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_c42s = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&wt_p3d),
         pvault_core::types::PolypeptideSlice::full_length(&c42s_seq),
         ConstructCompartmentIntent::Cytosolic,
@@ -3054,7 +3056,7 @@ fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
         .bytes()
         .filter_map(Residue::from_ascii)
         .collect();
-    let mapped_contacts = crate::reader::project_model_atom_contacts_to_centroid_cols(
+    let mapped_contacts = pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
         &atom_chain,
         &centroid,
         &[2, 7],
@@ -3074,7 +3076,7 @@ fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
     let dms_cluster = rep_cluster.dms_window.expect("cluster-only dms_window");
     assert_eq!(
         dms_cluster.coordinate_frame(),
-        crate::reader::DmsCoordinateFrame::Centroid
+        pvault_query::reader::DmsCoordinateFrame::Centroid
     );
     assert_eq!(
         dms_cluster.target,
@@ -3105,7 +3107,7 @@ fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
     let dms_tagged = rep_tagged.dms_window.expect("construct-native dms_window");
     assert_eq!(
         dms_tagged.coordinate_frame(),
-        crate::reader::DmsCoordinateFrame::Construct
+        pvault_query::reader::DmsCoordinateFrame::Construct
     );
     assert_eq!(
         dms_tagged.target,
@@ -3138,7 +3140,7 @@ fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
     let dms_tag_only = rep_tag_only.dms_window.expect("tag-only dms_window");
     assert_eq!(
         dms_tag_only.coordinate_frame(),
-        crate::reader::DmsCoordinateFrame::Construct
+        pvault_query::reader::DmsCoordinateFrame::Construct
     );
     assert_eq!(dms_tag_only.window_cols, 0);
     assert_eq!(dms_tag_only.centroid_span, None);
@@ -3200,7 +3202,7 @@ fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
         homolog_freq_pct: 55,
         shannon_entropy_bits: 1.6,
     };
-    let rescue = crate::service::ConstructRescueReportDto {
+    let rescue = pvault_query::service::ConstructRescueReportDto {
         n_degron_audit: pvault_core::biophysics::evaluate_n_degron_audit(&raw_residues),
         pross_rescue_mutations: vec![
             mk_mut(1, 'G', 'S', -0.5),
@@ -3511,8 +3513,8 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
     assert_eq!(wt_b.summary.effect_class, b_wt.summary.effect_class);
 
     // 2) Disjoint half-open windows + <=4 aa flank slack on odd gaps and 1..=10 aa overlaps
-    let mk_hit =
-        |qs: u16, qe: u16, cs: u16, ce: u16, clen: u16| crate::reader::TransitiveClusterHit {
+    let mk_hit = |qs: u16, qe: u16, cs: u16, ce: u16, clen: u16| {
+        pvault_query::reader::TransitiveClusterHit {
             cluster_id: ClusterId::new(0).expect("valid"),
             centroid_seq_id: SeqId::new(1).expect("valid"),
             alignment_score: 200,
@@ -3536,7 +3538,8 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
                 start_pos: 0,
                 ops: Vec::new(),
             },
-        };
+        }
+    };
     // Odd gap (e0 = 90, next_s0 = 99) + large centroid overhang (cs = 25, clen - ce = 30)
     let h_odd_a = mk_hit(21, 90, 25, 94, 124);
     let h_odd_b = mk_hit(100, 160, 15, 75, 105);
@@ -4148,7 +4151,7 @@ fn assert_homodimer_preserves_copy_multiplicity(
     svc: &VaultService<LocalMmapStorage>,
     hom_seq: &str,
 ) {
-    use crate::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
+    use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
     use std::num::NonZeroU32;
 
     let hom_fasta = format!(">H1\n{hom_seq}\n>H2\n{hom_seq}\n");
@@ -4180,7 +4183,7 @@ fn assert_homodimer_preserves_copy_multiplicity(
     );
 
     let cf_hom = svc
-        .synthesize_colabfold(
+        .synthesize_colabfold_with_viability(
             &hom_fasta,
             ColabFoldSearchMode::UnpairedAndPaired,
             NonZeroU32::new(64).expect("64"),
@@ -4196,7 +4199,7 @@ fn assert_homodimer_preserves_copy_multiplicity(
 
 #[test]
 fn wave6_p3d_seqhash64_homodimer_vs_heteroparalog_permutation_invariance() {
-    use crate::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
+    use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
     use std::num::NonZeroU32;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -4250,7 +4253,7 @@ fn wave6_p3d_seqhash64_homodimer_vs_heteroparalog_permutation_invariance() {
     assert!(comp_fwd[0].message.contains("Chain #2"));
 
     let cf_fwd = svc
-        .synthesize_colabfold(
+        .synthesize_colabfold_with_viability(
             &fasta_fwd,
             ColabFoldSearchMode::UnpairedAndPaired,
             NonZeroU32::new(64).expect("64"),
@@ -4338,10 +4341,10 @@ fn build_idr_refutation_pvault(
 ) -> std::sync::Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>
 {
     use pvault_core::types::TopologyMode;
-    use pvault_ingest::stockholm::parse_stockholm_stream;
     use pvault_storage::backend::LocalMmapStorage;
     use pvault_storage::reader::VaultReader;
     use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
     use std::io::Cursor;
     use std::sync::Arc;
 
@@ -4400,7 +4403,7 @@ fn build_single_cah2_p3d(
 
 #[test]
 fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_slim_control() {
-    use crate::service::{Cluster3dConstructEvalRequest, ConstructAuditQuery};
+    use crate::{Cluster3dConstructEvalRequest, ConstructAuditQuery};
     use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
     use std::f32::consts::PI;
     use std::sync::Arc;
@@ -4439,7 +4442,7 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
         ConstructCompartmentIntent::Membrane,
     ] {
         let mut q = ConstructAuditQuery::new(tm_ecto);
-        q.cluster_selector = Some(crate::reader::ClusterSelector::ById(
+        q.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(
             ClusterId::new(0).unwrap(),
         ));
         q.intent = intent;
@@ -4486,7 +4489,7 @@ fn test_3d_modeled_idr_refutation_cah2_membrane_cluster_parity_and_disordered_sl
     );
     let svc_dis = VaultService::new(pv_reader).with_structure_vault(p3d_dis);
     let mut q_dis = ConstructAuditQuery::new(tm_ecto);
-    q_dis.cluster_selector = Some(crate::reader::ClusterSelector::ById(
+    q_dis.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(
         ClusterId::new(0).unwrap(),
     ));
     q_dis.intent = ConstructCompartmentIntent::Membrane;
@@ -4508,10 +4511,10 @@ fn build_domain_slice_centroid_test_vault(
     std::sync::Arc<pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>>,
 ) {
     use pvault_core::types::TopologyMode;
-    use pvault_ingest::stockholm::parse_stockholm_stream;
     use pvault_storage::backend::LocalMmapStorage;
     use pvault_storage::reader::VaultReader;
     use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
     use std::io::Cursor;
     use std::sync::Arc;
 
@@ -4543,7 +4546,7 @@ fn build_domain_slice_centroid_test_vault(
 
 #[test]
 fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchored_motifs() {
-    use crate::service::{Cluster3dConstructEvalRequest, ConstructAuditQuery};
+    use crate::{Cluster3dConstructEvalRequest, ConstructAuditQuery};
     use pvault_core::types::SequenceTermini;
     use std::sync::Arc;
 
@@ -4563,7 +4566,7 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
     let svc = VaultService::new(Arc::clone(&reader));
 
     let mut q_dom0 = ConstructAuditQuery::new("");
-    q_dom0.cluster_selector = Some(crate::reader::ClusterSelector::ById(ClusterId::ZERO));
+    q_dom0.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(ClusterId::ZERO));
     q_dom0.intent = ConstructCompartmentIntent::Cytosolic;
     let rep_dom0 = svc.audit_construct(&q_dom0).expect("audit domain 0");
     let c0 = &rep_dom0.chains[0];
@@ -4604,7 +4607,7 @@ fn test_domain_slice_centroid_audit_suppresses_false_signal_peptide_and_n_anchor
     );
 
     let mut q_dom1 = ConstructAuditQuery::new("");
-    q_dom1.cluster_selector = Some(crate::reader::ClusterSelector::ById(
+    q_dom1.cluster_selector = Some(pvault_query::reader::ClusterSelector::ById(
         ClusterId::new(1).unwrap(),
     ));
     q_dom1.intent = ConstructCompartmentIntent::Secreted;
@@ -4692,7 +4695,8 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
         .filter_map(Residue::from_ascii)
         .collect();
     assert!(
-        svc.evaluate_chain_template_mutations(&many_res, sid1)
+        crate::AuditSvc(&svc)
+            .evaluate_chain_template_mutations(&many_res, sid1)
             .is_empty(),
         "More than 8 substitutions must abstain cleanly"
     );
@@ -4764,11 +4768,15 @@ fn batch4_multimer_already_solved_requires_all_subunits() {
             termini: pvault_core::types::SequenceTermini::default(),
         },
     ];
-    let mut csr_chimeric = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
+    let mut csr_chimeric =
+        pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
     csr_chimeric.push_chain_hits(vec![mk_hit(1, "1XYZ_A", 95, 95)]);
     csr_chimeric.push_chain_hits(vec![mk_hit(2, "1XYZ_B", 25, 30)]);
-    let eval_chimeric =
-        VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains, &csr_chimeric, None);
+    let eval_chimeric = crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(
+        &chains,
+        &csr_chimeric,
+        None,
+    );
     assert_eq!(
         eval_chimeric.novelty_status,
         ConstructNoveltyStatus::HomologComplexKnown,
@@ -4776,7 +4784,8 @@ fn batch4_multimer_already_solved_requires_all_subunits() {
     );
 
     // Adding 2XYZ (88%/88% on Chain 1, 85%/85% on Chain 2) must outrank 1XYZ and report AlreadySolved
-    let mut csr_both = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
+    let mut csr_both =
+        pvault_query::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
     csr_both.push_chain_hits(vec![
         mk_hit(1, "1XYZ_A", 95, 95),
         mk_hit(3, "2XYZ_A", 88, 88),
@@ -4786,7 +4795,7 @@ fn batch4_multimer_already_solved_requires_all_subunits() {
         mk_hit(4, "2XYZ_B", 85, 85),
     ]);
     let eval_both =
-        VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains, &csr_both, None);
+        crate::AuditSvc::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains, &csr_both, None);
     assert_eq!(
         eval_both.novelty_status,
         ConstructNoveltyStatus::AlreadySolved
@@ -4796,7 +4805,7 @@ fn batch4_multimer_already_solved_requires_all_subunits() {
 
 #[test]
 fn batch4_operon_proximity_ignores_raw_seq_id() {
-    use crate::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
+    use pvault_query::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
     use std::num::NonZeroU32;
 
     // Adjacent SeqIds (0 and 1) with distant RefSeq serials must NOT inflate operon_pair_count
@@ -4825,7 +4834,7 @@ fn batch4_operon_proximity_ignores_raw_seq_id() {
         "audit_construct must not count distant RefSeq serials with adjacent SeqIds as operon-proximal"
     );
     let cf_rep = svc
-        .synthesize_colabfold(
+        .synthesize_colabfold_with_viability(
             &fasta,
             ColabFoldSearchMode::UnpairedAndPaired,
             NonZeroU32::new(16).expect("16"),
@@ -4859,7 +4868,7 @@ fn assert_short_metal_3d_corroborated_vs_rod(
         compact[idx] = place_atom_with_cb(cb);
     }
     let p3d_ok = build_synthetic_precomputed_3d(seq, compact, None);
-    let surf_ok = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_ok = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d_ok),
         pvault_core::types::PolypeptideSlice::full_length(seq),
         ConstructCompartmentIntent::Cytosolic,
@@ -4885,7 +4894,7 @@ fn assert_short_metal_3d_corroborated_vs_rod(
         spine_rod.refuted_3d_metal_spans
     );
     let surf_rod =
-        VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine(
+        crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts_with_spine(
             Some(&p3d_rod),
             pvault_core::types::PolypeptideSlice::full_length(seq),
             ConstructCompartmentIntent::Cytosolic,
@@ -4996,7 +5005,7 @@ fn batch5b_membrane_intent_suppresses_soluble_3di_surface_priors() {
         mem_priors.first()
     );
 
-    let surf_mem = VaultService::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+    let surf_mem = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
         Some(&p3d),
         pvault_core::types::PolypeptideSlice::full_length(&seq),
         ConstructCompartmentIntent::Membrane,
@@ -5092,7 +5101,7 @@ fn batch5b_structured_liability_motif_crop_and_protease_span() {
         .collect();
     let poly = pvault_core::types::PolypeptideSlice::full_length(&seq);
     let motifs = super::chain_eval::partition_chain_motifs(
-        &crate::prosite::scan_sequence_motifs(poly, None, false),
+        &pvault_query::prosite::scan_sequence_motifs(poly, None, false),
         &ContextualMotifContext {
             construct_slice: poly,
             intent: ConstructCompartmentIntent::Secreted,

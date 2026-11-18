@@ -2,6 +2,12 @@
 //! for `pvault_evaluate_construct` (`pvault_mcp::tools::construct_wire`).
 
 use crate::compaction::{MAX_MCP_RESPONSE_BYTES, ToolEnvelopeMode};
+use pvault_audit::{
+    ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditReportDto, ConstructColumnViolationDto,
+    ConstructDiagnosticItemDto, ConstructDomainSpanDto, ConstructNoveltyStatus,
+    ConstructTemplateMutationDto, OrthologBackupDto, SharedPdbAssemblyDto,
+    SynthesizedConstructVariantDto,
+};
 use pvault_core::biophysics::{
     ChemicalDegradationSiteDto, CleavageMatureProfileDto, ConstructCompartmentIntent,
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, InterDomainLinkerAuditDto,
@@ -11,12 +17,7 @@ use pvault_query::reader::{
     ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
     WindowedDmsReport,
 };
-use pvault_query::service::{
-    ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditReportDto, ConstructColumnViolationDto,
-    ConstructDiagnosticItemDto, ConstructDomainSpanDto, ConstructNoveltyStatus,
-    ConstructRescueReportDto, ConstructTemplateMutationDto, OrthologBackupDto,
-    SharedPdbAssemblyDto, SynthesizedConstructVariantDto,
-};
+use pvault_query::service::ConstructRescueReportDto;
 use serde::Serialize;
 use serde_json::Value;
 

@@ -1,10 +1,10 @@
 //! Metamorphic & coordinate-space property tests for `pvault_query::service::audit` (`RM-122` Wave 2).
 
 use super::*;
-use crate::reader::VaultReader;
 use proptest::prelude::*;
 use pvault_core::biophysics::{BiophysicsSummaryDto, ConstructPreFlightStatus};
 use pvault_core::types::{Residue, TopologyMode};
+use pvault_query::reader::VaultReader;
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::writer::VaultWriter;
 use pvault_test_utils::parse_stockholm_stream;
