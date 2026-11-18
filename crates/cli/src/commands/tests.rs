@@ -1,0 +1,297 @@
+//! Unit tests for `pvault` CLI ingest, inspect, and construct audit handlers.
+
+use super::audit::{build_cli_audit_report_and_json, format_audit_construct_text};
+use super::ingest_3d::cmd_merge_3d;
+use super::inspect::format_p3d_constituent_sources_text;
+use crate::{Merge3dArgs, ReferenceJoinCliOpts};
+use pvault_core::types::{
+    DatasetProvenance, LicenseKind, ProvenancePreset, Residue, StructureSource,
+    StructureSourceSummaryDto, TopologyMode,
+};
+use pvault_storage::writer::VaultWriter;
+use std::path::PathBuf;
+
+#[test]
+fn format_p3d_constituent_sources_renders_each_source_provenance_card() {
+    let sources = vec![
+        StructureSourceSummaryDto::from_source(
+            StructureSource::WwPdb,
+            LicenseKind::Cc0PublicDomain,
+            12_345,
+        ),
+        StructureSourceSummaryDto::from_source(
+            StructureSource::AfdbSwissProt,
+            LicenseKind::CcBy4Attribution,
+            542_378,
+        ),
+        StructureSourceSummaryDto::from_source(
+            StructureSource::AfdbProteome,
+            LicenseKind::CcBy4Attribution,
+            4_363,
+        ),
+        StructureSourceSummaryDto::from_source(
+            StructureSource::Scope40,
+            LicenseKind::Cc0PublicDomain,
+            15_177,
+        ),
+    ];
+
+    let rendered =
+        format_p3d_constituent_sources_text("Constituent 3D Dataset Provenance", &sources);
+    assert!(rendered.contains("Constituent 3D Dataset Provenance (4 sources):"));
+    assert!(rendered.contains(
+        "[1] pdb100: Worldwide Protein Data Bank (wwPDB / PDB100) (release pdb100, experimental, 12345 chains)"
+    ));
+    assert!(rendered.contains("URL:      https://www.wwpdb.org/"));
+    assert!(
+        rendered.contains("License:  CC0-1.0 (https://creativecommons.org/publicdomain/zero/1.0/)")
+    );
+    assert!(rendered.contains(
+        "[2] afdb_swissprot: AlphaFold Protein Structure Database Swiss-Prot (EMBL-EBI / Google DeepMind) (release v4, predicted, 542378 chains)"
+    ));
+    assert!(rendered.contains(
+        "[3] afdb_proteome: AlphaFold Protein Structure Database Reference Proteomes (EMBL-EBI / Google DeepMind) (release v4, predicted, 4363 chains)"
+    ));
+    assert!(rendered.contains(
+        "[4] scope40: SCOPe 2.08 Structural Classification of Proteins (UC Berkeley / LBNL) (release 2.08, experimental, 15177 chains)"
+    ));
+    assert!(rendered.contains("URL:      https://scop.berkeley.edu/"));
+    assert!(rendered.contains("Chandonia et al. (2022) Nucleic Acids Res. 50:D553-D559"));
+}
+
+fn write_test_cli_vault() -> (tempfile::TempDir, PathBuf) {
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let sto = "\
+# STOCKHOLM 1.0
+#=GF ID TestFam
+#=GF AC PF99999.1
+seq1/1-24 MKVLWALLVTFLAGACDEFGHIKL
+seq2/1-24 MKVLWALLVTFLAGACDEFGHIKM
+seq3/1-24 MKVLWALLVTFLAGACDEFGHIKN
+seq4/1-24 MKVLWALLVTFLBGACDEFGHIKQ
+//
+";
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("ingest stockholm");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("cli_audit.pvault");
+    writer.finish(&vault_path).expect("finish vault");
+    (tmp, vault_path)
+}
+
+fn default_audit_args(vault: PathBuf) -> crate::AuditArgs {
+    crate::AuditArgs {
+        vault,
+        cluster_id: None,
+        family: None,
+        construct_seq: None,
+        fasta: None,
+        intent: crate::CliCompartmentIntent::Cytosolic,
+        pairing: crate::CliPairingStrategy::Greedy,
+        batch_fasta: None,
+        dms_window: None,
+        max_active_cols: 48,
+        top_k: 8,
+        include_rescue: true,
+        output: None,
+        json: true,
+    }
+}
+
+#[test]
+fn cmd_audit_flattens_canonical_dto_and_supports_de_novo_and_multimer() {
+    let (_tmp, vault_path) = write_test_cli_vault();
+
+    // 1. Homologous single-chain construct flattens ConstructAuditReportDto with zero "audit" wrapper
+    let mut homolog_args = default_audit_args(vault_path.clone());
+    homolog_args.construct_seq = Some("MKVLWALLVTFLAGACDEFGHIKL".to_owned());
+    let (cid, _rep, val) =
+        build_cli_audit_report_and_json(&homolog_args, None).expect("homolog audit");
+    assert_eq!(cid, Some(0));
+    assert_eq!(val["cluster_id"].as_u64(), Some(0));
+    assert!(
+        val.get("audit").is_none(),
+        "legacy nested 'audit' wrapper must be absent"
+    );
+    assert!(
+        val.get("construct_topology").is_none(),
+        "legacy top-level 'construct_topology' shim must be absent"
+    );
+    assert_eq!(val["chains"].as_array().map(Vec::len), Some(1));
+    assert_eq!(val["chains"][0]["chain_id"].as_u64(), Some(1));
+    assert!(val["chains"][0].get("chain_index").is_none());
+    assert_eq!(val["chains"][0]["cluster_id"].as_u64(), Some(0));
+
+    // 2. De novo (<15% identity) construct succeeds without --cluster-id
+    let mut denovo_args = default_audit_args(vault_path.clone());
+    denovo_args.construct_seq = Some("WWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
+    let (denovo_cid, _denovo_rep, denovo_val) =
+        build_cli_audit_report_and_json(&denovo_args, None).expect("de novo audit");
+    assert_eq!(denovo_cid, None);
+    assert!(denovo_val.get("cluster_id").is_none());
+    assert_eq!(denovo_val["chains"].as_array().map(Vec::len), Some(1));
+
+    // 3. Multi-chain FASTA succeeds without --cluster-id
+    let mut multi_args = default_audit_args(vault_path);
+    multi_args.fasta =
+        Some(">subA\nMKVLWALLVTFLAGACDEFGHIKL\n>subB\nWWWWYYYYWWWWYYYYWWWWYYYY".to_owned());
+    let (multi_cid, _multi_rep, multi_val) =
+        build_cli_audit_report_and_json(&multi_args, None).expect("multimer audit");
+    assert_eq!(multi_cid, None);
+    assert_eq!(multi_val["chains"].as_array().map(Vec::len), Some(2));
+    assert_eq!(multi_val["chains"][0]["chain_id"].as_u64(), Some(1));
+    assert_eq!(multi_val["chains"][1]["chain_id"].as_u64(), Some(2));
+    assert_eq!(multi_val["chains"][0]["cluster_id"].as_u64(), Some(0));
+    assert!(multi_val["chains"][1]["cluster_id"].is_null());
+}
+
+#[test]
+fn cmd_audit_propagates_max_active_cols_and_validates_bounds() {
+    let (_tmp, vault_path) = write_test_cli_vault();
+    let mut args = default_audit_args(vault_path);
+    args.cluster_id = Some(0);
+    args.max_active_cols = 3;
+    let (_cid, _rep, val) = build_cli_audit_report_and_json(&args, None).expect("cluster audit");
+    assert!(
+        val.get("epistasis").is_none(),
+        "root epistasis must be removed in favor of chains[i].epistasis"
+    );
+    let active_cols = val["chains"][0]["epistasis"]["active_columns"]
+        .as_u64()
+        .expect("chains[0].epistasis.active_columns");
+    assert!(
+        active_cols <= 3,
+        "expected active_columns <= 3, got {active_cols}"
+    );
+
+    args.max_active_cols = 1;
+    let err =
+        build_cli_audit_report_and_json(&args, None).expect_err("max_active_cols=1 must fail");
+    assert!(err.to_string().contains("--max-active-cols"));
+}
+
+#[test]
+fn cmd_audit_formats_info_count_multimer_chain_attribution_and_clean_fitness() {
+    let (_tmp, vault_path) = write_test_cli_vault();
+    let mut multi_args = default_audit_args(vault_path);
+    multi_args.include_rescue = false;
+    multi_args.fasta = Some(
+        ">subA [COFACTOR=Zn(2+)]\nMKVLWALLVTFLAGACDEFGHIKW\n>subB\nMADEELLKKADEELLKKADEELLK"
+            .to_owned(),
+    );
+    let (multi_cid, multi_rep, multi_val) =
+        build_cli_audit_report_and_json(&multi_args, None).expect("multimer audit");
+    assert!(multi_val["info_count"].as_u64().unwrap_or(0) >= 1);
+    let rendered = format_audit_construct_text(&multi_args, multi_cid, &multi_rep);
+    assert!(
+        rendered.contains("info="),
+        "CLI banner must include info=<N>: {rendered}"
+    );
+    assert!(
+        rendered.contains("[Chain #1: subA]"),
+        "Multimer CLI diagnostics must attribute 1-based subunit header: {rendered}"
+    );
+    assert!(
+        rendered.contains("Chain #1 'subA'") && rendered.contains("Chain #2 'subB'"),
+        "Multimer CLI sections must use 1-based Chain #1 / Chain #2 headings: {rendered}"
+    );
+    assert!(
+        rendered.contains("ΔE_total =")
+            && rendered.contains("muts = 1")
+            && !rendered
+                .contains("ΔE_total = +0.00 (ΔE_indep = +0.00, ΔE_epistatic = +0.00, muts = 0"),
+        "CLI fitness line must format typed non-zero ΔE and muts=1 instead of zeroed keys: {rendered}"
+    );
+    assert!(
+        rendered.contains("Z(EPPS pH 8.5)="),
+        "CLI buffer line must render non-chelating EPPS pH 8.5 charge: {rendered}"
+    );
+}
+
+#[test]
+fn cmd_merge_3d_refresh_p3djoin_rebuilds_v6_and_skips_colabfold_envdb() {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, TaxId};
+    use pvault_query::service::{P3D_JOIN_VERSION, p3djoin_companion_path};
+    use pvault_storage::p3d::{P3dChainInput, StructureVaultWriter};
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sprot_path = tmp.path().join("sprot.pvault");
+    let env_path = tmp.path().join("colabfold_envdb_2023.pvault");
+    let p3d_path = tmp.path().join("structures.p3d");
+
+    let sto = "# STOCKHOLM 1.0\n#=GF ID SprotFam\n#=GF AC PF10001.1\nsp|P12345|TEST_HUMAN ACDEFGHIKLMNPQRSTVWY\n//\n";
+    let mut sw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| sw.add_cluster(c)).expect("parse");
+    sw.finish(&sprot_path).expect("finish sprot");
+
+    let mut ew = VaultWriter::new(TopologyMode::Monolithic).with_provenance(
+        DatasetProvenance::from_preset(ProvenancePreset::ColabFoldEnvDb, "2023"),
+    );
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| ew.add_cluster(c)).expect("parse");
+    ew.finish(&env_path).expect("finish envdb");
+
+    let res: Vec<Residue> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let angles = vec![(-1.05f32, -0.78f32, core::f32::consts::PI); res.len()];
+    let atoms = synthesize_ideal_backbone(&res, &angles);
+    let states_3di = extract_3di_sequence(&atoms);
+    let state0_frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).expect("frame");
+    let mut pw = StructureVaultWriter::new().with_spool_dir(tmp.path());
+    pw.add_chain(P3dChainInput {
+        accession: "P12345".to_owned(),
+        secondary_accession: Some("TEST_HUMAN".to_owned()),
+        description: "Test chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, 20).expect("span"),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 92,
+        col1_worst_quality_q: 88,
+        residues: res,
+        states_3di,
+        state0_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .expect("add chain");
+    pw.finish(&p3d_path).expect("finish p3d");
+
+    let args = Merge3dArgs {
+        input: Vec::new(),
+        output: p3d_path,
+        refresh_p3djoin: true,
+        vault: Vec::new(),
+        exclude_source: None,
+        sifts: None,
+        sifts_taxonomy: None,
+        reference: ReferenceJoinCliOpts {
+            speclist: None,
+            uniprot_dat: None,
+            no_reference_join: true,
+        },
+        json: true,
+    };
+    cmd_merge_3d(&args, 2).expect("refresh-p3djoin");
+
+    let sprot_sidecar = p3djoin_companion_path(&sprot_path);
+    assert!(sprot_sidecar.is_file(), "sprot.p3djoin must be created");
+    let raw = std::fs::read(&sprot_sidecar).expect("read sidecar");
+    assert_eq!(
+        u32::from_le_bytes(raw[8..12].try_into().expect("ver")),
+        P3D_JOIN_VERSION
+    );
+    assert!(
+        !p3djoin_companion_path(&env_path).exists(),
+        "ColabFoldEnvDb vault must be skipped during --refresh-p3djoin"
+    );
+}

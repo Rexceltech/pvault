@@ -1,8 +1,9 @@
 //! Homolog/3Di Search and Single-Vault/Federated Accession Lookup MCP Tools.
 
+use super::export_formats::{serialize_ranked_search_hits, serialize_wide_lookup_records};
 use super::formatting::{
     InlineLookupFormatOptions, Ranked3DiHit, RankedHomologHit, RankedSearchHits,
-    format_lookup_record_inline, serialize_ranked_search_hits, serialize_wide_lookup_records,
+    format_lookup_record_inline,
 };
 use super::{decode_seq_string, is_pvault_lookup_record};
 use crate::McpServer;

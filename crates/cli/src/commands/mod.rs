@@ -1,14 +1,19 @@
 //! Subcommand execution handlers for the `pvault` CLI.
 
 mod analysis;
-mod ingest_inspect;
+mod audit;
+mod ingest;
+mod ingest_3d;
 mod ingest_preflight;
+mod inspect;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use self::analysis::{cmd_asr, cmd_filter, cmd_lookup, cmd_msa};
-pub(crate) use self::ingest_inspect::{
-    cmd_audit, cmd_export_pdb, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect,
-    cmd_merge_3d, cmd_refresh_pdom, cmd_train_3di,
-};
+pub(crate) use self::audit::cmd_audit;
+pub(crate) use self::ingest::{cmd_ingest, cmd_ingest_taxonomy, cmd_refresh_pdom};
+pub(crate) use self::ingest_3d::{cmd_export_pdb, cmd_ingest_3d, cmd_merge_3d, cmd_train_3di};
+pub(crate) use self::inspect::cmd_inspect;
 
 use crate::ProvenanceCliOpts;
 use pvault_core::types::{DatasetProvenance, OwnedLicensePolicy, ProvenancePreset};
