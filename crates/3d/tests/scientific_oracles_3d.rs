@@ -782,7 +782,7 @@ fn test_3d_15_paired_antiparallel_beta_sheet_and_helix_c_term_core_protection() 
         .iter()
         .enumerate()
         .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos_1based: u16::try_from(i + 1).unwrap(),
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
             wt_residue: wt,
             aa_log2_odds: [0.5; 20],
             aa_freq_pct: [15; 20],
@@ -1486,7 +1486,7 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
         .iter()
         .enumerate()
         .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos_1based: u16::try_from(i + 1).unwrap(),
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
             wt_residue: wt,
             aa_log2_odds: [0.5; 20],
             aa_freq_pct: [15; 20],

@@ -833,6 +833,57 @@ impl<S> Span1<S> {
     pub const fn try_to_span0(self) -> Option<Span0<S>> {
         Some(self.to_span0())
     }
+
+    /// Shifts both `start` and `end` forward by `delta` (`0-based` sub-window offset),
+    /// returning `None` if `end + delta` would overflow `u16::MAX`.
+    #[inline]
+    #[must_use]
+    pub const fn checked_shift(self, delta: u16) -> Option<Self> {
+        let Some(s) = self.start.get().checked_add(delta) else {
+            return None;
+        };
+        let Some(e) = self.end.get().checked_add(delta) else {
+            return None;
+        };
+        Self::from_raw_1based(s, e)
+    }
+
+    /// Returns the number of overlapping `1-based` residues shared between `self` and `other`.
+    #[inline]
+    #[must_use]
+    pub const fn overlap_len_u16(self, other: Self) -> u16 {
+        let lo = if self.start.get() > other.start.get() {
+            self.start.get()
+        } else {
+            other.start.get()
+        };
+        let hi = if self.end.get() < other.end.get() {
+            self.end.get()
+        } else {
+            other.end.get()
+        };
+        if hi >= lo { (hi - lo) + 1 } else { 0 }
+    }
+
+    /// Returns `true` iff `self` and `other` share at least `min_overlap` residues.
+    #[inline]
+    #[must_use]
+    pub const fn overlaps_min_residues(self, other: Self, min_overlap: u16) -> bool {
+        let ov = self.overlap_len_u16(other);
+        ov > 0 && ov >= min_overlap
+    }
+
+    /// Returns `true` iff the overlap between `self` and `other` covers at least `min_pct`
+    /// (`0..=100`) of the shorter span (`overlap * 100 >= min(len_a, len_b) * min_pct`).
+    #[inline]
+    #[must_use]
+    pub const fn overlaps_shorter_pct(self, other: Self, min_pct: u8) -> bool {
+        let ov = self.overlap_len_u16(other) as u32;
+        let len_a = self.len_u16() as u32;
+        let len_b = other.len_u16() as u32;
+        let shorter = if len_a < len_b { len_a } else { len_b };
+        ov * 100 >= shorter * (min_pct as u32)
+    }
 }
 
 /// Inter-column insertion junction in match-column space `S` (`INV-TRANSITIVE-A3M-I0-1`).
@@ -1485,6 +1536,75 @@ impl AlignedCoreSpan {
             self.end_1based - self.start_1based + 1
         }
     }
+
+    /// Converts a non-empty aligned core span (`1 <= start_1based <= end_1based`) into a
+    /// validated [`MemberSpan1`], returning `None` on empty/all-gap `(0, 0)` spans.
+    #[inline]
+    #[must_use]
+    pub const fn as_member_span1(self) -> Option<MemberSpan1> {
+        MemberSpan1::from_raw_1based(self.start_1based, self.end_1based)
+    }
+}
+
+/// Flexible `1-based` construct mutagenesis window input accepting either canonical
+/// `{ "start": u16, "end": u16 }` (`Span1`) or legacy 2-element `[start, end]` arrays across
+/// MCP, REST, and WASM boundaries while serializing strictly as `{ "start": u16, "end": u16 }`.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MutagenesisSpanInput(pub ConstructSpan1);
+
+impl MutagenesisSpanInput {
+    /// Unwraps the validated [`ConstructSpan1`].
+    #[inline]
+    #[must_use]
+    pub const fn span(self) -> ConstructSpan1 {
+        self.0
+    }
+}
+
+impl From<ConstructSpan1> for MutagenesisSpanInput {
+    #[inline]
+    fn from(span: ConstructSpan1) -> Self {
+        Self(span)
+    }
+}
+
+impl From<MutagenesisSpanInput> for ConstructSpan1 {
+    #[inline]
+    fn from(input: MutagenesisSpanInput) -> Self {
+        input.0
+    }
+}
+
+impl Serialize for MutagenesisSpanInput {
+    fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MutagenesisSpanInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawInput {
+            Object { start: u16, end: u16 },
+            Pair([u16; 2]),
+        }
+        let (start, end) = match RawInput::deserialize(deserializer).map_err(|_| {
+            serde::de::Error::custom(
+                "scan_mutagenesis_span must be {\"start\": u16, \"end\": u16} or [start, end] with 1 <= start <= end <= 65535",
+            )
+        })? {
+            RawInput::Object { start, end } | RawInput::Pair([start, end]) => (start, end),
+        };
+        ConstructSpan1::from_raw_1based(start, end)
+            .map(Self)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "scan_mutagenesis_span requires 1 <= start <= end <= 65535 (got {start}..={end})"
+                ))
+            })
+    }
 }
 
 /// Exact 1-based member residue span `(member_start_1based, emitted_non_gap_len)` emitted during
@@ -1527,10 +1647,27 @@ impl EmittedRowSpan {
                 .checked_add(self.emitted_non_gap_len - 1)
         }
     }
+
+    /// Rebases `self` after stripping `leading_clipped` N-terminal and `trailing_clipped`
+    /// C-terminal target overhang residues (`INV-COLABFOLD-EXPANDALN-1`).
+    #[inline]
+    #[must_use]
+    pub const fn rebase_clipped(self, leading_clipped: u16, trailing_clipped: u16) -> Self {
+        let total_clipped = leading_clipped.saturating_add(trailing_clipped);
+        if self.emitted_non_gap_len <= total_clipped {
+            Self::EMPTY
+        } else {
+            Self {
+                member_start_1based: self.member_start_1based.saturating_add(leading_clipped),
+                emitted_non_gap_len: self.emitted_non_gap_len - total_clipped,
+            }
+        }
+    }
 }
 
 // Compile-time hardware niche assertions (`INV-COORD-NICHE-2B`).
 const _: () = {
+    assert!(core::mem::size_of::<Option<MutagenesisSpanInput>>() == 4);
     assert!(core::mem::size_of::<CanonicalPos0>() == 2);
     assert!(core::mem::size_of::<Option<CanonicalPos0>>() == 2);
     assert!(core::mem::size_of::<CanonicalPos1>() == 2);

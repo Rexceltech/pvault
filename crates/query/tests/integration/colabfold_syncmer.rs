@@ -66,7 +66,11 @@ fn test_multi_cluster_synthesis_and_zero_hit_fallback() {
     let bundle = reader.synthesize_query_msa(&q_spec).expect("synthesize");
     assert_eq!(bundle.matched_clusters.len(), 2);
     assert_eq!(bundle.member_slab.len(), 3);
-    let a3m_text = String::from_utf8(bundle.to_a3m_bytes()).expect("utf8");
+    let a3m_text =
+        String::from_utf8(bundle.to_wire_bytes(
+            pvault_query::colabfold::ColabFoldA3mWireFormat::StandaloneCardinalityA3m,
+        ))
+        .expect("utf8");
     assert!(a3m_text.starts_with("#40\t1\n>101\n"));
     assert!(!bundle.to_pdb70_m8_bytes().is_empty());
 
@@ -77,7 +81,11 @@ fn test_multi_cluster_synthesis_and_zero_hit_fallback() {
         .synthesize_query_msa(&zero_spec)
         .expect("zero fallback");
     assert!(zero_bundle.member_slab.is_empty());
-    let zero_a3m = String::from_utf8(zero_bundle.to_a3m_bytes()).expect("utf8");
+    let zero_a3m =
+        String::from_utf8(zero_bundle.to_wire_bytes(
+            pvault_query::colabfold::ColabFoldA3mWireFormat::StandaloneCardinalityA3m,
+        ))
+        .expect("utf8");
     assert_eq!(
         zero_a3m,
         "#40\t1\n>101\nWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW\n"
@@ -158,7 +166,11 @@ fn test_multimer_species_and_operon_pairing() {
         .synthesize_paired_msa(&operon_q)
         .expect("operon paired");
     assert_eq!(operon_paired.slab.len(), 2);
-    let pair_a3m = String::from_utf8(operon_paired.to_a3m_bytes()).expect("utf8");
+    let pair_a3m =
+        String::from_utf8(operon_paired.to_wire_bytes(
+            pvault_query::colabfold::ColabFoldA3mWireFormat::StandaloneCardinalityA3m,
+        ))
+        .expect("utf8");
     assert!(pair_a3m.contains("P20001/1-40\tP20002/1-40\tTaxID=562"));
 }
 

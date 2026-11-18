@@ -86,7 +86,9 @@ impl<S: VaultStorage> McpServer<S> {
         };
         let bundle = reader.synthesize_query_msa(&mc_query)?;
         let sequences_written = bundle.member_slab.len() + 1;
-        let a3m_bytes = bundle.to_a3m_bytes();
+        let a3m_bytes = bundle.to_wire_bytes(
+            pvault_query::colabfold::ColabFoldA3mWireFormat::StandaloneCardinalityA3m,
+        );
         let (out_path, download_url) =
             self.write_or_sink_artifact(ctx.params.output_path.as_deref(), a3m_bytes)?;
         Ok(json!({

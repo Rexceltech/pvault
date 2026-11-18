@@ -921,6 +921,14 @@ pub struct P3dStructuralSearchHitDto {
     pub query_end: u16,
     pub target_start: u16,
     pub target_end: u16,
+    #[serde(skip)]
+    pub aln_len: u32,
+    #[serde(skip)]
+    pub matches_1d: u16,
+    #[serde(skip)]
+    pub mismatches_1d: u16,
+    #[serde(skip)]
+    pub gap_opens: u16,
     pub cigar: String,
     pub tm_score: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

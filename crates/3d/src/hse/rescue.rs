@@ -58,10 +58,12 @@ pub fn propose_pross_surface_rescue(
     for i in 0..n {
         let spot = &hotspots[i];
         let prior = &priors[i];
+        let Some(construct_pos) = prior.construct_pos else {
+            continue;
+        };
         let qualifies_sap = spot.sap_8a >= SAP_8A_PATCH_THRESHOLD
             || (is_surface_hydrophobic_wt(prior.wt_residue) && spot.sap_8a >= 0.45);
-        if prior.construct_pos_1based == 0
-            || !prior.has_msa_coverage
+        if !prior.has_msa_coverage
             || prior.is_protected_site
             || prior.occupancy < 0.75
             || spot.hse_up > SURFACE_LIABILITY_HSE_UP_MAX
@@ -111,7 +113,7 @@ pub fn propose_pross_surface_rescue(
 
         if let Some((target_res, log2_odds, freq_pct, direct_delta_sap)) = best_target {
             proposals.push(ProssRescueMutationDto {
-                position_1based: prior.construct_pos_1based,
+                position_1based: construct_pos.get(),
                 wt_aa: prior.wt_residue.to_char(),
                 target_aa: target_res.to_char(),
                 wt_sap_8a: spot.sap_8a,
@@ -160,7 +162,10 @@ fn build_serp_substitutions(
     for &k_idx in keq_indices {
         let p = &priors[k_idx];
         let spot = &hotspots[k_idx];
-        let pos = p.construct_pos_1based;
+        let Some(pos_typed) = p.construct_pos else {
+            continue;
+        };
+        let pos = pos_typed.get();
         let wt_ch = p.wt_residue.to_char();
         let wt_idx = p.wt_residue.as_usize();
         let bm_wt = if wt_idx < 20 {
@@ -198,8 +203,8 @@ fn evaluate_serp_window(
     win_len: usize,
 ) -> Option<(f32, SerpPatchDto)> {
     let end = start + win_len;
-    let first_pos = inp.priors[start].construct_pos_1based;
-    if first_pos == 0 || !is_peptide_window_contiguous(inp.atoms, start, end - 1, inp.gap_runs) {
+    let first_pos = inp.priors[start].construct_pos?.get();
+    if !is_peptide_window_contiguous(inp.atoms, start, end - 1, inp.gap_runs) {
         return None;
     }
 
@@ -222,7 +227,7 @@ fn evaluate_serp_window(
         let prior = &inp.priors[idx];
         let rel_offset = u16::try_from(idx - start).unwrap_or(u16::MAX);
         let expected_pos = first_pos.saturating_add(rel_offset);
-        if prior.construct_pos_1based != expected_pos
+        if prior.construct_pos.map(pvault_core::types::Pos1::get) != Some(expected_pos)
             || prior.is_protected_site
             || spot.hse_up > HOTSPOT_HSE_UP_THRESHOLD
             || spot.quadrant == HotspotQuadrant::SurfaceHotspot
@@ -287,7 +292,7 @@ fn evaluate_serp_window(
         score,
         SerpPatchDto {
             start_1based: first_pos,
-            end_1based: inp.priors[end - 1].construct_pos_1based,
+            end_1based: inp.priors[end - 1].construct_pos?.get(),
             motif,
             mean_hse_up: mean_hse,
             mean_sap_8a: mean_sap,

@@ -10,6 +10,7 @@ pub mod morph;
 pub mod nerf;
 pub mod pdb_ingest;
 pub mod picking;
+pub mod projection;
 #[cfg(test)]
 mod proptest_se3;
 pub mod ribbon;
@@ -57,6 +58,9 @@ pub use crate::metrics::{
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
 pub use crate::nerf::PolymerGapRun;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist};
+pub use crate::projection::{
+    SceneAtomMsaMap, SceneDomainBrick, SceneMsaProjectionSpec, project_3d_scene_to_msa,
+};
 use crate::ribbon::{RibbonMesh, build_cartoon_ribbon_mesh};
 pub use crate::state3di::{extract_3di_descriptors_with_gaps, extract_3di_sequence_with_gaps};
 use crate::wire::WireColumnStat;

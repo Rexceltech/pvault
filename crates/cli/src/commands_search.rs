@@ -235,25 +235,23 @@ fn write_homolog_search_results(
     }
     if matches!(args.format, Some(CliOutputFormat::BlastM8)) {
         for c in &dto.clusters {
-            let q_span = if c.query_start > 0 && c.query_end >= c.query_start {
-                c.query_end - c.query_start + 1
+            let (aln_len, pident, mismatches, gap_opens) = if c.aln_len > 0 {
+                let pct = (f64::from(c.matches_1d) * 100.0) / f64::from(c.aln_len);
+                (c.aln_len, pct, u32::from(c.mismatches_1d), c.gap_opens)
             } else {
-                0
+                let q_span = c.query_end.saturating_sub(c.query_start).saturating_add(1);
+                let c_span = c
+                    .centroid_end
+                    .saturating_sub(c.centroid_start)
+                    .saturating_add(1);
+                let len = u32::from(q_span.max(c_span));
+                let mm = len * u32::from(100 - c.pct_id_to_query) / 100;
+                (len, f64::from(c.pct_id_to_query), mm, 0)
             };
-            let c_span = if c.centroid_start > 0 && c.centroid_end >= c.centroid_start {
-                c.centroid_end - c.centroid_start + 1
-            } else {
-                0
-            };
-            let aln_len = q_span.max(c_span);
-            let mismatches = u32::from(aln_len) * u32::from(100 - c.pct_id_to_query) / 100;
             writeln!(
                 out,
-                "query\t{}\t{:.1}\t{}\t{}\t0\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}",
+                "query\t{}\t{pident:.1}\t{aln_len}\t{mismatches}\t{gap_opens}\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}",
                 c.centroid_accession,
-                f32::from(c.pct_id_to_query),
-                aln_len,
-                mismatches,
                 c.query_start,
                 c.query_end,
                 c.centroid_start,
@@ -577,11 +575,16 @@ pub(crate) fn cmd_colabfold(
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("a3m"))
     {
-        std::fs::write(&args.output, &bundle.uniref_a3m)?;
+        let a3m_slice = if bundle.mode == ColabFoldSearchMode::PairedOnly {
+            bundle.pair_a3m.as_deref().unwrap_or(&bundle.uniref_a3m)
+        } else {
+            &bundle.uniref_a3m
+        };
+        std::fs::write(&args.output, a3m_slice)?;
         println!(
             "Wrote ColabFold A3M ({} chains, {} bytes) to {}",
             bundle.num_chains,
-            bundle.uniref_a3m.len(),
+            a3m_slice.len(),
             args.output.display()
         );
     } else {
@@ -684,31 +687,38 @@ mod tests {
             json: false,
         };
 
-        let make_hit = |acc: &str, qs: u16, qe: u16, cs: u16, ce: u16| HomologClusterHitDto {
-            vault: None,
-            cluster_id: 0,
-            family_name: None,
-            centroid_seq_id: 0,
-            centroid_accession: acc.to_owned(),
-            centroid_description: String::new(),
-            centroid_tax_id: None,
-            centroid_taxon_label: None,
-            alignment_score: 100,
-            bit_score: 48.5,
-            e_value: 1.0e-12,
-            pct_id_to_query: 100,
-            pct_id_aligned: 100,
-            core_pct_id: 100,
-            cov_query: 100,
-            cov_target: 100,
-            query_start: qs,
-            query_end: qe,
-            centroid_start: cs,
-            centroid_end: ce,
-            centroid_len: 20,
-            cigar: "20M".to_owned(),
-            member_count: 10,
-            has_3d: false,
+        let make_hit = |acc: &str, qs: u16, qe: u16, cs: u16, ce: u16| {
+            let len = qe.saturating_sub(qs).saturating_add(1);
+            HomologClusterHitDto {
+                vault: None,
+                cluster_id: 0,
+                family_name: None,
+                centroid_seq_id: 0,
+                centroid_accession: acc.to_owned(),
+                centroid_description: String::new(),
+                centroid_tax_id: None,
+                centroid_taxon_label: None,
+                alignment_score: 100,
+                bit_score: 48.5,
+                e_value: 1.0e-12,
+                pct_id_to_query: 100,
+                pct_id_aligned: 100,
+                core_pct_id: 100,
+                cov_query: 100,
+                cov_target: 100,
+                query_start: qs,
+                query_end: qe,
+                centroid_start: cs,
+                centroid_end: ce,
+                centroid_len: 20,
+                aln_len: u32::from(len),
+                matches_1d: len,
+                mismatches_1d: 0,
+                gap_opens: 0,
+                cigar: format!("{len}M"),
+                member_count: 10,
+                has_3d: false,
+            }
         };
 
         let dto = HomologSearchDto {

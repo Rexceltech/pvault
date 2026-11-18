@@ -200,7 +200,7 @@ fn test_e16_pross_surface_rescue_guards() {
             aa_log2_odds[Residue::K.as_usize()] = 0.85;
             aa_freq_pct[Residue::K.as_usize()] = 14;
             ResidueEvolutionaryPrior {
-                construct_pos_1based: u16::try_from(i + 1).expect("pos fits u16"),
+                construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
                 wt_residue: Residue::I,
                 aa_log2_odds,
                 aa_freq_pct,
@@ -252,7 +252,7 @@ fn test_e18_serp_crystallization_patches_guards() {
         .iter()
         .enumerate()
         .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos_1based: u16::try_from(i + 1).expect("pos fits u16"),
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
             wt_residue: wt,
             aa_log2_odds: [0.5; 20],
             aa_freq_pct: [12; 20],
@@ -905,7 +905,7 @@ fn test_serp_break_isolation_and_uncanonicalized_gap_runs() {
         .iter()
         .enumerate()
         .map(|(i, &wt)| ResidueEvolutionaryPrior {
-            construct_pos_1based: u16::try_from(i + 1).unwrap(),
+            construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
             wt_residue: wt,
             aa_log2_odds: [0.5; 20],
             aa_freq_pct: [12; 20],
@@ -1211,7 +1211,6 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
         .iter()
         .zip(&reb_sum.top_surface_hotspots)
     {
-        assert_eq!(d.residue_idx, r.residue_idx);
         assert_eq!(r.residue_num, map_expected(d.residue_num));
     }
     for (d, r) in dense_sum

@@ -329,6 +329,10 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
         query_end: 422,
         target_start: 1,
         target_end: 393,
+        aln_len: 393,
+        matches_1d: 365,
+        mismatches_1d: 28,
+        gap_opens: 0,
         cigar: "393M".to_owned(),
         tm_score: 0.94,
         superposed_rmsd_angstroms: Some(1.1),
@@ -369,7 +373,10 @@ fn wave1_pdb_novelty_coverage_gate_and_cofactor_helix_filter() {
             has_signal_peptide: false,
             sp_cleavage_pos: None,
             tm_helices: 0,
-            target_core_bounds: [1, u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX)],
+            target_core_bounds: pvault_core::types::ConstructSpan1::from_raw_1based(
+                1,
+                u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX),
+            ),
             mature_bounds_1based: [1, u16::try_from(sheet_seq.len()).unwrap_or(u16::MAX)],
             topology_spans: &[],
             atoms0: Some(&sheet_atoms),
@@ -406,7 +413,10 @@ fn build_test_dag1_chain_dto(dag1: &[Residue]) -> ChainViabilityDto {
             has_signal_peptide: bio.has_signal_peptide,
             sp_cleavage_pos: soluble_core_crop.signal_peptide_cleavage_pos,
             tm_helices: bio.tm_helices,
-            target_core_bounds: [1, u16::try_from(dag1.len()).unwrap_or(u16::MAX)],
+            target_core_bounds: pvault_core::types::ConstructSpan1::from_raw_1based(
+                1,
+                u16::try_from(dag1.len()).unwrap_or(u16::MAX),
+            ),
             mature_bounds_1based: [1, u16::try_from(dag1.len()).unwrap_or(u16::MAX)],
             topology_spans: &soluble_core_crop.topology_spans,
             atoms0: None,
@@ -1135,7 +1145,10 @@ fn wave2_partial_p3d_chain_local_span_full_construct_rescue_parity() {
             .map(|s| s.metal_coordinated_residues.as_slice()),
     });
     for (atom_idx, prior) in priors_full.iter().enumerate() {
-        assert_eq!(usize::from(prior.construct_pos_1based), 30 + atom_idx);
+        assert_eq!(
+            prior.construct_pos.map(|p| usize::from(p.get())),
+            Some(30 + atom_idx)
+        );
         assert_eq!(prior.wt_residue, fx.dag1[29 + atom_idx]);
     }
     let pross_full = pvault_3d::propose_pross_surface_rescue(
@@ -1194,7 +1207,10 @@ fn wave2_partial_p3d_chain_local_span_cropped_construct_rescue_parity() {
             .map(|s| s.metal_coordinated_residues.as_slice()),
     });
     for (atom_idx, prior) in priors_crop.iter().enumerate().take(391).skip(2) {
-        assert_eq!(usize::from(prior.construct_pos_1based), 1 + atom_idx);
+        assert_eq!(
+            prior.construct_pos.map(|p| usize::from(p.get())),
+            Some(1 + atom_idx)
+        );
         assert_eq!(prior.wt_residue, cropped_689[atom_idx]);
     }
     let pross_crop = pvault_3d::propose_pross_surface_rescue(
@@ -2005,6 +2021,10 @@ fn wave5_bipartite_monomer_template_rejection_and_colysis_ph_conflict() {
         query_end: 280,
         target_start: 1,
         target_end: 280,
+        aln_len: 280,
+        matches_1d: 134,
+        mismatches_1d: 146,
+        gap_opens: 0,
         cigar: "280M".to_owned(),
         tm_score: 0.82,
         superposed_rmsd_angstroms: Some(1.8),
@@ -3329,6 +3349,10 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
             centroid_end: ce,
             centroid_len: clen,
             member_count: 10,
+            aln_len: u32::from(qe.saturating_sub(qs).saturating_add(1)),
+            matches_1d: qe.saturating_sub(qs).saturating_add(1),
+            mismatches_1d: 0,
+            gap_opens: 0,
             cigar: String::new(),
             query_to_centroid: SequenceDelta {
                 start_pos: 0,

@@ -612,7 +612,7 @@ impl<S: VaultStorage> VaultService<S> {
         chain: &ParsedFastaChain,
         ctx: DomainEvalChainContext<'_>,
         spine: &PrecomputedChainSpine,
-        target_core_bounds: [u16; 2],
+        target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
     ) -> ChainDomainsAndLinkers {
         let matched_sid = ctx.matched_seq_id.and_then(SeqId::new);
         let preferred_exact_sid = self.resolve_preferred_exact_chain_sid(
@@ -681,9 +681,10 @@ impl<S: VaultStorage> VaultService<S> {
             domain_slice,
             ca_coords.as_deref(),
         );
-        let [core_s, core_e] = target_core_bounds;
-        if core_e > 0 && core_s <= core_e {
-            linkers.retain(|lnk| lnk.start_1based >= core_s && lnk.end_1based <= core_e);
+        if let Some(core) = target_core_bounds {
+            linkers.retain(|lnk| {
+                lnk.start_1based >= core.start_1based() && lnk.end_1based <= core.end_1based()
+            });
         }
         let template_mutations =
             self.evaluate_chain_template_mutations(&chain.residues, ctx.matched_seq_id);

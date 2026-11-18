@@ -126,7 +126,7 @@ pub(super) struct ContextualMotifContext<'a> {
     pub(super) has_signal_peptide: bool,
     pub(super) sp_cleavage_pos: Option<u16>,
     pub(super) tm_helices: u8,
-    pub(super) target_core_bounds: [u16; 2],
+    pub(super) target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
     pub(super) mature_bounds_1based: [u16; 2],
     pub(super) topology_spans: &'a [TopologySpanDto],
     pub(super) atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
@@ -569,10 +569,10 @@ impl<S: VaultStorage> VaultService<S> {
             );
         bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
 
-        let target_core_bounds = [
+        let target_core_bounds = pvault_core::types::ConstructSpan1::from_raw_1based(
             cleavage_profile.target_core_start_1based,
             cleavage_profile.target_core_end_1based,
-        ];
+        );
         let mut motifs = partition_and_merge_chain_motifs(
             input,
             &bio,
@@ -1430,7 +1430,10 @@ pub(super) fn scan_and_partition_chain_motifs(
         has_signal_peptide,
         sp_cleavage_pos,
         tm_helices,
-        target_core_bounds: [cp.target_core_start_1based, cp.target_core_end_1based],
+        target_core_bounds: pvault_core::types::ConstructSpan1::from_raw_1based(
+            cp.target_core_start_1based,
+            cp.target_core_end_1based,
+        ),
         mature_bounds_1based: [cp.mature_start_1based, cp.mature_end_1based],
         topology_spans,
         atoms0: atoms0_slice,
@@ -1461,7 +1464,7 @@ struct SpineMotifPartitionSpec<'a> {
     has_signal_peptide: bool,
     sp_cleavage_pos: Option<u16>,
     tm_helices: u8,
-    target_core_bounds: [u16; 2],
+    target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
     mature_bounds_1based: [u16; 2],
     topology_spans: &'a [TopologySpanDto],
 }
@@ -1509,10 +1512,10 @@ fn partition_and_merge_chain_motifs(
     raw_cofactor_hints: Vec<String>,
     evo_3d: &ChainEvolutionaryAnd3dExtras,
 ) -> PartitionedChainMotifs {
-    let target_core_bounds = [
+    let target_core_bounds = pvault_core::types::ConstructSpan1::from_raw_1based(
         cleavage_profile.target_core_start_1based,
         cleavage_profile.target_core_end_1based,
-    ];
+    );
     let mature_bounds_1based = [
         cleavage_profile.mature_start_1based,
         cleavage_profile.mature_end_1based,
@@ -1642,8 +1645,6 @@ fn append_curated_liability_motifs(
     let purely_cytosolic = ctx.intent == ConstructCompartmentIntent::Cytosolic
         && !ctx.has_signal_peptide
         && ctx.tm_helices == 0;
-    let [core_s, core_e] = ctx.target_core_bounds;
-    let filter_core = core_e > 0 && core_s <= core_e;
 
     for hit in pvault_core::prosite::scan_curated_construct_liability_motifs(ctx.construct_slice) {
         if purely_cytosolic && hit.motif_id.is_secretory_compartment_only() {
@@ -1654,7 +1655,9 @@ fn append_curated_liability_motifs(
             continue;
         }
         let chosen_span = hit.spans.iter().find(|sp| {
-            if filter_core && (sp.start_pos < core_s || sp.end_pos > core_e) {
+            if let Some(core) = ctx.target_core_bounds
+                && (sp.start_pos < core.start_1based() || sp.end_pos > core.end_1based())
+            {
                 return false;
             }
             if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::FreeDithiolCx2c {
@@ -1763,19 +1766,19 @@ fn collect_matched_catalog_motif(
         {
             return;
         }
-        let [core_s, core_e] = ctx.target_core_bounds;
-        let first_core_span = if core_e > 0 && core_s <= core_e && !m.spans.is_empty() {
-            let Some(sp) = m
-                .spans
-                .iter()
-                .find(|sp| sp.start_pos >= core_s && sp.end_pos <= core_e)
-            else {
-                return;
+        let first_core_span =
+            if let Some(core) = ctx.target_core_bounds
+                && !m.spans.is_empty()
+            {
+                let Some(sp) = m.spans.iter().find(|sp| {
+                    sp.start_pos >= core.start_1based() && sp.end_pos <= core.end_1based()
+                }) else {
+                    return;
+                };
+                Some(sp)
+            } else {
+                m.spans.first()
             };
-            Some(sp)
-        } else {
-            m.spans.first()
-        };
         let span_suffix = first_core_span
             .map(|sp| format!(" [{}..={}]", sp.start_pos, sp.end_pos))
             .unwrap_or_default();
@@ -1831,8 +1834,9 @@ fn append_sea_autoproteolysis_if_eligible(
         }
         let start_1based = u16::try_from(i + 1).unwrap_or(u16::MAX);
         let end_1based = start_1based.saturating_add(4);
-        let [core_s, core_e] = ctx.target_core_bounds;
-        if core_e > 0 && core_s <= core_e && (start_1based < core_s || end_1based > core_e) {
+        if let Some(core) = ctx.target_core_bounds
+            && (start_1based < core.start_1based() || end_1based > core.end_1based())
+        {
             continue;
         }
         let overlaps_ploop = ploop_spans
@@ -2198,10 +2202,10 @@ fn build_cropped_core_chain_diagnostics(
     );
     rebase_cropped_cleavage_and_cap(&mut cropped_cp, &mut cropped_cap, crop_offset);
 
-    let cropped_core_bounds = [
+    let cropped_core_bounds = pvault_core::types::ConstructSpan1::from_raw_1based(
         cropped_cp.target_core_start_1based,
         cropped_cp.target_core_end_1based,
-    ];
+    );
     let cropped_chem = scan_target_core_chemical_liabilities_from_tracks(
         raw_residues,
         evo_meta.exposed_3d_mask,
@@ -2412,7 +2416,7 @@ fn subslice_3d_track<T>(opt: Option<&[T]>, s0: usize, e0: usize) -> Option<&[T]>
 fn scan_target_core_chemical_liabilities(
     residues: &[Residue],
     evo_3d: &ChainEvolutionaryAnd3dExtras,
-    target_core_bounds: [u16; 2],
+    target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
 ) -> Vec<ChemicalDegradationSiteDto> {
     scan_target_core_chemical_liabilities_from_tracks(
         residues,
@@ -2428,11 +2432,11 @@ fn scan_target_core_chemical_liabilities_from_tracks(
     exposed_3d_mask: Option<&[bool]>,
     structured_3d_core_mask: Option<&[bool]>,
     hse_up_per_residue: Option<&[u8]>,
-    target_core_bounds: [u16; 2],
+    target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
 ) -> Vec<ChemicalDegradationSiteDto> {
-    if target_core_bounds[1] > 0 && target_core_bounds[0] <= target_core_bounds[1] {
-        let core_s0 = usize::from(target_core_bounds[0].saturating_sub(1)).min(residues.len());
-        let core_e0 = usize::from(target_core_bounds[1])
+    if let Some(core) = target_core_bounds {
+        let core_s0 = core.start().to_0based().as_usize().min(residues.len());
+        let core_e0 = usize::from(core.end_1based())
             .min(residues.len())
             .max(core_s0);
         let offset = u16::try_from(core_s0).unwrap_or(u16::MAX);

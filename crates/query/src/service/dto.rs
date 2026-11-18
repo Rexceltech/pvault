@@ -514,6 +514,14 @@ pub struct HomologClusterHitDto {
     pub centroid_start: u16,
     pub centroid_end: u16,
     pub centroid_len: u16,
+    #[serde(skip)]
+    pub aln_len: u32,
+    #[serde(skip)]
+    pub matches_1d: u16,
+    #[serde(skip)]
+    pub mismatches_1d: u16,
+    #[serde(skip)]
+    pub gap_opens: u16,
     #[serde(default)]
     pub cigar: String,
     pub member_count: u32,

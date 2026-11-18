@@ -507,6 +507,84 @@ impl QueryPssmProfile {
         &self.local_comp_bias
     }
 
+    /// Evaluates a projected `.a3m` row over its aligned query core `[first_q_col ..= last_q_col]`
+    /// under the exact `QueryPssmProfile` + `LocalSlidingWindow20` + position-specific
+    /// [`Self::col_gap_penalty`] Gotoh objective (`INV-COLABFOLD-EXPANDALN-1`).
+    ///
+    /// - Terminal query `'-'` overhangs (`q < first_q_col`, `q > last_q_col`) and terminal
+    ///   lowercase target overhangs carry `0` penalty so multi-domain homologs with non-homologous
+    ///   flanking domains are never penalized at corners.
+    /// - Aligned uppercase residues at query column `q` add `PSSM[q, aa] + bias_Q[q]`.
+    /// - Internal query deletion runs `[q_s ..= q_e]` (`first_q_col < q_s <= q_e < last_q_col`)
+    ///   add `g_open(q_s) + sum_{q = q_s..=q_e} g_ext(q)`.
+    /// - Internal lowercase insertion runs of length `k >= 1` (whether immediately following an
+    ///   uppercase match or a `'-'` deletion run) index `col_gap_penalty` at the immediately
+    ///   preceding emitted query column `q_prev = emitted_q_cols - 1`
+    ///   (`first_q_col <= q_prev < last_q_col`), adding `g_open(q_prev) + k * g_ext(q_prev)`.
+    #[must_use]
+    pub fn score_a3m_row_gotoh(&self, a3m_row: &[u8]) -> i32 {
+        let q_len = self.len();
+        if q_len == 0 || a3m_row.is_empty() {
+            return 0;
+        }
+        let Some((first_q, last_q)) = find_aligned_query_col_bounds(a3m_row, q_len) else {
+            return 0;
+        };
+
+        let mut total_score = 0i32;
+        let mut emitted_q_cols = 0usize;
+        let mut in_del_run = false;
+        let mut idx = 0usize;
+        while idx < a3m_row.len() {
+            let b = a3m_row[idx];
+            if b.is_ascii_uppercase() {
+                let q = emitted_q_cols;
+                emitted_q_cols += 1;
+                in_del_run = false;
+                if q < q_len
+                    && let Some(res) = Residue::from_ascii(b)
+                {
+                    let sub = i32::from(self.rows[q][res.as_usize()]);
+                    let bias = i32::from(self.local_comp_bias.get(q).copied().unwrap_or(0));
+                    total_score = total_score.saturating_add(sub + bias);
+                }
+                idx += 1;
+            } else if b == b'-' {
+                let q = emitted_q_cols;
+                emitted_q_cols += 1;
+                if q > first_q && q < last_q {
+                    let gap = self.col_gap_penalty(q);
+                    if !in_del_run {
+                        total_score = total_score.saturating_add(i32::from(gap.gap_open));
+                        in_del_run = true;
+                    }
+                    total_score = total_score.saturating_add(i32::from(gap.gap_ext));
+                } else {
+                    in_del_run = false;
+                }
+                idx += 1;
+            } else if b.is_ascii_lowercase() {
+                let run_start = idx;
+                while idx < a3m_row.len() && a3m_row[idx].is_ascii_lowercase() {
+                    idx += 1;
+                }
+                if emitted_q_cols > first_q && emitted_q_cols <= last_q {
+                    let q_prev = emitted_q_cols - 1;
+                    let gap = self.col_gap_penalty(q_prev);
+                    let k = i32::try_from(idx - run_start).unwrap_or(i32::MAX);
+                    total_score = total_score
+                        .saturating_add(i32::from(gap.gap_open))
+                        .saturating_add(k.saturating_mul(i32::from(gap.gap_ext)));
+                    in_del_run = false;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+
+        total_score.max(0)
+    }
+
     /// Returns the precomputed unbiased column-outer vertical Farrar striped 16-bit SIMD profile
     /// (`INV-WAVE6-STRIPED-PSSM-DP-3`).
     #[inline]
@@ -1033,6 +1111,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
     let delta = extract_delta(cols);
     let (pct_id_aligned, cov_query, cov_target) =
         compute_alignment_stats(query.len(), centroid.len(), &delta);
+    let alignment = super::LocalCigarAlignment::from_sequence_delta(&delta);
 
     let mut aln = CentroidAlignment {
         score,
@@ -1041,13 +1120,34 @@ fn align_pssm_with_trace_into_scratch_with_options(
         core_pct_id: pct_id_aligned,
         cov_query,
         cov_target,
-        query_start: delta.start_pos,
+        alignment,
         query_to_centroid: delta,
     };
     if let Some(bins) = entropy_bins {
         aln.core_pct_id = aln.compute_core_pct_id(bins);
     }
     aln
+}
+
+#[inline]
+fn find_aligned_query_col_bounds(a3m_row: &[u8], q_len: usize) -> Option<(usize, usize)> {
+    let mut first_q = None;
+    let mut last_q = 0usize;
+    let mut q_col = 0usize;
+    for &b in a3m_row {
+        if b.is_ascii_uppercase() {
+            if q_col < q_len {
+                if first_q.is_none() {
+                    first_q = Some(q_col);
+                }
+                last_q = q_col;
+            }
+            q_col += 1;
+        } else if b == b'-' {
+            q_col += 1;
+        }
+    }
+    first_q.map(|fq| (fq, last_q))
 }
 
 #[cfg(test)]

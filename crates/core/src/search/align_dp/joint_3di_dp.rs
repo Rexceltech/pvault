@@ -2,13 +2,14 @@
 //! (`pvault_core::search::align_dp::joint_3di_dp`).
 
 use super::{
-    AlignerScratch, DpTraceState, GAP_EXTEND, GAP_OPEN, NEG_INF, OverhangMode, TRACE_EXTEND_E,
-    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_INSERT_IN_CENTROID,
+    AlignerScratch, DpTraceState, GAP_EXTEND, GAP_OPEN, LocalCigarAlignment, NEG_INF, OverhangMode,
+    TRACE_EXTEND_E, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TRACE_PRED_INSERT_IN_CENTROID,
     TRACE_PRED_MATCH_OR_SUB, TRACE_PREDECESSOR_MASK, TraceRowState, pack_trace_byte,
 };
 use crate::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
-use crate::types::{Residue, State3Di};
+use crate::types::{Construct, ModelAtom, Residue, Span1, State3Di};
 use core::fmt::Write as _;
+use core::num::NonZeroU32;
 
 /// Signed Gotoh alignment score returned by [`score_joint_1d_3di_into_scratch`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -379,11 +380,8 @@ pub struct Joint3DiAlignment {
     pub pct_id_3di: u8,
     pub cov_query: u8,
     pub cov_target: u8,
-    pub query_start: u16,
-    pub query_end: u16,
-    pub target_start: u16,
-    pub target_end: u16,
-    pub cigar: String,
+    /// Overhang-clipped MMseqs2-polarity alignment (`None` iff `aligned_pairs.is_empty()`).
+    pub alignment: Option<LocalCigarAlignment<Construct, ModelAtom>>,
     /// 0-based `(query_idx, target_idx)` paired residue indices across all aligned (`MatchOrSub`) columns,
     /// ready for Stage 3 Kabsch `TM-score` and `lDDT` evaluation.
     pub aligned_pairs: Vec<(u16, u16)>,
@@ -411,11 +409,7 @@ pub fn align_joint_1d_3di_into_scratch(
             pct_id_3di: 0,
             cov_query: 0,
             cov_target: 0,
-            query_start: 0,
-            query_end: 0,
-            target_start: 0,
-            target_end: 0,
-            cigar: String::new(),
+            alignment: None,
             aligned_pairs: Vec::new(),
         };
     }
@@ -438,10 +432,11 @@ pub fn align_joint_1d_3di_into_scratch(
         query_aa, query_3di, query_len, target, use_1d, weights, scratch,
     );
 
-    let (aligned_pairs, cigar) =
+    let (aligned_pairs, clipped_cigar) =
         traceback_joint_1d_3di(&scratch.trace[..trace_len], query_len, target_len, stride);
 
     let aligned_cols = aligned_pairs.len();
+    let has_1d_seqs = query_aa.len() >= query_len && target_aa.len() >= target_len;
     let mut matches_1d = 0usize;
     let mut matches_3di = 0usize;
     let mut comparable_3di_cols = 0usize;
@@ -456,12 +451,12 @@ pub fn align_joint_1d_3di_into_scratch(
                 matches_3di += 1;
             }
         }
-        if use_1d && query_aa[q_u] == target_aa[t_u] {
+        if has_1d_seqs && query_aa[q_u] == target_aa[t_u] {
             matches_1d += 1;
         }
     }
 
-    let raw_pct_1d = if use_1d {
+    let raw_pct_1d = if has_1d_seqs {
         (matches_1d * 100)
             .checked_div(aligned_cols)
             .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100))
@@ -475,7 +470,11 @@ pub fn align_joint_1d_3di_into_scratch(
     } else {
         raw_pct_1d
     };
-    let pct_id_1d = if use_1d { raw_pct_1d } else { pct_id_3di };
+    let pct_id_1d = if use_1d || has_1d_seqs {
+        raw_pct_1d
+    } else {
+        pct_id_3di
+    };
     let cov_query = (aligned_cols * 100)
         .checked_div(query_len)
         .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
@@ -483,17 +482,12 @@ pub fn align_joint_1d_3di_into_scratch(
         .checked_div(target_len)
         .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
 
-    let (query_start, query_end, target_start, target_end) =
-        if let (Some(&(fq, ft)), Some(&(lq, lt))) = (aligned_pairs.first(), aligned_pairs.last()) {
-            (
-                fq.saturating_add(1),
-                lq.saturating_add(1),
-                ft.saturating_add(1),
-                lt.saturating_add(1),
-            )
-        } else {
-            (0, 0, 0, 0)
-        };
+    let alignment = build_joint_local_cigar_alignment(
+        &aligned_pairs,
+        clipped_cigar,
+        matches_1d,
+        aligned_cols.saturating_sub(matches_1d),
+    );
 
     Joint3DiAlignment {
         score,
@@ -501,13 +495,35 @@ pub fn align_joint_1d_3di_into_scratch(
         pct_id_3di,
         cov_query,
         cov_target,
-        query_start,
-        query_end,
-        target_start,
-        target_end,
-        cigar,
+        alignment,
         aligned_pairs,
     }
+}
+
+struct ClippedCigarSummary {
+    cigar: String,
+    aln_len: u32,
+    gap_opens: u16,
+}
+
+#[inline]
+fn build_joint_local_cigar_alignment(
+    aligned_pairs: &[(u16, u16)],
+    clipped: Option<ClippedCigarSummary>,
+    matches_1d: usize,
+    mismatches_1d: usize,
+) -> Option<LocalCigarAlignment<Construct, ModelAtom>> {
+    let (&(fq, ft), &(lq, lt)) = (aligned_pairs.first()?, aligned_pairs.last()?);
+    let summary = clipped?;
+    Some(LocalCigarAlignment {
+        query_span: Span1::from_raw_1based(fq.checked_add(1)?, lq.checked_add(1)?)?,
+        target_span: Span1::from_raw_1based(ft.checked_add(1)?, lt.checked_add(1)?)?,
+        aln_len: NonZeroU32::new(summary.aln_len)?,
+        matches_1d: u16::try_from(matches_1d).unwrap_or(u16::MAX),
+        mismatches_1d: u16::try_from(mismatches_1d).unwrap_or(u16::MAX),
+        gap_opens: summary.gap_opens,
+        cigar: summary.cigar,
+    })
 }
 
 #[inline]
@@ -748,22 +764,34 @@ fn traceback_joint_1d_3di(
     query_len: usize,
     target_len: usize,
     stride: usize,
-) -> (Vec<(u16, u16)>, String) {
+) -> (Vec<(u16, u16)>, Option<ClippedCigarSummary>) {
     let mut i = query_len;
     let mut j = target_len;
     let mut state = DpTraceState::MatchOrSub;
     let mut aligned_pairs = Vec::with_capacity(query_len.min(target_len));
-    let mut ops_rev: Vec<char> = Vec::with_capacity(query_len + target_len);
+    let mut runs_rev: Vec<(char, u32)> = Vec::with_capacity(32);
+
+    let mut push_run_rev = |op_c: char| {
+        if let Some((prev_c, prev_n)) = runs_rev.last_mut()
+            && *prev_c == op_c
+        {
+            *prev_n = prev_n.saturating_add(1);
+            return;
+        }
+        runs_rev.push((op_c, 1));
+    };
 
     while i > 0 || j > 0 {
         if i == 0 {
             j -= 1;
-            ops_rev.push('I');
+            // Consumes target residue while query is at 0 => MMseqs2 'D'.
+            push_run_rev('D');
             continue;
         }
         if j == 0 {
             i -= 1;
-            ops_rev.push('D');
+            // Consumes query residue while target is at 0 => MMseqs2 'I'.
+            push_run_rev('I');
             continue;
         }
         let t = trace[i * stride + j];
@@ -777,7 +805,7 @@ fn traceback_joint_1d_3di(
                         reason = "query_len and target_len are capped at u16::MAX, so i and j fit in u16"
                     )]
                     aligned_pairs.push((i as u16, j as u16));
-                    ops_rev.push('M');
+                    push_run_rev('M');
                 }
                 TRACE_PRED_DELETE_FROM_QUERY => state = DpTraceState::DeleteFromQuery,
                 _ => state = DpTraceState::InsertInCentroid,
@@ -785,7 +813,8 @@ fn traceback_joint_1d_3di(
             DpTraceState::DeleteFromQuery => {
                 let stay_f = (t & TRACE_EXTEND_F) != 0;
                 i -= 1;
-                ops_rev.push('D');
+                // Consumes query residue without advancing target => MMseqs2 'I'.
+                push_run_rev('I');
                 if !stay_f {
                     state = DpTraceState::MatchOrSub;
                 }
@@ -793,7 +822,8 @@ fn traceback_joint_1d_3di(
             DpTraceState::InsertInCentroid => {
                 let stay_e = (t & TRACE_EXTEND_E) != 0;
                 j -= 1;
-                ops_rev.push('I');
+                // Consumes target residue without advancing query => MMseqs2 'D'.
+                push_run_rev('D');
                 if !stay_e {
                     state = DpTraceState::MatchOrSub;
                 }
@@ -802,24 +832,34 @@ fn traceback_joint_1d_3di(
     }
 
     aligned_pairs.reverse();
+    runs_rev.reverse();
 
-    let mut cigar = String::new();
-    let mut pending_op: Option<(char, u32)> = None;
-    for &op_c in ops_rev.iter().rev() {
-        if let Some((prev_c, prev_n)) = &mut pending_op {
-            if *prev_c == op_c {
-                *prev_n = prev_n.saturating_add(1);
-                continue;
-            }
-            let _ = write!(cigar, "{prev_n}{prev_c}");
+    let Some(first_m) = runs_rev.iter().position(|&(c, _)| c == 'M') else {
+        return (aligned_pairs, None);
+    };
+    let Some(last_m) = runs_rev.iter().rposition(|&(c, _)| c == 'M') else {
+        return (aligned_pairs, None);
+    };
+    let clipped_runs = &runs_rev[first_m..=last_m];
+    let mut cigar = String::with_capacity(clipped_runs.len() * 4);
+    let mut aln_len = 0u32;
+    let mut gap_opens = 0u16;
+    for &(op_c, count) in clipped_runs {
+        aln_len = aln_len.saturating_add(count);
+        if matches!(op_c, 'I' | 'D') {
+            gap_opens = gap_opens.saturating_add(1);
         }
-        pending_op = Some((op_c, 1));
-    }
-    if let Some((prev_c, prev_n)) = pending_op {
-        let _ = write!(cigar, "{prev_n}{prev_c}");
+        let _ = write!(cigar, "{count}{op_c}");
     }
 
-    (aligned_pairs, cigar)
+    (
+        aligned_pairs,
+        Some(ClippedCigarSummary {
+            cigar,
+            aln_len,
+            gap_opens,
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -863,7 +903,7 @@ mod tests {
         assert_eq!(sc_1_0, Some(JointDpScore(aln_1_0.score)));
         assert_eq!(sc_2_0, Some(JointDpScore(aln_2_0.score)));
         assert_eq!(aln_2_0.score, aln_1_0.score * 2);
-        assert_eq!(aln_2_0.cigar, aln_1_0.cigar);
+        assert_eq!(aln_2_0.alignment, aln_1_0.alignment);
         assert_eq!(aln_2_0.aligned_pairs, aln_1_0.aligned_pairs);
 
         let aln_1_2 =
@@ -878,7 +918,7 @@ mod tests {
         assert_eq!(sc_1_2, Some(JointDpScore(aln_1_2.score)));
         assert_eq!(sc_2_4, Some(JointDpScore(aln_2_4.score)));
         assert_eq!(aln_2_4.score, aln_1_2.score * 2);
-        assert_eq!(aln_2_4.cigar, aln_1_2.cigar);
+        assert_eq!(aln_2_4.alignment, aln_1_2.alignment);
         assert_eq!(aln_2_4.aligned_pairs, aln_1_2.aligned_pairs);
     }
 }

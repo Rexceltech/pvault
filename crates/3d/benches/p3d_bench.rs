@@ -325,7 +325,7 @@ fn bench_p3d(c: &mut Criterion) {
             .iter()
             .enumerate()
             .map(|(i, &wt)| ResidueEvolutionaryPrior {
-                construct_pos_1based: u16::try_from(i + 1).expect("pos fits u16"),
+                construct_pos: pvault_core::types::ConstructPos1::try_from_usize(i + 1),
                 wt_residue: wt,
                 aa_log2_odds: [1.2; 20],
                 aa_freq_pct: [15; 20],

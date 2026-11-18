@@ -40,17 +40,19 @@ pub use biophysics::{
     member_mw_deca_da, quantize_centroid_mean_res_mass, residue_charge_ph74,
     signal_peptide_cleavage_pos, signal_peptide_cleavage_pos_packed,
 };
-pub use types::{CanonicalSpan1, DomainLocusId, PolypeptideSlice, RawCanonicalDomainLocus};
+pub use types::{
+    CanonicalSpan1, DomainLocusId, MutagenesisSpanInput, PolypeptideSlice, RawCanonicalDomainLocus,
+};
 
 pub use search::{
     AlignerScratch, CentroidAlignment, CompositionBiasMode, DpPathStats, EValueThreshold,
-    KarlinAltschulStats, MultiQueryKmerScorer, MurphyGroup, PrefilterOutcome, PrefilterScore,
-    QueryKmerScorer, SYNCMER_BYPASS_QUERY_LEN, ScoringMode, SeqAlignmentOptions, SyncmerBucketId,
-    align_pssm_to_centroid_with_score_floor, align_pssm_to_scratch_target_with_score_floor,
-    align_query_to_centroid, align_query_to_centroid_with_options,
-    align_query_to_centroid_with_seq_options, align_query_to_centroid_with_threshold,
-    align_query_to_scratch_target_with_score_floor, compute_karlin_altschul_stats,
-    compute_local_composition_bias, extract_open_syncmers_packed_5bit,
-    extract_open_syncmers_residues, homolog_centroid_len_bounds, min_raw_score_for_e_value,
-    with_tls_aligner_scratch,
+    KarlinAltschulStats, LocalCigarAlignment, MultiQueryKmerScorer, MurphyGroup, PrefilterOutcome,
+    PrefilterScore, QueryKmerScorer, SYNCMER_BYPASS_QUERY_LEN, ScoringMode, SeqAlignmentOptions,
+    SyncmerBucketId, align_pssm_to_centroid_with_score_floor,
+    align_pssm_to_scratch_target_with_score_floor, align_query_to_centroid,
+    align_query_to_centroid_with_options, align_query_to_centroid_with_seq_options,
+    align_query_to_centroid_with_threshold, align_query_to_scratch_target_with_score_floor,
+    compute_karlin_altschul_stats, compute_local_composition_bias,
+    extract_open_syncmers_packed_5bit, extract_open_syncmers_residues, homolog_centroid_len_bounds,
+    min_raw_score_for_e_value, with_tls_aligner_scratch,
 };

@@ -7,10 +7,12 @@ pub use super::audit::{
     ConstructDiagnosticItemDto, OrthologBackupDto, SharedPdbAssemblyDto,
 };
 use crate::colabfold::{
-    ChainQuery, ColabFoldEnvMode, ColabFoldSearchMode, ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS,
-    DEFAULT_MAX_SEQS_PER_CLUSTER, MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery,
-    ParalogPairingStrategy, ParsedFastaChain, SynthesizedMsaBundle, SynthesizedPairedMsa,
-    TarArchiveEntry, VaultColabFoldExt, build_colabfold_tar_gz, parse_colabfold_fasta,
+    ChainQuery, ColabFoldA3mWireFormat, ColabFoldEnvMode, ColabFoldSearchMode,
+    ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
+    MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery, PairedMsaQuery, ParalogPairingStrategy,
+    ParsedFastaChain, SynthesizedMsaBundle, SynthesizedPairedMsa, TarArchiveEntry,
+    VaultColabFoldExt, build_colabfold_tar_gz, parse_colabfold_fasta,
+    resolve_disjoint_colabfold_query_ids, synthesize_paired_msa_with_precomputed,
 };
 use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit, VaultSearchExt};
 use crate::reader::{MsaHeaderFormat, MsaSubsamplingMode, StructureVaultSearchExt};
@@ -47,11 +49,32 @@ const MAX_ENV_SEED_CENTROIDS: usize = 64;
 const MAX_DIRECT_MEMBER_TEMPLATE_PROBES: usize = 64;
 
 struct PrimaryChainArtifacts {
-    uniref_a3m: Vec<u8>,
+    standalone_uniref_a3m: Vec<u8>,
+    tar_uniref_a3m: Vec<u8>,
     pdb70_m8: Vec<u8>,
     template_cifs: Vec<(String, Vec<u8>)>,
     primary_bundles: Vec<SynthesizedMsaBundle>,
     per_chain_hits: ChainStructuralHitCsr,
+}
+
+struct EnvChainArtifacts {
+    standalone_env_a3m: Vec<u8>,
+    tar_env_a3m: Vec<u8>,
+}
+
+struct PairedChainArtifacts {
+    standalone_pair_a3m: Vec<u8>,
+    tar_pair_a3m: Vec<u8>,
+    paired_msa: SynthesizedPairedMsa,
+}
+
+struct PairedSynthesisInput<'a> {
+    parsed_chains: &'a [ParsedFastaChain],
+    disjoint_q_ids: &'a [u32],
+    primary_clusters: &'a ChainClusterHitCsr,
+    primary_bundles: &'a [SynthesizedMsaBundle],
+    opts: ColabFoldSynthesisOptions,
+    capped_max_seqs: NonZeroU32,
 }
 
 struct ChainTemplateArtifacts {
@@ -147,6 +170,11 @@ impl ChainClusterHitCsr {
         self.offsets.push(self.entries.len() as u32);
     }
 
+    #[inline]
+    pub(super) fn num_chains(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
     pub(super) fn hits_for_chain(&self, chain_idx: usize) -> &[TransitiveClusterHit] {
         let Some(&start) = self.offsets.get(chain_idx) else {
             return &[];
@@ -199,11 +227,103 @@ impl ChainSeedCentroidCsr {
     }
 }
 
+/// Homology-gated (`>= 50%` 1D identity, `>= 70%` query coverage) `3Di` structural seed projected
+/// from `ModelAtom` into `Construct` coordinates via [`pvault_core::types::FrameProjection`] (`INV-3DI-SEED-PROJECTION-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectedQuery3DiSeed(Vec<pvault_core::types::State3Di>);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProjectedSeedRankKey {
+    matches_1d: usize,
+    aligned_pairs: usize,
+    is_experimental: bool,
+    inv_chain_id: core::cmp::Reverse<u32>,
+}
+
+impl ProjectedQuery3DiSeed {
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &[pvault_core::types::State3Di] {
+        &self.0
+    }
+
+    pub(crate) fn select_best(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        query_residues: &[Residue],
+        candidate_cids: impl IntoIterator<Item = P3dChainId>,
+    ) -> Option<Self> {
+        if query_residues.is_empty() {
+            return None;
+        }
+        let p3d_view = p3d.index_view();
+        let soa = p3d_view.soa_3d();
+        let mut seen = HashSet::new();
+        let mut best: Option<(ProjectedSeedRankKey, Vec<pvault_core::types::State3Di>)> = None;
+
+        for cid in candidate_cids {
+            if !seen.insert(cid) {
+                continue;
+            }
+            let Ok(seed_aa) = p3d.unpack_chain_residues(cid) else {
+                continue;
+            };
+            let Ok(seed_3di) = p3d.unpack_chain_3di(cid) else {
+                continue;
+            };
+            if seed_aa.is_empty() || seed_aa.len() != seed_3di.len() {
+                continue;
+            }
+            let proj = pvault_core::types::FrameProjection::<
+                pvault_core::types::ModelAtom,
+                pvault_core::types::Construct,
+            >::build(&seed_aa, query_residues);
+            let aligned_pairs = proj.aligned_pair_count();
+            if aligned_pairs == 0 {
+                continue;
+            }
+            let query_cov_pct = (aligned_pairs * 100) / query_residues.len();
+            if query_cov_pct < 70 {
+                continue;
+            }
+            let mut matches_1d = 0usize;
+            let mut projected = Vec::with_capacity(query_residues.len());
+            for (q_idx, &q_aa) in query_residues.iter().enumerate() {
+                if let Some(atom_pos) = proj.project_back_raw_0based(q_idx) {
+                    let a_idx = atom_pos.as_usize();
+                    if seed_aa[a_idx] == q_aa {
+                        matches_1d += 1;
+                    }
+                    projected.push(seed_3di[a_idx]);
+                } else {
+                    projected.push(pvault_core::types::State3Di::Unknown);
+                }
+            }
+            let pct_id_1d = (matches_1d * 100) / aligned_pairs;
+            if pct_id_1d < 50 {
+                continue;
+            }
+            let is_experimental = soa
+                .source(cid.get() as usize)
+                .is_some_and(StructureSource::is_experimental);
+            let key = ProjectedSeedRankKey {
+                matches_1d,
+                aligned_pairs,
+                is_experimental,
+                inv_chain_id: core::cmp::Reverse(cid.get()),
+            };
+            if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+                best = Some((key, projected));
+            }
+        }
+        best.map(|(_, v)| Self(v))
+    }
+}
+
 /// Domain seed for fallback `search_3di_homologs` template resolution.
 enum ColabFoldTemplateSearchSeed {
-    /// Unpacked Section 3 `State3Di` profile from a direct `.p3d` chain match whose length equals `query_residues.len()`.
-    StructuralProfile(Vec<pvault_core::types::State3Di>),
-    /// No length-matched direct `.p3d` chain was found; fallback search uses `BySequenceOnly`.
+    /// Homology-gated, frame-projected `State3Di` profile guaranteed `len() == query_residues.len()`.
+    StructuralProfile(ProjectedQuery3DiSeed),
+    /// No homologous `.p3d` chain passed the `>= 50%` 1D identity / `>= 70%` coverage gate; fallback uses `BySequenceOnly`.
     SequenceOnly,
 }
 
@@ -350,17 +470,27 @@ impl<S: VaultStorage> VaultService<S> {
     pub fn synthesize_colabfold_with_options(
         &self,
         fasta_q: &str,
-        opts: ColabFoldSynthesisOptions,
+        mut opts: ColabFoldSynthesisOptions,
     ) -> anyhow::Result<ColabFoldArchiveBundle> {
         let parsed_chains = parse_colabfold_fasta(fasta_q)?;
         let num_chains = parsed_chains.len();
+        if opts.mode == ColabFoldSearchMode::PairedOnly {
+            if num_chains < 2 {
+                anyhow::bail!(
+                    "PairedOnly mode requires at least 2 protein chains, got {num_chains}"
+                );
+            }
+            opts.template_mode = ColabFoldTemplateMode::Disabled;
+            opts.env_mode = ColabFoldEnvMode::PrimaryOnly;
+        }
+        let disjoint_q_ids = resolve_disjoint_colabfold_query_ids(&parsed_chains);
         let capped_max_seqs = NonZeroU32::new(opts.max_seqs.get().min(MAX_COLABFOLD_MSA_ROWS))
             .unwrap_or(NonZeroU32::MIN);
 
         let want_unpaired = matches!(
             opts.mode,
             ColabFoldSearchMode::UnpairedOnly | ColabFoldSearchMode::UnpairedAndPaired
-        ) || num_chains == 1;
+        );
         let want_env = want_unpaired
             && opts.env_mode == ColabFoldEnvMode::IncludeEnvDb
             && !self.env_vaults.is_empty();
@@ -374,8 +504,9 @@ impl<S: VaultStorage> VaultService<S> {
             )
         };
 
-        let (mut primary, env_a3m) = self.synthesize_primary_and_env_artifacts(
+        let (primary, env_artifacts) = self.synthesize_primary_and_env_artifacts(
             &parsed_chains,
+            &disjoint_q_ids,
             &primary_clusters,
             &per_chain_seeds,
             opts,
@@ -383,27 +514,28 @@ impl<S: VaultStorage> VaultService<S> {
         )?;
 
         // Synthesize paired MSA strictly on the primary reader (`INV-PAIRING-PRIMARY-ONLY`)
-        let (pair_a3m, paired_msa_opt) = self.synthesize_paired_a3m(
-            &parsed_chains,
-            opts.mode,
+        let paired_artifacts = self.synthesize_paired_a3m(&PairedSynthesisInput {
+            parsed_chains: &parsed_chains,
+            disjoint_q_ids: &disjoint_q_ids,
+            primary_clusters: &primary_clusters,
+            primary_bundles: &primary.primary_bundles,
+            opts,
             capped_max_seqs,
-            opts.pairing_strategy,
-            opts.pass_mode,
-            &mut primary.uniref_a3m,
-        )?;
+        })?;
 
         let viability = self.build_complex_viability_report(
             &parsed_chains,
             &primary_clusters,
             &primary.primary_bundles,
             &primary.per_chain_hits,
-            paired_msa_opt.as_ref(),
+            paired_artifacts.as_ref().map(|p| &p.paired_msa),
         );
 
         let tarball_gz = Self::package_colabfold_tarball(
-            &primary.uniref_a3m,
-            env_a3m.as_deref(),
-            pair_a3m.as_deref(),
+            opts.mode,
+            &primary.tar_uniref_a3m,
+            env_artifacts.as_ref().map(|e| e.tar_env_a3m.as_slice()),
+            paired_artifacts.as_ref().map(|p| p.tar_pair_a3m.as_slice()),
             &primary.pdb70_m8,
             &primary.template_cifs,
         )?;
@@ -413,9 +545,9 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(ColabFoldArchiveBundle {
             mode: opts.mode,
             num_chains,
-            uniref_a3m: primary.uniref_a3m,
-            env_a3m,
-            pair_a3m,
+            uniref_a3m: primary.standalone_uniref_a3m,
+            env_a3m: env_artifacts.map(|e| e.standalone_env_a3m),
+            pair_a3m: paired_artifacts.map(|p| p.standalone_pair_a3m),
             pdb70_m8: primary.pdb70_m8,
             template_cifs: primary.template_cifs,
             tarball_gz,
@@ -426,15 +558,16 @@ impl<S: VaultStorage> VaultService<S> {
     fn synthesize_primary_and_env_artifacts(
         &self,
         parsed_chains: &[ParsedFastaChain],
+        disjoint_q_ids: &[u32],
         primary_clusters: &ChainClusterHitCsr,
         per_chain_seeds: &ChainSeedCentroidCsr,
         opts: ColabFoldSynthesisOptions,
         capped_max_seqs: NonZeroU32,
-    ) -> anyhow::Result<(PrimaryChainArtifacts, Option<Vec<u8>>)> {
+    ) -> anyhow::Result<(PrimaryChainArtifacts, Option<EnvChainArtifacts>)> {
         let want_unpaired = matches!(
             opts.mode,
             ColabFoldSearchMode::UnpairedOnly | ColabFoldSearchMode::UnpairedAndPaired
-        ) || parsed_chains.len() == 1;
+        );
         let want_env = want_unpaired
             && opts.env_mode == ColabFoldEnvMode::IncludeEnvDb
             && !self.env_vaults.is_empty();
@@ -443,6 +576,7 @@ impl<S: VaultStorage> VaultService<S> {
                 || {
                     self.expand_and_finalize_primary_chains(
                         parsed_chains,
+                        disjoint_q_ids,
                         primary_clusters,
                         opts,
                         want_unpaired,
@@ -452,6 +586,7 @@ impl<S: VaultStorage> VaultService<S> {
                 || {
                     self.synthesize_env_a3m(
                         parsed_chains,
+                        disjoint_q_ids,
                         per_chain_seeds,
                         capped_max_seqs,
                         opts.subsampling,
@@ -464,6 +599,7 @@ impl<S: VaultStorage> VaultService<S> {
             (
                 self.expand_and_finalize_primary_chains(
                     parsed_chains,
+                    disjoint_q_ids,
                     primary_clusters,
                     opts,
                     want_unpaired,
@@ -517,6 +653,7 @@ impl<S: VaultStorage> VaultService<S> {
     fn expand_and_finalize_primary_chains(
         &self,
         parsed_chains: &[ParsedFastaChain],
+        disjoint_q_ids: &[u32],
         primary_clusters: &ChainClusterHitCsr,
         opts: ColabFoldSynthesisOptions,
         want_unpaired: bool,
@@ -544,6 +681,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
         Ok(self.finalize_primary_chain_artifacts(
             parsed_chains,
+            disjoint_q_ids,
             primary_bundles,
             want_unpaired,
             opts.template_mode,
@@ -553,29 +691,36 @@ impl<S: VaultStorage> VaultService<S> {
     fn finalize_primary_chain_artifacts(
         &self,
         parsed_chains: &[ParsedFastaChain],
+        disjoint_q_ids: &[u32],
         primary_bundles: Vec<SynthesizedMsaBundle>,
         want_unpaired: bool,
         template_mode: ColabFoldTemplateMode,
     ) -> PrimaryChainArtifacts {
-        let mut uniref_a3m = Vec::new();
+        let mut standalone_uniref_a3m = Vec::new();
+        let mut tar_uniref_a3m = Vec::new();
         if want_unpaired {
-            for bundle in &primary_bundles {
-                let chain_a3m = bundle.to_a3m_bytes();
-                if !uniref_a3m.is_empty() {
-                    uniref_a3m.push(b'\0');
-                }
-                uniref_a3m.extend_from_slice(&chain_a3m);
+            for (chain_idx, bundle) in primary_bundles.iter().enumerate() {
+                let q_id = disjoint_q_ids.get(chain_idx).copied().unwrap_or_else(|| {
+                    101u32.saturating_add(u32::try_from(chain_idx).unwrap_or(0))
+                });
+                let standalone_bytes =
+                    bundle.to_wire_bytes(ColabFoldA3mWireFormat::StandaloneCardinalityA3m);
+                standalone_uniref_a3m.extend_from_slice(&standalone_bytes);
+                let tar_bytes = bundle.to_tar_nul_section_bytes(q_id);
+                tar_uniref_a3m.extend_from_slice(&tar_bytes);
             }
         }
 
         let templates = self.synthesize_templates_for_chains(
             parsed_chains,
+            disjoint_q_ids,
             &primary_bundles,
             want_unpaired,
             template_mode,
         );
         PrimaryChainArtifacts {
-            uniref_a3m,
+            standalone_uniref_a3m,
+            tar_uniref_a3m,
             pdb70_m8: templates.pdb70_m8,
             template_cifs: templates.template_cifs,
             primary_bundles,
@@ -586,6 +731,7 @@ impl<S: VaultStorage> VaultService<S> {
     fn synthesize_templates_for_chains(
         &self,
         parsed_chains: &[ParsedFastaChain],
+        disjoint_q_ids: &[u32],
         primary_bundles: &[SynthesizedMsaBundle],
         want_unpaired: bool,
         template_mode: ColabFoldTemplateMode,
@@ -602,8 +748,12 @@ impl<S: VaultStorage> VaultService<S> {
 
         let Some(ref p3d) = self.structure_vault else {
             if want_unpaired {
-                for bundle in primary_bundles {
-                    pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes());
+                for (idx, bundle) in primary_bundles.iter().enumerate() {
+                    let q_id = disjoint_q_ids
+                        .get(idx)
+                        .copied()
+                        .unwrap_or_else(|| 101u32.saturating_add(u32::try_from(idx).unwrap_or(0)));
+                    pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes_for_query_id(q_id));
                 }
             }
             return ChainTemplateArtifacts {
@@ -615,7 +765,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(parsed_chains.len());
         for (idx, chain) in parsed_chains.iter().enumerate() {
-            let q_id = chain
+            let acc_hint = chain
                 .header
                 .split_ascii_whitespace()
                 .next()
@@ -627,7 +777,7 @@ impl<S: VaultStorage> VaultService<S> {
             };
             per_chain_hits.push_chain_hits(self.resolve_p3d_template_hits(
                 p3d,
-                q_id,
+                acc_hint,
                 &chain.residues,
                 msa_bundle,
             ));
@@ -638,16 +788,16 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         let mut bundle_state = ColabFoldTemplateBundleState::default();
-        for (idx, chain) in parsed_chains.iter().enumerate() {
+        for idx in 0..parsed_chains.len() {
             let hits = per_chain_hits.hits_for_chain(idx);
-            let q_id = chain
-                .header
-                .split_ascii_whitespace()
-                .next()
-                .unwrap_or("query");
+            let q_id = disjoint_q_ids
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| 101u32.saturating_add(u32::try_from(idx).unwrap_or(0)));
+            let q_id_str = q_id.to_string();
             let emitted = Self::emit_p3d_templates_for_chain(
                 p3d,
-                q_id,
+                &q_id_str,
                 hits,
                 template_mode,
                 &mut pdb70_m8,
@@ -657,7 +807,7 @@ impl<S: VaultStorage> VaultService<S> {
                 && want_unpaired
                 && let Some(bundle) = primary_bundles.get(idx)
             {
-                pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes());
+                pdb70_m8.extend_from_slice(&bundle.to_pdb70_m8_bytes_for_query_id(q_id));
             }
         }
 
@@ -676,11 +826,12 @@ impl<S: VaultStorage> VaultService<S> {
     fn synthesize_env_a3m(
         &self,
         parsed_chains: &[ParsedFastaChain],
+        disjoint_q_ids: &[u32],
         per_chain_seeds: &ChainSeedCentroidCsr,
         capped_max_seqs: NonZeroU32,
         subsampling: MsaSubsamplingMode,
         pass_mode: HomologSearchPassMode,
-    ) -> anyhow::Result<Vec<u8>> {
+    ) -> anyhow::Result<EnvChainArtifacts> {
         let max_env_rows = capped_max_seqs.get() as usize;
         let env_pass_mode = match pass_mode {
             HomologSearchPassMode::SinglePassFast => HomologSearchPassMode::SinglePassFast,
@@ -690,7 +841,8 @@ impl<S: VaultStorage> VaultService<S> {
                 HomologSearchPassMode::ThreePassIterative
             }
         };
-        let mut env_a3m = Vec::new();
+        let mut standalone_env_a3m = Vec::new();
+        let mut tar_env_a3m = Vec::new();
         for (chain_idx, chain) in parsed_chains.iter().enumerate() {
             let ext_seeds = per_chain_seeds.seeds_for_chain(chain_idx);
             let mut merged_bundle: Option<SynthesizedMsaBundle> = None;
@@ -732,32 +884,34 @@ impl<S: VaultStorage> VaultService<S> {
                 bundle.member_slab.truncate_rows(max_env_rows);
                 bundle.member_slab =
                     crate::reader::subsample_exported_a3m_slab(bundle.member_slab, subsampling);
-                let chain_a3m = bundle.to_a3m_bytes();
-                if !env_a3m.is_empty() {
-                    env_a3m.push(b'\0');
-                }
-                env_a3m.extend_from_slice(&chain_a3m);
+                let q_id = disjoint_q_ids.get(chain_idx).copied().unwrap_or_else(|| {
+                    101u32.saturating_add(u32::try_from(chain_idx).unwrap_or(0))
+                });
+                let standalone_bytes =
+                    bundle.to_wire_bytes(ColabFoldA3mWireFormat::StandaloneCardinalityA3m);
+                standalone_env_a3m.extend_from_slice(&standalone_bytes);
+                let tar_bytes = bundle.to_tar_nul_section_bytes(q_id);
+                tar_env_a3m.extend_from_slice(&tar_bytes);
             }
         }
-        Ok(env_a3m)
+        Ok(EnvChainArtifacts {
+            standalone_env_a3m,
+            tar_env_a3m,
+        })
     }
 
     fn synthesize_paired_a3m(
         &self,
-        parsed_chains: &[ParsedFastaChain],
-        mode: ColabFoldSearchMode,
-        capped_max_seqs: NonZeroU32,
-        pairing_strategy: ParalogPairingStrategy,
-        pass_mode: HomologSearchPassMode,
-        uniref_a3m: &mut Vec<u8>,
-    ) -> anyhow::Result<(Option<Vec<u8>>, Option<SynthesizedPairedMsa>)> {
+        input: &PairedSynthesisInput<'_>,
+    ) -> anyhow::Result<Option<PairedChainArtifacts>> {
+        let parsed_chains = input.parsed_chains;
         if parsed_chains.len() < 2
             || !matches!(
-                mode,
+                input.opts.mode,
                 ColabFoldSearchMode::PairedOnly | ColabFoldSearchMode::UnpairedAndPaired
             )
         {
-            return Ok((None, None));
+            return Ok(None);
         }
         let borrowed_chains: Vec<ChainQuery<'_>> = parsed_chains
             .iter()
@@ -775,17 +929,36 @@ impl<S: VaultStorage> VaultService<S> {
             chains: &borrowed_chains,
             min_centroid_pct_id: Percentage::new(20).unwrap_or(Percentage::ZERO),
             max_clusters_per_chain: DEFAULT_MAX_CLUSTERS,
-            max_paired_rows: capped_max_seqs,
-            strategy: pairing_strategy,
+            max_paired_rows: input.capped_max_seqs,
+            strategy: input.opts.pairing_strategy,
             header_format: MsaHeaderFormat::Accession,
-            pass_mode,
+            pass_mode: input.opts.pass_mode,
         };
-        let paired = self.reader.synthesize_paired_msa(&pair_spec)?;
-        let pair_bytes = paired.to_a3m_bytes();
-        if uniref_a3m.is_empty() {
-            uniref_a3m.clone_from(&pair_bytes);
-        }
-        Ok((Some(pair_bytes), Some(paired)))
+        let n_primary = input.primary_clusters.num_chains();
+        let hit_slices: Vec<&[TransitiveClusterHit]> = (0..parsed_chains.len().min(n_primary))
+            .map(|idx| input.primary_clusters.hits_for_chain(idx))
+            .collect();
+        let precomputed_hits =
+            (hit_slices.len() == parsed_chains.len()).then_some(hit_slices.as_slice());
+        let pssm_refs: Vec<Option<&pvault_core::search::QueryPssmProfile>> = input
+            .primary_bundles
+            .iter()
+            .map(|b| b.query_pssm.as_deref())
+            .collect();
+        let paired_msa = synthesize_paired_msa_with_precomputed(
+            &self.reader,
+            &pair_spec,
+            precomputed_hits,
+            &pssm_refs,
+        )?;
+        let standalone_pair_a3m =
+            paired_msa.to_wire_bytes(ColabFoldA3mWireFormat::StandaloneCardinalityA3m);
+        let tar_pair_a3m = paired_msa.to_tar_nul_sections_bytes(input.disjoint_q_ids);
+        Ok(Some(PairedChainArtifacts {
+            standalone_pair_a3m,
+            tar_pair_a3m,
+            paired_msa,
+        }))
     }
 
     fn build_complex_viability_report(
@@ -812,12 +985,28 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn package_colabfold_tarball(
+        mode: ColabFoldSearchMode,
         uniref_a3m: &[u8],
         env_a3m: Option<&[u8]>,
         pair_a3m: Option<&[u8]>,
         pdb70_m8: &[u8],
         template_cifs: &[(String, Vec<u8>)],
     ) -> anyhow::Result<Bytes> {
+        let manifest_sh = b"#!/bin/sh\n# Synthesized by pvault ColabFold engine\n";
+        if mode == ColabFoldSearchMode::PairedOnly {
+            let tar_entries = [
+                TarArchiveEntry {
+                    filename: "pair.a3m",
+                    payload: pair_a3m.unwrap_or(&[]),
+                },
+                TarArchiveEntry {
+                    filename: "pair.sh",
+                    payload: manifest_sh,
+                },
+            ];
+            return build_colabfold_tar_gz(&tar_entries);
+        }
+
         let mut tar_entries = Vec::with_capacity(5 + template_cifs.len());
         tar_entries.push(TarArchiveEntry {
             filename: "uniref.a3m",
@@ -845,7 +1034,6 @@ impl<S: VaultStorage> VaultService<S> {
                 payload: cif_bytes,
             });
         }
-        let manifest_sh = b"#!/bin/sh\n# Synthesized by pvault ColabFold engine\n";
         tar_entries.push(TarArchiveEntry {
             filename: "alis_2302.sh",
             payload: manifest_sh,
@@ -1058,55 +1246,28 @@ impl<S: VaultStorage> VaultService<S> {
         msa_bundle: Option<&SynthesizedMsaBundle>,
         direct_cids: &[P3dChainId],
     ) -> ColabFoldTemplateSearchSeed {
-        let target_len = query_residues.len();
-        let try_unpack_len_matched = |cid: P3dChainId| {
-            p3d.unpack_chain_3di(cid)
-                .ok()
-                .filter(|s3di| s3di.len() == target_len)
-        };
-        if let Some(s3di) = direct_cids.iter().copied().find_map(try_unpack_len_matched) {
-            return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
-        }
-        let query_len_u16 = u16::try_from(target_len).unwrap_or(u16::MAX);
-        for cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
-            query_residues,
-        ))) {
-            if let Some(s3di) = try_unpack_len_matched(cid) {
-                return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
-            }
-        }
-        for cid in p3d.resolve_matching_chain_ids_for_accession(q_id, query_len_u16) {
-            if let Some(s3di) = try_unpack_len_matched(cid) {
-                return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
-            }
-        }
+        let query_len_u16 = u16::try_from(query_residues.len()).unwrap_or(u16::MAX);
+        let min_seed_len = ((query_len_u16.saturating_mul(7)) / 10).max(1);
+        let mut candidate_cids: Vec<P3dChainId> = Vec::with_capacity(direct_cids.len() + 32);
+        candidate_cids.extend_from_slice(direct_cids);
+        candidate_cids.extend(
+            p3d.resolve_join(CrossTableJoinKey::BySeqHash(SeqHash64::compute(
+                query_residues,
+            ))),
+        );
+        candidate_cids.extend(p3d.resolve_matching_chain_ids_for_accession(q_id, min_seed_len));
         if let Some(bundle) = msa_bundle {
             for c_hit in bundle.matched_clusters.iter().take(16) {
                 if let Ok(c_acc) = self.reader.metadata().get_accession(c_hit.centroid_seq_id) {
-                    for cid in p3d.resolve_matching_chain_ids_for_accession(&c_acc, query_len_u16) {
-                        if let Some(s3di) = try_unpack_len_matched(cid) {
-                            return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
-                        }
-                    }
+                    candidate_cids
+                        .extend(p3d.resolve_matching_chain_ids_for_accession(&c_acc, min_seed_len));
                 }
             }
         }
-        // Fallback: if a direct candidate chain has a near-full-length 3Di profile (within ±6 residues of target_len),
-        // adapt it to `target_len` (padding missing terminal residues with `State3Di::Unknown`) so Stage-0
-        // `Syncmer3DiIndex` shortlisting remains active when crystal structures have minor terminal indels.
-        for &cid in direct_cids {
-            if let Ok(mut s3di) = p3d.unpack_chain_3di(cid)
-                && s3di.len().abs_diff(target_len) <= 6
-            {
-                if s3di.len() > target_len {
-                    s3di.truncate(target_len);
-                } else if s3di.len() < target_len {
-                    s3di.resize(target_len, pvault_core::types::State3Di::Unknown);
-                }
-                return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
-            }
+        match ProjectedQuery3DiSeed::select_best(p3d, query_residues, candidate_cids) {
+            Some(seed) => ColabFoldTemplateSearchSeed::StructuralProfile(seed),
+            None => ColabFoldTemplateSearchSeed::SequenceOnly,
         }
-        ColabFoldTemplateSearchSeed::SequenceOnly
     }
 
     pub(super) fn resolve_p3d_template_hits(
@@ -1177,7 +1338,7 @@ impl<S: VaultStorage> VaultService<S> {
                 ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
                     P3dStructuralQueryInput::BySequenceAnd3Di {
                         residues: query_residues,
-                        states_3di,
+                        states_3di: states_3di.as_slice(),
                         query_frame: None,
                     }
                 }
@@ -1255,11 +1416,8 @@ impl<S: VaultStorage> VaultService<S> {
         let mut search_seed =
             self.resolve_query_3di_seed(p3d, q_id, query_residues, None, &direct_cids);
         if matches!(search_seed, ColabFoldTemplateSearchSeed::SequenceOnly) {
-            search_seed = self.resolve_audit_3di_seed_from_clusters(
-                p3d,
-                query_residues.len(),
-                matched_clusters,
-            );
+            search_seed =
+                self.resolve_audit_3di_seed_from_clusters(p3d, query_residues, matched_clusters);
         }
         let seed_3di_slice = match search_seed {
             ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
@@ -1287,7 +1445,7 @@ impl<S: VaultStorage> VaultService<S> {
                 ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
                     P3dStructuralQueryInput::BySequenceAnd3Di {
                         residues: query_residues,
-                        states_3di,
+                        states_3di: states_3di.as_slice(),
                         query_frame: None,
                     }
                 }
@@ -1315,40 +1473,27 @@ impl<S: VaultStorage> VaultService<S> {
     fn resolve_audit_3di_seed_from_clusters(
         &self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-        target_len: usize,
+        query_residues: &[Residue],
         matched_clusters: &[TransitiveClusterHit],
     ) -> ColabFoldTemplateSearchSeed {
-        let adapt_seed = |cid: P3dChainId| -> Option<Vec<pvault_core::types::State3Di>> {
-            let mut s3di = p3d.unpack_chain_3di(cid).ok()?;
-            if s3di.len().abs_diff(target_len) > 6 {
-                return None;
-            }
-            if s3di.len() > target_len {
-                s3di.truncate(target_len);
-            } else if s3di.len() < target_len {
-                s3di.resize(target_len, pvault_core::types::State3Di::Unknown);
-            }
-            Some(s3di)
-        };
         let view = self.reader.index_view();
-        for (idx, c_hit) in matched_clusters.iter().take(4).enumerate() {
-            if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id)
-                && let Some(s3di) = adapt_seed(p3d_entry.chain_id)
-            {
-                return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
+        let mut candidate_cids: Vec<P3dChainId> = Vec::with_capacity(36);
+        for c_hit in matched_clusters.iter().take(4) {
+            if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id) {
+                candidate_cids.push(p3d_entry.chain_id);
             }
-            if idx < 4 {
-                for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(8) {
-                    if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
-                        && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
-                        && let Some(s3di) = adapt_seed(p3d_entry.chain_id)
-                    {
-                        return ColabFoldTemplateSearchSeed::StructuralProfile(s3di);
-                    }
+            for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(8) {
+                if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
+                    && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
+                {
+                    candidate_cids.push(p3d_entry.chain_id);
                 }
             }
         }
-        ColabFoldTemplateSearchSeed::SequenceOnly
+        match ProjectedQuery3DiSeed::select_best(p3d, query_residues, candidate_cids) {
+            Some(seed) => ColabFoldTemplateSearchSeed::StructuralProfile(seed),
+            None => ColabFoldTemplateSearchSeed::SequenceOnly,
+        }
     }
 
     fn collect_audit_direct_p3d_candidates(
@@ -1485,23 +1630,20 @@ impl<S: VaultStorage> VaultService<S> {
             .entry((template_id.clone(), pdb_chain_id.clone()))
             .or_insert(cid);
 
-        let fident = f32::from(hit.pct_id_1d.max(hit.pct_id_3di)) / 100.0;
-        let aln_len = u32::from(t_end.saturating_sub(t_start).saturating_add(1).max(1));
-        let mismatches = (aln_len * u32::from(100u8.saturating_sub(hit.pct_id_1d))) / 100;
+        if hit.aln_len == 0 || hit.cigar.is_empty() {
+            return false;
+        }
+        let aln_len = hit.aln_len;
+        let fident = f64::from(hit.matches_1d) / f64::from(aln_len);
+        let mismatches = hit.mismatches_1d;
+        let gap_opens = hit.gap_opens;
         let q_start = hit.query_start.max(1);
         let q_end = hit.query_end.max(q_start);
-        let fallback_cigar;
-        let cigar_str = if hit.cigar.is_empty() {
-            fallback_cigar = format!("{aln_len}M");
-            fallback_cigar.as_str()
-        } else {
-            hit.cigar.as_str()
-        };
 
         let _ = writeln!(
             state.m8_text,
-            "{q_id}\t{template_id}_{pdb_chain_id}\t{fident:.3}\t{aln_len}\t{mismatches}\t0\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{:.1}\t{cigar_str}",
-            hit.e_value, hit.bit_score
+            "{q_id}\t{template_id}_{pdb_chain_id}\t{fident:.3}\t{aln_len}\t{mismatches}\t{gap_opens}\t{q_start}\t{q_end}\t{t_start}\t{t_end}\t{:.2e}\t{:.1}\t{}",
+            hit.e_value, hit.bit_score, hit.cigar
         );
         true
     }
@@ -1964,6 +2106,10 @@ mod tests {
             query_end: 50,
             target_start: 1,
             target_end: 50,
+            aln_len: 50,
+            matches_1d: 40,
+            mismatches_1d: 10,
+            gap_opens: 0,
             cigar: "50M".to_owned(),
             tm_score: 0.85,
             superposed_rmsd_angstroms: Some(1.0),
@@ -2011,6 +2157,10 @@ mod tests {
             query_end: 100,
             target_start: 1,
             target_end: 100,
+            aln_len: 100,
+            matches_1d: 85,
+            mismatches_1d: 15,
+            gap_opens: 0,
             cigar: "100M".to_owned(),
             tm_score: 0.90,
             superposed_rmsd_angstroms: Some(1.1),
@@ -2168,6 +2318,10 @@ mod tests {
             query_end: q_end,
             target_start: t_start,
             target_end: t_end,
+            aln_len: u32::from(len),
+            matches_1d: (len * 85) / 100,
+            mismatches_1d: len.saturating_sub((len * 85) / 100),
+            gap_opens: 0,
             cigar: format!("{len}M"),
             tm_score: 0.85,
             superposed_rmsd_angstroms: Some(1.0),
@@ -2346,5 +2500,280 @@ mod tests {
         assert!(text.contains(" A 1 120 ? ") && text.contains(" 139 TYR A CA 1\n"));
         assert!(text.contains(" B 2 1 ? ") && text.contains(" 1 ALA B CA 1\n"));
         assert!(text.contains(" B 2 80 ? ") && text.contains(" 80 TYR B CA 1\n"));
+    }
+
+    fn build_1aps_test_chain_input(
+        acc: &str,
+        res: Vec<Residue>,
+        phi_psi: (f32, f32),
+        src: StructureSource,
+    ) -> pvault_storage::p3d::format::P3dChainInput {
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{CanonicalSpan0, TaxId};
+
+        let len = res.len();
+        let angles = vec![(phi_psi.0, phi_psi.1, std::f32::consts::PI); len];
+        let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&res, &angles);
+        let states_3di = extract_3di_sequence(&atoms);
+        let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None).expect("frame");
+        pvault_storage::p3d::format::P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: acc.to_owned(),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(len).expect("u16")).expect("span"),
+            resolution: pvault_core::types::ExperimentalResolution::from_hundredths(170),
+            source: src,
+            col0_quality_q: 35,
+            col1_worst_quality_q: 40,
+            residues: res,
+            states_3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn projected_query_3di_seed_1aps_rejects_equal_length_decoy_and_emits_exact_m8() {
+        use pvault_core::types::State3Di;
+        use pvault_storage::p3d::writer::StructureVaultWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core_97 = "SYEIKNVADGYADIKGVNTFDVVWGKVRGPAYFKLQPGDTVTVEADKIGPEAYQKLIKDGKVTFEVKPGSKFTIEAKDGPAAYKKLVKDGKVTFEVK";
+        let q_98: Vec<Residue> = format!("M{core_97}")
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let decoy_98 = vec![Residue::W; 98];
+        let mut crystal_97: Vec<Residue> =
+            core_97.bytes().filter_map(Residue::from_ascii).collect();
+        for idx in [10, 20, 30] {
+            crystal_97[idx] = Residue::H;
+        }
+
+        let p3d_path = dir.path().join("seed_1aps.p3d");
+        let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+        writer
+            .add_chain(build_1aps_test_chain_input(
+                "DECOY_98",
+                decoy_98,
+                (-1.1, -0.7),
+                StructureSource::WwPdb,
+            ))
+            .expect("decoy");
+        writer
+            .add_chain(build_1aps_test_chain_input(
+                "1APS_A",
+                crystal_97,
+                (-2.1, 2.3),
+                StructureSource::WwPdb,
+            ))
+            .expect("1aps");
+        writer.finish(&p3d_path).expect("finish");
+        let p3d = StructureVaultReader::open_path(&p3d_path).expect("open");
+
+        let cid_decoy = p3d.resolve_matching_chain_ids_for_accession("DECOY_98", 1)[0];
+        let cid_1aps = p3d.resolve_matching_chain_ids_for_accession("1APS_A", 1)[0];
+        assert!(ProjectedQuery3DiSeed::select_best(&p3d, &q_98, [cid_decoy]).is_none());
+
+        let seed_ab = ProjectedQuery3DiSeed::select_best(&p3d, &q_98, [cid_decoy, cid_1aps])
+            .expect("1aps selected");
+        let seed_ba = ProjectedQuery3DiSeed::select_best(&p3d, &q_98, [cid_1aps, cid_decoy])
+            .expect("1aps selected");
+        assert_eq!(seed_ab, seed_ba);
+        assert_eq!(seed_ab.as_slice().len(), 98);
+        assert_eq!(seed_ab.as_slice()[0], State3Di::Unknown);
+
+        let hits = p3d.evaluate_direct_template_candidates_with_3di(
+            &q_98,
+            Some(seed_ab.as_slice()),
+            &[cid_1aps],
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (
+                hits[0].query_start,
+                hits[0].query_end,
+                hits[0].target_start,
+                hits[0].target_end,
+                hits[0].aln_len,
+                hits[0].matches_1d,
+                hits[0].mismatches_1d,
+                hits[0].gap_opens,
+                hits[0].cigar.as_str(),
+            ),
+            (2, 98, 1, 97, 97, 94, 3, 0, "97M")
+        );
+
+        let mut m8_buf = Vec::new();
+        let mut st = ColabFoldTemplateBundleState::default();
+        assert!(
+            VaultService::<pvault_storage::backend::LocalMmapStorage>::emit_p3d_templates_for_chain(
+                &p3d,
+                "101",
+                &hits,
+                ColabFoldTemplateMode::M8Only,
+                &mut m8_buf,
+                &mut st,
+            )
+        );
+        let cols: Vec<&str> = std::str::from_utf8(&m8_buf)
+            .expect("utf8")
+            .trim()
+            .split('\t')
+            .collect();
+        assert_eq!(
+            [
+                cols[0], cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8],
+                cols[9], cols[12]
+            ],
+            [
+                "101", "1aps_A", "0.969", "97", "3", "0", "2", "98", "1", "97", "97M"
+            ]
+        );
+    }
+
+    fn parse_test_ustar_gz(tar_gz: &[u8]) -> Vec<(String, Vec<u8>)> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let mut dec = GzDecoder::new(tar_gz);
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw).expect("gunzip");
+        let mut entries = Vec::new();
+        let mut pos = 0usize;
+        while pos + 512 <= raw.len() {
+            let hdr = &raw[pos..pos + 512];
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+            let name_end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            let name = std::str::from_utf8(&hdr[..name_end]).unwrap().to_owned();
+            let size_str = std::str::from_utf8(&hdr[124..135]).unwrap().trim();
+            let size = usize::from_str_radix(size_str, 8).unwrap_or(0);
+            let data_start = pos + 512;
+            let data = raw[data_start..data_start + size].to_vec();
+            entries.push((name, data));
+            pos = data_start + size.div_ceil(512) * 512;
+        }
+        entries
+    }
+
+    fn build_overhanging_multimer_test_service(
+        dir: &std::path::Path,
+    ) -> anyhow::Result<VaultService<pvault_storage::backend::LocalMmapStorage>> {
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::io::Cursor;
+        use std::sync::Arc;
+
+        let vault_path = dir.join("cf_sim.pvault");
+        let p3d = build_colabfold_test_p3d(dir);
+        let sto = concat!(
+            "# STOCKHOLM 1.0\n#=GF ID FamA\n#=GF AC PF30001.1\n",
+            "#=GS P10001/1-36 OS Homo sapiens (OX=9606)\n",
+            "#=GS P20001/1-36 OS Escherichia coli (OX=562)\n",
+            "P00001/1-36 GGGACDEFGHIKLMNPQRSTVWYACDEFGHIKLDDD\n",
+            "P10001/1-36 GGGACDEFGHIKLMNPQRSTVWYACDEFGHIKVDDD\n",
+            "P20001/1-36 GGGACDEFGHIKLMNPQRSTVWYACDEFGHIKADDD\n//\n",
+            "# STOCKHOLM 1.0\n#=GF ID FamB\n#=GF AC PF30002.1\n",
+            "#=GS P10002/1-36 OS Homo sapiens (OX=9606)\n",
+            "#=GS P20002/1-36 OS Escherichia coli (OX=562)\n",
+            "Q00001/1-36 SSSMNPQRSTVWYACDEFGHIKLMNPQRSTVWYEEE\n",
+            "P10002/1-36 SSSMNPQRSTVWYACDEFGHIKLMNPQRSTVWMEEE\n",
+            "P20002/1-36 SSSMNPQRSTVWYACDEFGHIKLMNPQRSTVWNEEE\n//\n",
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&vault_path)?;
+        let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+        Ok(VaultService::new(reader).with_structure_vault(Arc::new(p3d)))
+    }
+
+    fn assert_a3m_has_no_lowercase_overhangs(a3m_bytes: &[u8]) {
+        assert!(!a3m_bytes.contains(&0));
+        let text = std::str::from_utf8(a3m_bytes).expect("utf8");
+        for line in text.lines() {
+            if !line.starts_with('>') && !line.starts_with('#') {
+                assert!(
+                    !line.bytes().any(|b| b.is_ascii_lowercase()),
+                    "Unaligned flanking overhangs must be clipped: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn colabfold_tarball_batch_py_simulation_paired_only_and_zero_nul_in_standalone_bundles()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let svc = build_overhanging_multimer_test_service(dir.path())?;
+        let cap = NonZeroU32::new(100).unwrap();
+
+        assert!(
+            svc.synthesize_colabfold(
+                ">101\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n",
+                ColabFoldSearchMode::PairedOnly,
+                cap,
+                ParalogPairingStrategy::BestIdentity,
+            )
+            .is_err()
+        );
+
+        let colliding_q =
+            ">102\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n>chainB\nMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n";
+        let pair_only = svc.synthesize_colabfold(
+            colliding_q,
+            ColabFoldSearchMode::PairedOnly,
+            cap,
+            ParalogPairingStrategy::BestIdentity,
+        )?;
+        assert!(pair_only.uniref_a3m.is_empty() && pair_only.pdb70_m8.is_empty());
+        assert!(pair_only.template_cifs.is_empty());
+        assert_a3m_has_no_lowercase_overhangs(pair_only.pair_a3m.as_ref().expect("pair_a3m"));
+        let pair_tar_files: Vec<String> = parse_test_ustar_gz(&pair_only.tarball_gz)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(pair_tar_files, vec!["pair.a3m", "pair.sh"]);
+
+        let full_bundle = svc.synthesize_colabfold(
+            colliding_q,
+            ColabFoldSearchMode::UnpairedAndPaired,
+            cap,
+            ParalogPairingStrategy::BestIdentity,
+        )?;
+        assert_a3m_has_no_lowercase_overhangs(&full_bundle.uniref_a3m);
+        assert_a3m_has_no_lowercase_overhangs(full_bundle.pair_a3m.as_ref().expect("pair_a3m"));
+
+        let tar_map: std::collections::HashMap<String, Vec<u8>> =
+            parse_test_ustar_gz(&full_bundle.tarball_gz)
+                .into_iter()
+                .collect();
+        for key in ["uniref.a3m", "pair.a3m"] {
+            let raw = tar_map.get(key).expect("present");
+            assert_eq!(raw.last(), Some(&0u8));
+            let sections: Vec<&[u8]> = raw[..raw.len() - 1].split(|&b| b == 0).collect();
+            assert_eq!(sections.len(), 2);
+            assert!(
+                std::str::from_utf8(sections[0])?
+                    .starts_with(">101\nACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n")
+            );
+            assert!(
+                std::str::from_utf8(sections[1])?
+                    .starts_with(">102\nMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n")
+            );
+        }
+        let m8_qids: HashSet<&str> = std::str::from_utf8(tar_map.get("pdb70.m8").expect("m8"))?
+            .lines()
+            .filter_map(|l| l.split('\t').next())
+            .collect();
+        assert!(m8_qids.is_subset(&HashSet::from(["101", "102"])));
+        Ok(())
     }
 }

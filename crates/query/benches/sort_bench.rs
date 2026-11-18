@@ -79,7 +79,11 @@ fn homolog_hits_1024_fixture() -> &'static Vec<HomologClusterHitDto> {
                     centroid_start: 1,
                     centroid_end: 200,
                     centroid_len: 220,
-                    cigar: String::new(),
+                    aln_len: 200,
+                    matches_1d: u16::from(pct_id) * 2,
+                    mismatches_1d: 200 - u16::from(pct_id) * 2,
+                    gap_opens: 0,
+                    cigar: "200M".to_owned(),
                     member_count: members,
                     has_3d: i.is_multiple_of(4),
                 }

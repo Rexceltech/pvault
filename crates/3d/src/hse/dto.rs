@@ -476,8 +476,9 @@ pub const MAX_REPORTED_SERP_PATCHES: usize = 4;
 /// `pvault-query` into `pvault-3d::hse` (`E16` PROSS & `E18` SERP) without creating a crate cycle.
 #[derive(Copy, Clone, Debug)]
 pub struct ResidueEvolutionaryPrior {
-    /// 1-based residue index in the evaluated user construct (`0` if unmapped or cropped out).
-    pub construct_pos_1based: u16,
+    /// 1-based residue index in the evaluated user construct (`None` if unmapped or cropped out;
+    /// `size_of::<Option<ConstructPos1>>() == 2` via `NonZeroU16` niche).
+    pub construct_pos: Option<pvault_core::types::ConstructPos1>,
     /// Wild-type amino acid at this position in the construct.
     pub wt_residue: Residue,
     /// Per-amino-acid evolutionary log-odds (`log2(p_mut / p_wt)`) indexed by canonical `Residue` (`0..20`).
@@ -498,7 +499,7 @@ impl Default for ResidueEvolutionaryPrior {
     #[inline]
     fn default() -> Self {
         Self {
-            construct_pos_1based: 0,
+            construct_pos: None,
             wt_residue: Residue::A,
             aa_log2_odds: [0.0; 20],
             aa_freq_pct: [0; 20],
@@ -634,7 +635,6 @@ pub struct HotspotQuadrantCounts {
 /// Compact wire DTO for a top-ranked `SurfaceHotspot` residue (`INV-5.1`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HotspotResidueDto {
-    pub residue_idx: u16,
     pub residue_num: u16,
     pub hse_up: u8,
     pub coord_8a: u8,

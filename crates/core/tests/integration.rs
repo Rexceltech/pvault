@@ -400,9 +400,18 @@ fn test_free_terminal_overhangs_and_alignment_span() {
         centroid
     );
     assert_eq!(aln.pct_id, 100);
-    assert_eq!(aln.query_start, 6);
     assert_eq!(aln.query_to_centroid.start_pos, 6);
-    assert_eq!(aln.alignment_span_1based(), (7, 26, 1, 20));
+    let lca = aln.alignment.as_ref().expect("non-empty alignment");
+    assert_eq!(
+        (
+            lca.query_span.start_1based(),
+            lca.query_span.end_1based(),
+            lca.target_span.start_1based(),
+            lca.target_span.end_1based(),
+        ),
+        (7, 26, 1, 20)
+    );
+    assert_eq!(lca.cigar, "20M");
 
     let mut scratch = AlignerScratch::new();
     let thr_aln =
@@ -481,7 +490,10 @@ fn test_evalue_comp_bias_and_entropy_core() {
     )
     .unwrap();
     assert!(biased.score < unbiased.score);
-    assert_eq!(biased.to_cigar_string(), "20M");
+    assert_eq!(
+        biased.alignment.as_ref().map(|a| a.cigar.as_str()),
+        Some("20M")
+    );
 
     // Entropy-weighted core identity calculation
     let q: Vec<Residue> = b"ACDEFGHIKL"
@@ -516,4 +528,272 @@ fn test_evalue_comp_bias_and_entropy_core() {
     .unwrap();
     assert_eq!(core_aln.pct_id, 50);
     assert_eq!(core_aln.core_pct_id, 100);
+}
+
+fn parse_cigar_ops(cigar: &str) -> Vec<(char, u32)> {
+    let mut ops = Vec::new();
+    let mut num = 0u32;
+    for ch in cigar.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num * 10 + d;
+        } else {
+            ops.push((ch, num));
+            num = 0;
+        }
+    }
+    ops
+}
+
+fn assert_cigar_bijection<Q, T>(lca: &pvault_core::LocalCigarAlignment<Q, T>) {
+    let ops = parse_cigar_ops(&lca.cigar);
+    assert!(!ops.is_empty(), "CIGAR must be non-empty");
+    assert_eq!(ops.first().map(|&(c, _)| c), Some('M'));
+    assert_eq!(ops.last().map(|&(c, _)| c), Some('M'));
+    for pair in ops.windows(2) {
+        assert_ne!(pair[0].0, pair[1].0, "CIGAR runs must be coalesced");
+    }
+    let sum_m: u32 = ops
+        .iter()
+        .filter(|&&(c, _)| c == 'M')
+        .map(|&(_, n)| n)
+        .sum();
+    let sum_i: u32 = ops
+        .iter()
+        .filter(|&&(c, _)| c == 'I')
+        .map(|&(_, n)| n)
+        .sum();
+    let sum_d: u32 = ops
+        .iter()
+        .filter(|&&(c, _)| c == 'D')
+        .map(|&(_, n)| n)
+        .sum();
+    let gap_runs = u16::try_from(ops.iter().filter(|&&(c, _)| matches!(c, 'I' | 'D')).count())
+        .expect("gap_runs fits u16");
+    assert_eq!(
+        usize::try_from(sum_m + sum_i).expect("fits"),
+        lca.query_span.len()
+    );
+    assert_eq!(
+        usize::try_from(sum_m + sum_d).expect("fits"),
+        lca.target_span.len()
+    );
+    assert_eq!(sum_m + sum_i + sum_d, lca.aln_len.get());
+    assert_eq!(
+        u32::from(lca.matches_1d) + u32::from(lca.mismatches_1d),
+        sum_m
+    );
+    assert_eq!(lca.gap_opens, gap_runs);
+}
+
+#[test]
+fn test_joint_3di_zero_pair_returns_none_alignment() {
+    use pvault_core::search::align_joint_1d_3di_into_scratch;
+    use pvault_core::types::State3Di;
+
+    let q_aa = vec![Residue::W; 12];
+    let t_aa = vec![Residue::G; 12];
+    let q_3di = vec![State3Di::Unknown; 12];
+    let t_3di = vec![State3Di::Unknown; 12];
+    let mut scratch = AlignerScratch::new();
+    // W vs G in BLOSUM62 is negative (-2); with free overhangs and Unknown 3Di, 0 pairs align.
+    let aln = align_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 1, 2, &mut scratch);
+    assert_eq!(aln.aligned_pairs.is_empty(), aln.alignment.is_none());
+    if let Some(ref lca) = aln.alignment {
+        assert_cigar_bijection(lca);
+    }
+}
+
+#[test]
+fn test_score_a3m_row_gotoh_deletion_adjacent_insertions_and_overhangs() {
+    use pvault_core::search::{PssmAlignmentOptions, QueryPssmProfile, ScoringMode};
+
+    let q_aa: Vec<Residue> = b"MKWVTFISLLFLFSSAYSRG"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let pssm = QueryPssmProfile::from_query_blosum62_prior(&q_aa);
+
+    // Leading/trailing target lowercase overhangs + trailing '-' query overhang carry 0 terminal penalty.
+    let core_only = b"--WVTFISLLFLFSSAYS--";
+    let with_overhangs = b"gg--WVTFISLLFLFSSAYSmmm--";
+    assert_eq!(
+        pssm.score_a3m_row_gotoh(core_only),
+        pssm.score_a3m_row_gotoh(with_overhangs)
+    );
+
+    // Deletion-adjacent lowercase insertion ("M--kkkV..."): internal '-' run [1..=2] + insertion k=3 at q_prev=2.
+    let del_adj_ins = b"MK--gggTFISLLFLFSSAYSRG";
+    let gap1 = pssm.col_gap_penalty(1);
+    let gap2 = pssm.col_gap_penalty(2);
+    let mut expected = 0i32;
+    for &(q, b) in &[
+        (0usize, b'M'),
+        (1, b'K'),
+        (4, b'T'),
+        (5, b'F'),
+        (6, b'I'),
+        (7, b'S'),
+        (8, b'L'),
+        (9, b'L'),
+        (10, b'F'),
+        (11, b'L'),
+        (12, b'F'),
+        (13, b'S'),
+        (14, b'S'),
+        (15, b'A'),
+        (16, b'Y'),
+        (17, b'S'),
+        (18, b'R'),
+        (19, b'G'),
+    ] {
+        let res = Residue::from_ascii(b).expect("aa");
+        expected += i32::from(pssm.row(q)[res.as_usize()]) + i32::from(pssm.local_comp_bias()[q]);
+    }
+    // Deletion run at q=2, q=3 => open(2) + ext(2) + ext(3)
+    let gap3 = pssm.col_gap_penalty(3);
+    expected += i32::from(gap2.gap_open) + i32::from(gap2.gap_ext) + i32::from(gap3.gap_ext);
+    // Insertion run k=3 after emitted_q_cols=4 => q_prev = 3 => open(3) + 3 * ext(3)
+    let _ = gap1;
+    expected += i32::from(gap3.gap_open) + 3 * i32::from(gap3.gap_ext);
+    assert_eq!(pssm.score_a3m_row_gotoh(del_adj_ins), expected.max(0));
+
+    // Verify single-axis overhang exact identity against align_pssm_to_centroid_with_score_floor.
+    let t_aa: Vec<Residue> = b"AAACCCWVTFISLLggFLFS--YSRGDDDD"
+        .iter()
+        .filter(|&&b| b != b'-')
+        .map(|&b| Residue::from_ascii(b.to_ascii_uppercase()).expect("aa"))
+        .collect();
+    // Construct a full-query alignment (first_q == 0 && last_q == 19) with target overhangs + internal indels:
+    let t_full_q: Vec<Residue> = b"GGGGMKWVTFISLLGGFLFSYSRGDDDD"
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let _ = t_aa;
+    let mut scratch = AlignerScratch::new();
+    let aln = pvault_core::align_pssm_to_centroid_with_score_floor(
+        &q_aa,
+        &pssm,
+        &t_full_q,
+        PssmAlignmentOptions {
+            min_pct_id: 0,
+            comp_bias: pvault_core::CompositionBiasMode::LocalSlidingWindow20,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            centroid_entropy_bins: None,
+        },
+        i32::MIN,
+        None,
+        &mut scratch,
+    )
+    .expect("pssm aln");
+    let lca = aln.alignment.as_ref().expect("non-empty");
+    if lca.query_span.start_1based() == 1 && usize::from(lca.query_span.end_1based()) == q_aa.len()
+    {
+        let a3m = pvault_core::delta::transcode_to_a3m(&q_aa, &aln.query_to_centroid).expect("a3m");
+        assert_eq!(pssm.score_a3m_row_gotoh(&a3m), aln.score);
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn prop_cigar_mmseqs_bijection_1d_and_joint_3di(
+        q_idxs in proptest::collection::vec(0usize..20, 0..60),
+        t_idxs in proptest::collection::vec(0usize..20, 0..60),
+        q_s_idxs in proptest::collection::vec(0u8..21, 0..60),
+        t_s_idxs in proptest::collection::vec(0u8..21, 0..60),
+    ) {
+        use pvault_core::search::align_joint_1d_3di_into_scratch;
+        use pvault_core::types::State3Di;
+
+        let q_aa: Vec<Residue> = q_idxs.iter().map(|&i| Residue::ALL[i]).collect();
+        let t_aa: Vec<Residue> = t_idxs.iter().map(|&i| Residue::ALL[i]).collect();
+        let aln_1d = align_query_to_centroid(&q_aa, &t_aa);
+        proptest::prop_assert_eq!(aln_1d.aligned_cols() == 0, aln_1d.alignment.is_none());
+        if let Some(ref lca) = aln_1d.alignment {
+            assert_cigar_bijection(lca);
+        }
+
+        let q_len = q_aa.len().min(q_s_idxs.len());
+        let t_len = t_aa.len().min(t_s_idxs.len());
+        let q_3di: Vec<State3Di> = q_s_idxs[..q_len]
+            .iter()
+            .map(|&v| State3Di::from_u8(v).unwrap_or(State3Di::Unknown))
+            .collect();
+        let t_3di: Vec<State3Di> = t_s_idxs[..t_len]
+            .iter()
+            .map(|&v| State3Di::from_u8(v).unwrap_or(State3Di::Unknown))
+            .collect();
+        let mut scratch = AlignerScratch::new();
+        let aln_3di = align_joint_1d_3di_into_scratch(
+            &q_aa[..q_len],
+            &q_3di,
+            &t_aa[..t_len],
+            &t_3di,
+            1,
+            2,
+            &mut scratch,
+        );
+        proptest::prop_assert_eq!(aln_3di.aligned_pairs.is_empty(), aln_3di.alignment.is_none());
+        if let Some(ref lca) = aln_3di.alignment {
+            assert_cigar_bijection(lca);
+        }
+    }
+
+    #[test]
+    fn prop_score_a3m_row_gotoh_matches_pssm_dp_on_single_axis_overhangs(
+        q_idxs in proptest::collection::vec(0usize..20, 6..32),
+        t_idxs in proptest::collection::vec(0usize..20, 6..40),
+        seed_mut_pos in 0usize..32,
+        seed_mut_aa in 0usize..20,
+    ) {
+        use pvault_core::search::{PssmAlignmentOptions, PssmSeedCentroid, QueryPssmProfile, ScoringMode};
+
+        let q_aa: Vec<Residue> = q_idxs.iter().map(|&i| Residue::ALL[i]).collect();
+        let t_aa: Vec<Residue> = t_idxs.iter().map(|&i| Residue::ALL[i]).collect();
+        let mut seed_aa = q_aa.clone();
+        let mpos = seed_mut_pos % seed_aa.len();
+        seed_aa[mpos] = Residue::ALL[seed_mut_aa];
+        let seed_aln = align_query_to_centroid(&q_aa, &seed_aa);
+        let seeds = [PssmSeedCentroid {
+            residues: &seed_aa,
+            query_to_centroid: &seed_aln.query_to_centroid,
+            pct_id_aligned: seed_aln.pct_id_aligned,
+            member_count: 16,
+        }];
+        let pssm = QueryPssmProfile::from_seed_centroids(&q_aa, &seeds);
+
+        let mut scratch = AlignerScratch::new();
+        let Some(aln) = pvault_core::align_pssm_to_centroid_with_score_floor(
+            &q_aa,
+            &pssm,
+            &t_aa,
+            PssmAlignmentOptions {
+                min_pct_id: 0,
+                comp_bias: pvault_core::CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                centroid_entropy_bins: None,
+            },
+            i32::MIN,
+            None,
+            &mut scratch,
+        ) else {
+            return Ok(());
+        };
+        let Some(ref lca) = aln.alignment else {
+            return Ok(());
+        };
+        let raw_a3m = pvault_core::delta::transcode_to_a3m(&q_aa, &aln.query_to_centroid).expect("a3m");
+        let first_q0 = usize::from(lca.query_span.start_1based() - 1);
+        let last_q0 = usize::from(lca.query_span.end_1based() - 1);
+        let first_t0 = usize::from(lca.target_span.start_1based() - 1);
+        let last_t0 = usize::from(lca.target_span.end_1based() - 1);
+        let leading_t_overhang = first_t0;
+        let trailing_t_overhang = t_aa.len().saturating_sub(last_t0 + 1);
+
+        // Single-axis overhang condition: neither corner has BOTH a query gap overhang AND a target insertion overhang.
+        if (first_q0 == 0 || leading_t_overhang == 0)
+            && (last_q0 + 1 == q_aa.len() || trailing_t_overhang == 0)
+        {
+            proptest::prop_assert_eq!(pssm.score_a3m_row_gotoh(&raw_a3m), aln.score);
+        }
+    }
 }

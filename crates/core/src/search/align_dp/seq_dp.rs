@@ -430,6 +430,7 @@ fn align_with_trace_into_scratch_with_options(
     let delta = extract_delta(cols);
     let (pct_id_aligned, cov_query, cov_target) =
         compute_alignment_stats(query.len(), centroid.len(), &delta);
+    let alignment = super::LocalCigarAlignment::from_sequence_delta(&delta);
 
     let mut aln = CentroidAlignment {
         score,
@@ -438,7 +439,7 @@ fn align_with_trace_into_scratch_with_options(
         core_pct_id: pct_id_aligned,
         cov_query,
         cov_target,
-        query_start: delta.start_pos,
+        alignment,
         query_to_centroid: delta,
     };
     if let Some(bins) = entropy_bins {

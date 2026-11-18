@@ -129,6 +129,10 @@ pub struct TransitiveClusterHit {
     pub centroid_end: u16,
     pub centroid_len: u16,
     pub member_count: u32,
+    pub aln_len: u32,
+    pub matches_1d: u16,
+    pub mismatches_1d: u16,
+    pub gap_opens: u16,
     pub cigar: String,
     pub query_to_centroid: SequenceDelta,
 }
@@ -475,10 +479,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     ) -> Option<TransitiveClusterHit> {
         let len = meta.centroid_len as usize;
         let off_u16 = u16::try_from(local_offset_0based).unwrap_or(u16::MAX);
-        let (raw_q_start, raw_q_end, centroid_start, centroid_end) = aln.alignment_span_1based();
-        let query_start = raw_q_start.saturating_add(off_u16);
-        let query_end = raw_q_end.saturating_add(off_u16);
-        let cigar = aln.to_cigar_string();
+        let lca = aln.alignment.as_ref()?.with_query_offset(off_u16)?;
+        let query_start = lca.query_span.start_1based();
+        let query_end = lca.query_span.end_1based();
+        let centroid_start = lca.target_span.start_1based();
+        let centroid_end = lca.target_span.end_1based();
         let pct_id_to_query = if self.full_query_len > len.saturating_mul(2)
             || self.query.len() < self.full_query_len
             || local_offset_0based > 0
@@ -511,7 +516,11 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             centroid_end,
             centroid_len: meta.centroid_len,
             member_count: meta.member_count,
-            cigar,
+            aln_len: lca.aln_len.get(),
+            matches_1d: lca.matches_1d,
+            mismatches_1d: lca.mismatches_1d,
+            gap_opens: lca.gap_opens,
+            cigar: lca.cigar,
             query_to_centroid,
         })
     }

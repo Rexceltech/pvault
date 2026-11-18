@@ -235,7 +235,11 @@ fn test_homolog_sort_clusters_permutation_parity_with_ties() {
             centroid_start: 1,
             centroid_end: 100,
             centroid_len: u16::try_from(120 + (i % 12)).unwrap_or(120),
-            cigar: String::new(),
+            aln_len: 100,
+            matches_1d: 60,
+            mismatches_1d: 40,
+            gap_opens: 0,
+            cigar: "100M".to_owned(),
             member_count: 1 + (i % 20),
             has_3d: false,
         }

@@ -554,11 +554,12 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
         let prior = if let Some((c_col, q_idx)) = col_lookup.resolve(atom_idx)
             && let Some(&wt_residue) = construct_residues.get(q_idx)
             && (!has_explicit_chain_seq || wt_residue == wt_3d_res)
-            && let Ok(construct_pos_1based) = u16::try_from(q_idx + 1)
+            && let Some(construct_pos) =
+                pvault_core::types::ConstructPos1::try_from_usize(q_idx + 1)
         {
             let col_stat = &clade_profile.columns[c_col];
             let is_protected_site =
-                is_atom_site_protected(input, col_stat, atom_idx, q_idx, construct_pos_1based);
+                is_atom_site_protected(input, col_stat, atom_idx, q_idx, construct_pos.get());
             let s3di_idx = states_3di_slice
                 .and_then(|s| s.get(atom_idx))
                 .map(|st| usize::from(st.as_u8()).min(19));
@@ -580,7 +581,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
             );
 
             ResidueEvolutionaryPrior {
-                construct_pos_1based,
+                construct_pos: Some(construct_pos),
                 wt_residue,
                 aa_log2_odds,
                 aa_freq_pct,

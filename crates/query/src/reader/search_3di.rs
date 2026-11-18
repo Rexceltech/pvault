@@ -662,17 +662,16 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 }
                 let seq_hash = SeqHash64::compute(residues);
                 let matched_cids = self.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash));
-                if let Some(&cid) = matched_cids.first()
-                    && let Ok(resolved) = self.load_chain(cid)
-                {
+                let exact_resolved = matched_cids.into_iter().find_map(|cid| {
+                    let loaded = self.load_chain(cid).ok()?;
+                    (loaded.residues.as_slice() == residues
+                        && loaded.states_3di.len() == residues.len())
+                    .then_some(loaded)
+                });
+                if let Some(resolved) = exact_resolved {
                     let r = resolved_holder.insert(resolved);
-                    let q_aa = if r.residues.len() == r.states_3di.len() {
-                        Cow::Borrowed(r.residues.as_slice())
-                    } else {
-                        Cow::Borrowed(residues)
-                    };
                     (
-                        q_aa,
+                        Cow::Borrowed(r.residues.as_slice()),
                         Cow::Borrowed(r.states_3di.as_slice()),
                         Some(&r.ensemble.state0),
                         true,
@@ -1147,7 +1146,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             )?;
             let hdr = self.resolve_chain_header_and_tax(chain_ord);
             let sec = self.secondary_accession(cid).map(str::to_owned);
-            results.push(build_stage3_hit_dto(Stage3HitParts {
+            if let Some(hit_dto) = build_stage3_hit_dto(Stage3HitParts {
                 chain_id: chain_ord,
                 span_len: entry.span_len,
                 hdr,
@@ -1156,7 +1155,9 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 ka: (ka.bit_score, ka.e_value),
                 aln,
                 sup,
-            }));
+            }) {
+                results.push(hit_dto);
+            }
         }
 
         sort_and_dedup_stage3_hits(self, view, &mut results, params, filter_ctx);
@@ -1173,7 +1174,7 @@ fn stage2_passes_cutoffs(
     span_len: u16,
     ka_ctx: (u16, u64, i32),
 ) -> bool {
-    if aln.score <= 0 && has_positive_cutoff {
+    if aln.alignment.is_none() || (aln.score <= 0 && has_positive_cutoff) {
         return false;
     }
     if aln.pct_id_1d < params.min_pct_id || aln.cov_query < params.min_cov {
@@ -1211,13 +1212,14 @@ struct Stage3HitParts {
     sup: (f32, Option<f32>, Option<f32>, FoldSimilarityClass),
 }
 
-fn build_stage3_hit_dto(parts: Stage3HitParts) -> P3dStructuralSearchHitDto {
+fn build_stage3_hit_dto(parts: Stage3HitParts) -> Option<P3dStructuralSearchHitDto> {
     let (accession, description, tax_id) = parts.hdr;
     let (bit_score, e_value) = parts.ka;
     let (tm_score, superposed_rmsd_angstroms, lddt, fold_class) = parts.sup;
     let aln = parts.aln;
+    let lca = aln.alignment?;
     let prov = parts.prov;
-    P3dStructuralSearchHitDto {
+    Some(P3dStructuralSearchHitDto {
         chain_id: parts.chain_id,
         accession,
         secondary_accession: parts.secondary_accession,
@@ -1236,16 +1238,20 @@ fn build_stage3_hit_dto(parts: Stage3HitParts) -> P3dStructuralSearchHitDto {
         pct_id_3di: aln.pct_id_3di,
         cov_query: aln.cov_query,
         cov_target: aln.cov_target,
-        query_start: aln.query_start,
-        query_end: aln.query_end,
-        target_start: aln.target_start,
-        target_end: aln.target_end,
-        cigar: aln.cigar,
+        query_start: lca.query_span.start_1based(),
+        query_end: lca.query_span.end_1based(),
+        target_start: lca.target_span.start_1based(),
+        target_end: lca.target_span.end_1based(),
+        aln_len: lca.aln_len.get(),
+        matches_1d: lca.matches_1d,
+        mismatches_1d: lca.mismatches_1d,
+        gap_opens: lca.gap_opens,
+        cigar: lca.cigar,
         tm_score,
         superposed_rmsd_angstroms,
         lddt,
         fold_similarity_class: fold_class.as_str().to_owned(),
-    }
+    })
 }
 
 fn sort_and_dedup_stage3_hits<S: VaultStorage>(
@@ -1466,6 +1472,9 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
                     w_3di,
                     scratch,
                 );
+                if aln.alignment.is_none() {
+                    continue;
+                }
                 let norm_score = (aln.score / weight_denom).max(1);
                 let ka = compute_karlin_altschul_stats(
                     norm_score,
@@ -1479,42 +1488,72 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
                     c_idx,
                     confs.get(entry.first_conf_id as usize),
                 );
-                let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
-                let est_tm = estimate_alignment_tm_score(eff_pct, aln.cov_query, aln.cov_target);
-                let fold_class = FoldSimilarityClass::from_tm_score(est_tm);
                 let (accession, description, tax_id) = self.resolve_chain_header_and_tax(chain_ord);
-
-                out.push(P3dStructuralSearchHitDto {
-                    chain_id: chain_ord,
-                    accession,
-                    secondary_accession: self.secondary_accession(cid).map(str::to_owned),
-                    description,
-                    tax_id,
-                    span_len: entry.span_len,
-                    mean_plddt: prov.mean_plddt,
-                    mean_b_factor: prov.mean_b_factor,
-                    resolution_angstroms: prov.resolution_angstroms,
-                    source: prov.source_label,
-                    license: prov.license_label,
-                    alignment_score: aln.score,
-                    bit_score: ka.bit_score,
-                    e_value: ka.e_value,
-                    pct_id_1d: aln.pct_id_1d,
-                    pct_id_3di: aln.pct_id_3di,
-                    cov_query: aln.cov_query,
-                    cov_target: aln.cov_target,
-                    query_start: aln.query_start,
-                    query_end: aln.query_end,
-                    target_start: aln.target_start,
-                    target_end: aln.target_end,
-                    cigar: aln.cigar,
-                    tm_score: est_tm,
-                    superposed_rmsd_angstroms: None,
-                    lddt: None,
-                    fold_similarity_class: fold_class.as_str().to_owned(),
-                });
+                if let Some(dto) = build_direct_template_hit_dto(
+                    cid,
+                    entry.span_len,
+                    prov,
+                    (
+                        accession,
+                        self.secondary_accession(cid).map(str::to_owned),
+                        description,
+                        tax_id,
+                    ),
+                    aln,
+                    ka,
+                ) {
+                    out.push(dto);
+                }
             }
         });
         out
     }
+}
+
+fn build_direct_template_hit_dto(
+    cid: P3dChainId,
+    span_len: u16,
+    prov: ChainDtoProvenance,
+    meta: (String, Option<String>, String, Option<u32>),
+    aln: pvault_core::search::Joint3DiAlignment,
+    ka: pvault_core::search::KarlinAltschulStats,
+) -> Option<P3dStructuralSearchHitDto> {
+    let lca = aln.alignment?;
+    let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
+    let est_tm = estimate_alignment_tm_score(eff_pct, aln.cov_query, aln.cov_target);
+    let fold_class = FoldSimilarityClass::from_tm_score(est_tm);
+    let (accession, secondary_accession, description, tax_id) = meta;
+    Some(P3dStructuralSearchHitDto {
+        chain_id: cid.get(),
+        accession,
+        secondary_accession,
+        description,
+        tax_id,
+        span_len,
+        mean_plddt: prov.mean_plddt,
+        mean_b_factor: prov.mean_b_factor,
+        resolution_angstroms: prov.resolution_angstroms,
+        source: prov.source_label,
+        license: prov.license_label,
+        alignment_score: aln.score,
+        bit_score: ka.bit_score,
+        e_value: ka.e_value,
+        pct_id_1d: aln.pct_id_1d,
+        pct_id_3di: aln.pct_id_3di,
+        cov_query: aln.cov_query,
+        cov_target: aln.cov_target,
+        query_start: lca.query_span.start_1based(),
+        query_end: lca.query_span.end_1based(),
+        target_start: lca.target_span.start_1based(),
+        target_end: lca.target_span.end_1based(),
+        aln_len: lca.aln_len.get(),
+        matches_1d: lca.matches_1d,
+        mismatches_1d: lca.mismatches_1d,
+        gap_opens: lca.gap_opens,
+        cigar: lca.cigar,
+        tm_score: est_tm,
+        superposed_rmsd_angstroms: None,
+        lddt: None,
+        fold_similarity_class: fold_class.as_str().to_owned(),
+    })
 }

@@ -13,8 +13,158 @@ use crate::simd::{
     NEG_INF_I16, ScoreOnlySimdRowParams, ScoreOnlySimdRowState, select_max_i32,
     step_score_only_row_uniform_simd,
 };
-use crate::types::{DeltaOp, EntropyBin, Residue, SequenceDelta, State3Di};
+use crate::types::{
+    CentroidCol, Construct, DeltaOp, EntropyBin, Residue, SequenceDelta, Span1, State3Di,
+};
 use core::fmt::Write as _;
+use core::num::NonZeroU32;
+
+/// Overhang-clipped, query-centric `MMseqs2` / SAM CIGAR alignment record (`INV-CIGAR-MMSEQS-BIJECTION-1`).
+///
+/// Guarantees by construction:
+/// - `aln_len >= 1`, `1 <= query_span.start() <= query_span.end()`, `1 <= target_span.start() <= target_span.end()`.
+/// - `cigar` covers strictly `[query_span.start()..=query_span.end()] × [target_span.start()..=target_span.end()]`
+///   with zero leading or trailing `I`/`D` overhang operations.
+/// - Polarity follows `MMseqs2` / SAM / PAF convention (`M` = 1 query + 1 target, `I` = 1 query + 0 target,
+///   `D` = 0 query + 1 target): `∑(M, I) == query_span.len()`, `∑(M, D) == target_span.len()`,
+///   `∑(M, I, D) == aln_len.get()`, `matches_1d + mismatches_1d == ∑(M)`, and
+///   `gap_opens == count_runs(I) + count_runs(D)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCigarAlignment<QFrame, TFrame> {
+    pub query_span: Span1<QFrame>,
+    pub target_span: Span1<TFrame>,
+    pub aln_len: NonZeroU32,
+    pub matches_1d: u16,
+    pub mismatches_1d: u16,
+    pub gap_opens: u16,
+    pub cigar: String,
+}
+
+impl<QFrame, TFrame> LocalCigarAlignment<QFrame, TFrame> {
+    /// Pure 1D fractional sequence identity `matches_1d / aln_len` (`[0.0, 1.0]`) for `.m8` column 3.
+    #[inline]
+    #[must_use]
+    pub fn fident_1d(&self) -> f64 {
+        f64::from(self.matches_1d) / f64::from(self.aln_len.get())
+    }
+
+    /// Shifts `query_span` forward by `offset` (`0-based` sub-window origin), returning `None`
+    /// if `query_span.end() + offset` overflows `u16::MAX`.
+    #[inline]
+    #[must_use]
+    pub fn with_query_offset(&self, offset: u16) -> Option<Self> {
+        let shifted_q = self.query_span.checked_shift(offset)?;
+        Some(Self {
+            query_span: shifted_q,
+            target_span: self.target_span,
+            aln_len: self.aln_len,
+            matches_1d: self.matches_1d,
+            mismatches_1d: self.mismatches_1d,
+            gap_opens: self.gap_opens,
+            cigar: self.cigar.clone(),
+        })
+    }
+}
+
+impl LocalCigarAlignment<Construct, CentroidCol> {
+    /// Builds an overhang-clipped MMseqs2-polarity [`LocalCigarAlignment`] from a `.pvpack`
+    /// `SequenceDelta` (`Q -> C_k`), returning `None` iff `delta` contains zero `Match | Substitute`
+    /// columns (`aligned_cols == 0`).
+    #[must_use]
+    pub fn from_sequence_delta(delta: &SequenceDelta) -> Option<Self> {
+        let is_aligned_op = |op: &DeltaOp| match op {
+            DeltaOp::Match { len } => len.get() > 0,
+            DeltaOp::Substitute { ranks } => !ranks.is_empty(),
+            DeltaOp::Insert { .. } | DeltaOp::Delete { .. } => false,
+        };
+        let first_idx = delta.ops.iter().position(is_aligned_op)?;
+        let last_idx = delta.ops.iter().rposition(is_aligned_op)?;
+
+        let mut q_pos0 = delta.start_pos;
+        let mut c_pos0 = 0u16;
+        for op in &delta.ops[..first_idx] {
+            match op {
+                DeltaOp::Delete { len } => q_pos0 = q_pos0.saturating_add(len.get()),
+                DeltaOp::Insert { residues } => {
+                    let n = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+                    c_pos0 = c_pos0.saturating_add(n);
+                }
+                DeltaOp::Match { .. } | DeltaOp::Substitute { .. } => {}
+            }
+        }
+
+        let first_q1 = q_pos0.checked_add(1)?;
+        let first_c1 = c_pos0.checked_add(1)?;
+        let mut matches_1d = 0u16;
+        let mut mismatches_1d = 0u16;
+        let mut gap_opens = 0u16;
+        let mut aln_len_raw = 0u32;
+        let mut cigar = String::with_capacity((last_idx - first_idx + 1) * 4);
+        let mut pending: Option<(char, u32)> = None;
+
+        let mut push_cigar_op = |op_c: char, count: u32| {
+            if count == 0 {
+                return;
+            }
+            aln_len_raw = aln_len_raw.saturating_add(count);
+            if let Some((prev_c, prev_n)) = &mut pending {
+                if *prev_c == op_c {
+                    *prev_n = prev_n.saturating_add(count);
+                    return;
+                }
+                let _ = write!(cigar, "{prev_n}{prev_c}");
+            }
+            if matches!(op_c, 'I' | 'D') {
+                gap_opens = gap_opens.saturating_add(1);
+            }
+            pending = Some((op_c, count));
+        };
+
+        for op in &delta.ops[first_idx..=last_idx] {
+            match op {
+                DeltaOp::Match { len } => {
+                    let n = len.get();
+                    q_pos0 = q_pos0.checked_add(n)?;
+                    c_pos0 = c_pos0.checked_add(n)?;
+                    matches_1d = matches_1d.saturating_add(n);
+                    push_cigar_op('M', u32::from(n));
+                }
+                DeltaOp::Substitute { ranks } => {
+                    let n = u16::try_from(ranks.len()).ok()?;
+                    q_pos0 = q_pos0.checked_add(n)?;
+                    c_pos0 = c_pos0.checked_add(n)?;
+                    mismatches_1d = mismatches_1d.saturating_add(n);
+                    push_cigar_op('M', u32::from(n));
+                }
+                DeltaOp::Delete { len } => {
+                    // Deleted going Q -> C_k means present in query, absent in target => MMseqs2 'I'.
+                    let n = len.get();
+                    q_pos0 = q_pos0.checked_add(n)?;
+                    push_cigar_op('I', u32::from(n));
+                }
+                DeltaOp::Insert { residues } => {
+                    // Inserted going Q -> C_k means absent in query, present in target => MMseqs2 'D'.
+                    let n = u16::try_from(residues.len()).ok()?;
+                    c_pos0 = c_pos0.checked_add(n)?;
+                    push_cigar_op('D', u32::from(n));
+                }
+            }
+        }
+        if let Some((prev_c, prev_n)) = pending {
+            let _ = write!(cigar, "{prev_n}{prev_c}");
+        }
+
+        Some(Self {
+            query_span: Span1::from_raw_1based(first_q1, q_pos0)?,
+            target_span: Span1::from_raw_1based(first_c1, c_pos0)?,
+            aln_len: NonZeroU32::new(aln_len_raw)?,
+            matches_1d,
+            mismatches_1d,
+            gap_opens,
+            cigar,
+        })
+    }
+}
 
 /// Result of aligning a Query `Q` against a Centroid `C_k`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +178,8 @@ pub struct CentroidAlignment {
     pub cov_query: u8,
     /// Percentage of the target centroid covered by aligned columns (`(matches + subs) * 100 / centroid_len`).
     pub cov_target: u8,
-    pub query_start: u16,
+    /// Overhang-clipped MMseqs2-polarity alignment (`None` iff `aligned_cols == 0`).
+    pub alignment: Option<LocalCigarAlignment<Construct, CentroidCol>>,
     /// `Delta(Q -> C_k)` ready for immediate $O(L)$ composition with any member `Delta(C_k -> S_i)`!
     pub query_to_centroid: SequenceDelta,
 }
@@ -67,109 +218,9 @@ impl CentroidAlignment {
     #[inline]
     #[must_use]
     pub fn aligned_cols(&self) -> usize {
-        self.query_to_centroid
-            .ops
-            .iter()
-            .map(|op| match op {
-                DeltaOp::Match { len } => usize::from(len.get()),
-                DeltaOp::Substitute { ranks } => ranks.len(),
-                DeltaOp::Insert { .. } | DeltaOp::Delete { .. } => 0,
-            })
-            .sum()
-    }
-
-    /// Computes the 1-based inclusive alignment span `(query_start, query_end, centroid_start, centroid_end)`
-    /// across matched or substituted positions.
-    #[must_use]
-    pub fn alignment_span_1based(&self) -> (u16, u16, u16, u16) {
-        let mut q_pos = self.query_to_centroid.start_pos;
-        let mut c_pos = 0u16;
-        let mut first_q: Option<u16> = None;
-        let mut last_q: u16 = 0;
-        let mut first_c: Option<u16> = None;
-        let mut last_c: u16 = 0;
-
-        for op in &self.query_to_centroid.ops {
-            match op {
-                DeltaOp::Match { len } => {
-                    let n = len.get();
-                    if first_q.is_none() {
-                        first_q = Some(q_pos.saturating_add(1));
-                    }
-                    if first_c.is_none() {
-                        first_c = Some(c_pos.saturating_add(1));
-                    }
-                    q_pos = q_pos.saturating_add(n);
-                    c_pos = c_pos.saturating_add(n);
-                    last_q = q_pos;
-                    last_c = c_pos;
-                }
-                DeltaOp::Substitute { ranks } => {
-                    let n = u16::try_from(ranks.len()).unwrap_or(u16::MAX);
-                    if n > 0 {
-                        if first_q.is_none() {
-                            first_q = Some(q_pos.saturating_add(1));
-                        }
-                        if first_c.is_none() {
-                            first_c = Some(c_pos.saturating_add(1));
-                        }
-                        q_pos = q_pos.saturating_add(n);
-                        c_pos = c_pos.saturating_add(n);
-                        last_q = q_pos;
-                        last_c = c_pos;
-                    }
-                }
-                DeltaOp::Insert { residues } => {
-                    let n = u16::try_from(residues.len()).unwrap_or(u16::MAX);
-                    c_pos = c_pos.saturating_add(n);
-                }
-                DeltaOp::Delete { len } => {
-                    q_pos = q_pos.saturating_add(len.get());
-                }
-            }
-        }
-
-        (first_q.unwrap_or(0), last_q, first_c.unwrap_or(0), last_c)
-    }
-
-    /// Formats the alignment path as a compact standard CIGAR string (`M`, `I`, `D` operations)
-    /// over the aligned core span.
-    #[must_use]
-    pub fn to_cigar_string(&self) -> String {
-        let mut out = String::new();
-        let mut pending_op: Option<(char, u32)> = None;
-
-        let mut push_op = |op_char: char, count: u32| {
-            if count == 0 {
-                return;
-            }
-            if let Some((prev_c, prev_n)) = &mut pending_op {
-                if *prev_c == op_char {
-                    *prev_n = prev_n.saturating_add(count);
-                    return;
-                }
-                let _ = write!(out, "{prev_n}{prev_c}");
-            }
-            pending_op = Some((op_char, count));
-        };
-
-        for op in &self.query_to_centroid.ops {
-            match op {
-                DeltaOp::Match { len } => push_op('M', u32::from(len.get())),
-                DeltaOp::Substitute { ranks } => {
-                    push_op('M', u32::try_from(ranks.len()).unwrap_or(u32::MAX));
-                }
-                DeltaOp::Insert { residues } => {
-                    push_op('I', u32::try_from(residues.len()).unwrap_or(u32::MAX));
-                }
-                DeltaOp::Delete { len } => push_op('D', u32::from(len.get())),
-            }
-        }
-
-        if let Some((prev_c, prev_n)) = pending_op {
-            let _ = write!(out, "{prev_n}{prev_c}");
-        }
-        out
+        self.alignment.as_ref().map_or(0, |lca| {
+            usize::from(lca.matches_1d) + usize::from(lca.mismatches_1d)
+        })
     }
 
     /// Computes conserved-core sequence identity (`0..=100`) across aligned columns where the
@@ -1015,7 +1066,7 @@ pub(super) fn empty_centroid_alignment(
         core_pct_id: 0,
         cov_query: 0,
         cov_target: 0,
-        query_start: 0,
+        alignment: None,
         query_to_centroid: delta,
     }
 }

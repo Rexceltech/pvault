@@ -349,7 +349,6 @@ fn resolve_residue_entropies(map_buf: &EntropyMappingBuffer, i: usize) -> (f32, 
 
 #[derive(Copy, Clone)]
 struct ResidueHotspotMetrics {
-    residue_idx: u16,
     residue_num: u16,
     hse_up: u8,
     coord_8a: u8,
@@ -369,7 +368,6 @@ fn record_hotspot_quadrant_and_candidate(
             quadrant_counts.surface_hotspot = quadrant_counts.surface_hotspot.saturating_add(1);
             if is_mapped {
                 surface_hotspot_candidates.push(HotspotResidueDto {
-                    residue_idx: metrics.residue_idx,
                     residue_num: metrics.residue_num,
                     hse_up: metrics.hse_up,
                     coord_8a: metrics.coord_8a,
@@ -398,7 +396,7 @@ fn finalize_sorted_hotspots_and_sap_patches(
         a.contact_entropy_8a
             .total_cmp(&b.contact_entropy_8a)
             .then_with(|| a.shannon_entropy_bits.total_cmp(&b.shannon_entropy_bits))
-            .then_with(|| a.residue_idx.cmp(&b.residue_idx))
+            .then_with(|| a.residue_num.cmp(&b.residue_num))
     });
     surface_hotspot_candidates.truncate(MAX_REPORTED_HOTSPOTS);
 
@@ -444,7 +442,6 @@ fn build_spatial_summary_and_hotspots(
             quadrant,
             is_mapped,
             ResidueHotspotMetrics {
-                residue_idx,
                 residue_num: residue_pos_1based,
                 hse_up: up,
                 coord_8a: c8,

@@ -740,9 +740,8 @@ fn project_spatial_summary_to_centroid_cols(
         .top_surface_hotspots
         .iter()
         .filter_map(|&h| {
-            let c0 = ModelAtomIdx0::new(h.residue_idx).and_then(|a0| proj.project_0based(a0))?;
+            let c0 = map_1based(h.residue_num)?;
             Some(pvault_3d::HotspotResidueDto {
-                residue_idx: c0.get(),
                 residue_num: c0.to_1based().get(),
                 ..h
             })

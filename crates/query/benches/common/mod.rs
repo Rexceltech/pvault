@@ -430,8 +430,7 @@ pub(crate) fn search_homologs_kmer_prefiltered(
             let centroid = unpack_residues_5bit(slice, len)?;
             let aln =
                 align_query_to_centroid_with_threshold(query, &centroid, min_pct_id, scratch)?;
-            let (query_start, query_end, centroid_start, centroid_end) =
-                aln.alignment_span_1based();
+            let lca = aln.alignment?;
             Some(TransitiveClusterHit {
                 cluster_id: cid,
                 centroid_seq_id: SeqId::new(meta.first_seq_id)?,
@@ -443,13 +442,17 @@ pub(crate) fn search_homologs_kmer_prefiltered(
                 core_pct_id: aln.core_pct_id,
                 cov_query: aln.cov_query,
                 cov_target: aln.cov_target,
-                query_start,
-                query_end,
-                centroid_start,
-                centroid_end,
+                query_start: lca.query_span.start_1based(),
+                query_end: lca.query_span.end_1based(),
+                centroid_start: lca.target_span.start_1based(),
+                centroid_end: lca.target_span.end_1based(),
                 centroid_len: meta.centroid_len,
                 member_count: meta.member_count,
-                cigar: String::new(),
+                aln_len: lca.aln_len.get(),
+                matches_1d: lca.matches_1d,
+                mismatches_1d: lca.mismatches_1d,
+                gap_opens: lca.gap_opens,
+                cigar: lca.cigar,
                 query_to_centroid: aln.query_to_centroid,
             })
         })
