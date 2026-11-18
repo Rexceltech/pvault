@@ -11,9 +11,8 @@ use super::dto::{
 };
 use super::is_mask_set;
 use super::sap_electrostatics::{SapAndElectrostaticsOutcome, compute_sap_and_electrostatics};
-use crate::nerf::{
-    BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, cross, dist_sq, dot, normalize, sub,
-};
+use crate::math::{dist_sq, dot, normalize, orthogonal_unit_axis_checked, sub};
+use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX};
 use crate::state3di::{
     CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, calc_virtual_cb, resolve_residue_cb,
 };
@@ -86,17 +85,7 @@ pub fn compute_outward_sidechain_unit_vector(
             return normalize(perp);
         }
     }
-    let ref_axis = if u_bond[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    let ortho = cross(u_bond, ref_axis);
-    if dot(ortho, ortho) > 1e-6 {
-        normalize(ortho)
-    } else {
-        [0.0, 1.0, 0.0]
-    }
+    orthogonal_unit_axis_checked(u_bond, [0.0, 1.0, 0.0])
 }
 
 #[derive(Copy, Clone)]

@@ -159,16 +159,7 @@ impl<'a> P3dPackedResidueTable<'a> {
 
 #[inline]
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    if needle.len() > haystack.len() {
-        return false;
-    }
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    crate::metadata::index::contains_ascii_case_insensitive(haystack.as_bytes(), needle.as_bytes())
 }
 
 /// Zero-copy query and cross-table join engine over an orthogonal `.p3d` Structural Vault.

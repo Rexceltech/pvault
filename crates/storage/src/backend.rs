@@ -12,7 +12,7 @@
 
 use crate::format::{
     BiophysSchemaPolicy, CACHE_LINE_ALIGN, IntegrityPolicy, PVAULT_MAGIC, PinnedIndexView,
-    RawFooter, RawHeader, dom_sidecar_companion_path, pvpack_companion_path,
+    RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader, dom_sidecar_companion_path, pvpack_companion_path,
 };
 use crate::metadata::MetadataIndex;
 use bytes::Bytes;
@@ -860,7 +860,8 @@ impl LocalMmapStorage {
         if !valid_footer_magic {
             anyhow::bail!("Monolithic tail footer magic mismatch");
         }
-        let expected_footer_crc = crc32c::crc32c(&mmap[footer_start..footer_start + 44]);
+        let expected_footer_crc =
+            crc32c::crc32c(&mmap[footer_start..footer_start + RAW_FOOTER_CRC_BYTES]);
         if footer.footer_crc32c != expected_footer_crc {
             anyhow::bail!("Monolithic tail footer CRC32C mismatch");
         }

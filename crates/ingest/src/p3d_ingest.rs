@@ -20,7 +20,7 @@ use pvault_storage::metadata::HeaderPageCodec;
 use pvault_storage::p3d::format::{P3dChainInput, P3dVariantInput};
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::p3d::writer::{
-    PreEncodedConformationFrame, PreparedP3dChain, StructureVaultWriter, align_up_u64,
+    PreEncodedConformationFrame, PreparedP3dChain, StructureVaultWriter,
 };
 use pvault_storage::spool::{
     BufferedFileStream, lookup_or_hash_input_artifact, record_in_memory_input_artifact,
@@ -29,7 +29,7 @@ use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -795,47 +795,6 @@ fn process_entry_batch(
     Ok(())
 }
 
-fn parse_tar_octal_u64(field: &[u8]) -> Option<u64> {
-    if field.first().copied() == Some(0x80) {
-        // GNU base-256 binary length extension
-        let mut val = 0u64;
-        for &b in &field[1..] {
-            val = (val << 8) | u64::from(b);
-        }
-        return Some(val);
-    }
-    let trimmed_end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    let s = std::str::from_utf8(&field[..trimmed_end]).ok()?.trim();
-    if s.is_empty() {
-        return Some(0);
-    }
-    u64::from_str_radix(s, 8).ok()
-}
-
-fn read_exact_or_eof<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> std::io::Result<bool> {
-    let mut total = 0usize;
-    while !buf.is_empty() {
-        match reader.read(buf) {
-            Ok(0) => {
-                if total == 0 {
-                    return Ok(false);
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "Truncated tar block",
-                ));
-            }
-            Ok(n) => {
-                total += n;
-                buf = &mut buf[n..];
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
-}
-
 fn skip_bytes<R: BufRead>(reader: &mut R, mut to_skip: u64) -> std::io::Result<()> {
     while to_skip > 0 {
         let avail = reader.fill_buf()?;
@@ -869,16 +828,14 @@ fn stream_tar_archive<R: BufRead>(
     let mut batch_bytes: u64 = 0;
     let mut seen_cif_stems: HashSet<String> = HashSet::new();
     let mut next_long_name: Option<String> = None;
-    let mut header = [0u8; 512];
+    let mut header = [0u8; crate::tar_header::TAR_BLOCK_BYTES];
 
-    while read_exact_or_eof(reader, &mut header)? {
+    while crate::tar_header::read_tar_block_or_eof(reader, &mut header)? {
         if header.iter().all(|&b| b == 0) {
             break;
         }
-        let Some(entry_size) = parse_tar_octal_u64(&header[124..136]) else {
-            anyhow::bail!("Invalid octal size in tar header");
-        };
-        let aligned_size = align_up_u64(entry_size, 512);
+        let entry_size = crate::tar_header::parse_tar_size(&header[124..136])?;
+        let aligned_size = crate::tar_header::align_up_tar_block(entry_size)?;
         let typeflag = header[156];
 
         if typeflag == b'L' {
@@ -887,10 +844,7 @@ fn stream_tar_archive<R: BufRead>(
             let mut name_buf = vec![0u8; sz];
             reader.read_exact(&mut name_buf)?;
             skip_bytes(reader, aligned_size - entry_size)?;
-            let end = name_buf
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(name_buf.len());
+            let end = memchr::memchr(0, &name_buf).unwrap_or(name_buf.len());
             next_long_name = Some(String::from_utf8_lossy(&name_buf[..end]).into_owned());
             continue;
         }
@@ -898,15 +852,7 @@ fn stream_tar_archive<R: BufRead>(
         let name = if let Some(long_name) = next_long_name.take() {
             long_name
         } else {
-            let name_end = header[0..100].iter().position(|&b| b == 0).unwrap_or(100);
-            let base_name = std::str::from_utf8(&header[0..name_end]).unwrap_or("");
-            let prefix_end = header[345..500].iter().position(|&b| b == 0).unwrap_or(155);
-            let prefix = std::str::from_utf8(&header[345..345 + prefix_end]).unwrap_or("");
-            if prefix.is_empty() {
-                base_name.to_owned()
-            } else {
-                format!("{prefix}/{base_name}")
-            }
+            crate::tar_header::parse_ustar_path(&header)
         };
 
         let is_regular_file = matches!(typeflag, 0 | b'0');

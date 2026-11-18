@@ -10,9 +10,9 @@ use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::writer::VaultWriter;
 use std::fmt::Write as _;
-use std::fs;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Generates a deterministic multi-family Stockholm `.seed` stream with known centroid and
@@ -132,14 +132,44 @@ pub fn generate_stockholm_corpus(
     (stockholm, expected_families)
 }
 
-/// Builds a compact 5-sequence test `.pvault` container in `std::env::temp_dir().join(dir_name)`
-/// and returns `(temp_dir_path, Arc<VaultReader<LocalMmapStorage>>)`.
+/// RAII guard owning a temporary test vault directory; deletes the directory and its
+/// contents automatically on [`Drop`] (including test panics).
+#[derive(Debug)]
+pub struct TempVaultDir(tempfile::TempDir);
+
+impl TempVaultDir {
+    /// Returns the filesystem path of the temporary directory.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Deref for TempVaultDir {
+    type Target = Path;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0.path()
+    }
+}
+
+impl AsRef<Path> for TempVaultDir {
+    #[inline]
+    fn as_ref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+/// Builds a compact 5-sequence test `.pvault` container inside a unique RAII [`TempVaultDir`]
+/// and returns `(temp_dir_guard, Arc<VaultReader<LocalMmapStorage>>)`.
 pub fn create_small_test_vault(
     dir_name: &str,
-) -> anyhow::Result<(PathBuf, Arc<VaultReader<LocalMmapStorage>>)> {
-    let temp_dir = std::env::temp_dir().join(dir_name);
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir)?;
+) -> anyhow::Result<(TempVaultDir, Arc<VaultReader<LocalMmapStorage>>)> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix(&format!("{dir_name}_"))
+        .tempdir()?;
 
     let stockholm = concat!(
         "# STOCKHOLM 1.0\n",
@@ -161,8 +191,31 @@ pub fn create_small_test_vault(
         VaultWriter::new(TopologyMode::Monolithic).with_entity_kind(VaultEntityKind::DomainSlice);
     parse_stockholm_stream(Cursor::new(stockholm.as_bytes()), |c| writer.add_cluster(c))?;
 
-    let vault_path = temp_dir.join("test_web.pvault");
+    let vault_path = temp_dir.path().join("test_web.pvault");
     writer.finish(&vault_path)?;
     let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
-    Ok((temp_dir, reader))
+    Ok((TempVaultDir(temp_dir), reader))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_test_vault_temp_dir_cleans_up_on_drop() {
+        let dir_path = {
+            let (temp_dir, reader) =
+                create_small_test_vault("raii_drop_check").expect("create test vault");
+            let p = temp_dir.path().to_path_buf();
+            assert!(p.exists());
+            assert!(temp_dir.join("test_web.pvault").exists());
+            assert_eq!(reader.index_view().header().num_seqs, 5);
+            drop(reader);
+            p
+        };
+        assert!(
+            !dir_path.exists(),
+            "TempVaultDir must remove directory on Drop"
+        );
+    }
 }

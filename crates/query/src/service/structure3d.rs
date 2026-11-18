@@ -650,52 +650,25 @@ impl<S: VaultStorage> VaultService<S> {
         allow_fuzzy_or_ranged: bool,
         out: &mut Vec<(SeqId, String)>,
     ) {
-        let Some(dom) = self.reader.domain_sidecar() else {
-            return;
-        };
-        if !dom.has_protein_csr() {
-            return;
-        }
         let parsed = AccessionDomainQuery::parse(raw_probe);
         if parsed.domain_range_1based.is_none() && !allow_fuzzy_or_ranged {
             return;
         }
-        let stem = pvault_storage::pdom::extract_uniprot_protein_stem(raw_probe);
-        if stem.is_empty() {
-            return;
-        }
-        let seed_sid = crate::reader::lookup::resolve_unmasked_protein_seed_seq_id_fast(
+        let Some(loci) = crate::reader::lookup::collect_pdom_csr_loci_for_stem(
             self.reader.as_ref(),
-            stem,
-        )
-        .or_else(|| {
-            bridged_stems.iter().find_map(|alt| {
-                crate::reader::lookup::resolve_unmasked_protein_seed_seq_id_fast(
-                    self.reader.as_ref(),
-                    alt,
-                )
-            })
-        });
-        let Some(seed) = seed_sid else {
-            return;
-        };
-        let Some(pid) = dom.protein_id_for_seq(seed) else {
+            raw_probe,
+            bridged_stems,
+            self.universe_mask(),
+            crate::reader::lookup::PdomSeedLookupMode::FastPrefixOnly,
+        ) else {
             return;
         };
         let requested_span = parsed.domain_range_1based.and_then(|(s, e)| {
             pvault_core::types::CanonicalSpan1::from_raw_1based(s.get(), e.get())
         });
-        let umask = self.universe_mask();
-        let all_loci = dom.loci();
-        for locus_idx in dom.protein_locus_range(pid) {
-            let Some(locus) = all_loci.get(locus_idx) else {
-                continue;
-            };
-            let Some((sid, locus_span)) =
-                dom.resolve_active_locus_for_mask(locus_idx, locus, umask)
-            else {
-                continue;
-            };
+        for locus in loci {
+            let sid = locus.seq_id;
+            let locus_span = locus.canon_span_1based;
             if let Some(req_sp) = requested_span {
                 let Some(ls) = locus_span else {
                     continue;
@@ -2475,22 +2448,21 @@ fn join_entry_covers_contact_pairs(
 }
 
 #[inline]
-fn resolve_join_entry_span_and_slice_gaps<'a>(
-    entry: P3dJoinEntry,
-    explicit_dom_s0: u16,
-    chain_entry: &pvault_core::types::RawP3dChainEntry,
+/// Slices and shifts chain-level [`PolymerGapRun`] markers into window-relative coordinates
+/// `[0 .. eff_len)` for a sub-chain window starting at `start_0based`.
+pub(super) fn slice_chain_gap_runs<'a>(
     chain_gaps: &'a [pvault_core::types::PolymerGapRun],
+    full_len: u16,
     start_0based: u16,
     eff_len: u16,
     owned_slice_gaps: &'a mut Vec<pvault_core::types::PolymerGapRun>,
-) -> (u16, &'a [pvault_core::types::PolymerGapRun]) {
-    let span_start_0based = entry.canonical_origin_0based(explicit_dom_s0);
+) -> &'a [pvault_core::types::PolymerGapRun] {
     if chain_gaps.is_empty() {
-        return (span_start_0based, &[]);
+        return &[];
     }
     let s0 = usize::from(start_0based);
-    if s0 == 0 && eff_len == chain_entry.span_len {
-        return (span_start_0based, chain_gaps);
+    if s0 == 0 && eff_len == full_len {
+        return chain_gaps;
     }
     owned_slice_gaps.clear();
     let end = s0.saturating_add(usize::from(eff_len));
@@ -2506,7 +2478,27 @@ fn resolve_join_entry_span_and_slice_gaps<'a>(
             });
         }
     }
-    (span_start_0based, owned_slice_gaps.as_slice())
+    owned_slice_gaps.as_slice()
+}
+
+fn resolve_join_entry_span_and_slice_gaps<'a>(
+    entry: P3dJoinEntry,
+    explicit_dom_s0: u16,
+    chain_entry: &pvault_core::types::RawP3dChainEntry,
+    chain_gaps: &'a [pvault_core::types::PolymerGapRun],
+    start_0based: u16,
+    eff_len: u16,
+    owned_slice_gaps: &'a mut Vec<pvault_core::types::PolymerGapRun>,
+) -> (u16, &'a [pvault_core::types::PolymerGapRun]) {
+    let span_start_0based = entry.canonical_origin_0based(explicit_dom_s0);
+    let sliced = slice_chain_gap_runs(
+        chain_gaps,
+        chain_entry.span_len,
+        start_0based,
+        eff_len,
+        owned_slice_gaps,
+    );
+    (span_start_0based, sliced)
 }
 
 #[cfg(test)]

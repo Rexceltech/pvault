@@ -6,9 +6,10 @@
 //! totality (`eval(P) & eval(!P) == \emptyset` and `eval(P) | eval(!P) == U_p3d`) across all 40
 //! [`FieldPredicate`] variants (all 66 canonical `WHERE` fields).
 
+use crate::dsl::eval::p3d_bridge::P3dPredicateSplit;
 use crate::dsl::{
-    ArchPattern, CompOp, ConstellationSpec, FieldPredicate, FilterExpr,
-    MAX_3D_CONSTELLATION_CANDIDATES, NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    ArchPattern, ConstellationSpec, FieldPredicate, FilterExpr, MAX_3D_CONSTELLATION_CANDIDATES,
+    NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
 use crate::service::{ConformationFilter, VaultService};
 use pvault_core::types::{P3dChainId, PolymerGapRun, Residue, SeqId, VaultEntityKind};
@@ -329,12 +330,33 @@ fn eval_chain_expr<S: VaultStorage>(
             let mut order: Vec<usize> = (0..children.len()).collect();
             order.sort_by_key(|&idx| child_eval_order_key(&children[idx]));
             let mut running = scope.clone();
+            let mut p3d_batch: Vec<&FieldPredicate> = Vec::new();
+            let flush_p3d_batch =
+                |running: &mut RoaringBitmap, p3d_batch: &mut Vec<&FieldPredicate>| {
+                    if !p3d_batch.is_empty() && !running.is_empty() {
+                        *running = ctx
+                            .coindexed_svc
+                            .eval_fused_p3d_predicates(Some(running), p3d_batch);
+                        p3d_batch.clear();
+                    }
+                };
             for idx in order {
+                if running.is_empty() {
+                    break;
+                }
+                if let FilterExpr::Pred(pred) = &children[idx]
+                    && P3dPredicateSplit::is_p3d_field_predicate(pred)
+                {
+                    p3d_batch.push(pred);
+                    continue;
+                }
+                flush_p3d_batch(&mut running, &mut p3d_batch);
                 if running.is_empty() {
                     break;
                 }
                 running = eval_chain_expr(ctx, &children[idx], &running)?;
             }
+            flush_p3d_batch(&mut running, &mut p3d_batch);
             Ok(running)
         }
         FilterExpr::Or(children) => {
@@ -354,90 +376,6 @@ fn eval_chain_expr<S: VaultStorage>(
             Ok(acc)
         }
         FilterExpr::Pred(pred) => eval_chain_pred(ctx, pred, scope),
-    }
-}
-
-fn split_numeric_negation<T: Copy>(np: &NumericPredicate<T>) -> (NumericPredicate<T>, bool) {
-    match np {
-        NumericPredicate::Compare {
-            op: CompOp::Ne,
-            val,
-        } => (
-            NumericPredicate::Compare {
-                op: CompOp::Eq,
-                val: *val,
-            },
-            true,
-        ),
-        NumericPredicate::Between {
-            min,
-            max,
-            polarity: PredicatePolarity::Negated,
-        } => (
-            NumericPredicate::Between {
-                min: *min,
-                max: *max,
-                polarity: PredicatePolarity::Positive,
-            },
-            true,
-        ),
-        NumericPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Negated,
-        } => (
-            NumericPredicate::InSet {
-                values: values.clone(),
-                polarity: PredicatePolarity::Positive,
-            },
-            true,
-        ),
-        other => (other.clone(), false),
-    }
-}
-
-fn split_string_negation(sp: &StringMatchPredicate) -> (StringMatchPredicate, bool) {
-    match sp {
-        StringMatchPredicate::Exact {
-            pattern,
-            polarity: PredicatePolarity::Negated,
-        } => (
-            StringMatchPredicate::Exact {
-                pattern: pattern.clone(),
-                polarity: PredicatePolarity::Positive,
-            },
-            true,
-        ),
-        StringMatchPredicate::Prefix {
-            prefix,
-            polarity: PredicatePolarity::Negated,
-        } => (
-            StringMatchPredicate::Prefix {
-                prefix: prefix.clone(),
-                polarity: PredicatePolarity::Positive,
-            },
-            true,
-        ),
-        StringMatchPredicate::Contains {
-            needle,
-            polarity: PredicatePolarity::Negated,
-        } => (
-            StringMatchPredicate::Contains {
-                needle: needle.clone(),
-                polarity: PredicatePolarity::Positive,
-            },
-            true,
-        ),
-        StringMatchPredicate::InSet {
-            values,
-            polarity: PredicatePolarity::Negated,
-        } => (
-            StringMatchPredicate::InSet {
-                values: values.clone(),
-                polarity: PredicatePolarity::Positive,
-            },
-            true,
-        ),
-        other => (other.clone(), false),
     }
 }
 
@@ -653,27 +591,13 @@ fn chain_matches_constellation<S: VaultStorage>(
     {
         return Ok(false);
     }
-    let eff_gaps: &[PolymerGapRun] =
-        if chain_gaps.is_empty() || (start_0based == 0 && eff_len == chain_entry.span_len) {
-            chain_gaps
-        } else {
-            slice_gaps.clear();
-            let s0 = usize::from(start_0based);
-            let end = s0.saturating_add(usize::from(eff_len));
-            for g in chain_gaps {
-                let a = usize::from(g.atom_idx);
-                if a > s0
-                    && a < end
-                    && let Ok(rel) = u16::try_from(a - s0)
-                {
-                    slice_gaps.push(PolymerGapRun {
-                        atom_idx: rel,
-                        missing_residues: g.missing_residues,
-                    });
-                }
-            }
-            slice_gaps.as_slice()
-        };
+    let eff_gaps = super::structure3d::slice_chain_gap_runs(
+        chain_gaps,
+        chain_entry.span_len,
+        start_0based,
+        eff_len,
+        slice_gaps,
+    );
 
     if !spec.matches_stage1_residues_with_gaps(scratch_res, span_start_0based, eff_gaps) {
         return Ok(polarity.apply(false));
@@ -766,7 +690,7 @@ fn eval_str_dual<S: VaultStorage>(
     wrap: fn(StringMatchPredicate) -> FieldPredicate,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let (pos_sp, neg) = split_string_negation(sp);
+    let (pos_sp, neg) = sp.split_negation();
     eval_dual_source_pred(ctx, wrap(pos_sp), neg, scope)
 }
 
@@ -776,7 +700,7 @@ fn eval_num_dual<S: VaultStorage, T: Copy>(
     wrap: fn(NumericPredicate<T>) -> FieldPredicate,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let (pos_np, neg) = split_numeric_negation(np);
+    let (pos_np, neg) = np.split_negation();
     eval_dual_source_pred(ctx, wrap(pos_np), neg, scope)
 }
 
@@ -786,7 +710,7 @@ fn eval_str_rel<S: VaultStorage>(
     wrap: fn(StringMatchPredicate) -> FieldPredicate,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let (pos_sp, neg) = split_string_negation(sp);
+    let (pos_sp, neg) = sp.split_negation();
     eval_relational_only_pred(ctx, wrap(pos_sp), neg, scope)
 }
 
@@ -796,7 +720,7 @@ fn eval_num_rel<S: VaultStorage, T: Copy>(
     wrap: fn(NumericPredicate<T>) -> FieldPredicate,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let (pos_np, neg) = split_numeric_negation(np);
+    let (pos_np, neg) = np.split_negation();
     eval_relational_only_pred(ctx, wrap(pos_np), neg, scope)
 }
 
@@ -805,7 +729,7 @@ fn eval_seq_id_chain_pred<S: VaultStorage>(
     np: &NumericPredicate<SeqId>,
     scope: &RoaringBitmap,
 ) -> anyhow::Result<RoaringBitmap> {
-    let (pos_np, neg) = split_numeric_negation(np);
+    let (pos_np, neg) = np.split_negation();
     if ctx.relational_services.is_empty() {
         let pos_bm = ctx.coindexed_svc.eval_expr_with_candidates(
             &FilterExpr::Pred(FieldPredicate::SeqId(pos_np)),

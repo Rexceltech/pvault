@@ -1247,6 +1247,7 @@ dependencies = [
  "pvault-core",
  "pvault-ingest",
  "pvault-storage",
+ "tempfile",
 ]
 
 [[package]]

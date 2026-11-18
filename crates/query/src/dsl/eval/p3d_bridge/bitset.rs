@@ -45,7 +45,7 @@ pub(in crate::dsl) struct P3dSurvivalEstimate {
 /// `Plddt`, `MinPlddt`, `Conformations`, `Resolution`, `HelixPct`, `SheetPct`, `CoilPct`, plus Priority-0
 /// `conf_count < 2` checks for `HingeResidues` / `HingeRmsd`) and cold/arena per-chain predicates
 /// (`Structure3diMotif`, `HingeResidues`, `HingeRmsd`).
-pub(in crate::dsl) struct P3dPredicateSplit<'a> {
+pub(crate) struct P3dPredicateSplit<'a> {
     pub(super) all_preds: &'a [&'a FieldPredicate],
     pub(super) compiled_hot: Vec<CompiledStructure3dPredicate>,
     pub(super) cofactor_preds: Vec<(&'a [CofactorCode], bool, PredicatePolarity)>,
@@ -219,6 +219,22 @@ fn compile_p3d_hot_predicate(pred: &FieldPredicate) -> CompiledStructure3dPredic
 }
 
 impl<'a> P3dPredicateSplit<'a> {
+    /// Returns `true` iff `pred` is one of the 5 `.p3d` chain-attribute predicate variants
+    /// (`StructureSource`, `StructureLicense`, `StructureCofactor`, `Structure3diMotif`, `Structure3d`)
+    /// evaluated by [`P3dPredicateSplit`] / `eval_fused_p3d_predicates`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_p3d_field_predicate(pred: &FieldPredicate) -> bool {
+        matches!(
+            pred,
+            FieldPredicate::StructureSource { .. }
+                | FieldPredicate::StructureLicense { .. }
+                | FieldPredicate::StructureCofactor { .. }
+                | FieldPredicate::Structure3diMotif { .. }
+                | FieldPredicate::Structure3d { .. }
+        )
+    }
+
     /// Partitions `all_preds` into hot `SoA`, cofactor, and cold predicates, ordering hot predicates by
     /// ascending empirical chain survival from `stats` when available (`INV-HIST-PRED-ORDER-2`).
     pub(in crate::dsl) fn from_slice(
@@ -489,13 +505,7 @@ impl<'a> P3dPredicateSplit<'a> {
                 .cofactor_preds
                 .iter()
                 .all(|&(cofs, wildcard_any, pol)| {
-                    let chain_cofs = soa.chain_cofactors(c_idx);
-                    let matched = if wildcard_any {
-                        !chain_cofs.is_empty()
-                    } else {
-                        cofs.iter().any(|want| chain_cofs.contains(want))
-                    };
-                    pol.apply(matched)
+                    matches_chain_cofactors(soa, c_idx, cofs, wildcard_any, pol)
                 })
     }
 
@@ -1004,6 +1014,23 @@ impl ChainPassBitset {
 }
 
 #[inline]
+fn matches_chain_cofactors(
+    soa: &SoaStructure3dView<'_>,
+    c_idx: usize,
+    cofactors: &[CofactorCode],
+    wildcard_any: bool,
+    polarity: PredicatePolarity,
+) -> bool {
+    let chain_cofs = soa.chain_cofactors(c_idx);
+    let matched = if wildcard_any {
+        !chain_cofs.is_empty()
+    } else {
+        cofactors.iter().any(|want| chain_cofs.contains(want))
+    };
+    polarity.apply(matched)
+}
+
+#[inline]
 pub(super) fn matches_p3d_chain_predicate(
     p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     p3d_view: &P3dPinnedIndexView<'_>,
@@ -1017,31 +1044,11 @@ pub(super) fn matches_p3d_chain_predicate(
         return false;
     }
     match pred {
-        FieldPredicate::StructureSource { sources, polarity } => {
-            let Some(src) = soa.source(c_idx) else {
-                return false;
-            };
-            polarity.apply(sources.contains(&src))
-        }
-        FieldPredicate::StructureLicense { licenses, polarity } => {
-            let Some(lic) = soa.license_kind(c_idx) else {
-                return false;
-            };
-            polarity.apply(licenses.contains(&lic))
-        }
         FieldPredicate::StructureCofactor {
             cofactors,
             wildcard_any,
             polarity,
-        } => {
-            let chain_cofs = soa.chain_cofactors(c_idx);
-            let matched = if *wildcard_any {
-                !chain_cofs.is_empty()
-            } else {
-                cofactors.iter().any(|want| chain_cofs.contains(want))
-            };
-            polarity.apply(matched)
-        }
+        } => matches_chain_cofactors(soa, c_idx, cofactors, *wildcard_any, *polarity),
         FieldPredicate::Structure3diMotif {
             pattern, polarity, ..
         } => {
@@ -1051,54 +1058,9 @@ pub(super) fn matches_p3d_chain_predicate(
             polarity.apply(pattern.is_match_packed_3di(packed_3di, len))
         }
         FieldPredicate::Structure3d {
-            metric,
+            metric: Structure3dMetric::HingeResidues,
             pred: num_pred,
-        } => matches_p3d_metric(p3d, p3d_view, soa, cid, *metric, num_pred, cache),
-        _ => false,
-    }
-}
-
-#[inline]
-fn matches_p3d_metric(
-    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
-    p3d_view: &P3dPinnedIndexView<'_>,
-    soa: &SoaStructure3dView<'_>,
-    cid: P3dChainId,
-    metric: Structure3dMetric,
-    num_pred: &NumericPredicate<f32>,
-    cache: &mut ChainEvalCache,
-) -> bool {
-    let c_idx = cid.get() as usize;
-    match metric {
-        Structure3dMetric::Conformations => num_pred.matches_f32(f32::from(soa.conf_count(c_idx))),
-        Structure3dMetric::Resolution => {
-            let res_h = soa.resolution_hundredths_at(c_idx);
-            if res_h == 0 {
-                return false;
-            }
-            let res_a = f32::from(res_h) / 100.0;
-            num_pred.matches_f32(res_a)
-        }
-        Structure3dMetric::Plddt => soa
-            .predicted_mean_plddt_at(c_idx)
-            .is_some_and(|p| num_pred.matches_f32(f32::from(p))),
-        Structure3dMetric::MinPlddt => soa
-            .predicted_min_plddt_at(c_idx)
-            .is_some_and(|p| num_pred.matches_f32(f32::from(p))),
-        Structure3dMetric::BFactor => soa
-            .experimental_mean_bfactor_at(c_idx)
-            .is_some_and(|b| num_pred.matches_f32(b)),
-        Structure3dMetric::MaxBFactor => soa
-            .experimental_max_bfactor_at(c_idx)
-            .is_some_and(|b| num_pred.matches_f32(b)),
-        Structure3dMetric::HelixPct => {
-            num_pred.matches_f32(f32::from(soa.helix_pct_q(c_idx)) * 0.5)
-        }
-        Structure3dMetric::SheetPct => {
-            num_pred.matches_f32(f32::from(soa.sheet_pct_q(c_idx)) * 0.5)
-        }
-        Structure3dMetric::CoilPct => num_pred.matches_f32(f32::from(soa.coil_pct_q(c_idx)) * 0.5),
-        Structure3dMetric::HingeResidues => {
+        } => {
             if soa.conf_count(c_idx) < 2 {
                 return num_pred.matches_f32(0.0);
             }
@@ -1121,7 +1083,10 @@ fn matches_p3d_metric(
             )]
             num_pred.matches_f32(count as f32)
         }
-        Structure3dMetric::HingeRmsd => {
+        FieldPredicate::Structure3d {
+            metric: Structure3dMetric::HingeRmsd,
+            pred: num_pred,
+        } => {
             if soa.conf_count(c_idx) < 2 {
                 return num_pred.matches_f32(0.0);
             }
@@ -1140,6 +1105,12 @@ fn matches_p3d_metric(
             };
             num_pred.matches_f32(rmsd)
         }
+        FieldPredicate::StructureSource { .. }
+        | FieldPredicate::StructureLicense { .. }
+        | FieldPredicate::Structure3d { .. } => {
+            compile_p3d_hot_predicate(pred).evaluate_chain(soa, c_idx)
+        }
+        _ => false,
     }
 }
 

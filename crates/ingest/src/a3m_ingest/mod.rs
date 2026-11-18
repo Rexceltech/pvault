@@ -65,7 +65,6 @@ pub(crate) const PARALLEL_SEQ_BATCH: usize = 16_384;
 pub(crate) const PARALLEL_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_DENSE_ROUTER_MID: usize = 2_500_000_000;
 pub(crate) const ORPHAN_HEADER_IN_MEM_LIMIT: usize = 16 * 1024 * 1024;
-pub(crate) const TAR_BLOCK_BYTES: usize = 512;
 pub(crate) const MAX_TAR_METADATA_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_TAR_ENTRY_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const DEFAULT_MAX_IN_MEMORY_ARENA_BYTES: usize = 128 * 1024 * 1024;

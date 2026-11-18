@@ -269,6 +269,10 @@ pub struct RawP3dFooter {
 
 const _: () = assert!(core::mem::size_of::<RawP3dFooter>() == 64);
 
+/// Byte prefix length of [`RawP3dFooter`] covered by `footer_crc32c` (`offset_of!(RawP3dFooter, footer_crc32c)`).
+pub const RAW_P3D_FOOTER_CRC_BYTES: usize = core::mem::offset_of!(RawP3dFooter, footer_crc32c);
+const _: () = assert!(RAW_P3D_FOOTER_CRC_BYTES == 36);
+
 /// Computes the Section 0 Header CRC32C for a `RawP3dHeader` with `section_descriptors[0].crc32c` zeroed.
 ///
 /// Honors `section_descriptors[0].byte_len` when set to `LEGACY_BYTE_LEN` (`16,688` bytes) for

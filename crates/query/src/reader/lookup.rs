@@ -727,17 +727,18 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
         }
 
         let dom = self.domain_sidecar();
-        if let Some(ref d) = dom
-            && d.has_protein_csr()
-            && let Some(seed_sid) = resolve_unmasked_protein_seed_seq_id(self, &base_stem)
-            && let Some(pid) = d.protein_id_for_seq(seed_sid)
-        {
+        if let Some(loci) = collect_pdom_csr_loci_for_stem(
+            self,
+            &base_stem,
+            &[],
+            universe_mask,
+            PdomSeedLookupMode::AllowPipeScan,
+        ) {
             return Ok(build_csr_domain_architecture(
                 self,
-                d,
+                dom.as_ref(),
                 base_stem,
-                pid,
-                universe_mask,
+                &loci,
             ));
         }
 
@@ -1321,11 +1322,77 @@ pub(crate) fn resolve_seq_canonical_span1<S: VaultStorage>(
         .or_else(|| parse_accession_residue_span(accession).map(CanonicalSpan1::from))
 }
 
-pub(crate) fn resolve_unmasked_protein_seed_seq_id<S: VaultStorage>(
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PdomResolvedLocus {
+    pub seq_id: SeqId,
+    pub canon_span_1based: Option<CanonicalSpan1>,
+    pub family_id: u32,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PdomSeedLookupMode {
+    AllowPipeScan,
+    FastPrefixOnly,
+}
+
+/// Resolves all active `.pdom` `PVDOM21` CSR loci sharing the protein containing `seed_seq_id`,
+/// returning `None` when the vault has no protein CSR or `seed_seq_id` is unmapped.
+pub(crate) fn collect_pdom_csr_loci_for_seq_id<S: VaultStorage>(
     reader: &VaultReader<S>,
-    base_stem: &str,
-) -> Option<SeqId> {
-    resolve_unmasked_protein_seed_seq_id_inner(reader, base_stem, true)
+    seed_seq_id: SeqId,
+    universe_mask: Option<&RoaringBitmap>,
+) -> Option<Vec<PdomResolvedLocus>> {
+    let dom = reader.domain_sidecar()?;
+    if !dom.has_protein_csr() {
+        return None;
+    }
+    let pid = dom.protein_id_for_seq(seed_seq_id)?;
+    let locus_range = dom.protein_locus_range(pid);
+    let all_loci = dom.loci();
+    let mut out = Vec::with_capacity(locus_range.len());
+    for locus_idx in locus_range {
+        let Some(locus) = all_loci.get(locus_idx) else {
+            continue;
+        };
+        let Some((seq_id, canon_span_1based)) =
+            dom.resolve_active_locus_for_mask(locus_idx, locus, universe_mask)
+        else {
+            continue;
+        };
+        out.push(PdomResolvedLocus {
+            seq_id,
+            canon_span_1based,
+            family_id: locus.family_id,
+        });
+    }
+    Some(out)
+}
+
+/// Resolves all active `.pdom` `PVDOM21` CSR loci for a `UniProt` accession/stem probe (with optional
+/// alternate bridged stems), returning `None` when no `.pdom` protein CSR seed resolves.
+pub(crate) fn collect_pdom_csr_loci_for_stem<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    raw_probe: &str,
+    alt_stems: &[String],
+    universe_mask: Option<&RoaringBitmap>,
+    mode: PdomSeedLookupMode,
+) -> Option<Vec<PdomResolvedLocus>> {
+    let dom = reader.domain_sidecar()?;
+    if !dom.has_protein_csr() {
+        return None;
+    }
+    let stem = extract_uniprot_protein_stem(raw_probe);
+    if stem.is_empty() {
+        return None;
+    }
+    let allow_pipe_scan = matches!(mode, PdomSeedLookupMode::AllowPipeScan);
+    let seed_sid = resolve_unmasked_protein_seed_seq_id_inner(reader, stem, allow_pipe_scan)
+        .or_else(|| {
+            alt_stems.iter().find_map(|alt| {
+                resolve_unmasked_protein_seed_seq_id_inner(reader, alt, allow_pipe_scan)
+            })
+        })?;
+    collect_pdom_csr_loci_for_seq_id(reader, seed_sid, universe_mask)
 }
 
 /// Resolves an unmasked seed `SeqId` for `base_stem` in $O(\log N)$ time without triggering
@@ -1401,26 +1468,16 @@ fn resolve_brick_family<S: VaultStorage>(
 
 fn build_csr_domain_architecture<S: VaultStorage>(
     reader: &VaultReader<S>,
-    dom: &pvault_storage::format::DomainSidecarView<'_>,
+    dom: Option<&pvault_storage::format::DomainSidecarView<'_>>,
     base_stem: String,
-    pid: u32,
-    universe_mask: Option<&RoaringBitmap>,
+    loci: &[PdomResolvedLocus],
 ) -> ProteinDomainArchitecture {
     let view = reader.index_view();
-    let locus_range = dom.protein_locus_range(pid);
-    let all_loci = dom.loci();
-    let mut bricks = Vec::with_capacity(locus_range.len());
+    let mut bricks = Vec::with_capacity(loci.len());
     let mut first_tax: Option<TaxId> = None;
 
-    for locus_idx in locus_range {
-        let Some(locus) = all_loci.get(locus_idx) else {
-            continue;
-        };
-        let Some((seq_id, locus_span1)) =
-            dom.resolve_active_locus_for_mask(locus_idx, locus, universe_mask)
-        else {
-            continue;
-        };
+    for &locus in loci {
+        let seq_id = locus.seq_id;
         let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
             continue;
         };
@@ -1434,12 +1491,13 @@ fn build_csr_domain_architecture<S: VaultStorage>(
             .metadata()
             .get_accession(seq_id)
             .unwrap_or_else(|_| format!("seq_{}", seq_id.get()));
-        let canonical_span = locus_span1
+        let canonical_span = locus
+            .canon_span_1based
             .or_else(|| parse_accession_residue_span(&accession).map(CanonicalSpan1::from));
         let residue_span = canonical_span.and_then(CanonicalSpan1::try_to_span0);
         let (family_id, family_name) = resolve_brick_family(
             reader,
-            Some(dom),
+            dom,
             seq_id,
             cluster_id,
             FamilyId::new(locus.family_id),

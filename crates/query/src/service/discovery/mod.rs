@@ -1038,22 +1038,13 @@ impl<S: VaultStorage> VaultService<S> {
             LookupQuery::AccessionStem { stem, limit } => (stem, limit),
             LookupQuery::BySeqId(_) | LookupQuery::BySequenceHash { .. } => return,
         };
-        let Some(dom) = self.reader.domain_sidecar() else {
-            return;
-        };
-        if !dom.has_protein_csr() {
-            return;
-        }
-        let stem = pvault_storage::pdom::extract_uniprot_protein_stem(raw_probe);
-        if stem.is_empty() {
-            return;
-        }
-        let Some(seed_sid) =
-            crate::reader::lookup::resolve_unmasked_protein_seed_seq_id(self.reader.as_ref(), stem)
-        else {
-            return;
-        };
-        let Some(pid) = dom.protein_id_for_seq(seed_sid) else {
+        let Some(loci) = crate::reader::lookup::collect_pdom_csr_loci_for_stem(
+            self.reader.as_ref(),
+            raw_probe,
+            &[],
+            self.universe_mask(),
+            crate::reader::lookup::PdomSeedLookupMode::AllowPipeScan,
+        ) else {
             return;
         };
         let requested_span = AccessionDomainQuery::parse(raw_probe)
@@ -1061,17 +1052,9 @@ impl<S: VaultStorage> VaultService<S> {
             .and_then(|(s, e)| {
                 pvault_core::types::CanonicalSpan1::from_raw_1based(s.get(), e.get())
             });
-        let umask = self.universe_mask();
-        let all_loci = dom.loci();
-        for locus_idx in dom.protein_locus_range(pid) {
-            let Some(locus) = all_loci.get(locus_idx) else {
-                continue;
-            };
-            let Some((sid, locus_span)) =
-                dom.resolve_active_locus_for_mask(locus_idx, locus, umask)
-            else {
-                continue;
-            };
+        for locus in loci {
+            let sid = locus.seq_id;
+            let locus_span = locus.canon_span_1based;
             if let Some(req_sp) = requested_span
                 && locus_span.is_none_or(|ls| {
                     let s = ls.start_1based().max(req_sp.start_1based());

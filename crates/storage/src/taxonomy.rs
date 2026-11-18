@@ -445,6 +445,8 @@ pub struct RawPvtaxHeader {
 }
 
 const _: () = assert!(std::mem::size_of::<RawPvtaxHeader>() == 128);
+const PVTAX_HEADER_CRC_BYTES: usize = core::mem::offset_of!(RawPvtaxHeader, header_crc32c);
+const _: () = assert!(PVTAX_HEADER_CRC_BYTES == 124);
 
 /// 24-byte directory header for a single `.pvault` database's pre-materialized superkingdom bitmaps
 /// in Section 5 (`VaultSuperkingdomBitmaps`, `#[repr(C)]`, `Pod`, `Zeroable`).
@@ -734,7 +736,7 @@ impl TaxPvtaxBuilder {
         hdr.sec5_vault_sk_crc32c = sec5_crc.to_le();
         hdr.header_crc32c = 0;
         let hdr_bytes_pre = bytemuck::bytes_of(&hdr);
-        hdr.header_crc32c = crc32c(&hdr_bytes_pre[..124]).to_le();
+        hdr.header_crc32c = crc32c(&hdr_bytes_pre[..PVTAX_HEADER_CRC_BYTES]).to_le();
 
         let mut out = vec![0u8; total_len];
         out[..sec5_off].copy_from_slice(&existing_bytes[..sec5_off]);
@@ -1536,7 +1538,7 @@ impl TaxPvtaxBuilder {
             header_crc32c: 0,
         };
         let hdr_bytes_pre = bytemuck::bytes_of(&hdr);
-        hdr.header_crc32c = crc32c(&hdr_bytes_pre[..124]).to_le();
+        hdr.header_crc32c = crc32c(&hdr_bytes_pre[..PVTAX_HEADER_CRC_BYTES]).to_le();
 
         let mut out = vec![0u8; total_len];
         out[..128].copy_from_slice(bytemuck::bytes_of(&hdr));
@@ -1948,7 +1950,7 @@ impl TaxPvtaxView {
             "Unsupported .pvtax version {version} (expected {PVTAX_VERSION})"
         );
         let expected_hdr_crc = u32::from_le(header.header_crc32c);
-        let actual_hdr_crc = crc32c(&bytes[..124]);
+        let actual_hdr_crc = crc32c(&bytes[..PVTAX_HEADER_CRC_BYTES]);
         ensure!(
             expected_hdr_crc == actual_hdr_crc,
             ".pvtax Section 0 header CRC32C mismatch (expected {expected_hdr_crc:#010x}, got {actual_hdr_crc:#010x})"

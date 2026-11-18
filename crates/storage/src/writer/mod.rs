@@ -17,9 +17,9 @@ use self::sinks::{
     AssembledClusterSections, BiophysIndexSink, CentroidArenaSink, ClusterDirSink, SeqDirSink,
 };
 use crate::format::{
-    HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS, HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC, RawFooter,
-    RawHeader, build_dom_sidecar_bytes_with_proteins, compute_header_crc32c,
-    dom_sidecar_companion_path, pvpack_companion_path,
+    HEADER_FLAG_HAS_LARGE_MEMBER_DELTAS, HEADER_PAGE_BYTES, PAGE_ALIGN, PVAULT_MAGIC,
+    RAW_FOOTER_CRC_BYTES, RawFooter, RawHeader, build_dom_sidecar_bytes_with_proteins,
+    compute_header_crc32c, dom_sidecar_companion_path, pvpack_companion_path,
 };
 use crate::metadata::{
     CsrStringSpool, HeaderPageCodec, MetadataSectionOutput, PreDecomposedMemberMeta,
@@ -1057,7 +1057,8 @@ impl VaultWriter {
                 footer_crc32c: 0,
                 reserved: [0; 16],
             };
-            footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..44]);
+            footer.footer_crc32c =
+                crc32c::crc32c(&bytemuck::bytes_of(&footer)[..RAW_FOOTER_CRC_BYTES]);
             writer.write_all(bytemuck::bytes_of(&footer))?;
             writer.flush()?;
             let _ = writer.get_ref().set_len(total_file_bytes);

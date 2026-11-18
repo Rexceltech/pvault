@@ -12,6 +12,7 @@ pub use crate::metadata::accession::{
 };
 pub use crate::metadata::csr::ZeroCopyStringTable;
 pub use cursor::SortedStemJoinCursor;
+pub(crate) use scans::contains_ascii_case_insensitive;
 pub use scans::{DescriptionScanTerm, ScanTermPolarity};
 pub use tax_summary::{
     SuperkingdomRankLut, SuperkingdomSlot, TaxRankCount, TaxonSummaryEntry, TaxonomicSummary,

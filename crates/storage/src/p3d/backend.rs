@@ -1,6 +1,6 @@
 //! Memory-Mapped Storage Backend for `.p3d` Structural Vaults (`pvault_storage::p3d::backend`).
 
-use super::format::{P3D_MAGIC, P3dPinnedIndexView, RawP3dFooter};
+use super::format::{P3D_MAGIC, P3dPinnedIndexView, RAW_P3D_FOOTER_CRC_BYTES, RawP3dFooter};
 use crate::backend::{AccessPatternHint, MAX_STARTUP_WILLNEED_BYTES, MmapSliceOwner, VaultStorage};
 use crate::format::{
     BiophysSchemaPolicy, IntegrityPolicy, p3d_pack_companion_path,
@@ -55,7 +55,8 @@ impl LocalP3dMmapStorage {
         if footer.magic != P3D_MAGIC {
             anyhow::bail!("P3D tail footer magic mismatch");
         }
-        let expected_footer_crc = crc32c::crc32c(&mmap[footer_start..footer_start + 36]);
+        let expected_footer_crc =
+            crc32c::crc32c(&mmap[footer_start..footer_start + RAW_P3D_FOOTER_CRC_BYTES]);
         if footer.footer_crc32c != expected_footer_crc {
             anyhow::bail!("P3D tail footer CRC32C mismatch");
         }

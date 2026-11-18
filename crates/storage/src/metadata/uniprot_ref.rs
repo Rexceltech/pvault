@@ -755,12 +755,10 @@ fn parse_id_line_seq_len_aa(body: &str) -> u32 {
 
 #[inline]
 fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+    if needle_lower.is_empty() {
         return false;
     }
-    haystack
-        .windows(needle_lower.len())
-        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+    crate::metadata::index::contains_ascii_case_insensitive(haystack, needle_lower)
 }
 
 /// Returns `true` when a FASTA / `UniProt` / `UniRef` / Stockholm description carries an explicit

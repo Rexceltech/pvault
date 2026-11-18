@@ -2,11 +2,15 @@
 
 use super::{
     MAX_TAR_ENTRY_BYTES, MAX_TAR_METADATA_BYTES, PARALLEL_BLOCK_BATCH, PARALLEL_BYTE_BUDGET,
-    PARALLEL_SEQ_BATCH, PendingRawA3mBlock, TAR_BLOCK_BYTES, build_cluster_from_a3m_bytes,
-    count_fasta_headers, ends_with_ci, extract_clean_file_stem, flush_a3m_batch,
-    open_buffered_stream, parse_colabfold_tsv_stream, strip_nul_and_outer_whitespace,
+    PARALLEL_SEQ_BATCH, PendingRawA3mBlock, build_cluster_from_a3m_bytes, count_fasta_headers,
+    ends_with_ci, extract_clean_file_stem, flush_a3m_batch, open_buffered_stream,
+    parse_colabfold_tsv_stream, strip_nul_and_outer_whitespace,
 };
 use crate::stockholm::IngestCluster;
+use crate::tar_header::{
+    TAR_BLOCK_BYTES, align_up_tar_block, parse_tar_octal, parse_tar_size, parse_ustar_path,
+    read_tar_block_or_eof,
+};
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
 use std::fs::File;
@@ -231,24 +235,6 @@ fn read_tar_metadata_override<R: Read>(
     Ok(())
 }
 
-fn read_tar_block_or_eof<R: Read>(
-    reader: &mut R,
-    block: &mut [u8; TAR_BLOCK_BYTES],
-) -> anyhow::Result<bool> {
-    let mut read_total = 0usize;
-    while read_total < TAR_BLOCK_BYTES {
-        let n = reader.read(&mut block[read_total..])?;
-        if n == 0 {
-            if read_total == 0 {
-                return Ok(false);
-            }
-            anyhow::bail!("Unexpected EOF inside 512-byte tar block after {read_total} bytes");
-        }
-        read_total += n;
-    }
-    Ok(true)
-}
-
 fn read_tar_payload<R: Read>(reader: &mut R, payload_len: usize) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
     read_tar_payload_into(reader, payload_len, &mut buf)?;
@@ -272,14 +258,7 @@ fn read_tar_payload_into<R: Read>(
 }
 
 fn skip_tar_payload<R: Read>(reader: &mut R, raw_size: u64) -> anyhow::Result<()> {
-    let rem = raw_size % (TAR_BLOCK_BYTES as u64);
-    let padded = if rem == 0 {
-        raw_size
-    } else {
-        raw_size
-            .checked_add((TAR_BLOCK_BYTES as u64) - rem)
-            .ok_or_else(|| anyhow::anyhow!("Tar payload size overflow during skip"))?
-    };
+    let padded = align_up_tar_block(raw_size)?;
     let mut take = reader.take(padded);
     let copied = std::io::copy(&mut take, &mut std::io::sink())?;
     if copied != padded {
@@ -305,58 +284,6 @@ fn verify_tar_checksum(header: &[u8; TAR_BLOCK_BYTES]) -> anyhow::Result<()> {
         );
     }
     Ok(())
-}
-
-fn parse_tar_size(field: &[u8]) -> anyhow::Result<u64> {
-    if !field.is_empty() && (field[0] & 0x80) != 0 {
-        let mut val = 0u64;
-        for &b in &field[1..] {
-            val = val
-                .checked_shl(8)
-                .and_then(|v| v.checked_add(u64::from(b)))
-                .ok_or_else(|| anyhow::anyhow!("Binary base-256 tar size overflows u64"))?;
-        }
-        return Ok(val);
-    }
-    parse_tar_octal(field)
-}
-
-fn parse_tar_octal(field: &[u8]) -> anyhow::Result<u64> {
-    let trimmed = field
-        .iter()
-        .copied()
-        .take_while(|&b| b != 0)
-        .skip_while(|&b| b == b' ')
-        .take_while(|&b| b != b' ')
-        .collect::<Vec<u8>>();
-    if trimmed.is_empty() {
-        return Ok(0);
-    }
-    let mut val = 0u64;
-    for &b in &trimmed {
-        if !(b'0'..=b'7').contains(&b) {
-            anyhow::bail!("Invalid octal digit '{}' in tar header field", b as char);
-        }
-        val = val
-            .checked_mul(8)
-            .and_then(|v| v.checked_add(u64::from(b - b'0')))
-            .ok_or_else(|| anyhow::anyhow!("Octal tar header field overflows u64"))?;
-    }
-    Ok(val)
-}
-
-fn parse_ustar_path(header: &[u8; TAR_BLOCK_BYTES]) -> String {
-    let name_end = memchr::memchr(0, &header[0..100]).unwrap_or(100);
-    let name = String::from_utf8_lossy(&header[0..name_end]);
-    let is_ustar = &header[257..262] == b"ustar";
-    if is_ustar {
-        let prefix_end = memchr::memchr(0, &header[345..500]).unwrap_or(155);
-        if prefix_end > 0 {
-            let prefix = String::from_utf8_lossy(&header[345..345 + prefix_end]);
-            return format!("{prefix}/{name}");
-        }
-    }
-    name.into_owned()
 }
 
 fn parse_pax_overrides(buf: &[u8]) -> (Option<String>, Option<u64>) {

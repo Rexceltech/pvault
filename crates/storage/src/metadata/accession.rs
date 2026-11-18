@@ -1036,11 +1036,7 @@ impl crate::metadata::MetadataIndex {
         }
         let q_bytes = trimmed.as_bytes();
         let contains_ci = |haystack: &str| {
-            haystack.len() >= q_bytes.len()
-                && haystack
-                    .as_bytes()
-                    .windows(q_bytes.len())
-                    .any(|w| w.eq_ignore_ascii_case(q_bytes))
+            crate::metadata::index::contains_ascii_case_insensitive(haystack.as_bytes(), q_bytes)
         };
         let q_lower = trimmed.to_ascii_lowercase();
         let mnemonic_tax: Option<u32> = match q_lower.as_str() {

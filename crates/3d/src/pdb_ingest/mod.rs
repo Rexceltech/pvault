@@ -18,6 +18,7 @@ pub use crate::export::{
 pub use mmcif::*;
 pub use pdb::*;
 
+use crate::math::dist_sq;
 use crate::nerf::{
     AnchoredTorsionFrame, BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_LEN_C_O, BOND_LEN_CA_CB,
     BOND_LEN_CA_CB_PRO, BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, DIHEDRAL_N_C_CA_CB_PRO,
@@ -1699,14 +1700,6 @@ pub(super) struct FinalizedChainModel {
     pub(super) cofactor_contact_positions: Vec<u16>,
 }
 
-#[inline]
-fn dist_sq_xyz(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
-}
-
 fn compute_chain_cofactor_contacts(
     accumulators: &[ResidueAtomAccumulator],
     valid_indices: &[usize],
@@ -1761,13 +1754,13 @@ fn compute_chain_cofactor_contacts(
         let mut res_in_contact = false;
         for het in &nearby_het {
             // Fast 9.5 Å CA coarse rejection before testing up to 9 residue heavy atoms
-            if dist_sq_xyz(bb.ca, het.xyz) > 90.25_f32 {
+            if dist_sq(bb.ca, het.xyz) > 90.25_f32 {
                 continue;
             }
             let hit = bb_coords
                 .iter()
                 .chain(sc_slice.iter())
-                .any(|&pt| dist_sq_xyz(pt, het.xyz) <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM);
+                .any(|&pt| dist_sq(pt, het.xyz) <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM);
             if hit {
                 res_in_contact = true;
                 if !bound_cofactors.contains(&het.code)
@@ -1807,7 +1800,7 @@ fn extract_polymer_gap_runs(
         let prev = &accumulators[valid_indices[pos - 1]];
         let curr = &accumulators[valid_indices[pos]];
         let physical_break =
-            dist_sq_xyz(atoms[pos - 1].c, atoms[pos].n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
+            dist_sq(atoms[pos - 1].c, atoms[pos].n) > PEPTIDE_BREAK_C_N_DIST_SQ_MAX;
         let missing_polymer: u16 = if prev.seq_origin == curr.seq_origin {
             let raw_delta = i64::from(curr.res_seq) - i64::from(prev.res_seq);
             let zero_skipping_author_tag = curr.seq_origin == SeqIdOrigin::AuthorResSeq
@@ -1947,7 +1940,7 @@ impl ChainModelBuilder {
             let next_n = valid_indices.get(pos + 1).and_then(|&next_idx| {
                 let cand_n = self.accumulators[next_idx].coords[BackboneAtomSlot::N as usize];
                 let curr_c = acc.coords[BackboneAtomSlot::C as usize];
-                (dist_sq_xyz(curr_c, cand_n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX).then_some(cand_n)
+                (dist_sq(curr_c, cand_n) <= PEPTIDE_BREAK_C_N_DIST_SQ_MAX).then_some(cand_n)
             });
             let (bb_atoms, ca_b) = acc.finalize(next_n)?;
             let chi_rads = acc.finalize_chi_radians(&bb_atoms);

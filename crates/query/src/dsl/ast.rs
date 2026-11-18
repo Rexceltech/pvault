@@ -1168,6 +1168,49 @@ impl<T: Ord + Copy> NumericPredicate<T> {
     }
 }
 
+impl<T: Copy> NumericPredicate<T> {
+    /// Splits inline negation (`!=`, `NOT BETWEEN`, `NOT IN`) into `(positive_predicate, is_negated)`.
+    #[inline]
+    #[must_use]
+    pub fn split_negation(&self) -> (Self, bool) {
+        match self {
+            Self::Compare {
+                op: CompOp::Ne,
+                val,
+            } => (
+                Self::Compare {
+                    op: CompOp::Eq,
+                    val: *val,
+                },
+                true,
+            ),
+            Self::Between {
+                min,
+                max,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::Between {
+                    min: *min,
+                    max: *max,
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            Self::InSet {
+                values,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::InSet {
+                    values: values.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            other => (other.clone(), false),
+        }
+    }
+}
+
 /// Exact discrete integer interval classification for `NumericPredicate<u16>` and `NumericPredicate<u32>`
 /// (`INV-FUSED-CLUSTER-BOUNDS-HOIST`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1747,6 +1790,55 @@ pub struct FusedDescriptionPredicate {
 }
 
 impl StringMatchPredicate {
+    /// Splits inline negation (`!=`, `!^=`, `!~=`, `NOT IN`) into `(positive_predicate, is_negated)`.
+    #[inline]
+    #[must_use]
+    pub fn split_negation(&self) -> (Self, bool) {
+        match self {
+            Self::Exact {
+                pattern,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::Exact {
+                    pattern: pattern.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            Self::Prefix {
+                prefix,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::Prefix {
+                    prefix: prefix.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            Self::Contains {
+                needle,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::Contains {
+                    needle: needle.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            Self::InSet {
+                values,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::InSet {
+                    values: values.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            other => (other.clone(), false),
+        }
+    }
+
     /// Returns the 256-bit positive ASCII trigram Bloom filter mask required for any candidate
     /// string to satisfy `self` (`HeaderPageTrigramBloom256::ZERO` for negated predicates or `< 3` byte needles).
     #[must_use]

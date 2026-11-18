@@ -166,41 +166,35 @@ fn matches_protein_stem_entry(acc: &str, stem: &str) -> bool {
             && acc_pa.bare_accession.eq_ignore_ascii_case(stem))
 }
 
+fn map_pdom_loci_to_domain_records<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    source: DomainRecordSource,
+    loci: Vec<crate::reader::lookup::PdomResolvedLocus>,
+) -> Vec<ResolvedDomainRecord> {
+    loci.into_iter()
+        .filter_map(|locus| {
+            let cspan = locus.canon_span_1based?;
+            Some(ResolvedDomainRecord {
+                canon_span_1based: [cspan.start_1based(), cspan.end_1based()],
+                source,
+                seq_id: Some(locus.seq_id),
+                family_name: resolve_family_name_in_reader(reader, locus.family_id, locus.seq_id),
+            })
+        })
+        .collect()
+}
+
 fn resolve_domain_records_for_seq_id_in_reader<S: VaultStorage>(
     reader: &VaultReader<S>,
     source: DomainRecordSource,
     umask: Option<&RoaringBitmap>,
     seq_id: SeqId,
 ) -> Vec<ResolvedDomainRecord> {
-    let Some(dom) = reader.domain_sidecar() else {
+    let Some(loci) = crate::reader::lookup::collect_pdom_csr_loci_for_seq_id(reader, seq_id, umask)
+    else {
         return Vec::new();
     };
-    if !dom.has_protein_csr() {
-        return Vec::new();
-    }
-    let Some(pid) = dom.protein_id_for_seq(seq_id) else {
-        return Vec::new();
-    };
-    let locus_range = dom.protein_locus_range(pid);
-    if locus_range.is_empty() {
-        return Vec::new();
-    }
-    let all_loci = dom.loci();
-    locus_range
-        .filter_map(|locus_idx| {
-            let locus = all_loci.get(locus_idx)?;
-            let (sid, Some(cspan)) = dom.resolve_active_locus_for_mask(locus_idx, locus, umask)?
-            else {
-                return None;
-            };
-            Some(ResolvedDomainRecord {
-                canon_span_1based: [cspan.start_1based(), cspan.end_1based()],
-                source,
-                seq_id: Some(sid),
-                family_name: resolve_family_name_in_reader(reader, locus.family_id, sid),
-            })
-        })
-        .collect()
+    map_pdom_loci_to_domain_records(reader, source, loci)
 }
 
 fn resolve_domain_records_in_reader<S: VaultStorage>(
@@ -214,10 +208,14 @@ fn resolve_domain_records_in_reader<S: VaultStorage>(
     }
     let dom = reader.domain_sidecar();
     let mut single_csr: Option<Vec<ResolvedDomainRecord>> = None;
-    if dom.is_some_and(|d| d.has_protein_csr())
-        && let Some(seed_sid) = resolve_unmasked_protein_seed_seq_id_fast(reader, stem)
-    {
-        let seeded = resolve_domain_records_for_seq_id_in_reader(reader, source, umask, seed_sid);
+    if let Some(loci) = crate::reader::lookup::collect_pdom_csr_loci_for_stem(
+        reader,
+        stem,
+        &[],
+        umask,
+        crate::reader::lookup::PdomSeedLookupMode::FastPrefixOnly,
+    ) {
+        let seeded = map_pdom_loci_to_domain_records(reader, source, loci);
         if seeded.len() >= 2 {
             return seeded;
         }

@@ -3,7 +3,8 @@
 
 use super::format::{
     P3D_FLAG_HAS_PACKED_RESIDUES, P3D_HEADER_OFFSET, P3D_MAGIC, P3D_VERSION, P3dChainInput,
-    P3dVariantInput, RawP3dFooter, RawP3dHeader, compute_p3d_header_crc32c,
+    P3dVariantInput, RAW_P3D_FOOTER_CRC_BYTES, RawP3dFooter, RawP3dHeader,
+    compute_p3d_header_crc32c,
 };
 use crate::format::{
     CACHE_LINE_ALIGN, HEADER_PAGE_BYTES, PAGE_ALIGN, RawHeader, align_up,
@@ -1353,7 +1354,8 @@ impl StructureVaultWriter {
                 footer_crc32c: 0,
                 reserved: [0; 24],
             };
-            footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..36]);
+            footer.footer_crc32c =
+                crc32c::crc32c(&bytemuck::bytes_of(&footer)[..RAW_P3D_FOOTER_CRC_BYTES]);
             writer.write_all(bytemuck::bytes_of(&footer))?;
             writer.flush()?;
             writer.get_ref().sync_data()?;

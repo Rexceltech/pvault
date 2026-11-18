@@ -28,11 +28,11 @@ use self::primitives::{
     append_vdw_spheres_for_chain, build_impostor_buffers, build_surface_with_inner_trace,
 };
 use crate::hse::WorkbenchSpatialProfileReport;
+use crate::math::{dist, dot, normalize, orthogonal_unit_axis, sub};
 use crate::nerf::{
     AnchoredTorsionFrame, BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_ANGLE_N_CA_C, BOND_LEN_C_O,
     BOND_LEN_CA_C, BOND_LEN_CA_CB, BOND_LEN_CA_CB_PRO, BOND_LEN_N_CA, BackboneResidueAtoms,
-    DIHEDRAL_N_C_CA_CB, DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry, cross, dist, dot,
-    nerf_place_atom_with_sincos, normalize, sub,
+    DIHEDRAL_N_C_CA_CB, DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry, nerf_place_atom_with_sincos,
 };
 use crate::sidechain::{VertexHeteroatomTag, reconstruct_chain_heavy_atoms_with_native};
 use crate::wire::WireColumnStat;
@@ -554,12 +554,7 @@ fn local_ca_orthonormal_axes(ca_coords: &[[f32; 3]], i: usize) -> ([f32; 3], [f3
     let e2 = if dot(diff_ortho, diff_ortho) > 1e-8 {
         normalize(diff_ortho)
     } else {
-        let ref_axis = if e1[0].abs() < 0.9 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
-        normalize(cross(e1, ref_axis))
+        orthogonal_unit_axis(e1)
     };
     (e1, e2)
 }

@@ -5,6 +5,7 @@ pub mod conf_delta;
 pub mod constellation;
 pub mod export;
 pub mod hse;
+pub mod math;
 pub mod metrics;
 pub mod morph;
 pub mod nerf;

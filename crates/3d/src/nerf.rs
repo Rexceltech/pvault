@@ -9,6 +9,10 @@
 //!   `RMSD_backbone(X_orig, X_reconstructed) < 0.10 Angstroms` and allows local reconstruction of
 //!   a single anchored segment `[r_1..r_2)` without decoding the entire protein.
 
+use crate::math::{
+    apply_se3_point, mul_mat3_transpose_b, orthogonal_unit_axis, triad_orthonormal_basis,
+};
+pub use crate::math::{cross, dist, dist_sq, dot, normalize, sub};
 use bytemuck::Zeroable;
 pub use pvault_core::types::{PolymerGapRun, canonicalize_polymer_gap_runs};
 use pvault_core::types::{
@@ -2068,113 +2072,6 @@ pub fn quantize_rama_basin(phi: f32, psi: f32) -> u8 {
         (((psi + PI) / (2.0 * PI)) * 16.0).floor().clamp(0.0, 15.0) as u8,
     );
     (bx << 4) | by
-}
-
-#[inline]
-#[must_use]
-pub fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-#[must_use]
-pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0].mul_add(b[0], a[1].mul_add(b[1], a[2] * b[2]))
-}
-
-#[inline]
-#[must_use]
-pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1].mul_add(b[2], -(a[2] * b[1])),
-        a[2].mul_add(b[0], -(a[0] * b[2])),
-        a[0].mul_add(b[1], -(a[1] * b[0])),
-    ]
-}
-
-#[inline]
-#[must_use]
-pub fn dist_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let d = sub(a, b);
-    dot(d, d)
-}
-
-#[inline]
-#[must_use]
-pub fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
-    dist_sq(a, b).sqrt()
-}
-
-#[inline]
-#[must_use]
-pub fn normalize(v: [f32; 3]) -> [f32; 3] {
-    let len = dot(v, v).sqrt().max(1e-12);
-    [v[0] / len, v[1] / len, v[2] / len]
-}
-
-#[inline]
-fn orthogonal_unit_axis(unit_dir: [f32; 3]) -> [f32; 3] {
-    let axis = if unit_dir[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    normalize(cross(unit_dir, axis))
-}
-
-#[inline]
-fn triad_orthonormal_basis(n: [f32; 3], ca: [f32; 3], c: [f32; 3]) -> [[f32; 3]; 3] {
-    let e1 = normalize(sub(c, ca));
-    let vn = normalize(sub(n, ca));
-    let w = cross(e1, vn);
-    let w_len_sq = dot(w, w);
-    let e3 = if w_len_sq > 1e-12 {
-        let inv = w_len_sq.sqrt().recip();
-        [w[0] * inv, w[1] * inv, w[2] * inv]
-    } else {
-        orthogonal_unit_axis(e1)
-    };
-    let e2 = normalize(cross(e3, e1));
-    [
-        [e1[0], e2[0], e3[0]],
-        [e1[1], e2[1], e3[1]],
-        [e1[2], e2[2], e3[2]],
-    ]
-}
-
-#[inline]
-fn mul_mat3_transpose_b(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
-    let mut out = [[0.0f32; 3]; 3];
-    for r in 0..3 {
-        for c in 0..3 {
-            out[r][c] = a[r][0].mul_add(b[c][0], a[r][1].mul_add(b[c][1], a[r][2] * b[c][2]));
-        }
-    }
-    out
-}
-
-#[inline]
-fn apply_se3_point(
-    rot: [[f32; 3]; 3],
-    pivot_0: [f32; 3],
-    pivot_1: [f32; 3],
-    pt: [f32; 3],
-) -> [f32; 3] {
-    let d = sub(pt, pivot_0);
-    [
-        rot[0][0].mul_add(
-            d[0],
-            rot[0][1].mul_add(d[1], rot[0][2].mul_add(d[2], pivot_1[0])),
-        ),
-        rot[1][0].mul_add(
-            d[0],
-            rot[1][1].mul_add(d[1], rot[1][2].mul_add(d[2], pivot_1[1])),
-        ),
-        rot[2][0].mul_add(
-            d[0],
-            rot[2][1].mul_add(d[1], rot[2][2].mul_add(d[2], pivot_1[2])),
-        ),
-    ]
 }
 
 pub use crate::metrics::*;

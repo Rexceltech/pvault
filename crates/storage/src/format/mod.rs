@@ -159,6 +159,10 @@ pub struct RawFooter {
 
 const _: () = assert!(core::mem::size_of::<RawFooter>() == 64);
 
+/// Byte prefix length of [`RawFooter`] covered by `footer_crc32c` (`offset_of!(RawFooter, footer_crc32c)`).
+pub const RAW_FOOTER_CRC_BYTES: usize = core::mem::offset_of!(RawFooter, footer_crc32c);
+const _: () = assert!(RAW_FOOTER_CRC_BYTES == 44);
+
 /// 64-byte Header prepended at offset `0..64` of companion cold payload files (`*.pvpack` and
 /// `*.p3d.pack`).
 #[repr(C)]
@@ -1184,7 +1188,7 @@ pub fn simulate_legacy_pvault30_vault(pvault_path: &std::path::Path) -> anyhow::
         footer_crc32c: 0,
         reserved: [0u8; 16],
     };
-    footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..44]);
+    footer.footer_crc32c = crc32c::crc32c(&bytemuck::bytes_of(&footer)[..RAW_FOOTER_CRC_BYTES]);
     bytes.extend_from_slice(bytemuck::bytes_of(&footer));
     std::fs::write(pvault_path, &bytes)?;
 

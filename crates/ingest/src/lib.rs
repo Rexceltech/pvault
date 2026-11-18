@@ -6,6 +6,7 @@ pub mod a3m_ingest;
 pub mod p3d_ingest;
 pub use pvault_3d::pdb_ingest;
 pub mod stockholm;
+pub(crate) mod tar_header;
 pub mod train_3di;
 
 pub use a3m_ingest::*;

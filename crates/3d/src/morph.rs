@@ -7,13 +7,13 @@
 //! This guarantees 100% physically valid Engh & Huber bond lengths (`N-Ca = 1.458 Å`, `Ca-C = 1.525 Å`,
 //! `C-N = 1.329 Å`) at every intermediate animation frame $t \in [0, 1]$.
 
+use crate::math::{cross, dot, normalize, orthogonal_unit_axis, sub};
 use crate::metrics::UnitQuaternion;
 use crate::nerf::{
     ANCHOR_STRIDE, AnchoredTorsionFrame, BOND_ANGLE_N_CA_C, BOND_LEN_CA_C, BOND_LEN_N_CA,
     BackboneResidueAtoms, PolymerGapRun, QuantizedAngle, QuantizedBondAngleResiduals,
     QuantizedResidueTorsion, RigidAnchor, canonicalize_polymer_gap_runs,
-    classify_secondary_structure, cross, dot, normalize, quantize_rama_basin, sub,
-    synthesize_ideal_backbone,
+    classify_secondary_structure, quantize_rama_basin, synthesize_ideal_backbone,
 };
 use pvault_core::types::Residue;
 use serde::{Deserialize, Serialize};
@@ -111,16 +111,6 @@ struct AnchorSe3Frame {
     angle_n_ca_c: f32,
 }
 
-#[inline]
-fn fallback_orthogonal_unit(u: [f32; 3]) -> [f32; 3] {
-    let axis = if u[0].abs() < 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 1.0, 0.0]
-    };
-    normalize(cross(u, axis))
-}
-
 impl AnchorSe3Frame {
     #[inline]
     fn from_anchor(anchor: &RigidAnchor) -> Self {
@@ -146,7 +136,7 @@ impl AnchorSe3Frame {
         let e3 = if w_len > 1e-6 {
             [w[0] / w_len, w[1] / w_len, w[2] / w_len]
         } else {
-            fallback_orthogonal_unit(e1)
+            orthogonal_unit_axis(e1)
         };
         let e2 = normalize(cross(e3, e1));
         let rot = [
