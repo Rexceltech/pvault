@@ -235,6 +235,45 @@ pub const fn classify_eukaryotic_exposed_n_terminus(exposed: Residue) -> HostNDe
     }
 }
 
+fn evaluate_single_residue_n_degron(r0: Residue) -> NDegronAuditDto {
+    let first_ch = r0.to_char();
+    let ecoli = classify_ecoli_exposed_n_terminus(r0);
+    let euk = classify_eukaryotic_exposed_n_terminus(r0);
+    let (map_outcome, scar_rescues, recommendation) = if r0 == Residue::M {
+        (
+            MapExcisionOutcome::Retained,
+            false,
+            "Single-residue sequence 'M' has no P1' penultimate residue for MAP cleavage; N-terminus is stable across hosts.".to_owned(),
+        )
+    } else {
+        let destabilizing = ecoli.tier.is_destabilizing() || euk.tier.is_destabilizing();
+        let rec = if destabilizing {
+            format!(
+                "Single-residue N-terminus '{first_ch}' is destabilizing (E. coli: {}, Euk: {}); no P1' penultimate residue is present.",
+                ecoli.estimated_half_life, euk.estimated_half_life
+            )
+        } else {
+            format!(
+                "Single-residue N-terminus '{first_ch}' is stable across hosts (E. coli: {}, Euk: {}); no P1' penultimate residue is present.",
+                ecoli.estimated_half_life, euk.estimated_half_life
+            )
+        };
+        (MapExcisionOutcome::NotMetInitiated, destabilizing, rec)
+    };
+    NDegronAuditDto {
+        first_residue: first_ch,
+        penultimate_residue: '-',
+        map_excision_probability_pct: 0,
+        map_outcome,
+        ecoli_direct: ecoli,
+        eukaryotic_direct: euk,
+        ecoli_post_sumo_flush: ecoli,
+        eukaryotic_post_sumo_flush: euk,
+        tev_3c_gly_ser_scar_rescues: scar_rescues,
+        recommendation,
+    }
+}
+
 /// Evaluates the complete 1D N-Degron & `MAP` excision audit (`E19`) for `residues` in $O(1)$.
 #[must_use]
 pub fn evaluate_n_degron_audit(residues: &[Residue]) -> NDegronAuditDto {
@@ -252,7 +291,9 @@ pub fn evaluate_n_degron_audit(residues: &[Residue]) -> NDegronAuditDto {
             recommendation: "Empty construct sequence.".to_owned(),
         };
     };
-    let r1 = residues.get(1).copied().unwrap_or(r0);
+    let Some(&r1) = residues.get(1) else {
+        return evaluate_single_residue_n_degron(r0);
+    };
     let first_ch = r0.to_char();
     let second_ch = r1.to_char();
 
@@ -360,9 +401,29 @@ fn format_n_degron_recommendation(audit: &NDegronAuditDto, met_initiated: bool) 
     let map_prob = audit.map_excision_probability_pct;
     match audit.map_outcome {
         MapExcisionOutcome::Cleaved | MapExcisionOutcome::Partial => {
+            let ecoli_destab = audit.ecoli_direct.tier.is_destabilizing();
+            let euk_destab = audit.eukaryotic_direct.tier.is_destabilizing();
             if audit.eukaryotic_direct.tier == NDegronStabilityTier::Gid4ProlineDegron {
                 format!(
                     "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing N-terminal Pro (stable in E. coli, GID4 Pro/N-degron target in eukaryotes)."
+                )
+            } else if ecoli_destab && euk_destab {
+                format!(
+                    "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing destabilizing '{p1_ch}' in both E. coli ({}) and eukaryotes ({}); use TEV/3C (Gly-Ser scar) or insert Ala/Gly at position 2.",
+                    audit.ecoli_direct.estimated_half_life,
+                    audit.eukaryotic_direct.estimated_half_life
+                )
+            } else if euk_destab {
+                format!(
+                    "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing N-terminal '{p1_ch}' (stable in E. coli: {}, destabilizing in eukaryotes: {}); consider TEV/3C (Gly-Ser scar) or position-2 Ala/Gly for eukaryotic expression.",
+                    audit.ecoli_direct.estimated_half_life,
+                    audit.eukaryotic_direct.estimated_half_life
+                )
+            } else if ecoli_destab {
+                format!(
+                    "MAP excises Met1 ({map_prob}%) before P1'='{p1_ch}', exposing N-terminal '{p1_ch}' (destabilizing in E. coli: {}, stable in eukaryotes: {}); consider TEV/3C (Gly-Ser scar) for bacterial expression.",
+                    audit.ecoli_direct.estimated_half_life,
+                    audit.eukaryotic_direct.estimated_half_life
                 )
             } else {
                 format!(
@@ -465,5 +526,48 @@ mod tests {
             NDegronStabilityTier::DestabilizingTertiary
         );
         assert!(q_crop.tev_3c_gly_ser_scar_rescues);
+    }
+
+    #[test]
+    fn test_single_residue_and_met_cys_n_degron_audit() {
+        // 1-aa Met must NOT fabricate Met-Met penultimate_residue = 'M'
+        let single_m = evaluate_n_degron_audit(&[Residue::M]);
+        assert_eq!(single_m.first_residue, 'M');
+        assert_eq!(single_m.penultimate_residue, '-');
+        assert_eq!(single_m.map_excision_probability_pct, 0);
+        assert_eq!(single_m.map_outcome, MapExcisionOutcome::Retained);
+        assert_eq!(
+            single_m.ecoli_direct.tier,
+            NDegronStabilityTier::Stabilizing
+        );
+        assert_eq!(
+            single_m.eukaryotic_direct.tier,
+            NDegronStabilityTier::Stabilizing
+        );
+        assert!(!single_m.tev_3c_gly_ser_scar_rescues);
+
+        // 1-aa Arg must report penultimate_residue = '-' while retaining Arg N-degron risk
+        let single_r = evaluate_n_degron_audit(&[Residue::R]);
+        assert_eq!(single_r.first_residue, 'R');
+        assert_eq!(single_r.penultimate_residue, '-');
+        assert_eq!(single_r.map_outcome, MapExcisionOutcome::NotMetInitiated);
+        assert!(single_r.tev_3c_gly_ser_scar_rescues);
+
+        // Met-Cys: MAP cleaved (85%), stable in E. coli, tertiary destabilizing in eukaryotes
+        let mc = evaluate_n_degron_audit(&[Residue::M, Residue::C, Residue::A, Residue::L]);
+        assert_eq!(mc.map_outcome, MapExcisionOutcome::Cleaved);
+        assert_eq!(mc.map_excision_probability_pct, 85);
+        assert_eq!(mc.ecoli_direct.tier, NDegronStabilityTier::Stabilizing);
+        assert_eq!(
+            mc.eukaryotic_direct.tier,
+            NDegronStabilityTier::DestabilizingTertiary
+        );
+        assert!(mc.tev_3c_gly_ser_scar_rescues);
+        assert!(
+            mc.recommendation.contains("destabilizing in eukaryotes"),
+            "unexpected Met-Cys recommendation: {}",
+            mc.recommendation
+        );
+        assert!(!mc.recommendation.contains("stabilizing 'C' in both"));
     }
 }

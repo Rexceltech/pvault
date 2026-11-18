@@ -690,6 +690,118 @@ fn test_gascuel_1997_bionj_published_additive_reference() {
     assert!((nodes[3].distance_from_root - 0.50).abs() < 1e-5);
 }
 
+fn build_permuted_distance_tree_inputs<const N: usize>(
+    names: &[&str; N],
+    matrix: &[[f32; N]; N],
+    order: &[usize],
+) -> (Vec<TreeNode>, Vec<f32>) {
+    let max_nodes = 2 * N - 1;
+    let mut nodes = Vec::with_capacity(max_nodes);
+    for (slot_idx, &orig_idx) in order.iter().enumerate() {
+        let slot_u16 = u16::try_from(slot_idx).unwrap();
+        let slot_u32 = u32::try_from(slot_idx).unwrap();
+        nodes.push(TreeNode {
+            node_id: TreeNodeId::new(slot_u16).unwrap(),
+            parent: None,
+            left_child: None,
+            right_child: None,
+            branch_length: 0.0,
+            distance_from_root: 0.0,
+            leaf_span_start: slot_u16,
+            leaf_span_len: 1,
+            represented_seq_count: 1,
+            kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                seq_id: SeqId::new(slot_u32),
+                accession: names[orig_idx].to_owned(),
+                description: None,
+                tax_id: None,
+                taxon_label: names[orig_idx].to_owned(),
+                pct_id_to_centroid: Percentage::FULL,
+                cov_to_centroid: Percentage::FULL,
+                seq_len: 100,
+                is_centroid: false,
+                is_pinned_construct: false,
+                selected_col_residue: None,
+            }),
+        });
+    }
+    let mut dist_slab = vec![0.0f32; max_nodes * max_nodes];
+    for r in 0..N {
+        for c in 0..N {
+            dist_slab[r * max_nodes + c] = matrix[order[r]][order[c]];
+        }
+    }
+    (nodes, dist_slab)
+}
+
+#[test]
+fn test_bionj_negative_branch_unclamped_transfer_5_taxon_invariance() {
+    // 5-taxon non-additive metric triggering a negative intermediate branch (raw_b < 0)
+    // with asymmetric variances (lambda != 0.5): emitted branch lengths must be >= 0.0,
+    // and step_bionj_merge must preserve permutation invariance across leaf reorderings.
+    let names = ["T0", "T1", "T2", "T3", "T4"];
+    let non_additive: [[f32; 5]; 5] = [
+        [0.00, 0.20, 0.90, 0.15, 0.85],
+        [0.20, 0.00, 0.10, 0.85, 0.90],
+        [0.90, 0.10, 0.00, 0.50, 0.60],
+        [0.15, 0.85, 0.50, 0.00, 0.40],
+        [0.85, 0.90, 0.60, 0.40, 0.00],
+    ];
+
+    let (mut n_fwd, mut d_fwd) =
+        build_permuted_distance_tree_inputs(&names, &non_additive, &[0, 1, 2, 3, 4]);
+    let root_fwd = assemble_neighbor_joining(&mut n_fwd, &mut d_fwd, 5, 9);
+    ladderize_and_populate_distances(root_fwd, &mut n_fwd);
+    let nwk_fwd = format_canonical_newick(root_fwd, &n_fwd);
+    for node in &n_fwd {
+        assert!(node.branch_length.is_finite() && node.branch_length >= 0.0);
+    }
+
+    let (mut n_rev, mut d_rev) =
+        build_permuted_distance_tree_inputs(&names, &non_additive, &[4, 3, 2, 1, 0]);
+    let root_rev = assemble_neighbor_joining(&mut n_rev, &mut d_rev, 5, 9);
+    ladderize_and_populate_distances(root_rev, &mut n_rev);
+    let nwk_rev = format_canonical_newick(root_rev, &n_rev);
+    assert_eq!(nwk_fwd, nwk_rev);
+}
+
+#[test]
+fn test_bionj_3_star_negative_arm_deficit_preserves_length_and_permutations() {
+    // 3-taxon triangle-inequality violation (d01 = 0.4, d02 = 0.4, d12 = 1.0 -> raw b0 = -0.1)
+    // must clamp b0 = 0.0, transfer deficit (-b0 * 0.5) symmetrically preserving total tree length 0.9,
+    // and remain invariant under all 6 taxon permutations.
+    let names = ["T0", "T1", "T2"];
+    let star_viol: [[f32; 3]; 3] = [[0.0, 0.4, 0.4], [0.4, 0.0, 1.0], [0.4, 1.0, 0.0]];
+    let star_perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut ref_star_nwk: Option<String> = None;
+    for perm in star_perms {
+        let (mut nodes, mut slab) = build_permuted_distance_tree_inputs(&names, &star_viol, &perm);
+        let root_id = assemble_neighbor_joining(&mut nodes, &mut slab, 3, 5);
+        ladderize_and_populate_distances(root_id, &mut nodes);
+        let total_len: f32 = nodes.iter().map(|nd| nd.branch_length).sum();
+        assert!(
+            (total_len - 0.90).abs() < 1e-5,
+            "3-star negative-arm deficit transfer must preserve total tree length 0.90, got {total_len}"
+        );
+        for node in &nodes {
+            assert!(node.branch_length.is_finite() && node.branch_length >= 0.0);
+        }
+        let nwk = format_canonical_newick(root_id, &nodes);
+        if let Some(ref expected) = ref_star_nwk {
+            assert_eq!(&nwk, expected, "3-star Newick differed for perm {perm:?}");
+        } else {
+            ref_star_nwk = Some(nwk);
+        }
+    }
+}
+
 fn build_3taxon_asr_test_tree() -> PhylogeneticTree {
     let tree_nodes = vec![
         make_test_leaf_node(0, 4, 0.20, 0.20, "L0"),

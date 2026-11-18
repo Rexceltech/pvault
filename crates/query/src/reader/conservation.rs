@@ -121,14 +121,14 @@ pub const CLADE_DIRICHLET_ALPHA: f32 = 0.10;
 )]
 fn compute_dirichlet_smoothed_entropy_bits(
     counts: &[u32; Residue::COUNT],
-    non_gap_total: u32,
+    canon_total: u32,
 ) -> f32 {
-    if non_gap_total == 0 {
+    if canon_total == 0 {
         return 20.0f32.log2();
     }
     let bg_sum: f32 = BLOSUM62_BG_PROBS[..20].iter().sum();
     let inv_bg = if bg_sum > 0.0 { 1.0 / bg_sum } else { 0.05 };
-    let inv_denom = 1.0 / ((non_gap_total as f32) + CLADE_DIRICHLET_ALPHA);
+    let inv_denom = 1.0 / ((canon_total as f32) + CLADE_DIRICHLET_ALPHA);
     let mut h_smooth = 0.0f32;
     for (r_idx, &q_raw) in BLOSUM62_BG_PROBS[..20].iter().enumerate() {
         let q_a = q_raw * inv_bg;
@@ -153,8 +153,8 @@ pub struct ColumnConservationStats {
     pub smoothed_entropy_bits: f32,
     pub info_content_bits: f32,
     pub top_residues: [LogoResidueCount; 4],
-    /// Empirical non-gap amino acid frequency distribution across the 20 canonical amino acids
-    /// (`Residue::ALL[0..20]`, summing to `<= 1.0`).
+    /// Empirical canonical amino acid frequency distribution across the 20 canonical amino acids
+    /// (`Residue::ALL[0..20]`, summing to `1.0` when canonical residues are present, or `0.0` if none).
     pub aa_frequencies: [f32; 20],
     /// Site-independent Dirichlet-regularized log-odds mutational landscape (`Delta E_i`)
     /// across the 20 canonical amino acids (`Residue::ALL[0..20]`).
@@ -176,13 +176,14 @@ impl ColumnConservationStats {
     ) -> Self {
         let max_entropy_bits = 20.0f32.log2();
         let non_gap_total: u32 = counts.iter().sum();
+        let canon_total: u32 = counts[..20].iter().sum();
         let occupancy = if matched_seq_count > 0 {
             (non_gap_total as f32) / (matched_seq_count as f32)
         } else {
             0.0
         };
 
-        let mut entropy = if non_gap_total > 0 {
+        let mut entropy = if canon_total > 0 {
             0.0f32
         } else {
             max_entropy_bits
@@ -193,18 +194,24 @@ impl ColumnConservationStats {
         }; 4];
         let mut aa_frequencies = [0.0f32; 20];
 
+        if canon_total > 0 {
+            let inv_canon = 1.0 / (canon_total as f32);
+            for (r_idx, &c) in counts[..20].iter().enumerate() {
+                if c == 0 {
+                    continue;
+                }
+                let p = (c as f32) * inv_canon;
+                aa_frequencies[r_idx] = p;
+                entropy -= p * p.log2();
+            }
+            entropy = entropy.clamp(0.0, max_entropy_bits);
+        }
+
         if non_gap_total > 0 {
-            let inv_denom = 1.0 / (non_gap_total as f32);
             for (r_idx, &c) in counts.iter().enumerate() {
                 if c == 0 {
                     continue;
                 }
-                let p = (c as f32) * inv_denom;
-                if r_idx < 20 {
-                    aa_frequencies[r_idx] = p;
-                }
-                entropy -= p * p.log2();
-
                 let res = Residue::ALL[r_idx];
                 for slot in 0..4 {
                     if c > ranked[slot].count {
@@ -236,8 +243,8 @@ impl ColumnConservationStats {
             }
         }
 
-        let smoothed_entropy_bits = compute_dirichlet_smoothed_entropy_bits(counts, non_gap_total);
-        let info_content_bits = if non_gap_total > 0 {
+        let smoothed_entropy_bits = compute_dirichlet_smoothed_entropy_bits(counts, canon_total);
+        let info_content_bits = if canon_total > 0 {
             (occupancy * (max_entropy_bits - entropy).max(0.0)).max(0.0)
         } else {
             0.0
@@ -583,5 +590,43 @@ mod tests {
             prof_tight.neff
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_conservation_entropy_strictly_over_canonical_20_alphabet() {
+        let col0 = CentroidCol0::new(0).expect("col0");
+        let max_h = 20.0f32.log2();
+
+        // 1. All-X ambiguous column -> max entropy, zero info content, zero canonical freqs
+        let mut all_x = [0u32; Residue::COUNT];
+        all_x[Residue::X.as_usize()] = 25;
+        let x_stat = ColumnConservationStats::from_counts(col0, &all_x, 25, Residue::X);
+        assert!((x_stat.shannon_entropy_bits - max_h).abs() < 1e-6);
+        assert!((x_stat.smoothed_entropy_bits - max_h).abs() < 1e-6);
+        assert_eq!(x_stat.info_content_bits, 0.0);
+        assert_eq!(x_stat.aa_frequencies, [0.0f32; 20]);
+        assert_eq!(x_stat.non_gap_count, 25);
+
+        // 2. Pure canonical A mixed with ambiguous X/B/Z must preserve H = 0.0 and freq[A] = 1.0
+        let mut mixed_a = [0u32; Residue::COUNT];
+        mixed_a[Residue::A.as_usize()] = 18;
+        mixed_a[Residue::X.as_usize()] = 4;
+        mixed_a[Residue::B.as_usize()] = 2;
+        mixed_a[Residue::Z.as_usize()] = 1;
+        let a_stat = ColumnConservationStats::from_counts(col0, &mixed_a, 25, Residue::A);
+        assert_eq!(a_stat.shannon_entropy_bits, 0.0);
+        assert!((a_stat.aa_frequencies[Residue::A.as_usize()] - 1.0).abs() < 1e-6);
+
+        // 3. Uniform 20 canonical AAs + ambiguous X/B/Z must never exceed log2(20)
+        let mut uniform_plus_ambig = [10u32; Residue::COUNT];
+        uniform_plus_ambig[Residue::X.as_usize()] = 50;
+        let u_stat =
+            ColumnConservationStats::from_counts(col0, &uniform_plus_ambig, 310, Residue::A);
+        assert!(
+            u_stat.shannon_entropy_bits <= max_h + 1e-6,
+            "entropy {} exceeded log2(20) = {max_h}",
+            u_stat.shannon_entropy_bits
+        );
+        assert!((u_stat.shannon_entropy_bits - max_h).abs() < 1e-5);
     }
 }

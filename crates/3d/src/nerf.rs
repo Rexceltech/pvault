@@ -50,10 +50,6 @@ pub const MAX_PEPTIDE_BOND_GAP_SQ: f32 =
 /// Alias for squared peptide `C_{i-1} - N_i` contiguity threshold (`6.25 Å²`).
 pub const PEPTIDE_BREAK_C_N_DIST_SQ_MAX: f32 = MAX_PEPTIDE_BOND_GAP_SQ;
 
-/// Bit 31 flag in the serialized `AnchoredTorsionFrame` header `num_res` word indicating
-/// explicit 3-byte [`QuantizedBondAngleResiduals`].
-pub const TORSION_FRAME_V2_RESIDUALS_FLAG: u32 = 0x8000_0000;
-
 /// Serialized v3 `AnchoredTorsionFrame` 16-byte header size (`num_res: u32, num_anchors: u16, num_gap_runs: u16, num_chis: u32, flags: u16, reserved: u16`).
 pub const TORSION_FRAME_V3_HEADER_BYTES: usize = 16;
 /// v3 `flags` bit 0: explicit 3-byte [`QuantizedBondAngleResiduals`] array is present.
@@ -1793,9 +1789,34 @@ pub fn nerf_place_atom_with_sincos(
     sin_dihedral: f32,
     cos_dihedral: f32,
 ) -> [f32; 3] {
-    let bc = normalize(sub(atom_c, atom_b));
+    if !(atom_c[0].is_finite() && atom_c[1].is_finite() && atom_c[2].is_finite()) {
+        return [0.0, 0.0, 0.0];
+    }
+    if !(geom.d_x.is_finite()
+        && geom.r_perp.is_finite()
+        && sin_dihedral.is_finite()
+        && cos_dihedral.is_finite())
+    {
+        return atom_c;
+    }
+
+    let bc_raw = sub(atom_c, atom_b);
+    let bc_len_sq = dot(bc_raw, bc_raw);
+    let bc = if bc_len_sq.is_finite() && bc_len_sq > 1e-12 {
+        let inv = bc_len_sq.sqrt().recip();
+        [bc_raw[0] * inv, bc_raw[1] * inv, bc_raw[2] * inv]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
     let ab = sub(atom_b, atom_a);
-    let normal = normalize(cross(ab, bc));
+    let raw_n = cross(ab, bc);
+    let n_len_sq = dot(raw_n, raw_n);
+    let normal = if n_len_sq.is_finite() && n_len_sq > 1e-12 {
+        let inv = n_len_sq.sqrt().recip();
+        [raw_n[0] * inv, raw_n[1] * inv, raw_n[2] * inv]
+    } else {
+        orthogonal_unit_axis(bc)
+    };
     let binormal = cross(normal, bc);
 
     let d_x = geom.d_x;
@@ -2068,6 +2089,16 @@ pub fn normalize(v: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
+fn orthogonal_unit_axis(unit_dir: [f32; 3]) -> [f32; 3] {
+    let axis = if unit_dir[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    normalize(cross(unit_dir, axis))
+}
+
+#[inline]
 fn triad_orthonormal_basis(n: [f32; 3], ca: [f32; 3], c: [f32; 3]) -> [[f32; 3]; 3] {
     let e1 = normalize(sub(c, ca));
     let vn = normalize(sub(n, ca));
@@ -2077,12 +2108,7 @@ fn triad_orthonormal_basis(n: [f32; 3], ca: [f32; 3], c: [f32; 3]) -> [[f32; 3];
         let inv = w_len_sq.sqrt().recip();
         [w[0] * inv, w[1] * inv, w[2] * inv]
     } else {
-        let axis = if e1[0].abs() < 0.9 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
-        normalize(cross(e1, axis))
+        orthogonal_unit_axis(e1)
     };
     let e2 = normalize(cross(e3, e1));
     [
@@ -2303,5 +2329,63 @@ mod tests {
         assert!(!frame.is_peptide_contiguous(24));
         let recon = frame.reconstruct_full(&seq).expect("recon");
         assert!(compute_backbone_rmsd(&atoms, &recon) < 0.05);
+    }
+
+    #[test]
+    fn test_nerf_place_atom_collinear_and_non_finite_guards() {
+        let geom = NerfBondGeometry::from_bond(BOND_LEN_CA_C, BOND_ANGLE_N_CA_C);
+        let (sin_d, cos_d) = (0.7_f32).sin_cos();
+
+        // 1. Collinear (atom_a, atom_b, atom_c) along X and along Y (testing axis selection branch)
+        for (a, b, c) in [
+            ([0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, 3.0, 0.0]),
+            ([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], [1.0, 2.0, 3.0]), // degenerate b == c
+        ] {
+            let d = nerf_place_atom_with_sincos(a, b, c, geom, sin_d, cos_d);
+            assert!(
+                d.iter().all(|v| v.is_finite()),
+                "expected finite d, got {d:?}"
+            );
+            let placed_len = dist(c, d);
+            assert!(
+                (placed_len - BOND_LEN_CA_C).abs() < 1e-4,
+                "expected bond length {BOND_LEN_CA_C}, got {placed_len}"
+            );
+        }
+
+        // 2. Non-finite atom_a / atom_b with finite atom_c -> finite coordinate preserving bond_len
+        let d_nan_ab = nerf_place_atom_with_sincos(
+            [f32::NAN, 0.0, 0.0],
+            [1.0, f32::INFINITY, 0.0],
+            [2.0, 3.0, 4.0],
+            geom,
+            sin_d,
+            cos_d,
+        );
+        assert!(d_nan_ab.iter().all(|v| v.is_finite()));
+        assert!((dist([2.0, 3.0, 4.0], d_nan_ab) - BOND_LEN_CA_C).abs() < 1e-4);
+
+        // 3. Non-finite atom_c -> deterministic finite fallback [0, 0, 0]
+        let d_nan_c = nerf_place_atom_with_sincos(
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [f32::NAN, 0.0, 0.0],
+            geom,
+            sin_d,
+            cos_d,
+        );
+        assert_eq!(d_nan_c, [0.0, 0.0, 0.0]);
+
+        // 4. Non-finite trig/geometry with finite atom_c -> finite atom_c
+        let d_nan_trig = nerf_place_atom_with_sincos(
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [3.0, 1.0, 2.0],
+            geom,
+            f32::NAN,
+            cos_d,
+        );
+        assert_eq!(d_nan_trig, [3.0, 1.0, 2.0]);
     }
 }

@@ -202,8 +202,9 @@ impl<'a> BionjSolver<'a> {
         let v = self.active[idx_v];
         let d_uv = f64::from(sanitize_branch_len(self.dist_slab[u * self.max_nodes + v]));
         let delta = (self.row_sums[u] - self.row_sums[v]) / (2.0 * (r - 2.0));
-        let mut b_u = 0.5 * d_uv + delta;
-        let mut b_v = d_uv - b_u;
+        let raw_b_u = 0.5 * d_uv + delta;
+        let raw_b_v = d_uv - raw_b_u;
+        let (mut b_u, mut b_v) = (raw_b_u, raw_b_v);
         if b_u < 0.0 {
             b_v = (b_v + b_u).max(0.0);
             b_u = 0.0;
@@ -242,8 +243,7 @@ impl<'a> BionjSolver<'a> {
             let d_uk = f64::from(self.dist_slab[u * self.max_nodes + k]);
             let d_vk = f64::from(self.dist_slab[v * self.max_nodes + k]);
             let d_wk = sanitize_branch_len(
-                (lambda * (d_uk - f64::from(b_u_f32))
-                    + (1.0 - lambda) * (d_vk - f64::from(b_v_f32))) as f32,
+                (lambda * (d_uk - raw_b_u) + (1.0 - lambda) * (d_vk - raw_b_v)) as f32,
             );
             self.dist_slab[w * self.max_nodes + k] = d_wk;
             self.dist_slab[k * self.max_nodes + w] = d_wk;
@@ -270,9 +270,15 @@ fn build_unrooted_star_graph(solver: &mut BionjSolver<'_>) -> (usize, Vec<Vec<(u
         .active
         .sort_by(|&a, &b| solver.keys[a].cmp(&solver.keys[b]));
     let (u0, u1, u2) = (solver.active[0], solver.active[1], solver.active[2]);
-    let d01 = sanitize_branch_len(solver.dist_slab[u0 * solver.max_nodes + u1]);
-    let d02 = sanitize_branch_len(solver.dist_slab[u0 * solver.max_nodes + u2]);
-    let d12 = sanitize_branch_len(solver.dist_slab[u1 * solver.max_nodes + u2]);
+    let d01 = f64::from(sanitize_branch_len(
+        solver.dist_slab[u0 * solver.max_nodes + u1],
+    ));
+    let d02 = f64::from(sanitize_branch_len(
+        solver.dist_slab[u0 * solver.max_nodes + u2],
+    ));
+    let d12 = f64::from(sanitize_branch_len(
+        solver.dist_slab[u1 * solver.max_nodes + u2],
+    ));
 
     let mut b0 = 0.5 * (d01 + d02 - d12);
     let mut b1 = 0.5 * (d01 + d12 - d02);
@@ -282,23 +288,21 @@ fn build_unrooted_star_graph(solver: &mut BionjSolver<'_>) -> (usize, Vec<Vec<(u
         b1 = (b1 - deficit).max(0.0);
         b2 = (b2 - deficit).max(0.0);
         b0 = 0.0;
-    }
-    if b1 < 0.0 {
+    } else if b1 < 0.0 {
         let deficit = -b1 * 0.5;
         b0 = (b0 - deficit).max(0.0);
         b2 = (b2 - deficit).max(0.0);
         b1 = 0.0;
-    }
-    if b2 < 0.0 {
+    } else if b2 < 0.0 {
         let deficit = -b2 * 0.5;
         b0 = (b0 - deficit).max(0.0);
         b1 = (b1 - deficit).max(0.0);
         b2 = 0.0;
     }
     let (b0, b1, b2) = (
-        sanitize_branch_len(b0),
-        sanitize_branch_len(b1),
-        sanitize_branch_len(b2),
+        sanitize_branch_len(b0 as f32),
+        sanitize_branch_len(b1 as f32),
+        sanitize_branch_len(b2 as f32),
     );
 
     let center_idx = solver.nodes.len();

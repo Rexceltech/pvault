@@ -588,7 +588,12 @@ pub fn compute_ca_lddt_normalized(
     reason = "Unit quaternion components are in [-1.0, 1.0] when converted from f64 to f32"
 )]
 fn solve_horn_unit_quaternion(cov: &[[f64; 3]; 3]) -> (UnitQuaternion, [[f64; 3]; 3]) {
+    const IDENTITY_ROT: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     const PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+
+    if cov.iter().flatten().any(|v| !v.is_finite()) {
+        return (UnitQuaternion::IDENTITY, IDENTITY_ROT);
+    }
 
     let ([s00, s01, s02], [s10, s11, s12], [s20, s21, s22]) = (cov[0], cov[1], cov[2]);
     let mut f_mat = [
@@ -647,9 +652,11 @@ fn solve_horn_unit_quaternion(cov: &[[f64; 3]; 3]) -> (UnitQuaternion, [[f64; 3]
         v_mat[2][best_col],
         v_mat[3][best_col],
     ];
-    let q_norm = (quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3])
-        .sqrt()
-        .max(1e-15);
+    let q_norm_sq = quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3];
+    if !q_norm_sq.is_finite() || q_norm_sq < 1e-30 {
+        return (UnitQuaternion::IDENTITY, IDENTITY_ROT);
+    }
+    let q_norm = q_norm_sq.sqrt();
     let sign = if quat[0] < 0.0 { -1.0 } else { 1.0 };
     for comp in &mut quat {
         *comp = (*comp / q_norm) * sign;
@@ -1460,5 +1467,24 @@ mod tests {
             "Iterative TM-score ({}) must match full 300..4,500 rigid-core Kabsch oracle ({oracle_tm}) within 1e-5",
             report.tm_score
         );
+    }
+
+    #[test]
+    fn test_horn_quaternion_non_finite_covariance_returns_identity() {
+        let identity_rot = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cov = [[1.0, bad, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let (q, rot) = solve_horn_unit_quaternion(&cov);
+            assert_eq!(q, UnitQuaternion::IDENTITY);
+            assert_eq!(rot, identity_rot);
+        }
+
+        // End-to-end Kabsch TM-score with a NaN coordinate produces finite identity rotation
+        let mut chain_a = build_synthetic_chain(10, 1);
+        let chain_b = build_synthetic_chain(10, 1);
+        chain_a[0].ca[0] = f32::NAN;
+        let report = compute_kabsch_tm_score(&chain_a, &chain_b);
+        assert_eq!(report.rotation, UnitQuaternion::IDENTITY);
+        assert!(report.rotation.components().iter().all(|v| v.is_finite()));
     }
 }

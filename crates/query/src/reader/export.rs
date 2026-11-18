@@ -496,65 +496,13 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
             .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", query.cluster_id.get()))?;
         let profile = self.unpack_centroid_profile(query.cluster_id)?;
 
-        let mut candidate_raw_ids =
-            select_filtered_member_ids(self, query.cluster_id, &meta, query, subsampling)?;
-        if let MsaSubsamplingMode::SubCladeAfCluster {
-            num_subclades,
-            target_clade_idx,
-        } = subsampling
-            && candidate_raw_ids.len() > 1
-        {
-            let k = usize::from(num_subclades.get()).max(1);
-            let idx = (usize::from(target_clade_idx)) % k;
-            let meta_idx = self.metadata();
-            let mut tax_cache = pvault_storage::metadata::SeqTaxRankCache::default();
-            let seq_dir = view.seq_dir();
-            let mut had_centroid = false;
-
-            let mut keyed: Vec<(u64, u32)> = candidate_raw_ids
-                .iter()
-                .map(|&raw_id| {
-                    let pct = if raw_id == meta.first_seq_id {
-                        had_centroid = true;
-                        100
-                    } else {
-                        SeqId::new(raw_id)
-                            .and_then(|sid| {
-                                seq_dir.member_delta_attrs(sid, query.cluster_id, meta.first_seq_id)
-                            })
-                            .map_or(100, |(_, pct_id, _)| pct_id)
-                    };
-                    let tax = SeqId::new(raw_id)
-                        .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
-                        .map_or(0, pvault_core::types::TaxId::get);
-                    let key_hi = (u64::from(!pct) << 32) | u64::from(tax);
-                    (key_hi, raw_id)
-                })
-                .collect();
-
-            let total = keyed.len();
-            let chunk_size = total.div_ceil(k).max(1);
-            let start = (idx * chunk_size).min(total.saturating_sub(1));
-            let end = ((idx + 1) * chunk_size).min(total);
-            if end < total {
-                keyed.select_nth_unstable(end);
-            }
-            let window = &mut keyed[..end];
-            if start > 0 && start < window.len() {
-                window.select_nth_unstable(start);
-            }
-            let clade_slice = &mut window[start..];
-            clade_slice.sort_unstable();
-
-            let mut slice: Vec<u32> = clade_slice.iter().map(|&(_, raw_id)| raw_id).collect();
-            if had_centroid && !slice.contains(&meta.first_seq_id) {
-                slice.insert(0, meta.first_seq_id);
-            }
-            if let Some(max_r) = query.max_rows {
-                slice.truncate(max_r.get() as usize);
-            }
-            candidate_raw_ids = slice;
-        }
+        let candidate_raw_ids = select_subclade_af_cluster_ids(
+            self,
+            query,
+            &meta,
+            subsampling,
+            select_filtered_member_ids(self, query.cluster_id, &meta, query, subsampling)?,
+        );
 
         if candidate_raw_ids.is_empty()
             && matches!(query.mode, MsaProjectionMode::CentroidAnchored { .. })
@@ -592,7 +540,12 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
             }
         };
 
-        Ok(subsample_exported_a3m_rows(rows, subsampling))
+        let post_mode = if matches!(subsampling, MsaSubsamplingMode::SubCladeAfCluster { .. }) {
+            MsaSubsamplingMode::TopIdentity
+        } else {
+            subsampling
+        };
+        Ok(subsample_exported_a3m_rows(rows, post_mode))
     }
 
     fn export_cluster_a3m_slab(
@@ -612,20 +565,28 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
             .cluster_meta(query.cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", query.cluster_id.get()))?;
         let profile = self.unpack_centroid_profile(query.cluster_id)?;
-        let candidate_raw_ids =
-            select_filtered_member_ids(self, query.cluster_id, &meta, query, subsampling)?;
-        if candidate_raw_ids.is_empty() {
+        let candidate_raw_ids = select_subclade_af_cluster_ids(
+            self,
+            query,
+            &meta,
+            subsampling,
+            select_filtered_member_ids(self, query.cluster_id, &meta, query, subsampling)?,
+        );
+        if candidate_raw_ids.is_empty()
+            && matches!(query.mode, MsaProjectionMode::CentroidAnchored { .. })
+        {
             return Ok(ExportedA3mSlab::default());
         }
-        let block_bytes =
-            if candidate_raw_ids.len() == 1 && candidate_raw_ids[0] == meta.first_seq_id {
-                bytes::Bytes::new()
-            } else {
-                let extent = meta
-                    .delta_extent()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
-                self.storage().fetch_extent(extent)?
-            };
+        let block_bytes = if candidate_raw_ids.is_empty()
+            || (candidate_raw_ids.len() == 1 && candidate_raw_ids[0] == meta.first_seq_id)
+        {
+            bytes::Bytes::new()
+        } else {
+            let extent = meta
+                .delta_extent()
+                .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+            self.storage().fetch_extent(extent)?
+        };
         let ctx = ClusterBlockContext {
             cluster_id: query.cluster_id,
             meta: &meta,
@@ -641,7 +602,12 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
                 export_query_projected_slab(self, &ctx, q_res, cols, query.header_format)?
             }
         };
-        Ok(subsample_exported_a3m_slab(slab, subsampling))
+        let post_mode = if matches!(subsampling, MsaSubsamplingMode::SubCladeAfCluster { .. }) {
+            MsaSubsamplingMode::TopIdentity
+        } else {
+            subsampling
+        };
+        Ok(subsample_exported_a3m_slab(slab, post_mode))
     }
 
     fn format_member_a3m_header(&self, seq_id: SeqId, header_format: MsaHeaderFormat) -> String {
@@ -686,6 +652,77 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
             },
         }
     }
+}
+
+fn select_subclade_af_cluster_ids<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    query: &MsaExportQuery<'_>,
+    meta: &RawClusterMeta,
+    subsampling: MsaSubsamplingMode,
+    candidate_raw_ids: Vec<u32>,
+) -> Vec<u32> {
+    let MsaSubsamplingMode::SubCladeAfCluster {
+        num_subclades,
+        target_clade_idx,
+    } = subsampling
+    else {
+        return candidate_raw_ids;
+    };
+    if candidate_raw_ids.len() <= 1 {
+        return candidate_raw_ids;
+    }
+
+    let k = usize::from(num_subclades.get()).max(1);
+    let idx = usize::from(target_clade_idx) % k;
+    let view = reader.index_view();
+    let meta_idx = reader.metadata();
+    let mut tax_cache = pvault_storage::metadata::SeqTaxRankCache::default();
+    let seq_dir = view.seq_dir();
+    let mut had_centroid = false;
+
+    let mut keyed: Vec<(u64, u32)> = candidate_raw_ids
+        .iter()
+        .map(|&raw_id| {
+            let pct = if raw_id == meta.first_seq_id {
+                had_centroid = true;
+                100
+            } else {
+                SeqId::new(raw_id)
+                    .and_then(|sid| {
+                        seq_dir.member_delta_attrs(sid, query.cluster_id, meta.first_seq_id)
+                    })
+                    .map_or(100, |(_, pct_id, _)| pct_id)
+            };
+            let tax = SeqId::new(raw_id)
+                .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
+                .map_or(0, pvault_core::types::TaxId::get);
+            let key_hi = (u64::from(!pct) << 32) | u64::from(tax);
+            (key_hi, raw_id)
+        })
+        .collect();
+
+    let total = keyed.len();
+    let chunk_size = total.div_ceil(k).max(1);
+    let start = (idx * chunk_size).min(total.saturating_sub(1));
+    let end = ((idx + 1) * chunk_size).min(total);
+    if end < total {
+        keyed.select_nth_unstable(end);
+    }
+    let window = &mut keyed[..end];
+    if start > 0 && start < window.len() {
+        window.select_nth_unstable(start);
+    }
+    let clade_slice = &mut window[start..];
+    clade_slice.sort_unstable();
+
+    let mut slice: Vec<u32> = clade_slice.iter().map(|&(_, raw_id)| raw_id).collect();
+    if had_centroid && !slice.contains(&meta.first_seq_id) {
+        slice.insert(0, meta.first_seq_id);
+    }
+    if let Some(max_r) = query.max_rows {
+        slice.truncate(max_r.get() as usize);
+    }
+    slice
 }
 
 fn select_filtered_member_ids<S: VaultStorage>(
@@ -1171,19 +1208,12 @@ fn slice_a3m_by_ref_window(a3m_ascii: &[u8], cols: QueryColSpan0) -> Vec<u8> {
     out
 }
 
-fn hhfilter_select_indices<'a, I>(
-    num_rows: usize,
-    seq_iter: I,
-    max_seq_identity: u8,
-    max_depth: usize,
-) -> Vec<usize>
+fn extract_flat_match_columns<'a, I>(num_rows: usize, seq_iter: I) -> Option<(usize, Vec<u8>)>
 where
     I: Iterator<Item = &'a [u8]>,
 {
     let mut seq_iter = seq_iter.peekable();
-    let Some(&first_seq) = seq_iter.peek() else {
-        return Vec::new();
-    };
+    let &first_seq = seq_iter.peek()?;
     let ref_cols_len = first_seq.iter().filter(|b| !b.is_ascii_lowercase()).count();
     let mut match_cols_flat: Vec<u8> = Vec::with_capacity(num_rows.saturating_mul(ref_cols_len));
     for seq in seq_iter {
@@ -1199,6 +1229,22 @@ where
             match_cols_flat.resize(start_len + ref_cols_len, b'-');
         }
     }
+    Some((ref_cols_len, match_cols_flat))
+}
+
+fn hhfilter_select_indices<'a, I>(
+    num_rows: usize,
+    seq_iter: I,
+    max_seq_identity: u8,
+    max_depth: usize,
+) -> Vec<usize>
+where
+    I: Iterator<Item = &'a [u8]>,
+{
+    let Some((ref_cols_len, match_cols_flat)) = extract_flat_match_columns(num_rows, seq_iter)
+    else {
+        return Vec::new();
+    };
 
     let mut accepted_indices: Vec<usize> = Vec::with_capacity(max_depth);
     let mut rejected_indices: Vec<(u8, usize)> = Vec::new();
@@ -1241,37 +1287,60 @@ where
     accepted_indices
 }
 
-/// Applies deterministic `hhfilter`-style maximum-diversity subsampling (`MaxDiversityHhfilter`)
-/// over exported `.a3m` rows.
-#[must_use]
-pub fn subsample_exported_a3m_rows(
-    rows: Vec<ExportedA3mRow>,
-    subsampling: MsaSubsamplingMode,
-) -> Vec<ExportedA3mRow> {
-    let MsaSubsamplingMode::MaxDiversityHhfilter {
-        max_seq_identity,
-        target_depth,
-    } = subsampling
-    else {
-        return rows;
-    };
-    let max_depth = usize::from(target_depth.get()).max(1);
-    if rows.len() <= 1 || rows.len() <= max_depth && max_seq_identity.get() >= 100 {
-        let mut r = rows;
-        r.truncate(max_depth);
-        return r;
+fn subclade_select_indices<'a, I>(
+    num_rows: usize,
+    seq_iter: I,
+    num_subclades: NonZeroU8,
+    target_clade_idx: u8,
+) -> Vec<usize>
+where
+    I: Iterator<Item = &'a [u8]>,
+{
+    let k = usize::from(num_subclades.get()).max(1);
+    if num_rows <= 1 || k <= 1 {
+        return (0..num_rows).collect();
     }
+    let Some((ref_cols_len, match_cols_flat)) = extract_flat_match_columns(num_rows, seq_iter)
+    else {
+        return Vec::new();
+    };
+    let ref_cols = &match_cols_flat[..ref_cols_len];
+    let mut keyed: Vec<(u8, usize)> = Vec::with_capacity(num_rows);
+    keyed.push((!100u8, 0usize));
+    for idx in 1..num_rows {
+        let cand_cols = &match_cols_flat[idx * ref_cols_len..(idx + 1) * ref_cols_len];
+        let pct = pvault_core::simd::a3m_match_identity_pct(cand_cols, ref_cols);
+        keyed.push((!pct, idx));
+    }
+    let idx = usize::from(target_clade_idx) % k;
+    let total = keyed.len();
+    let chunk_size = total.div_ceil(k).max(1);
+    let start = (idx * chunk_size).min(total.saturating_sub(1));
+    let end = ((idx + 1) * chunk_size).min(total);
+    if end < total {
+        keyed.select_nth_unstable(end);
+    }
+    let window = &mut keyed[..end];
+    if start > 0 && start < window.len() {
+        window.select_nth_unstable(start);
+    }
+    let clade_slice = &mut window[start..];
+    clade_slice.sort_unstable();
 
-    let accepted_indices = hhfilter_select_indices(
-        rows.len(),
-        rows.iter().map(|r| r.a3m_ascii.as_slice()),
-        max_seq_identity.get(),
-        max_depth,
-    );
+    let mut selected: Vec<usize> = clade_slice.iter().map(|&(_, row_idx)| row_idx).collect();
+    if !selected.contains(&0) {
+        selected.insert(0, 0);
+    }
+    selected
+}
 
+fn collect_exported_rows_by_indices(
+    rows: Vec<ExportedA3mRow>,
+    accepted_indices: &[usize],
+) -> Vec<ExportedA3mRow> {
     let mut selected = Vec::with_capacity(accepted_indices.len());
     let mut opt_rows: Vec<Option<ExportedA3mRow>> = rows.into_iter().map(Some).collect();
-    for idx in accepted_indices {
+    for &idx in accepted_indices {
         if let Some(r) = opt_rows.get_mut(idx).and_then(Option::take) {
             selected.push(r);
         }
@@ -1279,34 +1348,52 @@ pub fn subsample_exported_a3m_rows(
     selected
 }
 
-/// Applies deterministic `hhfilter`-style maximum-diversity subsampling (`MaxDiversityHhfilter`)
-/// directly over an [`ExportedA3mSlab`] without per-row heap allocations.
+/// Applies deterministic `hhfilter` (`MaxDiversityHhfilter`) or AF-Cluster (`SubCladeAfCluster`)
+/// subsampling over exported `.a3m` rows.
 #[must_use]
-pub fn subsample_exported_a3m_slab(
-    slab: ExportedA3mSlab,
+pub fn subsample_exported_a3m_rows(
+    rows: Vec<ExportedA3mRow>,
     subsampling: MsaSubsamplingMode,
-) -> ExportedA3mSlab {
-    let MsaSubsamplingMode::MaxDiversityHhfilter {
-        max_seq_identity,
-        target_depth,
-    } = subsampling
-    else {
-        return slab;
-    };
-    let max_depth = usize::from(target_depth.get()).max(1);
-    if slab.len() <= 1 || slab.len() <= max_depth && max_seq_identity.get() >= 100 {
-        let mut s = slab;
-        s.truncate_rows(max_depth);
-        return s;
+) -> Vec<ExportedA3mRow> {
+    match subsampling {
+        MsaSubsamplingMode::TopIdentity => rows,
+        MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity,
+            target_depth,
+        } => {
+            let max_depth = usize::from(target_depth.get()).max(1);
+            if rows.len() <= 1 || (rows.len() <= max_depth && max_seq_identity.get() >= 100) {
+                let mut r = rows;
+                r.truncate(max_depth);
+                return r;
+            }
+            let accepted_indices = hhfilter_select_indices(
+                rows.len(),
+                rows.iter().map(|r| r.a3m_ascii.as_slice()),
+                max_seq_identity.get(),
+                max_depth,
+            );
+            collect_exported_rows_by_indices(rows, &accepted_indices)
+        }
+        MsaSubsamplingMode::SubCladeAfCluster {
+            num_subclades,
+            target_clade_idx,
+        } => {
+            let accepted_indices = subclade_select_indices(
+                rows.len(),
+                rows.iter().map(|r| r.a3m_ascii.as_slice()),
+                num_subclades,
+                target_clade_idx,
+            );
+            collect_exported_rows_by_indices(rows, &accepted_indices)
+        }
     }
+}
 
-    let accepted_indices = hhfilter_select_indices(
-        slab.len(),
-        slab.iter_rows().map(|(_, _, seq)| seq),
-        max_seq_identity.get(),
-        max_depth,
-    );
-
+fn collect_slab_rows_by_indices(
+    slab: &ExportedA3mSlab,
+    accepted_indices: &[usize],
+) -> ExportedA3mSlab {
     let mut flat_refs: Vec<(&ExportedA3mRowSpan, &str, &[u8])> = Vec::with_capacity(slab.len());
     flat_refs.extend(slab.iter_rows());
 
@@ -1316,7 +1403,7 @@ pub fn subsample_exported_a3m_slab(
         buf: Vec::new(),
     };
     let mut total_rows = 0usize;
-    for idx in accepted_indices {
+    for &idx in accepted_indices {
         let Some(&(span, hdr, seq)) = flat_refs.get(idx) else {
             continue;
         };
@@ -1343,6 +1430,48 @@ pub fn subsample_exported_a3m_slab(
     ExportedA3mSlab {
         chunks: out_chunks,
         total_rows,
+    }
+}
+
+/// Applies deterministic `hhfilter` (`MaxDiversityHhfilter`) or AF-Cluster (`SubCladeAfCluster`)
+/// subsampling directly over an [`ExportedA3mSlab`] without per-row heap allocations.
+#[must_use]
+pub fn subsample_exported_a3m_slab(
+    slab: ExportedA3mSlab,
+    subsampling: MsaSubsamplingMode,
+) -> ExportedA3mSlab {
+    match subsampling {
+        MsaSubsamplingMode::TopIdentity => slab,
+        MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity,
+            target_depth,
+        } => {
+            let max_depth = usize::from(target_depth.get()).max(1);
+            if slab.len() <= 1 || (slab.len() <= max_depth && max_seq_identity.get() >= 100) {
+                let mut s = slab;
+                s.truncate_rows(max_depth);
+                return s;
+            }
+            let accepted_indices = hhfilter_select_indices(
+                slab.len(),
+                slab.iter_rows().map(|(_, _, seq)| seq),
+                max_seq_identity.get(),
+                max_depth,
+            );
+            collect_slab_rows_by_indices(&slab, &accepted_indices)
+        }
+        MsaSubsamplingMode::SubCladeAfCluster {
+            num_subclades,
+            target_clade_idx,
+        } => {
+            let accepted_indices = subclade_select_indices(
+                slab.len(),
+                slab.iter_rows().map(|(_, _, seq)| seq),
+                num_subclades,
+                target_clade_idx,
+            );
+            collect_slab_rows_by_indices(&slab, &accepted_indices)
+        }
     }
 }
 
@@ -1710,6 +1839,105 @@ mod tests {
                     format!("seq_{raw_id}/1-{clen}")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_subclade_af_cluster_row_vs_slab_export_and_direct_subsample_parity() {
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::io::Cursor;
+
+        let sto = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID SubCladeFam\n",
+            "#=GF AC PF88888.1\n",
+            "#=GS S0/1-12 OS Homo sapiens (OX=9606)\n",
+            "#=GS S1/1-12 OS Mus musculus (OX=10090)\n",
+            "#=GS S2/1-12 OS Danio rerio (OX=7955)\n",
+            "#=GS S3/1-12 OS Drosophila melanogaster (OX=7227)\n",
+            "#=GS S4/1-12 OS Escherichia coli (OX=562)\n",
+            "#=GS S5/1-12 OS Bacillus subtilis (OX=1423)\n",
+            "S0/1-12 ACDEFGHIKLMN\n",
+            "S1/1-12 ACDEFGHIKLMA\n",
+            "S2/1-12 ACDEFGHIKAAA\n",
+            "S3/1-12 ACDEFGAAAAAA\n",
+            "S4/1-12 ACDEAAAAAAAA\n",
+            "S5/1-12 AAAAAAAAAAAA\n",
+            "//\n"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("subclade_parity.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse stockholm");
+        writer.finish(&path).expect("finish vault");
+
+        let reader =
+            VaultReader::open(LocalMmapStorage::open(&path).expect("open")).expect("reader");
+        let cid = ClusterId::new(0).expect("cid");
+        let q_res: Vec<Residue> = b"ACDEFGHIKLMN"
+            .iter()
+            .map(|&b| Residue::from_ascii(b).expect("aa"))
+            .collect();
+
+        for clade_idx in 0..3u8 {
+            let mode = MsaSubsamplingMode::SubCladeAfCluster {
+                num_subclades: NonZeroU8::new(3).expect("3"),
+                target_clade_idx: clade_idx,
+            };
+            for proj in [
+                MsaProjectionMode::CentroidAnchored { cols: None },
+                MsaProjectionMode::QueryProjected {
+                    query: &q_res,
+                    cols: None,
+                },
+            ] {
+                let query = MsaExportQuery {
+                    cluster_id: cid,
+                    mode: proj,
+                    max_rows: NonZeroU32::new(4),
+                    header_format: MsaHeaderFormat::Accession,
+                    ..Default::default()
+                };
+                let rows = reader
+                    .export_cluster_a3m_subsampled(&query, mode)
+                    .expect("row export");
+                let slab = reader
+                    .export_cluster_a3m_subsampled_slab(&query, mode)
+                    .expect("slab export");
+                let slab_rows = rows_from_exported_slab(&slab);
+                assert_eq!(
+                    rows, slab_rows,
+                    "row vs slab SubCladeAfCluster parity failed for clade {clade_idx}"
+                );
+            }
+        }
+
+        // Direct subsample_exported_a3m_rows vs subsample_exported_a3m_slab parity
+        let full_query = MsaExportQuery {
+            cluster_id: cid,
+            header_format: MsaHeaderFormat::Accession,
+            ..Default::default()
+        };
+        let base_rows = reader
+            .export_cluster_a3m_subsampled(&full_query, MsaSubsamplingMode::TopIdentity)
+            .expect("base rows");
+        let base_slab = reader
+            .export_cluster_a3m_subsampled_slab(&full_query, MsaSubsamplingMode::TopIdentity)
+            .expect("base slab");
+
+        for clade_idx in 0..3u8 {
+            let mode = MsaSubsamplingMode::SubCladeAfCluster {
+                num_subclades: NonZeroU8::new(3).expect("3"),
+                target_clade_idx: clade_idx,
+            };
+            let sub_rows = subsample_exported_a3m_rows(base_rows.clone(), mode);
+            let sub_slab = subsample_exported_a3m_slab(base_slab.clone(), mode);
+            assert_eq!(sub_rows, rows_from_exported_slab(&sub_slab));
+            assert!(sub_rows.len() <= 3);
         }
     }
 }

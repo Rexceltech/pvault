@@ -30,7 +30,7 @@ pub enum AsrSubstitutionModel {
     )]
     UniformJukesCantor = 2,
     /// Le & Gascuel (2008) empirical maximum-likelihood amino acid replacement matrix (`LG`).
-    #[serde(rename = "lg", alias = "lg08", alias = "lg_empirical", alias = "jtt")]
+    #[serde(rename = "lg", alias = "lg08", alias = "lg_empirical")]
     LgEmpirical = 3,
     /// Whelan & Goldman (2001) empirical maximum-likelihood amino acid replacement matrix (`WAG`).
     #[serde(rename = "wag", alias = "wag01", alias = "wag_empirical")]
@@ -53,8 +53,7 @@ impl AsrSubstitutionModel {
             Some(s)
                 if s.eq_ignore_ascii_case("lg")
                     || s.eq_ignore_ascii_case("lg08")
-                    || s.eq_ignore_ascii_case("lg_empirical")
-                    || s.eq_ignore_ascii_case("jtt") =>
+                    || s.eq_ignore_ascii_case("lg_empirical") =>
             {
                 Self::LgEmpirical
             }
@@ -89,7 +88,6 @@ impl AsrSubstitutionModel {
         } else if trimmed.eq_ignore_ascii_case("lg")
             || trimmed.eq_ignore_ascii_case("lg08")
             || trimmed.eq_ignore_ascii_case("lg_empirical")
-            || trimmed.eq_ignore_ascii_case("jtt")
         {
             Ok(Self::LgEmpirical)
         } else if trimmed.eq_ignore_ascii_case("wag")
@@ -464,8 +462,23 @@ impl PhylogeneticTree {
     }
 }
 
+#[derive(Copy, Clone)]
+struct TransposedMatrixCacheEntry {
+    branch_bits: u32,
+    is_leaf: bool,
+    mat_t: [[f32; 20]; 20],
+}
+
+impl TransposedMatrixCacheEntry {
+    const EMPTY: Self = Self {
+        branch_bits: u32::MAX,
+        is_leaf: false,
+        mat_t: [[0.0_f32; 20]; 20],
+    };
+}
+
 struct TransposedMatrixCache {
-    entries: [(u32, [[f32; 20]; 20]); 8],
+    entries: [TransposedMatrixCacheEntry; 8],
     len: usize,
     next_slot: usize,
 }
@@ -473,7 +486,7 @@ struct TransposedMatrixCache {
 impl TransposedMatrixCache {
     fn new() -> Self {
         Self {
-            entries: [(u32::MAX, [[0.0_f32; 20]; 20]); 8],
+            entries: [TransposedMatrixCacheEntry::EMPTY; 8],
             len: 0,
             next_slot: 0,
         }
@@ -486,10 +499,10 @@ impl TransposedMatrixCache {
         branch_len: f32,
         is_leaf: bool,
     ) -> [[f32; 20]; 20] {
-        let key = branch_len.to_bits() ^ u32::from(is_leaf);
-        for i in 0..self.len {
-            if self.entries[i].0 == key {
-                return self.entries[i].1;
+        let branch_bits = branch_len.to_bits();
+        for entry in &self.entries[..self.len] {
+            if entry.branch_bits == branch_bits && entry.is_leaf == is_leaf {
+                return entry.mat_t;
             }
         }
         let slot = if self.len < 8 {
@@ -502,7 +515,11 @@ impl TransposedMatrixCache {
             s
         };
         let mat_t = build_transposed_branch_matrix(model, branch_len, is_leaf);
-        self.entries[slot] = (key, mat_t);
+        self.entries[slot] = TransposedMatrixCacheEntry {
+            branch_bits,
+            is_leaf,
+            mat_t,
+        };
         mat_t
     }
 }
@@ -1238,8 +1255,8 @@ pub fn build_asr_gamma4_transition_matrix(
 #[cfg(test)]
 mod tests {
     use super::{
-        AsrSubstitutionModel, asr_rate_matrix_and_stationary_probs, build_asr_transition_matrix,
-        model_stationary_probs,
+        AsrSubstitutionModel, TransposedMatrixCache, asr_rate_matrix_and_stationary_probs,
+        build_asr_transition_matrix, build_transposed_branch_matrix, model_stationary_probs,
     };
 
     #[test]
@@ -1280,7 +1297,7 @@ mod tests {
             );
         }
 
-        for valid_lg in ["lg", "LG", "lg08", "lg_empirical", "jtt", "JTT"] {
+        for valid_lg in ["lg", "LG", "lg08", "lg_empirical"] {
             assert_eq!(
                 AsrSubstitutionModel::parse(Some(valid_lg)),
                 AsrSubstitutionModel::LgEmpirical
@@ -1307,7 +1324,11 @@ mod tests {
             AsrSubstitutionModel::Blosum62Empirical
         );
 
-        for invalid in ["dayhoff", "pam250", "invalid_model"] {
+        for invalid in ["jtt", "JTT", "dayhoff", "pam250", "invalid_model"] {
+            assert_ne!(
+                AsrSubstitutionModel::parse(Some(invalid)),
+                AsrSubstitutionModel::LgEmpirical
+            );
             let err = AsrSubstitutionModel::try_parse(invalid)
                 .unwrap_err()
                 .to_string();
@@ -1384,5 +1405,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_transposed_matrix_cache_no_xor_collision_across_1ulp_and_is_leaf() {
+        let mut cache = TransposedMatrixCache::new();
+        let len_a = 0.5_f32;
+        let len_b = f32::from_bits(len_a.to_bits() ^ 1);
+        assert_eq!(
+            len_a.to_bits() ^ u32::from(false),
+            len_b.to_bits() ^ u32::from(true)
+        );
+
+        let mat_a = cache.get_or_build(AsrSubstitutionModel::LgEmpirical, len_a, false);
+        let mat_b = cache.get_or_build(AsrSubstitutionModel::LgEmpirical, len_b, true);
+        let expected_b =
+            build_transposed_branch_matrix(AsrSubstitutionModel::LgEmpirical, len_b, true);
+        assert_ne!(
+            mat_a[0][0].to_bits(),
+            mat_b[0][0].to_bits(),
+            "leaf regularization and 1-ULP branch difference must not collide in TransposedMatrixCache"
+        );
+        assert_eq!(mat_b, expected_b);
     }
 }

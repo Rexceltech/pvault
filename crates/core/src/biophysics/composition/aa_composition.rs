@@ -965,11 +965,30 @@ pub fn instability_index_packed_5bit(packed_seq: &[u8], seq_len: usize) -> f32 {
     (10.0 / len_f) * sum
 }
 
+#[inline]
+fn window_tenths_denom(win_len: usize) -> f32 {
+    if win_len >= KYTE_DOOLITTLE_TM_WINDOW {
+        KD19_WINDOW_TENTHS_DENOM
+    } else {
+        f32::from(u16::try_from(win_len.max(1) * 10).unwrap_or(190))
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "sum_tenths in [-855, 855] < 2^24"
+)]
+fn kd19_window_mean(sum_tenths: i32, denom: f32) -> f32 {
+    (sum_tenths as f32) / denom
+}
+
 /// Evaluates the clamped 19-residue sliding-window Kyte-Doolittle hydropathy centered at
 /// `idx` in `O(1)` (`<= 19` iterations, `0` heap allocations).
 ///
-/// Divides by `(KYTE_DOOLITTLE_TM_WINDOW * 10) as f32` (`190.0`) so ambiguous (`X`) residues
-/// contribute `0.0` to the 19-AA window average rather than shrinking the denominator.
+/// Divides by `(win_len * 10) as f32` where `win_len = residues.len().min(KYTE_DOOLITTLE_TM_WINDOW)`
+/// (`190.0` for sequences of length `>= 19`) so short peptides `< 19 aa` are averaged over their
+/// actual length while ambiguous (`X`) residues contribute `0.0` to full 19-AA windows.
 #[inline]
 #[must_use]
 pub fn hydropathy_window_19_at(residues: &[Residue], idx: usize) -> f32 {
@@ -985,9 +1004,7 @@ pub fn hydropathy_window_19_at(residues: &[Residue], idx: usize) -> f32 {
     for &r in &residues[start..end] {
         sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
     }
-    #[expect(clippy::cast_precision_loss, reason = "sum_tenths in [-855, 855]")]
-    let num = sum_tenths as f32;
-    num / KD19_WINDOW_TENTHS_DENOM
+    kd19_window_mean(sum_tenths, window_tenths_denom(win_len))
 }
 
 /// Computes the per-residue clamped 19-residue sliding-window Kyte-Doolittle hydropathy profile
@@ -999,6 +1016,7 @@ pub fn compute_hydropathy_window_19_profile(residues: &[Residue]) -> Vec<f32> {
         return Vec::new();
     }
     let win_len = n.min(KYTE_DOOLITTLE_TM_WINDOW);
+    let denom = window_tenths_denom(win_len);
     let mut sum_tenths = 0i32;
     for &r in &residues[..win_len] {
         sum_tenths += i32::from(KYTE_DOOLITTLE_TENTHS_32[r.as_usize() & 0x1F]);
@@ -1014,9 +1032,7 @@ pub fn compute_hydropathy_window_19_profile(residues: &[Residue]) -> Vec<f32> {
                 - i32::from(KYTE_DOOLITTLE_TENTHS_32[out_idx]);
             prev_start += 1;
         }
-        #[expect(clippy::cast_precision_loss, reason = "sum_tenths in [-855, 855]")]
-        let num = sum_tenths as f32;
-        out.push(num / KD19_WINDOW_TENTHS_DENOM);
+        out.push(kd19_window_mean(sum_tenths, denom));
     }
     out
 }
@@ -1077,4 +1093,48 @@ pub fn inferred_len_bounds_for_mw(min_da: f32, max_da: f32) -> (u16, u16) {
         }
     };
     (min_len, max_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_res(seq: &str) -> Vec<Residue> {
+        seq.bytes()
+            .map(|b| Residue::from_ascii(b).expect("valid residue"))
+            .collect()
+    }
+
+    #[test]
+    fn test_short_and_x_masked_hydropathy_window_19_denominator() {
+        for len in [1usize, 5, 18] {
+            let poly_i = vec![Residue::I; len];
+            let at = hydropathy_window_19_at(&poly_i, len / 2);
+            assert!(
+                (at - 4.5).abs() < 1e-6,
+                "Expected pure-I len={len} hydropathy 4.5, got {at}"
+            );
+            let prof = compute_hydropathy_window_19_profile(&poly_i);
+            assert_eq!(prof.len(), len);
+            for &v in &prof {
+                assert!((v - 4.5).abs() < 1e-6);
+            }
+        }
+
+        // Short X-containing peptide (< 19 aa) divides by win_len * 10
+        let short_xi = parse_res("XXIX");
+        let expected_short = 4.5_f32 / 4.0_f32;
+        assert!((hydropathy_window_19_at(&short_xi, 1) - expected_short).abs() < 1e-6);
+        for v in compute_hydropathy_window_19_profile(&short_xi) {
+            assert!((v - expected_short).abs() < 1e-6);
+        }
+
+        // >= 19-aa X-masked window preserves 190.0 denominator
+        let full_xi = parse_res("XXXXXXXXXIXXXXXXXXX");
+        let expected_full = 4.5_f32 / 19.0_f32;
+        assert!((hydropathy_window_19_at(&full_xi, 9) - expected_full).abs() < 1e-6);
+        for v in compute_hydropathy_window_19_profile(&full_xi) {
+            assert!((v - expected_full).abs() < 1e-6);
+        }
+    }
 }
