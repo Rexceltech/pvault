@@ -217,7 +217,7 @@ fn lookup_binary_taxm_by_mid(
         .and_then(TaxId::new)
 }
 
-/// Random-access taxonomy mapping table used by [`super::cigar_batch::DirectFfindexCorpus`].
+/// Random-access taxonomy mapping table used by [`super::record_source::DirectFfindexCorpus`].
 pub(crate) enum TaxMappingLookup {
     BinaryTaxmMmap {
         mmap: memmap2::Mmap,

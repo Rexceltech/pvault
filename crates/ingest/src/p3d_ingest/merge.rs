@@ -1,0 +1,508 @@
+//! Zero-Redecode `.p3d` Vault Merge Pipeline (`pvault_ingest::p3d_ingest::merge`).
+
+use super::chain_assembly::{
+    P3dIngestOptions, P3dIngestReport, ensure_output_does_not_alias_inputs,
+    infer_source_from_path_hint, resolve_ingest_provenance,
+};
+use super::sifts::SiftsCrossRefTable;
+use pvault_core::types::{
+    CanonicalSpan0, DatasetProvenance, LicenseKind, P3dChainId, P3dSectionKind, SeqId,
+    StructureSource,
+};
+use pvault_storage::backend::{AccessPatternHint, VaultStorage};
+use pvault_storage::format::{p3d_companion_quartet_paths, p3d_pack_companion_path};
+use pvault_storage::p3d::format::{P3dChainInput, P3dVariantInput};
+use pvault_storage::p3d::reader::StructureVaultReader;
+use pvault_storage::p3d::writer::{
+    PreEncodedConformationFrame, PreparedP3dChain, StructureVaultWriter,
+};
+use pvault_storage::spool::lookup_or_hash_input_artifact;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+struct ScopedP3dMergeSequentialGuard {
+    reader: StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+}
+
+impl ScopedP3dMergeSequentialGuard {
+    fn new(reader: StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>) -> Self {
+        reader
+            .storage()
+            .advise_pack_access(AccessPatternHint::Sequential);
+        reader
+            .metadata()
+            .advise_cold_pack_access(AccessPatternHint::Sequential);
+        Self { reader }
+    }
+
+    #[inline]
+    const fn reader(&self) -> &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage> {
+        &self.reader
+    }
+}
+
+impl Drop for ScopedP3dMergeSequentialGuard {
+    fn drop(&mut self) {
+        self.reader.storage().advise_pack_dontneed(0, usize::MAX);
+        self.reader
+            .storage()
+            .advise_pack_access(AccessPatternHint::RestoreRandom);
+        self.reader
+            .metadata()
+            .advise_cold_pack_access(AccessPatternHint::RestoreRandom);
+    }
+}
+
+pub(super) fn is_conformation_dir_strictly_monotonic(
+    confs: &[pvault_core::types::RawConformationEntry],
+    expected_payload_bytes: u64,
+) -> bool {
+    let mut cursor = 64u64;
+    for conf in confs {
+        if conf.frame_offset != cursor {
+            return false;
+        }
+        let len = u64::from(conf.total_frame_byte_len());
+        if len == 0 {
+            return false;
+        }
+        let Some(next) = cursor.checked_add(len) else {
+            return false;
+        };
+        cursor = next;
+    }
+    cursor == 64u64.saturating_add(expected_payload_bytes)
+}
+
+fn build_pre_encoded_chain_confs(
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    entry: &pvault_core::types::RawP3dChainEntry,
+    conf_count: u16,
+    confs: &[pvault_core::types::RawConformationEntry],
+    chain_source: StructureSource,
+) -> anyhow::Result<Vec<PreEncodedConformationFrame>> {
+    let conf_range = entry.conf_id_range(conf_count);
+    let start = conf_range.start as usize;
+    let end = conf_range.end as usize;
+    let slice = confs
+        .get(start..end)
+        .ok_or_else(|| anyhow::anyhow!("Conformation range {start}..{end} out of bounds"))?;
+    let mut out = Vec::with_capacity(slice.len());
+    for (idx, vc) in slice.iter().enumerate() {
+        let extent = vc
+            .frame_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid conformation frame_extent at index {idx}"))?;
+        let bytes = reader.storage().fetch_extent(extent)?;
+        out.push(PreEncodedConformationFrame {
+            condition_dict_id: if idx == 0 { 0 } else { vc.condition_dict_id },
+            source: if idx == 0 {
+                chain_source
+            } else {
+                vc.source().unwrap_or(chain_source)
+            },
+            mean_quality_q: vc.mean_quality_q,
+            bytes,
+        });
+    }
+    Ok(out)
+}
+
+fn prepare_multi_conf_merged_chain(
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    cid: P3dChainId,
+    entry: &pvault_core::types::RawP3dChainEntry,
+    conf_count: u16,
+    confs: &[pvault_core::types::RawConformationEntry],
+    source: StructureSource,
+    license: LicenseKind,
+) -> anyhow::Result<PreparedP3dChain> {
+    let resolved = reader.load_chain(cid)?;
+    let conf_range = entry.conf_id_range(conf_count);
+    let var_confs = &confs[(conf_range.start as usize) + 1..conf_range.end as usize];
+    let variants = resolved
+        .ensemble
+        .variant_deltas
+        .into_iter()
+        .zip(var_confs)
+        .map(|(delta, vc)| P3dVariantInput {
+            delta,
+            condition_dict_id: vc.condition_dict_id,
+            source: vc.source().unwrap_or(source),
+            mean_quality_q: vc.mean_quality_q,
+        })
+        .collect();
+
+    StructureVaultWriter::prepare_chain_input_with_license(
+        P3dChainInput {
+            accession: resolved.accession,
+            secondary_accession: resolved.secondary_accession,
+            description: resolved.description,
+            tax_id: resolved.tax_id,
+            residues: resolved.residues,
+            span: resolved.span,
+            resolution: resolved.resolution,
+            source,
+            col0_quality_q: resolved.col0_quality_q,
+            col1_worst_quality_q: resolved.col1_worst_quality_q,
+            states_3di: resolved.states_3di,
+            state0_frame: resolved.ensemble.state0,
+            variants,
+            bound_cofactors: resolved.bound_cofactors,
+            cofactor_contact_positions: resolved.cofactor_contact_positions,
+        },
+        Some(license),
+    )
+}
+
+struct PreMergeChainState<'a> {
+    orig_termini: Option<pvault_core::types::SequenceTermini>,
+    raw_source: StructureSource,
+    pre_sifts_span: CanonicalSpan0,
+    pre_sifts_sec: Option<&'a str>,
+    pre_sifts_desc: &'a str,
+}
+
+fn resolve_merged_chain_termini(
+    prepared: &mut PreparedP3dChain,
+    pre: &PreMergeChainState<'_>,
+    ref_table: Option<&pvault_storage::metadata::UniProtReferenceTable>,
+) {
+    let sifts_changed = prepared.span != pre.pre_sifts_span
+        || prepared.secondary_accession.as_deref() != pre.pre_sifts_sec
+        || prepared.description != pre.pre_sifts_desc;
+    let ref_matches = ref_table.is_some_and(|rt| {
+        rt.lookup_p3d_chain(
+            &prepared.accession,
+            prepared.secondary_accession.as_deref(),
+            &prepared.description,
+        )
+        .is_some()
+    });
+    if let Some(prev) = pre.orig_termini
+        && !sifts_changed
+        && prepared.source == pre.raw_source
+        && !ref_matches
+    {
+        prepared.common.termini = prev;
+    } else {
+        prepared.common.resolve_termini_with_ref(ref_table);
+    }
+}
+
+struct ZeroRedecodeChainCtx {
+    cid: P3dChainId,
+    c_idx: usize,
+    seq_hash: pvault_core::types::SeqHash64,
+    span: CanonicalSpan0,
+    source: StructureSource,
+    license: LicenseKind,
+    orig_termini: Option<pvault_core::types::SequenceTermini>,
+}
+
+fn build_zero_redecode_merged_chain(
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    entry: &pvault_core::types::RawP3dChainEntry,
+    ctx: &ZeroRedecodeChainCtx,
+) -> anyhow::Result<PreparedP3dChain> {
+    let view = reader.index_view();
+    let soa = view.soa_3d();
+    let conf_count = soa.conf_count(ctx.c_idx);
+    let pre_encoded_confs =
+        build_pre_encoded_chain_confs(reader, entry, conf_count, view.confs(), ctx.source)?;
+    let (packed_3di_slice, _) = reader.chain_3di_packed(ctx.cid)?;
+    let residues = reader.unpack_chain_residues(ctx.cid)?;
+    let cid_u32 = ctx.cid.get();
+    let sid =
+        SeqId::new(cid_u32).ok_or_else(|| anyhow::anyhow!("Invalid SeqId for chain {cid_u32}"))?;
+    let (accession, description) = reader
+        .metadata()
+        .get_header(sid)
+        .unwrap_or_else(|_| (format!("chain_{cid_u32}"), String::new()));
+
+    Ok(PreparedP3dChain {
+        common: pvault_storage::p3d::P3dChainCommon {
+            accession,
+            secondary_accession: reader.secondary_accession(ctx.cid).map(str::to_owned),
+            description,
+            tax_id: reader.metadata().seq_tax_id(sid),
+            seq_hash: ctx.seq_hash,
+            span: ctx.span,
+            full_chain_len: 0,
+            termini: ctx
+                .orig_termini
+                .unwrap_or(pvault_core::types::SequenceTermini::NONE),
+            resolution: soa.resolution(ctx.c_idx),
+            source: ctx.source,
+            license: ctx.license,
+            col0_quality_q: soa.mean_plddt_q(ctx.c_idx),
+            col1_worst_quality_q: soa.min_plddt_q(ctx.c_idx),
+            helix_pct_q: soa.helix_pct_q(ctx.c_idx),
+            sheet_pct_q: soa.sheet_pct_q(ctx.c_idx),
+            coil_pct_q: soa.coil_pct_q(ctx.c_idx),
+            packed_3di: packed_3di_slice.to_vec(),
+            residues,
+            bound_cofactors: soa.chain_cofactors(ctx.c_idx),
+            cofactor_contact_positions: soa.chain_cofactor_contact_positions(ctx.c_idx).to_vec(),
+            gap_runs: soa.chain_gap_runs(ctx.c_idx).to_vec(),
+        },
+        state0: pvault_storage::p3d::PreparedState0Payload::PreEncodedConfs(pre_encoded_confs),
+        num_conformations: u64::from(conf_count),
+    })
+}
+
+struct MergeVaultChainSink<'a> {
+    writer: &'a mut StructureVaultWriter,
+    sifts: &'a SiftsCrossRefTable,
+    total_residues: &'a mut u64,
+    num_conformations: &'a mut u64,
+    preserve_multi_conf_bytes: bool,
+}
+
+fn append_vault_chains_to_writer(
+    reader: &StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    path_source_hint: Option<StructureSource>,
+    options: &P3dIngestOptions,
+    sink: &mut MergeVaultChainSink<'_>,
+) -> anyhow::Result<()> {
+    let view = reader.index_view();
+    let chains = view.chains();
+    let confs = view.confs();
+    let soa = view.soa_3d();
+    let ref_table = pvault_storage::metadata::global_uniprot_reference();
+
+    for (c_idx, entry) in chains.iter().enumerate() {
+        let cid_u32 = u32::try_from(c_idx)?;
+        let (Some(cid), Some(seq_hash), Some(span)) = (
+            P3dChainId::new(cid_u32),
+            entry.seq_hash(),
+            entry.residue_span(),
+        ) else {
+            continue;
+        };
+
+        let raw_source = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+        let source = if let Some(over) = options.source_override {
+            over
+        } else if !soa.has_explicit_license_column()
+            && let Some(hint) = path_source_hint
+        {
+            hint
+        } else {
+            raw_source
+        };
+        if options.exclude_source == Some(source) {
+            continue;
+        }
+        let license = options.license_override.unwrap_or_else(|| {
+            if soa.has_explicit_license_column() {
+                soa.license_kind(c_idx)
+                    .unwrap_or_else(|| source.default_license_kind())
+            } else {
+                source.default_license_kind()
+            }
+        });
+
+        let orig_termini = reader.chain_termini(cid);
+        let conf_count = soa.conf_count(c_idx);
+        let mut prepared = if conf_count == 1 || sink.preserve_multi_conf_bytes {
+            build_zero_redecode_merged_chain(
+                reader,
+                entry,
+                &ZeroRedecodeChainCtx {
+                    cid,
+                    c_idx,
+                    seq_hash,
+                    span,
+                    source,
+                    license,
+                    orig_termini,
+                },
+            )?
+        } else {
+            prepare_multi_conf_merged_chain(reader, cid, entry, conf_count, confs, source, license)?
+        };
+        let pre_sifts_span = prepared.span;
+        let pre_sifts_sec = prepared.secondary_accession.clone();
+        let pre_sifts_desc = prepared.description.clone();
+        sink.sifts.enrich_prepared_chain(&mut prepared, None);
+        resolve_merged_chain_termini(
+            &mut prepared,
+            &PreMergeChainState {
+                orig_termini,
+                raw_source,
+                pre_sifts_span,
+                pre_sifts_sec: pre_sifts_sec.as_deref(),
+                pre_sifts_desc: &pre_sifts_desc,
+            },
+            ref_table.as_deref(),
+        );
+        *sink.total_residues += u64::from(prepared.span.len_u16());
+        *sink.num_conformations += prepared.num_conformations;
+        sink.writer.add_prepared_chain(prepared)?;
+    }
+    Ok(())
+}
+
+fn configure_merge_writer_fast_paths(
+    guards: &[ScopedP3dMergeSequentialGuard],
+    options: &P3dIngestOptions,
+    writer: &mut StructureVaultWriter,
+) -> bool {
+    let mut canonical_rans_tables = None;
+    let mut preserve_multi_conf_bytes = true;
+    for guard in guards {
+        let hdr = guard.reader().index_view().header();
+        let tables = hdr.global_rans_cdfs;
+        if hdr.num_conformations > hdr.num_chains {
+            if let Some(ref existing) = canonical_rans_tables {
+                if bytemuck::bytes_of(existing) != bytemuck::bytes_of(&tables) {
+                    preserve_multi_conf_bytes = false;
+                }
+            } else {
+                canonical_rans_tables = Some(tables);
+            }
+        }
+    }
+    if canonical_rans_tables.is_none()
+        && let Some(first) = guards.first()
+    {
+        canonical_rans_tables = Some(first.reader().index_view().header().global_rans_cdfs);
+    }
+    if preserve_multi_conf_bytes && let Some(tables) = canonical_rans_tables {
+        writer.set_preserved_rans_tables(tables);
+    }
+
+    if guards.len() == 1 && options.exclude_source.is_none() {
+        let reader = guards[0].reader();
+        let view = reader.index_view();
+        let conf_desc = view.header().descriptor(P3dSectionKind::ConformationArena);
+        if is_conformation_dir_strictly_monotonic(view.confs(), conf_desc.byte_len) {
+            writer.enable_direct_pack_splice(
+                reader.storage().pack_file_path(),
+                conf_desc.byte_len,
+                conf_desc.crc32c,
+            );
+        }
+    }
+    preserve_multi_conf_bytes
+}
+
+/// Zero-redecode merge of multiple existing `.p3d` Structural Vaults into a single unified `.p3d`
+/// container (`INV-MERGE-3D-ZERO-REDECODE`, `INV-P3D-SEQUENTIAL-PACK-IO`).
+///
+/// Copies pre-encoded `AnchoredTorsionFrame` (`State 0`) and compatible rANS `ConformationDelta`
+/// frames directly from each source `.p3d.pack` and 5-bit `packed_3di` slices from Section 3 without
+/// re-running `NeRF` coordinate reconstruction or `3Di` extraction.
+pub fn merge_p3d_vaults(
+    input_vaults: &[PathBuf],
+    output_path: &Path,
+    options: &P3dIngestOptions,
+) -> anyhow::Result<P3dIngestReport> {
+    if input_vaults.is_empty() {
+        anyhow::bail!("At least one --input .p3d vault is required for merge_p3d_vaults");
+    }
+    ensure_output_does_not_alias_inputs(input_vaults, output_path)?;
+
+    let t0 = Instant::now();
+    let sifts = SiftsCrossRefTable::load_from_options(options)?;
+    let spool_dir = output_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let mut writer = StructureVaultWriter::new()
+        .with_header_codec(options.header_codec)
+        .with_spool_dir(spool_dir);
+
+    let mut total_input_bytes = 0u64;
+    let mut total_residues = 0u64;
+    let mut num_conformations = 0u64;
+    let mut artifacts = Vec::with_capacity(input_vaults.len());
+    let mut first_vault_prov: Option<DatasetProvenance> = None;
+
+    let mut guards = Vec::with_capacity(input_vaults.len());
+    for vault_path in input_vaults {
+        for qpath in p3d_companion_quartet_paths(vault_path) {
+            total_input_bytes =
+                total_input_bytes.saturating_add(fs::metadata(&qpath).map_or(0, |m| m.len()));
+        }
+        let reader = StructureVaultReader::open_path_for_merge(vault_path)?;
+        guards.push(ScopedP3dMergeSequentialGuard::new(reader));
+    }
+
+    let preserve_multi_conf_bytes =
+        configure_merge_writer_fast_paths(&guards, options, &mut writer);
+
+    for (vault_idx, (vault_path, guard)) in input_vaults.iter().zip(guards.iter()).enumerate() {
+        let reader = guard.reader();
+        let vault_prov = reader.provenance();
+        let preserve_single_topology = input_vaults.len() == 1 && vault_prov.topology.is_some();
+        if !preserve_single_topology {
+            artifacts.push(lookup_or_hash_input_artifact(vault_path));
+        }
+        if first_vault_prov.is_none() {
+            first_vault_prov = Some(vault_prov);
+        }
+        let mut vault_opts = options.clone();
+        if vault_idx > 0 && input_vaults.len() > 1 {
+            vault_opts.exclude_source = None;
+        }
+        let mut sink = MergeVaultChainSink {
+            writer: &mut writer,
+            sifts: &sifts,
+            total_residues: &mut total_residues,
+            num_conformations: &mut num_conformations,
+            preserve_multi_conf_bytes,
+        };
+        append_vault_chains_to_writer(
+            reader,
+            infer_source_from_path_hint(vault_path),
+            &vault_opts,
+            &mut sink,
+        )?;
+    }
+
+    if writer.num_chains() == 0 {
+        anyhow::bail!("No chains found in input .p3d vault(s)");
+    }
+
+    let first_lower = input_vaults[0]
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("structures")
+        .to_ascii_lowercase();
+    let mut effective_opts = options.clone();
+    if input_vaults.len() == 1 && effective_opts.provenance_override.is_none() {
+        effective_opts.provenance_override = first_vault_prov;
+    }
+    let prov = resolve_ingest_provenance(
+        &first_lower,
+        input_vaults.len() > 1,
+        &effective_opts,
+        &writer,
+        &artifacts,
+    );
+    writer.set_provenance(prov.clone());
+    writer.finish(output_path)?;
+    drop(guards);
+
+    let hot_p3d_bytes = fs::metadata(output_path).map_or(0, |m| m.len());
+    let pack_p3d_bytes = fs::metadata(p3d_pack_companion_path(output_path)).map_or(0, |m| m.len());
+    let output_p3d_bytes = hot_p3d_bytes + pack_p3d_bytes;
+
+    Ok(P3dIngestReport {
+        files_processed: input_vaults.len() as u64,
+        num_chains: writer.num_chains() as u64,
+        num_conformations,
+        total_residues,
+        skipped_entries: 0,
+        deduplicated_pdb_entries: 0,
+        input_bytes: total_input_bytes,
+        output_p3d_bytes,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+        sampled_rmsd_count: 0,
+        mean_backbone_rmsd_angstroms: 0.0,
+        max_backbone_rmsd_angstroms: 0.0,
+        provenance: prov,
+    })
+}
