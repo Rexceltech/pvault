@@ -2,8 +2,8 @@
 //! (`pvault_core::search::align_dp::pssm_dp`).
 
 use super::{
-    AlignerScratch, CentroidAlignment, GAP_EXTEND, NEG_INF, OverhangMode, ScoreOnlyRowState,
-    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
+    AlignerScratch, CentroidAlignment, NEG_INF, ScoreOnlyRowState, TRACE_EXTEND_F,
+    TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
     align_query_to_centroid_with_options, empty_centroid_alignment, init_score_only_first_row,
     init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_score_only_entropy,
     step_pass1_row_score_only_uniform, step_trace_row_entropy_weighted,
@@ -903,13 +903,12 @@ fn score_pass1_pssm_uniform_i16(
     scratch.f_row_i16.resize(padded_stride, NEG_INF_I16);
 
     let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
 
     if comp_bias.is_empty() {
         if pssm.simd_rows_unbiased().len() == query_len {
             let h_row = &mut scratch.h_row_i16[..padded_stride];
             let f_row = &mut scratch.f_row_i16[..padded_stride];
-            init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
+            init_score_only_first_row_i16(&mut h_row[..stride], centroid_len);
             return Some(score_uniform_i16_matrix_simd(
                 pssm.simd_rows_unbiased(),
                 centroid,
@@ -929,7 +928,7 @@ fn score_pass1_pssm_uniform_i16(
         if pssm.simd_rows_local_bias().len() == query_len {
             let h_row = &mut scratch.h_row_i16[..padded_stride];
             let f_row = &mut scratch.f_row_i16[..padded_stride];
-            init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
+            init_score_only_first_row_i16(&mut h_row[..stride], centroid_len);
             return Some(score_uniform_i16_matrix_simd(
                 pssm.simd_rows_local_bias(),
                 centroid,
@@ -959,7 +958,7 @@ fn score_pass1_pssm_uniform_i16(
     }
     let h_row = &mut scratch.h_row_i16[..padded_stride];
     let f_row = &mut scratch.f_row_i16[..padded_stride];
-    init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
+    init_score_only_first_row_i16(&mut h_row[..stride], centroid_len);
     Some(score_uniform_i16_matrix_simd(
         &scratch.simd_rows_i16[..query_len],
         centroid,
@@ -996,8 +995,7 @@ fn score_pass1_pssm_with_options(
     let h_row = &mut scratch.h_row[..stride];
     let f_row = &mut scratch.f_row[..stride];
     let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
-    init_score_only_first_row(h_row, centroid_len, overhang);
+    init_score_only_first_row(h_row, centroid_len);
 
     for q_idx in 0..query_len {
         let is_last_q = q_idx + 1 == query_len;
@@ -1006,11 +1004,7 @@ fn score_pass1_pssm_with_options(
         let col_gap = pssm.col_gap_penalty(q_idx);
         let prev_h_diag = h_row[0];
 
-        h_row[0] = if overhang.free_query_overhang() {
-            if is_last_q { NEG_INF } else { 0 }
-        } else {
-            i32::try_from(q_idx + 1).unwrap_or(i32::MAX) * GAP_EXTEND
-        };
+        h_row[0] = if is_last_q { NEG_INF } else { 0 };
         f_row[0] = NEG_INF;
 
         let row_q = TraceRowQuery {
@@ -1019,7 +1013,6 @@ fn score_pass1_pssm_with_options(
             q_gap_open: i32::from(col_gap.gap_open),
             q_gap_ext: i32::from(col_gap.gap_ext),
             is_last_q,
-            overhang,
         };
         let row_state = ScoreOnlyRowState {
             prev_h_diag,
@@ -1062,9 +1055,8 @@ fn align_pssm_with_trace_into_scratch_with_options(
     let h_row = &mut scratch.h_row[..stride];
     let f_row = &mut scratch.f_row[..stride];
     let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
 
-    init_trace_first_row(h_row, trace, centroid_len, overhang);
+    init_trace_first_row(h_row, trace, centroid_len);
 
     for q_idx in 1..=query_len {
         let is_last_q = q_idx == query_len;
@@ -1072,11 +1064,7 @@ fn align_pssm_with_trace_into_scratch_with_options(
         let scores_q = pssm.row(q_idx - 1);
         let col_gap = pssm.col_gap_penalty(q_idx - 1);
         let prev_h_diag = h_row[0];
-        h_row[0] = if overhang.free_query_overhang() {
-            if is_last_q { NEG_INF } else { 0 }
-        } else {
-            i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
-        };
+        h_row[0] = if is_last_q { NEG_INF } else { 0 };
         f_row[0] = NEG_INF;
         let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
         row_trace[0] = if q_idx > 1 {
@@ -1091,7 +1079,6 @@ fn align_pssm_with_trace_into_scratch_with_options(
             q_gap_open: i32::from(col_gap.gap_open),
             q_gap_ext: i32::from(col_gap.gap_ext),
             is_last_q,
-            overhang,
         };
         let row_state = TraceRowState {
             prev_h_diag,

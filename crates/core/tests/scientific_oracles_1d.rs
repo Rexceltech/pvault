@@ -8,14 +8,15 @@ use pvault_core::biophysics::{
     evaluate_isoelectric_buffer_audit, instability_index_residues, longest_idr_seg20,
     longest_idr_seg20_packed_with_termini,
 };
-use pvault_core::blosum::BLOSUM62_SCORES;
+use pvault_core::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
 use pvault_core::packed::pack_residues_5bit;
 use pvault_core::prosite::PrositePattern;
 use pvault_core::search::{
-    AlignerScratch, CompositionBiasMode, QueryPssmProfile, ScoringMode, SeqAlignmentOptions,
-    align_query_to_centroid_with_seq_options, compute_karlin_altschul_stats,
-    compute_karlin_altschul_stats_with_num_seqs, compute_local_composition_bias,
-    rescale_score_to_blosum62_half_bits,
+    AlignerScratch, CompositionBiasMode, JointDpScore, QueryPssmProfile, ScoringMode,
+    SeqAlignmentOptions, align_joint_1d_3di_into_scratch, align_query_to_centroid_with_seq_options,
+    compute_karlin_altschul_stats, compute_karlin_altschul_stats_with_num_seqs,
+    compute_local_composition_bias, rescale_score_to_blosum62_half_bits,
+    score_joint_1d_3di_into_scratch,
 };
 use pvault_core::types::{EntropyBin, PolypeptideSlice, Residue, SequenceTermini, State3Di};
 
@@ -590,6 +591,260 @@ fn differential_gotoh_dp_property_tests() {
         assert_eq!(
             aln.score, expected,
             "SIMD Gotoh DP diverged from reference oracle on random pair #{pair_idx} (L_Q={q_len}, L_T={t_len})"
+        );
+    }
+}
+
+/// Independent textbook 2D-matrix Gotoh DP reference oracle for joint 1D+3Di alignment with
+/// four-terminus free overhangs and corner anti-bypass guards (`H[0, L_t] = H[L_q, 0] = NEG_INF`).
+#[must_use]
+fn reference_joint_1d_3di_free_overhang_dp_score(
+    query_aa: &[Residue],
+    query_3di: &[State3Di],
+    target_aa: &[Residue],
+    target_3di: &[State3Di],
+    w_1d: i32,
+    w_3di: i32,
+) -> i32 {
+    const NEG_INF: i32 = -1_000_000_000;
+
+    let q_len = query_3di.len();
+    let t_len = target_3di.len();
+    if q_len == 0 || t_len == 0 {
+        return 0;
+    }
+    let use_1d = w_1d != 0 && query_aa.len() >= q_len && target_aa.len() >= t_len;
+    let weight_sum = w_1d.saturating_add(w_3di).max(1);
+    let gap_open = -11 * weight_sum;
+    let gap_ext = -weight_sum;
+
+    let mut h = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+    let mut e = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+    let mut f = vec![vec![NEG_INF; t_len + 1]; q_len + 1];
+
+    for slot in h[0].iter_mut().take(t_len) {
+        *slot = 0;
+    }
+    for row in h.iter_mut().take(q_len).skip(1) {
+        row[0] = 0;
+    }
+
+    for i in 1..=q_len {
+        let is_last_q = i == q_len;
+        let (e_open, e_ext) = if is_last_q {
+            (0, 0)
+        } else {
+            (gap_open, gap_ext)
+        };
+        let q_s = query_3di[i - 1].as_usize();
+        let q_a = if use_1d {
+            Some(query_aa[i - 1].as_usize())
+        } else {
+            None
+        };
+        for j in 1..=t_len {
+            let is_last_t = j == t_len;
+            let (f_open, f_ext) = if is_last_t {
+                (0, 0)
+            } else {
+                (gap_open, gap_ext)
+            };
+            let t_s = target_3di[j - 1].as_usize();
+            let mut sub_score = i32::from(FOLDSEEK_3DI_SCORES[q_s][t_s]) * w_3di;
+            if let Some(qa) = q_a {
+                sub_score += i32::from(BLOSUM62_SCORES[qa][target_aa[j - 1].as_usize()]) * w_1d;
+            }
+
+            let diag = h[i - 1][j - 1] + sub_score;
+            f[i][j] = (f[i - 1][j] + f_ext).max(h[i - 1][j] + f_open);
+            e[i][j] = (e[i][j - 1] + e_ext).max(h[i][j - 1] + e_open);
+            h[i][j] = diag.max(f[i][j]).max(e[i][j]);
+        }
+    }
+
+    h[q_len][t_len]
+}
+
+struct JointDpOracleInput<'a> {
+    q_aa: &'a [Residue],
+    q_3di: &'a [State3Di],
+    t_aa: &'a [Residue],
+    t_3di: &'a [State3Di],
+    w_1d: i32,
+    w_3di: i32,
+}
+
+fn assert_joint_dp_matches_oracle(
+    label: &str,
+    input: &JointDpOracleInput<'_>,
+    scratch: &mut AlignerScratch,
+) {
+    let expected = reference_joint_1d_3di_free_overhang_dp_score(
+        input.q_aa,
+        input.q_3di,
+        input.t_aa,
+        input.t_3di,
+        input.w_1d,
+        input.w_3di,
+    );
+    let score_only = score_joint_1d_3di_into_scratch(
+        input.q_aa,
+        input.q_3di,
+        input.t_aa,
+        input.t_3di,
+        input.w_1d,
+        input.w_3di,
+        scratch,
+    );
+    let full = align_joint_1d_3di_into_scratch(
+        input.q_aa,
+        input.q_3di,
+        input.t_aa,
+        input.t_3di,
+        input.w_1d,
+        input.w_3di,
+        scratch,
+    );
+    assert_eq!(
+        score_only,
+        Some(JointDpScore(expected)),
+        "{label} score-only"
+    );
+    assert_eq!(full.score, expected, "{label} full traceback");
+}
+
+#[test]
+fn differential_joint_1d_3di_dp_edge_cases() {
+    struct EdgeCase<'a> {
+        q_aa: &'a [u8],
+        t_aa: &'a [u8],
+        q_3di: &'a [u8],
+        t_3di: &'a [u8],
+        w_1d: i32,
+        w_3di: i32,
+    }
+    impl<'a> EdgeCase<'a> {
+        const fn new(
+            q_aa: &'a [u8],
+            t_aa: &'a [u8],
+            q_3di: &'a [u8],
+            t_3di: &'a [u8],
+            w_1d: i32,
+            w_3di: i32,
+        ) -> Self {
+            Self {
+                q_aa,
+                t_aa,
+                q_3di,
+                t_3di,
+                w_1d,
+                w_3di,
+            }
+        }
+    }
+
+    let mut scratch = AlignerScratch::default();
+    // Explicit edge/corner cases: 1x1, 1xN, Nx1, and all-negative mismatches across weights.
+    let edge_cases = [
+        EdgeCase::new(b"W", b"A", &[20], &[20], 1, 2),
+        EdgeCase::new(b"W", b"W", &[0], &[0], 1, 2),
+        EdgeCase::new(b"W", b"ACDEF", &[20], &[20, 20, 20, 20, 20], 1, 2),
+        EdgeCase::new(b"ACDEF", b"W", &[20, 20, 20, 20, 20], &[20], 1, 2),
+        EdgeCase::new(b"WW", b"AA", &[20, 20], &[20, 20], 1, 0),
+        EdgeCase::new(b"WW", b"AA", &[0, 0], &[5, 5], 0, 2),
+        EdgeCase::new(
+            b"MKVL",
+            b"GGGGMKVLSSSS",
+            &[0, 1, 2, 3],
+            &[10, 10, 10, 10, 0, 1, 2, 3, 11, 11, 11, 11],
+            1,
+            2,
+        ),
+        EdgeCase::new(
+            b"GGGGMKVLSSSS",
+            b"MKVL",
+            &[10, 10, 10, 10, 0, 1, 2, 3, 11, 11, 11, 11],
+            &[0, 1, 2, 3],
+            1,
+            2,
+        ),
+    ];
+
+    for (idx, case) in edge_cases.iter().enumerate() {
+        let q_aa = parse_seq(case.q_aa);
+        let t_aa = parse_seq(case.t_aa);
+        let q_3di: Vec<State3Di> = case
+            .q_3di
+            .iter()
+            .map(|&s| State3Di::from_u8(s).unwrap())
+            .collect();
+        let t_3di: Vec<State3Di> = case
+            .t_3di
+            .iter()
+            .map(|&s| State3Di::from_u8(s).unwrap())
+            .collect();
+        assert_joint_dp_matches_oracle(
+            &format!("edge case #{idx}"),
+            &JointDpOracleInput {
+                q_aa: &q_aa,
+                q_3di: &q_3di,
+                t_aa: &t_aa,
+                t_3di: &t_3di,
+                w_1d: case.w_1d,
+                w_3di: case.w_3di,
+            },
+            &mut scratch,
+        );
+    }
+}
+
+#[test]
+fn differential_joint_1d_3di_dp_property_tests() {
+    let mut scratch = AlignerScratch::default();
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut rng_state = 0xD1B5_4A32_D192_ED03_u64;
+    let mut next_u64 = || {
+        rng_state = rng_state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        rng_state
+    };
+
+    for pair_idx in 0..100 {
+        let q_len = 1 + usize::try_from(next_u64() % 48).unwrap();
+        let t_len = 1 + usize::try_from(next_u64() % 48).unwrap();
+        let q_aa: Vec<Residue> = (0..q_len)
+            .map(|_| {
+                Residue::from_ascii(alphabet[usize::try_from(next_u64() % 20).unwrap()]).unwrap()
+            })
+            .collect();
+        let t_aa: Vec<Residue> = (0..t_len)
+            .map(|_| {
+                Residue::from_ascii(alphabet[usize::try_from(next_u64() % 20).unwrap()]).unwrap()
+            })
+            .collect();
+        let q_3di: Vec<State3Di> = (0..q_len)
+            .map(|_| State3Di::from_u8(u8::try_from(next_u64() % 21).unwrap()).unwrap())
+            .collect();
+        let t_3di: Vec<State3Di> = (0..t_len)
+            .map(|_| State3Di::from_u8(u8::try_from(next_u64() % 21).unwrap()).unwrap())
+            .collect();
+        let (w_1d, w_3di) = match pair_idx % 3 {
+            0 => (1, 2),
+            1 => (1, 0),
+            _ => (0, 2),
+        };
+        assert_joint_dp_matches_oracle(
+            &format!("random pair #{pair_idx} (L_Q={q_len}, L_T={t_len}, w=({w_1d},{w_3di}))"),
+            &JointDpOracleInput {
+                q_aa: &q_aa,
+                q_3di: &q_3di,
+                t_aa: &t_aa,
+                t_3di: &t_3di,
+                w_1d,
+                w_3di,
+            },
+            &mut scratch,
         );
     }
 }

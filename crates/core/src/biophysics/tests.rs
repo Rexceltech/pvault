@@ -1801,3 +1801,39 @@ fn test_pvsoa21_bitplanes_padding_rejection_and_termini_zones() {
     let bad_bytes = &bytemuck::cast_slice(&bad_aligned)[..total_len];
     assert!(SoaBiophysView::from_bytes(bad_bytes, num_seqs, num_clusters).is_none());
 }
+
+#[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Bjellqvist Henderson-Hasselbalch partial charges lie in [-1.0, 1.0] and round to exact f32 constants"
+)]
+fn test_q74_constants_match_bjellqvist_f64_precision() {
+    let checks: [(&str, f32, f64, f64); 9] = [
+        ("Q74_N_TERM", Q74_N_TERM, 1.0, 7.50),
+        ("Q74_C_TERM", Q74_C_TERM, -1.0, 3.55),
+        ("Q74_LYS", Q74_LYS, 1.0, 10.00),
+        ("Q74_ARG", Q74_ARG, 1.0, 12.00),
+        ("Q74_HIS", Q74_HIS, 1.0, 5.98),
+        ("Q74_ASP", Q74_ASP, -1.0, 4.05),
+        ("Q74_GLU", Q74_GLU, -1.0, 4.45),
+        ("Q74_CYS", Q74_CYS, -1.0, 9.00),
+        ("Q74_TYR", Q74_TYR, -1.0, 10.00),
+    ];
+    for (name, actual, sign, pka) in checks {
+        let exact_f64 = sign / (1.0 + 10.0_f64.powf(sign * (7.4 - pka)));
+        let expected_f32 = exact_f64 as f32;
+        assert_eq!(
+            actual.to_bits(),
+            expected_f32.to_bits(),
+            "{name} diverged from exact f64->f32 rounding: got {actual}, expected {expected_f32}"
+        );
+    }
+
+    let his_rich = AaComposition::from_residues(&parse_seq("HHHHHHHHHHACDEFGIKLMNPQRSTVWY"));
+    let z_fast = his_rich.net_charge_ph74();
+    let z_exact = his_rich.net_charge_at_ph_f64(7.4) as f32;
+    assert!(
+        (z_fast - z_exact).abs() <= 1e-5,
+        "net_charge_ph74()={z_fast} vs net_charge_at_ph_f64(7.4)={z_exact}"
+    );
+}

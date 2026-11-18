@@ -2,14 +2,13 @@
 
 use super::{
     AlignerScratch, CentroidAlignment, DpPathStats, GAP_EXTEND, GAP_EXTEND_I16, GAP_OPEN,
-    GAP_OPEN_I16, NEG_INF, NEG_INF_PACKED, OverhangMode, Pass1RowQuery, Pass1RowState,
-    ScoreOnlyRowState, TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
+    GAP_OPEN_I16, NEG_INF, NEG_INF_PACKED, Pass1RowQuery, Pass1RowState, ScoreOnlyRowState,
+    TRACE_EXTEND_F, TRACE_PRED_DELETE_FROM_QUERY, TraceRowQuery, TraceRowState,
     empty_centroid_alignment, init_pass1_first_row, init_score_only_first_row,
-    init_score_only_first_row_i16, init_trace_first_row, pack_dp_score_only,
-    step_pass1_row_entropy_weighted, step_pass1_row_score_only_entropy,
-    step_pass1_row_score_only_uniform, step_pass1_row_uniform_gaps,
-    step_trace_row_entropy_weighted, step_trace_row_uniform_gaps, traceback_affine_dp,
-    unpack_dp_stats, with_tls_aligner_scratch,
+    init_score_only_first_row_i16, init_trace_first_row, step_pass1_row_entropy_weighted,
+    step_pass1_row_score_only_entropy, step_pass1_row_score_only_uniform,
+    step_pass1_row_uniform_gaps, step_trace_row_entropy_weighted, step_trace_row_uniform_gaps,
+    traceback_affine_dp, unpack_dp_stats, with_tls_aligner_scratch,
 };
 use crate::blosum::BLOSUM62_SCORES;
 use crate::delta::{compute_alignment_stats, extract_delta};
@@ -218,8 +217,7 @@ fn score_pass1_seq_uniform_i16(
 
     let h_row = &mut scratch.h_row_i16[..padded_stride];
     let f_row = &mut scratch.f_row_i16[..padded_stride];
-    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
-    init_score_only_first_row_i16(&mut h_row[..stride], centroid_len, overhang);
+    init_score_only_first_row_i16(&mut h_row[..stride], centroid_len);
 
     Some(score_uniform_i16_matrix_simd(
         &scratch.simd_rows_i16[..query_len],
@@ -256,8 +254,7 @@ fn score_pass1_seq_with_options(
     let h_row = &mut scratch.h_row[..stride];
     let f_row = &mut scratch.f_row[..stride];
     let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
-    init_score_only_first_row(h_row, centroid_len, overhang);
+    init_score_only_first_row(h_row, centroid_len);
 
     for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
         let is_last_q = q_idx + 1 == query_len;
@@ -265,11 +262,7 @@ fn score_pass1_seq_with_options(
         let scores_q = &BLOSUM62_SCORES[q_res.as_usize()];
         let prev_h_diag = h_row[0];
 
-        h_row[0] = if overhang.free_query_overhang() {
-            if is_last_q { NEG_INF } else { 0 }
-        } else {
-            i32::try_from(q_idx + 1).unwrap_or(i32::MAX) * GAP_EXTEND
-        };
+        h_row[0] = if is_last_q { NEG_INF } else { 0 };
         f_row[0] = NEG_INF;
 
         let row_q = TraceRowQuery {
@@ -278,7 +271,6 @@ fn score_pass1_seq_with_options(
             q_gap_open: GAP_OPEN,
             q_gap_ext: GAP_EXTEND,
             is_last_q,
-            overhang,
         };
         let row_state = ScoreOnlyRowState {
             prev_h_diag,
@@ -316,8 +308,7 @@ fn score_and_stats_pass1_with_options(
     let f_packed = &mut scratch.f_packed[..stride];
     let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
 
-    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
-    init_pass1_first_row(h_packed, centroid_len, overhang);
+    init_pass1_first_row(h_packed, centroid_len);
 
     for (q_idx, &q_res) in query.iter().take(query_len).enumerate() {
         let is_last_q = q_idx + 1 == query_len;
@@ -327,12 +318,7 @@ fn score_and_stats_pass1_with_options(
         let prev_h_diag = h_packed[0];
 
         // Advancing along column 0 is a pure Delete on Q (matches = 0, aligned_cols = 0)
-        if overhang.free_query_overhang() {
-            h_packed[0] = if is_last_q { NEG_INF_PACKED } else { 0 };
-        } else {
-            let q_row_i32 = i32::try_from(q_idx + 1).unwrap_or(i32::MAX);
-            h_packed[0] = pack_dp_score_only(q_row_i32 * GAP_EXTEND);
-        }
+        h_packed[0] = if is_last_q { NEG_INF_PACKED } else { 0 };
         f_packed[0] = NEG_INF_PACKED;
 
         let row_q = Pass1RowQuery {
@@ -340,7 +326,6 @@ fn score_and_stats_pass1_with_options(
             q_aa,
             q_bias,
             is_last_q,
-            overhang,
         };
         let row_state = Pass1RowState {
             prev_h_diag,
@@ -382,20 +367,15 @@ fn align_with_trace_into_scratch_with_options(
     let h_row = &mut scratch.h_row[..stride];
     let f_row = &mut scratch.f_row[..stride];
     let comp_bias: &[i8] = precomputed_comp_bias.unwrap_or(&scratch.comp_bias);
-    let overhang = OverhangMode::for_lengths(query_len, centroid_len);
 
-    init_trace_first_row(h_row, trace, centroid_len, overhang);
+    init_trace_first_row(h_row, trace, centroid_len);
 
     for q_idx in 1..=query_len {
         let is_last_q = q_idx == query_len;
         let q_bias = comp_bias.get(q_idx - 1).copied().unwrap_or(0);
         let scores_q = &BLOSUM62_SCORES[query[q_idx - 1].as_usize()];
         let prev_h_diag = h_row[0];
-        h_row[0] = if overhang.free_query_overhang() {
-            if is_last_q { NEG_INF } else { 0 }
-        } else {
-            i32::try_from(q_idx).unwrap_or(i32::MAX) * GAP_EXTEND
-        };
+        h_row[0] = if is_last_q { NEG_INF } else { 0 };
         f_row[0] = NEG_INF;
         let row_trace = &mut trace[q_idx * stride..(q_idx + 1) * stride];
         row_trace[0] = if q_idx > 1 {
@@ -410,7 +390,6 @@ fn align_with_trace_into_scratch_with_options(
             q_gap_open: GAP_OPEN,
             q_gap_ext: GAP_EXTEND,
             is_last_q,
-            overhang,
         };
         let row_state = TraceRowState {
             prev_h_diag,

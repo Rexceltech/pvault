@@ -315,18 +315,18 @@ pub(super) const PKA_TYR: f32 = 10.00;
 pub(super) const PKA_LYS: f32 = 10.00;
 pub(super) const PKA_ARG: f32 = 12.00;
 
-// Precomputed Henderson-Hasselbalch partial charges at physiological pH 7.4:
+// Precomputed Henderson-Hasselbalch partial charges at physiological pH 7.4 (exact f64 -> f32):
 // Positive group: +1 / (1 + 10^(7.4 - pKa))
 // Negative group: -1 / (1 + 10^(pKa - 7.4))
-pub const Q74_N_TERM: f32 = 0.557_312; // 1 / (1 + 10^(7.4 - 7.50))
-pub const Q74_C_TERM: f32 = -0.999_858_86; // -1 / (1 + 10^(3.55 - 7.4))
-pub const Q74_LYS: f32 = 0.997_494_94; // 1 / (1 + 10^(7.4 - 10.00))
+pub const Q74_N_TERM: f32 = 0.557_311_65; // 1 / (1 + 10^(7.4 - 7.50))
+pub const Q74_C_TERM: f32 = -0.999_858_74; // -1 / (1 + 10^(3.55 - 7.4))
+pub const Q74_LYS: f32 = 0.997_494_4; // 1 / (1 + 10^(7.4 - 10.00))
 pub const Q74_ARG: f32 = 0.999_974_9; // 1 / (1 + 10^(7.4 - 12.00))
-pub const Q74_HIS: f32 = 0.036_652_04; // 1 / (1 + 10^(7.4 - 5.98))
-pub const Q74_ASP: f32 = -0.999_553_4; // -1 / (1 + 10^(4.05 - 7.4))
-pub const Q74_GLU: f32 = -0.998_879_4; // -1 / (1 + 10^(4.45 - 7.4))
-pub const Q74_CYS: f32 = -0.024_502_758; // -1 / (1 + 10^(9.00 - 7.4))
-pub const Q74_TYR: f32 = -0.002_505_048; // -1 / (1 + 10^(10.00 - 7.4))
+pub const Q74_HIS: f32 = 0.036_626_44; // 1 / (1 + 10^(7.4 - 5.98))
+pub const Q74_ASP: f32 = -0.999_553_5; // -1 / (1 + 10^(4.05 - 7.4))
+pub const Q74_GLU: f32 = -0.998_879_25; // -1 / (1 + 10^(4.45 - 7.4))
+pub const Q74_CYS: f32 = -0.024_503_367; // -1 / (1 + 10^(9.00 - 7.4))
+pub const Q74_TYR: f32 = -0.002_505_592_8; // -1 / (1 + 10^(10.00 - 7.4))
 
 /// 32-entry branchless side-chain partial charge lookup table at physiological $\text{pH } 7.4$
 /// indexed by `code & 0x1F` (`0..20` = canonical `A..=Y`, `20..32` = `0.0`).

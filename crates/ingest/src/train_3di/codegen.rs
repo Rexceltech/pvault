@@ -1,8 +1,10 @@
 //! Rust Source Code Generators for `state3di_weights.rs` and `blosum.rs`
 //! (`pvault_storage::p3d::train_3di::codegen`).
 
+use anyhow::Context as _;
 use pvault_3d::state3di_weights::VqVaeEncoderWeights;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 
 const STATE3DI_WEIGHTS_HEADER: &str = "\
@@ -133,11 +135,45 @@ pub fn format_foldseek_3di_scores_const(mat: &[[i8; 21]; 21]) -> String {
     out
 }
 
-/// Atomically writes `contents` to `target_path` via a sibling `.tmp` file + `rename`.
+/// Atomically writes `contents` to `target_path` via a crash-safe sibling temp file
+/// (`write_all` + `flush` + `sync_all`), `persist()` (`rename(2)`), and parent directory `sync_all()`.
 pub fn atomic_write_file(target_path: &Path, contents: &str) -> anyhow::Result<()> {
-    let tmp_path = target_path.with_extension("rs.tmp");
-    std::fs::write(&tmp_path, contents.as_bytes())?;
-    std::fs::rename(&tmp_path, target_path)?;
+    let parent_dir = match target_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("codegen.rs");
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".tmp_{file_name}."))
+        .tempfile_in(parent_dir)
+        .with_context(|| {
+            format!(
+                "Failed to create staging temp file in {}",
+                parent_dir.display()
+            )
+        })?;
+    tmp.as_file_mut().write_all(contents.as_bytes())?;
+    tmp.as_file_mut().flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target_path).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to atomically swap {} -> {}: {}",
+            e.file.path().display(),
+            target_path.display(),
+            e.error
+        )
+    })?;
+    std::fs::File::open(parent_dir)
+        .with_context(|| {
+            format!(
+                "Failed to open parent directory {} for sync_all",
+                parent_dir.display()
+            )
+        })?
+        .sync_all()?;
     Ok(())
 }
 
@@ -173,4 +209,40 @@ pub fn update_blosum_3di_scores_in_place(
         &existing[abs_end..]
     );
     atomic_write_file(blosum_rs_path, &updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_atomic_write_file_round_trip_and_no_leftover_tmp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("generated_weights.rs");
+
+        atomic_write_file(&target, "pub const VERSION: u32 = 1;\n").expect("initial atomic write");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read initial"),
+            "pub const VERSION: u32 = 1;\n"
+        );
+
+        atomic_write_file(&target, "pub const VERSION: u32 = 2;\n")
+            .expect("overwrite atomic write");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read overwritten"),
+            "pub const VERSION: u32 = 2;\n"
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, vec!["generated_weights.rs".to_owned()]);
+    }
 }

@@ -404,11 +404,6 @@ pub(super) const GAP_EXTEND_PACKED: i64 = (GAP_EXTEND as i64) << 32;
 pub(super) const NEG_INF_PACKED: i64 = (NEG_INF as i64) << 32;
 
 #[inline]
-pub(super) const fn pack_dp_score_only(score: i32) -> i64 {
-    (score as i64) << 32
-}
-
-#[inline]
 #[expect(
     clippy::cast_sign_loss,
     reason = "Lower 32 bits of packed DP word hold two unsigned 16-bit counters (matches in bits 16..32, aligned_cols in bits 0..16) masked by 0xFFFF"
@@ -450,52 +445,14 @@ pub(super) const fn pack_trace_byte(
     pred | ((ext_e as u8) << 2) | ((ext_f as u8) << 3)
 }
 
-/// Semi-global terminal overhang mode determined by the relative lengths of `query` and `centroid`
-/// (`INV-DP-SYMMETRIC-OVERHANG-1`).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum OverhangMode {
-    /// `query_len == centroid_len`: standard `GAP_EXTEND` terminal overhang on both axes.
-    EqualLength,
-    /// `query_len > centroid_len`: zero-cost N/C-terminal overhang along `query` (`col 0` and `col centroid_len`).
-    FreeQueryOverhang,
-    /// `centroid_len > query_len`: zero-cost N/C-terminal overhang along `centroid` (`row 0` and `row query_len`).
-    FreeTargetOverhang,
-}
-
-impl OverhangMode {
-    #[inline]
-    pub(super) const fn for_lengths(query_len: usize, centroid_len: usize) -> Self {
-        if query_len > centroid_len {
-            Self::FreeQueryOverhang
-        } else if centroid_len > query_len {
-            Self::FreeTargetOverhang
-        } else {
-            Self::EqualLength
-        }
-    }
-
-    #[inline]
-    pub(super) const fn free_query_overhang(self) -> bool {
-        let _ = self;
-        true
-    }
-
-    #[inline]
-    pub(super) const fn free_target_overhang(self) -> bool {
-        let _ = self;
-        true
-    }
-}
-
 /// Query row parameters for a Pass-1 packed `(score << 32) | (matches << 16) | aligned_cols`
-/// affine Gotoh DP sweep.
+/// affine Gotoh DP sweep under four-terminus free overhangs (`INV-DP-SYMMETRIC-OVERHANG-1`).
 #[derive(Copy, Clone)]
 pub(super) struct Pass1RowQuery<'a> {
     pub(super) scores_q: &'a [i8; Residue::COUNT],
     pub(super) q_aa: usize,
     pub(super) q_bias: i8,
     pub(super) is_last_q: bool,
-    pub(super) overhang: OverhangMode,
 }
 
 /// Mutable row scratch slices and initial upper-left diagonal value for a Pass-1 DP sweep.
@@ -505,7 +462,8 @@ pub(super) struct Pass1RowState<'a> {
     pub(super) f_packed: &'a mut [i64],
 }
 
-/// Query row parameters for a Pass-2 full-traceback or Pass-1 score-only affine Gotoh DP sweep.
+/// Query row parameters for a Pass-2 full-traceback or Pass-1 score-only affine Gotoh DP sweep
+/// under four-terminus free overhangs (`INV-DP-SYMMETRIC-OVERHANG-1`).
 #[derive(Copy, Clone)]
 pub(super) struct TraceRowQuery<'a> {
     pub(super) scores_q: &'a [i8; Residue::COUNT],
@@ -513,7 +471,6 @@ pub(super) struct TraceRowQuery<'a> {
     pub(super) q_gap_open: i32,
     pub(super) q_gap_ext: i32,
     pub(super) is_last_q: bool,
-    pub(super) overhang: OverhangMode,
 }
 
 /// Mutable row scratch slices and initial upper-left diagonal value for a Pass-2 DP sweep.
@@ -542,13 +499,7 @@ pub(super) fn step_pass1_row_score_only_uniform(
 ) {
     let centroid_len = centroid.len();
     let (e_open, e_ext) = if q.is_last_q {
-        if q.overhang.free_target_overhang() {
-            (0, 0)
-        } else if q.overhang.free_query_overhang() {
-            (q.q_gap_open, q.q_gap_ext)
-        } else {
-            (GAP_EXTEND, GAP_EXTEND)
-        }
+        (0, 0)
     } else {
         (q.q_gap_open, q.q_gap_ext)
     };
@@ -584,12 +535,7 @@ pub(super) fn step_pass1_row_score_only_uniform(
     let c_last_aa = centroid[col - 1].as_usize();
     let sub_score = i32::from(q.scores_q[c_last_aa]) + i32::from(q.q_bias);
     let h_up = simd_state.h_row[col];
-    let (f_open_last, f_ext_last) = if q.overhang.free_query_overhang() {
-        (0, 0)
-    } else {
-        (GAP_EXTEND, GAP_EXTEND)
-    };
-    let f_curr = select_max_i32(simd_state.f_row[col] + f_ext_last, h_up + f_open_last);
+    let f_curr = select_max_i32(simd_state.f_row[col], h_up);
     simd_state.f_row[col] = f_curr;
 
     let e_first = e_open + e_ext;
@@ -611,15 +557,7 @@ pub(super) fn step_pass1_row_score_only_entropy(
     let centroid_len = centroid.len();
     let inner_len = centroid_len.saturating_sub(1);
     let q_gap_delta = q.q_gap_open - GAP_OPEN;
-    let free_target_last = q.is_last_q && q.overhang.free_target_overhang();
-    let e_terminal_override = q.is_last_q && !q.overhang.free_query_overhang();
-    let e_ext = if free_target_last {
-        0
-    } else if e_terminal_override {
-        GAP_EXTEND
-    } else {
-        q.q_gap_ext
-    };
+    let e_ext = if q.is_last_q { 0 } else { q.q_gap_ext };
     let mut e_val = NEG_INF;
     let mut h_left = state.h_row[0];
 
@@ -634,13 +572,7 @@ pub(super) fn step_pass1_row_score_only_entropy(
         let (sub_score, base_col_gap_open) =
             entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
         let col_gap_open = base_col_gap_open + q_gap_delta + q.q_gap_ext;
-        let e_open = if free_target_last {
-            0
-        } else if e_terminal_override {
-            GAP_EXTEND
-        } else {
-            col_gap_open
-        };
+        let e_open = if q.is_last_q { 0 } else { col_gap_open };
 
         let h_up = *h_slot;
         let f_curr = select_max_i32(*f_slot + q.q_gap_ext, h_up + col_gap_open);
@@ -667,11 +599,10 @@ pub(super) fn step_pass1_row_score_only_entropy(
         bins.get(c_idx).copied(),
     );
     let col_gap_open = base_col_gap_open + q_gap_delta;
-    let ((f_open, f_ext), (e_open, e_ext_last)) =
-        terminal_overhang_gap_params(col_gap_open, q.q_gap_ext, q.is_last_q, true, q.overhang);
+    let (e_open, e_ext_last) = last_col_e_gap_params(col_gap_open, q.q_gap_ext, q.is_last_q);
 
     let h_up = state.h_row[col];
-    let f_curr = select_max_i32(state.f_row[col] + f_ext, h_up + f_open);
+    let f_curr = select_max_i32(state.f_row[col], h_up);
     state.f_row[col] = f_curr;
 
     let e_curr = select_max_i32(e_val + e_ext_last, h_left + e_open);
@@ -698,13 +629,7 @@ pub(super) fn step_pass1_row_uniform_gaps(
     }
     let gap_open_packed = i64::from(GAP_OPEN + GAP_EXTEND) << 32;
     let (e_open_packed, e_ext_packed) = if q.is_last_q {
-        if q.overhang.free_target_overhang() {
-            (0, 0)
-        } else if q.overhang.free_query_overhang() {
-            (gap_open_packed, GAP_EXTEND_PACKED)
-        } else {
-            (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
-        }
+        (0, 0)
     } else {
         (gap_open_packed, GAP_EXTEND_PACKED)
     };
@@ -741,14 +666,7 @@ pub(super) fn step_pass1_row_uniform_gaps(
     let c_aa = centroid[col - 1].as_usize();
     let diag = state.prev_h_diag + sub_lut[c_aa];
     let h_up = state.h_packed[col];
-    let (f_open_last, f_ext_last) = if q.overhang.free_query_overhang() {
-        (0, 0)
-    } else {
-        (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
-    };
-    let f_from_m = h_up + f_open_last;
-    let f_from_f = state.f_packed[col] + f_ext_last;
-    let f_curr = select_ge_packed(f_from_f, f_from_m);
+    let f_curr = select_ge_packed(state.f_packed[col], h_up);
     state.f_packed[col] = f_curr;
 
     let e_from_m = h_left + e_open_packed;
@@ -771,13 +689,7 @@ pub(super) fn step_pass1_row_entropy_weighted(
 ) {
     let centroid_len = centroid.len();
     let inner_len = centroid_len.saturating_sub(1);
-    let free_target_last = q.is_last_q && q.overhang.free_target_overhang();
-    let e_terminal_override = q.is_last_q && !q.overhang.free_query_overhang();
-    let e_ext_packed = if free_target_last {
-        0
-    } else {
-        GAP_EXTEND_PACKED
-    };
+    let e_ext_packed = if q.is_last_q { 0 } else { GAP_EXTEND_PACKED };
     let mut e_val = NEG_INF_PACKED;
     let mut h_left = state.h_packed[0];
 
@@ -792,13 +704,7 @@ pub(super) fn step_pass1_row_entropy_weighted(
         let (adj_sub, col_gap_open) =
             entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
         let col_gap_open_packed = i64::from(col_gap_open + GAP_EXTEND) << 32;
-        let e_open_packed = if free_target_last {
-            0
-        } else if e_terminal_override {
-            GAP_EXTEND_PACKED
-        } else {
-            col_gap_open_packed
-        };
+        let e_open_packed = if q.is_last_q { 0 } else { col_gap_open_packed };
         let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == c_aa) << 16) | 1;
         let diag = state.prev_h_diag + sub_and_stats;
 
@@ -830,25 +736,12 @@ pub(super) fn step_pass1_row_entropy_weighted(
         bins.get(c_idx).copied(),
     );
     let col_gap_open_packed = i64::from(col_gap_open + GAP_EXTEND) << 32;
-    let (f_open_last, f_ext_last) = if q.overhang.free_query_overhang() {
-        (0, 0)
-    } else {
-        (GAP_EXTEND_PACKED, GAP_EXTEND_PACKED)
-    };
-    let e_open_last = if free_target_last {
-        0
-    } else if e_terminal_override {
-        GAP_EXTEND_PACKED
-    } else {
-        col_gap_open_packed
-    };
+    let e_open_last = if q.is_last_q { 0 } else { col_gap_open_packed };
     let sub_and_stats = (i64::from(adj_sub) << 32) | (i64::from(q.q_aa == c_aa) << 16) | 1;
     let diag = state.prev_h_diag + sub_and_stats;
     let h_up = state.h_packed[col];
 
-    let f_from_m = h_up + f_open_last;
-    let f_from_f = state.f_packed[col] + f_ext_last;
-    let f_curr = select_ge_packed(f_from_f, f_from_m);
+    let f_curr = select_ge_packed(state.f_packed[col], h_up);
     state.f_packed[col] = f_curr;
 
     let e_from_m = h_left + e_open_last;
@@ -860,7 +753,7 @@ pub(super) fn step_pass1_row_entropy_weighted(
 }
 
 /// Evaluates a single Pass-2 row of Gotoh DP cells and direction trace bytes when `entropy_bins`
-/// is `None`, hoisting `sub_lut` and `terminal_overhang_gap_params` out of the `0..(centroid.len() - 1)` loop.
+/// is `None`, hoisting `sub_lut` and terminal overhang parameters out of the `0..(centroid.len() - 1)` loop.
 #[inline]
 pub(super) fn step_trace_row_uniform_gaps(
     centroid: &[Residue],
@@ -875,13 +768,7 @@ pub(super) fn step_trace_row_uniform_gaps(
     }
     let f_first = q.q_gap_open + q.q_gap_ext;
     let (e_open, e_ext) = if q.is_last_q {
-        if q.overhang.free_target_overhang() {
-            (0, 0)
-        } else if q.overhang.free_query_overhang() {
-            (f_first, q.q_gap_ext)
-        } else {
-            (GAP_EXTEND, GAP_EXTEND)
-        }
+        (0, 0)
     } else {
         (f_first, q.q_gap_ext)
     };
@@ -923,13 +810,8 @@ pub(super) fn step_trace_row_uniform_gaps(
     let col = centroid_len;
     let sub_score = sub_lut[centroid[col - 1].as_usize()];
     let h_up = state.h_row[col];
-    let (f_open_last, f_ext_last) = if q.overhang.free_query_overhang() {
-        (0, 0)
-    } else {
-        (GAP_EXTEND, GAP_EXTEND)
-    };
-    let f_from_m = h_up + f_open_last;
-    let f_from_f = state.f_row[col] + f_ext_last;
+    let f_from_m = h_up;
+    let f_from_f = state.f_row[col];
     let ext_f = f_from_f >= f_from_m;
     let f_curr = select_max_i32(f_from_f, f_from_m);
     state.f_row[col] = f_curr;
@@ -959,15 +841,7 @@ pub(super) fn step_trace_row_entropy_weighted(
     let centroid_len = centroid.len();
     let inner_len = centroid_len.saturating_sub(1);
     let q_gap_delta = q.q_gap_open - GAP_OPEN;
-    let free_target_last = q.is_last_q && q.overhang.free_target_overhang();
-    let e_terminal_override = q.is_last_q && !q.overhang.free_query_overhang();
-    let e_ext = if free_target_last {
-        0
-    } else if e_terminal_override {
-        GAP_EXTEND
-    } else {
-        q.q_gap_ext
-    };
+    let e_ext = if q.is_last_q { 0 } else { q.q_gap_ext };
     let mut e_val = NEG_INF;
     let mut h_left = state.h_row[0];
 
@@ -983,13 +857,7 @@ pub(super) fn step_trace_row_entropy_weighted(
         let (sub_score, base_col_gap_open) =
             entropy_adjusted_sub_and_gap(i32::from(q.scores_q[c_aa]), q.q_bias, c_bin);
         let col_gap_open = base_col_gap_open + q_gap_delta + q.q_gap_ext;
-        let e_open = if free_target_last {
-            0
-        } else if e_terminal_override {
-            GAP_EXTEND
-        } else {
-            col_gap_open
-        };
+        let e_open = if q.is_last_q { 0 } else { col_gap_open };
 
         let h_up = *h_slot;
         let f_from_m = h_up + col_gap_open;
@@ -1024,12 +892,11 @@ pub(super) fn step_trace_row_entropy_weighted(
         bins.get(c_idx).copied(),
     );
     let col_gap_open = base_col_gap_open + q_gap_delta;
-    let ((f_open, f_ext), (e_open, e_ext_last)) =
-        terminal_overhang_gap_params(col_gap_open, q.q_gap_ext, q.is_last_q, true, q.overhang);
+    let (e_open, e_ext_last) = last_col_e_gap_params(col_gap_open, q.q_gap_ext, q.is_last_q);
 
     let h_up = state.h_row[col];
-    let f_from_m = h_up + f_open;
-    let f_from_f = state.f_row[col] + f_ext;
+    let f_from_m = h_up;
+    let f_from_f = state.f_row[col];
     let ext_f = f_from_f >= f_from_m;
     let f_curr = select_max_i32(f_from_f, f_from_m);
     state.f_row[col] = f_curr;
@@ -1108,127 +975,46 @@ pub(super) enum DpTraceState {
 }
 
 #[inline]
-pub(super) fn terminal_overhang_gap_params(
+pub(super) const fn last_col_e_gap_params(
     col_gap_open: i32,
     col_gap_ext: i32,
     is_last_q: bool,
-    is_last_c: bool,
-    overhang: OverhangMode,
-) -> ((i32, i32), (i32, i32)) {
-    let first_open = col_gap_open + col_gap_ext;
-    let f_params = if is_last_c {
-        if overhang.free_query_overhang() {
-            (0, 0)
-        } else {
-            (GAP_EXTEND, GAP_EXTEND)
-        }
+) -> (i32, i32) {
+    if is_last_q {
+        (0, 0)
     } else {
-        (first_open, col_gap_ext)
-    };
-    let e_params = if is_last_q {
-        if overhang.free_target_overhang() {
-            (0, 0)
-        } else if overhang.free_query_overhang() {
-            (first_open, col_gap_ext)
-        } else {
-            (GAP_EXTEND, GAP_EXTEND)
-        }
-    } else {
-        (first_open, col_gap_ext)
-    };
-    (f_params, e_params)
-}
-
-#[inline]
-pub(super) fn init_score_only_first_row(
-    h_row: &mut [i32],
-    centroid_len: usize,
-    overhang: OverhangMode,
-) {
-    if overhang.free_target_overhang() {
-        h_row[..centroid_len].fill(0);
-        h_row[centroid_len] = NEG_INF;
-        return;
-    }
-    h_row[0] = 0;
-    for (c_idx, h_cell) in h_row[..=centroid_len].iter_mut().enumerate().skip(1) {
-        let c_i32 = i32::try_from(c_idx).unwrap_or(i32::MAX);
-        *h_cell = if overhang.free_query_overhang() {
-            GAP_OPEN + (c_i32 - 1) * GAP_EXTEND
-        } else {
-            c_i32 * GAP_EXTEND
-        };
+        (col_gap_open + col_gap_ext, col_gap_ext)
     }
 }
 
 #[inline]
-pub(super) fn init_score_only_first_row_i16(
-    h_row: &mut [i16],
-    centroid_len: usize,
-    overhang: OverhangMode,
-) {
-    if overhang.free_target_overhang() {
-        h_row[..centroid_len].fill(0);
-        h_row[centroid_len] = NEG_INF_I16;
-        return;
-    }
-    h_row[0] = 0;
-    for (c_idx, h_cell) in h_row[..=centroid_len].iter_mut().enumerate().skip(1) {
-        let c_i16 = i16::try_from(c_idx).unwrap_or(i16::MAX);
-        *h_cell = if overhang.free_query_overhang() {
-            GAP_OPEN_I16.saturating_add((c_i16 - 1).saturating_mul(GAP_EXTEND_I16))
-        } else {
-            c_i16.saturating_mul(GAP_EXTEND_I16)
-        };
-    }
+pub(super) fn init_score_only_first_row(h_row: &mut [i32], centroid_len: usize) {
+    h_row[..centroid_len].fill(0);
+    h_row[centroid_len] = NEG_INF;
 }
 
 #[inline]
-pub(super) fn init_pass1_first_row(
-    h_packed: &mut [i64],
-    centroid_len: usize,
-    overhang: OverhangMode,
-) {
-    if overhang.free_target_overhang() {
-        h_packed[..centroid_len].fill(0);
-        h_packed[centroid_len] = NEG_INF_PACKED;
-        return;
-    }
-    h_packed[0] = 0;
-    for (c_idx, h_cell) in h_packed[..=centroid_len].iter_mut().enumerate().skip(1) {
-        let c_i32 = i32::try_from(c_idx).unwrap_or(i32::MAX);
-        let row0_score = if overhang.free_query_overhang() {
-            GAP_OPEN + (c_i32 - 1) * GAP_EXTEND
-        } else {
-            c_i32 * GAP_EXTEND
-        };
-        *h_cell = pack_dp_score_only(row0_score);
-    }
+pub(super) fn init_score_only_first_row_i16(h_row: &mut [i16], centroid_len: usize) {
+    h_row[..centroid_len].fill(0);
+    h_row[centroid_len] = NEG_INF_I16;
 }
 
 #[inline]
-pub(super) fn init_trace_first_row(
-    h_row: &mut [i32],
-    trace: &mut [u8],
-    centroid_len: usize,
-    overhang: OverhangMode,
-) {
-    h_row[0] = 0;
+pub(super) fn init_pass1_first_row(h_packed: &mut [i64], centroid_len: usize) {
+    h_packed[..centroid_len].fill(0);
+    h_packed[centroid_len] = NEG_INF_PACKED;
+}
+
+#[inline]
+pub(super) fn init_trace_first_row(h_row: &mut [i32], trace: &mut [u8], centroid_len: usize) {
+    h_row[..centroid_len].fill(0);
+    h_row[centroid_len] = NEG_INF;
     trace[0] = 0;
-    for c_idx in 1..=centroid_len {
-        let c_i32 = i32::try_from(c_idx).unwrap_or(i32::MAX);
-        h_row[c_idx] = if overhang.free_target_overhang() {
-            if c_idx == centroid_len { NEG_INF } else { 0 }
-        } else if overhang.free_query_overhang() {
-            GAP_OPEN + (c_i32 - 1) * GAP_EXTEND
-        } else {
-            c_i32 * GAP_EXTEND
-        };
-        trace[c_idx] = if c_idx > 1 {
-            TRACE_PRED_INSERT_IN_CENTROID | TRACE_EXTEND_E
-        } else {
-            TRACE_PRED_INSERT_IN_CENTROID
-        };
+    if centroid_len >= 1 {
+        trace[1] = TRACE_PRED_INSERT_IN_CENTROID;
+        if centroid_len >= 2 {
+            trace[2..=centroid_len].fill(TRACE_PRED_INSERT_IN_CENTROID | TRACE_EXTEND_E);
+        }
     }
 }
 
