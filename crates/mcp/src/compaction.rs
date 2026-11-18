@@ -262,8 +262,11 @@ fn stamp_paging_continuation(
         return;
     };
     obj.insert("preview_truncated".to_owned(), Value::Bool(true));
-    if matches!(trimmed_key, "records" | "top_hits" | "matches" | "domains") {
+    if trimmed_key == "records" {
         insert_paging_window_fields(obj, remaining_len, base_offset);
+    } else if matches!(trimmed_key, "top_hits" | "matches" | "domains") {
+        obj.insert("returned_count".to_owned(), json!(remaining_len));
+        obj.insert("truncated".to_owned(), Value::Bool(true));
     }
 }
 
@@ -274,11 +277,17 @@ fn insert_paging_window_fields(
 ) {
     let remaining_u64 = u64::try_from(remaining_len).unwrap_or(0);
     obj.insert("returned_count".to_owned(), json!(remaining_len));
-    obj.insert("has_more".to_owned(), Value::Bool(true));
-    obj.insert(
-        "next_offset".to_owned(),
-        json!(base_offset.saturating_add(remaining_u64)),
-    );
+    if remaining_len > 0 {
+        obj.insert("has_more".to_owned(), Value::Bool(true));
+        obj.insert(
+            "next_offset".to_owned(),
+            json!(base_offset.saturating_add(remaining_u64)),
+        );
+    } else {
+        obj.insert("has_more".to_owned(), Value::Bool(false));
+        obj.insert("truncated".to_owned(), Value::Bool(true));
+        obj.remove("next_offset");
+    }
 }
 
 fn build_irreducible_truncated_response(
@@ -348,5 +357,60 @@ mod tests {
             .expect("retained gap runs array")
             .len();
         assert!(retained > 0 && retained < 520);
+    }
+
+    #[test]
+    fn stage_b2_zero_records_clears_next_offset_and_non_paged_arrays_omit_next_offset() {
+        // 1. Single oversized record trimmed down to 0 must NOT emit infinite-loop next_offset == base_offset
+        let huge_seq = "A".repeat(MAX_MCP_RESPONSE_BYTES + 256);
+        let records_payload = json!({
+            "handle_id": "h_0001",
+            "offset": 12,
+            "limit": 1,
+            "returned_count": 1,
+            "has_more": true,
+            "next_offset": 13,
+            "records": [{ "seq_id": 1, "sequence": huge_seq }],
+        });
+        let fitted_rec = fit_tool_call_response(json!(11), records_payload).expect("compacts");
+        assert!(fitted_rec.len() < MAX_MCP_RESPONSE_BYTES);
+        let outer_rec: Value = serde_json::from_str(&fitted_rec).expect("valid JSON-RPC");
+        let inner_rec: Value = serde_json::from_str(
+            outer_rec["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("inner JSON");
+        assert_eq!(inner_rec["returned_count"], json!(0));
+        assert_eq!(inner_rec["has_more"], json!(false));
+        assert_eq!(inner_rec["truncated"], json!(true));
+        assert_eq!(inner_rec["preview_truncated"], json!(true));
+        assert!(inner_rec.get("next_offset").is_none());
+
+        // 2. Trimming non-offset-paged `matches` sets truncated=true without fabricating has_more/next_offset
+        let matches: Vec<Value> = (0..12)
+            .map(|i| json!({ "seq_id": i + 1, "accession": format!("ACC_{i}"), "sequence": "M".repeat(2000) }))
+            .collect();
+        let lookup_payload = json!({
+            "handle_id": "h_0002",
+            "matched_count": 12,
+            "returned_count": 12,
+            "matches": matches,
+        });
+        let fitted_lk = fit_tool_call_response(json!(12), lookup_payload).expect("compacts");
+        assert!(fitted_lk.len() < MAX_MCP_RESPONSE_BYTES);
+        let outer_lk: Value = serde_json::from_str(&fitted_lk).expect("valid JSON-RPC");
+        let inner_lk: Value = serde_json::from_str(
+            outer_lk["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("inner JSON");
+        assert_eq!(inner_lk["preview_truncated"], json!(true));
+        assert_eq!(inner_lk["truncated"], json!(true));
+        let lk_ret = inner_lk["returned_count"].as_u64().expect("returned_count");
+        assert!(lk_ret > 0 && lk_ret < 12);
+        assert!(inner_lk.get("has_more").is_none());
+        assert!(inner_lk.get("next_offset").is_none());
     }
 }

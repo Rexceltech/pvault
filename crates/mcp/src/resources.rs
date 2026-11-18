@@ -288,7 +288,10 @@ fn read_presets_resource(selector: Option<&str>) -> Value {
         } else if let Ok(p) = resolve_query_preset(sel) {
             json!(p.to_dto())
         } else {
-            let items: Vec<Value> = search_query_presets(Some(sel), None)
+            let all_matches = search_query_presets(Some(sel), None);
+            let total_matches = all_matches.len();
+            let truncated = total_matches > 10;
+            let items: Vec<Value> = all_matches
                 .into_iter()
                 .take(10)
                 .map(|p| {
@@ -300,7 +303,16 @@ fn read_presets_resource(selector: Option<&str>) -> Value {
                     })
                 })
                 .collect();
-            json!({ "query": sel, "matches": items })
+            let mut out = json!({
+                "query": sel,
+                "total_matches": total_matches,
+                "returned_count": items.len(),
+                "matches": items,
+            });
+            if truncated {
+                out["truncated"] = json!(true);
+            }
+            out
         }
     } else {
         let mut by_cat = serde_json::Map::new();

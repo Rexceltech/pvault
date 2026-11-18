@@ -629,23 +629,17 @@ impl<S: VaultStorage> McpServer<S> {
             }));
         }
 
-        let fmt_opts = InlineLookupFormatOptions {
-            include_vault_key: true,
-            include_matched_motifs: records.len() == 1,
-        };
-        let previews: Vec<Value> = records
-            .into_iter()
-            .take(5)
-            .map(|rec| format_lookup_record_inline(rec, mask, fmt_opts))
-            .collect();
-
-        Ok(json!({
-            "handle_id": Value::Null,
-            "vault": target_label,
-            "matched_count": matched_count,
-            "returned_count": previews.len(),
-            "matches": previews,
-        }))
+        Ok(format_lookup_matches_payload(
+            LookupMatchesPayloadSpec {
+                handle_id: None,
+                vault_label: target_label,
+                requested_limit: params.limit,
+                capped_limit,
+                mask,
+                include_vault_key: true,
+            },
+            records,
+        ))
     }
 
     fn lookup_domain_architecture_single_vault(
@@ -763,22 +757,59 @@ impl<S: VaultStorage> McpServer<S> {
             }));
         }
 
-        let fmt_opts = InlineLookupFormatOptions {
-            include_vault_key: false,
-            include_matched_motifs: records.len() == 1,
-        };
-        let previews: Vec<Value> = records
-            .into_iter()
-            .take(5)
-            .map(|rec| format_lookup_record_inline(rec, mask, fmt_opts))
-            .collect();
-
-        Ok(json!({
-            "handle_id": handle.handle_id,
-            "vault": handle.vault_name,
-            "matched_count": matched_count,
-            "returned_count": previews.len(),
-            "matches": previews,
-        }))
+        Ok(format_lookup_matches_payload(
+            LookupMatchesPayloadSpec {
+                handle_id: Some(handle.handle_id),
+                vault_label: &handle.vault_name,
+                requested_limit: params.limit,
+                capped_limit,
+                mask,
+                include_vault_key: false,
+            },
+            records,
+        ))
     }
+}
+
+#[derive(Copy, Clone)]
+struct LookupMatchesPayloadSpec<'a> {
+    handle_id: Option<crate::handle_store::ResultSetHandleId>,
+    vault_label: &'a str,
+    requested_limit: NonZeroU32,
+    capped_limit: NonZeroU32,
+    mask: LookupProjectionMask,
+    include_vault_key: bool,
+}
+
+fn format_lookup_matches_payload(
+    spec: LookupMatchesPayloadSpec<'_>,
+    records: Vec<pvault_query::service::SequenceLookupRecordDto>,
+) -> Value {
+    let matched_count = records.len();
+    let max_inline = usize::try_from(spec.capped_limit.get()).unwrap_or(usize::MAX);
+    let fmt_opts = InlineLookupFormatOptions {
+        include_vault_key: spec.include_vault_key,
+        include_matched_motifs: matched_count == 1,
+    };
+    let previews: Vec<Value> = records
+        .into_iter()
+        .take(max_inline)
+        .map(|rec| format_lookup_record_inline(rec, spec.mask, fmt_opts))
+        .collect();
+    let returned_count = previews.len();
+    let limit_clamped =
+        spec.requested_limit.get() > spec.capped_limit.get() && matched_count >= max_inline;
+    let truncated = returned_count < matched_count || limit_clamped;
+
+    let mut out = json!({
+        "handle_id": spec.handle_id,
+        "vault": spec.vault_label,
+        "matched_count": matched_count,
+        "returned_count": returned_count,
+        "matches": previews,
+    });
+    if truncated {
+        out["truncated"] = json!(true);
+    }
+    out
 }
