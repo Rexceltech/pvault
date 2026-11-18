@@ -13,17 +13,18 @@ use super::{is_mask_set, saturating_1based_u16};
 use crate::nerf::{BackboneResidueAtoms, PEPTIDE_BREAK_C_N_DIST_SQ_MAX, cross, dist_sq, dot, sub};
 use crate::state3di::resolve_residue_cb;
 use pvault_core::types::{
-    PolymerGapRun, Residue, canonicalize_polymer_gap_runs, has_gap_run_at_slice, polymer_sep_slice,
+    ModelAtom, ModelAtomPos1, PolymerGapRun, Residue, canonicalize_polymer_gap_runs,
+    has_gap_run_at_slice, polymer_sep_slice,
 };
 
 pub(super) struct CysAuditOutcome {
     pub(super) per_residue_state: Vec<Option<CysRedoxState>>,
-    pub(super) disulfide_pairs: Vec<DisulfideCysPairDto>,
-    pub(super) exposed_free_cysteines: Vec<ExposedFreeCysDto>,
+    pub(super) disulfide_pairs: Vec<DisulfideCysPairDto<ModelAtom>>,
+    pub(super) exposed_free_cysteines: Vec<ExposedFreeCysDto<ModelAtom>>,
     pub(super) exposed_free_cysteines_total_count: u16,
     pub(super) buried_free_cysteines_count: u16,
     pub(super) metal_coordinated_cysteines_count: u16,
-    pub(super) metal_coordinated_residues: Vec<u16>,
+    pub(super) metal_coordinated_residues: Vec<ModelAtomPos1>,
 }
 
 impl CysAuditOutcome {
@@ -665,7 +666,7 @@ pub fn detect_3d_metal_and_disulfide_anchor_spans_with_gaps(
         super::dto::HseCoordinateMode::DenseModelAtom1Based,
     )
     .into_iter()
-    .map(|p| [p.res_i_1based, p.res_j_1based])
+    .map(|p| [p.res_i_1based.get(), p.res_j_1based.get()])
     .collect();
     (holo_metal_spans, disulfide_spans)
 }
@@ -737,7 +738,7 @@ fn pair_remaining_disulfide_cysteines(
     per_residue_state: &mut [Option<CysRedoxState>],
     max_reported: usize,
     coord_mode: super::dto::HseCoordinateMode,
-) -> Vec<DisulfideCysPairDto> {
+) -> Vec<DisulfideCysPairDto<ModelAtom>> {
     let mut candidates: Vec<(f32, f32, usize, usize)> = Vec::new();
     for (idx_a, &i) in cys_positions.iter().enumerate() {
         if per_residue_state[i].is_some() {
@@ -766,8 +767,8 @@ fn pair_remaining_disulfide_cysteines(
             per_residue_state[j] = Some(CysRedoxState::DisulfideBridged);
             if disulfide_pairs.len() < max_reported {
                 disulfide_pairs.push(DisulfideCysPairDto {
-                    res_i_1based: coord_mode.atom_to_pos_1based(gap_runs, i),
-                    res_j_1based: coord_mode.atom_to_pos_1based(gap_runs, j),
+                    res_i_1based: coord_mode.atom_to_pos1(gap_runs, i),
+                    res_j_1based: coord_mode.atom_to_pos1(gap_runs, j),
                     cb_distance_a: (cb_dist * 100.0).round() / 100.0,
                     ca_distance_a: (ca_dist * 100.0).round() / 100.0,
                 });
@@ -812,7 +813,7 @@ pub(super) fn audit_3d_cysteines(
     );
     let metal_coordinated_residues = metal_coordinated_atoms
         .into_iter()
-        .map(|idx| input.atom_pos_1based(idx))
+        .map(|idx| input.atom_pos1(idx))
         .collect();
     if cys_positions.is_empty() {
         return CysAuditOutcome {
@@ -843,7 +844,7 @@ pub(super) fn audit_3d_cysteines(
                 exposed_free_cysteines_total_count.saturating_add(1);
             if exposed_free_cysteines.len() < MAX_REPORTED_CYS_AUDIT_ENTRIES {
                 exposed_free_cysteines.push(ExposedFreeCysDto {
-                    residue_1based: input.atom_pos_1based(i),
+                    residue_1based: input.atom_pos1(i),
                     hse_up: up,
                     coord_8a: frames[i].c8,
                 });

@@ -10,7 +10,8 @@
 //! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `1`).
 
 use crate::types::{
-    CentroidCol, CentroidCol0, ClusterId, Construct, ConstructPos1, FrameProjection, Residue,
+    CentroidCol, CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
+    ConstructSpan1, FrameProjection, Residue,
 };
 use serde::{Deserialize, Serialize};
 
@@ -331,15 +332,54 @@ impl DmsCoordinateFrame {
     }
 }
 
+/// Requested coordinate frame and closed `1-based` target interval of a [`WindowedDmsReport`] (`INV-DMS-FRAME-PARITY-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "coordinate_frame", rename_all = "snake_case")]
+pub enum DmsWindowTarget {
+    /// Construct-native `1-based` coordinates (`1..=L_construct`, emitted when `base_residues` is supplied).
+    Construct { span: ConstructSpan1 },
+    /// Cluster centroid `1-based` match-column coordinates (`1..=M`, emitted when cluster-only).
+    Centroid { span: CentroidColSpan1 },
+}
+
+impl DmsWindowTarget {
+    #[inline]
+    #[must_use]
+    pub const fn coordinate_frame(self) -> DmsCoordinateFrame {
+        match self {
+            Self::Construct { .. } => DmsCoordinateFrame::Construct,
+            Self::Centroid { .. } => DmsCoordinateFrame::Centroid,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn start_1based(self) -> u16 {
+        match self {
+            Self::Construct { span } => span.start_1based(),
+            Self::Centroid { span } => span.start_1based(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn end_1based(self) -> u16 {
+        match self {
+            Self::Construct { span } => span.end_1based(),
+            Self::Centroid { span } => span.end_1based(),
+        }
+    }
+}
+
 /// Ranked single-point substitution entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DmsSingleMutantEntry {
     pub rank: u16,
     /// `1-based` cluster centroid column (`1..=M`).
-    pub centroid_col_1based: u16,
+    pub centroid_col: CentroidCol1,
     /// `1-based` construct residue position (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub construct_pos_1based: Option<u16>,
+    pub construct_pos: Option<ConstructPos1>,
     pub wt_aa: char,
     pub mut_aa: char,
     pub mutation_code: String,
@@ -354,17 +394,17 @@ pub struct DmsSingleMutantEntry {
 pub struct DmsDoubleMutantEntry {
     pub rank: u16,
     /// `1-based` cluster centroid column `i` (`1..=M`).
-    pub centroid_col_i_1based: u16,
+    pub centroid_col_i: CentroidCol1,
     /// `1-based` construct position `i` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub construct_pos_i_1based: Option<u16>,
+    pub construct_pos_i: Option<ConstructPos1>,
     pub wt_i: char,
     pub mut_i: char,
     /// `1-based` cluster centroid column `j` (`1..=M`).
-    pub centroid_col_j_1based: u16,
+    pub centroid_col_j: CentroidCol1,
     /// `1-based` construct position `j` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub construct_pos_j_1based: Option<u16>,
+    pub construct_pos_j: Option<ConstructPos1>,
     pub wt_j: char,
     pub mut_j: char,
     pub mutation_code: String,
@@ -377,15 +417,12 @@ pub struct DmsDoubleMutantEntry {
 /// Windowed in-silico saturation mutagenesis report (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowedDmsReport {
-    pub coordinate_frame: DmsCoordinateFrame,
-    /// Requested `1-based` inclusive start in `coordinate_frame` (`construct` or `centroid`).
-    pub span_start_1based: u16,
-    /// Requested `1-based` inclusive end in `coordinate_frame` (`construct` or `centroid`).
-    pub span_end_1based: u16,
-    /// Minimum aligned `1-based` centroid column evaluated (`0` when 100% of a construct window falls in an unaligned tag).
-    pub centroid_col_start_1based: u16,
-    /// Maximum aligned `1-based` centroid column evaluated (`0` when 100% of a construct window falls in an unaligned tag).
-    pub centroid_col_end_1based: u16,
+    #[serde(flatten)]
+    pub target: DmsWindowTarget,
+    /// Aligned `1-based` centroid column span `[min_col, max_col]` evaluated (`None` iff `window_cols == 0`,
+    /// e.g. when 100% of a construct window falls inside an unaligned terminal tag).
+    #[serde(default)]
+    pub centroid_span: Option<CentroidColSpan1>,
     /// Exact count of evaluated aligned columns (`<= 64`, `mutable_columns_count + locked_columns_count == window_cols`).
     pub window_cols: u16,
     pub evaluated_single_mutants: u32,
@@ -395,6 +432,14 @@ pub struct WindowedDmsReport {
     pub locked_columns_hex: String,
     pub top_single_mutants: Vec<DmsSingleMutantEntry>,
     pub top_double_mutants: Vec<DmsDoubleMutantEntry>,
+}
+
+impl WindowedDmsReport {
+    #[inline]
+    #[must_use]
+    pub const fn coordinate_frame(&self) -> DmsCoordinateFrame {
+        self.target.coordinate_frame()
+    }
 }
 
 /// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)` (`0-based` [`CentroidCol0`]).
@@ -441,7 +486,7 @@ pub struct HoistedConstructSuiteRequest<'a> {
     pub base_residues: Option<&'a [Residue]>,
     pub include_single_fitness: bool,
     pub batch_construct_seqs: Option<&'a [String]>,
-    pub dms_span_1idx: Option<[u16; 2]>,
+    pub dms_span: Option<crate::types::ConstructSpan1>,
     pub dms_top_k: usize,
 }
 
@@ -515,22 +560,19 @@ struct MutatedSitesScan {
 #[derive(Copy, Clone, Debug)]
 struct DmsWindowTargetSite {
     col_idx: usize,
-    col_1based: u16,
-    construct_pos_1based: Option<u16>,
+    col_1based: CentroidCol1,
+    construct_pos: Option<ConstructPos1>,
     ref_aa: Residue,
     bit_offset: u8,
 }
 
 #[derive(Clone, Debug)]
 struct PreparedDmsWindowContext {
-    coordinate_frame: DmsCoordinateFrame,
-    span_start_1based: u16,
-    span_end_1based: u16,
-    col_start: u16,
-    col_end: u16,
+    target: DmsWindowTarget,
+    centroid_span: Option<CentroidColSpan1>,
     targets: Vec<DmsWindowTargetSite>,
     base_at_col: Vec<Option<Residue>>,
-    col_to_construct_pos1: Vec<Option<u16>>,
+    col_to_construct_pos1: Vec<Option<ConstructPos1>>,
 }
 
 impl HoistedClusterEpistasisTable {
@@ -845,8 +887,8 @@ impl HoistedClusterEpistasisTable {
         single_mutants.sort_by(|a, b| {
             b.composite_score
                 .total_cmp(&a.composite_score)
-                .then_with(|| a.construct_pos_1based.cmp(&b.construct_pos_1based))
-                .then_with(|| a.centroid_col_1based.cmp(&b.centroid_col_1based))
+                .then_with(|| a.construct_pos.cmp(&b.construct_pos))
+                .then_with(|| a.centroid_col.cmp(&b.centroid_col))
                 .then_with(|| a.mut_aa.cmp(&b.mut_aa))
         });
         single_mutants.truncate(effective_k);
@@ -859,10 +901,10 @@ impl HoistedClusterEpistasisTable {
             b.composite_score
                 .total_cmp(&a.composite_score)
                 .then_with(|| b.epistatic_synergy.total_cmp(&a.epistatic_synergy))
-                .then_with(|| a.construct_pos_i_1based.cmp(&b.construct_pos_i_1based))
-                .then_with(|| a.construct_pos_j_1based.cmp(&b.construct_pos_j_1based))
-                .then_with(|| a.centroid_col_i_1based.cmp(&b.centroid_col_i_1based))
-                .then_with(|| a.centroid_col_j_1based.cmp(&b.centroid_col_j_1based))
+                .then_with(|| a.construct_pos_i.cmp(&b.construct_pos_i))
+                .then_with(|| a.construct_pos_j.cmp(&b.construct_pos_j))
+                .then_with(|| a.centroid_col_i.cmp(&b.centroid_col_i))
+                .then_with(|| a.centroid_col_j.cmp(&b.centroid_col_j))
                 .then_with(|| a.mut_i.cmp(&b.mut_i))
                 .then_with(|| a.mut_j.cmp(&b.mut_j))
         });
@@ -872,11 +914,8 @@ impl HoistedClusterEpistasisTable {
         }
 
         Ok(WindowedDmsReport {
-            coordinate_frame: ctx.coordinate_frame,
-            span_start_1based: ctx.span_start_1based,
-            span_end_1based: ctx.span_end_1based,
-            centroid_col_start_1based: ctx.col_start,
-            centroid_col_end_1based: ctx.col_end,
+            target: ctx.target,
+            centroid_span: ctx.centroid_span,
             window_cols,
             evaluated_single_mutants,
             evaluated_double_mutants,
@@ -906,11 +945,11 @@ impl HoistedClusterEpistasisTable {
             }
             _ => (None, None),
         };
-        let dms_window = match req.dms_span_1idx {
-            Some([col_start, col_end]) => Some(self.scan_windowed_dms(
+        let dms_window = match req.dms_span {
+            Some(span) => Some(self.scan_windowed_dms(
                 req.base_residues,
-                col_start,
-                col_end,
+                span.start_1based(),
+                span.end_1based(),
                 req.dms_top_k,
             )?),
             None => None,
@@ -1218,9 +1257,9 @@ impl HoistedClusterEpistasisTable {
             anyhow::bail!("Cluster centroid has zero length");
         }
         let non_empty_construct = base_residues.filter(|r| !r.is_empty());
-        let (coordinate_frame, frame_len, frame_label) = match non_empty_construct {
-            Some(res) => (DmsCoordinateFrame::Construct, res.len(), "construct"),
-            None => (DmsCoordinateFrame::Centroid, c_len, "centroid"),
+        let (frame_len, frame_label) = match non_empty_construct {
+            Some(res) => (res.len(), "construct"),
+            None => (c_len, "centroid"),
         };
         if span_start_1idx == 0
             || span_end_1idx < span_start_1idx
@@ -1238,31 +1277,11 @@ impl HoistedClusterEpistasisTable {
         }
 
         let Some(construct_residues) = non_empty_construct else {
-            let base_at_col = self.centroid_residues.iter().copied().map(Some).collect();
-            let col_to_construct_pos1 = vec![None; c_len];
-            let mut targets = Vec::with_capacity(usize::from(span_width));
-            for col_1 in span_start_1idx..=span_end_1idx {
-                let col_idx = usize::from(col_1 - 1);
-                targets.push(DmsWindowTargetSite {
-                    col_idx,
-                    col_1based: col_1,
-                    construct_pos_1based: None,
-                    ref_aa: self.centroid_residues[col_idx],
-                    bit_offset: (col_1 - span_start_1idx) as u8,
-                });
-            }
-            return Ok(PreparedDmsWindowContext {
-                coordinate_frame,
-                span_start_1based: span_start_1idx,
-                span_end_1based: span_end_1idx,
-                col_start: span_start_1idx,
-                col_end: span_end_1idx,
-                targets,
-                base_at_col,
-                col_to_construct_pos1,
-            });
+            return self.prepare_centroid_dms_window_context(span_start_1idx, span_end_1idx);
         };
 
+        let construct_span = ConstructSpan1::from_raw_1based(span_start_1idx, span_end_1idx)
+            .ok_or_else(|| anyhow::anyhow!("Invalid construct scan_mutagenesis_span"))?;
         let proj = FrameProjection::<Construct, CentroidCol>::build(
             construct_residues,
             &self.centroid_residues,
@@ -1274,7 +1293,7 @@ impl HoistedClusterEpistasisTable {
                 && let Some(&aa) = construct_residues.get(c_pos0.as_usize())
             {
                 base_at_col[c_idx] = Some(aa);
-                col_to_construct_pos1[c_idx] = Some(c_pos0.to_1based().get());
+                col_to_construct_pos1[c_idx] = Some(c_pos0.to_1based());
             }
         }
 
@@ -1289,28 +1308,67 @@ impl HoistedClusterEpistasisTable {
             {
                 targets.push(DmsWindowTargetSite {
                     col_idx: cent_col0.as_usize(),
-                    col_1based: cent_col0.to_1based().get(),
-                    construct_pos_1based: Some(pos1_raw),
+                    col_1based: cent_col0.to_1based(),
+                    construct_pos: Some(pos1),
                     ref_aa,
                     bit_offset: (pos1_raw - span_start_1idx) as u8,
                 });
             }
         }
 
-        let (col_start, col_end) = if targets.is_empty() {
-            (0, 0)
+        let centroid_span = if let (Some(min_c), Some(max_c)) = (
+            targets.iter().map(|t| t.col_1based).min(),
+            targets.iter().map(|t| t.col_1based).max(),
+        ) {
+            CentroidColSpan1::try_new(min_c, max_c)
         } else {
-            let min_c = targets.iter().map(|t| t.col_1based).min().unwrap_or(0);
-            let max_c = targets.iter().map(|t| t.col_1based).max().unwrap_or(0);
-            (min_c, max_c)
+            None
         };
 
         Ok(PreparedDmsWindowContext {
-            coordinate_frame,
-            span_start_1based: span_start_1idx,
-            span_end_1based: span_end_1idx,
-            col_start,
-            col_end,
+            target: DmsWindowTarget::Construct {
+                span: construct_span,
+            },
+            centroid_span,
+            targets,
+            base_at_col,
+            col_to_construct_pos1,
+        })
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "span_width <= MAX_DMS_WINDOW_COLS (64) fits in u8"
+    )]
+    fn prepare_centroid_dms_window_context(
+        &self,
+        span_start_1idx: u16,
+        span_end_1idx: u16,
+    ) -> anyhow::Result<PreparedDmsWindowContext> {
+        let c_len = self.centroid_residues.len();
+        let centroid_span = CentroidColSpan1::from_raw_1based(span_start_1idx, span_end_1idx)
+            .ok_or_else(|| anyhow::anyhow!("Invalid centroid scan_mutagenesis_span"))?;
+        let base_at_col = self.centroid_residues.iter().copied().map(Some).collect();
+        let col_to_construct_pos1 = vec![None; c_len];
+        let mut targets = Vec::with_capacity(centroid_span.len());
+        for col_1 in span_start_1idx..=span_end_1idx {
+            let Some(col_pos1) = CentroidCol1::new(col_1) else {
+                continue;
+            };
+            let col_idx = usize::from(col_1 - 1);
+            targets.push(DmsWindowTargetSite {
+                col_idx,
+                col_1based: col_pos1,
+                construct_pos: None,
+                ref_aa: self.centroid_residues[col_idx],
+                bit_offset: (col_1 - span_start_1idx) as u8,
+            });
+        }
+        Ok(PreparedDmsWindowContext {
+            target: DmsWindowTarget::Centroid {
+                span: centroid_span,
+            },
+            centroid_span: Some(centroid_span),
             targets,
             base_at_col,
             col_to_construct_pos1,
@@ -1376,7 +1434,9 @@ impl HoistedClusterEpistasisTable {
                 .copied()
                 .unwrap_or(false);
             let col_1idx = target.col_1based;
-            let display_pos = target.construct_pos_1based.unwrap_or(col_1idx);
+            let display_pos = target
+                .construct_pos
+                .map_or(col_1idx.get(), ConstructPos1::get);
             let ref_char = ref_aa.to_char();
 
             for &cand_aa in &Residue::ALL[..20] {
@@ -1402,8 +1462,8 @@ impl HoistedClusterEpistasisTable {
                 let mut_char = cand_aa.to_char();
                 singles.push(DmsSingleMutantEntry {
                     rank: 0,
-                    centroid_col_1based: col_1idx,
-                    construct_pos_1based: target.construct_pos_1based,
+                    centroid_col: col_1idx,
+                    construct_pos: target.construct_pos,
                     wt_aa: ref_char,
                     mut_aa: mut_char,
                     mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
@@ -1441,17 +1501,21 @@ impl HoistedClusterEpistasisTable {
             };
             let pos_a_construct = ctx.col_to_construct_pos1[col_a];
             let pos_b_construct = ctx.col_to_construct_pos1[col_b];
-            if ctx.coordinate_frame == DmsCoordinateFrame::Construct
+            if ctx.target.coordinate_frame() == DmsCoordinateFrame::Construct
                 && (pos_a_construct.is_none() || pos_b_construct.is_none())
             {
                 continue;
             }
             let base_delta_a = self.dms_delta_e[col_a][ref_a.as_usize().min(19)];
             let base_delta_b = self.dms_delta_e[col_b][ref_b.as_usize().min(19)];
-            let col_a_1idx = (col_a + 1) as u16;
-            let col_b_1idx = (col_b + 1) as u16;
-            let disp_a = pos_a_construct.unwrap_or(col_a_1idx);
-            let disp_b = pos_b_construct.unwrap_or(col_b_1idx);
+            let (Some(col_a_1idx), Some(col_b_1idx)) = (
+                CentroidCol1::new((col_a + 1) as u16),
+                CentroidCol1::new((col_b + 1) as u16),
+            ) else {
+                continue;
+            };
+            let disp_a = pos_a_construct.map_or(col_a_1idx.get(), ConstructPos1::get);
+            let disp_b = pos_b_construct.map_or(col_b_1idx.get(), ConstructPos1::get);
             let wt_char_a = ref_a.to_char();
             let wt_char_b = ref_b.to_char();
 
@@ -1496,12 +1560,12 @@ impl HoistedClusterEpistasisTable {
 
                     doubles.push(DmsDoubleMutantEntry {
                         rank: 0,
-                        centroid_col_i_1based: col_a_1idx,
-                        construct_pos_i_1based: pos_a_construct,
+                        centroid_col_i: col_a_1idx,
+                        construct_pos_i: pos_a_construct,
                         wt_i: wt_char_a,
                         mut_i: mut_char_a,
-                        centroid_col_j_1based: col_b_1idx,
-                        construct_pos_j_1based: pos_b_construct,
+                        centroid_col_j: col_b_1idx,
+                        construct_pos_j: pos_b_construct,
                         wt_j: wt_char_b,
                         mut_j: mut_char_b,
                         mutation_code: format!(
@@ -2174,7 +2238,7 @@ pub fn parse_batch_fasta_constructs(fasta_text: &str) -> anyhow::Result<Vec<Stri
 }
 
 /// Parses a `"START..END"` or `"START-END"` or `"START:END"` 1-indexed inclusive DMS column window specification.
-pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<[u16; 2]> {
+pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<crate::types::ConstructSpan1> {
     let trimmed = spec.trim();
     let parts = trimmed
         .split_once("..")
@@ -2197,12 +2261,17 @@ pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<[u16; 2]> {
         .unwrap_or(e_str.trim())
         .parse()
         .map_err(|_| anyhow::anyhow!("Invalid DMS window end column in '{trimmed}'"))?;
-    if start == 0 || end < start || (end - start + 1) > MAX_DMS_WINDOW_COLS {
+    let Some(span) = crate::types::ConstructSpan1::from_raw_1based(start, end) else {
+        anyhow::bail!(
+            "Invalid DMS window '{trimmed}': must satisfy 1 <= start <= end and width <= {MAX_DMS_WINDOW_COLS}"
+        );
+    };
+    if span.len_u16() > MAX_DMS_WINDOW_COLS {
         anyhow::bail!(
             "Invalid DMS window '{trimmed}': must satisfy 1 <= start <= end and width <= {MAX_DMS_WINDOW_COLS}"
         );
     }
-    Ok([start, end])
+    Ok(span)
 }
 
 fn format_top_defect(
@@ -2644,23 +2713,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_trace_a_equal_length_crop_plus_tag_and_construct_native_dms_edge_cases() {
+    fn build_trace_a_test_fixture() -> (HoistedClusterEpistasisTable, Vec<Residue>, Vec<Residue>) {
         let parse = |s: &str| -> Vec<Residue> {
             s.bytes()
                 .map(|b| Residue::from_ascii(b).expect("valid aa"))
                 .collect()
         };
         let cid = ClusterId::new(11).expect("nonzero");
-        let n_leader = parse("MKVLVAGFLIVSTALGQPNR"); // 20 aa
-        let motif = parse("ACDEFGHIKLMNPQRSTVWY"); // 20 aa
-        let mut core = Vec::with_capacity(60);
-        for _ in 0..3 {
-            core.extend_from_slice(&motif);
-        }
-        let mut centroid = Vec::with_capacity(80);
-        centroid.extend_from_slice(&n_leader);
-        centroid.extend_from_slice(&core); // 80 aa total
+        let n_leader = parse("MKVLVAGFLIVSTALGQPNR");
+        let motif = parse("ACDEFGHIKLMNPQRSTVWY");
+        let core: Vec<Residue> = motif.iter().copied().cycle().take(60).collect();
+        let mut centroid = n_leader;
+        centroid.extend_from_slice(&core);
 
         let mut masks = vec![[SampledRowBitmask::default(); 21]; centroid.len()];
         for r in 0..256 {
@@ -2669,10 +2733,9 @@ mod tests {
                 masks[c][NON_GAP_BITMASK_SLOT].set(r);
             }
         }
-        // Co-evolve centroid col 2 (in excised leader) and col 25 (in retained core) to C in 64 rows
+        masks[2][Residue::V.as_usize()] = SampledRowBitmask::default();
+        masks[25][Residue::G.as_usize()] = SampledRowBitmask::default();
         for r in 0..64 {
-            masks[2][Residue::V.as_usize()] = SampledRowBitmask::default();
-            masks[25][Residue::G.as_usize()] = SampledRowBitmask::default();
             masks[2][Residue::C.as_usize()].set(r);
             masks[25][Residue::C.as_usize()].set(r);
         }
@@ -2683,7 +2746,7 @@ mod tests {
 
         let dms = vec![[-0.4f32; 20]; centroid.len()];
         let mut uc = vec![false; centroid.len()];
-        uc[20] = true; // First residue of shared core (centroid col 21) is ultraconserved
+        uc[20] = true;
         let dom = centroid.clone();
         let report = ColumnEpistasisReport {
             cluster_id: cid,
@@ -2699,6 +2762,17 @@ mod tests {
         };
         let table =
             HoistedClusterEpistasisTable::new(centroid.clone(), 256, masks, dms, uc, dom, report);
+        (table, centroid, core)
+    }
+
+    #[test]
+    fn test_trace_a_equal_length_crop_plus_tag_and_construct_native_dms_edge_cases() {
+        let parse = |s: &str| -> Vec<Residue> {
+            s.bytes()
+                .map(|b| Residue::from_ascii(b).expect("valid aa"))
+                .collect()
+        };
+        let (table, centroid, core) = build_trace_a_test_fixture();
 
         // 1. Equal-length Trace A (20-aa N-crop + 60-aa identical core + 20-aa C-tag => 80 aa == centroid_len):
         // Must align core cleanly with 0 mutated positions instead of reporting ~76 fake mutations!
@@ -2718,31 +2792,48 @@ mod tests {
         let dms_beyond = table
             .scan_windowed_dms(Some(&n_tagged), 85, 108, 8)
             .expect("construct positions 85..=108 > centroid_len(80) valid in construct frame");
-        assert_eq!(dms_beyond.coordinate_frame, DmsCoordinateFrame::Construct);
-        assert_eq!(dms_beyond.span_start_1based, 85);
-        assert_eq!(dms_beyond.span_end_1based, 108);
-        assert_eq!(dms_beyond.centroid_col_start_1based, 57);
-        assert_eq!(dms_beyond.centroid_col_end_1based, 80);
-        assert_eq!(dms_beyond.window_cols, 24);
-        assert!(
-            dms_beyond
-                .top_single_mutants
-                .iter()
-                .all(|m| m.construct_pos_1based == Some(m.centroid_col_1based + 28))
+        assert_eq!(dms_beyond.coordinate_frame(), DmsCoordinateFrame::Construct);
+        assert_eq!(
+            dms_beyond.target,
+            DmsWindowTarget::Construct {
+                span: ConstructSpan1::from_raw_1based(85, 108).unwrap()
+            }
         );
+        assert_eq!(
+            dms_beyond.centroid_span,
+            CentroidColSpan1::from_raw_1based(57, 80)
+        );
+        assert_eq!(dms_beyond.window_cols, 24);
+        assert!(dms_beyond.top_single_mutants.iter().all(|m| {
+            m.construct_pos.map(ConstructPos1::get) == Some(m.centroid_col.get() + 28)
+        }));
 
-        // 3. 100% inside N-tag ([1, 20] inside 28-aa N-tag) -> valid empty report, centroid_col_start_1based == 0:
+        // 3. 100% inside N-tag ([1, 20] inside 28-aa N-tag) -> valid empty report, centroid_span == None:
         let dms_tag_only = table
             .scan_windowed_dms(Some(&n_tagged), 1, 20, 8)
             .expect("tag-only window succeeds with 0 aligned columns");
-        assert_eq!(dms_tag_only.coordinate_frame, DmsCoordinateFrame::Construct);
-        assert_eq!(dms_tag_only.span_start_1based, 1);
-        assert_eq!(dms_tag_only.span_end_1based, 20);
-        assert_eq!(dms_tag_only.centroid_col_start_1based, 0);
-        assert_eq!(dms_tag_only.centroid_col_end_1based, 0);
-        assert_eq!(dms_tag_only.window_cols, 0);
-        assert_eq!(dms_tag_only.evaluated_single_mutants, 0);
+        assert_eq!(
+            dms_tag_only.coordinate_frame(),
+            DmsCoordinateFrame::Construct
+        );
+        assert_eq!(dms_tag_only.centroid_span, None);
+        assert_eq!(
+            (
+                dms_tag_only.window_cols,
+                dms_tag_only.evaluated_single_mutants
+            ),
+            (0, 0)
+        );
         assert_eq!(dms_tag_only.locked_columns_hex, "0x0000000000000000");
+        let tag_json = serde_json::to_value(&dms_tag_only).expect("json");
+        assert_eq!(
+            (&tag_json["coordinate_frame"], &tag_json["span"]),
+            (
+                &serde_json::json!("construct"),
+                &serde_json::json!({"start": 1, "end": 20})
+            )
+        );
+        assert!(tag_json["centroid_span"].is_null());
     }
 
     #[test]
@@ -2810,24 +2901,38 @@ mod tests {
             dms_cropped
                 .top_double_mutants
                 .iter()
-                .all(|d| d.construct_pos_i_1based.is_some() && d.construct_pos_j_1based.is_some())
+                .all(|d| d.construct_pos_i.is_some() && d.construct_pos_j.is_some())
         );
         // Construct pos 1 maps to ultraconserved centroid col 21 -> bit 0 set in locked_columns_hex:
         assert_eq!(dms_cropped.locked_columns_count, 1);
         assert_eq!(dms_cropped.locked_columns_hex, "0x0000000000000001");
 
-        // 5. Cluster-only mode (`base_residues: None`) emits Centroid frame and construct_pos_1based: None:
+        // 5. Cluster-only mode (`base_residues: None`) emits Centroid frame and construct_pos: None:
         let dms_cluster = table
             .scan_windowed_dms(None, 21, 30, 8)
             .expect("cluster-only DMS");
-        assert_eq!(dms_cluster.coordinate_frame, DmsCoordinateFrame::Centroid);
-        assert_eq!(dms_cluster.centroid_col_start_1based, 21);
-        assert_eq!(dms_cluster.centroid_col_end_1based, 30);
+        assert_eq!(dms_cluster.coordinate_frame(), DmsCoordinateFrame::Centroid);
+        assert_eq!(
+            dms_cluster.target,
+            DmsWindowTarget::Centroid {
+                span: CentroidColSpan1::from_raw_1based(21, 30).unwrap()
+            }
+        );
+        assert_eq!(
+            dms_cluster.centroid_span,
+            CentroidColSpan1::from_raw_1based(21, 30)
+        );
         assert!(
             dms_cluster
                 .top_single_mutants
                 .iter()
-                .all(|m| m.construct_pos_1based.is_none())
+                .all(|m| m.construct_pos.is_none())
+        );
+        let cluster_json = serde_json::to_value(&dms_cluster).expect("json");
+        assert_eq!(cluster_json["coordinate_frame"], "centroid");
+        assert_eq!(
+            cluster_json["span"],
+            serde_json::json!({"start": 21, "end": 30})
         );
     }
 }

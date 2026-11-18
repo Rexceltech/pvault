@@ -19,8 +19,8 @@ pub use pvault_core::biophysics::{
     NDegronStabilityTier, TerminalBoundaryCapAuditDto, evaluate_n_degron_audit,
 };
 use pvault_core::types::{
-    AlignedCoreSpan, DatasetProvenance, LengthBucket, SeqId, StructureSourceSummaryDto,
-    VaultEntityKind,
+    CentroidCol, CentroidCol1, CentroidColSpan1, ConstructSpan1, DatasetProvenance, LengthBucket,
+    Member, MemberSpan1, SeqId, StructureSourceSummaryDto, VaultEntityKind,
 };
 pub use pvault_storage::p3d::{
     ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
@@ -28,23 +28,6 @@ pub use pvault_storage::p3d::{
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
-
-/// 1-based inclusive aligned residue coordinate span (`[start..=end]`) within a full-length sequence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AlignedSpanDto {
-    pub start: u16,
-    pub end: u16,
-}
-
-impl From<AlignedCoreSpan> for AlignedSpanDto {
-    #[inline]
-    fn from(span: AlignedCoreSpan) -> Self {
-        Self {
-            start: span.start_1based,
-            end: span.end_1based,
-        }
-    }
-}
 
 /// Hard upper bound on residue contact pairs evaluated per `measure_3d_geometry` call.
 pub const MAX_CONTACT_PAIRS: usize = 64;
@@ -309,11 +292,11 @@ pub struct ClusterInspectionDto {
     pub top_tax_ids: Vec<TaxonCountDto>,
     pub consensus_preview: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spatial_conservation: Option<SpatialConservationSummaryDto>,
+    pub spatial_conservation: Option<SpatialConservationSummaryDto<CentroidCol>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_cofactors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cofactor_contact_positions: Vec<u16>,
+    pub cofactor_contact_positions: Vec<CentroidCol1>,
 }
 
 /// Pairs a serializable search response DTO with its underlying `RoaringBitmap` for stateful handle registration.
@@ -428,8 +411,8 @@ pub struct SequenceLookupRecordDto {
     pub seq_len: u16,
     #[serde(default, flatten)]
     pub termini: TerminiFlagsDto,
-    #[serde(default)]
-    pub aligned_span: Option<AlignedSpanDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aligned_span: Option<MemberSpan1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_span: Option<pvault_core::types::CanonicalSpan1>,
     pub conf_count: u16,
@@ -439,7 +422,7 @@ pub struct SequenceLookupRecordDto {
     #[serde(default)]
     pub biophysics: BiophysicsSummaryDto,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matched_motifs: Vec<crate::prosite::MatchedCatalogMotifDto>,
+    pub matched_motifs: Vec<crate::prosite::MatchedCatalogMotifDto<Member>>,
 }
 
 impl SequenceLookupRecordDto {
@@ -456,8 +439,6 @@ impl SequenceLookupRecordDto {
     }
 }
 
-pub use pvault_core::prosite::MotifSpanDto;
-
 /// Sample hit summary inside a PROSITE motif search response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrositeSampleHitDto {
@@ -471,7 +452,7 @@ pub struct PrositeSampleHitDto {
     pub taxon_label: Option<String>,
     pub seq_len: u16,
     #[serde(default)]
-    pub motif_spans: Vec<MotifSpanDto>,
+    pub motif_spans: Vec<MemberSpan1>,
     #[serde(default)]
     pub verified_member_hit: bool,
 }
@@ -509,10 +490,8 @@ pub struct HomologClusterHitDto {
     pub cov_query: u8,
     #[serde(default)]
     pub cov_target: u8,
-    pub query_start: u16,
-    pub query_end: u16,
-    pub centroid_start: u16,
-    pub centroid_end: u16,
+    pub query_span: ConstructSpan1,
+    pub centroid_span: CentroidColSpan1,
     pub centroid_len: u16,
     #[serde(skip)]
     pub aln_len: u32,

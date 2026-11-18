@@ -22,7 +22,7 @@ use super::surface_and_rescue::{
 };
 use super::variants::{VariantSynthesisContext, synthesize_variant_panel_with_context};
 use crate::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
-use crate::reader::search::{TransitiveClusterHit, spans_1based_overlap};
+use crate::reader::search::{TransitiveClusterHit, spans1_overlap};
 use crate::reader::{
     CladeConservationProfile, ColumnEpistasisReport, ConstructBatchRankEntry,
     ConstructFitnessSummary, ConstructViolationEvalSpec, EpistasisGatingMode,
@@ -43,7 +43,8 @@ use pvault_core::biophysics::{
 };
 use pvault_core::epistasis::MutationalEffectClass;
 use pvault_core::types::{
-    CentroidCol0, ClusterId, ConstructDefect, PolypeptideSlice, Residue, SeqId,
+    CentroidCol0, ClusterId, ConstructDefect, ConstructPos1, ConstructSpan1, PolypeptideSlice,
+    Residue, SeqId,
 };
 use pvault_storage::backend::VaultStorage;
 
@@ -90,7 +91,7 @@ pub(super) struct SingleChainAuditInput<'a> {
 pub(super) struct PartitionedChainMotifs {
     pub(super) liability_motifs: Vec<String>,
     pub(super) cofactor_hints: Vec<String>,
-    pub(super) nglyc_spans: Vec<[u16; 2]>,
+    pub(super) nglyc_spans: Vec<ConstructSpan1>,
 }
 
 struct ChainViabilityBuildParts<'a> {
@@ -124,10 +125,10 @@ pub(super) struct ContextualMotifContext<'a> {
     pub(super) construct_slice: PolypeptideSlice<'a>,
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) has_signal_peptide: bool,
-    pub(super) sp_cleavage_pos: Option<u16>,
+    pub(super) sp_cleavage_pos: Option<ConstructPos1>,
     pub(super) tm_helices: u8,
-    pub(super) target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
-    pub(super) mature_bounds_1based: [u16; 2],
+    pub(super) target_core_bounds: Option<ConstructSpan1>,
+    pub(super) mature_span: Option<ConstructSpan1>,
     pub(super) topology_spans: &'a [TopologySpanDto],
     pub(super) atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
     pub(super) gap_runs: &'a [pvault_3d::PolymerGapRun],
@@ -149,17 +150,13 @@ fn select_non_overlapping_domain_cover(
         if cover.len() >= MAX_AUDITED_DOMAIN_HITS {
             break;
         }
-        if hit.query_start == 0 || hit.query_end < hit.query_start {
+        if hit.query_span.len() < 15 {
             continue;
         }
-        let span_len = usize::from(hit.query_end - hit.query_start) + 1;
-        if span_len < 15 {
-            continue;
-        }
-        let cand_span = (hit.query_start, hit.query_end);
+        let cand_span = hit.query_span;
         if !cover
             .iter()
-            .any(|c| spans_1based_overlap((c.query_start, c.query_end), cand_span, 10))
+            .any(|c| spans1_overlap(c.query_span, cand_span, 10))
         {
             cover.push(hit);
         }
@@ -180,12 +177,13 @@ pub(super) fn compute_domain_cover_windows(
         .iter()
         .enumerate()
         .map(|(idx, h)| {
-            let s0 = usize::from(h.query_start.saturating_sub(1)).min(seq_len);
-            let e0 = usize::from(h.query_end).min(seq_len).max(s0);
+            let s0 = usize::from(h.query_span.start_1based() - 1).min(seq_len);
+            let e0 = usize::from(h.query_span.end_1based()).min(seq_len).max(s0);
             let left_slack =
-                usize::from(h.centroid_start.saturating_sub(1)).min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
-            let right_slack = usize::from(h.centroid_len.saturating_sub(h.centroid_end))
-                .min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
+                usize::from(h.centroid_span.start_1based() - 1).min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
+            let right_slack =
+                usize::from(h.centroid_len.saturating_sub(h.centroid_span.end_1based()))
+                    .min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
             (idx, s0, e0, left_slack, right_slack)
         })
         .collect();
@@ -357,7 +355,7 @@ fn finalize_multidomain_evo_extras(
         (
             v.severity_tier,
             !v.in_cofactor_contact,
-            v.query_pos_1based.unwrap_or(u16::MAX),
+            v.query_pos_1based.map_or(u16::MAX, ConstructPos1::get),
             v.centroid_col_1based,
         )
     });
@@ -419,8 +417,8 @@ pub(super) fn scan_sequence_motifs_with_projected_3di(
                 .spans
                 .iter()
                 .filter_map(|sp| {
-                    let s_atom = usize::from(sp.start_pos.checked_sub(1)?);
-                    let e_atom = usize::from(sp.end_pos.checked_sub(1)?);
+                    let s_atom = usize::from(sp.start_1based() - 1);
+                    let e_atom = usize::from(sp.end_1based() - 1);
                     let q_start0 = (*p.atom_to_construct.get(s_atom)?)?;
                     let q_end0 = (*p.atom_to_construct.get(e_atom)?)?;
                     if q_end0 < q_start0 {
@@ -428,7 +426,7 @@ pub(super) fn scan_sequence_motifs_with_projected_3di(
                     }
                     let start_pos = u16::try_from(q_start0 + 1).ok()?;
                     let end_pos = u16::try_from(q_end0 + 1).ok()?;
-                    Some(crate::prosite::MotifSpanDto { start_pos, end_pos })
+                    ConstructSpan1::from_raw_1based(start_pos, end_pos)
                 })
                 .collect();
             !m.spans.is_empty()
@@ -439,8 +437,14 @@ pub(super) fn scan_sequence_motifs_with_projected_3di(
                     .cmp(&b.high_frequency)
                     .then_with(|| (a.source as u8).cmp(&(b.source as u8)))
                     .then_with(|| {
-                        let a_start = a.spans.first().map_or(u16::MAX, |s| s.start_pos);
-                        let b_start = b.spans.first().map_or(u16::MAX, |s| s.start_pos);
+                        let a_start = a
+                            .spans
+                            .first()
+                            .map_or(u16::MAX, ConstructSpan1::start_1based);
+                        let b_start = b
+                            .spans
+                            .first()
+                            .map_or(u16::MAX, ConstructSpan1::start_1based);
                         a_start.cmp(&b_start)
                     })
                     .then_with(|| a.id.cmp(&b.id))
@@ -569,10 +573,7 @@ impl<S: VaultStorage> VaultService<S> {
             );
         bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
 
-        let target_core_bounds = pvault_core::types::ConstructSpan1::from_raw_1based(
-            cleavage_profile.target_core_start_1based,
-            cleavage_profile.target_core_end_1based,
-        );
+        let target_core_bounds = cleavage_profile.target_core_span;
         let mut motifs = partition_and_merge_chain_motifs(
             input,
             &bio,
@@ -747,7 +748,7 @@ impl<S: VaultStorage> VaultService<S> {
     ) {
         let has_explicit_reference_parent = query.cluster_selector.is_some()
             || query.batch_construct_seqs.is_some()
-            || (query.dms_span_1idx.is_some() && !is_seeded_unique_member);
+            || (query.dms_span.is_some() && !is_seeded_unique_member);
         let windows = compute_domain_cover_windows(domain_cover, chain.residues.len());
         let mut table_cache: Vec<(
             ClusterId,
@@ -904,7 +905,7 @@ impl<S: VaultStorage> VaultService<S> {
                 .is_exact_cluster_member(cid, &hoisted.centroid_residues, &chain.residues);
         let has_explicit_reference_parent = query.cluster_selector.is_some()
             || query.batch_construct_seqs.is_some()
-            || (query.dms_span_1idx.is_some() && !is_seeded_unique_member);
+            || (query.dms_span.is_some() && !is_seeded_unique_member);
         let projected_contacts: Vec<CentroidCol0> = pre_resolved_3d.map_or_else(Vec::new, |p3d| {
             project_model_atom_contacts_to_centroid_cols(
                 p3d.active_3d_residues(),
@@ -993,7 +994,8 @@ impl<S: VaultStorage> VaultService<S> {
         };
         let off_u16 = u16::try_from(args.win_s0).unwrap_or(u16::MAX);
         let boundary_anchor = (args.win_s0 > 0 && args.full_seq_len > 0)
-            .then(|| u16::try_from((args.win_s0 + 1).min(args.full_seq_len)).unwrap_or(u16::MAX));
+            .then(|| ConstructPos1::try_from_usize((args.win_s0 + 1).min(args.full_seq_len)))
+            .flatten();
         let dtos = eval
             .violations
             .into_iter()
@@ -1003,19 +1005,21 @@ impl<S: VaultStorage> VaultService<S> {
                     ConstructDefect::Deleted { junction_query_pos } => (
                         ConstructDefectKind::Deleted,
                         junction_query_pos
-                            .map(|qp| qp.to_1based().get().saturating_add(off_u16))
+                            .and_then(|qp| {
+                                ConstructPos1::new(qp.to_1based().get().saturating_add(off_u16))
+                            })
                             .or(boundary_anchor),
                         None,
                     ),
                     ConstructDefect::Substituted { query_pos, actual } => (
                         ConstructDefectKind::Substituted,
-                        Some(query_pos.to_1based().get().saturating_add(off_u16)),
+                        ConstructPos1::new(query_pos.to_1based().get().saturating_add(off_u16)),
                         Some(char::from(actual.to_ascii_upper()).to_string()),
                     ),
                 };
                 ConstructColumnViolationDto {
-                    centroid_col: v.centroid_col.get(),
-                    centroid_col_1based: v.centroid_col.to_1based().get(),
+                    centroid_col: v.centroid_col,
+                    centroid_col_1based: v.centroid_col.to_1based(),
                     conserved_residue: char::from(v.conserved_residue.to_ascii_upper()).to_string(),
                     shannon_entropy_bits: v.shannon_entropy_bits,
                     clade_occupancy: v.clade_occupancy,
@@ -1038,7 +1042,7 @@ impl<S: VaultStorage> VaultService<S> {
         Option<Vec<ConstructBatchRankEntry>>,
         Option<WindowedDmsReport>,
     )> {
-        if query.batch_construct_seqs.is_none() && query.dms_span_1idx.is_none() {
+        if query.batch_construct_seqs.is_none() && query.dms_span.is_none() {
             return Ok((None, None));
         }
         let Some(h_table) = hoisted.filter(|h| h.sampled_rows > 0) else {
@@ -1054,7 +1058,7 @@ impl<S: VaultStorage> VaultService<S> {
             base_residues,
             include_single_fitness: false,
             batch_construct_seqs: query.batch_construct_seqs,
-            dms_span_1idx: query.dms_span_1idx,
+            dms_span: query.dms_span,
             dms_top_k,
         })?;
         Ok((suite.batch_leaderboard, suite.dms_window))
@@ -1330,7 +1334,7 @@ struct ChainEvoFinalizeMeta<'a> {
 
 fn assemble_and_finalize_chain_viability(
     parts: ChainViabilityBuildParts<'_>,
-    nglyc_spans: &[[u16; 2]],
+    nglyc_spans: &[ConstructSpan1],
 ) -> (ChainViabilityDto, Vec<ConstructDiagnosticItemDto>) {
     let input = parts.input;
     let chain = input.chain;
@@ -1370,7 +1374,7 @@ fn assemble_and_finalize_chain_viability(
         soluble_core_crop: parts.soluble_core_crop,
         domains: parts.domains,
         template_mutations: parts.template_mutations,
-        putative_nglyc_positions: nglyc_spans.iter().map(|&[s, _]| s).collect(),
+        putative_nglyc_positions: nglyc_spans.iter().map(|s| s.start()).collect(),
         inter_domain_linkers: parts.inter_domain_linkers,
         recommended_variants: Vec::new(),
         violations: evo_3d.violations,
@@ -1430,11 +1434,8 @@ pub(super) fn scan_and_partition_chain_motifs(
         has_signal_peptide,
         sp_cleavage_pos,
         tm_helices,
-        target_core_bounds: pvault_core::types::ConstructSpan1::from_raw_1based(
-            cp.target_core_start_1based,
-            cp.target_core_end_1based,
-        ),
-        mature_bounds_1based: [cp.mature_start_1based, cp.mature_end_1based],
+        target_core_bounds: cp.target_core_span,
+        mature_span: cp.mature_span,
         topology_spans,
         atoms0: atoms0_slice,
         gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
@@ -1462,10 +1463,10 @@ struct SpineMotifPartitionSpec<'a> {
     construct_slice: PolypeptideSlice<'a>,
     intent: ConstructCompartmentIntent,
     has_signal_peptide: bool,
-    sp_cleavage_pos: Option<u16>,
+    sp_cleavage_pos: Option<ConstructPos1>,
     tm_helices: u8,
-    target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
-    mature_bounds_1based: [u16; 2],
+    target_core_bounds: Option<ConstructSpan1>,
+    mature_span: Option<ConstructSpan1>,
     topology_spans: &'a [TopologySpanDto],
 }
 
@@ -1482,7 +1483,7 @@ fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> Partition
         sp_cleavage_pos: spec.sp_cleavage_pos,
         tm_helices: spec.tm_helices,
         target_core_bounds: spec.target_core_bounds,
-        mature_bounds_1based: spec.mature_bounds_1based,
+        mature_span: spec.mature_span,
         topology_spans: spec.topology_spans,
         atoms0: atoms0_slice,
         gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
@@ -1512,14 +1513,6 @@ fn partition_and_merge_chain_motifs(
     raw_cofactor_hints: Vec<String>,
     evo_3d: &ChainEvolutionaryAnd3dExtras,
 ) -> PartitionedChainMotifs {
-    let target_core_bounds = pvault_core::types::ConstructSpan1::from_raw_1based(
-        cleavage_profile.target_core_start_1based,
-        cleavage_profile.target_core_end_1based,
-    );
-    let mature_bounds_1based = [
-        cleavage_profile.mature_start_1based,
-        cleavage_profile.mature_end_1based,
-    ];
     let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
     let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
         spine: input.spine,
@@ -1528,8 +1521,8 @@ fn partition_and_merge_chain_motifs(
         has_signal_peptide: bio.has_signal_peptide,
         sp_cleavage_pos,
         tm_helices: bio.tm_helices,
-        target_core_bounds,
-        mature_bounds_1based,
+        target_core_bounds: cleavage_profile.target_core_span,
+        mature_span: cleavage_profile.mature_span,
         topology_spans: &soluble_core_crop.topology_spans,
     });
     merge_extra_cofactor_hints(
@@ -1576,16 +1569,16 @@ fn is_nucleotide_ploop_motif(m: &crate::prosite::MatchedCatalogMotifDto) -> bool
 
 fn resolve_mature_post_sp_slice_bounds(
     seq_len: usize,
-    sp_cleavage_pos: Option<u16>,
-    mature_bounds_1based: [u16; 2],
+    sp_cleavage_pos: Option<ConstructPos1>,
+    mature_span: Option<ConstructSpan1>,
 ) -> (usize, usize) {
-    let sp_end0 = usize::from(sp_cleavage_pos.unwrap_or(0)).min(seq_len);
-    let mat_s0 = usize::from(mature_bounds_1based[0].saturating_sub(1)).min(seq_len);
-    let mat_e0 = if mature_bounds_1based[1] > 0 {
-        usize::from(mature_bounds_1based[1]).min(seq_len)
-    } else {
-        seq_len
-    };
+    let sp_end0 = sp_cleavage_pos
+        .map_or(0, |p| usize::from(p.get()))
+        .min(seq_len);
+    let mat_s0 = mature_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .min(seq_len);
+    let mat_e0 = mature_span.map_or(seq_len, |s| usize::from(s.end_1based()).min(seq_len));
     let s0 = sp_end0.max(mat_s0).min(seq_len);
     let e0 = mat_e0.max(s0).min(seq_len);
     (s0, e0)
@@ -1594,11 +1587,11 @@ fn resolve_mature_post_sp_slice_bounds(
 fn scan_unconditional_nglyc_spans(
     residues: &[Residue],
     topology_spans: &[TopologySpanDto],
-    sp_cleavage_pos: Option<u16>,
-    mature_bounds_1based: [u16; 2],
-) -> Vec<[u16; 2]> {
+    sp_cleavage_pos: Option<ConstructPos1>,
+    mature_span: Option<ConstructSpan1>,
+) -> Vec<ConstructSpan1> {
     let (mature_s0, mature_e0) =
-        resolve_mature_post_sp_slice_bounds(residues.len(), sp_cleavage_pos, mature_bounds_1based);
+        resolve_mature_post_sp_slice_bounds(residues.len(), sp_cleavage_pos, mature_span);
     let mut spans = Vec::new();
     for (rel_i, w) in residues[mature_s0..mature_e0].windows(4).enumerate() {
         if w[0] == Residue::N
@@ -1610,15 +1603,17 @@ fn scan_unconditional_nglyc_spans(
                 continue;
             };
             let end_1based = start_1based.saturating_add(3);
+            let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1based, end_1based) else {
+                continue;
+            };
             let in_sp_or_tm = topology_spans.iter().any(|sp| {
                 matches!(
                     sp.kind,
                     TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
-                ) && sp.start_pos <= end_1based
-                    && sp.end_pos >= start_1based
+                ) && sp.span.overlaps(cand_span)
             });
             if !in_sp_or_tm {
-                spans.push([start_1based, end_1based]);
+                spans.push(cand_span);
             }
         }
     }
@@ -1656,14 +1651,14 @@ fn append_curated_liability_motifs(
         }
         let chosen_span = hit.spans.iter().find(|sp| {
             if let Some(core) = ctx.target_core_bounds
-                && (sp.start_pos < core.start_1based() || sp.end_pos > core.end_1based())
+                && (sp.start_1based() < core.start_1based() || sp.end_1based() > core.end_1based())
             {
                 return false;
             }
             if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::FreeDithiolCx2c {
                 let overlaps_metal = active_metal_spans.iter().any(|ms| {
                     ms.all_ligands()
-                        .any(|p| p >= sp.start_pos && p <= sp.end_pos)
+                        .any(|p| p >= sp.start_1based() && p <= sp.end_1based())
                 });
                 if overlaps_metal {
                     return false;
@@ -1676,8 +1671,8 @@ fn append_curated_liability_motifs(
                 "@{} ({} [{}..={}])",
                 hit.motif_id.as_str(),
                 hit.name,
-                sp.start_pos,
-                sp.end_pos
+                sp.start_1based(),
+                sp.end_1based()
             ));
         }
     }
@@ -1695,7 +1690,7 @@ pub(super) fn partition_chain_motifs(
         residues,
         ctx.topology_spans,
         ctx.sp_cleavage_pos,
-        ctx.mature_bounds_1based,
+        ctx.mature_span,
     );
     let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
 
@@ -1748,7 +1743,7 @@ fn collect_matched_catalog_motif(
 ) {
     if is_nucleotide_ploop_motif(m) {
         for sp in &m.spans {
-            ploop_spans.push([sp.start_pos, sp.end_pos]);
+            ploop_spans.push([sp.start_1based(), sp.end_1based()]);
         }
     }
     if matches!(
@@ -1766,21 +1761,20 @@ fn collect_matched_catalog_motif(
         {
             return;
         }
-        let first_core_span =
-            if let Some(core) = ctx.target_core_bounds
-                && !m.spans.is_empty()
-            {
-                let Some(sp) = m.spans.iter().find(|sp| {
-                    sp.start_pos >= core.start_1based() && sp.end_pos <= core.end_1based()
-                }) else {
-                    return;
-                };
-                Some(sp)
-            } else {
-                m.spans.first()
+        let first_core_span = if let Some(core) = ctx.target_core_bounds
+            && !m.spans.is_empty()
+        {
+            let Some(sp) = m.spans.iter().find(|sp| {
+                sp.start_1based() >= core.start_1based() && sp.end_1based() <= core.end_1based()
+            }) else {
+                return;
             };
+            Some(sp)
+        } else {
+            m.spans.first()
+        };
         let span_suffix = first_core_span
-            .map(|sp| format!(" [{}..={}]", sp.start_pos, sp.end_pos))
+            .map(|sp| format!(" [{}..={}]", sp.start_1based(), sp.end_1based()))
             .unwrap_or_default();
         let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());
         liability_motifs.push(format!("@{handle_tag} ({}{span_suffix})", m.name));
@@ -1788,7 +1782,7 @@ fn collect_matched_catalog_motif(
         if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
             if !m.spans.iter().any(|sp| {
                 ctx.verified_3d_hx3h_spans
-                    .contains(&[sp.start_pos, sp.end_pos])
+                    .contains(&[sp.start_1based(), sp.end_1based()])
             }) {
                 return;
             }
@@ -1798,8 +1792,8 @@ fn collect_matched_catalog_motif(
                 is_span_refuted_in_3d(
                     ctx.refuted_3d_metal_spans,
                     m.id.as_str(),
-                    sp.start_pos,
-                    sp.end_pos,
+                    sp.start_1based(),
+                    sp.end_1based(),
                 )
             })
         {
@@ -1918,18 +1912,19 @@ fn evaluate_slice_post_cleavage_buffer_audit(
 ) -> (CleavageMatureProfileDto, IsoelectricBufferAuditDto) {
     let slice_residues = slice_poly.residues();
     let cleavage_profile = evaluate_cleavage_and_mature_profile(slice_poly, intent);
-    let mature_slice = if cleavage_profile.mature_len == 0 {
-        &[][..]
-    } else {
-        let mature_start_idx = usize::from(cleavage_profile.mature_start_1based.saturating_sub(1))
-            .min(slice_residues.len());
-        let mature_end_idx = usize::from(cleavage_profile.mature_end_1based)
-            .min(slice_residues.len())
-            .max(mature_start_idx);
-        slice_residues
-            .get(mature_start_idx..mature_end_idx)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(slice_residues)
+    let mature_slice = match cleavage_profile.mature_span {
+        None => &[][..],
+        Some(_) if cleavage_profile.mature_len == 0 => &[][..],
+        Some(m_span) => {
+            let mature_start_idx = usize::from(m_span.start_1based() - 1).min(slice_residues.len());
+            let mature_end_idx = usize::from(m_span.end_1based())
+                .min(slice_residues.len())
+                .max(mature_start_idx);
+            slice_residues
+                .get(mature_start_idx..mature_end_idx)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slice_residues)
+        }
     };
     let mut buffer_audit = evaluate_isoelectric_buffer_audit(mature_slice);
     buffer_audit.attach_3d_pi_for_residues(mature_slice, pi_3d);
@@ -1982,10 +1977,10 @@ fn evaluate_cropped_core_buffer_audit(
     if !soluble_core_crop.crop_applied {
         return None;
     }
+    let rec_span = soluble_core_crop.recommended_span?;
     let residues = construct_slice.residues();
-    let s0 =
-        usize::from(soluble_core_crop.recommended_start_pos.saturating_sub(1)).min(residues.len());
-    let e0 = usize::from(soluble_core_crop.recommended_end_pos)
+    let s0 = usize::from(rec_span.start_1based() - 1).min(residues.len());
+    let e0 = usize::from(rec_span.end_1based())
         .min(residues.len())
         .max(s0);
     let (_, buf) = evaluate_slice_post_cleavage_buffer_audit(
@@ -2051,7 +2046,7 @@ fn attach_variants_and_finalize_diagnostics(
     raw_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
-    (nglyc_spans, spine): (&[[u16; 2]], &PrecomputedChainSpine),
+    (nglyc_spans, spine): (&[ConstructSpan1], &PrecomputedChainSpine),
 ) -> Vec<ConstructDiagnosticItemDto> {
     let raw_residues = raw_slice.residues();
     let quaternary_interface_mask = &spine.quaternary_interface_mask;
@@ -2100,16 +2095,13 @@ fn build_mature_raw_chain_diagnostics(
     raw_residues: &[Residue],
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
-    nglyc_spans: &[[u16; 2]],
+    nglyc_spans: &[ConstructSpan1],
     quaternary_interface_mask: &[bool],
 ) -> Vec<ConstructDiagnosticItemDto> {
     let (mature_s0, mature_e0) = resolve_mature_post_sp_slice_bounds(
         raw_residues.len(),
         chain_dto.signal_peptide_cleavage_pos,
-        [
-            chain_dto.cleavage_profile.mature_start_1based,
-            chain_dto.cleavage_profile.mature_end_1based,
-        ],
+        chain_dto.cleavage_profile.mature_span,
     );
     let post_sp_cys_count = u16::try_from(
         raw_residues[mature_s0..mature_e0]
@@ -2173,7 +2165,7 @@ fn build_cropped_core_chain_diagnostics(
     raw_slice: PolypeptideSlice<'_>,
     query: &ConstructAuditQuery<'_>,
     evo_meta: &ChainEvoFinalizeMeta<'_>,
-    nglyc_spans: &[[u16; 2]],
+    nglyc_spans: &[ConstructSpan1],
 ) -> Option<Vec<ConstructDiagnosticItemDto>> {
     let raw_residues = raw_slice.residues();
     let crop = &chain_dto.soluble_core_crop;
@@ -2181,10 +2173,9 @@ fn build_cropped_core_chain_diagnostics(
     if !crop.crop_applied {
         return None;
     }
-    let crop_start_1b = crop.recommended_start_pos;
-    let crop_end_1b = crop.recommended_end_pos;
-    let crop_s0 = usize::from(crop_start_1b.saturating_sub(1)).min(raw_residues.len());
-    let crop_e0 = usize::from(crop_end_1b)
+    let rec_span = crop.recommended_span?;
+    let crop_s0 = usize::from(rec_span.start_1based() - 1).min(raw_residues.len());
+    let crop_e0 = usize::from(rec_span.end_1based())
         .min(raw_residues.len())
         .max(crop_s0);
     if crop_e0 <= crop_s0 {
@@ -2202,10 +2193,7 @@ fn build_cropped_core_chain_diagnostics(
     );
     rebase_cropped_cleavage_and_cap(&mut cropped_cp, &mut cropped_cap, crop_offset);
 
-    let cropped_core_bounds = pvault_core::types::ConstructSpan1::from_raw_1based(
-        cropped_cp.target_core_start_1based,
-        cropped_cp.target_core_end_1based,
-    );
+    let cropped_core_bounds = cropped_cp.target_core_span;
     let cropped_chem = scan_target_core_chemical_liabilities_from_tracks(
         raw_residues,
         evo_meta.exposed_3d_mask,
@@ -2213,10 +2201,14 @@ fn build_cropped_core_chain_diagnostics(
         evo_meta.hse_up_per_residue,
         cropped_core_bounds,
     );
-    let cropped_nglyc: Vec<[u16; 2]> = nglyc_spans
+    let cropped_nglyc: Vec<ConstructSpan1> = nglyc_spans
         .iter()
         .copied()
-        .filter(|&[s, e]| s >= cropped_cp.mature_start_1based && e <= cropped_cp.mature_end_1based)
+        .filter(|sp| {
+            cropped_cp.mature_span.is_some_and(|ms| {
+                sp.start_1based() >= ms.start_1based() && sp.end_1based() <= ms.end_1based()
+            })
+        })
         .collect();
     let cropped_view = build_cropped_chain_viability_view(
         chain_dto,
@@ -2251,31 +2243,33 @@ fn rebase_cropped_cleavage_and_cap(
     if offset == 0 {
         return;
     }
-    if cp.mature_start_1based > 0 {
-        cp.mature_start_1based = cp.mature_start_1based.saturating_add(offset);
-    }
-    if cp.mature_end_1based > 0 {
-        cp.mature_end_1based = cp.mature_end_1based.saturating_add(offset);
-    }
-    if cp.target_core_start_1based > 0 {
-        cp.target_core_start_1based = cp.target_core_start_1based.saturating_add(offset);
-    }
-    if cp.target_core_end_1based > 0 {
-        cp.target_core_end_1based = cp.target_core_end_1based.saturating_add(offset);
-    }
-    if cap.snapped_start_1based > 0 {
-        cap.snapped_start_1based = cap.snapped_start_1based.saturating_add(offset);
-    }
-    if cap.snapped_end_1based > 0 {
-        cap.snapped_end_1based = cap.snapped_end_1based.saturating_add(offset);
-    }
+    let shift_span = |opt: Option<ConstructSpan1>| -> Option<ConstructSpan1> {
+        opt.and_then(|s| {
+            ConstructSpan1::from_raw_1based(
+                s.start_1based().saturating_add(offset),
+                s.end_1based().saturating_add(offset),
+            )
+        })
+    };
+    let shift_pos = |opt: Option<ConstructPos1>| -> Option<ConstructPos1> {
+        opt.and_then(|p| ConstructPos1::new(p.get().saturating_add(offset)))
+    };
+    cp.cleavage_pos = shift_pos(cp.cleavage_pos);
+    cp.c_cleavage_pos = shift_pos(cp.c_cleavage_pos);
+    cp.mature_span = shift_span(cp.mature_span);
+    cp.target_core_span = shift_span(cp.target_core_span);
+    cap.snapped_span = shift_span(cap.snapped_span);
 }
 
-fn filter_liability_motifs_to_bounds(motifs: &[String], bounds: [u16; 2]) -> Vec<String> {
-    let [lo, hi] = bounds;
-    if hi == 0 || lo > hi {
+fn filter_liability_motifs_to_bounds(
+    motifs: &[String],
+    bounds: Option<ConstructSpan1>,
+) -> Vec<String> {
+    let Some(core) = bounds else {
         return motifs.to_vec();
-    }
+    };
+    let lo = core.start_1based();
+    let hi = core.end_1based();
     motifs
         .iter()
         .filter(|raw| {
@@ -2308,18 +2302,18 @@ fn build_cropped_chain_viability_view(
     cropped_chem: Vec<ChemicalDegradationSiteDto>,
 ) -> ChainViabilityDto {
     let crop = &base.soluble_core_crop;
-    let cs = crop.recommended_start_pos;
-    let ce = crop.recommended_end_pos;
+    let rec_span = crop.recommended_span;
+    let (cs, ce) = rec_span.map_or((1, u16::MAX), |s| (s.start_1based(), s.end_1based()));
     let cropped_spans: Vec<TopologySpanDto> = crop
         .topology_spans
         .iter()
         .filter_map(|sp| {
-            let s = sp.start_pos.max(cs);
-            let e = sp.end_pos.min(ce);
-            (s <= e).then_some(TopologySpanDto {
+            let s = sp.span.start_1based().max(cs);
+            let e = sp.span.end_1based().min(ce);
+            let clamped = ConstructSpan1::from_raw_1based(s, e)?;
+            Some(TopologySpanDto {
                 kind: sp.kind,
-                start_pos: s,
-                end_pos: e,
+                span: clamped,
                 peak_score: sp.peak_score,
                 heptad_stutters: sp.heptad_stutters,
                 oligomer_state: sp.oligomer_state,
@@ -2328,16 +2322,13 @@ fn build_cropped_chain_viability_view(
         .collect();
     let cropped_sp = base
         .signal_peptide_cleavage_pos
-        .filter(|&sp| cs == 1 && sp <= ce);
+        .filter(|&sp| cs == 1 && sp.get() <= ce);
     let tm_cnt = cropped_spans
         .iter()
-        .filter(|sp| {
-            sp.kind == TopologySpanKind::TransmembraneHelix && sp.end_pos - sp.start_pos + 1 >= 15
-        })
+        .filter(|sp| sp.kind == TopologySpanKind::TransmembraneHelix && sp.span.len_u16() >= 15)
         .count();
     let cropped_crop_dto = SolubleCoreCropDto {
-        recommended_start_pos: cs,
-        recommended_end_pos: ce,
+        recommended_span: rec_span,
         crop_applied: false,
         trimmed_n_term_residues: 0,
         trimmed_c_term_residues: 0,
@@ -2348,10 +2339,7 @@ fn build_cropped_chain_viability_view(
         removed_functional_motifs: Vec::new(),
     };
     let cropped_longest_idr = cropped_crop_dto.max_idr_span_len_q();
-    let core_bounds = [
-        cropped_cp.target_core_start_1based,
-        cropped_cp.target_core_end_1based,
-    ];
+    let core_bounds = cropped_cp.target_core_span;
     let mut view = base.clone();
     view.seq_len = cropped_len;
     view.has_signal_peptide = cropped_sp.is_some();
@@ -2371,15 +2359,17 @@ fn build_cropped_chain_viability_view(
     view.boundary_cap_audit = cropped_cap;
     view.soluble_core_crop = cropped_crop_dto;
     view.domains
-        .retain(|dom| dom.start_1based >= cs && dom.end_1based <= ce);
+        .retain(|dom| dom.span.start_1based() >= cs && dom.span.end_1based() <= ce);
     view.template_mutations
-        .retain(|m| m.pos_1based >= cs && m.pos_1based <= ce);
+        .retain(|m| m.pos_1based.get() >= cs && m.pos_1based.get() <= ce);
     view.putative_nglyc_positions
-        .retain(|&p| p >= cs && p <= ce);
+        .retain(|&p| p.get() >= cs && p.get() <= ce);
     view.inter_domain_linkers
-        .retain(|lnk| lnk.start_1based >= cs && lnk.end_1based <= ce);
-    view.violations
-        .retain(|v| v.query_pos_1based.is_none_or(|p| p >= cs && p <= ce));
+        .retain(|lnk| lnk.span.start_1based() >= cs && lnk.span.end_1based() <= ce);
+    view.violations.retain(|v| {
+        v.query_pos_1based
+            .is_none_or(|p| p.get() >= cs && p.get() <= ce)
+    });
     view
 }
 
@@ -2387,18 +2377,21 @@ fn count_cropped_post_sp_cysteines(
     raw_residues: &[Residue],
     cropped_view: &ChainViabilityDto,
 ) -> u16 {
-    let mat_s0 = usize::from(
-        cropped_view
-            .cleavage_profile
-            .mature_start_1based
-            .saturating_sub(1),
-    )
-    .min(raw_residues.len());
-    let mat_e0 = usize::from(cropped_view.cleavage_profile.mature_end_1based)
+    let mat_s0 = cropped_view
+        .cleavage_profile
+        .mature_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .min(raw_residues.len());
+    let mat_e0 = cropped_view
+        .cleavage_profile
+        .mature_span
+        .map_or(0, |s| usize::from(s.end_1based()))
         .min(raw_residues.len())
         .max(mat_s0);
-    let sp_end0 =
-        usize::from(cropped_view.signal_peptide_cleavage_pos.unwrap_or(0)).min(raw_residues.len());
+    let sp_end0 = cropped_view
+        .signal_peptide_cleavage_pos
+        .map_or(0, |p| usize::from(p.get()))
+        .min(raw_residues.len());
     let s0 = mat_s0.max(sp_end0).min(mat_e0);
     u16::try_from(
         raw_residues[s0..mat_e0]
@@ -2416,7 +2409,7 @@ fn subslice_3d_track<T>(opt: Option<&[T]>, s0: usize, e0: usize) -> Option<&[T]>
 fn scan_target_core_chemical_liabilities(
     residues: &[Residue],
     evo_3d: &ChainEvolutionaryAnd3dExtras,
-    target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
+    target_core_bounds: Option<ConstructSpan1>,
 ) -> Vec<ChemicalDegradationSiteDto> {
     scan_target_core_chemical_liabilities_from_tracks(
         residues,
@@ -2432,7 +2425,7 @@ fn scan_target_core_chemical_liabilities_from_tracks(
     exposed_3d_mask: Option<&[bool]>,
     structured_3d_core_mask: Option<&[bool]>,
     hse_up_per_residue: Option<&[u8]>,
-    target_core_bounds: Option<pvault_core::types::ConstructSpan1>,
+    target_core_bounds: Option<ConstructSpan1>,
 ) -> Vec<ChemicalDegradationSiteDto> {
     if let Some(core) = target_core_bounds {
         let core_s0 = core.start().to_0based().as_usize().min(residues.len());
@@ -2447,7 +2440,10 @@ fn scan_target_core_chemical_liabilities_from_tracks(
             subslice_3d_track(hse_up_per_residue, core_s0, core_e0),
         );
         for site in &mut sites {
-            site.pos_1based = site.pos_1based.saturating_add(offset);
+            if let Some(shifted) = ConstructPos1::new(site.pos_1based.get().saturating_add(offset))
+            {
+                site.pos_1based = shifted;
+            }
         }
         return sites;
     }

@@ -14,6 +14,7 @@ use super::topology_spans::{
     append_polar_sticker_idr_topology_spans, append_seg_idr_topology_spans,
     append_tm_topology_spans, trim_coiled_coil_terminal_pg_overhangs,
 };
+use crate::types::{ConstructPos1, ConstructSpan1};
 use serde::{Deserialize, Serialize};
 
 /// Closed 2-variant isoelectric precipitation risk classification around physiological/lysis buffer pH 7.4
@@ -50,19 +51,19 @@ impl IsoelectricRiskTier {
 pub struct RemovedFunctionalMotifDto {
     pub motif_id: String,
     pub name: String,
-    pub span_1based: [u16; 2],
+    pub span: ConstructSpan1,
 }
 
 /// Deterministic 1-click soluble folded-core crop recommendation and construct topology span audit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SolubleCoreCropDto {
-    pub recommended_start_pos: u16,
-    pub recommended_end_pos: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_span: Option<ConstructSpan1>,
     pub crop_applied: bool,
     pub trimmed_n_term_residues: u16,
     pub trimmed_c_term_residues: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signal_peptide_cleavage_pos: Option<u16>,
+    pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
     pub isoelectric_risk: IsoelectricRiskTier,
     pub topology_spans: Vec<TopologySpanDto>,
     pub rationale: Vec<String>,
@@ -72,38 +73,33 @@ pub struct SolubleCoreCropDto {
 
 impl SolubleCoreCropDto {
     /// Populates [`Self::removed_functional_motifs`] from high-specificity terminal signaling motifs
-    /// excised outside `recommended_start_pos..=recommended_end_pos` whenever `crop_applied == true`,
+    /// excised outside `recommended_span` whenever `crop_applied == true`,
     /// excluding hits embedded inside cleaved hydrophobic `SignalPeptide` or `TransmembraneHelix` spans.
     pub fn populate_removed_functional_motifs(
         &mut self,
         slice: crate::types::PolypeptideSlice<'_>,
     ) {
-        if !self.crop_applied {
+        let Some(rec_span) = self.recommended_span.filter(|_| self.crop_applied) else {
             self.removed_functional_motifs.clear();
             return;
-        }
-        self.removed_functional_motifs = crate::prosite::scan_excised_terminal_functional_motifs(
-            slice,
-            self.recommended_start_pos,
-            self.recommended_end_pos,
-        )
-        .into_iter()
-        .filter(|hit| {
-            let [hs, he] = hit.span_1based;
-            !self.topology_spans.iter().any(|sp| {
-                matches!(
-                    sp.kind,
-                    TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
-                ) && hs <= sp.end_pos
-                    && he >= sp.start_pos
-            })
-        })
-        .map(|hit| RemovedFunctionalMotifDto {
-            motif_id: hit.motif_id.as_str().to_owned(),
-            name: hit.name.to_owned(),
-            span_1based: hit.span_1based,
-        })
-        .collect();
+        };
+        self.removed_functional_motifs =
+            crate::prosite::scan_excised_terminal_functional_motifs(slice, rec_span)
+                .into_iter()
+                .filter(|hit| {
+                    !self.topology_spans.iter().any(|sp| {
+                        matches!(
+                            sp.kind,
+                            TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
+                        ) && hit.span.overlaps(sp.span)
+                    })
+                })
+                .map(|hit| RemovedFunctionalMotifDto {
+                    motif_id: hit.motif_id.as_str().to_owned(),
+                    name: hit.name.to_owned(),
+                    span: hit.span,
+                })
+                .collect();
     }
     /// Returns the maximum length (in residues) among all `LowComplexityIdr` topology spans
     /// (`SEG20` non-hydrophobic low-complexity $\cup$ `TOP-IDP25` intrinsic disorder propensity,
@@ -114,7 +110,7 @@ impl SolubleCoreCropDto {
         self.topology_spans
             .iter()
             .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
-            .map(|s| s.end_pos.saturating_sub(s.start_pos).saturating_add(1))
+            .map(|s| s.span.len_u16())
             .max()
             .unwrap_or(0)
     }
@@ -128,19 +124,18 @@ impl SolubleCoreCropDto {
         u8::try_from(len).unwrap_or(crate::types::TOPOLOGY_IDR_SENTINEL)
     }
 
-    /// Returns `true` if `recommended_start_pos..=recommended_end_pos` still overlaps any
-    /// `TransmembraneHelix` topology span (e.g. when a multi-pass membrane protein lacks a
-    /// contiguous $\ge 40\text{ aa}$ soluble domain, `INV-CROP-TM-PARTITION-1`).
+    /// Returns `true` if `recommended_span` still overlaps any `TransmembraneHelix` topology span
+    /// (e.g. when a multi-pass membrane protein lacks a contiguous $\ge 40\text{ aa}$ soluble domain,
+    /// `INV-CROP-TM-PARTITION-1`).
     #[inline]
     #[must_use]
     pub fn contains_transmembrane_helix(&self) -> bool {
-        self.recommended_start_pos > 0
-            && self.recommended_end_pos >= self.recommended_start_pos
-            && self.topology_spans.iter().any(|s| {
-                s.kind == TopologySpanKind::TransmembraneHelix
-                    && s.start_pos <= self.recommended_end_pos
-                    && s.end_pos >= self.recommended_start_pos
-            })
+        let Some(rec_span) = self.recommended_span else {
+            return false;
+        };
+        self.topology_spans
+            .iter()
+            .any(|s| s.kind == TopologySpanKind::TransmembraneHelix && s.span.overlaps(rec_span))
     }
 
     /// Returns `true` if the construct contains at least one `TransmembraneHelix` topology span.
@@ -152,37 +147,32 @@ impl SolubleCoreCropDto {
             .any(|s| s.kind == TopologySpanKind::TransmembraneHelix)
     }
 
-    /// Returns the 1-based closed `[start_pos, end_pos]` coordinates of the primary (highest-scoring,
+    /// Returns the 1-based closed [`ConstructSpan1`] of the primary (highest-scoring,
     /// earliest-start tie-broken) `TransmembraneHelix` span when present (`INV-DIAG-OFFENDING-SPAN-1`).
     #[inline]
     #[must_use]
-    pub fn primary_tm_span_1based(&self) -> Option<[u16; 2]> {
+    pub fn primary_tm_span(&self) -> Option<ConstructSpan1> {
         self.topology_spans
             .iter()
             .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
             .max_by(|a, b| {
                 a.peak_score
                     .total_cmp(&b.peak_score)
-                    .then_with(|| b.start_pos.cmp(&a.start_pos))
+                    .then_with(|| b.span.start().cmp(&a.span.start()))
             })
-            .map(|s| [s.start_pos, s.end_pos])
+            .map(|s| s.span)
     }
 
-    /// Returns the 1-based closed `[start_pos, end_pos]` coordinates of the longest `LowComplexityIdr`
+    /// Returns the 1-based closed [`ConstructSpan1`] of the longest `LowComplexityIdr`
     /// span (earliest-start tie-broken) when present (`INV-DIAG-OFFENDING-SPAN-1`).
     #[inline]
     #[must_use]
-    pub fn longest_idr_span_1based(&self) -> Option<[u16; 2]> {
+    pub fn longest_idr_span(&self) -> Option<ConstructSpan1> {
         self.topology_spans
             .iter()
             .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
-            .max_by_key(|s| {
-                (
-                    s.end_pos.saturating_sub(s.start_pos),
-                    core::cmp::Reverse(s.start_pos),
-                )
-            })
-            .map(|s| [s.start_pos, s.end_pos])
+            .max_by_key(|s| (s.span.len(), core::cmp::Reverse(s.span.start())))
+            .map(|s| s.span)
     }
 
     /// Builds 0-based per-residue boolean exclusion masks (`len == seq_len`) for 3D surface
@@ -198,8 +188,8 @@ impl SolubleCoreCropDto {
         let mut surface_mask = vec![false; seq_len];
         let mut dipole_mask = vec![false; seq_len];
         for span in &self.topology_spans {
-            let start_idx = usize::from(span.start_pos.saturating_sub(1)).min(seq_len);
-            let end_idx = usize::from(span.end_pos).min(seq_len);
+            let start_idx = usize::from(span.span.start_1based().saturating_sub(1)).min(seq_len);
+            let end_idx = usize::from(span.span.end_1based()).min(seq_len);
             if start_idx >= end_idx {
                 continue;
             }
@@ -227,7 +217,7 @@ impl SolubleCoreCropDto {
     ///
     /// Under soluble intents (`Cytosolic` or `Secreted`), whenever [`SolubleCoreCropDto`] isolates a
     /// non-TM soluble core (`crop_applied && !contains_transmembrane_helix()`), all positions outside
-    /// `recommended_start_pos..=recommended_end_pos` (both 0-TM excised unstructured tails and excised
+    /// `recommended_span` (both 0-TM excised unstructured tails and excised
     /// post-TM cytosolic/lumenal tails) are excluded in both masks.
     #[must_use]
     pub fn build_compartment_surface_and_dipole_masks(
@@ -240,10 +230,11 @@ impl SolubleCoreCropDto {
         if intent != ConstructCompartmentIntent::Membrane
             && self.crop_applied
             && !self.contains_transmembrane_helix()
+            && let Some(rec_span) = self.recommended_span
         {
             let core_start_idx =
-                usize::from(self.recommended_start_pos.saturating_sub(1)).min(seq_len);
-            let core_end_idx = usize::from(self.recommended_end_pos).min(seq_len);
+                usize::from(rec_span.start_1based().saturating_sub(1)).min(seq_len);
+            let core_end_idx = usize::from(rec_span.end_1based()).min(seq_len);
             surface_mask[..core_start_idx].fill(true);
             dipole_mask[..core_start_idx].fill(true);
             if core_end_idx < seq_len {
@@ -263,8 +254,8 @@ impl SolubleCoreCropDto {
             if span.kind != TopologySpanKind::CoiledCoil {
                 continue;
             }
-            let start_idx = usize::from(span.start_pos.saturating_sub(1)).min(cap);
-            let end_idx = usize::from(span.end_pos).min(cap);
+            let start_idx = usize::from(span.span.start_1based().saturating_sub(1)).min(cap);
+            let end_idx = usize::from(span.span.end_1based()).min(cap);
             if end_idx > start_idx {
                 mark_coiled_coil_heptad_core_mask(
                     &residues[start_idx..end_idx],
@@ -289,11 +280,11 @@ impl SolubleCoreCropDto {
         }
         self.topology_spans.iter().any(|span| match span.kind {
             TopologySpanKind::SignalPeptide => {
-                pos_1based >= span.start_pos && pos_1based <= span.end_pos
+                pos_1based >= span.span.start_1based() && pos_1based <= span.span.end_1based()
             }
             TopologySpanKind::TransmembraneHelix => {
-                pos_1based >= span.start_pos.saturating_sub(5)
-                    && pos_1based <= span.end_pos.saturating_add(5)
+                pos_1based >= span.span.start_1based().saturating_sub(5)
+                    && pos_1based <= span.span.end_1based().saturating_add(5)
             }
             TopologySpanKind::CoiledCoil | TopologySpanKind::LowComplexityIdr => false,
         })
@@ -304,14 +295,18 @@ impl SolubleCoreCropDto {
     #[inline]
     #[must_use]
     pub fn has_excised_coiled_coil_span(&self, seq_len: usize) -> bool {
-        if !self.crop_applied || seq_len == 0 {
+        let Some(rec_span) = self
+            .recommended_span
+            .filter(|_| self.crop_applied && seq_len > 0)
+        else {
             return false;
-        }
+        };
         let end_1based = u16::try_from(seq_len).unwrap_or(u16::MAX);
         self.topology_spans.iter().any(|span| {
             span.kind == TopologySpanKind::CoiledCoil
-                && (span.start_pos < self.recommended_start_pos
-                    || (span.end_pos > self.recommended_end_pos && span.start_pos <= end_1based))
+                && (span.span.start_1based() < rec_span.start_1based()
+                    || (span.span.end_1based() > rec_span.end_1based()
+                        && span.span.start_1based() <= end_1based))
         })
     }
 }
@@ -419,11 +414,10 @@ fn collect_construct_topology_spans_and_anchors(
 ) -> (Vec<TopologySpanDto>, Vec<ProtectedCoreAnchor>) {
     let mut spans = Vec::new();
     let seq_len = usize::from(seq_len_u16);
-    if sp_end > 0 {
+    if let Some(sp_span) = ConstructSpan1::from_raw_1based(1, sp_end) {
         spans.push(TopologySpanDto {
             kind: TopologySpanKind::SignalPeptide,
-            start_pos: 1,
-            end_pos: sp_end,
+            span: sp_span,
             peak_score: f32::from(sp_end),
             oligomer_state: None,
             heptad_stutters: None,
@@ -457,16 +451,18 @@ fn collect_construct_topology_spans_and_anchors(
     append_seg_idr_topology_spans(&idr_ctx, &mut spans);
     append_idr_propensity_topology_spans(&idr_ctx, &mut spans);
     append_polar_sticker_idr_topology_spans(&idr_ctx, &mut spans);
-    spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
+    spans.sort_by_key(|s| (s.span, s.kind as u8));
     (spans, soluble_anchors)
 }
 
 #[inline]
 fn has_tm_in_range(topology_spans: &[TopologySpanDto], lo: u16, hi: u16) -> bool {
-    lo <= hi
-        && topology_spans.iter().any(|s| {
-            s.kind == TopologySpanKind::TransmembraneHelix && s.start_pos <= hi && s.end_pos >= lo
-        })
+    let Some(range) = ConstructSpan1::from_raw_1based(lo, hi) else {
+        return false;
+    };
+    topology_spans
+        .iter()
+        .any(|s| s.kind == TopologySpanKind::TransmembraneHelix && s.span.overlaps(range))
 }
 
 /// Cohesive mutable crop state machine encapsulating segment bounds, active crop bounds,
@@ -506,31 +502,32 @@ impl<'a> CoreCropWindowState<'a> {
             .iter()
             .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
         {
-            if cc.start_pos < seg_min || cc.end_pos > seg_max {
+            let cc_start = cc.span.start_1based();
+            let cc_end = cc.span.end_1based();
+            if cc_start < seg_min || cc_end > seg_max {
                 continue;
             }
-            if self.crop_bounds.start_pos > cc.start_pos
-                && self.crop_bounds.start_pos <= cc.end_pos
+            if self.crop_bounds.start_pos > cc_start
+                && self.crop_bounds.start_pos <= cc_end
                 && !has_tm_in_range(
                     self.topology_spans,
-                    cc.start_pos,
+                    cc_start,
                     self.crop_bounds.start_pos.saturating_sub(1),
                 )
             {
-                self.crop_bounds.start_pos = cc.start_pos;
+                self.crop_bounds.start_pos = cc_start;
             }
-            if self.crop_bounds.end_pos >= cc.start_pos
-                && self.crop_bounds.end_pos < cc.end_pos
+            if self.crop_bounds.end_pos >= cc_start
+                && self.crop_bounds.end_pos < cc_end
                 && !has_tm_in_range(
                     self.topology_spans,
                     self.crop_bounds.end_pos.saturating_add(1),
-                    cc.end_pos,
+                    cc_end,
                 )
             {
-                self.crop_bounds.end_pos = cc.end_pos;
+                self.crop_bounds.end_pos = cc_end;
             }
-            if cc.start_pos >= self.crop_bounds.start_pos && cc.end_pos <= self.crop_bounds.end_pos
-            {
+            if cc_start >= self.crop_bounds.start_pos && cc_end <= self.crop_bounds.end_pos {
                 let olig = cc
                     .oligomer_state
                     .unwrap_or(CoiledCoilOligomerState::ParallelDimer)
@@ -538,13 +535,11 @@ impl<'a> CoreCropWindowState<'a> {
                 let stutters = cc.heptad_stutters.unwrap_or(0);
                 if stutters > 0 {
                     self.rationale.push(format!(
-                        "Retained intact coiled-coil heptad domain (aa {}..{}, {olig}, {stutters} heptad stutter shift(s))",
-                        cc.start_pos, cc.end_pos
+                        "Retained intact coiled-coil heptad domain (aa {cc_start}..{cc_end}, {olig}, {stutters} heptad stutter shift(s))"
                     ));
                 } else {
                     self.rationale.push(format!(
-                        "Retained intact coiled-coil heptad domain (aa {}..{}, {olig})",
-                        cc.start_pos, cc.end_pos
+                        "Retained intact coiled-coil heptad domain (aa {cc_start}..{cc_end}, {olig})"
                     ));
                 }
             }
@@ -588,11 +583,11 @@ impl<'a> CoreCropWindowState<'a> {
         let mut n_reach = Self::TERMINAL_TM_ANCHOR_REACH;
         while let Some(span) = self.topology_spans.iter().find(|s| {
             s.kind == TopologySpanKind::TransmembraneHelix
-                && s.start_pos <= self.crop_bounds.start_pos.saturating_add(n_reach)
-                && s.end_pos >= self.crop_bounds.start_pos
+                && s.span.start_1based() <= self.crop_bounds.start_pos.saturating_add(n_reach)
+                && s.span.end_1based() >= self.crop_bounds.start_pos
         }) {
-            let trim_from = self.crop_bounds.start_pos.max(span.start_pos);
-            let trim_end = span.end_pos;
+            let trim_from = self.crop_bounds.start_pos.max(span.span.start_1based());
+            let trim_end = span.span.end_1based();
             if trim_end < trim_from {
                 break;
             }
@@ -620,12 +615,12 @@ impl<'a> CoreCropWindowState<'a> {
         let mut c_reach = Self::TERMINAL_TM_ANCHOR_REACH;
         while let Some(span) = self.topology_spans.iter().rev().find(|s| {
             s.kind == TopologySpanKind::TransmembraneHelix
-                && s.end_pos.saturating_add(c_reach) >= self.crop_bounds.end_pos
-                && s.start_pos <= self.crop_bounds.end_pos
-                && s.start_pos > self.crop_bounds.start_pos
+                && s.span.end_1based().saturating_add(c_reach) >= self.crop_bounds.end_pos
+                && s.span.start_1based() <= self.crop_bounds.end_pos
+                && s.span.start_1based() > self.crop_bounds.start_pos
         }) {
-            let trim_to = self.crop_bounds.end_pos.min(span.end_pos);
-            let trim_start = span.start_pos;
+            let trim_to = self.crop_bounds.end_pos.min(span.span.end_1based());
+            let trim_start = span.span.start_1based();
             if trim_start > trim_to || trim_start <= self.crop_bounds.start_pos {
                 break;
             }
@@ -665,8 +660,8 @@ impl<'a> CoreCropWindowState<'a> {
         for pos in bounds.start_pos..=bounds.end_pos {
             let in_idr = self.topology_spans.iter().any(|s| {
                 s.kind == TopologySpanKind::LowComplexityIdr
-                    && pos >= s.start_pos
-                    && pos <= s.end_pos
+                    && pos >= s.span.start_1based()
+                    && pos <= s.span.end_1based()
             });
             if !in_idr {
                 ordered = ordered.saturating_add(1);
@@ -687,8 +682,8 @@ impl<'a> CoreCropWindowState<'a> {
             .iter()
             .filter(|s| {
                 s.kind == TopologySpanKind::TransmembraneHelix
-                    && s.start_pos <= self.crop_bounds.end_pos
-                    && s.end_pos >= self.crop_bounds.start_pos
+                    && s.span.start_1based() <= self.crop_bounds.end_pos
+                    && s.span.end_1based() >= self.crop_bounds.start_pos
             })
             .collect();
         if internal_tms.is_empty() {
@@ -698,13 +693,11 @@ impl<'a> CoreCropWindowState<'a> {
         let mut segments: Vec<ResidueSpan1Based> = Vec::new();
         let mut cursor = self.crop_bounds.start_pos;
         for tm in &internal_tms {
-            if tm.start_pos > cursor {
-                segments.push(ResidueSpan1Based::new(
-                    cursor,
-                    tm.start_pos.saturating_sub(1),
-                ));
+            let tm_start = tm.span.start_1based();
+            if tm_start > cursor {
+                segments.push(ResidueSpan1Based::new(cursor, tm_start.saturating_sub(1)));
             }
-            cursor = tm.end_pos.saturating_add(1);
+            cursor = tm.span.end_1based().saturating_add(1);
         }
         if cursor <= self.crop_bounds.end_pos {
             segments.push(ResidueSpan1Based::new(cursor, self.crop_bounds.end_pos));
@@ -735,7 +728,10 @@ impl<'a> CoreCropWindowState<'a> {
             let first_tm = internal_tms[0];
             self.rationale.push(format!(
                 "Partitioned around internal transmembrane helix (aa {}..{}) to isolate primary soluble core (aa {}..{})",
-                first_tm.start_pos, first_tm.end_pos, best_bounds.start_pos, best_bounds.end_pos
+                first_tm.span.start_1based(),
+                first_tm.span.end_1based(),
+                best_bounds.start_pos,
+                best_bounds.end_pos
             ));
             self.rationale.extend(seg_rat);
             self.crop_bounds = best_bounds;
@@ -777,14 +773,16 @@ fn filter_soluble_core_anchors(
             .iter()
             .filter(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         {
-            if core_s <= tm.end_pos && core_e >= tm.start_pos {
+            let tm_start = tm.span.start_1based();
+            let tm_end = tm.span.end_1based();
+            if core_s <= tm_end && core_e >= tm_start {
                 overlaps_tm = true;
                 break;
             }
-            if tm.end_pos < core_s {
-                comp_min = comp_min.max(tm.end_pos.saturating_add(1));
-            } else if tm.start_pos > core_e {
-                comp_max = comp_max.min(tm.start_pos.saturating_sub(1));
+            if tm_end < core_s {
+                comp_min = comp_min.max(tm_end.saturating_add(1));
+            } else if tm_start > core_e {
+                comp_max = comp_max.min(tm_start.saturating_sub(1));
             }
         }
         if overlaps_tm || comp_min > comp_max {
@@ -868,11 +866,12 @@ fn evaluate_cassette_core_topology(
     let sp_end = sp_cleave.unwrap_or(0);
 
     let mut spans: Vec<TopologySpanDto> = Vec::new();
-    if let Some(sp) = sp_span {
+    if let Some(sp) = sp_span
+        && let Some(sp_s1) = sp.to_span1()
+    {
         spans.push(TopologySpanDto {
             kind: TopologySpanKind::SignalPeptide,
-            start_pos: sp.start_pos,
-            end_pos: sp.end_pos,
+            span: sp_s1,
             peak_score: f32::from(sp.len()),
             oligomer_state: None,
             heptad_stutters: None,
@@ -886,9 +885,10 @@ fn evaluate_cassette_core_topology(
     append_coiled_coil_topology_spans(core_slice, core_len_u16, &mut core_spans);
     trim_coiled_coil_terminal_pg_overhangs(core_slice, &mut core_spans);
     for mut s in core_spans {
-        s.start_pos = s.start_pos.saturating_add(core_offset_u16);
-        s.end_pos = s.end_pos.saturating_add(core_offset_u16);
-        spans.push(s);
+        if let Some(shifted) = s.span.checked_shift(core_offset_u16) {
+            s.span = shifted;
+            spans.push(s);
+        }
     }
 
     let soluble_anchors =
@@ -915,11 +915,12 @@ fn evaluate_cassette_core_topology(
     append_idr_propensity_topology_spans(&idr_ctx, &mut idr_spans);
     append_polar_sticker_idr_topology_spans(&idr_ctx, &mut idr_spans);
     for mut s in idr_spans {
-        s.start_pos = s.start_pos.saturating_add(core_offset_u16);
-        s.end_pos = s.end_pos.saturating_add(core_offset_u16);
-        spans.push(s);
+        if let Some(shifted) = s.span.checked_shift(core_offset_u16) {
+            s.span = shifted;
+            spans.push(s);
+        }
     }
-    spans.sort_by_key(|s| (s.start_pos, s.end_pos, s.kind as u8));
+    spans.sort_by_key(|s| (s.span, s.kind as u8));
 
     CassetteTopologyEvaluation {
         sp_cleave,
@@ -1051,12 +1052,11 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     let trimmed_c = seq_len.saturating_sub(end_pos);
 
     let mut dto = SolubleCoreCropDto {
-        recommended_start_pos: start_pos,
-        recommended_end_pos: end_pos,
+        recommended_span: crop_bounds.to_span1(),
         crop_applied: trimmed_n > 0 || trimmed_c > 0,
         trimmed_n_term_residues: trimmed_n,
         trimmed_c_term_residues: trimmed_c,
-        signal_peptide_cleavage_pos: eval.sp_cleave,
+        signal_peptide_cleavage_pos: eval.sp_cleave.and_then(ConstructPos1::new),
         isoelectric_risk: params.isoelectric_risk,
         topology_spans: eval.topology_spans,
         rationale,
@@ -1066,7 +1066,7 @@ fn compute_cassette_aware_core_crop(params: &CassetteCropParams<'_>) -> SolubleC
     dto
 }
 
-/// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
+/// Computes the deterministic 1-click soluble folded-core crop (`recommended_span`),
 /// topology span intervals, and pH 7.4 isoelectric dead-zone risk with explicit structural core anchors
 /// (`INV-WAVE4-CORE-ANCHOR-UNION-1`, `INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 #[must_use]
@@ -1077,7 +1077,7 @@ pub fn compute_soluble_core_crop_with_anchors(
     compute_soluble_core_crop_impl(slice, explicit_anchors, TmSpanPolicy::IncludePredictedTm)
 }
 
-/// Re-evaluates the canonical soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
+/// Re-evaluates the canonical soluble folded-core crop (`recommended_span`),
 /// coiled-coil protection, `explicit_anchors` protection, and `MIN_FOLDED_CORE_LEN` bounds after a
 /// candidate 1D transmembrane span has been structurally refuted (`INV-WAVE5-TM-CHARGED-GUARD-1`,
 /// `INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
@@ -1106,8 +1106,7 @@ fn compute_soluble_core_crop_impl(
     let seq_len = seq_len_usize as u16;
     if seq_len == 0 {
         return SolubleCoreCropDto {
-            recommended_start_pos: 0,
-            recommended_end_pos: 0,
+            recommended_span: None,
             crop_applied: false,
             trimmed_n_term_residues: 0,
             trimmed_c_term_residues: 0,
@@ -1188,12 +1187,11 @@ fn compute_soluble_core_crop_impl(
     let crop_applied = trimmed_n > 0 || trimmed_c > 0;
 
     let mut dto = SolubleCoreCropDto {
-        recommended_start_pos: start_pos,
-        recommended_end_pos: end_pos,
+        recommended_span: crop_bounds.to_span1(),
         crop_applied,
         trimmed_n_term_residues: trimmed_n,
         trimmed_c_term_residues: trimmed_c,
-        signal_peptide_cleavage_pos: sp_cleave,
+        signal_peptide_cleavage_pos: sp_cleave.and_then(ConstructPos1::new),
         isoelectric_risk,
         topology_spans,
         rationale,
@@ -1203,7 +1201,7 @@ fn compute_soluble_core_crop_impl(
     dto
 }
 
-/// Computes the deterministic 1-click soluble folded-core crop (`[recommended_start_pos, recommended_end_pos]`),
+/// Computes the deterministic 1-click soluble folded-core crop (`recommended_span`),
 /// topology span intervals, and pH 7.4 isoelectric dead-zone risk for a [`crate::types::PolypeptideSlice`]
 /// (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 ///
@@ -1255,7 +1253,7 @@ mod tests {
             explicit_anchors: &[],
             tm_policy: TmSpanPolicy::IncludePredictedTm,
         });
-        assert_eq!(crop.signal_peptide_cleavage_pos, Some(266));
-        assert_eq!(crop.recommended_start_pos, 267);
+        assert_eq!(crop.signal_peptide_cleavage_pos, ConstructPos1::new(266));
+        assert_eq!(crop.recommended_span.map(|s| s.start_1based()), Some(267));
     }
 }

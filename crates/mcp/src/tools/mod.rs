@@ -806,11 +806,14 @@ mod tests {
                 "Schema key mismatch on tool {tool_name}"
             );
             for (prop_name, prop_schema) in props {
-                let ty = prop_schema["type"].as_str().unwrap_or("");
+                let has_type_or_union = prop_schema["type"].as_str().is_some_and(|s| !s.is_empty())
+                    || prop_schema["oneOf"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty());
                 let desc = prop_schema["description"].as_str().unwrap_or("");
                 assert!(
-                    !ty.is_empty(),
-                    "Property {tool_name}.{prop_name} must declare a non-empty JSON Schema 'type'"
+                    has_type_or_union,
+                    "Property {tool_name}.{prop_name} must declare a non-empty JSON Schema 'type' or 'oneOf'"
                 );
                 assert!(
                     !desc.is_empty(),
@@ -1144,18 +1147,15 @@ mod tests {
                     .iter()
                     .find(|d| d["code"].as_str() == Some(expected_tm_code))
                     .expect("expected canonical TM diagnostic code");
-                let span = tm_diag["span_1based"]
-                    .as_array()
-                    .expect("TM offending span");
-                let s0 = span[0].as_u64().expect("start");
-                let s1 = span[1].as_u64().expect("end");
+                let span = &tm_diag["span"];
+                let s0 = span["start"].as_u64().expect("start");
+                let s1 = span["end"].as_u64().expect("end");
                 assert!(
                     s0 >= 130 && s1 <= 170 && s0 <= s1,
-                    "TM_HELIX_SOLUBLE_MISMATCH span_1based must identify offending TM helix, got [{s0}, {s1}]"
+                    "TM_HELIX_SOLUBLE_MISMATCH span must identify offending TM helix, got {span}"
                 );
-                let crop_end = payload["chains"][0]["soluble_core_crop"]["recommended_end_pos"]
-                    .as_u64()
-                    .expect("recommended_end_pos");
+                let rec_span = &payload["chains"][0]["soluble_core_crop"]["recommended_span"];
+                let crop_end = rec_span["end"].as_u64().expect("recommended_span.end");
                 assert!(
                     s0 > crop_end,
                     "TM offending span [{s0}, {s1}] must lie downstream of retained soluble core end {crop_end}"
@@ -1165,9 +1165,7 @@ mod tests {
                     Some(
                         format!(
                             "{}:{crop_end}",
-                            payload["chains"][0]["soluble_core_crop"]["recommended_start_pos"]
-                                .as_u64()
-                                .expect("recommended_start_pos")
+                            rec_span["start"].as_u64().expect("recommended_span.start")
                         )
                         .as_str()
                     )
@@ -1184,7 +1182,7 @@ mod tests {
                 let exported: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(&out_path)?)?;
                 assert_eq!(
-                    exported["chains"][0]["cleavage_profile"]["mature_start_1based"].as_u64(),
+                    exported["chains"][0]["cleavage_profile"]["mature_span"]["start"].as_u64(),
                     Some(30)
                 );
                 let stage_a_frame = fit_tool_call_response(json!(2), stage_a)?;
@@ -1382,10 +1380,10 @@ mod tests {
             &json!({ "construct_seq": ctev_seq }),
         )?;
         let cp = &ctev_val["chains"][0]["cleavage_profile"];
-        assert_eq!(cp["c_cleavage_pos_1based"].as_u64(), Some(73));
-        assert_eq!(cp["mature_end_1based"].as_u64(), Some(73));
-        assert_eq!(cp["target_core_start_1based"].as_u64(), Some(1));
-        assert_eq!(cp["target_core_end_1based"].as_u64(), Some(64));
+        assert_eq!(cp["c_cleavage_pos"].as_u64(), Some(73));
+        assert_eq!(cp["mature_span"]["end"].as_u64(), Some(73));
+        assert_eq!(cp["target_core_span"]["start"].as_u64(), Some(1));
+        assert_eq!(cp["target_core_span"]["end"].as_u64(), Some(64));
         let ctev_frame = crate::compaction::fit_tool_call_response(json!(99), ctev_val)?;
         assert!(ctev_frame.len() < MAX_MCP_RESPONSE_BYTES);
 

@@ -113,7 +113,7 @@ pub fn propose_pross_surface_rescue(
 
         if let Some((target_res, log2_odds, freq_pct, direct_delta_sap)) = best_target {
             proposals.push(ProssRescueMutationDto {
-                position_1based: construct_pos.get(),
+                position_1based: construct_pos,
                 wt_aa: prior.wt_residue.to_char(),
                 target_aa: target_res.to_char(),
                 wt_sap_8a: spot.sap_8a,
@@ -203,7 +203,8 @@ fn evaluate_serp_window(
     win_len: usize,
 ) -> Option<(f32, SerpPatchDto)> {
     let end = start + win_len;
-    let first_pos = inp.priors[start].construct_pos?.get();
+    let first_pos_typed = inp.priors[start].construct_pos?;
+    let first_pos = first_pos_typed.get();
     if !is_peptide_window_contiguous(inp.atoms, start, end - 1, inp.gap_runs) {
         return None;
     }
@@ -287,12 +288,13 @@ fn evaluate_serp_window(
         motif.push(inp.priors[idx].wt_residue.to_char());
     }
 
+    let end_pos_typed = inp.priors[end - 1].construct_pos?;
+    let span = pvault_core::types::ConstructSpan1::try_new(first_pos_typed, end_pos_typed)?;
     let score = (keq_len as f32) * 10.0 + (10.0 - mean_hse) + mean_entropy + mean_mobility_bonus;
     Some((
         score,
         SerpPatchDto {
-            start_1based: first_pos,
-            end_1based: inp.priors[end - 1].construct_pos?.get(),
+            span,
             motif,
             mean_hse_up: mean_hse,
             mean_sap_8a: mean_sap,

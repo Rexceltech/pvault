@@ -2,7 +2,7 @@
 //! (`pvault_query::service::discovery::federated`).
 
 use crate::prosite::PrositePattern;
-use crate::reader::search::spans_1based_overlap;
+use crate::reader::search::{spans_1based_overlap, spans1_overlap};
 use crate::reader::{HomologSearchParams, LookupQuery, PrositeScanMode, ProteinDomainArchitecture};
 use crate::service::{
     FederatedDedupMode, HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec,
@@ -552,7 +552,7 @@ fn merge_federated_homolog_dtos(
             && !seen.insert_with_span(
                 &hit.centroid_accession,
                 hit.centroid_len,
-                (hit.query_start, hit.query_end),
+                (hit.query_span.start_1based(), hit.query_span.end_1based()),
             )
         {
             continue;
@@ -575,24 +575,22 @@ fn partition_dto_domain_leaders_first(hits: &mut [HomologClusterHitDto]) {
     if hits.len() <= 2 {
         return;
     }
-    let primary_span = (hits[0].query_start, hits[0].query_end);
+    let primary_span = hits[0].query_span;
     if hits[1..]
         .iter()
-        .all(|h| spans_1based_overlap(primary_span, (h.query_start, h.query_end), 10))
+        .all(|h| spans1_overlap(primary_span, h.query_span, 10))
     {
         return;
     }
     let mut leaders: Vec<HomologClusterHitDto> = Vec::with_capacity(8);
     let mut rest: Vec<HomologClusterHitDto> = Vec::with_capacity(hits.len());
     for hit in hits.iter().cloned() {
-        let span = (hit.query_start, hit.query_end);
-        let span_len = usize::from(span.1.saturating_sub(span.0)).saturating_add(1);
+        let span = hit.query_span;
         if leaders.len() < 16
-            && span.1 >= span.0
-            && span_len >= 15
+            && span.len() >= 15
             && !leaders
                 .iter()
-                .any(|l| spans_1based_overlap((l.query_start, l.query_end), span, 10))
+                .any(|l| spans1_overlap(l.query_span, span, 10))
         {
             leaders.push(hit);
         } else {

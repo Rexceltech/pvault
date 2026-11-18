@@ -2,7 +2,8 @@
 //! and Wire/JSON Summary DTOs for `pvault_3d::hse`.
 
 use crate::nerf::BackboneResidueAtoms;
-use pvault_core::types::{PolymerGapRun, Residue};
+use core::num::NonZeroU16;
+use pvault_core::types::{Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue, Span1};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of surface hotspots emitted in `SpatialConservationSummaryDto` (`INV-5.1`).
@@ -178,25 +179,28 @@ impl CysRedoxState {
 
 /// Verified 3D disulfide bridge pair (`Cys_i - Cys_j`, `INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DisulfideCysPairDto {
-    pub res_i_1based: u16,
-    pub res_j_1based: u16,
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct DisulfideCysPairDto<S = Construct> {
+    pub res_i_1based: Pos1<S>,
+    pub res_j_1based: Pos1<S>,
     pub cb_distance_a: f32,
     pub ca_distance_a: f32,
 }
 
 /// Unpaired, solvent-exposed free-thiol cysteine (`-SH`, `hse_up <= 12`, `INV-CYS-DISULFIDE-EXPOSED-3D-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExposedFreeCysDto {
-    pub residue_1based: u16,
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct ExposedFreeCysDto<S = Construct> {
+    pub residue_1based: Pos1<S>,
     pub hse_up: u8,
     pub coord_8a: u8,
 }
 
 /// Solvent-exposed hydrophobic patch residue with elevated $8.0\text{ \AA}$ Spatial Aggregation Propensity (`SAP-8Å >= 0.85`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SurfaceAggregationPatchDto {
-    pub residue_1based: u16,
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct SurfaceAggregationPatchDto<S = Construct> {
+    pub residue_1based: Pos1<S>,
     pub residue: char,
     pub sap_8a: f32,
     pub hse_up: u8,
@@ -234,8 +238,9 @@ impl ElectrostaticPatchPolarity {
 
 /// Solvent-exposed 3D electrostatic surface patch residue (`|\Phi_i| >= 1.50`, `HSE-up <= 12`, `RM-116`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ElectrostaticPatchDto {
-    pub residue_1based: u16,
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct ElectrostaticPatchDto<S = Construct> {
+    pub residue_1based: Pos1<S>,
     pub residue: char,
     pub potential_phi: f32,
     pub polarity: ElectrostaticPatchPolarity,
@@ -400,7 +405,7 @@ pub enum HseCoordinateMode {
 }
 
 impl HseCoordinateMode {
-    /// Maps a `0-based` `ModelAtomIdx0` (`0..atoms.len()`) into the active 1-based output frame.
+    /// Maps a `0-based` `ModelAtomIdx0` (`0..atoms.len()`) into the active 1-based output frame (`>= 1`).
     #[inline]
     #[must_use]
     pub fn atom_to_pos_1based(self, canon_gap_runs: &[PolymerGapRun], atom_idx0: usize) -> u16 {
@@ -413,6 +418,14 @@ impl HseCoordinateMode {
                 origin_0based.saturating_add(poly_u16).saturating_add(1)
             }
         }
+    }
+
+    /// Maps `atom_idx0` into a validated non-zero [`ModelAtomPos1`] witness (`>= 1`).
+    #[inline]
+    #[must_use]
+    pub fn atom_to_pos1(self, canon_gap_runs: &[PolymerGapRun], atom_idx0: usize) -> ModelAtomPos1 {
+        let raw = self.atom_to_pos_1based(canon_gap_runs, atom_idx0);
+        Pos1::from_nonzero(NonZeroU16::new(raw).unwrap_or(NonZeroU16::MIN))
     }
 }
 
@@ -460,9 +473,9 @@ impl<'a> HseSapInput<'a> {
 
     #[inline]
     #[must_use]
-    pub(super) fn atom_pos_1based(&self, atom_idx0: usize) -> u16 {
+    pub(super) fn atom_pos1(&self, atom_idx0: usize) -> ModelAtomPos1 {
         self.coord_mode
-            .atom_to_pos_1based(self.polymer_gap_runs, atom_idx0)
+            .atom_to_pos1(self.polymer_gap_runs, atom_idx0)
     }
 }
 
@@ -514,9 +527,10 @@ impl Default for ResidueEvolutionaryPrior {
 /// Evolutionarily tolerated surface-solubilizing point mutation (`E16`, Goldenzweig et al. 2016 PROSS)
 /// targeting a solvent-exposed hydrophobic aggregation patch (`SAP-8Å >= 1.25`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ProssRescueMutationDto {
-    /// 1-based position in the evaluated construct.
-    pub position_1based: u16,
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct ProssRescueMutationDto<S = Construct> {
+    /// 1-based position in coordinate frame `S` (`Construct` by default).
+    pub position_1based: Pos1<S>,
     /// Wild-type hydrophobic surface residue (`L, I, V, F, Y, W, M`).
     pub wt_aa: char,
     /// Proposed evolutionarily permitted polar/charged substitution (`D, E, K, R, N, Q, S, T, H`).
@@ -536,11 +550,10 @@ pub struct ProssRescueMutationDto {
 /// Surface conformational-entropy reduction crystallization patch (`E18`, Derewenda 2004/2011 SERP)
 /// with Trevino-Derewenda (2007) local `SAP-8Å` solubility guarding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SerpPatchDto {
-    /// 1-based start residue in the evaluated construct.
-    pub start_1based: u16,
-    /// 1-based inclusive end residue in the evaluated construct.
-    pub end_1based: u16,
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct SerpPatchDto<S = Construct> {
+    /// 1-based closed residue span in coordinate frame `S` (`Construct` by default).
+    pub span: Span1<S>,
     /// Wild-type sequence motif across the window (e.g., `"KEQ"` or `"KPEQ"`).
     pub motif: String,
     /// Mean outward upper-hemisphere $10.0\text{ \AA}$ neighbor count across the window.
@@ -634,8 +647,9 @@ pub struct HotspotQuadrantCounts {
 
 /// Compact wire DTO for a top-ranked `SurfaceHotspot` residue (`INV-5.1`).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HotspotResidueDto {
-    pub residue_num: u16,
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct HotspotResidueDto<S = Construct> {
+    pub residue_num: Pos1<S>,
     pub hse_up: u8,
     pub coord_8a: u8,
     pub shannon_entropy_bits: f32,
@@ -672,24 +686,25 @@ const fn is_false(val: &bool) -> bool {
 /// Whole-structure 3D spatial conservation, `HSE × H` hotspot, `SAP-8Å` aggregation,
 /// 3D electrostatics/dipole/`PROPKA-lite` $\text{pI}_{\text{3D}}$ (`RM-116`), and Cysteine disulfide/free-thiol summary DTO.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SpatialConservationSummaryDto {
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct SpatialConservationSummaryDto<S = Construct> {
     pub morans_i_8a: Option<f32>,
     pub spatial_tier: SpatialConservationTier,
     pub mean_coord_8a: f32,
     pub mean_hse_up: f32,
     pub quadrant_counts: HotspotQuadrantCounts,
-    pub top_surface_hotspots: Vec<HotspotResidueDto>,
+    pub top_surface_hotspots: Vec<HotspotResidueDto<S>>,
     pub max_sap_8a: f32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub surface_aggregation_patches: Vec<SurfaceAggregationPatchDto>,
+    pub surface_aggregation_patches: Vec<SurfaceAggregationPatchDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub surface_aggregation_patch_total_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub folded_surface_residues_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disulfide_pairs: Vec<DisulfideCysPairDto>,
+    pub disulfide_pairs: Vec<DisulfideCysPairDto<S>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exposed_free_cysteines: Vec<ExposedFreeCysDto>,
+    pub exposed_free_cysteines: Vec<ExposedFreeCysDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub exposed_free_cysteines_total_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -697,9 +712,9 @@ pub struct SpatialConservationSummaryDto {
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
     #[serde(skip)]
-    pub metal_coordinated_residues: Vec<u16>,
+    pub metal_coordinated_residues: Vec<Pos1<S>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub electrostatic_patches: Vec<ElectrostaticPatchDto>,
+    pub electrostatic_patches: Vec<ElectrostaticPatchDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub electrostatic_patch_total_count: u16,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
@@ -716,7 +731,7 @@ pub struct SpatialConservationSummaryDto {
     pub protected_interface_residues_count: u16,
 }
 
-impl SpatialConservationSummaryDto {
+impl<S> SpatialConservationSummaryDto<S> {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -750,5 +765,113 @@ impl SpatialConservationSummaryDto {
             cropped_isoelectric_point_3d: None,
             protected_interface_residues_count: 0,
         }
+    }
+
+    #[must_use]
+    pub fn filter_map_positions<Dst>(
+        self,
+        mut map_pos: impl FnMut(Pos1<S>) -> Option<Pos1<Dst>>,
+    ) -> SpatialConservationSummaryDto<Dst> {
+        let top_surface_hotspots = self
+            .top_surface_hotspots
+            .into_iter()
+            .filter_map(|h| {
+                Some(HotspotResidueDto {
+                    residue_num: map_pos(h.residue_num)?,
+                    hse_up: h.hse_up,
+                    coord_8a: h.coord_8a,
+                    shannon_entropy_bits: h.shannon_entropy_bits,
+                    contact_entropy_8a: h.contact_entropy_8a,
+                })
+            })
+            .collect();
+        let surface_aggregation_patches = self
+            .surface_aggregation_patches
+            .into_iter()
+            .filter_map(|p| {
+                Some(SurfaceAggregationPatchDto {
+                    residue_1based: map_pos(p.residue_1based)?,
+                    residue: p.residue,
+                    sap_8a: p.sap_8a,
+                    hse_up: p.hse_up,
+                })
+            })
+            .collect();
+        let disulfide_pairs = self
+            .disulfide_pairs
+            .into_iter()
+            .filter_map(|d| {
+                let pi = map_pos(d.res_i_1based)?;
+                let pj = map_pos(d.res_j_1based)?;
+                let (lo, hi) = if pi <= pj { (pi, pj) } else { (pj, pi) };
+                Some(DisulfideCysPairDto {
+                    res_i_1based: lo,
+                    res_j_1based: hi,
+                    cb_distance_a: d.cb_distance_a,
+                    ca_distance_a: d.ca_distance_a,
+                })
+            })
+            .collect();
+        let exposed_free_cysteines = self
+            .exposed_free_cysteines
+            .into_iter()
+            .filter_map(|c| {
+                Some(ExposedFreeCysDto {
+                    residue_1based: map_pos(c.residue_1based)?,
+                    hse_up: c.hse_up,
+                    coord_8a: c.coord_8a,
+                })
+            })
+            .collect();
+        let metal_coordinated_residues = self
+            .metal_coordinated_residues
+            .into_iter()
+            .filter_map(&mut map_pos)
+            .collect();
+        let electrostatic_patches = self
+            .electrostatic_patches
+            .into_iter()
+            .filter_map(|e| {
+                Some(ElectrostaticPatchDto {
+                    residue_1based: map_pos(e.residue_1based)?,
+                    residue: e.residue,
+                    potential_phi: e.potential_phi,
+                    polarity: e.polarity,
+                    hse_up: e.hse_up,
+                })
+            })
+            .collect();
+        SpatialConservationSummaryDto {
+            morans_i_8a: self.morans_i_8a,
+            spatial_tier: self.spatial_tier,
+            mean_coord_8a: self.mean_coord_8a,
+            mean_hse_up: self.mean_hse_up,
+            quadrant_counts: self.quadrant_counts,
+            top_surface_hotspots,
+            max_sap_8a: self.max_sap_8a,
+            surface_aggregation_patches,
+            surface_aggregation_patch_total_count: self.surface_aggregation_patch_total_count,
+            folded_surface_residues_count: self.folded_surface_residues_count,
+            disulfide_pairs,
+            exposed_free_cysteines,
+            exposed_free_cysteines_total_count: self.exposed_free_cysteines_total_count,
+            buried_free_cysteines_count: self.buried_free_cysteines_count,
+            metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
+            metal_coordinated_residues,
+            electrostatic_patches,
+            electrostatic_patch_total_count: self.electrostatic_patch_total_count,
+            dipole_moment_debye: self.dipole_moment_debye,
+            dipole_per_100aa: self.dipole_per_100aa,
+            high_viscosity_dipole_risk: self.high_viscosity_dipole_risk,
+            isoelectric_point_3d: self.isoelectric_point_3d,
+            cropped_isoelectric_point_3d: self.cropped_isoelectric_point_3d,
+            protected_interface_residues_count: self.protected_interface_residues_count,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn reinterpret_coord_mode<Dst>(self) -> SpatialConservationSummaryDto<Dst> {
+        self.filter_map_positions(|pos| Some(Pos1::from_nonzero(pos.as_nonzero())))
     }
 }

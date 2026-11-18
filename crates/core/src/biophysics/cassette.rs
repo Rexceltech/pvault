@@ -2,11 +2,11 @@
 //!
 //! Separates the three distinct coordinate spans of an engineered recombinant construct:
 //! 1. **Expressed Construct (`1..=expressed_len`)**: Full translated polypeptide.
-//! 2. **Physical Mature Polypeptide (`mature_start_1based..=mature_end_1based`)**: Actual chain in
+//! 2. **Physical Mature Polypeptide (`mature_span`)**: Actual chain in
 //!    solution after enzymatic cleavage (`protease_site.is_some()`), retaining uncleaved affinity
 //!    tags (`mature == expressed` when `protease_site.is_none()`) and C-terminal protease `P6..P1`
 //!    recognition scars (`-ENLYFQ`, `-LEVLFQ`, `-LVPR`, `-LPXT`).
-//! 3. **Biological Target Core (`target_core_start_1based..=target_core_end_1based`)**: Tag- and
+//! 3. **Biological Target Core (`target_core_span`)**: Tag- and
 //!    cassette-free target insert used for soluble-core cropping, boundary-cap checks, and
 //!    target-domain chemical/linker/motif liability gating.
 

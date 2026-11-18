@@ -558,7 +558,7 @@ fn build_audit_query<'a>(fasta_or_seq: &'a str, vault_name: &'a str) -> Construc
         include_epistasis: false,
         include_rescue: false,
         batch_construct_seqs: None,
-        dms_span_1idx: None,
+        dms_span: None,
     }
 }
 
@@ -822,13 +822,19 @@ fn test_wave_a2_cross_vault_pdom_multitile_projection_and_3producer_holo_metal_p
             .unwrap();
         let doms = &rep.chains[0].domains;
         assert_eq!(doms.len(), 2);
-        assert_eq!((doms[0].start_1based, doms[0].end_1based), (10, 49));
-        assert_eq!((doms[1].start_1based, doms[1].end_1based), (65, 110));
+        assert_eq!(
+            (doms[0].span.start_1based(), doms[0].span.end_1based()),
+            (10, 49)
+        );
+        assert_eq!(
+            (doms[1].span.start_1based(), doms[1].span.end_1based()),
+            (65, 110)
+        );
         assert!(!doms[0].label.starts_with("Domain "));
         let lnks = &rep.chains[0].inter_domain_linkers;
         assert_eq!(lnks.len(), 1);
-        assert_eq!(lnks[0].start_1based, 50);
-        assert_eq!(lnks[0].end_1based, 64);
+        assert_eq!(lnks[0].span.start_1based(), 50);
+        assert_eq!(lnks[0].span.end_1based(), 64);
     }
 
     let mylk_crop_fasta = format!(">Q15746\n{}", residues_to_string(&mylk_seq[1449..1610]));
@@ -837,8 +843,8 @@ fn test_wave_a2_cross_vault_pdom_multitile_projection_and_3producer_holo_metal_p
         .unwrap();
     let mylk_lnks = &mylk_rep.chains[0].inter_domain_linkers;
     assert_eq!(mylk_lnks.len(), 1);
-    assert_eq!(mylk_lnks[0].start_1based, 71);
-    assert_eq!(mylk_lnks[0].end_1based, 85);
+    assert_eq!(mylk_lnks[0].span.start_1based(), 71);
+    assert_eq!(mylk_lnks[0].span.end_1based(), 85);
 
     assert_3producer_holo_zn_parity(&sprot_from_a, &zn_seq);
     assert_multidomain_ranged_selection(&sprot_from_a, &base_pfam);
@@ -917,6 +923,16 @@ fn assert_3producer_holo_zn_parity(sprot_svc: &VaultService<LocalMmapStorage>, z
             .unwrap()
             .metal_coordinated_cysteines_count,
         3
+    );
+    assert_eq!(
+        inspected
+            .cofactor_contact_positions
+            .iter()
+            .copied()
+            .map(pvault_core::types::Pos1::get)
+            .collect::<Vec<_>>(),
+        vec![12, 15, 52, 56],
+        "ClusterInspectionDto::cofactor_contact_positions must emit 1-based CentroidCol1 coordinates"
     );
 }
 
@@ -1373,23 +1389,23 @@ fn test_wave_a2_seeded_unique_member_promotes_own_cluster_and_exact_parent_domai
     assert_eq!(rep.chains[0].domains.len(), 2);
     assert_eq!(
         (
-            rep.chains[0].domains[0].start_1based,
-            rep.chains[0].domains[0].end_1based
+            rep.chains[0].domains[0].span.start_1based(),
+            rep.chains[0].domains[0].span.end_1based()
         ),
         (20, 59)
     );
     assert_eq!(
         (
-            rep.chains[0].domains[1].start_1based,
-            rep.chains[0].domains[1].end_1based
+            rep.chains[0].domains[1].span.start_1based(),
+            rep.chains[0].domains[1].span.end_1based()
         ),
         (70, 109)
     );
     assert_eq!(rep.chains[0].inter_domain_linkers.len(), 1);
     assert_eq!(
         (
-            rep.chains[0].inter_domain_linkers[0].start_1based,
-            rep.chains[0].inter_domain_linkers[0].end_1based
+            rep.chains[0].inter_domain_linkers[0].span.start_1based(),
+            rep.chains[0].inter_domain_linkers[0].span.end_1based()
         ),
         (60, 69)
     );
@@ -1407,15 +1423,15 @@ fn test_wave_a2_seeded_unique_member_promotes_own_cluster_and_exact_parent_domai
     assert_eq!(crop_rep.chains[0].domains.len(), 2);
     assert_eq!(
         (
-            crop_rep.chains[0].domains[0].start_1based,
-            crop_rep.chains[0].domains[0].end_1based
+            crop_rep.chains[0].domains[0].span.start_1based(),
+            crop_rep.chains[0].domains[0].span.end_1based()
         ),
         (6, 45)
     );
     assert_eq!(
         (
-            crop_rep.chains[0].domains[1].start_1based,
-            crop_rep.chains[0].domains[1].end_1based
+            crop_rep.chains[0].domains[1].span.start_1based(),
+            crop_rep.chains[0].domains[1].span.end_1based()
         ),
         (56, 95)
     );
@@ -1453,8 +1469,8 @@ fn test_wave_a2_chimeric_fusion_and_mislabeled_header_domain_projection_guards()
     );
     assert_eq!(
         (
-            fusion_rep.chains[0].domains[0].start_1based,
-            fusion_rep.chains[0].domains[0].end_1based
+            fusion_rep.chains[0].domains[0].span.start_1based(),
+            fusion_rep.chains[0].domains[0].span.end_1based()
         ),
         (20, 59)
     );
@@ -1473,23 +1489,25 @@ fn test_wave_a2_chimeric_fusion_and_mislabeled_header_domain_projection_guards()
     assert_eq!(mis_rep.chains[0].domains.len(), 2);
     assert_eq!(
         (
-            mis_rep.chains[0].domains[0].start_1based,
-            mis_rep.chains[0].domains[0].end_1based
+            mis_rep.chains[0].domains[0].span.start_1based(),
+            mis_rep.chains[0].domains[0].span.end_1based()
         ),
         (20, 59)
     );
     assert_eq!(
         (
-            mis_rep.chains[0].domains[1].start_1based,
-            mis_rep.chains[0].domains[1].end_1based
+            mis_rep.chains[0].domains[1].span.start_1based(),
+            mis_rep.chains[0].domains[1].span.end_1based()
         ),
         (70, 109)
     );
     assert_eq!(mis_rep.chains[0].inter_domain_linkers.len(), 1);
     assert_eq!(
         (
-            mis_rep.chains[0].inter_domain_linkers[0].start_1based,
-            mis_rep.chains[0].inter_domain_linkers[0].end_1based
+            mis_rep.chains[0].inter_domain_linkers[0]
+                .span
+                .start_1based(),
+            mis_rep.chains[0].inter_domain_linkers[0].span.end_1based()
         ),
         (60, 69)
     );

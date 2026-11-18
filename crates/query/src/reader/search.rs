@@ -18,7 +18,10 @@ use pvault_core::search::{
     homolog_centroid_len_bounds, min_raw_score_for_e_value_with_num_seqs,
     rescale_score_to_blosum62_half_bits, with_tls_aligner_scratch,
 };
-use pvault_core::types::{ClusterId, EntropyBin, RawClusterMeta, Residue, SeqId, SequenceDelta};
+use pvault_core::types::{
+    CentroidColSpan1, ClusterId, ConstructSpan1, EntropyBin, RawClusterMeta, Residue, SeqId,
+    SequenceDelta, Span1,
+};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::syncmer_index::{
@@ -68,6 +71,16 @@ pub(crate) fn spans_1based_overlap(a: (u16, u16), b: (u16, u16), max_slack_aa: u
     let ov = ov_end - ov_start + 1;
     let min_len = (e_a - s_a + 1).min(e_b - s_b + 1);
     ov > max_slack_aa || ov * 5 >= min_len
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn spans1_overlap<S>(a: Span1<S>, b: Span1<S>, max_slack_aa: usize) -> bool {
+    spans_1based_overlap(
+        (a.start_1based(), a.end_1based()),
+        (b.start_1based(), b.end_1based()),
+        max_slack_aa,
+    )
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -123,10 +136,8 @@ pub struct TransitiveClusterHit {
     pub core_pct_id: u8,
     pub cov_query: u8,
     pub cov_target: u8,
-    pub query_start: u16,
-    pub query_end: u16,
-    pub centroid_start: u16,
-    pub centroid_end: u16,
+    pub query_span: ConstructSpan1,
+    pub centroid_span: CentroidColSpan1,
     pub centroid_len: u16,
     pub member_count: u32,
     pub aln_len: u32,
@@ -480,10 +491,6 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         let len = meta.centroid_len as usize;
         let off_u16 = u16::try_from(local_offset_0based).unwrap_or(u16::MAX);
         let lca = aln.alignment.as_ref()?.with_query_offset(off_u16)?;
-        let query_start = lca.query_span.start_1based();
-        let query_end = lca.query_span.end_1based();
-        let centroid_start = lca.target_span.start_1based();
-        let centroid_end = lca.target_span.end_1based();
         let pct_id_to_query = if self.full_query_len > len.saturating_mul(2)
             || self.query.len() < self.full_query_len
             || local_offset_0based > 0
@@ -510,10 +517,8 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             core_pct_id: aln.core_pct_id,
             cov_query: full_cov_query,
             cov_target: aln.cov_target,
-            query_start,
-            query_end,
-            centroid_start,
-            centroid_end,
+            query_span: lca.query_span,
+            centroid_span: lca.target_span,
             centroid_len: meta.centroid_len,
             member_count: meta.member_count,
             aln_len: lca.aln_len.get(),
@@ -767,8 +772,8 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             return;
         };
         let min_repeat_seg = c_len.div_ceil(2).max(20);
-        let p_s0 = usize::from(primary.query_start.saturating_sub(1));
-        let p_e0 = usize::from(primary.query_end).min(self.query.len());
+        let p_s0 = usize::from(primary.query_span.start_1based() - 1);
+        let p_e0 = usize::from(primary.query_span.end_1based()).min(self.query.len());
         let base_idx = out.len();
         out.push(primary);
         if p_e0 <= p_s0
@@ -811,17 +816,15 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             else {
                 continue;
             };
-            let rep_span = (rep_hit.query_start, rep_hit.query_end);
-            if rep_span.0 == 0
-                || rep_span.1 < rep_span.0
-                || out[base_idx..]
-                    .iter()
-                    .any(|h| spans_1based_overlap((h.query_start, h.query_end), rep_span, 4))
+            let rep_span = rep_hit.query_span;
+            if out[base_idx..]
+                .iter()
+                .any(|h| spans1_overlap(h.query_span, rep_span, 4))
             {
                 continue;
             }
-            let r_s0 = usize::from(rep_span.0.saturating_sub(1)).max(seg_s0);
-            let r_e0 = usize::from(rep_span.1).min(seg_e0);
+            let r_s0 = usize::from(rep_span.start_1based() - 1).max(seg_s0);
+            let r_e0 = usize::from(rep_span.end_1based()).min(seg_e0);
             out.push(rep_hit);
             if r_s0.saturating_sub(seg_s0) >= min_repeat_seg {
                 work.push((seg_s0, r_s0));
@@ -1598,8 +1601,8 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     ) {
         let primary = &out[spec.base_idx];
         let min_repeat_seg = (spec.meta.centroid_len as usize).div_ceil(2).max(20);
-        let p_s0 = usize::from(primary.query_start.saturating_sub(1));
-        let p_e0 = usize::from(primary.query_end).min(self.query.len());
+        let p_s0 = usize::from(primary.query_span.start_1based() - 1);
+        let p_e0 = usize::from(primary.query_span.end_1based()).min(self.query.len());
         if p_e0 <= p_s0
             || (p_e0 - p_s0) < 15
             || (p_s0 < min_repeat_seg && self.query.len().saturating_sub(p_e0) < min_repeat_seg)
@@ -1642,17 +1645,15 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             ) else {
                 continue;
             };
-            let rep_span = (rep_hit.query_start, rep_hit.query_end);
-            if rep_span.0 == 0
-                || rep_span.1 < rep_span.0
-                || out[spec.base_idx..]
-                    .iter()
-                    .any(|h| spans_1based_overlap((h.query_start, h.query_end), rep_span, 4))
+            let rep_span = rep_hit.query_span;
+            if out[spec.base_idx..]
+                .iter()
+                .any(|h| spans1_overlap(h.query_span, rep_span, 4))
             {
                 continue;
             }
-            let r_s0 = usize::from(rep_span.0.saturating_sub(1)).max(seg_s0);
-            let r_e0 = usize::from(rep_span.1).min(seg_e0);
+            let r_s0 = usize::from(rep_span.start_1based() - 1).max(seg_s0);
+            let r_e0 = usize::from(rep_span.end_1based()).min(seg_e0);
             out.push(rep_hit);
             if r_s0.saturating_sub(seg_s0) >= min_repeat_seg {
                 work.push((seg_s0, r_s0));
@@ -2069,7 +2070,7 @@ fn sort_homolog_hits(hits: &mut [TransitiveClusterHit]) {
             .then_with(|| b.pct_id_aligned.cmp(&a.pct_id_aligned))
             .then_with(|| b.cov_query.cmp(&a.cov_query))
             .then_with(|| a.cluster_id.get().cmp(&b.cluster_id.get()))
-            .then_with(|| a.query_start.cmp(&b.query_start))
+            .then_with(|| a.query_span.start().cmp(&b.query_span.start()))
     });
 }
 
@@ -2077,24 +2078,22 @@ fn partition_domain_leaders_first(hits: &mut [TransitiveClusterHit]) {
     if hits.len() <= 2 {
         return;
     }
-    let primary_span = (hits[0].query_start, hits[0].query_end);
+    let primary_span = hits[0].query_span;
     if hits[1..]
         .iter()
-        .all(|h| spans_1based_overlap(primary_span, (h.query_start, h.query_end), 10))
+        .all(|h| spans1_overlap(primary_span, h.query_span, 10))
     {
         return;
     }
     let mut leaders: Vec<TransitiveClusterHit> = Vec::with_capacity(8);
     let mut rest: Vec<TransitiveClusterHit> = Vec::with_capacity(hits.len());
     for hit in hits.iter().cloned() {
-        let span = (hit.query_start, hit.query_end);
-        let span_len = usize::from(span.1.saturating_sub(span.0)).saturating_add(1);
+        let span = hit.query_span;
         if leaders.len() < 16
-            && span.1 >= span.0
-            && span_len >= 15
+            && span.len() >= 15
             && !leaders
                 .iter()
-                .any(|l| spans_1based_overlap((l.query_start, l.query_end), span, 10))
+                .any(|l| spans1_overlap(l.query_span, span, 10))
         {
             leaders.push(hit);
         } else {
@@ -2116,11 +2115,8 @@ fn extract_uncovered_domain_segments(
 ) -> Vec<(usize, usize)> {
     let mut covered = vec![false; query_len];
     for hit in hits {
-        if hit.query_start == 0 || hit.query_end < hit.query_start {
-            continue;
-        }
-        let s0 = usize::from(hit.query_start - 1).min(query_len);
-        let e0 = usize::from(hit.query_end).min(query_len);
+        let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
+        let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
         for slot in &mut covered[s0..e0] {
             *slot = true;
         }
@@ -2233,8 +2229,8 @@ fn finalize_multidomain_homolog_hits<F>(
     if hits.is_empty() || full_len < 60 {
         return;
     }
-    let top_s0 = usize::from(hits[0].query_start.saturating_sub(1));
-    let top_e0 = usize::from(hits[0].query_end).min(full_len);
+    let top_s0 = usize::from(hits[0].query_span.start_1based() - 1);
+    let top_e0 = usize::from(hits[0].query_span.end_1based()).min(full_len);
     if top_e0 > top_s0
         && top_s0 < MIN_UNCOVERED_DOMAIN_LEN
         && full_len.saturating_sub(top_e0) < MIN_UNCOVERED_DOMAIN_LEN
@@ -2255,15 +2251,15 @@ fn finalize_multidomain_homolog_hits<F>(
         let off_u16 = u16::try_from(seg_s0).unwrap_or(u16::MAX);
         for mut sh in sub_hits {
             sh.query_to_centroid.start_pos = sh.query_to_centroid.start_pos.saturating_add(off_u16);
-            sh.query_start = sh.query_start.saturating_add(off_u16);
-            sh.query_end = sh.query_end.saturating_add(off_u16);
+            let Some(shifted_span) = sh.query_span.checked_shift(off_u16) else {
+                continue;
+            };
+            sh.query_span = shifted_span;
             if sh.cov_query < params.min_cov {
                 continue;
             }
-            let sh_span = (sh.query_start, sh.query_end);
             let is_dup = hits.iter().any(|eh| {
-                eh.cluster_id == sh.cluster_id
-                    && spans_1based_overlap((eh.query_start, eh.query_end), sh_span, 10)
+                eh.cluster_id == sh.cluster_id && spans1_overlap(eh.query_span, shifted_span, 10)
             });
             if !is_dup {
                 hits.push(sh);
@@ -2672,8 +2668,10 @@ mod tests {
                 "Rebased query_to_centroid must decode exact repeat centroid from full query"
             );
         }
-        let mut spans: Vec<(u16, u16)> =
-            hits.iter().map(|h| (h.query_start, h.query_end)).collect();
+        let mut spans: Vec<(u16, u16)> = hits
+            .iter()
+            .map(|h| (h.query_span.start_1based(), h.query_span.end_1based()))
+            .collect();
         spans.sort_unstable();
         assert_eq!(spans, vec![(1, 56), (69, 124), (137, 192)]);
         Ok(())
@@ -2682,7 +2680,7 @@ mod tests {
     #[test]
     fn test_two_domain_fusion_homolog_search_recalls_short_secondary_domain() -> anyhow::Result<()>
     {
-        use super::{HomologSearchParams, VaultSearchExt, spans_1based_overlap};
+        use super::{HomologSearchParams, VaultSearchExt, spans1_overlap};
         use pvault_core::delta::decode_sequence;
         use pvault_core::types::{ClusterId, Residue, TopologyMode};
         use pvault_storage::backend::LocalMmapStorage;
@@ -2727,15 +2725,23 @@ mod tests {
             "Both DomA and short DomB must be recalled: {hits:?}"
         );
         assert_eq!(hits[0].cluster_id, ClusterId::new(0).expect("cid0"));
-        assert_eq!((hits[0].query_start, hits[0].query_end), (1, 200));
-        assert_eq!(hits[1].cluster_id, ClusterId::new(1).expect("cid1"));
-        assert_eq!((hits[1].query_start, hits[1].query_end), (213, 272));
-        assert!(
-            !spans_1based_overlap(
-                (hits[0].query_start, hits[0].query_end),
-                (hits[1].query_start, hits[1].query_end),
-                10,
+        assert_eq!(
+            (
+                hits[0].query_span.start_1based(),
+                hits[0].query_span.end_1based()
             ),
+            (1, 200)
+        );
+        assert_eq!(hits[1].cluster_id, ClusterId::new(1).expect("cid1"));
+        assert_eq!(
+            (
+                hits[1].query_span.start_1based(),
+                hits[1].query_span.end_1based()
+            ),
+            (213, 272)
+        );
+        assert!(
+            !spans1_overlap(hits[0].query_span, hits[1].query_span, 10),
             "DomA and DomB spans must be disjoint"
         );
         assert!(

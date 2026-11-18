@@ -186,7 +186,8 @@ pvault export-pdb \
 ## 7. ColabFold Monomer & Multimer Synthesis (`colabfold`) & MCP Server (`serve-mcp`)
 
 ```bash
-# Synthesize a ColabFold-compatible .tar.gz bundle (uniref.a3m, pair.a3m, pdb70.m8)
+# Synthesize a ColabFold-compatible .tar.gz bundle (uniref.a3m, pair.a3m, pdb70.m8;
+# --mode paired requires >= 2 FASTA chains and suppresses template search)
 pvault colabfold \
   --vault uniref30.pvault \
   --env-vault colabfold_envdb.pvault \

@@ -1162,8 +1162,8 @@ fn test_rm123_p3d_v3_gapped_structure_sifts_merge_and_domain_slice_roundtrip() {
             ..pvault_3d::HseSapInput::new(&recon1)
         });
     assert_eq!(hse_summary.disulfide_pairs.len(), 1);
-    assert_eq!(hse_summary.disulfide_pairs[0].res_i_1based, 56);
-    assert_eq!(hse_summary.disulfide_pairs[0].res_j_1based, 57);
+    assert_eq!(hse_summary.disulfide_pairs[0].res_i_1based.get(), 56);
+    assert_eq!(hse_summary.disulfide_pairs[0].res_j_1based.get(), 57);
     assert!(hse_summary.exposed_free_cysteines.is_empty());
 
     let dom_post = reader

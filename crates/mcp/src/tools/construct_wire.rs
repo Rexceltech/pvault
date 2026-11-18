@@ -74,13 +74,11 @@ pub(super) struct McpCleavageProfileWire {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) protease_site: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) cleavage_pos_1based: Option<u16>,
+    pub(super) cleavage_pos: Option<pvault_core::types::ConstructPos1>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) c_cleavage_pos_1based: Option<u16>,
-    pub(super) mature_start_1based: u16,
-    pub(super) mature_end_1based: u16,
-    pub(super) target_core_start_1based: u16,
-    pub(super) target_core_end_1based: u16,
+    pub(super) c_cleavage_pos: Option<pvault_core::types::ConstructPos1>,
+    pub(super) mature_span: Option<pvault_core::types::ConstructSpan1>,
+    pub(super) target_core_span: Option<pvault_core::types::ConstructSpan1>,
     pub(super) expressed_len: u16,
     pub(super) expressed_mw_da: f32,
     pub(super) expressed_pi: f32,
@@ -102,12 +100,10 @@ impl From<CleavageMatureProfileDto> for McpCleavageProfileWire {
         Self {
             detected_tags: p.detected_tags,
             protease_site: p.protease_site,
-            cleavage_pos_1based: p.cleavage_pos_1based,
-            c_cleavage_pos_1based: p.c_cleavage_pos_1based,
-            mature_start_1based: p.mature_start_1based,
-            mature_end_1based: p.mature_end_1based,
-            target_core_start_1based: p.target_core_start_1based,
-            target_core_end_1based: p.target_core_end_1based,
+            cleavage_pos: p.cleavage_pos,
+            c_cleavage_pos: p.c_cleavage_pos,
+            mature_span: p.mature_span,
+            target_core_span: p.target_core_span,
             expressed_len: p.expressed_len,
             expressed_mw_da: p.expressed_mw_da,
             expressed_pi: p.expressed_pi,
@@ -196,7 +192,7 @@ pub(super) struct McpChainViabilityWire {
     pub(super) neff: f32,
     pub(super) homolog_count: usize,
     pub(super) has_signal_peptide: bool,
-    pub(super) signal_peptide_cleavage_pos: Option<u16>,
+    pub(super) signal_peptide_cleavage_pos: Option<pvault_core::types::ConstructPos1>,
     pub(super) tm_helices: u8,
     pub(super) coiled_coils: u8,
     pub(super) longest_idr: u8,
@@ -226,7 +222,7 @@ pub(super) struct McpChainViabilityWire {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) putative_nglyc_positions: Vec<u16>,
+    pub(super) putative_nglyc_positions: Vec<pvault_core::types::ConstructPos1>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -688,13 +684,12 @@ mod tests {
         let poly = pvault_core::types::PolypeptideSlice::full_length(&seq);
         let mut crop = compute_soluble_core_crop(poly);
         crop.crop_applied = true;
-        crop.recommended_start_pos = 16;
-        crop.recommended_end_pos = 60;
+        crop.recommended_span = pvault_core::types::ConstructSpan1::from_raw_1based(16, 60);
         crop.removed_functional_motifs
             .push(RemovedFunctionalMotifDto {
                 motif_id: "myristoylation_n_gly".to_owned(),
                 name: "N-myristoylation".to_owned(),
-                span_1based: [1, 6],
+                span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 6).expect("1..=6"),
             });
         let chain = ChainViabilityDto {
             chain_id: 1,

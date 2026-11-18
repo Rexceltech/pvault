@@ -2071,9 +2071,15 @@ fn test_6s9z_reverse_tag_stripping_and_1m17_polymer_gap_geometry_coord_error() -
         let cspan = rep.canonical_span.expect("canonical_span");
         assert_eq!((cspan.start_1based(), cspan.end_1based()), (2, 60));
         assert_eq!(rep.seq_len, 59);
-        assert_eq!(rep.cofactor_contact_positions, vec![3, 4]);
-        assert_eq!(rep.pair_distances[0].r1, 3);
-        assert_eq!(rep.pair_distances[0].r2, 4);
+        assert_eq!(
+            rep.cofactor_contact_positions
+                .iter()
+                .map(|p| p.get())
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        assert_eq!(rep.pair_distances[0].r1.get(), 3);
+        assert_eq!(rep.pair_distances[0].r2.get(), 4);
     }
     let pdb_6s9z = svc.export_pdb_by_accession("6S9Z_A", 0)?;
     let first_atom_line = pdb_6s9z
@@ -2095,8 +2101,8 @@ fn test_6s9z_reverse_tag_stripping_and_1m17_polymer_gap_geometry_coord_error() -
         let cspan = ok_rep.canonical_span.expect("canonical_span");
         assert_eq!((cspan.start_1based(), cspan.end_1based()), (41, 85));
         assert_eq!(ok_rep.seq_len, 40);
-        assert_eq!(ok_rep.pair_distances[0].r1, 54);
-        assert_eq!(ok_rep.pair_distances[0].r2, 60);
+        assert_eq!(ok_rep.pair_distances[0].r1.get(), 54);
+        assert_eq!(ok_rep.pair_distances[0].r2.get(), 60);
 
         let gap_err = svc
             .measure_3d_by_accession_with_constellation(selector, pairs_in_gap.clone(), None)

@@ -240,6 +240,30 @@ struct ProjectedSeedRankKey {
     inv_chain_id: core::cmp::Reverse<u32>,
 }
 
+fn count_residue_multiset(seq: &[Residue]) -> [u32; 32] {
+    let mut counts = [0u32; 32];
+    for &r in seq {
+        if let Some(slot) = counts.get_mut(r.as_usize()) {
+            *slot += 1;
+        }
+    }
+    counts
+}
+
+fn residue_multiset_upper_matches(seq: &[Residue], query_counts: &[u32; 32]) -> usize {
+    let mut rem = *query_counts;
+    let mut upper = 0usize;
+    for &r in seq {
+        if let Some(slot) = rem.get_mut(r.as_usize())
+            && *slot > 0
+        {
+            *slot -= 1;
+            upper += 1;
+        }
+    }
+    upper
+}
+
 impl ProjectedQuery3DiSeed {
     #[inline]
     #[must_use]
@@ -252,10 +276,14 @@ impl ProjectedQuery3DiSeed {
         query_residues: &[Residue],
         candidate_cids: impl IntoIterator<Item = P3dChainId>,
     ) -> Option<Self> {
-        if query_residues.is_empty() {
+        let q_len = query_residues.len();
+        if q_len == 0 {
             return None;
         }
+        let min_aligned = (q_len * 70).div_ceil(100);
+        let query_counts = count_residue_multiset(query_residues);
         let p3d_view = p3d.index_view();
+        let chains = p3d_view.chains();
         let soa = p3d_view.soa_3d();
         let mut seen = HashSet::new();
         let mut best: Option<(ProjectedSeedRankKey, Vec<pvault_core::types::State3Di>)> = None;
@@ -264,58 +292,102 @@ impl ProjectedQuery3DiSeed {
             if !seen.insert(cid) {
                 continue;
             }
-            let Ok(seed_aa) = p3d.unpack_chain_residues(cid) else {
+            let c_idx = cid.get() as usize;
+            let Some(entry) = chains.get(c_idx) else {
                 continue;
             };
-            let Ok(seed_3di) = p3d.unpack_chain_3di(cid) else {
-                continue;
-            };
-            if seed_aa.is_empty() || seed_aa.len() != seed_3di.len() {
-                continue;
-            }
-            let proj = pvault_core::types::FrameProjection::<
-                pvault_core::types::ModelAtom,
-                pvault_core::types::Construct,
-            >::build(&seed_aa, query_residues);
-            let aligned_pairs = proj.aligned_pair_count();
-            if aligned_pairs == 0 {
-                continue;
-            }
-            let query_cov_pct = (aligned_pairs * 100) / query_residues.len();
-            if query_cov_pct < 70 {
-                continue;
-            }
-            let mut matches_1d = 0usize;
-            let mut projected = Vec::with_capacity(query_residues.len());
-            for (q_idx, &q_aa) in query_residues.iter().enumerate() {
-                if let Some(atom_pos) = proj.project_back_raw_0based(q_idx) {
-                    let a_idx = atom_pos.as_usize();
-                    if seed_aa[a_idx] == q_aa {
-                        matches_1d += 1;
-                    }
-                    projected.push(seed_3di[a_idx]);
-                } else {
-                    projected.push(pvault_core::types::State3Di::Unknown);
-                }
-            }
-            let pct_id_1d = (matches_1d * 100) / aligned_pairs;
-            if pct_id_1d < 50 {
+            let span_len = entry.span_len as usize;
+            if span_len < min_aligned {
                 continue;
             }
             let is_experimental = soa
-                .source(cid.get() as usize)
+                .source(c_idx)
                 .is_some_and(StructureSource::is_experimental);
-            let key = ProjectedSeedRankKey {
+            let max_pairs = span_len.min(q_len);
+            let max_key = ProjectedSeedRankKey {
+                matches_1d: max_pairs,
+                aligned_pairs: max_pairs,
+                is_experimental,
+                inv_chain_id: core::cmp::Reverse(cid.get()),
+            };
+            if best.as_ref().is_some_and(|(bk, _)| *bk >= max_key) {
+                continue;
+            }
+            let Ok(seed_aa) = p3d.unpack_chain_residues(cid) else {
+                continue;
+            };
+            if seed_aa.len() < min_aligned {
+                continue;
+            }
+            let upper_matches = residue_multiset_upper_matches(&seed_aa, &query_counts);
+            let comp_key = ProjectedSeedRankKey {
+                matches_1d: upper_matches,
+                aligned_pairs: seed_aa.len().min(q_len),
+                is_experimental,
+                inv_chain_id: core::cmp::Reverse(cid.get()),
+            };
+            if upper_matches * 100 < min_aligned * 50
+                || best.as_ref().is_some_and(|(bk, _)| *bk >= comp_key)
+            {
+                continue;
+            }
+            if let Some(cand) =
+                Self::evaluate_seed_candidate(p3d, cid, is_experimental, &seed_aa, query_residues)
+                && best.as_ref().is_none_or(|(bk, _)| cand.0 > *bk)
+            {
+                best = Some(cand);
+            }
+        }
+        best.map(|(_, v)| Self(v))
+    }
+
+    fn evaluate_seed_candidate(
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        cid: P3dChainId,
+        is_experimental: bool,
+        seed_aa: &[Residue],
+        query_residues: &[Residue],
+    ) -> Option<(ProjectedSeedRankKey, Vec<pvault_core::types::State3Di>)> {
+        let proj = pvault_core::types::FrameProjection::<
+            pvault_core::types::ModelAtom,
+            pvault_core::types::Construct,
+        >::build(seed_aa, query_residues);
+        let aligned_pairs = proj.aligned_pair_count();
+        if aligned_pairs == 0 || (aligned_pairs * 100) / query_residues.len() < 70 {
+            return None;
+        }
+        let mut matches_1d = 0usize;
+        for (q_idx, &q_aa) in query_residues.iter().enumerate() {
+            if let Some(atom_pos) = proj.project_back_raw_0based(q_idx)
+                && seed_aa[atom_pos.as_usize()] == q_aa
+            {
+                matches_1d += 1;
+            }
+        }
+        if (matches_1d * 100) / aligned_pairs < 50 {
+            return None;
+        }
+        let seed_3di = p3d.unpack_chain_3di(cid).ok()?;
+        if seed_3di.len() != seed_aa.len() {
+            return None;
+        }
+        let projected: Vec<pvault_core::types::State3Di> = (0..query_residues.len())
+            .map(|q_idx| {
+                proj.project_back_raw_0based(q_idx)
+                    .map_or(pvault_core::types::State3Di::Unknown, |ap| {
+                        seed_3di[ap.as_usize()]
+                    })
+            })
+            .collect();
+        Some((
+            ProjectedSeedRankKey {
                 matches_1d,
                 aligned_pairs,
                 is_experimental,
                 inv_chain_id: core::cmp::Reverse(cid.get()),
-            };
-            if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
-                best = Some((key, projected));
-            }
-        }
-        best.map(|(_, v)| Self(v))
+            },
+            projected,
+        ))
     }
 }
 
@@ -1413,56 +1485,64 @@ impl<S: VaultStorage> VaultService<S> {
             source_filter,
             max_templates,
         );
-        let mut search_seed =
-            self.resolve_query_3di_seed(p3d, q_id, query_residues, None, &direct_cids);
-        if matches!(search_seed, ColabFoldTemplateSearchSeed::SequenceOnly) {
-            search_seed =
-                self.resolve_audit_3di_seed_from_clusters(p3d, query_residues, matched_clusters);
+        let want_fallback_scan =
+            is_multimer || p3d.companion_p1d().index_view().syncmer_index().is_none();
+        if direct_cids.is_empty() && !want_fallback_scan {
+            return Vec::new();
         }
-        let seed_3di_slice = match search_seed {
-            ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
-                Some(states_3di.as_slice())
-            }
-            ColabFoldTemplateSearchSeed::SequenceOnly => None,
-        };
-        let mut candidates = p3d.evaluate_direct_template_candidates_with_3di(
-            query_residues,
-            seed_3di_slice,
-            &direct_cids,
-        );
+        let mut candidates =
+            p3d.evaluate_direct_template_candidates_with_3di(query_residues, None, &direct_cids);
         candidates.retain(|h| {
             h.cov_query >= 20 && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0)
         });
-        if candidates.is_empty()
-            && (matches!(
-                search_seed,
-                ColabFoldTemplateSearchSeed::StructuralProfile(_)
-            ) || p3d.companion_p1d().index_view().syncmer_index().is_none()
-                || is_multimer)
-        {
-            let limit = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
-            let query_input = match search_seed {
-                ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
-                    P3dStructuralQueryInput::BySequenceAnd3Di {
-                        residues: query_residues,
-                        states_3di: states_3di.as_slice(),
-                        query_frame: None,
-                    }
-                }
-                ColabFoldTemplateSearchSeed::SequenceOnly => {
-                    P3dStructuralQueryInput::BySequenceOnly {
-                        residues: query_residues,
-                    }
-                }
-            };
-            if let Ok(mut extra_hits) =
-                p3d.search_3di_homologs_with_filter(query_input, 0, limit, source_filter)
+        if candidates.is_empty() && want_fallback_scan {
+            let mut search_seed =
+                self.resolve_query_3di_seed(p3d, q_id, query_residues, None, &direct_cids);
+            if matches!(search_seed, ColabFoldTemplateSearchSeed::SequenceOnly) {
+                search_seed = self.resolve_audit_3di_seed_from_clusters(
+                    p3d,
+                    query_residues,
+                    matched_clusters,
+                );
+            }
+            if let ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) = search_seed
+                && !direct_cids.is_empty()
             {
-                extra_hits.retain(|h| {
+                candidates = p3d.evaluate_direct_template_candidates_with_3di(
+                    query_residues,
+                    Some(states_3di.as_slice()),
+                    &direct_cids,
+                );
+                candidates.retain(|h| {
                     h.cov_query >= 20
                         && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0)
                 });
-                candidates.extend(extra_hits);
+            }
+            if candidates.is_empty() {
+                let limit = NonZeroU32::new(8).unwrap_or(NonZeroU32::MIN);
+                let query_input = match search_seed {
+                    ColabFoldTemplateSearchSeed::StructuralProfile(ref states_3di) => {
+                        P3dStructuralQueryInput::BySequenceAnd3Di {
+                            residues: query_residues,
+                            states_3di: states_3di.as_slice(),
+                            query_frame: None,
+                        }
+                    }
+                    ColabFoldTemplateSearchSeed::SequenceOnly => {
+                        P3dStructuralQueryInput::BySequenceOnly {
+                            residues: query_residues,
+                        }
+                    }
+                };
+                if let Ok(mut extra_hits) =
+                    p3d.search_3di_homologs_with_filter(query_input, 0, limit, source_filter)
+                {
+                    extra_hits.retain(|h| {
+                        h.cov_query >= 20
+                            && (h.pct_id_1d >= 15 || h.pct_id_3di >= 25 || h.bit_score >= 25.0)
+                    });
+                    candidates.extend(extra_hits);
+                }
             }
         }
         let ranked = Self::rank_and_filter_template_candidates(candidates);
@@ -1477,17 +1557,26 @@ impl<S: VaultStorage> VaultService<S> {
         matched_clusters: &[TransitiveClusterHit],
     ) -> ColabFoldTemplateSearchSeed {
         let view = self.reader.index_view();
-        let mut candidate_cids: Vec<P3dChainId> = Vec::with_capacity(36);
+        let mut candidate_cids: Vec<P3dChainId> = Vec::with_capacity(8);
         for c_hit in matched_clusters.iter().take(4) {
             if let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(c_hit.centroid_seq_id) {
                 candidate_cids.push(p3d_entry.chain_id);
+                if candidate_cids.len() >= 8 {
+                    break;
+                }
             }
-            for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(8) {
+            for raw_sid in view.cluster_seq_id_range(c_hit.cluster_id).take(4) {
                 if let Some(sid) = pvault_core::types::SeqId::new(raw_sid)
                     && let Some(p3d_entry) = self.resolve_p3d_chain_for_seq(sid)
                 {
                     candidate_cids.push(p3d_entry.chain_id);
+                    if candidate_cids.len() >= 8 {
+                        break;
+                    }
                 }
+            }
+            if candidate_cids.len() >= 8 {
+                break;
             }
         }
         match ProjectedQuery3DiSeed::select_best(p3d, query_residues, candidate_cids) {
@@ -1589,8 +1678,14 @@ impl<S: VaultStorage> VaultService<S> {
             return false;
         }
 
-        let t_start = hit.target_start.clamp(1, chain_entry.span_len);
-        let t_end = hit.target_end.clamp(t_start, chain_entry.span_len);
+        let t_start = hit
+            .target_span
+            .start_1based()
+            .clamp(1, chain_entry.span_len);
+        let t_end = hit
+            .target_span
+            .end_1based()
+            .clamp(t_start, chain_entry.span_len);
 
         let want_cif = state.template_mode == ColabFoldTemplateMode::M8AndCif
             && (state.bundle.admitted_cif_templates.contains(&template_id)
@@ -1637,8 +1732,8 @@ impl<S: VaultStorage> VaultService<S> {
         let fident = f64::from(hit.matches_1d) / f64::from(aln_len);
         let mismatches = hit.mismatches_1d;
         let gap_opens = hit.gap_opens;
-        let q_start = hit.query_start.max(1);
-        let q_end = hit.query_end.max(q_start);
+        let q_start = hit.query_span.start_1based();
+        let q_end = hit.query_span.end_1based();
 
         let _ = writeln!(
             state.m8_text,
@@ -2102,10 +2197,8 @@ mod tests {
             pct_id_3di: 80,
             cov_query: 95,
             cov_target: 95,
-            query_start: 1,
-            query_end: 50,
-            target_start: 1,
-            target_end: 50,
+            query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 50).expect("span"),
+            target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, 50).expect("span"),
             aln_len: 50,
             matches_1d: 40,
             mismatches_1d: 10,
@@ -2153,10 +2246,8 @@ mod tests {
             pct_id_3di: 85,
             cov_query: 90,
             cov_target: 90,
-            query_start: 1,
-            query_end: 100,
-            target_start: 1,
-            target_end: 100,
+            query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 100).expect("span"),
+            target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, 100).expect("span"),
             aln_len: 100,
             matches_1d: 85,
             mismatches_1d: 15,
@@ -2314,10 +2405,10 @@ mod tests {
             pct_id_3di: 85,
             cov_query: 60,
             cov_target: 60,
-            query_start: q_start,
-            query_end: q_end,
-            target_start: t_start,
-            target_end: t_end,
+            query_span: pvault_core::types::ConstructSpan1::from_raw_1based(q_start, q_end)
+                .expect("query span"),
+            target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(t_start, t_end)
+                .expect("target span"),
             aln_len: u32::from(len),
             matches_1d: (len * 85) / 100,
             mismatches_1d: len.saturating_sub((len * 85) / 100),
@@ -2594,10 +2685,10 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(
             (
-                hits[0].query_start,
-                hits[0].query_end,
-                hits[0].target_start,
-                hits[0].target_end,
+                hits[0].query_span.start_1based(),
+                hits[0].query_span.end_1based(),
+                hits[0].target_span.start_1based(),
+                hits[0].target_span.end_1based(),
                 hits[0].aln_len,
                 hits[0].matches_1d,
                 hits[0].mismatches_1d,

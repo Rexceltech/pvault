@@ -16,8 +16,8 @@ use pvault_3d::nerf::{
 };
 use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::types::{
-    ByteExtent, CanonicalSpan1, CofactorCode, P3dChainId, PolymerGapRun, Residue, State3Di,
-    canonicalize_polymer_gap_runs, polymer_offset_0based_slice,
+    ByteExtent, Canonical, CanonicalPos1, CanonicalSpan1, CofactorCode, P3dChainId, PolymerGapRun,
+    Residue, State3Di, canonicalize_polymer_gap_runs, polymer_offset_0based_slice,
 };
 
 enum FullChainAtomsState {
@@ -165,8 +165,8 @@ fn measure_requested_contact_pairs(
         let cb_rounded = (cb_dist * 1000.0).round() / 1000.0;
 
         pair_distances.push(ResidueContactMeasurementDto {
-            r1: pair.r1.get(),
-            r2: pair.r2.get(),
+            r1: pair.r1,
+            r2: pair.r2,
             anchor_blocks_decoded: [
                 state0.anchor_block_index(r1_0),
                 state0.anchor_block_index(r2_0),
@@ -290,7 +290,7 @@ pub fn evaluate_3d_geometry_report_rebased(
             raw_cofactor_contacts_0based: input.raw_cofactor_contacts_0based,
         });
     let (_, spatial_summary) =
-        pvault_3d::compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        pvault_3d::compute_spatial_conservation_hse_sap_in::<Canonical>(&HseSapInput {
             residues: Some(input.seq_residues),
             col_entropies: input.col_entropies,
             motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
@@ -301,13 +301,17 @@ pub fn evaluate_3d_geometry_report_rebased(
             },
             ..HseSapInput::new(full_atoms0)
         });
-    let cofactor_contact_positions: Vec<u16> = input
+    let cofactor_contact_positions: Vec<CanonicalPos1> = input
         .raw_cofactor_contacts_0based
         .iter()
         .copied()
         .filter(|&r| usize::from(r) < seq_len)
-        .map(|r| {
-            canonical_pos_1based_at(input.origin_0based, canon_gap_runs.as_ref(), usize::from(r))
+        .filter_map(|r| {
+            CanonicalPos1::new(canonical_pos_1based_at(
+                input.origin_0based,
+                canon_gap_runs.as_ref(),
+                usize::from(r),
+            ))
         })
         .collect();
     let bound_cofactors = input
@@ -576,8 +580,8 @@ mod tests {
             &[p_first_last],
         )?;
         assert_eq!(report.pair_distances.len(), 1);
-        assert_eq!(report.pair_distances[0].r1, 1);
-        assert_eq!(report.pair_distances[0].r2, 6);
+        assert_eq!(report.pair_distances[0].r1.get(), 1);
+        assert_eq!(report.pair_distances[0].r2.get(), 6);
         assert_eq!(report.pair_distances[0].anchor_blocks_decoded, [0, 0]);
         assert!(report.pair_distances[0].ca_ca_angstroms > 0.0);
 
@@ -652,9 +656,17 @@ mod tests {
             report.canonical_span,
             CanonicalSpan1::from_raw_1based(695, 712)
         );
-        assert_eq!(report.pair_distances[0].r1, 695);
-        assert_eq!(report.pair_distances[0].r2, 707);
-        assert_eq!(report.cofactor_contact_positions, vec![695, 707]);
+        assert_eq!(report.pair_distances[0].r1.get(), 695);
+        assert_eq!(report.pair_distances[0].r2.get(), 707);
+        assert_eq!(
+            report
+                .cofactor_contact_positions
+                .iter()
+                .copied()
+                .map(CanonicalPos1::get)
+                .collect::<Vec<_>>(),
+            vec![695, 707]
+        );
         Ok(())
     }
 }

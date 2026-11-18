@@ -79,9 +79,10 @@ fn write_lookup_records(
                     },
                     ToOwned::to_owned,
                 );
-                let span_str = rec
-                    .aligned_span
-                    .map_or_else(|| "-".to_string(), |s| format!("{}-{}", s.start, s.end));
+                let span_str = rec.aligned_span.map_or_else(
+                    || "-".to_string(),
+                    |s| format!("{}-{}", s.start_1based(), s.end_1based()),
+                );
                 let desc_suffix = if rec.description.is_empty() {
                     String::new()
                 } else {
@@ -112,9 +113,10 @@ fn write_lookup_records(
         }
         CliLookupFormat::Tsv => {
             for rec in records {
-                let span_str = rec
-                    .aligned_span
-                    .map_or_else(|| "-".to_string(), |s| format!("{}-{}", s.start, s.end));
+                let span_str = rec.aligned_span.map_or_else(
+                    || "-".to_string(),
+                    |s| format!("{}-{}", s.start_1based(), s.end_1based()),
+                );
                 writeln!(
                     out,
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",

@@ -609,8 +609,8 @@ fn test_3d_14_cross_strand_non_bonded_cysteines_vs_true_disulfides() {
         Some(CysRedoxState::DisulfideBridged)
     );
     assert_eq!(summary.disulfide_pairs.len(), 1);
-    assert_eq!(summary.disulfide_pairs[0].res_i_1based, 11);
-    assert_eq!(summary.disulfide_pairs[0].res_j_1based, 15);
+    assert_eq!(summary.disulfide_pairs[0].res_i_1based.get(), 11);
+    assert_eq!(summary.disulfide_pairs[0].res_j_1based.get(), 15);
     assert!((summary.disulfide_pairs[0].cb_distance_a - 3.90).abs() < 0.02);
     assert!((summary.disulfide_pairs[0].ca_distance_a - 5.60).abs() < 0.02);
 
@@ -660,10 +660,9 @@ fn test_3d_14_cross_strand_non_bonded_cysteines_vs_true_disulfides() {
         .disulfide_pairs
         .iter()
         .map(|p| {
-            (
-                p.res_i_1based.min(p.res_j_1based),
-                p.res_i_1based.max(p.res_j_1based),
-            )
+            let i = p.res_i_1based.get();
+            let j = p.res_j_1based.get();
+            (i.min(j), i.max(j))
         })
         .collect();
     pairs.sort_unstable();
@@ -916,13 +915,13 @@ fn test_3d_13_15a_debye_huckel_electrostatics_long_range_contribution() {
     let phi_res1_2k = sum_2k
         .electrostatic_patches
         .iter()
-        .find(|p| p.residue_1based == 1)
+        .find(|p| p.residue_1based.get() == 1)
         .unwrap()
         .potential_phi;
     let phi_res1_3k = sum_3k
         .electrostatic_patches
         .iter()
-        .find(|p| p.residue_1based == 1)
+        .find(|p| p.residue_1based.get() == 1)
         .unwrap()
         .potential_phi;
     assert!(
@@ -1098,7 +1097,14 @@ fn test_wave3_metal_coordination_flz1_1jm7_1rmd_1aay_vs_1epg_disulfide_control()
     let (flz_spots, flz_sum) =
         compute_spatial_conservation_hse_and_sap(&flz_atoms, Some(&flz_seq), None);
     assert_eq!(flz_sum.metal_coordinated_cysteines_count, 4);
-    assert_eq!(flz_sum.metal_coordinated_residues, vec![3, 6, 26, 30]);
+    assert_eq!(
+        flz_sum
+            .metal_coordinated_residues
+            .iter()
+            .map(|p| p.get())
+            .collect::<Vec<_>>(),
+        vec![3, 6, 26, 30]
+    );
     assert!(flz_sum.exposed_free_cysteines.is_empty());
     assert!(flz_sum.disulfide_pairs.is_empty());
     for &idx in &[2usize, 5, 25, 29] {
@@ -1135,7 +1141,14 @@ fn test_wave3_metal_coordination_flz1_1jm7_1rmd_1aay_vs_1epg_disulfide_control()
     let (_, ring_sum) =
         compute_spatial_conservation_hse_and_sap(&ring_atoms, Some(&ring_seq), None);
     assert_eq!(ring_sum.metal_coordinated_cysteines_count, 4);
-    assert_eq!(ring_sum.metal_coordinated_residues, vec![2, 5, 22, 25]);
+    assert_eq!(
+        ring_sum
+            .metal_coordinated_residues
+            .iter()
+            .map(|p| p.get())
+            .collect::<Vec<_>>(),
+        vec![2, 5, 22, 25]
+    );
     assert!(ring_sum.exposed_free_cysteines.is_empty());
 }
 
@@ -1162,7 +1175,14 @@ fn test_wave3_metal_coordination_1rmd_nd1_1aay_ne2_and_1epg_disulfide_control() 
     rmd_atoms[21] = build_engh_huber_metal_ligand_frame(zn, tet_dirs[3], 3.40, 0.45);
     let (_, rmd_sum) = compute_spatial_conservation_hse_and_sap(&rmd_atoms, Some(&rmd_seq), None);
     assert_eq!(rmd_sum.metal_coordinated_cysteines_count, 3);
-    assert_eq!(rmd_sum.metal_coordinated_residues, vec![3, 6, 19, 22]);
+    assert_eq!(
+        rmd_sum
+            .metal_coordinated_residues
+            .iter()
+            .map(|p| p.get())
+            .collect::<Vec<_>>(),
+        vec![3, 6, 19, 22]
+    );
 
     // 4. `Zif268` (`1AAY` beta-beta-alpha `C2-H2`: `C-x(2)-C-x(12)-H-x(3)-H`, distal NE2 His at r_CB = 5.55 Å)
     let mut zif_seq = vec![Residue::A; 26];
@@ -1178,7 +1198,11 @@ fn test_wave3_metal_coordination_1rmd_nd1_1aay_ne2_and_1epg_disulfide_control() 
     let (_, zif_sum) = compute_spatial_conservation_hse_and_sap(&zif_atoms, Some(&zif_seq), None);
     assert_eq!(zif_sum.metal_coordinated_cysteines_count, 2);
     assert_eq!(
-        zif_sum.metal_coordinated_residues,
+        zif_sum
+            .metal_coordinated_residues
+            .iter()
+            .map(|p| p.get())
+            .collect::<Vec<_>>(),
         vec![3, 6, 19, 23],
         "Both Cys (3, 6) and distal NE2 His (19, 23) must be recorded in metal_coordinated_residues"
     );
@@ -1503,7 +1527,7 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
         PerResidue3dQuality::Unannotated,
     );
     assert!(
-        unannot_serp.iter().all(|p| p.start_1based < 26),
+        unannot_serp.iter().all(|p| p.span.start_1based() < 26),
         "Unexpected loop #4 in unannotated top-3: {unannot_serp:?}"
     );
 
@@ -1518,7 +1542,7 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
         PerResidue3dQuality::ExperimentalHalfBFactor(&loop4_mobile),
     );
     assert!(
-        mobile_serp.iter().any(|p| p.start_1based == 26),
+        mobile_serp.iter().any(|p| p.span.start_1based() == 26),
         "Hypermobile loop #4 (pos 26..28) must rank into top-3 SERp patches: {mobile_serp:?}"
     );
 
@@ -1535,11 +1559,7 @@ fn test_rm120_carugo_argos_bfactor_zscore_serp_monotonicity_and_color_parity() {
     assert_eq!(b_factor_rgba(80.0), [0.937, 0.267, 0.267, 1.0]);
 }
 
-/// Wave 4 (`INV-WAVE4-APO-METAL-CYS-MASK-2`): Apo-relaxed `FLZ1` (`4/4` Cys) and `FLZ13` (`5` Zn-knuckle
-/// Cys `[154, 155, 157, 176, 180]`) receive `CysRedoxState::MetalCoordinated` and `sap_8a == 0.0` via
-/// `motif_metal_ligand_mask`, while leaving non-knuckle `C87` and `C194` on `FLZ13` exposed.
-#[test]
-fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
+fn assert_apo_flz1_metal_cys_zero_sap() {
     let flz1_seq: Vec<Residue> = concat!(
         "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
         "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
@@ -1577,7 +1597,11 @@ fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
     });
     assert_eq!(flz1_sum.metal_coordinated_cysteines_count, 4);
     assert_eq!(
-        flz1_sum.metal_coordinated_residues,
+        flz1_sum
+            .metal_coordinated_residues
+            .iter()
+            .map(|p| p.get())
+            .collect::<Vec<_>>(),
         vec![101, 104, 124, 128]
     );
     assert!(flz1_sum.exposed_free_cysteines.is_empty());
@@ -1595,9 +1619,17 @@ fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
         !flz1_sum
             .surface_aggregation_patches
             .iter()
-            .any(|p| p.residue_1based == 104),
+            .any(|p| p.residue_1based.get() == 104),
         "Cys104 must never be flagged as a surface SAP patch"
     );
+}
+
+/// Wave 4 (`INV-WAVE4-APO-METAL-CYS-MASK-2`): Apo-relaxed `FLZ1` (`4/4` Cys) and `FLZ13` (`5` Zn-knuckle
+/// Cys `[154, 155, 157, 176, 180]`) receive `CysRedoxState::MetalCoordinated` and `sap_8a == 0.0` via
+/// `motif_metal_ligand_mask`, while leaving non-knuckle `C87` and `C194` on `FLZ13` exposed.
+#[test]
+fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
+    assert_apo_flz1_metal_cys_zero_sap();
 
     // FLZ13 (222 aa): Wave 6 mononuclear K = 4 non-vicinal Zn-knuckle Cys [154, 157, 176, 180] masked;
     // even if a 5th mononuclear candidate [155] lies within d_Cb <= 8.0 A of 4 already-coordinated donors,
@@ -1636,13 +1668,17 @@ fn test_wave4_apo_relaxed_flz1_and_flz13_metal_cys_mask_and_sap_zeroing() {
     });
     assert_eq!(flz13_sum.metal_coordinated_cysteines_count, 4);
     assert_eq!(
-        flz13_sum.metal_coordinated_residues,
+        flz13_sum
+            .metal_coordinated_residues
+            .iter()
+            .map(|p| p.get())
+            .collect::<Vec<_>>(),
         vec![154, 157, 176, 180]
     );
     let exposed_pos: Vec<u16> = flz13_sum
         .exposed_free_cysteines
         .iter()
-        .map(|e| e.residue_1based)
+        .map(|e| e.residue_1based.get())
         .collect();
     assert_eq!(exposed_pos, vec![87, 155, 194]);
 }

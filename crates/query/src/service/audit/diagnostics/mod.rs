@@ -18,6 +18,7 @@ use one_d_and_topology::{
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
 };
+use pvault_core::types::ConstructSpan1;
 use surface_and_evolution::{
     append_chain_evolutionary_diagnostics, append_chain_surface_and_cys_diagnostics,
 };
@@ -27,7 +28,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) is_multimer: bool,
     pub(super) include_rescue: bool,
-    pub(super) nglyc_spans: &'a [[u16; 2]],
+    pub(super) nglyc_spans: &'a [ConstructSpan1],
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) post_sp_cys_count: u16,
     pub(super) fitness_abstained_pct_id: Option<f32>,
@@ -106,7 +107,7 @@ pub(super) fn reconcile_two_slice_chain_diagnostics(
                 && c.construct_state.is_none()
                 && c.code == r.code
                 && c.severity == r.severity
-                && c.span_1based == r.span_1based
+                && c.span == r.span
                 && c.message == r.message
                 && c.remediation == r.remediation
         });
@@ -150,15 +151,11 @@ pub(super) fn reconcile_two_slice_chain_diagnostics(
 pub(super) fn make_chain_pass_diagnostic(
     chain: &ChainViabilityDto,
     category: ConstructDiagnosticCategory,
-    span_1based: Option<[u16; 2]>,
+    span: Option<ConstructSpan1>,
     code: &str,
     message: String,
 ) -> ConstructDiagnosticItemDto {
-    let resolved_span = span_1based.or_else(|| {
-        let cp = &chain.cleavage_profile;
-        (cp.mature_end_1based >= cp.mature_start_1based && cp.mature_end_1based >= 1)
-            .then_some([cp.mature_start_1based, cp.mature_end_1based])
-    });
+    let resolved_span = span.or(chain.cleavage_profile.mature_span);
     ConstructDiagnosticItemDto::for_chain(
         chain,
         ConstructDiagnosticSeverity::Pass,

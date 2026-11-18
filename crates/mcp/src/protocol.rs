@@ -698,7 +698,7 @@ pub struct EvaluateConstructParams {
     #[serde(default)]
     pub construct_seqs: Option<Vec<String>>,
     #[serde(default)]
-    pub scan_mutagenesis_span: Option<[u16; 2]>,
+    pub scan_mutagenesis_span: Option<pvault_core::types::MutagenesisSpanInput>,
     #[serde(default)]
     pub output_path: Option<String>,
     #[serde(rename = "where", default)]
@@ -1189,7 +1189,22 @@ fn schema_evaluate_construct() -> Value {
                 "fasta_query": { "type": "string", "description": "Monomer/multimer FASTA." },
                 "pairing_strategy": { "type": "string", "enum": ["greedy", "best", "operon"], "description": "Multimer pairing." },
                 "construct_seqs": { "type": "array", "description": "<=128 batch constructs." },
-                "scan_mutagenesis_span": { "type": "array", "description": "1-based [start, end] DMS span (construct or centroid, <=64)." },
+                "scan_mutagenesis_span": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": { "start": { "type": "integer" }, "end": { "type": "integer" } },
+                            "required": ["start", "end"]
+                        },
+                        {
+                            "type": "array",
+                            "items": { "type": "integer" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        }
+                    ],
+                    "description": "1-based {start,end} or [start,end] DMS span (<=64)."
+                },
                 "output_path": { "type": "string", "description": "Full report JSON path." },
                 "where": { "type": "string", "description": "WHERE filter or @h_xxxx." },
                 "include_epistasis": { "type": "boolean", "description": "Include MI_APC couplings." },

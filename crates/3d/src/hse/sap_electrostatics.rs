@@ -13,12 +13,12 @@ use super::propka_pi::compute_propka_lite_3d_pi;
 use crate::nerf::{BackboneResidueAtoms, PolymerGapRun, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, resolve_residue_cb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
-use pvault_core::types::Residue;
+use pvault_core::types::{ModelAtom, Residue};
 
 pub(super) struct SapAndElectrostaticsOutcome {
     pub(super) sap_scores: Vec<f32>,
     pub(super) folded_surface_residues_count: u16,
-    pub(super) electrostatic_patches: Vec<ElectrostaticPatchDto>,
+    pub(super) electrostatic_patches: Vec<ElectrostaticPatchDto<ModelAtom>>,
     pub(super) electrostatic_patch_total_count: u16,
     pub(super) dipole_moment_debye: f32,
     pub(super) dipole_per_100aa: f32,
@@ -254,7 +254,7 @@ struct ElectrostaticPatchDipoleInput<'a> {
 }
 
 struct ElectrostaticDipoleOutcome {
-    patches: Vec<ElectrostaticPatchDto>,
+    patches: Vec<ElectrostaticPatchDto<ModelAtom>>,
     total_count: u16,
     dipole_moment_debye: f32,
     dipole_per_100aa: f32,
@@ -475,7 +475,7 @@ fn merge_domak_packed_dipole_segments(
     segments: &mut [DipoleStructuredSegment],
     frames: &[ResidueHseFrame],
     structured_flags: &[bool],
-    tagged_patches: &mut [(u16, ElectrostaticPatchDto)],
+    tagged_patches: &mut [(u16, ElectrostaticPatchDto<ModelAtom>)],
 ) {
     let k = segments.len();
     let has_same_compartment_pair = segments
@@ -557,7 +557,7 @@ fn update_best_domain_dipole(
 
 fn partition_structured_dipole_segments(
     input: &ElectrostaticPatchDipoleInput<'_>,
-    tagged_patches: &mut Vec<(u16, ElectrostaticPatchDto)>,
+    tagged_patches: &mut Vec<(u16, ElectrostaticPatchDto<ModelAtom>)>,
 ) -> Vec<DipoleStructuredSegment> {
     let n = input.frames.len();
     let mut segments: Vec<DipoleStructuredSegment> = Vec::with_capacity(2);
@@ -628,9 +628,7 @@ fn partition_structured_dipole_segments(
             tagged_patches.push((
                 seg_id,
                 ElectrostaticPatchDto {
-                    residue_1based: input
-                        .coord_mode
-                        .atom_to_pos_1based(input.polymer_gap_runs, i),
+                    residue_1based: input.coord_mode.atom_to_pos1(input.polymer_gap_runs, i),
                     residue: input.seq[i].to_char(),
                     potential_phi: phi_val,
                     polarity,
@@ -650,7 +648,7 @@ fn partition_structured_dipole_segments(
 fn collect_electrostatic_patches_and_dipole(
     input: &ElectrostaticPatchDipoleInput<'_>,
 ) -> ElectrostaticDipoleOutcome {
-    let mut tagged_patches: Vec<(u16, ElectrostaticPatchDto)> = Vec::new();
+    let mut tagged_patches: Vec<(u16, ElectrostaticPatchDto<ModelAtom>)> = Vec::new();
     let mut segments = partition_structured_dipole_segments(input, &mut tagged_patches);
 
     merge_domak_packed_dipole_segments(

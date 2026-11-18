@@ -16,15 +16,16 @@ use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::packed::packed_5bit_byte_len;
 pub use pvault_core::types::RawP3dColumnStats;
 use pvault_core::types::{
-    CanonicalSpan0, CanonicalSpan1, CofactorCode, ConformationStateRole, ExperimentalResolution,
-    LicenseKind, ModelAtomPos1, P3dChainId, P3dSectionKind, PROVENANCE_BLOCK_OFFSET,
-    PV3D_SIDECAR_MAGIC, PolymerGapRun, ProvenanceView, RawConformationEntry, RawP3dChainEntry,
-    RawSectionDescriptor, Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SequenceTermini,
-    SidecarHeader, SidecarKind, SoaStructure3dView, State3Di, StructureSource, TaxId,
-    UNANNOTATED_PLDDT_SENTINEL, canonicalize_polymer_gap_runs,
-    dequantize_experimental_bfactor_half, expected_legacy_soa_structure3d_byte_len,
-    expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len, polymer_offset_0based_slice,
-    translate_canonical_1based_exact, translate_canonical_1based_modeled_subspan,
+    Canonical, CanonicalPos1, CanonicalSpan0, CanonicalSpan1, CofactorCode, ConformationStateRole,
+    ConstructSpan1, ExperimentalResolution, LicenseKind, ModelAtomSpan1, P3dChainId,
+    P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PV3D_SIDECAR_MAGIC, PolymerGapRun, ProvenanceView,
+    RawConformationEntry, RawP3dChainEntry, RawSectionDescriptor, Residue,
+    STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SequenceTermini, SidecarHeader, SidecarKind,
+    SoaStructure3dView, State3Di, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
+    canonicalize_polymer_gap_runs, dequantize_experimental_bfactor_half,
+    expected_legacy_soa_structure3d_byte_len, expected_soa_structure3d_byte_len,
+    is_valid_soa_section4_tail_len, polymer_offset_0based_slice, translate_canonical_1based_exact,
+    translate_canonical_1based_modeled_subspan,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,36 +54,36 @@ impl StoredEnsemble3D {
     }
 }
 
-/// Validated 1-based residue coordinate pair (`1..=seq_len`) for local `NeRF` 3D contact/distance measurement (`INV-GEOM-PAIRS-1BASED-1`).
+/// Validated 1-based canonical residue coordinate pair (`>= 1`) for local `NeRF` 3D contact/distance measurement (`INV-GEOM-PAIRS-1BASED-1`, `INV-GEOM-COORD-PROJECTION-1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidueContactQuery {
-    pub r1: ModelAtomPos1,
-    pub r2: ModelAtomPos1,
+    pub r1: CanonicalPos1,
+    pub r2: CanonicalPos1,
 }
 
 impl ResidueContactQuery {
     #[inline]
     #[must_use]
-    pub const fn new(r1: ModelAtomPos1, r2: ModelAtomPos1) -> Self {
+    pub const fn new(r1: CanonicalPos1, r2: CanonicalPos1) -> Self {
         Self { r1, r2 }
     }
 
-    /// Constructs a validated `1-based` residue contact query (`r1 >= 1 && r2 >= 1`).
+    /// Constructs a validated `1-based` canonical residue contact query (`r1 >= 1 && r2 >= 1`).
     #[inline]
     #[must_use]
     pub const fn from_1based(r1: u16, r2: u16) -> Option<Self> {
-        match (ModelAtomPos1::new(r1), ModelAtomPos1::new(r2)) {
+        match (CanonicalPos1::new(r1), CanonicalPos1::new(r2)) {
             (Some(p1), Some(p2)) => Some(Self { r1: p1, r2: p2 }),
             _ => None,
         }
     }
 }
 
-/// Local `NeRF` segment distance measurement for a single `1-based` residue pair (`r1, r2` in `1..=seq_len`).
+/// Local `NeRF` segment distance measurement for a single `1-based` canonical residue pair (`r1, r2`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResidueContactMeasurementDto {
-    pub r1: u16,
-    pub r2: u16,
+    pub r1: CanonicalPos1,
+    pub r2: CanonicalPos1,
     pub anchor_blocks_decoded: [usize; 2],
     pub ca_ca_angstroms: f32,
     pub cb_cb_angstroms: f32,
@@ -181,15 +182,15 @@ pub struct Geometry3dReportDto {
     pub state3di_prefix_32: String,
     pub conformation_comparison: Option<ConformationComparisonDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spatial_conservation: Option<SpatialConservationSummaryDto>,
+    pub spatial_conservation: Option<SpatialConservationSummaryDto<Canonical>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bound_cofactors: Vec<String>,
     /// `1-based` canonical residue positions (`origin_0based + polymer_offset_0based(canon_gap_runs, atom_idx0) + 1`)
     /// on the resolved 3D chain within `<= 4.5 Å` of any bound cofactor (`INV-GEOM-COORD-PROJECTION-1`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cofactor_contact_positions: Vec<u16>,
+    pub cofactor_contact_positions: Vec<CanonicalPos1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub constellation_matches: Vec<pvault_3d::ConstellationConstraintMatchDto>,
+    pub constellation_matches: Vec<pvault_3d::ConstellationConstraintMatchDto<Canonical>>,
     /// Canonicalized polymer chain-break & missing-density runs (`1 <= atom_idx < seq_len`,
     /// omitted when empty) mapping `ModelAtomIdx0` indices onto polymer offsets (`INV-3D-4SURFACE-PARITY-7`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -917,10 +918,8 @@ pub struct P3dStructuralSearchHitDto {
     pub pct_id_3di: u8,
     pub cov_query: u8,
     pub cov_target: u8,
-    pub query_start: u16,
-    pub query_end: u16,
-    pub target_start: u16,
-    pub target_end: u16,
+    pub query_span: ConstructSpan1,
+    pub target_span: ModelAtomSpan1,
     #[serde(skip)]
     pub aln_len: u32,
     #[serde(skip)]

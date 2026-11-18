@@ -1058,7 +1058,7 @@ fn build_cli_audit_report_and_json(
         }
         None => None,
     };
-    let dms_span_1idx = match args.dms_window.as_deref() {
+    let dms_span = match args.dms_window.as_deref() {
         Some(win_spec) => Some(parse_dms_window_spec(win_spec)?),
         None => None,
     };
@@ -1070,7 +1070,7 @@ fn build_cli_audit_report_and_json(
     );
 
     let inline_top_k = args.top_k.clamp(1, 64);
-    let dms_top_k = (args.output.is_some() && dms_span_1idx.is_some())
+    let dms_top_k = (args.output.is_some() && dms_span.is_some())
         .then_some(usize::from(MAX_DMS_WINDOW_COLS) * 19);
 
     let audit_report = service.audit_construct(&pvault_query::service::ConstructAuditQuery {
@@ -1087,7 +1087,7 @@ fn build_cli_audit_report_and_json(
         include_epistasis: true,
         include_rescue: args.include_rescue,
         batch_construct_seqs: batch_seqs.as_deref(),
-        dms_span_1idx,
+        dms_span,
     })?;
 
     let resolved_cid = infer_cli_audit_cluster_id(explicit_cid, &audit_report);
@@ -1192,7 +1192,7 @@ fn attach_cli_hoisted_suite(
         }
         None => None,
     };
-    let dms_span_1idx = match dms_window {
+    let dms_span = match dms_window {
         Some(win_spec) => Some(parse_dms_window_spec(win_spec)?),
         None => None,
     };
@@ -1205,7 +1205,7 @@ fn attach_cli_hoisted_suite(
         base_residues: base_res.as_deref(),
         include_single_fitness: base_res.is_some(),
         batch_construct_seqs: batch_seqs.as_deref(),
-        dms_span_1idx,
+        dms_span,
         dms_top_k,
     })?;
     if let (Some(obj), Some(suite_obj)) = (
@@ -1420,7 +1420,9 @@ fn append_audit_chain_text(
             .map(|m| {
                 format!(
                     "{} ({}..={})",
-                    m.motif_id, m.span_1based[0], m.span_1based[1]
+                    m.motif_id,
+                    m.span.start_1based(),
+                    m.span.end_1based()
                 )
             })
             .collect::<Vec<_>>()
@@ -1469,7 +1471,8 @@ fn append_audit_chain_text(
         out,
         "  Construct Topology: has_signal_peptide={} cleavage_pos={:?} tm_helices={} coiled_coils={} longest_idr={}",
         ch.has_signal_peptide,
-        ch.signal_peptide_cleavage_pos,
+        ch.signal_peptide_cleavage_pos
+            .map(pvault_core::types::Pos1::get),
         ch.tm_helices,
         ch.coiled_coils,
         ch.longest_idr,
@@ -1519,10 +1522,12 @@ fn append_cleavage_profile_text(
     } else {
         cp.detected_tags.join(" + ")
     };
-    let m_s = cp.mature_start_1based;
-    let m_e = cp.mature_end_1based;
-    let c_s = cp.target_core_start_1based;
-    let c_e = cp.target_core_end_1based;
+    let (m_s, m_e) = cp
+        .mature_span
+        .map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
+    let (c_s, c_e) = cp
+        .target_core_span
+        .map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
     if let Some(ref ps) = cp.protease_site {
         let _ = writeln!(
             out,
@@ -1543,15 +1548,20 @@ fn append_dms_window_text(
 ) {
     use std::fmt::Write as _;
 
-    let frame = dms.coordinate_frame.as_str();
-    let span_start = dms.span_start_1based;
-    let span_end = dms.span_end_1based;
-    let col_start = dms.centroid_col_start_1based;
-    let col_end = dms.centroid_col_end_1based;
-    let cols_suffix = if frame == "construct" && col_start > 0 {
-        format!(", cols={col_start}..={col_end}")
-    } else {
-        String::new()
+    let frame = dms.coordinate_frame().as_str();
+    let (span_start, span_end) = match dms.target {
+        pvault_core::epistasis::DmsWindowTarget::Construct { span } => {
+            (span.start_1based(), span.end_1based())
+        }
+        pvault_core::epistasis::DmsWindowTarget::Centroid { span } => {
+            (span.start_1based(), span.end_1based())
+        }
+    };
+    let cols_suffix = match dms.centroid_span {
+        Some(cs) if frame == "construct" => {
+            format!(", cols={}..={}", cs.start_1based(), cs.end_1based())
+        }
+        _ => String::new(),
     };
     let _ = writeln!(
         out,
@@ -1651,8 +1661,8 @@ fn append_construct_rescue_text(
                 "      {} [motif={} {}..={}, H={:.2} bits, mean_SAP={:.2}, trevino_guarded={}]",
                 subs,
                 p.motif,
-                p.start_1based,
-                p.end_1based,
+                p.span.start_1based(),
+                p.span.end_1based(),
                 p.mean_shannon_entropy_bits,
                 p.mean_sap_8a,
                 p.trevino_solubility_guarded,

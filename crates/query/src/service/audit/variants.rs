@@ -7,7 +7,7 @@ use super::dto::ChainViabilityDto;
 use super::dto::{ChainSurfaceAuditDto, SynthesizedConstructVariantDto};
 use crate::reader::CladeConservationProfile;
 use pvault_core::biophysics::{BiophysicsSummaryDto, SolubleCoreCropDto};
-use pvault_core::types::{CentroidCol0, Residue};
+use pvault_core::types::{CentroidCol0, ConstructPos1, ConstructSpan1, Residue};
 
 #[cfg(test)]
 pub(super) fn synthesize_chain_variant_panel(
@@ -43,13 +43,13 @@ pub struct VariantSynthesisContext<'a> {
 fn collect_gated_cys_scrub_candidates(
     ctx: &VariantSynthesisContext<'_>,
     surf: &ChainSurfaceAuditDto,
-) -> Vec<u16> {
-    let mut ranked: Vec<(u8, f32, u16)> = Vec::new();
+) -> Vec<ConstructPos1> {
+    let mut ranked: Vec<(u8, f32, ConstructPos1)> = Vec::new();
     for cys in &surf.exposed_free_cysteines {
         if cys.hse_up > 6 {
             continue;
         }
-        let idx0 = usize::from(cys.residue_1based.saturating_sub(1));
+        let idx0 = cys.residue_1based.to_0based().as_usize();
         if idx0 >= ctx.raw_residues.len() || ctx.raw_residues[idx0] != Residue::C {
             continue;
         }
@@ -84,7 +84,7 @@ fn collect_gated_cys_scrub_candidates(
             .then_with(|| a.2.cmp(&b.2))
     });
     ranked.truncate(4);
-    let mut positions: Vec<u16> = ranked.into_iter().map(|(_, _, pos)| pos).collect();
+    let mut positions: Vec<ConstructPos1> = ranked.into_iter().map(|(_, _, pos)| pos).collect();
     positions.sort_unstable();
     positions
 }
@@ -128,7 +128,9 @@ pub fn synthesize_variant_panel_with_context(
         pvault_core::types::PolypeptideSlice::with_termini(raw_residues, ctx.raw_termini);
     let wt_gravy = BiophysicsSummaryDto::from_polypeptide(full_poly).gravy;
     let full_end = u16::try_from(raw_residues.len()).unwrap_or(u16::MAX).max(1);
-    let full_span = [1u16, full_end];
+    let Some(full_span) = ConstructSpan1::from_raw_1based(1, full_end) else {
+        return Vec::new();
+    };
     let wt_exposed_cys = ctx
         .surface_audit
         .map_or(0usize, |s| s.exposed_free_cysteines.len());
@@ -167,16 +169,18 @@ fn append_cropped_core_variant(
 ) {
     let soluble_core_crop = ctx.soluble_core_crop;
     let raw_residues = ctx.raw_residues;
+    let Some(crop_span) = soluble_core_crop.recommended_span else {
+        return;
+    };
     if !soluble_core_crop.crop_applied
         || soluble_core_crop.contains_transmembrane_helix()
-        || (soluble_core_crop.recommended_start_pos <= 1
-            && usize::from(soluble_core_crop.recommended_end_pos) >= raw_residues.len())
+        || (crop_span.start_1based() == 1
+            && usize::from(crop_span.end_1based()) >= raw_residues.len())
     {
         return;
     }
-    let start0 = usize::from(soluble_core_crop.recommended_start_pos.saturating_sub(1))
-        .min(raw_residues.len());
-    let end0 = usize::from(soluble_core_crop.recommended_end_pos)
+    let start0 = usize::from(crop_span.start_1based() - 1).min(raw_residues.len());
+    let end0 = usize::from(crop_span.end_1based())
         .min(raw_residues.len())
         .max(start0);
     if end0 <= start0 {
@@ -191,10 +195,7 @@ fn append_cropped_core_variant(
     let rem_cys = ctx.surface_audit.map_or(0usize, |s| {
         s.exposed_free_cysteines
             .iter()
-            .filter(|c| {
-                c.residue_1based >= soluble_core_crop.recommended_start_pos
-                    && c.residue_1based <= soluble_core_crop.recommended_end_pos
-            })
+            .filter(|c| crop_span.contains(c.residue_1based))
             .count()
     });
     panel.push(build_synthesized_variant_entry(VariantEntrySpec {
@@ -204,12 +205,10 @@ fn append_cropped_core_variant(
         label: "Soluble Core Crop",
         rationale: format!(
             "Truncates terminal signal/TM/disordered overhangs to soluble core {}..={}.",
-            soluble_core_crop.recommended_start_pos, soluble_core_crop.recommended_end_pos
+            crop_span.start_1based(),
+            crop_span.end_1based()
         ),
-        crop_span_1based: [
-            soluble_core_crop.recommended_start_pos,
-            soluble_core_crop.recommended_end_pos,
-        ],
+        crop_span,
         mutations_applied: Vec::new(),
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_cys,
@@ -220,7 +219,7 @@ fn append_cropped_core_variant(
 fn append_cys_scrubbed_variant(
     ctx: &VariantSynthesisContext<'_>,
     wt_gravy: f32,
-    full_span: [u16; 2],
+    full_span: ConstructSpan1,
     panel: &mut Vec<SynthesizedConstructVariantDto>,
 ) {
     let Some(surf) = ctx.surface_audit else {
@@ -235,13 +234,11 @@ fn append_cys_scrubbed_variant(
     }
     let mut mutated = ctx.raw_residues.to_vec();
     let mut mut_labels = Vec::with_capacity(chosen_positions.len());
-    for pos_1based in chosen_positions {
-        let Some(idx0) = pos_1based.checked_sub(1).map(usize::from) else {
-            continue;
-        };
+    for pos in chosen_positions {
+        let idx0 = pos.to_0based().as_usize();
         if idx0 < mutated.len() && mutated[idx0] == Residue::C {
             mutated[idx0] = Residue::S;
-            mut_labels.push(format!("C{pos_1based}S"));
+            mut_labels.push(format!("C{}S", pos.get()));
         }
     }
     if mut_labels.is_empty() {
@@ -260,7 +257,7 @@ fn append_cys_scrubbed_variant(
             "Replaces {} hyper-exposed unconserved unpaired Cys (HSE-up <= 6, Cys freq < 50%, cap 4) with isosteric Ser while preserving conserved/interface/metal/disulfide Cys.",
             mut_labels.len()
         ),
-        crop_span_1based: full_span,
+        crop_span: full_span,
         mutations_applied: mut_labels,
         predicted_delta_sap_8a: 0.0,
         remaining_exposed_free_cys: rem_exposed,
@@ -278,24 +275,23 @@ struct ProssSerpVariantCtx<'a> {
     wt_gravy: f32,
     soluble_core_crop: &'a SolubleCoreCropDto,
     surface_audit: Option<&'a ChainSurfaceAuditDto>,
-    full_span: [u16; 2],
+    full_span: ConstructSpan1,
     wt_exposed_cys: usize,
 }
 
 fn count_remaining_exposed_cys_in_span(
     surface_audit: Option<&ChainSurfaceAuditDto>,
-    span_1based: [u16; 2],
+    span: ConstructSpan1,
     variant_seq: &[Residue],
 ) -> usize {
-    let [s1, e1] = span_1based;
+    let s1 = span.start_1based();
     surface_audit.map_or(0usize, |s| {
         s.exposed_free_cysteines
             .iter()
             .filter(|c| {
-                c.residue_1based >= s1
-                    && c.residue_1based <= e1
+                span.contains(c.residue_1based)
                     && variant_seq
-                        .get(usize::from(c.residue_1based - s1))
+                        .get(usize::from(c.residue_1based.get() - s1))
                         .is_some_and(|&r| r == Residue::C)
             })
             .count()
@@ -332,7 +328,7 @@ fn append_pross_variants(
             rationale:
                 "Applies up to 3 highest-confidence surface solubilizing mutations reducing SAP-8Å."
                     .to_owned(),
-            crop_span_1based: ctx.full_span,
+            crop_span: ctx.full_span,
             mutations_applied: cons_muts,
             predicted_delta_sap_8a: cons_dsap,
             remaining_exposed_free_cys: count_remaining_exposed_cys_in_span(
@@ -352,14 +348,15 @@ fn append_pross_variants(
         let mut span = ctx.full_span;
         let mut agg_termini = ctx.raw_termini;
         let crop = ctx.soluble_core_crop;
-        if crop.crop_applied {
-            let s0 = usize::from(crop.recommended_start_pos.saturating_sub(1))
-                .min(ctx.raw_residues.len());
-            let e0 = usize::from(crop.recommended_end_pos)
+        if crop.crop_applied
+            && let Some(rec_span) = crop.recommended_span
+        {
+            let s0 = usize::from(rec_span.start_1based() - 1).min(ctx.raw_residues.len());
+            let e0 = usize::from(rec_span.end_1based())
                 .min(ctx.raw_residues.len())
                 .max(s0);
-            if e0 > s0 && crop.recommended_start_pos >= 1 {
-                span = [crop.recommended_start_pos, crop.recommended_end_pos];
+            if e0 > s0 {
+                span = rec_span;
                 agg_termini = pvault_core::types::PolypeptideSlice::with_termini(
                     ctx.raw_residues,
                     ctx.raw_termini,
@@ -380,7 +377,7 @@ fn append_pross_variants(
                 rationale:
                     "Applies up to 8 evolutionarily tolerated surface solubilizing mutations combined with soluble core boundaries."
                         .to_owned(),
-                crop_span_1based: span,
+                crop_span: span,
                 mutations_applied: agg_muts,
                 predicted_delta_sap_8a: agg_dsap,
                 remaining_exposed_free_cys: rem_cys,
@@ -424,9 +421,11 @@ fn append_serp_variant(
             label: "SERp Crystallography Patch",
             rationale: format!(
                 "Reduces surface conformational entropy across loop {}..={} ({}) to promote crystal lattice contacts.",
-                patch.start_1based, patch.end_1based, patch.motif
+                patch.span.start_1based(),
+                patch.span.end_1based(),
+                patch.motif
             ),
-            crop_span_1based: ctx.full_span,
+            crop_span: ctx.full_span,
             mutations_applied: serp_muts,
             predicted_delta_sap_8a: 0.0,
             remaining_exposed_free_cys: if ctx.surface_audit.is_some() {
@@ -445,22 +444,23 @@ fn append_serp_variant(
 fn apply_pross_mutations_in_span(
     raw_residues: &[Residue],
     muts: &[pvault_3d::ProssRescueMutationDto],
-    span_1based: [u16; 2],
+    span: ConstructSpan1,
 ) -> (Vec<Residue>, Vec<String>, f32) {
-    let [s1, e1] = span_1based;
-    if s1 == 0 || e1 < s1 || raw_residues.is_empty() {
+    if raw_residues.is_empty() {
         return (Vec::new(), Vec::new(), 0.0);
     }
+    let s1 = span.start_1based();
+    let e1 = span.end_1based();
     let s0 = usize::from(s1 - 1).min(raw_residues.len());
     let e0 = usize::from(e1).min(raw_residues.len()).max(s0);
     let mut seq = raw_residues[s0..e0].to_vec();
     let mut applied = Vec::with_capacity(muts.len());
     let mut delta_sap = 0.0f32;
     for m in muts {
-        if m.position_1based < s1 || m.position_1based > e1 {
+        if !span.contains(m.position_1based) {
             continue;
         }
-        let local_pos1 = m.position_1based - s1 + 1;
+        let local_pos1 = m.position_1based.get() - s1 + 1;
         let local_idx0 = usize::from(local_pos1 - 1);
         let (Ok(wt_b), Ok(tgt_b)) = (u8::try_from(m.wt_aa), u8::try_from(m.target_aa)) else {
             continue;
@@ -489,7 +489,7 @@ struct VariantEntrySpec<'a> {
     variant_id: &'a str,
     label: &'a str,
     rationale: String,
-    crop_span_1based: [u16; 2],
+    crop_span: ConstructSpan1,
     mutations_applied: Vec<String>,
     predicted_delta_sap_8a: f32,
     remaining_exposed_free_cys: usize,
@@ -510,8 +510,8 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         ">{}_{} span={}..={} muts={}\n{}",
         spec.header,
         spec.variant_id,
-        spec.crop_span_1based[0],
-        spec.crop_span_1based[1],
+        spec.crop_span.start_1based(),
+        spec.crop_span.end_1based(),
         if spec.mutations_applied.is_empty() {
             "none".to_owned()
         } else {
@@ -523,7 +523,7 @@ fn build_synthesized_variant_entry(spec: VariantEntrySpec<'_>) -> SynthesizedCon
         variant_id: spec.variant_id.to_owned(),
         label: spec.label.to_owned(),
         rationale: spec.rationale,
-        crop_span_1based: spec.crop_span_1based,
+        crop_span: spec.crop_span,
         mutations_applied: spec.mutations_applied,
         mutation_count,
         predicted_delta_sap_8a: spec.predicted_delta_sap_8a,

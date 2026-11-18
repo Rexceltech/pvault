@@ -16,8 +16,8 @@
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, dist_sq};
 use core::num::NonZeroU16;
 use pvault_core::types::{
-    PolymerGapRun, Residue, canonicalize_polymer_gap_runs, polymer_offset_0based_slice,
-    translate_canonical_1based_exact,
+    Canonical, CanonicalPos1, PolymerGapRun, Pos1, Residue, canonicalize_polymer_gap_runs,
+    polymer_offset_0based_slice, translate_canonical_1based_exact,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,13 +110,14 @@ pub struct DistanceConstraintSpec {
 
 /// Verified pairwise distance measurement for a single constraint in a matched 3D constellation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ConstellationConstraintMatchDto {
-    /// 1-based chain residue position for endpoint A.
-    pub pos_a_1based: u16,
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct ConstellationConstraintMatchDto<S = Canonical> {
+    /// 1-based residue position for endpoint A in coordinate frame `S`.
+    pub pos_a_1based: Pos1<S>,
     /// Single-letter amino acid code for endpoint A.
     pub res_a: String,
-    /// 1-based chain residue position for endpoint B.
-    pub pos_b_1based: u16,
+    /// 1-based residue position for endpoint B in coordinate frame `S`.
+    pub pos_b_1based: Pos1<S>,
     /// Single-letter amino acid code for endpoint B.
     pub res_b: String,
     /// Atom anchor (`"CB"` or `"CA"`).
@@ -636,12 +637,20 @@ impl ConstellationSpec {
                 usize::from(assigned_pos[node_b]),
             ))
             .unwrap_or(u16::MAX);
-            let pos_a_1based = poly_off_a
-                .saturating_add(span_start_0based)
-                .saturating_add(1);
-            let pos_b_1based = poly_off_b
-                .saturating_add(span_start_0based)
-                .saturating_add(1);
+            let Some(pos_a_1based) = CanonicalPos1::new(
+                poly_off_a
+                    .saturating_add(span_start_0based)
+                    .saturating_add(1),
+            ) else {
+                continue;
+            };
+            let Some(pos_b_1based) = CanonicalPos1::new(
+                poly_off_b
+                    .saturating_add(span_start_0based)
+                    .saturating_add(1),
+            ) else {
+                continue;
+            };
             out.push(ConstellationConstraintMatchDto {
                 pos_a_1based,
                 res_a: char::from(c.res_a.to_ascii_upper()).to_string(),
@@ -1195,10 +1204,10 @@ mod tests {
         assert!(spec.matches_stage2_atoms(&seq_triad, &atoms, 0));
         let details = spec.evaluate_stage2_match(&seq_triad, &atoms, 0).unwrap();
         assert_eq!(details.len(), 2);
-        assert_eq!(details[0].pos_a_1based, 2);
-        assert_eq!(details[0].pos_b_1based, 3);
-        assert_eq!(details[1].pos_a_1based, 3);
-        assert_eq!(details[1].pos_b_1based, 4);
+        assert_eq!(details[0].pos_a_1based.get(), 2);
+        assert_eq!(details[0].pos_b_1based.get(), 3);
+        assert_eq!(details[1].pos_a_1based.get(), 3);
+        assert_eq!(details[1].pos_b_1based.get(), 4);
 
         // Anchored specification at wrong positions fails Stage 1
         let anchored_wrong = ConstellationSpec::parse("4S-3H:2.5..12.0, 3H-5D:2.5..12.0").unwrap();
@@ -1298,10 +1307,10 @@ mod tests {
         let canonical_dtos = canonical_spec
             .evaluate_stage2_match(sub_seq, &sub_atoms, 33)
             .expect("canonical anchor coordinates match sub-chain slice");
-        assert_eq!(canonical_dtos[0].pos_a_1based, 83);
-        assert_eq!(canonical_dtos[0].pos_b_1based, 84);
-        assert_eq!(canonical_dtos[1].pos_a_1based, 84);
-        assert_eq!(canonical_dtos[1].pos_b_1based, 85);
+        assert_eq!(canonical_dtos[0].pos_a_1based.get(), 83);
+        assert_eq!(canonical_dtos[0].pos_b_1based.get(), 84);
+        assert_eq!(canonical_dtos[1].pos_a_1based.get(), 84);
+        assert_eq!(canonical_dtos[1].pos_b_1based.get(), 85);
 
         let slice_relative_spec =
             ConstellationSpec::parse("50S-51H:2.0..9.0@CB, 51H-52D:2.0..9.0@CB").unwrap();

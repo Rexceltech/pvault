@@ -106,16 +106,8 @@ fn validate_batch_and_dms_request(
             }
         }
     }
-    if let Some([col_start, col_end]) = query.dms_span_1idx {
-        if col_start == 0 {
-            anyhow::bail!("scan_mutagenesis_span start column must be >= 1 (1-indexed)");
-        }
-        if col_end < col_start {
-            anyhow::bail!(
-                "scan_mutagenesis_span end column ({col_end}) must be >= start column ({col_start})"
-            );
-        }
-        let width = col_end - col_start + 1;
+    if let Some(span) = query.dms_span {
+        let width = span.len_u16();
         if width > MAX_DMS_WINDOW_COLS {
             anyhow::bail!(
                 "scan_mutagenesis_span width {width} exceeds maximum allowed ({MAX_DMS_WINDOW_COLS} columns)"
@@ -155,7 +147,7 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(empty_report);
         }
         if parsed.chains.len() >= 2
-            && (query.batch_construct_seqs.is_some() || query.dms_span_1idx.is_some())
+            && (query.batch_construct_seqs.is_some() || query.dms_span.is_some())
         {
             anyhow::bail!(
                 "Batch construct ranking and windowed DMS scanning require a single-chain target (got {} chains)",
@@ -211,7 +203,7 @@ impl<S: VaultStorage> VaultService<S> {
         if !parsed.chains.is_empty() {
             return Ok(None);
         }
-        let has_suite_req = query.batch_construct_seqs.is_some() || query.dms_span_1idx.is_some();
+        let has_suite_req = query.batch_construct_seqs.is_some() || query.dms_span.is_some();
         if !spec.raw_is_empty {
             if has_suite_req {
                 anyhow::bail!(

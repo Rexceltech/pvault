@@ -488,7 +488,9 @@ fn build_domain_span_dtos(
     spans
         .iter()
         .enumerate()
-        .map(|(idx, item)| {
+        .filter_map(|(idx, item)| {
+            let span =
+                pvault_core::types::ConstructSpan1::from_raw_1based(item.span[0], item.span[1])?;
             let label = match src {
                 ConstructDomainSource::PfamPdom => item
                     .family_name
@@ -497,12 +499,11 @@ fn build_domain_span_dtos(
                     .map_or_else(|| format!("Domain {}", idx + 1), str::to_owned),
                 ConstructDomainSource::Domak3d => format!("Domain {}", idx + 1),
             };
-            ConstructDomainSpanDto {
-                start_1based: item.span[0],
-                end_1based: item.span[1],
+            Some(ConstructDomainSpanDto {
+                span,
                 source: src,
                 label,
-            }
+            })
         })
         .collect()
 }
@@ -653,7 +654,12 @@ impl<S: VaultStorage> VaultService<S> {
         let normalized =
             normalize_non_overlapping_labeled_domains(raw_labeled, chain.residues.len());
         let domains = build_domain_span_dtos(&normalized, domain_source);
-        let projected_spans: Vec<[u16; 2]> = normalized.iter().map(|d| d.span).collect();
+        let projected_spans: Vec<pvault_core::types::ConstructSpan1> = normalized
+            .iter()
+            .filter_map(|d| {
+                pvault_core::types::ConstructSpan1::from_raw_1based(d.span[0], d.span[1])
+            })
+            .collect();
 
         let ca_coords: Option<Vec<Option<[f32; 3]>>> = spine
             .pre_resolved_3d
@@ -671,7 +677,7 @@ impl<S: VaultStorage> VaultService<S> {
                     })
                     .collect()
             });
-        let domain_slice: &[[u16; 2]] = if projected_spans.len() >= 2 {
+        let domain_slice: &[pvault_core::types::ConstructSpan1] = if projected_spans.len() >= 2 {
             &projected_spans
         } else {
             &[]
@@ -683,7 +689,8 @@ impl<S: VaultStorage> VaultService<S> {
         );
         if let Some(core) = target_core_bounds {
             linkers.retain(|lnk| {
-                lnk.start_1based >= core.start_1based() && lnk.end_1based <= core.end_1based()
+                lnk.span.start_1based() >= core.start_1based()
+                    && lnk.span.end_1based() <= core.end_1based()
             });
         }
         let template_mutations =
@@ -753,7 +760,8 @@ impl<S: VaultStorage> VaultService<S> {
             } else {
                 let ref_ch = char::from(r_res.to_ascii_upper());
                 let alt_ch = char::from(q_res.to_ascii_upper());
-                let Some(pos_1based) = u16::try_from(q_idx + 1).ok() else {
+                let Some(pos_1based) = pvault_core::types::ConstructPos1::try_from_usize(q_idx + 1)
+                else {
                     return Vec::new();
                 };
                 mutations.push(ConstructTemplateMutationDto {

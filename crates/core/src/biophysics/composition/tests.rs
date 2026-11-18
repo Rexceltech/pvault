@@ -242,8 +242,7 @@ fn test_mw_bounds_hydropathy_profile_and_empty_soluble_crop() {
     assert!(compute_hydropathy_window_19_profile(&[]).is_empty());
 
     let empty_crop: SolubleCoreCropDto = compute_soluble_core_crop(PolypeptideSlice::cropped(&[]));
-    assert_eq!(empty_crop.recommended_start_pos, 0);
-    assert_eq!(empty_crop.recommended_end_pos, 0);
+    assert_eq!(empty_crop.recommended_span, None);
     assert!(!empty_crop.crop_applied);
     assert_eq!(empty_crop.isoelectric_risk, IsoelectricRiskTier::Safe);
 
@@ -278,7 +277,7 @@ fn test_soluble_crop_ignoring_refuted_tm_preserves_cterm_metal_anchor_and_trims_
     let with_tm = compute_soluble_core_crop_with_anchors(seq_slice, &[cys_anchor]);
     assert!(with_tm.has_any_transmembrane_span());
     assert!(
-        with_tm.recommended_end_pos <= 60,
+        with_tm.recommended_span.unwrap().end_1based() <= 60,
         "Unrefuted internal TM partitions before aa 61: {with_tm:?}"
     );
 
@@ -287,12 +286,13 @@ fn test_soluble_crop_ignoring_refuted_tm_preserves_cterm_metal_anchor_and_trims_
         !ignoring_tm.has_any_transmembrane_span(),
         "Refuted TM mode must suppress TransmembraneHelix spans"
     );
-    assert_eq!(ignoring_tm.recommended_start_pos, 1);
+    let ign_span = ignoring_tm.recommended_span.unwrap();
+    assert_eq!(ign_span.start_1based(), 1);
     let anchor_end = cys_anchor.end_pos;
     let rationale = &ignoring_tm.rationale;
     assert!(
-        ignoring_tm.recommended_end_pos >= anchor_end
-            && ignoring_tm.recommended_end_pos == seq_len
+        ign_span.end_1based() >= anchor_end
+            && ign_span.end_1based() == seq_len
             && !ignoring_tm.crop_applied,
         "Refuted TM 1D crop must retain C-terminal metal anchor (..={anchor_end}) and abstain on 1D IDR tail without 3D coordinates (len={seq_len}): {ignoring_tm:?}"
     );

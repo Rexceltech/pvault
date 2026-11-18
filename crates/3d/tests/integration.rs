@@ -232,8 +232,7 @@ fn test_wire_binary_roundtrip_viewport_tile_and_deleted_junctions() {
             pct_id_to_centroid: Percentage::new(92).unwrap(),
             cov_to_centroid: Percentage::FULL,
             seq_len: 120,
-            align_start_1based: 15,
-            align_end_1based: 18,
+            aligned_span: pvault_core::types::MemberSpan1::from_raw_1based(15, 18),
             a3m_slice: b"MWVL".to_vec(),
         }],
     };

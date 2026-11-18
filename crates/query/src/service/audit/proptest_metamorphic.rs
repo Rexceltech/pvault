@@ -130,7 +130,7 @@ proptest! {
         let mut_violation = chain
             .violations
             .iter()
-            .find(|v| v.centroid_col_1based == wt_pos_1based);
+            .find(|v| v.centroid_col_1based.get() == wt_pos_1based);
         prop_assert!(
             mut_violation.is_some(),
             "expected violation at wt_col_1based={}, got violations={:?}",
@@ -140,7 +140,7 @@ proptest! {
         let v = mut_violation.expect("checked is_some");
         prop_assert_eq!(v.defect_kind, ConstructDefectKind::Substituted);
         prop_assert_eq!(
-            v.query_pos_1based,
+            v.query_pos_1based.map(pvault_core::types::Pos1::get),
             Some(expected_qpos_1based),
             "coordinate shift mismatch for L_N={}, C_N={}, wt_pos={}",
             l_n,
@@ -150,7 +150,7 @@ proptest! {
 
         // 3. Cropped terminal columns with no adjacent replacement tag must be Deleted with query_pos_1based == None
         for del_v in &chain.violations {
-            let col1 = usize::from(del_v.centroid_col_1based);
+            let col1 = usize::from(del_v.centroid_col_1based.get());
             if (l_n == 0 && col1 <= crop_n) || (c_tag.is_empty() && col1 > wt_len - crop_c) {
                 prop_assert_eq!(del_v.defect_kind, ConstructDefectKind::Deleted);
                 prop_assert_eq!(del_v.query_pos_1based, None);
@@ -188,8 +188,9 @@ proptest! {
             site
         );
 
-        let m_start = usize::from(cp.mature_start_1based);
-        let m_end = usize::from(cp.mature_end_1based);
+        let m_span = cp.mature_span.expect("non-empty mature_span");
+        let m_start = usize::from(m_span.start_1based());
+        let m_end = usize::from(m_span.end_1based());
         prop_assert!(m_start >= 1 && m_end >= m_start && m_end <= construct.len());
         let mature_slice = &construct.split('\n').nth(1).expect("seq line")[m_start - 1..m_end];
         let mature_res: Vec<Residue> = mature_slice.bytes().filter_map(Residue::from_ascii).collect();
@@ -232,7 +233,7 @@ proptest! {
         let wt_liab_positions: Vec<u16> = rep_wt.chains[0]
             .chemical_liabilities
             .iter()
-            .map(|s| s.pos_1based)
+            .map(|s| s.pos_1based.get())
             .collect();
 
         let n_tag = N_TAG_POOL[n_tag_idx];
@@ -245,11 +246,15 @@ proptest! {
             .expect("tagged audit succeeds");
         prop_assert_ne!(rep.status, ConstructPreFlightStatus::Error);
         let ch = &rep.chains[0];
-        let core_start = ch.cleavage_profile.target_core_start_1based;
-        let core_end = ch.cleavage_profile.target_core_end_1based;
+        let core_span = ch
+            .cleavage_profile
+            .target_core_span
+            .expect("target_core_span");
+        let core_start = core_span.start_1based();
+        let core_end = core_span.end_1based();
         for site in &ch.chemical_liabilities {
             prop_assert!(
-                site.pos_1based >= core_start && site.pos_1based <= core_end,
+                site.pos_1based.get() >= core_start && site.pos_1based.get() <= core_end,
                 "liability site {:?} fell outside target core [{}..={}] for n_tag={:?}, c_tag={:?}",
                 site,
                 core_start,
@@ -261,7 +266,7 @@ proptest! {
         let shifted_liab_positions: Vec<u16> = ch
             .chemical_liabilities
             .iter()
-            .map(|s| s.pos_1based)
+            .map(|s| s.pos_1based.get())
             .collect();
         let expected_shifted: Vec<u16> = wt_liab_positions.iter().map(|&p| p + l_n).collect();
         prop_assert_eq!(shifted_liab_positions, expected_shifted);

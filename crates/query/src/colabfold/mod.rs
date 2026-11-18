@@ -409,10 +409,10 @@ impl SynthesizedMsaBundle {
                 hit.aln_len,
                 hit.mismatches_1d,
                 hit.gap_opens,
-                hit.query_start,
-                hit.query_end,
-                hit.centroid_start,
-                hit.centroid_end,
+                hit.query_span.start_1based(),
+                hit.query_span.end_1based(),
+                hit.centroid_span.start_1based(),
+                hit.centroid_span.end_1based(),
                 hit.e_value,
                 hit.bit_score.max(1.0),
                 hit.cigar,
@@ -1288,11 +1288,11 @@ fn compute_projected_a3m_metrics(
 }
 
 fn hit_domain_span_0based(hit: &TransitiveClusterHit, query_len: usize) -> Option<(u16, u16)> {
-    if hit.query_start == 0 || hit.query_end < hit.query_start || query_len == 0 {
+    if query_len == 0 {
         return None;
     }
-    let s0 = usize::from(hit.query_start - 1).min(query_len);
-    let e0 = usize::from(hit.query_end).min(query_len);
+    let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
+    let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
     (e0 > s0).then(|| {
         (
             u16::try_from(s0).unwrap_or(0),

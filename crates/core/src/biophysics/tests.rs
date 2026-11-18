@@ -985,10 +985,12 @@ fn test_lupas96_core_weighted_coiled_coil_and_harbury_oligomer_stutter_crop() {
         "PGPGPGPGPGPGPGPGPGPGPGIEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKEACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQR",
     );
     let crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&gs_cc_glob));
-    assert_eq!(crop.recommended_start_pos, 1);
     assert_eq!(
-        crop.recommended_end_pos,
-        u16::try_from(gs_cc_glob.len()).expect("fits")
+        crop.recommended_span,
+        crate::types::ConstructSpan1::from_raw_1based(
+            1,
+            u16::try_from(gs_cc_glob.len()).expect("fits")
+        )
     );
     assert!(!crop.crop_applied);
     assert!(
@@ -1080,13 +1082,13 @@ fn wave3_polar_sticker_idr_eisenberg_veto_and_total_interval_subtraction() {
         .topology_spans
         .iter()
         .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
-        .map(|s| (s.start_pos, s.end_pos))
+        .map(|s| (s.span.start_1based(), s.span.end_1based()))
         .collect();
     let ccs: Vec<(u16, u16)> = straddle_crop
         .topology_spans
         .iter()
         .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
-        .map(|s| (s.start_pos, s.end_pos))
+        .map(|s| (s.span.start_1based(), s.span.end_1based()))
         .collect();
     assert!(!ccs.is_empty(), "expected central CoiledCoil span");
     assert_eq!(
@@ -1177,12 +1179,8 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
     );
     let flz1_crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&flz1));
     assert_eq!(
-        (
-            flz1_crop.recommended_start_pos,
-            flz1_crop.recommended_end_pos,
-            flz1_crop.crop_applied,
-        ),
-        (1, 177, false),
+        (flz1_crop.recommended_span, flz1_crop.crop_applied,),
+        (crate::types::ConstructSpan1::from_raw_1based(1, 177), false),
         "expected 1D IDR abstention on FLZ1 without 3D coordinates, got {flz1_crop:?}"
     );
     assert!(flz1_crop.max_idr_span_len() >= 45);
@@ -1207,12 +1205,8 @@ fn test_wave4_core_anchor_union_crop_and_knuckle_extraction() {
     assert!(!all_ligs.contains(&155) && !all_ligs.contains(&87) && !all_ligs.contains(&194));
     let flz13_crop = compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&flz13));
     assert_eq!(
-        (
-            flz13_crop.recommended_start_pos,
-            flz13_crop.recommended_end_pos,
-            flz13_crop.crop_applied,
-        ),
-        (1, 222, false),
+        (flz13_crop.recommended_span, flz13_crop.crop_applied,),
+        (crate::types::ConstructSpan1::from_raw_1based(1, 222), false),
         "expected 1D IDR abstention on FLZ13 without 3D coordinates, got {flz13_crop:?}"
     );
 
@@ -1236,21 +1230,17 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
     );
     let mut kinb2_crop = compute_soluble_core_crop(full(&kinb2));
     assert_eq!(
-        (
-            kinb2_crop.recommended_start_pos,
-            kinb2_crop.recommended_end_pos,
-            kinb2_crop.crop_applied,
-        ),
-        (1, 289, false)
+        (kinb2_crop.recommended_span, kinb2_crop.crop_applied),
+        (crate::types::ConstructSpan1::from_raw_1based(1, 289), false)
     );
-    kinb2_crop.recommended_start_pos = 67;
+    kinb2_crop.recommended_span = crate::types::ConstructSpan1::from_raw_1based(67, 289);
     kinb2_crop.crop_applied = true;
     kinb2_crop.populate_removed_functional_motifs(full(&kinb2));
     assert!(
-        kinb2_crop
-            .removed_functional_motifs
-            .iter()
-            .any(|m| m.motif_id == "myristoylation_n_gly" && m.span_1based == [1, 7]),
+        kinb2_crop.removed_functional_motifs.iter().any(|m| {
+            m.motif_id == "myristoylation_n_gly"
+                && m.span == crate::types::ConstructSpan1::from_raw_1based(1, 7).unwrap()
+        }),
         "expected KINB2 Gly2 N-myristoylation motif [1, 7] in removed_functional_motifs, got {:?}",
         kinb2_crop.removed_functional_motifs
     );
@@ -1282,11 +1272,8 @@ fn test_wave4_dag1_kinb2_preservation_and_kinase_dfg_catalytic_mask() {
     let dag1_anchors = [ProtectedCoreAnchor::disulfide_bridge(669, 713, 895)];
     let dag1_crop = compute_soluble_core_crop_with_anchors(full(&dag1), &dag1_anchors);
     assert_eq!(
-        (
-            dag1_crop.recommended_start_pos,
-            dag1_crop.recommended_end_pos
-        ),
-        (30, 746)
+        dag1_crop.recommended_span,
+        crate::types::ConstructSpan1::from_raw_1based(30, 746)
     );
 
     // 2. Generalized @kinase_dfg matches KIN10_ARATH (`V-K-I-A-D-F-G-L-S`) and marks active-site residues
@@ -1393,9 +1380,17 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
     ));
     let unanchored_sp_crop =
         compute_soluble_core_crop(crate::types::PolypeptideSlice::full_length(&juxta_sp_seq));
-    assert_eq!(unanchored_sp_crop.signal_peptide_cleavage_pos, Some(27));
     assert_eq!(
-        unanchored_sp_crop.recommended_start_pos, 28,
+        unanchored_sp_crop
+            .signal_peptide_cleavage_pos
+            .map(crate::types::ConstructPos1::get),
+        Some(27)
+    );
+    assert_eq!(
+        unanchored_sp_crop
+            .recommended_span
+            .map(|s| s.start_1based()),
+        Some(28),
         "1D auto-cropper cleaves SP 1..27 and abstains on post-SP polar loop without 3D coordinates: {unanchored_sp_crop:?}"
     );
     assert!(
@@ -1408,9 +1403,15 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
         crate::types::PolypeptideSlice::full_length(&juxta_sp_seq),
         &[ProtectedCoreAnchor::metal_cluster(30, 49, sp_len_u16)],
     );
-    assert_eq!(juxta_sp_crop.signal_peptide_cleavage_pos, Some(27));
     assert_eq!(
-        juxta_sp_crop.recommended_start_pos, 28,
+        juxta_sp_crop
+            .signal_peptide_cleavage_pos
+            .map(crate::types::ConstructPos1::get),
+        Some(27)
+    );
+    assert_eq!(
+        juxta_sp_crop.recommended_span.map(|s| s.start_1based()),
+        Some(28),
         "Mature Cys30-Cys49 anchor (raw -6 cap = 24 <= sp_end=27) must clamp to sp_end + 1 = 28, got {juxta_sp_crop:?}"
     );
 
@@ -1431,9 +1432,10 @@ fn test_wave4_juxta_sp_and_terminal_tm_anchor_bounds() {
         .iter()
         .find(|s| s.kind == TopologySpanKind::TransmembraneHelix)
         .expect("expected C-terminal TM helix")
-        .start_pos;
+        .span
+        .start_1based();
     assert!(
-        c_tm_crop.recommended_end_pos < tm_start,
+        c_tm_crop.recommended_span.unwrap().end_1based() < tm_start,
         "preserve_core_anchor_boundaries must NEVER snap end_pos across a trimmed C-terminal TM helix (tm_start={tm_start}, crop={c_tm_crop:?})"
     );
 }
@@ -1515,7 +1517,7 @@ fn test_wave6_black_mould_monotonic_curves_sulfonate_escapes_and_met1_guard() {
         &flz13_cleavage,
         Some(&n_ext_ref),
     );
-    assert_eq!(flz13_cap.snapped_start_1based, 1);
+    assert_eq!(flz13_cap.snapped_span.map(|s| s.start_1based()), Some(1));
     assert!(
         !flz13_cap.cuts_structured_element,
         "Full-length native Met1 must never be flagged as an N-terminal mid-helix truncation: {flz13_cap:?}"

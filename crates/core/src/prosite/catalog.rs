@@ -9,17 +9,10 @@
 use super::PrositePattern;
 use super::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
 use crate::biophysics::AaComposition;
-use crate::types::{Residue, State3Di};
+use crate::types::{Construct, ConstructSpan1, Pos1, Residue, Span1, State3Di};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::LazyLock;
-
-/// 1-based inclusive motif match interval `(start_pos, end_pos)` for JSON/MCP serialization.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct MotifSpanDto {
-    pub start_pos: u16,
-    pub end_pos: u16,
-}
 
 /// Closed biological/engineering category for [`CuratedMotifEntry`] and [`NamedMotifDto`] (`INV-DOMAIN-ADT-NICHE-0`).
 #[repr(u8)]
@@ -520,12 +513,14 @@ pub fn search_motif_catalog(
     }
 }
 
-/// Maximum number of 1-based `[start_pos, end_pos]` spans retained per matched motif in [`MatchedCatalogMotifDto`].
+/// Maximum number of 1-based [`Span1`] intervals retained per matched motif in [`MatchedCatalogMotifDto`].
 pub const MAX_SPANS_PER_MATCHED_MOTIF: usize = 32;
 
-/// Serializable DTO for a single catalog motif matched on a query protein sequence (`INV-MOTIF-SCAN-LAZYLOCK`).
+/// Serializable DTO for a single catalog motif matched on a query protein sequence (`INV-MOTIF-SCAN-LAZYLOCK`),
+/// parameterized by coordinate space `S` (`Construct` by default, or `MemberSeq` on sequence lookups).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MatchedCatalogMotifDto {
+#[serde(bound(serialize = "", deserialize = ""))]
+pub struct MatchedCatalogMotifDto<S = Construct> {
     pub handle: String,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -541,7 +536,7 @@ pub struct MatchedCatalogMotifDto {
     #[serde(default)]
     pub high_frequency: bool,
     #[serde(default)]
-    pub spans: Vec<MotifSpanDto>,
+    pub spans: Vec<Span1<S>>,
 }
 
 struct CompiledCatalogMotif {
@@ -683,12 +678,23 @@ static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> = LazyLock::
 /// (`states_3di`) against the entire pre-compiled `1,396`-entry motif catalog (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`,
 /// `INV-TERMINUS-QUERY-PRE-POLARITY-3`), suppressing N/C-terminal anchored catalog motifs (`<...`, `...>`,
 /// `^...`, `...$`) when the corresponding biological terminus is not intact in `slice.termini()`.
+#[inline]
 #[must_use]
 pub fn scan_sequence_motifs(
     slice: crate::types::PolypeptideSlice<'_>,
     states_3di: Option<&[State3Di]>,
     include_frequent: bool,
-) -> Vec<MatchedCatalogMotifDto> {
+) -> Vec<MatchedCatalogMotifDto<Construct>> {
+    scan_sequence_motifs_in(slice, states_3di, include_frequent)
+}
+
+/// Frame-generic variant of [`scan_sequence_motifs`] emitting [`MatchedCatalogMotifDto<S>`].
+#[must_use]
+pub fn scan_sequence_motifs_in<S>(
+    slice: crate::types::PolypeptideSlice<'_>,
+    states_3di: Option<&[State3Di]>,
+    include_frequent: bool,
+) -> Vec<MatchedCatalogMotifDto<S>> {
     let residues = slice.residues();
     if residues.is_empty() && states_3di.is_none_or(<[State3Di]>::is_empty) {
         return Vec::new();
@@ -720,14 +726,19 @@ pub fn scan_sequence_motifs(
         if raw_spans.is_empty() {
             continue;
         }
-        let spans: Vec<MotifSpanDto> = raw_spans
+        let spans: Vec<Span1<S>> = raw_spans
             .into_iter()
             .take(MAX_SPANS_PER_MATCHED_MOTIF)
-            .map(|s| MotifSpanDto {
-                start_pos: s.start_pos.get(),
-                end_pos: s.end_pos.get(),
+            .filter_map(|s| {
+                Span1::try_new(
+                    Pos1::from_nonzero(s.start_pos),
+                    Pos1::from_nonzero(s.end_pos),
+                )
             })
             .collect();
+        if spans.is_empty() {
+            continue;
+        }
         hits.push(MatchedCatalogMotifDto {
             handle: format!("@{}", item.meta.handle_id),
             id: item.meta.handle_id.to_owned(),
@@ -749,8 +760,8 @@ pub fn scan_sequence_motifs(
             .cmp(&b.high_frequency)
             .then_with(|| (a.source as u8).cmp(&(b.source as u8)))
             .then_with(|| {
-                let a_start = a.spans.first().map_or(u16::MAX, |s| s.start_pos);
-                let b_start = b.spans.first().map_or(u16::MAX, |s| s.start_pos);
+                let a_start = a.spans.first().map_or(u16::MAX, Span1::start_1based);
+                let b_start = b.spans.first().map_or(u16::MAX, Span1::start_1based);
                 a_start.cmp(&b_start)
             })
             .then_with(|| a.id.cmp(&b.id))
@@ -1434,7 +1445,7 @@ impl CuratedLiabilityMotifId {
 pub struct CuratedLiabilityMotifHit {
     pub motif_id: CuratedLiabilityMotifId,
     pub name: &'static str,
-    pub spans: Vec<MotifSpanDto>,
+    pub spans: Vec<ConstructSpan1>,
 }
 
 struct CompiledLiabilityMotif {
@@ -1483,14 +1494,19 @@ pub fn scan_curated_construct_liability_motifs(
         if raw_spans.is_empty() {
             continue;
         }
-        let spans = raw_spans
+        let spans: Vec<ConstructSpan1> = raw_spans
             .into_iter()
             .take(MAX_SPANS_PER_MATCHED_MOTIF)
-            .map(|s| MotifSpanDto {
-                start_pos: s.start_pos.get(),
-                end_pos: s.end_pos.get(),
+            .filter_map(|s| {
+                Span1::try_new(
+                    Pos1::from_nonzero(s.start_pos),
+                    Pos1::from_nonzero(s.end_pos),
+                )
             })
             .collect();
+        if spans.is_empty() {
+            continue;
+        }
         hits.push(CuratedLiabilityMotifHit {
             motif_id: item.motif_id,
             name: item.name,
@@ -1581,12 +1597,12 @@ impl ExcisedFunctionalMotifId {
     }
 }
 
-/// Matched terminal signaling motif excised by `[crop_start_1based..=crop_end_1based]`.
+/// Matched terminal signaling motif excised by `crop_span`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExcisedFunctionalMotifHit {
     pub motif_id: ExcisedFunctionalMotifId,
     pub name: &'static str,
-    pub span_1based: [u16; 2],
+    pub span: ConstructSpan1,
 }
 
 struct CompiledFunctionalMotif {
@@ -1605,23 +1621,20 @@ static COMPILED_FUNCTIONAL_MOTIFS: LazyLock<Vec<CompiledFunctionalMotif>> = Lazy
 });
 
 /// Scans `slice` for high-specificity terminal functional signaling motifs overlapping the N- or
-/// C-terminal overhangs excised when cropping to `[crop_start_1based..=crop_end_1based]`
+/// C-terminal overhangs excised when cropping to `crop_span`
 /// (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 #[must_use]
 pub fn scan_excised_terminal_functional_motifs(
     slice: crate::types::PolypeptideSlice<'_>,
-    crop_start_1based: u16,
-    crop_end_1based: u16,
+    crop_span: ConstructSpan1,
 ) -> Vec<ExcisedFunctionalMotifHit> {
     let residues = slice.residues();
     let Ok(len_u16) = u16::try_from(residues.len()) else {
         return Vec::new();
     };
-    if len_u16 == 0
-        || crop_start_1based == 0
-        || crop_start_1based > crop_end_1based
-        || (crop_start_1based == 1 && crop_end_1based >= len_u16)
-    {
+    let crop_start_1based = crop_span.start_1based();
+    let crop_end_1based = crop_span.end_1based();
+    if len_u16 == 0 || (crop_start_1based == 1 && crop_end_1based >= len_u16) {
         return Vec::new();
     }
     let comp = AaComposition::from_residues(residues);
@@ -1632,21 +1645,25 @@ pub fn scan_excised_terminal_functional_motifs(
         {
             continue;
         }
-        for span in item.compiled.find_all_spans(slice) {
-            let s = span.start_pos.get();
-            let e = span.end_pos.get();
-            let excised_n = crop_start_1based > 1 && s < crop_start_1based;
-            let excised_c = crop_end_1based < len_u16 && e > crop_end_1based;
+        for raw_span in item.compiled.find_all_spans(slice) {
+            let Some(span) = Span1::try_new(
+                Pos1::from_nonzero(raw_span.start_pos),
+                Pos1::from_nonzero(raw_span.end_pos),
+            ) else {
+                continue;
+            };
+            let excised_n = crop_start_1based > 1 && span.start_1based() < crop_start_1based;
+            let excised_c = crop_end_1based < len_u16 && span.end_1based() > crop_end_1based;
             if excised_n || excised_c {
                 out.push(ExcisedFunctionalMotifHit {
                     motif_id: item.motif_id,
                     name: item.motif_id.label(),
-                    span_1based: [s, e],
+                    span,
                 });
             }
         }
     }
-    out.sort_by_key(|h| (h.span_1based[0], h.span_1based[1], h.motif_id as u8));
+    out.sort_by_key(|h| (h.span, h.motif_id as u8));
     out
 }
 

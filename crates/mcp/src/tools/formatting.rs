@@ -6,14 +6,14 @@ use crate::protocol::{
     FilterProjectionMask, LookupProjectionMask, McpExportFormat, OverviewProjectionMask,
     SearchProjectionMask,
 };
-use pvault_core::types::{Residue, SeqId};
+use pvault_core::types::{MemberSpan1, Residue, SeqId};
 use pvault_query::dsl::{
     FieldPredicate, FilterExpr, FilterSortOrder, FilteredSeqRecordDto, PredicatePolarity,
 };
 use pvault_query::prosite::PrositePattern;
 use pvault_query::service::{
-    HomologClusterHitDto, MetadataFilterSummaryDto, MotifSpanDto, P3dStructuralSearchHitDto,
-    PrositeSampleHitDto, SequenceLookupRecordDto, VaultOverviewDto,
+    HomologClusterHitDto, MetadataFilterSummaryDto, P3dStructuralSearchHitDto, PrositeSampleHitDto,
+    SequenceLookupRecordDto, VaultOverviewDto,
 };
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
@@ -122,7 +122,7 @@ fn compute_record_motif_spans<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
     raw_seq_id: u32,
     patterns: &[&PrositePattern],
-) -> Vec<MotifSpanDto> {
+) -> Vec<MemberSpan1> {
     if patterns.is_empty() {
         return Vec::new();
     }
@@ -138,10 +138,9 @@ fn compute_record_motif_spans<S: VaultStorage>(
         for s in pat.find_all_spans(pvault_core::types::PolypeptideSlice::with_termini(
             &residues, termini,
         )) {
-            spans.push(MotifSpanDto {
-                start_pos: s.start_pos.get(),
-                end_pos: s.end_pos.get(),
-            });
+            if let Some(span) = MemberSpan1::from_raw_1based(s.start_pos.get(), s.end_pos.get()) {
+                spans.push(span);
+            }
         }
     }
     spans
@@ -808,8 +807,7 @@ pub(super) fn format_lookup_record_inline(
                     Some(json!({
                         "handle": m.handle,
                         "id": m.id,
-                        "start_pos": first_span.start_pos,
-                        "end_pos": first_span.end_pos,
+                        "span": first_span,
                     }))
                 })
                 .take(8)
@@ -851,9 +849,9 @@ pub(super) fn serialize_wide_lookup_records(
             )?;
             for rec in records {
                 let b = &rec.biophysics;
-                let span_str = rec
-                    .aligned_span
-                    .map_or_else(String::new, |s| format!("{}-{}", s.start, s.end));
+                let span_str = rec.aligned_span.map_or_else(String::new, |s| {
+                    format!("{}-{}", s.start_1based(), s.end_1based())
+                });
                 writeln!(
                     buf,
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{:.4}\t{}\t{}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{}\t{:.2}\t{}",

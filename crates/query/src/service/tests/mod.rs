@@ -183,10 +183,10 @@ fn assert_service_metadata_and_spans(
     let hit0 = &homolog_res.clusters[0];
     assert_eq!(
         (
-            hit0.query_start,
-            hit0.query_end,
-            hit0.centroid_start,
-            hit0.centroid_end,
+            hit0.query_span.start_1based(),
+            hit0.query_span.end_1based(),
+            hit0.centroid_span.start_1based(),
+            hit0.centroid_span.end_1based(),
             hit0.centroid_len
         ),
         (1, 20, 1, 20, 20)

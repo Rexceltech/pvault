@@ -18,7 +18,8 @@ use crate::state3di::{
     CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, calc_virtual_cb, resolve_residue_cb,
 };
 use pvault_core::types::{
-    PolymerGapRun, Residue, canonicalize_polymer_gap_runs, has_gap_run_at_slice, polymer_sep_slice,
+    Construct, ModelAtom, ModelAtomPos1, PolymerGapRun, Residue, canonicalize_polymer_gap_runs,
+    has_gap_run_at_slice, polymer_sep_slice,
 };
 
 /// Computes the outward sidechain unit direction vector $\hat{\mathbf{u}}_i$ for residue $i$
@@ -349,7 +350,7 @@ fn resolve_residue_entropies(map_buf: &EntropyMappingBuffer, i: usize) -> (f32, 
 
 #[derive(Copy, Clone)]
 struct ResidueHotspotMetrics {
-    residue_num: u16,
+    residue_num: ModelAtomPos1,
     hse_up: u8,
     coord_8a: u8,
     shannon_entropy_bits: f32,
@@ -361,7 +362,7 @@ fn record_hotspot_quadrant_and_candidate(
     is_mapped: bool,
     metrics: ResidueHotspotMetrics,
     quadrant_counts: &mut HotspotQuadrantCounts,
-    surface_hotspot_candidates: &mut Vec<HotspotResidueDto>,
+    surface_hotspot_candidates: &mut Vec<HotspotResidueDto<ModelAtom>>,
 ) {
     match quadrant {
         HotspotQuadrant::SurfaceHotspot => {
@@ -389,8 +390,8 @@ fn record_hotspot_quadrant_and_candidate(
 }
 
 fn finalize_sorted_hotspots_and_sap_patches(
-    surface_hotspot_candidates: &mut Vec<HotspotResidueDto>,
-    sap_patch_candidates: &mut Vec<SurfaceAggregationPatchDto>,
+    surface_hotspot_candidates: &mut Vec<HotspotResidueDto<ModelAtom>>,
+    sap_patch_candidates: &mut Vec<SurfaceAggregationPatchDto<ModelAtom>>,
 ) -> u16 {
     surface_hotspot_candidates.sort_by(|a, b| {
         a.contact_entropy_8a
@@ -421,7 +422,10 @@ fn build_spatial_summary_and_hotspots(
     input: &HseSapInput<'_>,
     sap_elec: SapAndElectrostaticsOutcome,
     cys_audit: CysAuditOutcome,
-) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+) -> (
+    Vec<ResidueSpatialHotspot>,
+    SpatialConservationSummaryDto<ModelAtom>,
+) {
     let n = frames.len();
     let spatial_tier = SpatialConservationTier::from_morans_i(morans_i_8a);
     let mut residues = Vec::with_capacity(n);
@@ -434,7 +438,7 @@ fn build_spatial_summary_and_hotspots(
 
     for (i, frame) in frames.iter().enumerate() {
         let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
-        let residue_pos_1based = input.atom_pos_1based(i);
+        let residue_pos1 = input.atom_pos1(i);
         let (up, down, c8) = (frame.up, frame.down, frame.c8);
         let (h_8a, h_1d, is_mapped) = resolve_residue_entropies(map_buf, i);
         let quadrant = HotspotQuadrant::classify_pooled(h_8a, h_1d, c8, up);
@@ -442,7 +446,7 @@ fn build_spatial_summary_and_hotspots(
             quadrant,
             is_mapped,
             ResidueHotspotMetrics {
-                residue_num: residue_pos_1based,
+                residue_num: residue_pos1,
                 hse_up: up,
                 coord_8a: c8,
                 shannon_entropy_bits: h_1d,
@@ -468,7 +472,7 @@ fn build_spatial_summary_and_hotspots(
                 .filter(|&r| pvault_core::is_sap_hydrophobic_patch_center(r))
         {
             sap_patch_candidates.push(SurfaceAggregationPatchDto {
-                residue_1based: residue_pos_1based,
+                residue_1based: residue_pos1,
                 residue: aa.to_char(),
                 sap_8a: sap_val,
                 hse_up: up,
@@ -561,14 +565,28 @@ pub fn compute_spatial_conservation_hse_and_sap(
 /// Evaluates per-residue 3D spatial conservation, `HSE-up`/`HSE-down`, `SAP-8Å`, 3D Cysteine redox state,
 /// Debye-Hückel electrostatic surface patches (`Phi_i`), 3D charge dipole moment (`mu_Debye`),
 /// `PROPKA-lite` structure-shifted $\text{pI}_{\text{3D}}$, and quaternary interface masking (`RM-116`).
+#[inline]
+#[must_use]
+pub fn compute_spatial_conservation_hse_sap_with_input(
+    input: &HseSapInput<'_>,
+) -> (
+    Vec<ResidueSpatialHotspot>,
+    SpatialConservationSummaryDto<Construct>,
+) {
+    compute_spatial_conservation_hse_sap_in(input)
+}
+
+/// Frame-generic variant of [`compute_spatial_conservation_hse_sap_with_input`] emitting
+/// [`SpatialConservationSummaryDto<S>`] (`ModelAtom` prior to projection, `Canonical` on `.p3d`
+/// geometry reports, or `Construct` on direct construct coordinates).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     reason = "Chain length mapped_count <= 65535 < 2^24 is exact in IEEE-754 f32 mantissa"
 )]
-pub fn compute_spatial_conservation_hse_sap_with_input(
+pub fn compute_spatial_conservation_hse_sap_in<S>(
     input: &HseSapInput<'_>,
-) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto) {
+) -> (Vec<ResidueSpatialHotspot>, SpatialConservationSummaryDto<S>) {
     let atoms = input.atoms;
     let n = atoms.len();
     if n == 0 {
@@ -614,7 +632,15 @@ pub fn compute_spatial_conservation_hse_sap_with_input(
         &cys_audit.per_residue_state,
         cys_audit.metal_coordinated_cysteines_count > 0,
     );
-    build_spatial_summary_and_hotspots(&frames, &map_buf, morans_i_8a, input, sap_elec, cys_audit)
+    let (hotspots, summary) = build_spatial_summary_and_hotspots(
+        &frames,
+        &map_buf,
+        morans_i_8a,
+        input,
+        sap_elec,
+        cys_audit,
+    );
+    (hotspots, summary.reinterpret_coord_mode())
 }
 
 const CA_CONTIGUOUS_DIST_SQ_MAX: f32 = 4.5 * 4.5;

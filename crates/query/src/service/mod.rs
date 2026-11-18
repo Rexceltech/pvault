@@ -54,7 +54,7 @@ pub use discovery::{
     federated_search_prosite,
 };
 pub use dto::{
-    AlignedSpanDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto, ClusterInspectionDto,
+    ChemicalDegradationSiteDto, CleavageMatureProfileDto, ClusterInspectionDto,
     ConformationComparisonDto, ConformationFilter, ConservedColumnDto, ConstellationBatchReportDto,
     ConstellationChainHitDto, ConstructCompartmentIntent, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, ConstructPreFlightStatus, ConstructRescueReportDto,
@@ -62,7 +62,7 @@ pub use dto::{
     Geometry3dReportDto, HomologClusterHitDto, HomologSearchDto, HomologSortOrder,
     HostNDegronOutcomeDto, InspectSelector, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
     LengthWindow, MAX_CONTACT_PAIRS, MapExcisionOutcome, Measure3dTarget, MetadataFilterReport,
-    MetadataFilterSpec, MetadataFilterSummaryDto, MotifSpanDto, NDegronAuditDto, NDegronPathway,
+    MetadataFilterSpec, MetadataFilterSummaryDto, NDegronAuditDto, NDegronPathway,
     NDegronStabilityTier, PrositeSampleHitDto, PrositeSearchDto, ProssRescueMutationDto,
     ResidueContactMeasurementDto, ResidueContactQuery, ResidueEvolutionaryPrior,
     SearchResultWithBitmap, SequenceLookupRecordDto, SerpPatchDto, StoredEnsemble3D, TaxonCountDto,

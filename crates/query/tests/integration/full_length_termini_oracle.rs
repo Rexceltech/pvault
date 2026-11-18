@@ -23,8 +23,9 @@ use pvault_3d::wire::{
 use pvault_core::biophysics::BiophysicsSummaryDto;
 use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{
-    CanonicalSpan0, CentroidColSpan0, ClusterId, ExperimentalResolution, Percentage, QueryColSpan0,
-    Residue, RowWindow, SequenceTermini, StructureSource, TaxId, TopologyMode, VaultEntityKind,
+    CanonicalSpan0, CentroidColSpan0, ClusterId, ExperimentalResolution, MemberSpan1, Percentage,
+    QueryColSpan0, Residue, RowWindow, SequenceTermini, StructureSource, TaxId, TopologyMode,
+    VaultEntityKind,
 };
 use pvault_ingest::a3m_ingest::build_cluster_from_a3m_bytes;
 use pvault_query::colabfold::{
@@ -39,8 +40,7 @@ use pvault_query::reader::{
     PrositeScanMode, VaultExportExt, VaultViewportExt, ViewportQuery,
 };
 use pvault_query::service::{
-    AlignedSpanDto, ConstructAuditQuery, ConstructCompartmentIntent, MetadataFilterSpec,
-    VaultService,
+    ConstructAuditQuery, ConstructCompartmentIntent, MetadataFilterSpec, VaultService,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use pvault_storage::metadata::{UniProtReferenceTable, resolve_sequence_termini};
@@ -422,13 +422,7 @@ fn test_otsa_p31677_and_egfr_p00533_biophysics_lookup_and_p3d_join_oracle() {
     assert_eq!(otsa_rec.sequence, otsa);
     assert!(otsa_rec.has_intact_n_term());
     assert!(otsa_rec.has_intact_c_term());
-    assert_eq!(
-        otsa_rec.aligned_span,
-        Some(AlignedSpanDto {
-            start: 17,
-            end: 453
-        })
-    );
+    assert_eq!(otsa_rec.aligned_span, MemberSpan1::from_raw_1based(17, 453));
     assert!(!otsa_rec.biophysics.has_signal_peptide);
 
     // DomainSlice P31677.1/17-453 starts with MKKLVVLLAVLLVLAFSGSAQA, which would falsely trigger
@@ -450,7 +444,7 @@ fn test_otsa_p31677_and_egfr_p00533_biophysics_lookup_and_p3d_join_oracle() {
     assert!(!otsa_slice_dto[0].biophysics.has_signal_peptide);
     assert_eq!(
         otsa_slice_dto[0].aligned_span,
-        Some(AlignedSpanDto { start: 1, end: 437 })
+        MemberSpan1::from_raw_1based(1, 437)
     );
 
     // 3. Dual-state ExactBiophysSignature & .p3d lookup + WHERE algebra parity
@@ -512,7 +506,7 @@ fn verify_otsa_egfr_exact_hash_and_p3d_lookup(
     assert!(!pdb_lookup[0].has_intact_c_term());
     assert_eq!(
         pdb_lookup[0].aligned_span,
-        Some(AlignedSpanDto { start: 1, end: 327 })
+        MemberSpan1::from_raw_1based(1, 327)
     );
     assert_eq!(pdb_lookup[0].biophysics, slice_kin[0].biophysics);
 
@@ -667,8 +661,8 @@ fn test_deep_cluster_members_overhang_motif_recall_and_backup_ortholog_integrity
     assert_eq!(deep_n.matched_bitmap, RoaringBitmap::from_iter([1u32]));
     assert_eq!(deep_n.dto.sample_hits.len(), 1);
     assert_eq!(deep_n.dto.sample_hits[0].accession, "P70001_INTACT");
-    assert_eq!(deep_n.dto.sample_hits[0].motif_spans[0].start_pos, 1);
-    assert_eq!(deep_n.dto.sample_hits[0].motif_spans[0].end_pos, 4);
+    assert_eq!(deep_n.dto.sample_hits[0].motif_spans[0].start_1based(), 1);
+    assert_eq!(deep_n.dto.sample_hits[0].motif_spans[0].end_1based(), 4);
 
     // DeepClusterMembers recalls P70003_CTAIL (SeqId 3) via PVPACK11 c_suffix and rejects P70002_FRAG (SeqId 2)!
     let deep_c = full_svc
@@ -680,8 +674,8 @@ fn test_deep_cluster_members_overhang_motif_recall_and_backup_ortholog_integrity
         )
         .unwrap();
     assert_eq!(deep_c.matched_bitmap, RoaringBitmap::from_iter([3u32]));
-    assert_eq!(deep_c.dto.sample_hits[0].motif_spans[0].start_pos, 41);
-    assert_eq!(deep_c.dto.sample_hits[0].motif_spans[0].end_pos, 44);
+    assert_eq!(deep_c.dto.sample_hits[0].motif_spans[0].start_1based(), 41);
+    assert_eq!(deep_c.dto.sample_hits[0].motif_spans[0].end_1based(), 44);
 
     // Unanchored G-G-S inside n_prefix matches BOTH SeqId 1 and SeqId 2!
     let deep_unanchored = full_svc
@@ -720,7 +714,7 @@ fn verify_backup_ortholog_integrity(
             include_epistasis: false,
             include_rescue: false,
             batch_construct_seqs: None,
-            dms_span_1idx: None,
+            dms_span: None,
         })
         .unwrap();
     assert!(
@@ -743,7 +737,7 @@ fn verify_backup_ortholog_integrity(
             include_epistasis: false,
             include_rescue: false,
             batch_construct_seqs: None,
-            dms_span_1idx: None,
+            dms_span: None,
         })
         .unwrap();
     assert!(!audit_full.chains[0].backup_orthologs.is_empty());
@@ -898,11 +892,11 @@ fn verify_viewport_pvm2_tile_roundtrip(reader: &VaultReader<LocalMmapStorage>) {
         .unwrap();
     assert_eq!(
         tile.member_rows[0].aligned_span,
-        AlignedSpanDto { start: 1, end: 30 }
+        MemberSpan1::from_raw_1based(1, 30)
     );
     assert_eq!(
         tile.member_rows[1].aligned_span,
-        AlignedSpanDto { start: 9, end: 38 }
+        MemberSpan1::from_raw_1based(9, 38)
     );
     let wire_tile = WireViewportTile {
         cluster_id: tile.cluster_id,
@@ -921,8 +915,7 @@ fn verify_viewport_pvm2_tile_roundtrip(reader: &VaultReader<LocalMmapStorage>) {
                 pct_id_to_centroid: r.pct_id_to_centroid,
                 cov_to_centroid: r.cov_to_centroid,
                 seq_len: r.seq_len,
-                align_start_1based: r.aligned_span.start,
-                align_end_1based: r.aligned_span.end,
+                aligned_span: r.aligned_span,
                 a3m_slice: r.a3m_slice.clone(),
             })
             .collect(),
@@ -930,8 +923,10 @@ fn verify_viewport_pvm2_tile_roundtrip(reader: &VaultReader<LocalMmapStorage>) {
     let encoded = encode_viewport_tile_binary(&wire_tile);
     assert_eq!(&encoded[0..4], &WIRE_MAGIC_TILE);
     let decoded = decode_viewport_tile_binary(&encoded).unwrap();
-    assert_eq!(decoded.member_rows[1].align_start_1based, 9);
-    assert_eq!(decoded.member_rows[1].align_end_1based, 38);
+    assert_eq!(
+        decoded.member_rows[1].aligned_span,
+        MemberSpan1::from_raw_1based(9, 38)
+    );
 }
 
 fn verify_colabfold_rescue_and_multimer_bijection(

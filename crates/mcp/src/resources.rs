@@ -674,7 +674,7 @@ fn read_workflows_guide() -> Value {
                 "steps": [
                     "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
                     "Step 2: Call pvault_inspect_cluster(cluster_id=<cid>) -> inspect conserved columns, Shannon entropy, and top MI_APC epistatic pairs.",
-                    "Step 3: Call pvault_evaluate_construct(cluster_id=<cid>, construct_seq='<engineered_seq>', scan_mutagenesis_span=[start_1based, end_1based], include_epistasis=true) -> audit ΔE fitness penalties and rank compensatory rescue mutations."
+                    "Step 3: Call pvault_evaluate_construct(cluster_id=<cid>, construct_seq='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}, include_epistasis=true) -> audit ΔE fitness penalties and rank compensatory rescue mutations."
                 ]
             },
             {

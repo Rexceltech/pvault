@@ -230,10 +230,10 @@ fn test_homolog_sort_clusters_permutation_parity_with_ties() {
             core_pct_id: 60,
             cov_query: u8::try_from(70 + (i % 8)).unwrap_or(70),
             cov_target: 75,
-            query_start: 1,
-            query_end: 100,
-            centroid_start: 1,
-            centroid_end: 100,
+            query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 100)
+                .expect("1..=100"),
+            centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(1, 100)
+                .expect("1..=100"),
             centroid_len: u16::try_from(120 + (i % 12)).unwrap_or(120),
             aln_len: 100,
             matches_1d: 60,
@@ -705,7 +705,7 @@ fn test_federated_tandem_repeat_preserves_disjoint_spans_and_deduplicates_seq_co
     let mut spans: Vec<(u16, u16)> = fed
         .clusters
         .iter()
-        .map(|c| (c.query_start, c.query_end))
+        .map(|c| (c.query_span.start_1based(), c.query_span.end_1based()))
         .collect();
     spans.sort_unstable();
     assert_eq!(spans, vec![(1, 56), (69, 124)]);

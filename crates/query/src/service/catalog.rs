@@ -1289,8 +1289,12 @@ mod tests {
             pvault_core::types::PolypeptideSlice::full_length(&residues),
         );
         assert!(crop.crop_applied);
-        assert_eq!(crop.signal_peptide_cleavage_pos, Some(20));
-        assert_eq!(crop.recommended_start_pos, 21);
+        assert_eq!(
+            crop.signal_peptide_cleavage_pos
+                .map(pvault_core::types::Pos1::get),
+            Some(20)
+        );
+        assert_eq!(crop.recommended_span.map(|s| s.start_1based()), Some(21));
         assert_eq!(crop.trimmed_c_term_residues, 0);
 
         let _ = std::fs::remove_dir_all(&temp_dir);

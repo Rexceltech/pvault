@@ -5,8 +5,8 @@
 //! JSON parsing overhead on the hot path.
 
 use pvault_core::types::{
-    CentroidCol0, CentroidColSpan0, ClusterId, ConstructDefect, LogoResidueCount, Percentage,
-    QueryCol0, Residue, RowWindow, SeqId, TaxId,
+    CentroidCol0, CentroidColSpan0, ClusterId, ConstructDefect, LogoResidueCount, MemberSpan1,
+    Percentage, QueryCol0, Residue, RowWindow, SeqId, TaxId,
 };
 
 /// 4-byte magic tag for binary Clade Conservation Profile frames (`"PVCP"`).
@@ -136,8 +136,7 @@ pub struct WireViewportRow {
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
     pub seq_len: u16,
-    pub align_start_1based: u16,
-    pub align_end_1based: u16,
+    pub aligned_span: Option<MemberSpan1>,
     pub a3m_slice: Vec<u8>,
 }
 
@@ -295,6 +294,9 @@ pub fn encode_viewport_tile_binary(tile: &WireViewportTile) -> Vec<u8> {
 
     for row in &tile.member_rows {
         let acc_bytes = row.accession.as_bytes();
+        let (align_start_1based, align_end_1based) = row
+            .aligned_span
+            .map_or((0, 0), |s| (s.start_1based(), s.end_1based()));
         let row_hdr = BinaryRowHeader {
             seq_id: row.seq_id.get(),
             tax_id_or_max: row.tax_id.map_or(u32::MAX, TaxId::get),
@@ -303,8 +305,8 @@ pub fn encode_viewport_tile_binary(tile: &WireViewportTile) -> Vec<u8> {
             a3m_len: u16::try_from(row.a3m_slice.len()).unwrap_or(u16::MAX),
             pct_id_to_centroid: row.pct_id_to_centroid.get(),
             cov_to_centroid: row.cov_to_centroid.get(),
-            align_start_1based: row.align_start_1based,
-            align_end_1based: row.align_end_1based,
+            align_start_1based,
+            align_end_1based,
         };
         out.extend_from_slice(bytemuck::bytes_of(&row_hdr));
         out.extend_from_slice(acc_bytes);
@@ -434,8 +436,10 @@ fn decode_binary_member_rows(
             pct_id_to_centroid,
             cov_to_centroid,
             seq_len: hdr.seq_len,
-            align_start_1based: hdr.align_start_1based,
-            align_end_1based: hdr.align_end_1based,
+            aligned_span: MemberSpan1::from_raw_1based(
+                hdr.align_start_1based,
+                hdr.align_end_1based,
+            ),
             a3m_slice: a3m_slice.to_vec(),
         });
     }

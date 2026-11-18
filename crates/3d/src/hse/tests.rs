@@ -68,8 +68,8 @@ fn test_disulfide_vs_exposed_free_cys_and_sap8a_patches() {
 
     let (hotspots, summary) = compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), None);
     assert_eq!(summary.disulfide_pairs.len(), 1);
-    assert_eq!(summary.disulfide_pairs[0].res_i_1based, 2);
-    assert_eq!(summary.disulfide_pairs[0].res_j_1based, 7);
+    assert_eq!(summary.disulfide_pairs[0].res_i_1based.get(), 2);
+    assert_eq!(summary.disulfide_pairs[0].res_j_1based.get(), 7);
     assert_eq!(
         hotspots[1].cys_redox_state,
         Some(CysRedoxState::DisulfideBridged)
@@ -79,7 +79,7 @@ fn test_disulfide_vs_exposed_free_cys_and_sap8a_patches() {
         Some(CysRedoxState::DisulfideBridged)
     );
     assert_eq!(summary.exposed_free_cysteines.len(), 1);
-    assert_eq!(summary.exposed_free_cysteines[0].residue_1based, 11);
+    assert_eq!(summary.exposed_free_cysteines[0].residue_1based.get(), 11);
     assert_eq!(
         hotspots[10].cys_redox_state,
         Some(CysRedoxState::ExposedFreeThiol)
@@ -219,7 +219,7 @@ fn test_e16_pross_surface_rescue_guards() {
     assert!(mutations.len() <= MAX_REPORTED_PROSS_MUTATIONS);
     for m in &mutations {
         assert!(
-            m.position_1based >= 3,
+            m.position_1based.get() >= 3,
             "protected or low-occupancy sites must be excluded"
         );
         assert_eq!(m.wt_aa, 'I');
@@ -409,8 +409,8 @@ fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask()
         ..HseSapInput::new(&atoms)
     });
     assert_eq!(summary.disulfide_pairs.len(), 1);
-    assert_eq!(summary.disulfide_pairs[0].res_i_1based, 2);
-    assert_eq!(summary.disulfide_pairs[0].res_j_1based, 9);
+    assert_eq!(summary.disulfide_pairs[0].res_i_1based.get(), 2);
+    assert_eq!(summary.disulfide_pairs[0].res_j_1based.get(), 9);
     assert_eq!(
         hotspots[1].cys_redox_state,
         Some(CysRedoxState::DisulfideBridged)
@@ -428,7 +428,7 @@ fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask()
         !summary
             .exposed_free_cysteines
             .iter()
-            .any(|c| c.residue_1based == 15)
+            .any(|c| c.residue_1based.get() == 15)
     );
 
     // Case 2b: topology_exclude_mask excludes Cys BEFORE pairing, leaves cys_redox_state = None,
@@ -453,7 +453,7 @@ fn test_nerf_orientation_gated_disulfide_vs_diverging_strands_cxxc_and_tm_mask()
         !topo_summary
             .exposed_free_cysteines
             .iter()
-            .any(|c| c.residue_1based == 9 || c.residue_1based == 15)
+            .any(|c| c.residue_1based.get() == 9 || c.residue_1based.get() == 15)
     );
 
     // Case 3: Diverging antiparallel beta-strand cysteines at d(CA) = 4.70 A, d(CB) = 5.10 A must be rejected
@@ -819,8 +819,8 @@ fn test_gapped_cys80_cys95_disulfide_and_broken_helix_contiguity_guards() {
     });
     assert_eq!(summary.disulfide_pairs.len(), 1);
     // DTO indices remain strictly in Domain 3 (ModelAtomPos1: 4 and 5)
-    assert_eq!(summary.disulfide_pairs[0].res_i_1based, 4);
-    assert_eq!(summary.disulfide_pairs[0].res_j_1based, 5);
+    assert_eq!(summary.disulfide_pairs[0].res_i_1based.get(), 4);
+    assert_eq!(summary.disulfide_pairs[0].res_j_1based.get(), 5);
     assert_eq!(summary.exposed_free_cysteines_total_count, 0);
     assert_eq!(
         hotspots[3].cys_redox_state,
@@ -935,7 +935,7 @@ fn test_serp_break_isolation_and_uncanonicalized_gap_runs() {
     assert!(
         gapped_patches
             .iter()
-            .all(|p| p.end_1based <= 3 || p.start_1based >= 4),
+            .all(|p| p.span.end_1based() <= 3 || p.span.start_1based() >= 4),
         "SERp patches must never span across PolymerGapRun at atom_idx = 3: {gapped_patches:?}"
     );
 
@@ -1127,7 +1127,7 @@ fn test_wave6_variable_spacer_tetrahedral_zn_cage_retains_bystander_thiol() {
         zn_summary
             .exposed_free_cysteines
             .iter()
-            .any(|c| c.residue_1based == 26),
+            .any(|c| c.residue_1based.get() == 26),
         "Bystander Cys26 must remain ExposedFreeThiol while Cys20 is MetalCoordinated"
     );
 }
@@ -1174,11 +1174,12 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
     entropies[19] = 1.65;
     let gaps = [PolymerGapRun::new(10, 10)];
     let origin = 40u16;
-    let map_expected = |dense_1b: u16| -> u16 {
-        let idx0 = dense_1b - 1;
-        let gap_add = if idx0 >= 10 { 10 } else { 0 };
-        origin + idx0 + gap_add + 1
-    };
+    let map_expected =
+        |dense_pos: pvault_core::types::ConstructPos1| -> pvault_core::types::ConstructPos1 {
+            let idx0 = dense_pos.get() - 1;
+            let gap_add = if idx0 >= 10 { 10 } else { 0 };
+            pvault_core::types::ConstructPos1::new(origin + idx0 + gap_add + 1).unwrap()
+        };
 
     let (_, dense_sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
         residues: Some(&seq),
@@ -1235,7 +1236,7 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
     {
         assert_eq!(r.residue_1based, map_expected(d.residue_1based));
     }
-    let expected_metals: Vec<u16> = dense_sum
+    let expected_metals: Vec<pvault_core::types::ConstructPos1> = dense_sum
         .metal_coordinated_residues
         .iter()
         .map(|&m| map_expected(m))

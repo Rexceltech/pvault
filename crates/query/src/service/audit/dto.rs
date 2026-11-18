@@ -14,6 +14,7 @@ use pvault_core::biophysics::{
     TerminalBoundaryCapAuditDto,
 };
 use pvault_core::search::HomologSearchPassMode;
+use pvault_core::types::{CentroidCol0, CentroidCol1, ConstructPos1, ConstructSpan1};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
@@ -106,7 +107,7 @@ pub struct ChainSurfaceAuditDto {
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
     #[serde(skip)]
-    pub metal_coordinated_residues: Vec<u16>,
+    pub metal_coordinated_residues: Vec<ConstructPos1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub electrostatic_patches: Vec<pvault_3d::ElectrostaticPatchDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
@@ -129,7 +130,7 @@ pub struct SynthesizedConstructVariantDto {
     pub variant_id: String,
     pub label: String,
     pub rationale: String,
-    pub crop_span_1based: [u16; 2],
+    pub crop_span: ConstructSpan1,
     pub mutations_applied: Vec<String>,
     pub mutation_count: u16,
     pub predicted_delta_sap_8a: f32,
@@ -290,15 +291,15 @@ impl_str_backed_enum_traits!(ConstructDiagnosticState);
 /// Conserved MSA or cofactor-contact column defect detected on a construct chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConstructColumnViolationDto {
-    pub centroid_col: u16,
-    pub centroid_col_1based: u16,
+    pub centroid_col: CentroidCol0,
+    pub centroid_col_1based: CentroidCol1,
     pub conserved_residue: String,
     pub shannon_entropy_bits: f32,
     pub clade_occupancy: f32,
     pub in_cofactor_contact: bool,
     pub defect_kind: ConstructDefectKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub query_pos_1based: Option<u16>,
+    pub query_pos_1based: Option<ConstructPos1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_residue: Option<String>,
     #[serde(skip)]
@@ -319,8 +320,7 @@ const _: () = assert!(core::mem::size_of::<ConstructDomainSource>() == 1);
 /// Conservative, provenance-badged 1-based domain span in the expressed construct frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConstructDomainSpanDto {
-    pub start_1based: u16,
-    pub end_1based: u16,
+    pub span: ConstructSpan1,
     pub source: ConstructDomainSource,
     pub label: String,
 }
@@ -329,7 +329,7 @@ pub struct ConstructDomainSpanDto {
 /// ungapped core) matched vault reference (`INV-SCHEMATIC-3`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConstructTemplateMutationDto {
-    pub pos_1based: u16,
+    pub pos_1based: ConstructPos1,
     pub ref_residue: char,
     pub alt_residue: char,
     pub hgvs_short: String,
@@ -348,7 +348,7 @@ pub struct ChainViabilityDto {
     pub neff: f32,
     pub homolog_count: usize,
     pub has_signal_peptide: bool,
-    pub signal_peptide_cleavage_pos: Option<u16>,
+    pub signal_peptide_cleavage_pos: Option<ConstructPos1>,
     pub tm_helices: u8,
     pub coiled_coils: u8,
     pub longest_idr: u8,
@@ -374,7 +374,7 @@ pub struct ChainViabilityDto {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub template_mutations: Vec<ConstructTemplateMutationDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub putative_nglyc_positions: Vec<u16>,
+    pub putative_nglyc_positions: Vec<ConstructPos1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -427,7 +427,7 @@ pub struct ConstructDiagnosticItemDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construct_state: Option<ConstructDiagnosticState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub span_1based: Option<[u16; 2]>,
+    pub span: Option<ConstructSpan1>,
     pub code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,7 +446,7 @@ impl ConstructDiagnosticItemDto {
         chain: &ChainViabilityDto,
         severity: ConstructDiagnosticSeverity,
         category: ConstructDiagnosticCategory,
-        span_1based: Option<[u16; 2]>,
+        span: Option<ConstructSpan1>,
         code: &str,
         message: String,
     ) -> Self {
@@ -456,7 +456,7 @@ impl ConstructDiagnosticItemDto {
             chain_id: Some(chain.chain_id),
             chain_header: Some(chain.header.clone()),
             construct_state: None,
-            span_1based,
+            span,
             code: code.to_owned(),
             message,
             remediation: None,
@@ -473,7 +473,7 @@ impl ConstructDiagnosticItemDto {
         header: &str,
         severity: ConstructDiagnosticSeverity,
         category: ConstructDiagnosticCategory,
-        span_1based: Option<[u16; 2]>,
+        span: Option<ConstructSpan1>,
         code: &str,
         message: String,
     ) -> Self {
@@ -483,7 +483,7 @@ impl ConstructDiagnosticItemDto {
             chain_id,
             chain_header: Some(header.to_owned()),
             construct_state: chain_id.map(|_| ConstructDiagnosticState::Both),
-            span_1based,
+            span,
             code: code.to_owned(),
             message,
             remediation: None,
@@ -507,7 +507,7 @@ impl ConstructDiagnosticItemDto {
             chain_id: None,
             chain_header: None,
             construct_state: None,
-            span_1based: None,
+            span: None,
             code: code.to_owned(),
             message,
             remediation: None,
@@ -620,7 +620,7 @@ pub struct ConstructAuditQuery<'a> {
     pub include_epistasis: bool,
     pub include_rescue: bool,
     pub batch_construct_seqs: Option<&'a [String]>,
-    pub dms_span_1idx: Option<[u16; 2]>,
+    pub dms_span: Option<ConstructSpan1>,
 }
 
 /// Default active-column budget (`2..=64`) for hoisted APC epistasis construction.
@@ -647,7 +647,7 @@ impl<'a> ConstructAuditQuery<'a> {
             include_epistasis: false,
             include_rescue: false,
             batch_construct_seqs: None,
-            dms_span_1idx: None,
+            dms_span: None,
         }
     }
 

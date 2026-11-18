@@ -193,7 +193,10 @@ fn wave5_public_otsa_and_neoga_nif_abdenq_golden_guardrails() {
     );
     // NifQ C-terminal Mo-Fe-S Cys motif must never be excised by soluble_core_crop
     assert!(
-        rep_nif.chains[5].soluble_core_crop.recommended_end_pos >= 165,
+        rep_nif.chains[5]
+            .soluble_core_crop
+            .recommended_span
+            .is_some_and(|s| s.end_1based() >= 165),
         "NifQ C-terminal Cys cluster must remain protected: {:?}",
         rep_nif.chains[5].soluble_core_crop
     );

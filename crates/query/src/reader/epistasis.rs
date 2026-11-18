@@ -915,8 +915,8 @@ mod tests {
 
         let (_, wt_residues) = parse_labeled_construct_sequence("wt:ACDEFGHIKLMNPQRSTVWY", 0)?;
         let dms = hoisted.scan_windowed_dms(Some(&wt_residues), 1, 10, 8)?;
-        assert_eq!(dms.centroid_col_start_1based, 1);
-        assert_eq!(dms.centroid_col_end_1based, 10);
+        let cspan = dms.centroid_span.expect("centroid_span");
+        assert_eq!((cspan.start_1based(), cspan.end_1based()), (1, 10));
         assert_eq!(dms.window_cols, 10);
         assert_eq!(dms.evaluated_single_mutants, 10 * 19);
         assert_eq!(dms.mutable_columns_count, 2);

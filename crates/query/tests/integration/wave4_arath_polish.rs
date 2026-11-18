@@ -323,11 +323,10 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_query::service::ConstructA
     let flz1 = &rep.chains[4];
     // In this uniform high-pLDDT (`quality_q = 100`) synthetic fixture, 1D IDR tail auto-cropping abstains (`1..=177`).
     assert_eq!(
-        (
-            flz1.soluble_core_crop.recommended_start_pos,
-            flz1.soluble_core_crop.recommended_end_pos
-        ),
-        (1, 177),
+        flz1.soluble_core_crop
+            .recommended_span
+            .map(|s| (s.start_1based(), s.end_1based())),
+        Some((1, 177)),
         "Uniform high-pLDDT FLZ1 fixture must abstain from 1D IDR tail cropping, got {:?}",
         flz1.soluble_core_crop
     );
@@ -342,7 +341,7 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_query::service::ConstructA
         !flz1_surf
             .surface_aggregation_patches
             .iter()
-            .any(|p| p.residue_1based == 104)
+            .any(|p| p.residue_1based.get() == 104)
     );
     assert!(
         !flz1
@@ -374,7 +373,7 @@ fn assert_flz1_and_flz13_apo_metal_audit(rep: &pvault_query::service::ConstructA
     let flz13_exp: Vec<u16> = flz13_surf
         .exposed_free_cysteines
         .iter()
-        .map(|c| c.residue_1based)
+        .map(|c| c.residue_1based.get())
         .collect();
     assert_eq!(flz13_exp.len(), 3);
     assert!(flz13_exp.contains(&87) && flz13_exp.contains(&194));
@@ -544,11 +543,10 @@ fn wave4_unmodeled_partial_p3d_template_preserves_unrefuted_znf_anchor_and_cofac
     let ch = &rep.chains[0];
     assert!(!ch.soluble_core_crop.crop_applied);
     assert_eq!(
-        (
-            ch.soluble_core_crop.recommended_start_pos,
-            ch.soluble_core_crop.recommended_end_pos
-        ),
-        (1, 177),
+        ch.soluble_core_crop
+            .recommended_span
+            .map(|s| (s.start_1based(), s.end_1based())),
+        Some((1, 177)),
         "Partial .p3d template leaving 61..=177 unmodeled must abstain from IDR cropping at 1..=177"
     );
     assert!(
@@ -779,11 +777,10 @@ fn wave4_dag1_human_crop_and_internal_mucin_idr_remediation_coherence() {
 
     let ch = &rep.chains[0];
     assert_eq!(
-        (
-            ch.soluble_core_crop.recommended_start_pos,
-            ch.soluble_core_crop.recommended_end_pos
-        ),
-        (30, 746),
+        ch.soluble_core_crop
+            .recommended_span
+            .map(|s| (s.start_1based(), s.end_1based())),
+        Some((30, 746)),
         "DAG1_HUMAN must retain 30..=746 soluble ectodomain crop protecting Cys669-Cys713 disulfide, got {:?}",
         ch.soluble_core_crop
     );

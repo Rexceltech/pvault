@@ -159,136 +159,174 @@ impl AtomConstructProjection {
 
     pub(crate) fn project_surface_summary(
         &self,
-        s: pvault_3d::SpatialConservationSummaryDto,
+        s: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
         construct_residues: &[Residue],
     ) -> ChainSurfaceAuditDto {
         if self.is_identity {
+            let s_construct = s.filter_map_positions(|a_pos1| {
+                pvault_core::types::ConstructPos1::new(a_pos1.get())
+            });
             let (metal_coordinated_residues, metal_coordinated_cysteines_count) =
                 normalize_projected_metal_residues(
-                    s.metal_coordinated_residues,
+                    s_construct.metal_coordinated_residues,
                     construct_residues,
                 );
-            let sap_total = s
-                .surface_aggregation_patch_total_count
-                .max(u16::try_from(s.surface_aggregation_patches.len()).unwrap_or(u16::MAX));
-            let cys_total = s
+            let sap_total = s_construct.surface_aggregation_patch_total_count.max(
+                u16::try_from(s_construct.surface_aggregation_patches.len()).unwrap_or(u16::MAX),
+            );
+            let cys_total = s_construct
                 .exposed_free_cysteines_total_count
-                .max(u16::try_from(s.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
-            let ep_total = s
+                .max(u16::try_from(s_construct.exposed_free_cysteines.len()).unwrap_or(u16::MAX));
+            let ep_total = s_construct
                 .electrostatic_patch_total_count
-                .max(u16::try_from(s.electrostatic_patches.len()).unwrap_or(u16::MAX));
+                .max(u16::try_from(s_construct.electrostatic_patches.len()).unwrap_or(u16::MAX));
             return ChainSurfaceAuditDto {
-                max_sap_8a: s.max_sap_8a,
-                surface_aggregation_patches: s.surface_aggregation_patches,
+                max_sap_8a: s_construct.max_sap_8a,
+                surface_aggregation_patches: s_construct.surface_aggregation_patches,
                 surface_aggregation_patch_total_count: sap_total,
-                folded_surface_residues_count: s.folded_surface_residues_count,
-                disulfide_pairs: s.disulfide_pairs,
-                exposed_free_cysteines: s.exposed_free_cysteines,
+                folded_surface_residues_count: s_construct.folded_surface_residues_count,
+                disulfide_pairs: s_construct.disulfide_pairs,
+                exposed_free_cysteines: s_construct.exposed_free_cysteines,
                 exposed_free_cysteines_total_count: cys_total,
-                buried_free_cysteines_count: s.buried_free_cysteines_count,
+                buried_free_cysteines_count: s_construct.buried_free_cysteines_count,
                 metal_coordinated_cysteines_count,
                 metal_coordinated_residues,
-                electrostatic_patches: s.electrostatic_patches,
+                electrostatic_patches: s_construct.electrostatic_patches,
                 electrostatic_patch_total_count: ep_total,
-                dipole_moment_debye: s.dipole_moment_debye,
-                dipole_per_100aa: s.dipole_per_100aa,
-                high_viscosity_dipole_risk: s.high_viscosity_dipole_risk,
-                isoelectric_point_3d: s.isoelectric_point_3d,
-                protected_interface_residues_count: s.protected_interface_residues_count,
+                dipole_moment_debye: s_construct.dipole_moment_debye,
+                dipole_per_100aa: s_construct.dipole_per_100aa,
+                high_viscosity_dipole_risk: s_construct.high_viscosity_dipole_risk,
+                isoelectric_point_3d: s_construct.isoelectric_point_3d,
+                protected_interface_residues_count: s_construct.protected_interface_residues_count,
             };
         }
         self.project_non_identity_surface_summary(s, construct_residues)
     }
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "1-based construct coordinates are bounded to <= u16::MAX"
-    )]
+    fn map_atom_pos_to_construct(
+        &self,
+        pos_1based: pvault_core::types::ModelAtomPos1,
+        construct_len: usize,
+    ) -> Option<(usize, pvault_core::types::ConstructPos1)> {
+        let a_idx = pos_1based.to_0based().as_usize();
+        let q_idx = (*self.atom_to_construct.get(a_idx)?)?;
+        if q_idx >= construct_len || q_idx >= usize::from(u16::MAX) {
+            return None;
+        }
+        Some((
+            q_idx,
+            pvault_core::types::ConstructPos1::try_from_usize(q_idx + 1)?,
+        ))
+    }
+
+    fn project_disulfide_pairs(
+        &self,
+        pairs: Vec<pvault_3d::DisulfideCysPairDto<pvault_core::types::ModelAtom>>,
+        construct_residues: &[Residue],
+    ) -> Vec<pvault_3d::DisulfideCysPairDto> {
+        let c_len = construct_residues.len();
+        pairs
+            .into_iter()
+            .filter_map(|d| {
+                let (qi, pi) = self.map_atom_pos_to_construct(d.res_i_1based, c_len)?;
+                let (qj, pj) = self.map_atom_pos_to_construct(d.res_j_1based, c_len)?;
+                (construct_residues[qi] == Residue::C && construct_residues[qj] == Residue::C)
+                    .then_some(pvault_3d::DisulfideCysPairDto {
+                        res_i_1based: pi.min(pj),
+                        res_j_1based: pi.max(pj),
+                        cb_distance_a: d.cb_distance_a,
+                        ca_distance_a: d.ca_distance_a,
+                    })
+            })
+            .collect()
+    }
+
+    fn project_exposed_free_cysteines(
+        &self,
+        cysteines: Vec<pvault_3d::ExposedFreeCysDto<pvault_core::types::ModelAtom>>,
+        construct_residues: &[Residue],
+    ) -> Vec<pvault_3d::ExposedFreeCysDto> {
+        let c_len = construct_residues.len();
+        cysteines
+            .into_iter()
+            .filter_map(|c| {
+                let (q_idx, residue_1based) =
+                    self.map_atom_pos_to_construct(c.residue_1based, c_len)?;
+                (construct_residues[q_idx] == Residue::C).then_some(pvault_3d::ExposedFreeCysDto {
+                    residue_1based,
+                    hse_up: c.hse_up,
+                    coord_8a: c.coord_8a,
+                })
+            })
+            .collect()
+    }
+
     fn project_non_identity_surface_summary(
         &self,
-        s: pvault_3d::SpatialConservationSummaryDto,
+        s: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
         construct_residues: &[Residue],
     ) -> ChainSurfaceAuditDto {
-        let map_pos = |pos_1based: u16| -> Option<usize> {
-            let a_idx = usize::from(pos_1based.checked_sub(1)?);
-            let q_idx = (*self.atom_to_construct.get(a_idx)?)?;
-            (q_idx < construct_residues.len() && q_idx < usize::from(u16::MAX)).then_some(q_idx)
-        };
+        let c_len = construct_residues.len();
         let raw_sap_len = s.surface_aggregation_patches.len();
         let raw_cys_len = s.exposed_free_cysteines.len();
         let raw_ep_len = s.electrostatic_patches.len();
         let surface_aggregation_patches: Vec<_> = s
             .surface_aggregation_patches
             .into_iter()
-            .filter_map(|mut p| {
-                let q_idx = map_pos(p.residue_1based)?;
-                p.residue_1based = (q_idx + 1) as u16;
-                p.residue = construct_residues[q_idx].to_char();
-                Some(p)
-            })
-            .collect();
-        let disulfide_pairs = s
-            .disulfide_pairs
-            .into_iter()
-            .filter_map(|mut d| {
-                let qi = map_pos(d.res_i_1based)?;
-                let qj = map_pos(d.res_j_1based)?;
-                if construct_residues[qi] != Residue::C || construct_residues[qj] != Residue::C {
-                    return None;
-                }
-                let lo = qi.min(qj);
-                let hi = qi.max(qj);
-                d.res_i_1based = (lo + 1) as u16;
-                d.res_j_1based = (hi + 1) as u16;
-                Some(d)
-            })
-            .collect();
-        let exposed_free_cysteines: Vec<_> = s
-            .exposed_free_cysteines
-            .into_iter()
-            .filter_map(|mut c| {
-                let q_idx = map_pos(c.residue_1based)?;
-                (construct_residues[q_idx] == Residue::C).then(|| {
-                    c.residue_1based = (q_idx + 1) as u16;
-                    c
+            .filter_map(|p| {
+                let (q_idx, residue_1based) =
+                    self.map_atom_pos_to_construct(p.residue_1based, c_len)?;
+                Some(pvault_3d::SurfaceAggregationPatchDto {
+                    residue_1based,
+                    residue: construct_residues[q_idx].to_char(),
+                    sap_8a: p.sap_8a,
+                    hse_up: p.hse_up,
                 })
             })
             .collect();
+        let disulfide_pairs = self.project_disulfide_pairs(s.disulfide_pairs, construct_residues);
+        let exposed_free_cysteines =
+            self.project_exposed_free_cysteines(s.exposed_free_cysteines, construct_residues);
         let electrostatic_patches: Vec<_> = s
             .electrostatic_patches
             .into_iter()
-            .filter_map(|mut e| {
-                let q_idx = map_pos(e.residue_1based)?;
-                e.residue_1based = (q_idx + 1) as u16;
-                e.residue = construct_residues[q_idx].to_char();
-                Some(e)
+            .filter_map(|e| {
+                let (q_idx, residue_1based) =
+                    self.map_atom_pos_to_construct(e.residue_1based, c_len)?;
+                Some(pvault_3d::ElectrostaticPatchDto {
+                    residue_1based,
+                    residue: construct_residues[q_idx].to_char(),
+                    polarity: e.polarity,
+                    potential_phi: e.potential_phi,
+                    hse_up: e.hse_up,
+                })
             })
             .collect();
-        let mapped_metal: Vec<u16> = s
+        let mapped_metal = s
             .metal_coordinated_residues
             .into_iter()
-            .filter_map(|pos_1based| map_pos(pos_1based).map(|q_idx| (q_idx + 1) as u16))
+            .filter_map(|p| self.map_atom_pos_to_construct(p, c_len).map(|(_, cp)| cp))
             .collect();
         let (metal_coordinated_residues, metal_coordinated_cysteines_count) =
             normalize_projected_metal_residues(mapped_metal, construct_residues);
-        let sap_total = if raw_sap_len < 8 {
-            surface_aggregation_patches.len() as u16
-        } else {
-            s.surface_aggregation_patch_total_count
-                .max(surface_aggregation_patches.len() as u16)
-        };
-        let cys_total = if raw_cys_len < 16 {
-            exposed_free_cysteines.len() as u16
-        } else {
-            s.exposed_free_cysteines_total_count
-                .max(exposed_free_cysteines.len() as u16)
-        };
-        let ep_total = if raw_ep_len < 8 {
-            electrostatic_patches.len() as u16
-        } else {
-            s.electrostatic_patch_total_count
-                .max(electrostatic_patches.len() as u16)
-        };
+        let sap_total = reconcile_projected_total_count(
+            raw_sap_len,
+            8,
+            surface_aggregation_patches.len(),
+            s.surface_aggregation_patch_total_count,
+        );
+        let cys_total = reconcile_projected_total_count(
+            raw_cys_len,
+            16,
+            exposed_free_cysteines.len(),
+            s.exposed_free_cysteines_total_count,
+        );
+        let ep_total = reconcile_projected_total_count(
+            raw_ep_len,
+            8,
+            electrostatic_patches.len(),
+            s.electrostatic_patch_total_count,
+        );
         ChainSurfaceAuditDto {
             max_sap_8a: s.max_sap_8a,
             surface_aggregation_patches,
@@ -311,20 +349,33 @@ impl AtomConstructProjection {
     }
 }
 
+fn reconcile_projected_total_count(
+    raw_len: usize,
+    cap: usize,
+    projected_len: usize,
+    orig_total: u16,
+) -> u16 {
+    let proj_u16 = u16::try_from(projected_len).unwrap_or(u16::MAX);
+    if raw_len < cap {
+        proj_u16
+    } else {
+        orig_total.max(proj_u16)
+    }
+}
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "1-based construct coordinates are bounded to <= u16::MAX"
 )]
 fn normalize_projected_metal_residues(
-    raw_positions: Vec<u16>,
+    raw_positions: Vec<pvault_core::types::ConstructPos1>,
     construct_residues: &[Residue],
-) -> (Vec<u16>, u16) {
-    let mut metal_coordinated_residues: Vec<u16> = raw_positions
+) -> (Vec<pvault_core::types::ConstructPos1>, u16) {
+    let mut metal_coordinated_residues: Vec<pvault_core::types::ConstructPos1> = raw_positions
         .into_iter()
         .filter(|&pos_1based| {
-            pos_1based
-                .checked_sub(1)
-                .and_then(|idx| construct_residues.get(usize::from(idx)))
+            construct_residues
+                .get(pos_1based.to_0based().as_usize())
                 .is_some_and(|&r| matches!(r, Residue::C | Residue::H))
         })
         .collect();
@@ -333,10 +384,7 @@ fn normalize_projected_metal_residues(
     let metal_coordinated_cysteines_count = metal_coordinated_residues
         .iter()
         .filter(|&&pos_1based| {
-            pos_1based
-                .checked_sub(1)
-                .and_then(|idx| construct_residues.get(usize::from(idx)))
-                == Some(&Residue::C)
+            construct_residues.get(pos_1based.to_0based().as_usize()) == Some(&Residue::C)
         })
         .count() as u16;
     (
@@ -355,7 +403,8 @@ pub(crate) struct AtomEvolutionaryPriorInput<'a> {
     pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
     pub(crate) construct_topology_exclude_mask: Option<&'a [bool]>,
     pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
-    pub(crate) metal_coordinated_construct_positions: Option<&'a [u16]>,
+    pub(crate) metal_coordinated_construct_positions:
+        Option<&'a [pvault_core::types::ConstructPos1]>,
 }
 
 /// Empirical `State3Di-v2` 20-state surface amino-acid preference distribution (`[state_3di][aa_idx]`,
@@ -489,7 +538,7 @@ fn is_atom_site_protected(
     col_stat: &crate::reader::ColumnConservationStats,
     atom_idx: usize,
     q_idx: usize,
-    construct_pos_1based: u16,
+    construct_pos: pvault_core::types::ConstructPos1,
 ) -> bool {
     let in_cofactor = input
         .resolved_3d
@@ -510,7 +559,7 @@ fn is_atom_site_protected(
             .unwrap_or(false);
     let in_metal = input
         .metal_coordinated_construct_positions
-        .is_some_and(|positions| positions.binary_search(&construct_pos_1based).is_ok());
+        .is_some_and(|positions| positions.binary_search(&construct_pos).is_ok());
     col_stat.is_ultraconserved() || in_cofactor || in_interface || in_topo_excluded || in_metal
 }
 
@@ -559,7 +608,7 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
         {
             let col_stat = &clade_profile.columns[c_col];
             let is_protected_site =
-                is_atom_site_protected(input, col_stat, atom_idx, q_idx, construct_pos.get());
+                is_atom_site_protected(input, col_stat, atom_idx, q_idx, construct_pos);
             let s3di_idx = states_3di_slice
                 .and_then(|s| s.get(atom_idx))
                 .map(|st| usize::from(st.as_u8()).min(19));

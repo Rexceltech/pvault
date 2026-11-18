@@ -74,10 +74,10 @@ fn homolog_hits_1024_fixture() -> &'static Vec<HomologClusterHitDto> {
                     core_pct_id: pct_id,
                     cov_query: cov_t,
                     cov_target: cov_t,
-                    query_start: 1,
-                    query_end: 200,
-                    centroid_start: 1,
-                    centroid_end: 200,
+                    query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 200)
+                        .expect("valid span"),
+                    centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(1, 200)
+                        .expect("valid span"),
                     centroid_len: 220,
                     aln_len: 200,
                     matches_1d: u16::from(pct_id) * 2,

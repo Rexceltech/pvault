@@ -278,7 +278,10 @@ fn parse_single_audit_chain_record(
                 hdr,
                 ConstructDiagnosticSeverity::Error,
                 ConstructDiagnosticCategory::InputValidation,
-                Some([1, u16::try_from(residues.len()).unwrap_or(u16::MAX)]),
+                pvault_core::types::ConstructSpan1::from_raw_1based(
+                    1,
+                    u16::try_from(residues.len()).unwrap_or(u16::MAX),
+                ),
                 "NUCLEOTIDE_LIKE_SEQUENCE",
                 format!(
                     "Chain '{hdr}' is >= 85% A/C/G/T ({acgtu_count}/{} residues) and appears to be an untranslated DNA/RNA sequence.",

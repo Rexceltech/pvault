@@ -27,12 +27,13 @@ use crate::reader::{
     VaultTreeExt,
 };
 use crate::service::{
-    HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec, MotifSpanDto, PrositeSampleHitDto,
+    HomologClusterHitDto, HomologSearchDto, MetadataFilterSpec, PrositeSampleHitDto,
     PrositeSearchDto, SearchResultWithBitmap, SequenceLookupRecordDto, VaultService,
 };
 use bytes::Bytes;
 use pvault_core::types::{
-    ClusterId, ClusterMemberRole, FamilyId, Percentage, Residue, SeqHash64, SeqId, TaxId,
+    ClusterId, ClusterMemberRole, FamilyId, Member, MemberSpan1, Percentage, Residue, SeqHash64,
+    SeqId, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{AccessionDomainQuery, CrossTableJoinKey};
@@ -171,13 +172,13 @@ impl<S: VaultStorage> VaultService<S> {
         let taxon_label = resolved
             .tax_id
             .map(|tid| p3d.metadata().taxon_display_label(tid));
-        let matched_motifs =
-            crate::prosite::scan_sequence_motifs(poly, Some(&resolved.states_3di), true);
+        let matched_motifs = crate::prosite::scan_sequence_motifs_in::<Member>(
+            poly,
+            Some(&resolved.states_3di),
+            true,
+        );
         let seq_len = resolved.span.len_u16();
-        let aligned_span = (seq_len > 0).then_some(crate::service::AlignedSpanDto {
-            start: 1,
-            end: seq_len,
-        });
+        let aligned_span = MemberSpan1::from_raw_1based(1, seq_len);
         let canonical_span =
             (seq_len > 0).then(|| pvault_core::types::CanonicalSpan1::from(resolved.span));
         Some(SequenceLookupRecordDto {
@@ -352,9 +353,8 @@ impl<S: VaultStorage> VaultService<S> {
                 verified_member_hit = !spans.is_empty();
                 motif_spans = spans
                     .into_iter()
-                    .map(|s| MotifSpanDto {
-                        start_pos: s.start_pos.get(),
-                        end_pos: s.end_pos.get(),
+                    .filter_map(|s| {
+                        MemberSpan1::from_raw_1based(s.start_pos.get(), s.end_pos.get())
                     })
                     .collect();
             }
@@ -557,10 +557,8 @@ impl<S: VaultStorage> VaultService<S> {
             core_pct_id: h.core_pct_id,
             cov_query: h.cov_query,
             cov_target: h.cov_target,
-            query_start: h.query_start,
-            query_end: h.query_end,
-            centroid_start: h.centroid_start,
-            centroid_end: h.centroid_end,
+            query_span: h.query_span,
+            centroid_span: h.centroid_span,
             centroid_len: h.centroid_len,
             aln_len: h.aln_len,
             matches_1d: h.matches_1d,
@@ -1149,7 +1147,8 @@ impl<S: VaultStorage> VaultService<S> {
                     pvault_core::biophysics::BiophysicsSummaryDto::from_polypeptide(poly)
                 };
                 let sequence = r.residues_ascii();
-                let matched_motifs = crate::prosite::scan_sequence_motifs(poly, None, true);
+                let matched_motifs =
+                    crate::prosite::scan_sequence_motifs_in::<Member>(poly, None, true);
                 let taxon_label = r.tax_id.map(|tid| meta_index.taxon_display_label(tid));
                 let has_3d = self.has_3d_for_seq(r.seq_id);
                 SequenceLookupRecordDto {
@@ -1167,7 +1166,9 @@ impl<S: VaultStorage> VaultService<S> {
                     cov_to_centroid: r.cov_to_centroid.get(),
                     seq_len: r.seq_len,
                     termini: crate::dsl::TerminiFlagsDto::from(termini),
-                    aligned_span: r.aligned_span.map(crate::service::AlignedSpanDto::from),
+                    aligned_span: r
+                        .aligned_span
+                        .and_then(pvault_core::types::AlignedCoreSpan::as_member_span1),
                     canonical_span: r.canonical_span,
                     conf_count: u16::from(has_3d),
                     has_3d,

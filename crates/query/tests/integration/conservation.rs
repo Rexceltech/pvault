@@ -151,8 +151,8 @@ fn test_pinned_query_span_meta_and_scrolled_slice_boundaries() {
     let span = vp_full
         .pinned_query_span
         .expect("pinned_query_span must be populated");
-    assert_eq!(span.aligned_start_1based.get(), 3);
-    assert_eq!(span.aligned_end_1based.get(), 14);
+    assert_eq!(span.aligned_span.start_1based(), 3);
+    assert_eq!(span.aligned_span.end_1based(), 14);
     assert_eq!(span.query_len.get(), 14);
     assert_eq!(span.slice_query_offset, 0);
 
@@ -172,8 +172,8 @@ fn test_pinned_query_span_meta_and_scrolled_slice_boundaries() {
         "post-column insertion at c_pos=4 (attached to col 3) must not leak into scrolled slice starting at col 4"
     );
     let scrolled_span = vp_scrolled.pinned_query_span.unwrap();
-    assert_eq!(scrolled_span.aligned_start_1based.get(), 3);
-    assert_eq!(scrolled_span.aligned_end_1based.get(), 14);
+    assert_eq!(scrolled_span.aligned_span.start_1based(), 3);
+    assert_eq!(scrolled_span.aligned_span.end_1based(), 14);
     assert_eq!(scrolled_span.slice_query_offset, 8);
 }
 

@@ -320,7 +320,7 @@ mod tests {
         let payload = json!({
             "chain_id": 42,
             "accession": "1FRAG_A",
-            "span_start_1based": 10,
+            "canonical_span": { "start": 10, "end": 329 },
             "residue_count": 320,
             "rmsd": 0.412,
             "tm_score": 0.9412,

@@ -81,10 +81,10 @@ fn write_3di_search_results(
             h.alignment_score,
             h.bit_score,
             h.e_value,
-            h.query_start,
-            h.query_end,
-            h.target_start,
-            h.target_end,
+            h.query_span.start_1based(),
+            h.query_span.end_1based(),
+            h.target_span.start_1based(),
+            h.target_span.end_1based(),
             h.span_len,
             h.description
         )?;
@@ -239,11 +239,8 @@ fn write_homolog_search_results(
                 let pct = (f64::from(c.matches_1d) * 100.0) / f64::from(c.aln_len);
                 (c.aln_len, pct, u32::from(c.mismatches_1d), c.gap_opens)
             } else {
-                let q_span = c.query_end.saturating_sub(c.query_start).saturating_add(1);
-                let c_span = c
-                    .centroid_end
-                    .saturating_sub(c.centroid_start)
-                    .saturating_add(1);
+                let q_span = c.query_span.len_u16();
+                let c_span = c.centroid_span.len_u16();
                 let len = u32::from(q_span.max(c_span));
                 let mm = len * u32::from(100 - c.pct_id_to_query) / 100;
                 (len, f64::from(c.pct_id_to_query), mm, 0)
@@ -252,10 +249,10 @@ fn write_homolog_search_results(
                 out,
                 "query\t{}\t{pident:.1}\t{aln_len}\t{mismatches}\t{gap_opens}\t{}\t{}\t{}\t{}\t{:.2e}\t{:.1}",
                 c.centroid_accession,
-                c.query_start,
-                c.query_end,
-                c.centroid_start,
-                c.centroid_end,
+                c.query_span.start_1based(),
+                c.query_span.end_1based(),
+                c.centroid_span.start_1based(),
+                c.centroid_span.end_1based(),
                 c.e_value,
                 c.bit_score
             )?;
@@ -301,10 +298,10 @@ fn write_homolog_search_results(
             c.pct_id_to_query,
             c.core_pct_id,
             c.cov_query,
-            c.query_start,
-            c.query_end,
-            c.centroid_start,
-            c.centroid_end,
+            c.query_span.start_1based(),
+            c.query_span.end_1based(),
+            c.centroid_span.start_1based(),
+            c.centroid_span.end_1based(),
             c.centroid_len,
             c.member_count,
             c.centroid_description
@@ -706,10 +703,10 @@ mod tests {
                 core_pct_id: 100,
                 cov_query: 100,
                 cov_target: 100,
-                query_start: qs,
-                query_end: qe,
-                centroid_start: cs,
-                centroid_end: ce,
+                query_span: pvault_core::types::ConstructSpan1::from_raw_1based(qs, qe)
+                    .expect("qs..=qe"),
+                centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(cs, ce)
+                    .expect("cs..=ce"),
                 centroid_len: 20,
                 aln_len: u32::from(len),
                 matches_1d: len,

@@ -9,8 +9,8 @@ use pvault_core::prosite::mark_catalytic_and_cofactor_conserved_residues;
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
     CentroidCol, CentroidCol0, CentroidColSpan0, ClusterId, ClusterMemberRole, ConstructDefect,
-    DeltaOp, FrameProjection, ModelAtom, ModelAtomIdx0, Percentage, QueryCol0, RawClusterMeta,
-    Residue, RowWindow, SeqId, SequenceDelta, TaxId,
+    ConstructSpan1, DeltaOp, FrameProjection, MemberSpan1, ModelAtom, ModelAtomIdx0, Percentage,
+    QueryCol0, RawClusterMeta, Residue, RowWindow, SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -20,8 +20,7 @@ use std::sync::LazyLock;
 /// 1-based aligned query span and slice-offset telemetry for a pinned construct.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedQuerySpanMeta {
-    pub aligned_start_1based: NonZeroU16,
-    pub aligned_end_1based: NonZeroU16,
+    pub aligned_span: ConstructSpan1,
     pub query_len: NonZeroU16,
     pub slice_query_offset: u16,
 }
@@ -119,7 +118,7 @@ pub struct ConstructViolationEvalSpec<'a> {
     pub contact_positions: &'a [CentroidCol0],
     pub is_exact_vault_member: bool,
     /// `true` when the caller anchored an explicit reference cluster/parent (`cluster_selector`,
-    /// `batch_construct_seqs`, `dms_span_1idx`, or MSA viewport inspection); `false` for unanchored
+    /// `batch_construct_seqs`, `dms_span`, or MSA viewport inspection); `false` for unanchored
     /// standalone FASTA construct audits (`INV-WAVE5-CLADE-ENTROPY-1`).
     pub has_explicit_reference_parent: bool,
 }
@@ -208,7 +207,7 @@ pub struct ViewportMsaRow {
     pub pct_id_to_centroid: Percentage,
     pub cov_to_centroid: Percentage,
     pub seq_len: u16,
-    pub aligned_span: crate::service::AlignedSpanDto,
+    pub aligned_span: Option<MemberSpan1>,
     pub a3m_slice: Vec<u8>,
 }
 
@@ -552,9 +551,8 @@ fn decode_viewport_rows<S: VaultStorage>(
                         &mut a3m_slice,
                         &profile.residues[col_slice_range.clone()],
                     );
-                    crate::service::AlignedSpanDto::from(
-                        pvault_core::types::AlignedCoreSpan::full_length(entry.seq_len),
-                    )
+                    pvault_core::types::AlignedCoreSpan::full_length(entry.seq_len)
+                        .as_member_span1()
                 }
                 ClusterMemberRole::DeltaRecord { .. } => {
                     let rec = role
@@ -574,7 +572,7 @@ fn decode_viewport_rows<S: VaultStorage>(
                         cols,
                         &mut a3m_slice,
                     )?;
-                    crate::service::AlignedSpanDto::from(core_span)
+                    core_span.as_member_span1()
                 }
             };
 
@@ -1147,15 +1145,14 @@ fn compute_pinned_query_span_meta(
         .iter()
         .rev()
         .find_map(|entry| entry.map(|(qp, _)| qp.get()))?;
-    let aligned_start_1based = NonZeroU16::new(first_q.saturating_add(1))?;
-    let aligned_end_1based = NonZeroU16::new(last_q.saturating_add(1))?;
+    let aligned_span =
+        ConstructSpan1::from_raw_1based(first_q.saturating_add(1), last_q.saturating_add(1))?;
     let q_len_u16 = u16::try_from(query_len_raw).unwrap_or(u16::MAX);
-    let query_len = NonZeroU16::new(q_len_u16.max(aligned_end_1based.get()))?;
+    let query_len = NonZeroU16::new(q_len_u16.max(aligned_span.end_1based()))?;
     let clamped_offset = raw_slice_offset.min(query_len_raw);
     let slice_query_offset = u16::try_from(clamped_offset).unwrap_or(u16::MAX);
     Some(PinnedQuerySpanMeta {
-        aligned_start_1based,
-        aligned_end_1based,
+        aligned_span,
         query_len,
         slice_query_offset,
     })

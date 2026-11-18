@@ -1203,7 +1203,10 @@ fn test_wave3_surface_audit_dto_serde_wire_omission() -> anyhow::Result<()> {
     assert!(zero_json.get("metal_coordinated_residues").is_none());
     let nonzero_dto = pvault_query::service::ChainSurfaceAuditDto {
         metal_coordinated_cysteines_count: 4,
-        metal_coordinated_residues: vec![3, 6, 26, 30],
+        metal_coordinated_residues: [3u16, 6, 26, 30]
+            .into_iter()
+            .filter_map(pvault_core::types::ConstructPos1::new)
+            .collect(),
         ..Default::default()
     };
     let nonzero_json = serde_json::to_value(&nonzero_dto)?;
@@ -1486,11 +1489,11 @@ fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> an
         Some(false)
     );
     assert_eq!(
-        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_start_pos"].as_u64(),
+        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
         Some(1)
     );
     assert_eq!(
-        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_end_pos"].as_u64(),
+        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
         Some(177)
     );
     assert!(
@@ -1561,12 +1564,12 @@ fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyho
         Some(true)
     );
     assert_eq!(
-        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_start_pos"].as_u64(),
+        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
         Some(66),
         "micro-snap steps N-terminus from Tyr68 to Ser66 to avoid aromatic N-degron"
     );
     assert_eq!(
-        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_end_pos"].as_u64(),
+        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
         Some(135),
         "micro-snap steps C-terminus from Glu134 (penultimate Ile133) to Arg135 to avoid hydrophobic C-plug"
     );
@@ -1724,7 +1727,7 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
         "pvault_evaluate_construct",
         &json!({
             "cluster_id": 0,
-            "scan_mutagenesis_span": [1, 12]
+            "scan_mutagenesis_span": { "start": 1, "end": 12 }
         }),
     )?;
     assert_eq!(
@@ -1732,20 +1735,12 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
         Some("centroid")
     );
     assert_eq!(
-        cluster_dms_val["dms_window"]["span_start_1based"].as_u64(),
-        Some(1)
+        cluster_dms_val["dms_window"]["span"],
+        json!({ "start": 1, "end": 12 })
     );
     assert_eq!(
-        cluster_dms_val["dms_window"]["span_end_1based"].as_u64(),
-        Some(12)
-    );
-    assert_eq!(
-        cluster_dms_val["dms_window"]["centroid_col_start_1based"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        cluster_dms_val["dms_window"]["centroid_col_end_1based"].as_u64(),
-        Some(12)
+        cluster_dms_val["dms_window"]["centroid_span"],
+        json!({ "start": 1, "end": 12 })
     );
 
     let tagged_construct = format!("MHHHHHHSSGENLYFQG{unanchored_seq}");
@@ -1776,21 +1771,77 @@ fn test_wave1_mcp_dms_coordinate_frame_parity() -> anyhow::Result<()> {
         Some("construct")
     );
     assert_eq!(
-        tagged_dms_val["dms_window"]["span_start_1based"].as_u64(),
-        Some(1)
+        tagged_dms_val["dms_window"]["span"],
+        json!({ "start": 1, "end": 25 })
     );
     assert_eq!(
-        tagged_dms_val["dms_window"]["span_end_1based"].as_u64(),
-        Some(25)
+        tagged_dms_val["dms_window"]["centroid_span"],
+        json!({ "start": 1, "end": 8 })
     );
+    Ok(())
+}
+
+#[test]
+fn test_stage_b_mcp_mutagenesis_span_and_lookup_motif_wire() -> anyhow::Result<()> {
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+    let tagged_construct = format!("MHHHHHHSSGENLYFQG{seq0}");
+
+    // Tag-only DMS window (`1..=17`) emits `window_cols == 0` and omits/nulls `centroid_span` cleanly!
+    let tag_only_dms_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "cluster_id": 0,
+            "construct_seq": tagged_construct,
+            "scan_mutagenesis_span": { "start": 1, "end": 17 }
+        }),
+    )?;
     assert_eq!(
-        tagged_dms_val["dms_window"]["centroid_col_start_1based"].as_u64(),
-        Some(1)
+        tag_only_dms_val["dms_window"]["coordinate_frame"].as_str(),
+        Some("construct")
     );
-    assert_eq!(
-        tagged_dms_val["dms_window"]["centroid_col_end_1based"].as_u64(),
-        Some(8)
+    assert_eq!(tag_only_dms_val["dms_window"]["window_cols"], 0);
+    assert!(tag_only_dms_val["dms_window"]["centroid_span"].is_null());
+
+    // Malformed `scan_mutagenesis_span` fails closed across both object and array inputs!
+    assert!(
+        server
+            .call_tool(
+                "pvault_evaluate_construct",
+                &json!({ "cluster_id": 0, "scan_mutagenesis_span": { "start": 0, "end": 5 } }),
+            )
+            .is_err()
     );
+    assert!(
+        server
+            .call_tool(
+                "pvault_evaluate_construct",
+                &json!({ "cluster_id": 0, "scan_mutagenesis_span": [8, 5] }),
+            )
+            .is_err()
+    );
+
+    // `pvault_lookup_accession` inline compact motif emits `"span": {"start", "end"}` (`0` legacy start_pos/end_pos)!
+    let lookup_hom0 = server.call_tool(
+        "pvault_lookup_accession",
+        &json!({
+            "query": "HOM_00",
+            "include": ["biophysics"]
+        }),
+    )?;
+    let rec0 = &lookup_hom0["matches"][0];
+    let matched_motifs = rec0["matched_motifs"]
+        .as_array()
+        .expect("HOM_00 has @kinase_dfg motif");
+    assert!(!matched_motifs.is_empty());
+    assert_eq!(matched_motifs[0]["span"], json!({ "start": 10, "end": 17 }));
+    assert!(matched_motifs[0].get("start_pos").is_none());
+    assert!(matched_motifs[0].get("end_pos").is_none());
     Ok(())
 }
 

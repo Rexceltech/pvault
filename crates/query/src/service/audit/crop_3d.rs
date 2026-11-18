@@ -187,19 +187,25 @@ fn resolve_bio_target_window(
 ) -> Option<BioTargetWindow> {
     let residues = construct_slice.residues();
     let seq_len_u16 = residues.len() as u16;
+    if seq_len_u16 == 0 {
+        return None;
+    }
     let cleavage = evaluate_cleavage_and_mature_profile(construct_slice, intent);
-    let bio_s = if crop.recommended_start_pos <= 1 && cleavage.target_core_start_1based > 1 {
-        cleavage.target_core_start_1based
+    let rec_start = crop.recommended_span.map_or(1, |s| s.start_1based());
+    let rec_end = crop
+        .recommended_span
+        .map_or(seq_len_u16, |s| s.end_1based());
+    let tc_start = cleavage.target_core_span.map_or(0, |s| s.start_1based());
+    let tc_end = cleavage.target_core_span.map_or(0, |s| s.end_1based());
+    let bio_s = if rec_start <= 1 && tc_start > 1 {
+        tc_start
     } else {
-        crop.recommended_start_pos.max(1)
+        rec_start.max(1)
     };
-    let bio_e = if crop.recommended_end_pos >= seq_len_u16
-        && cleavage.target_core_end_1based > 0
-        && cleavage.target_core_end_1based < seq_len_u16
-    {
-        cleavage.target_core_end_1based
+    let bio_e = if rec_end >= seq_len_u16 && tc_end > 0 && tc_end < seq_len_u16 {
+        tc_end
     } else {
-        crop.recommended_end_pos.min(seq_len_u16)
+        rec_end.min(seq_len_u16)
     };
     if bio_e < bio_s {
         return None;
@@ -224,8 +230,8 @@ fn has_terminal_1d_idr_candidate(spans: &[TopologySpanDto], bio_s: u16, bio_e: u
         if sp.kind != TopologySpanKind::LowComplexityIdr {
             return false;
         }
-        let s = sp.start_pos.max(bio_s);
-        let e = sp.end_pos.min(bio_e);
+        let s = sp.span.start_1based().max(bio_s);
+        let e = sp.span.end_1based().min(bio_e);
         if e < s || e - s + 1 < MIN_TRIM_PER_TERMINUS_AA {
             return false;
         }
@@ -314,8 +320,8 @@ fn mark_cofactor_topology_and_interface_anchors(
     }
     for span in &crop.topology_spans {
         if span.kind == TopologySpanKind::CoiledCoil {
-            let s0 = usize::from(span.start_pos.saturating_sub(1)).min(seq_len);
-            let e0 = usize::from(span.end_pos).min(seq_len);
+            let s0 = usize::from(span.span.start_1based() - 1).min(seq_len);
+            let e0 = usize::from(span.span.end_1based()).min(seq_len);
             if e0 > s0 {
                 is_anchored[s0..e0].fill(true);
             }
@@ -593,11 +599,22 @@ fn apply_validated_3d_trims(
 ) {
     let residues = construct_slice.residues();
     let seq_len_u16 = residues.len() as u16;
-    let new_start = n_trim.unwrap_or(crop.recommended_start_pos);
-    let new_end = c_trim.unwrap_or(crop.recommended_end_pos);
+    if seq_len_u16 == 0 {
+        return;
+    }
+    let rec_start = crop.recommended_span.map_or(1, |s| s.start_1based());
+    let rec_end = crop
+        .recommended_span
+        .map_or(seq_len_u16, |s| s.end_1based());
+    let new_start = n_trim.unwrap_or(rec_start);
+    let new_end = c_trim.unwrap_or(rec_end);
     if new_end < new_start || usize::from(new_end - new_start) + 1 < MIN_FOLDED_CORE_AA {
         return;
     }
+    let Some(new_span) = pvault_core::types::ConstructSpan1::from_raw_1based(new_start, new_end)
+    else {
+        return;
+    };
     if let Some(ns) = n_trim {
         crop.rationale.push(format!(
             "Trimmed 3D-disordered N-terminal overhang (aa {}..{}) with loop-cushioned micro-snap at {}{}",
@@ -616,8 +633,7 @@ fn apply_validated_3d_trims(
             ce,
         ));
     }
-    crop.recommended_start_pos = new_start;
-    crop.recommended_end_pos = new_end;
+    crop.recommended_span = Some(new_span);
     crop.trimmed_n_term_residues = new_start.saturating_sub(1);
     crop.trimmed_c_term_residues = seq_len_u16.saturating_sub(new_end);
     crop.crop_applied = new_start > 1 || new_end < seq_len_u16;
@@ -749,8 +765,8 @@ fn retain_unrefuted_idr_subspans(
             updated.push(*span);
             continue;
         }
-        let s0 = usize::from(span.start_pos.saturating_sub(1)).min(seq_len);
-        let e0 = usize::from(span.end_pos).min(seq_len);
+        let s0 = usize::from(span.span.start_1based() - 1).min(seq_len);
+        let e0 = usize::from(span.span.end_1based()).min(seq_len);
         let mut run_s0 = s0;
         while run_s0 < e0 {
             if is_3d_structured[run_s0] {
@@ -761,10 +777,14 @@ fn retain_unrefuted_idr_subspans(
             while run_e0 < e0 && !is_3d_structured[run_e0] {
                 run_e0 += 1;
             }
-            if run_e0 - run_s0 >= 20 {
+            if run_e0 - run_s0 >= 20
+                && let Some(sub_span) = pvault_core::types::ConstructSpan1::from_raw_1based(
+                    u16::try_from(run_s0 + 1).unwrap_or(u16::MAX),
+                    u16::try_from(run_e0).unwrap_or(u16::MAX),
+                )
+            {
                 updated.push(TopologySpanDto {
-                    start_pos: u16::try_from(run_s0 + 1).unwrap_or(u16::MAX),
-                    end_pos: u16::try_from(run_e0).unwrap_or(u16::MAX),
+                    span: sub_span,
                     ..*span
                 });
             }

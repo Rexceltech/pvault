@@ -12,6 +12,7 @@ use crate::reader::ViolationSeverityTier;
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, ConstructDiagnosticCategory, ConstructDiagnosticSeverity,
 };
+use pvault_core::types::{ConstructPos1, ConstructSpan1};
 
 pub(super) fn append_chain_surface_and_cys_diagnostics(
     chain: &ChainViabilityDto,
@@ -156,7 +157,7 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
                 chain,
                 severity,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                Some([first_cys, first_cys]),
+                ConstructSpan1::try_new(first_cys, first_cys),
                 "EXPOSED_FREE_CYSTEINE_3D",
                 format!(
                     "{total_free} unpaired solvent-exposed free-thiol cysteine(s) detected in 3D structure{preview_clause} (HSE-up <= 12; {} disulfide pair(s){metal_clause}, {} buried free Cys).",
@@ -176,6 +177,8 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
         && !has_fes;
     if disulfide_cytosolic_warn {
         let first_pair = &surf.disulfide_pairs[0];
+        let pair_lo = first_pair.res_i_1based.min(first_pair.res_j_1based);
+        let pair_hi = first_pair.res_i_1based.max(first_pair.res_j_1based);
         let pairs_str = surf
             .disulfide_pairs
             .iter()
@@ -192,7 +195,7 @@ fn append_chain_3d_cys_and_disulfide_diagnostics(
                 chain,
                 ConstructDiagnosticSeverity::Warning,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                Some([first_pair.res_i_1based, first_pair.res_j_1based]),
+                ConstructSpan1::try_new(pair_lo, pair_hi),
                 "DISULFIDE_IN_CYTOSOLIC",
                 format!(
                     "{} structural disulfide bridge(s) detected in 3D ({pairs_str}) under reducing Cytosolic intent; native disulfides will not oxidize in standard E. coli cytoplasm (trxB+/gor+).",
@@ -267,7 +270,7 @@ fn append_chain_3d_surface_diagnostics(
                 chain,
                 ConstructDiagnosticSeverity::Info,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                Some([first_patch, first_patch]),
+                ConstructSpan1::try_new(first_patch, first_patch),
                 "SURFACE_HYDROPHOBIC_PATCH_SAP",
                 format_sap_patch_message(surf),
             )
@@ -329,7 +332,7 @@ fn append_chain_3d_electrostatic_diagnostics(
         let first_ep = surf
             .electrostatic_patches
             .first()
-            .map(|p| [p.residue_1based, p.residue_1based]);
+            .and_then(|p| ConstructSpan1::try_new(p.residue_1based, p.residue_1based));
         let preview_clause = format_electrostatic_preview(surf, total_ep);
         out.push(
             ConstructDiagnosticItemDto::for_chain(
@@ -357,7 +360,7 @@ fn append_chain_3d_electrostatic_diagnostics(
                 chain,
                 ConstructDiagnosticSeverity::Info,
                 ConstructDiagnosticCategory::SurfaceAndDisulfide,
-                Some([first_ep.residue_1based, first_ep.residue_1based]),
+                ConstructSpan1::try_new(first_ep.residue_1based, first_ep.residue_1based),
                 "ELECTROSTATIC_SURFACE_PATCH",
                 format!(
                     "{total_ep} concentrated solvent-exposed electrostatic patch residue(s) detected{preview_clause} (|Phi| >= {:.2}; top: {}{} Phi = {:+.2}, dipole = {:.1} D).",
@@ -438,10 +441,10 @@ pub(super) fn append_chain_evolutionary_diagnostics(
             .iter()
             .find(|v| v.severity_tier == min_tier)
             .unwrap_or(&chain.violations[0]);
-        let span_1based = top_v
+        let span = top_v
             .query_pos_1based
-            .or_else(|| (chain.seq_len > 0).then_some(1))
-            .map(|pos| [pos, pos]);
+            .or_else(|| (chain.seq_len > 0).then(|| ConstructPos1::new(1)).flatten())
+            .and_then(|pos| ConstructSpan1::try_new(pos, pos));
         let (sev, code, noun, rem) = match min_tier {
             ViolationSeverityTier::UltraconservedError => (
                 ConstructDiagnosticSeverity::Error,
@@ -468,7 +471,7 @@ pub(super) fn append_chain_evolutionary_diagnostics(
                 chain,
                 sev,
                 cat,
-                span_1based,
+                span,
                 code,
                 format!("{} {noun} detected ({detail}).", chain.violations.len()),
             )

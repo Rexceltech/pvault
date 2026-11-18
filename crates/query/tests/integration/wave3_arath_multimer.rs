@@ -530,7 +530,10 @@ fn wave3_kinb3_domain_envelope_vs_internal_deletion_and_ortholog_length_bounds()
     let del_len = u16::try_from(kinb2_int_del.len()).unwrap();
     for v in &rep_del.chains[0].violations {
         if v.defect_kind == "deleted" {
-            let qp = v.query_pos_1based.expect("attributed junction_query_pos");
+            let qp = v
+                .query_pos_1based
+                .expect("attributed junction_query_pos")
+                .get();
             assert!(
                 (1..=del_len).contains(&qp),
                 "invalid deleted query_pos_1based {qp} vs len {del_len}"
@@ -544,10 +547,10 @@ fn wave3_kinb3_domain_envelope_vs_internal_deletion_and_ortholog_length_bounds()
     q_chop.cluster_selector = sel0;
     let rep_chop = svc.audit_construct(&q_chop).expect("audit chop12");
     assert!(
-        rep_chop.chains[0]
-            .violations
-            .iter()
-            .any(|v| v.defect_kind == "deleted" && v.query_pos_1based == Some(1)),
+        rep_chop.chains[0].violations.iter().any(|v| {
+            v.defect_kind == "deleted"
+                && v.query_pos_1based.map(pvault_core::types::Pos1::get) == Some(1)
+        }),
         "12-aa N-terminal chop without Met1 must flag Deleted at query_pos_1based=1: {:?}",
         rep_chop.chains[0].violations
     );

@@ -5,7 +5,7 @@ use super::{
     AaComposition, NDegronAuditDto, evaluate_n_degron_audit, scan_terminal_engineering_cassettes,
     signal_peptide_cleavage_pos,
 };
-use crate::types::{Canonical, Construct, FrameProjection, Residue};
+use crate::types::{Canonical, Construct, ConstructPos1, ConstructSpan1, FrameProjection, Residue};
 use serde::{Deserialize, Serialize};
 
 /// Minimum mature core length (`12 aa`) required before stripping terminal affinity tags or signal peptides.
@@ -183,13 +183,13 @@ pub struct CleavageMatureProfileDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protease_site: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleavage_pos_1based: Option<u16>,
+    pub cleavage_pos: Option<ConstructPos1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub c_cleavage_pos_1based: Option<u16>,
-    pub mature_start_1based: u16,
-    pub mature_end_1based: u16,
-    pub target_core_start_1based: u16,
-    pub target_core_end_1based: u16,
+    pub c_cleavage_pos: Option<ConstructPos1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mature_span: Option<ConstructSpan1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_core_span: Option<ConstructSpan1>,
     pub expressed_len: u16,
     pub expressed_mw_da: f32,
     pub expressed_pi: f32,
@@ -542,7 +542,7 @@ pub const ROBINSON_ASN_XAA_HALF_LIFE_DAYS: [f32; 20] = [
 /// with Robinson & Robinson (*PNAS* 2001) quantitative half-life estimation at pH 7.4, 37°C (`RM-116`).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChemicalDegradationSiteDto {
-    pub pos_1based: u16,
+    pub pos_1based: ConstructPos1,
     pub motif: String,
     pub mechanism: &'static str,
     pub local_coil_score: f32,
@@ -554,8 +554,7 @@ pub struct ChemicalDegradationSiteDto {
 /// Multi-domain fusion linker geometry, protease susceptibility, and 3D Euclidean strain audit (`RM-116`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterDomainLinkerAuditDto {
-    pub start_1based: u16,
-    pub end_1based: u16,
+    pub span: ConstructSpan1,
     pub sequence: String,
     pub linker_class: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -591,8 +590,8 @@ enum TerminalCapNoteKind {
 pub struct TerminalBoundaryCapAuditDto {
     pub cuts_structured_element: bool,
     pub hydrophobic_overhang: bool,
-    pub snapped_start_1based: u16,
-    pub snapped_end_1based: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapped_span: Option<ConstructSpan1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_note: Option<String>,
     #[serde(skip)]
@@ -612,11 +611,10 @@ impl TerminalBoundaryCapAuditDto {
         self.cuts_structured_element || self.hydrophobic_overhang
     }
 
-    /// Atomically updates `snapped_start_1based`, `snapped_end_1based`, and `boundary_note`
+    /// Atomically updates `snapped_span` and `boundary_note`
     /// (`INV-BOUNDARY-CAP-UNIFIED-SNAP-1`) so prose and remediation bounds never diverge.
     pub fn retarget_snap_bounds(&mut self, start_1based: u16, end_1based: u16) {
-        self.snapped_start_1based = start_1based;
-        self.snapped_end_1based = end_1based;
+        self.snapped_span = ConstructSpan1::from_raw_1based(start_1based, end_1based);
         if self.has_cap_defect() {
             let kind = if self.note_kind == TerminalCapNoteKind::None {
                 TerminalCapNoteKind::GenericCapOrOverhang
@@ -633,11 +631,14 @@ impl TerminalBoundaryCapAuditDto {
         }
     }
 
-    /// Returns `true` when `snapped_{start,end}_1based` forms a valid, non-noop trim relative to
+    /// Returns `true` when `snapped_span` forms a valid, non-noop trim relative to
     /// the evaluated bounds (`fallback_eval_start..=fallback_eval_end`).
     #[inline]
     #[must_use]
     pub fn has_actionable_snap(&self, fallback_eval_start: u16, fallback_eval_end: u16) -> bool {
+        let Some(snapped) = self.snapped_span.filter(|_| self.has_cap_defect()) else {
+            return false;
+        };
         let eval_s = if self.eval_start_1based > 0 {
             self.eval_start_1based
         } else {
@@ -648,21 +649,18 @@ impl TerminalBoundaryCapAuditDto {
         } else {
             fallback_eval_end.max(eval_s)
         };
-        self.has_cap_defect()
-            && self.snapped_start_1based >= 1
-            && self.snapped_end_1based >= self.snapped_start_1based
-            && (self.snapped_start_1based != eval_s || self.snapped_end_1based != eval_e)
+        snapped.start_1based() != eval_s || snapped.end_1based() != eval_e
     }
 
-    /// Returns the valid closed 1-based offending span `[start, end]` (`1 <= start <= end <= eval_e`,
+    /// Returns the valid closed 1-based offending span (`ConstructSpan1`,
     /// `INV-DIAG-OFFENDING-SPAN-1`) for `TERMINAL_BOUNDARY_CAP` diagnostics.
     #[inline]
     #[must_use]
-    pub fn offending_span_1based(
+    pub fn offending_span(
         &self,
         fallback_eval_start: u16,
         fallback_eval_end: u16,
-    ) -> Option<[u16; 2]> {
+    ) -> Option<ConstructSpan1> {
         if !self.has_cap_defect() {
             return None;
         }
@@ -676,11 +674,10 @@ impl TerminalBoundaryCapAuditDto {
         } else {
             fallback_eval_end.max(eval_s)
         };
+        let snapped_s = self.snapped_span.map_or(eval_s, |s| s.start_1based());
+        let snapped_e = self.snapped_span.map_or(eval_e, |s| s.end_1based());
         let locus = if self.defect_locus == TerminalCapDefectLocus::None {
-            match (
-                self.snapped_start_1based > eval_s,
-                self.snapped_end_1based < eval_e,
-            ) {
+            match (snapped_s > eval_s, snapped_e < eval_e) {
                 (true, false) => TerminalCapDefectLocus::NTerminus,
                 (false, true) => TerminalCapDefectLocus::CTerminus,
                 _ => TerminalCapDefectLocus::BothTermini,
@@ -688,23 +685,24 @@ impl TerminalBoundaryCapAuditDto {
         } else {
             self.defect_locus
         };
-        Some(match locus {
+        let [s, e] = match locus {
             TerminalCapDefectLocus::BothTermini | TerminalCapDefectLocus::None => [eval_s, eval_e],
             TerminalCapDefectLocus::NTerminus => {
-                if self.snapped_start_1based > eval_s {
-                    [eval_s, (self.snapped_start_1based - 1).min(eval_e)]
+                if snapped_s > eval_s {
+                    [eval_s, (snapped_s - 1).min(eval_e)]
                 } else {
                     [eval_s, eval_s.saturating_add(1).min(eval_e)]
                 }
             }
             TerminalCapDefectLocus::CTerminus => {
-                if self.snapped_end_1based < eval_e {
-                    [(self.snapped_end_1based + 1).max(eval_s), eval_e]
+                if snapped_e < eval_e {
+                    [(snapped_e + 1).max(eval_s), eval_e]
                 } else {
                     [eval_e.saturating_sub(1).max(eval_s), eval_e]
                 }
             }
-        })
+        };
+        ConstructSpan1::from_raw_1based(s, e)
     }
 }
 
@@ -735,8 +733,8 @@ fn format_combined_protease_site(
 }
 
 /// Evaluates the expressed construct (`1..=expressed_len`), the physically produced mature
-/// polypeptide (`mature_start_1based..=mature_end_1based`), and the tag-free biological target
-/// insert (`target_core_start_1based..=target_core_end_1based`, `MIN_MATURE_CORE_LEN = 12`).
+/// polypeptide (`mature_span`), and the tag-free biological target
+/// insert (`target_core_span`, `MIN_MATURE_CORE_LEN = 12`).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
@@ -821,12 +819,10 @@ pub fn evaluate_cleavage_and_mature_profile(
     CleavageMatureProfileDto {
         detected_tags,
         protease_site,
-        cleavage_pos_1based,
-        c_cleavage_pos_1based,
-        mature_start_1based: (mature_start + 1) as u16,
-        mature_end_1based: mature_end as u16,
-        target_core_start_1based: (core_s0 + 1) as u16,
-        target_core_end_1based: core_e0 as u16,
+        cleavage_pos: cleavage_pos_1based.and_then(ConstructPos1::new),
+        c_cleavage_pos: c_cleavage_pos_1based.and_then(ConstructPos1::new),
+        mature_span: ConstructSpan1::from_raw_1based((mature_start + 1) as u16, mature_end as u16),
+        target_core_span: ConstructSpan1::from_raw_1based((core_s0 + 1) as u16, core_e0 as u16),
         expressed_len: seq_len as u16,
         expressed_mw_da: round_2dp(expressed_comp.molecular_weight_da()),
         expressed_pi: round_2dp(expressed_comp.isoelectric_point()),
@@ -1323,8 +1319,11 @@ pub fn scan_coil_gated_chemical_liabilities_with_3d(
         if half_life.is_some_and(|t| t > 35.0) {
             continue;
         }
+        let Some(pos_1based) = ConstructPos1::new((i + 1) as u16) else {
+            continue;
+        };
         sites.push(ChemicalDegradationSiteDto {
-            pos_1based: (i + 1) as u16,
+            pos_1based,
             motif: format!("{}{}", r0.to_char(), r1.to_char()),
             mechanism: mech,
             local_coil_score: coil_score,
@@ -1478,7 +1477,7 @@ fn build_linker_audit_entry_resolved_anchors(
     end_0_excl: usize,
     base_class: &str,
     anchor_ca_pair: Option<([f32; 3], [f32; 3])>,
-) -> InterDomainLinkerAuditDto {
+) -> Option<InterDomainLinkerAuditDto> {
     let slice = &residues[start_0..end_0_excl];
     let seq_str: String = slice.iter().map(|r| r.to_char()).collect();
     let comp = AaComposition::from_residues(slice);
@@ -1498,15 +1497,15 @@ fn build_linker_audit_entry_resolved_anchors(
     let is_geometrically_strained =
         end_to_end_distance_a.is_some_and(|dist| dist > max_relaxed_reach);
 
-    InterDomainLinkerAuditDto {
-        start_1based: (start_0 + 1) as u16,
-        end_1based: end_0_excl as u16,
+    let span = ConstructSpan1::from_raw_1based((start_0 + 1) as u16, end_0_excl as u16)?;
+    Some(InterDomainLinkerAuditDto {
+        span,
         sequence: seq_str,
         linker_class,
         protease_liability,
         end_to_end_distance_a,
         is_geometrically_strained,
-    }
+    })
 }
 
 #[inline]
@@ -1531,7 +1530,7 @@ fn resolve_optional_anchor_pair(
 
 fn scan_inter_domain_linkers_with_anchor_lookup<F>(
     residues: &[Residue],
-    domain_spans_1based: &[[u16; 2]],
+    domain_spans: &[ConstructSpan1],
     lookup_anchors: F,
 ) -> Vec<InterDomainLinkerAuditDto>
 where
@@ -1543,12 +1542,12 @@ where
     }
     let mut results = Vec::new();
 
-    if domain_spans_1based.len() >= 2 {
-        let mut sorted_spans = domain_spans_1based.to_vec();
-        sorted_spans.sort_by_key(|s| (s[0], s[1]));
+    if domain_spans.len() >= 2 {
+        let mut sorted_spans = domain_spans.to_vec();
+        sorted_spans.sort_unstable();
         for pair in sorted_spans.windows(2) {
-            let prev_end_1 = usize::from(pair[0][1]);
-            let next_start_1 = usize::from(pair[1][0]);
+            let prev_end_1 = usize::from(pair[0].end_1based());
+            let next_start_1 = usize::from(pair[1].start_1based());
             if next_start_1 > prev_end_1 + 1 {
                 let gap_start_0 = prev_end_1.min(n);
                 let gap_end_0 = next_start_1.saturating_sub(1).min(n);
@@ -1556,13 +1555,15 @@ where
                 if (4..=60).contains(&gap_len) {
                     let anchor_a = gap_start_0.saturating_sub(1);
                     let anchor_b = gap_end_0.min(n.saturating_sub(1));
-                    results.push(build_linker_audit_entry_resolved_anchors(
+                    if let Some(entry) = build_linker_audit_entry_resolved_anchors(
                         residues,
                         gap_start_0,
                         gap_end_0,
                         "natural_interdomain",
                         lookup_anchors(anchor_a, anchor_b),
-                    ));
+                    ) {
+                        results.push(entry);
+                    }
                 }
             }
         }
@@ -1593,19 +1594,20 @@ where
             }
             let start_1 = u16::try_from(idx + 1).unwrap_or(u16::MAX);
             let end_1 = u16::try_from(end_idx).unwrap_or(u16::MAX);
-            if !results
-                .iter()
-                .any(|r| r.start_1based <= end_1 && r.end_1based >= start_1)
+            if let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1, end_1)
+                && !results.iter().any(|r| r.span.overlaps(cand_span))
             {
                 let anchor_a = idx.saturating_sub(1);
                 let anchor_b = end_idx.min(n.saturating_sub(1));
-                results.push(build_linker_audit_entry_resolved_anchors(
+                if let Some(entry) = build_linker_audit_entry_resolved_anchors(
                     residues,
                     idx,
                     end_idx,
                     cls,
                     lookup_anchors(anchor_a, anchor_b),
-                ));
+                ) {
+                    results.push(entry);
+                }
             }
             idx = end_idx;
         } else {
@@ -1616,30 +1618,30 @@ where
     results
 }
 
-/// Scans `residues` and optional multi-domain `domain_spans_1based` + dense 3D `ca_coords` for synthetic
+/// Scans `residues` and optional multi-domain `domain_spans` + dense 3D `ca_coords` for synthetic
 /// fusion linkers (`GGGGS`, `EAAAK`, `GSAGSA`, `PAPAP`) and natural inter-domain connectors (`4..=60 aa`),
 /// auditing protease cleavage liabilities, hydrophobic collapse, and 3D Euclidean distance strain (`RM-116`).
 #[must_use]
 pub fn audit_inter_domain_linkers(
     residues: &[Residue],
-    domain_spans_1based: &[[u16; 2]],
+    domain_spans: &[ConstructSpan1],
     ca_coords: Option<&[[f32; 3]]>,
 ) -> Vec<InterDomainLinkerAuditDto> {
-    scan_inter_domain_linkers_with_anchor_lookup(residues, domain_spans_1based, |a, b| {
+    scan_inter_domain_linkers_with_anchor_lookup(residues, domain_spans, |a, b| {
         resolve_dense_anchor_pair(ca_coords, a, b)
     })
 }
 
-/// Scans `residues` and optional multi-domain `domain_spans_1based` + per-residue optional `ca_coords`
+/// Scans `residues` and optional multi-domain `domain_spans` + per-residue optional `ca_coords`
 /// (`None` on unmodeled terminal tags/loops, `Some([x, y, z])` on resolved 3D core residues) so 3D linker
 /// Euclidean strain remains active across tagged constructs without fabricating `[0.0, 0.0, 0.0]` (`[CRITICAL-5]`).
 #[must_use]
 pub fn audit_inter_domain_linkers_with_optional_ca(
     residues: &[Residue],
-    domain_spans_1based: &[[u16; 2]],
+    domain_spans: &[ConstructSpan1],
     ca_coords: Option<&[Option<[f32; 3]>]>,
 ) -> Vec<InterDomainLinkerAuditDto> {
-    scan_inter_domain_linkers_with_anchor_lookup(residues, domain_spans_1based, |a, b| {
+    scan_inter_domain_linkers_with_anchor_lookup(residues, domain_spans, |a, b| {
         resolve_optional_anchor_pair(ca_coords, a, b)
     })
 }
@@ -1779,8 +1781,7 @@ pub fn evaluate_terminal_boundary_caps(
     let seq_len = residues.len().min(usize::from(u16::MAX));
     if seq_len < 12 || start_1based == 0 || end_1based == 0 || start_1based > end_1based {
         return TerminalBoundaryCapAuditDto {
-            snapped_start_1based: start_1based,
-            snapped_end_1based: end_1based,
+            snapped_span: ConstructSpan1::from_raw_1based(start_1based, end_1based),
             ..TerminalBoundaryCapAuditDto::default()
         };
     }
@@ -1859,8 +1860,10 @@ pub fn evaluate_terminal_boundary_caps(
     TerminalBoundaryCapAuditDto {
         cuts_structured_element: n_cuts_ss || c_cuts_ss,
         hydrophobic_overhang: n_hydro_overhang || c_hydro_overhang,
-        snapped_start_1based: (snapped_s + 1) as u16,
-        snapped_end_1based: (snapped_e + 1) as u16,
+        snapped_span: ConstructSpan1::from_raw_1based(
+            (snapped_s + 1) as u16,
+            (snapped_e + 1) as u16,
+        ),
         boundary_note,
         defect_locus,
         note_kind,
@@ -1892,10 +1895,11 @@ pub fn evaluate_target_core_boundary_caps(
         return evaluate_terminal_boundary_caps(polypeptide, 1, full_end_1based);
     }
 
-    let core_s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1)).min(seq_len);
-    let core_e0 = usize::from(cleavage.target_core_end_1based)
-        .min(seq_len)
-        .max(core_s0);
+    let (core_s1, core_e1) = cleavage
+        .target_core_span
+        .map_or((1, full_end_1based), |s| (s.start_1based(), s.end_1based()));
+    let core_s0 = usize::from(core_s1.saturating_sub(1)).min(seq_len);
+    let core_e0 = usize::from(core_e1).min(seq_len).max(core_s0);
     let core_slice = &residues[core_s0..core_e0];
     if core_slice.len() < MIN_MATURE_CORE_LEN {
         return evaluate_terminal_boundary_caps(polypeptide, 1, full_end_1based);
@@ -1920,19 +1924,17 @@ pub fn evaluate_target_core_boundary_caps(
         TerminalCapDefectLocus::CTerminus | TerminalCapDefectLocus::BothTermini
     );
     let offset_u16 = core_s0 as u16;
+    let cap_snapped_s = cap.snapped_span.map_or(1, |s| s.start_1based());
+    let cap_snapped_e = cap.snapped_span.map_or(core_len_u16, |s| s.end_1based());
     let eval_s_full = if n_def { offset_u16 + 1 } else { 1 };
-    let snapped_s_full = if n_def {
-        offset_u16 + cap.snapped_start_1based
-    } else {
-        1
-    };
+    let snapped_s_full = if n_def { offset_u16 + cap_snapped_s } else { 1 };
     let eval_e_full = if c_def {
         offset_u16 + core_len_u16
     } else {
         full_end_1based
     };
     let snapped_e_full = if c_def {
-        offset_u16 + cap.snapped_end_1based
+        offset_u16 + cap_snapped_e
     } else {
         full_end_1based
     };
@@ -1941,8 +1943,7 @@ pub fn evaluate_target_core_boundary_caps(
     if cap.has_cap_defect() {
         cap.retarget_snap_bounds(snapped_s_full, snapped_e_full);
     } else {
-        cap.snapped_start_1based = snapped_s_full;
-        cap.snapped_end_1based = snapped_e_full;
+        cap.snapped_span = ConstructSpan1::from_raw_1based(snapped_s_full, snapped_e_full);
     }
     cap
 }
@@ -2012,10 +2013,11 @@ pub fn evaluate_target_core_boundary_caps_with_reference(
 
     let has_tags = !cleavage.detected_tags.is_empty() || cleavage.protease_site.is_some();
     let (core_s0, core_e0) = if has_tags {
-        let s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1)).min(seq_len);
-        let e0 = usize::from(cleavage.target_core_end_1based)
-            .min(seq_len)
-            .max(s0);
+        let (cs1, ce1) = cleavage
+            .target_core_span
+            .map_or((1, seq_len as u16), |s| (s.start_1based(), s.end_1based()));
+        let s0 = usize::from(cs1.saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(ce1).min(seq_len).max(s0);
         (s0, e0)
     } else {
         (0, seq_len)
@@ -2109,9 +2111,9 @@ mod tests {
             evaluate_cleavage_and_mature_profile(full(&seq), ConstructCompartmentIntent::Cytosolic);
         assert!(prof.detected_tags.iter().any(|t| t.contains("His-tag")));
         assert_eq!(prof.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
-        assert_eq!(prof.cleavage_pos_1based, Some(16));
-        assert_eq!(prof.mature_start_1based, 17);
-        assert_eq!(prof.target_core_start_1based, 17);
+        assert_eq!(prof.cleavage_pos.map(ConstructPos1::get), Some(16));
+        assert_eq!(prof.mature_span.map(|s| s.start_1based()), Some(17));
+        assert_eq!(prof.target_core_span.map(|s| s.start_1based()), Some(17));
         assert_eq!(prof.neo_n_terminus, 'Q');
         assert!(prof.nt_pyroglutamate_risk);
 
@@ -2123,8 +2125,8 @@ mod tests {
         );
         assert!(prof_pro.detected_tags.iter().any(|t| t.contains("His-tag")));
         assert_eq!(prof_pro.protease_site, None);
-        assert_eq!(prof_pro.cleavage_pos_1based, None);
-        assert_eq!(prof_pro.mature_start_1based, 1);
+        assert_eq!(prof_pro.cleavage_pos, None);
+        assert_eq!(prof_pro.mature_span.map(|s| s.start_1based()), Some(1));
         assert!(!prof_pro.nt_pyroglutamate_risk);
 
         // Canonical TEV P1' = Gly: M-HHHHHH-SSG-ENLYFQ|G-QACDEFGIKLMNPQRSTVWY
@@ -2135,8 +2137,11 @@ mod tests {
         );
         assert_eq!(prof_tev.protease_site.as_deref(), Some("TEV (ENLYFQ↓X)"));
         assert_eq!(prof_tev.neo_n_terminus, 'G');
-        assert_eq!(prof_tev.mature_start_1based, 17);
-        assert_eq!(prof_tev.target_core_start_1based, 18);
+        assert_eq!(prof_tev.mature_span.map(|s| s.start_1based()), Some(17));
+        assert_eq!(
+            prof_tev.target_core_span.map(|s| s.start_1based()),
+            Some(18)
+        );
         assert!(prof_tev.mature_len < prof_tev.expressed_len);
         assert!(prof_tev.mature_mw_da < prof_tev.expressed_mw_da);
         assert!((prof_tev.mature_pi - prof_tev.expressed_pi).abs() > 0.05);
@@ -2185,7 +2190,14 @@ mod tests {
         for c in &mut coords[17..] {
             c[0] = 28.0;
         }
-        let linkers = audit_inter_domain_linkers(&linker_seq, &[[1, 10], [18, 27]], Some(&coords));
+        let linkers = audit_inter_domain_linkers(
+            &linker_seq,
+            &[
+                ConstructSpan1::from_raw_1based(1, 10).unwrap(),
+                ConstructSpan1::from_raw_1based(18, 27).unwrap(),
+            ],
+            Some(&coords),
+        );
         assert_eq!(linkers.len(), 1);
         assert!(linkers[0].protease_liability.is_some());
         assert!(linkers[0].is_geometrically_strained);
@@ -2199,8 +2211,9 @@ mod tests {
             evaluate_terminal_boundary_caps(full(&seq), 1, u16::try_from(seq.len()).unwrap());
         assert!(audit.hydrophobic_overhang);
         assert!(audit.has_cap_defect());
-        assert!(audit.snapped_start_1based > 1);
-        assert!(audit.snapped_end_1based < u16::try_from(seq.len()).unwrap());
+        let snapped = audit.snapped_span.expect("snapped_span");
+        assert!(snapped.start_1based() > 1);
+        assert!(snapped.end_1based() < u16::try_from(seq.len()).unwrap());
     }
 
     #[test]
@@ -2231,9 +2244,14 @@ mod tests {
 
         // SolubleCoreCropDto partitions around the internal TM helix (747..777) while abstaining on 1D IDR trimming (`30..=746`)
         let crop = compute_soluble_core_crop(full(&dag1));
-        assert_eq!(crop.signal_peptide_cleavage_pos, Some(29));
-        assert_eq!(crop.recommended_start_pos, 30);
-        assert_eq!(crop.recommended_end_pos, 746);
+        assert_eq!(
+            crop.signal_peptide_cleavage_pos.map(ConstructPos1::get),
+            Some(29)
+        );
+        assert_eq!(
+            crop.recommended_span,
+            ConstructSpan1::from_raw_1based(30, 746)
+        );
         assert!(!crop.contains_transmembrane_helix());
         assert!(
             crop.max_idr_span_len() >= 150,
@@ -2257,8 +2275,9 @@ mod tests {
         let cap = evaluate_terminal_boundary_caps(full(&dag1), 1, 895);
         assert!(cap.hydrophobic_overhang);
         assert!(cap.cuts_structured_element);
-        assert_eq!(cap.snapped_start_1based, 30);
-        assert!(cap.snapped_end_1based < 895);
+        let cap_snapped = cap.snapped_span.expect("snapped_span");
+        assert_eq!(cap_snapped.start_1based(), 30);
+        assert!(cap_snapped.end_1based() < 895);
 
         // 3D secondary-structure protection suppresses false-positive rapid deamidation on beta-sheet NS509 and NC641
         let mut ss_mask = vec![false; dag1.len()];
@@ -2268,13 +2287,13 @@ mod tests {
         let sites_3d =
             scan_coil_gated_chemical_liabilities_with_3d(&dag1, None, Some(&ss_mask), None);
         assert!(
-            !sites_3d.iter().any(|s| s.pos_1based == 641),
+            !sites_3d.iter().any(|s| s.pos_1based.get() == 641),
             "3D beta-strand NC641 must be suppressed when structured_3d_core_mask is true"
         );
         assert!(
             !sites_3d
                 .iter()
-                .any(|s| (s.pos_1based == 507 || s.pos_1based == 509)
+                .any(|s| (s.pos_1based.get() == 507 || s.pos_1based.get() == 509)
                     && s.estimated_half_life_days_ph74_37c
                         .is_some_and(|t| t <= 7.0)),
             "3D beta-strand NS507/NS509 must not be flagged as <= 7 d rapid deamidation errors"
@@ -2312,12 +2331,13 @@ mod tests {
             "coiled_coils == 0 must set zero 1D heptad mask bits (including cytosolic 776..796)"
         );
         assert!(!crop.has_excised_coiled_coil_span(dag1.len()));
-        assert_eq!(crop.primary_tm_span_1based(), Some([747, 777]));
-        let idr_span = crop
-            .longest_idr_span_1based()
-            .expect("mucin stalk IDR span");
-        assert_ne!(idr_span, [30, 718]);
-        assert!(idr_span[0] >= 300 && idr_span[1] <= 530);
+        assert_eq!(
+            crop.primary_tm_span(),
+            ConstructSpan1::from_raw_1based(747, 777)
+        );
+        let idr_span = crop.longest_idr_span().expect("mucin stalk IDR span");
+        assert_ne!(idr_span, ConstructSpan1::from_raw_1based(30, 718).unwrap());
+        assert!(idr_span.start_1based() >= 300 && idr_span.end_1based() <= 530);
 
         // Soluble compartment masks exclude 1..=29 and 747..=895 (including Lys793, Ile799, Cys770)
         let (comp_surf, comp_dip) = crop.build_compartment_surface_and_dipole_masks(
@@ -2344,7 +2364,8 @@ mod tests {
         let mut gcn4_mask = vec![false; gcn4.len()];
         gcn4_crop.mark_canonical_coiled_coil_heptad_mask(&gcn4, &mut gcn4_mask);
         assert!(gcn4_mask.iter().filter(|&&b| b).count() >= 8);
-        gcn4_crop.recommended_start_pos = 20;
+        let gcn4_end = gcn4_crop.recommended_span.unwrap().end_1based();
+        gcn4_crop.recommended_span = ConstructSpan1::from_raw_1based(20, gcn4_end);
         gcn4_crop.crop_applied = true;
         assert!(gcn4_crop.has_excised_coiled_coil_span(gcn4.len()));
     }
@@ -2356,8 +2377,7 @@ mod tests {
         let mut cap = evaluate_terminal_boundary_caps(full(&seq), 1, seq_len_u16);
         assert!(cap.has_cap_defect());
         cap.retarget_snap_bounds(4, 18);
-        assert_eq!(cap.snapped_start_1based, 4);
-        assert_eq!(cap.snapped_end_1based, 18);
+        assert_eq!(cap.snapped_span, ConstructSpan1::from_raw_1based(4, 18));
         assert!(
             cap.boundary_note
                 .as_deref()
@@ -2374,9 +2394,9 @@ mod tests {
         assert!(unsnap_cap.has_cap_defect());
         assert!(!unsnap_cap.has_actionable_snap(1, unsnap_len));
         let off = unsnap_cap
-            .offending_span_1based(1, unsnap_len)
+            .offending_span(1, unsnap_len)
             .expect("offending span on unsnappable peptide");
-        assert!(off[0] >= 1 && off[0] <= off[1] && usize::from(off[1]) <= unsnappable.len());
+        assert!(usize::from(off.end_1based()) <= unsnappable.len());
 
         // Signal peptide cleavage occurs under both Secreted and Membrane intents
         let sp_protein = parse_seq(
@@ -2394,17 +2414,20 @@ mod tests {
             full(&sp_protein),
             ConstructCompartmentIntent::Cytosolic,
         );
-        assert_eq!(sec_prof.mature_start_1based, 30);
-        assert_eq!(mem_prof.mature_start_1based, 30);
-        assert_eq!(cyt_prof.mature_start_1based, 1);
+        assert_eq!(sec_prof.mature_span.map(|s| s.start_1based()), Some(30));
+        assert_eq!(mem_prof.mature_span.map(|s| s.start_1based()), Some(30));
+        assert_eq!(cyt_prof.mature_span.map(|s| s.start_1based()), Some(1));
 
         // Cropped fragment lacking intact N-terminus must NOT run signal peptide cleavage!
         let cropped_sec_prof = evaluate_cleavage_and_mature_profile(
             PolypeptideSlice::cropped(&sp_protein),
             ConstructCompartmentIntent::Secreted,
         );
-        assert_eq!(cropped_sec_prof.mature_start_1based, 1);
-        assert_eq!(cropped_sec_prof.cleavage_pos_1based, None);
+        assert_eq!(
+            cropped_sec_prof.mature_span.map(|s| s.start_1based()),
+            Some(1)
+        );
+        assert_eq!(cropped_sec_prof.cleavage_pos, None);
     }
 
     #[test]
@@ -2492,11 +2515,12 @@ mod tests {
             "NifQ PF08892 [Mo-3Fe-4S] cluster (184..=216) must be extracted: {nifq_clusters:?}"
         );
         let nifq_crop = compute_soluble_core_crop(full(&nifq_seq));
+        let nifq_rec = nifq_crop.recommended_span.expect("recommended_span");
         assert!(
-            nifq_crop.recommended_end_pos >= 216,
+            nifq_rec.end_1based() >= 216,
             "Soluble core crop must preserve NifQ C216 ligand (got {}..={})",
-            nifq_crop.recommended_start_pos,
-            nifq_crop.recommended_end_pos
+            nifq_rec.start_1based(),
+            nifq_rec.end_1based()
         );
     }
 
@@ -2663,16 +2687,20 @@ mod tests {
         );
         assert_eq!(prof_strep.detected_tags, vec!["C-term Strep-tag II"]);
         assert_eq!(prof_strep.protease_site, None);
-        assert_eq!(prof_strep.cleavage_pos_1based, None);
-        assert_eq!(prof_strep.c_cleavage_pos_1based, None);
-        assert_eq!(prof_strep.mature_start_1based, 1);
-        assert_eq!(prof_strep.mature_end_1based, prof_strep.expressed_len);
+        assert_eq!(prof_strep.cleavage_pos, None);
+        assert_eq!(prof_strep.c_cleavage_pos, None);
+        assert_eq!(
+            prof_strep.mature_span,
+            ConstructSpan1::from_raw_1based(1, prof_strep.expressed_len)
+        );
         assert_eq!(
             prof_strep.mature_a280_molar,
             prof_strep.expressed_a280_molar
         );
-        assert_eq!(prof_strep.target_core_start_1based, 1);
-        assert_eq!(usize::from(prof_strep.target_core_end_1based), domain.len());
+        assert_eq!(
+            prof_strep.target_core_span,
+            ConstructSpan1::from_raw_1based(1, u16::try_from(domain.len()).unwrap())
+        );
 
         // Twin-Strep, 3xFLAG (not Enterokinase), AviTag, SpyTag003, and extreme C-tag (EPEA vs EPEAG)
         let twin = parse_seq(&format!("MSAWSHPQFEKGGGSGGGSGGSAWSHPQFEKGGS{domain}"));
@@ -2682,7 +2710,10 @@ mod tests {
         );
         assert_eq!(prof_twin.detected_tags, vec!["N-term Twin-Strep"]);
         assert_eq!(prof_twin.protease_site, None);
-        assert_eq!(prof_twin.target_core_start_1based, 35);
+        assert_eq!(
+            prof_twin.target_core_span.map(|s| s.start_1based()),
+            Some(35)
+        );
 
         let flag3x = parse_seq(&format!("MDYKDHDGDYKDHDIDYKDDDDK{domain}"));
         let prof_f3 = evaluate_cleavage_and_mature_profile(
@@ -2691,8 +2722,8 @@ mod tests {
         );
         assert_eq!(prof_f3.detected_tags, vec!["N-term 3xFLAG"]);
         assert_eq!(prof_f3.protease_site, None);
-        assert_eq!(prof_f3.mature_start_1based, 1);
-        assert_eq!(prof_f3.target_core_start_1based, 24);
+        assert_eq!(prof_f3.mature_span.map(|s| s.start_1based()), Some(1));
+        assert_eq!(prof_f3.target_core_span.map(|s| s.start_1based()), Some(24));
 
         let avi_spy_ctag = parse_seq(&format!(
             "MGLNDIFEAQKIEWHEGGS{domain}GGSRGVPHIVMVDAYKRYKGGSEPEA"
@@ -2728,13 +2759,17 @@ mod tests {
             prof_ctev.protease_site.as_deref(),
             Some("C-term TEV (ENLYFQ↓X)")
         );
-        assert_eq!(prof_ctev.cleavage_pos_1based, None);
-        assert_eq!(usize::from(prof_ctev.mature_end_1based), domain.len() + 9);
+        assert_eq!(prof_ctev.cleavage_pos, None);
+        let ctev_mature_end = prof_ctev.mature_span.unwrap().end_1based();
+        assert_eq!(usize::from(ctev_mature_end), domain.len() + 9);
         assert_eq!(
-            prof_ctev.c_cleavage_pos_1based,
-            Some(prof_ctev.mature_end_1based)
+            prof_ctev.c_cleavage_pos.map(ConstructPos1::get),
+            Some(ctev_mature_end)
         );
-        assert_eq!(usize::from(prof_ctev.target_core_end_1based), domain.len());
+        assert_eq!(
+            usize::from(prof_ctev.target_core_span.unwrap().end_1based()),
+            domain.len()
+        );
 
         // Sortase A LPET|G cleaves, whereas diproline LPPTG is sterically blocked
         let sortase_ok = parse_seq(&format!("{domain}GGSLPETGGHHHHHH"));
@@ -2746,8 +2781,14 @@ mod tests {
             prof_srt.protease_site.as_deref(),
             Some("C-term Sortase A (LPXT↓G)")
         );
-        assert_eq!(usize::from(prof_srt.mature_end_1based), domain.len() + 7);
-        assert_eq!(usize::from(prof_srt.target_core_end_1based), domain.len());
+        assert_eq!(
+            usize::from(prof_srt.mature_span.unwrap().end_1based()),
+            domain.len() + 7
+        );
+        assert_eq!(
+            usize::from(prof_srt.target_core_span.unwrap().end_1based()),
+            domain.len()
+        );
 
         let sortase_pro = parse_seq(&format!("{domain}GGSLPPTGGHHHHHH"));
         let prof_srt_pro = evaluate_cleavage_and_mature_profile(
@@ -2764,7 +2805,7 @@ mod tests {
         );
         assert_eq!(prof_welq.protease_site.as_deref(), Some("WELQut (WELQ↓X)"));
         assert_eq!(prof_welq.neo_n_terminus, 'G');
-        assert_eq!(prof_welq.target_core_start_1based, 15);
+        assert_eq!(prof_welq.target_core_span.unwrap().start_1based(), 15);
 
         let ek = parse_seq(&format!("MHHHHHHSSGDDDDK{domain}"));
         let prof_ek =
@@ -2773,7 +2814,7 @@ mod tests {
             prof_ek.protease_site.as_deref(),
             Some("Enterokinase (DDDDK↓X)")
         );
-        assert_eq!(prof_ek.target_core_start_1based, 16);
+        assert_eq!(prof_ek.target_core_span.unwrap().start_1based(), 16);
 
         // Polylinker MHHHHHHSSGVDLGTENLYFQS followed by G/S-initial domain GSHWPK... must keep GSHWPK in target_core
         let polylinker_gs = parse_seq(&format!("MHHHHHHSSGVDLGTENLYFQS{domain}"));
@@ -2781,8 +2822,8 @@ mod tests {
             full(&polylinker_gs),
             ConstructCompartmentIntent::Cytosolic,
         );
-        assert_eq!(prof_poly.mature_start_1based, 22);
-        assert_eq!(prof_poly.target_core_start_1based, 23);
+        assert_eq!(prof_poly.mature_span.unwrap().start_1based(), 22);
+        assert_eq!(prof_poly.target_core_span.unwrap().start_1based(), 23);
 
         // N-terminal 6-mer Thrombin (LVPR↓GS) after T7-tag leader or un-tagged MK leader
         let t7_thrombin = parse_seq(&format!("MASMTGGQQMGRGSLVPRGS{domain}"));
@@ -2794,8 +2835,8 @@ mod tests {
             prof_t7_thr.protease_site.as_deref(),
             Some("Thrombin (LVPR↓GS)")
         );
-        assert_eq!(prof_t7_thr.cleavage_pos_1based, Some(18));
-        assert_eq!(prof_t7_thr.mature_start_1based, 19);
+        assert_eq!(prof_t7_thr.cleavage_pos.map(ConstructPos1::get), Some(18));
+        assert_eq!(prof_t7_thr.mature_span.map(|s| s.start_1based()), Some(19));
 
         let mk_thrombin = parse_seq(&format!("MKLVPRGS{domain}"));
         let prof_mk_thr = evaluate_cleavage_and_mature_profile(
@@ -2806,8 +2847,8 @@ mod tests {
             prof_mk_thr.protease_site.as_deref(),
             Some("Thrombin (LVPR↓GS)")
         );
-        assert_eq!(prof_mk_thr.cleavage_pos_1based, Some(6));
-        assert_eq!(prof_mk_thr.mature_start_1based, 7);
+        assert_eq!(prof_mk_thr.cleavage_pos.map(ConstructPos1::get), Some(6));
+        assert_eq!(prof_mk_thr.mature_span.map(|s| s.start_1based()), Some(7));
 
         // Internal WELQ / IEGR / LPETG inside untagged globular sequence must NOT false-fire
         let untagged_internal =
@@ -2833,16 +2874,26 @@ mod tests {
             !crop.crop_applied,
             "Clean folded core behind 52-aa His-TwinStrep-GGGGS-TEV leader must not be cropped: {crop:?}"
         );
-        assert_eq!(crop.recommended_start_pos, 1);
-        assert_eq!(usize::from(crop.recommended_end_pos), tagged_zn.len());
+        assert_eq!(
+            crop.recommended_span,
+            ConstructSpan1::from_raw_1based(1, u16::try_from(tagged_zn.len()).unwrap())
+        );
 
         // Post-SP 3xFLAG-GGGS-HRV3C leader: SP (1..=16) trimmed, post-SP 3xFLAG-HRV3C preserved at aa 17..
         let post_sp = parse_seq(&format!(
             "MKTIIALSYIFCLVFADYKDHDGDYKDHDIDYKDDDDKGGGSLEVLFQGP{zn_domain}"
         ));
         let crop_post_sp = compute_soluble_core_crop(full(&post_sp));
-        assert_eq!(crop_post_sp.signal_peptide_cleavage_pos, Some(16));
-        assert_eq!(crop_post_sp.recommended_start_pos, 17);
+        assert_eq!(
+            crop_post_sp
+                .signal_peptide_cleavage_pos
+                .map(ConstructPos1::get),
+            Some(16)
+        );
+        assert_eq!(
+            crop_post_sp.recommended_span.map(|s| s.start_1based()),
+            Some(17)
+        );
         let prof_sec = evaluate_cleavage_and_mature_profile(
             full(&post_sp),
             ConstructCompartmentIntent::Secreted,
@@ -2859,12 +2910,19 @@ mod tests {
         // Masked signal peptide behind cytosolic His6-TEV leader (1..=17) -> SP span at [18, 33]
         let masked_sp = parse_seq(&format!("MHHHHHHSSGENLYFQGMKTIIALSYIFCLVFADDE{zn_domain}"));
         let crop_masked = compute_soluble_core_crop(full(&masked_sp));
-        assert_eq!(crop_masked.signal_peptide_cleavage_pos, Some(33));
-        assert_eq!(crop_masked.recommended_start_pos, 34);
+        assert_eq!(
+            crop_masked
+                .signal_peptide_cleavage_pos
+                .map(ConstructPos1::get),
+            Some(33)
+        );
+        assert_eq!(
+            crop_masked.recommended_span.map(|s| s.start_1based()),
+            Some(34)
+        );
         assert!(crop_masked.topology_spans.iter().any(|s| {
             s.kind == crate::biophysics::TopologySpanKind::SignalPeptide
-                && s.start_pos == 18
-                && s.end_pos == 33
+                && s.span == ConstructSpan1::from_raw_1based(18, 33).unwrap()
         }));
 
         // Boundary cap tag-invariance: C-tagged clean domain keeps undamaged N/C caps and preserves tag on opposite defect
@@ -2893,10 +2951,9 @@ mod tests {
             !crop_sp_tm_chis.crop_applied,
             "Unpartitionable SP + MultiPassTM + C-His6 must not falsely report crop_applied: {crop_sp_tm_chis:?}"
         );
-        assert_eq!(crop_sp_tm_chis.recommended_start_pos, 1);
         assert_eq!(
-            usize::from(crop_sp_tm_chis.recommended_end_pos),
-            sp_tm_chis.len()
+            crop_sp_tm_chis.recommended_span,
+            ConstructSpan1::from_raw_1based(1, u16::try_from(sp_tm_chis.len()).unwrap())
         );
 
         let sp_nhis_tm = parse_seq(&format!("MKTIIALSYIFCLVFAHHHHHHSSG{multipass_tm_body}"));
@@ -2905,10 +2962,9 @@ mod tests {
             !crop_sp_nhis_tm.crop_applied,
             "Unpartitionable SP + N-His6 + MultiPassTM must not falsely report crop_applied: {crop_sp_nhis_tm:?}"
         );
-        assert_eq!(crop_sp_nhis_tm.recommended_start_pos, 1);
         assert_eq!(
-            usize::from(crop_sp_nhis_tm.recommended_end_pos),
-            sp_nhis_tm.len()
+            crop_sp_nhis_tm.recommended_span,
+            ConstructSpan1::from_raw_1based(1, u16::try_from(sp_nhis_tm.len()).unwrap())
         );
     }
 
@@ -2954,7 +3010,10 @@ mod tests {
     fn test_audit_inter_domain_linkers_with_optional_ca_handles_unmodeled_tag_overhang() {
         // 8-aa N-tag (None in ca_coords) + Domain 1 (12 aa) + 5-aa GGGGS linker + Domain 2 (12 aa)
         let seq = parse_seq("MHHHHHHGACDEFGHIKLMNGGGGSACDEFGHIKLMN");
-        let spans = [[9u16, 20u16], [26u16, 37u16]];
+        let spans = [
+            ConstructSpan1::from_raw_1based(9, 20).unwrap(),
+            ConstructSpan1::from_raw_1based(26, 37).unwrap(),
+        ];
         let mut opt_ca: Vec<Option<[f32; 3]>> = vec![None; seq.len()];
         // Unmodeled N-tag [0..8] stays None; Domain 1 end anchor [19] = (0,0,0), Domain 2 start anchor [25] = (25,0,0)
         for slot in &mut opt_ca[8..20] {
@@ -2965,8 +3024,10 @@ mod tests {
         }
         let linkers = audit_inter_domain_linkers_with_optional_ca(&seq, &spans, Some(&opt_ca));
         assert_eq!(linkers.len(), 1);
-        assert_eq!(linkers[0].start_1based, 21);
-        assert_eq!(linkers[0].end_1based, 25);
+        assert_eq!(
+            linkers[0].span,
+            ConstructSpan1::from_raw_1based(21, 25).unwrap()
+        );
         assert_eq!(linkers[0].end_to_end_distance_a, Some(25.0));
         assert!(linkers[0].is_geometrically_strained);
     }

@@ -632,9 +632,9 @@ impl<S: VaultStorage> VaultService<S> {
         cluster_id: ClusterId,
         profile: &CladeConservationProfile,
     ) -> (
-        Option<pvault_3d::SpatialConservationSummaryDto>,
+        Option<pvault_3d::SpatialConservationSummaryDto<CentroidCol>>,
         Vec<String>,
-        Vec<u16>,
+        Vec<pvault_core::types::CentroidCol1>,
     ) {
         let Some(sid) = self.first_3d_seq_in_cluster(cluster_id) else {
             return (None, Vec::new(), Vec::new());
@@ -659,7 +659,7 @@ impl<S: VaultStorage> VaultService<S> {
                 &resolved_3d.cofactor_contact_positions,
             )
             .into_iter()
-            .map(CentroidCol0::get)
+            .map(CentroidCol0::to_1based)
             .collect()
         });
         let max_entropy_bits = 20.0f32.log2();
@@ -668,21 +668,20 @@ impl<S: VaultStorage> VaultService<S> {
             .state0
             .reconstruct_full(active_residues)
             .ok()
-            .map(|atoms0| {
+            .and_then(|atoms0| {
                 let active_slice = &active_residues[..atoms0.len().min(active_residues.len())];
-                let proj_opt = centroid_prof.as_ref().map(|cp| {
-                    FrameProjection::<ModelAtom, CentroidCol>::build(active_slice, &cp.residues)
-                });
-                let col_entropies: Option<Vec<f32>> = proj_opt.as_ref().map(|proj| {
-                    (0..atoms0.len())
-                        .map(|a_idx| {
-                            ModelAtomIdx0::try_from_usize(a_idx)
-                                .and_then(|a0| proj.project_0based(a0))
-                                .and_then(|c0| profile.columns.get(c0.as_usize()))
-                                .map_or(max_entropy_bits, |c| c.shannon_entropy_bits)
-                        })
-                        .collect()
-                });
+                let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
+                    active_slice,
+                    &centroid_prof.as_ref()?.residues,
+                );
+                let col_entropies: Vec<f32> = (0..atoms0.len())
+                    .map(|a_idx| {
+                        ModelAtomIdx0::try_from_usize(a_idx)
+                            .and_then(|a0| proj.project_0based(a0))
+                            .and_then(|c0| profile.columns.get(c0.as_usize()))
+                            .map_or(max_entropy_bits, |c| c.shannon_entropy_bits)
+                    })
+                    .collect();
                 let is_exp = resolved_3d
                     .structure_source
                     .is_some_and(pvault_core::types::StructureSource::is_experimental);
@@ -697,10 +696,10 @@ impl<S: VaultStorage> VaultService<S> {
                         raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
                     },
                 );
-                let (_, mut s) = pvault_3d::compute_spatial_conservation_hse_sap_with_input(
+                let (_, s) = pvault_3d::compute_spatial_conservation_hse_sap_in::<ModelAtom>(
                     &pvault_3d::HseSapInput {
                         residues: Some(active_slice),
-                        col_entropies: col_entropies.as_deref(),
+                        col_entropies: Some(&col_entropies),
                         quality_track: pvault_3d::PerResidue3dQuality::from_quality_q(
                             is_exp,
                             &resolved_3d.ensemble.state0.quality_q,
@@ -711,10 +710,10 @@ impl<S: VaultStorage> VaultService<S> {
                         ..pvault_3d::HseSapInput::new(&atoms0)
                     },
                 );
-                if let Some(ref proj) = proj_opt {
-                    project_spatial_summary_to_centroid_cols(&mut s, proj);
-                }
-                s
+                Some(s.filter_map_positions(|atom_pos1| {
+                    proj.project_0based(atom_pos1.to_0based())
+                        .map(CentroidCol0::to_1based)
+                }))
             });
         (
             summary,
@@ -726,78 +725,6 @@ impl<S: VaultStorage> VaultService<S> {
             projected_contacts,
         )
     }
-}
-
-fn project_spatial_summary_to_centroid_cols(
-    summary: &mut pvault_3d::SpatialConservationSummaryDto,
-    proj: &FrameProjection<ModelAtom, CentroidCol>,
-) {
-    let map_1based = |pos1: u16| -> Option<CentroidCol0> {
-        let a0 = ModelAtomIdx0::new(pos1.checked_sub(1)?)?;
-        proj.project_0based(a0)
-    };
-    summary.top_surface_hotspots = summary
-        .top_surface_hotspots
-        .iter()
-        .filter_map(|&h| {
-            let c0 = map_1based(h.residue_num)?;
-            Some(pvault_3d::HotspotResidueDto {
-                residue_num: c0.to_1based().get(),
-                ..h
-            })
-        })
-        .collect();
-    summary.surface_aggregation_patches = summary
-        .surface_aggregation_patches
-        .iter()
-        .filter_map(|&p| {
-            let c0 = map_1based(p.residue_1based)?;
-            Some(pvault_3d::SurfaceAggregationPatchDto {
-                residue_1based: c0.to_1based().get(),
-                ..p
-            })
-        })
-        .collect();
-    summary.disulfide_pairs = summary
-        .disulfide_pairs
-        .iter()
-        .filter_map(|&d| {
-            let ci = map_1based(d.res_i_1based)?;
-            let cj = map_1based(d.res_j_1based)?;
-            Some(pvault_3d::DisulfideCysPairDto {
-                res_i_1based: ci.to_1based().get(),
-                res_j_1based: cj.to_1based().get(),
-                ..d
-            })
-        })
-        .collect();
-    summary.exposed_free_cysteines = summary
-        .exposed_free_cysteines
-        .iter()
-        .filter_map(|&c| {
-            let c0 = map_1based(c.residue_1based)?;
-            Some(pvault_3d::ExposedFreeCysDto {
-                residue_1based: c0.to_1based().get(),
-                ..c
-            })
-        })
-        .collect();
-    summary.metal_coordinated_residues = summary
-        .metal_coordinated_residues
-        .iter()
-        .filter_map(|&r1| map_1based(r1).map(|c0| c0.to_1based().get()))
-        .collect();
-    summary.electrostatic_patches = summary
-        .electrostatic_patches
-        .iter()
-        .filter_map(|&e| {
-            let c0 = map_1based(e.residue_1based)?;
-            Some(pvault_3d::ElectrostaticPatchDto {
-                residue_1based: c0.to_1based().get(),
-                ..e
-            })
-        })
-        .collect();
 }
 
 struct ClusterTaxonSummary {

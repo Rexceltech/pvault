@@ -727,6 +727,26 @@ impl<S> From<Span1<S>> for Span0<S> {
 }
 
 impl<S> Span1<S> {
+    /// Constructs a single-residue closed `1-based` interval `[pos, pos]`.
+    #[inline]
+    #[must_use]
+    pub const fn singleton(pos: Pos1<S>) -> Self {
+        Self {
+            start: pos,
+            end: pos,
+        }
+    }
+
+    /// Constructs the N-terminal closed `1-based` prefix interval `[1, end]`.
+    #[inline]
+    #[must_use]
+    pub const fn prefix_to(end: Pos1<S>) -> Self {
+        let Some(one) = Pos1::new(1) else {
+            unreachable!();
+        };
+        Self { start: one, end }
+    }
+
     /// Constructs a closed `1-based` interval `[start, end]` iff `start <= end`.
     #[inline]
     #[must_use]
@@ -815,6 +835,13 @@ impl<S> Span1<S> {
     #[must_use]
     pub const fn contains(self, pos: Pos1<S>) -> bool {
         pos.get() >= self.start.get() && pos.get() <= self.end.get()
+    }
+
+    /// Returns `true` iff `self` and `other` share at least one residue (`overlap_len_u16 >= 1`).
+    #[inline]
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start.get() <= other.end.get() && self.end.get() >= other.start.get()
     }
 
     /// Lossless bijection to half-open `0-based` [`Span0<S>`] `[start - 1, end)`.

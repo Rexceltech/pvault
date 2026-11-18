@@ -6,6 +6,7 @@ use super::topology::{
     COILED_COIL_28_THRESHOLD, COILED_COIL_WINDOW, KYTE_DOOLITTLE_TM_THRESHOLD_TENTHS,
     LUPAS_MTIDK_PHASE_LUT, SEG_IDR_WINDOW, SEG20_ENTROPY_DELTA_Q10, SEG20_LOW_COMPLEXITY_SUM_Q10,
 };
+use crate::types::ConstructSpan1;
 use serde::{Deserialize, Serialize};
 
 /// Closed 4-variant classification for 1-based closed `[start_pos, end_pos]` construct topology spans
@@ -50,13 +51,12 @@ impl CoiledCoilOligomerState {
     }
 }
 
-/// 1-based closed residue interval `[start_pos, end_pos]` merged across adjacent or overlapping
+/// 1-based closed residue interval `span` (`ConstructSpan1`) merged across adjacent or overlapping
 /// windows of the same [`TopologySpanKind`].
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TopologySpanDto {
     pub kind: TopologySpanKind,
-    pub start_pos: u16,
-    pub end_pos: u16,
+    pub span: ConstructSpan1,
     pub peak_score: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oligomer_state: Option<CoiledCoilOligomerState>,
@@ -76,6 +76,19 @@ impl ResidueSpan1Based {
     #[inline]
     pub(super) const fn new(start_pos: u16, end_pos: u16) -> Self {
         Self { start_pos, end_pos }
+    }
+
+    #[inline]
+    pub(super) const fn from_span1(span: ConstructSpan1) -> Self {
+        Self {
+            start_pos: span.start_1based(),
+            end_pos: span.end_1based(),
+        }
+    }
+
+    #[inline]
+    pub(super) const fn to_span1(self) -> Option<ConstructSpan1> {
+        ConstructSpan1::from_raw_1based(self.start_pos, self.end_pos)
     }
 
     #[inline]
@@ -112,22 +125,32 @@ fn push_or_merge_topology_span_with_gap(
     max_gap: u16,
 ) {
     if let Some(last) = spans.iter_mut().rev().find(|s| s.kind == kind)
-        && window.start_pos <= last.end_pos.saturating_add(max_gap.saturating_add(1))
+        && window.start_pos
+            <= last
+                .span
+                .end_1based()
+                .saturating_add(max_gap.saturating_add(1))
     {
-        last.end_pos = last.end_pos.max(window.end_pos);
+        if let Some(merged) = ConstructSpan1::from_raw_1based(
+            last.span.start_1based(),
+            last.span.end_1based().max(window.end_pos),
+        ) {
+            last.span = merged;
+        }
         if score > last.peak_score {
             last.peak_score = score;
         }
         return;
     }
-    spans.push(TopologySpanDto {
-        kind,
-        start_pos: window.start_pos,
-        end_pos: window.end_pos,
-        peak_score: score,
-        oligomer_state: None,
-        heptad_stutters: None,
-    });
+    if let Some(span) = window.to_span1() {
+        spans.push(TopologySpanDto {
+            kind,
+            span,
+            peak_score: score,
+            oligomer_state: None,
+            heptad_stutters: None,
+        });
+    }
 }
 
 /// Incremental Harbury (1993) / Woolfson `LOGICOIL` `a` and `d` core residue counter
@@ -207,27 +230,33 @@ fn push_or_merge_tm_topology_span(
         .iter_mut()
         .rev()
         .find(|s| s.kind == TopologySpanKind::TransmembraneHelix)
-        && window.start_pos <= last.end_pos.saturating_add(1)
+        && window.start_pos <= last.span.end_1based().saturating_add(1)
         && window
             .end_pos
-            .saturating_sub(last.start_pos)
+            .saturating_sub(last.span.start_1based())
             .saturating_add(1)
             <= max_single_tm_len
     {
-        last.end_pos = last.end_pos.max(window.end_pos);
+        if let Some(merged) = ConstructSpan1::from_raw_1based(
+            last.span.start_1based(),
+            last.span.end_1based().max(window.end_pos),
+        ) {
+            last.span = merged;
+        }
         if score > last.peak_score {
             last.peak_score = score;
         }
         return;
     }
-    spans.push(TopologySpanDto {
-        kind: TopologySpanKind::TransmembraneHelix,
-        start_pos: window.start_pos,
-        end_pos: window.end_pos,
-        peak_score: score,
-        oligomer_state: None,
-        heptad_stutters: None,
-    });
+    if let Some(span) = window.to_span1() {
+        spans.push(TopologySpanDto {
+            kind: TopologySpanKind::TransmembraneHelix,
+            span,
+            peak_score: score,
+            oligomer_state: None,
+            heptad_stutters: None,
+        });
+    }
 }
 
 /// Maximum 19-aa Kyte-Doolittle sum in tenths (`2.20 * 190 == 418`) where interior charged-pair
@@ -398,25 +427,29 @@ impl CoiledCoilSpanTracker {
             .iter_mut()
             .rev()
             .find(|s| s.kind == TopologySpanKind::CoiledCoil)
-            && window.start_pos <= last.end_pos.saturating_add(1)
+            && window.start_pos <= last.span.end_1based().saturating_add(1)
         {
             if best_phase != self.active_phase && max_p >= self.phase_sum[self.active_phase] + 16 {
                 last.heptad_stutters = Some(last.heptad_stutters.unwrap_or(0).saturating_add(1));
                 self.active_phase = best_phase;
             }
-            let prev_end_idx = usize::from(last.end_pos);
-            last.end_pos = last.end_pos.max(window.end_pos);
+            let prev_end_idx = usize::from(last.span.end_1based());
+            let new_end = last.span.end_1based().max(window.end_pos);
+            if let Some(merged) = ConstructSpan1::from_raw_1based(last.span.start_1based(), new_end)
+            {
+                last.span = merged;
+            }
             self.core_counts.accumulate_range(
                 residues,
                 prev_end_idx,
-                usize::from(last.end_pos),
+                usize::from(new_end),
                 self.active_phase,
             );
             if score > last.peak_score {
                 last.peak_score = score;
             }
             last.oligomer_state = Some(self.core_counts.classify());
-        } else {
+        } else if let Some(span) = window.to_span1() {
             self.active_phase = best_phase;
             self.core_counts = CoiledCoilCoreCounts::default();
             self.core_counts.accumulate_range(
@@ -427,8 +460,7 @@ impl CoiledCoilSpanTracker {
             );
             spans.push(TopologySpanDto {
                 kind: TopologySpanKind::CoiledCoil,
-                start_pos: window.start_pos,
-                end_pos: window.end_pos,
+                span,
                 peak_score: score,
                 oligomer_state: Some(self.core_counts.classify()),
                 heptad_stutters: Some(0),
@@ -668,7 +700,7 @@ pub(super) fn append_seg_idr_topology_spans(
         push_clipped_idr_span(
             spans,
             ctx.metal_exclusions,
-            ResidueSpan1Based::new(span.start_pos, span.end_pos),
+            ResidueSpan1Based::from_span1(span.span),
             span.peak_score,
         );
     }
@@ -728,7 +760,7 @@ pub(super) fn append_idr_propensity_topology_spans(
         push_clipped_idr_span(
             spans,
             ctx.metal_exclusions,
-            ResidueSpan1Based::new(span.start_pos, span.end_pos),
+            ResidueSpan1Based::from_span1(span.span),
             span.peak_score,
         );
     }
@@ -835,7 +867,7 @@ pub(super) fn append_polar_sticker_idr_topology_spans(
         push_clipped_idr_span(
             spans,
             ctx.metal_exclusions,
-            ResidueSpan1Based::new(span.start_pos, span.end_pos),
+            ResidueSpan1Based::from_span1(span.span),
             span.peak_score,
         );
     }
@@ -854,34 +886,32 @@ pub(super) fn trim_coiled_coil_terminal_pg_overhangs(
         .iter_mut()
         .filter(|s| s.kind == TopologySpanKind::CoiledCoil)
     {
-        while span
-            .end_pos
-            .saturating_sub(span.start_pos)
-            .saturating_add(1)
-            > min_cc_len
-        {
-            let idx = usize::from(span.start_pos.saturating_sub(1));
+        while span.span.len_u16() > min_cc_len {
+            let s_pos = span.span.start_1based();
+            let idx = usize::from(s_pos.saturating_sub(1));
             if residues
                 .get(idx)
                 .is_some_and(|&r| matches!(r, Residue::P | Residue::G))
+                && let Some(next_span) =
+                    ConstructSpan1::from_raw_1based(s_pos.saturating_add(1), span.span.end_1based())
             {
-                span.start_pos = span.start_pos.saturating_add(1);
+                span.span = next_span;
             } else {
                 break;
             }
         }
-        while span
-            .end_pos
-            .saturating_sub(span.start_pos)
-            .saturating_add(1)
-            > min_cc_len
-        {
-            let idx = usize::from(span.end_pos.saturating_sub(1));
+        while span.span.len_u16() > min_cc_len {
+            let e_pos = span.span.end_1based();
+            let idx = usize::from(e_pos.saturating_sub(1));
             if residues
                 .get(idx)
                 .is_some_and(|&r| matches!(r, Residue::P | Residue::G))
+                && let Some(next_span) = ConstructSpan1::from_raw_1based(
+                    span.span.start_1based(),
+                    e_pos.saturating_sub(1),
+                )
             {
-                span.end_pos = span.end_pos.saturating_sub(1);
+                span.span = next_span;
             } else {
                 break;
             }
@@ -909,7 +939,7 @@ fn push_clipped_idr_span(
                 TopologySpanKind::TransmembraneHelix | TopologySpanKind::CoiledCoil
             )
         })
-        .map(|s| ResidueSpan1Based::new(s.start_pos, s.end_pos))
+        .map(|s| ResidueSpan1Based::from_span1(s.span))
         .collect();
     exclusions.extend_from_slice(extra_idr_exclusions);
 
@@ -957,16 +987,22 @@ fn insert_or_bridge_idr_fragment(
         .iter_mut()
         .filter(|s| s.kind == TopologySpanKind::LowComplexityIdr)
     {
-        if frag.start_pos <= existing.end_pos.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1)
-            && frag.end_pos.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1) >= existing.start_pos
+        if frag.start_pos
+            <= existing
+                .span
+                .end_1based()
+                .saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1)
+            && frag.end_pos.saturating_add(IDR_GAP_BRIDGE_RESIDUES + 1)
+                >= existing.span.start_1based()
         {
             let merged = ResidueSpan1Based::new(
-                existing.start_pos.min(frag.start_pos),
-                existing.end_pos.max(frag.end_pos),
+                existing.span.start_1based().min(frag.start_pos),
+                existing.span.end_1based().max(frag.end_pos),
             );
-            if !exclusions.iter().any(|&excl| merged.overlaps(excl)) {
-                existing.start_pos = merged.start_pos;
-                existing.end_pos = merged.end_pos;
+            if !exclusions.iter().any(|&excl| merged.overlaps(excl))
+                && let Some(merged_span) = merged.to_span1()
+            {
+                existing.span = merged_span;
                 if score > existing.peak_score {
                     existing.peak_score = score;
                 }
@@ -974,12 +1010,13 @@ fn insert_or_bridge_idr_fragment(
             }
         }
     }
-    spans.push(TopologySpanDto {
-        kind: TopologySpanKind::LowComplexityIdr,
-        start_pos: frag.start_pos,
-        end_pos: frag.end_pos,
-        peak_score: score,
-        oligomer_state: None,
-        heptad_stutters: None,
-    });
+    if let Some(span) = frag.to_span1() {
+        spans.push(TopologySpanDto {
+            kind: TopologySpanKind::LowComplexityIdr,
+            span,
+            peak_score: score,
+            oligomer_state: None,
+            heptad_stutters: None,
+        });
+    }
 }

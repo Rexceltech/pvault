@@ -42,7 +42,7 @@ pub struct Cluster3dConstructEvalRequest<'a> {
 /// Unified single-pass 3D surface, cofactor, and optional PROSS/SERp rescue bundle (`INV-AUDIT-PARITY-3`).
 pub struct PreparedCluster3dConstructAudit {
     pub bound_cofactors: Vec<CofactorCode>,
-    pub cofactor_contact_positions: Vec<u16>,
+    pub cofactor_contact_positions: Vec<CentroidCol0>,
     pub surface_audit: Option<ChainSurfaceAuditDto>,
     pub construct_rescue: Option<ConstructRescueReportDto>,
     pub soluble_core_crop: SolubleCoreCropDto,
@@ -55,7 +55,8 @@ pub(crate) struct RescueEval3dContext<'a> {
     pub(crate) quaternary_interface_mask: Option<&'a [bool]>,
     pub(crate) construct_topology_exclude_mask: Option<&'a [bool]>,
     pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
-    pub(crate) metal_coordinated_construct_positions: Option<&'a [u16]>,
+    pub(crate) metal_coordinated_construct_positions:
+        Option<&'a [pvault_core::types::ConstructPos1]>,
     pub(crate) intent: ConstructCompartmentIntent,
 }
 
@@ -228,7 +229,7 @@ pub(super) fn single_non_signal_tm_span(crop: &SolubleCoreCropDto) -> Option<[u1
                 if found.is_some() {
                     return None;
                 }
-                found = Some([s.start_pos, s.end_pos]);
+                found = Some([s.span.start_1based(), s.span.end_1based()]);
             }
             pvault_core::biophysics::TopologySpanKind::CoiledCoil
             | pvault_core::biophysics::TopologySpanKind::LowComplexityIdr => {}
@@ -985,10 +986,7 @@ impl<S: VaultStorage> VaultService<S> {
                 });
         PreparedCluster3dConstructAudit {
             bound_cofactors: p3d_ctx.resolved_3d.bound_cofactors,
-            cofactor_contact_positions: projected_contacts
-                .into_iter()
-                .map(pvault_core::types::CentroidCol0::get)
-                .collect(),
+            cofactor_contact_positions: projected_contacts,
             surface_audit: surf_ctx.surface_audit,
             construct_rescue,
             soluble_core_crop,
@@ -1210,22 +1208,23 @@ impl<S: VaultStorage> VaultService<S> {
             .then_some(spine_core.motif_binuclear_ligand_mask.as_slice());
 
         let gap_runs = p3d_ctx.resolved_3d.ensemble.state0.gap_runs.as_slice();
-        let (per_res, s) =
-            pvault_3d::compute_spatial_conservation_hse_sap_with_input(&pvault_3d::HseSapInput {
-                atoms: atoms0,
-                residues: Some(seq_for_audit),
-                col_entropies: None,
-                quality_track: p3d_ctx.quality_track(),
-                quaternary_interface_mask: Some(&atom_interface_mask),
-                topology_exclude_mask: Some(&atom_topo_mask),
-                dipole_exclude_mask: Some(&atom_dipole_mask),
-                motif_metal_ligand_mask: motif_metal_mask,
-                motif_binuclear_ligand_mask: motif_binuclear_mask,
-                propka_domain,
-                cropped_propka_domain,
-                polymer_gap_runs: gap_runs,
-                coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
-            });
+        let (per_res, s) = pvault_3d::compute_spatial_conservation_hse_sap_in::<
+            pvault_core::types::ModelAtom,
+        >(&pvault_3d::HseSapInput {
+            atoms: atoms0,
+            residues: Some(seq_for_audit),
+            col_entropies: None,
+            quality_track: p3d_ctx.quality_track(),
+            quaternary_interface_mask: Some(&atom_interface_mask),
+            topology_exclude_mask: Some(&atom_topo_mask),
+            dipole_exclude_mask: Some(&atom_dipole_mask),
+            motif_metal_ligand_mask: motif_metal_mask,
+            motif_binuclear_ligand_mask: motif_binuclear_mask,
+            propka_domain,
+            cropped_propka_domain,
+            polymer_gap_runs: gap_runs,
+            coord_mode: pvault_3d::HseCoordinateMode::DenseModelAtom1Based,
+        });
         let (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count) =
             collect_raw_tail_free_cysteines(
                 construct_slice,
@@ -1255,7 +1254,7 @@ fn assemble_chain_3d_surface_and_contacts(
     construct_residues: &[Residue],
     proj: AtomConstructProjection,
     per_res: Vec<pvault_3d::ResidueSpatialHotspot>,
-    s: pvault_3d::SpatialConservationSummaryDto,
+    s: pvault_3d::SpatialConservationSummaryDto<pvault_core::types::ModelAtom>,
     (raw_tail_exposed_free_cysteines, raw_tail_buried_free_cysteines_count): (
         Vec<pvault_3d::ExposedFreeCysDto>,
         u16,
@@ -1328,12 +1327,14 @@ fn build_cropped_propka_domain_buffers(
     proj: &AtomConstructProjection,
 ) -> (bool, Vec<bool>, Vec<Residue>) {
     let construct_residues = construct_slice.residues();
+    let Some(rec_span) = active_crop.recommended_span else {
+        return (false, Vec::new(), Vec::new());
+    };
     if !active_crop.crop_applied || construct_residues.is_empty() || atoms_len == 0 {
         return (false, Vec::new(), Vec::new());
     }
-    let s0 = usize::from(active_crop.recommended_start_pos.saturating_sub(1))
-        .min(construct_residues.len());
-    let e0 = usize::from(active_crop.recommended_end_pos)
+    let s0 = usize::from(rec_span.start_1based() - 1).min(construct_residues.len());
+    let e0 = usize::from(rec_span.end_1based())
         .min(construct_residues.len())
         .max(s0);
     if e0 <= s0 {
@@ -1357,9 +1358,13 @@ fn build_propka_slice_mature_domain_buffers(
         return (false, Vec::new(), Vec::new());
     }
     let cleavage = evaluate_cleavage_and_mature_profile(slice_poly, intent);
-    let m_start =
-        usize::from(cleavage.mature_start_1based.saturating_sub(1)).min(slice_residues.len());
-    let m_end = usize::from(cleavage.mature_end_1based)
+    let m_start = cleavage
+        .mature_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .min(slice_residues.len());
+    let m_end = cleavage
+        .mature_span
+        .map_or(0, |s| usize::from(s.end_1based()))
         .min(slice_residues.len())
         .max(m_start);
     let (m_lo, m_hi) = if m_end > m_start {
@@ -1371,9 +1376,14 @@ fn build_propka_slice_mature_domain_buffers(
     if mature_len == 0 {
         return (false, Vec::new(), Vec::new());
     }
-    let c_start =
-        usize::from(cleavage.target_core_start_1based.saturating_sub(1)).clamp(m_lo, m_hi);
-    let c_end = usize::from(cleavage.target_core_end_1based).clamp(c_start, m_hi);
+    let c_start = cleavage
+        .target_core_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .clamp(m_lo, m_hi);
+    let c_end = cleavage
+        .target_core_span
+        .map_or(0, |s| usize::from(s.end_1based()))
+        .clamp(c_start, m_hi);
     let (c_lo, c_hi) = if c_end > c_start {
         (c_start, c_end)
     } else {
@@ -1400,10 +1410,6 @@ fn build_propka_slice_mature_domain_buffers(
     (cov_ok, atom_in_mature_mask, unmodeled_mature_residues)
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Construct sequence length <= MAX_AUDIT_RESIDUES (16,384 <= u16::MAX)"
-)]
 fn collect_raw_tail_free_cysteines(
     construct_slice: PolypeptideSlice<'_>,
     intent: ConstructCompartmentIntent,
@@ -1413,6 +1419,9 @@ fn collect_raw_tail_free_cysteines(
     per_res: &[pvault_3d::ResidueSpatialHotspot],
 ) -> (Vec<pvault_3d::ExposedFreeCysDto>, u16) {
     let construct_residues = construct_slice.residues();
+    let Some(rec_span) = active_crop.recommended_span else {
+        return (Vec::new(), 0);
+    };
     if !active_crop.crop_applied
         || intent == ConstructCompartmentIntent::Membrane
         || active_crop.has_any_transmembrane_span()
@@ -1421,14 +1430,17 @@ fn collect_raw_tail_free_cysteines(
         return (Vec::new(), 0);
     }
     let cleavage = evaluate_cleavage_and_mature_profile(construct_slice, intent);
-    let core_s0 = usize::from(cleavage.target_core_start_1based.saturating_sub(1))
+    let core_s0 = cleavage
+        .target_core_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
         .min(construct_residues.len());
-    let core_e0 = usize::from(cleavage.target_core_end_1based)
+    let core_e0 = cleavage
+        .target_core_span
+        .map_or(0, |s| usize::from(s.end_1based()))
         .min(construct_residues.len())
         .max(core_s0);
-    let crop_s0 = usize::from(active_crop.recommended_start_pos.saturating_sub(1))
-        .min(construct_residues.len());
-    let crop_e0 = usize::from(active_crop.recommended_end_pos)
+    let crop_s0 = usize::from(rec_span.start_1based() - 1).min(construct_residues.len());
+    let crop_e0 = usize::from(rec_span.end_1based())
         .min(construct_residues.len())
         .max(crop_s0);
     let (sp_tm_mask, _) =
@@ -1467,9 +1479,13 @@ fn collect_raw_tail_free_cysteines(
             .get(q_idx)
             .copied()
             .unwrap_or(false);
-        if !in_iface && spot.hse_up <= pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX {
+        if !in_iface
+            && spot.hse_up <= pvault_3d::SURFACE_LIABILITY_HSE_UP_MAX
+            && let Some(residue_1based) =
+                pvault_core::types::ConstructPos1::try_from_usize(q_idx + 1)
+        {
             exposed.push(pvault_3d::ExposedFreeCysDto {
-                residue_1based: (q_idx + 1) as u16,
+                residue_1based,
                 hse_up: spot.hse_up,
                 coord_8a: spot.coord_8a,
             });

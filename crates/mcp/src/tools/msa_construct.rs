@@ -390,7 +390,9 @@ impl<S: VaultStorage> McpServer<S> {
             include_epistasis,
             include_rescue: params.include_rescue,
             batch_construct_seqs: params.construct_seqs.as_deref(),
-            dms_span_1idx: params.scan_mutagenesis_span,
+            dms_span: params
+                .scan_mutagenesis_span
+                .map(pvault_core::types::MutagenesisSpanInput::span),
         })?;
 
         let resolved_cid = infer_mcp_cluster_id(target.explicit_cid, &report);
