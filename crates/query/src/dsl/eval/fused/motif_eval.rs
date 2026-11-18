@@ -13,12 +13,15 @@ use pvault_storage::MonotonicRunBitmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
-use crate::dsl::ast::{NumericPredicate, PredicatePolarity, TerminalWindowPredicate};
+use crate::dsl::ast::{
+    NumericPredicate, PredicatePolarity, TerminalWindowPredicate, TerminalWindowPredicateP3dExt,
+};
+use crate::dsl::eval::context::{DslEval, DslVaultEnv};
+use crate::p3d_join::P3dJoinIndex;
 use crate::reader::{
     CentroidProfile, ClusterMetaBounds, MemberSimilarityBounds, SoaBiophysScanConfig, SoaScanFlags,
     TerminiScanFilter, VaultSearchExt,
 };
-use crate::service::VaultService;
 use pvault_storage::backend::VaultStorage;
 
 /// Candidate scope invariants propagated into Pass 3A exact-member motif evaluation (`INV-MOTIF-P3D-SUBSET-PROVEN-3`).
@@ -104,7 +107,7 @@ enum Stage1MotifOutcome<'a> {
     },
 }
 
-/// Policy governing whether exact PROSITE/ELM motif evaluation initializes a cold [`crate::service::P3dJoinIndex`]
+/// Policy governing whether exact PROSITE/ELM motif evaluation initializes a cold [`P3dJoinIndex`]
 /// or reuses an already-populated cache (`INV-LAZY-P3D-JOIN-ON-1D-AND-CENTROID-MOTIFS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum MotifP3dBridgePolicy {
@@ -126,9 +129,9 @@ impl MotifP3dBridgePolicy {
     }
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     pub(crate) fn eval_exact_member_biophysics_and_motifs(
-        &self,
+        self,
         candidates: Option<&RoaringBitmap>,
         spec: ExactMemberPass3ASpec<'_>,
         precomputed_cluster_count: &mut Option<u64>,
@@ -276,14 +279,14 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn prefilter_soa_biophys_and_len_bounds<'a>(
+    fn prefilter_soa_biophys_and_len_bounds<'b>(
         &self,
-        candidates: Option<&'a RoaringBitmap>,
+        candidates: Option<&'b RoaringBitmap>,
         spec: ExactMemberPass3ASpec<'_>,
         eff_termini: TerminiScanFilter,
         seq_len_bounds: Option<SeqLenInterval>,
         precomputed_cluster_count: &mut Option<u64>,
-    ) -> SoaPreGateOutcome<'a> {
+    ) -> SoaPreGateOutcome<'b> {
         let reader = self.reader();
         let needs_soa_len_gate = seq_len_bounds
             .is_some_and(|iv| iv.has_upper_bound() || spec.has_topology_sentinel_preds());
@@ -408,12 +411,12 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     /// Stage 1 centroid/singleton `SyncmerIndex` and packed 5-bit `CentroidArena` evaluation (`INV-MOTIF-CANDIDATE-GUARD`, `INV-MOTIF-STAGE1-CARDINALITY-REUSE-4`).
-    fn prefilter_motif_candidates_stage1<'a>(
+    fn prefilter_motif_candidates_stage1<'b>(
         &self,
-        mut active_base: std::borrow::Cow<'a, RoaringBitmap>,
+        mut active_base: std::borrow::Cow<'b, RoaringBitmap>,
         spec: ExactMemberPass3ASpec<'_>,
         multi_end_u32: u32,
-    ) -> anyhow::Result<Stage1MotifOutcome<'a>> {
+    ) -> anyhow::Result<Stage1MotifOutcome<'b>> {
         let initial_delta_cands = if spec.scope.only_centroids {
             0
         } else {
@@ -869,7 +872,7 @@ struct RangeAMotifEvalCtx<'a> {
     soa: Option<pvault_core::biophysics::SoaBiophysView<'a>>,
     p3d_bridge: Option<&'a (
         pvault_storage::p3d::P3dPackedResidueTable<'a>,
-        &'a crate::service::P3dJoinIndex,
+        &'a P3dJoinIndex,
     )>,
     all_in_p3d: bool,
     min_positive_len: u16,

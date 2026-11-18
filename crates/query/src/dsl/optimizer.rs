@@ -17,10 +17,9 @@ use pvault_core::biophysics::{
 use pvault_core::types::{ClusterId, Percentage, SeqId, SeqLenInterval, TaxId};
 
 use super::ast::{
-    CompOp, FieldPredicate, FilterExpr, FusedDescriptionPredicate, MAX_EXPR_NODES,
-    NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
+    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FusedDescriptionPredicate,
+    MAX_EXPR_NODES, NumericPredicate, PredicatePolarity, StringMatchPredicate, Structure3dMetric,
 };
-use crate::service::ConformationFilter;
 
 /// Whether the optimizer should emit a synthetic `SeqLen` or `CentroidLen` predicate into the AST.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

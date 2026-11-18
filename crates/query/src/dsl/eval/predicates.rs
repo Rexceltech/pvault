@@ -17,7 +17,7 @@ use crate::dsl::ast::{
     ArchPattern, ArchTarget, CompOp, DEFAULT_ARCH_MIN_LINKER_GAP, FieldPredicate,
     FusedDescriptionPredicate, NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
-use crate::service::VaultService;
+use crate::dsl::eval::context::{DslEval, DslVaultEnv};
 use pvault_storage::backend::VaultStorage;
 
 enum CompiledArchTarget {
@@ -179,11 +179,11 @@ fn collect_matched_protein_domains(
     }
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     const MAX_UNPRUNED_SUBSTRING_SCAN_SEQS: u64 = 1_000_000;
 
     pub(super) fn eval_tier0_field_predicate(
-        &self,
+        self,
         pred: &FieldPredicate,
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
@@ -330,8 +330,8 @@ impl<S: VaultStorage> VaultService<S> {
                     None,
                 );
             }
-            if let Some(ref umask) = self.universe_mask {
-                seq_bitmap &= umask.as_ref();
+            if let Some(umask) = self.universe_mask() {
+                seq_bitmap &= umask;
             }
             return (family_ids, seq_bitmap);
         }
@@ -366,8 +366,8 @@ impl<S: VaultStorage> VaultService<S> {
             seq_bitmap |= gene_bm;
         }
 
-        if let Some(ref umask) = self.universe_mask {
-            seq_bitmap &= umask.as_ref();
+        if let Some(umask) = self.universe_mask() {
+            seq_bitmap &= umask;
         }
         family_ids.sort_unstable();
         family_ids.dedup();
@@ -481,7 +481,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let mut matched_seq_ids = Vec::new();
         let mut dom_scratch = Vec::with_capacity(8);
-        let umask = self.universe_mask.as_deref();
+        let umask = self.universe_mask();
         let all_loci = dom.loci();
         for pid in candidate_pids {
             let locus_range = dom.protein_locus_range(pid);
@@ -586,7 +586,7 @@ impl<S: VaultStorage> VaultService<S> {
                 }
             }
         } else if seed_bm_opt.is_some() && by_protein.len() <= MAX_ANCHOR_PREFIX_PROBES {
-            let umask = self.universe_mask.as_deref();
+            let umask = self.universe_mask();
             for stem in by_protein.keys() {
                 for (sid, _) in meta.scan_accession_prefix(stem, NonZeroU32::MAX) {
                     let raw_sid = sid.get();
@@ -617,7 +617,7 @@ impl<S: VaultStorage> VaultService<S> {
                 compiled_steps,
                 min_total_domains,
                 None,
-                self.universe_mask.as_deref(),
+                self.universe_mask(),
                 &mut matched_seq_ids,
             );
         }
@@ -1469,7 +1469,7 @@ impl<S: VaultStorage> VaultService<S> {
         let reader = self.reader();
         let view = reader.index_view();
         let meta = reader.metadata();
-        let active_cands = candidates.or(self.universe_mask.as_deref());
+        let active_cands = candidates.or(self.universe_mask());
         let centroid_cands = self.candidate_centroids_for_identity_family(active_cands);
         let acc_hits = match positive_sp {
             StringMatchPredicate::Prefix { prefix, .. } => {
@@ -1672,13 +1672,13 @@ impl<S: VaultStorage> VaultService<S> {
             }
             StringMatchPredicate::Prefix { prefix, polarity } => {
                 let cands_for_scan = (*polarity == PredicatePolarity::Positive)
-                    .then_some(candidates.or(self.universe_mask.as_deref()))
+                    .then_some(candidates.or(self.universe_mask()))
                     .flatten();
                 let pos_bm = meta.bitmap_for_accession_prefix(prefix, cands_for_scan);
                 Ok(self.apply_polarity_bitmap(candidates, pos_bm, *polarity))
             }
             StringMatchPredicate::Contains { needle, polarity } => {
-                let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+                let cands_for_scan = candidates.or(self.universe_mask());
                 if !needle.is_empty()
                     && pvault_storage::metadata::ascii_upper_trigram_mask_64(needle.as_bytes()) == 0
                 {
@@ -1744,7 +1744,7 @@ impl<S: VaultStorage> VaultService<S> {
             ),
         };
         let req_bloom = pos_sp.positive_trigram_bloom_256();
-        let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+        let cands_for_scan = candidates.or(self.universe_mask());
         if req_bloom.is_zero() && is_non_empty_pattern && meta.header_page_count() > 0 {
             let cand_count =
                 cands_for_scan.map_or_else(|| u64::from(meta.num_seqs()), RoaringBitmap::len);
@@ -1767,7 +1767,7 @@ impl<S: VaultStorage> VaultService<S> {
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
         let meta = self.reader().metadata();
-        let cands_for_scan = candidates.or(self.universe_mask.as_deref());
+        let cands_for_scan = candidates.or(self.universe_mask());
         if fused.required_bloom.is_zero() && meta.header_page_count() > 0 {
             let cand_count =
                 cands_for_scan.map_or_else(|| u64::from(meta.num_seqs()), RoaringBitmap::len);
@@ -1819,9 +1819,9 @@ mod tests {
     use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
     use std::sync::Arc;
 
-    fn build_multi_key_gene_ec_test_service(
+    fn build_multi_key_gene_ec_test_env(
         vault_path: &std::path::Path,
-    ) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+    ) -> anyhow::Result<crate::dsl::eval::context::ReaderOnlyDslEnv<LocalMmapStorage>> {
         let mut writer = VaultWriter::new(TopologyMode::Monolithic);
         writer.add_cluster(IngestCluster {
             family_accession: "PF00001".to_string(),
@@ -1917,13 +1917,14 @@ mod tests {
         }
 
         let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(vault_path)?)?);
-        Ok(VaultService::new(reader))
+        Ok(crate::dsl::eval::context::ReaderOnlyDslEnv(reader))
     }
 
     #[test]
     fn eval_gene_and_ec_multi_key_union_retains_overlapping_seq() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
-        let service = build_multi_key_gene_ec_test_service(&tmp.path().join("multi.pvault"))?;
+        let env = build_multi_key_gene_ec_test_env(&tmp.path().join("multi.pvault"))?;
+        let service = DslEval::new(&env);
 
         let gene_inset = service.evaluate_filter_expr(&FilterExpr::Pred(FieldPredicate::Gene(
             StringMatchPredicate::InSet {

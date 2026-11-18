@@ -4,6 +4,7 @@ mod colabfold;
 mod federated;
 mod filter;
 mod p3d_join;
+mod proptest_oracle;
 
 use super::*;
 use crate::reader::{ClusterSelector, LookupQuery};

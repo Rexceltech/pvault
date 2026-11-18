@@ -8,7 +8,8 @@ use pvault_core::biophysics::CompiledBiophysPredicate;
 use roaring::RoaringBitmap;
 
 use crate::dsl::ast::FilterExpr;
-use crate::service::VaultService;
+use crate::dsl::eval::context::{DslEval, DslVaultEnv};
+use crate::p3d_join::P3dJoinIndex;
 use pvault_storage::backend::VaultStorage;
 
 use self::motif_eval::{ExactMemberPass3ASpec, ExactMotifScanScope};
@@ -36,9 +37,9 @@ struct Pass3ExecContext<'a> {
     fuse_exact_biophys: bool,
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     pub(super) fn eval_fused_and(
-        &self,
+        self,
         children: &[FilterExpr],
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
@@ -47,7 +48,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(in crate::dsl::eval) fn eval_fused_and_with_or_exclude(
-        &self,
+        self,
         children: &[FilterExpr],
         candidates: Option<&RoaringBitmap>,
         or_exclude: Option<&RoaringBitmap>,
@@ -57,7 +58,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(super) fn eval_fused_and_with_cluster_count(
-        &self,
+        self,
         children: &[FilterExpr],
         candidates: Option<&RoaringBitmap>,
         precomputed_cluster_count: &mut Option<u64>,
@@ -66,7 +67,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn eval_fused_and_inner(
-        &self,
+        self,
         children: &[FilterExpr],
         candidates: Option<&RoaringBitmap>,
         or_exclude: Option<&RoaringBitmap>,
@@ -209,7 +210,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(crate) fn choose_p3d_pass_schedule(
-        &self,
+        self,
         plan: &FusedAndPlan<'_>,
         candidates: Option<&RoaringBitmap>,
     ) -> (P3dPassSchedule, bool) {
@@ -228,7 +229,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(crate) fn choose_p3d_pass_schedule_for_explain(
-        &self,
+        self,
         plan: &FusedAndPlan<'_>,
         candidates: Option<&RoaringBitmap>,
     ) -> (P3dPassSchedule, bool) {
@@ -287,7 +288,7 @@ fn estimate_pass0_3d_seq_candidates(
 struct HotP3dCostComparison<'a> {
     plan: &'a FusedAndPlan<'a>,
     split: &'a P3dPredicateSplit<'a>,
-    join_idx: &'a crate::service::P3dJoinIndex,
+    join_idx: &'a P3dJoinIndex,
     p3d_num_chains: u64,
     parent_num_seqs: u64,
     est_pass0_3d_seqs: u64,
@@ -355,12 +356,12 @@ fn scale_permille_nonzero(base: u64, permille: u64) -> u64 {
     }
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     fn choose_p3d_pass_schedule_with_join(
-        &self,
+        self,
         plan: &FusedAndPlan<'_>,
         candidates: Option<&RoaringBitmap>,
-        join_opt: Option<&crate::service::P3dJoinIndex>,
+        join_opt: Option<&P3dJoinIndex>,
     ) -> (P3dPassSchedule, bool) {
         let Some(p3d) = self.structure_vault() else {
             return (P3dPassSchedule::StandardPass3B, false);

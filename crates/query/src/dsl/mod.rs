@@ -6,28 +6,29 @@ pub mod explain;
 pub mod optimizer;
 pub mod parser;
 pub mod presets;
-#[cfg(test)]
-mod proptest_oracle;
 
 pub use ast::{
-    ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, CompOp,
+    ArchPattern, ArchStep, ArchTarget, CanonicalFilterField, CompOp, ConformationFilter,
     ConstellationConstraintMatchDto, ConstellationNodeSpec, ConstellationSpec,
-    DEFAULT_ARCH_MIN_LINKER_GAP, DEFAULT_FILTER_PAGE_LIMIT, DistanceConstraintSpec, EvalCostTier,
-    FieldPredicate, FilterBiophysicsMode, FilterClusterSortOrder, FilterDescriptionPolicy,
-    FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterRecordProjection, FilterSortChain,
-    FilterSortOrder, FilteredClusterRecordDto, FilteredSeqRecordDto,
-    MAX_3D_CONSTELLATION_CANDIDATES, MAX_ARCH_STEPS, MAX_CONSTELLATION_CONSTRAINTS,
-    MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES, MAX_EXPORT_ROWS, MAX_EXPR_DEPTH,
-    MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS, MAX_SORT_WINDOW, MAX_WHERE_LEN,
-    NumericPredicate, PredEvalRoute, PredicatePolarity, ResidueAtomAnchor, StringMatchPredicate,
-    Structure3dMetric, TerminalWindowPredicate, TerminiFlagsDto,
+    DEFAULT_ARCH_MIN_LINKER_GAP, DEFAULT_FILTER_PAGE_LIMIT, DiscreteBounds, DistanceConstraintSpec,
+    EvalCostTier, FieldPredicate, FilterBiophysicsMode, FilterClusterSortOrder,
+    FilterDescriptionPolicy, FilterExpr, FilterHistogramPolicy, FilterPageRequest,
+    FilterRecordProjection, FilterSortChain, FilterSortOrder, FilteredClusterRecordDto,
+    FilteredSeqRecordDto, MAX_3D_CONSTELLATION_CANDIDATES, MAX_ARCH_STEPS,
+    MAX_CONSTELLATION_CONSTRAINTS, MAX_EXACT_MOTIF_CANDIDATES, MAX_EXACT_MOTIF_DELTA_CANDIDATES,
+    MAX_EXPORT_ROWS, MAX_EXPR_DEPTH, MAX_EXPR_NODES, MAX_FILTER_PAGE_LIMIT, MAX_SORT_CHAIN_KEYS,
+    MAX_SORT_WINDOW, MAX_WHERE_LEN, MetadataFilterReport, MetadataFilterSpec,
+    MetadataFilterSummaryDto, NumericPredicate, PredEvalRoute, PredicatePolarity,
+    ResidueAtomAnchor, StringMatchPredicate, Structure3dMetric, TaxonCountDto,
+    TerminalWindowPredicate, TerminalWindowPredicateP3dExt, TerminiFlagsDto,
 };
 pub use eval::ClusterCountSource;
+pub(crate) use explain::build_explain_plan;
 pub use explain::{
     ExplainBiophysPredDto, ExplainClusterBoundsStatus, ExplainFusedAndDto, ExplainOrBranchDto,
     ExplainP3dSchedule, ExplainPass12Mode, ExplainPassesDto, ExplainRoleFilter, ExplainSortPlanDto,
     ExplainTier0ExprDto, ExplainTier0SubCost, ExplainTopLevelStrategy, QueryExplainPlanDto,
-    build_explain_plan, format_filter_expr,
+    format_filter_expr,
 };
 pub use optimizer::{OptimizedFilterPlan, optimize_filter_expr};
 pub use presets::{
@@ -328,16 +329,12 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn test_joint_uniprot_ingest_ec_location_and_provenance_end_to_end() {
-        use crate::service::VaultService;
+    fn write_joint_uniprot_fixture_vault(vault_path: &std::path::Path) {
         use pvault_core::types::{
             DatasetProvenance, EntropyBin, OwnedInputArtifact, ProvenancePreset, Residue,
             Sha256Digest, TopologyMode,
         };
-        use pvault_storage::backend::LocalMmapStorage;
         use pvault_storage::metadata::{UniProtReferenceTable, set_global_uniprot_reference};
-        use pvault_storage::reader::VaultReader;
         use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
         use std::num::NonZeroU64;
         use std::sync::Arc;
@@ -382,14 +379,26 @@ mod tests {
             };
             writer.add_cluster(cluster).unwrap();
         }
+        writer.finish(vault_path).unwrap();
+        set_global_uniprot_reference(None);
+    }
+
+    #[test]
+    fn test_joint_uniprot_ingest_ec_location_and_provenance_end_to_end() {
+        use crate::dsl::eval::DslEval;
+        use crate::dsl::eval::context::ReaderOnlyDslEnv;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use std::sync::Arc;
+
         let tmp = tempfile::tempdir().unwrap();
         let vault_path = tmp.path().join("joint_test.pvault");
-        writer.finish(&vault_path).unwrap();
-        set_global_uniprot_reference(None);
+        write_joint_uniprot_fixture_vault(&vault_path);
 
         let reader =
             Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
-        let svc = VaultService::new(Arc::clone(&reader));
+        let env = ReaderOnlyDslEnv(Arc::clone(&reader));
+        let svc = DslEval::new(&env);
         let meta = reader.metadata();
         for (sid, expected_acc, probes) in [
             (0u32, "sp|Q9ZV48|TPS11_ARATH", ["Q9ZV48", "TPS11_ARATH"]),
@@ -470,9 +479,10 @@ mod tests {
         );
     }
 
-    fn build_worst_case_invariants_test_service(
+    fn build_worst_case_invariants_test_env(
         tmp: &tempfile::TempDir,
-    ) -> crate::service::VaultService<pvault_storage::backend::LocalMmapStorage> {
+    ) -> crate::dsl::eval::context::ReaderOnlyDslEnv<pvault_storage::backend::LocalMmapStorage>
+    {
         use pvault_core::types::TopologyMode;
         use pvault_storage::backend::LocalMmapStorage;
         use pvault_storage::reader::VaultReader;
@@ -524,15 +534,16 @@ mod tests {
         writer.finish(&vault_path).unwrap();
         let reader =
             Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
-        crate::service::VaultService::new(reader)
+        crate::dsl::eval::context::ReaderOnlyDslEnv(reader)
     }
 
     #[test]
     fn test_dsl_worst_case_invariants_pushdown_sort_and_arch_dp() {
-        use crate::service::MetadataFilterSpec;
+        use crate::dsl::eval::DslEval;
 
         let tmp = tempfile::tempdir().unwrap();
-        let svc = build_worst_case_invariants_test_service(&tmp);
+        let env = build_worst_case_invariants_test_env(&tmp);
+        let svc = DslEval::new(&env);
 
         // 1. INV-DSL-CLUSTERS-OF-PUSHDOWN & INV-DSL-NOT-CANDIDATE-PUSHDOWN
         let q_pos = FilterExpr::parse(
@@ -581,7 +592,12 @@ mod tests {
                 FilterPageRequest::new_interactive(0, Some(10))
                     .with_sort(FilterSortOrder::GravyAsc),
             );
-        let rep_sort = svc.filter_metadata_with_summary(&spec_sort).unwrap();
+        let rep_sort = svc
+            .build_filter_report_from_bitmap(
+                svc.evaluate_filter_expr(&spec_sort.expr).unwrap(),
+                spec_sort.page,
+            )
+            .unwrap();
         let ids_unbounded = svc
             .select_sorted_page_raw_ids(&rep_sort.bitmap, spec_sort.page)
             .unwrap();
@@ -649,7 +665,8 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
         writer.finish(&vault_path).unwrap();
         let reader =
             Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
-        let svc = crate::service::VaultService::new(reader);
+        let env = crate::dsl::eval::context::ReaderOnlyDslEnv(reader);
+        let svc = crate::dsl::eval::DslEval::new(&env);
 
         let eval = |q: &str| -> Vec<u32> {
             let parsed = FilterExpr::parse(q).unwrap();
@@ -712,7 +729,8 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
         use crate::dsl::eval::fused::plan::is_complement_tier0_expr;
 
         let tmp = tempfile::tempdir().unwrap();
-        let svc = build_worst_case_invariants_test_service(&tmp);
+        let env = build_worst_case_invariants_test_env(&tmp);
+        let svc = crate::dsl::eval::DslEval::new(&env);
 
         // 1. INV-DSL-OR-COMPLEMENT-THRESHOLD: tiny first OR branch followed by Tier-2/3 second branch
         let q_or_motif = FilterExpr::parse(
@@ -826,7 +844,8 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
             id_reader.metadata().family_mapping_mode(),
             FamilyMappingMode::IdentityClusterCentroid
         );
-        let id_svc = crate::service::VaultService::new(id_reader);
+        let id_env = crate::dsl::eval::context::ReaderOnlyDslEnv(id_reader);
+        let id_svc = crate::dsl::eval::DslEval::new(&id_env);
 
         let eval_id = |q: &str| -> Vec<u32> {
             id_svc
@@ -890,7 +909,8 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
         writer.finish(&vault_path).unwrap();
         let reader =
             Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path).unwrap()).unwrap());
-        let svc = crate::service::VaultService::new(reader);
+        let env = crate::dsl::eval::context::ReaderOnlyDslEnv(reader);
+        let svc = crate::dsl::eval::DslEval::new(&env);
 
         let eval = |q: &str| -> Vec<u32> {
             let parsed = FilterExpr::parse(q).unwrap();
@@ -913,13 +933,18 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
         assert_eq!(eval("longest_idr >= 265"), Vec::<u32>::new());
 
         // Verify sorting by longest_idr_desc, tm_helices_desc, coiled_coils_desc
-        let spec_idr = crate::service::MetadataFilterSpec::parse_where(Some("len >= 1"))
+        let spec_idr = MetadataFilterSpec::parse_where(Some("len >= 1"))
             .unwrap()
             .with_page(
                 FilterPageRequest::new_interactive(0, Some(10))
                     .with_sort(FilterSortOrder::LongestIdrDesc),
             );
-        let rep_idr = svc.filter_metadata_with_summary(&spec_idr).unwrap();
+        let rep_idr = svc
+            .build_filter_report_from_bitmap(
+                svc.evaluate_filter_expr(&spec_idr.expr).unwrap(),
+                spec_idr.page,
+            )
+            .unwrap();
         assert_eq!(rep_idr.summary.records[0].seq_id, 2);
         assert_eq!(rep_idr.summary.records[0].biophysics.longest_idr, 255);
         assert!(
@@ -937,13 +962,18 @@ TM2_2/1-42 LLLLLLLLLLIIIIIIIIIVKKLLLLLLLLLLIIIIIIIIIV
                 .any(|r| r.seq_id == 1 && r.biophysics.coiled_coils >= 1)
         );
 
-        let spec_cc = crate::service::MetadataFilterSpec::parse_where(Some("len >= 1"))
+        let spec_cc = MetadataFilterSpec::parse_where(Some("len >= 1"))
             .unwrap()
             .with_page(
                 FilterPageRequest::new_interactive(0, Some(10))
                     .with_sort(FilterSortOrder::CoiledCoilsDesc),
             );
-        let rep_cc = svc.filter_metadata_with_summary(&spec_cc).unwrap();
+        let rep_cc = svc
+            .build_filter_report_from_bitmap(
+                svc.evaluate_filter_expr(&spec_cc.expr).unwrap(),
+                spec_cc.page,
+            )
+            .unwrap();
         assert_eq!(rep_cc.summary.records[0].seq_id, 1);
     }
 }

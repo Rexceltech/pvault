@@ -21,13 +21,13 @@ use roaring::RoaringBitmap;
 use std::io::Cursor;
 use tempfile::TempDir;
 
-use super::ast::{
+use crate::dsl::{
     CompOp, FieldPredicate, FilterBiophysicsMode, FilterExpr, FilterPageRequest,
-    FilterRecordProjection, FilterSortOrder, FilteredSeqRecordDto, NumericPredicate,
-    PredicatePolarity,
+    FilterRecordProjection, FilterSortOrder, FilteredSeqRecordDto, MetadataFilterSpec,
+    NumericPredicate, PredicatePolarity,
 };
 use crate::service::{
-    MetadataFilterSpec, VaultService, federated_export_filtered_fasta,
+    ConformationFilter, VaultService, federated_export_filtered_fasta,
     federated_filter_metadata_with_summary, federated_materialize_filtered_seq_page,
 };
 
@@ -1579,7 +1579,7 @@ fn arb_terminal_window_pred() -> impl Strategy<Value = FieldPredicate> {
     (term_strat, metric_strat, win_strat, arb_range_comp_op()).prop_flat_map(
         |(terminus, (metric, lo, hi), window_len, op)| {
             arb_biased_finite_f32(lo, hi).prop_map(move |val| {
-                FieldPredicate::TerminalBiophysics(super::ast::TerminalWindowPredicate {
+                FieldPredicate::TerminalBiophysics(crate::dsl::TerminalWindowPredicate {
                     terminus,
                     metric,
                     window_len,
@@ -1604,7 +1604,7 @@ fn arb_termini_field_pred() -> impl Strategy<Value = FieldPredicate> {
             .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::Compare { op, val })),
         4 => arb_termini_motif_pred(),
         3 => arb_terminal_window_pred(),
-        2 => any::<bool>().prop_map(|b| FieldPredicate::Has3d(crate::service::ConformationFilter::from_bool(b))),
+        2 => any::<bool>().prop_map(|b| FieldPredicate::Has3d(ConformationFilter::from_bool(b))),
         2 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
         2 => arb_u16_pred(20, 65).prop_map(FieldPredicate::SeqLen),
         1 => arb_tax_pred().prop_map(FieldPredicate::TaxId),
@@ -1706,7 +1706,7 @@ fn format_termini_field_pred_dsl(pred: &FieldPredicate) -> String {
             format_num_pred_dsl(&format!("{name}({})", tp.window_len), &tp.bounds)
         }
         FieldPredicate::Has3d(cf) => {
-            let want = matches!(cf, crate::service::ConformationFilter::With3dEnsemble);
+            let want = matches!(cf, ConformationFilter::With3dEnsemble);
             format!("has_3d = {want}")
         }
         FieldPredicate::IsCentroid(b) => format!("is_centroid = {b}"),
@@ -1799,7 +1799,7 @@ proptest! {
         let p3d_conj = FilterExpr::And(vec![
             expr.clone(),
             FilterExpr::Pred(FieldPredicate::Has3d(
-                crate::service::ConformationFilter::With3dEnsemble,
+                ConformationFilter::With3dEnsemble,
             )),
         ]);
         let p3d_actual = fx

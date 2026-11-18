@@ -1,7 +1,9 @@
 //! Canonical DTOs and Domain Filter Specifications (`pvault_query::service::dto`).
 
 pub use crate::dsl::{
-    FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto, TerminiFlagsDto,
+    ConformationFilter, FilterExpr, FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto,
+    MetadataFilterReport, MetadataFilterSpec, MetadataFilterSummaryDto, TaxonCountDto,
+    TerminiFlagsDto,
 };
 use crate::reader::ClusterSelector;
 pub use pvault_3d::{
@@ -19,8 +21,8 @@ pub use pvault_core::biophysics::{
     NDegronStabilityTier, TerminalBoundaryCapAuditDto, evaluate_n_degron_audit,
 };
 use pvault_core::types::{
-    CentroidCol, CentroidCol1, CentroidColSpan1, ConstructSpan1, DatasetProvenance, LengthBucket,
-    Member, MemberSpan1, SeqId, StructureSourceSummaryDto, VaultEntityKind,
+    CentroidCol, CentroidCol1, CentroidColSpan1, ConstructSpan1, DatasetProvenance, Member,
+    MemberSpan1, SeqId, StructureSourceSummaryDto, VaultEntityKind,
 };
 pub use pvault_storage::p3d::{
     ConformationComparisonDto, Geometry3dReportDto, ResidueContactMeasurementDto,
@@ -87,116 +89,6 @@ impl LengthWindow {
     pub const fn contains(self, seq_len: u16) -> bool {
         seq_len >= self.min && seq_len <= self.max
     }
-}
-
-/// Closed 2-variant filter for 3D conformational ensemble presence (`Option<ConformationFilter>` is 1 byte via niche optimization).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConformationFilter {
-    /// Retain only sequences that have $\ge 1$ stored 3D conformation.
-    With3dEnsemble,
-    /// Retain only sequences without stored 3D conformations.
-    Without3dEnsemble,
-}
-
-impl ConformationFilter {
-    #[inline]
-    #[must_use]
-    pub const fn from_bool(has_3d: bool) -> Self {
-        if has_3d {
-            Self::With3dEnsemble
-        } else {
-            Self::Without3dEnsemble
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn matches(self, has_3d: bool) -> bool {
-        matches!(
-            (self, has_3d),
-            (Self::With3dEnsemble, true) | (Self::Without3dEnsemble, false)
-        )
-    }
-}
-
-const _: () = assert!(core::mem::size_of::<Option<ConformationFilter>>() == 1);
-
-/// Declarative 4-tier filter specification for vault-wide filtering, PROSITE scans, and homolog search.
-#[derive(Clone, Debug, Default)]
-pub struct MetadataFilterSpec {
-    pub expr: FilterExpr,
-    pub page: FilterPageRequest,
-}
-
-impl MetadataFilterSpec {
-    /// Constructs a filter specification from a parsed [`FilterExpr`] with default interactive pagination (`offset = 0, limit = 50`).
-    #[must_use]
-    pub fn new(expr: FilterExpr) -> Self {
-        Self {
-            expr,
-            page: FilterPageRequest::default(),
-        }
-    }
-
-    /// Parses an optional SQL-style `WHERE` string.
-    pub fn parse_where(where_clause: Option<&str>) -> anyhow::Result<Self> {
-        let expr = FilterExpr::parse_opt(where_clause)?;
-        Ok(Self {
-            expr,
-            page: FilterPageRequest::default(),
-        })
-    }
-
-    /// Overrides the pagination window (`offset` + `limit`).
-    #[must_use]
-    pub const fn with_page(mut self, page: FilterPageRequest) -> Self {
-        self.page = page;
-        self
-    }
-
-    /// Returns `true` if `self.expr` is [`FilterExpr::All`].
-    #[inline]
-    #[must_use]
-    pub const fn is_unconstrained(&self) -> bool {
-        self.expr.is_all()
-    }
-}
-
-/// Taxon frequency entry used in metadata filter and cluster inspection summaries.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaxonCountDto {
-    pub tax_id: u32,
-    pub taxon_label: String,
-    pub count: u64,
-}
-
-/// Serializable aggregate summary and paginated records returned by `VaultService::filter_metadata_with_summary`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MetadataFilterSummaryDto {
-    pub matched_seq_count: u64,
-    #[serde(default)]
-    pub matched_cluster_count: u64,
-    #[serde(default)]
-    pub offset: u64,
-    #[serde(default)]
-    pub limit: u16,
-    #[serde(default)]
-    pub sort: FilterSortOrder,
-    #[serde(default)]
-    pub has_more: bool,
-    pub length_bucket_histogram: [u32; LengthBucket::COUNT],
-    pub top_tax_ids: Vec<TaxonCountDto>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub top_superkingdoms: Vec<TaxonCountDto>,
-    #[serde(default)]
-    pub records: Vec<FilteredSeqRecordDto>,
-}
-
-/// Combined bitmap + statistical summary returned by `VaultService::filter_metadata_with_summary`.
-#[derive(Clone, Debug)]
-pub struct MetadataFilterReport {
-    pub bitmap: RoaringBitmap,
-    pub summary: MetadataFilterSummaryDto,
 }
 
 /// Closed sum type selecting either a vault-wide overview or a specific cluster inspection.

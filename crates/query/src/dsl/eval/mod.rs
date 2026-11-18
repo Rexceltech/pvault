@@ -9,10 +9,13 @@
 //!   centroid and delta block are read at most once.
 //! - `INV-FILTER-PAGINATION`: Materializes `[offset .. offset + limit)` via `RoaringBitmap::select(rank)`.
 
+pub(crate) mod context;
 pub(crate) mod fused;
 pub(crate) mod p3d_bridge;
 mod predicates;
 pub(crate) mod sort;
+
+pub(crate) use context::{DslEval, DslVaultEnv};
 
 use bytes::Bytes;
 use pvault_core::biophysics::{BiophysicsMetric, BiophysicsSummaryDto, inferred_len_bounds_for_mw};
@@ -24,15 +27,17 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use super::ast::{
-    CompOp, FieldPredicate, FilterExpr, FilterHistogramPolicy, FilterPageRequest, FilterSortOrder,
-    FilteredSeqRecordDto, MAX_SORT_WINDOW, NumericPredicate, PredicatePolarity,
+    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FilterHistogramPolicy,
+    FilterPageRequest, FilterSortOrder, FilteredSeqRecordDto, MAX_SORT_WINDOW,
+    MetadataFilterReport, MetadataFilterSummaryDto, NumericPredicate, PredicatePolarity,
+    TaxonCountDto,
 };
 use super::optimizer::optimize_filter_expr;
+use crate::p3d_join::P3dJoinIndex;
 use crate::reader::CentroidProfile;
-use crate::service::{MetadataFilterReport, MetadataFilterSummaryDto, TaxonCountDto, VaultService};
 use pvault_storage::backend::VaultStorage;
 
-/// Indicates whether [`VaultService::build_filter_report_from_bitmap_with_cluster_count`]
+/// Indicates whether `DslEval::build_filter_report_from_bitmap_with_cluster_count`
 /// should compute the matched cluster count from `ClusterDir` or reuse a caller-supplied count.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ClusterCountSource {
@@ -298,17 +303,17 @@ pub(crate) fn or_eval_order_for_branches(branches: &[FilterExpr]) -> OrBranchEva
     }
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     #[inline]
-    pub(crate) fn effective_universe_seqs(&self, parent_num_seqs: u64) -> u64 {
-        self.universe_mask_len.unwrap_or(parent_num_seqs)
+    pub(crate) fn effective_universe_seqs(self, parent_num_seqs: u64) -> u64 {
+        self.universe_mask_len().unwrap_or(parent_num_seqs)
     }
 
     #[inline]
-    pub(crate) fn tier0_advisor_with_join<'a>(
-        &'a self,
+    pub(crate) fn tier0_advisor_with_join(
+        self,
         view: &'a pvault_storage::format::PinnedIndexView<'a>,
-        join_opt: Option<&crate::service::P3dJoinIndex>,
+        join_opt: Option<&P3dJoinIndex>,
     ) -> fused::plan::Tier0IndexAdvisor<'a> {
         use pvault_core::column_stats::CardinalityEstimate;
 
@@ -331,9 +336,9 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     #[inline]
-    pub(crate) fn full_universe_bitmap(&self) -> RoaringBitmap {
-        if let Some(ref mask) = self.universe_mask {
-            return (**mask).clone();
+    pub(crate) fn full_universe_bitmap(self) -> RoaringBitmap {
+        if let Some(mask) = self.universe_mask() {
+            return mask.clone();
         }
         let num_seqs = self.reader().metadata().num_seqs();
         let mut all = RoaringBitmap::new();
@@ -343,16 +348,16 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Evaluates a [`FilterExpr`] with exact member semantics, returning the matching
     /// `RoaringBitmap` of sequence IDs.
-    pub fn evaluate_filter_expr(&self, expr: &FilterExpr) -> anyhow::Result<RoaringBitmap> {
+    pub(crate) fn evaluate_filter_expr(self, expr: &FilterExpr) -> anyhow::Result<RoaringBitmap> {
         Ok(self.evaluate_filter_expr_with_cluster_count(expr)?.0)
     }
 
     pub(crate) fn evaluate_filter_expr_with_cluster_count(
-        &self,
+        self,
         expr: &FilterExpr,
     ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
         let _budget_scope = pvault_storage::config::QueryBudgetScope::enter();
-        let base_cands = self.universe_mask.as_deref();
+        let base_cands = self.universe_mask();
         if !expr_needs_ast_optimizer(expr) {
             return self.eval_top_expr_with_cluster_count(expr, base_cands);
         }
@@ -364,7 +369,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn eval_top_expr_with_cluster_count(
-        &self,
+        self,
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
@@ -373,7 +378,8 @@ impl<S: VaultStorage> VaultService<S> {
             let len = bm.len();
             return Ok((bm, ClusterCountSource::Precomputed(len)));
         }
-        if matches!(expr, FilterExpr::All) && candidates.is_none() && self.universe_mask.is_none() {
+        if matches!(expr, FilterExpr::All) && candidates.is_none() && self.universe_mask().is_none()
+        {
             let bm = self.full_universe_bitmap();
             let total_clusters = self.reader().index_view().header().num_clusters;
             return Ok((bm, ClusterCountSource::Precomputed(total_clusters)));
@@ -382,17 +388,14 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok((RoaringBitmap::new(), ClusterCountSource::Precomputed(0)));
         }
         if candidates.is_none()
-            && self.universe_mask.is_none()
+            && self.universe_mask().is_none()
             && self
-                .structure_vault
-                .as_ref()
+                .structure_vault()
                 .is_some_and(|p3d| p3d.index_view().header().num_chains > 0)
         {
             if matches!(
                 expr,
-                FilterExpr::Pred(FieldPredicate::Has3d(
-                    crate::service::ConformationFilter::With3dEnsemble
-                ))
+                FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
             ) && let Some(join_idx) = self.p3d_join_bitmaps()
             {
                 return Ok((
@@ -403,9 +406,7 @@ impl<S: VaultStorage> VaultService<S> {
             if let FilterExpr::ClustersOf(inner) = expr
                 && matches!(
                     inner.as_ref(),
-                    FilterExpr::Pred(FieldPredicate::Has3d(
-                        crate::service::ConformationFilter::With3dEnsemble
-                    ))
+                    FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
                 )
                 && let Some(join_idx) = self.p3d_join_bitmaps()
             {
@@ -442,7 +443,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(crate) fn eval_expr_with_candidates(
-        &self,
+        self,
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
@@ -468,8 +469,8 @@ impl<S: VaultStorage> VaultService<S> {
                     Ok(out)
                 } else {
                     let mut out = bm.clone();
-                    if let Some(ref umask) = self.universe_mask {
-                        out &= umask.as_ref();
+                    if let Some(umask) = self.universe_mask() {
+                        out &= umask;
                     }
                     Self::clamp_bitmap_to_vault(&mut out, num_seqs);
                     Ok(out)
@@ -497,8 +498,7 @@ impl<S: VaultStorage> VaultService<S> {
                     let matched_in_base = self.eval_expr_with_candidates(inner, Some(c))?;
                     Ok(c - matched_in_base)
                 } else {
-                    let matched =
-                        self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())?;
+                    let matched = self.eval_expr_with_candidates(inner, self.universe_mask())?;
                     Ok(self.full_universe_bitmap() - matched)
                 }
             }
@@ -541,7 +541,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn eval_clusters_of_seed(
-        &self,
+        self,
         inner: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
@@ -556,27 +556,25 @@ impl<S: VaultStorage> VaultService<S> {
             && c.len() <= max_pre_expand
         {
             let mut expanded_cands = self.expand_bitmap_to_clusters(c);
-            if let Some(ref umask) = self.universe_mask {
-                expanded_cands &= umask.as_ref();
+            if let Some(umask) = self.universe_mask() {
+                expanded_cands &= umask;
             }
             if expanded_cands.len() < num_seqs {
                 return self.eval_expr_with_candidates(inner, Some(&expanded_cands));
             }
         }
-        self.eval_expr_with_candidates(inner, self.universe_mask.as_deref())
+        self.eval_expr_with_candidates(inner, self.universe_mask())
     }
 
     fn eval_clusters_of_expr(
-        &self,
+        self,
         inner: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
     ) -> anyhow::Result<RoaringBitmap> {
-        if self.universe_mask.is_none()
+        if self.universe_mask().is_none()
             && matches!(
                 inner,
-                FilterExpr::Pred(FieldPredicate::Has3d(
-                    crate::service::ConformationFilter::With3dEnsemble
-                ))
+                FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
             )
             && let Some(join_idx) = self.p3d_join_bitmaps()
         {
@@ -603,15 +601,15 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(if let Some(c) = candidates {
             c & &expanded
         } else {
-            if let Some(ref umask) = self.universe_mask {
-                expanded &= umask.as_ref();
+            if let Some(umask) = self.universe_mask() {
+                expanded &= umask;
             }
             expanded
         })
     }
 
     fn eval_or_children(
-        &self,
+        self,
         children: &[FilterExpr],
         candidates: Option<&RoaringBitmap>,
         num_seqs: u32,
@@ -645,7 +643,7 @@ impl<S: VaultStorage> VaultService<S> {
         let eval_order = or_eval_order_for_branches(children);
         let mut sorted: Vec<&FilterExpr> = children.iter().collect();
         sorted.sort_by_cached_key(|c| or_branch_sort_key_with_ctx(c, &ctx, eval_order));
-        let is_sub_candidates = match (candidates, self.universe_mask.as_deref()) {
+        let is_sub_candidates = match (candidates, self.universe_mask()) {
             (None, _) => false,
             (Some(c), Some(u)) => !core::ptr::eq(c, u),
             (Some(_), None) => true,
@@ -739,19 +737,16 @@ impl<S: VaultStorage> VaultService<S> {
     /// - For Pod metadata/biophysical sort orders, enforces `offset + limit <= MAX_SORT_WINDOW` (`50,000`)
     ///   and performs a zero-decompression bounded Top-$K$ selection (`K = offset + limit`) over
     ///   `SeqDir`, `SeqBiophysDir`, `ClusterDir`, and `ClusterBiophysZoneDir`.
-    pub fn select_sorted_page_raw_ids(
-        &self,
+    pub(crate) fn select_sorted_page_raw_ids(
+        self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u32>> {
         self.select_sorted_page_raw_ids_with_expr(bitmap, page, None)
     }
 
-    /// Evaluates `expr` and selects `[offset .. offset + limit)` sorted raw `u32` sequence IDs,
-    /// pushing `ORDER BY` + `LIMIT` across `OR` branches when sorting by a biophysical column
-    /// (`INV-OR-TOPK-EXACTNESS`).
-    pub fn select_sorted_page_raw_ids_for_expr(
-        &self,
+    pub(crate) fn select_sorted_page_raw_ids_for_expr(
+        self,
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
@@ -772,11 +767,8 @@ impl<S: VaultStorage> VaultService<S> {
         self.select_sorted_page_raw_ids_with_expr(&bm, page, Some(&opt))
     }
 
-    /// Evaluates `expr` and selects `[offset .. offset + limit)` `(primary_rank, raw_seq_id)` pairs
-    /// (`RankedSeqId`), pushing Top-$K$ across `OR` branches across all 22 `SoaBiophysView` sort
-    /// variants without materializing a full `OR` union bitmap (`INV-OR-TOPK-SURFACE-PARITY`).
-    pub fn select_sorted_page_ranked_ids_for_expr(
-        &self,
+    pub(crate) fn select_sorted_page_ranked_ids_for_expr(
+        self,
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
@@ -798,11 +790,8 @@ impl<S: VaultStorage> VaultService<S> {
         self.select_sorted_page_ranked_ids(&bm, page, Some(&opt))
     }
 
-    /// Evaluates `expr`, selects `[offset .. offset + limit)` sorted `raw_ids`, and refines
-    /// single-key post-selection ties (`f32` biophysical metrics + overflow sentinels) using
-    /// `HOT_INDEX_ONLY` projection (`INV-OR-TOPK-SURFACE-PARITY`).
-    pub fn select_refined_sorted_page_raw_ids_for_expr(
-        &self,
+    pub(crate) fn select_refined_sorted_page_raw_ids_for_expr(
+        self,
         expr: &FilterExpr,
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
@@ -825,8 +814,8 @@ impl<S: VaultStorage> VaultService<S> {
     /// Evaluates `expr` and materializes `[offset .. offset + limit)` [`FilteredSeqRecordDto`]
     /// records, activating `OR` Top-$K$ pushdown, `SortDomainBounds`, and post-selection tie
     /// refinement (`INV-OR-TOPK-SURFACE-PARITY`).
-    pub fn materialize_filtered_seq_page_for_expr(
-        &self,
+    pub(crate) fn materialize_filtered_seq_page_for_expr(
+        self,
         expr: &FilterExpr,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
@@ -836,11 +825,10 @@ impl<S: VaultStorage> VaultService<S> {
         let sort_chain = page.effective_sort_chain();
         if sort_chain.len() > 1 && sort_chain.requires_post_selection_refinement() {
             let opt = optimize_filter_expr(expr).expr;
-            let bm = self.eval_expr_with_candidates(&opt, self.universe_mask.as_deref())?;
+            let bm = self.eval_expr_with_candidates(&opt, self.universe_mask())?;
             return self.materialize_filter_page_with_expr(&bm, page, Some(&opt));
         }
-        let raw_ids =
-            self.select_sorted_page_raw_ids_for_expr(expr, self.universe_mask.as_deref(), page)?;
+        let raw_ids = self.select_sorted_page_raw_ids_for_expr(expr, self.universe_mask(), page)?;
         Ok(self.materialize_filter_page_for_raw_ids(&raw_ids, page))
     }
 
@@ -1006,8 +994,8 @@ impl<S: VaultStorage> VaultService<S> {
     /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`,
     /// tightening 256-bucket biophysical saturation bounds when `filter_expr` is supplied
     /// (`INV-SORT-DOMAIN-SATURATION`).
-    pub fn select_sorted_page_raw_ids_with_expr(
-        &self,
+    pub(crate) fn select_sorted_page_raw_ids_with_expr(
+        self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
@@ -1104,8 +1092,8 @@ impl<S: VaultStorage> VaultService<S> {
     /// Selects a sorted slice `[offset .. offset + limit)` of `(primary_rank, raw_seq_id)` pairs
     /// (`RankedSeqId`) from `bitmap` without decompressing `.pvpack` sequence/header records
     /// (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
-    pub fn select_sorted_page_ranked_ids(
-        &self,
+    pub(crate) fn select_sorted_page_ranked_ids(
+        self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
@@ -1284,9 +1272,9 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     #[inline]
-    fn resolve_cluster_sort_chain_aux<'a>(
-        &'a self,
-        view: &pvault_storage::format::PinnedIndexView<'a>,
+    fn resolve_cluster_sort_chain_aux(
+        &self,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
         bitmap: &RoaringBitmap,
         total: u64,
         chain: super::ast::FilterSortChain,
@@ -1304,9 +1292,9 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     #[inline]
-    fn resolve_cluster_sort_aux<'a>(
-        &'a self,
-        view: &pvault_storage::format::PinnedIndexView<'a>,
+    fn resolve_cluster_sort_aux(
+        &self,
+        view: &pvault_storage::format::PinnedIndexView<'_>,
         bitmap: &RoaringBitmap,
         total: u64,
         sort: FilterSortOrder,
@@ -1343,21 +1331,16 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    /// Materializes a slice `[offset .. offset + limit)` of sequence records from `bitmap`
-    /// ordered according to `page.sort`, enriching each record with 1D biophysical metrics.
-    pub fn materialize_filter_page(
-        &self,
+    pub(crate) fn materialize_filter_page(
+        self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
         self.materialize_filter_page_with_expr(bitmap, page, None)
     }
 
-    /// Materializes a slice `[offset .. offset + limit)` of sequence records from `bitmap`
-    /// using `filter_expr` to tighten 256-bucket biophysical sort saturation bounds
-    /// (`INV-SORT-DOMAIN-SATURATION`).
-    pub fn materialize_filter_page_with_expr(
-        &self,
+    pub(crate) fn materialize_filter_page_with_expr(
+        self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
@@ -1390,8 +1373,8 @@ impl<S: VaultStorage> VaultService<S> {
     /// Materializes sequence records for a pre-selected slice of `selected_raw_ids`,
     /// refining exact `f32` biophysical sort order when required (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
     #[must_use]
-    pub fn materialize_filter_page_for_raw_ids(
-        &self,
+    pub(crate) fn materialize_filter_page_for_raw_ids(
+        self,
         selected_raw_ids: &[u32],
         page: FilterPageRequest,
     ) -> Vec<FilteredSeqRecordDto> {
@@ -1569,7 +1552,7 @@ impl<S: VaultStorage> VaultService<S> {
         seq_id: SeqId,
         p3d_bridge: Option<&(
             pvault_storage::p3d::P3dPackedResidueTable<'_>,
-            &crate::service::P3dJoinIndex,
+            &P3dJoinIndex,
         )>,
         is_monotonic: bool,
         cursor_join_idx: &mut usize,
@@ -1671,10 +1654,8 @@ impl<S: VaultStorage> VaultService<S> {
         counts
     }
 
-    /// Computes a [`MetadataFilterReport`] (including `matched_seq_count`, `matched_cluster_count`,
-    /// `length_bucket_histogram`, `top_tax_ids`, and paginated `records`) from a pre-evaluated `RoaringBitmap`.
-    pub fn build_filter_report_from_bitmap(
-        &self,
+    pub(crate) fn build_filter_report_from_bitmap(
+        self,
         bitmap: RoaringBitmap,
         page: FilterPageRequest,
     ) -> anyhow::Result<MetadataFilterReport> {
@@ -1685,10 +1666,8 @@ impl<S: VaultStorage> VaultService<S> {
         )
     }
 
-    /// Computes a [`MetadataFilterReport`] from a pre-evaluated `RoaringBitmap`, optionally
-    /// reusing a precomputed `matched_cluster_count` via [`ClusterCountSource`].
-    pub fn build_filter_report_from_bitmap_with_cluster_count(
-        &self,
+    pub(crate) fn build_filter_report_from_bitmap_with_cluster_count(
+        self,
         bitmap: RoaringBitmap,
         cluster_count_source: ClusterCountSource,
         page: FilterPageRequest,
@@ -1701,11 +1680,8 @@ impl<S: VaultStorage> VaultService<S> {
         )
     }
 
-    /// Computes a [`MetadataFilterReport`] from a pre-evaluated `RoaringBitmap`, optionally
-    /// reusing a precomputed `matched_cluster_count` and tightening sort domain bounds from
-    /// `filter_expr` (`INV-SORT-DOMAIN-SATURATION`).
-    pub fn build_filter_report_from_bitmap_with_cluster_count_and_expr(
-        &self,
+    pub(crate) fn build_filter_report_from_bitmap_with_cluster_count_and_expr(
+        self,
         bitmap: RoaringBitmap,
         cluster_count_source: ClusterCountSource,
         page: FilterPageRequest,
@@ -2145,7 +2121,7 @@ pub(crate) fn est_branch_selectivity_permille_with_ctx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::MetadataFilterSpec;
+    use crate::dsl::ast::MetadataFilterSpec;
 
     #[test]
     fn test_extract_conjunctive_seq_len_bounds_disjoint_buckets() {

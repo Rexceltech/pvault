@@ -13,8 +13,8 @@ use pvault_storage::backend::VaultStorage;
 use serde::{Deserialize, Serialize};
 
 use super::ast::{
-    CompOp, FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder, MAX_SORT_WINDOW,
-    NumericPredicate, PredicatePolarity, StringMatchPredicate,
+    CompOp, ConformationFilter, FieldPredicate, FilterExpr, FilterPageRequest, FilterSortOrder,
+    MAX_SORT_WINDOW, MetadataFilterSpec, NumericPredicate, PredicatePolarity, StringMatchPredicate,
 };
 use super::eval::fused::P3dPassSchedule;
 use super::eval::fused::plan::{
@@ -24,11 +24,10 @@ use super::eval::fused::plan::{
 use super::eval::p3d_bridge::P3dPredicateSplit;
 use super::eval::sort::{SortDomainBounds, biophys_column_for_sort};
 use super::eval::{
-    SelectivityContext, est_branch_selectivity_permille_with_ctx, or_branch_sort_key_with_ctx,
-    or_eval_order_for_branches,
+    DslEval, DslVaultEnv, SelectivityContext, est_branch_selectivity_permille_with_ctx,
+    or_branch_sort_key_with_ctx, or_eval_order_for_branches,
 };
 use super::optimizer::optimize_filter_expr;
-use crate::service::{MetadataFilterSpec, VaultService};
 
 /// Closed top-level execution strategy selected for a `WHERE` expression (`Option<T>` is 1 byte).
 #[repr(u8)]
@@ -230,8 +229,8 @@ pub struct QueryExplainPlanDto {
 }
 
 /// Builds a read-only [`QueryExplainPlanDto`] for `spec` on `svc` (`INV-EXPLAIN-ZERO-SCAN`).
-pub fn build_explain_plan<S: VaultStorage>(
-    svc: &VaultService<S>,
+pub(crate) fn build_explain_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
+    svc: &E,
     vault_label: Option<&str>,
     spec: &MetadataFilterSpec,
     raw_where: Option<&str>,
@@ -300,8 +299,8 @@ pub fn build_explain_plan<S: VaultStorage>(
     }
 }
 
-fn classify_top_level_plan<S: VaultStorage>(
-    svc: &VaultService<S>,
+fn classify_top_level_plan<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
+    svc: &E,
     expr: &FilterExpr,
     num_seqs: u64,
     p3d_num_chains: u64,
@@ -316,7 +315,7 @@ fn classify_top_level_plan<S: VaultStorage>(
     if matches!(expr, FilterExpr::All) {
         return (ExplainTopLevelStrategy::AllUniverse, None, Vec::new());
     }
-    if svc.universe_mask.is_none()
+    if svc.universe_mask().is_none()
         && p3d_num_chains > 0
         && svc.prebuilt_p3d_join_bitmaps().is_some()
         && is_has_3d_ensemble_or_clusters(expr)
@@ -359,7 +358,8 @@ fn classify_top_level_plan<S: VaultStorage>(
             let reader = svc.reader();
             let view = reader.index_view();
             let priors = super::eval::vault_shape_priors(&view);
-            let advisor = svc.tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
+            let advisor =
+                DslEval::new(svc).tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
             let p3d_opt = svc.structure_vault();
             let p3d_view_opt = p3d_opt.map(|p3d| p3d.index_view());
             let p3d_soa_opt = p3d_view_opt
@@ -398,35 +398,32 @@ fn classify_top_level_plan<S: VaultStorage>(
 fn is_has_3d_ensemble_or_clusters(expr: &FilterExpr) -> bool {
     matches!(
         expr,
-        FilterExpr::Pred(FieldPredicate::Has3d(
-            crate::service::ConformationFilter::With3dEnsemble
-        ))
+        FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
     ) || matches!(
         expr,
         FilterExpr::ClustersOf(inner)
             if matches!(
                 inner.as_ref(),
-                FilterExpr::Pred(FieldPredicate::Has3d(
-                    crate::service::ConformationFilter::With3dEnsemble
-                ))
+                FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble))
             )
     )
 }
 
-fn build_fused_and_explain<S: VaultStorage>(
-    svc: &VaultService<S>,
+fn build_fused_and_explain<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
+    svc: &E,
     flat: Vec<&FilterExpr>,
     num_seqs: u64,
 ) -> ExplainFusedAndDto {
+    let eval = DslEval::new(svc);
     let reader = svc.reader();
     let stats = reader.column_stats();
     let view = reader.index_view();
     let priors = super::eval::vault_shape_priors(&view);
-    let universe_seqs = svc.effective_universe_seqs(num_seqs);
-    let advisor = svc.tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
+    let universe_seqs = eval.effective_universe_seqs(num_seqs);
+    let advisor = eval.tier0_advisor_with_join(&view, svc.prebuilt_p3d_join_bitmaps());
     let plan = FusedAndPlan::from_flat_conjuncts_with_context(flat, Some(stats), Some(advisor));
     let (p3d_sched, has_large_p3d) =
-        svc.choose_p3d_pass_schedule_for_explain(&plan, svc.universe_mask.as_deref());
+        eval.choose_p3d_pass_schedule_for_explain(&plan, svc.universe_mask());
     let p3d_schedule = if plan.p3d_preds.is_empty() {
         ExplainP3dSchedule::None
     } else {
@@ -447,7 +444,7 @@ fn build_fused_and_explain<S: VaultStorage>(
         ClusterBoundsStatus::Contradictory => ExplainClusterBoundsStatus::Contradictory,
     });
 
-    let pass12_mode = if svc.universe_mask.is_none() && plan.is_pure_centroid_motif_scan() {
+    let pass12_mode = if svc.universe_mask().is_none() && plan.is_pure_centroid_motif_scan() {
         ExplainPass12Mode::SkippedForCentroidMotif
     } else if plan.can_fuse_exact_biophys_with_pass1_or_pass2(has_large_p3d) {
         ExplainPass12Mode::PipelinedWithExactBiophys

@@ -4,6 +4,7 @@
 
 pub mod colabfold;
 pub mod dsl;
+pub mod p3d_join;
 pub mod prosite;
 pub mod reader;
 pub mod service;

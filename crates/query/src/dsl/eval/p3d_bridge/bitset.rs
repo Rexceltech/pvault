@@ -430,7 +430,7 @@ impl<'a> P3dPredicateSplit<'a> {
     #[inline]
     #[must_use]
     pub(in crate::dsl) fn ondemand_probe_cache_lines(
-        join_idx: &crate::service::P3dJoinIndex,
+        join_idx: &crate::p3d_join::P3dJoinIndex,
         k: u64,
         is_all_acc_matches: bool,
     ) -> u64 {
@@ -456,7 +456,7 @@ impl<'a> P3dPredicateSplit<'a> {
     pub(in crate::dsl) fn would_pre_evaluate_for_seq_count(
         &self,
         num_chains: u64,
-        join_idx: &crate::service::P3dJoinIndex,
+        join_idx: &crate::p3d_join::P3dJoinIndex,
         est_seq_candidates: u64,
     ) -> bool {
         if self.all_preds.is_empty() || num_chains == 0 || est_seq_candidates == 0 {
@@ -473,7 +473,7 @@ impl<'a> P3dPredicateSplit<'a> {
     pub(super) fn should_pre_evaluate_bitset(
         &self,
         num_chains: u64,
-        join_idx: &crate::service::P3dJoinIndex,
+        join_idx: &crate::p3d_join::P3dJoinIndex,
         scope: &P3dCandidateScope<'_>,
     ) -> bool {
         if self.all_preds.is_empty() || num_chains == 0 {

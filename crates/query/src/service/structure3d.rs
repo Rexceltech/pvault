@@ -1,12 +1,12 @@
 //! 3D Structural Resolution & Local `NeRF` Geometry Evaluation (`pvault_query::service::structure3d`).
 
+use super::P3dJoinEntry;
 use super::VaultService;
 use super::dto::{
     ConstellationBatchReportDto, ConstellationChainHitDto, Geometry3dQuery, Geometry3dReportDto,
     MAX_CONTACT_PAIRS, ResidueContactQuery,
 };
 pub(super) use super::p3d_join_builder::P3dSortedProbeSweepConfig;
-use super::p3d_join_cache::P3dJoinEntry;
 use crate::reader::StructureVaultSearchExt;
 use crate::reader::conservation::VaultConservationExt;
 use core::num::NonZeroU32;

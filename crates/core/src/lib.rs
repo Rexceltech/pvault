@@ -7,6 +7,7 @@ pub mod column_stats;
 pub mod delta;
 pub mod epistasis;
 pub mod packed;
+pub mod predicates;
 pub mod prosite;
 pub mod roaring_view;
 pub mod search;

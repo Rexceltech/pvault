@@ -6,7 +6,8 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 use crate::dsl::ast::FieldPredicate;
-use crate::service::{P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, VaultService};
+use crate::dsl::eval::context::{DslEval, DslVaultEnv};
+use crate::p3d_join::{P3dJoinEntries, P3dJoinEntriesView, P3dJoinEntry, P3dJoinIndex};
 use pvault_storage::backend::VaultStorage;
 
 use super::bitset::{ChainPassBitset, ColdChainMemo, P3dPredicateSplit};
@@ -14,11 +15,11 @@ use super::{P3dBaseGuarantee, P3dCandidateScope};
 
 const PARALLEL_JOIN_PROJECTION_MIN_ENTRIES: usize = 65_536;
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     fn eval_fused_p3d_predicates_cached_join(
-        &self,
+        self,
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
-        join_idx: &crate::service::P3dJoinIndex,
+        join_idx: &P3dJoinIndex,
         base: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
         guarantee: P3dBaseGuarantee,
@@ -101,7 +102,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(crate) fn eval_fused_p3d_predicates(
-        &self,
+        self,
         candidates: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
     ) -> RoaringBitmap {
@@ -113,7 +114,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     pub(in crate::dsl::eval) fn eval_fused_p3d_predicates_with_guarantee(
-        &self,
+        self,
         candidates: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],
         guarantee: P3dBaseGuarantee,
@@ -190,7 +191,7 @@ impl<S: VaultStorage> VaultService<S> {
     }
 
     fn eval_exempt_vault_p3d_fallback(
-        &self,
+        self,
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         candidates: Option<&RoaringBitmap>,
         p3d_preds: &[&FieldPredicate],

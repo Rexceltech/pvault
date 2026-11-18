@@ -14,11 +14,10 @@ use pvault_storage::format::PinnedIndexView;
 use pvault_storage::metadata::{FamilyMappingMode, MetadataIndex};
 
 use crate::dsl::ast::{
-    CompOp, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr, NumericPredicate,
-    PredicatePolarity, StringMatchPredicate, TerminalWindowPredicate,
+    CompOp, ConformationFilter, DiscreteBounds, EvalCostTier, FieldPredicate, FilterExpr,
+    NumericPredicate, PredicatePolarity, StringMatchPredicate, TerminalWindowPredicate,
 };
 use crate::reader::{ClusterMetaBounds, MemberSimilarityBounds, TerminiScanFilter};
-use crate::service::ConformationFilter;
 
 /// Sub-cost ordering for Tier-0 index/bitmap predicates (`PERF-3`, `Option<Tier0SubCost>` is 1 byte).
 #[repr(u8)]

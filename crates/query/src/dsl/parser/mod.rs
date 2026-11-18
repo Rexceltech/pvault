@@ -17,10 +17,9 @@ use predicates::{
 use pvault_core::biophysics::{BiophysicsMetric, TerminalMetricKind, TerminusKind};
 
 use super::ast::{
-    CanonicalFilterField, FieldPredicate, FilterExpr, MAX_EXPR_DEPTH, MAX_EXPR_NODES,
-    Structure3dMetric,
+    CanonicalFilterField, ConformationFilter, FieldPredicate, FilterExpr, MAX_EXPR_DEPTH,
+    MAX_EXPR_NODES, Structure3dMetric,
 };
-use crate::service::ConformationFilter;
 
 struct Parser<'a> {
     tokens: &'a [SpannedToken<'a>],

@@ -4,12 +4,318 @@ use super::{
     FilterClusterSortOrder, FilteredClusterRecordDto, MAX_FILTER_PAGE_LIMIT, MAX_SORT_WINDOW,
     MetadataFilterReport, MetadataFilterSpec, VaultService,
 };
+use crate::dsl::eval::fused::motif_eval::ExactMemberPass3ASpec;
+use crate::dsl::eval::{ClusterCountSource, DslEval, DslVaultEnv};
+use crate::dsl::{
+    ConstellationSpec, FieldPredicate, FilterExpr, FilterPageRequest, FilteredSeqRecordDto,
+    PredicatePolarity,
+};
+use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
 use pvault_core::sort::TopKU64Selector;
-use pvault_core::types::{ClusterId, LengthBucket, SeqId};
+use pvault_core::types::{ClusterId, LengthBucket, Residue, SeqId};
 use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
+use pvault_storage::reader::VaultReader;
 use roaring::RoaringBitmap;
+use std::sync::Arc;
+
+impl<S: VaultStorage> DslVaultEnv<S> for VaultService<S> {
+    #[inline]
+    fn reader(&self) -> &Arc<VaultReader<S>> {
+        Self::reader(self)
+    }
+
+    #[inline]
+    fn structure_vault(&self) -> Option<&Arc<StructureVaultReader<LocalP3dMmapStorage>>> {
+        Self::structure_vault(self)
+    }
+
+    #[inline]
+    fn universe_mask(&self) -> Option<&RoaringBitmap> {
+        self.universe_mask.as_deref()
+    }
+
+    #[inline]
+    fn universe_mask_len(&self) -> Option<u64> {
+        self.universe_mask_len
+    }
+
+    #[inline]
+    fn is_coindexed_p3d(&self) -> bool {
+        Self::is_coindexed_p3d(self)
+    }
+
+    #[inline]
+    fn requires_p3d_join_sidecar(&self) -> bool {
+        Self::requires_p3d_join_sidecar(self)
+    }
+
+    #[inline]
+    fn has_3d_for_seq(&self, seq_id: SeqId) -> bool {
+        Self::has_3d_for_seq(self, seq_id)
+    }
+
+    #[inline]
+    fn warm_p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
+        Self::warm_p3d_join_bitmaps(self)
+    }
+
+    #[inline]
+    fn prebuilt_p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
+        Self::prebuilt_p3d_join_bitmaps(self)
+    }
+
+    #[inline]
+    fn p3d_join_bitmaps(&self) -> Option<&P3dJoinIndex> {
+        Self::p3d_join_bitmaps(self)
+    }
+
+    #[inline]
+    fn p3d_acc_matches_for_universe<'a>(&'a self, join_idx: &'a P3dJoinIndex) -> &'a RoaringBitmap {
+        Self::p3d_acc_matches_for_universe(self, join_idx)
+    }
+
+    #[inline]
+    fn p3d_universe_acc_count(&self, join_idx: &P3dJoinIndex) -> u64 {
+        Self::p3d_universe_acc_count(self, join_idx)
+    }
+
+    #[inline]
+    fn certify_exempt_p3d_entries_for_seq(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        seq_id: SeqId,
+        out: &mut Vec<P3dJoinEntry>,
+        scratch_seq: &mut Vec<Residue>,
+        scratch_chain: &mut Vec<Residue>,
+    ) {
+        Self::certify_exempt_p3d_entries_for_seq(
+            self,
+            p3d,
+            seq_id,
+            out,
+            scratch_seq,
+            scratch_chain,
+        );
+    }
+
+    #[inline]
+    fn eval_p3d_constellation_predicates(
+        &self,
+        candidates: Option<&RoaringBitmap>,
+        preds: &[(&ConstellationSpec, PredicatePolarity)],
+    ) -> anyhow::Result<RoaringBitmap> {
+        Self::eval_p3d_constellation_predicates(self, candidates, preds)
+    }
+}
 
 impl<S: VaultStorage> VaultService<S> {
+    #[inline]
+    pub(crate) fn full_universe_bitmap(&self) -> RoaringBitmap {
+        DslEval::new(self).full_universe_bitmap()
+    }
+
+    /// Evaluates a [`FilterExpr`] with exact member semantics, returning the matching
+    /// `RoaringBitmap` of sequence IDs.
+    pub fn evaluate_filter_expr(&self, expr: &FilterExpr) -> anyhow::Result<RoaringBitmap> {
+        DslEval::new(self).evaluate_filter_expr(expr)
+    }
+
+    pub(crate) fn evaluate_filter_expr_with_cluster_count(
+        &self,
+        expr: &FilterExpr,
+    ) -> anyhow::Result<(RoaringBitmap, ClusterCountSource)> {
+        DslEval::new(self).evaluate_filter_expr_with_cluster_count(expr)
+    }
+
+    pub(crate) fn eval_expr_with_candidates(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        DslEval::new(self).eval_expr_with_candidates(expr, candidates)
+    }
+
+    #[inline]
+    pub(crate) fn eval_has_3d_filter(
+        &self,
+        candidates: Option<&RoaringBitmap>,
+        conf_filter: crate::dsl::ConformationFilter,
+    ) -> RoaringBitmap {
+        DslEval::new(self).eval_has_3d_filter(candidates, conf_filter)
+    }
+
+    #[inline]
+    pub(crate) fn eval_fused_p3d_predicates(
+        &self,
+        candidates: Option<&RoaringBitmap>,
+        p3d_preds: &[&FieldPredicate],
+    ) -> RoaringBitmap {
+        DslEval::new(self).eval_fused_p3d_predicates(candidates, p3d_preds)
+    }
+
+    #[inline]
+    pub(crate) fn eval_exact_member_biophysics_and_motifs(
+        &self,
+        candidates: Option<&RoaringBitmap>,
+        spec: ExactMemberPass3ASpec<'_>,
+        precomputed_cluster_count: &mut Option<u64>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        DslEval::new(self).eval_exact_member_biophysics_and_motifs(
+            candidates,
+            spec,
+            precomputed_cluster_count,
+        )
+    }
+
+    /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`.
+    pub fn select_sorted_page_raw_ids(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<u32>> {
+        DslEval::new(self).select_sorted_page_raw_ids(bitmap, page)
+    }
+
+    /// Evaluates `expr` and selects `[offset .. offset + limit)` sorted raw `u32` sequence IDs,
+    /// pushing `ORDER BY` + `LIMIT` across `OR` branches when sorting by a biophysical column
+    /// (`INV-OR-TOPK-EXACTNESS`).
+    pub fn select_sorted_page_raw_ids_for_expr(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<u32>> {
+        DslEval::new(self).select_sorted_page_raw_ids_for_expr(expr, candidates, page)
+    }
+
+    /// Evaluates `expr` and selects `[offset .. offset + limit)` `(primary_rank, raw_seq_id)` pairs
+    /// (`RankedSeqId`), pushing Top-$K$ across `OR` branches across all 22 `SoaBiophysView` sort
+    /// variants without materializing a full `OR` union bitmap (`INV-OR-TOPK-SURFACE-PARITY`).
+    pub fn select_sorted_page_ranked_ids_for_expr(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        DslEval::new(self).select_sorted_page_ranked_ids_for_expr(expr, candidates, page)
+    }
+
+    /// Evaluates `expr`, selects `[offset .. offset + limit)` sorted `raw_ids`, and refines
+    /// single-key post-selection ties (`f32` biophysical metrics + overflow sentinels) using
+    /// `HOT_INDEX_ONLY` projection (`INV-OR-TOPK-SURFACE-PARITY`).
+    pub fn select_refined_sorted_page_raw_ids_for_expr(
+        &self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<u32>> {
+        DslEval::new(self).select_refined_sorted_page_raw_ids_for_expr(expr, candidates, page)
+    }
+
+    /// Evaluates `expr` and materializes `[offset .. offset + limit)` [`FilteredSeqRecordDto`]
+    /// records, activating `OR` Top-$K$ pushdown, `SortDomainBounds`, and post-selection tie
+    /// refinement (`INV-OR-TOPK-SURFACE-PARITY`).
+    pub fn materialize_filtered_seq_page_for_expr(
+        &self,
+        expr: &FilterExpr,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        DslEval::new(self).materialize_filtered_seq_page_for_expr(expr, page)
+    }
+
+    pub fn select_sorted_page_raw_ids_with_expr(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<u32>> {
+        DslEval::new(self).select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)
+    }
+
+    pub fn select_sorted_page_ranked_ids(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        DslEval::new(self).select_sorted_page_ranked_ids(bitmap, page, filter_expr)
+    }
+
+    /// Materializes a slice `[offset .. offset + limit)` of sequence records from `bitmap`
+    /// ordered according to `page.sort`, enriching each record with 1D biophysical metrics.
+    pub fn materialize_filter_page(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        DslEval::new(self).materialize_filter_page(bitmap, page)
+    }
+
+    /// Materializes a slice `[offset .. offset + limit)` of sequence records from `bitmap`
+    /// using `filter_expr` to tighten 256-bucket biophysical sort saturation bounds
+    /// (`INV-SORT-DOMAIN-SATURATION`).
+    pub fn materialize_filter_page_with_expr(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<FilteredSeqRecordDto>> {
+        DslEval::new(self).materialize_filter_page_with_expr(bitmap, page, filter_expr)
+    }
+
+    #[must_use]
+    pub fn materialize_filter_page_for_raw_ids(
+        &self,
+        selected_raw_ids: &[u32],
+        page: FilterPageRequest,
+    ) -> Vec<FilteredSeqRecordDto> {
+        DslEval::new(self).materialize_filter_page_for_raw_ids(selected_raw_ids, page)
+    }
+
+    /// Computes a [`MetadataFilterReport`] (including `matched_seq_count`, `matched_cluster_count`,
+    /// `length_bucket_histogram`, `top_tax_ids`, and paginated `records`) from a pre-evaluated `RoaringBitmap`.
+    pub fn build_filter_report_from_bitmap(
+        &self,
+        bitmap: RoaringBitmap,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<MetadataFilterReport> {
+        DslEval::new(self).build_filter_report_from_bitmap(bitmap, page)
+    }
+
+    /// Computes a [`MetadataFilterReport`] from a pre-evaluated `RoaringBitmap`, optionally
+    /// reusing a precomputed `matched_cluster_count` via [`ClusterCountSource`].
+    pub fn build_filter_report_from_bitmap_with_cluster_count(
+        &self,
+        bitmap: RoaringBitmap,
+        cluster_count_source: ClusterCountSource,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<MetadataFilterReport> {
+        DslEval::new(self).build_filter_report_from_bitmap_with_cluster_count(
+            bitmap,
+            cluster_count_source,
+            page,
+        )
+    }
+
+    /// Computes a [`MetadataFilterReport`] from a pre-evaluated `RoaringBitmap`, optionally
+    /// reusing a precomputed `matched_cluster_count` and tightening sort domain bounds from
+    /// `filter_expr` (`INV-SORT-DOMAIN-SATURATION`).
+    pub fn build_filter_report_from_bitmap_with_cluster_count_and_expr(
+        &self,
+        bitmap: RoaringBitmap,
+        cluster_count_source: ClusterCountSource,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<MetadataFilterReport> {
+        DslEval::new(self).build_filter_report_from_bitmap_with_cluster_count_and_expr(
+            bitmap,
+            cluster_count_source,
+            page,
+            filter_expr,
+        )
+    }
+
     /// Resolves a [`MetadataFilterSpec`] into an optional candidate `RoaringBitmap` for pre-search pruning.
     ///
     /// Returns `Ok(None)` when `spec.expr` is [`super::FilterExpr::All`] and no `universe_mask` is active.

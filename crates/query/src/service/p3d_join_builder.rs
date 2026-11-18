@@ -4,8 +4,8 @@
 //! ([`P3dBucketAccArena`]), maps them to `.pvault` accession/stem buckets, executes a parallel
 //! monotonic bucket probe sweep, and anchors subfragment 1D coordinate windows.
 
+use super::P3dJoinEntry;
 use super::VaultService;
-use super::p3d_join_cache::P3dJoinEntry;
 use core::num::{NonZeroU16, NonZeroU32};
 use pvault_core::types::{
     P3dChainId, PolymerGapRun, RawP3dChainEntry, Residue, SeqHash64, SeqId, SoaStructure3dView,

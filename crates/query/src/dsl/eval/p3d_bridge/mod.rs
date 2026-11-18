@@ -11,7 +11,9 @@ use pvault_core::types::{Residue, SeqId};
 use pvault_storage::metadata::MonotonicRunBitmap;
 use roaring::RoaringBitmap;
 
-use crate::service::{ConformationFilter, VaultService};
+use crate::dsl::ast::ConformationFilter;
+use crate::dsl::eval::context::{DslEval, DslVaultEnv};
+use crate::p3d_join::P3dJoinIndex;
 use pvault_storage::backend::VaultStorage;
 
 /// Pre-condition guarantee on `base` passed to [`P3dCandidateScope::resolve`] (`INV-P3D-KNOWN-ACC-SUBSET-12`).
@@ -34,23 +36,23 @@ pub(super) enum P3dCandidateScope<'a> {
 
 impl<'a> P3dCandidateScope<'a> {
     #[inline]
-    pub(super) fn resolve<S: VaultStorage>(
-        svc: &'a VaultService<S>,
+    pub(super) fn resolve<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
+        svc: DslEval<'a, S, E>,
         base: Option<&'a RoaringBitmap>,
-        join_idx: &'a crate::service::P3dJoinIndex,
+        join_idx: &'a P3dJoinIndex,
         guarantee: P3dBaseGuarantee,
     ) -> Option<Self> {
         let acc_len = join_idx.acc_matches.len();
         if acc_len == 0 || join_idx.seq_to_chain.is_empty() {
             return None;
         }
-        let is_universe_cands = match (base, svc.universe_mask.as_deref()) {
+        let is_universe_cands = match (base, svc.universe_mask()) {
             (None, _) => true,
             (Some(b), Some(u)) => core::ptr::eq(b, u),
             (Some(_), None) => false,
         };
         if is_universe_cands {
-            if svc.universe_mask.is_none() {
+            if svc.universe_mask().is_none() {
                 return Some(Self::AllAccMatches);
             }
             let univ_acc = svc.p3d_acc_matches_for_universe(join_idx);
@@ -87,7 +89,7 @@ impl<'a> P3dCandidateScope<'a> {
     }
 
     #[inline]
-    pub(super) fn candidate_count(&self, join_idx: &crate::service::P3dJoinIndex) -> u64 {
+    pub(super) fn candidate_count(&self, join_idx: &P3dJoinIndex) -> u64 {
         match self {
             Self::AllAccMatches => join_idx.acc_matches.len(),
             Self::ConstrainedWith3d(bm) => bm.len(),
@@ -95,9 +97,9 @@ impl<'a> P3dCandidateScope<'a> {
     }
 }
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     pub(crate) fn eval_has_3d_filter(
-        &self,
+        self,
         candidates: Option<&RoaringBitmap>,
         conf_filter: ConformationFilter,
     ) -> RoaringBitmap {
@@ -129,7 +131,7 @@ impl<S: VaultStorage> VaultService<S> {
                         .unwrap_or_else(|| self.full_universe_bitmap()),
                 };
             };
-            let is_universe_cands = match (candidates, self.universe_mask.as_deref()) {
+            let is_universe_cands = match (candidates, self.universe_mask()) {
                 (None, _) => true,
                 (Some(c), Some(u)) => core::ptr::eq(c, u),
                 (Some(_), None) => false,

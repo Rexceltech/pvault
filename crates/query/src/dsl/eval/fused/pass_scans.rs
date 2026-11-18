@@ -7,18 +7,19 @@ use roaring::RoaringBitmap;
 /// direct $O(|C|)$ point probes (`INV-TINY-CANDIDATE-PROBE`).
 const TINY_CANDIDATE_PROBE_CAP: u64 = 128;
 
+use crate::dsl::ast::ConformationFilter;
+use crate::dsl::eval::context::{DslEval, DslVaultEnv};
 use crate::reader::{
     ClusterPass1ScanConfig, SingletonScanPolicy, SoaBiophysScanConfig, SoaScanFlags,
 };
-use crate::service::{ConformationFilter, VaultService};
 use pvault_storage::backend::VaultStorage;
 
 use super::P3dPassSchedule;
 use super::plan::FusedAndPlan;
 
-impl<S: VaultStorage> VaultService<S> {
+impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
     pub(super) fn run_fused_pass0(
-        &self,
+        self,
         plan: &FusedAndPlan<'_>,
         running: &mut Option<RoaringBitmap>,
         initial_candidates: Option<&RoaringBitmap>,
@@ -286,7 +287,7 @@ impl<S: VaultStorage> VaultService<S> {
         if initial_candidates.is_some()
             || !plan.p3d_preds.is_empty()
             || plan.has_3d_with_ensemble
-            || self.universe_mask.is_some()
+            || self.universe_mask().is_some()
         {
             return false;
         }
