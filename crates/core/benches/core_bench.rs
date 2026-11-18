@@ -10,6 +10,7 @@ use pvault_core::biophysics::{
     TerminusKind, eval_terminal_biophysics_packed, max_hydropathy_window_19,
 };
 use pvault_core::delta::compose_delta;
+use pvault_core::epistasis::{DEFAULT_EPISTASIS_CONTACT_CUTOFF_A, HoistedColumn3dContacts};
 use pvault_core::packed::{
     count_conserved_entropy_2bit, pack_entropy_2bit, pack_residues_5bit, pack_residues_5bit_into,
     packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into,
@@ -657,10 +658,44 @@ fn register_planar_member_benches(
     });
 }
 
+fn bench_epistasis_contacts(c: &mut Criterion) {
+    let mut group = c.benchmark_group("core_epistasis_contacts");
+    group.sample_size(50);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(3));
+
+    for n_cols in [384_usize, 1024_usize] {
+        let coords: Vec<Option<[f32; 3]>> = (0..n_cols)
+            .map(|i| {
+                if i % 37 == 11 {
+                    None
+                } else {
+                    #[expect(clippy::cast_precision_loss, reason = "benchmark index <= 1024")]
+                    let t = (i as f32) * 0.28;
+                    let r = 8.0 + 3.0 * (t * 0.31).sin();
+                    Some([r * t.cos(), r * t.sin(), f32::from((i % 48) as u8) * 0.45])
+                }
+            })
+            .collect();
+        group.throughput(Throughput::Elements(n_cols as u64));
+        group.bench_function(format!("from_ca_coords_{n_cols}aa"), |b| {
+            b.iter(|| {
+                let contacts = HoistedColumn3dContacts::from_ca_coords(
+                    black_box(&coords),
+                    DEFAULT_EPISTASIS_CONTACT_CUTOFF_A,
+                );
+                black_box((contacts.offsets.len(), contacts.neighbors.len()))
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_packed_and_simd,
     bench_search_and_alignment,
-    bench_biophysics
+    bench_biophysics,
+    bench_epistasis_contacts
 );
 criterion_main!(benches);

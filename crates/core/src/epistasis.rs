@@ -179,17 +179,19 @@ impl HoistedColumn3dContacts {
     #[must_use]
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "Centroid column count L <= 65535 and CSR neighbor count fit in u16/u32"
+        reason = "c_len is clamped to <= u16::MAX (65535), so column indices fit in u16 and total directed edges <= c_len^2 / 2 < u32::MAX"
     )]
     pub fn from_ca_coords(ca_coords: &[Option<[f32; 3]>], cutoff_angstroms: f32) -> Self {
-        let c_len = ca_coords.len();
+        let c_len = ca_coords.len().min(usize::from(u16::MAX));
+        let coords = &ca_coords[..c_len];
         let cutoff_sq = cutoff_angstroms * cutoff_angstroms;
-        let mut adj: Vec<Vec<u16>> = vec![Vec::new(); c_len];
-        for i in 0..c_len {
-            let Some(ci) = ca_coords[i] else {
+        let mut degrees = vec![0u32; c_len];
+        let mut edges: Vec<(u16, u16)> = Vec::new();
+        for (i, maybe_ci) in coords.iter().enumerate() {
+            let Some(ci) = *maybe_ci else {
                 continue;
             };
-            for (j, maybe_cj) in ca_coords.iter().enumerate().skip(i + MIN_EPISTASIS_SEQ_SEP) {
+            for (j, maybe_cj) in coords.iter().enumerate().skip(i + MIN_EPISTASIS_SEQ_SEP) {
                 let Some(cj) = *maybe_cj else {
                     continue;
                 };
@@ -198,18 +200,30 @@ impl HoistedColumn3dContacts {
                 let dz = ci[2] - cj[2];
                 let d2 = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
                 if d2 <= cutoff_sq {
-                    adj[i].push(j as u16);
-                    adj[j].push(i as u16);
+                    edges.push((i as u16, j as u16));
+                    degrees[i] += 1;
+                    degrees[j] += 1;
                 }
             }
         }
         let mut offsets = Vec::with_capacity(c_len + 1);
-        let mut neighbors = Vec::new();
+        let mut running = 0u32;
         offsets.push(0);
-        for row in &mut adj {
-            row.sort_unstable();
-            neighbors.extend_from_slice(row);
-            offsets.push(neighbors.len() as u32);
+        for deg in &mut degrees {
+            let start = running;
+            running += *deg;
+            *deg = start;
+            offsets.push(running);
+        }
+        let mut neighbors = vec![0u16; running as usize];
+        for &(i, j) in &edges {
+            let pos_i = degrees[usize::from(i)] as usize;
+            degrees[usize::from(i)] += 1;
+            neighbors[pos_i] = j;
+
+            let pos_j = degrees[usize::from(j)] as usize;
+            degrees[usize::from(j)] += 1;
+            neighbors[pos_j] = i;
         }
         Self {
             offsets,
@@ -2934,5 +2948,69 @@ mod tests {
             cluster_json["span"],
             serde_json::json!({"start": 21, "end": 30})
         );
+    }
+
+    #[test]
+    fn test_flat_csr_3d_contacts_bit_exact_and_strictly_sorted() {
+        let empty = HoistedColumn3dContacts::from_ca_coords(&[], 12.0);
+        assert_eq!(empty.offsets, vec![0]);
+        assert!(empty.neighbors.is_empty());
+
+        let coords: Vec<Option<[f32; 3]>> = (0..64usize)
+            .map(|i| {
+                if i % 9 == 4 {
+                    None
+                } else {
+                    #[expect(clippy::cast_precision_loss, reason = "test idx < 64")]
+                    let t = (i as f32) * 0.45;
+                    Some([
+                        8.0 * t.cos(),
+                        8.0 * t.sin(),
+                        f32::from(u8::try_from(i % 12).expect("u8")) * 1.1,
+                    ])
+                }
+            })
+            .collect();
+        let cutoff = 12.0f32;
+        let csr = HoistedColumn3dContacts::from_ca_coords(&coords, cutoff);
+        assert_eq!(csr.offsets.len(), coords.len() + 1);
+
+        // Reference nested adjacency comparison
+        let cutoff_sq = cutoff * cutoff;
+        for (i, ci_opt) in coords.iter().enumerate() {
+            let mut expected = Vec::new();
+            if let Some(ci) = *ci_opt {
+                for (j, cj_opt) in coords.iter().enumerate() {
+                    if i.abs_diff(j) < MIN_EPISTASIS_SEQ_SEP {
+                        continue;
+                    }
+                    if let Some(cj) = *cj_opt {
+                        let dx = ci[0] - cj[0];
+                        let dy = ci[1] - cj[1];
+                        let dz = ci[2] - cj[2];
+                        let d2 = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
+                        if d2 <= cutoff_sq {
+                            expected.push(u16::try_from(j).expect("j fits in u16"));
+                        }
+                    }
+                }
+            }
+            let s = csr.offsets[i] as usize;
+            let e = csr.offsets[i + 1] as usize;
+            let actual = &csr.neighbors[s..e];
+            assert!(
+                actual.windows(2).all(|w| w[0] < w[1]),
+                "row {i} neighbors must be strictly sorted ascending"
+            );
+            assert_eq!(actual, expected.as_slice(), "row {i} contact mismatch");
+            for j in 0..coords.len() {
+                assert_eq!(
+                    csr.are_contacting(i, j),
+                    expected
+                        .binary_search(&u16::try_from(j).expect("u16"))
+                        .is_ok()
+                );
+            }
+        }
     }
 }

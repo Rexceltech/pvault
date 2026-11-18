@@ -373,28 +373,12 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             &matched_ids,
         )?;
 
-        let mut running_matches: i32 = 0;
-        let mut columns = Vec::with_capacity(c_len);
-        let mut entropy_sum = 0.0f32;
-        for (col_idx, (&centroid_aa, counts)) in profile
-            .residues
-            .iter()
-            .zip(col_counts.iter_mut())
-            .enumerate()
-        {
-            running_matches += match_diff[col_idx];
-            if running_matches > 0 {
-                counts[centroid_aa.as_usize()] =
-                    counts[centroid_aa.as_usize()].saturating_add(running_matches.cast_unsigned());
-            }
-            let Some(c_pos) = CentroidCol0::try_from_usize(col_idx) else {
-                continue;
-            };
-            let col_stat =
-                ColumnConservationStats::from_counts(c_pos, counts, matched_seq_count, centroid_aa);
-            entropy_sum += col_stat.shannon_entropy_bits;
-            columns.push(col_stat);
-        }
+        let (columns, entropy_sum) = finalize_column_stats_from_counts(
+            &profile.residues,
+            &match_diff,
+            &mut col_counts,
+            matched_seq_count,
+        );
 
         let mean_h = entropy_sum / (c_len.max(1) as f32);
         let (neff, neff_per_sqrt_len) =
@@ -412,6 +396,33 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             columns,
         })
     }
+}
+
+pub(super) fn finalize_column_stats_from_counts(
+    centroid: &[Residue],
+    match_diff: &[i32],
+    col_counts: &mut [[u32; Residue::COUNT]],
+    matched_seq_count: u32,
+) -> (Vec<ColumnConservationStats>, f32) {
+    let mut running_matches: i32 = 0;
+    let mut columns = Vec::with_capacity(centroid.len());
+    let mut entropy_sum = 0.0f32;
+    for (col_idx, (&centroid_aa, counts)) in centroid.iter().zip(col_counts.iter_mut()).enumerate()
+    {
+        running_matches += match_diff[col_idx];
+        if running_matches > 0 {
+            counts[centroid_aa.as_usize()] =
+                counts[centroid_aa.as_usize()].saturating_add(running_matches.cast_unsigned());
+        }
+        let Some(c_pos) = CentroidCol0::try_from_usize(col_idx) else {
+            continue;
+        };
+        let col_stat =
+            ColumnConservationStats::from_counts(c_pos, counts, matched_seq_count, centroid_aa);
+        entropy_sum += col_stat.shannon_entropy_bits;
+        columns.push(col_stat);
+    }
+    (columns, entropy_sum)
 }
 
 fn fold_reduce_cluster_column_counts<S: VaultStorage>(

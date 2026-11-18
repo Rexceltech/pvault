@@ -18,6 +18,9 @@ use pvault_core::search::{QueryKmerScorer, align_query_to_centroid};
 use pvault_core::types::{
     CentroidColSpan0, ClusterId, ClusterMemberRole, LengthBucket, Residue, SeqId, SequenceDelta,
 };
+use pvault_query::colabfold::{
+    MultimerChainTaxInput, ParalogPairingStrategy, count_paired_species_and_operons_from_hits,
+};
 use pvault_query::dsl::{FilterExpr, FilterPageRequest};
 use pvault_query::prosite::PrositePattern;
 use pvault_query::reader::lookup::ColumnConstraint;
@@ -25,8 +28,9 @@ use pvault_query::reader::tree::{
     AsrSubstitutionModel, PhylogeneticTree, TreeBuildQuery, TreeNodeId, TreeNodeKind,
 };
 use pvault_query::reader::{
-    CentroidProfile, CladeConservationProfile, MsaExportQuery, VaultConservationExt,
-    VaultEpistasisExt, VaultExportExt, VaultLookupExt, VaultSearchExt, VaultTreeExt,
+    CentroidProfile, CladeConservationProfile, HomologSearchParams, MsaExportQuery,
+    VaultConservationExt, VaultEpistasisExt, VaultExportExt, VaultLookupExt, VaultSearchExt,
+    VaultTreeExt,
 };
 use pvault_query::service::MetadataFilterSpec;
 use pvault_storage::backend::VaultStorage;
@@ -593,6 +597,70 @@ fn bench_pfam_multi_thread(c: &mut Criterion) {
                     )
                     .expect("reconstruct_ancestral_node descendant");
                 black_box(asr.mean_posterior_prob)
+            });
+        });
+
+        c.bench_function("epistasis_compute_column_epistasis", |b| {
+            common::ensure_rayon_pool();
+            let seed_reader = common::pfam_seed_reader();
+            let fx = seed_multi_thread_phylo_fixture();
+            b.iter(|| {
+                let report = seed_reader
+                    .compute_column_epistasis(black_box(fx.cid), None, 32, 16)
+                    .expect("compute_column_epistasis");
+                black_box((report.evaluated_seqs, report.top_couplings.len()))
+            });
+        });
+
+        c.bench_function("colabfold_multimer_best_identity_count_paired", |b| {
+            common::ensure_rayon_pool();
+            let seed_reader = common::pfam_seed_reader();
+            let clusters = seed_reader.index_view().clusters();
+            let mut large_cids: Vec<(ClusterId, Vec<Residue>)> = Vec::new();
+            for (idx, meta) in clusters.iter().enumerate() {
+                if meta.member_count >= 150 && (100..=300).contains(&meta.centroid_len) {
+                    let cid = ClusterId::new(idx as u32).expect("cid");
+                    let prof = seed_reader.unpack_centroid_profile(cid).expect("centroid");
+                    large_cids.push((cid, prof.residues));
+                    if large_cids.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(large_cids.len(), 2, "two large Pfam Seed clusters");
+            let params = HomologSearchParams {
+                min_pct_id: 20,
+                min_cov: 0,
+                max_e_value: None,
+                comp_bias: pvault_core::search::CompositionBiasMode::LocalSlidingWindow20,
+                scoring_mode: pvault_core::search::ScoringMode::StandardBlosum62,
+                pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassForced,
+                candidate_seqs: None,
+                external_seed_centroids: &[],
+            };
+            let hits_a =
+                seed_reader.search_homologous_clusters_with_params(&large_cids[0].1, &params);
+            let hits_b =
+                seed_reader.search_homologous_clusters_with_params(&large_cids[1].1, &params);
+            let inputs = [
+                MultimerChainTaxInput {
+                    header: "101",
+                    query_len: large_cids[0].1.len() as u16,
+                    hits: &hits_a,
+                },
+                MultimerChainTaxInput {
+                    header: "102",
+                    query_len: large_cids[1].1.len() as u16,
+                    hits: &hits_b,
+                },
+            ];
+            b.iter(|| {
+                let sum = count_paired_species_and_operons_from_hits(
+                    seed_reader,
+                    black_box(&inputs),
+                    ParalogPairingStrategy::BestIdentity,
+                );
+                black_box((sum.paired_species_count, sum.operon_pair_count))
             });
         });
 

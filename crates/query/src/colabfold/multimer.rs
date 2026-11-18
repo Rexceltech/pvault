@@ -944,11 +944,64 @@ fn build_chain_tax_csr_from_input(
 }
 
 #[inline]
+fn resolve_candidate_operon_id(
+    meta_index: &pvault_storage::metadata::MetadataIndex,
+    cand: ChainTaxCandidate,
+) -> Option<u64> {
+    let raw_rank = cand
+        .has_operon_id
+        .then(|| u32::try_from(cand.acc_rank).ok())
+        .flatten();
+    meta_index
+        .get_accession(cand.seq_id)
+        .ok()
+        .and_then(|acc| resolve_operon_numeric_id(raw_rank, &acc))
+}
+
+#[inline]
+fn resolve_optional_operon_rank(
+    cand: ChainTaxCandidate,
+    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
+) -> Option<u64> {
+    match lazy_meta {
+        Some(meta) => resolve_candidate_operon_id(meta, cand),
+        None => cand.has_operon_id.then_some(cand.acc_rank),
+    }
+}
+
+#[inline]
 fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate]) -> bool {
     tuple.len() >= 2
         && tuple.windows(2).all(|w| {
             w[0].has_operon_id && w[1].has_operon_id && w[0].acc_rank.abs_diff(w[1].acc_rank) <= 10
         })
+}
+
+fn is_tuple_operon_proximal_for_strategy(
+    tuple: &[ChainTaxCandidate],
+    strategy: ParalogPairingStrategy,
+    meta_index: &pvault_storage::metadata::MetadataIndex,
+) -> bool {
+    if matches!(strategy, ParalogPairingStrategy::OperonProximity { .. }) {
+        return is_tuple_operon_proximal(tuple);
+    }
+    if tuple.len() < 2 {
+        return false;
+    }
+    let mut prev = resolve_candidate_operon_id(meta_index, tuple[0]);
+    for &cand in &tuple[1..] {
+        let Some(p_rank) = prev else {
+            return false;
+        };
+        let Some(c_rank) = resolve_candidate_operon_id(meta_index, cand) else {
+            return false;
+        };
+        if p_rank.abs_diff(c_rank) > 10 {
+            return false;
+        }
+        prev = Some(c_rank);
+    }
+    true
 }
 
 /// Computes [`MultimerPairingSummary`] directly from pre-searched per-chain
@@ -992,17 +1045,24 @@ pub fn count_paired_species_and_operons_from_hits<S: VaultStorage>(
     let paired_species_count = (winning.species.len() + ambiguous.species.len()).min(cap);
     let mut operon_pair_count = 0usize;
     for sp in winning.species.iter().take(cap) {
-        if is_tuple_operon_proximal(winning.tuple_slice(sp.tuple_idx)) {
+        if is_tuple_operon_proximal_for_strategy(
+            winning.tuple_slice(sp.tuple_idx),
+            strategy,
+            meta_index,
+        ) {
             operon_pair_count += 1;
         }
     }
     let rem_cap = cap.saturating_sub(winning.species.len());
     for sp in ambiguous.species.iter().take(rem_cap) {
         let range = ambiguous.tuple_range(sp.species_idx);
-        if range
-            .into_iter()
-            .any(|t_idx| is_tuple_operon_proximal(ambiguous.tuple_slice(t_idx)))
-        {
+        if range.into_iter().any(|t_idx| {
+            is_tuple_operon_proximal_for_strategy(
+                ambiguous.tuple_slice(t_idx),
+                strategy,
+                meta_index,
+            )
+        }) {
             operon_pair_count += 1;
         }
     }
@@ -1046,8 +1106,9 @@ fn intersect_species_paralog_tuples(
     let candidate_species = collect_candidate_species_union(per_chain_tax_csr);
     let mut cursors = [0usize; MAX_PAIRING_CHAINS];
     let mut chain_lists: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] = [&[]; MAX_PAIRING_CHAINS];
-    let mut resolved_vecs: [Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS] =
-        core::array::from_fn(|_| Vec::new());
+    let mut resolved_vecs: Option<[Vec<ChainTaxCandidate>; MAX_PAIRING_CHAINS]> =
+        matches!(strategy, ParalogPairingStrategy::OperonProximity { .. })
+            .then(|| core::array::from_fn(|_| Vec::new()));
     let mut raw_max_subset = 0usize;
 
     for &tax_id in &candidate_species {
@@ -1067,41 +1128,45 @@ fn intersect_species_paralog_tuples(
         if present_chains < num_chains {
             continue;
         }
-        for c_idx in 0..num_chains {
-            let src = chain_lists[c_idx];
-            let dst = &mut resolved_vecs[c_idx];
-            dst.clear();
-            dst.reserve(src.len());
-            for &cand in src {
-                let raw_rank = cand
-                    .has_operon_id
-                    .then(|| u32::try_from(cand.acc_rank).ok())
-                    .flatten();
-                let resolved = meta_index
-                    .get_accession(cand.seq_id)
-                    .ok()
-                    .and_then(|acc| resolve_operon_numeric_id(raw_rank, &acc));
-                let (acc_rank, has_operon_id) = match resolved {
-                    Some(r) => (r, true),
-                    None => (cand.acc_rank, false),
-                };
-                dst.push(ChainTaxCandidate {
-                    has_operon_id,
-                    acc_rank,
-                    ..cand
-                });
+        if let Some(vecs) = resolved_vecs.as_mut() {
+            for c_idx in 0..num_chains {
+                let src = chain_lists[c_idx];
+                let dst = &mut vecs[c_idx];
+                dst.clear();
+                dst.reserve(src.len());
+                for &cand in src {
+                    let resolved = resolve_candidate_operon_id(meta_index, cand);
+                    let (acc_rank, has_operon_id) = match resolved {
+                        Some(r) => (r, true),
+                        None => (cand.acc_rank, false),
+                    };
+                    dst.push(ChainTaxCandidate {
+                        has_operon_id,
+                        acc_rank,
+                        ..cand
+                    });
+                }
             }
+            let active_refs: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] =
+                core::array::from_fn(|i| vecs[i].as_slice());
+            append_species_paralog_candidates(
+                tax_id,
+                &active_refs[..num_chains],
+                strategy,
+                None,
+                &mut winning,
+                &mut ambiguous,
+            );
+        } else {
+            append_species_paralog_candidates(
+                tax_id,
+                &chain_lists[..num_chains],
+                strategy,
+                Some(meta_index),
+                &mut winning,
+                &mut ambiguous,
+            );
         }
-        let active_refs: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] =
-            core::array::from_fn(|i| resolved_vecs[i].as_slice());
-        let active_lists = &active_refs[..num_chains];
-        append_species_paralog_candidates(
-            tax_id,
-            active_lists,
-            strategy,
-            &mut winning,
-            &mut ambiguous,
-        );
     }
     let max_subset = if raw_max_subset >= 2 {
         u8::try_from(raw_max_subset).unwrap_or(u8::MAX)
@@ -1927,6 +1992,7 @@ fn append_species_paralog_candidates(
     tax_id: TaxId,
     chain_lists: &[&[ChainTaxCandidate]],
     strategy: ParalogPairingStrategy,
+    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
     winning: &mut WinningParalogSet,
     ambiguous: &mut AmbiguousSpeciesCsr,
 ) {
@@ -1955,7 +2021,7 @@ fn append_species_paralog_candidates(
         // Fallback when a species has 0 operon-proximal pairs (e.g., eukaryotes).
     }
 
-    let cand_tuples = enumerate_candidate_paralog_tuples(chain_lists, first_seed);
+    let cand_tuples = enumerate_candidate_paralog_tuples(chain_lists, first_seed, lazy_meta);
     match cand_tuples.as_slice() {
         [] => {}
         [(only_tup, mean_pct)] => {
@@ -2051,6 +2117,7 @@ fn extract_disjoint_operon_tuples(
 fn enumerate_candidate_paralog_tuples(
     chain_lists: &[&[ChainTaxCandidate]],
     first_seed: ChainTaxCandidate,
+    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
 ) -> Vec<([ChainTaxCandidate; MAX_PAIRING_CHAINS], u8)> {
     let num_chains = chain_lists.len();
     let n_chains_u32 = u32::try_from(num_chains).unwrap_or(1).max(1);
@@ -2059,7 +2126,7 @@ fn enumerate_candidate_paralog_tuples(
 
     let mut primary = [first_seed; MAX_PAIRING_CHAINS];
     let Some(primary_sum) =
-        select_best_identity_paralog_tuple(chain_lists, &mut primary[..num_chains])
+        select_best_identity_paralog_tuple(chain_lists, &mut primary[..num_chains], lazy_meta)
     else {
         return out;
     };
@@ -2139,7 +2206,7 @@ fn append_winning_paralog_tuple(
 
     let selected_sum_pct = match strategy {
         ParalogPairingStrategy::BestIdentity => {
-            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains])
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains], None)
         }
         ParalogPairingStrategy::OperonProximity { max_rank_delta } => {
             let extracted = extract_disjoint_operon_tuples(
@@ -2152,7 +2219,7 @@ fn append_winning_paralog_tuple(
             if extracted > 0 {
                 return;
             }
-            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains])
+            select_best_identity_paralog_tuple(chain_lists, &mut chosen[..num_chains], None)
         }
     };
 
@@ -2163,43 +2230,77 @@ fn append_winning_paralog_tuple(
     }
 }
 
+fn select_chain_best_identity_candidate(
+    list: &[ChainTaxCandidate],
+    chosen_prefix: &[ChainTaxCandidate],
+    prev_cand: Option<ChainTaxCandidate>,
+    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
+) -> Option<ChainTaxCandidate> {
+    let mut max_pct = 0u8;
+    let mut has_eligible = false;
+    let mut tie_count = 0usize;
+    let mut first_at_max: Option<ChainTaxCandidate> = None;
+
+    for &c in list {
+        if chosen_prefix
+            .iter()
+            .any(|assigned| assigned.seq_id == c.seq_id)
+        {
+            continue;
+        }
+        if !has_eligible || c.pct_id > max_pct {
+            has_eligible = true;
+            max_pct = c.pct_id;
+            tie_count = 1;
+            first_at_max = Some(c);
+        } else if c.pct_id == max_pct {
+            tie_count += 1;
+            if first_at_max.is_none_or(|cur| c.seq_id.get() < cur.seq_id.get()) {
+                first_at_max = Some(c);
+            }
+        }
+    }
+
+    if !has_eligible {
+        return None;
+    }
+    if tie_count <= 1 {
+        return first_at_max;
+    }
+    let Some(pr) = prev_cand.and_then(|pc| resolve_optional_operon_rank(pc, lazy_meta)) else {
+        return first_at_max;
+    };
+
+    list.iter()
+        .copied()
+        .filter(|c| {
+            c.pct_id == max_pct
+                && !chosen_prefix
+                    .iter()
+                    .any(|assigned| assigned.seq_id == c.seq_id)
+        })
+        .min_by(|&a, &b| {
+            let dist_a =
+                resolve_optional_operon_rank(a, lazy_meta).map_or(u64::MAX, |r| r.abs_diff(pr));
+            let dist_b =
+                resolve_optional_operon_rank(b, lazy_meta).map_or(u64::MAX, |r| r.abs_diff(pr));
+            dist_a
+                .cmp(&dist_b)
+                .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
+        })
+}
+
 fn select_best_identity_paralog_tuple(
     chain_lists: &[&[ChainTaxCandidate]],
     chosen: &mut [ChainTaxCandidate],
+    lazy_meta: Option<&pvault_storage::metadata::MetadataIndex>,
 ) -> Option<u32> {
     let mut sum_pct = 0u32;
-    let mut prev_rank: Option<u64> = None;
     for (chain_idx, &list) in chain_lists.iter().enumerate() {
-        let best = list
-            .iter()
-            .copied()
-            .filter(|c| {
-                !chosen[..chain_idx]
-                    .iter()
-                    .any(|assigned| assigned.seq_id == c.seq_id)
-            })
-            .max_by(|a, b| {
-                let dist_a = prev_rank.map_or(0, |pr| {
-                    if a.has_operon_id {
-                        a.acc_rank.abs_diff(pr)
-                    } else {
-                        u64::MAX
-                    }
-                });
-                let dist_b = prev_rank.map_or(0, |pr| {
-                    if b.has_operon_id {
-                        b.acc_rank.abs_diff(pr)
-                    } else {
-                        u64::MAX
-                    }
-                });
-                a.pct_id
-                    .cmp(&b.pct_id)
-                    .then_with(|| dist_b.cmp(&dist_a))
-                    .then_with(|| b.seq_id.get().cmp(&a.seq_id.get()))
-            })?;
+        let prev_cand = chain_idx.checked_sub(1).map(|i| chosen[i]);
+        let best =
+            select_chain_best_identity_candidate(list, &chosen[..chain_idx], prev_cand, lazy_meta)?;
         sum_pct += u32::from(best.pct_id);
-        prev_rank = best.has_operon_id.then_some(best.acc_rank);
         chosen[chain_idx] = best;
     }
     Some(sum_pct)
@@ -2455,6 +2556,7 @@ mod tests {
             ParalogPairingStrategy::OperonProximity {
                 max_rank_delta: NonZeroU32::new(10).unwrap(),
             },
+            None,
             &mut winning,
             &mut ambiguous,
         );
@@ -2488,6 +2590,7 @@ mod tests {
             ParalogPairingStrategy::OperonProximity {
                 max_rank_delta: NonZeroU32::new(10).unwrap(),
             },
+            None,
             &mut winning,
             &mut ambiguous,
         );
@@ -2556,5 +2659,103 @@ mod tests {
             score_matched > score_mismatched,
             "Co-evolving paralog pair score ({score_matched}) must exceed anti-correlated pair ({score_mismatched})"
         );
+    }
+
+    #[test]
+    fn test_best_identity_lazy_tie_break_and_operon_count_parity() -> anyhow::Result<()> {
+        use super::{
+            MsaHeaderFormat, MultimerChainTaxInput, PairedMsaQuery, VaultReader, VaultSearchExt,
+            count_paired_species_and_operons_from_hits, synthesize_paired_msa_impl,
+        };
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::io::Cursor;
+        use std::num::NonZeroU16;
+
+        let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID FamA\n\
+             #=GS WP_012345678.1 DE TaxID=562\nWP_012345678.1 {seq_a}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID FamB\n\
+             #=GS WP_099999999.1 DE TaxID=562\nWP_099999999.1 {seq_b}\n\
+             #=GS WP_012345679.1 DE TaxID=562\nWP_012345679.1 {seq_b}\n//\n"
+        );
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("best_id_lazy.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&vault_path)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let qa: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
+        let qb: Vec<Residue> = seq_b.bytes().filter_map(Residue::from_ascii).collect();
+        let hits_a = reader.search_homologous_clusters(&qa, 50, None);
+        let hits_b = reader.search_homologous_clusters(&qb, 50, None);
+
+        let inputs = [
+            MultimerChainTaxInput {
+                header: "101",
+                query_len: u16::try_from(qa.len())?,
+                hits: &hits_a,
+            },
+            MultimerChainTaxInput {
+                header: "102",
+                query_len: u16::try_from(qb.len())?,
+                hits: &hits_b,
+            },
+        ];
+
+        let summary_best = count_paired_species_and_operons_from_hits(
+            &reader,
+            &inputs,
+            ParalogPairingStrategy::BestIdentity,
+        );
+        let summary_operon = count_paired_species_and_operons_from_hits(
+            &reader,
+            &inputs,
+            ParalogPairingStrategy::OperonProximity {
+                max_rank_delta: NonZeroU32::new(10).expect("10"),
+            },
+        );
+        assert_eq!(summary_best.paired_species_count, 1);
+        assert_eq!(summary_best.operon_pair_count, 1);
+        assert_eq!(summary_best, summary_operon);
+
+        // Lazy tie-breaking on equal pct_id must pick WP_012345679.1 (delta=1 from WP_012345678.1),
+        // identical to OperonProximity.
+        let q_chains = [
+            ChainQuery {
+                chain_id: 0,
+                header: "101",
+                residues: &qa,
+            },
+            ChainQuery {
+                chain_id: 1,
+                header: "102",
+                residues: &qb,
+            },
+        ];
+        let paired_best = synthesize_paired_msa_impl(
+            &reader,
+            &PairedMsaQuery {
+                chains: &q_chains,
+                min_centroid_pct_id: Percentage::new(50).expect("50"),
+                max_clusters_per_chain: NonZeroU16::new(16).expect("16"),
+                max_paired_rows: NonZeroU32::new(16).expect("16"),
+                strategy: ParalogPairingStrategy::BestIdentity,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                pass_mode: pvault_core::search::HomologSearchPassMode::TwoPassForced,
+            },
+        )?;
+        assert_eq!(paired_best.slab.len(), 1);
+        let hdr = paired_best.slab.row_header(0);
+        assert!(
+            hdr.contains("WP_012345679.1"),
+            "Expected lazy tie-breaker to pick operon-proximal WP_012345679.1, got '{hdr}'"
+        );
+        Ok(())
     }
 }

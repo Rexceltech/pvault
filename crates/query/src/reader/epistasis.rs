@@ -5,13 +5,18 @@
 //! [`pvault_core::epistasis`] and provides [`VaultEpistasisExt`] storage/reader integration.
 
 use crate::reader::VaultReader;
-use crate::reader::conservation::{CladeConservationProfile, VaultConservationExt};
+use crate::reader::conservation::{
+    CladeConservationProfile, ColumnConservationStats, finalize_column_stats_from_counts,
+};
 use pvault_codec::delta_codec::{
-    CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_prefix_with_lut_into,
+    CENTROID_GAP_BYTE, DeltaDecodeContext, accumulate_record_column_counts_with_lut,
+    decode_record_to_centroid_columns_prefix_with_lut_into,
+    decode_record_to_centroid_columns_with_lut_into,
 };
 pub use pvault_core::epistasis::*;
 use pvault_core::types::{CentroidCol0, ClusterId, ClusterMemberRole, Residue, SeqId};
 use pvault_storage::backend::VaultStorage;
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 
 /// Extension methods for [`HoistedClusterEpistasisTable`] requiring [`CladeConservationProfile`].
@@ -152,10 +157,11 @@ pub trait VaultEpistasisExt<S: VaultStorage> {
 
 impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
     /// Computes APC-corrected pairwise mutual information ($MI_{ij}^{\text{APC}}$, Dunn et al. 2008)
-    /// across up to `max_active_cols` variable columns of `cluster_id`.
+    /// across up to `max_active_cols` variable columns of `cluster_id` in a single cluster extent
+    /// fetch and single rANS decode pass (`RM-51`).
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "Active column count m <= 128 and evaluated_seqs <= 1024 fit in u16/u32"
+        reason = "Active column count m <= 256 and evaluated_seqs <= 1024 fit in u16/u32"
     )]
     fn compute_column_epistasis(
         &self,
@@ -164,33 +170,24 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
         max_active_cols: usize,
         top_k: usize,
     ) -> anyhow::Result<ColumnEpistasisReport> {
-        let clade = self.compute_filtered_column_profile(cluster_id, filtered_seqs)?;
-        let c_len = clade.columns.len();
-        if c_len < 2 || clade.matched_seq_count == 0 {
-            return Ok(ColumnEpistasisReport {
-                cluster_id,
-                evaluated_seqs: clade.matched_seq_count,
-                active_columns: 0,
-                top_couplings: Vec::new(),
-            });
-        }
-
-        let ranked_cols = select_ranked_epistasis_columns(&clade, max_active_cols);
-        let m = ranked_cols.len();
-
         let view = self.index_view();
         let meta = view
             .cluster_meta(cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", cluster_id.get()))?;
         let profile = self.unpack_centroid_profile(cluster_id)?;
+        let c_len = profile.residues.len();
 
-        let matched_ids = sample_strided_cluster_seq_ids(meta.seq_id_range(), filtered_seqs);
-        let n_eval = matched_ids.len();
-        if n_eval == 0 {
+        let seq_range = meta.seq_id_range();
+        let matched_ids: Vec<u32> = match filtered_seqs {
+            Some(bm) => bm.range(seq_range).collect(),
+            None => seq_range.collect(),
+        };
+        let matched_seq_count = u32::try_from(matched_ids.len()).unwrap_or(u32::MAX);
+        if c_len < 2 || matched_seq_count == 0 {
             return Ok(ColumnEpistasisReport {
                 cluster_id,
-                evaluated_seqs: 0,
-                active_columns: m as u16,
+                evaluated_seqs: matched_seq_count,
+                active_columns: 0,
                 top_couplings: Vec::new(),
             });
         }
@@ -204,55 +201,33 @@ impl<S: VaultStorage> VaultEpistasisExt<S> for VaultReader<S> {
             bytes::Bytes::new()
         };
 
-        let mut active_matrix = Vec::with_capacity(n_eval * m);
-        let max_active_col = ranked_cols.last().copied().unwrap_or(0);
-        let mut col_bytes_buf = vec![CENTROID_GAP_BYTE; max_active_col + 1];
-        let tables = &view.header().global_rans_cdfs;
-        let luts = self.decode_luts();
+        let ctx = SinglePassEpistasisCtx {
+            view: &view,
+            cluster_id,
+            meta: &meta,
+            profile: &profile,
+            matched_ids: &matched_ids,
+            block_bytes: &block_bytes,
+            tables: &view.header().global_rans_cdfs,
+            luts: self.decode_luts(),
+        };
+        let SinglePassEpistasisFold {
+            match_diff,
+            mut col_counts,
+            sampled_cols,
+            sampled_valid,
+        } = ctx.fold_counts_and_sampled_columns();
 
-        for &raw_id in &matched_ids {
-            let Some((entry, role)) = SeqId::new(raw_id)
-                .and_then(|seq_id| view.resolve_cluster_member(cluster_id, &meta, seq_id))
-            else {
-                continue;
-            };
-            match role {
-                ClusterMemberRole::Centroid => {
-                    for &c in &ranked_cols {
-                        active_matrix.push(profile.residues[c].as_u8().min(20));
-                    }
-                }
-                ClusterMemberRole::DeltaRecord { .. } => {
-                    if let Some(rec) = role.slice_from_block(&block_bytes) {
-                        let ctx = DeltaDecodeContext {
-                            tables,
-                            luts,
-                            centroid: &profile.residues,
-                            col_entropy_bins: &profile.entropy_bins,
-                            pct_id_to_centroid: entry.pct_id_to_centroid,
-                        };
-                        if decode_record_to_centroid_columns_prefix_with_lut_into(
-                            &ctx,
-                            rec,
-                            &mut col_bytes_buf,
-                            max_active_col,
-                        )
-                        .is_ok()
-                        {
-                            for &c in &ranked_cols {
-                                let byte = col_bytes_buf[c];
-                                active_matrix.push(if byte == CENTROID_GAP_BYTE {
-                                    20u8
-                                } else {
-                                    byte.min(20)
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        let (columns, _) = finalize_column_stats_from_counts(
+            &profile.residues,
+            &match_diff,
+            &mut col_counts,
+            matched_seq_count,
+        );
+        let ranked_cols = select_ranked_epistasis_columns_from_stats(&columns, max_active_cols);
+        let m = ranked_cols.len();
+        let active_matrix =
+            gather_active_epistasis_matrix(&sampled_cols, &sampled_valid, c_len, &ranked_cols);
         let rows = active_matrix.len() / m;
         let couplings = if rows == 0 {
             Vec::new()
@@ -501,17 +476,212 @@ fn populate_sampled_column_bitmasks<S: VaultStorage>(
     sampled_rows
 }
 
+struct SinglePassEpistasisCtx<'a> {
+    view: &'a pvault_storage::format::PinnedIndexView<'a>,
+    cluster_id: ClusterId,
+    meta: &'a pvault_core::types::RawClusterMeta,
+    profile: &'a pvault_storage::reader::CentroidProfile,
+    matched_ids: &'a [u32],
+    block_bytes: &'a [u8],
+    tables: &'a pvault_codec::tables::FrozenStaticCdfTables,
+    luts: &'a pvault_codec::tables::StaticDecodeLutTables,
+}
+
+struct SinglePassEpistasisFold {
+    match_diff: Vec<i32>,
+    col_counts: Vec<[u32; Residue::COUNT]>,
+    sampled_cols: Vec<u8>,
+    sampled_valid: Vec<u8>,
+}
+
+impl SinglePassEpistasisCtx<'_> {
+    fn fold_counts_and_sampled_columns(&self) -> SinglePassEpistasisFold {
+        let c_len = self.profile.residues.len();
+        let total = self.matched_ids.len();
+        let n_sampled = total.min(MAX_EPISTASIS_SAMPLED_ROWS);
+        let mut sampled_cols = vec![CENTROID_GAP_BYTE; n_sampled * c_len];
+        let mut sampled_valid = vec![0u8; n_sampled];
+        let min_grain = pvault_storage::config::PvaultResourceConfig::global()
+            .query
+            .rayon_grain_for_centroid_len(c_len);
+        let chunk_stride = (total / n_sampled.max(1)).max(1);
+        let slot_grain = (min_grain / chunk_stride).max(1);
+
+        let (match_diff, col_counts) = (0..n_sampled)
+            .into_par_iter()
+            .zip(sampled_cols.par_chunks_mut(c_len))
+            .zip(sampled_valid.par_iter_mut())
+            .with_min_len(slot_grain)
+            .fold(
+                || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
+                |(mut diff, mut counts), ((slot_idx, row_cols), valid_slot)| {
+                    let start_idx = strided_sample_index(slot_idx, total, n_sampled);
+                    let end_idx = if slot_idx + 1 < n_sampled {
+                        strided_sample_index(slot_idx + 1, total, n_sampled)
+                    } else {
+                        total
+                    };
+                    *valid_slot = u8::from(self.decode_sampled_member(
+                        self.matched_ids[start_idx],
+                        row_cols,
+                        &mut counts,
+                    ));
+                    for &raw_id in &self.matched_ids[start_idx + 1..end_idx] {
+                        self.accumulate_unsampled_member(raw_id, &mut diff, &mut counts);
+                    }
+                    (diff, counts)
+                },
+            )
+            .reduce(
+                || (vec![0i32; c_len + 1], vec![[0u32; Residue::COUNT]; c_len]),
+                |(mut diff_a, mut counts_a), (diff_b, counts_b)| {
+                    diff_a.iter_mut().zip(&diff_b).for_each(|(a, b)| *a += *b);
+                    for (ca, cb) in counts_a.iter_mut().zip(&counts_b) {
+                        ca.iter_mut().zip(cb).for_each(|(x, y)| *x += *y);
+                    }
+                    (diff_a, counts_a)
+                },
+            );
+
+        SinglePassEpistasisFold {
+            match_diff,
+            col_counts,
+            sampled_cols,
+            sampled_valid,
+        }
+    }
+
+    fn decode_sampled_member(
+        &self,
+        raw_id: u32,
+        row_cols: &mut [u8],
+        counts: &mut [[u32; Residue::COUNT]],
+    ) -> bool {
+        let Some((entry, role)) = SeqId::new(raw_id).and_then(|seq_id| {
+            self.view
+                .resolve_cluster_member(self.cluster_id, self.meta, seq_id)
+        }) else {
+            return false;
+        };
+        match role {
+            ClusterMemberRole::Centroid => {
+                row_cols.copy_from_slice(pvault_core::simd::residue_slice_as_u8(
+                    &self.profile.residues,
+                ));
+                for (col_cnt, &res) in counts.iter_mut().zip(self.profile.residues.iter()) {
+                    col_cnt[res.as_usize()] += 1;
+                }
+                true
+            }
+            ClusterMemberRole::DeltaRecord { .. } => {
+                let Some(rec) = role.slice_from_block(self.block_bytes) else {
+                    return false;
+                };
+                let ctx = DeltaDecodeContext {
+                    tables: self.tables,
+                    luts: self.luts,
+                    centroid: &self.profile.residues,
+                    col_entropy_bins: &self.profile.entropy_bins,
+                    pct_id_to_centroid: entry.pct_id_to_centroid,
+                };
+                if decode_record_to_centroid_columns_with_lut_into(&ctx, rec, row_cols).is_err() {
+                    return false;
+                }
+                for (col_cnt, &byte) in counts.iter_mut().zip(row_cols.iter()) {
+                    let aa_idx = usize::from(byte);
+                    if aa_idx < Residue::COUNT {
+                        col_cnt[aa_idx] += 1;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn accumulate_unsampled_member(
+        &self,
+        raw_id: u32,
+        diff: &mut [i32],
+        counts: &mut [[u32; Residue::COUNT]],
+    ) {
+        let Some((entry, role)) = SeqId::new(raw_id).and_then(|seq_id| {
+            self.view
+                .resolve_cluster_member(self.cluster_id, self.meta, seq_id)
+        }) else {
+            return;
+        };
+        match role {
+            ClusterMemberRole::Centroid => {
+                diff[0] += 1;
+                diff[self.profile.residues.len()] -= 1;
+            }
+            ClusterMemberRole::DeltaRecord { .. } => {
+                if let Some(rec) = role.slice_from_block(self.block_bytes) {
+                    let ctx = DeltaDecodeContext {
+                        tables: self.tables,
+                        luts: self.luts,
+                        centroid: &self.profile.residues,
+                        col_entropy_bins: &self.profile.entropy_bins,
+                        pct_id_to_centroid: entry.pct_id_to_centroid,
+                    };
+                    let _ = accumulate_record_column_counts_with_lut(&ctx, rec, diff, counts);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+const fn strided_sample_index(slot_idx: usize, total: usize, n_sampled: usize) -> usize {
+    if total <= MAX_EPISTASIS_SAMPLED_ROWS {
+        slot_idx
+    } else {
+        (slot_idx * total) / n_sampled
+    }
+}
+
+fn gather_active_epistasis_matrix(
+    sampled_cols: &[u8],
+    sampled_valid: &[u8],
+    c_len: usize,
+    ranked_cols: &[usize],
+) -> Vec<u8> {
+    let valid_rows = sampled_valid.iter().filter(|&&v| v != 0).count();
+    let mut active_matrix = Vec::with_capacity(valid_rows * ranked_cols.len());
+    for (row_cols, &is_valid) in sampled_cols.chunks_exact(c_len).zip(sampled_valid) {
+        if is_valid == 0 {
+            continue;
+        }
+        for &c in ranked_cols {
+            let byte = row_cols[c];
+            active_matrix.push(if byte == CENTROID_GAP_BYTE {
+                20u8
+            } else {
+                byte.min(20)
+            });
+        }
+    }
+    active_matrix
+}
+
 fn select_ranked_epistasis_columns(
     clade: &CladeConservationProfile,
     max_active_cols: usize,
 ) -> Vec<usize> {
-    let c_len = clade.columns.len();
+    select_ranked_epistasis_columns_from_stats(&clade.columns, max_active_cols)
+}
+
+fn select_ranked_epistasis_columns_from_stats(
+    columns: &[ColumnConservationStats],
+    max_active_cols: usize,
+) -> Vec<usize> {
+    let c_len = columns.len();
     let cap_cols = max_active_cols.clamp(2, 256).min(c_len);
     if c_len <= cap_cols {
         (0..c_len).collect()
     } else {
         let mut col_sel = pvault_core::sort::TopKU64Selector::with_capacity(cap_cols);
-        for (col_idx, col) in clade.columns.iter().enumerate() {
+        for (col_idx, col) in columns.iter().enumerate() {
             let s = (col.occupancy * col.shannon_entropy_bits.min(2.5)).max(0.0);
             let s_bits = if s.is_finite() { s.to_bits() } else { 0 };
             let idx_u32 = u32::try_from(col_idx).unwrap_or(u32::MAX);
@@ -672,6 +842,7 @@ fn select_top_apc_couplings_from_mi_matrix(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::conservation::VaultConservationExt;
     use pvault_core::types::TopologyMode;
     use pvault_storage::backend::LocalMmapStorage;
     use pvault_storage::writer::VaultWriter;
@@ -1010,6 +1181,163 @@ mod tests {
             from_hoisted.delta_e_total.to_bits(),
             unhoisted.delta_e_total.to_bits()
         );
+        Ok(())
+    }
+
+    fn build_epistasis_parity_test_vault(
+        dir: &std::path::Path,
+    ) -> anyhow::Result<VaultReader<LocalMmapStorage>> {
+        let mut sto = String::from(
+            "# STOCKHOLM 1.0\n#=GF ID SinglePassParitySmall\n#=GF AC PF90101.1\n\
+             S000 ACDEFGHIKLMNPQRSTVWY\n",
+        );
+        for i in 1..40usize {
+            let mut row: Vec<u8> = b"ACDEFGHIKLMNPQRSTVWY".to_vec();
+            if i % 3 == 0 {
+                row[1] = b'V';
+                row[7] = b'Y';
+            } else if i % 5 == 0 {
+                row[1] = b'-';
+                row[12] = b'W';
+            }
+            let seq = std::str::from_utf8(&row)?;
+            let _ = writeln!(sto, "S{i:03} {seq}");
+        }
+        sto.push_str("//\n");
+
+        sto.push_str(
+            "# STOCKHOLM 1.0\n#=GF ID SinglePassParityLarge\n#=GF AC PF90102.1\n\
+             L0000 ACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n",
+        );
+        for i in 1..1150usize {
+            let mut row: Vec<u8> = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKL".to_vec();
+            if i % 2 == 0 {
+                row[2] = b'F';
+                row[18] = b'K';
+            } else if i % 7 == 0 {
+                row[5] = b'-';
+                row[25] = b'Q';
+            }
+            let seq = std::str::from_utf8(&row)?;
+            let _ = writeln!(sto, "L{i:04} {seq}");
+        }
+        sto.push_str("//\n");
+        sto.push_str(
+            "# STOCKHOLM 1.0\n#=GF ID SingleMember\n#=GF AC PF90103.1\n\
+             U000 ACDEFGHIKLMNPQRSTVWY\n//\n",
+        );
+
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        let vault_path = dir.join("single_pass_epistasis_parity.pvault");
+        writer.finish(&vault_path)?;
+        VaultReader::open(LocalMmapStorage::open(&vault_path)?)
+    }
+
+    fn reference_two_pass_epistasis(
+        reader: &VaultReader<LocalMmapStorage>,
+        cid: ClusterId,
+        filter: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<ColumnEpistasisReport> {
+        let clade = reader.compute_filtered_column_profile(cid, filter)?;
+        let ranked_cols = select_ranked_epistasis_columns(&clade, 12);
+        let m = ranked_cols.len();
+        let meta = reader
+            .index_view()
+            .cluster_meta(cid)
+            .ok_or_else(|| anyhow::anyhow!("missing meta"))?;
+        let profile = reader.unpack_centroid_profile(cid)?;
+        let sampled_ids = sample_strided_cluster_seq_ids(meta.seq_id_range(), filter);
+        let block_bytes = if meta.member_count > 1 {
+            reader
+                .storage()
+                .fetch_extent(meta.delta_extent().ok_or_else(|| anyhow::anyhow!("ext"))?)?
+        } else {
+            bytes::Bytes::new()
+        };
+        let mut ref_matrix = Vec::with_capacity(sampled_ids.len() * m);
+        let mut col_buf = vec![CENTROID_GAP_BYTE; ranked_cols.last().copied().unwrap_or(0) + 1];
+        let view = reader.index_view();
+        for &raw_id in &sampled_ids {
+            if let Some((entry, role)) =
+                SeqId::new(raw_id).and_then(|sid| view.resolve_cluster_member(cid, &meta, sid))
+            {
+                match role {
+                    ClusterMemberRole::Centroid => {
+                        for &c in &ranked_cols {
+                            ref_matrix.push(profile.residues[c].as_u8().min(20));
+                        }
+                    }
+                    ClusterMemberRole::DeltaRecord { .. } => {
+                        if let Some(rec) = role.slice_from_block(&block_bytes) {
+                            let ctx = DeltaDecodeContext {
+                                tables: &view.header().global_rans_cdfs,
+                                luts: reader.decode_luts(),
+                                centroid: &profile.residues,
+                                col_entropy_bins: &profile.entropy_bins,
+                                pct_id_to_centroid: entry.pct_id_to_centroid,
+                            };
+                            if decode_record_to_centroid_columns_prefix_with_lut_into(
+                                &ctx,
+                                rec,
+                                &mut col_buf,
+                                ranked_cols.last().copied().unwrap_or(0),
+                            )
+                            .is_ok()
+                            {
+                                for &c in &ranked_cols {
+                                    let b = col_buf[c];
+                                    ref_matrix.push(if b == CENTROID_GAP_BYTE {
+                                        20
+                                    } else {
+                                        b.min(20)
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rows = ref_matrix.len() / m.max(1);
+        let couplings = if rows == 0 {
+            Vec::new()
+        } else {
+            select_top_apc_couplings(&ref_matrix, rows, &ranked_cols, 16)
+        };
+        Ok(ColumnEpistasisReport {
+            cluster_id: cid,
+            evaluated_seqs: u32::try_from(rows)?,
+            active_columns: u16::try_from(m)?,
+            top_couplings: couplings,
+        })
+    }
+
+    #[test]
+    fn test_single_pass_compute_column_epistasis_bit_exact_parity() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let reader = build_epistasis_parity_test_vault(tmp.path())?;
+        for cid_raw in 0..3u32 {
+            let cid = ClusterId::new(cid_raw).expect("cid");
+            let meta = reader.index_view().cluster_meta(cid).expect("meta");
+            let mut subset = RoaringBitmap::new();
+            for sid in meta.seq_id_range().step_by(2) {
+                subset.insert(sid);
+            }
+            for filter in [None, Some(&subset)] {
+                let actual = reader.compute_column_epistasis(cid, filter, 12, 16)?;
+                let expected = reference_two_pass_epistasis(&reader, cid, filter)?;
+                assert_eq!(actual.evaluated_seqs, expected.evaluated_seqs);
+                assert_eq!(actual.active_columns, expected.active_columns);
+                assert_eq!(actual.top_couplings.len(), expected.top_couplings.len());
+                for (a, e) in actual.top_couplings.iter().zip(&expected.top_couplings) {
+                    assert_eq!(a.col_i, e.col_i);
+                    assert_eq!(a.col_j, e.col_j);
+                    assert_eq!(a.raw_mi_bits.to_bits(), e.raw_mi_bits.to_bits());
+                    assert_eq!(a.mi_apc_bits.to_bits(), e.mi_apc_bits.to_bits());
+                }
+            }
+        }
         Ok(())
     }
 }
