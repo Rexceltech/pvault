@@ -267,7 +267,8 @@ proptest! {
     ) {
         let tables = FrozenStaticCdfTables::default_biological_ref();
         let luts = FrozenStaticCdfTables::default_decode_luts();
-        let record = encode_delta_record(tables, &centroid, &bins, pct_id, &delta);
+        let record = try_encode_delta_record(tables, &centroid, &bins, pct_id, &delta)
+            .expect("try_encode_delta_record");
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, pct_id);
 
         let c_len = centroid.len();

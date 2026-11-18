@@ -13,17 +13,18 @@ use pvault_core::biophysics::SoaBiophysView;
 use pvault_core::types::{
     CANONICAL_SEQ_CHECKPOINT_STRIDE, ClusterBiophysZone, ClusterDeltaOffset, ClusterId,
     ClusterMemberRole, DELTA_CHECKPOINT_STRIDE, LARGE_MEMBER_DELTA_ESCAPE_SENTINEL,
-    PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET, PVAULT30_LEGACY_MAGIC, PVSOA20_LEGACY_MAGIC,
-    ProvenanceView, RawClusterDecodeMeta, RawClusterMeta, RawProvenanceBlock, RawSectionDescriptor,
-    RawSeqBiophys, RawSeqEntry, RawSoaBiophysHeader, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId,
-    SidecarHeader, SidecarKind, VaultEntityKind, aligned_cluster_centroid_lens_byte_len,
-    aligned_cluster_decode_meta_byte_len, aligned_cluster_seq_offsets_byte_len,
-    aligned_member_delta_lens_byte_len, aligned_member_u8_col_byte_len,
-    aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len, expected_cluster_dir_byte_len,
-    expected_seq_dir_v2_byte_len, expected_seq_dir_v2_byte_len_with_escapes,
-    expected_soa_biophys_index_byte_len,
+    PROVENANCE_BLOCK_BYTES, PROVENANCE_BLOCK_OFFSET, PVAULT30_LEGACY_MAGIC, ProvenanceView,
+    RawClusterDecodeMeta, RawClusterMeta, RawProvenanceBlock, RawSectionDescriptor, RawSeqBiophys,
+    RawSeqEntry, SEQ_CHECKPOINT_STRIDE, SectionKind, SeqId, SidecarHeader, SidecarKind,
+    VaultEntityKind, aligned_cluster_centroid_lens_byte_len, aligned_cluster_decode_meta_byte_len,
+    aligned_cluster_seq_offsets_byte_len, aligned_member_delta_lens_byte_len,
+    aligned_member_u8_col_byte_len, aligned_seq_checkpoints_byte_len, aligned_seq_lens_byte_len,
+    expected_cluster_dir_byte_len, expected_seq_dir_v2_byte_len,
+    expected_seq_dir_v2_byte_len_with_escapes, expected_soa_biophys_index_byte_len,
 };
 pub use pvault_core::types::{PVAULT_MAGIC, RawVaultColumnStats};
+#[cfg(any(test, feature = "test-helpers"))]
+use pvault_core::types::{PVSOA20_LEGACY_MAGIC, RawSoaBiophysHeader};
 
 pub const PVPACK_MAGIC: [u8; 8] = *b"PVPACK11";
 /// Legacy `PVPACK10` companion envelope magic accepted exclusively under
@@ -1000,6 +1001,7 @@ pub fn compute_header_crc32c(header: &RawHeader) -> u32 {
 /// Test-support helper that shrinks `Section 6 (SoaBiophysIndex)` `byte_len` by `64` bytes on an
 /// on-disk `.p3d.p1d` companion while keeping all Section 0/6, `.pvpack`, and `.p3d` `SidecarHeader`
 /// CRC32C envelopes self-consistent, simulating a prior-schema `Section 6` for `BiophysSchemaPolicy` tests.
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn simulate_stale_p3d_p1d_section6(p3d_path: &std::path::Path) -> anyhow::Result<()> {
     let p1d_path = p3d_p1d_companion_path(p3d_path);
@@ -1088,6 +1090,7 @@ pub fn simulate_stale_p3d_p1d_section6(p3d_path: &std::path::Path) -> anyhow::Re
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 fn rewrite_pack_to_pvpack10(
     pack_path: &std::path::Path,
@@ -1127,6 +1130,7 @@ fn rewrite_pack_to_pvpack10(
 /// Test-support helper that downgrades a `SplitPvpack` `.pvault` / `.p1d` (+ `.pvpack`) pair in-place
 /// to genuine legacy `PVAULT30` + `PVPACK10` + `PVSOA20` with self-consistent CRC32C envelopes,
 /// returning the updated Section 0 `header_crc32c`.
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn simulate_legacy_pvault30_vault(pvault_path: &std::path::Path) -> anyhow::Result<u32> {
     let mut bytes = std::fs::read(pvault_path)?;
@@ -1194,6 +1198,7 @@ pub fn simulate_legacy_pvault30_vault(pvault_path: &std::path::Path) -> anyhow::
 /// Test-support helper that downgrades all 4 files of a `.p3d` quartet (`<stem>.p3d`, `<stem>.p3d.pack`,
 /// `<stem>.p3d.p1d`, `<stem>.p3d.p1d.pvpack`) in-place to genuine legacy `PVAULT30` + `PVPACK10` + `PVSOA20`
 /// with valid CRC32C envelopes for `merge-3d` zero-redecode migration regression tests.
+#[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub fn simulate_legacy_pvault30_p3d_quartet(p3d_path: &std::path::Path) -> anyhow::Result<()> {
     let p1d_path = p3d_p1d_companion_path(p3d_path);

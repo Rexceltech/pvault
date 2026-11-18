@@ -416,10 +416,7 @@ pub trait DeltaOpVisitor {
     /// Resolves the reference centroid residue at `col` for `OP_SUB` rANS context lookup.
     #[inline]
     fn resolve_sub_ref(&self, col: usize, centroid: &[Residue]) -> anyhow::Result<Residue> {
-        centroid
-            .get(col)
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("Sub out of bounds"))
+        centroid.get(col).copied().ok_or_else(sub_out_of_bounds_err)
     }
 
     /// Invoked for each substituted column `col` in an `OP_SUB` run.
@@ -588,9 +585,11 @@ fn decode_next_op_header(
     Ok((op_tag, run_len))
 }
 
-/// Encodes a single `SequenceDelta` (`(u16, &[DeltaOp])`) into a self-contained, headerless
-/// rANS record:
-/// `[start_pos_on_centroid: u16 LE][op_count: u16 LE][rANS bitstream][reversed overflow varints]`
+/// Test-only helper encoding a single `SequenceDelta` (`(u16, &[DeltaOp])`) into a headerless
+/// rANS record, panicking if emitted rANS operations exceed `u16::MAX`.
+/// Production code must use [`try_encode_delta_record`] or [`try_encode_delta_record_into`].
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
 #[must_use]
 pub fn encode_delta_record(
     tables: &FrozenStaticCdfTables,
@@ -599,20 +598,19 @@ pub fn encode_delta_record(
     pct_id_to_centroid: u8,
     delta: &SequenceDelta,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + delta.ops.len() * 2);
-    encode_delta_record_into(
+    try_encode_delta_record(
         tables,
         centroid,
         col_entropy_bins,
         pct_id_to_centroid,
         delta,
-        &mut out,
-    );
-    out
+    )
+    .unwrap_or_else(|err| panic!("encode_delta_record failed: {err}"))
 }
 
-/// Fallible counterpart to [`encode_delta_record`] returning `Err` if emitted rANS operations
-/// exceed `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
+/// Encodes a single `SequenceDelta` (`(u16, &[DeltaOp])`) into a self-contained, headerless
+/// rANS record, returning `Err` if emitted rANS operations exceed `u16::MAX`
+/// (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
 pub fn try_encode_delta_record(
     tables: &FrozenStaticCdfTables,
     centroid: &[Residue],
@@ -919,39 +917,6 @@ fn try_encode_core_delta_ops_with_scratch(
     Ok(())
 }
 
-fn encode_core_delta_ops_with_scratch(
-    ctx: &DeltaEncodeContext<'_>,
-    start_pos: u16,
-    ops: &[DeltaOp],
-    scratch: &mut DeltaEncodeScratch,
-    out: &mut Vec<u8>,
-) {
-    if ops.is_empty() {
-        out.extend_from_slice(&start_pos.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        return;
-    }
-    populate_op_metas(start_pos, ops, scratch);
-    let op_count = if let Ok(c) = u16::try_from(scratch.metas.len()) {
-        c
-    } else {
-        scratch.metas.truncate(usize::from(u16::MAX));
-        scratch.overflow_rev.clear();
-        for meta in &scratch.metas {
-            if meta.run_len >= 63 {
-                write_varint_u16_rev(&mut scratch.overflow_rev, meta.run_len - 63);
-            }
-        }
-        u16::MAX
-    };
-    out.extend_from_slice(&start_pos.to_le_bytes());
-    out.extend_from_slice(&op_count.to_le_bytes());
-    if op_count == 0 {
-        return;
-    }
-    encode_populated_metas_into(ctx, ops, scratch, out);
-}
-
 /// Fallible encoder for a 0-overhang `PVPACK11` member frame starting at `start_pos`, returning
 /// `Err` if the chunk-expanded operation count exceeds `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
 pub fn try_encode_delta_ops_with_scratch(
@@ -968,19 +933,6 @@ pub fn try_encode_delta_ops_with_scratch(
         return Err(err);
     }
     Ok(())
-}
-
-/// Encodes a 0-overhang `PVPACK11` member frame starting at `start_pos` into `out` using reusable
-/// `scratch` buffers (`0` heap allocations once `scratch` is warmed up).
-pub fn encode_delta_ops_with_scratch(
-    ctx: &DeltaEncodeContext<'_>,
-    start_pos: u16,
-    ops: &[DeltaOp],
-    scratch: &mut DeltaEncodeScratch,
-    out: &mut Vec<u8>,
-) {
-    out.push(0x00);
-    encode_core_delta_ops_with_scratch(ctx, start_pos, ops, scratch, out);
 }
 
 /// Fallible encoder for a full `PVPACK11` member frame with unpacked N- and C-terminal overhangs.
@@ -1047,19 +999,18 @@ pub fn try_encode_packed_compact_member_frame_with_scratch(
     scratch: &mut DeltaEncodeScratch,
     out: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
-    if u16::try_from(ops.len()).is_err() {
-        anyhow::bail!(
-            "Compact delta operation count {} exceeds u16::MAX",
-            ops.len()
-        );
+    let base_len = out.len();
+    if let Err(err) = try_write_packed_member_frame_prefix(overhangs, out).and_then(|()| {
+        try_encode_core_compact_delta_ops_with_scratch(ctx, start_pos, ops, arena, scratch, out)
+    }) {
+        out.truncate(base_len);
+        return Err(err);
     }
-    try_write_packed_member_frame_prefix(overhangs, out)?;
-    encode_core_compact_delta_ops_with_scratch(ctx, start_pos, ops, arena, scratch, out);
     Ok(())
 }
 
-/// Fallible counterpart to [`encode_compact_delta_ops_with_scratch`], returning `Err` if
-/// `ops.len() > 65,535` (`INV-DELTA-RUN-CHUNK-65535`).
+/// Fallible encoder for a 0-overhang `PVPACK11` member frame of `CompactDeltaOp`s backed by
+/// `arena` into `out`, returning `Err` if `ops.len() > 65,535` (`INV-DELTA-RUN-CHUNK-65535`).
 pub fn try_encode_compact_delta_ops_with_scratch(
     ctx: &DeltaEncodeContext<'_>,
     start_pos: u16,
@@ -1079,35 +1030,25 @@ pub fn try_encode_compact_delta_ops_with_scratch(
     )
 }
 
-/// Encodes a 0-overhang `PVPACK11` member frame of `CompactDeltaOp`s backed by `arena` into `out`
-/// using reusable `scratch` buffers with zero `OpMeta` pre-pass (`INV-INGEST-W2-COMPACT-DELTA-1`).
-pub fn encode_compact_delta_ops_with_scratch(
+fn try_encode_core_compact_delta_ops_with_scratch(
     ctx: &DeltaEncodeContext<'_>,
     start_pos: u16,
     ops: &[CompactDeltaOp],
     arena: &DeltaOpArena,
     scratch: &mut DeltaEncodeScratch,
     out: &mut Vec<u8>,
-) {
-    out.push(0x00);
-    encode_core_compact_delta_ops_with_scratch(ctx, start_pos, ops, arena, scratch, out);
-}
-
-fn encode_core_compact_delta_ops_with_scratch(
-    ctx: &DeltaEncodeContext<'_>,
-    start_pos: u16,
-    ops: &[CompactDeltaOp],
-    arena: &DeltaOpArena,
-    scratch: &mut DeltaEncodeScratch,
-    out: &mut Vec<u8>,
-) {
-    let op_count = u16::try_from(ops.len()).unwrap_or(u16::MAX);
-    let ops = &ops[..usize::from(op_count)];
+) -> anyhow::Result<()> {
+    let op_count = u16::try_from(ops.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "Compact delta operation count {} exceeds u16::MAX",
+            ops.len()
+        )
+    })?;
     out.extend_from_slice(&start_pos.to_le_bytes());
     out.extend_from_slice(&op_count.to_le_bytes());
 
     if op_count == 0 {
-        return;
+        return Ok(());
     }
 
     let id_bucket = RawSeqEntry::pct_id_to_bucket(ctx.pct_id_to_centroid);
@@ -1186,35 +1127,11 @@ fn encode_core_compact_delta_ops_with_scratch(
             out.push(b);
         }
     }
+    Ok(())
 }
 
-/// Appends the encoded rANS record for `delta` into `out` using reusable `scratch` buffers.
-#[inline]
-pub fn encode_delta_record_with_scratch(
-    tables: &FrozenStaticCdfTables,
-    centroid: &[Residue],
-    col_entropy_bins: &[EntropyBin],
-    pct_id_to_centroid: u8,
-    delta: &SequenceDelta,
-    scratch: &mut DeltaEncodeScratch,
-    out: &mut Vec<u8>,
-) {
-    encode_delta_ops_with_scratch(
-        &DeltaEncodeContext {
-            tables,
-            centroid,
-            col_entropy_bins,
-            pct_id_to_centroid,
-        },
-        delta.start_pos,
-        &delta.ops,
-        scratch,
-        out,
-    );
-}
-
-/// Fallible counterpart to [`encode_delta_record_with_scratch`], returning `Err` if emitted rANS
-/// operations exceed `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
+/// Appends the encoded rANS record for `delta` into `out` using reusable `scratch` buffers,
+/// returning `Err` if emitted rANS operations exceed `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
 #[inline]
 pub fn try_encode_delta_record_with_scratch(
     tables: &FrozenStaticCdfTables,
@@ -1239,28 +1156,7 @@ pub fn try_encode_delta_record_with_scratch(
     )
 }
 
-/// Appends the encoded rANS record for `delta` into `out`.
-pub fn encode_delta_record_into(
-    tables: &FrozenStaticCdfTables,
-    centroid: &[Residue],
-    col_entropy_bins: &[EntropyBin],
-    pct_id_to_centroid: u8,
-    delta: &SequenceDelta,
-    out: &mut Vec<u8>,
-) {
-    let mut scratch = DeltaEncodeScratch::with_capacity(delta.ops.len());
-    encode_delta_record_with_scratch(
-        tables,
-        centroid,
-        col_entropy_bins,
-        pct_id_to_centroid,
-        delta,
-        &mut scratch,
-        out,
-    );
-}
-
-/// Fallible counterpart to [`encode_delta_record_into`], returning `Err` if emitted rANS
+/// Appends the encoded rANS record for `delta` into `out`, returning `Err` if emitted rANS
 /// operations exceed `u16::MAX` (`65,535`, `INV-DELTA-RUN-CHUNK-65535`).
 pub fn try_encode_delta_record_into(
     tables: &FrozenStaticCdfTables,
@@ -1284,11 +1180,15 @@ pub fn try_encode_delta_record_into(
 
 /// Baseline byte-aligned delta opcode encoding (used by benchmarks and compression ratio verification
 /// to prove `pvault-codec` achieves `>= 2.0x` higher compression than raw byte-aligned opcodes).
-#[must_use]
-pub fn encode_byte_aligned_opcodes(delta: &SequenceDelta) -> Vec<u8> {
+pub fn encode_byte_aligned_opcodes(delta: &SequenceDelta) -> anyhow::Result<Vec<u8>> {
+    let op_count = u16::try_from(delta.ops.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "Byte-aligned delta operation count {} exceeds u16::MAX",
+            delta.ops.len()
+        )
+    })?;
     let mut out = Vec::with_capacity(4 + delta.ops.len() * 4);
     out.extend_from_slice(&delta.start_pos.to_le_bytes());
-    let op_count = u16::try_from(delta.ops.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&op_count.to_le_bytes());
     for op in &delta.ops {
         match op {
@@ -1298,7 +1198,12 @@ pub fn encode_byte_aligned_opcodes(delta: &SequenceDelta) -> Vec<u8> {
             }
             DeltaOp::Substitute { ranks } => {
                 out.push(1);
-                let r_len = u16::try_from(ranks.len()).unwrap_or(u16::MAX);
+                let r_len = u16::try_from(ranks.len()).map_err(|_| {
+                    anyhow::anyhow!(
+                        "Byte-aligned Substitute run length {} exceeds u16::MAX",
+                        ranks.len()
+                    )
+                })?;
                 out.extend_from_slice(&r_len.to_le_bytes());
                 for &r in ranks {
                     out.push(r.as_u8());
@@ -1306,7 +1211,12 @@ pub fn encode_byte_aligned_opcodes(delta: &SequenceDelta) -> Vec<u8> {
             }
             DeltaOp::Insert { residues } => {
                 out.push(2);
-                let i_len = u16::try_from(residues.len()).unwrap_or(u16::MAX);
+                let i_len = u16::try_from(residues.len()).map_err(|_| {
+                    anyhow::anyhow!(
+                        "Byte-aligned Insert run length {} exceeds u16::MAX",
+                        residues.len()
+                    )
+                })?;
                 out.extend_from_slice(&i_len.to_le_bytes());
                 for &res in residues {
                     out.push(res.as_u8());
@@ -1318,7 +1228,7 @@ pub fn encode_byte_aligned_opcodes(delta: &SequenceDelta) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Appends a backwards-readable LEB128 varint into `out_rev`.
@@ -1335,6 +1245,24 @@ pub fn write_varint_u16_rev(out_rev: &mut Vec<u8>, mut val: u16) {
     out_rev.push(val as u8);
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn sub_out_of_bounds_err() -> anyhow::Error {
+    anyhow::anyhow!("Sub out of bounds")
+}
+
+#[cold]
+#[inline(never)]
+fn varint_underrun_err() -> anyhow::Error {
+    anyhow::anyhow!("Overflow varint underrun in delta record")
+}
+
+#[cold]
+#[inline(never)]
+fn varint_overflow_err() -> anyhow::Error {
+    anyhow::anyhow!("Overflow varint exceeds u16")
+}
+
 /// Reads a backwards-encoded LEB128 `u16` varint from the tail of `record` (`*tail_cursor > 4`).
 #[inline]
 pub fn read_varint_u16_from_tail(record: &[u8], tail_cursor: &mut usize) -> anyhow::Result<u16> {
@@ -1342,17 +1270,71 @@ pub fn read_varint_u16_from_tail(record: &[u8], tail_cursor: &mut usize) -> anyh
     let mut shift = 0u32;
     loop {
         if *tail_cursor <= 4 {
-            anyhow::bail!("Overflow varint underrun in delta record");
+            return Err(varint_underrun_err());
         }
         *tail_cursor -= 1;
         let b = record[*tail_cursor];
+        if shift == 14 && b > 0x03 {
+            return Err(varint_overflow_err());
+        }
         result |= u16::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
             return Ok(result);
         }
         shift += 7;
-        if shift > 16 {
-            anyhow::bail!("Overflow varint exceeds u16");
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::num::NonZeroU16;
+
+    #[test]
+    fn test_read_varint_u16_from_tail_rejects_third_byte_overflow() {
+        // Max valid u16 (65535): 0xFF, 0xFF, 0x03 stored reversed at the tail.
+        let mut valid_buf = vec![0, 0, 0, 0, 0x03, 0xFF, 0xFF];
+        let mut cur = valid_buf.len();
+        assert_eq!(
+            read_varint_u16_from_tail(&valid_buf, &mut cur).unwrap(),
+            u16::MAX
+        );
+        assert_eq!(cur, 4);
+
+        // 3rd byte = 0x04 overflows u16 (65536).
+        valid_buf[4] = 0x04;
+        let mut cur_overflow = valid_buf.len();
+        assert!(read_varint_u16_from_tail(&valid_buf, &mut cur_overflow).is_err());
+
+        // 3rd byte = 0x80 attempts 4-byte continuation beyond u16.
+        valid_buf[4] = 0x80;
+        let mut cur_cont = valid_buf.len();
+        assert!(read_varint_u16_from_tail(&valid_buf, &mut cur_cont).is_err());
+    }
+
+    #[test]
+    fn test_encode_byte_aligned_opcodes_rejects_u16_overflow() {
+        let one = NonZeroU16::new(1).unwrap();
+        let too_many_ops = SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Match { len: one }; usize::from(u16::MAX) + 1],
+        };
+        assert!(encode_byte_aligned_opcodes(&too_many_ops).is_err());
+
+        let long_sub = SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Substitute {
+                ranks: vec![SubRank::R0; usize::from(u16::MAX) + 1],
+            }],
+        };
+        assert!(encode_byte_aligned_opcodes(&long_sub).is_err());
+
+        let long_ins = SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Insert {
+                residues: vec![Residue::A; usize::from(u16::MAX) + 1],
+            }],
+        };
+        assert!(encode_byte_aligned_opcodes(&long_ins).is_err());
     }
 }

@@ -559,6 +559,44 @@ const fn align_up_64(offset: usize) -> usize {
     (offset + 63) & !63
 }
 
+/// Persists `.pvtax` bytes atomically via a unique sibling `.tmp_<name>.<rand>` file,
+/// `sync_data()`, `persist()` (`rename(2)`), and parent directory `fsync`.
+fn write_atomic_pvtax(target_path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent_dir = match target_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tax.pvtax");
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".tmp_{file_name}."))
+        .tempfile_in(parent_dir)
+        .with_context(|| {
+            format!(
+                "Failed to create staging temp file in {}",
+                parent_dir.display()
+            )
+        })?;
+    {
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, tmp.as_file_mut());
+        writer.write_all(bytes)?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_data()?;
+    tmp.persist(target_path).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to atomically swap {} -> {}: {}",
+            e.file.path().display(),
+            target_path.display(),
+            e.error
+        )
+    })?;
+    crate::spool::sync_parent_dir(target_path);
+    Ok(())
+}
+
 /// Builder that compiles an [`TaxonomyInputSource`] into a 64-byte-aligned `.pvtax` file (`RM-89`).
 pub struct TaxPvtaxBuilder;
 
@@ -609,26 +647,7 @@ impl TaxPvtaxBuilder {
             artifact,
             &vault_paths,
         )?;
-        let parent_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
-        let file_name = output_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tax.pvtax");
-        let tmp_path = parent_dir.join(format!(".tmp_{file_name}"));
-        {
-            let file = File::create(&tmp_path)
-                .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
-            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-            writer.write_all(&bytes)?;
-            writer.flush()?;
-        }
-        std::fs::rename(&tmp_path, output_path).with_context(|| {
-            format!(
-                "Failed to atomically swap {} -> {}",
-                tmp_path.display(),
-                output_path.display()
-            )
-        })?;
+        write_atomic_pvtax(output_path, &bytes)?;
         let view = TaxPvtaxView::open(output_path, IntegrityPolicy::VerifyAllCrc32c)?;
         Ok(TaxPvtaxBuildStats {
             num_nodes: view.num_nodes(),
@@ -725,26 +744,7 @@ impl TaxPvtaxBuilder {
         }
         drop(existing_view);
 
-        let parent_dir = pvtax_path.parent().unwrap_or_else(|| Path::new("."));
-        let file_name = pvtax_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tax.pvtax");
-        let tmp_path = parent_dir.join(format!(".tmp_{file_name}"));
-        {
-            let file = File::create(&tmp_path)
-                .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
-            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-            writer.write_all(&out)?;
-            writer.flush()?;
-        }
-        std::fs::rename(&tmp_path, pvtax_path).with_context(|| {
-            format!(
-                "Failed to atomically swap {} -> {}",
-                tmp_path.display(),
-                pvtax_path.display()
-            )
-        })?;
+        write_atomic_pvtax(pvtax_path, &out)?;
         let refreshed_view = TaxPvtaxView::open(pvtax_path, IntegrityPolicy::VerifyAllCrc32c)?;
         Ok(TaxPvtaxBuildStats {
             num_nodes: refreshed_view.num_nodes(),
@@ -1123,7 +1123,7 @@ impl TaxPvtaxBuilder {
         )
     }
 
-    fn compute_euler_tour(nodes: &[ParsedTaxNode], lookup: &[u32]) -> EulerTourState {
+    fn compute_euler_tour(nodes: &[ParsedTaxNode], lookup: &[u32]) -> Result<EulerTourState> {
         let n_nodes = nodes.len();
         let mut first_child = vec![u32::MAX; n_nodes];
         let mut next_sibling = vec![u32::MAX; n_nodes];
@@ -1154,53 +1154,28 @@ impl TaxPvtaxBuilder {
             }
         }
 
+        let adj = TaxonomyAdjacency {
+            nodes,
+            parent_idx: &parent_idx,
+            first_child: &first_child,
+            next_sibling: &next_sibling,
+        };
         let mut tour = EulerTourState::new(n_nodes);
         let mut stack = Vec::<(usize, u32)>::with_capacity(256);
 
-        tour.visit_node(root_idx, nodes, &parent_idx, &first_child);
-        stack.push((root_idx, first_child[root_idx]));
-
-        while let Some((u, child_cursor)) = stack.last_mut() {
-            let u_val = *u;
-            let c = *child_cursor;
-            if c == u32::MAX {
-                tour.dfs_end[u_val] = tour.dfs_counter;
-                stack.pop();
-            } else {
-                let c_idx = c as usize;
-                *child_cursor = next_sibling[c_idx];
-                tour.visit_node(c_idx, nodes, &parent_idx, &first_child);
-                stack.push((c_idx, first_child[c_idx]));
-            }
-        }
+        run_euler_dfs(root_idx, &adj, &mut tour, &mut stack)?;
 
         for start_u in 0..n_nodes {
             if tour.dfs_start[start_u] != 0 {
                 continue;
             }
-            tour.visit_node(start_u, nodes, &parent_idx, &first_child);
-            stack.push((start_u, first_child[start_u]));
-            while let Some((u, child_cursor)) = stack.last_mut() {
-                let u_val = *u;
-                let c = *child_cursor;
-                if c == u32::MAX {
-                    tour.dfs_end[u_val] = tour.dfs_counter;
-                    stack.pop();
-                } else {
-                    let c_idx = c as usize;
-                    *child_cursor = next_sibling[c_idx];
-                    if tour.dfs_start[c_idx] == 0 {
-                        tour.visit_node(c_idx, nodes, &parent_idx, &first_child);
-                        stack.push((c_idx, first_child[c_idx]));
-                    }
-                }
-            }
+            run_euler_dfs(start_u, &adj, &mut tour, &mut stack)?;
         }
 
         for (c_pos, &u) in tour.node_indices_by_clade.iter().enumerate() {
             tour.clade_nodes[c_pos].dfs_end_le = tour.dfs_end[u].to_le();
         }
-        tour
+        Ok(tour)
     }
 
     fn build_sec4_names_bytes(nodes: &[ParsedTaxNode], tour: &EulerTourState) -> Vec<u8> {
@@ -1475,7 +1450,7 @@ impl TaxPvtaxBuilder {
             n_nodes > 0 && n_nodes < (1 << 24),
             "n_nodes={n_nodes} exceeds 24-bit limit"
         );
-        let tour = Self::compute_euler_tour(nodes, lookup);
+        let tour = Self::compute_euler_tour(nodes, lookup)?;
 
         let mut raw_nodes = Vec::<RawTaxNodeEntry>::with_capacity(n_nodes);
         for (i, node) in nodes.iter().enumerate() {
@@ -1674,6 +1649,45 @@ impl MmseqsTaxDumpLayout {
             end_str_offsets,
         })
     }
+}
+
+struct TaxonomyAdjacency<'a> {
+    nodes: &'a [ParsedTaxNode],
+    parent_idx: &'a [u32],
+    first_child: &'a [u32],
+    next_sibling: &'a [u32],
+}
+
+fn run_euler_dfs(
+    start_u: usize,
+    adj: &TaxonomyAdjacency<'_>,
+    tour: &mut EulerTourState,
+    stack: &mut Vec<(usize, u32)>,
+) -> Result<()> {
+    tour.visit_node(start_u, adj.nodes, adj.parent_idx, adj.first_child);
+    stack.clear();
+    stack.push((start_u, adj.first_child[start_u]));
+
+    while let Some((u, child_cursor)) = stack.last_mut() {
+        let u_val = *u;
+        let c = *child_cursor;
+        if c == u32::MAX {
+            tour.dfs_end[u_val] = tour.dfs_counter;
+            stack.pop();
+        } else {
+            let c_idx = c as usize;
+            *child_cursor = adj.next_sibling[c_idx];
+            if tour.dfs_start[c_idx] != 0 {
+                bail!(
+                    "Cycle detected in taxonomy parent links at tax_id={}",
+                    adj.nodes[c_idx].tax_id
+                );
+            }
+            tour.visit_node(c_idx, adj.nodes, adj.parent_idx, adj.first_child);
+            stack.push((c_idx, adj.first_child[c_idx]));
+        }
+    }
+    Ok(())
 }
 
 struct EulerTourState {
@@ -2707,6 +2721,37 @@ mod tests {
         assert_eq!(
             before_view.header.euler_tour_crc32c,
             after_view.header.euler_tour_crc32c
+        );
+    }
+
+    #[test]
+    fn test_cyclic_taxonomy_parent_links_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let taxdump_dir = tmp.path().join("cyclic_taxdump");
+        std::fs::create_dir_all(&taxdump_dir).unwrap();
+        // Root (1 -> 1) plus a 2-node directed cycle (10 -> 20 -> 10).
+        std::fs::write(
+            taxdump_dir.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+              10\t|\t20\t|\tgenus\t|\n\
+              20\t|\t10\t|\tfamily\t|\n",
+        )
+        .unwrap();
+        std::fs::write(
+            taxdump_dir.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+              10\t|\tCycleA\t|\t\t|\tscientific name\t|\n\
+              20\t|\tCycleB\t|\t\t|\tscientific name\t|\n",
+        )
+        .unwrap();
+
+        let source = TaxonomyInputSource::detect(&taxdump_dir).unwrap();
+        let err = TaxPvtaxBuilder::build_to_bytes(&source, "2026_03")
+            .expect_err("cyclic taxonomy parent links must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Cycle detected"),
+            "unexpected error message: {msg}"
         );
     }
 }

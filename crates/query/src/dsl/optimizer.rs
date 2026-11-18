@@ -2328,60 +2328,6 @@ fn coalesce_or_ord_sets(branches: &mut Vec<FilterExpr>, rewrites: &mut u16) {
 }
 
 fn coalesce_or_string_sets_and_intervals(branches: &mut Vec<FilterExpr>, rewrites: &mut u16) {
-    coalesce_positive_ord_set(
-        branches,
-        |e| match e {
-            FilterExpr::Pred(FieldPredicate::TaxId(np)) => Some(np),
-            _ => None,
-        },
-        |np| FilterExpr::Pred(FieldPredicate::TaxId(np)),
-        rewrites,
-    );
-    coalesce_positive_ord_set(
-        branches,
-        |e| match e {
-            FilterExpr::Pred(FieldPredicate::ClusterId(np)) => Some(np),
-            _ => None,
-        },
-        |np| FilterExpr::Pred(FieldPredicate::ClusterId(np)),
-        rewrites,
-    );
-    coalesce_positive_ord_set(
-        branches,
-        |e| match e {
-            FilterExpr::Pred(FieldPredicate::SeqId(np)) => Some(np),
-            _ => None,
-        },
-        |np| FilterExpr::Pred(FieldPredicate::SeqId(np)),
-        rewrites,
-    );
-    coalesce_positive_ord_set(
-        branches,
-        |e| match e {
-            FilterExpr::Pred(FieldPredicate::FamilyId(np)) => Some(np),
-            _ => None,
-        },
-        |np| FilterExpr::Pred(FieldPredicate::FamilyId(np)),
-        rewrites,
-    );
-    coalesce_positive_ord_set(
-        branches,
-        |e| match e {
-            FilterExpr::Pred(FieldPredicate::Pe(np)) => Some(np),
-            _ => None,
-        },
-        |np| FilterExpr::Pred(FieldPredicate::Pe(np)),
-        rewrites,
-    );
-    coalesce_positive_ord_set(
-        branches,
-        |e| match e {
-            FilterExpr::Pred(FieldPredicate::ClusterSize(np)) => Some(np),
-            _ => None,
-        },
-        |np| FilterExpr::Pred(FieldPredicate::ClusterSize(np)),
-        rewrites,
-    );
     coalesce_positive_string_set(
         branches,
         |e| match e {

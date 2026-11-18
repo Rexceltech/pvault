@@ -578,7 +578,10 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     ) -> P3dJoinIndex {
-        const DOMAIN_SCAN_LIMIT: NonZeroU32 = NonZeroU32::new(512).unwrap();
+        const DOMAIN_SCAN_LIMIT: NonZeroU32 = match NonZeroU32::new(512) {
+            Some(v) => v,
+            None => unreachable!(),
+        };
 
         let p3d_meta = p3d.metadata();
         let pvault_meta = self.reader.metadata();

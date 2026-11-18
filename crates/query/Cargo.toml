@@ -54,6 +54,7 @@ flate2.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+pvault-codec = { workspace = true, features = ["test-helpers"] }
 pvault-ingest.workspace = true
 pvault-test-utils.workspace = true
 proptest.workspace = true

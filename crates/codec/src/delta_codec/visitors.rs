@@ -118,7 +118,10 @@ impl DeltaOpVisitor for VecDeltaVisitor {
 
     #[inline]
     fn resolve_sub_ref(&self, col: usize, centroid: &[Residue]) -> anyhow::Result<Residue> {
-        Ok(centroid.get(col).copied().unwrap_or(Residue::A))
+        centroid
+            .get(col)
+            .copied()
+            .ok_or_else(super::sub_out_of_bounds_err)
     }
 
     #[inline]
@@ -1599,7 +1602,7 @@ pub fn decode_record_to_transitive_query_a3m_sliced_with_lut_into(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::delta_codec::encode_delta_record;
+    use crate::delta_codec::try_encode_delta_record;
 
     #[test]
     fn prefix_centroid_column_decoder_matches_full_across_all_horizons() -> anyhow::Result<()> {
@@ -1643,7 +1646,7 @@ mod tests {
                 },
             ],
         };
-        let record = encode_delta_record(tables, &centroid, &bins, 80, &delta);
+        let record = try_encode_delta_record(tables, &centroid, &bins, 80, &delta)?;
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 80);
 
         let mut full_cols = vec![0u8; centroid.len()];
@@ -1716,7 +1719,7 @@ mod tests {
                 },
             ],
         };
-        let record = encode_delta_record(tables, &centroid, &bins, 75, &delta);
+        let record = try_encode_delta_record(tables, &centroid, &bins, 75, &delta)?;
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 75);
         let seq_len = 10u16; // 6 subs + 2 inserts + 2 subs
 
@@ -1781,7 +1784,8 @@ mod tests {
         q_to_c: &SequenceDelta,
         c_to_m: &SequenceDelta,
     ) -> anyhow::Result<()> {
-        let record = encode_delta_record(ctx.tables, centroid, ctx.col_entropy_bins, 80, c_to_m);
+        let record =
+            try_encode_delta_record(ctx.tables, centroid, ctx.col_entropy_bins, 80, c_to_m)?;
         let mut seq_buf = Vec::new();
         decode_record_to_sequence_with_lut_into(ctx, &record, &mut seq_buf)?;
         let seq_len = u16::try_from(seq_buf.len())?;
@@ -1966,7 +1970,7 @@ mod tests {
 
         let ctx = DeltaDecodeContext::new(tables, luts, &centroid, &bins, 80);
         for c_to_m in &member_deltas {
-            let record = encode_delta_record(tables, &centroid, &bins, 80, c_to_m);
+            let record = try_encode_delta_record(tables, &centroid, &bins, 80, c_to_m)?;
             let mut seq_buf = Vec::new();
             decode_record_to_sequence_with_lut_into(&ctx, &record, &mut seq_buf)?;
             let seq_len = u16::try_from(seq_buf.len())?;
@@ -2045,7 +2049,8 @@ mod tests {
                 DeltaOp::Match { len: nz(4)? },
             ],
         };
-        let rec_preserved = encode_delta_record(tables, &centroid, &bins, 85, &preserved_delta);
+        let rec_preserved =
+            try_encode_delta_record(tables, &centroid, &bins, 85, &preserved_delta)?;
         let mut out = Vec::new();
         let outcome = decode_record_to_sequence_or_preserve_span_with_lut_into(
             &ctx,
@@ -2064,7 +2069,7 @@ mod tests {
                 DeltaOp::Match { len: nz(8)? },
             ],
         };
-        let rec_ins = encode_delta_record(tables, &centroid, &bins, 85, &ins_mutated_delta);
+        let rec_ins = try_encode_delta_record(tables, &centroid, &bins, 85, &ins_mutated_delta)?;
         let mut expected = Vec::new();
         decode_record_to_sequence_with_lut_into(&ctx, &rec_ins, &mut expected)?;
         let outcome_ins = decode_record_to_sequence_or_preserve_span_with_lut_into(
@@ -2087,7 +2092,7 @@ mod tests {
                 DeltaOp::Match { len: nz(6)? },
             ],
         };
-        let rec_sub = encode_delta_record(tables, &centroid, &bins, 85, &sub_mutated_delta);
+        let rec_sub = try_encode_delta_record(tables, &centroid, &bins, 85, &sub_mutated_delta)?;
         decode_record_to_sequence_with_lut_into(&ctx, &rec_sub, &mut expected)?;
         let outcome_sub = decode_record_to_sequence_or_preserve_span_with_lut_into(
             &ctx,
@@ -2212,5 +2217,20 @@ mod tests {
         assert!(MemberFrameView::parse(&frame_bytes, 559).is_err());
         let _ = (K, L, M);
         Ok(())
+    }
+
+    #[test]
+    fn vec_delta_visitor_resolve_sub_ref_rejects_oob_column() {
+        let visitor = VecDeltaVisitor {
+            start_pos: 0,
+            ops: Vec::new(),
+            cur_ranks: Vec::new(),
+            cur_ins: Vec::new(),
+        };
+        let centroid = [Residue::A, Residue::C];
+        assert_eq!(visitor.resolve_sub_ref(0, &centroid).unwrap(), Residue::A);
+        assert_eq!(visitor.resolve_sub_ref(1, &centroid).unwrap(), Residue::C);
+        assert!(visitor.resolve_sub_ref(2, &centroid).is_err());
+        assert!(visitor.resolve_sub_ref(100, &centroid).is_err());
     }
 }

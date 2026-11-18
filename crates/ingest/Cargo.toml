@@ -33,6 +33,7 @@ serde.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+pvault-storage = { workspace = true, features = ["test-helpers"] }
 pvault-test-utils.workspace = true
 
 [[bench]]

@@ -479,19 +479,34 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(McpDispatchOutcome::Response(resp_str))
     }
 
-    fn handle_tools_call(&mut self, id: Value, params: &Value) -> anyhow::Result<String> {
-        if serde_json::to_string(&id).map_or(usize::MAX, |s| s.len()) > 512 {
-            let err_resp = JsonRpcResponse {
+    fn jsonrpc_ok(id: Value, result: Value, max_bytes: usize) -> anyhow::Result<String> {
+        compaction::enforce_frame_budget(
+            JsonRpcResponse {
                 jsonrpc: "2.0".to_string(),
-                id: Value::Null,
+                id,
+                result: Some(result),
+                error: None,
+            },
+            max_bytes,
+        )
+    }
+
+    fn jsonrpc_err(id: Value, code: i32, message: impl Into<String>) -> anyhow::Result<String> {
+        compaction::enforce_frame_budget(
+            JsonRpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id,
                 result: None,
                 error: Some(JsonRpcError {
-                    code: -32600,
-                    message: "Invalid Request: JSON-RPC id exceeds 512 bytes".to_string(),
+                    code,
+                    message: message.into(),
                 }),
-            };
-            return compaction::enforce_frame_budget(err_resp, MAX_MCP_RESPONSE_BYTES);
-        }
+            },
+            MAX_MCP_RESPONSE_BYTES,
+        )
+    }
+
+    fn handle_tools_call(&mut self, id: Value, params: &Value) -> anyhow::Result<String> {
         let tool_name = params
             .get("name")
             .and_then(Value::as_str)
@@ -503,33 +518,39 @@ impl<S: VaultStorage> McpServer<S> {
 
         match self.call_tool_for_id(tool_name, &args, &id) {
             Ok(tool_payload) => compaction::fit_tool_call_response(id, tool_payload),
-            Err(e) => {
-                let err_resp = JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32000,
-                        message: e.to_string(),
-                    }),
-                };
-                compaction::enforce_frame_budget(err_resp, MAX_MCP_RESPONSE_BYTES)
-            }
+            Err(e) => Self::jsonrpc_err(id, -32000, e.to_string()),
+        }
+    }
+
+    fn handle_resources_read(id: Value, params: &Value) -> anyhow::Result<String> {
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match read_resource_payload(uri) {
+            Ok(payload) => Self::jsonrpc_ok(id, payload, MAX_MCP_RESPONSE_BYTES),
+            Err(e) => Self::jsonrpc_err(id, -32602, e.to_string()),
         }
     }
 
     /// Dispatches a JSON-RPC 2.0 request, enforcing `< MAX_MCP_RESPONSE_BYTES` (`16384 B`) on `tools/call`
     /// and `< MAX_MCP_TOOLS_LIST_BYTES` (`16384 B`) on static `tools/list` schema discovery.
     pub fn handle_jsonrpc(&mut self, req: JsonRpcRequest) -> anyhow::Result<String> {
+        if serde_json::to_string(&req.id).map_or(usize::MAX, |s| s.len()) > 512 {
+            return Self::jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: JSON-RPC id exceeds 512 bytes",
+            );
+        }
         match req.method.as_str() {
             "initialize" => {
                 let negotiated = McpProtocolVersion::negotiate(
                     req.params.get("protocolVersion").and_then(Value::as_str),
                 );
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id,
-                    result: Some(json!({
+                Self::jsonrpc_ok(
+                    req.id,
+                    json!({
                         "protocolVersion": negotiated.as_str(),
                         "serverInfo": {
                             "name": "pvault-mcp",
@@ -539,85 +560,25 @@ impl<S: VaultStorage> McpServer<S> {
                             "tools": {},
                             "resources": {}
                         }
-                    })),
-                    error: None,
-                };
-                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
+                    }),
+                    MAX_MCP_RESPONSE_BYTES,
+                )
             }
-            "ping" => {
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id,
-                    result: Some(json!({})),
-                    error: None,
-                };
-                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
-            }
+            "ping" => Self::jsonrpc_ok(req.id, json!({}), MAX_MCP_RESPONSE_BYTES),
             "tools/list" => {
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id,
-                    result: Some(list_tools_payload()),
-                    error: None,
-                };
-                compaction::enforce_frame_budget(resp, MAX_MCP_TOOLS_LIST_BYTES)
+                Self::jsonrpc_ok(req.id, list_tools_payload(), MAX_MCP_TOOLS_LIST_BYTES)
             }
             "tools/call" => self.handle_tools_call(req.id, &req.params),
             "resources/list" => {
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id,
-                    result: Some(list_resources_payload()),
-                    error: None,
-                };
-                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
+                Self::jsonrpc_ok(req.id, list_resources_payload(), MAX_MCP_RESPONSE_BYTES)
             }
-            "resources/templates/list" => {
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id,
-                    result: Some(list_resource_templates_payload()),
-                    error: None,
-                };
-                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
-            }
-            "resources/read" => {
-                let uri = req
-                    .params
-                    .get("uri")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let resp = match read_resource_payload(uri) {
-                    Ok(payload) => JsonRpcResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id,
-                        result: Some(payload),
-                        error: None,
-                    },
-                    Err(e) => JsonRpcResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id,
-                        result: None,
-                        error: Some(JsonRpcError {
-                            code: -32602,
-                            message: e.to_string(),
-                        }),
-                    },
-                };
-                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
-            }
-            other => {
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0".to_string(),
-                    id: req.id,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32601,
-                        message: format!("Unsupported MCP method: {other}"),
-                    }),
-                };
-                compaction::enforce_frame_budget(resp, MAX_MCP_RESPONSE_BYTES)
-            }
+            "resources/templates/list" => Self::jsonrpc_ok(
+                req.id,
+                list_resource_templates_payload(),
+                MAX_MCP_RESPONSE_BYTES,
+            ),
+            "resources/read" => Self::handle_resources_read(req.id, &req.params),
+            other => Self::jsonrpc_err(req.id, -32601, format!("Unsupported MCP method: {other}")),
         }
     }
 
@@ -656,12 +617,103 @@ impl<S: VaultStorage> McpServer<S> {
             if line.trim().is_empty() {
                 continue;
             }
-            let req: JsonRpcRequest = serde_json::from_str(&line)?;
+            let req: JsonRpcRequest = match serde_json::from_str(&line) {
+                Ok(r) => r,
+                Err(e) => {
+                    let raw_err = format!("Parse error: {e}");
+                    let mut end = raw_err.len().min(512);
+                    while !raw_err.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let resp_json = Self::jsonrpc_err(Value::Null, -32700, &raw_err[..end])?;
+                    writeln!(writer, "{resp_json}")?;
+                    writer.flush()?;
+                    continue;
+                }
+            };
             if let McpDispatchOutcome::Response(resp_json) = self.dispatch_jsonrpc(req)? {
                 writeln!(writer, "{resp_json}")?;
                 writer.flush()?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    fn build_minimal_test_server()
+    -> anyhow::Result<(tempfile::TempDir, McpServer<LocalMmapStorage>)> {
+        let sto = concat!(
+            "# STOCKHOLM 1.0\n",
+            "#=GF ID Fam1\n",
+            "#=GF AC PF00001.1\n",
+            "S1/1-10 ACDEFGHIKL\n",
+            "//\n"
+        );
+        let tmp = tempfile::tempdir()?;
+        let vault_path = tmp.path().join("mcp_unit.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+        writer.finish(&vault_path)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        Ok((tmp, McpServer::new(reader)))
+    }
+
+    #[test]
+    fn handle_jsonrpc_rejects_oversized_req_id_uniformly_across_methods() -> anyhow::Result<()> {
+        let (_tmp, mut server) = build_minimal_test_server()?;
+        let huge_id = Value::String("x".repeat(600));
+        for method in ["ping", "initialize", "tools/list", "tools/call"] {
+            let resp_str = server.handle_jsonrpc(JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: huge_id.clone(),
+                method: method.to_string(),
+                params: json!({}),
+            })?;
+            assert!(
+                resp_str.len() < MAX_MCP_RESPONSE_BYTES,
+                "{method} response exceeded MAX_MCP_RESPONSE_BYTES"
+            );
+            let parsed: Value = serde_json::from_str(&resp_str)?;
+            assert_eq!(parsed["id"], Value::Null);
+            assert_eq!(parsed["error"]["code"], json!(-32600));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn serve_stdio_emits_parse_error_and_continues_serving_subsequent_requests()
+    -> anyhow::Result<()> {
+        let (_tmp, mut server) = build_minimal_test_server()?;
+        let input = concat!(
+            "{not valid json\n",
+            "\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\",\"params\":{}}\n"
+        );
+        let mut output = Vec::new();
+        server.serve_stdio(Cursor::new(input.as_bytes()), &mut output)?;
+        let out_str = String::from_utf8(output)?;
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 2);
+
+        assert!(lines[0].len() < MAX_MCP_RESPONSE_BYTES);
+        let err_frame: Value = serde_json::from_str(lines[0])?;
+        assert_eq!(err_frame["id"], Value::Null);
+        assert_eq!(err_frame["error"]["code"], json!(-32700));
+
+        assert!(lines[1].len() < MAX_MCP_RESPONSE_BYTES);
+        let ok_frame: Value = serde_json::from_str(lines[1])?;
+        assert_eq!(ok_frame["id"], json!(42));
+        assert_eq!(ok_frame["result"], json!({}));
         Ok(())
     }
 }

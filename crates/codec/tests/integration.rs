@@ -9,7 +9,7 @@
 use proptest::prelude::*;
 use pvault_codec::delta_codec::{
     decode_delta_record, decode_record_to_a3m_into, decode_record_to_sequence_into,
-    encode_byte_aligned_opcodes, encode_delta_record,
+    encode_byte_aligned_opcodes, try_encode_delta_record,
 };
 use pvault_codec::tables::{CorpusTrainer, FrozenStaticCdfTables};
 use pvault_core::blosum::decode_sub_rank;
@@ -95,7 +95,7 @@ fn test_long_run_overflow_varints() {
 
     let delta = extract_delta(cols);
     let (pct_id, _) = compute_delta_stats(centroid.len(), &delta);
-    let encoded = encode_delta_record(&tables, &centroid, &ent_bins, pct_id, &delta);
+    let encoded = try_encode_delta_record(&tables, &centroid, &ent_bins, pct_id, &delta).unwrap();
     let decoded = decode_delta_record(&tables, &centroid, &ent_bins, pct_id, &encoded).unwrap();
     assert_eq!(decoded, delta);
 }
@@ -237,8 +237,9 @@ fn test_rans_compression_ratio_vs_zstd19_and_byte_opcodes() {
     let mut total_byte_opcode_bytes = 0usize;
 
     for (delta, &pct_id) in deltas.iter().zip(pct_ids.iter()) {
-        let rans_rec = encode_delta_record(&tables, &centroid, &ent_bins, pct_id, delta);
-        let opcode_rec = encode_byte_aligned_opcodes(delta);
+        let rans_rec =
+            try_encode_delta_record(&tables, &centroid, &ent_bins, pct_id, delta).unwrap();
+        let opcode_rec = encode_byte_aligned_opcodes(delta).unwrap();
 
         let roundtrip =
             decode_delta_record(&tables, &centroid, &ent_bins, pct_id, &rans_rec).unwrap();
@@ -275,7 +276,7 @@ proptest! {
         let delta = extract_delta(cols);
         let (pct_id, _) = compute_delta_stats(centroid.len(), &delta);
 
-        let record = encode_delta_record(tables, &centroid, &ent_bins, pct_id, &delta);
+        let record = try_encode_delta_record(tables, &centroid, &ent_bins, pct_id, &delta).unwrap();
         let decoded_delta = decode_delta_record(tables, &centroid, &ent_bins, pct_id, &record).unwrap();
         prop_assert_eq!(&decoded_delta, &delta);
 

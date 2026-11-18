@@ -13,6 +13,9 @@ workspace = true
 [lib]
 bench = false
 
+[features]
+test-helpers = []
+
 [dependencies]
 pvault-core.workspace = true
 pvault-codec.workspace = true

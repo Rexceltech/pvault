@@ -1090,7 +1090,7 @@ impl crate::metadata::MetadataIndex {
         match bitmaps.len() {
             0 => roaring::RoaringBitmap::new(),
             1 => bitmaps.pop().unwrap_or_default(),
-            _ => bitmaps.symmetric_difference(),
+            _ => bitmaps.union(),
         }
     }
 
@@ -1385,5 +1385,64 @@ mod tests {
             span: 10,
         };
         assert_eq!(overflowing.end(), u16::MAX);
+    }
+
+    #[test]
+    fn filter_by_species_union_retains_overlapping_seq_across_matching_taxa() -> anyhow::Result<()>
+    {
+        use crate::metadata::{
+            CsrStringSpool, HeaderPageCodec, MetadataIndex, StreamingMetadataBuilder,
+        };
+        use bytes::Bytes;
+        use pvault_core::types::TaxId;
+        use roaring::RoaringBitmap;
+
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Zstd);
+        builder.push_sequence(
+            "SEQ0",
+            "Protein A OS=Homo sapiens OX=9606",
+            TaxId::new(9606),
+            None,
+            100,
+        )?;
+        builder.push_sequence(
+            "SEQ1",
+            "Protein B OS=Homo sapiens neanderthalensis OX=63221",
+            TaxId::new(63221),
+            None,
+            100,
+        )?;
+        builder.push_sequence(
+            "SEQ2",
+            "Protein C OS=Homo sapiens neanderthalensis OX=63221",
+            TaxId::new(63221),
+            None,
+            100,
+        )?;
+        let mut raw = builder.finish(CsrStringSpool::new())?;
+
+        let mut bm_12 = Vec::new();
+        RoaringBitmap::from_iter([1u32, 2u32]).serialize_into(&mut bm_12)?;
+        let mut bm_01 = Vec::new();
+        RoaringBitmap::from_iter([0u32, 1u32]).serialize_into(&mut bm_01)?;
+        assert_eq!(bm_12.len(), bm_01.len());
+
+        let mut patched = 0usize;
+        for pos in 0..=raw.len().saturating_sub(bm_12.len()) {
+            if raw[pos..pos + bm_12.len()] == bm_12[..] {
+                raw[pos..pos + bm_01.len()].copy_from_slice(&bm_01);
+                patched += 1;
+            }
+        }
+        assert!(patched >= 1, "expected tax 63221 bitmap to be patched");
+
+        let idx = MetadataIndex::from_owned_bytes(Bytes::from(raw))?;
+        let hits = idx.filter_by_species("Homo sapiens");
+        assert!(
+            hits.contains(0),
+            "SeqId(0) present in both tax 9606 and 63221 bitmaps must be retained"
+        );
+        assert_eq!(hits.iter().collect::<Vec<_>>(), vec![0, 1]);
+        Ok(())
     }
 }

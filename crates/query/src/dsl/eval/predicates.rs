@@ -812,7 +812,7 @@ impl<S: VaultStorage> VaultService<S> {
                     .iter()
                     .filter_map(|v| meta.bitmap_for_gene(v, kr))
                     .filter(|bm| !bm.is_empty())
-                    .symmetric_difference();
+                    .union();
                 (u, *polarity)
             }
             StringMatchPredicate::Contains { needle, polarity } => {
@@ -830,7 +830,7 @@ impl<S: VaultStorage> VaultService<S> {
                     })
                     .filter_map(|idx| meta.bitmap_for_gene_index(idx, kr))
                     .filter(|bm| !bm.is_empty())
-                    .symmetric_difference();
+                    .union();
                 (u, *polarity)
             }
         };
@@ -959,7 +959,7 @@ impl<S: VaultStorage> VaultService<S> {
                     })
                     .filter_map(|idx| meta.bitmap_for_ec_index(idx, kr))
                     .filter(|bm| !bm.is_empty())
-                    .symmetric_difference();
+                    .union();
                 (u, *polarity)
             }
         };
@@ -1802,5 +1802,153 @@ impl<S: VaultStorage> VaultService<S> {
             Some(c) => c & &matched,
             None => matched,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::ast::FilterExpr;
+    use pvault_core::types::{EntropyBin, Residue, SectionKind, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::format::{
+        RawFooter, RawHeader, RawPvpackFooter, RawPvpackHeader, compute_header_crc32c,
+        compute_pvpack_footer_crc32c, compute_pvpack_header_crc32c, pvpack_companion_path,
+    };
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::{IngestCluster, IngestMember, VaultWriter};
+    use std::sync::Arc;
+
+    fn build_multi_key_gene_ec_test_service(
+        vault_path: &std::path::Path,
+    ) -> anyhow::Result<VaultService<LocalMmapStorage>> {
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        writer.add_cluster(IngestCluster {
+            family_accession: "PF00001".to_string(),
+            family_id_name: "FamTest".to_string(),
+            centroid: vec![Residue::A; 16],
+            col_entropy_bins: vec![EntropyBin::Conserved; 16],
+            members: vec![
+                IngestMember::centroid(
+                    "S0".to_string(),
+                    "Kinase OS=Homo sapiens OX=9606 GN=BRCA1 EC=2.4.1.15".to_string(),
+                    TaxId::new(9606),
+                    16,
+                ),
+                IngestMember::aligned_member(
+                    "S1".to_string(),
+                    "Kinase OS=Homo sapiens OX=9606 GN=BRCA2 EC=2.4.1.16".to_string(),
+                    TaxId::new(9606),
+                    16,
+                    100,
+                    100,
+                    pvault_core::types::SequenceDelta {
+                        start_pos: 0,
+                        ops: Vec::new(),
+                    },
+                ),
+                IngestMember::aligned_member(
+                    "S2".to_string(),
+                    "Kinase OS=Homo sapiens OX=9606 GN=BRCA2 EC=2.4.1.16".to_string(),
+                    TaxId::new(9606),
+                    16,
+                    100,
+                    100,
+                    pvault_core::types::SequenceDelta {
+                        start_pos: 0,
+                        ops: Vec::new(),
+                    },
+                ),
+            ],
+        })?;
+        writer.finish(vault_path)?;
+
+        let mut bytes = std::fs::read(vault_path)?;
+        let hdr_len = core::mem::size_of::<RawHeader>();
+        let mut hdr: RawHeader = bytemuck::pod_read_unaligned(&bytes[..hdr_len]);
+        let sec4 = *hdr.descriptor(SectionKind::MetadataArena);
+        let sec4_start = usize::try_from(sec4.offset)?;
+        let sec4_end = sec4_start + usize::try_from(sec4.byte_len)?;
+
+        let mut bm_12 = Vec::new();
+        RoaringBitmap::from_iter([1u32, 2u32]).serialize_into(&mut bm_12)?;
+        let mut bm_01 = Vec::new();
+        RoaringBitmap::from_iter([0u32, 1u32]).serialize_into(&mut bm_01)?;
+        assert_eq!(bm_12.len(), bm_01.len());
+
+        let mut patched = 0usize;
+        for pos in sec4_start..=sec4_end.saturating_sub(bm_12.len()) {
+            if bytes[pos..pos + bm_12.len()] == bm_12[..] {
+                bytes[pos..pos + bm_01.len()].copy_from_slice(&bm_01);
+                patched += 1;
+            }
+        }
+        assert!(patched >= 2, "expected gene & EC bitmaps to be patched");
+
+        hdr.descriptor_mut(SectionKind::MetadataArena).crc32c =
+            crc32c::crc32c(&bytes[sec4_start..sec4_end]);
+        let new_hdr_crc = compute_header_crc32c(&hdr);
+        hdr.descriptor_mut(SectionKind::Header).crc32c = new_hdr_crc;
+        bytes[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
+
+        let ftr_start = bytes.len() - 64;
+        let mut ftr: RawFooter = bytemuck::pod_read_unaligned(&bytes[ftr_start..]);
+        ftr.header_crc32c = new_hdr_crc;
+        bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&ftr));
+        ftr.footer_crc32c = crc32c::crc32c(&bytes[ftr_start..ftr_start + 44]);
+        bytes[ftr_start..].copy_from_slice(bytemuck::bytes_of(&ftr));
+        std::fs::write(vault_path, &bytes)?;
+
+        let pack_path = pvpack_companion_path(vault_path);
+        if pack_path.exists() {
+            let mut pack_bytes = std::fs::read(&pack_path)?;
+            let mut pack_hdr: RawPvpackHeader = bytemuck::pod_read_unaligned(&pack_bytes[..64]);
+            pack_hdr.header_crc32c = new_hdr_crc;
+            pack_hdr.pack_header_crc32c = compute_pvpack_header_crc32c(&pack_hdr);
+            pack_bytes[..64].copy_from_slice(bytemuck::bytes_of(&pack_hdr));
+
+            let pack_ftr_start = pack_bytes.len() - 64;
+            let mut pack_ftr: RawPvpackFooter =
+                bytemuck::pod_read_unaligned(&pack_bytes[pack_ftr_start..]);
+            pack_ftr.header_crc32c = new_hdr_crc;
+            pack_ftr.footer_crc32c = compute_pvpack_footer_crc32c(&pack_ftr);
+            pack_bytes[pack_ftr_start..].copy_from_slice(bytemuck::bytes_of(&pack_ftr));
+            std::fs::write(&pack_path, &pack_bytes)?;
+        }
+
+        let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(vault_path)?)?);
+        Ok(VaultService::new(reader))
+    }
+
+    #[test]
+    fn eval_gene_and_ec_multi_key_union_retains_overlapping_seq() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let service = build_multi_key_gene_ec_test_service(&tmp.path().join("multi.pvault"))?;
+
+        let gene_inset = service.evaluate_filter_expr(&FilterExpr::Pred(FieldPredicate::Gene(
+            StringMatchPredicate::InSet {
+                values: vec!["BRCA1".to_string(), "BRCA2".to_string()],
+                polarity: PredicatePolarity::Positive,
+            },
+        )))?;
+        assert_eq!(gene_inset.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+        let gene_contains = service.evaluate_filter_expr(&FilterExpr::Pred(
+            FieldPredicate::Gene(StringMatchPredicate::Contains {
+                needle: "BRCA".to_string(),
+                polarity: PredicatePolarity::Positive,
+            }),
+        ))?;
+        assert_eq!(gene_contains.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+        let ec_contains = service.evaluate_filter_expr(&FilterExpr::Pred(FieldPredicate::Ec(
+            StringMatchPredicate::Contains {
+                needle: "2.4".to_string(),
+                polarity: PredicatePolarity::Positive,
+            },
+        )))?;
+        assert_eq!(ec_contains.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+        Ok(())
     }
 }

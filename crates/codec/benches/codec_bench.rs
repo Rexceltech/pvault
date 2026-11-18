@@ -10,7 +10,7 @@ use pvault_codec::delta_codec::{
     DeltaDecodeContext, accumulate_record_column_counts_with_lut, decode_delta_record_with_lut,
     decode_record_to_aa_composition_with_lut,
     decode_record_to_centroid_columns_prefix_with_lut_into,
-    decode_record_to_sequence_with_lut_into, encode_delta_record,
+    decode_record_to_sequence_with_lut_into, try_encode_delta_record,
 };
 use pvault_codec::tables::{FrozenStaticCdfTables, StaticDecodeLutTables};
 use pvault_core::biophysics::AaComposition;
@@ -145,7 +145,8 @@ fn cluster_fixture() -> &'static SyntheticClusterFixture {
         let mut rans_records = Vec::with_capacity(member_count);
         let mut total_rans_bytes = 0_u64;
         for (delta, &pct_id) in deltas.iter().zip(pct_ids.iter()) {
-            let rec = encode_delta_record(tables, &centroid, &ent_bins, pct_id, delta);
+            let rec = try_encode_delta_record(tables, &centroid, &ent_bins, pct_id, delta)
+                .expect("try_encode_delta_record");
             total_rans_bytes += rec.len() as u64;
             rans_records.push(rec);
         }
@@ -212,13 +213,14 @@ fn bench_single_record_random_access(c: &mut Criterion) {
         let d0 = &fix.deltas[0];
         let pct0 = fix.pct_ids[0];
         b.iter(|| {
-            let rec = encode_delta_record(
+            let rec = try_encode_delta_record(
                 black_box(fix.tables),
                 black_box(&fix.centroid),
                 black_box(&fix.ent_bins),
                 black_box(pct0),
                 black_box(d0),
-            );
+            )
+            .expect("try_encode_delta_record");
             black_box(rec.len())
         });
     });

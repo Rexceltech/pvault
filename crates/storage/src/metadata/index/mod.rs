@@ -3199,7 +3199,7 @@ impl MetadataIndex {
         match bitmaps.len() {
             0 => RoaringBitmap::new(),
             1 => bitmaps.pop().unwrap_or_default(),
-            _ => bitmaps.symmetric_difference(),
+            _ => bitmaps.union(),
         }
     }
 
@@ -3314,7 +3314,7 @@ impl MetadataIndex {
         match bitmaps.len() {
             0 => RoaringBitmap::new(),
             1 => bitmaps.pop().unwrap_or_default(),
-            _ => bitmaps.symmetric_difference(),
+            _ => bitmaps.union(),
         }
     }
 
@@ -3880,5 +3880,69 @@ mod tests {
             Some(0x1122_3344_5566_7788u64)
         );
         assert_eq!(u64_span.get_pod(&unaligned_buf, 2), None);
+    }
+
+    #[test]
+    fn test_multi_key_ec_and_gene_prefix_bitmap_union_retains_overlapping_seq() -> anyhow::Result<()>
+    {
+        use crate::metadata::{CsrStringSpool, HeaderPageCodec, StreamingMetadataBuilder};
+
+        let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Zstd);
+        builder.push_sequence(
+            "SEQ0",
+            "Kinase OS=Homo sapiens OX=9606 GN=BRCA1 EC=2.4.1.15",
+            TaxId::new(9606),
+            None,
+            100,
+        )?;
+        builder.push_sequence(
+            "SEQ1",
+            "Kinase OS=Homo sapiens OX=9606 GN=BRCA2 EC=2.4.1.16",
+            TaxId::new(9606),
+            None,
+            100,
+        )?;
+        builder.push_sequence(
+            "SEQ2",
+            "Kinase OS=Homo sapiens OX=9606 GN=BRCA2 EC=2.4.1.16",
+            TaxId::new(9606),
+            None,
+            100,
+        )?;
+        let mut raw = builder.finish(CsrStringSpool::new())?;
+
+        let mut bm_12 = Vec::new();
+        RoaringBitmap::from_iter([1u32, 2u32]).serialize_into(&mut bm_12)?;
+        let mut bm_01 = Vec::new();
+        RoaringBitmap::from_iter([0u32, 1u32]).serialize_into(&mut bm_01)?;
+        assert_eq!(bm_12.len(), bm_01.len());
+
+        let mut patched = 0usize;
+        for pos in 0..=raw.len().saturating_sub(bm_12.len()) {
+            if raw[pos..pos + bm_12.len()] == bm_12[..] {
+                raw[pos..pos + bm_01.len()].copy_from_slice(&bm_01);
+                patched += 1;
+            }
+        }
+        assert!(
+            patched >= 2,
+            "expected gene BRCA2 and EC 2.4.1.16 bitmaps to be patched, got {patched}"
+        );
+
+        let idx = MetadataIndex::from_owned_bytes(Bytes::from(raw))?;
+        let ec_hits = idx.bitmap_for_ec_prefix("2.4", None);
+        assert!(
+            ec_hits.contains(0),
+            "SeqId(0) indexed under both EC 2.4.1.15 and 2.4.1.16 must be retained"
+        );
+        assert_eq!(ec_hits.iter().collect::<Vec<_>>(), vec![0, 1]);
+
+        let gene_hits = idx.bitmap_for_gene_prefix("BRCA", None);
+        assert!(
+            gene_hits.contains(0),
+            "SeqId(0) indexed under both BRCA1 and BRCA2 must be retained"
+        );
+        assert_eq!(gene_hits.iter().collect::<Vec<_>>(), vec![0, 1]);
+        Ok(())
     }
 }
