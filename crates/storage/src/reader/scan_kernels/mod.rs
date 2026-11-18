@@ -1661,21 +1661,6 @@ where
     local_runs.into_bitmap()
 }
 
-/// Reduces a vector of pairwise-disjoint `RoaringBitmap` shards ordered by ascending `SeqId`
-/// into a single `RoaringBitmap` via `roaring::MultiOps::symmetric_difference` (`INV-MONOTONIC-SHARD-REDUCE`).
-///
-/// Because the shards cover mutually disjoint sequence ID intervals (`S_i \cap S_j = \emptyset`),
-/// their symmetric difference is mathematically identical to their union while preserving iterator
-/// order and appending containers at the tail in amortized $O(1)$ without $O(C)$ cardinality scans
-/// or $O(K \cdot M)$ front-insertion container shifts.
-#[cfg(test)]
-#[inline]
-fn reduce_disjoint_roaring_shards(shards: Vec<RoaringBitmap>) -> RoaringBitmap {
-    shards
-        .into_iter()
-        .fold(RoaringBitmap::new(), merge_disjoint_roaring_pair)
-}
-
 /// Merges two disjoint `RoaringBitmap` shards (`lhs` and `rhs` with strictly non-overlapping
 /// value ranges or disjoint sets) while avoiding quadratic `Vec::insert` shifts on non-overlapping
 /// container keys (`INV-DISJOINT-SHARD-MERGE-2`).

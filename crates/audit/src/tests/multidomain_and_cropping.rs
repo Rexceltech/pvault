@@ -1,0 +1,1049 @@
+use super::super::chain_eval::scan_sequence_motifs_with_projected_3di;
+use super::super::projection::AtomConstructProjection;
+use super::super::*;
+use super::fixtures::*;
+use pvault_core::biophysics::{
+    ConstructCompartmentIntent, ConstructDiagnosticSeverity, ConstructPreFlightStatus,
+    compute_soluble_core_crop,
+};
+use pvault_core::types::{CentroidColSpan1, ClusterId, Pos1, Residue, TopologyMode};
+use pvault_query::reader::{ClusterSelector, VaultReader};
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
+use std::io::Cursor;
+use std::sync::Arc;
+
+#[test]
+fn step1_cropped_inserts_pass_and_synthetic_tag_cassettes_do_not_pollute_liabilities() {
+    let (_tmp, svc, _seqs) = build_polymorphic_audit_test_service();
+    let domain = "KTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+
+    // 1. Cropped cytosolic inserts starting with 'G' or destabilizing 'K' emit Info (Status::Pass)
+    for lead in ["G", "K"] {
+        let cropped_insert = format!(">cropped_{lead}\n{lead}{domain}");
+        let rep = svc
+            .audit_construct(&ConstructAuditQuery::new(&cropped_insert))
+            .expect("cropped insert audit");
+        assert_eq!(
+            rep.status,
+            ConstructPreFlightStatus::Pass,
+            "Cropped cytosolic insert ({lead}...) must Pass without Warning taint: {:?}",
+            rep.diagnostics
+        );
+        assert!(rep.diagnostics.iter().any(|d| {
+            d.code == "MISSING_INITIATOR_MET" && d.severity == ConstructDiagnosticSeverity::Info
+        }));
+    }
+
+    // 2. Retained 3xFLAG (contains DG) + Twin-Strep (contains GGGSGGGSGGS): zero false liabilities/linkers
+    let retained_tags = format!(
+        ">retained_3xflag_twinstrep\nMDYKDHDGDYKDHDIDYKDDDDKGGSM{domain}SAWSHPQFEKGGGSGGGSGGSAWSHPQFEK"
+    );
+    let rep_ret = svc
+        .audit_construct(&ConstructAuditQuery::new(&retained_tags))
+        .expect("retained tags audit");
+    let ch_ret = &rep_ret.chains[0];
+    assert_eq!(ch_ret.cleavage_profile.protease_site, None);
+    let ret_core = ch_ret
+        .cleavage_profile
+        .target_core_span
+        .expect("target_core_span");
+    assert!(
+        ch_ret
+            .chemical_liabilities
+            .iter()
+            .all(|s| { s.pos_1based >= ret_core.start() && s.pos_1based <= ret_core.end() }),
+        "3xFLAG DG (pos 8) must be excluded while preserving in-core DG (pos 68): {:?}",
+        ch_ret.chemical_liabilities
+    );
+    assert_eq!(ch_ret.chemical_liabilities.len(), 1);
+    assert!(
+        ch_ret.inter_domain_linkers.is_empty(),
+        "Twin-Strep GGGS spacer must be excluded from inter_domain_linkers: {:?}",
+        ch_ret.inter_domain_linkers
+    );
+    assert!(
+        rep_ret
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "RETAINED_AFFINITY_TAG_DETECTED")
+    );
+
+    // 3. TEV P1' = Gln (ENLYFQ|Q) fires CLEAVABLE_TAG_DETECTED + NEO_NTERM_PYROGLUTAMATE Warning
+    let tev_pyro = format!(">his_tev_gln\nMHHHHHHSSGENLYFQQ{domain}");
+    let rep_pyro = svc
+        .audit_construct(&ConstructAuditQuery::new(&tev_pyro))
+        .expect("tev pyroglutamate audit");
+    assert!(
+        rep_pyro
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "CLEAVABLE_TAG_DETECTED")
+    );
+    assert!(rep_pyro.diagnostics.iter().any(|d| {
+        d.code == "NEO_NTERM_PYROGLUTAMATE" && d.severity == ConstructDiagnosticSeverity::Warning
+    }));
+
+    // 4. Coil-bleed invariance: MHHHHHHGGGGS spacer adjacent to helical/ordered N-terminal NS must not bleed coil propensity
+    let ordered_ns_core = "NSLLLLKLLLLAAAKAAALAAAK";
+    let rep_untagged_ns = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">untagged_ns\n{ordered_ns_core}"
+        )))
+        .expect("untagged NS audit");
+    let rep_tagged_ns = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">his_ggggs_ns\nMHHHHHHGGGGS{ordered_ns_core}"
+        )))
+        .expect("His-GGGGS NS audit");
+    assert_eq!(rep_untagged_ns.chains[0].chemical_liabilities.len(), 0);
+    assert_eq!(
+        rep_tagged_ns.chains[0].chemical_liabilities.len(),
+        0,
+        "GGGGS spacer must not bleed coil propensity into target_core N-terminus: {:?}",
+        rep_tagged_ns.chains[0].chemical_liabilities
+    );
+
+    // 5. Pre-slice capacity invariance: 3xFLAG (containing DG) before 16 target_core NG sites retains all 16 NG sites
+    let sixteen_ng_core = format!("{}KTAYIAKQRQISFVK", "GGSNG".repeat(16));
+    let rep_16ng = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">flag3x_16ng\nMDYKDHDGDYKDHDIDYKDDDDKGGSM{sixteen_ng_core}"
+        )))
+        .expect("3xFLAG + 16 NG audit");
+    let ch_16ng = &rep_16ng.chains[0];
+    assert_eq!(ch_16ng.chemical_liabilities.len(), 16);
+    let ng_core = ch_16ng
+        .cleavage_profile
+        .target_core_span
+        .expect("target_core_span");
+    assert!(
+        ch_16ng
+            .chemical_liabilities
+            .iter()
+            .all(|s| s.motif == "NG" && s.pos_1based >= ng_core.start())
+    );
+}
+
+#[test]
+fn step1_masked_signal_peptide_behind_cytosolic_tag_emits_exact_span_and_misordered_warning() {
+    let (_tmp, svc, _seqs) = build_polymorphic_audit_test_service();
+    let domain = "KTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    // 1..=17 His6-TEV + 18..=33 secretory signal peptide + globular domain
+    let masked_sp_seq = format!(">his_tev_masked_sp\nMHHHHHHSSGENLYFQGMKTIIALSYIFCLVFADDE{domain}");
+
+    let rep_cyto = svc
+        .audit_construct(&ConstructAuditQuery::new(&masked_sp_seq))
+        .expect("masked SP cytosolic audit");
+    let sp_diag = rep_cyto
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SIGNAL_PEPTIDE_IN_CYTOSOLIC")
+        .expect("SIGNAL_PEPTIDE_IN_CYTOSOLIC must fire on masked SP");
+    assert_eq!(sp_diag.severity, ConstructDiagnosticSeverity::Warning);
+    assert_eq!(sp_diag.span, Some(cspan(18, 33)));
+
+    let mut q_sec = ConstructAuditQuery::new(&masked_sp_seq);
+    q_sec.intent = ConstructCompartmentIntent::Secreted;
+    let rep_sec = svc
+        .audit_construct(&q_sec)
+        .expect("masked SP secreted audit");
+    assert!(
+        rep_sec.diagnostics.iter().any(|d| {
+            d.code == "MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE"
+                && d.severity == ConstructDiagnosticSeverity::Warning
+                && d.span == Some(cspan(1, 33))
+        }),
+        "Upstream tag before SP under Secreted intent must emit MISORDERED_TAG_BEFORE_SIGNAL_PEPTIDE: {:?}",
+        rep_sec.diagnostics
+    );
+    assert!(
+        !rep_sec
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SIGNAL_PEPTIDE_DETECTED"),
+        "Misordered tag before SP must NOT emit Pass SIGNAL_PEPTIDE_DETECTED"
+    );
+
+    // Unpartitionable SP + MultiPassTM + C-His6 under Membrane intent keeps crop_applied == false and TERMINAL_BOUNDARY_CAP_PASS
+    let multipass_tm_fasta = ">sp_multipass_chis\nMKTIIALSYIFCLVFAKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLLLLLLLLLLLLLLLLLLLLLKDDKLEHHHHHH";
+    let mut q_mem = ConstructAuditQuery::new(multipass_tm_fasta);
+    q_mem.intent = ConstructCompartmentIntent::Membrane;
+    let rep_mem = svc
+        .audit_construct(&q_mem)
+        .expect("SP + MultiPassTM + C-His6 Membrane audit");
+    assert!(!rep_mem.chains[0].soluble_core_crop.crop_applied);
+    assert!(
+        rep_mem
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "TERMINAL_BOUNDARY_CAP_PASS"),
+        "Membrane multi-pass TM construct with unpartitionable fallback must preserve TERMINAL_BOUNDARY_CAP_PASS: {:?}",
+        rep_mem.diagnostics
+    );
+}
+
+#[test]
+fn wave0_critical1_c42s_and_equal_length_crop_tag_projection_witness() {
+    let pi = std::f32::consts::PI;
+    // Trace B: 60-aa WT chain with Cys at 1-based 42 and 48; construct mutates C42S (equal length 60 == 60).
+    let wt_str = "KTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDCTQDNLCPAEKAVQVKVKA";
+    assert_eq!(wt_str.len(), 60);
+    assert_eq!(wt_str.as_bytes()[41], b'C');
+    assert_eq!(wt_str.as_bytes()[47], b'C');
+    let wt_seq: Vec<Residue> = wt_str.bytes().filter_map(Residue::from_ascii).collect();
+    let mut c42s_seq = wt_seq.clone();
+    c42s_seq[41] = Residue::S;
+
+    let angles_60 = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); wt_seq.len()];
+    let atoms_60 = pvault_3d::nerf::synthesize_ideal_backbone(&wt_seq, &angles_60);
+    let wt_p3d = build_synthetic_precomputed_3d(&wt_seq, atoms_60, None);
+
+    let proj_c42s = AtomConstructProjection::build(&wt_p3d, &c42s_seq);
+    assert!(
+        !proj_c42s.is_identity,
+        "C42S substitution must never claim exact sequence identity"
+    );
+    let surf_c42s = crate::AuditSvc::<LocalMmapStorage>::compute_chain_3d_surface_and_contacts(
+        Some(&wt_p3d),
+        pvault_core::types::PolypeptideSlice::full_length(&c42s_seq),
+        ConstructCompartmentIntent::Cytosolic,
+        &[],
+    );
+    let audit_c42s = surf_c42s.surface_audit.expect("surface audit");
+    assert!(
+        audit_c42s
+            .exposed_free_cysteines
+            .iter()
+            .all(|c| c.residue_1based.get() != 42),
+        "Mutated C42S residue 42 must never appear in exposed_free_cysteines: {:?}",
+        audit_c42s.exposed_free_cysteines
+    );
+    assert!(
+        audit_c42s
+            .disulfide_pairs
+            .iter()
+            .all(|p| p.res_i_1based.get() != 42 && p.res_j_1based.get() != 42),
+        "Mutated C42S residue 42 must never appear in disulfide_pairs: {:?}",
+        audit_c42s.disulfide_pairs
+    );
+
+    // Trace A: 80-aa WT (`20-aa N-leader + 60-aa core`) vs 80-aa construct (`60-aa core + 20-aa C-tag`).
+    let n20 = "MSVGLSLLLPLSGRTFLLLL";
+    let c20 = "GGSGGSGGSGGSGGSHHHHH";
+    let wt_80_seq: Vec<Residue> = format!("{n20}{wt_str}")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let construct_80_seq: Vec<Residue> = format!("{wt_str}{c20}")
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    assert_eq!(wt_80_seq.len(), 80);
+    assert_eq!(construct_80_seq.len(), 80);
+
+    let angles_80 = vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); 80];
+    let atoms_80 = pvault_3d::nerf::synthesize_ideal_backbone(&wt_80_seq, &angles_80);
+    let mut p3d_80 = build_synthetic_precomputed_3d(&wt_80_seq, atoms_80, None);
+    p3d_80.resolved_3d.states_3di = Some(vec![pvault_core::types::State3Di::S0; 80]);
+
+    let proj_crop_tag = AtomConstructProjection::build(&p3d_80, &construct_80_seq);
+    assert!(!proj_crop_tag.is_identity);
+    assert_eq!(proj_crop_tag.atom_to_construct[0], None);
+    assert_eq!(proj_crop_tag.atom_to_construct[19], None);
+    assert_eq!(proj_crop_tag.atom_to_construct[20], Some(0));
+    assert_eq!(proj_crop_tag.atom_to_construct[79], Some(59));
+
+    let rebased_motifs = scan_sequence_motifs_with_projected_3di(
+        pvault_core::types::PolypeptideSlice::cropped(&construct_80_seq),
+        Some(&p3d_80),
+        Some(&proj_crop_tag),
+    );
+    for m in rebased_motifs.iter().filter(|m| m.is_3di) {
+        for sp in &m.spans {
+            assert!(
+                sp.end_1based() <= 60,
+                "3Di motif span {sp:?} on 80-aa cropped+tagged construct must rebase into 1..=60 core"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave0_critical5_pdom_tagged_two_domain_linker_and_cropped_fail_closed() {
+    let dom1 = "KTAYIAKQRQISFVKSHFSRQLEER"; // 25 aa
+    let linker = "SNATAPASN"; // 9 aa natural inter-domain connector (canonical 26..=34)
+    let dom2 = "LGLIEVQAPILSRVGDGTQDNLSGA"; // 25 aa (canonical 35..=59)
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DomA\n#=GF AC PF91001.1\nP77777_HUMAN/1-25 {dom1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID DomB\n#=GF AC PF91002.1\nP77777_HUMAN/35-59 {dom2}\n//\n"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("pdom_linker_wave0.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+        .expect("stockholm ingest");
+    writer.finish(&vault_path).expect("finish vault");
+
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let svc = VaultService::new(Arc::clone(&reader));
+
+    // Prepend 28-aa His6-TEV leader -> canonical linker 26..=34 shifts by +28 to 54..=62!
+    let leader_28 = "MHHHHHHSSGVDLGTENLYFQSNATAPA";
+    assert_eq!(leader_28.len(), 28);
+    let tagged_fasta = format!(">P77777_HUMAN tagged_construct\n{leader_28}{dom1}{linker}{dom2}");
+    let rep_tagged = svc
+        .audit_construct(&ConstructAuditQuery::new(&tagged_fasta))
+        .expect("tagged 2-domain audit");
+    assert_eq!(rep_tagged.chains[0].inter_domain_linkers.len(), 1);
+    let lnk = &rep_tagged.chains[0].inter_domain_linkers[0];
+    assert_eq!(lnk.span, cspan(54, 62));
+    assert_eq!(lnk.sequence.len(), 9);
+    assert_eq!(rep_tagged.chains[0].domains.len(), 2);
+    assert_eq!(rep_tagged.chains[0].domains[0].span, cspan(29, 53));
+    assert_eq!(rep_tagged.chains[0].domains[0].label, "PF91001");
+    assert_eq!(
+        rep_tagged.chains[0].domains[0].source,
+        ConstructDomainSource::PfamPdom
+    );
+    assert_eq!(rep_tagged.chains[0].domains[1].span, cspan(63, 87));
+    assert_eq!(rep_tagged.chains[0].domains[1].label, "PF91002");
+    assert_eq!(
+        rep_tagged.chains[0].domains[1].source,
+        ConstructDomainSource::PfamPdom
+    );
+
+    // Cropping construct to only Domain 1 (`leader_28 + dom1`) fails closed -> 0 linkers, 1 Pfam domain!
+    let single_dom_fasta = format!(">P77777_HUMAN dom1_only\n{leader_28}{dom1}");
+    let rep_single = svc
+        .audit_construct(&ConstructAuditQuery::new(&single_dom_fasta))
+        .expect("single-domain cropped audit");
+    assert!(
+        rep_single.chains[0].inter_domain_linkers.is_empty(),
+        "Single-domain cropped construct must fail closed with empty inter_domain_linkers: {:?}",
+        rep_single.chains[0].inter_domain_linkers
+    );
+    assert_eq!(rep_single.chains[0].domains.len(), 1);
+    assert_eq!(rep_single.chains[0].domains[0].span, cspan(29, 53));
+    assert_eq!(rep_single.chains[0].domains[0].label, "PF91001");
+    assert_eq!(
+        rep_single.chains[0].domains[0].source,
+        ConstructDomainSource::PfamPdom
+    );
+}
+
+#[test]
+fn wave0_high2_high3_cofactor_contact_projection_and_dms_frame_parity() {
+    let (_tmp, svc, seqs) = build_polymorphic_audit_test_service();
+
+    // 1. HIGH-2: 3D chain with 5-aa N-terminal overhang before 10-aa centroid shifts atom contact 7 -> centroid col 2,
+    // and drops overhang contact 2.
+    let centroid: Vec<Residue> = "KTAYIAKQRQ"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let atom_chain: Vec<Residue> = "HHHHHKTAYIAKQRQ"
+        .bytes()
+        .filter_map(Residue::from_ascii)
+        .collect();
+    let mapped_contacts = pvault_query::reader::project_model_atom_contacts_to_centroid_cols(
+        &atom_chain,
+        &centroid,
+        &[2, 7],
+    );
+    assert_eq!(
+        mapped_contacts,
+        vec![pvault_core::types::coords::CentroidCol0::new(2).expect("col 2")]
+    );
+
+    // 2. HIGH-3: Cluster-only `audit_construct` (`fasta_or_seq == ""`) uses `coordinate_frame == Centroid`.
+    let mut q_cluster_only = ConstructAuditQuery::new("");
+    q_cluster_only.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).expect("cid")));
+    q_cluster_only.dms_span = Some(cspan(1, 8));
+    let rep_cluster = svc
+        .audit_construct(&q_cluster_only)
+        .expect("cluster-only DMS audit");
+    let dms_cluster = rep_cluster.dms_window.expect("cluster-only dms_window");
+    assert_eq!(
+        dms_cluster.coordinate_frame(),
+        pvault_query::reader::DmsCoordinateFrame::Centroid
+    );
+    assert_eq!(
+        dms_cluster.target,
+        pvault_core::epistasis::DmsWindowTarget::Centroid {
+            span: CentroidColSpan1::from_raw_1based(1, 8).expect("1..=8")
+        }
+    );
+    assert_eq!(
+        dms_cluster.centroid_span,
+        CentroidColSpan1::from_raw_1based(1, 8)
+    );
+    assert!(
+        dms_cluster
+            .top_single_mutants
+            .iter()
+            .all(|m| m.construct_pos.is_none())
+    );
+
+    // 3. HIGH-3: Construct-native `audit_construct` with 17-aa His6-TEV N-tag + 24-aa cluster member:
+    // Window [1, 24] skips 1..=17 tag overhang and projects 18..=24 onto centroid columns 1..=7!
+    let tagged_member = format!("MHHHHHHSSGENLYFQG{}", seqs[0]);
+    let mut q_tagged = ConstructAuditQuery::new(&tagged_member);
+    q_tagged.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).expect("cid")));
+    q_tagged.dms_span = Some(cspan(1, 24));
+    let rep_tagged = svc
+        .audit_construct(&q_tagged)
+        .expect("construct-native DMS audit");
+    let dms_tagged = rep_tagged.dms_window.expect("construct-native dms_window");
+    assert_eq!(
+        dms_tagged.coordinate_frame(),
+        pvault_query::reader::DmsCoordinateFrame::Construct
+    );
+    assert_eq!(
+        dms_tagged.target,
+        pvault_core::epistasis::DmsWindowTarget::Construct { span: cspan(1, 24) }
+    );
+    assert_eq!(
+        dms_tagged.centroid_span,
+        CentroidColSpan1::from_raw_1based(1, 7)
+    );
+    assert_eq!(dms_tagged.window_cols, 7);
+    for m in &dms_tagged.top_single_mutants {
+        let cpos_val = m
+            .construct_pos
+            .expect("construct-native mutant must carry construct_pos")
+            .get();
+        assert!(
+            (18..=24).contains(&cpos_val),
+            "got construct_pos={cpos_val}"
+        );
+        assert_eq!(cpos_val - 17, m.centroid_col.get());
+    }
+
+    // 4. Tag-only DMS window (`1..=17`) has `window_cols == 0` and `centroid_span == None`!
+    let mut q_tag_only = ConstructAuditQuery::new(&tagged_member);
+    q_tag_only.cluster_selector = Some(ClusterSelector::ById(ClusterId::new(0).expect("cid")));
+    q_tag_only.dms_span = Some(cspan(1, 17));
+    let rep_tag_only = svc
+        .audit_construct(&q_tag_only)
+        .expect("tag-only DMS audit");
+    let dms_tag_only = rep_tag_only.dms_window.expect("tag-only dms_window");
+    assert_eq!(
+        dms_tag_only.coordinate_frame(),
+        pvault_query::reader::DmsCoordinateFrame::Construct
+    );
+    assert_eq!(dms_tag_only.window_cols, 0);
+    assert_eq!(dms_tag_only.centroid_span, None);
+    assert!(dms_tag_only.top_single_mutants.is_empty());
+}
+
+#[test]
+fn wave1_high4_cropped_pross_variant_rebase_and_wt_guard() {
+    // Cropped `pross_aggressive` variant drops tail mutations/Cys, rebases core mutations to 1..=L_variant,
+    // recomputes `predicted_delta_sap_8a`, and rejects `pos == 0` or mismatched `wt_aa`.
+    let raw_50 = "GGGGCGGGGGKTAYIAKQRQLSFVCSHFSRQLEERLGLIEGGGGGGGGGG";
+    assert_eq!(raw_50.len(), 50);
+    let raw_residues: Vec<Residue> = raw_50.bytes().filter_map(Residue::from_ascii).collect();
+    assert_eq!(raw_residues[4], Residue::C); // 1-based 5 (in excised N-tail)
+    assert_eq!(raw_residues[20], Residue::L); // 1-based 21 (core)
+    assert_eq!(raw_residues[24], Residue::C); // 1-based 25 (core)
+    let mut crop = compute_soluble_core_crop(pvault_core::types::PolypeptideSlice::full_length(
+        &raw_residues,
+    ));
+    crop.crop_applied = true;
+    crop.recommended_span = Some(cspan(11, 40));
+    let surf = ChainSurfaceAuditDto {
+        max_sap_8a: 1.8,
+        surface_aggregation_patches: Vec::new(),
+        surface_aggregation_patch_total_count: 0,
+        folded_surface_residues_count: 30,
+        disulfide_pairs: Vec::new(),
+        exposed_free_cysteines: vec![
+            pvault_3d::ExposedFreeCysDto {
+                residue_1based: cpos(5),
+                hse_up: 2,
+                coord_8a: 3,
+            },
+            pvault_3d::ExposedFreeCysDto {
+                residue_1based: cpos(25),
+                hse_up: 2,
+                coord_8a: 3,
+            },
+        ],
+        exposed_free_cysteines_total_count: 2,
+        buried_free_cysteines_count: 0,
+        metal_coordinated_cysteines_count: 0,
+        metal_coordinated_residues: Vec::new(),
+        electrostatic_patches: Vec::new(),
+        electrostatic_patch_total_count: 0,
+        dipole_moment_debye: 0.0,
+        dipole_per_100aa: 0.0,
+        high_viscosity_dipole_risk: false,
+        isoelectric_point_3d: Some(7.1),
+        protected_interface_residues_count: 0,
+    };
+    let mk_mut = |pos: u16, wt: char, tgt: char, dsap: f32| pvault_3d::ProssRescueMutationDto {
+        position_1based: cpos(pos),
+        wt_aa: wt,
+        target_aa: tgt,
+        wt_sap_8a: 1.5,
+        predicted_delta_sap_8a: dsap,
+        pssm_log2_odds: 1.8,
+        homolog_freq_pct: 55,
+        shannon_entropy_bits: 1.6,
+    };
+    let rescue = pvault_query::service::ConstructRescueReportDto {
+        n_degron_audit: pvault_core::biophysics::evaluate_n_degron_audit(&raw_residues),
+        pross_rescue_mutations: vec![
+            mk_mut(1, 'G', 'S', -0.5),
+            mk_mut(5, 'G', 'D', -0.4),
+            mk_mut(21, 'L', 'E', -0.75),
+            mk_mut(22, 'W', 'K', -0.6),
+        ],
+        serp_patches: Vec::new(),
+        rescue_note: None,
+    };
+    let panel = crate::variants::synthesize_variant_panel_from_components(
+        "test_crop_rebase",
+        &raw_residues,
+        &crop,
+        Some(&surf),
+        Some(&rescue),
+    );
+    let aggr = panel
+        .iter()
+        .find(|v| v.variant_id == "pross_aggressive")
+        .expect("pross_aggressive must be synthesized");
+    assert_eq!(aggr.sequence.len(), 30);
+    assert_eq!(aggr.crop_span, cspan(11, 40));
+    assert_eq!(aggr.mutations_applied, vec!["L11E".to_owned()]);
+    assert_eq!(aggr.sequence.as_bytes()[10], b'E');
+    assert!((aggr.predicted_delta_sap_8a - (-0.75)).abs() < 1e-5);
+    assert_eq!(aggr.remaining_exposed_free_cys, 1);
+}
+
+#[test]
+fn wave1_high10_and_low3_pairs_1based_and_secreted_sp_cys() {
+    assert!(
+        VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("0:5").is_err(),
+        "0-based residue contact pair must be rejected"
+    );
+    let ok_pairs =
+        VaultService::<LocalMmapStorage>::parse_residue_contact_pairs("1:5").expect("1:5 valid");
+    assert_eq!(ok_pairs.len(), 1);
+    assert_eq!(ok_pairs[0].r1.get(), 1);
+    assert_eq!(ok_pairs[0].r2.get(), 5);
+
+    // 3. LOW-3: Secreted construct with 16-aa signal peptide containing 1 Cys (`MKTIIALSYIFCLVFA`) + mature 2-Cys core
+    // + leader N-X-S/T sequon (`MKNTSIALSYIFCLVFA` if N-T-S in leader): verify mature even-Cys (2) suppresses ODD_CYSTEINE_COUNT_SECRETED!
+    let (_tmp, svc, _seqs) = build_polymorphic_audit_test_service();
+    let sp_1cys_mature_2cys =
+        ">secreted_sp_cys\nMKTIIALSYIFCLVFADDEKTAYIAKQRQICFVKSHFSRQLEERLGLICVQAPILSRVG";
+    let mut q_sec = ConstructAuditQuery::new(sp_1cys_mature_2cys);
+    q_sec.intent = ConstructCompartmentIntent::Secreted;
+    let rep_sec = svc
+        .audit_construct(&q_sec)
+        .expect("secreted SP + 2 mature Cys audit");
+    assert!(rep_sec.chains[0].has_signal_peptide);
+    assert_eq!(rep_sec.chains[0].cys_count, 3);
+    assert!(
+        !rep_sec
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
+        "Cleaved signal-peptide Cys must not trigger ODD_CYSTEINE_COUNT_SECRETED when mature domain has 2 Cys: {:?}",
+        rep_sec.diagnostics
+    );
+}
+
+#[test]
+fn wave4a_multidomain_chimera_audits_secondary_domain_violations_in_construct_frame() {
+    use std::fmt::Write as _;
+
+    // DomA = 90 aa (Cluster 0), DomB = 60 aa (Cluster 1) with ultraconserved catalytic His-Trp-Asp core at cols 40..60
+    let dom_a_base =
+        b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQTLGQHDFSAGE";
+    let dom_b_base = b"QVRLSPLHSVYVDQWDWERVMGDGERQFSTLKSTVEAIWAHWDKATEAAVSEEFGLAPFL";
+    assert_eq!(dom_a_base.len(), 90);
+    assert_eq!(dom_b_base.len(), 60);
+    let alt_aas = *b"VLISTNQKREDF";
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID ChimeraDomA\n#=GF AC PF30001.1\n");
+    for row in 0..24usize {
+        let mut s = dom_a_base.to_vec();
+        for col in 0..36usize {
+            if row > 0 && (row + col) % 3 == 1 {
+                s[col] = alt_aas[(row + col) % alt_aas.len()];
+            }
+        }
+        let _ = writeln!(
+            sto,
+            "DOMA_{row:02}/1-90 {}",
+            std::str::from_utf8(&s).unwrap()
+        );
+    }
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID ChimeraDomB\n#=GF AC PF30002.1\n");
+    for row in 0..24usize {
+        let mut s = dom_b_base.to_vec();
+        for col in 0..24usize {
+            if row > 0 && (row + col) % 3 == 1 {
+                s[col] = alt_aas[(row + col) % alt_aas.len()];
+            }
+        }
+        let _ = writeln!(
+            sto,
+            "DOMB_{row:02}/1-60 {}",
+            std::str::from_utf8(&s).unwrap()
+        );
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("chimera_audit.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("ingest");
+    writer.finish(&vault_path).expect("finish");
+    let svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    ));
+
+    // Construct: WT DomA (1..=90) + 10-aa linker (91..=100) + mutated DomB (101..=160, mutating ultraconserved H41->G, W42->G at construct pos 141, 142)
+    let mut dom_b_mut = dom_b_base.to_vec();
+    assert_eq!(dom_b_mut[40], b'H');
+    assert_eq!(dom_b_mut[41], b'W');
+    dom_b_mut[40] = b'G';
+    dom_b_mut[41] = b'G';
+    let chimera = format!(
+        ">chimera_ab\n{}GGGGSGGGGS{}",
+        std::str::from_utf8(dom_a_base).unwrap(),
+        std::str::from_utf8(&dom_b_mut).unwrap()
+    );
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&chimera))
+        .expect("chimera audit");
+    let ch = &rep.chains[0];
+    // Primary cluster metadata stays anchored to higher-scoring DomA (Cluster 0)
+    assert_eq!(ch.cluster_id, Some(0));
+    assert_eq!(ch.family_name.as_deref(), Some("PF30001"));
+    // Secondary DomB ultraconserved violations must be surfaced in pure 1-based construct coordinates (141 / 142)!
+    assert!(
+        ch.violations
+            .iter()
+            .any(|v| v.query_pos_1based.map(Pos1::get) == Some(141)
+                || v.query_pos_1based.map(Pos1::get) == Some(142)),
+        "Expected DomB ultraconserved violation at construct pos 141/142, got: {:?}",
+        ch.violations
+    );
+    let evo_diag = rep
+        .diagnostics
+        .iter()
+        .find(|d| {
+            d.code == "ULTRACONSERVED_VIOLATION"
+                || d.code == "CONSERVED_COLUMN_VIOLATION"
+                || d.code == "CONSERVED_CLADE_DIVERGENCE_INFO"
+        })
+        .expect("DomB conserved column violation diagnostic must be emitted");
+    let span = evo_diag.span.expect("construct span");
+    assert!(
+        span.start_1based() >= 101 && span.start_1based() <= 160,
+        "Diagnostic span {span:?} must be in Domain 2 construct coordinates (101..=160), never Domain 4 centroid col (41/42)"
+    );
+}
+
+#[test]
+fn wave4a_tandem_repeat_interval_isolation_detects_second_repeat_without_double_counting() {
+    use std::fmt::Write as _;
+
+    let rep_base = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYHWDKATEAAVSEEFGL";
+    assert_eq!(rep_base.len(), 56);
+    let alt_aas = *b"VLISTNQKREDF";
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID TandemRep\n#=GF AC PF30003.1\n");
+    for row in 0..24usize {
+        let mut s = rep_base.to_vec();
+        for col in 0..22usize {
+            if row > 0 && (row + col) % 3 == 1 {
+                s[col] = alt_aas[(row + col) % alt_aas.len()];
+            }
+        }
+        let _ = writeln!(
+            sto,
+            "TREP_{row:02}/1-56 {}",
+            std::str::from_utf8(&s).unwrap()
+        );
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("tandem_audit.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("ingest");
+    writer.finish(&vault_path).expect("finish");
+    let svc = VaultService::new(Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    ));
+
+    // Repeat 1 (1..=56) is 100% WT; linker (57..=68) = 12 aa; Repeat 2 (69..=124) has a single mutation W42->G at construct pos 68 + 42 = 110!
+    let mut rep2_mut = rep_base.to_vec();
+    assert_eq!(rep2_mut[41], b'W');
+    rep2_mut[41] = b'G';
+    let construct = format!(
+        ">repeat1_wt_repeat2_mut\n{}GGGGSGGGGSGG{}",
+        std::str::from_utf8(rep_base).unwrap(),
+        std::str::from_utf8(&rep2_mut).unwrap()
+    );
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&construct))
+        .expect("tandem repeat audit");
+    let ch = &rep.chains[0];
+    assert!(
+        ch.violations
+            .iter()
+            .any(|v| v.query_pos_1based.map(Pos1::get) == Some(110)),
+        "Interval-anchored repeat evaluation must detect Repeat 2 mutation at construct pos 110: {:?}",
+        ch.violations
+    );
+    let fit = ch.construct_fitness.expect("construct_fitness");
+    assert_eq!(
+        fit.mutated_positions, 1,
+        "Repeat 1 (WT, 0 muts) + Repeat 2 (1 mut) must report mutated_positions == 1 without double-counting"
+    );
+}
+
+#[test]
+fn wave4a_mature_secreted_nglyc_and_cys_exclude_sp_and_cleaved_tags() {
+    let (_tmp, svc, _seqs) = build_polymorphic_audit_test_service();
+    // 19-aa signal peptide with internal `NTSA` sequon AND 1 Cys (`MKNTSIALSYIFCLVFAAA`)
+    // + mature secreted domain starting at pos 20 containing 2 Cys and 1 active sequon `NVTA` at 55..=58
+    // + C-terminal HRV-3C cleavage site (`LEVLFQGP`) followed by cleaved tail containing `1 Cys` + `NSTA`!
+    let sp_19 = "MKNTSIALSYIFCLVFAAA"; // 1..=19 (cleaves after 19; has NTSA at 3..=6 and Cys at 13)
+    let mature_pre = "DDEKTAYIAKQRQICFVKSHFSRQLEERLGLICVQ"; // 20..=54 (35 aa, 2 Cys)
+    let mature_nglyc = "NVTA"; // 55..=58 (active lumenal N-glyc sequon!)
+    let mature_post = "APILSRVGDGTQDQLSGAEKAVQVKVKALP"; // 59..=88 (30 aa, zero N-X-S/T sequons)
+    let hrv3c_tail = "LEVLFQGPCNSTAHHHHHH"; // 89..=107 (cleaves between Q94|G95; cleaved tail G95..=H107 has 1 Cys + NSTA + 6xHis!)
+    let full_seq =
+        format!(">sec_mature_scope\n{sp_19}{mature_pre}{mature_nglyc}{mature_post}{hrv3c_tail}");
+
+    let mut q = ConstructAuditQuery::new(&full_seq);
+    q.intent = ConstructCompartmentIntent::Secreted;
+    let rep = svc
+        .audit_construct(&q)
+        .expect("mature secreted scope audit");
+    let ch = &rep.chains[0];
+    assert_eq!(ch.signal_peptide_cleavage_pos, Some(cpos(19)));
+    // Raw construct has 4 Cys (1 in SP + 2 in mature + 1 in cleaved C-tail), but mature lumenal slice has 2 Cys (even)!
+    assert_eq!(ch.cys_count, 4);
+    assert!(
+        !rep.diagnostics
+            .iter()
+            .any(|d| d.code == "ODD_CYSTEINE_COUNT_SECRETED"),
+        "SP Cys and cleaved C-terminal tag Cys must be excluded from mature secreted Cys parity: {:?}",
+        rep.diagnostics
+    );
+    let nglyc_diag = rep
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "SECRETED_N_GLYCOSYLATION")
+        .expect("Mature sequon at 55..=58 must be reported");
+    assert_eq!(
+        nglyc_diag.span,
+        Some(cspan(55, 58)),
+        "Only mature sequon [55, 58] must survive (excluding SP 3..=6 and cleaved C-tail): {nglyc_diag:?}"
+    );
+    assert!(
+        nglyc_diag
+            .message
+            .contains("1 N-linked glycosylation sequon"),
+        "Expected exactly 1 active mature sequon, got: {}",
+        nglyc_diag.message
+    );
+}
+
+#[test]
+fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
+    use super::super::chain_eval::{MultiDomainFitnessAccumulator, compute_domain_cover_windows};
+    use pvault_core::epistasis::{ConstructFitnessSummary, MutationalEffectClass};
+    use pvault_core::types::{ClusterId, SeqId, SequenceDelta};
+
+    // 1) Permutation invariance across [Destabilizing, Beneficial] and [WT, Beneficial]
+    let destab = ConstructFitnessSummary {
+        mutated_positions: 1,
+        delta_e_indep: -1.3,
+        delta_e_epistatic: 0.0,
+        delta_e_total: -1.3,
+        effect_class: MutationalEffectClass::Destabilizing,
+    };
+    let benef = ConstructFitnessSummary {
+        mutated_positions: 1,
+        delta_e_indep: 0.6,
+        delta_e_epistatic: 0.0,
+        delta_e_total: 0.6,
+        effect_class: MutationalEffectClass::Beneficial,
+    };
+    let wt = ConstructFitnessSummary::default();
+
+    let mut ab = MultiDomainFitnessAccumulator::default();
+    ab.push(destab);
+    ab.push(benef);
+    let mut ba = MultiDomainFitnessAccumulator::default();
+    ba.push(benef);
+    ba.push(destab);
+    assert_eq!(
+        ab.summary.effect_class,
+        MutationalEffectClass::Destabilizing
+    );
+    assert_eq!(ab.summary.effect_class, ba.summary.effect_class);
+
+    let mut wt_b = MultiDomainFitnessAccumulator::default();
+    wt_b.push(wt);
+    wt_b.push(benef);
+    let mut b_wt = MultiDomainFitnessAccumulator::default();
+    b_wt.push(benef);
+    b_wt.push(wt);
+    assert_eq!(wt_b.summary.effect_class, MutationalEffectClass::Beneficial);
+    assert_eq!(wt_b.summary.effect_class, b_wt.summary.effect_class);
+
+    // 2) Disjoint half-open windows + <=4 aa flank slack on odd gaps and 1..=10 aa overlaps
+    let mk_hit = |qs: u16, qe: u16, cs: u16, ce: u16, clen: u16| {
+        pvault_query::reader::TransitiveClusterHit {
+            cluster_id: ClusterId::new(0).expect("valid"),
+            centroid_seq_id: SeqId::new(1).expect("valid"),
+            alignment_score: 200,
+            bit_score: 100.0,
+            e_value: 1e-20,
+            pct_id_to_query: 50,
+            pct_id_aligned: 95,
+            core_pct_id: 95,
+            cov_query: 45,
+            cov_target: 90,
+            query_span: cspan(qs, qe),
+            centroid_span: CentroidColSpan1::from_raw_1based(cs, ce).expect("cs..=ce"),
+            centroid_len: clen,
+            member_count: 10,
+            aln_len: u32::from(qe.saturating_sub(qs).saturating_add(1)),
+            matches_1d: qe.saturating_sub(qs).saturating_add(1),
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: String::new(),
+            query_to_centroid: SequenceDelta {
+                start_pos: 0,
+                ops: Vec::new(),
+            },
+        }
+    };
+    // Odd gap (e0 = 90, next_s0 = 99) + large centroid overhang (cs = 25, clen - ce = 30)
+    let h_odd_a = mk_hit(21, 90, 25, 94, 124);
+    let h_odd_b = mk_hit(100, 160, 15, 75, 105);
+    let wins_odd = compute_domain_cover_windows(&[&h_odd_a, &h_odd_b], 180);
+    assert!(
+        wins_odd[0].1 <= wins_odd[1].0,
+        "Odd-gap windows must be strictly disjoint: {wins_odd:?}"
+    );
+    assert_eq!(wins_odd[0].0, 16, "Left flank slack must be capped at 4 aa");
+    assert_eq!(
+        wins_odd[1].1, 164,
+        "Right flank slack must be capped at 4 aa"
+    );
+
+    // 7-aa boundary overlap (1..=52 and 46..=100)
+    let h_ov_a = mk_hit(1, 52, 1, 52, 52);
+    let h_ov_b = mk_hit(46, 100, 1, 55, 55);
+    let wins_ov = compute_domain_cover_windows(&[&h_ov_a, &h_ov_b], 100);
+    assert!(
+        wins_ov[0].1 <= wins_ov[1].0,
+        "Overlapping domain cover hits must partition cleanly at a single shared cut: {wins_ov:?}"
+    );
+}
+
+fn build_wave6_three_chain_crop_service(
+    dir: &std::path::Path,
+) -> (VaultService<LocalMmapStorage>, String) {
+    use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
+
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let kinb2 = concat!(
+        "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP",
+        "LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS",
+        "WDNWKTRSRLQRSGKDFTIMKVLPSGVYEYRFIVDGQWRHAPELPLARDDAGNTFNILDL",
+        "QDYVPEDIQSISGFEPPQSPENSYSNLLLGAEDYSKEPPVVPPHLQMTLLNLPAANPDIP",
+        "SPLPRPQHVILNHLYMQKGKSGPSVVALGSTHRFLAKYVTVVLYKSLQR"
+    );
+    let flz13 = concat!(
+        "MILSKRPHLMIRKLSEMLVPRSRSAAIKPEEYTASPRSPLDLNFPSPVHSKRFGSGGVGL",
+        "GIVAALEETSNGINRHDPVRYSGRFRCPEIDLSDEEYTYVTSPNGPTKVYYNDDGFELSE",
+        "NDYRRVHKPMVTVDEPPVIERQSVRGPTEFLSSCCLCKKKLQGKDIYMYKGEMGFCSAEC",
+        "RSVQIMNDERQEQCKTQVSRNADVLSSPYAAGQRLSAGVFVF"
+    );
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FLZ1_Fam\nQ9FGQ9 {flz1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID KINB2_Fam\nQ9SCY5 {kinb2}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FLZ13_Fam\nQ8GRN0 {flz13}\n//\n"
+    );
+    let vault_path = dir.join("wave6_crop.pvault");
+    let p3d_path = dir.join("structures.p3d");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("sto");
+    writer.finish(&vault_path).expect("finish vault");
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer
+        .add_chain(build_wave6_p3d_vault_chain("Q9FGQ9", flz1, 74..=128, (0, 177)).1)
+        .expect("add flz1");
+    p3d_writer
+        .add_chain(build_wave6_p3d_vault_chain("Q9SCY5", kinb2, 73..=289, (0, 289)).1)
+        .expect("add kinb2");
+    p3d_writer
+        .add_chain(build_wave6_p3d_vault_chain("Q8GRN0", flz13, 1..=181, (0, 222)).1)
+        .expect("add flz13");
+    p3d_writer.finish(&p3d_path).expect("finish p3d");
+
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d reader"),
+    );
+    (
+        VaultService::new(reader).with_structure_vault(p3d_reader),
+        format!(">Q9FGQ9\n{flz1}\n>Q9SCY5\n{kinb2}\n>Q8GRN0\n{flz13}\n"),
+    )
+}
+
+#[test]
+fn wave6_4layer_cropper_microsnap_and_two_slice_rollup() {
+    for (state, token) in [
+        (ConstructDiagnosticState::Both, "both"),
+        (ConstructDiagnosticState::RawOnly, "raw_only"),
+        (ConstructDiagnosticState::CroppedOnly, "cropped_only"),
+    ] {
+        assert_eq!(state.as_str(), token);
+        assert_eq!(ConstructDiagnosticState::from_str_token(token), Some(state));
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (svc, fasta_3) = build_wave6_three_chain_crop_service(tmp.path());
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta_3))
+        .expect("3-chain wave6 audit");
+    assert_eq!(rep.chains.len(), 3);
+
+    let ch_flz1 = &rep.chains[0];
+    assert!(ch_flz1.soluble_core_crop.crop_applied);
+    assert_eq!(
+        ch_flz1.soluble_core_crop.recommended_span,
+        Some(cspan(66, 135))
+    );
+    let flz1_crop_buf = ch_flz1.cropped_buffer_audit.expect("cropped_buffer_audit");
+    assert!((flz1_crop_buf.active_pi - ch_flz1.buffer_audit.active_pi).abs() > 0.2);
+    assert!(rep.diagnostics.iter().any(|d| {
+        d.chain_id == Some(1)
+            && d.code == "DEAMIDATION_HOTSPOT_INFO"
+            && d.construct_state == Some(ConstructDiagnosticState::RawOnly)
+    }));
+    assert!(rep.diagnostics.iter().any(|d| {
+        d.chain_id == Some(1)
+            && d.code == "MISSING_INITIATOR_MET"
+            && d.span == Some(cspan(66, 66))
+            && d.construct_state == Some(ConstructDiagnosticState::CroppedOnly)
+    }));
+
+    let ch_kinb2 = &rep.chains[1];
+    assert_eq!(
+        ch_kinb2.soluble_core_crop.recommended_span,
+        Some(cspan(69, 289))
+    );
+    assert!(
+        ch_kinb2
+            .soluble_core_crop
+            .removed_functional_motifs
+            .iter()
+            .any(|m| m.motif_id == "myristoylation_n_gly" && m.span == cspan(1, 7))
+    );
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| { d.chain_id == Some(2) && d.code == "CROP_EXCISES_FUNCTIONAL_MOTIF" })
+    );
+
+    let ch_flz13 = &rep.chains[2];
+    assert_eq!(
+        ch_flz13.soluble_core_crop.recommended_span,
+        Some(cspan(1, 187))
+    );
+    assert!(
+        !rep.diagnostics
+            .iter()
+            .any(|d| d.chain_id == Some(3) && d.code == "TERMINAL_BOUNDARY_CAP")
+    );
+    assert!(rep.diagnostics.iter().any(|d| {
+        d.chain_id == Some(3)
+            && d.code == "TERMINAL_BOUNDARY_CAP_SKIPPED"
+            && d.construct_state == Some(ConstructDiagnosticState::RawOnly)
+    }));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .filter(|d| d.code.starts_with("ISOELECTRIC_"))
+            .all(|d| d.severity == ConstructDiagnosticSeverity::Info)
+    );
+}
+
+#[test]
+fn wave6_partial_template_abstention_and_complex_ph_pass() {
+    use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
+
+    let partial_seq = format!(
+        "GGGGSGGGGSGGGGSGGGGS{}",
+        "KTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVH"
+    );
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID Partial_Fam\nPARTIAL1 {partial_seq}\n//\n");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("wave6_partial.pvault");
+    let p3d_path = tmp.path().join("structures.p3d");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("sto");
+    writer.finish(&vault_path).expect("finish vault");
+
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer
+        .add_chain(build_wave6_p3d_vault_chain("PARTIAL1", &partial_seq, 21..=90, (20, 70)).1)
+        .expect("add partial");
+    p3d_writer.finish(&p3d_path).expect("finish p3d");
+
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d reader"),
+    );
+    let svc = VaultService::new(reader).with_structure_vault(p3d_reader);
+
+    let rep_partial = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">PARTIAL1\n{partial_seq}"
+        )))
+        .expect("partial template audit");
+    assert!(!rep_partial.chains[0].soluble_core_crop.crop_applied);
+    assert!(rep_partial.chains[0].cropped_buffer_audit.is_none());
+    assert!(rep_partial.diagnostics.iter().any(|d| {
+        d.code == "SOLUBLE_CORE_CROP_SKIPPED" && d.severity == ConstructDiagnosticSeverity::Skipped
+    }));
+
+    let safe_dimer = ">A\nMEEEDDDKKKAEAAEAAEAAEAEE\n>B\nMEEEDDDKKKAEAAEAAEAAEAEE\n";
+    let rep_safe = svc
+        .audit_construct(&ConstructAuditQuery::new(safe_dimer))
+        .expect("safe dimer audit");
+    assert!(rep_safe.diagnostics.iter().any(|d| {
+        d.code == "COMPLEX_BUFFER_PH_PASS"
+            && d.severity == ConstructDiagnosticSeverity::Pass
+            && d.construct_state.is_none()
+    }));
+}

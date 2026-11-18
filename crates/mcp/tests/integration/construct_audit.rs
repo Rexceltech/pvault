@@ -1,0 +1,465 @@
+use super::common::build_wave4_mcp_server;
+use pvault_audit::{ChainSurfaceAuditDto, VaultAuditExt};
+use pvault_core::types::TopologyMode;
+use pvault_mcp::{JsonRpcRequest, MAX_MCP_RESPONSE_BYTES, McpServer};
+use pvault_storage::backend::LocalMmapStorage;
+use pvault_storage::reader::VaultReader;
+use pvault_storage::writer::VaultWriter;
+use pvault_test_utils::parse_stockholm_stream;
+use serde_json::json;
+use std::io::Cursor;
+
+#[test]
+fn test_wave3_surface_audit_dto_serde_wire_omission() -> anyhow::Result<()> {
+    let zero_dto = ChainSurfaceAuditDto::default();
+    let zero_json = serde_json::to_value(&zero_dto)?;
+    assert!(zero_json.get("metal_coordinated_cysteines_count").is_none());
+    assert!(zero_json.get("metal_coordinated_residues").is_none());
+    let nonzero_dto = ChainSurfaceAuditDto {
+        metal_coordinated_cysteines_count: 4,
+        metal_coordinated_residues: [3u16, 6, 26, 30]
+            .into_iter()
+            .filter_map(pvault_core::types::ConstructPos1::new)
+            .collect(),
+        ..Default::default()
+    };
+    let nonzero_json = serde_json::to_value(&nonzero_dto)?;
+    assert_eq!(nonzero_json["metal_coordinated_cysteines_count"], 4);
+    assert!(nonzero_json.get("metal_coordinated_residues").is_none());
+    Ok(())
+}
+
+fn build_wave3_mcp_kinb2_server(
+    dir: &std::path::Path,
+    kinb2: &str,
+) -> anyhow::Result<McpServer<LocalMmapStorage>> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, CofactorCode, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+
+    let vault_path = dir.join("wave3_mcp.pvault");
+    let p3d_path = dir.join("structures.p3d");
+    let kinb3_orth_row = format!(
+        "{}{}----{}a",
+        "-".repeat(177),
+        "MNSQNPDDHEDTTVVGFEVPVSPVSSYNNVYSSTEDETRDPPAVPPHLQHSLLGNQGSME",
+        "LAYAPQNVVLNHLYIENRDAPRSVVALGFSHRFRTKFVTVVIYKPVQR"
+    );
+    let sto = format!(
+        concat!(
+            "# STOCKHOLM 1.0\n#=GF ID SnRK1_Beta\n#=GF AC PF04739.1\n",
+            "#=GS KINB2_0/1-289 DE TaxID=3702\n",
+            "#=GS KINB2_1/1-289 DE TaxID=3702\n",
+            "#=GS KINB2_2/1-289 DE TaxID=3702\n",
+            "#=GS KINB2_3/1-289 DE TaxID=3702\n",
+            "#=GS KINB2_4/1-289 DE TaxID=3702\n",
+            "#=GS KINB3_ORTH1/1-109 DE TaxID=81972\n",
+            "#=GS KINB3_ORTH2/1-109 DE TaxID=3708\n",
+            "KINB2_0/1-289     {kinb2}.\n",
+            "KINB2_1/1-289     {kinb2}.\n",
+            "KINB2_2/1-289     {kinb2}.\n",
+            "KINB2_3/1-289     {kinb2}.\n",
+            "KINB2_4/1-289     {kinb2}.\n",
+            "KINB3_ORTH1/1-109 {kinb3_orth}\n",
+            "KINB3_ORTH2/1-109 {kinb3_orth}\n//\n"
+        ),
+        kinb2 = kinb2,
+        kinb3_orth = kinb3_orth_row
+    );
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let kinb2_res: Vec<pvault_core::types::Residue> = kinb2
+        .bytes()
+        .filter_map(pvault_core::types::Residue::from_ascii)
+        .collect();
+    let angles = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); kinb2_res.len()];
+    let atoms0 = synthesize_ideal_backbone(&kinb2_res, &angles);
+    let frame0 = AnchoredTorsionFrame::from_cartesian(&kinb2_res, &atoms0, None)?;
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "KINB2_0/1-289".to_owned(),
+        secondary_accession: None,
+        description: "KINB2".to_owned(),
+        tax_id: TaxId::new(3702),
+        residues: kinb2_res,
+        span: CanonicalSpan0::from_raw(0, 289).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 91,
+        col1_worst_quality_q: 86,
+        states_3di: extract_3di_sequence(&atoms0),
+        state0_frame: frame0,
+        variants: Vec::new(),
+        bound_cofactors: vec![CofactorCode::from_ascii_trimmed("BGC").unwrap()],
+        cofactor_contact_positions: vec![90, 95, 110],
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let p3d_reader = std::sync::Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    Ok(McpServer::new(reader).with_structure_vault(p3d_reader))
+}
+
+#[test]
+fn test_wave3_mcp_evaluate_construct_domain_envelope_longest_idr_and_cys_scrub_parity()
+-> anyhow::Result<()> {
+    let kinb2 = concat!(
+        "MGNVNAREEANSNNASAVEDEDAEICSREAMSAASDGNHVAPPELMGQSPPHSPRATQSP",
+        "LMFAPQVPVLPLQRPDEIHIPNPSWMQSPSSLYEEASNEQGIPTMITWCHGGKEIAVEGS",
+        "WDNWKTRSRLQRSGKDFTIMKVLPSGVYEYRFIVDGQWRHAPELPLARDDAGNTFNILDL",
+        "QDYVPEDIQSISGFEPPQSPENSYSNLLLGAEDYSKEPPVVPPHLQMTLLNLPAANPDIP",
+        "SPLPRPQHVILNHLYMQKGKSGPSVVALGSTHRFLAKYVTVVLYKSLQR"
+    );
+    let kinb3 = concat!(
+        "MNSQNPDDHEDTTVVGFEVPVSPVSSYNNVYSSTEDETRDPPAVPPHLQHSLLGNQGSME",
+        "LAYAPQNVVLNHLYIENRDAPRSVVALGFSHRFRTKFVTVVIYKPVQRRGSANV"
+    );
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let gcn4 = "IEKLKKEIEKLKKEIEKLKKEIEKLKKEIEKLKKE";
+
+    let tmp = tempfile::tempdir()?;
+    let mut server = build_wave3_mcp_kinb2_server(tmp.path(), kinb2)?;
+
+    let raw_kinb3 = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(201),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "cluster_id": 0, "construct_seq": kinb3 }
+        }),
+    })?;
+    assert!(raw_kinb3.len() < MAX_MCP_RESPONSE_BYTES);
+    assert!(!raw_kinb3.contains("metal_coordinated_residues"));
+    let kinb3_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": kinb3 }),
+    )?;
+    assert!(kinb3_val["chains"][0].get("violations").is_none());
+
+    let kinb2_del = format!("{}{}", &kinb2[..139], &kinb2[155..]);
+    let del_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": kinb2_del }),
+    )?;
+    let viols = del_val["chains"][0]["violations"]
+        .as_array()
+        .expect("violations array");
+    assert!(!viols.is_empty());
+    assert!(viols.iter().any(|v| {
+        v["defect_kind"].as_str() == Some("deleted")
+            && v["query_pos_1based"]
+                .as_u64()
+                .is_some_and(|p| (1..=(kinb2_del.len() as u64)).contains(&p))
+    }));
+
+    let gcn4_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": gcn4 }),
+    )?;
+    assert_eq!(gcn4_val["chains"][0]["longest_idr"].as_u64(), Some(0));
+    let flz1_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": flz1 }),
+    )?;
+    assert!(flz1_val["chains"][0]["longest_idr"].as_u64().unwrap_or(0) >= 45);
+    Ok(())
+}
+
+#[test]
+fn test_wave4_mcp_evaluate_construct_severity_tier_and_znf_anchor_parity() -> anyhow::Result<()> {
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+
+    // 1. Deep-clade (`neff >= 25`) conservative S9->T substitution (`!is_exact_vault_member`):
+    // MUST emit status == "warning", error_count == 0, diagnostic CONSERVED_COLUMN_VIOLATIONS ("warning")!
+    let mut seq_cons = seq0.into_bytes();
+    seq_cons[8] = b'T';
+    let seq_cons_str = String::from_utf8(seq_cons.clone())?;
+    let raw_warn = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(401),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "cluster_id": 0, "construct_seq": seq_cons_str }
+        }),
+    })?;
+    assert!(raw_warn.len() < MAX_MCP_RESPONSE_BYTES);
+    let warn_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": seq_cons_str }),
+    )?;
+    assert_eq!(warn_val["status"].as_str(), Some("warning"));
+    assert_eq!(warn_val["error_count"].as_u64(), Some(0));
+    assert!(
+        warn_val["chains"][0]["violations"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    let warn_diags = warn_val["diagnostics"].as_array().expect("diagnostics");
+    assert!(warn_diags.iter().any(|d| {
+        d["code"].as_str() == Some("CONSERVED_COLUMN_VIOLATION")
+            && d["severity"].as_str() == Some("warning")
+    }));
+
+    // 2. Catalytic `@kinase_dfg` Asp14 -> Glu (`BLOSUM62 = +2` on DFG active site):
+    // MUST emit status == "error", error_count >= 1, diagnostic ULTRACONSERVED_VIOLATION ("error")!
+    let mut seq_dfg_mut = seq_cons;
+    seq_dfg_mut[8] = b'S';
+    seq_dfg_mut[13] = b'E';
+    let seq_dfg_str = String::from_utf8(seq_dfg_mut)?;
+    let raw_err = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(402),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "cluster_id": 0, "construct_seq": seq_dfg_str }
+        }),
+    })?;
+    assert!(raw_err.len() < MAX_MCP_RESPONSE_BYTES);
+    let err_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 0, "construct_seq": seq_dfg_str }),
+    )?;
+    assert_eq!(err_val["status"].as_str(), Some("error"));
+    assert!(err_val["error_count"].as_u64().unwrap_or(0) >= 1);
+    let err_diags = err_val["diagnostics"].as_array().expect("diagnostics");
+    assert!(err_diags.iter().any(|d| {
+        d["code"].as_str() == Some("ULTRACONSERVED_VIOLATION")
+            && d["severity"].as_str() == Some("error")
+    }));
+
+    // 3. FLZ1 (cluster 1, 1D-only without .p3d): hard-abstains from IDR cropping (1..=177) + emits SOLUBLE_CORE_CROP_SKIPPED!
+    let raw_flz1 = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(403),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "cluster_id": 1, "construct_seq": flz1 }
+        }),
+    })?;
+    assert!(raw_flz1.len() < MAX_MCP_RESPONSE_BYTES);
+    let flz1_mcp = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 1, "construct_seq": flz1 }),
+    )?;
+    assert_eq!(
+        flz1_mcp["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        flz1_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
+        Some(177)
+    );
+    assert!(
+        flz1_mcp["diagnostics"]
+            .as_array()
+            .expect("diagnostics")
+            .iter()
+            .any(|d| d["code"].as_str() == Some("SOLUBLE_CORE_CROP_SKIPPED"))
+    );
+    Ok(())
+}
+
+#[test]
+fn test_wave6_mcp_evaluate_construct_3d_crop_and_cropped_buffer_audit() -> anyhow::Result<()> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, Residue, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (server, _) = build_wave4_mcp_server(tmp.path(), flz1)?;
+
+    let p3d_path = tmp.path().join("structures.p3d");
+    let flz1_res: Vec<Residue> = flz1.bytes().filter_map(Residue::from_ascii).collect();
+    let angles = vec![(-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI); flz1_res.len()];
+    let atoms0 = synthesize_ideal_backbone(&flz1_res, &angles);
+    let mut frame0 = AnchoredTorsionFrame::from_cartesian(&flz1_res, &atoms0, None)?;
+    frame0.quality_q = (0..flz1_res.len())
+        .map(|idx| if (73..128).contains(&idx) { 88u8 } else { 32u8 })
+        .collect();
+    let mut p3d_writer = StructureVaultWriter::new();
+    p3d_writer.add_chain(P3dChainInput {
+        accession: "Q9FGQ9/1-177".to_owned(),
+        secondary_accession: Some("Q9FGQ9".to_owned()),
+        description: "FLZ1".to_owned(),
+        tax_id: TaxId::new(3702),
+        residues: flz1_res,
+        span: CanonicalSpan0::from_raw(0, 177).unwrap(),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 88,
+        col1_worst_quality_q: 32,
+        states_3di: extract_3di_sequence(&atoms0),
+        state0_frame: frame0,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    p3d_writer.finish(&p3d_path)?;
+    let p3d_reader = std::sync::Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let mut server_3d = server.with_structure_vault(p3d_reader);
+    let flz1_3d_mcp = server_3d.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "cluster_id": 1, "construct_seq": flz1 }),
+    )?;
+    assert_eq!(
+        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["crop_applied"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(
+        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["start"].as_u64(),
+        Some(66),
+        "micro-snap steps N-terminus from Tyr68 to Ser66 to avoid aromatic N-degron"
+    );
+    assert_eq!(
+        flz1_3d_mcp["chains"][0]["soluble_core_crop"]["recommended_span"]["end"].as_u64(),
+        Some(135),
+        "micro-snap steps C-terminus from Glu134 (penultimate Ile133) to Arg135 to avoid hydrophobic C-plug"
+    );
+    assert!(flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]["charge_epps_ph85"].is_number());
+    assert_eq!(
+        flz1_3d_mcp["chains"][0]["cropped_buffer_audit"]["charge_curve_ph55_95"]
+            .as_array()
+            .map(Vec::len),
+        Some(17)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_service_vs_mcp_evaluate_construct_pdom_linker_parity() -> anyhow::Result<()> {
+    use pvault_audit::ConstructAuditQuery;
+
+    let dom1 = "ACDEFGHIKLMNPQRSTVWY";
+    let linker = "GGGGSGGGGSG";
+    let dom2 = "YWVTSRQPNMLKIHGFEDCA";
+    let full_seq = format!("{dom1}{linker}{dom2}");
+    let fasta = format!(">P99999_HUMAN\n{full_seq}");
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID DomN\n#=GF AC PF95001.1\nP99999_HUMAN/1-20 {dom1}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID DomC\n#=GF AC PF95002.1\nP99999_HUMAN/32-51 {dom2}\n//\n"
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("pdom_parity.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&vault_path)?)?);
+    assert!(reader.domain_sidecar().is_some());
+    let svc = pvault_query::service::VaultService::new(std::sync::Arc::clone(&reader));
+    let mut q = ConstructAuditQuery::new(&fasta);
+    q.include_epistasis = true;
+    q.max_active_cols = 8;
+    let svc_report = svc.audit_construct(&q)?;
+    assert_eq!(svc_report.chains[0].inter_domain_linkers.len(), 1);
+
+    let mcp_reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let mut mcp = McpServer::new(mcp_reader);
+    let mcp_val = mcp.call_tool(
+        "pvault_evaluate_construct",
+        &json!({
+            "fasta_query": fasta,
+            "include_epistasis": true,
+            "max_active_cols": 8,
+        }),
+    )?;
+    let svc_linkers = serde_json::to_value(&svc_report.chains[0].inter_domain_linkers)?;
+    assert_eq!(mcp_val["chains"][0]["inter_domain_linkers"], svc_linkers);
+    assert_eq!(mcp_val["status"], serde_json::to_value(svc_report.status)?);
+    Ok(())
+}
+
+#[test]
+fn test_wave5_mcp_unanchored_info_tier_opt_in_rescue_and_16_chain_budget() -> anyhow::Result<()> {
+    let flz1 = concat!(
+        "MELSSRKPYFIEEEEEENLASSLSEMEAGFSGNNNNSNNHGNPQNGVVSSSRFSYGRLNS",
+        "LRNSQSYYYNQYSVSSPRSVVSGRFHDFRFDIQQPHFLDSCFLCKKPLGDNRDIYMYRGD",
+        "TPFCSEECRQEQIERDEAKEKKQNLSHSVKSAMRRKEQSSPTRSRDYAFHNGTVAAA"
+    );
+    let tmp = tempfile::tempdir()?;
+    let (mut server, seq0) = build_wave4_mcp_server(tmp.path(), flz1)?;
+
+    // 1. Unanchored monomer (`fasta_query` without `cluster_id`) with catalytic D14->E substitution:
+    // Because no explicit reference parent was specified, clade divergence emits `info` (`error_count == 0`).
+    let mut unanchored_bytes = seq0.into_bytes();
+    unanchored_bytes[13] = b'E';
+    let unanchored_seq = String::from_utf8(unanchored_bytes)?;
+    let unanchored_fasta = format!(">unanchored_homolog [COFACTOR=Mg(2+)]\n{unanchored_seq}");
+    let raw_unanchored = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(501),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "fasta_query": unanchored_fasta }
+        }),
+    })?;
+    assert!(raw_unanchored.len() < MAX_MCP_RESPONSE_BYTES);
+    let unanchored_val = server.call_tool(
+        "pvault_evaluate_construct",
+        &json!({ "fasta_query": unanchored_fasta }),
+    )?;
+    assert_eq!(unanchored_val["error_count"].as_u64(), Some(0));
+    assert!(unanchored_val["info_count"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(unanchored_val["cluster_id"].as_u64(), Some(0));
+
+    // 2. 16-chain heterocomplex stays strictly below 16,384 B (`INV-5.1`) over JSON-RPC.
+    let mut fasta_16 = String::new();
+    for idx in 0..16usize {
+        use std::fmt::Write as _;
+        let _ = writeln!(fasta_16, ">subunit_{idx:02}\n{unanchored_seq}");
+    }
+    let raw_16 = server.handle_jsonrpc(JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: json!(502),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": "pvault_evaluate_construct",
+            "arguments": { "fasta_query": fasta_16 }
+        }),
+    })?;
+    assert!(
+        raw_16.len() < MAX_MCP_RESPONSE_BYTES,
+        "16-chain MCP response exceeded {MAX_MCP_RESPONSE_BYTES} B: {} B",
+        raw_16.len()
+    );
+    Ok(())
+}
