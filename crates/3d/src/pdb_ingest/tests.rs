@@ -1,0 +1,827 @@
+use super::ascii::parse_f32_fast_bytes;
+use super::entity_meta::ExtractedStructureMeta;
+use super::*;
+use crate::nerf::{
+    AnchoredTorsionFrame, BOND_ANGLE_C_N_CA, BOND_ANGLE_CA_C_N, BOND_ANGLE_CA_C_O,
+    BOND_ANGLE_N_C_CA_CB, BOND_ANGLE_N_CA_C, BOND_LEN_C_N, BOND_LEN_C_O, BOND_LEN_CA_C,
+    BOND_LEN_CA_CB, BOND_LEN_N_CA, BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, NerfBondGeometry,
+    PolymerGapRun, compute_backbone_rmsd, nerf_place_atom, nerf_place_atom_with_sincos,
+};
+use pvault_core::types::{CofactorCode, Residue, StructureSource, TaxId};
+use std::f32::consts::PI;
+
+#[test]
+fn test_real_bond_angle_flexing_achieves_sub_0_10_angstrom_rmsd() {
+    // Synthesize a realistic 90-residue chain where interior covalent bond angles
+    // flex by ±3.5 degrees around Engh & Huber ideals (simulating real PDB/AlphaFold geometry)
+    let seq: Vec<Residue> = (0..90)
+        .map(|i| match i % 5 {
+            0 => Residue::M,
+            1 => Residue::A,
+            2 => Residue::K,
+            3 => Residue::G,
+            _ => Residue::V,
+        })
+        .collect();
+
+    let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
+    let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+    let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+
+    let mut orig_atoms = Vec::with_capacity(seq.len());
+    let mut curr_n = [12.4f32, -5.2, 8.1];
+    let mut curr_ca = [12.4 + BOND_LEN_N_CA, -5.2, 8.1];
+    let angle0 = BOND_ANGLE_N_CA_C + (2.8 * PI / 180.0);
+    let geom0 = NerfBondGeometry::from_bond(BOND_LEN_CA_C, angle0);
+    let mut curr_c = [
+        curr_ca[0] + geom0.d_x,
+        curr_ca[1] + geom0.r_perp,
+        curr_ca[2],
+    ];
+
+    for r in 0..seq.len() {
+        let psi = -45.0 * PI / 180.0 + ((r as f32) * 0.17).sin() * 0.4;
+        let omega = PI - ((r as f32) * 0.31).cos() * (2.0 * PI / 180.0);
+        let next_phi = -62.0 * PI / 180.0 + ((r as f32) * 0.23).cos() * 0.35;
+
+        let (sin_psi, cos_psi) = psi.sin_cos();
+        let o_pos =
+            nerf_place_atom_with_sincos(curr_n, curr_ca, curr_c, geom_c_o, -sin_psi, -cos_psi);
+        let cb_pos = if seq[r] == Residue::G {
+            curr_ca
+        } else {
+            nerf_place_atom_with_sincos(curr_n, curr_c, curr_ca, geom_ca_cb, cb_sin, cb_cos)
+        };
+        orig_atoms.push(BackboneResidueAtoms {
+            n: curr_n,
+            ca: curr_ca,
+            c: curr_c,
+            o: o_pos,
+            cb: cb_pos,
+        });
+
+        if r + 1 < seq.len() {
+            // Perturb interior bond angles by up to ±3.5 degrees
+            let flex_c = ((r as f32) * 0.7).sin() * (3.2 * PI / 180.0);
+            let flex_n = ((r as f32) * 1.1).cos() * (2.9 * PI / 180.0);
+            let flex_ca = ((r as f32) * 0.5).sin() * (3.5 * PI / 180.0);
+
+            let next_n = nerf_place_atom(
+                curr_n,
+                curr_ca,
+                curr_c,
+                BOND_LEN_C_N,
+                BOND_ANGLE_CA_C_N + flex_c,
+                psi,
+            );
+            let next_ca = nerf_place_atom(
+                curr_ca,
+                curr_c,
+                next_n,
+                BOND_LEN_N_CA,
+                BOND_ANGLE_C_N_CA + flex_n,
+                omega,
+            );
+            let next_c = nerf_place_atom(
+                curr_c,
+                next_n,
+                next_ca,
+                BOND_LEN_CA_C,
+                BOND_ANGLE_N_CA_C + flex_ca,
+                next_phi,
+            );
+            curr_n = next_n;
+            curr_ca = next_ca;
+            curr_c = next_c;
+        }
+    }
+
+    let frame = AnchoredTorsionFrame::from_cartesian(&seq, &orig_atoms, None).unwrap();
+    let bytes = frame.to_bytes();
+    let decoded = AnchoredTorsionFrame::from_bytes(&bytes).unwrap();
+    let recon = decoded.reconstruct_full(&seq).unwrap();
+    let rmsd = compute_backbone_rmsd(&orig_atoms, &recon);
+    assert!(
+        rmsd < 0.10,
+        "Expected backbone RMSD < 0.10 Å with bond-angle residuals, got {rmsd:.4} Å"
+    );
+
+    // Also verify domain slicing (`slice_domain`) preserves < 0.10 Å RMSD
+    let (dom_seq, dom_frame) = decoded.slice_domain(&seq, 18..73).unwrap();
+    let dom_recon = dom_frame.reconstruct_full(&dom_seq).unwrap();
+    let dom_rmsd = compute_backbone_rmsd(&orig_atoms[18..73], &dom_recon);
+    assert!(
+        dom_rmsd < 0.10,
+        "Expected domain slice RMSD < 0.10 Å, got {dom_rmsd:.4} Å"
+    );
+}
+
+#[test]
+fn test_mmcif_and_pdb_roundtrip_with_provenance() {
+    let sample_cif = br#"data_AF-P0A6F5-F1
+_entry.id AF-P0A6F5-F1
+_database_2.database_id AlphaFoldDB
+_entity.pdbx_description "Chaperonin GroEL"
+_ma_qa_metric_global.metric_value 93.4
+_ma_target_ref_db_details.db_accession P0A6F5
+_ma_target_ref_db_details.db_code CH60_ECOLI
+_ma_target_ref_db_details.gene_name groL
+_ma_target_ref_db_details.ncbi_taxonomy_id 83333
+_ma_target_ref_db_details.organism_scientific "Escherichia coli (strain K12)"
+_ma_target_ref_db_details.seq_db_align_begin 1
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 ? 22.686 15.247 -3.772 46.33 1
+ATOM 2 C CA . MET A 1 ? 21.336 14.934 -4.298 46.33 1
+ATOM 3 C C . MET A 1 ? 20.839 13.681 -3.599 46.33 1
+ATOM 4 C CB . MET A 1 ? 21.366 14.696 -5.820 46.33 1
+ATOM 5 O O . MET A 1 ? 21.558 12.694 -3.620 46.33 1
+ATOM 6 N N . ALA A 2 ? 19.671 13.715 -2.955 56.21 1
+ATOM 7 C CA . ALA A 2 ? 19.060 12.506 -2.402 56.21 1
+ATOM 8 C C . ALA A 2 ? 18.405 11.716 -3.546 56.21 1
+ATOM 9 C CB . ALA A 2 ? 18.058 12.905 -1.310 56.21 1
+ATOM 10 O O . ALA A 2 ? 17.460 12.200 -4.171 56.21 1
+ATOM 11 N N . SER A 3 ? 18.923 10.532 -3.860 66.77 1
+ATOM 12 C CA . SER A 3 ? 18.248 9.584 -4.743 66.77 1
+ATOM 13 C C . SER A 3 ? 17.212 8.818 -3.922 66.77 1
+ATOM 14 C CB . SER A 3 ? 19.255 8.643 -5.420 66.77 1
+ATOM 15 O O . SER A 3 ? 17.549 8.067 -3.012 66.77 1
+"#;
+    let chains = parse_structure_bytes(sample_cif, Some("AF-P0A6F5-F1-model_v4.cif")).unwrap();
+    assert_eq!(chains.len(), 1);
+    let c = &chains[0];
+    assert_eq!(c.primary_accession, "P0A6F5");
+    assert_eq!(c.secondary_entry_code.as_deref(), Some("CH60_ECOLI"));
+    assert_eq!(c.fragment_id, Some(AlphaFoldFragmentId::CANONICAL_F1));
+    assert_eq!(c.tax_id.map(TaxId::get), Some(83333));
+    assert_eq!(c.source, StructureSource::AfdbSwissProt);
+    assert_eq!(c.models.len(), 1);
+    assert_eq!(
+        c.models[0].residues,
+        vec![Residue::M, Residue::A, Residue::S]
+    );
+    let (frame, q) = c.models[0]
+        .to_anchored_torsion_frame_for_source(c.source)
+        .unwrap();
+    // Global override is 93.4 -> 93, while per-residue CA pLDDTs [46.33, 56.21, 66.77] are preserved!
+    assert_eq!(q.quality_q, vec![46, 56, 67]);
+    assert_eq!(q.col0_mean_q, 56);
+    assert_eq!(q.col1_worst_q, 46);
+    let pdb_text = format_pdb_with_provenance(&PdbExportSpec {
+        accession: &c.primary_accession,
+        description: &c.description,
+        residues: &c.models[0].residues,
+        frame: &frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::from_frame_and_scalars(
+            &frame,
+            false,
+            Some(q.col0_mean_q),
+            None,
+        ),
+        provenance: None,
+    })
+    .unwrap();
+    assert!(pdb_text.contains("REMARK 800"));
+    assert!(pdb_text.contains(" 46.00 "));
+    assert!(pdb_text.contains(" 56.00 "));
+    assert!(pdb_text.contains(" 67.00 "));
+
+    let reparsed = parse_pdb_bytes(pdb_text.as_bytes(), Some("P0A6F5.pdb")).unwrap();
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0].models[0].residues, c.models[0].residues);
+    let rmsd = compute_backbone_rmsd(&c.models[0].atoms, &reparsed[0].models[0].atoms);
+    assert!(
+        rmsd < 0.08,
+        "Expected PDB export roundtrip RMSD < 0.08 Å, got {rmsd:.4} Å"
+    );
+}
+
+#[test]
+fn test_parse_f32_fast_bytes_bit_exact_with_std() {
+    let samples = [
+        "0",
+        "0.0",
+        "-0.0",
+        "+0.0",
+        "0.00",
+        "-0.00",
+        "0.000",
+        "-0.000",
+        "1.0",
+        "-1.0",
+        "22.686",
+        "-3.772",
+        "46.33",
+        "-46.33",
+        "100.00",
+        "9999.99",
+        "-9999.99",
+        "0.001",
+        "-0.009",
+        "007.250",
+        "-000.125",
+        "999.999",
+        "-999.999",
+        "1234.567",
+        "-1234.567",
+        "9999.999",
+        "-9999.999",
+        "12.34567",
+        "1234567",
+        "12345678.9",
+        "0.0000001",
+        "1.23e-4",
+        "-5.67E2",
+        "  42.125  ",
+    ];
+    for s in samples {
+        let expected: f32 = s.trim().parse().unwrap();
+        let actual = parse_f32_fast_bytes(s.as_bytes()).unwrap();
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "bit mismatch for {s:?}: got {actual} ({:#010x}), expected {expected} ({:#010x})",
+            actual.to_bits(),
+            expected.to_bits()
+        );
+    }
+    assert!(parse_f32_fast_bytes(b"").is_none());
+    assert!(parse_f32_fast_bytes(b"   ").is_none());
+    assert!(parse_f32_fast_bytes(b".").is_none());
+    assert!(parse_f32_fast_bytes(b"-.").is_none());
+    assert!(parse_f32_fast_bytes(b"abc").is_none());
+    assert!(parse_f32_fast_bytes(b"12.3a5").is_none());
+    assert!(parse_f32_fast_bytes(b"12.3a").is_none());
+    assert!(parse_f32_fast_bytes(b"1a.234").is_none());
+}
+
+#[test]
+fn test_parse_mmcif_bytes_rejects_invalid_utf8_in_header_and_garbage() {
+    assert!(parse_mmcif_bytes(&[0xff, 0xfe, 0xfd], None).is_err());
+    assert!(parse_mmcif_bytes(b"data_\xff\n", None).is_err());
+    assert!(parse_mmcif_bytes(b"_entry.id \xff\n", None).is_err());
+}
+
+#[test]
+fn test_zero_alloc_atom_and_residue_byte_helpers() {
+    assert_eq!(
+        BackboneAtomSlot::from_atom_name_bytes(b"N"),
+        Some(BackboneAtomSlot::N)
+    );
+    assert_eq!(
+        BackboneAtomSlot::from_atom_name_bytes(b"CA"),
+        Some(BackboneAtomSlot::Ca)
+    );
+    assert_eq!(
+        BackboneAtomSlot::from_atom_name_bytes(b" CA "),
+        Some(BackboneAtomSlot::Ca)
+    );
+    assert_eq!(
+        BackboneAtomSlot::from_atom_name_bytes(b"CB"),
+        Some(BackboneAtomSlot::Cb)
+    );
+    assert_eq!(
+        BackboneAtomSlot::from_atom_name_bytes(b"OXT"),
+        Some(BackboneAtomSlot::O)
+    );
+    assert_eq!(BackboneAtomSlot::from_atom_name_bytes(b"CG1"), None);
+    assert_eq!(BackboneAtomSlot::from_atom_name_bytes(b"HA"), None);
+
+    assert_eq!(parse_three_letter_residue_bytes(b"ALA"), Some(Residue::A));
+    assert_eq!(parse_three_letter_residue_bytes(b"mse"), Some(Residue::M));
+    assert_eq!(parse_three_letter_residue_bytes(b"SEC"), Some(Residue::U));
+    assert_eq!(parse_three_letter_residue_bytes(b"PYL"), Some(Residue::O));
+    assert_eq!(parse_three_letter_residue_bytes(b"HOH"), None);
+    assert_eq!(parse_three_letter_residue_bytes(b"DA"), None);
+}
+
+#[test]
+fn test_wwpdb_canonical_4char_primary_and_sifts_secondary_option_2c() {
+    // Single-chain wwPDB entry with SIFTS db_accession (`P00720`) and db_code (`LYS_BPT4`):
+    // Option 2C requires primary_accession = "2LZM_A" and secondary_entry_code = Some("P00720").
+    let meta = ExtractedStructureMeta {
+        entry_id: "2LZM".to_owned(),
+        db_accession: "P00720".to_owned(),
+        db_code: "LYS_BPT4".to_owned(),
+        ..ExtractedStructureMeta::default()
+    };
+    let (prim_1, sec_1, frag_1, src_1) =
+        meta.resolve_identifiers(Some("2lzm.cif.gz"), "A", 1, None);
+    assert_eq!(prim_1, "2LZM_A");
+    assert_eq!(sec_1.as_deref(), Some("P00720"));
+    assert!(frag_1.is_none());
+    assert_eq!(src_1, StructureSource::WwPdb);
+
+    // Single-chain wwPDB entry with non-A chain label (`11SY` chain `H`)
+    let meta_11sy = ExtractedStructureMeta {
+        entry_id: "11SY".to_owned(),
+        db_accession: "P00818".to_owned(),
+        db_code: "ACYP2_HUMAN".to_owned(),
+        ..ExtractedStructureMeta::default()
+    };
+    let (prim_h, sec_h, _, _) = meta_11sy.resolve_identifiers(Some("11sy.cif.gz"), "H", 1, None);
+    assert_eq!(prim_h, "11SY_H");
+    assert_eq!(sec_h.as_deref(), Some("P00818"));
+
+    // Multi-chain wwPDB entry (`150L`, 4 chains) with per-chain SIFTS accession
+    let meta_150l = ExtractedStructureMeta {
+        entry_id: "150L".to_owned(),
+        db_accession: "P00720".to_owned(),
+        db_code: "LYS_BPT4".to_owned(),
+        ..ExtractedStructureMeta::default()
+    };
+    let (prim_m, sec_m, _, _) =
+        meta_150l.resolve_identifiers(Some("150l.cif.gz"), "B", 4, Some("P00720"));
+    assert_eq!(prim_m, "150L_B");
+    assert_eq!(sec_m.as_deref(), Some("P00720"));
+}
+
+#[test]
+fn test_hetatm_cofactor_contact_extraction_and_solvent_filtering() {
+    // Residue 1 (CYS) has SG at (20.0, 14.0, -4.0); ZN is 2.3 Å away at (20.0, 14.0, -1.7).
+    // Residue 3 (SER) has CA at (18.248, 9.584, -4.743); ATP O1G is 3.0 Å away at (18.248, 9.584, -1.743).
+    // HOH and SO4 within 2.5 Å must be ignored as crystallographic solvent/buffer.
+    let sample_cif = br"data_1ZNF
+_entry.id 1ZNF
+_struct_ref.pdbx_db_accession P00720
+_struct_ref.db_code LYS_BPT4
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 1 ? 22.686 15.247 -3.772 20.00 1
+ATOM 2 C CA . CYS A 1 ? 21.336 14.934 -4.298 20.00 1
+ATOM 3 C C . CYS A 1 ? 20.839 13.681 -3.599 20.00 1
+ATOM 4 C CB . CYS A 1 ? 21.366 14.696 -5.820 20.00 1
+ATOM 5 O O . CYS A 1 ? 21.558 12.694 -3.620 20.00 1
+ATOM 6 S SG . CYS A 1 ? 20.000 14.000 -7.000 20.00 1
+ATOM 7 N N . ALA A 2 ? 19.671 13.715 -2.955 20.00 1
+ATOM 8 C CA . ALA A 2 ? 19.060 12.506 -2.402 20.00 1
+ATOM 9 C C . ALA A 2 ? 18.405 11.716 -3.546 20.00 1
+ATOM 10 C CB . ALA A 2 ? 18.058 12.905 -1.310 20.00 1
+ATOM 11 O O . ALA A 2 ? 17.460 12.200 -4.171 20.00 1
+ATOM 12 N N . SER A 3 ? 18.923 10.532 -3.860 20.00 1
+ATOM 13 C CA . SER A 3 ? 18.248 9.584 -4.743 20.00 1
+ATOM 14 C C . SER A 3 ? 17.212 8.818 -3.922 20.00 1
+ATOM 15 C CB . SER A 3 ? 19.255 8.643 -5.420 20.00 1
+ATOM 16 O O . SER A 3 ? 17.549 8.067 -3.012 20.00 1
+HETATM 17 ZN ZN . ZN A 101 ? 20.000 14.000 -9.200 25.00 1
+HETATM 18 O O1G . ATP A 102 ? 19.255 8.643 -8.000 25.00 1
+HETATM 19 O O . HOH A 201 ? 21.336 14.934 -2.298 30.00 1
+HETATM 20 S S . SO4 A 202 ? 19.060 12.506 -0.402 30.00 1
+";
+    let chains = parse_structure_bytes(sample_cif, Some("1znf.cif")).unwrap();
+    assert_eq!(chains.len(), 1);
+    let c = &chains[0];
+    assert_eq!(c.primary_accession, "1ZNF_A");
+    assert_eq!(c.secondary_entry_code.as_deref(), Some("P00720"));
+    assert_eq!(
+        c.bound_cofactors,
+        vec![
+            CofactorCode::from_ascii_trimmed("ATP").unwrap(),
+            CofactorCode::from_ascii_trimmed("ZN").unwrap(),
+        ]
+    );
+    // CYS (pos 0, via SG at -7.0 within 2.2 Å of ZN at -9.2) and SER (pos 2, within 3.0 Å of ATP)
+    assert_eq!(c.cofactor_contact_positions, vec![0, 2]);
+}
+
+#[test]
+fn test_inline_structure_query_detection_and_encoding() {
+    let sample_pdb = "HEADER    HYDROLASE                               01-JAN-26   1TST\n\
+ATOM      1  N   MET A   1      10.000  10.000  10.000  1.00 88.00           N\n\
+ATOM      2  CA  MET A   1      11.458  10.000  10.000  1.00 88.00           C\n\
+ATOM      3  C   MET A   1      12.009  11.420  10.000  1.00 88.00           C\n\
+ATOM      4  O   MET A   1      11.251  12.390  10.000  1.00 88.00           O\n\
+ATOM      5  N   ALA A   2      13.330  11.540  10.000  1.00 90.00           N\n\
+ATOM      6  CA  ALA A   2      13.980  12.840  10.000  1.00 90.00           C\n\
+ATOM      7  C   ALA A   2      15.490  12.710  10.000  1.00 90.00           C\n\
+ATOM      8  O   ALA A   2      16.050  11.620  10.000  1.00 90.00           O\n\
+ATOM      9  N   SER A   3      16.140  13.870  10.000  1.00 92.00           N\n\
+ATOM     10  CA  SER A   3      17.590  13.910  10.000  1.00 92.00           C\n\
+ATOM     11  C   SER A   3      18.140  15.330  10.000  1.00 92.00           C\n\
+ATOM     12  O   SER A   3      17.380  16.300  10.000  1.00 92.00           O\n\
+END\n";
+    assert!(looks_like_inline_structure_text(sample_pdb));
+    assert!(!looks_like_inline_structure_text("MKTIIALSYIFCLVFA"));
+    assert!(!looks_like_inline_structure_text("P0A6F5"));
+    assert!(!looks_like_inline_structure_text("/tmp/query.pdb"));
+
+    let encoded = encode_inline_structure_query(sample_pdb).unwrap();
+    assert_eq!(encoded.residues.len(), 3);
+    assert_eq!(encoded.states_3di.len(), 3);
+    assert_eq!(encoded.frame.len(), 3);
+}
+
+const MULTI_ENTITY_1HHB_MMCIF: &[u8] = br"data_1HHB
+_entry.id 1HHB
+loop_
+_entity.id
+_entity.type
+_entity.pdbx_description
+1 polymer 'HEMOGLOBIN SUBUNIT ALPHA'
+2 polymer 'HEMOGLOBIN SUBUNIT BETA'
+3 non-polymer 'PROTOPORPHYRIN IX CONTAINING FE'
+#
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+_entity_poly.pdbx_seq_one_letter_code
+_entity_poly.pdbx_strand_id
+1 'polypeptide(L)'
+;MVLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHG
+KKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTP
+;
+A,C
+2 'polypeptide(L)'
+;VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKV
+;
+B,D
+#
+loop_
+_entity_src_nat.entity_id
+_entity_src_nat.pdbx_ncbi_taxonomy_id
+_entity_src_nat.pdbx_organism_scientific
+_entity_src_nat.gene_src_gene
+1 9606 'Homo sapiens' HBA1
+2 9598 'Pan troglodytes' HBB
+#
+loop_
+_struct_ref.id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+_struct_ref.entity_id
+1 UNP HBA_HUMAN P69905 1
+2 UNP HBB_PANTR P68871 2
+3 PDB 1HHB 1HHB 3
+#
+loop_
+_struct_ref_seq.align_id
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_PDB_id_code
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.seq_db_align_begin
+_struct_ref_seq.pdbx_db_accession
+1 1 1HHB A 1 14 P69905
+2 2 1HHB B 1 42 P68871
+3 3 1HHB A 1 999 1HHB
+#
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A 1 ? 10.000 10.000 10.000 20.00 1
+ATOM 2 C CA . MET A 1 ? 11.458 10.000 10.000 20.00 1
+ATOM 3 C C . MET A 1 ? 12.009 11.420 10.000 20.00 1
+ATOM 4 O O . MET A 1 ? 11.251 12.390 10.000 20.00 1
+ATOM 5 N N . VAL A 2 ? 13.330 11.540 10.000 20.00 1
+ATOM 6 C CA . VAL A 2 ? 13.980 12.840 10.000 20.00 1
+ATOM 7 C C . VAL A 2 ? 15.490 12.710 10.000 20.00 1
+ATOM 8 O O . VAL A 2 ? 16.050 11.620 10.000 20.00 1
+ATOM 9 N N . VAL B 1 ? 20.000 10.000 10.000 22.00 1
+ATOM 10 C CA . VAL B 1 ? 21.458 10.000 10.000 22.00 1
+ATOM 11 C C . VAL B 1 ? 22.009 11.420 10.000 22.00 1
+ATOM 12 O O . VAL B 1 ? 21.251 12.390 10.000 22.00 1
+ATOM 13 N N . HIS B 2 ? 23.330 11.540 10.000 22.00 1
+ATOM 14 C CA . HIS B 2 ? 23.980 12.840 10.000 22.00 1
+ATOM 15 C C . HIS B 2 ? 25.490 12.710 10.000 22.00 1
+ATOM 16 O O . HIS B 2 ? 26.050 11.620 10.000 22.00 1
+";
+
+#[test]
+fn test_mmcif_multi_entity_loop_metadata_extraction() {
+    let chains = parse_structure_bytes(MULTI_ENTITY_1HHB_MMCIF, Some("1hhb.cif")).unwrap();
+    assert_eq!(chains.len(), 2);
+
+    let chain_a = &chains[0];
+    assert_eq!(chain_a.primary_accession, "1HHB_A");
+    assert_eq!(chain_a.secondary_entry_code.as_deref(), Some("P69905"));
+    assert_eq!(chain_a.tax_id, TaxId::new(9606));
+    assert_eq!(chain_a.models[0].span_start_1based, 14);
+    assert!(chain_a.description.contains("HEMOGLOBIN SUBUNIT ALPHA"));
+    assert!(chain_a.description.contains("GN=HBA1"));
+    assert!(chain_a.description.contains("[OS=Homo sapiens]"));
+
+    let chain_b = &chains[1];
+    assert_eq!(chain_b.primary_accession, "1HHB_B");
+    assert_eq!(chain_b.secondary_entry_code.as_deref(), Some("P68871"));
+    assert_eq!(chain_b.tax_id, TaxId::new(9598));
+    assert_eq!(chain_b.models[0].span_start_1based, 42);
+    assert!(chain_b.description.contains("HEMOGLOBIN SUBUNIT BETA"));
+    assert!(chain_b.description.contains("GN=HBB"));
+    assert!(chain_b.description.contains("[OS=Pan troglodytes]"));
+}
+
+#[test]
+fn test_pdb_dbref_and_mmcif_omitted_n_tail_and_his6_tag_span_start() {
+    // 1. PDB with 80-col DBREF (blank insertBegin/insertEnd!) and omitted N-tail 1..=24:
+    //    modeled ATOMs start at resSeq = 25, jumps across missing loop 27..=39 to resSeq = 40.
+    let pdb_omitted_tail = concat!(
+        "HEADER    TEST                                    01-JAN-26   1GAP\n",
+        "DBREF  1GAP A    1   120  UNP    P12345   TEST_HUMAN       1    120\n",
+        "ATOM      1  N   ALA A  25      10.000  10.000  10.000  1.00 20.00           N\n",
+        "ATOM      2  CA  ALA A  25      11.458  10.000  10.000  1.00 20.00           C\n",
+        "ATOM      3  C   ALA A  25      12.009  11.420  10.000  1.00 20.00           C\n",
+        "ATOM      4  O   ALA A  25      11.251  12.390  10.000  1.00 20.00           O\n",
+        "ATOM      5  N   VAL A  26      13.330  11.540  10.000  1.00 20.00           N\n",
+        "ATOM      6  CA  VAL A  26      13.980  12.840  10.000  1.00 20.00           C\n",
+        "ATOM      7  C   VAL A  26      15.490  12.710  10.000  1.00 20.00           C\n",
+        "ATOM      8  O   VAL A  26      16.050  11.620  10.000  1.00 20.00           O\n",
+        "ATOM      9  N   GLY A  40      33.500  12.710  10.000  1.00 25.00           N\n",
+        "ATOM     10  CA  GLY A  40      34.958  12.710  10.000  1.00 25.00           C\n",
+        "ATOM     11  C   GLY A  40      35.509  14.130  10.000  1.00 25.00           C\n",
+        "ATOM     12  O   GLY A  40      34.751  15.100  10.000  1.00 25.00           O\n",
+        "END\n",
+    );
+    let parsed_pdb = parse_pdb_bytes(pdb_omitted_tail.as_bytes(), Some("1gap.pdb")).unwrap();
+    assert_eq!(parsed_pdb.len(), 1);
+    let m_pdb = &parsed_pdb[0].models[0];
+    assert_eq!(
+        parsed_pdb[0].secondary_entry_code.as_deref(),
+        Some("P12345")
+    );
+    assert_eq!(m_pdb.span_start_1based, 25);
+    assert!(m_pdb.has_explicit_db_align);
+    assert_eq!(
+        m_pdb.gap_runs,
+        vec![PolymerGapRun {
+            atom_idx: 2,
+            missing_residues: 13
+        }]
+    );
+
+    // 2. PDB with N-terminal His-tag (-1 -> 1 zero-skipping peptide bond) and DBREF starting at 1:
+    //    span_start_1based clamps cleanly to 1, and -1 -> 1 produces zero false gap_runs.
+    let pdb_tag = concat!(
+        "HEADER    TAGGED                                  01-JAN-26   1TAG\n",
+        "DBREF  1TAG A    1   100  UNP    P12345   TEST_HUMAN       1    100\n",
+        "ATOM      1  N   HIS A  -1      10.000  10.000  10.000  1.00 20.00           N\n",
+        "ATOM      2  CA  HIS A  -1      11.458  10.000  10.000  1.00 20.00           C\n",
+        "ATOM      3  C   HIS A  -1      12.009  11.420  10.000  1.00 20.00           C\n",
+        "ATOM      4  O   HIS A  -1      11.251  12.390  10.000  1.00 20.00           O\n",
+        "ATOM      5  N   MET A   1      13.330  11.540  10.000  1.00 20.00           N\n",
+        "ATOM      6  CA  MET A   1      13.980  12.840  10.000  1.00 20.00           C\n",
+        "ATOM      7  C   MET A   1      15.490  12.710  10.000  1.00 20.00           C\n",
+        "ATOM      8  O   MET A   1      16.050  11.620  10.000  1.00 20.00           O\n",
+        "END\n",
+    );
+    let parsed_tag = parse_pdb_bytes(pdb_tag.as_bytes(), Some("1tag.pdb")).unwrap();
+    assert_eq!(parsed_tag[0].models[0].span_start_1based, 1);
+    assert!(parsed_tag[0].models[0].gap_runs.is_empty());
+
+    // 3. mmCIF with _struct_ref_seq (seq_align_beg=1, seq_db_align_begin=1) and omitted N-tail 1..=24
+    let cif_omitted_tail = br"data_1GAP
+_entry.id 1GAP
+loop_
+_struct_ref.id
+_struct_ref.db_name
+_struct_ref.db_code
+_struct_ref.pdbx_db_accession
+_struct_ref.entity_id
+1 UNP TEST_HUMAN P12345 1
+#
+loop_
+_struct_ref_seq.align_id
+_struct_ref_seq.ref_id
+_struct_ref_seq.pdbx_strand_id
+_struct_ref_seq.seq_align_beg
+_struct_ref_seq.pdbx_auth_seq_align_beg
+_struct_ref_seq.seq_db_align_begin
+_struct_ref_seq.pdbx_db_accession
+1 1 A 1 1 1 P12345
+#
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . ALA A 25 25 ? 10.000 10.000 10.000 20.00 1
+ATOM 2 C CA . ALA A 25 25 ? 11.458 10.000 10.000 20.00 1
+ATOM 3 C C . ALA A 25 25 ? 12.009 11.420 10.000 20.00 1
+ATOM 4 O O . ALA A 25 25 ? 11.251 12.390 10.000 20.00 1
+ATOM 5 N N . VAL A 26 26 ? 13.330 11.540 10.000 20.00 1
+ATOM 6 C CA . VAL A 26 26 ? 13.980 12.840 10.000 20.00 1
+ATOM 7 C C . VAL A 26 26 ? 15.490 12.710 10.000 20.00 1
+ATOM 8 O O . VAL A 26 26 ? 16.050 11.620 10.000 20.00 1
+";
+    let parsed_cif = parse_mmcif_bytes(cif_omitted_tail, Some("1gap.cif")).unwrap();
+    assert_eq!(parsed_cif[0].models[0].span_start_1based, 25);
+    assert!(parsed_cif[0].models[0].gap_runs.is_empty());
+}
+
+#[test]
+fn test_nonadjacent_coalescing_altloc_locking_and_mmcif_dot_label_seq_fallback() {
+    // Tests:
+    // - Residue 10: 'B' appears BEFORE 'A' on CA/C while N is shared blank ' ' -> upgrades to 'A'
+    //   (CA B-factor = 15.0, not 77.0) while preserving shared N!
+    // - Residue 11: 'B'-only + conflicting 'C' -> locks strictly to 'B' (CA B-factor = 28.0) and ignores 'C'!
+    // - Residue 12: non-adjacent ATOM rows (N/CA before residue 11's O, C/O after) coalesce into residue 12!
+    // - label_seq_id is '.' on all rows -> falls back cleanly to auth_seq_id (10, 11, 12) without colliding on 0!
+    let cif_weird = br"data_1ALT
+_entry.id 1ALT
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.auth_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . MET A . 10 ? 10.000 10.000 10.000 12.00 1
+ATOM 2 C CA B MET A . 10 ? 99.000 99.000 99.000 77.00 1
+ATOM 3 C C B MET A . 10 ? 98.000 98.000 98.000 77.00 1
+ATOM 4 C CA A MET A . 10 ? 11.458 10.000 10.000 15.00 1
+ATOM 5 C C A MET A . 10 ? 12.009 11.420 10.000 15.00 1
+ATOM 6 O O . MET A . 10 ? 11.251 12.390 10.000 15.00 1
+ATOM 7 N N B ALA A . 11 ? 13.330 11.540 10.000 28.00 1
+ATOM 8 C CA B ALA A . 11 ? 13.980 12.840 10.000 28.00 1
+ATOM 9 C CA C ALA A . 11 ? 88.000 88.000 88.000 91.00 1
+ATOM 10 C C B ALA A . 11 ? 15.490 12.710 10.000 28.00 1
+ATOM 11 N N . SER A . 12 ? 16.140 13.870 10.000 33.00 1
+ATOM 12 C CA . SER A . 12 ? 17.590 13.910 10.000 33.00 1
+ATOM 13 O O B ALA A . 11 ? 16.050 11.620 10.000 28.00 1
+ATOM 14 C C . SER A . 12 ? 18.140 15.330 10.000 33.00 1
+ATOM 15 O O . SER A . 12 ? 17.380 16.300 10.000 33.00 1
+";
+    let chains = parse_mmcif_bytes(cif_weird, Some("1alt.cif")).unwrap();
+    assert_eq!(chains.len(), 1);
+    let m = &chains[0].models[0];
+    assert_eq!(m.residues, vec![Residue::M, Residue::A, Residue::S]);
+    assert_eq!(m.seq_origin, SeqIdOrigin::AuthorResSeq);
+    assert_eq!(m.span_start_1based, 10);
+    assert!(m.gap_runs.is_empty());
+    assert!((m.atoms[0].ca[0] - 11.458).abs() < 1e-3);
+    assert!((m.raw_b_factors[0] - 15.0).abs() < 1e-3);
+    assert!((m.atoms[1].ca[0] - 13.980).abs() < 1e-3);
+    assert!((m.raw_b_factors[1] - 28.0).abs() < 1e-3);
+    assert!((m.atoms[2].ca[0] - 17.590).abs() < 1e-3);
+    assert!((m.raw_b_factors[2] - 33.0).abs() < 1e-3);
+}
+
+#[test]
+fn test_full_chain_len_mmcif_multiline_semicolon_and_pdb_seqres() {
+    let three_res_atoms = "ATOM 1 N N . MET A 1 1 ? 10.000 10.000 10.000 20.00 1\nATOM 2 C CA . MET A 1 1 ? 11.458 10.000 10.000 20.00 1\nATOM 3 C C . MET A 1 1 ? 12.009 11.420 10.000 20.00 1\nATOM 4 O O . MET A 1 1 ? 11.251 12.390 10.000 20.00 1\nATOM 5 N N . ALA A 2 2 ? 13.330 11.540 10.000 20.00 1\nATOM 6 C CA . ALA A 2 2 ? 13.980 12.840 10.000 20.00 1\nATOM 7 C C . ALA A 2 2 ? 15.490 12.710 10.000 20.00 1\nATOM 8 O O . ALA A 2 2 ? 16.050 11.620 10.000 20.00 1\nATOM 9 N N . SER A 3 3 ? 16.140 13.870 10.000 20.00 1\nATOM 10 C CA . SER A 3 3 ? 17.590 13.910 10.000 20.00 1\nATOM 11 C C . SER A 3 3 ? 18.140 15.330 10.000 20.00 1\nATOM 12 O O . SER A 3 3 ? 17.380 16.300 10.000 20.00 1\n";
+    // 1. Single-entity mmCIF with > 320 aa multi-line `;...;` _entity_poly.pdbx_seq_one_letter_code_can
+    let poly_seq_340 = format!(
+        "{}\n{}\n{}",
+        "A".repeat(120),
+        "C".repeat(120),
+        "D".repeat(100)
+    );
+    let cif_single = format!(
+        "data_1BIG\n_entry.id 1BIG\n_entity_poly.pdbx_seq_one_letter_code_can\n;{poly_seq_340}\n;\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.auth_asym_id\n_atom_site.label_seq_id\n_atom_site.auth_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.pdbx_PDB_model_num\n{three_res_atoms}"
+    );
+    let parsed_single = parse_mmcif_bytes(cif_single.as_bytes(), Some("1big.cif")).unwrap();
+    assert_eq!(parsed_single.len(), 1);
+    assert_eq!(parsed_single[0].full_chain_len, 340);
+
+    // 2. Multi-entity loop_ _entity_poly with (MSE) monomer and > 300 aa semicolon field
+    let loop_seq_310 = format!("(MSE){}\n{}", "G".repeat(160), "K".repeat(149));
+    let cif_loop = format!(
+        "data_2ENT\n_entry.id 2ENT\nloop_\n_entity_poly.entity_id\n_entity_poly.pdbx_strand_id\n_entity_poly.pdbx_seq_one_letter_code\n1 A\n;{loop_seq_310}\n;\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.auth_asym_id\n_atom_site.label_seq_id\n_atom_site.auth_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n_atom_site.pdbx_PDB_model_num\n{three_res_atoms}"
+    );
+    let parsed_loop = parse_mmcif_bytes(cif_loop.as_bytes(), Some("2ent.cif")).unwrap();
+    assert_eq!(parsed_loop[0].full_chain_len, 310);
+
+    // 3. Legacy PDB SEQRES numRes parsing
+    let pdb_seqres = b"HEADER    TEST                                    01-JAN-25   1SQR\nSEQRES   1 A  185  MET ALA VAL LEU GLY SER THR LYS ARG ASP GLU ASN GLN\nATOM      1  N   MET A  10      10.000  10.000  10.000  1.00 20.00           N\nATOM      2  CA  MET A  10      11.458  10.000  10.000  1.00 20.00           C\nATOM      3  C   MET A  10      12.009  11.420  10.000  1.00 20.00           C\nATOM      4  O   MET A  10      11.251  12.390  10.000  1.00 20.00           O\nATOM      5  N   ALA A  11      13.330  11.540  10.000  1.00 20.00           N\nATOM      6  CA  ALA A  11      13.980  12.840  10.000  1.00 20.00           C\nATOM      7  C   ALA A  11      15.490  12.710  10.000  1.00 20.00           C\nATOM      8  O   ALA A  11      16.050  11.620  10.000  1.00 20.00           O\nATOM      9  N   SER A  12      16.140  13.870  10.000  1.00 20.00           N\nATOM     10  CA  SER A  12      17.590  13.910  10.000  1.00 20.00           C\nATOM     11  C   SER A  12      18.140  15.330  10.000  1.00 20.00           C\nATOM     12  O   SER A  12      17.380  16.300  10.000  1.00 20.00           O\nEND\n";
+    let parsed_pdb = parse_pdb_bytes(pdb_seqres, Some("1sqr.pdb")).unwrap();
+    assert_eq!(parsed_pdb.len(), 1);
+    assert_eq!(parsed_pdb[0].full_chain_len, 185);
+}
+
+#[test]
+fn test_mmcif_trailing_asym_model_no_coalescence_and_hetatm_aa_separation() {
+    // Real wwPDB column order: auth_asym_id (col 15) and pdbx_PDB_model_num (col 16) appear AFTER
+    // auth_seq_id (col 14) and Cartn_z (col 11):
+    // - Chain A ends with HETATM SEP (label_seq_id = 2), followed by free non-polymer HETATM CYS
+    //   (label_seq_id = ., auth_asym_id = A, auth_seq_id = 200) which must NOT enter Chain A.
+    // - Chain B starts with SEP (label_seq_id = 2) and interleaves Model 1 & Model 2 for SEP 2 and
+    //   ALA 3 -> chains & NMR models sharing comp_id+seq_id must NEVER coalesce!
+    let cif = br"data_1COAT
+_entry.id 1COAT
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_seq_id
+_atom_site.auth_comp_id
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM   1  N N  . CYS A 1 ? 10.000 10.000 10.000 20.00 1 CYS A 1
+ATOM   2  C CA . CYS A 1 ? 11.458 10.000 10.000 20.00 1 CYS A 1
+ATOM   3  C C  . CYS A 1 ? 12.009 11.420 10.000 20.00 1 CYS A 1
+ATOM   4  O O  . CYS A 1 ? 11.251 12.390 10.000 20.00 1 CYS A 1
+HETATM 5  N N  . SEP A 2 ? 13.330 11.540 10.000 20.00 2 SEP A 1
+HETATM 6  C CA . SEP A 2 ? 13.980 12.840 10.000 20.00 2 SEP A 1
+HETATM 7  C C  . SEP A 2 ? 15.490 12.710 10.000 20.00 2 SEP A 1
+HETATM 8  O O  . SEP A 2 ? 16.050 11.620 10.000 20.00 2 SEP A 1
+HETATM 9  P P  . SEP A 2 ? 12.500 14.000 10.000 20.00 2 SEP A 1
+HETATM 10 N N  . CYS C . ? 50.000 50.000 50.000 25.00 200 CYS A 1
+HETATM 11 C CA . CYS C . ? 51.458 50.000 50.000 25.00 200 CYS A 1
+HETATM 12 C C  . CYS C . ? 52.009 51.420 50.000 25.00 200 CYS A 1
+HETATM 13 O O  . CYS C . ? 51.251 52.390 50.000 25.00 200 CYS A 1
+ATOM   14 N N  . SEP B 2 ? 30.000 10.000 10.000 20.00 2 SEP B 1
+ATOM   15 C CA . SEP B 2 ? 31.458 10.000 10.000 20.00 2 SEP B 1
+ATOM   16 C C  . SEP B 2 ? 32.009 11.420 10.000 20.00 2 SEP B 1
+ATOM   17 O O  . SEP B 2 ? 31.251 12.390 10.000 20.00 2 SEP B 1
+ATOM   18 N N  . SEP B 2 ? 90.000 90.000 90.000 20.00 2 SEP B 2
+ATOM   19 C CA . SEP B 2 ? 91.458 90.000 90.000 20.00 2 SEP B 2
+ATOM   20 C C  . SEP B 2 ? 92.009 91.420 90.000 20.00 2 SEP B 2
+ATOM   21 O O  . SEP B 2 ? 91.251 92.390 90.000 20.00 2 SEP B 2
+ATOM   22 N N  . ALA B 3 ? 33.330 11.540 10.000 20.00 3 ALA B 1
+ATOM   23 C CA . ALA B 3 ? 33.980 12.840 10.000 20.00 3 ALA B 1
+ATOM   24 C C  . ALA B 3 ? 35.490 12.710 10.000 20.00 3 ALA B 1
+ATOM   25 O O  . ALA B 3 ? 36.050 11.620 10.000 20.00 3 ALA B 1
+ATOM   26 N N  . ALA B 3 ? 93.330 91.540 90.000 20.00 3 ALA B 2
+ATOM   27 C CA . ALA B 3 ? 93.980 92.840 90.000 20.00 3 ALA B 2
+ATOM   28 C C  . ALA B 3 ? 95.490 92.710 90.000 20.00 3 ALA B 2
+ATOM   29 O O  . ALA B 3 ? 96.050 91.620 90.000 20.00 3 ALA B 2
+";
+    let chains = parse_mmcif_bytes(cif, Some("1coat.cif")).unwrap();
+    assert_eq!(chains.len(), 2, "Must parse Chain A and Chain B separately");
+    let chain_a = &chains[0];
+    assert_eq!(chain_a.primary_accession, "1COAT_A");
+    assert_eq!(chain_a.models.len(), 1);
+    // Only CYS(1) + modified polymer SEP(2) -> NOT free HETATM CYS(200)!
+    assert_eq!(chain_a.models[0].residues, vec![Residue::C, Residue::S]);
+
+    let chain_b = &chains[1];
+    assert_eq!(chain_b.primary_accession, "1COAT_B");
+    assert_eq!(
+        chain_b.models.len(),
+        2,
+        "Model 1 and Model 2 of Chain B sharing comp_id+seq_id must not coalesce"
+    );
+    assert_eq!(chain_b.models[0].residues, vec![Residue::S, Residue::A]);
+    assert_eq!(chain_b.models[1].residues, vec![Residue::S, Residue::A]);
+    assert!((chain_b.models[0].atoms[0].ca[0] - 31.458).abs() < 1e-3);
+    assert!((chain_b.models[1].atoms[0].ca[0] - 91.458).abs() < 1e-3);
+}

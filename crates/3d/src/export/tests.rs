@@ -1,0 +1,885 @@
+use super::{
+    ExportAtomScope, ExportBFactorMode, ExportFormat, ExportProvenanceInfo, ExportSequenceMode,
+    ExportTempFactorTrack, MmcifChainSliceSpec, PdbExportSpec, StructureExportSpec,
+    decode_hybrid36_i32, encode_hybrid36_i32_4, encode_hybrid36_u32_5,
+    format_multichain_mmcif_template, format_pdb_with_provenance, format_structure_export,
+};
+use crate::nerf::{AnchoredTorsionFrame, ChiMask, QuantizedAngle, synthesize_ideal_backbone};
+use crate::pdb_ingest::parse_pdb_bytes;
+use crate::sidechain::{
+    ca_placed_heavy_atom, dunbrack_modal_chis, reconstruct_residue_heavy_atoms,
+    reconstruct_residue_heavy_backbone,
+};
+use pvault_core::types::Residue;
+
+fn sample_frame(seq: &[Residue]) -> AnchoredTorsionFrame {
+    let angles: Vec<(f32, f32, f32)> = vec![(-1.05, -0.78, std::f32::consts::PI); seq.len()];
+    let atoms = synthesize_ideal_backbone(seq, &angles);
+    AnchoredTorsionFrame::from_cartesian(seq, &atoms, None).expect("valid backbone frame")
+}
+
+#[test]
+fn format_multichain_mmcif_emits_distinct_chains_and_continuous_serials() {
+    let res_a = [Residue::M, Residue::A, Residue::G];
+    let res_b = [Residue::V, Residue::L];
+    let frame_a = sample_frame(&res_a);
+    let frame_b = sample_frame(&res_b);
+    let plddt_a = [95u8, 84, 71];
+    let bfac_b = [0u8, 41];
+
+    let cif = format_multichain_mmcif_template(
+        "1abc",
+        &[
+            MmcifChainSliceSpec {
+                chain_id: "A",
+                accession: "1ABC_A",
+                description: "Quaternary complex chain A",
+                residues: &res_a,
+                frame: &frame_a,
+                span_start_1based: 1,
+                temp_factors: ExportTempFactorTrack::PredictedPlddt {
+                    per_residue: &plddt_a,
+                    fallback_mean: Some(83),
+                },
+                active_ranges: &[],
+            },
+            MmcifChainSliceSpec {
+                chain_id: "B",
+                accession: "1ABC_B",
+                description: "Quaternary complex chain B",
+                residues: &res_b,
+                frame: &frame_b,
+                span_start_1based: 10,
+                temp_factors: ExportTempFactorTrack::ExperimentalHalfBFactor {
+                    per_residue: &bfac_b,
+                    fallback_mean_ang_sq: Some(20.5),
+                },
+                active_ranges: &[],
+            },
+        ],
+    )
+    .expect("multichain mmCIF formatting succeeds");
+
+    assert!(cif.contains("data_1abc\n"));
+    assert!(cif.contains("1 1 MET\n1 2 ALA\n1 3 GLY\n2 1 VAL\n2 2 LEU\n"));
+    assert!(cif.contains("ATOM 1 N N . MET A 1 1 ?"));
+    assert!(cif.contains("95.00 1 MET A N 1"));
+    assert!(cif.contains("84.00 2 ALA A N 1"));
+    assert!(cif.contains("71.00 3 GLY A N 1"));
+    assert!(cif.contains("ATOM 15 N N . VAL B 2 1 ?"));
+    assert!(cif.contains("0.00 10 VAL B N 1"));
+    assert!(cif.contains("20.50 11 LEU B N 1"));
+}
+
+#[test]
+fn format_multichain_mmcif_preserves_full_polymer_seq_and_coalesces_active_ranges() {
+    let mut seq = Vec::with_capacity(200);
+    let mut plddt = Vec::with_capacity(200);
+    for idx in 0..200usize {
+        seq.push(Residue::ALL[idx % 20]);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "bounded modulo 90 fits in u8"
+        )]
+        plddt.push(10 + ((idx % 90) as u8));
+    }
+    let frame = sample_frame(&seq);
+    // Short 2-residue hit (10..=11 -> 0-based 9..11) + overlapping hits (50..=75 and 60..=120 -> 0-based 49..120)
+    let active_ranges = [49..75, 9..11, 59..120];
+    let cif = format_multichain_mmcif_template(
+        "4xyz",
+        &[MmcifChainSliceSpec {
+            chain_id: "A",
+            accession: "4XYZ_A",
+            description: "Full polymer with disjoint and overlapping active slices",
+            residues: &seq,
+            frame: &frame,
+            span_start_1based: 20,
+            temp_factors: ExportTempFactorTrack::PredictedPlddt {
+                per_residue: &plddt,
+                fallback_mean: Some(80),
+            },
+            active_ranges: &active_ranges,
+        }],
+    )
+    .expect("full-polymer active-range mmCIF formatting succeeds");
+
+    let poly_rows: Vec<&str> = cif.lines().filter(|l| l.starts_with("1 ")).collect();
+    assert_eq!(
+        poly_rows.len(),
+        200,
+        "_entity_poly_seq must emit all 200 polymer residues"
+    );
+    assert!(poly_rows[0].starts_with("1 1 "));
+    assert!(poly_rows[199].starts_with("1 200 "));
+
+    let mut ca_label_seqs = Vec::new();
+    let mut ca_auth_seqs = Vec::new();
+    for line in cif.lines().filter(|l| l.starts_with("ATOM ")) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols[3] == "CA" {
+            let label_seq: usize = cols[8].parse().expect("label_seq_id");
+            let b_iso: f32 = cols[14].parse().expect("B_iso");
+            let auth_seq: usize = cols[15].parse().expect("auth_seq_id");
+            let idx0 = label_seq - 1;
+            assert!(
+                (b_iso - f32::from(plddt[idx0])).abs() < 1e-3,
+                "B-factor at idx0={idx0} must read full-chain track ({} vs {b_iso})",
+                plddt[idx0]
+            );
+            ca_label_seqs.push(label_seq);
+            ca_auth_seqs.push(auth_seq);
+        }
+    }
+
+    let mut expected_labels: Vec<usize> = (10..=11).chain(50..=120).collect();
+    let expected_auths: Vec<usize> = expected_labels.iter().map(|&l| 19 + l).collect();
+    assert_eq!(ca_label_seqs, expected_labels);
+    assert_eq!(ca_auth_seqs, expected_auths);
+    expected_labels.clear();
+}
+
+#[test]
+fn all_20_amino_acid_pdb_export_roundtrips_chi_dihedrals_through_pdb_ingest() {
+    let mut seq = Residue::ALL[..20].to_vec();
+    seq.push(Residue::U);
+    let mut frame = sample_frame(&seq);
+    frame.chi_slab.clear();
+    for (idx, &res) in seq.iter().enumerate() {
+        let mask = ChiMask::for_residue(res);
+        let expected_count = mask.count();
+        frame.torsions[idx].packed_meta = frame.torsions[idx].packed_meta.with_chi_mask(mask);
+        let modal = dunbrack_modal_chis(res);
+        for &rad in modal.iter().take(expected_count) {
+            frame.chi_slab.push(QuantizedAngle::from_radians(rad));
+        }
+    }
+
+    let pdb = format_pdb_with_provenance(&PdbExportSpec {
+        accession: "ALL20AA",
+        description: "All 20 canonical heavy sidechains plus SEC",
+        residues: &seq,
+        frame: &frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        provenance: None,
+    })
+    .expect("format all-atom PDB");
+    assert!(
+        !pdb.contains(" SC "),
+        "legacy SC pseudo-beads must never appear"
+    );
+
+    let parsed = parse_pdb_bytes(pdb.as_bytes(), Some("all20.pdb")).expect("reparse PDB");
+    assert_eq!(parsed.len(), 1);
+    let reparsed_frame = parsed[0].models[0]
+        .to_anchored_torsion_frame()
+        .expect("reparsed torsion frame");
+
+    for (idx, &res) in seq.iter().enumerate() {
+        let orig = frame.chi_angles(idx);
+        let recov = reparsed_frame.chi_angles(idx);
+        assert_eq!(
+            orig.len(),
+            recov.len(),
+            "chi angle count mismatch for {res:?} at idx {idx}"
+        );
+        // Selenocysteine (`SEC`) has 1 heavy sidechain torsion (`N-CA-CB-SE`);
+        // all 20 canonical residues roundtrip every `chi_1..chi_k`.
+        let heavy_chi_count = if res == Residue::U { 1 } else { orig.len() };
+        for (chi_k, (a, b)) in orig
+            .iter()
+            .zip(recov.iter())
+            .take(heavy_chi_count)
+            .enumerate()
+        {
+            let mut diff_deg = (a.to_radians() - b.to_radians()).to_degrees().abs();
+            if diff_deg > 180.0 {
+                diff_deg = (diff_deg - 360.0).abs();
+            }
+            assert!(
+                diff_deg < 0.08,
+                "chi_{} roundtrip drift for {res:?}: {diff_deg:.4} deg",
+                chi_k + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn format_structure_export_supports_scopes_threading_and_provenance() {
+    let seq = [Residue::G, Residue::V, Residue::F, Residue::K];
+    let frame = sample_frame(&seq);
+    let atoms = frame.reconstruct_full(&seq).expect("backbone");
+    let entropies = [0.25_f32, 1.40, 2.15, 0.80];
+
+    // Threading W onto native Gly(0), skipping gap at Phe(2) -> emits 3 residues (TRP, VAL, LYS)
+    let out_cif = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Mmcif,
+        atom_scope: ExportAtomScope::AllAtom,
+        b_factor_mode: ExportBFactorMode::ShannonEntropy,
+        sequence_mode: ExportSequenceMode::ThreadedConstruct,
+        start_1based: 1,
+        end_1based: 4,
+        include_provenance: true,
+        accession: "AF-P04637-F1",
+        title: "Threaded 'construct' export",
+        chain_id: "B",
+        coordinate_source: "p3d",
+        domain_start_1based: 10,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: Some(&frame),
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: Some(&entropies),
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: Some(b"WV-K"),
+        target_label: Some("Construct_v1"),
+        provenance: Some(ExportProvenanceInfo {
+            source_name: "AlphaFold DB",
+            release_version: "v4",
+            source_url: "https://alphafold.ebi.ac.uk",
+            license_spdx: "CC-BY-4.0",
+            attribution: "EMBL-EBI",
+            citation: "Jumper et al. 2021",
+            merkle_root_sha256: Some("deadbeef"),
+            biological_digest: None,
+        }),
+    });
+
+    assert_eq!(out_cif.emitted_residue_count, 3);
+    // TRP (14) + VAL (7) + LYS (9) = 30 heavy atoms
+    assert_eq!(out_cif.emitted_atom_count, 30);
+    assert!(
+        out_cif
+            .content
+            .contains("1 1 TRP n\n1 2 VAL n\n1 3 LYS n\n")
+    );
+    assert!(out_cif.content.contains("ATOM 14 C CH2 . TRP B 1 1 ?"));
+    assert!(
+        out_cif
+            .content
+            .contains("_pvault_construct.threaded_target 'Construct_v1'")
+    );
+    assert!(
+        out_cif
+            .content
+            .contains("_pvault_provenance.license_spdx 'CC-BY-4.0'")
+    );
+    assert!(!out_cif.content.contains(" SC "));
+
+    // Verify CA trace PDB mode emits exactly 1 atom per residue
+    let out_pdb = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Pdb,
+        atom_scope: ExportAtomScope::CaTrace,
+        b_factor_mode: ExportBFactorMode::Lddt,
+        sequence_mode: ExportSequenceMode::Native,
+        start_1based: 2,
+        end_1based: 4,
+        include_provenance: true,
+        accession: "1TUP_A",
+        title: "CA slice",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 1,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: None,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: Some(&[0.95, 0.88, 0.72, 0.91]),
+        global_lddt: Some(0.865),
+        target_aligned_ascii: None,
+        target_label: None,
+        provenance: None,
+    });
+    assert_eq!(out_pdb.emitted_residue_count, 3);
+    assert_eq!(out_pdb.emitted_atom_count, 3);
+    assert!(out_pdb.content.contains("88.00"));
+    assert!(out_pdb.content.contains("72.00"));
+    assert!(out_pdb.content.contains("91.00"));
+}
+
+#[test]
+fn test_format_multichain_mmcif_template_rejects_empty_chains_or_ranges() {
+    assert!(format_multichain_mmcif_template("1abc", &[]).is_err());
+
+    let seq = [Residue::A, Residue::C, Residue::D, Residue::E];
+    let frame = sample_frame(&seq);
+
+    let empty_r = 2..2;
+    let oob_r = 10..20;
+    for bad_ranges in [
+        core::slice::from_ref(&empty_r),
+        core::slice::from_ref(&oob_r),
+    ] {
+        let spec = MmcifChainSliceSpec {
+            chain_id: "A",
+            accession: "1ABC_A",
+            description: "test",
+            residues: &seq,
+            frame: &frame,
+            span_start_1based: 1,
+            temp_factors: ExportTempFactorTrack::Unannotated,
+            active_ranges: bad_ranges,
+        };
+        assert!(format_multichain_mmcif_template("1abc", &[spec]).is_err());
+    }
+
+    let mut empty_frame = frame.clone();
+    empty_frame.torsions.clear();
+    let empty_seq_spec = MmcifChainSliceSpec {
+        chain_id: "A",
+        accession: "1ABC_A",
+        description: "empty",
+        residues: &[],
+        frame: &empty_frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        active_ranges: &[],
+    };
+    assert!(format_multichain_mmcif_template("1abc", &[empty_seq_spec]).is_err());
+}
+
+#[test]
+fn hybrid36_pdb_numbering_bijection_and_reingest_roundtrip() {
+    let w4_vectors: &[(i32, &[u8; 4])] = &[
+        (-999, b"-999"),
+        (0, b"   0"),
+        (9_999, b"9999"),
+        (10_000, b"A000"),
+        (10_010, b"A00A"),
+        (65_535, b"B6UN"),
+        (1_223_055, b"ZZZZ"),
+        (1_223_056, b"a000"),
+        (2_436_111, b"zzzz"),
+    ];
+    for &(num, expected) in w4_vectors {
+        let enc = encode_hybrid36_i32_4(num);
+        assert_eq!(&enc, expected, "width-4 Hybrid-36 mismatch for {num}");
+        assert_eq!(
+            decode_hybrid36_i32(&enc),
+            Some(num),
+            "width-4 Hybrid-36 decode roundtrip failed for {num}"
+        );
+    }
+    assert_eq!(&encode_hybrid36_i32_4(-1_500), b"-999");
+    assert_eq!(&encode_hybrid36_i32_4(2_500_000), b"zzzz");
+
+    let w5_vectors: &[(u32, &[u8; 5])] = &[
+        (1, b"    1"),
+        (99_999, b"99999"),
+        (100_000, b"A0000"),
+        (43_770_015, b"ZZZZZ"),
+        (43_770_016, b"a0000"),
+        (87_440_031, b"zzzzz"),
+    ];
+    for &(num, expected) in w5_vectors {
+        let enc = encode_hybrid36_u32_5(num);
+        assert_eq!(&enc, expected, "width-5 Hybrid-36 mismatch for {num}");
+        assert_eq!(
+            decode_hybrid36_i32(&enc),
+            i32::try_from(num).ok(),
+            "width-5 Hybrid-36 decode roundtrip failed for {num}"
+        );
+    }
+    assert_eq!(&encode_hybrid36_u32_5(87_440_032), b"zzzzz");
+
+    // Verify PDB export at resSeq >= 10,000 preserves <= 80-col lines and re-ingests losslessly
+    let seq = [Residue::M, Residue::K, Residue::V, Residue::L];
+    let frame = sample_frame(&seq);
+    let pdb = format_pdb_with_provenance(&PdbExportSpec {
+        accession: "TITIN_SEG",
+        description: "Titin high residue span",
+        residues: &seq,
+        frame: &frame,
+        span_start_1based: 10_005,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        provenance: None,
+    })
+    .expect("format Hybrid-36 PDB");
+    for line in pdb.lines() {
+        assert!(
+            line.len() <= 80,
+            "PDB line exceeded 80 columns ({}): {line}",
+            line.len()
+        );
+    }
+    assert!(pdb.contains("A005"), "expected Hybrid-36 resSeq A005");
+    assert!(pdb.contains("A008"), "expected Hybrid-36 resSeq A008");
+
+    let reparsed = parse_pdb_bytes(pdb.as_bytes(), Some("titin.pdb")).expect("reparse PDB");
+    assert_eq!(reparsed.len(), 1);
+    assert_eq!(reparsed[0].models[0].residues.len(), 4);
+}
+
+#[test]
+fn threaded_construct_overhang_sliced_polymer_parity_and_break_annotations() {
+    let seq = [Residue::G, Residue::V, Residue::F, Residue::K];
+    let frame = sample_frame(&seq);
+    let atoms = frame.reconstruct_full(&seq).expect("backbone");
+    let lddt = [0.95_f32, 0.88, 0.72, 0.91];
+
+    // (a) Shorter target_aligned_ascii ("WV" on 4-aa template) skips trailing overhang (F, K)
+    let overhang_cif = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Mmcif,
+        atom_scope: ExportAtomScope::HeavyBackbone,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode: ExportSequenceMode::ThreadedConstruct,
+        start_1based: 1,
+        end_1based: 4,
+        include_provenance: false,
+        accession: "OVH_TEST",
+        title: "Overhang skip",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 1,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: None,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: Some(b"WV"),
+        target_label: Some("ShortTarget"),
+        provenance: None,
+    });
+    assert_eq!(overhang_cif.emitted_residue_count, 2);
+    assert!(overhang_cif.content.contains("1 1 TRP n\n1 2 VAL n\n"));
+    assert!(!overhang_cif.content.contains("PHE"));
+    assert!(!overhang_cif.content.contains("LYS"));
+
+    // (b) Sliced Native export (2..=4) retains full 4-aa _entity_poly_seq and label_seq_id = 2, 3, 4
+    let sliced_native_cif = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Mmcif,
+        atom_scope: ExportAtomScope::CaTrace,
+        b_factor_mode: ExportBFactorMode::Lddt,
+        sequence_mode: ExportSequenceMode::Native,
+        start_1based: 2,
+        end_1based: 4,
+        include_provenance: true,
+        accession: "NAT_SLICE",
+        title: "Native sliced export",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 21,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: None,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: Some(&lddt),
+        global_lddt: Some(0.865),
+        target_aligned_ascii: None,
+        target_label: None,
+        provenance: None,
+    });
+    assert_eq!(sliced_native_cif.emitted_residue_count, 3);
+    assert!(
+        sliced_native_cif
+            .content
+            .contains("1 1 GLY n\n1 2 VAL n\n1 3 PHE n\n1 4 LYS n\n")
+    );
+    assert!(
+        sliced_native_cif
+            .content
+            .contains("ATOM 1 C CA . VAL A 1 2 ?")
+    );
+    assert!(
+        sliced_native_cif
+            .content
+            .contains("ATOM 3 C CA . LYS A 1 4 ?")
+    );
+    assert!(sliced_native_cif.content.contains("1 1 A 2 VAL 1 88.00\n"));
+    assert!(sliced_native_cif.content.contains("3 1 A 4 LYS 1 91.00\n"));
+}
+
+#[test]
+fn threaded_construct_sliced_polymer_parity_and_break_annotations() {
+    let seq = [Residue::G, Residue::V, Residue::F, Residue::K];
+    let frame = sample_frame(&seq);
+    let atoms = frame.reconstruct_full(&seq).expect("backbone");
+    let lddt = [0.95_f32, 0.88, 0.72, 0.91];
+
+    // Sliced ThreadedConstruct (2..=4 on "WV-K") retains full 3-aa construct _entity_poly_seq
+    // (1 TRP, 2 VAL, 3 LYS), emits label_seq_id = 2 (VAL) and 3 (LYS), and annotates the
+    // unclosed spatial gap across deleted PHE(idx0=2)!
+    let sliced_threaded_cif = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Mmcif,
+        atom_scope: ExportAtomScope::CaTrace,
+        b_factor_mode: ExportBFactorMode::Lddt,
+        sequence_mode: ExportSequenceMode::ThreadedConstruct,
+        start_1based: 2,
+        end_1based: 4,
+        include_provenance: true,
+        accession: "THR_SLICE",
+        title: "Threaded sliced export",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 10,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: None,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: Some(&lddt),
+        global_lddt: Some(0.865),
+        target_aligned_ascii: Some(b"WV-K"),
+        target_label: Some("Construct_Gap"),
+        provenance: None,
+    });
+    assert_eq!(sliced_threaded_cif.emitted_residue_count, 2);
+    assert!(
+        sliced_threaded_cif
+            .content
+            .contains("1 1 TRP n\n1 2 VAL n\n1 3 LYS n\n")
+    );
+    assert!(
+        sliced_threaded_cif
+            .content
+            .contains("ATOM 1 C CA . VAL A 1 2 ?")
+    );
+    assert!(
+        sliced_threaded_cif
+            .content
+            .contains("ATOM 2 C CA . LYS A 1 3 ?")
+    );
+    assert!(
+        sliced_threaded_cif
+            .content
+            .contains("1 1 A 2 VAL 1 88.00\n")
+    );
+    assert!(
+        sliced_threaded_cif
+            .content
+            .contains("2 1 A 3 LYS 1 91.00\n")
+    );
+    assert!(
+        sliced_threaded_cif
+            .content
+            .contains("_pvault_construct.unclosed_backbone_breaks 'VAL11->LYS13:")
+    );
+
+    let sliced_threaded_pdb = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Pdb,
+        atom_scope: ExportAtomScope::CaTrace,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode: ExportSequenceMode::ThreadedConstruct,
+        start_1based: 2,
+        end_1based: 4,
+        include_provenance: true,
+        accession: "THR_SLICE",
+        title: "Threaded sliced PDB",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 10,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: None,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: Some(b"WV-K"),
+        target_label: Some("Construct_Gap"),
+        provenance: None,
+    });
+    assert!(sliced_threaded_pdb.content.contains("REMARK 465"));
+    assert!(
+        sliced_threaded_pdb
+            .content
+            .contains("REMARK 300 UNCLOSED_BACKBONE_BREAKS: 1")
+    );
+}
+
+#[test]
+fn test_export_advances_resseq_across_polymer_gap_runs_and_empty_threaded_target() {
+    use crate::nerf::synthesize_ideal_backbone;
+    use pvault_core::types::PolymerGapRun;
+    use std::f32::consts::PI;
+
+    let seq = vec![Residue::A; 10];
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 10];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    for at in &mut atoms[6..] {
+        for pt in [&mut at.n, &mut at.ca, &mut at.c, &mut at.o, &mut at.cb] {
+            pt[0] += 18.0;
+        }
+    }
+    let gaps = [PolymerGapRun {
+        atom_idx: 6,
+        missing_residues: 12,
+    }];
+    let frame =
+        AnchoredTorsionFrame::from_cartesian_with_gaps(&seq, &atoms, None, &gaps).expect("frame");
+
+    let pdb_prov = format_pdb_with_provenance(&PdbExportSpec {
+        accession: "GAP_EXP",
+        description: "Gap export test",
+        residues: &seq,
+        frame: &frame,
+        span_start_1based: 1,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        provenance: None,
+    })
+    .expect("format_pdb");
+    assert!(pdb_prov.contains("ALA A   6 "));
+    assert!(pdb_prov.contains("ALA A  19 "));
+    assert!(!pdb_prov.contains("ALA A   7 "));
+
+    let native_cif = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Mmcif,
+        atom_scope: ExportAtomScope::CaTrace,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode: ExportSequenceMode::Native,
+        start_1based: 1,
+        end_1based: 10,
+        include_provenance: false,
+        accession: "GAP_EXP",
+        title: "Gap mmCIF",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 1,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: Some(&frame),
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: None,
+        target_label: None,
+        provenance: None,
+    });
+    assert!(native_cif.content.contains("1 6 ALA n\n1 19 ALA n\n"));
+    assert!(native_cif.content.contains("ALA A 1 19 ?"));
+
+    // [MEDIUM-8]: empty target_aligned_ascii = Some(b"") in ThreadedConstruct must emit 0 residues
+    let empty_threaded = format_structure_export(&StructureExportSpec {
+        format: ExportFormat::Pdb,
+        atom_scope: ExportAtomScope::CaTrace,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode: ExportSequenceMode::ThreadedConstruct,
+        start_1based: 1,
+        end_1based: 10,
+        include_provenance: false,
+        accession: "EMPTY_THR",
+        title: "Empty target",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 1,
+        native_residues: &seq,
+        backbone_atoms: &atoms,
+        chi_frame: Some(&frame),
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii: Some(b""),
+        target_label: Some("Empty"),
+        provenance: None,
+    });
+    assert_eq!(empty_threaded.emitted_residue_count, 0);
+    assert_eq!(empty_threaded.emitted_atom_count, 0);
+}
+
+fn export_spec_for_parity<'a>(
+    format: ExportFormat,
+    atom_scope: ExportAtomScope,
+    sequence_mode: ExportSequenceMode,
+    native_residues: &'a [Residue],
+    backbone_atoms: &'a [crate::nerf::BackboneResidueAtoms],
+    chi_frame: Option<&'a AnchoredTorsionFrame>,
+    target_aligned_ascii: Option<&'a [u8]>,
+) -> StructureExportSpec<'a> {
+    StructureExportSpec {
+        format,
+        atom_scope,
+        b_factor_mode: ExportBFactorMode::PlddtOrBFactor,
+        sequence_mode,
+        start_1based: 1,
+        end_1based: native_residues.len(),
+        include_provenance: false,
+        accession: "FASTPATH_TEST",
+        title: "Fastpath parity",
+        chain_id: "A",
+        coordinate_source: "p3d",
+        domain_start_1based: 5,
+        native_residues,
+        backbone_atoms,
+        chi_frame,
+        temp_factors: ExportTempFactorTrack::Unannotated,
+        shannon_entropies: None,
+        per_residue_lddt: None,
+        global_lddt: None,
+        target_aligned_ascii,
+        target_label: Some("T1"),
+        provenance: None,
+    }
+}
+
+#[test]
+fn catrace_and_heavy_backbone_atoms_match_full_reconstruction_bit_identically() {
+    let native = [
+        Residue::G,
+        Residue::P,
+        Residue::W,
+        Residue::A,
+        Residue::B,
+        Residue::Z,
+        Residue::J,
+        Residue::O,
+        Residue::X,
+        Residue::K,
+    ];
+    let frame = sample_frame(&native);
+    let mut atoms = frame.reconstruct_full(&native).expect("backbone");
+    // Collapse native Gly(0) CB onto CA so threading a non-Gly exercises resolve_non_gly_cb.
+    atoms[0].cb = atoms[0].ca;
+
+    let mut chi_buf = [0.0_f32; 4];
+    for (idx0, &active_res) in native.iter().enumerate() {
+        let col_u16 = u16::try_from(idx0).expect("u16");
+        let q_slice = frame.chi_angles(idx0);
+        let cnt = q_slice.len().min(4);
+        for (dst, q) in chi_buf.iter_mut().zip(q_slice.iter().take(cnt)) {
+            *dst = q.to_radians();
+        }
+        let chis_opt = (cnt > 0).then_some(&chi_buf[..cnt]);
+        let full = reconstruct_residue_heavy_atoms(active_res, col_u16, &atoms[idx0], chis_opt);
+        let full_slice = full.atom_slice();
+
+        let ca_fast = ca_placed_heavy_atom(col_u16, atoms[idx0].ca);
+        assert_eq!(ca_fast, full_slice[1], "CaTrace mismatch at {idx0}");
+
+        let hb_fast = reconstruct_residue_heavy_backbone(active_res, col_u16, &atoms[idx0]);
+        let expected_cap = if active_res == Residue::G { 4 } else { 5 };
+        assert_eq!(
+            hb_fast.atom_slice(),
+            &full_slice[..full_slice.len().min(expected_cap)],
+            "HeavyBackbone mismatch at {idx0} ({active_res:?})"
+        );
+    }
+}
+
+fn export_atom_tail(fmt: ExportFormat, line: &str) -> &str {
+    match fmt {
+        ExportFormat::Pdb => &line[12..],
+        ExportFormat::Mmcif => line
+            .split_once(' ')
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .map_or(line, |(_, tail)| tail),
+    }
+}
+
+fn export_is_ca_line(fmt: ExportFormat, line: &str) -> bool {
+    match fmt {
+        ExportFormat::Pdb => &line[12..16] == " CA ",
+        ExportFormat::Mmcif => line.split_whitespace().nth(3) == Some("CA"),
+    }
+}
+
+fn export_is_hb_line(fmt: ExportFormat, line: &str) -> bool {
+    match fmt {
+        ExportFormat::Pdb => {
+            matches!(&line[12..16], " N  " | " CA " | " C  " | " O  " | " CB ")
+        }
+        ExportFormat::Mmcif => line
+            .split_whitespace()
+            .nth(3)
+            .is_some_and(|a| matches!(a, "N" | "CA" | "C" | "O" | "CB")),
+    }
+}
+
+#[test]
+fn gapped_pdb_and_mmcif_exports_match_across_scopes_and_threading() {
+    let native = [
+        Residue::G,
+        Residue::P,
+        Residue::W,
+        Residue::A,
+        Residue::B,
+        Residue::Z,
+        Residue::J,
+        Residue::O,
+        Residue::X,
+        Residue::K,
+    ];
+    let mut frame = sample_frame(&native);
+    // Inject an internal polymer gap so polymer_offset_0based(idx0) != idx0 is verified on all scopes.
+    frame.gap_runs.push(pvault_core::types::PolymerGapRun {
+        atom_idx: 3,
+        missing_residues: 9,
+    });
+    let mut atoms = frame.reconstruct_full(&native).expect("backbone");
+    atoms[0].cb = atoms[0].ca;
+    let target = b"WPGA-ZXOKR";
+
+    for fmt in [ExportFormat::Pdb, ExportFormat::Mmcif] {
+        for seq_mode in [
+            ExportSequenceMode::Native,
+            ExportSequenceMode::ThreadedConstruct,
+        ] {
+            let ca_out = format_structure_export(&export_spec_for_parity(
+                fmt,
+                ExportAtomScope::CaTrace,
+                seq_mode,
+                &native,
+                &atoms,
+                Some(&frame),
+                Some(target),
+            ));
+            let hb_out = format_structure_export(&export_spec_for_parity(
+                fmt,
+                ExportAtomScope::HeavyBackbone,
+                seq_mode,
+                &native,
+                &atoms,
+                Some(&frame),
+                Some(target),
+            ));
+            let all_out = format_structure_export(&export_spec_for_parity(
+                fmt,
+                ExportAtomScope::AllAtom,
+                seq_mode,
+                &native,
+                &atoms,
+                Some(&frame),
+                Some(target),
+            ));
+
+            assert_eq!(ca_out.emitted_residue_count, all_out.emitted_residue_count);
+            assert_eq!(hb_out.emitted_residue_count, all_out.emitted_residue_count);
+
+            let ca_tails: Vec<&str> = ca_out
+                .content
+                .lines()
+                .filter(|l| l.starts_with("ATOM") && export_is_ca_line(fmt, l))
+                .map(|l| export_atom_tail(fmt, l))
+                .collect();
+            let all_ca_tails: Vec<&str> = all_out
+                .content
+                .lines()
+                .filter(|l| l.starts_with("ATOM") && export_is_ca_line(fmt, l))
+                .map(|l| export_atom_tail(fmt, l))
+                .collect();
+            assert_eq!(ca_tails, all_ca_tails);
+
+            let hb_tails: Vec<&str> = hb_out
+                .content
+                .lines()
+                .filter(|l| l.starts_with("ATOM"))
+                .map(|l| export_atom_tail(fmt, l))
+                .collect();
+            let all_hb_tails: Vec<&str> = all_out
+                .content
+                .lines()
+                .filter(|l| l.starts_with("ATOM") && export_is_hb_line(fmt, l))
+                .map(|l| export_atom_tail(fmt, l))
+                .collect();
+            assert_eq!(hb_tails, all_hb_tails);
+        }
+    }
+}

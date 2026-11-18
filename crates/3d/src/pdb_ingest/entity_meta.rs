@@ -1,0 +1,591 @@
+//! SIFTS, `DBREF`, `AlphaFold` Fragment, and Multi-Entity `mmCIF` Metadata Matching
+//! (`pvault_3d::pdb_ingest::entity_meta`).
+
+use super::accumulator::SeqIdOrigin;
+use core::num::NonZeroU16;
+use pvault_core::types::{ExperimentalResolution, StructureSource, TaxId};
+use std::fmt::Write as _;
+
+/// Niche-optimized 1-based `AlphaFold` fragment identifier (`AF-<ACC>-F<N>-model_v4`).
+/// `Option<AlphaFoldFragmentId>` occupies 2 bytes (`0` niche).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AlphaFoldFragmentId(pub NonZeroU16);
+
+impl AlphaFoldFragmentId {
+    /// Primary N-terminal fragment (`F1`), which claims the bare canonical `UniProt` accession and `db_code`.
+    pub const CANONICAL_F1: Self = match NonZeroU16::new(1) {
+        Some(nz) => Self(nz),
+        None => unreachable!(),
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn new(fragment_num: u16) -> Option<Self> {
+        match NonZeroU16::new(fragment_num) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_canonical_f1(self) -> bool {
+        self.0.get() == 1
+    }
+}
+
+/// Parses an `AlphaFold` entry or filename stem (e.g. `"AF-P0A6F5-F1-model_v4.cif.gz"` or `"AF-P0A6F5-F2"`)
+/// into `(uniprot_accession, Option<AlphaFoldFragmentId>)`.
+#[must_use]
+pub fn parse_alphafold_identifier(raw_stem_or_entry: &str) -> Option<(&str, AlphaFoldFragmentId)> {
+    let base = raw_stem_or_entry
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw_stem_or_entry);
+    let rest = base
+        .strip_prefix("AF-")
+        .or_else(|| base.strip_prefix("af-"))?;
+    let mut parts = rest.split('-');
+    let acc = parts.next()?.trim();
+    if acc.is_empty() {
+        return None;
+    }
+    let frag_part = parts.next()?;
+    let frag_digits = frag_part
+        .strip_prefix('F')
+        .or_else(|| frag_part.strip_prefix('f'))?;
+    let frag_num: u16 = frag_digits.parse().ok()?;
+    let frag_id = AlphaFoldFragmentId::new(frag_num)?;
+    Some((acc, frag_id))
+}
+
+/// Counts canonical polymer residues in an `mmCIF` `_entity_poly.pdbx_seq_one_letter_code[_can]` value,
+/// ignoring whitespace and treating each parenthesized non-standard monomer `(MSE)` as 1 residue.
+#[must_use]
+pub(super) fn count_mmcif_entity_poly_residues(seq_str: &str) -> u32 {
+    let trimmed = seq_str.trim();
+    if trimmed.is_empty() || trimmed == "?" || trimmed == "." {
+        return 0;
+    }
+    let mut count = 0u32;
+    let mut in_paren = false;
+    for b in trimmed.bytes() {
+        if in_paren {
+            if b == b')' {
+                in_paren = false;
+            }
+        } else if b == b'(' {
+            in_paren = true;
+            count = count.saturating_add(1);
+        } else if b.is_ascii_alphabetic() {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PerEntityExtractedMeta {
+    pub(super) entity_id: String,
+    pub(super) description: String,
+    pub(super) strand_ids: Vec<String>,
+    pub(super) tax_id: Option<TaxId>,
+    pub(super) organism_scientific: String,
+    pub(super) gene_name: String,
+    pub(super) full_chain_len: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct StructRefExtractedMeta {
+    pub(super) ref_id: String,
+    pub(super) entity_id: String,
+    pub(super) is_uniprot: bool,
+    pub(super) db_accession: String,
+    pub(super) db_code: String,
+}
+
+/// Reference database sequence alignment anchor for a polymer chain (`INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChainRefAlignment {
+    /// 1-based `_struct_ref_seq.seq_align_beg` (`LabelPolySeq` origin).
+    pub(super) label_poly_pos: Option<i32>,
+    /// Author `DBREF` `seqBegin` / `_struct_ref_seq.pdbx_auth_seq_align_beg` (`AuthorResSeq` origin).
+    pub(super) auth_res_seq: Option<i32>,
+    /// 1-based target database alignment start (`dbseqBegin` / `seq_db_align_begin`).
+    pub(super) uniprot_db_start: Option<u16>,
+}
+
+impl ChainRefAlignment {
+    #[inline]
+    pub(super) fn merge_earliest(&mut self, candidate: Self) {
+        let Some(cand_db) = candidate.uniprot_db_start else {
+            return;
+        };
+        if self.uniprot_db_start.is_none_or(|prev| cand_db < prev) {
+            *self = candidate;
+        } else if self.uniprot_db_start == Some(cand_db) {
+            self.label_poly_pos = self.label_poly_pos.or(candidate.label_poly_pos);
+            self.auth_res_seq = self.auth_res_seq.or(candidate.auth_res_seq);
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn resolve_span_start_1based(
+        self,
+        first_modeled_seq: i32,
+        seq_origin: SeqIdOrigin,
+    ) -> (u16, bool) {
+        let Some(db_beg) = self.uniprot_db_start else {
+            let fallback = u16::try_from(first_modeled_seq.max(1)).unwrap_or(1);
+            return (fallback, false);
+        };
+        let ref_seq_beg = match seq_origin {
+            SeqIdOrigin::LabelPolySeq => self.label_poly_pos.unwrap_or(1),
+            SeqIdOrigin::AuthorResSeq => self
+                .auth_res_seq
+                .or(self.label_poly_pos)
+                .unwrap_or(first_modeled_seq),
+        };
+        let delta_lead = i64::from(first_modeled_seq) - i64::from(ref_seq_beg);
+        let mapped = (i64::from(db_beg) + delta_lead).clamp(1, i64::from(u16::MAX));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "mapped is clamped to [1, u16::MAX] before u16 cast"
+        )]
+        (mapped as u16, true)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PerChainExtractedMeta {
+    pub(super) chain_label: String,
+    pub(super) entity_id: String,
+    pub(super) ref_id: String,
+    pub(super) db_accession: String,
+    pub(super) db_code: String,
+    pub(super) ref_align: ChainRefAlignment,
+    pub(super) full_chain_len: u32,
+}
+
+#[derive(Default)]
+pub(super) struct ExtractedStructureMeta {
+    pub(super) entry_id: String,
+    pub(super) db_name: String,
+    pub(super) db_accession: String,
+    pub(super) db_code: String,
+    pub(super) gene_name: String,
+    pub(super) organism_scientific: String,
+    pub(super) title: String,
+    pub(super) tax_id: Option<TaxId>,
+    pub(super) source: Option<StructureSource>,
+    pub(super) resolution: Option<ExperimentalResolution>,
+    pub(super) global_plddt: Option<f32>,
+    pub(super) ref_align: ChainRefAlignment,
+    pub(super) full_chain_len: u32,
+    pub(super) entities: Vec<PerEntityExtractedMeta>,
+    pub(super) struct_refs: Vec<StructRefExtractedMeta>,
+    pub(super) chains: Vec<PerChainExtractedMeta>,
+}
+
+#[inline]
+#[must_use]
+pub(super) fn is_uniprot_db_name(db_name: &str) -> bool {
+    let trimmed = db_name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("UNP")
+        || trimmed.eq_ignore_ascii_case("UNIPROT")
+        || trimmed.eq_ignore_ascii_case("SWS")
+}
+
+#[inline]
+#[must_use]
+fn is_canonical_pdb_4char_stem(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 4
+        && trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+#[inline]
+#[must_use]
+fn strip_structure_extensions(file_name: &str) -> &str {
+    let file_base = file_name.rsplit('/').next().unwrap_or(file_name);
+    let no_gz = file_base
+        .strip_suffix(".gz")
+        .or_else(|| file_base.strip_suffix(".zst"))
+        .unwrap_or(file_base);
+    no_gz
+        .strip_suffix(".cif")
+        .or_else(|| no_gz.strip_suffix(".mmcif"))
+        .or_else(|| no_gz.strip_suffix(".pdb"))
+        .or_else(|| no_gz.strip_suffix(".ent"))
+        .unwrap_or(no_gz)
+}
+
+impl ExtractedStructureMeta {
+    pub(super) fn upsert_entity_mut(&mut self, entity_id: &str) -> &mut PerEntityExtractedMeta {
+        if let Some(pos) = self.entities.iter().position(|e| e.entity_id == entity_id) {
+            return &mut self.entities[pos];
+        }
+        self.entities.push(PerEntityExtractedMeta {
+            entity_id: entity_id.to_owned(),
+            ..PerEntityExtractedMeta::default()
+        });
+        let last = self.entities.len() - 1;
+        &mut self.entities[last]
+    }
+
+    pub(super) fn upsert_struct_ref_mut(&mut self, ref_id: &str) -> &mut StructRefExtractedMeta {
+        if let Some(pos) = self.struct_refs.iter().position(|r| r.ref_id == ref_id) {
+            return &mut self.struct_refs[pos];
+        }
+        self.struct_refs.push(StructRefExtractedMeta {
+            ref_id: ref_id.to_owned(),
+            is_uniprot: true,
+            ..StructRefExtractedMeta::default()
+        });
+        let last = self.struct_refs.len() - 1;
+        &mut self.struct_refs[last]
+    }
+
+    pub(super) fn upsert_chain_mut(&mut self, chain_label: &str) -> &mut PerChainExtractedMeta {
+        if let Some(pos) = self
+            .chains
+            .iter()
+            .position(|c| c.chain_label.eq_ignore_ascii_case(chain_label))
+        {
+            return &mut self.chains[pos];
+        }
+        self.chains.push(PerChainExtractedMeta {
+            chain_label: chain_label.to_owned(),
+            ..PerChainExtractedMeta::default()
+        });
+        let last = self.chains.len() - 1;
+        &mut self.chains[last]
+    }
+
+    #[must_use]
+    pub(super) fn resolve_chain_ref_align(&self, chain_label: &str) -> ChainRefAlignment {
+        if self.chains.is_empty() {
+            return self.ref_align;
+        }
+        let chain_entry = self
+            .chains
+            .iter()
+            .find(|c| c.chain_label.eq_ignore_ascii_case(chain_label));
+        if let Some(ce) = chain_entry {
+            let ref_valid = ce.ref_id.is_empty()
+                || self
+                    .struct_refs
+                    .iter()
+                    .find(|r| r.ref_id == ce.ref_id)
+                    .is_none_or(|r| r.is_uniprot);
+            if ref_valid && ce.ref_align.uniprot_db_start.is_some() {
+                return ce.ref_align;
+            }
+        }
+        self.ref_align
+    }
+
+    fn resolve_entity_and_struct_ref<'a>(
+        &'a self,
+        chain_label: &str,
+        chain_entry: Option<&'a PerChainExtractedMeta>,
+    ) -> (
+        bool,
+        Option<&'a PerEntityExtractedMeta>,
+        Option<&'a StructRefExtractedMeta>,
+    ) {
+        let struct_ref_by_ref_id = chain_entry.and_then(|ce| {
+            (!ce.ref_id.is_empty())
+                .then(|| self.struct_refs.iter().find(|r| r.ref_id == ce.ref_id))
+                .flatten()
+        });
+        let chain_ref_is_unp = struct_ref_by_ref_id.is_none_or(|r| r.is_uniprot);
+
+        let entity_id = chain_entry
+            .map(|c| c.entity_id.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                struct_ref_by_ref_id
+                    .map(|r| r.entity_id.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.entities
+                    .iter()
+                    .find(|e| {
+                        e.strand_ids
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(chain_label))
+                    })
+                    .map(|e| e.entity_id.as_str())
+            })
+            .unwrap_or("");
+
+        let entity_entry = if !entity_id.is_empty() {
+            self.entities.iter().find(|e| e.entity_id == entity_id)
+        } else if self.entities.len() == 1 {
+            self.entities.first()
+        } else {
+            None
+        };
+
+        let struct_ref_by_entity = (!entity_id.is_empty())
+            .then(|| {
+                self.struct_refs
+                    .iter()
+                    .find(|r| r.is_uniprot && r.entity_id == entity_id)
+            })
+            .flatten()
+            .or_else(|| {
+                (self.struct_refs.len() == 1)
+                    .then(|| self.struct_refs.first().filter(|r| r.is_uniprot))
+                    .flatten()
+            });
+
+        let valid_unp_struct_ref = struct_ref_by_ref_id
+            .filter(|r| r.is_uniprot)
+            .or(struct_ref_by_entity);
+        (chain_ref_is_unp, entity_entry, valid_unp_struct_ref)
+    }
+
+    #[must_use]
+    pub(super) fn resolve_for_chain(
+        &self,
+        chain_label: &str,
+        builder_sifts_acc: &str,
+    ) -> Option<Self> {
+        let scalar_is_unp = is_uniprot_db_name(&self.db_name);
+        if self.entities.is_empty()
+            && self.struct_refs.is_empty()
+            && self.chains.is_empty()
+            && builder_sifts_acc.is_empty()
+            && scalar_is_unp
+        {
+            return None;
+        }
+        let chain_entry = self
+            .chains
+            .iter()
+            .find(|c| c.chain_label.eq_ignore_ascii_case(chain_label));
+        let (chain_ref_is_unp, entity_entry, valid_unp_struct_ref) =
+            self.resolve_entity_and_struct_ref(chain_label, chain_entry);
+
+        let db_accession = if !builder_sifts_acc.is_empty() {
+            builder_sifts_acc.to_owned()
+        } else if let Some(ce) = chain_entry
+            && chain_ref_is_unp
+            && !ce.db_accession.is_empty()
+        {
+            ce.db_accession.clone()
+        } else if let Some(sr) = valid_unp_struct_ref
+            && !sr.db_accession.is_empty()
+        {
+            sr.db_accession.clone()
+        } else if scalar_is_unp {
+            self.db_accession.clone()
+        } else {
+            String::new()
+        };
+
+        let db_code = if let Some(ce) = chain_entry
+            && chain_ref_is_unp
+            && !ce.db_code.is_empty()
+        {
+            ce.db_code.clone()
+        } else if let Some(sr) = valid_unp_struct_ref
+            && !sr.db_code.is_empty()
+        {
+            sr.db_code.clone()
+        } else if scalar_is_unp {
+            self.db_code.clone()
+        } else {
+            String::new()
+        };
+
+        let gene_name = entity_entry
+            .map(|e| e.gene_name.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.gene_name)
+            .to_owned();
+        let organism_scientific = entity_entry
+            .map(|e| e.organism_scientific.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.organism_scientific)
+            .to_owned();
+        let title = entity_entry
+            .map(|e| e.description.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.title)
+            .to_owned();
+        let tax_id = entity_entry.and_then(|e| e.tax_id).or(self.tax_id);
+        let ref_align = self.resolve_chain_ref_align(chain_label);
+        let full_chain_len = chain_entry
+            .map(|c| c.full_chain_len)
+            .filter(|&n| n > 0)
+            .or_else(|| entity_entry.map(|e| e.full_chain_len).filter(|&n| n > 0))
+            .unwrap_or(self.full_chain_len);
+
+        Some(Self {
+            entry_id: self.entry_id.clone(),
+            db_name: self.db_name.clone(),
+            db_accession,
+            db_code,
+            gene_name,
+            organism_scientific,
+            title,
+            tax_id,
+            source: self.source,
+            resolution: self.resolution,
+            global_plddt: self.global_plddt,
+            ref_align,
+            full_chain_len,
+            entities: Vec::new(),
+            struct_refs: Vec::new(),
+            chains: Vec::new(),
+        })
+    }
+
+    pub(super) fn resolve_identifiers(
+        &self,
+        file_name_hint: Option<&str>,
+        chain_label: &str,
+        num_chains: usize,
+        chain_db_accession: Option<&str>,
+    ) -> (
+        String,
+        Option<String>,
+        Option<AlphaFoldFragmentId>,
+        StructureSource,
+    ) {
+        let af_from_entry = (!self.entry_id.is_empty())
+            .then(|| parse_alphafold_identifier(&self.entry_id))
+            .flatten()
+            .or_else(|| file_name_hint.and_then(parse_alphafold_identifier));
+
+        let source = self.source.unwrap_or(if af_from_entry.is_some() {
+            StructureSource::AfdbSwissProt
+        } else {
+            StructureSource::WwPdb
+        });
+
+        let effective_db_acc = chain_db_accession
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.db_accession.as_str());
+
+        if let Some((af_acc, frag_id)) = af_from_entry {
+            let base_acc = if effective_db_acc.is_empty() {
+                af_acc
+            } else {
+                effective_db_acc
+            };
+            let primary_accession = if frag_id.is_canonical_f1() {
+                base_acc.to_owned()
+            } else {
+                format!("{base_acc}-F{}", frag_id.get())
+            };
+            let secondary = if frag_id.is_canonical_f1()
+                && !self.db_code.is_empty()
+                && !self.db_code.eq_ignore_ascii_case(&primary_accession)
+            {
+                Some(self.db_code.clone())
+            } else {
+                None
+            };
+            return (primary_accession, secondary, Some(frag_id), source);
+        }
+
+        let hint_stem = file_name_hint.map(strip_structure_extensions);
+        let canonical_pdb_id = if is_canonical_pdb_4char_stem(&self.entry_id) {
+            Some(self.entry_id.as_str())
+        } else {
+            hint_stem.filter(|s| is_canonical_pdb_4char_stem(s))
+        };
+
+        // Option 2C (`INV-P3D-WWPDB-CANONICAL-ID-2`): Any canonical 4-character wwPDB entry
+        // always uses `<ENTRY_ID>_<CHAIN>` as `primary_accession` (regardless of `num_chains`),
+        // and stores the bare SIFTS/DBREF UniProt accession in `secondary_accession`.
+        if let Some(pdb_id) = canonical_pdb_id {
+            let chain_suffix = if chain_label.is_empty() {
+                "A"
+            } else {
+                chain_label
+            };
+            let primary = format!("{}_{chain_suffix}", pdb_id.to_ascii_uppercase());
+            let secondary = if !effective_db_acc.is_empty()
+                && !effective_db_acc.eq_ignore_ascii_case(&primary)
+            {
+                Some(effective_db_acc.to_owned())
+            } else if !self.db_code.is_empty() && !self.db_code.eq_ignore_ascii_case(&primary) {
+                Some(self.db_code.clone())
+            } else {
+                None
+            };
+            return (primary, secondary, None, source);
+        }
+
+        let base_stem = if !effective_db_acc.is_empty() && num_chains == 1 {
+            effective_db_acc.to_owned()
+        } else if !self.entry_id.is_empty() {
+            if num_chains > 1 && !chain_label.is_empty() {
+                format!("{}_{chain_label}", self.entry_id)
+            } else {
+                self.entry_id.clone()
+            }
+        } else if let Some(stem) = hint_stem {
+            if num_chains > 1 && !chain_label.is_empty() {
+                format!("{stem}_{chain_label}")
+            } else {
+                stem.to_owned()
+            }
+        } else if !chain_label.is_empty() {
+            format!("CHAIN_{chain_label}")
+        } else {
+            "STRUCTURE_1".to_owned()
+        };
+
+        let secondary =
+            if !effective_db_acc.is_empty() && !effective_db_acc.eq_ignore_ascii_case(&base_stem) {
+                Some(effective_db_acc.to_owned())
+            } else if !self.db_code.is_empty() && !self.db_code.eq_ignore_ascii_case(&base_stem) {
+                Some(
+                    if num_chains > 1 && !chain_label.is_empty() && !self.db_code.contains('.') {
+                        format!("{}_{chain_label}", self.db_code)
+                    } else {
+                        self.db_code.clone()
+                    },
+                )
+            } else {
+                None
+            };
+
+        (base_stem, secondary, None, source)
+    }
+
+    pub(super) fn format_description(&self) -> String {
+        let mut desc = if !self.title.is_empty() {
+            self.title.clone()
+        } else if !self.db_code.is_empty() {
+            self.db_code.clone()
+        } else {
+            "3D Structure".to_owned()
+        };
+        if !self.gene_name.is_empty() && !desc.contains("GN=") {
+            let _ = write!(desc, " GN={}", self.gene_name);
+        }
+        if !self.organism_scientific.is_empty() && !desc.contains("OS=") {
+            let _ = write!(desc, " [OS={}]", self.organism_scientific);
+        }
+        desc
+    }
+}

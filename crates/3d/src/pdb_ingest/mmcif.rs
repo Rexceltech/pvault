@@ -1,15 +1,20 @@
 //! Single-Pass Zero-AST Streaming `mmCIF` / `ModelCIF` (`.cif`) Coordinate Parser
 //! (`pvault_3d::pdb_ingest::mmcif`).
 
-use super::{
-    BackboneAtomSlot, ChainModelBuilder, ChainRefAlignment, ChiAtomSlot, ExtractedStructureMeta,
-    HetatmHeavyAtom, ParsedStructureChain, ResidueAccumulatorKey, ResidueAtomHeader, SeqIdOrigin,
-    count_mmcif_entity_poly_residues, group_builders_into_chains,
-    is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes, is_uniprot_db_name,
-    normalize_alt_loc_byte, parse_f32_fast_bytes, parse_i32_fast_bytes,
-    parse_three_letter_residue_bytes, parse_u16_fast_bytes, resolve_or_create_builder_idx,
-    trim_ascii_fast,
+use super::ParsedStructureChain;
+use super::accumulator::{
+    BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAccumulatorKey, ResidueAtomHeader,
+    SeqIdOrigin, is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes,
+    normalize_alt_loc_byte,
 };
+use super::ascii::{parse_f32_fast_bytes, parse_i32_fast_bytes, parse_u16_fast_bytes};
+use super::chain_builder::{
+    ChainModelBuilder, group_builders_into_chains, resolve_or_create_builder_idx,
+};
+use super::entity_meta::{
+    ChainRefAlignment, ExtractedStructureMeta, count_mmcif_entity_poly_residues, is_uniprot_db_name,
+};
+use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
 use pvault_core::types::{
     CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, Residue, StructureSource,
     TaxId,
@@ -441,7 +446,7 @@ fn parse_mmcif_seq_coord(
     }
     if let Some(auth_clean) = clean_mmcif_val_bytes(auth_seq_tok)
         && let Some(seq) = parse_i32_fast_bytes(auth_clean)
-            .or_else(|| crate::export::decode_hybrid36_i32(auth_clean))
+            .or_else(|| crate::pdb_residues::decode_hybrid36_i32(auth_clean))
     {
         return Some((SeqIdOrigin::AuthorResSeq, seq, raw_ins_code));
     }

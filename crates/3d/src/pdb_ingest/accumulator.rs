@@ -1,0 +1,475 @@
+//! Stack-Allocated Per-Residue Heavy-Atom & `altLoc` Conformer Accumulator
+//! (`pvault_3d::pdb_ingest::accumulator`).
+
+use crate::nerf::{
+    BOND_ANGLE_CA_C_O, BOND_ANGLE_N_C_CA_CB, BOND_LEN_C_O, BOND_LEN_CA_CB, BOND_LEN_CA_CB_PRO,
+    BackboneResidueAtoms, DIHEDRAL_N_C_CA_CB, DIHEDRAL_N_C_CA_CB_PRO, NerfBondGeometry,
+    dihedral_angle, nerf_place_atom_with_sincos,
+};
+use crate::pdb_residues::trim_ascii_fast;
+use pvault_core::types::{CofactorCode, Residue};
+
+/// Closed 5-slot backbone + $C_\beta$ atom role discriminator.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BackboneAtomSlot {
+    N = 0,
+    Ca = 1,
+    C = 2,
+    O = 3,
+    Cb = 4,
+}
+
+impl BackboneAtomSlot {
+    pub const MANDATORY_TRIAD_MASK: u8 =
+        (1u8 << (Self::N as u8)) | (1u8 << (Self::Ca as u8)) | (1u8 << (Self::C as u8));
+
+    #[inline]
+    #[must_use]
+    pub const fn from_atom_name_bytes(bytes: &[u8]) -> Option<Self> {
+        match trim_ascii_fast(bytes) {
+            b"N" => Some(Self::N),
+            b"CA" => Some(Self::Ca),
+            b"C" => Some(Self::C),
+            b"O" | b"OXT" => Some(Self::O),
+            b"CB" => Some(Self::Cb),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+}
+
+/// Closed 4-slot sidechain heavy-atom role discriminator for canonical IUPAC `chi_1..chi_4`
+/// dihedral extraction (`3D-01`, Lovell et al., *Proteins* 2000).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ChiAtomSlot {
+    /// $\gamma$ heavy atom defining `chi_1 = dihedral(N, CA, CB, X_gamma)`.
+    Gamma = 0,
+    /// $\delta$ heavy atom defining `chi_2 = dihedral(CA, CB, X_gamma, X_delta)`.
+    Delta = 1,
+    /// $\epsilon$ heavy atom defining `chi_3 = dihedral(CB, X_gamma, X_delta, X_epsilon)`.
+    Epsilon = 2,
+    /// $\zeta$ heavy atom defining `chi_4 = dihedral(X_gamma, X_delta, X_epsilon, X_zeta)`.
+    Zeta = 3,
+}
+
+impl ChiAtomSlot {
+    #[inline]
+    #[must_use]
+    pub const fn from_atom_name_bytes(bytes: &[u8]) -> Option<Self> {
+        match trim_ascii_fast(bytes) {
+            b"CG" | b"CG1" | b"OG" | b"OG1" | b"SG" | b"SEG" => Some(Self::Gamma),
+            b"CD" | b"CD1" | b"OD1" | b"ND1" | b"SD" | b"SE" => Some(Self::Delta),
+            b"CE" | b"NE" | b"OE1" => Some(Self::Epsilon),
+            b"CZ" | b"NZ" => Some(Self::Zeta),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+}
+
+/// Returns `true` if `bytes` is a coordinating or polar sidechain heavy atom name (`SG`, `ND1`,
+/// `NE2`, `OD1`, `OD2`, `OE1`, `OE2`, `OG`, `OG1`, `OH`, `NZ`, `SD`, `NE`, `NH1`, `NH2`, `ND2`, `NE1`).
+#[inline]
+#[must_use]
+pub const fn is_coordinating_sidechain_atom_bytes(bytes: &[u8]) -> bool {
+    matches!(
+        trim_ascii_fast(bytes),
+        b"SG"
+            | b"ND1"
+            | b"NE2"
+            | b"OD1"
+            | b"OD2"
+            | b"OE1"
+            | b"OE2"
+            | b"OG"
+            | b"OG1"
+            | b"OH"
+            | b"NZ"
+            | b"SD"
+            | b"NE"
+            | b"NH1"
+            | b"NH2"
+            | b"ND2"
+            | b"NE1"
+    )
+}
+
+/// Returns `true` if `atom_name_bytes` or `element_bytes` represents a hydrogen/deuterium atom.
+#[inline]
+#[must_use]
+pub const fn is_hydrogen_atom_bytes(atom_name_bytes: &[u8], element_bytes: &[u8]) -> bool {
+    let elem = trim_ascii_fast(element_bytes);
+    if matches!(elem, b"H" | b"D" | b"h" | b"d") {
+        return true;
+    }
+    if elem.is_empty() {
+        let name = trim_ascii_fast(atom_name_bytes);
+        if let [b'H' | b'D' | b'h' | b'd', ..] = *name {
+            return true;
+        }
+    }
+    false
+}
+
+/// Closed discriminator for polymer sequence-number coordinate origin (`INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SeqIdOrigin {
+    /// 1-based entity polymer coordinate (`_atom_site.label_seq_id` / SIFTS `RES_BEG`).
+    #[default]
+    LabelPolySeq = 0,
+    /// Author-assigned residue sequence number (`PDB` `resSeq` / `_atom_site.auth_seq_id` / SIFTS `PDB_BEG`).
+    AuthorResSeq = 1,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ResidueAccumulatorKey {
+    pub(super) seq_origin: SeqIdOrigin,
+    pub(super) res_seq: i32,
+    pub(super) ins_code: u8,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(super) struct ResidueAtomHeader {
+    pub(super) key: ResidueAccumulatorKey,
+    pub(super) alt_loc: u8,
+    pub(super) residue: Residue,
+}
+
+/// Normalizes an alternate-location indicator byte slice (`' '`, `'.'`, `'?'`, `'A'`, `'B'`, `'1'`, ...)
+/// to `b' '` (blank/shared conformer) or an uppercase ASCII conformer byte (`b'A'`, `b'B'`, ...).
+#[inline]
+#[must_use]
+pub(super) const fn normalize_alt_loc_byte(altloc: &[u8]) -> u8 {
+    let bytes = trim_ascii_fast(altloc);
+    if bytes.is_empty() || matches!(bytes[0], b'.' | b'?') {
+        b' '
+    } else {
+        bytes[0].to_ascii_uppercase()
+    }
+}
+
+#[inline]
+const fn is_preferred_primary_alt_loc(alt: u8) -> bool {
+    matches!(alt, b'A' | b'1')
+}
+
+/// Single `MODEL 1` heavy `HETATM` atom belonging to a non-solvent biological cofactor or ligand.
+#[derive(Copy, Clone, Debug)]
+pub struct HetatmHeavyAtom {
+    pub code: CofactorCode,
+    pub xyz: [f32; 3],
+}
+
+/// Stack-allocated per-residue heavy-atom accumulator (`zero heap allocations` per atom row).
+#[derive(Copy, Clone, Debug)]
+pub struct ResidueAtomAccumulator {
+    pub coords: [[f32; 3]; 5],
+    pub chi_coords: [[f32; 3]; 4],
+    pub chi_present_mask: u8,
+    pub sidechain_coords: [[f32; 3]; 6],
+    pub sidechain_count: u8,
+    pub present_mask: u8,
+    pub locked_alt_loc: u8,
+    pub backbone_nonblank_mask: u8,
+    pub chi_nonblank_mask: u8,
+    pub sidechain_nonblank_mask: u8,
+    pub ca_b_factor: f32,
+    pub seq_origin: SeqIdOrigin,
+    pub res_seq: i32,
+    pub ins_code: u8,
+    pub residue: Residue,
+}
+
+impl ResidueAtomAccumulator {
+    #[inline]
+    #[must_use]
+    pub const fn new(res_seq: i32, ins_code: u8, residue: Residue) -> Self {
+        Self::new_with_origin(SeqIdOrigin::LabelPolySeq, res_seq, ins_code, residue)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn new_with_origin(
+        seq_origin: SeqIdOrigin,
+        res_seq: i32,
+        ins_code: u8,
+        residue: Residue,
+    ) -> Self {
+        Self {
+            coords: [[0.0; 3]; 5],
+            chi_coords: [[0.0; 3]; 4],
+            chi_present_mask: 0,
+            sidechain_coords: [[0.0; 3]; 6],
+            sidechain_count: 0,
+            present_mask: 0,
+            locked_alt_loc: b' ',
+            backbone_nonblank_mask: 0,
+            chi_nonblank_mask: 0,
+            sidechain_nonblank_mask: 0,
+            ca_b_factor: 0.0,
+            seq_origin,
+            res_seq,
+            ins_code,
+            residue,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn key(&self) -> ResidueAccumulatorKey {
+        ResidueAccumulatorKey {
+            seq_origin: self.seq_origin,
+            res_seq: self.res_seq,
+            ins_code: self.ins_code,
+        }
+    }
+
+    /// Evaluates per-residue `altLoc` conformer compatibility and upgrades a secondary-locked
+    /// residue (e.g. `'B'` seen before `'A'`) to preferred primary (`'A'` or `'1'`) while retaining
+    /// any shared blank `' '` atoms (`INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+    #[inline]
+    fn accept_or_upgrade_alt_loc(&mut self, alt_loc: u8) -> bool {
+        if alt_loc == b' ' {
+            return true;
+        }
+        if self.locked_alt_loc == b' ' {
+            self.locked_alt_loc = alt_loc;
+            return true;
+        }
+        if self.locked_alt_loc == alt_loc {
+            return true;
+        }
+        if is_preferred_primary_alt_loc(alt_loc)
+            && !is_preferred_primary_alt_loc(self.locked_alt_loc)
+        {
+            self.present_mask &= !self.backbone_nonblank_mask;
+            if (self.backbone_nonblank_mask & BackboneAtomSlot::Ca.bit()) != 0 {
+                self.ca_b_factor = 0.0;
+            }
+            self.backbone_nonblank_mask = 0;
+            self.chi_present_mask &= !self.chi_nonblank_mask;
+            self.chi_nonblank_mask = 0;
+            if self.sidechain_nonblank_mask != 0 {
+                let mut dst = 0usize;
+                for src in 0..usize::from(self.sidechain_count) {
+                    if (self.sidechain_nonblank_mask & (1u8 << src)) == 0 {
+                        self.sidechain_coords[dst] = self.sidechain_coords[src];
+                        dst += 1;
+                    }
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "dst <= sidechain_count <= 6 fits in u8"
+                )]
+                {
+                    self.sidechain_count = dst as u8;
+                }
+                self.sidechain_nonblank_mask = 0;
+            }
+            self.locked_alt_loc = alt_loc;
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn will_accept_backbone_slot(
+        &self,
+        alt_loc: u8,
+        slot: BackboneAtomSlot,
+    ) -> bool {
+        let bit = slot.bit();
+        if alt_loc == b' ' || self.locked_alt_loc == b' ' || self.locked_alt_loc == alt_loc {
+            return (self.present_mask & bit) == 0;
+        }
+        if is_preferred_primary_alt_loc(alt_loc)
+            && !is_preferred_primary_alt_loc(self.locked_alt_loc)
+        {
+            return ((self.present_mask & !self.backbone_nonblank_mask) & bit) == 0;
+        }
+        false
+    }
+
+    #[inline]
+    pub fn record_atom(&mut self, slot: BackboneAtomSlot, xyz: [f32; 3], b_factor: f32) {
+        self.record_atom_with_alt(b' ', slot, xyz, b_factor);
+    }
+
+    #[inline]
+    pub fn record_atom_with_alt(
+        &mut self,
+        alt_loc: u8,
+        slot: BackboneAtomSlot,
+        xyz: [f32; 3],
+        b_factor: f32,
+    ) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+            return;
+        }
+        let bit = slot.bit();
+        // Keep the first compatible occurrence (e.g. "O" over "OXT"), ensuring CA B-factor / pLDDT
+        // extraction is invariant to atom row order while upgrading 'B' -> 'A' deterministically.
+        if (self.present_mask & bit) == 0 {
+            self.coords[slot as usize] = xyz;
+            self.present_mask |= bit;
+            if alt_loc != b' ' {
+                self.backbone_nonblank_mask |= bit;
+            }
+            if slot == BackboneAtomSlot::Ca {
+                self.ca_b_factor = if b_factor.is_finite() && b_factor > 0.0 {
+                    b_factor
+                } else {
+                    0.0
+                };
+            }
+        }
+    }
+
+    #[inline]
+    pub fn record_chi_atom(&mut self, slot: ChiAtomSlot, xyz: [f32; 3]) {
+        self.record_chi_atom_with_alt(b' ', slot, xyz);
+    }
+
+    #[inline]
+    pub fn record_chi_atom_with_alt(&mut self, alt_loc: u8, slot: ChiAtomSlot, xyz: [f32; 3]) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+            return;
+        }
+        // In wwPDB CCD, `SE` is the delta selenium in Selenomethionine (`MSE` -> `Residue::M`)
+        // and the gamma selenium in Selenocysteine (`SEC` -> `Residue::U`).
+        let effective_slot = if self.residue == Residue::U && slot == ChiAtomSlot::Delta {
+            ChiAtomSlot::Gamma
+        } else {
+            slot
+        };
+        let bit = effective_slot.bit();
+        if (self.chi_present_mask & bit) == 0 {
+            self.chi_coords[effective_slot as usize] = xyz;
+            self.chi_present_mask |= bit;
+            if alt_loc != b' ' {
+                self.chi_nonblank_mask |= bit;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn record_sidechain_atom(&mut self, xyz: [f32; 3]) {
+        self.record_sidechain_atom_with_alt(b' ', xyz);
+    }
+
+    #[inline]
+    pub fn record_sidechain_atom_with_alt(&mut self, alt_loc: u8, xyz: [f32; 3]) {
+        if !self.accept_or_upgrade_alt_loc(alt_loc) {
+            return;
+        }
+        let idx = self.sidechain_count as usize;
+        if idx < self.sidechain_coords.len() {
+            self.sidechain_coords[idx] = xyz;
+            if alt_loc != b' ' {
+                self.sidechain_nonblank_mask |= 1u8 << idx;
+            }
+            self.sidechain_count += 1;
+        }
+    }
+
+    /// Computes canonical IUPAC sidechain `chi_1..chi_4` dihedral angles (in radians) from the
+    /// accumulated heavy atoms `(N, CA, CB, X_gamma, X_delta, X_epsilon, X_zeta)`, falling back to
+    /// $\pi / 3$ (`60 deg`, staggered $g^+$ rotamer) when experimental sidechain heavy atoms are absent.
+    #[inline]
+    #[must_use]
+    pub fn finalize_chi_radians(&self, bb: &BackboneResidueAtoms) -> [f32; 4] {
+        const DEFAULT_CHI_RAD: f32 = std::f32::consts::FRAC_PI_3;
+        let mut chis = [DEFAULT_CHI_RAD; 4];
+        if (self.present_mask & BackboneAtomSlot::Cb.bit()) == 0 {
+            return chis;
+        }
+        if (self.chi_present_mask & ChiAtomSlot::Gamma.bit()) == 0 {
+            return chis;
+        }
+        let g = self.chi_coords[ChiAtomSlot::Gamma as usize];
+        chis[0] = dihedral_angle(bb.n, bb.ca, bb.cb, g);
+
+        if (self.chi_present_mask & ChiAtomSlot::Delta.bit()) == 0 {
+            return chis;
+        }
+        let d = self.chi_coords[ChiAtomSlot::Delta as usize];
+        chis[1] = dihedral_angle(bb.ca, bb.cb, g, d);
+
+        if (self.chi_present_mask & ChiAtomSlot::Epsilon.bit()) == 0 {
+            return chis;
+        }
+        let e = self.chi_coords[ChiAtomSlot::Epsilon as usize];
+        chis[2] = dihedral_angle(bb.cb, g, d, e);
+
+        if (self.chi_present_mask & ChiAtomSlot::Zeta.bit()) != 0 {
+            let z = self.chi_coords[ChiAtomSlot::Zeta as usize];
+            chis[3] = dihedral_angle(g, d, e, z);
+        }
+        chis
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_mandatory_triad(&self) -> bool {
+        (self.present_mask & BackboneAtomSlot::MANDATORY_TRIAD_MASK)
+            == BackboneAtomSlot::MANDATORY_TRIAD_MASK
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn ca_b_factor(&self) -> f32 {
+        self.ca_b_factor
+    }
+
+    /// Finalizes `(BackboneResidueAtoms, ca_b_factor)`, analytically reconstructing missing `O`
+    /// or `CB` coordinates if only `(N, CA, C)` were modeled in the experimental structure.
+    #[must_use]
+    pub fn finalize(&self, next_n: Option<[f32; 3]>) -> Option<(BackboneResidueAtoms, f32)> {
+        if !self.has_mandatory_triad() {
+            return None;
+        }
+        let n = self.coords[BackboneAtomSlot::N as usize];
+        let ca = self.coords[BackboneAtomSlot::Ca as usize];
+        let c = self.coords[BackboneAtomSlot::C as usize];
+
+        let o = if (self.present_mask & BackboneAtomSlot::O.bit()) != 0 {
+            self.coords[BackboneAtomSlot::O as usize]
+        } else {
+            let geom_c_o = NerfBondGeometry::from_bond(BOND_LEN_C_O, BOND_ANGLE_CA_C_O);
+            let psi = next_n.map_or(-std::f32::consts::FRAC_PI_4, |nn| {
+                dihedral_angle(n, ca, c, nn)
+            });
+            let (sin_psi, cos_psi) = psi.sin_cos();
+            nerf_place_atom_with_sincos(n, ca, c, geom_c_o, -sin_psi, -cos_psi)
+        };
+
+        let cb = if self.residue == Residue::G {
+            ca
+        } else if (self.present_mask & BackboneAtomSlot::Cb.bit()) != 0 {
+            self.coords[BackboneAtomSlot::Cb as usize]
+        } else if self.residue == Residue::P {
+            let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB_PRO, BOND_ANGLE_N_C_CA_CB);
+            let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB_PRO.sin_cos();
+            nerf_place_atom_with_sincos(n, c, ca, geom_ca_cb, cb_sin, cb_cos)
+        } else {
+            let geom_ca_cb = NerfBondGeometry::from_bond(BOND_LEN_CA_CB, BOND_ANGLE_N_C_CA_CB);
+            let (cb_sin, cb_cos) = DIHEDRAL_N_C_CA_CB.sin_cos();
+            nerf_place_atom_with_sincos(n, c, ca, geom_ca_cb, cb_sin, cb_cos)
+        };
+
+        Some((BackboneResidueAtoms { n, ca, c, o, cb }, self.ca_b_factor))
+    }
+}

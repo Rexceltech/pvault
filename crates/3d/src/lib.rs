@@ -10,6 +10,7 @@ pub mod metrics;
 pub mod morph;
 pub mod nerf;
 pub mod pdb_ingest;
+pub mod pdb_residues;
 pub mod picking;
 pub mod projection;
 #[cfg(test)]
