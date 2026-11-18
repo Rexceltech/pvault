@@ -1,6 +1,7 @@
 use super::*;
 use bytemuck::Zeroable;
 use pvault_core::types::{PDOM_FLAG_PROTEIN_CSR, RawDomSidecarDirectory};
+use pvault_core::types::{SectionKind, SidecarHeader};
 
 #[repr(C, align(64))]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]

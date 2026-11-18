@@ -1,0 +1,519 @@
+use super::*;
+use pvault_core::search::extract_open_syncmers_residues;
+use pvault_core::types::RawClusterMeta;
+
+#[test]
+fn test_packed_syncmer_score_multi_hit_and_saturation() {
+    assert_eq!(core::mem::size_of::<Option<SyncmerHitWeight>>(), 1);
+    let w_max = SyncmerHitWeight::from_postings_len(1, 1_000_000);
+    assert_eq!(w_max.get(), 8);
+    let w_min = SyncmerHitWeight::from_postings_len(1_000_000, 1_000);
+    assert_eq!(w_min.get(), 1);
+
+    let mut score = PackedSyncmerScore::EMPTY;
+    assert!(score.is_empty());
+    assert!(!score.meets_min_hits(1));
+    assert!(!score.meets_min_hits(2));
+
+    // Single rare bucket hit (weight = 8) must NOT satisfy min_hits = 2!
+    score = score.record_hit(w_max);
+    assert!(!score.is_empty());
+    assert!(score.meets_min_hits(1));
+    assert!(!score.meets_min_hits(2));
+    assert_eq!(score.ranking_key(), 8);
+
+    // Second distinct bucket hit sets bit 7 (0x80) and satisfies min_hits = 2
+    score = score.record_hit(w_min);
+    assert!(score.meets_min_hits(2));
+    assert_eq!(score.ranking_key(), 0x80 | 9);
+
+    // Saturate 7-bit score without overflowing or clearing bit 7
+    for _ in 0..32 {
+        score = score.record_hit(w_max);
+    }
+    assert!(score.meets_min_hits(2));
+    assert_eq!(score.ranking_key(), 0xFF);
+}
+
+#[test]
+fn test_evaluate_shard_candidate_gate_and_smaller_side_parity() {
+    let clusters: Vec<RawClusterMeta> = (0..32u32)
+        .map(|c| RawClusterMeta {
+            first_seq_id: c * 10,
+            member_count: 10,
+            centroid_len: if c % 3 == 0 { 15 } else { 120 },
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        })
+        .collect();
+
+    let mut bm = roaring::RoaringBitmap::new();
+    // Insert multiple sequences in cluster 2 ([20..30)), cluster 3 ([30..40), centroid_len=15),
+    // and cluster 17 ([170..180))
+    bm.insert(21);
+    bm.insert(27);
+    bm.insert(35);
+    bm.insert(174);
+
+    assert_eq!(
+        evaluate_shard_candidate_gate(&clusters, 0, 32, None),
+        ShardCandidateGate::Unconstrained
+    );
+    assert_eq!(
+        evaluate_shard_candidate_gate(&clusters, 4, 10, Some(&bm)),
+        ShardCandidateGate::Empty
+    );
+    assert_eq!(
+        evaluate_shard_candidate_gate(&clusters, 0, 32, Some(&bm)),
+        ShardCandidateGate::Active {
+            seq_count: std::num::NonZeroU64::new(4).expect("non-zero"),
+            start_seq: 0,
+            end_seq: 320,
+        }
+    );
+
+    let mut state = SyncmerThreadScratch::new();
+    let w = SyncmerHitWeight::from_postings_len(10, 1_000);
+    let run0_ids: Vec<u16> = (0..20u16).collect();
+    let run1_ids = [1u16, 2, 3, 17, 25];
+    let shard_runs = [
+        ShardRunSlice {
+            local_ids: &run0_ids,
+            weight: w,
+        },
+        ShardRunSlice {
+            local_ids: &run1_ids,
+            weight: w,
+        },
+    ];
+    state.accumulate_shard_runs(&shard_runs, 2);
+
+    let mut shard_hits = pvault_core::sort::TopKU64Selector::with_capacity(16);
+    let ctx = SyncmerShardQueryCtx {
+        index: &clusters,
+        min_syncmer_hits: 2,
+        min_centroid_len: 50,
+        max_centroid_len: 250,
+        candidate_seqs: Some(&bm),
+        excluded_clusters: None,
+    };
+    collect_shard_hits_by_candidates(
+        &ctx,
+        0,
+        clusters.len(),
+        &state,
+        &bm,
+        (0, 320),
+        &mut shard_hits,
+    );
+    // Only clusters 2 and 17 satisfy: in `bm`, >= 2 syncmer hits, and centroid_len in 50..=250
+    // (cluster 3 has centroid_len=15 < 50). Each is emitted once despite cluster 2 having 2 seqs in `bm`.
+    assert_eq!(shard_hits.into_id_sorted_usize_vec(), vec![2, 17]);
+}
+
+#[test]
+fn test_syncmer_thread_scratch_generation_wraparound_and_two_run_fast_path() {
+    assert_eq!(core::mem::size_of::<StampedSyncmerScore>(), 2);
+    let mut scratch = SyncmerThreadScratch::new();
+    let w0 = SyncmerHitWeight::from_postings_len(5, 100_000);
+    let w1 = SyncmerHitWeight::from_postings_len(500, 100_000);
+
+    // 1. Test 2-run linear intersection vs general multi-hit accumulator
+    let r0 = [3u16, 9, 15, 42, 100, 512];
+    let r1 = [1u16, 9, 20, 42, 512, 999];
+    let runs_linear = [
+        ShardRunSlice {
+            local_ids: &r0,
+            weight: w0,
+        },
+        ShardRunSlice {
+            local_ids: &r1,
+            weight: w1,
+        },
+    ];
+    scratch.accumulate_shard_runs(&runs_linear, 2);
+    assert_eq!(scratch.qualified_slice(), &[9, 42, 512]);
+    let expected_combined = PackedSyncmerScore::EMPTY.record_hit(w0).record_hit(w1);
+    for &cid in &[9usize, 42, 512] {
+        assert_eq!(scratch.score_at(cid), expected_combined);
+    }
+    assert_eq!(scratch.score_at(3), PackedSyncmerScore::EMPTY);
+    scratch.advance_generation();
+    assert_eq!(scratch.score_at(9), PackedSyncmerScore::EMPTY);
+
+    // 2. Test 2-run galloping intersection (> 8x length ratio) vs multi-hit accumulator
+    let small = [17u16, 250, 4096];
+    let large: Vec<u16> = (0..5000u16).step_by(2).chain([17u16]).collect();
+    let mut sorted_large = large;
+    sorted_large.sort_unstable();
+    sorted_large.dedup();
+    let runs_gallop = [
+        ShardRunSlice {
+            local_ids: &small,
+            weight: w0,
+        },
+        ShardRunSlice {
+            local_ids: &sorted_large,
+            weight: w1,
+        },
+    ];
+    scratch.accumulate_shard_runs(&runs_gallop, 2);
+    assert_eq!(scratch.qualified_slice(), &[17, 250, 4096]);
+    for &cid in &[17usize, 250, 4096] {
+        assert_eq!(scratch.score_at(cid), expected_combined);
+    }
+    scratch.advance_generation();
+}
+
+#[test]
+fn test_syncmer_thread_scratch_multi_hit_and_generation_wraparound() {
+    let mut scratch = SyncmerThreadScratch::new();
+    let w0 = SyncmerHitWeight::from_postings_len(5, 100_000);
+    let w1 = SyncmerHitWeight::from_postings_len(500, 100_000);
+
+    // 3. Test 4-run and 10-run multi-hit parity across shard cluster range
+    let stripe_runs_data: [Vec<u16>; 10] = [
+        vec![5, 8191, 8192, 16384, 32768, 65535],
+        vec![5, 100, 8192, 24576, 65535],
+        vec![100, 8191, 16384, 40000],
+        vec![5, 8192, 50000],
+        vec![200, 16384, 65535],
+        vec![300, 24576],
+        vec![400, 32768],
+        vec![500, 40000],
+        vec![600, 50000],
+        vec![700, 65535],
+    ];
+    let stripe_runs: Vec<ShardRunSlice<'_>> = stripe_runs_data
+        .iter()
+        .enumerate()
+        .map(|(i, ids)| ShardRunSlice {
+            local_ids: ids.as_slice(),
+            weight: if i % 2 == 0 { w0 } else { w1 },
+        })
+        .collect();
+    scratch.accumulate_shard_runs(&stripe_runs[..4], 2);
+    let mut qual4 = scratch.qualified_slice().to_vec();
+    qual4.sort_unstable();
+    assert_eq!(qual4, vec![5, 100, 8191, 8192, 16384, 65535]);
+    assert_eq!(
+        scratch.score_at(5),
+        PackedSyncmerScore::EMPTY
+            .record_hit(w0)
+            .record_hit(w1)
+            .record_hit(w1)
+    );
+    scratch.advance_generation();
+
+    // All 10 runs across all 8 8,192-cluster stripes
+    scratch.accumulate_shard_runs(&stripe_runs, 2);
+    let mut striped_qual = scratch.qualified_slice().to_vec();
+    striped_qual.sort_unstable();
+    assert_eq!(
+        striped_qual,
+        vec![5, 100, 8191, 8192, 16384, 24576, 32768, 40000, 50000, 65535]
+    );
+    assert_eq!(
+        scratch.score_at(65535),
+        PackedSyncmerScore::EMPTY
+            .record_hit(w0)
+            .record_hit(w1)
+            .record_hit(w0)
+            .record_hit(w1)
+    );
+    scratch.advance_generation();
+
+    // 4. Test u8::MAX -> 1 wraparound clears stale entries so generation 1 never aliases
+    scratch.cur_gen = u8::MAX;
+    let single_stripe_runs = [
+        ShardRunSlice {
+            local_ids: &[5, 100],
+            weight: w0,
+        },
+        ShardRunSlice {
+            local_ids: &[5, 200],
+            weight: w1,
+        },
+        ShardRunSlice {
+            local_ids: &[300],
+            weight: w0,
+        },
+    ];
+    scratch.accumulate_shard_runs(&single_stripe_runs, 2);
+    assert_eq!(scratch.qualified_slice(), &[5]);
+    scratch.advance_generation();
+    assert_eq!(scratch.cur_gen, 1);
+    assert!(
+        scratch
+            .entries
+            .iter()
+            .all(|&e| e == StampedSyncmerScore::EMPTY)
+    );
+    assert_eq!(scratch.score_at(5), PackedSyncmerScore::EMPTY);
+}
+
+#[test]
+fn test_query_syncmer_shortlist_batch_matches_sequential_per_query_shortlists() {
+    use pvault_core::search::extract_open_syncmers_residues;
+    use pvault_core::types::Residue;
+
+    let parse_seq =
+        |s: &str| -> Vec<Residue> { s.bytes().filter_map(Residue::from_ascii).collect() };
+    let c0 = parse_seq("MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYLQQCP");
+    let c1 = parse_seq("MGDVEKGKKIFIMKCSQCHTVEKGGKHKTGPNLHGLFGRKTGQAPGYSYTAANKNKGII");
+    let c2 = parse_seq("ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVW");
+    let centroids = [&c0[..], &c1[..], &c2[..]];
+
+    let mut sink = SyncmerIndexSink::new();
+    let mut clusters = Vec::new();
+    let mut buckets_buf = Vec::new();
+    for (i, c) in centroids.iter().enumerate() {
+        let first_seq_id = u32::try_from(i).expect("fits") * 10;
+        let centroid_len = u16::try_from(c.len()).expect("fits");
+        extract_open_syncmers_residues(c, &mut buckets_buf);
+        sink.append_cluster(first_seq_id, centroid_len, &buckets_buf, None)
+            .expect("append_cluster");
+        clusters.push(RawClusterMeta {
+            first_seq_id,
+            member_count: 10,
+            centroid_len,
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        });
+    }
+
+    let index_bytes = sink
+        .build_single_shard_in_memory()
+        .expect("build in memory");
+    let view = SyncmerIndexView::from_validated(&index_bytes).expect("valid SyncmerIndexView");
+
+    let mut b0 = Vec::new();
+    let mut b1 = Vec::new();
+    let mut b2 = Vec::new();
+    extract_open_syncmers_residues(&c0, &mut b0);
+    extract_open_syncmers_residues(&c1, &mut b1);
+    extract_open_syncmers_residues(&c2, &mut b2);
+
+    let specs = [
+        SyncmerBatchQuerySpec {
+            buckets: &b0,
+            query_len: c0.len(),
+            centroid_len_bounds: None,
+            excluded_clusters: None,
+            shortlist_gate: 1,
+        },
+        SyncmerBatchQuerySpec {
+            buckets: &b1,
+            query_len: c1.len(),
+            centroid_len_bounds: None,
+            excluded_clusters: None,
+            shortlist_gate: 1,
+        },
+        SyncmerBatchQuerySpec {
+            buckets: &b2,
+            query_len: c2.len(),
+            centroid_len_bounds: None,
+            excluded_clusters: None,
+            shortlist_gate: 1,
+        },
+    ];
+
+    let expected: Vec<Option<Vec<usize>>> = specs
+        .iter()
+        .map(|sp| query_syncmer_shortlist_for_spec(view, sp, &clusters, None))
+        .collect();
+
+    let actual = query_syncmer_shortlist_batch(view, &specs, &clusters, None);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn test_query_syncmer_shortlist_with_bounds_recalls_short_repeat_centroid_above_gate() {
+    let mut sink = SyncmerIndexSink::new();
+    let mut clusters: Vec<RawClusterMeta> = Vec::new();
+    let repeat_unit: Vec<pvault_core::types::Residue> =
+        b"MKWVTFISLLFLFSSAYSRGVFRRDAHKSEVAHRFKDLGEENFKALVLIAFAQYL"
+            .iter()
+            .map(|&b| pvault_core::types::Residue::from_ascii(b).expect("ascii"))
+            .collect();
+    assert_eq!(repeat_unit.len(), 55);
+
+    let mut buckets_buf = Vec::new();
+    // Cluster 0: 55-aa repeat unit centroid.
+    extract_open_syncmers_residues(&repeat_unit, &mut buckets_buf);
+    sink.append_cluster(0, 55, &buckets_buf, None)
+        .expect("append repeat cluster");
+    clusters.push(RawClusterMeta {
+        first_seq_id: 0,
+        member_count: 10,
+        centroid_len: 55,
+        delta_shard_id: 0,
+        delta_block_len: 0,
+        delta_block_offset: 0,
+        centroid_data_offset: 0,
+    });
+
+    // Add 9 unrelated 180-aa decoy clusters so total_clusters (10) > shortlist_gate (2).
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    for decoy_idx in 1..10u32 {
+        let decoy: Vec<pvault_core::types::Residue> = (0..180usize)
+            .map(|p| {
+                let b = alphabet[(p * 7 + decoy_idx as usize * 3) % alphabet.len()];
+                pvault_core::types::Residue::from_ascii(b).expect("ascii")
+            })
+            .collect();
+        extract_open_syncmers_residues(&decoy, &mut buckets_buf);
+        sink.append_cluster(decoy_idx * 10, 180, &buckets_buf, None)
+            .expect("append decoy");
+        clusters.push(RawClusterMeta {
+            first_seq_id: decoy_idx * 10,
+            member_count: 10,
+            centroid_len: 180,
+            delta_shard_id: 0,
+            delta_block_len: 0,
+            delta_block_offset: 0,
+            centroid_data_offset: 0,
+        });
+    }
+
+    let index_bytes = sink
+        .build_single_shard_in_memory()
+        .expect("build in memory");
+    let view = SyncmerIndexView::from_validated(&index_bytes).expect("valid SyncmerIndexView");
+
+    // Build a 180-aa tandem-repeat query: 3x 55-aa repeat + 15-aa GS linker.
+    let mut query = Vec::with_capacity(180);
+    query.extend_from_slice(&repeat_unit);
+    query.extend(
+        b"GGGGSGGGGS"
+            .iter()
+            .map(|&b| pvault_core::types::Residue::from_ascii(b).expect("ascii")),
+    );
+    query.extend_from_slice(&repeat_unit);
+    query.extend(
+        b"GGGGS"
+            .iter()
+            .map(|&b| pvault_core::types::Residue::from_ascii(b).expect("ascii")),
+    );
+    query.extend_from_slice(&repeat_unit);
+    assert_eq!(query.len(), 180);
+
+    // Default homolog_centroid_len_bounds(180) = (72, 450), which filters out the 55-aa repeat!
+    let default_shortlist = query_syncmer_shortlist_with_gate(view, &query, &clusters, None, 2)
+        .expect("shortlist active");
+    assert!(
+        !default_shortlist.contains(&0),
+        "default Stage-0 bounds (72..=450) prune 55-aa repeat centroid on 180-aa query"
+    );
+
+    // Explicit fallback bounds (20, 450) propagate through Stage-0 and recall cluster 0!
+    let rescued_shortlist =
+        query_syncmer_shortlist_with_bounds(view, &query, &clusters, None, (20, 450), 2)
+            .expect("shortlist active");
+    assert!(
+        rescued_shortlist.contains(&0),
+        "explicit (20..=450) Stage-0 bounds must recall 55-aa repeat centroid"
+    );
+}
+
+#[test]
+fn compact_syncmer_run_header_roundtrips_1_2_and_3_word_classes() {
+    // Class 1: 1-word header (1 <= count <= 15 && shard_id < 0x0FFF)
+    for &shard_id in &[0u16, 1, 42, 0x0FFE] {
+        for count in 1..=15usize {
+            let (buf, len) = encode_syncmer_run_header(shard_id, count);
+            assert_eq!(len, 1);
+            let mut words = Vec::with_capacity(len + count);
+            words.extend_from_slice(&buf[..len]);
+            for c in 0..count {
+                words.push(u16::try_from(c).expect("fits"));
+            }
+            let (dec_shard, dec_count, hdr_words) =
+                decode_syncmer_run_header(&words, 0).expect("decode 1-word");
+            assert_eq!(dec_shard, shard_id);
+            assert_eq!(dec_count, count);
+            assert_eq!(hdr_words, 1);
+        }
+    }
+
+    // Class 2: 2-word header (count > 15 && shard_id < 0x0FFF)
+    for &shard_id in &[0u16, 7, 0x0FFE] {
+        for &count in &[16usize, 17, 255, 4096, 65_536] {
+            let (buf, len) = encode_syncmer_run_header(shard_id, count);
+            assert_eq!(len, 2);
+            let (dec_shard, dec_count, hdr_words) =
+                decode_syncmer_run_header(&buf[..len], 0).expect("decode 2-word");
+            assert_eq!(dec_shard, shard_id);
+            assert_eq!(dec_count, count);
+            assert_eq!(hdr_words, 2);
+        }
+    }
+
+    // Class 3: 3-word header (shard_id >= 0x0FFF)
+    for &shard_id in &[0x0FFFu16, 0x1000, u16::MAX] {
+        for &count in &[1usize, 15, 16, 1024, 65_536] {
+            let (buf, len) = encode_syncmer_run_header(shard_id, count);
+            assert_eq!(len, 3);
+            let (dec_shard, dec_count, hdr_words) =
+                decode_syncmer_run_header(&buf[..len], 0).expect("decode 3-word");
+            assert_eq!(dec_shard, shard_id);
+            assert_eq!(dec_count, count);
+            assert_eq!(hdr_words, 3);
+        }
+    }
+}
+
+#[test]
+fn accumulate_multi_hit_runs_branchless_clamping_and_gen_wrap() {
+    let mut scratch = SyncmerThreadScratch::new();
+    let w1 = SyncmerHitWeight(std::num::NonZeroU8::new(1).expect("nz 1"));
+    let w16 = SyncmerHitWeight(std::num::NonZeroU8::new(16).expect("nz 16"));
+    let r0 = [10u16, 20, 30];
+    let r1 = [20u16, 30, 40, 50, 60, 70];
+    let r2 = [30u16, 50];
+    let runs = [
+        ShardRunSlice {
+            local_ids: &r0,
+            weight: w1,
+        },
+        ShardRunSlice {
+            local_ids: &r1,
+            weight: w16,
+        },
+        ShardRunSlice {
+            local_ids: &r2,
+            weight: w16,
+        },
+    ];
+
+    for _ in 0..260 {
+        scratch.advance_generation();
+        scratch.accumulate_multi_hit_runs(&runs);
+        let mut qual = scratch.qualified_slice().to_vec();
+        qual.sort_unstable();
+        assert_eq!(qual, vec![20, 30, 50]);
+        assert_eq!(scratch.score_at(40).ranking_key() & 0x7F, 16);
+        assert!(scratch.score_at(40).is_single_hit());
+        assert_eq!(scratch.score_at(20).ranking_key() & 0x7F, 17);
+        assert!(scratch.score_at(20).meets_min_hits(2));
+        assert_eq!(scratch.score_at(30).ranking_key() & 0x7F, 33);
+        assert!(scratch.score_at(30).meets_min_hits(2));
+        assert_eq!(scratch.score_at(50).ranking_key() & 0x7F, 32);
+        assert!(scratch.score_at(50).meets_min_hits(2));
+    }
+
+    // Verify clamping at 127 across 10 heavy runs.
+    let heavy_ids = [7u16, 9u16];
+    let heavy_runs = [ShardRunSlice {
+        local_ids: &heavy_ids,
+        weight: w16,
+    }; 10];
+    scratch.advance_generation();
+    scratch.accumulate_multi_hit_runs(&heavy_runs);
+    assert_eq!(scratch.score_at(7).ranking_key() & 0x7F, 127);
+    assert!(scratch.score_at(7).meets_min_hits(2));
+}
