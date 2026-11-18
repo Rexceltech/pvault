@@ -1,0 +1,654 @@
+//! Homology Search, Prosite Scan, & Metadata Facet Filtering (`pvault_query::reader::search`).
+
+mod dp_refine;
+mod prefilter;
+
+#[cfg(test)]
+mod tests;
+
+pub use super::motif_and_facet_search::{ClusterFacetFilter, PrositeMemberHit, PrositeScanMode};
+pub use crate::reader::lookup::{
+    ColumnConstraint, DomainBrick, LookupQuery, ProteinDomainArchitecture, SequenceLookupRecord,
+    evaluate_column_constraint, project_delta_columns,
+};
+
+use crate::prosite::PrositePattern;
+use pvault_core::packed::{packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into};
+use pvault_core::search::{
+    AlignerScratch, CentroidAlignment, CompositionBiasMode, EValueThreshold, HomologSearchPassMode,
+    ScoringMode, compute_local_composition_bias, homolog_centroid_len_bounds,
+    min_raw_score_for_e_value_with_num_seqs,
+};
+use pvault_core::types::{
+    CentroidColSpan1, ClusterId, ConstructSpan1, EntropyBin, RawClusterMeta, Residue, SeqId,
+    SequenceDelta, Span1,
+};
+use pvault_storage::backend::VaultStorage;
+use pvault_storage::reader::VaultReader;
+use roaring::RoaringBitmap;
+
+pub(super) const SHORTLIST_CAP_SINGLE_PASS: usize = 256;
+pub(super) const SHORTLIST_CAP_TWO_PASS: usize = 4_096;
+pub(super) const SHORTLIST_CAP_SPARSE_QUERY: usize = 8_192;
+pub(super) const SPARSE_PASS1_HIT_THRESHOLD: usize = 128;
+pub(super) const MAX_PASS1_PROFILE_POOL: usize = 512;
+pub(super) const MAX_PASS1_PROFILE_SEEDS: usize = 64;
+pub(super) const MAX_PASS2_SYNCMER_SEEDS: usize = 32;
+pub(super) const MAX_PASS2_COHORT_SIZE: usize = 8;
+pub(super) const MAX_PASS2_COHORT_BUCKETS: usize = 256;
+pub(super) const MAX_PASS2_STAGE1_CANDIDATES: usize = 131_072;
+pub(super) const MAX_PASS2_KMER_SCORERS: usize = 15;
+pub(super) const PASS2_TWILIGHT_MIN_PCT_ID: u8 = 10;
+pub(super) const PASS2_TWILIGHT_MIN_QUERY_COV: u8 = 40;
+pub(super) const PASS2_TWILIGHT_MIN_COV: u8 = 50;
+pub(super) const PASS2_DEEP_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-2;
+pub(super) const PASS2_TWILIGHT_MAX_E_VALUE: f64 = 1.0e-1;
+pub(super) const PASS2_SHORT_QUERY_MAX_E_VALUE: f64 = 10.0;
+pub(super) const MULTIDOMAIN_UNIT_MAX_E_VALUE: f64 = 1.0e-3;
+pub(super) const MAX_REPEATS_PER_CLUSTER: usize = 8;
+pub(super) const MAX_UNCOVERED_DOMAIN_SPANS: usize = 4;
+pub(super) const MIN_UNCOVERED_DOMAIN_LEN: usize = 40;
+
+/// Returns `true` iff two 1-based inclusive query spans `[s_a, e_a]` and `[s_b, e_b]`
+/// overlap by more than `max_slack_aa` residues or `>= 20%` of the shorter span.
+#[inline]
+#[must_use]
+pub(crate) fn spans_1based_overlap(a: (u16, u16), b: (u16, u16), max_slack_aa: usize) -> bool {
+    let (s_a, e_a) = (usize::from(a.0), usize::from(a.1));
+    let (s_b, e_b) = (usize::from(b.0), usize::from(b.1));
+    if e_a == 0 || e_b == 0 || e_a < s_a || e_b < s_b {
+        return false;
+    }
+    let ov_start = s_a.max(s_b);
+    let ov_end = e_a.min(e_b);
+    if ov_end < ov_start {
+        return false;
+    }
+    let ov = ov_end - ov_start + 1;
+    let min_len = (e_a - s_a + 1).min(e_b - s_b + 1);
+    ov > max_slack_aa || ov * 5 >= min_len
+}
+
+#[inline]
+#[must_use]
+pub fn spans1_overlap<S>(a: Span1<S>, b: Span1<S>, max_slack_aa: usize) -> bool {
+    spans_1based_overlap(
+        (a.start_1based(), a.end_1based()),
+        (b.start_1based(), b.end_1based()),
+        max_slack_aa,
+    )
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn select_strided_indices_pub(len: usize, quota: usize) -> Vec<usize> {
+    select_strided_indices(len, quota)
+}
+
+#[inline]
+pub(super) fn select_strided_indices(len: usize, quota: usize) -> Vec<usize> {
+    let q = quota.min(len);
+    if q == 0 {
+        return Vec::new();
+    }
+    if q == len {
+        return (0..len).collect();
+    }
+    if q == 1 {
+        return vec![0];
+    }
+    let mut out = Vec::with_capacity(q);
+    let m_minus_1 = (len - 1) as u64;
+    let q_minus_1 = (q - 1) as u64;
+    let mut last_idx: Option<usize> = None;
+    for i in 0..q {
+        let raw_idx = usize::try_from(((i as u64) * m_minus_1) / q_minus_1).unwrap_or(len - 1);
+        let idx = last_idx.map_or(raw_idx, |prev| raw_idx.max(prev + 1));
+        if idx >= len {
+            break;
+        }
+        out.push(idx);
+        last_idx = Some(idx);
+    }
+    out
+}
+
+/// Summary of a transitive homolog search match against a cluster centroid + its projected members.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitiveClusterHit {
+    pub cluster_id: ClusterId,
+    pub centroid_seq_id: SeqId,
+    pub alignment_score: i32,
+    pub bit_score: f32,
+    pub e_value: f64,
+    pub pct_id_to_query: u8,
+    pub pct_id_aligned: u8,
+    pub core_pct_id: u8,
+    pub cov_query: u8,
+    pub cov_target: u8,
+    pub query_span: ConstructSpan1,
+    pub centroid_span: CentroidColSpan1,
+    pub centroid_len: u16,
+    pub member_count: u32,
+    pub aln_len: u32,
+    pub matches_1d: u16,
+    pub mismatches_1d: u16,
+    pub gap_opens: u16,
+    pub cigar: String,
+    pub query_to_centroid: SequenceDelta,
+}
+
+/// Pre-aligned homologous centroid seed (`(residues, query_to_centroid_delta, pct_id_aligned, member_count)`)
+/// extracted from Section 3 `CentroidArena` for cross-vault Pass 2 profile transfer (`INV-CF-CROSS-VAULT-PROFILE-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedCentroidEntry {
+    pub residues: Vec<Residue>,
+    pub query_to_centroid: SequenceDelta,
+    pub pct_id_aligned: u8,
+    pub member_count: u32,
+}
+
+/// Parameters controlling statistical & entropy-weighted homology search.
+#[derive(Clone, Debug)]
+pub struct HomologSearchParams<'a> {
+    pub min_pct_id: u8,
+    pub min_cov: u8,
+    pub max_e_value: Option<EValueThreshold>,
+    pub comp_bias: CompositionBiasMode,
+    pub scoring_mode: ScoringMode,
+    pub pass_mode: HomologSearchPassMode,
+    pub candidate_seqs: Option<&'a RoaringBitmap>,
+    pub external_seed_centroids: &'a [SeedCentroidEntry],
+}
+
+impl Default for HomologSearchParams<'_> {
+    fn default() -> Self {
+        Self {
+            min_pct_id: 20,
+            min_cov: 0,
+            max_e_value: None,
+            comp_bias: CompositionBiasMode::Disabled,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            pass_mode: HomologSearchPassMode::SinglePassFast,
+            candidate_seqs: None,
+            external_seed_centroids: &[],
+        }
+    }
+}
+
+/// Zero-cost packed Stage 0 Syncmer cluster candidate vote (`(cluster_id << 8) | votes`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PackedClusterVote(u64);
+
+impl PackedClusterVote {
+    /// Packs `cluster_id` in the upper 32 bits (`bits 8..40`) and `votes` in the low 8 bits (`bits 0..8`).
+    #[inline]
+    #[must_use]
+    pub const fn pack(cluster_id: u32, votes: u8) -> Self {
+        Self(((cluster_id as u64) << 8) | (votes as u64))
+    }
+
+    /// Extracts the 32-bit `cluster_id` (`bits 8..40`).
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "upper bits hold u32 ClusterId"
+    )]
+    pub const fn cluster_id(self) -> u32 {
+        (self.0 >> 8) as u32
+    }
+
+    /// Extracts the 8-bit `votes` weight (`bits 0..8`).
+    #[inline]
+    #[must_use]
+    pub const fn votes(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+}
+
+/// Coalesced Stage 0 Syncmer cluster candidate with accumulated vote count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stage0ClusterCandidate {
+    pub cluster_id: u32,
+    pub votes: u8,
+}
+
+pub trait VaultSearchExt<S: VaultStorage> {
+    fn scan_centroids_prosite(
+        &self,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap;
+
+    fn scan_centroid_seq_ids_prosite(
+        &self,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap;
+
+    fn scan_cluster_members_prosite(
+        &self,
+        cluster_id: ClusterId,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<Vec<PrositeMemberHit>>;
+
+    fn search_homologous_clusters(
+        &self,
+        query: &[Residue],
+        min_pct_id: u8,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Vec<TransitiveClusterHit>;
+
+    fn search_homologous_clusters_with_params(
+        &self,
+        query: &[Residue],
+        params: &HomologSearchParams<'_>,
+    ) -> Vec<TransitiveClusterHit>;
+
+    fn search_audit_homologous_clusters(
+        &self,
+        query: &[Residue],
+        explicit_cid: Option<ClusterId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Vec<TransitiveClusterHit>;
+
+    fn extract_seed_centroids(
+        &self,
+        query: &[Residue],
+        hits: &[TransitiveClusterHit],
+        max_seeds: usize,
+    ) -> Vec<SeedCentroidEntry>;
+
+    fn filter_cluster_members(
+        &self,
+        cluster_id: ClusterId,
+        filter: &ClusterFacetFilter<'_>,
+    ) -> anyhow::Result<RoaringBitmap>;
+}
+
+/// Borrowed execution context for two-stage homology search across `CentroidArena`.
+pub(super) struct HomologSearchContext<'a, S: VaultStorage> {
+    pub(super) reader: &'a VaultReader<S>,
+    pub(super) query: &'a [Residue],
+    pub(super) full_query_len: usize,
+    pub(super) full_query_len_u16: u16,
+    pub(super) params: &'a HomologSearchParams<'a>,
+    pub(super) min_centroid_len: u16,
+    pub(super) max_centroid_len: u16,
+    pub(super) db_total_residues: u64,
+    pub(super) db_num_seqs: u64,
+    pub(super) query_comp_bias: Vec<i8>,
+}
+
+impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
+    pub(super) fn new(
+        reader: &'a VaultReader<S>,
+        query: &'a [Residue],
+        params: &'a HomologSearchParams<'a>,
+    ) -> Self {
+        let bounds = homolog_centroid_len_bounds(query.len());
+        Self::new_with_bounds_and_full_len(reader, query, params, bounds, query.len())
+    }
+
+    pub(super) fn new_with_bounds_and_full_len(
+        reader: &'a VaultReader<S>,
+        query: &'a [Residue],
+        params: &'a HomologSearchParams<'a>,
+        centroid_len_bounds: (u16, u16),
+        full_query_len: usize,
+    ) -> Self {
+        let view = reader.index_view();
+        let (min_centroid_len, max_centroid_len) = centroid_len_bounds;
+        let full_len = full_query_len.max(query.len());
+        let full_query_len_u16 = u16::try_from(full_len).unwrap_or(u16::MAX);
+        let db_num_seqs = (view.num_clusters() as u64).max(1);
+        let actual_residues = (view.centroid_arena().len() as u64).saturating_mul(8) / 5;
+        let db_total_residues = actual_residues.max(db_num_seqs);
+        let mut query_comp_bias = Vec::new();
+        if matches!(params.comp_bias, CompositionBiasMode::LocalSlidingWindow20) {
+            compute_local_composition_bias(query, &mut query_comp_bias);
+        }
+        Self {
+            reader,
+            query,
+            full_query_len: full_len,
+            full_query_len_u16,
+            params,
+            min_centroid_len,
+            max_centroid_len,
+            db_total_residues,
+            db_num_seqs,
+            query_comp_bias,
+        }
+    }
+
+    #[inline]
+    pub(super) fn precomputed_comp_bias(&self) -> Option<&[i8]> {
+        matches!(
+            self.params.comp_bias,
+            CompositionBiasMode::LocalSlidingWindow20
+        )
+        .then_some(self.query_comp_bias.as_slice())
+    }
+
+    #[inline]
+    pub(super) fn full_cov_query_for(&self, aln: &CentroidAlignment, aligned_cols: usize) -> u8 {
+        if self.query.len() == self.full_query_len {
+            aln.cov_query
+        } else {
+            u8::try_from(((aligned_cols * 100) / self.full_query_len.max(1)).min(100))
+                .unwrap_or(100)
+        }
+    }
+
+    #[inline]
+    pub(super) fn min_pass1_score_for_len(&self, centroid_len: u16) -> i32 {
+        if let Some(max_ev) = self.params.max_e_value {
+            let ev_floor = min_raw_score_for_e_value_with_num_seqs(
+                self.full_query_len_u16,
+                centroid_len,
+                self.db_total_residues,
+                self.db_num_seqs,
+                max_ev.get(),
+            );
+            if self.params.min_pct_id > 0 {
+                return ev_floor.max(1);
+            }
+            return ev_floor;
+        }
+        if self.params.min_pct_id == 0 {
+            return i32::MIN;
+        }
+        if self.full_query_len < 40 {
+            return 1;
+        }
+        let ev_floor = min_raw_score_for_e_value_with_num_seqs(
+            self.full_query_len_u16,
+            centroid_len,
+            self.db_total_residues,
+            self.db_num_seqs,
+            PASS2_TWILIGHT_MAX_E_VALUE,
+        );
+        if centroid_len <= self.full_query_len_u16 {
+            let min_len_scaled_score = i32::from(self.full_query_len_u16 / 3).max(28);
+            ev_floor.min(min_len_scaled_score).max(1)
+        } else {
+            ev_floor.max(1)
+        }
+    }
+
+    #[inline]
+    pub(super) fn min_pass2_score_for_len(&self, centroid_len: u16) -> i32 {
+        if let Some(user_max_ev) = self.params.max_e_value {
+            return min_raw_score_for_e_value_with_num_seqs(
+                self.full_query_len_u16,
+                centroid_len,
+                self.db_total_residues,
+                self.db_num_seqs,
+                user_max_ev.get(),
+            )
+            .max(1);
+        }
+        let max_possible_ev = if self.full_query_len < 40 {
+            PASS2_SHORT_QUERY_MAX_E_VALUE
+        } else {
+            PASS2_TWILIGHT_MAX_E_VALUE
+        };
+        let ev_floor = min_raw_score_for_e_value_with_num_seqs(
+            self.full_query_len_u16,
+            centroid_len,
+            self.db_total_residues,
+            self.db_num_seqs,
+            max_possible_ev,
+        );
+        let min_len_scaled_score = i32::from(self.full_query_len_u16 / 3).max(28);
+        ev_floor.min(min_len_scaled_score).max(1)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit slice"
+    )]
+    pub(super) fn unpack_target_residues(
+        &self,
+        meta: &RawClusterMeta,
+        scratch: &mut AlignerScratch,
+    ) -> bool {
+        let arena = self.reader.index_view().centroid_arena();
+        let len = meta.centroid_len as usize;
+        let off = meta.centroid_data_offset as usize;
+        let aa_bytes = packed_5bit_byte_len(len);
+        let Some(slice) = arena.get(off..off + aa_bytes) else {
+            return false;
+        };
+        unpack_residues_5bit_into(slice, len, &mut scratch.target_aa)
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_idx fits in u32 ClusterId"
+    )]
+    pub(super) fn unpack_centroid_entropy(
+        &self,
+        c_idx: usize,
+        len: usize,
+    ) -> Option<Vec<EntropyBin>> {
+        if !matches!(self.params.scoring_mode, ScoringMode::EntropyWeightedCore) {
+            return None;
+        }
+        let cid = ClusterId::new(c_idx as u32)?;
+        self.reader
+            .index_view()
+            .centroid_entropy_slice(cid)
+            .map(|es| unpack_entropy_2bit(es, len))
+    }
+
+    #[inline]
+    pub(super) const fn pass2_min_pct_id(&self) -> u8 {
+        if self.params.min_pct_id >= 15 {
+            if self.params.min_pct_id < PASS2_TWILIGHT_MIN_PCT_ID {
+                self.params.min_pct_id
+            } else {
+                PASS2_TWILIGHT_MIN_PCT_ID
+            }
+        } else {
+            self.params.min_pct_id
+        }
+    }
+
+    #[inline]
+    pub(super) const fn shortlist_cap(&self) -> usize {
+        match self.params.pass_mode {
+            HomologSearchPassMode::SinglePassFast => SHORTLIST_CAP_SINGLE_PASS,
+            HomologSearchPassMode::TwoPassAdaptive
+            | HomologSearchPassMode::TwoPassForced
+            | HomologSearchPassMode::ThreePassIterative => SHORTLIST_CAP_TWO_PASS,
+        }
+    }
+}
+
+impl<S: VaultStorage> VaultSearchExt<S> for VaultReader<S> {
+    /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
+    /// `PrositePattern` (`rayon` data-parallel, zero I/O), expanding matching centroids to their cluster members.
+    fn scan_centroids_prosite(
+        &self,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        super::motif_and_facet_search::scan_centroids_prosite(self, pattern, candidate_seqs)
+    }
+
+    /// Scans all cluster centroids in the pinned `CentroidArena` using a compiled bit-parallel
+    /// `PrositePattern`, returning only matching centroid `SeqId`s (`first_seq_id`).
+    fn scan_centroid_seq_ids_prosite(
+        &self,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        super::motif_and_facet_search::scan_centroid_seq_ids_prosite(self, pattern, candidate_seqs)
+    }
+
+    /// Deep member-level PROSITE/ELM motif scanner:
+    /// Lazily fetches the Section 5 cluster delta block only when non-centroid members are present.
+    fn scan_cluster_members_prosite(
+        &self,
+        cluster_id: ClusterId,
+        pattern: &PrositePattern,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<Vec<PrositeMemberHit>> {
+        super::motif_and_facet_search::scan_cluster_members_prosite(
+            self,
+            cluster_id,
+            pattern,
+            candidate_seqs,
+        )
+    }
+
+    /// Aligns `query` in parallel across all (or filtered) centroids in the pinned `CentroidArena`
+    /// using the two-stage `QueryKmerScorer` + 64-bit SWAR thresholded affine-gap DP pipeline.
+    fn search_homologous_clusters(
+        &self,
+        query: &[Residue],
+        min_pct_id: u8,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Vec<TransitiveClusterHit> {
+        self.search_homologous_clusters_with_params(
+            query,
+            &HomologSearchParams {
+                min_pct_id,
+                min_cov: 0,
+                max_e_value: None,
+                comp_bias: CompositionBiasMode::Disabled,
+                scoring_mode: ScoringMode::StandardBlosum62,
+                pass_mode: HomologSearchPassMode::SinglePassFast,
+                candidate_seqs,
+                external_seed_centroids: &[],
+            },
+        )
+    }
+
+    /// Statistical & entropy-weighted homology search across all (or filtered) centroids.
+    fn search_homologous_clusters_with_params(
+        &self,
+        query: &[Residue],
+        params: &HomologSearchParams<'_>,
+    ) -> Vec<TransitiveClusterHit> {
+        let default_bounds = homolog_centroid_len_bounds(query.len());
+        let mut hits =
+            dp_refine::run_window_homolog_search(self, query, params, default_bounds, query.len());
+        let sub_params = HomologSearchParams {
+            external_seed_centroids: &[],
+            ..*params
+        };
+        dp_refine::finalize_multidomain_homolog_hits(
+            query,
+            params,
+            default_bounds,
+            &mut hits,
+            |sub_q, bounds| {
+                dp_refine::run_window_homolog_search(self, sub_q, &sub_params, bounds, query.len())
+            },
+        );
+        hits
+    }
+
+    fn search_audit_homologous_clusters(
+        &self,
+        query: &[Residue],
+        explicit_cid: Option<ClusterId>,
+        pass_mode: HomologSearchPassMode,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> Vec<TransitiveClusterHit> {
+        let params = HomologSearchParams {
+            min_pct_id: 20,
+            min_cov: 0,
+            max_e_value: None,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            scoring_mode: ScoringMode::StandardBlosum62,
+            pass_mode,
+            candidate_seqs,
+            external_seed_centroids: &[],
+        };
+        if let Some(cid) = explicit_cid {
+            let ctx = HomologSearchContext::new(self, query, &params);
+            if let Some(meta) = self.index_view().cluster_meta(cid)
+                && let Some(hit) = ctx.build_explicit_cluster_hit(cid.get() as usize, &meta)
+            {
+                return vec![hit];
+            }
+        }
+        let default_bounds = homolog_centroid_len_bounds(query.len());
+        let mut hits =
+            dp_refine::run_audit_window_search(self, query, &params, default_bounds, query.len());
+        dp_refine::finalize_multidomain_homolog_hits(
+            query,
+            &params,
+            default_bounds,
+            &mut hits,
+            |sub_q, bounds| {
+                dp_refine::run_audit_window_search(self, sub_q, &params, bounds, query.len())
+            },
+        );
+        hits
+    }
+
+    /// Extracts up to `max_seeds` strided seed centroids from `hits` aligned to `query`
+    /// for cross-vault profile-to-sequence search (`Mirdita et al., 2022`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "64-bit centroid_data_offset maps into 64-bit slice"
+    )]
+    fn extract_seed_centroids(
+        &self,
+        query: &[Residue],
+        hits: &[TransitiveClusterHit],
+        max_seeds: usize,
+    ) -> Vec<SeedCentroidEntry> {
+        if hits.is_empty() || query.len() < 5 || max_seeds == 0 {
+            return Vec::new();
+        }
+        let view = self.index_view();
+        let arena = view.centroid_arena();
+        let pool_len = hits.len().min(MAX_PASS1_PROFILE_POOL);
+        let seed_indices = select_strided_indices(pool_len, max_seeds.min(MAX_PASS1_PROFILE_SEEDS));
+        let mut seed_centroids = Vec::with_capacity(seed_indices.len());
+        for idx in seed_indices {
+            let hit = &hits[idx];
+            let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+                continue;
+            };
+            let len = meta.centroid_len as usize;
+            let off = meta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(len);
+            let Some(slice) = arena.get(off..off + aa_bytes) else {
+                continue;
+            };
+            let mut centroid_aa = Vec::with_capacity(len);
+            if !unpack_residues_5bit_into(slice, len, &mut centroid_aa) {
+                continue;
+            }
+            seed_centroids.push(SeedCentroidEntry {
+                residues: centroid_aa,
+                query_to_centroid: hit.query_to_centroid.clone(),
+                pct_id_aligned: hit.pct_id_aligned,
+                member_count: hit.member_count,
+            });
+        }
+        seed_centroids
+    }
+
+    /// Live Facet Filter (`< 1 ms`), including negative taxonomy exclusion (`exclude_tax_ids`).
+    fn filter_cluster_members(
+        &self,
+        cluster_id: ClusterId,
+        filter: &ClusterFacetFilter<'_>,
+    ) -> anyhow::Result<RoaringBitmap> {
+        super::motif_and_facet_search::filter_cluster_members(self, cluster_id, filter)
+    }
+}

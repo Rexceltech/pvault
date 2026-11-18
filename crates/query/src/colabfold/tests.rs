@@ -1,0 +1,476 @@
+use super::projection::{ScoredProjectedRowSpan, dedup_identical_seq_projections};
+use super::{
+    ColabFoldSearchMode, ParalogPairingStrategy, SeqId, compute_projected_a3m_cov_and_qid,
+    compute_stratified_cluster_quotas, filter_and_stratify_projected_rows, parse_colabfold_fasta,
+    select_strided_range_ids, select_strided_slice_ids,
+};
+use crate::reader::ExportedA3mRow;
+use roaring::RoaringBitmap;
+use std::num::NonZeroU32;
+
+#[test]
+fn test_colabfold_search_mode_from_wire_mode_strict_msa_vs_pair() {
+    assert_eq!(
+        ColabFoldSearchMode::from_wire_mode("env", 1),
+        ColabFoldSearchMode::UnpairedOnly
+    );
+    assert_eq!(
+        ColabFoldSearchMode::from_wire_mode("env", 2),
+        ColabFoldSearchMode::UnpairedOnly,
+        "mode=env on multimer /ticket/msa must default to UnpairedOnly"
+    );
+    assert_eq!(
+        ColabFoldSearchMode::from_wire_mode("unpaired", 2),
+        ColabFoldSearchMode::UnpairedOnly
+    );
+    assert_eq!(
+        ColabFoldSearchMode::from_wire_mode("paired", 2),
+        ColabFoldSearchMode::PairedOnly
+    );
+    assert_eq!(
+        ColabFoldSearchMode::from_wire_mode("all", 2),
+        ColabFoldSearchMode::UnpairedAndPaired
+    );
+    assert_eq!(
+        ColabFoldSearchMode::from_wire_mode("full", 2),
+        ColabFoldSearchMode::UnpairedAndPaired
+    );
+    assert_eq!(
+        ColabFoldSearchMode::from_wire_mode("unpaired+paired", 2),
+        ColabFoldSearchMode::UnpairedAndPaired
+    );
+}
+
+#[test]
+fn test_parse_colabfold_fasta_inline_escaped_newlines() {
+    let single = parse_colabfold_fasta(r">101\nACDEFGHIKLMNPQRSTVWY").unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].header, "101");
+    assert_eq!(single[0].residues.len(), 20);
+
+    let multimer =
+        parse_colabfold_fasta(r">chainA desc\r\nACDEF\nGHIKL\n>chainB\nMNPQRSTVWY").unwrap();
+    assert_eq!(multimer.len(), 2);
+    assert_eq!(multimer[0].header, "chainA");
+    assert_eq!(multimer[0].raw_header, "chainA desc");
+    assert_eq!(multimer[0].residues.len(), 10);
+    assert_eq!(multimer[1].header, "chainB");
+    assert_eq!(multimer[1].raw_header, "chainB");
+    assert_eq!(multimer[1].residues.len(), 10);
+}
+
+#[test]
+fn test_paralog_pairing_strategy_wire_aliases() {
+    for greedy_alias in [
+        None,
+        Some(""),
+        Some("greedy"),
+        Some("GREEDY"),
+        Some("best"),
+        Some("BEST"),
+    ] {
+        assert_eq!(
+            ParalogPairingStrategy::from_wire_strategy(greedy_alias, 20),
+            ParalogPairingStrategy::BestIdentity
+        );
+    }
+    assert_eq!(
+        ParalogPairingStrategy::from_wire_strategy(Some("operon"), 20),
+        ParalogPairingStrategy::OperonProximity {
+            max_rank_delta: NonZeroU32::new(20).unwrap(),
+        }
+    );
+    assert_eq!(
+        ParalogPairingStrategy::from_wire_strategy(Some("OPERON:35"), 20),
+        ParalogPairingStrategy::OperonProximity {
+            max_rank_delta: NonZeroU32::new(35).unwrap(),
+        }
+    );
+}
+
+#[test]
+fn test_stratified_water_filling_cluster_quotas() {
+    // 4 clusters with capacities [256, 256, 10, 1] and total budget 100:
+    // Base pass: [1, 1, 1, 1] (rem 96) -> water-filled across remaining capacities:
+    // Cluster 3 caps at 1, Cluster 2 caps at 10, Clusters 0 and 1 split the rest (45 and 44).
+    let quotas = compute_stratified_cluster_quotas(&[256, 256, 10, 1], 100);
+    assert_eq!(quotas, vec![45, 44, 10, 1]);
+    assert_eq!(quotas.iter().sum::<usize>(), 100);
+
+    // When total budget is smaller than the number of clusters, top-ranked clusters get 1 row each.
+    let tight = compute_stratified_cluster_quotas(&[50, 50, 50, 50, 50], 3);
+    assert_eq!(tight, vec![1, 1, 1, 0, 0]);
+}
+
+#[test]
+fn test_strided_range_and_slice_member_selection() {
+    let empty_bm = RoaringBitmap::new();
+    // Quota 1 always picks the centroid (first_seq_id)
+    assert_eq!(select_strided_range_ids(100, 50, 1, &empty_bm), vec![100]);
+    // Quota 5 across [100..109) (m = 9): i * 8 / 4 -> offsets 0, 2, 4, 6, 8
+    assert_eq!(
+        select_strided_range_ids(100, 9, 5, &empty_bm),
+        vec![100, 102, 104, 106, 108]
+    );
+    // Slice variant matches range variant
+    let cands: Vec<u32> = (100..109).collect();
+    assert_eq!(
+        select_strided_slice_ids(&cands, 5),
+        vec![100, 102, 104, 106, 108]
+    );
+}
+
+#[test]
+fn test_compute_projected_a3m_cov_and_qid_with_insertions_and_gaps() {
+    let q = b"ACDEFGHIKL";
+    // Exact match with lowercase insertions -> 100% cov, 100% qid
+    assert_eq!(
+        compute_projected_a3m_cov_and_qid(q, b"ACDEvvFGHIKL"),
+        (100, 100)
+    );
+    // 50% coverage (5 aligned, 5 gaps), 3/5 = 60% identity
+    assert_eq!(
+        compute_projected_a3m_cov_and_qid(q, b"ACDPP-----"),
+        (50, 60)
+    );
+    // 30% coverage fragment
+    assert_eq!(
+        compute_projected_a3m_cov_and_qid(q, b"ACD-------"),
+        (30, 100)
+    );
+}
+
+#[test]
+fn test_filter_and_stratify_projected_rows_drops_short_fragments_when_full_length_present() {
+    let q = b"ACDEFGHIKL";
+    let rows = vec![
+        ExportedA3mRow {
+            seq_id: SeqId::new(1),
+            header: ">full1".to_string(),
+            a3m_ascii: b"ACDEFGHIKL".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(2),
+            header: ">full2".to_string(),
+            a3m_ascii: b"ACDEF-----".to_vec(), // 50% cov
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(3),
+            header: ">frag".to_string(),
+            a3m_ascii: b"ACD-------".to_vec(), // 30% cov (< 50% floor, since 2/3 >= 50%)
+        },
+    ];
+    // When max_total = 2, only the two >= 50% coverage rows should be retained
+    let filtered = filter_and_stratify_projected_rows(q, rows, 2);
+    assert_eq!(filtered.len(), 2);
+    assert_eq!(filtered[0].header, ">full1");
+    assert_eq!(filtered[1].header, ">full2");
+}
+
+#[test]
+fn test_filter_and_stratify_projected_rows_front_loads_diverse_lineages() {
+    let q = b"ACDEFGHIKL";
+    let rows = vec![
+        ExportedA3mRow {
+            seq_id: SeqId::new(1),
+            header: ">rep1_100pct".to_string(),
+            a3m_ascii: b"ACDEFGHIKL".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(2),
+            header: ">dup1_90pct_to_rep1".to_string(),
+            // 9/10 matches to rep1 -> Tier 3 (>= 90% redundant)
+            a3m_ascii: b"ACDEFGHIKV".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(3),
+            header: ">mod1_80pct_to_rep1".to_string(),
+            // 8/10 matches to rep1 -> Tier 2 (80%..90% redundant)
+            a3m_ascii: b"ACDEFGHIVW".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(4),
+            header: ">rep2_60pct_to_rep1".to_string(),
+            // 6/10 matches to rep1 -> Tier 1 (< 80% redundant, new diverse lineage)
+            a3m_ascii: b"ACDEFGMNPQ".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(5),
+            header: ">rep3_40pct_to_rep1_and_rep2".to_string(),
+            // 4/10 matches to rep1 and 4/10 to rep2 -> Tier 1 (< 80% redundant)
+            a3m_ascii: b"ACDEQRSTVW".to_vec(),
+        },
+    ];
+
+    let ordered = filter_and_stratify_projected_rows(q, rows, 10);
+    let headers: Vec<&str> = ordered.iter().map(|r| r.header.as_str()).collect();
+    assert_eq!(
+        headers,
+        vec![
+            ">rep1_100pct",
+            ">rep2_60pct_to_rep1",
+            ">rep3_40pct_to_rep1_and_rep2",
+            ">mod1_80pct_to_rep1",
+            ">dup1_90pct_to_rep1",
+        ],
+        "Tier 1 (<80% mutually diverse) must precede Tier 2 (80..90%) and Tier 3 (>=90%) without dropping rows"
+    );
+}
+
+#[test]
+fn test_front_load_diverse_projected_indices_demotes_redundant_50pct_fragment() {
+    // 40-residue query
+    let q = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let rows = vec![
+        ExportedA3mRow {
+            seq_id: SeqId::new(1),
+            header: ">rep1_full_100pct".to_string(),
+            a3m_ascii: b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(2),
+            header: ">frag1_50pct_cov_100pct_id_to_rep1".to_string(),
+            // 20/40 non-gap coverage (50%), 20/20 (100%) overlap identity with rep1 -> Tier 3 redundant!
+            a3m_ascii: b"ACDEFGHIKLMNPQRSTVWY--------------------".to_vec(),
+        },
+        ExportedA3mRow {
+            seq_id: SeqId::new(3),
+            header: ">rep2_diverse_full".to_string(),
+            // 0/40 identity to rep1 -> Tier 1 diverse lineage
+            a3m_ascii: b"WWWWWWWWWWWWWWWWWWWWYYYYYYYYYYYYYYYYYYYY".to_vec(),
+        },
+    ];
+
+    let ordered = filter_and_stratify_projected_rows(q, rows, 10);
+    let headers: Vec<&str> = ordered.iter().map(|r| r.header.as_str()).collect();
+    assert_eq!(
+        headers,
+        vec![
+            ">rep1_full_100pct",
+            ">rep2_diverse_full",
+            ">frag1_50pct_cov_100pct_id_to_rep1",
+        ],
+        "100%-identical 50%-coverage fragment (20 >= 16 shared non-gap columns) must be demoted behind diverse Tier-1 lineages"
+    );
+}
+
+#[test]
+fn test_two_domain_500aa_query_retains_100aa_secondary_domain_homologs() -> anyhow::Result<()> {
+    use super::{MultiClusterMsaQuery, VaultColabFoldExt};
+    use pvault_core::types::{Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    // 500-aa query: 350-aa Domain A (70% global cov) + 50-aa linker + 100-aa Domain B (20% global cov)
+    let dom_a_pat = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let dom_a: Vec<u8> = dom_a_pat.iter().copied().cycle().take(350).collect();
+    let linker: Vec<u8> = b"GGGGS".iter().copied().cycle().take(50).collect();
+    let dom_b_pat = b"HPHWFRKCLVNDYTWQSMPCVGHKLMNPQRTWYCFGHIKLMNPQRSTVWY";
+    let dom_b: Vec<u8> = dom_b_pat.iter().copied().cycle().take(100).collect();
+    let mut query_ascii = Vec::with_capacity(500);
+    query_ascii.extend_from_slice(&dom_a);
+    query_ascii.extend_from_slice(&linker);
+    query_ascii.extend_from_slice(&dom_b);
+    assert_eq!(query_ascii.len(), 500);
+
+    // 1) Plan-free `filter_and_stratify_projected_rows`: 70 Domain A homologs + 8 Domain B homologs
+    let mut raw_rows = Vec::with_capacity(78);
+    for i in 0..70u32 {
+        let mut a3m = dom_a.clone();
+        a3m[usize::try_from(i).unwrap() % 350] = b'A';
+        a3m.resize(500, b'-');
+        raw_rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(i + 1),
+            header: format!(">domA_{i}"),
+            a3m_ascii: a3m,
+        });
+    }
+    for j in 0..8u32 {
+        let mut a3m = vec![b'-'; 400];
+        let mut db = dom_b.clone();
+        db[usize::try_from(j).unwrap() % 100] = b'V';
+        a3m.extend_from_slice(&db);
+        raw_rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(100 + j),
+            header: format!(">domB_{j}"),
+            a3m_ascii: a3m,
+        });
+    }
+    let filtered = filter_and_stratify_projected_rows(&query_ascii, raw_rows, 200);
+    let retained_dom_b = filtered
+        .iter()
+        .filter(|r| r.header.starts_with(">domB_"))
+        .count();
+    assert_eq!(
+        retained_dom_b, 8,
+        "All 8 homologs of 100-aa Domain B must survive global >=50% filter on 500-aa query"
+    );
+
+    // 2) Full end-to-end `synthesize_query_msa` across a synthetic 2-family `.pvault`
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID DomA_350\n#=GF AC PF20001.1\n");
+    let dom_a_str = std::str::from_utf8(&dom_a)?;
+    for i in 0..68usize {
+        let mut s = dom_a.clone();
+        s[i % 350] = b'A';
+        let _ = writeln!(sto, "DOMA_{i:02}/1-350 {}", std::str::from_utf8(&s)?);
+    }
+    let _ = writeln!(sto, "DOMA_WT/1-350 {dom_a_str}\n//");
+    sto.push_str("# STOCKHOLM 1.0\n#=GF ID DomB_100\n#=GF AC PF20002.1\n");
+    for j in 0..6usize {
+        let mut s = dom_b.clone();
+        if j > 0 {
+            s[j % 100] = b'V';
+        }
+        let _ = writeln!(sto, "DOMB_{j:02}/1-100 {}", std::str::from_utf8(&s)?);
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("colabfold_2dom.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let q_res: Vec<Residue> = query_ascii
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("valid"))
+        .collect();
+    let bundle = reader.synthesize_query_msa(&MultiClusterMsaQuery::new("101", &q_res))?;
+    assert_eq!(bundle.matched_clusters.len(), 2);
+    let has_dom_a = bundle
+        .member_slab
+        .iter_rows()
+        .any(|(_, hdr, _)| hdr.contains("DOMA_"));
+    let has_dom_b = bundle
+        .member_slab
+        .iter_rows()
+        .any(|(_, hdr, _)| hdr.contains("DOMB_"));
+    assert!(
+        has_dom_a && has_dom_b,
+        "Synthesized MSA must retain both DomA and DomB rows"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_dedup_identical_seq_projections_collapses_identical_rescues_and_keeps_disjoint_repeats() {
+    let sid = SeqId::new(7).expect("nonzero");
+    let full_a3m = b"ACDEFGHIKLMNPQRSTVWY".to_vec();
+    let rep1_a3m = b"ACDEFGHIKL----------".to_vec();
+    let rep2_a3m = b"----------MNPQRSTVWY".to_vec();
+    let mut chunk = crate::reader::A3mChunkSlab::default();
+    let mut mk_row = |a3m_ascii: &[u8], qcov: u8, domain_cov: u8, g: u16| {
+        chunk
+            .push_row_slices(Some(sid), b">m7", a3m_ascii)
+            .expect("push_row_slices");
+        let span = *chunk.rows.last().expect("pushed");
+        ScoredProjectedRowSpan {
+            cluster_idx: 0,
+            span,
+            qcov,
+            qid: 90,
+            domain_cov,
+            domain_group: Some(g),
+            non_gap_cols: 10,
+            first_q_col: 0,
+            last_q_col: 19,
+        }
+    };
+
+    let mut rows = vec![
+        mk_row(&full_a3m, 100, 80, 0),
+        mk_row(&full_a3m, 100, 95, 1),
+        mk_row(&rep1_a3m, 50, 100, 0),
+        mk_row(&rep2_a3m, 50, 100, 1),
+    ];
+    let bufs = [chunk.buf];
+    dedup_identical_seq_projections(&mut rows, &bufs);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].domain_cov, 95);
+    assert_eq!(rows[1].seq(&bufs), rep1_a3m.as_slice());
+    assert_eq!(rows[2].seq(&bufs), rep2_a3m.as_slice());
+}
+
+#[test]
+fn test_universal_overhang_clipper_strips_trailing_lowercase_before_trailing_gaps_and_rebases_span()
+{
+    // Leading: "mmm--" (3 lowercase + 2 query gaps before first aligned 'A')
+    // Core: "ACgDE" (4 query cols [2..=5] + 1 internal insertion 'g' => 5 non-gap residues)
+    // Trailing: "kkk--" (3 lowercase BEFORE 2 trailing query '-' gaps!)
+    // Total original non-gap residues = 3 + 5 + 3 = 11, starting at member residue 5 (5..=15).
+    let mut buf = b"PREFIXmmm--ACgDEkkk--".to_vec();
+    let seq_start = 6;
+    let orig_span = pvault_core::types::EmittedRowSpan {
+        member_start_1based: 5,
+        emitted_non_gap_len: 11,
+    };
+    let rebased =
+        super::clip_a3m_terminal_target_overhangs_in_place(&mut buf, seq_start, 8, orig_span);
+    assert_eq!(&buf[seq_start..], b"--ACgDE--");
+    assert_eq!(rebased.member_start_1based, 8);
+    assert_eq!(rebased.emitted_non_gap_len, 5);
+    let non_gap_emitted = buf[seq_start..]
+        .iter()
+        .filter(|&&b| b.is_ascii_alphabetic())
+        .count();
+    assert_eq!(non_gap_emitted, usize::from(rebased.emitted_non_gap_len));
+}
+
+#[test]
+fn test_projected_indel_profile_skip_guard_zero_dp_on_gapless_shorter_and_multidomain() {
+    // 1) Gapless 70-aa shorter homolog aligned across 70 columns of a 100-aa query -> 0 DP!
+    let mut shorter_a3m = vec![b'-'; 15];
+    shorter_a3m.extend(core::iter::repeat_n(b'A', 70));
+    shorter_a3m.extend(core::iter::repeat_n(b'-', 15));
+    let prof_short = super::compute_projected_indel_profile(100, &shorter_a3m);
+    assert_eq!(prof_short.non_gap_cols, 70);
+    assert_eq!(prof_short.internal_del_cols, 0);
+    assert_eq!(prof_short.internal_ins_residues, 0);
+    assert!(
+        !prof_short.needs_direct_pssm_realignment(70, 100),
+        "Gapless shorter homolog (70 aa on 100 aa query) must skip DP"
+    );
+    assert!(
+        prof_short.needs_direct_pssm_realignment(90, 100),
+        "90-aa homolog aligned on only 70 cols must trigger direct PSSM DP"
+    );
+
+    // 2) Gapless 400-aa multi-domain homolog clipped to 100 columns of a 100-aa query -> 0 DP!
+    let multidom_a3m = vec![b'M'; 100];
+    let prof_multi = super::compute_projected_indel_profile(100, &multidom_a3m);
+    assert_eq!(prof_multi.non_gap_cols, 100);
+    assert!(
+        !prof_multi.needs_direct_pssm_realignment(400, 100),
+        "Clipped gapless 400-aa multi-domain homolog covering all 100 query cols must skip DP"
+    );
+}
+
+#[test]
+fn test_resolve_disjoint_colabfold_query_ids_handles_colliding_and_mixed_headers() {
+    let mk = |raw: &str| parse_colabfold_fasta(raw).expect("valid fasta");
+    assert_eq!(
+        super::resolve_disjoint_colabfold_query_ids(&mk(">205\nACDEFG\n>310\nMNPQRS\n")),
+        vec![205, 310],
+        "Mutually distinct explicit u32 headers must be preserved"
+    );
+    assert_eq!(
+        super::resolve_disjoint_colabfold_query_ids(&mk(">102\nACDEFG\n>chainB\nMNPQRS\n")),
+        vec![101, 102],
+        "Mixed integer + named headers must normalize request-wide to [101, 102] without colliding on 102"
+    );
+    assert_eq!(
+        super::resolve_disjoint_colabfold_query_ids(&mk(">101\nACDEFG\n>101\nMNPQRS\n")),
+        vec![101, 102],
+        "Duplicate integer headers must normalize to disjoint [101, 102]"
+    );
+    assert_eq!(
+        super::resolve_disjoint_colabfold_query_ids(&mk(">1GGR_A\nACDEFG\n>1GGR_B\nMNPQRS\n")),
+        vec![101, 102],
+        "Named PDB chain headers must normalize to [101, 102]"
+    );
+}
