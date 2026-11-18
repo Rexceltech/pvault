@@ -10,6 +10,7 @@ use commands::{
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
+use pvault_core::search::HomologSearchPassMode;
 use pvault_core::types::{ByteBudget, ClusterId, Percentage, StructureSource, ThreadCount};
 use pvault_ingest::a3m_ingest::IngestFormat;
 use pvault_query::colabfold::ParalogPairingStrategy;
@@ -191,7 +192,7 @@ impl CliSearchTarget {
         if let Some(ref pattern) = self.pattern {
             Ok(CliSearchMode::PrositeMotif(pattern))
         } else if let Some(ref query_seq) = self.seq {
-            let min_pct_id = Percentage::new(min_id.unwrap_or(25))
+            let min_pct_id = Percentage::new(min_id.unwrap_or(20))
                 .ok_or_else(|| anyhow::anyhow!("--min-id must be in 0..=100"))?;
             Ok(CliSearchMode::HomologQuery {
                 query_seq,
@@ -218,6 +219,41 @@ impl CliSearchTarget {
 pub(crate) enum InspectScope<'a> {
     VaultOverview,
     SingleCluster(ClusterSelector<'a>),
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliPassMode {
+    #[value(
+        name = "fast",
+        alias = "single",
+        alias = "single-pass",
+        alias = "single_pass"
+    )]
+    Fast = 1,
+    #[value(
+        name = "adaptive",
+        alias = "two-pass-adaptive",
+        alias = "two_pass_adaptive"
+    )]
+    Adaptive = 2,
+    #[value(name = "two_pass", alias = "two-pass", alias = "forced")]
+    TwoPass = 3,
+    #[value(name = "three_pass", alias = "three-pass", alias = "iterative")]
+    ThreePass = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CliPassMode>>() == 1);
+
+impl From<CliPassMode> for HomologSearchPassMode {
+    fn from(m: CliPassMode) -> Self {
+        match m {
+            CliPassMode::Fast => Self::SinglePassFast,
+            CliPassMode::Adaptive => Self::TwoPassAdaptive,
+            CliPassMode::TwoPass => Self::TwoPassForced,
+            CliPassMode::ThreePass => Self::ThreePassIterative,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum)]
@@ -706,7 +742,7 @@ pub(crate) struct SearchArgs {
     pub(crate) vault: Vec<PathBuf>,
     #[command(flatten)]
     pub(crate) target: CliSearchTarget,
-    /// Minimum 1D % identity to query (`0..=100`; defaults to `25` for `--seq` and `0` for `--chain-3d`)
+    /// Minimum 1D % identity to query (`0..=100`; defaults to `20` for `--seq` and `0` for `--chain-3d`)
     #[arg(long, visible_alias = "min-pct-id")]
     pub(crate) min_id: Option<u8>,
     /// Minimum `State3Di` structural alphabet % identity (`0..=100`, default `0`) for `--chain-3d`
@@ -800,9 +836,21 @@ pub(crate) struct ColabfoldArgs {
     /// Optional MSA subsampling mode (`top`, `hhfilter:90:128`, `afcluster:4:0`)
     #[arg(long)]
     pub(crate) subsample: Option<String>,
+    /// Homolog search pass mode (`fast`, `adaptive`, `two_pass`, or `three_pass`; defaults to `two_pass`)
+    #[arg(long, value_enum, conflicts_with = "two_pass")]
+    pub(crate) pass_mode: Option<CliPassMode>,
     /// Force unconditional two-pass profile-guided (PSSM) homolog expansion
-    #[arg(long)]
+    #[arg(long, conflicts_with = "pass_mode")]
     pub(crate) two_pass: bool,
+}
+
+impl ColabfoldArgs {
+    pub(crate) fn resolve_pass_mode(&self) -> HomologSearchPassMode {
+        match (self.pass_mode, self.two_pass) {
+            (Some(mode), _) => mode.into(),
+            (None, true | false) => HomologSearchPassMode::TwoPassForced,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -1261,7 +1309,7 @@ mod tests {
             other => panic!("expected RefreshPdom, got {other:?}"),
         }
 
-        // `--chain-3d` defaults `min_pct_id` to 0 while `--seq` defaults `min_pct_id` to 25!
+        // `--chain-3d` defaults `min_pct_id` to 0 while `--seq` defaults `min_pct_id` to 20!
         let search_3di_default = Cli::try_parse_from([
             "pvault",
             "search",
@@ -1307,13 +1355,100 @@ mod tests {
             Commands::Search(args) => {
                 match args.target.resolve(args.min_id, args.min_pct_id_3di)? {
                     CliSearchMode::HomologQuery { min_pct_id, .. } => {
-                        assert_eq!(min_pct_id.get(), 25);
+                        assert_eq!(min_pct_id.get(), 20);
                     }
                     other => panic!("expected HomologQuery, got {other:?}"),
                 }
             }
             other => panic!("expected Search, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_cli_colabfold_pass_mode_and_two_pass_flags() -> anyhow::Result<()> {
+        // `pvault colabfold`: defaults to TwoPassForced, honors --pass-mode & --two-pass, rejects conflicts
+        assert_eq!(core::mem::size_of::<Option<CliPassMode>>(), 1);
+        let cf_default = Cli::try_parse_from([
+            "pvault",
+            "colabfold",
+            "--vault",
+            "test.pvault",
+            "--fasta",
+            ">q\nACDEF",
+            "--output",
+            "/tmp/out.tar.gz",
+        ])?;
+        match cf_default.command {
+            Commands::Colabfold(args) => {
+                assert_eq!(
+                    args.resolve_pass_mode(),
+                    HomologSearchPassMode::TwoPassForced
+                );
+            }
+            other => panic!("expected Colabfold, got {other:?}"),
+        }
+        for (flag_val, expected) in [
+            ("fast", HomologSearchPassMode::SinglePassFast),
+            ("adaptive", HomologSearchPassMode::TwoPassAdaptive),
+            ("two_pass", HomologSearchPassMode::TwoPassForced),
+            ("three_pass", HomologSearchPassMode::ThreePassIterative),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "pvault",
+                "colabfold",
+                "--vault",
+                "test.pvault",
+                "--fasta",
+                ">q\nACDEF",
+                "--output",
+                "/tmp/out.tar.gz",
+                "--pass-mode",
+                flag_val,
+            ])?;
+            match parsed.command {
+                Commands::Colabfold(args) => assert_eq!(args.resolve_pass_mode(), expected),
+                other => panic!("expected Colabfold, got {other:?}"),
+            }
+        }
+        let cf_two_pass = Cli::try_parse_from([
+            "pvault",
+            "colabfold",
+            "--vault",
+            "test.pvault",
+            "--fasta",
+            ">q\nACDEF",
+            "--output",
+            "/tmp/out.tar.gz",
+            "--two-pass",
+        ])?;
+        match cf_two_pass.command {
+            Commands::Colabfold(args) => {
+                assert!(args.two_pass);
+                assert_eq!(
+                    args.resolve_pass_mode(),
+                    HomologSearchPassMode::TwoPassForced
+                );
+            }
+            other => panic!("expected Colabfold, got {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "pvault",
+                "colabfold",
+                "--vault",
+                "test.pvault",
+                "--fasta",
+                ">q\nACDEF",
+                "--output",
+                "/tmp/out.tar.gz",
+                "--pass-mode",
+                "fast",
+                "--two-pass",
+            ])
+            .is_err(),
+            "--pass-mode and --two-pass must conflict cleanly via clap"
+        );
         Ok(())
     }
 }

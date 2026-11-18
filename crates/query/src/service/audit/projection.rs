@@ -405,6 +405,7 @@ pub(crate) struct AtomEvolutionaryPriorInput<'a> {
     pub(crate) atom_topology_exclude_mask: Option<&'a [bool]>,
     pub(crate) metal_coordinated_construct_positions:
         Option<&'a [pvault_core::types::ConstructPos1]>,
+    pub(crate) intent: pvault_core::biophysics::ConstructCompartmentIntent,
 }
 
 /// Empirical `State3Di-v2` 20-state surface amino-acid preference distribution (`[state_3di][aa_idx]`,
@@ -533,6 +534,21 @@ fn build_q_to_clean_c_col(
     out
 }
 
+fn is_atom_topology_excluded(
+    input: &AtomEvolutionaryPriorInput<'_>,
+    atom_idx: usize,
+    q_idx: usize,
+) -> bool {
+    input
+        .construct_topology_exclude_mask
+        .and_then(|m| m.get(q_idx).copied())
+        .unwrap_or(false)
+        || input
+            .atom_topology_exclude_mask
+            .and_then(|m| m.get(atom_idx).copied())
+            .unwrap_or(false)
+}
+
 fn is_atom_site_protected(
     input: &AtomEvolutionaryPriorInput<'_>,
     col_stat: &crate::reader::ColumnConservationStats,
@@ -549,14 +565,7 @@ fn is_atom_site_protected(
         .quaternary_interface_mask
         .and_then(|m| m.get(q_idx).copied())
         .unwrap_or(false);
-    let in_topo_excluded = input
-        .construct_topology_exclude_mask
-        .and_then(|m| m.get(q_idx).copied())
-        .unwrap_or(false)
-        || input
-            .atom_topology_exclude_mask
-            .and_then(|m| m.get(atom_idx).copied())
-            .unwrap_or(false);
+    let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, q_idx);
     let in_metal = input
         .metal_coordinated_construct_positions
         .is_some_and(|positions| positions.binary_search(&construct_pos).is_ok());
@@ -617,7 +626,12 @@ pub(crate) fn build_atom_evolutionary_priors_with_input(
             } else {
                 (clade_profile.neff * col_stat.occupancy).max(1.0)
             };
-            let use_3di_blend = eff_depth < 20.0 && s3di_idx.is_some();
+            let in_topo_excluded = is_atom_topology_excluded(input, atom_idx, q_idx);
+            let use_3di_blend = input.intent
+                != pvault_core::biophysics::ConstructCompartmentIntent::Membrane
+                && !in_topo_excluded
+                && eff_depth < 20.0
+                && s3di_idx.is_some();
             let alpha = 10.0 / (eff_depth + 10.0);
             let epistasis_row = col_epistasis.get(c_col).copied().unwrap_or([0.0; 20]);
             let (aa_log2_odds, aa_freq_pct) = blend_column_aa_priors(

@@ -88,8 +88,37 @@ pub(super) struct SingleChainAuditInput<'a> {
     pub(super) spine: &'a PrecomputedChainSpine,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StructuredLiabilityMotif {
+    pub(super) display: String,
+    pub(super) span: Option<ConstructSpan1>,
+    pub(super) is_endogenous_protease: bool,
+}
+
+impl StructuredLiabilityMotif {
+    fn from_parts(handle_tag: &str, name: &str, span: Option<ConstructSpan1>) -> Self {
+        let display = match span {
+            Some(sp) => format!(
+                "@{handle_tag} ({name} [{}..={}])",
+                sp.start_1based(),
+                sp.end_1based()
+            ),
+            None => format!("@{handle_tag} ({name})"),
+        };
+        let is_endogenous_protease = matches!(
+            handle_tag,
+            "furin_dibasic" | "dibasic_kr" | "dibasic_proteolysis" | "sea_autoproteolysis"
+        );
+        Self {
+            display,
+            span,
+            is_endogenous_protease,
+        }
+    }
+}
+
 pub(super) struct PartitionedChainMotifs {
-    pub(super) liability_motifs: Vec<String>,
+    pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
     pub(super) cofactor_hints: Vec<String>,
     pub(super) nglyc_spans: Vec<ConstructSpan1>,
 }
@@ -100,7 +129,7 @@ struct ChainViabilityBuildParts<'a> {
     annotations: ChainVaultAnnotations,
     neff: f32,
     homolog_count: usize,
-    liability_motifs: Vec<String>,
+    liability_motifs: Vec<StructuredLiabilityMotif>,
     cofactor_hints: Vec<String>,
     backup_orthologs: Vec<OrthologBackupDto>,
     cleavage_profile: CleavageMatureProfileDto,
@@ -1330,6 +1359,7 @@ struct ChainEvoFinalizeMeta<'a> {
     hse_up_per_residue: Option<&'a [u8]>,
     raw_tail_exposed_free_cysteines: &'a [pvault_3d::ExposedFreeCysDto],
     raw_tail_buried_free_cysteines_count: u16,
+    liability_motifs: &'a [StructuredLiabilityMotif],
 }
 
 fn assemble_and_finalize_chain_viability(
@@ -1341,6 +1371,11 @@ fn assemble_and_finalize_chain_viability(
     let bio = parts.bio;
     let annotations = parts.annotations;
     let evo_3d = parts.evo_3d;
+    let liability_motifs_structured = parts.liability_motifs;
+    let liability_motif_strings = liability_motifs_structured
+        .iter()
+        .map(|m| m.display.clone())
+        .collect();
     let mut dto = ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         header: chain.header.clone(),
@@ -1362,7 +1397,7 @@ fn assemble_and_finalize_chain_viability(
         aliphatic_index: bio.aliphatic_index,
         net_charge_ph74: bio.net_charge_ph74,
         status: ConstructPreFlightStatus::Pass,
-        liability_motifs: parts.liability_motifs,
+        liability_motifs: liability_motif_strings,
         compartment_hints: annotations.compartment_hints,
         cofactor_hints: parts.cofactor_hints,
         backup_orthologs: parts.backup_orthologs,
@@ -1400,6 +1435,7 @@ fn assemble_and_finalize_chain_viability(
             hse_up_per_residue: evo_3d.hse_up_per_residue.as_deref(),
             raw_tail_exposed_free_cysteines: &evo_3d.raw_tail_exposed_free_cysteines,
             raw_tail_buried_free_cysteines_count: evo_3d.raw_tail_buried_free_cysteines_count,
+            liability_motifs: &liability_motifs_structured,
         },
         (nglyc_spans, input.spine),
     );
@@ -1635,7 +1671,7 @@ fn is_span_refuted_in_3d(
 fn append_curated_liability_motifs(
     ctx: &ContextualMotifContext<'_>,
     active_metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
-    liability_motifs: &mut Vec<String>,
+    liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
     let purely_cytosolic = ctx.intent == ConstructCompartmentIntent::Cytosolic
         && !ctx.has_signal_peptide
@@ -1646,7 +1682,10 @@ fn append_curated_liability_motifs(
             continue;
         }
         let prefix = format!("@{} (", hit.motif_id.as_str());
-        if liability_motifs.iter().any(|s| s.starts_with(&prefix)) {
+        if liability_motifs
+            .iter()
+            .any(|m| m.display.starts_with(&prefix))
+        {
             continue;
         }
         let chosen_span = hit.spans.iter().find(|sp| {
@@ -1666,13 +1705,11 @@ fn append_curated_liability_motifs(
             }
             true
         });
-        if let Some(sp) = chosen_span {
-            liability_motifs.push(format!(
-                "@{} ({} [{}..={}])",
+        if let Some(&sp) = chosen_span {
+            liability_motifs.push(StructuredLiabilityMotif::from_parts(
                 hit.motif_id.as_str(),
                 hit.name,
-                sp.start_1based(),
-                sp.end_1based()
+                Some(sp),
             ));
         }
     }
@@ -1738,7 +1775,7 @@ fn collect_matched_catalog_motif(
     m: &crate::prosite::MatchedCatalogMotifDto,
     ctx: &ContextualMotifContext<'_>,
     ploop_spans: &mut Vec<[u16; 2]>,
-    liability_motifs: &mut Vec<String>,
+    liability_motifs: &mut Vec<StructuredLiabilityMotif>,
     cofactor_hints: &mut Vec<String>,
 ) {
     if is_nucleotide_ploop_motif(m) {
@@ -1769,15 +1806,16 @@ fn collect_matched_catalog_motif(
             }) else {
                 return;
             };
-            Some(sp)
+            Some(*sp)
         } else {
-            m.spans.first()
+            m.spans.first().copied()
         };
-        let span_suffix = first_core_span
-            .map(|sp| format!(" [{}..={}]", sp.start_1based(), sp.end_1based()))
-            .unwrap_or_default();
         let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());
-        liability_motifs.push(format!("@{handle_tag} ({}{span_suffix})", m.name));
+        liability_motifs.push(StructuredLiabilityMotif::from_parts(
+            handle_tag,
+            &m.name,
+            first_core_span,
+        ));
     } else if matches!(m.category, crate::prosite::MotifCategory::CofactorMetal) {
         if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
             if !m.spans.iter().any(|sp| {
@@ -1808,7 +1846,7 @@ fn collect_matched_catalog_motif(
 fn append_sea_autoproteolysis_if_eligible(
     ctx: &ContextualMotifContext<'_>,
     ploop_spans: &[[u16; 2]],
-    liability_motifs: &mut Vec<String>,
+    liability_motifs: &mut Vec<StructuredLiabilityMotif>,
 ) {
     let sea_compartment_eligible = ctx.intent == ConstructCompartmentIntent::Secreted
         || ctx.has_signal_peptide
@@ -1846,9 +1884,14 @@ fn append_sea_autoproteolysis_if_eligible(
                 pvault_3d::is_residue_in_alpha_helix_3d_with_gaps(atoms, atom_idx, ctx.gap_runs)
             })
         });
-        if !overlaps_ploop && !helical_cleavage_site {
-            liability_motifs.push(format!(
-                "@sea_autoproteolysis (SEA-domain Gly|Ser autoproteolysis consensus [{start_1based}..={end_1based}])"
+        if !overlaps_ploop
+            && !helical_cleavage_site
+            && let Some(sp) = ConstructSpan1::from_raw_1based(start_1based, end_1based)
+        {
+            liability_motifs.push(StructuredLiabilityMotif::from_parts(
+                "sea_autoproteolysis",
+                "SEA-domain Gly|Ser autoproteolysis consensus",
+                Some(sp),
             ));
             break;
         }
@@ -2026,6 +2069,7 @@ fn finalize_chain_evo_3d_surface_and_rescue<S: VaultStorage>(
         } else {
             evaluate_standalone_3d_rescue_without_cluster(
                 residues,
+                query.intent,
                 pre_resolved_3d,
                 &surf_ctx,
                 quaternary_interface_mask,
@@ -2142,6 +2186,7 @@ fn build_mature_raw_chain_diagnostics(
         intent: query.intent,
         is_multimer: evo_meta.is_multimer,
         include_rescue: query.include_rescue,
+        liability_motifs: evo_meta.liability_motifs,
         nglyc_spans,
         quaternary_interface_mask,
         post_sp_cys_count,
@@ -2210,14 +2255,19 @@ fn build_cropped_core_chain_diagnostics(
             })
         })
         .collect();
+    let cropped_motifs =
+        filter_liability_motifs_to_bounds(evo_meta.liability_motifs, cropped_core_bounds);
     let cropped_view = build_cropped_chain_viability_view(
         chain_dto,
-        cropped_slice.len(),
-        &cropped_bio,
-        cropped_cp,
-        cropped_buf,
-        cropped_cap,
-        cropped_chem,
+        CroppedChainViewArgs {
+            len: cropped_slice.len(),
+            bio: &cropped_bio,
+            cleavage: cropped_cp,
+            buffer: cropped_buf,
+            boundary_cap: cropped_cap,
+            chem: cropped_chem,
+            motifs: &cropped_motifs,
+        },
     );
     let post_sp_cys = count_cropped_post_sp_cysteines(raw_residues, &cropped_view);
 
@@ -2226,6 +2276,7 @@ fn build_cropped_core_chain_diagnostics(
         intent: query.intent,
         is_multimer: evo_meta.is_multimer,
         include_rescue: query.include_rescue,
+        liability_motifs: &cropped_motifs,
         nglyc_spans: &cropped_nglyc,
         quaternary_interface_mask: &[],
         post_sp_cys_count: post_sp_cys,
@@ -2261,10 +2312,10 @@ fn rebase_cropped_cleavage_and_cap(
     cap.snapped_span = shift_span(cap.snapped_span);
 }
 
-fn filter_liability_motifs_to_bounds(
-    motifs: &[String],
+pub(super) fn filter_liability_motifs_to_bounds(
+    motifs: &[StructuredLiabilityMotif],
     bounds: Option<ConstructSpan1>,
-) -> Vec<String> {
+) -> Vec<StructuredLiabilityMotif> {
     let Some(core) = bounds else {
         return motifs.to_vec();
     };
@@ -2272,35 +2323,37 @@ fn filter_liability_motifs_to_bounds(
     let hi = core.end_1based();
     motifs
         .iter()
-        .filter(|raw| {
-            let Some(lb) = raw.rfind('[') else {
-                return true;
-            };
-            let Some(rb_rel) = raw[lb..].find(']') else {
-                return true;
-            };
-            let inner = &raw[(lb + 1)..(lb + rb_rel)];
-            let Some((s_str, e_str)) = inner.split_once("..=") else {
-                return true;
-            };
-            let (Ok(s), Ok(e)) = (s_str.parse::<u16>(), e_str.parse::<u16>()) else {
-                return true;
-            };
-            s >= lo && e <= hi
+        .filter(|m| {
+            m.span
+                .is_none_or(|sp| sp.start_1based() >= lo && sp.end_1based() <= hi)
         })
         .cloned()
         .collect()
 }
 
+struct CroppedChainViewArgs<'a> {
+    len: usize,
+    bio: &'a BiophysicsSummaryDto,
+    cleavage: CleavageMatureProfileDto,
+    buffer: IsoelectricBufferAuditDto,
+    boundary_cap: TerminalBoundaryCapAuditDto,
+    chem: Vec<ChemicalDegradationSiteDto>,
+    motifs: &'a [StructuredLiabilityMotif],
+}
+
 fn build_cropped_chain_viability_view(
     base: &ChainViabilityDto,
-    cropped_len: usize,
-    cropped_bio: &BiophysicsSummaryDto,
-    cropped_cp: CleavageMatureProfileDto,
-    cropped_buf: IsoelectricBufferAuditDto,
-    cropped_cap: TerminalBoundaryCapAuditDto,
-    cropped_chem: Vec<ChemicalDegradationSiteDto>,
+    args: CroppedChainViewArgs<'_>,
 ) -> ChainViabilityDto {
+    let CroppedChainViewArgs {
+        len: cropped_len,
+        bio: cropped_bio,
+        cleavage: cropped_cp,
+        buffer: cropped_buf,
+        boundary_cap: cropped_cap,
+        chem: cropped_chem,
+        motifs: cropped_motifs,
+    } = args;
     let crop = &base.soluble_core_crop;
     let rec_span = crop.recommended_span;
     let (cs, ce) = rec_span.map_or((1, u16::MAX), |s| (s.start_1based(), s.end_1based()));
@@ -2339,7 +2392,6 @@ fn build_cropped_chain_viability_view(
         removed_functional_motifs: Vec::new(),
     };
     let cropped_longest_idr = cropped_crop_dto.max_idr_span_len_q();
-    let core_bounds = cropped_cp.target_core_span;
     let mut view = base.clone();
     view.seq_len = cropped_len;
     view.has_signal_peptide = cropped_sp.is_some();
@@ -2352,7 +2404,7 @@ fn build_cropped_chain_viability_view(
     view.cys_count = cropped_bio.cys_count;
     view.aliphatic_index = cropped_bio.aliphatic_index;
     view.net_charge_ph74 = cropped_bio.net_charge_ph74;
-    view.liability_motifs = filter_liability_motifs_to_bounds(&base.liability_motifs, core_bounds);
+    view.liability_motifs = cropped_motifs.iter().map(|m| m.display.clone()).collect();
     view.cleavage_profile = cropped_cp;
     view.buffer_audit = cropped_buf;
     view.chemical_liabilities = cropped_chem;

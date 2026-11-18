@@ -1,6 +1,7 @@
 //! 1D Biophysical, Cleavage/Termini, Linker, Topology, & Buffer/Chemical Diagnostic Builders
 //! (`pvault_query::service::audit::diagnostics::one_d_and_topology`).
 
+use super::super::chain_eval::StructuredLiabilityMotif;
 use super::super::dto::{
     ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState, DiagnosticActionKind,
 };
@@ -21,6 +22,7 @@ const fn span_bounds_or_zero(span: Option<ConstructSpan1>) -> (u16, u16) {
 
 pub(super) fn append_chain_cleavage_tag_diagnostics(
     chain: &ChainViabilityDto,
+    liability_motifs: &[StructuredLiabilityMotif],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
     let cp = &chain.cleavage_profile;
@@ -91,40 +93,25 @@ pub(super) fn append_chain_cleavage_tag_diagnostics(
             ),
         );
     }
-    append_endogenous_protease_liability_diagnostics(chain, out);
-}
-
-fn parse_bracket_span_1based(raw: &str) -> Option<ConstructSpan1> {
-    let lb = raw.rfind('[')?;
-    let rb = raw[lb..].find(']')? + lb;
-    let inner = &raw[(lb + 1)..rb];
-    let (s_str, e_str) = inner.split_once("..=")?;
-    ConstructSpan1::from_raw_1based(s_str.parse().ok()?, e_str.parse().ok()?)
+    append_endogenous_protease_liability_diagnostics(chain, liability_motifs, out);
 }
 
 fn append_endogenous_protease_liability_diagnostics(
     chain: &ChainViabilityDto,
+    liability_motifs: &[StructuredLiabilityMotif],
     out: &mut Vec<ConstructDiagnosticItemDto>,
 ) {
-    let protease_hits: Vec<&String> = chain
-        .liability_motifs
+    let protease_hits: Vec<&StructuredLiabilityMotif> = liability_motifs
         .iter()
-        .filter(|m| {
-            m.starts_with("@furin_dibasic")
-                || m.starts_with("@dibasic_kr")
-                || m.starts_with("@dibasic_proteolysis")
-                || m.starts_with("@sea_autoproteolysis")
-        })
+        .filter(|m| m.is_endogenous_protease)
         .collect();
     if protease_hits.is_empty() {
         return;
     }
-    let first_span = protease_hits
-        .iter()
-        .find_map(|m| parse_bracket_span_1based(m));
+    let first_span = protease_hits.iter().find_map(|m| m.span);
     let summary = protease_hits
         .iter()
-        .map(|s| s.as_str())
+        .map(|m| m.display.as_str())
         .collect::<Vec<_>>()
         .join(", ");
     out.push(

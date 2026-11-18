@@ -65,16 +65,21 @@ fn collect_gated_cys_scrub_candidates(
         {
             continue;
         }
-        let mut wt_cys_freq = 0.0f32;
-        if let (Some(prof), Some(cols)) = (ctx.clade_profile, ctx.aligned_query_cols)
-            && let Some(Some(c_pos)) = cols.get(idx0)
-            && let Some(col_stat) = prof.columns.get(c_pos.as_usize())
-            && col_stat.non_gap_count >= 2
-        {
-            wt_cys_freq = col_stat.aa_frequencies[Residue::C.as_usize()];
-            if wt_cys_freq >= 0.50 || col_stat.shannon_entropy_bits <= 1.20 {
-                continue;
-            }
+        let (Some(prof), Some(cols)) = (ctx.clade_profile, ctx.aligned_query_cols) else {
+            continue;
+        };
+        let Some(Some(c_pos)) = cols.get(idx0) else {
+            continue;
+        };
+        let Some(col_stat) = prof.columns.get(c_pos.as_usize()) else {
+            continue;
+        };
+        if col_stat.non_gap_count < 2 {
+            continue;
+        }
+        let wt_cys_freq = col_stat.aa_frequencies[Residue::C.as_usize()];
+        if wt_cys_freq >= 0.50 || col_stat.shannon_entropy_bits <= 1.20 {
+            continue;
         }
         ranked.push((cys.hse_up, wt_cys_freq, cys.residue_1based));
     }
