@@ -1,0 +1,558 @@
+//! Sequence Motif Scanning, 3D Structural Refutation, and Contextual Liability Partitioning.
+
+use super::{ChainEvolutionaryAnd3dExtras, PrecomputedChainSpine, SingleChainAuditInput};
+use crate::dto::ChainSurfaceAuditDto;
+use crate::projection::AtomConstructProjection;
+use pvault_core::biophysics::{
+    BiophysicsSummaryDto, CleavageMatureProfileDto, ConstructCompartmentIntent, SolubleCoreCropDto,
+    TopologySpanDto, TopologySpanKind,
+};
+use pvault_core::types::{ConstructPos1, ConstructSpan1, PolypeptideSlice, Residue};
+use pvault_query::service::discovery::PrecomputedCluster3d;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StructuredLiabilityMotif {
+    pub(crate) display: String,
+    pub(crate) span: Option<ConstructSpan1>,
+    pub(crate) is_endogenous_protease: bool,
+}
+
+impl StructuredLiabilityMotif {
+    fn from_parts(handle_tag: &str, name: &str, span: Option<ConstructSpan1>) -> Self {
+        let display = match span {
+            Some(sp) => format!(
+                "@{handle_tag} ({name} [{}..={}])",
+                sp.start_1based(),
+                sp.end_1based()
+            ),
+            None => format!("@{handle_tag} ({name})"),
+        };
+        let is_endogenous_protease = matches!(
+            handle_tag,
+            "furin_dibasic" | "dibasic_kr" | "dibasic_proteolysis" | "sea_autoproteolysis"
+        );
+        Self {
+            display,
+            span,
+            is_endogenous_protease,
+        }
+    }
+}
+
+pub(crate) struct PartitionedChainMotifs {
+    pub(crate) liability_motifs: Vec<StructuredLiabilityMotif>,
+    pub(crate) cofactor_hints: Vec<String>,
+    pub(crate) nglyc_spans: Vec<ConstructSpan1>,
+}
+
+pub(crate) struct ContextualMotifContext<'a> {
+    pub(crate) construct_slice: PolypeptideSlice<'a>,
+    pub(crate) intent: ConstructCompartmentIntent,
+    pub(crate) has_signal_peptide: bool,
+    pub(crate) sp_cleavage_pos: Option<ConstructPos1>,
+    pub(crate) tm_helices: u8,
+    pub(crate) target_core_bounds: Option<ConstructSpan1>,
+    pub(crate) mature_span: Option<ConstructSpan1>,
+    pub(crate) topology_spans: &'a [TopologySpanDto],
+    pub(crate) atoms0: Option<&'a [pvault_3d::nerf::BackboneResidueAtoms]>,
+    pub(crate) gap_runs: &'a [pvault_3d::PolymerGapRun],
+    pub(crate) projection: Option<&'a AtomConstructProjection>,
+    pub(crate) states_3di: Option<&'a [pvault_core::types::State3Di]>,
+    pub(crate) refuted_3d_metal_spans: &'a [(&'static str, [u16; 2])],
+    pub(crate) verified_3d_hx3h_spans: &'a [[u16; 2]],
+}
+
+pub(crate) fn scan_sequence_motifs_with_projected_3di(
+    construct_slice: PolypeptideSlice<'_>,
+    pre_resolved_3d: Option<&PrecomputedCluster3d>,
+    proj: Option<&AtomConstructProjection>,
+) -> Vec<pvault_query::prosite::MatchedCatalogMotifDto> {
+    let states_3di_slice = pre_resolved_3d.and_then(|p3d| {
+        p3d.resolved_3d
+            .states_3di
+            .as_deref()
+            .filter(|s| s.len() == p3d.atoms0.len())
+    });
+    let mut hits =
+        pvault_query::prosite::scan_sequence_motifs(construct_slice, states_3di_slice, false);
+    if let Some(p) = proj
+        && !p.is_identity
+        && states_3di_slice.is_some()
+    {
+        let mut any_rebased = false;
+        hits.retain_mut(|m| {
+            if !m.is_3di {
+                return true;
+            }
+            any_rebased = true;
+            m.spans = m
+                .spans
+                .iter()
+                .filter_map(|sp| {
+                    let s_atom = usize::from(sp.start_1based() - 1);
+                    let e_atom = usize::from(sp.end_1based() - 1);
+                    let q_start0 = (*p.atom_to_construct.get(s_atom)?)?;
+                    let q_end0 = (*p.atom_to_construct.get(e_atom)?)?;
+                    if q_end0 < q_start0 {
+                        return None;
+                    }
+                    let start_pos = u16::try_from(q_start0 + 1).ok()?;
+                    let end_pos = u16::try_from(q_end0 + 1).ok()?;
+                    ConstructSpan1::from_raw_1based(start_pos, end_pos)
+                })
+                .collect();
+            !m.spans.is_empty()
+        });
+        if any_rebased {
+            hits.sort_by(|a, b| {
+                a.high_frequency
+                    .cmp(&b.high_frequency)
+                    .then_with(|| (a.source as u8).cmp(&(b.source as u8)))
+                    .then_with(|| {
+                        let a_start = a
+                            .spans
+                            .first()
+                            .map_or(u16::MAX, ConstructSpan1::start_1based);
+                        let b_start = b
+                            .spans
+                            .first()
+                            .map_or(u16::MAX, ConstructSpan1::start_1based);
+                        a_start.cmp(&b_start)
+                    })
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+    }
+    hits
+}
+
+fn merge_extra_cofactor_hints(
+    cofactor_hints: &mut Vec<String>,
+    raw_cofactor_hints: Vec<String>,
+    surface_audit: Option<&ChainSurfaceAuditDto>,
+) {
+    for hint in raw_cofactor_hints {
+        if !cofactor_hints.contains(&hint) {
+            cofactor_hints.push(hint);
+        }
+    }
+    let has_specific_metal_or_fes = cofactor_hints.iter().any(|h| {
+        let l = h.to_ascii_lowercase();
+        l.contains("fe") || l.contains("zn") || l.contains("zinc") || l.contains("iron")
+    });
+    if surface_audit.is_some_and(|s| s.metal_coordinated_cysteines_count > 0)
+        && !has_specific_metal_or_fes
+    {
+        let zn_hint = "Zn2+ / structural metal".to_owned();
+        if !cofactor_hints.contains(&zn_hint) {
+            cofactor_hints.push(zn_hint);
+        }
+    }
+}
+
+struct SpineMotifPartitionSpec<'a> {
+    spine: &'a PrecomputedChainSpine,
+    construct_slice: PolypeptideSlice<'a>,
+    intent: ConstructCompartmentIntent,
+    has_signal_peptide: bool,
+    sp_cleavage_pos: Option<ConstructPos1>,
+    tm_helices: u8,
+    target_core_bounds: Option<ConstructSpan1>,
+    mature_span: Option<ConstructSpan1>,
+    topology_spans: &'a [TopologySpanDto],
+}
+
+fn partition_spine_chain_motifs(spec: &SpineMotifPartitionSpec<'_>) -> PartitionedChainMotifs {
+    let pre_resolved_3d = spec.spine.pre_resolved_3d.as_ref();
+    let atoms0_slice = pre_resolved_3d.map(|p3d| p3d.atoms0.as_slice());
+    let states_3di_slice = pre_resolved_3d
+        .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
+        .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
+    let ctx = ContextualMotifContext {
+        construct_slice: spec.construct_slice,
+        intent: spec.intent,
+        has_signal_peptide: spec.has_signal_peptide,
+        sp_cleavage_pos: spec.sp_cleavage_pos,
+        tm_helices: spec.tm_helices,
+        target_core_bounds: spec.target_core_bounds,
+        mature_span: spec.mature_span,
+        topology_spans: spec.topology_spans,
+        atoms0: atoms0_slice,
+        gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
+            p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
+        }),
+        projection: spec.spine.core.projection.as_ref(),
+        states_3di: states_3di_slice,
+        refuted_3d_metal_spans: &spec.spine.core.refuted_3d_metal_spans,
+        verified_3d_hx3h_spans: &spec.spine.core.verified_3d_hx3h_spans,
+    };
+    let mut out = partition_chain_motifs(&spec.spine.matched_motifs, &ctx);
+    if let Some(p3d) = pre_resolved_3d {
+        for cf in &p3d.resolved_3d.bound_cofactors {
+            let cf_str = cf.as_str().to_owned();
+            if !out.cofactor_hints.contains(&cf_str) {
+                out.cofactor_hints.push(cf_str);
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn partition_and_merge_chain_motifs(
+    input: &SingleChainAuditInput<'_>,
+    bio: &BiophysicsSummaryDto,
+    (soluble_core_crop, cleavage_profile): (&SolubleCoreCropDto, &CleavageMatureProfileDto),
+    raw_cofactor_hints: Vec<String>,
+    evo_3d: &ChainEvolutionaryAnd3dExtras,
+) -> PartitionedChainMotifs {
+    let sp_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
+    let mut motifs = partition_spine_chain_motifs(&SpineMotifPartitionSpec {
+        spine: input.spine,
+        construct_slice: input.chain.as_polypeptide_slice(),
+        intent: input.query.intent,
+        has_signal_peptide: bio.has_signal_peptide,
+        sp_cleavage_pos,
+        tm_helices: bio.tm_helices,
+        target_core_bounds: cleavage_profile.target_core_span,
+        mature_span: cleavage_profile.mature_span,
+        topology_spans: &soluble_core_crop.topology_spans,
+    });
+    merge_extra_cofactor_hints(
+        &mut motifs.cofactor_hints,
+        raw_cofactor_hints,
+        evo_3d.surface_audit.as_ref(),
+    );
+    motifs
+}
+
+#[inline]
+fn is_multi_knuckle_structural_metal_motif_id(id: &str) -> bool {
+    matches!(
+        id,
+        "gata_zinc_finger"
+            | "zinc_finger_c2h2"
+            | "ring_finger_c3hc4"
+            | "phd_zinc_finger"
+            | "nuclear_receptor_c4"
+            | "fe2s2_ferredoxin"
+            | "fe4s4_ferredoxin"
+            | "rieske_2fe2s"
+            | "rubredoxin_fe_c4"
+            | "radical_sam_cxxxcyyc"
+            | "nifq_mofes"
+    )
+}
+
+#[inline]
+fn is_nucleotide_ploop_motif(m: &pvault_query::prosite::MatchedCatalogMotifDto) -> bool {
+    let id = m.id.as_str();
+    let handle = m.handle.as_str();
+    id.contains("walker_a")
+        || id.contains("kinase_gly")
+        || id.contains("protein_kinase_atp")
+        || id.contains("p_loop")
+        || id.contains("rossmann")
+        || handle.contains("walker_a")
+        || handle.contains("kinase_gly")
+        || handle.contains("protein_kinase_atp")
+        || handle.contains("rossmann")
+        || matches!(m.secondary_id.as_deref(), Some("PS00017" | "PS00107"))
+}
+
+pub(super) fn resolve_mature_post_sp_slice_bounds(
+    seq_len: usize,
+    sp_cleavage_pos: Option<ConstructPos1>,
+    mature_span: Option<ConstructSpan1>,
+) -> (usize, usize) {
+    let sp_end0 = sp_cleavage_pos
+        .map_or(0, |p| usize::from(p.get()))
+        .min(seq_len);
+    let mat_s0 = mature_span
+        .map_or(0, |s| usize::from(s.start_1based() - 1))
+        .min(seq_len);
+    let mat_e0 = mature_span.map_or(seq_len, |s| usize::from(s.end_1based()).min(seq_len));
+    let s0 = sp_end0.max(mat_s0).min(seq_len);
+    let e0 = mat_e0.max(s0).min(seq_len);
+    (s0, e0)
+}
+
+fn scan_unconditional_nglyc_spans(
+    residues: &[Residue],
+    topology_spans: &[TopologySpanDto],
+    sp_cleavage_pos: Option<ConstructPos1>,
+    mature_span: Option<ConstructSpan1>,
+) -> Vec<ConstructSpan1> {
+    let (mature_s0, mature_e0) =
+        resolve_mature_post_sp_slice_bounds(residues.len(), sp_cleavage_pos, mature_span);
+    let mut spans = Vec::new();
+    for (rel_i, w) in residues[mature_s0..mature_e0].windows(4).enumerate() {
+        if w[0] == Residue::N
+            && w[1] != Residue::P
+            && matches!(w[2], Residue::S | Residue::T)
+            && w[3] != Residue::P
+        {
+            let Ok(start_1based) = u16::try_from(mature_s0 + rel_i + 1) else {
+                continue;
+            };
+            let end_1based = start_1based.saturating_add(3);
+            let Some(cand_span) = ConstructSpan1::from_raw_1based(start_1based, end_1based) else {
+                continue;
+            };
+            let in_sp_or_tm = topology_spans.iter().any(|sp| {
+                matches!(
+                    sp.kind,
+                    TopologySpanKind::SignalPeptide | TopologySpanKind::TransmembraneHelix
+                ) && sp.span.overlaps(cand_span)
+            });
+            if !in_sp_or_tm {
+                spans.push(cand_span);
+            }
+        }
+    }
+    spans
+}
+
+#[inline]
+fn is_span_refuted_in_3d(
+    refuted_3d_metal_spans: &[(&'static str, [u16; 2])],
+    motif_id: &str,
+    start_pos: u16,
+    end_pos: u16,
+) -> bool {
+    refuted_3d_metal_spans
+        .iter()
+        .any(|&(rid, [rs, re])| rid == motif_id && rs <= start_pos && end_pos <= re)
+}
+
+fn append_curated_liability_motifs(
+    ctx: &ContextualMotifContext<'_>,
+    active_metal_spans: &[pvault_core::prosite::StructuralMetalMotifSpan],
+    liability_motifs: &mut Vec<StructuredLiabilityMotif>,
+) {
+    let purely_cytosolic = ctx.intent == ConstructCompartmentIntent::Cytosolic
+        && !ctx.has_signal_peptide
+        && ctx.tm_helices == 0;
+
+    for hit in pvault_core::prosite::scan_curated_construct_liability_motifs(ctx.construct_slice) {
+        if purely_cytosolic && hit.motif_id.is_secretory_compartment_only() {
+            continue;
+        }
+        let prefix = format!("@{} (", hit.motif_id.as_str());
+        if liability_motifs
+            .iter()
+            .any(|m| m.display.starts_with(&prefix))
+        {
+            continue;
+        }
+        let chosen_span = hit.spans.iter().find(|sp| {
+            if let Some(core) = ctx.target_core_bounds
+                && (sp.start_1based() < core.start_1based() || sp.end_1based() > core.end_1based())
+            {
+                return false;
+            }
+            if hit.motif_id == pvault_core::prosite::CuratedLiabilityMotifId::FreeDithiolCx2c {
+                let overlaps_metal = active_metal_spans.iter().any(|ms| {
+                    ms.all_ligands()
+                        .any(|p| p >= sp.start_1based() && p <= sp.end_1based())
+                });
+                if overlaps_metal {
+                    return false;
+                }
+            }
+            true
+        });
+        if let Some(&sp) = chosen_span {
+            liability_motifs.push(StructuredLiabilityMotif::from_parts(
+                hit.motif_id.as_str(),
+                hit.name,
+                Some(sp),
+            ));
+        }
+    }
+}
+
+pub(crate) fn partition_chain_motifs(
+    matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
+    ctx: &ContextualMotifContext<'_>,
+) -> PartitionedChainMotifs {
+    let _ = ctx.states_3di;
+    let mut liability_motifs = Vec::new();
+    let mut cofactor_hints = Vec::new();
+    let residues = ctx.construct_slice.residues();
+    let nglyc_spans = scan_unconditional_nglyc_spans(
+        residues,
+        ctx.topology_spans,
+        ctx.sp_cleavage_pos,
+        ctx.mature_span,
+    );
+    let mut ploop_spans: Vec<[u16; 2]> = Vec::new();
+
+    for m in matched_motifs {
+        collect_matched_catalog_motif(
+            m,
+            ctx,
+            &mut ploop_spans,
+            &mut liability_motifs,
+            &mut cofactor_hints,
+        );
+    }
+
+    let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =
+        pvault_core::prosite::extract_curated_structural_metal_clusters(residues)
+            .into_iter()
+            .filter(|span| {
+                !is_span_refuted_in_3d(
+                    ctx.refuted_3d_metal_spans,
+                    span.motif_id,
+                    span.start_pos,
+                    span.end_pos,
+                )
+            })
+            .collect();
+    for span in &active_metal_spans {
+        if span.motif_id == "nifq_mofes" {
+            let nifq_label = "NifQ [Mo-3Fe-4S] Cofactor Cluster".to_owned();
+            if !cofactor_hints.contains(&nifq_label) {
+                cofactor_hints.push(nifq_label);
+            }
+        }
+    }
+
+    append_curated_liability_motifs(ctx, &active_metal_spans, &mut liability_motifs);
+    append_sea_autoproteolysis_if_eligible(ctx, &ploop_spans, &mut liability_motifs);
+    PartitionedChainMotifs {
+        liability_motifs,
+        cofactor_hints,
+        nglyc_spans,
+    }
+}
+
+fn collect_matched_catalog_motif(
+    m: &pvault_query::prosite::MatchedCatalogMotifDto,
+    ctx: &ContextualMotifContext<'_>,
+    ploop_spans: &mut Vec<[u16; 2]>,
+    liability_motifs: &mut Vec<StructuredLiabilityMotif>,
+    cofactor_hints: &mut Vec<String>,
+) {
+    if is_nucleotide_ploop_motif(m) {
+        for sp in &m.spans {
+            ploop_spans.push([sp.start_1based(), sp.end_1based()]);
+        }
+    }
+    if matches!(
+        m.category,
+        pvault_query::prosite::MotifCategory::ConstructLiability
+            | pvault_query::prosite::MotifCategory::ProteaseCleavage
+    ) {
+        if ctx.intent == ConstructCompartmentIntent::Cytosolic
+            && !ctx.has_signal_peptide
+            && ctx.tm_helices == 0
+            && matches!(
+                m.id.as_str(),
+                "furin_dibasic" | "dibasic_kr" | "dibasic_proteolysis"
+            )
+        {
+            return;
+        }
+        let first_core_span = if let Some(core) = ctx.target_core_bounds
+            && !m.spans.is_empty()
+        {
+            let Some(sp) = m.spans.iter().find(|sp| {
+                sp.start_1based() >= core.start_1based() && sp.end_1based() <= core.end_1based()
+            }) else {
+                return;
+            };
+            Some(*sp)
+        } else {
+            m.spans.first().copied()
+        };
+        let handle_tag = m.handle.strip_prefix('@').unwrap_or(m.handle.as_str());
+        liability_motifs.push(StructuredLiabilityMotif::from_parts(
+            handle_tag,
+            &m.name,
+            first_core_span,
+        ));
+    } else if matches!(
+        m.category,
+        pvault_query::prosite::MotifCategory::CofactorMetal
+    ) {
+        if m.id == "his_metal_hx3h" || m.handle == "@his_metal_hx3h" {
+            if !m.spans.iter().any(|sp| {
+                ctx.verified_3d_hx3h_spans
+                    .contains(&[sp.start_1based(), sp.end_1based()])
+            }) {
+                return;
+            }
+        } else if is_multi_knuckle_structural_metal_motif_id(&m.id)
+            && !m.spans.is_empty()
+            && m.spans.iter().all(|sp| {
+                is_span_refuted_in_3d(
+                    ctx.refuted_3d_metal_spans,
+                    m.id.as_str(),
+                    sp.start_1based(),
+                    sp.end_1based(),
+                )
+            })
+        {
+            return;
+        }
+        if !cofactor_hints.contains(&m.name) {
+            cofactor_hints.push(m.name.clone());
+        }
+    }
+}
+
+fn append_sea_autoproteolysis_if_eligible(
+    ctx: &ContextualMotifContext<'_>,
+    ploop_spans: &[[u16; 2]],
+    liability_motifs: &mut Vec<StructuredLiabilityMotif>,
+) {
+    let sea_compartment_eligible = ctx.intent == ConstructCompartmentIntent::Secreted
+        || ctx.has_signal_peptide
+        || ctx.tm_helices > 0;
+    if !sea_compartment_eligible {
+        return;
+    }
+    let residues = ctx.construct_slice.residues();
+    for (i, w) in residues.windows(5).enumerate() {
+        let is_canonical_sea = w[0] == Residue::G
+            && w[1] == Residue::S
+            && matches!(w[2], Residue::I | Residue::V | Residue::L)
+            && matches!(w[3], Residue::I | Residue::V | Residue::L)
+            && matches!(w[4], Residue::I | Residue::V | Residue::L | Residue::A);
+        if !is_canonical_sea {
+            continue;
+        }
+        let start_1based = u16::try_from(i + 1).unwrap_or(u16::MAX);
+        let end_1based = start_1based.saturating_add(4);
+        if let Some(core) = ctx.target_core_bounds
+            && (start_1based < core.start_1based() || end_1based > core.end_1based())
+        {
+            continue;
+        }
+        let overlaps_ploop = ploop_spans
+            .iter()
+            .any(|&[ps, pe]| ps <= end_1based && pe >= start_1based);
+        let helical_cleavage_site = ctx.atoms0.is_some_and(|atoms| {
+            let atom_idx_opt = if let Some(proj) = ctx.projection {
+                proj.construct_to_atom.get(i + 1).copied().flatten()
+            } else {
+                (atoms.len() == residues.len()).then_some(i + 1)
+            };
+            atom_idx_opt.is_some_and(|atom_idx| {
+                pvault_3d::is_residue_in_alpha_helix_3d_with_gaps(atoms, atom_idx, ctx.gap_runs)
+            })
+        });
+        if !overlaps_ploop
+            && !helical_cleavage_site
+            && let Some(sp) = ConstructSpan1::from_raw_1based(start_1based, end_1based)
+        {
+            liability_motifs.push(StructuredLiabilityMotif::from_parts(
+                "sea_autoproteolysis",
+                "SEA-domain Gly|Ser autoproteolysis consensus",
+                Some(sp),
+            ));
+            break;
+        }
+    }
+}

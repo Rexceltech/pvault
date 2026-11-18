@@ -1,0 +1,1431 @@
+//! Hoisted Cluster Epistasis Evaluation, Construct Batch Ranking, and Windowed In-Silico DMS.
+
+use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
+use super::msa_mi::{
+    SampledRowBitmask, compute_apc_marginals_from_bitmasks, pairwise_epistatic_log2_bits,
+};
+use super::parsers::{format_top_defect, parse_labeled_construct_sequence};
+use super::{
+    DEFAULT_DMS_TOP_K, MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_MUTATED_SITES, MAX_DMS_WINDOW_COLS,
+    NON_GAP_BITMASK_SLOT,
+};
+use crate::types::{
+    CentroidCol, CentroidCol0, CentroidCol1, CentroidColSpan1, ClusterId, Construct, ConstructPos1,
+    ConstructSpan1, FrameProjection, Residue,
+};
+use serde::{Deserialize, Serialize};
+
+/// Zero-shot mutational effect classification (`1 byte`, non-zero niche).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationalEffectClass {
+    /// $\Delta E < -1.0$: evolutionary constraint violation / predicted destabilizing.
+    Destabilizing = 1,
+    /// $-1.0 \le \Delta E \le +0.5$: tolerated / nearly neutral polymorphism.
+    NearlyNeutral = 2,
+    /// $\Delta E > +0.5$: reversion toward clade consensus / predicted beneficial.
+    Beneficial = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MutationalEffectClass>>() == 1);
+
+impl MutationalEffectClass {
+    #[inline]
+    #[must_use]
+    pub fn from_delta_e(delta_e: f32) -> Self {
+        if delta_e < -1.0 {
+            Self::Destabilizing
+        } else if delta_e > 0.5 {
+            Self::Beneficial
+        } else {
+            Self::NearlyNeutral
+        }
+    }
+}
+
+/// Cohesive zero-shot epistatic construct fitness summary (`16 bytes`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConstructFitnessSummary {
+    pub mutated_positions: u16,
+    pub delta_e_indep: f32,
+    pub delta_e_epistatic: f32,
+    pub delta_e_total: f32,
+    pub effect_class: MutationalEffectClass,
+}
+
+impl Default for ConstructFitnessSummary {
+    fn default() -> Self {
+        Self {
+            mutated_positions: 0,
+            delta_e_indep: 0.0,
+            delta_e_epistatic: 0.0,
+            delta_e_total: 0.0,
+            effect_class: MutationalEffectClass::NearlyNeutral,
+        }
+    }
+}
+
+/// Ranked candidate construct entry in a hoisted batch leaderboard (`RM-43`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConstructBatchRankEntry {
+    pub rank: u16,
+    pub construct_idx: u16,
+    pub construct_label: String,
+    pub mutated_sites: u16,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_penalty: f32,
+    pub ultraconserved_violations: u16,
+    pub effect_class: MutationalEffectClass,
+    pub top_defect: String,
+}
+
+/// Coordinate frame of a [`WindowedDmsReport`] (`INV-DMS-FRAME-PARITY-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DmsCoordinateFrame {
+    /// Construct-native `1-based` coordinates (`1..=L_construct`, emitted when `base_residues` is supplied).
+    Construct = 1,
+    /// Cluster centroid `1-based` match-column coordinates (`1..=M`, emitted when cluster-only).
+    #[default]
+    Centroid = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<DmsCoordinateFrame>>() == 1);
+
+impl DmsCoordinateFrame {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Construct => "construct",
+            Self::Centroid => "centroid",
+        }
+    }
+}
+
+/// Requested coordinate frame and closed `1-based` target interval of a [`WindowedDmsReport`] (`INV-DMS-FRAME-PARITY-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "coordinate_frame", rename_all = "snake_case")]
+pub enum DmsWindowTarget {
+    /// Construct-native `1-based` coordinates (`1..=L_construct`, emitted when `base_residues` is supplied).
+    Construct { span: ConstructSpan1 },
+    /// Cluster centroid `1-based` match-column coordinates (`1..=M`, emitted when cluster-only).
+    Centroid { span: CentroidColSpan1 },
+}
+
+impl DmsWindowTarget {
+    #[inline]
+    #[must_use]
+    pub const fn coordinate_frame(self) -> DmsCoordinateFrame {
+        match self {
+            Self::Construct { .. } => DmsCoordinateFrame::Construct,
+            Self::Centroid { .. } => DmsCoordinateFrame::Centroid,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn start_1based(self) -> u16 {
+        match self {
+            Self::Construct { span } => span.start_1based(),
+            Self::Centroid { span } => span.start_1based(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn end_1based(self) -> u16 {
+        match self {
+            Self::Construct { span } => span.end_1based(),
+            Self::Centroid { span } => span.end_1based(),
+        }
+    }
+}
+
+/// Ranked single-point substitution entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DmsSingleMutantEntry {
+    pub rank: u16,
+    /// `1-based` cluster centroid column (`1..=M`).
+    pub centroid_col: CentroidCol1,
+    /// `1-based` construct residue position (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct_pos: Option<ConstructPos1>,
+    pub wt_aa: char,
+    pub mut_aa: char,
+    pub mutation_code: String,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_penalty: f32,
+    pub ultraconserved: bool,
+}
+
+/// Ranked epistatically coupled double-mutant entry in a windowed in-silico DMS scan (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DmsDoubleMutantEntry {
+    pub rank: u16,
+    /// `1-based` cluster centroid column `i` (`1..=M`).
+    pub centroid_col_i: CentroidCol1,
+    /// `1-based` construct position `i` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct_pos_i: Option<ConstructPos1>,
+    pub wt_i: char,
+    pub mut_i: char,
+    /// `1-based` cluster centroid column `j` (`1..=M`).
+    pub centroid_col_j: CentroidCol1,
+    /// `1-based` construct position `j` (`1..=L_construct`), `Some` iff `coordinate_frame == Construct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct_pos_j: Option<ConstructPos1>,
+    pub wt_j: char,
+    pub mut_j: char,
+    pub mutation_code: String,
+    pub composite_score: f32,
+    pub delta_log_odds: f32,
+    pub epistatic_synergy: f32,
+    pub mutual_info_apc_bits: f32,
+}
+
+/// Windowed in-silico saturation mutagenesis report (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowedDmsReport {
+    #[serde(flatten)]
+    pub target: DmsWindowTarget,
+    /// Aligned `1-based` centroid column span `[min_col, max_col]` evaluated (`None` iff `window_cols == 0`,
+    /// e.g. when 100% of a construct window falls inside an unaligned terminal tag).
+    #[serde(default)]
+    pub centroid_span: Option<CentroidColSpan1>,
+    /// Exact count of evaluated aligned columns (`<= 64`, `mutable_columns_count + locked_columns_count == window_cols`).
+    pub window_cols: u16,
+    pub evaluated_single_mutants: u32,
+    pub evaluated_double_mutants: u32,
+    pub mutable_columns_count: u16,
+    pub locked_columns_count: u16,
+    pub locked_columns_hex: String,
+    pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    pub top_double_mutants: Vec<DmsDoubleMutantEntry>,
+}
+
+impl WindowedDmsReport {
+    #[inline]
+    #[must_use]
+    pub const fn coordinate_frame(&self) -> DmsCoordinateFrame {
+        self.target.coordinate_frame()
+    }
+}
+
+/// Single APC-corrected mutual information co-evolutionary coupling pair `(col_i, col_j)` (`0-based` [`CentroidCol0`]).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnEpistasisCoupling {
+    /// `0-based` cluster centroid column `i` (`0..M`).
+    pub col_i: CentroidCol0,
+    /// `0-based` cluster centroid column `j` (`0..M`).
+    pub col_j: CentroidCol0,
+    pub raw_mi_bits: f32,
+    pub mi_apc_bits: f32,
+    pub distance_angstroms: Option<f32>,
+}
+
+impl ColumnEpistasisCoupling {
+    /// Explicit `1-based` centroid column `i` (`1..=M`).
+    #[inline]
+    #[must_use]
+    pub const fn col_i_1based(self) -> u16 {
+        self.col_i.to_1based().get()
+    }
+
+    /// Explicit `1-based` centroid column `j` (`1..=M`).
+    #[inline]
+    #[must_use]
+    pub const fn col_j_1based(self) -> u16 {
+        self.col_j.to_1based().get()
+    }
+}
+
+/// Co-evolutionary epistasis report ($MI_{ij}^{\text{APC}}$) for a cluster or clade.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColumnEpistasisReport {
+    pub cluster_id: ClusterId,
+    pub evaluated_seqs: u32,
+    pub active_columns: u16,
+    pub top_couplings: Vec<ColumnEpistasisCoupling>,
+}
+
+/// Unified request parameters for evaluating a single construct, a batch of candidate
+/// constructs, and/or a windowed in-silico DMS scan against a [`HoistedClusterEpistasisTable`].
+#[derive(Clone, Debug, Default)]
+pub struct HoistedConstructSuiteRequest<'a> {
+    pub base_residues: Option<&'a [Residue]>,
+    pub include_single_fitness: bool,
+    pub batch_construct_seqs: Option<&'a [String]>,
+    pub dms_span: Option<crate::types::ConstructSpan1>,
+    pub dms_top_k: usize,
+}
+
+/// Cohesive evaluation report produced by [`HoistedClusterEpistasisTable::evaluate_suite`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HoistedConstructSuiteReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub construct_fitness: Option<ConstructFitnessSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_evaluated_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_leaderboard: Option<Vec<ConstructBatchRankEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dms_window: Option<WindowedDmsReport>,
+}
+
+impl HoistedConstructSuiteReport {
+    /// Truncates `batch_leaderboard` (preserving `batch_evaluated_count`) and
+    /// `dms_window` mutant lists to satisfy inline response byte budgets (`INV-5.1`).
+    pub fn truncate_inline(&mut self, max_leaderboard: usize, max_dms_entries: usize) {
+        if let Some(ref mut lb) = self.batch_leaderboard {
+            lb.truncate(max_leaderboard);
+        }
+        if let Some(ref mut dms) = self.dms_window {
+            dms.top_single_mutants.truncate(max_dms_entries);
+            dms.top_double_mutants.truncate(max_dms_entries);
+        }
+    }
+}
+
+/// Cache-resident hoisted cluster epistasis and conservation lookup table
+/// (`INV-HOIST-TABLE-CACHE-1` / `INV-EPISTASIS-1024-CONTACT-APC-1`).
+///
+/// Pre-transposes up to `1,024` sampled MSA rows into a flat `L × 21` array of [`SampledRowBitmask`]
+/// (`2,688 B` per column = `806.4 KiB` for `L = 300`, fitting inside L2 cache) alongside the
+/// per-column Dirichlet log-odds profile (`dms_delta_e`), `RM-19` ultraconserved column flags,
+/// optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, and APC background marginals.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoistedClusterEpistasisTable {
+    pub cluster_id: ClusterId,
+    pub centroid_residues: Vec<Residue>,
+    pub sampled_rows: u16,
+    pub(super) col_residue_masks: Vec<[SampledRowBitmask; 21]>,
+    pub dms_delta_e: Vec<[f32; 20]>,
+    pub ultraconserved_flags: Vec<bool>,
+    pub dominant_residues: Vec<Residue>,
+    pub epistasis_report: ColumnEpistasisReport,
+    pub gating_mode: EpistasisGatingMode,
+    pub contacts_3d: Option<HoistedColumn3dContacts>,
+    pub col_apc_marginal: Vec<f32>,
+    pub mean_apc_mi: f32,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(super) struct ProjectedMutatedSite {
+    pub(super) col_idx: usize,
+    pub(super) wt_aa: Residue,
+    pub(super) mut_aa: Residue,
+    pub(super) indep_delta_e: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MutatedSitesScan {
+    pub(super) sites: Vec<ProjectedMutatedSite>,
+    pub(super) total_mutated_positions: u16,
+    pub(super) delta_e_indep: f32,
+    pub(super) ultraconserved_violations: u16,
+    pub(super) worst_single: Option<ProjectedMutatedSite>,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct DmsWindowTargetSite {
+    pub(super) col_idx: usize,
+    col_1based: CentroidCol1,
+    construct_pos: Option<ConstructPos1>,
+    ref_aa: Residue,
+    bit_offset: u8,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedDmsWindowContext {
+    target: DmsWindowTarget,
+    centroid_span: Option<CentroidColSpan1>,
+    targets: Vec<DmsWindowTargetSite>,
+    base_at_col: Vec<Option<Residue>>,
+    col_to_construct_pos1: Vec<Option<ConstructPos1>>,
+}
+
+impl HoistedClusterEpistasisTable {
+    /// Constructs a new [`HoistedClusterEpistasisTable`] from precomputed columns, automatically computing
+    /// APC marginals and defaulting to [`EpistasisGatingMode::ApcBackgroundCorrected`] until 3D contacts
+    /// are attached via [`Self::with_contacts_3d`].
+    #[must_use]
+    pub fn new(
+        centroid_residues: Vec<Residue>,
+        sampled_rows: u16,
+        col_residue_masks: Vec<[SampledRowBitmask; 21]>,
+        dms_delta_e: Vec<[f32; 20]>,
+        ultraconserved_flags: Vec<bool>,
+        dominant_residues: Vec<Residue>,
+        epistasis_report: ColumnEpistasisReport,
+    ) -> Self {
+        let cluster_id = epistasis_report.cluster_id;
+        let (col_apc_marginal, mean_apc_mi) =
+            compute_apc_marginals_from_bitmasks(&col_residue_masks);
+        Self {
+            cluster_id,
+            centroid_residues,
+            sampled_rows,
+            col_residue_masks,
+            dms_delta_e,
+            ultraconserved_flags,
+            dominant_residues,
+            epistasis_report,
+            gating_mode: EpistasisGatingMode::ApcBackgroundCorrected,
+            contacts_3d: None,
+            col_apc_marginal,
+            mean_apc_mi,
+        }
+    }
+
+    /// Attaches an optional 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$ contact CSR, upgrading
+    /// `gating_mode` to [`EpistasisGatingMode::Contact3dGated`] when contact edges are present.
+    #[must_use]
+    pub fn with_contacts_3d(mut self, contacts_3d: Option<HoistedColumn3dContacts>) -> Self {
+        self.gating_mode = if contacts_3d
+            .as_ref()
+            .is_some_and(|c| !c.neighbors.is_empty())
+        {
+            EpistasisGatingMode::Contact3dGated
+        } else {
+            EpistasisGatingMode::ApcBackgroundCorrected
+        };
+        self.contacts_3d = contacts_3d;
+        self
+    }
+
+    /// Returns a slice over the internal `L × 21` [`SampledRowBitmask`] table.
+    #[inline]
+    #[must_use]
+    pub fn column_residue_masks(&self) -> &[[SampledRowBitmask; 21]] {
+        &self.col_residue_masks
+    }
+
+    /// Returns the `SampledRowBitmask` at `(col_idx, slot)` (`0..20` canonical amino acids, `20` = non-gap mask).
+    #[inline]
+    #[must_use]
+    pub fn column_bitmask(&self, col_idx: usize, slot: usize) -> SampledRowBitmask {
+        self.col_residue_masks
+            .get(col_idx)
+            .and_then(|arr| arr.get(slot))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Total byte footprint of the hoisted `L × 21` bitmask table (`2,688 B` per column).
+    #[inline]
+    #[must_use]
+    pub const fn bitmask_table_bytes(&self) -> usize {
+        self.col_residue_masks.len() * core::mem::size_of::<[SampledRowBitmask; 21]>()
+    }
+
+    /// Returns `true` if `col_a` and `col_b` are spatially coupled under [`EpistasisGatingMode::Contact3dGated`],
+    /// or `true` for all distinct pairs when [`EpistasisGatingMode::ApcBackgroundCorrected`] is active.
+    #[inline]
+    #[must_use]
+    pub fn are_columns_coupled_3d(&self, col_a: usize, col_b: usize) -> bool {
+        if col_a == col_b {
+            return false;
+        }
+        match (&self.gating_mode, &self.contacts_3d) {
+            (EpistasisGatingMode::Contact3dGated, Some(csr)) => csr.are_contacting(col_a, col_b),
+            _ => true,
+        }
+    }
+
+    /// Projects `construct_residues` onto `self.centroid_residues` via certified [`FrameProjection`]
+    /// (`O(L)` direct copy on `ExactIdentity` / `UngappedSubstitutions`, Gotoh / unique-substring alignment otherwise).
+    #[must_use]
+    pub fn project_construct_to_centroid(
+        &self,
+        construct_residues: &[Residue],
+    ) -> Vec<Option<Residue>> {
+        let c_len = self.centroid_residues.len();
+        let mut construct_at_col: Vec<Option<Residue>> = vec![None; c_len];
+        if c_len == 0 || construct_residues.is_empty() {
+            return construct_at_col;
+        }
+        let proj = FrameProjection::<Construct, CentroidCol>::build(
+            construct_residues,
+            &self.centroid_residues,
+        );
+        if proj.is_one_to_one() {
+            for (c, &r) in construct_residues.iter().enumerate().take(c_len) {
+                construct_at_col[c] = Some(r);
+            }
+        } else {
+            for (c_idx, slot) in construct_at_col.iter_mut().enumerate() {
+                *slot = proj
+                    .project_back_raw_0based(c_idx)
+                    .and_then(|c_pos| construct_residues.get(c_pos.as_usize()).copied());
+            }
+        }
+        construct_at_col
+    }
+
+    /// Evaluates a single candidate construct against the hoisted table with zero `.pvpack` I/O.
+    #[must_use]
+    pub fn evaluate_construct_residues(
+        &self,
+        construct_residues: &[Residue],
+    ) -> ConstructFitnessSummary {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0 || construct_residues.is_empty() || self.dms_delta_e.len() != c_len {
+            return ConstructFitnessSummary::default();
+        }
+        let scan = self.scan_construct_mutations(construct_residues);
+        if scan.total_mutated_positions == 0 {
+            return ConstructFitnessSummary::default();
+        }
+        let (delta_e_epistatic, _) = self.compute_epistatic_sum_and_worst_defect(&scan.sites);
+        let delta_e_total = scan.delta_e_indep + delta_e_epistatic;
+        ConstructFitnessSummary {
+            mutated_positions: scan.total_mutated_positions,
+            delta_e_indep: scan.delta_e_indep,
+            delta_e_epistatic,
+            delta_e_total,
+            effect_class: MutationalEffectClass::from_delta_e(delta_e_total),
+        }
+    }
+
+    /// Evaluates the pairwise epistatic penalty ($\Delta E_{\text{epistatic}}$) of substituting
+    /// `cand_aa` at `col_idx` (0-based centroid column) against the construct's existing mutations.
+    #[must_use]
+    pub fn evaluate_single_mutation_epistasis(
+        &self,
+        construct_residues: &[Residue],
+        col_idx: usize,
+        cand_aa: Residue,
+    ) -> f32 {
+        let Some(&wt_aa) = self.centroid_residues.get(col_idx) else {
+            return 0.0;
+        };
+        let scan = self.scan_construct_mutations(construct_residues);
+        let mut penalty = 0.0f32;
+        for other in &scan.sites {
+            if other.col_idx != col_idx {
+                penalty += self.pairwise_site_epistasis(
+                    col_idx,
+                    wt_aa,
+                    cand_aa,
+                    other.col_idx,
+                    other.wt_aa,
+                    other.mut_aa,
+                );
+            }
+        }
+        penalty
+    }
+
+    /// Pre-evaluates the pairwise epistatic penalty (`[f32; 20]`) for all 20 canonical amino acids
+    /// at every centroid column `0..centroid_len` against the construct's existing mutations,
+    /// running `scan_construct_mutations` only once (`INV-EPISTASIS-SCAN-HOIST`).
+    #[must_use]
+    pub fn evaluate_all_column_epistasis_for_construct(
+        &self,
+        construct_residues: &[Residue],
+    ) -> Vec<[f32; 20]> {
+        let c_len = self.centroid_residues.len();
+        let mut out = vec![[0.0f32; 20]; c_len];
+        if c_len == 0 || construct_residues.is_empty() {
+            return out;
+        }
+        let scan = self.scan_construct_mutations(construct_residues);
+        if scan.sites.is_empty() {
+            return out;
+        }
+        for (col_idx, (&wt_aa, col_out)) in self
+            .centroid_residues
+            .iter()
+            .zip(out.iter_mut())
+            .enumerate()
+        {
+            for (aa_idx, slot) in col_out.iter_mut().enumerate() {
+                let cand_aa = Residue::ALL[aa_idx];
+                let mut penalty = 0.0f32;
+                for other in &scan.sites {
+                    if other.col_idx != col_idx {
+                        penalty += self.pairwise_site_epistasis(
+                            col_idx,
+                            wt_aa,
+                            cand_aa,
+                            other.col_idx,
+                            other.wt_aa,
+                            other.mut_aa,
+                        );
+                    }
+                }
+                *slot = penalty;
+            }
+        }
+        out
+    }
+
+    /// Scores a batch of `1..=128` candidate construct sequences against the hoisted table in a single pass
+    /// and returns a deterministic leaderboard sorted descending by `composite_score` ($\Delta E_{\text{total}}$).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Batch size <= 128 fits in u16"
+    )]
+    pub fn evaluate_construct_batch(
+        &self,
+        construct_seqs: &[String],
+    ) -> anyhow::Result<Vec<ConstructBatchRankEntry>> {
+        if construct_seqs.is_empty() {
+            anyhow::bail!("construct_seqs must contain at least 1 candidate sequence");
+        }
+        if construct_seqs.len() > MAX_CONSTRUCT_BATCH_SIZE {
+            anyhow::bail!(
+                "construct_seqs batch size {} exceeds maximum allowed ({MAX_CONSTRUCT_BATCH_SIZE})",
+                construct_seqs.len()
+            );
+        }
+
+        let mut entries = Vec::with_capacity(construct_seqs.len());
+        for (idx, raw_entry) in construct_seqs.iter().enumerate() {
+            let (label, residues) = parse_labeled_construct_sequence(raw_entry, idx)?;
+            let scan = self.scan_construct_mutations(&residues);
+            let (delta_e_epistatic, worst_pair) =
+                self.compute_epistatic_sum_and_worst_defect(&scan.sites);
+            let composite_score = scan.delta_e_indep + delta_e_epistatic;
+            let top_defect = format_top_defect(&scan.sites, scan.worst_single, worst_pair);
+
+            entries.push(ConstructBatchRankEntry {
+                rank: 0,
+                construct_idx: idx as u16,
+                construct_label: label,
+                mutated_sites: scan.total_mutated_positions,
+                composite_score,
+                delta_log_odds: scan.delta_e_indep,
+                epistatic_penalty: delta_e_epistatic,
+                ultraconserved_violations: scan.ultraconserved_violations,
+                effect_class: MutationalEffectClass::from_delta_e(composite_score),
+                top_defect,
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.composite_score
+                .total_cmp(&a.composite_score)
+                .then_with(|| {
+                    a.ultraconserved_violations
+                        .cmp(&b.ultraconserved_violations)
+                })
+                .then_with(|| a.mutated_sites.cmp(&b.mutated_sites))
+                .then_with(|| a.construct_idx.cmp(&b.construct_idx))
+        });
+
+        for (i, entry) in entries.iter_mut().enumerate() {
+            entry.rank = (i + 1) as u16;
+        }
+        Ok(entries)
+    }
+
+    /// Performs a windowed in-silico saturation mutagenesis (DMS) scan across `1-based` inclusive
+    /// coordinates `[span_start_1idx, span_end_1idx]` ($W \le 64$, `INV-DMS-FRAME-PARITY-1`):
+    /// - **`Construct` frame** (when `base_residues` is non-empty): validates `1..=L_construct`,
+    ///   projects through [`FrameProjection<Construct, CentroidCol>`], skips unaligned tag overhangs,
+    ///   never invents wild-type residues on cropped columns, and indexes `locked_columns_hex` by
+    ///   `construct_pos_1based - span_start_1based`.
+    /// - **`Centroid` frame** (when `base_residues` is `None` or empty): validates `1..=M` on the
+    ///   cluster centroid and indexes `locked_columns_hex` by `col - col_start`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Evaluated window column count <= 64 and top_k <= 1216 fit in u16"
+    )]
+    pub fn scan_windowed_dms(
+        &self,
+        base_residues: Option<&[Residue]>,
+        span_start_1idx: u16,
+        span_end_1idx: u16,
+        top_k: usize,
+    ) -> anyhow::Result<WindowedDmsReport> {
+        let ctx = self.prepare_dms_window_context(base_residues, span_start_1idx, span_end_1idx)?;
+        let max_cap = usize::from(MAX_DMS_WINDOW_COLS) * 19;
+        let effective_k = if top_k == 0 {
+            DEFAULT_DMS_TOP_K
+        } else {
+            top_k.min(max_cap)
+        };
+
+        let window_cols = ctx.targets.len() as u16;
+        let (locked_mask, locked_count) = self.compute_window_lock_mask(&ctx.targets);
+        let mutable_count = window_cols.saturating_sub(locked_count);
+        let locked_columns_hex = format!("0x{locked_mask:016x}");
+
+        let (mut single_mutants, evaluated_single_mutants) = self.sweep_window_single_mutants(&ctx);
+        single_mutants.sort_by(|a, b| {
+            b.composite_score
+                .total_cmp(&a.composite_score)
+                .then_with(|| a.construct_pos.cmp(&b.construct_pos))
+                .then_with(|| a.centroid_col.cmp(&b.centroid_col))
+                .then_with(|| a.mut_aa.cmp(&b.mut_aa))
+        });
+        single_mutants.truncate(effective_k);
+        for (idx, item) in single_mutants.iter_mut().enumerate() {
+            item.rank = (idx + 1) as u16;
+        }
+
+        let (mut double_mutants, evaluated_double_mutants) = self.sweep_window_double_mutants(&ctx);
+        double_mutants.sort_by(|a, b| {
+            b.composite_score
+                .total_cmp(&a.composite_score)
+                .then_with(|| b.epistatic_synergy.total_cmp(&a.epistatic_synergy))
+                .then_with(|| a.construct_pos_i.cmp(&b.construct_pos_i))
+                .then_with(|| a.construct_pos_j.cmp(&b.construct_pos_j))
+                .then_with(|| a.centroid_col_i.cmp(&b.centroid_col_i))
+                .then_with(|| a.centroid_col_j.cmp(&b.centroid_col_j))
+                .then_with(|| a.mut_i.cmp(&b.mut_i))
+                .then_with(|| a.mut_j.cmp(&b.mut_j))
+        });
+        double_mutants.truncate(effective_k);
+        for (idx, item) in double_mutants.iter_mut().enumerate() {
+            item.rank = (idx + 1) as u16;
+        }
+
+        Ok(WindowedDmsReport {
+            target: ctx.target,
+            centroid_span: ctx.centroid_span,
+            window_cols,
+            evaluated_single_mutants,
+            evaluated_double_mutants,
+            mutable_columns_count: mutable_count,
+            locked_columns_count: locked_count,
+            locked_columns_hex,
+            top_single_mutants: single_mutants,
+            top_double_mutants: double_mutants,
+        })
+    }
+
+    /// Evaluates any combination of single-construct fitness, batch construct leaderboard (`1..=128`),
+    /// and windowed in-silico DMS (`W <= 64`) against the hoisted table in a single cohesive pass.
+    pub fn evaluate_suite(
+        &self,
+        req: &HoistedConstructSuiteRequest<'_>,
+    ) -> anyhow::Result<HoistedConstructSuiteReport> {
+        let construct_fitness = match (req.include_single_fitness, req.base_residues) {
+            (true, Some(res)) => Some(self.evaluate_construct_residues(res)),
+            _ => None,
+        };
+        let (batch_evaluated_count, batch_leaderboard) = match req.batch_construct_seqs {
+            Some(seqs) if !seqs.is_empty() => {
+                let lb = self.evaluate_construct_batch(seqs)?;
+                let count = lb.len();
+                (Some(count), Some(lb))
+            }
+            _ => (None, None),
+        };
+        let dms_window = match req.dms_span {
+            Some(span) => Some(self.scan_windowed_dms(
+                req.base_residues,
+                span.start_1based(),
+                span.end_1based(),
+                req.dms_top_k,
+            )?),
+            None => None,
+        };
+        Ok(HoistedConstructSuiteReport {
+            construct_fitness,
+            batch_evaluated_count,
+            batch_leaderboard,
+            dms_window,
+        })
+    }
+
+    pub(super) fn scan_construct_mutations(
+        &self,
+        construct_residues: &[Residue],
+    ) -> MutatedSitesScan {
+        let proj = FrameProjection::<Construct, CentroidCol>::build(
+            construct_residues,
+            &self.centroid_residues,
+        );
+        if proj.is_exact_sequence_identity() {
+            return MutatedSitesScan {
+                sites: Vec::new(),
+                total_mutated_positions: 0,
+                delta_e_indep: 0.0,
+                ultraconserved_violations: 0,
+                worst_single: None,
+            };
+        }
+        if proj.is_one_to_one() {
+            let mut sites = Vec::new();
+            let mut total_mutated_positions = 0u16;
+            let mut delta_e_indep = 0.0f32;
+            let mut ultraconserved_violations = 0u16;
+            let mut worst_single: Option<ProjectedMutatedSite> = None;
+
+            for (col_idx, (&wt_aa, &mut_aa)) in self
+                .centroid_residues
+                .iter()
+                .zip(construct_residues.iter())
+                .enumerate()
+            {
+                if mut_aa != wt_aa {
+                    total_mutated_positions = total_mutated_positions.saturating_add(1);
+                    let mut_idx = mut_aa.as_usize().min(19);
+                    let site_delta = self.dms_delta_e[col_idx][mut_idx];
+                    delta_e_indep += site_delta;
+
+                    if self
+                        .ultraconserved_flags
+                        .get(col_idx)
+                        .copied()
+                        .unwrap_or(false)
+                        && mut_aa
+                            != self
+                                .dominant_residues
+                                .get(col_idx)
+                                .copied()
+                                .unwrap_or(wt_aa)
+                    {
+                        ultraconserved_violations = ultraconserved_violations.saturating_add(1);
+                    }
+
+                    let candidate_site = ProjectedMutatedSite {
+                        col_idx,
+                        wt_aa,
+                        mut_aa,
+                        indep_delta_e: site_delta,
+                    };
+                    if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                        worst_single = Some(candidate_site);
+                    }
+                    sites.push(candidate_site);
+                }
+            }
+
+            rank_and_cap_mutated_sites(&mut sites);
+            MutatedSitesScan {
+                sites,
+                total_mutated_positions,
+                delta_e_indep,
+                ultraconserved_violations,
+                worst_single,
+            }
+        } else {
+            let c_len = self.centroid_residues.len();
+            let mut construct_at_col: Vec<Option<Residue>> = vec![None; c_len];
+            for (c_idx, slot) in construct_at_col.iter_mut().enumerate() {
+                *slot = proj
+                    .project_back_raw_0based(c_idx)
+                    .and_then(|c_pos| construct_residues.get(c_pos.as_usize()).copied());
+            }
+            self.collect_mutated_sites(&construct_at_col)
+        }
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Sampled row counts <= 1024 fit exactly in f32 mantissa"
+    )]
+    fn collect_mutated_sites(&self, construct_at_col: &[Option<Residue>]) -> MutatedSitesScan {
+        let mut sites = Vec::new();
+        let mut total_mutated_positions = 0u16;
+        let mut delta_e_indep = 0.0f32;
+        let mut ultraconserved_violations = 0u16;
+        let mut worst_single: Option<ProjectedMutatedSite> = None;
+        let first_aligned_col = construct_at_col.iter().position(Option::is_some);
+        let last_aligned_col = construct_at_col.iter().rposition(Option::is_some);
+
+        for (col_idx, (&wt_aa, maybe_mut)) in self
+            .centroid_residues
+            .iter()
+            .zip(construct_at_col.iter())
+            .enumerate()
+        {
+            if let Some(mut_aa) = *maybe_mut {
+                if mut_aa != wt_aa {
+                    total_mutated_positions = total_mutated_positions.saturating_add(1);
+                    let mut_idx = mut_aa.as_usize().min(19);
+                    let site_delta = self.dms_delta_e[col_idx][mut_idx];
+                    delta_e_indep += site_delta;
+
+                    if self
+                        .ultraconserved_flags
+                        .get(col_idx)
+                        .copied()
+                        .unwrap_or(false)
+                        && mut_aa
+                            != self
+                                .dominant_residues
+                                .get(col_idx)
+                                .copied()
+                                .unwrap_or(wt_aa)
+                    {
+                        ultraconserved_violations = ultraconserved_violations.saturating_add(1);
+                    }
+
+                    let candidate_site = ProjectedMutatedSite {
+                        col_idx,
+                        wt_aa,
+                        mut_aa,
+                        indep_delta_e: site_delta,
+                    };
+                    if worst_single.is_none_or(|w| site_delta < w.indep_delta_e) {
+                        worst_single = Some(candidate_site);
+                    }
+                    sites.push(candidate_site);
+                }
+            } else if first_aligned_col
+                .zip(last_aligned_col)
+                .is_some_and(|(first, last)| col_idx > first && col_idx < last)
+            {
+                total_mutated_positions = total_mutated_positions.saturating_add(1);
+                let occ = if self.sampled_rows > 0 {
+                    let non_gap = self
+                        .col_residue_masks
+                        .get(col_idx)
+                        .map_or(0, |m| m[NON_GAP_BITMASK_SLOT].popcnt());
+                    ((non_gap as f32) / f32::from(self.sampled_rows)).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let del_penalty = (((1.0 - occ) + 0.05) / (occ + 0.05)).log2();
+                delta_e_indep += del_penalty;
+                if self
+                    .ultraconserved_flags
+                    .get(col_idx)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    ultraconserved_violations = ultraconserved_violations.saturating_add(1);
+                }
+            }
+        }
+
+        rank_and_cap_mutated_sites(&mut sites);
+        MutatedSitesScan {
+            sites,
+            total_mutated_positions,
+            delta_e_indep,
+            ultraconserved_violations,
+            worst_single,
+        }
+    }
+
+    fn compute_epistatic_sum_and_worst_defect(
+        &self,
+        sites: &[ProjectedMutatedSite],
+    ) -> (
+        f32,
+        Option<(ProjectedMutatedSite, ProjectedMutatedSite, f32)>,
+    ) {
+        if sites.len() < 2 || self.sampled_rows == 0 {
+            return (0.0, None);
+        }
+        let mut delta_e_epistatic = 0.0f32;
+        let mut worst_pair: Option<(ProjectedMutatedSite, ProjectedMutatedSite, f32)> = None;
+
+        for (a_idx, &site_a) in sites.iter().enumerate() {
+            for &site_b in sites.iter().skip(a_idx + 1) {
+                let pair_epistatic = self.pairwise_site_epistasis(
+                    site_a.col_idx,
+                    site_a.wt_aa,
+                    site_a.mut_aa,
+                    site_b.col_idx,
+                    site_b.wt_aa,
+                    site_b.mut_aa,
+                );
+                delta_e_epistatic += pair_epistatic;
+                let combined_pair_score =
+                    site_a.indep_delta_e + site_b.indep_delta_e + pair_epistatic;
+                if pair_epistatic < -0.05
+                    && worst_pair.is_none_or(|(_, _, w)| combined_pair_score < w)
+                {
+                    worst_pair = Some((site_a, site_b, combined_pair_score));
+                }
+            }
+        }
+
+        (delta_e_epistatic, worst_pair)
+    }
+
+    /// Computes the gated/APC-corrected pairwise epistatic coupling $J_{ab}$ between `(col_a, wt_a -> mut_a)`
+    /// and `(col_b, wt_b -> mut_b)` (`INV-EPISTASIS-1024-CONTACT-APC-1`).
+    #[inline]
+    #[must_use]
+    pub fn pairwise_site_epistasis(
+        &self,
+        col_a: usize,
+        wt_a: Residue,
+        mut_a: Residue,
+        col_b: usize,
+        wt_b: Residue,
+        mut_b: Residue,
+    ) -> f32 {
+        if self.sampled_rows == 0
+            || col_a >= self.col_residue_masks.len()
+            || col_b >= self.col_residue_masks.len()
+            || !self.are_columns_coupled_3d(col_a, col_b)
+        {
+            return 0.0;
+        }
+        let masks_a = &self.col_residue_masks[col_a];
+        let masks_b = &self.col_residue_masks[col_b];
+        let non_gap_a = masks_a[NON_GAP_BITMASK_SLOT];
+        let non_gap_b = masks_b[NON_GAP_BITMASK_SLOT];
+        let n_ij = non_gap_a.and_popcnt(non_gap_b);
+        if n_ij == 0 {
+            return 0.0;
+        }
+
+        let mut_mask_a = masks_a[mut_a.as_usize().min(19)];
+        let mut_mask_b = masks_b[mut_b.as_usize().min(19)];
+        let wt_mask_a = masks_a[wt_a.as_usize().min(19)];
+        let wt_mask_b = masks_b[wt_b.as_usize().min(19)];
+
+        let c_mut_a = mut_mask_a.and_popcnt(non_gap_b);
+        let c_mut_b = mut_mask_b.and_popcnt(non_gap_a);
+        let c_mut_ab = mut_mask_a.and_popcnt(mut_mask_b);
+
+        let c_wt_a = wt_mask_a.and_popcnt(non_gap_b);
+        let c_wt_b = wt_mask_b.and_popcnt(non_gap_a);
+        let c_wt_ab = wt_mask_a.and_popcnt(wt_mask_b);
+
+        let mut_log2 = pairwise_epistatic_log2_bits(c_mut_ab, c_mut_a, c_mut_b, n_ij);
+        let wt_log2 = pairwise_epistatic_log2_bits(c_wt_ab, c_wt_a, c_wt_b, n_ij);
+        let wt_baseline = if mut_log2 > 0.0 {
+            let c_cross_ab = mut_mask_a.and_popcnt(wt_mask_b);
+            let c_cross_ba = wt_mask_a.and_popcnt(mut_mask_b);
+            let cross_log2 = f32::midpoint(
+                pairwise_epistatic_log2_bits(c_cross_ab, c_mut_a, c_wt_b, n_ij),
+                pairwise_epistatic_log2_bits(c_cross_ba, c_wt_a, c_mut_b, n_ij),
+            );
+            wt_log2.min(cross_log2.max(0.0))
+        } else {
+            wt_log2
+        };
+        let raw_diff = (mut_log2 - wt_baseline).clamp(-2.5, 2.5);
+        let corrected_diff = match self.gating_mode {
+            EpistasisGatingMode::Contact3dGated => raw_diff,
+            EpistasisGatingMode::ApcBackgroundCorrected => {
+                let ma = self.col_apc_marginal.get(col_a).copied().unwrap_or(0.0);
+                let mb = self.col_apc_marginal.get(col_b).copied().unwrap_or(0.0);
+                let apc_bg = if self.mean_apc_mi > 1e-6 {
+                    (ma * mb) / self.mean_apc_mi
+                } else {
+                    0.0
+                };
+                let nmi_gate = (1.0 - (apc_bg / 20.0_f32.log2())).clamp(0.05, 1.0);
+                raw_diff * nmi_gate
+            }
+        };
+        0.25 * corrected_diff
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Validated span width <= MAX_DMS_WINDOW_COLS (64) guarantees bit_offset < 64 fits in u8"
+    )]
+    fn prepare_dms_window_context(
+        &self,
+        base_residues: Option<&[Residue]>,
+        span_start_1idx: u16,
+        span_end_1idx: u16,
+    ) -> anyhow::Result<PreparedDmsWindowContext> {
+        let c_len = self.centroid_residues.len();
+        if c_len == 0 {
+            anyhow::bail!("Cluster centroid has zero length");
+        }
+        let non_empty_construct = base_residues.filter(|r| !r.is_empty());
+        let (frame_len, frame_label) = match non_empty_construct {
+            Some(res) => (res.len(), "construct"),
+            None => (c_len, "centroid"),
+        };
+        if span_start_1idx == 0
+            || span_end_1idx < span_start_1idx
+            || usize::from(span_end_1idx) > frame_len
+        {
+            anyhow::bail!(
+                "Invalid scan_mutagenesis_span [{span_start_1idx}, {span_end_1idx}]: must satisfy 1 <= start <= end <= {frame_len} ({frame_label} frame)"
+            );
+        }
+        let span_width = span_end_1idx - span_start_1idx + 1;
+        if span_width > MAX_DMS_WINDOW_COLS {
+            anyhow::bail!(
+                "scan_mutagenesis_span width {span_width} exceeds maximum allowed ({MAX_DMS_WINDOW_COLS} positions)"
+            );
+        }
+
+        let Some(construct_residues) = non_empty_construct else {
+            return self.prepare_centroid_dms_window_context(span_start_1idx, span_end_1idx);
+        };
+
+        let construct_span = ConstructSpan1::from_raw_1based(span_start_1idx, span_end_1idx)
+            .ok_or_else(|| anyhow::anyhow!("Invalid construct scan_mutagenesis_span"))?;
+        let proj = FrameProjection::<Construct, CentroidCol>::build(
+            construct_residues,
+            &self.centroid_residues,
+        );
+        let mut base_at_col = vec![None; c_len];
+        let mut col_to_construct_pos1 = vec![None; c_len];
+        for c_idx in 0..c_len {
+            if let Some(c_pos0) = proj.project_back_raw_0based(c_idx)
+                && let Some(&aa) = construct_residues.get(c_pos0.as_usize())
+            {
+                base_at_col[c_idx] = Some(aa);
+                col_to_construct_pos1[c_idx] = Some(c_pos0.to_1based());
+            }
+        }
+
+        let mut targets = Vec::with_capacity(usize::from(span_width));
+        for pos1_raw in span_start_1idx..=span_end_1idx {
+            let Some(pos1) = ConstructPos1::new(pos1_raw) else {
+                continue;
+            };
+            let pos0 = pos1.to_0based();
+            if let Some(cent_col0) = proj.project_0based(pos0)
+                && let Some(&ref_aa) = construct_residues.get(pos0.as_usize())
+            {
+                targets.push(DmsWindowTargetSite {
+                    col_idx: cent_col0.as_usize(),
+                    col_1based: cent_col0.to_1based(),
+                    construct_pos: Some(pos1),
+                    ref_aa,
+                    bit_offset: (pos1_raw - span_start_1idx) as u8,
+                });
+            }
+        }
+
+        let centroid_span = if let (Some(min_c), Some(max_c)) = (
+            targets.iter().map(|t| t.col_1based).min(),
+            targets.iter().map(|t| t.col_1based).max(),
+        ) {
+            CentroidColSpan1::try_new(min_c, max_c)
+        } else {
+            None
+        };
+
+        Ok(PreparedDmsWindowContext {
+            target: DmsWindowTarget::Construct {
+                span: construct_span,
+            },
+            centroid_span,
+            targets,
+            base_at_col,
+            col_to_construct_pos1,
+        })
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "span_width <= MAX_DMS_WINDOW_COLS (64) fits in u8"
+    )]
+    fn prepare_centroid_dms_window_context(
+        &self,
+        span_start_1idx: u16,
+        span_end_1idx: u16,
+    ) -> anyhow::Result<PreparedDmsWindowContext> {
+        let c_len = self.centroid_residues.len();
+        let centroid_span = CentroidColSpan1::from_raw_1based(span_start_1idx, span_end_1idx)
+            .ok_or_else(|| anyhow::anyhow!("Invalid centroid scan_mutagenesis_span"))?;
+        let base_at_col = self.centroid_residues.iter().copied().map(Some).collect();
+        let col_to_construct_pos1 = vec![None; c_len];
+        let mut targets = Vec::with_capacity(centroid_span.len());
+        for col_1 in span_start_1idx..=span_end_1idx {
+            let Some(col_pos1) = CentroidCol1::new(col_1) else {
+                continue;
+            };
+            let col_idx = usize::from(col_1 - 1);
+            targets.push(DmsWindowTargetSite {
+                col_idx,
+                col_1based: col_pos1,
+                construct_pos: None,
+                ref_aa: self.centroid_residues[col_idx],
+                bit_offset: (col_1 - span_start_1idx) as u8,
+            });
+        }
+        Ok(PreparedDmsWindowContext {
+            target: DmsWindowTarget::Centroid {
+                span: centroid_span,
+            },
+            centroid_span: Some(centroid_span),
+            targets,
+            base_at_col,
+            col_to_construct_pos1,
+        })
+    }
+
+    fn compute_window_lock_mask(&self, targets: &[DmsWindowTargetSite]) -> (u64, u16) {
+        let mut mask = 0u64;
+        let mut locked = 0u16;
+        for target in targets {
+            if self
+                .ultraconserved_flags
+                .get(target.col_idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                if target.bit_offset < 64 {
+                    mask |= 1u64 << u32::from(target.bit_offset);
+                }
+                locked = locked.saturating_add(1);
+            }
+        }
+        (mask, locked)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Evaluated single mutants <= 1216 fit in u32"
+    )]
+    fn sweep_window_single_mutants(
+        &self,
+        ctx: &PreparedDmsWindowContext,
+    ) -> (Vec<DmsSingleMutantEntry>, u32) {
+        if ctx.targets.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut existing_sites: Vec<ProjectedMutatedSite> = self
+            .centroid_residues
+            .iter()
+            .zip(ctx.base_at_col.iter())
+            .enumerate()
+            .filter_map(|(c, (&wt, maybe_cur))| {
+                let cur = (*maybe_cur)?;
+                (wt != cur).then(|| ProjectedMutatedSite {
+                    col_idx: c,
+                    wt_aa: wt,
+                    mut_aa: cur,
+                    indep_delta_e: self.dms_delta_e[c][cur.as_usize().min(19)],
+                })
+            })
+            .collect();
+        rank_and_cap_mutated_sites(&mut existing_sites);
+
+        let mut singles = Vec::with_capacity(ctx.targets.len() * 19);
+        for target in &ctx.targets {
+            let col_idx = target.col_idx;
+            let ref_aa = target.ref_aa;
+            let wt_aa = self.centroid_residues[col_idx];
+            let ref_delta = self.dms_delta_e[col_idx][ref_aa.as_usize().min(19)];
+            let ultraconserved = self
+                .ultraconserved_flags
+                .get(col_idx)
+                .copied()
+                .unwrap_or(false);
+            let col_1idx = target.col_1based;
+            let display_pos = target
+                .construct_pos
+                .map_or(col_1idx.get(), ConstructPos1::get);
+            let ref_char = ref_aa.to_char();
+
+            for &cand_aa in &Residue::ALL[..20] {
+                if cand_aa == ref_aa {
+                    continue;
+                }
+                let cand_delta = self.dms_delta_e[col_idx][cand_aa.as_usize()];
+                let delta_log_odds = cand_delta - ref_delta;
+                let mut epistatic_penalty = 0.0f32;
+                for other in &existing_sites {
+                    if other.col_idx != col_idx {
+                        epistatic_penalty += self.pairwise_site_epistasis(
+                            col_idx,
+                            wt_aa,
+                            cand_aa,
+                            other.col_idx,
+                            other.wt_aa,
+                            other.mut_aa,
+                        );
+                    }
+                }
+                let composite_score = delta_log_odds + epistatic_penalty;
+                let mut_char = cand_aa.to_char();
+                singles.push(DmsSingleMutantEntry {
+                    rank: 0,
+                    centroid_col: col_1idx,
+                    construct_pos: target.construct_pos,
+                    wt_aa: ref_char,
+                    mut_aa: mut_char,
+                    mutation_code: format!("{ref_char}{display_pos}{mut_char}"),
+                    composite_score,
+                    delta_log_odds,
+                    epistatic_penalty,
+                    ultraconserved,
+                });
+            }
+        }
+        let evaluated = singles.len() as u32;
+        (singles, evaluated)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Window column indices <= 65535 fit in u16"
+    )]
+    fn sweep_window_double_mutants(
+        &self,
+        ctx: &PreparedDmsWindowContext,
+    ) -> (Vec<DmsDoubleMutantEntry>, u32) {
+        if self.sampled_rows == 0 || ctx.targets.is_empty() {
+            return (Vec::new(), 0);
+        }
+
+        let candidate_pairs = self.select_window_coupled_column_pairs(ctx);
+        let mut doubles = Vec::new();
+        let mut evaluated_double_mutants = 0u32;
+
+        for (col_a, col_b, mi_apc_bits) in candidate_pairs {
+            let (Some(ref_a), Some(ref_b)) = (ctx.base_at_col[col_a], ctx.base_at_col[col_b])
+            else {
+                continue;
+            };
+            let pos_a_construct = ctx.col_to_construct_pos1[col_a];
+            let pos_b_construct = ctx.col_to_construct_pos1[col_b];
+            if ctx.target.coordinate_frame() == DmsCoordinateFrame::Construct
+                && (pos_a_construct.is_none() || pos_b_construct.is_none())
+            {
+                continue;
+            }
+            let base_delta_a = self.dms_delta_e[col_a][ref_a.as_usize().min(19)];
+            let base_delta_b = self.dms_delta_e[col_b][ref_b.as_usize().min(19)];
+            let (Some(col_a_1idx), Some(col_b_1idx)) = (
+                CentroidCol1::new((col_a + 1) as u16),
+                CentroidCol1::new((col_b + 1) as u16),
+            ) else {
+                continue;
+            };
+            let disp_a = pos_a_construct.map_or(col_a_1idx.get(), ConstructPos1::get);
+            let disp_b = pos_b_construct.map_or(col_b_1idx.get(), ConstructPos1::get);
+            let wt_char_a = ref_a.to_char();
+            let wt_char_b = ref_b.to_char();
+
+            let masks_a = &self.col_residue_masks[col_a];
+            let masks_b = &self.col_residue_masks[col_b];
+            let non_gap_a = masks_a[NON_GAP_BITMASK_SLOT];
+            let non_gap_b = masks_b[NON_GAP_BITMASK_SLOT];
+            let n_ij = non_gap_a.and_popcnt(non_gap_b);
+            if n_ij == 0 {
+                continue;
+            }
+
+            for &mut_a in &Residue::ALL[..20] {
+                if mut_a == ref_a {
+                    continue;
+                }
+                let mut_mask_a = masks_a[mut_a.as_usize()];
+                if mut_mask_a.and_popcnt(non_gap_b) == 0 {
+                    continue;
+                }
+                let delta_a = self.dms_delta_e[col_a][mut_a.as_usize()] - base_delta_a;
+
+                for &mut_b in &Residue::ALL[..20] {
+                    if mut_b == ref_b {
+                        continue;
+                    }
+                    evaluated_double_mutants = evaluated_double_mutants.saturating_add(1);
+                    let mut_mask_b = masks_b[mut_b.as_usize()];
+                    if mut_mask_a.and_popcnt(mut_mask_b) == 0 {
+                        continue;
+                    }
+                    let epistatic_synergy =
+                        self.pairwise_site_epistasis(col_a, ref_a, mut_a, col_b, ref_b, mut_b);
+                    if epistatic_synergy <= 0.0 {
+                        continue;
+                    }
+                    let delta_b = self.dms_delta_e[col_b][mut_b.as_usize()] - base_delta_b;
+                    let delta_log_odds = delta_a + delta_b;
+                    let composite_score = delta_log_odds + epistatic_synergy;
+                    let mut_char_a = mut_a.to_char();
+                    let mut_char_b = mut_b.to_char();
+
+                    doubles.push(DmsDoubleMutantEntry {
+                        rank: 0,
+                        centroid_col_i: col_a_1idx,
+                        construct_pos_i: pos_a_construct,
+                        wt_i: wt_char_a,
+                        mut_i: mut_char_a,
+                        centroid_col_j: col_b_1idx,
+                        construct_pos_j: pos_b_construct,
+                        wt_j: wt_char_b,
+                        mut_j: mut_char_b,
+                        mutation_code: format!(
+                            "{wt_char_a}{disp_a}{mut_char_a}+{wt_char_b}{disp_b}{mut_char_b}"
+                        ),
+                        composite_score,
+                        delta_log_odds,
+                        epistatic_synergy,
+                        mutual_info_apc_bits: mi_apc_bits,
+                    });
+                }
+            }
+        }
+
+        (doubles, evaluated_double_mutants)
+    }
+
+    fn select_window_coupled_column_pairs(
+        &self,
+        ctx: &PreparedDmsWindowContext,
+    ) -> Vec<(usize, usize, f32)> {
+        let mut pairs: Vec<(usize, usize, f32)> = Vec::new();
+        for c in &self.epistasis_report.top_couplings {
+            let ci = c.col_i.as_usize();
+            let cj = c.col_j.as_usize();
+            let (lo, hi) = if ci <= cj { (ci, cj) } else { (cj, ci) };
+            let in_window = ctx
+                .targets
+                .iter()
+                .any(|t| t.col_idx == lo || t.col_idx == hi);
+            let both_present_in_base = ctx.base_at_col.get(lo).copied().flatten().is_some()
+                && ctx.base_at_col.get(hi).copied().flatten().is_some();
+            if in_window
+                && both_present_in_base
+                && self.are_columns_coupled_3d(lo, hi)
+                && !pairs.iter().any(|&(a, b, _)| a == lo && b == hi)
+            {
+                pairs.push((lo, hi, c.mi_apc_bits));
+                if pairs.len() >= 24 {
+                    return pairs;
+                }
+            }
+        }
+
+        let polymorphic_cols: Vec<usize> = ctx
+            .targets
+            .iter()
+            .map(|t| t.col_idx)
+            .filter(|&col_idx| {
+                self.col_residue_masks.get(col_idx).is_some_and(|masks| {
+                    masks[..20].iter().filter(|m| !m.is_empty()).take(2).count() >= 2
+                })
+            })
+            .collect();
+
+        for (i, &a) in polymorphic_cols.iter().enumerate() {
+            for &b in polymorphic_cols.iter().skip(i + 1) {
+                if pairs.len() >= 24 {
+                    return pairs;
+                }
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if self.are_columns_coupled_3d(lo, hi)
+                    && !pairs.iter().any(|&(x, y, _)| x == lo && y == hi)
+                {
+                    pairs.push((lo, hi, 0.0));
+                }
+            }
+        }
+        pairs
+    }
+}
+
+/// Ranks mutated sites by descending $|\Delta E_{\text{indep}}|$ when `sites.len() > MAX_CONSTRUCT_MUTATED_SITES` (`512`),
+/// retaining the top `512` highest-impact mutations and restoring ascending `col_idx` order (`INV-MUTATED-SITES-RANKED-512`).
+fn rank_and_cap_mutated_sites(sites: &mut Vec<ProjectedMutatedSite>) {
+    if sites.len() > MAX_CONSTRUCT_MUTATED_SITES {
+        sites.sort_by(|a, b| {
+            b.indep_delta_e
+                .abs()
+                .total_cmp(&a.indep_delta_e.abs())
+                .then_with(|| a.col_idx.cmp(&b.col_idx))
+        });
+        sites.truncate(MAX_CONSTRUCT_MUTATED_SITES);
+        sites.sort_by_key(|s| s.col_idx);
+    }
+}

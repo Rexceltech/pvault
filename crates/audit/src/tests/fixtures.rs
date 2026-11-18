@@ -307,3 +307,85 @@ pub(super) fn build_wave6_p3d_vault_chain(
     };
     (full_res, input)
 }
+
+pub(super) fn scan_and_partition_chain_motifs(
+    residues: &[Residue],
+    intent: ConstructCompartmentIntent,
+    has_signal_peptide: bool,
+    tm_helices: u8,
+    topology_spans: &[pvault_core::biophysics::TopologySpanDto],
+    pre_resolved_3d: Option<&pvault_query::service::discovery::PrecomputedCluster3d>,
+) -> super::super::chain_eval::PartitionedChainMotifs {
+    let full_slice = pvault_core::types::PolypeptideSlice::full_length(residues);
+    let spine_core = super::super::surface_and_rescue::PrecomputedChainSpineCore::build(
+        full_slice,
+        pre_resolved_3d,
+    );
+    let matched_motifs = super::super::chain_eval::scan_sequence_motifs_with_projected_3di(
+        full_slice,
+        pre_resolved_3d,
+        spine_core.projection.as_ref(),
+    );
+    let atoms0_slice = pre_resolved_3d.map(|p3d| p3d.atoms0.as_slice());
+    let states_3di_slice = pre_resolved_3d
+        .and_then(|p3d| p3d.resolved_3d.states_3di.as_deref())
+        .filter(|s| pre_resolved_3d.is_some_and(|p3d| s.len() == p3d.atoms0.len()));
+    let cp = pvault_core::biophysics::evaluate_cleavage_and_mature_profile(full_slice, intent);
+    let sp_cleavage_pos = spine_core.soluble_core_crop.signal_peptide_cleavage_pos;
+    let ctx = super::super::chain_eval::ContextualMotifContext {
+        construct_slice: full_slice,
+        intent,
+        has_signal_peptide,
+        sp_cleavage_pos,
+        tm_helices,
+        target_core_bounds: cp.target_core_span,
+        mature_span: cp.mature_span,
+        topology_spans,
+        atoms0: atoms0_slice,
+        gap_runs: pre_resolved_3d.map_or(&[], |p3d| {
+            p3d.resolved_3d.ensemble.state0.gap_runs.as_slice()
+        }),
+        projection: spine_core.projection.as_ref(),
+        states_3di: states_3di_slice,
+        refuted_3d_metal_spans: &spine_core.refuted_3d_metal_spans,
+        verified_3d_hx3h_spans: &spine_core.verified_3d_hx3h_spans,
+    };
+    let mut out = super::super::chain_eval::partition_chain_motifs(&matched_motifs, &ctx);
+    if let Some(p3d) = pre_resolved_3d {
+        for cf in &p3d.resolved_3d.bound_cofactors {
+            let cf_str = cf.as_str().to_owned();
+            if !out.cofactor_hints.contains(&cf_str) {
+                out.cofactor_hints.push(cf_str);
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn evaluate_mature_buffer_and_boundary_caps(
+    residues: &[Residue],
+    intent: ConstructCompartmentIntent,
+    pi_3d: Option<f32>,
+) -> (
+    pvault_core::biophysics::CleavageMatureProfileDto,
+    pvault_core::biophysics::IsoelectricBufferAuditDto,
+    pvault_core::biophysics::TerminalBoundaryCapAuditDto,
+    pvault_core::biophysics::SolubleCoreCropDto,
+) {
+    let full_slice = pvault_core::types::PolypeptideSlice::full_length(residues);
+    let soluble_core_crop = pvault_core::biophysics::compute_soluble_core_crop(full_slice);
+    let (cleavage_profile, buffer_audit, boundary_cap_audit) =
+        super::super::chain_eval::evaluate_mature_buffer_and_boundary_caps_with_crop(
+            full_slice,
+            intent,
+            pi_3d,
+            &soluble_core_crop,
+            None,
+        );
+    (
+        cleavage_profile,
+        buffer_audit,
+        boundary_cap_audit,
+        soluble_core_crop,
+    )
+}

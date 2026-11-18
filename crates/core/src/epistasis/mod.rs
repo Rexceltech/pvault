@@ -1,0 +1,72 @@
+//! Pure-Rust Zero-Shot Epistatic DMS, 3D Contact-Gated & APC-Corrected Co-Evolution,
+//! and `PVEP` Binary Wire Codec (`pvault_core::epistasis`).
+//!
+//! Enforces:
+//! - `INV-EPISTASIS-1024-CONTACT-APC-1`: 1,024-row (`[u64; 16]`) bitmasks with 3D $C_\alpha - C_\alpha \le 12.0\text{ \AA}$
+//!   contact gating (`EpistasisGatingMode::Contact3dGated`) or column-pair APC background subtraction
+//!   (`EpistasisGatingMode::ApcBackgroundCorrected`).
+//! - `INV-MUTATED-SITES-RANKED-512`: Evaluates up to `512` mutated positions per construct, ranking by
+//!   descending $|\Delta E_{\text{indep}}|$ when $> 512$.
+//! - `INV-WIRE-PVEP-SPARSE-1`: Naturally aligned descending-alignment binary wire format (`PVEP`, version `1`).
+
+/// Binary wire magic for [`HoistedClusterEpistasisTable`] (`"PVEP"`, `INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_MAGIC_EPISTASIS: [u8; 4] = *b"PVEP";
+
+/// Binary wire format version (`1`) for `PVEP` payloads (`INV-WIRE-PVEP-SPARSE-1`).
+pub const WIRE_VERSION_EPISTASIS: u8 = 1;
+
+/// Fixed byte length of the `PVEP` binary wire header (`40 bytes`, naturally 8-byte aligned).
+pub const PVEP_HEADER_BYTES: usize = 40;
+
+/// Maximum number of cluster member rows sampled into a [`HoistedClusterEpistasisTable`] (`INV-EPISTASIS-1024-CONTACT-APC-1`).
+pub const MAX_EPISTASIS_SAMPLED_ROWS: usize = 1024;
+
+/// Number of `u64` words per [`SampledRowBitmask`] (`1024 / 64 = 16`).
+pub const SAMPLED_ROW_BITMASK_WORDS: usize = MAX_EPISTASIS_SAMPLED_ROWS / 64;
+
+/// Non-gap column bitmask slot index inside `[SampledRowBitmask; 21]` (`0..20` = canonical amino acids).
+pub const NON_GAP_BITMASK_SLOT: usize = 20;
+
+/// Maximum number of mutated positions evaluated for pairwise epistasis in a single construct (`INV-MUTATED-SITES-RANKED-512`).
+pub const MAX_CONSTRUCT_MUTATED_SITES: usize = 512;
+
+/// Default 3D $C_\alpha - C_\alpha$ spatial contact cutoff in Ångströms for [`EpistasisGatingMode::Contact3dGated`].
+pub const DEFAULT_EPISTASIS_CONTACT_CUTOFF_A: f32 = 12.0;
+
+/// Minimum sequence separation $|i - j| \ge 3$ for 3D contact-gated epistasis.
+pub const MIN_EPISTASIS_SEQ_SEP: usize = 3;
+
+/// Maximum number of candidate construct sequences evaluated in a single hoisted batch call (`RM-43`).
+pub const MAX_CONSTRUCT_BATCH_SIZE: usize = 128;
+
+/// Maximum candidate construct amino-acid length (`RM-43`, `INV-WAVE5-16CHAIN-16K-AUDIT-1`).
+pub const MAX_CONSTRUCT_SEQ_LEN: usize = 16_384;
+
+/// Maximum column span width $W = \text{col\_end} - \text{col\_start} + 1$ for windowed saturation mutagenesis (`RM-43`).
+pub const MAX_DMS_WINDOW_COLS: u16 = 64;
+
+/// Default inline top-$K$ cap for stabilizing single and double DMS mutants (`RM-43`).
+pub const DEFAULT_DMS_TOP_K: usize = 16;
+
+/// Smooth coverage damping pseudocount ($\kappa = 10.0$) applied to raw non-gap Mutual Information
+/// $w_{ij} = N_{ij} / (N_{ij} + \kappa)$ prior to Dunn et al. (2008) Average Product Correction (`RM-51`).
+pub const MI_COVERAGE_DAMPING_KAPPA: f64 = 10.0;
+
+/// Symmetric Bayesian Dirichlet total pseudocount concentration ($\lambda = 1.0$) for
+/// pairwise epistatic construct fitness scoring (`RM-52`).
+pub const EPISTASIS_DIRICHLET_LAMBDA: f32 = 1.0;
+
+mod contacts_csr;
+mod evaluator;
+mod msa_mi;
+mod parsers;
+mod pvep_wire;
+
+pub use self::contacts_csr::*;
+pub use self::evaluator::*;
+pub use self::msa_mi::*;
+pub use self::parsers::*;
+pub use self::pvep_wire::*;
+
+#[cfg(test)]
+mod tests;
