@@ -1171,7 +1171,7 @@ impl AnchoredTorsionFrame {
                     )
                 } else {
                     (
-                        dihedral_angle(state.n, state.ca, state.c, atoms[r].o) - PI,
+                        wrap_angle_pi(dihedral_angle(state.n, state.ca, state.c, atoms[r].o) - PI),
                         PI,
                     )
                 };
@@ -1406,9 +1406,7 @@ impl AnchoredTorsionFrame {
 
         let mut torsions = self.torsions[range.clone()].to_vec();
         let last_atom = &self.reconstruct_segment(full_seq, (end - 1)..end)?[0];
-        let end_psi_rad = dihedral_angle(last_atom.n, last_atom.ca, last_atom.c, last_atom.o) - PI;
-        torsions[slice_len - 1].psi = QuantizedAngle::from_radians(end_psi_rad);
-        torsions[slice_len - 1].omega = QuantizedAngle::from_radians(PI);
+        finalize_sliced_terminal_torsion(&mut torsions[slice_len - 1], last_atom);
 
         let mut bond_residuals = if self.bond_residuals.len() == self.len() {
             self.bond_residuals[range.clone()].to_vec()
@@ -1993,13 +1991,39 @@ pub fn synthesize_ideal_backbone(
 }
 
 #[inline]
+fn finalize_sliced_terminal_torsion(
+    torsion: &mut QuantizedResidueTorsion,
+    last_atom: &BackboneResidueAtoms,
+) {
+    let end_psi_rad =
+        wrap_angle_pi(dihedral_angle(last_atom.n, last_atom.ca, last_atom.c, last_atom.o) - PI);
+    let last_phi_rad = torsion.phi.to_radians();
+    let end_ss = classify_secondary_structure(last_phi_rad, end_psi_rad);
+    torsion.psi = QuantizedAngle::from_radians(end_psi_rad);
+    torsion.omega = QuantizedAngle::from_radians(PI);
+    torsion.packed_meta = torsion.packed_meta.with_secondary_structure(end_ss);
+    torsion.rama_basin = quantize_rama_basin(last_phi_rad, end_psi_rad);
+}
+
+/// Wraps an arbitrary finite angle (in radians) into the canonical half-open interval $[-\pi, \pi)$.
+#[inline]
 #[must_use]
-pub fn quantize_angle(rad: f32) -> i16 {
-    // Wrap into [-PI, PI) and scale to [-32768, 32767]
+pub fn wrap_angle_pi(rad: f32) -> f32 {
+    if !rad.is_finite() {
+        return 0.0;
+    }
     let mut wrapped = (rad + PI).rem_euclid(2.0 * PI) - PI;
     if wrapped >= PI {
         wrapped -= 2.0 * PI;
     }
+    wrapped
+}
+
+#[inline]
+#[must_use]
+pub fn quantize_angle(rad: f32) -> i16 {
+    // Wrap into [-PI, PI) and scale to [-32768, 32767]
+    let wrapped = wrap_angle_pi(rad);
     let scaled = (wrapped / PI) * 32767.0;
     #[expect(
         clippy::cast_possible_truncation,
@@ -2387,5 +2411,31 @@ mod tests {
             cos_d,
         );
         assert_eq!(d_nan_trig, [3.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_terminal_psi_wrapping_preserves_sheet_ss_and_rama_basin() {
+        // Beta-sheet geometry (phi = -120 deg, psi = +130 deg) has dihedral(N, CA, C, O) = -50 deg;
+        // subtracting PI yields -230 deg < -PI, which must wrap to +130 deg before SS & Rama-basin encoding.
+        let phi_sheet = -120.0 * PI / 180.0;
+        let psi_sheet = 130.0 * PI / 180.0;
+        let seq = vec![Residue::V; 6];
+        let angles = vec![(phi_sheet, psi_sheet, PI); seq.len()];
+        let atoms = synthesize_ideal_backbone(&seq, &angles);
+        let frame = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, None).expect("frame");
+        let last = frame.torsions.last().expect("last torsion");
+        assert_eq!(last.secondary_structure(), SecondaryStructure::Sheet);
+        assert_eq!(
+            last.rama_basin,
+            quantize_rama_basin(phi_sheet, psi_sheet),
+            "C-terminal Ramachandran basin must match wrapped +130 deg psi"
+        );
+        let (_, sliced) = frame.slice_domain(&seq, 0..4).expect("slice");
+        let sliced_last = sliced.torsions.last().expect("sliced last");
+        assert_eq!(sliced_last.secondary_structure(), SecondaryStructure::Sheet);
+        assert_eq!(
+            sliced_last.rama_basin,
+            quantize_rama_basin(phi_sheet, psi_sheet)
+        );
     }
 }

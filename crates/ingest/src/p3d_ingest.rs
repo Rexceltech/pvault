@@ -4,7 +4,7 @@ use crate::pdb_ingest::{
     CompressionWrapping, ParsedStructureChain, SeqIdOrigin, parse_structure_bytes,
 };
 use core::num::{NonZeroU16, NonZeroU32, NonZeroU64};
-use flate2::{Decompress, FlushDecompress, Status};
+use flate2::{Crc, Decompress, FlushDecompress, Status};
 use pvault_3d::conf_delta::ConformationDelta;
 use pvault_3d::nerf::compute_backbone_rmsd;
 use pvault_3d::state3di::extract_3di_sequence_with_gaps;
@@ -111,6 +111,7 @@ fn decompress_gzip_into(
 
     let mut in_offset = skip_gzip_header(payload, name)?;
     let mut out_offset = 0usize;
+    let mut crc = Crc::new();
     decomp.reset(false);
 
     loop {
@@ -129,14 +130,25 @@ fn decompress_gzip_into(
             .map_err(|e| anyhow::anyhow!("Gzip inflate error in '{name}': {e}"))?;
         let consumed = usize::try_from(decomp.total_in() - in_before).unwrap_or(0);
         let produced = usize::try_from(decomp.total_out() - out_before).unwrap_or(0);
+        if produced > 0 {
+            crc.update(&buf[out_offset..out_offset + produced]);
+        }
         in_offset = in_offset.saturating_add(consumed);
         out_offset = out_offset.saturating_add(produced);
 
         match status {
             Status::StreamEnd => {
-                // Consume the 8-byte RFC 1952 trailer (CRC32 + ISIZE)
+                // Consume and verify the 8-byte RFC 1952 trailer (CRC32 + ISIZE)
                 if in_offset + 8 > payload.len() {
                     anyhow::bail!("Truncated gzip 8-byte trailer in '{name}'");
+                }
+                let stored_crc32 =
+                    u32::from_le_bytes(payload[in_offset..in_offset + 4].try_into()?);
+                let actual_crc32 = crc.sum();
+                if stored_crc32 != actual_crc32 {
+                    anyhow::bail!(
+                        "Gzip trailer CRC32 mismatch in '{name}': stored {stored_crc32:#010x}, actual {actual_crc32:#010x}"
+                    );
                 }
                 let stored_isize =
                     u32::from_le_bytes(payload[in_offset + 4..in_offset + 8].try_into()?);
@@ -159,9 +171,10 @@ fn decompress_gzip_into(
                 if in_offset >= payload.len() {
                     return Ok(out_offset);
                 }
-                // Concatenated multi-member gzip stream: advance past next member header & reset raw deflate
+                // Concatenated multi-member gzip stream: advance past next member header & reset raw deflate + CRC
                 let hdr_len = skip_gzip_header(&payload[in_offset..], name)?;
                 in_offset += hdr_len;
+                crc.reset();
                 decomp.reset(false);
             }
             Status::Ok | Status::BufError => {
@@ -1849,6 +1862,48 @@ mod tests {
         // 3. Truncated gzip stream fails deterministically without hanging
         let truncated = &gz_a[..gz_a.len() / 2];
         assert!(decompress_gzip_into(&mut decomp, truncated, &mut out, "trunc.cif.gz").is_err());
+
+        // 4. Single corrupted byte in stored DEFLATE payload with matching ISIZE fails closed with CRC32 mismatch
+        let raw_stored = b"data_CRC_TEST\n_entry.id 1TST\n";
+        let mut crc_stored = Crc::new();
+        crc_stored.update(raw_stored);
+        let len_u16 = u16::try_from(raw_stored.len()).unwrap();
+        let nlen_u16 = !len_u16;
+        let mut gz_stored = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+        gz_stored.push(0x01); // BFINAL=1, BTYPE=00 (stored uncompressed block)
+        gz_stored.extend_from_slice(&len_u16.to_le_bytes());
+        gz_stored.extend_from_slice(&nlen_u16.to_le_bytes());
+        gz_stored.extend_from_slice(raw_stored);
+        gz_stored.extend_from_slice(&crc_stored.sum().to_le_bytes());
+        let isize_u32 = u32::try_from(raw_stored.len()).unwrap();
+        gz_stored.extend_from_slice(&isize_u32.to_le_bytes());
+
+        // Baseline stored block succeeds
+        let ok_len =
+            decompress_gzip_into(&mut decomp, &gz_stored, &mut out, "stored_ok.cif.gz").unwrap();
+        assert_eq!(&out[..ok_len], raw_stored);
+
+        // Corrupt 1 literal payload byte (ISIZE still matches!)
+        let mut gz_bad_payload = gz_stored.clone();
+        gz_bad_payload[15] ^= 0x01;
+        let err_payload =
+            decompress_gzip_into(&mut decomp, &gz_bad_payload, &mut out, "bad_pay.cif.gz")
+                .unwrap_err();
+        assert!(
+            err_payload.to_string().contains("CRC32 mismatch"),
+            "Expected CRC32 mismatch error, got: {err_payload}"
+        );
+
+        // Corrupt 1 byte in stored CRC32 trailer (ISIZE still matches!)
+        let mut gz_bad_crc = gz_stored;
+        let crc_offset = gz_bad_crc.len() - 8;
+        gz_bad_crc[crc_offset] ^= 0x01;
+        let err_crc =
+            decompress_gzip_into(&mut decomp, &gz_bad_crc, &mut out, "bad_crc.cif.gz").unwrap_err();
+        assert!(
+            err_crc.to_string().contains("CRC32 mismatch"),
+            "Expected CRC32 mismatch error, got: {err_crc}"
+        );
     }
 
     #[test]

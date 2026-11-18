@@ -4609,3 +4609,130 @@ fn schematic_template_mutations_and_domain_bounds_gate() {
     let spans: Vec<[u16; 2]> = norm.into_iter().map(|d| d.span).collect();
     assert_eq!(spans, vec![[1, 20], [25, 40], [50, 60]]);
 }
+
+#[test]
+fn batch4_multimer_already_solved_requires_all_subunits() {
+    // 1. Multimer AlreadySolved gate must check ALL subunits, not max_pct_id_1d / max_cov_query
+    let mk_hit =
+        |chain_id: u32, acc: &str, pct_id_1d: u8, cov_query: u8| P3dStructuralSearchHitDto {
+            chain_id,
+            accession: acc.to_owned(),
+            secondary_accession: Some(acc.to_owned()),
+            description: "Test chain".to_owned(),
+            tax_id: None,
+            span_len: 100,
+            mean_plddt: None,
+            mean_b_factor: Some(20.0),
+            resolution_angstroms: Some(2.0),
+            source: "wwpdb".to_owned(),
+            license: String::new(),
+            alignment_score: 500,
+            bit_score: 200.0,
+            e_value: 1e-40,
+            pct_id_1d,
+            pct_id_3di: pct_id_1d,
+            cov_query,
+            cov_target: cov_query,
+            query_span: cspan(1, 100),
+            target_span: ModelAtomSpan1::from_raw_1based(1, 100).expect("1..=100"),
+            aln_len: 100,
+            matches_1d: u16::from(pct_id_1d),
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: "100M".to_owned(),
+            tm_score: 0.85,
+            superposed_rmsd_angstroms: Some(1.5),
+            lddt: Some(0.85),
+            fold_similarity_class: "same_fold".to_owned(),
+        };
+
+    let chains = vec![
+        ParsedFastaChain {
+            chain_id: 1,
+            header: "Q1".to_owned(),
+            raw_header: "Q1".to_owned(),
+            residues: vec![Residue::A; 60],
+            termini: pvault_core::types::SequenceTermini::default(),
+        },
+        ParsedFastaChain {
+            chain_id: 2,
+            header: "Q2".to_owned(),
+            raw_header: "Q2".to_owned(),
+            residues: vec![Residue::C; 60],
+            termini: pvault_core::types::SequenceTermini::default(),
+        },
+    ];
+    let mut csr_chimeric = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
+    csr_chimeric.push_chain_hits(vec![mk_hit(1, "1XYZ_A", 95, 95)]);
+    csr_chimeric.push_chain_hits(vec![mk_hit(2, "1XYZ_B", 25, 30)]);
+    let eval_chimeric =
+        VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains, &csr_chimeric, None);
+    assert_eq!(
+        eval_chimeric.novelty_status,
+        ConstructNoveltyStatus::HomologComplexKnown,
+        "1XYZ with 95%/95% on Chain 1 but 25%/30% on Chain 2 must NOT be AlreadySolved"
+    );
+
+    // Adding 2XYZ (88%/88% on Chain 1, 85%/85% on Chain 2) must outrank 1XYZ and report AlreadySolved
+    let mut csr_both = crate::service::colabfold::ChainStructuralHitCsr::with_chain_capacity(2);
+    csr_both.push_chain_hits(vec![
+        mk_hit(1, "1XYZ_A", 95, 95),
+        mk_hit(3, "2XYZ_A", 88, 88),
+    ]);
+    csr_both.push_chain_hits(vec![
+        mk_hit(2, "1XYZ_B", 25, 30),
+        mk_hit(4, "2XYZ_B", 85, 85),
+    ]);
+    let eval_both =
+        VaultService::<LocalMmapStorage>::evaluate_stage5_pdb_novelty(&chains, &csr_both, None);
+    assert_eq!(
+        eval_both.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved
+    );
+    assert_eq!(eval_both.shared_pdb_assemblies[0].pdb_id, "2XYZ");
+}
+
+#[test]
+fn batch4_operon_proximity_ignores_raw_seq_id() {
+    use crate::colabfold::{ColabFoldSearchMode, ParalogPairingStrategy};
+    use std::num::NonZeroU32;
+
+    // Adjacent SeqIds (0 and 1) with distant RefSeq serials must NOT inflate operon_pair_count
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID Fam1\n#=GS WP_012345678.1 DE TaxID=562\nWP_012345678.1 {seq_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID Fam2\n#=GS WP_099999999.1 DE TaxID=562\nWP_099999999.1 {seq_b}\n//\n"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("operon_seqid.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("sto");
+    writer.finish(&vault_path).expect("finish");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let svc = VaultService::new(reader);
+    let fasta = format!(">Q1\n{seq_a}\n>Q2\n{seq_b}\n");
+    let audit_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("audit");
+    assert_eq!(audit_rep.paired_species_count, 1);
+    assert_eq!(
+        audit_rep.operon_pair_count, 0,
+        "audit_construct must not count distant RefSeq serials with adjacent SeqIds as operon-proximal"
+    );
+    let cf_rep = svc
+        .synthesize_colabfold(
+            &fasta,
+            ColabFoldSearchMode::UnpairedAndPaired,
+            NonZeroU32::new(16).expect("16"),
+            ParalogPairingStrategy::BestIdentity,
+        )
+        .expect("colabfold");
+    assert_eq!(cf_rep.viability.paired_species_count, 1);
+    assert_eq!(
+        cf_rep.viability.operon_pair_count, 0,
+        "synthesize_colabfold must not count distant RefSeq serials with adjacent SeqIds as operon-proximal"
+    );
+}

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::hse::{
     HotspotQuadrant, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,
-    compute_workbench_spatial_profile,
+    compute_workbench_spatial_profile, conservation_dms_proxy,
 };
 use crate::sidechain::{VertexHeteroatomTag, decode_ao_byte};
 use crate::state3di::extract_3di_sequence;
@@ -113,6 +113,16 @@ impl PrecomputedChain3dColoring {
         let entropies: Option<Vec<f32>> = spec
             .col_stats
             .map(|stats| stats.iter().map(|s| s.shannon_entropy_bits).collect());
+        let fallback_dms: Option<Vec<f32>> = if spec.dms_scores.is_none() {
+            spec.col_stats.map(|stats| {
+                stats
+                    .iter()
+                    .map(|s| conservation_dms_proxy(s.shannon_entropy_bits, s.occupancy))
+                    .collect()
+            })
+        } else {
+            None
+        };
         let mut sp_in = WorkbenchSpatialProfileInput::new(spec.atoms, active_seq);
         if let Some(ref hs) = entropies {
             sp_in = sp_in.with_entropies(hs);
@@ -120,7 +130,7 @@ impl PrecomputedChain3dColoring {
         if let Some(mask) = spec.mapped_col_mask {
             sp_in = sp_in.with_mapped_mask(mask);
         }
-        if let Some(dms) = spec.dms_scores {
+        if let Some(dms) = spec.dms_scores.or(fallback_dms.as_deref()) {
             sp_in = sp_in.with_dms_scores(dms);
         }
         Self {
@@ -584,8 +594,7 @@ fn resolve_dms_mode_rgba(r: usize, mapped: bool, ctx: &RibbonStyleContext<'_>) -
         return dms_sensitivity_rgba(dms);
     }
     if let Some(stat) = ctx.col_stats.and_then(|s| s.get(r)) {
-        let h = stat.shannon_entropy_bits.clamp(0.0, 4.321_928);
-        let delta_e_proxy = -((4.321_928 - h) * 1.4) * stat.occupancy.clamp(0.0, 1.0);
+        let delta_e_proxy = conservation_dms_proxy(stat.shannon_entropy_bits, stat.occupancy);
         dms_sensitivity_rgba(delta_e_proxy)
     } else {
         UNANNOTATED_QUALITY_RGBA

@@ -53,12 +53,11 @@ pub(super) fn segment_construct_domains_domak_3d(
     if n < MIN_DOMAK_MAPPED_ATOMS {
         return Vec::new();
     }
-    let (end_hist, start_hist, coord_8a, total_contacts) =
-        compute_domak_contact_histograms(&mapped);
-    if total_contacts == 0 {
+    let (coord_8a, contact_pairs) = compute_domak_contact_pairs_and_coord(&mapped);
+    if contact_pairs.is_empty() {
         return Vec::new();
     }
-    let cuts = select_non_overlapping_domak_cuts(n, &end_hist, &start_hist, total_contacts);
+    let cuts = select_recursive_domak_cuts(n, &contact_pairs);
     if cuts.is_empty() {
         return Vec::new();
     }
@@ -117,32 +116,45 @@ fn collect_mapped_globular_atoms(
     out
 }
 
-fn compute_domak_contact_histograms(
+#[inline]
+fn record_domak_pair(
     mapped: &[MappedGlobularAtom],
-) -> (Vec<u32>, Vec<u32>, Vec<u16>, u32) {
+    i: usize,
+    j: usize,
+    cutoff_sq: f32,
+    coord_8a: &mut [u16],
+    contact_pairs: &mut Vec<(usize, usize)>,
+) {
+    if dist_sq(mapped[i].ca, mapped[j].ca) <= cutoff_sq {
+        coord_8a[i] = coord_8a[i].saturating_add(1);
+        coord_8a[j] = coord_8a[j].saturating_add(1);
+        let pos_sep = usize::from(
+            mapped[j]
+                .construct_pos1
+                .get()
+                .saturating_sub(mapped[i].construct_pos1.get()),
+        );
+        if pos_sep >= DOMAK_MIN_SEQ_SEP {
+            contact_pairs.push((i, j));
+        }
+    }
+}
+
+fn compute_domak_contact_pairs_and_coord(
+    mapped: &[MappedGlobularAtom],
+) -> (Vec<u16>, Vec<(usize, usize)>) {
     let n = mapped.len();
-    let mut end_hist = vec![0u32; n];
-    let mut start_hist = vec![0u32; n];
     let mut coord_8a = vec![0u16; n];
-    let mut total_contacts = 0u32;
+    let mut contact_pairs = Vec::with_capacity(n.saturating_mul(4));
     let cutoff_sq = DOMAK_CA_CUTOFF_A * DOMAK_CA_CUTOFF_A;
 
     if n < CA_BLOCK_MIN_CHAIN_LEN {
         for i in 0..n {
-            let ca_i = mapped[i].ca;
             for j in (i + 1)..n {
-                if dist_sq(ca_i, mapped[j].ca) <= cutoff_sq {
-                    coord_8a[i] = coord_8a[i].saturating_add(1);
-                    coord_8a[j] = coord_8a[j].saturating_add(1);
-                    if j - i >= DOMAK_MIN_SEQ_SEP {
-                        start_hist[i] += 1;
-                        end_hist[j] += 1;
-                        total_contacts += 1;
-                    }
-                }
+                record_domak_pair(mapped, i, j, cutoff_sq, &mut coord_8a, &mut contact_pairs);
             }
         }
-        return (end_hist, start_hist, coord_8a, total_contacts);
+        return (coord_8a, contact_pairs);
     }
 
     let ca_blocks = CaBlockAabb::from_points_with(mapped, |m| m.ca);
@@ -156,48 +168,55 @@ fn compute_domak_contact_histograms(
             let j_start = (b * CA_BLOCK_LEN).max(i + 1);
             let j_end = ((b + 1) * CA_BLOCK_LEN).min(n);
             for j in j_start..j_end {
-                if dist_sq(ca_i, mapped[j].ca) <= cutoff_sq {
-                    coord_8a[i] = coord_8a[i].saturating_add(1);
-                    coord_8a[j] = coord_8a[j].saturating_add(1);
-                    if j - i >= DOMAK_MIN_SEQ_SEP {
-                        start_hist[i] += 1;
-                        end_hist[j] += 1;
-                        total_contacts += 1;
-                    }
-                }
+                record_domak_pair(mapped, i, j, cutoff_sq, &mut coord_8a, &mut contact_pairs);
             }
         }
     }
-    (end_hist, start_hist, coord_8a, total_contacts)
+    (coord_8a, contact_pairs)
 }
 
-fn select_non_overlapping_domak_cuts(
-    n: usize,
-    end_hist: &[u32],
-    start_hist: &[u32],
-    total_contacts: u32,
-) -> Vec<usize> {
-    if n < 2 * MIN_DOMAK_GLOBULE_ATOMS {
-        return Vec::new();
+fn find_best_domak_split_in_range(
+    lo: usize,
+    hi: usize,
+    contact_pairs: &[(usize, usize)],
+) -> Option<usize> {
+    let sub_len = hi.saturating_sub(lo);
+    if sub_len < 2 * MIN_DOMAK_GLOBULE_ATOMS {
+        return None;
     }
-    let mut prefix_aa = vec![0u32; n + 1];
-    for idx in 0..n {
+
+    let mut end_hist = vec![0u32; sub_len];
+    let mut start_hist = vec![0u32; sub_len];
+    let mut local_total = 0u32;
+    for &(i, j) in contact_pairs {
+        if i >= lo && j < hi {
+            start_hist[i - lo] += 1;
+            end_hist[j - lo] += 1;
+            local_total += 1;
+        }
+    }
+    if local_total == 0 {
+        return None;
+    }
+
+    let mut prefix_aa = vec![0u32; sub_len + 1];
+    for idx in 0..sub_len {
         prefix_aa[idx + 1] = prefix_aa[idx] + end_hist[idx];
     }
-    let mut suffix_bb = vec![0u32; n + 1];
-    for idx in (0..n).rev() {
+    let mut suffix_bb = vec![0u32; sub_len + 1];
+    for idx in (0..sub_len).rev() {
         suffix_bb[idx] = suffix_bb[idx + 1] + start_hist[idx];
     }
 
     let k_lo = MIN_DOMAK_GLOBULE_ATOMS;
-    let k_hi = n - MIN_DOMAK_GLOBULE_ATOMS;
-    let mut scores = vec![0.0f64; n];
-    let mut n_ab_vec = vec![u32::MAX; n];
-    let mut valid = vec![false; n];
+    let k_hi = sub_len - MIN_DOMAK_GLOBULE_ATOMS;
+    let mut scores = vec![0.0f64; sub_len];
+    let mut n_ab_vec = vec![u32::MAX; sub_len];
+    let mut valid = vec![false; sub_len];
     for k in k_lo..=k_hi {
         let n_aa = prefix_aa[k];
         let n_bb = suffix_bb[k];
-        let n_ab = total_contacts.saturating_sub(n_aa + n_bb);
+        let n_ab = local_total.saturating_sub(n_aa + n_bb);
         let eff_ab = f64::from(n_ab.max(1));
         let s_k = (f64::from(n_aa) * f64::from(n_bb)) / (eff_ab * eff_ab);
         scores[k] = s_k;
@@ -205,7 +224,7 @@ fn select_non_overlapping_domak_cuts(
         valid[k] = n_ab <= DOMAK_MAX_INTER_CONTACTS && s_k >= DOMAK_MIN_SPLIT_SCORE;
     }
 
-    let mut interval_peaks: Vec<CandidateDomakCut> = Vec::new();
+    let mut best_cand: Option<CandidateDomakCut> = None;
     let mut cursor = k_lo;
     while cursor <= k_hi {
         if !valid[cursor] {
@@ -218,27 +237,35 @@ fn select_non_overlapping_domak_cuts(
         }
         let run_end = cursor - 1;
         if let Some(cand) = select_contiguous_run_cut(run_start, run_end, &scores, &n_ab_vec) {
-            interval_peaks.push(cand);
+            let replace = best_cand.is_none_or(|prev| {
+                cand.peak_score
+                    .total_cmp(&prev.peak_score)
+                    .then_with(|| prev.cut_idx.cmp(&cand.cut_idx))
+                    .is_gt()
+            });
+            if replace {
+                best_cand = Some(cand);
+            }
         }
     }
+    best_cand.map(|c| lo + c.cut_idx)
+}
 
-    interval_peaks.sort_by(|a, b| {
-        b.peak_score
-            .total_cmp(&a.peak_score)
-            .then_with(|| a.cut_idx.cmp(&b.cut_idx))
-    });
-
-    let mut accepted: Vec<usize> = Vec::new();
-    for cand in interval_peaks {
-        if accepted
-            .iter()
-            .all(|&prev| prev.abs_diff(cand.cut_idx) >= MIN_DOMAK_GLOBULE_ATOMS)
-        {
-            accepted.push(cand.cut_idx);
+fn select_recursive_domak_cuts(n: usize, contact_pairs: &[(usize, usize)]) -> Vec<usize> {
+    if n < 2 * MIN_DOMAK_GLOBULE_ATOMS {
+        return Vec::new();
+    }
+    let mut cuts = Vec::new();
+    let mut stack = vec![(0usize, n)];
+    while let Some((lo, hi)) = stack.pop() {
+        if let Some(cut_abs) = find_best_domak_split_in_range(lo, hi, contact_pairs) {
+            cuts.push(cut_abs);
+            stack.push((lo, cut_abs));
+            stack.push((cut_abs, hi));
         }
     }
-    accepted.sort_unstable();
-    accepted
+    cuts.sort_unstable();
+    cuts
 }
 
 fn select_contiguous_run_cut(
@@ -369,5 +396,59 @@ fn project_domak_cuts_to_construct_domains(
         Vec::new()
     } else {
         domains
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_atom(ca: [f32; 3], pos1: u16) -> MappedGlobularAtom {
+        MappedGlobularAtom {
+            ca,
+            construct_pos1: ConstructPos1::new(pos1).expect("pos1 > 0"),
+            is_ss_core_candidate: true,
+        }
+    }
+
+    #[test]
+    fn test_domak_binary_recursive_splits_three_globules_with_bridging_contacts() {
+        // Construct 3 globules of 90 atoms each (total 270):
+        // - G1 (0..90), G2 (90..180), G3 (180..270)
+        // - Each globule has dense internal contacts (250+ pairs)
+        // - G1-G3 has 6 bridging contacts, G2-G3 has 6 bridging contacts, G1-G2 has 0 contacts:
+        //   At root, cut at k=180 sees n_ab = 6 + 6 = 12 > DOMAK_MAX_INTER_CONTACTS (8), so a
+        //   single-pass scanner misses k=180! Binary recursive DOMAK splits k=90 (n_ab=6 <= 8)
+        //   first, then recurses on [90..270) where G1 is excluded and n_ab(180)=6 <= 8, finding
+        //   both cuts [90, 180].
+        let mut pairs = Vec::new();
+        for base in [0usize, 90, 180] {
+            for i in base..(base + 90) {
+                for j in (i + 5)..(base + 90).min(i + 12) {
+                    pairs.push((i, j));
+                }
+            }
+        }
+        for k in 0..6 {
+            pairs.push((10 + k, 200 + k)); // G1-G3: 6 contacts
+            pairs.push((110 + k, 220 + k)); // G2-G3: 6 contacts
+        }
+        let cuts = select_recursive_domak_cuts(270, &pairs);
+        assert_eq!(cuts, vec![90, 180]);
+    }
+
+    #[test]
+    fn test_domak_contact_seq_sep_uses_construct_pos1_over_filtered_indices() {
+        // Two mapped atoms adjacent in `mapped` (i=0, j=1, so j - i == 1 < 5)
+        // whose construct_pos1 are 10 and 16 (sep = 6 >= DOMAK_MIN_SEQ_SEP = 5)
+        // MUST be counted as a non-local DOMAK contact, whereas pos1=10 and pos1=13 (sep=3) must not.
+        let mapped = [
+            mk_atom([0.0, 0.0, 0.0], 10),
+            mk_atom([2.0, 0.0, 0.0], 13),
+            mk_atom([4.0, 0.0, 0.0], 16),
+        ];
+        let (coord_8a, pairs) = compute_domak_contact_pairs_and_coord(&mapped);
+        assert_eq!(coord_8a, vec![2, 2, 2]);
+        assert_eq!(pairs, vec![(0, 2)]);
     }
 }

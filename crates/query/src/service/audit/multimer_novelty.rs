@@ -290,14 +290,12 @@ impl<S: VaultStorage> VaultService<S> {
                         let ra = crate::colabfold::resolve_operon_numeric_id(
                             meta.accession_rank(w[0]),
                             acc_a.as_deref().unwrap_or(""),
-                        )
-                        .unwrap_or_else(|| u64::from(w[0].get()));
+                        );
                         let rb = crate::colabfold::resolve_operon_numeric_id(
                             meta.accession_rank(w[1]),
                             acc_b.as_deref().unwrap_or(""),
-                        )
-                        .unwrap_or_else(|| u64::from(w[1].get()));
-                        ra.abs_diff(rb) <= 10 || w[0].get().abs_diff(w[1].get()) <= 10
+                        );
+                        ra.zip(rb).is_some_and(|(a, b)| a.abs_diff(b) <= 10)
                     })
             })
             .count();
@@ -455,15 +453,27 @@ impl<S: VaultStorage> VaultService<S> {
             collect_bipartite_shared_pdb_assemblies(parsed_chains, per_chain_hits, p3d_opt);
 
         if let Some(top) = shared.first() {
+            let min_pct_id_1d = top
+                .subunit_mappings
+                .iter()
+                .map(|m| m.pct_id_1d)
+                .min()
+                .unwrap_or(0);
+            let min_cov_query = top
+                .subunit_mappings
+                .iter()
+                .map(|m| m.cov_query)
+                .min()
+                .unwrap_or(0);
             if top.subunit_mappings.len() == num_chains
-                && top.max_pct_id_1d >= 70
-                && top.max_cov_query >= 80
+                && min_pct_id_1d >= 70
+                && min_cov_query >= 80
             {
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::AlreadySolved,
                     novelty_note: format!(
-                        "Experimental PDB co-complex {} already spans all {} chains at {}% max sequence identity ({}% query coverage).",
-                        top.pdb_id, num_chains, top.max_pct_id_1d, top.max_cov_query
+                        "Experimental PDB co-complex {} already spans all {} chains at >= {}% sequence identity (>= {}% query coverage).",
+                        top.pdb_id, num_chains, min_pct_id_1d, min_cov_query
                     ),
                     shared_pdb_assemblies: shared,
                     paralog_competition_diagnostics,
@@ -870,10 +880,26 @@ fn collect_bipartite_shared_pdb_assemblies(
         }
     }
 
+    let min_id = |asm: &SharedPdbAssemblyDto| {
+        asm.subunit_mappings
+            .iter()
+            .map(|m| m.pct_id_1d)
+            .min()
+            .unwrap_or(0)
+    };
+    let min_cov = |asm: &SharedPdbAssemblyDto| {
+        asm.subunit_mappings
+            .iter()
+            .map(|m| m.cov_query)
+            .min()
+            .unwrap_or(0)
+    };
     shared.sort_by(|a, b| {
         b.subunit_mappings
             .len()
             .cmp(&a.subunit_mappings.len())
+            .then_with(|| min_id(b).cmp(&min_id(a)))
+            .then_with(|| min_cov(b).cmp(&min_cov(a)))
             .then_with(|| b.max_pct_id_1d.cmp(&a.max_pct_id_1d))
             .then_with(|| b.max_cov_query.cmp(&a.max_cov_query))
             .then_with(|| b.max_tm_score.total_cmp(&a.max_tm_score))

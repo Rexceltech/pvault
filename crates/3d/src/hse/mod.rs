@@ -59,7 +59,7 @@ pub use self::rescue::{
 pub use self::sap_electrostatics::mark_interchain_3d_interface_pair;
 pub use self::workbench_profile::{
     WorkbenchHotspotItemDto, WorkbenchSpatialProfileInput, WorkbenchSpatialProfileReport,
-    compute_workbench_spatial_profile,
+    compute_workbench_spatial_profile, conservation_dms_proxy,
 };
 
 #[inline]

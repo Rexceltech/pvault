@@ -272,6 +272,7 @@ proptest! {
                     || a.coord_10a != b.coord_10a
                     || a.hse_up != b.hse_up
                     || a.hse_down != b.hse_down
+                    || a.cys_redox_state != b.cys_redox_state
             });
         let sap_tol = if any_boundary_crossed { 1.5 } else { 0.05 };
         for (i, (h1, h2)) in hot1.iter().zip(hot2.iter()).enumerate() {

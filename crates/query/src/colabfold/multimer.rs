@@ -43,6 +43,7 @@ struct ChainTaxCandidate {
     seq_id: SeqId,
     cluster_id: ClusterId,
     pct_id: u8,
+    has_operon_id: bool,
     acc_rank: u64,
 }
 
@@ -778,28 +779,26 @@ fn resolve_hit_seed_credit_candidate(
     if let Some(ex_sid) = header_exact_sid
         && meta.seq_id_range().contains(&ex_sid.get())
     {
-        let acc_rank = u64::from(meta_index.accession_rank(ex_sid).unwrap_or(ex_sid.get()));
+        let raw_rank = meta_index.accession_rank(ex_sid);
         return Some(ChainTaxCandidate {
             seq_id: ex_sid,
             cluster_id,
             pct_id: 100,
-            acc_rank,
+            has_operon_id: raw_rank.is_some(),
+            acc_rank: u64::from(raw_rank.unwrap_or(0)),
         });
     }
     if hit_qid >= 95
         && hit_qcov >= 80
         && let Some(cent_sid) = SeqId::new(meta.first_seq_id)
     {
-        let acc_rank = u64::from(
-            meta_index
-                .accession_rank(cent_sid)
-                .unwrap_or(cent_sid.get()),
-        );
+        let raw_rank = meta_index.accession_rank(cent_sid);
         return Some(ChainTaxCandidate {
             seq_id: cent_sid,
             cluster_id,
             pct_id: u8::try_from(hit_qid.min(100)).unwrap_or(100),
-            acc_rank,
+            has_operon_id: raw_rank.is_some(),
+            acc_rank: u64::from(raw_rank.unwrap_or(0)),
         });
     }
     None
@@ -913,7 +912,7 @@ fn build_chain_tax_csr_from_input(
             if matches!(taxon_kind, ClassifiedMemberTaxon::Excluded) {
                 continue;
             }
-            let acc_rank = u64::from(meta_index.accession_rank(seq_id).unwrap_or(raw_id));
+            let raw_rank = meta_index.accession_rank(seq_id);
             buckets.record(
                 taxon_kind,
                 is_primary,
@@ -921,7 +920,8 @@ fn build_chain_tax_csr_from_input(
                     seq_id,
                     cluster_id: hit.cluster_id,
                     pct_id: composite_qid,
-                    acc_rank,
+                    has_operon_id: raw_rank.is_some(),
+                    acc_rank: u64::from(raw_rank.unwrap_or(0)),
                 },
             );
         }
@@ -947,8 +947,7 @@ fn build_chain_tax_csr_from_input(
 fn is_tuple_operon_proximal(tuple: &[ChainTaxCandidate]) -> bool {
     tuple.len() >= 2
         && tuple.windows(2).all(|w| {
-            w[0].acc_rank.abs_diff(w[1].acc_rank) <= 10
-                || w[0].seq_id.get().abs_diff(w[1].seq_id.get()) <= 10
+            w[0].has_operon_id && w[1].has_operon_id && w[0].acc_rank.abs_diff(w[1].acc_rank) <= 10
         })
 }
 
@@ -1074,13 +1073,23 @@ fn intersect_species_paralog_tuples(
             dst.clear();
             dst.reserve(src.len());
             for &cand in src {
-                let raw_rank = u32::try_from(cand.acc_rank).ok();
-                let acc_rank = meta_index
+                let raw_rank = cand
+                    .has_operon_id
+                    .then(|| u32::try_from(cand.acc_rank).ok())
+                    .flatten();
+                let resolved = meta_index
                     .get_accession(cand.seq_id)
                     .ok()
-                    .and_then(|acc| resolve_operon_numeric_id(raw_rank, &acc))
-                    .unwrap_or(cand.acc_rank);
-                dst.push(ChainTaxCandidate { acc_rank, ..cand });
+                    .and_then(|acc| resolve_operon_numeric_id(raw_rank, &acc));
+                let (acc_rank, has_operon_id) = match resolved {
+                    Some(r) => (r, true),
+                    None => (cand.acc_rank, false),
+                };
+                dst.push(ChainTaxCandidate {
+                    has_operon_id,
+                    acc_rank,
+                    ..cand
+                });
             }
         }
         let active_refs: [&[ChainTaxCandidate]; MAX_PAIRING_CHAINS] =
@@ -1972,6 +1981,9 @@ fn extract_disjoint_operon_tuples(
     let mut current = [first_seed; MAX_PAIRING_CHAINS];
 
     for &seed in chain_lists[0] {
+        if !seed.has_operon_id {
+            continue;
+        }
         current[0] = seed;
         let mut total_rank_span = 0u64;
         let mut sum_pct = u32::from(seed.pct_id);
@@ -1987,7 +1999,7 @@ fn extract_disjoint_operon_tuples(
                         .iter()
                         .any(|assigned| assigned.seq_id == c.seq_id)
                 })
-                .filter(|c| c.acc_rank.abs_diff(prev_rank) <= max_delta_u64)
+                .filter(|c| c.has_operon_id && c.acc_rank.abs_diff(prev_rank) <= max_delta_u64)
                 .min_by(|a, b| {
                     a.acc_rank
                         .abs_diff(prev_rank)
@@ -2167,15 +2179,27 @@ fn select_best_identity_paralog_tuple(
                     .any(|assigned| assigned.seq_id == c.seq_id)
             })
             .max_by(|a, b| {
-                let dist_a = prev_rank.map_or(0, |pr| a.acc_rank.abs_diff(pr));
-                let dist_b = prev_rank.map_or(0, |pr| b.acc_rank.abs_diff(pr));
+                let dist_a = prev_rank.map_or(0, |pr| {
+                    if a.has_operon_id {
+                        a.acc_rank.abs_diff(pr)
+                    } else {
+                        u64::MAX
+                    }
+                });
+                let dist_b = prev_rank.map_or(0, |pr| {
+                    if b.has_operon_id {
+                        b.acc_rank.abs_diff(pr)
+                    } else {
+                        u64::MAX
+                    }
+                });
                 a.pct_id
                     .cmp(&b.pct_id)
                     .then_with(|| dist_b.cmp(&dist_a))
                     .then_with(|| b.seq_id.get().cmp(&a.seq_id.get()))
             })?;
         sum_pct += u32::from(best.pct_id);
-        prev_rank = Some(best.acc_rank);
+        prev_rank = best.has_operon_id.then_some(best.acc_rank);
         chosen[chain_idx] = best;
     }
     Some(sum_pct)
@@ -2261,6 +2285,7 @@ mod tests {
             seq_id: SeqId::new(10).unwrap(),
             cluster_id: cid,
             pct_id: 90,
+            has_operon_id: true,
             acc_rank: 100,
         }];
         // Chain 1 picks SeqId(11) at rank 101
@@ -2268,6 +2293,7 @@ mod tests {
             seq_id: SeqId::new(11).unwrap(),
             cluster_id: cid,
             pct_id: 88,
+            has_operon_id: true,
             acc_rank: 101,
         }];
         // Chain 2 has both SeqId(11) at rank 101 (already used by Chain 1!) and SeqId(12) at rank 102
@@ -2276,12 +2302,14 @@ mod tests {
                 seq_id: SeqId::new(11).unwrap(),
                 cluster_id: cid,
                 pct_id: 95,
+                has_operon_id: true,
                 acc_rank: 101,
             },
             ChainTaxCandidate {
                 seq_id: SeqId::new(12).unwrap(),
                 cluster_id: cid,
                 pct_id: 85,
+                has_operon_id: true,
                 acc_rank: 102,
             },
         ];
@@ -2316,6 +2344,7 @@ mod tests {
             seq_id: SeqId::new(1).unwrap(),
             cluster_id: cid,
             pct_id: 95,
+            has_operon_id: true,
             acc_rank: 100,
         }];
         // SeqId(2) is operon-proximal (acc_rank 101, dist 1) with pct_id 80;
@@ -2326,12 +2355,14 @@ mod tests {
                 seq_id: SeqId::new(2).unwrap(),
                 cluster_id: cid,
                 pct_id: 80,
+                has_operon_id: true,
                 acc_rank: 101,
             },
             ChainTaxCandidate {
                 seq_id: SeqId::new(3).unwrap(),
                 cluster_id: cid,
                 pct_id: 83,
+                has_operon_id: true,
                 acc_rank: 500,
             },
         ];
@@ -2342,18 +2373,21 @@ mod tests {
                 seq_id: SeqId::new(3).unwrap(),
                 cluster_id: cid,
                 pct_id: 90,
+                has_operon_id: true,
                 acc_rank: 500,
             },
             ChainTaxCandidate {
                 seq_id: SeqId::new(4).unwrap(),
                 cluster_id: cid,
                 pct_id: 84,
+                has_operon_id: true,
                 acc_rank: 502,
             },
             ChainTaxCandidate {
                 seq_id: SeqId::new(5).unwrap(),
                 cluster_id: cid,
                 pct_id: 84,
+                has_operon_id: true,
                 acc_rank: 900,
             },
         ];
@@ -2384,12 +2418,14 @@ mod tests {
                 seq_id: SeqId::new(10).unwrap(),
                 cluster_id: cid,
                 pct_id: 90,
+                has_operon_id: true,
                 acc_rank: 100,
             },
             ChainTaxCandidate {
                 seq_id: SeqId::new(20).unwrap(),
                 cluster_id: cid,
                 pct_id: 82,
+                has_operon_id: true,
                 acc_rank: 500,
             },
         ];
@@ -2398,12 +2434,14 @@ mod tests {
                 seq_id: SeqId::new(11).unwrap(),
                 cluster_id: cid,
                 pct_id: 88,
+                has_operon_id: true,
                 acc_rank: 101,
             },
             ChainTaxCandidate {
                 seq_id: SeqId::new(21).unwrap(),
                 cluster_id: cid,
                 pct_id: 80,
+                has_operon_id: true,
                 acc_rank: 502,
             },
         ];
@@ -2433,12 +2471,14 @@ mod tests {
             seq_id: SeqId::new(30).unwrap(),
             cluster_id: cid,
             pct_id: 91,
+            has_operon_id: true,
             acc_rank: 100,
         }];
         let euk_c1 = [ChainTaxCandidate {
             seq_id: SeqId::new(31).unwrap(),
             cluster_id: cid,
             pct_id: 89,
+            has_operon_id: true,
             acc_rank: 9_000,
         }];
         let euk_lists: [&[ChainTaxCandidate]; 2] = [&euk_c0, &euk_c1];

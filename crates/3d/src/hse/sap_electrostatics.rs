@@ -13,7 +13,7 @@ use super::propka_pi::compute_propka_lite_3d_pi;
 use crate::nerf::{BackboneResidueAtoms, PolymerGapRun, dot, sub};
 use crate::state3di::{CA_BLOCK_LEN, CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb, resolve_residue_cb};
 use pvault_core::BLACK_MOULD_SHIFTED_HYDROPHOBICITY;
-use pvault_core::types::{ModelAtom, Residue};
+use pvault_core::types::{ModelAtom, Residue, polymer_sep_slice};
 
 pub(super) struct SapAndElectrostaticsOutcome {
     pub(super) sap_scores: Vec<f32>,
@@ -46,7 +46,7 @@ const fn formal_charge_ph74(res: Residue) -> f32 {
 }
 
 #[inline]
-fn exposed_hydro_for_residue(aa_idx: usize, hse_up: u8) -> f32 {
+pub(super) fn exposed_hydro_for_residue(aa_idx: usize, hse_up: u8) -> f32 {
     if aa_idx >= 20 {
         return 0.0;
     }
@@ -152,6 +152,54 @@ fn init_per_residue_sap_state(
     }
 }
 
+pub(super) struct SapPhiProfileOutcome {
+    pub(super) sap_scores: Vec<f32>,
+    pub(super) phi_15a: Vec<f32>,
+    pub(super) charges: Vec<f32>,
+    pub(super) salt_bridges: Vec<u8>,
+    pub(super) structured_flags: Vec<bool>,
+    pub(super) resolved_cbs: Vec<[f32; 3]>,
+    pub(super) folded_surface_residues_count: u16,
+}
+
+pub(super) fn compute_sap_and_phi_profile(
+    input: &HseSapInput<'_>,
+    seq: &[Residue],
+    frames: &[ResidueHseFrame],
+    cys_states: &[Option<CysRedoxState>],
+    has_metal_cys: bool,
+) -> SapPhiProfileOutcome {
+    let n = frames.len();
+    let len = n.min(seq.len());
+    let mut st = init_per_residue_sap_state(input, seq, frames, cys_states, has_metal_cys, n);
+    accumulate_sap_and_debye_pairs(&mut SapDebyePairBuffers {
+        frames: &frames[..len],
+        resolved_cbs: &st.resolved_cbs,
+        structured_flags: &st.structured_flags,
+        exposed_hydro: &st.exposed_hydro,
+        charges: &st.charges,
+        sap: &mut st.sap,
+        phi: &mut st.phi,
+        salt_bridges: &mut st.salt_bridges,
+    });
+    clear_masked_sap_scores(
+        &mut st.sap[..len],
+        &frames[..len],
+        &st.sap_globular_flags,
+        cys_states,
+        has_metal_cys,
+    );
+    SapPhiProfileOutcome {
+        sap_scores: st.sap,
+        phi_15a: st.phi,
+        charges: st.charges,
+        salt_bridges: st.salt_bridges,
+        structured_flags: st.structured_flags,
+        resolved_cbs: st.resolved_cbs,
+        folded_surface_residues_count: st.folded_surface_residues_count,
+    }
+}
+
 pub(super) fn compute_sap_and_electrostatics(
     input: &HseSapInput<'_>,
     frames: &[ResidueHseFrame],
@@ -177,33 +225,15 @@ pub(super) fn compute_sap_and_electrostatics(
         };
     };
     let len = n.min(seq.len());
-    let mut st = init_per_residue_sap_state(input, seq, frames, cys_states, has_metal_cys, n);
-
-    accumulate_sap_and_debye_pairs(&mut SapDebyePairBuffers {
-        frames: &frames[..len],
-        resolved_cbs: &st.resolved_cbs,
-        structured_flags: &st.structured_flags,
-        exposed_hydro: &st.exposed_hydro,
-        charges: &st.charges,
-        sap: &mut st.sap,
-        phi: &mut st.phi,
-        salt_bridges: &mut st.salt_bridges,
-    });
-    clear_masked_sap_scores(
-        &mut st.sap[..len],
-        &frames[..len],
-        &st.sap_globular_flags,
-        cys_states,
-        has_metal_cys,
-    );
+    let sap_phi = compute_sap_and_phi_profile(input, seq, frames, cys_states, has_metal_cys);
 
     let dipole_outcome = collect_electrostatic_patches_and_dipole(&ElectrostaticPatchDipoleInput {
-        resolved_cbs: &st.resolved_cbs,
+        resolved_cbs: &sap_phi.resolved_cbs,
         frames: &frames[..len],
         seq: &seq[..len],
-        charges: &st.charges,
-        phi: &st.phi,
-        structured_flags: &st.structured_flags,
+        charges: &sap_phi.charges,
+        phi: &sap_phi.phi_15a,
+        structured_flags: &sap_phi.structured_flags,
         quaternary_interface_mask: input.quaternary_interface_mask,
         topology_exclude_mask: input.topology_exclude_mask,
         polymer_gap_runs: input.polymer_gap_runs,
@@ -213,22 +243,22 @@ pub(super) fn compute_sap_and_electrostatics(
         input,
         input.propka_domain,
         &frames[..len],
-        &st.structured_flags,
-        &st.salt_bridges,
+        &sap_phi.structured_flags,
+        &sap_phi.salt_bridges,
         cys_states,
     );
     let cropped_isoelectric_point_3d = compute_propka_lite_3d_pi(
         input,
         input.cropped_propka_domain,
         &frames[..len],
-        &st.structured_flags,
-        &st.salt_bridges,
+        &sap_phi.structured_flags,
+        &sap_phi.salt_bridges,
         cys_states,
     );
 
     SapAndElectrostaticsOutcome {
-        sap_scores: st.sap,
-        folded_surface_residues_count: st.folded_surface_residues_count,
+        sap_scores: sap_phi.sap_scores,
+        folded_surface_residues_count: sap_phi.folded_surface_residues_count,
         electrostatic_patches: dipole_outcome.patches,
         electrostatic_patch_total_count: dipole_outcome.total_count,
         dipole_moment_debye: dipole_outcome.dipole_moment_debye,
@@ -423,6 +453,7 @@ fn segments_share_domak_packing(
     frames: &[ResidueHseFrame],
     structured_flags: &[bool],
     blocks: &[CaBlockAabb],
+    polymer_gap_runs: &[PolymerGapRun],
 ) -> bool {
     let n = frames.len();
     let ba_start = seg_a.start_idx / CA_BLOCK_LEN;
@@ -436,20 +467,27 @@ fn segments_share_domak_packing(
 
     for (ba, blk_a) in blocks.iter().enumerate().take(ba_end + 1).skip(ba_start) {
         let ia_lo = (ba * CA_BLOCK_LEN).max(seg_a.start_idx);
-        let ia_hi = ((ba + 1) * CA_BLOCK_LEN - 1).min(seg_a.end_idx).min(n - 1);
+        let ia_hi = ((ba + 1) * CA_BLOCK_LEN - 1)
+            .min(seg_a.end_idx)
+            .min(n.saturating_sub(1));
         for (bb, blk_b) in blocks.iter().enumerate().take(bb_end + 1).skip(bb_start) {
             if aabb_min_dist_sq(blk_a, blk_b) > DOMAK_CONTACT_DIST_SQ_MAX {
                 continue;
             }
             let ib_lo = (bb * CA_BLOCK_LEN).max(seg_b.start_idx);
-            let ib_hi = ((bb + 1) * CA_BLOCK_LEN - 1).min(seg_b.end_idx).min(n - 1);
+            let ib_hi = ((bb + 1) * CA_BLOCK_LEN - 1)
+                .min(seg_b.end_idx)
+                .min(n.saturating_sub(1));
             for i in ia_lo..=ia_hi {
                 if !structured_flags[i] {
                     continue;
                 }
                 let ca_i = frames[i].ca;
                 for j in ib_lo..=ib_hi {
-                    if !structured_flags[j] || j.abs_diff(i) < DOMAK_MIN_SEQ_SEP {
+                    if !structured_flags[j]
+                        || polymer_sep_slice(polymer_gap_runs, i.min(j), i.max(j))
+                            < DOMAK_MIN_SEQ_SEP
+                    {
                         continue;
                     }
                     let d = sub(frames[j].ca, ca_i);
@@ -475,6 +513,7 @@ fn merge_domak_packed_dipole_segments(
     segments: &mut [DipoleStructuredSegment],
     frames: &[ResidueHseFrame],
     structured_flags: &[bool],
+    polymer_gap_runs: &[PolymerGapRun],
     tagged_patches: &mut [(u16, ElectrostaticPatchDto<ModelAtom>)],
 ) {
     let k = segments.len();
@@ -514,6 +553,7 @@ fn merge_domak_packed_dipole_segments(
                 frames,
                 structured_flags,
                 &blocks,
+                polymer_gap_runs,
             ) {
                 let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
                 parent[hi] = lo;
@@ -655,6 +695,7 @@ fn collect_electrostatic_patches_and_dipole(
         &mut segments,
         input.frames,
         input.structured_flags,
+        input.polymer_gap_runs,
         &mut tagged_patches,
     );
 

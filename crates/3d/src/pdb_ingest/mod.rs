@@ -2966,4 +2966,83 @@ ATOM 15 O O . SER A . 12 ? 17.380 16.300 10.000 33.00 1
         assert_eq!(parsed_pdb.len(), 1);
         assert_eq!(parsed_pdb[0].full_chain_len, 185);
     }
+
+    #[test]
+    fn test_mmcif_trailing_asym_model_no_coalescence_and_hetatm_aa_separation() {
+        // Real wwPDB column order: auth_asym_id (col 15) and pdbx_PDB_model_num (col 16) appear AFTER
+        // auth_seq_id (col 14) and Cartn_z (col 11):
+        // - Chain A ends with HETATM SEP (label_seq_id = 2), followed by free non-polymer HETATM CYS
+        //   (label_seq_id = ., auth_asym_id = A, auth_seq_id = 200) which must NOT enter Chain A.
+        // - Chain B starts with SEP (label_seq_id = 2) and interleaves Model 1 & Model 2 for SEP 2 and
+        //   ALA 3 -> chains & NMR models sharing comp_id+seq_id must NEVER coalesce!
+        let cif = br"data_1COAT
+_entry.id 1COAT
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_seq_id
+_atom_site.auth_comp_id
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM   1  N N  . CYS A 1 ? 10.000 10.000 10.000 20.00 1 CYS A 1
+ATOM   2  C CA . CYS A 1 ? 11.458 10.000 10.000 20.00 1 CYS A 1
+ATOM   3  C C  . CYS A 1 ? 12.009 11.420 10.000 20.00 1 CYS A 1
+ATOM   4  O O  . CYS A 1 ? 11.251 12.390 10.000 20.00 1 CYS A 1
+HETATM 5  N N  . SEP A 2 ? 13.330 11.540 10.000 20.00 2 SEP A 1
+HETATM 6  C CA . SEP A 2 ? 13.980 12.840 10.000 20.00 2 SEP A 1
+HETATM 7  C C  . SEP A 2 ? 15.490 12.710 10.000 20.00 2 SEP A 1
+HETATM 8  O O  . SEP A 2 ? 16.050 11.620 10.000 20.00 2 SEP A 1
+HETATM 9  P P  . SEP A 2 ? 12.500 14.000 10.000 20.00 2 SEP A 1
+HETATM 10 N N  . CYS C . ? 50.000 50.000 50.000 25.00 200 CYS A 1
+HETATM 11 C CA . CYS C . ? 51.458 50.000 50.000 25.00 200 CYS A 1
+HETATM 12 C C  . CYS C . ? 52.009 51.420 50.000 25.00 200 CYS A 1
+HETATM 13 O O  . CYS C . ? 51.251 52.390 50.000 25.00 200 CYS A 1
+ATOM   14 N N  . SEP B 2 ? 30.000 10.000 10.000 20.00 2 SEP B 1
+ATOM   15 C CA . SEP B 2 ? 31.458 10.000 10.000 20.00 2 SEP B 1
+ATOM   16 C C  . SEP B 2 ? 32.009 11.420 10.000 20.00 2 SEP B 1
+ATOM   17 O O  . SEP B 2 ? 31.251 12.390 10.000 20.00 2 SEP B 1
+ATOM   18 N N  . SEP B 2 ? 90.000 90.000 90.000 20.00 2 SEP B 2
+ATOM   19 C CA . SEP B 2 ? 91.458 90.000 90.000 20.00 2 SEP B 2
+ATOM   20 C C  . SEP B 2 ? 92.009 91.420 90.000 20.00 2 SEP B 2
+ATOM   21 O O  . SEP B 2 ? 91.251 92.390 90.000 20.00 2 SEP B 2
+ATOM   22 N N  . ALA B 3 ? 33.330 11.540 10.000 20.00 3 ALA B 1
+ATOM   23 C CA . ALA B 3 ? 33.980 12.840 10.000 20.00 3 ALA B 1
+ATOM   24 C C  . ALA B 3 ? 35.490 12.710 10.000 20.00 3 ALA B 1
+ATOM   25 O O  . ALA B 3 ? 36.050 11.620 10.000 20.00 3 ALA B 1
+ATOM   26 N N  . ALA B 3 ? 93.330 91.540 90.000 20.00 3 ALA B 2
+ATOM   27 C CA . ALA B 3 ? 93.980 92.840 90.000 20.00 3 ALA B 2
+ATOM   28 C C  . ALA B 3 ? 95.490 92.710 90.000 20.00 3 ALA B 2
+ATOM   29 O O  . ALA B 3 ? 96.050 91.620 90.000 20.00 3 ALA B 2
+";
+        let chains = parse_mmcif_bytes(cif, Some("1coat.cif")).unwrap();
+        assert_eq!(chains.len(), 2, "Must parse Chain A and Chain B separately");
+        let chain_a = &chains[0];
+        assert_eq!(chain_a.primary_accession, "1COAT_A");
+        assert_eq!(chain_a.models.len(), 1);
+        // Only CYS(1) + modified polymer SEP(2) -> NOT free HETATM CYS(200)!
+        assert_eq!(chain_a.models[0].residues, vec![Residue::C, Residue::S]);
+
+        let chain_b = &chains[1];
+        assert_eq!(chain_b.primary_accession, "1COAT_B");
+        assert_eq!(
+            chain_b.models.len(),
+            2,
+            "Model 1 and Model 2 of Chain B sharing comp_id+seq_id must not coalesce"
+        );
+        assert_eq!(chain_b.models[0].residues, vec![Residue::S, Residue::A]);
+        assert_eq!(chain_b.models[1].residues, vec![Residue::S, Residue::A]);
+        assert!((chain_b.models[0].atoms[0].ca[0] - 31.458).abs() < 1e-3);
+        assert!((chain_b.models[1].atoms[0].ca[0] - 91.458).abs() < 1e-3);
+    }
 }

@@ -109,39 +109,69 @@ pub(super) struct ResidueHseFrame {
 }
 
 #[inline]
-pub(super) fn accumulate_hse_unmapped_span(
+pub(super) fn build_hse_frames(atoms: &[BackboneResidueAtoms]) -> Vec<ResidueHseFrame> {
+    (0..atoms.len())
+        .map(|i| ResidueHseFrame {
+            ca: atoms[i].ca,
+            unit_dir: compute_outward_sidechain_unit_vector(atoms, i),
+            up: 0,
+            down: 0,
+            c8: 0,
+        })
+        .collect()
+}
+
+#[inline]
+pub(super) fn accumulate_hse_span_with_hook<F>(
+    i: usize,
+    j_start: usize,
     frame_i: &mut ResidueHseFrame,
     tail_slice: &mut [ResidueHseFrame],
-) {
+    on_8a_pair: &mut F,
+) where
+    F: FnMut(usize, usize, f32, f32, f32),
+{
     let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
-    for frame_j in tail_slice {
+    for (offset, frame_j) in tail_slice.iter_mut().enumerate() {
+        let j = j_start + offset;
         let d = sub(frame_j.ca, frame_i.ca);
         let d_sq = dot(d, d);
         if d_sq > 100.0 || d_sq <= 1e-8 {
             continue;
         }
-        let up_i_inc = u8::from(dot(d, frame_i.unit_dir) >= 0.0);
+        let dot_i = dot(d, frame_i.unit_dir);
+        let up_i_inc = u8::from(dot_i >= 0.0);
         up_i = up_i.saturating_add(up_i_inc);
         down_i = down_i.saturating_add(1 - up_i_inc);
-        let up_j_inc = u8::from(dot(d, frame_j.unit_dir) <= 0.0);
+        let dot_j = -dot(d, frame_j.unit_dir);
+        let up_j_inc = u8::from(dot_j >= 0.0);
         frame_j.up = frame_j.up.saturating_add(up_j_inc);
         frame_j.down = frame_j.down.saturating_add(1 - up_j_inc);
         let is_8a = u8::from(d_sq <= 64.0);
         c8_i = c8_i.saturating_add(is_8a);
         frame_j.c8 = frame_j.c8.saturating_add(is_8a);
+        if d_sq <= 64.0 {
+            on_8a_pair(i, j, d_sq, dot_i, dot_j);
+        }
     }
     frame_i.up = up_i;
     frame_i.down = down_i;
     frame_i.c8 = c8_i;
 }
 
+/// Evaluates $10\text{ \AA}$ `HSE-up`/`HSE-down` and $8\text{ \AA}$ coordination counts in a single
+/// `CaBlockAabb`-pruned upper-triangle pass, invoking `on_8a_pair(i, j, d_sq, dot_i, dot_j)` for every
+/// $8\text{ \AA}$ neighbor pair (`d_sq <= 64.0`).
 #[inline]
-pub(super) fn accumulate_hse_and_coord_8a_unmapped(frames: &mut [ResidueHseFrame]) {
+pub(super) fn accumulate_hse_with_hook<F>(frames: &mut [ResidueHseFrame], mut on_8a_pair: F)
+where
+    F: FnMut(usize, usize, f32, f32, f32),
+{
     let n = frames.len();
     if n < CA_BLOCK_MIN_CHAIN_LEN {
         for i in 0..n {
             let (head, tail) = frames.split_at_mut(i + 1);
-            accumulate_hse_unmapped_span(&mut head[i], tail);
+            accumulate_hse_span_with_hook(i, i + 1, &mut head[i], tail, &mut on_8a_pair);
         }
         return;
     }
@@ -159,9 +189,20 @@ pub(super) fn accumulate_hse_and_coord_8a_unmapped(frames: &mut [ResidueHseFrame
             let j_end = ((b + 1) * CA_BLOCK_LEN).min(n);
             let rel_start = j_start - (i + 1);
             let rel_end = j_end - (i + 1);
-            accumulate_hse_unmapped_span(frame_i, &mut tail[rel_start..rel_end]);
+            accumulate_hse_span_with_hook(
+                i,
+                j_start,
+                frame_i,
+                &mut tail[rel_start..rel_end],
+                &mut on_8a_pair,
+            );
         }
     }
+}
+
+#[inline]
+pub(super) fn accumulate_hse_and_coord_8a_unmapped(frames: &mut [ResidueHseFrame]) {
+    accumulate_hse_with_hook(frames, |_, _, _, _, _| {});
 }
 
 pub(super) struct EntropyMappingBuffer {
@@ -174,13 +215,22 @@ pub(super) struct EntropyMappingBuffer {
     pub(super) var_sum: f32,
 }
 
+#[inline]
+pub(super) fn init_entropy_mapping(
+    n: usize,
+    col_entropies: Option<&[f32]>,
+) -> EntropyMappingBuffer {
+    init_entropy_mapping_with_mask(n, col_entropies, None)
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Chain length mapped_count <= 65535 < 2^24 is exact in IEEE-754 f32 mantissa"
 )]
-pub(super) fn init_entropy_mapping(
+pub(super) fn init_entropy_mapping_with_mask(
     n: usize,
     col_entropies: Option<&[f32]>,
+    mapped_mask: Option<&[bool]>,
 ) -> EntropyMappingBuffer {
     let Some(col_slice) = col_entropies else {
         return EntropyMappingBuffer {
@@ -201,7 +251,8 @@ pub(super) fn init_entropy_mapping(
     let mut sum_h = 0.0f32;
 
     for i in 0..n {
-        if let Some(raw) = col_slice.get(i).copied().filter(|h| h.is_finite()) {
+        let mask_ok = mapped_mask.is_none_or(|m| m.get(i).copied().unwrap_or(false));
+        if mask_ok && let Some(raw) = col_slice.get(i).copied().filter(|h| h.is_finite()) {
             let h = raw.clamp(0.0, 4.321_928);
             entropies.push(h);
             has_h.push(true);
@@ -237,58 +288,32 @@ pub(super) fn init_entropy_mapping(
 }
 
 #[inline]
-pub(super) fn accumulate_hse_mapped_span(
+pub(super) fn accumulate_entropy_8a_pair(
     i: usize,
-    j_start: usize,
-    frame_i: &mut ResidueHseFrame,
-    tail_slice: &mut [ResidueHseFrame],
+    j: usize,
+    d_sq: f32,
     map_buf: &mut EntropyMappingBuffer,
     moran_acc: &mut (f32, f32),
 ) {
-    let (h_i, dh_i, i_mapped) = (
-        map_buf.entropies[i],
-        map_buf.entropies[i] - map_buf.mean_h,
-        map_buf.has_h[i],
-    );
-    let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
-    for (offset, frame_j) in tail_slice.iter_mut().enumerate() {
-        let j = j_start + offset;
-        let d = sub(frame_j.ca, frame_i.ca);
-        let d_sq = dot(d, d);
-        if d_sq > 100.0 || d_sq <= 1e-8 {
-            continue;
+    let i_mapped = map_buf.has_h[i];
+    let j_mapped = map_buf.has_h[j];
+    if i_mapped || j_mapped {
+        let w = (-d_sq / 36.0).exp();
+        let h_i = map_buf.entropies[i];
+        let h_j = map_buf.entropies[j];
+        if j_mapped {
+            map_buf.weighted_h_sum[i] += w * h_j;
+            map_buf.weight_sum[i] += w;
         }
-        let up_i_inc = u8::from(dot(d, frame_i.unit_dir) >= 0.0);
-        up_i = up_i.saturating_add(up_i_inc);
-        down_i = down_i.saturating_add(1 - up_i_inc);
-        let up_j_inc = u8::from(dot(d, frame_j.unit_dir) <= 0.0);
-        frame_j.up = frame_j.up.saturating_add(up_j_inc);
-        frame_j.down = frame_j.down.saturating_add(1 - up_j_inc);
-        if d_sq <= 64.0 {
-            c8_i = c8_i.saturating_add(1);
-            frame_j.c8 = frame_j.c8.saturating_add(1);
-            let j_mapped = map_buf.has_h[j];
-            if i_mapped || j_mapped {
-                let w = (-d_sq / 36.0).exp();
-                let h_j = map_buf.entropies[j];
-                if j_mapped {
-                    map_buf.weighted_h_sum[i] += w * h_j;
-                    map_buf.weight_sum[i] += w;
-                }
-                if i_mapped {
-                    map_buf.weighted_h_sum[j] += w * h_i;
-                    map_buf.weight_sum[j] += w;
-                }
-                if i_mapped && j_mapped {
-                    moran_acc.0 += 2.0 * w * dh_i * (h_j - map_buf.mean_h);
-                    moran_acc.1 += 2.0 * w;
-                }
-            }
+        if i_mapped {
+            map_buf.weighted_h_sum[j] += w * h_i;
+            map_buf.weight_sum[j] += w;
+        }
+        if i_mapped && j_mapped {
+            moran_acc.0 += 2.0 * w * (h_i - map_buf.mean_h) * (h_j - map_buf.mean_h);
+            moran_acc.1 += 2.0 * w;
         }
     }
-    frame_i.up = up_i;
-    frame_i.down = down_i;
-    frame_i.c8 = c8_i;
 }
 
 #[inline]
@@ -296,44 +321,18 @@ pub(super) fn accumulate_hse_and_coord_8a_mapped(
     frames: &mut [ResidueHseFrame],
     map_buf: &mut EntropyMappingBuffer,
 ) -> (f32, f32) {
-    let n = frames.len();
     let mut moran_acc = (0.0f32, 0.0f32);
-    if n < CA_BLOCK_MIN_CHAIN_LEN {
-        for i in 0..n {
-            let (head, tail) = frames.split_at_mut(i + 1);
-            accumulate_hse_mapped_span(i, i + 1, &mut head[i], tail, map_buf, &mut moran_acc);
-        }
-        return moran_acc;
-    }
-
-    let blocks = CaBlockAabb::from_points_with(frames, |f| f.ca);
-    for i in 0..n {
-        let (head, tail) = frames.split_at_mut(i + 1);
-        let frame_i = &mut head[i];
-        let start_blk = (i + 1) / CA_BLOCK_LEN;
-        for (b, blk) in blocks.iter().enumerate().skip(start_blk) {
-            if blk.min_dist_sq_to_point(frame_i.ca) > 100.0 {
-                continue;
-            }
-            let j_start = (b * CA_BLOCK_LEN).max(i + 1);
-            let j_end = ((b + 1) * CA_BLOCK_LEN).min(n);
-            let rel_start = j_start - (i + 1);
-            let rel_end = j_end - (i + 1);
-            accumulate_hse_mapped_span(
-                i,
-                j_start,
-                frame_i,
-                &mut tail[rel_start..rel_end],
-                map_buf,
-                &mut moran_acc,
-            );
-        }
-    }
+    accumulate_hse_with_hook(frames, |i, j, d_sq, _, _| {
+        accumulate_entropy_8a_pair(i, j, d_sq, map_buf, &mut moran_acc);
+    });
     moran_acc
 }
 
 #[inline]
-fn resolve_residue_entropies(map_buf: &EntropyMappingBuffer, i: usize) -> (f32, f32, bool) {
+pub(super) fn resolve_residue_entropies(
+    map_buf: &EntropyMappingBuffer,
+    i: usize,
+) -> (f32, f32, bool) {
     if map_buf.mapped_count == 0 {
         (2.30, 2.30, false)
     } else {
@@ -600,15 +599,7 @@ pub fn compute_spatial_conservation_hse_sap_in<S>(
     };
     let input = &canon_input;
 
-    let mut frames: Vec<ResidueHseFrame> = (0..n)
-        .map(|i| ResidueHseFrame {
-            ca: atoms[i].ca,
-            unit_dir: compute_outward_sidechain_unit_vector(atoms, i),
-            up: 0,
-            down: 0,
-            c8: 0,
-        })
-        .collect();
+    let mut frames = build_hse_frames(atoms);
     let mut map_buf = init_entropy_mapping(n, input.col_entropies);
 
     let (moran_num, moran_w_sum) = if map_buf.mapped_count == 0 {

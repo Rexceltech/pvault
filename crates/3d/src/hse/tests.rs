@@ -1,6 +1,6 @@
 use super::exposure::{
-    ResidueHseFrame, accumulate_hse_and_coord_8a_mapped, accumulate_hse_and_coord_8a_unmapped,
-    accumulate_hse_mapped_span, accumulate_hse_unmapped_span, init_entropy_mapping,
+    ResidueHseFrame, accumulate_entropy_8a_pair, accumulate_hse_and_coord_8a_mapped,
+    accumulate_hse_and_coord_8a_unmapped, accumulate_hse_span_with_hook, init_entropy_mapping,
 };
 use super::*;
 use crate::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
@@ -126,7 +126,7 @@ fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
         accumulate_hse_and_coord_8a_unmapped(&mut frames_pruned);
         for i in 0..len {
             let (head, tail) = frames_ref.split_at_mut(i + 1);
-            accumulate_hse_unmapped_span(&mut head[i], tail);
+            accumulate_hse_span_with_hook(i, i + 1, &mut head[i], tail, &mut |_, _, _, _, _| {});
         }
         for i in 0..len {
             assert_eq!(frames_pruned[i].up, frames_ref[i].up);
@@ -152,7 +152,15 @@ fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
         let mut moran_ref = (0.0f32, 0.0f32);
         for i in 0..len {
             let (head, tail) = frames_mapped_ref.split_at_mut(i + 1);
-            accumulate_hse_mapped_span(i, i + 1, &mut head[i], tail, &mut map_ref, &mut moran_ref);
+            accumulate_hse_span_with_hook(
+                i,
+                i + 1,
+                &mut head[i],
+                tail,
+                &mut |idx_i, idx_j, d_sq, _, _| {
+                    accumulate_entropy_8a_pair(idx_i, idx_j, d_sq, &mut map_ref, &mut moran_ref);
+                },
+            );
         }
         assert_eq!(m_num_p.to_bits(), moran_ref.0.to_bits());
         assert_eq!(m_w_p.to_bits(), moran_ref.1.to_bits());
@@ -1249,4 +1257,92 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
     {
         assert_eq!(r.residue_1based, map_expected(d.residue_1based));
     }
+}
+
+#[test]
+fn test_workbench_profile_canonical_cb_debye_sidechain_charge_non_globular_sap_and_dms_proxy() {
+    // 1. Non-globular extended 4-aa peptide (A-K-K-A) has coord_10a < 10 -> surface_sap_8a must be 0.0;
+    //    neutral termini A[0], A[3] use sidechain-only formal_charge_ph74 (0.0 self charge), while
+    //    K[1] and K[2] use Cbeta-Cbeta distance for Debye-Huckel phi_15a.
+    let seq = [Residue::A, Residue::K, Residue::K, Residue::A];
+    let mut atoms = vec![
+        BackboneResidueAtoms {
+            n: [-1.0, 0.0, 0.0],
+            ca: [0.0, 0.0, 0.0],
+            c: [1.0, 0.0, 0.0],
+            o: [1.0, 1.0, 0.0],
+            cb: [0.0, -1.5, 0.0],
+        },
+        BackboneResidueAtoms {
+            n: [4.0, 0.0, 0.0],
+            ca: [5.0, 0.0, 0.0],
+            c: [6.0, 0.0, 0.0],
+            o: [6.0, 1.0, 0.0],
+            cb: [5.0, -1.5, 0.0],
+        },
+        BackboneResidueAtoms {
+            n: [9.0, 0.0, 0.0],
+            ca: [10.0, 0.0, 0.0],
+            c: [11.0, 0.0, 0.0],
+            o: [11.0, 1.0, 0.0],
+            cb: [10.0, 1.5, 0.0],
+        },
+        BackboneResidueAtoms {
+            n: [14.0, 0.0, 0.0],
+            ca: [15.0, 0.0, 0.0],
+            c: [16.0, 0.0, 0.0],
+            o: [16.0, 1.0, 0.0],
+            cb: [15.0, -1.5, 0.0],
+        },
+    ];
+    let dms_only = [-2.0_f32, -1.0, -0.5, -3.0];
+    let rep = compute_workbench_spatial_profile(
+        &WorkbenchSpatialProfileInput::new(&atoms, &seq).with_dms_scores(&dms_only),
+    );
+    assert!(
+        rep.surface_sap_8a.iter().all(|&s| s == 0.0),
+        "Non-globular peptide (coord_10a < 10) must zero surface_sap_8a: {:?}",
+        rep.surface_sap_8a
+    );
+    // d(CB[1], CB[2]) = sqrt(5^2 + 3^2) = sqrt(34) ≈ 5.831 Å, whereas d(CA[1], CA[2]) = 5.0 Å
+    let d_cb = (25.0_f32 + 9.0_f32).sqrt();
+    let expected_phi_k = 0.60 + 4.50 * (-d_cb / 7.80).exp() / d_cb;
+    assert!(
+        (rep.electrostatic_phi_15a[1] - expected_phi_k).abs() < 1e-5,
+        "Expected Cb-Cb Debye phi {expected_phi_k}, got {}",
+        rep.electrostatic_phi_15a[1]
+    );
+    // Terminal A[0], A[3] have formal_charge_ph74 = 0.0 (no N/C-terminal +/-1.0 offset)
+    // and only receive screened potential from K[1], K[2].
+    let d_a0_k1 = (25.0_f32).sqrt();
+    let d_a0_k2 = (100.0_f32 + 9.0_f32).sqrt();
+    let expected_phi_a0 =
+        4.50 * (-d_a0_k1 / 7.80).exp() / d_a0_k1 + 4.50 * (-d_a0_k2 / 7.80).exp() / d_a0_k2;
+    assert!(
+        (rep.electrostatic_phi_15a[0] - expected_phi_a0).abs() < 1e-5,
+        "Expected sidechain-only phi at N-term Ala {expected_phi_a0}, got {}",
+        rep.electrostatic_phi_15a[0]
+    );
+    // dms_scores must be pooled even when shannon_entropies is None
+    let w_01 = (-25.0_f32 / 36.0).exp();
+    let expected_dms_0 = (-2.0 - w_01) / (1.0 + w_01);
+    assert!(
+        (rep.dms_delta_e_8a[0] - expected_dms_0).abs() < 1e-5,
+        "Expected pooled dms_delta_e_8a {expected_dms_0} without shannon_entropies, got {}",
+        rep.dms_delta_e_8a[0]
+    );
+
+    // 2. Canonical conservation_dms_proxy checks clamping & scaling
+    assert!((conservation_dms_proxy(0.0, 1.0) - (-4.321_928 * 1.4)).abs() < 1e-5);
+    assert!((conservation_dms_proxy(1.0, 0.5) - (-(4.321_928 - 1.0) * 1.4 * 0.5)).abs() < 1e-5);
+    assert_eq!(conservation_dms_proxy(f32::NAN, 1.0), 0.0);
+
+    // Keep atoms alive check for mutation test (shifting CB changes phi_15a while CA stays fixed)
+    atoms[2].cb = [10.0, -1.5, 0.0];
+    let rep_cb_aligned =
+        compute_workbench_spatial_profile(&WorkbenchSpatialProfileInput::new(&atoms, &seq));
+    assert!(
+        rep_cb_aligned.electrostatic_phi_15a[1] > rep.electrostatic_phi_15a[1],
+        "Closer Cb-Cb distance must increase phi_15a even with identical CA coordinates"
+    );
 }
