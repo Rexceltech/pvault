@@ -79,6 +79,14 @@ pub(crate) struct Chain3dSurfaceAndContacts {
 /// Maximum cross-knuckle $d^2(\mathbf{C}_\beta, \mathbf{C}_\beta)$ (`11.50^2 = 132.25 Å^2`) for Stage-2
 /// 3D corroboration of apo-relaxed multi-knuckle `{Cys, His}` metal clusters (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
 const APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ: f32 = 11.50 * 11.50;
+/// Maximum pairwise $d^2(\mathbf{C}_\beta, \mathbf{C}_\beta)$ (`22.0^2 = 484.0 Å^2`) across a 4-ligand
+/// mononuclear/cubane tetrad or cross-braced RING finger (`ring_finger_c3hc4`), rejecting unfolded linear rods.
+const APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ: f32 = 22.0 * 22.0;
+/// Maximum normalized tetrahedral edge-length variance ($\sum (`d_e` - \bar{d})^2 / \bar{d}^2$) for 4-ligand tetrads.
+const APO_METAL_TETRAD_MAX_CB_VARIANCE: f32 = 0.75;
+/// Maximum pairwise $d^2(\mathbf{C}_\beta, \mathbf{C}_\beta)$ (`13.50^2 = 182.25 Å^2`) across 3-ligand
+/// Radical-SAM `[4Fe-4S]` cubane ligands (`radical_sam_cxxxcyyc`).
+const APO_METAL_MONONUCLEAR3_MAX_CB_SQ: f32 = 13.50 * 13.50;
 
 pub(crate) struct PrecomputedChainSpineCore {
     pub(crate) projection: Option<AtomConstructProjection>,
@@ -437,35 +445,59 @@ fn map_construct_positions_to_atoms(
         .collect()
 }
 
-fn normalized_tetrahedral_cb_variance(
+fn valid_tetrad_cb_variance(
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
     tet: [usize; 4],
-) -> f32 {
+) -> Option<f32> {
     let cbs = tet.map(|a| pvault_3d::state3di::resolve_residue_cb(&atoms0[a]));
     let mut edges = [0.0f32; 6];
+    let mut max_sq = 0.0f32;
     let mut k = 0usize;
     for u in 0..4 {
         for v in (u + 1)..4 {
             let dx = cbs[v][0] - cbs[u][0];
             let dy = cbs[v][1] - cbs[u][1];
             let dz = cbs[v][2] - cbs[u][2];
-            edges[k] = (dx * dx + dy * dy + dz * dz).sqrt();
+            let sq = dx * dx + dy * dy + dz * dz;
+            max_sq = max_sq.max(sq);
+            edges[k] = sq.sqrt();
             k += 1;
         }
     }
+    if max_sq > APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ {
+        return None;
+    }
     let mean = edges.iter().sum::<f32>() / 6.0;
     if mean <= 1.0e-4 {
-        return f32::INFINITY;
+        return None;
     }
     let sq_dev: f32 = edges.iter().map(|&d| (d - mean) * (d - mean)).sum();
-    sq_dev / (mean * mean)
+    let var = sq_dev / (mean * mean);
+    (var <= APO_METAL_TETRAD_MAX_CB_VARIANCE).then_some(var)
+}
+
+fn max_pairwise_cb_dist_sq(
+    atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
+    mapped: &[usize],
+) -> f32 {
+    let mut max_sq = 0.0f32;
+    for (i, &a) in mapped.iter().enumerate() {
+        let cb_a = pvault_3d::state3di::resolve_residue_cb(&atoms0[a]);
+        for &b in &mapped[(i + 1)..] {
+            let cb_b = pvault_3d::state3di::resolve_residue_cb(&atoms0[b]);
+            let dx = cb_b[0] - cb_a[0];
+            let dy = cb_b[1] - cb_a[1];
+            let dz = cb_b[2] - cb_a[2];
+            max_sq = max_sq.max(dx * dx + dy * dy + dz * dz);
+        }
+    }
+    max_sq
 }
 
 fn select_symmetric_tetrad_atoms(
     cand_n: &[(u16, usize)],
     cand_c: &[(u16, usize)],
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
-    requires_gate: bool,
 ) -> MetalSpan3dSelection {
     let mut best: Option<(f32, usize, [usize; 4])> = None;
     for i1 in 0..cand_n.len() {
@@ -484,13 +516,15 @@ fn select_symmetric_tetrad_atoms(
                     if p_c2 < p_c1.saturating_add(2) {
                         continue;
                     }
-                    if requires_gate
-                        && min_cross_knuckle_cb_dist_sq(atoms0, &[a_n1, a_n2], &[a_c1, a_c2])
-                            > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+                    if min_cross_knuckle_cb_dist_sq(atoms0, &[a_n1, a_n2], &[a_c1, a_c2])
+                        > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
                     {
                         continue;
                     }
-                    let var = normalized_tetrahedral_cb_variance(atoms0, [a_n1, a_n2, a_c1, a_c2]);
+                    let Some(var) = valid_tetrad_cb_variance(atoms0, [a_n1, a_n2, a_c1, a_c2])
+                    else {
+                        continue;
+                    };
                     let cx2c = usize::from(p_n2 - p_n1 == 3) + usize::from(p_c2 - p_c1 == 3);
                     let take = best.is_none_or(|(b_var, b_cx2c, _)| {
                         if (var - b_var).abs() <= 1.0e-5 {
@@ -516,7 +550,6 @@ fn select_nifq_tetrad_atoms(
     cand_n: &[(u16, usize)],
     cand_c: &[(u16, usize)],
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
-    requires_gate: bool,
 ) -> Option<MetalSpan3dSelection> {
     let mut any_grammar = false;
     let mut best: Option<(f32, [usize; 4])> = None;
@@ -537,13 +570,15 @@ fn select_nifq_tetrad_atoms(
                         continue;
                     }
                     any_grammar = true;
-                    if requires_gate
-                        && min_cross_knuckle_cb_dist_sq(atoms0, &[n1.1, n2.1, n3.1], &[c1.1])
-                            > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+                    if min_cross_knuckle_cb_dist_sq(atoms0, &[n1.1, n2.1, n3.1], &[c1.1])
+                        > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
                     {
                         continue;
                     }
-                    let var = normalized_tetrahedral_cb_variance(atoms0, [n1.1, n2.1, n3.1, c1.1]);
+                    let Some(var) = valid_tetrad_cb_variance(atoms0, [n1.1, n2.1, n3.1, c1.1])
+                    else {
+                        continue;
+                    };
                     if best.is_none_or(|(b_var, _)| var < b_var) {
                         best = Some((var, [n1.1, n2.1, n3.1, c1.1]));
                     }
@@ -565,7 +600,6 @@ fn select_phd_hexad_atoms(
     cand_n: &[(u16, usize)],
     cand_c: &[(u16, usize)],
     atoms0: &[pvault_3d::nerf::BackboneResidueAtoms],
-    requires_gate: bool,
 ) -> Option<MetalSpan3dSelection> {
     let mut any_grammar = false;
     let mut best: Option<(f32, [usize; 6])> = None;
@@ -584,19 +618,19 @@ fn select_phd_hexad_atoms(
                                 continue;
                             }
                             any_grammar = true;
-                            if requires_gate
-                                && min_cross_knuckle_cb_dist_sq(
-                                    atoms0,
-                                    &[n1.1, n2.1],
-                                    &[c3.1, c4.1, h5.1, c6.1],
-                                ) > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+                            if min_cross_knuckle_cb_dist_sq(
+                                atoms0,
+                                &[n1.1, n2.1],
+                                &[c3.1, c4.1, h5.1, c6.1],
+                            ) > APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
                             {
                                 continue;
                             }
-                            let var = normalized_tetrahedral_cb_variance(
-                                atoms0,
-                                [n1.1, n2.1, h5.1, c6.1],
-                            );
+                            let Some(var) =
+                                valid_tetrad_cb_variance(atoms0, [n1.1, n2.1, h5.1, c6.1])
+                            else {
+                                continue;
+                            };
                             if best.is_none_or(|(b_var, _)| var < b_var) {
                                 best = Some((var, [n1.1, n2.1, c3.1, c4.1, h5.1, c6.1]));
                             }
@@ -625,36 +659,26 @@ fn select_span_3d_metal_atoms(
 
     let cand_n = map_construct_positions_to_atoms(&span.n_knuckle_candidates, proj, atoms0.len());
     let cand_c = map_construct_positions_to_atoms(&span.c_knuckle_candidates, proj, atoms0.len());
-    let span_len = span
-        .end_pos
-        .saturating_sub(span.start_pos)
-        .saturating_add(1);
-    let requires_gate = span_len >= 14;
 
     match span.stoichiometry {
         MetalClusterStoichiometry::Mononuclear4Symmetric
             if cand_n.len() >= 2 && cand_c.len() >= 2 =>
         {
-            return select_symmetric_tetrad_atoms(&cand_n, &cand_c, atoms0, requires_gate);
+            return select_symmetric_tetrad_atoms(&cand_n, &cand_c, atoms0);
         }
         MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1
             if cand_n.len() >= 3 && !cand_c.is_empty() =>
         {
-            if let Some(sel) = select_nifq_tetrad_atoms(
-                construct_residues,
-                &cand_n,
-                &cand_c,
-                atoms0,
-                requires_gate,
-            ) {
+            if let Some(sel) =
+                select_nifq_tetrad_atoms(construct_residues, &cand_n, &cand_c, atoms0)
+            {
                 return sel;
             }
         }
         MetalClusterStoichiometry::Binuclear8
             if span.motif_id == "phd_zinc_finger" && cand_n.len() >= 2 && cand_c.len() >= 4 =>
         {
-            if let Some(sel) =
-                select_phd_hexad_atoms(construct_residues, &cand_n, &cand_c, atoms0, requires_gate)
+            if let Some(sel) = select_phd_hexad_atoms(construct_residues, &cand_n, &cand_c, atoms0)
             {
                 return sel;
             }
@@ -673,11 +697,17 @@ fn select_span_3d_metal_atoms(
             .map(|(_, a)| a)
             .collect();
     if !def_n.is_empty() && !def_c.is_empty() {
-        if !requires_gate
-            || min_cross_knuckle_cb_dist_sq(atoms0, &def_n, &def_c)
-                <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+        let min_cb_sq = min_cross_knuckle_cb_dist_sq(atoms0, &def_n, &def_c);
+        def_n.extend_from_slice(&def_c);
+        let max_reach_sq = match span.stoichiometry {
+            MetalClusterStoichiometry::Mononuclear3 => APO_METAL_MONONUCLEAR3_MAX_CB_SQ,
+            MetalClusterStoichiometry::Mononuclear4Symmetric
+            | MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1
+            | MetalClusterStoichiometry::Binuclear8 => APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ,
+        };
+        if min_cb_sq <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
+            && max_pairwise_cb_dist_sq(atoms0, &def_n) <= max_reach_sq
         {
-            def_n.extend_from_slice(&def_c);
             MetalSpan3dSelection::Corroborated(def_n)
         } else {
             MetalSpan3dSelection::Refuted
@@ -1083,6 +1113,7 @@ impl<S: VaultStorage> VaultService<S> {
             construct_topology_exclude_mask: construct_topo_opt,
             atom_topology_exclude_mask: atom_topo_opt,
             metal_coordinated_construct_positions: metal_pos_opt,
+            intent: ctx_3d.intent,
         });
 
         let mut pross_rescue_mutations =
@@ -1543,6 +1574,7 @@ pub(super) fn build_single_sequence_clade_and_hoisted(
 
 pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
     construct_residues: &[Residue],
+    intent: ConstructCompartmentIntent,
     precomputed_3d: Option<&PrecomputedCluster3d>,
     surf_ctx: &Chain3dSurfaceAndContacts,
     quaternary_interface_mask: &[bool],
@@ -1579,6 +1611,7 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
             .surface_audit
             .as_ref()
             .map(|s| s.metal_coordinated_residues.as_slice()),
+        intent,
     });
     let mut pross_rescue_mutations =
         pvault_3d::propose_pross_surface_rescue(hse_sap_slice, &priors);
@@ -1591,14 +1624,16 @@ pub(super) fn evaluate_standalone_3d_rescue_without_cluster(
         &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
     );
     serp_patches.truncate(4);
+    let rescue_note = if intent == ConstructCompartmentIntent::Membrane {
+        "De novo / orphan membrane target (Neff = 1.0): soluble State3Di-v2 surface priors suppressed under Membrane intent."
+    } else {
+        "De novo / orphan target (Neff = 1.0): 3D PROSS/SERp rescue evaluated using State3Di-v2 structural-context Dirichlet priors."
+    };
     ConstructRescueReportDto {
         n_degron_audit,
         pross_rescue_mutations,
         serp_patches,
-        rescue_note: Some(
-            "De novo / orphan target (Neff = 1.0): 3D PROSS/SERp rescue evaluated using State3Di-v2 structural-context Dirichlet priors."
-                .to_owned(),
-        ),
+        rescue_note: Some(rescue_note.to_owned()),
     }
 }
 

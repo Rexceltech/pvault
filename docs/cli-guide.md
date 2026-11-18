@@ -187,7 +187,8 @@ pvault export-pdb \
 
 ```bash
 # Synthesize a ColabFold-compatible .tar.gz bundle (uniref.a3m, pair.a3m, pdb70.m8;
-# --mode paired requires >= 2 FASTA chains and suppresses template search)
+# --mode paired requires >= 2 FASTA chains and suppresses template search;
+# --pass-mode defaults to two_pass [or fast | adaptive | three_pass])
 pvault colabfold \
   --vault uniref30.pvault \
   --env-vault colabfold_envdb.pvault \
@@ -195,6 +196,7 @@ pvault colabfold \
   --fasta complex_query.fasta \
   --output colabfold_msa.tar.gz \
   --pairing operon \
+  --pass-mode two_pass \
   --mode all
 
 # Start the JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio

@@ -293,6 +293,13 @@ fn estimate_alignment_tm_score(pct_id: u8, cov_query: u8, cov_target: u8) -> f32
     (f32::from(pct_id) * 0.007 + f32::from(cov_query.min(cov_target)) * 0.003).clamp(0.05, 1.0)
 }
 
+#[inline]
+fn estimate_joint_alignment_tm_score(aln: &Joint3DiAlignment) -> (f32, FoldSimilarityClass) {
+    let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
+    let est_tm = estimate_alignment_tm_score(eff_pct, aln.cov_query, aln.cov_target);
+    (est_tm, FoldSimilarityClass::from_tm_score(est_tm))
+}
+
 struct ChainDtoProvenance {
     mean_plddt: Option<u8>,
     mean_b_factor: Option<f32>,
@@ -1063,13 +1070,8 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                 ));
             }
         }
-        let est_tm = estimate_alignment_tm_score(aln.pct_id_3di, aln.cov_query, aln.cov_target);
-        Ok((
-            est_tm,
-            None,
-            None,
-            FoldSimilarityClass::from_tm_score(est_tm),
-        ))
+        let (est_tm, fold_class) = estimate_joint_alignment_tm_score(aln);
+        Ok((est_tm, None, None, fold_class))
     }
 
     fn resolve_chain_header_and_tax(&self, chain_ord: u32) -> (String, String, Option<u32>) {
@@ -1516,10 +1518,8 @@ fn build_direct_template_hit_dto(
     aln: pvault_core::search::Joint3DiAlignment,
     ka: pvault_core::search::KarlinAltschulStats,
 ) -> Option<P3dStructuralSearchHitDto> {
+    let (est_tm, fold_class) = estimate_joint_alignment_tm_score(&aln);
     let lca = aln.alignment?;
-    let eff_pct = aln.pct_id_1d.max(aln.pct_id_3di);
-    let est_tm = estimate_alignment_tm_score(eff_pct, aln.cov_query, aln.cov_target);
-    let fold_class = FoldSimilarityClass::from_tm_score(est_tm);
     let (accession, secondary_accession, description, tax_id) = meta;
     Some(P3dStructuralSearchHitDto {
         chain_id: cid.get(),
@@ -1552,4 +1552,109 @@ fn build_direct_template_hit_dto(
         lddt: None,
         fold_similarity_class: fold_class.as_str().to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::f32::consts::PI;
+
+    #[test]
+    fn batch5b_no_atom_sequence_only_3di_search_uses_eff_pct_tm_score() -> anyhow::Result<()> {
+        let chain_seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let chain_res: Vec<Residue> = chain_seq_str
+            .bytes()
+            .filter_map(Residue::from_ascii)
+            .collect();
+        let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); chain_res.len()];
+        let atoms = synthesize_ideal_backbone(&chain_res, &angles);
+        let frame0 = AnchoredTorsionFrame::from_cartesian(&chain_res, &atoms, None)?;
+        let states_3di = extract_3di_sequence(&atoms);
+
+        let dir = tempfile::tempdir()?;
+        let p3d_path = dir.path().join("no_atom_tm.p3d");
+        let mut writer = StructureVaultWriter::new();
+        writer.add_chain(P3dChainInput {
+            accession: "P99001".to_owned(),
+            secondary_accession: None,
+            description: "Synthetic test chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: chain_res.clone(),
+            span: CanonicalSpan0::from_raw(0, u16::try_from(chain_res.len())?)
+                .ok_or_else(|| anyhow::anyhow!("invalid span"))?,
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 92,
+            col1_worst_quality_q: 88,
+            states_3di,
+            state0_frame: frame0,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+        writer.finish(&p3d_path)?;
+
+        let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+        let mut query_res = chain_res.clone();
+        query_res[10] = Residue::A;
+        query_res[25] = Residue::A;
+
+        let params = Structural3DiSearchParams {
+            min_pct_id: 50,
+            min_pct_id_3di: 0,
+            min_cov: 50,
+            max_e_value: None,
+            min_plddt: None,
+            max_b_factor: None,
+            dedup_by_protein: false,
+            limit: NonZeroU32::new(5).ok_or_else(|| anyhow::anyhow!("nonzero"))?,
+        };
+        let hits_1d = p3d.search_3di_homologs_with_params(
+            P3dStructuralQueryInput::BySequenceOnly {
+                residues: &query_res,
+            },
+            &params,
+            P3dSearchFilterCtx::default(),
+        )?;
+        assert_eq!(hits_1d.len(), 1);
+        assert!(hits_1d[0].pct_id_1d >= 90);
+        assert!(
+            hits_1d[0].tm_score >= 0.90,
+            "No-atom BySequenceOnly fallback must yield tm_score >= 0.90, got {}",
+            hits_1d[0].tm_score
+        );
+
+        // No-atom `BySequenceAnd3Di` with orthogonal 3Di states (`pct_id_3di == 0`, `pct_id_1d == 100`)
+        // exercises `evaluate_candidate_superposition` fallback where `pct_id_3di == 0` while `pct_id_1d == 100`.
+        let mismatched_3di = vec![State3Di::Unknown; chain_res.len()];
+        let hits_no_atoms = p3d.search_3di_homologs_with_params(
+            P3dStructuralQueryInput::BySequenceAnd3Di {
+                residues: &chain_res,
+                states_3di: &mismatched_3di,
+                query_frame: None,
+            },
+            &params,
+            P3dSearchFilterCtx::default(),
+        )?;
+        assert_eq!(hits_no_atoms.len(), 1);
+        let hit = &hits_no_atoms[0];
+        assert_eq!(hit.pct_id_3di, 0);
+        assert_eq!(hit.pct_id_1d, 100);
+        assert!(
+            hit.tm_score >= 0.95,
+            "No-atom fallback must use eff_pct = max(pct_id_1d, pct_id_3di) instead of collapsing on pct_id_3di, got tm_score={}",
+            hit.tm_score
+        );
+        assert_eq!(
+            hit.fold_similarity_class,
+            FoldSimilarityClass::SameGlobalFold.as_str()
+        );
+        Ok(())
+    }
 }

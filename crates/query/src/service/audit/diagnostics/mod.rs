@@ -9,6 +9,7 @@ mod surface_and_evolution;
 
 pub(super) use surface_and_evolution::append_novelty_diagnostics;
 
+use super::chain_eval::StructuredLiabilityMotif;
 use super::dto::{ChainViabilityDto, ConstructDiagnosticItemDto, ConstructDiagnosticState};
 use one_d_and_topology::{
     append_chain_buffer_and_chemical_diagnostics, append_chain_cleavage_tag_diagnostics,
@@ -28,6 +29,7 @@ pub(super) struct ChainDiagnosticsInput<'a> {
     pub(super) intent: ConstructCompartmentIntent,
     pub(super) is_multimer: bool,
     pub(super) include_rescue: bool,
+    pub(super) liability_motifs: &'a [StructuredLiabilityMotif],
     pub(super) nglyc_spans: &'a [ConstructSpan1],
     pub(super) quaternary_interface_mask: &'a [bool],
     pub(super) post_sp_cys_count: u16,
@@ -40,7 +42,7 @@ pub(super) fn build_single_chain_diagnostics(
     input: &ChainDiagnosticsInput<'_>,
 ) -> Vec<ConstructDiagnosticItemDto> {
     let mut out = Vec::new();
-    append_chain_cleavage_tag_diagnostics(input.chain, &mut out);
+    append_chain_cleavage_tag_diagnostics(input.chain, input.liability_motifs, &mut out);
     append_chain_nterm_and_cap_diagnostics(
         input.chain,
         input.intent,

@@ -242,8 +242,9 @@ fn write_homolog_search_results(
                 let q_span = c.query_span.len_u16();
                 let c_span = c.centroid_span.len_u16();
                 let len = u32::from(q_span.max(c_span));
-                let mm = len * u32::from(100 - c.pct_id_to_query) / 100;
-                (len, f64::from(c.pct_id_to_query), mm, 0)
+                let pct_aligned = c.pct_id_aligned.min(100);
+                let mm = len * u32::from(100 - pct_aligned) / 100;
+                (len, f64::from(pct_aligned), mm, 0)
             };
             writeln!(
                 out,
@@ -546,8 +547,7 @@ pub(crate) fn cmd_colabfold(
     };
     let cf_mode = ColabFoldSearchMode::from_wire_mode(wire_mode, chains.len());
     let env_mode = ColabFoldEnvMode::from_wire_mode(wire_mode, !service.env_vaults().is_empty());
-    let pass_mode = HomologSearchPassMode::TwoPassForced;
-    let _ = args.two_pass;
+    let pass_mode = args.resolve_pass_mode();
     let subsampling = args
         .subsample
         .as_deref()
@@ -753,5 +753,86 @@ mod tests {
         assert_eq!(cols1[7], "5");
         assert_eq!(cols1[8], "8");
         assert_eq!(cols1[9], "8");
+    }
+
+    #[test]
+    fn test_write_homolog_search_blast_m8_fallback_pct_id_aligned() {
+        use super::write_homolog_search_results;
+        use crate::{CliOutputFormat, CliSearchTarget, SearchArgs, SearchScoringArgs};
+        use pvault_query::service::{HomologClusterHitDto, HomologSearchDto};
+        use std::num::NonZeroU32;
+        use std::path::PathBuf;
+
+        let args = SearchArgs {
+            vault: vec![PathBuf::from("dummy.pvault")],
+            target: CliSearchTarget {
+                pattern: None,
+                seq: Some("ACDEFGHIKLMNPQRSTVWY".to_owned()),
+                chain_3d: None,
+            },
+            min_id: None,
+            min_pct_id_3di: 0,
+            min_cov: 0,
+            max_eval: None,
+            scoring: SearchScoringArgs {
+                no_comp_bias: false,
+                entropy_weighted: false,
+                two_pass: false,
+            },
+            deep_members: false,
+            where_clause: None,
+            min_plddt: None,
+            max_b_factor: None,
+            dedup_by_protein: false,
+            limit: NonZeroU32::new(25).expect("nonzero"),
+            format: Some(CliOutputFormat::BlastM8),
+            json: false,
+        };
+        let fallback_hit = HomologClusterHitDto {
+            vault: None,
+            cluster_id: 0,
+            family_name: None,
+            centroid_seq_id: 0,
+            centroid_accession: "HIT_FALLBACK_ALIGNED".to_owned(),
+            centroid_description: String::new(),
+            centroid_tax_id: None,
+            centroid_taxon_label: None,
+            alignment_score: 100,
+            bit_score: 48.5,
+            e_value: 1.0e-12,
+            pct_id_to_query: 42,
+            pct_id_aligned: 85,
+            core_pct_id: 85,
+            cov_query: 50,
+            cov_target: 100,
+            query_span: pvault_core::types::ConstructSpan1::from_raw_1based(1, 20).expect("1..=20"),
+            centroid_span: pvault_core::types::CentroidColSpan1::from_raw_1based(1, 20)
+                .expect("1..=20"),
+            centroid_len: 20,
+            aln_len: 0,
+            matches_1d: 0,
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: String::new(),
+            member_count: 10,
+            has_3d: false,
+        };
+        let fallback_dto = HomologSearchDto {
+            query_len: 40,
+            min_pct_id: 20,
+            matched_cluster_count: 1,
+            total_homolog_seqs: 10,
+            clusters: vec![fallback_hit],
+        };
+        let mut fb_buf = Vec::new();
+        write_homolog_search_results(&args, &fallback_dto, &mut fb_buf).expect("fallback m8");
+        let fb_text = String::from_utf8(fb_buf).expect("utf8");
+        let fb_cols: Vec<&str> = fb_text.trim().split('\t').collect();
+        assert_eq!(
+            fb_cols[2], "85.0",
+            "BlastM8 fallback pident must use pct_id_aligned (85.0), got {}",
+            fb_cols[2]
+        );
+        assert_eq!(fb_cols[4], "3");
     }
 }
