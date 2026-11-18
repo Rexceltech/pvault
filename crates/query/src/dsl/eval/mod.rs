@@ -47,6 +47,111 @@ pub enum ClusterCountSource {
     Precomputed(u64),
 }
 
+trait DslSortedPageTarget: sort::TopKPageOutput {
+    fn from_seq_id_page(raw_ids: Vec<u32>, desc: bool) -> Self::Output;
+
+    fn select_multi_key<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
+        eval: DslEval<'_, S, E>,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        take_count: usize,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Self::Output>;
+}
+
+impl DslSortedPageTarget for sort::RawSeqIds {
+    #[inline]
+    fn from_seq_id_page(raw_ids: Vec<u32>, _desc: bool) -> Vec<u32> {
+        raw_ids
+    }
+
+    #[inline]
+    fn select_multi_key<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
+        eval: DslEval<'_, S, E>,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        take_count: usize,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<u32>> {
+        eval.select_multi_key_sorted_page_raw_ids(bitmap, page, take_count, filter_expr)
+    }
+}
+
+impl DslSortedPageTarget for sort::RankedSeqIds {
+    #[inline]
+    fn from_seq_id_page(raw_ids: Vec<u32>, desc: bool) -> Vec<pvault_core::sort::RankedSeqId> {
+        raw_ids
+            .into_iter()
+            .map(|raw_seq_id| pvault_core::sort::RankedSeqId {
+                primary_rank: if desc { !raw_seq_id } else { raw_seq_id },
+                raw_seq_id,
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn select_multi_key<S: VaultStorage, E: DslVaultEnv<S> + ?Sized>(
+        eval: DslEval<'_, S, E>,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        take_count: usize,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        eval.select_multi_key_sorted_page_ranked_ids(bitmap, page, take_count, filter_expr)
+    }
+}
+
+#[inline]
+fn validate_sort_window(page: FilterPageRequest, sort_label: &str) -> anyhow::Result<u64> {
+    let window = page.offset.saturating_add(u64::from(page.limit));
+    if window > MAX_SORT_WINDOW {
+        anyhow::bail!(
+            "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
+            page.offset,
+            page.limit,
+            window,
+            MAX_SORT_WINDOW,
+            sort_label
+        );
+    }
+    Ok(window)
+}
+
+#[inline]
+fn select_seq_id_sorted_raw_ids(
+    bitmap: &RoaringBitmap,
+    offset: u64,
+    total: u64,
+    take_count: usize,
+    desc: bool,
+) -> Vec<u32> {
+    let mut selected = Vec::with_capacity(take_count);
+    if desc {
+        for i in 0..take_count {
+            let rev_idx = total
+                .saturating_sub(1)
+                .saturating_sub(offset.saturating_add(i as u64));
+            let Ok(rank) = u32::try_from(rev_idx) else {
+                break;
+            };
+            let Some(raw_id) = bitmap.select(rank) else {
+                break;
+            };
+            selected.push(raw_id);
+        }
+    } else {
+        let start_rank = u32::try_from(offset).unwrap_or(u32::MAX);
+        for i in 0..take_count {
+            let rank = start_rank.saturating_add(u32::try_from(i).unwrap_or(0));
+            let Some(raw_id) = bitmap.select(rank) else {
+                break;
+            };
+            selected.push(raw_id);
+        }
+    }
+    selected
+}
+
 impl FilterExpr {
     /// Returns `true` if this expression contains vault-local ordinal or handle predicates
     /// (`family_id`, `cluster_id`, `seq_id`, `@handle`, or raw `Bitmap`) that cannot be fan-out
@@ -737,6 +842,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     /// - For Pod metadata/biophysical sort orders, enforces `offset + limit <= MAX_SORT_WINDOW` (`50,000`)
     ///   and performs a zero-decompression bounded Top-$K$ selection (`K = offset + limit`) over
     ///   `SeqDir`, `SeqBiophysDir`, `ClusterDir`, and `ClusterBiophysZoneDir`.
+    #[inline]
     pub(crate) fn select_sorted_page_raw_ids(
         self,
         bitmap: &RoaringBitmap,
@@ -751,20 +857,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<u32>> {
-        let opt = optimize_filter_expr(expr).expr;
-        if page.limit == 0 {
-            return Ok(Vec::new());
-        }
-        let window = page.offset.saturating_add(u64::from(page.limit));
-        if let FilterExpr::Or(branches) = &opt
-            && page.effective_sort_chain().len() <= 1
-            && window <= MAX_SORT_WINDOW
-            && let Some((col_id, dir)) = sort::biophys_column_for_sort(page.sort)
-        {
-            return self.select_sorted_page_raw_ids_for_or(branches, candidates, page, col_id, dir);
-        }
-        let bm = self.eval_expr_with_candidates(&opt, candidates)?;
-        self.select_sorted_page_raw_ids_with_expr(&bm, page, Some(&opt))
+        self.select_sorted_page_for_expr::<sort::RawSeqIds>(expr, candidates, page)
     }
 
     pub(crate) fn select_sorted_page_ranked_ids_for_expr(
@@ -773,9 +866,18 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
     ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        self.select_sorted_page_for_expr::<sort::RankedSeqIds>(expr, candidates, page)
+    }
+
+    fn select_sorted_page_for_expr<O: DslSortedPageTarget>(
+        self,
+        expr: &FilterExpr,
+        candidates: Option<&RoaringBitmap>,
+        page: FilterPageRequest,
+    ) -> anyhow::Result<O::Output> {
         let opt = optimize_filter_expr(expr).expr;
         if page.limit == 0 {
-            return Ok(Vec::new());
+            return Ok(O::Output::default());
         }
         let window = page.offset.saturating_add(u64::from(page.limit));
         if let FilterExpr::Or(branches) = &opt
@@ -783,11 +885,10 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             && window <= MAX_SORT_WINDOW
             && let Some((col_id, dir)) = sort::biophys_column_for_sort(page.sort)
         {
-            return self
-                .select_sorted_page_ranked_ids_for_or(branches, candidates, page, col_id, dir);
+            return self.select_sorted_page_for_or::<O>(branches, candidates, page, col_id, dir);
         }
         let bm = self.eval_expr_with_candidates(&opt, candidates)?;
-        self.select_sorted_page_ranked_ids(&bm, page, Some(&opt))
+        self.select_sorted_page_with_expr_output::<O>(&bm, page, Some(&opt))
     }
 
     pub(crate) fn select_refined_sorted_page_raw_ids_for_expr(
@@ -945,232 +1046,89 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
         Ok(union_bm)
     }
 
-    fn select_sorted_page_raw_ids_for_or(
+    fn select_sorted_page_for_or<O: DslSortedPageTarget>(
         &self,
         branches: &[FilterExpr],
         candidates: Option<&RoaringBitmap>,
         page: FilterPageRequest,
         col_id: BiophysicsColumnId,
         dir: sort::SortDirection,
-    ) -> anyhow::Result<Vec<u32>> {
+    ) -> anyhow::Result<O::Output> {
         let k = usize::try_from(page.offset.saturating_add(u64::from(page.limit))).unwrap_or(0);
         if k == 0 {
-            return Ok(Vec::new());
+            return Ok(O::Output::default());
         }
         let Some(selector) =
             self.collect_or_topk_biophys_selector(branches, candidates, k, col_id, dir)?
         else {
             let union_bm = self.eval_or_union_fallback(branches, candidates)?;
-            return self.select_sorted_page_raw_ids_with_expr(&union_bm, page, None);
+            return self.select_sorted_page_with_expr_output::<O>(&union_bm, page, None);
         };
-        let offset_usize = usize::try_from(page.offset).unwrap_or(0);
-        let take_count = usize::from(page.limit);
-        Ok(selector.into_page(offset_usize, take_count))
-    }
-
-    fn select_sorted_page_ranked_ids_for_or(
-        &self,
-        branches: &[FilterExpr],
-        candidates: Option<&RoaringBitmap>,
-        page: FilterPageRequest,
-        col_id: BiophysicsColumnId,
-        dir: sort::SortDirection,
-    ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
-        let k = usize::try_from(page.offset.saturating_add(u64::from(page.limit))).unwrap_or(0);
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let Some(selector) =
-            self.collect_or_topk_biophys_selector(branches, candidates, k, col_id, dir)?
-        else {
-            let union_bm = self.eval_or_union_fallback(branches, candidates)?;
-            return self.select_sorted_page_ranked_ids(&union_bm, page, None);
+        let slice = sort::SortPageSlice {
+            k,
+            offset: usize::try_from(page.offset).unwrap_or(0),
+            take_count: usize::from(page.limit),
         };
-        let offset_usize = usize::try_from(page.offset).unwrap_or(0);
-        let take_count = usize::from(page.limit);
-        Ok(selector.into_ranked_page(offset_usize, take_count))
+        Ok(O::finish_u64_selector(selector, slice))
     }
 
     /// Selects a sorted slice `[offset .. offset + limit)` of raw `u32` sequence IDs from `bitmap`,
     /// tightening 256-bucket biophysical saturation bounds when `filter_expr` is supplied
     /// (`INV-SORT-DOMAIN-SATURATION`).
+    #[inline]
     pub(crate) fn select_sorted_page_raw_ids_with_expr(
         self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<u32>> {
-        let total = bitmap.len();
-        if page.limit == 0 || page.offset >= total {
-            return Ok(Vec::new());
-        }
-        let available = total.saturating_sub(page.offset);
-        let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);
-        if take_count == 0 {
-            return Ok(Vec::new());
-        }
-
-        let sort_chain = page.effective_sort_chain();
-        if sort_chain.len() > 1 {
-            return self.select_multi_key_sorted_page_raw_ids(
-                bitmap,
-                page,
-                take_count,
-                filter_expr,
-            );
-        }
-
-        match page.sort {
-            FilterSortOrder::SeqIdAsc => {
-                let start_rank = u32::try_from(page.offset).unwrap_or(u32::MAX);
-                let mut selected = Vec::with_capacity(take_count);
-                for i in 0..take_count {
-                    let rank = start_rank.saturating_add(u32::try_from(i).unwrap_or(0));
-                    let Some(raw_id) = bitmap.select(rank) else {
-                        break;
-                    };
-                    selected.push(raw_id);
-                }
-                Ok(selected)
-            }
-            FilterSortOrder::SeqIdDesc => {
-                let start_offset = page.offset;
-                let mut selected = Vec::with_capacity(take_count);
-                for i in 0..take_count {
-                    let rev_idx = total
-                        .saturating_sub(1)
-                        .saturating_sub(start_offset.saturating_add(i as u64));
-                    let Ok(rank) = u32::try_from(rev_idx) else {
-                        break;
-                    };
-                    let Some(raw_id) = bitmap.select(rank) else {
-                        break;
-                    };
-                    selected.push(raw_id);
-                }
-                Ok(selected)
-            }
-            sort => {
-                let window = page.offset.saturating_add(u64::from(page.limit));
-                if window > MAX_SORT_WINDOW {
-                    anyhow::bail!(
-                        "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
-                        page.offset,
-                        page.limit,
-                        window,
-                        MAX_SORT_WINDOW,
-                        sort.as_str()
-                    );
-                }
-                let k = usize::try_from(window.min(total)).unwrap_or(take_count);
-                let offset_usize = usize::try_from(page.offset).unwrap_or(0);
-                let reader = self.reader();
-                let view = reader.index_view();
-                let meta_idx = reader.metadata();
-                let (stride_first_seq, superblocks) =
-                    self.resolve_cluster_sort_aux(&view, bitmap, total, sort);
-                Ok(sort::select_non_ordinal_sorted_page(
-                    sort::SortIndexCtx {
-                        view: &view,
-                        meta_idx,
-                        stride_first_seq,
-                        superblocks,
-                        filter_expr,
-                    },
-                    bitmap,
-                    sort,
-                    sort::SortPageSlice {
-                        k,
-                        offset: offset_usize,
-                        take_count,
-                    },
-                ))
-            }
-        }
+        self.select_sorted_page_with_expr_output::<sort::RawSeqIds>(bitmap, page, filter_expr)
     }
 
     /// Selects a sorted slice `[offset .. offset + limit)` of `(primary_rank, raw_seq_id)` pairs
     /// (`RankedSeqId`) from `bitmap` without decompressing `.pvpack` sequence/header records
     /// (`INV-FED-SORT-KEY-THEN-MATERIALIZE`).
+    #[inline]
     pub(crate) fn select_sorted_page_ranked_ids(
         self,
         bitmap: &RoaringBitmap,
         page: FilterPageRequest,
         filter_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        self.select_sorted_page_with_expr_output::<sort::RankedSeqIds>(bitmap, page, filter_expr)
+    }
+
+    #[inline]
+    fn select_sorted_page_with_expr_output<O: DslSortedPageTarget>(
+        self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<O::Output> {
         let total = bitmap.len();
         if page.limit == 0 || page.offset >= total {
-            return Ok(Vec::new());
+            return Ok(O::Output::default());
         }
         let available = total.saturating_sub(page.offset);
         let take_count = usize::try_from(available.min(u64::from(page.limit))).unwrap_or(0);
         if take_count == 0 {
-            return Ok(Vec::new());
+            return Ok(O::Output::default());
         }
 
         let sort_chain = page.effective_sort_chain();
         if sort_chain.len() > 1 {
-            let window = page.offset.saturating_add(u64::from(page.limit));
-            if window > MAX_SORT_WINDOW {
-                anyhow::bail!(
-                    "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
-                    page.offset,
-                    page.limit,
-                    window,
-                    MAX_SORT_WINDOW,
-                    sort_chain.format_wire()
-                );
-            }
-            let k = usize::try_from(window.min(total)).unwrap_or(take_count);
-            let offset_usize = usize::try_from(page.offset).unwrap_or(0);
-            let reader = self.reader();
-            let view = reader.index_view();
-            let meta_idx = reader.metadata();
-            let (stride_first_seq, superblocks) =
-                self.resolve_cluster_sort_chain_aux(&view, bitmap, total, sort_chain);
-            return Ok(sort::select_multi_key_sorted_ranked_page(
-                sort::SortIndexCtx {
-                    view: &view,
-                    meta_idx,
-                    stride_first_seq,
-                    superblocks,
-                    filter_expr,
-                },
-                bitmap,
-                sort_chain,
-                sort::SortPageSlice {
-                    k,
-                    offset: offset_usize,
-                    take_count,
-                },
-            ));
+            return O::select_multi_key(self, bitmap, page, take_count, filter_expr);
         }
 
         match page.sort {
             FilterSortOrder::SeqIdAsc | FilterSortOrder::SeqIdDesc => {
-                let raw_ids =
-                    self.select_sorted_page_raw_ids_with_expr(bitmap, page, filter_expr)?;
                 let desc = page.sort == FilterSortOrder::SeqIdDesc;
-                Ok(raw_ids
-                    .into_iter()
-                    .map(|raw_seq_id| pvault_core::sort::RankedSeqId {
-                        primary_rank: if desc { !raw_seq_id } else { raw_seq_id },
-                        raw_seq_id,
-                    })
-                    .collect())
+                let raw_ids =
+                    select_seq_id_sorted_raw_ids(bitmap, page.offset, total, take_count, desc);
+                Ok(O::from_seq_id_page(raw_ids, desc))
             }
             sort => {
-                let window = page.offset.saturating_add(u64::from(page.limit));
-                if window > MAX_SORT_WINDOW {
-                    anyhow::bail!(
-                        "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
-                        page.offset,
-                        page.limit,
-                        window,
-                        MAX_SORT_WINDOW,
-                        sort.as_str()
-                    );
-                }
+                let window = validate_sort_window(page, sort.as_str())?;
                 let k = usize::try_from(window.min(total)).unwrap_or(take_count);
                 let offset_usize = usize::try_from(page.offset).unwrap_or(0);
                 let reader = self.reader();
@@ -1178,7 +1136,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                 let meta_idx = reader.metadata();
                 let (stride_first_seq, superblocks) =
                     self.resolve_cluster_sort_aux(&view, bitmap, total, sort);
-                Ok(sort::select_non_ordinal_sorted_ranked_page(
+                Ok(sort::select_non_ordinal_sorted_output::<O>(
                     sort::SortIndexCtx {
                         view: &view,
                         meta_idx,
@@ -1226,6 +1184,41 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
             .collect())
     }
 
+    fn select_multi_key_sorted_page_ranked_ids(
+        &self,
+        bitmap: &RoaringBitmap,
+        page: FilterPageRequest,
+        take_count: usize,
+        filter_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<Vec<pvault_core::sort::RankedSeqId>> {
+        let sort_chain = page.effective_sort_chain();
+        let window = validate_sort_window(page, &sort_chain.format_wire())?;
+        let total = bitmap.len();
+        let k = usize::try_from(window.min(total)).unwrap_or(take_count);
+        let offset_usize = usize::try_from(page.offset).unwrap_or(0);
+        let reader = self.reader();
+        let view = reader.index_view();
+        let meta_idx = reader.metadata();
+        let (stride_first_seq, superblocks) =
+            self.resolve_cluster_sort_chain_aux(&view, bitmap, total, sort_chain);
+        Ok(sort::select_multi_key_sorted_ranked_page(
+            sort::SortIndexCtx {
+                view: &view,
+                meta_idx,
+                stride_first_seq,
+                superblocks,
+                filter_expr,
+            },
+            bitmap,
+            sort_chain,
+            sort::SortPageSlice {
+                k,
+                offset: offset_usize,
+                take_count,
+            },
+        ))
+    }
+
     fn select_multi_key_band_raw_ids(
         &self,
         bitmap: &RoaringBitmap,
@@ -1235,17 +1228,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
     ) -> anyhow::Result<(Vec<u32>, usize)> {
         let total = bitmap.len();
         let sort_chain = page.effective_sort_chain();
-        let window = page.offset.saturating_add(u64::from(page.limit));
-        if window > MAX_SORT_WINDOW {
-            anyhow::bail!(
-                "Sorted pagination window (offset {} + limit {} = {}) exceeds MAX_SORT_WINDOW ({}) for sort='{}'; refine your WHERE filter or use seq_id_asc / seq_id_desc for deep pagination",
-                page.offset,
-                page.limit,
-                window,
-                MAX_SORT_WINDOW,
-                sort_chain.format_wire()
-            );
-        }
+        let window = validate_sort_window(page, &sort_chain.format_wire())?;
         let k = usize::try_from(window.min(total)).unwrap_or(take_count);
         let offset_usize = usize::try_from(page.offset).unwrap_or(0);
         let reader = self.reader();

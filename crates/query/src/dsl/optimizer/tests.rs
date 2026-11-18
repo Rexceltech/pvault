@@ -1,0 +1,374 @@
+use super::*;
+use crate::dsl::ast::{
+    CompOp, ConformationFilter, NumericPredicate, PredicatePolarity, Structure3dMetric,
+};
+use pvault_core::biophysics::BiophysicsMetric;
+
+#[test]
+fn test_optimizer_contradictions_and_interval_merging() {
+    for q in [
+        "len >= 300 AND len <= 200",
+        "len = 150 AND len != 150",
+        "len != 150 AND len = 150",
+        "len NOT BETWEEN 100 AND 200 AND len = 150",
+        "is_centroid = true AND len != 100 AND centroid_len = 100",
+        "cluster_size >= 10 AND cluster_size < 5",
+        "tax_id = 9606 AND tax_id = 10090",
+        "is_centroid = true AND is_centroid = false",
+        "has_3d = true AND has_3d = false",
+        "has_3d = false AND plddt >= 80",
+        "plddt >= 80 AND has_3d = false",
+        "source = 'pdb' AND has_3d = false",
+        "motif_3di = 'A-C-D-E-F' AND has_3d = false",
+        "cys = 0 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
+        "pro = 0 AND motif = 'P-x(2)-P'",
+        "len <= 10 AND motif = 'C-x(2,4)-C-x(12)-H-x(3,5)-H'",
+        "is_centroid = true AND pct_id < 90",
+        "hinge_residues >= 5 AND conformations = 1",
+        "hinge_rmsd >= 2.0 AND conformations < 2",
+        "pi > 14.5",
+        "gravy > 5.0",
+        "seq_entropy > 4.5",
+    ] {
+        let expr = FilterExpr::parse(q).unwrap_or_else(|e| panic!("parse '{q}': {e}"));
+        let plan = optimize_filter_expr(&expr);
+        assert!(
+            plan.short_circuited_empty && plan.expr.is_empty(),
+            "expected '{q}' to optimize to Empty, got {:?}",
+            plan.expr
+        );
+    }
+
+    // Nullable/partial 3D metrics like `resolution >= 0.01` must NOT be elided to `has_3d = true`
+    // because computational models in `.p3d` have `resolution_hundredths == 0` and return false.
+    let res_expr = FilterExpr::parse("resolution >= 0.01").unwrap();
+    let res_plan = optimize_filter_expr(&res_expr);
+    assert!(
+        matches!(
+            res_plan.expr,
+            FilterExpr::Pred(FieldPredicate::Structure3d {
+                metric: Structure3dMetric::Resolution,
+                ..
+            })
+        ),
+        "expected resolution >= 0.01 to preserve Structure3d predicate, got {:?}",
+        res_plan.expr
+    );
+
+    // Verify interval merging on `len`
+    let expr = FilterExpr::parse("len >= 100 AND len >= 200 AND len <= 500 AND len <= 400")
+        .expect("valid len conjunction");
+    let plan = optimize_filter_expr(&expr);
+    assert!(!plan.short_circuited_empty);
+    assert_eq!(plan.inferred_len_bounds, SeqLenInterval::try_new(200, 400));
+    assert_eq!(
+        plan.expr,
+        FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Between {
+            min: 200,
+            max: 400,
+            polarity: PredicatePolarity::Positive,
+        }))
+    );
+}
+
+#[test]
+fn test_pure_centroid_motif_omits_synthetic_len_preds() {
+    let expr = FilterExpr::parse("is_centroid = true AND motif = 'C-x(2)-C'").unwrap();
+    let plan = optimize_filter_expr(&expr);
+    assert!(!plan.short_circuited_empty);
+    assert_eq!(
+        plan.inferred_len_bounds,
+        SeqLenInterval::try_new(4, u16::MAX)
+    );
+    let FilterExpr::And(items) = &plan.expr else {
+        panic!("expected And in plan.expr, got {:?}", plan.expr);
+    };
+    assert_eq!(
+        items.len(),
+        2,
+        "expected only IsCentroid and PrositeMotif without synthetic SeqLen/CentroidLen, got {items:?}"
+    );
+    assert!(
+        !items.iter().any(|e| matches!(
+            e,
+            FilterExpr::Pred(FieldPredicate::SeqLen(_) | FieldPredicate::CentroidLen(_))
+        )),
+        "unexpected synthetic length predicate in {items:?}"
+    );
+}
+
+#[test]
+fn test_optimizer_asymmetric_de_morgan_and_totality_guard() {
+    // NOT (A OR B) -> (NOT A) AND (NOT B) with total leaf inversion on `len` and `has_3d`
+    let expr = FilterExpr::parse("NOT (len < 100 OR has_3d = false)").unwrap();
+    let plan = optimize_filter_expr(&expr);
+    assert_eq!(
+        plan.expr,
+        FilterExpr::And(vec![
+            FilterExpr::Pred(FieldPredicate::SeqLen(NumericPredicate::Compare {
+                op: CompOp::Ge,
+                val: 100,
+            })),
+            FilterExpr::Pred(FieldPredicate::Has3d(ConformationFilter::With3dEnsemble)),
+        ])
+    );
+
+    // Multi-conjunct NOT (A AND B) is preserved as Not(And(...)) so fused AND runs first!
+    let expr_not_and = FilterExpr::parse("NOT (tax_id = 9606 AND motif = 'C-x(2)-C')").unwrap();
+    let plan_not_and = optimize_filter_expr(&expr_not_and);
+    assert!(
+        matches!(plan_not_and.expr, FilterExpr::Not(ref inner) if matches!(**inner, FilterExpr::And(_))),
+        "expected Not(And(...)) to be preserved, got {:?}",
+        plan_not_and.expr
+    );
+
+    // Partial/nullable fields (`tax_id`, `family_id`) and multi-chain `.p3d` fields (`plddt`)
+    // MUST NOT be leaf-inverted by `NOT` (`INV-OPT-NNF-TOTAL-INVERSION`).
+    for non_total in [
+        "NOT (tax_id = 9606)",
+        "NOT (family_id = 1)",
+        "NOT (plddt >= 80)",
+    ] {
+        let e = FilterExpr::parse(non_total).unwrap();
+        let p = optimize_filter_expr(&e);
+        assert!(
+            matches!(p.expr, FilterExpr::Not(_)),
+            "expected '{non_total}' to preserve outer FilterExpr::Not, got {:?}",
+            p.expr
+        );
+    }
+}
+
+#[test]
+fn test_optimizer_mw_and_or_factoring() {
+    let mw_expr = FilterExpr::parse("mw BETWEEN 20000 AND 30000").unwrap();
+    let exact_plan = optimize_filter_expr(&mw_expr);
+
+    // `mw` injects `SeqLen` bounds unconditionally.
+    let FilterExpr::And(exact_items) = exact_plan.expr else {
+        panic!("expected And in exact_plan");
+    };
+    assert!(
+        exact_items
+            .iter()
+            .any(|e| matches!(e, FilterExpr::Pred(FieldPredicate::SeqLen(_))))
+    );
+
+    // Common-conjunct OR factoring: `(tax_id = 9606 AND len >= 100) OR (tax_id = 9606 AND len <= 50)`
+    let or_expr =
+        FilterExpr::parse("(tax_id = 9606 AND len >= 100) OR (tax_id = 9606 AND len <= 50)")
+            .unwrap();
+    let factored = optimize_filter_expr(&or_expr);
+    let FilterExpr::And(top_and) = factored.expr else {
+        panic!(
+            "expected factored And at top level, got {:?}",
+            factored.expr
+        );
+    };
+    assert_eq!(top_and.len(), 2);
+    assert!(
+        top_and
+            .iter()
+            .any(|e| matches!(e, FilterExpr::Pred(FieldPredicate::TaxId(_))))
+    );
+    assert!(top_and.iter().any(|e| matches!(e, FilterExpr::Or(_))));
+
+    // Pre-optimization OR factoring across cross-tier `mw -> len` tightening (`INV-OPT-OR-COMMON-FACTOR`):
+    // Without pre-optimization factoring, Branch 0 would merge `len >= 100` into `len >= 253`
+    // (inferred from `mw >= 50000`), destroying syntactic equality with `len >= 100` in Branch 1.
+    let mw_or_expr =
+        FilterExpr::parse("(len >= 100 AND mw >= 50000) OR (len >= 100 AND pi <= 5.0)").unwrap();
+    let mw_factored = optimize_filter_expr(&mw_or_expr);
+    assert_eq!(
+        mw_factored.inferred_len_bounds,
+        SeqLenInterval::try_new(100, u16::MAX)
+    );
+    let FilterExpr::And(mw_top_and) = mw_factored.expr else {
+        panic!(
+            "expected factored And for mw_or_expr, got {:?}",
+            mw_factored.expr
+        );
+    };
+    assert!(
+        mw_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
+            NumericPredicate::Compare {
+                op: CompOp::Ge,
+                val: 100,
+            }
+        )))
+    );
+    assert!(mw_top_and.iter().any(|e| matches!(e, FilterExpr::Or(_))));
+
+    // Post-optimization OR factoring after branch-local `len` interval merging:
+    let merged_or_expr = FilterExpr::parse(
+        "(len >= 100 AND len <= 200 AND cys = 0) OR (len BETWEEN 100 AND 200 AND pi <= 5.0)",
+    )
+    .unwrap();
+    let merged_factored = optimize_filter_expr(&merged_or_expr);
+    assert_eq!(
+        merged_factored.inferred_len_bounds,
+        SeqLenInterval::try_new(100, 200)
+    );
+    let FilterExpr::And(merged_top_and) = merged_factored.expr else {
+        panic!(
+            "expected factored And for merged_or_expr, got {:?}",
+            merged_factored.expr
+        );
+    };
+    assert!(
+        merged_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
+            NumericPredicate::Between {
+                min: 100,
+                max: 200,
+                polarity: PredicatePolarity::Positive,
+            }
+        )))
+    );
+
+    // Disjunctive `SeqLenInterval` bounding-hull hoisting across distinct branch intervals:
+    let hull_or_expr = FilterExpr::parse(
+        "(len BETWEEN 100 AND 150 AND cys = 0) OR (len BETWEEN 180 AND 220 AND pi <= 5.0)",
+    )
+    .unwrap();
+    let hull_plan = optimize_filter_expr(&hull_or_expr);
+    assert_eq!(
+        hull_plan.inferred_len_bounds,
+        SeqLenInterval::try_new(100, 220)
+    );
+    let FilterExpr::And(hull_top_and) = hull_plan.expr else {
+        panic!(
+            "expected hoisted hull And at top level, got {:?}",
+            hull_plan.expr
+        );
+    };
+    assert!(
+        hull_top_and.contains(&FilterExpr::Pred(FieldPredicate::SeqLen(
+            NumericPredicate::Between {
+                min: 100,
+                max: 220,
+                polarity: PredicatePolarity::Positive,
+            }
+        )))
+    );
+}
+
+#[test]
+fn test_rm79_motif_biophysics_contradictions_and_both_termini_len() {
+    for q in [
+        "motif = '<M-x(10,20)-K>' AND len > 25",
+        "motif = '<M-x(10,20)-K>' AND len < 12",
+        "motif = '[DE]-x(2)-[RK]' AND fcr = 0",
+        "motif = '[AVIL]-x(2)-[DE]' AND aliphatic_index = 0",
+        "motif = '[FWY]-x(2)-C' AND aromatic_pct = 0",
+        "motif = 'C-x(2)-C' AND cys_pct = 0",
+        "motif = 'C-x(2)-C' AND a280 = 0",
+        "motif = 'W-x(2)-A' AND a280 = 0",
+        "motif = '[DE]-x(2)-[RK]' AND seq_entropy = 0",
+        "motif = '[LIVMF](19)' AND max_hydro_19 <= 0",
+        "n_term_gravy > 4.6",
+        "c_term_gravy < -4.6",
+        "n_term_gravy(16) >= 2.0 AND n_term_gravy(16) <= 0.5",
+        "motif = '<M-I-V-L-F(12)' AND n_term_gravy(16) <= 0.0",
+        "motif = '[RK](8)>' AND c_term_charge(8) <= 2.0",
+    ] {
+        let expr = FilterExpr::parse(q).expect(q);
+        let plan = optimize_filter_expr(&expr);
+        assert!(
+            plan.short_circuited_empty,
+            "expected '{q}' to be folded to contradiction, got {:?}",
+            plan.expr
+        );
+        assert_eq!(plan.expr, FilterExpr::Empty);
+    }
+
+    // Methionine ('M') has zero weight in Ikai (1980) aliphatic index, so '[LIVM]' must not
+    // falsely fold `aliphatic_index = 0` to Empty (`INV-OPT-SEMANTIC-EQUIVALENCE`).
+    let non_empty_expr = FilterExpr::parse("motif = '[LIVM]-x(2)-[DE]' AND aliphatic_index = 0")
+        .expect("parse [LIVM] + aliphatic_index = 0");
+    assert!(!optimize_filter_expr(&non_empty_expr).short_circuited_empty);
+}
+
+#[test]
+fn test_rm100_description_dsl_parsing_and_conjunct_fusion() {
+    let e1 = FilterExpr::parse(
+        "description ~= 'tyrosine' AND description ~= 'kinase' AND description != 'fragment'",
+    )
+    .expect("parse multi-conjunct description");
+    let plan = optimize_filter_expr(&e1);
+    let FilterExpr::Pred(FieldPredicate::DescriptionFused(fused)) = plan.expr else {
+        panic!(
+            "expected fused DescriptionFused predicate, got {:?}",
+            plan.expr
+        );
+    };
+    assert_eq!(fused.preds.len(), 3);
+    assert!(!fused.required_bloom.is_zero());
+
+    // Purely negated description conjuncts have a zero positive Bloom mask and must remain unfused
+    let neg_only = FilterExpr::parse("description != 'fragment' AND description != 'putative'")
+        .expect("parse");
+    let neg_plan = optimize_filter_expr(&neg_only);
+    assert!(matches!(neg_plan.expr, FilterExpr::And(_)));
+}
+
+#[test]
+fn test_or_to_in_and_interval_coalescing() {
+    let tax_or =
+        FilterExpr::parse("tax_id = 9606 OR tax_id = 10090 OR tax_id = 9606").expect("parse");
+    let tax_plan = optimize_filter_expr(&tax_or);
+    assert!(matches!(
+        tax_plan.expr,
+        FilterExpr::Pred(FieldPredicate::TaxId(NumericPredicate::InSet { .. }))
+    ));
+
+    let acc_or = FilterExpr::parse("accession = 'P01308' OR accession = 'P04637'").expect("parse");
+    let acc_plan = optimize_filter_expr(&acc_or);
+    assert!(matches!(
+        acc_plan.expr,
+        FilterExpr::Pred(FieldPredicate::Accession(
+            super::super::ast::StringMatchPredicate::InSet { .. }
+        ))
+    ));
+
+    // Overlapping discrete u16 intervals coalesce into a single [100, 300] interval
+    let len_or = FilterExpr::parse("(len >= 100 AND len <= 200) OR (len >= 150 AND len <= 300)")
+        .expect("parse");
+    let len_plan = optimize_filter_expr(&len_or);
+    assert!(matches!(
+        len_plan.expr,
+        FilterExpr::Pred(FieldPredicate::SeqLen(_))
+    ));
+
+    // Disjoint with a gap (20 vs 22) must NOT merge
+    let len_gap =
+        FilterExpr::parse("(len >= 10 AND len <= 20) OR (len >= 22 AND len <= 30)").expect("parse");
+    let len_gap_plan = optimize_filter_expr(&len_gap);
+    assert!(matches!(len_gap_plan.expr, FilterExpr::Or(ref b) if b.len() == 2));
+
+    // Inclusive-touch continuous f32 intervals merge; exclusive-touch does NOT merge
+    let bio_touch = FilterExpr::parse("gravy = -1.0..0.5 OR gravy = 0.5..2.0").expect("parse");
+    let bio_touch_plan = optimize_filter_expr(&bio_touch);
+    assert!(matches!(
+        bio_touch_plan.expr,
+        FilterExpr::Pred(FieldPredicate::Biophysics1d {
+            metric: BiophysicsMetric::Gravy,
+            ..
+        })
+    ));
+
+    let bio_half_open = FilterExpr::parse("gravy >= 0.5 OR gravy >= 1.0").expect("parse");
+    let bio_half_plan = optimize_filter_expr(&bio_half_open);
+    assert!(matches!(
+        bio_half_plan.expr,
+        FilterExpr::Pred(FieldPredicate::Biophysics1d {
+            metric: BiophysicsMetric::Gravy,
+            ..
+        })
+    ));
+
+    let bio_excl =
+        FilterExpr::parse("(gravy > 0.0 AND gravy < 1.0) OR (gravy > 1.0 AND gravy < 2.0)")
+            .expect("parse");
+    let bio_excl_plan = optimize_filter_expr(&bio_excl);
+    assert!(matches!(bio_excl_plan.expr, FilterExpr::Or(ref b) if b.len() == 2));
+}

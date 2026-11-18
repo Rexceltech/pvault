@@ -1,0 +1,1215 @@
+//! Field catalog, predicate sum types, and domain architecture patterns for the 4-Tier Filter Mini-DSL.
+
+use crate::prosite::PrositePattern;
+use pvault_3d::ConstellationSpec;
+use pvault_core::biophysics::BiophysicsMetric;
+use pvault_core::predicates::{
+    ConformationFilter, NumericPredicate, PredicatePolarity, TerminalWindowPredicate,
+};
+use pvault_core::types::{
+    ClusterId, CofactorCode, LicenseKind, Percentage, PfamTier, SeqId, StructureSource,
+    SubcellularLocation, TaxId,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Closed 5-tier execution cost hierarchy (`Option<EvalCostTier>` is 1 byte via niche optimization).
+///
+/// Discriminants are ordered strictly by ascending evaluation cost (`Tier 0 -> Tier 1 -> Tier 2 -> Tier 3B -> Tier 3A`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum EvalCostTier {
+    /// Tier 0: Precomputed `RoaringBitmap`s, binary-searched index tables, and handle bitmaps.
+    Tier0IndexBitmap = 1,
+    /// Tier 1: `ClusterDir` (`RawClusterMeta`) and `CentroidEntropyArena` SWAR `popcnt`.
+    Tier1ClusterDir = 2,
+    /// Tier 2: `SeqDir` (`RawSeqEntry`) linear candidate refinement.
+    Tier2SeqDir = 3,
+    /// Tier 3B: `.p3d` `ChainDir`, `ConformationDir`, and State 0 `SecondaryStructure` torsion frame scan.
+    Tier3BStructure3D = 4,
+    /// Tier 3A: 1D `AaComposition` (`[u16; 20]`) biophysical evaluation over `CentroidArena` + `DeltaArena`.
+    Tier3ABiophysics1D = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<EvalCostTier>>() == 1);
+
+/// Closed 66-variant canonical `WHERE` filter field catalog (`Option<CanonicalFilterField>` is 1 byte
+/// via niche optimization, `INV-DSL-CANONICAL-FIELDS-1`).
+///
+/// Every filterable field in the `WHERE` Mini-DSL has exactly one canonical `snake_case` identifier
+/// with zero aliases across the Rust parser, TypeScript UI catalog, Python SDK, and documentation.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalFilterField {
+    // Tier 0: Index & Metadata Bitmaps (17 fields)
+    TaxId = 1,
+    Clade = 2,
+    Species = 3,
+    Family = 4,
+    FamilyId = 5,
+    ClusterId = 6,
+    SeqId = 7,
+    Accession = 8,
+    Gene = 9,
+    Description = 10,
+    Pe = 11,
+    Reviewed = 12,
+    Has3d = 13,
+    Tier = 14,
+    Arch = 15,
+    Ec = 56,
+    Location = 57,
+    // Tier 1: Cluster Directory (3 fields)
+    ClusterSize = 16,
+    CentroidLen = 17,
+    ConservedPct = 18,
+    // Tier 2: Sequence Directory (4 fields)
+    Len = 19,
+    PctId = 20,
+    Cov = 21,
+    IsCentroid = 22,
+    // Tier 3A: 1D Biophysics, Terminus Integrity & PROSITE Motifs (26 fields)
+    Pi = 23,
+    Charge = 24,
+    Gravy = 25,
+    Cys = 26,
+    CysPct = 27,
+    AromaticPct = 28,
+    TrpTyr = 29,
+    SeqEntropy = 30,
+    Mw = 31,
+    AliphaticIndex = 32,
+    Pro = 33,
+    ProPct = 62,
+    A280 = 34,
+    Fcr = 35,
+    MaxHydro19 = 36,
+    TmHelices = 58,
+    HasSignalPeptide = 59,
+    CoiledCoils = 60,
+    LongestIdr = 61,
+    HasIntactNTerm = 65,
+    HasIntactCTerm = 66,
+    Motif = 37,
+    NTermGravy = 38,
+    CTermGravy = 39,
+    NTermCharge = 40,
+    CTermCharge = 41,
+    // Tier 3B: .p3d 3D Structure & Kinematics (16 fields)
+    Plddt = 42,
+    MinPlddt = 43,
+    BFactor = 63,
+    MaxBFactor = 64,
+    Resolution = 44,
+    Source = 45,
+    License = 46,
+    Cofactor = 47,
+    Conformations = 48,
+    HelixPct = 49,
+    SheetPct = 50,
+    CoilPct = 51,
+    Motif3di = 52,
+    HingeResidues = 53,
+    HingeRmsd = 54,
+    Triad = 55,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CanonicalFilterField>>() == 1);
+
+impl CanonicalFilterField {
+    /// Complete ordered list of all 66 canonical `WHERE` filter fields (`INV-DSL-CANONICAL-FIELDS-1`).
+    pub const ALL: &'static [Self; 66] = &[
+        Self::TaxId,
+        Self::Clade,
+        Self::Species,
+        Self::Family,
+        Self::FamilyId,
+        Self::ClusterId,
+        Self::SeqId,
+        Self::Accession,
+        Self::Gene,
+        Self::Description,
+        Self::Pe,
+        Self::Reviewed,
+        Self::Has3d,
+        Self::Tier,
+        Self::Arch,
+        Self::Ec,
+        Self::Location,
+        Self::ClusterSize,
+        Self::CentroidLen,
+        Self::ConservedPct,
+        Self::Len,
+        Self::PctId,
+        Self::Cov,
+        Self::IsCentroid,
+        Self::Pi,
+        Self::Charge,
+        Self::Gravy,
+        Self::Cys,
+        Self::CysPct,
+        Self::AromaticPct,
+        Self::TrpTyr,
+        Self::SeqEntropy,
+        Self::Mw,
+        Self::AliphaticIndex,
+        Self::Pro,
+        Self::ProPct,
+        Self::A280,
+        Self::Fcr,
+        Self::MaxHydro19,
+        Self::TmHelices,
+        Self::HasSignalPeptide,
+        Self::CoiledCoils,
+        Self::LongestIdr,
+        Self::HasIntactNTerm,
+        Self::HasIntactCTerm,
+        Self::Motif,
+        Self::NTermGravy,
+        Self::CTermGravy,
+        Self::NTermCharge,
+        Self::CTermCharge,
+        Self::Plddt,
+        Self::MinPlddt,
+        Self::BFactor,
+        Self::MaxBFactor,
+        Self::Resolution,
+        Self::Source,
+        Self::License,
+        Self::Cofactor,
+        Self::Conformations,
+        Self::HelixPct,
+        Self::SheetPct,
+        Self::CoilPct,
+        Self::Motif3di,
+        Self::HingeResidues,
+        Self::HingeRmsd,
+        Self::Triad,
+    ];
+
+    /// Returns the exact canonical `snake_case` field name.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TaxId => "tax_id",
+            Self::Clade => "clade",
+            Self::Species => "species",
+            Self::Family => "family",
+            Self::FamilyId => "family_id",
+            Self::ClusterId => "cluster_id",
+            Self::SeqId => "seq_id",
+            Self::Accession => "accession",
+            Self::Gene => "gene",
+            Self::Description => "description",
+            Self::Pe => "pe",
+            Self::Reviewed => "reviewed",
+            Self::Has3d => "has_3d",
+            Self::Tier => "tier",
+            Self::Arch => "arch",
+            Self::Ec => "ec",
+            Self::Location => "location",
+            Self::ClusterSize => "cluster_size",
+            Self::CentroidLen => "centroid_len",
+            Self::ConservedPct => "conserved_pct",
+            Self::Len => "len",
+            Self::PctId => "pct_id",
+            Self::Cov => "cov",
+            Self::IsCentroid => "is_centroid",
+            Self::Pi => "pi",
+            Self::Charge => "charge",
+            Self::Gravy => "gravy",
+            Self::Cys => "cys",
+            Self::CysPct => "cys_pct",
+            Self::AromaticPct => "aromatic_pct",
+            Self::TrpTyr => "trp_tyr",
+            Self::SeqEntropy => "seq_entropy",
+            Self::Mw => "mw",
+            Self::AliphaticIndex => "aliphatic_index",
+            Self::Pro => "pro",
+            Self::ProPct => "pro_pct",
+            Self::A280 => "a280",
+            Self::Fcr => "fcr",
+            Self::MaxHydro19 => "max_hydro_19",
+            Self::TmHelices => "tm_helices",
+            Self::HasSignalPeptide => "has_signal_peptide",
+            Self::CoiledCoils => "coiled_coils",
+            Self::LongestIdr => "longest_idr",
+            Self::HasIntactNTerm => "has_intact_n_term",
+            Self::HasIntactCTerm => "has_intact_c_term",
+            Self::Motif => "motif",
+            Self::NTermGravy => "n_term_gravy",
+            Self::CTermGravy => "c_term_gravy",
+            Self::NTermCharge => "n_term_charge",
+            Self::CTermCharge => "c_term_charge",
+            Self::Plddt => "plddt",
+            Self::MinPlddt => "min_plddt",
+            Self::BFactor => "b_factor",
+            Self::MaxBFactor => "max_b_factor",
+            Self::Resolution => "resolution",
+            Self::Source => "source",
+            Self::License => "license",
+            Self::Cofactor => "cofactor",
+            Self::Conformations => "conformations",
+            Self::HelixPct => "helix_pct",
+            Self::SheetPct => "sheet_pct",
+            Self::CoilPct => "coil_pct",
+            Self::Motif3di => "motif_3di",
+            Self::HingeResidues => "hinge_residues",
+            Self::HingeRmsd => "hinge_rmsd",
+            Self::Triad => "triad",
+        }
+    }
+
+    /// Returns the execution cost tier for this canonical field.
+    #[inline]
+    #[must_use]
+    pub const fn cost_tier(self) -> EvalCostTier {
+        match self {
+            Self::TaxId
+            | Self::Clade
+            | Self::Species
+            | Self::Family
+            | Self::FamilyId
+            | Self::ClusterId
+            | Self::SeqId
+            | Self::Accession
+            | Self::Gene
+            | Self::Description
+            | Self::Pe
+            | Self::Reviewed
+            | Self::Has3d
+            | Self::Tier
+            | Self::Arch
+            | Self::Ec
+            | Self::Location => EvalCostTier::Tier0IndexBitmap,
+            Self::ClusterSize | Self::CentroidLen | Self::ConservedPct => {
+                EvalCostTier::Tier1ClusterDir
+            }
+            Self::Len | Self::PctId | Self::Cov | Self::IsCentroid => EvalCostTier::Tier2SeqDir,
+            Self::Pi
+            | Self::Charge
+            | Self::Gravy
+            | Self::Cys
+            | Self::CysPct
+            | Self::AromaticPct
+            | Self::TrpTyr
+            | Self::SeqEntropy
+            | Self::Mw
+            | Self::AliphaticIndex
+            | Self::Pro
+            | Self::ProPct
+            | Self::A280
+            | Self::Fcr
+            | Self::MaxHydro19
+            | Self::TmHelices
+            | Self::HasSignalPeptide
+            | Self::CoiledCoils
+            | Self::LongestIdr
+            | Self::HasIntactNTerm
+            | Self::HasIntactCTerm
+            | Self::Motif
+            | Self::NTermGravy
+            | Self::CTermGravy
+            | Self::NTermCharge
+            | Self::CTermCharge => EvalCostTier::Tier3ABiophysics1D,
+            Self::Plddt
+            | Self::MinPlddt
+            | Self::BFactor
+            | Self::MaxBFactor
+            | Self::Resolution
+            | Self::Source
+            | Self::License
+            | Self::Cofactor
+            | Self::Conformations
+            | Self::HelixPct
+            | Self::SheetPct
+            | Self::CoilPct
+            | Self::Motif3di
+            | Self::HingeResidues
+            | Self::HingeRmsd
+            | Self::Triad => EvalCostTier::Tier3BStructure3D,
+        }
+    }
+
+    /// Parses a case-insensitive canonical field identifier (`INV-DSL-CANONICAL-FIELDS-1`).
+    ///
+    /// Rejects all legacy aliases (`None`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tax_id" => Some(Self::TaxId),
+            "clade" => Some(Self::Clade),
+            "species" => Some(Self::Species),
+            "family" => Some(Self::Family),
+            "family_id" => Some(Self::FamilyId),
+            "cluster_id" => Some(Self::ClusterId),
+            "seq_id" => Some(Self::SeqId),
+            "accession" => Some(Self::Accession),
+            "gene" => Some(Self::Gene),
+            "description" => Some(Self::Description),
+            "pe" => Some(Self::Pe),
+            "reviewed" => Some(Self::Reviewed),
+            "has_3d" => Some(Self::Has3d),
+            "tier" => Some(Self::Tier),
+            "arch" => Some(Self::Arch),
+            "ec" => Some(Self::Ec),
+            "location" => Some(Self::Location),
+            "cluster_size" => Some(Self::ClusterSize),
+            "centroid_len" => Some(Self::CentroidLen),
+            "conserved_pct" => Some(Self::ConservedPct),
+            "len" => Some(Self::Len),
+            "pct_id" => Some(Self::PctId),
+            "cov" => Some(Self::Cov),
+            "is_centroid" => Some(Self::IsCentroid),
+            "pi" => Some(Self::Pi),
+            "charge" => Some(Self::Charge),
+            "gravy" => Some(Self::Gravy),
+            "cys" => Some(Self::Cys),
+            "cys_pct" => Some(Self::CysPct),
+            "aromatic_pct" => Some(Self::AromaticPct),
+            "trp_tyr" => Some(Self::TrpTyr),
+            "seq_entropy" => Some(Self::SeqEntropy),
+            "mw" => Some(Self::Mw),
+            "aliphatic_index" => Some(Self::AliphaticIndex),
+            "pro" => Some(Self::Pro),
+            "pro_pct" => Some(Self::ProPct),
+            "a280" => Some(Self::A280),
+            "fcr" => Some(Self::Fcr),
+            "max_hydro_19" => Some(Self::MaxHydro19),
+            "tm_helices" => Some(Self::TmHelices),
+            "has_signal_peptide" => Some(Self::HasSignalPeptide),
+            "coiled_coils" => Some(Self::CoiledCoils),
+            "longest_idr" => Some(Self::LongestIdr),
+            "has_intact_n_term" => Some(Self::HasIntactNTerm),
+            "has_intact_c_term" => Some(Self::HasIntactCTerm),
+            "motif" => Some(Self::Motif),
+            "n_term_gravy" => Some(Self::NTermGravy),
+            "c_term_gravy" => Some(Self::CTermGravy),
+            "n_term_charge" => Some(Self::NTermCharge),
+            "c_term_charge" => Some(Self::CTermCharge),
+            "plddt" => Some(Self::Plddt),
+            "min_plddt" => Some(Self::MinPlddt),
+            "b_factor" => Some(Self::BFactor),
+            "max_b_factor" => Some(Self::MaxBFactor),
+            "resolution" => Some(Self::Resolution),
+            "source" => Some(Self::Source),
+            "license" => Some(Self::License),
+            "cofactor" => Some(Self::Cofactor),
+            "conformations" => Some(Self::Conformations),
+            "helix_pct" => Some(Self::HelixPct),
+            "sheet_pct" => Some(Self::SheetPct),
+            "coil_pct" => Some(Self::CoilPct),
+            "motif_3di" => Some(Self::Motif3di),
+            "hinge_residues" => Some(Self::HingeResidues),
+            "hinge_rmsd" => Some(Self::HingeRmsd),
+            "triad" => Some(Self::Triad),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for CanonicalFilterField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Strongly-typed string matching predicate for `species`, `family`, `accession`, `gene`, and `description`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StringMatchPredicate {
+    /// Case-insensitive exact match (`=`) or negated exact match (`!=`).
+    Exact {
+        pattern: String,
+        polarity: PredicatePolarity,
+    },
+    /// Case-insensitive prefix match (`^=` or `LIKE 'PF00001%'`).
+    Prefix {
+        prefix: String,
+        polarity: PredicatePolarity,
+    },
+    /// Case-insensitive substring match (`~=` / `CONTAINS` / `LIKE '%HUMAN%'`).
+    Contains {
+        needle: String,
+        polarity: PredicatePolarity,
+    },
+    /// Case-insensitive discrete set membership (`IN ('HUMAN', 'ECOLI')`).
+    InSet {
+        values: Vec<String>,
+        polarity: PredicatePolarity,
+    },
+}
+
+/// Multi-conjunct fused `description` predicate combining a non-zero 256-bit positive trigram
+/// Bloom mask with 2 or more `StringMatchPredicate`s evaluated in a single `HeaderPage` pass (`RM-100`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusedDescriptionPredicate {
+    pub preds: Vec<StringMatchPredicate>,
+    pub required_bloom: pvault_storage::metadata::HeaderPageTrigramBloom256,
+}
+
+impl StringMatchPredicate {
+    /// Splits inline negation (`!=`, `!^=`, `!~=`, `NOT IN`) into `(positive_predicate, is_negated)`.
+    #[inline]
+    #[must_use]
+    pub fn split_negation(&self) -> (Self, bool) {
+        match self {
+            Self::Exact {
+                pattern,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::Exact {
+                    pattern: pattern.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            Self::Prefix {
+                prefix,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::Prefix {
+                    prefix: prefix.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            Self::Contains {
+                needle,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::Contains {
+                    needle: needle.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            Self::InSet {
+                values,
+                polarity: PredicatePolarity::Negated,
+            } => (
+                Self::InSet {
+                    values: values.clone(),
+                    polarity: PredicatePolarity::Positive,
+                },
+                true,
+            ),
+            other => (other.clone(), false),
+        }
+    }
+
+    /// Returns the 256-bit positive ASCII trigram Bloom filter mask required for any candidate
+    /// string to satisfy `self` (`HeaderPageTrigramBloom256::ZERO` for negated predicates or `< 3` byte needles).
+    #[must_use]
+    pub fn positive_trigram_bloom_256(
+        &self,
+    ) -> pvault_storage::metadata::HeaderPageTrigramBloom256 {
+        use pvault_storage::metadata::{HeaderPageTrigramBloom256, ascii_upper_trigram_mask_256};
+
+        match self {
+            Self::Exact {
+                pattern: pat,
+                polarity: PredicatePolarity::Positive,
+            }
+            | Self::Prefix {
+                prefix: pat,
+                polarity: PredicatePolarity::Positive,
+            }
+            | Self::Contains {
+                needle: pat,
+                polarity: PredicatePolarity::Positive,
+            } => ascii_upper_trigram_mask_256(pat.as_bytes()),
+            Self::InSet {
+                values,
+                polarity: PredicatePolarity::Positive,
+            } => {
+                let Some((first, rest)) = values.split_first() else {
+                    return HeaderPageTrigramBloom256::ZERO;
+                };
+                let mut mask = ascii_upper_trigram_mask_256(first.as_bytes());
+                for val in rest {
+                    mask.intersect_with(ascii_upper_trigram_mask_256(val.as_bytes()));
+                }
+                mask
+            }
+            _ => HeaderPageTrigramBloom256::ZERO,
+        }
+    }
+
+    /// Evaluates this string predicate against `candidate` (ASCII case-insensitive).
+    #[must_use]
+    pub fn matches_str(&self, candidate: &str) -> bool {
+        match self {
+            Self::Exact { pattern, polarity } => {
+                polarity.apply(candidate.eq_ignore_ascii_case(pattern))
+            }
+            Self::Prefix { prefix, polarity } => {
+                let hit = candidate.len() >= prefix.len()
+                    && candidate[..prefix.len()].eq_ignore_ascii_case(prefix);
+                polarity.apply(hit)
+            }
+            Self::Contains { needle, polarity } => {
+                let n_bytes = needle.as_bytes();
+                let h_bytes = candidate.as_bytes();
+                let hit = if let Some((&first, rest)) = n_bytes.split_first() {
+                    if n_bytes.len() > h_bytes.len() {
+                        false
+                    } else {
+                        let last_start = h_bytes.len() - n_bytes.len();
+                        let lo = first.to_ascii_lowercase();
+                        let hi = first.to_ascii_uppercase();
+                        memchr::memchr2_iter(lo, hi, &h_bytes[..=last_start]).any(|pos| {
+                            h_bytes[pos + 1..pos + 1 + rest.len()].eq_ignore_ascii_case(rest)
+                        })
+                    }
+                } else {
+                    true
+                };
+                polarity.apply(hit)
+            }
+            Self::InSet { values, polarity } => {
+                let hit = values.iter().any(|v| candidate.eq_ignore_ascii_case(v));
+                polarity.apply(hit)
+            }
+        }
+    }
+
+    /// Inverts this string match predicate (`!(self.matches_str(s))`).
+    #[must_use]
+    pub fn invert(&self) -> Self {
+        match self {
+            Self::Exact { pattern, polarity } => Self::Exact {
+                pattern: pattern.clone(),
+                polarity: polarity.invert(),
+            },
+            Self::Prefix { prefix, polarity } => Self::Prefix {
+                prefix: prefix.clone(),
+                polarity: polarity.invert(),
+            },
+            Self::Contains { needle, polarity } => Self::Contains {
+                needle: needle.clone(),
+                polarity: polarity.invert(),
+            },
+            Self::InSet { values, polarity } => Self::InSet {
+                values: values.clone(),
+                polarity: polarity.invert(),
+            },
+        }
+    }
+}
+
+/// Closed 11-variant `.p3d` numeric structural metric (`Option<Structure3dMetric>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Structure3dMetric {
+    /// State 0 predicted mean `pLDDT` confidence score (`0..=100`, predicted structures only).
+    Plddt = 1,
+    /// Experimental structure resolution in Ångströms (`> 0.0`, e.g. `2.0`).
+    Resolution = 2,
+    /// Number of stored 3D conformations for the chain (`>= 1`).
+    Conformations = 3,
+    /// Percentage (`0.0..=100.0`) of State 0 residues in $\alpha$-helix (`SecondaryStructure::Helix`).
+    HelixPct = 4,
+    /// Percentage (`0.0..=100.0`) of State 0 residues in $\beta$-sheet (`SecondaryStructure::Sheet`).
+    SheetPct = 5,
+    /// Percentage (`0.0..=100.0`) of State 0 residues in loop/turn/coil (`SecondaryStructure::Loop | Turn`).
+    CoilPct = 6,
+    /// Active hinge residue count between State 0 and State 1 (`POPCNT` of `active_residue_mask`, `0` if `conf_count < 2`).
+    HingeResidues = 7,
+    /// Reconstructed 3D backbone RMSD in Ångströms between State 0 and State 1 (`0.0` if `conf_count < 2`).
+    HingeRmsd = 8,
+    /// State 0 predicted minimum per-residue `pLDDT` confidence score (`0..=100`, predicted structures only).
+    MinPlddt = 9,
+    /// State 0 experimental mean Debye-Waller $B$-factor in $\text{\AA}^2$ (`0.5..=127.5`, experimental X-ray/cryo-EM only).
+    BFactor = 10,
+    /// State 0 experimental maximum per-residue Debye-Waller $B$-factor in $\text{\AA}^2$ (`0.5..=127.5`, experimental X-ray/cryo-EM only).
+    MaxBFactor = 11,
+}
+
+impl Structure3dMetric {
+    /// Returns the short-circuit evaluation priority within Tier 3B (`1..=5`, lower is cheaper).
+    #[inline]
+    #[must_use]
+    pub const fn eval_priority(self) -> u8 {
+        match self {
+            Self::Plddt
+            | Self::MinPlddt
+            | Self::BFactor
+            | Self::MaxBFactor
+            | Self::Resolution
+            | Self::Conformations
+            | Self::HelixPct
+            | Self::SheetPct
+            | Self::CoilPct => 1,
+            Self::HingeResidues => 3,
+            Self::HingeRmsd => 5,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Structure3dMetric>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Structure3dMetric>>() == 1);
+
+/// Maximum number of ordered steps allowed in a single [`ArchPattern`] (`INV-PDOM-PROTEIN-CSR`).
+pub const MAX_ARCH_STEPS: usize = 8;
+
+/// Default minimum residue gap (`next.env_start as i32 - prev.env_end as i32`) allowed between
+/// consecutive N-to-C domain architecture steps when using `~` or `->` (`-32` residues to tolerate
+/// minor Pfam HMM envelope overlaps).
+pub const DEFAULT_ARCH_MIN_LINKER_GAP: i32 = -32;
+
+/// Target selector for a single step in an ordered [`ArchPattern`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArchTarget {
+    /// Any Pfam domain (`*` wildcard step).
+    Wildcard,
+    /// Specific Pfam family accession (`PF00017`) or short name (`SH2`).
+    Family(String),
+}
+
+/// Single step in an N-to-C ordered domain architecture chain (`INV-PDOM-PROTEIN-CSR`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchStep {
+    /// Family selector (`PF00017`, `SH2`, or `*`).
+    pub target: ArchTarget,
+    /// Minimum repetition count (`0` only for unquantified `*` wildcard steps).
+    pub min_rep: u8,
+    /// Maximum repetition count (`>= min_rep`, up to `u8::MAX` for unquantified `*` wildcard steps).
+    pub max_rep: u8,
+    /// Minimum residue gap (`next.env_start as i32 - prev.env_end as i32`) from the preceding
+    /// matched domain step (`-32` default).
+    pub min_linker_gap: i32,
+    /// Maximum residue gap from the preceding matched domain step (`i32::MAX` default).
+    pub max_linker_gap: i32,
+}
+
+/// Compiled N-to-C domain architecture query (`WHERE arch = 'SH2~SH3~Pkinase'`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchPattern {
+    /// Ordered N-to-C architecture steps (`1..=8`).
+    pub steps: Vec<ArchStep>,
+    /// Original raw pattern string for diagnostics.
+    pub raw: String,
+    /// Match polarity (`Positive` or `Negated`).
+    pub polarity: PredicatePolarity,
+}
+
+impl ArchPattern {
+    /// Inverts the polarity of this architecture pattern (`Positive <-> Negated`).
+    #[must_use]
+    pub fn invert(&self) -> Self {
+        Self {
+            steps: self.steps.clone(),
+            raw: self.raw.clone(),
+            polarity: self.polarity.invert(),
+        }
+    }
+
+    /// Parses an N-to-C domain architecture syntax string (`PF00017~PF00018~PF00069`,
+    /// `SH2 -> SH3 -> Pkinase`, `PF00017-[5..50]->PF00069`, `SH2~*~Pkinase`, `WD40{4,8}`).
+    pub fn parse(raw: &str, polarity: PredicatePolarity) -> anyhow::Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Empty domain architecture pattern");
+        }
+        let mut rem = trimmed;
+        let mut steps = Vec::with_capacity(4);
+        let mut min_gap = DEFAULT_ARCH_MIN_LINKER_GAP;
+        let mut max_gap = i32::MAX;
+
+        loop {
+            let (after_step, step) = parse_arch_step_token(rem, min_gap, max_gap, trimmed)?;
+            steps.push(step);
+            if steps.len() > MAX_ARCH_STEPS {
+                anyhow::bail!(
+                    "Domain architecture pattern '{trimmed}' exceeds maximum of {MAX_ARCH_STEPS} steps"
+                );
+            }
+            rem = after_step.trim_start();
+            if rem.is_empty() {
+                break;
+            }
+            let (after_sep, next_min, next_max) = parse_arch_separator(rem, trimmed)?;
+            rem = after_sep.trim_start();
+            if rem.is_empty() {
+                anyhow::bail!("Trailing separator in domain architecture pattern '{trimmed}'");
+            }
+            min_gap = next_min;
+            max_gap = next_max;
+        }
+
+        if !steps.iter().any(|s| s.min_rep >= 1) {
+            anyhow::bail!(
+                "Domain architecture pattern '{trimmed}' must contain at least one mandatory domain step"
+            );
+        }
+
+        Ok(Self {
+            steps,
+            raw: trimmed.to_owned(),
+            polarity,
+        })
+    }
+}
+
+fn parse_arch_separator<'a>(rem: &'a str, raw: &str) -> anyhow::Result<(&'a str, i32, i32)> {
+    let s = rem.trim_start();
+    if let Some(rest) = s.strip_prefix("->") {
+        return Ok((rest, DEFAULT_ARCH_MIN_LINKER_GAP, i32::MAX));
+    }
+    if let Some(after_open) = s.strip_prefix("~[") {
+        let (after_close, lo, hi) = parse_arch_bracket_gap(after_open, raw)?;
+        let after_close_trimmed = after_close.trim_start();
+        let rest = after_close_trimmed
+            .strip_prefix("->")
+            .or_else(|| after_close_trimmed.strip_prefix('~'))
+            .unwrap_or(after_close_trimmed);
+        return Ok((rest, lo, hi));
+    }
+    if let Some(rest) = s.strip_prefix('~') {
+        return Ok((rest, DEFAULT_ARCH_MIN_LINKER_GAP, i32::MAX));
+    }
+    if let Some(after_open) = s.strip_prefix("-[") {
+        let (after_close, lo, hi) = parse_arch_bracket_gap(after_open, raw)?;
+        let after_close_trimmed = after_close.trim_start();
+        let Some(rest) = after_close_trimmed
+            .strip_prefix("->")
+            .or_else(|| after_close_trimmed.strip_prefix('~'))
+        else {
+            anyhow::bail!(
+                "Expected '->' or '~' after linker gap bounds '[...]' in domain architecture pattern '{raw}'"
+            );
+        };
+        return Ok((rest, lo, hi));
+    }
+    anyhow::bail!(
+        "Expected '~', '->', or '-[min..max]->' separator in domain architecture pattern '{raw}', found '{s}'"
+    )
+}
+
+fn parse_arch_bracket_gap<'a>(
+    after_open: &'a str,
+    raw: &str,
+) -> anyhow::Result<(&'a str, i32, i32)> {
+    let Some(close_idx) = after_open.find(']') else {
+        anyhow::bail!("Unclosed '[' in linker gap bounds for architecture pattern '{raw}'");
+    };
+    let inner = after_open[..close_idx].trim();
+    let after_close = &after_open[close_idx + 1..];
+    let (lo_s, hi_s) = inner
+        .split_once("..=")
+        .or_else(|| inner.split_once(".."))
+        .or_else(|| inner.split_once(','))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid linker gap bounds '[{inner}]' in architecture pattern '{raw}' (expected '[min..max]')"
+            )
+        })?;
+    let lo: i32 = lo_s.trim().parse().map_err(|_| {
+        anyhow::anyhow!("Invalid minimum linker gap '{lo_s}' in architecture pattern '{raw}'")
+    })?;
+    let hi: i32 = hi_s.trim().parse().map_err(|_| {
+        anyhow::anyhow!("Invalid maximum linker gap '{hi_s}' in architecture pattern '{raw}'")
+    })?;
+    if lo > hi {
+        anyhow::bail!(
+            "Invalid linker gap bounds '[{inner}]' in architecture pattern '{raw}': min ({lo}) > max ({hi})"
+        );
+    }
+    Ok((after_close, lo, hi))
+}
+
+fn parse_arch_step_token<'a>(
+    rem: &'a str,
+    min_linker_gap: i32,
+    max_linker_gap: i32,
+    raw: &str,
+) -> anyhow::Result<(&'a str, ArchStep)> {
+    let s = rem.trim_start();
+    let (target, after_target) = if let Some(rest) = s.strip_prefix('*') {
+        (ArchTarget::Wildcard, rest)
+    } else {
+        let bytes = s.as_bytes();
+        let mut end = 0usize;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b == b'-' && (s[end..].starts_with("->") || s[end..].starts_with("-[")) {
+                break;
+            }
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'|') {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if end == 0 || s[..end].split('|').any(|part| part.trim().is_empty()) {
+            anyhow::bail!(
+                "Expected Pfam family accession/name or '*' in architecture pattern '{raw}', found '{s}'"
+            );
+        }
+        (ArchTarget::Family(s[..end].to_owned()), &s[end..])
+    };
+
+    let after_trimmed = after_target.trim_start();
+    let (rest, min_rep, max_rep) = if let Some(after_brace) = after_trimmed.strip_prefix('{') {
+        parse_arch_quantifier(after_brace, raw)?
+    } else {
+        match target {
+            ArchTarget::Wildcard => (after_target, 0, u8::MAX),
+            ArchTarget::Family(_) => (after_target, 1, 1),
+        }
+    };
+
+    Ok((
+        rest,
+        ArchStep {
+            target,
+            min_rep,
+            max_rep,
+            min_linker_gap,
+            max_linker_gap,
+        },
+    ))
+}
+
+fn parse_arch_quantifier<'a>(after_brace: &'a str, raw: &str) -> anyhow::Result<(&'a str, u8, u8)> {
+    let Some(close_idx) = after_brace.find('}') else {
+        anyhow::bail!("Unclosed '{{' quantifier in architecture pattern '{raw}'");
+    };
+    let inner = after_brace[..close_idx].trim();
+    let rest = &after_brace[close_idx + 1..];
+    if let Some((lo_s, hi_s)) = inner
+        .split_once(',')
+        .or_else(|| inner.split_once("..="))
+        .or_else(|| inner.split_once(".."))
+    {
+        let lo: u8 = lo_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid repetition lower bound '{lo_s}' in '{raw}'"))?;
+        let hi: u8 = hi_s
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid repetition upper bound '{hi_s}' in '{raw}'"))?;
+        if hi == 0 || lo > hi {
+            anyhow::bail!(
+                "Invalid repetition quantifier '{{{inner}}}' in '{raw}' (expected min <= max and max >= 1)"
+            );
+        }
+        Ok((rest, lo, hi))
+    } else {
+        let exact: u8 = inner
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid repetition count '{{{inner}}}' in '{raw}'"))?;
+        if exact == 0 {
+            anyhow::bail!("Repetition count '{{0}}' is not valid in architecture pattern '{raw}'");
+        }
+        Ok((rest, exact, exact))
+    }
+}
+
+/// Execution routing strategy for a [`FieldPredicate`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PredEvalRoute {
+    /// Direct Tier-0 index/bitmap lookup (`TaxId`, `Clade`, `Species`, `FamilyId`, `FamilyName`,
+    /// `ClusterId`, `SeqId`, `Accession`, `Gene`, `Pe`, `Reviewed`, `Has3d`, `Tier`, `DomainArch`).
+    Tier0Direct = 1,
+    /// Multi-pass fused `AND` pipeline (`FusedAndPlan`: Tier 1, Tier 2, Tier 3A, Tier 3B).
+    FusedPipeline = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<PredEvalRoute>>() == 1);
+
+/// Storage-backed `.p3d` residue slice evaluation helpers for [`TerminalWindowPredicate`].
+pub trait TerminalWindowPredicateP3dExt {
+    /// Evaluates this predicate directly on a 5-bit packed `.p3d` residue slice (`0` heap allocations).
+    fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool;
+
+    /// Evaluates this predicate directly on a 5-bit packed `.p3d` residue slice gated by the
+    /// `.pvault` sequence's [`pvault_core::types::SequenceTermini`] (`INV-TERMINUS-PREDICATE-GUARD-1`).
+    fn matches_p3d_residue_slice_with_termini(
+        &self,
+        slice: pvault_storage::p3d::P3dResidueSlice<'_>,
+        termini: pvault_core::types::SequenceTermini,
+    ) -> bool;
+}
+
+impl TerminalWindowPredicateP3dExt for TerminalWindowPredicate {
+    #[inline]
+    fn matches_p3d_residue_slice(&self, slice: pvault_storage::p3d::P3dResidueSlice<'_>) -> bool {
+        let m = match slice {
+            pvault_storage::p3d::P3dResidueSlice::FullChainPacked { packed_5bit, len } => {
+                pvault_core::biophysics::eval_terminal_biophysics_packed(
+                    packed_5bit,
+                    usize::from(len),
+                    self.terminus,
+                    self.window_len,
+                )
+            }
+            pvault_storage::p3d::P3dResidueSlice::SubChainWindow {
+                packed_5bit,
+                chain_len,
+                start_0based,
+                slice_len,
+            } => pvault_core::biophysics::eval_terminal_biophysics_subwindow(
+                pvault_core::biophysics::PackedSubwindowSlice {
+                    packed_seq: packed_5bit,
+                    chain_len: usize::from(chain_len),
+                    start_0based: usize::from(start_0based),
+                    slice_len: usize::from(slice_len),
+                },
+                self.terminus,
+                self.window_len,
+            ),
+        };
+        self.matches_metrics(m)
+    }
+
+    #[inline]
+    fn matches_p3d_residue_slice_with_termini(
+        &self,
+        slice: pvault_storage::p3d::P3dResidueSlice<'_>,
+        termini: pvault_core::types::SequenceTermini,
+    ) -> bool {
+        self.terminus.is_intact_in(termini) && self.matches_p3d_residue_slice(slice)
+    }
+}
+
+/// Closed sum type of all filterable fields across Cost Tiers 0–3B.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldPredicate {
+    // --- Tier 0: Index & Bitmap Operations ---
+    TaxId(NumericPredicate<TaxId>),
+    Clade {
+        selectors: Vec<pvault_storage::taxonomy::CladeSelector>,
+        polarity: PredicatePolarity,
+    },
+    Species(StringMatchPredicate),
+    FamilyId(NumericPredicate<u32>),
+    FamilyName(StringMatchPredicate),
+    ClusterId(NumericPredicate<ClusterId>),
+    SeqId(NumericPredicate<SeqId>),
+    Accession(StringMatchPredicate),
+    Gene(StringMatchPredicate),
+    Pe(NumericPredicate<u8>),
+    Reviewed(bool),
+    Has3d(ConformationFilter),
+    Tier {
+        tiers: Vec<PfamTier>,
+        polarity: PredicatePolarity,
+    },
+    Description(StringMatchPredicate),
+    DescriptionFused(FusedDescriptionPredicate),
+    DomainArch(ArchPattern),
+    Ec(StringMatchPredicate),
+    Location {
+        locations: Vec<SubcellularLocation>,
+        polarity: PredicatePolarity,
+    },
+
+    // --- Tier 1: ClusterDir & CentroidEntropyArena ---
+    ClusterSize(NumericPredicate<u32>),
+    CentroidLen(NumericPredicate<u16>),
+    ConservedPct(NumericPredicate<f32>),
+
+    // --- Tier 2: SeqDir RawSeqEntry ---
+    SeqLen(NumericPredicate<u16>),
+    PctId(NumericPredicate<Percentage>),
+    Cov(NumericPredicate<Percentage>),
+    IsCentroid(bool),
+
+    // --- Tier 3B: .p3d 3D Structural, 3Di Motif, Secondary Structure & Hinge Dynamics ---
+    StructureSource {
+        sources: Vec<StructureSource>,
+        polarity: PredicatePolarity,
+    },
+    StructureLicense {
+        licenses: Vec<LicenseKind>,
+        polarity: PredicatePolarity,
+    },
+    StructureCofactor {
+        cofactors: Vec<CofactorCode>,
+        wildcard_any: bool,
+        polarity: PredicatePolarity,
+    },
+    Structure3diMotif {
+        pattern: Box<PrositePattern>,
+        raw: String,
+        polarity: PredicatePolarity,
+    },
+    Structure3d {
+        metric: Structure3dMetric,
+        pred: NumericPredicate<f32>,
+    },
+    StructureConstellation {
+        spec: Box<ConstellationSpec>,
+        raw: String,
+        polarity: PredicatePolarity,
+    },
+
+    // --- Tier 3A: 1D Biophysical Properties, Terminus Integrity & PROSITE Sequence Motifs ---
+    Biophysics1d {
+        metric: BiophysicsMetric,
+        pred: NumericPredicate<f32>,
+    },
+    TmHelices(NumericPredicate<u8>),
+    HasSignalPeptide(bool),
+    CoiledCoils(NumericPredicate<u8>),
+    LongestIdr(NumericPredicate<u16>),
+    HasIntactNTerm(bool),
+    HasIntactCTerm(bool),
+    TerminalBiophysics(TerminalWindowPredicate),
+    PrositeMotif {
+        pattern: Box<PrositePattern>,
+        raw: String,
+        polarity: PredicatePolarity,
+    },
+}
+
+impl FieldPredicate {
+    /// Returns the execution cost tier for this field predicate.
+    #[inline]
+    #[must_use]
+    pub const fn cost_tier(&self) -> EvalCostTier {
+        match self {
+            Self::TaxId(_)
+            | Self::Clade { .. }
+            | Self::Species(_)
+            | Self::FamilyId(_)
+            | Self::FamilyName(_)
+            | Self::ClusterId(_)
+            | Self::SeqId(_)
+            | Self::Accession(_)
+            | Self::Gene(_)
+            | Self::Pe(_)
+            | Self::Reviewed(_)
+            | Self::Has3d(_)
+            | Self::Tier { .. }
+            | Self::Description(_)
+            | Self::DescriptionFused(_)
+            | Self::DomainArch(_)
+            | Self::Ec(_)
+            | Self::Location { .. } => EvalCostTier::Tier0IndexBitmap,
+            Self::ClusterSize(_) | Self::CentroidLen(_) | Self::ConservedPct(_) => {
+                EvalCostTier::Tier1ClusterDir
+            }
+            Self::SeqLen(_) | Self::PctId(_) | Self::Cov(_) | Self::IsCentroid(_) => {
+                EvalCostTier::Tier2SeqDir
+            }
+            Self::StructureSource { .. }
+            | Self::StructureLicense { .. }
+            | Self::StructureCofactor { .. }
+            | Self::Structure3diMotif { .. }
+            | Self::Structure3d { .. }
+            | Self::StructureConstellation { .. } => EvalCostTier::Tier3BStructure3D,
+            Self::Biophysics1d { .. }
+            | Self::TmHelices(_)
+            | Self::HasSignalPeptide(_)
+            | Self::CoiledCoils(_)
+            | Self::LongestIdr(_)
+            | Self::HasIntactNTerm(_)
+            | Self::HasIntactCTerm(_)
+            | Self::TerminalBiophysics(_)
+            | Self::PrositeMotif { .. } => EvalCostTier::Tier3ABiophysics1D,
+        }
+    }
+
+    /// Returns the execution routing strategy (`Tier0Direct` vs `FusedPipeline`) for this predicate (`ARCH-1`).
+    #[inline]
+    #[must_use]
+    pub const fn eval_route(&self) -> PredEvalRoute {
+        match self.cost_tier() {
+            EvalCostTier::Tier0IndexBitmap => PredEvalRoute::Tier0Direct,
+            EvalCostTier::Tier1ClusterDir
+            | EvalCostTier::Tier2SeqDir
+            | EvalCostTier::Tier3ABiophysics1D
+            | EvalCostTier::Tier3BStructure3D => PredEvalRoute::FusedPipeline,
+        }
+    }
+
+    /// Returns the short-circuit evaluation priority within Tier 3B (`1..=5`, lower is cheaper).
+    #[inline]
+    #[must_use]
+    pub const fn p3d_eval_priority(&self) -> u8 {
+        match self {
+            Self::StructureSource { .. }
+            | Self::StructureLicense { .. }
+            | Self::StructureCofactor { .. } => 1,
+            Self::Structure3diMotif { .. } => 2,
+            Self::Structure3d { metric, .. } => metric.eval_priority(),
+            Self::StructureConstellation { .. } => 5,
+            _ => 255,
+        }
+    }
+
+    /// Attempts to invert `self` (`NOT pred -> pred_inverted`) if and only if the predicate is
+    /// total and non-nullable (`INV-OPT-NNF-TOTAL-INVERSION`):
+    /// - `SeqLen`, `CentroidLen`, `ClusterSize`, `ClusterId`, `SeqId`, `IsCentroid`, `Has3d` (`With3dEnsemble <-> Without3dEnsemble`),
+    /// - `Species`, `FamilyName`, `PrositeMotif`, and `Accession` (`Exact`, `Prefix`, `InSet` via `apply_polarity_bitmap`; `Contains` via `matches_str`).
+    ///
+    /// Returns `None` for nullable/optional fields (`TaxId`, `FamilyId`), multi-chain existential `.p3d`
+    /// predicates (`StructureSource`, `Structure3diMotif`, `Structure3d`), `f32`-tolerance predicates
+    /// (`ConservedPct`, `Biophysics1d`), and `PctId`/`Cov`.
+    #[must_use]
+    pub fn try_invert_total(&self) -> Option<Self> {
+        match self {
+            Self::SeqLen(np) => Some(Self::SeqLen(np.invert_ord())),
+            Self::CentroidLen(np) => Some(Self::CentroidLen(np.invert_ord())),
+            Self::ClusterSize(np) => Some(Self::ClusterSize(np.invert_ord())),
+            Self::ClusterId(np) => Some(Self::ClusterId(np.invert_ord())),
+            Self::SeqId(np) => Some(Self::SeqId(np.invert_ord())),
+            Self::IsCentroid(want) => Some(Self::IsCentroid(!want)),
+            Self::Reviewed(want) => Some(Self::Reviewed(!want)),
+            Self::Has3d(cf) => {
+                let inv = match cf {
+                    ConformationFilter::With3dEnsemble => ConformationFilter::Without3dEnsemble,
+                    ConformationFilter::Without3dEnsemble => ConformationFilter::With3dEnsemble,
+                };
+                Some(Self::Has3d(inv))
+            }
+            Self::Species(sp) => Some(Self::Species(sp.invert())),
+            Self::FamilyName(sp) => Some(Self::FamilyName(sp.invert())),
+            Self::Accession(sp) => Some(Self::Accession(sp.invert())),
+            Self::Gene(sp) => Some(Self::Gene(sp.invert())),
+            Self::Description(sp) => Some(Self::Description(sp.invert())),
+            Self::Clade {
+                selectors,
+                polarity,
+            } => Some(Self::Clade {
+                selectors: selectors.clone(),
+                polarity: polarity.invert(),
+            }),
+            Self::Tier { tiers, polarity } => Some(Self::Tier {
+                tiers: tiers.clone(),
+                polarity: polarity.invert(),
+            }),
+            Self::DomainArch(pat) => Some(Self::DomainArch(pat.invert())),
+            Self::Ec(sp) => Some(Self::Ec(sp.invert())),
+            Self::Location {
+                locations,
+                polarity,
+            } => Some(Self::Location {
+                locations: locations.clone(),
+                polarity: polarity.invert(),
+            }),
+            Self::PrositeMotif {
+                pattern,
+                raw,
+                polarity,
+            } => Some(Self::PrositeMotif {
+                pattern: pattern.clone(),
+                raw: raw.clone(),
+                polarity: polarity.invert(),
+            }),
+            Self::TmHelices(np) => Some(Self::TmHelices(np.invert_ord())),
+            Self::HasSignalPeptide(want) => Some(Self::HasSignalPeptide(!want)),
+            Self::CoiledCoils(np) => Some(Self::CoiledCoils(np.invert_ord())),
+            Self::LongestIdr(np) => Some(Self::LongestIdr(np.invert_ord())),
+            Self::HasIntactNTerm(want) => Some(Self::HasIntactNTerm(!want)),
+            Self::HasIntactCTerm(want) => Some(Self::HasIntactCTerm(!want)),
+            _ => None,
+        }
+    }
+}

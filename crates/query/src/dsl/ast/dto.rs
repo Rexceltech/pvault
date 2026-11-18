@@ -1,0 +1,399 @@
+//! Pagination, projection policies, and serializable report DTOs for the 4-Tier Filter Mini-DSL.
+
+use pvault_core::biophysics::BiophysicsSummaryDto;
+use pvault_core::types::LengthBucket;
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+
+use super::expr::FilterExpr;
+use super::sort::{FilterSortChain, FilterSortOrder};
+use super::{DEFAULT_FILTER_PAGE_LIMIT, MAX_FILTER_PAGE_LIMIT};
+
+/// Controls whether [`FilterPageRequest`] computes summary length-bucket and top-taxon/superkingdom histograms
+/// during filter report materialization.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterHistogramPolicy {
+    /// Compute length-bucket, top-taxa, and top-superkingdom histograms (default for Web UI, CLI, and `include: ["histograms"]`).
+    #[default]
+    IncludeHistograms = 1,
+    /// Skip histogram computation (`[0; LengthBucket::COUNT]`, empty `top_tax_ids` and `top_superkingdoms`) when the caller does not project them.
+    SkipHistograms = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterHistogramPolicy>>() == 1);
+
+/// Controls whether Phase 2 page materialization decompresses 128-sequence `.pvpack` `HeaderPage`s
+/// to populate `FilteredSeqRecordDto::description` or resolves `accession` directly from hot
+/// Section 4 `acc_bucket_arena` (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterDescriptionPolicy {
+    /// Decompress the header page to populate both `accession` and `description` (default).
+    #[default]
+    IncludeDescription = 1,
+    /// Resolve `accession` directly from hot Section 4 (`get_accession`) and set `description` to `""`,
+    /// avoiding `.pvpack` `HeaderPage` decompression.
+    SkipDescription = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterDescriptionPolicy>>() == 1);
+
+/// Controls how Phase 2 page materialization populates `FilteredSeqRecordDto::biophysics`
+/// (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterBiophysicsMode {
+    /// Populate `BiophysicsSummaryDto` in $O(1)$ directly from hot Section 6 `SoaBiophysView` quantized
+    /// columns (`BiophysicsSummaryDto::from_soa_quantized`) without touching `.pvpack` `DeltaArena`
+    /// when `!sort.requires_materialized_refinement()` (automatically upgrades to exact residue decode
+    /// when `sort.requires_materialized_refinement()` is `true` or Section 6 is absent).
+    #[default]
+    SoaQuantizedFast = 1,
+    /// Always reconstruct exact member residue sequences from `.pvpack` `DeltaArena` / `.p3d` and compute
+    /// exact residue-level `BiophysicsSummaryDto` even when `!sort.requires_materialized_refinement()`.
+    ExactResidueDecode = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterBiophysicsMode>>() == 1);
+
+/// Cohesive Phase 2 record projection configuration for [`FilterPageRequest`] (`INV-PHASE2-PREFETCH-AND-PROJECTION`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FilterRecordProjection {
+    #[serde(default)]
+    pub description: FilterDescriptionPolicy,
+    #[serde(default)]
+    pub biophysics: FilterBiophysicsMode,
+}
+
+impl FilterRecordProjection {
+    /// Standard interactive projection: includes `description` (with coalesced `.pvpack` `HeaderPage`
+    /// `MADV_WILLNEED` prefetching) and uses $O(1)$ `SoaBiophysView` quantized biophysics unless
+    /// `sort.requires_materialized_refinement()` requires exact residue-decoded tie-breaking.
+    pub const FULL: Self = Self {
+        description: FilterDescriptionPolicy::IncludeDescription,
+        biophysics: FilterBiophysicsMode::SoaQuantizedFast,
+    };
+
+    /// Fast hot-index-only projection resolving `accession` from Section 4 and `biophysics` from Section 6
+    /// `SoaBiophysView` without touching `.pvpack`.
+    pub const HOT_INDEX_ONLY: Self = Self {
+        description: FilterDescriptionPolicy::SkipDescription,
+        biophysics: FilterBiophysicsMode::SoaQuantizedFast,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        description: FilterDescriptionPolicy,
+        biophysics: FilterBiophysicsMode,
+    ) -> Self {
+        Self {
+            description,
+            biophysics,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn includes_description(self) -> bool {
+        matches!(
+            self.description,
+            FilterDescriptionPolicy::IncludeDescription
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn requires_exact_biophysics(self) -> bool {
+        matches!(self.biophysics, FilterBiophysicsMode::ExactResidueDecode)
+    }
+}
+
+/// Bounded pagination and sort parameters (`offset` + `limit` + `sort` / `sort_chain`) for lazy `RoaringBitmap` materialization.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterPageRequest {
+    pub offset: u64,
+    pub limit: u16,
+    #[serde(default)]
+    pub sort: FilterSortOrder,
+    #[serde(default)]
+    pub sort_chain: FilterSortChain,
+    #[serde(default)]
+    pub histograms: FilterHistogramPolicy,
+    #[serde(default)]
+    pub projection: FilterRecordProjection,
+}
+
+impl Default for FilterPageRequest {
+    fn default() -> Self {
+        Self {
+            offset: 0,
+            limit: DEFAULT_FILTER_PAGE_LIMIT,
+            sort: FilterSortOrder::SeqIdAsc,
+            sort_chain: FilterSortChain::default(),
+            histograms: FilterHistogramPolicy::IncludeHistograms,
+            projection: FilterRecordProjection::FULL,
+        }
+    }
+}
+
+impl FilterPageRequest {
+    /// Creates an exact page request without clamping `limit` (used for internal/batch exports).
+    #[inline]
+    #[must_use]
+    pub const fn new(offset: u64, limit: u16, sort: FilterSortOrder) -> Self {
+        Self {
+            offset,
+            limit,
+            sort,
+            sort_chain: FilterSortChain::from_single(sort),
+            histograms: FilterHistogramPolicy::IncludeHistograms,
+            projection: FilterRecordProjection::FULL,
+        }
+    }
+
+    /// Creates a bounded interactive page request, clamping `limit` to `0..=MAX_FILTER_PAGE_LIMIT` (`500`).
+    #[inline]
+    #[must_use]
+    pub fn new_interactive(offset: u64, limit: Option<u16>) -> Self {
+        let clamped = limit
+            .unwrap_or(DEFAULT_FILTER_PAGE_LIMIT)
+            .min(MAX_FILTER_PAGE_LIMIT);
+        Self {
+            offset,
+            limit: clamped,
+            sort: FilterSortOrder::SeqIdAsc,
+            sort_chain: FilterSortChain::default(),
+            histograms: FilterHistogramPolicy::IncludeHistograms,
+            projection: FilterRecordProjection::FULL,
+        }
+    }
+
+    /// Creates a summary-only request (`limit = 0`) that skips record materialization.
+    #[inline]
+    #[must_use]
+    pub const fn summary_only() -> Self {
+        Self {
+            offset: 0,
+            limit: 0,
+            sort: FilterSortOrder::SeqIdAsc,
+            sort_chain: FilterSortChain::from_single(FilterSortOrder::SeqIdAsc),
+            histograms: FilterHistogramPolicy::IncludeHistograms,
+            projection: FilterRecordProjection::FULL,
+        }
+    }
+
+    /// Overrides the single-key sort order for this page request.
+    #[inline]
+    #[must_use]
+    pub const fn with_sort(mut self, sort: FilterSortOrder) -> Self {
+        self.sort = sort;
+        self.sort_chain = FilterSortChain::from_single(sort);
+        self
+    }
+
+    /// Overrides the multi-column sort chain for this page request (`E6`).
+    #[inline]
+    #[must_use]
+    pub const fn with_sort_chain(mut self, sort_chain: FilterSortChain) -> Self {
+        self.sort = sort_chain.primary();
+        self.sort_chain = sort_chain;
+        self
+    }
+
+    /// Returns the effective [`FilterSortChain`], honoring `self.sort` if `self.sort_chain` is single-key default.
+    #[inline]
+    #[must_use]
+    pub const fn effective_sort_chain(&self) -> FilterSortChain {
+        if self.sort_chain.len() > 1 {
+            self.sort_chain
+        } else {
+            FilterSortChain::from_single(self.sort)
+        }
+    }
+
+    /// Overrides the histogram policy for this page request.
+    #[inline]
+    #[must_use]
+    pub const fn with_histograms(mut self, histograms: FilterHistogramPolicy) -> Self {
+        self.histograms = histograms;
+        self
+    }
+
+    /// Overrides the Phase 2 record projection policy for this page request.
+    #[inline]
+    #[must_use]
+    pub const fn with_projection(mut self, projection: FilterRecordProjection) -> Self {
+        self.projection = projection;
+        self
+    }
+}
+
+/// Serializable pair of biological N- and C-terminus intactness flags (`INV-SURFACE-KEY-PARITY-1`).
+///
+/// Flattened (`#[serde(flatten)]`) onto [`FilteredSeqRecordDto`] and `SequenceLookupRecordDto`
+/// so wire JSON emits top-level `"has_intact_n_term"` and `"has_intact_c_term"` booleans while
+/// modeling terminus intactness as a cohesive 2-bit domain carrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TerminiFlagsDto {
+    #[serde(default)]
+    pub has_intact_n_term: bool,
+    #[serde(default)]
+    pub has_intact_c_term: bool,
+}
+
+impl From<pvault_core::types::SequenceTermini> for TerminiFlagsDto {
+    #[inline]
+    fn from(termini: pvault_core::types::SequenceTermini) -> Self {
+        Self {
+            has_intact_n_term: termini.has_intact_n_term(),
+            has_intact_c_term: termini.has_intact_c_term(),
+        }
+    }
+}
+
+impl From<TerminiFlagsDto> for pvault_core::types::SequenceTermini {
+    #[inline]
+    fn from(dto: TerminiFlagsDto) -> Self {
+        Self::from_flags(dto.has_intact_n_term, dto.has_intact_c_term)
+    }
+}
+
+/// Paginated sequence record materialized via `RoaringBitmap::select(rank)` with 1D biophysical metrics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FilteredSeqRecordDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    pub seq_id: u32,
+    pub cluster_id: u32,
+    #[serde(default)]
+    pub cluster_size: u32,
+    pub is_centroid: bool,
+    pub accession: String,
+    pub description: String,
+    pub tax_id: Option<u32>,
+    pub family_id: Option<u32>,
+    pub family_name: Option<String>,
+    pub seq_len: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_span: Option<pvault_core::types::CanonicalSpan1>,
+    pub pct_id_to_centroid: u8,
+    pub cov_to_centroid: u8,
+    pub has_3d: bool,
+    #[serde(default, flatten)]
+    pub termini: TerminiFlagsDto,
+    pub biophysics: BiophysicsSummaryDto,
+}
+
+impl FilteredSeqRecordDto {
+    #[inline]
+    #[must_use]
+    pub const fn has_intact_n_term(&self) -> bool {
+        self.termini.has_intact_n_term
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn has_intact_c_term(&self) -> bool {
+        self.termini.has_intact_c_term
+    }
+}
+
+/// Paginated cluster record materialized for `WHERE` filter queries with $\ge 1$ matching member sequence (`INV-WHERE-CLUSTER-PROJECTION-2`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilteredClusterRecordDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    pub cluster_id: u32,
+    pub family_id: Option<u32>,
+    pub family_name: Option<String>,
+    pub centroid_seq_id: u32,
+    pub centroid_accession: String,
+    pub centroid_description: String,
+    pub centroid_len: u16,
+    pub member_count: u32,
+    pub matched_member_count: u32,
+    pub has_3d: bool,
+}
+
+/// Declarative 4-tier filter specification for vault-wide filtering, PROSITE scans, and homolog search.
+#[derive(Clone, Debug, Default)]
+pub struct MetadataFilterSpec {
+    pub expr: FilterExpr,
+    pub page: FilterPageRequest,
+}
+
+impl MetadataFilterSpec {
+    /// Constructs a filter specification from a parsed [`FilterExpr`] with default interactive pagination (`offset = 0, limit = 50`).
+    #[must_use]
+    pub fn new(expr: FilterExpr) -> Self {
+        Self {
+            expr,
+            page: FilterPageRequest::default(),
+        }
+    }
+
+    /// Parses an optional SQL-style `WHERE` string.
+    pub fn parse_where(where_clause: Option<&str>) -> anyhow::Result<Self> {
+        let expr = FilterExpr::parse_opt(where_clause)?;
+        Ok(Self {
+            expr,
+            page: FilterPageRequest::default(),
+        })
+    }
+
+    /// Overrides the pagination window (`offset` + `limit`).
+    #[must_use]
+    pub const fn with_page(mut self, page: FilterPageRequest) -> Self {
+        self.page = page;
+        self
+    }
+
+    /// Returns `true` if `self.expr` is [`FilterExpr::All`].
+    #[inline]
+    #[must_use]
+    pub const fn is_unconstrained(&self) -> bool {
+        self.expr.is_all()
+    }
+}
+
+/// Taxon frequency entry used in metadata filter and cluster inspection summaries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxonCountDto {
+    pub tax_id: u32,
+    pub taxon_label: String,
+    pub count: u64,
+}
+
+/// Serializable aggregate summary and paginated records returned by `filter_metadata_with_summary`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MetadataFilterSummaryDto {
+    pub matched_seq_count: u64,
+    #[serde(default)]
+    pub matched_cluster_count: u64,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: u16,
+    #[serde(default)]
+    pub sort: FilterSortOrder,
+    #[serde(default)]
+    pub has_more: bool,
+    pub length_bucket_histogram: [u32; LengthBucket::COUNT],
+    pub top_tax_ids: Vec<TaxonCountDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_superkingdoms: Vec<TaxonCountDto>,
+    #[serde(default)]
+    pub records: Vec<FilteredSeqRecordDto>,
+}
+
+/// Combined bitmap + statistical summary returned by `filter_metadata_with_summary`.
+#[derive(Clone, Debug)]
+pub struct MetadataFilterReport {
+    pub bitmap: RoaringBitmap,
+    pub summary: MetadataFilterSummaryDto,
+}

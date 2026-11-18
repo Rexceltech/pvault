@@ -1,0 +1,654 @@
+//! Sort order enums and multi-column sort chains for the 4-Tier Filter Mini-DSL.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use super::dto::{FilteredClusterRecordDto, FilteredSeqRecordDto};
+
+/// Closed 38-variant sort order for sequence filter and motif search results
+/// (`Option<FilterSortOrder>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterSortOrder {
+    /// Ascending global `SeqId` order (`0..num_seqs`, zero-overhead `RoaringBitmap::select(rank)`).
+    #[default]
+    #[serde(alias = "id_asc", alias = "default")]
+    SeqIdAsc = 1,
+    /// Descending global `SeqId` order (`RoaringBitmap::select(len - 1 - rank)`).
+    #[serde(alias = "id_desc")]
+    SeqIdDesc = 2,
+    /// Shortest amino acid sequence length first (`RawSeqEntry.seq_len` Asc, then `SeqId` Asc).
+    #[serde(alias = "len_asc")]
+    SeqLenAsc = 3,
+    /// Longest amino acid sequence length first (`RawSeqEntry.seq_len` Desc, then `SeqId` Asc).
+    #[serde(alias = "len_desc")]
+    SeqLenDesc = 4,
+    /// Highest sequence identity to cluster centroid first (`RawSeqEntry.pct_id_to_centroid` Desc).
+    PctIdDesc = 5,
+    /// Lowest sequence identity to cluster centroid first (`RawSeqEntry.pct_id_to_centroid` Asc).
+    PctIdAsc = 6,
+    /// Highest alignment coverage to cluster centroid first (`RawSeqEntry.cov_to_centroid` Desc).
+    CovDesc = 7,
+    /// Largest protein family cluster member count first (`RawClusterMeta.member_count` Desc).
+    #[serde(alias = "members_desc")]
+    ClusterSizeDesc = 8,
+    /// Smallest protein family cluster member count first (`RawClusterMeta.member_count` Asc).
+    #[serde(alias = "members_asc")]
+    ClusterSizeAsc = 9,
+    /// Most hydrophilic / soluble first (`RawSeqBiophys.gravy_q` Asc, refined by exact `gravy` Asc).
+    GravyAsc = 10,
+    /// Most hydrophobic first (`RawSeqBiophys.gravy_q` Desc, refined by exact `gravy` Desc).
+    GravyDesc = 11,
+    /// Lowest isoelectric point first (`RawSeqBiophys.pi_q` Asc, refined by exact `pi` Asc).
+    PiAsc = 12,
+    /// Highest isoelectric point first (`RawSeqBiophys.pi_q` Desc, refined by exact `pi` Desc).
+    PiDesc = 13,
+    /// Most acidic net charge at pH 7.4 first (`RawSeqBiophys.charge_q` Asc, refined by exact `net_charge_ph74` Asc).
+    ChargeAsc = 14,
+    /// Most basic net charge at pH 7.4 first (`RawSeqBiophys.charge_q` Desc, refined by exact `net_charge_ph74` Desc).
+    ChargeDesc = 15,
+    /// Highest Ikai (1980) Aliphatic Index thermostability first (`RawSeqBiophys.ai_q` Desc, refined by exact `aliphatic_index` Desc).
+    #[serde(alias = "ai_desc", alias = "aliphatic_desc")]
+    AliphaticIndexDesc = 16,
+    /// Lowest Ikai (1980) Aliphatic Index first (`RawSeqBiophys.ai_q` Asc, refined by exact `aliphatic_index` Asc).
+    #[serde(alias = "ai_asc", alias = "aliphatic_asc")]
+    AliphaticIndexAsc = 17,
+    /// Highest 1D compositional Shannon entropy first (`RawSeqBiophys.entropy_q` Desc, refined by exact `seq_entropy` Desc).
+    #[serde(alias = "entropy_desc")]
+    SeqEntropyDesc = 18,
+    /// Lowest 1D compositional Shannon entropy first (`RawSeqBiophys.entropy_q` Asc, refined by exact `seq_entropy` Asc).
+    #[serde(alias = "entropy_asc")]
+    SeqEntropyAsc = 19,
+    /// Fewest Cysteine (`C`) residues first (`RawSeqBiophys.cys` Asc, refined by exact `cys_count` Asc).
+    #[serde(alias = "cys_asc")]
+    CysCountAsc = 20,
+    /// Most Cysteine (`C`) residues first (`RawSeqBiophys.cys` Desc, refined by exact `cys_count` Desc).
+    #[serde(alias = "cys_desc")]
+    CysCountDesc = 21,
+    /// Lowest monomeric molecular weight in Daltons first (`member_mw_deca_da` Asc, refined by exact `mw_da` Asc).
+    #[serde(alias = "mw_da_asc")]
+    MwAsc = 22,
+    /// Highest monomeric molecular weight in Daltons first (`member_mw_deca_da` Desc, refined by exact `mw_da` Desc).
+    #[serde(alias = "mw_da_desc")]
+    MwDesc = 23,
+    /// Highest specific UV280 absorbance ($A_{280}^{0.1\%}$) first (`RawSeqBiophys.a280_q` Desc, refined by exact `a280` Desc).
+    #[serde(alias = "uv280_desc")]
+    A280Desc = 24,
+    /// Shortest maximum SEG-20 low-complexity / intrinsically disordered run first (`RawSeqBiophys.longest_idr` Asc).
+    #[serde(alias = "idr_asc")]
+    LongestIdrAsc = 25,
+    /// Longest maximum SEG-20 low-complexity / intrinsically disordered run first (`RawSeqBiophys.longest_idr` Desc).
+    #[serde(alias = "idr_desc")]
+    LongestIdrDesc = 26,
+    /// Fewest mature-chain transmembrane helices first (`unpack_topology_tm(topology_q)` Asc).
+    TmHelicesAsc = 27,
+    /// Most mature-chain transmembrane helices first (`unpack_topology_tm(topology_q)` Desc).
+    TmHelicesDesc = 28,
+    /// Fewest Lupas 28-aa coiled-coil heptad segments first (`unpack_topology_cc(topology_q)` Asc).
+    CoiledCoilsAsc = 29,
+    /// Most Lupas 28-aa coiled-coil heptad segments first (`unpack_topology_cc(topology_q)` Desc).
+    CoiledCoilsDesc = 30,
+    /// Lowest Cysteine percentage (`0.0..=100.0%`) first (`BiophysicsColumnId::CysPct` Asc, refined by exact `cys_pct` Asc).
+    CysPctAsc = 31,
+    /// Highest Cysteine percentage (`0.0..=100.0%`) first (`BiophysicsColumnId::CysPct` Desc, refined by exact `cys_pct` Desc).
+    CysPctDesc = 32,
+    /// Lowest aromatic residue (`F + W + Y`) percentage first (`BiophysicsColumnId::AromaticPct` Asc, refined by exact `aromatic_pct` Asc).
+    AromaticPctAsc = 33,
+    /// Highest aromatic residue (`F + W + Y`) percentage first (`BiophysicsColumnId::AromaticPct` Desc, refined by exact `aromatic_pct` Desc).
+    AromaticPctDesc = 34,
+    /// Lowest Proline (`P`) percentage first (`member_pro_pct_q` Asc, refined by exact `pro_pct` Asc).
+    ProPctAsc = 35,
+    /// Highest Proline (`P`) percentage first (`member_pro_pct_q` Desc, refined by exact `pro_pct` Desc).
+    ProPctDesc = 36,
+    /// Lowest Das-Pappu fraction of charged residues (`FCR`) first (`BiophysicsColumnId::FractionChargedResidues` Asc, refined by exact `fcr` Asc).
+    FcrAsc = 37,
+    /// Highest Das-Pappu fraction of charged residues (`FCR`) first (`BiophysicsColumnId::FractionChargedResidues` Desc, refined by exact `fcr` Desc).
+    FcrDesc = 38,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterSortOrder>>() == 1);
+
+impl FilterSortOrder {
+    /// Parses a wire/CLI or SQL-style (`"<field> ASC"` / `"<field> DESC"`) sort identifier (case-insensitive).
+    /// Empty string maps to [`Self::SeqIdAsc`].
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if let Some(order) = Self::parse_normalized_token(&trimmed.to_ascii_lowercase()) {
+            return Some(order);
+        }
+        let mut parts = trimmed.split_whitespace();
+        let field = parts.next()?;
+        let dir = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let dir_lower = dir.to_ascii_lowercase();
+        if dir_lower != "asc" && dir_lower != "desc" {
+            return None;
+        }
+        let combined = format!("{}_{dir_lower}", field.to_ascii_lowercase());
+        Self::parse_normalized_token(&combined)
+    }
+
+    fn parse_normalized_token(norm: &str) -> Option<Self> {
+        match norm {
+            "" | "seq_id_asc" | "id_asc" | "seq_id" | "cluster_id_asc" | "default" => {
+                Some(Self::SeqIdAsc)
+            }
+            "seq_id_desc" | "id_desc" | "cluster_id_desc" => Some(Self::SeqIdDesc),
+            "seq_len_asc" | "len_asc" | "length_asc" | "centroid_len_asc" => Some(Self::SeqLenAsc),
+            "seq_len_desc" | "len_desc" | "length_desc" | "centroid_len_desc" => {
+                Some(Self::SeqLenDesc)
+            }
+            "pct_id_desc" | "pct_id" | "id_pct_desc" => Some(Self::PctIdDesc),
+            "pct_id_asc" | "id_pct_asc" => Some(Self::PctIdAsc),
+            "cov_desc" | "cov" | "coverage_desc" => Some(Self::CovDesc),
+            "cluster_size_desc" | "members_desc" | "member_count_desc" | "matched_members_desc" => {
+                Some(Self::ClusterSizeDesc)
+            }
+            "cluster_size_asc" | "members_asc" | "member_count_asc" | "matched_members_asc" => {
+                Some(Self::ClusterSizeAsc)
+            }
+            "gravy_asc" | "soluble" => Some(Self::GravyAsc),
+            "gravy_desc" | "hydrophobic" => Some(Self::GravyDesc),
+            "pi_asc" => Some(Self::PiAsc),
+            "pi_desc" => Some(Self::PiDesc),
+            "charge_asc" | "net_charge_asc" => Some(Self::ChargeAsc),
+            "charge_desc" | "net_charge_desc" => Some(Self::ChargeDesc),
+            "aliphatic_index_desc" | "ai_desc" | "aliphatic_desc" => Some(Self::AliphaticIndexDesc),
+            "aliphatic_index_asc" | "ai_asc" | "aliphatic_asc" => Some(Self::AliphaticIndexAsc),
+            "seq_entropy_desc" | "entropy_desc" => Some(Self::SeqEntropyDesc),
+            "seq_entropy_asc" | "entropy_asc" => Some(Self::SeqEntropyAsc),
+            "cys_count_asc" | "cys_asc" => Some(Self::CysCountAsc),
+            "cys_count_desc" | "cys_desc" => Some(Self::CysCountDesc),
+            "mw_asc" | "mw_da_asc" => Some(Self::MwAsc),
+            "mw_desc" | "mw_da_desc" => Some(Self::MwDesc),
+            "a280_desc" | "uv280_desc" => Some(Self::A280Desc),
+            "longest_idr_asc" | "idr_asc" => Some(Self::LongestIdrAsc),
+            "longest_idr_desc" | "idr_desc" => Some(Self::LongestIdrDesc),
+            "tm_helices_asc" | "tm_asc" => Some(Self::TmHelicesAsc),
+            "tm_helices_desc" | "tm_desc" => Some(Self::TmHelicesDesc),
+            "coiled_coils_asc" | "cc_asc" => Some(Self::CoiledCoilsAsc),
+            "coiled_coils_desc" | "cc_desc" => Some(Self::CoiledCoilsDesc),
+            "cys_pct_asc" => Some(Self::CysPctAsc),
+            "cys_pct_desc" => Some(Self::CysPctDesc),
+            "aromatic_pct_asc" => Some(Self::AromaticPctAsc),
+            "aromatic_pct_desc" => Some(Self::AromaticPctDesc),
+            "pro_pct_asc" => Some(Self::ProPctAsc),
+            "pro_pct_desc" => Some(Self::ProPctDesc),
+            "fcr_asc" => Some(Self::FcrAsc),
+            "fcr_desc" => Some(Self::FcrDesc),
+            _ => None,
+        }
+    }
+
+    /// Returns a canonical metric family ID (`1..=20`) used to detect duplicate sort columns in [`FilterSortChain`].
+    #[inline]
+    #[must_use]
+    pub const fn metric_family_id(self) -> u8 {
+        match self {
+            Self::SeqIdAsc | Self::SeqIdDesc => 1,
+            Self::SeqLenAsc | Self::SeqLenDesc => 2,
+            Self::PctIdDesc | Self::PctIdAsc => 3,
+            Self::CovDesc => 4,
+            Self::ClusterSizeDesc | Self::ClusterSizeAsc => 5,
+            Self::GravyAsc | Self::GravyDesc => 6,
+            Self::PiAsc | Self::PiDesc => 7,
+            Self::ChargeAsc | Self::ChargeDesc => 8,
+            Self::AliphaticIndexDesc | Self::AliphaticIndexAsc => 9,
+            Self::SeqEntropyDesc | Self::SeqEntropyAsc => 10,
+            Self::CysCountAsc | Self::CysCountDesc => 11,
+            Self::MwAsc | Self::MwDesc => 12,
+            Self::A280Desc => 13,
+            Self::LongestIdrAsc | Self::LongestIdrDesc => 14,
+            Self::TmHelicesAsc | Self::TmHelicesDesc => 15,
+            Self::CoiledCoilsAsc | Self::CoiledCoilsDesc => 16,
+            Self::CysPctAsc | Self::CysPctDesc => 17,
+            Self::AromaticPctAsc | Self::AromaticPctDesc => 18,
+            Self::ProPctAsc | Self::ProPctDesc => 19,
+            Self::FcrAsc | Self::FcrDesc => 20,
+        }
+    }
+
+    /// Returns the canonical wire string identifier for this sort order.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SeqIdAsc => "seq_id_asc",
+            Self::SeqIdDesc => "seq_id_desc",
+            Self::SeqLenAsc => "seq_len_asc",
+            Self::SeqLenDesc => "seq_len_desc",
+            Self::PctIdDesc => "pct_id_desc",
+            Self::PctIdAsc => "pct_id_asc",
+            Self::CovDesc => "cov_desc",
+            Self::ClusterSizeDesc => "cluster_size_desc",
+            Self::ClusterSizeAsc => "cluster_size_asc",
+            Self::GravyAsc => "gravy_asc",
+            Self::GravyDesc => "gravy_desc",
+            Self::PiAsc => "pi_asc",
+            Self::PiDesc => "pi_desc",
+            Self::ChargeAsc => "charge_asc",
+            Self::ChargeDesc => "charge_desc",
+            Self::AliphaticIndexDesc => "aliphatic_index_desc",
+            Self::AliphaticIndexAsc => "aliphatic_index_asc",
+            Self::SeqEntropyDesc => "seq_entropy_desc",
+            Self::SeqEntropyAsc => "seq_entropy_asc",
+            Self::CysCountAsc => "cys_count_asc",
+            Self::CysCountDesc => "cys_count_desc",
+            Self::MwAsc => "mw_asc",
+            Self::MwDesc => "mw_desc",
+            Self::A280Desc => "a280_desc",
+            Self::LongestIdrAsc => "longest_idr_asc",
+            Self::LongestIdrDesc => "longest_idr_desc",
+            Self::TmHelicesAsc => "tm_helices_asc",
+            Self::TmHelicesDesc => "tm_helices_desc",
+            Self::CoiledCoilsAsc => "coiled_coils_asc",
+            Self::CoiledCoilsDesc => "coiled_coils_desc",
+            Self::CysPctAsc => "cys_pct_asc",
+            Self::CysPctDesc => "cys_pct_desc",
+            Self::AromaticPctAsc => "aromatic_pct_asc",
+            Self::AromaticPctDesc => "aromatic_pct_desc",
+            Self::ProPctAsc => "pro_pct_asc",
+            Self::ProPctDesc => "pro_pct_desc",
+            Self::FcrAsc => "fcr_asc",
+            Self::FcrDesc => "fcr_desc",
+        }
+    }
+
+    /// Returns `true` if this sort order refines quantized Pod keys with exact `f32` biophysical values
+    /// after record materialization.
+    #[inline]
+    #[must_use]
+    pub const fn requires_materialized_refinement(self) -> bool {
+        !matches!(
+            self,
+            Self::SeqIdAsc
+                | Self::SeqIdDesc
+                | Self::SeqLenAsc
+                | Self::SeqLenDesc
+                | Self::PctIdDesc
+                | Self::PctIdAsc
+                | Self::CovDesc
+                | Self::ClusterSizeDesc
+                | Self::ClusterSizeAsc
+                | Self::LongestIdrAsc
+                | Self::LongestIdrDesc
+                | Self::TmHelicesAsc
+                | Self::TmHelicesDesc
+                | Self::CoiledCoilsAsc
+                | Self::CoiledCoilsDesc
+        )
+    }
+
+    /// Returns `true` if this sort order requires post-selection tie refinement after Phase-1
+    /// quantized Pod selection (either exact `f32` biophysical decode or overflow sentinel
+    /// refinement for `LongestIdr >= 255`, `TmHelices >= 15`, and `CoiledCoils >= 7`).
+    #[inline]
+    #[must_use]
+    pub const fn requires_post_selection_refinement(self) -> bool {
+        self.requires_materialized_refinement()
+            || matches!(
+                self,
+                Self::LongestIdrAsc
+                    | Self::LongestIdrDesc
+                    | Self::TmHelicesAsc
+                    | Self::TmHelicesDesc
+                    | Self::CoiledCoilsAsc
+                    | Self::CoiledCoilsDesc
+            )
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records on this single sort key alone
+    /// (without applying the final `(vault, seq_id)` tie-breaker).
+    #[inline]
+    #[must_use]
+    pub fn compare_field_only(
+        self,
+        a: &FilteredSeqRecordDto,
+        b: &FilteredSeqRecordDto,
+    ) -> core::cmp::Ordering {
+        match self {
+            Self::SeqIdAsc => a.seq_id.cmp(&b.seq_id),
+            Self::SeqIdDesc => b.seq_id.cmp(&a.seq_id),
+            Self::SeqLenAsc => a.seq_len.cmp(&b.seq_len),
+            Self::SeqLenDesc => b.seq_len.cmp(&a.seq_len),
+            Self::PctIdDesc => b.pct_id_to_centroid.cmp(&a.pct_id_to_centroid),
+            Self::PctIdAsc => a.pct_id_to_centroid.cmp(&b.pct_id_to_centroid),
+            Self::CovDesc => b.cov_to_centroid.cmp(&a.cov_to_centroid),
+            Self::ClusterSizeDesc => b.cluster_size.cmp(&a.cluster_size),
+            Self::ClusterSizeAsc => a.cluster_size.cmp(&b.cluster_size),
+            Self::GravyAsc => a.biophysics.gravy.total_cmp(&b.biophysics.gravy),
+            Self::GravyDesc => b.biophysics.gravy.total_cmp(&a.biophysics.gravy),
+            Self::PiAsc => a.biophysics.pi.total_cmp(&b.biophysics.pi),
+            Self::PiDesc => b.biophysics.pi.total_cmp(&a.biophysics.pi),
+            Self::ChargeAsc => a
+                .biophysics
+                .net_charge_ph74
+                .total_cmp(&b.biophysics.net_charge_ph74),
+            Self::ChargeDesc => b
+                .biophysics
+                .net_charge_ph74
+                .total_cmp(&a.biophysics.net_charge_ph74),
+            Self::AliphaticIndexDesc => b
+                .biophysics
+                .aliphatic_index
+                .total_cmp(&a.biophysics.aliphatic_index),
+            Self::AliphaticIndexAsc => a
+                .biophysics
+                .aliphatic_index
+                .total_cmp(&b.biophysics.aliphatic_index),
+            Self::SeqEntropyDesc => b
+                .biophysics
+                .seq_entropy
+                .total_cmp(&a.biophysics.seq_entropy),
+            Self::SeqEntropyAsc => a
+                .biophysics
+                .seq_entropy
+                .total_cmp(&b.biophysics.seq_entropy),
+            Self::CysCountAsc => a.biophysics.cys_count.cmp(&b.biophysics.cys_count),
+            Self::CysCountDesc => b.biophysics.cys_count.cmp(&a.biophysics.cys_count),
+            Self::MwAsc => a.biophysics.mw_da.total_cmp(&b.biophysics.mw_da),
+            Self::MwDesc => b.biophysics.mw_da.total_cmp(&a.biophysics.mw_da),
+            Self::A280Desc => b.biophysics.a280.total_cmp(&a.biophysics.a280),
+            Self::LongestIdrAsc => a.biophysics.longest_idr.cmp(&b.biophysics.longest_idr),
+            Self::LongestIdrDesc => b.biophysics.longest_idr.cmp(&a.biophysics.longest_idr),
+            Self::TmHelicesAsc => a.biophysics.tm_helices.cmp(&b.biophysics.tm_helices),
+            Self::TmHelicesDesc => b.biophysics.tm_helices.cmp(&a.biophysics.tm_helices),
+            Self::CoiledCoilsAsc => a.biophysics.coiled_coils.cmp(&b.biophysics.coiled_coils),
+            Self::CoiledCoilsDesc => b.biophysics.coiled_coils.cmp(&a.biophysics.coiled_coils),
+            Self::CysPctAsc => a.biophysics.cys_pct.total_cmp(&b.biophysics.cys_pct),
+            Self::CysPctDesc => b.biophysics.cys_pct.total_cmp(&a.biophysics.cys_pct),
+            Self::AromaticPctAsc => a
+                .biophysics
+                .aromatic_pct
+                .total_cmp(&b.biophysics.aromatic_pct),
+            Self::AromaticPctDesc => b
+                .biophysics
+                .aromatic_pct
+                .total_cmp(&a.biophysics.aromatic_pct),
+            Self::ProPctAsc => a.biophysics.pro_pct.total_cmp(&b.biophysics.pro_pct),
+            Self::ProPctDesc => b.biophysics.pro_pct.total_cmp(&a.biophysics.pro_pct),
+            Self::FcrAsc => a.biophysics.fcr.total_cmp(&b.biophysics.fcr),
+            Self::FcrDesc => b.biophysics.fcr.total_cmp(&a.biophysics.fcr),
+        }
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records using exact `f32` biophysical
+    /// values and a deterministic ascending `seq_id` tie-breaker (`INV-SORT-TOTAL-ORDER`).
+    #[inline]
+    #[must_use]
+    pub fn compare_records(
+        self,
+        a: &FilteredSeqRecordDto,
+        b: &FilteredSeqRecordDto,
+    ) -> core::cmp::Ordering {
+        self.compare_field_only(a, b)
+            .then_with(|| a.vault.cmp(&b.vault))
+            .then_with(|| a.seq_id.cmp(&b.seq_id))
+    }
+}
+
+/// Maximum number of sort keys in a multi-column [`FilterSortChain`] (`E6`).
+pub const MAX_SORT_CHAIN_KEYS: usize = 4;
+
+/// Stack-allocated (`8 bytes`), zero-heap-allocation multi-column sort chain (`E6`) supporting
+/// up to 4 [`FilterSortOrder`] keys (`"gravy_asc,len_asc"` or `"gravy ASC, len ASC"`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FilterSortChain {
+    keys: [FilterSortOrder; MAX_SORT_CHAIN_KEYS],
+    len: u8,
+}
+
+impl Default for FilterSortChain {
+    #[inline]
+    fn default() -> Self {
+        Self::from_single(FilterSortOrder::SeqIdAsc)
+    }
+}
+
+impl From<FilterSortOrder> for FilterSortChain {
+    #[inline]
+    fn from(order: FilterSortOrder) -> Self {
+        Self::from_single(order)
+    }
+}
+
+impl FilterSortChain {
+    /// Constructs a 1-key [`FilterSortChain`] from `order`.
+    #[inline]
+    #[must_use]
+    pub const fn from_single(order: FilterSortOrder) -> Self {
+        Self {
+            keys: [
+                order,
+                FilterSortOrder::SeqIdAsc,
+                FilterSortOrder::SeqIdAsc,
+                FilterSortOrder::SeqIdAsc,
+            ],
+            len: 1,
+        }
+    }
+
+    /// Parses a comma-separated wire or SQL-style sort specification (`"gravy_asc,len_asc"` or
+    /// `"gravy ASC, len ASC"`) into a [`FilterSortChain`] (`1..=4` keys with distinct metric families).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Some(Self::default());
+        }
+        let mut keys = [FilterSortOrder::SeqIdAsc; MAX_SORT_CHAIN_KEYS];
+        let mut count = 0usize;
+        for part in trimmed.split(',') {
+            if count >= MAX_SORT_CHAIN_KEYS {
+                return None;
+            }
+            let part_trimmed = part.trim();
+            if part_trimmed.is_empty() {
+                return None;
+            }
+            let order = FilterSortOrder::parse_str(part_trimmed)?;
+            let fam = order.metric_family_id();
+            if keys[..count].iter().any(|k| k.metric_family_id() == fam) {
+                return None;
+            }
+            keys[count] = order;
+            count += 1;
+        }
+        let len = u8::try_from(count).ok()?;
+        Some(Self { keys, len })
+    }
+
+    /// Returns the primary (`0`-th) sort key.
+    #[inline]
+    #[must_use]
+    pub const fn primary(&self) -> FilterSortOrder {
+        self.keys[0]
+    }
+
+    /// Returns the number of active sort keys (`1..=4`).
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Returns `false` because a valid `FilterSortChain` always contains at least 1 key.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the active slice of sort keys (`len in 1..=4`).
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[FilterSortOrder] {
+        let n = (self.len as usize).clamp(1, MAX_SORT_CHAIN_KEYS);
+        &self.keys[..n]
+    }
+
+    /// Returns `true` if any key in the chain requires exact `f32` biophysical refinement.
+    #[inline]
+    #[must_use]
+    pub fn requires_materialized_refinement(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .copied()
+            .any(FilterSortOrder::requires_materialized_refinement)
+    }
+
+    /// Returns `true` if any key in the chain requires post-selection tie refinement
+    /// (exact `f32` biophysical decode or overflow sentinel refinement).
+    #[inline]
+    #[must_use]
+    pub fn requires_post_selection_refinement(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .copied()
+            .any(FilterSortOrder::requires_post_selection_refinement)
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records across the active metric keys
+    /// in this chain alone, without applying the final `(vault, seq_id)` tie-breaker.
+    #[inline]
+    #[must_use]
+    pub fn compare_fields_only(
+        &self,
+        a: &FilteredSeqRecordDto,
+        b: &FilteredSeqRecordDto,
+    ) -> core::cmp::Ordering {
+        for &key in self.as_slice() {
+            let ord = key.compare_field_only(a, b);
+            if ord != core::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        core::cmp::Ordering::Equal
+    }
+
+    /// Compares two materialized [`FilteredSeqRecordDto`] records across all keys in this chain,
+    /// breaking final ties deterministically by `(vault, seq_id)`.
+    #[inline]
+    #[must_use]
+    pub fn compare_records(
+        &self,
+        a: &FilteredSeqRecordDto,
+        b: &FilteredSeqRecordDto,
+    ) -> core::cmp::Ordering {
+        self.compare_fields_only(a, b)
+            .then_with(|| a.vault.cmp(&b.vault))
+            .then_with(|| a.seq_id.cmp(&b.seq_id))
+    }
+
+    /// Formats the sort chain as its canonical comma-separated wire string (`"gravy_asc,len_asc"`).
+    #[inline]
+    #[must_use]
+    pub fn format_wire(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for FilterSortChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, &k) in self.as_slice().iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            f.write_str(k.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for FilterSortOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Closed 6-variant sort order for cluster-grouped `WHERE` filter results
+/// (`Option<FilterClusterSortOrder>` is 1 byte via niche optimization).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterClusterSortOrder {
+    /// Ascending `ClusterId` order (`0..num_clusters`, supports $O(\text{offset} + \text{limit})$ early exit).
+    #[default]
+    #[serde(alias = "id_asc", alias = "seq_id_asc", alias = "default")]
+    ClusterIdAsc = 1,
+    /// Highest count of matched sequences in the cluster first (`matched_member_count` Desc, then `ClusterId` Asc).
+    MatchedMembersDesc = 2,
+    /// Lowest count of matched sequences in the cluster first (`matched_member_count` Asc, then `ClusterId` Asc).
+    MatchedMembersAsc = 3,
+    /// Largest total cluster member count first (`member_count` Desc, then `ClusterId` Asc).
+    #[serde(alias = "cluster_size_desc")]
+    MembersDesc = 4,
+    /// Longest centroid sequence length first (`centroid_len` Desc, then `ClusterId` Asc).
+    #[serde(alias = "seq_len_desc", alias = "len_desc")]
+    CentroidLenDesc = 5,
+    /// Shortest centroid sequence length first (`centroid_len` Asc, then `ClusterId` Asc).
+    #[serde(alias = "seq_len_asc", alias = "len_asc")]
+    CentroidLenAsc = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<FilterClusterSortOrder>>() == 1);
+
+impl FilterClusterSortOrder {
+    /// Parses a wire/CLI cluster sort identifier (case-insensitive).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "cluster_id_asc" | "id_asc" | "seq_id_asc" | "default" => Some(Self::ClusterIdAsc),
+            "matched_members_desc" | "matched_desc" => Some(Self::MatchedMembersDesc),
+            "matched_members_asc" | "matched_asc" => Some(Self::MatchedMembersAsc),
+            "members_desc" | "cluster_size_desc" | "member_count_desc" => Some(Self::MembersDesc),
+            "centroid_len_desc" | "len_desc" | "seq_len_desc" | "length_desc" => {
+                Some(Self::CentroidLenDesc)
+            }
+            "centroid_len_asc" | "len_asc" | "seq_len_asc" | "length_asc" => {
+                Some(Self::CentroidLenAsc)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical wire string identifier for this cluster sort order.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClusterIdAsc => "cluster_id_asc",
+            Self::MatchedMembersDesc => "matched_members_desc",
+            Self::MatchedMembersAsc => "matched_members_asc",
+            Self::MembersDesc => "members_desc",
+            Self::CentroidLenDesc => "len_desc",
+            Self::CentroidLenAsc => "len_asc",
+        }
+    }
+
+    /// Compares two materialized [`FilteredClusterRecordDto`] records with deterministic
+    /// `(primary_metric, vault, cluster_id)` tie-breaking (`INV-FED-SORT-ORDER-2`).
+    #[inline]
+    #[must_use]
+    pub fn compare_records(
+        self,
+        a: &FilteredClusterRecordDto,
+        b: &FilteredClusterRecordDto,
+    ) -> core::cmp::Ordering {
+        let primary = match self {
+            Self::ClusterIdAsc => a.cluster_id.cmp(&b.cluster_id),
+            Self::MatchedMembersDesc => b.matched_member_count.cmp(&a.matched_member_count),
+            Self::MatchedMembersAsc => a.matched_member_count.cmp(&b.matched_member_count),
+            Self::MembersDesc => b.member_count.cmp(&a.member_count),
+            Self::CentroidLenDesc => b.centroid_len.cmp(&a.centroid_len),
+            Self::CentroidLenAsc => a.centroid_len.cmp(&b.centroid_len),
+        };
+        primary
+            .then_with(|| a.vault.cmp(&b.vault))
+            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+    }
+}

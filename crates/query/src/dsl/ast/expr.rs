@@ -1,0 +1,156 @@
+//! Recursive boolean filter AST (`FilterExpr`) and algebraic combinators.
+
+use roaring::RoaringBitmap;
+
+use super::fields::{EvalCostTier, FieldPredicate};
+
+/// Closed Recursive Algebraic Data Type representing a parsed `WHERE` boolean filter expression.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum FilterExpr {
+    /// Unconstrained universe (`0..num_seqs`).
+    #[default]
+    All,
+    /// Statically unsatisfiable empty set (`\emptyset`), short-circuiting evaluation in $O(1)$ time.
+    Empty,
+    /// Atomic field predicate (Tiers 0–3B).
+    Pred(FieldPredicate),
+    /// Symbolic MCP session handle reference (`@h_0001`, stored normalized as `"h_0001"`).
+    Handle(String),
+    /// Resolved in-memory `RoaringBitmap` (substituted from `Handle` or programmatic pre-filtering).
+    Bitmap(RoaringBitmap),
+    /// Cluster-wide expansion operator `clusters_of(expr)`: expands the inner sequence bitmap
+    /// to all complete clusters `[first_seq_id .. first_seq_id + member_count)` containing any match.
+    ClustersOf(Box<FilterExpr>),
+    /// Sequence-level complement `NOT expr` (`universe - eval(expr)`).
+    Not(Box<FilterExpr>),
+    /// Conjunction `expr_1 AND expr_2 AND ...` (evaluated in ascending `EvalCostTier` order).
+    And(Vec<FilterExpr>),
+    /// Disjunction `expr_1 OR expr_2 OR ...`.
+    Or(Vec<FilterExpr>),
+}
+
+impl FilterExpr {
+    /// Returns `true` if this expression is the unconstrained [`FilterExpr::All`].
+    #[inline]
+    #[must_use]
+    pub const fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Returns `true` if this expression is the statically unsatisfiable [`FilterExpr::Empty`].
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Computes the maximum [`EvalCostTier`] required by this expression subtree.
+    #[must_use]
+    pub fn max_cost_tier(&self) -> EvalCostTier {
+        match self {
+            Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => {
+                EvalCostTier::Tier0IndexBitmap
+            }
+            Self::Pred(p) => p.cost_tier(),
+            Self::ClustersOf(inner) | Self::Not(inner) => inner.max_cost_tier(),
+            Self::And(children) | Self::Or(children) => children
+                .iter()
+                .map(Self::max_cost_tier)
+                .max()
+                .unwrap_or(EvalCostTier::Tier0IndexBitmap),
+        }
+    }
+
+    /// Combines `self` and `other` with logical `AND`, flattening nested `And` nodes and eliding `All`.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Empty, _) | (_, Self::Empty) => Self::Empty,
+            (Self::All, rhs) => rhs,
+            (lhs, Self::All) => lhs,
+            (Self::And(mut a), Self::And(b)) => {
+                a.extend(b);
+                Self::And(a)
+            }
+            (Self::And(mut a), rhs) => {
+                a.push(rhs);
+                Self::And(a)
+            }
+            (lhs, Self::And(mut b)) => {
+                b.insert(0, lhs);
+                Self::And(b)
+            }
+            (lhs, rhs) => Self::And(vec![lhs, rhs]),
+        }
+    }
+
+    /// Combines `self` and `other` with logical `OR`, flattening nested `Or` nodes.
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::All, _) | (_, Self::All) => Self::All,
+            (Self::Empty, rhs) => rhs,
+            (lhs, Self::Empty) => lhs,
+            (Self::Or(mut a), Self::Or(b)) => {
+                a.extend(b);
+                Self::Or(a)
+            }
+            (Self::Or(mut a), rhs) => {
+                a.push(rhs);
+                Self::Or(a)
+            }
+            (lhs, Self::Or(mut b)) => {
+                b.insert(0, lhs);
+                Self::Or(b)
+            }
+            (lhs, rhs) => Self::Or(vec![lhs, rhs]),
+        }
+    }
+
+    /// Negates `self` (`NOT self`).
+    #[must_use]
+    pub fn negated(self) -> Self {
+        match self {
+            Self::All => Self::Empty,
+            Self::Empty => Self::All,
+            Self::Not(inner) => *inner,
+            other => Self::Not(Box::new(other)),
+        }
+    }
+
+    /// Resolves all symbolic `@h_xxxx` [`FilterExpr::Handle`] nodes in the AST into [`FilterExpr::Bitmap`]
+    /// using the supplied `resolver` closure prior to query evaluation.
+    pub fn resolve_handles<F>(&self, resolver: &mut F) -> anyhow::Result<Self>
+    where
+        F: FnMut(&str) -> anyhow::Result<RoaringBitmap>,
+    {
+        match self {
+            Self::All => Ok(Self::All),
+            Self::Empty => Ok(Self::Empty),
+            Self::Pred(p) => Ok(Self::Pred(p.clone())),
+            Self::Bitmap(bm) => Ok(Self::Bitmap(bm.clone())),
+            Self::Handle(h) => {
+                let bm = resolver(h)?;
+                Ok(Self::Bitmap(bm))
+            }
+            Self::ClustersOf(inner) => {
+                Ok(Self::ClustersOf(Box::new(inner.resolve_handles(resolver)?)))
+            }
+            Self::Not(inner) => Ok(Self::Not(Box::new(inner.resolve_handles(resolver)?))),
+            Self::And(children) => {
+                let mut resolved = Vec::with_capacity(children.len());
+                for c in children {
+                    resolved.push(c.resolve_handles(resolver)?);
+                }
+                Ok(Self::And(resolved))
+            }
+            Self::Or(children) => {
+                let mut resolved = Vec::with_capacity(children.len());
+                for c in children {
+                    resolved.push(c.resolve_handles(resolver)?);
+                }
+                Ok(Self::Or(resolved))
+            }
+        }
+    }
+}

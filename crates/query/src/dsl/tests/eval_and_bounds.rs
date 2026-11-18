@@ -629,4 +629,68 @@ fn test_rm112_construct_topology_columns_sort_and_sentinel_fallback() {
         )
         .unwrap();
     assert_eq!(rep_cc.summary.records[0].seq_id, 1);
+    assert_raw_ranked_parity(svc);
+}
+
+fn assert_raw_ranked_parity<
+    S: pvault_storage::backend::VaultStorage,
+    E: eval::DslVaultEnv<S> + ?Sized,
+>(
+    svc: eval::DslEval<'_, S, E>,
+) {
+    // Raw vs. ranked top-K output parity across single-key sort modes, OR pushdown, and MAX_SORT_WINDOW
+    let all_bm = svc.evaluate_filter_expr(&FilterExpr::All).unwrap();
+    for sort in [
+        FilterSortOrder::SeqIdAsc,
+        FilterSortOrder::SeqIdDesc,
+        FilterSortOrder::SeqLenDesc,
+        FilterSortOrder::GravyAsc,
+        FilterSortOrder::CysCountDesc,
+        FilterSortOrder::ProPctDesc,
+        FilterSortOrder::TmHelicesDesc,
+        FilterSortOrder::CoiledCoilsDesc,
+        FilterSortOrder::LongestIdrDesc,
+        FilterSortOrder::MwDesc,
+        FilterSortOrder::ClusterSizeDesc,
+        FilterSortOrder::PctIdDesc,
+    ] {
+        let page = FilterPageRequest::new_interactive(1, Some(3)).with_sort(sort);
+        let raw = svc.select_sorted_page_raw_ids(&all_bm, page).unwrap();
+        let ranked = svc
+            .select_sorted_page_ranked_ids(&all_bm, page, None)
+            .unwrap();
+        assert_eq!(
+            ranked.iter().map(|r| r.raw_seq_id).collect::<Vec<_>>(),
+            raw,
+            "raw vs ranked parity failed for {sort:?}"
+        );
+    }
+
+    let or_expr = FilterExpr::parse("gravy > -0.5 OR tm_helices >= 1").unwrap();
+    let or_page =
+        FilterPageRequest::new_interactive(0, Some(4)).with_sort(FilterSortOrder::GravyAsc);
+    let or_raw = svc
+        .select_sorted_page_raw_ids_for_expr(&or_expr, None, or_page)
+        .unwrap();
+    let or_ranked = svc
+        .select_sorted_page_ranked_ids_for_expr(&or_expr, None, or_page)
+        .unwrap();
+    assert_eq!(
+        or_ranked.iter().map(|r| r.raw_seq_id).collect::<Vec<_>>(),
+        or_raw
+    );
+
+    let over_window = FilterPageRequest::new(
+        0,
+        u16::try_from(MAX_SORT_WINDOW + 1).unwrap(),
+        FilterSortOrder::GravyAsc,
+    );
+    assert!(
+        svc.select_sorted_page_raw_ids(&all_bm, over_window)
+            .is_err()
+    );
+    assert!(
+        svc.select_sorted_page_ranked_ids(&all_bm, over_window, None)
+            .is_err()
+    );
 }
