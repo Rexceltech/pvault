@@ -15,12 +15,16 @@
 //!   `256` clusters, `16,384` sequences, or `64 MiB` before parallel `rayon` draining into `VaultWriter`.
 
 pub mod a3m;
+pub(crate) mod aln_stream;
+pub(crate) mod bucket_arena;
 pub mod cigar_batch;
+pub(crate) mod cigar_encode;
 pub mod colabfold_tsv;
 pub mod fasta_tsv;
 pub mod orphan_headers;
 pub mod quartet_spool;
 pub mod quartet_types;
+pub(crate) mod record_source;
 pub mod tar;
 
 pub(crate) use a3m::{PendingRawA3mBlock, count_fasta_headers, flush_a3m_batch};
