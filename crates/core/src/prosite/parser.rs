@@ -1,9 +1,12 @@
 //! PROSITE and ELM (`SLiM`) regex dialect parser and biophysical lower-bound compiler.
 
 use super::{
-    KYTE_DOOLITTLE_TENTHS, MAX_MOTIF_BRANCHES, MotifCompositionBounds, MotifQuantifier,
-    MotifSyntaxDialect, ParsedMotifToken, PrositeBranch, Q74_ASP, Q74_C_TERM, Q74_N_TERM, Residue,
-    State3Di, TerminalAnchorSpec, TerminusKind, residue_charge_ph74,
+    AaComposition, BranchElectrostaticBounds, KYTE_DOOLITTLE_TENTHS, MAX_MOTIF_BRANCHES,
+    MotifCompositionBounds, MotifQuantifier, MotifSyntaxDialect, MotifTopologyImplication,
+    ParsedMotifToken, PrositeBranch, Q74_ASP, Q74_C_TERM, Q74_N_TERM, RESIDUE_MASS_TENTHS_CEIL,
+    RESIDUE_MASS_TENTHS_FLOOR, Residue, State3Di, TerminalAnchorSpec, TerminusKind,
+    quantize_hydropathy_i8, quantize_net_charge_ph74_i8, quantize_pi_q_with_total,
+    residue_charge_ph74,
 };
 
 pub(super) fn detect_motif_dialect(pattern: &str) -> MotifSyntaxDialect {
@@ -497,30 +500,350 @@ pub(super) fn parse_quantifier_range(
     }
 }
 
+#[inline]
+fn is_canonical_only_class(allowed: &[bool; Residue::COUNT]) -> bool {
+    allowed[20..Residue::COUNT].iter().all(|&ok| !ok)
+}
+
+#[inline]
+fn token_residue_mass_tenths_minmax(allowed: &[bool; Residue::COUNT]) -> (u32, u32) {
+    let mut min_m = u32::MAX;
+    let mut max_m = 0u32;
+    for (idx, &ok) in allowed.iter().enumerate() {
+        if ok {
+            min_m = min_m.min(RESIDUE_MASS_TENTHS_FLOOR[idx]);
+            max_m = max_m.max(RESIDUE_MASS_TENTHS_CEIL[idx]);
+        }
+    }
+    if min_m == u32::MAX {
+        (0, 0)
+    } else {
+        (min_m, max_m)
+    }
+}
+
+#[inline]
+fn push_bridged_canonical_kd(
+    tok: &ParsedMotifToken,
+    tok_min: usize,
+    tok_max: usize,
+    out: &mut Vec<(i16, i16)>,
+) {
+    if is_canonical_only_class(&tok.allowed)
+        && let Some(kd_pair) = min_canonical_kd_tenths_pair(&tok.allowed)
+    {
+        out.extend(core::iter::repeat_n(kd_pair, tok_min));
+        out.extend(core::iter::repeat_n((-45, -45), tok_max - tok_min));
+    } else {
+        out.extend(core::iter::repeat_n((-45, -45), tok_max));
+    }
+}
+
+#[inline]
+fn has_19_window_sum_ge_304(slots: &[(i16, i16)]) -> bool {
+    if slots.len() < 19 {
+        return false;
+    }
+    let mut win_sum: i32 = slots[..19].iter().map(|&(kd, _)| i32::from(kd)).sum();
+    if win_sum >= 304 {
+        return true;
+    }
+    for i in 19..slots.len() {
+        win_sum += i32::from(slots[i].0) - i32::from(slots[i - 19].0);
+        if win_sum >= 304 {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_branch_topology_implication(
+    tokens: &[ParsedMotifToken],
+    min_len: usize,
+    bridged_kd: &[(i16, i16)],
+) -> MotifTopologyImplication {
+    if min_len < 19 || !has_19_window_sum_ge_304(bridged_kd) {
+        return MotifTopologyImplication::None;
+    }
+    if min_len < 53 {
+        return MotifTopologyImplication::SignalPeptideOrTm;
+    }
+    // Check whether the suffix strictly after the first 34 mandatory positions (beyond any
+    // cleavable von Heijne signal peptide `sp_end <= 34`) has >= 19 mandatory positions and a
+    // 19-slot bridged canonical window with sum >= 304 tenths (`INV-MOTIF-HYDRO19-SPACER-BRIDGE-2`).
+    let mut post34_bridged: Vec<(i16, i16)> = Vec::with_capacity(bridged_kd.len());
+    let mut skipped_min = 0usize;
+    let mut post34_min_len = 0usize;
+    for tok in tokens {
+        let tok_min = tok.quantifier.min_usize();
+        let tok_max = tok.quantifier.max_usize();
+        if skipped_min >= 34 {
+            push_bridged_canonical_kd(tok, tok_min, tok_max, &mut post34_bridged);
+            post34_min_len += tok_min;
+        } else if skipped_min + tok_min <= 34 {
+            skipped_min += tok_min;
+        } else {
+            let rem_min = (skipped_min + tok_min) - 34;
+            let rem_max = rem_min + (tok_max - tok_min);
+            skipped_min = 34;
+            push_bridged_canonical_kd(tok, rem_min, rem_max, &mut post34_bridged);
+            post34_min_len += rem_min;
+        }
+    }
+    if post34_min_len >= 19 && has_19_window_sum_ge_304(&post34_bridged) {
+        MotifTopologyImplication::MatureTm
+    } else {
+        MotifTopologyImplication::SignalPeptideOrTm
+    }
+}
+
+/// Exact $O(T \log T)$ sorted-prefix linear-fractional maximization of Kyte-Doolittle `GRAVY`
+/// over a canonical-only `BothTermini` branch (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+fn compute_both_termini_max_gravy_q(tokens: &[ParsedMotifToken]) -> Option<i8> {
+    let mut items: Vec<(i16, usize, usize)> = Vec::with_capacity(tokens.len());
+    let mut sum_tenths = 0i64;
+    let mut total_len = 0i64;
+    for tok in tokens {
+        let mut max_kd = i16::MIN;
+        for (idx, &ok) in tok.allowed[..20].iter().enumerate() {
+            if ok {
+                max_kd = max_kd.max(KYTE_DOOLITTLE_TENTHS[idx]);
+            }
+        }
+        if max_kd == i16::MIN {
+            return None;
+        }
+        let tmin = tok.quantifier.min_usize();
+        let tmax = tok.quantifier.max_usize();
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "tmin <= 64 fits in i64 without wrap"
+        )]
+        let tmin_i64 = tmin as i64;
+        sum_tenths += tmin_i64 * i64::from(max_kd);
+        total_len += tmin_i64;
+        if tmax > tmin {
+            items.push((max_kd, tmin, tmax));
+        }
+    }
+    if total_len <= 0 {
+        return None;
+    }
+    items.sort_unstable_by_key(|a| core::cmp::Reverse(a.0));
+    for (kd, tmin, tmax) in items {
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "tmax - tmin <= 64 fits in i64 without wrap"
+        )]
+        let extra = (tmax - tmin) as i64;
+        if i64::from(kd) * total_len > sum_tenths {
+            sum_tenths += extra * i64::from(kd);
+            total_len += extra;
+        } else {
+            break;
+        }
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "|sum_tenths| <= 64 * 45 = 2,880 and total_len * 10 <= 640 are exact in f32"
+    )]
+    let max_gravy = (sum_tenths as f32) / ((total_len * 10) as f32);
+    Some(quantize_hydropathy_i8((max_gravy + 1e-5).min(4.5)))
+}
+
+#[inline]
+fn accumulate_both_termini_max_counts(
+    bounds: &mut MotifCompositionBounds,
+    allowed: &[bool; Residue::COUNT],
+    tok_max: u16,
+) {
+    let add_if = |slot: &mut Option<u16>, cond: bool| {
+        if cond {
+            *slot = Some(slot.unwrap_or(0).saturating_add(tok_max));
+        }
+    };
+    add_if(&mut bounds.max_cys, allowed[Residue::C.as_usize()]);
+    add_if(&mut bounds.max_pro, allowed[Residue::P.as_usize()]);
+    add_if(
+        &mut bounds.max_trp_tyr,
+        allowed[Residue::W.as_usize()] || allowed[Residue::Y.as_usize()],
+    );
+    add_if(
+        &mut bounds.max_aromatic,
+        allowed[Residue::F.as_usize()]
+            || allowed[Residue::W.as_usize()]
+            || allowed[Residue::Y.as_usize()],
+    );
+    add_if(
+        &mut bounds.max_acidic,
+        allowed[Residue::D.as_usize()] || allowed[Residue::E.as_usize()],
+    );
+    add_if(
+        &mut bounds.max_basic,
+        allowed[Residue::K.as_usize()]
+            || allowed[Residue::R.as_usize()]
+            || allowed[Residue::H.as_usize()],
+    );
+    add_if(
+        &mut bounds.max_charged_dekr,
+        allowed[Residue::D.as_usize()]
+            || allowed[Residue::E.as_usize()]
+            || allowed[Residue::K.as_usize()]
+            || allowed[Residue::R.as_usize()],
+    );
+    add_if(
+        &mut bounds.max_aliphatic,
+        allowed[Residue::A.as_usize()]
+            || allowed[Residue::V.as_usize()]
+            || allowed[Residue::I.as_usize()]
+            || allowed[Residue::L.as_usize()],
+    );
+}
+
+#[inline]
+fn token_charge_rank_minmax(allowed: &[bool; Residue::COUNT]) -> (usize, usize) {
+    // Strict pH-invariant Bjellqvist ordering across all pH in [0, 14]:
+    // 0: D (4.05) < 1: E (4.45) < 2: C (9.00) < 3: Y (10.00) < 4: Neutral (0) < 5: H (5.98) < 6: K (10.00) < 7: R (12.00)
+    let has_neutral = allowed[20..Residue::COUNT].iter().any(|&ok| ok)
+        || [
+            Residue::A,
+            Residue::F,
+            Residue::G,
+            Residue::I,
+            Residue::L,
+            Residue::M,
+            Residue::N,
+            Residue::P,
+            Residue::Q,
+            Residue::S,
+            Residue::T,
+            Residue::V,
+            Residue::W,
+        ]
+        .iter()
+        .any(|&r| allowed[r.as_usize()]);
+    let flags = [
+        allowed[Residue::D.as_usize()],
+        allowed[Residue::E.as_usize()],
+        allowed[Residue::C.as_usize()],
+        allowed[Residue::Y.as_usize()],
+        has_neutral,
+        allowed[Residue::H.as_usize()],
+        allowed[Residue::K.as_usize()],
+        allowed[Residue::R.as_usize()],
+    ];
+    let min_rank = flags.iter().position(|&ok| ok).unwrap_or(0);
+    let max_rank = flags.iter().rposition(|&ok| ok).unwrap_or(7);
+    (min_rank, max_rank)
+}
+
+/// Computes per-branch pH-invariant Bjellqvist electrostatic extremum counts and exact `BothTermini`
+/// quantized upper bounds (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+pub(super) fn compute_branch_electrostatic_bounds(
+    tokens: &[ParsedMotifToken],
+    anchors: TerminalAnchorSpec,
+) -> BranchElectrostaticBounds {
+    let mut min_charge_base = [0u8; 8];
+    let is_both_termini = anchors == TerminalAnchorSpec::BothTermini;
+    let mut hi_counts = [0u16; 20];
+    let mut hi_tot = 0u32;
+
+    for tok in tokens {
+        let (min_rank, max_rank) = token_charge_rank_minmax(&tok.allowed);
+        min_charge_base[min_rank] =
+            min_charge_base[min_rank].saturating_add(tok.quantifier.min_rep);
+        if is_both_termini {
+            let add_rep = if max_rank >= 5 {
+                u16::from(tok.quantifier.max_rep)
+            } else {
+                u16::from(tok.quantifier.min_rep)
+            };
+            let target_res = match max_rank {
+                0 => Residue::D,
+                1 => Residue::E,
+                2 => Residue::C,
+                3 => Residue::Y,
+                5 => Residue::H,
+                6 => Residue::K,
+                7 => Residue::R,
+                _ => Residue::A,
+            };
+            hi_counts[target_res.as_usize()] =
+                hi_counts[target_res.as_usize()].saturating_add(add_rep);
+            hi_tot = hi_tot.saturating_add(u32::from(add_rep));
+        }
+    }
+
+    let (both_termini_max_charge_q, both_termini_max_pi_q) = if is_both_termini && hi_tot > 0 {
+        let hi_comp = AaComposition::from_raw_parts(hi_counts, 0);
+        (
+            Some(quantize_net_charge_ph74_i8(&hi_comp, hi_tot)),
+            Some(quantize_pi_q_with_total(&hi_comp, hi_tot)),
+        )
+    } else {
+        (None, None)
+    };
+
+    BranchElectrostaticBounds {
+        min_charge_base,
+        both_termini_max_charge_q,
+        both_termini_max_pi_q,
+    }
+}
+
 pub(super) fn compute_branch_composition_bounds(
     tokens: &[ParsedMotifToken],
     anchors: TerminalAnchorSpec,
     min_len: usize,
     max_len: usize,
 ) -> MotifCompositionBounds {
+    let is_both_termini = anchors == TerminalAnchorSpec::BothTermini;
     let mut bounds = MotifCompositionBounds {
         min_len: u16::try_from(min_len).unwrap_or(u16::MAX),
-        max_len: (anchors == TerminalAnchorSpec::BothTermini)
-            .then(|| u16::try_from(max_len).unwrap_or(u16::MAX)),
+        max_len: is_both_termini.then(|| u16::try_from(max_len).unwrap_or(u16::MAX)),
+        all_tokens_canonical_only: true,
+        max_cys: is_both_termini.then_some(0),
+        max_pro: is_both_termini.then_some(0),
+        max_trp_tyr: is_both_termini.then_some(0),
+        max_aromatic: is_both_termini.then_some(0),
+        max_acidic: is_both_termini.then_some(0),
+        max_basic: is_both_termini.then_some(0),
+        max_charged_dekr: is_both_termini.then_some(0),
+        max_aliphatic: is_both_termini.then_some(0),
+        max_residue_mass_tenths_da: is_both_termini.then_some(0),
         ..MotifCompositionBounds::default()
     };
 
     let mut canon_mandatory_positions = 0usize;
     let mut common_canon_mask = 0u32;
-    let mut run_min_kd: Vec<(i16, i16)> = Vec::with_capacity(max_len);
+    let mut bridged_kd: Vec<(i16, i16)> = Vec::with_capacity(max_len);
 
     for token in tokens {
         let tok_min = token.quantifier.min_usize();
         let tok_max = token.quantifier.max_usize();
+        let is_canon_only = is_canonical_only_class(&token.allowed);
+        if !is_canon_only {
+            bounds.all_tokens_canonical_only = false;
+        }
         accumulate_token_composition_bounds(&mut bounds, &token.allowed, tok_min);
 
-        let is_canon_only = token.allowed[20..Residue::COUNT].iter().all(|&ok| !ok);
+        let (min_m, max_m) = token_residue_mass_tenths_minmax(&token.allowed);
+        bounds.min_residue_mass_tenths_da = bounds
+            .min_residue_mass_tenths_da
+            .saturating_add(u32::from(token.quantifier.min_rep).saturating_mul(min_m));
+        if is_both_termini {
+            let max_rep_u16 = u16::from(token.quantifier.max_rep);
+            accumulate_both_termini_max_counts(&mut bounds, &token.allowed, max_rep_u16);
+            if let Some(ref mut hi_m) = bounds.max_residue_mass_tenths_da {
+                *hi_m =
+                    hi_m.saturating_add(u32::from(token.quantifier.max_rep).saturating_mul(max_m));
+            }
+        }
+
         if tok_min > 0 && is_canon_only {
+            bounds.min_canon_len = bounds
+                .min_canon_len
+                .saturating_add(u16::from(token.quantifier.min_rep));
             let mut tok_mask = 0u32;
             for (idx, &ok) in token.allowed[..20].iter().enumerate() {
                 if ok {
@@ -537,17 +860,14 @@ pub(super) fn compute_branch_composition_bounds(
             }
         }
 
-        if tok_min == tok_max
-            && is_canon_only
-            && let Some(kd_pair) = min_canonical_kd_tenths_pair(&token.allowed)
-        {
-            run_min_kd.extend(core::iter::repeat_n(kd_pair, tok_max));
-        } else {
-            update_hydro19_lower_bound_from_run(&run_min_kd, &mut bounds);
-            run_min_kd.clear();
-        }
+        push_bridged_canonical_kd(token, tok_min, tok_max, &mut bridged_kd);
     }
-    update_hydro19_lower_bound_from_run(&run_min_kd, &mut bounds);
+
+    update_hydro19_lower_bound_from_run(&bridged_kd, &mut bounds);
+    bounds.topology_implication = compute_branch_topology_implication(tokens, min_len, &bridged_kd);
+    if is_both_termini && bounds.all_tokens_canonical_only {
+        bounds.both_termini_max_gravy_q = compute_both_termini_max_gravy_q(tokens);
+    }
 
     if canon_mandatory_positions >= 2 && common_canon_mask == 0 {
         bounds.min_distinct_canon_classes = 2;
@@ -737,100 +1057,62 @@ pub(super) fn accumulate_token_composition_bounds(
     if min_rep == 0 {
         return;
     }
-    let rep = u16::try_from(min_rep).unwrap_or(u16::MAX);
-    let mut any_allowed = false;
-    let mut only_cys = true;
-    let mut only_his = true;
-    let mut only_pro = true;
-    let mut only_gly = true;
-    let mut only_trp_tyr = true;
-    let mut only_aromatic = true;
-    let mut only_acidic = true;
-    let mut only_basic = true;
-    let mut only_charged_dekr = true;
-    let mut only_aliphatic = true;
-
+    let mut allowed_bits = 0u32;
     for (idx, &ok) in allowed.iter().enumerate() {
-        if !ok {
-            continue;
-        }
-        any_allowed = true;
-        if idx != Residue::C.as_usize() {
-            only_cys = false;
-        }
-        if idx != Residue::H.as_usize() {
-            only_his = false;
-        }
-        if idx != Residue::P.as_usize() {
-            only_pro = false;
-        }
-        if idx != Residue::G.as_usize() {
-            only_gly = false;
-        }
-        if idx != Residue::W.as_usize() && idx != Residue::Y.as_usize() {
-            only_trp_tyr = false;
-        }
-        if idx != Residue::F.as_usize()
-            && idx != Residue::W.as_usize()
-            && idx != Residue::Y.as_usize()
-        {
-            only_aromatic = false;
-        }
-        if idx != Residue::D.as_usize() && idx != Residue::E.as_usize() {
-            only_acidic = false;
-        }
-        if idx != Residue::K.as_usize()
-            && idx != Residue::R.as_usize()
-            && idx != Residue::H.as_usize()
-        {
-            only_basic = false;
-        }
-        if idx != Residue::D.as_usize()
-            && idx != Residue::E.as_usize()
-            && idx != Residue::K.as_usize()
-            && idx != Residue::R.as_usize()
-        {
-            only_charged_dekr = false;
-        }
-        if idx != Residue::A.as_usize()
-            && idx != Residue::V.as_usize()
-            && idx != Residue::I.as_usize()
-            && idx != Residue::L.as_usize()
-        {
-            only_aliphatic = false;
+        if ok {
+            allowed_bits |= 1u32 << idx;
         }
     }
-    if !any_allowed {
+    if allowed_bits == 0 {
         return;
     }
-    if only_cys {
+    let rep = u16::try_from(min_rep).unwrap_or(u16::MAX);
+    let bit = |r: Residue| 1u32 << r.as_u8();
+    let is_subset = |class_mask: u32| (allowed_bits & !class_mask) == 0;
+
+    let cys_m = bit(Residue::C);
+    let his_m = bit(Residue::H);
+    let pro_m = bit(Residue::P);
+    let gly_m = bit(Residue::G);
+    let wy_m = bit(Residue::W) | bit(Residue::Y);
+    let arom_m = wy_m | bit(Residue::F);
+    let acid_m = bit(Residue::D) | bit(Residue::E);
+    let kr_m = bit(Residue::K) | bit(Residue::R);
+    let basic_m = kr_m | his_m;
+    let dekr_m = acid_m | kr_m;
+    let aliph_m = bit(Residue::A) | bit(Residue::V) | bit(Residue::I) | bit(Residue::L);
+
+    if is_subset(cys_m) {
         bounds.min_cys = bounds.min_cys.saturating_add(rep);
     }
-    if only_his {
+    if is_subset(his_m) {
         bounds.min_his = bounds.min_his.saturating_add(rep);
     }
-    if only_pro {
+    if is_subset(pro_m) {
         bounds.min_pro = bounds.min_pro.saturating_add(rep);
     }
-    if only_gly {
+    if is_subset(gly_m) {
         bounds.min_gly = bounds.min_gly.saturating_add(rep);
     }
-    if only_trp_tyr {
+    if is_subset(wy_m) {
         bounds.min_trp_tyr = bounds.min_trp_tyr.saturating_add(rep);
     }
-    if only_aromatic {
+    if is_subset(arom_m) {
         bounds.min_aromatic = bounds.min_aromatic.saturating_add(rep);
     }
-    if only_acidic {
+    if is_subset(acid_m) {
         bounds.min_acidic = bounds.min_acidic.saturating_add(rep);
     }
-    if only_basic {
+    if is_subset(basic_m) {
         bounds.min_basic = bounds.min_basic.saturating_add(rep);
     }
-    if only_charged_dekr {
+    if is_subset(kr_m) {
+        bounds.min_lys_arg = bounds.min_lys_arg.saturating_add(rep);
+    }
+    if is_subset(dekr_m) {
         bounds.min_charged_dekr = bounds.min_charged_dekr.saturating_add(rep);
     }
-    if only_aliphatic {
+    if is_subset(aliph_m) {
         bounds.min_aliphatic = bounds.min_aliphatic.saturating_add(rep);
     }
 }

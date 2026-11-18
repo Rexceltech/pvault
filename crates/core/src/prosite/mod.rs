@@ -2,8 +2,9 @@
 
 use crate::biophysics::{
     AaComposition, KYTE_DOOLITTLE_TENTHS, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
-    Q74_ASP, Q74_C_TERM, Q74_N_TERM, TerminalMetricKind, TerminusKind, quantize_hydropathy_i8,
-    residue_charge_ph74,
+    Q74_ASP, Q74_C_TERM, Q74_N_TERM, RESIDUE_MASS_TENTHS_CEIL, RESIDUE_MASS_TENTHS_FLOOR,
+    TerminalMetricKind, TerminusKind, quantize_hydropathy_i8, quantize_net_charge_ph74_i8,
+    quantize_pi_q_with_total, quantize_u8_sign_preserving, residue_charge_ph74,
 };
 use crate::packed::{packed_5bit_byte_len, unpack_3di_at, unpack_residue_at};
 use crate::search::syncmer::{
@@ -43,8 +44,11 @@ pub use self::evaluator::*;
 /// Canonical alias for a compiled PROSITE / ELM / 3Di motif automaton (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`).
 pub type CompiledPrositePattern = PrositePattern;
 use self::parser::{
-    branch_terminal_lower_bounds, compute_branch_composition_bounds, detect_motif_dialect,
-    expand_motif_alternations, parse_3di_class, parse_sequence_branch_tokens,
-    parse_token_repetition,
+    branch_terminal_lower_bounds, compute_branch_composition_bounds,
+    compute_branch_electrostatic_bounds, detect_motif_dialect, expand_motif_alternations,
+    parse_3di_class, parse_sequence_branch_tokens, parse_token_repetition,
 };
-use self::shift_or::ShiftOrAutomaton;
+use self::shift_or::{MultiBranchShiftOr, ShiftOrAutomaton};
+
+#[cfg(test)]
+mod proptest_oracle;

@@ -10,7 +10,8 @@ use super::{
 use crate::types::ClusterBiophysZone;
 
 /// Component-wise bitmasks over `topology_q: u8` (`tm_helices` in `0..=15`, `coiled_coils` in `0..=7`,
-/// `has_signal_peptide` in `0..=1`, `INV-TOPOLOGY-ZONE-COMPONENT-MONOTONIC-3`).
+/// `has_signal_peptide` in `0..=1`, plus optional non-Cartesian `tm_helices >= 1 || has_signal_peptide`
+/// disjunction, `INV-TOPOLOGY-ZONE-COMPONENT-MONOTONIC-3`, `INV-MOTIF-HYDRO19-SPACER-BRIDGE-2`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TopologyComponentMask {
     /// 16-bit mask over `tm_helices` quantized bins `0..=15` (`15` = saturation sentinel `>= 15`).
@@ -19,6 +20,8 @@ pub struct TopologyComponentMask {
     pub cc_mask8: u8,
     /// 2-bit mask (`0b00..=0b11`) over `has_signal_peptide` (`bit 0 = false`, `bit 1 = true`).
     pub sp_mask2: u8,
+    /// When `true`, additionally forbids the joint state `(tm_helices == 0 && !has_signal_peptide)`.
+    pub require_sp_or_tm: bool,
 }
 
 impl Default for TopologyComponentMask {
@@ -34,9 +37,38 @@ impl TopologyComponentMask {
         tm_mask16: u16::MAX,
         cc_mask8: u8::MAX,
         sp_mask2: 0b11,
+        require_sp_or_tm: false,
     };
 
-    /// Intersects two component masks (`AND` conjunction).
+    /// Disjunctive mask requiring `tm_helices >= 1 || has_signal_peptide == true` (`(topology_q & 0x8F) != 0`).
+    pub const REQUIRE_SP_OR_TM: Self = Self {
+        tm_mask16: u16::MAX,
+        cc_mask8: u8::MAX,
+        sp_mask2: 0b11,
+        require_sp_or_tm: true,
+    };
+
+    /// Algebraically simplifies `require_sp_or_tm` whenever Cartesian component masks already
+    /// imply or resolve the disjunction (`!sp && (sp || tm>=1) => tm>=1`, `tm==0 && (sp || tm>=1) => sp`).
+    #[inline]
+    #[must_use]
+    pub const fn canonicalize(mut self) -> Self {
+        self.sp_mask2 &= 0b11;
+        if self.require_sp_or_tm {
+            if (self.tm_mask16 & 1) == 0 || (self.sp_mask2 & 1) == 0 {
+                self.require_sp_or_tm = false;
+            } else if self.sp_mask2 == 0b01 {
+                self.tm_mask16 &= !1;
+                self.require_sp_or_tm = false;
+            } else if self.tm_mask16 == 1 {
+                self.sp_mask2 &= !0b01;
+                self.require_sp_or_tm = false;
+            }
+        }
+        self
+    }
+
+    /// Intersects two component masks (`AND` conjunction) with algebraic canonicalization.
     #[inline]
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {
@@ -44,13 +76,16 @@ impl TopologyComponentMask {
             tm_mask16: self.tm_mask16 & other.tm_mask16,
             cc_mask8: self.cc_mask8 & other.cc_mask8,
             sp_mask2: self.sp_mask2 & other.sp_mask2 & 0b11,
+            require_sp_or_tm: self.require_sp_or_tm || other.require_sp_or_tm,
         }
+        .canonicalize()
     }
 
     /// Expands this component mask into a 256-bit lookup table `([u64; 4], active_bins)`.
     #[inline]
     #[must_use]
     pub const fn to_lut256(self) -> ([u64; 4], u16) {
+        let norm = self.canonicalize();
         let mut lut = [0u64; 4];
         let mut active = 0u16;
         let mut b = 0usize;
@@ -58,9 +93,10 @@ impl TopologyComponentMask {
             let tm = b & 0x0F;
             let cc = (b >> 4) & 0x07;
             let sp = (b >> 7) & 0x01;
-            if ((self.tm_mask16 >> tm) & 1) != 0
-                && ((self.cc_mask8 >> cc) & 1) != 0
-                && ((self.sp_mask2 >> sp) & 1) != 0
+            if ((norm.tm_mask16 >> tm) & 1) != 0
+                && ((norm.cc_mask8 >> cc) & 1) != 0
+                && ((norm.sp_mask2 >> sp) & 1) != 0
+                && (!norm.require_sp_or_tm || tm > 0 || sp > 0)
             {
                 lut[b >> 6] |= 1u64 << (b & 63);
                 active += 1;
@@ -71,10 +107,11 @@ impl TopologyComponentMask {
     }
 
     /// Evaluates component-wise cluster zone bounds `(z_min, z_max)` in $O(1)$
-    /// (`INV-TOPOLOGY-ZONE-COMPONENT-MONOTONIC-3`).
+    /// (`INV-TOPOLOGY-ZONE-COMPONENT-MONOTONIC-3`, `INV-BIOPHYS-ZONE-MEMBER-SCAN`).
     #[inline]
     #[must_use]
     pub const fn evaluate_zone_bounds(self, z_min: u8, z_max: u8) -> ZoneMatch {
+        let norm = self.canonicalize();
         let min_tm = z_min & 0x0F;
         let max_tm = z_max & 0x0F;
         let min_cc = (z_min >> 4) & 0x07;
@@ -82,6 +119,9 @@ impl TopologyComponentMask {
         let min_sp = (z_min >> 7) & 0x01;
         let max_sp = (z_max >> 7) & 0x01;
         if min_tm > max_tm || min_cc > max_cc || min_sp > max_sp {
+            return ZoneMatch::NoneMatch;
+        }
+        if norm.require_sp_or_tm && max_tm == 0 && max_sp == 0 {
             return ZoneMatch::NoneMatch;
         }
         #[expect(
@@ -94,14 +134,15 @@ impl TopologyComponentMask {
             (tm_r, cc_r)
         };
         let sp_range = ((1u8 << (max_sp + 1)) - 1) & !((1u8 << min_sp) - 1);
-        if (self.tm_mask16 & tm_range) == 0
-            || (self.cc_mask8 & cc_range) == 0
-            || (self.sp_mask2 & sp_range) == 0
+        if (norm.tm_mask16 & tm_range) == 0
+            || (norm.cc_mask8 & cc_range) == 0
+            || (norm.sp_mask2 & sp_range) == 0
         {
             ZoneMatch::NoneMatch
-        } else if (tm_range & !self.tm_mask16) == 0
-            && (cc_range & !self.cc_mask8) == 0
-            && (sp_range & !self.sp_mask2) == 0
+        } else if (tm_range & !norm.tm_mask16) == 0
+            && (cc_range & !norm.cc_mask8) == 0
+            && (sp_range & !norm.sp_mask2) == 0
+            && (!norm.require_sp_or_tm || min_tm >= 1 || min_sp >= 1)
         {
             ZoneMatch::AllMatch
         } else {
@@ -393,16 +434,17 @@ impl CompiledBiophysPredicate {
     }
 
     /// Constructs a [`CompiledBiophysPredicate`] over `BiophysicsColumnId::Topology` from a
-    /// [`TopologyComponentMask`].
+    /// [`TopologyComponentMask`] (algebraically canonicalized for zone/member lockstep).
     #[inline]
     #[must_use]
     pub const fn from_topology_mask(mask: TopologyComponentMask) -> Self {
-        let (lut, active_bins) = mask.to_lut256();
+        let norm = mask.canonicalize();
+        let (lut, active_bins) = norm.to_lut256();
         Self {
             metric: BiophysicsMetric::Topology,
             repr: CompiledBiophysRepr::Topology {
                 lut,
-                mask,
+                mask: norm,
                 active_bins,
             },
         }
@@ -701,6 +743,22 @@ impl CompiledBiophysPredicate {
                 col_id,
             },
         }
+    }
+
+    /// Constructs a `CompiledBiophysPredicate` requiring a signed `i8` quantized column bin
+    /// (`Gravy`, `NetChargePh74`, or `MaxHydropathyWindow19`) `bin in min_bin_i8..=max_bin_i8` in $O(1)$.
+    #[must_use]
+    pub fn from_i8_range_inclusive(
+        metric: BiophysicsMetric,
+        min_bin_i8: i8,
+        max_bin_i8: i8,
+    ) -> Self {
+        let interval = (min_bin_i8 <= max_bin_i8 && max_bin_i8 >= -127).then(|| {
+            let lo = i8_to_u8_biased(min_bin_i8.max(-127));
+            let hi = i8_to_u8_biased(max_bin_i8);
+            (lo, hi)
+        });
+        Self::from_u8_interval(metric, interval, false)
     }
 
     /// Constructs a `CompiledBiophysPredicate` requiring a signed `i8` quantized column bin

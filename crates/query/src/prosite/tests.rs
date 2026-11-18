@@ -164,10 +164,143 @@ fn test_elm_zero_min_quantifiers_and_alternation() {
         );
     }
 
-    // Verify > 4 branches or unbounded `*` / `+` are rejected
+    // Up to MAX_MOTIF_BRANCHES (= 8) branches are accepted; > 8 branches or unbounded `*` / `+` are rejected.
+    let five_way = PrositePattern::compile("(AA|CC|DD|EE|FF)").expect("5 branches <= 8");
+    assert!(five_way.is_match(full(&parse_seq("XXFFXX"))));
+    let eight_way =
+        PrositePattern::compile("(AA|CC|DD|EE|FF|GG|HH|II)").expect("8 branches == MAX");
+    assert!(eight_way.is_match(full(&parse_seq("XXIIXX"))));
+    assert!(!eight_way.is_match(full(&parse_seq("XXKKXX"))));
     assert!(PrositePattern::compile("A.*B").is_err());
     assert!(PrositePattern::compile("A.+B").is_err());
-    assert!(PrositePattern::compile("(AA|CC|DD|EE|FF)").is_err());
+    assert!(PrositePattern::compile("(AA|CC|DD|EE|FF|GG|HH|II|KK)").is_err());
+}
+
+#[test]
+fn test_optimizer_two_sided_electrostatic_and_topology_motif_pruning() {
+    use crate::dsl::{FilterExpr, optimize_filter_expr};
+
+    // 1. Two-sided BothTermini count & aliphatic ceilings contradict lower bounds.
+    let cys_contra = FilterExpr::parse("cys >= 1 AND motif = '^[DE](10)$'").expect("parse");
+    assert_eq!(optimize_filter_expr(&cys_contra).expr, FilterExpr::Empty);
+
+    let ai_contra =
+        FilterExpr::parse("aliphatic_index >= 50 AND motif = '^[DE](10)$'").expect("parse");
+    assert_eq!(optimize_filter_expr(&ai_contra).expr, FilterExpr::Empty);
+
+    // 2. BothTermini electrostatic upper bounds contradict positive charge / high pI.
+    let charge_contra = FilterExpr::parse("charge >= 2.0 AND motif = '^[DE](10)$'").expect("parse");
+    assert_eq!(optimize_filter_expr(&charge_contra).expr, FilterExpr::Empty);
+
+    let pi_contra = FilterExpr::parse("pi >= 7.0 AND motif = '^[DE](10)$'").expect("parse");
+    assert_eq!(optimize_filter_expr(&pi_contra).expr, FilterExpr::Empty);
+
+    // 3. BothTermini GRAVY upper bound contradicts high GRAVY.
+    let gravy_contra = FilterExpr::parse("gravy >= 0.0 AND motif = '^[DE](10)$'").expect("parse");
+    assert_eq!(optimize_filter_expr(&gravy_contra).expr, FilterExpr::Empty);
+
+    // 4. Spacer-bridged hydrophobic TM/SP motif contradicts tm_helices = 0 AND has_signal_peptide = false.
+    let topo_contra = FilterExpr::parse(
+        "tm_helices = 0 AND has_signal_peptide = false AND motif = 'I(9)-x(0,1)-I(10)'",
+    )
+    .expect("parse");
+    assert_eq!(optimize_filter_expr(&topo_contra).expr, FilterExpr::Empty);
+
+    // 5. Post-34 mature TM motif contradicts tm_helices = 0 even without has_signal_peptide = false!
+    let mature_tm_contra =
+        FilterExpr::parse("tm_helices = 0 AND motif = 'A(35)-I(19)'").expect("parse");
+    assert_eq!(
+        optimize_filter_expr(&mature_tm_contra).expr,
+        FilterExpr::Empty
+    );
+
+    // 6. SignalPeptideOrTm motif with len <= 34 promotes to MatureTm and contradicts tm_helices = 0.
+    let short_tm_contra =
+        FilterExpr::parse("len <= 34 AND tm_helices = 0 AND motif = 'I(19)'").expect("parse");
+    assert_eq!(
+        optimize_filter_expr(&short_tm_contra).expr,
+        FilterExpr::Empty
+    );
+
+    // 7. Negated impossible motif is pruned as tautological (leaving only the base filter).
+    let neg_redundant =
+        FilterExpr::parse("tm_helices = 0 AND has_signal_peptide = false AND motif != 'I(19)'")
+            .expect("parse");
+    let opt_neg = optimize_filter_expr(&neg_redundant);
+    assert!(opt_neg.applied_rewrites > 0);
+    assert!(
+        !format!("{:?}", opt_neg.expr).contains("PrositeMotif"),
+        "impossible negated motif should be eliminated: {:?}",
+        opt_neg.expr
+    );
+}
+
+#[test]
+fn test_synthetic_motif_soa_selectivity_gate() {
+    use crate::dsl::eval::fused::plan::{
+        SYNTHETIC_MOTIF_SOA_MAX_SURVIVAL_PERMILLE, TopologyBoundContext,
+        compile_biophys_and_motif_bounds_with_len,
+    };
+    use crate::dsl::{CompOp, NumericPredicate, PredicatePolarity};
+    use pvault_core::biophysics::BiophysicsMetric;
+    use pvault_core::column_stats::{ColumnCdf256, VaultColumnStats};
+    use pvault_core::types::BiophysicsColumnId;
+
+    // Build synthetic stats where 95% of sequences have CysCount >= 1 (950 permille > 850 gate)
+    // and 50% of sequences have ProCount >= 2 (500 permille <= 850 gate).
+    let mut stats = VaultColumnStats::empty();
+    let mut cys_hist = [0u16; 256];
+    cys_hist[0] = 50;
+    cys_hist[2] = 950;
+    stats.biophys_cdf[BiophysicsColumnId::CysCount.as_usize()] =
+        ColumnCdf256::from_histogram(&cys_hist);
+    let mut pro_hist = [0u16; 256];
+    pro_hist[0] = 500;
+    pro_hist[3] = 500;
+    stats.biophys_cdf[BiophysicsColumnId::ProCount.as_usize()] =
+        ColumnCdf256::from_histogram(&pro_hist);
+
+    let pat = PrositePattern::compile("C-P-P").expect("compile C-P-P");
+    let compiled = compile_biophys_and_motif_bounds_with_len(
+        &[],
+        &[(&pat, PredicatePolarity::Positive)],
+        &[],
+        None,
+        TopologyBoundContext::default(),
+        Some(&stats),
+    );
+    assert!(
+        compiled
+            .iter()
+            .all(|cp| cp.metric() != BiophysicsMetric::CysCount),
+        "950 permille > {SYNTHETIC_MOTIF_SOA_MAX_SURVIVAL_PERMILLE} synthetic CysCount must be gated out"
+    );
+    assert!(
+        compiled
+            .iter()
+            .any(|cp| cp.metric() == BiophysicsMetric::ProCount),
+        "500 permille <= {SYNTHETIC_MOTIF_SOA_MAX_SURVIVAL_PERMILLE} synthetic ProCount must be retained"
+    );
+
+    // Explicit user predicates are NEVER dropped by the synthetic motif gate, even at 950 permille.
+    let user_cys = NumericPredicate::Compare {
+        op: CompOp::Ge,
+        val: 1.0,
+    };
+    let compiled_with_user = compile_biophys_and_motif_bounds_with_len(
+        &[(BiophysicsMetric::CysCount, &user_cys)],
+        &[(&pat, PredicatePolarity::Positive)],
+        &[],
+        None,
+        TopologyBoundContext::default(),
+        Some(&stats),
+    );
+    assert!(
+        compiled_with_user
+            .iter()
+            .any(|cp| cp.metric() == BiophysicsMetric::CysCount),
+        "explicit user CysCount predicate must always be retained"
+    );
 }
 
 #[test]

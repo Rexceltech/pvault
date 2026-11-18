@@ -54,6 +54,68 @@ pub const RESIDUE_AVERAGE_MASS_DA: [f32; 20] = [
 pub(super) const TERMINAL_WATER_MASS_DA: f32 = 18.01528;
 pub(super) const NON_CANONICAL_RESIDUE_MASS_DA: f32 = 110.0;
 
+/// Directed lower-bound average residue mass in tenths of a Dalton (`floor(mass_da * 10)`) indexed
+/// by `Residue` (`0..26`, `A..=Y` from `RESIDUE_AVERAGE_MASS_DA`, non-canonical `20..26` = `1100`).
+pub const RESIDUE_MASS_TENTHS_FLOOR: [u32; Residue::COUNT] = [
+    710,  // A (71.0788)
+    1031, // C (103.1388)
+    1150, // D (115.0886)
+    1291, // E (129.1155)
+    1471, // F (147.1766)
+    570,  // G (57.0519)
+    1371, // H (137.1411)
+    1131, // I (113.1594)
+    1281, // K (128.1741)
+    1131, // L (113.1594)
+    1311, // M (131.1926)
+    1141, // N (114.1038)
+    971,  // P (97.1167)
+    1281, // Q (128.1307)
+    1561, // R (156.1875)
+    870,  // S (87.0782)
+    1011, // T (101.1051)
+    991,  // V (99.1326)
+    1862, // W (186.2132)
+    1631, // Y (163.176)
+    1100, // B
+    1100, // Z
+    1100, // J
+    1100, // U
+    1100, // O
+    1100, // X
+];
+
+/// Directed upper-bound average residue mass in tenths of a Dalton (`ceil(mass_da * 10)`) indexed
+/// by `Residue` (`0..26`, `A..=Y` from `RESIDUE_AVERAGE_MASS_DA`, non-canonical `20..26` = `1100`).
+pub const RESIDUE_MASS_TENTHS_CEIL: [u32; Residue::COUNT] = [
+    711,  // A
+    1032, // C
+    1151, // D
+    1292, // E
+    1472, // F
+    571,  // G
+    1372, // H
+    1132, // I
+    1282, // K
+    1132, // L
+    1312, // M
+    1142, // N
+    972,  // P
+    1282, // Q
+    1562, // R
+    871,  // S
+    1012, // T
+    992,  // V
+    1863, // W
+    1632, // Y
+    1100, // B
+    1100, // Z
+    1100, // J
+    1100, // U
+    1100, // O
+    1100, // X
+];
+
 /// Kyte-Doolittle (1982) hydropathy index table indexed by canonical `Residue` (`0..20`, `A..=Y`).
 pub const KYTE_DOOLITTLE_HYDROPATHY: [f32; 20] = [
     1.8,  // A (0)

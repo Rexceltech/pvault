@@ -9,8 +9,10 @@ mod tests;
 pub(crate) use advisor::{
     Tier0IndexAdvisor, Tier0SubCost, estimate_tier0_expr_cardinality, tier0_sort_key,
 };
+#[cfg(test)]
+pub(crate) use bands_and_bounds::SYNTHETIC_MOTIF_SOA_MAX_SURVIVAL_PERMILLE;
 pub(crate) use bands_and_bounds::{
-    compile_biophys_and_motif_bounds_with_len, is_complement_tier0_expr,
+    TopologyBoundContext, compile_biophys_and_motif_bounds_with_len, is_complement_tier0_expr,
     numeric_pred_matches_u16_interval, numeric_pred_matches_u32_interval,
 };
 
@@ -255,20 +257,20 @@ impl<'a> FusedAndPlan<'a> {
             .map(|iv| iv.max())
             .min()
             .filter(|&hi| hi < u16::MAX);
+        let topo_ctx = TopologyBoundContext {
+            user_topology_mask: self.topology_mask,
+            n_term_non_intact: self.termini_filter.n_term.as_req_opt() == Some(false),
+        };
         let mut compiled = compile_biophys_and_motif_bounds_with_len(
             &self.exact_biophys_preds,
             &self.exact_motif_preds,
             &self.terminal_biophys_preds,
             max_len_opt,
+            topo_ctx,
             stats,
         );
-        if let Some(mask) = self.topology_mask {
-            compiled.push(CompiledBiophysPredicate::from_topology_mask(mask));
-        }
         if let Some(mask) = self.longest_idr_mask {
             compiled.push(CompiledBiophysPredicate::from_longest_idr_mask(mask));
-        }
-        if self.topology_mask.is_some() || self.longest_idr_mask.is_some() {
             compiled.sort_by_cached_key(|cp| {
                 (
                     cp.needs_seq_len(),

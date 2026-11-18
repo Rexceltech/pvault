@@ -6,10 +6,11 @@
 //! - [`PROSITE_MOTIFS`]: all `1,304` `<= 64`-position official `ExPASy` `prosite.dat` `TYPE=PATTERN`
 //!   motifs, addressable by `@PSxxxxx` accession or `@<PROSITE_ID>`.
 
-use super::PrositePattern;
 use super::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
+use super::shift_or::{MAX_PACKED_SHIFT_OR_BRANCHES, MultiBranchShiftOr, ShiftOrAutomaton};
+use super::{PrositeBranch, PrositePattern, TeddyAnchorPair, TerminalAnchorSpec};
 use crate::biophysics::AaComposition;
-use crate::types::{Construct, ConstructSpan1, Pos1, Residue, Span1, State3Di};
+use crate::types::{Construct, ConstructSpan1, Pos1, Residue, SequenceTermini, Span1, State3Di};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::sync::LazyLock;
@@ -674,10 +675,285 @@ static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> = LazyLock::
     list
 });
 
+/// Stack-allocated L1-resident (`3,332 B`, `0` heap allocations) single-pass residue presence and
+/// gapped residue-pair signature over `delta in 0..=31` (`INV-MOTIF-CATALOG-PAIR-SIG-5`).
+struct SequencePairSignature {
+    present_mask32: u32,
+    gapped_pairs: [[u32; Residue::COUNT]; 32],
+}
+
+impl SequencePairSignature {
+    #[inline]
+    fn from_residues(residues: &[Residue]) -> Self {
+        let mut present_mask32 = 0u32;
+        let mut gapped_pairs = [[0u32; Residue::COUNT]; 32];
+        let n = residues.len();
+        for (i, &r) in residues.iter().enumerate() {
+            let lead = r.as_usize();
+            present_mask32 |= 1u32 << lead;
+            let max_d = 31.min(n - 1 - i);
+            for d in 1..=max_d {
+                gapped_pairs[d][lead] |= 1u32 << residues[i + d].as_u8();
+            }
+        }
+        Self {
+            present_mask32,
+            gapped_pairs,
+        }
+    }
+
+    #[inline]
+    fn matches_teddy_anchor(&self, anchor: &TeddyAnchorPair) -> bool {
+        let d = usize::from(anchor.masks.delta);
+        if d == 0 {
+            return (self.present_mask32 & anchor.masks.lead_mask32) != 0;
+        }
+        let trail_mask = anchor.masks.trail_mask32;
+        if let Some(l_code) = anchor.masks.lead_single_code {
+            return (self.gapped_pairs[d][usize::from(l_code)] & trail_mask) != 0;
+        }
+        let mut lm = anchor.masks.lead_mask32 & self.present_mask32;
+        while lm != 0 {
+            let r = lm.trailing_zeros() as usize;
+            lm &= lm - 1;
+            if (self.gapped_pairs[d][r] & trail_mask) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[inline]
+fn branch_passes_terminal_gate(
+    branch: &PrositeBranch,
+    residues: &[Residue],
+    termini: SequenceTermini,
+) -> bool {
+    if !branch.anchors.is_satisfied_by(termini) || residues.len() < branch.fwd.min_len {
+        return false;
+    }
+    match branch.anchors {
+        TerminalAnchorSpec::Unanchored => true,
+        TerminalAnchorSpec::NTerminal => {
+            (branch.first_entry_mask32 & (1u32 << residues[0].as_u8())) != 0
+        }
+        TerminalAnchorSpec::CTerminal => {
+            (branch.rev_first_entry_mask32 & (1u32 << residues[residues.len() - 1].as_u8())) != 0
+        }
+        TerminalAnchorSpec::BothTermini => {
+            residues.len() <= branch.fwd.len
+                && (branch.first_entry_mask32 & (1u32 << residues[0].as_u8())) != 0
+                && (branch.rev_first_entry_mask32 & (1u32 << residues[residues.len() - 1].as_u8()))
+                    != 0
+        }
+    }
+}
+
+struct CatalogShiftOrBatch {
+    multi: MultiBranchShiftOr,
+    motif_indices: [u16; MAX_PACKED_SHIFT_OR_BRANCHES],
+    high_frequency: bool,
+}
+
+fn pack_catalog_shift_or_batches(
+    branches: &[(u16, &ShiftOrAutomaton)],
+    high_frequency: bool,
+    out_batches: &mut Vec<CatalogShiftOrBatch>,
+    out_fallback: &mut Vec<u16>,
+) {
+    let mut cur_autos: Vec<&ShiftOrAutomaton> = Vec::with_capacity(MAX_PACKED_SHIFT_OR_BRANCHES);
+    let mut cur_ids = [0u16; MAX_PACKED_SHIFT_OR_BRANCHES];
+    let mut cur_bits = 0usize;
+
+    let flush = |cur_autos: &mut Vec<&ShiftOrAutomaton>,
+                 cur_ids: &[u16; MAX_PACKED_SHIFT_OR_BRANCHES],
+                 out_batches: &mut Vec<CatalogShiftOrBatch>,
+                 out_fallback: &mut Vec<u16>| {
+        if cur_autos.len() >= 2
+            && let Some(multi) = MultiBranchShiftOr::try_from_automata(cur_autos)
+        {
+            out_batches.push(CatalogShiftOrBatch {
+                multi,
+                motif_indices: *cur_ids,
+                high_frequency,
+            });
+        } else {
+            for &id in &cur_ids[..cur_autos.len()] {
+                out_fallback.push(id);
+            }
+        }
+        cur_autos.clear();
+    };
+
+    for &(motif_idx, auto) in branches {
+        let needed = if cur_autos.is_empty() {
+            auto.len
+        } else {
+            auto.len + 1
+        };
+        if cur_autos.len() == MAX_PACKED_SHIFT_OR_BRANCHES || cur_bits + needed > 64 {
+            flush(&mut cur_autos, &cur_ids, out_batches, out_fallback);
+            cur_bits = 0;
+        }
+        if auto.len > 64 {
+            out_fallback.push(motif_idx);
+            continue;
+        }
+        let slot = cur_autos.len();
+        cur_ids[slot] = motif_idx;
+        cur_autos.push(auto);
+        cur_bits += if slot == 0 { auto.len } else { auto.len + 1 };
+    }
+    if !cur_autos.is_empty() {
+        flush(&mut cur_autos, &cur_ids, out_batches, out_fallback);
+    }
+}
+
+/// 3-bucket process-wide catalog pre-dispatch index (`INV-MOTIF-CATALOG-PAIR-SIG-5`).
+struct CatalogMotifPreIndex {
+    anchored_only: Vec<u16>,
+    pair_gated: Vec<u16>,
+    anchorless_batches: Vec<CatalogShiftOrBatch>,
+    anchorless_fallback: Vec<u16>,
+    anchorless_mixed_anchored: Vec<u16>,
+    motifs_3di: Vec<u16>,
+}
+
+impl CatalogMotifPreIndex {
+    fn build(items: &[CompiledCatalogMotif]) -> Self {
+        let mut anchored_only = Vec::new();
+        let mut pair_gated = Vec::new();
+        let mut anchorless_normal: Vec<(u16, &ShiftOrAutomaton)> = Vec::new();
+        let mut anchorless_freq: Vec<(u16, &ShiftOrAutomaton)> = Vec::new();
+        let mut anchorless_fallback = Vec::new();
+        let mut anchorless_mixed_anchored = Vec::new();
+        let mut motifs_3di = Vec::new();
+
+        for (raw_idx, item) in items.iter().enumerate() {
+            let Ok(idx) = u16::try_from(raw_idx) else {
+                break;
+            };
+            if item.meta.category.is_3di() {
+                motifs_3di.push(idx);
+                continue;
+            }
+            let branches = item.compiled.branches();
+            if branches.iter().all(|b| b.anchors.is_anchored()) {
+                anchored_only.push(idx);
+                continue;
+            }
+            let all_unanchored_have_teddy = branches
+                .iter()
+                .filter(|b| !b.anchors.is_anchored())
+                .all(|b| b.teddy_anchor.is_some());
+            if all_unanchored_have_teddy {
+                pair_gated.push(idx);
+                continue;
+            }
+            if branches.iter().any(|b| b.anchors.is_anchored()) {
+                anchorless_mixed_anchored.push(idx);
+            }
+            for b in branches {
+                if !b.anchors.is_anchored() {
+                    if item.high_frequency {
+                        anchorless_freq.push((idx, &b.fwd));
+                    } else {
+                        anchorless_normal.push((idx, &b.fwd));
+                    }
+                }
+            }
+        }
+
+        let mut anchorless_batches = Vec::new();
+        pack_catalog_shift_or_batches(
+            &anchorless_normal,
+            false,
+            &mut anchorless_batches,
+            &mut anchorless_fallback,
+        );
+        pack_catalog_shift_or_batches(
+            &anchorless_freq,
+            true,
+            &mut anchorless_batches,
+            &mut anchorless_fallback,
+        );
+        anchorless_fallback.sort_unstable();
+        anchorless_fallback.dedup();
+
+        Self {
+            anchored_only,
+            pair_gated,
+            anchorless_batches,
+            anchorless_fallback,
+            anchorless_mixed_anchored,
+            motifs_3di,
+        }
+    }
+}
+
+static CATALOG_PRE_INDEX: LazyLock<CatalogMotifPreIndex> =
+    LazyLock::new(|| CatalogMotifPreIndex::build(&COMPILED_CATALOG_MOTIFS));
+
+#[inline]
+fn push_matched_catalog_dto<S>(
+    item: &CompiledCatalogMotif,
+    raw_spans: Vec<super::MotifSpan>,
+    is_3di: bool,
+    hits: &mut Vec<MatchedCatalogMotifDto<S>>,
+) {
+    if raw_spans.is_empty() {
+        return;
+    }
+    let spans: Vec<Span1<S>> = raw_spans
+        .into_iter()
+        .take(MAX_SPANS_PER_MATCHED_MOTIF)
+        .filter_map(|s| {
+            Span1::try_new(
+                Pos1::from_nonzero(s.start_pos),
+                Pos1::from_nonzero(s.end_pos),
+            )
+        })
+        .collect();
+    if spans.is_empty() {
+        return;
+    }
+    hits.push(MatchedCatalogMotifDto {
+        handle: format!("@{}", item.meta.handle_id),
+        id: item.meta.handle_id.to_owned(),
+        secondary_id: item.meta.secondary_id.map(str::to_owned),
+        name: item.meta.name.to_owned(),
+        pattern: item.meta.pattern.to_owned(),
+        category: item.meta.category,
+        category_label: item.meta.category.label().to_owned(),
+        source: item.meta.source,
+        description: item.meta.description.to_owned(),
+        is_3di,
+        high_frequency: item.high_frequency,
+        spans,
+    });
+}
+
+#[inline]
+fn sort_matched_catalog_hits<S>(hits: &mut [MatchedCatalogMotifDto<S>]) {
+    hits.sort_by(|a, b| {
+        a.high_frequency
+            .cmp(&b.high_frequency)
+            .then_with(|| (a.source as u8).cmp(&(b.source as u8)))
+            .then_with(|| {
+                let a_start = a.spans.first().map_or(u16::MAX, Span1::start_1based);
+                let b_start = b.spans.first().map_or(u16::MAX, Span1::start_1based);
+                a_start.cmp(&b_start)
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
 /// Scans a [`crate::types::PolypeptideSlice`] and optional Foldseek `State3Di` structural sequence
 /// (`states_3di`) against the entire pre-compiled `1,396`-entry motif catalog (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`,
-/// `INV-TERMINUS-QUERY-PRE-POLARITY-3`), suppressing N/C-terminal anchored catalog motifs (`<...`, `...>`,
-/// `^...`, `...$`) when the corresponding biological terminus is not intact in `slice.termini()`.
+/// `INV-TERMINUS-QUERY-PRE-POLARITY-3`, `INV-MOTIF-CATALOG-PAIR-SIG-5`), suppressing N/C-terminal
+/// anchored catalog motifs (`<...`, `...>`, `^...`, `...$`) when the corresponding biological
+/// terminus is not intact in `slice.termini()`.
 #[inline]
 #[must_use]
 pub fn scan_sequence_motifs(
@@ -686,6 +962,146 @@ pub fn scan_sequence_motifs(
     include_frequent: bool,
 ) -> Vec<MatchedCatalogMotifDto<Construct>> {
     scan_sequence_motifs_in(slice, states_3di, include_frequent)
+}
+
+struct SequenceScanCtx<'a> {
+    slice: crate::types::PolypeptideSlice<'a>,
+    comp: AaComposition,
+    mass_floor: u32,
+    mass_ceil: u32,
+    include_frequent: bool,
+}
+
+fn scan_catalog_buckets_1_and_2<S>(
+    ctx: &SequenceScanCtx<'_>,
+    items: &[CompiledCatalogMotif],
+    pre: &CatalogMotifPreIndex,
+    sig: &SequencePairSignature,
+    hits: &mut Vec<MatchedCatalogMotifDto<S>>,
+) {
+    let residues = ctx.slice.residues();
+    let termini = ctx.slice.termini();
+
+    for &idx in &pre.anchored_only {
+        let item = &items[usize::from(idx)];
+        if (!ctx.include_frequent && item.high_frequency)
+            || !item
+                .compiled
+                .composition_bounds()
+                .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
+        {
+            continue;
+        }
+        if item
+            .compiled
+            .branches()
+            .iter()
+            .any(|b| branch_passes_terminal_gate(b, residues, termini))
+        {
+            push_matched_catalog_dto(item, item.compiled.find_all_spans(ctx.slice), false, hits);
+        }
+    }
+
+    for &idx in &pre.pair_gated {
+        let item = &items[usize::from(idx)];
+        if (!ctx.include_frequent && item.high_frequency)
+            || !item
+                .compiled
+                .composition_bounds()
+                .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
+        {
+            continue;
+        }
+        let any_branch_cand = item.compiled.branches().iter().any(|b| {
+            if b.anchors.is_anchored() {
+                branch_passes_terminal_gate(b, residues, termini)
+            } else {
+                b.teddy_anchor
+                    .as_ref()
+                    .is_none_or(|a| sig.matches_teddy_anchor(a))
+            }
+        });
+        if any_branch_cand {
+            push_matched_catalog_dto(item, item.compiled.find_all_spans(ctx.slice), false, hits);
+        }
+    }
+}
+
+fn scan_catalog_bucket_3<S>(
+    ctx: &SequenceScanCtx<'_>,
+    items: &[CompiledCatalogMotif],
+    pre: &CatalogMotifPreIndex,
+    hits: &mut Vec<MatchedCatalogMotifDto<S>>,
+) {
+    let residues = ctx.slice.residues();
+    let termini = ctx.slice.termini();
+    let mut triggered = [0u64; 32]; // 2,048 bits on stack (>= 1,396 catalog entries)
+
+    let mark = |triggered: &mut [u64; 32], idx: usize| {
+        if let Some(word) = triggered.get_mut(idx >> 6) {
+            *word |= 1u64 << (idx & 63);
+        }
+    };
+
+    for batch in &pre.anchorless_batches {
+        if !ctx.include_frequent && batch.high_frequency {
+            continue;
+        }
+        let mut hit_mask = batch.multi.matched_branch_mask(residues);
+        while hit_mask != 0 {
+            let slot = hit_mask.trailing_zeros() as usize;
+            hit_mask &= hit_mask - 1;
+            mark(&mut triggered, usize::from(batch.motif_indices[slot]));
+        }
+    }
+    for &idx in &pre.anchorless_fallback {
+        let item = &items[usize::from(idx)];
+        if (ctx.include_frequent || !item.high_frequency)
+            && item
+                .compiled
+                .composition_bounds()
+                .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
+        {
+            mark(&mut triggered, usize::from(idx));
+        }
+    }
+    for &idx in &pre.anchorless_mixed_anchored {
+        let item = &items[usize::from(idx)];
+        if (ctx.include_frequent || !item.high_frequency)
+            && item
+                .compiled
+                .composition_bounds()
+                .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
+            && item.compiled.branches().iter().any(|b| {
+                b.anchors.is_anchored() && branch_passes_terminal_gate(b, residues, termini)
+            })
+        {
+            mark(&mut triggered, usize::from(idx));
+        }
+    }
+
+    for (word_idx, &word) in triggered.iter().enumerate() {
+        let mut w = word;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            let motif_idx = (word_idx << 6) | bit;
+            if let Some(item) = items.get(motif_idx)
+                && (ctx.include_frequent || !item.high_frequency)
+                && item
+                    .compiled
+                    .composition_bounds()
+                    .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
+            {
+                push_matched_catalog_dto(
+                    item,
+                    item.compiled.find_all_spans(ctx.slice),
+                    false,
+                    hits,
+                );
+            }
+        }
+    }
 }
 
 /// Frame-generic variant of [`scan_sequence_motifs`] emitting [`MatchedCatalogMotifDto<S>`].
@@ -699,9 +1115,52 @@ pub fn scan_sequence_motifs_in<S>(
     if residues.is_empty() && states_3di.is_none_or(<[State3Di]>::is_empty) {
         return Vec::new();
     }
-    let comp = AaComposition::from_residues(residues);
+    let items = &*COMPILED_CATALOG_MOTIFS;
+    let pre = &*CATALOG_PRE_INDEX;
     let mut hits = Vec::new();
 
+    if !residues.is_empty() {
+        let comp = AaComposition::from_residues(residues);
+        let (mass_floor, mass_ceil) = comp.residue_mass_tenths_bounds();
+        let sig = SequencePairSignature::from_residues(residues);
+        let ctx = SequenceScanCtx {
+            slice,
+            comp,
+            mass_floor,
+            mass_ceil,
+            include_frequent,
+        };
+        scan_catalog_buckets_1_and_2(&ctx, items, pre, &sig, &mut hits);
+        scan_catalog_bucket_3(&ctx, items, pre, &mut hits);
+    }
+
+    if let Some(s3d) = states_3di
+        && !s3d.is_empty()
+    {
+        for &idx in &pre.motifs_3di {
+            let item = &items[usize::from(idx)];
+            if (!include_frequent && item.high_frequency) || s3d.len() < item.compiled.min_len() {
+                continue;
+            }
+            push_matched_catalog_dto(item, item.compiled.find_all_spans_3di(s3d), true, &mut hits);
+        }
+    }
+
+    sort_matched_catalog_hits(&mut hits);
+    hits
+}
+
+#[cfg(test)]
+pub(super) fn scan_sequence_motifs_unindexed_oracle(
+    slice: crate::types::PolypeptideSlice<'_>,
+    states_3di: Option<&[State3Di]>,
+    include_frequent: bool,
+) -> Vec<MatchedCatalogMotifDto<Construct>> {
+    let residues = slice.residues();
+    if residues.is_empty() && states_3di.is_none_or(<[State3Di]>::is_empty) {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
     for item in COMPILED_CATALOG_MOTIFS.iter() {
         if !include_frequent && item.high_frequency {
             continue;
@@ -716,56 +1175,14 @@ pub fn scan_sequence_motifs_in<S>(
             }
             item.compiled.find_all_spans_3di(s3d)
         } else {
-            if residues.len() < item.compiled.min_len()
-                || !item.compiled.composition_bounds().is_satisfied_by(&comp)
-            {
+            if residues.len() < item.compiled.min_len() {
                 continue;
             }
             item.compiled.find_all_spans(slice)
         };
-        if raw_spans.is_empty() {
-            continue;
-        }
-        let spans: Vec<Span1<S>> = raw_spans
-            .into_iter()
-            .take(MAX_SPANS_PER_MATCHED_MOTIF)
-            .filter_map(|s| {
-                Span1::try_new(
-                    Pos1::from_nonzero(s.start_pos),
-                    Pos1::from_nonzero(s.end_pos),
-                )
-            })
-            .collect();
-        if spans.is_empty() {
-            continue;
-        }
-        hits.push(MatchedCatalogMotifDto {
-            handle: format!("@{}", item.meta.handle_id),
-            id: item.meta.handle_id.to_owned(),
-            secondary_id: item.meta.secondary_id.map(str::to_owned),
-            name: item.meta.name.to_owned(),
-            pattern: item.meta.pattern.to_owned(),
-            category: item.meta.category,
-            category_label: item.meta.category.label().to_owned(),
-            source: item.meta.source,
-            description: item.meta.description.to_owned(),
-            is_3di,
-            high_frequency: item.high_frequency,
-            spans,
-        });
+        push_matched_catalog_dto(item, raw_spans, is_3di, &mut hits);
     }
-
-    hits.sort_by(|a, b| {
-        a.high_frequency
-            .cmp(&b.high_frequency)
-            .then_with(|| (a.source as u8).cmp(&(b.source as u8)))
-            .then_with(|| {
-                let a_start = a.spans.first().map_or(u16::MAX, Span1::start_1based);
-                let b_start = b.spans.first().map_or(u16::MAX, Span1::start_1based);
-                a_start.cmp(&b_start)
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_matched_catalog_hits(&mut hits);
     hits
 }
 
@@ -1471,9 +1888,49 @@ static COMPILED_LIABILITY_MOTIFS: LazyLock<Vec<CompiledLiabilityMotif>> = LazyLo
     out
 });
 
+struct LiabilityPreIndex {
+    unanchored_batches: Vec<CatalogShiftOrBatch>,
+    fallback_indices: Vec<u16>,
+    anchored_indices: Vec<u16>,
+}
+
+static LIABILITY_PRE_INDEX: LazyLock<LiabilityPreIndex> = LazyLock::new(|| {
+    let mut unanchored: Vec<(u16, &ShiftOrAutomaton)> = Vec::new();
+    let mut fallback_indices = Vec::new();
+    let mut anchored_indices = Vec::new();
+    for (raw_idx, item) in COMPILED_LIABILITY_MOTIFS.iter().enumerate() {
+        let Ok(idx) = u16::try_from(raw_idx) else {
+            break;
+        };
+        let branches = item.compiled.branches();
+        if branches.iter().any(|b| b.anchors.is_anchored()) {
+            anchored_indices.push(idx);
+        }
+        for b in branches {
+            if !b.anchors.is_anchored() {
+                unanchored.push((idx, &b.fwd));
+            }
+        }
+    }
+    let mut unanchored_batches = Vec::new();
+    pack_catalog_shift_or_batches(
+        &unanchored,
+        false,
+        &mut unanchored_batches,
+        &mut fallback_indices,
+    );
+    fallback_indices.sort_unstable();
+    fallback_indices.dedup();
+    LiabilityPreIndex {
+        unanchored_batches,
+        fallback_indices,
+        anchored_indices,
+    }
+});
+
 /// Scans `slice` against all closed [`CuratedLiabilityMotifId`] patterns without 4-mer frequency
-/// suppression (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`), gating N/C-anchored physical end-group
-/// liabilities (`NTermPyroGln`, `CTermLysClipping`) on `slice.termini()`.
+/// suppression (`INV-POLYPEPTIDE-SLICE-TOTALITY-1`, `INV-MOTIF-CATALOG-PAIR-SIG-5`), gating
+/// N/C-anchored physical end-group liabilities (`NTermPyroGln`, `CTermLysClipping`) on `slice.termini()`.
 #[must_use]
 pub fn scan_curated_construct_liability_motifs(
     slice: crate::types::PolypeptideSlice<'_>,
@@ -1482,12 +1939,91 @@ pub fn scan_curated_construct_liability_motifs(
     if residues.is_empty() {
         return Vec::new();
     }
+    let items = &*COMPILED_LIABILITY_MOTIFS;
+    let pre = &*LIABILITY_PRE_INDEX;
+    let termini = slice.termini();
     let comp = AaComposition::from_residues(residues);
+    let (mass_floor, mass_ceil) = comp.residue_mass_tenths_bounds();
+    let mut triggered_mask = 0u64;
+
+    for batch in &pre.unanchored_batches {
+        let mut hit_mask = batch.multi.matched_branch_mask(residues);
+        while hit_mask != 0 {
+            let slot = hit_mask.trailing_zeros() as usize;
+            hit_mask &= hit_mask - 1;
+            let idx = usize::from(batch.motif_indices[slot]);
+            if idx < 64 {
+                triggered_mask |= 1u64 << idx;
+            }
+        }
+    }
+    for &idx in &pre.fallback_indices {
+        let u = usize::from(idx);
+        if u < 64 {
+            triggered_mask |= 1u64 << u;
+        }
+    }
+    for &idx in &pre.anchored_indices {
+        let u = usize::from(idx);
+        let item = &items[u];
+        if u < 64
+            && item.compiled.branches().iter().any(|b| {
+                b.anchors.is_anchored() && branch_passes_terminal_gate(b, residues, termini)
+            })
+        {
+            triggered_mask |= 1u64 << u;
+        }
+    }
+
+    let mut hits = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if idx < 64 && ((triggered_mask >> idx) & 1) == 0 {
+            continue;
+        }
+        if !item
+            .compiled
+            .composition_bounds()
+            .is_satisfied_by_with_mass(&comp, mass_floor, mass_ceil)
+        {
+            continue;
+        }
+        let raw_spans = item.compiled.find_all_spans(slice);
+        if raw_spans.is_empty() {
+            continue;
+        }
+        let spans: Vec<ConstructSpan1> = raw_spans
+            .into_iter()
+            .take(MAX_SPANS_PER_MATCHED_MOTIF)
+            .filter_map(|s| {
+                Span1::try_new(
+                    Pos1::from_nonzero(s.start_pos),
+                    Pos1::from_nonzero(s.end_pos),
+                )
+            })
+            .collect();
+        if spans.is_empty() {
+            continue;
+        }
+        hits.push(CuratedLiabilityMotifHit {
+            motif_id: item.motif_id,
+            name: item.name,
+            spans,
+        });
+    }
+    hits
+}
+
+#[cfg(test)]
+pub(super) fn scan_curated_liability_unindexed_oracle(
+    slice: crate::types::PolypeptideSlice<'_>,
+) -> Vec<CuratedLiabilityMotifHit> {
+    let residues = slice.residues();
+    if residues.is_empty() {
+        return Vec::new();
+    }
     let mut hits = Vec::new();
     for item in COMPILED_LIABILITY_MOTIFS.iter() {
-        if residues.len() < item.compiled.min_len()
-            || !item.compiled.composition_bounds().is_satisfied_by(&comp)
-        {
+        if residues.len() < item.compiled.min_len() {
             continue;
         }
         let raw_spans = item.compiled.find_all_spans(slice);

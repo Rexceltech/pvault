@@ -1538,8 +1538,46 @@ fn eval_termini_expr_oracle(expr: &FilterExpr, rows: &[TerminiOracleRow]) -> Roa
     out
 }
 
+fn arb_generated_prosite_motif_str() -> impl Strategy<Value = String> {
+    let tok_strat = prop_oneof![
+        Just("A"),
+        Just("C"),
+        Just("D"),
+        Just("E"),
+        Just("G"),
+        Just("I"),
+        Just("K"),
+        Just("L"),
+        Just("M"),
+        Just("P"),
+        Just("R"),
+        Just("V"),
+        Just("W"),
+        Just("Y"),
+        Just("[DE]"),
+        Just("[KR]"),
+        Just("[IVL]"),
+        Just("[CP]"),
+        Just("{P}"),
+        Just("x"),
+        Just("x(0,2)"),
+        Just("x(1,2)"),
+    ];
+    let branch_strat = (
+        proptest::sample::select(&["", "<"]),
+        proptest::collection::vec(tok_strat, 2..=5),
+        proptest::sample::select(&["", ">"]),
+    )
+        .prop_map(|(pre, toks, suf)| format!("{pre}{}{suf}", toks.join("-")));
+    prop_oneof![
+        3 => branch_strat.clone(),
+        2 => proptest::collection::vec(branch_strat, 2..=6)
+            .prop_map(|branches| branches.join("|")),
+    ]
+}
+
 fn arb_termini_motif_pred() -> impl Strategy<Value = FieldPredicate> {
-    let pat_pool = proptest::sample::select(&[
+    let curated_pool = proptest::sample::select(&[
         "<M-K-T",
         "^M-K-T",
         "<M-A-G",
@@ -1550,10 +1588,23 @@ fn arb_termini_motif_pred() -> impl Strategy<Value = FieldPredicate> {
         "D-Y-K-D",
         "L-E-E-E-K",
         "I-V-L-F",
-    ]);
-    (pat_pool, arb_polarity()).prop_map(|(raw, polarity)| FieldPredicate::PrositeMotif {
-        raw: raw.to_owned(),
-        pattern: Box::new(crate::prosite::PrositePattern::compile(raw).expect("valid motif")),
+        "(MKT|GGS|DYKD|LEEEK|IVLF)",
+        "K-D-E-L|H-D-E-L|R-D-E-L|G-G-S|C-x(2)-C|P-P",
+        "I(9)-x(0,1)-I(10)",
+        "[IVLF](19)",
+        "A(35)-I(19)",
+        "<[DE](4)-x(0,30)-[DE](2)>",
+        "<[KR](3)-x(0,30)-[KR](2)>",
+        "^[IVL]{5}.{0,40}[IVL]{5}$",
+    ])
+    .prop_map(str::to_owned);
+    let raw_strat = prop_oneof![
+        3 => curated_pool,
+        2 => arb_generated_prosite_motif_str(),
+    ];
+    (raw_strat, arb_polarity()).prop_map(|(raw, polarity)| FieldPredicate::PrositeMotif {
+        pattern: Box::new(crate::prosite::PrositePattern::compile(&raw).expect("valid motif")),
+        raw,
         polarity,
     })
 }
@@ -1604,6 +1655,7 @@ fn arb_termini_field_pred() -> impl Strategy<Value = FieldPredicate> {
             .prop_map(|(op, val)| FieldPredicate::LongestIdr(NumericPredicate::Compare { op, val })),
         4 => arb_termini_motif_pred(),
         3 => arb_terminal_window_pred(),
+        3 => arb_biophys_pred(),
         2 => any::<bool>().prop_map(|b| FieldPredicate::Has3d(ConformationFilter::from_bool(b))),
         2 => any::<bool>().prop_map(FieldPredicate::IsCentroid),
         2 => arb_u16_pred(20, 65).prop_map(FieldPredicate::SeqLen),
@@ -1704,6 +1756,28 @@ fn format_termini_field_pred_dsl(pred: &FieldPredicate) -> String {
                 ) => "c_term_charge",
             };
             format_num_pred_dsl(&format!("{name}({})", tp.window_len), &tp.bounds)
+        }
+        FieldPredicate::Biophysics1d { metric, pred } => {
+            let field = match metric {
+                BiophysicsMetric::IsoelectricPoint => "pi",
+                BiophysicsMetric::Gravy => "gravy",
+                BiophysicsMetric::NetChargePh74 => "charge",
+                BiophysicsMetric::CysCount => "cys",
+                BiophysicsMetric::CysPct => "cys_pct",
+                BiophysicsMetric::AromaticPct => "aromatic_pct",
+                BiophysicsMetric::TrpTyrCount => "trp_tyr",
+                BiophysicsMetric::ShannonEntropyBits => "seq_entropy",
+                BiophysicsMetric::MolecularWeightDa => "mw",
+                BiophysicsMetric::AliphaticIndex => "aliphatic_index",
+                BiophysicsMetric::ProCount => "pro",
+                BiophysicsMetric::ProPct => "pro_pct",
+                BiophysicsMetric::Uv280Extinction => "a280",
+                BiophysicsMetric::FractionChargedResidues => "fcr",
+                BiophysicsMetric::MaxHydropathyWindow19 => "max_hydro_19",
+                BiophysicsMetric::Topology => "tm_helices",
+                BiophysicsMetric::LongestIdr => "longest_idr",
+            };
+            format_num_pred_dsl(field, pred)
         }
         FieldPredicate::Has3d(cf) => {
             let want = matches!(cf, ConformationFilter::With3dEnsemble);

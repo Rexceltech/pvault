@@ -4,9 +4,11 @@
 //! lazy Section 5 delta-block member motif verification, and `< 1 ms` `RoaringBitmap`
 //! + `RawSeqEntry` cluster facet filtering.
 
-use crate::prosite::{MotifSpan, PrositePattern, query_prosite_candidate_clusters};
+use crate::prosite::{
+    MotifSpan, MotifTopologyImplication, PrositePattern, query_prosite_candidate_clusters,
+};
 use pvault_codec::delta_codec::{DeltaDecodeContext, decode_record_to_sequence_with_lut_into};
-use pvault_core::biophysics::SoaBiophysView;
+use pvault_core::biophysics::{SoaBiophysView, TopologyComponentMask};
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::types::{
     BiophysicsColumnId, ClusterId, ClusterMemberRole, LengthBucket, PercentageRange, SeqId,
@@ -102,12 +104,16 @@ pub(super) struct CentroidSoaPrefilter<'a> {
     min_len_u16: u16,
     max_len_u16: u16,
     min_cys_u8: u8,
+    max_cys_u8: u8,
     min_pro_u8: u8,
+    max_pro_u8: u8,
     min_trp_tyr_u8: u8,
+    max_trp_tyr_u8: u8,
     cys_col: Option<&'a [u8]>,
     pro_col: Option<&'a [u8]>,
     trp_tyr_col: Option<&'a [u8]>,
     hydro_col: Option<(&'a [u8], &'a [u8], [u8; 32])>,
+    topology_col: Option<(&'a [u8], [u64; 4])>,
 }
 
 impl<'a> CentroidSoaPrefilter<'a> {
@@ -119,16 +125,28 @@ impl<'a> CentroidSoaPrefilter<'a> {
         let min_len_u16 = comp.min_len;
         let max_len_u16 = comp.max_len.unwrap_or(u16::MAX);
         let min_cys_u8 = u8::try_from(comp.min_cys.min(255)).unwrap_or(u8::MAX);
+        let max_cys_u8 = comp
+            .max_cys
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(u8::MAX);
         let min_pro_u8 = u8::try_from(comp.min_pro.min(255)).unwrap_or(u8::MAX);
+        let max_pro_u8 = comp
+            .max_pro
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(u8::MAX);
         let min_trp_tyr_u8 = u8::try_from(comp.min_trp_tyr.min(255)).unwrap_or(u8::MAX);
+        let max_trp_tyr_u8 = comp
+            .max_trp_tyr
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(u8::MAX);
         let soa = view.soa_biophys();
-        let cys_col = (min_cys_u8 > 0)
+        let cys_col = (min_cys_u8 > 0 || max_cys_u8 < u8::MAX)
             .then(|| soa.map(|s| s.column(BiophysicsColumnId::CysCount)))
             .flatten();
-        let pro_col = (min_pro_u8 > 0)
+        let pro_col = (min_pro_u8 > 0 || max_pro_u8 < u8::MAX)
             .then(|| soa.map(|s| s.column(BiophysicsColumnId::ProCount)))
             .flatten();
-        let trp_tyr_col = (min_trp_tyr_u8 > 0)
+        let trp_tyr_col = (min_trp_tyr_u8 > 0 || max_trp_tyr_u8 < u8::MAX)
             .then(|| soa.map(|s| s.column(BiophysicsColumnId::TrpTyrCount)))
             .flatten();
         let hydro_col = (comp.min_max_hydro_19_no_wy_tenths > 0
@@ -154,16 +172,42 @@ impl<'a> CentroidSoaPrefilter<'a> {
                 })
             })
             .flatten();
+        let topology_col = match comp.topology_implication {
+            MotifTopologyImplication::None => None,
+            MotifTopologyImplication::SignalPeptideOrTm => soa.map(|s| {
+                let mut mask = TopologyComponentMask::REQUIRE_SP_OR_TM;
+                if comp.max_len.is_some_and(|l| l < 35) {
+                    mask = mask.intersect(TopologyComponentMask {
+                        sp_mask2: 0b01,
+                        ..TopologyComponentMask::ALL
+                    });
+                }
+                let (lut, _) = mask.to_lut256();
+                (s.column(BiophysicsColumnId::Topology), lut)
+            }),
+            MotifTopologyImplication::MatureTm => soa.map(|s| {
+                let mask = TopologyComponentMask {
+                    tm_mask16: !1,
+                    ..TopologyComponentMask::ALL
+                };
+                let (lut, _) = mask.to_lut256();
+                (s.column(BiophysicsColumnId::Topology), lut)
+            }),
+        };
         Self {
             min_len_u16,
             max_len_u16,
             min_cys_u8,
+            max_cys_u8,
             min_pro_u8,
+            max_pro_u8,
             min_trp_tyr_u8,
+            max_trp_tyr_u8,
             cys_col,
             pro_col,
             trp_tyr_col,
             hydro_col,
+            topology_col,
         }
     }
 
@@ -179,23 +223,35 @@ impl<'a> CentroidSoaPrefilter<'a> {
         }
         let idx = first_seq_id as usize;
         if let Some(col) = self.cys_col
-            && col.get(idx).is_some_and(|&v| v < self.min_cys_u8)
+            && col
+                .get(idx)
+                .is_some_and(|&v| v < self.min_cys_u8 || v > self.max_cys_u8)
         {
             return false;
         }
         if let Some(col) = self.pro_col
-            && col.get(idx).is_some_and(|&v| v < self.min_pro_u8)
+            && col
+                .get(idx)
+                .is_some_and(|&v| v < self.min_pro_u8 || v > self.max_pro_u8)
         {
             return false;
         }
         if let Some(col) = self.trp_tyr_col
-            && col.get(idx).is_some_and(|&v| v < self.min_trp_tyr_u8)
+            && col
+                .get(idx)
+                .is_some_and(|&v| v < self.min_trp_tyr_u8 || v > self.max_trp_tyr_u8)
         {
             return false;
         }
         if let Some((h_col, wy_col, ref req_lut)) = self.hydro_col
             && let (Some(&h_biased), Some(&wy)) = (h_col.get(idx), wy_col.get(idx))
             && h_biased < req_lut[(wy as usize).min(31)]
+        {
+            return false;
+        }
+        if let Some((topo_col, ref lut)) = self.topology_col
+            && let Some(&b) = topo_col.get(idx)
+            && ((lut[usize::from(b >> 6)] >> (b & 63)) & 1) == 0
         {
             return false;
         }

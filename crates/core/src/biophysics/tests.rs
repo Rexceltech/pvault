@@ -850,6 +850,7 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
         tm_mask16: 1 << 0,
         cc_mask8: 1 << 0,
         sp_mask2: 1 << 0,
+        require_sp_or_tm: false,
     };
     assert_eq!(
         mask_soluble.evaluate_zone_bounds(z_lo, z_hi),
@@ -857,8 +858,7 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     );
     let mask_tm5 = TopologyComponentMask {
         tm_mask16: 1 << 5,
-        cc_mask8: 0xFF,
-        sp_mask2: 0b11,
+        ..TopologyComponentMask::ALL
     };
     assert_eq!(
         mask_tm5.evaluate_zone_bounds(z_lo, z_hi),
@@ -867,12 +867,46 @@ fn test_signal_peptide_coiled_coils_longest_idr_and_topology_zone_pruning() {
     let mask_tm_le2 = TopologyComponentMask {
         tm_mask16: 0b111,
         cc_mask8: 0b111,
-        sp_mask2: 0b11,
+        ..TopologyComponentMask::ALL
     };
     assert_eq!(
         mask_tm_le2.evaluate_zone_bounds(z_lo, z_hi),
         ZoneMatch::AllMatch
     );
+}
+
+#[test]
+fn test_topology_component_mask_require_sp_or_tm_zone_bounds() {
+    let z_zero = crate::types::pack_topology_q(0, 0, false);
+    let z_cc_only = crate::types::pack_topology_q(0, 3, false);
+    let z_hi = crate::types::pack_topology_q(2, 2, true);
+    let z_sp_all = crate::types::pack_topology_q(0, 0, true);
+    let z_tm_all = crate::types::pack_topology_q(1, 0, false);
+    assert_eq!(
+        TopologyComponentMask::REQUIRE_SP_OR_TM.evaluate_zone_bounds(z_zero, z_cc_only),
+        ZoneMatch::NoneMatch
+    );
+    assert_eq!(
+        TopologyComponentMask::REQUIRE_SP_OR_TM.evaluate_zone_bounds(z_zero, z_hi),
+        ZoneMatch::SomeMayMatch
+    );
+    assert_eq!(
+        TopologyComponentMask::REQUIRE_SP_OR_TM.evaluate_zone_bounds(z_sp_all, z_hi),
+        ZoneMatch::AllMatch
+    );
+    assert_eq!(
+        TopologyComponentMask::REQUIRE_SP_OR_TM.evaluate_zone_bounds(z_tm_all, z_hi),
+        ZoneMatch::AllMatch
+    );
+    // Intersecting `REQUIRE_SP_OR_TM` with `sp == false` algebraically simplifies to `tm >= 1 && !sp`:
+    let no_sp = TopologyComponentMask {
+        sp_mask2: 0b01,
+        ..TopologyComponentMask::ALL
+    };
+    let simplified = TopologyComponentMask::REQUIRE_SP_OR_TM.intersect(no_sp);
+    assert!(!simplified.require_sp_or_tm);
+    assert_eq!(simplified.tm_mask16, !1u16);
+    assert_eq!(simplified.sp_mask2, 0b01);
 }
 
 #[test]

@@ -15,7 +15,7 @@ use pvault_core::packed::{
     count_conserved_entropy_2bit, pack_entropy_2bit, pack_residues_5bit, pack_residues_5bit_into,
     packed_5bit_byte_len, unpack_entropy_2bit, unpack_residues_5bit_into,
 };
-use pvault_core::prosite::PrositePattern;
+use pvault_core::prosite::{PrositePattern, scan_sequence_motifs};
 use pvault_core::search::{
     AlignerScratch, CompositionBiasMode, QueryKmerScorer, QueryPssmProfile, ScoringMode,
     align_joint_1d_3di_into_scratch, align_query_to_centroid, align_query_to_centroid_with_options,
@@ -302,6 +302,45 @@ fn bench_search_and_alignment(c: &mut Criterion) {
                 }
             }
             black_box(hits)
+        });
+    });
+
+    group.bench_function("prosite_multibranch_4way_packed_1024_seqs", |b| {
+        let fix = core_fixtures();
+        let pat = PrositePattern::compile("([RK].[ST]P|[DE].[ST]P|[NQ].[ST]P|[FWY].[ST]P)")
+            .expect("valid 4-branch pattern");
+        b.iter(|| {
+            let mut hits = 0usize;
+            for (packed, len) in &fix.packed_corpus {
+                if pat.is_match_packed(black_box(packed), *len) {
+                    hits += 1;
+                }
+            }
+            black_box(hits)
+        });
+    });
+
+    group.bench_function("prosite_catalog_scan_512aa", |b| {
+        let fix = core_fixtures();
+        let mut seq_512 = Vec::with_capacity(512);
+        while seq_512.len() < 512 {
+            let need = 512 - seq_512.len();
+            let take = need.min(fix.centroid_residues.len());
+            seq_512.extend_from_slice(&fix.centroid_residues[..take]);
+        }
+        // Warm up COMPILED_CATALOG_MOTIFS LazyLock outside the timed loop.
+        let _warm = scan_sequence_motifs(
+            pvault_core::types::PolypeptideSlice::full_length(&seq_512),
+            None,
+            true,
+        );
+        b.iter(|| {
+            let hits = scan_sequence_motifs(
+                pvault_core::types::PolypeptideSlice::full_length(black_box(&seq_512)),
+                None,
+                true,
+            );
+            black_box(hits.len())
         });
     });
 

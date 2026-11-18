@@ -41,6 +41,16 @@ impl AaComposition {
         non_canonical: 0,
     };
 
+    /// Constructs an [`AaComposition`] directly from canonical 20-AA counts and a non-canonical count.
+    #[inline]
+    #[must_use]
+    pub const fn from_raw_parts(counts: [u16; 20], non_canonical: u16) -> Self {
+        Self {
+            counts,
+            non_canonical,
+        }
+    }
+
     #[inline]
     fn from_bins(bins: &[u16; 32]) -> Self {
         let mut counts = [0u16; 20];
@@ -610,6 +620,28 @@ impl AaComposition {
             }
         }
         ((n_log2_n - sum_c_log2_c) / canon_f32).max(0.0)
+    }
+
+    /// Returns exact directed integer residue-mass bounds `(floor_tenths_da, ceil_tenths_da)`
+    /// excluding terminal $\text{H}_2\text{O}$ mass (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+    #[inline]
+    #[must_use]
+    pub fn residue_mass_tenths_bounds(&self) -> (u32, u32) {
+        let non_canon_mass = u32::from(self.non_canonical).saturating_mul(1100);
+        let mut floor_sum = non_canon_mass;
+        let mut ceil_sum = non_canon_mass;
+        for (i, &cnt) in self.counts.iter().enumerate() {
+            if cnt != 0 {
+                let c = u32::from(cnt);
+                floor_sum = floor_sum.saturating_add(
+                    c.saturating_mul(crate::biophysics::RESIDUE_MASS_TENTHS_FLOOR[i]),
+                );
+                ceil_sum = ceil_sum.saturating_add(
+                    c.saturating_mul(crate::biophysics::RESIDUE_MASS_TENTHS_CEIL[i]),
+                );
+            }
+        }
+        (floor_sum, ceil_sum)
     }
 
     /// Computes molecular weight in Daltons (`mw_da`) using standard IUPAC average isotopic

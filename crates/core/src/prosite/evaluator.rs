@@ -1,13 +1,14 @@
 //! Compiled `PrositeBranch` & `PrositePattern` evaluation across packed 5-bit & 3Di streams.
 
 use super::{
-    MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN, MIN_TERMINAL_WINDOW_LEN,
-    MemberPos0, ModelAtomIdx0, MotifCompositionBounds, MotifSpan, MotifSyntaxDialect, NonZeroU16,
+    BranchElectrostaticBounds, MASK_60BIT_12LANES, MAX_MOTIF_BRANCHES, MAX_TERMINAL_WINDOW_LEN,
+    MIN_TERMINAL_WINDOW_LEN, MemberPos0, ModelAtomIdx0, MotifCompositionBounds,
+    MotifElectrostaticBounds, MotifSpan, MotifSyntaxDialect, MultiBranchShiftOr, NonZeroU16,
     ParsedMotifToken, RESIDUE_BG_FREQ_PP10K, Residue, ShiftOrAutomaton, SmallClassCodes, State3Di,
     SyncmerBucketId, TeddyAnchorMasks, TeddyAnchorPair, TerminalAnchorSpec, TerminalMetricKind,
     TerminusKind, branch_terminal_lower_bounds, compute_branch_composition_bounds,
-    decode_8_residues_swar, decode_8_state3di_swar, detect_motif_dialect,
-    expand_motif_alternations, extract_strict_open_syncmers_3di,
+    compute_branch_electrostatic_bounds, decode_8_residues_swar, decode_8_state3di_swar,
+    detect_motif_dialect, expand_motif_alternations, extract_strict_open_syncmers_3di,
     extract_strict_open_syncmers_residues, find_teddy_pair_in_residues, packed_5bit_byte_len,
     packed_8x_5bit_all_below_26, packed_8x_5bit_has_lane_eq, packed_8x_5bit_has_pair_eq,
     packed_8x_5bit_lane_eq_mask, packed_8x_5bit_pair_eq_mask, packed_12x_5bit_has_lane_eq,
@@ -17,7 +18,7 @@ use super::{
 };
 
 /// Single compiled branch of a [`PrositePattern`] with forward/reverse Shift-Or automata,
-/// terminal anchor specification, and optional 2-position SIMD Teddy prefilter.
+/// terminal anchor specification, electrostatic bounds, and optional 2-position SIMD Teddy prefilter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrositeBranch {
     pub(super) fwd: ShiftOrAutomaton,
@@ -30,6 +31,7 @@ pub struct PrositeBranch {
     pub(super) first_entry_mask32: u32,
     pub(super) rev_first_entry_mask32: u32,
     pub(super) composition_bounds: MotifCompositionBounds,
+    pub(super) electrostatic_bounds: BranchElectrostaticBounds,
     pub(super) strict_syncmer_anchors: Vec<SyncmerBucketId>,
 }
 
@@ -142,13 +144,19 @@ impl PrositeBranch {
         }
         let strict_syncmer_anchors = Self::extract_branch_strict_syncmers(tokens, is_3di);
 
-        let composition_bounds = if is_3di {
-            MotifCompositionBounds {
-                min_len: u16::try_from(fwd.min_len).unwrap_or(u16::MAX),
-                ..MotifCompositionBounds::default()
-            }
+        let (composition_bounds, electrostatic_bounds) = if is_3di {
+            (
+                MotifCompositionBounds {
+                    min_len: u16::try_from(fwd.min_len).unwrap_or(u16::MAX),
+                    ..MotifCompositionBounds::default()
+                },
+                BranchElectrostaticBounds::default(),
+            )
         } else {
-            compute_branch_composition_bounds(tokens, anchors, fwd.min_len, fwd.len)
+            (
+                compute_branch_composition_bounds(tokens, anchors, fwd.min_len, fwd.len),
+                compute_branch_electrostatic_bounds(tokens, anchors),
+            )
         };
 
         let mut first_entry_mask32 = 0u32;
@@ -179,6 +187,7 @@ impl PrositeBranch {
             first_entry_mask32,
             rev_first_entry_mask32,
             composition_bounds,
+            electrostatic_bounds,
             strict_syncmer_anchors,
         })
     }
@@ -1258,11 +1267,130 @@ pub(super) enum PackedScalarScanOutcome {
     InvalidPacked,
 }
 
+impl MultiBranchShiftOr {
+    #[inline]
+    fn scan_packed_scalar_range(
+        &self,
+        packed: &[u8],
+        idx: &mut usize,
+        limit: usize,
+        state: &mut u64,
+    ) -> PackedScalarScanOutcome {
+        let accept = self.accept_mask;
+        let mut s = *state;
+        let mut cur = *idx;
+        while cur < limit {
+            let Some(res) =
+                MemberPos0::try_from_usize(cur).and_then(|p| unpack_residue_at(packed, p))
+            else {
+                *idx = cur;
+                *state = s;
+                return PackedScalarScanOutcome::InvalidPacked;
+            };
+            s = self.step(s, res.as_usize());
+            cur += 1;
+            if (s & accept) != accept {
+                *idx = cur;
+                *state = s;
+                return PackedScalarScanOutcome::Matched;
+            }
+        }
+        *idx = cur;
+        *state = s;
+        PackedScalarScanOutcome::Exhausted
+    }
+
+    #[inline]
+    pub(super) fn is_match_packed_subwindow(
+        &self,
+        packed: &[u8],
+        start_off: usize,
+        len_usize: usize,
+    ) -> bool {
+        let slice_len = len_usize.saturating_sub(start_off);
+        if slice_len < self.min_len || packed.len() < packed_5bit_byte_len(len_usize) {
+            return false;
+        }
+        let mut state = !0u64;
+        let accept = self.accept_mask;
+        let mut idx = start_off;
+        let mut byte_idx = (start_off >> 3) * 5;
+
+        if (start_off & 7) != 0 {
+            let first_aligned = ((start_off & !7) + 8).min(len_usize);
+            match self.scan_packed_scalar_range(packed, &mut idx, first_aligned, &mut state) {
+                PackedScalarScanOutcome::Matched => return true,
+                PackedScalarScanOutcome::InvalidPacked => return false,
+                PackedScalarScanOutcome::Exhausted => {}
+            }
+            if idx == len_usize {
+                return false;
+            }
+            byte_idx = (idx >> 3) * 5;
+        }
+
+        if self.opt_mask_0 == 0 {
+            let clear_entry = !self.start_entry_mask;
+            while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
+                let b = &packed[byte_idx..byte_idx + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if state == !0u64
+                    && let Some(first_class) = self.first_small_class
+                    && !first_class.has_lane8_eq(w)
+                    && packed_8x_5bit_all_below_26(w)
+                {
+                    idx += 8;
+                    byte_idx += 5;
+                    continue;
+                }
+                if let Some(block) = decode_8_residues_swar(w) {
+                    let mut hit_acc = !0u64;
+                    for res in block {
+                        state = ((state << 1) & clear_entry) | self.char_masks[res.as_usize()];
+                        hit_acc &= state;
+                    }
+                    if (hit_acc & accept) != accept {
+                        return true;
+                    }
+                    idx += 8;
+                    byte_idx += 5;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            while idx + 8 <= len_usize && byte_idx + 5 <= packed.len() {
+                let b = &packed[byte_idx..byte_idx + 5];
+                let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], 0, 0, 0]);
+                if let Some(block) = decode_8_residues_swar(w) {
+                    let mut hit_acc = !0u64;
+                    for res in block {
+                        state = self.step(state, res.as_usize());
+                        hit_acc &= state;
+                    }
+                    if (hit_acc & accept) != accept {
+                        return true;
+                    }
+                    idx += 8;
+                    byte_idx += 5;
+                } else {
+                    break;
+                }
+            }
+        }
+        matches!(
+            self.scan_packed_scalar_range(packed, &mut idx, len_usize, &mut state),
+            PackedScalarScanOutcome::Matched
+        )
+    }
+}
+
 /// Compiled bit-parallel Shift-Or (Baeza-Yates) and SIMD Teddy pattern matcher supporting both
 /// PROSITE (`C-x(2,4)-C`) and ELM/SLiM (`[RK].[^P][ST]P`, `^M.{0,1}[ST]`, `KDEL$`) motifs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrositePattern {
     pub(super) branches: Vec<PrositeBranch>,
+    pub(super) multi_branch: Option<MultiBranchShiftOr>,
     pub(super) dialect: MotifSyntaxDialect,
     pub(super) anchors: TerminalAnchorSpec,
     pub(super) min_len: usize,
@@ -1325,8 +1453,16 @@ impl PrositePattern {
             strict_syncmer_anchors.retain(|id| b.strict_syncmer_anchors.binary_search(id).is_ok());
         }
 
+        let multi_branch = if branches.len() >= 2 && anchors == TerminalAnchorSpec::Unanchored {
+            let automata: Vec<&ShiftOrAutomaton> = branches.iter().map(|b| &b.fwd).collect();
+            MultiBranchShiftOr::try_from_automata(&automata)
+        } else {
+            None
+        };
+
         Ok(Self {
             branches,
+            multi_branch,
             dialect,
             anchors,
             min_len,
@@ -1388,6 +1524,7 @@ impl PrositePattern {
 
         Ok(Self {
             branches: vec![branch],
+            multi_branch: None,
             dialect: MotifSyntaxDialect::Structural3Di,
             anchors: TerminalAnchorSpec::Unanchored,
             min_len,
@@ -1462,6 +1599,75 @@ impl PrositePattern {
     #[must_use]
     pub fn branches(&self) -> &[PrositeBranch] {
         &self.branches
+    }
+
+    /// Returns `true` iff this pattern packed its `>= 2` unanchored branches into a single 64-bit
+    /// guard-bit-isolated [`MultiBranchShiftOr`] word (`INV-MOTIF-MULTIBRANCH-GUARD-1`).
+    #[inline]
+    #[must_use]
+    pub const fn has_multi_branch_packed_shift_or(&self) -> bool {
+        self.multi_branch.is_some()
+    }
+
+    /// Computes exact quantized whole-protein electrostatic (`NetChargePh74` & `IsoelectricPoint`)
+    /// lower bounds (when an upper length ceiling `max_len` or `BothTermini` length bound is known)
+    /// and `BothTermini` upper bounds across `self.branches` (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+    #[must_use]
+    pub fn electrostatic_bounds_for_max_len(
+        &self,
+        max_len: Option<u16>,
+    ) -> MotifElectrostaticBounds {
+        if self.dialect == MotifSyntaxDialect::Structural3Di || self.branches.is_empty() {
+            return MotifElectrostaticBounds::default();
+        }
+        let eff_max_len = match (self.composition_bounds.max_len, max_len) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let mut min_charge_q: Option<i8> = None;
+        let mut min_pi_q: Option<u8> = None;
+        if let Some(max_l) = eff_max_len {
+            for b in &self.branches {
+                if let Some((q_c, q_p)) = b.electrostatic_bounds.lower_bounds_for_max_len(max_l) {
+                    min_charge_q = Some(min_charge_q.map_or(q_c, |cur| cur.min(q_c)));
+                    min_pi_q = Some(min_pi_q.map_or(q_p, |cur| cur.min(q_p)));
+                }
+            }
+        }
+        let mut max_charge_q: Option<i8> = None;
+        let mut max_pi_q: Option<u8> = None;
+        let mut all_feasible_have_upper = true;
+        let mut any_feasible = false;
+        for b in &self.branches {
+            if let Some(max_l) = eff_max_len
+                && b.fwd.min_len > usize::from(max_l)
+            {
+                continue;
+            }
+            any_feasible = true;
+            if let (Some(hi_c), Some(hi_p)) = (
+                b.electrostatic_bounds.both_termini_max_charge_q,
+                b.electrostatic_bounds.both_termini_max_pi_q,
+            ) {
+                max_charge_q = Some(max_charge_q.map_or(hi_c, |cur| cur.max(hi_c)));
+                max_pi_q = Some(max_pi_q.map_or(hi_p, |cur| cur.max(hi_p)));
+            } else {
+                all_feasible_have_upper = false;
+                break;
+            }
+        }
+        if !any_feasible || !all_feasible_have_upper {
+            max_charge_q = None;
+            max_pi_q = None;
+        }
+        MotifElectrostaticBounds {
+            min_charge_q,
+            max_charge_q,
+            min_pi_q,
+            max_pi_q,
+        }
     }
 
     /// Returns the compile-time [`MotifCompositionBounds`] for this pattern.
@@ -1560,6 +1766,9 @@ impl PrositePattern {
         if seq.len() < self.min_len {
             return None;
         }
+        if let Some(multi) = &self.multi_branch {
+            return multi.find_first(seq);
+        }
         if self.branches.len() == 1 {
             let b = &self.branches[0];
             return b
@@ -1605,9 +1814,21 @@ impl PrositePattern {
         if seq.len() < self.min_len {
             return spans;
         }
-        for branch in &self.branches {
-            if branch.anchors.is_satisfied_by(termini) {
-                branch.append_spans(seq, &mut spans);
+        if let Some(multi) = &self.multi_branch {
+            let hit_mask = multi.matched_branch_mask(seq);
+            if hit_mask == 0 {
+                return spans;
+            }
+            for (idx, branch) in self.branches.iter().enumerate() {
+                if ((hit_mask >> idx) & 1) != 0 {
+                    branch.append_spans(seq, &mut spans);
+                }
+            }
+        } else {
+            for branch in &self.branches {
+                if branch.anchors.is_satisfied_by(termini) {
+                    branch.append_spans(seq, &mut spans);
+                }
             }
         }
         if spans.len() > 1 {
@@ -1651,6 +1872,9 @@ impl PrositePattern {
         let termini = slice.termini();
         if seq.len() < self.min_len {
             return false;
+        }
+        if let Some(multi) = &self.multi_branch {
+            return multi.find_first(seq).is_some();
         }
         self.branches
             .iter()
@@ -1720,6 +1944,9 @@ impl PrositePattern {
         let rem = start_usize & 7;
         let aligned_packed = &packed[byte_start..];
         let aligned_end = rem + len_usize;
+        if let Some(multi) = &self.multi_branch {
+            return multi.is_match_packed_subwindow(aligned_packed, rem, aligned_end);
+        }
         self.branches.iter().any(|b| {
             b.anchors.is_satisfied_by(termini)
                 && b.is_match_packed_subwindow(aligned_packed, rem, aligned_end)

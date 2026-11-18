@@ -268,8 +268,11 @@ static PI_QUANT_CUTPOINTS: LazyLock<[PiCutPoint; 255]> = LazyLock::new(|| {
     })
 });
 
+/// Quantizes the Bjellqvist isoelectric point (`pI`) of `comp` at `total_len` into `0..=255`
+/// (`2.00 + 0.05 * pi_q`) via the canonical 8-step `PI_QUANT_CUTPOINTS` binary search.
 #[inline]
-pub(super) fn quantize_pi_q_with_total(comp: &AaComposition, total_len: u32) -> u8 {
+#[must_use]
+pub fn quantize_pi_q_with_total(comp: &AaComposition, total_len: u32) -> u8 {
     if total_len == 0 {
         return 100; // 2.00 + 0.05 * 100 = 7.00
     }
@@ -391,6 +394,14 @@ pub(super) fn scan_composition_and_hydro_w19(residues: &[Residue]) -> (AaComposi
 #[must_use]
 pub fn quantize_hydropathy_i8(val: f32) -> i8 {
     quantize_i8_sign_preserving(val, 25.0)
+}
+
+/// Quantizes a whole-protein pH 7.4 net electrostatic charge into a sign-preserving `i8`
+/// (`round(charge * 2.0)` clamped to `-127..=127`, matching `RawSeqBiophys::charge_q`).
+#[inline]
+#[must_use]
+pub fn quantize_net_charge_ph74_i8(comp: &AaComposition, total_len: u32) -> i8 {
+    quantize_i8_sign_preserving(comp.net_charge_ph74_with_total(total_len), 2.0)
 }
 
 #[inline]
@@ -791,6 +802,7 @@ pub(super) const fn bitmask_256_range(lo: u8, hi: u8) -> [u64; 4] {
 }
 
 #[inline]
-pub(super) const fn i8_to_u8_biased(v: i8) -> u8 {
+#[must_use]
+pub const fn i8_to_u8_biased(v: i8) -> u8 {
     v.cast_unsigned() ^ 0x80
 }

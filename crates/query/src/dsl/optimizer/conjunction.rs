@@ -83,14 +83,24 @@ struct AndConjunctionState {
     has_p3d_pred: bool,
     implies_multi_conformation: bool,
     max_cys_count: u16,
+    min_cys_count: u16,
     max_trp_tyr_count: u16,
+    min_trp_tyr_count: u16,
     max_pro_count: u16,
+    min_pro_count: u16,
     max_cys_pct_q: u8,
     max_aromatic_pct_q: u8,
     max_fcr_q: u8,
+    min_ai_q: u8,
     max_ai_q: u8,
     max_a280_q: u8,
     max_entropy_q: u8,
+    min_pi_q: u8,
+    max_pi_q: u8,
+    min_gravy_q: i8,
+    max_gravy_q: i8,
+    min_charge_q: i8,
+    max_charge_q: i8,
     min_hydro_19_q: i8,
     max_hydro_19_q: i8,
     tm_helices_mask: u128,
@@ -129,14 +139,24 @@ impl AndConjunctionState {
             has_p3d_pred: false,
             implies_multi_conformation: false,
             max_cys_count: u16::MAX,
+            min_cys_count: 0,
             max_trp_tyr_count: u16::MAX,
+            min_trp_tyr_count: 0,
             max_pro_count: u16::MAX,
+            min_pro_count: 0,
             max_cys_pct_q: u8::MAX,
             max_aromatic_pct_q: u8::MAX,
             max_fcr_q: u8::MAX,
+            min_ai_q: 0,
             max_ai_q: u8::MAX,
             max_a280_q: u8::MAX,
             max_entropy_q: u8::MAX,
+            min_pi_q: 0,
+            max_pi_q: u8::MAX,
+            min_gravy_q: i8::MIN,
+            max_gravy_q: i8::MAX,
+            min_charge_q: i8::MIN,
+            max_charge_q: i8::MAX,
             min_hydro_19_q: i8::MIN,
             max_hydro_19_q: i8::MAX,
             tm_helices_mask: ALL_TM_HELICES_MASK,
@@ -627,6 +647,36 @@ impl AndConjunctionState {
         }
     }
 
+    #[inline]
+    fn tighten_u8_bin_bounds(
+        compiled: &CompiledBiophysPredicate,
+        min_slot: &mut u8,
+        max_slot: &mut u8,
+    ) -> bool {
+        if let Some(min_q) = compiled.min_active_u8_bin() {
+            *min_slot = (*min_slot).max(min_q);
+        }
+        if let Some(max_q) = compiled.max_active_u8_bin() {
+            *max_slot = (*max_slot).min(max_q);
+        }
+        *min_slot <= *max_slot
+    }
+
+    #[inline]
+    fn tighten_i8_bin_bounds(
+        compiled: &CompiledBiophysPredicate,
+        min_slot: &mut i8,
+        max_slot: &mut i8,
+    ) -> bool {
+        if let Some(min_q) = compiled.min_active_i8_bin() {
+            *min_slot = (*min_slot).max(min_q);
+        }
+        if let Some(max_q) = compiled.max_active_i8_bin() {
+            *max_slot = (*max_slot).min(max_q);
+        }
+        *min_slot <= *max_slot
+    }
+
     fn absorb_biophysics_1d(
         &mut self,
         metric: BiophysicsMetric,
@@ -634,19 +684,47 @@ impl AndConjunctionState {
         compiled: &CompiledBiophysPredicate,
     ) -> DomainVerdict {
         match metric {
-            BiophysicsMetric::IsoelectricPoint => check_f32_domain_bounds(np, 2.0, 14.0),
-            BiophysicsMetric::Gravy => check_f32_domain_bounds(np, -4.5, 4.5),
-            BiophysicsMetric::MaxHydropathyWindow19 => {
-                if let Some(min_q) = compiled.min_active_i8_bin() {
-                    self.min_hydro_19_q = self.min_hydro_19_q.max(min_q);
+            BiophysicsMetric::IsoelectricPoint => {
+                if !Self::tighten_u8_bin_bounds(compiled, &mut self.min_pi_q, &mut self.max_pi_q) {
+                    return DomainVerdict::AlwaysFalse;
                 }
-                if let Some(max_q) = compiled.max_active_i8_bin() {
-                    self.max_hydro_19_q = self.max_hydro_19_q.min(max_q);
-                }
-                if self.min_hydro_19_q > self.max_hydro_19_q {
+                check_f32_domain_bounds(np, 2.0, 14.0)
+            }
+            BiophysicsMetric::Gravy => {
+                if !Self::tighten_i8_bin_bounds(
+                    compiled,
+                    &mut self.min_gravy_q,
+                    &mut self.max_gravy_q,
+                ) {
                     return DomainVerdict::AlwaysFalse;
                 }
                 check_f32_domain_bounds(np, -4.5, 4.5)
+            }
+            BiophysicsMetric::MaxHydropathyWindow19 => {
+                if !Self::tighten_i8_bin_bounds(
+                    compiled,
+                    &mut self.min_hydro_19_q,
+                    &mut self.max_hydro_19_q,
+                ) {
+                    return DomainVerdict::AlwaysFalse;
+                }
+                check_f32_domain_bounds(np, -4.5, 4.5)
+            }
+            BiophysicsMetric::AliphaticIndex => {
+                if !Self::tighten_u8_bin_bounds(compiled, &mut self.min_ai_q, &mut self.max_ai_q) {
+                    return DomainVerdict::AlwaysFalse;
+                }
+                check_f32_domain_bounds(np, 0.0, 390.0)
+            }
+            BiophysicsMetric::NetChargePh74 => {
+                if !Self::tighten_i8_bin_bounds(
+                    compiled,
+                    &mut self.min_charge_q,
+                    &mut self.max_charge_q,
+                ) {
+                    return DomainVerdict::AlwaysFalse;
+                }
+                DomainVerdict::Keep
             }
             BiophysicsMetric::CysPct => {
                 if let Some(max_q) = compiled.max_active_u8_bin() {
@@ -666,40 +744,26 @@ impl AndConjunctionState {
                 }
                 check_f32_domain_bounds(np, 0.0, 4.322)
             }
-            BiophysicsMetric::AliphaticIndex => {
-                if let Some(max_q) = compiled.max_active_u8_bin() {
-                    self.max_ai_q = self.max_ai_q.min(max_q);
+            BiophysicsMetric::CysCount => {
+                if let Some(min_q) = compiled.min_active_u8_bin() {
+                    self.min_cys_count = self.min_cys_count.max(u16::from(min_q));
                 }
-                check_f32_domain_bounds(np, 0.0, 390.0)
+                update_residue_count_bound(np, &mut self.max_cys_count)
             }
-            BiophysicsMetric::CysCount => update_residue_count_bound(np, &mut self.max_cys_count),
             BiophysicsMetric::TrpTyrCount => {
+                if let Some(min_q) = compiled.min_active_u8_bin() {
+                    self.min_trp_tyr_count = self.min_trp_tyr_count.max(u16::from(min_q));
+                }
                 update_residue_count_bound(np, &mut self.max_trp_tyr_count)
             }
-            BiophysicsMetric::ProCount => update_residue_count_bound(np, &mut self.max_pro_count),
-            BiophysicsMetric::MolecularWeightDa => {
-                if let Some((lo, hi)) = np.positive_bounds_f32(0.0, f32::MAX) {
-                    let (min_l, max_l) = inferred_len_bounds_for_mw(lo, hi);
-                    let Some(mw_iv) = SeqLenInterval::try_new(min_l, max_l) else {
-                        return DomainVerdict::AlwaysFalse;
-                    };
-                    self.max_mw_inferred_len = match self.max_mw_inferred_len {
-                        Some(prev) => {
-                            let Some(merged) = prev.intersect(mw_iv) else {
-                                return DomainVerdict::AlwaysFalse;
-                            };
-                            Some(merged)
-                        }
-                        None => Some(mw_iv),
-                    };
-                    check_f32_domain_bounds(np, 0.0, 12_500_000.0)
-                } else {
-                    check_f32_domain_bounds(np, 0.0, 12_500_000.0)
+            BiophysicsMetric::ProCount => {
+                if let Some(min_q) = compiled.min_active_u8_bin() {
+                    self.min_pro_count = self.min_pro_count.max(u16::from(min_q));
                 }
+                update_residue_count_bound(np, &mut self.max_pro_count)
             }
-            BiophysicsMetric::NetChargePh74
-            | BiophysicsMetric::Topology
-            | BiophysicsMetric::LongestIdr => DomainVerdict::Keep,
+            BiophysicsMetric::MolecularWeightDa => self.absorb_molecular_weight_da(np),
+            BiophysicsMetric::Topology | BiophysicsMetric::LongestIdr => DomainVerdict::Keep,
             BiophysicsMetric::Uv280Extinction => {
                 if let Some(max_q) = compiled.max_active_u8_bin() {
                     self.max_a280_q = self.max_a280_q.min(max_q);
@@ -714,6 +778,25 @@ impl AndConjunctionState {
             }
             BiophysicsMetric::ProPct => check_f32_domain_bounds(np, 0.0, 100.0),
         }
+    }
+
+    fn absorb_molecular_weight_da(&mut self, np: &NumericPredicate<f32>) -> DomainVerdict {
+        if let Some((lo, hi)) = np.positive_bounds_f32(0.0, f32::MAX) {
+            let (min_l, max_l) = inferred_len_bounds_for_mw(lo, hi);
+            let Some(mw_iv) = SeqLenInterval::try_new(min_l, max_l) else {
+                return DomainVerdict::AlwaysFalse;
+            };
+            self.max_mw_inferred_len = match self.max_mw_inferred_len {
+                Some(prev) => {
+                    let Some(merged) = prev.intersect(mw_iv) else {
+                        return DomainVerdict::AlwaysFalse;
+                    };
+                    Some(merged)
+                }
+                None => Some(mw_iv),
+            };
+        }
+        check_f32_domain_bounds(np, 0.0, 12_500_000.0)
     }
 
     fn has_terminal_biophys_contradiction(&self) -> bool {
@@ -861,36 +944,67 @@ impl AndConjunctionState {
         }
     }
 
-    fn prune_impossible_kept_motif_exprs(&mut self, rewrites: &mut u16) -> bool {
+    fn motif_is_statically_impossible(&self, pattern: &crate::prosite::PrositePattern) -> bool {
         let max_wy_u8 = u8::try_from(self.max_trp_tyr_count.min(255)).unwrap_or(255);
+        let b = pattern.composition_bounds();
+        let impossible_by_lower = b.min_cys > self.max_cys_count
+            || b.min_trp_tyr > self.max_trp_tyr_count
+            || b.min_pro > self.max_pro_count
+            || (b.min_cys >= 1 && self.max_cys_pct_q == 0)
+            || (b.min_aromatic >= 1 && self.max_aromatic_pct_q == 0)
+            || (b.min_charged_dekr >= 1 && self.max_fcr_q == 0)
+            || (b.min_aliphatic >= 1 && self.max_ai_q == 0)
+            || ((b.min_trp_tyr >= 1 || b.min_cys >= 2) && self.max_a280_q == 0)
+            || (b.min_distinct_canon_classes >= 2 && self.max_entropy_q == 0)
+            || b.required_min_hydro_19_q(max_wy_u8)
+                .is_some_and(|req_q| req_q > self.max_hydro_19_q);
+        let impossible_by_upper = b.max_cys.is_some_and(|hi| hi < self.min_cys_count)
+            || b.max_trp_tyr.is_some_and(|hi| hi < self.min_trp_tyr_count)
+            || b.max_pro.is_some_and(|hi| hi < self.min_pro_count)
+            || b.both_termini_max_gravy_q
+                .is_some_and(|hi| hi < self.min_gravy_q)
+            || b.max_aliphatic_index_q()
+                .is_some_and(|hi| hi < self.min_ai_q)
+            || (b.max_len.is_some_and(|hi| hi < 35) && self.has_signal_peptide_val == Some(true));
+        let impossible_by_len = b.min_len > self.seq_len_iv.hi
+            || b.max_len.is_some_and(|m_max| m_max < self.seq_len_iv.lo);
+        let max_len_for_elec = (self.seq_len_iv.hi < u16::MAX).then_some(self.seq_len_iv.hi);
+        let elec = pattern.electrostatic_bounds_for_max_len(max_len_for_elec);
+        let impossible_by_elec = elec.min_charge_q.is_some_and(|lo| lo > self.max_charge_q)
+            || elec.max_charge_q.is_some_and(|hi| hi < self.min_charge_q)
+            || elec.min_pi_q.is_some_and(|lo| lo > self.max_pi_q)
+            || elec.max_pi_q.is_some_and(|hi| hi < self.min_pi_q);
+        let tm_forced_zero = self.tm_helices_mask == 1;
+        let sp_forced_false = self.has_signal_peptide_val == Some(false)
+            || self.intact_n_term_val == Some(false)
+            || self.seq_len_iv.hi < 35;
+        let impossible_by_topo = (b.implies_mature_tm() && tm_forced_zero)
+            || (b.implies_sp_or_tm() && tm_forced_zero && sp_forced_false);
+        impossible_by_lower
+            || impossible_by_upper
+            || impossible_by_len
+            || impossible_by_elec
+            || impossible_by_topo
+    }
+
+    fn prune_impossible_kept_motif_exprs(&mut self, rewrites: &mut u16) -> bool {
         let mut filtered_kept = Vec::with_capacity(self.kept_exprs.len());
-        for item in self.kept_exprs.drain(..) {
+        let kept = core::mem::take(&mut self.kept_exprs);
+        for item in kept {
             if let FilterExpr::Pred(FieldPredicate::PrositeMotif {
                 ref pattern,
                 polarity,
                 ..
             }) = item
+                && self.motif_is_statically_impossible(pattern)
             {
-                let b = pattern.composition_bounds();
-                let impossible_by_counts = b.min_cys > self.max_cys_count
-                    || b.min_trp_tyr > self.max_trp_tyr_count
-                    || b.min_pro > self.max_pro_count
-                    || (b.min_cys >= 1 && self.max_cys_pct_q == 0)
-                    || (b.min_aromatic >= 1 && self.max_aromatic_pct_q == 0)
-                    || (b.min_charged_dekr >= 1 && self.max_fcr_q == 0)
-                    || (b.min_aliphatic >= 1 && self.max_ai_q == 0)
-                    || ((b.min_trp_tyr >= 1 || b.min_cys >= 2) && self.max_a280_q == 0)
-                    || (b.min_distinct_canon_classes >= 2 && self.max_entropy_q == 0)
-                    || b.required_min_hydro_19_q(max_wy_u8)
-                        .is_some_and(|req_q| req_q > self.max_hydro_19_q);
-                let impossible_by_len = b.min_len > self.seq_len_iv.hi
-                    || b.max_len.is_some_and(|m_max| m_max < self.seq_len_iv.lo);
-                if impossible_by_counts || impossible_by_len {
-                    bump_rewrite(rewrites);
-                    match polarity {
-                        PredicatePolarity::Positive => return false,
-                        PredicatePolarity::Negated => continue,
+                bump_rewrite(rewrites);
+                match polarity {
+                    PredicatePolarity::Positive => {
+                        self.kept_exprs = filtered_kept;
+                        return false;
                     }
+                    PredicatePolarity::Negated => continue,
                 }
             }
             filtered_kept.push(item);

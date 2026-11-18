@@ -274,6 +274,7 @@ impl<S: VaultStorage> VaultService<S> {
                         &motif_preds,
                         &[],
                         None,
+                        crate::dsl::eval::fused::plan::TopologyBoundContext::default(),
                         Some(self.reader.column_stats()),
                     );
                 let mut precomputed_cluster_count = None;

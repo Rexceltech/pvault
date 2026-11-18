@@ -1,10 +1,13 @@
 //! Motif dialect, terminal anchor, quantifier, and composition bound AST types.
 
-use super::{AaComposition, NonZeroU16, Residue, TeddyAnchorMasks, quantize_hydropathy_i8};
+use super::{
+    AaComposition, NonZeroU16, Residue, TeddyAnchorMasks, quantize_hydropathy_i8,
+    quantize_net_charge_ph74_i8, quantize_pi_q_with_total, quantize_u8_sign_preserving,
+};
 
 /// Maximum number of top-level or inline alternation branches (`(A|B)`) supported in a single
-/// [`PrositePattern`] (`INV-MOTIF-DIALECT-1`).
-pub const MAX_MOTIF_BRANCHES: usize = 4;
+/// [`PrositePattern`] (`INV-MOTIF-DIALECT-1`, `INV-MOTIF-MULTIBRANCH-GUARD-1`).
+pub const MAX_MOTIF_BRANCHES: usize = 8;
 
 /// Swiss-Prot / `UniProtKB` background amino acid frequencies in parts per `10_000` for
 /// information-theoretic 2-position SIMD Teddy anchor selection (`INV-MOTIF-TEDDY-SIMD-3`).
@@ -170,13 +173,190 @@ pub struct TeddyAnchorPair {
     pub exact_pair_only: bool,
 }
 
-/// Compile-time lower bounds on sequence length and canonical amino acid class counts implied by
-/// mandatory non-wildcard repetitions in a [`PrositePattern`] (`INV-OPT-DOMAIN-BOUNDS`, `INV-MOTIF-BIOPHYS-PROJECTION`).
+/// Closed 3-state topology implication derived from a motif's `(-45)`-spacer-bridged canonical-only
+/// 19-residue Kyte-Doolittle window (`INV-MOTIF-HYDRO19-SPACER-BRIDGE-2`, `INV-DOMAIN-ADT-NICHE-0`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MotifTopologyImplication {
+    /// Motif does not guarantee a 19-residue $\overline{\text{KD}}_{19} \ge 1.60$ window.
+    #[default]
+    None = 0,
+    /// `min_len >= 19` and a 19-slot bridged canonical window has sum $\ge 304$ tenths:
+    /// implies `tm_helices >= 1 || has_signal_peptide` (`(topology_q & 0x8F) != 0`).
+    SignalPeptideOrTm = 1,
+    /// Post-`34`-mandatory-residue suffix has mandatory length $\ge 19$ and a 19-slot bridged
+    /// canonical window with sum $\ge 304$ tenths: unconditionally implies mature `tm_helices >= 1`.
+    MatureTm = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<MotifTopologyImplication>>() == 1);
+
+impl MotifTopologyImplication {
+    #[inline]
+    #[must_use]
+    pub const fn implies_sp_or_tm(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn implies_mature_tm(self) -> bool {
+        matches!(self, Self::MatureTm)
+    }
+
+    /// Weakest implication across `OR` alternation branches (`min`).
+    #[inline]
+    #[must_use]
+    pub const fn min_with(self, other: Self) -> Self {
+        if (self as u8) <= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Strongest implication across `AND` conjuncts (`max`).
+    #[inline]
+    #[must_use]
+    pub const fn max_with(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
+}
+
+/// Disjoint per-branch pH-invariant Bjellqvist electrostatic extremum counts over
+/// `[D, E, C, Y, Neutral, H, K, R]` plus precomputed `BothTermini` upper quantized bounds
+/// (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchElectrostaticBounds {
+    /// Mandatory minimum-charge residue counts `[D, E, C, Y, Neutral, H, K, R]` (sum == `branch.min_len <= 64`).
+    pub min_charge_base: [u8; 8],
+    /// Exact quantized `charge_q` upper bound when `anchors == TerminalAnchorSpec::BothTermini`.
+    pub both_termini_max_charge_q: Option<i8>,
+    /// Exact quantized `pi_q` upper bound when `anchors == TerminalAnchorSpec::BothTermini`.
+    pub both_termini_max_pi_q: Option<u8>,
+}
+
+impl BranchElectrostaticBounds {
+    /// Computes exact quantized `(min_charge_q, min_pi_q)` lower bounds for any sequence of length
+    /// `<= max_len` matching this branch by filling unconstrained slots with `Asp` (`D`, global
+    /// minimum side-chain charge at every $\text{pH} \in [0, 14]$). Returns `None` if `max_len`
+    /// is smaller than this branch's mandatory length.
+    #[must_use]
+    pub fn lower_bounds_for_max_len(&self, max_len: u16) -> Option<(i8, u8)> {
+        let base_len: u16 = self.min_charge_base.iter().map(|&c| u16::from(c)).sum();
+        if max_len == 0 || max_len < base_len {
+            return None;
+        }
+        let extra_asp = max_len - base_len;
+        let mut counts = [0u16; 20];
+        counts[Residue::D.as_usize()] =
+            u16::from(self.min_charge_base[0]).saturating_add(extra_asp);
+        counts[Residue::E.as_usize()] = u16::from(self.min_charge_base[1]);
+        counts[Residue::C.as_usize()] = u16::from(self.min_charge_base[2]);
+        counts[Residue::Y.as_usize()] = u16::from(self.min_charge_base[3]);
+        counts[Residue::A.as_usize()] = u16::from(self.min_charge_base[4]);
+        counts[Residue::H.as_usize()] = u16::from(self.min_charge_base[5]);
+        counts[Residue::K.as_usize()] = u16::from(self.min_charge_base[6]);
+        counts[Residue::R.as_usize()] = u16::from(self.min_charge_base[7]);
+        let comp = AaComposition::from_raw_parts(counts, 0);
+        let tot = u32::from(max_len);
+        Some((
+            quantize_net_charge_ph74_i8(&comp, tot),
+            quantize_pi_q_with_total(&comp, tot),
+        ))
+    }
+}
+
+/// Aggregated quantized whole-protein electrostatic (`NetChargePh74` & `IsoelectricPoint`) bounds
+/// for a compiled [`super::PrositePattern`] (`INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MotifElectrostaticBounds {
+    pub min_charge_q: Option<i8>,
+    pub max_charge_q: Option<i8>,
+    pub min_pi_q: Option<u8>,
+    pub max_pi_q: Option<u8>,
+}
+
+#[inline]
+const fn min_u16(a: u16, b: u16) -> u16 {
+    if a < b { a } else { b }
+}
+
+#[inline]
+const fn max_u16(a: u16, b: u16) -> u16 {
+    if a > b { a } else { b }
+}
+
+#[inline]
+const fn opt_max_u16(a: Option<u16>, b: Option<u16>) -> Option<u16> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(max_u16(x, y)),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn opt_min_u16(a: Option<u16>, b: Option<u16>) -> Option<u16> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(min_u16(x, y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+#[inline]
+const fn opt_max_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x > y { x } else { y }),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn opt_min_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x < y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+#[inline]
+const fn opt_max_i8(a: Option<i8>, b: Option<i8>) -> Option<i8> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x > y { x } else { y }),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn opt_min_i8(a: Option<i8>, b: Option<i8>) -> Option<i8> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x < y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Compile-time two-sided lower and `BothTermini` upper bounds on sequence length, canonical amino
+/// acid class counts, directed residue mass, bridged 19-residue hydropathy, and construct topology
+/// (`INV-OPT-DOMAIN-BOUNDS`, `INV-MOTIF-BIOPHYS-PROJECTION`, `INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct MotifCompositionBounds {
     pub min_len: u16,
-    /// Exact upper bound on sequence length when `anchors == TerminalAnchorSpec::BothTermini` (`^...$` / `<...>`).
+    /// Exact upper bound on sequence length when every branch is `BothTermini` (`^...$` / `<...>`).
     pub max_len: Option<u16>,
+    /// Mandatory count of canonical-only (`allowed[20..26]` all `false`) positions.
+    pub min_canon_len: u16,
+    /// `true` iff every token in every branch forbids all non-canonical residue codes (`20..26`).
+    pub all_tokens_canonical_only: bool,
     pub min_cys: u16,
     pub min_his: u16,
     pub min_pro: u16,
@@ -185,14 +365,30 @@ pub struct MotifCompositionBounds {
     pub min_aromatic: u16,
     pub min_acidic: u16,
     pub min_basic: u16,
+    /// Mandatory `K|R` count (strong basic residues excluding `H`).
+    pub min_lys_arg: u16,
     /// Mandatory `D|E|K|R` count (charged residues excluding `H`, exact numerator of `fcr`).
     pub min_charged_dekr: u16,
     /// Mandatory `A|V|I|L` count (aliphatic residues, positive terms of `ai`).
     pub min_aliphatic: u16,
     /// Lower bound (`0..=2`) on the number of distinct canonical residue classes required (`>= 2` implies `entropy > 0`).
     pub min_distinct_canon_classes: u8,
+    /// `BothTermini` upper bounds on canonical amino acid class counts (`None` unless every branch is `BothTermini`).
+    pub max_cys: Option<u16>,
+    pub max_pro: Option<u16>,
+    pub max_trp_tyr: Option<u16>,
+    pub max_aromatic: Option<u16>,
+    pub max_acidic: Option<u16>,
+    pub max_basic: Option<u16>,
+    pub max_charged_dekr: Option<u16>,
+    pub max_aliphatic: Option<u16>,
+    /// Exact quantized `gravy_q` upper bound when every branch is `BothTermini && all_tokens_canonical_only`.
+    pub both_termini_max_gravy_q: Option<i8>,
+    /// Directed floor lower bound on residue mass in tenths of a Dalton (excluding terminal $\text{H}_2\text{O}$).
+    pub min_residue_mass_tenths_da: u32,
+    /// Directed ceiling upper bound on residue mass in tenths of a Dalton when `BothTermini` (excluding terminal $\text{H}_2\text{O}$).
+    pub max_residue_mass_tenths_da: Option<u32>,
     /// Worst-case lower bound on the 19-residue Kyte-Doolittle hydropathy sum in tenths (`-855..=855`, where `855 = 19 * 45`).
-    /// Defaults to `-855` (`19 * -45`, all `Arg`). When `> 0`, implies `max_hydro_19 > 0.0`.
     pub min_max_hydro_19_tenths: i16,
     /// Worst-case lower bound on the 19-residue Kyte-Doolittle hydropathy sum in tenths when all non-mandatory
     /// `W/Y` positions inside the window take their minimum non-`W/Y` hydropathy (`-855..=855`).
@@ -200,6 +396,8 @@ pub struct MotifCompositionBounds {
     /// Maximum per-residue Kyte-Doolittle hydropathy drop in tenths (`0..=90`) within the best `no_wy` window
     /// when a position chooses `W` or `Y` instead of its minimum non-`W/Y` residue.
     pub max_wy_hydro_drop_tenths: i16,
+    /// Closed 3-state topology implication (`None`, `SignalPeptideOrTm`, `MatureTm`).
+    pub topology_implication: MotifTopologyImplication,
 }
 
 impl Default for MotifCompositionBounds {
@@ -208,6 +406,8 @@ impl Default for MotifCompositionBounds {
         Self {
             min_len: 0,
             max_len: None,
+            min_canon_len: 0,
+            all_tokens_canonical_only: false,
             min_cys: 0,
             min_his: 0,
             min_pro: 0,
@@ -216,17 +416,61 @@ impl Default for MotifCompositionBounds {
             min_aromatic: 0,
             min_acidic: 0,
             min_basic: 0,
+            min_lys_arg: 0,
             min_charged_dekr: 0,
             min_aliphatic: 0,
             min_distinct_canon_classes: 0,
+            max_cys: None,
+            max_pro: None,
+            max_trp_tyr: None,
+            max_aromatic: None,
+            max_acidic: None,
+            max_basic: None,
+            max_charged_dekr: None,
+            max_aliphatic: None,
+            both_termini_max_gravy_q: None,
+            min_residue_mass_tenths_da: 0,
+            max_residue_mass_tenths_da: None,
             min_max_hydro_19_tenths: -855,
             min_max_hydro_19_no_wy_tenths: -855,
             max_wy_hydro_drop_tenths: 0,
+            topology_implication: MotifTopologyImplication::None,
         }
     }
 }
 
 impl MotifCompositionBounds {
+    /// Returns `true` iff this motif guarantees `tm_helices >= 1 || has_signal_peptide`.
+    #[inline]
+    #[must_use]
+    pub const fn implies_sp_or_tm(&self) -> bool {
+        self.topology_implication.implies_sp_or_tm()
+    }
+
+    /// Returns `true` iff this motif unconditionally guarantees mature-chain `tm_helices >= 1`.
+    #[inline]
+    #[must_use]
+    pub const fn implies_mature_tm(&self) -> bool {
+        self.topology_implication.implies_mature_tm()
+    }
+
+    /// Returns the sound upper bound on quantized `ai_q` (`0..195`) when `BothTermini` caps
+    /// aliphatic count and `min_canon_len > 0` (or `max_aliphatic == Some(0)`).
+    #[inline]
+    #[must_use]
+    pub fn max_aliphatic_index_q(&self) -> Option<u8> {
+        let max_a = self.max_aliphatic?;
+        if max_a == 0 {
+            return Some(0);
+        }
+        if self.min_canon_len == 0 {
+            return None;
+        }
+        let max_ai = ((390.0_f32 * f32::from(max_a)) / f32::from(self.min_canon_len)).min(390.0);
+        let q = quantize_u8_sign_preserving(max_ai + 1e-4, 0.5, 195);
+        (q < 195).then_some(q)
+    }
+
     /// Returns the minimum quantized `max_hydro_19_q` (`> 0`) required for any sequence whose total
     /// `W + Y` count is at most `max_trp_tyr`, or `None` if the lower bound is `<= 0`.
     #[inline]
@@ -243,120 +487,99 @@ impl MotifCompositionBounds {
         let q = quantize_hydropathy_i8(f32::from(tenths) / 190.0);
         (q > 0).then_some(q)
     }
-    /// Returns `true` if `comp` satisfies all mandatory residue-count lower bounds (and optional `max_len`) of this motif.
+
+    /// Returns `true` if `comp` satisfies all mandatory lower and `BothTermini` upper residue-count
+    /// bounds in $O(1)$ without running a 20-AA mass dot product.
     #[inline]
     #[must_use]
     pub fn is_satisfied_by(&self, comp: &AaComposition) -> bool {
         let tot = comp.total_len();
-        if tot < u32::from(self.min_len) {
+        if tot < u32::from(self.min_len) || self.max_len.is_some_and(|hi| tot > u32::from(hi)) {
             return false;
         }
-        if let Some(max_l) = self.max_len
-            && tot > u32::from(max_l)
-        {
+        if self.min_canon_len > 0 && comp.canonical_len() < u32::from(self.min_canon_len) {
             return false;
         }
         let counts = comp.canonical_counts();
-        if counts[Residue::C.as_usize()] < self.min_cys
-            || counts[Residue::H.as_usize()] < self.min_his
-            || counts[Residue::P.as_usize()] < self.min_pro
-            || counts[Residue::G.as_usize()] < self.min_gly
-        {
+        let cys = counts[Residue::C.as_usize()];
+        let his = counts[Residue::H.as_usize()];
+        let pro = counts[Residue::P.as_usize()];
+        let gly = counts[Residue::G.as_usize()];
+        if cys < self.min_cys || his < self.min_his || pro < self.min_pro || gly < self.min_gly {
             return false;
         }
         let trp_tyr = counts[Residue::W.as_usize()].saturating_add(counts[Residue::Y.as_usize()]);
-        if trp_tyr < self.min_trp_tyr {
-            return false;
-        }
         let aromatic = trp_tyr.saturating_add(counts[Residue::F.as_usize()]);
-        if aromatic < self.min_aromatic {
-            return false;
-        }
         let acidic = counts[Residue::D.as_usize()].saturating_add(counts[Residue::E.as_usize()]);
-        if acidic < self.min_acidic {
-            return false;
-        }
         let lys_arg = counts[Residue::K.as_usize()].saturating_add(counts[Residue::R.as_usize()]);
-        if acidic.saturating_add(lys_arg) < self.min_charged_dekr {
-            return false;
-        }
-        let basic = lys_arg.saturating_add(counts[Residue::H.as_usize()]);
-        if basic < self.min_basic {
-            return false;
-        }
+        let charged_dekr = acidic.saturating_add(lys_arg);
+        let basic = lys_arg.saturating_add(his);
         let aliphatic = counts[Residue::A.as_usize()]
             .saturating_add(counts[Residue::V.as_usize()])
             .saturating_add(counts[Residue::I.as_usize()])
             .saturating_add(counts[Residue::L.as_usize()]);
-        aliphatic >= self.min_aliphatic
+        if trp_tyr < self.min_trp_tyr
+            || aromatic < self.min_aromatic
+            || acidic < self.min_acidic
+            || lys_arg < self.min_lys_arg
+            || charged_dekr < self.min_charged_dekr
+            || basic < self.min_basic
+            || aliphatic < self.min_aliphatic
+        {
+            return false;
+        }
+        self.max_cys.is_none_or(|hi| cys <= hi)
+            && self.max_pro.is_none_or(|hi| pro <= hi)
+            && self.max_trp_tyr.is_none_or(|hi| trp_tyr <= hi)
+            && self.max_aromatic.is_none_or(|hi| aromatic <= hi)
+            && self.max_acidic.is_none_or(|hi| acidic <= hi)
+            && self.max_basic.is_none_or(|hi| basic <= hi)
+            && self.max_charged_dekr.is_none_or(|hi| charged_dekr <= hi)
+            && self.max_aliphatic.is_none_or(|hi| aliphatic <= hi)
     }
 
-    /// Component-wise minimum across alternation branches (`OR` of branches requires at least the
-    /// minimum mandatory count of every branch).
+    /// Evaluates [`Self::is_satisfied_by`] plus hoisted directed integer residue-mass bounds
+    /// (`seq_mass_floor_tenths`, `seq_mass_ceil_tenths` computed once per sequence,
+    /// `INV-MOTIF-BIOPHYS-TWO-SIDED-SOUNDNESS-3`).
+    #[inline]
+    #[must_use]
+    pub fn is_satisfied_by_with_mass(
+        &self,
+        comp: &AaComposition,
+        seq_mass_floor_tenths: u32,
+        seq_mass_ceil_tenths: u32,
+    ) -> bool {
+        if seq_mass_floor_tenths < self.min_residue_mass_tenths_da
+            || self
+                .max_residue_mass_tenths_da
+                .is_some_and(|hi| seq_mass_ceil_tenths > hi)
+        {
+            return false;
+        }
+        self.is_satisfied_by(comp)
+    }
+
+    /// Component-wise relaxation across `OR` alternation branches.
     #[inline]
     #[must_use]
     pub const fn min_with(self, other: Self) -> Self {
-        let max_len = match (self.max_len, other.max_len) {
-            (Some(a), Some(b)) => Some(if a > b { a } else { b }),
-            _ => None,
-        };
         Self {
-            min_len: if self.min_len < other.min_len {
-                self.min_len
-            } else {
-                other.min_len
-            },
-            max_len,
-            min_cys: if self.min_cys < other.min_cys {
-                self.min_cys
-            } else {
-                other.min_cys
-            },
-            min_his: if self.min_his < other.min_his {
-                self.min_his
-            } else {
-                other.min_his
-            },
-            min_pro: if self.min_pro < other.min_pro {
-                self.min_pro
-            } else {
-                other.min_pro
-            },
-            min_gly: if self.min_gly < other.min_gly {
-                self.min_gly
-            } else {
-                other.min_gly
-            },
-            min_trp_tyr: if self.min_trp_tyr < other.min_trp_tyr {
-                self.min_trp_tyr
-            } else {
-                other.min_trp_tyr
-            },
-            min_aromatic: if self.min_aromatic < other.min_aromatic {
-                self.min_aromatic
-            } else {
-                other.min_aromatic
-            },
-            min_acidic: if self.min_acidic < other.min_acidic {
-                self.min_acidic
-            } else {
-                other.min_acidic
-            },
-            min_basic: if self.min_basic < other.min_basic {
-                self.min_basic
-            } else {
-                other.min_basic
-            },
-            min_charged_dekr: if self.min_charged_dekr < other.min_charged_dekr {
-                self.min_charged_dekr
-            } else {
-                other.min_charged_dekr
-            },
-            min_aliphatic: if self.min_aliphatic < other.min_aliphatic {
-                self.min_aliphatic
-            } else {
-                other.min_aliphatic
-            },
+            min_len: min_u16(self.min_len, other.min_len),
+            max_len: opt_max_u16(self.max_len, other.max_len),
+            min_canon_len: min_u16(self.min_canon_len, other.min_canon_len),
+            all_tokens_canonical_only: self.all_tokens_canonical_only
+                && other.all_tokens_canonical_only,
+            min_cys: min_u16(self.min_cys, other.min_cys),
+            min_his: min_u16(self.min_his, other.min_his),
+            min_pro: min_u16(self.min_pro, other.min_pro),
+            min_gly: min_u16(self.min_gly, other.min_gly),
+            min_trp_tyr: min_u16(self.min_trp_tyr, other.min_trp_tyr),
+            min_aromatic: min_u16(self.min_aromatic, other.min_aromatic),
+            min_acidic: min_u16(self.min_acidic, other.min_acidic),
+            min_basic: min_u16(self.min_basic, other.min_basic),
+            min_lys_arg: min_u16(self.min_lys_arg, other.min_lys_arg),
+            min_charged_dekr: min_u16(self.min_charged_dekr, other.min_charged_dekr),
+            min_aliphatic: min_u16(self.min_aliphatic, other.min_aliphatic),
             min_distinct_canon_classes: if self.min_distinct_canon_classes
                 < other.min_distinct_canon_classes
             {
@@ -364,6 +587,29 @@ impl MotifCompositionBounds {
             } else {
                 other.min_distinct_canon_classes
             },
+            max_cys: opt_max_u16(self.max_cys, other.max_cys),
+            max_pro: opt_max_u16(self.max_pro, other.max_pro),
+            max_trp_tyr: opt_max_u16(self.max_trp_tyr, other.max_trp_tyr),
+            max_aromatic: opt_max_u16(self.max_aromatic, other.max_aromatic),
+            max_acidic: opt_max_u16(self.max_acidic, other.max_acidic),
+            max_basic: opt_max_u16(self.max_basic, other.max_basic),
+            max_charged_dekr: opt_max_u16(self.max_charged_dekr, other.max_charged_dekr),
+            max_aliphatic: opt_max_u16(self.max_aliphatic, other.max_aliphatic),
+            both_termini_max_gravy_q: opt_max_i8(
+                self.both_termini_max_gravy_q,
+                other.both_termini_max_gravy_q,
+            ),
+            min_residue_mass_tenths_da: if self.min_residue_mass_tenths_da
+                < other.min_residue_mass_tenths_da
+            {
+                self.min_residue_mass_tenths_da
+            } else {
+                other.min_residue_mass_tenths_da
+            },
+            max_residue_mass_tenths_da: opt_max_u32(
+                self.max_residue_mass_tenths_da,
+                other.max_residue_mass_tenths_da,
+            ),
             min_max_hydro_19_tenths: if self.min_max_hydro_19_tenths < other.min_max_hydro_19_tenths
             {
                 self.min_max_hydro_19_tenths
@@ -384,19 +630,16 @@ impl MotifCompositionBounds {
             } else {
                 other.max_wy_hydro_drop_tenths
             },
+            topology_implication: self
+                .topology_implication
+                .min_with(other.topology_implication),
         }
     }
 
-    /// Component-wise maximum across conjunctive (`AND`) motif predicates (`INV-OPT-DOMAIN-BOUNDS`).
+    /// Component-wise tightening across conjunctive (`AND`) motif predicates (`INV-OPT-DOMAIN-BOUNDS`).
     #[inline]
     #[must_use]
     pub const fn max_with(self, other: Self) -> Self {
-        let max_len = match (self.max_len, other.max_len) {
-            (Some(a), Some(b)) => Some(if a < b { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
         let (min_max_hydro_19_no_wy_tenths, max_wy_hydro_drop_tenths) =
             if self.min_max_hydro_19_no_wy_tenths >= other.min_max_hydro_19_no_wy_tenths {
                 (
@@ -410,62 +653,22 @@ impl MotifCompositionBounds {
                 )
             };
         Self {
-            min_len: if self.min_len > other.min_len {
-                self.min_len
-            } else {
-                other.min_len
-            },
-            max_len,
-            min_cys: if self.min_cys > other.min_cys {
-                self.min_cys
-            } else {
-                other.min_cys
-            },
-            min_his: if self.min_his > other.min_his {
-                self.min_his
-            } else {
-                other.min_his
-            },
-            min_pro: if self.min_pro > other.min_pro {
-                self.min_pro
-            } else {
-                other.min_pro
-            },
-            min_gly: if self.min_gly > other.min_gly {
-                self.min_gly
-            } else {
-                other.min_gly
-            },
-            min_trp_tyr: if self.min_trp_tyr > other.min_trp_tyr {
-                self.min_trp_tyr
-            } else {
-                other.min_trp_tyr
-            },
-            min_aromatic: if self.min_aromatic > other.min_aromatic {
-                self.min_aromatic
-            } else {
-                other.min_aromatic
-            },
-            min_acidic: if self.min_acidic > other.min_acidic {
-                self.min_acidic
-            } else {
-                other.min_acidic
-            },
-            min_basic: if self.min_basic > other.min_basic {
-                self.min_basic
-            } else {
-                other.min_basic
-            },
-            min_charged_dekr: if self.min_charged_dekr > other.min_charged_dekr {
-                self.min_charged_dekr
-            } else {
-                other.min_charged_dekr
-            },
-            min_aliphatic: if self.min_aliphatic > other.min_aliphatic {
-                self.min_aliphatic
-            } else {
-                other.min_aliphatic
-            },
+            min_len: max_u16(self.min_len, other.min_len),
+            max_len: opt_min_u16(self.max_len, other.max_len),
+            min_canon_len: max_u16(self.min_canon_len, other.min_canon_len),
+            all_tokens_canonical_only: (self.max_len.is_some() && self.all_tokens_canonical_only)
+                || (other.max_len.is_some() && other.all_tokens_canonical_only),
+            min_cys: max_u16(self.min_cys, other.min_cys),
+            min_his: max_u16(self.min_his, other.min_his),
+            min_pro: max_u16(self.min_pro, other.min_pro),
+            min_gly: max_u16(self.min_gly, other.min_gly),
+            min_trp_tyr: max_u16(self.min_trp_tyr, other.min_trp_tyr),
+            min_aromatic: max_u16(self.min_aromatic, other.min_aromatic),
+            min_acidic: max_u16(self.min_acidic, other.min_acidic),
+            min_basic: max_u16(self.min_basic, other.min_basic),
+            min_lys_arg: max_u16(self.min_lys_arg, other.min_lys_arg),
+            min_charged_dekr: max_u16(self.min_charged_dekr, other.min_charged_dekr),
+            min_aliphatic: max_u16(self.min_aliphatic, other.min_aliphatic),
             min_distinct_canon_classes: if self.min_distinct_canon_classes
                 > other.min_distinct_canon_classes
             {
@@ -473,6 +676,29 @@ impl MotifCompositionBounds {
             } else {
                 other.min_distinct_canon_classes
             },
+            max_cys: opt_min_u16(self.max_cys, other.max_cys),
+            max_pro: opt_min_u16(self.max_pro, other.max_pro),
+            max_trp_tyr: opt_min_u16(self.max_trp_tyr, other.max_trp_tyr),
+            max_aromatic: opt_min_u16(self.max_aromatic, other.max_aromatic),
+            max_acidic: opt_min_u16(self.max_acidic, other.max_acidic),
+            max_basic: opt_min_u16(self.max_basic, other.max_basic),
+            max_charged_dekr: opt_min_u16(self.max_charged_dekr, other.max_charged_dekr),
+            max_aliphatic: opt_min_u16(self.max_aliphatic, other.max_aliphatic),
+            both_termini_max_gravy_q: opt_min_i8(
+                self.both_termini_max_gravy_q,
+                other.both_termini_max_gravy_q,
+            ),
+            min_residue_mass_tenths_da: if self.min_residue_mass_tenths_da
+                > other.min_residue_mass_tenths_da
+            {
+                self.min_residue_mass_tenths_da
+            } else {
+                other.min_residue_mass_tenths_da
+            },
+            max_residue_mass_tenths_da: opt_min_u32(
+                self.max_residue_mass_tenths_da,
+                other.max_residue_mass_tenths_da,
+            ),
             min_max_hydro_19_tenths: if self.min_max_hydro_19_tenths > other.min_max_hydro_19_tenths
             {
                 self.min_max_hydro_19_tenths
@@ -481,6 +707,9 @@ impl MotifCompositionBounds {
             },
             min_max_hydro_19_no_wy_tenths,
             max_wy_hydro_drop_tenths,
+            topology_implication: self
+                .topology_implication
+                .max_with(other.topology_implication),
         }
     }
 }
