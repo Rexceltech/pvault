@@ -1,0 +1,205 @@
+//! Candidate Construct FASTA/Label Parsers, DMS Window Span Parsing, and Defect Formatting.
+
+use super::evaluator::ProjectedMutatedSite;
+use super::{MAX_CONSTRUCT_BATCH_SIZE, MAX_CONSTRUCT_SEQ_LEN, MAX_DMS_WINDOW_COLS};
+use crate::types::Residue;
+
+/// Strips optional FASTA `">header\n"` lines or `"label:SEQUENCE"` prefixes and extracts canonical
+/// [`Residue`] values, ignoring whitespace and gap characters (`-`, `.`).
+#[must_use]
+pub fn extract_construct_residues_clean(raw: &str) -> Vec<Residue> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let seq_body = if let Some(rest) = trimmed.strip_prefix('>') {
+        rest.split_once('\n').map_or("", |(_, body)| body)
+    } else if let Some((_, body)) = trimmed.split_once(':') {
+        body
+    } else {
+        trimmed
+    };
+    seq_body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('>'))
+        .flat_map(str::bytes)
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'-' && *b != b'.')
+        .filter_map(Residue::from_ascii)
+        .collect()
+}
+
+/// Parses a single candidate construct string, supporting optional `"label:SEQUENCE"` or
+/// inline FASTA `">label\nSEQUENCE"` headers, and validates length bounds (`1..=MAX_CONSTRUCT_SEQ_LEN`).
+pub fn parse_labeled_construct_sequence(
+    raw: &str,
+    default_idx: usize,
+) -> anyhow::Result<(String, Vec<Residue>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Candidate construct sequence at index {default_idx} is empty");
+    }
+
+    let label = if let Some(rest) = trimmed.strip_prefix('>') {
+        if let Some((hdr, _)) = rest.split_once('\n') {
+            let lbl = hdr.split_whitespace().next().unwrap_or("").trim();
+            if lbl.is_empty() {
+                format!("construct_{default_idx}")
+            } else {
+                lbl.to_string()
+            }
+        } else {
+            anyhow::bail!(
+                "FASTA header at construct index {default_idx} is missing sequence lines"
+            );
+        }
+    } else if let Some((prefix, _)) = trimmed.split_once(':') {
+        let lbl = prefix.trim();
+        if lbl.is_empty() {
+            format!("construct_{default_idx}")
+        } else {
+            lbl.to_string()
+        }
+    } else {
+        format!("construct_{default_idx}")
+    };
+
+    let residues = extract_construct_residues_clean(trimmed);
+
+    if residues.is_empty() {
+        anyhow::bail!(
+            "Candidate construct '{label}' (index {default_idx}) contains 0 valid amino-acid residues"
+        );
+    }
+    if residues.len() > MAX_CONSTRUCT_SEQ_LEN {
+        anyhow::bail!(
+            "Candidate construct '{label}' length {} exceeds maximum allowed ({MAX_CONSTRUCT_SEQ_LEN})",
+            residues.len()
+        );
+    }
+
+    Ok((label, residues))
+}
+
+/// Parses a multi-record FASTA text stream into `"label:SEQUENCE"` strings bounded by [`MAX_CONSTRUCT_BATCH_SIZE`].
+pub fn parse_batch_fasta_constructs(fasta_text: &str) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur_label: Option<String> = None;
+    let mut cur_seq = String::new();
+
+    for raw_line in fasta_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(hdr) = line.strip_prefix('>') {
+            if let Some(lbl) = cur_label.take() {
+                if !cur_seq.is_empty() {
+                    out.push(format!("{lbl}:{cur_seq}"));
+                    cur_seq.clear();
+                }
+            } else if !cur_seq.is_empty() {
+                out.push(cur_seq.clone());
+                cur_seq.clear();
+            }
+            let id = hdr
+                .split_whitespace()
+                .next()
+                .unwrap_or("construct")
+                .replace(':', "_");
+            cur_label = Some(id);
+        } else if cur_label.is_some() {
+            cur_seq.push_str(line);
+        } else {
+            out.push(line.to_string());
+        }
+    }
+
+    if let Some(lbl) = cur_label.take() {
+        if !cur_seq.is_empty() {
+            out.push(format!("{lbl}:{cur_seq}"));
+        }
+    } else if !cur_seq.is_empty() {
+        out.push(cur_seq);
+    }
+
+    if out.is_empty() {
+        anyhow::bail!("Batch construct FASTA input contains no sequences");
+    }
+    if out.len() > MAX_CONSTRUCT_BATCH_SIZE {
+        anyhow::bail!(
+            "Batch construct FASTA contains {} sequences, exceeding maximum ({MAX_CONSTRUCT_BATCH_SIZE})",
+            out.len()
+        );
+    }
+    Ok(out)
+}
+
+/// Parses a `"START..END"` or `"START-END"` or `"START:END"` 1-indexed inclusive DMS column window specification.
+pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<crate::types::ConstructSpan1> {
+    let trimmed = spec.trim();
+    let parts = trimmed
+        .split_once("..")
+        .or_else(|| trimmed.split_once('-'))
+        .or_else(|| trimmed.split_once(':'));
+    let Some((s_str, e_str)) = parts else {
+        anyhow::bail!(
+            "Invalid DMS window '{trimmed}': expected 1-indexed inclusive 'START..END' (e.g. '1..32')"
+        );
+    };
+    let start: u16 = s_str
+        .trim()
+        .strip_prefix('=')
+        .unwrap_or(s_str.trim())
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid DMS window start column in '{trimmed}'"))?;
+    let end: u16 = e_str
+        .trim()
+        .strip_prefix('=')
+        .unwrap_or(e_str.trim())
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid DMS window end column in '{trimmed}'"))?;
+    let Some(span) = crate::types::ConstructSpan1::from_raw_1based(start, end) else {
+        anyhow::bail!(
+            "Invalid DMS window '{trimmed}': must satisfy 1 <= start <= end and width <= {MAX_DMS_WINDOW_COLS}"
+        );
+    };
+    if span.len_u16() > MAX_DMS_WINDOW_COLS {
+        anyhow::bail!(
+            "Invalid DMS window '{trimmed}': must satisfy 1 <= start <= end and width <= {MAX_DMS_WINDOW_COLS}"
+        );
+    }
+    Ok(span)
+}
+
+pub(super) fn format_top_defect(
+    sites: &[ProjectedMutatedSite],
+    worst_single: Option<ProjectedMutatedSite>,
+    worst_pair: Option<(ProjectedMutatedSite, ProjectedMutatedSite, f32)>,
+) -> String {
+    if sites.is_empty() {
+        return "WT".to_string();
+    }
+    if let Some((sa, sb, pair_score)) = worst_pair
+        && pair_score < worst_single.map_or(0.0, |s| s.indep_delta_e)
+    {
+        return format!(
+            "{}{}{}+{}{}{} ({pair_score:+.2})",
+            sa.wt_aa.to_char(),
+            sa.col_idx + 1,
+            sa.mut_aa.to_char(),
+            sb.wt_aa.to_char(),
+            sb.col_idx + 1,
+            sb.mut_aa.to_char(),
+        );
+    }
+    if let Some(single) = worst_single {
+        return format!(
+            "{}{}{} ({:+.2})",
+            single.wt_aa.to_char(),
+            single.col_idx + 1,
+            single.mut_aa.to_char(),
+            single.indep_delta_e,
+        );
+    }
+    "WT".to_string()
+}

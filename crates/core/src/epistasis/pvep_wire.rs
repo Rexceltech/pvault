@@ -1,0 +1,481 @@
+//! Descending-Alignment `PVEP` Binary Wire Format Codec (`INV-WIRE-PVEP-SPARSE-1`).
+
+use super::contacts_csr::{EpistasisGatingMode, HoistedColumn3dContacts};
+use super::evaluator::{
+    ColumnEpistasisCoupling, ColumnEpistasisReport, HoistedClusterEpistasisTable,
+};
+use super::msa_mi::SampledRowBitmask;
+use super::{
+    MAX_EPISTASIS_SAMPLED_ROWS, PVEP_HEADER_BYTES, SAMPLED_ROW_BITMASK_WORDS, WIRE_MAGIC_EPISTASIS,
+    WIRE_VERSION_EPISTASIS,
+};
+use crate::types::{CentroidCol0, ClusterId, Residue};
+
+impl HoistedClusterEpistasisTable {
+    /// Encodes this [`HoistedClusterEpistasisTable`] into the compact, descending-alignment `PVEP`
+    /// binary wire format (`INV-WIRE-PVEP-SPARSE-1`).
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Cluster column count L <= 65535, nnz_masks <= L*21, and top_couplings fit in u16/u32"
+    )]
+    pub fn encode_wire_bytes(&self) -> Vec<u8> {
+        let c_len = self.centroid_residues.len();
+        let sampled_rows = self.sampled_rows.min(MAX_EPISTASIS_SAMPLED_ROWS as u16);
+        let words_per_mask =
+            (usize::from(sampled_rows).div_ceil(64)).min(SAMPLED_ROW_BITMASK_WORDS);
+        let (sparse_cols, sparse_slots, sparse_words) =
+            self.collect_sparse_bitmask_entries(c_len, words_per_mask);
+
+        let nnz_masks = sparse_cols.len() as u32;
+        let (contact_offsets, contact_neighbors, cutoff_angstroms) = match &self.contacts_3d {
+            Some(csr) if csr.offsets.len() == c_len + 1 => (
+                csr.offsets.as_slice(),
+                csr.neighbors.as_slice(),
+                csr.cutoff_angstroms,
+            ),
+            _ => (&[][..], &[][..], 0.0f32),
+        };
+        let n_contacts = contact_neighbors.len() as u32;
+        let couplings = &self.epistasis_report.top_couplings;
+        let n_couplings = couplings.len() as u16;
+
+        let total_bytes = PVEP_HEADER_BYTES
+            + sparse_words.len() * 8
+            + c_len * 20 * 4
+            + c_len * 4
+            + (c_len + 1) * 4
+            + usize::from(n_couplings) * 12
+            + sparse_cols.len() * 2
+            + contact_neighbors.len() * 2
+            + usize::from(n_couplings) * 4
+            + sparse_slots.len()
+            + c_len * 3;
+
+        let mut out = Vec::with_capacity(total_bytes);
+        self.write_pvep_header(
+            &mut out,
+            sampled_rows,
+            words_per_mask as u16,
+            nnz_masks,
+            n_contacts,
+            cutoff_angstroms,
+        );
+        self.write_pvep_aligned_sections(
+            &mut out,
+            &sparse_words,
+            &sparse_cols,
+            &sparse_slots,
+            contact_offsets,
+            contact_neighbors,
+        );
+        out
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "col_idx < 65535 and slot < 21 fit in u16/u8"
+    )]
+    fn collect_sparse_bitmask_entries(
+        &self,
+        c_len: usize,
+        words_per_mask: usize,
+    ) -> (Vec<u16>, Vec<u8>, Vec<u64>) {
+        let mut sparse_cols = Vec::new();
+        let mut sparse_slots = Vec::new();
+        let mut sparse_words = Vec::new();
+        if words_per_mask > 0 {
+            for (col_idx, masks) in self.col_residue_masks.iter().enumerate().take(c_len) {
+                for (slot, mask) in masks.iter().enumerate() {
+                    let active_slice = &mask.0[..words_per_mask];
+                    if active_slice.iter().any(|&w| w != 0) {
+                        sparse_cols.push(col_idx as u16);
+                        sparse_slots.push(slot as u8);
+                        sparse_words.extend_from_slice(active_slice);
+                    }
+                }
+            }
+        }
+        (sparse_cols, sparse_slots, sparse_words)
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "c_len <= 65535 and top_couplings.len() <= 65535 fit in u16"
+    )]
+    fn write_pvep_header(
+        &self,
+        out: &mut Vec<u8>,
+        sampled_rows: u16,
+        words_per_mask: u16,
+        nnz_masks: u32,
+        n_contacts: u32,
+        cutoff_angstroms: f32,
+    ) {
+        let c_len = self.centroid_residues.len() as u16;
+        let n_couplings = self.epistasis_report.top_couplings.len() as u16;
+        out.extend_from_slice(&WIRE_MAGIC_EPISTASIS);
+        out.push(WIRE_VERSION_EPISTASIS);
+        out.push(self.gating_mode as u8);
+        out.extend_from_slice(&sampled_rows.to_le_bytes());
+        out.extend_from_slice(&self.cluster_id.get().to_le_bytes());
+        out.extend_from_slice(&c_len.to_le_bytes());
+        out.extend_from_slice(&words_per_mask.to_le_bytes());
+        out.extend_from_slice(&nnz_masks.to_le_bytes());
+        out.extend_from_slice(&n_contacts.to_le_bytes());
+        out.extend_from_slice(&n_couplings.to_le_bytes());
+        out.extend_from_slice(&self.epistasis_report.active_columns.to_le_bytes());
+        out.extend_from_slice(&self.epistasis_report.evaluated_seqs.to_le_bytes());
+        out.extend_from_slice(&self.mean_apc_mi.to_le_bytes());
+        out.extend_from_slice(&cutoff_angstroms.to_le_bytes());
+        debug_assert_eq!(out.len(), PVEP_HEADER_BYTES);
+    }
+
+    fn write_pvep_aligned_sections(
+        &self,
+        out: &mut Vec<u8>,
+        sparse_words: &[u64],
+        sparse_cols: &[u16],
+        sparse_slots: &[u8],
+        contact_offsets: &[u32],
+        contact_neighbors: &[u16],
+    ) {
+        let c_len = self.centroid_residues.len();
+        let couplings = &self.epistasis_report.top_couplings;
+
+        for &w in sparse_words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for col in 0..c_len {
+            let row = self.dms_delta_e.get(col).copied().unwrap_or([0.0; 20]);
+            for v in row {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for col in 0..c_len {
+            let m = self.col_apc_marginal.get(col).copied().unwrap_or(0.0);
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+        if contact_offsets.len() == c_len + 1 {
+            for &off in contact_offsets {
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+        } else {
+            for _ in 0..=c_len {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        for c in couplings {
+            out.extend_from_slice(&c.raw_mi_bits.to_le_bytes());
+            out.extend_from_slice(&c.mi_apc_bits.to_le_bytes());
+            out.extend_from_slice(&c.distance_angstroms.unwrap_or(f32::NAN).to_le_bytes());
+        }
+        for &col_idx in sparse_cols {
+            out.extend_from_slice(&col_idx.to_le_bytes());
+        }
+        for &nbr in contact_neighbors {
+            out.extend_from_slice(&nbr.to_le_bytes());
+        }
+        for c in couplings {
+            out.extend_from_slice(&c.col_i.get().to_le_bytes());
+            out.extend_from_slice(&c.col_j.get().to_le_bytes());
+        }
+        out.extend_from_slice(sparse_slots);
+        for &r in &self.centroid_residues {
+            out.push(r.as_u8());
+        }
+        for col in 0..c_len {
+            let dom = self
+                .dominant_residues
+                .get(col)
+                .copied()
+                .unwrap_or(self.centroid_residues[col]);
+            out.push(dom.as_u8());
+        }
+        for col in 0..c_len {
+            let uc = self.ultraconserved_flags.get(col).copied().unwrap_or(false);
+            out.push(u8::from(uc));
+        }
+    }
+
+    /// Decodes a [`HoistedClusterEpistasisTable`] from `PVEP` binary wire bytes (`INV-WIRE-PVEP-SPARSE-1`).
+    pub fn decode_wire_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let hdr = parse_pvep_header(bytes)?;
+        let mut cursor = PVEP_HEADER_BYTES;
+        let sparse_words_start = cursor;
+        cursor += hdr.nnz_masks * hdr.words_per_mask * 8;
+
+        let mut dms_delta_e = vec![[0.0f32; 20]; hdr.c_len];
+        for row in &mut dms_delta_e {
+            for slot in row.iter_mut() {
+                *slot = read_f32_le(bytes, cursor);
+                cursor += 4;
+            }
+        }
+        let mut col_apc_marginal = Vec::with_capacity(hdr.c_len);
+        for _ in 0..hdr.c_len {
+            col_apc_marginal.push(read_f32_le(bytes, cursor));
+            cursor += 4;
+        }
+        let mut contact_offsets = Vec::with_capacity(hdr.c_len + 1);
+        for _ in 0..=hdr.c_len {
+            contact_offsets.push(read_u32_le(bytes, cursor));
+            cursor += 4;
+        }
+        let couplings_f32_start = cursor;
+        cursor += hdr.n_couplings * 12;
+        let sparse_cols_start = cursor;
+        cursor += hdr.nnz_masks * 2;
+
+        let mut contact_neighbors = Vec::with_capacity(hdr.n_contacts);
+        for _ in 0..hdr.n_contacts {
+            contact_neighbors.push(read_u16_le(bytes, cursor));
+            cursor += 2;
+        }
+        let couplings_cols_start = cursor;
+        cursor += hdr.n_couplings * 4;
+        let sparse_slots_start = cursor;
+        cursor += hdr.nnz_masks;
+
+        let centroid_residues: Vec<Residue> = bytes[cursor..cursor + hdr.c_len]
+            .iter()
+            .map(|&b| Residue::from_u8(b).unwrap_or(Residue::X))
+            .collect();
+        cursor += hdr.c_len;
+        let dominant_residues: Vec<Residue> = bytes[cursor..cursor + hdr.c_len]
+            .iter()
+            .map(|&b| Residue::from_u8(b).unwrap_or(Residue::X))
+            .collect();
+        cursor += hdr.c_len;
+        let ultraconserved_flags: Vec<bool> = bytes[cursor..cursor + hdr.c_len]
+            .iter()
+            .map(|&b| b != 0)
+            .collect();
+
+        let col_residue_masks = decode_pvep_sparse_masks(
+            bytes,
+            &hdr,
+            sparse_words_start,
+            sparse_cols_start,
+            sparse_slots_start,
+        )?;
+        let top_couplings = decode_pvep_couplings(
+            bytes,
+            hdr.n_couplings,
+            couplings_f32_start,
+            couplings_cols_start,
+        )?;
+        let contacts_3d =
+            if hdr.gating_mode == EpistasisGatingMode::Contact3dGated || hdr.n_contacts > 0 {
+                Some(HoistedColumn3dContacts {
+                    offsets: contact_offsets,
+                    neighbors: contact_neighbors,
+                    cutoff_angstroms: hdr.cutoff_angstroms,
+                })
+            } else {
+                None
+            };
+
+        Ok(Self {
+            cluster_id: hdr.cluster_id,
+            centroid_residues,
+            sampled_rows: hdr.sampled_rows,
+            col_residue_masks,
+            dms_delta_e,
+            ultraconserved_flags,
+            dominant_residues,
+            epistasis_report: ColumnEpistasisReport {
+                cluster_id: hdr.cluster_id,
+                evaluated_seqs: hdr.evaluated_seqs,
+                active_columns: hdr.active_columns,
+                top_couplings,
+            },
+            gating_mode: hdr.gating_mode,
+            contacts_3d,
+            col_apc_marginal,
+            mean_apc_mi: hdr.mean_apc_mi,
+        })
+    }
+}
+
+struct ParsedPvepHeader {
+    gating_mode: EpistasisGatingMode,
+    sampled_rows: u16,
+    cluster_id: ClusterId,
+    c_len: usize,
+    words_per_mask: usize,
+    nnz_masks: usize,
+    n_contacts: usize,
+    n_couplings: usize,
+    active_columns: u16,
+    evaluated_seqs: u32,
+    mean_apc_mi: f32,
+    cutoff_angstroms: f32,
+}
+
+fn parse_pvep_header(bytes: &[u8]) -> anyhow::Result<ParsedPvepHeader> {
+    if bytes.len() < PVEP_HEADER_BYTES {
+        anyhow::bail!(
+            "PVEP payload truncated: {} bytes < {PVEP_HEADER_BYTES}-byte header",
+            bytes.len()
+        );
+    }
+    if bytes[0..4] != WIRE_MAGIC_EPISTASIS {
+        anyhow::bail!("Invalid PVEP wire magic (expected b\"PVEP\")");
+    }
+    let version = bytes[4];
+    if version != WIRE_VERSION_EPISTASIS {
+        anyhow::bail!(
+            "Unsupported PVEP wire version {version} (expected {WIRE_VERSION_EPISTASIS})"
+        );
+    }
+    let gating_mode = EpistasisGatingMode::from_u8(bytes[5])
+        .ok_or_else(|| anyhow::anyhow!("Invalid PVEP gating_mode discriminant {}", bytes[5]))?;
+    let sampled_rows = read_u16_le(bytes, 6);
+    if usize::from(sampled_rows) > MAX_EPISTASIS_SAMPLED_ROWS {
+        anyhow::bail!(
+            "PVEP sampled_rows {sampled_rows} exceeds maximum {MAX_EPISTASIS_SAMPLED_ROWS}"
+        );
+    }
+    let cluster_id = ClusterId::new(read_u32_le(bytes, 8))
+        .ok_or_else(|| anyhow::anyhow!("PVEP cluster_id must be non-zero"))?;
+    let c_len = usize::from(read_u16_le(bytes, 12));
+    let words_per_mask = usize::from(read_u16_le(bytes, 14));
+    if words_per_mask > SAMPLED_ROW_BITMASK_WORDS {
+        anyhow::bail!("PVEP words_per_mask {words_per_mask} exceeds {SAMPLED_ROW_BITMASK_WORDS}");
+    }
+    let nnz_masks = read_u32_le(bytes, 16) as usize;
+    let n_contacts = read_u32_le(bytes, 20) as usize;
+    let n_couplings = usize::from(read_u16_le(bytes, 24));
+    let active_columns = read_u16_le(bytes, 26);
+    let evaluated_seqs = read_u32_le(bytes, 28);
+    let mean_apc_mi = read_f32_le(bytes, 32);
+    let cutoff_angstroms = read_f32_le(bytes, 36);
+
+    let expected_bytes = PVEP_HEADER_BYTES
+        .checked_add(nnz_masks.saturating_mul(words_per_mask).saturating_mul(8))
+        .and_then(|v| v.checked_add(c_len.saturating_mul(20).saturating_mul(4)))
+        .and_then(|v| v.checked_add(c_len.saturating_mul(4)))
+        .and_then(|v| v.checked_add((c_len + 1).saturating_mul(4)))
+        .and_then(|v| v.checked_add(n_couplings.saturating_mul(12)))
+        .and_then(|v| v.checked_add(nnz_masks.saturating_mul(2)))
+        .and_then(|v| v.checked_add(n_contacts.saturating_mul(2)))
+        .and_then(|v| v.checked_add(n_couplings.saturating_mul(4)))
+        .and_then(|v| v.checked_add(nnz_masks))
+        .and_then(|v| v.checked_add(c_len.saturating_mul(3)))
+        .ok_or_else(|| anyhow::anyhow!("PVEP payload section sizes overflow usize"))?;
+    if bytes.len() != expected_bytes {
+        anyhow::bail!(
+            "PVEP payload size mismatch: got {} bytes, expected {expected_bytes} bytes",
+            bytes.len()
+        );
+    }
+    Ok(ParsedPvepHeader {
+        gating_mode,
+        sampled_rows,
+        cluster_id,
+        c_len,
+        words_per_mask,
+        nnz_masks,
+        n_contacts,
+        n_couplings,
+        active_columns,
+        evaluated_seqs,
+        mean_apc_mi,
+        cutoff_angstroms,
+    })
+}
+
+fn decode_pvep_sparse_masks(
+    bytes: &[u8],
+    hdr: &ParsedPvepHeader,
+    sparse_words_start: usize,
+    sparse_cols_start: usize,
+    sparse_slots_start: usize,
+) -> anyhow::Result<Vec<[SampledRowBitmask; 21]>> {
+    let mut col_residue_masks = vec![[SampledRowBitmask::default(); 21]; hdr.c_len];
+    for idx in 0..hdr.nnz_masks {
+        let col_idx = usize::from(read_u16_le(bytes, sparse_cols_start + idx * 2));
+        let slot = usize::from(bytes[sparse_slots_start + idx]);
+        if col_idx >= hdr.c_len || slot >= 21 {
+            anyhow::bail!("PVEP sparse bitmask coordinate ({col_idx}, {slot}) out of bounds");
+        }
+        let mask = &mut col_residue_masks[col_idx][slot];
+        let word_base = sparse_words_start + idx * hdr.words_per_mask * 8;
+        for w_idx in 0..hdr.words_per_mask {
+            mask.0[w_idx] = read_u64_le(bytes, word_base + w_idx * 8);
+        }
+    }
+    Ok(col_residue_masks)
+}
+
+fn decode_pvep_couplings(
+    bytes: &[u8],
+    n_couplings: usize,
+    couplings_f32_start: usize,
+    couplings_cols_start: usize,
+) -> anyhow::Result<Vec<ColumnEpistasisCoupling>> {
+    let mut top_couplings = Vec::with_capacity(n_couplings);
+    for k in 0..n_couplings {
+        let f_base = couplings_f32_start + k * 12;
+        let c_base = couplings_cols_start + k * 4;
+        let raw_mi_bits = read_f32_le(bytes, f_base);
+        let mi_apc_bits = read_f32_le(bytes, f_base + 4);
+        let dist = read_f32_le(bytes, f_base + 8);
+        let raw_i = read_u16_le(bytes, c_base);
+        let raw_j = read_u16_le(bytes, c_base + 2);
+        let col_i = CentroidCol0::new(raw_i)
+            .ok_or_else(|| anyhow::anyhow!("PVEP coupling col_i {raw_i} exceeds Pos0::MAX_RAW"))?;
+        let col_j = CentroidCol0::new(raw_j)
+            .ok_or_else(|| anyhow::anyhow!("PVEP coupling col_j {raw_j} exceeds Pos0::MAX_RAW"))?;
+        top_couplings.push(ColumnEpistasisCoupling {
+            col_i,
+            col_j,
+            raw_mi_bits,
+            mi_apc_bits,
+            distance_angstroms: dist.is_finite().then_some(dist),
+        });
+    }
+    Ok(top_couplings)
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    let mut b = [0u8; 2];
+    b.copy_from_slice(&bytes[offset..offset + 2]);
+    u16::from_le_bytes(b)
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&bytes[offset..offset + 4]);
+    u32::from_le_bytes(b)
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&bytes[offset..offset + 8]);
+    u64::from_le_bytes(b)
+}
+
+#[inline]
+fn read_f32_le(bytes: &[u8], offset: usize) -> f32 {
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&bytes[offset..offset + 4]);
+    f32::from_le_bytes(b)
+}
+
+/// Encodes a [`HoistedClusterEpistasisTable`] into a `PVEP` v1 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
+#[inline]
+#[must_use]
+pub fn encode_epistasis_table_binary(table: &HoistedClusterEpistasisTable) -> Vec<u8> {
+    table.encode_wire_bytes()
+}
+
+/// Decodes a [`HoistedClusterEpistasisTable`] from a `PVEP` v1 binary wire frame (`INV-WIRE-PVEP-SPARSE-1`).
+#[inline]
+pub fn decode_epistasis_table_binary(bytes: &[u8]) -> anyhow::Result<HoistedClusterEpistasisTable> {
+    HoistedClusterEpistasisTable::decode_wire_bytes(bytes)
+}

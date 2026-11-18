@@ -1,0 +1,369 @@
+//! Single-Chain Biophysical, Motif, Evolutionary, & 3D Audit Evaluation
+//! (`pvault_query::service::audit::chain_eval`).
+
+mod diagnostics_view;
+mod domain_cover;
+mod motifs;
+mod spine;
+
+#[cfg(test)]
+pub(super) use self::diagnostics_view::{
+    evaluate_mature_buffer_and_boundary_caps_with_crop, filter_liability_motifs_to_bounds,
+};
+#[cfg(test)]
+pub(super) use self::domain_cover::{MultiDomainFitnessAccumulator, compute_domain_cover_windows};
+pub(super) use self::motifs::StructuredLiabilityMotif;
+#[cfg(test)]
+pub(super) use self::motifs::{
+    ContextualMotifContext, PartitionedChainMotifs, partition_chain_motifs,
+    scan_sequence_motifs_with_projected_3di,
+};
+
+use self::diagnostics_view::{
+    assemble_and_finalize_chain_viability, evaluate_chain_mature_and_cropped_buffers,
+    finalize_chain_evo_3d_surface_and_rescue, scan_target_core_chemical_liabilities,
+};
+use self::domain_cover::select_non_overlapping_domain_cover;
+use self::motifs::partition_and_merge_chain_motifs;
+use super::dto::{
+    ChainSurfaceAuditDto, ChainViabilityDto, ConstructAuditQuery, ConstructColumnViolationDto,
+    ConstructDiagnosticItemDto, ConstructDomainSpanDto, ConstructTemplateMutationDto,
+    OrthologBackupDto,
+};
+use super::linkers_orthologs::{ChainVaultAnnotations, DomainEvalChainContext};
+use super::surface_and_rescue::PrecomputedChainSpineCore;
+use pvault_core::biophysics::{
+    BiophysicsSummaryDto, ChemicalDegradationSiteDto, CleavageMatureProfileDto,
+    InterDomainLinkerAuditDto, IsoelectricBufferAuditDto, SolubleCoreCropDto,
+    TerminalBoundaryCapAuditDto,
+};
+use pvault_core::epistasis::{
+    ColumnEpistasisReport, ConstructBatchRankEntry, ConstructFitnessSummary, EpistasisGatingMode,
+};
+use pvault_core::types::{CentroidCol0, ClusterId, Residue, SeqId};
+use pvault_query::colabfold::{ParsedFastaChain, SynthesizedMsaBundle};
+use pvault_query::reader::search::TransitiveClusterHit;
+use pvault_query::reader::{
+    CladeConservationProfile, HoistedClusterEpistasisTable, HoistedConstructSuiteRequest,
+    MAX_DMS_WINDOW_COLS, WindowedDmsReport,
+};
+use pvault_query::service::ConstructRescueReportDto;
+use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_storage::backend::VaultStorage;
+
+#[derive(Default)]
+pub(super) struct ChainEvolutionaryAnd3dExtras {
+    pub(super) violations: Vec<ConstructColumnViolationDto>,
+    pub(super) construct_fitness: Option<ConstructFitnessSummary>,
+    pub(super) fitness_abstained_pct_id: Option<f32>,
+    pub(super) surface_audit: Option<ChainSurfaceAuditDto>,
+    pub(super) cropped_pi_3d: Option<f32>,
+    pub(super) raw_tail_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
+    pub(super) raw_tail_buried_free_cysteines_count: u16,
+    pub(super) construct_rescue: Option<ConstructRescueReportDto>,
+    pub(super) exposed_3d_mask: Option<Vec<bool>>,
+    pub(super) structured_3d_core_mask: Option<Vec<bool>>,
+    pub(super) hse_up_per_residue: Option<Vec<u8>>,
+    pub(super) clade_neff: Option<f32>,
+    pub(super) clade_profile: Option<CladeConservationProfile>,
+    pub(super) aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
+}
+
+pub(crate) struct PrecomputedChainSpine {
+    pub(super) matched_motifs: Vec<pvault_query::prosite::MatchedCatalogMotifDto>,
+    pub(super) pre_resolved_3d: Option<PrecomputedCluster3d>,
+    pub(super) core: PrecomputedChainSpineCore,
+    pub(super) quaternary_interface_mask: Vec<bool>,
+    pub(super) interchain_3d_mask: Vec<bool>,
+}
+
+pub(crate) struct SingleChainAuditInput<'a> {
+    pub(super) idx: usize,
+    pub(super) is_multimer: bool,
+    pub(super) chain: &'a ParsedFastaChain,
+    pub(super) cluster_hits: &'a [TransitiveClusterHit],
+    pub(super) bundle_opt: Option<&'a SynthesizedMsaBundle>,
+    pub(super) query: &'a ConstructAuditQuery<'a>,
+    pub(super) forced_cid: Option<ClusterId>,
+    pub(super) seeded_unique_member_sid: Option<SeqId>,
+    pub(super) spine: &'a PrecomputedChainSpine,
+}
+
+pub(super) struct ChainViabilityBuildParts<'a> {
+    pub(super) input: &'a SingleChainAuditInput<'a>,
+    pub(super) bio: &'a BiophysicsSummaryDto,
+    pub(super) annotations: ChainVaultAnnotations,
+    pub(super) neff: f32,
+    pub(super) homolog_count: usize,
+    pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
+    pub(super) cofactor_hints: Vec<String>,
+    pub(super) backup_orthologs: Vec<OrthologBackupDto>,
+    pub(super) cleavage_profile: CleavageMatureProfileDto,
+    pub(super) buffer_audit: IsoelectricBufferAuditDto,
+    pub(super) cropped_buffer_audit: Option<IsoelectricBufferAuditDto>,
+    pub(super) boundary_cap_audit: TerminalBoundaryCapAuditDto,
+    pub(super) soluble_core_crop: SolubleCoreCropDto,
+    pub(super) crop_abstention_reason: Option<&'static str>,
+    pub(super) centroid_residues: Option<&'a [Residue]>,
+    pub(super) chemical_liabilities: Vec<ChemicalDegradationSiteDto>,
+    pub(super) domains: Vec<ConstructDomainSpanDto>,
+    pub(super) template_mutations: Vec<ConstructTemplateMutationDto>,
+    pub(super) inter_domain_linkers: Vec<InterDomainLinkerAuditDto>,
+    pub(super) evo_3d: ChainEvolutionaryAnd3dExtras,
+    pub(super) epistasis_gating_mode: Option<EpistasisGatingMode>,
+    pub(super) epistasis: Option<ColumnEpistasisReport>,
+}
+
+pub(super) type HoistedEpistasisTuple = (
+    EpistasisGatingMode,
+    ColumnEpistasisReport,
+    HoistedClusterEpistasisTable,
+);
+
+pub(super) struct EvaluatedChainEvoCrop3d {
+    pub(super) evo_3d: ChainEvolutionaryAnd3dExtras,
+    pub(super) hoisted_tuple: Option<HoistedEpistasisTuple>,
+    pub(super) soluble_core_crop: SolubleCoreCropDto,
+    pub(super) crop_abstention_reason: Option<&'static str>,
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    pub(super) fn evaluate_single_chain_audit(
+        self,
+        input: &SingleChainAuditInput<'_>,
+    ) -> (
+        ChainViabilityDto,
+        Vec<ConstructDiagnosticItemDto>,
+        Option<HoistedEpistasisTuple>,
+    ) {
+        let chain = input.chain;
+        let chain_slice = chain.as_polypeptide_slice();
+        let query = input.query;
+        let mut bio = BiophysicsSummaryDto::from_polypeptide(chain_slice);
+        let (domain_cover, annotations, raw_cofactor_hints) =
+            self.resolve_chain_cover_and_annotations(input);
+        let target_cid = input
+            .forced_cid
+            .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
+        let top_hit = input.cluster_hits.first();
+        let spine = input.spine;
+        let (base_crop, _tm_refuted) =
+            self.resolve_initial_crop_and_tm_refutation(chain_slice, top_hit, spine, &mut bio);
+        let EvaluatedChainEvoCrop3d {
+            evo_3d,
+            hoisted_tuple,
+            soluble_core_crop,
+            crop_abstention_reason,
+        } = self.evaluate_chain_evolutionary_crop_and_3d(
+            input,
+            &domain_cover,
+            target_cid,
+            base_crop,
+        );
+        let (homolog_count, neff) = self.compute_chain_homolog_count_and_neff(
+            input.cluster_hits,
+            input.bundle_opt,
+            target_cid,
+            evo_3d.clade_neff,
+            query.candidate_seqs,
+        );
+        let centroid_residues = hoisted_tuple
+            .as_ref()
+            .map(|(_, _, h)| h.centroid_residues.as_slice());
+        let (cleavage_profile, buffer_audit, boundary_cap_audit, cropped_buffer_audit) =
+            evaluate_chain_mature_and_cropped_buffers(
+                chain_slice,
+                query.intent,
+                &evo_3d,
+                &soluble_core_crop,
+                centroid_residues,
+            );
+        bio.longest_idr = soluble_core_crop.max_idr_span_len_q();
+
+        let target_core_bounds = cleavage_profile.target_core_span;
+        let mut motifs = partition_and_merge_chain_motifs(
+            input,
+            &bio,
+            (&soluble_core_crop, &cleavage_profile),
+            raw_cofactor_hints,
+            &evo_3d,
+        );
+        let chemical_liabilities =
+            scan_target_core_chemical_liabilities(&chain.residues, &evo_3d, target_core_bounds);
+        let backup_orthologs = top_hit.map_or_else(Vec::new, |h| {
+            self.collect_cluster_backup_orthologs(h, chain_slice)
+        });
+        let domains_and_linkers = self.evaluate_chain_domains_and_linkers(
+            chain,
+            DomainEvalChainContext::from_audit(input, &annotations),
+            spine,
+            target_core_bounds,
+        );
+        let (epistasis_gating_mode, epistasis) =
+            hoisted_tuple.as_ref().map_or((None, None), |(g, r, _)| {
+                (Some(*g), query.include_epistasis.then(|| r.clone()))
+            });
+        let (chain_dto, chain_diags) = assemble_and_finalize_chain_viability(
+            ChainViabilityBuildParts {
+                input,
+                bio: &bio,
+                annotations,
+                neff,
+                homolog_count,
+                liability_motifs: std::mem::take(&mut motifs.liability_motifs),
+                cofactor_hints: std::mem::take(&mut motifs.cofactor_hints),
+                backup_orthologs,
+                cleavage_profile,
+                buffer_audit,
+                cropped_buffer_audit,
+                boundary_cap_audit,
+                soluble_core_crop,
+                crop_abstention_reason,
+                centroid_residues,
+                chemical_liabilities,
+                domains: domains_and_linkers.domains,
+                template_mutations: domains_and_linkers.template_mutations,
+                inter_domain_linkers: domains_and_linkers.inter_domain_linkers,
+                evo_3d,
+                epistasis_gating_mode,
+                epistasis,
+            },
+            &motifs.nglyc_spans,
+        );
+        (chain_dto, chain_diags, hoisted_tuple)
+    }
+
+    fn resolve_chain_cover_and_annotations<'a>(
+        self,
+        input: &SingleChainAuditInput<'a>,
+    ) -> (
+        Vec<&'a TransitiveClusterHit>,
+        ChainVaultAnnotations,
+        Vec<String>,
+    ) {
+        let domain_cover = if input.forced_cid.is_some() {
+            Vec::new()
+        } else {
+            select_non_overlapping_domain_cover(input.cluster_hits)
+        };
+        let mut raw_cofactor_hints = Vec::new();
+        let annotations = self.resolve_chain_vault_annotations(
+            input.chain,
+            input.cluster_hits.first(),
+            input.forced_cid,
+            input.seeded_unique_member_sid,
+            &mut raw_cofactor_hints,
+        );
+        for &sec_hit in domain_cover.iter().skip(1) {
+            let _ = self.resolve_chain_vault_annotations(
+                input.chain,
+                Some(sec_hit),
+                None,
+                None,
+                &mut raw_cofactor_hints,
+            );
+        }
+        (domain_cover, annotations, raw_cofactor_hints)
+    }
+
+    fn evaluate_chain_evolutionary_crop_and_3d(
+        self,
+        input: &SingleChainAuditInput<'_>,
+        domain_cover: &[&TransitiveClusterHit],
+        target_cid: Option<ClusterId>,
+        base_crop: SolubleCoreCropDto,
+    ) -> EvaluatedChainEvoCrop3d {
+        let chain = input.chain;
+        let query = input.query;
+        let spine = input.spine;
+        let is_seeded_unique_member = input.seeded_unique_member_sid.is_some();
+        let pre_resolved_3d = spine.pre_resolved_3d.as_ref();
+        let raw_contacts = pre_resolved_3d.map_or(&[][..], |p| {
+            p.resolved_3d.cofactor_contact_positions.as_slice()
+        });
+        let (mut evo_3d, hoisted_tuple) =
+            if domain_cover.len() > 1 && query.cluster_selector.is_none() {
+                self.resolve_multidomain_clade_and_epistasis(
+                    chain,
+                    domain_cover,
+                    query,
+                    is_seeded_unique_member,
+                    pre_resolved_3d,
+                    raw_contacts,
+                )
+            } else {
+                self.resolve_chain_clade_and_epistasis(
+                    chain,
+                    target_cid,
+                    query,
+                    is_seeded_unique_member,
+                    pre_resolved_3d,
+                    raw_contacts,
+                )
+            };
+        let chain_slice = chain.as_polypeptide_slice();
+        let (soluble_core_crop, crop_abstention_reason) =
+            super::crop_3d::resolve_4layer_3d_soluble_core_crop(
+                &super::crop_3d::FourLayerCropInput {
+                    construct_slice: chain_slice,
+                    intent: query.intent,
+                    base_crop,
+                    spine,
+                    clade_profile: evo_3d.clade_profile.as_ref(),
+                    aligned_query_cols: evo_3d.aligned_query_cols.as_deref(),
+                },
+            );
+        let surf_ctx = Self::compute_chain_3d_surface_and_contacts_with_spine_and_crop(
+            pre_resolved_3d,
+            chain_slice,
+            query.intent,
+            &spine.core,
+            &soluble_core_crop,
+            &spine.quaternary_interface_mask,
+        );
+        finalize_chain_evo_3d_surface_and_rescue::<S>(
+            &mut evo_3d,
+            surf_ctx,
+            hoisted_tuple.as_ref().map(|(_, _, h)| h),
+            chain_slice,
+            query,
+            spine,
+        );
+        EvaluatedChainEvoCrop3d {
+            evo_3d,
+            hoisted_tuple,
+            soluble_core_crop,
+            crop_abstention_reason,
+        }
+    }
+
+    pub(super) fn evaluate_optional_batch_and_dms(
+        base_residues: Option<&[Residue]>,
+        hoisted: Option<&HoistedClusterEpistasisTable>,
+        query: &ConstructAuditQuery<'_>,
+    ) -> anyhow::Result<(
+        Option<Vec<ConstructBatchRankEntry>>,
+        Option<WindowedDmsReport>,
+    )> {
+        if query.batch_construct_seqs.is_none() && query.dms_span.is_none() {
+            return Ok((None, None));
+        }
+        let Some(h_table) = hoisted.filter(|h| h.sampled_rows > 0) else {
+            anyhow::bail!(
+                "No homologous cluster or non-empty candidate clade available for batch/DMS construct evaluation"
+            );
+        };
+        let dms_top_k = query
+            .dms_top_k
+            .unwrap_or(query.top_k)
+            .clamp(1, usize::from(MAX_DMS_WINDOW_COLS) * 19);
+        let suite = h_table.evaluate_suite(&HoistedConstructSuiteRequest {
+            base_residues,
+            include_single_fitness: false,
+            batch_construct_seqs: query.batch_construct_seqs,
+            dms_span: query.dms_span,
+            dms_top_k,
+        })?;
+        Ok((suite.batch_leaderboard, suite.dms_window))
+    }
+}

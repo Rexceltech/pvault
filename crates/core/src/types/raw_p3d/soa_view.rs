@@ -1,0 +1,1469 @@
+//! Zero-Copy `.p3d` Section 4 `SoA` Views & Compiled 3D Predicates (`pvault_core::types::raw_p3d::soa_view`).
+
+use super::{
+    CofactorCode, ExperimentalResolution, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC, PV3D_SOA_MAGIC,
+    PolymerGapRun, RawCofactorSubArenaHeader, RawP3dColumnStats, RawPolymerGapSubArenaHeader,
+    RawSoaStructure3dHeader, Structure3dColumnId, aligned_p3d_u8_col_byte_len,
+    decode_predicted_plddt_q, dequantize_experimental_bfactor_half,
+    expected_legacy_soa_structure3d_byte_len, expected_soa_structure3d_byte_len,
+    is_valid_soa_section4_tail_len,
+};
+use crate::types::ids::StructureSource;
+use crate::types::provenance::LicenseKind;
+
+#[inline]
+#[must_use]
+const fn license_range_to_source_lut(lo: u8, hi: u8) -> [u64; 4] {
+    let mut lut = [0u64; 4];
+    let mut s = 0usize;
+    while s <= 255 {
+        #[expect(clippy::cast_possible_truncation, reason = "s is in 0..=255")]
+        if let Some(src) = StructureSource::from_u8(s as u8) {
+            let lic = src.default_license_kind().as_u8();
+            if lic >= lo && lic <= hi {
+                lut[s >> 6] |= 1u64 << (s & 63);
+            }
+        }
+        s += 1;
+    }
+    lut
+}
+
+#[inline]
+#[must_use]
+const fn license_lut_to_source_lut(lic_lut: &[u64; 4]) -> [u64; 4] {
+    let mut lut = [0u64; 4];
+    let mut s = 0usize;
+    while s <= 255 {
+        #[expect(clippy::cast_possible_truncation, reason = "s is in 0..=255")]
+        if let Some(src) = StructureSource::from_u8(s as u8) {
+            let lic = src.default_license_kind().as_u8();
+            if (lic_lut[(lic >> 6) as usize] & (1u64 << (lic & 63))) != 0 {
+                lut[s >> 6] |= 1u64 << (s & 63);
+            }
+        }
+        s += 1;
+    }
+    lut
+}
+
+#[inline]
+#[must_use]
+const fn build_source_modality_lut(experimental: bool) -> [u64; 4] {
+    let mut lut = [0u64; 4];
+    let mut s = 0usize;
+    while s <= 255 {
+        #[expect(clippy::cast_possible_truncation, reason = "s is in 0..=255")]
+        if let Some(src) = StructureSource::from_u8(s as u8)
+            && src.is_experimental() == experimental
+        {
+            lut[s >> 6] |= 1u64 << (s & 63);
+        }
+        s += 1;
+    }
+    lut
+}
+
+const PREDICTED_SOURCE_LUT: [u64; 4] = build_source_modality_lut(false);
+const EXPERIMENTAL_SOURCE_LUT: [u64; 4] = build_source_modality_lut(true);
+
+/// Modality discriminator tagging Section 4 `MeanPlddt` / `MinPlddt` `SoA` predicates (`INV-DSL-MODALITY-SIMD-GATE`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum P3dQualityModality {
+    /// Modality-agnostic column (`SourceKind`, `LicenseKind`, `HelixPct`, `SheetPct`, `CoilPct`).
+    #[default]
+    AnySource = 0,
+    /// Predicted structures only (`!src.is_experimental()` and `q in 0..=100`).
+    PredictedOnly = 1,
+    /// Experimental structures with positive Debye-Waller $B$-factors (`src.is_experimental()` and `q in 1..=255`).
+    ExperimentalNonZero = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<P3dQualityModality>>() == 1);
+
+impl P3dQualityModality {
+    #[inline]
+    #[must_use]
+    const fn matches_source_raw(self, raw_source: u8) -> bool {
+        match self {
+            Self::AnySource => true,
+            Self::PredictedOnly => {
+                (PREDICTED_SOURCE_LUT[(raw_source >> 6) as usize] & (1u64 << (raw_source & 63)))
+                    != 0
+            }
+            Self::ExperimentalNonZero => {
+                (EXPERIMENTAL_SOURCE_LUT[(raw_source >> 6) as usize] & (1u64 << (raw_source & 63)))
+                    != 0
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    fn source_mask64(self, soa: &SoaStructure3dView<'_>, base_chain_idx: usize, n: usize) -> u64 {
+        match self {
+            Self::AnySource => u64::MAX,
+            Self::PredictedOnly => {
+                let src_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
+                    [base_chain_idx..base_chain_idx + n];
+                crate::simd::eval_u8_lut_mask64(src_slice, &PREDICTED_SOURCE_LUT)
+            }
+            Self::ExperimentalNonZero => {
+                let src_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
+                    [base_chain_idx..base_chain_idx + n];
+                crate::simd::eval_u8_lut_mask64(src_slice, &EXPERIMENTAL_SOURCE_LUT)
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn select_cdf(
+        self,
+        st: &crate::column_stats::P3dColumnStats,
+        col: Structure3dColumnId,
+    ) -> &crate::column_stats::ColumnCdf256 {
+        match (self, col) {
+            (Self::ExperimentalNonZero, Structure3dColumnId::MeanPlddt) => &st.mean_bfactor_cdf,
+            (Self::ExperimentalNonZero, Structure3dColumnId::MinPlddt) => &st.max_bfactor_cdf,
+            _ => &st.u8_col_cdf[col.as_usize()],
+        }
+    }
+}
+
+/// Compiled hot `.p3d` Section 4 (`SoaStructure3dArena`) predicate for 32-wide AVX2 / 64-lane
+/// chunk evaluation (`INV-P3-SOA-3D`, `INV-DSL-MODALITY-SIMD-GATE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompiledStructure3dPredicate {
+    /// Contiguous inclusive byte range `[lo, hi]` over one of the 7 `1 B/chain` `u8` columns,
+    /// evaluated 32 bytes at a time via AVX2 (`eval_u8_range_mask64`) and intersected with `modality`.
+    U8Range {
+        col: Structure3dColumnId,
+        modality: P3dQualityModality,
+        lo: u8,
+        hi: u8,
+    },
+    /// Arbitrary 256-bit lookup table (`[u64; 4]`) over one of the 7 `1 B/chain` `u8` columns,
+    /// evaluated via `eval_u8_lut_mask64` and intersected with `modality`.
+    U8Lut {
+        col: Structure3dColumnId,
+        modality: P3dQualityModality,
+        lut: [u64; 4],
+    },
+    /// Contiguous inclusive `u16` range `[lo_hundredths, hi_hundredths]` (`>= 1`) over
+    /// `resolution_hundredths` (`0` = non-experimental/unannotated).
+    ResolutionRange {
+        lo_hundredths: u16,
+        hi_hundredths: u16,
+    },
+    /// Disjoint `u16` intervals `(lo_hundredths, hi_hundredths)` (`>= 1`) over `resolution_hundredths`.
+    ResolutionIntervals(Vec<(u16, u16)>),
+    /// Contiguous inclusive `u16` range `[lo, hi]` over `conf_counts`.
+    ConfCountRange { lo: u16, hi: u16 },
+    /// Disjoint `u16` intervals `(lo, hi)` over `conf_counts`.
+    ConfCountIntervals(Vec<(u16, u16)>),
+    /// Predicate is provably unsatisfiable over the column's quantized domain.
+    AlwaysFalse,
+}
+
+impl CompiledStructure3dPredicate {
+    /// Compiles a modality-agnostic boolean predicate `matches(q)` over `0..=max_val` into
+    /// either `U8Range`, `U8Lut`, or `AlwaysFalse`.
+    #[must_use]
+    pub fn from_u8_domain(
+        col: Structure3dColumnId,
+        max_val: u8,
+        matches: impl FnMut(u8) -> bool,
+    ) -> Self {
+        Self::from_u8_domain_with_modality(col, P3dQualityModality::AnySource, 0, max_val, matches)
+    }
+
+    /// Compiles a modality-tagged boolean predicate `matches(q)` over inclusive domain `min_val..=max_val`
+    /// into `U8Range`, `U8Lut`, or `AlwaysFalse` (`INV-DSL-MODALITY-SIMD-GATE`).
+    #[must_use]
+    pub fn from_u8_domain_with_modality(
+        col: Structure3dColumnId,
+        modality: P3dQualityModality,
+        min_val: u8,
+        max_val: u8,
+        mut matches: impl FnMut(u8) -> bool,
+    ) -> Self {
+        if min_val > max_val {
+            return Self::AlwaysFalse;
+        }
+        let effective_min = match modality {
+            P3dQualityModality::ExperimentalNonZero => min_val.max(1),
+            P3dQualityModality::AnySource | P3dQualityModality::PredictedOnly => min_val,
+        };
+        let effective_max = match modality {
+            P3dQualityModality::PredictedOnly => max_val.min(100),
+            P3dQualityModality::AnySource | P3dQualityModality::ExperimentalNonZero => max_val,
+        };
+        if effective_min > effective_max {
+            return Self::AlwaysFalse;
+        }
+        let mut lut = [0u64; 4];
+        let mut first_match: Option<u8> = None;
+        let mut last_match: u8 = 0;
+        let mut match_count = 0u32;
+        for q in effective_min..=effective_max {
+            if matches(q) {
+                lut[(q >> 6) as usize] |= 1u64 << (q & 63);
+                if first_match.is_none() {
+                    first_match = Some(q);
+                }
+                last_match = q;
+                match_count += 1;
+            }
+        }
+        let Some(lo) = first_match else {
+            return Self::AlwaysFalse;
+        };
+        let span = u32::from(last_match - lo) + 1;
+        if span == match_count {
+            Self::U8Range {
+                col,
+                modality,
+                lo,
+                hi: last_match,
+            }
+        } else {
+            Self::U8Lut { col, modality, lut }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_always_false(&self) -> bool {
+        matches!(self, Self::AlwaysFalse)
+    }
+
+    /// Estimates the empirical `.p3d` chain survival fraction in permille (`0..=1000`) using
+    /// joint-probability `stats` (`INV-HIST-PRED-ORDER-2`), falling back to static bin span when `stats` is `None`.
+    #[inline]
+    #[must_use]
+    pub fn est_survival_permille(
+        &self,
+        stats: Option<&crate::column_stats::P3dColumnStats>,
+    ) -> u16 {
+        use crate::column_stats::quantize_resolution_bin;
+        match self {
+            Self::AlwaysFalse => 0,
+            Self::U8Range {
+                col,
+                modality,
+                lo,
+                hi,
+            } => {
+                if lo > hi {
+                    return 0;
+                }
+                let fallback = Self::span_permille(u32::from(*hi - *lo) + 1);
+                stats
+                    .and_then(|st| {
+                        modality
+                            .select_cdf(st, *col)
+                            .range_survival_permille(*lo, *hi)
+                    })
+                    .unwrap_or(fallback)
+            }
+            Self::U8Lut { col, modality, lut } => {
+                let bits = lut[0].count_ones()
+                    + lut[1].count_ones()
+                    + lut[2].count_ones()
+                    + lut[3].count_ones();
+                if bits == 0 {
+                    return 0;
+                }
+                let fallback = Self::span_permille(bits);
+                stats
+                    .and_then(|st| modality.select_cdf(st, *col).lut_survival_permille(lut))
+                    .unwrap_or(fallback)
+            }
+            Self::ResolutionRange {
+                lo_hundredths,
+                hi_hundredths,
+            } => {
+                if lo_hundredths > hi_hundredths {
+                    return 0;
+                }
+                let b_lo = quantize_resolution_bin(*lo_hundredths);
+                let b_hi = quantize_resolution_bin(*hi_hundredths);
+                let fallback = Self::span_permille(u32::from(b_hi.saturating_sub(b_lo)) + 1);
+                stats
+                    .and_then(|st| st.resolution_cdf.range_survival_permille(b_lo, b_hi))
+                    .unwrap_or(fallback)
+            }
+            Self::ResolutionIntervals(ivs) => Self::intervals_survival_permille(
+                ivs,
+                stats.map(|st| &st.resolution_cdf),
+                250,
+                quantize_resolution_bin,
+            ),
+            Self::ConfCountRange { lo, hi } => {
+                if lo > hi {
+                    return 0;
+                }
+                let b_lo = Self::clamp_u16_to_u8(*lo);
+                let b_hi = Self::clamp_u16_to_u8(*hi);
+                let fallback = if *lo >= 2 { 100 } else { 900 };
+                stats
+                    .and_then(|st| st.conf_count_cdf.range_survival_permille(b_lo, b_hi))
+                    .unwrap_or(fallback)
+            }
+            Self::ConfCountIntervals(ivs) => Self::intervals_survival_permille(
+                ivs,
+                stats.map(|st| &st.conf_count_cdf),
+                200,
+                Self::clamp_u16_to_u8,
+            ),
+        }
+    }
+
+    #[inline]
+    const fn span_permille(active_bins: u32) -> u16 {
+        let pm = (active_bins * 1000) / 256;
+        let clamped = if pm == 0 {
+            1
+        } else if pm > 1000 {
+            1000
+        } else {
+            pm
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clamped is bounded within 1..=1000"
+        )]
+        let out = clamped as u16;
+        out
+    }
+
+    #[inline]
+    const fn clamp_u16_to_u8(val: u16) -> u8 {
+        let c = if val > 255 { 255 } else { val };
+        #[expect(clippy::cast_possible_truncation, reason = "c <= 255")]
+        let out = c as u8;
+        out
+    }
+
+    #[inline]
+    fn intervals_survival_permille(
+        ivs: &[(u16, u16)],
+        cdf_opt: Option<&crate::column_stats::ColumnCdf256>,
+        fallback: u16,
+        map_bin: fn(u16) -> u8,
+    ) -> u16 {
+        if ivs.is_empty() {
+            return 0;
+        }
+        let Some(cdf) = cdf_opt else {
+            return fallback;
+        };
+        let total = cdf.sample_count();
+        if total == 0 {
+            return fallback;
+        }
+        let mut matched: u32 = 0;
+        for &(lo, hi) in ivs {
+            if hi >= lo {
+                matched += u32::from(cdf.range_count(map_bin(lo), map_bin(hi)));
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "(matched.min(total) * 1000) / total is bounded within 0..=1000"
+        )]
+        let pm = ((matched.min(u32::from(total)) * 1000) / u32::from(total)) as u16;
+        pm.max(1)
+    }
+
+    /// Evaluates this predicate for a single chain `chain_idx` in `soa`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chain(&self, soa: &SoaStructure3dView<'_>, chain_idx: usize) -> bool {
+        match self {
+            Self::U8Range {
+                col,
+                modality,
+                lo,
+                hi,
+            } => {
+                if !modality.matches_source_raw(soa.source_kind(chain_idx)) {
+                    return false;
+                }
+                let v = if *col == Structure3dColumnId::LicenseKind
+                    && !soa.has_explicit_license_column()
+                {
+                    soa.license_kind_raw(chain_idx)
+                } else {
+                    soa.u8_column(*col)[chain_idx]
+                };
+                v >= *lo && v <= *hi
+            }
+            Self::U8Lut { col, modality, lut } => {
+                if !modality.matches_source_raw(soa.source_kind(chain_idx)) {
+                    return false;
+                }
+                let v = if *col == Structure3dColumnId::LicenseKind
+                    && !soa.has_explicit_license_column()
+                {
+                    soa.license_kind_raw(chain_idx)
+                } else {
+                    soa.u8_column(*col)[chain_idx]
+                };
+                (lut[(v >> 6) as usize] & (1u64 << (v & 63))) != 0
+            }
+            Self::ResolutionRange {
+                lo_hundredths,
+                hi_hundredths,
+            } => {
+                let r = soa.resolution_hundredths_at(chain_idx);
+                r != 0 && r >= *lo_hundredths && r <= *hi_hundredths
+            }
+            Self::ResolutionIntervals(ivs) => {
+                let r = soa.resolution_hundredths_at(chain_idx);
+                r != 0 && ivs.iter().any(|&(lo, hi)| r >= lo && r <= hi)
+            }
+            Self::ConfCountRange { lo, hi } => {
+                let c = soa.conf_count(chain_idx);
+                c >= *lo && c <= *hi
+            }
+            Self::ConfCountIntervals(ivs) => {
+                let c = soa.conf_count(chain_idx);
+                ivs.iter().any(|&(lo, hi)| c >= lo && c <= hi)
+            }
+            Self::AlwaysFalse => false,
+        }
+    }
+
+    /// Evaluates this predicate across up to 64 contiguous chains starting at `base_chain_idx`
+    /// in `soa`, returning a `u64` bitmask (`bit k == 1` iff chain `base_chain_idx + k` matches).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_soa_chunk64(
+        &self,
+        soa: &SoaStructure3dView<'_>,
+        base_chain_idx: usize,
+        count: usize,
+    ) -> u64 {
+        let n = count.min(64);
+        if n == 0 {
+            return 0;
+        }
+        let valid_mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        match self {
+            Self::U8Range {
+                col,
+                modality,
+                lo,
+                hi,
+            } => {
+                if *col == Structure3dColumnId::LicenseKind && !soa.has_explicit_license_column() {
+                    let src_lut = license_range_to_source_lut(*lo, *hi);
+                    let col_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
+                        [base_chain_idx..base_chain_idx + n];
+                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut)
+                        & modality.source_mask64(soa, base_chain_idx, n)
+                        & valid_mask;
+                }
+                let padded_col = soa.u8_column_padded(*col);
+                let simd_len = (padded_col.len().saturating_sub(base_chain_idx))
+                    .min(n.next_multiple_of(32).min(64));
+                crate::simd::eval_u8_range_mask64(
+                    &padded_col[base_chain_idx..base_chain_idx + simd_len],
+                    *lo,
+                    *hi,
+                ) & modality.source_mask64(soa, base_chain_idx, n)
+                    & valid_mask
+            }
+            Self::U8Lut { col, modality, lut } => {
+                if *col == Structure3dColumnId::LicenseKind && !soa.has_explicit_license_column() {
+                    let src_lut = license_lut_to_source_lut(lut);
+                    let col_slice = &soa.u8_column(Structure3dColumnId::SourceKind)
+                        [base_chain_idx..base_chain_idx + n];
+                    return crate::simd::eval_u8_lut_mask64(col_slice, &src_lut)
+                        & modality.source_mask64(soa, base_chain_idx, n)
+                        & valid_mask;
+                }
+                let col_slice = &soa.u8_column(*col)[base_chain_idx..base_chain_idx + n];
+                crate::simd::eval_u8_lut_mask64(col_slice, lut)
+                    & modality.source_mask64(soa, base_chain_idx, n)
+                    & valid_mask
+            }
+            Self::ResolutionRange {
+                lo_hundredths,
+                hi_hundredths,
+            } => {
+                let res_slice = &soa.resolution_hundredths()[base_chain_idx..base_chain_idx + n];
+                let lo = (*lo_hundredths).max(1);
+                let hi = *hi_hundredths;
+                let mut mask = 0u64;
+                for (i, &r) in res_slice.iter().enumerate() {
+                    if r >= lo && r <= hi {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            Self::ResolutionIntervals(ivs) => {
+                let res_slice = &soa.resolution_hundredths()[base_chain_idx..base_chain_idx + n];
+                let mut mask = 0u64;
+                for (i, &r) in res_slice.iter().enumerate() {
+                    if r != 0 && ivs.iter().any(|&(lo, hi)| r >= lo && r <= hi) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            Self::ConfCountRange { lo, hi } => {
+                let conf_slice = &soa.conf_counts()[base_chain_idx..base_chain_idx + n];
+                let mut mask = 0u64;
+                for (i, &c) in conf_slice.iter().enumerate() {
+                    if c >= *lo && c <= *hi {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            Self::ConfCountIntervals(ivs) => {
+                let conf_slice = &soa.conf_counts()[base_chain_idx..base_chain_idx + n];
+                let mut mask = 0u64;
+                for (i, &c) in conf_slice.iter().enumerate() {
+                    if ivs.iter().any(|&(lo, hi)| c >= lo && c <= hi) {
+                        mask |= 1u64 << i;
+                    }
+                }
+                mask
+            }
+            Self::AlwaysFalse => 0,
+        }
+    }
+}
+
+/// Zero-copy view over the Section 4 Cofactor & Ligand Contact Sub-Arena (`PV3DCOF1`, `INV-P3D-COFACTOR-CONTACT-INDEX-4`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CofactorSubArenaView<'a> {
+    pub(super) present: bool,
+    pub(super) cofactor_codes: &'a [CofactorCode],
+    cofactor_bitmap_offsets: &'a [u32],
+    pub(super) contact_chain_ids: &'a [u32],
+    chain_cofactor_offsets: &'a [u32],
+    chain_pos_offsets: &'a [u32],
+    chain_cofactor_ids: &'a [u16],
+    chain_contact_positions: &'a [u16],
+    cofactor_bitmap_arena: &'a [u8],
+}
+
+impl<'a> CofactorSubArenaView<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            present: false,
+            cofactor_codes: &[],
+            cofactor_bitmap_offsets: &[],
+            contact_chain_ids: &[],
+            chain_cofactor_offsets: &[],
+            chain_pos_offsets: &[],
+            chain_cofactor_ids: &[],
+            chain_contact_positions: &[],
+            cofactor_bitmap_arena: &[],
+        }
+    }
+
+    fn take_pod_slice<T: bytemuck::Pod>(
+        sub_bytes: &'a [u8],
+        cursor: &mut usize,
+        count: usize,
+    ) -> Option<&'a [T]> {
+        let byte_len = count.checked_mul(core::mem::size_of::<T>())?;
+        let start = *cursor;
+        let end = start.checked_add(byte_len)?;
+        *cursor = end;
+        let bytes = sub_bytes.get(start..end)?;
+        if bytes.is_empty() {
+            Some(&[])
+        } else {
+            bytemuck::try_cast_slice(bytes).ok()
+        }
+    }
+
+    fn slice_sub_arena(
+        sub_bytes: &'a [u8],
+    ) -> Option<(Self, &'a RawCofactorSubArenaHeader, usize)> {
+        let hdr_size = core::mem::size_of::<RawCofactorSubArenaHeader>();
+        let hdr: &RawCofactorSubArenaHeader =
+            bytemuck::try_from_bytes(sub_bytes.get(..hdr_size)?).ok()?;
+        if hdr.magic != PV3D_COFACTOR_MAGIC {
+            return None;
+        }
+
+        let num_cofactors = hdr.num_cofactors as usize;
+        let num_contact_chains = hdr.num_contact_chains as usize;
+        let total_chain_cofactors = hdr.total_chain_cofactors as usize;
+        let total_contact_positions = hdr.total_contact_positions as usize;
+        let bitmap_arena_byte_len = hdr.bitmap_arena_byte_len as usize;
+
+        let mut cursor = hdr_size;
+        let cofactor_codes =
+            Self::take_pod_slice::<CofactorCode>(sub_bytes, &mut cursor, num_cofactors)?;
+        let cofactor_bitmap_offsets =
+            Self::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_cofactors.checked_add(1)?)?;
+        let contact_chain_ids =
+            Self::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_contact_chains)?;
+        let chain_cofactor_offsets = Self::take_pod_slice::<u32>(
+            sub_bytes,
+            &mut cursor,
+            num_contact_chains.checked_add(1)?,
+        )?;
+        let chain_pos_offsets = Self::take_pod_slice::<u32>(
+            sub_bytes,
+            &mut cursor,
+            num_contact_chains.checked_add(1)?,
+        )?;
+        let chain_cofactor_ids =
+            Self::take_pod_slice::<u16>(sub_bytes, &mut cursor, total_chain_cofactors)?;
+        let chain_contact_positions =
+            Self::take_pod_slice::<u16>(sub_bytes, &mut cursor, total_contact_positions)?;
+        let cofactor_bitmap_arena =
+            Self::take_pod_slice::<u8>(sub_bytes, &mut cursor, bitmap_arena_byte_len)?;
+        let aligned_cursor = (cursor.checked_add(63)?) & !63;
+        if sub_bytes.len() != cursor && sub_bytes.len() != aligned_cursor {
+            return None;
+        }
+
+        Some((
+            Self {
+                present: true,
+                cofactor_codes,
+                cofactor_bitmap_offsets,
+                contact_chain_ids,
+                chain_cofactor_offsets,
+                chain_pos_offsets,
+                chain_cofactor_ids,
+                chain_contact_positions,
+                cofactor_bitmap_arena,
+            },
+            hdr,
+            cursor,
+        ))
+    }
+
+    fn is_monotonic_offsets(offsets: &[u32], expected_total: u32) -> bool {
+        offsets.first().copied() == Some(0)
+            && offsets.last().copied() == Some(expected_total)
+            && offsets.windows(2).all(|w| w[0] <= w[1])
+    }
+
+    /// Zero-copy $O(1)$ slice constructor over a pre-validated `PV3DCOF1` sub-arena (`INV-P3D-VALIDATED-VIEW-O1`).
+    #[inline]
+    #[must_use]
+    pub fn from_validated_sub_slice(
+        sub_bytes: &'a [u8],
+        expected_num_chains: usize,
+    ) -> Option<Self> {
+        let (view, _, _) = Self::slice_sub_arena(sub_bytes)?;
+        if view
+            .contact_chain_ids
+            .last()
+            .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+        {
+            return None;
+        }
+        Some(view)
+    }
+
+    #[must_use]
+    pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        let (view, hdr, cursor) = Self::slice_sub_arena(sub_bytes)?;
+        let num_cofactors = hdr.num_cofactors as usize;
+        if !view.cofactor_codes.windows(2).all(|w| w[0] < w[1])
+            || !Self::is_monotonic_offsets(view.cofactor_bitmap_offsets, hdr.bitmap_arena_byte_len)
+            || !view.contact_chain_ids.windows(2).all(|w| w[0] < w[1])
+            || view
+                .contact_chain_ids
+                .last()
+                .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+            || !Self::is_monotonic_offsets(view.chain_cofactor_offsets, hdr.total_chain_cofactors)
+            || !Self::is_monotonic_offsets(view.chain_pos_offsets, hdr.total_contact_positions)
+            || view
+                .chain_cofactor_ids
+                .iter()
+                .any(|&cid| usize::from(cid) >= num_cofactors)
+            || !sub_bytes[cursor..].iter().all(|&b| b == 0)
+        {
+            return None;
+        }
+        Some(view)
+    }
+
+    /// Returns `true` iff a `PV3DCOF1` cofactor contact sub-arena is present in Section 4.
+    #[inline]
+    #[must_use]
+    pub const fn is_present(&self) -> bool {
+        self.present
+    }
+
+    /// Returns the exact count of chains in `.p3d` with at least one bound cofactor (`<= 4.5 Å`).
+    #[inline]
+    #[must_use]
+    pub const fn num_contact_chains(&self) -> u64 {
+        self.contact_chain_ids.len() as u64
+    }
+
+    /// Looks up the serialized `RoaringBitmap` byte slice of `P3dChainId`s binding `cofactor` in $O(\log K)$ time.
+    #[inline]
+    #[must_use]
+    pub fn cofactor_bitmap_bytes(&self, cofactor: CofactorCode) -> Option<&'a [u8]> {
+        let idx = self.cofactor_codes.binary_search(&cofactor).ok()?;
+        let start = self.cofactor_bitmap_offsets[idx] as usize;
+        let end = self.cofactor_bitmap_offsets[idx + 1] as usize;
+        self.cofactor_bitmap_arena.get(start..end)
+    }
+
+    /// Returns the exact zero-allocation chain cardinality (`Some(count)`) for `cofactor` when
+    /// `self.is_present()` (`Some(0)` if `cofactor` is absent from the sub-arena dictionary,
+    /// `None` if no `PV3DCOF1` sub-arena is present).
+    #[inline]
+    #[must_use]
+    pub fn cofactor_chain_cardinality(&self, cofactor: CofactorCode) -> Option<u64> {
+        if !self.present {
+            return None;
+        }
+        let Some(bytes) = self.cofactor_bitmap_bytes(cofactor) else {
+            return Some(0);
+        };
+        if bytes.is_empty() {
+            return Some(0);
+        }
+        crate::column_stats::roaring_serialized_cardinality_header_only(bytes).or_else(|| {
+            Some(
+                crate::column_stats::estimate_roaring_cardinality_from_byte_len(
+                    bytes.len() as u64,
+                    u64::MAX,
+                ),
+            )
+        })
+    }
+}
+
+/// Zero-copy view over the Section 4 Polymer Gap Sub-Arena (`PV3DGAP1`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct PolymerGapSubArenaView<'a> {
+    pub(super) present: bool,
+    pub(super) gap_chain_ids: &'a [u32],
+    gap_run_offsets: &'a [u32],
+    pub(super) gap_runs: &'a [PolymerGapRun],
+}
+
+impl<'a> PolymerGapSubArenaView<'a> {
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            present: false,
+            gap_chain_ids: &[],
+            gap_run_offsets: &[],
+            gap_runs: &[],
+        }
+    }
+
+    fn slice_sub_arena(
+        sub_bytes: &'a [u8],
+    ) -> Option<(Self, &'a RawPolymerGapSubArenaHeader, usize)> {
+        let hdr_size = core::mem::size_of::<RawPolymerGapSubArenaHeader>();
+        let hdr: &RawPolymerGapSubArenaHeader =
+            bytemuck::try_from_bytes(sub_bytes.get(..hdr_size)?).ok()?;
+        if hdr.magic != PV3D_GAP_MAGIC || hdr.reserved != [0; 3] {
+            return None;
+        }
+        let num_gapped = hdr.num_gapped_chains as usize;
+        let total_runs = hdr.total_gap_runs as usize;
+        let padded_len = hdr.padded_byte_len as usize;
+        let mut cursor = hdr_size;
+        let gap_chain_ids =
+            CofactorSubArenaView::take_pod_slice::<u32>(sub_bytes, &mut cursor, num_gapped)?;
+        let gap_run_offsets = CofactorSubArenaView::take_pod_slice::<u32>(
+            sub_bytes,
+            &mut cursor,
+            num_gapped.checked_add(1)?,
+        )?;
+        let gap_runs = CofactorSubArenaView::take_pod_slice::<PolymerGapRun>(
+            sub_bytes,
+            &mut cursor,
+            total_runs,
+        )?;
+        let aligned_cursor = (cursor.checked_add(63)?) & !63;
+        if padded_len != aligned_cursor || sub_bytes.len() != padded_len {
+            return None;
+        }
+        Some((
+            Self {
+                present: true,
+                gap_chain_ids,
+                gap_run_offsets,
+                gap_runs,
+            },
+            hdr,
+            cursor,
+        ))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_validated_sub_slice(
+        sub_bytes: &'a [u8],
+        expected_num_chains: usize,
+    ) -> Option<Self> {
+        let (view, _, _) = Self::slice_sub_arena(sub_bytes)?;
+        if view
+            .gap_chain_ids
+            .last()
+            .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+        {
+            return None;
+        }
+        Some(view)
+    }
+
+    #[must_use]
+    pub fn from_sub_slice(sub_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        let (view, hdr, cursor) = Self::slice_sub_arena(sub_bytes)?;
+        if !view.gap_chain_ids.windows(2).all(|w| w[0] < w[1])
+            || view
+                .gap_chain_ids
+                .last()
+                .is_some_and(|&max_id| (max_id as usize) >= expected_num_chains)
+            || !CofactorSubArenaView::is_monotonic_offsets(view.gap_run_offsets, hdr.total_gap_runs)
+            || view.gap_run_offsets.windows(2).any(|w| w[0] >= w[1])
+            || !sub_bytes[cursor..].iter().all(|&b| b == 0)
+        {
+            return None;
+        }
+        for k in 0..view.gap_chain_ids.len() {
+            let s = view.gap_run_offsets[k] as usize;
+            let e = view.gap_run_offsets[k + 1] as usize;
+            let slice = view.gap_runs.get(s..e)?;
+            if slice.first().is_some_and(|g| g.atom_idx == 0)
+                || !slice.windows(2).all(|w| w[0].atom_idx < w[1].atom_idx)
+            {
+                return None;
+            }
+        }
+        Some(view)
+    }
+}
+
+/// Zero-copy Structure-of-Arrays (`SoA`) view over the structural metadata columns in `.p3d` Section 4 (`INV-P3-SOA-3D`).
+#[derive(Copy, Clone, Debug)]
+pub struct SoaStructure3dView<'a> {
+    num_chains: usize,
+    u8_columns: [&'a [u8]; Structure3dColumnId::COUNT],
+    u8_columns_padded: [&'a [u8]; Structure3dColumnId::COUNT],
+    has_explicit_license_col: bool,
+    resolution_hundredths: &'a [u16],
+    conf_counts: &'a [u16],
+    pub(super) cofactors: CofactorSubArenaView<'a>,
+    polymer_gaps: PolymerGapSubArenaView<'a>,
+    column_stats: Option<&'a crate::column_stats::P3dColumnStats>,
+}
+
+impl<'a> SoaStructure3dView<'a> {
+    /// Returns an empty `SoaStructure3dView` (`num_chains == 0`) with zero-length slices.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            num_chains: 0,
+            u8_columns: [&[]; Structure3dColumnId::COUNT],
+            u8_columns_padded: [&[]; Structure3dColumnId::COUNT],
+            has_explicit_license_col: false,
+            resolution_hundredths: &[],
+            conf_counts: &[],
+            cofactors: CofactorSubArenaView::empty(),
+            polymer_gaps: PolymerGapSubArenaView::empty(),
+            column_stats: None,
+        }
+    }
+
+    /// Parses and validates a zero-copy [`SoaStructure3dView`] from `section_bytes`.
+    ///
+    /// Supports the 7-column `SoaStructure3dView` layout (`license_col_offset != 0`),
+    /// optional Cofactor Sub-Arena (`cofactor_arena_offset != 0`), and legacy 6-column `.p3d`
+    /// vaults (`license_col_offset == 0`) with zero migration.
+    #[must_use]
+    pub fn from_bytes(section_bytes: &'a [u8], expected_num_chains: usize) -> Option<Self> {
+        Self::parse_bytes(section_bytes, expected_num_chains, true)
+    }
+
+    /// Zero-copy $O(1)$ constructor over a pre-validated Section 1 / Section 4 `SoaStructure3dView`
+    /// byte slice (`INV-P3D-VALIDATED-VIEW-O1`).
+    ///
+    /// Preserves all $O(1)$ header and column slice bounds checks while skipping the five
+    /// $O(N_{\text{contacts}})$ CSR monotonicity and padding scans in [`CofactorSubArenaView`]
+    /// that were already verified at `StructureVaultReader::open` time.
+    #[inline]
+    #[must_use]
+    pub fn from_validated_bytes(
+        section_bytes: &'a [u8],
+        expected_num_chains: usize,
+    ) -> Option<Self> {
+        Self::parse_bytes(section_bytes, expected_num_chains, false)
+    }
+
+    fn parse_bytes(
+        section_bytes: &'a [u8],
+        expected_num_chains: usize,
+        full_cofactor_validation: bool,
+    ) -> Option<Self> {
+        let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>();
+        if section_bytes.len() < hdr_size {
+            return None;
+        }
+        let hdr: &RawSoaStructure3dHeader =
+            bytemuck::try_from_bytes(&section_bytes[..hdr_size]).ok()?;
+        if hdr.magic != PV3D_SOA_MAGIC {
+            return None;
+        }
+        if usize::try_from(hdr.num_chains).ok()? != expected_num_chains {
+            return None;
+        }
+
+        let u8_padded_len = aligned_p3d_u8_col_byte_len(expected_num_chains);
+        let mut u8_columns = [&[][..]; Structure3dColumnId::COUNT];
+        let mut u8_columns_padded = [&[][..]; Structure3dColumnId::COUNT];
+        for (i, &off) in hdr.u8_col_offsets.iter().enumerate() {
+            let start = off as usize;
+            let end = start.checked_add(expected_num_chains)?;
+            let padded_end = start.checked_add(u8_padded_len)?;
+            u8_columns[i] = section_bytes.get(start..end)?;
+            u8_columns_padded[i] = section_bytes.get(start..padded_end)?;
+        }
+
+        let has_explicit_license_col = hdr.license_col_offset != 0;
+        let lic_idx = Structure3dColumnId::LicenseKind.as_usize();
+        if has_explicit_license_col {
+            let start = hdr.license_col_offset as usize;
+            let end = start.checked_add(expected_num_chains)?;
+            let padded_end = start.checked_add(u8_padded_len)?;
+            u8_columns[lic_idx] = section_bytes.get(start..end)?;
+            u8_columns_padded[lic_idx] = section_bytes.get(start..padded_end)?;
+        }
+
+        let u16_byte_len = expected_num_chains.checked_mul(core::mem::size_of::<u16>())?;
+        let res_start = hdr.resolution_offset as usize;
+        let res_end = res_start.checked_add(u16_byte_len)?;
+        let res_bytes = section_bytes.get(res_start..res_end)?;
+        let resolution_hundredths: &[u16] = if res_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(res_bytes).ok()?
+        };
+
+        let conf_start = hdr.conf_count_offset as usize;
+        let conf_end = conf_start.checked_add(u16_byte_len)?;
+        let conf_bytes = section_bytes.get(conf_start..conf_end)?;
+        let conf_counts: &[u16] = if conf_bytes.is_empty() {
+            &[]
+        } else {
+            bytemuck::try_cast_slice(conf_bytes).ok()?
+        };
+
+        let stats_size = core::mem::size_of::<RawP3dColumnStats>();
+        let (cofactors, polymer_gaps, tail_offset) = Self::parse_optional_sub_arenas(
+            section_bytes,
+            hdr,
+            expected_num_chains,
+            has_explicit_license_col,
+            full_cofactor_validation,
+        )?;
+        let tail_len = section_bytes.len().checked_sub(tail_offset)?;
+        if !is_valid_soa_section4_tail_len(tail_len) {
+            return None;
+        }
+        let column_stats = if tail_len == stats_size {
+            let stats_bytes = section_bytes.get(tail_offset..section_bytes.len())?;
+            let raw_stats: &'a RawP3dColumnStats = bytemuck::try_from_bytes(stats_bytes).ok()?;
+            Some(&raw_stats.stats)
+        } else {
+            None
+        };
+
+        Some(Self {
+            num_chains: expected_num_chains,
+            u8_columns,
+            u8_columns_padded,
+            has_explicit_license_col,
+            resolution_hundredths,
+            conf_counts,
+            cofactors,
+            polymer_gaps,
+            column_stats,
+        })
+    }
+
+    fn parse_optional_sub_arenas(
+        section_bytes: &'a [u8],
+        hdr: &RawSoaStructure3dHeader,
+        expected_num_chains: usize,
+        has_explicit_license_col: bool,
+        full_sub_arena_validation: bool,
+    ) -> Option<(CofactorSubArenaView<'a>, PolymerGapSubArenaView<'a>, usize)> {
+        let (cofactors, after_cofactor) = if hdr.cofactor_arena_offset != 0 {
+            let cof_start = hdr.cofactor_arena_offset as usize;
+            let cof_len = hdr.cofactor_index_byte_len as usize;
+            let expected_soa_len = expected_soa_structure3d_byte_len(expected_num_chains);
+            let cof_end = cof_start.checked_add(cof_len)?;
+            if cof_start != expected_soa_len || cof_len == 0 {
+                return None;
+            }
+            let sub_slice = section_bytes.get(cof_start..cof_end)?;
+            let view = if full_sub_arena_validation {
+                CofactorSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+            } else {
+                CofactorSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            };
+            (view, cof_end)
+        } else {
+            if hdr.cofactor_index_byte_len != 0 {
+                return None;
+            }
+            let base_end = if has_explicit_license_col {
+                expected_soa_structure3d_byte_len(expected_num_chains)
+            } else {
+                expected_legacy_soa_structure3d_byte_len(expected_num_chains)
+            };
+            (CofactorSubArenaView::default(), base_end)
+        };
+
+        let (polymer_gaps, tail_offset) = if hdr.gap_arena_offset != 0 {
+            let gap_start = hdr.gap_arena_offset as usize;
+            if gap_start != after_cofactor || !gap_start.is_multiple_of(64) {
+                return None;
+            }
+            let gap_hdr_size = core::mem::size_of::<RawPolymerGapSubArenaHeader>();
+            let gap_hdr: &RawPolymerGapSubArenaHeader =
+                bytemuck::try_from_bytes(section_bytes.get(gap_start..gap_start + gap_hdr_size)?)
+                    .ok()?;
+            let gap_len = gap_hdr.padded_byte_len as usize;
+            if gap_len == 0 || !gap_len.is_multiple_of(64) {
+                return None;
+            }
+            let gap_end = gap_start.checked_add(gap_len)?;
+            let sub_slice = section_bytes.get(gap_start..gap_end)?;
+            let view = if full_sub_arena_validation {
+                PolymerGapSubArenaView::from_sub_slice(sub_slice, expected_num_chains)?
+            } else {
+                PolymerGapSubArenaView::from_validated_sub_slice(sub_slice, expected_num_chains)?
+            };
+            (view, gap_end)
+        } else {
+            (PolymerGapSubArenaView::default(), after_cofactor)
+        };
+
+        Some((cofactors, polymer_gaps, tail_offset))
+    }
+
+    /// Returns the zero-copy persisted [`crate::column_stats::P3dColumnStats`] if present in
+    /// `.p3d` Section 4 (`ChainMetadataArena`, `INV-EXACT-INGEST-COLUMN-STATS`).
+    #[inline]
+    #[must_use]
+    pub const fn column_stats(&self) -> Option<&'a crate::column_stats::P3dColumnStats> {
+        self.column_stats
+    }
+
+    /// Returns `true` when Section 4 contains a `PV3DGAP1` Polymer Gap Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub const fn has_polymer_gap_sub_arena(&self) -> bool {
+        self.polymer_gaps.present
+    }
+
+    /// Returns the sorted `P3dChainId` (`u32`) list of all chains with internal polymer/peptide breaks.
+    #[inline]
+    #[must_use]
+    pub const fn gap_chain_ids(&self) -> &'a [u32] {
+        self.polymer_gaps.gap_chain_ids
+    }
+
+    /// Looks up the zero-copy sorted [`PolymerGapRun`] slice for `chain_idx` in $O(\log N_{\text{gapped}})$ time
+    /// (`&[]` when `chain_idx` is 100% contiguous).
+    #[inline]
+    #[must_use]
+    pub fn chain_gap_runs(&self, chain_idx: usize) -> &'a [PolymerGapRun] {
+        if !self.polymer_gaps.present {
+            return &[];
+        }
+        let Ok(chain_u32) = u32::try_from(chain_idx) else {
+            return &[];
+        };
+        let Ok(pos) = self.polymer_gaps.gap_chain_ids.binary_search(&chain_u32) else {
+            return &[];
+        };
+        let start = self.polymer_gaps.gap_run_offsets[pos] as usize;
+        let end = self.polymer_gaps.gap_run_offsets[pos + 1] as usize;
+        self.polymer_gaps.gap_runs.get(start..end).unwrap_or(&[])
+    }
+
+    /// Returns `true` when Section 4 contains a `PV3DCOF1` Cofactor & Ligand Contact Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub const fn has_cofactor_sub_arena(&self) -> bool {
+        self.cofactors.present
+    }
+
+    /// Returns the zero-copy [`CofactorSubArenaView`] for Section 4 (`PV3DCOF1`).
+    #[inline]
+    #[must_use]
+    pub const fn cofactor_sub_arena(&self) -> CofactorSubArenaView<'a> {
+        self.cofactors
+    }
+
+    /// Returns the sorted `P3dChainId` (`u32`) list of all chains that have at least one bound cofactor.
+    #[inline]
+    #[must_use]
+    pub const fn contact_chain_ids(&self) -> &'a [u32] {
+        self.cofactors.contact_chain_ids
+    }
+
+    /// Returns the sorted dictionary of distinct [`CofactorCode`]s present in the vault.
+    #[inline]
+    #[must_use]
+    pub const fn cofactor_codes(&self) -> &'a [CofactorCode] {
+        self.cofactors.cofactor_codes
+    }
+
+    /// Looks up the serialized `RoaringBitmap` byte slice of `P3dChainId`s binding `cofactor` in $O(\log K)$ time.
+    #[inline]
+    #[must_use]
+    pub fn cofactor_bitmap_bytes(&self, cofactor: CofactorCode) -> Option<&'a [u8]> {
+        self.cofactors.cofactor_bitmap_bytes(cofactor)
+    }
+
+    /// Returns the sorted [`CofactorCode`]s bound within `<= 4.5 Å` of `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactors(&self, chain_idx: usize) -> Vec<CofactorCode> {
+        let Ok(chain_u32) = u32::try_from(chain_idx) else {
+            return Vec::new();
+        };
+        let Ok(pos) = self.cofactors.contact_chain_ids.binary_search(&chain_u32) else {
+            return Vec::new();
+        };
+        let start = self.cofactors.chain_cofactor_offsets[pos] as usize;
+        let end = self.cofactors.chain_cofactor_offsets[pos + 1] as usize;
+        self.cofactors.chain_cofactor_ids[start..end]
+            .iter()
+            .filter_map(|&cid| self.cofactors.cofactor_codes.get(usize::from(cid)).copied())
+            .collect()
+    }
+
+    /// Returns the sorted 0-based chain residue positions within `<= 4.5 Å` of any bound cofactor in `chain_idx`.
+    #[inline]
+    #[must_use]
+    pub fn chain_cofactor_contact_positions(&self, chain_idx: usize) -> &'a [u16] {
+        let Ok(chain_u32) = u32::try_from(chain_idx) else {
+            return &[];
+        };
+        let Ok(pos) = self.cofactors.contact_chain_ids.binary_search(&chain_u32) else {
+            return &[];
+        };
+        let start = self.cofactors.chain_pos_offsets[pos] as usize;
+        let end = self.cofactors.chain_pos_offsets[pos + 1] as usize;
+        &self.cofactors.chain_contact_positions[start..end]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn num_chains(&self) -> usize {
+        self.num_chains
+    }
+
+    /// Returns `true` when Section 4 contains an explicit `LicenseKind` `u8` column (`license_col_offset != 0`).
+    #[inline]
+    #[must_use]
+    pub const fn has_explicit_license_column(&self) -> bool {
+        self.has_explicit_license_col
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn u8_column(&self, id: Structure3dColumnId) -> &'a [u8] {
+        self.u8_columns[id.as_usize()]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn u8_column_padded(&self, id: Structure3dColumnId) -> &'a [u8] {
+        self.u8_columns_padded[id.as_usize()]
+    }
+
+    /// Evaluates a conjunction of [`CompiledStructure3dPredicate`]s across up to 64 contiguous chains
+    /// starting at `base_chain_idx` using AVX2 32-wide range comparisons (`eval_u8_range_mask64`),
+    /// short-circuiting as soon as the 64-chain bitmask becomes `0` (`INV-P3-SOA-3D`).
+    #[inline]
+    #[must_use]
+    pub fn evaluate_chunk64(
+        &self,
+        preds: &[CompiledStructure3dPredicate],
+        base_chain_idx: usize,
+        count: usize,
+    ) -> u64 {
+        let n = count.min(64);
+        if n == 0 {
+            return 0;
+        }
+        let mut mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        for cp in preds {
+            mask &= cp.evaluate_soa_chunk64(self, base_chain_idx, n);
+            if mask == 0 {
+                return 0;
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolution_hundredths(&self) -> &'a [u16] {
+        self.resolution_hundredths
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn conf_counts(&self) -> &'a [u16] {
+        self.conf_counts
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn mean_plddt_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::MeanPlddt.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn min_plddt_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::MinPlddt.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn source_kind(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::SourceKind.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn source(&self, chain_idx: usize) -> Option<StructureSource> {
+        StructureSource::from_u8(self.source_kind(chain_idx))
+    }
+
+    /// Returns `Some(mean_plddt)` (`0..=100`) strictly when `chain_idx` belongs to a predicted
+    /// dataset (`!src.is_experimental()`) with an annotated `pLDDT` score (`<= 100`).
+    #[inline]
+    #[must_use]
+    pub const fn predicted_mean_plddt_at(&self, chain_idx: usize) -> Option<u8> {
+        match self.source(chain_idx) {
+            Some(src) if !src.is_experimental() => {
+                decode_predicted_plddt_q(self.mean_plddt_q(chain_idx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(min_plddt)` (`0..=100`) strictly when `chain_idx` belongs to a predicted
+    /// dataset (`!src.is_experimental()`) with an annotated `pLDDT` score (`<= 100`).
+    #[inline]
+    #[must_use]
+    pub const fn predicted_min_plddt_at(&self, chain_idx: usize) -> Option<u8> {
+        match self.source(chain_idx) {
+            Some(src) if !src.is_experimental() => {
+                decode_predicted_plddt_q(self.min_plddt_q(chain_idx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(mean_bfactor_h)` (`1..=255` half-steps) strictly when `chain_idx` belongs to
+    /// an experimental dataset (`src.is_experimental()`) with positive $B$-factor annotations.
+    #[inline]
+    #[must_use]
+    pub const fn experimental_mean_bfactor_half_at(&self, chain_idx: usize) -> Option<u8> {
+        match self.source(chain_idx) {
+            Some(src) if src.is_experimental() => {
+                let q = self.mean_plddt_q(chain_idx);
+                if q == 0 { None } else { Some(q) }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(max_bfactor_h)` (`1..=255` half-steps) strictly when `chain_idx` belongs to
+    /// an experimental dataset (`src.is_experimental()`) with positive $B$-factor annotations.
+    #[inline]
+    #[must_use]
+    pub const fn experimental_max_bfactor_half_at(&self, chain_idx: usize) -> Option<u8> {
+        match self.source(chain_idx) {
+            Some(src) if src.is_experimental() => {
+                let q = self.min_plddt_q(chain_idx);
+                if q == 0 { None } else { Some(q) }
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(mean_b_factor_ang_sq)` (`0.5..=127.5 Å²`) strictly on experimental chains
+    /// with positive Debye-Waller $B$-factors (`None` on predicted and Solution NMR `0` chains).
+    #[inline]
+    #[must_use]
+    pub fn experimental_mean_bfactor_at(&self, chain_idx: usize) -> Option<f32> {
+        self.experimental_mean_bfactor_half_at(chain_idx)
+            .and_then(dequantize_experimental_bfactor_half)
+    }
+
+    /// Returns `Some(max_b_factor_ang_sq)` (`0.5..=127.5 Å²`) strictly on experimental chains
+    /// with positive Debye-Waller $B$-factors (`None` on predicted and Solution NMR `0` chains).
+    #[inline]
+    #[must_use]
+    pub fn experimental_max_bfactor_at(&self, chain_idx: usize) -> Option<f32> {
+        self.experimental_max_bfactor_half_at(chain_idx)
+            .and_then(dequantize_experimental_bfactor_half)
+    }
+
+    /// Aggregates per-source chain counts in a single contiguous byte-array pass over
+    /// `Structure3dColumnId::SourceKind`, ordered deterministically by descending `chain_count`
+    /// and tie-broken by [`StructureSource::priority_rank`].
+    #[must_use]
+    pub fn summarize_sources(&self) -> Vec<crate::types::StructureSourceSummaryDto> {
+        let mut counts = [0u64; 256];
+        for &b in self.u8_columns[Structure3dColumnId::SourceKind.as_usize()] {
+            counts[b as usize] += 1;
+        }
+        let mut out = Vec::new();
+        for src in StructureSource::ALL {
+            let cnt = counts[src.as_u8() as usize];
+            if cnt > 0 {
+                out.push((
+                    src,
+                    crate::types::StructureSourceSummaryDto::from_source(
+                        src,
+                        src.default_license_kind(),
+                        cnt,
+                    ),
+                ));
+            }
+        }
+        out.sort_by(|(sa, a), (sb, b)| {
+            b.chain_count
+                .cmp(&a.chain_count)
+                .then_with(|| sa.priority_rank().cmp(&sb.priority_rank()))
+        });
+        out.into_iter().map(|(_, dto)| dto).collect()
+    }
+
+    /// Aggregates per-license chain counts in a single contiguous byte-array pass over
+    /// `Structure3dColumnId::LicenseKind` (or derives them in $O(1)$ across `StructureSource::ALL`
+    /// from [`Self::summarize_sources`] when `has_explicit_license_col` is false).
+    #[must_use]
+    pub fn summarize_licenses(&self) -> Vec<(LicenseKind, u64)> {
+        let mut counts = [0u64; 256];
+        if self.has_explicit_license_col {
+            let lic_col = self.u8_columns[Structure3dColumnId::LicenseKind.as_usize()];
+            let src_col = self.u8_columns[Structure3dColumnId::SourceKind.as_usize()];
+            for (&raw_lic, &raw_src) in lic_col.iter().zip(src_col.iter()) {
+                let effective = if raw_lic != 0 {
+                    raw_lic
+                } else {
+                    StructureSource::from_u8(raw_src)
+                        .unwrap_or(StructureSource::Custom)
+                        .default_license_kind()
+                        .as_u8()
+                };
+                counts[usize::from(effective)] += 1;
+            }
+        } else {
+            for dto in self.summarize_sources() {
+                counts[usize::from(dto.license_kind.as_u8())] += dto.chain_count;
+            }
+        }
+        let mut out = Vec::new();
+        for lic in LicenseKind::ALL {
+            let cnt = counts[usize::from(lic.as_u8())];
+            if cnt > 0 {
+                out.push((lic, cnt));
+            }
+        }
+        out
+    }
+
+    /// Returns the raw `LicenseKind` discriminant (`1..=255`) for `chain_idx`, transparently
+    /// deriving from `source_kind` on legacy 6-column `.p3d` vaults (`license_col_offset == 0`).
+    #[inline]
+    #[must_use]
+    pub const fn license_kind_raw(&self, chain_idx: usize) -> u8 {
+        if self.has_explicit_license_col {
+            let raw = self.u8_columns[Structure3dColumnId::LicenseKind.as_usize()][chain_idx];
+            if raw != 0 {
+                return raw;
+            }
+        }
+        match self.source(chain_idx) {
+            Some(src) => src.default_license_kind().as_u8(),
+            None => 0,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn license_kind(&self, chain_idx: usize) -> Option<LicenseKind> {
+        LicenseKind::from_raw(self.license_kind_raw(chain_idx))
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn helix_pct_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::HelixPct.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn sheet_pct_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::SheetPct.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn coil_pct_q(&self, chain_idx: usize) -> u8 {
+        self.u8_columns[Structure3dColumnId::CoilPct.as_usize()][chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn secondary_structure_pcts(&self, chain_idx: usize) -> (f32, f32, f32) {
+        (
+            f32::from(self.helix_pct_q(chain_idx)) * 0.5,
+            f32::from(self.sheet_pct_q(chain_idx)) * 0.5,
+            f32::from(self.coil_pct_q(chain_idx)) * 0.5,
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolution_hundredths_at(&self, chain_idx: usize) -> u16 {
+        self.resolution_hundredths[chain_idx]
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolution(&self, chain_idx: usize) -> Option<ExperimentalResolution> {
+        ExperimentalResolution::from_hundredths(self.resolution_hundredths[chain_idx])
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn conf_count(&self, chain_idx: usize) -> u16 {
+        self.conf_counts[chain_idx]
+    }
+}

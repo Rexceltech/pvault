@@ -1,6 +1,4 @@
-use super::super::chain_eval::{
-    ContextualMotifContext, evaluate_mature_buffer_and_boundary_caps, partition_chain_motifs,
-};
+use super::super::chain_eval::{ContextualMotifContext, partition_chain_motifs};
 use super::super::projection::{
     AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
 };

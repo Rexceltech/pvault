@@ -1,4 +1,4 @@
-use super::super::chain_eval::{ContextualMotifContext, scan_and_partition_chain_motifs};
+use super::super::chain_eval::ContextualMotifContext;
 use super::super::diagnostics::{ChainDiagnosticsInput, build_single_chain_diagnostics};
 use super::super::projection::{
     AtomConstructProjection, AtomEvolutionaryPriorInput, build_atom_evolutionary_priors_with_input,
@@ -646,7 +646,7 @@ fn wave5_nifq_mofes_hint_and_conserved_cys_local_knuckle_promotion() {
     .bytes()
     .filter_map(Residue::from_ascii)
     .collect();
-    let nifq_motifs = super::super::chain_eval::scan_and_partition_chain_motifs(
+    let nifq_motifs = scan_and_partition_chain_motifs(
         &nifq_seq,
         ConstructCompartmentIntent::Cytosolic,
         false,

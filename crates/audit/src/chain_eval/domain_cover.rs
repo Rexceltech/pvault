@@ -1,0 +1,579 @@
+//! Non-Overlapping Multi-Domain Cover Selection, Window Clamping, and Clade/Epistasis Evaluation.
+
+use super::ChainEvolutionaryAnd3dExtras;
+use crate::dto::{ConstructAuditQuery, ConstructColumnViolationDto, ConstructDefectKind};
+use pvault_core::epistasis::{
+    ColumnEpistasisReport, ConstructFitnessSummary, EpistasisGatingMode, MutationalEffectClass,
+};
+use pvault_core::types::{CentroidCol0, ClusterId, ConstructDefect, ConstructPos1, Residue};
+use pvault_query::colabfold::ParsedFastaChain;
+use pvault_query::reader::search::{TransitiveClusterHit, spans1_overlap};
+use pvault_query::reader::{
+    CladeConservationProfile, ConstructViolationEvalSpec, HoistedClusterEpistasisTable,
+    VaultViewportExt, evaluate_construct_domain_violations,
+    project_model_atom_contacts_to_centroid_cols,
+};
+use pvault_query::service::discovery::PrecomputedCluster3d;
+use pvault_storage::backend::VaultStorage;
+
+const MIN_PARENT_FITNESS_IDENTITY_PCT: f32 = 90.0;
+const MAX_AUDITED_DOMAIN_HITS: usize = 8;
+
+pub(super) fn select_non_overlapping_domain_cover(
+    cluster_hits: &[TransitiveClusterHit],
+) -> Vec<&TransitiveClusterHit> {
+    let Some(first) = cluster_hits.first() else {
+        return Vec::new();
+    };
+    let mut cover = Vec::with_capacity(cluster_hits.len().min(MAX_AUDITED_DOMAIN_HITS));
+    cover.push(first);
+    for hit in &cluster_hits[1..] {
+        if cover.len() >= MAX_AUDITED_DOMAIN_HITS {
+            break;
+        }
+        if hit.query_span.len() < 15 {
+            continue;
+        }
+        let cand_span = hit.query_span;
+        if !cover
+            .iter()
+            .any(|c| spans1_overlap(c.query_span, cand_span, 10))
+        {
+            cover.push(hit);
+        }
+    }
+    cover
+}
+
+const MAX_DOMAIN_WINDOW_FLANK_SLACK: usize = 4;
+
+pub(crate) fn compute_domain_cover_windows(
+    cover: &[&TransitiveClusterHit],
+    seq_len: usize,
+) -> Vec<(usize, usize)> {
+    if cover.is_empty() {
+        return Vec::new();
+    }
+    let mut indexed: Vec<(usize, usize, usize, usize, usize)> = cover
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| {
+            let s0 = usize::from(h.query_span.start_1based() - 1).min(seq_len);
+            let e0 = usize::from(h.query_span.end_1based()).min(seq_len).max(s0);
+            let left_slack =
+                usize::from(h.centroid_span.start_1based() - 1).min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
+            let right_slack =
+                usize::from(h.centroid_len.saturating_sub(h.centroid_span.end_1based()))
+                    .min(MAX_DOMAIN_WINDOW_FLANK_SLACK);
+            (idx, s0, e0, left_slack, right_slack)
+        })
+        .collect();
+    indexed.sort_unstable_by_key(|&(_, s0, e0, _, _)| (s0, e0));
+
+    let n = indexed.len();
+    let mut cuts = vec![0usize; n + 1];
+    cuts[n] = seq_len;
+    for i in 1..n {
+        let (_, prev_s0, prev_e0, _, _) = indexed[i - 1];
+        let (_, next_s0, next_e0, _, _) = indexed[i];
+        let lo = prev_s0.min(next_e0);
+        let hi = prev_e0.max(next_s0).max(lo);
+        let mid = usize::midpoint(prev_e0, next_s0);
+        cuts[i] = mid.clamp(lo, hi).max(cuts[i - 1]).min(seq_len);
+    }
+
+    let mut windows = vec![(0usize, seq_len); n];
+    for i in 0..n {
+        let (orig_idx, s0, e0, left_slack, right_slack) = indexed[i];
+        let left_bound = cuts[i];
+        let right_bound = cuts[i + 1];
+        let win_s0 = s0.saturating_sub(left_slack).clamp(left_bound, right_bound);
+        let win_e0 = e0.saturating_add(right_slack).clamp(win_s0, right_bound);
+        windows[orig_idx] = (win_s0, win_e0);
+    }
+    windows
+}
+
+fn merge_window_violations(
+    acc: &mut Vec<ConstructColumnViolationDto>,
+    incoming: Vec<ConstructColumnViolationDto>,
+) {
+    for v in incoming {
+        if let Some(qpos) = v.query_pos_1based
+            && let Some(existing) = acc
+                .iter_mut()
+                .find(|ex| ex.query_pos_1based == Some(qpos) && ex.defect_kind == v.defect_kind)
+        {
+            if v.severity_tier < existing.severity_tier {
+                *existing = v;
+            }
+            continue;
+        }
+        acc.push(v);
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct MultiDomainFitnessAccumulator {
+    pub(crate) summary: ConstructFitnessSummary,
+    worst_mutated_tier: Option<MutationalEffectClass>,
+}
+
+impl MultiDomainFitnessAccumulator {
+    pub(crate) fn push(&mut self, win_fit: ConstructFitnessSummary) {
+        self.summary.mutated_positions = self
+            .summary
+            .mutated_positions
+            .saturating_add(win_fit.mutated_positions);
+        self.summary.delta_e_indep += win_fit.delta_e_indep;
+        self.summary.delta_e_epistatic += win_fit.delta_e_epistatic;
+        self.summary.delta_e_total += win_fit.delta_e_total;
+        if win_fit.mutated_positions > 0
+            || win_fit.effect_class == MutationalEffectClass::Destabilizing
+        {
+            self.worst_mutated_tier = Some(
+                self.worst_mutated_tier
+                    .map_or(win_fit.effect_class, |prev| prev.min(win_fit.effect_class)),
+            );
+        }
+        let global_tier = MutationalEffectClass::from_delta_e(self.summary.delta_e_total);
+        self.summary.effect_class = self
+            .worst_mutated_tier
+            .map_or(global_tier, |worst| global_tier.min(worst));
+    }
+}
+
+struct WindowViolationEvalArgs<'a> {
+    centroid_res: &'a [Residue],
+    window_res: &'a [Residue],
+    win_s0: usize,
+    full_seq_len: usize,
+    clade_profile: &'a CladeConservationProfile,
+    contact_positions: &'a [CentroidCol0],
+    is_exact_vault_member: bool,
+    has_explicit_reference_parent: bool,
+}
+
+struct PrimaryDomainEvoBundle {
+    clade_profile: CladeConservationProfile,
+    aligned_query_cols: Option<Vec<Option<CentroidCol0>>>,
+    gating_mode: EpistasisGatingMode,
+    epistasis_report: ColumnEpistasisReport,
+    hoisted: HoistedClusterEpistasisTable,
+}
+
+fn expand_window_cols_to_construct(
+    win_cols_opt: Option<Vec<Option<CentroidCol0>>>,
+    win_s0: usize,
+    full_seq_len: usize,
+) -> Option<Vec<Option<CentroidCol0>>> {
+    win_cols_opt.map(|local_cols| {
+        let mut full = vec![None; full_seq_len];
+        for (rel_i, col_opt) in local_cols.into_iter().enumerate() {
+            if let Some(slot) = full.get_mut(win_s0 + rel_i) {
+                *slot = col_opt;
+            }
+        }
+        full
+    })
+}
+
+fn compute_window_aligned_identity_counts(
+    window_res: &[Residue],
+    centroid_res: &[Residue],
+    cols_opt: Option<&[Option<CentroidCol0>]>,
+) -> (usize, usize) {
+    let min_seq_len = window_res.len().min(centroid_res.len());
+    let Some(cols) = cols_opt else {
+        if window_res == centroid_res && !window_res.is_empty() {
+            return (window_res.len(), window_res.len());
+        }
+        return (0, min_seq_len.max(1));
+    };
+    let mut aligned = 0usize;
+    let mut exact = 0usize;
+    for (q_idx, &opt_col) in cols.iter().enumerate() {
+        if let Some(col) = opt_col {
+            aligned += 1;
+            if window_res.get(q_idx) == centroid_res.get(col.as_usize()) {
+                exact += 1;
+            }
+        }
+    }
+    let denom = aligned.max(min_seq_len.div_ceil(2)).max(1);
+    (exact, denom)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "summed construct window lengths fit in f32 mantissa"
+)]
+fn aligned_identity_pct_from_counts(exact: usize, denom: usize) -> f32 {
+    if denom == 0 {
+        0.0
+    } else {
+        (exact as f32) * 100.0 / (denom as f32)
+    }
+}
+
+fn finalize_multidomain_evo_extras(
+    any_evaluated: bool,
+    mut merged_violations: Vec<ConstructColumnViolationDto>,
+    (construct_fitness, fitness_abstained_pct_id): (Option<ConstructFitnessSummary>, Option<f32>),
+    primary_bundle: Option<PrimaryDomainEvoBundle>,
+) -> (
+    ChainEvolutionaryAnd3dExtras,
+    Option<(
+        EpistasisGatingMode,
+        ColumnEpistasisReport,
+        HoistedClusterEpistasisTable,
+    )>,
+) {
+    if !any_evaluated {
+        return (ChainEvolutionaryAnd3dExtras::default(), None);
+    }
+    merged_violations.sort_by_key(|v| {
+        (
+            v.severity_tier,
+            !v.in_cofactor_contact,
+            v.query_pos_1based.map_or(u16::MAX, ConstructPos1::get),
+            v.centroid_col_1based,
+        )
+    });
+    merged_violations.truncate(16);
+    if let Some(primary) = primary_bundle {
+        let clade_neff = Some(primary.clade_profile.neff);
+        (
+            ChainEvolutionaryAnd3dExtras {
+                violations: merged_violations,
+                construct_fitness,
+                fitness_abstained_pct_id,
+                clade_neff,
+                clade_profile: Some(primary.clade_profile),
+                aligned_query_cols: primary.aligned_query_cols,
+                ..ChainEvolutionaryAnd3dExtras::default()
+            },
+            Some((
+                primary.gating_mode,
+                primary.epistasis_report,
+                primary.hoisted,
+            )),
+        )
+    } else {
+        (
+            ChainEvolutionaryAnd3dExtras {
+                violations: merged_violations,
+                construct_fitness,
+                fitness_abstained_pct_id,
+                ..ChainEvolutionaryAnd3dExtras::default()
+            },
+            None,
+        )
+    }
+}
+
+impl<S: VaultStorage> crate::AuditSvc<'_, S> {
+    pub(super) fn resolve_multidomain_clade_and_epistasis(
+        self,
+        chain: &ParsedFastaChain,
+        domain_cover: &[&TransitiveClusterHit],
+        query: &ConstructAuditQuery<'_>,
+        is_seeded_unique_member: bool,
+        pre_resolved_3d: Option<&PrecomputedCluster3d>,
+        contact_positions: &[u16],
+    ) -> (
+        ChainEvolutionaryAnd3dExtras,
+        Option<(
+            EpistasisGatingMode,
+            ColumnEpistasisReport,
+            HoistedClusterEpistasisTable,
+        )>,
+    ) {
+        let has_explicit_reference_parent = query.cluster_selector.is_some()
+            || query.batch_construct_seqs.is_some()
+            || (query.dms_span.is_some() && !is_seeded_unique_member);
+        let windows = compute_domain_cover_windows(domain_cover, chain.residues.len());
+        let mut table_cache: Vec<(
+            ClusterId,
+            CladeConservationProfile,
+            HoistedClusterEpistasisTable,
+        )> = Vec::with_capacity(domain_cover.len());
+        let mut merged_violations: Vec<ConstructColumnViolationDto> = Vec::new();
+        let mut acc_fitness = MultiDomainFitnessAccumulator::default();
+        let mut total_exact = 0usize;
+        let mut total_denom = 0usize;
+        let mut any_evaluated = false;
+        let mut primary_bundle: Option<PrimaryDomainEvoBundle> = None;
+
+        for (k, (&hit, &(win_s0, win_e0))) in domain_cover.iter().zip(windows.iter()).enumerate() {
+            if win_e0 <= win_s0 {
+                continue;
+            }
+            let win_slice = &chain.residues[win_s0..win_e0];
+            let p3d_opt = (k == 0).then_some(pre_resolved_3d).flatten();
+            let Some(idx_in_cache) =
+                self.ensure_domain_table_cached(&mut table_cache, hit.cluster_id, query, p3d_opt)
+            else {
+                continue;
+            };
+            let (_, ref clade_profile, ref hoisted) = table_cache[idx_in_cache];
+            acc_fitness.push(hoisted.evaluate_construct_residues(win_slice));
+            any_evaluated = true;
+
+            let is_exact_member = self.reader().is_exact_cluster_member(
+                hit.cluster_id,
+                &hoisted.centroid_residues,
+                win_slice,
+            );
+            let projected_contacts = p3d_opt.map_or_else(Vec::new, |p3d| {
+                project_model_atom_contacts_to_centroid_cols(
+                    p3d.active_3d_residues(),
+                    &hoisted.centroid_residues,
+                    contact_positions,
+                )
+            });
+            let (win_viols, win_cols_opt) =
+                Self::collect_window_column_violations(&WindowViolationEvalArgs {
+                    centroid_res: &hoisted.centroid_residues,
+                    window_res: win_slice,
+                    win_s0,
+                    full_seq_len: chain.residues.len(),
+                    clade_profile,
+                    contact_positions: &projected_contacts,
+                    is_exact_vault_member: is_exact_member,
+                    has_explicit_reference_parent,
+                });
+            let (w_exact, w_denom) = compute_window_aligned_identity_counts(
+                win_slice,
+                &hoisted.centroid_residues,
+                win_cols_opt.as_deref(),
+            );
+            total_exact += w_exact;
+            total_denom += w_denom;
+            merge_window_violations(&mut merged_violations, win_viols);
+            if k == 0 {
+                primary_bundle = Some(PrimaryDomainEvoBundle {
+                    clade_profile: clade_profile.clone(),
+                    aligned_query_cols: expand_window_cols_to_construct(
+                        win_cols_opt,
+                        win_s0,
+                        chain.residues.len(),
+                    ),
+                    gating_mode: hoisted.gating_mode,
+                    epistasis_report: hoisted.epistasis_report.clone(),
+                    hoisted: hoisted.clone(),
+                });
+            }
+        }
+
+        let aligned_pct_id = aligned_identity_pct_from_counts(total_exact, total_denom);
+        let fitness_pair =
+            if has_explicit_reference_parent || aligned_pct_id >= MIN_PARENT_FITNESS_IDENTITY_PCT {
+                (Some(acc_fitness.summary), None)
+            } else {
+                (None, any_evaluated.then_some(aligned_pct_id))
+            };
+        finalize_multidomain_evo_extras(
+            any_evaluated,
+            merged_violations,
+            fitness_pair,
+            primary_bundle,
+        )
+    }
+
+    fn ensure_domain_table_cached(
+        self,
+        table_cache: &mut Vec<(
+            ClusterId,
+            CladeConservationProfile,
+            HoistedClusterEpistasisTable,
+        )>,
+        cluster_id: ClusterId,
+        query: &ConstructAuditQuery<'_>,
+        p3d_opt: Option<&PrecomputedCluster3d>,
+    ) -> Option<usize> {
+        if let Some(pos) = table_cache
+            .iter()
+            .position(|(cid, _, _)| *cid == cluster_id)
+        {
+            return Some(pos);
+        }
+        let (prof, h) = self
+            .build_hoisted_epistasis_table_with_clade_and_given_3d(
+                cluster_id,
+                query.candidate_seqs,
+                query.max_active_cols.clamp(2, 64),
+                query.top_k.clamp(1, 32),
+                p3d_opt,
+            )
+            .ok()?;
+        table_cache.push((cluster_id, prof, h));
+        Some(table_cache.len() - 1)
+    }
+
+    pub(super) fn resolve_chain_clade_and_epistasis(
+        self,
+        chain: &ParsedFastaChain,
+        target_cid: Option<ClusterId>,
+        query: &ConstructAuditQuery<'_>,
+        is_seeded_unique_member: bool,
+        pre_resolved_3d: Option<&PrecomputedCluster3d>,
+        contact_positions: &[u16],
+    ) -> (
+        ChainEvolutionaryAnd3dExtras,
+        Option<(
+            EpistasisGatingMode,
+            ColumnEpistasisReport,
+            HoistedClusterEpistasisTable,
+        )>,
+    ) {
+        let Some(cid) = target_cid else {
+            return (ChainEvolutionaryAnd3dExtras::default(), None);
+        };
+        let max_active_cols = query.max_active_cols.clamp(2, 64);
+        let top_k = query.top_k.clamp(1, 32);
+        let Ok((clade_profile, hoisted)) = self
+            .build_hoisted_epistasis_table_with_clade_and_given_3d(
+                cid,
+                query.candidate_seqs,
+                max_active_cols,
+                top_k,
+                pre_resolved_3d,
+            )
+        else {
+            return (ChainEvolutionaryAnd3dExtras::default(), None);
+        };
+        let is_exact_vault_member =
+            self.reader()
+                .is_exact_cluster_member(cid, &hoisted.centroid_residues, &chain.residues);
+        let has_explicit_reference_parent = query.cluster_selector.is_some()
+            || query.batch_construct_seqs.is_some()
+            || (query.dms_span.is_some() && !is_seeded_unique_member);
+        let projected_contacts: Vec<CentroidCol0> = pre_resolved_3d.map_or_else(Vec::new, |p3d| {
+            project_model_atom_contacts_to_centroid_cols(
+                p3d.active_3d_residues(),
+                &hoisted.centroid_residues,
+                contact_positions,
+            )
+        });
+        let (violations, aligned_query_cols) = Self::collect_chain_column_violations(
+            &hoisted.centroid_residues,
+            &chain.residues,
+            &clade_profile,
+            &projected_contacts,
+            is_exact_vault_member,
+            has_explicit_reference_parent,
+        );
+        let (exact_cnt, denom_cnt) = compute_window_aligned_identity_counts(
+            &chain.residues,
+            &hoisted.centroid_residues,
+            aligned_query_cols.as_deref(),
+        );
+        let aligned_pct_id = aligned_identity_pct_from_counts(exact_cnt, denom_cnt);
+        let (construct_fitness, fitness_abstained_pct_id) =
+            if has_explicit_reference_parent || aligned_pct_id >= MIN_PARENT_FITNESS_IDENTITY_PCT {
+                (
+                    Some(hoisted.evaluate_construct_residues(&chain.residues)),
+                    None,
+                )
+            } else {
+                (None, Some(aligned_pct_id))
+            };
+        let gating = hoisted.gating_mode;
+        let ep_rep = hoisted.epistasis_report.clone();
+        let clade_neff = Some(clade_profile.neff);
+        (
+            ChainEvolutionaryAnd3dExtras {
+                violations,
+                construct_fitness,
+                fitness_abstained_pct_id,
+                clade_neff,
+                clade_profile: Some(clade_profile),
+                aligned_query_cols,
+                ..ChainEvolutionaryAnd3dExtras::default()
+            },
+            Some((gating, ep_rep, hoisted)),
+        )
+    }
+
+    fn collect_chain_column_violations(
+        centroid_res: &[Residue],
+        construct_res: &[Residue],
+        clade_profile: &CladeConservationProfile,
+        contact_positions: &[CentroidCol0],
+        is_exact_vault_member: bool,
+        has_explicit_reference_parent: bool,
+    ) -> (
+        Vec<ConstructColumnViolationDto>,
+        Option<Vec<Option<CentroidCol0>>>,
+    ) {
+        Self::collect_window_column_violations(&WindowViolationEvalArgs {
+            centroid_res,
+            window_res: construct_res,
+            win_s0: 0,
+            full_seq_len: construct_res.len(),
+            clade_profile,
+            contact_positions,
+            is_exact_vault_member,
+            has_explicit_reference_parent,
+        })
+    }
+
+    fn collect_window_column_violations(
+        args: &WindowViolationEvalArgs<'_>,
+    ) -> (
+        Vec<ConstructColumnViolationDto>,
+        Option<Vec<Option<CentroidCol0>>>,
+    ) {
+        let Some(eval) = evaluate_construct_domain_violations(&ConstructViolationEvalSpec {
+            query: args.window_res,
+            centroid: args.centroid_res,
+            clade_profile: Some(args.clade_profile),
+            contact_positions: args.contact_positions,
+            is_exact_vault_member: args.is_exact_vault_member,
+            has_explicit_reference_parent: args.has_explicit_reference_parent,
+        }) else {
+            return (Vec::new(), None);
+        };
+        let off_u16 = u16::try_from(args.win_s0).unwrap_or(u16::MAX);
+        let boundary_anchor = (args.win_s0 > 0 && args.full_seq_len > 0)
+            .then(|| ConstructPos1::try_from_usize((args.win_s0 + 1).min(args.full_seq_len)))
+            .flatten();
+        let dtos = eval
+            .violations
+            .into_iter()
+            .take(16)
+            .map(|v| {
+                let (defect_kind, query_pos_1based, actual_residue) = match v.defect {
+                    ConstructDefect::Deleted { junction_query_pos } => (
+                        ConstructDefectKind::Deleted,
+                        junction_query_pos
+                            .and_then(|qp| {
+                                ConstructPos1::new(qp.to_1based().get().saturating_add(off_u16))
+                            })
+                            .or(boundary_anchor),
+                        None,
+                    ),
+                    ConstructDefect::Substituted { query_pos, actual } => (
+                        ConstructDefectKind::Substituted,
+                        ConstructPos1::new(query_pos.to_1based().get().saturating_add(off_u16)),
+                        Some(char::from(actual.to_ascii_upper()).to_string()),
+                    ),
+                };
+                ConstructColumnViolationDto {
+                    centroid_col: v.centroid_col,
+                    centroid_col_1based: v.centroid_col.to_1based(),
+                    conserved_residue: char::from(v.conserved_residue.to_ascii_upper()).to_string(),
+                    shannon_entropy_bits: v.shannon_entropy_bits,
+                    clade_occupancy: v.clade_occupancy,
+                    in_cofactor_contact: args.contact_positions.contains(&v.centroid_col),
+                    defect_kind,
+                    query_pos_1based,
+                    actual_residue,
+                    severity_tier: v.severity_tier,
+                }
+            })
+            .collect();
+        (dtos, Some(eval.query_to_centroid_col))
+    }
+}

@@ -1,0 +1,590 @@
+//! Terminal Boundary Secondary-Structure Cap & Reference Truncation Evaluators.
+
+use super::{CleavageMatureProfileDto, MIN_MATURE_CORE_LEN, signal_peptide_cleavage_pos};
+use crate::types::{Canonical, Construct, ConstructSpan1, FrameProjection, Residue};
+use serde::{Deserialize, Serialize};
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum TerminalCapDefectLocus {
+    #[default]
+    None = 0,
+    NTerminus = 1,
+    CTerminus = 2,
+    BothTermini = 3,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum TerminalCapNoteKind {
+    #[default]
+    None = 0,
+    UncleavedSpAndProline = 1,
+    UncleavedSp = 2,
+    CProlineOverhang = 3,
+    GenericCapOrOverhang = 4,
+}
+
+/// N/C-terminal boundary secondary-structure cap & hydrophobic overhang check.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalBoundaryCapAuditDto {
+    pub cuts_structured_element: bool,
+    pub hydrophobic_overhang: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapped_span: Option<ConstructSpan1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_note: Option<String>,
+    #[serde(skip)]
+    pub(super) defect_locus: TerminalCapDefectLocus,
+    #[serde(skip)]
+    note_kind: TerminalCapNoteKind,
+    #[serde(skip)]
+    eval_start_1based: u16,
+    #[serde(skip)]
+    eval_end_1based: u16,
+}
+
+impl TerminalBoundaryCapAuditDto {
+    #[inline]
+    #[must_use]
+    pub const fn has_cap_defect(&self) -> bool {
+        self.cuts_structured_element || self.hydrophobic_overhang
+    }
+
+    /// Atomically updates `snapped_span` and `boundary_note`
+    /// (`INV-BOUNDARY-CAP-UNIFIED-SNAP-1`) so prose and remediation bounds never diverge.
+    pub fn retarget_snap_bounds(&mut self, start_1based: u16, end_1based: u16) {
+        self.snapped_span = ConstructSpan1::from_raw_1based(start_1based, end_1based);
+        if self.has_cap_defect() {
+            let kind = if self.note_kind == TerminalCapNoteKind::None {
+                TerminalCapNoteKind::GenericCapOrOverhang
+            } else {
+                self.note_kind
+            };
+            self.boundary_note = format_terminal_boundary_note_from_kind(
+                kind,
+                usize::from(self.eval_start_1based.max(1)),
+                usize::from(self.eval_end_1based.max(1)),
+                usize::from(start_1based),
+                usize::from(end_1based),
+            );
+        }
+    }
+
+    /// Returns `true` when `snapped_span` forms a valid, non-noop trim relative to
+    /// the evaluated bounds (`fallback_eval_start..=fallback_eval_end`).
+    #[inline]
+    #[must_use]
+    pub fn has_actionable_snap(&self, fallback_eval_start: u16, fallback_eval_end: u16) -> bool {
+        let Some(snapped) = self.snapped_span.filter(|_| self.has_cap_defect()) else {
+            return false;
+        };
+        let eval_s = if self.eval_start_1based > 0 {
+            self.eval_start_1based
+        } else {
+            fallback_eval_start.max(1)
+        };
+        let eval_e = if self.eval_end_1based > 0 {
+            self.eval_end_1based
+        } else {
+            fallback_eval_end.max(eval_s)
+        };
+        snapped.start_1based() != eval_s || snapped.end_1based() != eval_e
+    }
+
+    /// Returns the valid closed 1-based offending span (`ConstructSpan1`,
+    /// `INV-DIAG-OFFENDING-SPAN-1`) for `TERMINAL_BOUNDARY_CAP` diagnostics.
+    #[inline]
+    #[must_use]
+    pub fn offending_span(
+        &self,
+        fallback_eval_start: u16,
+        fallback_eval_end: u16,
+    ) -> Option<ConstructSpan1> {
+        if !self.has_cap_defect() {
+            return None;
+        }
+        let eval_s = if self.eval_start_1based > 0 {
+            self.eval_start_1based
+        } else {
+            fallback_eval_start.max(1)
+        };
+        let eval_e = if self.eval_end_1based > 0 {
+            self.eval_end_1based.max(eval_s)
+        } else {
+            fallback_eval_end.max(eval_s)
+        };
+        let snapped_s = self.snapped_span.map_or(eval_s, |s| s.start_1based());
+        let snapped_e = self.snapped_span.map_or(eval_e, |s| s.end_1based());
+        let locus = if self.defect_locus == TerminalCapDefectLocus::None {
+            match (snapped_s > eval_s, snapped_e < eval_e) {
+                (true, false) => TerminalCapDefectLocus::NTerminus,
+                (false, true) => TerminalCapDefectLocus::CTerminus,
+                _ => TerminalCapDefectLocus::BothTermini,
+            }
+        } else {
+            self.defect_locus
+        };
+        let [s, e] = match locus {
+            TerminalCapDefectLocus::BothTermini | TerminalCapDefectLocus::None => [eval_s, eval_e],
+            TerminalCapDefectLocus::NTerminus => {
+                if snapped_s > eval_s {
+                    [eval_s, (snapped_s - 1).min(eval_e)]
+                } else {
+                    [eval_s, eval_s.saturating_add(1).min(eval_e)]
+                }
+            }
+            TerminalCapDefectLocus::CTerminus => {
+                if snapped_e < eval_e {
+                    [(snapped_e + 1).max(eval_s), eval_e]
+                } else {
+                    [eval_e.saturating_sub(1).max(eval_s), eval_e]
+                }
+            }
+        };
+        ConstructSpan1::from_raw_1based(s, e)
+    }
+}
+
+#[inline]
+const fn is_bulky_hydrophobic(r: Residue) -> bool {
+    matches!(
+        r,
+        Residue::L | Residue::I | Residue::V | Residue::F | Residue::W | Residue::Y | Residue::M
+    )
+}
+
+#[inline]
+const fn is_structured_helix_or_sheet_former(r: Residue) -> bool {
+    matches!(
+        r,
+        Residue::A
+            | Residue::L
+            | Residue::I
+            | Residue::V
+            | Residue::F
+            | Residue::W
+            | Residue::Y
+            | Residue::M
+    )
+}
+
+fn classify_terminal_boundary_note_kind(
+    has_uncleaved_sp: bool,
+    c_proline_overhang: bool,
+    has_hydro_or_ss_defect: bool,
+) -> TerminalCapNoteKind {
+    if has_uncleaved_sp && c_proline_overhang {
+        TerminalCapNoteKind::UncleavedSpAndProline
+    } else if has_uncleaved_sp {
+        TerminalCapNoteKind::UncleavedSp
+    } else if c_proline_overhang {
+        TerminalCapNoteKind::CProlineOverhang
+    } else if has_hydro_or_ss_defect {
+        TerminalCapNoteKind::GenericCapOrOverhang
+    } else {
+        TerminalCapNoteKind::None
+    }
+}
+
+fn format_terminal_boundary_note_from_kind(
+    kind: TerminalCapNoteKind,
+    eval_s_1based: usize,
+    eval_e_1based: usize,
+    snapped_s_1based: usize,
+    snapped_e_1based: usize,
+) -> Option<String> {
+    let prefix = match kind {
+        TerminalCapNoteKind::None => return None,
+        TerminalCapNoteKind::UncleavedSpAndProline => {
+            "Terminal boundaries retain an uncleaved N-terminal signal peptide leader and C-terminal proline-rich overhang"
+        }
+        TerminalCapNoteKind::UncleavedSp => {
+            "N-terminal boundary retains an uncleaved hydrophobic signal peptide leader"
+        }
+        TerminalCapNoteKind::CProlineOverhang => {
+            "C-terminal boundary exposes a proline-rich disordered tail overhang"
+        }
+        TerminalCapNoteKind::GenericCapOrOverhang => {
+            "Terminal boundary exposes hydrophobic overhang or cuts secondary-structure cap"
+        }
+    };
+    if snapped_s_1based == eval_s_1based && snapped_e_1based == eval_e_1based {
+        Some(format!(
+            "{prefix} (no clean loop snap within 4 residues; inspect terminal cap manually)."
+        ))
+    } else {
+        Some(format!(
+            "{prefix}; consider snapping crop to aa {snapped_s_1based}..={snapped_e_1based}."
+        ))
+    }
+}
+
+fn snap_terminal_cap_indices(
+    residues: &[Residue],
+    bounds: (usize, usize),
+    uncleaved_sp_end: Option<usize>,
+    defects: (bool, bool, bool),
+) -> (usize, usize) {
+    let (s_idx, e_idx) = bounds;
+    let (n_defect, c_defect, c_proline_overhang) = defects;
+    let mut snapped_s = s_idx;
+    if let Some(sp_e) = uncleaved_sp_end {
+        snapped_s = sp_e;
+    } else if n_defect {
+        for delta in 1..=4 {
+            let cand = s_idx + delta;
+            if cand + MIN_MATURE_CORE_LEN <= e_idx && !is_bulky_hydrophobic(residues[cand]) {
+                snapped_s = cand;
+                break;
+            }
+        }
+    }
+
+    let mut snapped_e = e_idx;
+    if c_proline_overhang {
+        while snapped_e > snapped_s + MIN_MATURE_CORE_LEN
+            && matches!(
+                residues[snapped_e],
+                Residue::P | Residue::G | Residue::S | Residue::T | Residue::Y | Residue::V
+            )
+            && e_idx.saturating_sub(snapped_e) < 16
+        {
+            snapped_e -= 1;
+        }
+    } else if c_defect {
+        for delta in 1..=4 {
+            let cand = e_idx.saturating_sub(delta);
+            if cand >= snapped_s + MIN_MATURE_CORE_LEN && !is_bulky_hydrophobic(residues[cand]) {
+                snapped_e = cand;
+                break;
+            }
+        }
+    }
+    (snapped_s, snapped_e)
+}
+
+/// Audits whether the construct's N/C-terminal boundaries (`start_1based..=end_1based`) slice into a
+/// structured secondary-structure cap, retain an uncleaved N-terminal signal peptide leader, or leave a
+/// terminal hydrophobic / proline-rich disordered overhang, proposing a 1-click snapped loop range.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices are bounded by u16::MAX"
+)]
+pub fn evaluate_terminal_boundary_caps(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    start_1based: u16,
+    end_1based: u16,
+) -> TerminalBoundaryCapAuditDto {
+    let residues = polypeptide.residues();
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    if seq_len < 12 || start_1based == 0 || end_1based == 0 || start_1based > end_1based {
+        return TerminalBoundaryCapAuditDto {
+            snapped_span: ConstructSpan1::from_raw_1based(start_1based, end_1based),
+            ..TerminalBoundaryCapAuditDto::default()
+        };
+    }
+    let s_idx = usize::from(start_1based.saturating_sub(1)).min(seq_len - 1);
+    let e_idx = usize::from(end_1based.saturating_sub(1)).min(seq_len - 1);
+    let uncleaved_sp_end = (s_idx == 0)
+        .then(|| {
+            polypeptide
+                .subslice(0..seq_len)
+                .and_then(signal_peptide_cleavage_pos)
+                .map(usize::from)
+        })
+        .flatten()
+        .filter(|&sp_e| sp_e > 0 && sp_e + MIN_MATURE_CORE_LEN <= e_idx);
+
+    let is_uncropped_full_length_met = s_idx == 0
+        && e_idx + 1 == seq_len
+        && polypeptide.termini().is_both_intact()
+        && residues[0] == Residue::M;
+    let n_hydro_overhang = uncleaved_sp_end.is_some()
+        || (s_idx + 2 < seq_len
+            && residues[s_idx] != Residue::M
+            && is_bulky_hydrophobic(residues[s_idx])
+            && is_bulky_hydrophobic(residues[s_idx + 1]));
+    let c_hydro_overhang = !is_uncropped_full_length_met
+        && e_idx >= 2
+        && is_bulky_hydrophobic(residues[e_idx])
+        && is_bulky_hydrophobic(residues[e_idx - 1]);
+    let c_proline_overhang = e_idx >= 5
+        && residues[e_idx.saturating_sub(5)..=e_idx]
+            .iter()
+            .filter(|&&r| r == Residue::P)
+            .count()
+            >= 4;
+    let n_cuts_ss = s_idx > 0
+        && s_idx + 3 < seq_len
+        && (s_idx.saturating_sub(1)..=(s_idx + 2))
+            .filter(|&k| is_structured_helix_or_sheet_former(residues[k]))
+            .count()
+            >= 4;
+    let c_cuts_ss = (e_idx + 1 < seq_len
+        && e_idx >= 3
+        && ((e_idx - 2)..=(e_idx + 1).min(seq_len - 1))
+            .filter(|&k| is_structured_helix_or_sheet_former(residues[k]))
+            .count()
+            >= 4)
+        || c_proline_overhang;
+
+    let n_defect = n_hydro_overhang || n_cuts_ss;
+    let c_defect = c_hydro_overhang || c_cuts_ss;
+    let (snapped_s, snapped_e) = snap_terminal_cap_indices(
+        residues,
+        (s_idx, e_idx),
+        uncleaved_sp_end,
+        (n_defect, c_defect, c_proline_overhang),
+    );
+    let defect_locus = match (n_defect, c_defect) {
+        (true, true) => TerminalCapDefectLocus::BothTermini,
+        (true, false) => TerminalCapDefectLocus::NTerminus,
+        (false, true) => TerminalCapDefectLocus::CTerminus,
+        (false, false) => TerminalCapDefectLocus::None,
+    };
+    let note_kind = classify_terminal_boundary_note_kind(
+        uncleaved_sp_end.is_some(),
+        c_proline_overhang,
+        n_defect || c_defect,
+    );
+    let boundary_note = format_terminal_boundary_note_from_kind(
+        note_kind,
+        s_idx + 1,
+        e_idx + 1,
+        snapped_s + 1,
+        snapped_e + 1,
+    );
+
+    TerminalBoundaryCapAuditDto {
+        cuts_structured_element: n_cuts_ss || c_cuts_ss,
+        hydrophobic_overhang: n_hydro_overhang || c_hydro_overhang,
+        snapped_span: ConstructSpan1::from_raw_1based(
+            (snapped_s + 1) as u16,
+            (snapped_e + 1) as u16,
+        ),
+        boundary_note,
+        defect_locus,
+        note_kind,
+        eval_start_1based: (s_idx + 1) as u16,
+        eval_end_1based: (e_idx + 1) as u16,
+    }
+}
+
+/// Evaluates N/C-terminal secondary-structure cap and hydrophobic overhang defects on the isolated
+/// biological `target_core` slice when synthetic terminal tags or cleavage cassettes are present,
+/// translating defective terminal coordinates back to 1-based full-construct space while preserving
+/// undamaged opposite-terminus tags (`1` or `seq_len`).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
+)]
+pub fn evaluate_target_core_boundary_caps(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    cleavage: &CleavageMatureProfileDto,
+) -> TerminalBoundaryCapAuditDto {
+    let residues = polypeptide.residues();
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    if seq_len == 0 {
+        return TerminalBoundaryCapAuditDto::default();
+    }
+    let full_end_1based = seq_len as u16;
+    if cleavage.detected_tags.is_empty() && cleavage.protease_site.is_none() {
+        return evaluate_terminal_boundary_caps(polypeptide, 1, full_end_1based);
+    }
+
+    let (core_s1, core_e1) = cleavage
+        .target_core_span
+        .map_or((1, full_end_1based), |s| (s.start_1based(), s.end_1based()));
+    let core_s0 = usize::from(core_s1.saturating_sub(1)).min(seq_len);
+    let core_e0 = usize::from(core_e1).min(seq_len).max(core_s0);
+    let core_slice = &residues[core_s0..core_e0];
+    if core_slice.len() < MIN_MATURE_CORE_LEN {
+        return evaluate_terminal_boundary_caps(polypeptide, 1, full_end_1based);
+    }
+
+    let core_len_u16 = core_slice.len() as u16;
+    let core_termini = crate::types::SequenceTermini::from_flags(
+        polypeptide.termini().has_intact_n_term(),
+        core_e0 == seq_len && polypeptide.termini().has_intact_c_term(),
+    );
+    let mut cap = evaluate_terminal_boundary_caps(
+        crate::types::PolypeptideSlice::with_termini(core_slice, core_termini),
+        1,
+        core_len_u16,
+    );
+    let n_def = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::NTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    let c_def = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::CTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    let offset_u16 = core_s0 as u16;
+    let cap_snapped_s = cap.snapped_span.map_or(1, |s| s.start_1based());
+    let cap_snapped_e = cap.snapped_span.map_or(core_len_u16, |s| s.end_1based());
+    let eval_s_full = if n_def { offset_u16 + 1 } else { 1 };
+    let snapped_s_full = if n_def { offset_u16 + cap_snapped_s } else { 1 };
+    let eval_e_full = if c_def {
+        offset_u16 + core_len_u16
+    } else {
+        full_end_1based
+    };
+    let snapped_e_full = if c_def {
+        offset_u16 + cap_snapped_e
+    } else {
+        full_end_1based
+    };
+    cap.eval_start_1based = eval_s_full;
+    cap.eval_end_1based = eval_e_full;
+    if cap.has_cap_defect() {
+        cap.retarget_snap_bounds(snapped_s_full, snapped_e_full);
+    } else {
+        cap.snapped_span = ConstructSpan1::from_raw_1based(snapped_s_full, snapped_e_full);
+    }
+    cap
+}
+
+fn detect_reference_structured_truncation(
+    core_slice: &[Residue],
+    ref_seq: &[Residue],
+    is_native_met1_initiator: bool,
+) -> (bool, bool) {
+    let proj = FrameProjection::<Construct, Canonical>::build(core_slice, ref_seq);
+    let n_cuts_ref = !is_native_met1_initiator
+        && proj
+            .project_raw_0based(0)
+            .map(crate::types::Pos0::as_usize)
+            .is_some_and(|ref_n0| {
+                ref_n0 > 0
+                    && core_slice.len() >= 3
+                    && is_structured_helix_or_sheet_former(ref_seq[ref_n0 - 1])
+                    && is_structured_helix_or_sheet_former(core_slice[0])
+                    && is_structured_helix_or_sheet_former(core_slice[1])
+                    && is_structured_helix_or_sheet_former(core_slice[2])
+            });
+    let last_c = core_slice.len() - 1;
+    let c_cuts_ref = proj
+        .project_raw_0based(last_c)
+        .map(crate::types::Pos0::as_usize)
+        .is_some_and(|ref_c0| {
+            ref_c0 + 1 < ref_seq.len()
+                && core_slice.len() >= 3
+                && is_structured_helix_or_sheet_former(core_slice[last_c - 2])
+                && is_structured_helix_or_sheet_former(core_slice[last_c - 1])
+                && is_structured_helix_or_sheet_former(core_slice[last_c])
+                && is_structured_helix_or_sheet_former(ref_seq[ref_c0 + 1])
+        });
+    (n_cuts_ref, c_cuts_ref)
+}
+
+/// Evaluates N/C-terminal boundary caps with optional homologous biological reference context
+/// (`reference_residues`, e.g., cluster centroid or canonical parent, `[MEDIUM-1]`).
+///
+/// - **Tag-Invariance Preserved**: Synthetic terminal tags/scars (`LEHHHHHH`, `ENLYFQG`) appended to
+///   an uncropped biological core do **not** advance `reference_residues` beyond its true biological
+///   terminus (`ref_idx == 0` or `ref_idx + 1 == ref_seq.len()`), so synthetic cloning scars never
+///   trigger false-positive secondary-structure cut warnings.
+/// - **Biological Mid-Element Truncation Detected**: When `target_core` genuinely truncates `reference_residues`
+///   (`ref_n0 > 0` or `ref_c0 + 1 < ref_seq.len()`) inside a 4-residue structured helix/sheet run,
+///   `cuts_structured_element` fires and snaps the affected terminus back into an adjacent loop residue.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Sequence indices and lengths are explicitly clamped to <= u16::MAX"
+)]
+pub fn evaluate_target_core_boundary_caps_with_reference(
+    polypeptide: crate::types::PolypeptideSlice<'_>,
+    cleavage: &CleavageMatureProfileDto,
+    reference_residues: Option<&[Residue]>,
+) -> TerminalBoundaryCapAuditDto {
+    let mut cap = evaluate_target_core_boundary_caps(polypeptide, cleavage);
+    let residues = polypeptide.residues();
+    let seq_len = residues.len().min(usize::from(u16::MAX));
+    let Some(ref_seq) = reference_residues.filter(|r| r.len() >= MIN_MATURE_CORE_LEN) else {
+        return cap;
+    };
+    if seq_len < MIN_MATURE_CORE_LEN {
+        return cap;
+    }
+
+    let has_tags = !cleavage.detected_tags.is_empty() || cleavage.protease_site.is_some();
+    let (core_s0, core_e0) = if has_tags {
+        let (cs1, ce1) = cleavage
+            .target_core_span
+            .map_or((1, seq_len as u16), |s| (s.start_1based(), s.end_1based()));
+        let s0 = usize::from(cs1.saturating_sub(1)).min(seq_len);
+        let e0 = usize::from(ce1).min(seq_len).max(s0);
+        (s0, e0)
+    } else {
+        (0, seq_len)
+    };
+    let core_slice = &residues[core_s0..core_e0];
+    if core_slice.len() < MIN_MATURE_CORE_LEN {
+        return cap;
+    }
+
+    let is_native_met1_initiator = core_s0 == 0
+        && polypeptide.termini().has_intact_n_term()
+        && residues.first() == Some(&Residue::M);
+    let (n_cuts_ref, c_cuts_ref) =
+        detect_reference_structured_truncation(core_slice, ref_seq, is_native_met1_initiator);
+    let last_c = core_slice.len() - 1;
+
+    if !n_cuts_ref && !c_cuts_ref {
+        return cap;
+    }
+
+    let prev_n = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::NTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    let prev_c = matches!(
+        cap.defect_locus,
+        TerminalCapDefectLocus::CTerminus | TerminalCapDefectLocus::BothTermini
+    );
+    let n_def = prev_n || n_cuts_ref;
+    let c_def = prev_c || c_cuts_ref;
+    let c_proline = cap.note_kind == TerminalCapNoteKind::CProlineOverhang
+        || cap.note_kind == TerminalCapNoteKind::UncleavedSpAndProline;
+    let (snapped_core_s, snapped_core_e) =
+        snap_terminal_cap_indices(core_slice, (0, last_c), None, (n_def, c_def, c_proline));
+
+    let full_end_1based = seq_len as u16;
+    let offset_u16 = core_s0 as u16;
+    let core_len_u16 = core_slice.len() as u16;
+    let eval_s_full = if n_def { offset_u16 + 1 } else { 1 };
+    let snapped_s_full = if n_def {
+        offset_u16 + (snapped_core_s as u16) + 1
+    } else {
+        1
+    };
+    let eval_e_full = if c_def {
+        offset_u16 + core_len_u16
+    } else {
+        full_end_1based
+    };
+    let snapped_e_full = if c_def {
+        offset_u16 + (snapped_core_e as u16) + 1
+    } else {
+        full_end_1based
+    };
+
+    cap.cuts_structured_element = true;
+    cap.defect_locus = match (n_def, c_def) {
+        (true, true) => TerminalCapDefectLocus::BothTermini,
+        (true, false) => TerminalCapDefectLocus::NTerminus,
+        (false, true) => TerminalCapDefectLocus::CTerminus,
+        (false, false) => TerminalCapDefectLocus::None,
+    };
+    if cap.note_kind == TerminalCapNoteKind::None {
+        cap.note_kind = TerminalCapNoteKind::GenericCapOrOverhang;
+    }
+    cap.eval_start_1based = eval_s_full;
+    cap.eval_end_1based = eval_e_full;
+    cap.retarget_snap_bounds(snapped_s_full, snapped_e_full);
+    cap
+}
