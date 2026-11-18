@@ -289,6 +289,7 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
         .map(|rec| format_filter_record_inline(reader, rec, mask, summary.sort, &motif_patterns))
         .collect();
     let returned_count = records.len();
+    let has_more = summary.has_more && returned_count > 0;
 
     let mut out = json!({
         "handle_id": entry.handle_id,
@@ -299,7 +300,7 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
         "limit": summary.limit,
         "returned_count": returned_count,
         "sort": summary.sort.as_str(),
-        "has_more": summary.has_more,
+        "has_more": has_more,
         "records": records,
     });
     if mask.has_histograms() {
@@ -307,7 +308,7 @@ pub(super) fn format_filter_metadata_response<S: VaultStorage>(
         out["top_tax_ids"] = json!(summary.top_tax_ids);
         out["top_superkingdoms"] = json!(summary.top_superkingdoms);
     }
-    if summary.has_more {
+    if has_more {
         out["next_offset"] = json!(
             summary
                 .offset
@@ -798,22 +799,30 @@ pub(super) fn format_lookup_record_inline(
     if mask.has_biophysics() {
         map.insert("biophysics".to_owned(), json!(rec.biophysics));
         if opts.include_matched_motifs {
-            let compact_motifs: Vec<Value> = rec
-                .matched_motifs
-                .into_iter()
-                .filter(|m| !m.high_frequency)
-                .filter_map(|m| {
-                    let first_span = m.spans.first()?;
-                    Some(json!({
+            let mut compact_motifs = Vec::with_capacity(8);
+            let mut total_motifs: usize = 0;
+            for m in rec.matched_motifs {
+                if m.high_frequency {
+                    continue;
+                }
+                let Some(first_span) = m.spans.first() else {
+                    continue;
+                };
+                total_motifs += 1;
+                if compact_motifs.len() < 8 {
+                    compact_motifs.push(json!({
                         "handle": m.handle,
                         "id": m.id,
                         "span": first_span,
-                    }))
-                })
-                .take(8)
-                .collect();
+                    }));
+                }
+            }
             if !compact_motifs.is_empty() {
                 map.insert("matched_motifs".to_owned(), Value::Array(compact_motifs));
+                if total_motifs > 8 {
+                    map.insert("matched_motifs_total".to_owned(), json!(total_motifs));
+                    map.insert("matched_motifs_truncated".to_owned(), Value::Bool(true));
+                }
             }
         }
     }

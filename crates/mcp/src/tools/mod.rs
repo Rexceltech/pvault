@@ -244,6 +244,51 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(compact_explain_plan_to_budget(&plan, 3_600))
     }
 
+    fn filter_metadata_prosite_federated(
+        target_label: &str,
+        targets: &[(String, VaultService<S>)],
+        motif_raw: &str,
+        rest_expr: FilterExpr,
+        params: &FilterMetadataParams,
+        sort_chain: FilterSortChain,
+    ) -> anyhow::Result<Value> {
+        let sort_order = sort_chain.primary();
+        let top_limit = NonZeroU32::new(u32::from(params.limit.unwrap_or(10).clamp(1, 32)))
+            .unwrap_or(NonZeroU32::MIN);
+        let filter = MetadataFilterSpec::new(rest_expr)
+            .with_page(FilterPageRequest::default().with_sort_chain(sort_chain));
+        let scan_mode = match params.prosite_scan_mode.unwrap_or_default() {
+            McpPrositeScanMode::CentroidFast => PrositeScanMode::CentroidFast,
+            McpPrositeScanMode::Deep => PrositeScanMode::DeepClusterMembers,
+        };
+        let dto = federated_search_prosite(
+            targets,
+            motif_raw,
+            &filter,
+            top_limit,
+            scan_mode,
+            FederatedDedupMode::DeduplicateByAccessionAndLength,
+        )?;
+        let records: Vec<Value> = dto
+            .sample_hits
+            .into_iter()
+            .filter_map(format_prosite_sample_hit)
+            .collect();
+        let returned_count = records.len();
+        let mut out = json!({
+            "handle_id": Value::Null,
+            "vault": target_label,
+            "matched_seq_count": dto.matched_seq_count,
+            "returned_count": returned_count,
+            "sort": sort_order.as_str(),
+            "records": records,
+        });
+        if u64::try_from(returned_count).unwrap_or(u64::MAX) < dto.matched_seq_count {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
+    }
+
     fn filter_metadata_federated(
         target_label: &str,
         targets: &[(String, VaultService<S>)],
@@ -264,35 +309,14 @@ impl<S: VaultStorage> McpServer<S> {
             );
         }
         if let Some((motif_raw, rest_expr)) = extract_standalone_prosite_query(&expr) {
-            let top_limit = NonZeroU32::new(u32::from(params.limit.unwrap_or(10).clamp(1, 32)))
-                .unwrap_or(NonZeroU32::MIN);
-            let filter = MetadataFilterSpec::new(rest_expr)
-                .with_page(FilterPageRequest::default().with_sort_chain(sort_chain));
-            let scan_mode = match params.prosite_scan_mode.unwrap_or_default() {
-                McpPrositeScanMode::CentroidFast => PrositeScanMode::CentroidFast,
-                McpPrositeScanMode::Deep => PrositeScanMode::DeepClusterMembers,
-            };
-            let dto = federated_search_prosite(
+            return Self::filter_metadata_prosite_federated(
+                target_label,
                 targets,
                 motif_raw,
-                &filter,
-                top_limit,
-                scan_mode,
-                FederatedDedupMode::DeduplicateByAccessionAndLength,
-            )?;
-            let records: Vec<Value> = dto
-                .sample_hits
-                .into_iter()
-                .filter_map(format_prosite_sample_hit)
-                .collect();
-            return Ok(json!({
-                "handle_id": Value::Null,
-                "vault": target_label,
-                "matched_seq_count": dto.matched_seq_count,
-                "returned_count": records.len(),
-                "sort": sort_order.as_str(),
-                "records": records,
-            }));
+                rest_expr,
+                params,
+                sort_chain,
+            );
         }
 
         let mask = params.projection_mask();
@@ -328,6 +352,7 @@ impl<S: VaultStorage> McpServer<S> {
             combined_records.push(formatted);
         }
         let returned_count = combined_records.len();
+        let has_more = summary.has_more && returned_count > 0;
         let mut out = json!({
             "handle_id": Value::Null,
             "vault": target_label,
@@ -337,7 +362,7 @@ impl<S: VaultStorage> McpServer<S> {
             "limit": summary.limit,
             "returned_count": returned_count,
             "sort": summary.sort.as_str(),
-            "has_more": summary.has_more,
+            "has_more": has_more,
             "records": combined_records,
         });
         if mask.has_histograms() {
@@ -345,7 +370,7 @@ impl<S: VaultStorage> McpServer<S> {
             out["top_tax_ids"] = json!(summary.top_tax_ids);
             out["top_superkingdoms"] = json!(summary.top_superkingdoms);
         }
-        if summary.has_more {
+        if has_more {
             out["next_offset"] = json!(
                 summary
                     .offset
@@ -440,15 +465,20 @@ impl<S: VaultStorage> McpServer<S> {
             .into_iter()
             .filter_map(format_prosite_sample_hit)
             .collect();
-        Ok(json!({
+        let returned_count = records.len();
+        let mut out = json!({
             "handle_id": entry.handle_id,
             "vault": entry.vault_name,
             "matched_seq_count": entry.seq_bitmap.len(),
             "matched_cluster_count": entry.cluster_bitmap.len(),
-            "returned_count": records.len(),
+            "returned_count": returned_count,
             "sort": sort_order.as_str(),
             "records": records,
-        }))
+        });
+        if u64::try_from(returned_count).unwrap_or(u64::MAX) < entry.seq_bitmap.len() {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
     }
 
     /// Tool 1: `pvault_filter_metadata`

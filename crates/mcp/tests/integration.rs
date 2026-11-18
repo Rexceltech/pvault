@@ -2477,3 +2477,62 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
     assert!(mismatch_err.to_string().contains("belongs to cluster"));
     Ok(())
 }
+
+#[test]
+fn test_mcp_pagination_exhaustion_and_lookup_non_silent_limit_truncation() -> anyhow::Result<()> {
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID LookupCap\n#=GF AC PF91234.1\n");
+    let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    for idx in 0..30u32 {
+        let _ = writeln!(sto, "CAP_{idx:02}/1-40 {seq}");
+    }
+    sto.push_str("//\n");
+
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |cluster| {
+        writer.add_cluster(cluster)
+    })?;
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("lookup_cap.pvault");
+    writer.finish(&vault_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let mut server = McpServer::new(reader);
+
+    // 1. Lookup with explicit limit=12 must return all 12 matches (not silently truncated at 5!)
+    let lk_12 = server.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "query": "CAP_", "mode": "prefix", "limit": 12 }),
+    )?;
+    assert_eq!(lk_12["matched_count"].as_u64(), Some(12));
+    assert_eq!(lk_12["returned_count"].as_u64(), Some(12));
+    assert_eq!(lk_12["matches"].as_array().map(Vec::len), Some(12));
+    assert!(lk_12.get("truncated").is_none());
+
+    // 2. Lookup exceeding single-vault cap (30 > 25) must surface `truncated: true`
+    let lk_30 = server.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "query": "CAP_", "mode": "prefix", "limit": 30 }),
+    )?;
+    assert_eq!(lk_30["matched_count"].as_u64(), Some(25));
+    assert_eq!(lk_30["returned_count"].as_u64(), Some(25));
+    assert_eq!(lk_30["truncated"].as_bool(), Some(true));
+
+    // 3. Pagination exhaustion & past-end offset must have `has_more: false` and NO `next_offset`
+    let p_last = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "offset": 24, "limit": 10 }),
+    )?;
+    assert_eq!(p_last["returned_count"].as_u64(), Some(6));
+    assert_eq!(p_last["has_more"].as_bool(), Some(false));
+    assert!(p_last.get("next_offset").is_none());
+
+    let p_past_end = server.call_tool(
+        "pvault_filter_metadata",
+        &json!({ "offset": 30, "limit": 10 }),
+    )?;
+    assert_eq!(p_past_end["returned_count"].as_u64(), Some(0));
+    assert_eq!(p_past_end["has_more"].as_bool(), Some(false));
+    assert!(p_past_end.get("next_offset").is_none());
+
+    Ok(())
+}
