@@ -15,8 +15,8 @@ use pvault_core::biophysics::{
     ConstructDiagnosticSeverity, evaluate_complex_colysis_ph_window,
 };
 use pvault_core::types::{
-    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawChainAssemblyMeta, Residue,
-    SeqHash64, SeqId,
+    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawAssemblyOp, RawChainAssemblyMeta,
+    Residue, SeqHash64, SeqId,
 };
 use pvault_query::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
 use pvault_query::service::colabfold::{
@@ -1128,11 +1128,49 @@ fn select_top_homomer_expansion_stems(
         .collect()
 }
 
+#[inline]
+fn is_near_identity_se3(op: &RawAssemblyOp) -> bool {
+    let r = &op.rot_3x3;
+    let t = &op.trans;
+    let trans_sq = f64::from(t[0]) * f64::from(t[0])
+        + f64::from(t[1]) * f64::from(t[1])
+        + f64::from(t[2]) * f64::from(t[2]);
+    if !trans_sq.is_finite() || trans_sq >= 0.5 * 0.5 {
+        return false;
+    }
+    let identity = [1.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut frob_sq = 0.0_f64;
+    for k in 0..9 {
+        let d = f64::from(r[k]) - identity[k];
+        frob_sq += d * d;
+    }
+    frob_sq.is_finite() && frob_sq < 1e-2 * 1e-2
+}
+
+#[inline]
+fn is_near_duplicate_se3(a: &RawAssemblyOp, b: &RawAssemblyOp) -> bool {
+    let mut trans_sq = 0.0_f64;
+    for k in 0..3 {
+        let d = f64::from(a.trans[k]) - f64::from(b.trans[k]);
+        trans_sq += d * d;
+    }
+    if !trans_sq.is_finite() || trans_sq >= 0.5 * 0.5 {
+        return false;
+    }
+    let mut frob_sq = 0.0_f64;
+    for k in 0..9 {
+        let d = f64::from(a.rot_3x3[k]) - f64::from(b.rot_3x3[k]);
+        frob_sq += d * d;
+    }
+    frob_sq.is_finite() && frob_sq < 1e-2 * 1e-2
+}
+
 fn expand_entity_assembly_ops(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     pdb_id: &str,
     stem_has_assembly1_meta: bool,
     ent: &mut StemPolymerEntity,
+    match_ctx: &mut SiblingMatchContext,
 ) {
     let stored_seeds: Vec<(String, P3dChainId)> = ent
         .pdb_chains
@@ -1143,6 +1181,7 @@ fn expand_entity_assembly_ops(
                 .map(|rc| (ch.clone(), rc.source_cid))
         })
         .collect();
+    let mut stored_cids: BTreeSet<P3dChainId> = stored_seeds.iter().map(|&(_, cid)| cid).collect();
     for (base_chain, base_cid) in stored_seeds {
         let ops = p3d.assembly_ops_for_chain(base_cid);
         let mut next_suffix = 2u32;
@@ -1156,6 +1195,28 @@ fn expand_entity_assembly_ops(
                 continue;
             }
             let op_src_cid = P3dChainId::new(op.source_chain_id).unwrap_or(base_cid);
+            let same_entity = op_src_cid == base_cid
+                || stored_cids.contains(&op_src_cid)
+                || chains_belong_to_same_polymer_entity(p3d, base_cid, op_src_cid, match_ctx);
+            if !same_entity {
+                continue;
+            }
+            let near_identity = is_near_identity_se3(op);
+            if near_identity && stored_cids.contains(&op_src_cid) {
+                continue;
+            }
+            if !near_identity
+                && ent.pdb_chains.values().any(|rec| {
+                    rec.resolved.is_some_and(|rc| {
+                        rc.source_cid == op_src_cid
+                            && rc
+                                .se3_op
+                                .is_some_and(|prev| is_near_duplicate_se3(&prev, op))
+                    })
+                })
+            {
+                continue;
+            }
             let raw_label = op.mate_chain_label_str();
             let mate_label = if !raw_label.is_empty() && !ent.pdb_chains.contains_key(raw_label) {
                 raw_label.to_owned()
@@ -1168,11 +1229,17 @@ fn expand_entity_assembly_ops(
                     }
                 }
             };
-            let proximity_rank = u16::try_from(op_idx.saturating_add(1)).unwrap_or(u16::MAX);
+            let (resolved, proximity_rank) = if near_identity {
+                stored_cids.insert(op_src_cid);
+                (ResolvedAssemblyChain::stored(op_src_cid), 0u16)
+            } else {
+                let rank = u16::try_from(op_idx.saturating_add(1)).unwrap_or(u16::MAX);
+                (ResolvedAssemblyChain::virtual_mate(op_src_cid, *op), rank)
+            };
             ent.pdb_chains.insert(
                 mate_label.clone(),
                 StemChainRecord {
-                    resolved: Some(ResolvedAssemblyChain::virtual_mate(op_src_cid, *op)),
+                    resolved: Some(resolved),
                     accession: format!("{pdb_id}_{mate_label}"),
                     proximity_rank,
                 },
@@ -1280,7 +1347,7 @@ fn canonicalize_and_optionally_expand_stem_entities(
     }
 
     for ent in &mut merged {
-        expand_entity_assembly_ops(p3d, pdb_id, stem_has_assembly1_meta, ent);
+        expand_entity_assembly_ops(p3d, pdb_id, stem_has_assembly1_meta, ent, match_ctx);
     }
 
     merged

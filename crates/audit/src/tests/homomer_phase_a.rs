@@ -1209,3 +1209,255 @@ fn p3d_v4_monomer_audit_emits_pdb_native_homooligomer_info_without_masking_surfa
         "True biological monomer must not emit PDB_NATIVE_HOMOOLIGOMER_INFO"
     );
 }
+
+fn make_sourced_biomt_op(
+    source_ordinal: u32,
+    label: &str,
+    delta: [f32; 3],
+) -> pvault_core::types::RawAssemblyOp {
+    use pvault_core::types::{ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, RawAssemblyOp};
+
+    RawAssemblyOp {
+        rot_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        trans: delta,
+        source_chain_id: source_ordinal,
+        mate_chain_label: RawAssemblyOp::encode_mate_chain_label(label),
+        flags: ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+        assembly_id: 1,
+        reserved: [0; 6],
+    }
+}
+
+#[test]
+fn p3d_v4_heterodimer_cross_entity_ops_rejected_for_homodimer() {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_b = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID HetA\nHA_1 {seq_a}\n//\n# STOCKHOLM 1.0\n#=GF ID HetB\nHB_1 {seq_b}\n//\n"
+    );
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 1,
+        assembly1_total_chains: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    // Exact p3d_ingest global_asm1 layout: A carries cross-entity partner B (ordinal 1, identity),
+    // and B carries cross-entity partner A (ordinal 0, identity).
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![
+            (
+                build_wwpdb_chain_with_offset("1HET_A", None, seq_a, 0, [0.0, 0.0, 0.0]),
+                meta,
+                vec![make_sourced_biomt_op(1, "B", [0.0, 0.0, 0.0])],
+            ),
+            (
+                build_wwpdb_chain_with_offset("1HET_B", None, seq_b, 0, [0.0, 5.5, 0.0]),
+                meta,
+                vec![make_sourced_biomt_op(0, "A", [0.0, 0.0, 0.0])],
+            ),
+        ],
+    );
+
+    // Novel homodimer [A1, A2] must NOT absorb cross-entity partner 1HET_B!
+    let hom_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">A1\n{seq_a}\n>A2\n{seq_a}\n"
+        )))
+        .expect("homodimer audit");
+    assert_eq!(
+        hom_rep.novelty_status,
+        ConstructNoveltyStatus::NovelComplex,
+        "Novel homodimer must NOT falsely match experimental heterodimer 1HET via cross-entity ops"
+    );
+    assert!(hom_rep.shared_pdb_assemblies.is_empty());
+    assert_eq!(
+        hom_rep.chains[0]
+            .surface_audit
+            .as_ref()
+            .expect("surface0")
+            .protected_interface_residues_count,
+        0
+    );
+
+    // True heterodimer [A, B] MUST still resolve as AlreadySolved with ["A", "B"].
+    let het_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">A\n{seq_a}\n>B\n{seq_b}\n"
+        )))
+        .expect("heterodimer audit");
+    assert_eq!(
+        het_rep.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved
+    );
+    let top = het_rep.shared_pdb_assemblies.first().expect("1HET");
+    assert_eq!(top.pdb_id, "1HET");
+    let mapped: Vec<&str> = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped, vec!["A", "B"]);
+}
+
+#[test]
+fn p3d_v4_real_global_asm1_alpha2_beta2_rejects_alpha4_homotetramer() {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, P3D_SELF_SOURCE_CHAIN_ID,
+        RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_b = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID GAlp\nGA_1 {seq_a}\n//\n# STOCKHOLM 1.0\n#=GF ID GBet\nGB_1 {seq_b}\n//\n"
+    );
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 2,
+        assembly1_total_chains: 4,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    // Real p3d_ingest global_asm1: 4HET_A (ordinal 0) carries A#2 (self), B (ord 1, I), B#2 (ord 1, +5.5y);
+    // 4HET_B (ordinal 1) carries B#2 (self), A (ord 0, I), A#2 (ord 0, +5.5y).
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![
+            (
+                build_wwpdb_chain_with_offset("4HET_A", None, seq_a, 0, [0.0, 0.0, 0.0]),
+                meta,
+                vec![
+                    make_sourced_biomt_op(P3D_SELF_SOURCE_CHAIN_ID, "A#2", [0.0, 5.5, 0.0]),
+                    make_sourced_biomt_op(1, "B", [0.0, 0.0, 0.0]),
+                    make_sourced_biomt_op(1, "B#2", [0.0, 5.5, 0.0]),
+                ],
+            ),
+            (
+                build_wwpdb_chain_with_offset("4HET_B", None, seq_b, 0, [5.5, 0.0, 0.0]),
+                meta,
+                vec![
+                    make_sourced_biomt_op(P3D_SELF_SOURCE_CHAIN_ID, "B#2", [0.0, 5.5, 0.0]),
+                    make_sourced_biomt_op(0, "A", [0.0, 0.0, 0.0]),
+                    make_sourced_biomt_op(0, "A#2", [0.0, 5.5, 0.0]),
+                ],
+            ),
+        ],
+    );
+
+    // True alpha2-beta2 maps cleanly to ["A", "A#2", "B", "B#2"].
+    let ab_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">A1\n{seq_a}\n>A2\n{seq_a}\n>B1\n{seq_b}\n>B2\n{seq_b}\n"
+        )))
+        .expect("a2b2 audit");
+    assert_eq!(ab_rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    let top_ab = ab_rep.shared_pdb_assemblies.first().expect("4HET");
+    let mapped_ab: Vec<&str> = top_ab
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped_ab, vec!["A", "A#2", "B", "B#2"]);
+
+    // Novel alpha4 homotetramer must ONLY map 2/4 chains (A, A#2) -> HomologComplexKnown, NOT AlreadySolved!
+    let a4_rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">A1\n{seq_a}\n>A2\n{seq_a}\n>A3\n{seq_a}\n>A4\n{seq_a}\n"
+        )))
+        .expect("a4 audit");
+    assert_eq!(
+        a4_rep.novelty_status,
+        ConstructNoveltyStatus::HomologComplexKnown,
+        "alpha4 query against alpha2-beta2 must not absorb beta ops to claim 4/4 AlreadySolved"
+    );
+    let top_a4 = a4_rep.shared_pdb_assemblies.first().expect("4HET partial");
+    assert_eq!(top_a4.subunit_mappings.len(), 2);
+}
+
+#[test]
+fn p3d_v4_domain_swapped_multiconformer_homodimer_no_phantom_duplicates() {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_b = &seq[..seq.len() - 1];
+    // Shift B halfway along A's helix axis so only ~half of A contacts B within 8 Å
+    // (whereas a 0.0 Å phantom self-duplicate would mask 100% of all 72 residues!).
+    let res_a: Vec<Residue> = seq.bytes().filter_map(Residue::from_ascii).collect();
+    let pi = std::f32::consts::PI;
+    let atoms_a = synthesize_ideal_backbone(
+        &res_a,
+        &vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); res_a.len()],
+    );
+    let half_shift = [
+        atoms_a[40].ca[0] - atoms_a[0].ca[0],
+        atoms_a[40].ca[1] - atoms_a[0].ca[1],
+        atoms_a[40].ca[2] - atoms_a[0].ca[2] + 5.0,
+    ];
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID SwapFam\nSWP_1 {seq}\n//\n");
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 2,
+        assembly1_total_chains: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    // Both conformers stored in Assembly 1 with real p3d_ingest cross-referencing identity ops.
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![
+            (
+                build_wwpdb_chain_with_offset("1SWP_A", None, seq, 0, [0.0, 0.0, 0.0]),
+                meta,
+                vec![make_sourced_biomt_op(1, "B", [0.0, 0.0, 0.0])],
+            ),
+            (
+                build_wwpdb_chain_with_offset("1SWP_B", None, seq_b, 0, half_shift),
+                meta,
+                vec![make_sourced_biomt_op(0, "A", [0.0, 0.0, 0.0])],
+            ),
+        ],
+    );
+
+    // Querying 4 copies against a 2-chain domain-swapped homodimer must map strictly 2/4 chains
+    // (HomologComplexKnown), never inflating to 4 phantom chains (A, B, A#2, B#2).
+    let rep4 = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">C1\n{seq}\n>C2\n{seq}\n>C3\n{seq}\n>C4\n{seq}\n"
+        )))
+        .expect("4-mer audit");
+    assert_eq!(
+        rep4.novelty_status,
+        ConstructNoveltyStatus::HomologComplexKnown,
+        "2-chain multi-conformer homodimer must not fabricate phantom duplicates to satisfy a 4-mer"
+    );
+    let top = rep4.shared_pdb_assemblies.first().expect("1SWP");
+    assert_eq!(top.subunit_mappings.len(), 2);
+    let mapped: Vec<&str> = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped, vec!["A", "B"]);
+    // Also verify interface mask is strictly < 100% of residues (no 0.0 Å self-overlap!).
+    let masked = rep4.chains[0]
+        .surface_audit
+        .as_ref()
+        .expect("surface")
+        .protected_interface_residues_count;
+    assert!(
+        masked > 0 && usize::from(masked) < seq.len(),
+        "Expected partial real dimer interface (0 < masked < {}), got {masked} (0.0 Å self-overlap would mask 100%)",
+        seq.len()
+    );
+}
