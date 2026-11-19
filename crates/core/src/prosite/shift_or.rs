@@ -277,7 +277,11 @@ impl MultiBranchShiftOr {
         }
 
         let first_small_class = if all_rigid_no_opt_prefix {
-            SmallClassCodes::from_allowed(&first_union)
+            // Only enable 8-lane SWAR idle-word skipping when the union of branch start codes
+            // has cardinality <= 2 (skip rate >= 43%); at 3..=4 distinct codes, >70-83% of
+            // 8-residue packed words trigger anyway, causing branch mispredictions vs. the
+            // branchless packed-word loop.
+            SmallClassCodes::from_allowed(&first_union).filter(|sc| sc.len <= 2)
         } else {
             None
         };

@@ -8,7 +8,7 @@
 
 use super::catalog_data::{CURATED_MOTIFS, PROSITE_BY_ID_INDEX, PROSITE_MOTIFS};
 use super::shift_or::{MAX_PACKED_SHIFT_OR_BRANCHES, MultiBranchShiftOr, ShiftOrAutomaton};
-use super::{PrositeBranch, PrositePattern, TeddyAnchorPair, TerminalAnchorSpec};
+use super::{PrositeBranch, PrositePattern, TerminalAnchorSpec};
 use crate::biophysics::AaComposition;
 use crate::types::{Construct, ConstructSpan1, Pos1, Residue, SequenceTermini, Span1, State3Di};
 use serde::{Deserialize, Serialize};
@@ -677,6 +677,42 @@ static COMPILED_CATALOG_MOTIFS: LazyLock<Vec<CompiledCatalogMotif>> = LazyLock::
 
 /// Stack-allocated L1-resident (`3,332 B`, `0` heap allocations) single-pass residue presence and
 /// gapped residue-pair signature over `delta in 0..=31` (`INV-MOTIF-CATALOG-PAIR-SIG-5`).
+#[derive(Copy, Clone)]
+struct RigidPairConstraint {
+    lead_mask32: u32,
+    trail_mask32: u32,
+    delta: u8,            // 1..=31; 0 = sentinel (empty slot)
+    lead_single_code: u8, // 0..26 when lead_mask32 has popcnt == 1, else u8::MAX
+}
+
+impl RigidPairConstraint {
+    const EMPTY: Self = Self {
+        lead_mask32: 0,
+        trail_mask32: 0,
+        delta: 0,
+        lead_single_code: u8::MAX,
+    };
+
+    #[inline]
+    fn from_masks(lead_mask32: u32, trail_mask32: u32, delta: u8) -> Self {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "lead_mask32 only uses bits 0..26 so trailing_zeros fits in u8"
+        )]
+        let lead_single_code = if lead_mask32.is_power_of_two() {
+            lead_mask32.trailing_zeros() as u8
+        } else {
+            u8::MAX
+        };
+        Self {
+            lead_mask32,
+            trail_mask32,
+            delta,
+            lead_single_code,
+        }
+    }
+}
+
 struct SequencePairSignature {
     present_mask32: u32,
     gapped_pairs: [[u32; Residue::COUNT]; 32],
@@ -703,16 +739,16 @@ impl SequencePairSignature {
     }
 
     #[inline]
-    fn matches_teddy_anchor(&self, anchor: &TeddyAnchorPair) -> bool {
-        let d = usize::from(anchor.masks.delta);
+    fn matches_rigid_pair(&self, pair: RigidPairConstraint) -> bool {
+        let d = usize::from(pair.delta);
         if d == 0 {
-            return (self.present_mask32 & anchor.masks.lead_mask32) != 0;
+            return true;
         }
-        let trail_mask = anchor.masks.trail_mask32;
-        if let Some(l_code) = anchor.masks.lead_single_code {
-            return (self.gapped_pairs[d][usize::from(l_code)] & trail_mask) != 0;
+        let trail_mask = pair.trail_mask32;
+        if usize::from(pair.lead_single_code) < Residue::COUNT {
+            return (self.gapped_pairs[d][usize::from(pair.lead_single_code)] & trail_mask) != 0;
         }
-        let mut lm = anchor.masks.lead_mask32 & self.present_mask32;
+        let mut lm = pair.lead_mask32 & self.present_mask32;
         while lm != 0 {
             let r = lm.trailing_zeros() as usize;
             lm &= lm - 1;
@@ -722,6 +758,179 @@ impl SequencePairSignature {
         }
         false
     }
+}
+
+const MAX_BRANCH_PAIR_CONSTRAINTS: usize = 8;
+
+#[derive(Copy, Clone)]
+struct BranchPairGate {
+    required_single_mask32: u32,
+    pair0: RigidPairConstraint,
+    pair1: RigidPairConstraint,
+    extra_start: u16,
+    extra_len: u8,
+}
+
+impl BranchPairGate {
+    #[inline]
+    fn matches(self, sig: &SequencePairSignature, extra_pairs: &[RigidPairConstraint]) -> bool {
+        if (sig.present_mask32 & self.required_single_mask32) != self.required_single_mask32 {
+            return false;
+        }
+        if !sig.matches_rigid_pair(self.pair0) || !sig.matches_rigid_pair(self.pair1) {
+            return false;
+        }
+        if self.extra_len > 0 {
+            let start = usize::from(self.extra_start);
+            let end = start + usize::from(self.extra_len);
+            for &p in &extra_pairs[start..end] {
+                if !sig.matches_rigid_pair(p) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn select_diverse_rigid_pairs(
+    candidates: &[(u16, u8, u8, usize, usize, u32, u32)],
+) -> ([RigidPairConstraint; MAX_BRANCH_PAIR_CONSTRAINTS], usize) {
+    let mut selected = [RigidPairConstraint::EMPTY; MAX_BRANCH_PAIR_CONSTRAINTS];
+    let mut used_cand = vec![false; candidates.len()];
+    let mut covered_pos = 0u64;
+    let mut count = 0usize;
+
+    for (idx, &(_, _, delta, i, j, mi, mj)) in candidates.iter().enumerate() {
+        if count >= MAX_BRANCH_PAIR_CONSTRAINTS {
+            break;
+        }
+        let pos_bits = (1u64 << i) | (1u64 << j);
+        if (covered_pos & pos_bits) != pos_bits {
+            selected[count] = RigidPairConstraint::from_masks(mi, mj, delta);
+            count += 1;
+            used_cand[idx] = true;
+            covered_pos |= pos_bits;
+        }
+    }
+    for (idx, &(_, _, delta, _, _, mi, mj)) in candidates.iter().enumerate() {
+        if count >= MAX_BRANCH_PAIR_CONSTRAINTS {
+            break;
+        }
+        if !used_cand[idx] {
+            selected[count] = RigidPairConstraint::from_masks(mi, mj, delta);
+            count += 1;
+        }
+    }
+    (selected, count)
+}
+
+/// Extracts provably sound (`0` false-negative) mandatory single-AA presence bits and up to
+/// `MAX_BRANCH_PAIR_CONSTRAINTS` (`8`) tightest rigid fixed-distance pairs (`delta in 1..=31`)
+/// directly from a compiled [`ShiftOrAutomaton`].
+fn extract_branch_pair_gate(
+    fwd: &ShiftOrAutomaton,
+    extra_pairs: &mut Vec<RigidPairConstraint>,
+) -> Option<BranchPairGate> {
+    let len = fwd.len.min(64);
+    if len == 0 {
+        return None;
+    }
+    let mut pos_mask32 = [0u32; 64];
+    let valid_bits = if len == 64 { !0u64 } else { (1u64 << len) - 1 };
+    for aa in 0..Residue::COUNT {
+        let mut bits = (!fwd.char_masks[aa]) & valid_bits;
+        while bits != 0 {
+            let p = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            pos_mask32[p] |= 1u32 << aa;
+        }
+    }
+    // Every leading prefix bit strictly below the highest `start_entry_mask` bit is optional,
+    // and every bit in `opt_mask_0 | opt_mask_1` is optional. All remaining bits are strictly
+    // mandatory, and any contiguous run of non-optional bits has exact fixed pairwise distances.
+    let highest_start_bit = if fwd.start_entry_mask == 0 {
+        0
+    } else {
+        fwd.start_entry_mask.ilog2()
+    };
+    let prefix_opt = if highest_start_bit == 0 {
+        0u64
+    } else {
+        (1u64 << highest_start_bit) - 1
+    };
+    let opt_all = prefix_opt | fwd.opt_mask_0 | fwd.opt_mask_1;
+
+    let mut required_single_mask32 = 0u32;
+    let mut candidates: Vec<(u16, u8, u8, usize, usize, u32, u32)> = Vec::new();
+    let mut p = 0usize;
+    while p < len {
+        if ((opt_all >> p) & 1) != 0 {
+            p += 1;
+            continue;
+        }
+        let run_start = p;
+        while p < len && ((opt_all >> p) & 1) == 0 {
+            if pos_mask32[p].is_power_of_two() {
+                required_single_mask32 |= pos_mask32[p];
+            }
+            p += 1;
+        }
+        let run_end = p;
+        for i in run_start..run_end {
+            let mi = pos_mask32[i];
+            let ci = mi.count_ones();
+            if ci == 0 || ci > 12 {
+                continue;
+            }
+            for (j, &mj) in pos_mask32
+                .iter()
+                .enumerate()
+                .take(run_end.min(i + 32))
+                .skip(i + 1)
+            {
+                let cj = mj.count_ones();
+                if cj == 0 || cj > 12 {
+                    continue;
+                }
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "ci, cj <= 12 so ci * cj <= 144 fits in u16; j - i <= 31 fits in u8"
+                )]
+                let (score, delta) = ((ci * cj) as u16, (j - i) as u8);
+                candidates.push((score, u8::from(ci > 1), delta, i, j, mi, mj));
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_unstable_by_key(|&(score, non_single, delta, i, j, _, _)| {
+        (score, non_single, delta, i, j)
+    });
+    let (selected, count) = select_diverse_rigid_pairs(&candidates);
+    let extra_start = u16::try_from(extra_pairs.len()).ok()?;
+    let extra_len = if count > 2 {
+        extra_pairs.extend_from_slice(&selected[2..count]);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "count <= MAX_BRANCH_PAIR_CONSTRAINTS (8), so count - 2 <= 6 fits in u8"
+        )]
+        {
+            (count - 2) as u8
+        }
+    } else {
+        0
+    };
+
+    Some(BranchPairGate {
+        required_single_mask32,
+        pair0: selected[0],
+        pair1: selected[1],
+        extra_start,
+        extra_len,
+    })
 }
 
 #[inline]
@@ -748,6 +957,22 @@ fn branch_passes_terminal_gate(
                     != 0
         }
     }
+}
+
+#[derive(Copy, Clone)]
+struct SingleBranchPairEntry {
+    motif_idx: u16,
+    min_len: u16,
+    high_frequency: bool,
+    gate: BranchPairGate,
+}
+
+struct MultiBranchPairEntry {
+    motif_idx: u16,
+    min_len: u16,
+    high_frequency: bool,
+    branch_gates: Vec<BranchPairGate>,
+    has_anchored_branch: bool,
 }
 
 struct CatalogShiftOrBatch {
@@ -811,9 +1036,19 @@ fn pack_catalog_shift_or_batches(
 }
 
 /// 3-bucket process-wide catalog pre-dispatch index (`INV-MOTIF-CATALOG-PAIR-SIG-5`).
+///
+/// 1. `anchored_only`: purely terminal-anchored motifs gated by `SequenceTermini` + end residue.
+/// 2. `single_branch_pair_gated` & `multi_branch_pair_gated`: contiguous 36-byte L2-resident
+///    multi-pair gates (`BranchPairGate` + CSR `extra_pairs`, up to 8 diverse rigid fixed-distance
+///    pairs + mandatory single-AA `required_single_mask32`) filtering motifs before AVX2 Teddy
+///    `find_all_spans`.
+/// 3. `anchorless_batches`: remaining motifs without rigid fixed-distance pairs, packed into
+///    64-bit `MultiBranchShiftOr` words.
 struct CatalogMotifPreIndex {
     anchored_only: Vec<u16>,
-    pair_gated: Vec<u16>,
+    single_branch_pair_gated: Vec<SingleBranchPairEntry>,
+    multi_branch_pair_gated: Vec<MultiBranchPairEntry>,
+    extra_pairs: Vec<RigidPairConstraint>,
     anchorless_batches: Vec<CatalogShiftOrBatch>,
     anchorless_fallback: Vec<u16>,
     anchorless_mixed_anchored: Vec<u16>,
@@ -823,7 +1058,9 @@ struct CatalogMotifPreIndex {
 impl CatalogMotifPreIndex {
     fn build(items: &[CompiledCatalogMotif]) -> Self {
         let mut anchored_only = Vec::new();
-        let mut pair_gated = Vec::new();
+        let mut single_branch_pair_gated = Vec::new();
+        let mut multi_branch_pair_gated = Vec::new();
+        let mut extra_pairs = Vec::new();
         let mut anchorless_normal: Vec<(u16, &ShiftOrAutomaton)> = Vec::new();
         let mut anchorless_freq: Vec<(u16, &ShiftOrAutomaton)> = Vec::new();
         let mut anchorless_fallback = Vec::new();
@@ -843,15 +1080,45 @@ impl CatalogMotifPreIndex {
                 anchored_only.push(idx);
                 continue;
             }
-            let all_unanchored_have_teddy = branches
-                .iter()
-                .filter(|b| !b.anchors.is_anchored())
-                .all(|b| b.teddy_anchor.is_some());
-            if all_unanchored_have_teddy {
-                pair_gated.push(idx);
+
+            let saved_extra_len = extra_pairs.len();
+            let mut branch_gates = Vec::new();
+            let mut all_unanchored_gated = true;
+            let mut has_anchored_branch = false;
+            for b in branches {
+                if b.anchors.is_anchored() {
+                    has_anchored_branch = true;
+                } else if let Some(gate) = extract_branch_pair_gate(&b.fwd, &mut extra_pairs) {
+                    branch_gates.push(gate);
+                } else {
+                    all_unanchored_gated = false;
+                    break;
+                }
+            }
+
+            if all_unanchored_gated && !branch_gates.is_empty() {
+                let min_len = item.compiled.composition_bounds().min_len;
+                if branches.len() == 1 && !has_anchored_branch {
+                    single_branch_pair_gated.push(SingleBranchPairEntry {
+                        motif_idx: idx,
+                        min_len,
+                        high_frequency: item.high_frequency,
+                        gate: branch_gates[0],
+                    });
+                } else {
+                    multi_branch_pair_gated.push(MultiBranchPairEntry {
+                        motif_idx: idx,
+                        min_len,
+                        high_frequency: item.high_frequency,
+                        branch_gates,
+                        has_anchored_branch,
+                    });
+                }
                 continue;
             }
-            if branches.iter().any(|b| b.anchors.is_anchored()) {
+            extra_pairs.truncate(saved_extra_len);
+
+            if has_anchored_branch {
                 anchorless_mixed_anchored.push(idx);
             }
             for b in branches {
@@ -883,7 +1150,9 @@ impl CatalogMotifPreIndex {
 
         Self {
             anchored_only,
-            pair_gated,
+            single_branch_pair_gated,
+            multi_branch_pair_gated,
+            extra_pairs,
             anchorless_batches,
             anchorless_fallback,
             anchorless_mixed_anchored,
@@ -1002,26 +1271,44 @@ fn scan_catalog_buckets_1_and_2<S>(
         }
     }
 
-    for &idx in &pre.pair_gated {
-        let item = &items[usize::from(idx)];
-        if (!ctx.include_frequent && item.high_frequency)
-            || !item
+    let seq_len = residues.len();
+    for entry in &pre.single_branch_pair_gated {
+        if (!ctx.include_frequent && entry.high_frequency)
+            || seq_len < usize::from(entry.min_len)
+            || !entry.gate.matches(sig, &pre.extra_pairs)
+        {
+            continue;
+        }
+        let item = &items[usize::from(entry.motif_idx)];
+        if item
+            .compiled
+            .composition_bounds()
+            .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
+        {
+            push_matched_catalog_dto(item, item.compiled.find_all_spans(ctx.slice), false, hits);
+        }
+    }
+
+    for entry in &pre.multi_branch_pair_gated {
+        if (!ctx.include_frequent && entry.high_frequency) || seq_len < usize::from(entry.min_len) {
+            continue;
+        }
+        let any_unanchored = entry
+            .branch_gates
+            .iter()
+            .any(|&gate| gate.matches(sig, &pre.extra_pairs));
+        let item = &items[usize::from(entry.motif_idx)];
+        let any_branch_cand = any_unanchored
+            || (entry.has_anchored_branch
+                && item.compiled.branches().iter().any(|b| {
+                    b.anchors.is_anchored() && branch_passes_terminal_gate(b, residues, termini)
+                }));
+        if any_branch_cand
+            && item
                 .compiled
                 .composition_bounds()
                 .is_satisfied_by_with_mass(&ctx.comp, ctx.mass_floor, ctx.mass_ceil)
         {
-            continue;
-        }
-        let any_branch_cand = item.compiled.branches().iter().any(|b| {
-            if b.anchors.is_anchored() {
-                branch_passes_terminal_gate(b, residues, termini)
-            } else {
-                b.teddy_anchor
-                    .as_ref()
-                    .is_none_or(|a| sig.matches_teddy_anchor(a))
-            }
-        });
-        if any_branch_cand {
             push_matched_catalog_dto(item, item.compiled.find_all_spans(ctx.slice), false, hits);
         }
     }
