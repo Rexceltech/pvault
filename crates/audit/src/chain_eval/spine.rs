@@ -77,6 +77,14 @@ pub(crate) fn project_interchain_3d_contact_pair(
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpineReuseDecision {
+    Reuse(usize),
+    ComputeFresh {
+        record_unpinned_for_rep: Option<usize>,
+    },
+}
+
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     pub(crate) fn precompute_chain_spines(
         self,
@@ -87,6 +95,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let parsed_chains = asm_input.parsed_chains;
         let mut spines: Vec<PrecomputedChainSpine> = Vec::with_capacity(parsed_chains.len());
         let mut target_cids: Vec<Option<ClusterId>> = Vec::with_capacity(parsed_chains.len());
+        let mut reuse_cache = crate::CrossHeaderReuseCache::new(parsed_chains.len());
 
         for (idx, chain) in parsed_chains.iter().enumerate() {
             let forced_cid = (idx == 0).then_some(explicit_cid).flatten();
@@ -98,32 +107,28 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             });
             target_cids.push(target_cid);
 
-            let rep_idx = asm_input
-                .partition
-                .chain_to_rep_idx
-                .get(idx)
-                .copied()
-                .unwrap_or(idx);
-            let can_reuse_rep = rep_idx < idx
-                && target_cids[rep_idx] == target_cid
-                && (chain.header == parsed_chains[rep_idx].header
-                    || self.structure_vault().is_some_and(|p3d| {
-                        p3d.contains_join(pvault_storage::p3d::CrossTableJoinKey::BySeqHash(
-                            pvault_core::types::SeqHash64::compute(&chain.residues),
-                        ))
-                    })
-                    || !self.header_resolves_any_vault_or_p3d_accession(&chain.header));
-            if can_reuse_rep {
-                let rep = &spines[rep_idx];
-                spines.push(PrecomputedChainSpine {
-                    matched_motifs: rep.matched_motifs.clone(),
-                    pre_resolved_3d: rep.pre_resolved_3d.clone(),
-                    core: rep.core.clone(),
-                    quaternary_interface_mask: vec![false; chain.residues.len()],
-                    interchain_3d_mask: Vec::new(),
-                });
-                continue;
-            }
+            let record_unpinned_for_rep = match self.resolve_spine_reuse_decision(
+                &mut reuse_cache,
+                asm_input,
+                &spines,
+                &target_cids,
+                idx,
+            ) {
+                SpineReuseDecision::Reuse(donor) => {
+                    let rep = &spines[donor];
+                    spines.push(PrecomputedChainSpine {
+                        matched_motifs: rep.matched_motifs.clone(),
+                        pre_resolved_3d: rep.pre_resolved_3d.clone(),
+                        core: rep.core.clone(),
+                        quaternary_interface_mask: vec![false; chain.residues.len()],
+                        interchain_3d_mask: Vec::new(),
+                    });
+                    continue;
+                }
+                SpineReuseDecision::ComputeFresh {
+                    record_unpinned_for_rep,
+                } => record_unpinned_for_rep,
+            };
 
             let pre_resolved_3d = self
                 .resolve_chain_precomputed_3d(&chain.header, &chain.residues, target_cid)
@@ -142,6 +147,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 quaternary_interface_mask: vec![false; chain.residues.len()],
                 interchain_3d_mask: Vec::new(),
             });
+            if let Some(rep_idx) = record_unpinned_for_rep {
+                reuse_cache.record_unpinned_donor(rep_idx, idx);
+            }
         }
 
         mark_pairwise_interchain_3d_interfaces(&mut spines);
@@ -164,6 +172,57 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 );
         }
         spines
+    }
+
+    fn resolve_spine_reuse_decision(
+        self,
+        reuse_cache: &mut crate::CrossHeaderReuseCache,
+        asm_input: &AssemblyInterfaceMaskInput<'_>,
+        spines: &[PrecomputedChainSpine],
+        target_cids: &[Option<ClusterId>],
+        idx: usize,
+    ) -> SpineReuseDecision {
+        let rep_idx = asm_input
+            .partition
+            .chain_to_rep_idx
+            .get(idx)
+            .copied()
+            .unwrap_or(idx);
+        if rep_idx >= idx {
+            return SpineReuseDecision::ComputeFresh {
+                record_unpinned_for_rep: None,
+            };
+        }
+        let parsed_chains = asm_input.parsed_chains;
+        let target_cid = target_cids[idx];
+        let chain = &parsed_chains[idx];
+        let rep_same_target = target_cids[rep_idx] == target_cid;
+        let exact_seq_hash_resolved = rep_same_target
+            && spines[rep_idx].pre_resolved_3d.is_some()
+            && self.structure_vault().is_some_and(|p3d| {
+                p3d.contains_join(pvault_storage::p3d::CrossTableJoinKey::BySeqHash(
+                    pvault_core::types::SeqHash64::compute(&chain.residues),
+                ))
+            });
+        if (rep_same_target && chain.header == parsed_chains[rep_idx].header)
+            || exact_seq_hash_resolved
+        {
+            return SpineReuseDecision::Reuse(rep_idx);
+        }
+        match reuse_cache.check_unpinned_reuse(self, parsed_chains, rep_idx, idx) {
+            crate::CrossHeaderReuseState::ReuseUnpinned(donor)
+                if target_cids[donor] == target_cid =>
+            {
+                SpineReuseDecision::Reuse(donor)
+            }
+            crate::CrossHeaderReuseState::FreshUnpinned => SpineReuseDecision::ComputeFresh {
+                record_unpinned_for_rep: Some(rep_idx),
+            },
+            crate::CrossHeaderReuseState::ReuseUnpinned(_)
+            | crate::CrossHeaderReuseState::Pinned => SpineReuseDecision::ComputeFresh {
+                record_unpinned_for_rep: None,
+            },
+        }
     }
 
     fn mark_solved_assembly_interchain_3d_interfaces(

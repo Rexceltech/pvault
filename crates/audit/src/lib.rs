@@ -629,17 +629,78 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         })
         .unwrap_or_default()
     }
+}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CrossHeaderReuseState {
+    Pinned,
+    FreshUnpinned,
+    ReuseUnpinned(usize),
+}
+
+pub(crate) struct CrossHeaderReuseCache {
+    header_resolves: Vec<Option<bool>>,
+    unpinned_donor: Vec<Option<usize>>,
+}
+
+impl CrossHeaderReuseCache {
+    pub(crate) fn new(chain_count: usize) -> Self {
+        Self {
+            header_resolves: vec![None; chain_count],
+            unpinned_donor: vec![None; chain_count],
+        }
+    }
+
+    pub(crate) fn check_unpinned_reuse<S: VaultStorage>(
+        &mut self,
+        svc: AuditSvc<'_, S>,
+        chains: &[ParsedFastaChain],
+        rep_idx: usize,
+        idx: usize,
+    ) -> CrossHeaderReuseState {
+        let cur_resolves = *self.header_resolves[idx].get_or_insert_with(|| {
+            svc.header_resolves_any_vault_or_p3d_accession(&chains[idx].header)
+        });
+        if cur_resolves {
+            return CrossHeaderReuseState::Pinned;
+        }
+        if self.unpinned_donor[rep_idx].is_none() {
+            let rep_resolves = *self.header_resolves[rep_idx].get_or_insert_with(|| {
+                svc.header_resolves_any_vault_or_p3d_accession(&chains[rep_idx].header)
+            });
+            if !rep_resolves {
+                self.unpinned_donor[rep_idx] = Some(rep_idx);
+            }
+        }
+        match self.unpinned_donor[rep_idx] {
+            Some(donor) => CrossHeaderReuseState::ReuseUnpinned(donor),
+            None => CrossHeaderReuseState::FreshUnpinned,
+        }
+    }
+
+    pub(crate) fn record_unpinned_donor(&mut self, rep_idx: usize, idx: usize) {
+        if self.unpinned_donor[rep_idx].is_none() {
+            self.unpinned_donor[rep_idx] = Some(idx);
+        }
+    }
+}
+
+impl<S: VaultStorage> AuditSvc<'_, S> {
     /// Metadata-only $O(\log B)$ check for whether `header`'s first token matches any `.pvault`
     /// or `.p3d` accession, ensuring cross-header reuse never drops explicit header-pinned templates (`INV-5`).
     pub(crate) fn header_resolves_any_vault_or_p3d_accession(self, header: &str) -> bool {
-        let Some(tok) = header.split_ascii_whitespace().next() else {
+        let Some(tok) = header.split_whitespace().next() else {
             return false;
         };
         if tok.is_empty() {
             return false;
         }
-        if lookup_header_accession_seq_id(self.reader().metadata(), header).is_some() {
+        let meta = self.reader().metadata();
+        if lookup_header_accession_seq_id(meta, header).is_some()
+            || !meta
+                .lookup_accession_stem_fast(tok, std::num::NonZeroU32::MIN)
+                .is_empty()
+        {
             return true;
         }
         self.structure_vault().is_some_and(|p3d| {
@@ -659,22 +720,42 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let is_multimer = chains.len() >= 2;
         let partition = SubunitEquivalencePartition::from_parsed_chains(chains);
         let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(chains.len());
+        let mut reuse_cache = CrossHeaderReuseCache::new(chains.len());
         for (idx, chain) in chains.iter().enumerate() {
             let rep_idx = partition.chain_to_rep_idx[idx];
-            let same_top_cluster = primary_clusters
+            let top_cid_idx = primary_clusters
                 .hits_for_chain(idx)
                 .first()
-                .map(|h| h.cluster_id)
-                == primary_clusters
+                .map(|h| h.cluster_id);
+            let mut reuse_donor: Option<usize> = None;
+            let mut record_unpinned = false;
+            if rep_idx < idx {
+                let top_cid_rep = primary_clusters
                     .hits_for_chain(rep_idx)
                     .first()
                     .map(|h| h.cluster_id);
-            let same_header = chains[rep_idx].header == chain.header;
-            let can_reuse_rep = rep_idx < idx
-                && same_top_cluster
-                && (same_header || !self.header_resolves_any_vault_or_p3d_accession(&chain.header));
-            if can_reuse_rep {
-                per_chain_hits.push_chain_hits(per_chain_hits.hits_for_chain(rep_idx).to_vec());
+                if chains[rep_idx].header == chain.header && top_cid_rep == top_cid_idx {
+                    reuse_donor = Some(rep_idx);
+                } else {
+                    match reuse_cache.check_unpinned_reuse(self, chains, rep_idx, idx) {
+                        CrossHeaderReuseState::ReuseUnpinned(donor) => {
+                            let top_cid_donor = primary_clusters
+                                .hits_for_chain(donor)
+                                .first()
+                                .map(|h| h.cluster_id);
+                            if top_cid_donor == top_cid_idx {
+                                reuse_donor = Some(donor);
+                            }
+                        }
+                        CrossHeaderReuseState::FreshUnpinned => {
+                            record_unpinned = true;
+                        }
+                        CrossHeaderReuseState::Pinned => {}
+                    }
+                }
+            }
+            if let Some(donor) = reuse_donor {
+                per_chain_hits.push_chain_hits(per_chain_hits.hits_for_chain(donor).to_vec());
                 continue;
             }
             let q_id = chain
@@ -689,6 +770,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 primary_clusters.hits_for_chain(idx),
                 is_multimer,
             ));
+            if record_unpinned {
+                reuse_cache.record_unpinned_donor(rep_idx, idx);
+            }
         }
         if is_multimer {
             boost_shared_quaternary_template_hits(&mut per_chain_hits);

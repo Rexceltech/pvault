@@ -722,6 +722,51 @@ fn phase_a_giant_chain_monotone_7mer_identity_handles_missing_loop_and_rejects_7
     );
 }
 
+fn eval_test_spines(
+    svc: &VaultService<LocalMmapStorage>,
+    fasta: &str,
+) -> (
+    Vec<Option<String>>,
+    Vec<Vec<bool>>,
+    Vec<crate::chain_eval::PrecomputedChainSpine>,
+) {
+    let parsed = parse_audit_chains_tolerant(fasta);
+    let primary_clusters = crate::AuditSvc(svc)
+        .search_audit_chain_clusters(
+            &parsed.chains,
+            None,
+            None,
+            pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
+            None,
+        )
+        .expect("clusters");
+    let partition =
+        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
+    let spines = crate::AuditSvc(svc).precompute_chain_spines(
+        &crate::chain_eval::AssemblyInterfaceMaskInput {
+            parsed_chains: &parsed.chains,
+            shared_pdb_assemblies: &[],
+            resolved_assembly_cids: &std::collections::BTreeMap::new(),
+            partition: &partition,
+        },
+        &primary_clusters,
+        None,
+    );
+    let accs = spines
+        .iter()
+        .map(|sp| {
+            sp.pre_resolved_3d
+                .as_ref()
+                .and_then(|p| p.resolved_3d.primary_accession.clone())
+        })
+        .collect();
+    let masks = spines
+        .iter()
+        .map(|sp| sp.quaternary_interface_mask.clone())
+        .collect();
+    (accs, masks, spines)
+}
+
 #[test]
 fn phase_a_identical_mutated_chains_with_explicit_p3d_headers_resolve_distinct_chains() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -738,48 +783,70 @@ fn phase_a_identical_mutated_chains_with_explicit_p3d_headers_resolve_distinct_c
         ],
     );
 
-    let fasta = format!(">1ABC_A\n{mut_seq}\n>1ABC_B\n{mut_seq}\n");
-    let parsed = parse_audit_chains_tolerant(&fasta);
-    let primary_clusters = crate::AuditSvc(&svc)
-        .search_audit_chain_clusters(
-            &parsed.chains,
-            None,
-            None,
-            pvault_core::search::HomologSearchPassMode::TwoPassAdaptive,
-            None,
-        )
-        .expect("clusters");
-    let partition =
-        crate::sibling_assembly::SubunitEquivalencePartition::from_parsed_chains(&parsed.chains);
-    let spines = crate::AuditSvc(&svc).precompute_chain_spines(
-        &crate::chain_eval::AssemblyInterfaceMaskInput {
-            parsed_chains: &parsed.chains,
-            shared_pdb_assemblies: &[],
-            resolved_assembly_cids: &std::collections::BTreeMap::new(),
-            partition: &partition,
-        },
-        &primary_clusters,
-        None,
-    );
+    // Case 1: both chains explicitly header-pinned to distinct chains
+    let (accs_ab, masks_ab, _) =
+        eval_test_spines(&svc, &format!(">1ABC_A\n{mut_seq}\n>1ABC_B\n{mut_seq}\n"));
     assert_eq!(
-        spines[0]
-            .pre_resolved_3d
-            .as_ref()
-            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
-        Some("1ABC_A"),
-        "Chain #1 must resolve its explicit header-pinned 1ABC_A template"
-    );
-    assert_eq!(
-        spines[1]
-            .pre_resolved_3d
-            .as_ref()
-            .and_then(|p| p.resolved_3d.primary_accession.as_deref()),
-        Some("1ABC_B"),
-        "Chain #2 with explicit header >1ABC_B must resolve 1ABC_B rather than cloning 1ABC_A"
+        accs_ab,
+        vec![Some("1ABC_A".to_string()), Some("1ABC_B".to_string())],
+        "Explicit >1ABC_A / >1ABC_B headers must resolve distinct templates"
     );
     assert!(
-        spines[0].quaternary_interface_mask.iter().any(|&b| b)
-            && spines[1].quaternary_interface_mask.iter().any(|&b| b),
+        masks_ab[0].iter().any(|&b| b) && masks_ab[1].iter().any(|&b| b),
         "Distinct resolved 1ABC_A and 1ABC_B spines must trigger pairwise inter-chain interface masking"
+    );
+
+    // Case 2 & 3: permutation invariance between [>H1, >1ABC_B] and [>1ABC_B, >H1]
+    let (accs_hb, masks_hb, _) =
+        eval_test_spines(&svc, &format!(">H1\n{mut_seq}\n>1ABC_B\n{mut_seq}\n"));
+    let (accs_bh, masks_bh, _) =
+        eval_test_spines(&svc, &format!(">1ABC_B\n{mut_seq}\n>H1\n{mut_seq}\n"));
+    assert_eq!(
+        accs_hb,
+        vec![Some("1ABC_A".to_string()), Some("1ABC_B".to_string())],
+        "[>H1, >1ABC_B]: H1 resolves cluster template 1ABC_A; 1ABC_B resolves header-pinned 1ABC_B"
+    );
+    assert_eq!(
+        accs_bh,
+        vec![Some("1ABC_B".to_string()), Some("1ABC_A".to_string())],
+        "[>1ABC_B, >H1]: H1 must NOT clone header-pinned 1ABC_B; it must resolve cluster template 1ABC_A"
+    );
+    assert!(
+        masks_hb[0].iter().any(|&b| b) && masks_hb[1].iter().any(|&b| b),
+        "[>H1, >1ABC_B] must mask pairwise inter-chain interface"
+    );
+    assert_eq!(
+        masks_bh[0], masks_hb[1],
+        "1ABC_B interface mask must be identical regardless of chain input order"
+    );
+    assert_eq!(
+        masks_bh[1], masks_hb[0],
+        "H1 interface mask must be identical regardless of chain input order"
+    );
+
+    // Case 4: [>1ABC_B, >H1, >H2] reuses unpinned H1 spine for H2 in O(1) without cloning 1ABC_B
+    let (accs_bhh, masks_bhh, spines_bhh) = eval_test_spines(
+        &svc,
+        &format!(">1ABC_B\n{mut_seq}\n>H1\n{mut_seq}\n>H2\n{mut_seq}\n"),
+    );
+    assert_eq!(
+        accs_bhh,
+        vec![
+            Some("1ABC_B".to_string()),
+            Some("1ABC_A".to_string()),
+            Some("1ABC_A".to_string()),
+        ],
+        "[>1ABC_B, >H1, >H2] must resolve 1ABC_B for #1 and cluster template 1ABC_A for #2 and #3"
+    );
+    assert!(
+        std::sync::Arc::ptr_eq(
+            spines_bhh[1].pre_resolved_3d.as_ref().expect("H1 3D"),
+            spines_bhh[2].pre_resolved_3d.as_ref().expect("H2 3D"),
+        ),
+        "Subsequent unpinned sibling H2 must reuse H1's Arc<PrecomputedCluster3d> in O(1)"
+    );
+    assert_eq!(
+        masks_bhh[1], masks_bhh[2],
+        "Unpinned siblings H1 and H2 must receive identical interface masks against 1ABC_B"
     );
 }
