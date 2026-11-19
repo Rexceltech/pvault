@@ -540,7 +540,7 @@ fn phase_a_asymmetric_identical_chains_category_diff_memoization_and_input_isola
         &crate::chain_eval::AssemblyInterfaceMaskInput {
             parsed_chains: &parsed.chains,
             shared_pdb_assemblies: &[],
-            resolved_assembly_cids: &std::collections::BTreeMap::new(),
+            resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,
         },
         &primary_clusters,
@@ -746,7 +746,7 @@ fn eval_test_spines(
         &crate::chain_eval::AssemblyInterfaceMaskInput {
             parsed_chains: &parsed.chains,
             shared_pdb_assemblies: &[],
-            resolved_assembly_cids: &std::collections::BTreeMap::new(),
+            resolved_assembly_chains: &std::collections::BTreeMap::new(),
             partition: &partition,
         },
         &primary_clusters,
@@ -848,5 +848,364 @@ fn phase_a_identical_mutated_chains_with_explicit_p3d_headers_resolve_distinct_c
     assert_eq!(
         masks_bhh[1], masks_bhh[2],
         "Unpinned siblings H1 and H2 must receive identical interface masks against 1ABC_B"
+    );
+}
+
+fn build_vault_and_p3d_service_with_assemblies(
+    dir: &std::path::Path,
+    sto: &str,
+    p3d_chains: Vec<(
+        P3dChainInput,
+        pvault_core::types::RawChainAssemblyMeta,
+        Vec<pvault_core::types::RawAssemblyOp>,
+    )>,
+) -> VaultService<LocalMmapStorage> {
+    let vault_path = dir.join("p3d_v4_asm.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).expect("sto");
+    writer.finish(&vault_path).expect("finish vault");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("mmap")).expect("reader"),
+    );
+    let p3d_path = dir.join("structures_v4.p3d");
+    let mut p3d_writer = StructureVaultWriter::new();
+    for (ch, meta, ops) in p3d_chains {
+        p3d_writer
+            .add_chain_with_assembly(ch, meta, ops)
+            .expect("add p3d chain with assembly");
+    }
+    p3d_writer.finish(&p3d_path).expect("finish p3d v4");
+    let p3d_reader = Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("p3d mmap"))
+            .expect("p3d reader"),
+    );
+    VaultService::new(reader).with_structure_vault(p3d_reader)
+}
+
+fn make_translation_biomt_op(
+    label: &str,
+    delta: [f32; 3],
+    flags: u8,
+) -> pvault_core::types::RawAssemblyOp {
+    pvault_core::types::RawAssemblyOp {
+        rot_3x3: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        trans: delta,
+        source_chain_id: pvault_core::types::P3D_SELF_SOURCE_CHAIN_ID,
+        mate_chain_label: pvault_core::types::RawAssemblyOp::encode_mate_chain_label(label),
+        flags,
+        assembly_id: 1,
+        reserved: [0; 6],
+    }
+}
+
+#[test]
+fn p3d_v4_biomt_only_homodimer_resolves_already_solved_and_masks_interface() {
+    use pvault_core::types::{
+        ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
+        CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID BiomtHomodimerFam\nBIOMT_REP {seq}\n//\n");
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 2,
+        assembly1_total_chains: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    let op = make_translation_biomt_op(
+        "A#2",
+        [0.0, 5.5, 0.0],
+        ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+    );
+    // Only chain 2BIO_A exists on disk; mate A#2 exists solely as a 64 B SE(3) op in PV3DASM1.
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![(
+            build_wwpdb_chain_with_offset("2BIO_A", None, seq, 0, [0.0, 0.0, 0.0]),
+            meta,
+            vec![op],
+        )],
+    );
+
+    let fasta = format!(">Subunit1\n{seq}\n>Subunit2\n{seq}\n");
+    let report = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("audit");
+
+    assert_eq!(report.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    let top = report
+        .shared_pdb_assemblies
+        .first()
+        .expect("BIOMT homodimer assembly");
+    assert_eq!(top.pdb_id, "2BIO");
+    assert_eq!(top.subunit_mappings.len(), 2);
+    assert_eq!(top.subunit_mappings[0].pdb_chain, "A");
+    assert_eq!(top.subunit_mappings[1].pdb_chain, "A#2");
+    assert_eq!(report.chains[1].identical_to_chain_id, Some(1));
+    assert!(
+        report.chains[0]
+            .surface_audit
+            .as_ref()
+            .expect("surface0")
+            .protected_interface_residues_count
+            > 0,
+        "BIOMT virtual SE(3) mate must mask homomeric interface residues on Chain 1"
+    );
+    assert!(
+        report.chains[1]
+            .surface_audit
+            .as_ref()
+            .expect("surface1")
+            .protected_interface_residues_count
+            > 0,
+        "BIOMT virtual SE(3) mate must mask homomeric interface residues on Chain 2"
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "HOMOMER_COEVOLUTION_SKIPPED")
+    );
+}
+
+#[test]
+fn p3d_v4_crystal_packing_monomer_rejected_by_authoritative_assembly1() {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_trimmed = &seq[..seq.len() - 1];
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID CrystalPackMonoFam\nMONO_REP {seq}\n//\n");
+    let meta_in = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 1,
+        assembly1_total_chains: 1,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    let meta_out = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 0,
+        assembly1_total_chains: 1,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
+        reserved: [0; 3],
+    };
+    // Both 3MON_A and 3MON_B sit 5.5 Å apart in the ASU (>10 CA contacts),
+    // but authoritative Assembly 1 lists ONLY 3MON_A (crystal-packing monomer).
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![
+            (
+                build_wwpdb_chain_with_offset("3MON_A", None, seq, 0, [0.0, 0.0, 0.0]),
+                meta_in,
+                Vec::new(),
+            ),
+            (
+                build_wwpdb_chain_with_offset("3MON_B", None, seq_trimmed, 0, [0.0, 5.5, 0.0]),
+                meta_out,
+                Vec::new(),
+            ),
+        ],
+    );
+
+    let fasta = format!(">Copy1\n{seq}\n>Copy2\n{seq}\n");
+    let report = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("audit");
+
+    assert_eq!(
+        report.novelty_status,
+        ConstructNoveltyStatus::NovelComplex,
+        "Authoritative Assembly 1 monomer must reject crystal-packing ASU copy 3MON_B"
+    );
+    assert!(report.shared_pdb_assemblies.is_empty());
+    assert_eq!(
+        report.chains[0]
+            .surface_audit
+            .as_ref()
+            .expect("surface0")
+            .protected_interface_residues_count,
+        0,
+        "Crystal-packing ASU contacts must not mask monomer surface residues"
+    );
+}
+
+#[test]
+fn p3d_v4_biomt_alpha2_beta2_heterotetramer_maps_all_four_subunits() {
+    use pvault_core::types::{
+        ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK, CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META,
+        CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_b = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID AlphaFam\nALP_1 {seq_a}\n//\n# STOCKHOLM 1.0\n#=GF ID BetaFam\nBET_1 {seq_b}\n//\n"
+    );
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 2,
+        assembly1_total_chains: 4,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    let op_a2 = make_translation_biomt_op(
+        "A#2",
+        [0.0, 5.5, 0.0],
+        ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+    );
+    let op_b2 = make_translation_biomt_op(
+        "B#2",
+        [0.0, 5.5, 0.0],
+        ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+    );
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![
+            (
+                build_wwpdb_chain_with_offset("4HET_A", None, seq_a, 0, [0.0, 0.0, 0.0]),
+                meta,
+                vec![op_a2],
+            ),
+            (
+                build_wwpdb_chain_with_offset("4HET_B", None, seq_b, 0, [5.5, 0.0, 0.0]),
+                meta,
+                vec![op_b2],
+            ),
+        ],
+    );
+
+    let fasta = format!(">A1\n{seq_a}\n>A2\n{seq_a}\n>B1\n{seq_b}\n>B2\n{seq_b}\n");
+    let report = svc
+        .audit_construct(&ConstructAuditQuery::new(&fasta))
+        .expect("audit");
+
+    assert_eq!(report.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    let top = report
+        .shared_pdb_assemblies
+        .first()
+        .expect("4HET heterotetramer");
+    assert_eq!(top.pdb_id, "4HET");
+    assert_eq!(top.subunit_mappings.len(), 4);
+    let mapped_chains: Vec<&str> = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped_chains, vec!["A", "A#2", "B", "B#2"]);
+    assert_eq!(report.chains[1].identical_to_chain_id, Some(1));
+    assert_eq!(report.chains[2].identical_to_chain_id, None);
+    assert_eq!(report.chains[3].identical_to_chain_id, Some(3));
+    for (idx, ch) in report.chains.iter().enumerate() {
+        assert!(
+            ch.surface_audit
+                .as_ref()
+                .expect("surface")
+                .protected_interface_residues_count
+                > 0,
+            "All 4 subunits of BIOMT alpha2-beta2 must receive interface masking (chain #{})",
+            idx + 1
+        );
+    }
+}
+
+fn run_monomer_assembly_meta_audit(
+    pdb_acc: &str,
+    header: &str,
+    copies: u16,
+    total: u16,
+    ops: Vec<pvault_core::types::RawAssemblyOp>,
+) -> ConstructAuditReportDto {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID NativeOligoFam\nOLIGO_REP {seq}\n//\n");
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![(
+            build_wwpdb_chain_with_offset(pdb_acc, None, seq, 0, [0.0, 0.0, 0.0]),
+            RawChainAssemblyMeta {
+                assembly1_homomer_copies: copies,
+                assembly1_total_chains: total,
+                flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+                reserved: [0; 3],
+            },
+            ops,
+        )],
+    );
+    svc.audit_construct(&ConstructAuditQuery::new(&format!(">{header}\n{seq}\n")))
+        .expect("mono audit")
+}
+
+#[test]
+fn p3d_v4_monomer_audit_emits_pdb_native_homooligomer_info_without_masking_surface() {
+    use pvault_core::types::{ASM_OP_BIOMT_ASSEMBLY1, ASM_OP_CONFORMER_RMSD_OK};
+
+    // Case 1: Pure biological homodimer (copies = 2, total = 2)
+    let rep_homo = run_monomer_assembly_meta_audit(
+        "2BIO_A",
+        "Mono1",
+        2,
+        2,
+        vec![make_translation_biomt_op(
+            "A#2",
+            [0.0, 5.5, 0.0],
+            ASM_OP_BIOMT_ASSEMBLY1 | ASM_OP_CONFORMER_RMSD_OK,
+        )],
+    );
+    assert_eq!(
+        rep_homo.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved
+    );
+    let info_diag = rep_homo
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "PDB_NATIVE_HOMOOLIGOMER_INFO")
+        .expect("monomer audit must emit PDB_NATIVE_HOMOOLIGOMER_INFO for native homodimer");
+    assert_eq!(info_diag.severity, ConstructDiagnosticSeverity::Info);
+    assert_eq!(info_diag.chain_id, Some(1));
+    assert!(info_diag.message.contains("biological homodimer"));
+    assert_eq!(
+        rep_homo.chains[0]
+            .surface_audit
+            .as_ref()
+            .expect("surface")
+            .protected_interface_residues_count,
+        0,
+        "Monomer audit must NOT silently mask monomer surface patches"
+    );
+
+    // Case 2: Hetero-oligomer with 2 copies of this subunit (copies = 2, total = 4)
+    let rep_het = run_monomer_assembly_meta_audit("4HET_A", "MonoHet", 2, 4, Vec::new());
+    let het_diag = rep_het
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "PDB_NATIVE_HOMOOLIGOMER_INFO")
+        .expect("hetero-oligomer with 2 copies should emit PDB_NATIVE_HOMOOLIGOMER_INFO");
+    assert!(
+        het_diag
+            .message
+            .contains("2 copies of this subunit within a 4-chain biological assembly"),
+        "Must not falsely call alpha2-beta2 a pure homodimer: {}",
+        het_diag.message
+    );
+
+    // Case 3: True monomer (copies = 1, total = 1) -> must NOT emit PDB_NATIVE_HOMOOLIGOMER_INFO
+    let rep_mono = run_monomer_assembly_meta_audit("1MON_A", "TrueMono", 1, 1, Vec::new());
+    assert!(
+        !rep_mono
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PDB_NATIVE_HOMOOLIGOMER_INFO"),
+        "True biological monomer must not emit PDB_NATIVE_HOMOOLIGOMER_INFO"
     );
 }

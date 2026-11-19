@@ -971,7 +971,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &AssemblyInterfaceMaskInput {
                 parsed_chains: input.parsed_chains,
                 shared_pdb_assemblies: &novelty_eval.shared_pdb_assemblies,
-                resolved_assembly_cids: &novelty_eval.resolved_assembly_cids,
+                resolved_assembly_chains: &novelty_eval.resolved_assembly_chains,
                 partition: &partition,
             },
             input.primary_clusters,
@@ -1012,6 +1012,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
         let cofactor_summary =
             Self::collect_complex_cofactors(&chains, any_verified_3d_cofactor, &mut diagnostics);
         diagnostics.extend(novelty_eval.paralog_competition_diagnostics);
+        diagnostics.extend(novelty_eval.monomer_assembly_diagnostics);
         append_novelty_diagnostics(
             novelty_eval.novelty_status,
             &novelty_eval.novelty_note,

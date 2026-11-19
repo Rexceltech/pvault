@@ -6,15 +6,18 @@ use super::dto::{
     ConstructNoveltyStatus, PdbSubunitMappingDto, SharedPdbAssemblyDto,
 };
 use super::sibling_assembly::{
-    EntityCandidateChains, SiblingMatchContext, chains_belong_to_same_polymer_entity,
-    select_physically_connected_assembly_chains,
+    EntityCandidateChains, ResolvedAssemblyChain, SiblingMatchContext,
+    chains_belong_to_same_polymer_entity, select_physically_connected_assembly_chains,
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::{
     ComplexPhWindowEvaluation, ComplexSubunitTitrationInput, ConstructDiagnosticCategory,
     ConstructDiagnosticSeverity, evaluate_complex_colysis_ph_window,
 };
-use pvault_core::types::{P3dChainId, Residue, SeqHash64, SeqId};
+use pvault_core::types::{
+    ASM_OP_ASU_IDENTICAL, ASM_OP_BIOMT_ASSEMBLY1, P3dChainId, RawChainAssemblyMeta, Residue,
+    SeqHash64, SeqId,
+};
 use pvault_query::colabfold::{MultimerPairingSummary, ParsedFastaChain, SynthesizedPairedMsa};
 use pvault_query::service::colabfold::{
     hit_raw_accession_source, normalize_colabfold_template_id, split_colabfold_template_and_chain,
@@ -31,8 +34,9 @@ pub(super) struct PdbNoveltyEvaluation {
     pub(super) novelty_status: ConstructNoveltyStatus,
     pub(super) novelty_note: String,
     pub(super) shared_pdb_assemblies: Vec<SharedPdbAssemblyDto>,
-    pub(super) resolved_assembly_cids: BTreeMap<(String, String), P3dChainId>,
+    pub(super) resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
     pub(super) paralog_competition_diagnostics: Vec<ConstructDiagnosticItemDto>,
+    pub(super) monomer_assembly_diagnostics: Vec<ConstructDiagnosticItemDto>,
 }
 
 pub(super) struct ComplexPairingEvaluation {
@@ -545,11 +549,15 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> PdbNoveltyEvaluation {
         let num_chains = parsed_chains.len().max(per_chain_hits.num_chains());
         if num_chains <= 1 {
-            return Self::evaluate_monomer_pdb_novelty(per_chain_hits.hits_for_chain(0));
+            return Self::evaluate_monomer_pdb_novelty(
+                parsed_chains,
+                per_chain_hits.hits_for_chain(0),
+                p3d_opt,
+            );
         }
         let BipartiteAssembliesOutcome {
             shared,
-            resolved_assembly_cids,
+            resolved_assembly_chains,
             paralog_competition_diagnostics,
         } = collect_bipartite_shared_pdb_assemblies(parsed_chains, per_chain_hits, p3d_opt);
 
@@ -577,8 +585,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         top.pdb_id, num_chains, min_pct_id_1d, min_cov_query
                     ),
                     shared_pdb_assemblies: shared,
-                    resolved_assembly_cids,
+                    resolved_assembly_chains,
                     paralog_competition_diagnostics,
+                    monomer_assembly_diagnostics: Vec::new(),
                 }
             } else {
                 PdbNoveltyEvaluation {
@@ -593,8 +602,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         top.max_cov_query
                     ),
                     shared_pdb_assemblies: shared,
-                    resolved_assembly_cids,
+                    resolved_assembly_chains,
                     paralog_competition_diagnostics,
+                    monomer_assembly_diagnostics: Vec::new(),
                 }
             }
         } else {
@@ -604,14 +614,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     "No shared experimental PDB assembly spans multiple query chains (novel quaternary interface candidate)."
                         .to_owned(),
                 shared_pdb_assemblies: shared,
-                resolved_assembly_cids,
+                resolved_assembly_chains,
                 paralog_competition_diagnostics,
+                monomer_assembly_diagnostics: Vec::new(),
             }
         }
     }
 
-    fn evaluate_monomer_pdb_novelty(hits: &[P3dStructuralSearchHitDto]) -> PdbNoveltyEvaluation {
+    fn evaluate_monomer_pdb_novelty(
+        parsed_chains: &[ParsedFastaChain],
+        hits: &[P3dStructuralSearchHitDto],
+        p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    ) -> PdbNoveltyEvaluation {
         let mut assemblies = Vec::new();
+        let mut top_hit_cid: Option<P3dChainId> = None;
         for hit in hits {
             let (stem, pdb_chain) =
                 split_colabfold_template_and_chain(hit_raw_accession_source(hit), hit.chain_id);
@@ -626,6 +642,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 .any(|a: &SharedPdbAssemblyDto| a.pdb_id == pdb_id)
             {
                 continue;
+            }
+            if assemblies.is_empty() {
+                top_hit_cid = P3dChainId::new(hit.chain_id);
             }
             assemblies.push(SharedPdbAssemblyDto {
                 pdb_id,
@@ -647,6 +666,14 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         }
         if let Some(top) = assemblies.first() {
             if top.max_pct_id_1d >= 85 && top.max_cov_query >= 80 {
+                let monomer_assembly_diagnostics = build_monomer_native_homooligomer_diagnostic(
+                    parsed_chains,
+                    top,
+                    top_hit_cid,
+                    p3d_opt,
+                )
+                .into_iter()
+                .collect();
                 PdbNoveltyEvaluation {
                     novelty_status: ConstructNoveltyStatus::AlreadySolved,
                     novelty_note: format!(
@@ -654,8 +681,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         top.pdb_id, top.max_pct_id_1d, top.max_cov_query
                     ),
                     shared_pdb_assemblies: assemblies,
-                    resolved_assembly_cids: BTreeMap::new(),
+                    resolved_assembly_chains: BTreeMap::new(),
                     paralog_competition_diagnostics: Vec::new(),
+                    monomer_assembly_diagnostics,
                 }
             } else if top.max_pct_id_1d >= 85 {
                 PdbNoveltyEvaluation {
@@ -665,8 +693,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         top.pdb_id, top.max_cov_query, top.max_pct_id_1d
                     ),
                     shared_pdb_assemblies: assemblies,
-                    resolved_assembly_cids: BTreeMap::new(),
+                    resolved_assembly_chains: BTreeMap::new(),
                     paralog_competition_diagnostics: Vec::new(),
+                    monomer_assembly_diagnostics: Vec::new(),
                 }
             } else {
                 PdbNoveltyEvaluation {
@@ -676,8 +705,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                         top.pdb_id, top.max_pct_id_1d, top.max_cov_query
                     ),
                     shared_pdb_assemblies: assemblies,
-                    resolved_assembly_cids: BTreeMap::new(),
+                    resolved_assembly_chains: BTreeMap::new(),
                     paralog_competition_diagnostics: Vec::new(),
+                    monomer_assembly_diagnostics: Vec::new(),
                 }
             }
         } else {
@@ -686,8 +716,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 novelty_note: "No close experimental PDB template found in .p3d structure vault."
                     .to_owned(),
                 shared_pdb_assemblies: assemblies,
-                resolved_assembly_cids: BTreeMap::new(),
+                resolved_assembly_chains: BTreeMap::new(),
                 paralog_competition_diagnostics: Vec::new(),
+                monomer_assembly_diagnostics: Vec::new(),
             }
         }
     }
@@ -742,10 +773,105 @@ fn tm_milli_i32(tm_score: f32) -> i32 {
     (tm_score.clamp(0.0, 1.0) * 1000.0).round() as i32
 }
 
+fn resolve_authoritative_monomer_assembly1_meta(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pdb_id: &str,
+    top_cid: P3dChainId,
+) -> Option<RawChainAssemblyMeta> {
+    let direct = p3d.chain_assembly_meta(top_cid)?;
+    if !direct.has_assembly1_meta() {
+        return None;
+    }
+    if direct.in_assembly1() {
+        return Some(direct);
+    }
+    let mut match_ctx = SiblingMatchContext::default();
+    for (_, sib_cid, _) in enumerate_stem_prefix_chains(p3d, pdb_id) {
+        if sib_cid == top_cid {
+            continue;
+        }
+        if let Some(sib_meta) = p3d.chain_assembly_meta(sib_cid)
+            && sib_meta.has_assembly1_meta()
+            && sib_meta.in_assembly1()
+            && chains_belong_to_same_polymer_entity(p3d, top_cid, sib_cid, &mut match_ctx)
+        {
+            return Some(sib_meta);
+        }
+    }
+    None
+}
+
+fn format_homomer_stoichiometry_noun(copies: u16) -> String {
+    match copies {
+        2 => "homodimer".to_owned(),
+        3 => "homotrimer".to_owned(),
+        4 => "homotetramer".to_owned(),
+        5 => "homopentamer".to_owned(),
+        6 => "homohexamer".to_owned(),
+        8 => "homo-octamer".to_owned(),
+        n => format!("{n}-mer homo-oligomer"),
+    }
+}
+
+fn build_monomer_native_homooligomer_diagnostic(
+    parsed_chains: &[ParsedFastaChain],
+    top: &SharedPdbAssemblyDto,
+    top_hit_cid: Option<P3dChainId>,
+    p3d_opt: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+) -> Option<ConstructDiagnosticItemDto> {
+    let (Some(p3d), Some(top_cid)) = (p3d_opt, top_hit_cid) else {
+        return None;
+    };
+    let meta = resolve_authoritative_monomer_assembly1_meta(p3d, &top.pdb_id, top_cid)?;
+    if meta.assembly1_homomer_copies < 2 {
+        return None;
+    }
+    let copies = meta.assembly1_homomer_copies;
+    let total = meta.assembly1_total_chains.max(copies);
+    let template_label = top.subunit_mappings.first().map_or_else(
+        || top.pdb_id.clone(),
+        |m| format!("{}_{}", top.pdb_id, m.pdb_chain),
+    );
+    let header = parsed_chains
+        .first()
+        .map_or("Chain 1", |c| c.header.as_str());
+    let (message, remediation) = if total == copies {
+        let noun = format_homomer_stoichiometry_noun(copies);
+        (
+            format!(
+                "Experimental template {template_label} is a biological {noun} (Assembly 1 stoichiometry = {copies} identical copies); monomer audit leaves surface patches unmasked."
+            ),
+            format!(
+                "Consider auditing this construct as a {copies}-chain homo-oligomer to enable homomeric 3D interface masking (quaternary_interface_mask) and avoid flagging buried oligomerization interfaces as aggregation-prone surface patches."
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Experimental template {template_label} contains {copies} copies of this subunit within a {total}-chain biological assembly (Assembly 1); monomer audit leaves surface patches unmasked."
+            ),
+            format!(
+                "Consider auditing this construct with its oligomeric partners ({copies} copies / {total}-chain assembly) to enable quaternary 3D interface masking (quaternary_interface_mask) and avoid flagging buried oligomerization interfaces as aggregation-prone surface patches."
+            ),
+        )
+    };
+    let mut diag = ConstructDiagnosticItemDto::for_complex(
+        ConstructDiagnosticSeverity::Info,
+        ConstructDiagnosticCategory::StructuralNovelty,
+        "PDB_NATIVE_HOMOOLIGOMER_INFO",
+        message,
+    )
+    .with_remediation(remediation);
+    diag.chain_id = Some(1);
+    diag.chain_header = Some(header.to_owned());
+    Some(diag)
+}
+
 #[derive(Clone, Debug)]
 struct StemChainRecord {
-    p3d_chain_id: Option<P3dChainId>,
+    resolved: Option<ResolvedAssemblyChain>,
     accession: String,
+    proximity_rank: u16,
 }
 
 struct StemPolymerEntity {
@@ -766,7 +892,16 @@ impl StemPolymerEntity {
     fn canonical_seed(&self) -> (String, Option<P3dChainId>) {
         self.pdb_chains
             .iter()
-            .find_map(|(ch, rec)| rec.p3d_chain_id.map(|cid| (ch.clone(), Some(cid))))
+            .find_map(|(ch, rec)| {
+                rec.resolved
+                    .filter(|rc| rc.se3_op.is_none())
+                    .map(|rc| (ch.clone(), Some(rc.source_cid)))
+            })
+            .or_else(|| {
+                self.pdb_chains
+                    .iter()
+                    .find_map(|(ch, rec)| rec.resolved.map(|rc| (ch.clone(), Some(rc.source_cid))))
+            })
             .or_else(|| self.pdb_chains.keys().next().map(|ch| (ch.clone(), None)))
             .unwrap_or_default()
     }
@@ -776,8 +911,12 @@ impl StemPolymerEntity {
             self.pdb_chains
                 .entry(pdb_chain)
                 .and_modify(|cur| {
-                    if cur.p3d_chain_id.is_none() {
-                        cur.p3d_chain_id = rec.p3d_chain_id;
+                    if cur.resolved.is_none()
+                        || (cur.resolved.is_some_and(|rc| rc.se3_op.is_some())
+                            && rec.resolved.is_some_and(|rc| rc.se3_op.is_none()))
+                    {
+                        cur.resolved = rec.resolved;
+                        cur.proximity_rank = rec.proximity_rank;
                     }
                 })
                 .or_insert(rec);
@@ -889,16 +1028,18 @@ fn resolve_hit_entity_key(
     let ent = stem_entities
         .entry(key.clone())
         .or_insert_with(StemPolymerEntity::new);
+    let resolved_opt = cid_opt.map(ResolvedAssemblyChain::stored);
     ent.pdb_chains
         .entry(pdb_chain.to_owned())
         .and_modify(|cur| {
-            if cur.p3d_chain_id.is_none() {
-                cur.p3d_chain_id = cid_opt;
+            if cur.resolved.is_none() {
+                cur.resolved = resolved_opt;
             }
         })
         .or_insert_with(|| StemChainRecord {
-            p3d_chain_id: cid_opt,
+            resolved: resolved_opt,
             accession: hit.accession.clone(),
+            proximity_rank: 0,
         });
     key
 }
@@ -987,6 +1128,59 @@ fn select_top_homomer_expansion_stems(
         .collect()
 }
 
+fn expand_entity_assembly_ops(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pdb_id: &str,
+    stem_has_assembly1_meta: bool,
+    ent: &mut StemPolymerEntity,
+) {
+    let stored_seeds: Vec<(String, P3dChainId)> = ent
+        .pdb_chains
+        .iter()
+        .filter_map(|(ch, rec)| {
+            rec.resolved
+                .filter(|rc| rc.se3_op.is_none())
+                .map(|rc| (ch.clone(), rc.source_cid))
+        })
+        .collect();
+    for (base_chain, base_cid) in stored_seeds {
+        let ops = p3d.assembly_ops_for_chain(base_cid);
+        let mut next_suffix = 2u32;
+        for (op_idx, op) in ops.iter().enumerate() {
+            let admitted = if stem_has_assembly1_meta {
+                (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0
+            } else {
+                (op.flags & ASM_OP_ASU_IDENTICAL) != 0
+            };
+            if !admitted || !op.is_valid_proper_se3() {
+                continue;
+            }
+            let op_src_cid = P3dChainId::new(op.source_chain_id).unwrap_or(base_cid);
+            let raw_label = op.mate_chain_label_str();
+            let mate_label = if !raw_label.is_empty() && !ent.pdb_chains.contains_key(raw_label) {
+                raw_label.to_owned()
+            } else {
+                loop {
+                    let cand = format!("{base_chain}#{next_suffix}");
+                    next_suffix = next_suffix.saturating_add(1);
+                    if !ent.pdb_chains.contains_key(&cand) {
+                        break cand;
+                    }
+                }
+            };
+            let proximity_rank = u16::try_from(op_idx.saturating_add(1)).unwrap_or(u16::MAX);
+            ent.pdb_chains.insert(
+                mate_label.clone(),
+                StemChainRecord {
+                    resolved: Some(ResolvedAssemblyChain::virtual_mate(op_src_cid, *op)),
+                    accession: format!("{pdb_id}_{mate_label}"),
+                    proximity_rank,
+                },
+            );
+        }
+    }
+}
+
 fn canonicalize_and_optionally_expand_stem_entities(
     pdb_id: &str,
     stem_entities: BTreeMap<PolymerEntityKey, StemPolymerEntity>,
@@ -1000,7 +1194,18 @@ fn canonicalize_and_optionally_expand_stem_entities(
         return sorted;
     };
 
-    if expand_siblings {
+    let any_hit_excluded_from_assembly1 = sorted.iter().any(|ent| {
+        ent.pdb_chains.values().any(|rec| {
+            rec.resolved.is_some_and(|rc| {
+                rc.se3_op.is_none()
+                    && p3d
+                        .chain_assembly_meta(rc.source_cid)
+                        .is_some_and(|m| m.has_assembly1_meta() && !m.in_assembly1())
+            })
+        })
+    });
+
+    if expand_siblings || any_hit_excluded_from_assembly1 {
         let candidates = enumerate_stem_prefix_chains(p3d, pdb_id);
         for ent in &mut sorted {
             let Some(seed_cid) = ent.canonical_seed().1 else {
@@ -1014,8 +1219,9 @@ fn canonicalize_and_optionally_expand_stem_entities(
                     ent.pdb_chains.insert(
                         sib_chain.clone(),
                         StemChainRecord {
-                            p3d_chain_id: Some(*sib_cid),
+                            resolved: Some(ResolvedAssemblyChain::stored(*sib_cid)),
                             accession: sib_acc.clone(),
+                            proximity_rank: 0,
                         },
                     );
                 }
@@ -1024,26 +1230,59 @@ fn canonicalize_and_optionally_expand_stem_entities(
         sorted.sort_by_key(StemPolymerEntity::canonical_seed);
     }
 
-    if sorted.len() < 2 {
-        return sorted;
+    let mut merged: Vec<StemPolymerEntity> = if sorted.len() < 2 {
+        sorted
+    } else {
+        let mut acc: Vec<StemPolymerEntity> = Vec::with_capacity(sorted.len());
+        for ent in sorted {
+            let ent_seed = ent.canonical_seed().1;
+            let target_idx = ent_seed.and_then(|cid_b| {
+                acc.iter().position(|prev| {
+                    prev.canonical_seed().1.is_some_and(|cid_a| {
+                        chains_belong_to_same_polymer_entity(p3d, cid_a, cid_b, match_ctx)
+                    })
+                })
+            });
+            if let Some(idx) = target_idx {
+                acc[idx].merge_from(ent);
+            } else {
+                acc.push(ent);
+            }
+        }
+        acc
+    };
+
+    let stem_has_assembly1_meta = merged.iter().any(|ent| {
+        ent.pdb_chains.values().any(|rec| {
+            rec.resolved.is_some_and(|rc| {
+                rc.se3_op.is_none()
+                    && p3d
+                        .chain_assembly_meta(rc.source_cid)
+                        .is_some_and(RawChainAssemblyMeta::has_assembly1_meta)
+            })
+        })
+    });
+
+    if stem_has_assembly1_meta {
+        for ent in &mut merged {
+            ent.pdb_chains.retain(|_, rec| {
+                let Some(rc) = rec.resolved else {
+                    return true;
+                };
+                if rc.se3_op.is_some() {
+                    return true;
+                }
+                p3d.chain_assembly_meta(rc.source_cid)
+                    .is_none_or(|m| !m.has_assembly1_meta() || m.in_assembly1())
+            });
+        }
+        merged.retain(|ent| !ent.pdb_chains.is_empty());
     }
 
-    let mut merged: Vec<StemPolymerEntity> = Vec::with_capacity(sorted.len());
-    for ent in sorted {
-        let ent_seed = ent.canonical_seed().1;
-        let target_idx = ent_seed.and_then(|cid_b| {
-            merged.iter().position(|prev| {
-                prev.canonical_seed().1.is_some_and(|cid_a| {
-                    chains_belong_to_same_polymer_entity(p3d, cid_a, cid_b, match_ctx)
-                })
-            })
-        });
-        if let Some(idx) = target_idx {
-            merged[idx].merge_from(ent);
-        } else {
-            merged.push(ent);
-        }
+    for ent in &mut merged {
+        expand_entity_assembly_ops(p3d, pdb_id, stem_has_assembly1_meta, ent);
     }
+
     merged
 }
 
@@ -1106,8 +1345,15 @@ fn filter_homomer_crystal_packing_chains(
     atoms_cache: &mut BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>>,
 ) -> Option<BTreeMap<usize, BTreeSet<String>>> {
     let needs_guard = assignment.iter().any(|&(u, e)| {
-        classes.get(u).is_some_and(|c| c.chain_indices.len() >= 2)
-            && entities.get(e).is_some_and(|ent| ent.pdb_chains.len() >= 2)
+        let ent = entities.get(e);
+        let is_homomer_slot = classes.get(u).is_some_and(|c| c.chain_indices.len() >= 2)
+            && ent.is_some_and(|ent| ent.pdb_chains.len() >= 2);
+        let has_virtual_se3_mate = ent.is_some_and(|ent| {
+            ent.pdb_chains
+                .values()
+                .any(|r| r.resolved.is_some_and(|rc| rc.se3_op.is_some()))
+        });
+        is_homomer_slot || has_virtual_se3_mate
     });
     if !needs_guard {
         return None;
@@ -1117,11 +1363,13 @@ fn filter_homomer_crystal_packing_chains(
         .filter_map(|&(u, e)| {
             let cls = classes.get(u)?;
             let ent = entities.get(e)?;
-            let chains = ent
+            let mut ordered: Vec<(&str, u16, Option<ResolvedAssemblyChain>)> = ent
                 .pdb_chains
                 .iter()
-                .map(|(ch, rec)| (ch.as_str(), rec.p3d_chain_id))
+                .map(|(ch, rec)| (ch.as_str(), rec.proximity_rank, rec.resolved))
                 .collect();
+            ordered.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+            let chains = ordered.into_iter().map(|(ch, _, rc)| (ch, rc)).collect();
             Some(EntityCandidateChains {
                 entity_idx: e,
                 required_copies: cls.chain_indices.len(),
@@ -1138,7 +1386,7 @@ fn filter_homomer_crystal_packing_chains(
 
 struct BipartiteAssembliesOutcome {
     shared: Vec<SharedPdbAssemblyDto>,
-    resolved_assembly_cids: BTreeMap<(String, String), P3dChainId>,
+    resolved_assembly_chains: BTreeMap<(String, String), ResolvedAssemblyChain>,
     paralog_competition_diagnostics: Vec<ConstructDiagnosticItemDto>,
 }
 
@@ -1160,7 +1408,7 @@ fn collect_bipartite_shared_pdb_assemblies(
     let mut match_ctx = SiblingMatchContext::default();
     let mut atoms_cache: BTreeMap<P3dChainId, Option<Vec<BackboneResidueAtoms>>> = BTreeMap::new();
     let mut shared = Vec::new();
-    let mut resolved_cids: BTreeMap<(String, String), P3dChainId> = BTreeMap::new();
+    let mut resolved_chains: BTreeMap<(String, String), ResolvedAssemblyChain> = BTreeMap::new();
     let mut paralog_witnesses: BTreeMap<(usize, usize), ParalogWitness> = BTreeMap::new();
 
     for (pdb_id, stem_entities) in by_stem {
@@ -1199,10 +1447,10 @@ fn collect_bipartite_shared_pdb_assemblies(
         if is_multichain {
             for ent in &entities {
                 for (pdb_chain, rec) in &ent.pdb_chains {
-                    if let Some(cid) = rec.p3d_chain_id
+                    if let Some(rc) = rec.resolved
                         && mappings.iter().any(|m| m.pdb_chain == *pdb_chain)
                     {
-                        resolved_cids.insert((pdb_id.clone(), pdb_chain.clone()), cid);
+                        resolved_chains.insert((pdb_id.clone(), pdb_chain.clone()), rc);
                     }
                 }
             }
@@ -1221,12 +1469,12 @@ fn collect_bipartite_shared_pdb_assemblies(
 
     sort_and_truncate_shared_assemblies(&mut shared);
     let kept_stems: BTreeSet<&str> = shared.iter().map(|a| a.pdb_id.as_str()).collect();
-    resolved_cids.retain(|(pdb_id, _), _| kept_stems.contains(pdb_id.as_str()));
+    resolved_chains.retain(|(pdb_id, _), _| kept_stems.contains(pdb_id.as_str()));
 
     let diags = build_paralog_competition_diagnostics(parsed_chains, &classes, paralog_witnesses);
     BipartiteAssembliesOutcome {
         shared,
-        resolved_assembly_cids: resolved_cids,
+        resolved_assembly_chains: resolved_chains,
         paralog_competition_diagnostics: diags,
     }
 }
@@ -1384,7 +1632,7 @@ fn materialize_stem_subunit_mappings(
             continue;
         };
         let allowed_set = allowed_chains.map(|m| m.get(&e));
-        let filtered_chains: Vec<(&String, &StemChainRecord)> = ent
+        let mut filtered_chains: Vec<(&String, &StemChainRecord)> = ent
             .pdb_chains
             .iter()
             .filter(|(ch, _)| match allowed_set {
@@ -1393,6 +1641,11 @@ fn materialize_stem_subunit_mappings(
                 Some(None) => false,
             })
             .collect();
+        filtered_chains.sort_unstable_by(|a, b| {
+            a.1.proximity_rank
+                .cmp(&b.1.proximity_rank)
+                .then_with(|| a.0.cmp(b.0))
+        });
         let copies = cls.chain_indices.len().min(filtered_chains.len());
         if copies == 0 {
             continue;

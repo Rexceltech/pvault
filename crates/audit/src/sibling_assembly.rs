@@ -4,10 +4,56 @@
 use pvault_3d::nerf::{BackboneResidueAtoms, dot, sub};
 use pvault_core::search::align_dp::{AlignerScratch, align_query_to_centroid_with_options};
 use pvault_core::search::stats::{CompositionBiasMode, ScoringMode};
-use pvault_core::types::{P3dChainId, Residue};
+use pvault_core::types::{P3dChainId, RawAssemblyOp, Residue};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Resolved structural coordinate source for a PDB assembly chain: either a stored `.p3d` chain
+/// (`se3_op == None`) or a virtual rigid-body $SE(3)$ symmetry/ASU mate (`se3_op == Some(op)`)
+/// from `PV3DASM1` (`P3D_VERSION = 4`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ResolvedAssemblyChain {
+    pub(crate) source_cid: P3dChainId,
+    pub(crate) se3_op: Option<RawAssemblyOp>,
+}
+
+impl ResolvedAssemblyChain {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn stored(source_cid: P3dChainId) -> Self {
+        Self {
+            source_cid,
+            se3_op: None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn virtual_mate(source_cid: P3dChainId, op: RawAssemblyOp) -> Self {
+        Self {
+            source_cid,
+            se3_op: Some(op),
+        }
+    }
+}
+
+/// Applies rigid-body $SE(3)$ operator `op` ($x' = R x + t$) to all backbone + $C_\beta$ atoms of a chain.
+#[must_use]
+pub(crate) fn transform_backbone_atoms(
+    src: &[BackboneResidueAtoms],
+    op: &RawAssemblyOp,
+) -> Vec<BackboneResidueAtoms> {
+    src.iter()
+        .map(|a| BackboneResidueAtoms {
+            n: op.transform_point(a.n),
+            ca: op.transform_point(a.ca),
+            c: op.transform_point(a.c),
+            o: op.transform_point(a.o),
+            cb: op.transform_point(a.cb),
+        })
+        .collect()
+}
 
 /// Minimum inter-chain $C_\alpha$ contact pairs within [`QUATERNARY_CA_CONTACT_DIST_A`] required
 /// to accept an ASU-discovered homomer pair or project inter-chain 3D interface masks (`INV-2`).
@@ -599,7 +645,7 @@ pub(crate) fn chains_belong_to_same_polymer_entity(
 pub(crate) struct EntityCandidateChains<'a> {
     pub(crate) entity_idx: usize,
     pub(crate) required_copies: usize,
-    pub(crate) chains: Vec<(&'a str, Option<P3dChainId>)>,
+    pub(crate) chains: Vec<(&'a str, Option<ResolvedAssemblyChain>)>,
 }
 
 struct ContactGraphNode<'a> {
@@ -668,10 +714,15 @@ pub(crate) fn select_physically_connected_assembly_chains(
     let mut nodes: Vec<ContactGraphNode<'_>> = Vec::new();
     for ent in assigned_entities {
         required_by_entity.insert(ent.entity_idx, ent.required_copies);
-        for &(pdb_chain, cid_opt) in ent.chains.iter().take(MAX_ENTITY_CONTACT_CHAINS) {
-            if let Some(cid) = cid_opt
-                && let Some(atoms) = load_state0_atoms_cached(p3d, cid, atoms_cache)
+        for &(pdb_chain, resolved_opt) in ent.chains.iter().take(MAX_ENTITY_CONTACT_CHAINS) {
+            if let Some(resolved) = resolved_opt
+                && let Some(src_atoms) =
+                    load_state0_atoms_cached(p3d, resolved.source_cid, atoms_cache)
             {
+                let atoms = match resolved.se3_op {
+                    Some(op) => transform_backbone_atoms(&src_atoms, &op),
+                    None => src_atoms,
+                };
                 nodes.push(ContactGraphNode {
                     entity_idx: ent.entity_idx,
                     pdb_chain,
