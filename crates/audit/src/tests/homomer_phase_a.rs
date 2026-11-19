@@ -1578,3 +1578,172 @@ fn p3d_v4_multiconformer_biomt_homodimer_uses_single_anchor_frame_not_crystal_co
         surf2.protected_interface_residues_count
     );
 }
+
+#[test]
+fn p3d_v4_symmetry_mate_heterodimer_projects_biological_t2_not_asu_crystal_contact() {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Distinct heterodimer entities A (with C-terminal WFIVWF patch at 50..=55) and B.
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSWFIVWFKVKALPDAQFEVVHS";
+    let seq_b = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let res_a: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
+    let pi = std::f32::consts::PI;
+    let atoms_a = synthesize_ideal_backbone(
+        &res_a,
+        &vec![(-57.0 * pi / 180.0, -47.0 * pi / 180.0, pi); res_a.len()],
+    );
+    // Raw ASU B sits in crystal-packing contact with A's N-terminus; biological Assembly 1 op T_2
+    // moves B onto A's C-terminal half (masking WFIVWF at 50..=55 and leaving N-term unmasked).
+    let asu_crystal_shift = [
+        atoms_a[0].ca[0] - atoms_a[52].ca[0],
+        atoms_a[0].ca[1] - atoms_a[52].ca[1],
+        atoms_a[0].ca[2] - atoms_a[52].ca[2] + 5.0,
+    ];
+    let bio_target_shift = [
+        atoms_a[42].ca[0] - atoms_a[0].ca[0],
+        atoms_a[42].ca[1] - atoms_a[0].ca[1],
+        atoms_a[42].ca[2] - atoms_a[0].ca[2] + 5.0,
+    ];
+    let t2_delta = [
+        bio_target_shift[0] - asu_crystal_shift[0],
+        bio_target_shift[1] - asu_crystal_shift[1],
+        bio_target_shift[2] - asu_crystal_shift[2],
+    ];
+    let inv_t2_delta = [-t2_delta[0], -t2_delta[1], -t2_delta[2]];
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID SymHetA\nSHA_1 {seq_a}\n//\n# STOCKHOLM 1.0\n#=GF ID SymHetB\nSHB_1 {seq_b}\n//\n"
+    );
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 1,
+        assembly1_total_chains: 2,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![
+            (
+                build_wwpdb_chain_with_offset("5SYM_A", None, seq_a, 0, [0.0, 0.0, 0.0]),
+                meta,
+                vec![make_sourced_biomt_op(1, "B#2", t2_delta)],
+            ),
+            (
+                build_wwpdb_chain_with_offset("5SYM_B", None, seq_b, 0, asu_crystal_shift),
+                meta,
+                vec![make_sourced_biomt_op(0, "A", inv_t2_delta)],
+            ),
+        ],
+    );
+
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">ChainA\n{seq_a}\n>ChainB\n{seq_b}\n"
+        )))
+        .expect("sym heterodimer audit");
+    assert_eq!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    let top = rep.shared_pdb_assemblies.first().expect("5SYM");
+    let mapped: Vec<&str> = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped, vec!["A", "B#2"]);
+    let surf_a = rep.chains[0].surface_audit.as_ref().expect("surf A");
+    assert!(
+        !surf_a
+            .surface_aggregation_patches
+            .iter()
+            .any(|p| (50..=55).contains(&p.residue_1based.get())),
+        "Biological T_2(B) contact must mask A's C-terminal WFIVWF patch: {:?}",
+        surf_a.surface_aggregation_patches
+    );
+    // Crucial check against Violation 2: mark_pairwise_interchain_3d_interfaces must NOT ALSO
+    // mask the N-terminal ASU crystal contact (~20 extra residues -> total would exceed 50).
+    assert!(
+        usize::from(surf_a.protected_interface_residues_count) < 45,
+        "Pairwise masking must use biological T_2(B) only, not ASU crystal contact (got {})",
+        surf_a.protected_interface_residues_count
+    );
+}
+
+#[test]
+fn p3d_v4_symmetry_mate_alpha2_beta2_single_stem_frame_stays_connected() {
+    use pvault_core::types::{
+        CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, P3D_SELF_SOURCE_CHAIN_ID,
+        RawChainAssemblyMeta,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHS";
+    let seq_b = "GPEVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQAPGKGLEWVSAISGSGGSTYYADSVKGRFTI";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID SymTetA\nSTA_1 {seq_a}\n//\n# STOCKHOLM 1.0\n#=GF ID SymTetB\nSTB_1 {seq_b}\n//\n"
+    );
+    let meta = RawChainAssemblyMeta {
+        assembly1_homomer_copies: 2,
+        assembly1_total_chains: 4,
+        flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
+        reserved: [0; 3],
+    };
+    // Raw ASU chain B sits 80 Å away in another unit cell (0 ASU contacts with A!).
+    // Biological Assembly 1 places A at (0,0,0) & (0,5.5,0), and B at (5.5,0,0) & (5.5,5.5,0)
+    // via non-identity crystallographic symmetry ops S_2 = (-74.5, 0, 0) and S_3 = (-74.5, 5.5, 0).
+    let svc = build_vault_and_p3d_service_with_assemblies(
+        tmp.path(),
+        &sto,
+        vec![
+            (
+                build_wwpdb_chain_with_offset("6SYM_A", None, seq_a, 0, [0.0, 0.0, 0.0]),
+                meta,
+                vec![
+                    make_sourced_biomt_op(P3D_SELF_SOURCE_CHAIN_ID, "A#2", [0.0, 5.5, 0.0]),
+                    make_sourced_biomt_op(1, "B#2", [-74.5, 0.0, 0.0]),
+                    make_sourced_biomt_op(1, "B#3", [-74.5, 5.5, 0.0]),
+                ],
+            ),
+            (
+                build_wwpdb_chain_with_offset("6SYM_B", None, seq_b, 0, [80.0, 0.0, 0.0]),
+                meta,
+                vec![
+                    make_sourced_biomt_op(P3D_SELF_SOURCE_CHAIN_ID, "B#3", [0.0, 5.5, 0.0]),
+                    make_sourced_biomt_op(0, "A", [74.5, 0.0, 0.0]),
+                    make_sourced_biomt_op(0, "A#2", [74.5, 5.5, 0.0]),
+                ],
+            ),
+        ],
+    );
+
+    let rep = svc
+        .audit_construct(&ConstructAuditQuery::new(&format!(
+            ">A1\n{seq_a}\n>A2\n{seq_a}\n>B1\n{seq_b}\n>B2\n{seq_b}\n"
+        )))
+        .expect("sym a2b2 audit");
+    assert_eq!(
+        rep.novelty_status,
+        ConstructNoveltyStatus::AlreadySolved,
+        "Stem-level anchor frame must keep symmetry-mate alpha2-beta2 connected as 4/4 AlreadySolved"
+    );
+    let top = rep.shared_pdb_assemblies.first().expect("6SYM");
+    let mapped: Vec<&str> = top
+        .subunit_mappings
+        .iter()
+        .map(|m| m.pdb_chain.as_str())
+        .collect();
+    assert_eq!(mapped, vec!["A", "A#2", "B#2", "B#3"]);
+    for (idx, ch) in rep.chains.iter().enumerate() {
+        assert!(
+            ch.surface_audit
+                .as_ref()
+                .expect("surface")
+                .protected_interface_residues_count
+                > 0,
+            "All 4 chains of symmetry-mate alpha2-beta2 must be interface-masked (chain #{})",
+            idx + 1
+        );
+    }
+}

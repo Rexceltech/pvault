@@ -11,7 +11,10 @@ use crate::sibling_assembly::{
 use crate::surface_and_rescue::{PrecomputedChainSpineCore, single_non_signal_tm_span};
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_core::biophysics::{BiophysicsSummaryDto, SolubleCoreCropDto, TopologySpanKind};
-use pvault_core::types::{ClusterId, P3dChainId, PolypeptideSlice, Residue, SeqId};
+use pvault_core::types::{
+    ASM_OP_BIOMT_ASSEMBLY1, ClusterId, P3dChainId, PolypeptideSlice, RawAssemblyOp,
+    RawChainAssemblyMeta, Residue, SeqId,
+};
 use pvault_query::colabfold::ParsedFastaChain;
 use pvault_query::reader::search::TransitiveClusterHit;
 use pvault_query::service::colabfold::ChainClusterHitCsr;
@@ -500,22 +503,27 @@ fn propagate_homotypic_partial_template_masks(
     }
 }
 
-fn is_excluded_from_authoritative_assembly1(
+#[inline]
+fn is_exact_identity_op(op: &RawAssemblyOp) -> bool {
+    const IDENTITY_ROT: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    op.rot_3x3
+        .iter()
+        .zip(IDENTITY_ROT)
+        .all(|(&a, b)| (a - b).abs() <= f32::EPSILON)
+        && op.trans.iter().all(|&v| v.abs() <= f32::EPSILON)
+}
+
+fn resolve_precomputed_p3d_cid_and_meta(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     pre: &PrecomputedCluster3d,
-) -> bool {
-    let Some(prim) = pre.resolved_3d.primary_accession.as_deref() else {
-        return false;
-    };
-    let Some(cid) = p3d
+) -> Option<(P3dChainId, RawChainAssemblyMeta)> {
+    let prim = pre.resolved_3d.primary_accession.as_deref()?;
+    let cid = p3d
         .metadata()
         .lookup_accession(prim)
-        .and_then(|sid| P3dChainId::new(sid.get()))
-    else {
-        return false;
-    };
-    p3d.chain_assembly_meta(cid)
-        .is_some_and(|m| m.has_assembly1_meta() && !m.in_assembly1())
+        .and_then(|sid| P3dChainId::new(sid.get()))?;
+    let meta = p3d.chain_assembly_meta(cid)?;
+    Some((cid, meta))
 }
 
 fn mark_pairwise_interchain_3d_interfaces(
@@ -545,10 +553,51 @@ fn mark_pairwise_interchain_3d_interfaces(
                 continue;
             }
             if let Some(p3d) = p3d_opt
-                && (is_excluded_from_authoritative_assembly1(p3d, p3d_i)
-                    || is_excluded_from_authoritative_assembly1(p3d, p3d_j))
+                && let (Some((cid_i, meta_i)), Some((cid_j, meta_j))) = (
+                    resolve_precomputed_p3d_cid_and_meta(p3d, p3d_i),
+                    resolve_precomputed_p3d_cid_and_meta(p3d, p3d_j),
+                )
+                && (meta_i.has_assembly1_meta() || meta_j.has_assembly1_meta())
             {
-                continue;
+                if !meta_i.in_assembly1() || !meta_j.in_assembly1() {
+                    continue;
+                }
+                let ops_i = p3d.assembly_ops_for_chain(cid_i);
+                let matching_ops: Vec<RawAssemblyOp> = ops_i
+                    .iter()
+                    .copied()
+                    .filter(|op| {
+                        (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0
+                            && op.is_valid_proper_se3()
+                            && op.source_chain_id == cid_j.get()
+                    })
+                    .collect();
+                if !matching_ops.is_empty() {
+                    for op in matching_ops {
+                        let atoms_j: Cow<'_, [BackboneResidueAtoms]> = if is_exact_identity_op(&op)
+                        {
+                            Cow::Borrowed(p3d_j.atoms0.as_slice())
+                        } else {
+                            Cow::Owned(transform_backbone_atoms(&p3d_j.atoms0, &op))
+                        };
+                        let _ = project_interchain_3d_contact_pair(
+                            &mut InterfaceChainProjection {
+                                atoms: &p3d_i.atoms0,
+                                projection: proj_i,
+                                mask: &mut sp_i.quaternary_interface_mask,
+                            },
+                            &mut InterfaceChainProjection {
+                                atoms: atoms_j.as_ref(),
+                                projection: proj_j,
+                                mask: &mut sp_j.quaternary_interface_mask,
+                            },
+                        );
+                    }
+                    continue;
+                }
+                if !meta_i.ops_truncated() && !ops_i.is_empty() {
+                    continue;
+                }
             }
             let _ = project_interchain_3d_contact_pair(
                 &mut InterfaceChainProjection {

@@ -1192,6 +1192,36 @@ fn collect_same_entity_biomt_ops(
     admitted
 }
 
+fn insert_admitted_op_into_rebuilt(
+    pdb_id: &str,
+    fallback_base_chain: &str,
+    anchor_cid: P3dChainId,
+    admitted: AdmittedAssemblyOp,
+    rebuilt: &mut BTreeMap<String, StemChainRecord>,
+    next_suffix: &mut u32,
+) {
+    let mate_label = allocate_unique_mate_label(
+        fallback_base_chain,
+        admitted.op.mate_chain_label_str(),
+        rebuilt,
+        next_suffix,
+    );
+    let proximity_rank = u16::try_from(admitted.op_idx.saturating_add(1)).unwrap_or(u16::MAX);
+    let resolved = if admitted.source_cid != anchor_cid && is_exact_identity_se3(&admitted.op) {
+        ResolvedAssemblyChain::stored(admitted.source_cid)
+    } else {
+        ResolvedAssemblyChain::virtual_mate(admitted.source_cid, admitted.op)
+    };
+    rebuilt.insert(
+        mate_label.clone(),
+        StemChainRecord {
+            resolved: Some(resolved),
+            accession: format!("{pdb_id}_{mate_label}"),
+            proximity_rank,
+        },
+    );
+}
+
 fn rebuild_entity_from_assembly1_anchor(
     p3d: &StructureVaultReader<LocalP3dMmapStorage>,
     pdb_id: &str,
@@ -1225,58 +1255,166 @@ fn rebuild_entity_from_assembly1_anchor(
     rebuilt.insert(anchor_chain.clone(), anchor_rec.clone());
     let mut next_suffix = 2u32;
     for admitted in anchor_ops {
-        let mate_label = allocate_unique_mate_label(
+        insert_admitted_op_into_rebuilt(
+            pdb_id,
             anchor_chain,
-            admitted.op.mate_chain_label_str(),
-            &rebuilt,
+            *anchor_cid,
+            admitted,
+            &mut rebuilt,
             &mut next_suffix,
-        );
-        let (resolved, proximity_rank) =
-            if admitted.source_cid != *anchor_cid && is_exact_identity_se3(&admitted.op) {
-                (ResolvedAssemblyChain::stored(admitted.source_cid), 0u16)
-            } else {
-                let rank = u16::try_from(admitted.op_idx.saturating_add(1)).unwrap_or(u16::MAX);
-                (
-                    ResolvedAssemblyChain::virtual_mate(admitted.source_cid, admitted.op),
-                    rank,
-                )
-            };
-        rebuilt.insert(
-            mate_label.clone(),
-            StemChainRecord {
-                resolved: Some(resolved),
-                accession: format!("{pdb_id}_{mate_label}"),
-                proximity_rank,
-            },
         );
     }
     ent.pdb_chains = rebuilt;
 }
 
-fn expand_entity_assembly_ops(
-    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
-    pdb_id: &str,
-    stem_has_assembly1_meta: bool,
-    ent: &mut StemPolymerEntity,
-    match_ctx: &mut SiblingMatchContext,
-) {
-    let stored_seeds: Vec<(String, P3dChainId, StemChainRecord)> = ent
-        .pdb_chains
+fn collect_entity_stored_seeds(
+    ent: &StemPolymerEntity,
+) -> Vec<(String, P3dChainId, StemChainRecord)> {
+    ent.pdb_chains
         .iter()
         .filter_map(|(ch, rec)| {
             rec.resolved
                 .filter(|rc| rc.se3_op.is_none())
                 .map(|rc| (ch.clone(), rc.source_cid, rec.clone()))
         })
-        .collect();
-    if stored_seeds.is_empty() {
-        return;
-    }
-    if stem_has_assembly1_meta {
-        rebuild_entity_from_assembly1_anchor(p3d, pdb_id, &stored_seeds, ent, match_ctx);
-        return;
-    }
+        .collect()
+}
 
+fn bucket_anchor_assembly1_ops_by_entity(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    anchor_cid: P3dChainId,
+    all_seeds: &[Vec<(String, P3dChainId, StemChainRecord)>],
+    entity_cids: &[BTreeSet<P3dChainId>],
+    match_ctx: &mut SiblingMatchContext,
+) -> Vec<Vec<AdmittedAssemblyOp>> {
+    let mut buckets: Vec<Vec<AdmittedAssemblyOp>> = vec![Vec::new(); all_seeds.len()];
+    for (op_idx, op) in p3d.assembly_ops_for_chain(anchor_cid).iter().enumerate() {
+        if (op.flags & ASM_OP_BIOMT_ASSEMBLY1) == 0 || !op.is_valid_proper_se3() {
+            continue;
+        }
+        let op_src_cid = P3dChainId::new(op.source_chain_id).unwrap_or(anchor_cid);
+        if op_src_cid == anchor_cid && is_exact_identity_se3(op) {
+            continue;
+        }
+        let matched_ent = entity_cids
+            .iter()
+            .position(|cids| cids.contains(&op_src_cid))
+            .or_else(|| {
+                all_seeds.iter().position(|seeds| {
+                    seeds.first().is_some_and(|&(_, seed_cid, _)| {
+                        chains_belong_to_same_polymer_entity(p3d, seed_cid, op_src_cid, match_ctx)
+                    })
+                })
+            });
+        if let Some(target_ent) = matched_ent {
+            buckets[target_ent].push(AdmittedAssemblyOp {
+                op_idx,
+                source_cid: op_src_cid,
+                op: *op,
+            });
+        }
+    }
+    buckets
+}
+
+fn rebuild_stem_entities_in_single_assembly1_frame(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pdb_id: &str,
+    merged: &mut [StemPolymerEntity],
+    match_ctx: &mut SiblingMatchContext,
+) {
+    let all_seeds: Vec<Vec<(String, P3dChainId, StemChainRecord)>> =
+        merged.iter().map(collect_entity_stored_seeds).collect();
+    let entity_cids: Vec<BTreeSet<P3dChainId>> = all_seeds
+        .iter()
+        .map(|seeds| seeds.iter().map(|&(_, cid, _)| cid).collect())
+        .collect();
+
+    // Select one deterministic stem-level anchor carrying valid ASM_OP_BIOMT_ASSEMBLY1 ops so
+    // all matched polymer entities share a single SE(3) rigid-body frame (INV-HOMOMER-ASSEMBLY-AND-DEDUP-1).
+    let stem_anchor = all_seeds.iter().enumerate().find_map(|(ent_idx, seeds)| {
+        seeds
+            .iter()
+            .enumerate()
+            .find_map(|(seed_idx, (_, cid, _))| {
+                p3d.assembly_ops_for_chain(*cid)
+                    .iter()
+                    .any(|op| (op.flags & ASM_OP_BIOMT_ASSEMBLY1) != 0 && op.is_valid_proper_se3())
+                    .then_some((ent_idx, seed_idx))
+            })
+    });
+
+    let Some((anchor_ent_idx, anchor_seed_idx)) = stem_anchor else {
+        for (ent, seeds) in merged.iter_mut().zip(&all_seeds) {
+            if !seeds.is_empty() {
+                rebuild_entity_from_assembly1_anchor(p3d, pdb_id, seeds, ent, match_ctx);
+            }
+        }
+        return;
+    };
+
+    let (anchor_chain, anchor_cid, anchor_rec) = &all_seeds[anchor_ent_idx][anchor_seed_idx];
+    let buckets = bucket_anchor_assembly1_ops_by_entity(
+        p3d,
+        *anchor_cid,
+        &all_seeds,
+        &entity_cids,
+        match_ctx,
+    );
+
+    for (ent_idx, (ent, seeds)) in merged.iter_mut().zip(&all_seeds).enumerate() {
+        if seeds.is_empty() {
+            continue;
+        }
+        if ent_idx == anchor_ent_idx {
+            let anchor_copies = p3d
+                .chain_assembly_meta(*anchor_cid)
+                .map_or(0, |m| m.assembly1_homomer_copies);
+            if buckets[ent_idx].is_empty() && anchor_copies >= 2 {
+                continue;
+            }
+            let mut rebuilt: BTreeMap<String, StemChainRecord> = BTreeMap::new();
+            rebuilt.insert(anchor_chain.clone(), anchor_rec.clone());
+            let mut next_suffix = 2u32;
+            for admitted in &buckets[ent_idx] {
+                insert_admitted_op_into_rebuilt(
+                    pdb_id,
+                    anchor_chain,
+                    *anchor_cid,
+                    *admitted,
+                    &mut rebuilt,
+                    &mut next_suffix,
+                );
+            }
+            ent.pdb_chains = rebuilt;
+        } else if !buckets[ent_idx].is_empty() {
+            let fallback_base = seeds[0].0.as_str();
+            let mut rebuilt: BTreeMap<String, StemChainRecord> = BTreeMap::new();
+            let mut next_suffix = 2u32;
+            for admitted in &buckets[ent_idx] {
+                insert_admitted_op_into_rebuilt(
+                    pdb_id,
+                    fallback_base,
+                    *anchor_cid,
+                    *admitted,
+                    &mut rebuilt,
+                    &mut next_suffix,
+                );
+            }
+            ent.pdb_chains = rebuilt;
+        } else {
+            // Fallback for synthetic fixtures lacking cross-entity ops or OPS_TRUNCATED mega-complexes.
+            rebuild_entity_from_assembly1_anchor(p3d, pdb_id, seeds, ent, match_ctx);
+        }
+    }
+}
+
+fn expand_entity_legacy_asu_ops(
+    p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+    pdb_id: &str,
+    ent: &mut StemPolymerEntity,
+) {
+    let stored_seeds = collect_entity_stored_seeds(ent);
     // Legacy / unannotated `.pdb` path: each stored chain owns only its own Kabsch-deduplicated ASU mates.
     for (base_chain, base_cid, _) in stored_seeds {
         let ops = p3d.assembly_ops_for_chain(base_cid);
@@ -1411,8 +1549,12 @@ fn canonicalize_and_optionally_expand_stem_entities(
         || merged.len() >= 2
         || merged.first().is_some_and(|e| e.class_best.len() >= 2);
     if should_expand_ops {
-        for ent in &mut merged {
-            expand_entity_assembly_ops(p3d, pdb_id, stem_has_assembly1_meta, ent, match_ctx);
+        if stem_has_assembly1_meta {
+            rebuild_stem_entities_in_single_assembly1_frame(p3d, pdb_id, &mut merged, match_ctx);
+        } else {
+            for ent in &mut merged {
+                expand_entity_legacy_asu_ops(p3d, pdb_id, ent);
+            }
         }
     }
 
